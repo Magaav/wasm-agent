@@ -81,10 +81,11 @@ check(refused_read.error == 'secret_path_denied' and refused_read.status == 403,
 -- ---- B. a tree of this test's own, so the verdicts do not depend on where the gate ran ------------
 local TREE = '/home/agent/wt'
 local saved_conf, saved_trees = sg.CONFIGURED, sg.TREE_SCRIPTS
-local function getter(for_root, mcp_dir)
+local function getter(for_root, mcp_dir, install)
   return function(name)
     if name == 'WASM_AGENT_LUA_ROOT' then return for_root or '' end
     if name == 'WA_MCP_SCRIPT_DIR' then return mcp_dir or '' end
+    if name == 'WA_INSTALL_DIR' then return install or '' end
     return ''
   end
 end
@@ -135,6 +136,16 @@ under(pconf, ptrees, 'the tree beside a product script directory', function()
     'the runtime in the product script directory')
   denied(sg, 'read', { path = '/opt/agent/product/scripts/wave-audit.mjs' },
     'an ordinary file in the product script directory (that directory is a root)')
+end)
+-- A lua root that IS the install directory names a product directory, and that directory stays a root
+-- whole: it is what the sentinel runs its `run` actions from, and the agent never works in it.
+local iconf, itrees = sg.resolved(getter('/opt/agent/product', '', '/opt/agent/product'))
+check(#itrees == 0, 'an install directory is not a tree: ' .. json.encode(itrees))
+under(iconf, itrees, 'a lua root that is the install', function()
+  denied(sg, 'read', { path = '/opt/agent/product/scripts/main-health.sh' },
+    'any file in the install scripts directory')
+  denied(sg, 'read', { path = '/opt/agent/product/scripts/mcp-client.mjs' },
+    'the runtime in the install scripts directory')
 end)
 local bconf, btrees = sg.resolved(getter('', ''))
 check(#btrees == 0, 'no WASM_AGENT_LUA_ROOT, no named tree: ' .. json.encode(btrees))

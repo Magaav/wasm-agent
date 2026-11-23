@@ -83,7 +83,15 @@ function M.resolved(getenv)
   -- A `WA_MCP_SCRIPT_DIR` that names the same directory is held the same way: an operator pointing the
   -- runtime at the checkout must not turn the checkout back into a secret root.
   local root = getenv('WASM_AGENT_LUA_ROOT')
-  if root ~= '' then add(norm(root) .. '/scripts', trees) end
+  if root ~= '' then
+    -- A lua root that IS the install directory names the PRODUCT's scripts directory, not a checkout: the
+    -- install's scripts are the code an approval covers AND what the sentinel runs `run` actions from
+    -- (scripts/deploy.sh), so that directory stays a root whole. Only a root that is not the install's is a
+    -- tree the agent works in.
+    local candidate = norm(root) .. '/scripts'
+    if install ~= '' and candidate == norm(install) .. '/scripts' then add(candidate)
+    else add(candidate, trees) end
+  end
   local mcp_dir = getenv('WA_MCP_SCRIPT_DIR')
   if mcp_dir ~= '' then
     local named, in_tree, listed = norm(mcp_dir), false, false
