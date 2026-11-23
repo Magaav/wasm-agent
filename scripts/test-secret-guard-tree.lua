@@ -55,6 +55,15 @@ allowed(sg, 'bash', { command = 'bash test.sh', cwd = root .. '/scripts' },
 allowed(sg, 'bash', { command = 'bash ' .. root .. '/scripts/test.sh' }, 'a shell command naming a tree script')
 denied(sg, 'bash', { command = 'mv x.mjs mcp-client.mjs', cwd = root .. '/scripts' },
   'a shell running in the checkout scripts directory that names the runtime file')
+-- The name is the rule, wherever the path is spelled from (23/11, review): a relative path or a sibling
+-- name is the way in once the directory itself is open.
+denied(sg, 'read', { path = 'scripts/mcp-client.mjs' }, 'a relative path naming the runtime')
+denied(sg, 'write', { path = 'mcp-client.mjs', cwd = root }, 'a bare runtime name with a cwd in the checkout')
+denied(sg, 'bash', { command = 'cd scripts; cp x mcp-client.mjs', cwd = root },
+  'a shell that enters scripts and names the runtime')
+allowed(sg, 'read', { path = 'scripts/test.sh', cwd = root }, 'a relative path to a tree script')
+allowed(sg, 'read', { path = 'scripts/lib/speed-stats.lua', cwd = root }, 'scripts/lib stays readable')
+allowed(sg, 'write', { path = 'scripts/lib/new-row.lua', cwd = root }, 'scripts/lib stays writable')
 -- and the code an approval covers there is still refused, by name
 for _, name in ipairs(sg.RUNTIME) do
   check(host.path_kind(root .. '/scripts/' .. name) == 'file', 'the runtime file is there: ' .. name)
@@ -124,6 +133,19 @@ under(conf, trees, 'the tree of its own', function()
     'a shell running in the checkout scripts directory that names the runtime file')
   denied(sg, 'bash', { command = 'cd ' .. TREE .. '/scripts && mv x.mjs web-core.mjs' },
     'a shell that enters the directory and names the runtime file')
+  denied(sg, 'write', { path = 'scripts/web-core.mjs', cwd = TREE },
+    'a relative write naming the runtime')
+  denied(sg, 'write', { path = '../scripts/mcp-server-core.mjs', cwd = TREE .. '/scripts' },
+    'a path that climbs out and back to the runtime')
+  denied(sg, 'bash', { command = 'mv x scripts/mcp-client.mjs', cwd = TREE },
+    'a shell naming the runtime relatively')
+  denied(sg, 'bash', { command = 'cp x mcp-client.mjs', cwd = TREE .. '/scripts' },
+    'a shell running in the scripts directory naming the runtime')
+  denied(sg, 'bash', { command = 'cp x mcp-client.mjs', cwd = '/home/agent' },
+    'a shell whose cwd is an ancestor of the scripts directory naming the runtime')
+  allowed(sg, 'bash', { command = 'bash scripts/test.sh', cwd = TREE }, 'a tree script named relatively')
+  allowed(sg, 'read', { path = 'scripts/lib/speed-stats.lua', cwd = TREE }, 'scripts/lib stays readable')
+  allowed(sg, 'write', { path = 'scripts/lib/new-row.lua', cwd = TREE }, 'scripts/lib stays writable')
 end)
 -- WA_MCP_SCRIPT_DIR naming the checkout must not turn it back into a secret root; naming a product
 -- directory must still refuse that directory whole.
@@ -183,5 +205,81 @@ for name in pairs(want) do
   check(have[name] == true, 'secret_guard refuses this runtime file too: ' .. name)
 end
 check(count == #sg.RUNTIME, 'the two lists hold the same files: ' .. count .. ' vs ' .. #sg.RUNTIME)
+
+-- ---- E. the eight names ARE the directory ---------------------------------------------------------
+-- Refusing eight names instead of the directory is only the same lock if no file in the set reaches
+-- anything else under scripts/ at run time. This reads all eight and fails when one of them loads, spawns,
+-- requires, dynamically imports or resolves (new URL(..., import.meta.url)) a relative path or a sibling
+-- script that is not in the set. A target that IS legitimate is listed in LOADED with its reason and must
+-- also be one of the refused names, so the list cannot quietly become a hole.
+local LOADED = {
+  -- name = 'why this runtime file may load it',
+}
+-- The child_process bindings and the data-driven program targets that are legitimate, by name and reason.
+-- `spawn(server.program, ...)` is the program the kernel sealed into the approved request file
+-- (rust/wa-capabilities, WA_MCP_REQUEST_SHA256); `spawn(binding.binary, ...)` is the mail-mcp binary the
+-- request names. A new binding or a new identifier target fails here, on purpose.
+local CHILD_PROCESS_OK = { spawn = 'the only child_process binding the runtime has' }
+local SEALED_PROGRAM = {
+  ['server.program'] = 'the program the kernel sealed into the request file it approved',
+  ['binding.binary'] = 'the mail-mcp binary the approved request names',
+}
+local in_set = {}
+for _, name in ipairs(sg.RUNTIME) do in_set[name] = true end
+local function resolve_from(dir, target)
+  local parts = {}
+  for part in (dir .. '/' .. target):gmatch('[^/]+') do
+    if part == '..' then table.remove(parts) elseif part ~= '.' then parts[#parts + 1] = part end
+  end
+  return '/' .. table.concat(parts, '/')
+end
+local SCRIPTS = root .. '/scripts'
+local scanned, targets_seen = 0, 0
+for _, name in ipairs(sg.RUNTIME) do
+  local text = host.read_file(SCRIPTS .. '/' .. name)
+  check(type(text) == 'string' and #text > 0, 'the runtime file is readable for the scan: ' .. name)
+  scanned = scanned + 1
+  for _, pattern in ipairs({
+    [==[from%s*['"]([^'"]+)['"]%s*]==],
+    [==[require%s*%(%s*['"]([^'"]+)['"]%s*]==],
+    [==[import%s*%(%s*['"]([^'"]+)['"]%s*]==],
+    [==[new%s+URL%s*%(%s*['"]([^'"]+)['"]%s*,%s*import%.meta%.url]==],
+    [==[spawn%s*%(%s*['"]([^'"]+)['"]%s*]==],
+    [==[execFile%s*%(%s*['"]([^'"]+)['"]%s*]==],
+    [==[fork%s*%(%s*['"]([^'"]+)['"]%s*]==],
+    [==[readFile%s*%(%s*['"]([^'"]+)['"]%s*]==],
+    [==[readFileSync%s*%(%s*['"]([^'"]+)['"]%s*]==],
+  }) do
+    for target in text:gmatch(pattern) do
+      if target:sub(1, 1) ~= '' and not target:match('^node:') and not target:match('^https?:')
+          and not target:match('^data:') then
+        targets_seen = targets_seen + 1
+        local full = target:sub(1, 1) == '/' and target or resolve_from(SCRIPTS, target)
+        if full:sub(1, #SCRIPTS + 1) == SCRIPTS .. '/' then
+          local inner = full:sub(#SCRIPTS + 2)
+          check(in_set[inner] == true or LOADED[inner] ~= nil,
+            name .. ' reaches ' .. target .. ' under scripts/, which is neither one of the eight nor listed '
+              .. 'in LOADED with its reason')
+        end
+      end
+    end
+  end
+  -- child_process bindings and data-driven program targets: allow-lists, so a new one fails here
+  for bindings in text:gmatch([==[import%s*{([^}]*)},?%s*from%s*['"]node:child_process['"]%s*]==]) do
+    for binding in bindings:gmatch('[%a_][%w_]*') do
+      check(CHILD_PROCESS_OK[binding] ~= nil,
+        name .. ' imports ' .. binding .. ' from node:child_process, which is not on the allow-list')
+    end
+  end
+  for call, arg in text:gmatch('(spawn|execFile|fork)%s*%(%s*([%a_][%w_%.]*)') do
+    check(SEALED_PROGRAM[arg] ~= nil,
+      name .. ' calls ' .. call .. '(' .. arg .. ') - only a sealed program is allowed, and it is not on the list')
+  end
+end
+for listed, reason in pairs(LOADED) do
+  check(in_set[listed] == true, 'a legitimate load is also a refused name: ' .. listed .. ' (' .. reason .. ')')
+end
+check(scanned == #sg.RUNTIME, 'all eight runtime files were scanned: ' .. scanned .. ' of ' .. #sg.RUNTIME)
+check(targets_seen > 0, 'the scan found the load statements it looks for: ' .. targets_seen)
 
 print(string.format('secret guard tree ok (%d checks)', checks))

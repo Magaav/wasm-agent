@@ -143,28 +143,64 @@ local function tree_hit(value)
   return nil
 end
 
--- A shell RUNNING IN the checkout's scripts directory keeps the protection the base had by refusing the
--- directory: `cd scripts && mv x.mjs mcp-client.mjs` names no path the other rules can see, and the base
--- refused it only because the whole directory was a root. The command is refused when it names a runtime
--- file while running there, so the same write stays closed one file narrower.
-local function tree_relative(command, cwd)
-  if type(command) ~= 'string' then return nil end
-  local text = normal(command)
-  local here = type(cwd) == 'string' and normal(cwd) or ''
-  for _, dir in ipairs(M.TREE_SCRIPTS) do
-    -- Running there, or naming the directory (`cd <scripts> && mv x.mjs mcp-client.mjs`).
-    local inside = here == dir or here:sub(1, #dir + 1) == dir .. '/'
-      or text:find(dir, 1, true) ~= nil
-    if inside then
-      for _, name in ipairs(M.RUNTIME) do
-        if text:find(name, 1, true) then return dir .. '/' .. name end
-      end
-    end
+-- The NAME is the rule, not the spelling of the path (23/11, review). Once the checkout's scripts
+-- directory itself is open, a relative path or a sibling name is the way in: `scripts/mcp-client.mjs`
+-- from a cwd in the checkout, `mv x scripts/web-core.mjs`, `cd scripts; cp x mcp-client.mjs`, and a bare
+-- `mcp-client.mjs` in any file tool all name the bytes an approval hashes. Refusing the eight names
+-- wherever they are named is stricter than the base was for them, and it is the trade for opening the rest
+-- of the directory.
+local hit -- declared below; file_hit and shell_hit answer through it
+
+local function named_runtime(value)
+  local base = tostring(value or ''):match('([^/]+)$')
+  if not base then return nil end
+  for _, name in ipairs(M.RUNTIME) do
+    if base == name then return name end
   end
   return nil
 end
 
-local function hit(text)
+-- A relative path is resolved against the call's own cwd when the tool names one, so `../scripts/x` cannot
+-- be read as something else; with no cwd it stays relative and named_runtime decides on the name alone.
+local function resolve(path, cwd)
+  local value = normal(path)
+  if value:sub(1, 1) == '/' or value:match('^%a:/') then return value end
+  if type(cwd) ~= 'string' or cwd == '' then return value end
+  local parts = {}
+  for part in (normal(cwd) .. '/' .. value):gmatch('[^/]+') do
+    if part == '..' then table.remove(parts) elseif part ~= '.' then parts[#parts + 1] = part end
+  end
+  return '/' .. table.concat(parts, '/')
+end
+
+-- The refusal a runtime name carries: the file an approval covers, named by the first tree this node has,
+-- or the bare name when this node has no checkout at all.
+local function runtime_root(name)
+  local dir = M.TREE_SCRIPTS[1]
+  if type(dir) == 'string' and dir ~= '' then return dir .. '/' .. name end
+  return name
+end
+
+local function file_hit(path, cwd)
+  local value = resolve(path, cwd)
+  local root = hit(value)
+  if root then return root end
+  local name = named_runtime(value)
+  if name then return runtime_root(name) end
+  return nil
+end
+
+local function shell_hit(command, cwd)
+  local root = hit(command) or hit(cwd)
+  if root then return root end
+  local text = normal(command)
+  for _, name in ipairs(M.RUNTIME) do
+    if text:find(name, 1, true) ~= nil then return runtime_root(name) end
+  end
+  return nil
+end
+
+hit = function(text)
   local value = normal(text)
   for _, root in ipairs(M.ROOTS) do
     if value:find(root, 1, true) then return root end
@@ -196,6 +232,7 @@ local function note_for(root)
   if value:find('memory%.db') then return M.NOTES.store end
   if value:find('mcp/'..'requests', 1, true) then return M.NOTES.request end
   if value:find('scripts', 1, true) then return M.NOTES.code end
+  if named_runtime(value) then return M.NOTES.code end
   if value:find('.wasm-agent/node', 1, true) then return M.NOTES.runtime end
   return M.NOTE
 end
@@ -205,12 +242,12 @@ function M.check(name, args)
   args = type(args) == 'table' and args or {}
   local root
   if FILE_TOOLS[name] then
-    root = hit(args.path)
+    root = file_hit(args.path, args.cwd)
     if not root and type(args.paths) == 'table' then
-      for _, p in ipairs(args.paths) do root = root or hit(p) end
+      for _, p in ipairs(args.paths) do root = root or file_hit(p, args.cwd) end
     end
   elseif SHELL_TOOLS[name] then
-    root = hit(args.command) or hit(args.cwd) or tree_relative(args.command, args.cwd)
+    root = shell_hit(args.command, args.cwd)
   end
   if not root then return nil end
   return { ok = false, error = 'secret_path_denied', status = 403, effect = 'none', root = root, tool = name, note = note_for(root) }
