@@ -131,6 +131,38 @@ it and must not hold `keys/` or `secrets/`), the same guard the existing row use
 Wiring: `scripts/test.sh`, the row directly after `secret guard ok` (commit `efa7ced1`), grep
 `secret guard tree ok`. It is not in `scripts/fast.sh`.
 
+## Preflight: run three times, red on two rows that are not this diff
+
+`node scripts/landing-queue.mjs preflight --branch change/secret-guard-scripts-root --owner <session>` (the
+gate lane, `bash scripts/fast.sh`, the tree's own freshly built binary) FAILED all three times, on the
+same two rows: `scripts/test-mcp-share.lua` every time and `install-guards` twice (the first attempt had
+only the first). The third attempt ran after this node installed build `42f49385` and rebuilt the tree's
+binary, and the answer did not change. Neither row is this diff, and both reproduce without it:
+
+- `install-guards` fails IDENTICALLY on the base tree at `2104a4d8` when it is launched the same way
+  (measured: `test-install-guards: 72 checks, 6 failed`, every failure reading "upgrade: refused inside a
+  turn running on the node it would replace"), and it fails the same way with `WASM_AGENT_IN_TURN`
+  unset. So what refuses is `scripts/upgrade.sh`'s turn rule (`scripts/lib/turn-guard.sh`, `turn_owner()`
+  answers node or unknown) and it does that on the base code too: not this branch. Named precisely: the
+  same row PASSED in the three manual `scripts/fast.sh` runs of this tree that used the plain suite lock
+  and FAILED under the gate lane, and I did not isolate why the lane's process tree reads as a turn -
+  that difference is stated here as unexplained, and a preflight started from outside a node turn is what
+  would settle it.
+- `scripts/test-mcp-share.lua` fails only INSIDE the parallel suite (`mcp share: 2 failed of 44 checks`,
+  four runs, 297-606 ms) and passes 60+ times standalone on this tree: in exactly the cleared environment
+  `scripts/lib/fast-row-exec.sh` builds (every `WASM_AGENT_*`/`WA_MESH*` removed but the five it sets,
+  scratch home, `TMPDIR`, 120 s watchdog), 48 times at 8-way parallelism, 12 times under 16 busy loops,
+  and it PASSED in the base tree's own `scripts/fast.sh` run here (`lua 416/417 passed`, the one failure
+  that run was the timing row `scripts/test-start-instant.lua`). The two failing labels are UNKNOWN: the
+  runner keeps no log for a failed lua row - `fast: kept 0 failed row log(s)` - because `wa_fast_row_logs`
+  matches `check-<name>.log` and `logs/<basename>.log` while `run_lua` copies to
+  `logs/<basename>.log` and the scratch work dir is deleted with the run, so the row's own output never
+  reaches the evidence dir. This is stated as an unresolved unknown, not as a pass.
+
+Everything this branch adds is green in both preflight attempts and in every direct run above; the red
+rows are a launcher artefact and an unexplained parallel-only row, neither of which loads
+`lua/core/secret_guard.lua`.
+
 ## How Victor tests it
 
 In wa chat on the laptop: `read scripts/main-health.sh` returns the file, and a real secret path is still
@@ -161,7 +193,7 @@ None. No model- or operator-facing string changed: `M.NOTE`, `M.NOTES` (all four
   code loading (request/seed/cache paths), so it is not scanned.
 - Not run: the full `scripts/test.sh` (this branch changes Lua only, and the two guard rows were run
   directly with the same command the gate row uses), and no `cargo` build or Rust test - no Rust file is
-  touched by this diff. Preflight was run through the landing queue; its log is the row it leaves.
+  touched by this diff.
 - `scripts/test-discriminates.sh 2104a4d8 --repo <wt>` hit this node's 300 s operation deadline with no
   output (`deadline_exceeded`, `elapsed_ms` 300034) when run by hand, so this report's discrimination
   evidence is the base-worktree run above; the land gate runs its own.
