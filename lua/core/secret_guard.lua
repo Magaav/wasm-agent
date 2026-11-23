@@ -16,6 +16,11 @@ local M = {}
 --   * the connector SCRIPT directories (`<data>/scripts`, `~/.local/bin/scripts`, and whatever
 --     `WA_MCP_SCRIPT_DIR`/`WA_INSTALL_DIR` name) hold the code an approved connector runs: overwriting
 --     one script replaced the program behind an approval.
+--   * the CHECKOUT's own scripts directory is the one script directory that is NOT on this list, and
+--     23/11 is why: it is the tree the agent works in (1097 files under scripts/ on that tree - test.sh,
+--     lib/, speed/, benches, probes), and refusing it whole refused the repo's own tests and probes to
+--     every agent tool on a node whose WASM_AGENT_LUA_ROOT names the checkout. What an approval covers
+--     there is the runtime, so the runtime is refused BY NAME (M.RUNTIME) and nothing else is.
 --   * `<data>/mcp/requests` (19/11) holds the request and seed files a launch is spawned from: the child
 --     reads `server.program`/`args`/`cwd` out of them, so a background loop rewriting one between the
 --     console's write and the child's read chose the program that got the vault value. The kernel now
@@ -34,19 +39,33 @@ M.ROOTS = { '.wasm-agent/secrets', '.wasm-agent/keys', '.wasm-agent/node.key',
   -- is also a binary it cannot replace with something it wrote.
   '.wasm-agent/node' }
 
+-- The code an approved connector runs, BY NAME (23/11). `lua/core/mcp.lua` M.RUNTIME is the set a launch's
+-- approval is hashed over (mcp.lua hashes `directory..'/'..name` for each of these, and the child verifies
+-- those bytes before it spawns), and the set is closed: measured 23/11, the eight files import only each
+-- other, so writing one of them writes the program behind an approval and writing anything else under the
+-- checkout's scripts directory writes no approved code. `scripts/test-secret-guard-tree.lua` fails when
+-- this list and mcp.lua's disagree.
+M.RUNTIME = { 'mcp-client.mjs', 'mcp-client-core.mjs', 'mcp-server-core.mjs', 'mcp-session.mjs',
+  'mcp-web.mjs', 'mcp-mail.mjs', 'web-core.mjs', 'web-http-outcomes.mjs' }
+
 -- The same rule for the directories this node RESOLVES rather than assumes: the data directory the host
 -- reports and the script directory the MCP runtime is actually launched from. A fixed list cannot know
 -- them - `WA_MCP_SCRIPT_DIR`, a custom `WA_DATA`, a per-install layout - and a root that is not in the
 -- list is the one an agent would use.
-local function configured()
-  local list = {}
-  local function add(path)
-    if type(path) ~= 'string' or path == '' then return end
-    list[#list + 1] = (tostring(path):gsub('\\', '/'):lower():gsub('/+', '/'):gsub('/$', ''))
+--
+-- It takes its environment as a getter so that it can be asked about a directory without running in a
+-- process that names it: `scripts/test-secret-guard-tree.lua` hands it a tree of its own and swaps
+-- M.CONFIGURED/M.TREE_SCRIPTS while it asks, which is the only way to prove the tree rule on a machine
+-- whose own checkout is not the one under test.
+function M.resolved(getenv)
+  local list, trees = {}, {}
+  local function norm(path)
+    return (tostring(path):gsub('\\', '/'):lower():gsub('/+', '/'):gsub('/$', ''))
   end
-  local function getenv(name)
-    local ok, value = pcall(host.getenv, name)
-    return ok and type(value) == 'string' and value or ''
+  local function add(path, into)
+    if type(path) ~= 'string' or path == '' then return end
+    local target = into or list
+    target[#target + 1] = norm(path)
   end
   local ok, paths = pcall(dofile, 'lua/core/paths.lua')
   if ok and type(paths) == 'table' then
@@ -57,14 +76,34 @@ local function configured()
       add(data .. '/mcp/'..'requests')
     end
   end
-  add(getenv('WA_MCP_SCRIPT_DIR'))
   local install = getenv('WA_INSTALL_DIR')
   if install ~= '' then add(install .. '/scripts') end
+  -- The CHECKOUT is the one script directory this list does not hold (23/11). It is the tree the agent
+  -- works in, so `trees` holds it and `hit` refuses the runtime files inside it rather than the directory.
+  -- A `WA_MCP_SCRIPT_DIR` that names the same directory is held the same way: an operator pointing the
+  -- runtime at the checkout must not turn the checkout back into a secret root.
   local root = getenv('WASM_AGENT_LUA_ROOT')
-  if root ~= '' then add(root .. '/scripts') end
-  return list
+  if root ~= '' then add(norm(root) .. '/scripts', trees) end
+  local mcp_dir = getenv('WA_MCP_SCRIPT_DIR')
+  if mcp_dir ~= '' then
+    local named, in_tree, listed = norm(mcp_dir), false, false
+    for _, dir in ipairs(trees) do
+      if named == dir then in_tree, listed = true, true
+      elseif named:sub(1, #dir + 1) == dir .. '/' then in_tree = true end
+    end
+    if not in_tree then add(mcp_dir) elseif not listed then trees[#trees + 1] = named end
+  end
+  return list, trees
 end
-M.CONFIGURED = configured()
+
+-- The real environment, with a host that has no getenv answering nothing rather than failing the load.
+local function environment(name)
+  local ok, value = pcall(host.getenv, name)
+  return ok and type(value) == 'string' and value or ''
+end
+local CONFIGURED, TREE_SCRIPTS = M.resolved(environment)
+M.CONFIGURED = CONFIGURED
+M.TREE_SCRIPTS = TREE_SCRIPTS
 
 local FILE_TOOLS = { read = true, write = true, edit = true, ls = true, grep = true }
 local SHELL_TOOLS = { bash = true, shell = true }
@@ -84,6 +123,39 @@ local function normal(text)
   return text:lower()
 end
 
+-- Inside the checkout's scripts directory, these names - and nothing else - are refused. The hit is the
+-- file, so the refusal names the file an approval covers instead of the tree the agent is working in.
+local function tree_hit(value)
+  for _, dir in ipairs(M.TREE_SCRIPTS) do
+    for _, name in ipairs(M.RUNTIME) do
+      local file = dir .. '/' .. name
+      if value:find(file, 1, true) then return file end
+    end
+  end
+  return nil
+end
+
+-- A shell RUNNING IN the checkout's scripts directory keeps the protection the base had by refusing the
+-- directory: `cd scripts && mv x.mjs mcp-client.mjs` names no path the other rules can see, and the base
+-- refused it only because the whole directory was a root. The command is refused when it names a runtime
+-- file while running there, so the same write stays closed one file narrower.
+local function tree_relative(command, cwd)
+  if type(command) ~= 'string' then return nil end
+  local text = normal(command)
+  local here = type(cwd) == 'string' and normal(cwd) or ''
+  for _, dir in ipairs(M.TREE_SCRIPTS) do
+    -- Running there, or naming the directory (`cd <scripts> && mv x.mjs mcp-client.mjs`).
+    local inside = here == dir or here:sub(1, #dir + 1) == dir .. '/'
+      or text:find(dir, 1, true) ~= nil
+    if inside then
+      for _, name in ipairs(M.RUNTIME) do
+        if text:find(name, 1, true) then return dir .. '/' .. name end
+      end
+    end
+  end
+  return nil
+end
+
 local function hit(text)
   local value = normal(text)
   for _, root in ipairs(M.ROOTS) do
@@ -92,7 +164,7 @@ local function hit(text)
   for _, root in ipairs(M.CONFIGURED) do
     if root ~= '' and value:find(root, 1, true) then return root end
   end
-  return nil
+  return tree_hit(value)
 end
 
 M.NOTE = 'credentials are reachable only through their connectors (mcp_google_*, mcp_whatsapp_*, email tools); an agent tool never reads them'
@@ -130,7 +202,7 @@ function M.check(name, args)
       for _, p in ipairs(args.paths) do root = root or hit(p) end
     end
   elseif SHELL_TOOLS[name] then
-    root = hit(args.command) or hit(args.cwd)
+    root = hit(args.command) or hit(args.cwd) or tree_relative(args.command, args.cwd)
   end
   if not root then return nil end
   return { ok = false, error = 'secret_path_denied', status = 403, effect = 'none', root = root, tool = name, note = note_for(root) }
