@@ -1,7 +1,8 @@
 # secret-guard-scripts-root: the checkout's scripts directory is not a secret root
 
 Branch `change/secret-guard-scripts-root`, base `2104a4d8`. Implements `f5b032d9` (the guard), `efa7ced1`
-(the test and its gate row), this report.
+(the test and its gate row), `7b756e12` (an install-directory lua root keeps its scripts a product root),
+this report.
 
 ## What was wrong, re-measured
 
@@ -37,6 +38,9 @@ Only the checkout entry was narrowed; nothing else was removed or widened.
 - a `bash` that RUNS IN the checkout scripts directory, or names it, and also names a runtime file is
   refused: that is the protection the whole-directory rule gave (`cd scripts && mv x.mjs
   mcp-client.mjs`), kept one file narrower than before.
+- a `WASM_AGENT_LUA_ROOT` that IS the install directory (`WA_INSTALL_DIR`) is NOT a tree: that names the
+  product's scripts directory, which is what the sentinel runs its `run` actions from (deploy.sh:138) and
+  the directory the approval covers, so it stays a root whole (`7b756e12`).
 - a `WA_MCP_SCRIPT_DIR` that resolves to the checkout is held as a tree too, so an operator pointing the
   runtime at the checkout cannot turn the checkout back into a root; a `WA_MCP_SCRIPT_DIR` elsewhere stays
   a directory-wide root.
@@ -52,7 +56,7 @@ Only the checkout entry was narrowed; nothing else was removed or widened.
 Both runs use the installed `wa` binary reading the tree's own Lua, in a scratch `WASM_AGENT_HOME`:
 
 - BRANCH: `WASM_AGENT_HOME=<scratch> WASM_AGENT_LUA_ROOT=<wt> WA_SCRIPT=<wt>/scripts/test-secret-guard-tree.lua
-  wa --db <scratch>/db.sqlite` -> `secret guard tree ok (101 checks)`.
+  wa --db <scratch>/db.sqlite` -> `secret guard tree ok (105 checks)`.
 - BASE (`git worktree add <tmp> 2104a4d8`, the same test file copied in, same command) ->
   `a tool must be allowed it: <tmp>/scripts/test.sh -> {"error":"secret_path_denied", "root":"<tmp>/scripts"}`.
 - the existing row is unchanged and still green on the branch:
@@ -68,8 +72,8 @@ What the test asserts (scripts/test-secret-guard-tree.lua):
   on `mcp-client.mjs`) as well as on the module.
 - section B, a tree of the test's own via `resolved()`: the checkout is not a directory-wide root, its
   scripts are readable and writable, a new script may be written, the runtime is refused (read, write, and
-  a shell naming it), a `WA_MCP_SCRIPT_DIR` outside the checkout is still a root, and no tree means no
-  named tree.
+  a shell naming it), a `WA_MCP_SCRIPT_DIR` outside the checkout is still a root, a lua root that is the
+  install directory keeps that directory a root too, and no tree means no named tree.
 - section C: every untouched root is still refused, including `<data>/scripts/anything.mjs` and
   `~/.local/bin/scripts/anything.mjs` (whole directories).
 - section D: `secret_guard.RUNTIME` and `mcp.RUNTIME` must hold the same names, so a new runtime file
