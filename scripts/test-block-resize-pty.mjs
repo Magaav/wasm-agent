@@ -106,8 +106,10 @@ let requests = 0, turn = 0, step = 0;
 function sse(res, id, delta) { res.write('data: ' + JSON.stringify({id, choices: [{index: 0, delta}]}) + '\n\n'); }
 function answerCall(res, at, index) {
   const [name, args] = at.calls[index];
-  sse(res, 'c', {role: 'assistant', content: null,
-    reasoning_content: 'The reader wants a demo file and a count; I will run one command, one script and one write, then say what I did and why the long line in the file is long enough to be worth a card.'});
+  // NO reasoning here: a thought block is a `prose` row like any other, and three of them at 60 columns
+  // pushed the oldest kinds off a 56-row frame - measured, in the suite run that failed this row with
+  // `status at 60 columns: is on screen`. The fixture draws one of every REGISTERED kind and no more.
+  sse(res, 'c', {role: 'assistant', content: null});
   sse(res, 'c', {tool_calls: [{index: 0, id: 'call_' + turn + '_' + index, type: 'function', function: {name, arguments: ''}}]});
   sse(res, 'c', {tool_calls: [{index: 0, function: {arguments: JSON.stringify(args())}}]});
   sse(res, 'c', {});
@@ -171,17 +173,43 @@ const {tmux} = tmuxSession('wa-block-resize');
 const SESSION = 'blocks';
 const ROWS = 56;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+// A scroll back, as a wheel report on the chat's own columns: `scripts/test-jump-to-bottom-pty.mjs`
+// scrolls the transcript the same way, because PageUp belongs to the editor while a draft is open.
+// A press on a row of the chat: SGR press then release, which is what the transcript answers for the
+// pinned request row (`jump_to_pinned`) - it scrolls to the turn and STOPS following, which is the
+// state the pill exists in. Measured: neither the wheel nor PageUp moves the transcript while the
+// draft holds the keyboard, and Ctrl+PageUp is the key for the surface the reader is not on yet.
+function press(col, row) {
+  tmux(['send-keys', '-t', SESSION, '-l', `\u001b[<0;${col};${row}M`]);
+  tmux(['send-keys', '-t', SESSION, '-l', `\u001b[<0;${col};${row}m`]);
+}
+
+async function wheelUp(times) {
+  for (let i = 0; i < times; i += 1) {
+    tmux(['send-keys', '-t', SESSION, '-l', '\u001b[<64;10;10M']);
+    await sleep(40);
+  }
+  await sleep(400);
+}
+
 const SCROLLBAR = new Set(['\u2502', '\u2503', '\u2505']);
 
 function capture() {
   const raw = String(tmux(['capture-pane', '-p', '-t', SESSION]).stdout || '').replace(/\r/g, '');
-  return raw.split('\n').map(row => {
-    // The scrollbar is drawn in the LAST column of every row: it is not the block's right edge.
-    const trimmed = row.replace(/\s+$/, '');
-    if (trimmed === '') return '';
-    return SCROLLBAR.has(trimmed[trimmed.length - 1]) ? trimmed.slice(0, -1).replace(/\s+$/, '') : trimmed;
+  const rows = raw.split('\n').map(row => row.replace(/\s+$/, ''));
+  // IS THE SCROLLBAR THERE? It is drawn in the LAST column of EVERY row of the region, and only while
+  // the chat is taller than it - so a frame without it gives every block one more column. It cannot be
+  // decided from a single row: a TABLE's own closing bar is the same glyph, and at 80 columns a box can
+  // end exactly on that column. It is decided from the whole frame instead: a bar on most rows is the
+  // bar, a bar on the two or three that are table rows is not.
+  const bar = rows.filter(row => row !== '' && SCROLLBAR.has(row[row.length - 1])).length * 2 >= rows.length;
+  const stripped = rows.map(row => {
+    if (row === '') return '';
+    return bar && SCROLLBAR.has(row[row.length - 1]) ? row.slice(0, -1).replace(/\s+$/, '') : row;
   });
+  return {rows: stripped, bar};
 }
+
 async function waitFor(predicate, label, timeout = 90000) {
   const deadline = Date.now() + timeout;
   for (;;) {
@@ -217,12 +245,14 @@ const RULES = {
   // The pin is clipped to the frame's own width by `clip_row` (transcript.rs), so its limit is the
   // window and not the column before the scrollbar.
   pinned_request: {find: rows => rows.slice(0, 3).filter(row => lead(row).startsWith('\u276f how many files')).slice(0, 1), edge: 'wraps', limit: columns => columns},
-  notice: {find: rows => rows.slice(0, 3).filter(row => row.includes('Draft kept')), edge: 'aligned'},
+  // notice_line pads to width - 1: the row's last column belongs to the scrollbar, whether a bar is
+  // drawn on that frame or not (measured on the row itself).
+  notice: {find: rows => rows.slice(0, 3).filter(row => row.includes('Draft kept')), edge: 'aligned', limit: columns => columns - 1},
   pill: {find: rows => rows.filter(row => row.includes('Jump to bottom') || /\u2193 \d+ more line/.test(row)).slice(-1), edge: 'centred'},
 };
 
-function classify(columns) {
-  const rows = region(columns);
+function classify(captured, columns) {
+  const rows = region(captured, columns);
   const out = {};
   for (const kind of KINDS) {
     const rule = RULES[kind.name];
@@ -234,8 +264,8 @@ function classify(columns) {
 // The transcript region: everything above the composer, whose own rules are the host's (drawn every
 // frame at ITS width) and not a block this row measures. The composer is the row between the two
 // full-width rules at the bottom of the screen.
-function region(columns) {
-  const rows = capture();
+function region(captured, columns) {
+  const rows = captured.rows;
   const full = '\u2500'.repeat(columns);
   const rules = rows.map((row, at) => (row === full ? at : -1)).filter(at => at >= 0);
   const cut = rules.length >= 2 ? rules[rules.length - 2] : rows.length;
@@ -253,10 +283,11 @@ async function atWidth(columns, label, opts = {}) {
     tmux(['send-keys', '-t', SESSION, 'C-c']);
     await sleep(350);
   }
-  const seen = classify(columns);
-  const rows = capture();
-  fs.writeFileSync(path.join(WORK, 'capture-' + label + '-' + columns + '.txt'), rows.join('\n'));
-  return {columns, seen, rows};
+  const captured = capture();
+  const seen = classify(captured, columns);
+  const frame = columns - (captured.bar ? 1 : 0);
+  fs.writeFileSync(path.join(WORK, 'capture-' + label + '-' + columns + '.txt'), captured.rows.join('\n'));
+  return {columns, seen, rows: captured.rows, available: frame};
 }
 
 function perKind(shots, kind, pass) {
@@ -294,12 +325,14 @@ try {
 
   // The reader's own turn is TYPED, so its block exists and the pinned row can stand for it once it
   // has scrolled away (a message passed on the command line leaves no request block to pin).
-  await waitFor(() => capture().some(row => row.includes('Type a message')), 'the prompt');
+  await waitFor(() => capture().rows.some(row => row.includes('Type a message')), 'the prompt');
+  tmux(['resize-window', '-t', SESSION, '-x', String(WIDE), '-y', String(ROWS)]);
+  await sleep(600);
   // Longer than 80 columns and shorter than 140: the pinned row is CLIPPED at the narrow widths, which
   // is what makes "its right edge follows the window" observable on a row that is one row by contract.
   tmux(['send-keys', '-l', '-t', SESSION, REQUEST]);
   tmux(['send-keys', '-t', SESSION, 'Enter']);
-  await waitFor(() => capture().some(row => row.includes('All done.')), 'the answer');
+  await waitFor(() => capture().rows.some(row => row.includes('All done.')), 'the answer');
   await sleep(2500);
   check('the fixture served the run (a run that reached any other endpoint proves nothing)', requests >= 1,
     'requests served: ' + requests);
@@ -313,12 +346,16 @@ try {
   // PASS B: the rows the transcript reserves. Scrolling back is the only state that draws the pill, and
   // it is what puts the reader's turn above the viewport where the pinned row stands for it; a draft
   // left in the box and Esc'd is the notice row's own one-keystroke message.
-  tmux(['send-keys', '-t', SESSION, 'PageUp']);
-  await sleep(500);
-  tmux(['send-keys', '-l', '-t', SESSION, 'a draft']);
-  await sleep(500);
+  // A SCROLL BACK AT THE PROMPT is the transcript's own key, which the pill names on its other side
+  // (`Ctrl+PageDown` goes to the bottom): Ctrl+PageUp is ESC [ 5 ; 5 ~. The bare PageUp and the wheel
+  // belong to the EDITOR while it holds the draft, which is why neither moved the transcript here.
+  tmux(['resize-window', '-t', SESSION, '-x', '80', '-y', '20']);
+  await sleep(900);
+  // The pin is the region's first row (there is no notice row in this pass).
+  press(30, 1);
+  await sleep(900);
   for (const [round, columns] of [[1, 80], [1, WIDE], [1, NARROW]]) {
-    shots['B' + round + '#' + columns] = await atWidth(columns, 'B' + round, {notice: true});
+    shots['B' + round + '#' + columns] = await atWidth(columns, 'B' + round, {rows: 20});
   }
 
   // PASS C: the pinned request row. It stands for the reader's turn only while that turn is ABOVE the
@@ -329,13 +366,19 @@ try {
   }
   tmux(['resize-window', '-t', SESSION, '-x', String(WIDE), '-y', String(ROWS)]);
 
+  // PASS D: the notice row. Its own key (Ctrl+C on a draft) brings the view back to the bottom, so it
+  // cannot share a frame with the pill: the notice is captured at its own three widths.
+  tmux(['send-keys', '-l', '-t', SESSION, 'a draft']);
+  for (const [round, columns] of [[1, 80], [1, WIDE], [1, NARROW]]) {
+    shots['D' + round + '#' + columns] = await atWidth(columns, 'D' + round, {notice: true, rows: 20});
+  }
   // ---- one check per kind ------------------------------------------------------------------
   for (const kind of KINDS) {
     const rule = RULES[kind.name];
     // The pinned row exists only while the chat FOLLOWS its bottom (scrolled back, the reader's turn is
     // on screen and there is nothing to pin); the pill exists only while it does NOT, and the notice row
     // is renewed where the draft is.
-    const pass = kind.name === 'pinned_request' ? 'C' : ['notice', 'pill'].includes(kind.name) ? 'B' : 'A';
+    const pass = kind.name === 'pinned_request' ? 'C' : kind.name === 'notice' ? 'D' : kind.name === 'pill' ? 'B' : 'A';
     for (const columns of [80, WIDE, NARROW]) {
       const shot = shots[pass + '1#' + columns];
       const rows = shot.seen[kind.name] || [];
@@ -352,12 +395,12 @@ try {
       }
       if (!check(label + ': is on screen', rows.length > 0, show)) continue;
       if (rule.edge !== 'centred') {
-        const limit = rule.limit ? rule.limit(columns) : available(columns);
+        const limit = rule.limit ? rule.limit(columns) : shot.available;
         check(label + ': nothing of it is drawn past the last column',
           rows.every(row => width(row) <= limit), JSON.stringify(rows.map(row => [width(row), limit, row])));
       }
       if (rule.edge === 'rule') {
-        check(label + ': the rule is as wide as the frame', rows.every(row => width(row) === available(columns)),
+        check(label + ': the rule is as wide as the frame', rows.every(row => width(row) === shot.available),
           JSON.stringify(rows.map(row => width(row))));
       }
       if (rule.edge === 'table') {
@@ -369,13 +412,13 @@ try {
       }
       if (rule.edge === 'cut' && columns === NARROW) {
         check(label + ': the row that does not fit is cut on the last column, never left short',
-          rows.some(row => width(row) === available(columns)),
-          JSON.stringify(rows.map(row => [width(row), available(columns), row])));
+          rows.some(row => width(row) === shot.available),
+          JSON.stringify(rows.map(row => [width(row), shot.available, row])));
       }
       if (rule.edge === 'aligned') {
         check(label + ': the notice is right-aligned on its row, so its start column follows the width',
-          rows.every(row => startColumn(row) + width(lead(row)) === available(columns)),
-          JSON.stringify(rows.map(row => [startColumn(row), width(lead(row)), available(columns)])));
+          rows.every(row => startColumn(row) + width(lead(row)) === (rule.limit ? rule.limit(columns) : shot.available)),
+          JSON.stringify(rows.map(row => [startColumn(row), width(lead(row)), shot.available])));
       }
     }
     if (kind.name === 'preformatted') continue;
@@ -407,14 +450,14 @@ try {
         const jump = row.indexOf('Jump to bottom');
         return jump >= 0 ? jump : (two[0] || 0);
       };
-      const centred = (row, columns) => {
+      const centred = (row, shot) => {
         if (!row) return false;
         const at = pillStart(row);
         const pillWidth = width(row) - at;
-        return Math.abs(at - (available(columns) - pillWidth) / 2) <= 2;
+        return Math.abs(at - (shot.available - pillWidth) / 2) <= 2;
       };
       check('pill: it is centred on the frame at 140 and at 60, so its columns follow the width',
-        centred(row, WIDE) && centred(narrow, NARROW),
+        centred(row, shots[pass + '1#' + WIDE]) && centred(narrow, shots[pass + '1#' + NARROW]),
         'wide: ' + JSON.stringify([pillStart(row), width(row), WIDE]) + '\nnarrow: ' + JSON.stringify([pillStart(narrow), width(narrow), NARROW]));
     }
   }
@@ -428,7 +471,7 @@ try {
   console.log('\n---- the screen at ' + NARROW + ' columns (content) ----\n'
     + shots['A1#' + NARROW].rows.filter(row => row !== '').join('\n'));
   console.log('\n---- the screen at ' + NARROW + ' columns (reserved rows) ----\n'
-    + shots['B1#' + NARROW].rows.filter(row => row !== '').slice(0, 6).join('\n'));
+    + shots['D1#' + NARROW].rows.filter(row => row !== '').slice(0, 6).join('\n'));
 } catch (error) {
   failed += 1;
   console.error('block-resize: FAILED - ' + error.message);
