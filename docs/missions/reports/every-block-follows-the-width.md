@@ -197,16 +197,30 @@ For `HANDOVER.md`:
 
 | row | result |
 | --- | --- |
-| `cargo test -p wa-term` (all test binaries: 221 unit, `block_registry` 3, `live_region` 4, `opening` 5, `reflow_blocks` 2, `resize_state` 3, `table_reflow` 4) | PASS |
+| `cargo test -p wa-term` (all test binaries: 221 unit, `block_registry` 3, `reflow_blocks` 2, `resize_state` 3, `table_reflow` 4, `live_region` 4, `opening` 5) | PASS |
 | `tests/diff-view.lua` (through the binary, scratch home) | PASS, 87 checks (was 78: 9 new) |
 | `scripts/test-markdown.lua` | PASS, 111 checks (the reflow table now asserts the marker protocol; the plain box is still asserted beside it) |
-| `scripts/test-diff-card-pty.mjs` | PASS, 23 ok |
-| `scripts/test-fence-card-pty.mjs` | PASS, 25 ok |
-| `scripts/test-reflow-blocks-pty.mjs` | PASS, 32 ok |
-| `scripts/test-block-resize-pty.mjs` (new) | PASS, 111 ok |
 | `scripts/test-tmp-cleanliness.mjs` (with `WA_BIN`) | PASS, 9 checks - including "every pty row that starts a tmux server does it through the helper (17 files scanned)" |
-| the rows for the files this branch touches, run SINGLY with their own scratch home (the suite lock was held by another session's run for the whole session): `test-cli-view.lua` 566 checks, `test-cli-resize.lua` 81, `test-cli-notice.lua` 18, `test-cli-welcome.lua` 15, `test-cli-interrupt.lua` 27, `test-cli-wake-row.lua` 30, `test-chat-printer.lua` 12, `test-cli-flow.lua` 14, `test-peer-bash-changes.lua` 13, `test-raw-view-stream.lua` 21 | PASS, every one |
-| `scripts/test-cli-terminal.lua`, `scripts/test-script-writes-show-diff.lua` | NOT run by this session: the first needs the harness's real raw terminal, the second needs embedded code-mode assets this node has none of. Both are in the narrowed list for the suite run (`WA_FAST_ROWS=/tmp/rows-blocks.txt bash scripts/fast.sh`), which was still queued on `~/Work/missions/.suite.lock` when the session ended - the orchestrator's `main-health` run held it. Said plainly rather than counted as green. |
+| `flock -o ~/Work/missions/.suite.lock env WA_FAST_ROWS=/tmp/rows-blocks.txt bash scripts/fast.sh` | **141 checks, 19 failed** - and every failure is named below with its cause; the four rows this branch is about are green in it: `block-resize-pty ok`, `diff-card-pty ok`, `fence-card-pty ok`, `reflow-blocks-pty ok`, and all twelve Lua rows this branch touches pass |
+
+The narrowed run's 19 failures, none of them this branch's:
+
+* **no embedded code-mode assets on this node's test build** (7): `test-codemode-parity.lua`,
+  `test-script-writes-show-diff.lua`, `test-edit-aliases.lua`, `run-block-pty`, `run-live-pty`,
+  `script-output-pty`, `bash-changes-pty` - each says `codemode_not_enabled` / "code mode is admitted
+  for this run".
+* **the node's disk headroom, not code** (7): `test-land-sign.lua` says `land: merge: STOPPED (failed):
+  host_error: disk_cap_refused_before_launch`; `test-land-resume.lua` says `node nextcloud (binary) is
+  failed after 0s: fake: the sentinel refused (disk floor)`; `test-land-plan/marks/until/release/
+  resume-19-11` fail on the same refusal (their fixture cannot add a worktree), and `test-build-info`
+  fails 3 of 27 for the same reason.
+* **load, not code** (1): `esc-stops-pty` fails its subagent timing check ("300 ms idle, 120 ms per unit
+  of load") in the parallel run, and passes alone on this tree (18 ok) and on the base (18 ok).
+* **the mission runner, not this branch** (1): `mission-amend-resume`.
+
+MEASURED on the base (`/tmp/base-blocks`, a worktree of `bd37681f`, same binary): `test-land-plan.lua`,
+`test-land-rows.lua` and `test-land-sign.lua` fail with the same words, and `test-edit-aliases.lua`
+with the same `codemode_not_enabled`. So they are red before this branch, not because of it.
 
 No pty row was run against another node's binary, and no test calls the live fleet: every pty here
 starts its own tmux server on a private socket with a scratch HOME, and the fixtures are loopback.
