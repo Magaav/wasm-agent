@@ -97,6 +97,10 @@ pub struct Transcript { pub blocks: Vec<Block>, pub focus: Option<usize>, pub di
     /// frame rate. A write touches one block, and only that entry is dropped.
     counts: Vec<Option<usize>>,
     count_width: usize,
+    /// How many times the per-block row counts were thrown away because the WIDTH changed. The one
+    /// number that says "a resize costs, a frame at the same width costs nothing": a caller that
+    /// paints without a resize must never move it (mission every-block-follows-the-width, item 5).
+    recounts: usize,
     /// Whether the last view drew the bar (and so wrapped one column narrower).
     bar: bool,
     /// The bar as the last view drew it: what a mouse report is measured against (`scroll::bar`).
@@ -166,7 +170,7 @@ pub struct Transcript { pub blocks: Vec<Block>, pub focus: Option<usize>, pub di
 impl Default for Transcript {
     fn default() -> Self {
         Transcript { blocks: Vec::new(), focus: None, dirty: false, top: None, freeze: false,
-            page_delta: 0, nav: false, live_row: None, pending_copy: Vec::new(),
+            page_delta: 0, nav: false, live_row: None, pending_copy: Vec::new(), recounts: 0,
             copy_rows: HashMap::new(), copy_right: HashMap::new(), scrollbar: Scrollbar::Auto, counts: Vec::new(),
             count_width: 0, bar: false, bar_last: None, bar_hovered: false, bar_grab: None,
             pending_expand: Vec::new(), expand_rows: HashMap::new(), expand_hover: None, copy_hover: None,
@@ -968,6 +972,10 @@ impl Transcript {
         (out, copies)
     }
 
+    /// How many times the chat has been re-counted because the width changed: the measurement behind
+    /// "a resize re-wraps, a frame that keeps its width does not" (a test reads it, nothing draws it).
+    pub fn recounts(&self) -> usize { self.recounts }
+
     /// How many rows the whole chat occupies at `width` - the number the scrollbar's thumb is sized
     /// from. Cached per block: a resumed session is thousands of rows, and wrapping them all on every
     /// frame to size a thumb is the cost this design cannot pay (`scroll::chat` caches the same way).
@@ -975,6 +983,7 @@ impl Transcript {
         if self.count_width != width {
             self.count_width = width;
             self.counts.clear();
+            self.recounts += 1;
         }
         self.counts.resize(self.blocks.len(), None);
         let mut total = 0;
