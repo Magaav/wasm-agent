@@ -846,6 +846,19 @@ impl Transcript {
             // A band row that is not the block's first line is cut the same way: the copy icon never
             // rides inside the band (`COPY_PREFIX` in front of a row would paint outside it).
             if let Some((fill, code)) = band_row(line) {
+                // A BAND ROW INSIDE A CARD (a changed row of a diff card, `lua/core/diff_view.lua`): the
+                // row is stored WHOLE behind its band's own rest-of-row fill, and it is cut and padded
+                // HERE, at the width this frame is drawn at - the card's bar repeated on a continuation,
+                // the fill painting the rest of every row. That is what makes a card follow the window
+                // in both directions instead of keeping the width it was written at (Victor 23/11);
+                // before it, a maximised window showed the code stopping at the old width with empty
+                // space to its right, and a narrow one wrapped a padded row around a bar-less half.
+                if cards.open {
+                    let mut wrapped = wrap_card(&cells_of(code).0, inner);
+                    for row in wrapped.iter_mut() { row.push_str(fill); }
+                    rows.extend(wrapped);
+                    continue;
+                }
                 let mut wrapped = wrap_band(&cells_of(code).0, inner, fill);
                 if let Some(content) = content {
                     if let Some(first) = wrapped.first_mut() {

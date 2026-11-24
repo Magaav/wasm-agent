@@ -798,14 +798,14 @@ end
 -- rows come from the same renderer a write/edit uses (lua/core/diff_view.lua), so the frame, the
 -- line numbers and the widths are one rule. Bounded twice: the snapshot caps how many files are
 -- read (lua/core/bash_changes.lua), and this caps how many rows each file shows.
-function M.bash_changes_block(event, width, live)
+function M.bash_changes_block(event, width, live, reflow)
   local files = type(event) == "table" and type(event.files) == "table" and event.files or {}
   local refused = type(event) == "table" and type(event.refused) == "table" and event.refused or {}
   if #files == 0 and #refused == 0 then return nil, "no_changes" end
   local out, cards = {}, {}
   for _, file in ipairs(files) do
     local lines, _, body = M.diff_block({ path = file.path, before_text = file.before_text,
-      after_text = file.after_text, deleted = file.deleted }, width, live)
+      after_text = file.after_text, deleted = file.deleted }, width, live, reflow)
     if lines then
       -- One blank row between two cards of the same block: a command that changed three files is
       -- three cards, and glued together they read as one (Victor 23/11).
@@ -874,7 +874,7 @@ function M.place(which)
   if which == "cwd" then return place_cache.cwd end
   return place_cache.home, place_cache.cwd
 end
-function M.diff_block(change, width, live)
+function M.diff_block(change, width, live, reflow)
   if type(change) ~= "table" then return nil, "no_change" end
   -- Two texts may arrive already read (a shell command change, lua/core/bash_changes.lua): then
   -- they ARE the diff, and the content addresses are not consulted at all.
@@ -886,7 +886,8 @@ function M.diff_block(change, width, live)
   end
   if before == nil then return nil, tostring(after or "no_text") end
   local block = diff_view.rows({ path = change.path, before = before, after = after,
-    deleted = change.deleted }, { width = width, cwd = M.place("cwd"), home = M.place("home"), node = change.node })
+    deleted = change.deleted }, { width = width, reflow = reflow == true,
+    cwd = M.place("cwd"), home = M.place("home"), node = change.node })
   local out = {}
   for _, row in ipairs(block.rows) do
     if row.kind == "open" or row.kind == "close" then
@@ -912,8 +913,19 @@ function M.diff_block(change, width, live)
           painted[#painted + 1] = paint(text, style and { style, band } or base, live)
         end)
       end
-      out[#out + 1] = paint(row.lead, { "mdCodeBlockBorder", band }, live)
+      local row_text = paint(row.lead, { "mdCodeBlockBorder", band }, live)
         .. (#painted > 0 and table.concat(painted) or paint(body, base, live))
+      -- A BAND ROW IS STORED WHOLE, behind the band's own rest-of-row fill (the `\1b<fill>\1` marker,
+      -- rust/wa-term/src/transcript.rs `band_row`): the host cuts it by CELLS at the width it draws the
+      -- card at and paints the rest of the row with that fill, so the band ends where the window ends
+      -- and not where the window ended when the line was written (Victor 23/11: the card kept the old
+      -- width). A row with no band has nothing to fill: it is content too, and the host's card frame
+      -- gives it the bar and the cut.
+      if reflow == true and band then
+        out[#out + 1] = "\1b" .. (STYLE[band] or "") .. "\27[K" .. "\1" .. row_text
+      else
+        out[#out + 1] = row_text
+      end
     end
   end
   -- The span of rows that IS the diff (1-based inside out), for the host's fold; nil for a card with
@@ -3436,7 +3448,7 @@ function METHODS:event(event)
 -- of what the tool returned, so the model's context never carries a line of it.
   elseif kind == "bash_changes" then
     -- What the command changed, as its own block: the result above it is the tool's own output.
-    local lines, _, cards = M.bash_changes_block(event, self.limit, self.live)
+    local lines, _, cards = M.bash_changes_block(event, self.limit, self.live, self:transcript())
     if lines then
       self:topic(true)
       self:card_mark(cards)
@@ -3444,7 +3456,7 @@ function METHODS:event(event)
       self:topic(false)
     end
     return  elseif kind == "change" then
-    local lines, why, body = M.diff_block(event, self.limit, self.live)
+    local lines, why, body = M.diff_block(event, self.limit, self.live, self:transcript())
     if lines then
       self:topic(true)
       if body then self:card_mark({ body }) end
@@ -3461,7 +3473,7 @@ function METHODS:event(event)
     -- When it did not, the reader gets one honest row saying what ran where, never silence.
     if type(event.before_text) == "string" and type(event.after_text) == "string" and event.ok ~= false then
       local lines, _, body = M.diff_block({ path = event.path, before_text = event.before_text,
-        after_text = event.after_text, node = event.node }, self.limit, self.live)
+        after_text = event.after_text, node = event.node }, self.limit, self.live, self:transcript())
       if lines then
         self:topic(true)
         if body then self:card_mark({ body }) end
