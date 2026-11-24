@@ -817,6 +817,12 @@ impl Transcript {
             // so that a row which is finished already has to say so BY NAME (`Preformatted`), which is
             // the one kind that does not follow the width and which nothing in this tree emits.
             match blocks::marked(line) {
+                // A TABLE: its cells and their natural column widths are the content; the box is laid
+                // out here, at the width of this frame (lua/core/markdown.lua `M.table_content`).
+                Some(Kind::Table) => {
+                    if let Some(row) = blocks::table(line) { rows.extend(table_rows(&row, inner)); }
+                    continue;
+                }
                 // One screen row, whatever it says: clipped by CELLS at the width of this frame, so a
                 // wider window shows more of a tool call's heading and the row's height never changes.
                 Some(Kind::Status) => {
@@ -1524,6 +1530,69 @@ fn cells_of(line: &str) -> (Vec<(String, char, usize)>, String) {
         cells.push((std::mem::take(&mut esc), ch, cell_width_of(ch)));
     }
     (cells, esc)
+}
+
+/// A TABLE ROW as the width of this frame draws it: the columns are the row's own (a cell's width is a
+/// fact about the words), fitted to the width the way lua/core/markdown.lua's `fit_columns` fits them -
+/// the widest column gives up a cell at a time until the box fits, and one that cannot shrink further
+/// ends the shrinking. A cell is wrapped by PROSE inside its column and padded to it, so a sentence in
+/// a narrow window reads as a sentence and the box stays a box (measured on the base: at 60 columns the
+/// box wrapped mid-row and read as garbage). The border is the grey a fence's frame wears, which is the
+/// colour a table's border is painted in (`mdCodeBlockBorder`), so the two kinds cannot drift apart.
+pub fn table_rows(row: &blocks::TableRow<'_>, width: usize) -> Vec<String> {
+    let n = row.widths.len();
+    let chrome = 3 * n + 1;
+    let mut widths: Vec<usize> = row.widths.iter().map(|w| (*w).max(1)).collect();
+    let mut total = chrome + widths.iter().sum::<usize>();
+    while total > width {
+        // The widest column gives up one cell; a column narrower than that is already as small as a
+        // column can usefully be.
+        let widest = widths.iter().copied().max().unwrap_or(0);
+        if widest <= 6 { break }
+        let at = widths.iter().position(|w| *w == widest).expect("the widest column exists");
+        widths[at] -= 1;
+        total -= 1;
+    }
+    let fits = total <= width;
+    let rule = |left: char, mid: char, right: char| -> Vec<String> {
+        if !fits { return Vec::new() }
+        let body = widths.iter().map(|w| "\u{2500}".repeat(w + 2)).collect::<Vec<_>>().join(&mid.to_string());
+        vec![format!("{CARD_BORDER}{left}{body}{right}{RESET}")]
+    };
+    match row.kind {
+        'o' => rule('\u{250c}', '\u{252c}', '\u{2510}'),
+        'm' => rule('\u{251c}', '\u{253c}', '\u{2524}'),
+        'c' => rule('\u{2514}', '\u{2534}', '\u{2518}'),
+        _ => {
+            // The cells, each wrapped inside its own column and padded to it: one screen row per line
+            // of the tallest cell, so the box stays a rectangle.
+            let wrapped: Vec<Vec<String>> = row.cells.iter().enumerate()
+                .map(|(at, cell)| wrap_rows(cell, widths[at].max(1))).collect();
+            let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+            let mut out = Vec::new();
+            for line in 0..height {
+                let mut text = format!("{CARD_BORDER}\u{2502}{RESET}");
+                for (at, cell) in wrapped.iter().enumerate() {
+                    let piece = cell.get(line).cloned().unwrap_or_default();
+                    let pad = widths[at].saturating_sub(visible(&piece));
+                    let align = row.aligns.chars().nth(at).unwrap_or('l');
+                    let (before, after) = match align {
+                        'r' => (pad, 0),
+                        'c' => (pad / 2, pad - pad / 2),
+                        _ => (0, pad),
+                    };
+                    text.push(' ');
+                    text.push_str(&" ".repeat(before));
+                    text.push_str(&piece);
+                    text.push_str(&" ".repeat(after));
+                    text.push(' ');
+                    text.push_str(&format!("{CARD_BORDER}\u{2502}{RESET}"));
+                }
+                out.push(text);
+            }
+            out
+        }
+    }
 }
 
 /// A card BODY row cut to `width` cells: its border is repeated on every continuation

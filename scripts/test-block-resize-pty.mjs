@@ -71,7 +71,7 @@ function check(name, condition, detail = '') {
 // ---- the registry the fixture is built from ------------------------------------------------------
 const KINDS = JSON.parse(fs.readFileSync(path.join(REPO, 'scripts/fixtures/block-kinds.json'), 'utf8')).kinds;
 const PRODUCERS = new Set(['answer', 'run', 'write', 'bash', 'you', 'copy', 'scroll', null]);
-const EDGES = new Set(['wraps', 'rule', 'cut', 'clips', 'aligned', 'centred', 'absent']);
+const EDGES = new Set(['wraps', 'rule', 'cut', 'clips', 'aligned', 'centred', 'absent', 'table']);
 
 // ---- the content the fixture puts on screen --------------------------------------------------------
 // NARROW and WIDE are the two widths the content has to be CUT at one and WHOLE at the other: the
@@ -88,7 +88,12 @@ const PROSE = 'Wrote the demo file, and the sentence it opens with is long enoug
 const PROSE_ROWS = ['Wrote the demo', 'sentence it', 'opens with', 'wrapped at', 'sixty columns'];
 const FILE = ['import sys', 'def main():', '    print("hello")', '    line = "' + LONG + '"', '    return line', 'main()'].join('\n') + '\n';
 const REQUEST = 'how many files are in tmp, and write me a demo file with a long line in it please, and say what it does';
-const ANSWER = [PROSE, '', '---', '', 'All done.'].join('\n');
+// A table whose cells are long enough to be wrapped inside their columns at 60 and to fit on one row
+// at 140 - which is what makes "the box is laid out at draw time" observable.
+const TABLE = ['| Setting | What it does | Default |', '| --- | --- | --- |',
+  '| `retries` | how many times a failed call is tried again before the run stops | 2 |',
+  '| `timeout` | the longest a single call may wait for its answer, in seconds | 30 |'].join('\n');
+const ANSWER = [PROSE, '', TABLE, '', '---', '', 'All done.'].join('\n');
 const PLAN = [
   {calls: [
     ['bash', () => ({command: COMMAND})],
@@ -152,7 +157,7 @@ const ENV = {
   WASM_AGENT_LLM_BASE_URL: 'http://127.0.0.1:' + PORT, WASM_AGENT_LLM_API_KEY: 'test-only',
   WASM_AGENT_LLM_MODEL: 'deepseek-v4.1-flash', WASM_AGENT_PI_MODELS_STORE: path.join(WORK, 'no-models-store'),
   WASM_AGENT_RENDEZVOUS: '', WASM_AGENT_RELAY: '', WASM_AGENT_MANAGED: '0', WASM_AGENT_PROVIDER_RETRIES: '0',
-  WA_SKIP_UPDATE_CHECK: '1', WASM_AGENT_CLI_OPENING: 'off', COLUMNS: '80', LINES: '48',
+  WA_SKIP_UPDATE_CHECK: '1', WASM_AGENT_CLI_OPENING: 'off', COLUMNS: '80', LINES: '56',
 };
 
 const HAVE_TMUX = spawnSync('tmux', ['-V'], {encoding: 'utf8'}).status === 0;
@@ -164,7 +169,7 @@ if (!HAVE_TMUX) {
 }
 const {tmux} = tmuxSession('wa-block-resize');
 const SESSION = 'blocks';
-const ROWS = 48;
+const ROWS = 56;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const SCROLLBAR = new Set(['\u2502', '\u2503', '\u2505']);
 
@@ -201,6 +206,9 @@ const RULES = {
   // A rule INSIDE the transcript. The input box's own rules are the host's, drawn every frame at its
   // own width (they are not a transcript block and are measured by their own rows), so a rule that sits
   // below the composer row is not this kind's.
+  // A table row: a rule of the box (`┬`/`┼`/`┴`) or a row with a bar per column.
+  table: {find: rows => rows.filter(row => /[┬┼┴]/.test(row)
+      || (/^│/.test(row) && (row.match(/│/g) || []).length >= 3)), edge: 'table'},
   rule: {find: rows => rows.filter(row => /^\u2500{8,}$/.test(row) && !row.includes('Jump to bottom')), edge: 'rule'},
   band: {find: rows => rows.filter(row => row.includes('const out = [];')), edge: 'cut'},
   card: {find: rows => rows.filter(row => /^\u2502\s+4 \+ /.test(row) || /^\u2502\u21aa/.test(row)), edge: 'cut'},
@@ -235,7 +243,8 @@ function region(columns) {
 }
 
 async function atWidth(columns, label, opts = {}) {
-  tmux(['resize-window', '-t', SESSION, '-x', String(columns), '-y', String(ROWS)]);
+  const frameRows = opts.rows || ROWS;
+  tmux(['resize-window', '-t', SESSION, '-x', String(columns), '-y', String(frameRows)]);
   await sleep(1500);
   // The notice goes after about two seconds: it is renewed JUST BEFORE the capture, so the row is there
   // at each width rather than at the one the test was quick enough for. Ctrl+C with a draft and no run
@@ -312,13 +321,21 @@ try {
     shots['B' + round + '#' + columns] = await atWidth(columns, 'B' + round, {notice: true});
   }
 
+  // PASS C: the pinned request row. It stands for the reader's turn only while that turn is ABOVE the
+  // viewport, so the frame is made SHORT here - the chat overflows at every width and the pin is there
+  // to be measured at each one.
+  for (const columns of [80, WIDE, NARROW]) {
+    shots['C1#' + columns] = await atWidth(columns, 'C1', {rows: 20});
+  }
+  tmux(['resize-window', '-t', SESSION, '-x', String(WIDE), '-y', String(ROWS)]);
+
   // ---- one check per kind ------------------------------------------------------------------
   for (const kind of KINDS) {
     const rule = RULES[kind.name];
     // The pinned row exists only while the chat FOLLOWS its bottom (scrolled back, the reader's turn is
     // on screen and there is nothing to pin); the pill exists only while it does NOT, and the notice row
     // is renewed where the draft is.
-    const pass = ['notice', 'pill'].includes(kind.name) ? 'B' : 'A';
+    const pass = kind.name === 'pinned_request' ? 'C' : ['notice', 'pill'].includes(kind.name) ? 'B' : 'A';
     for (const columns of [80, WIDE, NARROW]) {
       const shot = shots[pass + '1#' + columns];
       const rows = shot.seen[kind.name] || [];
@@ -342,6 +359,13 @@ try {
       if (rule.edge === 'rule') {
         check(label + ': the rule is as wide as the frame', rows.every(row => width(row) === available(columns)),
           JSON.stringify(rows.map(row => width(row))));
+      }
+      if (rule.edge === 'table') {
+        // A table is a box: every one of its rows is the same width, it fits the frame, and the box is
+        // narrower than the frame only when its own columns are - never because the window moved.
+        const widths = new Set(rows.map(row => width(row)));
+        check(label + ': the box is a rectangle (every row the same width)', widths.size === 1,
+          JSON.stringify(rows.map(row => [width(row), row])));
       }
       if (rule.edge === 'cut' && columns === NARROW) {
         check(label + ': the row that does not fit is cut on the last column, never left short',

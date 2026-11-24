@@ -1,0 +1,40 @@
+⏺ Write(/tmp/wa-measure-HaQYH6/demo.py)                                                                                                    │
+⎿ written · 13ms                                                                                                                           │
+                                                                                                                                           │
+┌─                                                                                                                                         │
+│ ● Create(/tmp/wa-measure-HaQYH6/demo.py)                                                                                                 │
+│ Added 6 lines                                                                                                                            │
+│  1 + import sys                                                                                                                          │
+│  2 + def main():                                                                                                                         │
+│  3 +     print("hello")                                                                                                                  │
+│  4 +     line = "value_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx                                                           │
+       xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx_end"                                                              ┃
+│  5 +     return line                                                                                                                     ┃
+│  6 + main()                                                                                                                              ┃
+└─                                                                                                                                         ┃
+                                                                                                                                           ┃
+Wrote the demo file. Here is what it holds and how the knobs work.                                                                         ┃
+                                                                                                                                           ┃
+┌─────────┬────────────────────────────────────────────────────────┬─────────┐                                                             ┃
+│ Setting │ What it does                                           │ Default │                                                             ┃
+├─────────┼────────────────────────────────────────────────────────┼─────────┤                                                             ┃
+│ retries │ how many times a failed call is tried again before the │ 2       │                                                             ┃
+│         │ run stops                                              │         │                                                             ┃
+│ timeout │ the longest a single call may wait for its answer, in  │ 30      │                                                             ┃
+│         │ seconds                                                │         │                                                             ┃
+└─────────┴────────────────────────────────────────────────────────┴─────────┘                                                             ┃
+                                                                                                                                           ┃
+And the long line it carries:                                                                                                              ┃
+                                                                                                                                           ┃
+┌─ ⧉ python                                                                                                                                ┃
+│ line = "value_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx_en┃
+│↪d"                                                                                                                                       ┃
+└─                                                                                                                                         ┃
+                                                                                                                                           ┃
+Done.                                                                                                                                      ┃
+                                                                                                                                           ┃
+▸ 2·0s Δ↑0 ↓0 ◷ 0:00 · ✓22:07                                                                                                              ┃
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Type a message, or / for commands
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+↻ 1 Σ↑0 Σ↓0 ○ 0.0%/1.0M                                                                                             deepseek-v4.1-flash·high

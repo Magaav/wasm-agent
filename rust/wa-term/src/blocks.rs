@@ -49,6 +49,11 @@ pub enum Kind {
     /// The reader's own turn, pinned on the row above the viewport while it has scrolled away
     /// (`transcript.rs` `pin_line`): its content is the block's first line, clipped to the window.
     PinnedRequest,
+    /// A table: `\u{1}t<type>\u{1}<aligns>\u{1}<natural widths>\u{1}<cell>\u{1}<cell>...`
+    /// (lua/core/markdown.lua `M.table_content`). The cells and their natural widths are content - a
+    /// column is as wide as its widest cell, which is a fact about the words - and the box is laid out
+    /// at draw time by `transcript.rs` `table_rows`, which is what makes a table follow the window.
+    Table,
     /// The transient TUI message on the row above everything (`transcript.rs` `notice_line`): content
     /// is the message and its lifetime, and the row is fitted to the width every frame.
     Notice,
@@ -87,6 +92,8 @@ pub const KINDS: &[Registered] = &[
         what: "one screen row, clipped by cells at draw time so its height never changes" },
     Registered { kind: Kind::Preformatted, name: "preformatted", marker: "\u{1}f\u{1}", reflows: false,
         what: "finished rows, drawn exactly as written - NOT REFLOWED, and used by nothing" },
+    Registered { kind: Kind::Table, name: "table", marker: "\u{1}t", reflows: true,
+        what: "a table's cells and their natural column widths; the box is laid out at draw time" },
     Registered { kind: Kind::PinnedRequest, name: "pinned_request", marker: "", reflows: true,
         what: "the reader's own turn, pinned above the viewport while it has scrolled away" },
     Registered { kind: Kind::Notice, name: "notice", marker: "", reflows: true,
@@ -116,7 +123,29 @@ pub fn preformatted(line: &str) -> Option<&str> { line.strip_prefix("\u{1}f\u{1}
 
 /// Which kind a line says it is, by its marker alone (`None` for the two kinds recognised by shape:
 /// prose and a card's frame, which `transcript.rs`'s `CardWrap` decides row by row).
+/// A table row, read back: its type (`o` top rule, `h` header, `m` the rule under it, `b` body, `c`
+/// bottom rule), the alignment of each column, the columns' natural widths and the painted cells.
+pub struct TableRow<'a> {
+    pub kind: char,
+    pub aligns: &'a str,
+    pub widths: Vec<usize>,
+    pub cells: Vec<&'a str>,
+}
+
+pub fn table(line: &str) -> Option<TableRow<'_>> {
+    let rest = line.strip_prefix("\u{1}t")?;
+    let mut parts = rest.split(MARK);
+    let kind = parts.next()?.chars().next()?;
+    let aligns = parts.next()?;
+    let widths = parts.next()?;
+    let widths: Vec<usize> = widths.split(',').filter_map(|w| w.trim().parse().ok()).collect();
+    let cells: Vec<&str> = parts.collect();
+    if widths.is_empty() || cells.len() != widths.len() { return None }
+    Some(TableRow { kind, aligns, widths, cells })
+}
+
 pub fn marked(line: &str) -> Option<Kind> {
+    if table(line).is_some() { return Some(Kind::Table) }
     if status(line).is_some() { return Some(Kind::Status) }
     if preformatted(line).is_some() { return Some(Kind::Preformatted) }
     if band(line).is_some() { return Some(Kind::Band) }
@@ -130,7 +159,7 @@ mod tests {
 
     #[test]
     fn every_kind_is_registered_once_and_says_whether_it_reflows() {
-        assert_eq!(KINDS.len(), 9, "the registry lists every kind");
+        assert_eq!(KINDS.len(), 10, "the registry lists every kind");
         for (index, entry) in KINDS.iter().enumerate() {
             assert_eq!(entry.kind, registered(entry.kind).kind, "{} is findable", entry.name);
             assert!(KINDS.iter().skip(index + 1).all(|other| other.kind != entry.kind), "{} is listed once", entry.name);

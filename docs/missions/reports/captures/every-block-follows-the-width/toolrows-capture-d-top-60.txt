@@ -1,0 +1,40 @@
+
+
+
+
+────────────────────────────────────────────────────────────
+✻ Welcome to wasm-agent! v0.1.2 · vbd37681f
+
+/help for help, /login to sign in to a provider
+
+cwd: /tmp/blocks-pty
+model: deepseek-v4.1-flash @ http://127.0.0.1:36343 ·
+reasoning high
+session: a0150154-1010-4a4c-a775-a0cb2f58e2d6
+memory: /tmp/wa-measure2-6tvt3l/ledger.db
+! code mode unavailable (codemode_sandbox: code-mode assets
+unavailable; provisio…
+
+The reader wants a count and a run block; I will run one
+command and one script, each with a long line so the rows
+have something to cut.
+⏺ Bash(for f in $(ls -la /tmp | head -40); do printf "%s\n"
+  "$f"; done | sor…)
+⏺ Bash(for f in $(ls -la /tmp | head -40); do printf "%s\n"
+  "$f"; done | sor…)
+… +4 lines
+
+The reader wants a count and a run block; I will run one
+command and one script, each with a long line so the rows
+have something to cut.
+const out = []; for (let i = 0; i < 3; i++) out.push("row ⧉
+↪+ i + " " + "y".repeat(110)); return out.join("\n");
+⎿ codemode_not_enabled
+
+All done.
+
+▸ 3·0s Δ↑0 ↓0 ◷ 0:00 · ✓22:09
+────────────────────────────────────────────────────────────
+❯ Type a message, or / for commands
+────────────────────────────────────────────────────────────
+↻ 1 Σ↑0 Σ↓0 ○ 0.0%/1.0M             deepseek-v4.1-flash·high
