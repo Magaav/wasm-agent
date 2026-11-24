@@ -601,7 +601,11 @@ end
 -- contains the marker byte, which markdown text cannot produce.
 function M.table_content(rows, aligns, opts)
   local paint, base = opts.paint, opts.base
-  local indent = opts.indent or ""
+  -- NO INDENT, deliberately: the host recognises a table by its marker being the FIRST bytes of the
+  -- row, and an indented box is not a case the transcript has (an answer markdown is rendered at
+  -- indent ""). An indent here would put the marker in the middle of a row and the host would draw
+  -- its bytes as prose - worse than a box at the left edge.
+  local indent = ""
   local n = #aligns
   for _, row in ipairs(rows) do n = math.max(n, #row) end
   local header_style = { "bold", "mdHeading" }

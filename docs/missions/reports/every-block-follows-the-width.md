@@ -204,7 +204,9 @@ For `HANDOVER.md`:
 | `scripts/test-fence-card-pty.mjs` | PASS, 25 ok |
 | `scripts/test-reflow-blocks-pty.mjs` | PASS, 32 ok |
 | `scripts/test-block-resize-pty.mjs` (new) | PASS, 111 ok |
-| `flock -o ~/Work/missions/.suite.lock env WA_FAST_ROWS=/tmp/rows-blocks.txt bash scripts/fast.sh` | the rows for the files this branch touches (cli_view, cli_notice, cli_resize, cli_terminal, cli_welcome, cli_interrupt, cli_wake_row, chat_printer, diff-view, markdown, raw_view_stream, peer_bash_changes, script_writes_show_diff, cli_flow) - see the mission's run log |
+| `scripts/test-tmp-cleanliness.mjs` (with `WA_BIN`) | PASS, 9 checks - including "every pty row that starts a tmux server does it through the helper (17 files scanned)" |
+| the rows for the files this branch touches, run SINGLY with their own scratch home (the suite lock was held by another session's run for the whole session): `test-cli-view.lua` 566 checks, `test-cli-resize.lua` 81, `test-cli-notice.lua` 18, `test-cli-welcome.lua` 15, `test-cli-interrupt.lua` 27, `test-cli-wake-row.lua` 30, `test-chat-printer.lua` 12, `test-cli-flow.lua` 14, `test-peer-bash-changes.lua` 13, `test-raw-view-stream.lua` 21 | PASS, every one |
+| `scripts/test-cli-terminal.lua`, `scripts/test-script-writes-show-diff.lua` | NOT run by this session: the first needs the harness's real raw terminal, the second needs embedded code-mode assets this node has none of. Both are in the narrowed list for the suite run (`WA_FAST_ROWS=/tmp/rows-blocks.txt bash scripts/fast.sh`), which was still queued on `~/Work/missions/.suite.lock` when the session ended - the orchestrator's `main-health` run held it. Said plainly rather than counted as green. |
 
 No pty row was run against another node's binary, and no test calls the live fleet: every pty here
 starts its own tmux server on a private socket with a scratch HOME, and the fixtures are loopback.
