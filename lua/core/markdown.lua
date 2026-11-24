@@ -703,7 +703,12 @@ function M.render(text, opts)
       blank()
     elseif is_hr(trimmed) then
       blank()
-      out[#out + 1] = paint(indent .. string.rep("\226\148\128", math.max(4, math.min(width - 4, 40))), "mdHr")
+      -- A RULE FOLLOWS THE WINDOW (mission every-block-follows-the-width): a rule is nothing but its
+      -- width, so on the transcript's own call it is handed over as the marker cli_view's `M.RULE`
+      -- already uses (`\1r\1`) and expanded at draw time; without a host the 40-cell rule is drawn
+      -- here, which is what a log has room for.
+      out[#out + 1] = opts.reflow and paint("\1r\1", "mdHr")
+        or paint(indent .. string.rep("\226\148\128", math.max(4, math.min(width - 4, 40))), "mdHr")
       out[#out + 1] = ""
     elseif heading_of(trimmed) then
       local level, rest = heading_of(trimmed)
