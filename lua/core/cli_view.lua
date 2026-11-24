@@ -3128,8 +3128,23 @@ function METHODS:flush_call()
   if pending.shown then return end
   pending.shown = true
   self:topic(true)
-  self:line(paint(DOT, "muted", self.live) .. " " .. self:call_heading(pending.label, pending.inside))
+  self:line(self:oneline(paint(DOT, "muted", self.live) .. " " .. self:call_heading(pending.label, pending.inside)))
   self:topic(false)
+end
+
+-- A ROW THAT IS ONE ROW BY CONSTRUCTION, handed to the host to clip at the width it draws at: the
+-- marker \1c\1 (rust/wa-term/src/transcript.rs, `blocks::status`, drawn through `clip_row`). A row
+-- clipped HERE is clipped for good - a maximised window kept a tool call's heading cut at the old width
+-- with an ellipsis in the middle of it (measured 23/11, mission every-block-follows-the-width) - and a
+-- row clipped at DRAW time shows more of itself the wider the window is, while its HEIGHT stays one row
+-- (which is what a row rewritten in place every quarter second needs). A view with no host has nothing
+-- to clip it later, so it clips here, at this frame's width.
+function METHODS:oneline(text)
+  -- ONE row means one row: the same whitespace collapse `clip` does, so a value that carried a newline
+  -- can never make the row two.
+  local flat = tostring(text or ""):gsub("%s+", " ")
+  if self:transcript() then return "\1c\1" .. flat end
+  return clip(flat, self.limit)
 end
 
 function METHODS:call_heading(label, inside)
@@ -3398,7 +3413,10 @@ function METHODS:event(event)
     -- red, as Claude Code does); until then the status line names the call.
     self:commentary_flush()
     self:flush_call()
-    local label, inside = M.tool_title(event.name, event.arguments, self.limit - 4)
+    -- The heading is a STATUS row: the host clips it at the width it draws at, so the whole command
+    -- travels and a wider window reads more of it (METHODS:oneline). Without a transcript the title is
+    -- clipped here, where this frame's width is known.
+    local label, inside = M.tool_title(event.name, event.arguments, self:transcript() and math.huge or self.limit - 4)
     self.pending = { name = event.name or "?", started = self.now(), label = label, inside = inside,
       arguments = event.arguments }
     -- A call that outlasts a couple of seconds says what it is doing **inside its own block**: the
@@ -3539,10 +3557,10 @@ function METHODS:event(event)
     -- one, and let the first real write take the live progress line down - the result is what the row
     -- under the heading says now.
     if pending.block then
-      self:tool_head(paint(DOT, ok and "success" or "error", self.live) .. " " .. self:call_heading(pending.label, pending.inside))
+      self:tool_head(self:oneline(paint(DOT, ok and "success" or "error", self.live) .. " " .. self:call_heading(pending.label, pending.inside)))
     else
       self:topic(true)
-      self:line(paint(DOT, ok and "success" or "error", self.live) .. " " .. self:call_heading(pending.label, pending.inside))
+      self:line(self:oneline(paint(DOT, ok and "success" or "error", self.live) .. " " .. self:call_heading(pending.label, pending.inside)))
     end
     -- The script of a code-mode call, where the block was not opened when the call started (the plain
     -- layout, and a transcript with no live row): the heading is on screen now, the script goes under
@@ -3565,7 +3583,10 @@ function METHODS:event(event)
         if text:sub(1, 1) == "+" then style = "toolDiffAdded"
         elseif text:sub(1, 1) == "-" then style = "toolDiffRemoved"
         elseif text:sub(1, 2) == "@@" then style = "toolDiffContext" end
-        self:write((index == 1 and lead or "") .. paint(M.clip(text, self.limit - 2), style, self.live) .. "\n")
+        -- A preview line is ONE row by construction (METHODS:oneline): the host clips it at the width
+        -- it draws at, so a wider window shows more of the output instead of the ellipsis measured at
+        -- the width the row was written at (Victor 23/11, mission every-block-follows-the-width).
+        self:write((index == 1 and lead or "") .. paint(self:oneline(text), style, self.live) .. "\n")
       end
       if hidden > 0 then
         self:write(paint("\226\128\166 +" .. hidden .. " lines (/console shows all)", "dim", self.live) .. "\n")

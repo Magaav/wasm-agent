@@ -6,6 +6,7 @@
 //! A *topic* is a collapsible block - the model's thinking, a tool call - shown at most
 //! `FOLDED_ROWS` rows until it is expanded. Ctrl+Up (from the draft) focuses the latest topic; Up and
 //! Down move between topics, Right expands, Left folds, Esc goes back to typing.
+use crate::blocks::{self, Kind};
 use crate::scroll::bar::{fit, Bar};
 use crate::scroll::settings::Scrollbar;
 use crate::terminal_editor::cell_width_of;
@@ -807,6 +808,24 @@ impl Transcript {
             // A rule is drawn at THIS frame's width, never at the width it was written at
             // (expand_rule): a transcript outlives a resize, and what is drawn inside it does not.
             let line = &expand_rule(raw, inner);
+            // EVERY KIND THAT CARRIES A MARKER IS DISPATCHED HERE, through the registry
+            // (`crate::blocks`), so a new kind is one entry in `KINDS` plus its rule in this match - and
+            // so that a row which is finished already has to say so BY NAME (`Preformatted`), which is
+            // the one kind that does not follow the width and which nothing in this tree emits.
+            match blocks::marked(line) {
+                // One screen row, whatever it says: clipped by CELLS at the width of this frame, so a
+                // wider window shows more of a tool call's heading and the row's height never changes.
+                Some(Kind::Status) => {
+                    rows.push(clip_row(blocks::status(line).unwrap_or_default(), inner));
+                    continue;
+                }
+                // The exception, by name: drawn exactly as written. Nothing emits it - see blocks.rs.
+                Some(Kind::Preformatted) => {
+                    rows.push(blocks::preformatted(line).unwrap_or_default().to_string());
+                    continue;
+                }
+                _ => {}
+            }
             let content = block.copies.get(&line_index);
             let start = rows.len();
             if let Some(full) = block.expands.get(&line_index) {
@@ -1318,10 +1337,10 @@ pub fn visible(text: &str) -> usize {
 /// One marker is one whole row of `width` rule characters. Nothing else in the protocol emits a bare
 /// \1, so this cannot touch text a tool printed.
 pub fn expand_rule(line: &str, width: usize) -> String {
-    const MARK: &str = "\u{1}r\u{1}";
-    if !line.contains(MARK) { return line.to_string(); }
+    let mark = blocks::registered(Kind::Rule).marker;
+    if !line.contains(mark) { return line.to_string(); }
     let rule: String = std::iter::repeat('\u{2500}').take(width.max(1)).collect();
-    line.replace(MARK, &rule)
+    line.replace(mark, &rule)
 }
 
 /// A code-mode BAND row that is stored UNCUT, read back as `(fill, code)`: `lua/core/codemode_block.lua`
@@ -1332,11 +1351,7 @@ pub fn expand_rule(line: &str, width: usize) -> String {
 /// inside the row because the palette is Lua's - this file knows no colour of its own.
 ///
 /// Nothing else in the protocol emits a bare \1, so this cannot touch text a tool printed.
-fn band_row(line: &str) -> Option<(&str, &str)> {
-    let rest = line.strip_prefix("\u{1}b")?;
-    let end = rest.find('\u{1}')?;
-    Some((&rest[..end], &rest[end + 1..]))
-}
+fn band_row(line: &str) -> Option<(&str, &str)> { blocks::band(line) }
 
 pub fn wrap_rows(line: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
