@@ -1801,6 +1801,27 @@ fn whatsapp_names_item7_contacts_says_which_scope_it_searched() {
 }
 
 #[test]
+fn whatsapp_names_item5_an_empty_answer_says_why_per_word() {
+    // whatsapp-names item 5: "Zelda Nada" finds nothing as a whole, but "zelda" is a saved name and "nada" is
+    // nowhere. The answer must say, per word, the closest chat and whether the address book holds the word.
+    // Scratch fixtures only.
+    let store = Memory::new();
+    block_on(put(&store, &direct(LAURA, "Lou", "L1", base(), "oi"))).unwrap();
+    block_on(set_contact(&store, &saved(LAURA, "Zelda", "", LAURA, base() + 1))).unwrap();
+    let answer = block_on(contacts(&store, &named("Zelda Nada"))).unwrap();
+    let explain = answer["explain"].as_array().expect("an empty answer carries explain");
+    let zelda = explain.iter().find(|e| e["word"] == "zelda").expect("zelda explained");
+    assert_eq!(zelda["closest_chat"], LAURA, "{answer}");
+    assert_eq!(zelda["address_book_has_it"], true, "{answer}");
+    let nada = explain.iter().find(|e| e["word"] == "nada").expect("nada explained");
+    assert!(nada["closest_chat"].is_null(), "{answer}");
+    assert_eq!(nada["address_book_has_it"], false, "{answer}");
+    // A non-empty answer carries no explanation.
+    let found = block_on(contacts(&store, &named("Zelda"))).unwrap();
+    assert!(found.get("explain").is_none(), "{found}");
+}
+
+#[test]
 fn a_business_name_is_found_as_a_profile_name() {
     let store = Memory::new();
     // A bakery whose owner's push name is a first name; WhatsApp's own name for the account is the one

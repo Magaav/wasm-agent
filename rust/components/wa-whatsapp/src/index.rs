@@ -2149,6 +2149,33 @@ pub async fn contacts<S: Store>(store: &S, request: &seam::Verified) -> Result<s
     if let Some(note) = scope_note {
         answer["scope"] = serde_json::Value::String(note.to_string());
     }
+    // WHATSAPP NAMES ITEM 5: an empty answer explains itself. For each word of the question: the chat whose names
+    // come closest to it, and whether the address book (the names the operator saved) holds that word at all.
+    // One call answers "why nothing" instead of six.
+    if total == 0 && !query.trim().is_empty() {
+        let words = record::name_words(&query);
+        let mut explain: Vec<serde_json::Value> = Vec::new();
+        for word in &words {
+            let mut closest: Option<(usize, String, String, bool)> = None;
+            for card in &all {
+                let names: Vec<&str> = card.names.iter().map(|entry| entry.name.as_str()).collect();
+                let (found, _) = record::words_found(word, &names);
+                let saved = card.names.iter().any(|entry| entry.address_book && record::name_words(&entry.name).iter().any(|w| w.starts_with(word.as_str())));
+                if found == 0 && !saved { continue; }
+                let (name, _) = card.best_name();
+                let score = found + usize::from(saved);
+                if closest.as_ref().is_none_or(|(best, _, _, _)| score > *best) {
+                    closest = Some((score, card.chat.clone(), name.to_string(), saved));
+                }
+            }
+            let entry = match closest {
+                Some((_, chat, name, saved)) => serde_json::json!({"word": word, "closest_chat": chat, "closest_name": name, "address_book_has_it": saved}),
+                None => serde_json::json!({"word": word, "closest_chat": null, "closest_name": null, "address_book_has_it": false}),
+            };
+            explain.push(entry);
+        }
+        answer["explain"] = serde_json::Value::Array(explain);
+    }
     // Over the cap is CLAMPED AND SAID (decided 26/11), never a refusal: the answer carries what was asked
     // and what this node keeps, so a short list never reads as "that is all there is".
     seam::say_limit(&mut answer, request);
