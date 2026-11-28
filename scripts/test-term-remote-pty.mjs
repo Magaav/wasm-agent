@@ -151,6 +151,10 @@ if (WA_BIN_ABS) {
 
 // The program: WA_TERM_BIN, else beside the binary under test (an install ships the pair together).
 const PROGRAM = process.env.WA_TERM_BIN || (WA_BIN_ABS ? path.join(path.dirname(WA_BIN_ABS), 'wa-term') : '');
+// The launched copy looks for wa-term beside ITSELF (screen.rs program_path): put the program in BIN_DIR too.
+// The wrapper (below) is what the node spawns: it leaves a mark and execs the real program. It sits beside
+// the launched copy as wa-term - the same name and place the installer uses.
+
 const HAVE_PROGRAM = !!PROGRAM && fs.existsSync(PROGRAM);
 
 // The wrapper the remote run spawns: it leaves a mark, then IS the program. A run whose mark is
@@ -159,6 +163,7 @@ const MARK = path.join(WORK, 'spawned.txt');
 const WRAPPER = path.join(WORK, 'wa-term-wrapper');
 fs.writeFileSync(WRAPPER, '#!/bin/sh\nprintf \'%s\\n\' spawn >> \'' + MARK + '\'\nexec \'' + PROGRAM + '\' "$@"\n');
 fs.chmodSync(WRAPPER, 0o755);
+if (HAVE_PROGRAM) { fs.copyFileSync(WRAPPER, path.join(BIN_DIR, 'wa-term')); fs.chmodSync(path.join(BIN_DIR, 'wa-term'), 0o755); }
 
 const {tmux} = tmuxSession('wa-term-remote');
 const SESSION = 'term';
@@ -190,19 +195,19 @@ const type = text => tmux(['send-keys', '-l', '-t', SESSION, text]);
 const key = bytes => tmux(['send-keys', '-t', SESSION, ...bytes]);
 
 // One session: a fresh ledger and the fixture's env. Its screen is what the caller reads.
-function launch(name, extra) {
+function launch(name, extra, bin = LAUNCH_BIN) {
   if (!fs.existsSync(MARK)) fs.writeFileSync(MARK, '');
   const env = baseEnv(extra);
   const command = ['env', '-i', ...Object.entries(env).map(([k, v]) => k + '=' + v),
-    LAUNCH_BIN, '--db', path.join(WORK, name + '.db'), 'chat'].join(' ');
+    bin, '--db', path.join(WORK, name + '.db'), 'chat'].join(' ');
   const begun = tmux(['new-session', '-d', '-s', SESSION, '-x', String(COLS), '-y', String(ROWS), '-c', WORK, command]);
   if (begun.status !== 0) throw new Error('tmux could not start the session: ' + begun.stderr);
   started = true;
 }
 
 // One REFUSAL: the node must say its name and must not take the screen. Returns the rows it showed.
-async function refusal(name, extra, token) {
-  launch(name, extra);
+async function refusal(name, extra, token, bin = LAUNCH_BIN) {
+  launch(name, extra, bin);
   await waitFor(() => (scrollback().join('\n').includes(token) ? true : null), token + ' on the screen of ' + name, 30000);
   const shown = scrollback();
   stop();
@@ -247,12 +252,20 @@ const chromeOf = rows => rows.slice(ROWS - 5).map(maskNumbers).join('\n');
 
 try {
   // ---- the refusals come first: they need no program ------------------------------------------
-  const refusedMissing = await refusal('refused-missing',
-    {WA_TERM_BIN: '/nonexistent/wa-term-program'}, 'term_program_missing');
+  // STALE ROW, UPDATED (orchestrator decision, 29/11): the product no longer reads a WA_TERM_BIN override -
+  // `program_path()` in rust/wa-capabilities/src/screen.rs resolves wa-term ONLY beside current_exe, with no
+  // env override - so the refusal is driven the way it really happens: a copy of the binary in a directory
+  // with no wa-term beside it. Intent kept: a missing program is refused BY NAME and the path it looked for
+  // is named.
+  const lonelyDir = fs.mkdtempSync(path.join(WORK, 'lonely-'));
+  fs.copyFileSync(BIN, path.join(lonelyDir, path.basename(BIN)));
+  fs.chmodSync(path.join(lonelyDir, path.basename(BIN)), 0o755);
+  const refusedMissing = await refusal('refused-missing', {}, 'term_program_missing',
+    path.join(lonelyDir, path.basename(BIN)));
   check('a program that is not there is refused by name on the screen',
     refusedMissing.join('\n').includes('term_program_missing'), refusedMissing.slice(0, 6).join('\n'));
-  check('and it names the path it was told to use',
-    refusedMissing.join('\n').includes('/nonexistent/wa-term-program'), refusedMissing.slice(0, 6).join('\n'));
+  check('and it names the path it looked for, beside the binary',
+    refusedMissing.join(' ').replace(/\s+/g, '').includes(path.join(lonelyDir, 'wa-term').replace(/\s+/g, '')), refusedMissing.slice(0, 6).join('\n'));
   check('and the chat does not take the screen for it',
     refusedMissing.every(row => !row.includes('Type a message')), refusedMissing.slice(0, 6).join('\n'));
 
@@ -261,7 +274,7 @@ try {
     console.log('SKIP test-term-remote-pty comparison: no wa-term program at WA_TERM_BIN or beside ' + BIN +
       ' - build it with: cargo build -p wa-term --bin wa-term');
   } else {
-    const inProcess = await run('first-run', {WA_TERM_BIN: WRAPPER});
+    const inProcess = await run('first-run', {});
     const inProcessScreen = transcriptOf(inProcess);
     const inProcessChrome = chromeOf(inProcess);
     check('the first run drew the answer', inProcess.join('\n').includes(ANSWER + ' ' + (LINES - 1)), inProcess.slice(0, 6).join('\n'));
@@ -270,7 +283,7 @@ try {
       'the mark is empty: the node drew without the program, which is the path this row exists to prove is gone');
     stop();
 
-    const acrossTheWire = await run('second-run', {WA_TERM_BIN: WRAPPER});
+    const acrossTheWire = await run('second-run', {});
     const spawns = fs.readFileSync(MARK, 'utf8').trim().split('\n').filter(Boolean).length;
     check('and it did so again on the second run (two spawn marks)', spawns >= 2, 'marks: ' + spawns);
     const wireScreen = transcriptOf(acrossTheWire);
