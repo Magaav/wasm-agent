@@ -96,6 +96,9 @@ local REMOTE_OWN = { node = true, capability = true, args = true }
 -- ONE LOAD, NOT ONE PER CALL: dofile re-executes the file, and asking it inside the bash branch (a 2 000-line
 -- module) is a cost paid on every command - including the one a stop is interrupting.
 local pending_native = dofile('lua/core/codemode_pending.lua')
+-- The code-mode module, loaded ONCE. `fence_wraps` asks it on every dispatch, and asking it with `dofile`
+-- re-executed the whole module per tool call (cost, and module-level state reset each time). Review, 28/11.
+local codemode_lib = dofile('lua/core/codemode.lua')
 local PEER_FIELD_SUPPORT = { bash = { 'stdin' }, operation = { 'stdin' }, grep = { 'context' } }
 local REMOTE_EXAMPLE = '{"node":"<name>","capability":"bash","command":"ls -la"}'
 
@@ -1734,6 +1737,17 @@ function M.written_body(path, content, read_back)
       .. 'does not report success.' }
 end
 
+-- Whether the code-mode fence turns this call into a one-line script. Named, so a test can ask it without
+-- dispatching anything: `run` and `codemode` are the code-mode door ITSELF and must not be wrapped - a run
+-- call wrapped in a script makes the script call `tools.run`, which drove the same script a second time
+-- (measured 28/11: two sessions, two component opens, ~44 ms of guest work per call).
+local function fence_wraps(name, ctx)
+  if name == nil then return false end
+  return codemode_policy.enforced(ctx) and not (ctx and ctx.codemode_nested)
+    and not codemode_lib.DIRECT_ONLY[name]
+end
+M.fence_wraps = fence_wraps
+
 function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
   args = args or {}
   local requested_cwd = args.cwd
@@ -1783,7 +1797,10 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
   -- any other script member only when the call is the model's own (`tool_call_id` + `tool_call_name`, set
   -- by the tool loop; a facade's inner calls share the ctx but not the name),
   -- so an internal or peer caller keeps the answer shape it was built on. DIRECT_ONLY stays direct.
-  if codemode_policy.enforced(ctx) and not ctx.codemode_nested and name ~= 'codemode' then
+  -- `DIRECT_ONLY` is checked HERE, not only in the branch below: a tool the table names is never a script
+  -- step, and `run` is the code-mode door itself - wrapping it made the script call `tools.run`, which drove
+  -- the same script a second time (measured 28/11: two sessions, two component opens, per call).
+  if fence_wraps(name, ctx) then
     local wrap = codemode_policy.connector(name)
     if not wrap and ctx.tool_call_id ~= nil and ctx.tool_call_name == name and not dofile('lua/core/codemode.lua').DIRECT_ONLY[name] then
       for _, schema in ipairs(M.all(role, ctx)) do
@@ -3381,6 +3398,8 @@ local dispatch = M.dispatch
 -- exists to prevent. Every other nested dispatch is a boundary, and it is an argument rather than
 -- ambient state on `ctx`, so a nested *different* call cannot inherit a suppression it was never
 -- granted.
+
+
 function M.dispatch(memory,name,args,role,ctx,cwd_provenance,same_call)
   ctx=ctx or {}
   -- Every return of this wrapper is a refusal a model may read, so all of them pass the one renderer.
