@@ -1939,7 +1939,7 @@ pub async fn subjects_missing<S: Store>(store: &S) -> Result<Vec<String>, String
 }
 
 /// One candidate chat, as `whatsapp_contacts` lists it.
-fn candidate_json(score: u8, card: &ChatCard, matched: &str, matched_source: &'static str) -> serde_json::Value {
+fn candidate_json(score: u8, card: &ChatCard, matched: &str, matched_source: &'static str, with_names: bool) -> serde_json::Value {
     let (name, source) = card.best_name();
     let mut out = serde_json::json!({
         "chat": card.chat,
@@ -1953,10 +1953,12 @@ fn candidate_json(score: u8, card: &ChatCard, matched: &str, matched_source: &'s
         "last_at": card.last,
         "at_local": crate::view::local(card.last),
         "at_iso": crate::view::iso(card.last),
-        "names": card.names.iter().take(seam::MAX_LISTED).map(|entry| serde_json::json!({
-            "name": entry.name, "source": entry.source(), "messages": entry.rows, "last_at": entry.last,
-        })).collect::<Vec<_>>(),
     });
+    if with_names {
+        out["names"] = card.names.iter().take(seam::MAX_LISTED).map(|entry| serde_json::json!({
+            "name": entry.name, "source": entry.source(), "messages": entry.rows, "last_at": entry.last,
+        })).collect::<Vec<_>>().into();
+    }
     if !card.group && !name.is_empty() {
         out["jid"] = serde_json::Value::String(card.chat.clone());
     }
@@ -2011,7 +2013,7 @@ async fn resolve_chat<S: Store>(store: &S, name: &str) -> Result<Resolved, Strin
     Ok(Resolved::Many(
         best.iter()
             .take(seam::CONTACTS_MAX as usize)
-            .map(|(score, card, matched, source)| candidate_json(*score, card, matched, source))
+            .map(|(score, card, matched, source)| candidate_json(*score, card, matched, source, false))
             .collect(),
     ))
 }
@@ -2100,7 +2102,7 @@ pub async fn contacts<S: Store>(store: &S, request: &seam::Verified) -> Result<s
     for index in 0..kept.len() {
         if folded[index] { continue; }
         let (score, card, matched, source) = &kept[index];
-        let mut json = candidate_json(*score, card, matched, source);
+        let mut json = candidate_json(*score, card, matched, source, request.names);
         if let Some(alias) = &aliases[index] {
             json["alias"] = serde_json::Value::String(alias.clone());
             let mut same = Vec::new();
