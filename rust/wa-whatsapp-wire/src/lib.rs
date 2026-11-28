@@ -8,4 +8,4 @@ pub mod keys;
 pub mod month;
 pub mod text;
 
-pub use text::{fold, name_key, tokenize, tokens, Searchable, MAX_TOKENS};
+pub use text::{emoticons_to_emoji, fold, name_key, name_words, tokenize, tokens, words_found, Searchable, EMOTICONS, MAX_TOKENS};

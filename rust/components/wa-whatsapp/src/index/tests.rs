@@ -1091,7 +1091,7 @@ fn a_legacy_group_chat_a_search_hit_names_is_a_chat_every_question_accepts() {
 
     // 2. `whatsapp_read`: the hit's chat validates (the seam rule) and the thread holds the message.
     let ask = verified(seam::Request { op: "read".into(), chat: Some(chat.clone()), ..Default::default() });
-    assert_eq!(ask.chat.as_ref().map(|chat| chat.jid()), Some(LEGACY.to_string()));
+    assert_eq!(ask.chat.clone(), Some(LEGACY.to_string()));
     let answer = block_on(read(&store, &ask)).unwrap();
     assert_eq!(answer["ok"], true);
     assert_eq!(answer["chat"], LEGACY);
@@ -1703,6 +1703,73 @@ fn a_lid_chat_is_found_by_the_phone_number_the_index_learned_for_it() {
     assert_eq!(by_name["chat"], LID, "{by_name}");
     let by_number = block_on(contacts(&store, &named("5511977777777"))).unwrap();
     assert_eq!(by_number["chat"], LID, "{by_number}");
+}
+
+// ---- whatsapp-names-as-the-owner-sees-them (Victor's run, 28/11). Scratch fixtures only. -------------
+
+/// A `@lid` chat that never carried its phone number on an envelope: the only evidence of the pair is the
+/// LID<->PN mapping `whatsapp-rust` keeps, which reaches the index AFTER the address book did.
+fn lid_only(name: &str, id: &str, ts: i64) -> Record {
+    let mut record = direct(LID, name, id, ts, "oi");
+    record.sender_alt = String::new();
+    record
+}
+
+#[test]
+fn whatsapp_names_item1_a_saved_name_reaches_a_lid_chat_when_the_mapping_arrives_last() {
+    // The order of Victor's run: the chat exists under its @lid only, the address book is synced (keyed by
+    // the phone number), and the LID<->PN mapping comes last. Each piece is in the store; the saved name
+    // must end on the @lid chat.
+    let store = Memory::new();
+    block_on(put(&store, &lid_only("Zed", "Z1", base()))).unwrap();
+    block_on(set_contact(&store, &saved(LAURA, "Zelda Exemplo", "", LAURA, base() + 1))).unwrap();
+    let before = block_on(contacts(&store, &named("Zelda Exemplo"))).unwrap();
+    assert_eq!(before["count"], 0, "no alias yet, so nothing joins the two: {before}");
+
+    let pass = block_on(learn_aliases(&store, &[(LID.to_string(), LAURA.to_string())])).unwrap();
+    assert_eq!(pass.learned, 1, "the mapping is kept: it joins a chat the index has");
+    assert_eq!(pass.named, 1, "and the @lid chat gains the saved name");
+
+    let after = block_on(contacts(&store, &named("Zelda Exemplo"))).unwrap();
+    assert_eq!(after["count"], 1, "{after}");
+    assert_eq!(after["chat"], LID, "the chat the messages are in");
+    assert_eq!(after["candidates"][0]["matched_source"], "address_book");
+    assert_eq!(after["candidates"][0]["confidence"], "exact");
+}
+
+#[test]
+fn whatsapp_names_item2_two_words_from_two_names_of_one_chat_are_found() {
+    // The first word lives in the saved name, the second in the contact's own push name.
+    let store = Memory::new();
+    block_on(put(&store, &direct(LAURA, "Exemplo Silva", "L1", base(), "oi"))).unwrap();
+    block_on(set_contact(&store, &saved(LAURA, "Zelda", "", LAURA, base() + 1))).unwrap();
+    block_on(put(&store, &direct(BRUNO, "Zelda Outra", "B1", base() + 2, "oi"))).unwrap();
+
+    let answer = block_on(contacts(&store, &named("zelda silva"))).unwrap();
+    assert_eq!(answer["count"], 1, "only the chat that carries BOTH words: {answer}");
+    assert_eq!(answer["chat"], LAURA);
+    assert_eq!(answer["candidates"][0]["matched_source"], "words");
+    assert_eq!(answer["candidates"][0]["confidence"], "partial", "word by word ranks below a whole-name match");
+
+    // A whole-name match still outranks a word-by-word one.
+    let exact = block_on(contacts(&store, &named("zelda outra"))).unwrap();
+    assert_eq!(exact["candidates"][0]["chat"], BRUNO, "{exact}");
+    assert_eq!(exact["candidates"][0]["confidence"], "exact");
+}
+
+#[test]
+fn whatsapp_names_item3_an_emoticon_and_an_unaccented_name_find_the_chat() {
+    let store = Memory::new();
+    block_on(put(&store, &direct(LAURA, "", "L1", base(), "oi"))).unwrap();
+    block_on(set_contact(&store, &saved(LAURA, "Zelda \u{2764}\u{fe0f}", "", LAURA, base() + 1))).unwrap();
+    block_on(put(&store, &direct(BRUNO, "Jo\u{e3}o Teste", "B1", base() + 2, "oi"))).unwrap();
+
+    let heart = block_on(contacts(&store, &named("Zelda <3"))).unwrap();
+    assert_eq!(heart["chat"], LAURA, "<3 is the heart the phone shows: {heart}");
+    assert_eq!(heart["candidates"][0]["confidence"], "exact", "{heart}");
+
+    let joao = block_on(contacts(&store, &named("joao"))).unwrap();
+    assert_eq!(joao["chat"], BRUNO, "joao finds the name with the tilde: {joao}");
 }
 
 #[test]

@@ -667,6 +667,16 @@ pub fn name_key(text: &str) -> String {
     wa_whatsapp_index::name_key(text)
 }
 
+/// The words of a name, emoticons turned into the emoji they stand for (`wa_whatsapp_index::name_words`).
+pub fn name_words(text: &str) -> Vec<String> {
+    wa_whatsapp_index::name_words(text)
+}
+
+/// How many of a query's words appear across these names (`wa_whatsapp_index::words_found`).
+pub fn words_found(query: &str, names: &[&str]) -> (usize, usize) {
+    wa_whatsapp_index::words_found(query, names)
+}
+
 /// The tokens of a text: folded, split, bounded, deduplicated. The tokenizer lives in the seam
 /// (`wa_whatsapp_index::tokenize`) because the node recomputes it when a month is restored.
 pub fn tokenize(text: &str) -> Vec<String> {
