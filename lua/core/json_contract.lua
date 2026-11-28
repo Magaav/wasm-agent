@@ -124,7 +124,12 @@ local annotations={description=true,title=true,default=true,examples=true,
 -- allOf, propertyNames, ...) is still refused: the guard is a guard, not a rubber stamp.
 -- `nullable` is NOT an annotation: it is handled in validate(), because it changes what is accepted.
 local supported={type=true,properties=true,required=true,enum=true,minimum=true,maximum=true,minLength=true,maxLength=true,minItems=true,maxItems=true,additionalProperties=true,items=true,anyOf=true,
- nullable=true}
+ nullable=true,
+ -- `const` (29/11, mcp-write-tools-are-callable): exactly one allowed value. MEASURED in the brief's session on work: a
+ -- connector's write tool declared `const` on one argument, this allowlist did not know it, and supported_schema refused
+ -- the WHOLE tool before the server was contacted - the session then hand-built a stdio JSON-RPC call to reach it. It is
+ -- the one-element `enum`, so it is honoured exactly like one (validate below), never ignored.
+ const=true}
 local function supported_schema(schema,path)
  if type(schema)~='table' then return 'schema_unsupported:'..path end
  for key in pairs(schema)do if not supported[key] and not annotations[key] then return 'schema_unsupported:'..path..':'..key end end
@@ -132,6 +137,9 @@ local function supported_schema(schema,path)
  for _,sub in ipairs(schema.anyOf or {})do local e=supported_schema(sub,path..'.anyOf');if e then return e end end
  for _,key in ipairs({'items','additionalProperties'})do if type(schema[key])=='table' then local e=supported_schema(schema[key],path..'.'..key);if e then return e end end end
  for _,v in ipairs(schema.enum or {})do if type(v)=='table' then return 'schema_unsupported:'..path..':composite_enum' end end
+ -- A `const` is a scalar here (string, number, boolean, null): an object or array constant would need a canonical
+ -- comparison this validator does not do, so that path is refused by name rather than half-checked.
+ if type(schema.const)=='table' then return 'schema_unsupported:'..path..':composite_const' end
 end
 -- The argument names an object schema accepts, for the refusal that just named one it does not.
 --
@@ -217,6 +225,11 @@ local function validate(schema,node,path,extra)
    if kind==node.kind or kind=='integer' and node.kind=='number' and node.value%1==0 then accepted=true end
   end
   if not accepted then return 'schema_type:'..path end
+ end
+ if schema.const~=nil then
+  -- The same comparison as `enum`, with one allowed value: the encoded node against the encoded constant, so 1 and
+  -- "1" stay different and a boolean is not a string.
+  if M.compact(node)~=json.encode(schema.const) then return 'schema_const:'..path end
  end
  if schema.enum then local found=false;local encoded=M.compact(node)
   for _,allowed in ipairs(schema.enum)do if json.encode(allowed)==encoded then found=true end end
