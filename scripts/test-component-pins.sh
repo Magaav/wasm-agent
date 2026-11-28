@@ -493,6 +493,9 @@ self_test() {
     local dir="$1"
     mkdir -p "$dir/rust/components/fixture-comp/src" "$dir/rust/fixture-dep/src"
     printf 'fixture-comp 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 100\n' > "$dir/components.lock"
+    # A pinned component must have a manifest.json (44c33dee2: the publish build skips a crate without one, and that is
+    # refused by name). The fixture is a buildable component, so it carries one, as every real component does.
+    printf '{\n  "name": "fixture-comp",\n  "kind": "mcp",\n  "needs_wasi_sdk": false\n}\n' > "$dir/rust/components/fixture-comp/manifest.json"
     printf '[package]\nname = "fixture-comp"\n\n[dependencies]\nfixture-dep = { path = "../../fixture-dep" }\n' > "$dir/rust/components/fixture-comp/Cargo.toml"
     printf 'pub fn a() -> u32 { 1 }\n' > "$dir/rust/components/fixture-comp/src/lib.rs"
     printf '[package]\nname = "fixture-dep"\n\n[lib]\npath = "src/lib.rs"\n' > "$dir/rust/fixture-dep/Cargo.toml"
@@ -616,6 +619,8 @@ Components-Unchanged: fixture-comp"
   mkdir -p "$bytesrepo/rust/components/graph/src" "$bytesrepo/rust/components/mesh/src" "$bytesgood" "$bytesbad"
   printf 'pub fn g() -> u32 { 1 }\n' > "$bytesrepo/rust/components/graph/src/lib.rs"
   printf 'pub fn m() -> u32 { 1 }\n' > "$bytesrepo/rust/components/mesh/src/lib.rs"
+  # Both are buildable components, so each carries a manifest.json (44c33dee2: a pin whose crate has none is refused).
+  for c in graph mesh; do printf '{\n  "name": "%s",\n  "kind": "mcp",\n  "needs_wasi_sdk": false\n}\n' "$c" > "$bytesrepo/rust/components/$c/manifest.json"; done
   printf 'graph bytes of the pinned build\n' > "$bytesgood/graph.wasm"
   printf 'mesh bytes of the pinned build\n' > "$bytesgood/mesh.wasm"
   cp -f "$bytesgood/graph.wasm" "$bytesbad/graph.wasm"
