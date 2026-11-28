@@ -399,6 +399,7 @@ function environment(home) {
     LANG: 'C.UTF-8',
     WASM_AGENT_HOME: home,
     WASM_AGENT_LUA_ROOT: REPO,
+    WA_INSTALL_DIR: INSTALL_DIR,
     WASM_AGENT_PROVIDER: 'opencode-go',
     WASM_AGENT_LLM_BASE_URL: 'http://127.0.0.1:' + PORT,
     WASM_AGENT_LLM_API_KEY: 'test-only',
@@ -857,6 +858,52 @@ const SCENARIOS = [
    ready: () => childRequests().length >= 1 && providerCalls().length >= 3},
 ];
 
+// PRECONDITIONS, NAMED (orchestrator decision, 29/11): the row refuses BY NAME when a precondition it needs is
+// missing. It never passes silently and never reports a missing leg as a red Esc. The supervisor binary must
+// sit beside the wa under test (the bash and subagent legs go through it).
+const BIN_FOR_PRE = (() => {
+  if (path.isAbsolute(BIN)) return BIN;
+  return (spawnSync('sh', ['-c', 'command -v "$1"', 'sh', BIN], {encoding: 'utf8'}).stdout || '').trim();
+})();
+const PRECONDITIONS = [];
+// The subagent leg starts its child through lua/core/wave_autoflush.lua, which asserts a canonical main
+// checkout on branch main (`wave_canonical_main_missing`). This scratch node has none, so that leg cannot
+// start its child: name it, do not measure it as an Esc red.
+const CANONICAL_MAIN = (() => {
+  try {
+    const repo = path.resolve(REPO);
+    const branch = (spawnSync('git', ['-C', repo, 'rev-parse', '--abbrev-ref', 'HEAD'], {encoding: 'utf8'}).stdout || '').trim();
+    return branch === 'main' ? repo : '';
+  } catch { return ''; }
+})();
+// PROVISIONED BY THE ROW (orchestrator decision, 29/11): the row builds its own canonical main inside its
+// scratch home - a clone of this repo's origin/main on branch main - and records it as the runtime tree of an
+// install dir inside the same home (runtime-worktree.txt, read through WA_INSTALL_DIR). This is a row-local
+// environment, not a node change. If the clone cannot be made, the precondition is still NAMED, never skipped.
+const CANON_HOME = fs.mkdtempSync(path.join(SCRATCH_ROOT, 'esc-canon-'));
+const CANON_MAIN = path.join(CANON_HOME, 'main');
+const INSTALL_DIR = path.join(CANON_HOME, 'install');
+let canonReady = false;
+try {
+  const cloned = spawnSync('git', ['clone', '-q', '--branch', 'main', '--single-branch', REPO, CANON_MAIN], {encoding: 'utf8'});
+  if (cloned.status === 0) {
+    fs.mkdirSync(INSTALL_DIR, {recursive: true});
+    fs.writeFileSync(path.join(INSTALL_DIR, 'runtime-worktree.txt'), CANON_MAIN + '\n');
+    canonReady = true;
+  }
+} catch { canonReady = false; }
+if (!canonReady) PRECONDITIONS.push('wave_canonical_main_missing: the row could not provision a canonical main clone (git clone of this repo failed)');
+if (!BIN_FOR_PRE || !fs.existsSync(BIN_FOR_PRE)) {
+  PRECONDITIONS.push('wa_binary_missing: no wa at ' + BIN);
+} else if (!fs.existsSync(path.join(path.dirname(BIN_FOR_PRE), 'wa-operations-supervisor'))) {
+  PRECONDITIONS.push('operations_supervisor_missing: wa-operations-supervisor is not beside ' + BIN_FOR_PRE);
+}
+if (PRECONDITIONS.length) {
+  for (const why of PRECONDITIONS) console.log('PRECONDITION ' + why);
+  console.log('esc-stops pty: refused by name (' + PRECONDITIONS.length + ' missing precondition'
+    + (PRECONDITIONS.length > 1 ? 's' : '') + '); no leg was measured');
+  process.exit(2);
+}
 const ONLY = String(process.env.ESC_ONLY || '').split(',').filter(Boolean);
 const RUN = ONLY.length > 0 ? SCENARIOS.filter(entry => ONLY.includes(entry.name)) : SCENARIOS;
 
