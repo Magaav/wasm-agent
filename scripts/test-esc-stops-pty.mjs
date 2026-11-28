@@ -399,6 +399,7 @@ function environment(home) {
     LANG: 'C.UTF-8',
     WASM_AGENT_HOME: home,
     WASM_AGENT_LUA_ROOT: REPO,
+    WA_INSTALL_DIR: INSTALL_DIR,
     WASM_AGENT_PROVIDER: 'opencode-go',
     WASM_AGENT_LLM_BASE_URL: 'http://127.0.0.1:' + PORT,
     WASM_AGENT_LLM_API_KEY: 'test-only',
@@ -875,7 +876,23 @@ const CANONICAL_MAIN = (() => {
     return branch === 'main' ? repo : '';
   } catch { return ''; }
 })();
-if (!CANONICAL_MAIN) PRECONDITIONS.push('wave_canonical_main_missing: the subagent leg needs a canonical main checkout on branch main (lua/core/wave_autoflush.lua)');
+// PROVISIONED BY THE ROW (orchestrator decision, 29/11): the row builds its own canonical main inside its
+// scratch home - a clone of this repo's origin/main on branch main - and records it as the runtime tree of an
+// install dir inside the same home (runtime-worktree.txt, read through WA_INSTALL_DIR). This is a row-local
+// environment, not a node change. If the clone cannot be made, the precondition is still NAMED, never skipped.
+const CANON_HOME = fs.mkdtempSync(path.join(SCRATCH_ROOT, 'esc-canon-'));
+const CANON_MAIN = path.join(CANON_HOME, 'main');
+const INSTALL_DIR = path.join(CANON_HOME, 'install');
+let canonReady = false;
+try {
+  const cloned = spawnSync('git', ['clone', '-q', '--branch', 'main', '--single-branch', REPO, CANON_MAIN], {encoding: 'utf8'});
+  if (cloned.status === 0) {
+    fs.mkdirSync(INSTALL_DIR, {recursive: true});
+    fs.writeFileSync(path.join(INSTALL_DIR, 'runtime-worktree.txt'), CANON_MAIN + '\n');
+    canonReady = true;
+  }
+} catch { canonReady = false; }
+if (!canonReady) PRECONDITIONS.push('wave_canonical_main_missing: the row could not provision a canonical main clone (git clone of this repo failed)');
 if (!BIN_FOR_PRE || !fs.existsSync(BIN_FOR_PRE)) {
   PRECONDITIONS.push('wa_binary_missing: no wa at ' + BIN);
 } else if (!fs.existsSync(path.join(path.dirname(BIN_FOR_PRE), 'wa-operations-supervisor'))) {
