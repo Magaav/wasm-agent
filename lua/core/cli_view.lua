@@ -3427,6 +3427,7 @@ function METHODS:event(event)
       -- then takes a row of its own - after the text, never inside it.
       local saying = self.flow_kind == "say"
       self:flow_end()
+      self:line(paint("! " .. M.clip(text, self.limit), "yellow", self.live))
       -- The answer the notice interrupted is not over: the rest of it continues on the next
       -- row, as the same paragraph rather than a new one (no blank line, no second gap).
       if saying then self.flow_kind, self.flow_held = "say", 0 end
@@ -3879,6 +3880,7 @@ for _, name in ipairs(FRAMED) do
     local notices = reload.tick(self.now())
     local results = table.pack(self:with_frame(inner, ...))
     for _, notice in ipairs(notices) do
+      self:line(paint("  " .. tostring(notice.text), notice.ok and "dim" or "warning", self.live))
     end
     return table.unpack(results, 1, results.n)
   end
