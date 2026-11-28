@@ -88,4 +88,20 @@ check(rendered_many.fix:find('arg1',1,true) and rendered_many.fix:find('arg10',1
   'a wide schema is listed, sorted, from the start: '..tostring(rendered_many.fix))
 check(rendered_many.fix:find('...',1,true)~=nil,'and says the list continues: '..tostring(rendered_many.fix))
 
+-- `const` IS ONE ALLOWED VALUE, HONOURED (29/11, mcp-write-tools-are-callable). MEASURED in the brief's session on work: a
+-- connector's write tool declared `const` on one argument and this validator refused the WHOLE tool before the server was
+-- contacted (`schema_unsupported:...:const`), so the session hand-built a JSON-RPC call to reach it. A const is the
+-- one-element enum: the tool is offered, the exact value passes, anything else is refused by name.
+local write_tool={type='object',properties={kind={type='string',const='bill'},amount={type='number'}},required={'kind','amount'}}
+local ok_const,err_const=contract.validate(write_tool,'{"kind":"bill","amount":2}')
+check(ok_const~=nil and err_const==nil,'a tool whose argument is a const is callable with that value: '..tostring(err_const))
+local _,wrong_const=contract.validate(write_tool,'{"kind":"invoice","amount":2}')
+check(wrong_const=='schema_const:arguments.kind','another value is refused by name: '..tostring(wrong_const))
+local _,typed_const=contract.validate({type='object',properties={n={const=1}}},'{"n":"1"}')
+check(typed_const=='schema_const:arguments.n','a const keeps its JSON type ("1" is not 1): '..tostring(typed_const))
+local _,bool_const=contract.validate({type='object',properties={b={const=true}}},'{"b":true}')
+check(bool_const==nil,'a boolean const accepts exactly its value: '..tostring(bool_const))
+local _,composite=contract.validate({type='object',properties={o={const={a=1}}}},'{"o":{"a":1}}')
+check(composite=='schema_unsupported:arguments.o:composite_const','an object const is refused by name, not half-checked: '..tostring(composite))
+
 print('test-json-contract: '..checks..' checks passed')
