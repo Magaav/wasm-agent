@@ -2041,6 +2041,14 @@ pub const OPS: [seam::Op; 8] = [
 /// because picking the wrong Laura is exactly the mistake this question exists to prevent.
 pub async fn contacts<S: Store>(store: &S, request: &seam::Verified) -> Result<serde_json::Value, String> {
     let query = request.q.clone().unwrap_or_default();
+    // WHATSAPP NAMES ITEM 7: `contacts` reads only `q`. A caller that passed a `chat` got an answer across every
+    // chat and nothing said so. Say it: the answer names the scope it searched, so "no match" cannot read as
+    // "no such chat in that chat".
+    let scope_note: Option<&str> = match request.chat.as_deref() {
+        Some(chat) if !chat.trim().is_empty() => Some("chat is ignored by contacts: it searched every chat; use read with chat for one thread"),
+        Some(_) => Some("searched all chats: the chat argument was empty"),
+        None => None,
+    };
     // One scan of the name side, then rank in memory: the count the answer reports and the list it
     // carries have to come from the same read.
     let all = cards(store).await?;
@@ -2135,6 +2143,10 @@ pub async fn contacts<S: Store>(store: &S, request: &seam::Verified) -> Result<s
     // `next` is the cursor for the page after this one (empty when this is the last page). It is the
     // answer's own last candidate, so `before: next` continues exactly where this page stopped.
     answer["next"] = if next.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(next) };
+    // WHATSAPP NAMES ITEM 7: say which scope was searched, so a missing answer cannot pass for "not in this chat".
+    if let Some(note) = scope_note {
+        answer["scope"] = serde_json::Value::String(note.to_string());
+    }
     // Over the cap is CLAMPED AND SAID (decided 26/11), never a refusal: the answer carries what was asked
     // and what this node keeps, so a short list never reads as "that is all there is".
     seam::say_limit(&mut answer, request);

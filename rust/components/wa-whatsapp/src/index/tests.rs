@@ -1773,6 +1773,27 @@ fn whatsapp_names_item3_an_emoticon_and_an_unaccented_name_find_the_chat() {
 }
 
 #[test]
+fn whatsapp_names_item7_contacts_says_which_scope_it_searched() {
+    // whatsapp-names item 7: an empty `chat` must say "searched all chats", not look like a search of one chat.
+    // Scratch fixtures only.
+    let store = Memory::new();
+    block_on(put(&store, &direct(LAURA, "Zelda", "L1", base(), "oi"))).unwrap();
+    let mut empty = named("Zelda");
+    empty.chat = Some(String::new());
+    let answer = block_on(contacts(&store, &empty)).unwrap();
+    assert_eq!(answer["scope"], "searched all chats: the chat argument was empty", "{answer}");
+    assert_eq!(answer["count"], 1, "the search still ran, across every chat: {answer}");
+
+    let mut given = named("Zelda");
+    given.chat = Some(LAURA.to_string());
+    let ignored = block_on(contacts(&store, &given)).unwrap();
+    assert!(ignored["scope"].as_str().unwrap_or("").contains("ignored"), "a chat given to contacts is said to be ignored: {ignored}");
+
+    let none = block_on(contacts(&store, &named("Zelda"))).unwrap();
+    assert!(none.get("scope").is_none(), "no chat argument, no scope sentence: {none}");
+}
+
+#[test]
 fn a_business_name_is_found_as_a_profile_name() {
     let store = Memory::new();
     // A bakery whose owner's push name is a first name; WhatsApp's own name for the account is the one
