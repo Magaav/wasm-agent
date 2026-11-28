@@ -1451,6 +1451,22 @@ function M.retry_after_ms(problem)
   return ms and tonumber(ms) or nil
 end
 
+-- THE HORIZON OF A RATE-LIMIT WAIT (28/11, P0 starvation). MEASURED on the laptop: a session pinned to opencode-go
+-- got 429 with retry_after_ms ~106,000,000 (29 h) and retried every 30 s for 9,768 s on a SHARED node thread,
+-- holding it 81x past the 120 s bound while 31 other sessions queued behind it for 2.5 h. A wait the provider
+-- itself says is longer than a turn can honestly hold is not a transient wait: the turn ends and says when the
+-- provider serves again. The horizon is a product constant, not an environment knob (no override in product code).
+M.RATE_LIMIT_HORIZON_MS = 120000
+function M.exceeds_rate_limit_horizon(retry_after_ms)
+  return type(retry_after_ms) == 'number' and retry_after_ms > M.RATE_LIMIT_HORIZON_MS
+end
+-- The one line a user reads when a turn ends on a provider limit: the wait in hours or minutes, never raw ms.
+function M.rate_limit_horizon_message(retry_after_ms)
+  local secs = math.floor(retry_after_ms / 1000)
+  local span = secs >= 3600 and string.format('%.1f h', secs / 3600) or string.format('%d min', math.max(1, math.floor(secs / 60)))
+  return 'provider limit reached, resets in ' .. span .. '; this turn ended instead of holding the node. Retry later or switch provider.'
+end
+
 function M.rate_limit_backoff_ms(attempt, retry_after_ms)
   local ceiling = M.rate_limit_max_delay_ms()
   if retry_after_ms then return math.min(ceiling, retry_after_ms) end

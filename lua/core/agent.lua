@@ -3253,6 +3253,12 @@ function M:run_body(text, images)
     while transient_attempt < transient_limit and retryable(result) do
       transient_attempt = transient_attempt + 1
       local retry_after = (not ok) and provider.retry_after_ms(result) or nil
+      -- A WAIT THE PROVIDER SAYS IS LONGER THAN A TURN MAY HOLD ENDS THE TURN (28/11, P0). It is not retried: the
+      -- node thread would be held for the whole wait. The answer says when the provider serves again.
+      if rate_limited and provider.exceeds_rate_limit_horizon(retry_after) then
+        ok, result = false, provider.rate_limit_horizon_message(retry_after)
+        break
+      end
       local wait_ms = connection_lost and provider.connection_backoff_ms(transient_attempt)
         or rate_limited and provider.rate_limit_backoff_ms(transient_attempt, retry_after)
         or unknown_failure and provider.unknown_backoff_ms(transient_attempt)
