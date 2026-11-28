@@ -366,6 +366,8 @@ pub struct Request {
     /// `read`/`message` only: `snippet` (the default, [`MAX_TEXT_CHARS`]) or `full` ([`MAX_FULL_CHARS`]).
     /// Anything else is refused by name rather than quietly answered with a snippet.
     pub text: Option<String>,
+    /// `names: true` asks for each chat's name history (WhatsApp names item 6). Off by default: the lean answer.
+    pub names: Option<bool>,
 }
 
 /// A request that passed every check, with the bounds already applied.
@@ -396,6 +398,8 @@ pub struct Verified {
     pub order: Option<Order>,
     /// The caller asked for the whole text rather than the snippet (`text: "full"`).
     pub full: bool,
+    /// The caller asked for each chat's name history (`names: true`).
+    pub names: bool,
     /// The count the caller ASKED for, when it was over this op's cap: the answer then says what it kept
     /// (`keeper`'s sentence), because a silently clamped list reads as "that is everything there is".
     /// Decided 26/11: over the cap is clamped AND said, never refused.
@@ -553,7 +557,8 @@ impl Request {
             Op::Message | Op::Reactions | Op::Media | Op::Download => 1,
         };
         let limit_asked = self.limit.filter(|asked| *asked > cap);
-        Ok(Verified { op, q, chat, chat_name, id, kind, from, since, until, before, limit, max_bytes, order, full, limit_asked })
+        let names = self.names.unwrap_or(false);
+        Ok(Verified { op, q, chat, chat_name, id, kind, from, since, until, before, limit, max_bytes, order, full, names, limit_asked })
 
     }
 
@@ -650,6 +655,7 @@ impl Verified {
             since: self.since,
             until: self.until,
             before: self.before.clone(),
+            names: None,
             limit: Some(self.limit),
             max_bytes: Some(self.max_bytes),
             order: self.order.map(|order| order.as_str().to_string()),

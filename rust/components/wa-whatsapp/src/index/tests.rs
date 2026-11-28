@@ -1393,6 +1393,13 @@ fn named(q: &str) -> seam::Verified {
     verified(seam::Request { op: "contacts".into(), q: Some(q.into()), ..Default::default() })
 }
 
+/// The same question, asking for each chat's name history (WhatsApp names item 6: off by default).
+fn with_names(q: &str) -> seam::Verified {
+    let mut request = named(q);
+    request.names = true;
+    request
+}
+
 /// A store with a write budget, and a count of what it allowed: the component's kv grant is a token
 /// bucket (`kv.write`'s `rate` in `policies/default.json`, which answers `capability_rate_limited`),
 /// and this is the part of it an index write meets. Deletes are charged too - the host gates them
@@ -1619,12 +1626,12 @@ fn an_address_book_name_finds_the_chat_the_phone_saved_it_under() {
     let store = Memory::new();
     // The person talks under a push name of their own choosing; the operator saved them as `Laura ❤️`.
     block_on(put(&store, &direct(LAURA, "Lou", "L1", base(), "bom dia"))).unwrap();
-    assert_eq!(block_on(contacts(&store, &named("Laura"))).unwrap()["count"], 0, "nothing carries that name yet");
+    assert_eq!(block_on(contacts(&store, &with_names("Laura"))).unwrap()["count"], 0, "nothing carries that name yet");
 
     block_on(set_contact(&store, &saved(LAURA, "Laura ❤️", "", "5511977777777@s.whatsapp.net", base() + 1))).unwrap();
 
     // Case is ignored, the emoji is ignored, and the answer says where the name came from.
-    let answer = block_on(contacts(&store, &named("laura"))).unwrap();
+    let answer = block_on(contacts(&store, &with_names("laura"))).unwrap();
     assert_eq!(answer["count"], 1, "{answer}");
     assert_eq!(answer["chat"], LAURA);
     let candidate = &answer["candidates"][0];
@@ -2438,7 +2445,7 @@ fn a_contact_saved_by_number_names_the_lid_chat_its_envelope_mapped() {
     block_on(set_contact(&store, &saved_by_number(AB_PN, "Laura <3", base() + 1))).unwrap();
 
     for spelling in ["Laura <3", "laura <3", "LAURA <3", "Laura 3"] {
-        let answer = block_on(contacts(&store, &named(spelling))).unwrap();
+        let answer = block_on(contacts(&store, &with_names(spelling))).unwrap();
         assert_eq!(answer["chat"], AB_LID, "{spelling}: {answer}");
         let candidate = &answer["candidates"][0];
         assert_eq!(candidate["confidence"], "exact", "{spelling}: {answer}");
@@ -2451,19 +2458,19 @@ fn a_contact_saved_by_number_names_the_lid_chat_its_envelope_mapped() {
         assert!(names.iter().any(|entry| entry["name"] == "Laura <3" && entry["source"] == "address_book"), "{candidate}");
     }
     // The first name alone is a prefix of the saved name, and finds the same chat.
-    let first = block_on(contacts(&store, &named("Laura"))).unwrap();
+    let first = block_on(contacts(&store, &with_names("Laura"))).unwrap();
     assert_eq!(first["chat"], AB_LID, "{first}");
     assert_eq!(first["candidates"][0]["confidence"], "prefix", "{first}");
     assert_eq!(first["candidates"][0]["matched_source"], "address_book", "{first}");
     // The push name still finds it, and the reader sees the saved name beside it.
-    let push = block_on(contacts(&store, &named("Laah"))).unwrap();
+    let push = block_on(contacts(&store, &with_names("Laah"))).unwrap();
     assert_eq!(push["chat"], AB_LID, "{push}");
     assert_eq!(push["candidates"][0]["matched_source"], "push_name");
     assert_eq!(push["candidates"][0]["name"], "Laura <3");
     // A rename on the phone replaces the name on the `@lid` chat too.
     block_on(set_contact(&store, &saved_by_number(AB_PN, "Laura M", base() + 2))).unwrap();
-    assert_eq!(block_on(contacts(&store, &named("Laura <3"))).unwrap()["count"], 0);
-    assert_eq!(block_on(contacts(&store, &named("Laura M"))).unwrap()["chat"], AB_LID);
+    assert_eq!(block_on(contacts(&store, &with_names("Laura <3"))).unwrap()["count"], 0);
+    assert_eq!(block_on(contacts(&store, &with_names("Laura M"))).unwrap()["chat"], AB_LID);
 }
 
 #[test]
