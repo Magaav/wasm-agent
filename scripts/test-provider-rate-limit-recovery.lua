@@ -238,4 +238,22 @@ check(tostring(wall_problem):find('the same failure repeated',1,true)~=nil,
   'and the failure is NAMED: '..tostring(wall_problem))
 overrides.WASM_AGENT_PROVIDER_IDENTICAL_REPEATS=nil
 
+-- P0 (28/11, starvation): a 429 whose wait is longer than a turn may hold ends the turn with a plain message; it is
+-- not retried. MEASURED on the laptop: retry_after ~106,000,000 ms was retried every 30 s for 9,768 s on a shared node thread.
+local long_wait_calls=0
+local long_wait_sid=session('provider-429-long-wait')
+local long_wait_bot=agentlib.new(long_wait_sid,function() end,'master','master','')
+-- A NON-TERMINAL 429 with a 29 h hint: the class the P0 session was retried on (a terminal GoUsageLimitError is never
+-- retried at all, by the quota rule above, so it could not reproduce the starvation).
+local long_wait_problem='provider_http_429: {"error":{"type":"rate_limit","message":"slow down"}} [retry_after_ms=106000000]'
+provider.complete_with=function() long_wait_calls=long_wait_calls+1; error(long_wait_problem) end
+local long_ok,long_reply=pcall(long_wait_bot.run,long_wait_bot,'a 429 that says 29 h')
+local long_text=tostring(long_reply)
+check(long_wait_calls==1,'a wait beyond the horizon is NOT retried: made '..long_wait_calls..' calls')
+check(long_text:find('provider limit reached, resets in',1,true)~=nil,'the turn says so plainly: '..long_text)
+check(long_text:find('106000000',1,true)==nil,'and never prints raw milliseconds')
+check(provider.exceeds_rate_limit_horizon(106000000) and not provider.exceeds_rate_limit_horizon(30000),'the horizon is 2 min: 29 h is over, a 30 s hint is not')
+check(provider.rate_limit_horizon_message(106000000):find('29.4 h',1,true)~=nil,'the wait is spoken in hours: '..provider.rate_limit_horizon_message(106000000))
+provider.complete_with=nil
+
 print('provider rate-limit recovery ok ('..checks..' checks)')
