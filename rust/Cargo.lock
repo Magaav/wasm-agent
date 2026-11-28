@@ -2947,6 +2947,7 @@ dependencies = [
  "sha2 0.10.9",
  "wa-queue",
  "wa-whatsapp-outbox",
+ "wa-whatsapp-wire",
 ]
 
 [[package]]

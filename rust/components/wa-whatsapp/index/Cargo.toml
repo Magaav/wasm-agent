@@ -14,6 +14,9 @@ publish = false
 # The exact-JID rule is the outbox's: a chat a query names is validated by the same code the send path
 # uses, so "exact JID" means one thing on this node.
 sha2 = "0.10"
+# THE NAME AND TEXT RULES ARE OWNED BY THE WIRE CRATE (whatsapp-names, law 17: one question, one owner).
+# This crate re-exports them; it keeps no copy.
+wa-whatsapp-wire = { path = "../../../wa-whatsapp-wire" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
