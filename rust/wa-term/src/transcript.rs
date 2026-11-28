@@ -168,6 +168,9 @@ pub struct Transcript { pub blocks: Vec<Block>, pub focus: Option<usize>, pub di
     /// Where the last `view` painted the notice, as a 0-based index into the rows it returned
     /// (`None` = no message was showing). It is an overlay on a chat row, never a row of its own.
     notice_row: Option<usize>,
+    /// How many rows the notice balloon covers at the top of the region (0 when none shows): a press
+    /// on any of them is a press on the balloon.
+    notice_rows: usize,
     /// The balloon is up, so the chat has fewer rows than it is used to. The scrollbar decision
     /// is LOCKED while that is true: it is `total > height`, and a balloon that lowered the height
     /// would re-wrap the whole chat at a narrower width - which moves a frozen view by a row and is
@@ -188,7 +191,7 @@ impl Default for Transcript {
             pending_expand: Vec::new(), expand_rows: HashMap::new(), expand_hover: None, copy_hover: None,
             pending_card: Vec::new(), card_rows: HashMap::new(), notice: Notice::default(),
             first_row: isize::MAX, reserved: 0, below_rows: 0,
-            notice_row: None, balloon_up: false, pin_shown: false, pill_row: None }
+            notice_row: None, notice_rows: 0, balloon_up: false, pin_shown: false, pill_row: None }
     }
 }
 
@@ -779,7 +782,7 @@ impl Transcript {
     /// Whether the pointer is on the row the message is painted over: a press there takes the
     /// message away now. The chat under it does not move for it, so the row is the chat's own.
     pub fn on_notice(&self, row: usize) -> bool {
-        self.notice_row.is_some_and(|at| row == at + 1)
+        self.notice_row.is_some_and(|at| row > at && row <= at + self.notice_rows.max(1))
     }
 
     /// Whether the pointer is on the jump-to-bottom pill (its own cells only: the rest of that row
@@ -1024,10 +1027,12 @@ impl Transcript {
     /// used to shift the whole conversation down a row for two seconds, twice per copy).
     pub fn view_at(&mut self, width: usize, height: usize, now: std::time::Instant) -> Vec<String> {
         let (width, height) = (width.max(1), height.max(1));
-        // THE NOTICE TAKES ITS OWN ROWS (Victor today): a balloon at the TOP of the region -
-        // title, dividers, the words - so the chat and the pinned request move DOWN while it
-        // shows, and the space comes back when it expires. Never more than half the region, so a
-        // short window still keeps a chat to look at.
+        // THE NOTICE IS AN OVERLAY (item 5, 28/11): a balloon - title, dividers, the words - drawn OVER
+        // the region's top rows. It used to take rows of its own, which pushed the whole chat down for
+        // its two seconds and pulled it back up after (the owner, copying text). Now the chat is laid
+        // out exactly as it is without it, the balloon covers the top rows for its lifetime, and when
+        // it expires the next frame is that same layout, so the covered rows come back as they were.
+        // Never more than half the region, so a short window still keeps a chat to look at.
         let balloon = { let rows = self.notice_balloon(width, now);
             if rows.len() <= height / 2 { rows } else { Vec::new() } };
         let balloon_rows = balloon.len();
@@ -1039,8 +1044,9 @@ impl Transcript {
         // The rows the last frame gave the pin: the first pass is drawn with them, so a frame that
         // keeps its rows is painted once.
         let expected = self.pin_shown;
-        self.balloon_up = balloon_rows > 0;
-        let mut reserved = balloon_rows + usize::from(expected);
+        // Nothing is reserved for the balloon, so nothing re-wraps or moves for it.
+        self.balloon_up = false;
+        let mut reserved = usize::from(expected);
         let mut shown = self.paint(width, height.saturating_sub(reserved).max(1), reserved);
         let rows = height.saturating_sub(reserved).max(1);
         let pin = if rows >= 2 {
@@ -1058,14 +1064,15 @@ impl Transcript {
             // appears or goes, and it used to recompute the reservation from the pin alone - which
             // dropped the balloon's rows for that frame, drew the chat over them and left
             // `self.reserved` (what a press is measured against) one balloon short.
-            reserved = balloon_rows + usize::from(pin.is_some());
+            reserved = usize::from(pin.is_some());
             shown = self.paint(width, height.saturating_sub(reserved).max(1), reserved);
         }
         let mut top: Vec<String> = Vec::new();
         if let Some(row) = pin { top.push(row); }
         top.truncate(height.saturating_sub(1).min(top.len()));
-        // The chat begins BELOW the balloon and the pin, so that is what a press is measured against.
-        let reserved = top.len() + balloon_rows;
+        // The chat begins below the pin, so that is what a press is measured against (the balloon
+        // reserves nothing: it covers).
+        let reserved = top.len();
         self.reserved = reserved;
         self.pin_shown = !top.is_empty();
         // The way back: the reader is not following the newest output, so a pill says so on the
@@ -1093,12 +1100,19 @@ impl Transcript {
                 self.pill_row = Some(span);
             }
         }
-        // THE BALLOON'S ROWS COME FIRST, above the pin and the chat: that is what pushes them down,
-        // and giving the rows back when it expires is what moves them up again.
         self.notice_row = if balloon_rows > 0 { Some(0) } else { None };
-        let mut view = balloon;
-        view.extend(top);
+        self.notice_rows = balloon_rows;
+        let mut view = top;
         view.extend(shown);
+        // THE OVERLAY: the balloon's rows replace the top rows of the finished frame, and what the
+        // pointer could press on a covered row (a copy icon, an expandable line, a card) is not
+        // pressable while it is covered - a press there lands on the balloon, which takes it away.
+        for (at, row) in balloon.into_iter().enumerate() {
+            if let Some(slot) = view.get_mut(at) { *slot = row } else { view.push(row) }
+            self.copy_rows.remove(&(at + 1));
+            self.copy_right.remove(&(at + 1));
+            self.expand_rows.remove(&(at + 1));
+        }
         view
     }
 
@@ -3290,10 +3304,10 @@ mod tests {
     }
 
     #[test]
-    fn the_notice_balloon_sits_above_the_pin_and_pushes_the_chat_down() {
-        // Victor, 26/11: scrolled up out of the bottom, a copy shifted the WHOLE conversation down a
-        // row for two seconds and back - twice per copy. The message is an overlay now: nothing on
-        // the screen moves for it, before, during or after.
+    fn the_notice_balloon_is_an_overlay_and_moves_no_chat_row() {
+        // Item 5 (28/11): a copy's "Copied" balloon pushed the WHOLE chat down for its lifetime and
+        // pulled it back after. It is an overlay: every row it does not cover is the same bytes during
+        // it, the rows it covers are its own, and after it the covered rows come back as they were.
         let mut t = two_turns();
         t.page(4); // scrolled up: the second request is above the viewport and pins
         let before = settled(&mut t, 40, 10);
@@ -3307,11 +3321,16 @@ mod tests {
         assert!(during[1].contains(BALLOON_TITLE), "the title under it: {during:?}");
         assert!(during[2].contains("Copied 12 characters"), "the words: {during:?}");
         assert!(during[3].contains("\u{2500}"), "and a divider under them: {during:?}");
-        assert!(is_pin(&during[4]), "the pinned request is PUSHED DOWN, not moved away: {during:?}");
-        assert_eq!(during[4], before[0], "and it is the same bytes: {during:?}");
-        assert_eq!(during[8], before[4], "the chat moved down by the balloon's rows: {during:?}");
+        let covered = 4;
+        for at in covered..before.len() {
+            assert_eq!(during[at], before[at], "row {at} is not covered and must not move: {during:?}");
+        }
+        assert_eq!(moved(&before, &during), (0..covered).collect::<Vec<_>>(),
+            "only the covered rows differ: {before:?} / {during:?}");
+        assert!((1..=covered).all(|row| t.on_notice(row)), "a press on any covered row is on the balloon");
 
-        // Two seconds later: the message is gone and the frame is the one from before it, byte for byte.
+        // Two seconds later: the message is gone and the frame is the one from before it, byte for byte -
+        // the covered rows are redrawn exactly as they were.
         let later = now + std::time::Duration::from_millis(NOTICE_MS + 50);
         let after = t.view_at(40, 10, later);
         assert_eq!(after, before, "the frame after it is the frame before it: {after:?}");

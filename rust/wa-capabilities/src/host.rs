@@ -4084,6 +4084,25 @@ struct ConsoleInput {
     opening_scale: f32,
     /// The restore-on-panic hook armed for the opening, put back when it ends.
     opening_hook: Option<crate::screen_guard::PanicRestore>,
+    /// The terminal's mouse reporting is OFF because a panel is open (`mouse_mode`). A panel ignores
+    /// every mouse report (`handle_mouse`), so reporting them only took the terminal's own selection
+    /// away: the /login sign-in link on the page could not be selected until Esc closed it.
+    mouse_released: bool,
+}
+
+/// THE MOUSE WHILE A PANEL IS OPEN (/login's sign-in link, 28/11). The node asks the terminal for mouse
+/// reports (`selection::ENABLE`) so it can draw its own selection over the chat - and while a panel is
+/// open `handle_mouse` drops every one of them. Both together meant nothing on screen could be selected
+/// while a page was up, not the link printed on it and not the transcript above it. So the reports are
+/// switched off for as long as a panel is open and back on when it closes: the terminal's own selection
+/// works on the page, and nothing a click used to do is lost (a click did nothing there). Answers the
+/// sequence to write, or None when the terminal already has the right mode.
+fn mouse_mode(released: bool, panel_open: bool) -> Option<&'static str> {
+    match (released, panel_open) {
+        (false, true) => Some(crate::selection::DISABLE),
+        (true, false) => Some(crate::selection::ENABLE),
+        _ => None,
+    }
 }
 
 /// A mouse selection over the chat area: where the drag started and where it is, in screen cells, the
@@ -4427,8 +4446,12 @@ fn layout_frame(state: &mut ConsoleInput) -> String {
         }
         state.transcript.clean();
     }
+    if state.editor.is_none() { return frame }
+    let panel_open = state.panel.is_some();
+    let toggle = mouse_mode(state.mouse_released, panel_open);
+    if toggle.is_some() { state.mouse_released = panel_open; }
     let Some(editor) = state.editor.as_ref() else { return frame };
-    let frame = frame + &match state.panel {
+    let frame = toggle.unwrap_or("").to_string() + &frame + &match state.panel {
         Some(_) => state.transcript.panel_render(),
         None => state.transcript.editor_render(),
     };
@@ -4620,6 +4643,16 @@ fn repaint_if_due() {
 #[cfg(test)]
 mod repaint_tests {
     use super::*;
+
+    /// /login's sign-in link: an open panel gives the terminal its own selection back (mouse reports
+    /// off), closing it takes the reports back on, and a frame that changes nothing writes nothing.
+    #[test]
+    fn a_panel_releases_the_mouse_and_closing_it_takes_it_back() {
+        assert_eq!(mouse_mode(false, true), Some(crate::selection::DISABLE), "a panel opens: reports off");
+        assert_eq!(mouse_mode(true, true), None, "still open: nothing written again");
+        assert_eq!(mouse_mode(true, false), Some(crate::selection::ENABLE), "it closes: reports back on");
+        assert_eq!(mouse_mode(false, false), None, "no panel, reports on: nothing to write");
+    }
 
     /// Item G: the debounce itself - NOT due at the moment of the resize nor 149 ms later, due at
     /// 150 ms and after. A drag of the window edge arrives as dozens of resizes and must paint once.
@@ -6388,6 +6421,7 @@ pub fn restore_input() {
         // have (docs/TERMINAL.md, "Giving the terminal back").
         finish_opening(&mut state);
         if state.editor.is_some() { let _ = crate::tty::write(&format!("\x1b[?2004l{}", crate::selection::DISABLE)); }
+        state.mouse_released = false;
         state.selection = None;
         state.mouse_pending.clear();
         state.editor = None;
