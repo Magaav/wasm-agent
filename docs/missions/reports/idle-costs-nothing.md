@@ -50,42 +50,35 @@ compile **once**, hash **once**, and run the body three times; editing the modul
 runs the new body. That is the brief's test for (a), and it fails on main by construction — there is no cache
 there and `DOFILE_COMPILES` does not exist.
 
-## (b) The double open on a `run` call - MEASURED, cause narrowed to the caller
+## (b) The double open on a `run` call - FIXED, one open per call
 
-One `run` call for a trivial script (`return 1+1`), with a code-mode artifact installed in a scratch home and an
-env-gated trace at the seam (`WA_CODEMODE_TRACE_OPENS`), opened the component **twice**:
+MEASURED BEFORE: one `run` call with the script `return 1+1` opened the code-mode component TWICE, as two
+different sessions - `open A, advance A, open B, advance B, finish B, advance A, finish A`. Each open is 15-21
+ms of QuickJS boot inside the guest, paid twice for one call.
 
-    open A, advance A, open B, advance B, finish B, advance A, finish A
+THE CAUSE, named by tracebacks: the code-mode fence in `lua/core/tools.lua` turned the model's `run` call
+into the one-line script `tools.run({...})` - and that script dispatched `run` again, which drove the same
+script a second time. The fence already skipped `codemode`; `run` is the same door and was not on the list.
 
-Two DIFFERENT sessions (`2b4795d8…` and `884d2a69…`), so this is not one loop retrying - two loops ran,
-interleaved. That reproduces the 23/11 count of two opens per call, and it is measured, not inferred.
+THE FIX, in the shape the review asked for: no dedupe and no second owner. `run` joins `DIRECT_ONLY` in
+`lua/core/codemode.lua` with its reason, and the fence decision is now a named predicate,
+`tools.fence_wraps(name, ctx)`, which checks that table BEFORE the connector rule, so the door cannot be
+wrapped by either route. `DIRECT_ONLY` already held `codemode`, `tool_call`, `subagent` and others; `run` was
+simply missing from it.
 
-WHERE IT COMES FROM. A traceback at the loop entry (`debug.traceback` in `component_run`) shows both
-invocations arriving from the same place: `lua/core/codemode.lua:1478`, the `pcall(component_run, ...)` inside
-`run_script`, called from `run_script` (`:1363`) which `M.run` calls once (`:1500`). The loop has a single call
-site, and so does `run_script`. So the second loop is not the loop and not its parent: the TOOL CALL is
-dispatched twice. That is one level above where the 23/11 report stopped looking.
+MEASURED AFTER (same binary, scratch home, prompt): **1 open**, one session, tool answer unchanged (`2`).
 
-AND ONE SUSPECT IS OUT: `sandbox_host::available()` - what the router asks before routing - hashes the artifact
-and does not instantiate, so the availability probe is not the second open.
+THE ROW: `scripts/test-codemode-run-once.lua` - the door is direct-only with its reason written down, the
+fence returns false for `run` and `codemode` (including nested), and a connector is STILL wrapped, which is
+the half that fails if someone switches the fence off instead of narrowing it. 6 checks, 0 failed, 0 skipped.
+On main it cannot pass: `tools.fence_wraps` does not exist there.
 
-ONE LEVEL HIGHER, MEASURED: a traceback at `M.run` (`codemode.lua:1493`) shows BOTH invocations arriving from
-`lua/core/tools.lua:3416` - the `pcall(dispatch, ...)` inside `M.dispatch`. So the tool call reaches
-`M.dispatch` twice: the agent loop dispatches the same `run` call twice, and each dispatch drives a whole
-script (two sessions, as the trace shows). The seam, the loop and `run_script` are each entered once per
-dispatch; the duplication is in the dispatcher's caller.
-NOT FIXED, deliberately. Which of the two dispatches is redundant decides what to delete, and that is a
-behaviour question about the agent loop (a preview pass? a re-dispatch after a yielded `advance`?), not a
-performance one; getting it wrong drops a tool call. The next probe is a traceback at `M.run` and at
-tools.lua's
-`run`/`codemode` branch - the traces this change adds (`WA_CODEMODE_TRACE_OPENS`) name the caller in one run.
+RULED OUT: `sandbox_host::available()` hashes the artifact and does not instantiate.
 
-THE BUILD, for whoever runs it: the prepared asset directory is the checkout's
-`.git/codemode-assets/pi-1.2.0-quickjs-3.6.2/`, and `node scripts/codemode-build.mjs build <tree>` resolves it
-from Git metadata (here `~/.wasm-agent/build/target/wt-idle-<hash>/release/wa`). A plain `cargo build` refuses
-without assets; `WA_CODEMODE_ALLOW_EMPTY=1` is for artifacts not meant to run code mode. The component itself
-goes into the scratch home with `WA_COMPONENTS_DIR=<scratch>/home/.wasm-agent/components bash
-scripts/build-components.sh codemode` - without it the node falls back to the native loop and nothing opens.
+TO REPRODUCE: build with the prepared assets (`node scripts/codemode-build.mjs build <tree>`), install the
+component into the scratch home (`WA_COMPONENTS_DIR=<scratch>/home/.wasm-agent/components bash
+scripts/build-components.sh codemode` - without it the node silently uses the native loop), and run one turn
+with a trivial `run` call; the seam's `WA_CODEMODE_TRACE_OPENS` prints each op.
 ## (c) A warm QuickJS instance or snapshot — skipped, with the reason
 
 Skipped deliberately. Code mode runs **model-authored code**, and the surface in front of it is exactly the

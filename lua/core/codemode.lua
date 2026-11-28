@@ -141,6 +141,7 @@ local M={}
 -- outside would refuse (binding, role, managed capability, operator gate) refuses inside with the same
 -- text, because it reaches the same dispatcher.
 local DIRECT_ONLY={
+ run='it IS the code-mode door: wrapping a run call in a script makes the script call tools.run, and the same script then runs a second time - measured 28/11 as two sessions and two component opens for one call',
  codemode='a script does not nest: a second sandbox inside the first would hide one effect stream behind another',
  tool_call='the outer facade pins definitions into this session\'s loadout; a script calls await tools.<name>(args) directly instead',
  tool_search='the outer facade pins definitions into this session\'s loadout; searchTools answers the same question inside without changing it',
