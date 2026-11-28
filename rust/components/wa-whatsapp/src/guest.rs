@@ -1807,6 +1807,53 @@ async fn backfill_names(announced: &mut bool) {
     }
 }
 
+// ---- the group names the index is still missing (whatsapp-names, item 4) ---------------------------
+// A group's title reaches the index two ways: a message that carries it, and a metadata fetch when an alert is
+// due. A group that never sent a message carrying its subject and never raised an alert had NO name, and no
+// round went looking for it - `subjects_missing` was written for this and nothing called it. This is that round:
+// once a minute, while connected, a few metadata fetches for the groups the index holds without a title.
+// Bounded, so a phone with two hundred groups is asked a handful at a time, not in one burst.
+const SUBJECTS_EVERY: Duration = Duration::from_secs(60);
+const SUBJECTS_PER_TICK: usize = 5;
+
+struct SubjectRun {
+    next_at: Instant,
+}
+
+impl SubjectRun {
+    fn new() -> SubjectRun {
+        SubjectRun { next_at: Instant::now() }
+    }
+}
+
+async fn subject_tick(state: &mut SubjectRun, connected: bool) {
+    if !connected || Instant::now() < state.next_at {
+        return;
+    }
+    state.next_at = Instant::now() + SUBJECTS_EVERY;
+    let Some(client) = CLIENT.with(|c| c.borrow().clone()) else { return };
+    let missing = match index::subjects_missing(&IndexKv).await {
+        Ok(list) => list,
+        Err(reason) => {
+            say!("index: group names unreadable reason={reason}");
+            return;
+        }
+    };
+    let mut named = 0usize;
+    for chat in missing.iter().take(SUBJECTS_PER_TICK) {
+        let Ok(jid) = chat.parse::<whatsapp_rust::Jid>() else { continue };
+        // Best effort: a group the phone will not describe stays nameless and is asked again on a later pass.
+        let subject = client.groups().get_metadata(&jid).await.map(|meta| meta.subject).unwrap_or_default();
+        if !subject.is_empty() && index::set_subject(&IndexKv, chat, &subject).await.is_ok() {
+            named += 1;
+        }
+    }
+    if named > 0 {
+        // Counts only: never a title or a JID in a log line.
+        say!("index: group names: {named} group(s) given their subject, {} still missing", missing.len().saturating_sub(named));
+    }
+}
+
 // ---- the address book <-> `@lid` join ----------------------------------------------------------
 // The phone keys a saved contact by its phone number and WhatsApp journals the chat with that person
 // under their `@lid` (15/11: `contacts({q:"Laura <3"})` found nothing although the name was synced).
@@ -3051,7 +3098,7 @@ async fn main_loop(language: &str, post: &posting::PostConfig, index: &IndexConf
     // When the next heal round may ask the phone (heal_tick).
     let mut heal_at = Instant::now();
     // When the next subject round may ask the phone (subjects_tick).
-    let mut subjects_at = Instant::now();
+    let mut subjects = SubjectRun::new();
     loop {
         for notice in INBOX_MUTATIONS.with(|m| std::mem::take(&mut *m.borrow_mut())) {
             apply_notice(notice).await;
@@ -3086,6 +3133,10 @@ async fn main_loop(language: &str, post: &posting::PostConfig, index: &IndexConf
         // journals under a `@lid`: a saved name reaches the chat it belongs to whichever key it has.
         if index.enabled {
             alias_tick(&mut aliases).await;
+        }
+        // The group names still missing (item 4): metadata fetches, bounded per pass.
+        if index.enabled {
+            subject_tick(&mut subjects, bot() == outbox::Bot::Connected).await;
         }
         // Then the past: one history sync per tick, bounded by its budget (`history.rs`), so a relink
         // cannot starve the pipeline it arrived in.
