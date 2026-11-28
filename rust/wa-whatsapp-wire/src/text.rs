@@ -58,6 +58,40 @@ pub fn fold(text: &str) -> String {
 /// It lives beside [`fold`] for the reason this module exists: the node rebuilds a restored month, and a
 /// second copy of the name comparison in one crate only is how a restored chat stops answering to the
 /// name the operator saved.
+/// The emoticons people type in place of an emoji, each with the emoji it stands for (whatsapp-names, item 3).
+///
+/// The operator types `<3` because a keyboard has no heart, while the phone shows the contact with the heart
+/// emoji. A name compared without this table matches only when both sides were typed the same way. The table
+/// is deliberately short: each entry is an emoticon nobody types for any other reason, so mapping it cannot
+/// turn an ordinary word into a different name.
+pub const EMOTICONS: &[(&str, &str)] = &[
+    ("<3", "\u{2764}"),
+    (":-)", "\u{1f642}"),
+    (":)", "\u{1f642}"),
+    (":-(", "\u{1f641}"),
+    (":(", "\u{1f641}"),
+    (":-d", "\u{1f600}"),
+    (":d", "\u{1f600}"),
+    (";-)", "\u{1f609}"),
+    (";)", "\u{1f609}"),
+    (":-p", "\u{1f61b}"),
+    (":p", "\u{1f61b}"),
+    (":*", "\u{1f618}"),
+];
+
+/// Replace each emoticon by its emoji, matched whole (an emoticon glued to a word is still one: `ana<3`).
+/// Lowercase first, so `:D` and `:d` are the same face. The table lists each long form before its short
+/// one, so `:-)` is never read as `:-` and a stray `)`.
+pub fn emoticons_to_emoji(text: &str) -> String {
+    let mut out = text.to_lowercase();
+    for (emoticon, emoji) in EMOTICONS {
+        if out.contains(emoticon) {
+            out = out.replace(emoticon, &format!(" {emoji} "));
+        }
+    }
+    out
+}
+
 pub fn name_key(text: &str) -> String {
     let folded = fold(text);
     let key = folded.split_whitespace().filter(|token| !token.chars().any(is_emoji)).collect::<Vec<_>>().join(" ");
@@ -66,6 +100,50 @@ pub fn name_key(text: &str) -> String {
     } else {
         key
     }
+}
+
+/// The WORDS of a name, emoji included: what a word-by-word match compares (whatsapp-names, item 2).
+pub fn name_words(text: &str) -> Vec<String> {
+    let folded = fold(&emoticons_to_emoji(text));
+    let mut out: Vec<String> = Vec::new();
+    for word in folded.split_whitespace() {
+        // The variation selector that follows a heart is not a word of its own.
+        let word: String = word.chars().filter(|ch| *ch != '\u{fe0f}').collect();
+        if !word.is_empty() && !out.contains(&word) {
+            out.push(word);
+        }
+    }
+    out
+}
+
+/// How many of the QUERY's words appear among the words of all these names, and how many words it has.
+///
+/// A chat has several names - the one the operator saved, the contact's own profile name, its push name, a
+/// group's title - and the operator types a mix of them: the first name he saved and the surname from the
+/// profile. A whole-phrase match finds neither, so each query word is looked for across every name of the
+/// chat, and the caller ranks by how many matched. A word matches by its start (`sou` finds `souza`),
+/// because a reader types the start of a name; an emoji must be present as that emoji.
+pub fn words_found(query: &str, names: &[&str]) -> (usize, usize) {
+    let wanted = name_words(query);
+    if wanted.is_empty() {
+        return (0, 0);
+    }
+    let mut have: Vec<String> = Vec::new();
+    for name in names {
+        for word in name_words(name) {
+            if !have.contains(&word) {
+                have.push(word);
+            }
+        }
+    }
+    let found = wanted
+        .iter()
+        .filter(|word| {
+            let emoji = word.chars().any(is_emoji);
+            have.iter().any(|candidate| if emoji { candidate == *word } else { candidate.starts_with(word.as_str()) })
+        })
+        .count();
+    (found, wanted.len())
 }
 
 /// One entry of a folding table, or the character itself when the table has no opinion (`?`).
@@ -270,6 +348,42 @@ mod tests {
         // name comparison drops it.
         assert_eq!(fold("Laura ❤️").trim(), "laura ❤️");
     }
+
+    #[test]
+    fn an_emoticon_matches_the_emoji_it_stands_for() {
+        // whatsapp-names item 3: "<3" did not match the heart. Scratch names only.
+        // name_key is unchanged (a literal `<3` still folds to ` 3`); the emoticon lives in the WORD comparison.
+        assert_eq!(name_key("Laura <3"), "laura 3");
+        assert_eq!(name_words("Zelda <3"), name_words("Zelda \u{2764}\u{fe0f}"), "word by word too");
+        assert_eq!(name_words("Zelda :D"), name_words("zelda :d"), "a face is the same face in either case");
+        assert_eq!(name_words("ana<3"), vec!["ana".to_string(), "\u{2764}".to_string()], "glued to a word it is still an emoticon");
+        // The table must not touch an ordinary word or a bare digit.
+        assert_eq!(name_key("Dorothea"), "dorothea");
+        assert_eq!(name_key("Equipe 3"), "equipe 3");
+    }
+
+    #[test]
+    fn an_accent_typed_without_it_still_finds_the_name() {
+        // whatsapp-names item 3, the untested half: "joao" finds the name with the tilde.
+        assert_eq!(name_key("Jo\u{e3}o"), name_key("joao"));
+        assert_eq!(words_found("joao", &["Jo\u{e3}o Teste"]), (1, 1));
+        assert_eq!(words_found("JOAO teste", &["Jo\u{e3}o Teste"]), (2, 2), "capitals already worked and still do");
+    }
+
+    #[test]
+    fn a_two_word_name_matches_word_by_word_across_every_name_of_the_chat() {
+        // whatsapp-names item 2: a two-word query found nothing although each word matched alone, because
+        // the first word lived in the saved name and the second in the profile name. Scratch names only.
+        let names = ["Zelda", "Zelda Exemplo", "zel"];
+        assert_eq!(words_found("zelda exemplo", &names), (2, 2), "both words, from two different names");
+        assert_eq!(words_found("zel exe", &names), (2, 2), "a word matches by its start");
+        assert_eq!(words_found("zelda outra", &names), (1, 2), "one of two is a partial match the caller ranks lower");
+        assert_eq!(words_found("nada", &names), (0, 1));
+        assert_eq!(words_found("", &names), (0, 0), "an empty query matches nothing by itself");
+        assert_eq!(words_found("zelda <3", &["Zelda \u{2764}\u{fe0f}"]), (2, 2), "an emoticon in the query finds the emoji");
+        assert_eq!(words_found("zelda <3", &["Zelda"]), (1, 2), "the heart is a word this name does not have");
+    }
+
 
     #[test]
     fn a_restore_writes_the_same_token_keys_the_component_would_have() {

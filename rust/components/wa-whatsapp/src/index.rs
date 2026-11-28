@@ -762,7 +762,16 @@ impl ChatCard {
             if candidate.is_empty() {
                 return;
             }
-            let mut score = if candidate == query {
+            // The same WORDS, emoticons read as the emoji they stand for, is the same name too: `Zelda <3`
+            // and the heart the phone shows (whatsapp-names item 3). A literal `<3` saved name still matches
+            // `Laura 3` through `name_key` above, which is unchanged.
+            let same_words = {
+                let (mut a, mut b) = (record::name_words(text), record::name_words(folded));
+                a.sort();
+                b.sort();
+                !a.is_empty() && a == b
+            };
+            let mut score = if candidate == query || same_words {
                 3
             } else if candidate.starts_with(&query) {
                 2
@@ -802,6 +811,20 @@ impl ChatCard {
         }
         for number in &self.numbers {
             consider(number, number, "number");
+        }
+        // WORD BY WORD, ACROSS EVERY NAME OF THE CHAT (whatsapp-names item 2). A two-word query whose first word
+        // is in the saved name and whose second is in the profile name matched no single name above, so it
+        // answered nothing. When every word of the query is found among all the names, that is a match - ranked
+        // as `partial` (1), below a whole-name match, so a chat whose ONE name is the whole query still wins.
+        if best.is_none() && record::name_words(folded).len() > 1 {
+            let mut names: Vec<&str> = self.names.iter().map(|entry| entry.name.as_str()).collect();
+            if !self.subject.is_empty() {
+                names.push(self.subject.as_str());
+            }
+            let (found, wanted) = record::words_found(folded, &names);
+            if wanted > 0 && found == wanted {
+                best = Some((1, best_shown.to_string(), "words"));
+            }
         }
         best
     }
@@ -1949,7 +1972,10 @@ async fn ranked<S: Store>(store: &S, query: &str) -> Result<Vec<(u8, ChatCard, S
 /// The same ranking over cards already in hand: `contacts` reads them once, so the count it reports
 /// and the list it answers come from one scan, not two.
 fn rank(list: &[ChatCard], query: &str) -> Vec<(u8, ChatCard, String, &'static str)> {
-    let folded = record::fold(query);
+    // The query is handed over UNFOLDED: `match_score` compares through `name_key`/`name_words`, which fold it
+    // themselves - and which read emoticons first. Folding here turned `<3` into two separators before the
+    // emoticon table could see it, so `Zelda <3` searched for `zelda` alone (whatsapp-names item 3).
+    let folded = query.trim().to_string();
     let mut matches: Vec<(u8, ChatCard, String, &'static str)> = Vec::new();
     for card in list {
         if let Some((score, matched, source)) = card.match_score(&folded) {
