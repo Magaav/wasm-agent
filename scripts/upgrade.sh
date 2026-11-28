@@ -21,6 +21,8 @@
 # an upgrade started from a shell that carries GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE (a git hook hands them to every
 # child) would resolve somebody else's repository as its ROOT. scripts/lib/git-env.sh is the one owner; the clear
 # runs before this script's FIRST git call, which the row scripts/test-installer-clears-git-env.sh asserts.
+# CLEAR THE VERDICT BEFORE ANYTHING IS SOURCED (moved above git-env.sh, 8674613d8 / 94e9a5e9c): an inherited verdict must not survive any load.
+unset WA_ANCESTRY_REUSED WA_ANCESTRY_WHY
 . "$(cd "$(dirname "$0")/.." && pwd)/scripts/lib/git-env.sh" && wa_git_isolate
 set -uo pipefail
 
@@ -29,7 +31,6 @@ set -uo pipefail
 # record with a commit of the caller's choice on any path where the verdict never ran - a refusal that exits early, a
 # first install, a candidate that cannot report itself. They are cleared here, BEFORE anything is sourced, and never
 # exported, so no caller can hand this script an answer.
-unset WA_ANCESTRY_REUSED WA_ANCESTRY_WHY
 
 for required in dirname date mkdir sed tr wc uname; do
   command -v "$required" >/dev/null 2>&1 || { printf 'upgrade: shell_environment_missing:%s; no installation attempted\n' "$required" >&2; exit 127; }
