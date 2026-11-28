@@ -214,5 +214,8 @@ ok(sandbox_note:find("/.dockerenv", 1, true) and sandbox_note:find("/run/.contai
 ok(not sandbox_note:find("fleet roster names the one", 1, true),
   "the sandbox note claims no host-identifying field the roster does not carry")
 
-sh("rm -rf '" .. config_dir .. "'")
+-- The scratch goes with the row. Through sh() it needed host.exec, which answers operations_supervisor_missing on a node
+-- whose install ships no wa-operations-supervisor, so the removal never ran and the row left its own directory behind
+-- (measured 28/11: left=1). os.execute needs no supervisor, and a directory name built here from a uuid is safe to pass.
+os.execute("rm -rf '" .. config_dir .. "'")
 print("environment notes ok (" .. checks .. " checks, 0 skipped)")

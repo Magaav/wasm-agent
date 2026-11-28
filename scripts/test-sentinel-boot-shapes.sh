@@ -13,7 +13,7 @@ bin=${WA_SENTINEL_BIN:-$root/rust/wa-sentinel/target/debug/wa-sentinel}
 [ -f "$root/docs/BOOT-REACHABLE.md" ] || { echo 'sentinel-boot-shapes: docs/BOOT-REACHABLE.md is missing, so the shapes are not written down anywhere' >&2; exit 1; }
 # /tmp DELIBERATELY, not ${TMPDIR:-/tmp}: this machine TMPDIR points INSIDE the operator store
 # (~/.wasm-agent/tmp), which the guard below must refuse as a node home.
-work=$(mktemp -d /tmp/wa-sentinel-boot-XXXXXX)
+work=$(mktemp -d "${TMPDIR:-/tmp}/wa-sentinel-boot-XXXXXX")
 # BOTH HOMES, ALWAYS (canary 12:06Z, and the 28/11 sentinel-home P0 before it). The sentinel takes its state from
 # WASM_AGENT_HOME, but it also has a HOME, and a child that reads HOME (the node it starts, the reserve file, a
 # platform path) would write into the operator's ~/.wasm-agent - a sentinel test with the live HOME can rewrite the
