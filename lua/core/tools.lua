@@ -96,6 +96,9 @@ local REMOTE_OWN = { node = true, capability = true, args = true }
 -- ONE LOAD, NOT ONE PER CALL: dofile re-executes the file, and asking it inside the bash branch (a 2 000-line
 -- module) is a cost paid on every command - including the one a stop is interrupting.
 local pending_native = dofile('lua/core/codemode_pending.lua')
+-- The code-mode module, loaded ONCE. `fence_wraps` asks it on every dispatch, and asking it with `dofile`
+-- re-executed the whole module per tool call (cost, and module-level state reset each time). Review, 28/11.
+local codemode_lib = dofile('lua/core/codemode.lua')
 local PEER_FIELD_SUPPORT = { bash = { 'stdin' }, operation = { 'stdin' }, grep = { 'context' } }
 local REMOTE_EXAMPLE = '{"node":"<name>","capability":"bash","command":"ls -la"}'
 
@@ -1741,7 +1744,7 @@ end
 local function fence_wraps(name, ctx)
   if name == nil then return false end
   return codemode_policy.enforced(ctx) and not (ctx and ctx.codemode_nested)
-    and not dofile('lua/core/codemode.lua').DIRECT_ONLY[name]
+    and not codemode_lib.DIRECT_ONLY[name]
 end
 M.fence_wraps = fence_wraps
 
