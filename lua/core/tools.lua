@@ -1802,7 +1802,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
   -- the same script a second time (measured 28/11: two sessions, two component opens, per call).
   if fence_wraps(name, ctx) then
     local wrap = codemode_policy.connector(name)
-    if not wrap and ctx.tool_call_id ~= nil and ctx.tool_call_name == name and not dofile('lua/core/codemode.lua').DIRECT_ONLY[name] then
+    if not wrap and ctx.tool_call_id ~= nil and ctx.tool_call_name == name and not codemode_lib.DIRECT_ONLY[name] then
       for _, schema in ipairs(M.all(role, ctx)) do
         if schema['function'] and schema['function'].name == name then wrap = true; break end
       end
