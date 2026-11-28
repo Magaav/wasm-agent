@@ -1498,7 +1498,9 @@ local TOOL_CALL_COLUMNS="id,seq,session_id,role,tool_call_id,tool_name,tool_call
 -- So a caller that reads rows to REPLAY them says `view='transcript'` and gets the columns it uses.
 -- The two columns are still read by the callers that want them: this is an allow-list for the hot
 -- path, not a change to the row.
-local TRANSCRIPT_COLUMNS="id,seq,session_id,role,content,images,tool_calls,tool_call_id,tool_name,tokens,ms,ok,debug,created_at,reasoning,phase"
+-- `reasoning_items` is read here because a replay SENDS it: the Messages route's signed thinking blocks
+-- must go back with their assistant turn (lua/core/adapters/anthropic_messages.lua).
+local TRANSCRIPT_COLUMNS="id,seq,session_id,role,content,images,tool_calls,tool_call_id,tool_name,tokens,ms,ok,debug,created_at,reasoning,phase,reasoning_items"
 function M.session_messages(session_id, opts)
   opts = opts or {}
   local limit = opts.limit or 200
@@ -1534,6 +1536,10 @@ function M.session_messages(session_id, opts)
     row.tool_calls = json.decode(row.tool_calls)
     if opts.view~='tool_calls' and row.trace ~= nil then row.trace = json.decode(row.trace) end
     if row.images then row.images = decode(row.images) end
+    if opts.view=='transcript' then
+      local items = type(row.reasoning_items) == "string" and row.reasoning_items ~= "" and decode(row.reasoning_items) or nil
+      row.reasoning_items = type(items) == "table" and items or nil
+    end
     -- An older row has `{}` rather than a summary, and `{}` decodes to an empty table
     -- that is truthy in Lua - so turn it into nil here. Otherwise every turn written
     -- before this column existed would claim a diff topic and render an empty one.

@@ -208,18 +208,37 @@ local function code_page(row, io, lines)
   })
 end
 
+-- A link as page lines: the WHOLE link, cut into pieces no wider than a panel row, so nothing is clipped
+-- with an ellipsis (a panel row longer than the screen is cut at its edge). Joined, the pieces are the
+-- link, byte for byte.
+function M.link_lines(url, width)
+  url = tostring(url or '')
+  width = math.max(16, math.floor(tonumber(width) or balloon.WIDTH) - 2)
+  local lines = {}
+  for at = 1, #url, width do lines[#lines + 1] = url:sub(at, at + width - 1) end
+  return lines
+end
+
+-- THE SIGN-IN LINK IS USABLE WITHOUT LEAVING THE PAGE (28/11, the owner had to press Esc to copy it):
+-- it goes on the clipboard the moment it is shown (`io.copy`: OSC 52, the way every copy in this
+-- console works), the page says so, and the page shows it whole, so it can also be selected right there
+-- (the console gives the terminal its own selection back while a page is open). It is still printed
+-- into the transcript as well, for the scrollback.
 local function sign_in(row, io)
   local started, problem = vault.anthropic_login_start()
   if not started or type(started.url) ~= 'string' then
     return outcome(CROSS .. ' Could not start the sign-in: ' .. tostring(problem))
   end
-  -- The link is too long for a box line, so it is printed whole, where it can be copied.
+  local copied = type(io.copy) == 'function' and io.copy(started.url) == true
   if io.print then io.print('Open this link in a browser and sign in to Claude:\n' .. started.url) end
-  return code_page(row, io, {
-    '1. Open the sign-in link printed above this box, in any browser.',
-    '2. Sign in with your Claude Pro/Max account and approve.',
-    '3. Anthropic shows a code: copy it and paste it here.',
-  })
+  local lines = { copied and (CHECK .. ' Sign-in link copied to the clipboard - paste it into any browser.')
+    or 'Open this sign-in link in any browser (select it below):' }
+  local width = math.min(balloon.width(), 120)
+  for _, piece in ipairs(M.link_lines(started.url, width)) do lines[#lines + 1] = piece end
+  lines[#lines + 1] = ''
+  lines[#lines + 1] = '1. Sign in with your Claude Pro/Max account and approve.'
+  lines[#lines + 1] = '2. Anthropic shows a code: copy it and paste it here.'
+  return code_page(row, io, lines)
 end
 
 local function switch_account(row, account)

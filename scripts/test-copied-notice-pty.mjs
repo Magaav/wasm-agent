@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // THE COPY NOTICE, IN A REAL TERMINAL (copied-notice-floats, Victor today).
 //
-// "Copied N characters" is a BALLOON at the top of the TUI: a title, dividers, the words centred - and it
-// RESERVES its rows, pushing the chat and the pinned last message down while it shows and giving the space
-// back when it goes. This row drives the real binary in a real pty (a PRIVATE tmux server), makes a copy
+// "Copied N characters" is a BALLOON at the top of the TUI: a title, dividers, the words centred - drawn as
+// an OVERLAY (item 5, 28/11): it covers the top rows while it shows, NO chat row moves for it, and when it
+// goes the covered rows are drawn back exactly as they were. (It used to reserve its rows and push the
+// whole chat down for its lifetime.) This row drives the real binary in a real pty (a PRIVATE tmux server), makes a copy
 // happen the way a reader makes one (a press on a code fence's icon), and reads the screen.
 //
 // MEASURED first, because it shaped the fixture: a DRAFT copy (type, ctrl+a, ctrl+c) raises no notice at
@@ -116,9 +117,12 @@ try {
   check('and its frame is drawn: a divider above the title and one under the words',
     title > 0 && divider(during[title - 1]) && /^[\u2500\s]+$/.test(during[words + 1] || ''),
     `above: ${JSON.stringify(during[title - 1])}, below: ${JSON.stringify(during[words + 1])}`);
-  check('and the chat below it moved down by the balloon\'s rows',
-    during.filter((row, at) => at >= 4 && before[at - 4] === row).length > 2,
-    'the chat is four rows lower while the balloon shows');
+  // THE OVERLAY: every chat row below the balloon's four is the same row it was - nothing moved down.
+  const chatRows = [];
+  for (let at = 4; at <= Math.min(iconRow + 2, before.length - 1); at++) chatRows.push(at);
+  const movedRows = chatRows.filter(at => during[at] !== before[at]);
+  check('and no chat row under it moved: the balloon is an overlay', chatRows.length > 2 && movedRows.length === 0,
+    movedRows.length ? 'moved: ' + movedRows.map(at => at + ' ' + JSON.stringify(before[at]) + ' -> ' + JSON.stringify(during[at])).join('; ') : chatRows.length + ' rows unchanged');
 
   // ITS OWN EXPIRY IS THE SIGNAL: the notice holds for a fixed time by design, and this row used to
   // sleep past it. It now waits for the words to be GONE, so the check is about the behaviour and
@@ -127,6 +131,9 @@ try {
   const after = screen();
   check('and the space comes back when it expires', !after.some(r => /Copied \d+ characters?/.test(r)),
     'the notice is gone');
+  const covered = [0, 1, 2, 3].filter(at => after[at] !== before[at]);
+  check('and the rows it covered are drawn back exactly as they were', covered.length === 0,
+    covered.map(at => at + ' ' + JSON.stringify(before[at]) + ' -> ' + JSON.stringify(after[at])).join('; '));
 } catch (error) {
   console.error('\nFAIL test-copied-notice-pty: ' + (error && error.message ? error.message : error));
   status = 1;

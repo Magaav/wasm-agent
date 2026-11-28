@@ -1100,18 +1100,24 @@ function M.run(argv)
   -- The id on the clipboard: OSC 52, which every terminal this CLI runs in understands and which needs no
   -- `wl-copy` beside it (the link click already copies this way). The base64 is the session's own id, so
   -- nothing but an id can ever be put there.
-  local function copy_id(id)
-    id = tostring(id or "")
-    if id == "" then return false end
-    local encoded = memory.base64_encode(id)
+  -- Any text on the clipboard the same way (the /login sign-in link uses it too): OSC 52, then the notice.
+  local function copy_text(text)
+    text = tostring(text or "")
+    if text == "" then return false end
+    local encoded = memory.base64_encode(text)
     view:control("\27]52;c;" .. encoded .. "\7")
     -- THE SAME NOTICE THE CLICK USES (the brief: the line confirms "copied", using the copied-notice):
     -- the host notice row, not a transcript line - a copy must not push the conversation down, and
     -- both ways of copying say the same sentence.
     if host and host.editor_notice then
-      pcall(host.editor_notice, string.format("Copied (%d characters)", #id))
+      pcall(host.editor_notice, string.format("Copied (%d characters)", #text))
     end
     return true
+  end
+  local function copy_id(id)
+    id = tostring(id or "")
+    if id == "" then return false end
+    return copy_text(id)
   end
   -- Rename through the panel's own field, then the ledger: the title is what every list shows.
   local function rename_session(id)
@@ -1394,6 +1400,8 @@ function M.run(argv)
       local flow = line == "/login" and manager.login_cli or manager.provider_cli
       local done, problem = pcall(flow, {
         print = ui.print, show = ui.show,
+        -- Only a live console has a clipboard to write to: a pipe would get the escape as text.
+        copy = function(text) return view.live and copy_text(text) or false end,
         paint = function(text, role) return cli_view.paint(text, role, view.live) end,
       })
       refresh_model()

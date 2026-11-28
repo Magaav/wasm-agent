@@ -1568,6 +1568,7 @@ function M:build_context()
   -- boundary, but this keeps a rebuilt context valid regardless.
   local started = false
   local replay_reasoning = provider.reasoning(self.model).replay
+  local replay_items = provider.replays_items()
   -- A row written before the repair above existed: an assistant call with no name, and a tool result
   -- with an empty name. The provider refuses that with a 400 on *every* later request, so the thread
   -- could only be resumed by fixing the view it is sent. Renamed here, not dropped: the arguments and
@@ -1585,6 +1586,11 @@ function M:build_context()
       -- Full text or nothing. `provider.reasoning` documents why a partial replay (a
       -- "window") is a cache-hostile change to a message already sent, not an option.
       if replay_reasoning then message.reasoning_content = row.reasoning or "" end
+      -- The signed thinking blocks the reply came with, exactly as the round that produced them sent
+      -- them back: the same bytes in the rebuilt prefix, so the cache keeps it.
+      if replay_items and type(row.reasoning_items) == "table" and #row.reasoning_items > 0 then
+        message.reasoning_items = row.reasoning_items
+      end
       if type(row.tool_calls) == "table" and #row.tool_calls > 0 then
         local repaired_calls, call_repairs = provider.repair_calls(row.tool_calls)
         message.tool_calls = repaired_calls
@@ -3641,6 +3647,12 @@ function M:run_body(text, images)
     local assistant_id
     if #calls > 0 then assistant_id = host.uuid() end
     if provider.reasoning(self.model).replay then assistant.reasoning_content=result.reasoning or "" end
+    -- The Messages route's signed thinking blocks go back with this turn on the next round, unchanged
+    -- (lua/core/adapters/anthropic_messages.lua, reply_items); the same items are stored with the row,
+    -- so a rebuilt context sends the same bytes.
+    if type(result.reasoning_items)=="table" and #result.reasoning_items>0 and provider.replays_items() then
+      assistant.reasoning_items=result.reasoning_items
+    end
     if result.finish_reason=="length" or result.stream_complete==false then
       local reason=result.stream_complete==false and "incomplete_stream" or "output_limit"
       local problem=reason=="output_limit" and provider.visible_text(result.content)=="" and provider.empty_reply_reason(result)

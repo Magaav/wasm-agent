@@ -496,6 +496,18 @@ function M.session_lines(session_id, opts)
       parts[#parts + 1] = string.format("cache %.0f%%", 100 * (total.cacheRead or 0) / total.prompt)
     end
     lines[#lines + 1] = dim("Usage    ") .. table.concat(parts, dim("  \194\183  "))
+    -- THE CACHE IN TOKENS, NOT ONLY A PERCENT (28/11, the owner checking the Claude subscription): what
+    -- the provider said it read from and wrote to its prompt cache, summed over the session's calls, and
+    -- the last call's own pair - the number that says whether THIS round hit. Every route's usage is
+    -- normalized to the same two counters (telemetry.normalize), so opencode-go and Anthropic read alike.
+    if total.cache_known then
+      local last = observed.last and observed.last.normalized or {}
+      local cache = { "read " .. tokens(total.cacheRead or 0), "write " .. tokens(total.cacheWrite or 0) }
+      if tonumber(last.cacheRead) then
+        cache[#cache + 1] = "last call read " .. tokens(last.cacheRead) .. " write " .. tokens(last.cacheWrite or 0)
+      end
+      lines[#lines + 1] = dim("Cache    ") .. table.concat(cache, dim("  \194\183  "))
+    end
     -- THE COST, ON ITS OWN ROW AND NAMED FOR WHOSE NUMBER IT IS (Victor 23/11). It used to be the last
     -- segment of the Usage row, which measured 55 cells on his screen and - measured in a pty at 100
     -- columns on 23/11 - is CUT by the panel: the row the reader got ended at `out 100`, so a cost that
@@ -524,7 +536,16 @@ function M.session_lines(session_id, opts)
     -- A snapshot the CONSOLE draws mid-run names the rows it must fill itself: the interpreter is
     -- inside the turn then, so nothing here can repaint when the read lands. The marker is one line;
     -- the console expands it from the door on every draw (rust/wa-capabilities/src/limits.rs).
+    -- THE PROVIDER IS NAMED IN EVERY SHAPE (28/11, the owner after /login -> Anthropic): the mid-run
+    -- snapshot used to carry only the marker, so the console drew bars with no name over them, and a
+    -- provider whose limits nobody reports drew nothing at all. The name and "(in use)" come first now.
+    if item.reports_limits == false then
+      lines[#lines + 1] = bold(item.id) .. (item.id == settings.provider and dim("  (in use)") or "")
+      lines[#lines + 1] = dim("  limits: not reported by this provider")
+      goto continue_provider
+    end
     if opts and opts.limits_marker then
+      lines[#lines + 1] = bold(item.id) .. (item.id == settings.provider and dim("  (in use)") or "")
       lines[#lines + 1] = string.char(1) .. "limits:" .. tostring(item.id)
       goto continue_provider
     end

@@ -53,6 +53,10 @@ token_calls = []       # JSON bodies the token endpoint received
 messages_calls = []    # (headers, body) of every /v1/messages request
 chat_calls = []        # bodies of every /chat/completions request
 SECRETS = set()
+# The round-1 thinking block of the stubbed turn: text with characters an encoder could change, and a
+# signature shaped like a real one.
+THINKING = "Let me run \"it\" \u2014 then answer.\n<step 2>"
+SIGNATURE = "EqQBCkgIARABGAIiQL+/sig/with+slashes==" + "x" * 40
 
 
 def secret(value):
@@ -111,15 +115,28 @@ class Stub(BaseHTTPRequestHandler):
             had_result = any(isinstance(block, dict) and block.get("type") == "tool_result"
                              for message in body.get("messages", []) for block in (message.get("content") or [])
                              if isinstance(message.get("content"), list))
+            # Round 2 reads round 1 back from the cache: the numbers /status must show (item 4).
+            usage = {"input_tokens": 10, "output_tokens": 1, "cache_read_input_tokens": 777 if had_result else 0,
+                     "cache_creation_input_tokens": 55 if had_result else 900}
             start = {"type": "message_start", "message": {"id": "msg_%d" % len(messages_calls), "type": "message",
-                     "role": "assistant", "model": body.get("model"), "content": [],
-                     "usage": {"input_tokens": 10, "output_tokens": 1, "cache_read_input_tokens": 0}}}
+                     "role": "assistant", "model": body.get("model"), "content": [], "usage": usage}}
             if not had_result:
-                return self.sse([start,
-                    {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_stub1", "name": "run", "input": {}}},
-                    {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "{\"code\": \"return 'stub-ran' "}},
-                    {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "\"}"}},
-                    {"type": "content_block_stop", "index": 0},
+                # With thinking asked for, round 1 thinks first: a thinking block streamed in pieces, its
+                # signature as a signature_delta - what round 2 must send back unchanged.
+                thought = []
+                if body.get("thinking"):
+                    thought = [
+                        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}},
+                        {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": THINKING[:11]}},
+                        {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": THINKING[11:]}},
+                        {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": SIGNATURE}},
+                        {"type": "content_block_stop", "index": 0}]
+                at = len(thought) and 1
+                return self.sse([start] + thought + [
+                    {"type": "content_block_start", "index": at, "content_block": {"type": "tool_use", "id": "toolu_stub1", "name": "run", "input": {}}},
+                    {"type": "content_block_delta", "index": at, "delta": {"type": "input_json_delta", "partial_json": "{\"code\": \"return 'stub-ran' "}},
+                    {"type": "content_block_delta", "index": at, "delta": {"type": "input_json_delta", "partial_json": "\"}"}},
+                    {"type": "content_block_stop", "index": at},
                     {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 9}},
                     {"type": "message_stop"}])
             return self.sse([start,
@@ -145,6 +162,8 @@ class Stub(BaseHTTPRequestHandler):
 def serve(handler):
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     server.daemon_threads = True
+    # A /status row that exits while a limits read is still open resets that connection: not a failure.
+    server.handle_error = lambda request, address: None
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
@@ -186,6 +205,7 @@ def run(scratch):
     vault.log = lambda message: logged.append(message)
     os.makedirs(vault.DATA_DIR, mode=0o700, exist_ok=True)
     proxy = vault.serve(0, vault.ProxyHandler, "proxy", "127.0.0.1")
+    proxy.handle_error = lambda request, address: None
     threading.Thread(target=proxy.serve_forever, daemon=True).start()
     vport = proxy.server_address[1]
     answers = []
@@ -351,10 +371,14 @@ def run(scratch):
         def canonical(value):
             return json.dumps(unmarked(value), sort_keys=True, separators=(",", ":"))
 
+        def last_user(request):
+            # The breakpoint sits on the last USER block: pi's effort marker (a system entry) comes after it.
+            at = max(i for i, m in enumerate(request["messages"]) if m["role"] == "user")
+            return "messages[%d][%d]" % (at, len(request["messages"][at]["content"]) - 1)
+
         if len(turns) > 1:
             one, two = turns[0][1], turns[1][1]
-            last_one = "messages[%d][%d]" % (len(one["messages"]) - 1, len(one["messages"][-1]["content"]) - 1)
-            last_two = "messages[%d][%d]" % (len(two["messages"]) - 1, len(two["messages"][-1]["content"]) - 1)
+            last_one, last_two = last_user(one), last_user(two)
             ok(breakpoints(one) == ["system[0]", "system[1]", "tools[0]", last_one], "round 1 breakpoints: " + str(breakpoints(one)))
             ok(breakpoints(two) == ["system[0]", "system[1]", "tools[0]", last_two] and last_two != last_one,
                "round 2 breakpoints move forward: " + str(breakpoints(two)))
@@ -362,6 +386,43 @@ def run(scratch):
             ok(canonical(one["tools"]) == canonical(two["tools"]) and canonical(one["system"]) == canonical(two["system"])
                and canonical(one["messages"]) == canonical(two["messages"][:n]),
                "round 2 is byte-identical to round 1 up to round 1's last breakpoint (tools, system, messages[0..%d])" % (n - 1))
+
+        # ---- BUG 2: thinking, as pi sends it for these models ----------------------------------------
+        managed = ["mid-conversation-output-config-2026-07-01", "thinking-binding-controls-2026-08-01"]
+        ok(all(beta in betas for beta in managed), "the turn names pi's managed-effort betas: " + str(betas))
+        ok(body.get("thinking") == {"type": "adaptive", "display": "summarized",
+                                     "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
+           "thinking is pi's adaptive shape: %s" % body.get("thinking"))
+        ok(body.get("output_config") == {"effort": "low"}, "the top-level effort is pi's fixed 'low': %s" % body.get("output_config"))
+        marker = body["messages"][-1] if body.get("messages") else {}
+        ok(marker == {"role": "system", "content": [], "output_config": {"effort": "xhigh"}},
+           "the level chosen in /reasoning (xhigh) is the closing effort marker: %s" % marker)
+        if len(turns) > 1:
+            two = turns[1][1]["messages"]
+            assistant_at = [i for i, m in enumerate(two) if m["role"] == "assistant"]
+            first = two[assistant_at[0]]["content"][0] if assistant_at else {}
+            ok(first == {"type": "thinking", "thinking": THINKING, "signature": SIGNATURE},
+               "round 2 sends round 1's thinking block back first in its turn, text and signature unchanged: %s" % first)
+            raw = json.dumps(first, sort_keys=True)
+            ok(raw == json.dumps({"type": "thinking", "thinking": THINKING, "signature": SIGNATURE}, sort_keys=True),
+               "byte-identical as JSON")
+            ok(assistant_at and two[assistant_at[0] - 1] == {"role": "system", "content": [], "output_config": {"effort": "xhigh"}},
+               "the replayed turn is preceded by the marker of the level it was asked at")
+            ok(two[-1] == {"role": "system", "content": [], "output_config": {"effort": "xhigh"}}, "and round 2 closes with the marker")
+
+        # ---- BUG 3 + ITEM 4: /status names the provider in use and shows round 2's cache read -----------
+        import sqlite3
+        db = sqlite3.connect(os.path.join(scratch, "login.db"))
+        row = db.execute("SELECT id FROM sessions WHERE EXISTS (SELECT 1 FROM messages m WHERE m.session_id=sessions.id) "
+                         "ORDER BY updated_at DESC LIMIT 1").fetchone()
+        db.close()
+        shown = subprocess.run([binary, "--db", os.path.join(scratch, "login.db")], cwd=ROOT, capture_output=True, text=True, timeout=120,
+                               env=dict(vaulted, WA_SCRIPT=os.path.join(ROOT, "scripts", "lib", "anthropic-status.lua"),
+                                        ANTHROPIC_STATUS_SESSION=row[0] if row else ""))
+        text = shown.stdout + shown.stderr
+        ok(shown.returncode == 0, "the /status row passes:\n" + text[-3000:])
+        ok("anthropic  (in use)" in text and "opencode-go  (in use)" not in text, "/status names anthropic in use, not opencode-go:\n" + text[-2000:])
+        ok("last call read 777 write 55" in text, "/status shows round 2's cache read (777):\n" + text[-2000:])
 
         # The same turn on opencode-go: the model must see the same system prompt and the same tool.
         go_env = dict(base_env, WASM_AGENT_PROVIDER="opencode-go", WASM_AGENT_LLM_BASE_URL=stub_url + "/go/v1",

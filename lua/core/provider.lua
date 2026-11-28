@@ -93,6 +93,11 @@ function M.providers()
       -- packages/ai/catalog/providers/anthropic.ts:18 MODELS_55, and :23 claude-fable-5-2).
       models = { "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2" },
       default_model = "claude-sonnet-5-5",
+      -- No subscription-window reading exists for this route: pi reads none (no rate-limit or
+      -- "unified" header is read anywhere in github.com/earendil-works/pi @356d346e48a8), Anthropic's
+      -- Messages API documents none for an OAuth subscription, and this host's limits door knows only
+      -- opencode-go (rust/wa-capabilities/src/limits.rs, resolve_url). /status says so instead of guessing.
+      reports_limits = false,
     },
     -- THE OFFICIAL CLAUDE CLI AS A ROUTE (mission claude-inside-wa, part B, route 1). It speaks no HTTP: wa spawns
     -- `claude -p --output-format stream-json --verbose` and maps its stream (lua/core/claude_cli.lua). The
@@ -908,8 +913,37 @@ end
 
 -- Follow Pi's per-model compatibility contract; an unknown model stays unknown.
 -- Only public model metadata is read from Pi's local store, never credentials.
+-- THE CLAUDE SUBSCRIPTION'S THINKING, per model, from pi (github.com/earendil-works/pi @356d346e48a8).
+-- Kept here, not read from the operator's pi store: the store's level maps use JSON null for "not offered"
+-- (`minimal: null`), which a decoded Lua table cannot tell from "not listed", and the levels pi offers
+-- depend on that difference (packages/ai/src/models.ts:1318-1327, getSupportedThinkingLevels: a null
+-- level is refused, xhigh/max only when mapped, the rest offered).
+--   * Opus/Sonnet/Haiku 5.5: CLAUDE_55_THINKING_LEVELS (packages/ai/catalog/families/anthropic.ts, end of
+--     file: minimal null, low..max mapped) -> low, medium, high, xhigh, max (pinned by
+--     packages/ai/test/supports-xhigh.test.ts:26-57). `off` is not offered: Anthropic rejects
+--     `thinking: {type: "disabled"}` on these models (families/anthropic.ts, cannotTurnThinkingOff).
+--   * Fable 5.2: `thinkingLevelMap: { off: null }` (packages/ai/catalog/providers/anthropic.ts:34) plus
+--     the family's xhigh/max (families/anthropic.ts, applyClaudeFamilyRules `fable-5`) -> minimal..max,
+--     minimal sent as effort "low" (packages/ai/src/api/anthropic-messages.ts:1071-1088).
+--   * All four take per-message effort (supportsClaudeMidConvoEffort, families/anthropic.ts), so pi sends
+--     its managed-effort shape for them (anthropic-messages.ts:1430-1441); the adapter builds it.
+--   * 128000 output tokens (packages/ai/catalog/providers/anthropic.ts:31; supports-xhigh.test.ts:31,47).
+--   * The default level is pi's: DEFAULT_THINKING_LEVEL = "medium" (packages/coding-agent/src/core/defaults.ts:3).
+local CLAUDE_55_LEVELS = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+M.ANTHROPIC_THINKING = {
+  ["claude-opus-5-5"] = CLAUDE_55_LEVELS,
+  ["claude-sonnet-5-5"] = CLAUDE_55_LEVELS,
+  ["claude-haiku-5-5"] = CLAUDE_55_LEVELS,
+  ["claude-fable-5-2"] = { minimal = "low", low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" },
+}
+
 function M.capabilities(model)
   local provider_id = M.active().id
+  if provider_id == "anthropic" and M.ANTHROPIC_THINKING[model] then
+    return {reasoning=true, compat={forceAdaptiveThinking=true, supportsMidConvoEffort=true},
+      levels=M.ANTHROPIC_THINKING[model], default_level="medium", max_output=128000,
+      source="pi-anthropic-catalog"}
+  end
   local store = pi_store()
   local profile = store and store[provider_id]
   if type(profile)=="table" then
@@ -952,7 +986,8 @@ function M.reasoning(model)
   for _, level in ipairs(levels) do if level==selected then valid=true end end
   if not valid then
     selected="provider"
-    for _, level in ipairs(levels) do if level=="high" then selected=level end end
+    local default = cap.default_level or "high"
+    for _, level in ipairs(levels) do if level==default then selected=level end end
   end
   -- The store's flag is a claim about the provider, and a conservative one: this provider
   -- accepts an assistant message that carries no reasoning_content at all (measured: both
@@ -1687,6 +1722,7 @@ function M.messages_stream(adapter, provider, model, url, headers, serialized, o
     commentary = record.commentary or "",
     final_phase = "",
     reasoning = record.reasoning or "",
+    reasoning_items = record.reasoning_items,
     finish_reason = record.finish_reason,
     tool_calls = record.tool_calls or {},
     usage = record.usage,
@@ -1735,9 +1771,19 @@ function M.complete_with(model, messages, tools, stream, opts)
   local fields, effective = M.request_options(body.model,messages,opts)
   -- The Messages protocol (the Claude subscription): the same messages and tools, folded by the adapter.
   local messages_api = provider.transport == "anthropic-messages" and adapters.for_transport(provider.transport) or nil
+  -- The thinking level for this request, when the model takes one (provider.capabilities): pi's effort
+  -- name for the level /reasoning chose (the level map), sent in pi's managed-effort shape.
+  local messages_effort, managed_effort = nil, false
+  if messages_api then
+    local cap = M.capabilities(body.model)
+    local chosen = effective.reasoning
+    if chosen and chosen.supported and type(cap.levels) == "table" then messages_effort = cap.levels[chosen.selected] end
+    managed_effort = messages_effort ~= nil and cap.compat.supportsMidConvoEffort == true
+  end
   if messages_api then
     body = messages_api.request(messages, tools, { model = body.model, stream = stream,
-      max_tokens = fields.max_tokens or fields.max_completion_tokens, subscription = provider.subscription })
+      max_tokens = fields.max_tokens or fields.max_completion_tokens, subscription = provider.subscription,
+      effort = messages_effort, managed_effort = managed_effort })
   else
   for key,value in pairs(fields) do body[key]=value end
   if tools and #tools > 0 then
@@ -1749,7 +1795,7 @@ function M.complete_with(model, messages, tools, stream, opts)
   end
   local url = provider.base_url:gsub("/+$", "") .. (messages_api and "/v1/messages" or "/chat/completions")
   local headers, attribution = headers_for(provider, opts.session_id)
-  if messages_api and provider.subscription then messages_api.subscription_headers(headers) end
+  if messages_api and provider.subscription then messages_api.subscription_headers(headers, { managed_effort = managed_effort }) end
   local serialized=json.encode(body)
   local audit_started=telemetry.clock()
   local prefix_comparison=prefix_audit.observe(opts.session_id,opts.kind,body,{
@@ -1846,6 +1892,7 @@ function M.complete_with(model, messages, tools, stream, opts)
     commentary = record.commentary or "",
     final_phase = "",
     reasoning = record.reasoning,
+    reasoning_items = record.reasoning_items,
     finish_reason = record.finish_reason,
     tool_calls = record.tool_calls,
     usage = record.usage,
@@ -1855,6 +1902,12 @@ function M.complete_with(model, messages, tools, stream, opts)
     request_id = record.request_id,
   }
   end)
+  -- The reply's thinking blocks (with their signatures) and the effort it was asked at ride on the reply as
+  -- `reasoning_items`: the agent stores them with the assistant row and hands them back on every later
+  -- request of the session, unchanged, which the Messages API requires of a thinking block.
+  if ok and messages_api and type(result) == "table" then
+    result.reasoning_items = messages_api.reply_items(result, body.model, managed_effort and messages_effort or nil)
+  end
   if not ok then
     local observation=telemetry.finish(span,{ok=false,error=result,model=body.model,provider=provider.id,
       normalized=telemetry.normalize(nil)})
@@ -1880,6 +1933,12 @@ function M.complete_with(model, messages, tools, stream, opts)
   result.request_meta=request_meta
   result.span_id=span.id
   return result
+end
+
+-- Whether the route in use takes a reply's `reasoning_items` back on later requests (the Messages route's
+-- signed thinking blocks). Other routes send the messages as they are, so the field is never put on them.
+function M.replays_items()
+  return M.active().transport == "anthropic-messages"
 end
 
 function M.reasoning_of(message)
