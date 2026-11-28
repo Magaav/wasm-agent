@@ -1622,9 +1622,57 @@ pub extern "C-unwind" fn operation(l: *mut LuaState) -> c_int {
     let action = arg_string(l, 1).unwrap_or_default();
     let args = arg_string(l, 2).unwrap_or_else(|| "{}".into());
     let result = serde_json::from_str(&args).map_err(|e|e.to_string())
-        .and_then(|args|crate::operations::control(&action, &args, shell_config()));
+        .and_then(|args: Value| if action == "wait" { operation_wait(&args) }
+            else { crate::operations::control(&action, &args, shell_config()) });
     push_json(l, &result.unwrap_or_else(|error|json!({"ok":false,"error":error})));
     1
+}
+
+/// How long one `wait` asks the supervisor for, at most, before this process looks at its own Esc again.
+/// Each slice is one HTTP request to the supervisor on loopback, so this is the trade: 100 ms keeps a
+/// waited bash call at ten requests a second and puts at most a tenth of a second between Esc and the
+/// stop - inside the row's 300 ms budget with room for the stop itself.
+const OPERATION_WAIT_SLICE_MS: u64 = 100;
+
+/// A `wait` the reader can stop (r1125, 29/11).
+///
+/// The supervisor is ANOTHER PROCESS (`rust/wa-operations-supervisor`): its `wait` cannot see this CLI's
+/// interrupt flag, so it held the call for the whole slice code mode asked for (`SLICE_MS`, 1000 ms) and Esc
+/// on a bash call was seen only when that slice ran out. Measured on main: Esc -> stop 915-952 ms in every
+/// run, the slice minus its first few tens of ms - `scripts/test-esc-stops-pty.mjs`'s bash and detached rows.
+/// Raising the supervisor's own tick did nothing (measured: 910-921 ms), because the flag it would read is
+/// its own and nobody sets it.
+///
+/// So the wait is cut HERE, on the side that owns the flag: the caller's budget is asked for in short
+/// slices, and between two slices a cancelled run answers at once with `interrupted`, which
+/// `operation_poll` (lua/core/codemode_pending.lua) already turns into the stop. Nothing is cancelled by
+/// this function - the stop stays the caller's, with its record - and a wait that is not interrupted asks
+/// the supervisor for exactly the time it asked for, one slice at a time.
+fn operation_wait(args: &Value) -> Result<Value, String> {
+    let budget = args["wait_ms"].as_u64().unwrap_or(1000).min(10000);
+    let started = std::time::Instant::now();
+    loop {
+        // Esc that arrived before this wait was asked for is answered without asking the supervisor at all.
+        if run_cancel_requested() {
+            let mut answered = crate::operations::control("status", args, shell_config())?;
+            answered["interrupted"] = json!(true);
+            return Ok(answered);
+        }
+        let spent = started.elapsed().as_millis() as u64;
+        let slice = budget.saturating_sub(spent).min(OPERATION_WAIT_SLICE_MS).max(1);
+        let mut asked = args.clone();
+        asked["wait_ms"] = json!(slice);
+        let state = crate::operations::control("wait", &asked, shell_config())?;
+        if state["settled"] == true || state["ok"] == false && state.get("error").is_some() {
+            return Ok(state);
+        }
+        if run_cancel_requested() {
+            let mut answered = state;
+            answered["interrupted"] = json!(true);
+            return Ok(answered);
+        }
+        if started.elapsed().as_millis() as u64 >= budget { return Ok(state); }
+    }
 }
 
     /// Answers JSON text (one string the caller decodes with `lua/vendor/json.lua`), never a Lua table.
