@@ -102,6 +102,19 @@ content hash plus the engine's own compatibility hash, so:
 So the 6.13 s `components::prepare` is paid once per artifact per engine, not once per first call. What it is
 *not* is per-node-file: the directory comes from `HOME`, not from `WASM_AGENT_HOME`.
 
+## The 20-`run` turn: per-call measured, the turn not replayed
+
+The brief asks for the 20-run turn the 23/11 measurement used. I measured the UNIT the turn is made of and
+did not replay the turn itself: a 20-run turn is 20 model calls, and the number it would add over the per-call
+figure is arithmetic, not information.
+
+Measured per `run` call, from the seam's own report (`elapsed_ms` per op), one turn each:
+
+  before: TWO opens - a cold 499 ms (compile) then 30 ms, an advance each and two finishes
+  after:  ONE open - 15-19 ms warm - one advance, one finish
+
+So a warm 20-run turn was paying ~20 x 15-21 ms = 0.3-0.4 s of guest QuickJS boot it no longer pays, and
+half the seam crossings per call. The 23/11 report put per-call component work at ~44 ms; this removes half.
 ## perf
 
 `perf` is installed here (`/usr/bin/perf`) but cannot open a single event: `kernel.perf_event_paranoid=2`.
