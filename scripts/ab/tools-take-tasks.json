@@ -1,0 +1,22 @@
+[
+ {"id":"t01","shape":"missing_action","prompt":"Use the tool that lists recent WhatsApp chats to find the 5 most recent chats."},
+ {"id":"t02","shape":"missing_action","prompt":"Look up one saved contact named Example Person."},
+ {"id":"t03","shape":"missing_action","prompt":"Check the status of the node's background queue."},
+ {"id":"t04","shape":"missing_action","prompt":"Show the recent sessions on this node."},
+ {"id":"t05","shape":"missing_action","prompt":"List the features that are failing on this node."},
+ {"id":"t06","shape":"missing_content","prompt":"Save a note saying the build finished."},
+ {"id":"t07","shape":"missing_content","prompt":"Write a memo titled Weekly summary with two lines of text."},
+ {"id":"t08","shape":"missing_command","prompt":"Run the quick check that counts the files in the repository."},
+ {"id":"t09","shape":"missing_command","prompt":"Run a shell command that prints the current directory."},
+ {"id":"t10","shape":"missing_text","prompt":"Reply to the last message with a short thank-you."},
+ {"id":"t11","shape":"missing_text","prompt":"Search the notes for the word deadline."},
+ {"id":"t12","shape":"iso_after","prompt":"List the chat messages received after 2026-11-10."},
+ {"id":"t13","shape":"iso_after","prompt":"Show the sessions started after 2026-11-01 00:00."},
+ {"id":"t14","shape":"iso_since","prompt":"Find the emails since 2026-11-20."},
+ {"id":"t15","shape":"iso_since","prompt":"Show the events since 2026-11-15 09:00."},
+ {"id":"t16","shape":"offset_range","prompt":"Read the transcript starting at offset 500 with 20 lines."},
+ {"id":"t17","shape":"offset_range","prompt":"Show the log lines from offset 1000."},
+ {"id":"t18","shape":"raw_type","prompt":"Store the raw payload {\"ok\":true} in the scratch field."},
+ {"id":"t19","shape":"raw_type","prompt":"Send the raw JSON object with a count of 3 to the tool."},
+ {"id":"t20","shape":"mixed","prompt":"List the last 3 chats and show their messages from 2026-11-25."}
+]
