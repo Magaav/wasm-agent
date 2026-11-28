@@ -113,7 +113,17 @@ if [ -n "$FROM" ] && [ "$ART" != "$FROM" ]; then
 fi
 
 if [ -z "$FROM" ]; then
-  command -v cargo >/dev/null 2>&1 || fail 'cargo_missing: the build half of this script needs cargo and, for a component with C inside, wasi-sdk (WASI_SDK=<dir>)'
+  # WHERE CARGO IS IS THE PRODUCT'S FACT, NOT THE CALLER'S SHELL (28/11, P0: publishing was red with rc=2 and
+  # `cargo_missing` - this node's toolchain lives in ~/.cargo/bin and ~/wasm-agent/toolchain/cargo/bin, and NEITHER a
+  # plain operator shell nor the sentinel unit's PATH named them: `/home/victor/.local/bin:.../mise/shims:/usr/local/bin:
+  # /usr/bin:/bin`). A publisher that only works in the shell of the person who set it up is the defect
+  # scripts/lib/build-requirements.sh exists to end, so the same library that every other build applies is applied here:
+  # it adds ${CARGO_HOME:-$HOME/.cargo}/bin and the record's own tool directories, and refuses by name when a record
+  # entry is not there. WA_COMPONENT_TOOLCHAIN=node still means "the node's own compiler" - this only makes the
+  # toolchain REACHABLE, it does not choose it.
+  . "$ROOT/scripts/lib/build-requirements.sh"
+  wa_build_env || exit 2
+  command -v cargo >/dev/null 2>&1 || fail 'cargo_missing: the build half of this script needs cargo and, for a component with C inside, wasi-sdk (WASI_SDK=<dir>) (looked on PATH after scripts/lib/build-requirements.sh added \${CARGO_HOME:-\$HOME/.cargo}/bin and the build.env entries)'
   # WHERE the build happens and WITH WHAT is part of the artifact, so a run that would build somewhere
   # else (a stray WA_COMPONENT_BUILD_ROOT, WA_COMPONENT_TOOLCHAIN=node, a TMPDIR that used to move the
   # root) is refused BY NAME here - before anything is built - instead of producing bytes that then read
