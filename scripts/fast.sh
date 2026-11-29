@@ -927,7 +927,9 @@ else
   # boots the real wa-whatsapp and read it from ~/.wasm-agent/components, which a scratch HOME never has.
   rust_components=""
   if [ -n "${FAST_COMPONENT_SOURCE:-}" ] && mkdir -p "$work/rust-components" 2>/dev/null \
-     && cp "$FAST_COMPONENT_SOURCE"/* "$work/rust-components/" 2>/dev/null; then
+     && cp "$FAST_COMPONENT_SOURCE"/*.wasm "$FAST_COMPONENT_SOURCE"/*.wasm.sha256 "$FAST_COMPONENT_SOURCE"/*.json "$work/rust-components/" 2>/dev/null; then
+    # The artifacts only: the cache also holds a component's own state directories (wa-whatsapp.state), and
+    # a plain copy of those failed the whole step - measured, the rows then got no components at all.
     rust_components="$(native "$work/rust-components")"
   else
     echo "fast: rust rows get NO components (the component build above was skipped): tests that ask one answer *_component_absent"
@@ -995,8 +997,9 @@ fi
 # pool first and runs it by itself.
 check_jobs=${WA_FAST_CHECK_JOBS:-4}
 case "$check_jobs" in ''|*[!0-9]*) check_jobs=4 ;; esac
-# wait -n is bash 4.3+; an older bash runs the rows in order.
-( wait -n ) 2>/dev/null; [ $? = 127 ] && check_jobs=1
+# wait -n is bash 4.3+; an older bash runs the rows in order. Asked of the VERSION: probing `wait -n` with no
+# child answers 127 on every bash, which silently ran the whole pool serially (measured 29/11: 850 s of rows in 857 s).
+if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -lt 3 ]; }; then check_jobs=1; fi
 check_seq=0; check_pending=""
 mkdir -p "$work/checks" 2>/dev/null || check_jobs=1
 check() {
@@ -1690,9 +1693,13 @@ elapsed=$(( $(date +%s) - started ))
 # place the verdict means anything, which is why the line says the seconds it measured.
 BUDGET_S=${WA_SUITE_BUDGET_S:-600}
 rows_total_ms=$(awk -F'\t' '$2 ~ /^[0-9]+$/ {s+=$2} END {print s+0}' "$work/lua.tsv" 2>/dev/null)
-if [ "${rows_total_ms:-0}" -gt $((BUDGET_S * 1000)) ]; then
+# THE NUMBER IS THE SUITE'S WALL CLOCK (29/11), which is what "the full suite finishes inside ten minutes" says. The
+# first version (23466f099) compared the Lua rows' SUMMED seconds - rows that run 8 at a time - so a suite that
+# finished in 3 minutes of Lua rows read as 1406 s, and no run could pass however fast it was. The summed seconds
+# stay on the line, because a row that grows is still the thing to read.
+if [ "${elapsed:-0}" -gt "$BUDGET_S" ]; then
   fails=$((fails + 1))
-  echo "FAIL suite-budget (${rows_total_ms}ms of Lua rows): past the ${BUDGET_S}s budget for the full suite"
+  echo "FAIL suite-budget (${elapsed}s wall clock; ${rows_total_ms}ms of Lua rows summed): past the ${BUDGET_S}s budget for the full suite"
   bash "$ROOT/scripts/rows-cost.sh" --rows 10 2>/dev/null | sed -n '/slowest rows/,/^$/p' | sed 's/^/fast: /'
   bash "$ROOT/scripts/rows-cost.sh" --rows 10 2>/dev/null | sed -n '/got slower/,/^$/p' | sed 's/^/fast: /'
 fi
