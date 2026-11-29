@@ -194,7 +194,12 @@ try {
   check('the session status bar keeps its line during the run', footer().includes(STATUS), footer());
   check('and the run’s own line is above the box, untouched', runRow().includes('Δ↑'), runRow());
 
-  // ---- a copy FLOATS under the pinned request, centred, and moves nothing ------------------------
+  // ---- a copy is a BALLOON OVER THE TOP ROWS, and moves nothing ----------------------------------
+  // THE NOTICE IS AN OVERLAY since bfad0cea1 (item 5, 28/11; the balloon itself is 375eb03af): divider, the
+  // title, the words centred, divider - drawn OVER rows 0..3 of the finished frame. The 26/11 one-line notice
+  // under the pin is gone, so the rows below assert the overlay: the words on row 2, every row under the
+  // balloon byte-identical while it shows, and the pin back on the top row the moment it goes.
+  const BALLOON = 4;
   type('hello world');
   key(['C-a']);   // select the draft
   key(['C-c']);   // copy it (OSC 52) -> the message over the chat
@@ -204,14 +209,14 @@ try {
     await waitFor(() => (noticeRow() >= 0 ? true : null), 'the copy notice', 6000);
     sawAt = noticeRow();
   } catch { sawAt = -2; }
-  check('the copy is announced on the row just under the pinned request', sawAt === 1,
-    'the message is on row ' + sawAt + ' (0-based), not 1:\n' + rows().slice(0, 3).join('\n'));
-  check('and the pinned request STAYS on the top row',
-    veryTop().startsWith('\u276f stream me a long answer'), rows().slice(0, 3).join('\n'));
+  check('the copy is announced in the balloon over the top rows (its words on row 2)', sawAt === 2,
+    'the message is on row ' + sawAt + ' (0-based), not 2:\n' + rows().slice(0, 4).join('\n'));
+  check('and the balloon is framed: a divider on row 0 and under the words',
+    /^─+│?$/.test((rows()[0] || '').trim()) && /^─+│?$/.test((rows()[3] || '').trim()), rows().slice(0, 4).join('\n'));
   const withNotice = rows();
   // Centred: the message's first cell is (width - len) / 2, within one.
   {
-    const row = withNotice[1] || '';
+    const row = withNotice[2] || '';
     const at = row.indexOf('Copied 11 characters');
     const expected = Math.floor((COLS - 'Copied 11 characters'.length) / 2);
     check('the message is centred on its row', Math.abs(at - expected) <= 1,
@@ -254,12 +259,10 @@ try {
   key(['C-c']);   // the same 11 characters again: the message floats, nothing else may move
   await waitFor(() => (rows().some(row => row.includes('Copied 11 characters')) ? true : null), 'the second copy notice', 6000);
   const floated = rows();
-  check('the pinned row is byte-identical while the message floats',
-    floated[0] === settled[0], JSON.stringify(floated[0]) + '\n' + JSON.stringify(settled[0]));
-  check('every chat row under the message is byte-identical, and in the same place',
-    floated.slice(2, ROWS - 5).join('\n') === settled.slice(2, ROWS - 5).join('\n'),
-    'before:\n' + settled.slice(2, 6).join('\n') + '\nduring:\n' + floated.slice(2, 6).join('\n'));
-  check('and the message is still centred', Math.abs((floated[1] || '').indexOf('Copied 11 characters')
+  check('every chat row under the balloon is byte-identical, and in the same place',
+    floated.slice(BALLOON, ROWS - 5).join('\n') === settled.slice(BALLOON, ROWS - 5).join('\n'),
+    'before:\n' + settled.slice(BALLOON, BALLOON + 4).join('\n') + '\nduring:\n' + floated.slice(BALLOON, BALLOON + 4).join('\n'));
+  check('and the message is still centred', Math.abs((floated[2] || '').indexOf('Copied 11 characters')
     - Math.floor((COLS - 'Copied 11 characters'.length) / 2)) <= 1, JSON.stringify(floated[1]));
   await waitFor(() => (!screen().includes('Copied 11 characters') ? true : null), 'the second message to go', 8000);
   const after = rows();
@@ -269,24 +272,27 @@ try {
 
   // ---- an ERROR stays until the next key ---------------------------------------------------------
   key(['C-v']);  // no WAYLAND_DISPLAY/DISPLAY in this scratch env: the clipboard refuses
-  // The message's row is the one it floats over: row 1 of the region while the request pins row 0.
-  const noticeRowText = () => rows()[1] || '';
+  // The balloon's words row (row 2): an error is the same balloon, and it does not time out.
+  const noticeRowText = () => rows()[2] || '';
   let sawError = null;
   try {
     await waitFor(() => (/DISPLAY/.test(noticeRowText()) ? noticeRowText() : null), 'the clipboard refusal', 8000);
     sawError = noticeRowText();
   } catch { sawError = null; }
-  check('a refused paste says so on the row under the pinned request', !!sawError, rows().slice(0, 3).join('\n'));
-  check('and the pinned request is still the top row', veryTop().startsWith('\u276f stream me a long answer'),
-    rows().slice(0, 3).join('\n'));
+  check('a refused paste says so in the balloon', !!sawError, rows().slice(0, 4).join('\n'));
+  check('and the rows under the balloon are the frame from before it',
+    rows().slice(BALLOON, ROWS - 5).join('\n') === settled.slice(BALLOON, ROWS - 5).join('\n'),
+    rows().slice(BALLOON, BALLOON + 3).join('\n'));
   check('and the status bar keeps its line under the error', footer().includes(STATUS), footer());
   check('and the run’s own line is not replaced either', runRow().includes('Δ↑') && !runRow().includes('DISPLAY'), runRow());
   await sleep(3000);
   check('an error does not time out: it is still there after three seconds',
-    /DISPLAY/.test(noticeRowText()), rows().slice(0, 3).join('\n'));
+    /DISPLAY/.test(noticeRowText()), rows().slice(0, 4).join('\n'));
   type('x');
   await waitFor(() => (!/DISPLAY/.test(noticeRowText()) ? true : null), 'the error to go on the next key', 6000);
-  check('the next key takes it away', !/DISPLAY/.test(noticeRowText()), rows().slice(0, 3).join('\n'));
+  check('the next key takes it away', !/DISPLAY/.test(noticeRowText()), rows().slice(0, 4).join('\n'));
+  check('and the pinned request is the top row again', veryTop().startsWith('\u276f stream me a long answer'),
+    rows().slice(0, 3).join('\n'));
   key(['C-u']);
 
   // ---- a resize keeps the pin and the status bar -------------------------------------------------
@@ -318,8 +324,17 @@ try {
   // verified: the layout keeps one row of region for the chat (height.saturating_sub(1)), and nothing drove a
   // window that short. Three rows is the extreme the arithmetic has to survive, and the ONE invariant that
   // must hold there is the brief's own: the session status row is always on screen.
+  // THE TURN SETTLES FIRST (29/11): under the full suite's load the second answer was still streaming when the window
+  // shrank, and below EDITOR_MIN_ROWS (10) the node lays nothing out again - so the frame was the running turn's
+  // status line ('✧ ›1·5s ...') over a footer still laid out for 100 columns. Alone the turn always ended first; this
+  // waits for that instead of racing it. The 3-row invariant is unchanged.
+  try { await waitFor(() => (!screen().includes('\u2727 \u203a') ? true : null), 'the second turn to settle', 20000); } catch {}
   tmux(['resize-window', '-t', SESSION, '-x', '60', '-y', '3']);
-  await sleep(900);
+  // A BOUNDED WAIT, not a fixed 900 ms (29/11): the status bar is re-laid out for the new width on the node's next
+  // frame, and a fixed sleep caught the bar still laid out for 100 columns (only the "d" of the model survived the
+  // clip). The invariant is unchanged - the status text is on screen - and a frame that never shows it still fails.
+  const tinyTail = () => { const r = rows(); return (r[1] || '') + (r[2] || ''); };
+  try { await waitFor(() => (tinyTail().includes(STATUS) ? true : null), 'the status bar laid out for 60 columns', 6000); } catch {}
   const tiny = rows();
   check('a 3-row window still draws something rather than an empty screen',
     tiny.some(line => (line || '').trim() !== ''), JSON.stringify(tiny));
@@ -333,7 +348,7 @@ try {
   check('and the status text is on screen in that window (wrapped, see the report)',
     tail.includes(STATUS), JSON.stringify(tiny));
   tmux(['resize-window', '-t', SESSION, '-x', String(COLS), '-y', String(ROWS)]);
-  await sleep(900);
+  try { await waitFor(() => ((rows()[0] || '').startsWith('❯') ? true : null), 'the pin back on the top row', 6000); } catch {}
   const restored = rows();
   check('and growing the window back restores the pinned request',
     (restored[0] || '').startsWith('❯'), restored.slice(0, 3).join('\n'));

@@ -23,10 +23,13 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 2
 SENTINEL="${WA_SENTINEL_BIN:-}"
 [ -n "$SENTINEL" ] && [ -x "$SENTINEL" ] || {
-  for candidate in "$HOME/.cargo/bin/wa-sentinel" "$HOME/.local/bin/wa-sentinel" "$(dirname "${WA_BIN:-/nonexistent}")/wa-sentinel"; do
+  # THIS TREE'S BUILD FIRST (measured 29/11): the installed ~/.local/bin/wa-sentinel was older than the tree and
+  # failed the argv check the tree had already fixed (e2da99620) - the row graded the laptop, not the change.
+  for candidate in "$(dirname "${WA_BIN:-/nonexistent}")/wa-sentinel" "$HOME/.cargo/bin/wa-sentinel" "$HOME/.local/bin/wa-sentinel"; do
     [ -x "$candidate" ] && { SENTINEL="$candidate"; break; }
   done
 }
+echo "deploy-hold: sentinel $SENTINEL"
 [ -n "$SENTINEL" ] || { echo "deploy-hold: SKIP (no wa-sentinel binary: set WA_SENTINEL_BIN)" >&2; exit 0; }
 command -v node >/dev/null 2>&1 || { echo "deploy-hold: SKIP (node is not on PATH)" >&2; exit 0; }
 

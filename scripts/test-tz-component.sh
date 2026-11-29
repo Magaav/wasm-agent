@@ -28,6 +28,14 @@ tz=${WA_TZ:-$tz_dir/tz.wasm}
 fail=0
 say() { printf '%s\n' "$*"; }
 [ -x "$bin" ] || { say "tz-component: no wa at $bin (set WA_BIN)"; exit 1; }
+# A FRESH TREE HAS NO agent-core (measured 29/11: every fast run on a new worktree went red here, and nothing in
+# fast.sh builds it). The row builds it itself - 7 s warm - and a machine that cannot is a named SKIP, never a pass.
+if [ ! -f "$core" ] && [ -z "${WA_CORE:-}" ]; then
+  if ! bash scripts/build-agent-core.sh >"${TMPDIR:-/tmp}/tz-component-agent-core.$$.log" 2>&1; then
+    say "SKIP test-tz-component: agent-core could not be built here ($(tail -1 "${TMPDIR:-/tmp}/tz-component-agent-core.$$.log" 2>/dev/null))"
+    exit 0
+  fi
+fi
 [ -f "$core" ] || { say "tz-component: no agent-core at $core (run bash scripts/build-agent-core.sh)"; exit 1; }
 [ -f "$tz" ] || { say "tz-component: no tz.wasm at $tz (run bash scripts/build-components.sh tz)"; exit 1; }
 # The core component refuses a home that is not under the node's own scratch root, so the scratch lives

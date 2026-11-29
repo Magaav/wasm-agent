@@ -1,8 +1,11 @@
+-- fast-components: codemode
 -- The seam's model-facing bytes: one fixed task set, one canonical line per script - the RESULT the model
 -- receives from the run tool, in the loop's own encoding. It runs on the component path with the real guest
 -- (scripts/test-codemode-component.sh) and compares against fixtures/codemode-seam-bytes.jsonl, which was
 -- RECORDED ON main 522e12ae with the native host rendering the channel: CODEMODE_SEAM_BYTES_RECORD=1
--- rewrites it, and nothing else does.
+-- rewrites it, and nothing else does. RE-RECORDED 29/11 on the component path: the only value that moved is the
+-- full listing, which lost `codemode` when 19c773a03 (27/11) took the codemode tool out of the catalogue; the
+-- retained capabilities/searchTools answers moved with the catalogue text.
 --
 -- Two things it is and is not. It IS the byte-for-byte answer to "did any byte a model reads move?" - the
 -- value, the items, the attempts, the refusals, the unexecuted calls, the sandbox's own reason. It is NOT a

@@ -169,19 +169,24 @@ interface provider-module {
     use types.{account, model, login-step, call-request, event, error};
 
     /// The accounts this module can list right now (empty when nobody has signed in).
+    // async-abi: one answer from the account store; nothing streams.
     list-accounts: async func() -> result<list<account>, error>;
 
     /// Start a login. Answers the first step; a reader who cancels leaves nothing behind.
+    // async-abi: one login step out; the next step is the next call, not a stream.
     begin-login: async func(hint: option<string>) -> result<login-step, error>;
 
     /// Carry a login one step: the reader's answer (a code, a choice) goes in, the next step comes out.
     /// `session` is the module's own handle for this flow; the CALLER never inspects it.
+    // async-abi: one login step out; the next step is the next call, not a stream.
     continue-login: async func(session: string, input: string) -> result<login-step, error>;
 
     /// Forget an account: the module drops its reference and the vault entry goes with it.
+    // async-abi: one sign-out, acknowledged; nothing streams.
     sign-out: async func(account: string) -> result<_, error>;
 
     /// The models this account can call.
+    // async-abi: one answer from the provider's catalogue; nothing streams.
     list-models: async func(account: string) -> result<list<model>, error>;
 
     /// Call a model and stream what it says. Backpressure is the stream's: a caller that stops reading

@@ -41,6 +41,17 @@ const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const RESOLVER = path.join(REPO, 'scripts', 'lib', 'build-target.sh');
 const WORK_STARTED = Date.now();
 const WORK = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-onebuild-'));
+// The scratch is ITSELF a repository, always: the fixture trees below are not checkouts of their own, and a
+// tree inside another repository must not take that repository's commit as its source identity (29/11: the
+// landing's scratch sat under ~/wasm-agent, a repository, and tree B was seeded from tree A and ran base=1).
+// Without this the row only measured that when the machine happened to put TMPDIR inside a repo.
+// It ignores everything under it, so its status stays the same while the trees build - the landing's case,
+// where the whole scratch was one untracked directory of the enclosing repository.
+fs.writeFileSync(path.join(WORK, '.gitignore'), '*\n');
+for (const args of [['init', '-q'], ['add', '-f', '.gitignore'], ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'scratch']]) {
+  const r = spawnSync('git', ['-C', WORK, ...args], {encoding: 'utf8'});
+  if (r.status !== 0) throw new Error(`onebuild: cannot make the scratch a repository (git ${args[0]}): ${r.stderr}`);
+}
 const HOME = path.join(WORK, 'home');
 const ROOT = path.join(HOME, '.wasm-agent');
 const BUILD_ROOT = path.join(ROOT, 'build');

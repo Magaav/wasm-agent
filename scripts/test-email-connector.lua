@@ -1,3 +1,4 @@
+-- fast-components: email-outbox email-index
 -- The email connector as a node sees it: the contracts its component is built against, the grants its
 -- manifest declares, the tools the catalogue offers, and the rule that no credential can live in its
 -- config. Model-free and hermetic: no mailbox, no network, no node state - only files in this checkout.

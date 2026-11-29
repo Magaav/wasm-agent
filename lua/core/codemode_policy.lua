@@ -25,7 +25,8 @@ function M.eligible(memory,role,ctx,mode)
  if ctx.subagent then
   local child=ctx.subagent;local allowed=child.allowed or {}
   -- Explicit wrapper authorization never grants a missing primitive or delegation.
-  if not allowed.codemode or not allowed.read or not allowed.write or not allowed.edit or not allowed.bash then return false end
+  -- `run` is the declared door since 19c773a03 (27/11); a profile that still names `codemode` means the same.
+  if not (allowed.run or allowed.codemode) or not allowed.read or not allowed.write or not allowed.edit or not allowed.bash then return false end
   if child.id~='orchestration-worker' then return false end
  end
  if mode=='native' then return true end -- historical MASTER opt-in, still native-fenced

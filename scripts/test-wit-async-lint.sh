@@ -64,6 +64,13 @@ printf '%s\n' "$OUT" | grep -q 'wit_sync_grew: wit/old/old.wit' \
   || { printf '%s\n' "$OUT" | head -4 >&2; fail "a grandfathered interface that adds a sync export must be refused"; }
 ok
 
+# 4b. the same addition WITH a reason line passes: the rule is "async, or it carries the reason line" (29/11 - the
+# count used to ignore the line, so wit/codemode's moved control.serve was refused with its reason written)
+printf 'interface old {\n  read: func() -> string;\n  // sync-export: the JSON door a synchronous host call uses; one bounded request\n  write: func(v: string);\n}\n' > "$R/wit/old/old.wit"
+OUT="$(run_lint "$R")"
+printf '%s\n' "$OUT" | grep -q 'wit_sync_grew' && { printf '%s\n' "$OUT" | head -4 >&2; fail "a grandfathered interface that adds a REASONED sync export must pass"; }
+ok
+
 # 5. a new interface with async exports and no stream< has not declared backpressure
 R2D="$W/r2"; fixture "$R2D"
 printf 'interface fresh {\n  // sync-export: none - all async\n  read: async func() -> future<string>;\n}\n' > "$R2D/wit/new/fresh.wit"

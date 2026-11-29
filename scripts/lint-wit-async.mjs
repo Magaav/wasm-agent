@@ -85,7 +85,7 @@ for (const path of walk(witDir)) {
   const rel = relative(root, path);
   const lines = readFileSync(path, 'utf8').split('\n');
   const recorded = grandfather.get(rel);
-  let sync = 0, async = 0, hasStream = false, asyncExplainedCount = 0;
+  let sync = 0, async = 0, hasStream = false, asyncExplainedCount = 0, syncUnexplained = 0;
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     if (/stream\s*</.test(line)) hasStream = true;
@@ -109,8 +109,11 @@ for (const path of walk(witDir)) {
     }
     if (SYNC.test(line)) {
       sync += 1;
+      const reasonAbove = [lines[i - 1] || '', lines[i - 2] || '', lines[i - 3] || ''].some((l) => REASON.test(l));
+      // A grandfathered file's cap counts the sync exports that carry NO reason (29/11): the rule's own message
+      // has always said a moved interface is async "or it carries the reason line", and the count ignored the line.
+      if (!reasonAbove) syncUnexplained += 1;
       if (recorded === undefined) {
-        const reasonAbove = [lines[i - 1] || '', lines[i - 2] || '', lines[i - 3] || ''].some((l) => REASON.test(l));
         if (!reasonAbove) {
           problems.push({ code: 'wit_sync_export_needs_reason', file: rel, line: i + 1, detail: line.trim(),
             why: 'this file is not grandfathered: a sync export needs `// sync-export: <why>` within the three lines above it' });
@@ -120,9 +123,9 @@ for (const path of walk(witDir)) {
   }
   syncTotal += sync;
   asyncTotal += async;
-  if (recorded !== undefined && sync > recorded) {
+  if (recorded !== undefined && syncUnexplained > recorded) {
     problems.push({ code: 'wit_sync_grew', file: rel, line: 0,
-      detail: `${sync} sync export(s), the list records ${recorded}`,
+      detail: `${syncUnexplained} sync export(s) without a reason line, the list records ${recorded}`,
       why: 'a grandfathered interface may not ADD a sync export: a moved interface is async, or it carries the reason line' });
   }
   const asyncExplained = async > 0 && asyncExplainedCount === async;

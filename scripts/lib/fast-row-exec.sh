@@ -71,7 +71,13 @@ lua_run() { # <script> <home>
     for name in $FAST_COMPONENT_NAMES; do
       [ -f "$FAST_COMPONENT_SOURCE/$name.wasm" ] || continue
       upper=$(printf '%s' "$name" | tr '[:lower:]-' '[:upper:]_')
-      grep -q "WA_${upper}_COMPONENT_WASM" "$1" 2>/dev/null || continue
+      # Two ways a row names one: the development override its skip message prints, or a declaration line
+      # `-- fast-components: outbox whatsapp-index` (# for a shell row) for a row that reaches the
+      # component through a capability and has no override of its own to name (28/11 everything-is-a-
+      # component moved the outbox, the whatsapp index and the email contracts out of the binary; the rows
+      # that send or search kept passing only while the in-process copy existed).
+      grep -q "WA_${upper}_COMPONENT_WASM" "$1" 2>/dev/null \
+        || grep -Eq "^(--|#) fast-components:(.* )?${name}( |$)" "$1" 2>/dev/null || continue
       cp "$FAST_COMPONENT_SOURCE/$name.json" "$FAST_COMPONENT_SOURCE/$name.wasm" \
          "$FAST_COMPONENT_SOURCE/$name.wasm.sha256" "$2/.wasm-agent/components/" 2>/dev/null || continue
       overrides+=("WA_${upper}_COMPONENT_WASM=$( (command -v cygpath >/dev/null && cygpath -w "$2/.wasm-agent/components/$name.wasm") || echo "$2/.wasm-agent/components/$name.wasm")")

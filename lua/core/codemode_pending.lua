@@ -1012,7 +1012,7 @@ do
         end
       end
       if last == nil then
-        local state, why = remote_operation(dispatch, record, { action = "status", id = record.op })
+        local state, why = remote_operation(dispatch, record, { action = "status", id = record.op, wait_ms = 0 })
         if not state then return nil, why end
         last = state
       end
@@ -1079,7 +1079,7 @@ do
       local calls = 0
       while calls < CALL_CAP and clock() < stop_by do
         calls = calls + 1
-        local observed, why_state = remote_operation(dispatch, record, { action = "status", id = record.op })
+        local observed, why_state = remote_operation(dispatch, record, { action = "status", id = record.op, wait_ms = 0 })
         if not observed then
           return { op = record.op, tool = "remote", node = record.node, cancelled = false,
             cancel_requested = true, error = "cancel_not_confirmed", state = state.state,
@@ -1164,7 +1164,7 @@ local STOPPERS = {
       return M.EXECUTORS["remote"].relay(dispatch, record, { action = "cancel", id = record.op })
     end,
     read = function(dispatch, record)
-      return M.EXECUTORS["remote"].relay(dispatch, record, { action = "status", id = record.op })
+      return M.EXECUTORS["remote"].relay(dispatch, record, { action = "status", id = record.op, wait_ms = 0 })
     end,
   },
 }

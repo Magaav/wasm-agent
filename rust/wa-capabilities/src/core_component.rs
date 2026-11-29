@@ -99,6 +99,14 @@ const SSE_ARGS: usize = 6;
 ///   is UTC while the node it serves is not.
 pub const KERNEL_CALLS: &[&str] = &["local_tz"];
 
+/// Capabilities whose ANSWER cannot cross v1's value shapes (a flat string map at most), left out of `__names`
+/// so a guest reads them as absent and takes the path it keeps for a host without them (29/11). Measured:
+/// `host.sql_rows` (253d666c2) answers a list of row tables; listed, the guest's `lua/core/memory.lua` took
+/// it, and every boot that read the ledger failed with `unsupported_in_component_v1:sql_rows` - all five
+/// core_bridge rows. Unlisted, memory.lua answers the same rows through `sql_query`'s JSON, as
+/// scripts/test-sql-rows.lua proves the two paths agree.
+pub const ANSWER_CANNOT_CROSS: &[&str] = &["sql_rows"];
+
 /// The chunk name the guest's own errors report for [`LOCAL_TZ_LUA`].
 const LOCAL_TZ_NAME: &str = "local_tz";
 
@@ -839,7 +847,8 @@ impl State {
         match name {
             // The guest's boot: which names `host.*` resolves, the shipping Lua modules, the script.
             "__names" => {
-                let mut names: Vec<&str> = crate::capabilities::registry().iter().map(|c| c.name).collect();
+                let mut names: Vec<&str> = crate::capabilities::registry().iter().map(|c| c.name)
+                    .filter(|name| !ANSWER_CANNOT_CROSS.contains(name)).collect();
                 // The kernel's own calls cross the same import but have no registry entry (see
                 // `KERNEL_CALLS`); a guest resolves `host.<name>` from this list, so leaving them out
                 // would make `host.local_tz` read as absent in a kernel that answers it.

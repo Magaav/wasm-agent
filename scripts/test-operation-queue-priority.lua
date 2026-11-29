@@ -50,7 +50,9 @@ for index=1,6 do
   running[#running+1]=started.operation_id
 end
 -- The record names the CPU priority of what runs here.
-local first_status=call('status',{id=running[1]})
+-- Every status here is a LOOK (wait_ms=0): since 4e9d31da0 (28/11) a status of a running or queued operation waits
+-- for it by default, and this row reads the queue while it is full.
+local first_status=call('status',{id=running[1],wait_ms=0})
 check(type(first_status.cpu_priority)=='string' and first_status.cpu_priority~='',
   'an operation records the CPU priority it runs at: '..json.encode(first_status):sub(1,240))
 check(first_status.cpu_priority~='default',
@@ -68,14 +70,14 @@ check(tostring(ninth.error):find('operation_capacity',1,true)==nil,
   'never operation_capacity: '..json.encode(ninth):sub(1,300))
 local queued=false
 for _=1,20 do
-  local status=call2('status',{id=ninth.operation_id})
+  local status=call2('status',{id=ninth.operation_id,wait_ms=0})
   if status.state=='queued' then queued=true break end
   if status.settled==true then break end
   pause(50)
 end
 check(queued,'the one past the workload cap is recorded as queued while the node is full: '
-  ..json.encode(call2('status',{id=ninth.operation_id})):sub(1,300))
-local queued_status=call2('status',{id=ninth.operation_id})
+  ..json.encode(call2('status',{id=ninth.operation_id,wait_ms=0})):sub(1,300))
+local queued_status=call2('status',{id=ninth.operation_id,wait_ms=0})
 check(tostring(queued_status.queued_because)=='operation_capacity',
   'and says why it is waiting: '..json.encode(queued_status):sub(1,300))
 check(tonumber(queued_status.queue_limit)==6,'with the cap it is waiting for (the workload cap, '
@@ -93,7 +95,7 @@ repeat
   if waited.settled==true then settled=waited end
 until settled or host.now()>deadline
 check(settled~=nil,'the queued operation ran once a slot freed: '
-  ..json.encode(call2('status',{id=ninth.operation_id})):sub(1,300))
+  ..json.encode(call2('status',{id=ninth.operation_id,wait_ms=0})):sub(1,300))
 check(tonumber(settled and settled.process_exit_code)==0,'and its command succeeded: '
   ..tostring(settled and settled.process_exit_code))
 check(tonumber(settled and settled.queued_ms or 0)>0,'the queue wait is recorded on it: '

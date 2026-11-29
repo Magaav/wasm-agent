@@ -239,24 +239,33 @@ try {
   const switches_after = (screen().match(/switched to/g) || []).length;
   check('and a copy does not switch', switches_after === switches_before,
     'switch lines ' + switches_before + ' -> ' + switches_after);
-  // ---- 6b. a CLICK on a row copies it, the way the mouse is meant to -----------------------------
+  // ---- 6b. WHILE THE PAGE IS OPEN THE MOUSE IS THE TERMINAL'S (bfad0cea1, 28/11) --------------------------
+  // The 26/11 click-to-copy (a4b1622d6) did not survive wa-term becoming its own program: the panel is the
+  // program's, and the node ignores a mouse report while one is open until a `panel_click` capability exists
+  // (rust/wa-capabilities/src/host.rs, handle_mouse). bfad0cea1 then made that explicit - the node turns
+  // mouse reporting OFF while a panel is open, so the terminal's own selection works on the page (the
+  // /login link could not be selected) - and `c` is the copy. So this step asserts the contract as it is:
+  // the terminal has its mouse back, a click neither switches nor closes the page, and reports come back
+  // when the page closes (checked after the double Esc below).
+  const mouseFlags = () => String(tmux(['display-message', '-p', '-t', SESSION,
+    '#{mouse_any_flag}#{mouse_button_flag}#{mouse_standard_flag}']).stdout || '').trim();
+  check('while the page is open the terminal has its mouse back (no reports asked for)',
+    /^0+$/.test(mouseFlags()), 'mouse flags ' + mouseFlags());
   const row_here = screen().split(String.fromCharCode(10)).findIndex(line => line.includes('* alpha'));
   check('the row of this session is on the screen', row_here > 0, 'row ' + row_here);
-  const copies_before = (screen().match(/Copied \(/g) || []).length;
+  const switches_click = (screen().match(/switched to/g) || []).length;
   tmux(['send-keys', '-t', SESSION, '-l', click(6, row_here + 1)]);
-  await waitFor(() => (screen().match(/Copied \(/g) || []).length > copies_before, 'the click to copy', 20000);
-  check('a click on a row copies it', true);
-  // WHAT was copied, not just that something was: the notice counts the characters it sent, and an id is
-  // 36 of them. (tmux keeps an OSC 52 copy in no buffer this test can read - measured: save-buffer is
-  // empty with set-clipboard on - so the count and the Lua row's own encode/decode check carry it.)
-  check('and the text it copied is a whole id', screen().includes('Copied (36 characters)'),
-    'the notice must count the id it sent');
+  await sleep(1200);
+  check('a click on a row does not switch the session', (screen().match(/switched to/g) || []).length === switches_click);
+  check('and does not close the page', screen().includes('f filters'));
 
   // The panel's cancel is a DOUBLE Esc (one is the first byte of a sequence): one would leave the page
   // drawn and swallow the next command. Pressed twice, and waited for, before the next step.
   tmux(['send-keys', '-t', SESSION, 'Escape', 'Escape']);
   await waitFor(() => !screen().includes('f filters'), 'the page to close', 15000);
   check('a double Esc closes the page', true);
+  try { await waitFor(() => (!/^0+$/.test(mouseFlags()) ? true : null), 'mouse reports back on', 5000); } catch {}
+  check('and closing it takes the mouse reports back on', !/^0+$/.test(mouseFlags()), 'mouse flags ' + mouseFlags());
 
   // ---- 7. r renames the thread, and the ledger agrees ---------------------------------------
   tmux(['send-keys', '-t', SESSION, '/sessions', 'Enter']);
@@ -299,7 +308,13 @@ try {
   tmux(['send-keys', '-t', SESSION, 'Escape', 'Escape']);
   await sleep(600);
 
-  // ---- 8. switching away from a RUNNING turn leaves it running, and it lands where it started -------
+  // ---- 8. a RUNNING turn: the list opens over it, the turn lands where it started, and the switch follows ---
+  // SINCE 6f2262867 (28/11, Victor: "open the session list while a turn is running ... and come back") the
+  // mid-run list is a local view, published at once, and it is a READ: choosing a session switches this
+  // process's REPL, which is an operation, so the switch is made when the turn ends (lua/core/local_views.lua).
+  // This step asserted a switch in the middle of the turn, which the product no longer offers; what it
+  // protected is kept - the running turn is not stopped, lands in the thread it started in, and not in the one
+  // the reader goes to - and the switch is made the way it is offered, once the turn has finished.
   const before3 = counts();
   // The prompt must be its own before a line is typed into it: a key sent while the arm above is still
   // finishing is read by nothing, and the turn never starts.
@@ -309,23 +324,33 @@ try {
   await sleep(400);
   tmux(['send-keys', '-t', SESSION, 'Enter']);
   await waitFor(() => completions >= 3, 'the held model call', 60000);
-  // The turn is in flight now (its answer is held). The reader opens the list and leaves for beta.
+  // The turn is in flight now (its answer is held for HOLD_MS). The reader opens the list over it.
   tmux(['send-keys', '-t', SESSION, '/sessions', 'Enter']);
-  await waitFor(() => screen().includes('f filters'), 'the page mid-run', 30000);
+  await waitFor(() => (screen().includes('Sessions (') && screen().includes('Esc or') ? true : null), 'the list mid-run', 8000);
+  check('the list opens while the turn runs, and it is a read', !screen().includes('answer 2'),
+    'the held answer was already on screen: the list did not open mid-run');
+  tmux(['send-keys', '-t', SESSION, 'Escape', 'Escape']);
+  // The held answer lands with the finish line: the turn is not stopped by the list.
+  await waitFor(() => screen().includes('answer 2'), 'the held answer on screen', 60000);
+  check('the running turn finishes under the list', true);
+  const after3 = counts();
+  check('and its turn landed in alpha, where it started', after3[0].count === before3[0].count + 2,
+    'counts ' + JSON.stringify(before3) + ' -> ' + JSON.stringify(after3));
+  check('not in the other thread', after3[1].count === before3[1].count,
+    'counts ' + JSON.stringify(before3) + ' -> ' + JSON.stringify(after3));
+  // And the switch, now that the turn is over: the live page, a row, Enter.
+  await waitFor(() => screen().includes('Type a message'), 'the prompt after the slow turn', 30000);
+  await sleep(400);
+  tmux(['send-keys', '-t', SESSION, '/sessions', 'Enter']);
+  await waitFor(() => screen().includes('f filters'), 'the page after the run', 30000);
   await sleep(600);
   tmux(['send-keys', '-t', SESSION, 'Down']);
   await sleep(300);
   tmux(['send-keys', '-t', SESSION, 'Enter']);
-  await waitFor(() => screen().includes('switched to beta'), 'the switch mid-run', 30000);
-  check('a switch is possible while a turn runs', true);
-  // The held answer lands with the finish line: the turn is not stopped by the switch.
-  await waitFor(() => screen().includes('answer 2'), 'the held answer on screen', 60000);
-  check('the running turn finishes after the switch', true);
-  const after3 = counts();
-  check('and its turn landed in alpha, where it started', after3[0].count === before3[0].count + 2,
-    'counts ' + JSON.stringify(before3) + ' -> ' + JSON.stringify(after3));
-  check('not in the thread the reader switched to', after3[1].count === before3[1].count,
-    'counts ' + JSON.stringify(before3) + ' -> ' + JSON.stringify(after3));
+  await waitFor(() => screen().includes('switched to beta'), 'the switch after the run', 30000);
+  check('the switch is made once the turn has finished', true);
+  check('and moves no message', JSON.stringify(counts()) === JSON.stringify(after3),
+    'counts ' + JSON.stringify(after3) + ' -> ' + JSON.stringify(counts()));
 
   check('the fixture served every model call', completions >= 3, 'completions=' + completions);
   check('the provider key is in no file the session wrote', !spawnSync('grep', ['-rlF', KEY, WORK], {encoding: 'utf8'}).stdout);

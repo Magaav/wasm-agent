@@ -535,7 +535,7 @@ export -f record_row first_error_of
 # reason, which crosses the seam in `done-event.error` - a host-side record field. A node whose binary
 # predates it answers the suite with one named SKIP and returns in full once that node is installed;
 # nothing about the comparison is narrowed while it waits (scripts/test-codemode-component.lua).
-FAST_COMPONENT_NAMES=${WA_FAST_COMPONENTS:-graph hooks memory selfloop mesh codemode svc-echo tz outbox whatsapp-index email-outbox email-index}
+FAST_COMPONENT_NAMES=${WA_FAST_COMPONENTS:-graph hooks memory selfloop mesh codemode svc-echo tz outbox whatsapp-index email-outbox email-index wa-whatsapp}
 # `tz` and `outbox` (28/11, everything-is-a-component) are the two components whose ROWS fail when the
 # artifact is absent - scripts/test-tz-component.sh and scripts/test-outbox-component.sh assert that a node
 # with no such component answers "absent" rather than answering in-process, which is the whole point of the
@@ -873,7 +873,7 @@ else
   # they ran nowhere in the fast path - which is how two defects in it reached a landing (13/11: the key
   # quota leak behind `keystore_keyring_unavailable`, and a wrapped root read with the wrong cipher behind
   # `sealed_blob_version_unknown`).
-  for crate in wa-sqlite wa-host wa-host-support wa-governance wa-term wa-rendezvous wa-kernel-runtime wa-capabilities wa-operation wa-jobs wa-graph wa-sentinel wa-whatsapp-outbox wa-whatsapp-index wa-mesh wa-stt-remote wa-model-gateway wa-tool-progress wa-model-router wa-fleetview wa-keystore wa-tls wa-grant-policy; do
+  for crate in wa-sqlite wa-host wa-host-support wa-governance wa-term wa-rendezvous wa-kernel-runtime wa-capabilities wa-operation wa-jobs wa-graph wa-sentinel wa-whatsapp-outbox wa-email-outbox wa-whatsapp-index wa-mesh wa-stt-remote wa-model-gateway wa-tool-progress wa-model-router wa-fleetview wa-keystore wa-tls wa-grant-policy; do
     # A HERE-STRING, NOT A PIPE (measured 19/11: under \`set -o pipefail\`, \`printf | grep -q\` fails about 0.15% of the
     # time - grep exits at the first match and printf dies of SIGPIPE - and here that silently DROPS a crate from the
     # run, so the fast path tested less than it said. Measured: 3 false failures in 2000 calls.)
@@ -913,6 +913,27 @@ else
     HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(wa_build_jobs)}" wa_build_host_lock cargo build --release --offline --manifest-path rust/Cargo.toml -p wa-term --bin wa-term > "$work/build-wa-term-program.log" 2>&1 || program_rc=$?
     wa_build_time_record crate 'wa-term (program)' "$(( $(fast_now_ms) - pstart ))" "$(wa_build_time_note "$work/build-wa-term-program.log" "$program_rc")"
   fi
+  # THE COMPANIONS ARE THIS TREE'S (29/11): a test that starts an operation reaches wa-operations-supervisor,
+  # found beside the executable or on PATH - and a test binary runs from target/release/build/<crate>/out, beside
+  # neither. Measured: three host heartbeat_tests failed with operations_supervisor_missing on every fast run.
+  # This tree's own target/release goes first on PATH for the Rust rows, so they find the programs this run
+  # built, never an installed copy.
+  rust_path="${fast_build_target:-$ROOT/rust/target}/release:$PATH"
+  # AND THIS RUN'S COMPONENTS (29/11): since everything-is-a-component (5cad68936, 87b1f7486, 28/11) the WhatsApp
+  # query, outbox and email-send rules are components, and a node test with none installed answers
+  # *_component_absent before the rule it asserts - nine wa-capabilities tests read that word instead of their own.
+  # They get the set the Lua rows get (built from this tree above), copied so no test writes into the cache - and
+  # the same directory is the one the service tests copy a component from (WA_TEST_SERVICE_DIR): registry_row
+  # boots the real wa-whatsapp and read it from ~/.wasm-agent/components, which a scratch HOME never has.
+  rust_components=""
+  if [ -n "${FAST_COMPONENT_SOURCE:-}" ] && mkdir -p "$work/rust-components" 2>/dev/null \
+     && cp "$FAST_COMPONENT_SOURCE"/*.wasm "$FAST_COMPONENT_SOURCE"/*.wasm.sha256 "$FAST_COMPONENT_SOURCE"/*.json "$work/rust-components/" 2>/dev/null; then
+    # The artifacts only: the cache also holds a component's own state directories (wa-whatsapp.state), and
+    # a plain copy of those failed the whole step - measured, the rows then got no components at all.
+    rust_components="$(native "$work/rust-components")"
+  else
+    echo "fast: rust rows get NO components (the component build above was skipped): tests that ask one answer *_component_absent"
+  fi
   for crate in $( [ -n "$rust_home" ] && printf '%s' "$crates" ); do
     # THE BUILD, measured as the build the tests themselves need - never a second one. 'cargo test
     # --no-run' in the tests' own profile compiles exactly what the row below runs, and the row then
@@ -928,7 +949,7 @@ else
     wa_build_time_record crate "$crate" "$(( $(fast_now_ms) - bstart ))" "$(wa_build_time_note "$work/build-$crate.log" "$build_rc")"
     s=$(date +%s)
     if [ "$crate" = wa-sentinel ]; then
-      HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" cargo test --offline --manifest-path rust/wa-sentinel/Cargo.toml -- --test-threads=1 > "$work/rust-$crate.log" 2>&1
+      PATH="$rust_path" WA_COMPONENTS_DIR="$rust_components" WA_TEST_SERVICE_DIR="$rust_components" HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" cargo test --offline --manifest-path rust/wa-sentinel/Cargo.toml -- --test-threads=1 > "$work/rust-$crate.log" 2>&1
     elif [ "$crate" = wa-capabilities ]; then
       # wa-capabilities holds the streaming timeout tests (http_transport's phase budgets: 250 ms for
       # response headers, 500 ms of body silence) next to the agent-core pool's heavy ones. Those
@@ -936,12 +957,12 @@ else
       # of the crate first (the pool's engines, compiles and wasm instances cannot starve them), then
       # the streaming tests alone. Neither run skips anything - the split is the isolation, not a
       # filter on what is proved (docs/KERNEL.md, "A2.3").
-      HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-capabilities \
+      PATH="$rust_path" WA_COMPONENTS_DIR="$rust_components" WA_TEST_SERVICE_DIR="$rust_components" HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-capabilities \
         -- --skip http_transport::streaming_timeout_tests > "$work/rust-$crate.log" 2>&1 \
-      && HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-capabilities \
+      && PATH="$rust_path" WA_COMPONENTS_DIR="$rust_components" WA_TEST_SERVICE_DIR="$rust_components" HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-capabilities \
         -- http_transport::streaming_timeout_tests >> "$work/rust-$crate.log" 2>&1
     else
-      HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" cargo test --release --offline --manifest-path rust/Cargo.toml -p "$crate" > "$work/rust-$crate.log" 2>&1
+      PATH="$rust_path" WA_COMPONENTS_DIR="$rust_components" WA_TEST_SERVICE_DIR="$rust_components" HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" cargo test --release --offline --manifest-path rust/Cargo.toml -p "$crate" > "$work/rust-$crate.log" 2>&1
     fi
     c=$?; ran=$((ran + 1)); ms=$(( ($(date +%s) - s) * 1000 ))
     if [ "$c" = 0 ]; then echo "fast: rust $crate ok ($(( $(date +%s) - s ))s)"; record_row pass rust "rust $crate" "$c" "$ms" 0 ''
@@ -967,7 +988,46 @@ else
 fi
 
 # ---- 3. contract checks -------------------------------------------------------------------------------
-check() { name=$1; shift; s=$(fast_now_ms)
+# THE CHECK ROWS RUN IN A POOL (29/11). Measured on ca826d388: the Lua rows took 3 min of wall clock 8-wide, and
+# then these rows took 17 min ONE AT A TIME (1041 s of 1245 s) - the suite's whole cost past Victor's ten minutes.
+# Each row already owns its scratch home, its port and its private tmux server (scripts/lib/tmux-session.mjs), so
+# up to WA_FAST_CHECK_JOBS (default 4; 1 = the old serial order) run at once. A row's output is buffered and printed
+# in the order the rows are listed, and its verdict counts exactly as before. A row that measures the MACHINE
+# rather than itself (what /tmp holds, which processes are orphaned) cannot share it, so check_alone drains the
+# pool first and runs it by itself.
+check_jobs=${WA_FAST_CHECK_JOBS:-4}
+case "$check_jobs" in ''|*[!0-9]*) check_jobs=4 ;; esac
+# wait -n is bash 4.3+; an older bash runs the rows in order. Asked of the VERSION: probing `wait -n` with no
+# child answers 127 on every bash, which silently ran the whole pool serially (measured 29/11: 850 s of rows in 857 s).
+if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -lt 3 ]; }; then check_jobs=1; fi
+check_seq=0; check_pending=""
+mkdir -p "$work/checks" 2>/dev/null || check_jobs=1
+check() {
+  if [ "$check_jobs" -le 1 ]; then check_now "$@"; return; fi
+  check_seq=$((check_seq + 1)); local tag; tag=$(printf '%04d' "$check_seq")
+  while [ "$(jobs -rp | wc -l)" -ge "$check_jobs" ]; do wait -n 2>/dev/null || break; done
+  ( ran=0 fails=0 skipped=0 envfails=0 failed_rows=""
+    check_now "$@" > "$work/checks/$tag.out" 2>&1
+    printf '%s\t%s\t%s\t%s\t%s\n' "$ran" "$fails" "$skipped" "$envfails" "$failed_rows" > "$work/checks/$tag.tally" ) &
+  check_pending="$check_pending $tag"
+}
+check_drain() { # wait for the pool, then print each row's lines and add its counts, in listed order
+  local tag r f s e rows
+  wait
+  for tag in $check_pending; do
+    cat "$work/checks/$tag.out" 2>/dev/null
+    if IFS="$(printf '\t')" read -r r f s e rows < "$work/checks/$tag.tally" 2>/dev/null; then
+      ran=$((ran + r)); fails=$((fails + f)); skipped=$((skipped + s)); envfails=$((${envfails:-0} + e))
+      [ -n "$rows" ] && failed_rows="$failed_rows $rows"
+    else
+      fails=$((fails + 1)); failed_rows="$failed_rows pool-row-$tag"
+      echo "FAIL pool-row-$tag: the row left no tally (its output: $work/checks/$tag.out)"
+    fi
+  done
+  check_pending=""
+}
+check_alone() { check_drain; check_now "$@"; }
+check_now() { name=$1; shift; s=$(fast_now_ms)
   wa_environment_retry "$name" "$work/check-$name.log" "$@"; c=$?
   ran=$((ran + 1)); ms=$(( $(fast_now_ms) - s ))
   if [ "$c" = 0 ]; then
@@ -1316,7 +1376,10 @@ check sentinel-boot-reachable bash scripts/test-sentinel-boot-reachable.sh
 check sentinel-boot-shapes bash scripts/test-sentinel-boot-shapes.sh
 # THE WATCHER LINE ASKS THE SENTINEL (28/11): `wa status` said "not running" while `wa-sentinel status` said up
 # with a pid - two answers to one question. This row needs no real sentinel: a fixture executable answers.
-check status-watcher-line env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-status-watcher-line.lua" "$bin" --db "$work/status-watcher-line.db"
+# ITS OWN HOME (29/11): the line asks the sentinel that owns the fact (28/11), and on a laptop whose real sentinel
+# is up the row read "running (pid 1145)" - it graded the machine. A scratch home has no watcher, by construction.
+mkdir -p "$work/status-watcher-home"
+check status-watcher-line env HOME="$work/status-watcher-home" WASM_AGENT_HOME="$work/status-watcher-home" WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-status-watcher-line.lua" "$bin" --db "$work/status-watcher-line.db"
 # THE REPORT CITED A QUERY THAT DID NOT EXIST (27/11): docs/missions/reports/waiting-costs-no-turns.md names
 # wct-query.sql as its after-measurement, and the file was never in the tree. The row checks the query exists,
 # parses, still counts the four numbers the before was taken with, and answers a real 1-day window.
@@ -1388,7 +1451,7 @@ check status-resets env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-
   # The JavaScript tests no harness named (measured 2026-11-11: 45 of 237) were audited: the ones that are
   # self-contained and test live code run here, and scripts/test-orphans.json carries the reason for every
   # one that cannot. The ledger check fails on a new orphan, a stale entry or a declared one gone wired.
-  check orphan-tests node scripts/test-orphan-tests.mjs
+  check_alone orphan-tests node scripts/test-orphan-tests.mjs
 # THE NODE-BINARIES LIB HANDS A CALLER ITS WHOLE API (21/11): a stray double quote turned six function definitions into
 # plain words; `bash -n` still passed and sourcing was silent with rc=0, so it surfaced only at the first call site as
 # "wa_node_binary_download: command not found". The row existed and nothing ran it (orphan ledger, 28/11).
@@ -1441,7 +1504,7 @@ check scratch-home bash scripts/test-scratch-home.sh
 # that roots a temp family at the literal /tmp, the dynamic half RUNS two of the fixed rows with a TMPDIR of
 # their own and requires it empty afterwards, and the third half requires main-health, preflight and this
 # runner to refuse a machine with no room by name (tmp_low). 0.6 s measured.
-WA_BIN="$bin" check tmp-cleanliness node scripts/test-tmp-cleanliness.mjs
+WA_BIN="$bin" check_alone tmp-cleanliness node scripts/test-tmp-cleanliness.mjs
 # A probe child never probes again, across module instances and across a fresh Lua state: two real
 # dofiles, the unmarked one fans out, the marked one starts nothing, and a joiner gets the ANSWER
 # (test-nodes-probe-instances.lua; the 19/11 recursion and the 554-process crowd).
@@ -1606,6 +1669,8 @@ check commit-id bash scripts/test-commit-id.sh
 
 # The measured build times of everything this run compiled, before the verdict, so the claim
 # and the numbers are one screen apart (no gate: scripts/lib/build-times.sh says why).
+# Every pooled row has ended and been counted before anything below reads the counts.
+check_drain
 wa_build_time_summary
 # The module map, from the same ledger (ARCHITECTURE.md, "Modules over the monolith"): what the tree is
 # made of, what each part cost to build, which parts state a measured win, which pairs moved together in
@@ -1628,9 +1693,20 @@ elapsed=$(( $(date +%s) - started ))
 # place the verdict means anything, which is why the line says the seconds it measured.
 BUDGET_S=${WA_SUITE_BUDGET_S:-600}
 rows_total_ms=$(awk -F'\t' '$2 ~ /^[0-9]+$/ {s+=$2} END {print s+0}' "$work/lua.tsv" 2>/dev/null)
-if [ "${rows_total_ms:-0}" -gt $((BUDGET_S * 1000)) ]; then
+# THE NUMBER IS THE SUITE'S WALL CLOCK (29/11), which is what "the full suite finishes inside ten minutes" says. The
+# first version (23466f099) compared the Lua rows' SUMMED seconds - rows that run 8 at a time - so a suite that
+# finished in 3 minutes of Lua rows read as 1406 s, and no run could pass however fast it was. The summed seconds
+# stay on the line, because a row that grows is still the thing to read.
+# COMPILING IS NOT THE SUITE (29/11, the first landing of this rule): a tree with a cold build dir - the canonical
+# checkout has its own - compiled 305 s of crates and components inside the run (wa-capabilities' test build alone
+# 132 s) and read 766 s against 498 s for the same tree warm. The compiles are measured by name above
+# (wa_build_time_summary), so the budget is the wall clock less those recorded builds, and the line says both.
+build_ms=$(awk -F'\t' '$3 ~ /^[0-9]+$/ {s+=$3} END {print s+0}' "${wa_build_times_file:-/nonexistent}" 2>/dev/null)
+suite_s=$(( ${elapsed:-0} - ${build_ms:-0} / 1000 ))
+[ "$suite_s" -ge 0 ] || suite_s=0
+if [ "$suite_s" -gt "$BUDGET_S" ]; then
   fails=$((fails + 1))
-  echo "FAIL suite-budget (${rows_total_ms}ms of Lua rows): past the ${BUDGET_S}s budget for the full suite"
+  echo "FAIL suite-budget (${suite_s}s of checks = ${elapsed}s wall clock less ${build_ms}ms of recorded compiles; ${rows_total_ms}ms of Lua rows summed): past the ${BUDGET_S}s budget for the full suite"
   bash "$ROOT/scripts/rows-cost.sh" --rows 10 2>/dev/null | sed -n '/slowest rows/,/^$/p' | sed 's/^/fast: /'
   bash "$ROOT/scripts/rows-cost.sh" --rows 10 2>/dev/null | sed -n '/got slower/,/^$/p' | sed 's/^/fast: /'
 fi

@@ -78,7 +78,9 @@ eq(openai.usage.reasoning_tokens, 5, "usage: reasoning")
 eq(openai.usage.cache_read_tokens, 8, "usage: cache read")
 
 local anthropic = replay("anthropic-stream.json", "anthropic-messages")
-eq(anthropic.usage.input_tokens, 10, "anthropic usage: input")
+-- The record's input is the WHOLE prompt, the cached share inside it, as the OpenAI shape already reports
+-- it (b8ba02609, 28/11): Anthropic's own input_tokens (10) counts only the uncached part, plus 4 read from cache.
+eq(anthropic.usage.input_tokens, 14, "anthropic usage: input (uncached 10 + cache read 4)")
 eq(anthropic.usage.cache_read_tokens, 4, "anthropic usage: cache read")
 eq(anthropic.usage.output_tokens, 9, "anthropic usage: output from message_delta")
 

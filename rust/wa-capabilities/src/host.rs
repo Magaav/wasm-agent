@@ -402,6 +402,13 @@ fn build_config(url: &str, read: u64) -> Result<ureq::config::Config, String> {
 /// anything was reported (measured 10/11: 12 minutes, session a073ee85). `first_response_seconds`
 /// lets that call bound itself in tens of seconds and name the outcome (`provider_stalled`).
 fn build_config_with(url: &str, read: u64, respond: u64) -> Result<ureq::config::Config, String> {
+    Ok(config_builder_with(url, respond)?.timeout_recv_body(Some(std::time::Duration::from_secs(read))).build())
+}
+
+/// The builder every config here starts from: connect, response deadline and trust - and NO body bound, which
+/// each use names for itself (a request its read timeout; a stream none, see http_transport::stream_agent).
+fn config_builder_with(url: &str, respond: u64)
+    -> Result<ureq::config::ConfigBuilder<ureq::typestate::AgentScope>, String> {
     let (connect, _, _) = http_timeouts();
     // Whose certificates are trusted is the machine's answer, not this call's - for a request that
     // can consult an anchor at all. wa-tls reads SSL_CERT_FILE / SSL_CERT_DIR the way OpenSSL does; a
@@ -412,12 +419,11 @@ fn build_config_with(url: &str, read: u64, respond: u64) -> Result<ureq::config:
     let mut builder = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_connect(Some(std::time::Duration::from_secs(connect)))
-        .timeout_recv_response(Some(std::time::Duration::from_secs(respond)))
-        .timeout_recv_body(Some(std::time::Duration::from_secs(read)));
+        .timeout_recv_response(Some(std::time::Duration::from_secs(respond)));
     if wa_tls::is_tls(url) {
         builder = builder.tls_config(wa_tls::tls_config().map_err(|error| error.to_string())?);
     }
-    Ok(builder.build())
+    Ok(builder)
 }
 
 fn agent(url: &str) -> Result<ureq::Agent, String> {
@@ -2868,7 +2874,8 @@ pub extern "C-unwind" fn http_sse(l: *mut LuaState) -> c_int {
     let (_, read, _) = http_timeouts();
     let total = std::time::Duration::from_secs(seconds as u64);
     let total = crate::subagents::remaining_budget().map(|remaining| total.min(remaining)).unwrap_or(total);
-    let config = match build_config(&url, read) {
+    let (_, _, respond) = http_timeouts();
+    let config = match config_builder_with(&url, respond) {
         Ok(config) => config,
         // No answer about trust, so no request: the shape every other refusal here takes.
         Err(error) => {
@@ -6708,6 +6715,10 @@ mod terminal_tests {
                 .unwrap_or_else(|| panic!("no line number in {row:?}"))
         }
         fn a_long_chat(state: &mut super::ConsoleInput) {
+            // Every chat here is drawn by the terminal PROGRAM (wa-term-own-program): the wheel instances below
+            // were left on the default handle when the test moved, so they drew nothing and the row failed on
+            // an empty screen. The setup attaches it once, for all four.
+            state.transcript = program_screen();
             state.editor = Some(open_box(&mut state.transcript, 39, 80, 3, false));
             for n in 0..400 { state.transcript.write(&format!("line {n}\n")); }
             let _ = super::layout_frame(state); // one frame: the transcript knows its height
@@ -6715,7 +6726,6 @@ mod terminal_tests {
 
         // The key: the editor's own bytes, and the arm the host runs for them.
         let mut keys = super::ConsoleInput::default();
-        keys.transcript = program_screen();
         a_long_chat(&mut keys);
         let bottom = first(&mut keys);
         let mut action = Action::None;

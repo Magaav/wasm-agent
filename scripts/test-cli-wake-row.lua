@@ -11,6 +11,13 @@
 -- absent, not blank, when nothing is scheduled.
 --
 -- Hermetic: the ledger is this row's own scratch database; no model, no network, no node.
+-- The snapshot below was drawn with the stock-font UNICODE set. The set is pinned here because the default is
+-- the face this process's terminal draws (lua/core/icons.lua, item 6): on a machine whose terminal draws wa
+-- Icons the row used to compare that machine's glyphs against the stored ones (measured 29/11: 󰑐0 vs #0).
+do
+  local real_getenv = host.getenv
+  host.getenv = function(k) if k == "WA_ICONS" then return "unicode" end return real_getenv(k) end
+end
 local json = dofile("lua/vendor/json.lua")
 local memory = dofile("lua/core/memory.lua")
 memory.setup()

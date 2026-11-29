@@ -118,7 +118,15 @@ say("gone_why", why2 or "")
 local wrote = select(1, host.write_file(work .. "/probe.lua", probe))
 if not wrote then cleanup(); print("FAILED: the probe script could not be written into " .. work); os.exit(1) end
 
-local staged = exec("cp " .. binary .. " " .. work .. "/wa && chmod 755 " .. work .. "/wa", "/", 120)
+-- The programs an install places TOGETHER travel with the copy: since c5e5ffbd0 (27/11) every host.exec goes
+-- through wa-operations-supervisor found beside the binary, so a lone `wa` refuses every command
+-- (operations_supervisor_missing) and the probe's own "is it a file" read came back empty.
+local beside = binary:match("^(.*)/[^/]*$") or "."
+local companions = ""
+for _, name in ipairs({ "wa-operations-supervisor", "wa-term" }) do
+  companions = companions .. " && { [ ! -f " .. beside .. "/" .. name .. " ] || cp " .. beside .. "/" .. name .. " " .. work .. "/" .. name .. "; }"
+end
+local staged = exec("cp " .. binary .. " " .. work .. "/wa && chmod 755 " .. work .. "/wa" .. companions, "/", 120)
 if (staged.code or 1) ~= 0 then
   cleanup()
   print("FAILED: this tree's binary could not be copied to " .. work .. "/wa: " .. trim(staged.stderr))

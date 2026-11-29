@@ -140,7 +140,7 @@ rust_path() { # <root>
   for entry in \
     rust/components/wa-whatsapp/Cargo.toml rust/components/wa-whatsapp/manifest.json \
     rust/components/mcp-whatsapp/Cargo.toml rust/components/mcp-whatsapp/manifest.json \
-    rust/wa-whatsapp-index/src/lib.rs rust/wa-whatsapp-outbox/src/lib.rs \
+    rust/components/wa-whatsapp/index/src/lib.rs rust/wa-whatsapp-outbox/src/lib.rs \
     scripts/whatsapp-stt-local.py scripts/whatsapp-ocr-local.py \
     scripts/whatsapp-connector-http.mjs scripts/whatsapp-readiness.mjs \
     stt/python-stt-dependency.json stt/python-stt-linux-arm64.requirements.txt \

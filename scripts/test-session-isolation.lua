@@ -165,7 +165,7 @@ for _, action in ipairs(actions) do
   eq(answer.error, "operation_not_yours", "B's " .. action[1] .. " of A's operation is refused by name")
 end
 -- A itself can do all of it: the refusal is about whose it is, not about the operation.
-local state = tools.dispatch(memory, "operation", { action = "status", id = id }, "master", ctx_a) or {}
+local state = tools.dispatch(memory, "operation", { action = "status", id = id, wait_ms = 0 }, "master", ctx_a) or {}
 eq(state.operation_id, id, "A can read its own operation")
 ok(state.session == "iso-session-a", "and the record says which session owns it: " .. tostring(state.session))
 local page = tools.dispatch(memory, "operation", { action = "read", id = id, stream = "stdout", limit = 64 },
@@ -415,7 +415,7 @@ end
 eq(#held_d, 2, "a second session's starts are admitted, not refused: " .. #held_d)
 local queued_d = nil
 for _ = 1, 60 do
-  local status = tools.dispatch(memory, "operation", { action = "status", id = held_d[1] }, "master", ctx_d) or {}
+  local status = tools.dispatch(memory, "operation", { action = "status", id = held_d[1], wait_ms = 0 }, "master", ctx_d) or {}
   if status.state == "queued" then queued_d = status break end
   if status.state == "running" or status.settled == true then break end
   host.sleep(50)
@@ -549,7 +549,7 @@ ok(env_text:find("ISOLATION_TEST_PLAIN=", 1, true) ~= nil,
   "and a name no rule matches still arrives (the control)")
 local withheld_probe = tools.dispatch(memory, "operation", { action = "start", command = command, timeout_seconds = 60 }, "master", ctx_a) or {}
 if type(withheld_probe.operation_id) == 'string' then
-  local state9 = tools.dispatch(memory, "operation", { action = "status", id = withheld_probe.operation_id }, "master", ctx_a) or {}
+  local state9 = tools.dispatch(memory, "operation", { action = "status", id = withheld_probe.operation_id, wait_ms = 0 }, "master", ctx_a) or {}
   local names = state9.env_withheld or {}
   local named = false
   for _, entry in ipairs(type(names) == 'table' and names or {}) do if tostring(entry) == "GH_TOKEN" then named = true end end
@@ -569,7 +569,7 @@ local peer_start = wa_peer_dispatch("operation", { action = "start", command = c
   { node_id = "iso-peer-node", role = "master" }, "master")
 ok(type(peer_start) == 'table', "a peer call dispatches: " .. json.encode(peer_start or {}):sub(1, 160))
 if type(peer_start) == 'table' and type(peer_start.operation_id) == 'string' then
-  local peer_state = tools.dispatch(memory, "operation", { action = "status", id = peer_start.operation_id },
+  local peer_state = tools.dispatch(memory, "operation", { action = "status", id = peer_start.operation_id, wait_ms = 0 },
     "master", { session_id = "peer:iso-peer-node", user_id = "master" }) or {}
   eq(peer_state.session, "peer:iso-peer-node", "the work a peer asks for belongs to that peer's own session")
   local forged = wa_peer_dispatch("operation", { action = "list", session_id = "iso-session-a" },

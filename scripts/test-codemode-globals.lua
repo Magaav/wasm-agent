@@ -126,10 +126,15 @@ check(tostring(r.fix):find('Change line 1 and run the script again.', 1, true) ~
 -- 4. The trailing sentence is printed ONCE: a nested refusal carries one out, and the outer sentence used
 -- to append a second (measured: "... run the script again. No call had succeeded yet. No call had
 -- succeeded yet.").
+-- Since 28/11 (3adb5a5d7) `run` is the code-mode door itself and on DIRECT_ONLY, so a script can no
+-- longer open a nested script: the nested call is refused as the door, before any SyntaxError could be
+-- raised inside it. The refusal is still a nested one and still carries the trailing sentence, so the
+-- "printed once" half is unchanged.
 r = run('await tools.run({code: "const a = ;"});')
 local fix = tostring(r.fix)
-check(r.ok == false and tostring(r.error):find('^tools%.run failed: SyntaxError') ~= nil,
-  'a nested run refusal is unwrapped: ' .. shown(r))
+check(r.ok == false and r.code == 'codemode_target_not_available: run runs outside code mode'
+  and tostring(r.error):find('codemode_target_not_available', 1, true) ~= nil,
+  'a nested run is refused as the direct-only door, unwrapped once: ' .. shown(r))
 check(occurrences(fix, 'No call had succeeded yet.') == 1,
   'and "No call had succeeded yet." is printed once (' .. occurrences(fix, 'No call had succeeded yet.') .. '): ' .. shown(r))
 

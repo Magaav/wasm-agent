@@ -1,3 +1,4 @@
+-- fast-components: outbox
 -- Operator approval of outgoing WhatsApp drafts (docs/APPROVE.md): the switch, the gate, the ballon's
 -- three decisions, the queue that outlives a restart, and the evaluation record.
 --
@@ -217,7 +218,10 @@ ok(find_draft(approve.list(ctx).drafts, second.draft) ~= nil,
 
 -- ---- a send from inside a code-mode script -------------------------------------------------------
 local pending = dofile("lua/core/codemode_pending.lua")
-local nested = call("mcp_whatsapp_send", { chat = BRUNO, text = "de dentro de um script" })
+-- wait_s = 0 (29/11): with no wait named the send sits out the tool's 60 s default (M.WAIT.default_s) for an
+-- operator this hermetic row never has, and the answer it then gives is the same gated draft - measured
+-- 60.5 s of this row's 60.5 s in the full suite. The gate, not the wait, is what this check proves.
+local nested = call("mcp_whatsapp_send", { chat = BRUNO, text = "de dentro de um script", wait_s = 0 })
 ok(nested.jastate ~= "done", "a script's send does not claim to have sent")
 ok(type(nested.draft) == "string", "a send made inside a code-mode script is gated the same way: " .. json.encode(nested))
 

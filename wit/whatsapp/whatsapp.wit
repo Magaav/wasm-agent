@@ -69,21 +69,25 @@ interface ops {
 
     /// Every op this build answers, with its effect class. The caller gates its own capability on the
     /// class it reads here, so the mapping lives on the side that knows it.
+    // sync-export: the fixed list of ops this component answers - no I/O, nothing to await.
     registry: func() -> list<op>;
 
     /// One question, answered. The first argument is the op; the second carries the tool's own arguments
     /// exactly as its catalogue row builds them. The returned document is byte for byte what the tool
     /// answers today.
+    // async-abi: the caller awaits one bounded answer; there is no partial answer to stream.
     ask: async func(op: string, args-json: string) -> result<answer, failure>;
 
     /// One question whose answer is bytes this node writes into its own bounded folder (`download`, and
     /// an archive export). The document names what the bytes are; the caller owns the path and the prune.
+    // async-abi: one answer, its bytes paged inside `chunked`; the pages are the answer, not progress.
     ask-bytes: async func(op: string, args-json: string) -> result<chunked, failure>;
 
     /// One outgoing message, AFTER the caller's own policy: the rate limit, the daily cap and the audit
     /// stay in the host, because they must be enforced where the account is and no governance world
     /// exists (`ready-whatsapp-world.md` §4.3). Resolves with what WhatsApp did with it - a future, not
     /// a handle to poll.
+    // async-abi: one send, one receipt; delivery progress belongs to the outbox, not to this call.
     send: async func(args-json: string) -> result<answer, failure>;
 }
 

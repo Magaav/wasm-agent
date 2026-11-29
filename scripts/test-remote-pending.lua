@@ -603,7 +603,8 @@ check(tostring(reason):find("remote_unreachable", 1, true) ~= nil,
 check(failure_calls.n >= 1 and failure_calls.n <= 40,
   "the failing calls are bounded by the same cap (" .. tostring(failure_calls.n) .. ")")
 -- The operation itself is untouched: the peer still has it running.
-local after_failure = tools.dispatch(memory, "operation", { action = "status", id = held_for_failure.op },
+-- A look, not a wait (wait_ms = 0): since 4e9d31da0 (28/11) a status of a running operation waits for it.
+local after_failure = tools.dispatch(memory, "operation", { action = "status", id = held_for_failure.op, wait_ms = 0 },
   "master", peer_ctx) or {}
 check(after_failure.settled ~= true, "the operation itself was never cancelled by the transport failure")
 tools.dispatch(memory, "operation", { action = "cancel", id = held_for_failure.op }, "master", peer_ctx)

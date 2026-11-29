@@ -81,7 +81,7 @@ end
 -- assertion below deterministic instead of load-dependent.
 local running_seen, running_waited_ms = false, 0
 while running_waited_ms < 20000 do
-  local state = tools.dispatch(memory, 'operation', { action = 'status', id = op }, 'master', ctx)
+  local state = tools.dispatch(memory, 'operation', { action = 'status', id = op, wait_ms = 0 }, 'master', ctx)
   if type(state) == 'table' and tostring(state.state) == 'running' then running_seen = true; break end
   if host.sleep then host.sleep(100) end
   running_waited_ms = running_waited_ms + 100

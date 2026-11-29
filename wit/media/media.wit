@@ -59,6 +59,7 @@ interface probe {
     }
 
     /// Header-level reading only: no frame is decoded, so this answers in milliseconds for any size.
+    // async-abi: one probe, one description; nothing streams.
     describe: async func(source: file) -> result<description, error>;
 }
 
@@ -87,6 +88,7 @@ interface frames {
     }
 
     /// Each still is a FILE the caller reads by path. The list is never the image bytes.
+    // async-abi: the stills the request bounds, returned together; the request is the backpressure.
     take: async func(request: request) -> result<list<still>, error>;
 }
 
@@ -107,6 +109,7 @@ interface audio {
         elapsed-ms: u64,
     }
 
+    // async-abi: one track out; nothing streams.
     extract: async func(request: request) -> result<track, error>;
 }
 

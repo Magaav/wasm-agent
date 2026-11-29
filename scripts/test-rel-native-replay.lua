@@ -70,7 +70,10 @@ end
 local FENCE='```'
 local function script_block()
   local a='const a = await tools.operation({action:"await", id:"'..op..'", wait_s:1});'
-  local b='const l = await tools.operation({action:"status", id:"'..op..'"});'
+  -- The status is a LOOK (wait_ms:0), as it was when this shape was measured (19/11): since 4e9d31da0 (28/11)
+  -- a bare status of a running operation waits for it to settle, which would end the 45 s build in round 1
+  -- and leave nothing for the guard to judge.
+  local b='const l = await tools.operation({action:"status", id:"'..op..'", wait_ms:0});'
   local c='return {state:a.state, log:l.output_bytes};'
   return a..'\n'..b..'\n'..c
 end

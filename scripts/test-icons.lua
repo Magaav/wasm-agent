@@ -259,7 +259,11 @@ eq(resolved_with("wa", "icons = ascii\n").set, "wa", "the environment beats the 
 -- process's terminal was measured to be wa Icons (the fixtures below pin each of the three cases). This
 -- asserted the other way round until 21/11 - resolve()==wa if and only if the record said installed -
 -- which is the glue-over-the-numbers bug itself, written down as a test.
-local home_default = icons.resolve()
+-- The face is INJECTED as "cannot be measured": since item 6 (c88421105, 23/11) the face is asked whatever the
+-- record says, so on a machine whose terminal really draws wa Icons the uninjected default IS wa - correct for
+-- that machine, and a row that read it would be grading the laptop it runs on (measured 29/11).
+local UNMEASURED = { face = { observation = { seen = { "bash" }, stats = {} } } }
+local home_default = icons.resolve(nil, UNMEASURED)
 ok(home_default.set ~= "wa" or icons.installed(), "wa is never chosen when nothing was installed")
 ok(type(home_default.source) == "string" and home_default.source ~= "",
   "and the default always carries its reason: " .. tostring(home_default.source))
@@ -370,8 +374,8 @@ eq(unreadable.set, "unicode", "a config that cannot be read is not glued")
 ok(tostring(unreadable.source):find("could not be read", 1, true) ~= nil, "and names the file: " .. tostring(unreadable.source))
 
 -- No record at all: nothing to measure, and the stock glyphs.
-eq(icons.resolve(nil, { record = {} }).set, "unicode", "without a record the default is still unicode")
-eq(icons.resolve(nil, { record = { ["wa Icons"] = false } }).set, "unicode", "and a record that says wa Icons is absent is not a yes")
+eq(icons.resolve(nil, { record = {}, face = { observation = NO_TERMINAL } }).set, "unicode", "without a record the default is still unicode")
+eq(icons.resolve(nil, { record = { ["wa Icons"] = false }, face = { observation = NO_TERMINAL } }).set, "unicode", "and a record that says wa Icons is absent is not a yes")
 
 -- Two readers of one question agree: chat.lua asks icons.resolve, cli_view renders it.
 view_lib.use_icons("unicode")

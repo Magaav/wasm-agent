@@ -14,7 +14,7 @@
 -- SCOPE, stated so a reviewer can disagree with it precisely. It judges the crates that bound a tool
 -- call's own answer and the names inside them that mark such a wait:
 --
---   rust/wa-whatsapp-index   the index behind whatsapp_search/read/media/download
+--   rust/components/wa-whatsapp/index   the index behind whatsapp_search/read/media/download
 --   rust/wa-email-index      the index behind the mail tools
 --   rust/wa-capabilities     the host side that calls them (its DOWNLOAD_WAIT_MS)
 --
@@ -48,7 +48,7 @@ local shared_ms = default_s * 1000
 ok(shared_ms == 60000, "the shared default is read from its owner and is 60 s (it is " .. shared_ms .. " ms)")
 
 local judged = {
-  "rust/wa-whatsapp-index/src/lib.rs",
+  "rust/components/wa-whatsapp/index/src/lib.rs", -- moved into its component by 232a2f441 (28/11)
   "rust/wa-email-index/src/lib.rs",
   "rust/wa-capabilities/src/whatsapp_query.rs",
 }

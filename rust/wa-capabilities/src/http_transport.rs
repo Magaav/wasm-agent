@@ -301,7 +301,17 @@ pub fn agent(config: Config) -> ureq::Agent {
 }
 
 /// One stream owns its phase marker and deadline; pooled requests never share it.
-pub fn stream_agent(config: Config, idle: Duration, total: Duration) -> (ureq::Agent, StreamControl) {
+///
+/// THE BODY HAS NO UREQ TOTAL (29/11). ureq's `timeout_recv_body` is "max total duration for receiving the response
+/// body ... not restarted for each read" (ureq 3.4.2, config.rs), and the node configured it with the READ timeout
+/// (180 s) meaning "each read": every provider stream that talked for longer than that was cut mid-answer with
+/// "timeout: receive body". Measured here: a body sending a chunk every 100 ms died at exactly the configured
+/// 500 ms. A stream's body is bounded by THIS transport instead - `idle` per read once the headers are in, and
+/// `total` as the whole request's deadline (StreamControl::read_budget) - so the builder's body total is
+/// removed here, whatever the caller set, and a caller cannot hand one in by mistake.
+pub fn stream_agent(config: ureq::config::ConfigBuilder<ureq::typestate::AgentScope>, idle: Duration, total: Duration)
+    -> (ureq::Agent, StreamControl) {
+    let config = config.timeout_recv_body(None).build();
     let control = StreamControl {
         headers_received: Arc::new(AtomicBool::new(false)),
         deadline: std::time::Instant::now() + total,
@@ -342,11 +352,11 @@ mod streaming_timeout_tests {
         (url, worker)
     }
 
-    fn config() -> Config {
+    // The production shape: a response deadline and a body "read" timeout. stream_agent must neutralise the latter.
+    fn config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
         ureq::Agent::config_builder().proxy(None)
             .timeout_recv_response(Some(Duration::from_millis(250)))
             .timeout_recv_body(Some(Duration::from_millis(500)))
-            .build()
     }
 
     #[test]
@@ -361,14 +371,20 @@ mod streaming_timeout_tests {
         worker.join().unwrap();
     }
 
+    /// THE NEGATIVE CONTROL, for the ureq this tree links (3.4.2 since 371c9f940, 27/11). It used to show the
+    /// header deadline cutting a talking body (ureq 3.4.0 carried it into body timing, 1e1f20473); 3.4.2 does not,
+    /// so that failure no longer exists to show. What the marker still decides is the IDLE bound: the same silent
+    /// gap that silent_body_uses_idle_timeout cuts at 500 ms is waited out here, bounded only by the total, because
+    /// nobody said the headers were in. A stream that forgets received_headers() is a stream with no idle bound.
     #[test]
-    fn old_header_policy_cuts_a_talking_stream() {
-        let (url, worker) = server(Duration::ZERO, Duration::from_millis(100), 12);
-        let (agent, _control) = stream_agent(config(), Duration::from_millis(500), Duration::from_secs(5));
+    fn without_the_marker_a_silent_body_has_no_idle_bound() {
+        let (url, worker) = server(Duration::ZERO, Duration::from_millis(800), 1);
+        let (agent, _control) = stream_agent(config(), Duration::from_millis(500), Duration::from_secs(3));
         let response = agent.get(&url).call().unwrap();
         let mut body = String::new();
-        let error = response.into_body().into_reader().read_to_string(&mut body).unwrap_err();
-        assert!(error.to_string().contains("receive response"), "{error}");
+        response.into_body().into_reader().read_to_string(&mut body)
+            .expect("no marker: the 800 ms gap is past the 500 ms idle bound and is still waited out");
+        assert_eq!(body, "x\n\n");
         worker.join().unwrap();
     }
 

@@ -1400,8 +1400,10 @@ async function commandLand(options) {
         // reproduces on the merged tree and passes on main.
         const recheck = await recheckNewFailures({id, canonical, upstream, baseDigest: treeDigest(canonical, upstream).retest,
           command: options.checks, baseline, names: outcome.new_failures || [], dir, db, say});
-        const charged = [...(outcome.strict || []).filter(name => (outcome.new_failures || []).includes(name)),
-          ...recheck.reproduced, ...recheck.outside_lua];
+        // One name once: a crate's FAIL line can be both a strict section's and outside the Lua recheck (29/11:
+        // 'rust wa-capabilities, rust wa-capabilities').
+        const charged = [...new Set([...(outcome.strict || []).filter(name => (outcome.new_failures || []).includes(name)),
+          ...recheck.reproduced, ...recheck.outside_lua])];
         if (charged.length === 0) {
           outcome = {...outcome, verdict: 'pass', charged: [],
             why: `only failures this machine also fails on main right now (${[...recheck.unstable, ...recheck.transient].join(', ')})`};
@@ -1409,7 +1411,13 @@ async function commandLand(options) {
           logRow(db, id, 'recheck', `${recheck.unstable.length} new name(s) fail on main too (unstable on this machine): ${recheck.unstable.join(', ') || 'none'}; ${recheck.transient.length} did not reproduce on the merged tree: ${recheck.transient.join(', ') || 'none'}`);
         } else {
           outcome = {...outcome, verdict: 'worse', new_failures: charged,
-            why: `${charged.length} new failing check(s) pass on main twice and fail on the merged tree: ${charged.join(', ')}`};
+            // Only Lua rows are re-run on main; the others are judged against the recorded baseline, and the line
+            // says which is which instead of claiming a recheck that did not happen.
+            why: `${charged.length} new failing check(s) on the merged tree: `
+              + [recheck.reproduced.length ? `${recheck.reproduced.join(', ')} (pass on main twice and fail on the merged tree)` : '',
+                charged.filter(name => !recheck.reproduced.includes(name)).length
+                  ? `${charged.filter(name => !recheck.reproduced.includes(name)).join(', ')} (main's baseline passes them)` : '']
+                .filter(Boolean).join('; ')};
           judged = {...judged, run: {...judged.run, failures: judged.run.failures.filter(failure => charged.includes(failure.name))}};
         }
       }

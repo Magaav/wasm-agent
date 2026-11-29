@@ -191,6 +191,8 @@ mod tests {
     #[test]
     fn a_bad_address_or_a_password_shaped_request_is_refused_before_the_queue() {
         // Every one of these is refused without touching the queue, the policy or the network.
+        // The words are the email-outbox COMPONENT's since 87b1f7486 (28/11): fast.sh hands this crate's tests the
+        // components it built from this tree (WA_COMPONENTS_DIR), so each refusal is the component's own word.
         for (request, code) in [
             (json!({"to": [], "subject": "s", "body": "b"}), "email_send_bad_to"),
             (json!({"to": ["ana"], "subject": "s", "body": "b"}), "email_send_bad_to"),

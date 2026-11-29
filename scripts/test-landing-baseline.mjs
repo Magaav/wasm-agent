@@ -149,6 +149,9 @@ check('an environment-only failure is a retry, not a verdict', environmentJudged
   JSON.stringify(environmentJudged));
 check('the marker is parsed, so the queue does not have to guess from the text', environment.failures[0].environment === true && environment.verdict === 'failed');
 
+// A FAIL line with ONE label (a contract check) is named by that label, never 'undefined <label>' (29/11).
+const oneLabel = parseCheckLog(['FAIL deploy-alive-hold (exit 1):   fixture kept', 'FAIL rust wa-term (exit 101): x'].join('\n'), {exitCode: 1});
+check('a one-label FAIL line is named by its label', JSON.stringify(oneLabel.failures.map(f => f.name)) === JSON.stringify(['deploy-alive-hold', 'rust wa-term']), JSON.stringify(oneLabel.failures));
 const unnamed = parseCheckLog('Something went wrong\n', {exitCode: 1});
 check('a check command that names no failure is unproven, not passed', judgeRun({baseline: knownBaseline, run: unnamed}).verdict === 'unproven');
 

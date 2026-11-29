@@ -108,11 +108,14 @@ try {
   let out = '';
   child.stdout.on('data', chunk => { out += chunk; });
   child.stderr.on('data', chunk => { out += chunk; });
+  // The watchdog is CLEARED when the run exits (29/11): left armed it held this process open for its whole
+  // 120 s after a 6 s run - measured, the row cost 120.05 s in every full suite.
+  let watchdog;
   const exit = await new Promise((resolve, reject) => {
     child.on('error', reject);
     child.on('exit', code => resolve(code));
-    setTimeout(() => { child.kill(); reject(new Error('the run did not finish in 120 s')); }, 120000);
-  });
+    watchdog = setTimeout(() => { child.kill(); reject(new Error('the run did not finish in 120 s')); }, 120000);
+  }).finally(() => clearTimeout(watchdog));
   check('the run exited cleanly', exit === 0, 'exit ' + exit + ': ' + out.slice(-800));
   const pass = out.includes('status limits security ok (');
   check('the interpreter half passed', pass, out.slice(-2000));
