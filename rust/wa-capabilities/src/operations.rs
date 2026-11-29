@@ -194,7 +194,33 @@ fn post(target: &Target, verb: &str, args: &Value) -> Result<Value, String> {
 }
 
 /// One verb, through the node's supervisor.
+/// THE NODE KEEPS BEATING WHILE IT WAITS (29/11). In process, the runner beat the node (`NodeFacts::beat`) while it
+/// waited on a command; across the wire a foreground call blocks on this socket for the whole command, and the
+/// node's own beat stopped - host heartbeat_tests::a_running_command_keeps_beating measured 7 s, past the 2 s at
+/// which /health says ok:false and the window calls the node offline. A ticker beats every 400 ms for as long
+/// as one call is in flight, and stops when it returns.
+fn beating<T>(work: impl FnOnce() -> T) -> T {
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = done.clone();
+    let ticker = std::thread::spawn(move || {
+        while !flag.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::park_timeout(Duration::from_millis(400));
+            if flag.load(std::sync::atomic::Ordering::Acquire) { break; }
+            crate::serve::beat();
+        }
+    });
+    let answer = work();
+    done.store(true, std::sync::atomic::Ordering::Release);
+    ticker.thread().unpark();
+    let _ = ticker.join();
+    answer
+}
+
 pub fn call(verb: &str, args: &Value) -> Result<Value, String> {
+    beating(|| call_now(verb, args))
+}
+
+fn call_now(verb: &str, args: &Value) -> Result<Value, String> {
     // The node names a git variable it carries before the supervisor spawns anything with the call
     // (wa_operation::report_inherited_git_env): once per name and node pid, on this process's stderr.
     wa_operation::report_inherited_git_env();
