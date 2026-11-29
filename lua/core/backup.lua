@@ -775,10 +775,30 @@ function M.due(opts)
   local memo = paths.config() .. '/backups/.last-periodic'
   local ok, last = pcall(host.read_file, memo)
   local last_s = ok and type(last) == 'string' and tonumber(last:match('^(%d+)%s*$') or '') or nil
+  -- A SNAPSHOT IN FLIGHT IS NOT DUE AGAIN (29/11). The memo above is written when a snapshot COMPLETES, and the sync
+  -- tick asks every ~20 s, so every tick during a snapshot launched another: 2-6 periodic snapshots a night since
+  -- 21/11, and three concurrent copies of a 2.8 GB ledger on the laptop. The launcher records the start
+  -- (M.mark_started); until the snapshot completes, or its operation's own timeout (M.STARTED_HOLD_S) has passed, it
+  -- is not due. A snapshot that failed is retried after that bound, not a day later.
+  local ok_started, started = pcall(host.read_file, memo .. '-started')
+  local started_s = ok_started and type(started) == 'string' and tonumber(started:match('^(%d+)') or '') or nil
+  if started_s and (last_s == nil or started_s > last_s) then
+    local running = os.time() - started_s
+    if running >= 0 and running < M.STARTED_HOLD_S then
+      return false, { in_flight_s = running, hold_s = M.STARTED_HOLD_S }
+    end
+  end
   if last_s == nil then return true, nil end
   local elapsed = os.time() - last_s
   if elapsed >= 0 and elapsed < interval then return false, { elapsed_s = elapsed, interval_s = interval } end
   return true, nil
+end
+
+-- The bound on "in flight": the periodic snapshot is started with timeout_seconds = 3600 (lua/core/server.lua).
+M.STARTED_HOLD_S = 3600
+function M.mark_started(operation_id)
+  local memo = paths.config() .. '/backups/.last-periodic-started'
+  pcall(host.write_file, memo, tostring(os.time()) .. ' ' .. tostring(operation_id or '') .. '\n')
 end
 
 function M.tick(opts)
