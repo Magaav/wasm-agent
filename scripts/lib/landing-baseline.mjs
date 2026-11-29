@@ -77,7 +77,9 @@ export function parseCheckLog(text, {exitCode = null} = {}) {
     const [, first, second, exit, flags, detail] = match;
     // `FAIL lua <script> (exit n)` and `FAIL rust <crate> (exit n)` carry a section and a name;
     // `FAIL prompt-docs (exit 1)` carries only its label.
-    const label = second ? `${first} ${second}` : first;
+    // The optional section is the FIRST group, so a line with one label leaves `first` empty and the label is
+    // `second` (29/11: the queue printed 'undefined deploy-alive-hold').
+    const label = first ? `${first} ${second}` : second;
     failures.push({
       section: sectionOf(label), name: label, exit: Number(exit),
       environment: /,\s*environment/.test(flags || ''), detail: String(detail || '').slice(0, 300),
