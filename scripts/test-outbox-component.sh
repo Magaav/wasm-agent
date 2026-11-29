@@ -42,7 +42,9 @@ local memory = dofile("lua/core/memory.lua"); memory.setup()
 local tools = dofile("lua/core/tools.lua")
 local ctx = { user_id = "master", role = "master", codemode_nested = true }
 local function call(name, args) return tools.dispatch(memory, name, args, "master", ctx) end
-print("good=" .. json.encode(call("mcp_whatsapp_send", { chat = "5511999999999@lid", text = "hello" })))
+-- wait_s = 0 (29/11): no worker runs in this home, so a waiting send sat out the tool's 60 s default before
+-- answering the same accepted job - the whole of this row's 60 s in the full suite. Accepted is the fact here.
+print("good=" .. json.encode(call("mcp_whatsapp_send", { chat = "5511999999999@lid", text = "hello", wait_s = 0 })))
 print("bad=" .. json.encode(call("mcp_whatsapp_send", { chat = "5511999999999", text = "hello" })))
 LUA
 run() { # run <home> <out>
