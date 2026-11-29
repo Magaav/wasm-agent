@@ -86,6 +86,7 @@ pub mod fabric;
 /// The tool-progress rows are the runner's now (it waits on the child); the node reads the same store
 /// through `wa_tool_progress`, which both processes link.
 pub mod links;
+pub mod ux_plugins;
 pub mod screen_guard;
 pub mod selection;
 pub mod tty;

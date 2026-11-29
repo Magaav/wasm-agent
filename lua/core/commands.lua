@@ -121,6 +121,11 @@ M.commands = {
     local_view = true, -- a read-only view: the window draws it mid-run from the published rows
     hint = "every special key the console handles: what it does and where, generated from the table the editor dispatches on",
   },
+  {
+    name = "/plugins",
+    usage = "/plugins",
+    hint = "the UX plugins (links: neon links and paths that open on a click), each turned on or off on its page",
+  },
   { name = "/help", usage = "/help", hint = "this help, and /keybindings for the keys" },
   { name = "/exit", usage = "/exit", alias = { "/quit" }, hint = "quit" },
 }

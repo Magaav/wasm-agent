@@ -883,6 +883,9 @@ jobs                 writes files
 keybindings          read-only
 list_dir             read-only
 link_span            read-only
+path_span            read-only
+ux_plugins           read-only
+ux_plugin            writes files
 local_view           device
 log                  device
 mark_db_ready        writes files

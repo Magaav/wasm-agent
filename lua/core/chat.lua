@@ -1342,6 +1342,9 @@ function M.run(argv)
       })
       refresh_model()
       if not done then ui.say(redact.text(tostring(problem))) end
+    elseif line == "/plugins" then
+      -- The UX plugins, switched on or off on their own page (lua/core/plugins_view.lua).
+      reload.require("lua/core/plugins_view.lua").run(ui)
     elseif line == "/sessions" or line:sub(1, 10) == "/sessions " then
       -- The sessions on this node, as a balloon (lua/core/sessions_view.lua): one row per session,
       -- with its state and age. Picking one switches (the switch itself is the REPL's, below); a pipe

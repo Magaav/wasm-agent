@@ -139,6 +139,21 @@ ok(punctuated.styled("underline+mdLinkUrl") == "https://example.invalid/xhttps:/
   "the links are underlined exactly, without the full stop or the bracket: " .. punctuated.styled("underline+mdLinkUrl"))
 ok(has(punctuated.text(), "https://example.invalid/x. and "), "the full stop is text, not link")
 ok(has(punctuated.text(), "(https://example.invalid/y)"), "the bracket is text too")
+-- The links plugin (Victor 29/11, /plugins): on, every link form and every path a click can open glow neon
+-- (underline+linkNeon); off, nothing changes. The switch is the host's; this stands it in for the run.
+if type(host) == "table" and type(host.path_span) == "function" then
+  local real = host.ux_plugin
+  local _, off = render("see https://example.invalid/x and rust/wa-text/src/links.rs:12")
+  ok(off.styled("underline+linkNeon") == "", "off: nothing glows")
+  ok(off.role_of("rust/wa-text") == "-", "off: a path is plain text")
+  host.ux_plugin = function(name) return name == "links" end
+  local _, on = render("see https://example.invalid/x, edit rust/wa-text/src/links.rs:12 or `~/notes/a.md`, [docs](https://d.invalid) and 29/11 and/or /login")
+  ok(on.styled("underline+linkNeon") == "https://example.invalid/xrust/wa-text/src/links.rs:12~/notes/a.mddocshttps://d.invalid",
+    "on: the bare link, the path, the path in backticks and the markdown link glow, exactly: " .. on.styled("underline+linkNeon"))
+  ok(has(on.text(), "29/11 and/or /login"), "a date, a pair of words and a command are text")
+  host.ux_plugin = real
+end
+
 local _, spaced = render("a **b** c")
 ok(has(spaced.text(), "a b c"), "the spaces around an inline token are not lost")
 ok(not has(spaced.text(), "abc"), "and two words are never glued into one")

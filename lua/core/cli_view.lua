@@ -85,6 +85,8 @@ local PALETTE = {
   -- failed ✗ a soft red - never the alarm red for a call that is only waiting.
   callWait = "e8d58a", callOk = "8fd19e", callFail = "e57373",
   mdHeading = "ffffff", mdLink = "8ab4f8", mdLinkUrl = "8ab4f8", mdCode = "b1b9f9",
+  -- The links plugin's glow (Victor 29/11: "neon blue"): a link or a path a click opens.
+  linkNeon = "00e5ff",
   mdCodeBlock = "d4d4d4", mdCodeBlockBorder = "777777", mdQuote = "999999",
   mdQuoteBorder = "777777", mdHr = "777777", mdListBullet = "999999",
   toolDiffAdded = "4eba65", toolDiffRemoved = "ff6b80", toolDiffContext = "999999",
