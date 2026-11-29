@@ -214,10 +214,21 @@ fn stamped_post(target: &Target, verb: &str, args: &Value) -> Result<Value, Stri
     // another process and has no such thread, so every operation was recorded under the Lua-stamped owner, and
     // `/health` could never match a lane's run to the operation it waits on (health-waiting-on-op went red).
     // The owner travels with the call now, and the supervisor holds it for that call alone.
-    match (crate::subagents::current_owner(), args) {
-        (Some(owner), Value::Object(fields)) => {
+    // The same is true of the two facts a shell child's environment is built from (29/11): the thread's
+    // PROVENANCE (a run of a session is `orchestrator`, a subagent task `child` - the commit guard in
+    // .githooks/pre-commit reads it as WASM_AGENT_PROVENANCE) and whether this thread is IN A TURN
+    // (WASM_AGENT_IN_TURN). Asked of the supervisor's own process they were always empty and false, so no shell
+    // child carried either since 03579b19c (host heartbeat_tests: shell_child_carries_the_provenance_the_host_knows).
+    match args {
+        Value::Object(fields) => {
             let mut stamped = fields.clone();
-            stamped.insert("task_owner".into(), Value::String(owner));
+            if let Some(owner) = crate::subagents::current_owner() {
+                stamped.insert("task_owner".into(), Value::String(owner));
+            }
+            if let Some(provenance) = crate::subagents::current_provenance() {
+                stamped.insert("task_provenance".into(), Value::String(provenance.into()));
+            }
+            stamped.insert("task_in_turn".into(), Value::Bool(crate::serve::in_turn()));
             post(target, verb, &Value::Object(stamped))
         }
         _ => post(target, verb, args),

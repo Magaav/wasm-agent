@@ -20,6 +20,9 @@ static RELAY_OWNER: Mutex<Option<String>> = Mutex::new(None);
 thread_local! {
     /// The task owner the node stamped on the call this thread is serving (`run:<id>`, a child session).
     static TASK_OWNER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// The calling thread's provenance and in-turn flag, stamped by the node beside its owner (29/11).
+    static TASK_PROVENANCE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    static TASK_IN_TURN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 static THREAD: AtomicUsize = AtomicUsize::new(0);
 static BEAT_MS: AtomicU64 = AtomicU64::new(0);
@@ -43,7 +46,10 @@ impl NodeFacts for SupervisorFacts {
     }
     fn node_thread_id(&self) -> usize { THREAD.load(Ordering::Acquire) }
     // The node's in-turn marker travels with the request; absent, this process is never "in a turn" itself.
-    fn in_turn(&self) -> bool { std::env::var("WASM_AGENT_IN_TURN").ok().as_deref() == Some("1") }
+    fn in_turn(&self) -> bool {
+        TASK_IN_TURN.with(|held| held.get())
+            .unwrap_or_else(|| std::env::var("WASM_AGENT_IN_TURN").ok().as_deref() == Some("1"))
+    }
     fn run_cancel_requested(&self) -> bool {
         CANCEL.load(Ordering::Acquire)
             || PROBE.lock().map(|probe| probe.map(|check| check()).unwrap_or(false)).unwrap_or(false)
@@ -84,7 +90,7 @@ impl NodeFacts for SupervisorFacts {
         TASK_OWNER.with(|held| held.borrow().clone())
             .or_else(|| RELAY_OWNER.lock().ok().and_then(|held| held.clone()))
     }
-    fn current_provenance(&self) -> Option<&'static str> { None }
+    fn current_provenance(&self) -> Option<&'static str> { TASK_PROVENANCE.with(|held| held.get()) }
     fn enter_task(&self, _context: TaskContext) {}
     fn leave_task(&self) {}
     fn disk_guard_cached(&self, root: &Path, trigger: &str) -> Result<Value, String> {
@@ -110,9 +116,20 @@ pub fn beat_age_ms() -> u64 {
 pub fn call(verb: &str, args: &Value) -> Result<Value, String> {
     // The caller's task owner (see the node's operations::call), held for this call on this thread only.
     let owner = args["task_owner"].as_str().filter(|owner| !owner.is_empty()).map(str::to_string);
+    // Only the two words the node's Provenance has: anything else is not a provenance and is dropped.
+    let provenance = match args["task_provenance"].as_str() {
+        Some("orchestrator") => Some("orchestrator"),
+        Some("child") => Some("child"),
+        _ => None,
+    };
+    let in_turn = args["task_in_turn"].as_bool();
     let previous = TASK_OWNER.with(|held| held.replace(owner));
+    let previous_provenance = TASK_PROVENANCE.with(|held| held.replace(provenance));
+    let previous_in_turn = TASK_IN_TURN.with(|held| held.replace(in_turn));
     let answer = serve(verb, args);
     TASK_OWNER.with(|held| *held.borrow_mut() = previous);
+    TASK_PROVENANCE.with(|held| held.set(previous_provenance));
+    TASK_IN_TURN.with(|held| held.set(previous_in_turn));
     answer
 }
 
