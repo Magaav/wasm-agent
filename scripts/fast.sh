@@ -986,7 +986,45 @@ else
 fi
 
 # ---- 3. contract checks -------------------------------------------------------------------------------
-check() { name=$1; shift; s=$(fast_now_ms)
+# THE CHECK ROWS RUN IN A POOL (29/11). Measured on ca826d388: the Lua rows took 3 min of wall clock 8-wide, and
+# then these rows took 17 min ONE AT A TIME (1041 s of 1245 s) - the suite's whole cost past Victor's ten minutes.
+# Each row already owns its scratch home, its port and its private tmux server (scripts/lib/tmux-session.mjs), so
+# up to WA_FAST_CHECK_JOBS (default 4; 1 = the old serial order) run at once. A row's output is buffered and printed
+# in the order the rows are listed, and its verdict counts exactly as before. A row that measures the MACHINE
+# rather than itself (what /tmp holds, which processes are orphaned) cannot share it, so check_alone drains the
+# pool first and runs it by itself.
+check_jobs=${WA_FAST_CHECK_JOBS:-4}
+case "$check_jobs" in ''|*[!0-9]*) check_jobs=4 ;; esac
+# wait -n is bash 4.3+; an older bash runs the rows in order.
+( wait -n ) 2>/dev/null; [ $? = 127 ] && check_jobs=1
+check_seq=0; check_pending=""
+mkdir -p "$work/checks" 2>/dev/null || check_jobs=1
+check() {
+  if [ "$check_jobs" -le 1 ]; then check_now "$@"; return; fi
+  check_seq=$((check_seq + 1)); local tag; tag=$(printf '%04d' "$check_seq")
+  while [ "$(jobs -rp | wc -l)" -ge "$check_jobs" ]; do wait -n 2>/dev/null || break; done
+  ( ran=0 fails=0 skipped=0 envfails=0 failed_rows=""
+    check_now "$@" > "$work/checks/$tag.out" 2>&1
+    printf '%s\t%s\t%s\t%s\t%s\n' "$ran" "$fails" "$skipped" "$envfails" "$failed_rows" > "$work/checks/$tag.tally" ) &
+  check_pending="$check_pending $tag"
+}
+check_drain() { # wait for the pool, then print each row's lines and add its counts, in listed order
+  local tag r f s e rows
+  wait
+  for tag in $check_pending; do
+    cat "$work/checks/$tag.out" 2>/dev/null
+    if IFS="$(printf '\t')" read -r r f s e rows < "$work/checks/$tag.tally" 2>/dev/null; then
+      ran=$((ran + r)); fails=$((fails + f)); skipped=$((skipped + s)); envfails=$((${envfails:-0} + e))
+      [ -n "$rows" ] && failed_rows="$failed_rows $rows"
+    else
+      fails=$((fails + 1)); failed_rows="$failed_rows pool-row-$tag"
+      echo "FAIL pool-row-$tag: the row left no tally (its output: $work/checks/$tag.out)"
+    fi
+  done
+  check_pending=""
+}
+check_alone() { check_drain; check_now "$@"; }
+check_now() { name=$1; shift; s=$(fast_now_ms)
   wa_environment_retry "$name" "$work/check-$name.log" "$@"; c=$?
   ran=$((ran + 1)); ms=$(( $(fast_now_ms) - s ))
   if [ "$c" = 0 ]; then
@@ -1410,7 +1448,7 @@ check status-resets env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-
   # The JavaScript tests no harness named (measured 2026-11-11: 45 of 237) were audited: the ones that are
   # self-contained and test live code run here, and scripts/test-orphans.json carries the reason for every
   # one that cannot. The ledger check fails on a new orphan, a stale entry or a declared one gone wired.
-  check orphan-tests node scripts/test-orphan-tests.mjs
+  check_alone orphan-tests node scripts/test-orphan-tests.mjs
 # THE NODE-BINARIES LIB HANDS A CALLER ITS WHOLE API (21/11): a stray double quote turned six function definitions into
 # plain words; `bash -n` still passed and sourcing was silent with rc=0, so it surfaced only at the first call site as
 # "wa_node_binary_download: command not found". The row existed and nothing ran it (orphan ledger, 28/11).
@@ -1463,7 +1501,7 @@ check scratch-home bash scripts/test-scratch-home.sh
 # that roots a temp family at the literal /tmp, the dynamic half RUNS two of the fixed rows with a TMPDIR of
 # their own and requires it empty afterwards, and the third half requires main-health, preflight and this
 # runner to refuse a machine with no room by name (tmp_low). 0.6 s measured.
-WA_BIN="$bin" check tmp-cleanliness node scripts/test-tmp-cleanliness.mjs
+WA_BIN="$bin" check_alone tmp-cleanliness node scripts/test-tmp-cleanliness.mjs
 # A probe child never probes again, across module instances and across a fresh Lua state: two real
 # dofiles, the unmarked one fans out, the marked one starts nothing, and a joiner gets the ANSWER
 # (test-nodes-probe-instances.lua; the 19/11 recursion and the 554-process crowd).
@@ -1628,6 +1666,8 @@ check commit-id bash scripts/test-commit-id.sh
 
 # The measured build times of everything this run compiled, before the verdict, so the claim
 # and the numbers are one screen apart (no gate: scripts/lib/build-times.sh says why).
+# Every pooled row has ended and been counted before anything below reads the counts.
+check_drain
 wa_build_time_summary
 # The module map, from the same ledger (ARCHITECTURE.md, "Modules over the monolith"): what the tree is
 # made of, what each part cost to build, which parts state a measured win, which pairs moved together in
