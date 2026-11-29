@@ -26,27 +26,51 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 }
 
 
-/// Linux: ask the kernel to signal us when our parent dies. Belt: `getppid()` already 1 means the parent went
-/// before we asked, so exit now rather than wait for a signal that will never come.
+/// The parent this supervisor started under, read once. Already gone (`getppid() == 1`) means the starter went
+/// before we looked: exit now. NOT `PR_SET_PDEATHSIG` any more (29/11): the signal killed the supervisor before it
+/// could write down what it was holding, so every operation it ran stayed "accepted" in its record for ever and
+/// read as live work (test-federated-connector-read). The watchdog below polls the parent instead and settles first.
 #[cfg(target_os = "linux")]
-fn die_with_parent() {
-    const PR_SET_PDEATHSIG: i32 = 1;
-    const SIGTERM: i32 = 15;
+fn parent_now() -> u32 {
     extern "C" {
-        fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
         fn getppid() -> i32;
     }
-    unsafe {
-        prctl(PR_SET_PDEATHSIG, SIGTERM as u64, 0, 0, 0);
-        if getppid() == 1 {
-            eprintln!("[operations-supervisor] parent already gone; exiting");
-            std::process::exit(0);
-        }
-    }
+    unsafe { getppid() as u32 }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn die_with_parent() {}
+fn parent_now() -> u32 { 0 }
+
+fn starting_parent() -> u32 {
+    let parent = parent_now();
+    if cfg!(target_os = "linux") && parent == 1 {
+        eprintln!("[operations-supervisor] parent already gone; exiting");
+        std::process::exit(0);
+    }
+    parent
+}
+
+/// The owner is gone: stop every operation this supervisor still holds, give each record a moment to say so,
+/// and exit. Nobody can wait on these operations any more, and a record left "accepted" or "running" would
+/// read as live work to every later reader of the operations directory.
+fn settle_and_exit(why: String) -> ! {
+    let manager = wa_operations_runner::operations::manager();
+    let open = |listing: &serde_json::Value| -> Vec<String> {
+        listing.as_array().map(|states| states.iter()
+            .filter(|state| state["settled"] != true)
+            .filter_map(|state| state["operation_id"].as_str().map(str::to_string)).collect()).unwrap_or_default()
+    };
+    let held = open(&manager.list());
+    for id in &held { let _ = manager.cancel(id); }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !open(&manager.list()).is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let left = open(&manager.list());
+    eprintln!("[operations-supervisor] {why}; stopped {} operation(s){}; exiting", held.len(),
+        if left.is_empty() { String::new() } else { format!(", {} not settled within 5 s: {}", left.len(), left.join(" ")) });
+    std::process::exit(0);
+}
 
 /// Is `pid` still there? `kill(pid, 0)` is the portable-enough test: no signal is sent, an error means gone.
 #[cfg(target_os = "linux")]
@@ -60,20 +84,22 @@ fn alive(pid: u32) -> bool {
 #[cfg(not(target_os = "linux"))]
 fn alive(_pid: u32) -> bool { true }
 
-/// The second belt: the node names itself on the command line, and we exit when that process is gone. A killed
-/// node cannot run a shutdown path, so this check is what makes the promise true for `kill -9` as well.
-fn watch_owner(pid: u32) {
+/// The watchdog (ddb054720's two belts, one loop): the STARTER is gone when this process was re-parented, and the
+/// named OWNER is gone when `kill(pid, 0)` fails - which covers a `kill -9` too. Either one settles and exits.
+fn watch(parent: u32, owner: Option<u32>) {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        if !alive(pid) {
-            eprintln!("[operations-supervisor] owner {pid} is gone; exiting");
-            std::process::exit(0);
+        if parent != 0 && parent_now() != parent {
+            settle_and_exit(format!("parent {parent} is gone"));
+        }
+        if let Some(pid) = owner {
+            if !alive(pid) { settle_and_exit(format!("owner {pid} is gone")); }
         }
     });
 }
 
 fn main() {
-    die_with_parent();
+    let parent = starting_parent();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!("usage: wa-operations-supervisor [--port 8791] [--rendezvous <file>] [--owner-pid <pid>]\n  own this node's supervised operations (blocks until stopped)\n  the node reaches it through <home>/.wasm-agent/operations-supervisor.json, which this program writes (no environment variable decides it)");
@@ -87,10 +113,9 @@ fn main() {
     // The facts go in BEFORE any verb can ask for one: an operation that ran on the defaults would record no
     // progress row and check no disk cap, which is a silent difference from the node's own path.
     wa_operations_runner::node::install(&facts::SupervisorFacts);
-    if let Some(owner) = flag(&args, "--owner-pid").and_then(|value| value.parse::<u32>().ok()) {
-        watch_owner(owner);
-    }
-    if let Err(error) = server::serve(rendezvous, port) {
+    let owner = flag(&args, "--owner-pid").and_then(|value| value.parse::<u32>().ok());
+    watch(parent, owner);
+    if let Err(error) = server::serve(rendezvous, port, owner) {
         eprintln!("operations-supervisor: {error}");
         std::process::exit(1);
     }

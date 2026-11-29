@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// The switch. A node may name a supervisor it started itself (`--rendezvous <file>`); unset means this node
@@ -36,6 +36,8 @@ struct Target {
     address: String,
     port: u16,
     token: String,
+    /// The process that started this supervisor (`--owner-pid`), when one did; None is an operator's service.
+    owner_pid: Option<u32>,
 }
 
 fn environ(name: &str) -> String { std::env::var(name).unwrap_or_default() }
@@ -67,6 +69,7 @@ fn read_rendezvous(path: &std::path::Path) -> Result<Target, String> {
         address: value["address"].as_str().unwrap_or_default().to_string(),
         port: value["port"].as_u64().and_then(|port| u16::try_from(port).ok()).unwrap_or(0),
         token: value["token"].as_str().unwrap_or_default().to_string(),
+        owner_pid: value["owner_pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()),
     })
 }
 
@@ -91,10 +94,18 @@ fn program() -> Option<PathBuf> {
 fn target() -> Result<Target, String> {
     let path = rendezvous_path();
     if let Ok(existing) = read_rendezvous(&path) {
-        if post(&existing, "beat_age", &json!({})).is_ok() {
+        // ONLY OUR OWN, OR NOBODY'S (29/11). A supervisor builds every child's environment from its OWN
+        // environment and reads the grant policy (tool_env_allow) once, both inherited from the process that
+        // started it. Adopting another process's supervisor therefore ran this node's tools with that
+        // process's environment and grants - test-tool-env-allow measured a granted GH_TOKEN withheld - and
+        // tied this node's operations to that process's lifetime (test-federated-connector-read: a short
+        // script's exit took the long-lived node's supervisor, and its read session, with it). A supervisor
+        // with no owner is an operator's service, started for sharing, and is still adopted.
+        let adoptable = existing.owner_pid.is_none_or(|owner| owner == std::process::id());
+        if adoptable && post(&existing, "beat_age", &json!({})).is_ok() {
             return Ok(existing);
         }
-        // A stale file: the supervisor it named is gone. Fall through and start a fresh one.
+        // Another process's supervisor, or a stale file: start one of our own (the file then names it).
     }
     if explicitly_off() {
         return Err(format!(
@@ -138,19 +149,31 @@ fn target() -> Result<Target, String> {
     }
 }
 
-fn cached_target() -> Result<&'static Target, String> {
-    static TARGET: OnceLock<Result<Target, String>> = OnceLock::new();
-    match TARGET.get_or_init(target) {
-        Ok(target) => Ok(target),
-        Err(error) => Err(error.clone()),
-    }
+/// The supervisor this process talks to, resolved on first use and AGAIN after a call that cannot connect
+/// (29/11: it was a once-for-ever cache, and a process whose supervisor had gone refused every later call with
+/// "Connection refused"). Only a failed CONNECT is retried, once - any other failure is the call's own answer,
+/// so a foreground command can never run twice.
+static TARGET: Mutex<Option<Target>> = Mutex::new(None);
+const UNREACHABLE: &str = "operations_supervisor_unreachable: ";
+
+fn cached_target() -> Result<Target, String> {
+    let mut held = TARGET.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(target) = held.as_ref() { return Ok(target.clone()); }
+    let fresh = target()?;
+    *held = Some(fresh.clone());
+    Ok(fresh)
+}
+
+fn forget_target(dead: &Target) {
+    let mut held = TARGET.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if held.as_ref().is_some_and(|target| target.port == dead.port && target.token == dead.token) { *held = None; }
 }
 
 fn post(target: &Target, verb: &str, args: &Value) -> Result<Value, String> {
     let address: std::net::SocketAddr = format!("{}:{}", target.address, target.port)
         .parse()
         .map_err(|error| format!("address {}: {error}", target.address))?;
-    let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).map_err(|error| error.to_string())?;
+    let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).map_err(|error| format!("{UNREACHABLE}{error}"))?;
     stream.set_read_timeout(Some(READ_TIMEOUT)).map_err(|error| error.to_string())?;
     stream.set_write_timeout(Some(CONNECT_TIMEOUT)).map_err(|error| error.to_string())?;
     let body = json!({"schema": 1, "verb": verb, "args": args}).to_string();
@@ -176,6 +199,16 @@ pub fn call(verb: &str, args: &Value) -> Result<Value, String> {
     // (wa_operation::report_inherited_git_env): once per name and node pid, on this process's stderr.
     wa_operation::report_inherited_git_env();
     let target = cached_target()?;
+    match stamped_post(&target, verb, args) {
+        Err(error) if error.starts_with(UNREACHABLE) => {
+            forget_target(&target);
+            stamped_post(&cached_target()?, verb, args)
+        }
+        other => other,
+    }
+}
+
+fn stamped_post(target: &Target, verb: &str, args: &Value) -> Result<Value, String> {
     // WHOSE THREAD ASKED (29/11). In process, the runner read the calling thread's task owner (`run:<id>`, a
     // child's session) and it took precedence over the caller's `owner` field. Since 03579b19c the runner is
     // another process and has no such thread, so every operation was recorded under the Lua-stamped owner, and
