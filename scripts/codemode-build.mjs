@@ -146,7 +146,12 @@ export function build(root,dir=assetPath(root),waveGeneration=null,target=null){
   for(const f of before.assets.files)fs.copyFileSync(path.join(dir,f.name),path.join(snapshot,f.name),fs.constants.COPYFILE_EXCL);
   receipt.snapshot=verifyAssets(root,snapshot);
   const env={...process.env,WA_CODEMODE_BUILD_ASSETS:fs.realpathSync(snapshot),CARGO_TARGET_DIR:targetDir(root),WA_BUILD_SOURCE_COMMIT:before.source_commit,WA_BUILD_SOURCE_TREE:before.source_tree,WA_BUILD_WAVE_GENERATION:waveGeneration||''};
-  const args=target?['zigbuild','--release','--offline','--locked','-p','wa-host','--target',target]:['build','--release','--offline','--locked','-p','wa-host'];
+  // THE NODE IS THREE PROGRAMS (29/11): wa, the wa-term that draws its prompt, and the wa-operations-supervisor every
+  // command runs under. This built wa-host alone, so a deploy that had to build from source refused itself every time
+  // (term_program_missing) - measured on the laptop's deploy of a328d0439 - and a by-hand copy of wa+wa-term left the
+  // node without a supervisor, its commands and its periodic backup refusing for 42 h (operations_supervisor_missing).
+  const programs=['-p','wa-host','-p','wa-term','-p','wa-operations-supervisor'];
+  const args=target?['zigbuild','--release','--offline','--locked',...programs,'--target',target]:['build','--release','--offline','--locked',...programs];
   receipt.target=target;receipt.cargo_args=args;receipt.cargo_env={WA_CODEMODE_BUILD_ASSETS:env.WA_CODEMODE_BUILD_ASSETS,CARGO_TARGET_DIR:env.CARGO_TARGET_DIR};
   // WA_BUILD_CARGO_LOG (29/10): cargo's stderr goes to that file as it is written, so deploy.sh can draw
   // `Compiling <crate>` live; it is read back afterwards, so the evidence below is the same bytes.

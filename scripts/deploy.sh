@@ -1620,6 +1620,7 @@ NEW_TERM="$DEPLOY_BUILD_TARGET/release/wa-term.exe"
 NEW_SUPERVISOR="$DEPLOY_BUILD_TARGET/release/wa-operations-supervisor.exe"
 [ -f "$NEW_SUPERVISOR" ] || NEW_SUPERVISOR="$DEPLOY_BUILD_TARGET/release/wa-operations-supervisor"
 [ -x "$NEW_TERM" ] || fail "refused(term_program_missing): no built program at $NEW_TERM. The workspace builds it (cargo build --release --manifest-path rust/Cargo.toml produces wa-term beside wa) and the node cannot draw a prompt without it; nothing was built into the install and nothing was installed."
+[ -x "$NEW_SUPERVISOR" ] || fail "refused(supervisor_program_missing): no built program at $NEW_SUPERVISOR. wa runs wa-operations-supervisor for every command and every periodic backup, so a node installed without it refuses them all (operations_supervisor_missing); scripts/codemode-build.mjs builds it beside wa. Nothing was installed."
 WA_UPGRADE_TERM="$NEW_TERM"; export WA_UPGRADE_TERM
 WA_UPGRADE_SUPERVISOR="$NEW_SUPERVISOR"; export WA_UPGRADE_SUPERVISOR
 fi
