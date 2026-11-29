@@ -14,22 +14,29 @@ package wa:archive@0.1.0;
 
 /// The four kv calls an index lives behind (`wa_whatsapp_archive::Kv`).
 interface store {
+    // sync-export: an IMPORT - the host's local key-value store, answered in place.
     get: func(key: list<u8>) -> result<option<list<u8>>, string>;
+    // sync-export: an IMPORT - the host's local key-value store, answered in place.
     set: func(key: list<u8>, value: list<u8>) -> result<_, string>;
+    // sync-export: an IMPORT - the host's local key-value store, answered in place.
     del: func(key: list<u8>) -> result<_, string>;
     /// Entries under `prefix`, ordered by key, after `cursor` (exclusive).
+    // sync-export: an IMPORT - one bounded page (limit) of the host's local store; the cursor is the paging.
     scan: func(prefix: list<u8>, cursor: option<list<u8>>, limit: u32) -> result<list<tuple<list<u8>, list<u8>>>, string>;
 }
 
 /// The keystore's keyless seal/open, as the node's root key is used: never a key in hand.
 interface sealer {
+    // sync-export: an IMPORT - a local AEAD over bytes in memory, no I/O.
     seal: func(context: string, plaintext: list<u8>) -> result<list<u8>, string>;
+    // sync-export: an IMPORT - a local AEAD over bytes in memory, no I/O.
     open: func(context: string, sealed: list<u8>) -> result<list<u8>, string>;
 }
 
 /// One archive question, one answer: `request` is JSON `{op, ...}` and the answer is JSON - the same door
 /// shape the codemode component serves (`wit/codemode`, `interface control`).
 interface control {
+    // sync-export: the JSON door the node's synchronous host call uses; one bounded request over the store.
     serve: func(request: string) -> string;
 }
 

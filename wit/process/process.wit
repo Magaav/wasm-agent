@@ -38,17 +38,21 @@ interface child {
         spawn: static async func(spec: spec) -> result<process, error>;
 
         /// The child's stdout, in order, as it arrives. Ends when the child ends.
+        // sync-export: it hands back the stream; the waiting happens on the stream itself.
         stdout: func() -> stream<list<u8>>;
 
         /// The child's stderr, the same contract on its own stream.
+        // sync-export: it hands back the stream; the waiting happens on the stream itself.
         stderr: func() -> stream<list<u8>>;
 
         /// HOW IT ENDED, ONCE. Settles at the terminal state and never before; awaiting it twice is awaiting the same
         /// future. `signal` with `0` when the caller asked and the child was already gone.
+        // sync-export: it hands back the future; the waiting happens on the future itself.
         wait: func() -> future<exit>;
 
         /// Ask the child to stop. `true` when the request was taken; the `wait` future is the truth in both cases, and
         /// a stopped child is never re-run.
+        // async-abi: one stop, one answer (whether it was still running); the exit itself is `wait`'s future.
         stop: async func(signal: option<u32>) -> result<bool, error>;
     }
 }

@@ -248,6 +248,7 @@ interface control {
     /// `{"op":"open"|"advance"|"finish", …}` in; `{"ok":true,"answer":{…}}` or
     /// `{"ok":false,"error":"…"}` out. `answer` is the object the loop reads, unchanged - `opened` for
     /// an open, `progress` for an advance, `report` for a finish.
+    // sync-export: the JSON door the loop's synchronous host.codemode uses; each op is one bounded step under the host's epoch deadline.
     serve: func(request: string) -> string;
 }
 

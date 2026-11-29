@@ -60,6 +60,7 @@ interface types {
 /// `vision.dict`); the component holds the expected sha256 of each and refuses `model-hash-mismatch` on any
 /// other bytes.
 interface assets {
+    // sync-export: the host hands bytes of a model pinned and verified beside components.lock; read once at load.
     load: func(name: string) -> result<list<u8>, string>;
 }
 
@@ -68,11 +69,13 @@ interface vision {
 
     /// Read one image (PNG or JPEG bytes; the component sniffs the format rather than trusting a name).
     /// Lines come back in reading order: top to bottom, then left to right.
+    // async-abi: one image in, all its lines out; a partial line is not an answer, so nothing streams.
     read: async func(image: list<u8>) -> result<list<line>, refusal>;
 
     /// The sha256 the assets were verified against, in the order det, rec, dict. An operator asking
     /// "which models is this reader using" gets the answer from the component, not from a guess about
     /// what the host had on disk.
+    // sync-export: the names of the models installed with the component - a fixed list, no I/O.
     models: func() -> list<string>;
 }
 

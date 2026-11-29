@@ -25,10 +25,12 @@ interface page {
       too-deep,
   }
     /// The text a person sees, in document order, with block boundaries kept.
+    // sync-export: a pure function of the html it is given - no I/O, no clock, nothing to await.
     read: func(html: string) -> result<string, refusal>;
 
     /// An accessibility-style tree, one node per line: `<depth> <role> <name>`, so a caller needs no JSON parser
     /// and the bytes it carries stay small.
+    // sync-export: a pure function of the html it is given - no I/O, no clock, nothing to await.
     tree: func(html: string) -> result<string, refusal>;
 }
 
