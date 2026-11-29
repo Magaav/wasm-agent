@@ -35,6 +35,8 @@ machine=3e; case "$triple" in aarch64-*) machine=b7 ;; esac
 mk() { { printf '\177ELF\002\001\001'; printf '\000\000\000\000\000\000\000\000\000'; printf '\003\000'; printf "\x$machine"; head -c 4096 /dev/zero | tr '\0' ' '; } > "$1"; chmod 0755 "$1"; }
 mk "$dir/wa"; mk "$dir/wa-sentinel"
 case "$*" in *"-p wa-term"*) mk "$dir/wa-term" ;; esac
+# 103ee98cb (27/11) ships the supervisor in the same cross build: built only when the flag asks for it, like wa-term.
+case "$*" in *"-p wa-operations-supervisor"*) mk "$dir/wa-operations-supervisor" ;; esac
 exit 0
 STUB
 } > "$WORK/bin/cargo"
@@ -63,8 +65,9 @@ for triple in aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
   esac
 done
 
-# 2. THE ONE LINE THE FIRST LANDING MISSED.
-grep -q 'cargo zigbuild --release --offline --locked -p wa-host -p wa-term --target' "$PUBLISH" \
+# 2. THE ONE LINE THE FIRST LANDING MISSED. (103ee98cb, 27/11, put -p wa-operations-supervisor after it on the same
+#    line, so the line is matched up to the program's flag, not to --target.)
+grep -q 'cargo zigbuild --release --offline --locked -p wa-host -p wa-term ' "$PUBLISH" \
   && pass "the cross build command carries -p wa-term" \
   || bad "the cross build command does NOT carry -p wa-term: a real publish cannot ship the program"
 
@@ -88,6 +91,26 @@ case "$out" in
   *) bad "the payload was written without wa-term: $(ls "$WORK/out" 2>/dev/null | tr '\n' ' ')" ;;
 esac
 
+# 4. THE ZIG THE NODE'S BUILD RECORD NAMES (29/11: a landing's publish refused zig_missing on a node whose
+#    <home>/.wasm-agent/build.env named WA_BUILD_ZIG). No zig on PATH, none in the caller's env: the record's.
+mkdir -p "$WORK/rec-home/.wasm-agent" "$WORK/rec-tool" "$WORK/nozig-bin"
+printf '#!/bin/sh\nexit 0\n' > "$WORK/rec-tool/zig"; chmod 0755 "$WORK/rec-tool/zig"
+printf 'WA_BUILD_ZIG=%s\n' "$WORK/rec-tool/zig" > "$WORK/rec-home/.wasm-agent/build.env"
+for tool in git sha256sum python3 bash sed awk grep cut tr head tail dirname basename uname date mktemp cat ls; do
+  found="$(command -v "$tool" 2>/dev/null)" && ln -sf "$found" "$WORK/nozig-bin/$tool"
+done
+out="$(env -u WA_ZIG -u WA_BUILD_ZIG HOME="$WORK/rec-home" WASM_AGENT_HOME="$WORK/rec-home/.wasm-agent" PATH="$WORK/nozig-bin:/usr/bin:/bin" \
+        ALLOW_UNPUSHED_COMMIT=1 ALLOW_UNPUSHED_REASON="test-publish-builds-the-program: zig from the build record" \
+        WA_CODEMODE_ALLOW_EMPTY=1 bash "$PUBLISH" --local --check --target aarch64-unknown-linux-gnu 2>&1)"
+if command -v zig >/dev/null 2>&1 && [ "$(dirname "$(command -v zig)")" = /usr/bin ]; then
+  pass "a zig in /usr/bin would be found first; the build record case is not measurable on this host"
+else
+  case "$out" in
+    *"zig: $WORK/rec-tool/zig"*) pass "the zig the node's build record names is the one a publish uses" ;;
+    *) bad "the build record's zig was not found: $(printf '%s' "$out" | grep -m1 'zig' || echo 'no zig line')" ;;
+  esac
+fi
+
 rm -rf "$WORK"
-if [ "$fails" -eq 0 ]; then echo "PASS test-publish-builds-the-program (6 checks)"; exit 0; fi
+if [ "$fails" -eq 0 ]; then echo "PASS test-publish-builds-the-program (7 checks)"; exit 0; fi
 echo "FAIL test-publish-builds-the-program ($fails check(s) failed)"; exit 1

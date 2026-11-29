@@ -151,6 +151,19 @@ end
 -- ---------------------------------------------------------------- pages
 
 -- A page, with the fields a renderer reads, defaulted in one place.
+-- A COPY FENCE (Victor's copy fence law, 29/11): the rows of a fenced block whose every row copies `text` -
+-- `┌─ <title>`, the text cut to the width, `└─`. The panel draws the ⧉ on the opening row with the function
+-- the chat's fences use, and a click on any row (or Ctrl+Y) answers the page's copy key.
+function M.copy_fence(title, text, width)
+  text = tostring(text or "")
+  width = math.max(20, math.floor(tonumber(width) or M.WIDTH))
+  local rows = { { text = "\u{250c}\u{2500} " .. tostring(title or ""), copy = text } }
+  local inner = math.max(10, width - 2)
+  for at = 1, math.max(1, #text), inner do rows[#rows + 1] = { text = "\u{2502} " .. text:sub(at, at + inner - 1), copy = text } end
+  rows[#rows + 1] = { text = "\u{2514}\u{2500}", copy = text }
+  return rows
+end
+
 function M.page(spec)
   spec = spec or {}
   return {
@@ -167,6 +180,9 @@ function M.page(spec)
     -- A field's own handler: what to do with the text, returning the page that says so. Only the
     -- interpreter can run one, which is why a published page never carries it.
     act = spec.act,
+    -- A key the page answers itself (`{action = "key", key = "copy", ...}`, from its copy key or a click on a
+    -- row that copies): returns the page to show next, or nil to hand the key to the caller as before.
+    on_key = spec.on_key,
     -- The letters a page names: one that CHOOSES a row, one that asks for an ACTION on the row the
     -- reader is on. Both are the panel's own fields (`keys`, `keys_action`) and this list is the page's
     -- whole vocabulary - a field missing here is a field the panel never sees.
@@ -195,7 +211,8 @@ function M.page_text(page, width, opts)
   page = M.page(page)
   local rows = { M.fit(page.title, width) }
   rows[#rows + 1] = ""
-  for _, line in ipairs(page.lines) do rows[#rows + 1] = M.fit(line, width) end
+  -- A line is a string, or a copy fence's row `{text = ..., copy = ...}` (the panel draws its ⧉).
+  for _, line in ipairs(page.lines) do rows[#rows + 1] = M.fit(type(line) == "table" and tostring(line.text or "") or line, width) end
   local selected = math.max(1, tonumber(page.selected) or 1)
   if page.input then
     rows[#rows + 1] = ""
@@ -397,11 +414,20 @@ function M.flow(pages, io)
     if answer.action == "unsupported" then return { action = "unsupported" } end
     -- A letter the page named as an ACTION (not a row): the caller owns it, and the page stays open
     -- for it - `c` copies and the list is still there to pick from.
+    -- A page that answers the key itself (`on_key`: /login copies its link and says so on the same page)
+    -- stays in the walk; any other key goes to the caller. `line` and `via` say which copy fence and how.
     if answer.action == "key" then
-      return { action = "key", key = tostring(answer.key or ""), index = tonumber(answer.index) or 0 }
+      local key = { action = "key", key = tostring(answer.key or ""), index = tonumber(answer.index) or 0,
+        line = tonumber(answer.line), via = answer.via }
+      local nxt = type(page.on_key) == "function" and page.on_key(key) or nil
+      if type(nxt) ~= "table" then return key end
+      kept = { nxt }
+      stack = { { index = 1, focus = nxt.selected or 1 } }
     end
     if answer.action == "timeout" then close(); return { action = "timeout" } end
-    if answer.action == "cancel" then
+    if answer.action == "key" then
+      -- Answered by the page's `on_key` above: the walk shows the page it returned.
+    elseif answer.action == "cancel" then
       if #stack == 1 then close(); return { action = "cancel" } end
       table.remove(stack)
     elseif answer.action == "submit" then

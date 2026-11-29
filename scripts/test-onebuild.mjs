@@ -234,7 +234,11 @@ let TREE_A_MOVED = TREE_A;
   fs.writeFileSync(path.join(foreign, '.git'), 'gitdir: nowhere\n');
   fs.writeFileSync(path.join(foreign, 'target', 'keep'), 'not ours\n');
 
-  const r = bash(`. "${RESOLVER}"; wa_build_sweep`);
+  // THE SWEEP'S STEP 5 READS THE GIT DIR OF \`${WA_BUILD_THIS_TREE:-$PWD}\` (29/11): with neither set, this row's cwd -
+  // the real checkout - was swept, and the checkout's own .git/wa-fast-components/target was deleted and counted
+  // (a fifth dir, red under the landing that had just filled it). Step 5 is proved below on a scratch repo; here
+  // the tree is the scratch HOME, which is no checkout.
+  const r = bash(`. "${RESOLVER}"; wa_build_sweep`, {WA_BUILD_THIS_TREE: HOME});
   check('the sweep ran', r.status === 0, r.err);
   for (const [label, dir] of [['an old-layout island', oldIsland], ['the pre-one-root deploy cache', path.join(ROOT, 'build-cache')],
     ['rust/target beside a checkout', path.join(TREE_B, 'rust', 'target')], ['rust/target-ops beside a checkout', path.join(TREE_B, 'rust', 'target-ops')]]) {

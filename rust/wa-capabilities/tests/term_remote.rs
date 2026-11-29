@@ -67,14 +67,18 @@ fn forget(program: &std::path::Path) {
     if let Some(dir) = program.parent() { let _ = std::fs::remove_dir_all(dir); }
 }
 
+/// WRITTEN BY A CHILD `sh`, never through a file this process opens (29/11, measured: 5 of 300 runs of this
+/// binary refused "could not start .../wa-term: Text file busy (os error 26)"). The tests run on threads: a
+/// write fd this process held was inherited by another thread's fork until that child exec'd, and executing
+/// the script in that window fails with ETXTBSY. A file written by a process that has exited has no writer.
 #[cfg(unix)]
 fn fake(name: &str, body: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = scratch(name).join("wa-term");
-    let mut file = std::fs::File::create(&path).expect("write the fake program");
-    file.write_all(format!("#!/bin/sh\n{body}\n").as_bytes()).expect("write");
-    drop(file);
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let status = std::process::Command::new("sh")
+        .args(["-c", "printf '#!/bin/sh\\n%s\\n' \"$1\" > \"$0\" && chmod 755 \"$0\""])
+        .arg(&path).arg(body)
+        .status().expect("run sh to write the fake program");
+    assert!(status.success(), "sh could not write the fake program at {}", path.display());
     path
 }
 
@@ -276,7 +280,7 @@ fn a_program_that_speaks_another_protocol_is_refused_by_name_with_both_numbers()
     let script = fake("mismatch", r#"printf '{"v":2,"ok":{"protocol":2,"program":"wa-term"},"dirty":false}\n'"#);
     let mut screen = Screen::remote_at(&script);
     let failure = screen.attach_error().expect("a refusal");
-    assert_eq!(failure.code, "term_protocol_mismatch");
+    assert_eq!(failure.code, "term_protocol_mismatch", "{}", failure.message);
     assert!(failure.message.contains("protocol 2") && failure.message.contains("speaks 1"), "both numbers: {}", failure.message);
     forget(&script);
 }

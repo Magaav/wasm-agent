@@ -153,6 +153,45 @@ impl Pty {
 
 fn count(haystack: &str, needle: &str) -> usize { haystack.match_indices(needle).count() }
 
+/// How many rows of the FINAL screen show `needle`: the bytes replayed onto a ROWS x COLUMNS grid (cursor
+/// moves, line erases, printable text; colours and modes ignored). "Said once" is one row the reader sees -
+/// not one occurrence in the bytes, which the program's frames repaint whole since wa-term-own-program
+/// (26dcbb414, 27/11): every row of the banner is in the stream once per frame.
+fn rows_showing(bytes: &str, needle: &str) -> usize {
+    let (rows, cols) = (ROWS as usize, COLUMNS as usize);
+    let mut grid = vec![vec![' '; cols]; rows];
+    let (mut row, mut col) = (0usize, 0usize);
+    let mut chars = bytes.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => {
+                if chars.peek() != Some(&'[') { chars.next(); continue; }
+                chars.next();
+                let mut params = String::new();
+                let mut fin = ' ';
+                for c in chars.by_ref() { if ('@'..='~').contains(&c) { fin = c; break; } params.push(c); }
+                let nums: Vec<usize> = params.trim_start_matches('?').split(';').map(|n| n.parse().unwrap_or(0)).collect();
+                match fin {
+                    'H' | 'f' => {
+                        row = nums.first().copied().unwrap_or(1).max(1).min(rows) - 1;
+                        col = nums.get(1).copied().unwrap_or(1).max(1).min(cols) - 1;
+                    }
+                    'K' => grid[row] = vec![' '; cols],
+                    _ => {}
+                }
+            }
+            '\r' => col = 0,
+            '\n' => row = (row + 1).min(rows - 1),
+            c if !c.is_control() => {
+                if col < cols { grid[row][col] = c; }
+                col += 1;
+            }
+            _ => {}
+        }
+    }
+    grid.iter().filter(|line| line.iter().collect::<String>().contains(needle)).count()
+}
+
 /// The END of a session's bytes, for a failure message: a whole pty dump is unreadable and the tail is where
 /// the answer is.
 fn tail(text: &str, chars: usize) -> String {
@@ -199,8 +238,9 @@ fn the_unknown_font_line_is_said_once_and_icons_wa_survives_a_restart() {
     pty.read_quiet(Duration::from_millis(600), Duration::from_secs(10));
     assert!(started, "the start finished on a pty whose font cannot be measured");
     let first = pty.text();
-    assert_eq!(count(&first, NOTICE), 1,
-        "the unknown-font line is said ONCE at start: {}", count(&first, NOTICE));
+    assert_eq!(rows_showing(&first, NOTICE), 1,
+        "the unknown-font line is said ONCE at start (one row of the screen): {} rows, {} paints",
+        rows_showing(&first, NOTICE), count(&first, NOTICE));
 
     // ---- /icons wa: remembered for this node's user ----
     pty.write("/icons wa\r");

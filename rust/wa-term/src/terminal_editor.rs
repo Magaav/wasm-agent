@@ -1039,6 +1039,10 @@ pub struct PanelOption {
 ///
 /// A secret field shows bullets and nothing else, never enters the editor's history and never
 /// reaches the transcript: its text goes only into the result handed to the caller.
+/// What a row of a panel is, for the pointer: an option, or a line of a copy fence.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hit { Option(usize), Line(usize) }
+
 #[derive(Default)]
 pub struct Panel {
     pub title: String, pub lines: Vec<String>, pub options: Vec<PanelOption>, pub selected: usize,
@@ -1058,6 +1062,10 @@ pub struct Panel {
     /// the caller for it - `{"action": "key", "key": "copy", "index": <the row the reader was on>}`
     /// - and the panel is NOT finished by it, because the list is still there to pick from.
     pub key_actions: Vec<(u8, String)>,
+    /// What a click on each of `lines` copies (`{"text": ..., "copy": ...}` in the spec): a COPY FENCE, the
+    /// one the chat draws (`┌─ ⧉ title`, Victor's copy fence law 29/11). Parallel to `lines`; None for a
+    /// line that copies nothing, which is every line a page gives as a plain string.
+    pub line_copies: Vec<Option<String>>,
     text: Vec<char>, escape: Vec<u8>, paste: bool, utf8: Vec<u8>,
     pub result: Option<serde_json::Value>, pub width: usize, pub rows: usize,
 }
@@ -1065,8 +1073,13 @@ pub struct Panel {
 impl Panel {
     pub fn from_spec(spec: &serde_json::Value, width: usize, rows: usize) -> Panel {
         let text = |key: &str| spec.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let lines = spec.get("lines").and_then(|v| v.as_array()).map(|a| a.iter()
-            .map(|l| l.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
+        // A line is a string, or `{"text", "copy"}`: a row of a copy fence, which a click (or Ctrl+Y) copies.
+        let (lines, line_copies): (Vec<String>, Vec<Option<String>>) = spec.get("lines").and_then(|v| v.as_array())
+            .map(|a| a.iter().map(|l| match l.as_str() {
+                Some(text) => (text.to_string(), None),
+                None => (l.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    l.get("copy").and_then(|v| v.as_str()).filter(|text| !text.is_empty()).map(str::to_string)),
+            }).unzip()).unwrap_or_default();
         // One row, with the group it may START (`heading`): the renderer draws that name as a row of its
         // own above this one, and no key selects it. The field is absent on every page that has groups of
         // one, which is every page but `/mcp`'s list.
@@ -1123,7 +1136,7 @@ impl Panel {
             _ => "Esc or \u{2190} to go back".into(),
         };
         Panel { title: text("title"), lines, options, selected, numbered, input, placeholder: text("placeholder"), hint,
-            spaces, keys, key_actions, text: value, width, rows, ..Default::default() }
+            spaces, keys, key_actions, line_copies, text: value, width, rows, ..Default::default() }
     }
 
     /// The rows a page's group headings take: one each, and only on a page that has them (`/mcp`'s list).
@@ -1238,6 +1251,17 @@ impl Panel {
             }
             A::Backspace => { if self.input.is_some() { self.text.pop(); } }
             A::ClearField => { if self.input.is_some() { self.text.clear(); } }
+            // Ctrl+Y: what the page offers to copy - the row the reader is on when it carries an id, else
+            // the page's copy fence. Answered as the copy key, so the caller has one path for both.
+            A::Copy => {
+                let row = self.options.get(self.selected).is_some_and(|option| option.copy.is_some());
+                let line = self.line_copies.iter().position(Option::is_some);
+                if row {
+                    self.finish(serde_json::json!({"action": "key", "key": "copy", "index": self.selected + 1}));
+                } else if let Some(line) = line {
+                    self.finish(serde_json::json!({"action": "key", "key": "copy", "index": self.selected + 1, "line": line + 1}));
+                }
+            }
         }
     }
 
@@ -1246,7 +1270,7 @@ impl Panel {
     /// THE ROWS THIS PANEL DRAWS, and which OPTION each one is (`None` for a title, a line, a heading
     /// and the hint). One plan, used by `render` and by the pointer: a click that hit-tested a second
     /// copy of this layout would drift from what is on the screen.
-    fn plan(&self) -> (Vec<(String, Option<usize>)>, Option<(usize, usize)>) {
+    fn plan(&self) -> (Vec<(String, Option<Hit>)>, Option<(usize, usize)>) {
         let w = self.width.max(20);
         let fit = |text: &str| -> String {
             let mut out = String::new(); let mut used = 0; let mut sequence = false;
@@ -1258,10 +1282,17 @@ impl Panel {
             if sequence || out.contains('\x1b') { out.push_str(RESET); }
             out
         };
-        let mut rows: Vec<(String, Option<usize>)> = Vec::new();
+        let mut rows: Vec<(String, Option<Hit>)> = Vec::new();
         rows.push((format!("\x1b[1m{}{RESET}", fit(&self.title)), None));
         rows.push((String::new(), None));
-        for text in &self.lines { rows.push((fit(text), None)); }
+        for (index, text) in self.lines.iter().enumerate() {
+            let copies = self.line_copies.get(index).is_some_and(Option::is_some);
+            let shown = fit(text);
+            // A copy fence's opening row carries the icon where the chat's does (`┌─ ⧉ title`): the same
+            // function places it, so a page and the chat cannot draw two different fences.
+            let shown = if copies { crate::transcript::icon_after_corner(&shown).map(|(row, _)| row).unwrap_or(shown) } else { shown };
+            rows.push((shown, copies.then_some(Hit::Line(index))));
+        }
         let mut cursor = None;
         if let Some(secret) = self.input {
             rows.push((String::new(), None));
@@ -1300,7 +1331,7 @@ impl Panel {
                 let room = w.saturating_sub(head.chars().map(cell_width).sum());
                 let tail: String = clip_cells(&option.hint, room);
                 rows.push((if index == self.selected { format!("{SELECTED}{head}{tail}{RESET}") }
-                    else { format!("{head}{HINT}{tail}{RESET}") }, Some(index)));
+                    else { format!("{head}{HINT}{tail}{RESET}") }, Some(Hit::Option(index))));
             }
         }
         rows.push((String::new(), None));
@@ -1319,16 +1350,43 @@ impl Panel {
 
     /// Which option a screen row (1-based) is, when it is one: what a click on this panel means.
     pub fn option_at(&self, screen_row: usize) -> Option<usize> {
+        match self.hit_at(screen_row)? { Hit::Option(index) => Some(index), Hit::Line(_) => None }
+    }
+
+    fn hit_at(&self, screen_row: usize) -> Option<Hit> {
         let (plan, _) = self.plan();
         let top = self.rows.saturating_sub(plan.len() + 1);
         if screen_row <= top { return None; }
-        plan.get(screen_row - top - 1).and_then(|(_, index)| *index)
+        plan.get(screen_row - top - 1).and_then(|(_, hit)| *hit)
     }
 
-    /// The text a click on this row copies, when the page gave that row one (`copy` in the spec).
+    /// The text a click on this row copies, when the page gave that row one (`copy` in the spec): an
+    /// option's id, or a copy fence's text.
     pub fn copy_at(&self, screen_row: usize) -> Option<String> {
-        let index = self.option_at(screen_row)?;
-        self.options.get(index).and_then(|option| option.copy.clone())
+        match self.hit_at(screen_row)? {
+            Hit::Option(index) => self.options.get(index).and_then(|option| option.copy.clone()),
+            Hit::Line(index) => self.line_copies.get(index).cloned().flatten(),
+        }
+    }
+
+    /// A press on the page (Victor 29/11: /sessions click-to-copy, /login's link in a copy fence). A row that
+    /// copies something answers the page the way its copy KEY does - `{"action": "key", "key": "copy", ...}` -
+    /// so the caller copies and says so on its own page, by one path. `true` when the press was an answer.
+    pub fn click(&mut self, screen_row: usize) -> bool {
+        if self.result.is_some() { return false; }
+        match self.hit_at(screen_row) {
+            Some(Hit::Option(index)) if self.options.get(index).is_some_and(|option| option.copy.is_some()) => {
+                self.selected = index;
+                self.finish(serde_json::json!({"action": "key", "key": "copy", "index": index + 1, "via": "click"}));
+                true
+            }
+            Some(Hit::Line(index)) if self.line_copies.get(index).is_some_and(Option::is_some) => {
+                self.finish(serde_json::json!({"action": "key", "key": "copy", "index": self.selected + 1,
+                    "line": index + 1, "via": "click"}));
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn render(&self) -> String {
@@ -2354,6 +2412,64 @@ mod tests {
         assert_eq!(p.copy_at(27), None, "a row with no copy payload copies nothing");
         assert_eq!(p.option_at(24), None, "the blank row above the options is not one");
         assert_eq!(p.option_at(29), None, "the hint row is not one");
+    }
+
+    // Victor 29/11: a click on a row that copies answers the page as its copy KEY does, so the caller copies
+    // and confirms on its own page by one path; a click anywhere else is not an answer.
+    #[test]
+    fn a_click_on_a_copy_row_answers_the_copy_key_and_nothing_else_does() {
+        let spec = serde_json::json!({
+            "title": "Sessions",
+            "lines": ["two here"],
+            "options": [
+                {"label": "alpha", "copy": "11111111-1111-1111-1111-111111111111"},
+                {"label": "beta", "copy": "22222222-2222-2222-2222-222222222222"},
+                {"label": "gamma"},
+            ],
+            "keys_action": {"c": "copy"},
+        });
+        let mut p = Panel::from_spec(&spec, 60, 30);
+        assert!(!p.click(27), "gamma copies nothing: not an answer");
+        assert!(!p.click(24), "the blank row above the options: not an answer");
+        assert_eq!(p.result, None);
+        assert!(p.click(26), "beta copies its id");
+        assert_eq!(p.result.take(), Some(serde_json::json!({"action": "key", "key": "copy", "index": 2, "via": "click"})));
+        assert_eq!(p.selected, 1, "and the cursor is on the row that was clicked");
+    }
+
+    // A COPY FENCE on a page (/login's link): the opening row carries the chat's own icon, placed by the same
+    // function (`┌─ ⧉ title`), every row of it copies the text, and Ctrl+Y copies it from a page with a field.
+    #[test]
+    fn a_copy_fence_on_a_page_wears_the_chat_icon_and_copies_by_click_or_ctrl_y() {
+        let link = "https://example.invalid/sign-in?state=abc";
+        let spec = serde_json::json!({
+            "title": "Sign in",
+            "lines": [
+                "Open this link.",
+                {"text": "\u{250c}\u{2500} sign-in link", "copy": link},
+                {"text": format!("\u{2502} {link}"), "copy": link},
+                {"text": "\u{2514}\u{2500}", "copy": link},
+            ],
+            "input": "secret",
+        });
+        let mut p = Panel::from_spec(&spec, 60, 30);
+        let frame = p.render();
+        assert!(frame.contains("\u{250c}\u{2500} \u{29c9} sign-in link"), "the fence opens with the chat's icon: {frame:?}");
+        assert_eq!(frame.matches('\u{29c9}').count(), 1, "one icon, on the opening row");
+        let (plan, _) = p.plan();
+        let top = p.rows.saturating_sub(plan.len() + 1);
+        let fence_rows: Vec<usize> = plan.iter().enumerate()
+            .filter(|(_, (_, hit))| matches!(hit, Some(Hit::Line(_)))).map(|(at, _)| top + 1 + at).collect();
+        assert_eq!(fence_rows.len(), 3, "the three fence rows are copy targets: {fence_rows:?}");
+        for row in &fence_rows { assert_eq!(p.copy_at(*row).as_deref(), Some(link), "row {row} copies the link"); }
+        assert_eq!(p.copy_at(top + 3), None, "the plain line above the fence copies nothing");
+        assert!(p.click(fence_rows[1]));
+        assert_eq!(p.result.take(), Some(serde_json::json!({"action": "key", "key": "copy", "index": 1, "line": 3, "via": "click"})));
+        // Ctrl+Y on the secret field: the page's fence, and the field is not typed into.
+        p.feed(25);
+        assert_eq!(p.result.take(), Some(serde_json::json!({"action": "key", "key": "copy", "index": 1, "line": 2})));
+        p.feed(b'x');
+        assert_eq!(p.result, None, "letters still go into the field");
     }
 
     fn type_panel_action(spec: &serde_json::Value, key: u8, expected: usize) {
