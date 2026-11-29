@@ -324,6 +324,11 @@ try {
   // verified: the layout keeps one row of region for the chat (height.saturating_sub(1)), and nothing drove a
   // window that short. Three rows is the extreme the arithmetic has to survive, and the ONE invariant that
   // must hold there is the brief's own: the session status row is always on screen.
+  // THE TURN SETTLES FIRST (29/11): under the full suite's load the second answer was still streaming when the window
+  // shrank, and below EDITOR_MIN_ROWS (10) the node lays nothing out again - so the frame was the running turn's
+  // status line ('✧ ›1·5s ...') over a footer still laid out for 100 columns. Alone the turn always ended first; this
+  // waits for that instead of racing it. The 3-row invariant is unchanged.
+  try { await waitFor(() => (!screen().includes('\u2727 \u203a') ? true : null), 'the second turn to settle', 20000); } catch {}
   tmux(['resize-window', '-t', SESSION, '-x', '60', '-y', '3']);
   // A BOUNDED WAIT, not a fixed 900 ms (29/11): the status bar is re-laid out for the new width on the node's next
   // frame, and a fixed sleep caught the bar still laid out for 100 columns (only the "d" of the model survived the
