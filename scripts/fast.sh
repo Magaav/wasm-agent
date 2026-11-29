@@ -1697,9 +1697,16 @@ rows_total_ms=$(awk -F'\t' '$2 ~ /^[0-9]+$/ {s+=$2} END {print s+0}' "$work/lua.
 # first version (23466f099) compared the Lua rows' SUMMED seconds - rows that run 8 at a time - so a suite that
 # finished in 3 minutes of Lua rows read as 1406 s, and no run could pass however fast it was. The summed seconds
 # stay on the line, because a row that grows is still the thing to read.
-if [ "${elapsed:-0}" -gt "$BUDGET_S" ]; then
+# COMPILING IS NOT THE SUITE (29/11, the first landing of this rule): a tree with a cold build dir - the canonical
+# checkout has its own - compiled 305 s of crates and components inside the run (wa-capabilities' test build alone
+# 132 s) and read 766 s against 498 s for the same tree warm. The compiles are measured by name above
+# (wa_build_time_summary), so the budget is the wall clock less those recorded builds, and the line says both.
+build_ms=$(awk -F'\t' '$3 ~ /^[0-9]+$/ {s+=$3} END {print s+0}' "${wa_build_times_file:-/nonexistent}" 2>/dev/null)
+suite_s=$(( ${elapsed:-0} - ${build_ms:-0} / 1000 ))
+[ "$suite_s" -ge 0 ] || suite_s=0
+if [ "$suite_s" -gt "$BUDGET_S" ]; then
   fails=$((fails + 1))
-  echo "FAIL suite-budget (${elapsed}s wall clock; ${rows_total_ms}ms of Lua rows summed): past the ${BUDGET_S}s budget for the full suite"
+  echo "FAIL suite-budget (${suite_s}s of checks = ${elapsed}s wall clock less ${build_ms}ms of recorded compiles; ${rows_total_ms}ms of Lua rows summed): past the ${BUDGET_S}s budget for the full suite"
   bash "$ROOT/scripts/rows-cost.sh" --rows 10 2>/dev/null | sed -n '/slowest rows/,/^$/p' | sed 's/^/fast: /'
   bash "$ROOT/scripts/rows-cost.sh" --rows 10 2>/dev/null | sed -n '/got slower/,/^$/p' | sed 's/^/fast: /'
 fi
