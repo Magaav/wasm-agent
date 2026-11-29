@@ -6708,6 +6708,10 @@ mod terminal_tests {
                 .unwrap_or_else(|| panic!("no line number in {row:?}"))
         }
         fn a_long_chat(state: &mut super::ConsoleInput) {
+            // Every chat here is drawn by the terminal PROGRAM (wa-term-own-program): the wheel instances below
+            // were left on the default handle when the test moved, so they drew nothing and the row failed on
+            // an empty screen. The setup attaches it once, for all four.
+            state.transcript = program_screen();
             state.editor = Some(open_box(&mut state.transcript, 39, 80, 3, false));
             for n in 0..400 { state.transcript.write(&format!("line {n}\n")); }
             let _ = super::layout_frame(state); // one frame: the transcript knows its height
@@ -6715,7 +6719,6 @@ mod terminal_tests {
 
         // The key: the editor's own bytes, and the arm the host runs for them.
         let mut keys = super::ConsoleInput::default();
-        keys.transcript = program_screen();
         a_long_chat(&mut keys);
         let bottom = first(&mut keys);
         let mut action = Action::None;
