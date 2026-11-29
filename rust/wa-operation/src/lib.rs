@@ -1145,8 +1145,18 @@ impl Manager {
             );
             return Ok(state);
         }
-        let mut state: Value =
-            serde_json::from_slice(&fs::read(self.root.join(id).join("state.json"))?)?;
+        // A RECORD THAT IS NOT THERE IS NAMED (29/11): it answered the bare "No such file or directory (os error 2)",
+        // and the pending layer could not tell "this operation does not exist any more" from a transient error, so
+        // a handle whose record was pruned stayed "running" and was polled every 2 s for eleven days (34 handles on
+        // the live node). operation_not_found is a fact a caller can act on.
+        let bytes = fs::read(self.root.join(id).join("state.json")).map_err(|failure| {
+            if failure.kind() == io::ErrorKind::NotFound {
+                io::Error::new(io::ErrorKind::NotFound, "operation_not_found: this node holds no record for that id (it finished long enough ago to be pruned, or it never started here)")
+            } else {
+                failure
+            }
+        })?;
+        let mut state: Value = serde_json::from_slice(&bytes)?;
         // A SECOND PROCESS REATTACHES (item 3, review 19/11). This used to answer outcome_unknown for
         // every operation not in THIS process's memory, so a resumed turn could not await the work its
         // own session started and could not read its final result. Measured on avell (which runs the BASE

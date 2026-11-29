@@ -103,6 +103,24 @@ function M.schedule(session_id, scope, record, value)
   return true
 end
 
+-- A SCOPE FILE THAT HOLDS NOTHING TO WAKE IS NOT READ AGAIN UNTIL IT CHANGES (29/11). The sweep runs on the
+-- node's 2 s placement tick and used to read and decode EVERY scope index under codemode-pending, and a scope is
+-- never deleted - MEASURED on the live node: 27 MB of JSON in hundreds of files, most closed for days, decoded in
+-- pure Lua every tick; its wa-placement thread held ~46 % of a core from the first minute after a restart (1.9 s
+-- of CPU per tick in a copy of that home, almost all of it here). The memo is process-wide (the tick reloads this
+-- file with dofile) and keyed by the file's modified time and size from the listing; it remembers only the one
+-- fact that depends on the file alone - "no record here is a running/unknown handle that has not woken, with a
+-- session". A file modified within the last RECENT_S seconds is always read: the listing's time is whole seconds,
+-- and a write in the same second must not hide behind the memo.
+local SCOPE_MEMO = "__wa_handle_wake_scope_memo"
+local RECENT_S = 3
+local function scope_memo()
+  local memo = rawget(_G, SCOPE_MEMO)
+  if type(memo) ~= "table" then memo = {}; rawset(_G, SCOPE_MEMO, memo) end
+  return memo
+end
+M.scope_memo = scope_memo
+
 -- The sweep: one poll per open handle, one wake per settle. Answers
 -- {scopes, settled, skipped} so a caller (or a test) can see what it did.
 function M.sweep(opts)
@@ -115,9 +133,17 @@ function M.sweep(opts)
     listing = decoded_ok and decoded or nil
   end
   local entries = type(listing) == "table" and (listing.entries or {}) or {}
+  local memo, now = scope_memo(), tonumber(host.now and host.now()) or 0
   for _, item in ipairs(entries) do
     local name = tostring(type(item) == "table" and item.name or "")
-    if name:match("%.json$") then
+    local modified = type(item) == "table" and tonumber(item.modified) or nil
+    local size = type(item) == "table" and tonumber(item.size) or nil
+    local known = memo[name]
+    if name:match("%.json$") and known and modified and size and known.modified == modified and known.size == size
+      and now - modified > RECENT_S then
+      out.skipped = out.skipped + 1
+    elseif name:match("%.json$") then
+      memo[name] = nil
       local scope = name:gsub("%.json$", "")
       local index = pending.open(scope)
       -- Which session this scope's open handles belong to: a record carries it, and a scope whose
@@ -129,6 +155,9 @@ function M.sweep(opts)
           and tostring(record.session or "") ~= "" then
           session_id = tostring(record.session)
         end
+      end
+      if session_id == nil and modified and size and now - modified > RECENT_S then
+        memo[name] = { modified = modified, size = size }
       end
       local session = session_id and memory.session(session_id) or nil
       if session and tostring(session.objective or "") ~= "subagent" and session.parent_session_id == nil then
