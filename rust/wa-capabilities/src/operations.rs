@@ -176,7 +176,19 @@ pub fn call(verb: &str, args: &Value) -> Result<Value, String> {
     // (wa_operation::report_inherited_git_env): once per name and node pid, on this process's stderr.
     wa_operation::report_inherited_git_env();
     let target = cached_target()?;
-    post(target, verb, args)
+    // WHOSE THREAD ASKED (29/11). In process, the runner read the calling thread's task owner (`run:<id>`, a
+    // child's session) and it took precedence over the caller's `owner` field. Since 03579b19c the runner is
+    // another process and has no such thread, so every operation was recorded under the Lua-stamped owner, and
+    // `/health` could never match a lane's run to the operation it waits on (health-waiting-on-op went red).
+    // The owner travels with the call now, and the supervisor holds it for that call alone.
+    match (crate::subagents::current_owner(), args) {
+        (Some(owner), Value::Object(fields)) => {
+            let mut stamped = fields.clone();
+            stamped.insert("task_owner".into(), Value::String(owner));
+            post(target, verb, &Value::Object(stamped))
+        }
+        _ => post(target, verb, args),
+    }
 }
 
 // ---- the surface the node already called, with the same names and the same JSON ------------------------

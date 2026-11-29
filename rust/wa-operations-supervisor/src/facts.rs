@@ -17,6 +17,10 @@ static CANCEL: AtomicBool = AtomicBool::new(false);
 static RELAY_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 static RELAY_DEADLINE: AtomicU64 = AtomicU64::new(0);
 static RELAY_OWNER: Mutex<Option<String>> = Mutex::new(None);
+thread_local! {
+    /// The task owner the node stamped on the call this thread is serving (`run:<id>`, a child session).
+    static TASK_OWNER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
 static THREAD: AtomicUsize = AtomicUsize::new(0);
 static BEAT_MS: AtomicU64 = AtomicU64::new(0);
 static PROBE: Mutex<Option<fn() -> bool>> = Mutex::new(None);
@@ -76,7 +80,10 @@ impl NodeFacts for SupervisorFacts {
     }
     fn now_epoch(&self) -> f64 { now_ms() as f64 / 1000.0 }
     // This process runs no subagent turn and owns no session scope: those travel in the request.
-    fn current_owner(&self) -> Option<String> { RELAY_OWNER.lock().ok().and_then(|held| held.clone()) }
+    fn current_owner(&self) -> Option<String> {
+        TASK_OWNER.with(|held| held.borrow().clone())
+            .or_else(|| RELAY_OWNER.lock().ok().and_then(|held| held.clone()))
+    }
     fn current_provenance(&self) -> Option<&'static str> { None }
     fn enter_task(&self, _context: TaskContext) {}
     fn leave_task(&self) {}
@@ -101,6 +108,15 @@ pub fn beat_age_ms() -> u64 {
 
 /// The verb table this process serves, in one place so the node's client and this server cannot drift.
 pub fn call(verb: &str, args: &Value) -> Result<Value, String> {
+    // The caller's task owner (see the node's operations::call), held for this call on this thread only.
+    let owner = args["task_owner"].as_str().filter(|owner| !owner.is_empty()).map(str::to_string);
+    let previous = TASK_OWNER.with(|held| held.replace(owner));
+    let answer = serve(verb, args);
+    TASK_OWNER.with(|held| *held.borrow_mut() = previous);
+    answer
+}
+
+fn serve(verb: &str, args: &Value) -> Result<Value, String> {
     use wa_operations_runner::operations as runner;
     let shell = <SupervisorFacts as NodeFacts>::shell_config(&SupervisorFacts);
     match verb {
