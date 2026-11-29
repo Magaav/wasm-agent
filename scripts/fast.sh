@@ -966,9 +966,11 @@ else
     fi
     c=$?; ran=$((ran + 1)); ms=$(( ($(date +%s) - s) * 1000 ))
     if [ "$c" = 0 ]; then echo "fast: rust $crate ok ($(( $(date +%s) - s ))s)"; record_row pass rust "rust $crate" "$c" "$ms" 0 ''
-    else fails=$((fails + 1)); echo "FAIL rust $crate (exit $c):"; { grep -E "^test .* FAILED|panicked at|^error" "$work/rust-$crate.log" || tail -5 "$work/rust-$crate.log"; } | head -8
+    else fails=$((fails + 1)); echo "FAIL rust $crate (exit $c):"; { grep -E -A2 "panicked at|^error" "$work/rust-$crate.log" || tail -5 "$work/rust-$crate.log"; } | head -24
       record_row fail rust "rust $crate" "$c" "$ms" 0 "$(first_error_of "$work/rust-$crate.log")"; fi
   done
+  # (A failing row prints each panic WITH the two lines under it - the assertion and its values, 29/11: the
+  # panic line alone named a test and a line number, and the reason was only in a log fast does not keep.)
   # A COMPONENT IS ITS OWN CARGO WORKSPACE, so the `-p` loop above cannot reach its tests: they are run
   # from its own directory. Until now nothing ran them automatically anywhere - the component suite was
   # green only when someone ran it by hand, which is how the 13/11 `contacts` defect (every name query
@@ -982,7 +984,7 @@ else
       cargo test --offline --manifest-path "rust/components/$component/Cargo.toml" > "$work/rust-component-$component.log" 2>&1
     c=$?; ran=$((ran + 1)); ms=$(( ($(date +%s) - s) * 1000 ))
     if [ "$c" = 0 ]; then echo "fast: rust component $component ok ($(( $(date +%s) - s ))s)"; record_row pass rust "rust component $component" "$c" "$ms" 0 ''
-    else fails=$((fails + 1)); echo "FAIL rust component $component (exit $c):"; { grep -E "^test .* FAILED|panicked at|^error" "$work/rust-component-$component.log" || tail -5 "$work/rust-component-$component.log"; } | head -8
+    else fails=$((fails + 1)); echo "FAIL rust component $component (exit $c):"; { grep -E -A2 "panicked at|^error" "$work/rust-component-$component.log" || tail -5 "$work/rust-component-$component.log"; } | head -24
       record_row fail rust "rust component $component" "$c" "$ms" 0 "$(first_error_of "$work/rust-component-$component.log")"; fi
   done
 fi

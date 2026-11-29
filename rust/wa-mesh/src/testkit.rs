@@ -34,18 +34,27 @@ pub fn temp_dir(tag: &str) -> PathBuf {
 /// the code under test, on that machine only (measured on `wa-desktop`, 13/11: two rows red, the same
 /// two green with `TMPDIR=/tmp`). So the fallback is the temp directory the operating system starts
 /// with, and everywhere else nothing changes.
+///
+/// THE SAME FOR A GIT CHECKOUT (29/11): the fleet key's other guard (`key_path_in_git_checkout`) refuses a
+/// scratch that `git add` reaches, and the fast runner's TMPDIR is `<checkout's parent>/.wa-scratch` - which
+/// on a node whose parent directory is itself a checkout (this one: ~/wasm-agent) is inside one. Three rows
+/// were red there for that reason alone. The first candidate that is neither is used, and none is a named
+/// failure, not a guess.
 fn scratch_root() -> PathBuf {
-    let system = std::env::temp_dir();
     let home = crate::fleetkey::node_home();
-    let (system_text, home_text) = (
-        system.to_string_lossy().replace('\\', "/"),
-        home.to_string_lossy().replace('\\', "/"),
-    );
-    let trimmed = home_text.trim_end_matches('/').to_string();
-    if system_text == trimmed || system_text.starts_with(&(trimmed.clone() + "/")) {
-        return PathBuf::from("/tmp");
+    let home_text = home.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_string();
+    let in_home = |path: &std::path::Path| {
+        let text = path.to_string_lossy().replace('\\', "/");
+        text == home_text || text.starts_with(&(home_text.clone() + "/"))
+    };
+    let candidates = [std::env::temp_dir(), PathBuf::from("/tmp"), PathBuf::from("/var/tmp")];
+    for candidate in &candidates {
+        if !in_home(candidate) && !crate::fleetkey::in_git_checkout(&candidate.join("probe")) {
+            return candidate.clone();
+        }
     }
-    system
+    panic!("wa-mesh tests need a scratch directory outside the node home and outside any git checkout; \
+            every candidate is inside one: {candidates:?} (set TMPDIR to such a directory)");
 }
 
 pub fn identity(tag: &str) -> Identity {
