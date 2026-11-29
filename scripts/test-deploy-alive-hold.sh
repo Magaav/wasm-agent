@@ -29,9 +29,12 @@ BIN="${WA_BIN:-}"
 command -v node >/dev/null 2>&1 || { echo "deploy-alive-hold: SKIP (node is not on PATH)" >&2; exit 0; }
 command -v sqlite3 >/dev/null 2>&1 || { echo "deploy-alive-hold: SKIP (sqlite3 is not on PATH, so the ledger cannot be read back)" >&2; exit 0; }
 
-PORT="${1:-$((9100 + RANDOM % 200))}"
-[ "$PORT" = "8799" ] && PORT=9123
-CP=$((PORT + 1)); MP=$((PORT + 2))
+# THREE PORTS THE OS SAYS ARE FREE, not a roll in 9100-9299 (29/11, the landing's pool: another row held 9195 and
+# 9196, the node refused to bind and the row read as a deploy defect). They need not be adjacent. A caller's
+# port is still honoured; its two neighbours are asked for the same way.
+free_port() { node -e 'const s=require("node:net").createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})'; }
+PORT="${1:-$(free_port)}"; CP=$(free_port); MP=$(free_port)
+[ -n "$PORT" ] && [ -n "$CP" ] && [ -n "$MP" ] || { echo "deploy-alive-hold: FAIL the OS named no free port (node net.listen(0))" >&2; exit 1; }
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/deploy-alive-XXXXXX")" || WORK=""
 # A fixture that could not be created must stop the row, not fill $HOME with its files (measured on this row's
 # first run: an empty WORK turned every path into /model.mjs and /home/.wasm-agent).
