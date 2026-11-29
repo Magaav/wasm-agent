@@ -5215,7 +5215,14 @@ local function running_program()
   if was_replaced then path = path:sub(1, #path - #replaced) end
   if path == "" then return nil, "this node cannot name its own binary (runtime_info)" end
   local probe = M.exec("test -f " .. quote(path) .. " && echo yes || echo no", "/", 60)
-  if trim(tostring(probe and probe.stdout or "")) ~= "yes" then
+  local answer = trim(tostring(probe and probe.stdout or ""))
+  -- A check that never ran is not a "no" (measured 29/11: a copy with no wa-operations-supervisor beside it had
+  -- every command refused, and this said "not a file" about a file that was there).
+  if answer ~= "yes" and answer ~= "no" then
+    return nil, "could not check that the binary this process runs is a file at " .. path .. ": " ..
+      trim(tostring(probe and (probe.stderr ~= "" and probe.stderr or probe.raw) or "no answer")):sub(1, 200)
+  end
+  if answer ~= "yes" then
     return nil, "the binary this process runs is not a file at " .. path ..
       (was_replaced and " (this process's binary was replaced, and nothing is installed at that path)" or "")
   end

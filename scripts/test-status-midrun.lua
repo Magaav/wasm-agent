@@ -158,7 +158,11 @@ door.error = "the provider didn't answer (timeout 8 s)"
 local failed_rows = rows_text(status.session_lines(sid, {}))
 has(failed_rows, "limits: the provider didn't answer (timeout 8 s)",
   'a failure draws one line naming why')
-check(failed_rows:find('loading limits', 1, true) == nil, 'and stops claiming to be loading')
+-- Judged on the in-use provider's OWN block: since 6fe52dda2 (28/11) /status lists every provider, and the
+-- others are this fixture's untouched doors, still loading.
+local in_use_block = failed_rows:match('%(in use%)(.-)\n\n') or failed_rows:match('%(in use%)(.*)$') or ''
+check(in_use_block:find("the provider didn't answer", 1, true) ~= nil, 'the in-use block is the failed one')
+check(in_use_block:find('loading limits', 1, true) == nil, 'and stops claiming to be loading')
 
 -- ---- 5. the provider's own list cost, summed --------------------------------------------------
 -- Two model calls whose usage blocks carry opencode.list_cost, written the way a real run writes
