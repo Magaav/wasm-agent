@@ -491,6 +491,28 @@ function M.run(argv)
     -- banner's own inputs to the view keeps the rule as a MARKER, so it is expanded where the row is
     -- drawn (the host's transcript, per frame) and this view can draw the block again when the width
     -- moves (METHODS:resized).
+    -- THE LINES UNDER THE BANNER ARE COMPUTED BEFORE IT (Fable, 24/11: the one-row flick). Written by
+    -- `view:note` AFTER `view:welcome` they were a second write and so a second frame, and because the
+    -- transcript is bottom-anchored the block drew one row short in the first one: the welcome star landed
+    -- a row lower for one paint and jumped up in the next. They now travel with the block (`notes =`), so
+    -- the chat FIRST paint is the block the opening LAST frame paints.
+    -- (Declared HERE, above the call that reads it, 29/11: written below `view:welcome` the table was a
+    -- global nil when `notes = under_banner` was read, so the icons notice and the reload line never reached
+    -- the banner since 486df971c - wa-term/tests/icons.rs, which runs only when wa-term changes, caught it.)
+    local under_banner = {}
+    local icons_notice = cli_view.icons_notice()
+    if icons_notice and icons_notice ~= "" then
+      -- Once at start, and only while the font cannot be measured here (item 6, Victor 23/11): a container
+      -- or an ssh session has no terminal in its ancestry, so wa says which glyphs it is drawing and the
+      -- one command that makes them ours. A config line silences it (`/icons wa` writes one).
+      under_banner[#under_banner + 1] = cli_view.paint("  " .. icons_notice, "dim", view.live)
+    end
+    -- The reload source, said on the line under the banner as well as on the status bar: a reader who is
+    -- about to edit a command file needs to know that this session will pick the edit up, and from where.
+    if reload.status() then
+      under_banner[#under_banner + 1] = cli_view.paint("  \194\183 " .. reload.status()
+        .. ": the UI and commands come from " .. tostring(reload.root()), "warning", view.live)
+    end
     view:welcome({
       live = view.live,
       -- The width the terminal has NOW, read through the view, whose own frames refresh it. The
@@ -531,25 +553,6 @@ function M.run(argv)
     -- layout); the opening needs the very same bytes for its last beat, and it needs them now, long
     -- before its 2 s are up - it holds on the turning cloud until they arrive, and skips the
     -- translation if they never do, which is a slower start's honest ending.
-    -- THE LINES UNDER THE BANNER ARE COMPUTED BEFORE IT (Fable, 24/11: the one-row flick). Written by
-    -- `view:note` AFTER `view:welcome` they were a second write and so a second frame, and because the
-    -- transcript is bottom-anchored the block drew one row short in the first one: the welcome star landed
-    -- a row lower for one paint and jumped up in the next. They now travel with the block (`notes =`), so
-    -- the chat FIRST paint is the block the opening LAST frame paints.
-    local under_banner = {}
-    local icons_notice = cli_view.icons_notice()
-    if icons_notice and icons_notice ~= "" then
-      -- Once at start, and only while the font cannot be measured here (item 6, Victor 23/11): a container
-      -- or an ssh session has no terminal in its ancestry, so wa says which glyphs it is drawing and the
-      -- one command that makes them ours. A config line silences it (`/icons wa` writes one).
-      under_banner[#under_banner + 1] = cli_view.paint("  " .. icons_notice, "dim", view.live)
-    end
-    -- The reload source, said on the line under the banner as well as on the status bar: a reader who is
-    -- about to edit a command file needs to know that this session will pick the edit up, and from where.
-    if reload.status() then
-      under_banner[#under_banner + 1] = cli_view.paint("  \194\183 " .. reload.status()
-        .. ": the UI and commands come from " .. tostring(reload.root()), "warning", view.live)
-    end
     if opening and host.opening_header then
       local painted = view:welcome_painted()
       if painted then
