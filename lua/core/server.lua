@@ -1157,7 +1157,7 @@ local function adopted_result(id, author, caller, settled_state)
     session_id = adopt_session(caller) }
   local out = type(settled_state) == "table" and settled_state or nil
   if out == nil then
-    local state = toolslib.dispatch(memory, "operation", { action = "status", id = id }, "master", ctx)
+    local state = toolslib.dispatch(memory, "operation", { action = "status", id = id, wait_ms = 0 }, "master", ctx)
     out = type(state) == "table" and state or {}
   end
   -- A STREAM READ IN FULL HERE IS NOT "OMITTED". tools.lua's list/await pruning marks a body as omitted
@@ -1299,7 +1299,7 @@ local function adopted_open(caller, author)
         local pause = 200
         local deadline = (tonumber(host.monotonic_ms and host.monotonic_ms() or 0) or 0) + 2000
         repeat
-          local state = toolslib.dispatch(memory, "operation", { action = "status", id = id }, "master", ctx)
+          local state = toolslib.dispatch(memory, "operation", { action = "status", id = id, wait_ms = 0 }, "master", ctx)
           if type(state) == "table" then
             local name = tostring(state.state or "")
             if state.cancelled == true or name == "cancelled" or state.settled == true then stopped = true end
@@ -1457,10 +1457,13 @@ local function adopt_bash(args, caller, author, request)
     end
     if state.error ~= nil then break end
   end
+  -- EVERY STATUS READ HERE IS A LOOK, NOT A WAIT (wait_ms = 0): since 4e9d31da0 (28/11) a status of a running
+  -- operation waits on the owner's budget by default - right for a model's look, wrong for this loop, which
+  -- paces itself and must hand back a handle at the caller's budget_ms (scripts/test-remote-call-bound.lua).
   -- THE LAST WORD IS A STATUS READ, never an assumption: a command that settled while this call looked
   -- (or before it asked) answers its own result, exactly as the synchronous path did. Only a command that
   -- is STILL RUNNING is adopted below.
-  local final = toolslib.dispatch(memory, "operation", { action = "status", id = id }, "master", ctx)
+  local final = toolslib.dispatch(memory, "operation", { action = "status", id = id, wait_ms = 0 }, "master", ctx)
   if type(final) == "table" and (final.settled == true or tostring(final.state or "") == "settled") then
     local final_answer = adopted_result(id, author, caller, final)
     adopted_changes(watched, final_answer)
@@ -1487,7 +1490,7 @@ local function adopt_bash(args, caller, author, request)
     local pause = 200
     local seen = "running"
     for _ = 1, 5 do
-      local state = toolslib.dispatch(memory, "operation", { action = "status", id = id }, "master", ctx)
+      local state = toolslib.dispatch(memory, "operation", { action = "status", id = id, wait_ms = 0 }, "master", ctx)
       if type(state) == "table" then
         seen = tostring(state.state or "running")
         if state.settled == true or seen == "cancelled" or state.cancelled == true then
