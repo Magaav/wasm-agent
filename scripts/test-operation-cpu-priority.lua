@@ -42,7 +42,9 @@ check(tostring(foreground_record.cpu_priority) == 'default',
 -- ---------------------------------------------------------------- an explicit start is backgrounded
 local started = dispatch('operation', { action = 'start', command = 'sleep 3', timeout_seconds = 60 })
 check(type(started.operation_id) == 'string', 'the operation started: ' .. json.encode(started):sub(1, 200))
-local state = dispatch('operation', { action = 'status', id = started.operation_id })
+-- wait_ms = 0 on every status read of a RUNNING op here (4e9d31da0, 28/11: a status waits for the op by default),
+-- because each one is a look at the op while it runs: a waiting read let 'sleep 5' finish before it was lowered.
+local state = dispatch('operation', { action = 'status', id = started.operation_id, wait_ms = 0 })
 check(tostring(state.cpu_priority) ~= 'default' and tostring(state.cpu_priority) ~= 'nil',
   'work nobody waits for runs one step below the node: ' .. tostring(state.cpu_priority))
 check(tostring(state.cpu_priority):find('nice%+%d+') ~= nil or tostring(state.cpu_priority) == 'below_normal',
@@ -66,7 +68,7 @@ local left = pending.invoke(dispatch, opts, 'bash', { command = 'sleep 5', timeo
   '{"command":"sleep 5"}', 0)
 check(type(left) == 'table' and left.state == 'pending' and type(left.op) == 'string',
   'a code-mode call started with wait_s 0 answers a handle: ' .. json.encode(left or {}):sub(1, 200))
-local during = dispatch('operation', { action = 'status', id = left.op })
+local during = dispatch('operation', { action = 'status', id = left.op, wait_ms = 0 })
 check(tostring(during.cpu_priority) == 'default',
   'and while a script can still be waiting on it, it runs at the node own priority: '
     .. tostring(during.cpu_priority))
@@ -76,7 +78,7 @@ check(tostring(during.cpu_priority) == 'default',
 local lowered = pending.background(scope, dispatch, opts)
 check(type(lowered) == 'table' and (tonumber(lowered.count) or 0) >= 1,
   'the end of the script lowers the handles it left: ' .. json.encode(lowered or {}):sub(1, 200))
-local after = dispatch('operation', { action = 'status', id = left.op })
+local after = dispatch('operation', { action = 'status', id = left.op, wait_ms = 0 })
 check(tostring(after.cpu_priority) ~= 'default',
   'the handle nobody waits for now runs one step below the node: ' .. tostring(after.cpu_priority))
 check(tostring(after.cpu_priority):find('nice%+%d+') ~= nil or tostring(after.cpu_priority) == 'below_normal',
@@ -105,7 +107,7 @@ check(scripted.ok == true and type(scripted_value.op) == 'string',
 local reported = scripted.pending_backgrounded
 check(type(reported) == 'table' and (tonumber(reported.count) or 0) >= 1,
   'and the run says which handles it lowered: ' .. json.encode(reported or {}):sub(1, 300))
-local scripted_state = dispatch('operation', { action = 'status', id = tostring(scripted_value.op) })
+local scripted_state = dispatch('operation', { action = 'status', id = tostring(scripted_value.op), wait_ms = 0 })
 check(tostring(scripted_state.cpu_priority) ~= 'default',
   'the record of that operation names the lower priority: ' .. tostring(scripted_state.cpu_priority))
 -- Cancelled from inside a script, so the handle is closed in the pending index too: a handle left
