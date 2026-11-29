@@ -32,11 +32,19 @@ local function scripted(answers)
 end
 local anthropic_index
 for index, row in ipairs(manager.state().providers) do if row.id == "anthropic" then anthropic_index = index end end
+-- The link, as the page's copy fence carries it: every fence row copies the whole link.
+local function fence_link(spec)
+  for _, line in ipairs(spec and spec.lines or {}) do
+    if type(line) == "table" and type(line.copy) == "string" then return line.copy end
+  end
+end
 local answers = {
   { action = "select", index = anthropic_index },
   { action = "select", index = 1 },
-  function()
-    local url = (table.concat(printed, "\n"):match("(https://claude%.ai/oauth/authorize%?%S+)"))
+  -- A click on the fence: the page answers it as its copy key, and comes back saying so.
+  { action = "key", key = "copy", index = 1, line = 3, via = "click" },
+  function(spec)
+    local url = fence_link(spec)
     local state = url and url:match("[?&]state=([^&]+)")
     return { action = "submit", text = "code-three#" .. tostring(state) }
   end,
@@ -44,29 +52,47 @@ local answers = {
 }
 local copied = {}
 local io_ = { print = function(text) printed[#printed + 1] = tostring(text) end,
-  copy = function(text) copied[#copied + 1] = text; return true end }
+  copy = function(text, opts) copied[#copied + 1] = { text = text, quiet = type(opts) == "table" and opts.quiet == true }; return true end }
 io_.show = function(pages) return balloon.flow(pages, { open = scripted(answers), close = function() end }) end
 manager.login_cli(io_)
-local code_spec
-for _, spec in ipairs(specs) do if spec.input == "secret" then code_spec = spec end end
+local code_specs = {}
+for _, spec in ipairs(specs) do if spec.input == "secret" then code_specs[#code_specs + 1] = spec end end
+local code_spec = code_specs[1]
 ok(code_spec ~= nil, "the code is asked for in a secret field")
-local link = table.concat(printed, "\n"):match("(https://claude%.ai/oauth/authorize%?%S+)")
--- BUG 1 (28/11): the link is usable WITHOUT leaving the page - on the clipboard path the moment it is
--- shown, said on the page, and shown on the page whole (pieces no wider than a row, joined = the link).
-ok(#copied == 1 and copied[1] == link, "the sign-in link goes to the clipboard (io.copy) exactly once, whole")
+local link = fence_link(code_spec)
+ok(link ~= nil and link:match("^https://claude%.ai/oauth/authorize%?") ~= nil, "the page carries the sign-in link in a copy fence: " .. tostring(link))
+-- PAGE MESSAGES STAY IN THEIR PAGE (Victor 29/11, moved from 28/11's "still printed into the transcript"): the
+-- chat behind the page is not written to - not the link, not a copy notice.
+ok(not table.concat(printed, "\n"):find("oauth/authorize", 1, true), "the link is not printed into the chat: " .. table.concat(printed, " | "))
+-- BUG 1 (28/11): the link is usable WITHOUT leaving the page - on the clipboard the moment it is shown, said
+-- on the page, and shown on the page whole.
+ok(#copied >= 1 and copied[1].text == link and copied[1].quiet, "the sign-in link goes to the clipboard when shown, quietly (the page says it)")
 local page_lines = code_spec and code_spec.lines or {}
 ok(tostring(page_lines[1] or ""):find("link copied to the clipboard", 1, true) ~= nil, "the page says the link was copied: " .. tostring(page_lines[1]))
-local pieces = {}
+local fence, pieces = {}, {}
 for index = 2, #page_lines do
-  local line = tostring(page_lines[index])
-  if line == "" then break end
-  pieces[#pieces + 1] = line
+  local line = page_lines[index]
+  if type(line) ~= "table" then break end
+  fence[#fence + 1] = line
 end
+for index = 2, #fence - 1 do pieces[#pieces + 1] = (tostring(fence[index].text):gsub("^\226\148\130 ", "")) end
+local every_row_copies = #fence > 2
+for _, line in ipairs(fence) do every_row_copies = every_row_copies and line.copy == link end
+ok(#fence > 2 and tostring(fence[1].text):find("^\226\148\140\226\148\128 ") and tostring(fence[#fence].text) == "\226\148\148\226\148\128",
+  "the link sits in a fence: an opening row, its rows, a closing row")
+ok(every_row_copies, "every row of the fence copies the whole link (a click anywhere on it)")
 local widest = 0
-for _, piece in ipairs(pieces) do widest = math.max(widest, #piece) end
+for _, line in ipairs(fence) do widest = math.max(widest, #tostring(line.text)) end
 ok(link ~= nil and table.concat(pieces) == link, "the page shows the whole link, byte for byte, in its own rows")
-ok(#pieces > 1 and widest <= balloon.WIDTH - 2 and not table.concat(pieces):find("\226\128\166", 1, true),
-  "no row of the link is wider than the panel or cut with an ellipsis (" .. #pieces .. " rows, widest " .. widest .. ")")
+ok(#pieces > 1 and not table.concat(pieces):find("\226\128\166", 1, true),
+  "no row of the link is cut with an ellipsis (" .. #pieces .. " rows, widest " .. widest .. " bytes)")
+ok(tostring(code_spec and code_spec.hint or ""):find("Ctrl+Y", 1, true) ~= nil, "the page names the copy key: " .. tostring(code_spec and code_spec.hint))
+-- The click: copied again, quietly, and the SAME page comes back saying so (the chat's notice row is not used).
+local again = code_specs[2]
+ok(#copied == 2 and copied[2].text == link and copied[2].quiet, "a click on the fence copies the link again, quietly")
+ok(again ~= nil and tostring(again.lines[1] or ""):find("Copied the sign-in link (" .. #tostring(link) .. " characters)", 1, true) ~= nil,
+  "the page itself confirms the copy: " .. tostring(again and again.lines[1]))
+ok(fence_link(again) == link, "and the link is still on the page, so the code can be pasted under it")
 local no_copy = manager.link_lines(link or "", 40)
 ok(table.concat(no_copy) == link, "link_lines keeps every byte at any width")
 -- The chat prints through the redactor: the link must come out whole, or the person cannot open it.

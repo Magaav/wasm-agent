@@ -1101,7 +1101,7 @@ function M.run(argv)
   -- `wl-copy` beside it (the link click already copies this way). The base64 is the session's own id, so
   -- nothing but an id can ever be put there.
   -- Any text on the clipboard the same way (the /login sign-in link uses it too): OSC 52, then the notice.
-  local function copy_text(text)
+  local function copy_text(text, opts)
     text = tostring(text or "")
     if text == "" then return false end
     local encoded = memory.base64_encode(text)
@@ -1109,7 +1109,9 @@ function M.run(argv)
     -- THE SAME NOTICE THE CLICK USES (the brief: the line confirms "copied", using the copied-notice):
     -- the host notice row, not a transcript line - a copy must not push the conversation down, and
     -- both ways of copying say the same sentence.
-    if host and host.editor_notice then
+    -- A PAGE says it itself (`quiet`): a copy made from an open page is confirmed on that page, never on the
+    -- chat's notice row behind it (Victor 29/11, /login's copy fence).
+    if host and host.editor_notice and not (type(opts) == "table" and opts.quiet) then
       pcall(host.editor_notice, string.format("Copied (%d characters)", #text))
     end
     return true
@@ -1401,7 +1403,7 @@ function M.run(argv)
       local done, problem = pcall(flow, {
         print = ui.print, show = ui.show,
         -- Only a live console has a clipboard to write to: a pipe would get the escape as text.
-        copy = function(text) return view.live and copy_text(text) or false end,
+        copy = function(text, opts) return view.live and copy_text(text, opts) or false end,
         paint = function(text, role) return cli_view.paint(text, role, view.live) end,
       })
       refresh_model()

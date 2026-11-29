@@ -1885,7 +1885,7 @@ fn icon_at_right(row: &str) -> Option<(String, usize)> {
 /// only WHICH line can be copied and with what content; the column was chosen here, by prefixing
 /// `COPY_PREFIX` to the row, and `copy_at` accepted a click in the first two cells only. A fence
 /// redrawn on the Lua side could never move the icon.
-fn icon_after_corner(row: &str) -> Option<(String, usize)> {
+pub(crate) fn icon_after_corner(row: &str) -> Option<(String, usize)> {
     let chars: Vec<char> = row.chars().collect();
     let (mut i, mut col) = (0usize, 0usize);
     while i < chars.len() {

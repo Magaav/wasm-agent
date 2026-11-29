@@ -561,6 +561,14 @@ impl Screen {
             .map(|value| panel_state_of(&value))
             .unwrap_or_default()
     }
+    /// A press on the open panel, at a 1-based screen row (`panel_click`): the page answers when the row
+    /// copies something, and `done` says so.
+    pub fn panel_click(&mut self, row: usize, col: usize) -> PanelState {
+        self.remote.want("panel_click", json!([row, col])).ok()
+            .map(|value| panel_state_of(&value))
+            .unwrap_or_default()
+    }
+
     pub fn panel_escape(&mut self) -> PanelState {
         self.remote.want("panel_escape", json!([])).ok()
             .map(|value| panel_state_of(&value))

@@ -219,26 +219,37 @@ function M.link_lines(url, width)
   return lines
 end
 
--- THE SIGN-IN LINK IS USABLE WITHOUT LEAVING THE PAGE (28/11, the owner had to press Esc to copy it):
--- it goes on the clipboard the moment it is shown (`io.copy`: OSC 52, the way every copy in this
--- console works), the page says so, and the page shows it whole, so it can also be selected right there
--- (the console gives the terminal its own selection back while a page is open). It is still printed
--- into the transcript as well, for the scrollback.
+-- THE SIGN-IN LINK LIVES IN ITS PAGE (Victor 29/11: "keep communication for each command inside the screen it
+-- opens"). It is a copy fence: a click on it, or Ctrl+Y, copies it (OSC 52) and the page itself says so - the
+-- chat behind the page is not written to, neither the link nor the "Copied" notice. It is also put on the
+-- clipboard the moment it is shown (28/11: the owner had to press Esc to copy it), and the page says that too.
+local function link_page(row, io, url, notice)
+  local width = math.min(balloon.width(), 120)
+  local lines = { notice or 'Open this link in any browser and sign in to Claude.' }
+  for _, fenced in ipairs(balloon.copy_fence('sign-in link', url, width)) do lines[#lines + 1] = fenced end
+  lines[#lines + 1] = ''
+  lines[#lines + 1] = '1. Sign in with your Claude Pro/Max account and approve.'
+  lines[#lines + 1] = '2. Anthropic shows a code: copy it and paste it here.'
+  local page = code_page(row, io, lines)
+  page.hint = 'Enter signs in \u{b7} click \u{29c9} or Ctrl+Y copies the link \u{b7} Esc cancels'
+  page.on_key = function(key)
+    if key.key ~= 'copy' then return nil end
+    local copied = type(io.copy) == 'function' and io.copy(url, { quiet = true }) == true
+    return link_page(row, io, url, copied
+      and string.format('%s Copied the sign-in link (%d characters) - paste it into any browser.', CHECK, #url)
+      or (CROSS .. ' This console has no clipboard to write to - select the link below.'))
+  end
+  return page
+end
+
 local function sign_in(row, io)
   local started, problem = vault.anthropic_login_start()
   if not started or type(started.url) ~= 'string' then
     return outcome(CROSS .. ' Could not start the sign-in: ' .. tostring(problem))
   end
-  local copied = type(io.copy) == 'function' and io.copy(started.url) == true
-  if io.print then io.print('Open this link in a browser and sign in to Claude:\n' .. started.url) end
-  local lines = { copied and (CHECK .. ' Sign-in link copied to the clipboard - paste it into any browser.')
-    or 'Open this sign-in link in any browser (select it below):' }
-  local width = math.min(balloon.width(), 120)
-  for _, piece in ipairs(M.link_lines(started.url, width)) do lines[#lines + 1] = piece end
-  lines[#lines + 1] = ''
-  lines[#lines + 1] = '1. Sign in with your Claude Pro/Max account and approve.'
-  lines[#lines + 1] = '2. Anthropic shows a code: copy it and paste it here.'
-  return code_page(row, io, lines)
+  local copied = type(io.copy) == 'function' and io.copy(started.url, { quiet = true }) == true
+  return link_page(row, io, started.url,
+    copied and (CHECK .. ' Sign-in link copied to the clipboard - paste it into any browser.') or nil)
 end
 
 local function switch_account(row, account)

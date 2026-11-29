@@ -183,6 +183,17 @@ impl Session {
                 panel.feed(byte);
                 json!(panel_state(self.panel.as_ref().expect("just fed")))
             }
+            // A press on the page, at a 1-based screen row: a row that copies something answers the page
+            // as its copy key does (`Panel::click`); any other press does nothing. The column is carried for
+            // the day a row has more than one target.
+            "panel_click" => {
+                let row = count(a, 0)?;
+                let Some(panel) = self.panel.as_mut() else {
+                    return Err(proto::Failure::new(proto::code::BAD_MESSAGE, "no panel is open"))
+                };
+                panel.click(row);
+                json!(panel_state(self.panel.as_ref().expect("just clicked")))
+            }
             "panel_escape" => {
                 let Some(panel) = self.panel.as_mut() else {
                     return Err(proto::Failure::new(proto::code::BAD_MESSAGE, "no panel is open"))
