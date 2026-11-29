@@ -34,9 +34,13 @@ ok(index:find('WAIT_MS', 1, true) == nil, 'the mail index has no WAIT_MS constan
 local query = read('rust/wa-capabilities/src/email_query.rs')
 assert(query, 'rust/wa-capabilities/src/email_query.rs is not readable')
 ok(query:find('WAIT_MS', 1, true) == nil, 'and the host side says no WAIT_MS either')
-ok(query:find('fn wait_ms', 1, true) ~= nil, 'the wait comes from the caller (`fn wait_ms`)')
+-- Since 912ce8e02 (28/11) the query reads the caller's wait through the ONE shared reader both queries use
+-- (rust/wa-capabilities/src/serve.rs `wait_ms`), not a private copy.
+ok(query:find('crate::serve::wait_ms(', 1, true) ~= nil, 'the wait comes from the caller, through the shared reader (`serve::wait_ms`)')
 ok(query:find('args.get("__job")', 1, true) ~= nil, 'and a call may name a job id to read its outcome, under the SAME internal name the WhatsApp query uses')
-ok(query:find('__wait_ms', 1, true) ~= nil, 'the wait rides the same internal name too')
+local serve = read('rust/wa-capabilities/src/serve.rs')
+assert(serve, 'rust/wa-capabilities/src/serve.rs is not readable')
+ok(serve:find('"__wait_ms"', 1, true) ~= nil, 'the wait rides the same internal name too')
 
 
 -- ---- 2. one shared number, read from its owner ------------------------------------------

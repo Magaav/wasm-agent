@@ -53,6 +53,7 @@ local TARGETS = {
     keep = { 'types', 'websocket', 'http', 'speech', 'kv', 'lifecycle', 'drain', 'log', 'credentials',
              'service', 'service-component' } },
   { out = 'rust/components/provider/wit/deps/clocks.wit', from = 'wit/kernel-v2/deps/clocks.wit', keep = '*' },
+  { out = 'rust/components/provider/wit/deps/cli.wit', from = 'wit/kernel-v2/deps/cli.wit', keep = '*' },
   { out = 'rust/components/provider/wit/deps/filesystem.wit', from = 'wit/kernel-v2/deps/filesystem.wit', keep = '*' },
   { out = 'rust/components/provider/wit/deps/random.wit', from = 'wit/kernel-v2/deps/random.wit', keep = '*' },
   { out = 'rust/components/provider/wit/deps/sockets.wit', from = 'wit/kernel-v2/deps/sockets.wit', keep = '*' },
