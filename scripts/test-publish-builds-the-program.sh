@@ -35,6 +35,8 @@ machine=3e; case "$triple" in aarch64-*) machine=b7 ;; esac
 mk() { { printf '\177ELF\002\001\001'; printf '\000\000\000\000\000\000\000\000\000'; printf '\003\000'; printf "\x$machine"; head -c 4096 /dev/zero | tr '\0' ' '; } > "$1"; chmod 0755 "$1"; }
 mk "$dir/wa"; mk "$dir/wa-sentinel"
 case "$*" in *"-p wa-term"*) mk "$dir/wa-term" ;; esac
+# 103ee98cb (27/11) ships the supervisor in the same cross build: built only when the flag asks for it, like wa-term.
+case "$*" in *"-p wa-operations-supervisor"*) mk "$dir/wa-operations-supervisor" ;; esac
 exit 0
 STUB
 } > "$WORK/bin/cargo"
