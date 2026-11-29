@@ -191,11 +191,8 @@ mod tests {
     #[test]
     fn a_bad_address_or_a_password_shaped_request_is_refused_before_the_queue() {
         // Every one of these is refused without touching the queue, the policy or the network.
-        // WHICH WORD (87b1f7486, 28/11): the rules are the email-outbox COMPONENT's now, and this node test runs
-        // with no component installed - so the node's own half is what it can prove: each request is refused
-        // by name, with no effect, and never falls back to deciding in-process. The per-request words
-        // (bad_to, bad_subject, body_too_long, bad_cc) are the contract crate's rows, rust/wa-email-outbox
-        // (an_address_that_is_not_an_exact_addr_spec_is_refused_with_a_code and its siblings), which fast.sh runs.
+        // The words are the email-outbox COMPONENT's since 87b1f7486 (28/11): fast.sh hands this crate's tests the
+        // components it built from this tree (WA_COMPONENTS_DIR), so each refusal is the component's own word.
         for (request, code) in [
             (json!({"to": [], "subject": "s", "body": "b"}), "email_send_bad_to"),
             (json!({"to": ["ana"], "subject": "s", "body": "b"}), "email_send_bad_to"),
@@ -206,9 +203,7 @@ mod tests {
         ] {
             let answer = send(&request);
             assert_eq!(answer["ok"], false, "{request}");
-            // The component's own word when one is installed; the node's named refusal when none is.
-            assert!(answer["error"] == code || answer["error"] == "email_send_component_absent",
-                "{request}: {}", answer["error"]);
+            assert_eq!(answer["error"], code, "{request}");
             assert_eq!(answer["effect"], "none", "a refusal never has an effect");
             assert!(answer["detail"].as_str().is_some_and(|detail| !detail.is_empty()));
         }
