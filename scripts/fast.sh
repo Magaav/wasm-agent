@@ -841,6 +841,11 @@ else
     else
       record_row fail rust 'rust: the lock matches the members' 1 "$(( $(fast_now_ms) - s_ms ))" 0 \
         "rust/Cargo.toml (or a member's Cargo.toml) changed and the lock no longer matches it: cargo --locked says \`$(printf '%s' "$locked_out" | tr '\n' ' ' | cut -c1-200)\`. Run \`cargo metadata --offline\` (or \`cargo update --workspace --offline\`) in rust/ and commit rust/Cargo.lock with this change."
+      # THE FAILURE IS PRINTED BY NAME (29/11): this row was recorded and counted but never echoed, so a landing saw
+      # "1 failed" with no FAIL line and refused as unproven ("names no failing test"). The cause it met then was not
+      # the lock at all - a locked crate cargo had evicted from its cache (`failed to download hermit-abi`, offline);
+      # `cargo fetch --locked` in rust/ restores it.
+      echo "FAIL rust: the lock matches the members (exit 1): $(printf '%s' "$locked_out" | tr '\n' ' ' | cut -c1-200)"
       ran=$((ran + 1)); fails=$((fails + 1))
     fi
   fi
