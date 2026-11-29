@@ -314,6 +314,9 @@ try {
   // turn ends - the running turn is not stopped, its answer lands in alpha, and nothing lands in beta.
   const before3 = counts();
   await waitFor(() => screen().includes('Type a message'), 'the prompt before the slow turn', 30000);
+  // "switched to beta" is already on screen from step 2: what is measured is a NEW one.
+  const switchesToBeta = () => (screen().match(/switched to beta/g) || []).length;
+  const switchedBefore = switchesToBeta();
   await sleep(400);
   tmux(['send-keys', '-t', SESSION, 'a slow one']);
   await sleep(400);
@@ -322,6 +325,7 @@ try {
   // The turn is in flight now (its answer is held for HOLD_MS). The reader opens the list over it.
   tmux(['send-keys', '-t', SESSION, '/sessions', 'Enter']);
   await waitFor(() => (screen().includes('Sessions (') && screen().includes('when this turn ends') ? true : null), 'the list mid-run', 8000);
+  check('it marks alpha, the session the turn runs in, as here', screen().includes('* alpha'), screen());
   check('the list opens while the turn runs and says when a pick switches', !screen().includes('answer 2'),
     'the held answer was already on screen: the list did not open mid-run');
   const listed = screen().split('\n');
@@ -331,11 +335,11 @@ try {
   await sleep(300);
   tmux(['send-keys', '-t', SESSION, 'Enter']);
   await waitFor(() => (!screen().includes('when this turn ends') ? true : null), 'the list closing on the pick', 8000);
-  check('a pick mid-run closes the list and does not stop the turn', !screen().includes('switched to beta'),
+  check('a pick mid-run closes the list and switches nothing yet', switchesToBeta() === switchedBefore && !screen().includes('answer 2'),
     'the switch was made before the turn ended');
   await waitFor(() => screen().includes('answer 2'), 'the held answer on screen', 60000);
   check('the running turn finishes', true);
-  await waitFor(() => screen().includes('switched to beta'), 'the queued switch after the turn', 30000);
+  await waitFor(() => switchesToBeta() > switchedBefore, 'the queued switch after the turn', 30000);
   check('the switch is made by itself the moment the turn ends', true);
   const after3 = counts();
   check('and its turn landed in alpha, where it started', after3[0].count === before3[0].count + 2,

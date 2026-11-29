@@ -1402,6 +1402,10 @@ check status-resets env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-
   # SECOND process - the turn after the switch lands in the new session and not the old one, going back
   # reverses it, and the provider key is in no file.
   WA_BIN="$bin" check sessions-switch-pty node scripts/test-sessions-switch-pty.mjs
+  # THE LINKS PLUGIN (Victor 29/11, /plugins): the real binary in a private tmux pty with the desktop opener
+  # stubbed on PATH - turned on from its page, links and paths glow neon, a hover names the destination, a
+  # click opens the URL or the file, and turned off a click copies as before.
+  WA_BIN="$bin" check links-plugin-pty node scripts/test-links-plugin-pty.mjs
   # THE WINDOW'S CHROME (change/tui-chrome, Victor 21/11): the input box grows to max(3, 30% of the
   # window), scrolls with the transcript's scrollbar and takes the wheel when the pointer is over it.
   # And a fenced card's copy icon sits after its corner, where a click on it still copies the content.

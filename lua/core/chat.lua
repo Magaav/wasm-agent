@@ -1078,6 +1078,10 @@ function M.run(argv)
     local came_from = tostring(agent.session_id)
     agent.session_id = target
     switched_from = came_from
+    -- The mid-run /sessions snapshot marks the session a run is in and queues a switch to the others, so the
+    -- one taken before this switch is wrong now: forgotten, it is rebuilt at the next run's start (it stayed
+    -- up to MAX_AGE old, and marked the session the reader had left as "here").
+    pcall(local_views.forget, "/sessions")
     local name = tostring(session.title or "")
     if name == "" then name = "(unnamed) " .. target:sub(1, 8) .. "\u{2026}" end
     print(cli_view.paint("  \u{2192} switched to " .. redact.text(name) .. "  " .. target:sub(1, 8)
