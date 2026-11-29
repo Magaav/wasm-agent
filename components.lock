@@ -320,19 +320,7 @@ wa-email 44c73d1b1df0f3d62362b5f99d56b183f5793f7f6ec2343aac5180d7e9890db8 565827
 # downloaded file into the directory the node grants it (`/downloads`, capabilities.dirs) instead of
 # pushing the bytes through the job's progress stream, so media is bounded by what the node KEEPS
 # (64 MB) and not by the queue (1 MiB). Built at the pinned root with the tree's OWN toolchain.
-wa-whatsapp 301b929c3e2395a38db963cfcc0adcc7b2a5a42e722eecbef0a65f1f67e29310 8967645
-# SOURCES agent-core 7e841b7234b00801ecee490bc07f5c702b596d68228a5bf8c5298040d7f5fd4a
-# SOURCES codemode a88a41d057f15ead5266aec40cbce9cd6079a96b9c697af8bf65fe60c0aa0544
-# SOURCES graph 963d98538e92d3d7b12b7df989369636f8b2a4a7308b0791c19c6aae0de8beb5
-# SOURCES hooks c2e4583da7364bc8963e3e0d79bc2749c6d93412eaabd3229e7b5422eed3a143
-# SOURCES memory 0f970ab90801c636a5ed6d7beeacabe43df5d725c068a08ad7f35517d26d9eeb
-# SOURCES mesh c82e5d45fe45fd16b02391c7da6103e319d61d3190a0d387622e61ba86494de3
-# SOURCES model-gateway 3f958b4c710cbd34113e9c38496c606098ea4a9df39c248a5adffd829644279e
-# SOURCES selfloop c7f20da9dd79111ffadd87479a13034f92f56d632e143454ba03940af7f21baf
-# SOURCES stt 646efcd5dc6663bafaa4fbba3645ff6fc0b856934e311eddbc28f1b9ae33e62f
-# SOURCES telemetry-sink a05024a258ef6d406635aad7f2926e88056001d725c280c619c14c12f3b75849
-# SOURCES wa-email 0770be529a0b6ed5b9cab5318dd2ac8fd5b64856c4a87f55da6c33c49c7d35b2
-# SOURCES wa-whatsapp 436c0aec8ce931250a226263fdb356be8cf3c492c965217447fbdca3c633e6b2
+wa-whatsapp d1097ca5b9785537ce5c8eecb32099c1d875541f6bbfb502672957c76f649c56 8994809
 # 27/11 first pin of vision (change/vision-is-a-component): the reading of an image becomes a component
 # (wit/vision: async read -> words, boxes and confidence; models.lock carries the model pins). The engine is
 # rten 0.28 on the PP-OCRv3 det+rec pair the node already ships, and the model bytes are HOST-SUPPLIED - they
@@ -362,15 +350,33 @@ outbox 3674c717e9c9ec2d64e2723b66aed603acbc5d1855f6aa343a3f943bf87bca44 232613
 # not touch (whatsapp-leaves-the-host's ground). The component is built and pinned so that seam is all that is
 # left: `archive_host` in the kernel answers the two imports, and the path-bound ops (`list`, `cut`, `restore`,
 # `expire`) work in a directory the host preopens.
-whatsapp-archive 11e2fe9302011b3ba6c79a0e76ccf24808e705476d080ba4dc02e2adca993b40 794575
+whatsapp-archive 35c1c1b87cffb2798a4d21d79de68d8904e41a848e722547587e581a4189c95d 794689
 # 28/11 first pin of email-outbox (change/everything-is-a-component, row 14): the email-send contract - what a
 # `cargo tree -p wa-host` no longer lists `wa-email-outbox`; the host asks this for
 email-outbox 1aeed47e2e035f5b9fd0f3aaaa71f25a40f732cad0f003589d104575197d5a05 220091
 # 28/11 first pin of email-index (change/everything-is-a-component, row 14): the email-query contract - the
 # crate, so a change to either end rebuilt the node. `cargo tree -p wa-host` no longer lists `wa-email-index`;
 email-index 7c41a91aed440e1507504f3f7f0fa55a9df0f4381f358dc95f40dc31b0aa252e 209085
-
 # 28/11 first pin of browser (agent-browser-from-scratch stage 1): a page as text and as an accessibility-style
 # tree (wit/browser), with no layout, no rendering, no script and no socket. The `open` verb - HTTP through
 # the host sockets with a cookie jar and a per-site allow-list - is the second half and is NOT in this artifact.
 browser 48aad7e01af1e90f7e8f9c2d049fffde7a32a852b5fa3c935d9cf5a1271b00ae 111354
+# SOURCES agent-core 7e841b7234b00801ecee490bc07f5c702b596d68228a5bf8c5298040d7f5fd4a
+# SOURCES browser b7fef9ceaea4b116ef85954d2e0dd84729194b2a769396e960e0ce1d9bcefb03
+# SOURCES codemode a88a41d057f15ead5266aec40cbce9cd6079a96b9c697af8bf65fe60c0aa0544
+# SOURCES email-index 92fb33a0b0a008878cc39408142ba67c90f4641d163b261fb2de6cc728f2dc7d
+# SOURCES email-outbox 3c491d84441a05def2eeafe2a14aed2e2eec1ceecbeee80f93ba834bf22463ae
+# SOURCES graph 963d98538e92d3d7b12b7df989369636f8b2a4a7308b0791c19c6aae0de8beb5
+# SOURCES hooks c2e4583da7364bc8963e3e0d79bc2749c6d93412eaabd3229e7b5422eed3a143
+# SOURCES memory 0f970ab90801c636a5ed6d7beeacabe43df5d725c068a08ad7f35517d26d9eeb
+# SOURCES mesh c82e5d45fe45fd16b02391c7da6103e319d61d3190a0d387622e61ba86494de3
+# SOURCES model-gateway 3f958b4c710cbd34113e9c38496c606098ea4a9df39c248a5adffd829644279e
+# SOURCES outbox 0cd47fc389a68b9f9b5b514815f950bb22616598fddb8f6fa82e26ca707e8732
+# SOURCES selfloop c7f20da9dd79111ffadd87479a13034f92f56d632e143454ba03940af7f21baf
+# SOURCES stt 0550a02c4f613d5bc240b3ad622204a0d22d0c5b84f8a7caff991d2cdc9f21f8
+# SOURCES telemetry-sink a05024a258ef6d406635aad7f2926e88056001d725c280c619c14c12f3b75849
+# SOURCES tz 17fd8338658791a7a8f7f6ba30b36bdb42bc41bdb6b0bfce17cb447fffa2e338
+# SOURCES vision 0c48d53fb519eb5a26700f4fff10caa2336a7c2c3b693f1b7c4dbd40a669fd2b
+# SOURCES wa-email 5f36201ac47e9bb47bc32569c791e05ba42f2d18dde9cef107d415a0defa2d6a
+# SOURCES wa-whatsapp e62f3d4a1f8c391f2c15869c7bda5faf6401fa5c17b50191a24d269a97f284a4
+# SOURCES whatsapp-archive add9204be1fe4b0f7be6dfbbdfcd1bd59796695883c391cd6d4b4fd62e7b56a8
