@@ -159,8 +159,16 @@ find_zig() {
   python_zig="$(python3 -c 'import ziglang,os;print(os.path.join(os.path.dirname(ziglang.__file__),"zig.exe" if os.name=="nt" else "zig").replace(chr(92),"/"))' 2>/dev/null)" \
     || python_zig="$(python -c 'import ziglang,os;print(os.path.join(os.path.dirname(ziglang.__file__),"zig.exe" if os.name=="nt" else "zig").replace(chr(92),"/"))' 2>/dev/null)" \
     || python_zig=""
+  # THE NODE'S OWN BUILD RECORD (29/11): <home>/.wasm-agent/build.env names WA_BUILD_ZIG, the zig every other
+  # build on this node links with (scripts/lib/build-requirements.sh). The landing's publish refused
+  # zig_missing on a node whose record named /home/.../toolchain/zig/zig - the one place it did not look.
+  local record recorded=""
+  record="${WASM_AGENT_HOME:-$HOME/.wasm-agent}/build.env"
+  [ -f "$record" ] && recorded="$(sed -n 's/^WA_BUILD_ZIG=//p' "$record" 2>/dev/null | tail -1)"
   for candidate in \
     "${WA_ZIG:-}" \
+    "${WA_BUILD_ZIG:-}" \
+    "$recorded" \
     "$HOME/.local/bin/zig" \
     "$HOME/.local/bin/zig.exe" \
     "$HOME/.cargo/bin/zig" \
@@ -602,7 +610,7 @@ else
   # ---- build ---------------------------------------------------------------------------------------
   command -v cargo >/dev/null 2>&1 || fail 'cargo_missing: the build half needs cargo'
   command -v cargo-zigbuild >/dev/null 2>&1 || fail 'cargo_zigbuild_missing: cargo install cargo-zigbuild (and put zig on PATH: pip install ziglang)'
-  [ -n "$ZIG_BIN" ] || fail 'zig_missing: no zig was found on PATH, in the pip package `ziglang`, in ~/.local/bin or in build/zig; install it (pip install ziglang) or name it with WA_ZIG=/path/to/zig'
+  [ -n "$ZIG_BIN" ] || fail 'zig_missing: no zig was found in WA_ZIG, WA_BUILD_ZIG or the build record (<home>/.wasm-agent/build.env), on PATH, in the pip package `ziglang`, in ~/.local/bin or in build/zig; install it (pip install ziglang) or name it with WA_ZIG=/path/to/zig'
   # Windows spawns a `zig cc` process per C file, and 16 at once runs the desktop heap out: measured on
   # wasm_the_first, `cargo zigbuild` at the default 16 jobs failed with `Not enough quota is available to
   # process this command. (os error 1816)` inside cc-rs, on zstd/lua, not on anything this tree wrote.
