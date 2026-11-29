@@ -4,7 +4,7 @@
 -- that obeys a switch read the same answer. Enter flips the row the reader is on and the page stays open,
 -- saying what changed; Esc closes.
 
-local balloon = reload.require("lua/core/balloon.lua")
+local balloon = dofile("lua/core/balloon.lua")
 local json = dofile("lua/vendor/json.lua")
 
 local M = {}

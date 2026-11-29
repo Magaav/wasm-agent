@@ -84,6 +84,8 @@ pub fn resolve(target: &wa_text::links::Target, cwd: &std::path::Path) -> Open {
             let full = if let Some(rest) = path.strip_prefix("~/") {
                 PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(rest)
             } else if path.starts_with('/') { PathBuf::from(path) } else { cwd.join(path) };
+            // `./x` names x: the opener and the notice get the path a reader would write.
+            let full: PathBuf = full.components().filter(|part| !matches!(part, std::path::Component::CurDir)).collect();
             if full.is_dir() { Open::Folder(full) } else if full.exists() { Open::File(full) } else { Open::Missing(full) }
         }
     }
@@ -152,7 +154,7 @@ mod tests {
         std::fs::write(dir.join("src/a.rs"), "x").unwrap();
         let path = |s: &str| wa_text::links::Target::Path(s.into());
         assert_eq!(resolve(&path("src/a.rs:12"), &dir), Open::File(dir.join("src/a.rs")));
-        assert_eq!(resolve(&path("./src"), &dir), Open::Folder(dir.join("./src")));
+        assert_eq!(resolve(&path("./src"), &dir), Open::Folder(dir.join("src")));
         assert!(matches!(resolve(&path("src/b.rs"), &dir), Open::Missing(_)));
         assert_eq!(resolve(&wa_text::links::Target::Url("https://x.example".into()), &dir), Open::Url("https://x.example".into()));
         let _ = std::fs::remove_dir_all(&dir);

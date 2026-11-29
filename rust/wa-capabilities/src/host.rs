@@ -4345,22 +4345,20 @@ fn handle_mouse(state: &mut ConsoleInput, event: crate::selection::Mouse) {
         // not. Only that flip sets dirty, so a moving pointer costs no frame.
         Mouse::Motion(row, col) => {
             // The links plugin (Victor 29/11): a link or a path under the pointer glows, and the notice row
-            // says where it goes. Only a change of target draws, so a moving pointer still costs nothing.
+            // says where it goes. Only a change of target draws, so a moving pointer inside one costs nothing.
             if crate::ux_plugins::on("links") {
                 let found = followable_at(state, row, col, width, rows);
                 let key = found.as_ref().map(|(_, start, text)| (row, *start, text.clone()));
                 if key != state.link_hover {
                     state.link_hover = key;
-                    if let Some((target, start, text)) = found {
+                    if let Some((target, _, _)) = found {
                         let what = crate::ux_plugins::resolve(&target, &std::env::current_dir().unwrap_or_default());
                         say(state, crate::ux_plugins::hover_notice(&what), false);
-                        let mut frame = layout_frame(state);
-                        frame.push_str(&link_glow(row, start, &text));
-                        let _ = crate::tty::write(&frame);
-                    } else {
-                        let frame = layout_frame(state);
-                        let _ = crate::tty::write(&frame);
                     }
+                    // The glow is the frame's (links_overlay): a redraw moves it to the new target, or off.
+                    state.transcript.mark_dirty();
+                    let frame = layout_frame(state);
+                    let _ = crate::tty::write(&frame);
                 }
             }
             for gesture in state.transcript.keymap_gestures(Pose::Motion) {
@@ -4521,6 +4519,8 @@ fn layout_frame(state: &mut ConsoleInput) -> String {
             // The overlay cleared every row it touched - the bar's column with them - so the track
             // is drawn back where the transcript put it: the highlight never covers the bar.
             frame.push_str(&state.transcript.bar_frame(width));
+        } else if state.panel.is_none() && crate::ux_plugins::on("links") {
+            frame.push_str(&links_overlay(state, width, want));
         }
         state.transcript.clean();
     }
@@ -4536,15 +4536,6 @@ fn layout_frame(state: &mut ConsoleInput) -> String {
     frame
 }
 
-/// Say something on the transcript's NOTICE ROW: this is THE one place a transient TUI message is
-/// written - a copy, a paste, an attachment, the editor's own one-keystroke notes, a refusal. It
-/// used to live in `Editor::notice`, on the session status bar's row, which is exactly what Victor
-/// asked to stop (23/11 11:20Z: "so we never lose vision of the session status bar"): a message
-/// there pushed the run's own line aside. It FLOATS over the chat now, on the region's top row -
-/// the row under the pinned request while that one holds row 0 - so it takes no row and moves
-/// nothing (26/11: as a reserved row it shifted the whole conversation by one, twice per copy), and
-/// it goes after about two seconds - or, when `sticky`, on the next key (an error the reader has to
-/// see).
 /// The links plugin: what a reader can follow at (row, col) of the chat - a URL or a path - with the screen
 /// column its first cell is on and its text, so the glow is drawn over exactly those cells.
 fn followable_at(state: &mut ConsoleInput, row: usize, col: usize, width: usize, rows: usize)
@@ -4558,12 +4549,38 @@ fn followable_at(state: &mut ConsoleInput, row: usize, col: usize, width: usize,
     Some((target, first, line.chars().skip(start).take(end - start).collect()))
 }
 
-/// The hover glow over a link's cells: bold, underlined, neon blue on a dark blue band. Drawn on top of the
-/// frame and gone with the next one, with the cursor put back where the frame left it.
-fn link_glow(row: usize, col: usize, text: &str) -> String {
-    format!("\x1b7\x1b[{row};{col}H\x1b[1;4;38;2;0;229;255;48;2;0;43;66m{text}\x1b[0m\x1b8")
+/// The links plugin's paint over the chat (Victor 29/11): every link and path on screen neon blue and underlined,
+/// and the one under the pointer glowing (bold, on a dark blue band). Drawn by the frame itself, after the
+/// transcript's rows, so a link written before the plugin was turned on glows too, and every later frame keeps
+/// it - a glow written beside the frame was gone with the next one. The cursor is put back where it was.
+fn links_overlay(state: &mut ConsoleInput, width: usize, rows: usize) -> String {
+    let shown = state.transcript.view(width, rows);
+    let mut out = String::new();
+    for (index, painted) in shown.iter().enumerate() {
+        let line = crate::selection::plain(painted);
+        let row = index + 1;
+        let mut spans = wa_text::links::spans(&line);
+        spans.extend(wa_text::links::path_spans(&line));
+        for (start, end) in spans {
+            let col = 1 + line.chars().take(start).map(wa_text::cell_width).sum::<usize>();
+            let text: String = line.chars().skip(start).take(end - start).collect();
+            let hovered = state.link_hover.as_ref().is_some_and(|(r, c, t)| *r == row && *c == col && *t == text);
+            let style = if hovered { "\x1b[1;4;38;2;0;229;255;48;2;0;43;66m" } else { "\x1b[4;38;2;0;229;255m" };
+            out.push_str(&format!("\x1b[{row};{col}H{style}{text}\x1b[0m"));
+        }
+    }
+    if out.is_empty() { out } else { format!("\x1b7{out}\x1b8") }
 }
 
+/// Say something on the transcript's NOTICE ROW: this is THE one place a transient TUI message is
+/// written - a copy, a paste, an attachment, the editor's own one-keystroke notes, a refusal. It
+/// used to live in `Editor::notice`, on the session status bar's row, which is exactly what Victor
+/// asked to stop (23/11 11:20Z: "so we never lose vision of the session status bar"): a message
+/// there pushed the run's own line aside. It FLOATS over the chat now, on the region's top row -
+/// the row under the pinned request while that one holds row 0 - so it takes no row and moves
+/// nothing (26/11: as a reserved row it shifted the whole conversation by one, twice per copy), and
+/// it goes after about two seconds - or, when `sticky`, on the next key (an error the reader has to
+/// see).
 fn say(state: &mut ConsoleInput, text: impl Into<String>, sticky: bool) -> bool {
     let text = text.into();
     state.transcript.notice(&text, std::time::Instant::now(), sticky)
