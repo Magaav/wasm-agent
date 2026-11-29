@@ -1316,7 +1316,10 @@ check sentinel-boot-reachable bash scripts/test-sentinel-boot-reachable.sh
 check sentinel-boot-shapes bash scripts/test-sentinel-boot-shapes.sh
 # THE WATCHER LINE ASKS THE SENTINEL (28/11): `wa status` said "not running" while `wa-sentinel status` said up
 # with a pid - two answers to one question. This row needs no real sentinel: a fixture executable answers.
-check status-watcher-line env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-status-watcher-line.lua" "$bin" --db "$work/status-watcher-line.db"
+# ITS OWN HOME (29/11): the line asks the sentinel that owns the fact (28/11), and on a laptop whose real sentinel
+# is up the row read "running (pid 1145)" - it graded the machine. A scratch home has no watcher, by construction.
+mkdir -p "$work/status-watcher-home"
+check status-watcher-line env HOME="$work/status-watcher-home" WASM_AGENT_HOME="$work/status-watcher-home" WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-status-watcher-line.lua" "$bin" --db "$work/status-watcher-line.db"
 # THE REPORT CITED A QUERY THAT DID NOT EXIST (27/11): docs/missions/reports/waiting-costs-no-turns.md names
 # wct-query.sql as its after-measurement, and the file was never in the tree. The row checks the query exists,
 # parses, still counts the four numbers the before was taken with, and answers a real 1-day window.
