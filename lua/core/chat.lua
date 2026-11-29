@@ -1240,6 +1240,13 @@ function M.run(argv)
       end
     elseif line == "/session" then
       ui.say(agent.session_id)
+    elseif line:sub(1, 9) == "/session " then
+      -- `/session <id>` switches to that thread: the line the mid-run /sessions page queues when a row is
+      -- picked during a turn (lua/core/local_views.lua), so the switch is made the moment the turn ends and
+      -- the turn's answer stays in the session that asked. Typed by hand it is the same switch.
+      local target = line:sub(10):gsub("^%s+", ""):gsub("%s+$", "")
+      local switched, why = switch_to(target)
+      if not switched then ui.say(redact.text("! " .. tostring(why))) end
     elseif line == "/wakes" or line == "/wake" or line:sub(1, 6) == "/wake " then
       -- The model's own schedule (docs/SELF-LOOP.md), as a balloon: one row per wake, and a cancel is
       -- still `/wake cancel <id>`.

@@ -307,16 +307,12 @@ try {
   tmux(['send-keys', '-t', SESSION, 'Escape', 'Escape']);
   await sleep(600);
 
-  // ---- 8. a RUNNING turn: the list opens over it, the turn lands where it started, and the switch follows ---
-  // SINCE 6f2262867 (28/11, Victor: "open the session list while a turn is running ... and come back") the
-  // mid-run list is a local view, published at once, and it is a READ: choosing a session switches this
-  // process's REPL, which is an operation, so the switch is made when the turn ends (lua/core/local_views.lua).
-  // This step asserted a switch in the middle of the turn, which the product no longer offers; what it
-  // protected is kept - the running turn is not stopped, lands in the thread it started in, and not in the one
-  // the reader goes to - and the switch is made the way it is offered, once the turn has finished.
+  // ---- 8. a RUNNING turn: pick another session mid-run, the turn lands where it started, the switch follows -
+  // SINCE 6f2262867 (28/11) the mid-run list is a local view the reader thread draws, and it was a READ: a pick
+  // did nothing and the reader had to come back after the turn. Victor 29/11 (the mid-turn switch): a row
+  // carries `run = "/session <id>"` now, the host queues it, and the switch is made by itself the moment the
+  // turn ends - the running turn is not stopped, its answer lands in alpha, and nothing lands in beta.
   const before3 = counts();
-  // The prompt must be its own before a line is typed into it: a key sent while the arm above is still
-  // finishing is read by nothing, and the turn never starts.
   await waitFor(() => screen().includes('Type a message'), 'the prompt before the slow turn', 30000);
   await sleep(400);
   tmux(['send-keys', '-t', SESSION, 'a slow one']);
@@ -325,31 +321,27 @@ try {
   await waitFor(() => completions >= 3, 'the held model call', 60000);
   // The turn is in flight now (its answer is held for HOLD_MS). The reader opens the list over it.
   tmux(['send-keys', '-t', SESSION, '/sessions', 'Enter']);
-  await waitFor(() => (screen().includes('Sessions (') && screen().includes('Esc or') ? true : null), 'the list mid-run', 8000);
-  check('the list opens while the turn runs, and it is a read', !screen().includes('answer 2'),
+  await waitFor(() => (screen().includes('Sessions (') && screen().includes('when this turn ends') ? true : null), 'the list mid-run', 8000);
+  check('the list opens while the turn runs and says when a pick switches', !screen().includes('answer 2'),
     'the held answer was already on screen: the list did not open mid-run');
-  tmux(['send-keys', '-t', SESSION, 'Escape', 'Escape']);
-  // The held answer lands with the finish line: the turn is not stopped by the list.
+  const listed = screen().split('\n');
+  const betaRow = listed.findIndex(line => /^\s*[›>]?\s*beta\b/.test(line.replace(/^[│\s]*/, '')) || line.includes(' beta '));
+  const hereRow = listed.findIndex(line => line.includes('* alpha'));
+  tmux(['send-keys', '-t', SESSION, betaRow > hereRow ? 'Down' : 'Up']);
+  await sleep(300);
+  tmux(['send-keys', '-t', SESSION, 'Enter']);
+  await waitFor(() => (!screen().includes('when this turn ends') ? true : null), 'the list closing on the pick', 8000);
+  check('a pick mid-run closes the list and does not stop the turn', !screen().includes('switched to beta'),
+    'the switch was made before the turn ended');
   await waitFor(() => screen().includes('answer 2'), 'the held answer on screen', 60000);
-  check('the running turn finishes under the list', true);
+  check('the running turn finishes', true);
+  await waitFor(() => screen().includes('switched to beta'), 'the queued switch after the turn', 30000);
+  check('the switch is made by itself the moment the turn ends', true);
   const after3 = counts();
   check('and its turn landed in alpha, where it started', after3[0].count === before3[0].count + 2,
     'counts ' + JSON.stringify(before3) + ' -> ' + JSON.stringify(after3));
-  check('not in the other thread', after3[1].count === before3[1].count,
+  check('not in the thread the reader switched to', after3[1].count === before3[1].count,
     'counts ' + JSON.stringify(before3) + ' -> ' + JSON.stringify(after3));
-  // And the switch, now that the turn is over: the live page, a row, Enter.
-  await waitFor(() => screen().includes('Type a message'), 'the prompt after the slow turn', 30000);
-  await sleep(400);
-  tmux(['send-keys', '-t', SESSION, '/sessions', 'Enter']);
-  await waitFor(() => screen().includes('f filters'), 'the page after the run', 30000);
-  await sleep(600);
-  tmux(['send-keys', '-t', SESSION, 'Down']);
-  await sleep(300);
-  tmux(['send-keys', '-t', SESSION, 'Enter']);
-  await waitFor(() => screen().includes('switched to beta'), 'the switch after the run', 30000);
-  check('the switch is made once the turn has finished', true);
-  check('and moves no message', JSON.stringify(counts()) === JSON.stringify(after3),
-    'counts ' + JSON.stringify(after3) + ' -> ' + JSON.stringify(counts()));
 
   check('the fixture served every model call', completions >= 3, 'completions=' + completions);
   check('the provider key is in no file the session wrote', !spawnSync('grep', ['-rlF', KEY, WORK], {encoding: 'utf8'}).stdout);
