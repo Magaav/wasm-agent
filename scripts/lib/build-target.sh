@@ -516,7 +516,15 @@ wa_build_tree_newest_source() { # <tree> -> seconds
 # THE SAME SOURCE as the tree being built: identical identity means a rebuild would produce exactly these
 # bytes, so cargo may keep them; a different identity is a cold build, by name.
 wa_build_source_identity() { # <tree>
-  local tree=$1 head dirty
+  local tree=$1 head dirty top here
+  # A tree that is not its OWN checkout has no identity: `git -C` walks up, and a directory inside another
+  # repository would answer with THAT repository's commit and status. Measured 29/11: the landing ran fast
+  # from the canonical checkout with its scratch under ~/wasm-agent, which is itself a repository, so the
+  # onebuild row's two fixture trees both answered ~/wasm-agent's identity, tree B was seeded from tree A's
+  # artifacts, and it ran tree A's library (base=1 where its own answered base=2).
+  top=$(git -C "$tree" rev-parse --show-toplevel 2>/dev/null) || { printf 'unknown'; return 0; }
+  here=$(cd "$tree" 2>/dev/null && pwd -P) || { printf 'unknown'; return 0; }
+  [ "$(cd "$top" 2>/dev/null && pwd -P)" = "$here" ] || { printf 'unknown-not-a-checkout'; return 0; }
   head=$(git -C "$tree" rev-parse HEAD 2>/dev/null) || { printf 'unknown'; return 0; }
   # The WHOLE tracked state, not just the compiled subtrees: a seed is only reused when this tree is the
   # same source as the sibling, and guessing which edits matter is how a tree ends up running code it does
