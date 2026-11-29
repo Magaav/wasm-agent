@@ -113,6 +113,20 @@ fn report_git_env_withheld(name: &str) {
     );
 }
 
+/// THE NODE'S HALF OF THE REPORT (29/11). Since 03579b19c (26/11) the children are spawned by
+/// `wa-operations-supervisor`, a separate program whose stderr is its own log, so the line
+/// `scrub_inherited_env` writes named the supervisor's pid and went to a file nobody reads - and the node
+/// that carries the git name, the process an investigation needs, said nothing. The node calls this as it
+/// hands a start to the supervisor: the same rule, the same once-per-(name, pid) line, on the node's stderr.
+pub fn report_inherited_git_env() {
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy().to_string();
+        if denied_env(&name) && git_env_withheld(&name.to_ascii_uppercase()) {
+            report_git_env_withheld(&name);
+        }
+    }
+}
+
 pub const DENY_ENV: &[&str] = &[
     "WA_VAULT_ADMIN_TOKEN",
     "WASM_AGENT_VAULT_ADMIN_TOKEN",

@@ -172,6 +172,9 @@ fn post(target: &Target, verb: &str, args: &Value) -> Result<Value, String> {
 
 /// One verb, through the node's supervisor.
 pub fn call(verb: &str, args: &Value) -> Result<Value, String> {
+    // The node names a git variable it carries before the supervisor spawns anything with the call
+    // (wa_operation::report_inherited_git_env): once per name and node pid, on this process's stderr.
+    wa_operation::report_inherited_git_env();
     let target = cached_target()?;
     post(target, verb, args)
 }
