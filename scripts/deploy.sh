@@ -1154,6 +1154,15 @@ if [ "$LUA_FAST" = 1 ]; then
   NEW_SENTINEL="$INSTALL_DIR/wa-sentinel"; [ -f "$NEW_SENTINEL.exe" ] && NEW_SENTINEL="$NEW_SENTINEL.exe"
   [ -x "$NEW_SENTINEL" ] || fail "Lua fast path: no installed sentinel at $NEW_SENTINEL"
   case "$(echo "$NEW_SENTINEL" | tr '[:upper:]' '[:lower:]')" in *.exe) SENTINEL_NAME="wa-sentinel.exe" ;; *) SENTINEL_NAME="wa-sentinel" ;; esac
+  # THE KEPT BINARY KEEPS ITS PROGRAMS (29/11): upgrade.sh looks for wa-term and the supervisor beside its candidate, and
+  # the candidate is a hash-named copy under rust/target/release, where neither stands - so every Lua-only deploy
+  # refused term_program_missing (MEASURED: the laptop's deploy of fb1f6dc7f). The installed ones are the right ones.
+  NEW_TERM="$INSTALL_DIR/wa-term"; [ -f "$NEW_TERM.exe" ] && NEW_TERM="$NEW_TERM.exe"
+  NEW_SUPERVISOR="$INSTALL_DIR/wa-operations-supervisor"; [ -f "$NEW_SUPERVISOR.exe" ] && NEW_SUPERVISOR="$NEW_SUPERVISOR.exe"
+  [ -x "$NEW_TERM" ] || fail "refused(term_program_missing): Lua fast path: no installed wa-term at $NEW_TERM; deploy with WA_DEPLOY_FULL=1 to build it"
+  [ -x "$NEW_SUPERVISOR" ] || fail "refused(supervisor_program_missing): Lua fast path: no installed wa-operations-supervisor at $NEW_SUPERVISOR; deploy with WA_DEPLOY_FULL=1 to build it"
+  WA_UPGRADE_TERM="$NEW_TERM"; export WA_UPGRADE_TERM
+  WA_UPGRADE_SUPERVISOR="$NEW_SUPERVISOR"; export WA_UPGRADE_SUPERVISOR
   BUILD_LOGS="${WASM_AGENT_DATA:-${WASM_AGENT_HOME:-$HOME}/.wasm-agent}/build-logs"
   echo "deploy: compiled 0 crate(s) (Lua fast path)"
 else
