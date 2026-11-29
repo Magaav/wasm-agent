@@ -26,27 +26,41 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 }
 
 
-/// Linux: ask the kernel to signal us when our parent dies. Belt: `getppid()` already 1 means the parent went
-/// before we asked, so exit now rather than wait for a signal that will never come.
+/// The parent this supervisor started under, read once at startup. A parent that is already gone (`getppid() == 1`)
+/// means the starter went before we looked: exit now rather than wait for a check that cannot change.
+///
+/// WHY A POLL AND NOT `PR_SET_PDEATHSIG` (29/11). The signal killed the supervisor the moment its starter exited,
+/// with no chance to ask whether anyone else still used it - and a home is shared: a short-lived `wa` script that
+/// happened to start the supervisor took it down under the long-lived node that had adopted it, with that node's
+/// operations inside (test-federated-connector-read: the relay's read session left "accepted" for ever, and every
+/// later call refused with "Connection refused"). The watchdog below asks the same question every 500 ms and exits
+/// only when nobody this supervisor served is alive.
 #[cfg(target_os = "linux")]
-fn die_with_parent() {
-    const PR_SET_PDEATHSIG: i32 = 1;
-    const SIGTERM: i32 = 15;
+fn starting_parent() -> u32 {
     extern "C" {
-        fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
         fn getppid() -> i32;
     }
-    unsafe {
-        prctl(PR_SET_PDEATHSIG, SIGTERM as u64, 0, 0, 0);
-        if getppid() == 1 {
-            eprintln!("[operations-supervisor] parent already gone; exiting");
-            std::process::exit(0);
-        }
+    let parent = unsafe { getppid() } as u32;
+    if parent == 1 {
+        eprintln!("[operations-supervisor] parent already gone; exiting");
+        std::process::exit(0);
     }
+    parent
+}
+
+#[cfg(target_os = "linux")]
+fn parent_now() -> u32 {
+    extern "C" {
+        fn getppid() -> i32;
+    }
+    unsafe { getppid() as u32 }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn die_with_parent() {}
+fn starting_parent() -> u32 { 0 }
+
+#[cfg(not(target_os = "linux"))]
+fn parent_now() -> u32 { 0 }
 
 /// Is `pid` still there? `kill(pid, 0)` is the portable-enough test: no signal is sent, an error means gone.
 #[cfg(target_os = "linux")]
@@ -60,20 +74,26 @@ fn alive(pid: u32) -> bool {
 #[cfg(not(target_os = "linux"))]
 fn alive(_pid: u32) -> bool { true }
 
-/// The second belt: the node names itself on the command line, and we exit when that process is gone. A killed
-/// node cannot run a shutdown path, so this check is what makes the promise true for `kill -9` as well.
-fn watch_owner(pid: u32) {
+/// The watchdog (ddb054720, both belts in one loop): this supervisor's STARTER is gone when its parent changed
+/// (re-parented to init or a subreaper), and its named OWNER is gone when `kill(pid, 0)` fails - which also covers a
+/// `kill -9`. Either one ends the supervisor only when no other process it served is still alive
+/// (`facts::clients_alive`): a supervisor nobody uses is not left behind, and one a live node uses is not taken from
+/// it by whoever happened to start it.
+fn watch(parent: u32, owner: Option<u32>) {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        if !alive(pid) {
-            eprintln!("[operations-supervisor] owner {pid} is gone; exiting");
+        let starter_gone = parent != 0 && parent_now() != parent;
+        let owner_gone = owner.is_some_and(|pid| !alive(pid));
+        if (starter_gone || owner_gone) && !facts::clients_alive(alive) {
+            eprintln!("[operations-supervisor] {} is gone and no process it served is alive; exiting",
+                if owner_gone { format!("owner {}", owner.unwrap_or(0)) } else { format!("parent {parent}") });
             std::process::exit(0);
         }
     });
 }
 
 fn main() {
-    die_with_parent();
+    let parent = starting_parent();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!("usage: wa-operations-supervisor [--port 8791] [--rendezvous <file>] [--owner-pid <pid>]\n  own this node's supervised operations (blocks until stopped)\n  the node reaches it through <home>/.wasm-agent/operations-supervisor.json, which this program writes (no environment variable decides it)");
@@ -87,9 +107,9 @@ fn main() {
     // The facts go in BEFORE any verb can ask for one: an operation that ran on the defaults would record no
     // progress row and check no disk cap, which is a silent difference from the node's own path.
     wa_operations_runner::node::install(&facts::SupervisorFacts);
-    if let Some(owner) = flag(&args, "--owner-pid").and_then(|value| value.parse::<u32>().ok()) {
-        watch_owner(owner);
-    }
+    let owner = flag(&args, "--owner-pid").and_then(|value| value.parse::<u32>().ok());
+    if let Some(owner) = owner { facts::note_client(owner); }
+    watch(parent, owner);
     if let Err(error) = server::serve(rendezvous, port) {
         eprintln!("operations-supervisor: {error}");
         std::process::exit(1);

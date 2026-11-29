@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// The switch. A node may name a supervisor it started itself (`--rendezvous <file>`); unset means this node
@@ -138,19 +138,32 @@ fn target() -> Result<Target, String> {
     }
 }
 
-fn cached_target() -> Result<&'static Target, String> {
-    static TARGET: OnceLock<Result<Target, String>> = OnceLock::new();
-    match TARGET.get_or_init(target) {
-        Ok(target) => Ok(target),
-        Err(error) => Err(error.clone()),
-    }
+/// The supervisor this process talks to. Not a once-for-ever cache (29/11): a supervisor can be gone - the one a
+/// shared home's rendezvous named may have exited with every process it served - and a process that kept its dead
+/// address refused every later call with "Connection refused". A call that cannot CONNECT resolves the target again,
+/// once; any other failure is the call's own answer and is never retried (a foreground command must not run twice).
+static TARGET: Mutex<Option<Target>> = Mutex::new(None);
+
+fn cached_target() -> Result<Target, String> {
+    let mut held = TARGET.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(target) = held.as_ref() { return Ok(target.clone()); }
+    let fresh = target()?;
+    *held = Some(fresh.clone());
+    Ok(fresh)
 }
+
+fn forget_target(dead: &Target) {
+    let mut held = TARGET.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if held.as_ref().is_some_and(|target| target.port == dead.port && target.token == dead.token) { *held = None; }
+}
+
+const UNREACHABLE: &str = "operations_supervisor_unreachable: ";
 
 fn post(target: &Target, verb: &str, args: &Value) -> Result<Value, String> {
     let address: std::net::SocketAddr = format!("{}:{}", target.address, target.port)
         .parse()
         .map_err(|error| format!("address {}: {error}", target.address))?;
-    let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).map_err(|error| error.to_string())?;
+    let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).map_err(|error| format!("{UNREACHABLE}{error}"))?;
     stream.set_read_timeout(Some(READ_TIMEOUT)).map_err(|error| error.to_string())?;
     stream.set_write_timeout(Some(CONNECT_TIMEOUT)).map_err(|error| error.to_string())?;
     let body = json!({"schema": 1, "verb": verb, "args": args}).to_string();
@@ -176,15 +189,30 @@ pub fn call(verb: &str, args: &Value) -> Result<Value, String> {
     // (wa_operation::report_inherited_git_env): once per name and node pid, on this process's stderr.
     wa_operation::report_inherited_git_env();
     let target = cached_target()?;
+    let answer = stamped_post(&target, verb, args);
+    match answer {
+        Err(error) if error.starts_with(UNREACHABLE) => {
+            forget_target(&target);
+            stamped_post(&cached_target()?, verb, args)
+        }
+        other => other,
+    }
+}
+
+fn stamped_post(target: &Target, verb: &str, args: &Value) -> Result<Value, String> {
     // WHOSE THREAD ASKED (29/11). In process, the runner read the calling thread's task owner (`run:<id>`, a
     // child's session) and it took precedence over the caller's `owner` field. Since 03579b19c the runner is
     // another process and has no such thread, so every operation was recorded under the Lua-stamped owner, and
     // `/health` could never match a lane's run to the operation it waits on (health-waiting-on-op went red).
     // The owner travels with the call now, and the supervisor holds it for that call alone.
-    match (crate::subagents::current_owner(), args) {
-        (Some(owner), Value::Object(fields)) => {
+    // And WHICH PROCESS asked: the supervisor stays alive while any process it served is (see its watchdog).
+    match args {
+        Value::Object(fields) => {
             let mut stamped = fields.clone();
-            stamped.insert("task_owner".into(), Value::String(owner));
+            stamped.insert("client_pid".into(), json!(std::process::id()));
+            if let Some(owner) = crate::subagents::current_owner() {
+                stamped.insert("task_owner".into(), Value::String(owner));
+            }
             post(target, verb, &Value::Object(stamped))
         }
         _ => post(target, verb, args),

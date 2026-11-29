@@ -107,7 +107,27 @@ pub fn beat_age_ms() -> u64 {
 }
 
 /// The verb table this process serves, in one place so the node's client and this server cannot drift.
+/// Every process this supervisor has served (the node stamps `client_pid` on each call). The watchdog in main.rs
+/// keeps the supervisor alive while any of them is.
+static CLIENTS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+pub fn note_client(pid: u32) {
+    if pid == 0 || pid == std::process::id() { return; }
+    if let Ok(mut held) = CLIENTS.lock() {
+        if !held.contains(&pid) { held.push(pid); }
+    }
+}
+
+/// Prunes the clients that are gone and answers whether any is left.
+pub fn clients_alive(alive: fn(u32) -> bool) -> bool {
+    match CLIENTS.lock() {
+        Ok(mut held) => { held.retain(|pid| alive(*pid)); !held.is_empty() }
+        Err(_) => false,
+    }
+}
+
 pub fn call(verb: &str, args: &Value) -> Result<Value, String> {
+    if let Some(pid) = args["client_pid"].as_u64() { note_client(pid as u32); }
     // The caller's task owner (see the node's operations::call), held for this call on this thread only.
     let owner = args["task_owner"].as_str().filter(|owner| !owner.is_empty()).map(str::to_string);
     let previous = TASK_OWNER.with(|held| held.replace(owner));
