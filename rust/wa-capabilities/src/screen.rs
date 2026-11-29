@@ -807,10 +807,17 @@ impl Inner {
         self.child = Some(child);
         self.pipe = Some((BufWriter::new(stdin), BufReader::new(stdout)));
         let (to, from) = self.pipe.as_mut().expect("just set");
-        if let Err(error) = proto::send(&proto::hello(), to) {
-            return Err(self.stop(Failure::new(proto::code::CALL_FAILED, format!("could not say hello to {}: {error}", path.display()))));
+        // A program may answer the handshake and exit before our hello reaches it (a program built for
+        // another protocol does exactly that). Its answer is still in the pipe, and what it said is the
+        // fact to report - the broken pipe is only the reason only when nothing was said.
+        let said_hello = proto::send(&proto::hello(), to).map_err(|error| error.to_string());
+        let heard = proto::recv(from);
+        if let Err(error) = &said_hello {
+            if !matches!(&heard, Ok(Some(message)) if proto::parse_hello(message).is_ok()) {
+                return Err(self.stop(Failure::new(proto::code::CALL_FAILED, format!("could not say hello to {}: {error}", path.display()))));
+            }
         }
-        let message = match proto::recv(from) {
+        let message = match heard {
             Ok(Some(message)) => message,
             Ok(None) => return Err(self.stop(Failure::new(proto::code::CALL_FAILED, format!("{} exited before it answered the handshake", path.display())))),
             Err(failure) => return Err(self.stop(failure)),
