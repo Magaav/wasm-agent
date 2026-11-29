@@ -609,6 +609,17 @@ fn deadline_covers_both_streams_without_serial_graces() {
     // an operation that settled in 207 ms (04/11). The wall bound stays only as a hang guard.
     assert!(s["elapsed_ms"].as_u64().unwrap_or(u64::MAX) < 1400, "{s}");
     assert!(start.elapsed() < Duration::from_secs(10), "{s}");
+    // The deadline begins at admission, and admission can wait for a slot: the pool (MAX_ACTIVE less
+    // CONTROL_RESERVE, six) is process-wide, so the other tests of this binary running beside this one -
+    // several holding a `sleep 30` shell - can keep it full past 150 ms. Then the same deadline ends the
+    // operation in the queue, named operation_queue_timeout since cbeea484d (18/11), before any shell ran:
+    // nothing was printed and there are no streams to settle. Red on the fast path's merged tree 29/11.
+    if s["error"] == "operation_queue_timeout" {
+        assert_eq!(s["stdout"].as_str().unwrap_or(""), "", "{s}");
+        drop(m);
+        remove_fixture(root);
+        return;
+    }
     assert_eq!(s["error"], "deadline_exceeded");
     // The deadline begins at admission, before the supervisor creates its
     // record and starts the shell. On a loaded host it can expire before the

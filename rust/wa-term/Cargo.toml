@@ -7,6 +7,8 @@ edition = "2021"
 # the split - nothing below it needs it and nothing in it needs the host - so a UI change rebuilds it
 # and the binary, and nothing else.
 [dependencies]
+# Cell widths and the link/path detector, one owner (29/11).
+wa-text = { path = "../wa-text" }
 wa-host-support = { path = "../wa-host-support" }
 # The row's *decision* (parsers, tail, stall rule, row text) for a long tool call: a leaf with one
 # dependency, shared with `wa-capabilities` (which feeds it the operation's tail) and pinned against

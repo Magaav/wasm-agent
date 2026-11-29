@@ -54,8 +54,10 @@ local builders = {
   --
   -- WHAT THE CLIENT CANNOT DO, said here because the panel is where a reader would look for it: choosing a
   -- session SWITCHES this process's REPL, and that is an operation (it moves the agent, the ledger cursor
-  -- and the transcript) - so mid-run a row does not carry `run`, and the list is a read: it shows every
-  -- session's state and age while the turn keeps running, and the switch is made when the turn ends.
+  -- and the transcript), which the reader thread cannot make while the turn holds the interpreter. So a
+  -- row carries `run = "/session <id>"` (Victor 29/11, the mid-turn switch): the host queues that line, and
+  -- the switch is made by itself the moment the turn ends - the turn's answer lands in the session that
+  -- asked, and the page says so.
   ["/sessions"] = function(opts)
     -- DECLINES, never raises (the rule every builder here follows, said at `M.collect`): a snapshot taken
     -- for the reader must not become a refusal in the node's log, and `scripts/test-local-views.lua`
@@ -66,6 +68,18 @@ local builders = {
     local built, page = pcall(view.page, { session_id = opts.session_id, user_id = opts.user_id or "master",
       limit = 200, back = opts.back })
     if not built or type(page) ~= "table" then return nil end
+    for _, option in ipairs(page.options or {}) do
+      if option.session and tostring(option.session) ~= tostring(opts.session_id) then
+        option.run = "/session " .. tostring(option.session)
+      end
+    end
+    page.keys_action = nil
+    -- Said ON the page: the host draws its own key hint under a published page, so the page's hint is not
+    -- where a reader would see it.
+    local lines = { "Enter switches when this turn ends - its answer stays in this session" }
+    for _, line in ipairs(page.lines or {}) do lines[#lines + 1] = line end
+    page.lines = lines
+    page.hint = "Enter switches when this turn ends (its answer stays here) \u{b7} Esc closes"
     return { command = "/sessions", captured_at = host.now(), views = { page } }
   end,
   ["/login"] = function(opts)

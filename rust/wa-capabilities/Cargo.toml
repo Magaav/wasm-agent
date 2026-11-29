@@ -12,6 +12,8 @@ edition = "2021"
 # the binary wires it. That direction is what the split buys: a change to a capability rebuilds this
 # crate and the binary, and does not touch the engine, the policy or the console.
 [dependencies]
+# Cell widths and the link/path detector, one owner (29/11).
+wa-text = { path = "../wa-text" }
 # ONE answer to "how long may a component call wait" (ARCHITECTURE.md law 17); the codemode seam used to carry
 # its own 120 000.
 wa-component-wait = { path = "../wa-component-wait" }

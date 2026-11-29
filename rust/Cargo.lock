@@ -2442,6 +2442,7 @@ dependencies = [
  "wa-rendezvous",
  "wa-sqlite",
  "wa-term-proto",
+ "wa-text",
  "wa-tls",
  "wa-tool-progress",
  "wa-vault",
@@ -2872,6 +2873,7 @@ dependencies = [
  "serde_json",
  "wa-host-support",
  "wa-term-proto",
+ "wa-text",
  "wa-tool-progress",
 ]
 
@@ -2882,6 +2884,10 @@ dependencies = [
  "base64 0.23.1",
  "serde_json",
 ]
+
+[[package]]
+name = "wa-text"
+version = "0.1.0"
 
 [[package]]
 name = "wa-tls"
@@ -2898,6 +2904,7 @@ name = "wa-tool-progress"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "wa-text",
  "wa-tool-progress-format",
 ]
 

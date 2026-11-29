@@ -328,7 +328,9 @@ try {
   // shrank, and below EDITOR_MIN_ROWS (10) the node lays nothing out again - so the frame was the running turn's
   // status line ('✧ ›1·5s ...') over a footer still laid out for 100 columns. Alone the turn always ended first; this
   // waits for that instead of racing it. The 3-row invariant is unchanged.
-  try { await waitFor(() => (!screen().includes('\u2727 \u203a') ? true : null), 'the second turn to settle', 20000); } catch {}
+  // 60 s, not 20 (29/11): the full suite's pool once kept the turn running past 20 s, the timeout was swallowed and
+  // the shrink raced the turn again ('✧ ›1·5s' in the 3-row frame). Still bounded; still only a wait.
+  try { await waitFor(() => (!screen().includes('\u2727 \u203a') ? true : null), 'the second turn to settle', 60000); } catch {}
   tmux(['resize-window', '-t', SESSION, '-x', '60', '-y', '3']);
   // A BOUNDED WAIT, not a fixed 900 ms (29/11): the status bar is re-laid out for the new width on the node's next
   // frame, and a fixed sleep caught the bar still laid out for 100 columns (only the "d" of the model survived the

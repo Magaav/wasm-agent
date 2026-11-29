@@ -4102,6 +4102,9 @@ struct ConsoleInput {
     selection: Option<Selection>,
     /// A mouse drag that began in the input box: the draft index it started at (the editor selects to it).
     box_drag: Option<usize>,
+    /// The links plugin's hover (crate::ux_plugins): the row, first column and text of the link or path the
+    /// pointer is on, so a pointer moving inside one link costs no frame.
+    link_hover: Option<(usize, usize, String)>,
     /// Images pasted with Ctrl+V this session, by the number in their `[Image #n]` token: (mime, base64).
     pasted_images: Vec<(String, String)>,
     /// The image tokens this host itself put into the draft in progress, and the ones that survived
@@ -4280,6 +4283,18 @@ fn handle_mouse(state: &mut ConsoleInput, event: crate::selection::Mouse) {
                     // A link under the pointer: copied (operator 17/11 - "copy it to the clipboard").
                     Gesture::LinkCopy => {
                         if !over_transcript { return; }
+                        // With the links plugin on, a press on a link or a path OPENS it (a web link in the
+                        // default browser, a path as its file or folder) instead of copying it.
+                        if crate::ux_plugins::on("links") {
+                            if let Some((target, _, _)) = followable_at(state, row, col, width, rows) {
+                                let what = crate::ux_plugins::resolve(&target, &std::env::current_dir().unwrap_or_default());
+                                let said = crate::ux_plugins::open(&what);
+                                say(state, said, false);
+                                let frame = layout_frame(state);
+                                let _ = crate::tty::write(&frame);
+                                return;
+                            }
+                        }
                         if !state.transcript.bar_active() {
                             let shown = state.transcript.view(width, rows);
                             if let Some(url) = shown.get(row.saturating_sub(1))
@@ -4329,6 +4344,23 @@ fn handle_mouse(state: &mut ConsoleInput, event: crate::selection::Mouse) {
         // Motion with no button down (SGR 35, which 1003 reports): the pointer is on the bar or it is
         // not. Only that flip sets dirty, so a moving pointer costs no frame.
         Mouse::Motion(row, col) => {
+            // The links plugin (Victor 29/11): a link or a path under the pointer glows, and the notice row
+            // says where it goes. Only a change of target draws, so a moving pointer inside one costs nothing.
+            if crate::ux_plugins::on("links") {
+                let found = followable_at(state, row, col, width, rows);
+                let key = found.as_ref().map(|(_, start, text)| (row, *start, text.clone()));
+                if key != state.link_hover {
+                    state.link_hover = key;
+                    if let Some((target, _, _)) = found {
+                        let what = crate::ux_plugins::resolve(&target, &std::env::current_dir().unwrap_or_default());
+                        say(state, crate::ux_plugins::hover_notice(&what), false);
+                    }
+                    // The glow is the frame's (links_overlay): a redraw moves it to the new target, or off.
+                    state.transcript.mark_dirty();
+                    let frame = layout_frame(state);
+                    let _ = crate::tty::write(&frame);
+                }
+            }
             for gesture in state.transcript.keymap_gestures(Pose::Motion) {
                 if let Gesture::Hover = gesture {
                     state.transcript.bar_hover(row, col, width);
@@ -4487,6 +4519,8 @@ fn layout_frame(state: &mut ConsoleInput) -> String {
             // The overlay cleared every row it touched - the bar's column with them - so the track
             // is drawn back where the transcript put it: the highlight never covers the bar.
             frame.push_str(&state.transcript.bar_frame(width));
+        } else if state.panel.is_none() && crate::ux_plugins::on("links") {
+            frame.push_str(&links_overlay(state, width, want));
         }
         state.transcript.clean();
     }
@@ -4500,6 +4534,42 @@ fn layout_frame(state: &mut ConsoleInput) -> String {
     };
     state.region = want.max(1);
     frame
+}
+
+/// The links plugin: what a reader can follow at (row, col) of the chat - a URL or a path - with the screen
+/// column its first cell is on and its text, so the glow is drawn over exactly those cells.
+fn followable_at(state: &mut ConsoleInput, row: usize, col: usize, width: usize, rows: usize)
+    -> Option<(wa_text::links::Target, usize, String)>
+{
+    if row == 0 || row > rows || state.transcript.bar_active() { return None; }
+    let shown = state.transcript.view(width, rows);
+    let line = crate::selection::plain(shown.get(row - 1)?);
+    let (target, (start, end)) = wa_text::links::target_at(&line, col)?;
+    let first = 1 + line.chars().take(start).map(wa_text::cell_width).sum::<usize>();
+    Some((target, first, line.chars().skip(start).take(end - start).collect()))
+}
+
+/// The links plugin's paint over the chat (Victor 29/11): every link and path on screen neon blue and underlined,
+/// and the one under the pointer glowing (bold, on a dark blue band). Drawn by the frame itself, after the
+/// transcript's rows, so a link written before the plugin was turned on glows too, and every later frame keeps
+/// it - a glow written beside the frame was gone with the next one. The cursor is put back where it was.
+fn links_overlay(state: &mut ConsoleInput, width: usize, rows: usize) -> String {
+    let shown = state.transcript.view(width, rows);
+    let mut out = String::new();
+    for (index, painted) in shown.iter().enumerate() {
+        let line = crate::selection::plain(painted);
+        let row = index + 1;
+        let mut spans = wa_text::links::spans(&line);
+        spans.extend(wa_text::links::path_spans(&line));
+        for (start, end) in spans {
+            let col = 1 + line.chars().take(start).map(wa_text::cell_width).sum::<usize>();
+            let text: String = line.chars().skip(start).take(end - start).collect();
+            let hovered = state.link_hover.as_ref().is_some_and(|(r, c, t)| *r == row && *c == col && *t == text);
+            let style = if hovered { "\x1b[1;4;38;2;0;229;255;48;2;0;43;66m" } else { "\x1b[4;38;2;0;229;255m" };
+            out.push_str(&format!("\x1b[{row};{col}H{style}{text}\x1b[0m"));
+        }
+    }
+    if out.is_empty() { out } else { format!("\x1b7{out}\x1b8") }
 }
 
 /// Say something on the transcript's NOTICE ROW: this is THE one place a transient TUI message is
@@ -6242,6 +6312,43 @@ pub extern "C-unwind" fn link_span(l: *mut LuaState) -> c_int {
     1
 }
 
+/// `host.path_span(text)`: the first path a reader could open in `text`, as "start,stop" (1-based byte
+/// offsets inclusive), or nil - wa-text's detector, the one the links plugin's click resolves.
+pub extern "C-unwind" fn path_span(l: *mut LuaState) -> c_int {
+    let text = arg_string(l, 1).unwrap_or_default();
+    match wa_text::links::first_path_bytes(&text) {
+        Some((start, end)) => {
+            let answer = format!("{},{}", start + 1, end);
+            unsafe { lua_pushlstring(l, answer.as_ptr() as *const c_char, answer.len()) };
+        }
+        None => unsafe { wa_host_support::lua::lua_pushnil(l) },
+    }
+    1
+}
+
+/// `host.ux_plugins()`: every UX plugin this build knows, as JSON `[{name, about, on}]` (crate::ux_plugins).
+pub extern "C-unwind" fn ux_plugins(l: *mut LuaState) -> c_int {
+    let rows: Vec<Value> = crate::ux_plugins::KNOWN.iter()
+        .map(|(name, about)| json!({"name": name, "about": about, "on": crate::ux_plugins::on(name)})).collect();
+    let text = Value::Array(rows).to_string();
+    unsafe { lua_pushlstring(l, text.as_ptr() as *const c_char, text.len()) };
+    1
+}
+
+/// `host.ux_plugin(name, "on"|"off"?)`: with one argument, is it on (a boolean); with two, switch it and
+/// answer true, or the refusal's words (an unknown name, an unwritable file).
+pub extern "C-unwind" fn ux_plugin(l: *mut LuaState) -> c_int {
+    let name = arg_string(l, 1).unwrap_or_default();
+    match arg_string(l, 2).as_deref() {
+        None => unsafe { wa_host_support::lua::lua_pushboolean(l, crate::ux_plugins::on(&name) as c_int) },
+        Some(value) => match crate::ux_plugins::set(&name, value == "on") {
+            Ok(()) => unsafe { wa_host_support::lua::lua_pushboolean(l, 1) },
+            Err(words) => unsafe { lua_pushlstring(l, words.as_ptr() as *const c_char, words.len()); },
+        },
+    }
+    1
+}
+
 /// `host.keybindings()`: every special key the console handles, as JSON - one row per binding,
 /// `{surface, title, group, key, does}`, in the order `/keybindings` prints them. The rows come from
 /// the keymap, which is the table the editor, the slash menu, the transcript's blocks, a
@@ -6774,6 +6881,53 @@ mod terminal_tests {
         super::handle_mouse(&mut state, Mouse::Press(3, 80));
         super::handle_mouse(&mut state, Mouse::Motion(5, 80));
         assert!(state.selection.is_none() && !state.transcript.bar_active(), "the open panel kept the mouse");
+    }
+
+    /// The links plugin (Victor 29/11), through the host's own mouse path: off, a press on a link copies it as
+    /// before; on, the pointer over a link or a path remembers it (the glow and the notice draw once per
+    /// target), and a press opens it - the URL itself, or the path resolved against the working directory.
+    #[test]
+    fn the_links_plugin_opens_what_a_press_lands_on_and_only_when_it_is_on() {
+        use crate::selection::Mouse;
+        crate::ux_plugins::TEST_SWITCHES.with(|cell| *cell.borrow_mut() = Some(json!({})));
+        crate::ux_plugins::OPENED.with(|opened| opened.borrow_mut().clear());
+        let mut state = super::ConsoleInput::default();
+        state.transcript = program_screen();
+        state.editor = Some(open_box(&mut state.transcript, 39, 80, 3, false));
+        state.transcript.write("see https://example.com/a now\nedit Cargo.toml and rust/nowhere/x.rs:3\n");
+        let _ = super::layout_frame(&mut state);
+        let rows = super::output_rows(None, state.editor.as_ref().unwrap());
+        let shown: Vec<String> = state.transcript.view(80, rows).iter().map(|line| crate::selection::plain(line)).collect();
+        let at = |needle: &str| {
+            let row = shown.iter().position(|line| line.contains(needle)).expect(needle);
+            (row + 1, shown[row].find(needle).unwrap() + 2)
+        };
+        let (url_row, url_col) = at("https://example.com/a");
+        // Off: the pointer draws nothing new and a press is the link copy it always was.
+        super::handle_mouse(&mut state, Mouse::Motion(url_row, url_col));
+        assert!(state.link_hover.is_none(), "off, a hover is not followed");
+        super::handle_mouse(&mut state, Mouse::Press(url_row, url_col));
+        super::handle_mouse(&mut state, Mouse::Release(url_row, url_col));
+        assert!(crate::ux_plugins::OPENED.with(|opened| opened.borrow().is_empty()), "off, a press opens nothing");
+        // On: the hover knows the link, and a press opens exactly it.
+        crate::ux_plugins::set("links", true).unwrap();
+        super::handle_mouse(&mut state, Mouse::Motion(url_row, url_col));
+        assert_eq!(state.link_hover.as_ref().map(|(_, _, text)| text.as_str()), Some("https://example.com/a"));
+        super::handle_mouse(&mut state, Mouse::Press(url_row, url_col));
+        super::handle_mouse(&mut state, Mouse::Release(url_row, url_col));
+        let (path_row, path_col) = at("rust/nowhere/x.rs:3");
+        super::handle_mouse(&mut state, Mouse::Motion(path_row, path_col));
+        assert_eq!(state.link_hover.as_ref().map(|(_, _, text)| text.as_str()), Some("rust/nowhere/x.rs:3"));
+        super::handle_mouse(&mut state, Mouse::Press(path_row, path_col));
+        super::handle_mouse(&mut state, Mouse::Release(path_row, path_col));
+        let (toml_row, toml_col) = at("Cargo.toml");
+        super::handle_mouse(&mut state, Mouse::Motion(toml_row, toml_col));
+        assert!(state.link_hover.is_none(), "a bare file name is not a path (no directory, nothing to resolve)");
+        super::handle_mouse(&mut state, Mouse::Motion(url_row, 1));
+        assert!(state.link_hover.is_none(), "and leaving the link forgets it");
+        assert_eq!(crate::ux_plugins::OPENED.with(|opened| opened.borrow().clone()), vec!["https://example.com/a".to_string()],
+            "the URL opened; the path that does not exist was not handed to the desktop");
+        crate::ux_plugins::TEST_SWITCHES.with(|cell| *cell.borrow_mut() = None);
     }
 
     /// A drag over the chat copies the chat (Victor, 21/11: every pasted line ended in the scrollbar's

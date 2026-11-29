@@ -1078,6 +1078,10 @@ function M.run(argv)
     local came_from = tostring(agent.session_id)
     agent.session_id = target
     switched_from = came_from
+    -- The mid-run /sessions snapshot marks the session a run is in and queues a switch to the others, so the
+    -- one taken before this switch is wrong now: forgotten, it is rebuilt at the next run's start (it stayed
+    -- up to MAX_AGE old, and marked the session the reader had left as "here").
+    pcall(local_views.forget, "/sessions")
     local name = tostring(session.title or "")
     if name == "" then name = "(unnamed) " .. target:sub(1, 8) .. "\u{2026}" end
     print(cli_view.paint("  \u{2192} switched to " .. redact.text(name) .. "  " .. target:sub(1, 8)
@@ -1240,6 +1244,13 @@ function M.run(argv)
       end
     elseif line == "/session" then
       ui.say(agent.session_id)
+    elseif line:sub(1, 9) == "/session " then
+      -- `/session <id>` switches to that thread: the line the mid-run /sessions page queues when a row is
+      -- picked during a turn (lua/core/local_views.lua), so the switch is made the moment the turn ends and
+      -- the turn's answer stays in the session that asked. Typed by hand it is the same switch.
+      local target = line:sub(10):gsub("^%s+", ""):gsub("%s+$", "")
+      local switched, why = switch_to(target)
+      if not switched then ui.say(redact.text("! " .. tostring(why))) end
     elseif line == "/wakes" or line == "/wake" or line:sub(1, 6) == "/wake " then
       -- The model's own schedule (docs/SELF-LOOP.md), as a balloon: one row per wake, and a cancel is
       -- still `/wake cancel <id>`.
@@ -1342,6 +1353,9 @@ function M.run(argv)
       })
       refresh_model()
       if not done then ui.say(redact.text(tostring(problem))) end
+    elseif line == "/plugins" then
+      -- The UX plugins, switched on or off on their own page (lua/core/plugins_view.lua).
+      reload.require("lua/core/plugins_view.lua").run(ui)
     elseif line == "/sessions" or line:sub(1, 10) == "/sessions " then
       -- The sessions on this node, as a balloon (lua/core/sessions_view.lua): one row per session,
       -- with its state and age. Picking one switches (the switch itself is the REPL's, below); a pipe

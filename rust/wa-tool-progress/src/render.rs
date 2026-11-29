@@ -136,28 +136,11 @@ pub fn clip(text: &str, room: usize) -> String {
     out
 }
 
-/// One character's width in terminal cells: the same table the transcript and the editor use
-/// (`wa_term::terminal_editor::cell_width`, and `wa_capabilities::selection`'s copy of it).
+/// One character's width in terminal cells: wa-text's table, the one the transcript and the editor use.
 /// One character's width, for the build row beside this module.
 pub fn cell_width_pub(ch: char) -> usize { cell_width(ch) }
 
-fn cell_width(ch: char) -> usize {
-    let cp = ch as u32;
-    if (0x300..=0x36f).contains(&cp) || (0x1ab0..=0x1aff).contains(&cp)
-        || (0xfe00..=0xfe0e).contains(&cp) || (0x200b..=0x200d).contains(&cp) { return 0; }
-    if (0x1100..=0x115f).contains(&cp) || (0x2e80..=0xa4cf).contains(&cp)
-        || (0xac00..=0xd7a3).contains(&cp) || (0xf900..=0xfaff).contains(&cp)
-        || (0xfe10..=0xfe6f).contains(&cp) || (0xff01..=0xff60).contains(&cp)
-        || (0x1f300..=0x1faff).contains(&cp) || wide_emoji(cp) { 2 } else { 1 }
-}
-
-fn wide_emoji(cp: u32) -> bool {
-    matches!(cp, 0x231a..=0x231b | 0x23e9..=0x23ec | 0x23f0 | 0x23f3 | 0x25fd..=0x25fe | 0x2614..=0x2615
-        | 0x2648..=0x2653 | 0x267f | 0x2693 | 0x26a1 | 0x26aa..=0x26ab | 0x26bd..=0x26be | 0x26c4..=0x26c5
-        | 0x26ce | 0x26d4 | 0x26ea | 0x26f2..=0x26f3 | 0x26f5 | 0x26fa | 0x26fd | 0x2705 | 0x270a..=0x270b
-        | 0x2728 | 0x274c | 0x274e | 0x2753..=0x2755 | 0x2757 | 0x2795..=0x2797 | 0x27b0 | 0x27bf
-        | 0x2b1b..=0x2b1c | 0x2b50 | 0x2b55)
-}
+fn cell_width(ch: char) -> usize { wa_text::cell_width(ch) }
 
 #[cfg(test)]
 mod tests {

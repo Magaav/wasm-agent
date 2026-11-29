@@ -841,6 +841,11 @@ else
     else
       record_row fail rust 'rust: the lock matches the members' 1 "$(( $(fast_now_ms) - s_ms ))" 0 \
         "rust/Cargo.toml (or a member's Cargo.toml) changed and the lock no longer matches it: cargo --locked says \`$(printf '%s' "$locked_out" | tr '\n' ' ' | cut -c1-200)\`. Run \`cargo metadata --offline\` (or \`cargo update --workspace --offline\`) in rust/ and commit rust/Cargo.lock with this change."
+      # THE FAILURE IS PRINTED BY NAME (29/11): this row was recorded and counted but never echoed, so a landing saw
+      # "1 failed" with no FAIL line and refused as unproven ("names no failing test"). The cause it met then was not
+      # the lock at all - a locked crate cargo had evicted from its cache (`failed to download hermit-abi`, offline);
+      # `cargo fetch --locked` in rust/ restores it.
+      echo "FAIL rust: the lock matches the members (exit 1): $(printf '%s' "$locked_out" | tr '\n' ' ' | cut -c1-200)"
       ran=$((ran + 1)); fails=$((fails + 1))
     fi
   fi
@@ -966,9 +971,11 @@ else
     fi
     c=$?; ran=$((ran + 1)); ms=$(( ($(date +%s) - s) * 1000 ))
     if [ "$c" = 0 ]; then echo "fast: rust $crate ok ($(( $(date +%s) - s ))s)"; record_row pass rust "rust $crate" "$c" "$ms" 0 ''
-    else fails=$((fails + 1)); echo "FAIL rust $crate (exit $c):"; { grep -E "^test .* FAILED|panicked at|^error" "$work/rust-$crate.log" || tail -5 "$work/rust-$crate.log"; } | head -8
+    else fails=$((fails + 1)); echo "FAIL rust $crate (exit $c):"; { grep -E -A2 "panicked at|^error" "$work/rust-$crate.log" || tail -5 "$work/rust-$crate.log"; } | head -24
       record_row fail rust "rust $crate" "$c" "$ms" 0 "$(first_error_of "$work/rust-$crate.log")"; fi
   done
+  # (A failing row prints each panic WITH the two lines under it - the assertion and its values, 29/11: the
+  # panic line alone named a test and a line number, and the reason was only in a log fast does not keep.)
   # A COMPONENT IS ITS OWN CARGO WORKSPACE, so the `-p` loop above cannot reach its tests: they are run
   # from its own directory. Until now nothing ran them automatically anywhere - the component suite was
   # green only when someone ran it by hand, which is how the 13/11 `contacts` defect (every name query
@@ -982,7 +989,7 @@ else
       cargo test --offline --manifest-path "rust/components/$component/Cargo.toml" > "$work/rust-component-$component.log" 2>&1
     c=$?; ran=$((ran + 1)); ms=$(( ($(date +%s) - s) * 1000 ))
     if [ "$c" = 0 ]; then echo "fast: rust component $component ok ($(( $(date +%s) - s ))s)"; record_row pass rust "rust component $component" "$c" "$ms" 0 ''
-    else fails=$((fails + 1)); echo "FAIL rust component $component (exit $c):"; { grep -E "^test .* FAILED|panicked at|^error" "$work/rust-component-$component.log" || tail -5 "$work/rust-component-$component.log"; } | head -8
+    else fails=$((fails + 1)); echo "FAIL rust component $component (exit $c):"; { grep -E -A2 "panicked at|^error" "$work/rust-component-$component.log" || tail -5 "$work/rust-component-$component.log"; } | head -24
       record_row fail rust "rust component $component" "$c" "$ms" 0 "$(first_error_of "$work/rust-component-$component.log")"; fi
   done
 fi
@@ -1309,7 +1316,6 @@ check release-channel bash scripts/test-release-channel-e2e.sh
   # Esc-to-prompt for each. Measured before the change: never (20 s give-up), 9775 ms, 326 ms, never,
   # 259 ms - and after it: 165, 164, 259, 187, 234 ms. The ledger is read back by a second process for the
   # interrupt row and for the absence of a provider_retry row.
-  WA_BIN="$bin" check esc-stops-pty node scripts/test-esc-stops-pty.mjs
   # /UNDO IN A CHAT PUTS THE FILE BACK (mission remote-undo-works, 23/11): the `remote` tool's own
   # description tells the model "the change is recorded here, so /undo restores that file there", and a
   # chat had no /undo at all - typing it answered "unknown or incomplete command". This drives the REAL
@@ -1402,6 +1408,10 @@ check status-resets env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-
   # SECOND process - the turn after the switch lands in the new session and not the old one, going back
   # reverses it, and the provider key is in no file.
   WA_BIN="$bin" check sessions-switch-pty node scripts/test-sessions-switch-pty.mjs
+  # THE LINKS PLUGIN (Victor 29/11, /plugins): the real binary in a private tmux pty with the desktop opener
+  # stubbed on PATH - turned on from its page, links and paths glow neon, a hover names the destination, a
+  # click opens the URL or the file, and turned off a click copies as before.
+  WA_BIN="$bin" check links-plugin-pty node scripts/test-links-plugin-pty.mjs
   # THE WINDOW'S CHROME (change/tui-chrome, Victor 21/11): the input box grows to max(3, 30% of the
   # window), scrolls with the transcript's scrollbar and takes the wheel when the pointer is over it.
   # And a fenced card's copy icon sits after its corner, where a click on it still copies the content.
@@ -1452,6 +1462,13 @@ check status-resets env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-
   # self-contained and test live code run here, and scripts/test-orphans.json carries the reason for every
   # one that cannot. The ledger check fails on a new orphan, a stale entry or a declared one gone wired.
   check_alone orphan-tests node scripts/test-orphan-tests.mjs
+  # ALONE, NOT IN THE POOL (29/11): its verdict is a latency against the machine's load, which makes it a row that
+  # measures the machine. In the pool it went red three runs of four on a full suite (stop 781/905 ms against a
+  # 330 ms budget at load 2.8), while the same tree under six busy loops passed 32/32 twice, as did main's binary.
+  # The loadavg its budget scales with does not see the disk the pool's neighbours are writing; running it alone does.
+  # PLACED BESIDE orphan-tests, whose drain the suite already pays: at its old place (after the term rows) its own
+  # drain waited out deploy-alive-hold (151 s) with three slots idle, and the full suite went 600 -> 646 s.
+  WA_BIN="$bin" check_alone esc-stops-pty node scripts/test-esc-stops-pty.mjs
 # THE NODE-BINARIES LIB HANDS A CALLER ITS WHOLE API (21/11): a stray double quote turned six function definitions into
 # plain words; `bash -n` still passed and sourcing was silent with rc=0, so it surfaced only at the first call site as
 # "wa_node_binary_download: command not found". The row existed and nothing ran it (orphan ledger, 28/11).

@@ -881,11 +881,15 @@ const CANONICAL_MAIN = (() => {
 // install dir inside the same home (runtime-worktree.txt, read through WA_INSTALL_DIR). This is a row-local
 // environment, not a node change. If the clone cannot be made, the precondition is still NAMED, never skipped.
 const CANON_HOME = fs.mkdtempSync(path.join(SCRATCH_ROOT, 'esc-canon-'));
+// THE CLONE IS THE ROW'S AND LEAVES WITH IT (29/11): it was never removed, and at 1.5 GB a run eight runs had
+// filled /tmp's quota on this node (12 of 16 GB) - the next clone then failed and the row refused by name with
+// wave_canonical_main_missing. Removed on every exit, pass or fail: it is a provisioned environment, not evidence.
+process.on('exit', () => { try { fs.rmSync(CANON_HOME, {recursive: true, force: true}); } catch {} });
 const CANON_MAIN = path.join(CANON_HOME, 'main');
 const INSTALL_DIR = path.join(CANON_HOME, 'install');
 let canonReady = false;
 try {
-  const cloned = spawnSync('git', ['clone', '-q', '--branch', 'main', '--single-branch', REPO, CANON_MAIN], {encoding: 'utf8'});
+  const cloned = spawnSync('git', ['clone', '-q', '--shared', '--branch', 'main', '--single-branch', REPO, CANON_MAIN], {encoding: 'utf8'});
   if (cloned.status === 0) {
     fs.mkdirSync(INSTALL_DIR, {recursive: true});
     fs.writeFileSync(path.join(INSTALL_DIR, 'runtime-worktree.txt'), CANON_MAIN + '\n');

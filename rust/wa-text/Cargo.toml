@@ -1,0 +1,10 @@
+[package]
+name = "wa-text"
+version = "0.1.0"
+edition = "2021"
+# ONE OWNER FOR TWO QUESTIONS ABOUT TEXT ON A TERMINAL (29/11): how many cells a character takes, and which run
+# of a line is a link a reader can follow. Each had copies - the cell table in wa-term, wa-capabilities and
+# wa-tool-progress; the link detector in wa-term and wa-capabilities - kept "exactly the same" by comments.
+# A leaf with no dependencies, so the node, the terminal program and the progress renderer can all link it.
+
+[dependencies]
