@@ -1,3 +1,4 @@
+-- fast-components: outbox
 -- Operator approval of outgoing WhatsApp drafts (docs/APPROVE.md): the switch, the gate, the ballon's
 -- three decisions, the queue that outlives a restart, and the evaluation record.
 --

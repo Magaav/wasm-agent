@@ -1,3 +1,4 @@
+-- fast-components: outbox
 -- The explicit WhatsApp send, as the model sees it and as the node queues it. Model-free, hermetic:
 -- nothing here connects to WhatsApp, and the only writes go to this run's private WASM_AGENT_HOME.
 --

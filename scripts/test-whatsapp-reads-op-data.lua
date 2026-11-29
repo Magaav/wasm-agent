@@ -1,3 +1,4 @@
+-- fast-components: whatsapp-index outbox
 -- The tool answers of the WhatsApp reads are the same bytes however the host spells their op.
 --
 -- "WhatsApp leaves the host" (docs/missions/reports/whatsapp-leaves-the-host.md): the host used to carry

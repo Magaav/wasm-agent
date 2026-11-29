@@ -21,9 +21,17 @@ local function ok(value, label)
   if not value then error(label .. " - whatsapp send name", 2) end
 end
 
-host.whatsapp_contacts = function(request)
+-- The contacts question rides the generic read door, `host.whatsapp_index({op = "contacts", ...})`, since
+-- 0130cc5a4 ("whatsapp contacts: the tool row points at the generic door, same answer bytes"); the stub
+-- used to replace the retired `host.whatsapp_contacts`, which the send path no longer calls, so every name
+-- reached the real index and came back not_found.
+host.whatsapp_index = function(request)
+  local decoded = json.decode(request) or {}
+  if decoded.op ~= "contacts" then
+    return json.encode({ ok = false, error = "unexpected_op", op = decoded.op })
+  end
   lookups = lookups + 1
-  local asked = (json.decode(request) or {}).q or ""
+  local asked = decoded.q or ""
   if asked == "Ana" then
     return json.encode({ ok = true, q = asked, count = 2, ambiguous = true, candidates = {
       { chat = "15550000001@lid", name = "Ana", type = "person", confidence = "exact", at_local = "2026-11-20 10:00" },

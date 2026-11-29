@@ -342,9 +342,17 @@ fn request_of(op: seam::Op, args: &Value, build: &str) -> Result<seam::Verified,
     // `outbox` component before the index sees it, so a malformed one keeps the same refusal word it
     // always had while the rule lives in one place. A string with no `@` is a NAME - `read` and
     // `contacts` resolve those, and that path is untouched.
-    let judged = |value: Option<String>| -> Result<Option<String>, seam::Refusal> {
+    //
+    // AN OP THAT TAKES NO NAME JUDGES EVERY CHAT (29/11). Only `read`, `contacts` and `search` accept a
+    // name; for the others (`message`, `reactions`, `media`, `download`, `backfill`) a string with no
+    // `@` is a malformed JID, never a name. Judging only the `@` ones sent "not a chat" to the index's
+    // looser KEY check, which answered new words ("chat is not an address") where the contract had always
+    // said "chat JID contains whitespace or a control character" - the bytes
+    // scripts/test-whatsapp-reads-op-data.lua holds against the base binary.
+    let takes_a_name = matches!(op, seam::Op::Read | seam::Op::Contacts | seam::Op::Search);
+    let judged = |value: Option<String>, always: bool| -> Result<Option<String>, seam::Refusal> {
         match value {
-            Some(raw) if raw.contains('@') => match crate::outbox_component::chat(&raw) {
+            Some(raw) if always || raw.contains('@') => match crate::outbox_component::chat(&raw) {
                 Ok(accepted) => Ok(Some(accepted)),
                 Err(refusal) => {
                     // `Refusal::new` takes a `&'static str` code, and the contract's codes are the same
@@ -367,10 +375,10 @@ fn request_of(op: seam::Op, args: &Value, build: &str) -> Result<seam::Verified,
     let request = serde_json::json!({
         "op": op.as_str(),
         "q": text("q"),
-        "chat": judged(text("chat"))?,
+        "chat": judged(text("chat"), !takes_a_name)?,
         "id": text("id"),
         "kind": text("kind"),
-        "from": judged(text("from"))?,
+        "from": judged(text("from"), false)?,
         "since": time("since")?,
         "until": time("until")?,
         "before": text("before"),
