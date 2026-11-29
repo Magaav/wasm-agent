@@ -2115,6 +2115,16 @@ end
 -- reported, so a later script's pending_settled does not say the same thing a second time. A false or a
 -- raised callback leaves the record alone, and the next sweep tries again: an unscheduled wake is not a
 -- lost answer, it is a retry.
+-- Does a failed status say the operation's record is gone for good? The node names it operation_not_found since
+-- 29/11; a node built before that answered the raw OS text, which is matched so a running node is healed too.
+function M.record_gone(why)
+  local text = tostring(why or "")
+  return text:find("operation_not_found", 1, true) ~= nil
+    or text:find("No such file or directory (os error 2)", 1, true) ~= nil
+    -- a malformed id (a record keyed "op", seen on the live node) can never become a valid one
+    or text == "invalid_operation_id"
+end
+
 function M.wake_settled(dispatch, opts, scope, on_settled)
   local index = M.open(scope)
   if index.count == 0 then return 0, index end
@@ -2124,8 +2134,18 @@ function M.wake_settled(dispatch, opts, scope, on_settled)
       and (record.state == "running" or record.state == "unknown") then
       local executor = executor_of(record)
       if executor then
-        local state = executor_poll(executor, dispatch, opts, record, 0)
-        if type(state) == "table" and state.settled == true then
+        local state, why = executor_poll(executor, dispatch, opts, record, 0)
+        if state == nil and M.record_gone(why) then
+          -- THE NODE HAS NO RECORD OF IT ANY MORE (29/11): the handle can never settle, and it was polled on every
+          -- 2 s tick for days (34 such handles on the live node, the oldest eleven days). It is CLOSED as failed with
+          -- the node's own reason, and left unreported, so the next script in that session is told (M.announce); no
+          -- wake is scheduled - an outcome nobody can know is not worth a turn in a conversation that moved on.
+          record.state = "failed"
+          record.reason = "operation_record_gone: " .. tostring(why)
+          record.settled_at = now_seconds()
+          record.reported = false
+          changed = true
+        elseif type(state) == "table" and state.settled == true then
           settle(executor, dispatch, opts, scope, index, record, state)
           changed = true
           local value = record.result and select(1, M.retained(record.op, scope)) or nil
