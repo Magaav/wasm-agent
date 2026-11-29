@@ -151,7 +151,8 @@ check(type(attribution) == 'table' and attribution.enabled == true,
 ------------------------------------------------------------------ 5. the two tables agree
 local table_answer = features.status()
 check(type(table_answer) == 'table' and type(table_answer.features) == 'table', 'the resolver answers the whole table')
-check(#(table_answer and table_answer.features or {}) == 9, 'nine features, got ' .. tostring(table_answer and #table_answer.features))
+-- Eleven since stt (bf8d9471c) and vision (519898a5f) joined the resolver, 26-27/11.
+check(#(table_answer and table_answer.features or {}) == 11, 'eleven features, got ' .. tostring(table_answer and #table_answer.features))
 -- The ninth is the graph, the first row that defaults OFF (docs/GRAPH.md): it answers off with its own
 -- reason, and the env name it is switched with is `WA_GRAPH_COMPONENT`, in both tables.
 local graph_row

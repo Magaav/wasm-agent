@@ -74,7 +74,7 @@ end
 
 -- `memory` is deliberately NOT installed at first: one feature must answer `component_missing` while
 -- every other one answers `component`.
-for _, name in ipairs({ 'selfloop', 'codemode', 'hooks', 'model-gateway', 'mesh', 'agent-core', 'telemetry-sink' }) do
+for _, name in ipairs({ 'selfloop', 'codemode', 'hooks', 'model-gateway', 'mesh', 'stt', 'vision', 'agent-core', 'telemetry-sink' }) do
   install(name)
 end
 pcall(function() os.remove(components .. '/memory.wasm') end)
@@ -100,15 +100,19 @@ end
 local table_answer = features.status()
 check(type(table_answer) == 'table', 'the resolver answers without a policy file')
 local rows = (table_answer and table_answer.features) or {}
-check(#rows == 9, 'the resolver lists nine features, got ' .. tostring(#rows))
+-- Eleven since 26-27/11: `stt` (bf8d9471c) and `vision` (519898a5f) joined the resolver as registrations.
+-- THE ROWS THAT DEFAULT OFF: the graph (docs/GRAPH.md, 23/11) and vision, off until its own row through the
+-- real caller is green (aa7130169, ARCHITECTURE.md law 13).
+local DEFAULT_OFF = { graph = true, vision = true }
+check(#rows == 11, 'the resolver lists eleven features, got ' .. tostring(#rows))
 for _, row in ipairs(rows) do
-  if row.feature == 'graph' then
-    -- THE ONE ROW THAT DEFAULTS OFF (docs/GRAPH.md, 23/11): nobody said anything, and the answer is off
-    -- with its own reason - not `feature_off`, which would say an operator wrote it.
-    check(row.enabled == false, 'graph is off by default')
+  if DEFAULT_OFF[row.feature] then
+    -- Nobody said anything, and the answer is off with its own reason - not `feature_off`, which would
+    -- say an operator wrote it.
+    check(row.enabled == false, tostring(row.feature) .. ' is off by default')
     check(row.source == 'default', 'and nobody said so, got ' .. tostring(row.source))
     check(row.reason == 'default_off', 'with the default_off reason, got ' .. tostring(row.reason))
-    check(row.active == 'native', 'a dormant graph is not the component path, got ' .. tostring(row.active))
+    check(row.active == 'native', 'a dormant ' .. tostring(row.feature) .. ' is not the component path, got ' .. tostring(row.active))
   else
   check(row.enabled == true, tostring(row.feature) .. ' is enabled by default')
   check(row.source == 'default', tostring(row.feature) .. ' says the default did it, got ' .. tostring(row.source))
@@ -152,7 +156,7 @@ check(memory_row and memory_row.enabled == false, 'features.memory: false turns 
 check(memory_row and memory_row.source == 'policy', 'and attributes it to the policy file, got ' .. tostring(memory_row and memory_row.source))
 check(memory_row and memory_row.active == 'native', 'the native path is live for it')
 check(memory_row and memory_row.reason == 'feature_off', 'the reason is feature_off, got ' .. tostring(memory_row and memory_row.reason))
-for _, id in ipairs({ 'selfloop', 'codemode', 'hooks', 'gateway', 'mesh_component', 'agent_core', 'telemetry_sink' }) do
+for _, id in ipairs({ 'selfloop', 'codemode', 'hooks', 'gateway', 'mesh_component', 'stt', 'agent_core', 'telemetry_sink' }) do
   local row = entry(id)
   check(row and row.enabled == true, 'one switch does not turn ' .. id .. ' off')
 end
@@ -160,7 +164,7 @@ check(entry('graph') and entry('graph').enabled == false, 'and memory off does n
 
 -------------------------------------------------- 4. the ninth switch works the same way
 write_policy({ memory = false, selfloop = false, codemode = false, hooks = false, gateway = false,
-  mesh_component = false, agent_core = false, telemetry_sink = false, graph = false })
+  mesh_component = false, stt = false, vision = false, agent_core = false, telemetry_sink = false, graph = false })
 after_watch()
 local all_off = true
 for _, row in ipairs((features.status() or {}).features or {}) do
@@ -171,11 +175,11 @@ for _, row in ipairs((features.status() or {}).features or {}) do
     checks = checks + 1
   end
 end
-check(all_off, 'every one of the nine switches is live in the same process')
+check(all_off, 'every one of the eleven switches is live in the same process')
 
 -------------------------------------------------- 5. and back on, same process, no restart
 write_policy({ memory = true, selfloop = true, codemode = true, hooks = true, gateway = true,
-  mesh_component = true, agent_core = true, telemetry_sink = true, graph = true })
+  mesh_component = true, stt = true, vision = true, agent_core = true, telemetry_sink = true, graph = true })
 after_watch()
 local all_on = true
 for _, row in ipairs((features.status() or {}).features or {}) do
@@ -185,10 +189,10 @@ for _, row in ipairs((features.status() or {}).features or {}) do
     checks = checks + 1
   end
 end
-check(all_on, 'all nine come back on from the policy file alone')
+check(all_on, 'all eleven come back on from the policy file alone')
 
 if #failures > 0 then
   for _, failure in ipairs(failures) do print('FAIL ' .. failure) end
   error(('features defaults: %d failed of %d checks'):format(#failures, checks))
 end
-print(('features defaults: %d checks passed (every feature on by default but the graph, all nine switches live, component_missing reported, the mesh switch answered)'):format(checks))
+print(('features defaults: %d checks passed (every feature on by default but the graph and vision, all eleven switches live, component_missing reported, the mesh switch answered)'):format(checks))
