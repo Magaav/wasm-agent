@@ -2523,6 +2523,7 @@ function wa_sync_tick()
           kind = "command", owner = "backup-periodic", background = true }))
         local answer = launched and (json.decode(receipt) or {}) or {}
         if answer.operation_id then
+          backup_mod.mark_started(answer.operation_id)
           host.log("backup: periodic snapshot started as operation " .. tostring(answer.operation_id))
         else
           host.log("backup: periodic snapshot could not start: " .. tostring(answer.error or receipt))

@@ -1219,6 +1219,20 @@ else
   fi
   say "installed $(basename "$NEW") over $INSTALLED"
 fi
+# THE NODE IS THREE PROGRAMS ON THIS PATH TOO (29/11). The staging path above copies wa-term and the supervisor; this
+# live path checked that both stood beside the candidate (lines 174-191) and then copied only wa - so no live upgrade
+# ever updated wa-term or installed the supervisor. MEASURED on the laptop: wa at d6f3c40f beside a 28/11 wa-term and no
+# supervisor, every command and every periodic backup refusing operations_supervisor_missing. Same copy-and-rename as
+# wa, and a failure is a failed swap.
+if [ "${SWAP_OK:-1}" != 0 ]; then
+  for companion in "$NEW_TERM" "$NEW_SUPERVISOR"; do
+    dest="$(dirname "$INSTALLED")/$(basename "$companion")"
+    if [ "$companion" -ef "$dest" ] || cmp -s "$companion" "$dest" 2>/dev/null; then continue; fi
+    { cp -f "$companion" "$dest.new" && chmod 0755 "$dest.new" 2>/dev/null; mv -f "$dest.new" "$dest"; } \
+      || { rm -f "$dest.new"; SWAP_OK=0; say "could not install $(basename "$companion") beside $INSTALLED"; break; }
+    say "installed $(basename "$companion") beside $INSTALLED"
+  done
+fi
 UI_OK=$SWAP_OK
 if [ -d "$SOURCE_UI" ] && [ "$SOURCE_UI" != "$UI_DIR" ]; then
   mkdir -p "$UI_DIR"
