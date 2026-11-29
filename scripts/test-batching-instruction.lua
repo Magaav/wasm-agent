@@ -35,18 +35,11 @@ ok(raw.guidance_for('tool_call'):find(SENT, 1, true) ~= nil,
 ok(raw.guidance_for('block'):find(SENT, 1, true) ~= nil,
   'the block guidance carries the sentence')
 
--- (c) codemode's script tool description, with ITS name in the sentence
-local want = SENT:gsub('run%(code%)', 'codemode')
-ok(want:find('codemode', 1, true) ~= nil and want ~= SENT, 'the codemode variant names codemode')
-local seen = false
+-- (c) since 19c773a03 (27/11, "the catalogue declares run only, and the codemode tool is gone") there is no
+-- codemode tool description left to carry a variant: the catalogue must not declare it, so (a) is the one tool
+-- text the model reads.
 for _, item in ipairs(tools.catalog('master')) do
   local name = item['function'] and item['function'].name or ''
-  if name == 'codemode' then
-    seen = true
-    ok(item['function'].description:find(want, 1, true) ~= nil,
-      'the codemode tool description carries the sentence with its own name')
-  end
+  ok(name ~= 'codemode', 'the codemode tool is not declared beside run')
 end
-ok(seen, 'the codemode tool is in the catalogue at all')
 print('batching instruction ok (' .. checks .. ' checks)')
-

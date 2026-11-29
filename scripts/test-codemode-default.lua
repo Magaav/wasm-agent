@@ -53,7 +53,9 @@ local function visible(role,c)local names={};for _,s in ipairs(tools.all(role,c,
 local off=context();check(not visible('master',off).codemode,'explicit off hides declaration')
 check(tools.dispatch(memory,'codemode',{code='return 1'},'master',off).error=='codemode_not_enabled','off denies direct invocation')
 check(visible('master',off).session_worktree and visible('master',off).bash,'off retains ordinary/control plane')
-setting='native';local opt=context();check(visible('master',opt).codemode,'native opt-in compatibility')
+-- Since 19c773a03 (27/11, "the catalogue declares run only, and the codemode tool is gone") no setting declares
+-- the codemode schema: native selects the engine behind `run`, and `codemode` still dispatches.
+setting='native';local opt=context();check(visible('master',opt).run and not visible('master',opt).codemode,'native opt-in: the run door, never the codemode schema')
 check(tools.dispatch(memory,'codemode',{code='return 1'},'master',opt).ok,'explicit native executes')
 local prior_dispatch=tools.dispatch;local prior_cancel=host.run_cancelled;local cancelled=false
 host.run_cancelled=function()return json.encode({cancelled=cancelled})end
@@ -63,13 +65,13 @@ tools.dispatch=prior_dispatch;host.run_cancelled=prior_cancel
 check(not interrupted.ok and #interrupted.calls==1 and host.read_file(root..'/cancelled.txt')==nil,'cancellation after completed read never admits or replays following effect')
 setting='invalid';check(not pcall(policy.pin,memory,'master',context()),'invalid configuration refuses visibly')
 setting=nil
-check(not visible('guest',context()).codemode,'guest not promoted')
+check(not visible('guest',context()).run,'guest not promoted')
 check(not visible('master',context({id='explore',allowed={read=true,codemode=true}})).codemode,'read-only profile not promoted')
 local allowed={codemode=true,read=true,write=true,edit=true,bash=true,integrate=true,session_worktree=true}
 check(not visible('master',context({id='specialized',allowed=allowed})).codemode,'specialized profile not promoted')
 check(not visible('master',context({id='self-reporter',allowed=allowed})).codemode,'other specialist profile not promoted')
 local worker=context({id='orchestration-worker',allowed=allowed})
-check(visible('master',worker).codemode,'authorized coding-worker gets default')
+check(visible('master',worker).run,'authorized coding-worker gets default')
 local bounded=tools.dispatch(memory,'codemode',{code='let fenced=false; try{ await tools.session_worktree({}); }catch(e){ fenced=/Direct call only/.test(String((e&&e.message)||e)); } return String(fenced);'},'master',worker)
 check(bounded.ok and bounded.value=='"true"','worker ceiling retained: the control plane is visible and still refuses: '..json.encode(bounded):sub(1,300))
 local discovery=tools.dispatch(memory,'codemode',{code='const r=await searchTools("read",{limit:8}); return r.some(t=>t.name==="read") && !r.some(t=>t.name==="integrate");'},'master',worker)
@@ -92,8 +94,10 @@ local unbound=memory.start_session('','unbound',{user_id='master'})
 -- silently classified as coding: the VM carries no authority, so naming a session does not grant it.
 local unpinned=policy.pin(memory,'master',{session_id=unbound})
 check(unpinned.enabled and unpinned.mode=='native','unbound session gets code mode by default')
+-- WASM_AGENT_CODEMODE=default only ever enabled the codemode tool; since 19c773a03 it is refused by name.
 setting='default'
-check(not policy.pin(memory,'master',{session_id=unbound}).enabled,'explicit default mode still fences an unbound session')
+local pinned_ok,pinned_err=pcall(policy.pin,memory,'master',{session_id=unbound})
+check(not pinned_ok and tostring(pinned_err):find('codemode_tool_removed',1,true),'the retired default mode is refused by name: '..tostring(pinned_err))
 setting=nil
 asset_override=root..'/missing'
 local missing=policy.pin(memory,'master',context())
