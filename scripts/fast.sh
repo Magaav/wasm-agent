@@ -1311,7 +1311,11 @@ check release-channel bash scripts/test-release-channel-e2e.sh
   # Esc-to-prompt for each. Measured before the change: never (20 s give-up), 9775 ms, 326 ms, never,
   # 259 ms - and after it: 165, 164, 259, 187, 234 ms. The ledger is read back by a second process for the
   # interrupt row and for the absence of a provider_retry row.
-  WA_BIN="$bin" check esc-stops-pty node scripts/test-esc-stops-pty.mjs
+  # ALONE, NOT IN THE POOL (29/11): its verdict is a latency against the machine's load, which makes it a row that
+  # measures the machine. In the pool it went red three runs of four on a full suite (stop 781/905 ms against a
+  # 330 ms budget at load 2.8), while the same tree under six busy loops passed 32/32 twice, as did main's binary.
+  # The loadavg its budget scales with does not see the disk the pool's neighbours are writing; running it alone does.
+  WA_BIN="$bin" check_alone esc-stops-pty node scripts/test-esc-stops-pty.mjs
   # /UNDO IN A CHAT PUTS THE FILE BACK (mission remote-undo-works, 23/11): the `remote` tool's own
   # description tells the model "the change is recorded here, so /undo restores that file there", and a
   # chat had no /undo at all - typing it answered "unknown or incomplete command". This drives the REAL
