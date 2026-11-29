@@ -1116,10 +1116,11 @@ function M.run(argv)
     end
     return true
   end
+  -- From /sessions' page, which says "Copied (N characters)" on itself: quiet on the chat's notice row.
   local function copy_id(id)
     id = tostring(id or "")
     if id == "" then return false end
-    return copy_text(id)
+    return copy_text(id, { quiet = true })
   end
   -- Rename through the panel's own field, then the ledger: the title is what every list shows.
   local function rename_session(id)

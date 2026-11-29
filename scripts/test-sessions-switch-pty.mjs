@@ -230,8 +230,8 @@ try {
   // The transcript above the page already says "switched to beta" from step 2, so the count is what
   // says whether THIS key moved the reader: a copy that picked a row would add one.
   const switches_before = (screen().match(/switched to/g) || []).length;
-  // The confirmation is the HOST's notice (the same one the click uses and copied-notice-floats
-  // floats), so it names what it sent: an id is 36 characters.
+  // The confirmation is on the PAGE (Victor 29/11: a page's messages stay in the page), and it names what
+  // it sent: an id is 36 characters.
   const copied_before = (screen().match(/Copied \(/g) || []).length;
   tmux(['send-keys', '-t', SESSION, 'c']);
   await waitFor(() => (screen().match(/Copied \(/g) || []).length > copied_before, 'the copy confirmation', 30000);
@@ -239,23 +239,23 @@ try {
   const switches_after = (screen().match(/switched to/g) || []).length;
   check('and a copy does not switch', switches_after === switches_before,
     'switch lines ' + switches_before + ' -> ' + switches_after);
-  // ---- 6b. WHILE THE PAGE IS OPEN THE MOUSE IS THE TERMINAL'S (bfad0cea1, 28/11) --------------------------
-  // The 26/11 click-to-copy (a4b1622d6) did not survive wa-term becoming its own program: the panel is the
-  // program's, and the node ignores a mouse report while one is open until a `panel_click` capability exists
-  // (rust/wa-capabilities/src/host.rs, handle_mouse). bfad0cea1 then made that explicit - the node turns
-  // mouse reporting OFF while a panel is open, so the terminal's own selection works on the page (the
-  // /login link could not be selected) - and `c` is the copy. So this step asserts the contract as it is:
-  // the terminal has its mouse back, a click neither switches nor closes the page, and reports come back
-  // when the page closes (checked after the double Esc below).
+  // ---- 6b. A CLICK ON A ROW COPIES ITS ID, ON THE PAGE (Victor 29/11, moved from bfad0cea1's "the mouse is the
+  // terminal's"). The page keeps mouse reports on; a press goes over the wire (`panel_click`) and a row that
+  // copies answers the page as `c` does: the id goes out as OSC 52 (tmux keeps it in its buffer, set-clipboard
+  // on above), the page itself says so, and nothing switches or closes.
   const mouseFlags = () => String(tmux(['display-message', '-p', '-t', SESSION,
     '#{mouse_any_flag}#{mouse_button_flag}#{mouse_standard_flag}']).stdout || '').trim();
-  check('while the page is open the terminal has its mouse back (no reports asked for)',
-    /^0+$/.test(mouseFlags()), 'mouse flags ' + mouseFlags());
+  check('while the page is open the mouse reports stay on', !/^0+$/.test(mouseFlags()), 'mouse flags ' + mouseFlags());
   const row_here = screen().split(String.fromCharCode(10)).findIndex(line => line.includes('* alpha'));
   check('the row of this session is on the screen', row_here > 0, 'row ' + row_here);
   const switches_click = (screen().match(/switched to/g) || []).length;
+  tmux(['set-buffer', 'nothing copied yet']);
+  const buffer = () => String(tmux(['show-buffer']).stdout || '');
   tmux(['send-keys', '-t', SESSION, '-l', click(6, row_here + 1)]);
-  await sleep(1200);
+  try { await waitFor(() => (buffer() === ids.a ? true : null), 'the clicked id on the clipboard', 15000); } catch {}
+  check('a click on a row copies that row\'s id (OSC 52)', buffer() === ids.a, 'buffer ' + JSON.stringify(buffer()) + ', wanted ' + ids.a);
+  await waitFor(() => screen().includes('f filters'), 'the page back after the click', 15000);
+  check('the page itself says what was copied', screen().includes('Copied (36 characters)'));
   check('a click on a row does not switch the session', (screen().match(/switched to/g) || []).length === switches_click);
   check('and does not close the page', screen().includes('f filters'));
 
@@ -264,8 +264,7 @@ try {
   tmux(['send-keys', '-t', SESSION, 'Escape', 'Escape']);
   await waitFor(() => !screen().includes('f filters'), 'the page to close', 15000);
   check('a double Esc closes the page', true);
-  try { await waitFor(() => (!/^0+$/.test(mouseFlags()) ? true : null), 'mouse reports back on', 5000); } catch {}
-  check('and closing it takes the mouse reports back on', !/^0+$/.test(mouseFlags()), 'mouse flags ' + mouseFlags());
+  check('and the chat keeps its mouse reports', !/^0+$/.test(mouseFlags()), 'mouse flags ' + mouseFlags());
 
   // ---- 7. r renames the thread, and the ledger agrees ---------------------------------------
   tmux(['send-keys', '-t', SESSION, '/sessions', 'Enter']);
