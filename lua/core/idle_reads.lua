@@ -163,7 +163,9 @@ local function settle(opts)
   -- kernel is concerned, and a sessionless caller owns the rows that recorded its own owner and nothing
   -- else (rust/wa-capabilities/src/operations.rs, Caller::owns). Measured: without it every read back was
   -- refused 'operation_not_yours' and the prefetch never landed.
-  local ok, raw = pcall(host.operation, "status", json.encode({ id = id, owner = M.OWNER }))
+  -- wait_ms = 0: a status of a running operation WAITS by default since 4e9d31da0 (28/11), and this tick must only
+  -- look - a wait here held the chat's prompt for the owner budget while the prefetch child ran.
+  local ok, raw = pcall(host.operation, "status", json.encode({ id = id, owner = M.OWNER, wait_ms = 0 }))
   local snapshot = ok and decode(raw) or nil
   if not ok or type(snapshot) ~= "table" then
     state.op = nil
