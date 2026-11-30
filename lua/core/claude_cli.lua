@@ -85,7 +85,7 @@ function M.event(line)
   end
   if t == "rate_limit_event" then
     local info = decoded.rate_limit_info or {}
-    return { kind = "rate_limit", status = info.status, utilization = info.utilization }
+    return { kind = "rate_limit", status = info.status, utilization = info.utilization, windows = info.unifiedWindows }
   end
   if t == "result" then
     local usage = decoded.usage or {}
@@ -124,7 +124,12 @@ function M.consume(lines)
         out.result = ev
         out.session_id = ev.session_id
       elseif ev.kind == "init" then out.session_id = out.session_id or ev.session_id
-      elseif ev.kind == "rate_limit" then out.rate_limit = ev
+      elseif ev.kind == "rate_limit" then
+        out.rate_limit = ev
+        pcall(function()
+          local observed = dofile("lua/core/observed_limits.lua")
+          observed.observe("claude-cli", observed.headers_from_cli(ev.windows))
+        end)
       elseif ev.kind == "unknown" then out.unknown[#out.unknown + 1] = ev.raw_type
       end
     end

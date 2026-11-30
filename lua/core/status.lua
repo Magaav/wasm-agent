@@ -475,6 +475,55 @@ local function limits_of(id, opts)
   return limits, problem, tonumber(age), state or "none"
 end
 
+-- The layout of the provider blocks (M.session_lines). A column needs room for a limits row at the smallest bar
+-- (label, 4-cell bar, percent, countdown: ~30 cells) and its indent.
+M.GAP = 4
+M.MIN_COLUMN = 34
+local function visible_cells(text) return cells((tostring(text or ''):gsub('\27%[[%d;]*m', ''))) end
+M.visible_cells = visible_cells
+
+function M.columns_for(count, width)
+  width = tonumber(width)
+  if not width or count <= 1 then return 1 end
+  for k = count, 2, -1 do
+    if math.floor((width - M.GAP * (k - 1)) / k) >= M.MIN_COLUMN then return k end
+  end
+  return 1
+end
+
+-- Blocks (each a list of lines) in rows of `per_row` columns, each column padded to its widest line (never past
+-- `column_width`), one blank line before each row of blocks.
+function M.side_by_side(blocks, per_row, column_width)
+  local out = {}
+  per_row = math.max(1, tonumber(per_row) or 1)
+  for first = 1, #blocks, per_row do
+    out[#out + 1] = ""
+    local group = {}
+    for i = first, math.min(#blocks, first + per_row - 1) do group[#group + 1] = blocks[i] end
+    if #group == 1 then
+      for _, line in ipairs(group[1]) do out[#out + 1] = line end
+    else
+      local widths, height = {}, 0
+      for i, blk in ipairs(group) do
+        local w = 0
+        for _, line in ipairs(blk) do w = math.max(w, visible_cells(line)) end
+        widths[i] = column_width and math.min(w, column_width) or w
+        height = math.max(height, #blk)
+      end
+      for r = 1, height do
+        local parts = {}
+        for i, blk in ipairs(group) do
+          local line = blk[r] or ""
+          if i < #group then line = line .. string.rep(" ", math.max(0, widths[i] - visible_cells(line)) + M.GAP) end
+          parts[#parts + 1] = line
+        end
+        out[#out + 1] = (table.concat(parts):gsub("%s+$", ""))
+      end
+    end
+  end
+  return out
+end
+
 -- `/status`: rows for the CLI's panel (or printed where there is none). `opts.color` paints the bars;
 -- `opts.cached` uses the limits already read instead of asking the provider; `opts.max_age` (seconds,
 -- default 30) is how old a reading may be before it is asked for again.
@@ -529,8 +578,26 @@ function M.session_lines(session_id, opts)
   else
     lines[#lines + 1] = dim("Usage    ") .. "not yet observed in this session"
   end
-  for _, item in ipairs(reported_providers(settings.provider)) do
-    lines[#lines + 1] = ""
+  -- EVERY SUBSCRIPTION SIDE BY SIDE (29/11, Victor: "that was good check all subs side by side"). Stacked, three
+  -- providers made the page taller than the panel, which paged it and left opencode-go's rows on page 2 under its bare
+  -- name. Each provider is now its own block, laid out in columns as wide as the panel allows (M.side_by_side), and
+  -- stacked only when even two will not fit. A mid-run marker (expanded by the console) stays full-width below them.
+  local panel_width = tonumber(opts.width)
+  if not panel_width and host and host.terminal_size then
+    -- Asked of the host directly: this runs on every mid-run snapshot (each round), and loading cli_view.lua
+    -- here for one number put a module load on the Esc path (esc-stops-pty went red on landing #137 and #138).
+    local ok, raw = pcall(host.terminal_size)
+    local decoded = ok and type(raw) == "string" and json.decode(raw) or nil
+    local columns = type(decoded) == "table" and tonumber(decoded.columns) or nil
+    panel_width = columns and (columns - 4) or nil
+  end
+  local providers_shown = reported_providers(settings.provider)
+  local per_row = M.columns_for(#providers_shown, panel_width)
+  local column_width = panel_width and math.floor((panel_width - M.GAP * (per_row - 1)) / per_row) or nil
+  local blocks, trailing = {}, {}
+  for _, item in ipairs(providers_shown) do
+    local blk = {}
+    local width_here = column_width
     -- THE PROVIDER LINE IS COLUMN 1'S HEADER (Victor, 28/11): 'opencode-go  (in use)' sits above the window
     -- rows and the words 'resets in' sit above the countdowns, once, instead of on every row.
     -- A snapshot the CONSOLE draws mid-run names the rows it must fill itself: the interpreter is
@@ -540,14 +607,16 @@ function M.session_lines(session_id, opts)
     -- snapshot used to carry only the marker, so the console drew bars with no name over them, and a
     -- provider whose limits nobody reports drew nothing at all. The name and "(in use)" come first now.
     if item.reports_limits == false then
-      lines[#lines + 1] = bold(item.id) .. (item.id == settings.provider and dim("  (in use)") or "")
-      lines[#lines + 1] = dim("  limits: not reported by this provider")
-      goto continue_provider
+      blk[#blk + 1] = bold(item.id) .. (item.id == settings.provider and dim("  (in use)") or "")
+      blk[#blk + 1] = dim("  limits: not reported by this provider")
+      blocks[#blocks + 1] = blk
+      goto continue_provider_done
     end
-    if opts and opts.limits_marker then
-      lines[#lines + 1] = bold(item.id) .. (item.id == settings.provider and dim("  (in use)") or "")
-      lines[#lines + 1] = string.char(1) .. "limits:" .. tostring(item.id)
-      goto continue_provider
+    if opts and opts.limits_marker and not item.limits_from_replies then
+      blk[#blk + 1] = bold(item.id) .. (item.id == settings.provider and dim("  (in use)") or "")
+      blk[#blk + 1] = string.char(1) .. "limits:" .. tostring(item.id)
+      trailing[#trailing + 1] = blk
+      goto continue_provider_done
     end
     local limits, problem, age, state = limits_of(item.id, opts)
     -- ONE NAMED BUILDER FOR A LIMITS ROW (27/11, Victor's `/status` regression). It was built inline here, so no row
@@ -560,26 +629,32 @@ function M.session_lines(session_id, opts)
     -- The block draws its OWN header (the provider line, then 'resets in'), so the page adds nothing here but
     -- the lines it returns; the freshness line below stays where it was.
     local title = item.id .. (item.id == settings.provider and "  (in use)" or "")
-    local block = M.limit_block(limits, { width = opts and opts.width, title = title, now = opts and opts.now })
+    local block = M.limit_block(limits, { width = width_here, title = title, now = opts and opts.now })
     local shown = #block - 1
-    lines[#lines + 1] = bold(item.id) .. (item.id == settings.provider and dim("  (in use)") or "")
-    for i = 2, #block do lines[#lines + 1] = block[i] end
+    blk[#blk + 1] = bold(item.id) .. (item.id == settings.provider and dim("  (in use)") or "")
+    for i = 2, #block do blk[#blk + 1] = block[i] end
     if shown == 0 then
       -- Nothing to draw yet: say WHAT is happening, never "come back between runs" - the read is
       -- already on its way, on the host's own thread (Victor 25/11).
       if state == "loading" then
-        lines[#lines + 1] = dim("  loading limits\226\128\166")
+        blk[#blk + 1] = dim("  loading limits\226\128\166")
       elseif state == "failed" and problem then
-        lines[#lines + 1] = dim("  limits: " .. problem)
+        blk[#blk + 1] = dim("  limits: " .. problem)
       else
-        lines[#lines + 1] = dim("  limits: asking the provider\226\128\166")
+        blk[#blk + 1] = dim("  limits: asking the provider\226\128\166")
       end
     elseif tonumber(age) then
       -- The rows above are a reading, not a measurement taken now: say how old it is, so a bar on the
       -- screen mid-run cannot be read as this second's allowance.
-      lines[#lines + 1] = dim("  " .. M.age_text(age))
+      blk[#blk + 1] = dim("  " .. M.age_text(age))
     end
-    ::continue_provider::
+    blocks[#blocks + 1] = blk
+    ::continue_provider_done::
+  end
+  for _, row in ipairs(M.side_by_side(blocks, per_row, column_width)) do lines[#lines + 1] = row end
+  for _, blk in ipairs(trailing) do
+    lines[#lines + 1] = ""
+    for _, row in ipairs(blk) do lines[#lines + 1] = row end
   end
   return lines
 end

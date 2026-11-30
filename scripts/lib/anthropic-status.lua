@@ -16,7 +16,11 @@ local page = table.concat(status.session_lines(session, {}), "\n")
 print(page)
 ok(page:find("anthropic  (in use)", 1, true) ~= nil, "the page names anthropic in use")
 ok(page:find("opencode-go  (in use)", 1, true) == nil, "and not opencode-go")
-ok(page:find("limits: not reported by this provider", 1, true) ~= nil, "it says plainly the subscription's limits are not reported")
+-- THE SUBSCRIPTION'S WINDOWS (29/11): this said "limits: not reported by this provider"; every reply carries
+-- anthropic-ratelimit-unified-5h/7d-* (measured), the stub sends them, and the page draws both windows.
+ok(page:find("limits: not reported", 1, true) == nil, "the subscription's limits are no longer called unreported")
+ok(page:find("5h", 1, true) ~= nil and page:find("12%", 1, true) ~= nil, "the 5h window the reply reported (12%)")
+ok(page:find("7d", 1, true) ~= nil and page:find("34%", 1, true) ~= nil, "the 7d window the reply reported (34%)")
 -- The mid-run snapshot (the console draws it while a turn runs) names the provider too.
 local snapshot = table.concat(status.session_lines(session, { cached = true, limits_marker = true }), "\n")
 ok(snapshot:find("anthropic  (in use)", 1, true) ~= nil, "the mid-run snapshot names anthropic in use")
