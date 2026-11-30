@@ -44,18 +44,23 @@ case $rc in
   3) full=1; say "an unaccounted change: every row and check runs ($(grep -v '^#' "$work/required" | head -1))" ;;
   *) full=1; say "required-rows exit $rc ($(head -1 "$work/required.err")): every row and check runs" ;;
 esac
+# Every fast.sh here runs under the no-progress watchdog (scripts/no-progress-watchdog.sh, WA_STALL_S): a run whose
+# output stops for that long is stopped by process group and names where (30/11: a full run sat 50 min unseen).
+# Resolved from THIS tree: the base tree is main's, which may not have the script yet.
+wd="$(pwd)/scripts/no-progress-watchdog.sh"
 if [ "$full" = 0 ] && ! node scripts/lib/ship-select.mjs --fast scripts/fast.sh --required "$work/required" --paths "${paths[@]}" \
     > "$work/checks" 2> "$work/select.err"; then
   full=1; say "ship-select failed ($(tail -1 "$work/select.err")): every check runs"
 fi
 if [ "$full" = 0 ]; then
   say "$(wc -l < "$work/rows" | tr -d ' ') Lua row(s) + core rows, $(head -1 "$work/select.err" | sed 's/^ship-select: //')"
-  WA_FAST_ROWS="$work/rows" WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/here.json" bash scripts/fast.sh; code=$?
+  WA_FAST_ROWS="$work/rows" WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/here.json" bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
 else
-  WA_FAST_RESULT="$work/here.json" bash scripts/fast.sh; code=$?
+  WA_FAST_RESULT="$work/here.json" bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
 fi
 if [ "$code" = 0 ]; then say "green in $(( $(date +%s) - started ))s"; exit 0; fi
 if [ "$code" = 3 ]; then say "the machine could not run the checks (exit 3)"; exit 3; fi
+if [ "$code" = 124 ]; then say "fast.sh stopped printing for ${WA_STALL_S:-900} s and was stopped (see the STALLED line)"; echo "SHIP-FAIL stalled (no progress; the STALLED line above names where)"; exit 1; fi
 
 # The names that failed here, by section.
 node -e '
@@ -86,7 +91,7 @@ else
   git worktree add --detach -q "$base_tree" "$basecommit" 2>/dev/null || { say "cannot make a worktree of $base"; exit 1; }
 fi
 ( cd "$base_tree" && WA_FAST_ROWS="$work/failed.rows" WA_FAST_CHECKS="$work/failed.checks" WA_FAST_RESULT="$work/base.json" \
-    bash scripts/fast.sh ) > "$work/base.log" 2>&1
+    bash "$wd" --name ship-check-base -- bash scripts/fast.sh ) > "$work/base.log" 2>&1
 node -e '
   const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
   for (const c of r.checks || []) if (c.status === "fail") console.log(c.section + "\t" + c.name);
@@ -115,9 +120,9 @@ if [ -n "$suspects" ]; then
   printf '%s' "$suspects" | awk -F'\t' '$1=="checks"{print $2}' > "$work/s.checks"
   printf '%s' "$suspects" | awk -F'\t' '$1!="lua" && $1!="checks" && $2!=""{print $2}' > "$work/s.other"
   say "confirming $(printf '%s' "$suspects" | grep -c .) name(s): once more alone here and once more on main"
-  WA_FAST_JOBS=1 WA_FAST_ROWS="$work/s.rows" WA_FAST_CHECKS="$work/s.checks" WA_FAST_RESULT="$work/here2.json" bash scripts/fast.sh > "$work/here2.log" 2>&1
+  WA_FAST_JOBS=1 WA_FAST_ROWS="$work/s.rows" WA_FAST_CHECKS="$work/s.checks" WA_FAST_RESULT="$work/here2.json" bash "$wd" --name ship-check-confirm -- bash scripts/fast.sh > "$work/here2.log" 2>&1
   ( cd "$base_tree" && WA_FAST_JOBS=1 WA_FAST_ROWS="$work/s.rows" WA_FAST_CHECKS="$work/s.checks" WA_FAST_RESULT="$work/base2.json" \
-      bash scripts/fast.sh ) > "$work/base2.log" 2>&1
+      bash "$wd" --name ship-check-confirm-base -- bash scripts/fast.sh ) > "$work/base2.log" 2>&1
   fails_of() { node -e '
     const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
     for (const c of r.checks || []) if (c.status === "fail") console.log(c.section + "\t" + c.name);
