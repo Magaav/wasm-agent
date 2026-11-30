@@ -1272,6 +1272,10 @@ WA_BIN="$bin" check health-waiting-on-op bash scripts/test-health-waiting-on-op.
 # step and no pid proof. wa-serve.service and the real node are never named or touched. The row needs
 # `wa-sentinel` beside the binary, and says so by name (a skip) when the gate did not build it.
 WA_BIN="$bin" check sentinel-recover-unit bash scripts/test-sentinel-recover-unit.sh
+# THE RUNNING SUBAGENT CHILD (24/11) - the bound's named limit: a child in flight used to hold the deploy until it
+# ended, unnamed. A real node, a REAL child on the runtime's own thread, the real sentinel binary, and the node's
+# own tick giving the paused run back. ~35 s, most of it the stub model's deliberate delay.
+WA_BIN="$bin" check deploy-child bash scripts/test-deploy-child.sh
 # fast.sh runs under set -u: every incremented counter is initialised (test-fast-counters.sh).
 check fast-counters bash scripts/test-fast-counters.sh
 check install-front-door bash scripts/test-install.sh

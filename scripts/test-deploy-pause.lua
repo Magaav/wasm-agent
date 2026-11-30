@@ -75,8 +75,57 @@ ok(first.text:find("deploy pending", 1, true) ~= nil, "the turn's ending names t
 local second = pause.at_boundary(self, "do the thing", opts)
 ok(second == nil and #scheduled == 1, "one run pauses once, never twice", #scheduled)
 
-local child = { session_id = "22222222-3333-4444-5555-666666666666", user = "master", subagent = true }
-ok(pause.at_boundary(child, "child work", opts) == nil, "a subagent never pauses: its parent owns the continuation")
+-- 4b. THE CHILD (24/11). The rule this replaces was "a subagent never pauses: its parent owns the continuation" -
+-- true of the PARK, false of a deploy: MEASURED (the follow-up of deploy-never-starved, re-measured 24/11 02:39Z on a
+-- stub node) a request waited behind ONE running child, `status` said `(no session named)  1 subagent(s) running, 0
+-- queued`, and past its bound it could neither proceed nor be failed. A child pauses at its own step boundary too;
+-- what differs is who keeps the promise - the RUNTIME that started it, from the child's own session.
+local child_scheduled = 0
+local child_notes = 0
+local child_opts = {
+  now = now,
+  read = function() return pause.decode(marker(), now) end,
+  schedule = function() child_scheduled = child_scheduled + 1; return { wake = { id = "must-not-exist" } } end,
+  notes = function() child_notes = child_notes + 1 end,
+  no_record = true,
+}
+local child = { session_id = "22222222-3333-4444-5555-666666666666", user = "master", subagent = { id = "explore" } }
+local paused_child = pause.at_boundary(child, "child work", child_opts)
+ok(paused_child ~= nil and paused_child.child == true, "a running child pauses when a deploy is waiting")
+ok(child_scheduled == 0, "a child schedules NO turn wake: the runtime that started it keeps that promise", child_scheduled)
+ok(child_notes == 1, "and the child's own session gets the checkpoint", child_notes)
+ok(type(paused_child.resume_prompt) == "string" and paused_child.resume_prompt:find("child work", 1, true) ~= nil,
+  "the continuation carries the child's own task", tostring(paused_child.resume_prompt))
+ok(paused_child.resume_prompt:find("SAME child run", 1, true) ~= nil,
+  "and says it is the same run continued, not a new task", tostring(paused_child.resume_prompt))
+ok(paused_child.text:find("deploy pending", 1, true) == 1, "the pause sentence keeps the deploy prefix", paused_child.text)
+ok(paused_child.text:find("gives the same run back", 1, true) ~= nil,
+  "and says who gives it back", paused_child.text)
+ok(not pause.is_refusal(paused_child.text),
+  "a child's pause is a PAUSE, not a refusal (the same rule a turn's own pause has: chat.lua tells them apart)",
+  paused_child.text)
+ok(child.deploy_pause ~= nil and child.deploy_pause_resume == paused_child.resume_prompt,
+  "the run remembers the pause and its continuation (wa_subagent_run reports state=paused from this)")
+ok(pause.at_boundary(child, "child work", child_opts) == nil, "one child run pauses once, never twice")
+
+-- A REQUEST THAT IS ONLY WAITING pauses a child too, unlike an operator's turn (which finishes its step first).
+local waiting_child = { session_id = "55555555-6666-7777-8888-999999999999", user = "master", subagent = {} }
+local waiting_pause = pause.at_boundary(waiting_child, "child work", {
+  now = now, read = function() return nil end,
+  read_request = function() return { to = "8082b42e1111", id = "1795341684727384607-2971842", since = now - 30,
+    source = "request", bound_seconds = 900 } end,
+  schedule = function() error("a child must not schedule a turn wake") end,
+  notes = function() end, no_record = true })
+ok(waiting_pause ~= nil, "a request that is only WAITING pauses a child (work has no reader to be considerate of)")
+ok(waiting_pause.text:find("deploy waiting", 1, true) == 1, "and it says waiting, not installing", waiting_pause.text)
+ok(waiting_pause.text:find("waiting for the install of 8082b42e1111", 1, true) ~= nil, "naming the commit that is coming")
+ok(pause.is_refusal(waiting_pause.text), "and the waiting form is the one the runner's own guard recognises", waiting_pause.text)
+
+-- Nothing waiting: the child keeps working, and nothing is written or scheduled.
+ok(pause.at_boundary({ session_id = "66666666-7777-8888-9999-aaaaaaaaaaaa", user = "master", subagent = {} },
+  "child work", { now = now, read = function() return nil end, read_request = function() return nil end,
+    schedule = function() error("must not schedule") end, notes = function() error("must not write") end }) == nil,
+  "a child with nothing waiting keeps working")
 
 -- 5. A wake that cannot be scheduled is said out loud, never swallowed.
 local refused = pause.at_boundary({ session_id = "33333333-4444-5555-6666-777777777777", user = "master" },

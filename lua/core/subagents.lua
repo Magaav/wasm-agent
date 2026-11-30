@@ -704,6 +704,15 @@ function M.control(args, ctx)
   ctx = derive_ctx(ctx)
   local action = tostring(args.action or "list")
   if action=='orchestration_mode' then return dofile('lua/core/orchestration_mode.lua').control(args,ctx) end
+  -- GIVING A PAUSED CHILD BACK (24/11). Owned by the NODE, never by a model or a client: the completion outbox calls
+  -- it from the node's own tick, once nothing waits for a deploy (`lua/core/completions.lua`). The child's session is
+  -- not the caller's - it is the run the runtime admitted - so the identity that reaches the host is the PARENT
+  -- session that owns the child, checked again there (`in_session_tree`).
+  if action=='resume' then
+    if ctx.subagent then return { error = 'subagent_recursion_forbidden' } end
+    return json.decode(host.subagent('resume', json.encode({
+      owner_user = ctx.user_id, session = ctx.session_id, id = tostring(args.id or args.subagent_id or '') })))
+  end
   if ctx.subagent then
     -- A child has no subagents of its own and may not inspect or control any.
     return { error = "subagent_recursion_forbidden" }
@@ -978,9 +987,29 @@ function wa_subagent_run(receipt_json)
   if tostring(receipt.context or "") ~= "" then
     prompt = prompt .. "\n\nContext:\n" .. tostring(receipt.context)
   end
+  -- A CHILD THE RUNTIME IS GIVING BACK (24/11): this run paused at a step boundary for a node install and the swap
+  -- is over. The continuation prompt says so - the same run, its own session's transcript, re-establish the real
+  -- state first - instead of the original task text, which would read as a fresh start (lua/core/deploy_pause.lua,
+  -- `child_resume_prompt`).
+  local resume = receipt.resume
+  if type(resume) == "table" and type(resume.prompt) == "string" and resume.prompt ~= "" then
+    prompt = resume.prompt
+  end
   local ran, reply = pcall(child.run, child, prompt, {})
   if not ran then
     return report("failed", { error = redact.text(tostring(reply)), session_id = receipt.session_id })
+  end
+  -- A PAUSED CHILD IS NOT A CHILD THAT ANSWERED (24/11). `deploy_pause.child_boundary` ended this run at its own
+  -- step because the node is waiting for, or installing, a build. The reply is that sentence, not a result: report
+  -- `paused` with the resume prompt and NO `reply`, so the runtime keeps the run resumable and the parent's
+  -- `await` answers "paused" instead of accepting the pause sentence as the work.
+  if child.deploy_pause then
+    return report("paused", {
+      note = redact.text(tostring(reply or "")),
+      resume = { prompt = tostring(child.deploy_pause_resume or prompt),
+        since = tonumber(child.deploy_pause.since), source = child.deploy_pause.source or "install" },
+      session_id = receipt.session_id,
+    })
   end
   reply = tostring(reply or "")
   local truncated = false

@@ -1700,6 +1700,11 @@ WA_BIN="$BIN" gate_run bash scripts/test-lua-interface.sh
 # idempotent) has its own row; the shell row above proves the same through the real start path.
 GATE_ROOT="$GATE_ROOT" WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-version-repair.lua" "$BIN" --db "$DB.version-repair" | grep 'version repair ok'
 WA_BIN="$BIN" gate_run bash scripts/test-deploy-bound.sh
+# THE RUNNING SUBAGENT CHILD (24/11): the named limit of the two rows above. A child in flight held the deploy for
+# as long as it ran and the bound could not pass over it (its holder named no session), and a swap over a running
+# child lost its work. One scratch home and ledger: a real node, a REAL child on the runtime's own thread, the real
+# sentinel binary, a fake installer, and the node's own placement tick giving the paused run back afterwards.
+WA_BIN="$BIN" gate_run bash scripts/test-deploy-child.sh
 # The installer's own pause marker is the other half of the same signal: its bytes, its atomic write and its
 # clear (`scripts/lib/deploy-signal.sh`). Its reader's judgement is the Lua row above.
 gate_run bash scripts/test-deploy-signal.sh

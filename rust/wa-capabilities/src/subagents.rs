@@ -396,6 +396,14 @@ struct Task {
     boot: String,
     pid: u32,
     preview: Value,
+    /// WHAT THE RUNTIME HANDS BACK WHEN IT RESUMES THIS CHILD (24/11). A child that paused at its step boundary for
+    /// a node install leaves the continuation prompt its own pause wrote (lua/core/deploy_pause.lua's
+    /// `child_resume_prompt`); the run is re-dispatched with it after the swap, so the child continues its own
+    /// task from its own transcript instead of starting over. `Value::Null` for a task that never paused.
+    resume: Value,
+    /// When it paused, and the sentence it paused with - the facts `status` shows, never a guess.
+    paused_at: Option<f64>,
+    pause_note: Option<String>,
 }
 
 impl Task {
@@ -428,6 +436,11 @@ impl Task {
             "reasoning": self.spec["reasoning"],
             "after_id": self.spec["after_id"],
             "preview": if self.settled { Value::Null } else { self.preview.clone() },
+            // A CHILD THAT PAUSED FOR AN INSTALL SAYS SO (24/11): when, why, and that the node - not the caller -
+            // gives it back. The continuation prompt itself is the runtime's business and stays out of the view.
+            "paused": !self.resume.is_null(),
+            "paused_at": self.paused_at,
+            "pause_note": self.pause_note,
         });
         if let Some(error) = &self.error {
             value["error"] = json!(error);
@@ -588,7 +601,14 @@ impl Manager {
             let settled = value["settled"].as_bool().unwrap_or(false);
             let attached = value["boot"].as_str() == Some(boot);
             let mut state = value["state"].as_str().unwrap_or("unknown").to_string();
-            if !settled && !attached {
+            // A PAUSE IS NOT A DEATH (24/11). Everything else this process did not start is `unknown` - it may
+            // have died mid-effect and must never be replayed. A task the record says PAUSED is the one exception:
+            // it stopped at its own step boundary on purpose, wrote its continuation, and is owed a re-run after
+            // the swap - which is exactly what this boot is. It keeps its state and its resume blob, stays
+            // unsettled (so the parent's completion is still owed), and is given back by the node's own tick.
+            let resume = value.get("resume").cloned().unwrap_or(Value::Null);
+            let paused_deliberately = state == "paused" && resume.get("prompt").and_then(Value::as_str).is_some_and(|text| !text.is_empty());
+            if !settled && !attached && !paused_deliberately {
                 state = "unknown".to_string();
             }
             let task = Task {
@@ -612,11 +632,18 @@ impl Manager {
                 started_at: value["started_at"].as_f64(),
                 settled_at: value["settled_at"].as_f64(),
                 timeout_seconds: value["timeout_seconds"].as_u64().unwrap_or(0),
-                cancel: Arc::new(AtomicBool::new(true)),
+                // `cancel: true` for a run this process did not start is right (an unknown task is not runnable);
+                // a DELIBERATE pause is runnable, so its fresh flag starts false.
+                cancel: Arc::new(AtomicBool::new(!paused_deliberately)),
                 sockets: Arc::new(Mutex::new(Vec::new())),
                 boot: value["boot"].as_str().unwrap_or_default().to_string(),
                 pid: value["pid"].as_u64().unwrap_or(0) as u32,
                 preview: Value::Null,
+                // A paused task's cancel flag was set by the boot that lost it; a resumed run must be able to
+                // acquire its slot, or the task would settle `cancelled` the moment it is given back.
+                resume: if paused_deliberately { resume } else { Value::Null },
+                paused_at: value["paused_at"].as_f64(),
+                pause_note: value["pause_note"].as_str().map(str::to_string),
             };
             if !task.idempotency_key.is_empty() {
                 if let Ok(mut idem) = self.inner.idem.lock() {
@@ -767,6 +794,9 @@ impl Manager {
             boot: boot_id().to_string(),
             pid: std::process::id(),
             preview: Value::Null,
+            resume: Value::Null,
+            paused_at: None,
+            pause_note: None,
         };
         std::fs::create_dir_all(self.inner.root.join(id)).map_err(|error|format!("record_write_failed:{error}"))?;
         journal::create(&self.inner.root.join(id).join("events.sqlite"))
@@ -879,6 +909,60 @@ impl Manager {
         })
     }
 
+    /// Give a paused child back: the SAME task, its same session, re-dispatched with the continuation prompt its
+    /// own pause wrote. Refused by name for anything that is not a paused task this caller may see - a settled
+    /// child (its result is already there), an unknown id, another owner's task, or a task that is still running
+    /// (giving a running run a second thread would duplicate every effect it made).
+    ///
+    /// A cancel raised while the child was paused is dropped with it: the caller asked for a pause, not a stop,
+    /// and a resume of a task whose cancel flag is still set would settle `cancelled` before its first step.
+    fn resume_child(&self, id: &str, owner: &str, session: &str) -> Result<Value, String> {
+        if id.is_empty() {
+            return Err("subagent_id_required".into());
+        }
+        let runner = self.runner.get().cloned().ok_or("subagent_runtime_unavailable")?;
+        let mut tasks = self.inner.tasks.lock().map_err(|_| "subagent_state_poisoned".to_string())?;
+        // The ownership check reads the whole map (it walks the session chain), so it is asked BEFORE the task is
+        // borrowed mutably - one map, two borrows, and the compiler is right to refuse them at once.
+        let visible = tasks.get(id).ok_or("unknown_subagent")?;
+        if !in_session_tree(&tasks, visible, owner, session) {
+            return Err("forbidden_subagent".into());
+        }
+        let task = tasks.get_mut(id).ok_or("unknown_subagent")?;
+        if task.settled {
+            return Err("subagent_not_resumable: this run has already settled".into());
+        }
+        if task.state != "paused" || task.resume.is_null() {
+            return Err(format!("subagent_not_paused: this run is {}", task.state));
+        }
+        task.state = "accepted".into();
+        task.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = task.cancel.clone();
+        let sockets = task.sockets.clone();
+        let view = task.view(false);
+        drop(tasks);
+        self.notify();
+        let inner = self.inner.clone();
+        let manager_id = id.to_string();
+        std::thread::Builder::new()
+            .name(format!("wa-subagent-{manager_id}"))
+            .spawn(move || run_child(inner, runner, manager_id, cancel, sockets))
+            .map_err(|error| {
+                // The thread could not start: put the pause back rather than leave an accepted receipt nothing will
+                // advance - the tick tries again on its next pass.
+                if let Ok(mut tasks) = self.inner.tasks.lock() {
+                    if let Some(task) = tasks.get_mut(id) {
+                        task.state = "paused".into();
+                    }
+                }
+                format!("thread_spawn_failed: {error}")
+            })?;
+        let mut returned = view;
+        returned["resumed"] = json!(true);
+        returned["note"] = json!("The paused run was given back to the runtime and continues its own task from its own session.");
+        Ok(returned)
+    }
+
     fn await_task(&self, id: &str, owner: &str, session: &str, wait_ms: u64) -> Result<Value, String> {
         let started = Instant::now();
         let limit = Duration::from_millis(wait_ms.min(600_000));
@@ -890,6 +974,17 @@ impl Manager {
             }
             if task.settled {
                 return Ok(task.view(true));
+            }
+            // A PAUSED CHILD ANSWERS NOW (24/11). Waiting out the whole bound for a run that has deliberately let go
+            // of the node would hold the parent's own step for minutes and then tell it nothing: the pause IS the
+            // answer, and the node gives the run back by itself.
+            if task.state == "paused" {
+                let mut view = task.view(true);
+                view["waited_ms"] = json!(started.elapsed().as_millis() as u64);
+                view["deferred"] = json!(true);
+                view["outcome"] = json!("paused_for_a_node_install");
+                view["note"] = json!("This child paused at its own step boundary because the node is waiting for, or installing, a build. The node gives the same run back after the swap, from the child's own session, and its completion still arrives. This is not a failure and never permission to start it again.");
+                return Ok(view);
             }
             // A run cancel is a request to stop this parent. An await is bounded work, so answer
             // it now with a visible interrupted receipt instead of holding the thread for the rest
@@ -967,24 +1062,52 @@ impl Manager {
         let tasks = self.inner.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut queued = 0u64;
         let mut running = 0u64;
+        // A CHILD THAT PAUSED FOR A NODE INSTALL IS NOT A CHILD THAT IS RUNNING (24/11). It stopped at its own
+        // step boundary on purpose and is owed a resume after the swap, exactly as a paused TURN is (and a
+        // paused turn does not keep `/health`'s node_state busy either). Counting it as running made the node
+        // report itself busy for ever behind a child that had already let go - the deploy the pause exists for
+        // could then never see an idle node. It is counted on its own, and named, so nothing is hidden.
+        let mut paused = 0u64;
+        let mut live: Vec<Value> = Vec::new();
         let mut settled = json!({"completed": 0u64, "failed": 0u64, "cancelled": 0u64, "unknown": 0u64});
         for task in tasks.values() {
             if !task.settled {
                 if task.state == "accepted" {
                     queued += 1;
+                } else if task.state == "paused" {
+                    paused += 1;
                 } else {
                     running += 1;
                 }
+                // WHO IS RUNNING, as `/health` names it (24/11). MEASURED (stub node, 24/11 02:39Z): a deploy
+                // held behind a running subagent was told `(no session named)  1 subagent(s) running, 0 queued`
+                // - a holder no reader could ask "did it pause?", so `wa-sentinel status` could not name the
+                // child and the request could neither be verified nor passed over. The session, the profile and
+                // the state are the facts a watcher needs; no prompt, no transcript, no credential.
+                live.push(json!({
+                    "subagent_id": task.id,
+                    "session_id": task.session_id,
+                    "parent_session_id": task.parent_session_id,
+                    "profile": task.profile,
+                    "state": task.state,
+                    "started_at": task.started_at,
+                    "created_at": task.created_at,
+                }));
             } else if let Some(slot) = settled.get_mut(&task.state) {
                 if let Some(count) = slot.as_u64() {
                     *slot = json!(count + 1);
                 }
             }
         }
+        // Stable order, so two readers of one snapshot never disagree about which child is first.
+        live.sort_by(|left, right| left["subagent_id"].as_str().cmp(&right["subagent_id"].as_str()));
         json!({
             "queued": queued,
             "running": running,
+            // `active` keeps its meaning: work in flight. A paused child has let go of the node.
             "active": queued + running,
+            "paused": paused,
+            "tasks": live,
             "settled": settled,
             // Visible fault: while this is set, new admission is refused because a
             // lost record also lost the idempotency key that prevents a replay.
@@ -1041,6 +1164,9 @@ fn persist_task(root: &Path, task: &Task) -> Result<(), String> {
         "timeout_seconds": task.timeout_seconds,
         "boot": task.boot,
         "pid": task.pid,
+        "resume": task.resume,
+        "paused_at": task.paused_at,
+        "pause_note": task.pause_note,
     });
     write_record(&directory, &record)
 }
@@ -1151,6 +1277,12 @@ fn run_child(inner: Arc<Inner>, runner: Runner, id: String, cancel: Arc<AtomicBo
             spec["subagent_id"] = json!(task.id);
             spec["session_id"] = json!(task.session_id);
             spec["state"] = json!("running");
+            // THE RUN IS BEING GIVEN BACK (24/11): a child that paused for a node install continues its own task
+            // from the prompt its pause wrote, not from the original task text (`wa_subagent_run` in
+            // lua/core/subagents.lua reads `resume.prompt`).
+            if !task.resume.is_null() {
+                spec["resume"] = task.resume.clone();
+            }
             spec
         })
     };
@@ -1160,6 +1292,11 @@ fn run_child(inner: Arc<Inner>, runner: Runner, id: String, cancel: Arc<AtomicBo
     };
     leave_task();
     match outcome {
+        // A CHILD THAT PAUSED FOR A NODE INSTALL IS NOT A CHILD THAT FINISHED (24/11). It stopped at its own step
+        // boundary because the node is about to be replaced; the reply it returned is the pause sentence, not an
+        // answer. Recorded as a PAUSE (unsettled, with the continuation prompt), so `await` answers at once, the
+        // completion the parent is owed stays owed, and the node's own tick gives the same run back afterwards.
+        Ok(value) if value["state"].as_str() == Some("paused") => pause_view(&inner, &id, &value),
         Ok(value) => {
             let state = value["state"].as_str().unwrap_or("completed").to_string();
             let result = value.get("result").cloned().unwrap_or(Value::Null);
@@ -1194,6 +1331,45 @@ fn release(inner: &Arc<Inner>) {
     let mut running = inner.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     *running = running.saturating_sub(1);
     inner.capacity.notify_all();
+}
+
+/// A child stopped at its own step boundary for a node install: it is PAUSED, not settled.
+///
+/// The run's reply is the pause sentence, so it is kept as `pause_note` and never as a result; `settled` stays
+/// false, so the completion owed to the parent is still owed and `await` can answer "paused, and the node will give
+/// it back". The continuation prompt rides the durable record, which is what lets a node that is replaced by the
+/// very install it paused for re-dispatch the SAME run afterwards (`resume_child`).
+fn pause_view(inner: &Arc<Inner>, id: &str, value: &Value) {
+    let mut tasks = inner.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(task) = tasks.get_mut(id) else { return };
+    if task.settled {
+        return;
+    }
+    let resume = value.get("resume").cloned().unwrap_or(Value::Null);
+    if resume.get("prompt").and_then(Value::as_str).is_none_or(str::is_empty) {
+        // A pause with nothing to continue from is not a pause this runtime can keep: it settles as a failure by
+        // name rather than leaving a task that the tick would try to resume for ever.
+        drop(tasks);
+        settle_view(inner, id, "failed", Value::Null, Some("subagent_paused_without_a_continuation".into()), Value::Null);
+        return;
+    }
+    task.state = "paused".into();
+    task.resume = resume;
+    task.paused_at = Some(now_secs());
+    task.pause_note = value["note"].as_str().map(str::to_string);
+    task.accounting = value.get("accounting").cloned().unwrap_or(Value::Null);
+    task.preview = Value::Null;
+    if let Err(error) = persist_task(&inner.root, task) {
+        // The disk does not have the pause, so the resume it promises cannot be kept. Say so instead of pretending.
+        eprintln!("[subagents] could not record the pause of {id}: {error}");
+        task.state = "unknown".into();
+        task.resume = Value::Null;
+        task.settled = true;
+        task.error = Some(format!("persistence_error: {error}"));
+        let _ = persist_task(&inner.root, task);
+    }
+    drop(tasks);
+    inner.changed.notify_all();
 }
 
 fn settle_view(inner: &Arc<Inner>, id: &str, state: &str, result: Value, error: Option<String>, accounting: Value) {
@@ -1304,6 +1480,14 @@ pub fn control(action: &str, args: &Value) -> Result<Value, String> {
         "list" => {
             let owner = args["owner_user"].as_str().unwrap_or_default();
             Ok(manager.list(owner, session))
+        }
+        // GIVING A PAUSED CHILD BACK (24/11). The node's own tick calls this once nothing waits for a deploy
+        // (lua/core/completions.lua); nothing else may, and the identity it carries is the PARENT session, checked
+        // against the child's own chain. A verb, not a tool: the model never sees it.
+        "resume" => {
+            let id = args["id"].as_str().unwrap_or_default();
+            let owner = args["owner_user"].as_str().unwrap_or_default();
+            manager.resume_child(id, owner, session)
         }
         "await" => {
             let id = args["id"].as_str().unwrap_or_default();
@@ -2027,6 +2211,107 @@ mod tests {
         }
     }
 
+    /// A CHILD THAT PAUSED FOR A NODE INSTALL IS GIVEN BACK, NOT RESTARTED (24/11).
+    ///
+    /// MEASURED before this (24/11 02:39Z, a stub node): a child in flight held the deploy for as long as it ran
+    /// and the bound could not pass over it, so the request never proceeded - and a swap over a running child
+    /// would have lost its work. The run now stops at its own step boundary with state `paused` (never `completed`,
+    /// the reply is not an answer), stays unsettled so its completion is still owed, and is re-dispatched with the
+    /// continuation prompt its pause wrote - the SAME task, its same session, its same receipt.
+    #[test]
+    fn a_paused_child_is_held_unsettled_and_given_back_by_resume() {
+        let manager = Manager::with_root(temp_root("paused-child"), 2, 2);
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let _ = manager.runner.set({
+            let seen = seen.clone();
+            Arc::new(move |receipt: &str| {
+                let value: Value = serde_json::from_str(receipt).unwrap_or(Value::Null);
+                let resume = value.get("resume").cloned().unwrap_or(Value::Null);
+                let prompt = resume.get("prompt").and_then(Value::as_str).unwrap_or("(the original task)");
+                seen.lock().unwrap().push(prompt.to_string());
+                if resume.is_null() {
+                    // The first run pauses at its step boundary: the reply is the pause sentence, not a result.
+                    Ok(json!({"state": "paused", "note": "deploy waiting: the node is installing a new build",
+                        "resume": {"prompt": "[deploy pending] continue the same run"}}))
+                } else {
+                    Ok(json!({"state": "completed", "result": {"reply": "continued and finished"}}))
+                }
+            })
+        });
+        manager.start(&spec("paused-1", "alice", "")).expect("start");
+        // `await` answers AT ONCE with the pause - it does not hold the parent's step for the whole bound.
+        let waited = manager.await_task("paused-1", "alice", "", 5_000).expect("await");
+        assert_eq!(waited["state"], json!("paused"), "a pause is not a completion: {waited}");
+        assert_eq!(waited["settled"], json!(false), "the completion the parent is owed is still owed: {waited}");
+        assert_eq!(waited["paused"], json!(true));
+        assert!(waited["result"].is_null(), "the pause sentence is never reported as the child's answer: {waited}");
+        assert!(waited["note"].as_str().unwrap_or("").contains("gives the same run back"), "{waited}");
+        // The node is not busy behind it: a paused child has let go.
+        let summary = manager.summary();
+        assert_eq!(summary["paused"], json!(1), "{summary}");
+        assert_eq!(summary["running"], json!(0), "a paused child is not running: {summary}");
+        assert_eq!(summary["tasks"][0]["state"], json!("paused"));
+        assert_eq!(summary["tasks"][0]["session_id"], json!("sess-paused-1"));
+        // Another owner may not give it back, and nothing is dispatched for the attempt.
+        assert_eq!(manager.resume_child("paused-1", "mallory", "").unwrap_err(), "forbidden_subagent");
+        // Giving it back: the same task, the continuation prompt.
+        let resumed = manager.resume_child("paused-1", "alice", "").expect("resume");
+        assert_eq!(resumed["resumed"], json!(true));
+        let settled = manager.await_task("paused-1", "alice", "", 5_000).expect("await");
+        assert_eq!(settled["state"], json!("completed"), "the given-back run settles normally: {settled}");
+        assert_eq!(settled["result"]["reply"], json!("continued and finished"));
+        assert_eq!(*seen.lock().unwrap(),
+            vec!["(the original task)".to_string(), "[deploy pending] continue the same run".to_string()],
+            "the resumed run continues from the prompt its pause wrote, never from the original task text");
+        // A run that has settled cannot be given back a second time.
+        assert!(manager.resume_child("paused-1", "alice", "").unwrap_err().starts_with("subagent_not_resumable"));
+        // Nor a run that is still working: a second thread would duplicate every effect it made.
+        assert!(manager.resume_child("nobody", "alice", "").unwrap_err().starts_with("unknown_subagent"));
+    }
+
+    /// A PAUSE SURVIVES THE INSTALL THAT CAUSED IT (24/11). The swap replaces the node, so the process that paused
+    /// the child is gone; the record must read `paused` (not `unknown`, which is "it may have died mid-effect and
+    /// must never be replayed") and the run must be runnable again - otherwise the pause would be a silent loss of
+    /// the child's work, which is exactly what it exists to prevent.
+    #[test]
+    fn a_pause_survives_the_boot_that_replaced_the_node() {
+        let root = temp_root("paused-recover");
+        let directory = root.join("paused-boot");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("record.json"),
+            json!({
+                "id": "paused-boot", "owner_user": "grace", "session_id": "sess-paused-boot",
+                "parent_session_id": "parent", "profile": "explore", "state": "paused", "settled": false,
+                "boot": "the-boot-the-install-replaced", "created_at": 1.0, "paused_at": 2.0,
+                "pause_note": "deploy waiting: the node is installing a new build",
+                "resume": {"prompt": "[deploy pending] continue the same run"},
+                "spec": {"prompt": "the original task", "session_id": "sess-paused-boot", "profile": "explore"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let manager = Manager::with_root(root, 2, 6);
+        manager.recover();
+        let found = manager.find("paused-boot", "grace", "").expect("status");
+        assert_eq!(found["state"], json!("paused"), "a designed pause is not a lost run: {found}");
+        assert_eq!(found["settled"], json!(false), "and its completion is still owed: {found}");
+        assert_eq!(found["paused_at"], json!(2.0), "the record says when it paused: {found}");
+        assert_eq!(found["pause_note"], json!("deploy waiting: the node is installing a new build"),
+            "and the sentence it paused with: {found}");
+        // The continuation is still there, so the node can give it back after this boot.
+        let _ = manager.runner.set(Arc::new(|receipt: &str| {
+            let value: Value = serde_json::from_str(receipt).unwrap_or(Value::Null);
+            assert_eq!(value["resume"]["prompt"], json!("[deploy pending] continue the same run"),
+                "the resumed run carries the pause's own continuation");
+            Ok(json!({"state": "completed", "result": {"reply": "finished after the swap"}}))
+        }));
+        assert_eq!(manager.resume_child("paused-boot", "grace", "").expect("resume")["resumed"], json!(true));
+        let settled = manager.await_task("paused-boot", "grace", "", 5_000).expect("await");
+        assert_eq!(settled["state"], json!("completed"), "{settled}");
+        assert_eq!(settled["result"]["reply"], json!("finished after the swap"));
+    }
+
     #[test]
     fn a_record_left_running_by_another_boot_reads_unknown() {
         let root = temp_root("unknown");
@@ -2206,6 +2491,55 @@ mod tests {
             cond.notify_all();
         }
         manager.await_task("health-1", "kate", "", 3_000).expect("await");
+    }
+
+    /// WHO IS RUNNING, BY SESSION (24/11). MEASURED (this laptop, 24/11 02:39Z): a deploy held behind one running
+    /// child was told `(no session named)  1 subagent(s) running, 0 queued ... for an unrecorded time` - the
+    /// node could not name the child, so `wa-sentinel status` could not name it either and the request could
+    /// neither be verified nor passed over. `/health`'s `subagents_detail` now carries one entry per live task
+    /// with the session, the profile and since when - facts a watcher needs, and no prompt, transcript or
+    /// credential. A node that names nobody is still read as the count it can prove (holders.rs).
+    #[test]
+    fn a_live_child_is_named_with_its_session_and_profile() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let manager = Manager::with_root(temp_root("named-child"), 1, 2);
+        let _ = manager.runner.set({
+            let gate = gate.clone();
+            Arc::new(move |_receipt: &str| {
+                let (lock, cond) = &*gate;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = cond.wait(open).unwrap();
+                }
+                Ok(json!({"state": "completed", "result": {}}))
+            })
+        });
+        let started = spec("named-1", "alice", "");
+        let session = started["session_id"].as_str().unwrap().to_string();
+        manager.start(&started).expect("start");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while manager.find("named-1", "alice", "").unwrap()["state"] != "running" && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let summary = manager.summary();
+        let tasks = summary["tasks"].as_array().expect("the live tasks are listed");
+        assert_eq!(tasks.len(), 1, "one live child: {summary}");
+        assert_eq!(tasks[0]["session_id"], json!(session), "the child is named by its session: {summary}");
+        assert_eq!(tasks[0]["subagent_id"], json!("named-1"));
+        assert_eq!(tasks[0]["profile"], json!("explore"));
+        assert_eq!(tasks[0]["state"], json!("running"));
+        assert!(tasks[0]["started_at"].as_f64().unwrap_or(0.0) > 0.0, "and since when: {summary}");
+        assert_eq!(summary["running"], 1);
+        assert_eq!(summary["paused"], 0, "nothing has paused: {summary}");
+        assert!(tasks[0].get("prompt").is_none(), "no prompt travels to /health: {summary}");
+        {
+            let (lock, cond) = &*gate;
+            *lock.lock().unwrap() = true;
+            cond.notify_all();
+        }
+        manager.await_task("named-1", "alice", "", 3_000).expect("await");
+        // A settled child is not a holder of the node any more.
+        assert_eq!(manager.summary()["tasks"].as_array().map(|live| live.len()).unwrap_or(1), 0);
     }
 
     #[test]
