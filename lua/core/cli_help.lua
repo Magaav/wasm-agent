@@ -39,6 +39,9 @@ M.ACTING = {
     "usage: wa land --ready | --branches a,b [--dry-run] [--no-deploy]   the landing pipeline, as one machine",
     "       wa land --resume | status [--run <id>] | ready <branch> <sha>   continue, read, or record a READY line",
     "  it merges, gates, pushes, moves main, publishes, deploys and publishes the public channel" } },
+  { verb = "factory", lines = {
+    "usage: wa factory status [--json] [--repo <checkout>]   the five lanes on one screen",
+    "  ship | deploy | release | update | install: each number against its target, what runs, what is stuck" } },
   { verb = "release", lines = {
     "usage: wa release cut --run <id> [--resume] [--until <step>] [--no-deploy] [--signer local|<node>]",
     "       wa release trust-key ... --node <peer>   another node's trust set",

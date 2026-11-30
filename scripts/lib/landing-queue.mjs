@@ -494,8 +494,14 @@ export function recoverUnpushed({canonical, db, apply = true, say = () => {}}) {
     return {action: 'refused', code: 'unpushed_canonical_dirty', ...detail,
       reason: `HEAD ${head.slice(0, 12)} is an unpushed landing merge of ${merge[1]} but the tree has ${dirt.count} uncommitted change(s): ${describeDirt(dirt)}`};
   }
-  if (!apply) return {action: 'would_push', branch: merge[1], ...detail};
-  const push = git(canonical, ['push', 'origin', 'main']);
+  // A merge is finished only when its landing DECIDED to push it. A landing that ended refused or abandoned
+  // decided the opposite (30/11: #176 abandoned with its checks never run, and this function pushed its merge
+  // at #177's acquire). Such a merge is rolled back below, never pushed.
+  const last = db ? db.prepare('SELECT id, state FROM queue WHERE branch=? ORDER BY id DESC LIMIT 1').get(merge[1]) : null;
+  const decidedAgainst = last && ['abandoned', 'refused'].includes(last.state);
+  if (!apply) return {action: decidedAgainst ? 'would_roll_back' : 'would_push', branch: merge[1], ...detail};
+  if (decidedAgainst) detail.push_error = `its landing #${last.id} ended ${last.state}, so the merge was never decided`;
+  const push = decidedAgainst ? {status: 1, stderr: detail.push_error} : git(canonical, ['push', 'origin', 'main']);
   if (push.status === 0) {
     const readback = gitOk(canonical, ['ls-remote', 'origin', 'refs/heads/main']).trim().split(/\s+/)[0];
     if (readback === head) {

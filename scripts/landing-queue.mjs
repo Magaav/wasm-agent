@@ -43,8 +43,19 @@ import {
 import {parseCheckLog, baselineRecord, judgeRun, describeRun} from './lib/landing-baseline.mjs';
 import {deployGate} from './lib/deploy-gate.mjs';
 import {holdLease, releaseLease} from './lib/sqlite-lease.mjs';
+import {SHIP_CHECK, shipOutcome} from './lib/ship-select.mjs';
 
 const now = () => Math.floor(Date.now() / 1000);
+// THE QUEUE'S OWN TOOLCHAIN (30/11, #180): the per-landing publish failed cargo_missing because the caller's PATH
+// had no ~/.cargo/bin - a landing's result must not depend on which shell started it. The standard rustup
+// location is added when cargo is not already on PATH; nothing else is changed.
+(function ensureToolchain() {
+  const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const has = dir => fs.existsSync(path.join(dir, 'cargo'));
+  if (dirs.some(has)) return;
+  const rustup = path.join(os.homedir(), '.cargo', 'bin');
+  if (has(rustup)) process.env.PATH = [rustup, ...dirs].join(path.delimiter);
+})();
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const say = line => console.log(`landing-queue: ${line}`);
 
@@ -1215,6 +1226,17 @@ function requireTheLane(verb, options, extra = {}) {
 
 async function commandLand(options) {
   if (!options.branch) throw new QueueError('land needs --branch <name>', 75, 'usage');
+  // A SHIP PICKS ITS OWN CHECKS (five-lanes step 1, 30/11; Victor: "a landing runs NO gate; the gate runs only at
+  // release"). The command is scripts/ship-check.sh - the rows and checks the diff reaches, a failure re-run on
+  // main by name - and its exit is the verdict. A caller cannot ask for the full suite on a ship: that was the
+  // day's root cause (every landing ran `bash scripts/fast.sh`, 10-25 min, half the refusals noise). The queue's
+  // own fixtures name a stub command under WA_LANDING_FIXTURE=1, and nothing else may.
+  if (options.checks && process.env.WA_LANDING_FIXTURE !== '1') {
+    throw new QueueError(`ship_checks_fixed: a ship runs ${SHIP_CHECK} (the rows and checks its diff reaches); --checks is refused on land. `
+      + 'The full suite runs beside the train (main-health) and at release (wa release cut); preflight --checks still runs anything on a branch.', 75, 'usage');
+  }
+  options.ship = !options.checks;
+  if (options.ship) options.checks = SHIP_CHECK;
   // --dry-run merges and pushes nothing, so it stays open to everyone (and is how a worker checks its own branch).
   if (!options.dryRun) requireTheLane('land', options);
   const {repo, canonical, dir, db} = open(options);
@@ -1229,6 +1251,12 @@ async function commandLand(options) {
   const id = acquired.id;
   const lease = acquired.lease;
   let released = false;
+  // Where this landing started on the canonical tree, and whether its merge reached origin. An ERROR after
+  // the merge and before the push used to leave the merge on the canonical main (only the named refusals
+  // rolled back), and the next acquire's recovery then pushed it as "a dead holder's decision": measured 30/11,
+  // #176 abandoned on baseline_unavailable with checks that never ran, and #177's acquire pushed it 13 s later.
+  let startedAt = null;
+  let pushed = false;
   const finish = (state, reason, extra = {}) => {
     if (released) return;
     released = true;
@@ -1275,6 +1303,7 @@ async function commandLand(options) {
       say(`#${id} canonical fast-forwarded ${headAt.slice(0, 12)}..${upstream.slice(0, 12)} to origin/main (another lander moved it while this row waited)`);
       headAt = resolveCommit(canonical, 'HEAD');
     }
+    startedAt = headAt;
 
     // 2. What moved upstream while this row waited, and does it force a rerun? The digest decides;
     //    the classification explains it.
@@ -1304,17 +1333,8 @@ async function commandLand(options) {
     db.prepare('UPDATE queue SET delta=?, candidate_tree=?, rerun=?, verified_digest=? WHERE id=?')
       .run(JSON.stringify({counts: delta.counts, retest: delta.retest, commits: delta.commits, paths: delta.paths.length}), tree, rerun ? 1 : 0, digest.retest, id);
 
-    if (rerun && !options.checks) {
-      // The reason a retest is required is the candidate's own digest having no proof, and the reason
-      // it lost the proof it had is the delta - both are named, because they are different facts.
-      const because = delta.paths.length === 0
-        ? `candidate retest digest ${digest.retest.slice(0, 12)} has no proof in this queue`
-        : delta.retest.why;
-      finish('refused', `retest_required: ${because}; no --checks command was given`);
-      throw new QueueError(`retest_required: ${because}, so this landing's result is unknown, and no --checks command was given.\n`
-        + `  Run the branch's checks and record them with \`record --tree ${options.branch}\`, or pass \`--checks "bash scripts/fast.sh"\`.`,
-      75, 'retest_required');
-    }
+    // (A retest with no check command used to be refused here, retest_required. A ship always has its command now
+    // - SHIP_CHECK, see the top of land() - so a required retest simply runs it.)
     if (options.dryRun) {
       finish('refused', `dry-run: would merge ${options.branch} onto ${upstream.slice(0, 12)}` + (rerun ? ' after a retest' : ' with no retest'));
       return {id, granted: true, dry_run: true, rerun, candidate_tree: tree};
@@ -1378,8 +1398,12 @@ async function commandLand(options) {
       // A green candidate needs no baseline at all: there is nothing to compare. Only a red one has to
       // be read against what main already fails, and only then is the baseline measured (if nobody has
       // recorded one for main's check inputs).
-      let baseline = judged.run.ok ? null : await ensureBaseline({id, canonical, upstream, command: options.checks, dir, db, say});
-      let outcome = judged.run.ok ? {verdict: 'pass', why: 'the checks passed'} : judgeRun({baseline, run: judged.run});
+      // A SHIP's check already compared its failures with main, by name, on main's own tree: its exit is the
+      // verdict, and no baseline keyed by command text is needed (that key made #176-#178 abandon with
+      // baseline_unavailable on a narrowed command nobody had measured on main).
+      let baseline = judged.run.ok || options.ship ? null : await ensureBaseline({id, canonical, upstream, command: options.checks, dir, db, say});
+      let outcome = judged.run.ok ? {verdict: 'pass', why: 'the checks passed'}
+        : options.ship ? shipOutcome(captured, judged.run) : judgeRun({baseline, run: judged.run});
       if (outcome.verdict === 'environment') {
         // Never a verdict on the code: one serial retry on the same tree (WA_FAST_JOBS=1, which
         // scripts/fast.sh honours), and only then a named "could not run".
@@ -1391,10 +1415,11 @@ async function commandLand(options) {
         });
         took = Math.round((Date.now() - retryStarted) / 1000);
         judged = judgedRun(captured, 'merged tree, serial retry');
-        outcome = judged.run.ok ? {verdict: 'pass', why: 'the serial retry passed'} : judgeRun({baseline, run: judged.run});
+        outcome = judged.run.ok ? {verdict: 'pass', why: 'the serial retry passed'}
+          : options.ship ? shipOutcome(captured, judged.run) : judgeRun({baseline, run: judged.run});
       }
       candidateRun = judged.run;
-      if (outcome.verdict === 'worse') {
+      if (outcome.verdict === 'worse' && !options.ship) {
         // "A name main does not fail" is not the branch's fault by itself on a machine whose failures
         // move between runs: re-check the new names on main's own tree, and charge only what
         // reproduces on the merged tree and passes on main.
@@ -1481,6 +1506,7 @@ async function commandLand(options) {
       finish('refused', `readback_mismatch: pushed ${merged.slice(0, 12)} and origin/main is ${readback.slice(0, 12)}`);
       throw new QueueError(`readback_mismatch: pushed ${merged.slice(0, 12)} but origin/main reads ${readback.slice(0, 12)}`, 76, 'readback_mismatch');
     }
+    pushed = true;
     say(`#${id} pushed main ${headAt.slice(0, 12)}..${merged.slice(0, 12)}; readback origin refs/heads/main = ${readback.slice(0, 12)}`);
     // The merged tree was just measured by a full run of the check command, and main is now exactly
     // that tree, so that measurement IS the known-failures baseline of the new main - recorded here so
@@ -1505,7 +1531,19 @@ async function commandLand(options) {
   } catch (error) {
     // An error that is not already a terminal state leaves the claim abandoned, never silently held.
     const row = db.prepare('SELECT state FROM queue WHERE id=?').get(id);
-    if (row && row.state === 'granted') finish('abandoned', `error: ${error.code || 'failed'}: ${String(error.message).split('\n')[0]}`);
+    if (row && row.state === 'granted') {
+      // A merge that was not pushed is not a landing: the canonical tree goes back to where this landing
+      // started, and the merge stays reachable on a ref (nothing anybody saw is destroyed).
+      let rollback = '';
+      const head = resolveCommit(canonical, 'HEAD');
+      if (!pushed && startedAt && head && head !== startedAt) {
+        const keep = `refs/wa/abandoned/${head.slice(0, 12)}`;
+        const kept = git(canonical, ['update-ref', keep, head]).status === 0;
+        const reset = git(canonical, ['reset', '--hard', startedAt]);
+        rollback = `; rolled back to ${startedAt.slice(0, 12)} (reset ${reset.status === 0 ? 'ok' : 'FAILED'}${kept ? `, merge kept on ${keep}` : ''})`;
+      }
+      finish('abandoned', `error: ${error.code || 'failed'}: ${String(error.message).split('\n')[0]}${rollback}`);
+    }
     throw error;
   }
 }
