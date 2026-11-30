@@ -169,17 +169,8 @@ function M.ship(history, status, now)
     if since_at and now - since_at > M.STUCK_AFTER_S then out.stuck = out.running end
   end
   out.waiting = type(status and status.waiting) == "table" and #status.waiting or 0
-  -- The per-landing publish the queue runs after a landing (node binaries + components): failed is a stuck lane.
-  local previous = status and status.previous_release
-  if type(previous) == "table" and type(previous.release) == "table" then
-    local detail = ""
-    for _, target in pairs(type(previous.release.targets) == "table" and previous.release.targets or {}) do
-      if type(target) == "table" and target.state ~= "published" then
-        detail = trim(tostring(target.detail or ""):match("^[^:]+: ([^:]+)") or target.state)
-      end
-    end
-    out.publish = { id = previous.id, state = previous.release.state, why = detail, at = previous.landed_at }
-  end
+  -- (The per-landing publish line left the ship lane on 30/11: a ship publishes nothing. The release lane's
+  -- artifacts are their own line - M.artifacts.)
   out.minutes = nil
   return out
 end
@@ -210,6 +201,25 @@ end
 
 -- UPDATE and INSTALL, from the newest rows measure/update-install.sh recorded (wa factory measure): a fresh
 -- install, the installer's own --update, and the update verb - which can refuse where the installer would not.
+-- THE RELEASE LANE'S ARTIFACTS (scripts/factory-artifact.sh rows): the newest built or covered commit, the newest
+-- request still waiting, the newest failure. A ship publishes nothing since 30/11; this is where binaries come from.
+function M.artifacts(text)
+  local out = {}
+  local state = {}
+  for line in tostring(text or ""):gmatch("[^\n]+") do
+    local at, kind, sha, detail = line:match("^(%d+)\t(%a+)\t(%x+)\t?(.*)$")
+    if at then
+      at = tonumber(at)
+      if kind == "built" or kind == "covered" then out.published = { sha = sha, at = at, detail = detail }; state[sha] = "done"
+      elseif kind == "requested" then if state[sha] ~= "done" then state[sha] = "waiting"; out.waiting = { sha = sha, at = at } end
+      elseif kind == "failed" then out.failed = { sha = sha, at = at, detail = detail }; state[sha] = "failed"
+      elseif kind == "skipped" then state[sha] = "skipped" end
+    end
+  end
+  if out.waiting and state[out.waiting.sha] ~= "waiting" then out.waiting = nil end
+  return out
+end
+
 function M.measured(text)
   local rows = {}
   for line in tostring(text or ""):gmatch("[^\n]+") do
@@ -255,6 +265,14 @@ function M.collect(opts)
   -- The factory's own items (<repo>/.git/wa-factory/items.tsv, written by scripts/ship-check.sh and fast.sh): what a
   -- ship did NOT charge to a branch - flaky rows, rows already red on main, the suite past its budget.
   if repo then report.lanes.update, report.lanes.install = M.measured(M.read(repo .. "/.git/wa-factory/measure.tsv") or "") end
+  if repo then
+    report.artifacts = M.artifacts(M.read(repo .. "/.git/wa-factory/artifacts.tsv") or "")
+    local p = report.artifacts.published
+    if p then
+      local r = M.run("git -C '" .. repo .. "' rev-list --count " .. p.sha .. "..origin/main")
+      p.behind = r and r.code == 0 and tonumber((r.stdout or ""):match("%d+")) or nil
+    end
+  end
   if repo then report.items = M.items(M.read(repo .. "/.git/wa-factory/items.tsv") or "", now) end
   -- The last thing health said (scripts/factory-health.sh writes one line per step).
   if repo then
@@ -315,13 +333,6 @@ function M.render(report)
     out[#out + 1] = "         now: " .. now_line .. ", " .. tostring(ship.waiting or 0) .. " waiting"
       .. (ship.last_landed and ("; last landed #" .. ship.last_landed.id .. " " .. tostring(ship.last_landed.branch) .. " " .. ago(now, ship.last_landed.at)) or "")
     if ship.stuck then out[#out + 1] = "         STUCK: #" .. tostring(ship.stuck.id) .. " holds the queue since " .. brt(ship.stuck.since) end
-    if ship.publish and ship.publish.state == "running" then
-      -- The publish runs beside the train since 30/11: running is not stuck, the queue is free.
-      out[#out + 1] = "         publish of #" .. tostring(ship.publish.id) .. " running beside the train since " .. brt(ship.publish.at)
-    elseif ship.publish and ship.publish.state ~= "published" and ship.publish.state ~= "covered" then
-      out[#out + 1] = "         STUCK: per-landing publish of #" .. tostring(ship.publish.id) .. " " .. tostring(ship.publish.state)
-        .. (ship.publish.why ~= "" and (" (" .. ship.publish.why .. ")") or "") .. " since " .. brt(ship.publish.at)
-    end
   end
   local items = report.items
   if items then
@@ -344,6 +355,19 @@ function M.render(report)
   out[#out + 1] = release.measured and string.format("release  last cut %s at %s, gate %d s (target cut->published %d min)  %s",
     release.run, release.commit, release.gate_s, t.release.minutes, ago(now, release.at))
     or string.format("release  not measured (target %d min)", t.release.minutes)
+  local art = report.artifacts
+  if art then
+    local parts = {}
+    if art.published then
+      parts[#parts + 1] = "newest published " .. art.published.sha:sub(1, 12)
+        .. (art.published.behind and (", " .. art.published.behind .. " commit(s) behind main") or "") .. ", " .. ago(now, art.published.at)
+    else parts[#parts + 1] = "nothing published yet" end
+    if art.waiting then parts[#parts + 1] = "waiting " .. art.waiting.sha:sub(1, 12) .. " (wa factory artifact)" end
+    if art.failed and (not art.published or art.failed.at > art.published.at) then
+      parts[#parts + 1] = "FAILED " .. art.failed.sha:sub(1, 12) .. ": " .. tostring(art.failed.detail):sub(1, 60)
+    end
+    out[#out + 1] = "artifact " .. table.concat(parts, "; ")
+  end
   local upd, ins = L.update or {}, L.install or {}
   local verb = upd.verb and (upd.verb.code == 0 and (", wa update " .. fmt(upd.verb.seconds) .. " s")
     or (", wa update REFUSED (exit " .. tostring(upd.verb.code) .. ") where no sentinel runs")) or ""
@@ -383,15 +407,28 @@ function M.measure(repo)
   return 0
 end
 
+-- `wa factory artifact`: the release lane builds and signs the newest health-green commit (scripts/factory-artifact.sh
+-- build, detached). Run it where the release environment is: the ship queue never carries signing access.
+function M.artifact(repo)
+  repo = repo or M.repo()
+  if not repo then io.stderr:write("wa factory artifact: no checkout (name one with --repo or WA_FACTORY_REPO)\n"); return 2 end
+  local q = function(s) return "'" .. tostring(s):gsub("'", "'\\''") .. "'" end
+  local r = M.run("setsid -f bash " .. q(repo .. "/scripts/factory-artifact.sh") .. " --repo " .. q(repo) .. " build >/dev/null 2>&1 < /dev/null; echo started")
+  if not r or r.code ~= 0 then io.stderr:write("wa factory artifact: could not start: " .. tostring(r and r.stderr) .. "\n"); return 1 end
+  print("building the newest health-green commit; rows in " .. repo .. "/.git/wa-factory/artifacts.tsv")
+  return 0
+end
+
 function M.cli(args)
   local verb = args[2] or "status"
+  if verb == "artifact" then return M.artifact((args[3] == "--repo") and args[4] or nil) end
   if verb == "measure" then return M.measure((args[3] == "--repo") and args[4] or nil) end
   if verb == "health" then
     local repo = (args[3] == "--repo") and args[4] or nil
     return M.health(repo)
   end
   if verb ~= "status" then
-    io.stderr:write("usage: wa factory status [--json] [--repo <checkout>] | wa factory health|measure [--repo <checkout>]\n")
+    io.stderr:write("usage: wa factory status [--json] [--repo <checkout>] | wa factory health|measure|artifact [--repo <checkout>]\n")
     return 2
   end
   local opts, as_json = {}, false

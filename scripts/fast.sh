@@ -1185,6 +1185,7 @@ if command -v node >/dev/null 2>&1; then
   check landing-queue node scripts/test-landing-queue.mjs
 check ship-check node scripts/test-ship-check.mjs
 check factory-health bash scripts/test-factory-health.sh
+check factory-artifact bash scripts/test-factory-artifact.sh
   # The deploy's pin directory (22/11): a pinned worktree is a whole checkout (128 MB measured) and nothing
   # removed one, so 19 of them filled the 16 G /tmp and the next install refused with `deploy_pin_failed ...
   # No space left on device`. Four real deploys on a fixture repository must leave exactly the commit the

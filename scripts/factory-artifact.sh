@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# THE RELEASE LANE'S ARTIFACTS (Fable 30/11): build and sign the node binaries for the newest commit factory health
+# proved green - never per landing, never a red tip.
+#
+#   bash scripts/factory-artifact.sh [--repo <checkout>] request <sha>   health asks (a tip it measured green)
+#   bash scripts/factory-artifact.sh [--repo <checkout>] build           the release lane builds (wa factory artifact)
+#
+# WHY NOT THE SHIP. Until 30/11 every landing published, inside the ship queue - whose environment runs branch code
+# and branch tests, so it must hold nothing worth stealing: no vault URL, no signing access. Every one of those
+# publishes failed on signing (#180-#191). So a ship requests nothing, health requests what it proved, and `build`
+# runs where the release lane's environment is (WA_VAULT_ADMIN_URL there only, never printed here or anywhere).
+# LATEST GREEN WINS: `build` takes the newest request; an older one not yet built is recorded `skipped`, superseded.
+# The publisher is scripts/publish-node-binaries.sh --ensure --publish (both Linux targets, one manifest,
+# GitHub release node-<sha12> with --latest=false - never "Latest"); a commit whose compiled inputs an earlier
+# release covers answers `covered` in seconds.
+# Every outcome is a row in <git dir>/wa-factory/artifacts.tsv: <epoch> requested|built|covered|failed|skipped <sha> <detail>.
+# Seam (test): WA_ARTIFACT_PUBLISH <tree> <sha> replaces the publisher.
+set -uo pipefail
+repo=${WA_ARTIFACT_REPO:-$HOME/wasm-agent/checkout}
+[ "${1:-}" = --repo ] && { repo=$2; shift 2; }
+verb=${1:-}
+items="$(cd "$repo" 2>/dev/null && git rev-parse --path-format=absolute --git-common-dir)/wa-factory" \
+  || { echo "factory-artifact: refused(no_repo): $repo" >&2; exit 2; }
+mkdir -p "$items"; rows="$items/artifacts.tsv"; touch "$rows"
+row() { printf '%s\t%s\t%s\t%s\n' "$(date -u +%s)" "$1" "$2" "${3:-}" >> "$rows"; }
+done_for() { awk -F'\t' -v s="$1" '$3 == s && ($2 == "built" || $2 == "covered") { f = 1 } END { exit !f }' "$rows"; }
+
+case "$verb" in
+  request)
+    sha=$(git -C "$repo" rev-parse --verify -q "${2:-}^{commit}") || { echo "factory-artifact: refused(unknown_commit): ${2:-}" >&2; exit 2; }
+    done_for "$sha" && { echo "factory-artifact: ${sha:0:12} already has its artifact"; exit 0; }
+    row requested "$sha" "health green"; echo "factory-artifact: requested ${sha:0:12}"; exit 0 ;;
+  build) ;;
+  *) echo "usage: factory-artifact.sh [--repo <checkout>] request <sha> | build" >&2; exit 2 ;;
+esac
+
+exec 9>"$items/artifact.lock"
+flock -n 9 || { echo "factory-artifact: a build is running ($items/artifact.lock); it takes the newest request when it ends"; exit 0; }
+newest=$(awk -F'\t' '$2 == "requested" { s = $3 } END { print s }' "$rows")
+[ -n "$newest" ] || { echo "factory-artifact: nothing requested"; exit 0; }
+# Older requests nobody built are superseded: a newer green tip covers what they would have shipped.
+awk -F'\t' -v n="$newest" '$2 == "requested" && $3 != n { print $3 }' "$rows" | sort -u | while read -r old; do
+  done_for "$old" || awk -F'\t' -v s="$old" '$3 == s && $2 == "skipped" { f = 1 } END { exit !f }' "$rows" || row skipped "$old" "superseded by ${newest:0:12}"
+done
+if done_for "$newest"; then echo "factory-artifact: ${newest:0:12} already has its artifact"; exit 0; fi
+
+# One stable tree pinned at the commit (warm builds; the publisher builds from a checkout whose HEAD is the commit).
+tree="$items/artifact-tree"
+if git -C "$tree" rev-parse --git-dir >/dev/null 2>&1; then
+  git -C "$tree" checkout -q --detach --force "$newest" && git -C "$tree" clean -qfd || { row failed "$newest" "cannot move $tree"; exit 1; }
+else
+  rm -rf "$tree"; git -C "$repo" worktree prune
+  git -C "$repo" worktree add -q --detach "$tree" "$newest" || { row failed "$newest" "cannot pin $tree"; exit 1; }
+fi
+log="$items/artifact-${newest:0:12}.log"
+echo "factory-artifact: building ${newest:0:12} (log $log)"
+started=$(date +%s)
+if [ -n "${WA_ARTIFACT_PUBLISH:-}" ]; then $WA_ARTIFACT_PUBLISH "$tree" "$newest" > "$log" 2>&1; rc=$?
+else
+  ( cd "$tree" && bash scripts/publish-node-binaries.sh --ensure --publish --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu \
+      --commit "$newest" --target-dir "${WA_ARTIFACT_TARGET_DIR:-$HOME/.wasm-agent/build/target/publish-node}" ) > "$log" 2>&1; rc=$?
+fi
+secs=$(( $(date +%s) - started ))
+tag=$(sed -n 's/.*publish-node-binaries ok: \([^ ]*\).*/\1/p' "$log" | tail -1)
+if [ "$rc" = 0 ] && grep -q 'publish-node-binaries: covered:' "$log"; then row covered "$newest" "${tag:-covered} in ${secs}s"; echo "factory-artifact: ${newest:0:12} covered (${tag:-})"
+elif [ "$rc" = 0 ]; then row built "$newest" "${tag:-node-${newest:0:12}} in ${secs}s"; echo "factory-artifact: ${newest:0:12} built and published as ${tag:-node-${newest:0:12}}"
+else why=$(grep -v '^\s*$' "$log" | tail -1 | cut -c1-200); row failed "$newest" "exit $rc: $why"; echo "factory-artifact: ${newest:0:12} FAILED: $why"; exit 1; fi

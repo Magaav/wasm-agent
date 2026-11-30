@@ -61,6 +61,12 @@ measure() {
 say "measuring ${tip:0:12} (previous ${prev:0:12})"
 measure "$tip" "$work/now.json"; rc=$?
 [ "$rc" = 2 ] && { say "refused: the measurement judged nothing"; exit 2; }
+# GREEN ON THE FULL SUITE: ask the release lane for this tip's artifact (scripts/factory-artifact.sh; the release lane
+# builds the newest request in its own environment). A red tip is never requested, so never published.
+if [ "$(jq '.failed | length' "$work/now.json" 2>/dev/null)" = 0 ] && [ -f "$here/scripts/factory-artifact.sh" ]; then
+  bash "$here/scripts/factory-artifact.sh" --repo "$repo" request "$tip" >> "$log" 2>&1 \
+    && say "${tip:0:12} green on the full suite: artifact requested for the release lane"
+fi
 if [ -z "$prev" ]; then cp "$work/now.json" "$state"; say "first measurement recorded: $(jq '.failed | length' "$state") red row(s) on ${tip:0:12}; nothing to compare yet"; exit 0; fi
 
 # 2. NEW REDS: red now, not red at the previous measured tip.

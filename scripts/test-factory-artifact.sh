@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# scripts/factory-artifact.sh on a fixture repo: health requests green tips, the release lane builds only the newest,
+# records the older one superseded, never builds one twice, and records a failure by name. Seconds; no publisher.
+set -uo pipefail
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+n=0; ok() { if eval "$1"; then n=$((n + 1)); echo "ok - $2"; else echo "FAIL $2"; cat "$ROWS" 2>/dev/null; exit 1; fi; }
+R="$T/repo"; git init -q "$R" -b main; g() { git -C "$R" -c user.name=t -c user.email=t@t "$@"; }
+echo a > "$R/a"; g add -A; g commit -qm a; A=$(g rev-parse HEAD)
+echo b > "$R/b"; g add -A; g commit -qm b; B=$(g rev-parse HEAD)
+cat > "$T/publish" <<'EOF'
+#!/usr/bin/env bash
+echo "$2 $(git -C "$1" rev-parse HEAD)" >> "$T/published"
+[ "${ARTIFACT_FAIL:-}" = 1 ] && { echo "publish-node-binaries: release_not_signed: the sums were not signed"; exit 8; }
+echo "publish-node-binaries ok: node-${2:0:12}"
+EOF
+chmod +x "$T/publish"; export T WA_ARTIFACT_PUBLISH="$T/publish"
+A_() { bash "$ROOT/scripts/factory-artifact.sh" --repo "$R" "$@"; }
+ROWS="$R/.git/wa-factory/artifacts.tsv"
+A_ build | grep -q "nothing requested"; ok '[ $? = 0 ]' 'with no request nothing is built'
+A_ request "$A" >/dev/null; A_ request "$B" >/dev/null
+out=$(A_ build)
+ok '[ "$(cat "$T/published")" = "$B $B" ]' 'only the newest green request is built, from a tree pinned at it'
+ok 'grep -qP "\tskipped\t$A\tsuperseded by ${B:0:12}" "$ROWS"' 'the older request is recorded superseded, not built'
+ok 'grep -qP "\tbuilt\t$B\tnode-${B:0:12} in \d+s" "$ROWS"' 'the build is recorded with its tag'
+A_ build >/dev/null; ok '[ "$(wc -l < "$T/published")" = 1 ]' 'a built commit is never built twice'
+ok '[ "$(A_ request "$B")" = "factory-artifact: ${B:0:12} already has its artifact" ]' 'nor requested again'
+echo c > "$R/c"; g add -A; g commit -qm c; C=$(g rev-parse HEAD); A_ request "$C" >/dev/null
+ARTIFACT_FAIL=1 A_ build > "$T/out"; rc=$?
+ok '[ "$rc" = 1 ] && grep -qP "\tfailed\t$C\texit 8: publish-node-binaries: release_not_signed" "$ROWS"' 'a failed build exits 1 and names why'
+ok '! grep -rq "VAULT" "$T/out" "$ROWS"' 'nothing about the vault is printed or recorded'
+ok '[ "$(git -C "$R" worktree list | grep -c artifact-tree)" = 1 ]' 'one stable artifact tree, reused'
+echo "factory artifact: $n checks passed"

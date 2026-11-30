@@ -52,7 +52,8 @@ check(ship.phases and ship.phases.checks == 200 and ship.phases.deploy_gate == 5
 check(ship.reasons['checks: esc-stops-pty'] == 1, 'a refusal is named by the check that failed: ' .. json.encode(ship.reasons))
 check(ship.running and ship.running.id == 5 and ship.waiting == 2, 'what runs now and how many wait')
 check(ship.stuck and ship.stuck.id == 5, 'a holder past 30 min is STUCK')
-check(ship.publish and ship.publish.why == 'signature_stale', 'a failed per-landing publish is named: ' .. json.encode(ship.publish))
+-- Moved by "a ship publishes nothing" (30/11): a landing's old release row is not the ship lane's any more.
+check(ship.publish == nil, 'the ship lane carries no publish: ' .. json.encode(ship.publish))
 check(report.lanes.release.gate_s == 630 and report.lanes.release.run == 'release-2', 'the NEWEST release journal is read')
 check(report.lanes.deploy.seconds == 42 and report.lanes.deploy.node == 'peer', 'deploy is the journal deploy step')
 check(report.lanes.update.measured == false and report.lanes.install.measured == false and not factory.render(report):find('update   [%d]'),
@@ -63,7 +64,7 @@ for _, lane in ipairs({ 'ship', 'deploy', 'release', 'update', 'install' }) do
 end
 check(screen:find('median landed attempt: merge 2s, checks 200s, deploy_gate 5s', 1, true), 'the screen shows where a landing\'s seconds go:\n' .. screen)
 check(screen:find('(target 10)', 1, true) and screen:find('(target 4)', 1, true), 'ship shows its targets')
-check(screen:find('STUCK: #5', 1, true) and screen:find('signature_stale', 1, true), 'stuck things are on the screen')
+check(screen:find('STUCK: #5', 1, true) and not screen:find('per-landing publish', 1, true), 'a stuck holder is on the screen, a per-landing publish never')
 check(select(2, screen:gsub('\n', '')) <= 12, 'one screen: at most 12 lines')
 
 -- The factory's items: what a ship did not charge, inside the window only.
@@ -94,13 +95,26 @@ report.lanes.update, report.lanes.install = upd, ins
 local s2 = factory.render(report)
 check(s2:find('install  11.4 s fresh', 1, true) and s2:find('update   2.8 s installer --update, wa update REFUSED (exit 1)', 1, true),
   'update and install show their numbers, and a refusing update verb is named:\n' .. s2)
--- A publish running beside the train is not stuck.
-report.lanes.ship.publish = { id = 9, state = 'running', why = '', at = NOW - 60 }
-check(factory.render(report):find('publish of #9 running beside the train', 1, true) and not factory.render(report):find('STUCK: per-landing', 1, true),
-  'a running publish is not STUCK')
 local measured_cmd
 factory.run = function(command) measured_cmd = command; return { code = 0, stdout = 'started', stderr = '' } end
 check(factory.measure('/repo') == 0 and measured_cmd:find("cd '/repo' && setsid -f bash measure/update-install.sh", 1, true), 'wa factory measure starts the measurement detached')
+
+-- The release lane's artifacts: newest published, a waiting request, a newer failure.
+local art = factory.artifacts(table.concat({
+  (NOW - 900) .. '\trequested\taaaaaaaaaaaaaaaa\thealth green', (NOW - 800) .. '\tbuilt\taaaaaaaaaaaaaaaa\tnode-aaaa in 300s',
+  (NOW - 100) .. '\trequested\tbbbbbbbbbbbbbbbb\thealth green', (NOW - 50) .. '\tfailed\tcccccccccccccccc\texit 8: release_not_signed',
+  (NOW - 20) .. '\trequested\tdddddddddddddddd\thealth green' }, '\n'))
+check(art.published.sha == 'aaaaaaaaaaaaaaaa' and art.waiting.sha == 'dddddddddddddddd' and art.failed.sha == 'cccccccccccccccc',
+  'artifacts: newest published, newest waiting, newest failure')
+art.published.behind = 3
+report.artifacts = art
+local s3 = factory.render(report)
+check(s3:find('artifact newest published aaaaaaaaaaaa, 3 commit(s) behind main', 1, true) and s3:find('waiting dddddddddddd', 1, true)
+  and s3:find('FAILED cccccccccccc: exit 8: release_not_signed', 1, true), 'the artifact line:\n' .. s3)
+local art_cmd
+factory.run = function(command) art_cmd = command; return { code = 0, stdout = 'started', stderr = '' } end
+check(factory.artifact('/repo') == 0 and art_cmd:find("setsid -f bash '/repo/scripts/factory-artifact.sh' --repo '/repo' build", 1, true),
+  'wa factory artifact starts the release lane build detached')
 
 -- No checkout: the lane says how to name one instead of failing the whole screen.
 factory.repo = function() return nil end
