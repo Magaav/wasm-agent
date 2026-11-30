@@ -44,8 +44,8 @@ ok '[ "$(cat "$T/components-flag")" = 1 ]' 'the publisher is asked for the commi
 echo e > "$R/e"; g add -A; g commit -qm e; E=$(g rev-parse HEAD); A_ request "$E" >/dev/null
 ARTIFACT_NO_BUNDLE=1 A_ build > "$T/out"
 ok 'grep -qP "\tbuilt\t$E\tnode-${E:0:12} in \d+s; installable by download: no \(components-aaaa/agent-core.wasm missing\)" "$ROWS"' 'a node without its bundle is recorded NOT installable, with why'
-A_ build > "$T/out"
-ok '[ "$(grep -c "^$E " "$T/published")" = 2 ] && [ "$(grep -P "\tbuilt\t$E\t" "$ROWS" | tail -1 | grep -c "installable by download: yes")" = 1 ]' 'and is built again until it is installable'
+sleep 1; A_ request "$E" >/dev/null; A_ build > "$T/out"
+ok '[ "$(grep -c "^$E " "$T/published")" = 2 ] && [ "$(grep -P "\tbuilt\t$E\t" "$ROWS" | tail -1 | grep -c "installable by download: yes")" = 1 ]' 'and is built again, on a new request, until it is installable'
 # A COVERED commit is installable when its COVERING release is (30/11, 5ef85bb covered by node-8dd2e0b44950): the
 # completeness question goes to the covering commit, never to a node-<this sha> that cannot exist.
 mkdir -p "$R/scripts"; printf '#!/usr/bin/env bash\necho "$*" >> "%s/crc-calls"\ncase "$1" in %s) echo "complete node-${1:0:12} and components-x answer 200 for every asset" ;; *) echo "${1:0:12} is NOT installable by download: node-${1:0:12}.manifest missing" ;; esac\n' "$T" "$D" > "$R/scripts/check-release-complete.sh"
@@ -53,4 +53,12 @@ echo f > "$R/f"; g add -A; g commit -qm f; F=$(g rev-parse HEAD); A_ request "$F
 printf '#!/usr/bin/env bash\necho "publish-node-binaries: covered: node-%s covers the compiled inputs of $2 for x86_64 (source_commit %s)"\necho "publish-node-binaries: installable-by-download: ${2:0:12} is NOT installable by download: node-${2:0:12}.manifest missing (or unreadable)"\n' "${D:0:12}" "$D" > "$T/covered"; chmod +x "$T/covered"
 WA_ARTIFACT_PUBLISH="$T/covered" A_ build > "$T/out"
 ok 'grep -qP "\tcovered\t$F\t.*installable by download: yes" "$ROWS" && grep -qx "$D" "$T/crc-calls"' 'a covered commit is judged by its covering release (installable: yes)'
+# THE SAME QUESTION GETS NO NEW ROW (30/11): a failed attempt is not retried with the same code and no new request;
+# a new request is.
+echo h > "$R/h"; g add -A; g commit -qm h; Hh=$(g rev-parse HEAD); A_ request "$Hh" >/dev/null
+ARTIFACT_FAIL=1 A_ build > /dev/null; before=$(grep -c . "$ROWS")
+ARTIFACT_FAIL=1 A_ build > "$T/out"
+ok '[ "$(grep -c . "$ROWS")" = "$before" ] && grep -q "was tried with this code" "$T/out"' 'the same sha with the same code and no new request writes no new row'
+sleep 1; A_ request "$Hh" >/dev/null; A_ build > /dev/null
+ok '[ "$(grep -P "\t$Hh\t" "$ROWS" | tail -1 | cut -f2)" = built ]' 'a new request is tried again'
 echo "factory artifact: $n checks passed"

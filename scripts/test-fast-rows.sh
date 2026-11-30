@@ -220,4 +220,10 @@ while IFS= read -r path; do
   done
 done <<< "$outputs"
 ok
+# "none" (30/11): an explicit request for no Lua row beyond the core ones - what a run that confirms one CHECK alone
+# sends. An empty request is still refused (it would run nothing); "none" runs exactly the core rows.
+printf 'none\n' > "$WORK/request-none"
+only_core="$(wa_fast_row_filter "$WORK/candidates-real" "$WORK/request-none" 2>/dev/null)" || fail "a request of none was refused"
+[ "$only_core" = "$core" ] || fail "a request of none did not run exactly the core rows: $only_core"
+ok
 echo "fast-rows ok ($checks checks)"

@@ -112,8 +112,34 @@ WA_HEALTH_MEASURE="$T/nothing" bash "$ROOT/scripts/factory-health.sh" --repo "$R
 ok '[ "$rc" = 2 ] && [ "$(grep -c . "$T/nothing-calls")" = 2 ] && grep -q "judged nothing (REFUSED(no_result)" "$ITEMS/health.log"' 'a measurement that judged nothing is measured once more by itself'
 ok 'grep -q "STUCK: no verdict for ${stuck_tip:0:12} after two measurements: REFUSED(no_result): the fast path wrote no result file (exit 143)" "$ITEMS/health.log" && grep -qP "\tstuck\thealth\t${stuck_tip:0:12}\t" "$ITEMS/items.tsv"' 'then it is STUCK with the cause, as an item'
 ok 'grep -qP "^\d+\t$stuck_tip\tREFUSED" "$ITEMS/health.stuck"' 'and health.stuck holds it for wa factory status'
-land h10 g10; H
+g rm -q broken; g commit -qm "fix x"; g push -q origin main; land h10 g10; H
 ok '[ ! -e "$ITEMS/health.stuck" ]' 'the next verdict clears STUCK'
+h10=$(g rev-parse HEAD)
+ok 'grep -q "${h10:0:12} green: 1 flaky row(s) not counted: artifact requested" "$ITEMS/health.log" && grep -qP "\trequested\t$h10\t" "$ITEMS/artifacts.tsv"' 'a tip whose only red row is flaky alone is green, and requested'
+
+# THE GREEN RULE (Fable 30/11): a row red alone at the tip AND at the previous tip is MAIN RED - STUCK, never green;
+# one that cannot be run alone is STUCK too (measured 30/11: an unrun row was read as red, and as main's own).
+cat > "$T/measure-z" <<'EOF'
+#!/usr/bin/env bash
+# the fixture measure, plus a check row z red in the full run wherever the tree has a file zz
+"$T/measure" "$@"
+git -C "$REPO" cat-file -e "$1:zz" 2>/dev/null && jq '.failed += [{"row":"z","section":"checks"}]' "$2" > "$2.t" && mv "$2.t" "$2"
+exit 0
+EOF
+cat > "$T/row-z" <<'EOF'
+#!/usr/bin/env bash
+[ "$3" = z ] && exit "${Z_ALONE:-1}"
+exec "$T/row" "$@"
+EOF
+chmod +x "$T/measure-z" "$T/row-z"
+land h11 zz; z_prev=$(g rev-parse HEAD)
+WA_HEALTH_MEASURE="$T/measure-z" WA_HEALTH_ROW="$T/row-z" bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$T/out" 2>&1
+land h12 g12; z_tip=$(g rev-parse HEAD)
+WA_HEALTH_MEASURE="$T/measure-z" WA_HEALTH_ROW="$T/row-z" bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$T/out" 2>&1
+ok 'grep -qP "^\d+\t$z_tip\tmain red: z since ${z_prev:0:12}" "$ITEMS/health.stuck" && ! grep -qP "\trequested\t$z_tip\t" "$ITEMS/artifacts.tsv"' 'a row red alone at the tip and red at the previous tip is MAIN RED: STUCK, never requested'
+land h13 g13; z3=$(g rev-parse HEAD)
+Z_ALONE=2 WA_HEALTH_MEASURE="$T/measure-z" WA_HEALTH_ROW="$T/row-z" bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$T/out" 2>&1
+ok 'grep -qP "^\d+\t$z3\tcould not run z alone" "$ITEMS/health.stuck" && ! grep -qP "\trequested\t$z3\t" "$ITEMS/artifacts.tsv"' 'a row that could not be run alone is STUCK, never read as red or green'
 
 # In a real scope (where the user's systemd answers): a fixture that started its own session goes with the run.
 if systemd-run --user --scope --quiet true >/dev/null 2>&1; then

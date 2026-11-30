@@ -99,6 +99,7 @@ do
   local before = report.health
   report.stuck = 'no verdict for cccccccccccc, landed 1 h ago, and no health run is alive (wa factory health)'
   check(factory.render(report):find('health   STUCK: no verdict for cccccccccccc', 1, true), 'STUCK leads the health line:\n' .. factory.render(report))
+  check(factory.render(report):match('^[^\n]*\nSTUCK    no verdict for cccccccccccc'), 'and it is the first line under the title:\n' .. factory.render(report))
   report.stuck = nil; report.health = before
 end
 local started
