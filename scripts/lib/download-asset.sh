@@ -218,3 +218,30 @@ wa_download_asset() {
   _wa_download_refusal "$label" "${http:-}" "${got:-0}" "${want:-}" "${secs:-0}" "$attempt" "$attempts" "$rc" "$reason"
   return 8
 }
+
+# ONE OWNER FOR "HOW A RELEASE FILE IS FETCHED" (Fable 30/11). Before this, deploy's two fetchers (node binaries,
+# component bundles) each asked `gh release download` first, token or not: from a tokenless home - a stranger's
+# machine, a scratch proof - every file paid one GitHub API call that answered 403 (rate limit, 60/h per address)
+# before the public URL that works (measured 30/11 on the release proof: 6 binaries + 16 component calls, each 403).
+# Now: a home with a GitHub token uses gh (private repos, higher limits) and falls back to the public URL; a home
+# without one goes to the public URL FIRST and never touches the API.
+wa_release_has_token() {
+  [ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ] && return 0
+  command -v gh >/dev/null 2>&1 || return 1
+  gh auth token >/dev/null 2>&1
+}
+# <repo owner/name> <tag> <asset> <dest dir> [label] -> 0, or non-zero with the downloader's reason printed
+wa_release_fetch() {
+  local repo="$1" tag="$2" asset="$3" dest="$4" label="${5:-$3}" out rc
+  mkdir -p "$dest" 2>/dev/null || { printf 'release_cache_unwritable: %s\n' "$dest"; return 8; }
+  if wa_release_has_token; then
+    out="$(gh release download "$tag" -R "$repo" -D "$dest" -p "$asset" 2>&1)"; rc=$?
+    [ "$rc" -eq 0 ] && [ -f "$dest/$asset" ] && return 0
+    # gh's OWN last line is kept: a bad token, a rate limit and a missing asset otherwise sound the same.
+    printf 'release_gh_failed: gh (a token is set) could not download %s/%s (exit %s: %s); trying the public asset URL\n' \
+      "$tag" "$asset" "$rc" "$(printf '%s\n' "$out" | sed '/^[[:space:]]*$/d' | tail -n 1)"
+    rm -f "$dest/$asset"
+  fi
+  command -v curl >/dev/null 2>&1 || { printf 'node_release_unreachable: %s/%s: no curl on this host, so nothing can be fetched\n' "$tag" "$asset"; return 8; }
+  wa_download_asset "https://github.com/$repo/releases/download/$tag/$asset" "$dest/$asset" "$label"
+}
