@@ -39,14 +39,16 @@ end
 local script = [==[
 const a = await tools.bash({command:"sleep 15; echo one", wait_s:0});
 const b = await tools.bash({command:"sleep 15; echo two", wait_s:0});
-const long = await tools.bash({command:"sleep 70; echo done", wait_s:0});
+const long = await tools.bash({command:"s=$(date +%s); sleep 70; echo done $(( $(date +%s) - s ))", wait_s:0});
 const pair = await wait([a.op, b.op], {wait_s:40});
 const early = await wait(long.op, {wait_s:5});
 const resumed = await wait(long.op, {wait_s:200});
 return {pair: pair.map(e => ({state: e.state, stdout: e.stdout})),
   early_state: early.state, early_op: early.op,
   resumed_state: resumed.state, resumed_stdout: resumed.stdout,
-  long_elapsed: resumed.elapsed_ms};
+  // The command measures itself: a settled handle answers the slim shape a direct call answers, which keeps no
+  // clocks (lua/core/bash_result.lua KEEP; slim-settled-handle), so the 70 s is the command's own word.
+  long_elapsed: (parseInt(String(resumed.stdout || '').trim().split(/\s+/)[1], 10) || 0) * 1000};
 ]==]
 local result,elapsed=run(script)
 check(result.ok==true,'a script that waits is not killed: '..shown(result,elapsed))
