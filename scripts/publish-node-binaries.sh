@@ -904,8 +904,13 @@ else
   say "signing $OUT/SHA256SUMS (wa-vault release-signing; nothing is published unsigned)"
   wa_release_sign_sums "$OUT/SHA256SUMS" "$OUT/SHA256SUMS.sig" || fail \
     "release_not_signed: the sums were not signed by wa-vault, so this release is not published (set WA_VAULT_ADMIN_URL/WA_VAULT_ADMIN_TOKEN where the vault's operator tooling reads them, and create the release-signing key on its admin page)" 6
+  # VERIFIED AFTER SIGNING (Fable 30/11, with signature_replaced): the signature this run uploads is checked over these
+  # sums with the trusted keys a node uses, before anything is published - a vault that signed with a key nodes do not
+  # trust, or over other bytes, is a refusal here and not a release no node can install.
+  wa_release_verify_sums "$OUT" || fail \
+    "release_signature_invalid: the vault's signature over $OUT/SHA256SUMS does not verify with this tree's trusted keys, so nothing is published" 6
   assets="$assets SHA256SUMS.sig"
-  say "signature $OUT/SHA256SUMS.sig ($(sed -n 's/^key //p' "$OUT/SHA256SUMS.sig"))"
+  say "signature $OUT/SHA256SUMS.sig ($(sed -n 's/^key //p' "$OUT/SHA256SUMS.sig"); verified with the trusted keys)"
 fi
 # gh is a native process: a /c/... path is not one it can open (AGENTS.md's oldest trap). Converted here,
 # in the line a human pastes, so the printed command works from this shell.
