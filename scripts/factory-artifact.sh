@@ -58,6 +58,15 @@ else
   git -C "$repo" worktree add -q --detach "$tree" "$newest" || { row failed "$newest" "cannot pin $tree"; exit 1; }
 fi
 log="$items/artifact-${newest:0:12}.log"
+# THE BUILD'S TOOLCHAIN, from its one owner (scripts/lib/build-requirements.sh wa_build_env: cargo, zig, wasi-sdk, the
+# node's tool dir - what fast.sh applies). Measured 30/11: the first build by orch-release ran with systemd's bare PATH
+# and failed in 9 s with "cargo_missing: the build half needs cargo". A refusal there is a failed row naming it.
+if [ -f "$art_here/lib/build-requirements.sh" ]; then
+  . "$art_here/lib/build-requirements.sh"
+  # In THIS shell, never in $( ): its exports are the point.
+  if ! wa_build_env 2> "$log.env"; then envwhy=$(tail -1 "$log.env" | cut -c1-200); row failed "$newest" "build_env: $envwhy"; echo "factory-artifact: build environment refused: $envwhy"; exit 1; fi
+  rm -f "$log.env"
+fi
 echo "factory-artifact: building ${newest:0:12} (log $log)"
 started=$(date +%s)
 if [ -n "${WA_ARTIFACT_PUBLISH:-}" ]; then $WA_ARTIFACT_PUBLISH "$tree" "$newest" > "$log" 2>&1; rc=$?

@@ -30,4 +30,11 @@ ARTIFACT_FAIL=1 A_ build > "$T/out"; rc=$?
 ok '[ "$rc" = 1 ] && grep -qP "\tfailed\t$C\texit 8: publish-node-binaries: release_not_signed" "$ROWS"' 'a failed build exits 1 and names why'
 ok '! grep -rq "VAULT" "$T/out" "$ROWS"' 'nothing about the vault is printed or recorded'
 ok '[ "$(git -C "$R" worktree list | grep -c artifact-tree)" = 1 ]' 'one stable artifact tree, reused'
+# systemd's bare environment (the orch-release unit, 30/11: "cargo_missing"): the build gets its toolchain from
+# wa_build_env, the one owner fast.sh uses, so the publisher finds cargo in ~/.cargo/bin with PATH=/usr/bin:/bin.
+mkdir -p "$T/h/.cargo/bin"; printf '#!/bin/sh\necho fake-cargo\n' > "$T/h/.cargo/bin/cargo"; chmod +x "$T/h/.cargo/bin/cargo"
+printf '#!/usr/bin/env bash\ncommand -v cargo > "%s/cargo-seen"\necho "publish-node-binaries ok: node-${2:0:12}"\n' "$T" > "$T/publish2"; chmod +x "$T/publish2"
+echo d > "$R/d"; g add -A; g commit -qm d; D=$(g rev-parse HEAD); A_ request "$D" >/dev/null
+env -i PATH=/usr/bin:/bin HOME="$T/h" T="$T" WA_ARTIFACT_PUBLISH="$T/publish2" WA_BG_LANE=0 bash "$ROOT/scripts/factory-artifact.sh" --repo "$R" build > "$T/out" 2>&1
+ok '[ "$(cat "$T/cargo-seen" 2>/dev/null)" = "$T/h/.cargo/bin/cargo" ] && grep -qP "\tbuilt\t$D\t" "$ROWS"' 'from a bare unit environment the build still finds cargo (wa_build_env)'
 echo "factory artifact: $n checks passed"
