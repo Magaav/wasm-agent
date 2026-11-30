@@ -1139,6 +1139,15 @@ end
 --     background server the person asked for outlives Esc - and the answer says it is still running,
 --     with its command and the node it lives on.
 M.STOP_CONFIRM_MS = 120
+-- How long the stop's own answer may look for confirmation (above). WASM_AGENT_STOP_CONFIRM_MS lets a test force the
+-- path a loaded machine takes - the answer comes back before the group is confirmed gone - so the facts the owner
+-- writes afterwards are proven to complete the record (30/11: under fast.sh's load the record stayed unconfirmed).
+local function stop_confirm_ms()
+  local raw = host and host.getenv and host.getenv("WASM_AGENT_STOP_CONFIRM_MS") or nil
+  local n = tonumber(raw)
+  if n and n >= 0 then return n end
+  return M.STOP_CONFIRM_MS
+end
 M.STOP_COMMAND_MAX = 80
 local function stop_clock()
   return tonumber(host.monotonic_ms and host.monotonic_ms() or 0) or 0
@@ -1214,7 +1223,7 @@ stop_work = function(dispatch, opts, record, state)
     local stopper = STOPPERS[record.kind or record.tool] or STOPPERS[record.tool]
     local _, why = nil, nil
     if stopper ~= nil then _, why = stopper.request(dispatch, record) end
-    local deadline = stop_clock() + M.STOP_CONFIRM_MS
+    local deadline = stop_clock() + stop_confirm_ms()
     while stop_clock() < deadline do
       local read = stopper ~= nil and stopper.read and stopper.read(dispatch, record) or nil
       if type(read) == "table" then
@@ -1233,7 +1242,7 @@ stop_work = function(dispatch, opts, record, state)
       note = head .. " (the stop could not be asked for: " .. tostring(why) .. ")"
     elseif not confirmed then
       note = head .. " (the stop was requested" .. where .. " and the node had not confirmed it gone within "
-        .. tostring(M.STOP_CONFIRM_MS) .. " ms)"
+        .. tostring(stop_confirm_ms()) .. " ms; the owner records how it ended beside this record)"
     elseif stop == nil then
       note = head .. " (the node reports it ended; the record of how was already gone)"
     elseif stop.signal == "TERM" then
