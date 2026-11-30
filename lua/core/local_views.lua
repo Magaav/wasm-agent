@@ -76,10 +76,10 @@ local builders = {
     page.keys_action = nil
     -- Said ON the page: the host draws its own key hint under a published page, so the page's hint is not
     -- where a reader would see it.
-    local lines = { "Enter switches when this turn ends - its answer stays in this session" }
+    local lines = { "Enter switches now - the running turn keeps going in its own session, and its answer stays there" }
     for _, line in ipairs(page.lines or {}) do lines[#lines + 1] = line end
     page.lines = lines
-    page.hint = "Enter switches when this turn ends (its answer stays here) \u{b7} Esc closes"
+    page.hint = "Enter switches now (the turn keeps running in its session) \u{b7} Esc closes"
     return { command = "/sessions", captured_at = host.now(), views = { page } }
   end,
   ["/login"] = function(opts)
