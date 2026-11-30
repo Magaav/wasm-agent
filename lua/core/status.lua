@@ -583,9 +583,13 @@ function M.session_lines(session_id, opts)
   -- name. Each provider is now its own block, laid out in columns as wide as the panel allows (M.side_by_side), and
   -- stacked only when even two will not fit. A mid-run marker (expanded by the console) stays full-width below them.
   local panel_width = tonumber(opts.width)
-  if not panel_width then
-    local ok, columns = pcall(function() return dofile("lua/core/cli_view.lua").terminal_columns() end)
-    panel_width = ok and tonumber(columns) and (columns - 4) or nil
+  if not panel_width and host and host.terminal_size then
+    -- Asked of the host directly: this runs on every mid-run snapshot (each round), and loading cli_view.lua
+    -- here for one number put a module load on the Esc path (esc-stops-pty went red on landing #137 and #138).
+    local ok, raw = pcall(host.terminal_size)
+    local decoded = ok and type(raw) == "string" and json.decode(raw) or nil
+    local columns = type(decoded) == "table" and tonumber(decoded.columns) or nil
+    panel_width = columns and (columns - 4) or nil
   end
   local providers_shown = reported_providers(settings.provider)
   local per_row = M.columns_for(#providers_shown, panel_width)
