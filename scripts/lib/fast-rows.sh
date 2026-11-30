@@ -160,6 +160,11 @@ wa_fast_row_filter() {
   while IFS= read -r want; do
     want="$(printf '%s' "$want" | tr -d '[:space:]')"
     [ -n "$want" ] || continue
+    # "none": an EXPLICIT request for no Lua row beyond the core ones - a run that confirms one CHECK alone (health's
+    # row_at, ship-check's confirmation). Measured 30/11: those callers wrote an empty request, this function refused
+    # it (empty_request, nothing ran), and the missing result was read as RED - health called esc-stops-pty "main's
+    # own" from three runs that never ran it.
+    [ "$want" = none ] && continue
     grep -qxF "$want" "$candidates" || {
       printf 'fast_narrow:unknown_row: %s is not a row this run can execute (not a scripts/test-*.lua, or listed in scripts/fast-path.exclude)\n' "$want" >&2
       return 2

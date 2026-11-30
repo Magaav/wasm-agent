@@ -119,40 +119,64 @@ if [ "$rc" = 2 ]; then
   exit 2
 fi
 rm -f "$items/health.stuck"
-# GREEN ON THE FULL SUITE: ask the release lane for this tip's artifact (scripts/factory-artifact.sh; the release lane
-# builds the newest request in its own environment). A red tip is never requested, so never published.
-if [ "$(jq '.failed | length' "$work/now.json" 2>/dev/null)" = 0 ] && [ -f "$here/scripts/factory-artifact.sh" ]; then
+# THE GREEN RULE (Fable 30/11). Every row red in the full run is run ALONE, twice, at the tip:
+#   mixed alone            -> FLAKY: an item, and it does not block green;
+#   red both times         -> red at the previous tip too (or red there already in its full run): MAIN RED - STUCK
+#                             "main red: <row> since <sha>", top of wa factory status, nothing else worked until it clears;
+#                             green at the previous tip: the landing that broke it is bisected and reverted;
+#   could not be run alone -> STUCK too: a verdict nobody could reach is never green, and never red.
+# GREEN = no red row left that is not flaky: then the release lane is asked for this tip's artifact.
+request_green() { # why
+  [ -f "$here/scripts/factory-artifact.sh" ] || return 0
   bash "$here/scripts/factory-artifact.sh" --repo "$repo" request "$tip" >> "$log" 2>&1 \
-    && say "${tip:0:12} green on the full suite: artifact requested for the release lane"
+    && say "${tip:0:12} $1: artifact requested for the release lane"
+}
+jq -r '.failed[] | "\(.section)\t\(.row)"' "$work/now.json" > "$work/all"
+if [ ! -s "$work/all" ]; then
+  request_green "green on the full suite"
+  cp "$work/now.json" "$state"
+  if [ -z "$prev" ]; then say "first measurement recorded: 0 red row(s) on ${tip:0:12}; nothing to compare yet"
+  else say "${tip:0:12}: no row turned red since ${prev:0:12}"; fi
+  exit 0
 fi
-if [ -z "$prev" ]; then cp "$work/now.json" "$state"; say "first measurement recorded: $(jq '.failed | length' "$state") red row(s) on ${tip:0:12}; nothing to compare yet"; exit 0; fi
-
-# 2. NEW REDS: red now, not red at the previous measured tip.
-jq -r --slurpfile p "$state" '.failed[] | select([.row] | inside([$p[0].failed[].row]) | not) | "\(.section)\t\(.row)"' "$work/now.json" > "$work/new"
-if [ ! -s "$work/new" ]; then cp "$work/now.json" "$state"; say "${tip:0:12}: no row turned red since ${prev:0:12}"; exit 0; fi
+# Rows already red in the previous tip's full run (empty when there is none).
+: > "$work/old"
+[ -n "$prev" ] && jq -r '.failed[] | .row' "$state" > "$work/old" 2>/dev/null
 
 # The row, alone, at one commit, in one stable tree (warm builds across the bisect).
 tree="$items/health-tree"
-row_at() { # commit section name -> 0 green, 1 red
+row_at() { # commit section name -> 0 green, 1 red, 2 could not run it (never read as red)
   if [ ! -d "$tree" ]; then git -C "$repo" worktree add -q --detach "$tree" "$1" >/dev/null 2>&1 || return 2
   else git -C "$tree" checkout -q --detach --force "$1" >/dev/null 2>&1 || return 2; fi
   if [ -n "${WA_HEALTH_ROW:-}" ]; then $WA_HEALTH_ROW "$tree" "$2" "$3"; return; fi
   : > "$work/rows"; : > "$work/checks"
-  case "$2" in lua) echo "$3" > "$work/rows" ;; *) echo "$3" > "$work/checks" ;; esac
+  case "$2" in lua) echo "$3" > "$work/rows" ;; *) echo none > "$work/rows"; echo "$3" > "$work/checks" ;; esac
+  rm -f "$work/row.json"
   ( cd "$tree" && WA_FAST_JOBS=1 WA_FAST_ROWS="$work/rows" WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/row.json" \
       nice -n 19 bash scripts/fast.sh ) >> "$log" 2>&1
+  [ -s "$work/row.json" ] || return 2
+  # The row must have RUN: a result that does not name it judged nothing.
+  jq -e --arg n "$3" '[.checks[] | select(.name == $n)] | length > 0' "$work/row.json" >/dev/null 2>&1 || return 2
   jq -e --arg n "$3" '[.checks[] | select(.name == $n and .status == "fail")] | length == 0' "$work/row.json" >/dev/null 2>&1 && return 0
   return 1
 }
 
-reverted=0; refused=0
+reverted=0; refused=0; blocking=0; flaky_n=0; stuck=''
+stuck_on() { # reason
+  blocking=$((blocking + 1)); [ -n "$stuck" ] || stuck=$1; say "STUCK: $1"; }
 while IFS="$(printf '\t')" read -r section name; do
   [ -n "$name" ] || continue
   # 3. CONFIRM, alone, twice.
   row_at "$tip" "$section" "$name"; a=$?; row_at "$tip" "$section" "$name"; b=$?
-  if [ "$a" != 1 ] || [ "$b" != 1 ]; then item flaky "$name" "health: red in the full run, alone $a/$b at ${tip:0:12}"; say "$name: flaky (alone $a/$b), not acted on"; continue; fi
+  if [ "$a" = 2 ] || [ "$b" = 2 ]; then item unjudged "$name" "health: could not run it alone at ${tip:0:12}"; stuck_on "could not run $name alone at ${tip:0:12} (see health.log)"; continue; fi
+  if [ "$a" != 1 ] || [ "$b" != 1 ]; then item flaky "$name" "health: red in the full run, alone $a/$b at ${tip:0:12}"; say "$name: flaky (alone $a/$b), not acted on and not blocking green"; flaky_n=$((flaky_n + 1)); continue; fi
+  if [ -z "$prev" ] || grep -qxF "$name" "$work/old"; then
+    item main-red "$name" "health: red alone at ${tip:0:12}, red in the previous full run"; stuck_on "main red: $name since ${prev:0:12} (red in its full run, red twice alone at ${tip:0:12})"; continue
+  fi
   row_at "$prev" "$section" "$name"; g=$?
-  if [ "$g" != 0 ]; then item main-red "$name" "health: red alone at ${prev:0:12} too"; say "$name: red at the previous tip as well - main's own, not a landing's"; continue; fi
+  if [ "$g" = 2 ]; then item unjudged "$name" "health: could not run it alone at ${prev:0:12}"; stuck_on "could not run $name alone at ${prev:0:12} (see health.log)"; continue; fi
+  if [ "$g" = 1 ]; then item main-red "$name" "health: red alone at ${prev:0:12} too"; stuck_on "main red: $name since ${prev:0:12} (red twice alone at ${tip:0:12}, red alone at ${prev:0:12})"; continue; fi
+  blocking=$((blocking + 1))   # a landing broke it: the tip is red until the revert lands
   # 4. BISECT the first-parent landings (prev, tip]: green at lo, red at hi.
   mapfile -t landings < <(git -C "$repo" rev-list --first-parent --reverse "$prev..$tip")
   lo=-1; hi=$(( ${#landings[@]} - 1 ))
@@ -186,8 +210,13 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" >> "$log" 2>&1
   else (cd "$repo" && node scripts/landing-queue.mjs land --branch "$branch" --owner "health@$(hostname)") >> "$log" 2>&1; lrc=$?; fi
   if [ "$lrc" = 0 ]; then item reverted "$name" "${culprit:0:12} reverted by $branch"; say "$name: reverted ${culprit:0:12} ($branch landed)"; reverted=$((reverted + 1))
   else item revert-refused "$name" "$branch exit $lrc"; say "$name: the queue refused $branch (exit $lrc)"; refused=$((refused + 1)); fi
-done < "$work/new"
+done < "$work/all"
 [ -d "$tree" ] && git -C "$repo" worktree remove --force "$tree" >/dev/null 2>&1
 cp "$work/now.json" "$state"
-say "${tip:0:12} judged: $reverted reverted, $refused not reverted"
+if [ "$blocking" = 0 ]; then request_green "green: $flaky_n flaky row(s) not counted"
+elif [ -n "$stuck" ]; then
+  printf '%s\t%s\t%s\n' "$(date -u +%s)" "$tip" "$stuck" > "$items/health.stuck"
+  item stuck health "${tip:0:12}" "$stuck"
+fi
+say "${tip:0:12} judged: $reverted reverted, $refused not reverted, $flaky_n flaky, $blocking blocking green"
 [ "$refused" = 0 ]

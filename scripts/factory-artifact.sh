@@ -50,6 +50,17 @@ awk -F'\t' -v n="$newest" '$2 == "requested" && $3 != n { print $3 }' "$rows" | 
   done_for "$old" || awk -F'\t' -v s="$old" '$3 == s && $2 == "skipped" { f = 1 } END { exit !f }' "$rows" || row skipped "$old" "superseded by ${newest:0:12}"
 done
 if done_for "$newest"; then echo "factory-artifact: ${newest:0:12} already has its artifact"; exit 0; fi
+# THE SAME QUESTION GETS NO NEW ROW (Fable 30/11: orch-release re-covered 5ef85bb every 10 min with the same "installable:
+# no", four rows in 40 min). An attempt row carries the lane's own code (this script's commit); the newest request is
+# tried again only when that code changed or a request came after the last attempt.
+code=$(git -C "$art_here/.." rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
+last=$(awk -F'\t' -v s="$newest" '$3 == s && ($2 == "built" || $2 == "covered" || $2 == "failed") { l = $0 } END { print l }' "$rows")
+if [ -n "$last" ]; then
+  last_at=$(printf '%s' "$last" | cut -f1)
+  req_at=$(awk -F'\t' -v s="$newest" '$3 == s && $2 == "requested" { t = $1 } END { print t + 0 }' "$rows")
+  case "$last" in *"; code $code") if [ "$req_at" -le "$last_at" ]; then
+    echo "factory-artifact: ${newest:0:12} was tried with this code ($code) and nothing changed since: $(printf '%s' "$last" | cut -f2,4 | tr '\t' ' '); no new row"; exit 0; fi ;; esac
+fi
 
 # One stable tree pinned at the commit (warm builds; the publisher builds from a checkout whose HEAD is the commit).
 tree="$items/artifact-tree"
@@ -66,7 +77,7 @@ log="$items/artifact-${newest:0:12}.log"
 if [ -f "$art_here/lib/build-requirements.sh" ]; then
   . "$art_here/lib/build-requirements.sh"
   # In THIS shell, never in $( ): its exports are the point.
-  if ! wa_build_env 2> "$log.env"; then envwhy=$(tail -1 "$log.env" | cut -c1-200); row failed "$newest" "build_env: $envwhy"; echo "factory-artifact: build environment refused: $envwhy"; exit 1; fi
+  if ! wa_build_env 2> "$log.env"; then envwhy=$(tail -1 "$log.env" | cut -c1-200); row failed "$newest" "build_env: $envwhy; code $code"; echo "factory-artifact: build environment refused: $envwhy"; exit 1; fi
   rm -f "$log.env"
 fi
 echo "factory-artifact: building ${newest:0:12} (log $log)"
@@ -109,6 +120,6 @@ case "$inst" in
   "complete "*) installable="installable by download: yes" ;;   # "complete node-<sha12> and <bundle> answer 200 for every asset"
   *) installable="installable by download: no (${inst:-the publisher did not answer})" ;;
 esac
-if [ "$rc" = 0 ] && grep -q 'publish-node-binaries: covered:' "$log"; then row covered "$newest" "${tag:-covered} in ${secs}s; $installable"; echo "factory-artifact: ${newest:0:12} covered (${tag:-}); $installable"
-elif [ "$rc" = 0 ]; then row built "$newest" "${tag:-node-${newest:0:12}} in ${secs}s; $installable"; echo "factory-artifact: ${newest:0:12} built and published as ${tag:-node-${newest:0:12}}; $installable"
-else why=$(grep -v '^\s*$' "$log" | tail -1 | cut -c1-200); row failed "$newest" "exit $rc: $why"; echo "factory-artifact: ${newest:0:12} FAILED: $why"; exit 1; fi
+if [ "$rc" = 0 ] && grep -q 'publish-node-binaries: covered:' "$log"; then row covered "$newest" "${tag:-covered} in ${secs}s; $installable; code $code"; echo "factory-artifact: ${newest:0:12} covered (${tag:-}); $installable"
+elif [ "$rc" = 0 ]; then row built "$newest" "${tag:-node-${newest:0:12}} in ${secs}s; $installable; code $code"; echo "factory-artifact: ${newest:0:12} built and published as ${tag:-node-${newest:0:12}}; $installable"
+else why=$(grep -v '^\s*$' "$log" | tail -1 | cut -c1-200); row failed "$newest" "exit $rc: $why; code $code"; echo "factory-artifact: ${newest:0:12} FAILED: $why"; exit 1; fi

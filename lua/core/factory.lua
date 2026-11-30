@@ -215,7 +215,7 @@ function M.artifacts(text)
       if (kind == "built" or kind == "covered") and detail:find("installable by download: yes", 1, true) then
         out.published = { sha = sha, at = at, detail = detail }; state[sha] = "done"
       elseif kind == "built" or kind == "covered" then
-        out.uninstallable = { sha = sha, at = at, why = detail:match("installable by download: no %((.-)%)$") or "the row says nothing about installability" }
+        out.uninstallable = { sha = sha, at = at, why = detail:match("installable by download: no %((.-)%); code %x+$") or detail:match("installable by download: no %((.-)%)$") or "the row says nothing about installability" }
         state[sha] = "uninstallable"
       elseif kind == "requested" then if state[sha] ~= "done" then state[sha] = "waiting"; out.waiting = { sha = sha, at = at } end
       elseif kind == "failed" then out.failed = { sha = sha, at = at, detail = detail }; state[sha] = "failed"
@@ -330,6 +330,9 @@ local function fmt(n, digits) if not n then return "-" end return string.format(
 function M.render(report)
   local now, L, t = report.at, report.lanes, M.TARGETS
   local out = { "wa factory status  " .. brt(now) .. " BRT" }
+  -- STUCK LEADS THE SCREEN (Fable 30/11): main red or a verdict nobody can reach stops release, update and install,
+  -- and nothing else is worked until it clears - so it is the first line, not a word in the health line.
+  if report.stuck then out[#out + 1] = "STUCK    " .. tostring(report.stuck):sub(1, 140) end
   local ship = L.ship or {}
   if ship.error then
     out[#out + 1] = "ship     unreadable: " .. ship.error

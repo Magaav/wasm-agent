@@ -53,7 +53,8 @@ if [ "$full" = 0 ] && ! node scripts/lib/ship-select.mjs --fast scripts/fast.sh 
   full=1; say "ship-select failed ($(tail -1 "$work/select.err")): every check runs"
 fi
 if [ "$full" = 0 ]; then
-  say "$(wc -l < "$work/rows" | tr -d ' ') Lua row(s) + core rows, $(head -1 "$work/select.err" | sed 's/^ship-select: //')"
+  [ -s "$work/rows" ] || echo none > "$work/rows"
+  say "$(grep -cvx none "$work/rows" | tr -d ' ') Lua row(s) + core rows, $(head -1 "$work/select.err" | sed 's/^ship-select: //')"
   WA_FAST_ROWS="$work/rows" WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/here.json" bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
 else
   WA_FAST_RESULT="$work/here.json" bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
@@ -73,6 +74,8 @@ if [ ! -s "$work/failed" ]; then
   exit 1
 fi
 awk -F'\t' '$1=="lua"{print $2}' "$work/failed" > "$work/failed.rows"
+# No Lua row failed: say so ("none", scripts/lib/fast-rows.sh). An EMPTY request is refused and runs nothing (30/11).
+[ -s "$work/failed.rows" ] || echo none > "$work/failed.rows"
 awk -F'\t' '$1=="checks"{print $2}' "$work/failed" > "$work/failed.checks"
 awk -F'\t' '$1!="lua" && $1!="checks"{print $2}' "$work/failed" > "$work/failed.other"
 say "$(wc -l < "$work/failed" | tr -d ' ') failing name(s) here; re-running them on $base to see which are main's own"
@@ -117,6 +120,7 @@ done < "$work/failed"
 new=0; flaky=""
 if [ -n "$suspects" ]; then
   printf '%s' "$suspects" | awk -F'\t' '$1=="lua"{print $2}' > "$work/s.rows"
+  [ -s "$work/s.rows" ] || echo none > "$work/s.rows"
   printf '%s' "$suspects" | awk -F'\t' '$1=="checks"{print $2}' > "$work/s.checks"
   printf '%s' "$suspects" | awk -F'\t' '$1!="lua" && $1!="checks" && $2!=""{print $2}' > "$work/s.other"
   say "confirming $(printf '%s' "$suspects" | grep -c .) name(s): once more alone here and once more on main"
