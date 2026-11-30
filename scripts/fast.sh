@@ -425,6 +425,16 @@ wa_fast_row_failure_lines() { # <log> [max]
 }
 export -f wa_fast_row_failure_line wa_fast_row_failure_lines wa_fast_row_logs 2>/dev/null || true
 trap 'wa_fast_keep_failed_logs; rm -rf "$work"' EXIT
+# THE LIVE HOME GUARD (wa-always-opens item 5, 30/11): beside the whole run, a watch that names any row process
+# opening the operator's live stores; after it, the report fails the run by name for one and reaps what outlived its
+# row. Measured 30/11: Victor could not open wa during a suite, and 12 test workers outlived their runs by hours.
+# WA_LIVE_GUARD=0 turns it off.
+if [ "${WA_LIVE_GUARD:-1}" != 0 ] && [ -f "$ROOT/scripts/live-home-guard.sh" ]; then
+  # In a subshell, so it is NOT one of this script's jobs: a bare `wait` below (after the Rust crates) waits for
+  # every job, and the watch only ends with the run - measured 30/11, the first full run under the guard hung at that
+  # `wait` for 50 min. The report stops it by the pid it records.
+  ( WA_LIVE_GUARD_RUNNER=1 bash "$ROOT/scripts/live-home-guard.sh" watch "$work" "$work/live-guard" >/dev/null 2>&1 & )
+fi
 
 # The build-time ledger: one line per build this run performs, printed in the summary
 # below, because "a module compiles faster" is a claim about a number (scripts/lib/build-times.sh).
@@ -1184,6 +1194,7 @@ if command -v node >/dev/null 2>&1; then
   check queue-pin node scripts/test-queue-pin.mjs
   check landing-queue node scripts/test-landing-queue.mjs
 check ship-check node scripts/test-ship-check.mjs
+check live-home-guard-test bash scripts/test-live-home-guard.sh
 check factory-health bash scripts/test-factory-health.sh
 check factory-artifact bash scripts/test-factory-artifact.sh
   # The deploy's pin directory (22/11): a pinned worktree is a whole checkout (128 MB measured) and nothing
@@ -1846,6 +1857,19 @@ if [ "$suite_s" -gt "$BUDGET_S" ]; then
   : "FAIL suite-budget (${suite_s}s of checks = ${elapsed}s wall clock less ${build_ms}ms of recorded compiles; ${rows_total_ms}ms of Lua rows summed): past the ${BUDGET_S}s budget for the full suite"
   bash "$ROOT/scripts/rows-cost.sh" --rows 10 2>/dev/null | sed -n '/slowest rows/,/^$/p' | sed 's/^/fast: /'
   bash "$ROOT/scripts/rows-cost.sh" --rows 10 2>/dev/null | sed -n '/got slower/,/^$/p' | sed 's/^/fast: /'
+fi
+
+if [ "${WA_LIVE_GUARD:-1}" != 0 ] && [ -f "$ROOT/scripts/live-home-guard.sh" ]; then
+  guard_out=$(bash "$ROOT/scripts/live-home-guard.sh" report "$work" "$work/live-guard"); guard_rc=$?
+  [ -n "$guard_out" ] && printf '%s\n' "$guard_out"
+  if [ -s "$work/live-guard/leaks.tsv" ]; then
+    factory_items="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/wa-factory"
+    mkdir -p "$factory_items" 2>/dev/null && cat "$work/live-guard/leaks.tsv" >> "$factory_items/items.tsv"
+  fi
+  if [ "$guard_rc" != 0 ]; then
+    fails=$((fails + 1)); failed_rows="$failed_rows live-home-guard"
+    record_row fail checks live-home-guard 1 0 0 "$(printf '%s' "$guard_out" | grep -m1 '^FAIL live-home-guard')"
+  else ran=$((ran + 1)); record_row pass checks live-home-guard 0 0 0 ''; fi
 fi
 
 if [ "$fails" = 0 ]; then

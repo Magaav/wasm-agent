@@ -210,12 +210,34 @@ function steerState(session) {
 // Only pids this file started are ever signalled, and only while their cmdline still names this fixture's
 // scratch directory (FACTORY rule 17: never by name pattern, and never a number the kernel reused).
 let ownPids = [];
+// OURS is a process whose cmdline, cwd OR environment names this fixture's scratch directory. Measured 30/11: the
+// factory-shaped worker runs as plain `wa chat --once priority: 1 ...` (by name, through the shim), so its cmdline
+// never names WORK and a cmdline-only check left it running - 12 of them on avell, ppid 1, up to 6.7 h old, each
+// with its scratch home deleted under it. The descendants of our pids are collected too, so a worker whose pid was
+// never recorded (a failure before the check that records it) still goes with the fixture.
+function ownsFixture(pid) {
+  const read = file => { try { return fs.readFileSync(`/proc/${pid}/${file}`, 'utf8'); } catch { return ''; } };
+  let cwd = ''; try { cwd = fs.readlinkSync(`/proc/${pid}/cwd`); } catch {}
+  return read('cmdline').includes(WORK) || cwd.startsWith(WORK) || read('environ').split('\0').some(entry => entry.includes(WORK));
+}
+function descendants(pid, seen = new Set()) {
+  let tasks = []; try { tasks = fs.readdirSync(`/proc/${pid}/task`); } catch { return seen; }
+  for (const task of tasks) {
+    let list = ''; try { list = fs.readFileSync(`/proc/${pid}/task/${task}/children`, 'utf8'); } catch {}
+    for (const child of list.trim().split(/\s+/).map(Number).filter(n => Number.isInteger(n) && n > 0)) {
+      if (!seen.has(child)) { seen.add(child); descendants(child, seen); }
+    }
+  }
+  return seen;
+}
 function killOwn() {
+  const all = new Set();
   for (const pid of ownPids) {
     if (!Number.isInteger(pid) || pid <= 0) continue;
-    let cmd = '';
-    try { cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' '); } catch { continue; }
-    if (!cmd.includes(WORK)) continue;
+    all.add(pid); descendants(pid, all);
+  }
+  for (const pid of all) {
+    if (pid === process.pid || !ownsFixture(pid)) continue;
     try { process.kill(pid, 'SIGTERM'); } catch {}
   }
 }
@@ -579,6 +601,11 @@ try {
 } finally {
   server.close();
   killOwn();
+  // Nothing of the fixture outlives it (30/11: the factory-shaped worker did, 12 times over).
+  await new Promise(resolve => setTimeout(resolve, 1500));
+  const left = fs.readdirSync('/proc').map(Number).filter(pid => Number.isInteger(pid) && pid > 0 && pid !== process.pid && ownsFixture(pid));
+  if (left.length) { console.error('FAIL the fixture left processes running: ' + left.join(' ')); process.exitCode = 1; for (const pid of left) { try { process.kill(pid, 'SIGKILL'); } catch {} } }
+  else console.log('ok - nothing of the fixture is left running');
   if (process.exitCode && KEEP_FAILED) console.error('fixture kept for diagnosis: ' + WORK);
   else fs.rmSync(WORK, {recursive: true, force: true});
 }
