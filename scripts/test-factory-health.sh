@@ -31,6 +31,7 @@ esac
 EOF
 printf '#!/usr/bin/env bash\necho "$1" >> "%s/landed"\n' "$T" > "$T/land"
 chmod +x "$T/measure" "$T/row" "$T/land"
+export WA_BG_LANE=0   # the lane's own checks are below; SCHED_IDLE would starve a test run under load
 export REPO T WA_HEALTH_MEASURE="$T/measure" WA_HEALTH_ROW="$T/row" WA_HEALTH_LAND="$T/land" WA_HEALTH_REPO="$REPO"
 H() { bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$T/out" 2>&1; }
 ITEMS="$REPO/.git/wa-factory"
@@ -62,4 +63,35 @@ let refused = ""; try { resolveOwner({owner: id}); } catch (e) { refused = e.cod
 console.log(ok.id === id && ok.source === "health" ? "accepted" : "wrong", refused);' 2>&1)
 ok '[ "$scope" = "accepted owner_health_scope" ]' "health@<host> lands a revert branch and is refused anywhere else ($scope)"
 ok 'grep -q "options.allowHealth = /^factory\\\\/revert-\[0-9a-f\]{12}\$/" "$ROOT/scripts/landing-queue.mjs"' 'and only factory/revert-<sha12> marks a landing allowHealth'
+
+# THE TRAIN HAS PRIORITY (Fable 30/11): health and artifact builds go through the background lane.
+lane=$(WA_BG_LANE=1 WA_BG_LANE_DRY=1 WA_BG_SCOPE=0 bash "$ROOT/scripts/background-lane.sh" true)
+ok 'grep -q "chrt --idle 0 nice -n 19 ionice -c3 true" <<< "$lane" && { [ "$(nproc)" -lt 2 ] || grep -q "taskset -c $(( $(nproc) / 2 ))-" <<< "$lane"; }' "the background lane is the upper half of the cores, SCHED_IDLE, nice 19, idle IO: $lane"
+ok 'grep -q "WA_BUILD_HOST_LOCK_HELD=1 WA_COMPONENT_BUILD_ROOT=.*-background$" <<< "$lane"' "and takes no lock the train waits on (node build lock, component source lock): $lane"
+ok 'grep -q "background-lane.sh" "$ROOT/scripts/factory-health.sh" && grep -q "background-lane.sh" "$ROOT/scripts/factory-artifact.sh"' 'health and the artifact build both run in it'
+
+# THE NEWEST TIP WINS: a run still measuring a stale tip is stopped; the new run measures the newest.
+cat > "$T/slow" <<'EOF'
+#!/usr/bin/env bash
+[ -f "$T/hold" ] && { echo "$1" > "$T/slow-started"; while [ -f "$T/hold" ]; do sleep 0.1; done; echo "$1" > "$T/slow-finished"; }
+exec "$T/measure" "$@"
+EOF
+chmod +x "$T/slow"; touch "$T/hold"
+land l5 e
+WA_HEALTH_MEASURE="$T/slow" bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$T/out-stale" 2>&1 & stale=$!
+for _ in $(seq 100); do [ -f "$T/slow-started" ] && break; sleep 0.1; done
+stale_tip=$(g rev-parse HEAD); land l6 f; newest=$(g rev-parse HEAD)
+H; rc=$?; wait "$stale" 2>/dev/null
+ok '[ "$rc" = 0 ] && grep -q "stopping the run measuring a stale tip" "$ITEMS/health.log"' 'a newer run stops the one measuring a stale tip'
+ok '[ ! -f "$T/slow-finished" ] && [ "$(jq -r .sha "$ITEMS/health.json")" = "$newest" ]' 'the stale measurement never finishes; the newest tip is the one recorded'
+ok '! pgrep -f "$T/slow" >/dev/null' 'nothing of the stopped run is left running'
+rm -f "$T/hold"
+
+# In a real scope (where the user's systemd answers): a fixture that started its own session goes with the run.
+if systemd-run --user --scope --quiet true >/dev/null 2>&1; then
+  printf '#!/usr/bin/env bash\nsetsid sleep 300 & echo $! > "$T/escaped"\nexec "$T/measure" "$@"\n' > "$T/leaky"; chmod +x "$T/leaky"
+  land l7 g
+  WA_BG_LANE=1 WA_HEALTH_MEASURE="$T/leaky" bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$T/out" 2>&1; sleep 0.5
+  ok '[ -s "$T/escaped" ] && ! kill -0 "$(cat "$T/escaped")" 2>/dev/null' 'a fixture that escaped its process group is stopped with the run (its scope)'
+fi
 echo "factory health: $n checks passed"

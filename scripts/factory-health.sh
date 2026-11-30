@@ -32,16 +32,42 @@ here="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 # RUN FROM A COPY: bash reads a script as it goes, and the checkout this lives in moves under a 25-minute run.
 if [ -z "${WA_HEALTH_COPIED:-}" ]; then
   copy=$(mktemp "${TMPDIR:-/tmp}/factory-health-XXXXXX.sh") && cp "${BASH_SOURCE[0]}" "$copy" \
-    && WA_HEALTH_COPIED=1 WA_HEALTH_HERE="$here" exec bash "$copy" --repo "$repo"
+    && WA_HEALTH_COPIED=1 WA_HEALTH_HERE="$here" exec setsid -w bash "$here/scripts/background-lane.sh" bash "$copy" --repo "$repo"
 fi
+# (setsid: this run is its own process group, so a newer run can stop all of it - main-health, fast.sh, the nodes.
+# background-lane.sh: the train has priority - half the cores, SCHED_IDLE, nice 19, idle IO.)
 here=${WA_HEALTH_HERE:-$here}
 git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || { echo "factory-health: refused(no_repo): $repo" >&2; exit 2; }
 items="$(cd "$repo" && git rev-parse --path-format=absolute --git-common-dir)/wa-factory"; mkdir -p "$items"
 state="$items/health.json"; log="$items/health.log"
 say() { printf '%s factory-health: %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$log"; }
 item() { printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%s)" "$1" "$2" "$3" "${4:-}" >> "$items/items.tsv"; }
+# THE NEWEST TIP WINS (Fable 30/11): a run still MEASURING a tip that is no longer the newest is stopped, and this
+# run measures the newest. A run past its measurement (confirming, bisecting, reverting) is never stopped: this one
+# waits for it, then measures.
+trap 'exit 143' TERM
 exec 9>"$items/health.lock"
-flock -n 9 || { echo "factory-health: another health run holds $items/health.lock; it will measure the newest tip"; exit 0; }
+if ! flock -n 9; then
+  holder=$(cat "$items/health.pid" 2>/dev/null || true); phase=$(cat "$items/health.phase" 2>/dev/null || true)
+  if [ "$phase" = measuring ] && [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+    say "the tip moved: stopping the run measuring a stale tip (process group $holder) to measure the newest"
+    kill -TERM -- "-$holder" 2>/dev/null || kill -TERM "$holder" 2>/dev/null
+    # Its whole scope too: test fixtures that start their own session (vault servers, nodes) escape the process
+    # group, and measured 30/11 five of them outlived a stopped run.
+    cg=$(cat "$items/health.cgroup" 2>/dev/null || true)
+    case "$cg" in */run-*.scope) [ -w "/sys/fs/cgroup$cg/cgroup.kill" ] && echo 1 > "/sys/fs/cgroup$cg/cgroup.kill" ;; esac
+  else
+    echo "factory-health: a health run is acting on its verdict ($phase); this one measures the newest tip after it"
+  fi
+  flock -w "${WA_HEALTH_WAIT:-7200}" 9 || { echo "factory-health: the lock was not freed; the next landing tries again"; exit 0; }
+fi
+ps -o pgid= $$ | tr -d ' ' > "$items/health.pid"; echo measuring > "$items/health.phase"
+# The scope the background lane gave this run (a systemd run-*.scope, or nothing): what is left in it when the run
+# ends is a fixture that escaped its test, and it goes with the run.
+own_cg=$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null)
+case "$own_cg" in */run-*.scope) printf '%s' "$own_cg" > "$items/health.cgroup" ;; *) own_cg=''; : > "$items/health.cgroup" ;; esac
+reap_scope() { [ -n "$own_cg" ] || return 0; local p; for p in $(cat "/sys/fs/cgroup$own_cg/cgroup.procs" 2>/dev/null); do [ "$p" != $$ ] && kill -TERM "$p" 2>/dev/null; done; }
+trap 'reap_scope; rm -rf "${work:-/nonexistent-health-work}"; [ -n "${copy:-}" ] && rm -f "$copy"' EXIT
 
 git -C "$repo" fetch -q origin 2>/dev/null || true
 tip=$(git -C "$repo" rev-parse origin/main) || { echo "factory-health: refused(no_origin_main)" >&2; exit 2; }
@@ -49,7 +75,7 @@ prev=$(jq -r '.sha // empty' "$state" 2>/dev/null || true)
 if [ "$prev" = "$tip" ]; then echo "factory-health: ${tip:0:12} already measured"; exit 0; fi
 
 # 1. MEASURE.
-work=$(mktemp -d "${TMPDIR:-/tmp}/factory-health-XXXXXX"); trap 'rm -rf "$work"; [ -n "${copy:-}" ] && rm -f "$copy"' EXIT
+work=$(mktemp -d "${TMPDIR:-/tmp}/factory-health-XXXXXX")
 measure() {
   if [ -n "${WA_HEALTH_MEASURE:-}" ]; then $WA_HEALTH_MEASURE "$1" "$2"; return; fi
   bash "$here/scripts/main-health.sh" --repo "$repo" --sha "$1" --out "$work/mh.json" >> "$log" 2>&1; local rc=$?
@@ -60,6 +86,7 @@ measure() {
 }
 say "measuring ${tip:0:12} (previous ${prev:0:12})"
 measure "$tip" "$work/now.json"; rc=$?
+echo acting > "$items/health.phase"
 [ "$rc" = 2 ] && { say "refused: the measurement judged nothing"; exit 2; }
 # GREEN ON THE FULL SUITE: ask the release lane for this tip's artifact (scripts/factory-artifact.sh; the release lane
 # builds the newest request in its own environment). A red tip is never requested, so never published.
