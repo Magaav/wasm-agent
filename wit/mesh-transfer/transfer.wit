@@ -57,19 +57,23 @@ interface transfer {
     }
 
     /// How many pieces a file of `size` bytes travels in.
+    // sync-export: a pure function of its arguments - no I/O, no clock, nothing to await.
     plan-of: func(size: u64, piece-bytes: u64) -> result<plan, refusal>;
 
     /// The length of the piece that starts at `offset`: the piece size, or what is left of the file.
     /// 0 at or past the end, which is what makes "this offset is the end" an answer rather than a
     /// guess.
+    // sync-export: a pure function of its arguments - no I/O, no clock, nothing to await.
     piece-at: func(offset: u64, piece-bytes: u64, size: u64) -> u64;
 
     /// Where a dropped transfer resumes: at the byte the destination CONFIRMS it holds, never past
     /// the byte the sender has already sent, never past the end of the file.
+    // sync-export: a pure function of its arguments - no I/O, no clock, nothing to await.
     resume-at: func(confirmed: u64, offered: u64, size: u64) -> u64;
 
     /// Is `claim` the piece this transfer asked for at `expected`'s offset and length? The digest
     /// itself is checked by the receiver against the bytes it got; this judges the claim's shape.
+    // sync-export: a pure function of its arguments - no I/O, no clock, nothing to await.
     verify-piece: func(claim: piece, expected: piece) -> result<_, refusal>;
 }
 

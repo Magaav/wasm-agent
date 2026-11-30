@@ -1637,7 +1637,10 @@ local function node_capability(capability, args, caller, request)
     -- a master receives the model's words about the harness with third-party text stripped, never a
     -- transcript. A read in every sense: the ledger is opened for SELECT and nothing is written.
     return dofile("lua/core/turnfeed.lua").serve(args)
-  elseif capability == "fetch_chunk" or capability == "put_chunk" then
+  elseif capability == "fetch_chunk" then
+    -- One branch per capability (scripts/test-node-dispatch-wiring.lua reads each name's own return).
+    return dofile("lua/core/remote_transfer.lua").serve_fetch(args)
+  elseif capability == "put_chunk" then
     -- ONE transfer between nodes (lua/core/remote_transfer.lua, mission files-move-between-nodes):
     -- one PIECE per signed call. `fetch_chunk` reads from this node and `put_chunk` writes to it, and
     -- each runs the guard of the tool it stands for - secret_guard's `read` and `write` names, the
@@ -1645,9 +1648,7 @@ local function node_capability(capability, args, caller, request)
     -- write could not. The pieces are graded by the mesh as `read` and as `control` (MESH_VERBS), the
     -- size and piece ceilings are THIS node's policy, and the file only appears after this node
     -- recomputes its whole sha256 and renames it (host.rename_file refuses an existing target).
-    local transfer = dofile("lua/core/remote_transfer.lua")
-    if capability == "fetch_chunk" then return transfer.serve_fetch(args) end
-    return transfer.serve_put(args)
+    return dofile("lua/core/remote_transfer.lua").serve_put(args)
   elseif capability == "capabilities" then
     -- What THIS node accepts for the role the verified caller holds (item 7 of the node-ops round):
     -- a peer reported capabilities = [] to every caller because the field was never filled. The work
