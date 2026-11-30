@@ -1167,10 +1167,17 @@ fn a_legacy_group_chat_a_search_hit_names_is_a_chat_every_question_accepts() {
         ("1-@g.us", "bad_chat"),
         ("120363000000000001@newsletter", "unsupported_chat"),
     ] {
+        // WHERE THE RULE LIVES (c23edfad6, 28/11: "the index keeps the shape, the component owns the rule"): the seam's
+        // validate keeps only the KEY shape (an address with no spaces), and the exact-JID rule is the component's
+        // `chat::accept` - which the node asks first for every op (rust/wa-capabilities/src/whatsapp_query.rs). This
+        // loop asserted the rule on `seam::Request::validate` and went red on that commit.
         for op in ["read", "contacts", "message", "backfill"] {
             let request = seam::Request { op: op.into(), chat: Some(bad.into()), ..Default::default() };
-            assert_eq!(request.validate().unwrap_err().code, code, "{op} {bad}");
+            if let Ok(verified) = request.validate() {
+                assert!(verified.chat_name.is_none(), "{op} {bad}: an address is never re-read as a name");
+            }
         }
+        assert_eq!(chat::accept(bad).unwrap_err().code, code, "{bad}");
         assert_eq!(chat::jid(bad).unwrap_err(), code, "{bad}");
     }
     // A bare number has no `@`, so it is a *name* to resolve, never an address to invent: `read` and
@@ -1742,6 +1749,25 @@ fn whatsapp_names_item1_a_saved_name_reaches_a_lid_chat_when_the_mapping_arrives
     assert_eq!(after["chat"], LID, "the chat the messages are in");
     assert_eq!(after["candidates"][0]["matched_source"], "address_book");
     assert_eq!(after["candidates"][0]["confidence"], "exact");
+}
+
+#[test]
+fn some_words_are_listed_when_no_chat_carries_every_word_and_never_answer_the_chat() {
+    // 29/11: "Fernanda Menezes" answered 0 candidates while a person saved as "Zelda" alone was in the index.
+    let store = Memory::new();
+    block_on(put(&store, &direct(LAURA, "Zelda", "L1", base(), "oi"))).unwrap();
+    block_on(put(&store, &direct(BRUNO, "Bruno Outra", "B1", base() + 2, "oi"))).unwrap();
+    let answer = block_on(contacts(&store, &named("zelda silva"))).unwrap();
+    assert_eq!(answer["count"], 0, "no chat carries both words: {answer}");
+    assert!(answer["chat"].is_null(), "a partial match is never the answer: {answer}");
+    assert_eq!(answer["ambiguous"], true, "{answer}");
+    assert_eq!(answer["some_words"][0]["chat"], LAURA, "{answer}");
+    assert_eq!(answer["some_words"][0]["words_matched"], "1 of 2", "{answer}");
+    assert_eq!(answer["some_words"][0]["matched_source"], "some_words", "{answer}");
+    assert_eq!(answer["some_words"].as_array().map(Vec::len), Some(1), "only chats with a word of the question: {answer}");
+    // A one-word question has no "some": nothing is added.
+    let one = block_on(contacts(&store, &named("silva"))).unwrap();
+    assert!(one.get("some_words").is_none(), "{one}");
 }
 
 #[test]
