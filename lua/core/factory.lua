@@ -306,6 +306,7 @@ function M.collect(opts)
     end
     report.health = last
     report.stuck = M.health_stuck(repo, now)
+    report.green = M.health_green(repo, now)
   end
   -- Update and install keep no timing record yet (five-lanes step 2 measures them).
   report.lanes.update = report.lanes.update or { measured = false }
@@ -386,6 +387,11 @@ function M.render(report)
   out[#out + 1] = "health   " .. (report.stuck and ("STUCK: " .. report.stuck):sub(1, 120)
     or report.health and report.health:gsub("^%S+ factory%-health: ", ""):sub(1, 80)
     or "never run (wa factory health; every landing starts it)") .. store
+  local g = report.green
+  if g then
+    out[#out + 1] = string.format("         last green %s, %s landing(s) behind, verdict %s%s", tostring(g.sha):sub(1, 12),
+      g.behind and tostring(g.behind) or "?", g.age or "", g.phases and ("; " .. g.phases) or "")
+  end
   local deploy = L.deploy or {}
   out[#out + 1] = deploy.measured and string.format("deploy   last %d s to %s, %s (target %d s)  %s",
     deploy.seconds, tostring(deploy.node), tostring(deploy.state), t.deploy.seconds, ago(now, deploy.at))
@@ -429,6 +435,35 @@ end
 -- STUCK (Fable 30/11): health has no verdict for the tip and nothing is going to give one. Either health said so
 -- itself (<items>/health.stuck: two measurements judged nothing), or the tip is older than WA_HEALTH_STUCK_MIN
 -- (30) minutes, has no verdict in health.json, and no health run is alive. nil when health is fine or working.
+-- THE LAST GREEN (Fable 30/11): "health: last green <sha>, N landings behind, verdict age". Read from health.log's own
+-- verdict lines ("<sha12> green..." at an ISO time) and the phases of the latest verdict (health.phases).
+function M.last_green(log_text)
+  local at, sha
+  for line in tostring(log_text or ""):gmatch("[^\n]+") do
+    local stamp, s = line:match("^(%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%dZ) factory%-health: (%x+) green")
+    if s then at, sha = stamp, s end
+  end
+  if not sha then return nil end
+  local y, mo, d, h, mi, se = at:match("(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)Z")
+  -- UTC to epoch without the local zone: os.time reads a table as local time, so the offset is taken back out.
+  local t = { year = tonumber(y), month = tonumber(mo), day = tonumber(d), hour = tonumber(h), min = tonumber(mi), sec = tonumber(se) }
+  local loc = os.time(t)
+  local utc_of_loc = os.time(os.date("!*t", loc))
+  return { sha = sha, at = loc + (loc - utc_of_loc) }
+end
+
+function M.health_green(repo, now)
+  local items = repo .. "/.git/wa-factory/"
+  local g = M.last_green(M.read(items .. "health.log"))
+  if not g then return nil end
+  local r = M.run("git -C " .. quote(repo) .. " rev-list --count --first-parent " .. g.sha .. "..origin/main")
+  g.behind = r and r.code == 0 and tonumber((r.stdout or ""):match("%d+")) or nil
+  local ph = M.read(items .. "health.phases")
+  g.phases = ph and ph:match("^%d+\t%x+\t([^\n]+)") or nil
+  g.age = ago(now, g.at)
+  return g
+end
+
 function M.health_stuck(repo, now)
   local items = repo .. "/.git/wa-factory/"
   local s = M.read(items .. "health.stuck")
