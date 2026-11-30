@@ -299,6 +299,7 @@ function M.collect(opts)
       if line:find(" factory%-health: ") then last = line end
     end
     report.health = last
+    report.stuck = M.health_stuck(repo, now)
   end
   -- Update and install keep no timing record yet (five-lanes step 2 measures them).
   report.lanes.update = report.lanes.update or { measured = false }
@@ -373,7 +374,8 @@ function M.render(report)
       or not s and "live store: no write held 1 s+ in 24 h"
       or string.format("live store longest write 24 h: %d ms (%s, pid %d)", s.ms, tostring(verb), s.pid))
   end
-  out[#out + 1] = "health   " .. (report.health and report.health:gsub("^%S+ factory%-health: ", ""):sub(1, 80)
+  out[#out + 1] = "health   " .. (report.stuck and ("STUCK: " .. report.stuck):sub(1, 120)
+    or report.health and report.health:gsub("^%S+ factory%-health: ", ""):sub(1, 80)
     or "never run (wa factory health; every landing starts it)") .. store
   local deploy = L.deploy or {}
   out[#out + 1] = deploy.measured and string.format("deploy   last %d s to %s, %s (target %d s)  %s",
@@ -412,6 +414,32 @@ end
 -- `wa factory health`: start scripts/factory-health.sh beside everything (detached, nice 19): the full suite on
 -- the newest main, then confirm / bisect / revert a landing that turned a row red. Every landing starts it too;
 -- this is the by-hand door. It answers at once and names the log.
+-- STUCK (Fable 30/11): health has no verdict for the tip and nothing is going to give one. Either health said so
+-- itself (<items>/health.stuck: two measurements judged nothing), or the tip is older than WA_HEALTH_STUCK_MIN
+-- (30) minutes, has no verdict in health.json, and no health run is alive. nil when health is fine or working.
+function M.health_stuck(repo, now)
+  local items = repo .. "/.git/wa-factory/"
+  local s = M.read(items .. "health.stuck")
+  if s and s ~= "" then
+    local at, sha, why = s:match("^(%d+)\t(%x+)\t([^\n]*)")
+    if sha then return string.format("no verdict for %s (said %s): %s", sha:sub(1, 12), ago(now, tonumber(at)), why) end
+  end
+  local tip = M.run("git -C " .. quote(repo) .. " log -1 --format='%H %ct' origin/main")
+  if not (tip and tip.code == 0) then return nil end
+  local sha, ct = (tip.stdout or ""):match("^(%x+) (%d+)")
+  if not sha then return nil end
+  local judged = (M.read(items .. "health.json") or ""):match('"sha"%s*:%s*"(%x+)"')
+  if judged == sha then return nil end
+  local limit = (tonumber(os.getenv("WA_HEALTH_STUCK_MIN") or "") or 30) * 60
+  if now - tonumber(ct) < limit then return nil end
+  local pg = (M.read(items .. "health.pid") or ""):match("%d+")
+  if pg then
+    local alive = M.run("kill -0 -- -" .. pg .. " 2>/dev/null")
+    if alive and alive.code == 0 then return nil end
+  end
+  return string.format("no verdict for %s, landed %s, and no health run is alive (wa factory health)", sha:sub(1, 12), ago(now, tonumber(ct)))
+end
+
 function M.health(repo)
   repo = repo or M.repo()
   if not repo then io.stderr:write("wa factory health: no checkout (name one with --repo or WA_FACTORY_REPO)\n"); return 2 end
