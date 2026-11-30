@@ -30,13 +30,20 @@ while [ $# -gt 0 ]; do
 done
 here="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 # RUN FROM A COPY: bash reads a script as it goes, and the checkout this lives in moves under a 25-minute run.
-if [ -z "${WA_HEALTH_COPIED:-}" ]; then
+# THE HANDOFF NAMES THE COPY, AND DIES WITH IT. Measured 30/11: it was WA_HEALTH_COPIED=1, exported, so every fixture
+# run of this script inside the real health run's suite (test-factory-health) inherited it, skipped the copy AND the
+# setsid, recorded the REAL run's process group as its own in its health.pid - and its own "tip moved" step then
+# sent TERM to that group: the real measurement died with exit 143, "judged nothing", four times on 30/11. Now a
+# run is the copy only when the variable names exactly this file, and the variables are unset before anything runs.
+if [ "${WA_HEALTH_COPIED:-}" != "${BASH_SOURCE[0]}" ]; then
   copy=$(mktemp "${TMPDIR:-/tmp}/factory-health-XXXXXX.sh") && cp "${BASH_SOURCE[0]}" "$copy" \
-    && WA_HEALTH_COPIED=1 WA_HEALTH_HERE="$here" exec setsid -w bash "$here/scripts/background-lane.sh" bash "$copy" --repo "$repo"
+    && WA_HEALTH_COPIED="$copy" WA_HEALTH_HERE="$here" exec setsid -w bash "$here/scripts/background-lane.sh" bash "$copy" --repo "$repo"
 fi
 # (setsid: this run is its own process group, so a newer run can stop all of it - main-health, fast.sh, the nodes.
 # background-lane.sh: the train has priority - half the cores, SCHED_IDLE, nice 19, idle IO.)
 here=${WA_HEALTH_HERE:-$here}
+copy=${WA_HEALTH_COPIED:-}
+unset WA_HEALTH_COPIED WA_HEALTH_HERE
 git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || { echo "factory-health: refused(no_repo): $repo" >&2; exit 2; }
 items="$(cd "$repo" && git rev-parse --path-format=absolute --git-common-dir)/wa-factory"; mkdir -p "$items"
 state="$items/health.json"; log="$items/health.log"
@@ -49,7 +56,12 @@ trap 'exit 143' TERM
 exec 9>"$items/health.lock"
 if ! flock -n 9; then
   holder=$(cat "$items/health.pid" 2>/dev/null || true); phase=$(cat "$items/health.phase" 2>/dev/null || true)
-  if [ "$phase" = measuring ] && [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+  mypg=$(ps -o pgid= $$ | tr -d ' ')
+  if [ -n "$holder" ] && [ "$holder" = "$mypg" ]; then
+    # Never this run's own group: a holder that names it is a record this run inherited, not a stale run.
+    say "refused(holder_is_own_group): health.pid names this run's own process group $holder; stopping nothing"
+    exit 2
+  elif [ "$phase" = measuring ] && [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
     say "the tip moved: stopping the run measuring a stale tip (process group $holder) to measure the newest"
     kill -TERM -- "-$holder" 2>/dev/null || kill -TERM "$holder" 2>/dev/null
     # Its whole scope too: test fixtures that start their own session (vault servers, nodes) escape the process
@@ -89,10 +101,24 @@ measure() {
   jq --slurpfile r "$(jq -r .result "$work/mh.json")" '{sha, failed: [ ($r[0].checks // [])[] | select(.status == "fail") | {row: .name, section: .section} ]}' \
     "$work/mh.json" > "$2"
 }
+# "JUDGED NOTHING" IS NEVER A RESTING STATE (Fable 30/11): once more by itself, then STUCK - an item, and
+# <items>/health.stuck, which wa factory status shows first with the cause, until a verdict clears it.
+cause() { grep -E 'REFUSED|STALLED' "$log" 2>/dev/null | tail -1 | sed 's/^main-health: //' | cut -c1-160; }
 say "measuring ${tip:0:12} (previous ${prev:0:12})"
 measure "$tip" "$work/now.json"; rc=$?
+if [ "$rc" = 2 ]; then
+  say "the measurement of ${tip:0:12} judged nothing ($(cause)); measuring it once more"
+  measure "$tip" "$work/now.json"; rc=$?
+fi
 echo acting > "$items/health.phase"
-[ "$rc" = 2 ] && { say "refused: the measurement judged nothing"; exit 2; }
+if [ "$rc" = 2 ]; then
+  why=$(cause)
+  say "STUCK: no verdict for ${tip:0:12} after two measurements: ${why:-no cause named}"
+  item stuck health "${tip:0:12}" "${why:-no cause named}"
+  printf '%s\t%s\t%s\n' "$(date -u +%s)" "$tip" "${why:-no cause named}" > "$items/health.stuck"
+  exit 2
+fi
+rm -f "$items/health.stuck"
 # GREEN ON THE FULL SUITE: ask the release lane for this tip's artifact (scripts/factory-artifact.sh; the release lane
 # builds the newest request in its own environment). A red tip is never requested, so never published.
 if [ "$(jq '.failed | length' "$work/now.json" 2>/dev/null)" = 0 ] && [ -f "$here/scripts/factory-artifact.sh" ]; then

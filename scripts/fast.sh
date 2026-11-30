@@ -1197,6 +1197,7 @@ check ship-check node scripts/test-ship-check.mjs
 check live-home-guard-test bash scripts/test-live-home-guard.sh
 check release-lane bash scripts/test-release-lane.sh
 check factory-health bash scripts/test-factory-health.sh
+check health-end-to-end bash scripts/test-health-end-to-end.sh
 check store-lock-watch bash scripts/test-store-lock-watch.sh
 WA_BIN="$bin" check memory-setup-once bash scripts/test-memory-setup-once.sh
 check factory-artifact bash scripts/test-factory-artifact.sh

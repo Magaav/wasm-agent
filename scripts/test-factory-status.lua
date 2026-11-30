@@ -81,6 +81,26 @@ check(factory.render(report):find('flaky esc-stops-pty x2', 1, true), 'and the s
 check(factory.render(report):find('health   never run', 1, true), 'no health log says how to start one')
 report.health = '2026-11-30T14:00:00Z factory-health: x: reverted abc123 (factory/revert-abc123 landed)'
 check(factory.render(report):find('health   x: reverted abc123', 1, true), 'the last health line is on the screen')
+-- STUCK (30/11): health said so itself, or the tip sat without a verdict while nothing measured it.
+do
+  local read, run = factory.read, factory.run
+  factory.read = function(p) if p:find('health.stuck', 1, true) then
+    return (NOW - 600) .. '\t' .. ('a'):rep(40) .. '\tREFUSED(no_result): the fast path wrote no result file (exit 143)\n' end end
+  local s = factory.health_stuck('/repo', NOW)
+  check(s and s:find('no verdict for aaaaaaaaaaaa', 1, true) and s:find('(exit 143)', 1, true), 'health.stuck is read with its cause: ' .. tostring(s))
+  factory.read = function(p) if p:find('health.json', 1, true) then return '{"sha":"bbbb"}' end end
+  local age = 3600
+  factory.run = function(c) if c:find('log -1', 1, true) then return { code = 0, stdout = ('c'):rep(40) .. ' ' .. (NOW - age) .. '\n' } end return { code = 1 } end
+  s = factory.health_stuck('/repo', NOW)
+  check(s and s:find('no verdict for cccccccccccc', 1, true) and s:find('no health run is alive', 1, true), 'an hour-old tip with no verdict and no run is STUCK: ' .. tostring(s))
+  age = 60
+  check(factory.health_stuck('/repo', NOW) == nil, 'a tip landed a minute ago is not stuck yet')
+  factory.read, factory.run = read, run
+  local before = report.health
+  report.stuck = 'no verdict for cccccccccccc, landed 1 h ago, and no health run is alive (wa factory health)'
+  check(factory.render(report):find('health   STUCK: no verdict for cccccccccccc', 1, true), 'STUCK leads the health line:\n' .. factory.render(report))
+  report.stuck = nil; report.health = before
+end
 local started
 factory.run = function(command) started = command; return { code = 0, stdout = 'started', stderr = '' } end
 check(factory.health('/repo') == 0 and started:find("setsid -f nice -n 19 bash '/repo/scripts/factory-health.sh' --repo '/repo'", 1, true),

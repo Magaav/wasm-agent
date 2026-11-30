@@ -87,6 +87,34 @@ ok '[ ! -f "$T/slow-finished" ] && [ "$(jq -r .sha "$ITEMS/health.json")" = "$ne
 ok '! pgrep -f "$T/slow" >/dev/null' 'nothing of the stopped run is left running'
 rm -f "$T/hold"
 
+# INSIDE A REAL HEALTH RUN (measured 30/11): the suite's fixture runs inherit the real run's handoff variables. They
+# must still take a group of their own, so a newer fixture's "tip moved" step can never TERM the real run's group.
+rm -f "$T/slow-started" "$T/slow-finished"; touch "$T/hold"; land h7 g7
+setsid bash -c '
+  export WA_HEALTH_COPIED=1 WA_HEALTH_HERE="$1"
+  WA_HEALTH_MEASURE="$T/slow" bash "$1/scripts/factory-health.sh" --repo "$REPO" > "$T/out-in1" 2>&1 & s=$!
+  for _ in $(seq 100); do [ -f "$T/slow-started" ] && break; sleep 0.1; done
+  touch "$T/outer-ready"; for _ in $(seq 100); do [ -f "$T/outer-go" ] && break; sleep 0.1; done
+  bash "$1/scripts/factory-health.sh" --repo "$REPO" > "$T/out-in2" 2>&1; wait "$s" 2>/dev/null
+  echo survived > "$T/outer-survived"' _ "$ROOT" & outer=$!
+for _ in $(seq 100); do [ -f "$T/outer-ready" ] && break; sleep 0.1; done
+land h8 g8; touch "$T/outer-go"; wait "$outer"; rm -f "$T/hold"
+ok '[ -f "$T/outer-survived" ] && grep -q "stopping the run measuring a stale tip" "$T/out-in2"' 'inside a real health run, a fixture stops its own stale run and never the real run that holds it'
+
+# "JUDGED NOTHING" IS NEVER A RESTING STATE: once more by itself, then STUCK, an item and health.stuck; a verdict clears it.
+printf '#!/usr/bin/env bash
+echo "$1" >> "$T/nothing-calls"
+echo "main-health: REFUSED(no_result): the fast path wrote no result file (exit 143)" >> "$REPO/.git/wa-factory/health.log"
+exit 2
+' > "$T/nothing"; chmod +x "$T/nothing"
+land h9 g9; stuck_tip=$(g rev-parse HEAD)
+WA_HEALTH_MEASURE="$T/nothing" bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$T/out" 2>&1; rc=$?
+ok '[ "$rc" = 2 ] && [ "$(grep -c . "$T/nothing-calls")" = 2 ] && grep -q "judged nothing (REFUSED(no_result)" "$ITEMS/health.log"' 'a measurement that judged nothing is measured once more by itself'
+ok 'grep -q "STUCK: no verdict for ${stuck_tip:0:12} after two measurements: REFUSED(no_result): the fast path wrote no result file (exit 143)" "$ITEMS/health.log" && grep -qP "\tstuck\thealth\t${stuck_tip:0:12}\t" "$ITEMS/items.tsv"' 'then it is STUCK with the cause, as an item'
+ok 'grep -qP "^\d+\t$stuck_tip\tREFUSED" "$ITEMS/health.stuck"' 'and health.stuck holds it for wa factory status'
+land h10 g10; H
+ok '[ ! -e "$ITEMS/health.stuck" ]' 'the next verdict clears STUCK'
+
 # In a real scope (where the user's systemd answers): a fixture that started its own session goes with the run.
 if systemd-run --user --scope --quiet true >/dev/null 2>&1; then
   printf '#!/usr/bin/env bash\nsetsid sleep 300 & echo $! > "$T/escaped"\nexec "$T/measure" "$@"\n' > "$T/leaky"; chmod +x "$T/leaky"
