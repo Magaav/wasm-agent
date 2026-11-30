@@ -51,8 +51,10 @@ ok(CORE.every(name => real.has(name)), 'every core check exists in scripts/fast.
 
 // A red ship check is the queue's verdict, by name.
 ok(typeof shipOutcome === 'function' && SHIP_CHECK === 'bash scripts/ship-check.sh', 'the ship check command is one constant the queue imports');
-const red = shipOutcome({code: 1, output: 'ship-check: 2 failing\nFAIL esc-stops-pty (red here, green on main abc1234)\nFAIL rust-x (section rust: charged here)\n'}, {failures: []});
-ok(red.verdict === 'worse' && red.new_failures.join(',') === 'esc-stops-pty,rust-x', 'the FAIL lines are the charged names', JSON.stringify(red));
+const red = shipOutcome({code: 1, output: 'FAIL lua scripts/test-x.lua (exit 1): fast.sh\'s own line\nship-check: 2 failing\n'
+  + 'SHIP-FAIL esc-stops-pty (red twice here, green twice on main abc1234)\nSHIP-FAIL rust-x (section rust: charged here)\n'}, {failures: []});
+ok(red.verdict === 'worse' && red.new_failures.join(',') === 'esc-stops-pty,rust-x',
+  'only the ship check\'s own SHIP-FAIL lines are charged, never fast.sh\'s "FAIL lua ..." (#181 charged "lua")', JSON.stringify(red));
 ok(shipOutcome({code: 3, output: ''}, {}).verdict === 'environment', 'exit 3 is the machine, not the branch');
 
 // --checks on a ship is refused, before anything is opened.
