@@ -89,6 +89,21 @@ tag=$(sed -n 's/.*publish-node-binaries ok: \([^ ]*\).*/\1/p' "$log" | tail -1)
 # landing-components-publish.sh: "installable-by-download: <sha12> is NOT installable by download: <asset> missing").
 # Anything but a plain yes is a no with its why, and done_for builds it again (Fable 30/11).
 inst=$(sed -n 's/.*installable-by-download: //p' "$log" | tail -1)
+# A COVERED COMMIT INSTALLS FROM ITS COVERING RELEASE (deploy.sh takes it): the publisher's completeness line asks for
+# node-<this sha12>, which a covered commit never has (measured 30/11: 5ef85bb "NOT installable: node-5ef85bbf522e.manifest
+# missing" while node-8dd2e0b44950 covered it). So ask the covering release's completeness, and - when components.lock
+# moved since that commit - whether THIS commit's bundle is published.
+covering=$(sed -n 's/.*publish-node-binaries: covered: .*(source_commit \([0-9a-f]\{40\}\).*/\1/p' "$log" | tail -1)
+if [ "$rc" = 0 ] && [ -n "$covering" ] && [ -f "$tree/scripts/check-release-complete.sh" ]; then
+  inst=$(bash "$tree/scripts/check-release-complete.sh" "$covering" 2>&1 | tail -1)
+  case "$inst" in
+    "complete "*)
+      if ! git -C "$tree" diff --quiet "$covering" "$newest" -- components.lock 2>/dev/null; then
+        comp=$(bash "$tree/scripts/check-release-complete.sh" "$newest" --components 2>&1 | tail -1)
+        case "$comp" in components=published*) ;; *) inst="${newest:0:12} is NOT installable by download: its components bundle (${comp#*note=})" ;; esac
+      fi ;;
+  esac
+fi
 case "$inst" in
   *"NOT installable"*) installable="installable by download: no (${inst##*by download: })" ;;
   "complete "*) installable="installable by download: yes" ;;   # "complete node-<sha12> and <bundle> answer 200 for every asset"

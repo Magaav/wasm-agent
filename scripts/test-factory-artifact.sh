@@ -46,4 +46,11 @@ ARTIFACT_NO_BUNDLE=1 A_ build > "$T/out"
 ok 'grep -qP "\tbuilt\t$E\tnode-${E:0:12} in \d+s; installable by download: no \(components-aaaa/agent-core.wasm missing\)" "$ROWS"' 'a node without its bundle is recorded NOT installable, with why'
 A_ build > "$T/out"
 ok '[ "$(grep -c "^$E " "$T/published")" = 2 ] && [ "$(grep -P "\tbuilt\t$E\t" "$ROWS" | tail -1 | grep -c "installable by download: yes")" = 1 ]' 'and is built again until it is installable'
+# A COVERED commit is installable when its COVERING release is (30/11, 5ef85bb covered by node-8dd2e0b44950): the
+# completeness question goes to the covering commit, never to a node-<this sha> that cannot exist.
+mkdir -p "$R/scripts"; printf '#!/usr/bin/env bash\necho "$*" >> "%s/crc-calls"\ncase "$1" in %s) echo "complete node-${1:0:12} and components-x answer 200 for every asset" ;; *) echo "${1:0:12} is NOT installable by download: node-${1:0:12}.manifest missing" ;; esac\n' "$T" "$D" > "$R/scripts/check-release-complete.sh"
+echo f > "$R/f"; g add -A; g commit -qm f; F=$(g rev-parse HEAD); A_ request "$F" >/dev/null
+printf '#!/usr/bin/env bash\necho "publish-node-binaries: covered: node-%s covers the compiled inputs of $2 for x86_64 (source_commit %s)"\necho "publish-node-binaries: installable-by-download: ${2:0:12} is NOT installable by download: node-${2:0:12}.manifest missing (or unreadable)"\n' "${D:0:12}" "$D" > "$T/covered"; chmod +x "$T/covered"
+WA_ARTIFACT_PUBLISH="$T/covered" A_ build > "$T/out"
+ok 'grep -qP "\tcovered\t$F\t.*installable by download: yes" "$ROWS" && grep -qx "$D" "$T/crc-calls"' 'a covered commit is judged by its covering release (installable: yes)'
 echo "factory artifact: $n checks passed"
