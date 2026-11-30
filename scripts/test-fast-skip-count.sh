@@ -22,8 +22,10 @@ trap cleanup EXIT
 wa_scratch_home_guard "$SCRATCH/home" || exit 2
 fail() { echo "FAIL test-fast-skip-count: $*" >&2; exit 1; }
 
-# The function, from the shipped file: from 'check() {' to the first line that is '}' at column 0.
-check_body="$(awk '/^check\(\) \{/{inside=1} inside{print} inside&&/^}$/{exit}' scripts/fast.sh)"
+# The function, from the shipped file: from 'check_now() {' to the first line that is '}' at column 0.
+# 4523d264b ("fast: the check rows run in a pool") made check() the pool wrapper and moved the row itself - and its
+# SKIP branch - into check_now(); this read check() and failed "does not look for a SKIP line" ever since.
+check_body="$(awk '/^check_now\(\) \{/{inside=1} inside{print} inside&&/^}$/{exit}' scripts/fast.sh)"
 [ -n "$check_body" ] || fail 'scripts/fast.sh has no check() function, so this test proves nothing'
 case "$check_body" in *"SKIP"*) ;; *) fail 'the shipped check() does not look for a SKIP line: a green skip is counted as a pass' ;; esac
 
@@ -42,6 +44,10 @@ WA_FAST_RETRY=""
 work="$SCRATCH/work"
 WORK="$SCRATCH/work"
 eval "$check_body"
+# How fast.sh calls it with one job (check(): check_jobs <= 1 -> check_now), and the evidence keeper a failing row
+# calls (scripts/test-fast-failed-evidence.sh proves that one): no evidence root here.
+check() { check_now "$@"; }
+declare -F wa_fast_keep_row >/dev/null || wa_fast_keep_row() { return 1; }
 
 # THE EVIDENCE A FAILING ROW LEAVES BEHIND (23/11). Two /undo pty rows failed in every fast.sh run and
 # passed when run by hand; the run reported "ok - /help lists /undo ... 16 ok, 1 failed" - the failing
@@ -61,7 +67,9 @@ failure_line_body="$(function_body wa_fast_row_failure_line)"
 eval "$failure_line_body"
 # The keepers, or - on a base that has none of them - the shape it DID have, so the case below fails on
 # what was kept rather than on a missing function (a missing symbol is evidence of nothing).
-for keeper in wa_fast_evidence_dir wa_fast_row_logs wa_fast_keep_failed_logs; do
+# wa_fast_row_failure_lines: the keeper writes EVERY failing line into failures.txt with it since 22ff92f85
+# (refusals-that-help (g)); without it here, failures.txt held only each log's last line.
+for keeper in wa_fast_evidence_dir wa_fast_row_logs wa_fast_keep_failed_logs wa_fast_row_failure_lines; do
   body="$(function_body "$keeper")"
   [ -n "$body" ] && eval "$body"
 done
