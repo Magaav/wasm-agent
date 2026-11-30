@@ -252,6 +252,18 @@ keep_log() { # <log> <row path> -> prints the kept path (or the original when it
   if cp "$1" "$dest" 2>/dev/null; then printf '%s' "$dest"; else printf '%s' "$1"; fi
 }
 record() { printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${4:-}" "${5:-}" >> "$ROWS"; }
+
+# WHERE IN THE TEST IT FIRED (refusals-that-help, landed 30/11). A row that quotes the message still leaves
+# the reader to find the line, and the runner usually printed it: Lua prefixes the message with
+# `[string "/<tree>/scripts/test-x.lua"]:27:`, python with `File "/<tree>/scripts/test-x.py", line 12`. The site
+# is named from the row's OWN output, so a runner whose message carries no site says nothing rather than
+# guessing one.
+assertion_site() { # <log file>
+  local site=''
+  site=$(grep -Eo ']":[0-9]+:' "$1" 2>/dev/null | tail -1 | grep -Eo '[0-9]+')
+  [ -n "$site" ] || site=$(grep -Eo 'line [0-9]+' "$1" 2>/dev/null | tail -1 | grep -Eo '[0-9]+')
+  [ -n "$site" ] && printf 'line %s of the test' "$site"
+}
 in_list() { grep -qxF "$1" "$2" 2>/dev/null; }
 
 run_one() { # <path> <added|modified>
@@ -369,7 +381,10 @@ run_one() { # <path> <added|modified>
   if grep -Eqi "$ASSERT_RE" "$out" 2>/dev/null; then
     mapfile -t alines < <(grep -Ei "$ASSERT_RE" "$out" | tr '\t' ' ' | cut -c1-200 | awk '!seen[$0]++' | head -5)
     all_asserts=$(printf '%s | ' "${alines[@]}"); all_asserts=${all_asserts% | }
-    record asserted "$path" "${alines[0]}" "$all_asserts" "$(keep_log "$out" "$path") (attempt 1 of 1: this runner does not retry)"
+    said=${alines[0]}
+    site=$(assertion_site "$out")
+    if [ -n "$site" ]; then said="$said ($site)"; fi
+    record asserted "$path" "$said" "$all_asserts" "$(keep_log "$out" "$path") (attempt 1 of 1: this runner does not retry)"
     return
   fi
   if printf '%s' "$last" | grep -Eqi "$LOAD_RE"; then

@@ -580,8 +580,14 @@ local function tool_lookup(catalog,execution,dispatch)
   -- answered one large schema and never said that `wait` is a global the script can call directly
   -- (measured 23/11). The global entry is a member of the same bounded array, so the page size and shape
   -- a caller already handles do not change.
+  -- ...except the three names that are discovery entries in BOTH loops (searchTools, results, showCall: the
+  -- codemode component's own guest entries, rust/components/codemode/src/logic.rs). The two loops answer those
+  -- the same way, and a second, global-shaped entry would make them disagree (scripts/test-codemode-component.lua,
+  -- 'a listing row and a keyword hit'). The component does not have the global-first answer yet; until it
+  -- does, the native loop is ahead of it for wait/cancel/pending/sleep only.
   local global = global_answer(query)
-  if global then
+  local shared_entry = ({searchtools = true, results = true, showcall = true})[tostring(query):lower()]
+  if global and not shared_entry then
    table.insert(found, 1, global)
    while #found > limit do table.remove(found) end
   end
