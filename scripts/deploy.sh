@@ -1873,6 +1873,21 @@ case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) CANDIDATE="$CANDIDATE.ex
 mkdir -p "$(dirname "$CANDIDATE")" || fail "cannot create the candidate directory $(dirname "$CANDIDATE")"
 cp -f "$NEW" "$CANDIDATE" || fail "cannot preserve the proved candidate"
 chmod +x "$CANDIDATE" 2>/dev/null || true
+# THE CANDIDATE CARRIES ITS PROGRAMS (29/11). upgrade.sh installs wa-term and wa-operations-supervisor from
+# WA_UPGRADE_TERM / WA_UPGRADE_SUPERVISOR, or from beside its candidate. Only the build path exported them; the
+# prebuilt-release path set NEW_TERM/NEW_SUPERVISOR inside its staging directory, exported nothing, and deletes
+# that directory on the next line - so every install of a published release refused term_program_missing
+# (MEASURED: the laptop's deploy of afa07cfd4 from node-afa07cfd4130). Whatever path chose them, the two programs
+# are copied here, beside this immutable candidate, and named to upgrade.sh from here.
+CANDIDATE_PROGRAMS="$CANDIDATE.programs"
+mkdir -p "$CANDIDATE_PROGRAMS" || fail "cannot create $CANDIDATE_PROGRAMS for the candidate's programs"
+for program in "${NEW_TERM:-}" "${NEW_SUPERVISOR:-}"; do
+  [ -n "$program" ] && [ -f "$program" ] || fail "refused(candidate_programs_missing): wa-term or wa-operations-supervisor was not chosen for this candidate ('${NEW_TERM:-}', '${NEW_SUPERVISOR:-}'); the node is installed with both or not at all"
+  cp -f "$program" "$CANDIDATE_PROGRAMS/$(basename "$program")" || fail "cannot keep $(basename "$program") beside the candidate"
+  chmod +x "$CANDIDATE_PROGRAMS/$(basename "$program")" 2>/dev/null || true
+done
+WA_UPGRADE_TERM="$CANDIDATE_PROGRAMS/$(basename "$NEW_TERM")"; export WA_UPGRADE_TERM
+WA_UPGRADE_SUPERVISOR="$CANDIDATE_PROGRAMS/$(basename "$NEW_SUPERVISOR")"; export WA_UPGRADE_SUPERVISOR
 # The staged published binary has been copied to the hash-named candidate: the stage is not install state.
 [ "${PREBUILT_BINARIES:-0}" = 1 ] && rm -rf "$BINARY_STAGE"
 
