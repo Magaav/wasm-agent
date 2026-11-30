@@ -75,7 +75,12 @@ wa_release_http_status() { # <url>
 wa_release_tag_state() { # <slug> <tag>
   local slug="$1" tag="$2" code rc
   if [ -z "${WA_RELEASE_API_BASE:-}" ] && command -v gh >/dev/null 2>&1; then
-    if gh release view "$tag" -R "$slug" >/dev/null 2>&1; then printf 'published\n'; return 0; fi
+    local gherr
+    if gherr=$(gh release view "$tag" -R "$slug" 2>&1 >/dev/null); then printf 'published\n'; return 0; fi
+    # GH'S OWN "release not found" IS AN ANSWER (30/11): an authenticated gh said the tag does not exist. Falling
+    # through to the TOKENLESS API turned it into "unknown (rate limiting)" once that 60/h quota was spent - the
+    # release lane then could not publish a missing components bundle because it could not "ask" about it.
+    case "$gherr" in *"release not found"*) printf 'missing\n'; return 1 ;; esac
   fi
   command -v curl >/dev/null 2>&1 || { printf 'unknown (no curl, and gh could not answer)\n'; return 2; }
   code="$(curl -s -o /dev/null -m "$(wa_release_seconds)" -w '%{http_code}' "$(wa_release_api_base)/repos/$slug/releases/tags/$tag" 2>/dev/null)"; rc=$?

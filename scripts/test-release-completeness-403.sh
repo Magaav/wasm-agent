@@ -52,6 +52,16 @@ answer3=$(wa_release_tag_state Magaav/wasm-agent components-dddddddddddd 2>&1); 
 [ "$rc" = 2 ] && ok '403 with no list stays unknown (rc 2), never a verdict' || bad "expected unknown, got rc $rc: $answer3"
 case "$answer3" in *'rate limiting'*) ok 'and the reason names rate limiting' ;; *) bad "reason unclear: $answer3" ;; esac
 
+# AN AUTHENTICATED gh THAT SAYS "release not found" ANSWERS MISSING (30/11), without asking the tokenless API.
+unset WA_RELEASE_API_BASE
+mkdir -p "$W/bin"
+printf '#!/bin/sh\necho "release not found" >&2; exit 1\n' > "$W/bin/gh"
+printf '#!/bin/sh\necho called >> "%s/curl-calls"; printf 403\n' "$W" > "$W/bin/curl"
+chmod +x "$W/bin/gh" "$W/bin/curl"
+answer4=$(PATH="$W/bin:$PATH" wa_release_tag_state Magaav/wasm-agent components-eeeeeeeeeeee 2>&1); rc=$?
+[ "$rc" = 1 ] && [ "$answer4" = missing ] && ok 'gh "release not found" is missing (rc 1)' || bad "expected missing, got rc $rc: $answer4"
+[ ! -e "$W/curl-calls" ] && ok 'and the tokenless API is not asked' || bad 'the tokenless API was asked after gh had answered'
+
 printf 'release completeness 403: %s checks, %s failed\n' "$checks" "$failed"
 [ "$failed" -eq 0 ] && echo 'release completeness 403 ok'
 exit $([ "$failed" -eq 0 ] && echo 0 || echo 1)
