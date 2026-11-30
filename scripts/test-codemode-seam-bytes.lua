@@ -16,6 +16,12 @@ local json=dofile('lua/vendor/json.lua')
 local env=host.getenv
 host.getenv=function(k) if k=='WASM_AGENT_CODEMODE' then return nil end return env(k) end
 local memory=dofile('lua/core/memory.lua'); memory.setup()
+-- NO LIVE PEERS (30/11, #183): with an empty catalogue in a fresh db, lua/core/federation.lua's catalog()
+-- REFRESHES FROM THE MESH, so the capabilities/searchTools answers carried whatever peer was up that minute
+-- (34 peer_work__mcp_* tools when the work node answered: 8127 -> 15471 bytes, green and red by turn on one
+-- tree). A fresh, empty catalogue is seeded, so this row reads this tree and nothing on the network.
+host.sql_exec('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+  json.encode({'federation.catalog.v2', json.encode({at=host.now(), peers={}})}))
 local tools=dofile('lua/core/tools.lua')
 local policy=dofile('lua/core/codemode_policy.lua')
 local seam=host.codemode
