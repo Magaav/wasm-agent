@@ -14,12 +14,15 @@ RUN="$T/run" bash -c 'exec 3<"$RUN/home/memory.db" 4<"'"$T"'/live/build/x.db"; s
 sleep 1.6
 ok '[ ! -s "$T/g/offenders.tsv" ]' 'a row on its scratch home, reading below the live home, is not an offender'
 RUN="$T/run" WASM_AGENT_HOME="$T/run/home" bash -c 'exec 3<"'"$T"'/live/memory.db"; sleep 1.5' &
+mkdir -p "$T/live/lane"; : > "$T/live/lane/release.env"
+RUN="$T/run" WASM_AGENT_HOME="$T/run/home" bash -c 'exec 4<"'"$T"'/live/lane/release.env"; sleep 1.5' &
 sleep 1.2
 RUN="$T/run" setsid bash -c 'sleep 30' & leaked=$!
 sleep 0.5
 G report "$T/run" "$T/g" > "$T/out.txt"; rc=$?
 ok '[ "$rc" = 1 ] && grep -q "FAIL live-home-guard (exit 1): a row.s process opened the operator.s live store $T/live/memory.db" "$T/out.txt"' 'a row that opens the live store fails by name'
 ok 'grep -q "its WASM_AGENT_HOME $T/run/home" "$T/out.txt"' 'naming the row by its scratch home'
+ok 'grep -q "opened the operator.s live store $T/live/lane/release.env" "$T/out.txt"' 'a row that opens the release lane environment fails by name too'
 ok 'grep -q "fast: LEAK pid $leaked " "$T/out.txt" && [ -s "$T/g/leaks.tsv" ]' 'a process left behind is reported as a leak'
 ok '[ "$(grep -c "fast: LEAK" "$T/out.txt")" = 1 ] && ! grep -q "No such file" "$T/out.txt"' 'and only it: never the report'"'"'s own pipeline, never a pid already gone'
 sleep 0.3

@@ -1195,6 +1195,7 @@ if command -v node >/dev/null 2>&1; then
   check landing-queue node scripts/test-landing-queue.mjs
 check ship-check node scripts/test-ship-check.mjs
 check live-home-guard-test bash scripts/test-live-home-guard.sh
+check release-lane bash scripts/test-release-lane.sh
 check factory-health bash scripts/test-factory-health.sh
 check store-lock-watch bash scripts/test-store-lock-watch.sh
 WA_BIN="$bin" check memory-setup-once bash scripts/test-memory-setup-once.sh

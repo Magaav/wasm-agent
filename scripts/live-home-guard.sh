@@ -13,7 +13,8 @@
 # The live home is the OPERATOR's (getent passwd), never $HOME/$WASM_AGENT_HOME, which a row or a test may have
 # moved; WA_LIVE_HOME overrides it (tests). Its stores are the files directly in it named *.db or *.sqlite (with
 # their -wal/-shm/-journal): memory.db, graph.db, binding.transport.sqlite, ... - not the build roots or main-health
-# trees below it, which rows read on purpose.
+# trees below it, which rows read on purpose - and EVERY file under its lane/ directory, which holds the release lane's
+# environment (release.env, read only by the orch-release unit).
 set -uo pipefail
 verb=${1:-}; run=${2:-}; out=${3:-}
 [ -n "$verb" ] && [ -n "$run" ] && [ -n "$out" ] || { echo "usage: live-home-guard.sh watch|report <run dir> <out dir>" >&2; exit 2; }
@@ -34,8 +35,12 @@ case "$verb" in
         for fd in /proc/"$p"/fd/*; do
           f=$(readlink "$fd" 2>/dev/null) || continue
           case "$f" in "$live"/*) ;; *) continue ;; esac
-          [ "$(dirname "$f")" = "$live" ] || continue
-          case "$f" in *.db|*.sqlite|*.db-wal|*.db-shm|*.db-journal|*.sqlite-wal|*.sqlite-shm|*.sqlite-journal) ;; *) continue ;; esac
+          # The release lane's environment (~/.wasm-agent/lane/, Fable 30/11): ANY file there is refused - only the
+          # orch-release unit's EnvironmentFile reads it.
+          case "$f" in "$live"/lane/*) ;; *)
+            [ "$(dirname "$f")" = "$live" ] || continue
+            case "$f" in *.db|*.sqlite|*.db-wal|*.db-shm|*.db-journal|*.sqlite-wal|*.sqlite-shm|*.sqlite-journal) ;; *) continue ;; esac ;;
+          esac
           grep -qsF "$p	$f" "$out/offenders.tsv" || printf '%s\t%s\t%s\n' "$p" "$f" "$(describe "$p")" >> "$out/offenders.tsv"
         done
       done
