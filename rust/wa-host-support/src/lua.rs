@@ -328,6 +328,26 @@ pub fn arg_string(l: *mut LuaState, idx: c_int) -> Option<String> {
     }
 }
 
+/// Read one Lua string at `idx` as the BYTES it holds, never through UTF-8.
+///
+/// `arg_string` decodes through `String::from_utf8_lossy`, which is right for text and wrong for
+/// binary: three bytes that are not UTF-8 (0xC8 0xC9 0xCA) became NINE bytes of U+FFFD inside an
+/// `append_file`, so a file assembled from arbitrary pieces was silently longer than what was sent
+/// (measured 24/11 while proving the node transfer, files-move-between-nodes). This is the reader for
+/// a capability that is given bytes on purpose - a chunk of a file, a digest input - and it answers
+/// what the Lua string actually holds.
+pub fn arg_bytes(l: *mut LuaState, idx: c_int) -> Option<Vec<u8>> {
+    unsafe {
+        let mut len = 0usize;
+        let ptr = lua_tolstring(l, idx, &mut len);
+        if ptr.is_null() {
+            None
+        } else {
+            Some(std::slice::from_raw_parts(ptr as *const u8, len).to_vec())
+        }
+    }
+}
+
 /// Read an integer at `idx` (None for missing values or non-numbers).
 pub fn arg_integer(l: *mut LuaState, idx: c_int) -> Option<i64> {
     unsafe {

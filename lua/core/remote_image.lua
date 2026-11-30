@@ -23,6 +23,9 @@
 -- of the answer. A bigger picture is refused BY NAME with its size and this cap, never silently dropped.
 local M = {}
 
+local json = dofile('lua/vendor/json.lua')
+local paths = dofile('lua/core/paths.lua')
+
 M.MAX_BYTES = 1000000
 
 local function b64_len(bytes) return math.floor((bytes + 2) / 3) * 4 end
@@ -55,7 +58,20 @@ function M.offer(result, load)
   local bytes = tonumber(reference.bytes) or 0
   local name = tostring(reference.name or reference.sha256 or 'image')
   if bytes <= 0 then return refusal(name, bytes, 'its size is unknown') end
-  if bytes > M.MAX_BYTES then return refusal(name, bytes, 'it is larger than the transfer cap') end
+  if bytes > M.MAX_BYTES then
+    -- NOT a refusal any more (mission files-move-between-nodes, item 4). A picture too big to ride
+    -- inside ONE signed answer is still a file on that node: the reference goes back as it is and the
+    -- CALLER takes the bytes with the node transfer (`adopt` below, lua/core/remote_transfer.lua) -
+    -- pieces, a resume, and the whole-file check before anything is stored here. The cap was the size
+    -- of one answer, never a limit on what a node may carry; the model's own picture limit stays.
+    -- A caller from an older build does not know this field: it sees the reference, which is a path on
+    -- the wrong machine, and refuses it by name - exactly what it did before.
+    local answer = {}
+    for key, value in pairs(result) do answer[key] = value end
+    answer.image_transfer = { path = tostring(reference.path or ''), sha256 = tostring(reference.sha256 or ''),
+      mime = tostring(reference.mime or ''), bytes = bytes, name = name }
+    return answer
+  end
   local image = type(load) == 'function' and load(reference) or nil
   if type(image) ~= 'table' or image.missing or type(image.b64) ~= 'string' or image.b64 == '' then
     return { error = 'remote_image_unavailable', capability = 'read', name = name, bytes = bytes,
@@ -72,9 +88,86 @@ function M.offer(result, load)
   return answer
 end
 
+-- The model boundary's own picture limit: the transfer has no say in what a provider will accept, so a
+-- picture past this is refused BY NAME after the bytes arrive, and nothing is stored for the model.
+M.MAX_MODEL_BYTES = 8 * 1024 * 1024
+
+-- CALLER HALF for a picture that did NOT fit in one answer (mission files-move-between-nodes, item 4):
+-- the peer named a reference in ITS store; this half brings the file with the node transfer - the same
+-- pieces, the same resume and the same whole-file check every other transfer uses - then checks the
+-- content address the peer named and stores it HERE, so what reaches the model is this node's own
+-- reference and every later step is the one a local read takes.
+function M.adopt_transferred(memory, result, options)
+  local want = result.image_transfer
+  local name = tostring(want.name or 'image')
+  local bytes = tonumber(want.bytes) or 0
+  if bytes > M.MAX_MODEL_BYTES then
+    return nil, { error = 'remote_image_model_limit', capability = 'read', name = name, bytes = bytes,
+      max_bytes = M.MAX_MODEL_BYTES,
+      note = 'the picture is ' .. tostring(bytes) .. ' bytes and the model boundary here accepts '
+        .. tostring(M.MAX_MODEL_BYTES) .. ': nothing was stored, and no bytes were moved for the model.' }
+  end
+  local node = tostring(options.node or '')
+  if node == '' then
+    return nil, { error = 'remote_image_no_node', capability = 'read', name = name,
+      note = 'the picture is on a peer and this call did not say which one: nothing was fetched.' }
+  end
+  local transfer = options.transfer
+  if type(transfer) ~= 'table' or type(transfer.fetch) ~= 'function' then
+    return nil, { error = 'remote_image_transfer_unavailable', capability = 'read', name = name,
+      note = 'lua/core/remote_transfer.lua is not available here, so the picture could not be brought over.' }
+  end
+  local source = tostring(want.path or '')
+  if source == '' then
+    return nil, { error = 'remote_image_invalid', capability = 'read', name = name,
+      note = 'the peer named no path for the picture it did not send.' }
+  end
+  local directory = paths.data() .. '/attachments'
+  local incoming = directory .. '/incoming-' .. tostring(host.uuid()) .. '.bin'
+  local moved = transfer.fetch(node, source, incoming, {}, options.transport)
+  if type(moved) ~= 'table' or moved.ok ~= true then
+    return nil, (type(moved) == 'table' and moved) or { error = 'remote_image_transfer_failed', capability = 'read',
+      name = name, note = 'the picture did not travel: nothing was stored.' }
+  end
+  -- WHAT ARRIVES is the store's own form of a picture: base64 TEXT, which is what memory.store_image
+  -- writes and what the content address hashes (`lua/core/memory.lua`). Reading it as an image here
+  -- would refuse the very bytes the address names - measured 24/11 in the two-node row, 1.96 MB moved
+  -- and then "not a picture". It is read as text, checked against the address, and stored as text.
+  local read_ok, text = pcall(host.read_file, incoming)
+  host.remove_file(incoming)
+  if not read_ok or type(text) ~= 'string' or text == '' then
+    return nil, { error = 'remote_image_unavailable', capability = 'read', name = name,
+      note = 'the file arrived (' .. tostring(moved.bytes) .. ' bytes) but could not be read back.' }
+  end
+  local actual = host.sha256(text)
+  local claimed = tostring(want.sha256 or '')
+  if claimed == '' or actual ~= claimed then
+    return nil, { error = 'remote_image_digest_mismatch', capability = 'read', name = name,
+      sha256 = claimed, actual = actual,
+      note = 'the picture that arrived is not the one the peer named: nothing was stored.' }
+  end
+  local mime = tostring(want.mime or '')
+  if type(memory.image_mime_supported) ~= 'function' or not memory.image_mime_supported(mime) then
+    return nil, { error = 'remote_image_type_unsupported', capability = 'read', name = name, mime = mime }
+  end
+  local reference, problem = memory.store_image({ name = name, mime = mime, data = text })
+  if not reference then
+    return nil, { error = 'remote_image_store_failed', capability = 'read', name = name, detail = tostring(problem) }
+  end
+  if reference.sha256 ~= claimed then
+    return nil, { error = 'remote_image_digest_mismatch', capability = 'read', name = name,
+      sha256 = claimed, actual = tostring(reference.sha256) }
+  end
+  result.image_transfer = nil
+  return reference
+end
+
 -- CALLER HALF: verify what the peer said and store it HERE. Answers a reference of this node's own, or
 -- nil and a named refusal - never a half-adopted picture.
-function M.adopt(memory, result)
+function M.adopt(memory, result, options)
+  if type(result) == 'table' and result.image_data == nil and type(result.image_transfer) == 'table' then
+    return M.adopt_transferred(memory, result, type(options) == 'table' and options or {})
+  end
   local data = type(result) == 'table' and result.image_data or nil
   if type(data) ~= 'table' then return nil end
   result.image_data = nil

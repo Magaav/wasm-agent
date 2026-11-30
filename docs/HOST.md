@@ -813,6 +813,7 @@ Adding a capability is two edits: one row in its area's file under `capability_r
 ; the row files under rust/wa-capabilities/src/capability_rows/ by the drift test in capabilities.rs (cargo test -p wa-capabilities capabilities::tests).
 ; Lines starting with ";" and blank lines are ignored by the checker.
 append_file          writes files
+append_bytes         writes files
 audio                device
 beat                 read-only
 binary_changed       read-only
@@ -907,6 +908,7 @@ process_identity     read-only
 quickjs              runs a process
 read_file            read-only
 read_image_base64    read-only
+read_range           read-only
 relay                network
 remove_file          writes files
 rename_file          writes files

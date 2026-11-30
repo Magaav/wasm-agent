@@ -686,7 +686,7 @@ M.admin = {
     params = { type = "object", description = "Values for the spell's declared parameters." },
     binary = { type = "string", description = "For an `upgrade` step: the wa binary to install. Defaults to the step's own value." },
     path = { type = "string", description = "Where to write the plan. Defaults to <state>/spell-plans/<name>.json." } }, { "name" }),
-  schema("remote", "Run a capability on another wasm-agent node (peer). Nodes are discovered by ed25519 key through the rendezvous, so the name or node_id is enough. Put the capability's own parameters at this same level, flat: {\"node\":\"<name>\",\"capability\":\"bash\",\"command\":\"ls\"} or {\"node\":\"<name>\",\"capability\":\"read\",\"path\":\"/etc/hosts\"} or {\"node\":\"<name>\",\"capability\":\"edit\",\"path\":\"...\",\"edits\":[{\"old_text\":\"...\",\"new_text\":\"...\"}]}: an edit there is the edit you know here - exactly-once match, the nearest region on a miss, the read-before-edit fence judged by what this session read on that node - and the change is recorded here, so /undo restores that file there. Text reads work. A picture read (png, jpeg, gif, webp, up to 1000000 bytes) returns the picture with this call's result; not inside a calls batch. Inside codemode tools.remote runs the read-only capabilities (read, ls, grep, sessions, session, search_messages, recall, read-only bash ...); effects run here, outside. capability:\"batch\" with calls:[{capability,...},...] runs up to 8 reads in one round trip.", {
+  schema("remote", "Run a capability on another wasm-agent node (peer). Nodes are discovered by ed25519 key through the rendezvous, so the name or node_id is enough. Put the capability's own parameters at this same level, flat: {\"node\":\"<name>\",\"capability\":\"bash\",\"command\":\"ls\"} or {\"node\":\"<name>\",\"capability\":\"read\",\"path\":\"/etc/hosts\"} or {\"node\":\"<name>\",\"capability\":\"edit\",\"path\":\"...\",\"edits\":[{\"old_text\":\"...\",\"new_text\":\"...\"}]}: an edit there is the edit you know here - exactly-once match, the nearest region on a miss, the read-before-edit fence judged by what this session read on that node - and the change is recorded here, so /undo restores that file there. Text reads work. A picture read (png, jpeg, gif, webp, up to 1000000 bytes) returns the picture with this call's result; not inside a calls batch. A whole file moves in one call: capability \"fetch\" brings {path} on that node to {to} here, and \"put\" sends a local {path} to {to} there, answered with the path, bytes and sha256; not inside a calls batch. Inside codemode tools.remote runs the read-only capabilities (read, ls, grep, sessions, session, search_messages, recall, read-only bash ...); effects run here, outside. capability:\"batch\" with calls:[{capability,...},...] runs up to 8 reads in one round trip.", {
     node = { type = "string", description = "Peer name or node_id (the nodes tool lists them)." },
     capability = { type = "string", description = "Tool to run on that node, e.g. bash, read, client, shell." },
     command = { type = "string", description = "For bash/shell: the command." },
@@ -2998,6 +2998,66 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       return { error = "unknown_node:" .. tostring(call.node), online_nodes = online_nodes(),
         note = "No peer is named " .. tostring(call.node) .. ". Use one of online_nodes (or a node_id from the nodes tool)." }
     end
+    -- ONE TRANSFER, ANY FILE, EITHER DIRECTION (mission files-move-between-nodes, item 1).
+    -- `fetch` brings a file from that node HERE and `put` sends this node's file THERE, as one call:
+    -- `lua/core/remote_transfer.lua` owns the pieces, the digests, the resume and the rename, and the
+    -- pieces are ordinary signed peer calls (`fetch_chunk`/`put_chunk`), so no new port and no new
+    -- trust is involved. An effect on a filesystem, so it never travels in a `calls` batch.
+    --
+    -- WHICH PATH IS THIS NODE'S: a `fetch`'s `to` is a path HERE and is resolved as every local path
+    -- is (this session's working directory, then the fence); a `put`'s `path` is the local one, while
+    -- its `to` names a path on the PEER and the transfer refuses a relative one there. A call
+    -- addressed to this node runs the same two capabilities in process - identical rules, no wire.
+    if call.capability == "fetch" or call.capability == "put" then
+      -- The name this call uses for the peer, computed HERE because the branch sits above the point
+      -- the ordinary path computes it (`target` below): a transfer that called remote_call(nil, ...)
+      -- answered unknown_node:nil (measured 24/11 in the two-node row).
+      -- THE NODE ID, not the display name: two nodes may carry the same name (a scratch pair takes the
+      -- machine's own name when neither home set one, and this row met exactly that: peer "wt" resolved
+      -- back to "wt" here and the mount refused self_call). An id is the one name a call cannot get wrong.
+      local peer_name = node.node_id or node.name
+      local transfer = dofile('lua/core/remote_transfer.lua')
+      local asked = {}
+      for key, value in pairs(type(call.args) == "table" and call.args or {}) do asked[key] = value end
+      if call.capability == "fetch" then
+        local named = asked.to
+        if type(named) ~= "string" or named == "" then
+          -- No `to`: the file keeps its own name in this session's working directory.
+          local base = type(asked.path) == "string" and asked.path:match("([^/\\]+)$") or nil
+          named = base
+        end
+        if type(named) ~= "string" or named == "" then
+          return { error = "transfer_destination_required", capability = "fetch", path = asked.path,
+            note = "name where the file lands on THIS node: {capability:\"fetch\", path:\"/there/x\", to:\"x\"}." }
+        end
+        asked.to = resolve_path(memory, ctx, named)
+      else
+        asked.path = resolve_path(memory, ctx, asked.path)
+      end
+      -- THIS NODE'S half is guarded as the tool it stands for (orchestrator's read, 30/11): a fetch WRITES its
+      -- `to` here (and may overwrite it), a put READS its `path` here. Without this, a fetch could replace
+      -- connector code or a key file and a put could send the vault to a peer - the peer halves were guarded,
+      -- this node's were not.
+      do
+        local guard = dofile('lua/core/secret_guard.lua')
+        local denied = call.capability == "fetch" and guard.check("write", { path = asked.to })
+          or (call.capability == "put" and guard.check("read", { path = asked.path })) or nil
+        if denied then return denied end
+      end
+      local options = { overwrite = asked.overwrite == true }
+      if node.local_node then
+        -- Addressed to THIS node: served in process by the same two capabilities, so the guards,
+        -- the policy, the resume and the refusals are the ones a peer meets, and no byte crosses a wire
+        -- only to come back.
+        local transport = { remote_call = function(_, capability, piece)
+          local module = dofile('lua/core/remote_transfer.lua')
+          if capability == "fetch_chunk" then return module.serve_fetch(piece) end
+          return module.serve_put(piece)
+        end }
+        return transfer[call.capability](peer_name, asked.path, asked.to, options, transport)
+      end
+      return transfer[call.capability](peer_name, asked.path, asked.to, options)
+    end
     -- What the peer must know about this SESSION, not about the answer: the page of a file it was
     -- served there, and that it wants the before/after text of a change back. Both travel in the signed
     -- body (nodes.lua M.remote_call options) and never in `args`, which is the model's own text.
@@ -3083,6 +3143,27 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
         result.next = REMOTE_REFUSALS[result.error]
       end
     end
+    -- A MEDIA FILE A PEER PRODUCED LANDS HERE (mission files-move-between-nodes, item 5).
+    -- `mcp_whatsapp_download` writes the decrypted media on the node that runs the account and answers a
+    -- PATH - a path on the wrong machine, which is what a caller here could not open
+    -- (whatsapp-transcription-works item e). The file is brought with the node transfer, checked against
+    -- the bytes that arrived, and the answer names THIS node's copy; the peer's own path travels as
+    -- `remote_path` so nothing is lost. A download that did not travel is the transfer's own refusal,
+    -- never a path to another machine.
+    if not node.local_node and call.capability == "mcp_whatsapp_download" and type(result) == "table"
+        and result.error == nil and type(result.path) == "string" and result.path ~= "" then
+      local transfer = dofile('lua/core/remote_transfer.lua')
+      local name = tostring(result.filename or result.path:match("[^/]+$") or "download")
+      local to = resolve_path(memory, ctx, name)
+      local moved = transfer.fetch(node.node_id or node.name, result.path, to, {})
+      if type(moved) ~= "table" or moved.ok ~= true then return moved end
+      result.remote_path, result.path = result.path, to
+      result.sha256 = moved.sha256
+      result.bytes = moved.bytes
+      result.fetched = { calls = moved.calls, ms = moved.ms, resumed_from = moved.resumed_from }
+      result.note = "the media was written on that node and brought here by one transfer: this path is "
+        .. "the copy on THIS node"
+    end
     -- A file this call changed on ANOTHER node (Victor 22/11: every create/edit has to be visible). The
     -- peer's answer carries no text this node could draw - an edit's digests address the PEER's store -
     -- so the card is one honest row naming the path and the node, never nothing. A `local_node` peer
@@ -3131,8 +3212,12 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     -- wrong machine, and naming an adopted picture "on the wrong machine" would refuse the very transfer
     -- this branch is here to accept (measured: the refusal fired on a successful adoption).
     local adopted
-    if type(result) == "table" and result.image_data ~= nil then
-      local reference, problem = dofile('lua/core/remote_image.lua').adopt(memory, result)
+    -- TWO SHAPES, one place: bytes inside the answer (a picture that fits in one signed answer), or a
+    -- reference to a picture too big for one, which is brought with the node transfer here
+    -- (mission files-move-between-nodes, item 4: the 1 MB cap stops refusing and starts transferring).
+    if type(result) == "table" and (result.image_data ~= nil or result.image_transfer ~= nil) then
+      local reference, problem = dofile('lua/core/remote_image.lua').adopt(memory, result,
+        { node = node.node_id or node.name, transfer = dofile('lua/core/remote_transfer.lua') })
       if not reference then return problem end
       adopted = reference
     end

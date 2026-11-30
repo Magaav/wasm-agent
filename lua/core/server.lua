@@ -1637,6 +1637,17 @@ local function node_capability(capability, args, caller, request)
     -- a master receives the model's words about the harness with third-party text stripped, never a
     -- transcript. A read in every sense: the ledger is opened for SELECT and nothing is written.
     return dofile("lua/core/turnfeed.lua").serve(args)
+  elseif capability == "fetch_chunk" or capability == "put_chunk" then
+    -- ONE transfer between nodes (lua/core/remote_transfer.lua, mission files-move-between-nodes):
+    -- one PIECE per signed call. `fetch_chunk` reads from this node and `put_chunk` writes to it, and
+    -- each runs the guard of the tool it stands for - secret_guard's `read` and `write` names, the
+    -- same check `tools.dispatch` runs for those tools - so a transfer can reach nothing a read or a
+    -- write could not. The pieces are graded by the mesh as `read` and as `control` (MESH_VERBS), the
+    -- size and piece ceilings are THIS node's policy, and the file only appears after this node
+    -- recomputes its whole sha256 and renames it (host.rename_file refuses an existing target).
+    local transfer = dofile("lua/core/remote_transfer.lua")
+    if capability == "fetch_chunk" then return transfer.serve_fetch(args) end
+    return transfer.serve_put(args)
   elseif capability == "capabilities" then
     -- What THIS node accepts for the role the verified caller holds (item 7 of the node-ops round):
     -- a peer reported capabilities = [] to every caller because the field was never filled. The work
@@ -1774,8 +1785,13 @@ end
 -- Without one the legacy list is the whole rule, unchanged.
 local MESH_VERBS = {
   read = { read = true, ls = true, grep = true, sessions = true, session = true,
-    search_messages = true, recall = true, status = true, health = true, turns = true },
+    search_messages = true, recall = true, status = true, health = true, turns = true,
+    -- A transfer's reading half is a read with a byte offset, and nothing else: it is graded where
+    -- `read` is, so a read-only grant covers it and a control grant is not needed to take a file.
+    fetch_chunk = true },
   control = { bash = true, write = true, edit = true, shell = true, chat = true, client = true,
+    -- The writing half of a transfer is a write, graded with it.
+    put_chunk = true,
     set_role = true, set_model = true, set_model_less = true, set_provider = true, subagent = true, spell_save = true,
     spell_run = true, access = true, services = true },
 }
@@ -1923,6 +1939,12 @@ local MANAGED_CAPABILITIES = { status=true, set_role=true, read=true, write=true
   -- asks a peer for - without it every peer reported capabilities = [] whatever it could do.
   capabilities=true,
   operation=true,
+  -- The two halves of ONE transfer between nodes (lua/core/remote_transfer.lua, mission
+  -- files-move-between-nodes): `fetch_chunk` serves a bounded piece of a path this node holds and
+  -- `put_chunk` receives one. `fetch_chunk` is graded `read` and `put_chunk` `control` in MESH_VERBS,
+  -- and each runs the same guard the read/write tool runs, so admitting these names admits nothing a
+  -- read or a write on this node does not already allow. Masters only, like every name above.
+  fetch_chunk=true, put_chunk=true,
   -- The speech queue's worker path (docs/QUEUE.md "Phase 2"). An enrolled worker may take,
   -- heartbeat and settle a job; it cannot enqueue, requeue or read another job's audio.
   stt=true,
