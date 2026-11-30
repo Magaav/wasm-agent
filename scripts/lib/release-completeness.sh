@@ -91,6 +91,16 @@ wa_release_tag_state() { # <slug> <tag>
     404) printf 'missing\n'; return 1 ;;
     ''|000) printf 'unknown (the release API did not answer)\n'; return 2 ;;
     403|429)
+      # THE DOWNLOAD URL IS NOT RATE-LIMITED (30/11: the scratch install of 4fae07d5 by download refused with
+      # components_unknown - the tokenless API at 0/60 - while every asset of components-910b215373ee answered 200).
+      # A stranger's first install is exactly a tokenless node, so ask the one asset every tag of this kind carries,
+      # where a node's own fetch would get it: a 200 there is a published tag. Anything else falls through to the
+      # held list and then to unknown, as before - a 404 on one asset is not proof the TAG is missing.
+      local probe_asset=""
+      case "$tag" in components-*) probe_asset=components.lock ;; node-*) probe_asset="$tag.manifest" ;; esac
+      if [ -n "$probe_asset" ] && [ "$(wa_release_http_status "$(wa_release_asset_url "$slug" "$tag" "$probe_asset")" 2>/dev/null)" = 200 ]; then
+        printf 'published (its %s answers 200 at the download URL; the API is rate limiting)\n' "$probe_asset"; return 0
+      fi
       # A TOKENLESS NODE IS RATE-LIMITED, NOT TOLD THERE IS NO RELEASE (work retry #3, 27/11: `HTTP 403` became
       # `components_unknown: ... unknown is not published`, which turned "I could not ask" into a verdict). The node
       # already keeps a release list it fetched for its own updates; ask that before giving up, and say which source
