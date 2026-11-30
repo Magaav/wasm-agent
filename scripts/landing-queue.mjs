@@ -88,47 +88,17 @@ function open(options) {
 
 const age = seconds => (seconds === null || seconds === undefined ? 'now' : `${Math.max(0, now() - seconds)}s`);
 
-// ---- the release a landed commit needs ----------------------------------------------------------
-//
-// A landing is the moment a commit becomes installable, so it is the moment the prebuilt binary for
-// it must exist: `scripts/deploy.sh` installs a published release when the commit's compiled inputs
-// are covered, and compiles on the node only when there is none. Measured 2026-11-10: neither of
-// that day's two landings published anything, and the aarch64 release for 1d23cbed had to be made by
-// hand afterwards - so a remote update of openclaw would have fallen back to a build on the node it
-// was replacing, which is the path this project does not want.
-//
-// `--ensure` is what makes this affordable: a commit whose compiled inputs are already covered (every
-// Lua-only, docs-only or test-only landing) answers in seconds and builds nothing. A Rust landing
-// pays one build here instead of on each node.
-//
-// It can never fail the landing: the merge is already pushed and read back, and a failed publish is a
-// fact about the release, not about main. The outcome - published, covered by an earlier release, or
-// why not - is recorded in the queue row and printed, and the publisher's own log is kept beside the
-// queue so an operator can read what happened without re-running it.
-// Every target the channel publishes, named together in ONE publisher run. The release tag is the
-// commit (`node-<sha12>`) and it carries ONE manifest whose rows are the targets that build covered, and
-// a re-publish replaces that manifest (`gh release upload --clobber`). Measured 2026-11-11: a second run
-// per target would leave the second target's one-row manifest as the release's only manifest, and a node
-// of the first target would then find no row for its triple and fall back to compiling - which is the
-// cost this step exists to remove (work: x86_64, 2 cores, ~100 s incremental, 19 min bootstrap). So the
-// publisher does both in one invocation; the queue reads its answer per target.
+// RELEASE ROWS OF OLDER LANDINGS. Until 30/11 a landing published the node binaries for what it pushed and recorded
+// the verdict per target in its row; `status` still reads those rows (previous_release, release_warnings). A ship
+// publishes nothing since then: scripts/factory-artifact.sh builds and signs the newest health-green commit in the
+// release lane's own environment (see the end of commandLand).
 const RELEASE_TARGETS = ['aarch64-unknown-linux-gnu', 'x86_64-unknown-linux-gnu'];
 const RELEASE_OK = new Set(['published', 'covered']);
-const RELEASE_TIMEOUT_MS = 45 * 60 * 1000;
 
-const lastLine = text => String(text || '').trim().split(/\r?\n/).filter(Boolean).slice(-1)[0] || '';
-
-// Which target a failure line is about (`build_failed: wa for x86_64-unknown-linux-gnu.2.31`,
-// `binary_missing: .../wa-x86_64-unknown-linux-gnu-abc123`), or '' when the line names none.
-const releaseTargetOf = line => RELEASE_TARGETS.find(target => String(line).includes(target)) || '';
-
-// The publish, from a detached worktree pinned at the landed commit: the publisher builds from a checkout whose HEAD
-// is the commit, and the canonical checkout belongs to the next landing as soon as the row is finished. One
-// target dir for every such publish (warm after the first, and never the one the ship checks compile in).
-export const PUBLISH_TARGET_DIR = process.env.WA_PUBLISH_TARGET_DIR || path.join(os.homedir(), '.wasm-agent', 'build', 'target', 'publish-node');
 // THE FULL SUITE BESIDE THE TRAIN (five-lanes step 3): every landing starts scripts/factory-health.sh detached, at
 // nice 19. It measures the newest tip once (a flock: a run already going measures whatever is newest when it
-// ends), and reverts through this queue a landing that turned a row red. The fixtures and WA_FACTORY_HEALTH=0 skip it.
+// ends), reverts through this queue a landing that turned a row red, and asks the release lane for an artifact of a
+// tip it proved green. The fixtures and WA_FACTORY_HEALTH=0 skip it.
 function startHealth({canonical, say}) {
   if (process.env.WA_LANDING_FIXTURE === '1' || process.env.WA_FACTORY_HEALTH === '0') return;
   const script = path.join(canonical, 'scripts', 'factory-health.sh');
@@ -138,61 +108,6 @@ function startHealth({canonical, say}) {
     child.unref();
     say(`health started beside the train (pid ${child.pid}; <git dir>/wa-factory/health.log)`);
   } catch (error) { say(`health not started: ${error.message}`); }
-}
-
-function publishBeside({canonical, commit, dir}) {
-  const root = path.join(dir, 'publish', commit.slice(0, 12));
-  const remove = () => { git(canonical, ['worktree', 'remove', '--force', root]); try { fs.rmSync(root, {recursive: true, force: true}); } catch {} };
-  if (fs.existsSync(root)) remove();
-  fs.mkdirSync(path.dirname(root), {recursive: true});
-  const added = git(canonical, ['worktree', 'add', '--detach', '--force', root, commit]);
-  if (added.status !== 0) {
-    const why = `publish_pin_failed: could not pin ${commit.slice(0, 12)} for the publish: ${lastLine(added.stderr)}`;
-    return {state: 'failed', tag: '', seconds: 0, detail: why, failed: [...RELEASE_TARGETS],
-      targets: Object.fromEntries(RELEASE_TARGETS.map(t => [t, {state: 'failed', detail: why}]))};
-  }
-  try { return publishNodeRelease(root, commit, dir, {targetDir: PUBLISH_TARGET_DIR}); } finally { remove(); }
-}
-
-function publishNodeRelease(canonical, commit, dir, {targetDir = ''} = {}) {
-  const started = Date.now();
-  const args = ['scripts/publish-node-binaries.sh', '--ensure', '--publish'];
-  for (const target of RELEASE_TARGETS) args.push('--target', target);
-  args.push('--commit', commit);
-  if (targetDir) args.push('--target-dir', targetDir);
-  const run = spawnSync('bash', args, {cwd: canonical, encoding: 'utf8', timeout: RELEASE_TIMEOUT_MS, env: process.env});
-  const output = `${run.stdout || ''}${run.stderr || ''}`.trim();
-  const seconds = Math.round((Date.now() - started) / 1000);
-  const log = path.join(dir, `release-${commit.slice(0, 12)}.log`);
-  try { fs.writeFileSync(log, `${output}\n`, 'utf8'); } catch { /* the row still carries the reason */ }
-  const targets = Object.fromEntries(RELEASE_TARGETS.map(target =>
-    [target, {state: 'unknown', detail: 'the publisher reported nothing for this target'}]));
-  const timedOut = Boolean(run.error && run.error.code === 'ETIMEDOUT');
-  if (timedOut || run.status !== 0) {
-    // Name the target the run stopped at, and never call the other one covered: a run that died between
-    // the two builds verified neither. Both states are read by `status` on the next landing.
-    const tail = lastLine(output);
-    const failed = releaseTargetOf(tail);
-    const why = timedOut ? `the publisher did not finish within ${RELEASE_TIMEOUT_MS / 60000} min` : (tail || `the publisher exited ${run.status}`);
-    for (const target of RELEASE_TARGETS) {
-      targets[target] = !failed || target === failed
-        ? {state: 'failed', detail: why}
-        : {state: 'unverified', detail: `the publish run stopped at ${failed}: ${why}`};
-    }
-    return {state: 'failed', tag: '', targets, seconds, log, detail: why,
-      failed: RELEASE_TARGETS.filter(target => !RELEASE_OK.has(targets[target].state))};
-  }
-  const covered = output.match(/covered: (\S+) covers the compiled inputs of \S+ for ([^(\n]+)/);
-  const tag = (output.match(/publish-node-binaries ok: (\S+)/) || [])[1] || (covered ? covered[1] : '');
-  const coveredFor = covered ? covered[2].split(/\s+/).filter(Boolean) : [];
-  for (const target of RELEASE_TARGETS) {
-    targets[target] = coveredFor.includes(target)
-      ? {state: 'covered', tag, detail: `covered by ${covered[1]}`}
-      : {state: 'published', tag, detail: `published ${tag}`};
-  }
-  const state = coveredFor.length === RELEASE_TARGETS.length ? 'covered' : 'published';
-  return {state, tag, targets, seconds, log, failed: [],
-    detail: lastLine(output) || (state === 'covered' ? `covered by ${tag}` : `published ${tag}`)};
 }
 
 // One line an operator reads: every target's own verdict, never an aggregate that hides one of them.
@@ -227,13 +142,15 @@ function previousLanding(db) {
   if (!row || !row.result) return null;
   let result;
   try { result = JSON.parse(row.result); } catch { return null; }
+  // A ship carries no release since the publish left it (30/11): no release, no verdict, no warning.
+  if (!result.release) return {id: row.id, owner: row.owner, branch: row.branch, landed_at: row.ended_at, commit: result.merged || '', release: null};
   return {id: row.id, owner: row.owner, branch: row.branch, landed_at: row.ended_at,
     commit: result.merged || '', release: normalizeRelease(result.release)};
 }
 
 // The verdict per target, then a WARNING row for every target that is not published or covered.
 function releaseVerdict(landing) {
-  if (!landing) return {lines: [], warnings: []};
+  if (!landing || !landing.release) return {lines: [], warnings: []};
   const sha = String(landing.commit || '').slice(0, 12) || 'unknown';
   const release = landing.release;
   const states = release
@@ -1279,8 +1196,6 @@ async function commandLand(options) {
   // Before this lander touches anything: what did the LAST landing publish? Printed per target, with a
   // named warning row for each target it left uncovered - a lander that is about to make a commit
   // installable reads the standing fact first, and the row never blocks it.
-  const previous = previousLanding(db);
-  for (const line of [...releaseVerdict(previous).lines, ...releaseVerdict(previous).warnings]) say(line);
   const acquired = await enqueueAndWait(options);
   if (!acquired.granted) return acquired;
   const id = acquired.id;
@@ -1567,21 +1482,15 @@ async function commandLand(options) {
     // A landing makes a commit installable, so it publishes the prebuilt binary for it. This runs
     // AFTER the push and the readback, so nothing here can make main's content depend on a build; a
     // failure is recorded, never rolled back into a refusal of a landing that already happened.
-    // THE PUBLISH RUNS BESIDE THE TRAIN (30/11). It used to run here, inside the lease: main was already pushed,
-    // and the next landing still waited for two cross builds and a signature (#184: 225 s between the deploy gate
-    // and "landed"; up to RELEASE_TIMEOUT_MS when cargo really builds). The row is finished first - the queue is
-    // free - and this process then publishes from a worktree pinned at the landed commit (the canonical tree is
-    // the next landing's), with its own target dir, and writes the verdict into the row it already closed.
-    const running = {state: 'running', tag: '', targets: {}, seconds: 0, detail: 'publishing beside the train', failed: []};
+    // A SHIP PUBLISHES NOTHING (Fable 30/11, after #184-#191: every per-landing publish failed on signing, and the
+    // ship queue's environment runs branch code and branch tests, so it must hold nothing worth stealing - no vault
+    // URL, no signing access). Ship = merge, the checks its diff reaches, push. The binaries are the RELEASE lane's:
+    // scripts/factory-artifact.sh builds and signs the newest commit factory health proved green, in its own
+    // environment. (History: the publish ran inside the lease until #187, then beside the train until this commit.)
     finish('landed', `${options.branch} landed at ${merged.slice(0, 12)} in ${now() - acquired.row.created_at}s (${rerun ? 'retested' : 'no retest'}; upstream ${delta.retest.why})`,
-      {result: JSON.stringify({merged, upstream, rerun, delta: delta.counts, release: running})});
-    const release = publishBeside({canonical, commit: merged, dir});
-    db.prepare('UPDATE queue SET result=? WHERE id=?').run(JSON.stringify({merged, upstream, rerun, delta: delta.counts, release}), id);
-    logRow(db, id, 'published', `${release.state} in ${release.seconds}s`);
-    say(`#${id} release ${describeRelease(release)} in ${release.seconds}s`);
-    for (const warning of releaseVerdict({id, branch: options.branch, landed_at: now(), commit: merged, release}).warnings) say(warning);
+      {result: JSON.stringify({merged, upstream, rerun, delta: delta.counts})});
     startHealth({canonical, say: line => say(`#${id} ${line}`)});
-    return {id, granted: true, merged, pushed: true, rerun, release};
+    return {id, granted: true, merged, pushed: true, rerun};
   } catch (error) {
     // An error that is not already a terminal state leaves the claim abandoned, never silently held.
     const row = db.prepare('SELECT state FROM queue WHERE id=?').get(id);

@@ -36,6 +36,8 @@ H() { bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$T/out" 2>&1; }
 ITEMS="$REPO/.git/wa-factory"
 
 H; ok '[ $? = 0 ] && grep -q "first measurement recorded" "$T/out"' 'the first run records main and compares nothing'
+base=$(g rev-parse HEAD)
+ok 'grep -qP "\trequested\t$base\thealth green" "$ITEMS/artifacts.tsv"' 'a tip green on the full suite is requested from the release lane'
 H; ok 'grep -q "already measured" "$T/out"' 'a tip is measured once'
 land l1 a; land l2 broken; m2=$(g rev-parse HEAD); land l3 c; tip=$(g rev-parse HEAD)
 H; rc=$?
@@ -49,6 +51,7 @@ ok 'grep -qP "\tflaky\ty\t" "$ITEMS/items.tsv" && ! grep -q "revert-.*y" "$T/lan
 calls=$(grep -c " x " "$T/row-calls")
 ok '[ "$calls" -le 5 ]' "the bisect runs x at most 5 times for 3 landings ($calls)"
 ok '[ "$(jq -r .sha "$ITEMS/health.json")" = "$tip" ]' 'the measured tip is recorded'
+ok '! grep -q "$tip" "$ITEMS/artifacts.tsv"' 'a red tip is never requested, so never published'
 ok '[ -z "$(git -C "$REPO" worktree list --porcelain | grep -c health-tree | grep -v ^0)" ]' 'the bisect tree is removed'
 # The queue's side: the health identity lands factory/revert-<sha12> and nothing else.
 scope=$(cd "$ROOT" && node --input-type=module -e '

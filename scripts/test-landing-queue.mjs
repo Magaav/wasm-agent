@@ -311,25 +311,16 @@ async function deltaClassification() {
   const originMain = git(ORIGIN, 'rev-parse', 'refs/heads/main').trim();
   const canonicalHead = git(CANONICAL, 'rev-parse', 'HEAD').trim();
   check('the landing is on origin/main and read back', originMain === canonicalHead && /readback origin refs\/heads\/main/.test(landed.stdout), landed.stdout);
-  // A landing is the moment a commit becomes installable, so it publishes the prebuilt binaries for what
-  // it just pushed - or says why not - for EVERY target the channel serves. Measured 2026-11-11: work is
-  // x86_64 Linux and compiled each update in ~100 s incremental (19 min bootstrap, 2 cores), because the
-  // queue only ever published aarch64. Measured 2026-11-10: neither of that day's landings published one,
-  // and the release had to be made by hand afterwards.
-  const publisherArgs = fs.existsSync(path.join(WORK, 'publisher-args')) ? fs.readFileSync(path.join(WORK, 'publisher-args'), 'utf8').trim() : '';
-  check('the landing publishes both Linux targets in one publisher run (one manifest, two rows)',
-    publisherArgs.includes('--ensure --publish --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu --commit ' + originMain), publisherArgs);
-  const publisherCwd = fs.existsSync(path.join(WORK, 'publisher-cwd')) ? fs.readFileSync(path.join(WORK, 'publisher-cwd'), 'utf8').trim() : '';
-  check('the publish runs from a worktree pinned at the landed commit, never the canonical tree the next landing uses',
-    publisherCwd !== '' && path.resolve(publisherCwd) !== path.resolve(CANONICAL) && publisherCwd.includes(`publish${path.sep}${originMain.slice(0, 12)}`), publisherCwd);
-  check('with its own target dir (not the one the ship checks compile in)', /--target-dir \S+/.test(publisherArgs), publisherArgs);
-  check('and only after the row is finished: the queue is free while it publishes',
-    landed.stdout.indexOf('landed: change/proven') >= 0 && landed.stdout.indexOf('landed: change/proven') < landed.stdout.indexOf('release covered'), landed.stdout);
-  check('the pinned worktree is removed afterwards', !fs.existsSync(publisherCwd), publisherCwd);
+  // A SHIP PUBLISHES NOTHING (moved by "a ship publishes nothing", Fable 30/11): the per-landing publish this row
+  // used to assert - both targets in one run, from a pinned worktree, beside the train - left the ship path, because
+  // the ship environment runs branch code and must hold no signing access. The release lane's
+  // scripts/factory-artifact.sh builds the newest health-green commit instead (scripts/test-factory-artifact.sh).
+  check('a ship never calls the publisher', !fs.existsSync(path.join(WORK, 'publisher-args')), 'publisher-args exists');
+  check('and its output names no release', !/release (covered|failed|published)/.test(landed.stdout), landed.stdout);
+  const landedRow = qJson(['history', '--limit', '50']).find(row => row.action === 'landed' && /change\/proven/.test(row.detail || ''));
+  check('the landing row is finished with no release in it', Boolean(landedRow), JSON.stringify(landedRow));
   const phasesRow = qJson(['history', '--limit', '50']).find(row => row.action === 'phases');
   check('every outcome logs where its seconds went (a phases row)', phasesRow && /"checks":\d+/.test(phasesRow.detail), JSON.stringify(phasesRow));
-  check('and records the publisher answer per target',
-    /release covered \(aarch64-unknown-linux-gnu=covered, x86_64-unknown-linux-gnu=covered\)/.test(landed.stdout), landed.stdout);
 
   const after = q(['classify', '--from', 'HEAD~1', '--to', 'HEAD', '--json']);
   const delta = JSON.parse(after.stdout);
@@ -337,18 +328,15 @@ async function deltaClassification() {
     delta.paths.length > 0 && delta.paths.every(entry => typeof entry.class === 'string'), JSON.stringify(delta.paths));
   check('classify says a code move is test-relevant', delta.retest.required === true, JSON.stringify(delta.retest));
 
-  // A publisher that cannot run is a fact about the release, never a rollback of a landing that
-  // happened: main stays where it was pushed and the row says why no binary was published.
+  // A publisher that would fail cannot touch a ship any more: it is never called (moved by "a ship publishes
+  // nothing", 30/11). The landing lands, says nothing about a release, and prints no previous release verdict.
   fs.rmSync(path.join(WORK, 'publisher-args'), {force: true});
   branch('change/no-release', 'docs/no-release.md', '# no release\n');
   const unreleased = q(['land', '--branch', 'change/no-release', '--owner', SESSION, '--checks', 'echo fixture-checks-ran'],
     {env: {WA_TEST_PUBLISH_FAIL: '1'}});
   check('a landing whose release could not be published still lands', unreleased.status === 0, unreleased.stdout + unreleased.stderr);
-  check('and the row records why the release was not published, for every target',
-    /release failed \(aarch64-unknown-linux-gnu=failed, x86_64-unknown-linux-gnu=failed\): .*publish_tool_missing/.test(unreleased.stdout), unreleased.stdout);
-  check('a land prints the PREVIOUS landing\'s release verdict per target',
-    new RegExp(`release for ${originMain.slice(0, 12)} \\(landed by change/proven #\\d+, .*aarch64-unknown-linux-gnu=covered, x86_64-unknown-linux-gnu=covered`).test(unreleased.stdout),
-    unreleased.stdout);
+  check('and the publisher is still never called', !fs.existsSync(path.join(WORK, 'publisher-args')), 'publisher-args exists');
+  check('a land prints no release verdict, its own or the previous landing\'s', !/release (for|failed|covered)/.test(unreleased.stdout), unreleased.stdout);
   check('main is the same commit the landing pushed',
     git(ORIGIN, 'rev-parse', 'refs/heads/main').trim() === git(CANONICAL, 'rev-parse', 'HEAD').trim());
 }
@@ -470,18 +458,11 @@ function dirtyCanonical() {
   check('status flags the tree as dirty and lists the files',
     state.canonical_dirt.dirty === true && state.canonical_dirt.files.includes('docs/stray-edit.md'),
     JSON.stringify(state.canonical_dirt));
-  // The landing before this one could not publish: `status` says so per target, as a named warning row,
-  // and still exits 0 (a fact about a release is not a reason to stop reading the queue).
-  // The last LANDED row is the landing whose publish failed; the rows after it are pins, not landings,
-  // so `status` must still name that commit (and not the docs commit a later test pushed).
-  const unfunded = state.previous_release && String(state.previous_release.commit || '');
-  check('status names the previous landing and its verdict per target',
-    Boolean(unfunded) && state.previous_release.release.targets['aarch64-unknown-linux-gnu'].state === 'failed',
-    JSON.stringify(state.previous_release));
-  check('status fails loudly, as a named warning row, when a landed commit is not covered',
-    state.release_warnings.length === 2
-      && state.release_warnings.every(warning => new RegExp(`^WARNING release_uncovered ${unfunded.slice(0, 12)} (aarch64|x86_64)-unknown-linux-gnu: failed`).test(warning)),
-    JSON.stringify(state.release_warnings));
+  // A ship carries no release (moved by "a ship publishes nothing", 30/11), so `status` has no release verdict and no
+  // release_uncovered warning for one: a ship can no longer be STUCK on a publish. The release lane reports its own.
+  check('status names the previous landing with no release in it',
+    !state.previous_release || state.previous_release.release === null, JSON.stringify(state.previous_release));
+  check('and raises no release_uncovered warning for a ship', (state.release_warnings || []).length === 0, JSON.stringify(state.release_warnings));
   fs.rmSync(path.join(CANONICAL, 'docs', 'stray-edit.md'));
   const clean = q(['acquire', '--branch', 'change/anyone', '--owner', SESSION, '--no-wait']);
   check('the same queue accepts the tree once it is clean', clean.status === 0 || /NOT granted/.test(clean.stdout), clean.stdout + clean.stderr);
