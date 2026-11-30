@@ -34,6 +34,10 @@ case "$verb" in
   *) echo "usage: factory-artifact.sh [--repo <checkout>] request <sha> | build" >&2; exit 2 ;;
 esac
 
+# The train has priority: the build runs in the background lane (scripts/background-lane.sh).
+if [ -z "${WA_ARTIFACT_LANED:-}" ]; then
+  WA_ARTIFACT_LANED=1 exec bash "$(dirname -- "${BASH_SOURCE[0]}")/background-lane.sh" bash "${BASH_SOURCE[0]}" --repo "$repo" build
+fi
 exec 9>"$items/artifact.lock"
 flock -n 9 || { echo "factory-artifact: a build is running ($items/artifact.lock); it takes the newest request when it ends"; exit 0; }
 newest=$(awk -F'\t' '$2 == "requested" { s = $3 } END { print s }' "$rows")

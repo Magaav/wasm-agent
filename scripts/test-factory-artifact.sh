@@ -14,7 +14,7 @@ echo "$2 $(git -C "$1" rev-parse HEAD)" >> "$T/published"
 [ "${ARTIFACT_FAIL:-}" = 1 ] && { echo "publish-node-binaries: release_not_signed: the sums were not signed"; exit 8; }
 echo "publish-node-binaries ok: node-${2:0:12}"
 EOF
-chmod +x "$T/publish"; export T WA_ARTIFACT_PUBLISH="$T/publish"
+chmod +x "$T/publish"; export T WA_ARTIFACT_PUBLISH="$T/publish" WA_BG_LANE=0
 A_() { bash "$ROOT/scripts/factory-artifact.sh" --repo "$R" "$@"; }
 ROWS="$R/.git/wa-factory/artifacts.tsv"
 A_ build | grep -q "nothing requested"; ok '[ $? = 0 ]' 'with no request nothing is built'
