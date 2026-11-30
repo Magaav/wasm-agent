@@ -2643,6 +2643,10 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     if before == nil then
       before = (host.path_kind and host.path_kind(path) == "file") and false or ""
     end
+    -- What this session was shown of the file gates a whole-file write as it gates an edit (23/11:
+    -- a page written back over the file it was cut from destroyed 281 424 bytes and answered ok:true).
+    local partial = file_tools.write_page_problem(ctx and ctx.session_id, path, before, args.content or "")
+    if partial then return on_this_node(partial) end
     local verified
     local ok = host.write_file and host.write_file(path, args.content or "")
     if ok then
