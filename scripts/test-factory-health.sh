@@ -93,5 +93,11 @@ if systemd-run --user --scope --quiet true >/dev/null 2>&1; then
   land l7 g
   WA_BG_LANE=1 WA_HEALTH_MEASURE="$T/leaky" bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$T/out" 2>&1; sleep 0.5
   ok '[ -s "$T/escaped" ] && ! kill -0 "$(cat "$T/escaped")" 2>/dev/null' 'a fixture that escaped its process group is stopped with the run (its scope)'
+  # A run inside SOMEONE ELSE's scope (the real health run's, when its suite runs this file) reaps nothing of it.
+  land l8 h
+  systemd-run --user --scope --quiet bash -c 'sleep 60 & echo $! > "$1/bystander"; WA_BG_LANE=0 bash "$2/scripts/factory-health.sh" --repo "$3" > "$1/out-nested" 2>&1; sleep 0.5' _ "$T" "$ROOT" "$REPO"
+  ok 'kill -0 "$(cat "$T/bystander")" 2>/dev/null' 'a run inside a scope it does not own stops nothing of that scope'
+  ok '[ ! -s "$ITEMS/health.cgroup" ]' 'and records no scope as its own'
+  kill "$(cat "$T/bystander")" 2>/dev/null
 fi
 echo "factory health: $n checks passed"
