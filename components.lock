@@ -240,7 +240,7 @@ agent-core b24672b26ae4585f53bb6d4f5d9ab3cde61a663148385099eba4951ce8b57d53 3925
 # Built by scripts/build-components.sh codemode: rustc 1.99.1, build root /tmp/wa-component-build/src, two
 # builds in two target dirs, same sha256 both times. 242,422 bytes.
 codemode 541bbba1ec2db6b71af48456a24544ab4ef9aa12d3bb724bb88cde9f8fdb1b26 242422
-graph 0539d0263a021f1734a5d2f6434320dafcbc8068c7b3f2a6f5adf038e4e718b5 8187401
+graph e6588e4c0d669f63a899416532d6868a581a41e54d405c0eeba81dacd3cc9e6b 8187125
 hooks f5fef7083eedac3269aecb50590297935be53e522d282f70bfa97e4bfa7e3e30 215897
 memory 51815e2d8d9595df6b2188097d5a97d97545be69a7804f46a54c8767cb8307f5 207332
 # 18/11 repin of mesh alone (change/components-toolchain: wa-mesh-core's peer-address rule - the
@@ -366,7 +366,7 @@ browser 48aad7e01af1e90f7e8f9c2d049fffde7a32a852b5fa3c935d9cf5a1271b00ae 111354
 # SOURCES codemode a88a41d057f15ead5266aec40cbce9cd6079a96b9c697af8bf65fe60c0aa0544
 # SOURCES email-index 92fb33a0b0a008878cc39408142ba67c90f4641d163b261fb2de6cc728f2dc7d
 # SOURCES email-outbox 3c491d84441a05def2eeafe2a14aed2e2eec1ceecbeee80f93ba834bf22463ae
-# SOURCES graph 963d98538e92d3d7b12b7df989369636f8b2a4a7308b0791c19c6aae0de8beb5
+# SOURCES graph 5eb45945e25b5b9bbb23ceec599964fb4116160fb69218a4fac3fdafb6c15e3d
 # SOURCES hooks c2e4583da7364bc8963e3e0d79bc2749c6d93412eaabd3229e7b5422eed3a143
 # SOURCES memory 0f970ab90801c636a5ed6d7beeacabe43df5d725c068a08ad7f35517d26d9eeb
 # SOURCES mesh c82e5d45fe45fd16b02391c7da6103e319d61d3190a0d387622e61ba86494de3

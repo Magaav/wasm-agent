@@ -220,6 +220,20 @@ function M.artifacts(text)
   return out
 end
 
+-- THE LIVE STORE'S LONGEST WRITE HOLD in the last 24 h, from scripts/store-lock-watch.sh's rows (wa-always-opens,
+-- 30/11): <start> <held ms> <pid> held|holding <command> ... . Victor's "wa will not open" was a hold of ~70 s.
+function M.store_locks(text, now)
+  local best
+  for line in tostring(text or ""):gmatch("[^\n]+") do
+    local at, ms, pid, _, cmd = line:match("^(%d+)\t(%d+)\t(%d+)\t(%a+)\t([^\t]*)")
+    at, ms = tonumber(at), tonumber(ms)
+    if at and ms and now - at <= 86400 and (not best or ms > best.ms) then
+      best = { ms = ms, at = at, pid = tonumber(pid), cmd = cmd }
+    end
+  end
+  return best
+end
+
 function M.measured(text)
   local rows = {}
   for line in tostring(text or ""):gmatch("[^\n]+") do
@@ -272,6 +286,10 @@ function M.collect(opts)
       local r = M.run("git -C '" .. repo .. "' rev-list --count " .. p.sha .. "..origin/main")
       p.behind = r and r.code == 0 and tonumber((r.stdout or ""):match("%d+")) or nil
     end
+  end
+  if repo then
+    local text = M.read(repo .. "/.git/wa-factory/store-locks.tsv")
+    report.store = { watched = text ~= nil, longest = M.store_locks(text or "", now) }
   end
   if repo then report.items = M.items(M.read(repo .. "/.git/wa-factory/items.tsv") or "", now) end
   -- The last thing health said (scripts/factory-health.sh writes one line per step).
@@ -345,8 +363,18 @@ function M.render(report)
     out[#out + 1] = "         not charged (24h): flaky " .. list(items.flaky) .. "; main-red " .. list(items["main-red"])
       .. "; suite past budget " .. tostring(items["suite-budget"]) .. "x"
   end
-  out[#out + 1] = "health   " .. (report.health and report.health:gsub("^%S+ factory%-health: ", ""):sub(1, 110)
-    or "never run (wa factory health; every landing starts it)")
+  -- The live store rides on the health line (one screen, at most 12 lines): its longest write hold in 24 h.
+  local store = ""
+  if report.store then
+    local s = report.store.longest
+    -- the verb, not the path: "idle-reads", "serve"
+    local verb = s and (s.cmd:match("wa%S*%s+.-%-%-db%s+%S+%s+(%S+)") or s.cmd:match("wa%S*%s+(%S+)") or s.cmd:sub(1, 30))
+    store = " | " .. (not report.store.watched and "live store not watched"
+      or not s and "live store: no write held 1 s+ in 24 h"
+      or string.format("live store longest write 24 h: %d ms (%s, pid %d)", s.ms, tostring(verb), s.pid))
+  end
+  out[#out + 1] = "health   " .. (report.health and report.health:gsub("^%S+ factory%-health: ", ""):sub(1, 80)
+    or "never run (wa factory health; every landing starts it)") .. store
   local deploy = L.deploy or {}
   out[#out + 1] = deploy.measured and string.format("deploy   last %d s to %s, %s (target %d s)  %s",
     deploy.seconds, tostring(deploy.node), tostring(deploy.state), t.deploy.seconds, ago(now, deploy.at))

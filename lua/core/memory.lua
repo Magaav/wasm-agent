@@ -266,11 +266,8 @@ local function migrate_shape()
 
   -- 3. The stored span kinds move with the readers: a `turn` span is the step (one model call and the
   --    tools it asked for), a `turn_span` is the run, and an `llm` span is a model call.
-  if table_exists("harness_events") then
-    exec("UPDATE harness_events SET kind='step' WHERE kind='turn'")
-    exec("UPDATE harness_events SET kind='run' WHERE kind='turn_span'")
-    exec("UPDATE harness_events SET kind='model_call' WHERE kind='llm'")
-  end
+    --    Moved OUT of this transaction to rename_harness_kinds() below (a data migration is never one full-table
+  --    statement under the write lock).
 
   -- 4. `turn_id` held a *run* in `runs` and `harness_events` (both are given the run's own id), and a -- naming-check: allow (a migration, or a wire key for a peer that has not migrated)
   --    *message* in the full-text index above - which is why this is three renames and not one.
@@ -384,6 +381,53 @@ end
 -- The schema this binary writes. Bump it with any migration a previous binary would misread.
 local SCHEMA_VERSION = 1
 
+-- WHAT THIS BINARY'S SETUP WOULD APPLY, as one number: the schema plus the code that migrates (this file and
+-- telemetry's setup). FNV-1a 64 over their bytes - no host hash is needed and a collision costs one skipped
+-- idempotent migration at worst... which is why the inputs are the whole files: any edit to them re-migrates once.
+local function setup_fingerprint()
+  -- Test seam (scripts/test-memory-setup-once.sh): two builds sharing one store, without building two binaries.
+  local forced = os.getenv("WA_SETUP_FINGERPRINT")
+  if forced and forced ~= "" then return forced end
+  local parts = {}
+  for _, name in ipairs({ "lua/core/schema.sql", "lua/core/memory.lua", "lua/core/telemetry.lua" }) do
+    parts[#parts + 1] = (EMBEDDED and EMBEDDED[name]) or host.read_file(name) or ("missing:" .. name)
+  end
+  local text = table.concat(parts, "\0")
+  local h = -3750763034362895579 -- 0xcbf29ce484222325
+  for i = 1, #text do
+    h = h ~ text:byte(i)
+    h = h * 1099511628211
+  end
+  return string.format("%016x", h)
+end
+M._setup_fingerprint = setup_fingerprint
+
+-- A DATA MIGRATION IS NEVER ONE FULL-TABLE STATEMENT UNDER THE WRITE LOCK (wa-always-opens item 2, 30/11).
+-- The span-kind rename (`turn` -> step, `turn_span` -> run, `llm` -> model_call) ran as three UPDATEs inside setup's
+-- one transaction on every start of every wa process, and `kind` has no index: measured on avell's 2.8 GB store
+-- (774,105 rows), page cache cold, 52.4 s + 11.8 s holding the write lock - what kept Victor out of wa for ~70 s.
+-- Now: done once (meta 'harness_kinds_renamed'); it first ASKS, as a read (a WAL read blocks no writer), whether any
+-- row has an old kind; then writes in rowid chunks of RENAME_CHUNK rows, one short transaction each. Interrupted, it
+-- records nothing, and the next start continues where the rows say (the WHERE skips rows already renamed).
+local RENAME_CHUNK = 2000
+M._rename_chunk = function(n) RENAME_CHUNK = n end
+local function rename_harness_kinds()
+  if not table_exists("harness_events") or meta_get("harness_kinds_renamed") then return end
+  local old = "kind IN ('turn','turn_span','llm')"
+  local first = query("SELECT MIN(rowid) AS lo, MAX(rowid) AS hi FROM harness_events WHERE " .. old)[1] or {}
+  local lo, hi = tonumber(first.lo), tonumber(first.hi)
+  if lo then
+    while lo <= hi do
+      in_transaction(function()
+        exec("UPDATE harness_events SET kind = CASE kind WHEN 'turn' THEN 'step' WHEN 'turn_span' THEN 'run' ELSE 'model_call' END"
+          .. " WHERE rowid >= ? AND rowid < ? AND " .. old, { lo, lo + RENAME_CHUNK })
+      end)
+      lo = lo + RENAME_CHUNK
+    end
+  end
+  in_transaction(function() meta_set("harness_kinds_renamed", host.now()) end)
+end
+
 function M.setup()
   -- Migrations are idempotent but they WRITE. Every interpreter opens its own
   -- connection now, so a second interpreter booting while another holds a write
@@ -398,10 +442,31 @@ function M.setup()
     error(string.format("database_newer_than_binary: schema %d, this binary knows %d - upgrade wa or restore a backup",
       version, SCHEMA_VERSION))
   end
+  -- ALREADY APPLIED: a READ, never the write lock (wa-always-opens item 2, 30/11). Every wa process - the CLI,
+  -- serve, every idle-reads child the TUI starts per tick - ran the whole migration below in one write
+  -- transaction on every start; on a 2.8 GB store with a cold page cache that held the write lock for over a
+  -- minute. When this store already carries this binary's fingerprint, there is nothing to apply.
+  -- One meta row PER fingerprint applied, never one value: two builds share a store (the installed wa and a
+  -- build-tree wa, an old serve and a new CLI, a blue-green swap), and a single value would flip between them and
+  -- re-migrate on every start - exactly while the factory runs.
+  local fingerprint = setup_fingerprint()
+  local applied_key = "setup_applied:" .. fingerprint
+  local function applied() return version == SCHEMA_VERSION and table_exists("meta") and meta_get(applied_key) ~= nil end
+  if applied() then
+    if os.getenv("WA_SETUP_TRACE") == "1" then io.stderr:write("setup: already applied\n") end
+    return
+  end
   -- All of it is one transaction under the write lock: `wa serve` and a CLI `wa` booting together both
   -- ran "check, then ALTER" and one failed on "duplicate column"; a crash mid-way left a half-renamed
   -- database. SQLite DDL is transactional, so now it is all applied or none of it.
   in_transaction(function()
+  -- RE-CHECKED UNDER THE LOCK: two processes starting on a new build both read "absent" above; the second one
+  -- gets the lock after the first committed, sees its row, and applies nothing.
+  if applied() then
+    if os.getenv("WA_SETUP_TRACE") == "1" then io.stderr:write("setup: already applied (seen under the lock)\n") end
+    return
+  end
+  if os.getenv("WA_SETUP_TRACE") == "1" then io.stderr:write("setup: applying " .. fingerprint .. "\n") end
   -- The shape migration runs *before* the schema. `schema.sql` creates `messages`, so a rename that
   -- arrived after it would find the name taken, skip, and strand the old rows in a table nothing reads
   -- any more. Renaming first moves the rows; the schema then fills in whatever a fresh database lacks.
@@ -409,6 +474,7 @@ function M.setup()
   local schema = (EMBEDDED and EMBEDDED["lua/core/schema.sql"]) or host.read_file("lua/core/schema.sql")
   if not schema then error("schema_missing") end
   exec(schema)
+  if os.getenv("WA_SETUP_FAIL_AFTER_SCHEMA") == "1" then error("setup_test_failure: injected after the schema (WA_SETUP_FAIL_AFTER_SCHEMA)") end
 
   -- The journal's vocabulary changed with the rename, and the old log is kept exactly as it was.
   -- Rewriting it would erase which word each entry was written with, and the log is the record of what
@@ -436,7 +502,11 @@ function M.setup()
     if first[1] then M.name_session(row.id, first[1].content or "") end
   end
   exec("PRAGMA user_version=" .. SCHEMA_VERSION)
+  -- Recorded INSIDE the transaction: a migration that fails or is interrupted rolls this back with everything
+  -- else, so the next start retries it.
+  meta_set(applied_key, host.now())
   end)
+  rename_harness_kinds()
   -- The schema is now present on this connection; later interpreters skip the DDL.
   if host.mark_db_ready then host.mark_db_ready() end
 end

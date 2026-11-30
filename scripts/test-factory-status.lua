@@ -116,6 +116,18 @@ factory.run = function(command) art_cmd = command; return { code = 0, stdout = '
 check(factory.artifact('/repo') == 0 and art_cmd:find("setsid -f bash '/repo/scripts/factory-artifact.sh' --repo '/repo' build", 1, true),
   'wa factory artifact starts the release lane build detached')
 
+-- The live store's longest write hold in 24 h (wa-always-opens): an old row is ignored, the longest wins.
+local longest = factory.store_locks(table.concat({
+  (NOW - 90000) .. '\t70000\t1\theld\t/usr/bin/wa serve\t/\t-\tx',
+  (NOW - 600) .. '\t1018\t3485155\theld\t/home/v/.local/bin/wa --db /home/v/.wasm-agent/memory.db idle-reads --session s \t/home/v\t-\tx',
+  (NOW - 60) .. '\t300\t9\theld\twa serve\t/\t-\tx' }, '\n'), NOW)
+check(longest and longest.ms == 1018 and longest.pid == 3485155, 'the longest hold inside 24 h wins')
+report.store = { watched = true, longest = longest }
+check(factory.render(report):find('| live store longest write 24 h: 1018 ms (idle-reads, pid 3485155)', 1, true), 'the health line carries the store:\n' .. factory.render(report))
+check(select(2, factory.render(report):gsub('\n', '')) <= 12, 'still one screen')
+report.store = { watched = false }
+check(factory.render(report):find('live store not watched', 1, true), 'an unwatched store says so')
+
 -- No checkout: the lane says how to name one instead of failing the whole screen.
 factory.repo = function() return nil end
 local bare = factory.collect({ data = '/scratch' })
