@@ -150,8 +150,10 @@ wa_fast_row_filter() {
     printf 'fast_narrow:empty_request: %s names no row, which would run nothing at all\n' "$request" >&2; return 2
   fi
   local selected=" "
-  # The core rows first, and only when this tree actually has them (a fork of this runner may not).
-  while IFS= read -r row; do
+  # The core rows first, and only when this tree actually has them (a fork of this runner may not) - except for a run
+  # that CONFIRMS a row alone (WA_FAST_ALONE=1, factory-health's row_at): it asks one question about one row, and the
+  # 32 core rows made each confirmation 5-10 min at the background lane's priority (30/11: 27.5 of a 47 min verdict).
+  [ "${WA_FAST_ALONE:-0}" = 1 ] || while IFS= read -r row; do
     [ -n "$row" ] || continue
     grep -qxF "$row" "$candidates" || continue
     case "$selected" in *" $row "*) continue ;; esac

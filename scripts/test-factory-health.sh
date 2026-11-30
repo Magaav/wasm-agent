@@ -161,4 +161,6 @@ if systemd-run --user --scope --quiet true >/dev/null 2>&1; then
   ok '[ ! -s "$ITEMS/health.cgroup" ]' 'and records no scope as its own'
   kill "$(cat "$T/bystander")" 2>/dev/null
 fi
+ok 'grep -qE "phases: waited [0-9]+s, suite [0-9]+s, confirm [0-9]+s \([0-9]+ alone run\(s\)\), bisect [0-9]+s" "$ITEMS/health.log" && [ -s "$ITEMS/health.phases" ]' 'every verdict says where its time went (waited, suite, confirm, bisect), and keeps it for status'
+ok '! grep -q "WA_FAST_ALONE" "$ROOT/scripts/factory-health.sh" || grep -q "WA_FAST_ALONE=1 WA_FAST_JOBS=1" "$ROOT/scripts/factory-health.sh"' 'a confirmation runs its row alone, without the core rows'
 echo "factory health: $n checks passed"
