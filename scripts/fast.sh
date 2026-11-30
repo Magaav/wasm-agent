@@ -1308,6 +1308,9 @@ WA_BIN="$bin" check deploy-wait bash scripts/test-deploy-wait.sh
 # fixture repository whose bundle main is behind origin/main, and the node's own Lua prints the pause,
 # 'did not happen' and release lines - each must name the commit a deploy would install.
 WA_BIN="$bin" check deploy-target bash scripts/test-deploy-target.sh
+# Deploy deploys a proven artifact (Fable 30/11): --commit, refusal naming the newest proven, forward only, ancestry
+# before source_pin_stale.
+check deploy-proven-target bash scripts/test-deploy-proven-target.sh
 # THE UPGRADE FROM THE LAST RELEASE (Fable 24/11): a ledger created by v0.1.1's own setup, upgraded by THIS
 # tree, must have a fresh ledger's columns and must dispatch a wake. RED on main: self_wakes missing run_id.
 WA_BIN="$bin" check ledger-upgrade bash scripts/test-ledger-upgrade.sh
