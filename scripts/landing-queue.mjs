@@ -1229,6 +1229,12 @@ async function commandLand(options) {
   const id = acquired.id;
   const lease = acquired.lease;
   let released = false;
+  // Where this landing started on the canonical tree, and whether its merge reached origin. An ERROR after
+  // the merge and before the push used to leave the merge on the canonical main (only the named refusals
+  // rolled back), and the next acquire's recovery then pushed it as "a dead holder's decision": measured 30/11,
+  // #176 abandoned on baseline_unavailable with checks that never ran, and #177's acquire pushed it 13 s later.
+  let startedAt = null;
+  let pushed = false;
   const finish = (state, reason, extra = {}) => {
     if (released) return;
     released = true;
@@ -1275,6 +1281,7 @@ async function commandLand(options) {
       say(`#${id} canonical fast-forwarded ${headAt.slice(0, 12)}..${upstream.slice(0, 12)} to origin/main (another lander moved it while this row waited)`);
       headAt = resolveCommit(canonical, 'HEAD');
     }
+    startedAt = headAt;
 
     // 2. What moved upstream while this row waited, and does it force a rerun? The digest decides;
     //    the classification explains it.
@@ -1481,6 +1488,7 @@ async function commandLand(options) {
       finish('refused', `readback_mismatch: pushed ${merged.slice(0, 12)} and origin/main is ${readback.slice(0, 12)}`);
       throw new QueueError(`readback_mismatch: pushed ${merged.slice(0, 12)} but origin/main reads ${readback.slice(0, 12)}`, 76, 'readback_mismatch');
     }
+    pushed = true;
     say(`#${id} pushed main ${headAt.slice(0, 12)}..${merged.slice(0, 12)}; readback origin refs/heads/main = ${readback.slice(0, 12)}`);
     // The merged tree was just measured by a full run of the check command, and main is now exactly
     // that tree, so that measurement IS the known-failures baseline of the new main - recorded here so
@@ -1505,7 +1513,19 @@ async function commandLand(options) {
   } catch (error) {
     // An error that is not already a terminal state leaves the claim abandoned, never silently held.
     const row = db.prepare('SELECT state FROM queue WHERE id=?').get(id);
-    if (row && row.state === 'granted') finish('abandoned', `error: ${error.code || 'failed'}: ${String(error.message).split('\n')[0]}`);
+    if (row && row.state === 'granted') {
+      // A merge that was not pushed is not a landing: the canonical tree goes back to where this landing
+      // started, and the merge stays reachable on a ref (nothing anybody saw is destroyed).
+      let rollback = '';
+      const head = resolveCommit(canonical, 'HEAD');
+      if (!pushed && startedAt && head && head !== startedAt) {
+        const keep = `refs/wa/abandoned/${head.slice(0, 12)}`;
+        const kept = git(canonical, ['update-ref', keep, head]).status === 0;
+        const reset = git(canonical, ['reset', '--hard', startedAt]);
+        rollback = `; rolled back to ${startedAt.slice(0, 12)} (reset ${reset.status === 0 ? 'ok' : 'FAILED'}${kept ? `, merge kept on ${keep}` : ''})`;
+      }
+      finish('abandoned', `error: ${error.code || 'failed'}: ${String(error.message).split('\n')[0]}${rollback}`);
+    }
     throw error;
   }
 }

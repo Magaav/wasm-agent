@@ -379,6 +379,26 @@ function deadMergeRecovery() {
   check('the rollback is in the durable log',
     /recovered: rolled back a dead holder's unpushed landing merge/.test(q(['history', '--limit', '10']).stdout));
   git(CANONICAL, 'checkout', '-q', 'main');
+
+  // 30/11 (#176 -> #177): a merge whose OWN landing ended abandoned is not a dead holder's decision to push. The
+  // next acquire rolls it back and keeps it on a ref; origin/main does not move.
+  const grant = q(['acquire', '--branch', 'change/gave-up', '--owner', SESSION, '--no-wait']);
+  const grantedId = (/#(\d+)/.exec(grant.stdout) || [])[1];
+  check('the fixture holds a row for the branch', Boolean(grantedId), grant.stdout + grant.stderr);
+  q(['release', '--id', grantedId, '--result', 'abandoned', '--evidence', 'its checks never ran']);
+  const originBefore = git(ORIGIN, 'rev-parse', 'refs/heads/main').trim();
+  const gaveUp = made('change/gave-up');
+  const told = qJson(['status']);
+  check('status says the merge of an abandoned landing would be rolled back, not pushed',
+    told.recovery && told.recovery.action === 'would_roll_back', JSON.stringify(told.recovery));
+  q(['acquire', '--branch', 'change/after-gave-up', '--owner', SESSION, '--no-wait']);
+  check('origin/main did not move: an abandoned landing is never pushed by recovery',
+    git(ORIGIN, 'rev-parse', 'refs/heads/main').trim() === originBefore);
+  check('the canonical tree is back on origin/main',
+    git(CANONICAL, 'rev-parse', 'HEAD').trim() === originBefore);
+  check('and the merge is kept reachable',
+    git(CANONICAL, 'rev-parse', `refs/wa/recovered/${gaveUp.slice(0, 12)}`).trim() === gaveUp);
+  git(CANONICAL, 'checkout', '-q', 'main');
 }
 
 // ---- 7. a deploy pins the commit it builds; a landing can move on afterwards --------------------
