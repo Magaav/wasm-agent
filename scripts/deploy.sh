@@ -54,6 +54,7 @@ SESSION=""
 PROMPT=""
 REQUEST_ID=""
 EXPECTED_SHA=""
+DEPLOY_TARGET_ARG=""
 while [ $# -gt 0 ]; do
   case "$1" in
     # --force exists for one decision and one only: replacing a running commit that the target does not
@@ -63,6 +64,8 @@ while [ $# -gt 0 ]; do
     --require-main) REQUIRE_MAIN=1; shift ;;
     --request-id) REQUEST_ID="${2:-}"; shift 2 ;;
     --expected-sha) EXPECTED_SHA="${2:-}"; shift 2 ;;
+    # --commit <sha>: deploy THAT proven artifact (Fable 30/11), from a detached worktree at it; see step 0a.
+    --commit) DEPLOY_TARGET_ARG="${2:-}"; shift 2 ;;
     --reason) REASON="${2:-}"; shift 2 ;;
     --session) SESSION="${2:-}"; shift 2 ;;
     --prompt) PROMPT="${2:-}"; shift 2 ;;
@@ -509,6 +512,44 @@ cd "$ROOT" || fail "cannot enter the worktree to deploy from: $ROOT"
 # landing may move it at any moment; the build reads a pinned worktree instead (step 3c).
 SOURCE_ROOT="$ROOT"
 
+# 0a. A NAMED TARGET IS A PROVEN ARTIFACT (Fable 30/11, the deploy lane's first rule). `--commit <sha>` deploys that
+#     commit when it is on origin/main AND a release installs it by download (scripts/lib/deploy-target.sh); anything
+#     else is refused naming the newest commit that is. It never moves a node backwards: a target the installed commit
+#     already contains is refused unless WA_DEPLOY_ROLLBACK=1 says this is a rollback. The deploy then runs from a
+#     detached worktree at the target - this script, that tree's sources - and step 0b's ancestry rule accepts it.
+if [ -n "$DEPLOY_TARGET_ARG" ]; then
+  [ -z "$EXPECTED_SHA" ] || fail "refused(target_twice): --commit and --expected-sha name the target twice; give one"
+  . "$(cd "$(dirname "$0")" && pwd)/lib/deploy-target.sh" || fail "refused(target_lib_missing): scripts/lib/deploy-target.sh is not beside this script"
+  git -C "$ROOT" fetch -q origin 2>/dev/null || true
+  TARGET_SHA="$(git -C "$ROOT" rev-parse --verify -q "$DEPLOY_TARGET_ARG^{commit}" 2>/dev/null)" \
+    || fail "refused(target_unknown): $DEPLOY_TARGET_ARG is not a commit this checkout has (git fetch, or name a full sha)"
+  git -C "$ROOT" merge-base --is-ancestor "$TARGET_SHA" origin/main 2>/dev/null \
+    || fail "refused(target_not_on_main): ${TARGET_SHA:0:12} is not on origin/main; a deploy installs main commits only"
+  if ! wa_deploy_proven "$ROOT" "$TARGET_SHA"; then
+    NEWEST_PROVEN="$(wa_deploy_newest_proven "$ROOT")" || NEWEST_PROVEN=""
+    fail "refused(target_not_proven): ${TARGET_SHA:0:12} has no release installable by download; the newest proven commit is ${NEWEST_PROVEN:-none found among the newest ${WA_DEPLOY_PROVEN_SCAN:-20} commits of origin/main}${NEWEST_PROVEN:+ - deploy that one: --commit $NEWEST_PROVEN}. Nothing was built."
+  fi
+  INSTALLED_SHA="$(sed -n 's/^commit=//p' "$INSTALL_DIR/installed.txt" 2>/dev/null | head -1)"
+  if [ -n "$INSTALLED_SHA" ] && [ "$INSTALLED_SHA" != "$TARGET_SHA" ] && [ "${WA_DEPLOY_ROLLBACK:-0}" != 1 ] \
+    && git -C "$ROOT" cat-file -e "$INSTALLED_SHA^{commit}" 2>/dev/null \
+    && git -C "$ROOT" merge-base --is-ancestor "$TARGET_SHA" "$INSTALLED_SHA" 2>/dev/null; then
+    fail "refused(target_behind_installed): ${TARGET_SHA:0:12} is older than the installed ${INSTALLED_SHA:0:12}; a deploy moves forward only (WA_DEPLOY_ROLLBACK=1 with --reason for a rollback). Nothing was built."
+  fi
+  if [ "$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)" != "$TARGET_SHA" ]; then
+    TARGET_TREES="${WA_DEPLOY_PIN_DIR:-${TMPDIR:-/tmp}/wa-deploy-pins}"
+    TARGET_TREE="$TARGET_TREES/target-${TARGET_SHA:0:12}"
+    mkdir -p "$TARGET_TREES" || fail "refused(target_tree_unwritable): $TARGET_TREES"
+    if [ "$(git -C "$TARGET_TREE" rev-parse HEAD 2>/dev/null)" != "$TARGET_SHA" ]; then
+      git -C "$ROOT" worktree remove --force "$TARGET_TREE" >/dev/null 2>&1; rm -rf "$TARGET_TREE"
+      git -C "$ROOT" worktree add -q --detach "$TARGET_TREE" "$TARGET_SHA" >/dev/null 2>&1 \
+        || fail "refused(target_tree_failed): could not make a worktree at ${TARGET_SHA:0:12} in $TARGET_TREE"
+    fi
+    note "deploying the proven artifact ${TARGET_SHA:0:12} from $TARGET_TREE (the checkout $SOURCE_ROOT is at $(git -C "$ROOT" rev-parse --short=12 HEAD))"
+    ROOT="$TARGET_TREE"; SOURCE_ROOT="$ROOT"; export WA_DEPLOY_ROOT="$ROOT"
+    cd "$ROOT" || fail "cannot enter $ROOT"
+  fi
+fi
+
 # THE DEPLOY SAYS IT IS RUNNING BEFORE ANY NETWORK - AND AFTER THE REFUSALS THAT NEED NONE (25/11, Fable).
 # The record used to be written after the lock claim - after the components preflight, the git fetches, the program
 # download and provisioning: the WHOLE download on a fleet node (49 s on work). During it nothing said a deploy was
@@ -633,7 +674,10 @@ while :; do
   # A detached worktree is a build pin, and no landing ever moves one. Waiting the whole bound for it to
   # become origin/main was 600 s spent on an answer that cannot change (wasm_the_first 2026-11-11, where
   # the cause was WA_DEPLOY_ROOT inherited by the watcher from the deploy that started it). Say it once.
-  if [ "$HEAD_NOW" != "$MAIN_NOW" ] && [ "$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" = "HEAD" ]; then
+  # ANCESTRY DECIDES FIRST (Fable 30/11): a detached tree at a commit that IS on main is a main commit (the rule just
+  # below), and deploying a proven artifact means exactly such a tree. Only a detached tree OFF main is stale.
+  if [ "$HEAD_NOW" != "$MAIN_NOW" ] && [ "$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" = "HEAD" ] \
+    && ! git merge-base --is-ancestor "$HEAD_NOW" "$MAIN_NOW" 2>/dev/null; then
     fail "refused(source_pin_stale): $SOURCE_ROOT is a detached worktree at ${HEAD_NOW:0:12} and origin/main is ${MAIN_NOW:0:12}; a landing never fast-forwards a detached tree, so this wait could only time out after ${WA_TREE_WAIT}s. Unset WA_DEPLOY_ROOT (a deploy exports it for the processes it starts and a watcher started by one inherits it), or point it at the canonical checkout. Nothing was built."
   fi
   # IS THIS TREE ON MAIN, OR IS IT THE TIP? (P0, 27/11: a peer's update waited the full 600 s and refused
