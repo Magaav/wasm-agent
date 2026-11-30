@@ -1082,7 +1082,8 @@ check_now() { name=$1; shift; s=$(fast_now_ms)
   why=$(wa_fast_row_failure_line "$log")
   case "$WA_FAST_RETRY" in environment) envfails=$((envfails + 1)); echo "FAIL $name (exit $c, environment): $(last_line_of "$log")"
       record_row fail checks "$name" "$c" "$ms" 1 "$(first_error_of "$log")" ;;
-    *) echo "FAIL $name (exit $c): ${why:-$(tail -3 "$log" | tr '\n' ' ')}"
+    *) mkdir -p "$work/rerun" 2>/dev/null && { printf 'WA_BIN=%q WA_TEST_SCRATCH_HOME=%q ' "${WA_BIN:-}" "${WA_TEST_SCRATCH_HOME:-}"; printf '%q ' "$@"; } > "$work/rerun/$name" 2>/dev/null
+      echo "FAIL $name (exit $c): ${why:-$(tail -3 "$log" | tr '\n' ' ')}"
       echo "fast:   $name failed on that line; its whole log: $log"
       record_row fail checks "$name" "$c" "$ms" 0 "$(first_error_of "$log")" ;; esac
 }
@@ -1365,6 +1366,8 @@ check release-channel bash scripts/test-release-channel-e2e.sh
   # THE LIMITS DOOR SECURITY (26/11): the wrapper owns two listeners (a provider and a redirect
   # origin), the scratch HOME and the key; its Lua half is excluded from the bare loop for that reason.
   WA_BIN="$bin" check status-limits-security node scripts/test-status-limits-security.mjs
+# A row FLAKY in fast.sh (red in the pool, green alone) is not a failure the landing judge counts (29/11).
+check landing-flaky node scripts/test-landing-flaky.mjs
   WA_BIN="$bin" check status-midrun-pty node scripts/test-status-midrun-pty.mjs
 # A TIP THAT IS ONLY PUBLISHED MUST STILL BE GRADED (28/11): the health loop read "no release" because its digest
 # scan ran at the 20 s default on a cold stage, and the bundle it would have used carries no wa-term and no
@@ -1722,6 +1725,34 @@ elapsed=$(( $(date +%s) - started ))
 # place the verdict means anything, which is why the line says the seconds it measured.
 BUDGET_S=${WA_SUITE_BUDGET_S:-600}
 rows_total_ms=$(awk -F'\t' '$2 ~ /^[0-9]+$/ {s+=$2} END {print s+0}' "$work/lua.tsv" 2>/dev/null)
+# A ROW RED IN THE POOL IS RUN ONCE MORE, ALONE (29/11, landing reliability step 3). MEASURED this week: esc-stops-pty
+# refused landings #127 #131 #137 #138 #140 #142 - one of them a change with no Lua and no terminal code at all - and
+# passed 32/32 alone on the same trees, as did chat-start-pty, run-logged-once and deploy-alive-hold. A timing row
+# measures the machine as much as the tree when 4 rows and the landing's own builds share it. Each red row (at most
+# three: a tree broken in many places is judged as it is) runs again by itself after the pool has drained. Green
+# alone: the row counts as passed and is printed FLAKY with its first log kept, so the noise stays visible and
+# attributable. Red again: it is red, once. The assertion itself is never relaxed. WA_FAST_RERUN=0 turns this off.
+if [ "${WA_FAST_RERUN:-1}" = 1 ] && [ "$fails" -gt 0 ] && [ "$fails" -le 3 ] && [ "${envfails:-0}" = 0 ]; then
+  check_drain
+  still_failed=""
+  for row in $failed_rows; do
+    spec="$work/rerun/$row"
+    if [ ! -f "$spec" ]; then still_failed="$still_failed $row"; continue; fi
+    cp -f "$work/check-$row.log" "$work/check-$row.first.log" 2>/dev/null || :
+    fails_before=$fails
+    eval "$(cat "$spec" | sed -E 's/^(WA_BIN=[^ ]* WA_TEST_SCRATCH_HOME=[^ ]* )/\1check_now '"$(printf %q "$row")"' /')"
+    if [ "$fails" = "$fails_before" ]; then
+      fails=$((fails - 1))
+      echo "FLAKY $row: red in the pool, green run alone - counted as passed; the red log: $work/check-$row.first.log"
+    else
+      fails=$((fails - 1))
+      still_failed="$still_failed $row"
+      echo "fast: $row is red again alone - it stays red"
+    fi
+  done
+  failed_rows="$still_failed"
+fi
+
 # THE NUMBER IS THE SUITE'S WALL CLOCK (29/11), which is what "the full suite finishes inside ten minutes" says. The
 # first version (23466f099) compared the Lua rows' SUMMED seconds - rows that run 8 at a time - so a suite that
 # finished in 3 minutes of Lua rows read as 1406 s, and no run could pass however fast it was. The summed seconds
