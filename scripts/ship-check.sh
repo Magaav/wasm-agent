@@ -25,13 +25,26 @@ items="$(git rev-parse --git-common-dir)/wa-factory"; mkdir -p "$items"
 started=$(date +%s)
 
 full=0
-bash scripts/required-rows.sh "$base" > "$work/required" 2> "$work/required.err"; rc=$?
+# NODE RUST BECOMES THE LUA IT REACHES (scripts/lib/rust-reach.mjs): the changed paths, with a crate compiled into
+# the node replaced by the Lua files that call what its hunks define. Its cargo rows are fast.sh's own choice.
+node scripts/lib/rust-reach.mjs --base "$base" > "$work/paths" 2> "$work/reach.err"; rrc=$?
+[ -s "$work/reach.err" ] && sed 's/^/  /' "$work/reach.err" | head -20
+if [ "$rrc" = 0 ]; then
+  mapfile -t paths < "$work/paths"
+  if [ "${#paths[@]}" -gt 0 ]; then bash scripts/required-rows.sh --paths "${paths[@]}" > "$work/required" 2> "$work/required.err"; rc=$?
+  else printf '# no path left once the Rust is followed\n' > "$work/required"; rc=0; fi
+elif [ "$rrc" = 3 ]; then rc=3; printf '*\n' > "$work/required"
+else
+  say "rust-reach exit $rrc ($(tail -1 "$work/reach.err")): following the paths as they are"
+  git diff --name-only "$base" > "$work/paths"; mapfile -t paths < "$work/paths"
+  bash scripts/required-rows.sh "$base" > "$work/required" 2> "$work/required.err"; rc=$?
+fi
 case $rc in
   0) grep -v '^#' "$work/required" | grep -vx '\*' > "$work/rows" || true ;;
   3) full=1; say "an unaccounted change: every row and check runs ($(grep -v '^#' "$work/required" | head -1))" ;;
   *) full=1; say "required-rows exit $rc ($(head -1 "$work/required.err")): every row and check runs" ;;
 esac
-if [ "$full" = 0 ] && ! node scripts/lib/ship-select.mjs --fast scripts/fast.sh --required "$work/required" --base "$base" \
+if [ "$full" = 0 ] && ! node scripts/lib/ship-select.mjs --fast scripts/fast.sh --required "$work/required" --paths "${paths[@]}" \
     > "$work/checks" 2> "$work/select.err"; then
   full=1; say "ship-select failed ($(tail -1 "$work/select.err")): every check runs"
 fi
