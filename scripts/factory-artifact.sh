@@ -69,6 +69,13 @@ if [ -f "$art_here/lib/build-requirements.sh" ]; then
 fi
 echo "factory-artifact: building ${newest:0:12} (log $log)"
 started=$(date +%s)
+# THE COMMIT'S COMPONENTS BUNDLE TOO (30/11): node-8dd2e0b44950 was published and still "NOT installable by
+# download: components-910b215373ee/agent-core.wasm missing" - a node binary without the bundle its lock names is
+# an artifact no node can install. WA_PUBLISH_COMPONENTS=1 (scripts/lib/landing-components-publish.sh): the bundle
+# for this commit's components.lock, rebuilt from the pinned green tree and verified against the lock, created with
+# --latest=false, uploading only missing assets (never --clobber). Victor authorised components bundles per landing;
+# the release lane is where a commit is published now.
+export WA_PUBLISH_COMPONENTS=1
 if [ -n "${WA_ARTIFACT_PUBLISH:-}" ]; then $WA_ARTIFACT_PUBLISH "$tree" "$newest" > "$log" 2>&1; rc=$?
 else
   ( cd "$tree" && bash "$art_here/no-progress-watchdog.sh" --name artifact-build -- bash scripts/publish-node-binaries.sh --ensure --publish --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu \

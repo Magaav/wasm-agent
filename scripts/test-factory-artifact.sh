@@ -33,8 +33,9 @@ ok '[ "$(git -C "$R" worktree list | grep -c artifact-tree)" = 1 ]' 'one stable 
 # systemd's bare environment (the orch-release unit, 30/11: "cargo_missing"): the build gets its toolchain from
 # wa_build_env, the one owner fast.sh uses, so the publisher finds cargo in ~/.cargo/bin with PATH=/usr/bin:/bin.
 mkdir -p "$T/h/.cargo/bin"; printf '#!/bin/sh\necho fake-cargo\n' > "$T/h/.cargo/bin/cargo"; chmod +x "$T/h/.cargo/bin/cargo"
-printf '#!/usr/bin/env bash\ncommand -v cargo > "%s/cargo-seen"\necho "publish-node-binaries ok: node-${2:0:12}"\n' "$T" > "$T/publish2"; chmod +x "$T/publish2"
+printf '#!/usr/bin/env bash\ncommand -v cargo > "%s/cargo-seen"\necho "${WA_PUBLISH_COMPONENTS:-unset}" > "%s/components-flag"\necho "publish-node-binaries ok: node-${2:0:12}"\n' "$T" "$T" > "$T/publish2"; chmod +x "$T/publish2"
 echo d > "$R/d"; g add -A; g commit -qm d; D=$(g rev-parse HEAD); A_ request "$D" >/dev/null
 env -i PATH=/usr/bin:/bin HOME="$T/h" T="$T" WA_ARTIFACT_PUBLISH="$T/publish2" WA_BG_LANE=0 bash "$ROOT/scripts/factory-artifact.sh" --repo "$R" build > "$T/out" 2>&1
 ok '[ "$(cat "$T/cargo-seen" 2>/dev/null)" = "$T/h/.cargo/bin/cargo" ] && grep -qP "\tbuilt\t$D\t" "$ROWS"' 'from a bare unit environment the build still finds cargo (wa_build_env)'
+ok '[ "$(cat "$T/components-flag")" = 1 ]' 'the publisher is asked for the commit components bundle too (WA_PUBLISH_COMPONENTS=1)'
 echo "factory artifact: $n checks passed"
