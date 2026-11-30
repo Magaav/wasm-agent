@@ -405,6 +405,45 @@ wa_fast_keep_failed_logs() {
   # nothing to delete must not make a kept-evidence run look like a failure (`[ -z ... ]` returns 1).
   return 0
 }
+# A FAILED ROW KEEPS ITS EVIDENCE, BY ROW (Fable 30/11, from the esc hunt: the record that named the race was in a
+# scratch home fast.sh deleted, and it took six runs to catch one kept). At the moment a row fails - not at exit -
+# its log, its scratch home's records (components links excluded), every directory the row kept for diagnosis and
+# the binary it ran (path and sha256) are copied to <git common dir>/wa-factory/failed/<row>-<sha12>-<n>, and the
+# FAIL line names that path. Bounded: the newest WA_FAST_FAILED_KEEP (20) are kept. WA_FAST_FAILED_DIR overrides
+# the root (tests).
+wa_fast_failed_root() {
+  if [ -n "${WA_FAST_FAILED_DIR:-}" ]; then printf '%s' "$WA_FAST_FAILED_DIR"; return 0; fi
+  local cd_; cd_=$(cd "$ROOT" && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd) || return 1
+  [ -n "$cd_" ] || return 1
+  printf '%s' "$cd_/wa-factory/failed"
+}
+wa_fast_keep_row() { # <row name> <log> [scratch home] -> prints the evidence directory
+  local name=$1 log=$2 home=${3:-} root slug sha12 dir named
+  local seq=1
+  root=$(wa_fast_failed_root) || return 1
+  slug=$(printf '%s' "$name" | sed 's#^scripts/##; s#[^A-Za-z0-9_.-]#_#g')
+  sha12=$(cd "$ROOT" && git rev-parse HEAD 2>/dev/null | cut -c1-12); [ -n "$sha12" ] || sha12=nosha
+  mkdir -p "$root" 2>/dev/null || return 1
+  # The claim is mkdir itself (atomic): pool rows fail in parallel, and two that both saw <n> free must not share it.
+  until mkdir "$root/$slug-$sha12-$seq" 2>/dev/null; do seq=$((seq + 1)); [ "$seq" -le 1000 ] || return 1; done
+  dir="$root/$slug-$sha12-$seq"
+  [ -f "$log" ] && cp "$log" "$dir/row.log" 2>/dev/null
+  if [ -n "$home" ] && [ -d "$home" ]; then
+    mkdir -p "$dir/home" && ( cd "$home" && tar --exclude='./.wasm-agent/components' --exclude='*.wasm' --exclude='*.cwasm' -cf - . 2>/dev/null ) \
+      | ( cd "$dir/home" && tar -xf - 2>/dev/null )
+  fi
+  if [ -f "$log" ]; then
+    while IFS= read -r named; do
+      named=${named#*kept*: }; named=${named%% *}
+      [ -n "$named" ] && [ -d "$named" ] || continue
+      cp -a "$named" "$dir/kept-$(basename "$named")" 2>/dev/null
+    done < <(grep -oE '(kept for diagnosis|scratch kept[^:]*): [^ ]+' "$log" 2>/dev/null)
+  fi
+  printf 'row\t%s\ncommit\t%s\nbin\t%s\nbin_sha256\t%s\nat\t%s\n' "$name" "$(cd "$ROOT" && git rev-parse HEAD 2>/dev/null)" \
+    "${bin:-}" "${bin_sha:-unknown}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$dir/binary.tsv"
+  ls -1dt "$root"/*/ 2>/dev/null | tail -n +$(( ${WA_FAST_FAILED_KEEP:-20} + 1 )) | while IFS= read -r named; do rm -rf "$named"; done
+  printf '%s' "$dir"
+}
 # The first line the row ITSELF marked as a failure - the assertion, not the summary under it.
 wa_fast_row_failure_line() { # <log>
   local log=$1 line
@@ -785,6 +824,7 @@ awk -F'\t' '$1!=0 && $5!="hung" && $5!="environment" {print $3}' "$work/lua.tsv"
   [ -f "$retrylog" ] && attempts="2 (the first attempt was refused by the machine: see .retry.log)"
   echo "fast:   $failed_row"
   echo "fast:     attempt: $attempts"
+  evidence=$(wa_fast_keep_row "$failed_row" "$log") && echo "fast:     evidence: $evidence"
   if [ -f "$log" ]; then
     echo "fast:     log: $log"
     wa_fast_row_failure_lines "$log" 5 | while IFS= read -r line; do
@@ -1136,7 +1176,8 @@ check_now() { name=$1; shift
   case "$WA_FAST_RETRY" in environment) envfails=$((envfails + 1)); echo "FAIL $name (exit $c, environment): $(last_line_of "$log")"
       record_row fail checks "$name" "$c" "$ms" 1 "$(first_error_of "$log")" ;;
     *) mkdir -p "$work/rerun" 2>/dev/null && { printf 'WA_BIN=%q WA_TEST_SCRATCH_HOME=%q ' "${WA_BIN:-}" "${WA_TEST_SCRATCH_HOME:-}"; printf '%q ' "$@"; } > "$work/rerun/$name" 2>/dev/null
-      echo "FAIL $name (exit $c): ${why:-$(tail -3 "$log" | tr '\n' ' ')}"
+      local evidence; evidence=$(wa_fast_keep_row "$name" "$log" "${WASM_AGENT_HOME:-$row_home}") || evidence=''
+      echo "FAIL $name (exit $c): ${why:-$(tail -3 "$log" | tr '\n' ' ')}${evidence:+ (evidence: $evidence)}"
       echo "fast:   $name failed on that line; its whole log: $log"
       record_row fail checks "$name" "$c" "$ms" 0 "$(first_error_of "$log")" ;; esac
 }
@@ -1631,6 +1672,7 @@ check nodes-probe-real bash scripts/test-nodes-probe-real.sh
 check nodes-probe-not-attached bash scripts/test-nodes-probe-not-attached.sh
 # lua_run hands every row fast.sh's WA_FAST_CLEARED unchanged and clears the vault/node variables (test-fast-row-cleared.sh).
 check fast-row-cleared bash scripts/test-fast-row-cleared.sh
+check fast-failed-evidence bash scripts/test-fast-failed-evidence.sh
 # ROWS THIS BRANCH CANNOT RUN ARE NOT WIRED HERE (review r2, A1). Eleven `check` lines named scripts that
 # only exist on change/node-ops (the probe rows, the build-record rows, the rollback row, the restore row,
 # row-at-sha): on this branch each was an exit-127 FAIL, so the split reported eleven failures that were
