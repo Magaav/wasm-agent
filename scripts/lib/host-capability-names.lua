@@ -47,26 +47,26 @@ local function blank(text) return (text:gsub('[^\n]', ' ')) end
 
 -- ---------------------------------------------------------------- the registered capability list
 
--- The names inside `pub const REGISTRY`, or nil, refusal-token, detail. Every line that invokes the
--- registry macros must yield a literal name: a line that does not is refused by number, so a registry
--- that grows a shape this parser cannot read fails loudly instead of silently shrinking the list.
-function M.registry_from_text(text, origin)
-  local where = tostring(origin or M.SOURCE)
-  if type(text) ~= 'string' or text == '' then
-    return nil, 'host_capability_registry_unreadable', where .. ': the file is empty or was not read'
-  end
-  local start = text:find('pub const REGISTRY', 1, true)
+-- The registry's rows: since the registry was split (capabilities.rs `mod capability_rows`, build.rs scanning
+-- src/capability_rows/), each area file holds its own `pub const ROWS: &[Capability] = &[ ... ];`. The older single
+-- `pub const REGISTRY` block is read the same way, so a fixture or an older tree still parses.
+M.ROWS_DIR = 'rust/wa-capabilities/src/capability_rows'
+
+-- One `ROWS`/`REGISTRY` block of `text` into `names`/`list`, or nil, refusal-token, detail. Every line that invokes
+-- the registry macros must yield a literal name: a line that does not is refused by number, so a registry that
+-- grows a shape this parser cannot read fails loudly instead of silently shrinking the list.
+local function parse_block(text, where, names, list)
+  local start = text:find('pub const ROWS', 1, true) or text:find('pub const REGISTRY', 1, true)
   if not start then
     return nil, 'host_capability_registry_unreadable',
-      where .. ': no `pub const REGISTRY` in it, so the registered names cannot be derived'
+      where .. ': no `pub const ROWS` or `pub const REGISTRY` in it, so the registered names cannot be derived'
   end
   local close = text:find('\n];', start, true)
   if not close then
-    return nil, 'host_capability_registry_unreadable', where .. ': the REGISTRY block has no closing `];`'
+    return nil, 'host_capability_registry_unreadable', where .. ': the rows block has no closing `];`'
   end
   local body = text:sub(start, close)
   local line_no = select(2, text:sub(1, start):gsub('\n', ''))
-  local names, list = {}, {}
   for line in body:gmatch('([^\n]*)\n?') do
     line_no = line_no + 1
     local code = trim(line)
@@ -91,16 +91,56 @@ function M.registry_from_text(text, origin)
       end
     end
   end
+  return true
+end
+
+local function enough(list, where)
   if #list < M.MIN_REGISTRY then
     return nil, 'host_capability_registry_too_short',
       where .. ': ' .. #list .. ' capabilities, fewer than ' .. M.MIN_REGISTRY
         .. '; a derivation that broke would otherwise pass every call'
   end
+  return true
+end
+
+function M.registry_from_text(text, origin)
+  local where = tostring(origin or M.SOURCE)
+  if type(text) ~= 'string' or text == '' then
+    return nil, 'host_capability_registry_unreadable', where .. ': the file is empty or was not read'
+  end
+  local names, list = {}, {}
+  local ok, reason, detail = parse_block(text, where, names, list)
+  if not ok then return nil, reason, detail end
+  ok, reason, detail = enough(list, where)
+  if not ok then return nil, reason, detail end
   return {names = names, list = list, count = #list}
 end
 
--- `read` is (path) -> text, e.g. the host's own read_file.
+-- `read` is (path) -> text, e.g. the host's own read_file. The rows directory when this tree has one (every area
+-- file, each one's block parsed, a name registered in two files refused), else the single-file registry.
 function M.registry(read)
+  local listed_ok, raw = pcall(host.list_dir, M.ROWS_DIR)
+  local decoded_ok, doc = false, nil
+  if listed_ok and type(raw) == 'string' then decoded_ok, doc = pcall(json.decode, raw) end
+  if decoded_ok and type(doc) == 'table' and type(doc.entries) == 'table' and #doc.entries > 0 then
+    local files = {}
+    for _, entry in ipairs(doc.entries) do
+      if entry.kind ~= 'dir' and tostring(entry.name):match('%.rs$') then files[#files + 1] = M.ROWS_DIR .. '/' .. entry.name end
+    end
+    table.sort(files)
+    local names, list = {}, {}
+    for _, path in ipairs(files) do
+      local ok, text = pcall(read, path)
+      if not ok or type(text) ~= 'string' or text == '' then
+        return nil, 'host_capability_registry_unreadable', path .. ': a rows file could not be read'
+      end
+      local parsed, reason, detail = parse_block(text, path, names, list)
+      if not parsed then return nil, reason, detail end
+    end
+    local ok, reason, detail = enough(list, M.ROWS_DIR)
+    if not ok then return nil, reason, detail end
+    return {names = names, list = list, count = #list}
+  end
   local ok, text = pcall(read, M.SOURCE)
   if not ok or type(text) ~= 'string' or text == '' then
     return nil, 'host_capability_registry_unreadable', M.SOURCE .. ': the registry source could not be read'
