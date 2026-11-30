@@ -863,6 +863,15 @@ else
   if [ -f "$OUT/SHA256SUMS.sig" ] && [ "${WA_RELEASE_SIGN_DEFER:-0}" = 1 ] && [ "${PUBLISH:-0}" != 1 ] && ! wa_release_verify_sums "$OUT" >/dev/null 2>&1; then
     mv -f "$OUT/SHA256SUMS.sig" "$OUT/SHA256SUMS.sig.stale" && say "signature_stale: $OUT/SHA256SUMS.sig is not a signature over the sums just written (they changed after it was made); moved aside as $OUT/SHA256SUMS.sig.stale - sign the new $OUT/SHA256SUMS where the vault is (bash scripts/sign-release.sh $OUT/SHA256SUMS) and run this again (WA_RELEASE_SIGN_DEFER=1: the new sums are signed on the vault's host)"
   fi
+  # A RUN THAT SIGNS ITSELF (no deferral) replaces a signature over other sums (30/11: the release lane's bundle
+  # directory is reused; the first BUILD after a run of "covered" commits found 8dd2e0b's signature from 15:52 and
+  # refused with exit 6, although line "signing $OUT/SHA256SUMS" below was about to sign the new sums with the vault).
+  # The old signature is moved aside by name; this run's own signature, made from the vault over these exact sums, is
+  # what ships, and nothing is published if that signing fails (release_not_signed). Under deferral the signature
+  # comes from elsewhere, so a stale one stays a refusal there (above, and the check below).
+  if [ -f "$OUT/SHA256SUMS.sig" ] && [ "${WA_RELEASE_SIGN_DEFER:-0}" != 1 ] && ! wa_release_verify_sums "$OUT" >/dev/null 2>&1; then
+    mv -f "$OUT/SHA256SUMS.sig" "$OUT/SHA256SUMS.sig.stale" && say "signature_replaced: $OUT/SHA256SUMS.sig was over other sums (another build); moved aside as $OUT/SHA256SUMS.sig.stale, and this run signs the new sums with the vault"
+  fi
   if [ -f "$OUT/SHA256SUMS.sig" ]; then
     wa_release_verify_sums "$OUT" || fail \
       "signature_stale: $OUT/SHA256SUMS.sig is not a signature over the sums just written (they changed after it was made), so nothing is published; sign the new $OUT/SHA256SUMS where the vault is (bash scripts/sign-release.sh $OUT/SHA256SUMS) and run this again" 6
@@ -895,8 +904,13 @@ else
   say "signing $OUT/SHA256SUMS (wa-vault release-signing; nothing is published unsigned)"
   wa_release_sign_sums "$OUT/SHA256SUMS" "$OUT/SHA256SUMS.sig" || fail \
     "release_not_signed: the sums were not signed by wa-vault, so this release is not published (set WA_VAULT_ADMIN_URL/WA_VAULT_ADMIN_TOKEN where the vault's operator tooling reads them, and create the release-signing key on its admin page)" 6
+  # VERIFIED AFTER SIGNING (Fable 30/11, with signature_replaced): the signature this run uploads is checked over these
+  # sums with the trusted keys a node uses, before anything is published - a vault that signed with a key nodes do not
+  # trust, or over other bytes, is a refusal here and not a release no node can install.
+  wa_release_verify_sums "$OUT" || fail \
+    "release_signature_invalid: the vault's signature over $OUT/SHA256SUMS does not verify with this tree's trusted keys, so nothing is published" 6
   assets="$assets SHA256SUMS.sig"
-  say "signature $OUT/SHA256SUMS.sig ($(sed -n 's/^key //p' "$OUT/SHA256SUMS.sig"))"
+  say "signature $OUT/SHA256SUMS.sig ($(sed -n 's/^key //p' "$OUT/SHA256SUMS.sig"); verified with the trusted keys)"
 fi
 # gh is a native process: a /c/... path is not one it can open (AGENTS.md's oldest trap). Converted here,
 # in the line a human pastes, so the printed command works from this shell.
