@@ -33,6 +33,11 @@ for n in 1 2; do
 done
 run check sh -c "mkdir -p \$HOME/tmp && sh '$ROOT/scripts/install.sh' --check"
 echo "== table (name, seconds, exit)"; cat "$OUT/table.tsv"
+# THE RECORD wa factory status reads: <epoch> name seconds exit, appended to <git dir>/wa-factory/measure.tsv.
+rec="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/wa-factory"
+if mkdir -p "$rec" 2>/dev/null; then
+  now=$(date -u +%s); awk -v t="$now" -F'\t' 'NF >= 3 { printf "%s\t%s\t%s\t%s\n", t, $1, $2, $3 }' "$OUT/table.tsv" >> "$rec/measure.tsv"
+fi
 for f in install update update-installer-1 update-installer-2 check; do
   echo "== $f: the three longest gaps between lines"
   awk 'NR>1{print $1-p, prev} {p=$1; prev=$0}' "$OUT/$f.log" | sort -rn | head -3 | cut -c1-200

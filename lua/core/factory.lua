@@ -208,6 +208,24 @@ function M.release(data, now)
   return release, deploy
 end
 
+-- UPDATE and INSTALL, from the newest rows measure/update-install.sh recorded (wa factory measure): a fresh
+-- install, the installer's own --update, and the update verb - which can refuse where the installer would not.
+function M.measured(text)
+  local rows = {}
+  for line in tostring(text or ""):gmatch("[^\n]+") do
+    local at, name, seconds, code = line:match("^(%d+)\t([%w-]+)\t([%d.]+)\t(%-?%d+)")
+    if at then rows[name] = { at = tonumber(at), seconds = tonumber(seconds), code = tonumber(code) } end
+  end
+  local update = { measured = false }
+  if rows["update-installer-1"] then
+    update = { measured = true, seconds = rows["update-installer-1"].seconds, code = rows["update-installer-1"].code,
+      at = rows["update-installer-1"].at, verb = rows["update"] }
+  end
+  local install = { measured = false }
+  if rows.install then install = { measured = true, seconds = rows.install.seconds, code = rows.install.code, at = rows.install.at } end
+  return update, install
+end
+
 function M.items(text, now)
   local out = { flaky = {}, ["main-red"] = {}, ["suite-budget"] = 0 }
   for line in tostring(text or ""):gmatch("[^\n]+") do
@@ -236,6 +254,7 @@ function M.collect(opts)
   report.lanes.release, report.lanes.deploy = M.release(opts.data or M.data_dir(), now)
   -- The factory's own items (<repo>/.git/wa-factory/items.tsv, written by scripts/ship-check.sh and fast.sh): what a
   -- ship did NOT charge to a branch - flaky rows, rows already red on main, the suite past its budget.
+  if repo then report.lanes.update, report.lanes.install = M.measured(M.read(repo .. "/.git/wa-factory/measure.tsv") or "") end
   if repo then report.items = M.items(M.read(repo .. "/.git/wa-factory/items.tsv") or "", now) end
   -- The last thing health said (scripts/factory-health.sh writes one line per step).
   if repo then
@@ -246,8 +265,8 @@ function M.collect(opts)
     report.health = last
   end
   -- Update and install keep no timing record yet (five-lanes step 2 measures them).
-  report.lanes.update = { measured = false }
-  report.lanes.install = { measured = false }
+  report.lanes.update = report.lanes.update or { measured = false }
+  report.lanes.install = report.lanes.install or { measured = false }
   return report
 end
 
@@ -296,7 +315,10 @@ function M.render(report)
     out[#out + 1] = "         now: " .. now_line .. ", " .. tostring(ship.waiting or 0) .. " waiting"
       .. (ship.last_landed and ("; last landed #" .. ship.last_landed.id .. " " .. tostring(ship.last_landed.branch) .. " " .. ago(now, ship.last_landed.at)) or "")
     if ship.stuck then out[#out + 1] = "         STUCK: #" .. tostring(ship.stuck.id) .. " holds the queue since " .. brt(ship.stuck.since) end
-    if ship.publish and ship.publish.state ~= "published" then
+    if ship.publish and ship.publish.state == "running" then
+      -- The publish runs beside the train since 30/11: running is not stuck, the queue is free.
+      out[#out + 1] = "         publish of #" .. tostring(ship.publish.id) .. " running beside the train since " .. brt(ship.publish.at)
+    elseif ship.publish and ship.publish.state ~= "published" and ship.publish.state ~= "covered" then
       out[#out + 1] = "         STUCK: per-landing publish of #" .. tostring(ship.publish.id) .. " " .. tostring(ship.publish.state)
         .. (ship.publish.why ~= "" and (" (" .. ship.publish.why .. ")") or "") .. " since " .. brt(ship.publish.at)
     end
@@ -322,8 +344,16 @@ function M.render(report)
   out[#out + 1] = release.measured and string.format("release  last cut %s at %s, gate %d s (target cut->published %d min)  %s",
     release.run, release.commit, release.gate_s, t.release.minutes, ago(now, release.at))
     or string.format("release  not measured (target %d min)", t.release.minutes)
-  out[#out + 1] = string.format("update   not measured (target %d s)", t.update.seconds)
-  out[#out + 1] = string.format("install  not measured (target %d s)", t.install.seconds)
+  local upd, ins = L.update or {}, L.install or {}
+  local verb = upd.verb and (upd.verb.code == 0 and (", wa update " .. fmt(upd.verb.seconds) .. " s")
+    or (", wa update REFUSED (exit " .. tostring(upd.verb.code) .. ") where no sentinel runs")) or ""
+  out[#out + 1] = upd.measured
+    and string.format("update   %s s installer --update%s (target %d s)  %s", fmt(upd.seconds), verb, t.update.seconds, ago(now, upd.at))
+    or string.format("update   not measured (target %d s; wa factory measure)", t.update.seconds)
+  out[#out + 1] = ins.measured
+    and string.format("install  %s s fresh, from the public channel%s (target %d s)  %s", fmt(ins.seconds),
+      ins.code == 0 and "" or (" FAILED exit " .. tostring(ins.code)), t.install.seconds, ago(now, ins.at))
+    or string.format("install  not measured (target %d s; wa factory measure)", t.install.seconds)
   return table.concat(out, "\n")
 end
 
@@ -341,14 +371,27 @@ function M.health(repo)
   return 0
 end
 
+-- `wa factory measure`: time a fresh install and an update from the public channel in a scratch home
+-- (measure/update-install.sh, detached); the rows land in <git dir>/wa-factory/measure.tsv for status.
+function M.measure(repo)
+  repo = repo or M.repo()
+  if not repo then io.stderr:write("wa factory measure: no checkout (name one with --repo or WA_FACTORY_REPO)\n"); return 2 end
+  local q = function(s) return "'" .. tostring(s):gsub("'", "'\\''") .. "'" end
+  local r = M.run("cd " .. q(repo) .. " && setsid -f bash measure/update-install.sh >/dev/null 2>&1 < /dev/null; echo started")
+  if not r or r.code ~= 0 then io.stderr:write("wa factory measure: could not start: " .. tostring(r and r.stderr) .. "\n"); return 1 end
+  print("measuring install and update in a scratch home; the rows land in " .. repo .. "/.git/wa-factory/measure.tsv")
+  return 0
+end
+
 function M.cli(args)
   local verb = args[2] or "status"
+  if verb == "measure" then return M.measure((args[3] == "--repo") and args[4] or nil) end
   if verb == "health" then
     local repo = (args[3] == "--repo") and args[4] or nil
     return M.health(repo)
   end
   if verb ~= "status" then
-    io.stderr:write("usage: wa factory status [--json] [--repo <checkout>] | wa factory health [--repo <checkout>]\n")
+    io.stderr:write("usage: wa factory status [--json] [--repo <checkout>] | wa factory health|measure [--repo <checkout>]\n")
     return 2
   end
   local opts, as_json = {}, false

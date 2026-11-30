@@ -55,7 +55,7 @@ check(ship.stuck and ship.stuck.id == 5, 'a holder past 30 min is STUCK')
 check(ship.publish and ship.publish.why == 'signature_stale', 'a failed per-landing publish is named: ' .. json.encode(ship.publish))
 check(report.lanes.release.gate_s == 630 and report.lanes.release.run == 'release-2', 'the NEWEST release journal is read')
 check(report.lanes.deploy.seconds == 42 and report.lanes.deploy.node == 'peer', 'deploy is the journal deploy step')
-check(report.lanes.update.measured == false and report.lanes.install.measured == false,
+check(report.lanes.update.measured == false and report.lanes.install.measured == false and not factory.render(report):find('update   [%d]'),
   'update and install keep no record yet, and say so')
 local screen = factory.render(report)
 for _, lane in ipairs({ 'ship', 'deploy', 'release', 'update', 'install' }) do
@@ -84,6 +84,23 @@ local started
 factory.run = function(command) started = command; return { code = 0, stdout = 'started', stderr = '' } end
 check(factory.health('/repo') == 0 and started:find("setsid -f nice -n 19 bash '/repo/scripts/factory-health.sh' --repo '/repo'", 1, true),
   'wa factory health starts the script detached at nice 19: ' .. tostring(started))
+
+-- Update and install, from measure/update-install.sh's rows (newest per name wins).
+local upd, ins = factory.measured(table.concat({
+  (NOW - 99) .. '\tinstall\t20.0\t0', (NOW - 9) .. '\tinstall\t11.4\t0', (NOW - 9) .. '\tupdate\t1.7\t1',
+  (NOW - 9) .. '\tupdate-installer-1\t2.84\t0', (NOW - 9) .. '\tcheck\t3.1\t0' }, '\n'))
+check(ins.measured and ins.seconds == 11.4 and upd.seconds == 2.84 and upd.verb.code == 1, 'the newest install and update rows are read')
+report.lanes.update, report.lanes.install = upd, ins
+local s2 = factory.render(report)
+check(s2:find('install  11.4 s fresh', 1, true) and s2:find('update   2.8 s installer --update, wa update REFUSED (exit 1)', 1, true),
+  'update and install show their numbers, and a refusing update verb is named:\n' .. s2)
+-- A publish running beside the train is not stuck.
+report.lanes.ship.publish = { id = 9, state = 'running', why = '', at = NOW - 60 }
+check(factory.render(report):find('publish of #9 running beside the train', 1, true) and not factory.render(report):find('STUCK: per-landing', 1, true),
+  'a running publish is not STUCK')
+local measured_cmd
+factory.run = function(command) measured_cmd = command; return { code = 0, stdout = 'started', stderr = '' } end
+check(factory.measure('/repo') == 0 and measured_cmd:find("cd '/repo' && setsid -f bash measure/update-install.sh", 1, true), 'wa factory measure starts the measurement detached')
 
 -- No checkout: the lane says how to name one instead of failing the whole screen.
 factory.repo = function() return nil end
