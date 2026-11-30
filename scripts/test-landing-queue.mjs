@@ -66,7 +66,9 @@ const ORIGIN = path.join(WORK, 'origin.git');
 const CANONICAL = path.join(WORK, 'canonical');
 const SIDE = path.join(WORK, 'side');
 const LEDGER = path.join(WORK, 'ledger.db');
-const ENV = {...process.env, WA_LANDING_QUEUE_LEDGER: LEDGER};
+// WA_LANDING_FIXTURE: these fixtures name their own stub check command on `land`, which a real ship may not
+// (scripts/landing-queue.mjs, ship_checks_fixed).
+const ENV = {...process.env, WA_LANDING_QUEUE_LEDGER: LEDGER, WA_LANDING_FIXTURE: '1'};
 delete ENV.WASM_AGENT_SESSION_ID;
 delete ENV.WA_SESSION_ID;
 delete ENV.WA_LANDING_QUEUE_DIR;
@@ -287,15 +289,17 @@ async function deltaClassification() {
   // meets is the one that names the changed input.
   const forcedHolder = lander(['acquire', '--branch', 'change/holder-two', '--owner', SESSION, '--wait-seconds', '60']);
   const forcedHolderId = rowIdOf(await waitFor(forcedHolder, /GRANTED/, 'the second fixture holder'));
-  const forcedLander = lander(['land', '--branch', 'change/proven', '--owner', SESSION]);
+  // Since the ship rule (five-lanes step 1, 30/11) a landing always has its check command - the ship check - so
+  // a required retest RUNS instead of being refused retest_required. The dry run shows the decision and the
+  // input that forced it without running anything.
+  const forcedLander = lander(['land', '--branch', 'change/proven', '--owner', SESSION, '--dry-run']);
   await waitFor(forcedLander, /waiting: position 1 of 2/, 'the branch to queue behind the second holder');
   upstreamMove('lua/core/w.lua', 'return 4\n', 'lua: add w');
   release(forcedHolderId);
-  const forced = await waitFor(forcedLander, /retest_required/, 'the Lua move to force a retest');
+  const forced = await waitFor(forcedLander, /would merge .* after a retest/, 'the Lua move to force a retest');
   await forcedLander.ended;
-  check('a Lua move of upstream refuses to land without a retest', forcedLander.code === 75, forced);
-  check('the refusal is named retest_required and lists the changed input',
-    /retest_required/.test(forced) && /lua\/core\/w\.lua/.test(forced), forced);
+  check('a Lua move of upstream forces a retest', /after a retest/.test(forced), forced);
+  check('and the decision lists the changed input', /lua\/core\/w\.lua/.test(forced), forced);
   check('the forced retest says which class moved', /can change a check result \(lua\)/.test(forced), forced);
 
   // With the checks supplied the same landing runs them on the merged tree and publishes.
@@ -378,6 +382,26 @@ function deadMergeRecovery() {
     git(CANONICAL, 'rev-parse', `refs/wa/recovered/${rolled.slice(0, 12)}`).trim() === rolled);
   check('the rollback is in the durable log',
     /recovered: rolled back a dead holder's unpushed landing merge/.test(q(['history', '--limit', '10']).stdout));
+  git(CANONICAL, 'checkout', '-q', 'main');
+
+  // 30/11 (#176 -> #177): a merge whose OWN landing ended abandoned is not a dead holder's decision to push. The
+  // next acquire rolls it back and keeps it on a ref; origin/main does not move.
+  const grant = q(['acquire', '--branch', 'change/gave-up', '--owner', SESSION, '--no-wait']);
+  const grantedId = (/#(\d+)/.exec(grant.stdout) || [])[1];
+  check('the fixture holds a row for the branch', Boolean(grantedId), grant.stdout + grant.stderr);
+  q(['release', '--id', grantedId, '--result', 'abandoned', '--evidence', 'its checks never ran']);
+  const originBefore = git(ORIGIN, 'rev-parse', 'refs/heads/main').trim();
+  const gaveUp = made('change/gave-up');
+  const told = qJson(['status']);
+  check('status says the merge of an abandoned landing would be rolled back, not pushed',
+    told.recovery && told.recovery.action === 'would_roll_back', JSON.stringify(told.recovery));
+  q(['acquire', '--branch', 'change/after-gave-up', '--owner', SESSION, '--no-wait']);
+  check('origin/main did not move: an abandoned landing is never pushed by recovery',
+    git(ORIGIN, 'rev-parse', 'refs/heads/main').trim() === originBefore);
+  check('the canonical tree is back on origin/main',
+    git(CANONICAL, 'rev-parse', 'HEAD').trim() === originBefore);
+  check('and the merge is kept reachable',
+    git(CANONICAL, 'rev-parse', `refs/wa/recovered/${gaveUp.slice(0, 12)}`).trim() === gaveUp);
   git(CANONICAL, 'checkout', '-q', 'main');
 }
 

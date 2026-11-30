@@ -69,7 +69,9 @@ const CANONICAL = path.join(WORK, 'canonical');
 const LEDGER = path.join(WORK, 'ledger.db');
 const COUNTER = path.join(WORK, 'check-runs');
 const CHURN = path.join(WORK, 'churn');
-const ENV = {...process.env, WA_LANDING_QUEUE_LEDGER: LEDGER};
+// WA_LANDING_FIXTURE: these fixtures name their own stub check command on `land`, which a real ship may not
+// (scripts/landing-queue.mjs, ship_checks_fixed).
+const ENV = {...process.env, WA_LANDING_QUEUE_LEDGER: LEDGER, WA_LANDING_FIXTURE: '1'};
 delete ENV.WASM_AGENT_SESSION_ID;
 delete ENV.WA_SESSION_ID;
 delete ENV.WA_LANDING_QUEUE_DIR;
