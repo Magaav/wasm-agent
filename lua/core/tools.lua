@@ -1461,8 +1461,14 @@ local function launch_cwd(memory, ctx, requested, asked_source)
     local _, from = session_dir(memory, ctx)
     source = (from == "worktree") and "session_workspace" or (from == "run") and "session_run" or "node"
   end
+  -- WHERE THE OWNER WRITES HOW A STOP ENDED (30/11). A script's call lives in its code-mode scope's index, and its stop
+  -- answers within STOP_CONFIRM_MS; past that (a loaded machine) the record said "not confirmed" for ever, because only
+  -- the native bash call named a file for the owner's facts. Every call started inside a scope now names it, so how
+  -- the group ended is recorded by the one process that saw it, however late. (The native call sets its own below.)
+  local scope = ctx and type(ctx.pending_scope) == "string" and ctx.pending_scope ~= "" and ctx.pending_scope or nil
   return {requested=requested or "", source=source,
-    required=workspace and workspace.required == true or false, session=(ctx and ctx.session_id) or ""}
+    required=workspace and workspace.required == true or false, session=(ctx and ctx.session_id) or "",
+    stop_record=scope and pending_native.stop_record_path(scope) or nil}
 end
 
 local function run(command, timeout_seconds, cwd, provenance, stdin)

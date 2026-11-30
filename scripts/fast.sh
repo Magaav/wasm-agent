@@ -1562,6 +1562,9 @@ check status-resets env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-
   # PLACED BESIDE orphan-tests, whose drain the suite already pays: at its old place (after the term rows) its own
   # drain waited out deploy-alive-hold (151 s) with three slots idle, and the full suite went 600 -> 646 s.
   WA_BIN="$bin" check_alone esc-stops-pty node scripts/test-esc-stops-pty.mjs
+  # THE ANSWER CAME BACK BEFORE THE GROUP WAS CONFIRMED GONE (30/11: red under fast's load, 3 of 6 runs, "not confirmed
+  # within 120 ms"): forced here with a confirm window of 0, so the owner's facts must complete the record.
+  WA_BIN="$bin" ESC_ONLY=bash WASM_AGENT_STOP_CONFIRM_MS=0 check_alone esc-stop-confirmed-late node scripts/test-esc-stops-pty.mjs
 # THE NODE-BINARIES LIB HANDS A CALLER ITS WHOLE API (21/11): a stray double quote turned six function definitions into
 # plain words; `bash -n` still passed and sourcing was silent with rc=0, so it surfaced only at the first call site as
 # "wa_node_binary_download: command not found". The row existed and nothing ran it (orphan ledger, 28/11).

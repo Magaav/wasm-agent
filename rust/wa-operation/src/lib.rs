@@ -1623,6 +1623,9 @@ fn execute(spec: &Spec, dir: &Path, entry: &Entry, secrets: &[Vec<u8>]) -> io::R
                                 "grace_ms": what.grace_ms,
                                 "needed_kill": what.needed_kill,
                                 "survivors": what.survivors,
+                                // THE OWNER CONFIRMS (30/11): nothing listed after the kill is the group gone. The
+                                // caller's answer may have come back before it could confirm (STOP_CONFIRM_MS).
+                                "confirmed": !what.survivors,
                             });
                             entry.state.lock().unwrap()["stop"] = facts.clone();
                             // AND THE CALLER'S OWN RECORD (28/11). The Esc answer carries a count and a record id and

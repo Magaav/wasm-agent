@@ -402,6 +402,8 @@ function environment(home) {
     // power to do what those guards refuse. They are passed through when the caller has them, and nothing
     // else of the caller's runtime state is.
     ...(process.env.WASM_AGENT_IN_TURN ? {WASM_AGENT_IN_TURN: process.env.WASM_AGENT_IN_TURN} : {}),
+    // fast.sh's esc-stop-confirmed-late row forces the stop's answer past its confirm window (30/11).
+    ...(process.env.WASM_AGENT_STOP_CONFIRM_MS ? {WASM_AGENT_STOP_CONFIRM_MS: process.env.WASM_AGENT_STOP_CONFIRM_MS} : {}),
     ...(process.env.WASM_AGENT_PROVENANCE ? {WASM_AGENT_PROVENANCE: process.env.WASM_AGENT_PROVENANCE} : {}),
     COLUMNS: '100',
     LINES: '30',
