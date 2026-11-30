@@ -13,6 +13,7 @@
 set -uo pipefail
 
 CLONE="${WA_FACTORY_CLONE:-$HOME/wasm-agent/factory-clone}"
+RELEASE_TREE="${WA_RELEASE_TREE:-%h/wasm-agent/checkout/.git/wa-factory/release-tree}"   # factory/release-lane.sh
 DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 DEFAULT_DIR="$DIR"
 APPLY=0
@@ -61,6 +62,12 @@ emit_service() { # unit script shape description schedule
     printf 'EnvironmentFile=%%h/.wasm-agent/lane/release.env\n'
   fi
   printf 'WorkingDirectory=%%h/Work/missions\n'
+  if [ "$shape" = path ]; then
+    # The release lane never runs the clone's tip with the signing environment (Fable 30/11): it runs from the tree
+    # pinned at the newest health-green sha, which factory/release-lane.sh moves itself. No refresh to the tip.
+    printf 'ExecStart=/usr/bin/bash %s/factory/%s\n' "$RELEASE_TREE" "$script"
+    return
+  fi
   # A timer service that cannot see main must not run stale code either: the same refresh, before the body.
   printf 'ExecStartPre=/usr/bin/bash %s/factory/clone.sh --refresh --quiet\n' "$CLONE"
   printf 'ExecStart=/usr/bin/bash %s/factory/%s\n' "$CLONE" "$script"

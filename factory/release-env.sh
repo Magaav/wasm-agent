@@ -21,7 +21,9 @@ url=$(printf '%s' "$line" | grep -oE 'WA_VAULT_ADMIN_URL=[^[:space:]]+' | cut -d
 tok=$(printf '%s' "$line" | grep -oE 'WA_VAULT_ADMIN_TOKEN_FILE=[^[:space:]]+' | cut -d= -f2-)
 tok=${tok//\$M/$missions}; tok=${tok//\$\{M\}/$missions}; tok=${tok/#\~/$HOME}
 [ -n "$url" ] || { echo "release-env: refused(no_url): $from sets no WA_VAULT_ADMIN_URL on an export line" >&2; exit 2; }
-case "$url" in http://127.0.0.1:*|http://localhost:*|https://*) ;; *) echo "release-env: refused(url_not_loopback_or_https): the admin URL in $from is neither (value not printed)" >&2; exit 2 ;; esac
+# LOOPBACK ONLY (Fable 30/11): the vault's admin listener is loopback; any other host - https included - would receive
+# signing requests carrying the token if the source line were tampered with.
+case "$url" in http://127.0.0.1:*|http://localhost:*) ;; *) echo "release-env: refused(url_not_loopback): the admin URL in $from is not http://127.0.0.1:<port> or http://localhost:<port> (value not printed)" >&2; exit 2 ;; esac
 [ -n "$tok" ] || { echo "release-env: refused(no_token_file): $from names no WA_VAULT_ADMIN_TOKEN_FILE" >&2; exit 2; }
 [ -r "$tok" ] || { echo "release-env: refused(token_file_unreadable): the token file it names is not readable (path not printed)" >&2; exit 2; }
 mode=$(stat -c %a "$tok" 2>/dev/null)
