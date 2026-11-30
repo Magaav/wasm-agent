@@ -47,6 +47,10 @@ eval "$check_body"
 # How fast.sh calls it with one job (check(): check_jobs <= 1 -> check_now), and the evidence keeper a failing row
 # calls (scripts/test-fast-failed-evidence.sh proves that one): no evidence root here.
 check() { check_now "$@"; }
+# Run inside fast.sh, the runner's own row filter (WA_FAST_CHECKS: the checks a ship's diff reaches) is in this
+# environment, and check_now returned 0 for every case here because none is on that list - measured on #217:
+# "says-skip: recorded '', expected 'skip'", red in fast and green by hand.
+unset WA_FAST_CHECKS
 declare -F wa_fast_keep_row >/dev/null || wa_fast_keep_row() { return 1; }
 
 # THE EVIDENCE A FAILING ROW LEAVES BEHIND (23/11). Two /undo pty rows failed in every fast.sh run and
