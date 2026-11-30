@@ -53,6 +53,10 @@
 #     make it red, and path-based narrowing maps an edit to the file it touched, not to this row. That is the
 #     21/11 shape exactly: a round adds a module, its narrowed run never selects the row, and main goes red in
 #     a row that round did not run. scripts/test-fast-rows.sh names it, as it names the other three.
+# scripts/test-bash-field-parity.lua is here by that same rule (mission adoption-carries-every-field,
+# 23/11): it compares a LOCAL, a PEER and an ADOPTED (budget_ms) bash call field by field, and it fails when
+# a field bash declares has no case or is not declared by `operation` - so a round that adds a field to bash
+# has to run it, or the field lands carried by the schema and meaningless on the adoption path.
 # scripts/test-fast-rows.sh proves the pairing in the other direction too: any row that reads a path
 # scripts/generators.txt declares as generated MUST be in this list, or the row fails and names it.
 wa_fast_core_rows() {
@@ -92,6 +96,7 @@ wa_fast_core_rows() {
     scripts/test-event-ledger.lua scripts/test-product-version.lua \
     scripts/test-refusal-contract.lua scripts/test-tool-schema-fidelity.lua scripts/test-codemode-parity.lua \
     scripts/test-tool-args-parity.lua \
+    scripts/test-bash-field-parity.lua \
     scripts/test-edit-aliases.lua \
     scripts/test-wit-deps.lua \
     scripts/test-email-connector.lua scripts/test-whatsapp-send.lua \

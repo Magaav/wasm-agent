@@ -334,6 +334,36 @@ end
 local STDIN_MAX_BYTES = 1048576
 M.STDIN_MAX_BYTES = STDIN_MAX_BYTES
 
+-- THE MEANING OF A FIELD TRAVELS WITH THE FIELD (mission adoption-carries-every-field).
+--
+-- `stdin` and `timeout_seconds` are declared by `bash` AND by `operation`, because a peer that adopts a
+-- bash call with `budget_ms` hands it to `operation start` (lua/core/server.lua, adopt_bash). A rule
+-- written in ONE handler therefore does not reach the other, and the same call ran as a different call -
+-- measured on bd37681f through the real executor: with budget_ms, `stdin = 5` ran `cat` on the adoption
+-- path where the local and peer calls answered `invalid_stdin`, 1048577 bytes were fed to the command
+-- instead of being refused `stdin_too_large`, and `timeout_seconds = 0` ran under the node's 900 s
+-- ceiling instead of answering `invalid_timeout_seconds`. So the rule lives HERE, once, and the bash
+-- handler, the `operation` start arm and the adoption wrapper all ask this function: the name a call
+-- answers is the same name on every route, and a value one route refuses is refused by all of them.
+--
+-- A field that is absent asks nothing: a caller that sends no stdin keeps the null device it always got.
+local function field_refusal(args)
+  if type(args) ~= "table" then return nil end
+  local stdin = args.stdin
+  if stdin ~= nil then
+    if type(stdin) ~= "string" then return { error = "invalid_stdin", effect = "none" } end
+    if #stdin > STDIN_MAX_BYTES then
+      return { error = "stdin_too_large", bytes = #stdin, max_bytes = STDIN_MAX_BYTES, effect = "none" }
+    end
+  end
+  local timeout = args.timeout_seconds
+  if timeout ~= nil and (type(timeout) ~= "number" or timeout % 1 ~= 0 or timeout < 1 or timeout > 86400) then
+    return { error = "invalid_timeout_seconds" }
+  end
+  return nil
+end
+M.field_refusal = field_refusal
+
 -- THE GRAPH IS OFF BY DEFAULT ON EVERY NODE FROM G (docs/GRAPH.md, 23/11). A dormant feature must cost the
 -- model nothing: no catalogue line, no `searchTools` hit, no schema bytes in the prompt. The switch is the
 -- `graph` row of the one feature resolver, so it is `policy.json`'s `features.graph` (live: the resolver
@@ -2052,6 +2082,13 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     args.session = grant.session or ""
     args.node_scope = grant.node == true
     if args.action == "start" then
+      -- THE FIELDS' RULE IS THE ONE `bash` APPLIES (field_refusal above), because an ADOPTED bash call
+      -- lands on this arm (lua/core/server.lua adopt_bash). A caller that reached this path with a value the
+      -- local call refuses - a non-text stdin, more text than the schema declares, an invalid
+      -- timeout_seconds - used to launch the command anyway (measured on bd37681f: stdin = 5 and 1048577
+      -- bytes both ran), which is a refusal turned into a run.
+      local refused_fields = field_refusal(args)
+      if refused_fields then return refused_fields end
       -- An explicit start is backgrounded by definition - the caller gets a receipt and moves on - so
       -- it runs at low CPU priority unless a caller that DOES wait for a while says otherwise
       -- (18/11 round 2, finding 9).
@@ -2382,19 +2419,14 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       native_handle = ok_open and opened or nil
     end
     if not args.command or args.command == "" then return { error = "command_required" } end
+    -- The bytes the command reads and the deadline it runs under are judged by the ONE rule above
+    -- (field_refusal), never by a copy: refused by name above the bound, never clipped, because a command
+    -- given half its input hangs or writes the wrong thing and the caller has to know which happened - and
+    -- the same answer has to come back whether the call runs here or is adopted into an operation.
+    local refused_fields = field_refusal(args)
+    if refused_fields then return refused_fields end
     local timeout = args.timeout_seconds
-    if timeout ~= nil and (type(timeout) ~= "number" or timeout % 1 ~= 0 or timeout < 1 or timeout > 86400) then
-      return { error = "invalid_timeout_seconds" }
-    end
-    -- The bytes the command reads. Refused by name above the bound, never clipped: a command given half its
-    -- input is a command that hangs or writes the wrong thing, and the caller has to know which happened.
     local stdin = args.stdin
-    if stdin ~= nil then
-      if type(stdin) ~= "string" then return { error = "invalid_stdin", effect = "none" } end
-      if #stdin > STDIN_MAX_BYTES then
-        return { error = "stdin_too_large", bytes = #stdin, max_bytes = STDIN_MAX_BYTES, effect = "none" }
-      end
-    end
     -- An explicit `args.cwd` still wins; a session's worktree is the default, and "" keeps the
     -- node's own cwd.
     local cwd = args.cwd
