@@ -407,6 +407,56 @@ end
 -- `describeTool(name)` are all `entry(name)`, so the one tool cannot answer four shapes. The operator's
 -- decision (11/11): `searchTools` always answers an ARRAY; `describeTool` stays only as a hidden
 -- compatibility alias for element 0 of a one-name batch.
+-- The sandbox's own globals, in ONE place: what a script calls without `tools.`, the exact form it is
+-- called as, and one line of what it does. Two readers: the run's own spec (name/spread), and
+-- `searchTools` when a query names one of these instead of a tool. MEASURED 23/11: `tools.wait("op-1")`
+-- answered "tools.wait is not a tool here. searchTools("wait") finds tools by words" - the one hint the
+-- model was given - and `searchTools("wait")` then answered nothing at all, so the hint led to a dead
+-- end. The names here are pinned to the real sandbox by scripts/test-tool-search-globals.lua, which asks
+-- `typeof` for each one through a run block instead of trusting this table.
+local SANDBOX_GLOBALS={
+ {name='searchTools',spread=true,form='searchTools("text" | "*" | "select:a,b")',
+  what='finds tools by words, lists them, or adds the named schemas'},
+ {name='results',spread=true,form='results(value)',
+  what='stores a value under a handle so a later step can {reuse} it'},
+ {name='wait',spread=true,form='wait(op | [ops], {wait_s, until})',
+  what='resumes a call that answered {state:"pending", op} and returns its result'},
+ {name='cancel',spread=true,form='cancel(op | [ops])',what='stops a call that is still running'},
+ {name='pending',spread=true,form='pending()',what='lists the calls this session still holds'},
+ {name='sleep',spread=true,form='await sleep(ms)',
+  what='pauses the script: 5 s in one call, 30 s in one script'},
+ {name='describeTool',spread=false,form='describeTool(name)',
+  what='the same object searchTools("select:"..name)[0] answers'},
+ {name='showCall',spread=false,form='showCall(calls, selected, params)',
+  what='the presentation of the calls a script made'},
+ {name='capabilities',spread=false,form='capabilities()',what='the host capability inventory'},
+ {name='describe',spread=false,form='describe(name?)',
+  what='what this node can do, from the same registry'},
+}
+-- The pair the run's spec takes. Kept as a function so the spec cannot grow a global this table does not
+-- describe: a name a script can call and a name `searchTools` cannot explain is the failure being fixed.
+local function sandbox_spec()
+ local list={}
+ for _,g in ipairs(SANDBOX_GLOBALS)do list[#list+1]={name=g.name,spread=g.spread} end
+ return list
+end
+local function sandbox_global(name)
+ local echo=tostring(name or ''):lower()
+ for _,g in ipairs(SANDBOX_GLOBALS)do if g.name:lower()==echo then return g end end
+ return nil
+end
+-- The answer for a query that names a global: a member of the same array, marking itself as not a tool,
+-- with the form it is called in and the one sentence that says why `tools.` in front of it fails. It is
+-- `found=false` on purpose - a caller that branches on `found` must not read the word "wait" as a tool -
+-- and it carries `form` so a script can be written from the answer alone.
+local function global_answer(name)
+ local g=sandbox_global(name)
+ if not g then return nil end
+ local echo=envelope.echo_name(name)
+ return {name=echo,found=false,missing=true,query=echo,global=true,form=g.form,calling=g.form,
+  reason="'"..echo.."' is not a tool: it is a global of this sandbox, called exactly as "..g.form
+   ..', without `tools.` in front - it '..g.what..'.'}
+end
 local function tool_lookup(catalog,execution,dispatch)
  local builtins=builtin_entries()
  local function copy(value) local out={} for key,item in pairs(value)do out[key]=item end return out end
@@ -525,6 +575,22 @@ local function tool_lookup(catalog,execution,dispatch)
    found[index]={name=m.name,description=tostring(m.description or ''):match('^[^\n]*'),
      parameters=compact(m.parameters),callable=m.callable,route=m.route}
   end
+  -- A query that names a sandbox global is answered FIRST, even when the word search finds tools: the
+  -- codemode tool's own description contains the words `wait(op | [ops])`, so `searchTools("wait")`
+  -- answered one large schema and never said that `wait` is a global the script can call directly
+  -- (measured 23/11). The global entry is a member of the same bounded array, so the page size and shape
+  -- a caller already handles do not change.
+  -- ...except the three names that are discovery entries in BOTH loops (searchTools, results, showCall: the
+  -- codemode component's own guest entries, rust/components/codemode/src/logic.rs). The two loops answer those
+  -- the same way, and a second, global-shaped entry would make them disagree (scripts/test-codemode-component.lua,
+  -- 'a listing row and a keyword hit'). The component does not have the global-first answer yet; until it
+  -- does, the native loop is ahead of it for wait/cancel/pending/sleep only.
+  local global = global_answer(query)
+  local shared_entry = ({searchtools = true, results = true, showcall = true})[tostring(query):lower()]
+  if global and not shared_entry then
+   table.insert(found, 1, global)
+   while #found > limit do table.remove(found) end
+  end
   if #found == 0 then
    -- A miss answers WHY, as a member of the same array (22/11: `searchTools("github")` answered `[]`
    -- while `gh` was installed, so the model spent two discovery calls looking for a GitHub tool). The
@@ -532,9 +598,26 @@ local function tool_lookup(catalog,execution,dispatch)
    -- (`lua/core/cli_hints.lua`: one PATH lookup, at miss time only, and no probe of anything else).
    local hints = dofile('lua/core/cli_hints.lua')
    local echo = envelope.echo_name(query)
+   -- A query that names one of the SANDBOX's globals is not a miss: the caller typed `tools.wait(...)`,
+   -- was told to search for it, and searching answered nothing (measured 23/11). The answer names the
+   -- global, the form it is called in, and how to say it: no `tools.` in front.
+   local global = global_answer(echo)
+   if global then
+    local nearby = envelope.nearest(echo, (function() local set = {} for _, n in ipairs(list) do set[n] = true end return set end)(), 3)
+    if type(nearby) == 'table' and #nearby > 0 then global.suggestions = nearby end
+    return {global}, true
+   end
    local installed = hints.hint(query)
    local miss = {name = echo, found = false, missing = true, query = echo,
      reason = hints.reason("no tool in this script's catalogue matches '" .. echo .. "'.", installed)}
+   -- The same nearest-name list the unknown-name answer carries: a miss on a near-miss spelling costs
+   -- one round less when the answer names the names it is near.
+   do
+     local set = {}
+     for _, n in ipairs(list) do set[n] = true end
+     local nearby = envelope.nearest(echo, set, 3)
+     if type(nearby) == 'table' and #nearby > 0 then miss.suggestions = nearby end
+   end
    if installed then miss.cli = {name = installed.name, path = installed.path} end
    return {miss}, true
   end
@@ -832,17 +915,11 @@ local function native_run(policy,memory,args,role,ctx,catalog,current_catalog,di
  -- One lookup for both paths: the definition a name has, callable or fenced-with-route, or the
  -- nearest permitted names when there is none.
  local lookup=tool_lookup(catalog,execution,dispatch)
- local globals={{name='searchTools',spread=true},{name='results',spread=true},
-  -- A call that outlives its wait answers {state:"pending", op}; these two are how a script resumes
-  -- or stops it. Both are registered with `spread` so `wait(op, {wait_s:120})` arrives with both
-  -- arguments (`lua/core/codemode_pending.lua`).
-  {name='wait',spread=true},{name='cancel',spread=true},{name='pending',spread=true},
-  -- The one pause: in the host, so it spends none of the script's computing budget (see host_global).
-  {name='sleep',spread=true},
-  {name='describeTool',spread=false},{name='showCall',spread=false},
-  -- Introspection of what this node can do, for a workflow that would otherwise guess. They read
-  -- the host capability registry and nothing else: no authority moves, no effect is admitted.
-  {name='capabilities',spread=false},{name='describe',spread=false}}
+ -- Every global this script may call, from the one table that also explains them (SANDBOX_GLOBALS):
+ -- `wait`/`cancel`/`pending` and `sleep` are registered with `spread` so `wait(op, {wait_s:120})`
+ -- arrives with both arguments (`lua/core/codemode_pending.lua`), and `sleep` pauses in the host, so it
+ -- spends none of the script's computing budget (see host_global). No authority moves for any of them.
+ local globals=sandbox_spec()
  local selected={}
  -- One journal per script, loaded from the scope's own metadata and written back once the script is
  -- over - success or failure, because a call that *ran* is what `prior`/`{reuse}` ask about later.

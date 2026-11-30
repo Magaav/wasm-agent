@@ -419,8 +419,8 @@ local CODES={
   fix='send ONE form: `{"path","old_text","new_text"}` or `{"path","edits":[{"selection","replacement_lines"}]}`.'},
  edits_required_1_to_64={message='`edits` must be a dense array of 1 to 64 edits and the call sent something else ({origin}).',
   fix='send `edits` as an array of 1 to 64 objects, no nils and no holes.'},
- edit_anchor_outside_read_page={message='this session read only part of this file, and the anchor is outside every byte range that read returned, so it was quoted from a page nobody was given ({origin}).',
-  fix='read the page that holds the anchor (read with offset/column, or the truncation.next the partial page named) and quote the bytes from it; a whole-file read of the same version clears this.'},
+ edit_anchor_outside_read_page={message='the anchor sits on line {line} of this file, and this session read only part of this file: at this version it was shown {served}, so the bytes it quotes came from a page nobody was given ({origin}).',
+  fix='nothing was written: `read` with `offset` {read_offset} (the line) and `limit` {read_limit} shows the bytes at the anchor, then send the same edit; a whole-file read clears this too.'},
  edit_read_page_invalid={message='the page record this call carried for the file on that node could not be read, so whether the anchor was ever shown to this session is unknown ({origin}).',
   fix='nothing was changed. That record is written by the node holding the session, never by hand: if this repeats, that node and this one are on different versions - check `nodes` and update the older one.'},
  old_text_not_found={message='`old_text` appears nowhere in the file, so nothing could be replaced ({origin}).',
@@ -429,6 +429,8 @@ local CODES={
   fix='include enough surrounding text to make the match unique, or use the range form with a `selection` receipt.'},
  overlapping_edits={message='two edits in the same call touch the same bytes ({origin}).',
   fix='merge them into one edit, or drop the overlapping one.'},
+ write_of_partial_read_page={message='the body is exactly the {written_bytes} bytes this session was shown of a {file_bytes}-byte file ({served}), so this write would replace the file with a window onto it ({origin}).',
+  fix='nothing was written. Read the whole file first, or change the part you mean with `edit` (`old_text`/`new_text`); a `write` needs the complete body.'},
  write_failed={message='the write reached the filesystem and did not succeed; its effect is unknown ({origin}).',
   fix='read the path to see what landed before writing again; a replay of an unknown effect is refused by design.'},
  read_range_out_of_bounds={message='the requested line is past the end of the file ({origin}).',
@@ -1050,6 +1052,10 @@ function M.build(code,fields,ctx)
   if #named>0 then origin=table.concat(named,', ') end
  end
  local input=refused_input(fields,ctx)
+ -- The one refusal that has to hand back the reader's own position instead of naming it (the anchor
+ -- fence, `edit_anchor_outside_read_page`): the line the anchor really sits on, the call that shows it,
+ -- and what the session had been served. A site that carries none of these renders no placeholder text.
+ local next_read=type(fields.next)=='table' and type(fields.next.read)=='table' and fields.next.read or nil
  local path=detail or nil
  local field=path_field(path) or path_field(fields.field or fields.option or '')
  local vars={origin=origin,site=ctx.site or 'the call',tool=ctx.tool or fields.tool or 'this tool',
@@ -1064,7 +1070,14 @@ function M.build(code,fields,ctx)
   -- site recorded no example, so a sentence never ends in "e.g. ." or "Then send: .".
   example_clause=((fields.example or ctx.example) and (', e.g. '..tostring(fields.example or ctx.example))) or '',
   example_sentence=((fields.example or ctx.example) and (' Then send: '..tostring(fields.example or ctx.example)..'.')) or '',
-  available_sentence=available_sentence(fields,ctx)}
+  available_sentence=available_sentence(fields,ctx),
+  line=fields.anchor_line and tostring(fields.anchor_line) or '',
+  read_offset=next_read and next_read.offset and tostring(next_read.offset)
+    or (fields.anchor_line and tostring(fields.anchor_line) or ''),
+  read_limit=next_read and next_read.limit and tostring(next_read.limit) or '',
+  served=fields.served and bounded(fields.served,80) or '',
+  file_bytes=fields.file_bytes and tostring(fields.file_bytes) or '',
+  written_bytes=fields.written_bytes and tostring(fields.written_bytes) or ''}
  if fields.input==nil and detail then vars.input=bounded(detail) end
  -- A code with no detail (`{error='unknown_tool'}`) still names a tool in the call itself, so the
  -- sentence says which one instead of quoting nothing.

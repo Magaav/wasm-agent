@@ -72,7 +72,10 @@ try {
   write('scripts/test-vacuous.sh', 'echo everything is fine\n');
   write('scripts/test-loaderror.sh', 'source lua/does-not-exist.sh\n');
   // MUST 1b: the message says "missing", but this is an ASSERTION that fired - it must discriminate.
-  write('scripts/test-says-missing.sh', 'grep -q VALUE=new lua/knob.txt || { echo "FAIL: the new value is missing"; exit 1; }\n');
+  write('scripts/test-says-missing.sh', 'grep -q VALUE=new lua/knob.txt || { echo "FAIL: the new value is missing"; exit 1; }\n')
+  // MUST 9: a runner that PRINTS the line it failed on - python's traceback names `line 2` - and a row
+  // that blocks must carry it, or the operator hunts for the line in a log nobody kept.
+  write('scripts/test-site.py', "knob = open('lua/knob.txt').read()\nassert 'VALUE=new' in knob, 'the knob is still old'\n");
   // MUST 1d: a test that skips itself on this machine.
   write('scripts/test-skips.sh', 'echo "SKIP no fixture here"; exit 0\n');
   commit('the fix');
@@ -85,7 +88,12 @@ try {
     verdictIs(rows, 'scripts/test-vacuous.sh', 'does-not', 'the vacuous added test does not');
     verdictIs(rows, 'scripts/test-loaderror.sh', 'new-symbol', 'MUST 1a: a missing symbol is new-symbol, not does-not');
     verdictIs(rows, 'scripts/test-says-missing.sh', 'discriminates', 'MUST 1b: an assertion that says "missing" still discriminates');
-    verdictIs(rows, 'scripts/test-skips.sh', 'skipped', 'MUST 1d: a SKIP is a skipped row');
+    verdictIs(rows, 'scripts/test-skips.sh', 'skipped', 'MUST 1d: a SKIP is a skipped row')
+    verdictIs(rows, 'scripts/test-site.py', 'discriminates', 'MUST 9: an assertion from a python row discriminates')
+    ok(/line 2 of the test/.test(rows['scripts/test-site.py']?.reason ?? ''),
+      'MUST 9: the row names the line the assertion fired on: ' + JSON.stringify(rows['scripts/test-site.py']))
+    ok(/^test-discriminates: log for scripts\/test-vacuous\.sh/m.test(r.stdout),
+      'MUST 9b: a blocking row prints its own log, named by path');
     ok(/it does not catch this change/.test(rows['scripts/test-vacuous.sh']?.reason ?? ''), 'the vacuous row says why');
     ok(!Object.keys(rows).some(k => k.startsWith('lua/')), 'a changed non-test path is never a test row');
     ok(!Object.keys(rows).some(k => k.endsWith('.md') || k.endsWith('.txt')),

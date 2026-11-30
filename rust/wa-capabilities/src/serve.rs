@@ -1886,10 +1886,15 @@ fn health_body_for(session: &str, node_wide: bool, owner: &str) -> Vec<u8> {
         .and_then(|value| value.as_u64())
         .or_else(|| subagent_health.get("active_count").and_then(|value| value.as_u64()))
         .unwrap_or(subagent_queued + subagent_running);
+    // A CHILD THAT PAUSED FOR AN INSTALL IS NOT WORK IN FLIGHT (24/11): it let go at its own step boundary and
+    // is owed a resume, so it must not keep `node_state` busy behind a deploy that is waiting for exactly that
+    // idle moment. `paused` is the count of them, and `active` keeps its meaning (queued + running).
+    let subagent_paused = subagent_health.get("paused").and_then(|value| value.as_u64()).unwrap_or(0);
     let subagent_counts = serde_json::json!({
         "queued": subagent_queued,
         "running": subagent_running,
         "active": subagent_active,
+        "paused": subagent_paused,
     });
     // ONE derived answer to "is this node working?", computed from THIS snapshot and published, so no
     // consumer re-derives it from separate reads. scripts/upgrade.sh did exactly that - four string

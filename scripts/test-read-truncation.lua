@@ -315,4 +315,37 @@ local write_after = value(run('const p = await tools.read({path:' .. json.encode
 check(write_after.read_truncated == true and write_after.wrote == true,
   'a write after a partial read is not fenced: ' .. json.encode(write_after))
 
+-- (f) THE PAGE CANNOT BE WRITTEN BACK OVER THE FILE IT WAS CUT FROM. MEASURED 23/11 on 0d8657e5 through a
+-- real run block: a 306 000-byte file read as its first 24 576 bytes, then `tools.write({path, content:
+-- r.content})` answered ok:true and left 24 576 bytes where 306 000 had been. The read said truncated on its
+-- face; the write said nothing. This is the case the write fence exists for - the body IS a window onto the
+-- file - and anything else still passes, which the check above and the two below keep honest.
+local cut = root .. '/cut.txt'
+local cut_lines = {}
+for i = 1, 6000 do cut_lines[i] = string.format('cut %05d %s', i, string.rep('z', 40)) end
+local cut_text = table.concat(cut_lines, '\n') .. '\n'
+assert(host.write_file(cut, cut_text), 'fixture cut.txt')
+assert(#cut_text > 100000, 'the fixture is larger than one read page: ' .. #cut_text)
+local back = run('const p = await tools.read({path:' .. json.encode(cut) .. '});\n'
+  .. 'let answer = null;\n'
+  .. 'try { const w = await tools.write({path:p.path, content:p.content}); answer = {ok:w.ok===true, written:w.bytes}; }\n'
+  .. 'catch (e) { answer = {message:String(e && e.message || e)}; }\n'
+  .. 'return {page_bytes:p.bytes_read, file_bytes:p.file_size, truncated:p.truncated, answer:answer};')
+local said = value(back)
+check(said.truncated == true and said.page_bytes < said.file_bytes,
+  'the page really was a part of the file: ' .. json.encode(said))
+local refused_write = {}
+pcall(function() refused_write = json.decode(tostring(said.answer.message)) end)
+check(type(refused_write) == 'table' and refused_write.error == 'write_of_partial_read_page',
+  'writing the page back is refused by name: ' .. json.encode(said.answer))
+check(tostring(refused_write.fix):find('edit', 1, true) ~= nil,
+  'and the way on is the edit form: ' .. tostring(refused_write.fix))
+check(refused_write.effect == 'none', 'the refusal says the effect is none: ' .. json.encode(refused_write))
+check(host.read_file(cut) == cut_text, 'and the file is untouched by the refused write')
+
+-- ...and a body that is NOT the served page still writes, after the same partial read.
+local newbody = run('const p = await tools.read({path:' .. json.encode(cut) .. '}); const w = await tools.write({path:p.path, content:p.content + "!"}); return {ok:w.ok===true, written:w.bytes};')
+check(newbody.ok ~= false, 'a body that is not the page is not fenced: ' .. tostring(newbody.message or newbody.value))
+assert(host.write_file(cut, cut_text), 'fixture restored')
+
 print('read truncation ok (' .. checks .. ' checks)')

@@ -631,6 +631,7 @@ return {
   ['write_failed']='file_tools.lua',
   ['write_failed:']='spells.lua',
   ['write_mismatch']='file_tools.lua, tools.lua',
+  ['write_of_partial_read_page']='file_tools.lua',
   ['write_unavailable']='spells.lua',
   ['write_unverified']='tools.lua',
   ['wrong_target']='binding.lua',

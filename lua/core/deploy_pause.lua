@@ -15,7 +15,9 @@
 -- What makes it safe:
 --   * the marker carries its writer, its time and a BOUND; a marker older than the bound is ignored, so
 --     a crashed installer cannot freeze every session on the node;
---   * a subagent never pauses (its parent owns the continuation), so a child cannot strand itself;
+--   * a subagent child pauses at its own boundary too (24/11, `M.child_boundary`), and the RUNTIME that started
+--     it keeps the promise - it re-runs the same task after the swap from the child's own session, so a child
+--     cannot strand itself and its result still reaches the parent that asked for it;
 --   * the pause schedules at most one wake per run (`self.deploy_pause`), and a wake it cannot schedule
 --     is said out loud, never swallowed;
 --   * the request is replayed from the transcript and the notes checkpoint, not invented: the wake's
@@ -481,8 +483,17 @@ end
 -- nothing, so the marker is the host's file, the schedule is selfloop's, and the clock is os.time().
 function M.at_boundary(self, request, opts)
   opts = opts or {}
-  if not self or self.subagent then return nil end
-  if self.deploy_pause then return nil end -- one pause per run
+  if not self then return nil end
+  -- A CHILD PAUSES TOO, AT ITS OWN STEP BOUNDARY (24/11). The old rule - "a subagent never pauses, its parent
+  -- owns the continuation" - was true of the PARK (a parked session is resumed by a person), and false of a
+  -- deploy: MEASURED (the follow-up of deploy-never-starved, and re-measured 24/11 02:39Z on a stub node): a
+  -- deploy request waited behind ONE running child, `status` said
+  -- `(no session named)  1 subagent(s) running, 0 queued for an unrecorded time`, and past its bound the request
+  -- could not be passed over it either - a child that never pauses is a bound that never arrives, for as long as
+  -- the child runs. The child answers the same predicate its parent does; what differs is WHO keeps the promise:
+  -- the runtime that started it re-runs the same task after the swap from its own session (M.child_boundary).
+  if self.deploy_pause then return nil end -- one pause per run, a child's included
+  if self.subagent then return M.child_boundary(self, request, opts) end
   local now = opts.now or os.time()
   -- AN OPERATOR'S TURN IS PAUSED ONLY FOR THE REAL SWAP (22/11, review MUST 2).
   --
@@ -533,6 +544,80 @@ function M.at_boundary(self, request, opts)
   M.last_wake = wake
   if wake_error then text = text .. "; the resume wake could NOT be scheduled: " .. wake_error:sub(1, 200) end
   return { text = text, wake = wake, wake_error = wake_error, marker = marker }
+end
+
+-- A SUBAGENT CHILD THAT PAUSED FOR A DEPLOY (24/11).
+--
+-- Everything the turn's own pause does, minus the one thing a child cannot do: it does not schedule a TURN wake in
+-- its session. A child is not a session a reader resumes by hand - it is a task the runtime admitted, with a
+-- receipt, an idempotency key and a completion owed to its parent. So the promise is kept by the runtime: this
+-- pause ends the child's run with state `paused` (never `completed` - the reply is not an answer), the record
+-- keeps the resume prompt, and the node's own tick gives the SAME run back (`host.subagent('resume')`,
+-- lua/core/completions.lua) once no deploy waits. The parent's `await` answers at once with the paused receipt
+-- instead of blocking until the node is replaced, and its completion arrives, as it always does, when the resumed
+-- run settles.
+--
+-- `opts` exists for the test (scripts/test-deploy-pause.lua) and for nothing else.
+function M.child_boundary(self, request, opts)
+  opts = opts or {}
+  local now = opts.now or os.time()
+  -- BOTH SIGNALS, unlike an operator's turn: a child is work, and work stops for a request that waits as well as
+  -- for the launch sequence. There is no reader to finish a step for and nobody to be considerate of.
+  local marker = M.waiting(now, opts)
+  if not marker then return nil end
+  self.deploy_pause = marker
+  local text = M.say_child_pause(marker, now)
+  -- The same record the turn writes, under the CHILD's session: the sentinel's status can then say the child
+  -- paused rather than merely went away, and a reader can see which session let go for which request.
+  if not opts.no_record then pcall(M.record_pause, marker, now, self.session_id, self.user) end
+  local notes = opts.notes or function()
+    local selfloop = dofile("lua/core/selfloop.lua")
+    return selfloop.notes_append({ text = table.concat({
+      "## Deploy pause (child run) " .. os.date("!%Y-%m-%dT%H:%M:%SZ"),
+      "- paused after a step boundary for a node install (marker " .. tostring(marker.by or "upgrade.sh")
+        .. ", target " .. tostring(marker.to or "unknown") .. ")",
+      "- this run is given back after the swap by the runtime that started it, from this session",
+      "- task: " .. tostring(request or ""):gsub("%s+", " "):sub(1, 400),
+    }, "\n") }, { session_id = self.session_id, user_id = self.user })
+  end
+  pcall(notes)
+  local resume = M.child_resume_prompt(request, marker)
+  self.deploy_pause_resume = resume
+  return { text = text, child = true, marker = marker, resume_prompt = resume }
+end
+
+-- What a child that paused says. The prefix is `deploy waiting: `/`deploy pending: ` like every other pause
+-- sentence, because lua/core/deploy_pause.lua's `is_refusal` and the runner's own guard read that prefix to tell a
+-- wait from a failure.
+function M.say_child_pause(marker, now)
+  now = tonumber(now) or os.time()
+  local install = marker.source ~= "request" and marker.source ~= "claimed"
+  local described
+  if install then
+    described = "the node is installing a new build (" .. tostring(marker.to or marker.commit or "a new commit") .. ")"
+  else
+    local module = request_reader()
+    described = module and module.say(marker, now) or ("waiting for the install of " .. tostring(marker.to or "an unnamed commit"))
+  end
+  return "deploy " .. (install and "pending: " or "waiting: ") .. described
+    .. "; this child run paused at its own step boundary, so the node can go idle and the install can start"
+    .. "; nothing is lost - the runtime that started it gives the same run back after the swap, from its own"
+    .. " session, and its result still reaches the parent that asked for it"
+end
+
+-- What the child is told when the runtime gives it back: the same run, continued - so it must re-establish the
+-- machine's real state rather than believe its own last message, exactly as a resumed turn does.
+function M.child_resume_prompt(request, marker)
+  return table.concat({
+    M.WAKE_MARK .. " This child run paused at its step boundary because the node was waiting for, or installing, a"
+      .. " new build (" .. tostring(marker and (marker.to or marker.commit) or "a new commit") .. "), and the node is"
+      .. " back. This is the SAME child run, continued - not a new task and not a fresh start: this session holds"
+      .. " everything it had already done.",
+    "Re-establish the real state from the machine first (files, `git status`, processes), then continue the task",
+    "below and say plainly what had already been done before the pause.",
+    "",
+    tostring(request or ""):sub(1, 7000),
+  }, "\n")
 end
 
 -- WHEN THE RESUME HAPPENS. A pause is a promise to continue when the INSTALL ends, not when the installer's

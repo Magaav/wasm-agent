@@ -241,6 +241,44 @@ local function deliver(row,boot)
   end
 end
 
+-- A CHILD THAT PAUSED FOR A NODE INSTALL IS GIVEN BACK BY THE NODE (24/11).
+--
+-- MEASURED (the follow-up of deploy-never-starved, re-measured 24/11 02:39Z on a stub node): a child in flight
+-- held the deploy for as long as it ran and the bound could not pass over it - `wa-sentinel status` said
+-- `(no session named)  1 subagent(s) running, 0 queued`, and past its bound the request could neither proceed nor
+-- be failed. `lua/core/deploy_pause.lua`'s `child_boundary` now ends a child's run at its own step boundary with state
+-- `paused` and the continuation prompt its pause wrote. The node owes that run a re-start, and this is where it is
+-- paid: the same tick that delivers child completions asks the runtime for the run back, once nothing waits for a
+-- deploy. It is the runtime's own verb (`host.subagent('resume')`, rust/wa-capabilities/src/subagents.rs), not a
+-- new turn: the SAME task, its same session, its same receipt - so its completion still reaches the parent that
+-- asked for it, and nothing is started twice.
+--
+-- Nothing here is guessed: a row whose child is `paused` while a deploy still waits is left exactly as it is (the
+-- tick does not even reach this function while one waits, `deploy_hold` below), and a refusal from the runtime is
+-- written on the row, by name.
+local function give_back(row, api, result, user)
+  if deploy_hold() then return end
+  local resumed = api.control({action='resume', id=row.target_id},
+    {user_id=row.owner, role=user.role, session_id=row.parent_session})
+  local refused = type(resumed)=='table' and not resumed.resumed
+  local detail
+  if not refused then
+    detail = 'paused for a node install; given back to the runtime, which continues the same run from its own session'
+  else
+    detail = 'paused for a node install; the runtime did not give it back: '
+      .. tostring(resumed.error or json.encode(resumed)):sub(1, 200)
+  end
+  exec("UPDATE child_completions SET detail=? WHERE child_id=? AND state='watching'",{detail,row.child_id})
+  -- A refusal that no later tick can cure is named and settled here rather than retried for ever. A spawn that
+  -- failed is not one of those: the run is still paused and the next tick tries again.
+  if refused then
+    local error=tostring(resumed.error or '')
+    if error:match('^subagent_not_resumable') or error=='unknown_subagent' or error:match('^forbidden_subagent') then
+      exec("UPDATE child_completions SET state='unknown',detail=? WHERE child_id=? AND state='watching'",{detail,row.child_id})
+    end
+  end
+end
+
 -- One watched row, from its child's status to a decision about that child. The packet is written
 -- first and the wake is claimed from it, so both the skip and the delivery carry the same evidence.
 local function settle(row,api,boot)
@@ -250,7 +288,13 @@ local function settle(row,api,boot)
     return
   end
   local result=api.control({action='status',id=row.target_id},{user_id=row.owner,role=user.role,session_id=row.parent_session})
-  if not (result.subagent_id and (result.settled or result.state=='unknown')) then return end
+  if not (result.subagent_id and (result.settled or result.state=='unknown')) then
+    -- A CHILD THAT PAUSED FOR A NODE INSTALL IS NOT A SETTLEMENT. It is owed its own run back, and the parent is
+    -- owed the completion that run will produce - so the row stays `watching` and this pass hands the run back
+    -- (give_back, above). Anything else is still "not settled yet", exactly as before.
+    if result.subagent_id and result.state=='paused' then give_back(row, api, result, user) end
+    return
+  end
   -- `SubagentStop`: a child's run settled. Fired at the one place a settlement is observed, with
   -- the state the receipt reports and no prompt text - the parent's own transcript already holds
   -- anything the hook would need to read, and a hook cannot change a settled child.

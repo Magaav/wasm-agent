@@ -147,6 +147,13 @@ case "$HOMES_PARENT" in
 esac
 HOMEROOT=$(mktemp -d "$HOMES_PARENT/discriminates-homes-XXXXXX" 2>/dev/null) \
   || refuse "a scratch home directory under $HOMES_PARENT could not be made"
+# EVERY ROW'S LOG IS KEPT IN ONE NAMED PLACE. It used to be `$WORKROOT/out.<test>.log`, removed with the
+# scratch tree at exit, so a row that BLOCKED named its assertion and threw away the output that says
+# whether that was the first failure or the fifth (worker notes 78, 81, 82, 87, 99, 101, 118, 156, 193,
+# 213, 226, 230, 232, 233, 236, 247). The path is printed in the header and again under each blocking
+# row, and --keep leaves the whole directory in place.
+LOGS=$WORKROOT/logs
+mkdir -p "$LOGS" 2>/dev/null || refuse "a log directory could not be made under $WORKROOT"
 WORKTREE=$WORKROOT/base
 KEEP_ON_EXIT=0
 cleanup() {
@@ -245,6 +252,18 @@ keep_log() { # <log> <row path> -> prints the kept path (or the original when it
   if cp "$1" "$dest" 2>/dev/null; then printf '%s' "$dest"; else printf '%s' "$1"; fi
 }
 record() { printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${4:-}" "${5:-}" >> "$ROWS"; }
+
+# WHERE IN THE TEST IT FIRED (refusals-that-help, landed 30/11). A row that quotes the message still leaves
+# the reader to find the line, and the runner usually printed it: Lua prefixes the message with
+# `[string "/<tree>/scripts/test-x.lua"]:27:`, python with `File "/<tree>/scripts/test-x.py", line 12`. The site
+# is named from the row's OWN output, so a runner whose message carries no site says nothing rather than
+# guessing one.
+assertion_site() { # <log file>
+  local site=''
+  site=$(grep -Eo ']":[0-9]+:' "$1" 2>/dev/null | tail -1 | grep -Eo '[0-9]+')
+  [ -n "$site" ] || site=$(grep -Eo 'line [0-9]+' "$1" 2>/dev/null | tail -1 | grep -Eo '[0-9]+')
+  [ -n "$site" ] && printf 'line %s of the test' "$site"
+}
 in_list() { grep -qxF "$1" "$2" 2>/dev/null; }
 
 run_one() { # <path> <added|modified>
@@ -272,7 +291,7 @@ run_one() { # <path> <added|modified>
     return
   fi
   home=$(mktemp -d "$HOMEROOT/h.XXXXXX" 2>/dev/null) || { record environment "$path" 'a scratch home could not be made'; return; }
-  out=$WORKROOT/out.$(printf '%s' "$path" | tr '/.' '__').log
+  out=$LOGS/$(printf '%s' "$path" | tr '/.' '__').log
   (
     cd "$WORKTREE" || exit 126
     case $runner in
@@ -362,7 +381,10 @@ run_one() { # <path> <added|modified>
   if grep -Eqi "$ASSERT_RE" "$out" 2>/dev/null; then
     mapfile -t alines < <(grep -Ei "$ASSERT_RE" "$out" | tr '\t' ' ' | cut -c1-200 | awk '!seen[$0]++' | head -5)
     all_asserts=$(printf '%s | ' "${alines[@]}"); all_asserts=${all_asserts% | }
-    record asserted "$path" "${alines[0]}" "$all_asserts" "$(keep_log "$out" "$path") (attempt 1 of 1: this runner does not retry)"
+    said=${alines[0]}
+    site=$(assertion_site "$out")
+    if [ -n "$site" ]; then said="$said ($site)"; fi
+    record asserted "$path" "$said" "$all_asserts" "$(keep_log "$out" "$path") (attempt 1 of 1: this runner does not retry)"
     return
   fi
   if printf '%s' "$last" | grep -Eqi "$LOAD_RE"; then
@@ -454,6 +476,17 @@ if [ "$JSON" = 1 ]; then
 else
   while IFS=$(printf '\t') read -r verdict path reason; do
     printf '%s\t%s\t%s\n' "$verdict" "$path" "$reason"
+  done < "$VERDICTS"
+  # A blocking row is the one a reader has to act on, and its reason is one line: the row's own output
+  # follows, so "which assertion" and "was that the first" are answerable without re-running anything.
+  while IFS=$(printf '\t') read -r verdict path reason; do
+    case $verdict in does-not|unclassified)
+      log=$LOGS/$(printf '%s' "$path" | tr '/.' '__').log
+      if [ -s "$log" ]; then
+        say "log for $path ($log):"
+        sed -n '1,3p' "$log" | cut -c1-200 | sed 's/^/  | /'
+      fi ;;
+    esac
   done < "$VERDICTS"
 fi
 

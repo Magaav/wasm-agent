@@ -74,6 +74,22 @@ r = run('await sleep("soon"); return "slept";')
 check(r.ok == false and tostring(r.code) == 'codemode_sleep_requires_milliseconds',
   'sleep that is not given milliseconds is refused by name: ' .. shown(r))
 
+-- 2b. The standard timers (23/11): `setTimeout` is installed by the node, not by the pinned prelude.
+-- MEASURED over the retained ledger, it is the global models reach for most (40 references); a script that
+-- wrote the habit `await new Promise(r => setTimeout(r, 50))` died with a ReferenceError.
+r = run('return typeof setTimeout + "," + typeof clearTimeout;')
+check(r.ok == true and value_of(r) == 'function,function', 'setTimeout and clearTimeout exist: ' .. shown(r))
+r = run('const t0 = Date.now(); await new Promise((done) => setTimeout(done, 120)); return Date.now() - t0;')
+local waited = tonumber((value_of(r)))
+check(r.ok == true and waited ~= nil and waited >= 90,
+  'a setTimeout promise really pauses (Date.now moved by ' .. tostring(waited) .. ' ms): ' .. shown(r))
+r = run('let order = []; setTimeout(() => order.push("timer"), 0); order.push("now"); await sleep(10); return order.join(",");')
+check(r.ok == true and value_of(r) == 'now,timer', 'and it fires after the current run, like a timer: ' .. shown(r))
+r = run('let ran = false; const id = setTimeout(() => { ran = true; }, 30); clearTimeout(id); await new Promise((d) => setTimeout(d, 80)); return String(ran);')
+check(r.ok == true and value_of(r) == 'false', 'clearTimeout cancels the callback: ' .. shown(r))
+r = run('const args = await new Promise((d) => setTimeout((a, b) => d([a, b]), 5, "x", "y")); return args.join("-");')
+check(r.ok == true and value_of(r) == 'x-y', 'and extra arguments reach the callback: ' .. shown(r))
+
 -- 3. A missing global in the allow-list names the way that exists here.
 r = run('const b = Buffer.from("x");\nreturn b;')
 check(r.ok == false and tostring(r.code) == 'ReferenceError', 'Buffer is still a ReferenceError: ' .. shown(r))

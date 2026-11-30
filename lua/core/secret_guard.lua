@@ -219,7 +219,8 @@ M.NOTE = 'credentials are reachable only through their connectors (mcp_google_*,
 -- next session asks again. One note per KIND of root, chosen by the root that matched.
 M.NOTES = {
   store = "this is the node's own store: it holds the MCP registry, every connector's approval and the "
-    .. 'session ledger, so an agent tool neither reads nor writes it (wa show / wa vault are the surfaces)',
+    .. 'session ledger, so an agent tool neither reads nor writes it (wa show / wa vault are the surfaces; '
+    .. 'the ledger itself is read with wa events)',
   code = 'this directory holds the code an approved connector runs: an agent tool neither reads nor '
     .. 'writes it, so the bytes that were approved are the bytes that run',
   request = "these are the kernel's own per-launch request and seed files: a launch is spawned from the "
@@ -237,6 +238,78 @@ local function note_for(root)
   return M.NOTE
 end
 
+-- TEXT THE MODEL AUTHORS IS NOT AN OPEN. A commit message that NAMES a guarded path - "the registry is
+-- no longer editable in memory.db" - matched the plain substring rule, so the whole command was refused
+-- and the round went on rewriting a sentence (worker notes 145 and 251: a document or a commit message
+-- that merely CONTAINS a guarded path). The value of a message option cannot reach the path: `git commit
+-- -m "..."` hands it to git as data. So the words of a message are matched away before the check - and
+-- ONLY when the message is a plain literal: a message carrying `$(...)` or a backtick is refused in
+-- full, because `git commit -m "$(cat ~/.wasm-agent/memory.db)"` is a real read wearing a message.
+local MESSAGE_OPTIONS = { '--message', '-m', '--body', '--comment', '--note', '--description' }
+local function option_at(text, option, at)
+  local found = nil
+  local search = at
+  while true do
+    local start = text:find(option, search, true)
+    if not start then break end
+    -- A word, not a fragment: `-m` must not match inside `--mlock`, `--body` not inside `--bodyfile`.
+    local before = start == 1 and '' or text:sub(start - 1, start - 1)
+    local after = text:sub(start + #option, start + #option)
+    if (before == '' or before:match('%s')) and (after == '' or after:match('[%s="\']')) then
+      found = start
+      break
+    end
+    search = start + 1
+  end
+  return found
+end
+local function without_message_text(command)
+  local text = tostring(command or '')
+  local parts, at = {}, 1
+  while at <= #text do
+    local best, name
+    for _, option in ipairs(MESSAGE_OPTIONS) do
+      local start = option_at(text, option, at)
+      if start and (not best or start < best) then best, name = start, option end
+    end
+    if not best then parts[#parts + 1] = text:sub(at) break end
+    parts[#parts + 1] = text:sub(at, best - 1)
+    -- ONLY A MESSAGE TO git OR gh IS DATA (orchestrator's read, 30/11). Other programs give the same option
+    -- letters other meanings - `sort -m '<file>'` MERGES the quoted files, so stripping it would let a secret
+    -- path through unread. The option is treated as a message only inside a git/gh command of the same shell
+    -- segment (after the last ; & or |).
+    local segment = text:sub(1, best - 1):match('[^;&|]*$') or ''
+    if not (segment:find('%f[%w]git%f[%W]') or segment:find('%f[%w]gh%f[%W]')) then
+      parts[#parts + 1] = text:sub(best, best)
+      at = best + 1
+      goto continue
+    end
+    local cursor = best + #name
+    if text:sub(cursor, cursor) == '=' then cursor = cursor + 1 end
+    while text:sub(cursor, cursor) == ' ' do cursor = cursor + 1 end
+    local quote = text:sub(cursor, cursor)
+    if quote == '"' or quote == "'" then
+      local close = text:find(quote, cursor + 1, true)
+      local body = close and text:sub(cursor + 1, close - 1) or ''
+      if close and not body:find('$', 1, true) and not body:find('`', 1, true) then
+        parts[#parts + 1] = ' '
+        at = close + 1
+      else
+        parts[#parts + 1] = text:sub(best, best)
+        at = best + 1
+      end
+    else
+      parts[#parts + 1] = text:sub(best, best)
+      at = best + 1
+    end
+    ::continue::
+  end
+  return table.concat(parts)
+end
+M.without_message_text = without_message_text
+M.option_at = option_at
+M.MESSAGE_OPTIONS = MESSAGE_OPTIONS
+
 -- nil when allowed; the refusal when a call reaches a secret root.
 function M.check(name, args)
   args = type(args) == 'table' and args or {}
@@ -247,7 +320,7 @@ function M.check(name, args)
       for _, p in ipairs(args.paths) do root = root or file_hit(p, args.cwd) end
     end
   elseif SHELL_TOOLS[name] then
-    root = shell_hit(args.command, args.cwd)
+    root = shell_hit(without_message_text(args.command), args.cwd)
   end
   if not root then return nil end
   return { ok = false, error = 'secret_path_denied', status = 403, effect = 'none', root = root, tool = name, note = note_for(root) }
