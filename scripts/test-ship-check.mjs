@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// The check for scripts/ship-check.sh and scripts/lib/ship-select.mjs (named here by path, so
+// The check for scripts/ship-check.sh, scripts/lib/ship-select.mjs and scripts/lib/rust-reach.mjs (named here by path, so
 // scripts/required-rows.sh maps a change to either file to this check).
 // THE SHIP CHECK (five-lanes step 1): which checks a ship runs, how a red ship check becomes the queue's verdict,
 // and that a caller cannot hand a ship the full suite. Seconds, no repository and no node.
@@ -9,6 +9,7 @@ import os from 'node:os';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {select, checksOf, CORE, SHIP_CHECK, shipOutcome} from './lib/ship-select.mjs';
+import {reach, namesOf} from './lib/rust-reach.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 let checks = 0;
@@ -48,6 +49,23 @@ ok(CORE.includes('prompt-docs') && CORE.includes('orphan-tests'), 'the core set 
 const real = checksOf(fs.readFileSync(path.join(ROOT, 'scripts/fast.sh'), 'utf8'));
 ok(real.size > 100, `the real runner's checks are read (${real.size})`);
 ok(CORE.every(name => real.has(name)), 'every core check exists in scripts/fast.sh', CORE.filter(n => !real.has(n)).join(', '));
+
+// Node Rust becomes the Lua it reaches (rust-reach.mjs), so a host-function change is not the whole suite.
+const HUNK = '@@ -1 +1 @@\n+    "read_range" => read_range(args),\n+fn append_bytes(p: &Path) {}\n-    let dir = "dir";\n';
+const named = namesOf(HUNK);
+ok(named.has('read_range') && named.has('append_bytes') && !named.has('dir'), 'a hunk names what it defines, never a bare word', JSON.stringify([...named]));
+const LUA = [{path: 'lua/core/remote_transfer.lua', text: 'local b = host.read_range(p, 0, 9)'},
+  {path: 'lua/core/tools.lua', text: "schema('append_bytes', ...)"}, {path: 'lua/core/chat.lua', text: 'local dir = 1'}];
+const hunks = p => (p.endsWith('host.rs') ? HUNK : '@@ -1 +1 @@\n+let x = 1;\n');
+const r1 = reach({changed: ['rust/wa-capabilities/src/host.rs', 'docs/HOST.md'], hunks, lua: LUA});
+ok(JSON.stringify(r1.paths) === JSON.stringify(['docs/HOST.md', 'lua/core/remote_transfer.lua', 'lua/core/tools.lua']) && !r1.whole,
+  'a host function change reaches the Lua that calls it, and the Rust path is dropped', JSON.stringify(r1.paths));
+const r2 = reach({changed: ['rust/wa-host-support/src/lua.rs'], hunks, lua: LUA});
+ok(r2.paths.length === 0 && r2.quiet[0] === 'rust/wa-host-support/src/lua.rs', 'a hunk no Lua calls into is left to its crate\'s cargo rows');
+ok(reach({changed: ['rust/Cargo.lock'], hunks, lua: LUA}).whole, 'the lockfile is still the whole suite');
+ok(reach({changed: ['rust/wa-capabilities/build.rs'], hunks, lua: LUA}).whole, 'a build script is still the whole suite');
+ok(reach({changed: ['rust/components/codemode/src/lib.rs'], hunks, lua: LUA}).paths[0] === 'rust/components/codemode/src/lib.rs',
+  'a component is not node Rust: it passes through to the selectors unchanged');
 
 // A red ship check is the queue's verdict, by name.
 ok(typeof shipOutcome === 'function' && SHIP_CHECK === 'bash scripts/ship-check.sh', 'the ship check command is one constant the queue imports');

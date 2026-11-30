@@ -260,6 +260,10 @@ wa_fast_is_document() {
   case "${1:-}" in
     *.md|*.txt|*.rst|*.adoc) return 0 ;;
     docs/*) return 0 ;;
+    # A MEASUREMENT (measure/): run by hand to produce a number for a report, never by a row - a row that reads
+    # one still claims it through the naming rule, which runs before this (30/11: batch-d's
+    # measure/files-move-between-nodes.lua made a 17-path ship run all 617 checks).
+    measure/*) return 0 ;;
     *) return 1 ;;
   esac
 }
