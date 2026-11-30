@@ -64,8 +64,13 @@ fi
 ps -o pgid= $$ | tr -d ' ' > "$items/health.pid"; echo measuring > "$items/health.phase"
 # The scope the background lane gave this run (a systemd run-*.scope, or nothing): what is left in it when the run
 # ends is a fixture that escaped its test, and it goes with the run.
+# ONLY A SCOPE THIS RUN OWNS: systemd names a scope after the pid it started (run-p<PID>-i<N>.scope), and the lane
+# execs all the way down to this script, so the scope is this run's exactly when its name carries this run's own $$.
+# Measured 30/11: health's own suite runs test-factory-health.sh, whose fixture runs of this script (WA_BG_LANE=0)
+# live inside the REAL health run's scope; matching any run-*.scope, the fixture reaped the real run 6.5 min in,
+# before any verdict - every health run since #194.
 own_cg=$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null)
-case "$own_cg" in */run-*.scope) printf '%s' "$own_cg" > "$items/health.cgroup" ;; *) own_cg=''; : > "$items/health.cgroup" ;; esac
+case "$own_cg" in */run-p$$-*.scope) printf '%s' "$own_cg" > "$items/health.cgroup" ;; *) own_cg=''; : > "$items/health.cgroup" ;; esac
 reap_scope() { [ -n "$own_cg" ] || return 0; local p; for p in $(cat "/sys/fs/cgroup$own_cg/cgroup.procs" 2>/dev/null); do [ "$p" != $$ ] && kill -TERM "$p" 2>/dev/null; done; }
 trap 'reap_scope; rm -rf "${work:-/nonexistent-health-work}"; [ -n "${copy:-}" ] && rm -f "$copy"' EXIT
 
