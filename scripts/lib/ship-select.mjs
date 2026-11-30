@@ -25,6 +25,11 @@ export const SHIP_CHECK = 'bash scripts/ship-check.sh';
 // The verdict of a RED ship check (scripts/ship-check.sh): exit 3 is the machine, anything else names the
 // failures the branch adds - its "FAIL <name>" lines, already compared with main by name.
 export function shipOutcome(captured, run) {
+  // EXIT 0 IS A PASS, whatever fast.sh printed on the way: the ship check already re-ran its reds alone and on main
+  // and charged none (a flaky row is recorded, not charged). Measured 30/11: #201's ship check said "flaky, not
+  // charged: mission-amend ... green in 688s" and exited 0, the queue's log parser saw fast.sh's two "FAIL
+  // mission-amend" lines, and this function charged them to the branch as "2 failure(s) this branch adds".
+  if (Number(captured.code) === 0) return {verdict: 'pass', why: 'the ship check passed (its reds, if any, were not this branch\'s: flaky or main\'s own)'};
   if (Number(captured.code) === 3) return {verdict: 'environment', why: 'the ship check could not run (exit 3)'};
     // Only the ship check's OWN verdict lines: fast.sh's "FAIL lua scripts/x.lua (exit 1)" lines precede them and
   // their first word is a section, not a name (#181 charged "lua").

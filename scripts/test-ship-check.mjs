@@ -74,6 +74,11 @@ const red = shipOutcome({code: 1, output: 'FAIL lua scripts/test-x.lua (exit 1):
 ok(red.verdict === 'worse' && red.new_failures.join(',') === 'esc-stops-pty,rust-x',
   'only the ship check\'s own SHIP-FAIL lines are charged, never fast.sh\'s "FAIL lua ..." (#181 charged "lua")', JSON.stringify(red));
 ok(shipOutcome({code: 3, output: ''}, {}).verdict === 'environment', 'exit 3 is the machine, not the branch');
+{ // #201, 30/11: exit 0 after fast.sh printed FAIL lines that the ship check then classified flaky
+  const flaky = shipOutcome({code: 0, output: 'FAIL mission-amend (exit 1): ok - x\nFAIL mission-amend (exit 1): ok - x\nship-check: flaky, not charged: mission-amend\nship-check: green in 688s\n'},
+    {ok: false, failures: [{name: 'mission-amend'}, {name: 'mission-amend'}]});
+  ok(flaky.verdict === 'pass', 'a ship check that exits 0 is a pass, even with fast.sh FAIL lines it classified flaky: ' + JSON.stringify(flaky));
+}
 
 // --checks on a ship is refused, before anything is opened.
 const env = {...process.env}; delete env.WA_LANDING_FIXTURE;
