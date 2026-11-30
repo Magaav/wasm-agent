@@ -1672,6 +1672,8 @@ check nodes-probe-real bash scripts/test-nodes-probe-real.sh
 check nodes-probe-not-attached bash scripts/test-nodes-probe-not-attached.sh
 # lua_run hands every row fast.sh's WA_FAST_CLEARED unchanged and clears the vault/node variables (test-fast-row-cleared.sh).
 check fast-row-cleared bash scripts/test-fast-row-cleared.sh
+# Only scripts/test.sh ran it, so it read the pool wrapper for a week after 4523d264b and nobody saw (30/11).
+check fast-skip-count bash scripts/test-fast-skip-count.sh
 check fast-failed-evidence bash scripts/test-fast-failed-evidence.sh
 # ROWS THIS BRANCH CANNOT RUN ARE NOT WIRED HERE (review r2, A1). Eleven `check` lines named scripts that
 # only exist on change/node-ops (the probe rows, the build-record rows, the rollback row, the restore row,
