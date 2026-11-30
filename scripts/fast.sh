@@ -605,13 +605,51 @@ wa_fast_row_candidates > "$work/lua.list"
 # narrowable at all. The count and the reason are printed, so a narrowed run never reads like a full one.
 if [ -n "${WA_FAST_ROWS:-}" ]; then
   lua_before=$(wc -l < "$work/lua.list")
-  if ! wa_fast_row_filter "$work/lua.list" "$WA_FAST_ROWS" > "$work/lua.narrow" 2> "$work/lua.narrow.err"; then
-    echo "fast: narrowed run REFUSED by $WA_FAST_ROWS: $(tr '\n' ' ' < "$work/lua.narrow.err")" >&2
-    echo "fast: nothing ran; a plan that names a row this runner cannot execute has to be fixed, not obeyed" >&2
-    exit 2
+  request="$WA_FAST_ROWS"
+  # THE BRANCH'S OWN CHANGE DECIDES WHAT A NARROWED RUN MAY NOT OMIT. The request above is a FLOOR, not the
+  # authority: `scripts/required-rows.sh` reads the changed paths (the merge base with main, committed and
+  # uncommitted) and answers with the rows that exercise or render them (scripts/lib/fast-rows.sh, the map).
+  # Three outcomes, all printed: a required row the request left out is ADDED AND NAMED; a changed path no
+  # rule accounts for makes the run the WHOLE suite and names the path; an unreadable diff never narrows
+  # silently. The failure this closes was silent: 23/11, change/chat-view-round-2 changed the transcript, its
+  # narrowed run had no transcript row in it, and main was red from b79da519 for hours (observed: the rows
+  # that draw it were not among the rows that name it).
+  required_status=0
+  bash "$ROOT/scripts/required-rows.sh" > "$work/required.rows" 2> "$work/required.why" || required_status=$?
+  narrow=1
+  case "$required_status" in
+    0) ;;
+    3)
+      echo "fast: NOT NARROWED - the whole suite runs: a changed path has no row list that covers it" >&2
+      sed -n 's/^# WHOLE SUITE: /fast:   /p' "$work/required.why" >&2
+      narrow=0 ;;
+    *)
+      echo "fast: NOT NARROWED - the whole suite runs: the branch's changed paths could not be read ($(tr '\n' ' ' < "$work/required.why"))" >&2
+      narrow=0 ;;
+  esac
+  if [ "$narrow" = 1 ]; then
+    if wa_fast_row_merge "$request" "$work/required.rows" > "$work/lua.request" 2> "$work/required.added"; then
+      while IFS="$(printf '\t')" read -r kind row why; do
+        case "${kind:-}" in
+          added) echo "fast: $row was not in $request; this branch's change requires it ($why) - it runs" ;;
+          skipped) echo "fast: required row $row cannot run in this fast path: $why" >&2 ;;
+        esac
+      done < "$work/required.added"
+      request="$work/lua.request"
+    else
+      echo "fast: NOT NARROWED - the whole suite runs: $(tr '\n' ' ' < "$work/required.added")" >&2
+      narrow=0
+    fi
   fi
-  mv "$work/lua.narrow" "$work/lua.list"
-  echo "fast: narrowed by the landing plan ($WA_FAST_ROWS): $(wc -l < "$work/lua.list") of $lua_before Lua rows; the never-dropped core rows are included, and every contract check below still runs"
+  if [ "$narrow" = 1 ]; then
+    if ! wa_fast_row_filter "$work/lua.list" "$request" > "$work/lua.narrow" 2> "$work/lua.narrow.err"; then
+      echo "fast: narrowed run REFUSED by $request: $(tr '\n' ' ' < "$work/lua.narrow.err")" >&2
+      echo "fast: nothing ran; a plan that names a row this runner cannot execute has to be fixed, not obeyed" >&2
+      exit 2
+    fi
+    mv "$work/lua.narrow" "$work/lua.list"
+    echo "fast: narrowed by the landing plan ($request): $(wc -l < "$work/lua.list") of $lua_before Lua rows; the never-dropped core rows are included, and every contract check below still runs"
+  fi
 fi
 timings=$(git rev-parse --git-path wa-fast-timings.tsv 2>/dev/null || true)
 if [ -n "$timings" ] && [ -s "$timings" ]; then
@@ -1625,6 +1663,10 @@ check worker-gate bash scripts/test-worker-gate.sh
 # not invalidate the signature - the 13/11 failure that needed a hand-frozen build (the lua-tree record is
 # covered by the same row).
 check fast-rows bash scripts/test-fast-rows.sh
+# THE MAP FROM A CHANGED FILE TO THE ROWS THAT RENDER IT (scripts/lib/fast-rows.sh), the command a narrowed
+# run is built from (scripts/required-rows.sh) and the stated default for a path nothing accounts for: the
+# three landings of 23/11 (_orch/bisect-reds.out) were all a narrowed run that drew nothing of what it changed.
+check required-rows bash scripts/test-required-rows.sh
 # The runner own line about the suite-lock queue (scripts/lib/lock-wait.sh, item 1 of 23/11): a real flock(2)
 # holder, a real file, no suite lock and no node.
 check lock-wait bash scripts/test-lock-wait.sh
