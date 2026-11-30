@@ -55,6 +55,7 @@ export function parseCheckLog(text, {exitCode = null} = {}) {
   let luaPassed = null;
   let luaTotal = null;
   const environmentNotes = [];
+  const flakyRows = new Set();
   for (const line of clean.split(/\r?\n/)) {
     if (line.startsWith('fast: ENVIRONMENT ')) { environmentNotes.push(line.trim()); continue; }
     const summaryMatch = /^fast path (ok|FAILED) \((\d+)(?: of (\d+))?\s+checks/.exec(line);
@@ -65,6 +66,10 @@ export function parseCheckLog(text, {exitCode = null} = {}) {
       totalChecks = summaryMatch[3] ? Number(summaryMatch[3]) : Number(summaryMatch[2]);
       continue;
     }
+    // A row red in the pool and green run alone (scripts/fast.sh, 29/11) is printed FLAKY after its FAIL line; it is
+    // counted as passed by the runner, so the judge drops the FAIL it printed earlier and keeps the note.
+    const flaky = /^FLAKY (\S+):/.exec(line);
+    if (flaky) { flakyRows.add(flaky[1]); environmentNotes.push(line.trim()); continue; }
     const lua = /^fast: lua (\d+)\/(\d+) passed/.exec(line);
     if (lua) { luaPassed = Number(lua[1]); luaTotal = Number(lua[2]); continue; }
     if (!line.startsWith('FAIL ')) continue;
@@ -89,6 +94,7 @@ export function parseCheckLog(text, {exitCode = null} = {}) {
   // command that exits 0 and names no failure HAS passed (a green run is not "unknown"), and one that
   // exits non-zero without naming anything is a failure the judge refuses to compare by name. A
   // summary line that contradicts the exit code ("FAILED" with exit 0) is a failure either way.
+  for (let i = failures.length - 1; i >= 0; i--) if (flakyRows.has(failures[i].name)) failures.splice(i, 1);
   const verdict = failures.length > 0 || okVerdict === false
     ? 'failed'
     : (exitCode === null
