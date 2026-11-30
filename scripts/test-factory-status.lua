@@ -15,6 +15,7 @@ local history = {
   { queue_id = 1, action = 'landed', at = NOW - 30 * h + 60, branch = 'old' },
   { queue_id = 2, action = 'enqueued', at = NOW - 4 * h, branch = 'a' },
   { queue_id = 2, action = 'granted', at = NOW - 4 * h, branch = 'a' },
+  { queue_id = 2, action = 'phases', at = NOW - 4 * h + 300, detail = '{"merge":2,"checks":200,"deploy_gate":5,"push":4,"rest":1}' },
   { queue_id = 2, action = 'landed', at = NOW - 4 * h + 300, branch = 'a', detail = 'a landed' },
   { queue_id = 3, action = 'enqueued', at = NOW - 3 * h, branch = 'b' },
   { queue_id = 3, action = 'refused', at = NOW - 3 * h + 600, branch = 'b',
@@ -47,6 +48,7 @@ local ship = report.lanes.ship
 check(ship.attempts == 3, 'only attempts inside the 24 h window count: ' .. tostring(ship.attempts))
 check(ship.landed == 2 and ship.refused == 1, 'two landed, one refused: ' .. json.encode(ship))
 check(math.abs(ship.median_minutes - 5) < 0.01, 'the median attempt is 5 min (3, 5, 10): ' .. tostring(ship.median_minutes))
+check(ship.phases and ship.phases.checks == 200 and ship.phases.deploy_gate == 5, 'a landed attempt\'s phases are read: ' .. json.encode(ship.phases))
 check(ship.reasons['checks: esc-stops-pty'] == 1, 'a refusal is named by the check that failed: ' .. json.encode(ship.reasons))
 check(ship.running and ship.running.id == 5 and ship.waiting == 2, 'what runs now and how many wait')
 check(ship.stuck and ship.stuck.id == 5, 'a holder past 30 min is STUCK')
@@ -59,6 +61,7 @@ local screen = factory.render(report)
 for _, lane in ipairs({ 'ship', 'deploy', 'release', 'update', 'install' }) do
   check(screen:find('\n' .. lane .. ' ', 1, true) ~= nil, 'the screen has the ' .. lane .. ' lane:\n' .. screen)
 end
+check(screen:find('median landed attempt: merge 2s, checks 200s, deploy_gate 5s', 1, true), 'the screen shows where a landing\'s seconds go:\n' .. screen)
 check(screen:find('(target 10)', 1, true) and screen:find('(target 4)', 1, true), 'ship shows its targets')
 check(screen:find('STUCK: #5', 1, true) and screen:find('signature_stale', 1, true), 'stuck things are on the screen')
 check(select(2, screen:gsub('\n', '')) <= 12, 'one screen: at most 12 lines')

@@ -122,11 +122,30 @@ const lastLine = text => String(text || '').trim().split(/\r?\n/).filter(Boolean
 // `binary_missing: .../wa-x86_64-unknown-linux-gnu-abc123`), or '' when the line names none.
 const releaseTargetOf = line => RELEASE_TARGETS.find(target => String(line).includes(target)) || '';
 
-function publishNodeRelease(canonical, commit, dir) {
+// The publish, from a detached worktree pinned at the landed commit: the publisher builds from a checkout whose HEAD
+// is the commit, and the canonical checkout belongs to the next landing as soon as the row is finished. One
+// target dir for every such publish (warm after the first, and never the one the ship checks compile in).
+export const PUBLISH_TARGET_DIR = process.env.WA_PUBLISH_TARGET_DIR || path.join(os.homedir(), '.wasm-agent', 'build', 'target', 'publish-node');
+function publishBeside({canonical, commit, dir}) {
+  const root = path.join(dir, 'publish', commit.slice(0, 12));
+  const remove = () => { git(canonical, ['worktree', 'remove', '--force', root]); try { fs.rmSync(root, {recursive: true, force: true}); } catch {} };
+  if (fs.existsSync(root)) remove();
+  fs.mkdirSync(path.dirname(root), {recursive: true});
+  const added = git(canonical, ['worktree', 'add', '--detach', '--force', root, commit]);
+  if (added.status !== 0) {
+    const why = `publish_pin_failed: could not pin ${commit.slice(0, 12)} for the publish: ${lastLine(added.stderr)}`;
+    return {state: 'failed', tag: '', seconds: 0, detail: why, failed: [...RELEASE_TARGETS],
+      targets: Object.fromEntries(RELEASE_TARGETS.map(t => [t, {state: 'failed', detail: why}]))};
+  }
+  try { return publishNodeRelease(root, commit, dir, {targetDir: PUBLISH_TARGET_DIR}); } finally { remove(); }
+}
+
+function publishNodeRelease(canonical, commit, dir, {targetDir = ''} = {}) {
   const started = Date.now();
   const args = ['scripts/publish-node-binaries.sh', '--ensure', '--publish'];
   for (const target of RELEASE_TARGETS) args.push('--target', target);
   args.push('--commit', commit);
+  if (targetDir) args.push('--target-dir', targetDir);
   const run = spawnSync('bash', args, {cwd: canonical, encoding: 'utf8', timeout: RELEASE_TIMEOUT_MS, env: process.env});
   const output = `${run.stdout || ''}${run.stderr || ''}`.trim();
   const seconds = Math.round((Date.now() - started) / 1000);
@@ -1257,9 +1276,16 @@ async function commandLand(options) {
   // #176 abandoned on baseline_unavailable with checks that never ran, and #177's acquire pushed it 13 s later.
   let startedAt = null;
   let pushed = false;
+  // WHERE A LANDING'S SECONDS GO (Fable 30/11: "report where those 300 s go"): each phase's seconds since the
+  // last mark, logged as one 'phases' row on every outcome, so wa factory status can show the split.
+  const phases = {};
+  let phaseAt = Date.now();
+  const mark = name => { const t = Date.now(); phases[name] = (phases[name] || 0) + Math.round((t - phaseAt) / 1000); phaseAt = t; };
   const finish = (state, reason, extra = {}) => {
     if (released) return;
     released = true;
+    mark('rest');
+    logRow(db, id, 'phases', JSON.stringify(phases));
     const row = db.prepare('SELECT * FROM queue WHERE id=?').get(id);
     db.prepare('UPDATE queue SET state=?, reason=?, ended_at=?, result=? WHERE id=?').run(state, reason, now(), extra.result || '', id);
     logRow(db, id, state, reason);
@@ -1380,6 +1406,7 @@ async function commandLand(options) {
       }
       merged = resolveCommit(canonical, 'HEAD');
       say(`#${id} merged ${options.branch} into main at ${merged.slice(0, 12)} (${rerun ? 'after a retest' : 'no rebase, no retest'})`);
+    mark('merge');
     }
     // A required retest runs on the MERGED tree, because that is the tree the landing pushes and the
     // only tree whose result means anything here. It runs before the push, so a failure rolls the
@@ -1461,6 +1488,7 @@ async function commandLand(options) {
         75, 'checks_failed');
       }
       say(`#${id} checks passed in ${took}s on ${merged.slice(0, 12)}: ${outcome.why}`);
+    mark('checks');
       recordProof(db, {digest: digest.retest, tree, by: owner.id, command: options.checks, log: `merged ${merged}; ${outcome.why}`});
     }
     // 4. The deploy gate: the preconditions a deploy of this tree would refuse, decided HERE, on the
@@ -1491,6 +1519,7 @@ async function commandLand(options) {
       }
       logRow(db, id, 'deploy-gate', gate.line);
     }
+    mark('deploy_gate');
     if (options.noPush) {
       finish('abandoned', `no-push: merged ${merged.slice(0, 12)} locally, not pushed`);
       return {id, granted: true, merged, pushed: false, gate};
@@ -1508,6 +1537,7 @@ async function commandLand(options) {
     }
     pushed = true;
     say(`#${id} pushed main ${headAt.slice(0, 12)}..${merged.slice(0, 12)}; readback origin refs/heads/main = ${readback.slice(0, 12)}`);
+    mark('push');
     // The merged tree was just measured by a full run of the check command, and main is now exactly
     // that tree, so that measurement IS the known-failures baseline of the new main - recorded here so
     // the next landing on it pays no pristine run at all. Recorded after the readback, so nothing is
@@ -1521,12 +1551,19 @@ async function commandLand(options) {
     // A landing makes a commit installable, so it publishes the prebuilt binary for it. This runs
     // AFTER the push and the readback, so nothing here can make main's content depend on a build; a
     // failure is recorded, never rolled back into a refusal of a landing that already happened.
-    heartbeat(db, id, lease);
-    const release = publishNodeRelease(canonical, merged, dir);
+    // THE PUBLISH RUNS BESIDE THE TRAIN (30/11). It used to run here, inside the lease: main was already pushed,
+    // and the next landing still waited for two cross builds and a signature (#184: 225 s between the deploy gate
+    // and "landed"; up to RELEASE_TIMEOUT_MS when cargo really builds). The row is finished first - the queue is
+    // free - and this process then publishes from a worktree pinned at the landed commit (the canonical tree is
+    // the next landing's), with its own target dir, and writes the verdict into the row it already closed.
+    const running = {state: 'running', tag: '', targets: {}, seconds: 0, detail: 'publishing beside the train', failed: []};
+    finish('landed', `${options.branch} landed at ${merged.slice(0, 12)} in ${now() - acquired.row.created_at}s (${rerun ? 'retested' : 'no retest'}; upstream ${delta.retest.why})`,
+      {result: JSON.stringify({merged, upstream, rerun, delta: delta.counts, release: running})});
+    const release = publishBeside({canonical, commit: merged, dir});
+    db.prepare('UPDATE queue SET result=? WHERE id=?').run(JSON.stringify({merged, upstream, rerun, delta: delta.counts, release}), id);
+    logRow(db, id, 'published', `${release.state} in ${release.seconds}s`);
     say(`#${id} release ${describeRelease(release)} in ${release.seconds}s`);
     for (const warning of releaseVerdict({id, branch: options.branch, landed_at: now(), commit: merged, release}).warnings) say(warning);
-    finish('landed', `${options.branch} landed at ${merged.slice(0, 12)} in ${now() - acquired.row.created_at}s (${rerun ? 'retested' : 'no retest'}; upstream ${delta.retest.why})`,
-      {result: JSON.stringify({merged, upstream, rerun, delta: delta.counts, release})});
     return {id, granted: true, merged, pushed: true, rerun, release};
   } catch (error) {
     // An error that is not already a terminal state leaves the claim abandoned, never silently held.
