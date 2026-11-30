@@ -240,6 +240,10 @@ ok
 # THE DIFF MODE, ON A REAL REPOSITORY: the branch's own change since its merge base, working tree and
 # untracked files included - a file the diff does not show is a requirement nothing checked.
 fixture="$WORK/repo"
+# The fixture's git must never be found ABOVE the fixture: a scratch root inside another repository (the queue's
+# canonical checkout keeps its scratch under /home/<user>/wasm-agent, which is itself a git repository) answered the
+# "no resolvable base" case from that parent repository once the fixture's HEAD was emptied (30/11, landing #159-#160).
+export GIT_CEILING_DIRECTORIES="$WORK"
 mkdir -p "$fixture/scripts/lib" "$fixture/docs" "$fixture/lua/core"
 cp scripts/lib/fast-rows.sh "$fixture/scripts/lib/fast-rows.sh"
 cp scripts/required-rows.sh "$fixture/scripts/required-rows.sh"
