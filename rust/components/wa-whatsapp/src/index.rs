@@ -2175,6 +2175,35 @@ pub async fn contacts<S: Store>(store: &S, request: &seam::Verified) -> Result<s
             explain.push(entry);
         }
         answer["explain"] = serde_json::Value::Array(explain);
+        // SOME OF THE WORDS IS STILL AN ANSWER (29/11, Victor's session: "Fernanda Menezes" answered 0 candidates
+        // while a person named "Fernanda" and a group with a "Menezes" in it were in the index, so the model spent a
+        // second round asking for each word alone). When no chat carries EVERY word, the chats that carry SOME of them
+        // are listed as `some_words` - most words first, then the most recent - each with how many it carries. They
+        // are never the answer: `chat` stays empty and `ambiguous` true, because a surname the index has never seen
+        // is not proof the first name is the same person.
+        if words.len() > 1 {
+            let mut partial: Vec<(usize, &ChatCard)> = Vec::new();
+            for card in &all {
+                let mut names: Vec<&str> = card.names.iter().map(|entry| entry.name.as_str()).collect();
+                if !card.subject.is_empty() { names.push(card.subject.as_str()); }
+                let found = words.iter().filter(|word| record::words_found(word, &names).0 > 0).count();
+                if found > 0 { partial.push((found, card)); }
+            }
+            partial.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.last.cmp(&a.1.last)).then_with(|| a.1.chat.cmp(&b.1.chat)));
+            if !partial.is_empty() {
+                let shown: Vec<serde_json::Value> = partial.iter().take(request.limit as usize).map(|(found, card)| {
+                    let (name, source) = card.best_name();
+                    let mut json = candidate_json(1, card, name, source, request.names);
+                    json["matched_source"] = serde_json::Value::String("some_words".into());
+                    json["words_matched"] = serde_json::Value::String(format!("{found} of {}", words.len()));
+                    json
+                }).collect();
+                answer["some_words"] = serde_json::Value::Array(shown);
+                answer["ambiguous"] = serde_json::Value::Bool(true);
+                answer["some_words_why"] = serde_json::Value::String(format!(
+                    "no chat carries all {} words; these carry some of them - check the name before reading one", words.len()));
+            }
+        }
     }
     // Over the cap is CLAMPED AND SAID (decided 26/11), never a refusal: the answer carries what was asked
     // and what this node keeps, so a short list never reads as "that is all there is".
