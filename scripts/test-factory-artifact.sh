@@ -18,6 +18,7 @@ else echo "publish-node-binaries: installable-by-download: complete node-${2:0:1
 EOF
 chmod +x "$T/publish"; export T WA_ARTIFACT_PUBLISH="$T/publish" WA_BG_LANE=0
 A_() { bash "$ROOT/scripts/factory-artifact.sh" --repo "$R" "$@"; }
+export WA_ARTIFACT_RECHECKS=0
 ROWS="$R/.git/wa-factory/artifacts.tsv"
 A_ build | grep -q "nothing requested"; ok '[ $? = 0 ]' 'with no request nothing is built'
 A_ request "$A" >/dev/null; A_ request "$B" >/dev/null
@@ -48,7 +49,10 @@ sleep 1; A_ request "$E" >/dev/null; A_ build > "$T/out"
 ok '[ "$(grep -c "^$E " "$T/published")" = 2 ] && [ "$(grep -P "\tbuilt\t$E\t" "$ROWS" | tail -1 | grep -c "installable by download: yes")" = 1 ]' 'and is built again, on a new request, until it is installable'
 # A COVERED commit is installable when its COVERING release is (30/11, 5ef85bb covered by node-8dd2e0b44950): the
 # completeness question goes to the covering commit, never to a node-<this sha> that cannot exist.
-mkdir -p "$R/scripts"; printf '#!/usr/bin/env bash\necho "$*" >> "%s/crc-calls"\ncase "$1" in %s) echo "complete node-${1:0:12} and components-x answer 200 for every asset" ;; *) echo "${1:0:12} is NOT installable by download: node-${1:0:12}.manifest missing" ;; esac\n' "$T" "$D" > "$R/scripts/check-release-complete.sh"
+# THE STUB SPEAKS LIKE THE REAL SCRIPT (30/11): a complete release prints its "complete ..." line, then a last line
+# "check-release-complete: installable by download: <sha12>", and exits 0; an incomplete one exits 1. A stub that
+# ended on the "complete" line let the lane parse `tail -1` and pass here while every real covered commit read "no".
+mkdir -p "$R/scripts"; printf '#!/usr/bin/env bash\necho "$*" >> "%s/crc-calls"\ncase "$1" in %s) echo "complete node-${1:0:12} and components-x answer 200 for every asset"; echo "check-release-complete: installable by download: ${1:0:12}" >&2; exit 0 ;; *) echo "${1:0:12} is NOT installable by download: node-${1:0:12}.manifest missing"; exit 1 ;; esac\n' "$T" "$D" > "$R/scripts/check-release-complete.sh"
 echo f > "$R/f"; g add -A; g commit -qm f; F=$(g rev-parse HEAD); A_ request "$F" >/dev/null
 printf '#!/usr/bin/env bash\necho "publish-node-binaries: covered: node-%s covers the compiled inputs of $2 for x86_64 (source_commit %s)"\necho "publish-node-binaries: installable-by-download: ${2:0:12} is NOT installable by download: node-${2:0:12}.manifest missing (or unreadable)"\n' "${D:0:12}" "$D" > "$T/covered"; chmod +x "$T/covered"
 WA_ARTIFACT_PUBLISH="$T/covered" A_ build > "$T/out"
@@ -68,4 +72,10 @@ echo r > "$R/r"; g add -A; g commit -qm r; Rr=$(g rev-parse HEAD); A_ request "$
 env -u WA_COMPONENT_BUILD_ROOT WA_ARTIFACT_PUBLISH="$T/publish3" WA_BG_LANE=1 WA_BG_SCOPE=0 bash "$ROOT/scripts/factory-artifact.sh" --repo "$R" build > "$T/out" 2>&1
 . "$ROOT/scripts/lib/component-build-root.sh"
 ok '[ "$(cat "$T/build-root" 2>/dev/null)" = "$(wa_component_build_root_default)" ] && grep -q "^# BUILD-ROOT: $(wa_component_build_root_default)$" "$ROOT/components.lock"' "the release build builds components in the pinned root ($(cat "$T/build-root" 2>/dev/null)), the one components.lock records"
+# A "NO" RIGHT AFTER THE UPLOAD IS ASKED AGAIN (30/11): the release answers incomplete once, then complete.
+printf '#!/usr/bin/env bash\necho "${WA_ARTIFACT_PUBLISH_ROW:-}" >/dev/null\necho "publish-node-binaries ok: node-${2:0:12}"\necho "publish-node-binaries: installable-by-download: ${2:0:12} is NOT installable by download: components-x/agent-core.wasm missing"\n' > "$T/publish4"; chmod +x "$T/publish4"
+mkdir -p "$R/scripts"; printf '#!/usr/bin/env bash\nn=$(cat "%s/lag" 2>/dev/null || echo 0); echo $((n + 1)) > "%s/lag"\n[ "$n" -ge 1 ] && { echo "complete node-${1:0:12}"; echo "check-release-complete: installable by download: ${1:0:12}" >&2; exit 0; }\necho "${1:0:12} is NOT installable by download: components-x/agent-core.wasm missing"; exit 1\n' "$T" "$T" > "$R/scripts/check-release-complete.sh"
+g add -A; g commit -qm lagstub; echo l > "$R/l"; g add -A; g commit -qm l; Hl=$(g rev-parse HEAD); A_ request "$Hl" >/dev/null
+WA_ARTIFACT_PUBLISH="$T/publish4" WA_ARTIFACT_RECHECKS=3 WA_ARTIFACT_RECHECK_S=0 A_ build > "$T/out" 2>&1
+ok 'grep -qP "\tbuilt\t$Hl\t.*installable by download: yes" "$ROWS" && grep -qE "asked [2-9] times" "$T/out"' 'a no right after the upload is asked again, and the row says yes once the release answers complete'
 echo "factory artifact: $n checks passed"

@@ -109,27 +109,47 @@ tag=$(sed -n 's/.*publish-node-binaries ok: \([^ ]*\).*/\1/p' "$log" | tail -1)
 # INSTALLABLE BY DOWNLOAD, from the publisher's own completeness line (scripts/lib/release-completeness.sh via
 # landing-components-publish.sh: "installable-by-download: <sha12> is NOT installable by download: <asset> missing").
 # Anything but a plain yes is a no with its why, and done_for builds it again (Fable 30/11).
-inst=$(sed -n 's/.*installable-by-download: //p' "$log" | tail -1)
-# A COVERED COMMIT INSTALLS FROM ITS COVERING RELEASE (deploy.sh takes it): the publisher's completeness line asks for
-# node-<this sha12>, which a covered commit never has (measured 30/11: 5ef85bb "NOT installable: node-5ef85bbf522e.manifest
-# missing" while node-8dd2e0b44950 covered it). So ask the covering release's completeness, and - when components.lock
-# moved since that commit - whether THIS commit's bundle is published.
-covering=$(sed -n 's/.*publish-node-binaries: covered: .*(source_commit \([0-9a-f]\{40\}\).*/\1/p' "$log" | tail -1)
-if [ "$rc" = 0 ] && [ -n "$covering" ] && [ -f "$tree/scripts/check-release-complete.sh" ]; then
-  inst=$(bash "$tree/scripts/check-release-complete.sh" "$covering" 2>&1 | tail -1)
-  case "$inst" in
-    "complete "*)
-      if ! git -C "$tree" diff --quiet "$covering" "$newest" -- components.lock 2>/dev/null; then
-        comp=$(bash "$tree/scripts/check-release-complete.sh" "$newest" --components 2>&1 | tail -1)
-        case "$comp" in components=published*) ;; *) inst="${newest:0:12} is NOT installable by download: its components bundle (${comp#*note=})" ;; esac
-      fi ;;
+verdict() {
+  inst=$(sed -n 's/.*installable-by-download: //p' "$log" | tail -1)
+  # On a re-ask the publisher's line is the old answer: ask the release itself.
+  if [ "$tries" -gt 0 ] && [ -f "$tree/scripts/check-release-complete.sh" ]; then
+    inst_out=$(bash "$tree/scripts/check-release-complete.sh" "$newest" 2>&1) && inst="complete node-${newest:0:12}" \
+      || { inst=$(printf '%s\n' "$inst_out" | grep 'NOT installable' | tail -1); [ -n "$inst" ] || inst=$(printf '%s\n' "$inst_out" | tail -1); }
+  fi
+  # A COVERED COMMIT INSTALLS FROM ITS COVERING RELEASE (deploy.sh takes it): the publisher's completeness line asks for
+  # node-<this sha12>, which a covered commit never has (measured 30/11: 5ef85bb "NOT installable: node-5ef85bbf522e.manifest
+  # missing" while node-8dd2e0b44950 covered it). So ask the covering release's completeness, and - when components.lock
+  # moved since that commit - whether THIS commit's bundle is published.
+  covering=$(sed -n 's/.*publish-node-binaries: covered: .*(source_commit \([0-9a-f]\{40\}\).*/\1/p' "$log" | tail -1)
+  if [ "$rc" = 0 ] && [ -n "$covering" ] && [ -f "$tree/scripts/check-release-complete.sh" ]; then
+    # BY ITS EXIT STATUS (30/11): a complete release's LAST line is "check-release-complete: installable by download:
+    # <sha12>", so reading `tail -1` for "complete" called every covered commit not installable.
+    inst_out=$(bash "$tree/scripts/check-release-complete.sh" "$covering" 2>&1); crc=$?
+    if [ "$crc" = 0 ]; then inst="complete (covering release of ${covering:0:12})"
+    else inst=$(printf '%s\n' "$inst_out" | grep 'NOT installable' | tail -1); [ -n "$inst" ] || inst=$(printf '%s\n' "$inst_out" | tail -1); fi
+    case "$inst" in
+      "complete "*)
+        if ! git -C "$tree" diff --quiet "$covering" "$newest" -- components.lock 2>/dev/null; then
+          comp=$(bash "$tree/scripts/check-release-complete.sh" "$newest" --components 2>&1 | tail -1)
+          case "$comp" in components=published*) ;; *) inst="${newest:0:12} is NOT installable by download: its components bundle (${comp#*note=})" ;; esac
+        fi ;;
+    esac
+  fi
+    case "$inst" in
+    *"NOT installable"*) installable="installable by download: no (${inst##*by download: })" ;;
+    "complete "*) installable="installable by download: yes" ;;   # "complete node-<sha12> and <bundle> answer 200 for every asset"
+    *) installable="installable by download: no (${inst:-the publisher did not answer})" ;;
   esac
-fi
-case "$inst" in
-  *"NOT installable"*) installable="installable by download: no (${inst##*by download: })" ;;
-  "complete "*) installable="installable by download: yes" ;;   # "complete node-<sha12> and <bundle> answer 200 for every asset"
-  *) installable="installable by download: no (${inst:-the publisher did not answer})" ;;
-esac
+}
+tries=0
+verdict
+# A "NO" SECONDS AFTER THE UPLOAD IS ASKED AGAIN (30/11): 4fae07d5's bundle was uploaded and the same minute's check said
+# "components-910b215373ee/agent-core.wasm missing"; a minute later every asset answered 200. The row is written once
+# and never retried for the same code and request, so the verdict waits out the download host's lag first.
+while [ "$rc" = 0 ] && [ "${installable#installable by download: }" != yes ] && [ "$tries" -lt "${WA_ARTIFACT_RECHECKS:-4}" ]; do
+  tries=$((tries + 1)); sleep "${WA_ARTIFACT_RECHECK_S:-20}"; verdict
+done
+[ "$tries" -gt 0 ] && echo "factory-artifact: installability asked $((tries + 1)) times: ${installable}"
 if [ "$rc" = 0 ] && grep -q 'publish-node-binaries: covered:' "$log"; then row covered "$newest" "${tag:-covered} in ${secs}s; $installable; code $code"; echo "factory-artifact: ${newest:0:12} covered (${tag:-}); $installable"
 elif [ "$rc" = 0 ]; then row built "$newest" "${tag:-node-${newest:0:12}} in ${secs}s; $installable; code $code"; echo "factory-artifact: ${newest:0:12} built and published as ${tag:-node-${newest:0:12}}; $installable"
 else why=$(grep -v '^\s*$' "$log" | tail -1 | cut -c1-200); row failed "$newest" "exit $rc: $why; code $code"; echo "factory-artifact: ${newest:0:12} FAILED: $why"; exit 1; fi

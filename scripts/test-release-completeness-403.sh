@@ -22,8 +22,12 @@ python3 - "$W" <<'PYEOF' &
 import http.server, socketserver, sys
 root = sys.argv[1]
 class H(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(403); self.send_header('Content-Length','0'); self.end_headers()
+    def answer(self):
+        # the download URL of one published tag answers; the API (and everything else) is rate limiting
+        code = 200 if self.path.endswith('/releases/download/components-eeeeeeeeeeee/components.lock') else (404 if '/releases/download/' in self.path else 403)
+        self.send_response(code); self.send_header('Content-Length','0'); self.end_headers()
+    def do_GET(self): self.answer()
+    def do_HEAD(self): self.answer()
     def log_message(self, *a): pass
 srv = socketserver.TCPServer(('127.0.0.1', 0), H)
 open(root + '/port', 'w').write(str(srv.server_address[1]))
@@ -47,6 +51,11 @@ case "$answer" in *'release list the node already holds'*) ok 'and the answer na
 answer2=$(wa_release_tag_state Magaav/wasm-agent components-cccccccccccc 2>&1); rc=$?
 [ "$rc" = 2 ] && ok '403 + a tag the list does not hold stays UNKNOWN (rc 2), never missing' || bad "expected unknown, got rc $rc: $answer2"
 case "$answer2" in *'may predate the release'*) ok 'and the reason says the list may be older than the release' ;; *) bad "reason unclear: $answer2" ;; esac
+# THE DOWNLOAD URL ANSWERS WHAT THE RATE-LIMITED API WILL NOT (30/11): a tokenless node's first install.
+export WA_RELEASE_DOWNLOAD_BASE="http://127.0.0.1:$PORT"
+answer5=$(wa_release_tag_state Magaav/wasm-agent components-eeeeeeeeeeee 2>&1); rc=$?
+[ "$rc" = 0 ] && ok '403 + the tag answers 200 at its download URL: published (rc 0)' || bad "expected published, got rc $rc: $answer5"
+case "$answer5" in *'download URL'*) ok 'and the answer names the download URL as its source' ;; *) bad "no source named: $answer5" ;; esac
 export WA_NODE_BINARIES_URL="$W/empty"
 answer3=$(wa_release_tag_state Magaav/wasm-agent components-dddddddddddd 2>&1); rc=$?
 [ "$rc" = 2 ] && ok '403 with no list stays unknown (rc 2), never a verdict' || bad "expected unknown, got rc $rc: $answer3"
