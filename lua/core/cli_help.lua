@@ -41,7 +41,9 @@ M.ACTING = {
     "  it merges, gates, pushes, moves main, publishes, deploys and publishes the public channel" } },
   { verb = "factory", lines = {
     "usage: wa factory status [--json] [--repo <checkout>]   the five lanes on one screen",
-    "  ship | deploy | release | update | install: each number against its target, what runs, what is stuck" } },
+    "  ship | deploy | release | update | install: each number against its target, what runs, what is stuck",
+    "       wa factory health [--repo <checkout>]   the full suite on the newest main, beside the train;",
+    "  a row a landing turned red is confirmed alone, bisected, and that landing reverted through the queue" } },
   { verb = "release", lines = {
     "usage: wa release cut --run <id> [--resume] [--until <step>] [--no-deploy] [--signer local|<node>]",
     "       wa release trust-key ... --node <peer>   another node's trust set",

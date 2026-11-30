@@ -76,6 +76,15 @@ check(items['main-red']['mission-amend'] == 1 and items['suite-budget'] == 1, 'm
 report.items = items
 check(factory.render(report):find('flaky esc-stops-pty x2', 1, true), 'and the screen names them:\n' .. factory.render(report))
 
+-- Health: the screen carries its last line, and the verb starts the script detached.
+check(factory.render(report):find('health   never run', 1, true), 'no health log says how to start one')
+report.health = '2026-11-30T14:00:00Z factory-health: x: reverted abc123 (factory/revert-abc123 landed)'
+check(factory.render(report):find('health   x: reverted abc123', 1, true), 'the last health line is on the screen')
+local started
+factory.run = function(command) started = command; return { code = 0, stdout = 'started', stderr = '' } end
+check(factory.health('/repo') == 0 and started:find("setsid -f nice -n 19 bash '/repo/scripts/factory-health.sh' --repo '/repo'", 1, true),
+  'wa factory health starts the script detached at nice 19: ' .. tostring(started))
+
 -- No checkout: the lane says how to name one instead of failing the whole screen.
 factory.repo = function() return nil end
 local bare = factory.collect({ data = '/scratch' })

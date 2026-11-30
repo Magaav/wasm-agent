@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# THE FULL SUITE BESIDE THE TRAIN, AND WHAT HEALTH DOES WITH IT (five-lanes step 3, 30/11).
+#
+#   bash scripts/factory-health.sh [--repo <checkout>]          (wa factory health)
+#
+# A ship runs only the rows its diff reaches (scripts/ship-check.sh), so something must run everything on what
+# landed - and act, because a verdict nobody reads is the 28/11 main-health.json (43 red rows, read by no one).
+# For the newest origin/main this:
+#   1. MEASURES it with the full suite (scripts/main-health.sh, nice 19, under the suite lock), once per tip;
+#   2. finds the rows red here and green at the previous measured tip - the only rows a landing in between can
+#      have broken (a row red on both is main's own, already counted);
+#   3. CONFIRMS each one alone, twice: mixed is FLAKY - a factory item, nothing reverted;
+#   4. BISECTS the first-parent landings between the two tips, the row alone at each, to the landing that
+#      turned it red;
+#   5. REVERTS that landing through the queue: branch factory/revert-<sha12> with `git revert`, landed as an
+#      ordinary ship by the health identity (health@<host>, which the queue accepts for factory/revert-* only).
+#      Never a force, never a history rewrite: the revert is a new commit, and its own ship check runs.
+# Every step is a line in <git dir>/wa-factory/items.tsv and health.log; wa factory status reads them.
+#
+# The seams (tests): WA_HEALTH_MEASURE <sha> <out.json> writes a verdict {sha, failed:[{row, section}]};
+#   WA_HEALTH_ROW <tree> <section> <name> exits 0 green / 1 red; WA_HEALTH_LAND <branch> lands a branch.
+# Exit: 0 nothing to do or done, 1 a revert was refused by the queue, 2 refused (nothing judged).
+set -uo pipefail
+repo=${WA_HEALTH_REPO:-$HOME/wasm-agent/checkout}
+while [ $# -gt 0 ]; do
+  case $1 in
+    --repo) repo=$2; shift 2 ;;
+    *) echo "factory-health: refused(unknown_argument): $1" >&2; exit 2 ;;
+  esac
+done
+here="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+# RUN FROM A COPY: bash reads a script as it goes, and the checkout this lives in moves under a 25-minute run.
+if [ -z "${WA_HEALTH_COPIED:-}" ]; then
+  copy=$(mktemp "${TMPDIR:-/tmp}/factory-health-XXXXXX.sh") && cp "${BASH_SOURCE[0]}" "$copy" \
+    && WA_HEALTH_COPIED=1 WA_HEALTH_HERE="$here" exec bash "$copy" --repo "$repo"
+fi
+here=${WA_HEALTH_HERE:-$here}
+git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || { echo "factory-health: refused(no_repo): $repo" >&2; exit 2; }
+items="$(cd "$repo" && git rev-parse --path-format=absolute --git-common-dir)/wa-factory"; mkdir -p "$items"
+state="$items/health.json"; log="$items/health.log"
+say() { printf '%s factory-health: %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$log"; }
+item() { printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%s)" "$1" "$2" "$3" "${4:-}" >> "$items/items.tsv"; }
+exec 9>"$items/health.lock"
+flock -n 9 || { echo "factory-health: another health run holds $items/health.lock; it will measure the newest tip"; exit 0; }
+
+git -C "$repo" fetch -q origin 2>/dev/null || true
+tip=$(git -C "$repo" rev-parse origin/main) || { echo "factory-health: refused(no_origin_main)" >&2; exit 2; }
+prev=$(jq -r '.sha // empty' "$state" 2>/dev/null || true)
+if [ "$prev" = "$tip" ]; then echo "factory-health: ${tip:0:12} already measured"; exit 0; fi
+
+# 1. MEASURE.
+work=$(mktemp -d "${TMPDIR:-/tmp}/factory-health-XXXXXX"); trap 'rm -rf "$work"; [ -n "${copy:-}" ] && rm -f "$copy"' EXIT
+measure() {
+  if [ -n "${WA_HEALTH_MEASURE:-}" ]; then $WA_HEALTH_MEASURE "$1" "$2"; return; fi
+  bash "$here/scripts/main-health.sh" --repo "$repo" --sha "$1" --out "$work/mh.json" >> "$log" 2>&1; local rc=$?
+  [ "$rc" = 2 ] && return 2
+  # Sections come from the runner's own result file: a Lua row re-runs as a row, a check as a check.
+  jq --slurpfile r "$(jq -r .result "$work/mh.json")" '{sha, failed: [ ($r[0].checks // [])[] | select(.status == "fail") | {row: .name, section: .section} ]}' \
+    "$work/mh.json" > "$2"
+}
+say "measuring ${tip:0:12} (previous ${prev:0:12})"
+measure "$tip" "$work/now.json"; rc=$?
+[ "$rc" = 2 ] && { say "refused: the measurement judged nothing"; exit 2; }
+if [ -z "$prev" ]; then cp "$work/now.json" "$state"; say "first measurement recorded: $(jq '.failed | length' "$state") red row(s) on ${tip:0:12}; nothing to compare yet"; exit 0; fi
+
+# 2. NEW REDS: red now, not red at the previous measured tip.
+jq -r --slurpfile p "$state" '.failed[] | select([.row] | inside([$p[0].failed[].row]) | not) | "\(.section)\t\(.row)"' "$work/now.json" > "$work/new"
+if [ ! -s "$work/new" ]; then cp "$work/now.json" "$state"; say "${tip:0:12}: no row turned red since ${prev:0:12}"; exit 0; fi
+
+# The row, alone, at one commit, in one stable tree (warm builds across the bisect).
+tree="$items/health-tree"
+row_at() { # commit section name -> 0 green, 1 red
+  if [ ! -d "$tree" ]; then git -C "$repo" worktree add -q --detach "$tree" "$1" >/dev/null 2>&1 || return 2
+  else git -C "$tree" checkout -q --detach --force "$1" >/dev/null 2>&1 || return 2; fi
+  if [ -n "${WA_HEALTH_ROW:-}" ]; then $WA_HEALTH_ROW "$tree" "$2" "$3"; return; fi
+  : > "$work/rows"; : > "$work/checks"
+  case "$2" in lua) echo "$3" > "$work/rows" ;; *) echo "$3" > "$work/checks" ;; esac
+  ( cd "$tree" && WA_FAST_JOBS=1 WA_FAST_ROWS="$work/rows" WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/row.json" \
+      nice -n 19 bash scripts/fast.sh ) >> "$log" 2>&1
+  jq -e --arg n "$3" '[.checks[] | select(.name == $n and .status == "fail")] | length == 0' "$work/row.json" >/dev/null 2>&1 && return 0
+  return 1
+}
+
+reverted=0; refused=0
+while IFS="$(printf '\t')" read -r section name; do
+  [ -n "$name" ] || continue
+  # 3. CONFIRM, alone, twice.
+  row_at "$tip" "$section" "$name"; a=$?; row_at "$tip" "$section" "$name"; b=$?
+  if [ "$a" != 1 ] || [ "$b" != 1 ]; then item flaky "$name" "health: red in the full run, alone $a/$b at ${tip:0:12}"; say "$name: flaky (alone $a/$b), not acted on"; continue; fi
+  row_at "$prev" "$section" "$name"; g=$?
+  if [ "$g" != 0 ]; then item main-red "$name" "health: red alone at ${prev:0:12} too"; say "$name: red at the previous tip as well - main's own, not a landing's"; continue; fi
+  # 4. BISECT the first-parent landings (prev, tip]: green at lo, red at hi.
+  mapfile -t landings < <(git -C "$repo" rev-list --first-parent --reverse "$prev..$tip")
+  lo=-1; hi=$(( ${#landings[@]} - 1 ))
+  while [ $(( hi - lo )) -gt 1 ]; do
+    mid=$(( (lo + hi) / 2 ))
+    row_at "${landings[$mid]}" "$section" "$name"; r=$?
+    if [ "$r" = 1 ]; then hi=$mid; else lo=$mid; fi
+  done
+  culprit=${landings[$hi]}
+  subject=$(git -C "$repo" log -1 --format=%s "$culprit")
+  say "$name: turned red at ${culprit:0:12} ($subject)"
+  # 5. REVERT through the queue.
+  branch="factory/revert-${culprit:0:12}"
+  rt="$work/revert"; git -C "$repo" worktree add -q -B "$branch" "$rt" "$tip" >/dev/null 2>&1 || { say "$name: could not make $branch"; refused=$((refused + 1)); continue; }
+  parents=$(git -C "$repo" rev-list --parents -n1 "$culprit" | wc -w)
+  mainline=(); [ "$parents" -gt 2 ] && mainline=(-m 1)
+  if ! git -C "$rt" -c user.name=Victor -c user.email=vic.scar@gmail.com revert --no-edit "${mainline[@]}" "$culprit" >> "$log" 2>&1; then
+    git -C "$rt" revert --abort >/dev/null 2>&1; git -C "$repo" worktree remove --force "$rt" >/dev/null 2>&1
+    item revert-conflict "$name" "${culprit:0:12} does not revert cleanly on ${tip:0:12}"; say "$name: ${culprit:0:12} does not revert cleanly - a factory item"; refused=$((refused + 1)); continue
+  fi
+  git -C "$rt" -c user.name=Victor -c user.email=vic.scar@gmail.com commit -q --amend --author='Victor <vic.scar@gmail.com>' -m "health: revert ${culprit:0:12} - it turned $name red
+
+${culprit:0:12} ($subject) is the first landing on main's first-parent line where $name is red when run
+alone: green at ${prev:0:12} and at every landing before it, red twice alone at ${tip:0:12}
+(scripts/factory-health.sh: full suite beside the train, confirm, bisect, revert). Land the change
+again with the row green.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" >> "$log" 2>&1
+  git -C "$repo" worktree remove --force "$rt" >/dev/null 2>&1
+  if [ -n "${WA_HEALTH_LAND:-}" ]; then $WA_HEALTH_LAND "$branch"; lrc=$?
+  else (cd "$repo" && node scripts/landing-queue.mjs land --branch "$branch" --owner "health@$(hostname)") >> "$log" 2>&1; lrc=$?; fi
+  if [ "$lrc" = 0 ]; then item reverted "$name" "${culprit:0:12} reverted by $branch"; say "$name: reverted ${culprit:0:12} ($branch landed)"; reverted=$((reverted + 1))
+  else item revert-refused "$name" "$branch exit $lrc"; say "$name: the queue refused $branch (exit $lrc)"; refused=$((refused + 1)); fi
+done < "$work/new"
+[ -d "$tree" ] && git -C "$repo" worktree remove --force "$tree" >/dev/null 2>&1
+cp "$work/now.json" "$state"
+say "${tip:0:12} judged: $reverted reverted, $refused not reverted"
+[ "$refused" = 0 ]
