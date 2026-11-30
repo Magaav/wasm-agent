@@ -37,6 +37,16 @@ case "$verb" in
   *) echo "usage: factory-artifact.sh [--repo <checkout>] request <sha> | build" >&2; exit 2 ;;
 esac
 
+# THE COMPONENTS ARE BUILT WHERE THE PINS WERE MADE (30/11). The background lane gives its builds a component root
+# of their own (<default>-background) so they never take the source lock a ship waits on - but the root reaches
+# the bytes through Cargo's -C metadata (scripts/lib/component-build-root.sh), so a build there can never be the
+# pinned set, and every release build of 0f34064d (and two of 5ef85bb) failed with build_root_mismatch ->
+# components_publish_failed. This build publishes the pins, so it builds in the pinned root (components.lock
+# "# BUILD-ROOT:"). It shares that root's source lock with the train, and it is warm from the train's own
+# builds, so the hold is a cargo no-op in the usual case; it is one build per health-green commit.
+if [ -z "${WA_COMPONENT_BUILD_ROOT:-}" ] && . "$art_here/lib/component-build-root.sh" 2>/dev/null; then
+  export WA_COMPONENT_BUILD_ROOT="$(wa_component_build_root_default)"
+fi
 # The train has priority: the build runs in the background lane (scripts/background-lane.sh).
 if [ -z "${WA_ARTIFACT_LANED:-}" ]; then
   WA_ARTIFACT_LANED=1 exec bash "$(dirname -- "${BASH_SOURCE[0]}")/background-lane.sh" bash "${BASH_SOURCE[0]}" --repo "$repo" build

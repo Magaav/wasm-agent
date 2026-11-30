@@ -61,4 +61,11 @@ ARTIFACT_FAIL=1 A_ build > "$T/out"
 ok '[ "$(grep -c . "$ROWS")" = "$before" ] && grep -q "was tried with this code" "$T/out"' 'the same sha with the same code and no new request writes no new row'
 sleep 1; A_ request "$Hh" >/dev/null; A_ build > /dev/null
 ok '[ "$(grep -P "\t$Hh\t" "$ROWS" | tail -1 | cut -f2)" = built ]' 'a new request is tried again'
+# THE PINNED ROOT (30/11): the publisher builds components where components.lock says the pins were made, through the
+# real background lane - which otherwise hands its builds <default>-background, a root whose bytes are never the pins.
+printf '#!/usr/bin/env bash\necho "${WA_COMPONENT_BUILD_ROOT:-unset}" > "%s/build-root"\necho "publish-node-binaries ok: node-${2:0:12}"\necho "publish-node-binaries: installable-by-download: complete"\n' "$T" > "$T/publish3"; chmod +x "$T/publish3"
+echo r > "$R/r"; g add -A; g commit -qm r; Rr=$(g rev-parse HEAD); A_ request "$Rr" >/dev/null
+env -u WA_COMPONENT_BUILD_ROOT WA_ARTIFACT_PUBLISH="$T/publish3" WA_BG_LANE=1 WA_BG_SCOPE=0 bash "$ROOT/scripts/factory-artifact.sh" --repo "$R" build > "$T/out" 2>&1
+. "$ROOT/scripts/lib/component-build-root.sh"
+ok '[ "$(cat "$T/build-root" 2>/dev/null)" = "$(wa_component_build_root_default)" ] && grep -q "^# BUILD-ROOT: $(wa_component_build_root_default)$" "$ROOT/components.lock"' "the release build builds components in the pinned root ($(cat "$T/build-root" 2>/dev/null)), the one components.lock records"
 echo "factory artifact: $n checks passed"
