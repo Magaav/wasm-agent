@@ -93,11 +93,11 @@ function M.providers()
       -- packages/ai/catalog/providers/anthropic.ts:18 MODELS_55, and :23 claude-fable-5-2).
       models = { "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2" },
       default_model = "claude-sonnet-5-5",
-      -- No subscription-window reading exists for this route: pi reads none (no rate-limit or
-      -- "unified" header is read anywhere in github.com/earendil-works/pi @356d346e48a8), Anthropic's
-      -- Messages API documents none for an OAuth subscription, and this host's limits door knows only
-      -- opencode-go (rust/wa-capabilities/src/limits.rs, resolve_url). /status says so instead of guessing.
-      reports_limits = false,
+      -- THE WINDOWS COME WITH EVERY REPLY (29/11). This said no reading existed and set reports_limits = false;
+      -- MEASURED through the vault the same day, every subscription reply carries anthropic-ratelimit-unified-5h-*
+      -- and -7d-* (utilization and reset). The host hands them over (http_sse limit_headers), M.observe_limits
+      -- keeps the last reading, and M.limits answers it - no extra request, so nothing to read before a reply.
+      limits_from_replies = true,
     },
     -- THE OFFICIAL CLAUDE CLI AS A ROUTE (mission claude-inside-wa, part B, route 1). It speaks no HTTP: wa spawns
     -- `claude -p --output-format stream-json --verbose` and maps its stream (lua/core/claude_cli.lua). The
@@ -113,6 +113,8 @@ function M.providers()
       base_url = "claude-cli:",
       default_model = "claude-sonnet-4-5",
       api_key = "cli-owned",
+      -- Its stream's rate_limit_event carries both windows (lua/core/claude_cli.lua -> observed_limits).
+      limits_from_replies = true,
     },
   }
 end
@@ -764,6 +766,9 @@ end
 -- Returns the usage object (the three windows), a named failure, its AGE in seconds, and the door's
 -- state ("ready", "loading", "failed", "none") - so a caller can draw a spinner, draw bars with
 -- their age, or draw one line saying why, without ever waiting.
+-- A route whose windows arrive on its replies (limits_from_replies): lua/core/observed_limits.lua keeps the last reading.
+function M.observe_limits(provider_id, headers) return dofile("lua/core/observed_limits.lua").observe(provider_id, headers) end
+
 function M.limits(provider_id)
   local provider = M.active()
   if provider_id and provider_id ~= provider.id then
@@ -771,6 +776,7 @@ function M.limits(provider_id)
     for _, item in ipairs(M.providers()) do if item.id == provider_id then provider = item end end
     if not provider then return {}, "unknown provider", nil, "failed" end
   end
+  if provider.limits_from_replies then return dofile("lua/core/observed_limits.lua").read(provider.id) end
   local configured = provider.api_key ~= ""
   if not configured then return {}, "provider not configured", nil, "failed" end
   if not (host and host.limits_start and host.limits_poll) then return {}, "this host has no limits door", nil, "failed" end
@@ -1728,6 +1734,7 @@ function M.messages_stream(adapter, provider, model, url, headers, serialized, o
     if M.is_stalled(problem) then pcall(M.announce_stalled, problem, opts) end
     error(problem)
   end
+  if result.limit_headers and provider.limits_from_replies then pcall(M.observe_limits, provider.id, result.limit_headers) end
   if tonumber(result.status) ~= 200 then
     error(http_problem(result.status, result.body, result.retry_after_ms))
   end

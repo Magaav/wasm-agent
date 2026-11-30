@@ -1672,6 +1672,9 @@ check wit-async-selftest bash scripts/test-wit-async-lint.sh
 # ONE MODEL CALL IS ONE 'run' EVENT (27/11): the row counts the ledger for a single run call and refuses a second
 # nested row. It caught a real duplicate (two starts, same arguments_hash) that the structural reading had argued away.
 check run-logged-once env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-run-logged-once.lua" "$bin" --db "$work/run-logged-once.db"
+# THE SUBSCRIPTION'S WINDOWS AND THE SIDE-BY-SIDE STATUS (29/11): the measured header / CLI shapes, and the layout.
+check subscription-limits env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-subscription-limits.lua" "$bin" --db "$work/subscription-limits.db"
+check status-side-by-side env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-status-side-by-side.lua" "$bin" --db "$work/status-side-by-side.db"
 # ONE OWNER FOR HOW AN UPDATE IS SHOWN (law 17, 27/11): the four verdict sentences verbatim, both surfaces calling the
 # owner, and NO second author anywhere in lua/core. It caught a real defect on the way in - `gsub("^node-", "")` in Lua
 # strips only "nod" ( `-` is a lazy quantifier), so the last line said `updated to v0.1.2 (e-82f578)`.

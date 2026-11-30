@@ -2131,6 +2131,24 @@ pub extern "C-unwind" fn invoke(l: *mut LuaState) -> c_int {
 /// `retry-after-ms` wins over `retry-after` (seconds). An HTTP-date form is deliberately not parsed:
 /// no provider we use has sent one, and guessing a clock offset is worse than returning `None`.
 /// A missing header returns `None`; the caller decides its own cap.
+/// THE SUBSCRIPTION'S OWN WINDOWS (29/11, Victor: `/status` drew "limits: not reported" for anthropic). Every reply on
+/// a Claude subscription carries `anthropic-ratelimit-unified-*` headers - MEASURED through the vault on 29/11:
+/// `5h-utilization: 0.01`, `5h-reset: 1796002200`, `7d-utilization: 0.05`, `7d-reset`, `status: allowed`, ... - and
+/// the host dropped them with every other header. Only that prefix is handed over, as name -> value: utilization
+/// fractions, epoch resets and allow/reject words, nothing that identifies the account or carries a credential.
+fn unified_limit_headers(headers: &ureq::http::HeaderMap) -> Option<Value> {
+    let mut found = serde_json::Map::new();
+    for (name, value) in headers.iter() {
+        let name = name.as_str();
+        if let Some(rest) = name.strip_prefix("anthropic-ratelimit-unified-") {
+            if let Ok(text) = value.to_str() {
+                found.insert(rest.to_string(), json!(text.chars().take(64).collect::<String>()));
+            }
+        }
+    }
+    if found.is_empty() { None } else { Some(Value::Object(found)) }
+}
+
 fn retry_after_ms(headers: &ureq::http::HeaderMap) -> Option<u64> {
     if let Some(value) = headers.get("retry-after-ms").and_then(|value| value.to_str().ok()) {
         if let Ok(ms) = value.trim().parse::<u64>() {
@@ -2900,6 +2918,7 @@ pub extern "C-unwind" fn http_sse(l: *mut LuaState) -> c_int {
     };
     let status = response.status().as_u16();
     stream_control.received_headers();
+    let limit_headers = unified_limit_headers(response.headers());
     if status != 200 {
         let retry_after = retry_after_ms(response.headers());
         let text = response.into_body().read_to_string().unwrap_or_default();
@@ -2909,17 +2928,23 @@ pub extern "C-unwind" fn http_sse(l: *mut LuaState) -> c_int {
         if let Some(ms) = retry_after {
             value["retry_after_ms"] = json!(ms);
         }
+        if let Some(limits) = &limit_headers {
+            value["limit_headers"] = limits.clone();
+        }
         push_json(l, &value);
         return 1;
     }
     let reader = std::io::BufReader::new(response.into_body().into_reader());
     let outcome = read_sse_lines(reader, |line| call_lua_string(l, 5, line));
     crate::subagents::clear_active_socket();
-    let value = match outcome {
+    let mut value = match outcome {
         Ok((lines, termination)) => json!({"status": status, "lines": lines, "termination": termination}),
         Err(failure) => json!({"error": failure.message, "termination": failure.termination,
             "status": status, "lines": failure.lines}),
     };
+    if let Some(limits) = limit_headers {
+        value["limit_headers"] = limits;
+    }
     push_json(l, &value);
     1
 }
