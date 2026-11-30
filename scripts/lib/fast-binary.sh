@@ -85,6 +85,28 @@ fast_binary_newer_than_tree() {
 # was green against code the branch did not contain, and it took a rebuild by hand to see it. A dirty
 # tree therefore cannot be `fresh`: the plan rebuilds (cargo is incremental in this tree's own build
 # directory, seconds) and the binary it builds is the tree, edits included.
+# <build commit> <head> -> 0 when no COMPILED INPUT differs between the two (scripts/lib/node-binaries.sh
+# wa_compiled_input: the one classification the releases and deploys already trust), so the binary built from the
+# first IS the second's binary for every row that runs this tree's Lua (rows set WASM_AGENT_LUA_ROOT to the tree;
+# lua/ is not a compiled input). Measured 30/11: a one-line Lua ship spent 183 s of its 467 s rebuilding the node
+# binary whose only change was the embedded copy of lua/core no row reads. Sets FAST_BIN_SAME_COUNT.
+# WA_FAST_REBUILD_ON_LUA=1 turns it off (a row about the embedded tree itself would want that).
+fast_binary_same_compiled() {
+  [ "${WA_FAST_REBUILD_ON_LUA:-}" = 1 ] && return 1
+  git -C "$ROOT" cat-file -e "$1^{commit}" 2>/dev/null || return 1
+  . "$ROOT/scripts/lib/node-binaries.sh" 2>/dev/null || return 1
+  command -v wa_compiled_input >/dev/null 2>&1 || return 1
+  local changed path
+  changed=$(git -C "$ROOT" diff --name-only "$1" "$2" 2>/dev/null) || return 1
+  FAST_BIN_SAME_COUNT=0
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    if wa_compiled_input "$path"; then return 1; fi
+    FAST_BIN_SAME_COUNT=$((FAST_BIN_SAME_COUNT + 1))
+  done <<< "$changed"
+  return 0
+}
+
 fast_binary_tree_dirty() {
   local changed
   # Sources only: a build directory is untracked here by definition (the one build root lives under
@@ -213,6 +235,9 @@ fast_binary_plan() {
            # The stamp matches, the bytes are not shown to: uncommitted work under lua/ or rust/.
            FAST_BIN_VERDICT='stale'
            FAST_BIN_WHY="build ${FAST_BIN_COMMIT:0:12} is this commit, but the tree has ${FAST_BIN_DIRTY_COUNT:-some} uncommitted change(s) under lua/ or rust/ (${FAST_BIN_DIRTY_FIRST:-?}) and the binary does not carry them"
+         elif [ -n "$FAST_BIN_COMMIT" ] && [ -n "$head" ] && [ "$dirty" = 1 ] && fast_binary_same_compiled "$FAST_BIN_COMMIT" "$head"; then
+           FAST_BIN_VERDICT='fresh'
+           FAST_BIN_WHY="build ${FAST_BIN_COMMIT:0:12} has this tree's compiled inputs: only ${FAST_BIN_SAME_COUNT} non-compiled path(s) changed since (lua/, scripts/, docs/ ...); the rows run this tree's Lua, and the binary's embedded copy is ${FAST_BIN_COMMIT:0:12}'s"
          elif [ -z "$FAST_BIN_COMMIT" ] && [ "$source" = tree ] && [ "$dirty" = 1 ] && fast_binary_newer_than_tree "$candidate"; then
            FAST_BIN_VERDICT='fresh'
            FAST_BIN_WHY="unstamped build, newer than every lua/ and rust/ source"
