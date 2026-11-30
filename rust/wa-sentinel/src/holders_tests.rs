@@ -412,3 +412,20 @@ fn a_wait_that_never_ends_is_noticed_once() {
     }
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// deploy-bound-number (22/11): the held line printed the installer's idle bound (1800 s) while the hold was
+/// enforced by `hold_bound_secs` (180 s). The line now carries the bound it is given, and `announce_hold` gives
+/// it `hold_bound_secs()` - the number the request loop compares `waited` with.
+#[test]
+fn the_held_line_prints_the_bound_the_hold_is_enforced_by() {
+    let line = crate::hold_line("the node is busy", 180);
+    assert!(line.contains("bound 180s"), "{line}");
+    assert!(!line.contains("1800"), "{line}");
+    let unbounded = crate::hold_line("the node is busy", 0);
+    assert!(unbounded.contains("no bound") && !unbounded.contains("bound 0s"), "{unbounded}");
+    let source = include_str!("main.rs");
+    let announce = source.split("fn announce_hold(").nth(1).expect("announce_hold");
+    let body = &announce[..announce.find("\n}\n").expect("its end")];
+    assert!(body.contains("hold_line(why, hold_bound_secs())"), "announce_hold prints the enforced bound");
+    assert!(!body.contains("deploy_idle_bound_secs"), "and never the installer's idle bound");
+}

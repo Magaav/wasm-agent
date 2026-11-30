@@ -29,7 +29,10 @@ fn a_held_request_is_recorded_with_the_reason_it_waits() {
     assert_eq!(record["phase"], "held");
     let detail = record["detail"].as_str().unwrap_or("");
     assert!(detail.starts_with("the node is busy"), "the reason is kept: {detail}");
-    assert!(detail.contains("bound 1800s"), "the wait names its own bound: {detail}");
+    // The bound the hold is ENFORCED by (hold_bound_secs, 180 s by default). Until deploy-bound-number (30/11) this
+    // pinned "bound 1800s", the installer's idle bound, which is not the number the hold honours.
+    let bound = format!("bound {}s", hold_bound_secs());
+    assert!(detail.contains(&bound), "the wait names the bound it is enforced by ({bound}): {detail}");
     assert_eq!(record["reason"], "waiting test");
     let first_at = record["updated_at"].as_u64().unwrap();
 
