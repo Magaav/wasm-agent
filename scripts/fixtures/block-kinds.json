@@ -1,0 +1,15 @@
+{
+  "_": "The transcript's block kinds, for scripts/test-block-resize-pty.mjs: ONE row of every kind is put on screen by the REAL binary and the window is resized 80 -> 140 -> 60, so a block that does not follow the width fails by name. The list is the Rust registry's (rust/wa-term/src/blocks.rs `KINDS`), and rust/wa-term/tests/block_registry.rs fails when the two disagree - a kind added later is in this file's check without anyone remembering to add it to a list, and a kind that is missing from the registry fails there.",
+  "kinds": [
+    {"name": "prose", "producer": "answer", "how": "an answer paragraph longer than the narrow width"},
+    {"name": "rule", "producer": "answer", "how": "a markdown rule (---) in the answer"},
+    {"name": "band", "producer": "run", "how": "a run block's script row, stored whole behind its band's fill"},
+    {"name": "card", "producer": "write", "how": "a Create card whose changed line is longer than the narrow width"},
+    {"name": "status", "producer": "bash", "how": "a tool call's heading, one row clipped at draw time"},
+    {"name": "preformatted", "producer": null, "how": "NOTHING may produce it: it is the one kind that does not reflow"},
+    {"name": "table", "producer": "answer", "how": "a markdown table in the answer: cells and natural widths, boxed at draw time"},
+    {"name": "pinned_request", "producer": "you", "how": "the reader's own turn, pinned once it has scrolled off"},
+    {"name": "notice", "producer": "copy", "how": "the notice row a copy announces itself on"},
+    {"name": "pill", "producer": "scroll", "how": "the jump-to-bottom pill, drawn after scrolling back"}
+  ]
+}

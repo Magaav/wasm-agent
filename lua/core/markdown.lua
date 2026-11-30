@@ -631,6 +631,67 @@ local function render_table(rows, aligns, opts)
   return out
 end
 
+-- A TABLE HANDED TO THE HOST (mission every-block-follows-the-width, Victor 23/11). A table is a
+-- LAYOUT, not a row: its column widths, its box and its wrapped cells are all functions of the width
+-- it is drawn at, so a table laid out where the text is made holds that width - on the base it stayed
+-- 78 cells wide in a maximised window, and at 60 columns the box wrapped mid-row into garbage.
+--
+-- So on the transcript's own call the COLUMNS are what travels, and the box is drawn by the host at
+-- the width the frame has now (`rust/wa-term/src/transcript.rs`, `blocks::table`). One marker line per
+-- row of the table:
+--
+--   \1t<type>\1<aligns>\1<natural widths>\1<cell>\1<cell>...
+--
+-- `type` is o (the top rule), h (the header row), m (the rule under it), b (a body row) or c (the
+-- bottom rule). `aligns` is one letter per column (l, r, c). The natural widths are the columns' own
+-- widths - each as wide as its widest cell, a fact about the words and never about the window - which
+-- is exactly the number the host needs to fit them to the frame. A cell is its painted text; it never
+-- contains the marker byte, which markdown text cannot produce.
+function M.table_content(rows, aligns, opts)
+  local paint, base = opts.paint, opts.base
+  -- NO INDENT, deliberately: the host recognises a table by its marker being the FIRST bytes of the
+  -- row, and an indented box is not a case the transcript has (an answer markdown is rendered at
+  -- indent ""). An indent here would put the marker in the middle of a row and the host would draw
+  -- its bytes as prose - worse than a box at the left edge.
+  local indent = ""
+  local n = #aligns
+  for _, row in ipairs(rows) do n = math.max(n, #row) end
+  local header_style = { "bold", "mdHeading" }
+  local natural, painted = {}, {}
+  for r, row in ipairs(rows) do
+    painted[r] = {}
+    for c = 1, n do
+      local segments = inline(row[c] or "", r == 1 and header_style or base)
+      local parts = {}
+      local used = 0
+      for _, segment in ipairs(segments) do
+        used = used + columns(segment.text or "")
+        parts[#parts + 1] = paint(segment.text or "", segment.style)
+      end
+      painted[r][c] = table.concat(parts)
+      natural[c] = math.max(natural[c] or 0, used)
+    end
+  end
+  local widths, letters = {}, {}
+  for c = 1, n do widths[c] = tostring(math.max(1, natural[c] or 1)) end
+  for c = 1, n do
+    local align = aligns[c] or "left"
+    letters[c] = align == "right" and "r" or align == "center" and "c" or "l"
+  end
+  local function line(kind, cells)
+    local parts = { "\1t" .. kind, table.concat(letters), table.concat(widths, ",") }
+    for c = 1, n do parts[#parts + 1] = cells and cells[c] or "" end
+    return indent .. table.concat(parts, "\1")
+  end
+  local out = { line("o") }
+  for r = 1, #painted do
+    out[#out + 1] = line(r == 1 and "h" or "b", painted[r])
+    if r == 1 then out[#out + 1] = line("m") end
+  end
+  out[#out + 1] = line("c")
+  return out
+end
+
 -- ---- the renderer -----------------------------------------------------------------
 
 -- `opts`: paint(text, style) -> string, width (columns, default 80), indent (default "  "),
@@ -689,8 +750,14 @@ function M.render(text, opts)
         index = index + 1
       end
       blank()
-      for _, row in ipairs(render_table(rows, aligns, { paint = paint, width = width, indent = indent, base = base })) do
-        out[#out + 1] = row
+      if opts.reflow then
+        for _, row in ipairs(M.table_content(rows, aligns, { paint = paint, indent = indent, base = base })) do
+          out[#out + 1] = row
+        end
+      else
+        for _, row in ipairs(render_table(rows, aligns, { paint = paint, width = width, indent = indent, base = base })) do
+          out[#out + 1] = row
+        end
       end
       out[#out + 1] = ""
       index = index - 1   -- the outer loop advances by one
@@ -751,7 +818,12 @@ function M.render(text, opts)
       blank()
     elseif is_hr(trimmed) then
       blank()
-      out[#out + 1] = paint(indent .. string.rep("\226\148\128", math.max(4, math.min(width - 4, 40))), "mdHr")
+      -- A RULE FOLLOWS THE WINDOW (mission every-block-follows-the-width): a rule is nothing but its
+      -- width, so on the transcript's own call it is handed over as the marker cli_view's `M.RULE`
+      -- already uses (`\1r\1`) and expanded at draw time; without a host the 40-cell rule is drawn
+      -- here, which is what a log has room for.
+      out[#out + 1] = opts.reflow and paint("\1r\1", "mdHr")
+        or paint(indent .. string.rep("\226\148\128", math.max(4, math.min(width - 4, 40))), "mdHr")
       out[#out + 1] = ""
     elseif heading_of(trimmed) then
       local level, rest = heading_of(trimmed)

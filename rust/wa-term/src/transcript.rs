@@ -6,6 +6,7 @@
 //! A *topic* is a collapsible block - the model's thinking, a tool call - shown at most
 //! `FOLDED_ROWS` rows until it is expanded. Ctrl+Up (from the draft) focuses the latest topic; Up and
 //! Down move between topics, Right expands, Left folds, Esc goes back to typing.
+use crate::blocks::{self, Kind};
 use crate::scroll::bar::{fit, Bar};
 use crate::scroll::settings::Scrollbar;
 use crate::terminal_editor::cell_width_of;
@@ -106,6 +107,10 @@ pub struct Transcript { pub blocks: Vec<Block>, pub focus: Option<usize>, pub di
     /// frame rate. A write touches one block, and only that entry is dropped.
     counts: Vec<Option<usize>>,
     count_width: usize,
+    /// How many times the per-block row counts were thrown away because the WIDTH changed. The one
+    /// number that says "a resize costs, a frame at the same width costs nothing": a caller that
+    /// paints without a resize must never move it (mission every-block-follows-the-width, item 5).
+    recounts: usize,
     /// Whether the last view drew the bar (and so wrapped one column narrower).
     bar: bool,
     /// The bar as the last view drew it: what a mouse report is measured against (`scroll::bar`).
@@ -185,7 +190,7 @@ pub struct Transcript { pub blocks: Vec<Block>, pub focus: Option<usize>, pub di
 impl Default for Transcript {
     fn default() -> Self {
         Transcript { blocks: Vec::new(), focus: None, dirty: false, top: None, freeze: false,
-            page_delta: 0, nav: false, live_row: None, pending_copy: Vec::new(),
+            page_delta: 0, nav: false, live_row: None, pending_copy: Vec::new(), recounts: 0,
             copy_rows: HashMap::new(), copy_right: HashMap::new(), scrollbar: Scrollbar::Auto, counts: Vec::new(),
             count_width: 0, bar: false, bar_last: None, bar_hovered: false, bar_grab: None,
             pending_expand: Vec::new(), expand_rows: HashMap::new(), expand_hover: None, copy_hover: None,
@@ -862,6 +867,30 @@ impl Transcript {
             // A rule is drawn at THIS frame's width, never at the width it was written at
             // (expand_rule): a transcript outlives a resize, and what is drawn inside it does not.
             let line = &expand_rule(raw, inner);
+            // EVERY KIND THAT CARRIES A MARKER IS DISPATCHED HERE, through the registry
+            // (`crate::blocks`), so a new kind is one entry in `KINDS` plus its rule in this match - and
+            // so that a row which is finished already has to say so BY NAME (`Preformatted`), which is
+            // the one kind that does not follow the width and which nothing in this tree emits.
+            match blocks::marked(line) {
+                // A TABLE: its cells and their natural column widths are the content; the box is laid
+                // out here, at the width of this frame (lua/core/markdown.lua `M.table_content`).
+                Some(Kind::Table) => {
+                    if let Some(row) = blocks::table(line) { rows.extend(table_rows(&row, inner)); }
+                    continue;
+                }
+                // One screen row, whatever it says: clipped by CELLS at the width of this frame, so a
+                // wider window shows more of a tool call's heading and the row's height never changes.
+                Some(Kind::Status) => {
+                    rows.push(clip_row(blocks::status(line).unwrap_or_default(), inner));
+                    continue;
+                }
+                // The exception, by name: drawn exactly as written. Nothing emits it - see blocks.rs.
+                Some(Kind::Preformatted) => {
+                    rows.push(blocks::preformatted(line).unwrap_or_default().to_string());
+                    continue;
+                }
+                _ => {}
+            }
             let content = block.copies.get(&line_index);
             let start = rows.len();
             if let Some(full) = block.expands.get(&line_index) {
@@ -901,6 +930,19 @@ impl Transcript {
             // A band row that is not the block's first line is cut the same way: the copy icon never
             // rides inside the band (`COPY_PREFIX` in front of a row would paint outside it).
             if let Some((fill, code)) = band_row(line) {
+                // A BAND ROW INSIDE A CARD (a changed row of a diff card, `lua/core/diff_view.lua`): the
+                // row is stored WHOLE behind its band's own rest-of-row fill, and it is cut and padded
+                // HERE, at the width this frame is drawn at - the card's bar repeated on a continuation,
+                // the fill painting the rest of every row. That is what makes a card follow the window
+                // in both directions instead of keeping the width it was written at (Victor 23/11);
+                // before it, a maximised window showed the code stopping at the old width with empty
+                // space to its right, and a narrow one wrapped a padded row around a bar-less half.
+                if cards.open {
+                    let mut wrapped = wrap_card(&cells_of(code).0, inner);
+                    for row in wrapped.iter_mut() { row.push_str(fill); }
+                    rows.extend(wrapped);
+                    continue;
+                }
                 let mut wrapped = wrap_band(&cells_of(code).0, inner, fill);
                 if let Some(content) = content {
                     if let Some(first) = wrapped.first_mut() {
@@ -991,6 +1033,10 @@ impl Transcript {
         (out, copies)
     }
 
+    /// How many times the chat has been re-counted because the width changed: the measurement behind
+    /// "a resize re-wraps, a frame that keeps its width does not" (a test reads it, nothing draws it).
+    pub fn recounts(&self) -> usize { self.recounts }
+
     /// How many rows the whole chat occupies at `width` - the number the scrollbar's thumb is sized
     /// from. Cached per block: a resumed session is thousands of rows, and wrapping them all on every
     /// frame to size a thumb is the cost this design cannot pay (`scroll::chat` caches the same way).
@@ -998,6 +1044,7 @@ impl Transcript {
         if self.count_width != width {
             self.count_width = width;
             self.counts.clear();
+            self.recounts += 1;
         }
         self.counts.resize(self.blocks.len(), None);
         let mut total = 0;
@@ -1391,10 +1438,10 @@ pub fn visible(text: &str) -> usize {
 /// One marker is one whole row of `width` rule characters. Nothing else in the protocol emits a bare
 /// \1, so this cannot touch text a tool printed.
 pub fn expand_rule(line: &str, width: usize) -> String {
-    const MARK: &str = "\u{1}r\u{1}";
-    if !line.contains(MARK) { return line.to_string(); }
+    let mark = blocks::registered(Kind::Rule).marker;
+    if !line.contains(mark) { return line.to_string(); }
     let rule: String = std::iter::repeat('\u{2500}').take(width.max(1)).collect();
-    line.replace(MARK, &rule)
+    line.replace(mark, &rule)
 }
 
 /// A code-mode BAND row that is stored UNCUT, read back as `(fill, code)`: `lua/core/codemode_block.lua`
@@ -1405,11 +1452,7 @@ pub fn expand_rule(line: &str, width: usize) -> String {
 /// inside the row because the palette is Lua's - this file knows no colour of its own.
 ///
 /// Nothing else in the protocol emits a bare \1, so this cannot touch text a tool printed.
-fn band_row(line: &str) -> Option<(&str, &str)> {
-    let rest = line.strip_prefix("\u{1}b")?;
-    let end = rest.find('\u{1}')?;
-    Some((&rest[..end], &rest[end + 1..]))
-}
+fn band_row(line: &str) -> Option<(&str, &str)> { blocks::band(line) }
 
 pub fn wrap_rows(line: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
@@ -1573,6 +1616,69 @@ fn cells_of(line: &str) -> (Vec<(String, char, usize)>, String) {
         cells.push((std::mem::take(&mut esc), ch, cell_width_of(ch)));
     }
     (cells, esc)
+}
+
+/// A TABLE ROW as the width of this frame draws it: the columns are the row's own (a cell's width is a
+/// fact about the words), fitted to the width the way lua/core/markdown.lua's `fit_columns` fits them -
+/// the widest column gives up a cell at a time until the box fits, and one that cannot shrink further
+/// ends the shrinking. A cell is wrapped by PROSE inside its column and padded to it, so a sentence in
+/// a narrow window reads as a sentence and the box stays a box (measured on the base: at 60 columns the
+/// box wrapped mid-row and read as garbage). The border is the grey a fence's frame wears, which is the
+/// colour a table's border is painted in (`mdCodeBlockBorder`), so the two kinds cannot drift apart.
+pub fn table_rows(row: &blocks::TableRow<'_>, width: usize) -> Vec<String> {
+    let n = row.widths.len();
+    let chrome = 3 * n + 1;
+    let mut widths: Vec<usize> = row.widths.iter().map(|w| (*w).max(1)).collect();
+    let mut total = chrome + widths.iter().sum::<usize>();
+    while total > width {
+        // The widest column gives up one cell; a column narrower than that is already as small as a
+        // column can usefully be.
+        let widest = widths.iter().copied().max().unwrap_or(0);
+        if widest <= 6 { break }
+        let at = widths.iter().position(|w| *w == widest).expect("the widest column exists");
+        widths[at] -= 1;
+        total -= 1;
+    }
+    let fits = total <= width;
+    let rule = |left: char, mid: char, right: char| -> Vec<String> {
+        if !fits { return Vec::new() }
+        let body = widths.iter().map(|w| "\u{2500}".repeat(w + 2)).collect::<Vec<_>>().join(&mid.to_string());
+        vec![format!("{CARD_BORDER}{left}{body}{right}{RESET}")]
+    };
+    match row.kind {
+        'o' => rule('\u{250c}', '\u{252c}', '\u{2510}'),
+        'm' => rule('\u{251c}', '\u{253c}', '\u{2524}'),
+        'c' => rule('\u{2514}', '\u{2534}', '\u{2518}'),
+        _ => {
+            // The cells, each wrapped inside its own column and padded to it: one screen row per line
+            // of the tallest cell, so the box stays a rectangle.
+            let wrapped: Vec<Vec<String>> = row.cells.iter().enumerate()
+                .map(|(at, cell)| wrap_rows(cell, widths[at].max(1))).collect();
+            let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+            let mut out = Vec::new();
+            for line in 0..height {
+                let mut text = format!("{CARD_BORDER}\u{2502}{RESET}");
+                for (at, cell) in wrapped.iter().enumerate() {
+                    let piece = cell.get(line).cloned().unwrap_or_default();
+                    let pad = widths[at].saturating_sub(visible(&piece));
+                    let align = row.aligns.chars().nth(at).unwrap_or('l');
+                    let (before, after) = match align {
+                        'r' => (pad, 0),
+                        'c' => (pad / 2, pad - pad / 2),
+                        _ => (0, pad),
+                    };
+                    text.push(' ');
+                    text.push_str(&" ".repeat(before));
+                    text.push_str(&piece);
+                    text.push_str(&" ".repeat(after));
+                    text.push(' ');
+                    text.push_str(&format!("{CARD_BORDER}\u{2502}{RESET}"));
+                }
+                out.push(text);
+            }
+            out
+        }
+    }
 }
 
 /// A card BODY row cut to `width` cells: its border is repeated on every continuation

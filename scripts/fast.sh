@@ -1341,6 +1341,14 @@ check release-channel bash scripts/test-release-channel-e2e.sh
   # box used to put it in the last cell of the cut row), and the second visit to a width draws the rows
   # the first one did. A view change cannot be judged by a Lua double alone, hence a real pty here too.
   WA_BIN="$bin" check reflow-blocks-pty node scripts/test-reflow-blocks-pty.mjs
+  # EVERY BLOCK FOLLOWS THE WIDTH (mission every-block-follows-the-width, Victor 23/11: "the create
+  # fence does not resize like all other components in the TUI once the TUI gets more width ... fix it
+  # in such a way that the next added components naturally fit TUI resize"). The list of blocks is not
+  # here: it is scripts/fixtures/block-kinds.json, which rust/wa-term/tests/block_registry.rs keeps
+  # EQUAL to the registry in rust/wa-term/src/blocks.rs - so a kind added later is measured without
+  # anyone remembering this row, and a kind missing from the registry fails that test by name. The real
+  # binary in a private tmux pty, one of every kind on screen, resized 80 -> 140 -> 60 -> 80.
+  WA_BIN="$bin" check block-resize-pty node scripts/test-block-resize-pty.mjs
   # THE TURN'S ROW IS ON SCREEN IN UNDER A SECOND OF THE ENTER (change/chat-start-guard, Victor 22/11):
   # wa chat, "hi", and the status row at once - with a roster holding a peer that never answers and a
   # provider-limits stub that takes 5 s, both of which used to be read on the path of the Enter. Measured

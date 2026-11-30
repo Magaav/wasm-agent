@@ -328,7 +328,12 @@ end
 
 do
   -- `reflow` (the host transcript, 29/10): prose stays one line per paragraph/item/quote line, so
-  -- the host wraps it at the window's width when it draws; tables are still laid out at `width`.
+  -- the host wraps it at the window's width when it draws. Since mission every-block-follows-the-width
+  -- (Victor 23/11) a TABLE is handed over the same way - cells and their natural column widths, one
+  -- marker line per row (`\1t<type>\1<aligns>\1<widths>\1<cell>...`) - because a table laid out at
+  -- the width it was written at stayed that wide in a maximised window and wrapped mid-row in a narrow
+  -- one. The BOX is drawn by the host at draw time (rust/wa-term/src/transcript.rs `table_rows`, and
+  -- `tests/table_reflow.rs` pins the box itself).
   local words = string.rep("word ", 30)
   local text = md.render(words .. "\n\n- " .. words .. "\n\n> " .. words .. "\n\n| a |\n|---|\n| b |", { width = 30, indent = "", reflow = true })
   local lines = {}
@@ -336,7 +341,21 @@ do
   ok(md.columns(lines[1]) > 30 and select(2, lines[1]:gsub("word", "")) == 30, "reflow: a paragraph is one line")
   ok(lines[3]:sub(1, 4) == "\226\128\162 " and select(2, lines[3]:gsub("word", "")) == 30, "reflow: a list item is one line")
   ok(lines[5]:sub(1, 4) == "\226\148\130 " and select(2, lines[5]:gsub("word", "")) == 30, "reflow: a quote line is one line")
-  ok(has(text, "\226\148\140"), "reflow: a table is still a box")
+  -- A table, on the transcript's own call, is its CONTENT: five marker lines (the top rule, the header,
+  -- the rule under it, one body row, the bottom rule), the column widths as the columns' OWN widths,
+  -- and the cells as text. The box comes from the host, at the width the frame has now.
+  local markers = select(2, text:gsub("\1t", ""))
+  ok(markers == 5, "reflow: a table hands over its five rows (top rule, header, rule, body, bottom rule), got " .. markers)
+  ok(has(text, "\1to\1") and has(text, "\1th\1") and has(text, "\1tm\1") and has(text, "\1tb\1") and has(text, "\1tc\1"),
+    "reflow: each row says which part of the box it is")
+  -- The header row names its column's alignment and its natural width, then the cell: `\1th\1l\11\1a`.
+  -- (The width is concatenated: `\11` in a Lua string is ONE escape, the byte 11, not `\1` and `1`.)
+  ok(has(text, "\1th\1l\1" .. "1" .. "\1a"), "reflow: a column travels as its alignment and its own natural width")
+  ok(not has(text, "\226\148\140"), "reflow: and the box is NOT drawn where the text is made")
+  -- The plain rendering (a log, a pipe) still gets its box here, because there is no host to draw it.
+  local plain_box = md.render("| a | b |\n|---|---|\n| 1 | 2 |", { width = 30, indent = "" })
+  ok(has(plain_box, "\226\148\140") and has(plain_box, "\226\148\148"),
+    "without reflow the box is drawn here, both corners")
   local wrapped = md.render(words, { width = 30, indent = "" })
   ok(select(2, wrapped:gsub("\n", "")) > 0, "without reflow the paragraph is wrapped as before")
 end

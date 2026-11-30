@@ -12,10 +12,18 @@
 -- terminal - including the NO_COLOR path, which is the same rows with no escape written into them.
 --
 -- The rows are shaped as a card (top bar, body bar, bottom bar), the same frame
--- lua/core/markdown.lua draws for a fence and rust/wa-term/src/transcript.rs keeps whole: a body row
--- is cut inside the border rather than wrapped to column 0, which is what "survives a narrow width
--- and a resize" means here - the wrapping happens where the text is made, at the width the view has
--- now.
+-- lua/core/markdown.lua draws for a fence.
+--
+-- WHO CUTS A ROW, and the one rule this file must keep (Victor 23/11): on the transcript's own call
+-- (`opts.reflow`) every row is handed over WHOLE - no padding, no cut - and the HOST cuts and pads it
+-- at the width it draws the frame at, per frame, so the card follows the window in both directions
+-- (rust/wa-term/src/transcript.rs). A row cut here is cut for good: a maximised window showed the
+-- card's code stopping at the old width with empty space to its right, and a shrunk one cut it a
+-- second time, around a continuation row that had lost its bar. The padding is the same defect from
+-- the other side - a row padded to a width is a row that HOLDS that width.
+--
+-- The plain rendering (a log, a captured run, `opts.reflow` absent) has no host to cut it, so it keeps
+-- cutting and padding here: the same rule markdown.lua's fences follow.
 --
 -- The model's context is unchanged: none of this is in a tool result. It is rendered from the
 -- session's own change record after the call returned.
@@ -161,7 +169,9 @@ end
 
 -- The rows of one file's change. change is {path, before, after} with the two texts already loaded;
 -- opts.width is the cells available for a whole row, border included, and opts.cwd/opts.home/opts.node
--- name the change the way the heading says it.
+-- name the change the way the heading says it. opts.reflow hands every row over whole to a host that
+-- cuts it at draw time (see the note at the top of this file); without it the rows are cut and padded
+-- to opts.width here, for a log with no host.
 --
 -- Every row carries lead (the border, ONE line number and the marker), and then either code (the text,
 -- padded to the width with spaces so a band covers the whole row) or parts (coloured pieces of one
@@ -189,8 +199,14 @@ function M.rows(change, opts)
   -- One number, not two (Claude Code's): the new number for a context or an added row, the old one for
   -- a removed row - the number the line has, or had, in a file a reader can open.
   local lead_cells = 2 + digits + 3
+  -- Whether every row goes to a host that cuts it at draw time. When it does, a row has no room to
+  -- fill and no width to hold: it is its content, however long, and the host gives it the width of the
+  -- frame it draws.
+  local reflow = opts.reflow == true
   -- The room the CODE has: the whole row is exactly `width` cells, so a band and a border end together.
-  local room = math.max(8, width - lead_cells)
+  local room = reflow and math.huge or math.max(8, width - lead_cells)
+  -- What fills a row out to `room`: no spaces at all when the host pads the row itself.
+  local function fill(used) if reflow then return "" end return string.rep(" ", math.max(0, room - used)) end
   -- The fence language the row tokens are coloured as, from the file name: the set
   -- markdown.scan_code knows, and empty when it knows none (the row is then plain, never guessed).
   local lang = tostring(change.path or ""):match("%.([%w_]+)$") or ""
@@ -209,10 +225,9 @@ function M.rows(change, opts)
         used, take = used + cells, take + size
       end
       local chunk, rest = text:sub(1, take - 1), text:sub(take)
-      local left = math.max(0, room - cells_of(chunk))
       rows[#rows + 1] = { kind = "body", op = band,
         lead = (first and lead or string.rep(" ", lead_cells)),
-        code = (chunk:gsub("\27%[[%d;]*m", "")) .. string.rep(" ", left),
+        code = (chunk:gsub("\27%[[%d;]*m", "")) .. fill(cells_of(chunk)),
         role = role, band = band, marker = first and marker or " ", lang = lang }
       text, first = rest, false
     until text == ""
@@ -234,7 +249,8 @@ function M.rows(change, opts)
       if last > 0 then kept[#kept + 1] = { text = text:sub(1, last), role = part.role } end
       if used >= room then break end
     end
-    if used < room then kept[#kept + 1] = { text = string.rep(" ", room - used) } end
+    local pad = fill(used)
+    if pad ~= "" then kept[#kept + 1] = { text = pad } end
     rows[#rows + 1] = { kind = "body", lead = lead, parts = kept, lang = lang }
   end
 
@@ -249,7 +265,7 @@ function M.rows(change, opts)
       end
       local chunk, rest = text:sub(1, take - 1), text:sub(take)
       rows[#rows + 1] = { kind = "body", lead = lead, lang = lang,
-        code = chunk .. string.rep(" ", math.max(0, room - cells_of(chunk))), role = role }
+        code = chunk .. fill(cells_of(chunk)), role = role }
       text, lead = rest, string.rep(" ", lead_cells)
     end
   end
@@ -306,7 +322,10 @@ function M.rows(change, opts)
   rows[#rows + 1] = { kind = "close", lead = "\226\148\148\226\148\128", role = "mdCodeBlockBorder" }
   -- `body` is the span of rows that IS the diff (1-based, inclusive). The view hands it to the host, so
   -- the host's fold can keep the frame, the heading and the counts and fold only the code in between.
-  return { rows = rows, added = added, removed = removed, hidden = hidden, width = width,
+  -- `width` is NOT returned: a card has no width of its own. It returns what it HOLDS - the rows
+  -- (content, unpadded and uncut), the counts, the span of the body - and the host draws it at the
+  -- width it has now.
+  return { rows = rows, added = added, removed = removed, hidden = hidden, reflow = reflow,
     body = { from = from, to = to } }
 end
 

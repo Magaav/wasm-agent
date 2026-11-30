@@ -815,14 +815,14 @@ end
 -- rows come from the same renderer a write/edit uses (lua/core/diff_view.lua), so the frame, the
 -- line numbers and the widths are one rule. Bounded twice: the snapshot caps how many files are
 -- read (lua/core/bash_changes.lua), and this caps how many rows each file shows.
-function M.bash_changes_block(event, width, live)
+function M.bash_changes_block(event, width, live, reflow)
   local files = type(event) == "table" and type(event.files) == "table" and event.files or {}
   local refused = type(event) == "table" and type(event.refused) == "table" and event.refused or {}
   if #files == 0 and #refused == 0 then return nil, "no_changes" end
   local out, cards = {}, {}
   for _, file in ipairs(files) do
     local lines, _, body = M.diff_block({ path = file.path, before_text = file.before_text,
-      after_text = file.after_text, deleted = file.deleted }, width, live)
+      after_text = file.after_text, deleted = file.deleted }, width, live, reflow)
     if lines then
       -- One blank row between two cards of the same block: a command that changed three files is
       -- three cards, and glued together they read as one (Victor 23/11).
@@ -891,7 +891,7 @@ function M.place(which)
   if which == "cwd" then return place_cache.cwd end
   return place_cache.home, place_cache.cwd
 end
-function M.diff_block(change, width, live)
+function M.diff_block(change, width, live, reflow)
   if type(change) ~= "table" then return nil, "no_change" end
   -- Two texts may arrive already read (a shell command change, lua/core/bash_changes.lua): then
   -- they ARE the diff, and the content addresses are not consulted at all.
@@ -903,7 +903,8 @@ function M.diff_block(change, width, live)
   end
   if before == nil then return nil, tostring(after or "no_text") end
   local block = diff_view.rows({ path = change.path, before = before, after = after,
-    deleted = change.deleted }, { width = width, cwd = M.place("cwd"), home = M.place("home"), node = change.node })
+    deleted = change.deleted }, { width = width, reflow = reflow == true,
+    cwd = M.place("cwd"), home = M.place("home"), node = change.node })
   local out = {}
   for _, row in ipairs(block.rows) do
     if row.kind == "open" or row.kind == "close" then
@@ -934,9 +935,20 @@ function M.diff_block(change, width, live)
       -- is the row's own change sign, not frame decoration). The border glyph stays the border's,
       -- the number and the marker take the row's own role, and the band goes under both.
       local border, rest = row.lead:sub(1, 3), row.lead:sub(4)
-      out[#out + 1] = paint(border, { "mdCodeBlockBorder", band }, live)
+      local row_text = paint(border, { "mdCodeBlockBorder", band }, live)
         .. paint(rest, { row.role or "text", band }, live)
         .. (#painted > 0 and table.concat(painted) or paint(body, base, live))
+      -- A BAND ROW IS STORED WHOLE, behind the band's own rest-of-row fill (the `\1b<fill>\1` marker,
+      -- rust/wa-term/src/transcript.rs `band_row`): the host cuts it by CELLS at the width it draws the
+      -- card at and paints the rest of the row with that fill, so the band ends where the window ends
+      -- and not where the window ended when the line was written (Victor 23/11: the card kept the old
+      -- width). A row with no band has nothing to fill: it is content too, and the host's card frame
+      -- gives it the bar and the cut.
+      if reflow == true and band then
+        out[#out + 1] = "\1b" .. (STYLE[band] or "") .. "\27[K" .. "\1" .. row_text
+      else
+        out[#out + 1] = row_text
+      end
     end
   end
   -- The span of rows that IS the diff (1-based inside out), for the host's fold; nil for a card with
@@ -3160,8 +3172,23 @@ function METHODS:flush_call()
   if pending.shown then return end
   pending.shown = true
   self:topic(true)
-  self:line(paint(DOT, "muted", self.live) .. " " .. self:call_heading(pending.label, pending.inside))
+  self:line(self:oneline(paint(DOT, "muted", self.live) .. " " .. self:call_heading(pending.label, pending.inside)))
   self:topic(false)
+end
+
+-- A ROW THAT IS ONE ROW BY CONSTRUCTION, handed to the host to clip at the width it draws at: the
+-- marker \1c\1 (rust/wa-term/src/transcript.rs, `blocks::status`, drawn through `clip_row`). A row
+-- clipped HERE is clipped for good - a maximised window kept a tool call's heading cut at the old width
+-- with an ellipsis in the middle of it (measured 23/11, mission every-block-follows-the-width) - and a
+-- row clipped at DRAW time shows more of itself the wider the window is, while its HEIGHT stays one row
+-- (which is what a row rewritten in place every quarter second needs). A view with no host has nothing
+-- to clip it later, so it clips here, at this frame's width.
+function METHODS:oneline(text)
+  -- ONE row means one row: the same whitespace collapse `clip` does, so a value that carried a newline
+  -- can never make the row two.
+  local flat = tostring(text or ""):gsub("%s+", " ")
+  if self:transcript() then return "\1c\1" .. flat end
+  return clip(flat, self.limit)
 end
 
 function METHODS:call_heading(label, inside)
@@ -3457,7 +3484,10 @@ function METHODS:event(event)
     -- red, as Claude Code does); until then the status line names the call.
     self:commentary_flush()
     self:flush_call()
-    local label, inside = M.tool_title(event.name, event.arguments, self.limit - 4)
+    -- The heading is a STATUS row: the host clips it at the width it draws at, so the whole command
+    -- travels and a wider window reads more of it (METHODS:oneline). Without a transcript the title is
+    -- clipped here, where this frame's width is known.
+    local label, inside = M.tool_title(event.name, event.arguments, self:transcript() and math.huge or self.limit - 4)
     self.pending = { name = event.name or "?", started = self.now(), label = label, inside = inside,
       arguments = event.arguments }
     -- A call that outlasts a couple of seconds says what it is doing **inside its own block**: the
@@ -3507,7 +3537,7 @@ function METHODS:event(event)
 -- of what the tool returned, so the model's context never carries a line of it.
   elseif kind == "bash_changes" then
     -- What the command changed, as its own block: the result above it is the tool's own output.
-    local lines, _, cards = M.bash_changes_block(event, self.limit, self.live)
+    local lines, _, cards = M.bash_changes_block(event, self.limit, self.live, self:transcript())
     if lines then
       self:topic(true)
       self:card_mark(cards)
@@ -3515,7 +3545,7 @@ function METHODS:event(event)
       self:topic(false)
     end
     return  elseif kind == "change" then
-    local lines, why, body = M.diff_block(event, self.limit, self.live)
+    local lines, why, body = M.diff_block(event, self.limit, self.live, self:transcript())
     if lines then
       self:topic(true)
       if body then self:card_mark({ body }) end
@@ -3531,7 +3561,7 @@ function METHODS:event(event)
     -- When it did not, the reader gets one honest row saying what ran where, never silence.
     if type(event.before_text) == "string" and type(event.after_text) == "string" and event.ok ~= false then
       local lines, _, body = M.diff_block({ path = event.path, before_text = event.before_text,
-        after_text = event.after_text, node = event.node }, self.limit, self.live)
+        after_text = event.after_text, node = event.node }, self.limit, self.live, self:transcript())
       if lines then
         self:topic(true)
         if body then self:card_mark({ body }) end
@@ -3597,10 +3627,10 @@ function METHODS:event(event)
     -- one, and let the first real write take the live progress line down - the result is what the row
     -- under the heading says now.
     if pending.block then
-      self:tool_head(paint(DOT, ok and "success" or "error", self.live) .. " " .. self:call_heading(pending.label, pending.inside))
+      self:tool_head(self:oneline(paint(DOT, ok and "success" or "error", self.live) .. " " .. self:call_heading(pending.label, pending.inside)))
     else
       self:topic(true)
-      self:line(paint(DOT, ok and "success" or "error", self.live) .. " " .. self:call_heading(pending.label, pending.inside))
+      self:line(self:oneline(paint(DOT, ok and "success" or "error", self.live) .. " " .. self:call_heading(pending.label, pending.inside)))
     end
     -- The script of a code-mode call, where the block was not opened when the call started (the plain
     -- layout, and a transcript with no live row): the heading is on screen now, the script goes under
@@ -3623,7 +3653,10 @@ function METHODS:event(event)
         if text:sub(1, 1) == "+" then style = "toolDiffAdded"
         elseif text:sub(1, 1) == "-" then style = "toolDiffRemoved"
         elseif text:sub(1, 2) == "@@" then style = "toolDiffContext" end
-        self:write((index == 1 and lead or "") .. paint(M.clip(text, self.limit - 2), style, self.live) .. "\n")
+        -- A preview line is ONE row by construction (METHODS:oneline): the host clips it at the width
+        -- it draws at, so a wider window shows more of the output instead of the ellipsis measured at
+        -- the width the row was written at (Victor 23/11, mission every-block-follows-the-width).
+        self:write((index == 1 and lead or "") .. paint(self:oneline(text), style, self.live) .. "\n")
       end
       if hidden > 0 then
         self:write(paint("\226\128\166 +" .. hidden .. " lines (/console shows all)", "dim", self.live) .. "\n")
