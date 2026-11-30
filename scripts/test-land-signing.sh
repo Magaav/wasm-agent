@@ -257,6 +257,29 @@ absent "$out" "release_not_signed" "the refusal names the cause, not the hole a 
 [ "$(sha "$WORK/release/SHA256SUMS.sig")" = "$sig_before" ] || fail "the refusal rewrote the signature it refused"
 [ -f "$WORK/release/SHA256SUMS.sig.stale" ] && fail "a --publish run moved a signature aside (that is the build-host case)"
 ok
+# ---- 5b. a run that SIGNS ITSELF replaces a signature over other sums (30/11) ----------------------------
+# The release lane signs with the vault (no deferral) and reuses its bundle directory: the first build after a run
+# of covered commits found the previous build's signature and refused with signature_stale, although it was about
+# to sign the new sums itself. Without deferral the old signature is moved aside by name and the run goes on to
+# sign; with no vault here, that signing refuses (release_not_signed) and nothing is published - the stale
+# signature never ships, and it no longer stops the run before its own signing.
+rm -rf "$WORK/release-own"; cp -a "$WORK/release" "$WORK/release-own"
+# The previous build's signature: a true signature, over sums that are not this set's.
+printf 'another build\n' > "$WORK/other-sums"
+"$WORK/bin/sign-fixture" "$WORK/other-sums" "$WORK/release-own/SHA256SUMS.sig" >/dev/null || fail "could not sign the other build's sums"
+# The directory's sums are that build's too, so this run writes its own (the lane's case: a new build's bytes).
+printf '%s  wa-from-another-build\n' "$(printf x | sha256sum | cut -d' ' -f1)" >> "$WORK/release-own/SHA256SUMS"
+out="$(env -u WA_RELEASE_SIGN_DEFER -u WA_VAULT_ADMIN_TOKEN -u WA_VAULT_ADMIN_TOKEN_FILE WA_PUBLISH_RUNNER=true \
+  bash "$PUBLISH" --repo "$fixture" --target-dir "$WORK/target" --from "$built" --out "$WORK/release-own" --target "$TRIPLE" --local 2>&1)"
+status=$?
+contains "$out" "signature_replaced:" "a run that signs itself names the old signature it moves aside"
+absent "$out" "signature_stale:" "and does not refuse over a signature it is about to replace"
+contains "$out" "release_not_signed" "with no vault, its own signing refuses by name"
+[ "$status" != 0 ] || fail "a run whose signing failed answered 0"
+[ -f "$WORK/release-own/SHA256SUMS.sig" ] && fail "the old signature is still beside the new sums"
+[ -f "$WORK/release-own/SHA256SUMS.sig.stale" ] || fail "the old signature was not kept aside as .sig.stale"
+absent "$(cat "$WORK/gh-called" 2>/dev/null || true)" "release-own" "nothing from that run was uploaded"
+ok
 # Back to the set that was signed - only the payload and the manifest this case changed are put back.
 cp -f "$WORK/wa-$TRIPLE-$SHORT.before" "$built/wa-$TRIPLE-$SHORT"
 sed -i "s|^$TRIPLE .*|$(row_of "$built")|" \
