@@ -370,7 +370,7 @@ function presenceOf(db, owner) {
   } catch { return null; }
 }
 
-export function resolveOwner({owner, ledger, ownerMaxAge = 900, env = process.env, allowDeploy = false} = {}) {
+export function resolveOwner({owner, ledger, ownerMaxAge = 900, env = process.env, allowDeploy = false, allowHealth = false} = {}) {
   const marker = env.WASM_AGENT_SESSION_ID || env.WA_SESSION_ID;
   if (marker) {
     if (owner && owner !== marker) {
@@ -383,6 +383,14 @@ export function resolveOwner({owner, ledger, ownerMaxAge = 900, env = process.en
   // with `deploy_pin_failed: owner_required` (measured 2026-11-11 02:07 on wasm_the_first), so the pin
   // takes the machine's own identity - distinct from any session id, so a row it holds can never be
   // read as a person's claim.
+  // THE HEALTH ACTOR (five-lanes step 3, 30/11): scripts/factory-health.sh reverts a landing that turned a row red,
+  // with no harness session - the machine's own identity, like a deploy pin, and accepted for exactly one kind of
+  // branch (factory/revert-<sha12>, which commandLand marks allowHealth). Anywhere else the name is refused.
+  const healthId = `health@${hostName()}`;
+  if (owner === healthId) {
+    if (allowHealth) return {id: healthId, source: 'health', evidence: {host: hostName(), boot: bootId(), pid: process.pid}};
+    throw new QueueError(`owner_health_scope: ${healthId} lands factory/revert-<sha12> branches only (scripts/factory-health.sh)`, 75, 'owner_health_scope');
+  }
   const deployId = `deploy@${hostName()}`;
   if (allowDeploy && (!owner || owner === deployId)) {
     return {id: deployId, source: 'deploy', evidence: {host: hostName(), boot: bootId(), pid: process.pid}};

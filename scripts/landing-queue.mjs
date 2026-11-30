@@ -126,6 +126,20 @@ const releaseTargetOf = line => RELEASE_TARGETS.find(target => String(line).incl
 // is the commit, and the canonical checkout belongs to the next landing as soon as the row is finished. One
 // target dir for every such publish (warm after the first, and never the one the ship checks compile in).
 export const PUBLISH_TARGET_DIR = process.env.WA_PUBLISH_TARGET_DIR || path.join(os.homedir(), '.wasm-agent', 'build', 'target', 'publish-node');
+// THE FULL SUITE BESIDE THE TRAIN (five-lanes step 3): every landing starts scripts/factory-health.sh detached, at
+// nice 19. It measures the newest tip once (a flock: a run already going measures whatever is newest when it
+// ends), and reverts through this queue a landing that turned a row red. The fixtures and WA_FACTORY_HEALTH=0 skip it.
+function startHealth({canonical, say}) {
+  if (process.env.WA_LANDING_FIXTURE === '1' || process.env.WA_FACTORY_HEALTH === '0') return;
+  const script = path.join(canonical, 'scripts', 'factory-health.sh');
+  if (!fs.existsSync(script)) return;
+  try {
+    const child = spawn('nice', ['-n', '19', 'bash', script, '--repo', canonical], {cwd: canonical, detached: true, stdio: 'ignore'});
+    child.unref();
+    say(`health started beside the train (pid ${child.pid}; <git dir>/wa-factory/health.log)`);
+  } catch (error) { say(`health not started: ${error.message}`); }
+}
+
 function publishBeside({canonical, commit, dir}) {
   const root = path.join(dir, 'publish', commit.slice(0, 12));
   const remove = () => { git(canonical, ['worktree', 'remove', '--force', root]); try { fs.rmSync(root, {recursive: true, force: true}); } catch {} };
@@ -1256,6 +1270,8 @@ async function commandLand(options) {
   }
   options.ship = !options.checks;
   if (options.ship) options.checks = SHIP_CHECK;
+  // A health revert (scripts/factory-health.sh) may be landed by the machine's health identity; nothing else may.
+  options.allowHealth = /^factory\/revert-[0-9a-f]{12}$/.test(options.branch);
   // --dry-run merges and pushes nothing, so it stays open to everyone (and is how a worker checks its own branch).
   if (!options.dryRun) requireTheLane('land', options);
   const {repo, canonical, dir, db} = open(options);
@@ -1564,6 +1580,7 @@ async function commandLand(options) {
     logRow(db, id, 'published', `${release.state} in ${release.seconds}s`);
     say(`#${id} release ${describeRelease(release)} in ${release.seconds}s`);
     for (const warning of releaseVerdict({id, branch: options.branch, landed_at: now(), commit: merged, release}).warnings) say(warning);
+    startHealth({canonical, say: line => say(`#${id} ${line}`)});
     return {id, granted: true, merged, pushed: true, rerun, release};
   } catch (error) {
     // An error that is not already a terminal state leaves the claim abandoned, never silently held.

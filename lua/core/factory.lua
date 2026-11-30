@@ -237,6 +237,14 @@ function M.collect(opts)
   -- The factory's own items (<repo>/.git/wa-factory/items.tsv, written by scripts/ship-check.sh and fast.sh): what a
   -- ship did NOT charge to a branch - flaky rows, rows already red on main, the suite past its budget.
   if repo then report.items = M.items(M.read(repo .. "/.git/wa-factory/items.tsv") or "", now) end
+  -- The last thing health said (scripts/factory-health.sh writes one line per step).
+  if repo then
+    local last
+    for line in tostring(M.read(repo .. "/.git/wa-factory/health.log") or ""):gmatch("[^\n]+") do
+      if line:find(" factory%-health: ") then last = line end
+    end
+    report.health = last
+  end
   -- Update and install keep no timing record yet (five-lanes step 2 measures them).
   report.lanes.update = { measured = false }
   report.lanes.install = { measured = false }
@@ -304,6 +312,8 @@ function M.render(report)
     out[#out + 1] = "         not charged (24h): flaky " .. list(items.flaky) .. "; main-red " .. list(items["main-red"])
       .. "; suite past budget " .. tostring(items["suite-budget"]) .. "x"
   end
+  out[#out + 1] = "health   " .. (report.health and report.health:gsub("^%S+ factory%-health: ", ""):sub(1, 110)
+    or "never run (wa factory health; every landing starts it)")
   local deploy = L.deploy or {}
   out[#out + 1] = deploy.measured and string.format("deploy   last %d s to %s, %s (target %d s)  %s",
     deploy.seconds, tostring(deploy.node), tostring(deploy.state), t.deploy.seconds, ago(now, deploy.at))
@@ -317,10 +327,28 @@ function M.render(report)
   return table.concat(out, "\n")
 end
 
+-- `wa factory health`: start scripts/factory-health.sh beside everything (detached, nice 19): the full suite on
+-- the newest main, then confirm / bisect / revert a landing that turned a row red. Every landing starts it too;
+-- this is the by-hand door. It answers at once and names the log.
+function M.health(repo)
+  repo = repo or M.repo()
+  if not repo then io.stderr:write("wa factory health: no checkout (name one with --repo or WA_FACTORY_REPO)\n"); return 2 end
+  local q = function(s) return "'" .. tostring(s):gsub("'", "'\\''") .. "'" end
+  local r = M.run("setsid -f nice -n 19 bash " .. q(repo .. "/scripts/factory-health.sh") .. " --repo " .. q(repo)
+    .. " >/dev/null 2>&1 < /dev/null; echo started")
+  if not r or r.code ~= 0 then io.stderr:write("wa factory health: could not start: " .. tostring(r and r.stderr) .. "\n"); return 1 end
+  print("health started beside the train; follow " .. repo .. "/.git/wa-factory/health.log")
+  return 0
+end
+
 function M.cli(args)
   local verb = args[2] or "status"
+  if verb == "health" then
+    local repo = (args[3] == "--repo") and args[4] or nil
+    return M.health(repo)
+  end
   if verb ~= "status" then
-    io.stderr:write("usage: wa factory status [--json] [--repo <checkout>]\n")
+    io.stderr:write("usage: wa factory status [--json] [--repo <checkout>] | wa factory health [--repo <checkout>]\n")
     return 2
   end
   local opts, as_json = {}, false

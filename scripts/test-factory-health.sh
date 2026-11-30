@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# scripts/factory-health.sh on a fixture repo: three landings, the second breaks row x; row y is red in the full
+# run but mixed alone. Health must confirm x, bisect to the second landing, revert it through the (stub) queue,
+# record y as flaky and revert nothing for it, and measure each tip once. Seconds, no node, no suite.
+set -uo pipefail
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+n=0; ok() { if eval "$1"; then n=$((n + 1)); echo "ok - $2"; else echo "FAIL $2"; echo "--- health.log"; cat "$REPO/.git/wa-factory/health.log" 2>/dev/null; exit 1; fi; }
+g() { git -C "$REPO" -c user.name=t -c user.email=t@t "$@"; }
+git init -q --bare "$T/origin.git" -b main
+REPO="$T/canonical"; git clone -q "$T/origin.git" "$REPO" 2>/dev/null
+echo base > "$REPO/README"; g add -A; g commit -qm base; g push -q origin HEAD:main
+land() { # name file -> a first-parent landing (merge --no-ff), pushed
+  g checkout -q -b "$1" main; echo "$1" > "$REPO/$2"; g add -A; g commit -qm "$1"; g checkout -q main
+  g merge -q --no-ff -m "merge($1)" "$1"; g push -q origin main; }
+cat > "$T/measure" <<'EOF'
+#!/usr/bin/env bash
+# sha out: x is red where the tree has a file named broken; y is red in the full run once l3 landed (file c).
+f=''; git -C "$REPO" cat-file -e "$1:c" 2>/dev/null && f='{"row":"y","section":"checks"}'
+git -C "$REPO" cat-file -e "$1:broken" 2>/dev/null && f='{"row":"x","section":"lua"}'"${f:+,$f}"
+printf '{"sha":"%s","failed":[%s]}\n' "$1" "$f" > "$2"
+EOF
+cat > "$T/row" <<'EOF'
+#!/usr/bin/env bash
+# tree section name: x red where broken exists; y alternates red/green (flaky).
+echo "$1 $3 $(git -C "$1" rev-parse HEAD)" >> "$T/row-calls"
+case "$3" in
+  x) [ -f "$1/broken" ] && exit 1; exit 0 ;;
+  y) c=$(cat "$T/y" 2>/dev/null || echo 0); echo $((c + 1)) > "$T/y"; [ $((c % 2)) = 0 ] && exit 1; exit 0 ;;
+esac
+EOF
+printf '#!/usr/bin/env bash\necho "$1" >> "%s/landed"\n' "$T" > "$T/land"
+chmod +x "$T/measure" "$T/row" "$T/land"
+export REPO T WA_HEALTH_MEASURE="$T/measure" WA_HEALTH_ROW="$T/row" WA_HEALTH_LAND="$T/land" WA_HEALTH_REPO="$REPO"
+H() { bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$T/out" 2>&1; }
+ITEMS="$REPO/.git/wa-factory"
+
+H; ok '[ $? = 0 ] && grep -q "first measurement recorded" "$T/out"' 'the first run records main and compares nothing'
+H; ok 'grep -q "already measured" "$T/out"' 'a tip is measured once'
+land l1 a; land l2 broken; m2=$(g rev-parse HEAD); land l3 c; tip=$(g rev-parse HEAD)
+H; rc=$?
+ok '[ "$rc" = 0 ]' "the run that acts exits 0 (rc $rc)"
+ok 'grep -qP "\treverted\tx\t${m2:0:12} reverted by factory/revert-${m2:0:12}" "$ITEMS/items.tsv"' 'x is bisected to the landing that broke it and reverted'
+ok '[ "$(cat "$T/landed")" = "factory/revert-${m2:0:12}" ]' 'the revert goes through the queue as a branch, once'
+ok '! git -C "$REPO" cat-file -e "factory/revert-${m2:0:12}:broken" 2>/dev/null && git -C "$REPO" cat-file -e "factory/revert-${m2:0:12}:c"' 'the revert removes only that landing (l3 stays)'
+ok '[ "$(git -C "$REPO" rev-parse "factory/revert-${m2:0:12}^")" = "$tip" ]' 'the revert is a new commit on the tip, never a rewrite'
+ok 'git -C "$REPO" log -1 --format=%an%n%B "factory/revert-${m2:0:12}" | grep -q "first landing on main.s first-parent line"' 'the revert says why, in its message'
+ok 'grep -qP "\tflaky\ty\t" "$ITEMS/items.tsv" && ! grep -q "revert-.*y" "$T/landed"' 'y, mixed alone, is a flaky item and nothing is reverted for it'
+calls=$(grep -c " x " "$T/row-calls")
+ok '[ "$calls" -le 5 ]' "the bisect runs x at most 5 times for 3 landings ($calls)"
+ok '[ "$(jq -r .sha "$ITEMS/health.json")" = "$tip" ]' 'the measured tip is recorded'
+ok '[ -z "$(git -C "$REPO" worktree list --porcelain | grep -c health-tree | grep -v ^0)" ]' 'the bisect tree is removed'
+# The queue's side: the health identity lands factory/revert-<sha12> and nothing else.
+scope=$(cd "$ROOT" && node --input-type=module -e '
+import {resolveOwner, hostName} from "./scripts/lib/landing-queue.mjs";
+const id = "health@" + hostName();
+const ok = resolveOwner({owner: id, allowHealth: true});
+let refused = ""; try { resolveOwner({owner: id}); } catch (e) { refused = e.code || e.message; }
+console.log(ok.id === id && ok.source === "health" ? "accepted" : "wrong", refused);' 2>&1)
+ok '[ "$scope" = "accepted owner_health_scope" ]' "health@<host> lands a revert branch and is refused anywhere else ($scope)"
+ok 'grep -q "options.allowHealth = /^factory\\\\/revert-\[0-9a-f\]{12}\$/" "$ROOT/scripts/landing-queue.mjs"' 'and only factory/revert-<sha12> marks a landing allowHealth'
+echo "factory health: $n checks passed"
