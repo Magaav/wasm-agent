@@ -55,6 +55,11 @@ M.commands = {
     usage = "/undo",
     hint = "put back the last file change this session recorded: here, or on the node that holds the file",
   },
+  {
+    name = "/redo",
+    usage = "/redo",
+    hint = "apply that change again after an undo: here, or on the node that holds the file",
+  },
   { name = "/wake", usage = "/wake cancel <id>", hint = "cancel one pending self-wake" },
   { name = "/vault", usage = "/vault <name> <value>", hint = "store a key as <name>.key: the agent uses it by name, never sees it" },
   {

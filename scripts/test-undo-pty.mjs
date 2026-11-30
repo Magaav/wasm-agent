@@ -11,8 +11,14 @@
 //   * `/undo` prints what it put back, naming the file, the machine and the VERSION (the recorded text's
 //     own sha256), and the file on disk is byte-for-byte what it was before turn 2, with that version;
 //   * `/undo` never reaches the model: the fixture's request count does not move when it is typed;
-//   * a second `/undo` refuses BY NAME (`version_moved`) instead of restoring over the reader's state,
-//     and changes nothing.
+//   * a second `/undo` ANSWERS that the last change is already put back (`nothing_to_undo`) instead of
+//     refusing something that went wrong, and changes nothing (mission undo-polish: the base said
+//     `refused (version_moved)`, which is true and reads like a failure);
+//   * `/redo` brings the edit back, naming the version the file now holds, and never reaches the model.
+//
+// THE WINDOW IS 60 COLUMNS ON PURPOSE (mission undo-polish): the answer row carries a path, and a row that
+// puts the version - the one fact it exists for - at the end loses it in a narrow terminal. So the answer
+// is read as a BLOCK of rows at 60 columns, and the version, the node and the file have to be in it.
 //
 // Isolation is scripts/test-chat-start-pty.mjs's: tmux on a private socket (-L), `env -i` plus an
 // allow-list (no rendezvous, no relay, no vault), a scratch HOME that REFUSES to be the real
@@ -49,12 +55,12 @@ if (!SCRATCH_ROOT) {
   console.error('undo-pty: no scratch root outside ' + REAL_HOME + '; refusing to run');
   process.exit(2);
 }
-// THE ANSWER ROW HAS TO FIT ON THE SCREEN. The chat CLIPS a row to the terminal width, and the check
-// that the restored version is named reads ONE row: a longer scratch path (fast.sh's TMPDIR is
-// ~/.wa-scratch/wa-fast-XXXX/tmp, some thirty characters deeper than /tmp) pushed "version <hex>" off
-// the clipped row, and both /undo rows failed in every fast.sh run while passing by hand. So: 200
-// columns, not 110, and the shortest scratch name this root allows. Nothing the rows check is loosened -
-// the same version, on the same row, with room to be read.
+// THE ANSWER IS READ AS A BLOCK, AND THE WINDOW IS NARROW. Measured (mission undo-polish): at 110 columns
+// a longer scratch path (fast.sh's TMPDIR is ~/.wa-scratch/wa-fast-XXXX/tmp, some thirty characters
+// deeper than /tmp) put "version <hex>" on the row BELOW the one the check read, and both /undo rows
+// failed in every fast.sh run while passing by hand. The terminal wraps a long row rather than losing it,
+// so nothing is missing - only split - and the honest check reads the whole answer block. At 60 columns
+// the split is guaranteed, so the block read is exercised on every run instead of only on a deep TMPDIR.
 const WORK = fs.mkdtempSync(path.join(SCRATCH_ROOT, 'wu-'));
 const HOME = path.join(WORK, 'home');
 fs.mkdirSync(HOME, {recursive: true});
@@ -139,7 +145,8 @@ const ENV = {
   WASM_AGENT_PROVIDER_RETRIES: '0',
   WA_SKIP_UPDATE_CHECK: '1',
   WASM_AGENT_CLI_OPENING: 'off',
-  COLUMNS: '200',
+  // 60, not 200: the point of this row is that the answer survives a NARROW terminal.
+  COLUMNS: '60',
   LINES: '34',
 };
 
@@ -169,6 +176,31 @@ async function waitFor(predicate, label, timeout = 45000) {
   }
 }
 const screen = () => capture().join('\n');
+// THE ANSWER BLOCK. A command's answer is a run of rows that starts with its own verb ("undo:", "redo:")
+// and ends before the next prompt. Read as a block, a wrap costs nothing; read as one row it lost the
+// version. `glued` puts back the characters a mid-word wrap split, `spaced` keeps the words apart.
+function answerBlock(needle) {
+  const rows = capture();
+  const start = rows.findIndex(row => row.includes(needle));
+  if (start < 0) return null;
+  const block = [];
+  for (let i = start; i < rows.length && block.length < 4; i += 1) {
+    const row = rows[i];
+    if (i > start && (row.trim() === '' || /^\s*(Type a message|> )/.test(row))) break;
+    block.push(row);
+  }
+  return block;
+}
+// A wrapped answer is drawn inside the chat's bordered card: the card pads every row on the left and
+// draws its own right border where the text breaks (".../wa-fa|" then "  st-4Wiayh/..."). The border
+// and the padding are the frame, not the text - measured in a fast.sh run, whose scratch path is deep
+// enough to split the path twice. So a row's frame is removed and its left padding trimmed before the
+// rows are put back together: `glued` rejoins a path (no separator, nothing lost), `spaced` keeps the
+// words of a sentence apart (a wrap at a space dropped the space, a wrap inside a word did not).
+const FRAME = /[─-╿]/g;
+const contentOf = block => block.map(row => row.replace(FRAME, '').trimStart());
+const gluedOf = block => contentOf(block).join('');
+const spacedOf = block => contentOf(block).join(' ').replace(/\s+/g, ' ').trim();
 const fileText = () => (fs.existsSync(TARGET) ? fs.readFileSync(TARGET, 'utf8') : null);
 
 let started = false;
@@ -182,7 +214,7 @@ try {
     BIN, '--db', path.join(WORK, 'ledger.db'), 'chat',
   ].join(' ');
   tmux(['kill-server']);
-  const launch = tmux(['new-session', '-d', '-s', SESSION, '-x', '200', '-y', '34', '-c', WORK, command]);
+  const launch = tmux(['new-session', '-d', '-s', SESSION, '-x', '60', '-y', '34', '-c', WORK, command]);
   if (launch.status !== 0) throw new Error('tmux could not start the session: ' + launch.stderr);
   started = true;
 
@@ -205,13 +237,17 @@ try {
   const requestsBeforeUndo = requests;
   const rowsBefore = capture().length;
   tmux(['send-keys', '-t', SESSION, '/undo', 'Enter']);
-  const answer = await waitFor(() => capture().find(row => row.includes('undo:')), 'the undo answer');
+  const answerRows = await waitFor(() => answerBlock('undo:'), 'the undo answer');
+  const answer = gluedOf(answerRows);
+  const answerWords = spacedOf(answerRows);
   check('typing /undo is answered by the chat', /undo:/.test(answer), answer);
   check('the answer names the file it put back', answer.includes(TARGET), answer);
-  check('it says the file is on this node', answer.includes('this node'), answer);
+  check('it says the file is on this node', answerWords.includes('this node'), answer);
   check('it names the version the file now holds (the recorded text\'s own sha256)',
     answer.includes('version ' + restoredVersion.slice(0, 12)),
     'restored version ' + restoredVersion.slice(0, 12) + ' not in: ' + answer);
+  check('and the verdict comes first on the row, before the path a narrow window would cut',
+    answer.trimStart().startsWith('undo: restored version'), answer);
   check('the file on disk is byte-for-byte what it was before the change', fileText() === V1, JSON.stringify(fileText()));
   check('and its version is the one the answer named', sha(fileText()) === restoredVersion);
   // NOTHING about /undo may reach the model: the fixture is the only model, and it counts its requests.
@@ -221,16 +257,43 @@ try {
   check('the answer appeared as a new row, not by rewriting the screen above it',
     capture().length >= rowsBefore);
 
-  // ---- /undo again: refused by name, and nothing changes ---------------------------------------
+  // ---- /undo again: an ANSWER, and nothing changes ------------------------------------------------
+  // The whole answer is the fact: the second undo has nothing to do because the last change is already
+  // put back. It used to say `refused (version_moved)` - true, and it reads like something broke.
   tmux(['send-keys', '-t', SESSION, '/undo', 'Enter']);
-  const refusal = await waitFor(() => capture().find(row => row.includes('refused (')),
-    'the refusal of a second undo');
-  check('a second /undo refuses by name', refusal.includes('refused (version_moved)'), refusal);
-  // The reason travels on its own row (a path makes it long, and a narrow terminal would cut the one
-  // half that says WHICH file moved), so the whole screen is read for it - not only the row above.
-  check('the refusal quotes the reason the record gave', screen().includes('changed_since_turn'), screen());
+  const secondRows = await waitFor(() => answerBlock('nothing to undo'), 'the answer of a second undo');
+  const second = gluedOf(secondRows);
+  const secondWords = spacedOf(secondRows);
+  check('a second /undo says there is nothing to undo', secondWords.includes('nothing to undo'), second);
+  check('and says the last change is already put back', secondWords.includes('already put back'), second);
+  check('naming the file it is about', second.includes(TARGET), second);
+  check('and the machine it is on', secondWords.includes('this node'), second);
+  check('it is not reported as a refusal', !second.includes('refused (') && !capture().some(row => row.includes('refused (')),
+    capture().filter(row => row.includes('refused (')).join(' | '));
   check('and the file still holds the text the first undo put back', fileText() === V1, JSON.stringify(fileText()));
-  check('the refusal did not reach the model either', requests === requestsBeforeUndo);
+  check('the answer did not reach the model either', requests === requestsBeforeUndo);
+
+  // ---- /redo: the edit comes back -------------------------------------------------------------
+  const retouchedVersion = sha(V2);
+  tmux(['send-keys', '-t', SESSION, '/redo', 'Enter']);
+  const redoRows = await waitFor(() => answerBlock('redo:'), 'the redo answer');
+  const redo = gluedOf(redoRows);
+  const redoWords = spacedOf(redoRows);
+  check('typing /redo is answered by the chat', /redo:/.test(redo), redo);
+  check('the redo answer names the file it applied', redo.includes(TARGET), redo);
+  check('the version the file now holds is on the answer',
+    redo.includes('version ' + retouchedVersion.slice(0, 12)),
+    'applied version ' + retouchedVersion.slice(0, 12) + ' not in: ' + redo);
+  check('and the file on disk holds the edit again', fileText() === V2, JSON.stringify(fileText()));
+  check('with that version', sha(fileText()) === retouchedVersion);
+  check('the redo never reached the model', requests === requestsBeforeUndo,
+    'requests ' + requestsBeforeUndo + ' -> ' + requests);
+  // A second /redo is an answer too: the last change is already applied.
+  tmux(['send-keys', '-t', SESSION, '/redo', 'Enter']);
+  const redoTwiceRows = await waitFor(() => answerBlock('nothing to redo'), 'the answer of a second redo');
+  check('a second /redo says there is nothing to redo',
+    spacedOf(redoTwiceRows).includes('nothing to redo'), gluedOf(redoTwiceRows));
+  check('and the file still holds the edit', fileText() === V2, JSON.stringify(fileText()));
 
   // ---- the promise and the product agree -------------------------------------------------------
   // The model's own instructions still say /undo restores a peer's file, so the row that makes it true
@@ -246,6 +309,8 @@ try {
   check('/help lists /undo (the registry the chat reads is the shipped one)',
     /^\s*\/undo\s+\S/m.test(helpText), helpText.split('\n').filter(row => row.includes('undo')).join('\n')
       || ('status ' + help.status + '; ' + String(listed.stderr || '').split('\n')[0]));
+  check('/help lists /redo, the way back',
+    /^\s*\/redo\s+\S/m.test(helpText), helpText.split('\n').filter(row => row.includes('redo')).join('\n'));
 } catch (error) {
   failed += 1;
   console.error('undo-pty: FAILED - ' + error.message);

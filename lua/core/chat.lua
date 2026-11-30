@@ -1370,6 +1370,17 @@ function M.run(argv)
       else
         for _, row in ipairs(report.lines or {}) do ui.say(row) end
       end
+    elseif line == "/redo" then
+      -- The way back through the same door (`lua/core/undo_command.lua`): the files of the newest change
+      -- THIS session recorded, applied again - verified on the node that holds them, as the undo verifies
+      -- its own work. Like /undo it is the reader's and never reaches the model.
+      local done, report = pcall(reload.require("lua/core/undo_command.lua").redo,
+        { session_id = agent.session_id })
+      if not done then
+        ui.say(redact.text(tostring(report)))
+      else
+        for _, row in ipairs(report.lines or {}) do ui.say(row) end
+      end
     elseif line == "/session" then
       ui.say(agent.session_id)
     elseif line:sub(1, 9) == "/session " then
