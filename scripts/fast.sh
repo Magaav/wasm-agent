@@ -1545,6 +1545,9 @@ check nodes-probe-instances bash scripts/test-nodes-probe-instances.sh
 # probe_leaseholder_pending - which is the only row that can see an ownerless await
 # (test-nodes-probe-real.sh).
 check nodes-probe-real bash scripts/test-nodes-probe-real.sh
+# The other half of that row: a peer the rendezvous says is NOT attached is answered by name, with the
+# relay never asked - the 20 s hold a probe child used to die inside of (test-nodes-probe-not-attached.sh).
+check nodes-probe-not-attached bash scripts/test-nodes-probe-not-attached.sh
 # lua_run hands every row fast.sh's WA_FAST_CLEARED unchanged and clears the vault/node variables (test-fast-row-cleared.sh).
 check fast-row-cleared bash scripts/test-fast-row-cleared.sh
 # ROWS THIS BRANCH CANNOT RUN ARE NOT WIRED HERE (review r2, A1). Eleven `check` lines named scripts that
