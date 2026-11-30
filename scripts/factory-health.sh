@@ -49,29 +49,44 @@ items="$(cd "$repo" && git rev-parse --path-format=absolute --git-common-dir)/wa
 state="$items/health.json"; log="$items/health.log"
 say() { printf '%s factory-health: %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$log"; }
 item() { printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%s)" "$1" "$2" "$3" "${4:-}" >> "$items/items.tsv"; }
-# THE NEWEST TIP WINS (Fable 30/11): a run still MEASURING a tip that is no longer the newest is stopped, and this
-# run measures the newest. A run past its measurement (confirming, bisecting, reverting) is never stopped: this one
-# waits for it, then measures.
+# A HEALTH RUN IS NEVER PREEMPTED BY A NEWER TIP (Fable 30/11 20:46Z, replacing "the newest tip wins" of 15:30Z,
+# which starved health once ships were faster than a suite run: at 20:36Z it killed a run 6.5 min in, and at ten
+# ships an hour nothing would ever be green). A run finishes; the run after it measures the NEWEST tip, and the
+# landings in between are covered by it (green = all of them green; red = the bisect over the first-parent landings
+# since the last green finds the culprit). One verdict per suite duration, whatever the ship rate.
+# The one exception: the tip the run measures was REVERTED - its verdict can no longer be about main.
 trap 'exit 143' TERM
 exec 9>"$items/health.lock"
 if ! flock -n 9; then
   holder=$(cat "$items/health.pid" 2>/dev/null || true); phase=$(cat "$items/health.phase" 2>/dev/null || true)
+  htip=$(cat "$items/health.tip" 2>/dev/null || true)
   mypg=$(ps -o pgid= $$ | tr -d ' ')
   if [ -n "$holder" ] && [ "$holder" = "$mypg" ]; then
     # Never this run's own group: a holder that names it is a record this run inherited, not a stale run.
     say "refused(holder_is_own_group): health.pid names this run's own process group $holder; stopping nothing"
     exit 2
-  elif [ "$phase" = measuring ] && [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
-    say "the tip moved: stopping the run measuring a stale tip (process group $holder) to measure the newest"
+  fi
+  # ONE WAITER IS ENOUGH: whoever runs next measures the newest tip at the moment it starts, so a second waiter
+  # would only measure the same tip again.
+  exec 8>"$items/health.wait"
+  if ! flock -n 8; then
+    echo "factory-health: a run is measuring ${htip:0:12} and another already waits for it; that one measures the newest tip"
+    exit 0
+  fi
+  git -C "$repo" fetch -q origin 2>/dev/null || true
+  if [ "$phase" = measuring ] && [ -n "$holder" ] && [ -n "$htip" ] && kill -0 "$holder" 2>/dev/null \
+     && git -C "$repo" log --format=%B "$htip..origin/main" 2>/dev/null | grep -qF "This reverts commit $htip"; then
+    say "the tip being measured (${htip:0:12}) was reverted: stopping that run (process group $holder) to measure the newest"
     kill -TERM -- "-$holder" 2>/dev/null || kill -TERM "$holder" 2>/dev/null
     # Its whole scope too: test fixtures that start their own session (vault servers, nodes) escape the process
     # group, and measured 30/11 five of them outlived a stopped run.
     cg=$(cat "$items/health.cgroup" 2>/dev/null || true)
     case "$cg" in */run-*.scope) [ -w "/sys/fs/cgroup$cg/cgroup.kill" ] && echo 1 > "/sys/fs/cgroup$cg/cgroup.kill" ;; esac
   else
-    echo "factory-health: a health run is acting on its verdict ($phase); this one measures the newest tip after it"
+    say "a run is ${phase:-busy} on ${htip:0:12}; it finishes, and this run then measures the newest tip"
   fi
   flock -w "${WA_HEALTH_WAIT:-7200}" 9 || { echo "factory-health: the lock was not freed; the next landing tries again"; exit 0; }
+  flock -u 8
 fi
 ps -o pgid= $$ | tr -d ' ' > "$items/health.pid"; echo measuring > "$items/health.phase"
 # The scope the background lane gave this run (a systemd run-*.scope, or nothing): what is left in it when the run
@@ -90,6 +105,7 @@ git -C "$repo" fetch -q origin 2>/dev/null || true
 tip=$(git -C "$repo" rev-parse origin/main) || { echo "factory-health: refused(no_origin_main)" >&2; exit 2; }
 prev=$(jq -r '.sha // empty' "$state" 2>/dev/null || true)
 if [ "$prev" = "$tip" ]; then echo "factory-health: ${tip:0:12} already measured"; exit 0; fi
+echo "$tip" > "$items/health.tip"
 
 # 1. MEASURE.
 work=$(mktemp -d "${TMPDIR:-/tmp}/factory-health-XXXXXX")
