@@ -89,6 +89,11 @@ if ! flock -n 9; then
   flock -u 8
 fi
 ps -o pgid= $$ | tr -d ' ' > "$items/health.pid"; echo measuring > "$items/health.phase"
+# WHERE A VERDICT'S TIME GOES (Fable 30/11: 47 min for a ~10 min suite, and nobody could say where): every phase is
+# timed and said with the verdict, and kept in health.phases for wa factory status.
+waited_s=$SECONDS; suite_s=0; confirm_s=0; confirm_n=0; bisect_s=0
+phases() { local line="waited ${waited_s}s, suite ${suite_s}s, confirm ${confirm_s}s (${confirm_n} alone run(s)), bisect ${bisect_s}s"
+  say "${tip:0:12} phases: $line"; printf '%s\t%s\t%s\n' "$(date -u +%s)" "${tip:0:12}" "$line" > "$items/health.phases"; }
 # The scope the background lane gave this run (a systemd run-*.scope, or nothing): what is left in it when the run
 # ends is a fixture that escaped its test, and it goes with the run.
 # ONLY A SCOPE THIS RUN OWNS: systemd names a scope after the pid it started (run-p<PID>-i<N>.scope), and the lane
@@ -121,6 +126,7 @@ measure() {
 # <items>/health.stuck, which wa factory status shows first with the cause, until a verdict clears it.
 cause() { grep -E 'REFUSED|STALLED' "$log" 2>/dev/null | tail -1 | sed 's/^main-health: //' | cut -c1-160; }
 say "measuring ${tip:0:12} (previous ${prev:0:12})"
+t_suite=$SECONDS
 measure "$tip" "$work/now.json"; rc=$?
 if [ "$rc" = 2 ]; then
   say "the measurement of ${tip:0:12} judged nothing ($(cause)); measuring it once more"
@@ -144,9 +150,11 @@ rm -f "$items/health.stuck"
 # GREEN = no red row left that is not flaky: then the release lane is asked for this tip's artifact.
 request_green() { # why
   [ -f "$here/scripts/factory-artifact.sh" ] || return 0
+  phases
   bash "$here/scripts/factory-artifact.sh" --repo "$repo" request "$tip" >> "$log" 2>&1 \
     && say "${tip:0:12} $1: artifact requested for the release lane"
 }
+suite_s=$((SECONDS - t_suite))
 jq -r '.failed[] | "\(.section)\t\(.row)"' "$work/now.json" > "$work/all"
 if [ ! -s "$work/all" ]; then
   request_green "green on the full suite"
@@ -168,8 +176,10 @@ row_at() { # commit section name -> 0 green, 1 red, 2 could not run it (never re
   : > "$work/rows"; : > "$work/checks"
   case "$2" in lua) echo "$3" > "$work/rows" ;; *) echo none > "$work/rows"; echo "$3" > "$work/checks" ;; esac
   rm -f "$work/row.json"
-  ( cd "$tree" && WA_FAST_JOBS=1 WA_FAST_ROWS="$work/rows" WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/row.json" \
+  local t0=$SECONDS
+  ( cd "$tree" && WA_FAST_ALONE=1 WA_FAST_JOBS=1 WA_FAST_ROWS="$work/rows" WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/row.json" \
       nice -n 19 bash scripts/fast.sh ) >> "$log" 2>&1
+  if [ "$1" = "$tip" ]; then confirm_s=$((confirm_s + SECONDS - t0)); confirm_n=$((confirm_n + 1)); else bisect_s=$((bisect_s + SECONDS - t0)); fi
   [ -s "$work/row.json" ] || return 2
   # The row must have RUN: a result that does not name it judged nothing.
   jq -e --arg n "$3" '[.checks[] | select(.name == $n)] | length > 0' "$work/row.json" >/dev/null 2>&1 || return 2
@@ -183,7 +193,10 @@ stuck_on() { # reason
 while IFS="$(printf '\t')" read -r section name; do
   [ -n "$name" ] || continue
   # 3. CONFIRM, alone, twice.
-  row_at "$tip" "$section" "$name"; a=$?; row_at "$tip" "$section" "$name"; b=$?
+  # ONE GREEN ALONE ALREADY ANSWERS (30/11): red in the pool and green alone is flaky whatever a second run says, so
+  # the second run is only for a row that was red the first time.
+  row_at "$tip" "$section" "$name"; a=$?; b=$a
+  [ "$a" = 1 ] && { row_at "$tip" "$section" "$name"; b=$?; }
   if [ "$a" = 2 ] || [ "$b" = 2 ]; then item unjudged "$name" "health: could not run it alone at ${tip:0:12}"; stuck_on "could not run $name alone at ${tip:0:12} (see health.log)"; continue; fi
   if [ "$a" != 1 ] || [ "$b" != 1 ]; then item flaky "$name" "health: red in the full run, alone $a/$b at ${tip:0:12}"; say "$name: flaky (alone $a/$b), not acted on and not blocking green"; flaky_n=$((flaky_n + 1)); continue; fi
   if [ -z "$prev" ] || grep -qxF "$name" "$work/old"; then
@@ -234,5 +247,6 @@ elif [ -n "$stuck" ]; then
   printf '%s\t%s\t%s\n' "$(date -u +%s)" "$tip" "$stuck" > "$items/health.stuck"
   item stuck health "${tip:0:12}" "$stuck"
 fi
+[ "$blocking" = 0 ] || phases
 say "${tip:0:12} judged: $reverted reverted, $refused not reverted, $flaky_n flaky, $blocking blocking green"
 [ "$refused" = 0 ]

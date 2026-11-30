@@ -226,4 +226,11 @@ printf 'none\n' > "$WORK/request-none"
 only_core="$(wa_fast_row_filter "$WORK/candidates-real" "$WORK/request-none" 2>/dev/null)" || fail "a request of none was refused"
 [ "$only_core" = "$core" ] || fail "a request of none did not run exactly the core rows: $only_core"
 ok
+# WA_FAST_ALONE=1 (30/11): a run that confirms one row alone gets that row and nothing else - no core rows.
+alone_rows="$(WA_FAST_ALONE=1 wa_fast_row_filter "$WORK/candidates-real" "$WORK/request-none" 2>/dev/null)" || fail "an alone request of none was refused"
+[ -z "$alone_rows" ] || fail "an alone request of none still ran rows: $alone_rows"
+printf '%s\n' "$probe_row" > "$WORK/request-alone"
+alone_one="$(WA_FAST_ALONE=1 wa_fast_row_filter "$WORK/candidates-real" "$WORK/request-alone" 2>/dev/null)" || fail "an alone request was refused"
+[ "$alone_one" = "$probe_row" ] || fail "an alone request ran more than its row: $alone_one"
+ok
 echo "fast-rows ok ($checks checks)"
