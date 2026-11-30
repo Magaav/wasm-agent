@@ -1035,7 +1035,19 @@ check_drain() { # wait for the pool, then print each row's lines and add its cou
 }
 check_alone() { check_drain; check_now "$@"; }
 check_now() { name=$1; shift; s=$(fast_now_ms)
-  wa_environment_retry "$name" "$work/check-$name.log" "$@"; c=$?
+  # EVERY ROW HAS ITS OWN NODE HOME (29/11). WASM_AGENT_HOME is where the product keeps its state
+  # (rust/wa-host-support/src/paths.rs resolve_home); a row that did not set one read and wrote the operator's live
+  # ~/.wasm-agent. MEASURED: run-logged-once refused landings #124 and #129 with "turn not started: deploy_waiting" -
+  # the laptop's own deploy, read from the real sentinel box. The default is a private home per row; the installed
+  # components are linked in read-only use, since the node loads them from <home>/.wasm-agent/components. A row that
+  # names its own WASM_AGENT_HOME keeps it.
+  local row_home="$work/homes/$name"
+  if [ -z "${WASM_AGENT_HOME:-}" ]; then
+    mkdir -p "$row_home/.wasm-agent"
+    [ -d "${WA_FAST_REAL_STATE:-$HOME/.wasm-agent}/components" ] && [ ! -e "$row_home/.wasm-agent/components" ] \
+      && ln -s "${WA_FAST_REAL_STATE:-$HOME/.wasm-agent}/components" "$row_home/.wasm-agent/components"
+  fi
+  WASM_AGENT_HOME="${WASM_AGENT_HOME:-$row_home}" wa_environment_retry "$name" "$work/check-$name.log" "$@"; c=$?
   ran=$((ran + 1)); ms=$(( $(fast_now_ms) - s ))
   if [ "$c" = 0 ]; then
     # A GREEN ROW THAT PRINTED SKIP IS A SKIP, NOT A PASS (item 10 of the node-ops round). Measured 19/11:
