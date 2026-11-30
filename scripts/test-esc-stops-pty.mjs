@@ -1044,7 +1044,18 @@ if (crash) {
       /Interrupted by user · stopped \d+: bash; record \S+/.test(finalText), 'the screen after the stop:\n' + finalText);
     // ... and the record behind it, read from the store the node itself reads
     // (lua/core/codemode_pending.lua M.dir(): <home>/.wasm-agent/codemode-pending).
-    const stoppedRecord = pendingStop(shell.home);
+    // THE FACTS MAY LAND AFTER THE ANSWER, ON PURPOSE (28/11): the owner records the signal and whether anything
+    // survived once it has killed the group and confirmed it - in the record, or beside it (<scope>.stop.json) -
+    // and the reader's answer never waits for them. So the row waits for THAT EVENT - the record carrying
+    // `confirmed` and `signal` - before it judges what they say (ship of 0f34064d, 30/11: read once, right after
+    // the prompt, under suite load; red once in ~70 runs, never reproduced alone or at load 24). Usually the
+    // facts are already there and nothing waits; the bound is the give-up, not a budget.
+    const hasFacts = record => Boolean(record) && record.confirmed !== undefined && record.signal !== undefined;
+    let stoppedRecord = pendingStop(shell.home);
+    for (const until = Date.now() + GIVE_UP_MS; !hasFacts(stoppedRecord) && Date.now() < until;) {
+      spawnSync('sleep', ['0.1']);
+      stoppedRecord = pendingStop(shell.home);
+    }
     check("bash: the node's own record says how the group ended (the signal, and that nothing survived it)",
       Boolean(stoppedRecord) && stoppedRecord.detached === false && stoppedRecord.confirmed === true
         && stoppedRecord.signal === 'TERM' && stoppedRecord.survivors !== true,
