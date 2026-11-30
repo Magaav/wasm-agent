@@ -70,26 +70,33 @@ ok 'grep -q "chrt --idle 0 nice -n 19 ionice -c3 true" <<< "$lane" && { [ "$(npr
 ok 'grep -q "WA_BUILD_HOST_LOCK_HELD=1 WA_COMPONENT_BUILD_ROOT=.*-background$" <<< "$lane"' "and takes no lock the train waits on (node build lock, component source lock): $lane"
 ok 'grep -q "background-lane.sh" "$ROOT/scripts/factory-health.sh" && grep -q "background-lane.sh" "$ROOT/scripts/factory-artifact.sh"' 'health and the artifact build both run in it'
 
-# THE NEWEST TIP WINS: a run still measuring a stale tip is stopped; the new run measures the newest.
+# A HEALTH RUN IS NEVER PREEMPTED (Fable 30/11 20:46Z): the tip moving twice during a run does not stop it; one run
+# waits, a third does not; the run after it measures the NEWEST tip.
 cat > "$T/slow" <<'EOF'
 #!/usr/bin/env bash
 [ -f "$T/hold" ] && { echo "$1" > "$T/slow-started"; while [ -f "$T/hold" ]; do sleep 0.1; done; echo "$1" > "$T/slow-finished"; }
 exec "$T/measure" "$@"
 EOF
 chmod +x "$T/slow"; touch "$T/hold"
-land l5 e
-WA_HEALTH_MEASURE="$T/slow" bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$T/out-stale" 2>&1 & stale=$!
+land l5 e; first_tip=$(g rev-parse HEAD)
+WA_HEALTH_MEASURE="$T/slow" bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$T/out-first" 2>&1 & first=$!
 for _ in $(seq 100); do [ -f "$T/slow-started" ] && break; sleep 0.1; done
-stale_tip=$(g rev-parse HEAD); land l6 f; newest=$(g rev-parse HEAD)
-H; rc=$?; wait "$stale" 2>/dev/null
-ok '[ "$rc" = 0 ] && grep -q "stopping the run measuring a stale tip" "$ITEMS/health.log"' 'a newer run stops the one measuring a stale tip'
-ok '[ ! -f "$T/slow-finished" ] && [ "$(jq -r .sha "$ITEMS/health.json")" = "$newest" ]' 'the stale measurement never finishes; the newest tip is the one recorded'
-ok '! pgrep -f "$T/slow" >/dev/null' 'nothing of the stopped run is left running'
-rm -f "$T/hold"
+land l6 f
+WA_HEALTH_MEASURE="$T/measure" bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$T/out-waiter" 2>&1 & waiter=$!
+for _ in $(seq 100); do grep -q "it finishes, and this run then measures the newest tip" "$ITEMS/health.log" && break; sleep 0.1; done
+land h7 g7; newest=$(g rev-parse HEAD)
+WA_HEALTH_MEASURE="$T/measure" bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$T/out-third" 2>&1; third_rc=$?
+ok 'kill -0 "$first" 2>/dev/null && [ ! -f "$T/slow-finished" ]' 'the tip moving twice does not stop the run measuring'
+ok '[ "$third_rc" = 0 ] && grep -q "another already waits" "$T/out-third"' 'one run waits for it; a third does not queue behind'
+rm -f "$T/hold"; wait "$first"; wait "$waiter"
+ok '[ "$(cat "$T/slow-finished")" = "$first_tip" ] && [ "$(jq -r .sha "$ITEMS/health.json")" = "$newest" ]' 'the run finishes its tip; the next run measures the newest, skipping the one between'
+ok '! grep -q "stopping" "$ITEMS/health.log"' 'and nothing was stopped'
+ok '! pgrep -f "$T/slow" >/dev/null' 'nothing of either run is left running'
 
-# INSIDE A REAL HEALTH RUN (measured 30/11): the suite's fixture runs inherit the real run's handoff variables. They
-# must still take a group of their own, so a newer fixture's "tip moved" step can never TERM the real run's group.
-rm -f "$T/slow-started" "$T/slow-finished"; touch "$T/hold"; land h7 g7
+# THE ONE EXCEPTION, AND INSIDE A REAL HEALTH RUN (measured 30/11): a run whose tip was REVERTED is stopped. The suite's
+# fixture runs inherit the real run's handoff variables; they must still take a group of their own, so a fixture's stop
+# can never TERM the real run's group.
+rm -f "$T/slow-started" "$T/slow-finished"; touch "$T/hold"; land h8 g8; reverted=$(g rev-parse HEAD)
 setsid bash -c '
   export WA_HEALTH_COPIED=1 WA_HEALTH_HERE="$1"
   WA_HEALTH_MEASURE="$T/slow" bash "$1/scripts/factory-health.sh" --repo "$REPO" > "$T/out-in1" 2>&1 & s=$!
@@ -98,8 +105,8 @@ setsid bash -c '
   bash "$1/scripts/factory-health.sh" --repo "$REPO" > "$T/out-in2" 2>&1; wait "$s" 2>/dev/null
   echo survived > "$T/outer-survived"' _ "$ROOT" & outer=$!
 for _ in $(seq 100); do [ -f "$T/outer-ready" ] && break; sleep 0.1; done
-land h8 g8; touch "$T/outer-go"; wait "$outer"; rm -f "$T/hold"
-ok '[ -f "$T/outer-survived" ] && grep -q "stopping the run measuring a stale tip" "$T/out-in2"' 'inside a real health run, a fixture stops its own stale run and never the real run that holds it'
+g commit -q --allow-empty -m "Revert merge(h8)" -m "This reverts commit $reverted." && g push -q origin main; touch "$T/outer-go"; wait "$outer"; rm -f "$T/hold"
+ok '[ -f "$T/outer-survived" ] && [ ! -f "$T/slow-finished" ] && grep -q "was reverted: stopping that run" "$ITEMS/health.log"' 'a run whose tip was reverted is stopped - its own stale run, never the real run that holds it'
 
 # "JUDGED NOTHING" IS NEVER A RESTING STATE: once more by itself, then STUCK, an item and health.stuck; a verdict clears it.
 printf '#!/usr/bin/env bash
