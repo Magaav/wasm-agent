@@ -95,18 +95,27 @@ mkdir -p "$root" "$(dirname "$out")" || { echo "main-health: refused(root_unwrit
 # THE LOCK'S DIRECTORY TOO: flock cannot open a file in a directory that is not there, and the answer would
 # then be "no result file" about a run that never started (measured: a scratch home with no missions root).
 mkdir -p "$(dirname "$lock")" 2>/dev/null || { echo "main-health: refused(lock_unwritable): $(dirname "$lock")" >&2; exit 2; }
-tree=$root/wt-$short-$$
+# ONE STABLE WORKTREE OF MAIN'S TIP, reused (30/11). It used to be wt-<sha>-<pid>, a new path per run, and the
+# build root keys a cargo target dir by tree path: every health run - one after every landing since
+# five-lanes step 3 - paid a COLD build of the node binary and every component, at nice 19 but beside every
+# ship. One path keeps the builds warm; a lock keeps two runs from sharing it. The suite still runs in a tree
+# of its own, so a run that writes cannot touch the operator's checkout.
+tree=$root/tree
+exec 7>"$root/tree.lock"
+flock 7
 cleanup() {
   if [ "$keep" = 1 ]; then echo "main-health: kept $tree"; return; fi
-  git -C "$repo" worktree remove --force "$tree" >/dev/null 2>&1 || rm -rf "$tree"
-  git -C "$repo" worktree prune >/dev/null 2>&1 || true
+  git -C "$tree" clean -qfd >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
-
-# A SCRATCH WORKTREE OF MAIN'S TIP: the suite always runs in a tree of its own, so a run that writes (a
-# result file, a build child) cannot touch the operator's checkout.
-git -C "$repo" worktree add --quiet --detach "$tree" "$sha" >/dev/null 2>&1 || {
-  echo "main-health: refused(worktree_failed): cannot check out $sha into $tree" >&2; exit 2; }
+if git -C "$tree" rev-parse --git-dir >/dev/null 2>&1; then
+  git -C "$tree" checkout --quiet --detach --force "$sha" >/dev/null 2>&1 && git -C "$tree" clean -qfd >/dev/null 2>&1 || {
+    echo "main-health: refused(worktree_failed): cannot move $tree to $sha" >&2; exit 2; }
+else
+  rm -rf "$tree"; git -C "$repo" worktree prune >/dev/null 2>&1 || true
+  git -C "$repo" worktree add --quiet --detach "$tree" "$sha" >/dev/null 2>&1 || {
+    echo "main-health: refused(worktree_failed): cannot check out $sha into $tree" >&2; exit 2; }
+fi
 result=$root/fast-result-$short.json
 rm -f "$result"
 started=$(date +%s)

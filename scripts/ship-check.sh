@@ -18,7 +18,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.." || exit 2
 base=${WA_SHIP_BASE:-origin/main}
 work=$(mktemp -d "${TMPDIR:-/tmp}/ship-check-XXXXXX")
-cleanup() { [ -d "$work/base" ] && git worktree remove --force "$work/base" >/dev/null 2>&1; rm -rf "$work"; }
+cleanup() { rm -rf "$work"; }
 trap cleanup EXIT
 say() { printf 'ship-check: %s\n' "$*"; }
 items="$(git rev-parse --git-common-dir)/wa-factory"; mkdir -p "$items"
@@ -74,8 +74,18 @@ say "$(wc -l < "$work/failed" | tr -d ' ') failing name(s) here; re-running them
 
 # Main, for exactly those names. Crate/other sections are not re-runnable by name: charged here.
 basecommit=$(git rev-parse "$base") || { say "cannot resolve $base"; exit 1; }
-git worktree add --detach -q "$work/base" "$basecommit" 2>/dev/null || { say "cannot make a worktree of $base"; exit 1; }
-( cd "$work/base" && WA_FAST_ROWS="$work/failed.rows" WA_FAST_CHECKS="$work/failed.checks" WA_FAST_RESULT="$work/base.json" \
+# ONE STABLE BASE TREE, reused under a lock (30/11): a new worktree path per run is a new cargo target dir, and the
+# measured confirmation of one red row cost 650 s + 1000 s of COLD builds of main. Warm, it is a row's own time.
+base_tree="$items/ship-base"
+exec 8>"$items/ship-base.lock"; flock 8
+if git -C "$base_tree" rev-parse --git-dir >/dev/null 2>&1; then
+  git -C "$base_tree" checkout -q --detach --force "$basecommit" 2>/dev/null && git -C "$base_tree" clean -qfd 2>/dev/null \
+    || { say "cannot move $base_tree to $base"; exit 1; }
+else
+  rm -rf "$base_tree"; git worktree prune 2>/dev/null
+  git worktree add --detach -q "$base_tree" "$basecommit" 2>/dev/null || { say "cannot make a worktree of $base"; exit 1; }
+fi
+( cd "$base_tree" && WA_FAST_ROWS="$work/failed.rows" WA_FAST_CHECKS="$work/failed.checks" WA_FAST_RESULT="$work/base.json" \
     bash scripts/fast.sh ) > "$work/base.log" 2>&1
 node -e '
   const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
@@ -106,7 +116,7 @@ if [ -n "$suspects" ]; then
   printf '%s' "$suspects" | awk -F'\t' '$1!="lua" && $1!="checks" && $2!=""{print $2}' > "$work/s.other"
   say "confirming $(printf '%s' "$suspects" | grep -c .) name(s): once more alone here and once more on main"
   WA_FAST_JOBS=1 WA_FAST_ROWS="$work/s.rows" WA_FAST_CHECKS="$work/s.checks" WA_FAST_RESULT="$work/here2.json" bash scripts/fast.sh > "$work/here2.log" 2>&1
-  ( cd "$work/base" && WA_FAST_JOBS=1 WA_FAST_ROWS="$work/s.rows" WA_FAST_CHECKS="$work/s.checks" WA_FAST_RESULT="$work/base2.json" \
+  ( cd "$base_tree" && WA_FAST_JOBS=1 WA_FAST_ROWS="$work/s.rows" WA_FAST_CHECKS="$work/s.checks" WA_FAST_RESULT="$work/base2.json" \
       bash scripts/fast.sh ) > "$work/base2.log" 2>&1
   fails_of() { node -e '
     const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
