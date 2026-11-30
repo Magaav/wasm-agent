@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// The check for scripts/ship-check.sh and scripts/lib/ship-select.mjs (named here by path, so
+// scripts/required-rows.sh maps a change to either file to this check).
 // THE SHIP CHECK (five-lanes step 1): which checks a ship runs, how a red ship check becomes the queue's verdict,
 // and that a caller cannot hand a ship the full suite. Seconds, no repository and no node.
 import fs from 'node:fs';
