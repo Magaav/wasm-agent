@@ -161,7 +161,8 @@ M.schema_at=schema_at
 
 -- What the call actually sent at that path: the kind, so a type refusal says "sent string" instead of
 -- leaving the model to re-read its own text. Parsed from the argument text the boundary carries.
-local function received_kind(text,path)
+-- The parsed node the call sent at `path` (`arguments.limit`), or nil.
+local function received_node(text,path)
  if type(text)~='string' or text=='' or type(path)~='string' then return nil end
  local node=contract.parse(text)
  if not node then return nil end
@@ -175,6 +176,12 @@ local function received_kind(text,path)
   if not cursor then return nil end
  end
  if type(cursor)~='table' then return nil end
+ return cursor
+end
+
+local function received_kind(text,path)
+ local cursor=received_node(text,path)
+ if not cursor then return nil end
  if cursor.kind=='number' then
   if cursor.value%1==0 then return 'integer' end
   return 'number'
@@ -182,6 +189,36 @@ local function received_kind(text,path)
  return cursor.kind
 end
 M.received_kind=received_kind
+
+-- THE RANGE A RANGE REFUSAL NAMES (whatsapp-finds-a-chat-by-name item 4, refusals-that-help): "limit must be 1-50,
+-- got 200" in one sentence, read from the schema the call was checked against and the value the call sent, so a
+-- model fixes the call in the next round instead of guessing the bound. Empty when the schema gives no bound.
+local function num(v) if v%1==0 then return string.format('%d',v) end return tostring(v) end
+local function bounds(low,high,unit)
+ unit=unit or ''
+ if (high or low)==1 and not (low and high) then unit=(unit:gsub('s$','')) end
+ if low and high then return num(low)..'-'..num(high)..unit end
+ if low then return 'at least '..num(low)..unit end
+ if high then return 'at most '..num(high)..unit end
+ return nil
+end
+local function range_clause(head,schema,sent)
+ if type(schema)~='table' then return '' end
+ local want,got
+ if head=='schema_range' then
+  want=bounds(schema.minimum,schema.maximum)
+  if sent and sent.kind=='number' then got=num(sent.value) end
+ elseif head=='schema_length' then
+  want=bounds(schema.minLength,schema.maxLength,' characters')
+  if sent and sent.kind=='string' then got=num(utf8 and utf8.len(sent.value) or #sent.value) end
+ elseif head=='schema_items' then
+  want=bounds(schema.minItems,schema.maxItems,' items')
+  if sent and sent.kind=='array' then got=num(#(sent.children or {})) end
+ end
+ if not want then return '' end
+ return ': it must be '..want..(got and (', got '..got) or '')
+end
+M.range_clause=range_clause
 
 -- Codes whose cause is read from their own site. Every entry here was written against the code it
 -- describes; a wrong sentence is worse than a generic true one, so an entry exists only where the
@@ -235,11 +272,11 @@ local CODES={
   fix='send `{input}` as {expected}: {tool} takes {accepted}'},
  schema_enum={message='`{input}` for {tool} is not one of the values it accepts ({origin}).',
   fix='send one of {expected} for `{input}`: {tool} takes {accepted}'},
- schema_range={message='`{input}` for {tool} is outside the range it accepts ({origin}).',
+ schema_range={message='`{input}` for {tool} is outside the range it accepts{range} ({origin}).',
   fix='send `{input}` within {expected}: {tool} takes {accepted}'},
- schema_length={message='`{input}` for {tool} is the wrong length for what it accepts ({origin}).',
+ schema_length={message='`{input}` for {tool} is the wrong length for what it accepts{range} ({origin}).',
   fix='send `{input}` within {expected}: {tool} takes {accepted}'},
- schema_items={message='`{input}` for {tool} carries the wrong number of items ({origin}).',
+ schema_items={message='`{input}` for {tool} carries the wrong number of items{range} ({origin}).',
   fix='send `{input}` within {expected}: {tool} takes {accepted}'},
  schema_anyof={message='the arguments for {tool} match none of the call shapes it accepts, and `{input}` is the first place they part ({origin}).',
   fix='send one of the accepted shapes; {tool} takes {accepted}.'},
@@ -1021,7 +1058,7 @@ function M.build(code,fields,ctx)
   accepted=M.accepted(ctx.parameters) or 'the arguments its own schema lists',
   -- Filled only for the one refusal that makes a suggestion; every other sentence renders it as nothing,
   -- so a template can carry it without a second sentence for the common case.
-  did_you_mean='',
+  did_you_mean='',range='',
   expected='',received='',example=fields.example or ctx.example or '',
   -- `{example_clause}` is ", e.g. X" and `{example_sentence}` is " Then send: X."; both empty when the
   -- site recorded no example, so a sentence never ends in "e.g. ." or "Then send: .".
@@ -1046,6 +1083,7 @@ function M.build(code,fields,ctx)
   local schema=schema_at(ctx.parameters or fields.parameters,path)
   vars.expected=schema and (schema_type(schema) or 'the type its schema gives') or 'the type its schema gives'
   vars.received=received_kind(ctx.input,path) or received_kind(fields.input,path) or 'another type'
+  vars.range=range_clause(head,schema,received_node(ctx.input,path) or received_node(fields.input,path))
   if vars.field=='' then vars.field=path_field(path) or '' end
  end
  -- The family that describes this code, matched once and used for both halves of the sentence.
