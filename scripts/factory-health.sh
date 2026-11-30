@@ -52,12 +52,22 @@ if ! flock -n 9; then
   if [ "$phase" = measuring ] && [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
     say "the tip moved: stopping the run measuring a stale tip (process group $holder) to measure the newest"
     kill -TERM -- "-$holder" 2>/dev/null || kill -TERM "$holder" 2>/dev/null
+    # Its whole scope too: test fixtures that start their own session (vault servers, nodes) escape the process
+    # group, and measured 30/11 five of them outlived a stopped run.
+    cg=$(cat "$items/health.cgroup" 2>/dev/null || true)
+    case "$cg" in */run-*.scope) [ -w "/sys/fs/cgroup$cg/cgroup.kill" ] && echo 1 > "/sys/fs/cgroup$cg/cgroup.kill" ;; esac
   else
     echo "factory-health: a health run is acting on its verdict ($phase); this one measures the newest tip after it"
   fi
   flock -w "${WA_HEALTH_WAIT:-7200}" 9 || { echo "factory-health: the lock was not freed; the next landing tries again"; exit 0; }
 fi
 ps -o pgid= $$ | tr -d ' ' > "$items/health.pid"; echo measuring > "$items/health.phase"
+# The scope the background lane gave this run (a systemd run-*.scope, or nothing): what is left in it when the run
+# ends is a fixture that escaped its test, and it goes with the run.
+own_cg=$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null)
+case "$own_cg" in */run-*.scope) printf '%s' "$own_cg" > "$items/health.cgroup" ;; *) own_cg=''; : > "$items/health.cgroup" ;; esac
+reap_scope() { [ -n "$own_cg" ] || return 0; local p; for p in $(cat "/sys/fs/cgroup$own_cg/cgroup.procs" 2>/dev/null); do [ "$p" != $$ ] && kill -TERM "$p" 2>/dev/null; done; }
+trap 'reap_scope; rm -rf "${work:-/nonexistent-health-work}"; [ -n "${copy:-}" ] && rm -f "$copy"' EXIT
 
 git -C "$repo" fetch -q origin 2>/dev/null || true
 tip=$(git -C "$repo" rev-parse origin/main) || { echo "factory-health: refused(no_origin_main)" >&2; exit 2; }
@@ -65,7 +75,7 @@ prev=$(jq -r '.sha // empty' "$state" 2>/dev/null || true)
 if [ "$prev" = "$tip" ]; then echo "factory-health: ${tip:0:12} already measured"; exit 0; fi
 
 # 1. MEASURE.
-work=$(mktemp -d "${TMPDIR:-/tmp}/factory-health-XXXXXX"); trap 'rm -rf "$work"; [ -n "${copy:-}" ] && rm -f "$copy"' EXIT
+work=$(mktemp -d "${TMPDIR:-/tmp}/factory-health-XXXXXX")
 measure() {
   if [ -n "${WA_HEALTH_MEASURE:-}" ]; then $WA_HEALTH_MEASURE "$1" "$2"; return; fi
   bash "$here/scripts/main-health.sh" --repo "$repo" --sha "$1" --out "$work/mh.json" >> "$log" 2>&1; local rc=$?

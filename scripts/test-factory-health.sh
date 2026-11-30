@@ -86,4 +86,12 @@ ok '[ "$rc" = 0 ] && grep -q "stopping the run measuring a stale tip" "$ITEMS/he
 ok '[ ! -f "$T/slow-finished" ] && [ "$(jq -r .sha "$ITEMS/health.json")" = "$newest" ]' 'the stale measurement never finishes; the newest tip is the one recorded'
 ok '! pgrep -f "$T/slow" >/dev/null' 'nothing of the stopped run is left running'
 rm -f "$T/hold"
+
+# In a real scope (where the user's systemd answers): a fixture that started its own session goes with the run.
+if systemd-run --user --scope --quiet true >/dev/null 2>&1; then
+  printf '#!/usr/bin/env bash\nsetsid sleep 300 & echo $! > "$T/escaped"\nexec "$T/measure" "$@"\n' > "$T/leaky"; chmod +x "$T/leaky"
+  land l7 g
+  WA_BG_LANE=1 WA_HEALTH_MEASURE="$T/leaky" bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$T/out" 2>&1; sleep 0.5
+  ok '[ -s "$T/escaped" ] && ! kill -0 "$(cat "$T/escaped")" 2>/dev/null' 'a fixture that escaped its process group is stopped with the run (its scope)'
+fi
 echo "factory health: $n checks passed"
