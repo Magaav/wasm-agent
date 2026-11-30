@@ -238,8 +238,15 @@ let TREE_A_MOVED = TREE_A;
   // the real checkout - was swept, and the checkout's own .git/wa-fast-components/target was deleted and counted
   // (a fifth dir, red under the landing that had just filled it). Step 5 is proved below on a scratch repo; here
   // the tree is the scratch HOME, which is no checkout.
+  // The per-landing publish's own target dir (scripts/landing-queue.mjs PUBLISH_TARGET_DIR, 30/11): keyed by purpose,
+  // not by a tree, so no live tree owns it - and #189's cross build failed mid-compile when a ship check's sweep
+  // deleted it. It is kept like deploy-<commit>; the cap still evicts it by age.
+  const publishDir = path.join(TARGET_ROOT, 'publish-node');
+  fs.mkdirSync(path.join(publishDir, 'release'), {recursive: true});
+  fs.writeFileSync(path.join(publishDir, 'release', 'wa'), 'built\n');
   const r = bash(`. "${RESOLVER}"; wa_build_sweep`, {WA_BUILD_THIS_TREE: HOME});
   check('the sweep ran', r.status === 0, r.err);
+  check('the publish target dir survives the sweep (no tree owns it, by design)', fs.existsSync(path.join(publishDir, 'release', 'wa')));
   for (const [label, dir] of [['an old-layout island', oldIsland], ['the pre-one-root deploy cache', path.join(ROOT, 'build-cache')],
     ['rust/target beside a checkout', path.join(TREE_B, 'rust', 'target')], ['rust/target-ops beside a checkout', path.join(TREE_B, 'rust', 'target-ops')]]) {
     check(`${label} is gone`, !fs.existsSync(dir), dir);

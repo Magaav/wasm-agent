@@ -293,6 +293,10 @@ EOF
     # built in on purpose, so that a retried deploy of the same commit reuses it. The cap evicts it by
     # age like any other build output.
     case "$(basename "$legacy")" in deploy-*) continue ;; esac
+    # `publish-<purpose>` is the per-landing publish's target dir (scripts/landing-queue.mjs PUBLISH_TARGET_DIR,
+    # 30/11): it builds from a pinned worktree that is gone by the next sweep, on purpose, so no live tree owns it.
+    # Deleting it mid-build failed #189's cross compile. The cap evicts it by age like deploy-*.
+    case "$(basename "$legacy")" in publish-*) continue ;; esac
     # A live tree the enumeration above found, by name ...
     case "$live" in *" $(basename "$legacy") "*) continue ;; esac
     # ... or a tree the marker names and that is still a checkout, which covers a tree deeper than the
