@@ -26,7 +26,9 @@ export const SHIP_CHECK = 'bash scripts/ship-check.sh';
 // failures the branch adds - its "FAIL <name>" lines, already compared with main by name.
 export function shipOutcome(captured, run) {
   if (Number(captured.code) === 3) return {verdict: 'environment', why: 'the ship check could not run (exit 3)'};
-  const names = [...String(captured.output || '').matchAll(/^FAIL (\S+)( \(red here, green on main [0-9a-f]+\))?/gm)].map(m => m[1]);
+    // Only the ship check's OWN verdict lines: fast.sh's "FAIL lua scripts/x.lua (exit 1)" lines precede them and
+  // their first word is a section, not a name (#181 charged "lua").
+  const names = [...String(captured.output || '').matchAll(/^SHIP-FAIL (\S+)/gm)].map(m => m[1]);
   const listed = names.length ? [...new Set(names)] : (run.failures || []).map(f => f.name);
   return {verdict: 'worse', new_failures: listed,
     why: `${listed.length} failure(s) this branch adds (red here, green on main): ${listed.join(', ') || 'unnamed - see the log'}`};

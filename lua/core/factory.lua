@@ -190,6 +190,18 @@ function M.release(data, now)
   return release, deploy
 end
 
+function M.items(text, now)
+  local out = { flaky = {}, ["main-red"] = {}, ["suite-budget"] = 0 }
+  for line in tostring(text or ""):gmatch("[^\n]+") do
+    local at, kind, name = line:match("^(%d+)\t([%w-]+)\t([^\t]*)")
+    if at and now - tonumber(at) <= M.WINDOW_S then
+      if kind == "suite-budget" then out["suite-budget"] = out["suite-budget"] + 1
+      elseif out[kind] then out[kind][name] = (out[kind][name] or 0) + 1 end
+    end
+  end
+  return out
+end
+
 function M.collect(opts)
   opts = opts or {}
   local now = M.now()
@@ -204,6 +216,9 @@ function M.collect(opts)
     report.lanes.ship = { error = "no checkout: set WA_FACTORY_REPO to the checkout the landing queue lands on" }
   end
   report.lanes.release, report.lanes.deploy = M.release(opts.data or M.data_dir(), now)
+  -- The factory's own items (<repo>/.git/wa-factory/items.tsv, written by scripts/ship-check.sh and fast.sh): what a
+  -- ship did NOT charge to a branch - flaky rows, rows already red on main, the suite past its budget.
+  if repo then report.items = M.items(M.read(repo .. "/.git/wa-factory/items.tsv") or "", now) end
   -- Update and install keep no timing record yet (five-lanes step 2 measures them).
   report.lanes.update = { measured = false }
   report.lanes.install = { measured = false }
@@ -250,6 +265,17 @@ function M.render(report)
       out[#out + 1] = "         STUCK: per-landing publish of #" .. tostring(ship.publish.id) .. " " .. tostring(ship.publish.state)
         .. (ship.publish.why ~= "" and (" (" .. ship.publish.why .. ")") or "") .. " since " .. brt(ship.publish.at)
     end
+  end
+  local items = report.items
+  if items then
+    local function list(set)
+      local parts = {}
+      for name, n in pairs(set) do parts[#parts + 1] = name .. (n > 1 and (" x" .. n) or "") end
+      table.sort(parts)
+      return #parts > 0 and table.concat(parts, ", ") or "none"
+    end
+    out[#out + 1] = "         not charged (24h): flaky " .. list(items.flaky) .. "; main-red " .. list(items["main-red"])
+      .. "; suite past budget " .. tostring(items["suite-budget"]) .. "x"
   end
   local deploy = L.deploy or {}
   out[#out + 1] = deploy.measured and string.format("deploy   last %d s to %s, %s (target %d s)  %s",

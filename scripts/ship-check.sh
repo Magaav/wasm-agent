@@ -51,7 +51,7 @@ node -e '
 ' "$work/here.json" > "$work/failed" 2>/dev/null || true
 if [ ! -s "$work/failed" ]; then
   say "fast.sh exited $code and named no failing row: the failure is the runner's own contract, charged to this branch"
-  echo "FAIL fast.sh (exit $code, no failing row named)"
+  echo "SHIP-FAIL fast.sh (exit $code, no failing row named)"
   exit 1
 fi
 awk -F'\t' '$1=="lua"{print $2}' "$work/failed" > "$work/failed.rows"
@@ -69,20 +69,55 @@ node -e '
   for (const c of r.checks || []) if (c.status === "fail") console.log(c.section + "\t" + c.name);
 ' "$work/base.json" > "$work/base.failed" 2>/dev/null || true
 
-new=0; shared=""
+# CONFIRMED, NOT GUESSED (30/11, #181): one green run on main does not make a red row the branch's - this machine's
+# load-sensitive rows (esc-stops-pty: "120 ms per unit of load") and known-unstable ones (codemode-seam-bytes was in
+# main's own baseline that morning) go red and green by turn. A name red here and green on main is re-run ONCE
+# MORE on each tree, alone: charged only when it is red every time here and green every time on main. Anything
+# mixed is FLAKY - recorded as a factory item, never a refusal.
+shared=""; suspects=""
 while IFS="$(printf '\t')" read -r section name; do
   [ -n "$name" ] || continue
-  if [ "$section" != "lua" ] && [ "$section" != "checks" ]; then
-    echo "FAIL $name (section $section: not re-runnable on main by name, charged here)"; new=$((new + 1)); continue
-  fi
   if grep -qxF "$(printf '%s\t%s' "$section" "$name")" "$work/base.failed"; then
     shared="$shared $name"
     printf '%s\tmain-red\t%s\t%s\n' "$(date -u +%s)" "$name" "$(git rev-parse --short "$basecommit")" >> "$items/items.tsv"
   else
-    echo "FAIL $name (red here, green on main $(git rev-parse --short "$basecommit"))"; new=$((new + 1))
+    suspects="$suspects$(printf '%s\t%s' "$section" "$name")"$'\n'
   fi
 done < "$work/failed"
 [ -n "$shared" ] && say "already red on main, not this branch's:$shared (recorded in $items/items.tsv)"
-if [ "$new" = 0 ]; then say "green in $(( $(date +%s) - started ))s: every failure is main's own"; exit 0; fi
+
+new=0; flaky=""
+if [ -n "$suspects" ]; then
+  printf '%s' "$suspects" | awk -F'\t' '$1=="lua"{print $2}' > "$work/s.rows"
+  printf '%s' "$suspects" | awk -F'\t' '$1=="checks"{print $2}' > "$work/s.checks"
+  printf '%s' "$suspects" | awk -F'\t' '$1!="lua" && $1!="checks" && $2!=""{print $2}' > "$work/s.other"
+  say "confirming $(printf '%s' "$suspects" | grep -c .) name(s): once more alone here and once more on main"
+  WA_FAST_JOBS=1 WA_FAST_ROWS="$work/s.rows" WA_FAST_CHECKS="$work/s.checks" WA_FAST_RESULT="$work/here2.json" bash scripts/fast.sh > "$work/here2.log" 2>&1
+  ( cd "$work/base" && WA_FAST_JOBS=1 WA_FAST_ROWS="$work/s.rows" WA_FAST_CHECKS="$work/s.checks" WA_FAST_RESULT="$work/base2.json" \
+      bash scripts/fast.sh ) > "$work/base2.log" 2>&1
+  fails_of() { node -e '
+    const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+    for (const c of r.checks || []) if (c.status === "fail") console.log(c.section + "\t" + c.name);
+  ' "$1" 2>/dev/null || true; }
+  fails_of "$work/here2.json" > "$work/here2.failed"
+  fails_of "$work/base2.json" > "$work/base2.failed"
+  while IFS="$(printf '\t')" read -r section name; do
+    [ -n "$name" ] || continue
+    key="$(printf '%s\t%s' "$section" "$name")"
+    if [ "$section" != "lua" ] && [ "$section" != "checks" ]; then
+      echo "SHIP-FAIL $name (section $section: not re-runnable by name, charged here)"; new=$((new + 1)); continue
+    fi
+    if grep -qxF "$key" "$work/here2.failed" && ! grep -qxF "$key" "$work/base2.failed"; then
+      echo "SHIP-FAIL $name (red twice here, green twice on main $(git rev-parse --short "$basecommit"))"; new=$((new + 1))
+    else
+      flaky="$flaky $name"
+      printf '%s\tflaky\t%s\tmixed on confirmation (here2 %s, main2 %s)\t%s\n' "$(date -u +%s)" "$name" \
+        "$(grep -qxF "$key" "$work/here2.failed" && echo red || echo green)" "$(grep -qxF "$key" "$work/base2.failed" && echo red || echo green)" \
+        "$(git rev-parse --short HEAD)" >> "$items/items.tsv"
+    fi
+  done <<< "$suspects"
+fi
+[ -n "$flaky" ] && say "flaky, not charged:$flaky (recorded in $items/items.tsv)"
+if [ "$new" = 0 ]; then say "green in $(( $(date +%s) - started ))s: no failure this branch adds"; exit 0; fi
 say "$new failure(s) this branch adds ($(( $(date +%s) - started ))s)"
 exit 1

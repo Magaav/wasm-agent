@@ -46,6 +46,16 @@ import {holdLease, releaseLease} from './lib/sqlite-lease.mjs';
 import {SHIP_CHECK, shipOutcome} from './lib/ship-select.mjs';
 
 const now = () => Math.floor(Date.now() / 1000);
+// THE QUEUE'S OWN TOOLCHAIN (30/11, #180): the per-landing publish failed cargo_missing because the caller's PATH
+// had no ~/.cargo/bin - a landing's result must not depend on which shell started it. The standard rustup
+// location is added when cargo is not already on PATH; nothing else is changed.
+(function ensureToolchain() {
+  const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const has = dir => fs.existsSync(path.join(dir, 'cargo'));
+  if (dirs.some(has)) return;
+  const rustup = path.join(os.homedir(), '.cargo', 'bin');
+  if (has(rustup)) process.env.PATH = [rustup, ...dirs].join(path.delimiter);
+})();
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const say = line => console.log(`landing-queue: ${line}`);
 

@@ -63,6 +63,16 @@ check(screen:find('(target 10)', 1, true) and screen:find('(target 4)', 1, true)
 check(screen:find('STUCK: #5', 1, true) and screen:find('signature_stale', 1, true), 'stuck things are on the screen')
 check(select(2, screen:gsub('\n', '')) <= 12, 'one screen: at most 12 lines')
 
+-- The factory's items: what a ship did not charge, inside the window only.
+local items = factory.items(table.concat({
+  (NOW - 60) .. '\tflaky\tesc-stops-pty\tmixed', (NOW - 30) .. '\tflaky\tesc-stops-pty\tmixed',
+  (NOW - 90) .. '\tmain-red\tmission-amend\tabc', (NOW - 40 * h) .. '\tflaky\told-row\tx', (NOW - 5) .. '\tsuite-budget\t700s\tabc',
+}, '\n'), NOW)
+check(items.flaky['esc-stops-pty'] == 2 and items.flaky['old-row'] == nil, 'flaky rows are counted inside 24 h only')
+check(items['main-red']['mission-amend'] == 1 and items['suite-budget'] == 1, 'main-red rows and budget reports are counted')
+report.items = items
+check(factory.render(report):find('flaky esc-stops-pty x2', 1, true), 'and the screen names them:\n' .. factory.render(report))
+
 -- No checkout: the lane says how to name one instead of failing the whole screen.
 factory.repo = function() return nil end
 local bare = factory.collect({ data = '/scratch' })
