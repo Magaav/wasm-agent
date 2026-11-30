@@ -1858,6 +1858,13 @@ WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-mcp-vault-approval.lua" WASM_AGENT_
   "$BIN" --db "$MCP_VAULT_HOME/ledger.db" | grep 'mcp vault approval ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-secret-guard.lua" WASM_AGENT_HOME="$MCP_VAULT_HOME" \
   "$BIN" --db "$MCP_VAULT_HOME/guard.db" | grep 'secret guard ok'
+# 23/11: the checkout's own scripts/ was a secret root, so on a node whose WASM_AGENT_LUA_ROOT names the
+# checkout every agent tool refused the repo's own tests, benches and probes (scripts/main-health.sh,
+# scripts/lib/speed-stats.lua, scripts/speed/probe_common.py). It is now the tree the agent works in, and
+# what an approval covers there - the connector runtime, lua/core/mcp.lua M.RUNTIME - is refused BY NAME.
+# The row runs with the gate's own WASM_AGENT_LUA_ROOT, so it proves the shape a tree node has.
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-secret-guard-tree.lua" WASM_AGENT_HOME="$MCP_VAULT_HOME" \
+  "$BIN" --db "$MCP_VAULT_HOME/guard-tree.db" | grep 'secret guard tree ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-mcp-request-shape.lua" WASM_AGENT_HOME="$MCP_VAULT_HOME" \
   "$BIN" --db "$MCP_VAULT_HOME/shape.db" | grep 'mcp request shape ok'
 # The Rust half of the same contract (round 8): the allow-list, the --native voucher and the file-kind
