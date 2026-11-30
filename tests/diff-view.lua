@@ -451,6 +451,38 @@ ok(live_changed:find(band_seq(palette.toolDiffRemovedBand), 1, true) ~= nil, "a 
 ok(not live_changed:find("\27[38;2;58;22;32m", 1, true),
   "and never paints its text with the removed band's colour either")
 
+-- A CARD HOLDS NO WIDTH (mission every-block-follows-the-width, Victor 23/11: "the create fence does not
+-- resize like all other components in the TUI once the TUI gets more width"). The card kept the width
+-- it was drawn at because its rows were PADDED to it and its long lines CUT at it where the text was
+-- made - a maximised window then showed the code stopping at the old width with empty space to its
+-- right, and a narrowed one put the row back together around a half with no bar.
+--
+-- What is asserted here is the contract that makes a resize free of that: with `reflow` (the
+-- transcript's own call) the rows are the card's CONTENT - the same bytes at 24 columns and at 140 -
+-- and every changed row travels behind its band's rest-of-row fill (the `\1b<fill>\1` marker,
+-- rust/wa-term/src/transcript.rs `band_row`), so the HOST cuts and pads it at the width it draws at.
+local WIDTHLINE = 'value_' .. string.rep('x', 120) .. '_end'
+local width_change = { path = '/tmp/width/demo.py', before_text = '', after_text = 'line = "' .. WIDTHLINE .. '"\n' }
+local card_narrow = view_lib.diff_block(width_change, 24, true, true) or {}
+local card_wide = view_lib.diff_block(width_change, 140, true, true) or {}
+ok(table.concat(card_narrow, "\n") == table.concat(card_wide, "\n"),
+  "a card's rows are its content: the same rows at 24 columns and at 140 (no block holds a width)")
+local one_row = nil
+for _, row in ipairs(card_wide) do
+  if row:find(" + ", 1, true) and row:find("\1b", 1, true) then one_row = row end
+end
+ok(one_row ~= nil, "a changed row carries its band's fill marker, so the host can pad it")
+if one_row then
+  local marker = one_row:match("^\1b(.-)\1")
+  ok(marker ~= nil and marker:find("\27[K", 1, true) ~= nil,
+    "and the fill it carries erases the rest of the row (EL), after the band's own colour")
+  local whole = visible(one_row:gsub("^\1b.-\1", "")):gsub(" +$", "")
+  ok(whole:find(WIDTHLINE, 1, true) ~= nil,
+    "the changed line is stored WHOLE (nothing is cut where the text is made): " .. string.format("%q", whole))
+end
+for _, row in ipairs(card_wide) do
+  ok(not row:match(" +$"), "no row is padded to a width where a host will pad it: " .. string.format("%q", row))
+end
 
 if failed > 0 then
   print("FAILED " .. failed)

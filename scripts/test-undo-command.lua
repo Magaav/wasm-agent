@@ -66,6 +66,15 @@ for _, row in ipairs(commands.commands) do
 end
 check(listed ~= nil, "/help lists /undo: " .. json.encode(commands.names()))
 check(contains(hint, "last file change"), "and its hint says what it puts back: " .. hint)
+-- The way back is listed too (mission undo-polish, item 3): the route had a redo and the chat had no
+-- door to it, and a door nobody can find is not a door.
+local redo_row = nil
+for _, row in ipairs(commands.commands) do
+  if row.name == "/redo" then redo_row = row end
+end
+check(redo_row ~= nil, "/help lists /redo: " .. json.encode(commands.names()))
+check(contains(tostring(redo_row and redo_row.hint), "after an undo"),
+  "and its hint says when it applies: " .. tostring(redo_row and redo_row.hint))
 check(commands.menu and #commands.names() > 0, "the slash menu is built from the same rows")
 
 local undo = original_dofile("lua/core/undo_command.lua")
@@ -84,23 +93,61 @@ memory.append_turn(sid, { id = host.uuid(), role = "assistant", content = "chang
 local report = undo.run({ session_id = sid, memory = memory, changeset = changeset, nodes = nodes })
 check(report.ok == true, "the last recorded change is undone: " .. json.encode(report))
 check(host.read_file(demo) == "one\ntwo\nthree\n", "and the file holds its previous text again")
-check(contains(report.lines[1], "undo: " .. demo), "the answer names the file it put back: " .. tostring(report.lines[1]))
+-- The row now leads with the VERDICT and the VERSION and puts the path after them (mission undo-polish:
+-- a long path pushed the version - the fact the row exists for - off a narrow terminal's row). Two facts
+-- asserted instead of one concatenation: it says what it did, and it names the file it did it to.
+check(contains(report.lines[1], "undo: restored version"),
+  "the answer says what it did: " .. tostring(report.lines[1]))
+check(contains(report.lines[1], demo), "and names the file it put back: " .. tostring(report.lines[1]))
 check(contains(report.lines[1], "this node"), "and where it put it back: " .. tostring(report.lines[1]))
 check(contains(report.lines[1], host.sha256("one\ntwo\nthree\n"):sub(1, 12)),
   "and the version it now holds, from the record's own address: " .. tostring(report.lines[1]))
 
--- 3. The same change again: the file is already what that turn left behind, so the door refuses by name
---    and writes nothing. A second undo must never quietly eat a newer file.
+-- 3. The same change again: every file already holds its "before" text, so there is nothing to put back
+--    and nothing went wrong. The answer is an ANSWER (nothing_to_undo) that says so and changes nothing -
+--    a second undo must never quietly eat a newer file, and it must never read like a failure either
+--    (mission undo-polish: on the base it said `refused (version_moved)`).
 local again = undo.run({ session_id = sid, memory = memory, changeset = changeset, nodes = nodes })
-check(again.ok == false and again.category == "version_moved",
-  "a second /undo refuses by name instead of restoring over the reader's own state: " .. json.encode(again))
+check(again.ok == false and again.category == "nothing_to_undo",
+  "a second /undo answers nothing_to_undo: " .. json.encode(again))
+check(contains(again.lines[1], "nothing to undo"), "and says it in words: " .. tostring(again.lines[1]))
+check(contains(again.lines[1], "already put back"), "naming the state the file is in: " .. tostring(again.lines[1]))
+check(contains(again.lines[1], demo), "and the file it is about: " .. tostring(again.lines[1]))
+check(contains(again.lines[1], "this node"), "and the machine it is on: " .. tostring(again.lines[1]))
 check(host.read_file(demo) == "one\ntwo\nthree\n", "and nothing was written")
+check(again.reason == "already_put_back", "with the reason it can be decided on: " .. tostring(again.reason))
+
+-- 3b. THE WAY BACK (/redo). The same door shape, the change applied again, verified against the record's
+--     own address - and a second /redo is an answer too: the last change is already applied.
+local forward = undo.redo({ session_id = sid, memory = memory, changeset = changeset, nodes = nodes })
+check(forward.ok == true and forward.category == "redone", "the change is applied again: " .. json.encode(forward))
+check(host.read_file(demo) == "one\nTWO\nthree\n", "and the file holds the text the turn left")
+check(contains(forward.lines[1], "redo"), "the answer says which door answered: " .. tostring(forward.lines[1]))
+check(contains(forward.lines[1], host.sha256("one\nTWO\nthree\n"):sub(1, 12)),
+  "and names the version the file now holds: " .. tostring(forward.lines[1]))
+check(contains(forward.lines[1], demo), "and the file: " .. tostring(forward.lines[1]))
+check(contains(forward.lines[1], "this node"), "and where it is: " .. tostring(forward.lines[1]))
+local forward_twice = undo.redo({ session_id = sid, memory = memory, changeset = changeset, nodes = nodes })
+check(forward_twice.ok == false and forward_twice.category == "nothing_to_undo",
+  "a second /redo answers nothing_to_undo: " .. json.encode(forward_twice))
+check(contains(forward_twice.lines[1], "nothing to redo"),
+  "and says the change is already applied: " .. tostring(forward_twice.lines[1]))
+check(host.read_file(demo) == "one\nTWO\nthree\n", "and it changed nothing")
+-- Back to the undone state, so the next case starts from what its own turn left there.
+check(undo.run({ session_id = sid, memory = memory, changeset = changeset, nodes = nodes }).ok == true,
+  "the change can be put back again after the redo")
+check(host.read_file(demo) == "one\ntwo\nthree\n", "and the file holds its previous text again")
 
 -- 4. A session that recorded nothing says so, with the name the brief asks for.
 local empty = memory.start_session("", "undo nothing", { user_id = "master" })
 local none = undo.run({ session_id = empty, memory = memory, changeset = changeset, nodes = nodes })
 check(none.ok == false and none.category == "nothing_to_undo", "an untouched session refuses nothing_to_undo: " .. json.encode(none))
 check(contains(none.lines[1], "nothing"), "and says it in words: " .. tostring(none.lines[1]))
+local none_redo = undo.redo({ session_id = empty, memory = memory, changeset = changeset, nodes = nodes })
+check(none_redo.ok == false and none_redo.category == "nothing_to_undo",
+  "and /redo in that session answers nothing_to_undo too: " .. json.encode(none_redo))
+check(contains(none_redo.lines[1], "redo: refused (nothing_to_undo)"),
+  "naming the door that refused: " .. tostring(none_redo.lines[1]))
 
 -- 5. A file the turn CREATED: undo restores text and never deletes, so the answer says so rather than
 --    claiming the file is gone (changeset.lua's stated limit).
@@ -163,6 +210,24 @@ check(wrote and wrote.args.content == "alpha\nbeta\ngamma\n", "carrying the prev
 check(contains(crossed.lines[1], "on " .. PEER), "and the answer names that node: " .. tostring(crossed.lines[1]))
 check(contains(crossed.lines[1], host.sha256("alpha\nbeta\ngamma\n"):sub(1, 12)),
   "with the version the peer now holds: " .. tostring(crossed.lines[1]))
+-- The way back on a PEER's file: the write crosses as a capability call to that node, and the answer
+-- names the peer and the version, so the guard and the write agree about which machine they are on.
+sent = {}
+local crossed_back = undo.redo({ session_id = remote_sid, memory = memory, changeset = changeset, nodes = nodes })
+check(crossed_back.ok == true and crossed_back.category == "redone",
+  "the peer's change is applied again from here: " .. json.encode(crossed_back))
+check(host.read_file(here) == "alpha\nBETA\ngamma\n", "and the peer's file holds the change again")
+local rewrote = nil
+for _, call in ipairs(sent) do
+  if call.capability == "write" and call.args and call.args.path == here then rewrote = call end
+end
+check(rewrote ~= nil, "through a write capability call to that node, not a local write")
+check(contains(crossed_back.lines[1], "on " .. PEER), "and the answer names that node: " .. tostring(crossed_back.lines[1]))
+check(contains(crossed_back.lines[1], host.sha256("alpha\nBETA\ngamma\n"):sub(1, 12)),
+  "with the version the peer now holds: " .. tostring(crossed_back.lines[1]))
+check(undo.run({ session_id = remote_sid, memory = memory, changeset = changeset, nodes = nodes }).ok == true,
+  "and the change can be put back on the peer again")
+check(host.read_file(here) == "alpha\nbeta\ngamma\n", "with the peer's file back to its previous text")
 
 -- 7. A peer that cannot be read is a refusal by name, and nothing is written here either: unknown is not
 --    yes, and the local file of the same path must not become the thing that gets overwritten.
@@ -195,6 +260,9 @@ check(undo.category("node_unreadable:node_no_answer:/x") == "node_unreachable")
 check(undo.category("no_node_transport:/x") == "node_unreachable")
 check(undo.category("peer_sent_no_change_text:/x") == "not_recorded")
 check(undo.category("write_failed:/x") == "write_failed")
+check(undo.category("already_put_back") == "nothing_to_undo")
+check(undo.category("already_applied") == "nothing_to_undo")
+check(undo.category("changed_since_undo:/x") == "version_moved")
 check(undo.category("something_nobody_classified:/x") == "refused")
 check(undo.category("") == "refused")
 

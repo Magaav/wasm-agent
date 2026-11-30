@@ -224,6 +224,16 @@ signed in where the publish runs, and does main contain the previous release fro
 A bare `wa land --resume` never continues a release run, and a bare `wa release cut --resume` never continues a
 landing.
 
+`linux` publishes the PUBLIC channel - `releases/index-linux.json`, the bundle a machine with NO node installs
+from (`scripts/install.sh` -> `scripts/linux/bootstrap.sh`) - and `fresh` then INSTALLS what it published: the
+public one-liner into a scratch HOME and its default prefix, the release signature and the installer pin,
+`/health` from the node it installed, the updater's own `--check`, the same install plus `/health` for the
+arm64 bundle under qemu-user when this machine can execute one, and the upgrade from the PREVIOUS published
+release through that install's own updater. A proof it attempted and that failed stops the cut by name
+(`fresh_install_failed`, `fresh_health_failed`, `fresh_updater_not_current`, ...); a proof this machine cannot
+make is `not_proved` with the exact reason. The report carries it as `## install proofs`: one line per proof,
+proved or not proved and why, with macOS and Windows named as not proved (no public channel) instead of implied.
+
 ## Resumable, and what it refuses to repeat
 
 The journal is `<config>/land/<run>/journal.json`; each step's evidence is

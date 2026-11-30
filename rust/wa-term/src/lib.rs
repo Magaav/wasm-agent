@@ -16,6 +16,7 @@
 // those `unsafe fn` would only move the `unsafe` to every registration site without making them safer,
 // so the lint is allowed once here, with the reason.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod blocks;
 pub mod build_status;
 pub mod keymap;
 pub mod links;

@@ -1282,6 +1282,10 @@ check linux-channel bash scripts/test-linux-channel.sh
 # ONE `v` IN THE VERSION LINE (Fable, 24/11): `wa --version` on a node installed from the public channel printed
 # `vv0.1.1` (the label IS the published release tag). Four install records through the real binary, no network.
 check version-once bash scripts/test-version-prints-once.sh
+# THE INSTALL PROOF (Fable 22/11): the prover every release now ends with, judged against a whole fixture channel
+# built out of local files - the three proofs, the five lines, the signature path and every refusal by name.
+# No network, no build, no gh; it installs this node's own binary into a scratch HOME (~15 s).
+check fresh-install bash scripts/test-fresh-install.sh
 # `wa <verb> --help` IS A QUESTION AND RUNS NOTHING (Fable 23/11): every acting verb the tree declares, held to a
 # usage line, exit 0 and no other output - measured 09:30Z, `wa update --help` ran a local update. Hermetic, ~10 s.
 check cli-help bash scripts/test-cli-help.sh
@@ -1341,6 +1345,14 @@ check release-channel bash scripts/test-release-channel-e2e.sh
   # box used to put it in the last cell of the cut row), and the second visit to a width draws the rows
   # the first one did. A view change cannot be judged by a Lua double alone, hence a real pty here too.
   WA_BIN="$bin" check reflow-blocks-pty node scripts/test-reflow-blocks-pty.mjs
+  # EVERY BLOCK FOLLOWS THE WIDTH (mission every-block-follows-the-width, Victor 23/11: "the create
+  # fence does not resize like all other components in the TUI once the TUI gets more width ... fix it
+  # in such a way that the next added components naturally fit TUI resize"). The list of blocks is not
+  # here: it is scripts/fixtures/block-kinds.json, which rust/wa-term/tests/block_registry.rs keeps
+  # EQUAL to the registry in rust/wa-term/src/blocks.rs - so a kind added later is measured without
+  # anyone remembering this row, and a kind missing from the registry fails that test by name. The real
+  # binary in a private tmux pty, one of every kind on screen, resized 80 -> 140 -> 60 -> 80.
+  WA_BIN="$bin" check block-resize-pty node scripts/test-block-resize-pty.mjs
   # THE TURN'S ROW IS ON SCREEN IN UNDER A SECOND OF THE ENTER (change/chat-start-guard, Victor 22/11):
   # wa chat, "hi", and the status row at once - with a roster holding a peer that never answers and a
   # provider-limits stub that takes 5 s, both of which used to be read on the path of the Enter. Measured

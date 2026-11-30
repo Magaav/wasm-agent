@@ -49,6 +49,10 @@ local output = dofile("lua/core/pure.lua")("lua/core/tool_output.lua")
 -- re-evaluates a file, which would give each caller its own numbers and make the shared budget
 -- untestable. The idiom is lua/core/refusal.lua's (package.loaded, published once).
 if package.loaded['codemode_pending'] then return package.loaded['codemode_pending'] end
+-- What a command's answer keeps for the caller (lua/core/bash_result.lua). A call that SETTLES through
+-- a handle is slimmed by the same function the dispatcher uses, so wait(op) and a direct call answer
+-- one shape (this module's script_result, mission slim-settled-handle).
+local bash_result = dofile("lua/core/bash_result.lua")
 local M = {}
 
 -- The wait a call gets when it names none, and the ceiling on any wait. There is no third bound from
@@ -644,7 +648,11 @@ do
       ctx.background_operation = saved_background
       if not ok then return { result = { error = tostring(result), effect = "unknown", replay_allowed = false } } end
       if type(result) == "table" and type(result.operation_id) == "string" and result.operation_id ~= "" then
-        return { op = result.operation_id, watch = watched }
+        -- The command text rides with the handle for the ONE field built from it when the handle
+        -- settles (script_result: the rg --replace note). Never copied into an answer, and never
+        -- written for a call that answered at once - this line is reached only by a started operation.
+        return { op = result.operation_id, watch = watched,
+          command = type(copy.command) == "string" and copy.command ~= "" and copy.command or nil }
       end
       -- A refusal, a guarded command, a rejected timeout: the call finished, and it answers as it
       -- always did. A refusal is never permission to run the command a second way.
@@ -938,7 +946,8 @@ do
       if result.state == "pending" and type(result.op) == "string" and result.op ~= "" then
         -- The peer adopted it: the handle is its operation id, and the node is what routes every later
         -- wait and cancel back to the machine the work is actually on.
-        return { op = result.op, node = tostring(result.node or params.node) }
+        return { op = result.op, node = tostring(result.node or params.node),
+          command = type(params.command) == "string" and params.command ~= "" and params.command or nil }
       end
       -- A refusal, a settled command, an unreachable peer: an answer, never a second attempt.
       return { result = result }
@@ -1417,6 +1426,29 @@ local function handle(record, waited_s, state)
   return out
 end
 
+-- THE ANSWER A SCRIPT READS, NOT THE RECORD IT POINTS AT (mission slim-settled-handle, 23/11).
+--
+-- A command that settles through a handle answered the WHOLE operation record: measured on this branch's
+-- base, one real run block - `const h = await tools.bash({command:"sleep 3; echo done", wait_s:0});
+-- await wait(h.op)` - answered 46 fields and 1,624 bytes for 5 bytes of stdout, while the same command
+-- called directly answers 12 fields and 261 bytes. Same function, same allow-list as the direct path and
+-- the script's inline call (lua/core/bash_result.lua `slim_for`), so a call is one shape whatever settled
+-- it. Nothing is lost: every dropped field is on the operation record, and
+-- `operation {action="status", id=<operation_id>}` answers that record whole (M.snapshot - the pointer,
+-- deliberately NOT slimmed).
+--
+-- The command text travels with the handle (`record.command`, set by the executor that started it) for the
+-- ONE field built from it, the `note` that says `rg -rn` is ripgrep's --replace (parity with the direct
+-- path, bash_result.rg_replace). A peer's handle is slimmed with the capability its executor only ever
+-- adopts for a command (`bash`), so a peer that answers fat costs the caller nothing new. A handle whose
+-- tool is neither is answered exactly as its executor built it.
+local function script_result(record, result)
+  if type(result) ~= "table" or type(record) ~= "table" then return result end
+  local tool = tostring(record.tool or "")
+  if tool ~= "bash" and tool ~= "remote" then return result end
+  return bash_result.slim_for(tool, { command = record.command, capability = tool == "remote" and "bash" or nil }, result)
+end
+
 -- ONE RESULT SHAPE (21/11). A call that settles inside its wait answers the tool's own result - stdout,
 -- code, ok - and wait(op) on the very same handle used to answer it one level down, under result. Two
 -- shapes for one call is a cost the model paid: it read r.result.stdout on a flat answer, got nothing,
@@ -1520,6 +1552,8 @@ function M.invoke(dispatch, opts, name, params, raw, wait_s)
     detached = (type(wait_s) == "number" and wait_s <= 0) or name == "operation" or nil,
     session = tostring(opts.session or ""), args = tostring(host.sha256(raw or "{}")),
     node = started.node,
+    -- The command this handle is running, for the settled answer's own note (script_result).
+    command = started.command,
     -- An outbox handle can be a DRAFT, and a draft is the one outbox handle a cancel can stop
     -- (`stoppable`): the executor answers it in `started.draft`, so the record keeps it.
     draft = started.draft }
@@ -1685,7 +1719,7 @@ function M.wait(dispatch, opts, asked, wait_opts)
           M.save(scope, index)
           -- The same flat shape a direct call answers (M.flat_entry): the tool's result fields at the
           -- top level, the handle's facts beside them.
-          entry = M.flat_entry(id, record.tool, record.state, result,
+          entry = M.flat_entry(id, record.tool, record.state, script_result(record, result),
             record.state ~= "done" and record.error or nil)
           if until_kind == "any" then stop_waiting = true end
         else
@@ -2087,7 +2121,7 @@ function M.announce(scope)
         -- for a later results.get(). A handle whose blob cannot be read is announced by name instead of
         -- silently answering an empty object.
         local value, why = M.retained(record.op, scope)
-        local entry = M.flat_entry(record.op, record.tool, record.state, value,
+        local entry = M.flat_entry(record.op, record.tool, record.state, script_result(record, value),
           record.state ~= "done" and record.error or nil, record.result)
         if value == nil and why then entry.result_error = tostring(why) end
         out[#out + 1] = entry
@@ -2149,6 +2183,9 @@ function M.wake_settled(dispatch, opts, scope, on_settled)
           settle(executor, dispatch, opts, scope, index, record, state)
           changed = true
           local value = record.result and select(1, M.retained(record.op, scope)) or nil
+          -- The wake row is a settled answer a model reads too, so it is the same shape as wait(op)
+          -- and a direct call (script_result above), never the whole operation record.
+          value = script_result(record, value)
           local called, scheduled = pcall(on_settled or function() return false end, record, value)
           if called and scheduled then
             -- SCHEDULING IS NOT DELIVERY (G blocker, Fable 24/11). This used to set both `woke_at` and

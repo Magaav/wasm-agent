@@ -146,10 +146,29 @@ from the row in the shared `run_script` (`lua/core/codemode.lua`, `session_vars`
 `tools.bash` - and a peer's `bash` through `tools.remote`, as one call or as an entry of a read-only
 batch - answers what a caller ACTS on, and nothing else:
 
-`stdout`, `stderr`, `code`, `ok`, `node` (a peer's answer), `operation_id`, `timeout_ms`, the
+`stdout`, `stderr`, `code`, `ok`, `node` (the machine that ran it: a peer's answer names the peer,
+and a LOCAL one names this node since 23/11 - measured at 12 bytes on a 261-byte direct answer in a
+checkout whose directory is `wt`, 15 on a node called `avell`; before that, "this machine" was the
+meaning of an ABSENT key, which is the first thing a compacted context loses),
+`operation_id`, `timeout_ms`, the
 truncation facts (`stdout_truncated`, `stderr_truncated`, `output_truncated`, `output_complete`,
-`stdout_elided_bytes`, `stderr_elided_bytes`, `stdout_bytes`, `stderr_bytes`) and every hint or
-refusal sentence (`output_hint`, `error`, `note`, `fix`, `normalized`).
+`stdout_elided_bytes`, `stderr_elided_bytes`, `stdout_bytes`, `stderr_bytes`), every hint or
+refusal sentence (`output_hint`, `error`, `note`, `fix`, `normalized`), and the fields that say WHY a
+call did not do what it was asked - `queue_state`/`queue_waited_ms` (it timed out in the node's queue:
+"it never started", not "it ran and broke"), `blocked_on`/`blocked_note` (parked on a lock, and whose),
+and `settled` (whether the work ended at all). The last three families were added on 23/11, when the
+mission's own narrowed run caught a settled queue timeout arriving without the queue's own name.
+
+A command that settles through a HANDLE answers the same list (23/11). `await wait(op)` on a `bash`
+handle used to answer the whole operation record - measured on the base in one real run block: 46
+fields and 1,624 bytes for 5 bytes of stdout, against 12 fields and 261 bytes for the same command
+called directly; it answers 20 fields and 520 bytes now, and the record still answers all 26 of its
+fields through `operation {action:"status"}`. One function decides it for both producers
+(`lua/core/bash_result.lua`, `slim_for`), so a call that settles inside its wait, a call collected by
+`wait(op)`, a row announced as `pending_settled` and a wake row are one shape. A handle that is still
+PENDING is not touched - it keeps `stdout_path`/`log_path`/`progress`/`next` - and neither the
+retained result (`results.get(op)`) nor the operation record loses a field: the answer stops COPYING
+the record, it does not replace it.
 
 Everything the answer used to repeat about the CALL is one handle away, not gone:
 `operation {action:"status", id:<operation_id>}` answers the operation record - `timing` (per phase),
@@ -218,10 +237,13 @@ never told "still running" with nothing it can do about it.
   a margin)`. A wait never outlives the script that started it; a `wait_s` that is not a number is
   refused by name (`invalid_wait_s`), never quietly replaced with the default.
 * `wait(op | [ops], {wait_s, until:"all"|"any"})` is the one resume: 1..20 ops, one entry per op in the
-  order asked, **in the same shape a direct call answers** (21/11, "one result shape"). A settled entry
+  order asked, **in the same shape a direct call answers** (21/11, "one result shape"; true for a
+  command since 23/11, above). A settled entry
   carries the tool's own result fields at the top level - `stdout`, `code`, `ok`, ... - with the
   handle's facts beside them: `op`, `tool`, `state:"done"` (or `state:"failed"` plus `reason`), and
   `state_name` when the tool's own result also used the word `state` (an operation says "completed").
+  A command's fields are the allow-listed ones and not the record's: `timing`, `effective_cwd`,
+  `owner_boot`, `stdout_path` and the rest are one `operation {action:"status"}` away.
   There is no `result` key to reach through: the same call settles inline as `{stdout, code, ok, ...}` and
   collected as `{stdout, code, ok, ..., op, state}` - which is the whole point. A pending entry has no
   result to flatten and stays `{state:"pending", op, tool, waited_s, progress}`.
@@ -248,7 +270,7 @@ never told "still running" with nothing it can do about it.
   effect.
 * No orphans: an op nobody resumed still settles, and is reported **once**, on the next script of that
   scope (`pending_settled`), the same exactly-once idea the Sentinel's deploy outcome uses. Each row is
-  the answer itself in that same flat shape, with `result_sha256` beside it for a later
+  the answer itself in that same flat, allow-listed shape, with `result_sha256` beside it for a later
   `results.get(op)` - the model reading an announced handle never has to reach through a hash either.
 
 ## A pause, and base64 (22/11)
@@ -330,8 +352,9 @@ terminal open, or with only the node serving.
   placement tick (`wa_orchestrator_tick`) and by the interactive CLI's idle prompt
   (`lua/core/chat.lua`). Nothing new claims it: the two surfaces that already start a turn with
   nobody typing do the work, so a session no terminal is on still wakes as soon as a node serves it.
-* **The row says** the answer itself, in the same flat shape `wait(op)` answers (see "one result
-  shape" above), and the list of handles that are STILL pending with their op, tool, state and age -
+* **The row says** the answer itself, in the same flat, allow-listed shape `wait(op)` answers (see "one
+  result shape" and "What a command's answer carries" above), and the list of handles that are STILL
+  pending with their op, tool, state and age -
   so a model that restarts or is compacted needs no memory of what it left running. The state is
   named per handle (`running` or `unknown`, both open, not the same news), not implied by the header.
   It is labelled as automated node state (`[self-wake · a pending call settled]`), never as the
