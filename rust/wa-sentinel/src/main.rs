@@ -2638,18 +2638,6 @@ impl Held {
     }
 }
 
-/// How long a session is given to reach a step boundary before a wait for idle is reported as bounded.
-/// The installer writes the same number into the deploy-pending marker and its phase record
-/// (`WA_DEPLOY_IDLE_BOUND`, scripts/upgrade.sh); this is the sentinel's read of that one knob, so the
-/// deferral line and the installer cannot disagree about how long "waiting" may last.
-pub(crate) fn deploy_idle_bound_secs() -> u64 {
-    std::env::var("WA_DEPLOY_IDLE_BOUND")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(1800)
-}
-
 /// How long a deploy request may be held for a busy node before it proceeds over PAUSED sessions only.
 ///
 /// Three minutes (22/11): a session on this build pauses at its next step boundary, so the node is idle in
@@ -2932,9 +2920,18 @@ pub(crate) fn replay_requeues() -> u32 {
     back
 }
 
+/// The held line's words, with THE bound the hold is enforced by (`hold_bound_secs`, the one the request loop
+/// compares `waited` with). It printed the installer's idle bound (`WA_DEPLOY_IDLE_BOUND`, 1800 s) while the hold
+/// passed over paused sessions at 180 s (deploy-bound-number, 22/11): one number on screen, another enforced.
+fn hold_line(why: &str, bound: u64) -> String {
+    if bound == 0 {
+        return format!("{why} (waiting for idle; running turns pause at their next step, no bound: WA_DEPLOY_HOLD_BOUND=0)");
+    }
+    format!("{why} (waiting for idle; running turns pause at their next step, bound {bound}s)")
+}
+
 fn announce_hold(held: &mut Held, key: &str, verb: &str, why: &str, asked: &str) {
-    let bound = deploy_idle_bound_secs();
-    let why = format!("{why} (waiting for idle; running turns pause at their next step, bound {bound}s)");
+    let why = hold_line(why, hold_bound_secs());
     if let Ok(bytes) = std::fs::read(sentinel_dir().join("requests").join(key)) {
         if let Ok(request) = serde_json::from_slice::<Value>(&bytes) {
             if let Err(error) = deploy_protocol::record(&request, key.trim_end_matches(".json"), "held", &why) {
