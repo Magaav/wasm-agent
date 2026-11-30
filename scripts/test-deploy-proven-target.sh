@@ -91,5 +91,27 @@ hides "the detached tree is NOT refused as a stale pin (ancestry decides)" "$DEP
 hides "and it does not wait for the tree to become the tip" "$DEPLOY_OUT" "canonical_busy"
 [ "$(git -C "$WORK/pins/target-${P1:0:12}" rev-parse HEAD 2>/dev/null)" = "$P1" ] && ok "the target worktree is at P1" || bad "no worktree at P1"
 
+echo "test-deploy-proven-target: --expected-sha means this exact PROVEN sha (Fable 30/11, (iv) and old requesters)"
+# An old requester sends the tip, which has no artifact: a distinct answer (exit 75) naming the newest proven.
+deploy "$INSTALL" --expected-sha "$P2" --request-id t1 --reason t
+[ "$DEPLOY_RC" = 75 ] && ok "the unproven tip is refused with exit 75" || bad "the unproven tip: exit $DEPLOY_RC, want 75"
+shows "...by name" "$DEPLOY_OUT" "refused(target_not_proven): ${P2:0:12}"
+shows "...with the machine-readable newest proven" "$DEPLOY_OUT" "newest_proven=$P1"
+shows "...and the sha it may ask for" "$DEPLOY_OUT" "--expected-sha $P1"
+# A proven sha behind the tip is taken: it is on main, not the tip, and that is the point.
+deploy "$INSTALL" --expected-sha "$P1" --request-id t2 --reason t
+hides "a proven sha behind the tip is not refused as 'not exact origin/main'" "$DEPLOY_OUT" "not exact origin/main"
+hides "...nor as unproven" "$DEPLOY_OUT" "target_not_proven"
+shows "...and it is deployed from a worktree at it" "$DEPLOY_OUT" "deploying the proven artifact ${P1:0:12}"
+# --commit and --expected-sha naming two different commits is refused.
+deploy "$INSTALL" --commit "$P1" --expected-sha "$P2" --request-id t3 --reason t
+shows "two different targets are refused" "$DEPLOY_OUT" "refused(target_twice)"
+
+echo "test-deploy-proven-target: WA_DEPLOY_UNPROVEN=1 builds an unproven commit, said out loud (v)"
+DEPLOY_EXTRA_ENV="WA_DEPLOY_UNPROVEN=1" deploy "$INSTALL" --commit "$P2" --reason "a source build on purpose"
+hides "it is not refused" "$DEPLOY_OUT" "target_not_proven"
+shows "it says the record will carry it" "$DEPLOY_OUT" "proven=unproven-by-request"
+shows "the install record has the field" "$(grep -c 'proven=%s' "$TREE/scripts/deploy.sh")" "1"
+
 echo "test-deploy-proven-target: $checks checks, $failed failed"
 [ "$failed" = 0 ]
