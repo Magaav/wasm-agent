@@ -320,7 +320,7 @@ wa-email 44c73d1b1df0f3d62362b5f99d56b183f5793f7f6ec2343aac5180d7e9890db8 565827
 # downloaded file into the directory the node grants it (`/downloads`, capabilities.dirs) instead of
 # pushing the bytes through the job's progress stream, so media is bounded by what the node KEEPS
 # (64 MB) and not by the queue (1 MiB). Built at the pinned root with the tree's OWN toolchain.
-wa-whatsapp d1097ca5b9785537ce5c8eecb32099c1d875541f6bbfb502672957c76f649c56 8994809
+wa-whatsapp 82caf707d0ab899460db2b12f41822156b933c99481989243777ea51af344b82 9004375
 # 27/11 first pin of vision (change/vision-is-a-component): the reading of an image becomes a component
 # (wit/vision: async read -> words, boxes and confidence; models.lock carries the model pins). The engine is
 # rten 0.28 on the PP-OCRv3 det+rec pair the node already ships, and the model bytes are HOST-SUPPLIED - they
