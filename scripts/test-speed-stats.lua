@@ -55,6 +55,10 @@ local function entry(sha, load, value, extra)
   for _, name in ipairs({ 'first_token', 'tool_roundtrip', 'remote_roundtrip' }) do
     rows[name] = { samples = { 300 }, load = load }
   end
+  -- esc_stop has a bound of its own (300 ms idle): the fixture sits under it, so only the subject is judged.
+  for _, name in ipairs({ 'esc_stop', 'piped_start' }) do
+    rows[name] = { samples = { 200 }, load = load }
+  end
   for name, row in pairs(extra or {}) do rows[name] = row end
   return stats.finish({ sha = sha, load = load, rows = rows })
 end
@@ -177,7 +181,7 @@ check(mixed_verdict.rows[1].comparable == 2 and mixed_verdict.rows[1].state == '
 -- the kind land-quick recorded, and a line written before kinds existed is counted and named, never used.
 local function landing_point(sha, load, ms, kind)
   local rows = {}
-  for _, other in ipairs({ 'start', 'first_token', 'tool_roundtrip', 'remote_roundtrip' }) do
+  for _, other in ipairs({ 'start', 'first_token', 'tool_roundtrip', 'remote_roundtrip', 'esc_stop', 'piped_start' }) do
     rows[other] = { samples = { 300 }, load = load }
   end
   rows.landing = { samples = { ms }, load = load }
@@ -251,7 +255,7 @@ check(kind_delta_table:find('(landing kind differs)', 1, true) ~= nil,
 -- ---- the change against the previous commit -------------------------------------------------------
 local with_previous = { entry("before", 1.0, 400), entry("after", 4.0, 500) }
 local deltas = stats.deltas(with_previous, with_previous[2])
-check(#deltas == 4 and math.abs(deltas[1].delta_pct - 25) < 0.001,
+check(#deltas == 6 and math.abs(deltas[1].delta_pct - 25) < 0.001,
   'the delta against the previous commit is 25% on the start row, and every live row is compared (' .. #deltas .. ')')
 check(deltas[1].comparable == false, 'a delta across two different loads says the loads differ')
 
@@ -275,6 +279,23 @@ check(table_text:find('no speed line', 1, true) == nil, 'the table found the com
 check(stats.format_table(reread, 'nope'):find('no speed line', 1, true) ~= nil,
   'a commit with no line says so instead of printing dashes as a verdict')
 os.remove(path)
+
+-- ---- a row with a bound of its own (Fable 30/11: the Esc stop's 300 ms left the suite for the board) -------
+check(stats.bound_at('esc_stop', 0) == 300 and stats.bound_at('esc_stop', 10) == 1200 and stats.bound_at('esc_stop', 40) == 2000,
+  'the esc_stop bound is the row\'s old one, unchanged: 300 idle, 120 per unit of load, never over 2000')
+check(stats.bound_at('start', 1) == nil, 'a row without a promise has no bound')
+check(stats.bound_at('piped_start', 0) == 900 and stats.bound_at('piped_start', 12) == 900, 'the piped start keeps its flat 900 ms promise')
+local over = stats.judge({}, entry('over', 1.0, 200, { esc_stop = { samples = { 350, 360, 340 }, load = 1.0 } }))
+local esc_row
+for _, row in ipairs(over.rows) do if row.name == 'esc_stop' then esc_row = row end end
+check(esc_row and esc_row.red == true and esc_row.over_bound == 300, 'a median over its bound is RED even with no baseline')
+local over_table = stats.format_table({ entry('over', 1.0, 200, { esc_stop = { samples = { 350 }, load = 1.0 } }) }, 'over')
+check(over_table:find('RED: over its 300 ms bound', 1, true) ~= nil,
+  'and the table says which promise it broke:\n' .. over_table)
+local loaded = stats.judge({}, entry('loaded', 5.0, 200, { esc_stop = { samples = { 550 }, load = 5.0 } }))
+local loaded_row
+for _, row in ipairs(loaded.rows) do if row.name == 'esc_stop' then loaded_row = row end end
+check(loaded_row and not loaded_row.over_bound, '550 ms at load 5 is inside its 600 ms bound')
 
 if failures > 0 then
   print(string.format('speed-stats: %d FAIL of %d', failures, checks))

@@ -184,8 +184,11 @@ try {
     during = screen();
   } catch { during = screen(); }
   const waited = openedAt > 0 ? openedAt - askedAt : -1;
-  check('`/sessions` opens DURING the run, within ' + OPEN_MS + ' ms',
-    openedAt > 0 && waited <= OPEN_MS,
+  // DURING THE RUN IS AN ORDER, NOT A DURATION (Fable 30/11: a suite row never asserts a duration): the panel is
+  // on screen while the held answer is still not - the model call is held HOLD_MS (20 s), and a panel that
+  // waited for the run would come up after the answer. The time it took is printed, never judged here.
+  check('`/sessions` opens DURING the run, while the model call is still held',
+    openedAt > 0 && !during.includes(ANSWERS[1]),
     openedAt > 0 ? ('opened after ' + waited + ' ms\nthe screen:\n' + during) : ('never opened mid-run; the screen:\n' + during));
   // WHAT THE CLIENT DRAWS, not what the blocking balloon prints: the published page carries the title and
   // the session rows, and the reader thread adds its own footer (`↑↓ to move · Enter to select`). The

@@ -68,7 +68,9 @@ case "$out" in
   *'"reason":"not_attached"'*) ;;
   *) fail "the probe child did not name the peer not attached: $out" ;;
 esac
-[ "$child_ms" -lt 5000 ] || fail "the probe child took ${child_ms} ms: a peer the rendezvous already knows is not attached must not cost a relay hold"
+# AGAINST THE HOLD, not a budget (Fable 30/11: a suite row never asserts a duration): the relay holds an attempt for
+# ATTACH_HOLD = 20 s, so an answer before that hold could have ended was not waited out.
+[ "$child_ms" -lt 20000 ] || fail "the probe child took ${child_ms} ms: a peer the rendezvous already knows is not attached must not cost a relay hold"
 grep -q 'REQ POST /relay/send' "$SCRATCH/child.log" 2>/dev/null && fail "the probe child asked the relay for a peer the rendezvous reports as not attached"
 stop_stub
 
@@ -91,10 +93,11 @@ case "$out" in
   *) fail "the second ask did not name the peer not attached: $out" ;;
 esac
 grep -q 'REQ POST /relay/send' "$SCRATCH/turn.log" 2>/dev/null && fail "the tools path asked the relay for a peer the rendezvous reports as not attached"
-# A bounded ask still answers inside a second and a half: the whole point is that nobody waits 20 s.
-case "$out" in
-  *'elapsed_ms='[0-9][0-9][0-9][0-9]*) fail "an ask took four digits of milliseconds: $out" ;;
-esac
+# Nobody waits out the 20 s relay hold: every ask answers before it could have ended (an order against the hold,
+# not a budget - Fable 30/11).
+for ms in $(printf '%s' "$out" | grep -oE 'elapsed_ms=[0-9]+' | cut -d= -f2); do
+  [ "$ms" -lt 20000 ] || fail "an ask took ${ms} ms: it waited out the relay hold: $out"
+done
 stop_stub
 
 echo "test-nodes-probe-not-attached: ok (a peer the rendezvous reports as not attached is named in ${child_ms} ms, the relay was never asked, and a cold turn's first ask carries the reason)"

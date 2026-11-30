@@ -65,18 +65,37 @@ M.LOAD_SLACK = 0.5
 M.LOAD_CEILING_PER_CORE = 1.5
 
 -- The rows, in the order a reader wants them: the things Victor feels first, then the two records.
-M.ROWS = { 'start', 'first_token', 'tool_roundtrip', 'remote_roundtrip', 'landing', 'release' }
+M.ROWS = { 'start', 'first_token', 'tool_roundtrip', 'remote_roundtrip', 'esc_stop', 'piped_start', 'landing', 'release' }
 -- The rows that are MEASURED on this machine, and therefore must have a number on every commit: a hole
 -- in one of these is a RED row of the board (M.judge). The other two are records of events.
-M.LIVE = { start = true, first_token = true, tool_roundtrip = true, remote_roundtrip = true }
+M.LIVE = { start = true, first_token = true, tool_roundtrip = true, remote_roundtrip = true, esc_stop = true, piped_start = true }
 M.LABELS = {
   start = 'cold start (process -> key accepted, pty)',
   first_token = 'first token (Enter -> first model byte)',
   tool_roundtrip = 'tool round trip (run(code) -> read a file)',
   remote_roundtrip = 'remote round trip (scratch peer, local)',
+  esc_stop = 'Esc -> a usable prompt (pty, worst leg)',
+  piped_start = 'piped wa chat -> first line',
   landing = 'landing (branch approved -> Local is evolved)',
   release = 'release (cut -> published)',
 }
+
+-- A ROW WITH A PROMISE OF ITS OWN (Fable 30/11): the Esc stop moved here from the suite - a suite row asserts
+-- behaviour and order, never a duration - and it took its bound with it, unchanged: 300 ms on an idle machine,
+-- 120 ms per unit of load, never over 2000 (scripts/test-esc-stops-pty.mjs said exactly this until 30/11).
+-- A median over its bound is RED like a regression is: reported, never blocking.
+-- piped_start: scripts/test-piped-start.mjs held "a piped chat's first line in under 900 ms (median)" until 30/11.
+M.BOUNDS = {
+  esc_stop = { idle_ms = 300, per_load_ms = 120, hard_ms = 2000 },
+  piped_start = { idle_ms = 900, per_load_ms = 0, hard_ms = 900 },
+}
+function M.bound_at(name, load)
+  local bound = M.BOUNDS[name]
+  if not bound then return nil end
+  local l = tonumber(load) or 0
+  if l ~= l or l < 0 then l = 0 end
+  return math.min(bound.hard_ms, math.max(bound.idle_ms, math.floor(l * bound.per_load_ms + 0.5)))
+end
 
 local function number(value)
   local n = tonumber(value)
@@ -252,6 +271,11 @@ function M.judge(history, entry)
         out.red = out.delta_pct > M.RED_PCT
         if out.red then verdict.red[#verdict.red + 1] = out end
       end
+      local bound = M.bound_at(name, out.load)
+      if bound and out.ms > bound then
+        out.over_bound = bound
+        if not out.red then out.red = true; verdict.red[#verdict.red + 1] = out end
+      end
       verdict.rows[#verdict.rows + 1] = out
     end
   end
@@ -421,13 +445,15 @@ function M.format_table(history, sha)
     if row.state == 'ok' then
       -- A VERDICT NAMES ITS EVIDENCE: how many comparable points it rests on, and - for a landing - the
       -- kind it was judged within (the row is not one cost, see M.LANDING_KINDS).
-      state = row.red and string.format('RED: %.1f%% slower than best (%s)', row.delta_pct, M.short(row.best_sha))
+      state = row.over_bound and string.format('RED: over its %d ms bound at this load', row.over_bound)
+        or row.red and string.format('RED: %.1f%% slower than best (%s)', row.delta_pct, M.short(row.best_sha))
         or ('ok (' .. (row.kind and ('landing kind ' .. row.kind .. ', ') or '')
           .. string.format('%d comparable points)', row.comparable))
     else
       -- A hole in a live row is RED here too: the table must not read as fine because a probe could not
       -- run (23/11), and the reason it carries is what the reader acts on.
-      state = (row.red and 'RED ' or '') .. row.state .. (row.reason and (': ' .. row.reason) or '')
+      state = (row.over_bound and string.format('RED: over its %d ms bound at this load; ', row.over_bound) or (row.red and 'RED ' or ''))
+        .. row.state .. (row.reason and (': ' .. row.reason) or '')
       -- LINES WRITTEN BEFORE KINDS EXISTED, named rather than silently dropped: they are in the history and
       -- a reader who wonders why a landing has no baseline is told exactly which lines could not be used.
       if row.no_kind then

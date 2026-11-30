@@ -419,11 +419,9 @@ grep -q 'hold-bound-passed' "$SENT_DIR/sentinel.log" \
   && ok "and the decision is written down" || fail "the bound being passed left no line in the log"
 grep -q 'child completion that starts after the install' "$SENT_DIR/sentinel.log" \
   && ok "the line says WHY a completion is not a holder" || fail "the passing line does not name the completion"
-if [ "$ELAPSED_MS" -lt 10000 ]; then
-  ok "the request was not waited on: the tick answered in ${ELAPSED_MS}ms (N = 10s for this row)"
-else
-  fail "the install took ${ELAPSED_MS}ms, past this row's own 10s bound"
-fi
+# NOT WAITED ON is shown by the install having run and the bound's line in the log (above), not by a stopwatch
+# (Fable 30/11: a suite row never asserts a duration). The time is printed.
+echo "  (the tick answered in ${ELAPSED_MS}ms)"
 
 step "three child completions whose sessions have ENDED hold nothing either (14:37Z-15:20Z, 07308add)"
 reset_box; rm -f "$INSTALLER_LOG"; rm -rf "$PAUSED"
@@ -433,7 +431,7 @@ STARTED_MS="$(date +%s%3N)"
 out="$(WA_DEPLOY_HOLD_BOUND=1 once_out)"
 ELAPSED_MS=$(( $(date +%s%3N) - STARTED_MS ))
 if [ "$(installs)" = "1" ]; then ok "the installer ran once: an admitted completion waits for the install, never for it"; else fail "the deploy waited on three completions: $out"; fi
-if [ "$ELAPSED_MS" -lt 10000 ]; then ok "in ${ELAPSED_MS}ms"; else fail "the install took ${ELAPSED_MS}ms"; fi
+echo "  (in ${ELAPSED_MS}ms)"
 
 step "a failure at the bound is RE-QUEUED once, and installs on the first quiet moment (23/11)"
 reset_box; rm -f "$INSTALLER_LOG"; rm -rf "$PAUSED"
