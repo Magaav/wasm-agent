@@ -3225,6 +3225,12 @@ gate_run bash scripts/test-termux.sh
 # The PUBLIC Linux channel's publisher: build (stubbed), sign (fixture key), verify, upload (fake GitHub), index,
 # and the freshness verdict - with the index left untouched by every refusal. Hermetic, 2 s.
 gate_run bash scripts/test-linux-channel.sh
+# The INSTALL PROOF a release now ends with (scripts/verify-fresh-install.sh): the public one-liner into a scratch
+# HOME, /health, the updater's --check, the arm64 bundle under qemu-user and the upgrade from the previous release,
+# judged here against a fixture channel of local files - plus every refusal by name, including a broken index entry
+# (the case Victor's acceptance turns on). Linux only: it installs and runs ELF binaries.
+if [ "$(uname -s)" = Linux ]; then gate_run bash scripts/test-fresh-install.sh
+else echo 'SKIP: install proof row (needs a Linux host)'; SKIPPED=$((SKIPPED + 1)); fi
 # `wa <verb> --help` runs nothing (Fable 23/11: `wa update --help` ran a local update). Every acting verb the
 # tree declares, driven on this host, its own scratch home and database.
 gate_run bash scripts/test-cli-help.sh

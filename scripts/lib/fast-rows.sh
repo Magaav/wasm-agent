@@ -79,6 +79,10 @@ wa_fast_core_rows() {
   # scripts/test-land-health-program.lua too: it is the one row that proves the health step can START its
   # measurement after an install replaced this process's binary (22/11: every landing that installed stopped
   # at `health` with program_not_found), and it can only prove it by running that binary as its own process.
+  # scripts/test-land-fresh.lua is here because a release now ends by INSTALLING its own published bundle: the
+  # row drives the real `fresh` step against a prover stand-in, so it is fast, offline and names every refusal -
+  # and the step it covers is the one a release must not skip (a landing runs no release steps, so this is the
+  # only place the step is exercised except a real cut).
   # scripts/test-release-channel-e2e.lua is here because it dofiles the land harness (scripts/lib/land-row.lua)
   # AND because it is the only row that runs the real `linux` step of a release end to end -
   # scripts/release-linux.sh, the build receipt, the signature, the index commit - which is the row release F
@@ -92,6 +96,7 @@ wa_fast_core_rows() {
     scripts/test-land-quick-components.lua scripts/test-land-quick-main.lua \
     scripts/test-land-quick-install.lua scripts/test-land-health-program.lua \
     scripts/test-land-linux.lua \
+    scripts/test-land-fresh.lua \
     scripts/test-release-channel-e2e.lua \
     scripts/test-event-ledger.lua scripts/test-product-version.lua \
     scripts/test-refusal-contract.lua scripts/test-tool-schema-fidelity.lua scripts/test-codemode-parity.lua \

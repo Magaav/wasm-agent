@@ -436,11 +436,16 @@ end
 -- worktree would change nothing. That commit carries exactly one path (an allow-list pathspec, checked again
 -- before it is made), it is a fast-forward, and it is read back from the remote - `impl.linux` says why.
 --
+-- `fresh` is the release's own acceptance (Fable 22/11, Victor 23/11): it INSTALLS the bundle this cut just
+-- published, the way a machine with nothing does it, and reports one line per proof. It comes after `linux`
+-- because there is nothing to install before the channel carries the entry, and before `report` because the
+-- summary is where the proofs are printed. `impl.fresh` says what it proves and what it deliberately does not.
+--
 -- `artifacts`/`sign`/`ship` are the three halves of publishing and they are separate steps because the
 -- hosts differ: the build needs a toolchain, the signature needs the vault's admin listener, and the ship
 -- needs a git remote. Keeping them apart is what makes a rerun of one of them cheap - and a signature that
 -- arrives after a stopped run is not thrown away with the build.
-M.STEPS = { "collect", "plan", "review", "merge", "gate", "push", "main", "artifacts", "sign", "ship", "publish", "deploy", "canaries", "linux", "report" }
+M.STEPS = { "collect", "plan", "review", "merge", "gate", "push", "main", "artifacts", "sign", "ship", "publish", "deploy", "canaries", "linux", "fresh", "report" }
 
 -- ---------------------------------------------------------------- the LANDING (FACTORY.md rule 10)
 --
@@ -564,14 +569,14 @@ M.ACCOUNT_NODE = "openclaw"
 -- join is inside `report` (whose seconds carry whatever the landing waited for them at the end).
 M.ESTIMATE_DEFAULTS = {
   collect = 40, review = 5, plan = 5, merge = 150, gate = 300, push = 30, main = 30,
-  artifacts = 480, sign = 150, ship = 120, publish = 180, linux = 600, deploy = 960, report = 5,
+  artifacts = 480, sign = 150, ship = 120, publish = 180, linux = 600, fresh = 300, deploy = 960, report = 5,
 }
 -- Per path, the parts that differ: a Lua-only round signs a small record (seconds) and ships nothing; a
 -- components round builds one wasm bundle and no binary; a full round pays the cross-build.
 M.ESTIMATE_BY_CATEGORY = {
-  ["docs-only"] = { artifacts = 0, sign = 0, ship = 0, publish = 0, deploy = 0 },
-  ["lua-scripts-only"] = { artifacts = 30, sign = 60, ship = 0, publish = 0, deploy = 660 },
-  ["components"] = { artifacts = 240, sign = 0, ship = 0, publish = 0, deploy = 660 },
+  ["docs-only"] = { artifacts = 0, sign = 0, ship = 0, publish = 0, fresh = 0, deploy = 0 },
+  ["lua-scripts-only"] = { artifacts = 30, sign = 60, ship = 0, publish = 0, fresh = 0, deploy = 660 },
+  ["components"] = { artifacts = 240, sign = 0, ship = 0, publish = 0, fresh = 0, deploy = 660 },
   ["compiled"] = {},
 }
 
@@ -646,6 +651,7 @@ function M.plan_steps(category)
     steps.ship = skip("docs-only: no release to ship")
     steps.publish = skip("docs-only: no release to publish")
     steps.linux = skip("docs-only: nothing is compiled, so there is no bundle for the public channel either")
+    steps.fresh = skip("docs-only: no bundle was published, so there is nothing for a fresh machine to install")
     steps.deploy = skip("docs-only: no node needs these bytes (a document is not loaded at runtime)")
     steps.canaries = skip("docs-only: nothing was installed, so no node runs new bytes to prove")
   elseif category == "lua-scripts-only" then
@@ -655,6 +661,7 @@ function M.plan_steps(category)
     steps.ship = skip("a Lua-only round ships no node release: each node installs the tree with its own deploy, which keeps the installed binary")
     steps.publish = skip("a Lua-only round publishes no node release; the signed record is the round's evidence and the deploy is the transport")
     steps.linux = skip("a Lua-only round builds no bundle, and the public channel publishes prebuilt bundles: it moves with the next compiled release")
+    steps.fresh = skip("a Lua-only round published no bundle, so the install proof has nothing to install (it is proved by the next compiled release)")
     steps.deploy = run("the ring, in order: the nodes take the Lua tree and keep their binary (the deploy's Lua fast path)")
     steps.canaries = run("every feature this node runs proves itself, after the deploy read-back; a failed canary makes the release red by name")
   elseif category == "components" then
@@ -665,6 +672,7 @@ function M.plan_steps(category)
     steps.ship = skip("no node release to ship: the bundle is fetched by the tag components-<lock sha12>")
     steps.publish = skip("publishing the bundle needs a credential host: the exact gh line is in the artifacts evidence and the report")
     steps.linux = skip("a components bundle is not a node bundle: the public Linux channel publishes wa/wa-sentinel with their runtime, not wasm components")
+    steps.fresh = skip("a components bundle is not a node bundle, so the public channel published nothing for a fresh machine to install")
     steps.deploy = run("the ring installs the repinned components (and their binary, if the pins moved one)")
   end
   return steps
@@ -765,7 +773,7 @@ end
 M.EVENT_STEP = { collect = "collected", plan = "planned", review = "reviewed", merge = "merged", gate = "gate",
   tests = "tests", push = "pushed", main = "main", install = "installed", health = "main-health",
   artifacts = "artifacts", sign = "signed", ship = "shipped", publish = "published", linux = "linux-channel",
-  deploy = "deployed", report = "reported" }
+  fresh = "fresh-install", deploy = "deployed", report = "reported" }
 -- A step whose fact has two halves: `installed` says the record named the landing, `install-verified` says the
 -- node runs THIS landing's Lua. Two rows, in that order, written only when the step answered green (a failed
 -- install writes `installed` red and `install-failed` from the step itself, never a verified row).
@@ -4193,6 +4201,122 @@ impl.linux = function(run, options)
     tag, #targets, M.LINUX_INDEX, origin, tostring(index_commit):sub(1, 12), version_text, next_text, tostring(version_why), tostring(verdict)) }
 end
 
+
+-- ---------------------------------------------------------------- the install proof (`fresh`)
+--
+-- A RELEASE INSTALLS ITS OWN PUBLIC BUNDLE BEFORE IT CALLS ITSELF DONE (Fable 22/11, Victor 23/11). `linux`
+-- publishes the channel and reads the entry back from the remote; that proves the entry EXISTS. It does not prove
+-- that a machine with nothing can install from it, and on 22/11 nothing did: a fresh machine refused the bundle
+-- that had been published (the installer fetched the verifier and not the keys it verifies against), and the
+-- arm64 bundle had never been executed anywhere but the machine that built it.
+--
+-- So this step runs `scripts/verify-fresh-install.sh`, which does what an operator does on a new machine - the
+-- public one-liner into a scratch HOME and its default prefix, no service, no fonts - and then asks the node it
+-- installed for `/health`, runs the updater's own `--check`, repeats the install for aarch64 under qemu-user,
+-- and installs the PREVIOUS published bundle before updating it to this release. It answers one line per proof.
+--
+-- WHAT A FAILURE HERE MEANS, and what it does not: a proof it ATTEMPTED and that failed stops the cut, by name
+-- (`fresh_install_failed`, `fresh_health_failed`, `fresh_updater_not_current`, ...), because a channel that
+-- does not install is the defect this step exists for. A proof that CANNOT be attempted on this machine - no
+-- qemu-user, no binfmt handler, no arm64 entry, an earlier bundle that shipped no updater beside its binary - is
+-- `not_proved` with the exact reason, and the report prints it as that: never a silent skip, never green.
+M.FRESH_SCRIPT = "scripts/verify-fresh-install.sh"
+-- The prover's own refusal names travel up as `fresh_<name>`, so a stopped release says which half failed and
+-- the whole transcript is in the step's evidence file.
+local function fresh_refusal(text)
+  for line in tostring(text):gmatch("[^\r\n]+") do
+    local name = line:match("^fresh%-install: ([%a][%w_]*):")
+    if name then return name, line end
+  end
+  return nil, first_line(text)
+end
+
+impl.fresh = function(run, options)
+  local evidence = sink(run, "fresh")
+  local tree, sha = run.tree, run.journal.tree_commit
+  if not tree or rev(tree, "HEAD") == nil then
+    return false, { error = "fresh_without_tree", observed = "this run has no checkout to prove the install from",
+      next = "wa release cut --run " .. tostring(run.id) .. " --resume" }
+  end
+  if not sha or #tostring(sha) < 12 then
+    return false, { error = "fresh_without_commit", observed = "the run records no landed commit (tree_commit)",
+      next = "wa release cut --run " .. tostring(run.id) .. " --resume" }
+  end
+  local short = tostring(sha):sub(1, 12)
+  -- THERE MUST BE A CHANNEL ENTRY TO INSTALL. A run whose `linux` step was skipped published nothing, so a fresh
+  -- machine has nothing to fetch and "nothing installs" would be a false red. The plan already skips this step on
+  -- those paths; this is the second refusal, for a caller that reached it anyway.
+  local channel = run.journal.linux
+  if type(channel) ~= "table" or (channel.state ~= "published" and channel.state ~= "already_present") then
+    return false, { error = "fresh_no_channel",
+      detail = "no public bundle was published by this run, so there is nothing for a fresh machine to install",
+      observed = "the linux step recorded " .. tostring(type(channel) == "table" and channel.state or "nothing"),
+      next = "this step proves the channel `linux` publishes: run a release that publishes one, or skip it by name" }
+  end
+  local command = "bash " .. M.FRESH_SCRIPT .. " --commit " .. quote(sha)
+  -- THE ENTRY IS READ AT THE COMMIT THAT CARRIES IT when the run knows it (`index_commit`), not at `main`: the
+  -- raw copy of `main` lags a fresh push by minutes, and a proof must not be red because a CDN was warm. The bytes
+  -- are the ones a machine reads (the same index file) and `linux` already read that commit back from the remote.
+  if channel.index_commit then command = command .. " --ref " .. quote(tostring(channel.index_commit)) end
+  evidence(command_line("prove the install", command))
+  local proved_run = M.exec(command, slashes(tree), 3600)
+  local text = tostring(proved_run.stdout or "") .. tostring(proved_run.stderr or "")
+  evidence(text)
+  local proofs, order, proved, not_proved = {}, {}, 0, 0
+  for line in text:gmatch("[^\r\n]+") do
+    local kind, target, state, detail = line:match("^proof\t([^\t]*)\t([^\t]*)\t([^\t]*)\t(.*)$")
+    if kind and state then
+      proofs[kind] = { kind = kind, target = target, state = state, detail = detail }
+      order[#order + 1] = kind
+      if state == "proved" then proved = proved + 1 else not_proved = not_proved + 1 end
+    end
+  end
+  local function names(state)
+    local listed = {}
+    for _, kind in ipairs(order) do
+      if (proofs[kind].state == "proved") == (state == "proved") then listed[#listed + 1] = kind end
+    end
+    return listed
+  end
+  if (tonumber(proved_run.code) or 1) ~= 0 then
+    local name, line = fresh_refusal(text)
+    local missing = names("not_proved")
+    return false, { error = "fresh_" .. tostring(name or "failed"),
+      detail = "this release does not install itself from its own published channel" ..
+        (#missing > 0 and (" (not proved: " .. table.concat(missing, ", ") .. ")") or ""),
+      observed = tostring(line or first_line(text)),
+      evidence = M.evidence_path(run.id, "fresh"),
+      next = "read the transcript in " .. M.evidence_path(run.id, "fresh") ..
+        ", fix the channel or the bundle, then cut again: a cut whose bundle nothing can install is not done" }
+  end
+  if #order == 0 then
+    return false, { error = "fresh_no_verdict",
+      detail = "the install proof answered no verdict at all", observed = first_line(text),
+      evidence = M.evidence_path(run.id, "fresh"),
+      next = "run the prover by hand: bash " .. slashes(tree) .. "/" .. M.FRESH_SCRIPT .. " --commit " .. short }
+  end
+  if proved == 0 then
+    local lines = {}
+    for _, kind in ipairs(order) do lines[#lines + 1] = kind .. ": " .. tostring(proofs[kind].detail) end
+    return false, { error = "fresh_nothing_proved",
+      detail = "the install proof proved nothing on this machine",
+      observed = table.concat(lines, " | "),
+      evidence = M.evidence_path(run.id, "fresh"),
+      next = "a not_proved proof names what is missing; a release on a machine that proves none of them proves nothing" }
+  end
+  local rows = {}
+  for _, kind in ipairs(order) do rows[#rows + 1] = proofs[kind] end
+  run.journal.fresh = { commit = tostring(sha), channel = tostring(channel.tag or ""), state = "proved",
+    proved = proved, not_proved = not_proved, proofs = rows }
+  local proved_names = {}
+  for _, row in ipairs(rows) do
+    if row.state == "proved" then proved_names[#proved_names + 1] = row.kind .. " (" .. row.target .. ")" end
+  end
+  local missing = names("not_proved")
+  return true, { detail = string.format("proved %d: %s%s", proved, table.concat(proved_names, ", "),
+    (#missing > 0 and ("; not proved " .. #missing .. ": " .. table.concat(missing, ", ")) or "")) }
+end
+
 -- the ring, as configured: `--ring name:mode,...`, else `<config>/land/ring.json`, else M.RING.
 function M.ring(options)
   if options.ring and #options.ring > 0 then return options.ring end
@@ -5413,6 +5537,30 @@ function M.report_text(journal)
     local seconds = step.started_at and step.finished_at and (step.finished_at - step.started_at) or nil
     add(string.format("| %s | %s | %s | %s |", name, tostring(step.state), seconds and tostring(seconds) or "-",
       tostring(step.detail or ""):gsub("|", "/")))
+  end
+  -- THE INSTALL PROOFS (Fable 22/11): one line per proof - proved, or not proved AND WHY. The summary is where a
+  -- release says what it proved, and a report that stayed silent about the arm64 bundle, the upgrade, macOS or
+  -- Windows would let a green run imply coverage nobody measured.
+  if (journal.steps or {}).fresh or journal.fresh or journal.release == true then
+    add("")
+    add("## install proofs")
+    add("")
+    local proofs = (journal.fresh or {}).proofs
+    if type(proofs) == "table" and #proofs > 0 then
+      add("| proof | target | state | detail |")
+      add("| --- | --- | --- | --- |")
+      for _, row in ipairs(proofs) do
+        add(string.format("| %s | %s | %s | %s |", tostring(row.kind), tostring(row.target), tostring(row.state),
+          tostring(row.detail or ""):gsub("|", "/"):sub(1, 240)))
+      end
+      add("")
+      add(string.format("%d proved, %d not proved (transcript: %s)", tonumber(journal.fresh.proved) or 0,
+        tonumber(journal.fresh.not_proved) or 0, M.evidence_path(journal.run, "fresh")))
+    else
+      local step = (journal.steps or {}).fresh or {}
+      add(string.format("not proved: the install proofs did not run (%s%s)", tostring(step.state or "pending"),
+        step.detail and (" - " .. tostring(step.detail)) or ""))
+    end
   end
   if #(journal.deploy or {}) > 0 then
     add("")
