@@ -13,6 +13,8 @@ cat > "$T/publish" <<'EOF'
 echo "$2 $(git -C "$1" rev-parse HEAD)" >> "$T/published"
 [ "${ARTIFACT_FAIL:-}" = 1 ] && { echo "publish-node-binaries: release_not_signed: the sums were not signed"; exit 8; }
 echo "publish-node-binaries ok: node-${2:0:12}"
+if [ "${ARTIFACT_NO_BUNDLE:-}" = 1 ]; then echo "publish-node-binaries: installable-by-download: ${2:0:12} is NOT installable by download: components-aaaa/agent-core.wasm missing"
+else echo "publish-node-binaries: installable-by-download: complete node-${2:0:12} and components-aaaa answer 200 for every asset"; fi
 EOF
 chmod +x "$T/publish"; export T WA_ARTIFACT_PUBLISH="$T/publish" WA_BG_LANE=0
 A_() { bash "$ROOT/scripts/factory-artifact.sh" --repo "$R" "$@"; }
@@ -22,7 +24,7 @@ A_ request "$A" >/dev/null; A_ request "$B" >/dev/null
 out=$(A_ build)
 ok '[ "$(cat "$T/published")" = "$B $B" ]' 'only the newest green request is built, from a tree pinned at it'
 ok 'grep -qP "\tskipped\t$A\tsuperseded by ${B:0:12}" "$ROWS"' 'the older request is recorded superseded, not built'
-ok 'grep -qP "\tbuilt\t$B\tnode-${B:0:12} in \d+s" "$ROWS"' 'the build is recorded with its tag'
+ok 'grep -qP "\tbuilt\t$B\tnode-${B:0:12} in \d+s; installable by download: yes" "$ROWS"' 'the build is recorded with its tag, and installable by download'
 A_ build >/dev/null; ok '[ "$(wc -l < "$T/published")" = 1 ]' 'a built commit is never built twice'
 ok '[ "$(A_ request "$B")" = "factory-artifact: ${B:0:12} already has its artifact" ]' 'nor requested again'
 echo c > "$R/c"; g add -A; g commit -qm c; C=$(g rev-parse HEAD); A_ request "$C" >/dev/null
@@ -33,9 +35,15 @@ ok '[ "$(git -C "$R" worktree list | grep -c artifact-tree)" = 1 ]' 'one stable 
 # systemd's bare environment (the orch-release unit, 30/11: "cargo_missing"): the build gets its toolchain from
 # wa_build_env, the one owner fast.sh uses, so the publisher finds cargo in ~/.cargo/bin with PATH=/usr/bin:/bin.
 mkdir -p "$T/h/.cargo/bin"; printf '#!/bin/sh\necho fake-cargo\n' > "$T/h/.cargo/bin/cargo"; chmod +x "$T/h/.cargo/bin/cargo"
-printf '#!/usr/bin/env bash\ncommand -v cargo > "%s/cargo-seen"\necho "${WA_PUBLISH_COMPONENTS:-unset}" > "%s/components-flag"\necho "publish-node-binaries ok: node-${2:0:12}"\n' "$T" "$T" > "$T/publish2"; chmod +x "$T/publish2"
+printf '#!/usr/bin/env bash\ncommand -v cargo > "%s/cargo-seen"\necho "${WA_PUBLISH_COMPONENTS:-unset}" > "%s/components-flag"\necho "publish-node-binaries ok: node-${2:0:12}"\necho "publish-node-binaries: installable-by-download: complete node-${2:0:12} and c answer 200 for every asset"\n' "$T" "$T" > "$T/publish2"; chmod +x "$T/publish2"
 echo d > "$R/d"; g add -A; g commit -qm d; D=$(g rev-parse HEAD); A_ request "$D" >/dev/null
 env -i PATH=/usr/bin:/bin HOME="$T/h" T="$T" WA_ARTIFACT_PUBLISH="$T/publish2" WA_BG_LANE=0 bash "$ROOT/scripts/factory-artifact.sh" --repo "$R" build > "$T/out" 2>&1
 ok '[ "$(cat "$T/cargo-seen" 2>/dev/null)" = "$T/h/.cargo/bin/cargo" ] && grep -qP "\tbuilt\t$D\t" "$ROWS"' 'from a bare unit environment the build still finds cargo (wa_build_env)'
 ok '[ "$(cat "$T/components-flag")" = 1 ]' 'the publisher is asked for the commit components bundle too (WA_PUBLISH_COMPONENTS=1)'
+# A node published WITHOUT its bundle is not published (Fable 30/11): recorded "no (why)", and built again.
+echo e > "$R/e"; g add -A; g commit -qm e; E=$(g rev-parse HEAD); A_ request "$E" >/dev/null
+ARTIFACT_NO_BUNDLE=1 A_ build > "$T/out"
+ok 'grep -qP "\tbuilt\t$E\tnode-${E:0:12} in \d+s; installable by download: no \(components-aaaa/agent-core.wasm missing\)" "$ROWS"' 'a node without its bundle is recorded NOT installable, with why'
+A_ build > "$T/out"
+ok '[ "$(grep -c "^$E " "$T/published")" = 2 ] && [ "$(grep -P "\tbuilt\t$E\t" "$ROWS" | tail -1 | grep -c "installable by download: yes")" = 1 ]' 'and is built again until it is installable'
 echo "factory artifact: $n checks passed"

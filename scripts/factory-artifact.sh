@@ -24,7 +24,9 @@ items="$(cd "$repo" 2>/dev/null && git rev-parse --path-format=absolute --git-co
   || { echo "factory-artifact: refused(no_repo): $repo" >&2; exit 2; }
 mkdir -p "$items"; rows="$items/artifacts.tsv"; touch "$rows"
 row() { printf '%s\t%s\t%s\t%s\n' "$(date -u +%s)" "$1" "$2" "${3:-}" >> "$rows"; }
-done_for() { awk -F'\t' -v s="$1" '$3 == s && ($2 == "built" || $2 == "covered") { f = 1 } END { exit !f }' "$rows"; }
+# Done means INSTALLABLE BY DOWNLOAD (Fable 30/11): a built/covered row whose detail does not say "installable by
+# download: yes" (a node binary without its components bundle; rows written before 30/11) is built again.
+done_for() { awk -F'\t' -v s="$1" '$3 == s && ($2 == "built" || $2 == "covered") && index($4, "installable by download: yes") { f = 1 } END { exit !f }' "$rows"; }
 
 case "$verb" in
   request)
@@ -83,6 +85,15 @@ else
 fi
 secs=$(( $(date +%s) - started ))
 tag=$(sed -n 's/.*publish-node-binaries ok: \([^ ]*\).*/\1/p' "$log" | tail -1)
-if [ "$rc" = 0 ] && grep -q 'publish-node-binaries: covered:' "$log"; then row covered "$newest" "${tag:-covered} in ${secs}s"; echo "factory-artifact: ${newest:0:12} covered (${tag:-})"
-elif [ "$rc" = 0 ]; then row built "$newest" "${tag:-node-${newest:0:12}} in ${secs}s"; echo "factory-artifact: ${newest:0:12} built and published as ${tag:-node-${newest:0:12}}"
+# INSTALLABLE BY DOWNLOAD, from the publisher's own completeness line (scripts/lib/release-completeness.sh via
+# landing-components-publish.sh: "installable-by-download: <sha12> is NOT installable by download: <asset> missing").
+# Anything but a plain yes is a no with its why, and done_for builds it again (Fable 30/11).
+inst=$(sed -n 's/.*installable-by-download: //p' "$log" | tail -1)
+case "$inst" in
+  *"NOT installable"*) installable="installable by download: no (${inst##*by download: })" ;;
+  "complete "*) installable="installable by download: yes" ;;   # "complete node-<sha12> and <bundle> answer 200 for every asset"
+  *) installable="installable by download: no (${inst:-the publisher did not answer})" ;;
+esac
+if [ "$rc" = 0 ] && grep -q 'publish-node-binaries: covered:' "$log"; then row covered "$newest" "${tag:-covered} in ${secs}s; $installable"; echo "factory-artifact: ${newest:0:12} covered (${tag:-}); $installable"
+elif [ "$rc" = 0 ]; then row built "$newest" "${tag:-node-${newest:0:12}} in ${secs}s; $installable"; echo "factory-artifact: ${newest:0:12} built and published as ${tag:-node-${newest:0:12}}; $installable"
 else why=$(grep -v '^\s*$' "$log" | tail -1 | cut -c1-200); row failed "$newest" "exit $rc: $why"; echo "factory-artifact: ${newest:0:12} FAILED: $why"; exit 1; fi

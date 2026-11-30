@@ -210,7 +210,13 @@ function M.artifacts(text)
     local at, kind, sha, detail = line:match("^(%d+)\t(%a+)\t(%x+)\t?(.*)$")
     if at then
       at = tonumber(at)
-      if kind == "built" or kind == "covered" then out.published = { sha = sha, at = at, detail = detail }; state[sha] = "done"
+      -- A PUBLISHED NODE NOBODY CAN INSTALL BY DOWNLOAD IS NOT PUBLISHED (Fable 30/11): only a row that says
+      -- "installable by download: yes" counts; any other built/covered row is the newest uninstallable one.
+      if (kind == "built" or kind == "covered") and detail:find("installable by download: yes", 1, true) then
+        out.published = { sha = sha, at = at, detail = detail }; state[sha] = "done"
+      elseif kind == "built" or kind == "covered" then
+        out.uninstallable = { sha = sha, at = at, why = detail:match("installable by download: no %((.-)%)$") or "the row says nothing about installability" }
+        state[sha] = "uninstallable"
       elseif kind == "requested" then if state[sha] ~= "done" then state[sha] = "waiting"; out.waiting = { sha = sha, at = at } end
       elseif kind == "failed" then out.failed = { sha = sha, at = at, detail = detail }; state[sha] = "failed"
       elseif kind == "skipped" then state[sha] = "skipped" end
@@ -391,7 +397,10 @@ function M.render(report)
     if art.published then
       parts[#parts + 1] = "newest published " .. art.published.sha:sub(1, 12)
         .. (art.published.behind and (", " .. art.published.behind .. " commit(s) behind main") or "") .. ", " .. ago(now, art.published.at)
-    else parts[#parts + 1] = "nothing published yet" end
+    else parts[#parts + 1] = "nothing installable published yet" end
+    if art.uninstallable and (not art.published or art.uninstallable.at > art.published.at) then
+      parts[#parts + 1] = "NOT installable " .. art.uninstallable.sha:sub(1, 12) .. ": " .. tostring(art.uninstallable.why):sub(1, 60)
+    end
     if art.waiting then parts[#parts + 1] = "waiting " .. art.waiting.sha:sub(1, 12) .. " (wa factory artifact)" end
     if art.failed and (not art.published or art.failed.at > art.published.at) then
       parts[#parts + 1] = "FAILED " .. art.failed.sha:sub(1, 12) .. ": " .. tostring(art.failed.detail):sub(1, 60)
