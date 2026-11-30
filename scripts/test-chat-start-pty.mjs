@@ -225,14 +225,18 @@ try {
     await sleep(50);
   }
   const rowMs = rowAt === null ? null : rowAt - typedAt;
-  check('the run row (the status row run_started draws) is on screen in under 1 s of the Enter',
-    rowMs !== null && rowMs < 1000,
+  // AN ORDER, NOT A DURATION (Fable 30/11): the row is drawn before the 5 s limits stub could have answered -
+  // the path this row guards held the run row on that call. The ms are printed, never judged here.
+  check('the run row (the status row run_started draws) is on screen before the limits stub\'s hold could have ended',
+    rowMs !== null && rowMs < LIMITS_HOLD_MS,
     rowMs === null
       ? 'no run row appeared within 8 s. Screen:\n' + capture().filter(row => row !== '').join('\n')
       : rowMs + ' ms after the Enter');
 
-  check('the provider request starts in under 1 s of the Enter',
-    requestAt !== null && (requestAt - typedAt) < 1000,
+  // The same order (Fable 30/11): the request starts before the 5 s limits stub could have answered, so nothing
+  // on the start path waited on it. The ms are printed, never judged here.
+  check('the provider request starts before the limits stub\'s hold could have ended',
+    requestAt !== null && (requestAt - typedAt) < LIMITS_HOLD_MS,
     requestAt === null
       ? 'no completions request was served within 8 s (arrivals: ' + JSON.stringify(arrivals) + ')'
       : (requestAt - typedAt) + ' ms after the Enter');

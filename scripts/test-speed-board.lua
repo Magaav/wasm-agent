@@ -79,6 +79,8 @@ write_probe('probe-first-token', probe({ 200, 200, 200 }))
 write_probe('probe-cold-start', probe({ 100, 100, 100 }))
 write_probe('probe-tool-roundtrip', probe({ 50, 50, 50 }))
 write_probe('probe-remote', probe({ 400, 400, 400 }))
+write_probe('probe-esc-stop', probe({ 150, 150, 150 }))
+write_probe('probe-piped-start', probe({ 500, 500, 500 }))
 
 local board = 'bash "' .. root .. '/scripts/speed-board.sh"'
 -- EVERY CALL READS THIS TEST'S OWN RECORDS (mission speed-board-landing-kinds, 23/11). The board takes the
@@ -165,6 +167,8 @@ local no_bin = sh(env_pin .. 'WA_SPEED_LOAD=2 ' .. board .. ' --measure --probes
 check(no_bin.code == 3, 'a board with no binary still records its line, and it is RED (' .. tostring(no_bin.code) .. ')')
 check((no_bin.stdout or ''):find('start=unavailable', 1, true) ~= nil, 'the start row says it had no binary')
 check((no_bin.stdout or ''):find('remote_roundtrip=unavailable', 1, true) ~= nil, 'so does the remote row')
+check((no_bin.stdout or ''):find('esc_stop=unavailable', 1, true) ~= nil, 'and the esc stop row')
+check((no_bin.stdout or ''):find('piped_start=unavailable', 1, true) ~= nil, 'and the piped start row')
 check((no_bin.stdout or ''):find('RED start: unavailable - no binary to measure', 1, true) ~= nil,
   'the hole is a RED row of the board: ' .. tostring((no_bin.stdout or ''):match('RED [^\n]*')))
 check(print_table('c0006'):find('RED unavailable', 1, true) ~= nil, 'and the table shows it as RED')

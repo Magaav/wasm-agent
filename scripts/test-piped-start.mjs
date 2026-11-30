@@ -39,8 +39,6 @@ import os from 'node:os';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
 
-const BOUND_MS = 900;          // the promise: a piped chat's first line in under 900 ms
-const SAMPLE_BOUND_MS = 2500;  // one single run may pay a hiccup; the median is what row 2 asserts
 const RCHAR_BOUND = 48 * 1024 * 1024;  // bytes read before the first line: 78 MB is the old digest alone
 const RUNS = 5;
 
@@ -102,16 +100,6 @@ function quietEnough() {
   const load = os.loadavg()[0];
   if (!cores || !Number.isFinite(load)) return {ok: false, why: 'the machine did not say its load or its cores'};
   return {ok: load <= cores, load, why: `the machine is at load ${load.toFixed(2)} on ${cores} cores (ceiling ${cores}): a timing row cannot tell code from load`};
-}
-async function waitForQuiet(budgetMs) {
-  const deadline = Date.now() + budgetMs;
-  let last = quietEnough();
-  while (Date.now() < deadline) {
-    last = quietEnough();
-    if (last.ok) return last;
-    await new Promise(resolve => setTimeout(resolve, 500));
-  }
-  return last;
 }
 
 // ---- one run: the first line's arrival, and what the process had read by then --------------------
@@ -176,8 +164,11 @@ function median(values) {
 
 (async () => {
   console.log(`piped-start: binary ${BIN}`);
-  const quiet = await waitForQuiet(60000);
-  if (!quiet.ok) skip(quiet.why);
+  // NO LOAD SKIP ANY MORE (30/11): the row asserts no time - bytes read and an answered first line do not move
+  // with load - so it runs on any machine; the time is printed beside the load, and the speed board, which
+  // guards its rows above its own ceiling, judges it.
+  const quiet = quietEnough();
+  console.log('     load at the start: ' + (quiet.load === undefined ? 'unknown' : quiet.load.toFixed(2)) + ' on ' + cores + ' cores');
 
   const runs = [];
   for (let index = 0; index < RUNS; index += 1) runs.push(await oneRun());
@@ -206,11 +197,14 @@ function median(values) {
   // ---- 2. the first line's time -------------------------------------------------------------------
   const times = runs.map(run => run.ms);
   console.log(`     first line: ${times.map(value => value.toFixed(0) + ' ms').join(', ')}`);
-  check(times.every(value => value > 0 && value < SAMPLE_BOUND_MS),
-    `every run answered within ${SAMPLE_BOUND_MS} ms (slowest ${Math.max(...times).toFixed(0)} ms)`);
+  // THE TIME IS THE SPEED BOARD'S (Fable 30/11: a suite row never asserts a duration). Its promise - a piped
+  // chat's first line in under 900 ms, median of five - is scripts/lib/speed-stats.lua M.BOUNDS.piped_start,
+  // measured by scripts/speed/probe-piped-start.sh under the board's load guard. The row asserts that every run
+  // answered with a first line, and prints the times.
+  check(times.every(value => Number.isFinite(value) && value > 0),
+    `every run answered with a first line (${times.map(value => value.toFixed(0)).join(', ')} ms)`);
   const firstLineMedian = median(times);
-  check(firstLineMedian !== null && firstLineMedian < BOUND_MS,
-    `a piped chat's first line arrives in under ${BOUND_MS} ms (median ${firstLineMedian === null ? 'unknown' : firstLineMedian.toFixed(0)} ms)`);
+  console.log(`     median first line: ${firstLineMedian === null ? 'unknown' : firstLineMedian.toFixed(0)} ms (judged on the speed board)`);
 
   if (failures > 0) {
     console.log(`piped-start: ${failures} FAIL`);

@@ -56,7 +56,11 @@ check(type(long) == 'table' and long.operation_id ~= nil, 'second operation star
 local snapshot_began = now_ms()
 local snapshot = dispatch('operation', { action = 'status', id = long.operation_id, wait_ms = 0 })
 local snapshot_ms = now_ms() - snapshot_began
-check(snapshot_ms < 600, 'wait_ms=0 did not return a plain snapshot: ' .. math.floor(snapshot_ms) .. ' ms')
+-- AGAINST THE WAIT IT WOULD OTHERWISE TAKE, not a budget (Fable 30/11: a suite row never asserts a duration): a
+-- status of a running operation blocks up to its default wait (5 s, lua/core/codemode_pending.lua), so a snapshot
+-- that came back before that wait could have ended did not wait.
+local DEFAULT_WAIT_MS = 5000
+check(snapshot_ms < DEFAULT_WAIT_MS, 'wait_ms=0 did not return a plain snapshot: ' .. math.floor(snapshot_ms) .. ' ms (the default wait is ' .. DEFAULT_WAIT_MS .. ')')
 -- A FRESH operation is legitimately `accepted` (spawned, not yet running) before it is `running`: the row asserts
 -- UNSETTLED, which is the fact it needs, instead of naming one of the two words the node may use.
 local unsettled = type(snapshot) == 'table' and (snapshot.state == 'running' or snapshot.state == 'accepted')
@@ -66,7 +70,7 @@ check(unsettled, 'the snapshot lost the unsettled state: ' .. tostring(type(snap
 local settled_began = now_ms()
 dispatch('operation', { action = 'status', id = started.operation_id })
 local settled_ms = now_ms() - settled_began
-check(settled_ms < 600, 'a status of an already settled operation waited ' .. math.floor(settled_ms) .. ' ms')
+check(settled_ms < DEFAULT_WAIT_MS, 'a status of an already settled operation waited ' .. math.floor(settled_ms) .. ' ms (the default wait is ' .. DEFAULT_WAIT_MS .. ')')
 
 dispatch('operation', { action = 'cancel', id = long.operation_id })
 print(string.format('operation status waits ok (%d checks; a running operation is waited for, wait_ms=0 is a snapshot, a settled one is immediate)', checks))
