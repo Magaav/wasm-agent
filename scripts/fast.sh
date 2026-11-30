@@ -1195,6 +1195,7 @@ if command -v node >/dev/null 2>&1; then
   check landing-queue node scripts/test-landing-queue.mjs
 check ship-check node scripts/test-ship-check.mjs
 check live-home-guard-test bash scripts/test-live-home-guard.sh
+check release-lane bash scripts/test-release-lane.sh
 check factory-health bash scripts/test-factory-health.sh
 check factory-artifact bash scripts/test-factory-artifact.sh
   # The deploy's pin directory (22/11): a pinned worktree is a whole checkout (128 MB measured) and nothing

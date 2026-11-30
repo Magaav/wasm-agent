@@ -33,6 +33,9 @@ done
 #
 # shape=loop  -> Restart=on-failure, like orch-slots5/orch-what-hurt today
 # shape=timer -> a oneshot service + a .timer with this schedule, like orch-canary/daily/disk/snapshot/throughput today
+# shape=path  -> a oneshot service + a .path on the file in the schedule column (it runs when the file changes) + a
+#                10-min .timer as a safety net. Only the release lane has it (Fable 30/11), and only it reads
+#                ~/.wasm-agent/lane/release.env (EnvironmentFile): no other unit, ship, health or test may.
 SERVICES="
 canary|canary.sh|timer|OnBootSec=2min\nOnUnitActiveSec=60s\nAccuracySec=5s|wa factory: the canary (every minute)
 daily|daily-line.sh|timer|OnCalendar=*-*-* 08:00:00 America/Sao_Paulo|wa factory: the daily line (08:00)
@@ -45,13 +48,17 @@ snapshot|reboot-snapshot.sh|timer|OnUnitActiveSec=10min|wa factory: the reboot s
 slots5|slots5.sh|loop||wa factory: five slots
 throughput|throughput-watch.sh|timer|OnCalendar=*:2/10|wa factory: throughput watch (every 10 min at :2)
 what-hurt|what-hurt-loop.sh|loop||wa factory: what hurt
+release|release-lane.sh|path|%h/wasm-agent/checkout/.git/wa-factory/artifacts.tsv|wa factory: the release lane (builds, signs and publishes the newest health-green commit)
 "
 
 emit_service() { # unit script shape description schedule
   local unit="$1" script="$2" shape="$3" description="$4"
   printf '[Unit]\nDescription=%s (from the clone, 27/11)\n[Service]\n' "$description"
-  if [ "$shape" = timer ]; then
+  if [ "$shape" = timer ] || [ "$shape" = path ]; then
     printf 'Type=oneshot\n'
+  fi
+  if [ "$shape" = path ]; then
+    printf 'EnvironmentFile=%%h/.wasm-agent/lane/release.env\n'
   fi
   printf 'WorkingDirectory=%%h/Work/missions\n'
   # A timer service that cannot see main must not run stale code either: the same refresh, before the body.
@@ -60,6 +67,10 @@ emit_service() { # unit script shape description schedule
   if [ "$shape" = loop ]; then
     printf 'Restart=on-failure\nRestartSec=30\n'
   fi
+}
+
+emit_path() { # unit file description
+  printf '[Unit]\nDescription=%s (when the file changes)\n[Path]\nPathChanged=%s\nUnit=%s.service\n[Install]\nWantedBy=paths.target\n' "$3" "$2" "$1"
 }
 
 emit_timer() { # unit schedule description
@@ -79,6 +90,11 @@ while IFS='|' read -r name script shape schedule description; do
     tm="$(emit_timer "$unit.timer" "$schedule" "$description")"
     files=("$unit.service" "$unit.timer")
     texts=("$svc" "$tm")
+  elif [ "$shape" = path ]; then
+    pt="$(emit_path "$unit" "$schedule" "$description")"
+    tm="$(emit_timer "$unit.timer" 'OnBootSec=5min\nOnUnitActiveSec=10min\nAccuracySec=30s' "$description (safety net, every 10 min)")"
+    files=("$unit.service" "$unit.path" "$unit.timer")
+    texts=("$svc" "$pt" "$tm")
   else
     files=("$unit.service")
     texts=("$svc")
