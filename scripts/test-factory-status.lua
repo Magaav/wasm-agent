@@ -121,7 +121,7 @@ check(factory.measure('/repo') == 0 and measured_cmd:find("cd '/repo' && setsid 
 
 -- The release lane's artifacts: newest published, a waiting request, a newer failure.
 local art = factory.artifacts(table.concat({
-  (NOW - 900) .. '\trequested\taaaaaaaaaaaaaaaa\thealth green', (NOW - 800) .. '\tbuilt\taaaaaaaaaaaaaaaa\tnode-aaaa in 300s',
+  (NOW - 900) .. '\trequested\taaaaaaaaaaaaaaaa\thealth green', (NOW - 800) .. '\tbuilt\taaaaaaaaaaaaaaaa\tnode-aaaa in 300s; installable by download: yes',
   (NOW - 100) .. '\trequested\tbbbbbbbbbbbbbbbb\thealth green', (NOW - 50) .. '\tfailed\tcccccccccccccccc\texit 8: release_not_signed',
   (NOW - 20) .. '\trequested\tdddddddddddddddd\thealth green' }, '\n'))
 check(art.published.sha == 'aaaaaaaaaaaaaaaa' and art.waiting.sha == 'dddddddddddddddd' and art.failed.sha == 'cccccccccccccccc',
@@ -131,6 +131,17 @@ report.artifacts = art
 local s3 = factory.render(report)
 check(s3:find('artifact newest published aaaaaaaaaaaa, 3 commit(s) behind main', 1, true) and s3:find('waiting dddddddddddd', 1, true)
   and s3:find('FAILED cccccccccccc: exit 8: release_not_signed', 1, true), 'the artifact line:\n' .. s3)
+-- A published node that is NOT installable by download is not published (Fable 30/11).
+local art2 = factory.artifacts(table.concat({
+  (NOW - 800) .. '\tbuilt\taaaaaaaaaaaaaaaa\tnode-aaaa in 300s; installable by download: yes',
+  (NOW - 60) .. '\tbuilt\teeeeeeeeeeeeeeee\tnode-eeee in 310s; installable by download: no (components-910b/agent-core.wasm missing)' }, '\n'))
+check(art2.published.sha == 'aaaaaaaaaaaaaaaa' and art2.uninstallable.sha == 'eeeeeeeeeeeeeeee', 'an uninstallable build is not the newest published')
+report.artifacts = art2
+local s4 = factory.render(report)
+check(s4:find('newest published aaaaaaaaaaaa', 1, true) and s4:find('NOT installable eeeeeeeeeeee: components-910b/agent-core.wasm missing', 1, true), 'the artifact line names it:\n' .. s4)
+local art3 = factory.artifacts((NOW - 60) .. '\tbuilt\teeeeeeeeeeeeeeee\tnode-eeee in 310s')
+check(art3.published == nil and art3.uninstallable.sha == 'eeeeeeeeeeeeeeee', 'a row that says nothing about installability (before 30/11) is not published')
+report.artifacts = art
 local art_cmd
 factory.run = function(command) art_cmd = command; return { code = 0, stdout = 'started', stderr = '' } end
 check(factory.artifact('/repo') == 0 and art_cmd:find("setsid -f bash '/repo/scripts/factory-artifact.sh' --repo '/repo' build", 1, true),
