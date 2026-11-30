@@ -47,6 +47,16 @@
 #     and test-whatsapp-send.lua already compare wa-email's and wa-whatsapp's snapshots with the published
 #     contract, byte for byte, and those snapshots are now a generator's output - a round that edits the
 #     canonical WIT never selects them, and the merge's regenerate would change what they judge.
+#   * scripts/test-host-capability-names.lua is the fourth kind and arrived 24/11 with the check itself: its
+#     verdict is over EVERY file under lua/ - it refuses a `host.<name>` the registry does not have, as r4b's
+#     `host.delete_file` was nil on every live tick - so a round that WRITES a lua/ file is the round that can
+#     make it red, and path-based narrowing maps an edit to the file it touched, not to this row. That is the
+#     21/11 shape exactly: a round adds a module, its narrowed run never selects the row, and main goes red in
+#     a row that round did not run. scripts/test-fast-rows.sh names it, as it names the other three.
+# scripts/test-bash-field-parity.lua is here by that same rule (mission adoption-carries-every-field,
+# 23/11): it compares a LOCAL, a PEER and an ADOPTED (budget_ms) bash call field by field, and it fails when
+# a field bash declares has no case or is not declared by `operation` - so a round that adds a field to bash
+# has to run it, or the field lands carried by the schema and meaningless on the adoption path.
 # scripts/test-fast-rows.sh proves the pairing in the other direction too: any row that reads a path
 # scripts/generators.txt declares as generated MUST be in this list, or the row fails and names it.
 wa_fast_core_rows() {
@@ -86,9 +96,11 @@ wa_fast_core_rows() {
     scripts/test-event-ledger.lua scripts/test-product-version.lua \
     scripts/test-refusal-contract.lua scripts/test-tool-schema-fidelity.lua scripts/test-codemode-parity.lua \
     scripts/test-tool-args-parity.lua \
+    scripts/test-bash-field-parity.lua \
     scripts/test-edit-aliases.lua \
     scripts/test-wit-deps.lua \
-    scripts/test-email-connector.lua scripts/test-whatsapp-send.lua
+    scripts/test-email-connector.lua scripts/test-whatsapp-send.lua \
+    scripts/test-host-capability-names.lua
 }
 
 # The rows this tree's fast path would run, one repo-relative path per line, cwd = the tree root: every
@@ -150,5 +162,242 @@ wa_fast_row_filter() {
     case "$selected" in *" $want "*) continue ;; esac
     selected="$selected$want "; printf '%s\n' "$want"
   done < "$request"
+  return 0
+}
+
+# -----------------------------------------------------------------------------------------------------------
+# THE MAP: a changed file or directory -> the rows that EXERCISE or RENDER it.
+#
+# WHY THE NAMING RULE IS NOT ENOUGH. The landing planner has always narrowed by NAME: a changed path pulls in
+# the rows whose text names it (lua/core/agent.lua -> every row that greps that path). That is a real
+# dependency, but it is the DECLARED one, and the rows that draw what a change changed often do not name it: a
+# row that renders a transcript does so through a shared double (scripts/replay-events.lua dofiles
+# lua/core/cli_view.lua, one hop away), a row that exercises the landing machine goes through
+# scripts/lib/land-row.lua to lua/core/land.lua, and the pty rows drive the built binary and name no source
+# file at all.
+#
+# MEASURED (23/11 ~20:20Z; the bisect is _orch/bisect-reds.out). change/chat-view-round-2 changed
+# lua/core/cli_view.lua and rust/wa-term/src/transcript.rs; the rows that NAMED the changed paths ran, and
+# scripts/test-cli-flow.lua, scripts/test-raw-view-stream.lua and scripts/test-run-live.lua were not among
+# them, so main was red from b79da519 for hours. The same shape put scripts/test-land-until.lua behind
+# change/features-never-break-silently (dc2a60ce, lua/core/land.lua) and scripts/test-turn-signal.lua behind
+# change/tool-args-honest (793d910f, lua/core/tools.lua).
+#
+# A RULE IS `<patterns>|<link>|<rows>|<why>`. patterns is a space separated list of shell globs matched with
+# `case` (`*` crosses `/`, so `rust/wa-term/*` is that crate's tree), and a token that starts with `!` is a
+# path the rule does NOT cover (the broad rule's exception, so a new file under the broad pattern is still
+# covered); rows is a space separated list of ROW paths, or the single word `*` for "the whole suite is
+# required, and this rule says why"; link is empty, `via:<file>` (the rows reach <file> one hop away AND <file> touches the area - a
+# caller chain), or `mirror:<file>` (the rows reach <file>, and <file> is the same rules in another language:
+# that the two are the same rules is a human judgement, the reachability is not). A rule may name a row the
+# naming rule already finds - the two lists UNION - and the map is the place that says WHY the row is
+# required.
+#
+# THE TABLE IS DERIVED, AND IT STAYS DERIVED: scripts/test-required-rows.sh re-computes it from the tree (every
+# row must reach its area by name, one hop, or through the rule's link; every row must be one this fast path
+# runs; every pattern must still match a tracked file), so a stale or invented rule fails a row instead of
+# quietly narrowing less.
+wa_fast_row_map() {
+  cat <<'MAP'
+lua/core/cli_view.lua||scripts/test-cli-flow.lua scripts/test-raw-view-stream.lua scripts/test-run-live.lua scripts/test-cli-view.lua scripts/test-twin-render.lua scripts/test-markdown.lua scripts/test-tool-progress.lua scripts/test-script-writes-show-diff.lua|The transcript the CLI prints: every row that draws one. cli-flow reaches it ONE HOP (it renders with scripts/replay-events.lua, which dofiles lua/core/cli_view.lua); the rest name it.
+lua/core/codemode_block.lua||scripts/test-raw-view-stream.lua scripts/test-codemode-blocks.lua scripts/test-cli-view.lua scripts/test-cli-resize.lua|The block a streamed script is drawn in (all four name it).
+lua/core/run_stream.lua||scripts/test-run-live.lua|The decoder scripts/test-run-live.lua asserts on (it names it).
+scripts/replay-events.lua||scripts/test-cli-flow.lua scripts/test-raw-view-stream.lua scripts/test-run-live.lua|The transcript double the three render with (all three name it).
+rust/wa-term/*|mirror:lua/core/cli_view.lua|scripts/test-cli-flow.lua scripts/test-raw-view-stream.lua scripts/test-run-live.lua scripts/test-cli-view.lua scripts/test-twin-render.lua scripts/test-markdown.lua scripts/test-codemode-blocks.lua scripts/test-cli-resize.lua scripts/test-keybindings.lua scripts/test-opening.lua scripts/test-hotreload.lua scripts/test-cli-wake-row.lua|The shipped transcript/terminal rules. lua/core/cli_view.lua is the same rules in Lua, and the three transcript rows reach it (cli-flow one hop through scripts/replay-events.lua); the rest name rust/wa-term itself.
+lua/core/tools.lua||scripts/test-turn-signal.lua scripts/test-remote-pending.lua scripts/test-codemode-pending.lua scripts/test-tool-args-parity.lua scripts/test-tool-arguments.lua scripts/test-file-tool-node.lua scripts/test-node-dispatch-wiring.lua scripts/test-tool-schema-fidelity.lua|The dispatch itself: these judge a tool call's arguments, its receipt or its refusal. The naming rule pulls the ~140 rows that merely load it.
+lua/core/tool_*.lua||scripts/test-tool-args-parity.lua scripts/test-tool-arguments.lua scripts/test-file-tool-node.lua scripts/test-turn-signal.lua scripts/test-remote-pending.lua scripts/test-tool-schema-fidelity.lua scripts/test-tool-call-projection.lua|The argument/result shape a tool call carries (each row names one of them).
+lua/core/server.lua||scripts/test-turn-signal.lua scripts/test-remote-pending.lua scripts/test-node-dispatch-wiring.lua scripts/test-tool-args-parity.lua scripts/test-served-binding-control.lua|The server dispatch a tool call lands in.
+lua/core/federation.lua||scripts/test-federation.lua scripts/test-mcp-share.lua scripts/test-mcp-command.lua scripts/test-remote-field-support.lua scripts/test-whatsapp-one-surface.lua scripts/test-node-dispatch-wiring.lua|The federation's view of a tool call and of a peer.
+lua/core/feature_*.lua lua/core/features*.lua lua/core/canaries/* config/features/*|via:lua/core/land.lua|scripts/test-feature-canary.lua scripts/test-feature-health.lua scripts/test-feature-notice.lua scripts/test-land-canary-step.lua scripts/test-land-until.lua scripts/test-features-defaults.lua scripts/test-features-gate.lua|The features registry and its readers. scripts/test-land-until.lua exercises the landing's canary one hop away (scripts/lib/land-row.lua -> lua/core/land.lua, which dofiles lua/core/feature_canary.lua).
+lua/core/land.lua scripts/lib/land-*.lua scripts/lib/land*.mjs||scripts/test-land-plan.lua scripts/test-land-resume.lua scripts/test-land-sign.lua scripts/test-land-review.lua scripts/test-land-rows.lua scripts/test-land-resume-19-11.lua scripts/test-land-marks.lua scripts/test-land-release.lua scripts/test-land-gate-rows.lua scripts/test-land-gate-log.lua scripts/test-land-until.lua scripts/test-land-quick.lua scripts/test-land-quick-tests.lua scripts/test-land-quick-components.lua scripts/test-land-quick-main.lua scripts/test-land-quick-install.lua scripts/test-land-health-program.lua scripts/test-land-linux.lua scripts/test-land-canary-step.lua scripts/test-release-channel-e2e.lua scripts/test-event-ledger.lua scripts/test-no-silent-stops.lua scripts/test-graph-crash-recovery.lua scripts/test-hotreload.lua scripts/test-speed-board.lua|The landing machine: its steps, its ready box, its journal, and the rows that run a landing end to end.
+rust/* !rust/wa-term/*||*|A Rust crate with no derived row list: every row this fast path starts IS the shipped binary (`WA_SCRIPT=<row> wa`), and the pty rows drive it, so no list of rows can be proved to cover a change here - the whole suite runs. rust/wa-term/* has its own derived list above, and it is the one crate whose drawing rules the transcript rows judge directly.
+scripts/release* scripts/lib/release*||scripts/test-release-channel-e2e.lua scripts/test-release-sign.lua scripts/test-land-release.lua scripts/test-update-release-updater.lua|The release path a landing's linux step and a cut run.
+scripts/fast.sh scripts/lib/fast-rows.sh scripts/lib/fast-row-exec.sh scripts/fast-path.exclude|mirror:scripts/lib/fast-rows.sh|scripts/test-fast-row-environment.lua scripts/test-land-rows.lua scripts/test-land-gate-rows.lua scripts/test-release-sign.lua|The runner and its row inventory: the rows that read those files.
+MAP
+}
+
+# <path> -> the map's rules that match it, one "<rows>|<why>" per line, cwd = the tree root.
+wa_fast_row_map_rules() {
+  local path="${1:-}" rowmap patterns link rows why pat hit veto
+  rowmap=$(wa_fast_row_map)
+  while IFS='|' read -r patterns link rows why; do
+    [ -n "$patterns" ] || continue
+    hit=0; veto=0
+    # `read -ra`, NOT `for pat in $patterns`: an unquoted expansion GLOBS, so `rust/*` would arrive as the
+    # crate directories that exist today and match no file inside them (measured: the rule matched nothing,
+    # and rust/wa-capabilities/src/host.rs narrowed to the one row that only names it).
+    read -ra pats <<< "$patterns"
+    for pat in "${pats[@]}"; do
+      case "$pat" in
+        # A NEGATED TOKEN IS THE ALLOW-LIST'S EXCEPTION (`rust/* !rust/wa-term/*`): the rule covers the crate
+        # tree except the one crate that has its own derived rule. An exception on the broad rule, not 47
+        # directory names, so a NEW crate is covered by the broad rule the day it appears.
+        '!'*) case "$path" in ${pat#!}) veto=1 ;; esac ;;
+        *) case "$path" in $pat) hit=1 ;; esac ;;
+      esac
+    done
+    if [ "$hit" = 1 ] && [ "$veto" = 0 ]; then printf '%s|%s\n' "$rows" "$why"; fi
+  done <<< "$rowmap"
+}
+
+# <file> -> 0 when scripts/fast.sh runs it as one of its CHECKS. A check line is not narrowable: a narrowed run
+# executes every one of them, so a test the runner runs that way exercises a change whether the request names it
+# or not. Read from the runner itself rather than from a list here, so the two cannot disagree.
+wa_fast_runs_as_check() {
+  [ -n "${1:-}" ] && [ -f scripts/fast.sh ] || return 1
+  awk -v f="$1" '{ for (i = 1; i <= NF; i++) if ($i == f) found = 1 } END { exit(found ? 0 : 1) }' scripts/fast.sh
+}
+
+# <path> -> 0 when it is a document: no Lua row reads a document, and what a document needs are CHECKS
+# (docs/HOST.md -> prompt-docs, an instructions file -> instructions), never rows. Kept as its own function so
+# the default is one stated rule rather than a hole in the map.
+wa_fast_is_document() {
+  case "${1:-}" in
+    *.md|*.txt|*.rst|*.adoc) return 0 ;;
+    docs/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# <path>... -> THE REQUIRED ROWS of a narrowed run, one tagged line per fact, on stdout (cwd = the tree root):
+#
+#   row<TAB><row><TAB><why>    a row this change requires (the map's rule, the naming rule, or the changed row
+#                              itself)
+#   full<TAB><path><TAB><why>  nothing accounts for <path>: the whole suite is required
+#   none<TAB><path><TAB><why>  nothing needs to run for <path>, and the reason (a document)
+#   skip<TAB><row><TAB><why>   a row an area requires that this fast path cannot run (scripts/fast-path.exclude)
+#
+# EXIT 3 WHEN ANY `full` LINE WAS PRINTED, 0 OTHERWISE, 2 on a caller bug (no path, an empty path). The status
+# is the contract: a caller that ignored it would narrow a run on an unaccounted change, which is exactly the
+# failure this map exists to stop, so the answer "run everything" cannot be missed by reading stdout.
+wa_fast_required_rows() {
+  local path
+  if [ $# -eq 0 ]; then
+    printf 'fast_narrow:no_paths: wa_fast_required_rows needs at least one changed path\n' >&2
+    return 2
+  fi
+  local candidates excluded other_tests f
+  candidates=$(wa_fast_row_candidates)
+  # every test file this fast path does NOT run as a Lua row: a .sh or .mjs row, a row the ledger excludes, and
+  # the reason a path can still be accounted for without a Lua row to request (see the branch below).
+  other_tests=""
+  for f in scripts/test-*; do
+    [ -f "$f" ] || continue
+    grep -qxF -- "$f" <<< "$candidates" || other_tests="$other_tests $f"
+  done
+  excluded=$(sed -n 's/^\(scripts\/test-[^ #]*\.lua\).*/\1/p' scripts/fast-path.exclude 2>/dev/null)
+  local full=0 seen=" " rows_out named one why r
+  for path in "$@"; do
+    path="${path#./}"
+    if [ -z "$path" ]; then
+      printf 'fast_narrow:empty_path: a changed path was empty, which names nothing\n' >&2
+      return 2
+    fi
+    rows_out=""
+    local whole=0
+    while IFS='|' read -r one why; do
+      [ -n "$one" ] || continue
+      # `*` IN A RULE'S ROW FIELD IS THE WHOLE SUITE, stated by the rule that knows why (a change no row list
+      # can cover). It is not a row name and is never added to a request.
+      if [ "$one" = '*' ]; then
+        printf 'full\t%s\t%s\n' "$path" "$why"; full=1; whole=1; continue
+      fi
+      read -ra rs <<< "$one"; for r in "${rs[@]}"; do rows_out="$rows_out$r|$why"$'\n'; done
+    done < <(wa_fast_row_map_rules "$path")
+    if [ "$whole" = 1 ]; then continue; fi
+    # THE NAMING RULE (the planner's own, kept): a row whose own text carries the path reads it. Deleted paths
+    # and documents keep the old behaviour for the same reason the map states its default: fewer rows must
+    # never be an accident.
+    named=$(grep -lF -- "$path" $candidates 2>/dev/null < /dev/null || true)
+    if [ -n "$named" ]; then
+      for r in $named; do rows_out="$rows_out$r|the row names $path"$'\n'; done
+    fi
+    # NAMED AFTER THE MODULE (the plan's second rule, kept): a row whose FILE NAME carries `test-<module>` belongs
+    # to that module even when its text never says the path - lua/core/canaries/whatsapp-index.lua ->
+    # scripts/test-whatsapp-index.lua, lua/core/telemetry.lua -> scripts/test-telemetry-lock-holder.lua. Dropping
+    # it narrowed LESS than the plan it replaced (found by measuring the ten landings, 23/11).
+    case "$path" in
+      lua/*.lua)
+        local base_name file_name
+        base_name="${path##*/}"; base_name="${base_name%.lua}"
+        for one in $(grep -F -- "test-$base_name" <<< "$candidates"); do
+          file_name="${one##*/}"
+          case "$file_name" in *"test-$base_name"*) rows_out="$rows_out$one|the row is named after $path"$'\n' ;; esac
+        done ;;
+    esac
+    # A CHANGED ROW IS ITS OWN REQUIREMENT: its text never names itself, and it is the row that must pass.
+    if grep -qxF -- "$path" <<< "$candidates"; then
+      rows_out="$rows_out$path|the round changed this row, so it runs"$'\n'
+    fi
+    if [ -n "$rows_out" ]; then
+      while IFS='|' read -r one why; do
+        [ -n "$one" ] || continue
+        case "$seen" in *" $one "*) continue ;; esac
+        seen="$seen$one "
+        if grep -qxF -- "$one" <<< "$candidates"; then
+          printf 'row\t%s\t%s\n' "$one" "$why"
+        elif grep -qxF -- "$one" <<< "$excluded"; then
+          printf 'skip\t%s\tdeclared not run in scripts/fast-path.exclude (%s)\n' "$one" "$why"
+        else
+          printf 'skip\t%s\tno such row in this tree (%s)\n' "$one" "$why"
+        fi
+      done <<< "$rows_out"
+    elif case "$path" in scripts/test-*) true ;; *) false ;; esac; then
+      # A TEST FILE THIS RUNNER DOES NOT RUN AS A LUA ROW: a changed .mjs or .sh row, or a .lua row in
+      # scripts/fast-path.exclude. The whole suite would not run it either - a .sh row wired as a check in
+      # scripts/fast.sh already runs here (checks are not narrowable), and the nightly gate runs the rest - so
+      # naming the whole suite would cost the run and still leave the change unexercised.
+      printf 'skip\t%s\ta test file this fast path does not run as a Lua row (the full gate runs it)\n' "$path"
+    elif [ -n "$(grep -lF -- "$path" $other_tests 2>/dev/null < /dev/null | head -1)" ]; then
+      # NOTHING THIS RUN CAN EXECUTE NAMES THE PATH, BUT A TEST THAT NAMES IT EXISTS. Two facts, both by name:
+      # a test the runner runs as a CHECK is never dropped by narrowing, so the change is exercised here; a test
+      # only the full gate runs means the change is exercised there and never here - stated, not assumed.
+      for one in $(grep -lF -- "$path" $other_tests 2>/dev/null < /dev/null || true); do
+        if wa_fast_runs_as_check "$one"; then
+          printf 'none\t%s\t%s names it and this run always executes that file as a check (checks are not narrowable)\n' "$path" "$one"
+        else
+          printf 'skip\t%s\tonly %s names it, and a narrowed run does not execute that test (the full gate does)\n' "$path" "$one"
+        fi
+      done
+    elif wa_fast_is_document "$path"; then
+      printf 'none\t%s\tno row names this document and no rule covers it: what it needs are checks (docs/HOST.md -> prompt-docs), not rows\n' "$path"
+    else
+      printf 'full\t%s\tno rule in the map matches it and no row names it, so nothing proves a narrowed run covers it\n' "$path"
+      full=1
+    fi
+  done
+  [ "$full" = 1 ] && return 3
+  return 0
+}
+
+# <request-file> <required-report> -> the rows a run should execute, one per line on stdout: the request's own
+# rows in their order, then every required row the request OMITTED, which is printed on stderr as
+# `added<TAB><row><TAB><why>` - a narrowed run that leaves out a required row says so BY NAME. A row this fast
+# path cannot run is printed as `skipped<TAB><row><TAB><why>` and never added (the filter would refuse it).
+# Exit 3 when the report demands the whole suite, 2 when a file cannot be read.
+wa_fast_row_merge() {
+  local request="${1:-}" report="${2:-}" line kind one why seen=" " full=0
+  if [ ! -f "$request" ]; then printf 'fast_narrow:request_unreadable: %s\n' "$request" >&2; return 2; fi
+  if [ ! -f "$report" ]; then printf 'fast_narrow:required_unreadable: %s\n' "$report" >&2; return 2; fi
+  while IFS= read -r line; do
+    IFS="$(printf '\t')" read -r kind one why <<< "$line"
+    case "${kind:-}" in
+      full) printf 'fast_narrow:whole_suite: %s (%s)\n' "$one" "$why" >&2; full=1 ;;
+      skip) printf 'skipped\t%s\t%s\n' "$one" "$why" >&2 ;;
+    esac
+  done < "$report"
+  if [ "$full" = 1 ]; then return 3; fi
+  while IFS= read -r one; do
+    one="$(printf '%s' "$one" | tr -d '[:space:]')"
+    [ -n "$one" ] || continue
+    case "$seen" in *" $one "*) continue ;; esac
+    seen="$seen$one "; printf '%s\n' "$one"
+  done < "$request"
+  while IFS= read -r line; do
+    IFS="$(printf '\t')" read -r kind one why <<< "$line"
+    [ "${kind:-}" = row ] || continue
+    case "$seen" in *" $one "*) continue ;; esac
+    seen="$seen$one "; printf '%s\n' "$one"; printf 'added\t%s\t%s\n' "$one" "$why" >&2
+  done < "$report"
   return 0
 }

@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+# THE MAP FROM A CHANGED FILE TO THE ROWS THAT RENDER OR EXERCISE IT (scripts/lib/fast-rows.sh), and the
+# command a narrowed run is built from (scripts/required-rows.sh).
+#
+# WHY A ROW FOR THIS. The narrowing is the one place a narrowed run can go green while a red row it did not
+# run waits for main, and on 23/11 that happened three times in one evening: change/chat-view-round-2 changed
+# the transcript (lua/core/cli_view.lua, rust/wa-term/src/transcript.rs), the rows that NAME the changed paths
+# ran, the rows that DRAW the transcript did not, and main was red from b79da519
+# (_orch/bisect-reds.out). So this row proves four things, and the third is the one that keeps the map honest:
+#
+#   1. the map names the rows a change requires, for the areas the brief named (a transcript file, tools.lua,
+#      the features registry) - by name, never by resemblance;
+#   2. a path nothing accounts for is a STATED default (`full` + exit 3, the whole suite), never zero rows
+#      read as "nothing to do", and a document says so too;
+#   3. EVERY RULE IS DERIVED FROM THE TREE: each of its rows reaches its area by naming it, by naming one
+#      module that names it, or through the rule's own link file, each is a row this fast path runs, and each
+#      pattern still matches a tracked file - so an invented or stale rule fails here instead of narrowing;
+#   4. the runner's merge adds a required row the request omitted and says so by name, and refuses to narrow
+#      when the report demands the whole suite.
+#
+#   bash scripts/test-required-rows.sh
+set -uo pipefail
+cd "$(dirname "$0")/.." || exit 2
+ROOT="$(pwd)"
+. scripts/lib/scratch-home.sh
+# THE SCRATCH ROOT THIS NODE ALLOWS (scripts/lib/scratch-home.sh): this node's TMPDIR is inside the operator
+# store, so a plain mktemp -d would put the fixture library inside the real node and the guard would refuse.
+root="$(wa_scratch_root wa-required-rows)" || exit 2
+WORK="$(mktemp -d "$root/wa-required-rows.XXXXXX")" || exit 2
+trap 'rm -rf "$WORK"' EXIT
+# THIS ROW WRITES FIXTURES: its home is a scratch home, and the guard runs while HOME is still the operator's,
+# so it can refuse (rule 2 of the appending quality list).
+mkdir -p "$WORK/home"
+wa_scratch_home_guard "$WORK/home" || exit 2
+export HOME="$WORK/home"
+export TMPDIR="$WORK/tmp"; mkdir -p "$TMPDIR"
+unset WA_FAST_ROWS || true
+
+checks=0
+ok() { checks=$((checks + 1)); }
+fail() { echo "required-rows FAILED: $*" >&2; exit 1; }
+# the tags wa_fast_required_rows prints, for one path
+kinds_of() { printf '%s\n' "${1:-}" | cut -f1 | sort -u | tr '\n' ' ' | sed 's/ $//'; }
+rows_of() { printf '%s\n' "${1:-}" | awk -F"\t" '$1 == "row" { print $2 }'; }
+has_row() { grep -qxF -- "$2" <<< "$(rows_of "${1:-}")"; }
+
+. scripts/lib/fast-rows.sh
+candidates="$(wa_fast_row_candidates)"
+
+# ---- 1. the map names the rows a change requires, for the areas the brief named ----------------------------
+# A TRANSCRIPT FILE, in both languages it exists in: the Lua renderer the rows draw with, and the Rust one the
+# binary ships. The three rows are the ones that replayed a real codeact turn through scripts/replay-events.lua
+# (the two that went red on 23/11, and the pty row that drives the same rendering in the binary).
+for area in lua/core/cli_view.lua rust/wa-term/src/transcript.rs; do
+  report="$(wa_fast_required_rows "$area")"; status=$?
+  eq_status=0; [ "$status" = 0 ] || eq_status=1
+  [ "$eq_status" = 0 ] || fail "$area required the whole suite (exit $status), so nothing is derived for it"
+  for row in scripts/test-cli-flow.lua scripts/test-raw-view-stream.lua scripts/test-run-live.lua; do
+    has_row "$report" "$row" || fail "the map does not name $row for $area: $(rows_of "$report" | tr '\n' ' ')"
+  done
+  ok
+done
+# lua/core/tools.lua AND ITS DISPATCH: the brief named turn-signal and remote-pending, the two rows that judge
+# a tool call's receipt and a peer call's arguments.
+report="$(wa_fast_required_rows lua/core/tools.lua)"
+for row in scripts/test-turn-signal.lua scripts/test-remote-pending.lua; do
+  has_row "$report" "$row" || fail "the map does not name $row for lua/core/tools.lua"
+done
+ok
+# THE FEATURES REGISTRY: a change there is exercised by the landing's canary step, one hop away
+# (scripts/lib/land-row.lua -> lua/core/land.lua -> lua/core/feature_canary.lua).
+report="$(wa_fast_required_rows config/features/features.json)"
+has_row "$report" scripts/test-land-until.lua || fail "the map does not name scripts/test-land-until.lua for the features registry"
+has_row "$report" scripts/test-feature-health.lua || fail "the map does not name scripts/test-feature-health.lua for the features registry"
+ok
+
+# ---- 2. the stated defaults ------------------------------------------------------------------------------
+# A SOURCE PATH NOTHING ACCOUNTS FOR. The name is built at run time ON PURPOSE: a test file that MENTIONS a path
+# accounts for it (a check runs whatever the request says), so a literal here would account for its own fixture.
+unaccounted="lua/core/zz_unaccounted_$$_module.lua"
+report="$(wa_fast_required_rows "$unaccounted")"; status=$?
+[ "$status" = 3 ] || fail "a path nothing accounts for did not demand the whole suite (exit $status)"
+[ "$(kinds_of "$report")" = full ] || fail "a path nothing accounts for was not reported as full: $report"
+grep -qF "$unaccounted" <<< "$report" || fail "the default did not name the path: $report"
+ok
+report="$(wa_fast_required_rows docs/missions/reports/nothing-here.md)"; status=$?
+[ "$status" = 0 ] || fail "a document with no row naming it demanded a run (exit $status): $report"
+[ "$(kinds_of "$report")" = none ] || fail "a document was not reported as none: $report"
+[ -z "$(rows_of "$report")" ] || fail "a document required rows: $(rows_of "$report")"
+ok
+# A row whose FILE NAME carries `test-<module>` belongs to that module even when its text never says the path -
+# the plan's own naming rule, and the one measurement of the ten landings showed I had dropped it
+# (lua/core/canaries/whatsapp-index.lua stopped requiring scripts/test-whatsapp-index.lua). Never fewer than the
+# planner: this is the check that says so.
+report="$(wa_fast_required_rows lua/core/canaries/whatsapp-index.lua)"
+has_row "$report" scripts/test-whatsapp-index.lua || fail "a row named after the module is not required: $(rows_of "$report" | tr '\n' ' ')"
+ok
+report="$(wa_fast_required_rows lua/core/telemetry.lua)"
+has_row "$report" scripts/test-telemetry-lock-holder.lua || fail "a row named after the module is not required: $(rows_of "$report" | tr '\n' ' ')"
+ok
+# A CHANGED ROW IS ITS OWN REQUIREMENT: its text never names itself.
+report="$(wa_fast_required_rows scripts/test-cli-flow.lua)"
+has_row "$report" scripts/test-cli-flow.lua || fail "a changed row is not required by itself: $report"
+ok
+# A PATH THIS TREE DOES NOT HAVE is still not silently zero rows. A test file this runner does not run as a
+# Lua row (a .mjs row, a .sh row, a row the ledger excludes, a row that was deleted) is a SKIP with its
+# reason - the whole suite would not run it either - where a source path nothing accounts for is the whole
+# suite. Both are stated; neither is a silent zero.
+report="$(wa_fast_required_rows scripts/test-no-such-row-here.lua)"; status=$?
+[ "$status" = 0 ] || fail "an unrunnable test file demanded the whole suite (exit $status)"
+[ "$(kinds_of "$report")" = skip ] || fail "an unrunnable test file was not reported as skip: $report"
+grep -qF 'the full gate runs it' <<< "$report" || fail "the skip did not say why: $report"
+ok
+report="$(wa_fast_required_rows "$unaccounted")"; status=$?
+[ "$status" = 3 ] || fail "a source path nothing accounts for did not demand the whole suite (exit $status)"
+[ "$(kinds_of "$report")" = full ] || fail "a source path nothing accounts for was not reported as full: $report"
+ok
+# AN AREA WHOSE ROWS THIS TREE DOES NOT HAVE: a copy of the map (the landing rows copy scripts/lib/fast-rows.sh
+# into a fixture repository) reports each row it cannot run BY NAME as a skip - never an added row the filter
+# would refuse, and never a silent hole.
+mapless="$WORK/mapless"
+mkdir -p "$mapless/scripts/lib" "$mapless/lua/core"
+cp scripts/lib/fast-rows.sh "$mapless/scripts/lib/fast-rows.sh"
+cp scripts/fast-path.exclude "$mapless/scripts/fast-path.exclude"
+printf 'return {}
+' > "$mapless/lua/core/cli_view.lua"
+report="$( cd "$mapless" && bash -c '. scripts/lib/fast-rows.sh; wa_fast_required_rows lua/core/cli_view.lua' )"; status=$?
+[ "$status" = 0 ] || fail "a copy of the map exited $status on a mapped path with no rows present"
+grep -qF 'skip' <<< "$report" || fail "the rows this tree does not have were not reported: $report"
+grep -qF 'scripts/test-cli-flow.lua' <<< "$report" || fail "the missing row was not named: $report"
+grep -qxF 'scripts/test-cli-flow.lua' <<< "$(rows_of "$report")" && fail "a row this tree does not have was REQUESTED: $report"
+# and in a tree with no test file at all, a source path nothing names is the whole suite
+tree_report="$( cd "$mapless" && bash -c '. scripts/lib/fast-rows.sh; wa_fast_required_rows lua/core/zz_unknown_source.lua' )"; status=$?
+[ "$status" = 3 ] || fail "a bare tree narrowed on an unaccounted source path (exit $status)"
+[ "$(kinds_of "$tree_report")" = full ] || fail "a bare tree did not report the whole suite: $tree_report"
+ok
+
+# ---- 3. every rule is derived from the tree ---------------------------------------------------------------
+git ls-files > "$WORK/tracked" || fail "git ls-files failed in $ROOT"
+# the runtime's own matcher (`case`, so `*` crosses `/`), over the tracked files
+matching_files() { # <pattern> -> tracked files it matches
+  local pat="$1" f
+  while IFS= read -r f; do case "$f" in $pat) printf '%s\n' "$f" ;; esac; done < "$WORK/tracked"
+}
+named_paths() { # <file> -> repo-relative paths it names that exist HERE
+  local p
+  grep -oE '\b(lua|rust|scripts|fixtures|policies|config|skills|components)/[A-Za-z0-9_@.+/-]+' "$1" 2>/dev/null \
+    | sed 's/[.,;:)]*$//' | sort -u | while IFS= read -r p; do [ -e "$p" ] && printf '%s\n' "$p"; done
+}
+rules=0
+while IFS='|' read -r patterns link rows why; do
+  [ -n "${patterns:-}" ] || continue
+  rules=$((rules + 1))
+  read -ra pats <<< "$patterns"
+  : > "$WORK/targets"
+  positives=0
+  for pat in "${pats[@]}"; do
+    case "$pat" in
+      '!'*)
+        # the exception itself must still name a directory that exists, or it silently vetoes nothing
+        veto_pat="${pat#!}"
+        [ -n "$(compgen -G "$veto_pat" || true)" ] || fail "rule exception '$pat' matches nothing in the tree"
+        continue ;;
+    esac
+    positives=$((positives + 1))
+    hits="$(matching_files "$pat")"
+    [ -n "$hits" ] || fail "rule pattern '$pat' matches no tracked file, so the rule is stale"
+    printf '%s\n' "$hits" >> "$WORK/targets"
+  done
+  [ "$positives" -gt 0 ] || fail "rule '$patterns' has no positive pattern"
+  link_file=""
+  case "${link:-}" in
+    via:*|mirror:*)
+      link_file="${link#*:}"
+      [ -e "$link_file" ] || fail "rule '$patterns' names a link file that does not exist: $link_file"
+      grep -qxF -- "$link_file" "$WORK/targets" || printf '%s\n' "$link_file" >> "$WORK/targets"
+      if [ "${link%%:*}" = via ]; then
+        # a CALLER CHAIN is proved: the link file must itself reach the area
+        found=0
+        while IFS= read -r n; do
+          grep -qxF -- "$n" "$WORK/targets" && found=1
+        done < <(named_paths "$link_file")
+        [ "$found" = 1 ] || fail "rule '$patterns': via:$link_file does not name any file of the area"
+      fi ;;
+    '') ;;
+    *) fail "rule '$patterns' has an unknown link '$link': use '' , via:<file> or mirror:<file>" ;;
+  esac
+  [ "$rows" = '*' ] && continue
+  read -ra rule_rows <<< "$rows"
+  [ "${#rule_rows[@]}" -gt 0 ] || fail "rule '$patterns' names no row and does not demand the whole suite"
+  for row in "${rule_rows[@]}"; do
+    grep -qxF -- "$row" <<< "$candidates" || fail "rule '$patterns' names $row, which this fast path does not run"
+    files=("$row")
+    while IFS= read -r n; do files+=("$n"); done < <(named_paths "$row")
+    [ "$(grep -lF -f "$WORK/targets" -- "${files[@]}" 2>/dev/null | wc -l)" -gt 0 ] \
+      || fail "rule '$patterns': $row does not reach the area by name, one hop, or its link file"
+  done
+done < <(wa_fast_row_map)
+[ "$rules" -ge 10 ] || fail "the map holds $rules rule(s), which cannot cover the areas it exists for"
+ok
+
+# ---- 4. the runner's merge ---------------------------------------------------------------------------------
+# A REQUIRED ROW THE REQUEST OMITTED IS ADDED AND NAMED, and the request's own rows are kept.
+printf '%s\n' scripts/test-cli-view.lua > "$WORK/request"
+printf 'row\tscripts/test-cli-flow.lua\tthe map says this row draws the transcript\nrow\tscripts/test-cli-view.lua\tthe row names lua/core/cli_view.lua\n' > "$WORK/report"
+wa_fast_row_merge "$WORK/request" "$WORK/report" > "$WORK/merged" 2> "$WORK/merged.err" || fail "a report with rows was refused"
+grep -qxF scripts/test-cli-flow.lua "$WORK/merged" || fail "the omitted required row was not added: $(cat "$WORK/merged")"
+grep -qxF scripts/test-cli-view.lua "$WORK/merged" || fail "the request's own row was dropped"
+grep -qxF "$(printf 'added\tscripts/test-cli-flow.lua\t%s' 'the map says this row draws the transcript')" "$WORK/merged.err" \
+  || fail "the added row was not named with its reason: $(cat "$WORK/merged.err")"
+ok
+# THE WHOLE SUITE IS THE ANSWER THE MERGE CANNOT OVERRIDE.
+printf 'full\tsome/new/file.rs\tnothing accounts for it\n' > "$WORK/whole"
+wa_fast_row_merge "$WORK/request" "$WORK/whole" > /dev/null 2> "$WORK/whole.err"; status=$?
+[ "$status" = 3 ] || fail "a whole-suite report did not stop the merge (exit $status)"
+grep -qF "some/new/file.rs" "$WORK/whole.err" || fail "the whole-suite refusal did not name the path"
+ok
+# A ROW THIS FAST PATH CANNOT RUN IS REPORTED AND NEVER ADDED (it would be fast_narrow:unknown_row).
+printf 'skip\tscripts/test-cli-terminal.lua\tdeclared not run\n' > "$WORK/skip"
+wa_fast_row_merge "$WORK/request" "$WORK/skip" > "$WORK/skip.out" 2> "$WORK/skip.err" || fail "a skip report was refused"
+grep -qxF scripts/test-cli-terminal.lua "$WORK/skip.out" && fail "a row declared not run was added to the request"
+grep -qF "scripts/test-cli-terminal.lua" "$WORK/skip.err" || fail "the unrunnable row was not reported by name"
+ok
+
+# ---- 5. the command a worker runs --------------------------------------------------------------------------
+out="$(bash scripts/required-rows.sh --paths lua/core/cli_view.lua 2>/dev/null)"; status=$?
+[ "$status" = 0 ] || fail "--paths on a mapped file exited $status"
+grep -qxF scripts/test-cli-flow.lua <<< "$out" || fail "the command did not print the transcript row: $out"
+grep -q '^# required rows for 1 named path(s)' <<< "$out" || fail "the command's header does not name the paths"
+ok
+out="$(bash scripts/required-rows.sh --paths "$unaccounted" 2>/dev/null)"; status=$?
+[ "$status" = 3 ] || fail "--paths on an unaccounted file exited $status, not 3"
+[ "$(grep -v '^#' <<< "$out")" = '*' ] || fail "the whole suite was not the single answer: $out"
+ok
+# THE BASE THAT CANNOT BE RESOLVED IS NAMED, NOT GUESSED: nothing is read, so nothing is proved.
+bash scripts/required-rows.sh deadbeefdeadbeefdeadbeefdeadbeefdeadbeef > /dev/null 2> "$WORK/base.err"; status=$?
+[ "$status" = 4 ] || fail "an unknown base exited $status, not 4"
+grep -qF deadbeef "$WORK/base.err" || fail "the refusal did not name the base: $(cat "$WORK/base.err")"
+ok
+# THE DIFF MODE, ON A REAL REPOSITORY: the branch's own change since its merge base, working tree and
+# untracked files included - a file the diff does not show is a requirement nothing checked.
+fixture="$WORK/repo"
+# The fixture's git must never be found ABOVE the fixture: a scratch root inside another repository (the queue's
+# canonical checkout keeps its scratch under /home/<user>/wasm-agent, which is itself a git repository) answered the
+# "no resolvable base" case from that parent repository once the fixture's HEAD was emptied (30/11, landing #159-#160).
+export GIT_CEILING_DIRECTORIES="$WORK"
+mkdir -p "$fixture/scripts/lib" "$fixture/docs" "$fixture/lua/core"
+cp scripts/lib/fast-rows.sh "$fixture/scripts/lib/fast-rows.sh"
+cp scripts/required-rows.sh "$fixture/scripts/required-rows.sh"
+printf 'docs/a.md\n' > "$fixture/docs/a.md"
+printf 'return {}\n' > "$fixture/lua/core/agent.lua"
+(
+  cd "$fixture" || exit 1
+  git init -q -b main . && git config user.email t@t && git config user.name t
+  git add -A && git commit -q -m base
+  git checkout -q -b change/x
+  printf 'docs/a.md, edited\n' > docs/a.md
+) || fail "the git fixture could not be built"
+( cd "$fixture" && bash scripts/required-rows.sh > "$WORK/diff.out" 2> "$WORK/diff.err" ); status=$?
+[ "$status" = 0 ] || fail "a document-only change exited $status: $(cat "$WORK/diff.err")"
+grep -q '^# required rows for 1 changed path(s) since' "$WORK/diff.out" || fail "the diff mode did not report the changed path: $(cat "$WORK/diff.out")"
+grep -q 'no row is required' "$WORK/diff.out" || fail "a document-only change did not say that no row is required"
+ok
+# an UNTRACKED file changes the answer, and the answer says which path did it
+( cd "$fixture" && printf 'new\n' > lua/core/unmapped.lua && bash scripts/required-rows.sh > "$WORK/diff2.out" 2> "$WORK/diff2.err" ); status=$?
+[ "$status" = 3 ] || fail "an untracked, unaccounted file did not demand the whole suite (exit $status)"
+[ "$(sed -n '$p' "$WORK/diff2.out")" = '*' ] || fail "the whole suite was not the answer: $(cat "$WORK/diff2.out")"
+grep -qF lua/core/unmapped.lua "$WORK/diff2.err" || fail "the untracked path was not named: $(cat "$WORK/diff2.err")"
+ok
+# NO MAIN, NO GUESS: a tree where the base cannot be resolved exits 4 instead of narrowing to nothing.
+printf '' > "$WORK/repo/.git/HEAD"
+( cd "$fixture" && bash scripts/required-rows.sh > /dev/null 2> "$WORK/nobase.err" ); status=$?
+[ "$status" = 4 ] || fail "a repository with no resolvable base exited $status, not 4: $(cat "$WORK/nobase.err")"
+ok
+
+echo "required rows ok ($checks checks, $rules rules in the map)"

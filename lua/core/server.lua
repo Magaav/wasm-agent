@@ -1348,6 +1348,15 @@ local function adopt_bash(args, caller, author, request)
   local budget = math.max(1000, math.floor(tonumber(args.budget_ms) or 0))
   local command = type(args.command) == "string" and args.command or ""
   if command == "" then return { error = "command_required", effect = "none" } end
+  -- THE FIELD'S RULE TRAVELS WITH THE FIELD (mission adoption-carries-every-field). Adoption is the one
+  -- path that REWRITES a caller's field - timeout_seconds is clamped to this node's ceiling below - so a
+  -- value the local call refuses has to be refused HERE, before the clamp turns it into a number the caller
+  -- never asked for. Measured on bd37681f with budget_ms: `timeout_seconds = 0` ran under the 900 s ceiling
+  -- where the same call without budget_ms answered invalid_timeout_seconds, and `stdin = 5` ran the command
+  -- where it answered invalid_stdin. The rule itself is lua/core/tools.lua's field_refusal - the one `bash`
+  -- and `operation start` ask too - so the adoption path cannot drift from them.
+  local field_problem = toolslib.field_refusal(args)
+  if field_problem then return field_problem end
   -- budget_ms is the caller's word about how long IT may wait, never a field of the operation tool:
   -- the command is started with what the caller asked for and nothing invented.
   -- The ceiling this node gives an adopted command, whatever the caller asked for, and the number the

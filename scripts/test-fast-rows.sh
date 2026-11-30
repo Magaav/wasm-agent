@@ -182,6 +182,11 @@ grep -qx scripts/test-tool-schema-fidelity.lua <<< "$core" || fail "the every-to
 ok
 grep -qx scripts/test-codemode-parity.lua <<< "$core" || fail "the catalogue-parity row is not a never-dropped row"
 ok
+# 24/11: every file under lua/ is judged by this row (a host.<name> the registry does not have is nil at
+# runtime and the call skips its work - r4b's host.delete_file). The round that adds such a file is the
+# round that can turn the row red, so a narrowing must never drop it.
+grep -qx scripts/test-host-capability-names.lua <<< "$core" || fail "the host-capability-name row is not a never-dropped row: a round that writes a lua/ file would never run the row that judges it"
+ok
 # Every core row is a row this runner can execute (a misspelling here would silently drop the guarantee),
 # measured against this tree's REAL row inventory (the list the landing planner draws from), not against
 # the three-row fixture above: a request for one ordinary row still runs every never-dropped row.

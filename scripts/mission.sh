@@ -256,17 +256,48 @@ age_of() { # <epoch seconds, maybe fractional> -> whole seconds ago, or -1
 # "cannot be read:  - so ...", with the reason gone). A reason line starts with '! cannot-tell ', so it can
 # never be mistaken for a writer row - those start with the session id.
 cannot_tell() { printf '! cannot-tell %s\n' "$1"; }
-node_presence() { # <mission dir> <worktree> -> lines "<session><TAB><pid><TAB><age><TAB><cwd>"
-  local home db rows sid pid age cwd mdir wtdir why=''
+
+# THE PRESENCE READ IS A WAIT, NOT A VERDICT (23/11). Measured: scripts/mission.sh amend answered "no session
+# of this mission is running or recorded" for a worker that WAS running (speed-board-gets-a-binary, 23/11
+# 07:55Z, amend.log "undelivered - - no_session"), while the node listed its session in `wa sessions` the same
+# minute. The read this answer depends on is `sqlite3 -readonly <node>/memory.db` on a table every session on
+# the node writes every few seconds, and it had neither a busy timeout nor a second attempt: one SQLITE_BUSY, or
+# a store being replaced by a repair, and the answer became "no writer" - a fact about a store that was not
+# read, not about the mission. So the read is retried (MISSION_PRESENCE_READ_TRIES, default 3, one second
+# apart) with a busy timeout, and when it still cannot be made the REASON travels to the caller as
+# '! cannot-tell <why>' on STDOUT: the caller reads it through $( ), and a reason kept in a variable never
+# reaches it (round 5).
+presence_rows() { # -> the session_presence rows, or '! cannot-tell <why>' and rc 2
+  local home db tries attempt out err=''
   home=${MISSION_NODE_HOME:-$HOME/.wasm-agent}
   db=$home/memory.db
   command -v sqlite3 >/dev/null 2>&1 || {
     cannot_tell "no sqlite3 on PATH, so $db and its session_presence rows cannot be read"; return 2; }
-  [ -r "$db" ] || {
-    cannot_tell "$db is missing or unreadable, so which process serves which session cannot be told"; return 2; }
-  rows=$(sqlite3 -readonly "$db" \
-    "select session_id, pid, cast(strftime('%s','now')-heartbeat_at as int) from session_presence" 2>/dev/null) || {
-    cannot_tell "$db could not be queried for session_presence (locked, or no such table)"; return 2; }
+  tries=${MISSION_PRESENCE_READ_TRIES:-3}
+  case $tries in ''|*[!0-9]*|0) tries=1 ;; esac
+  attempt=0
+  while :; do
+    attempt=$((attempt + 1))
+    if [ ! -r "$db" ]; then
+      err="$db is missing or unreadable"
+    elif out=$(sqlite3 -readonly -cmd '.timeout 2000' "$db" \
+      "select session_id, pid, cast(strftime('%s','now')-heartbeat_at as int) from session_presence" 2>&1); then
+      printf '%s\n' "$out"
+      return 0
+    else
+      err="$db could not be queried for session_presence ($(printf '%s' "$out" | tr '\n' ' '))"
+    fi
+    [ "$attempt" -lt "$tries" ] || break
+    sleep 1
+  done
+  cannot_tell "$err, after $attempt attempt(s) - so which process serves which session cannot be told"
+  return 2
+}
+node_presence() { # <mission dir> <worktree> -> lines "<session><TAB><pid><TAB><age><TAB><cwd>"
+  local rows sid pid age cwd mdir wtdir why='' prc
+  # THE READ ITSELF IS presence_rows (23/11): retried, with a busy timeout, and its reason passed through.
+  rows=$(presence_rows); prc=$?
+  if [ "$prc" -ne 0 ]; then printf '%s\n' "$rows"; return 2; fi
   [ -n "$rows" ] || return 0
   # THE PATHS THIS READ COMPARES ARE RESOLVED FIRST (round 7). /proc/<pid>/cwd reports where a process really
   # is, so a mission tree reached through a symlink (MISSIONS_DIR a link, or one under a linked directory) read
@@ -351,6 +382,39 @@ writers_check() { # <mission dir>
     return 2
   fi
   return 1                        # no writer row, and the read answered: nothing the node records works here
+}
+
+# WHAT THE MISSION'S OWN DIRECTORY SAYS, WITH NO STORE AT ALL (23/11). When the node cannot name the session of a
+# worker (its presence read failed, or it records no row for the process), the one fact that still holds is the
+# kernel's: a process whose cwd is the mission's directory or its worktree and whose own command is a `wa` is a
+# worker IN THIS MISSION'S DIRECTORY - the factory's runner cds there before it starts the CLI (launch.sh's
+# run.sh), so its child carries that cwd. This names NO session and is never used to pick one (two workers share
+# the title "priority: 1", so a title is not an identity): it exists so a refusal can say what is true - "a
+# worker is working here, and the node does not name it" - instead of "no session is running" for a process the
+# operator can see in `ps`. Measured 23/11 07:55Z: the false sentence cost the orchestrator a round of digging.
+dir_workers() { # <mission dir> <worktree> -> lines "<pid><TAB><command>"
+  local mdir wtdir d pid cwd cmd word self=$$
+  mdir=$(cd "$1" 2>/dev/null && pwd -P) || mdir=$1
+  wtdir=$(cd "$2" 2>/dev/null && pwd -P) || wtdir=$2
+  for d in /proc/[0-9]*; do
+    pid=${d#/proc/}
+    [ "$pid" = "$self" ] && continue
+    cwd=$(readlink "$d/cwd" 2>/dev/null) || continue
+    case $cwd in
+      "$mdir"|"$mdir"/*|"$wtdir"|"$wtdir"/*) ;;
+      *) continue ;;
+    esac
+    cmd=$(tr '\000' ' ' <"$d/cmdline" 2>/dev/null) || continue
+    word=${cmd%% *}
+    # the CLI itself, not the shell that started it: a `wa` by name or by path, and nothing else
+    case $word in wa|wa.exe|*/wa|*/wa.exe) ;;
+      *) continue ;;
+    esac
+    # TRUNCATED: the factory passes the whole brief as one argument (launch.sh), so a full command line is
+    # thousands of characters in a refusal the operator reads in a terminal.
+    printf '%s\t%s\n' "$pid" "${cmd:0:120}"
+  done
+  return 0
 }
 
 # The verdict this script believes, and the only liveness it has. Round 4 keeps four names and ONE rule:
@@ -937,8 +1001,15 @@ amend_turn_started() { # <mission dir> <session id> <epoch the resume started> <
 # run.lock nor the logs name anything (measured in this script's own fixture: run.lock's SESSION stayed empty
 # for the whole first turn). The node knows NOW, under the mission's title - the first line of prompt.md, the
 # same criterion mission_run uses to decide which sessions are this mission's.
-amend_session() { # <mission dir> -> one session id, or nothing
-  local M=$1 marker id state title _ row rc found='' first='' lock recorded
+# WHY THERE IS NO SESSION, WHEN THERE IS NONE (23/11). "no session is running" and "I could not read which
+# session is running" are different answers, and amend printed the first for the second: measured 23/11 07:55Z,
+# the operator was told no session was running or recorded for a worker it could see in `ps`, and nothing said
+# why. THE REASON TRAVELS ON STDOUT, as a '! cannot-tell <why>' line after the session - round 5's lesson, met
+# again here: amend_session is called in $( ), so a variable it sets never reaches the caller - and cmd_amend
+# keeps it in AMEND_WHY. An empty AMEND_WHY means every read answered.
+AMEND_WHY=''
+amend_session() { # <mission dir> -> one session id, then any '! cannot-tell <why>' line, or nothing
+  local M=$1 marker id state title _ row rc found='' first='' lock recorded pout prc pid age cwd why=''
   lock=$(lock_field "$M" SESSION)
   session_id_ok "${lock:-}" || lock=''
   recorded=$(recorded_session "$M")
@@ -953,6 +1024,8 @@ amend_session() { # <mission dir> -> one session id, or nothing
       row=$(steer_row "$id"); rc=$?
       if [ "$rc" -eq 0 ] && [ "${row%% *}" = active ]; then found=$id; break; fi
     done <<<"$NODE_ROWS"
+  else
+    why="the node answered nothing to 'wa sessions 100', so which sessions exist cannot be told"
   fi
   # Second: a session the NODE records as working IN this mission's directory (session_presence plus
   # /proc/<pid>/cwd, the same read a launch's gate makes). This is the answer for a mission whose prompt does
@@ -960,18 +1033,27 @@ amend_session() { # <mission dir> -> one session id, or nothing
   # first and the "Where you are" block after it, so there is no marker to match - and it is the node's own
   # record of where that process works, not a guess from a pid file.
   if [ -z "$found" ]; then
-    local pid age cwd
+    pout=$(node_presence "$M" "$(wt_of "$M")"); prc=$?
     while IFS=$'\t' read -r id pid age cwd; do
       session_id_ok "${id:-}" || continue
       row=$(steer_row "$id"); rc=$?
       if [ "$rc" -eq 0 ] && [ "${row%% *}" = active ]; then found=$id; break; fi
       [ -n "$first" ] || first=$id
-    done <<<"$(node_presence "$M" "$(wt_of "$M")" 2>/dev/null)"
+    done <<<"$pout"
+    # THE REASON IS KEPT, NOT DISCARDED (23/11). This line used to end the read with 2>/dev/null and a herestring,
+    # so a presence table that could not be read answered exactly like a mission nobody works in.
+    if [ "$prc" -eq 2 ]; then
+      why=$(printf '%s\n' "$pout" | sed -n 's/^! cannot-tell //p' | head -1)
+      [ -n "$why" ] || why="the node's presence read failed and gave no reason"
+    fi
   fi
   [ -n "$found" ] || found=$lock
   [ -n "$found" ] || found=$recorded
   [ -n "$found" ] || found=$first
-  printf '%s' "$found"
+  printf '%s\n' "$found"
+  # THE REASON, in the one shape a caller reading $( ) can see; it starts with '! cannot-tell ', so it is never
+  # mistaken for a session id (writer rows and ids never start with '!').
+  [ -z "$why" ] || cannot_tell "$why"
 }
 
 cmd_amend() {
@@ -1071,9 +1153,39 @@ cmd_amend() {
     fi
   fi
 
-  local sid label row rc state run answer receipt epid finished LOCK
-  sid=$(amend_session "$M")
+  local sid label row rc state run answer receipt epid finished LOCK where why sidout
+  # THE SESSION AND THE REASON COME OUT OF ONE ANSWER (23/11): amend_session is called in $( ), so a reason it
+  # kept in a variable would be lost (round 5's lesson), and the second line is that reason.
+  AMEND_WHY=''
+  sidout=$(amend_session "$M")
+  sid=${sidout%%$'\n'*}
+  case $sidout in
+    *$'\n'*) AMEND_WHY=$(printf '%s\n' "$sidout" | sed -n 's/^! cannot-tell //p' | head -1) ;;
+  esac
   if [ -z "$sid" ]; then
+    # A WORKER THIS SCRIPT CAN SEE IS NOT "NO SESSION IS RUNNING" (23/11). Measured 23/11 07:55Z: amend answered
+    # this branch's old sentence - "no session of this mission is running or recorded" - for a worker whose pid
+    # 2586090 the orchestrator could see in ps, and the reason the node's own read gave was thrown away one call
+    # up. A refusal owes the operator the two facts it does have: whether a worker is working in this mission's
+    # directory (dir_workers reads /proc, no store), and why the node names no session for it (AMEND_WHY). It is
+    # still a refusal - nothing is delivered to a session this script had to guess - and the text stays in the
+    # brief under this same stamp, so running it again once the node answers delivers that stamp, not a second one.
+    where=$(dir_workers "$M" "$(wt_of "$M")" | head -1)
+    if [ -n "$AMEND_WHY" ] || [ -n "$where" ]; then
+      amend_record "$M" "$sha" "$stamp" undelivered - - cannot_tell_session
+      if [ -n "$where" ]; then
+        say "mission: a worker IS working in $M (pid ${where%%$'\t'*}: ${where#*$'\t'}), but the node does not name the session that would carry the note to it, so nothing was delivered"
+        why="the node records no session for that process"
+      else
+        say "mission: no session of this mission is named, and whether a worker is running cannot be told, so nothing was delivered"
+        why=""
+      fi
+      if [ -n "$AMEND_WHY" ]; then why=$AMEND_WHY; fi
+      [ -n "$why" ] || why="the node's own record of which process serves which session answered nothing"
+      say "mission: why: $why"
+      say "mission: $stamp is in $brief and is not appended twice - run this command again once the node answers (wa sessions, wa steer <session> --status), and it delivers this same stamp"
+      return 1
+    fi
     amend_record "$M" "$sha" "$stamp" undelivered - - no_session
     say "mission: $stamp is in $brief, but no session of this mission is running or recorded, so nothing was delivered"
     say "mission: start it once it is staged (scripts/mission.sh start $name) and run this command again - the text is already there and is not appended twice"

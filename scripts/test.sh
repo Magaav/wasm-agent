@@ -1260,6 +1260,10 @@ gate_run bash scripts/test-nodes-probe-instances.sh | grep 'nodes probe instance
 # A REAL node probes a stub peer over HTTP: the only row that can see an ownerless await or a wait_s the
 # host ignores, because every other probe row stubs the host (test-nodes-probe-real.sh).
 gate_run bash scripts/test-nodes-probe-real.sh | grep 'test-nodes-probe-real: ok'
+# A peer the rendezvous reports as NOT relay-attached is named instead of waited out: the relay is
+# never asked, so no probe child pays the ATTACH_HOLD the parent kills it inside of
+# (scripts/test-nodes-probe-not-attached.sh, mission why-probe-takes-20s).
+gate_run bash scripts/test-nodes-probe-not-attached.sh | grep 'test-nodes-probe-not-attached: ok'
 gate_run bash scripts/test-watchdog-upgrade.sh | grep 'test-watchdog-upgrade: ok'
 # Context budget is per model (provider.budget), and it is NOT the same thing as
 # provider.limits, which fetches the account's rate limits for the UI. Confusing
