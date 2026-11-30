@@ -124,6 +124,7 @@ return {
   ['federation_requires_master']='federation.lua',
   ['federation_tool_not_exported']='federation.lua',
   ['federation_tool_unknown']='federation.lua',
+  ['ff6b80']='cli_view.lua',
   ['file_changed']='file_tools.lua',
   ['file_changed_before_write']='file_tools.lua',
   ['finished']='codemode_pending.lua',

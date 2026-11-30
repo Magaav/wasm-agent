@@ -82,6 +82,12 @@ class Stub(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Connection", "close")
+        # The subscription's own windows, as the real API sends them on every reply (measured 29/11 through the
+        # vault): /status must draw them (lua/core/observed_limits.lua).
+        if not openai:
+            for name, value in (("5h-utilization", "0.12"), ("5h-reset", "1796002200"), ("5h-status", "allowed"),
+                                ("7d-utilization", "0.34"), ("7d-reset", "1796511600"), ("7d-status", "allowed")):
+                self.send_header("anthropic-ratelimit-unified-" + name, value)
         self.end_headers()
         for event in events:
             if not openai:
