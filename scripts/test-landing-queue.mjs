@@ -159,6 +159,8 @@ function fixture() {
   fs.writeFileSync(path.join(CANONICAL, 'scripts/publish-node-binaries.sh'), [
     '#!/usr/bin/env bash',
     `printf '%s\\n' "$*" >> "${WORK}/publisher-args"`,
+    // Where it ran, and whether the queue was already free (the publish runs beside the train, 30/11).
+    `printf '%s\\n' "$PWD" >> "${WORK}/publisher-cwd"`,
     'if [ "${WA_TEST_PUBLISH_FAIL:-}" = 1 ]; then echo "publish-node-binaries: publish_tool_missing: gh is not on PATH" >&2; exit 2; fi',
     // Answer for exactly the targets it was given, the way the real publisher's --ensure does, so a queue
     // that names one target and a queue that names both are told apart by this fixture.
@@ -317,6 +319,15 @@ async function deltaClassification() {
   const publisherArgs = fs.existsSync(path.join(WORK, 'publisher-args')) ? fs.readFileSync(path.join(WORK, 'publisher-args'), 'utf8').trim() : '';
   check('the landing publishes both Linux targets in one publisher run (one manifest, two rows)',
     publisherArgs.includes('--ensure --publish --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu --commit ' + originMain), publisherArgs);
+  const publisherCwd = fs.existsSync(path.join(WORK, 'publisher-cwd')) ? fs.readFileSync(path.join(WORK, 'publisher-cwd'), 'utf8').trim() : '';
+  check('the publish runs from a worktree pinned at the landed commit, never the canonical tree the next landing uses',
+    publisherCwd !== '' && path.resolve(publisherCwd) !== path.resolve(CANONICAL) && publisherCwd.includes(`publish${path.sep}${originMain.slice(0, 12)}`), publisherCwd);
+  check('with its own target dir (not the one the ship checks compile in)', /--target-dir \S+/.test(publisherArgs), publisherArgs);
+  check('and only after the row is finished: the queue is free while it publishes',
+    landed.stdout.indexOf('landed: change/proven') >= 0 && landed.stdout.indexOf('landed: change/proven') < landed.stdout.indexOf('release covered'), landed.stdout);
+  check('the pinned worktree is removed afterwards', !fs.existsSync(publisherCwd), publisherCwd);
+  const phasesRow = qJson(['history', '--limit', '50']).find(row => row.action === 'phases');
+  check('every outcome logs where its seconds went (a phases row)', phasesRow && /"checks":\d+/.test(phasesRow.detail), JSON.stringify(phasesRow));
   check('and records the publisher answer per target',
     /release covered \(aarch64-unknown-linux-gnu=covered, x86_64-unknown-linux-gnu=covered\)/.test(landed.stdout), landed.stdout);
 

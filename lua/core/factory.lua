@@ -107,6 +107,11 @@ function M.ship(history, status, now)
       local a = attempts[id] or { id = id, branch = row.branch }
       if row.action == "enqueued" then a.enqueued = row.at end
       if row.action == "granted" then a.granted = row.at end
+      -- Where the attempt's seconds went (scripts/landing-queue.mjs logs one 'phases' row per outcome).
+      if row.action == "phases" then
+        local ok, p = pcall(json.decode, row.detail or "")
+        if ok and type(p) == "table" then a.phases = p end
+      end
       if row.action == "landed" or row.action == "refused" or row.action == "abandoned" then
         a.ended, a.verdict, a.detail = row.at, row.action, row.detail
       end
@@ -128,6 +133,13 @@ function M.ship(history, status, now)
         if not last_refused or a.ended > last_refused.ended then last_refused = a end
       end
       if a.verdict == "landed" and (not last_landed or a.ended > last_landed.ended) then last_landed = a end
+      if a.verdict == "landed" and a.phases then
+        for name, s in pairs(a.phases) do
+          out.phase_samples = out.phase_samples or {}
+          out.phase_samples[name] = out.phase_samples[name] or {}
+          table.insert(out.phase_samples[name], tonumber(s) or 0)
+        end
+      end
     end
   end
   local first, last = nil, nil
@@ -141,6 +153,12 @@ function M.ship(history, status, now)
   local hours = (first and last and last > first) and (last - first) / 3600 or nil
   out.per_hour = hours and hours > 0 and out.landed / hours or nil
   out.median_minutes = median(out.minutes)
+  -- The median seconds of each phase over the landed attempts that recorded one.
+  if out.phase_samples then
+    out.phases = {}
+    for name, samples in pairs(out.phase_samples) do out.phases[name] = median(samples) end
+    out.phase_samples = nil
+  end
   out.last_landed = last_landed and { branch = last_landed.branch, at = last_landed.ended, id = last_landed.id } or nil
   out.last_refused = last_refused and { branch = last_refused.branch, at = last_refused.ended, id = last_refused.id,
     why = refusal_reason(last_refused.detail) } or nil
@@ -255,6 +273,15 @@ function M.render(report)
       local parts = {}
       for i = 1, math.min(3, #reasons) do parts[#parts + 1] = reasons[i].n .. "x " .. reasons[i].why:sub(1, 50) end
       out[#out + 1] = "         refusals: " .. table.concat(parts, "; ")
+    end
+    if ship.phases then
+      local order, parts = { "merge", "checks", "deploy_gate", "push", "rest" }, {}
+      local seen = {}
+      for _, name in ipairs(order) do
+        if ship.phases[name] then parts[#parts + 1] = name .. " " .. math.floor(ship.phases[name] + 0.5) .. "s"; seen[name] = true end
+      end
+      for name, s in pairs(ship.phases) do if not seen[name] then parts[#parts + 1] = name .. " " .. math.floor(s + 0.5) .. "s" end end
+      out[#out + 1] = "         median landed attempt: " .. table.concat(parts, ", ") .. " (the publish runs beside the train)"
     end
     local now_line = ship.running and ("running #" .. tostring(ship.running.id) .. " " .. tostring(ship.running.branch)
       .. " since " .. brt(ship.running.since)) or "queue free"
