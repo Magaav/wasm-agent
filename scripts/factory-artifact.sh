@@ -16,6 +16,7 @@
 # Every outcome is a row in <git dir>/wa-factory/artifacts.tsv: <epoch> requested|built|covered|failed|skipped <sha> <detail>.
 # Seam (test): WA_ARTIFACT_PUBLISH <tree> <sha> replaces the publisher.
 set -uo pipefail
+art_here="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"   # absolute: the build below runs after a cd
 repo=${WA_ARTIFACT_REPO:-$HOME/wasm-agent/checkout}
 [ "${1:-}" = --repo ] && { repo=$2; shift 2; }
 verb=${1:-}
@@ -61,7 +62,7 @@ echo "factory-artifact: building ${newest:0:12} (log $log)"
 started=$(date +%s)
 if [ -n "${WA_ARTIFACT_PUBLISH:-}" ]; then $WA_ARTIFACT_PUBLISH "$tree" "$newest" > "$log" 2>&1; rc=$?
 else
-  ( cd "$tree" && bash scripts/publish-node-binaries.sh --ensure --publish --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu \
+  ( cd "$tree" && bash "$art_here/no-progress-watchdog.sh" --name artifact-build -- bash scripts/publish-node-binaries.sh --ensure --publish --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu \
       --commit "$newest" --target-dir "${WA_ARTIFACT_TARGET_DIR:-$HOME/.wasm-agent/build/target/publish-node}" ) > "$log" 2>&1; rc=$?
 fi
 secs=$(( $(date +%s) - started ))

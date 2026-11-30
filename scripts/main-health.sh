@@ -28,6 +28,8 @@
 #   WA_MAIN_HEALTH_NICE   the priority (default 19: a health run never competes with a landing)
 #   WA_MAIN_HEALTH_KEEP=1 keep the scratch worktree (for reading a red row's own log)
 set -uo pipefail
+# This script's own tree (the no-progress watchdog lives beside it; the tree it measures may not have it yet).
+here_mh="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 usage() { sed -n '2,4p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 repo=${WA_MAIN_HEALTH_REPO:-$HOME/wasm-agent/checkout}
 out=${WA_MAIN_HEALTH_OUT:-}
@@ -125,7 +127,7 @@ if ! flock -n -o "$lock" true 2>/dev/null; then
   { wa_lock_wait_note "$lock" 2>/dev/null || true; } >> "$root/fast-$short.log"
 fi
 WA_FAST_RESULT=$result WA_FAST_KEEP_LOGS=$root/fast-logs-$short \
-  flock -o "$lock" nice -n "$nice_level" bash -c "cd '$tree' && bash scripts/fast.sh" \
+  flock -o "$lock" nice -n "$nice_level" bash "$here_mh/scripts/no-progress-watchdog.sh" --name main-health -- bash -c "cd '$tree' && bash scripts/fast.sh" \
   > "$root/fast-$short.log" 2>&1
 rc=$?
 seconds=$(( $(date +%s) - started ))
