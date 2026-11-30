@@ -66,7 +66,9 @@ const ORIGIN = path.join(WORK, 'origin.git');
 const CANONICAL = path.join(WORK, 'canonical');
 const SIDE = path.join(WORK, 'side');
 const LEDGER = path.join(WORK, 'ledger.db');
-const ENV = {...process.env, WA_LANDING_QUEUE_LEDGER: LEDGER};
+// WA_LANDING_FIXTURE: these fixtures name their own stub check command on `land`, which a real ship may not
+// (scripts/landing-queue.mjs, ship_checks_fixed).
+const ENV = {...process.env, WA_LANDING_QUEUE_LEDGER: LEDGER, WA_LANDING_FIXTURE: '1'};
 delete ENV.WASM_AGENT_SESSION_ID;
 delete ENV.WA_SESSION_ID;
 delete ENV.WA_LANDING_QUEUE_DIR;
@@ -287,15 +289,17 @@ async function deltaClassification() {
   // meets is the one that names the changed input.
   const forcedHolder = lander(['acquire', '--branch', 'change/holder-two', '--owner', SESSION, '--wait-seconds', '60']);
   const forcedHolderId = rowIdOf(await waitFor(forcedHolder, /GRANTED/, 'the second fixture holder'));
-  const forcedLander = lander(['land', '--branch', 'change/proven', '--owner', SESSION]);
+  // Since the ship rule (five-lanes step 1, 30/11) a landing always has its check command - the ship check - so
+  // a required retest RUNS instead of being refused retest_required. The dry run shows the decision and the
+  // input that forced it without running anything.
+  const forcedLander = lander(['land', '--branch', 'change/proven', '--owner', SESSION, '--dry-run']);
   await waitFor(forcedLander, /waiting: position 1 of 2/, 'the branch to queue behind the second holder');
   upstreamMove('lua/core/w.lua', 'return 4\n', 'lua: add w');
   release(forcedHolderId);
-  const forced = await waitFor(forcedLander, /retest_required/, 'the Lua move to force a retest');
+  const forced = await waitFor(forcedLander, /would merge .* after a retest/, 'the Lua move to force a retest');
   await forcedLander.ended;
-  check('a Lua move of upstream refuses to land without a retest', forcedLander.code === 75, forced);
-  check('the refusal is named retest_required and lists the changed input',
-    /retest_required/.test(forced) && /lua\/core\/w\.lua/.test(forced), forced);
+  check('a Lua move of upstream forces a retest', /after a retest/.test(forced), forced);
+  check('and the decision lists the changed input', /lua\/core\/w\.lua/.test(forced), forced);
   check('the forced retest says which class moved', /can change a check result \(lua\)/.test(forced), forced);
 
   // With the checks supplied the same landing runs them on the merged tree and publishes.

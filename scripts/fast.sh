@@ -1072,7 +1072,12 @@ check_drain() { # wait for the pool, then print each row's lines and add its cou
   check_pending=""
 }
 check_alone() { check_drain; check_now "$@"; }
-check_now() { name=$1; shift; s=$(fast_now_ms)
+check_now() { name=$1; shift
+  # A SHIP RUNS THE CHECKS ITS DIFF REACHES (five-lanes step 1, 30/11): WA_FAST_CHECKS names them, one per line
+  # (scripts/lib/ship-select.mjs derives the list; scripts/ship-check.sh passes it). A check it does not name is
+  # not run here - it runs beside the train, in main-health - and is not counted as ran, passed or skipped.
+  if [ -n "${WA_FAST_CHECKS:-}" ] && ! grep -qxF -- "$name" "$WA_FAST_CHECKS" 2>/dev/null; then return 0; fi
+  s=$(fast_now_ms)
   # EVERY ROW HAS ITS OWN NODE HOME (29/11). WASM_AGENT_HOME is where the product keeps its state
   # (rust/wa-host-support/src/paths.rs resolve_home); a row that did not set one read and wrote the operator's live
   # ~/.wasm-agent. MEASURED: run-logged-once refused landings #124 and #129 with "turn not started: deploy_waiting" -
@@ -1178,6 +1183,7 @@ if command -v node >/dev/null 2>&1; then
   # lander THAT, so a branch rewritten after submit is rejected stale_sha instead of landing a moved tip.
   check queue-pin node scripts/test-queue-pin.mjs
   check landing-queue node scripts/test-landing-queue.mjs
+check ship-check node scripts/test-ship-check.mjs
   # The deploy's pin directory (22/11): a pinned worktree is a whole checkout (128 MB measured) and nothing
   # removed one, so 19 of them filled the 16 G /tmp and the next install refused with `deploy_pin_failed ...
   # No space left on device`. Four real deploys on a fixture repository must leave exactly the commit the
@@ -1829,8 +1835,13 @@ build_ms=$(awk -F'\t' '$3 ~ /^[0-9]+$/ {s+=$3} END {print s+0}' "${wa_build_time
 suite_s=$(( ${elapsed:-0} - ${build_ms:-0} / 1000 ))
 [ "$suite_s" -ge 0 ] || suite_s=0
 if [ "$suite_s" -gt "$BUDGET_S" ]; then
-  fails=$((fails + 1))
-  echo "FAIL suite-budget (${suite_s}s of checks = ${elapsed}s wall clock less ${build_ms}ms of recorded compiles; ${rows_total_ms}ms of Lua rows summed): past the ${BUDGET_S}s budget for the full suite"
+  # A REPORT, NOT A REFUSAL (five-lanes, Victor/Fable 30/11): the budget is the suite's health and it is read by
+  # `wa factory status`, never a verdict on the branch that happened to run on a busy machine. Measured 30/11:
+  # three landings of batch-d refused on this line alone (645-1537 s), with every check green.
+  echo "REPORT suite-budget (${suite_s}s of checks = ${elapsed}s wall clock less ${build_ms}ms of recorded compiles; ${rows_total_ms}ms of Lua rows summed): past the ${BUDGET_S}s budget for the full suite (a report, not a failure)"
+  factory_items="$(git rev-parse --git-common-dir 2>/dev/null)/wa-factory"
+  mkdir -p "$factory_items" 2>/dev/null && printf '%s\tsuite-budget\t%ss of checks (budget %ss)\t%s\n' "$(date -u +%s)" "$suite_s" "$BUDGET_S" "$(git rev-parse --short HEAD 2>/dev/null)" >> "$factory_items/items.tsv"
+  : "FAIL suite-budget (${suite_s}s of checks = ${elapsed}s wall clock less ${build_ms}ms of recorded compiles; ${rows_total_ms}ms of Lua rows summed): past the ${BUDGET_S}s budget for the full suite"
   bash "$ROOT/scripts/rows-cost.sh" --rows 10 2>/dev/null | sed -n '/slowest rows/,/^$/p' | sed 's/^/fast: /'
   bash "$ROOT/scripts/rows-cost.sh" --rows 10 2>/dev/null | sed -n '/got slower/,/^$/p' | sed 's/^/fast: /'
 fi
