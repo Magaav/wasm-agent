@@ -179,12 +179,83 @@ pub fn is_busy_text(text: &str) -> bool {
         || lower.contains(BUSY_NAME)
 }
 
-/// `database_busy: ... (retryable)` - the one string every layer names this failure with.
+/// `database_busy: ... (retryable)` - the one string every layer names this failure with, followed by
+/// WHO holds the lock when this host can say (wa-always-opens item 4, 30/11): measured that day on avell,
+/// `wa` would not open for ~70 s with "database_busy: BEGIN IMMEDIATE could not get the lock within
+/// 20137ms" and nothing named the holder, so nobody could tell a stuck process from a long write.
 pub fn failure(action: &str, last: &str, attempts: u32, spent: Duration) -> String {
-    format!(
+    let base = format!(
         "{BUSY_NAME}: {action} could not get the lock within {}ms ({attempts} attempt(s), last: {last}) (retryable)",
         spent.as_millis()
-    )
+    );
+    let held = holders();
+    if held.is_empty() { base } else { format!("{base}; {}", held.join("; ")) }
+}
+
+/// The holders of the write lock of every WAL store THIS process has open, read from /proc and never from
+/// the database. SQLite in WAL mode takes its write lock as a POSIX lock on byte 120 of `<db>-shm`
+/// (WAL_WRITE_LOCK), and /proc/locks names the pid that holds it. No registry of opened stores is needed:
+/// every WAL store this process has open has its `-shm` among /proc/self/fd. Empty off Linux, or when no
+/// store of ours is write-locked.
+pub fn holders() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let locks = std::fs::read_to_string("/proc/locks").unwrap_or_default();
+        let mut out = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let Ok(fds) = std::fs::read_dir("/proc/self/fd") else { return out };
+        for fd in fds.flatten() {
+            let Ok(target) = std::fs::read_link(fd.path()) else { continue };
+            let name = target.to_string_lossy().to_string();
+            if !name.ends_with("-shm") || !seen.insert(name.clone()) { continue; }
+            let Ok(meta) = std::fs::metadata(&target) else { continue };
+            use std::os::unix::fs::MetadataExt;
+            if let Some(pid) = write_lock_holder(&locks, meta.dev(), meta.ino()) {
+                let store = name.trim_end_matches("-shm");
+                out.push(format!("holder: {store} write lock held by {}", describe_pid(pid)));
+            }
+        }
+        out
+    }
+    #[cfg(not(target_os = "linux"))]
+    { Vec::new() }
+}
+
+/// The pid holding the POSIX WRITE lock on byte 120 of the file (dev, ino), from /proc/locks text.
+/// A line reads `75: POSIX  ADVISORY  WRITE 3316367 00:1e:173681111 120 120` (dev as hex major:minor).
+pub fn write_lock_holder(locks: &str, dev: u64, ino: u64) -> Option<u32> {
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    let want = format!("{major:02x}:{minor:02x}:{ino}");
+    for line in locks.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        // "N:" may be followed by "->" for a blocked waiter; those are not holders.
+        if f.len() < 8 || f.get(1) == Some(&"->") { continue; }
+        if f[1] == "POSIX" && f[3] == "WRITE" && f[5].eq_ignore_ascii_case(&want) && f[6] == "120" {
+            return f[4].parse().ok();
+        }
+    }
+    None
+}
+
+fn describe_pid(pid: u32) -> String {
+    if pid == std::process::id() {
+        return format!("THIS process (pid {pid}): another connection in the same process holds it");
+    }
+    let cmd = std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|b| String::from_utf8_lossy(&b).replace('\0', " ").trim().chars().take(120).collect::<String>())
+        .unwrap_or_default();
+    let age = process_age_s(pid).map(|s| format!(", running {s}s")).unwrap_or_default();
+    if cmd.is_empty() { format!("pid {pid} (not readable from here{age})") } else { format!("pid {pid} `{cmd}`{age}") }
+}
+
+fn process_age_s(pid: u32) -> Option<u64> {
+    // Field 22 of /proc/<pid>/stat is the start time in clock ticks since boot (USER_HZ, 100 on Linux).
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = stat.rsplit_once(')')?.1;
+    let start: u64 = after.split_whitespace().nth(19)?.parse().ok()?;
+    let up: f64 = std::fs::read_to_string("/proc/uptime").ok()?.split_whitespace().next()?.parse().ok()?;
+    Some((up as u64).saturating_sub(start / 100))
 }
 
 /// The retry loop itself. `f` is called once per attempt and must be safe to call again after a
@@ -279,6 +350,35 @@ fn jitter_ms(spread: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn write_lock_holder_reads_proc_locks() {
+        let locks = "39: POSIX  ADVISORY  READ 3316367 00:1e:173681111 128 128\n\
+                     75: POSIX  ADVISORY  WRITE 3316367 00:1e:173681111 120 120\n\
+                     75: -> POSIX  ADVISORY  WRITE 4000 00:1e:173681111 120 120\n";
+        // dev 0x1e = major 0, minor 30
+        assert_eq!(super::write_lock_holder(locks, 0x1e, 173681111), Some(3316367));
+        assert_eq!(super::write_lock_holder(locks, 0x1e, 1), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_busy_failure_names_the_holder() {
+        // Two connections of this process on one WAL store: the second cannot begin, and its failure names
+        // this very process as the holder - the self-deadlock case, which a timeout alone cannot tell apart.
+        let dir = std::env::temp_dir().join(format!("wa-sqlite-holder-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("memory.db");
+        let a = super::open(&path).unwrap();
+        a.execute_batch("CREATE TABLE IF NOT EXISTS t(x); BEGIN IMMEDIATE; INSERT INTO t VALUES(1);").unwrap();
+        let b = super::open(&path).unwrap();
+        b.busy_timeout(std::time::Duration::from_millis(1)).unwrap();
+        let error = b.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+        let message = super::failure("BEGIN IMMEDIATE", &error.to_string(), 1, std::time::Duration::from_millis(1));
+        a.execute_batch("ROLLBACK").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(message.contains("holder: ") && message.contains("memory.db write lock held by THIS process"), "{message}");
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
