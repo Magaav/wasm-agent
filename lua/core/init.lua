@@ -344,6 +344,14 @@ if command == "events" then
   return
 end
 
+-- `wa factory status`: the five lanes (ship | deploy | release | update | install) on one screen
+-- (lua/core/factory.lua, mission five-lanes step 0).
+if command == "factory" then
+  local code = dofile("lua/core/factory.lua").cli(args)
+  if code and code ~= 0 then os.exit(code) end
+  return
+end
+
 if command == "land" then
   local code = dofile("lua/core/land.lua").cli(args)
   if code and code ~= 0 then os.exit(code) end
