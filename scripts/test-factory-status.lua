@@ -81,6 +81,31 @@ check(factory.render(report):find('flaky esc-stops-pty x2', 1, true), 'and the s
 check(factory.render(report):find('health   never run', 1, true), 'no health log says how to start one')
 report.health = '2026-11-30T14:00:00Z factory-health: x: reverted abc123 (factory/revert-abc123 landed)'
 check(factory.render(report):find('health   x: reverted abc123', 1, true), 'the last health line is on the screen')
+-- THE LAST GREEN (Fable 30/11): sha, landings behind, verdict age, and where the verdict's time went.
+do
+  local log = table.concat({
+    '2026-11-30T20:00:00Z factory-health: measuring aaaaaaaaaaaa (previous 999999999999)',
+    '2026-11-30T20:30:00Z factory-health: aaaaaaaaaaaa green: artifact requested for the release lane',
+    '2026-11-30T21:00:00Z factory-health: bbbbbbbbbbbb green: 1 flaky row(s) not counted: artifact requested',
+    '2026-11-30T21:10:00Z factory-health: measuring cccccccccccc (previous bbbbbbbbbbbb)' }, '\n')
+  local g = factory.last_green(log)
+  check(g and g.sha == 'bbbbbbbbbbbb', 'the newest green verdict is the last green: ' .. tostring(g and g.sha))
+  check(g and g.at == 1796072400, 'its time is read as UTC: ' .. tostring(g and g.at))
+  check(factory.last_green('2026-11-30T21:10:00Z factory-health: measuring cccccccccccc') == nil, 'no green verdict, no last green')
+  local saved_read, saved_run = factory.read, factory.run
+  factory.read = function(p)
+    if p:find('health.log', 1, true) then return log end
+    if p:find('health.phases', 1, true) then return '1796072400\tbbbbbbbbbbbb\twaited 0s, suite 600s, confirm 60s (1 alone run(s)), bisect 0s\n' end
+  end
+  local asked
+  factory.run = function(c) asked = c; return { code = 0, stdout = '3\n' } end
+  local hg = factory.health_green('/repo', 1796072400 + 1800)
+  check(hg and hg.behind == 3 and asked:find('rev-list --count --first-parent bbbbbbbbbbbb..origin/main', 1, true), 'landings behind are counted on main: ' .. tostring(asked))
+  report.green = hg
+  local screen = factory.render(report)
+  check(screen:find('last green bbbbbbbbbbbb, 3 landing(s) behind, verdict 30 min ago; waited 0s, suite 600s, confirm 60s', 1, true), 'the status line says it:\n' .. screen)
+  report.green = nil; factory.read, factory.run = saved_read, saved_run
+end
 -- STUCK (30/11): health said so itself, or the tip sat without a verdict while nothing measured it.
 do
   local read, run = factory.read, factory.run
