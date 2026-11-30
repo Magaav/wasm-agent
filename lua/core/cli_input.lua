@@ -164,6 +164,8 @@ function METHODS:poll(timeout_ms)
   if #self.pending > 0 then
     local entry = table.remove(self.pending, 1)
     self:held()
+    -- The session this line was typed in, when another one's turn was running (turn-owns-its-session).
+    if entry.for_session and type(self.before_line) == "function" then pcall(self.before_line, entry.for_session) end
     return entry.text, self.eof
   end
   if self.eof then return nil, true end
@@ -248,6 +250,9 @@ function METHODS:take_steering()
     -- `!command` (bash mode) is the reader's own, run after the turn like a slash command.
     local lead = text:sub(1, 1)
     if lead == "/" or lead == "!" then break end
+    -- A line typed while another session was on screen (lua/core/chat.lua steer_lines tags it) runs there, after
+    -- the turn - never as steering for this one.
+    if self.pending[1].for_session then break end
     table.remove(self.pending, 1)
     if text ~= "" then steering[#steering + 1] = text end
   end

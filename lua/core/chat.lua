@@ -122,6 +122,12 @@ local function printer(view)
       -- output does: it is text this process did not write and is about to print.
       ready = { type = "reasoning", text = redact.text(tostring(event.text or "")) }
     end
+    -- THE TURN DRAWS ONLY WHILE ITS SESSION IS ON SCREEN (P0 turn-owns-its-session, 30/11). A session picked
+    -- mid-turn moves the VIEW, never the turn: everything the turn writes still goes to its own session (the agent's
+    -- session_id is not touched until the turn ends), and its rows are drawn again from the ledger when the reader
+    -- comes back. Drawing them over another session's thread is the bug this gate is.
+    if view.on_turn_event then pcall(view.on_turn_event, event) end
+    if view.turn_hidden then return end
     -- A rendering bug must not kill the run it is describing, and must not be silent
     -- either: the view says so once and the run keeps going.
     local handled, problem = pcall(view.event, view, ready)
@@ -463,6 +469,53 @@ function M.run(argv)
   local function publish_views(opts)
     return local_views.publish_all(view, opts)
   end
+  -- THE MID-TURN SWITCH (P0 turn-owns-its-session, 30/11). Defined below, with switch_to.
+  local mid_turn_switch
+  local mid_turn = { viewing = nil }
+  -- The lines the round boundary hands the turn, and the session picks among what arrived. A `/session <id>` from the
+  -- mid-run /sessions page moves the view now (mid_turn_switch); an ordinary line typed while another session is on
+  -- screen belongs to THAT session, so it is tagged and waits for the turn's end instead of steering this turn.
+  -- The session picks among the lines that arrived (and tags the ones typed in another session). Asked at every
+  -- round boundary AND on the turn's own events, at most every 100 ms (view.on_turn_event): between two rounds
+  -- the interpreter is inside the model call and runs only when the stream hands it an event, so the event is
+  -- the only moment a pick can be seen while an answer streams.
+  local function take_switches()
+    pcall(input.interrupt, input)
+    local pending = input.pending or {}
+    local index = 1
+    while index <= #pending do
+      local entry = pending[index]
+      local target = tostring(entry.text or ""):match("^%s*/session%s+(%S+)%s*$")
+      if target then
+        table.remove(pending, index)
+        if mid_turn_switch then mid_turn_switch(target) end
+      else
+        if view.turn_hidden and entry.for_session == nil then
+          entry.for_session = mid_turn.viewing
+          view:accepted(tostring(entry.text or ""))
+        end
+        index = index + 1
+      end
+    end
+    pcall(input.held, input)
+  end
+  local last_switch_check = 0
+  view.on_turn_event = function()
+    local now = host.now()
+    if now - last_switch_check < 0.1 then return end
+    last_switch_check = now
+    take_switches()
+  end
+  local function steer_lines()
+    local lines = {}
+    if not view.turn_hidden then
+      lines = input:take_steering()
+      for _, text in ipairs(lines) do view:accepted(text) end
+    end
+    take_switches()
+    return lines
+  end
+  local function views_session() return mid_turn.viewing or agent.session_id end
   agent.steer = function()
     if refresh_status then refresh_status() end
     -- The round boundary: the model's call has returned, so this is a frame in the middle of a run - the
@@ -471,10 +524,8 @@ function M.run(argv)
     -- The round boundary: the only other moment at which this side runs during a run. `cached` keeps
     -- the rendezvous out of the turn's critical path - a snapshot is allowed to be a minute old and to
     -- say so, and is not allowed to make the model wait.
-    publish_views({ max_age = local_views.MAX_AGE, cached = true, session_id = agent.session_id, ctx = { user_id = USER, role = "master", session_id = agent.session_id } })
-    local lines = input:take_steering()
-    for _, line in ipairs(lines) do view:accepted(line) end
-    return lines
+    publish_views({ max_age = local_views.MAX_AGE, cached = true, session_id = views_session(), ctx = { user_id = USER, role = "master", session_id = agent.session_id } })
+    return steer_lines()
   end
 
   -- The screen first, so the welcome block is output like any other and sits right above the input.
@@ -719,6 +770,13 @@ function M.run(argv)
       end
     end
     local ok, reply = pcall(agent.run, agent, line, #images > 0 and images or nil)
+    -- THE TURN ENDED WHILE ANOTHER SESSION WAS ON SCREEN (turn-owns-its-session): its answer is in its own session
+    -- (nothing of it is drawn here), and the REPL moves to the session on screen, already drawn.
+    if view.turn_hidden and mid_turn.finish then
+      mid_turn.finish(ok, reply)
+      if wake_if_due then wake_if_due() end
+      return M.turn_ok(ok, agent)
+    end
     if not ok then
       -- A STOP IS A STOP: if this run came back cancelled, its key is recorded here, at the end of the
       -- run it ended, before anything else can go wrong (change/esc-stops-now, item 3).
@@ -1065,7 +1123,25 @@ function M.run(argv)
   -- a line that says whose they are - without a new process. Nothing is stopped: a turn running in
   -- another process (a served session, a worker) keeps running, which is why the row says its state.
   local switched_from = nil
-  local function switch_to(target)
+  -- One thread's newest messages, drawn once (the resume path's replay, with its own window).
+  local function replay_thread(target)
+    local REPLAY = tonumber(host.getenv("WASM_AGENT_CLI_REPLAY")) or 400
+    if REPLAY <= 0 then return end
+    local total = memory.message_count(target)
+    local rows = memory.session_messages(target, { limit = REPLAY }) or {}
+    local skipped = math.max(0, total - #rows)
+    local hold = host.transcript_hold
+    if hold then pcall(hold, true) end
+    local replayed, problem = pcall(view.replay, view, rows, { skipped = skipped })
+    if hold then pcall(hold, false) end
+    if not replayed then view:warn(redact.text("could not draw the thread: " .. tostring(problem))) end
+  end
+  local function session_name(session, id)
+    local name = tostring(session and session.title or "")
+    if name == "" then name = "(unnamed) " .. tostring(id):sub(1, 8) .. "\u{2026}" end
+    return name
+  end
+  local function switch_to(target, opts)
     target = tostring(target or "")
     if target == "" then return false, "no session given" end
     if target == tostring(agent.session_id) then return true end
@@ -1086,20 +1162,72 @@ function M.run(argv)
     if name == "" then name = "(unnamed) " .. target:sub(1, 8) .. "\u{2026}" end
     print(cli_view.paint("  \u{2192} switched to " .. redact.text(name) .. "  " .. target:sub(1, 8)
       .. "\u{2026}", "dim", view.live))
-    -- The thread's newest messages, drawn once (the resume path's replay, with its own window).
-    local REPLAY = tonumber(host.getenv("WASM_AGENT_CLI_REPLAY")) or 400
-    if REPLAY > 0 then
-      local total = memory.message_count(target)
-      local rows = memory.session_messages(target, { limit = REPLAY }) or {}
-      local skipped = math.max(0, total - #rows)
-      local hold = host.transcript_hold
-      if hold then pcall(hold, true) end
-      local replayed, problem = pcall(view.replay, view, rows, { skipped = skipped })
-      if hold then pcall(hold, false) end
-      if not replayed then view:warn(redact.text("could not draw the thread: " .. tostring(problem))) end
-    end
+    -- The thread's newest messages, drawn once - unless the mid-turn switch already drew them.
+    if not (type(opts) == "table" and opts.drawn) then replay_thread(target) end
     refresh_model()
     return true
+  end
+
+  -- THE VIEW MOVES, THE TURN STAYS (P0 turn-owns-its-session, Victor 29/11: "fundamental"). A session picked on the
+  -- mid-run /sessions page arrives here at the turn's next round boundary (steer_lines). The turn keeps its session:
+  -- agent.session_id is not touched, so every row it writes - answer, tools, usage, title - lands in the session that
+  -- asked. Only the screen changes: the picked thread is drawn, the turn's own drawing is muted (printer), and lines
+  -- typed now wait for the turn's end and run in the session they were typed in. Picking the turn's session again
+  -- draws it from the ledger - everything the turn has written so far - and unmutes it.
+
+  -- Esc stops only the turn ON SCREEN (turn-owns-its-session, item 5): the host raises the Esc interrupt only while the
+  -- editor's status row is up (rust/wa-capabilities/src/host.rs, escape_interrupt), so the row goes away while another
+  -- session is viewed and comes back with the turn's own session. Ctrl+C stays the hard stop it always was.
+  local function turn_status_row(on)
+    if view.editor and view.stdout and host.editor_status then pcall(host.editor_status, on) end
+  end
+  mid_turn_switch = function(target)
+    target = tostring(target or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if target == "" then return end
+    local turn_session = tostring(agent.session_id)
+    pcall(local_views.forget, "/sessions")
+    if target == turn_session then
+      if not view.turn_hidden then return end
+      view.turn_hidden = false
+      mid_turn.viewing = nil
+      turn_status_row(true)
+      print(cli_view.paint("  \u{2190} back to " .. redact.text(session_name(memory.session(target), target))
+        .. "  " .. target:sub(1, 8) .. "\u{2026} - its turn is still running", "dim", view.live))
+      replay_thread(target)
+      return
+    end
+    local session = memory.session(target)
+    if not session then print(cli_view.paint("  ! no such session: " .. redact.text(target), "warning", view.live)) return end
+    local parked_hold = dofile("lua/core/selfloop.lua").hold(target)
+    if parked_hold and parked_hold.kind == "park" then
+      print(cli_view.paint("  ! session " .. target .. " is parked (wa session release " .. target .. ")", "warning", view.live))
+      return
+    end
+    view.turn_hidden = true
+    mid_turn.viewing = target
+    print(cli_view.paint("  \u{2192} viewing " .. redact.text(session_name(session, target)) .. "  " .. target:sub(1, 8)
+      .. "\u{2026} - the turn in " .. redact.text(session_name(memory.session(turn_session), turn_session))
+      .. " keeps running and its answer stays there; what you send now runs here when it ends", "dim", view.live))
+    replay_thread(target)
+    turn_status_row(false)
+  end
+  -- The turn ended while another session was on screen: its answer is in its own session (nothing of it was drawn
+  -- here), and the REPL moves to the session on screen, already drawn.
+  mid_turn.finish = function(ok, reply)
+    local asked_in, now_on = tostring(agent.session_id), mid_turn.viewing
+    view.turn_hidden = false
+    mid_turn.viewing = nil
+    if now_on then switch_to(now_on, { drawn = true }) end
+    print(cli_view.paint("  \u{2713} the turn in " .. redact.text(session_name(memory.session(asked_in), asked_in))
+      .. " " .. (ok and "finished" or ("ended: " .. redact.text(run_failure.human_line(tostring(reply)))))
+      .. " - its answer is there (/sessions)", ok and "dim" or "warning", view.live))
+  end
+  -- A line typed while another session was on screen (steer_lines tagged it) runs in that session.
+  input.before_line = function(session_for_line)
+    if session_for_line and session_for_line ~= tostring(agent.session_id) then
+      local switched, why = switch_to(session_for_line)
+      if not switched then print(cli_view.paint("  ! " .. redact.text(tostring(why)), "warning", view.live)) end
+    end
   end
 
   local ui = balloon.for_view(view, { print = print, redact = redact })
@@ -1339,10 +1467,8 @@ function M.run(argv)
       agent.operator_present = true
       agent.steer = function()
         if refresh_status then refresh_status() end
-        publish_views({ max_age = local_views.MAX_AGE, cached = true, session_id = agent.session_id, ctx = { user_id = USER, role = "master", session_id = agent.session_id } })
-        local lines = input:take_steering()
-        for _, text in ipairs(lines) do view:accepted(text) end
-        return lines
+        publish_views({ max_age = local_views.MAX_AGE, cached = true, session_id = views_session(), ctx = { user_id = USER, role = "master", session_id = agent.session_id } })
+        return steer_lines()
       end
       ui.say(redact.text(notice))
     elseif line == "/model" or line == "/reasoning" or line == "/thinking" then
