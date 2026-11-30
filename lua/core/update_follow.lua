@@ -59,8 +59,12 @@ end
 
 local function exists(path)
   if not path or path == "" then return false end
-  local ok, present = pcall(host.file_exists, path)
-  return ok and present == true
+  -- `host.path_kind`, not `host.file_exists`: the node does not expose `file_exists`
+  -- (rust/wa-capabilities/src/capabilities.rs, the one registry), so the name was nil, the call raised,
+  -- and this answered false for EVERY path - which is why step 7 below could never say "queued". The
+  -- registered answer is "file" | "dir" | "missing" | "other" (rust/wa-capabilities/src/host.rs).
+  local ok, kind = pcall(host.path_kind, path)
+  return ok and type(kind) == "string" and kind ~= "missing"
 end
 
 local function clock_default()

@@ -47,6 +47,12 @@
 #     and test-whatsapp-send.lua already compare wa-email's and wa-whatsapp's snapshots with the published
 #     contract, byte for byte, and those snapshots are now a generator's output - a round that edits the
 #     canonical WIT never selects them, and the merge's regenerate would change what they judge.
+#   * scripts/test-host-capability-names.lua is the fourth kind and arrived 24/11 with the check itself: its
+#     verdict is over EVERY file under lua/ - it refuses a `host.<name>` the registry does not have, as r4b's
+#     `host.delete_file` was nil on every live tick - so a round that WRITES a lua/ file is the round that can
+#     make it red, and path-based narrowing maps an edit to the file it touched, not to this row. That is the
+#     21/11 shape exactly: a round adds a module, its narrowed run never selects the row, and main goes red in
+#     a row that round did not run. scripts/test-fast-rows.sh names it, as it names the other three.
 # scripts/test-fast-rows.sh proves the pairing in the other direction too: any row that reads a path
 # scripts/generators.txt declares as generated MUST be in this list, or the row fails and names it.
 wa_fast_core_rows() {
@@ -88,7 +94,8 @@ wa_fast_core_rows() {
     scripts/test-tool-args-parity.lua \
     scripts/test-edit-aliases.lua \
     scripts/test-wit-deps.lua \
-    scripts/test-email-connector.lua scripts/test-whatsapp-send.lua
+    scripts/test-email-connector.lua scripts/test-whatsapp-send.lua \
+    scripts/test-host-capability-names.lua
 }
 
 # The rows this tree's fast path would run, one repo-relative path per line, cwd = the tree root: every
