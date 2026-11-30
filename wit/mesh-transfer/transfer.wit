@@ -1,0 +1,85 @@
+/// `wa:mesh-transfer` — the rules of ONE transfer between two nodes (mission files-move-between-nodes).
+///
+/// It is a package of its own, beside `wa:mesh`, and not a second world inside it: adding one to the
+/// `wa:mesh` package changed what `wasmtime::component::bindgen!` reads for the mesh COMPONENT
+/// (`rust/wa-kernel-runtime/src/mesh_host.rs`: `path: "../../wit/mesh"`, `world: "mesh-component"`),
+/// and the crate stopped compiling — measured 24/11. A package of its own moves no pin: no component
+/// exports this world yet, so `components.lock` is unchanged by this file.
+///
+/// The rules are pure for the same reason `wa:mesh` is: no socket, no key, no clock, no path, no
+/// store. What a transfer AGREES ON — how a file of a given size splits into pieces, which piece
+/// starts at which offset, where a dropped transfer resumes, what makes a piece the one it claimed —
+/// is a decision both builds can make and a test can pin to a table of examples. The transport
+/// underneath is a sequence of ordinary signed calls (`fetch_chunk`/`put_chunk`,
+/// `lua/core/server.lua`): a transfer adds no port, no listener and no trust of its own — every piece
+/// is admitted exactly as a `read` or a `write` on that node is.
+///
+/// THE NATIVE TWIN is `lua/core/remote_transfer.lua` (`plan`, `piece_at`, `resume_at` and
+/// `verify_piece`), and `scripts/test-remote-transfer.lua` runs ONE table of examples through both, so
+/// the two answers cannot drift apart without a red row.
+package wa:mesh-transfer@0.1.0;
+
+interface transfer {
+    /// One piece of a file, as the side that sent it states it: where it starts, how long it is, and
+    /// the sha256 of its bytes. A receiver recomputes that digest and refuses a piece that is not the
+    /// one claimed (the native side answers `transfer_chunk_digest_mismatch`).
+    record piece {
+        offset: u64,
+        length: u64,
+        /// 64 lowercase hex characters: sha256 of the piece's bytes, never of an encoding of them.
+        digest: string,
+    }
+
+    /// How a file of `size` bytes travels in pieces of `piece-bytes`.
+    record plan {
+        size: u64,
+        piece-bytes: u64,
+        /// ceil(size / piece-bytes); 0 for an empty file, which travels as one empty piece.
+        pieces: u64,
+    }
+
+    /// Every way the rules refuse, by the name the native side uses for the same refusal. A caller
+    /// that cannot tell these apart cannot resume: `offset-mismatch` is a piece to re-send and
+    /// `size-mismatch` is a transfer that must start again.
+    variant refusal {
+        /// A size that is not a number of bytes.
+        size-invalid,
+        /// A piece size of zero.
+        piece-invalid,
+        /// The piece is not the one the transfer asked for: it starts somewhere else.
+        offset-mismatch,
+        /// The piece is the right offset and the wrong length.
+        length-mismatch,
+        /// The sender named no digest, so the receiver could not check the piece at all.
+        digest-missing,
+        /// A file past the ceiling the receiving node's policy sets, carrying that ceiling in bytes.
+        too-large(u64),
+    }
+
+    /// How many pieces a file of `size` bytes travels in.
+    // sync-export: a pure function of its arguments - no I/O, no clock, nothing to await.
+    plan-of: func(size: u64, piece-bytes: u64) -> result<plan, refusal>;
+
+    /// The length of the piece that starts at `offset`: the piece size, or what is left of the file.
+    /// 0 at or past the end, which is what makes "this offset is the end" an answer rather than a
+    /// guess.
+    // sync-export: a pure function of its arguments - no I/O, no clock, nothing to await.
+    piece-at: func(offset: u64, piece-bytes: u64, size: u64) -> u64;
+
+    /// Where a dropped transfer resumes: at the byte the destination CONFIRMS it holds, never past
+    /// the byte the sender has already sent, never past the end of the file.
+    // sync-export: a pure function of its arguments - no I/O, no clock, nothing to await.
+    resume-at: func(confirmed: u64, offered: u64, size: u64) -> u64;
+
+    /// Is `claim` the piece this transfer asked for at `expected`'s offset and length? The digest
+    /// itself is checked by the receiver against the bytes it got; this judges the claim's shape.
+    // sync-export: a pure function of its arguments - no I/O, no clock, nothing to await.
+    verify-piece: func(claim: piece, expected: piece) -> result<_, refusal>;
+}
+
+/// The component that would export these rules. Nothing is built against it yet: the native twin
+/// answers them today, and a component pins itself to this world when it is built (the same shape as
+/// `world mesh-component` above, which is what `rust/components/mesh` implements).
+world mesh-transfer {
+    export transfer;
+}

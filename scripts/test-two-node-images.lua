@@ -368,25 +368,46 @@ local function run(body)
   end
   ok(admitted ~= nil, "the peer's mount admitted the call from this node: " .. peer_stderr:sub(-400))
 
-  -- ---- 2. past the cap: refused by name ------------------------------------------------------
-  local generated = sh("python3 - " .. string.format("%q", home_b .. "/pics/big.png") .. " <<'PY'\n"
-    .. "import sys, zlib, struct, random\n"
-    .. "w=h=700\nrandom.seed(7)\nraw=bytearray()\n"
-    .. "for y in range(h):\n    raw.append(0)\n    raw.extend(random.getrandbits(8) for _ in range(w*3))\n"
-    .. "def chunk(t,d):\n    c=struct.pack('>I',len(d))+t+d\n    return c+struct.pack('>I',zlib.crc32(t+d)&0xffffffff)\n"
-    .. "png=b'\\x89PNG\\r\\n\\x1a\\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',w,h,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(bytes(raw),9))+chunk(b'IEND',b'')\n"
-    .. "open(sys.argv[1],'wb').write(png)\nprint(len(png))\nPY")
-  if generated == 0 then
-    local big = tools.dispatch(memory, "remote",
-      { node = id_b.node_id, capability = "read", path = home_b .. "/pics/big.png" }, "master", ctx)
-    ok(type(big) == "table" and big.error == "remote_image_too_large",
-      "a picture past the transfer cap is refused by name: " .. json.encode(big and { error = big.error }))
-    ok(tonumber(big.bytes or 0) > 1000000, "the refusal names the size it refused: " .. tostring(big.bytes))
-    ok(tonumber(big.max_bytes) == 1000000, "and the cap: " .. tostring(big.max_bytes))
-    ok(tostring(big.note or ""):find("big.png", 1, true) ~= nil, "and the picture, in a sentence: " .. tostring(big.note))
-    ok(big._images == nil, "and nothing is stored or handed on")
+  -- ---- 2. past the INLINE cap: the picture travels, it is not refused --------------------------
+  -- mission files-move-between-nodes, item 4: a picture too big for one signed answer keeps its
+  -- reference, and the caller brings the FILE with the node transfer. What was a refusal by name is
+  -- now the same picture, byte for byte, under the content address the peer named.
+  local program = [==[
+import sys, zlib, struct, random
+w=h=700
+random.seed(7)
+raw=bytearray()
+for y in range(h):
+    raw.append(0)
+    raw.extend(random.getrandbits(8) for _ in range(w*3))
+def chunk(t,d):
+    c=struct.pack('>I',len(d))+t+d
+    return c+struct.pack('>I',zlib.crc32(t+d)&0xffffffff)
+png=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',w,h,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(bytes(raw),9))+chunk(b'IEND',b'')
+open(sys.argv[1],'wb').write(png)
+print(len(png))
+]==]
+  local generated, generated_out = sh('python3 - ' .. string.format('%q', home_b .. '/pics/big.png') .. " <<'PY'\n" .. program .. 'PY')
+  local produced = tonumber(tostring(generated_out or ''):match('(%d+)%s*$') or '') or 0
+  if generated == 0 and produced > 1000000 then
+    local big_path = home_b .. '/pics/big.png'
+    local big = tools.dispatch(memory, 'remote',
+      { node = id_b.node_id, capability = 'read', path = big_path }, 'master', ctx)
+    ok(type(big) == 'table' and big.error == nil,
+      'a picture past the inline cap is not refused any more: ' .. json.encode(big):sub(1, 700))
+    local big_refs = big._images or {}
+    ok(#big_refs == 1, 'and it is stored HERE as one reference: ' .. json.encode(big_refs))
+    local big_ref = big_refs[1] or {}
+    local peer_big = home_b .. '/.wasm-agent/attachments/' .. tostring(big_ref.sha256):sub(1, 2) .. '/'
+      .. tostring(big_ref.sha256) .. '.png'
+    ok(host.path_kind(big_ref.path) == 'file', 'the file it names exists on THIS node: ' .. tostring(big_ref.path))
+    ok(host.file_sha256(peer_big) ~= nil, 'and the peer kept the same picture in its own store: ' .. peer_big)
+    ok(host.file_sha256(big_ref.path) == host.file_sha256(peer_big),
+      'the same bytes are in both stores, past the cap the answer used to have')
+    ok(tonumber(big_ref.bytes) > 1000000, 'and it is that big: ' .. tostring(big_ref.bytes))
+    print('two-node: the picture past the inline cap arrived, ' .. tostring(big_ref.bytes) .. ' bytes')
   else
-    skip("a picture past the transfer cap", "python3 is not here to write a >1 MB PNG")
+    skip('a picture past the inline cap', 'python3 is not here to write a >1 MB PNG')
   end
 
   -- ---- 3. the model's request on THIS node carries it ----------------------------------------

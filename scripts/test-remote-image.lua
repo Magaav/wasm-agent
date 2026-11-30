@@ -178,16 +178,65 @@ do
     'a read that did not ask for bytes still answers the local reference it always did')
 end
 
--- 4. The cap: a picture over it is refused BY NAME, and its bytes are never read.
+-- 4. A picture TOO BIG for one answer: nothing is refused any more (mission files-move-between-nodes,
+--    item 4). The reference travels instead of the bytes, and the caller brings the file with the node
+--    transfer - the same pieces, resume and whole-file check every other transfer uses - and stores it
+--    under the content address the peer named. The bytes are still never read for an INLINE answer.
 if remote_image then
-  local huge = { _images = { { name = 'huge.png', mime = 'image/png', sha256 = string.rep('c', 64),
-    bytes = remote_image.MAX_BYTES + 1 } } }
-  local refused = remote_image.offer(huge, function() error('the bytes of an over-cap picture must not be read') end)
-  eq(refused.error, 'remote_image_too_large', 'a picture over the cap is refused by name')
-  eq(refused.max_bytes, remote_image.MAX_BYTES, 'the refusal names the cap')
-  eq(refused.bytes, remote_image.MAX_BYTES + 1, 'the refusal names the size it refused')
-  ok(tostring(refused.note):find('huge.png', 1, true) ~= nil, 'the refusal names the picture')
-  ok(tostring(refused.note):find('not sent', 1, true) ~= nil, 'and says it was not sent, in words a reader can act on')
+  local fixture = host.read_image_base64(PICTURE, 4000000)
+  local picture = json.decode(tostring(fixture or '{}')) or {}
+  ok(type(picture.base64) == 'string' and picture.base64 ~= '', 'the row can read the fixture picture')
+  local address = host.sha256(picture.base64)
+  local huge = { _images = { { name = 'huge.png', mime = 'image/png', sha256 = address,
+    path = PICTURE, bytes = remote_image.MAX_BYTES + 1 } } }
+  local handed = remote_image.offer(huge, function() error('the bytes of an over-cap picture must not be read inline') end)
+  ok(handed.error == nil, 'a picture over the inline cap is no longer refused: ' .. json.encode(handed):sub(1, 300))
+  ok(handed.image_data == nil, 'its bytes do not ride inside the answer')
+  local want = handed.image_transfer
+  ok(type(want) == 'table', 'and the answer names the file to take instead')
+  eq(tostring(want.path), PICTURE, 'the path on the peer')
+  eq(tonumber(want.bytes), remote_image.MAX_BYTES + 1, 'its size')
+  eq(tostring(want.sha256), address, 'and the content address to check it against')
+  ok(handed._images ~= nil, 'the reference still travels, for a caller that knows how to use it')
+
+  -- THE CALLER HALF, with the transfer stubbed at its own seam: it must copy the file it is told to,
+  -- and nothing else. (The real mesh is scripts/test-two-node-transfer.lua and test-two-node-images.lua.)
+  local copied = nil
+  local fake_transfer = { fetch = function(node, from, to, options, transport)
+    copied = { node = node, from = from, to = to }
+    -- A COPY, not write_file: a picture is binary, and write_file takes text (this row caught that
+    -- same mangling in the transfer itself, 24/11).
+    -- The store's own form of a picture is base64 TEXT (lua/core/memory.lua), so that is what a fetch of
+    -- a reference brings: writing the PNG here would send bytes the content address does not name.
+    host.write_file(to, picture.base64)
+    return { ok = true, path = to, bytes = tonumber(want.bytes), sha256 = 'bytes-digest-not-the-address' }
+  end }
+  local reference, problem = remote_image.adopt_transferred(memory, { image_transfer = want },
+    { node = 'peer-b', transfer = fake_transfer })
+  ok(reference ~= nil, 'the picture over the cap is brought over and stored: ' .. json.encode(problem or reference))
+  eq(copied and copied.node, 'peer-b', 'from the node the answer named')
+  eq(copied and copied.from, PICTURE, 'the file the peer pointed at')
+  eq(tostring(reference.sha256), address, 'stored under the content address the peer named')
+  eq(reference.bytes, #memory.base64_decode(picture.base64), 'with its bytes')
+  ok(host.path_kind(reference.path) == 'file', 'and the file it names exists on THIS node')
+
+  -- A copied file that is not the picture the peer named stores nothing.
+  local lying = { fetch = function(node, from, to)
+    host.write_file(to, 'not the picture')
+    return { ok = true, path = to, bytes = 1, sha256 = 'x' }
+  end }
+  local none, why = remote_image.adopt_transferred(memory, { image_transfer = want }, { node = 'peer-b', transfer = lying })
+  ok(none == nil and type(why) == 'table', 'a picture that arrives different from the one named is refused')
+
+  -- THE MODEL BOUNDARY STAYS: past it, the call is refused BY NAME before a byte moves.
+  local too_big = { path = PICTURE, sha256 = address, mime = 'image/png',
+    bytes = remote_image.MAX_MODEL_BYTES + 1, name = 'enormous.png' }
+  local fetched_any = false
+  local none2, why2 = remote_image.adopt_transferred(memory, { image_transfer = too_big },
+    { node = 'peer-b', transfer = { fetch = function() fetched_any = true end } })
+  ok(none2 == nil and why2.error == 'remote_image_model_limit', 'past the model boundary it is refused by name')
+  eq(why2.max_bytes, remote_image.MAX_MODEL_BYTES, 'and the refusal names that boundary')
+  eq(fetched_any, false, 'and nothing was fetched for it')
 end
 
 -- 4. The caller half: verified, stored here, or nothing.
@@ -298,6 +347,24 @@ do
       .. json.encode({ error = third.error, keys = (function() local k = {} for key in pairs(third) do k[#k+1] = key end table.sort(k) return k end)() }))
   ok(third.image_data == nil, 'the bytes are dropped from the entry')
   answer = nil
+end
+
+-- THIS NODE'S HALF OF A TRANSFER IS GUARDED (orchestrator's read, 30/11): a fetch WRITES its `to` here and a put
+-- READS its `path` here, so each is refused at a secret root exactly as `write`/`read` are - and no piece is
+-- asked of the peer.
+do
+  local asked = {}
+  local before = nodes.remote_call
+  nodes.remote_call = function(selector, capability, args) asked[#asked + 1] = capability; return before(selector, capability, args) end
+  local fetched = tools.dispatch(memory, 'remote', { node = 'scratch-peer', capability = 'fetch',
+    args = { path = '/on/the/other/machine/x', to = '~/.wasm-agent/scripts/mcp-client.mjs', overwrite = true } },
+    'master', { user_id = 'master' })
+  eq(fetched.error, 'secret_path_denied', 'a fetch onto connector code here is refused: ' .. tostring(fetched.note))
+  local sent = tools.dispatch(memory, 'remote', { node = 'scratch-peer', capability = 'put',
+    args = { path = '~/.wasm-agent/secrets/mail-x.env', to = '/tmp/x' } }, 'master', { user_id = 'master' })
+  eq(sent.error, 'secret_path_denied', 'a put of a secret file is refused before a byte leaves: ' .. tostring(sent.note))
+  eq(#asked, 0, 'and the peer was asked for nothing')
+  nodes.remote_call = before
 end
 
 print('remote picture ok (' .. checks .. ' checks; peer stubbed at the wire seam)')

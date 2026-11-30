@@ -134,6 +134,37 @@ function M.new(spec)
     return text
   end
 
+  -- host.read_range(path, offset, length) -> that piece of the file, or nil, reason. THE SAME NAMED
+  -- ANSWERS as the real capability (rust/wa-capabilities/src/host.rs, read_range_bytes): a chunk read
+  -- past the end is the empty string, a missing file names itself, a length over the ceiling names both
+  -- numbers. A fake that answered "" for a missing file would make a transfer test green over a
+  -- truncated file, which is the one thing this capability exists to prevent.
+  api.read_range = function(path, offset, length)
+    local resolved, why = owned(path, "read_range")
+    if not resolved then return nil, why end
+    local from = math.max(0, tonumber(offset) or 0)
+    local take = math.max(0, tonumber(length) or 0)
+    if take > 8 * 1024 * 1024 then return nil, "read_range_limit:" .. take .. ">" .. (8 * 1024 * 1024) end
+    local text = files[resolved]
+    if text == nil then return nil, "read_range_missing:" .. resolved end
+    return text:sub(from + 1, from + take)
+  end
+
+  -- host.append_bytes(path, bytes) -> ONE boolean. The BYTE-exact append a transfer assembles a file
+  -- with (`lua/core/remote_transfer.lua`): `append_file` takes its text through the host's UTF-8 decode,
+  -- which turned three non-UTF-8 bytes into nine (measured 24/11). A fake that appended the text would
+  -- make a binary transfer test green over a file the real host writes differently, so it appends the
+  -- bytes it was given and nothing else.
+  -- ONE boolean, exactly like the real capability (rust/wa-capabilities/src/host.rs: `append_bytes`
+  -- answers a single boolean and never a reason), which is what the contract row compares: a fake that
+  -- answered `false, why` disagreed with the host on arity and the row said so.
+  api.append_bytes = function(path, bytes)
+    local resolved = owned(path, "append_bytes")
+    if not resolved then return false end
+    files[resolved] = (files[resolved] or "") .. tostring(bytes)
+    return true
+  end
+
   -- host.rename_file(from, to) -> ONE boolean: the atomic take the audit spool depends on
   -- (lua/core/telemetry.lua, M.flush_audit). It REFUSES an existing target exactly as the real capability
   -- does, because that refusal is what makes two flushers unable to take one file: a fake that allowed the
@@ -292,7 +323,16 @@ function M.contract(host_like)
   -- silently replaced the file would make a row about "a kept record" green while the real node lost it.
   record("append_file", host_like.append_file((host_like.paths() or {}).temp .. "/contract-append.txt", "x"))
   record("append_file-refused", host_like.append_file("", "x"))
+  -- The byte-exact append, on a path both sides may write: true on both, and a path outside the root
+  -- refused on both.
+  record("append_bytes", host_like.append_bytes((host_like.paths() or {}).temp .. "/contract-bytes.bin", string.char(200, 201, 202)))
+  record("append_bytes-refused", host_like.append_bytes("", "x"))
   record("read_file-present", host_like.read_file((host_like.paths() or {}).temp .. "/contract.txt"))
+  -- The byte-range read a transfer is made of: the same path missing (a named answer on both sides), a
+  -- piece of a file that IS there, and a piece starting past the end (the empty string, both sides).
+  record("read_range-missing", host_like.read_range((host_like.paths() or {}).temp .. "/contract-absent.bin", 0, 8))
+  record("read_range-present", host_like.read_range((host_like.paths() or {}).temp .. "/contract.txt", 0, 4))
+  record("read_range-past-end", host_like.read_range((host_like.paths() or {}).temp .. "/contract.txt", 64, 4))
   -- The TAKE and the cleanup of the audit spool (lua/core/telemetry.lua, M.flush_audit): a rename with no
   -- target present, a rename ONTO an existing target (must be refused on both sides), and a remove of a file
   -- that is there and of one that is not.

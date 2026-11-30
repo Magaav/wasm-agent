@@ -12,8 +12,10 @@ use crate::capabilities::plain;
 pub const ROWS: &[crate::capabilities::Capability] = &[
     plain!("read_file", ReadOnly, crate::host::read_file, "Read a UTF-8 text file; nil plus a named reason when missing, not text, or over the read limit"),
     plain!("read_image_base64", ReadOnly, crate::host::read_image_base64, "Read a bounded PNG/JPEG/WebP/GIF as base64 with its MIME type"),
+    plain!("read_range", ReadOnly, crate::host::read_range, "Read at most 8 MiB of a file at a byte offset, as bytes; nil plus a named reason when the path is missing, a directory, or the piece is too long"),
     plain!("write_file", WritesFiles, crate::host::write_file, "Create or overwrite a text file"),
     plain!("append_file", WritesFiles, crate::host::append_file, "Append text to a file, created owner-only, and fsync it before answering"),
+    plain!("append_bytes", WritesFiles, crate::host::append_bytes, "Append BYTES to a file, created owner-only, and fsync it before answering; no UTF-8 decoding, so a binary chunk is written exactly as given"),
     plain!("rename_file", WritesFiles, crate::host::rename_file, "Rename a file atomically; refuses an existing target, so two writers cannot take the same spool"),
     plain!("remove_file", WritesFiles, crate::host::remove_file, "Remove a file (no reach beyond write_file with empty text); a directory is refused"),
     plain!("path_kind", ReadOnly, crate::host::path_kind, "Classify a path as file/dir/missing/other without reading it"),

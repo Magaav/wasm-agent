@@ -4,7 +4,7 @@
 //! agent *decides* lives in Lua; everything it *needs from the platform* lives
 //! here, so the same Lua can later run as a WASM component with these imports.
 pub(crate) use wa_files::{file_digest, file_magic_value, which_on_path};
-use wa_host_support::lua::{arg_integer, arg_string, cstr, lua_createtable, lua_pushinteger,
+use wa_host_support::lua::{arg_bytes, arg_integer, arg_string, cstr, lua_createtable, lua_pushinteger,
     lua_pushlstring, lua_pushnil, lua_pushnumber, lua_rawseti, lua_setfield, lua_touserdata,
     upvalue_index, LuaState};
 // The one answer shape shared with the kernel entry points (`components`, `service`, `state`), which
@@ -901,8 +901,11 @@ pub extern "C-unwind" fn sql_rows(l: *mut LuaState) -> c_int {
 
 /// host.sha256(text) -> hex
 pub extern "C-unwind" fn sha256(l: *mut LuaState) -> c_int {
-    let text = arg_string(l, 1).unwrap_or_default();
-    let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+    // BYTES, not a lossily decoded string: a caller that hashes a piece of a file is naming the piece,
+    // and two different pieces must not be able to answer one digest (a non-UTF-8 byte is still a
+    // byte). For text the two readings are identical.
+    let text = arg_bytes(l, 1).unwrap_or_default();
+    let digest = ring::digest::digest(&ring::digest::SHA256, &text);
     let hex: String = digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
     unsafe { lua_pushlstring(l, hex.as_ptr() as *const c_char, hex.len()) };
     1
@@ -1011,6 +1014,77 @@ pub extern "C-unwind" fn read_file(l: *mut LuaState) -> c_int {
         }
         // Two values: nil, and the reason by name. A caller that reads one value sees exactly what
         // it saw before; a caller that wants to know can ask (file_tools.lua's `read` does).
+        Err(reason) => {
+            unsafe { wa_host_support::lua::lua_pushnil(l) };
+            unsafe { lua_pushlstring(l, reason.as_ptr() as *const c_char, reason.len()) };
+            2
+        }
+    }
+}
+
+/// `host.read_range(path, offset, length) -> bytes | nil, reason`
+///
+/// The read a transfer between nodes is made of (`lua/core/remote_transfer.lua`). `read_file` answers a
+/// whole *text* file and refuses anything binary or over 8 MiB, so an artifact had no way to cross a
+/// node boundary in bounded memory: the only route was a shell slicing it with `dd`, one process per
+/// piece. This is the same read, bounded by the CALLER: at most `READ_RANGE_MAX_BYTES` at a byte
+/// offset, and nothing of the file is held past the piece answered.
+///
+/// An offset at or past the end answers the EMPTY string, which is the one honest answer there (a file
+/// has no bytes past its end, and a caller that knows the size reads it as end-of-file). A missing
+/// path, a directory, an unreadable file or a length past the ceiling answers nil and the reason by
+/// name - those are not "no bytes", and a caller that cannot tell them apart would write a truncated
+/// file and call it a transfer.
+pub(crate) const READ_RANGE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The decision `read_range` makes, split out so it can be tested without a Lua state.
+fn read_range_bytes(path: &str, offset: u64, length: u64) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    if length > READ_RANGE_MAX_BYTES {
+        return Err(format!("read_range_limit:{length}>{READ_RANGE_MAX_BYTES}"));
+    }
+    let metadata = std::fs::metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            format!("read_range_missing:{path}")
+        } else {
+            format!("read_range_unreadable:{error}")
+        }
+    })?;
+    if metadata.is_dir() { return Err(format!("read_range_is_a_directory:{path}")); }
+    let mut file = std::fs::File::open(path).map_err(|error| format!("read_range_unreadable:{error}"))?;
+    file.seek(SeekFrom::Start(offset)).map_err(|error| format!("read_range_unreadable:{error}"))?;
+    let mut buffer = vec![0u8; length as usize];
+    let mut filled = 0usize;
+    while filled < buffer.len() {
+        match file.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(taken) => filled += taken,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(format!("read_range_unreadable:{error}")),
+        }
+    }
+    buffer.truncate(filled);
+    Ok(buffer)
+}
+
+/// host.read_range(path, offset, length) -> that piece of the file as a Lua string, or `nil, reason`.
+/// Not JSON: the bytes ARE the answer (the same shape `read_file` keeps), so a chunk crosses the C ABI
+/// once, at its own size, and nothing re-encodes it.
+pub extern "C-unwind" fn read_range(l: *mut LuaState) -> c_int {
+    let path = arg_string(l, 1).unwrap_or_default();
+    let offset = arg_integer(l, 2).unwrap_or(0).max(0) as u64;
+    let length = arg_integer(l, 3).unwrap_or(0).max(0) as u64;
+    if path.is_empty() {
+        unsafe { wa_host_support::lua::lua_pushnil(l) };
+        let reason = "read_range_path_required";
+        unsafe { lua_pushlstring(l, reason.as_ptr() as *const c_char, reason.len()) };
+        return 2;
+    }
+    match read_range_bytes(&path, offset, length) {
+        Ok(bytes) => {
+            unsafe { lua_pushlstring(l, bytes.as_ptr() as *const c_char, bytes.len()) };
+            1
+        }
         Err(reason) => {
             unsafe { wa_host_support::lua::lua_pushnil(l) };
             unsafe { lua_pushlstring(l, reason.as_ptr() as *const c_char, reason.len()) };
@@ -1499,6 +1573,14 @@ pub extern "C-unwind" fn write_file(l: *mut LuaState) -> c_int {
 /// existing permissions - and a line that only reached the page cache is not a kept record at all. The
 /// fsync is the point of the capability, which is why it is not an option on an existing one.
 fn append_durably(path: &str, text: &str) -> bool {
+    append_bytes_durably(path, text.as_bytes())
+}
+
+/// The same append, over BYTES: what a file assembled from arbitrary pieces is made of
+/// (`lua/core/remote_transfer.lua`, the node transfer). `append_file` takes its argument through
+/// `arg_string`, which decodes through `from_utf8_lossy` - three bytes that are not UTF-8 became nine -
+/// so a capability that writes a chunk must not go through it (measured 24/11).
+fn append_bytes_durably(path: &str, bytes: &[u8]) -> bool {
     use std::io::Write;
     let target = std::path::PathBuf::from(path);
     if let Some(parent) = target.parent() {
@@ -1518,10 +1600,21 @@ fn append_durably(path: &str, text: &str) -> bool {
         Ok(file) => file,
         Err(_) => return false,
     };
-    if file.write_all(text.as_bytes()).is_err() {
+    if file.write_all(bytes).is_err() {
         return false;
     }
     file.sync_all().is_ok()
+}
+
+/// host.append_bytes(path, bytes) -> one boolean: THOSE BYTES are on the device, byte for byte.
+/// The same durability and owner-only creation as `append_file`, without the UTF-8 assumption, so a
+/// transfer can assemble a binary file a piece at a time.
+pub extern "C-unwind" fn append_bytes(l: *mut LuaState) -> c_int {
+    let path = arg_string(l, 1).unwrap_or_default();
+    let bytes = arg_bytes(l, 2).unwrap_or_default();
+    let ok = !path.is_empty() && append_bytes_durably(&path, &bytes);
+    unsafe { wa_host_support::lua::lua_pushboolean(l, ok as c_int) };
+    1
 }
 
 pub extern "C-unwind" fn append_file(l: *mut LuaState) -> c_int {
@@ -8556,5 +8649,82 @@ mod tls_anchor_tests {
         assert!(build_config("https://example.invalid/", 10).is_err());
         assert!(build_config_with("https://example.invalid/", 10, 5).is_err());
         assert!(agent_for_stream("https://example.invalid/", 5).is_err());
+    }
+}
+
+#[cfg(test)]
+mod read_range_tests {
+    use super::{read_range_bytes, READ_RANGE_MAX_BYTES};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temporary(name: &str) -> std::path::PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        std::env::temp_dir().join(format!(
+            "wa-read-range-{}-{}-{name}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[test]
+    fn a_range_is_the_bytes_at_that_offset_and_nothing_more() {
+        let file = temporary("probe.bin");
+        std::fs::write(&file, (0u8..=255).collect::<Vec<u8>>()).unwrap();
+        let path = file.to_str().unwrap();
+        assert_eq!(read_range_bytes(path, 0, 4).unwrap(), vec![0, 1, 2, 3]);
+        assert_eq!(read_range_bytes(path, 250, 16).unwrap(), vec![250, 251, 252, 253, 254, 255]);
+        // PAST THE END is the empty piece: no bytes exist there, and that is an answer, not a failure.
+        assert!(read_range_bytes(path, 256, 16).unwrap().is_empty());
+        assert!(read_range_bytes(path, 999, 1).unwrap().is_empty());
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn a_missing_path_or_a_directory_or_a_long_piece_is_named() {
+        let directory = temporary("dir");
+        std::fs::create_dir_all(&directory).unwrap();
+        let dir = directory.to_str().unwrap();
+        assert!(read_range_bytes(dir, 0, 1).unwrap_err().starts_with("read_range_is_a_directory:"));
+        assert!(read_range_bytes(&format!("{dir}/absent.bin"), 0, 1).unwrap_err()
+            .starts_with("read_range_missing:"));
+        let file = temporary("small.bin");
+        std::fs::write(&file, b"x").unwrap();
+        let too_long = read_range_bytes(file.to_str().unwrap(), 0, READ_RANGE_MAX_BYTES + 1)
+            .unwrap_err();
+        assert_eq!(too_long, format!("read_range_limit:{}>{}", READ_RANGE_MAX_BYTES + 1, READ_RANGE_MAX_BYTES));
+        let _ = std::fs::remove_file(file);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+}
+
+#[cfg(test)]
+mod append_bytes_tests {
+    use super::append_bytes_durably;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temporary(name: &str) -> std::path::PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        std::env::temp_dir().join(format!(
+            "wa-append-bytes-{}-{}-{name}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    // THE MEASUREMENT THIS CAPABILITY EXISTS FOR (24/11, files-move-between-nodes): assembled through
+    // `append_file`, these five bytes became eleven, because `arg_string` decodes through
+    // `from_utf8_lossy` and each byte that is not UTF-8 became U+FFFD. A transfer that assembled a file
+    // that way wrote a longer file than it sent, and its whole-file digest then refused it - correctly,
+    // and after moving every byte.
+    #[test]
+    fn bytes_that_are_not_utf8_are_written_exactly() {
+        let file = temporary("binary.bin");
+        let path = file.to_str().unwrap();
+        let piece = [0xC8u8, 0xC9, 0xCA, 0x00, 0xFF];
+        assert!(append_bytes_durably(path, &piece));
+        assert_eq!(std::fs::read(&file).unwrap(), piece.to_vec());
+        assert!(append_bytes_durably(path, &piece));
+        assert_eq!(std::fs::read(&file).unwrap(), [piece.to_vec(), piece.to_vec()].concat());
+        let _ = std::fs::remove_file(file);
     }
 }

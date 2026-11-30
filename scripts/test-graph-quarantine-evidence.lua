@@ -123,6 +123,10 @@ end
 local round = 0
 local function quarantine_once(what, wanted)
   round = round + 1
+  -- Counted BEFORE the tear (30/11): the node may quarantine on its own as soon as the store is torn and the
+  -- content changes, before `graph_notify` below. Counted after, that copy was already in `before` and the wait
+  -- below could never end - measured in landing #173: two copies on disk, 3 s apart, and a 120 s timeout.
+  local before = #copies()
   tear_the_store()
   local verdict, code = sql(immutable(db), 'pragma integrity_check(100000);')
   assert(code ~= 0 or verdict ~= 'ok', what .. ': the torn store still passes integrity_check, so this row would measure nothing')
@@ -130,7 +134,6 @@ local function quarantine_once(what, wanted)
   -- edge write walks the `edges` b-tree this row zeroed. A function that calls nobody writes no edge, the
   -- write never touches the torn page, and the index answers `ok` - measured on this node, 23/11.
   assert(host.write_file(root .. ('/changed_%d.lua'):format(round), ('local function changed_%d(a) return evidence_1_1(a) end'):format(round)))
-  local before = #copies()
   decode(host.graph_notify(json.encode({root = root})), 'notify')
   local deadline = os.time() + 120
   while #copies() <= before do
