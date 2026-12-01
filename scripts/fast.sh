@@ -1234,6 +1234,8 @@ if command -v node >/dev/null 2>&1; then
   # lander THAT, so a branch rewritten after submit is rejected stale_sha instead of landing a moved tip.
   check queue-pin node scripts/test-queue-pin.mjs
   check landing-queue node scripts/test-landing-queue.mjs
+  # The lease a lander takes waits out another process's probe (01/12: #237's lander died on "database is locked").
+  check sqlite-lease node scripts/test-sqlite-lease.mjs
 check ship-check node scripts/test-ship-check.mjs
 check live-home-guard-test bash scripts/test-live-home-guard.sh
 check release-lane bash scripts/test-release-lane.sh
