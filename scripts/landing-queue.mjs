@@ -42,7 +42,7 @@ import {
 } from './lib/landing-queue.mjs';
 import {parseCheckLog, baselineRecord, judgeRun, describeRun} from './lib/landing-baseline.mjs';
 import {deployGate} from './lib/deploy-gate.mjs';
-import {holdLease, releaseLease} from './lib/sqlite-lease.mjs';
+import {holdLease, releaseLease, tryLease} from './lib/sqlite-lease.mjs';
 import {SHIP_CHECK, shipOutcome} from './lib/ship-select.mjs';
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -1355,7 +1355,44 @@ export function offLeaseStatus(db, items) {
   return {waiting, oldest, lastSeconds, unaccounted: [...paths]};
 }
 
-async function offLeaseProof(options, {canonical, dir, db, owner}) {
+const CLASS_RANK = {speed: 0, revert: 1, deploy: 1, fix: 2, feature: 3};
+const OFFLEASE_SLOTS = [['offlease-tree', 'offlease-tree'], ['offlease-tree-2', 'offlease-tree-2']];
+// The heavy runs beside a second proof: health's full suite, the lease holder's checks, the first tree's proof.
+function heavyRuns(items, db) {
+  let n = 0;
+  try { const pid = Number(fs.readFileSync(path.join(items, 'health.pid'), 'utf8').trim()); if (pid > 0) { process.kill(pid, 0); n++; } } catch {}
+  if (db.prepare("SELECT 1 FROM queue WHERE state='granted' LIMIT 1").get()) n++;
+  return n;
+}
+function offleaseLine(items) {
+  const line = [];
+  try {
+    for (const name of fs.readdirSync(offleaseWaitDir(items))) {
+      const pid = Number(name.replace(/\.json$/, ''));
+      try { process.kill(pid, 0); } catch { continue; }
+      try { const w = JSON.parse(fs.readFileSync(path.join(offleaseWaitDir(items), name), 'utf8')); line.push({pid, rank: Number(w.rank ?? 3), since: Number(w.since || 0)}); } catch {}
+    }
+  } catch {}
+  return line.sort((a, b) => a.rank - b.rank || a.since - b.since || a.pid - b.pid);
+}
+async function takeOffleaseSlot(items, {db, rank, branch}) {
+  const deadline = Date.now() + 4 * 3600 * 1000;
+  let said = false;
+  while (Date.now() < deadline) {
+    const head = offleaseLine(items)[0];
+    if (!head || head.pid === process.pid) {
+      for (const [i, [lease, dirName]] of OFFLEASE_SLOTS.entries()) {
+        if (i > 0 && heavyRuns(items, db) + 1 >= 3) continue;   // the first tree's proof counts as one
+        if (tryLease(items, lease)) return {tree: path.join(items, dirName), slot: i + 1, lease};
+      }
+    }
+    if (!said) { said = true; say(`off the lease: ${branch} waits for an off-lease tree (class rank ${rank}; head of the line: ${head && head.pid === process.pid ? 'this one' : `pid ${head && head.pid}`})`); }
+    await sleep(2000);
+  }
+  return null;
+}
+
+async function offLeaseProof(options, {canonical, dir, db, owner, plan: doorPlan = null}) {
   if (!options.ship || options.dryRun || process.env.WA_LANDING_OFFLEASE === '0') return {action: 'skipped'};
   // forced: a ship stopped at the holder's bound comes back here (Fable 01/12): nothing slower than the bound runs on
   // the lease, and nothing is unlandable - it is proven off the lease whatever its plan says.
@@ -1363,14 +1400,26 @@ async function offLeaseProof(options, {canonical, dir, db, owner}) {
   const tip = resolveCommit(canonical, options.branch);
   if (!tip) return {action: 'skipped'};
   if (!forced && offLeaseProvenFor(db, options.branch, tip)) { say(`off the lease: ${options.branch}@${tip.slice(0, 12)} is already proven`); return {action: 'proven-before'}; }
+  // THE PLAN BEFORE THE LEASE (Fable 01/12: four narrow ships waited behind one whole-suite proof to learn a plan that
+  // takes seconds). The static door learned it on the same merge; a narrow ship that is not a landing-path ship goes
+  // straight to the queue and never waits for the off-lease tree.
+  if (!forced && doorPlan && !doorPlan.startsWith('plan full') && !touchesTrainAlone(canonical, resolveCommit(canonical, 'origin/main'), options.branch)) {
+    say(`off the lease: ${options.branch} ${doorPlan} (learned at the door) - it runs on the lease`);
+    return {action: 'narrow', plan: doorPlan};
+  }
   const items = path.join(gitOk(canonical, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim(), 'wa-factory');
   fs.mkdirSync(path.join(items, 'leases'), {recursive: true});
-  const tree = path.join(items, 'offlease-tree');
-  // One at a time: a second whole-suite candidate waits here, off the queue, not in it - and says so (offLeaseStatus).
+  // THE OFF-LEASE LINE IS ORDERED LIKE THE LEASE, AND HAS TWO TREES (Fable 01/12: 8 waiting, oldest 1204 s, on one
+  // unordered tree). A candidate waits here, off the queue - and says so (offLeaseStatus); only the head of the line
+  // (class order, then age) takes a tree; the second tree is taken only while fewer than three heavy runs go on.
   fs.mkdirSync(offleaseWaitDir(items), {recursive: true});
   const waitFile = path.join(offleaseWaitDir(items), `${process.pid}.json`);
-  fs.writeFileSync(waitFile, JSON.stringify({since: now(), branch: options.branch}));
-  try { holdLease(items, 'offlease-tree', {busyMs: 4 * 3600 * 1000}); } finally { fs.rmSync(waitFile, {force: true}); }
+  const rank = CLASS_RANK[classOf({kind: options.kind, requested: options.class, branch: options.branch})] ?? 3;
+  fs.writeFileSync(waitFile, JSON.stringify({since: now(), branch: options.branch, rank}));
+  let slot;
+  try { slot = await takeOffleaseSlot(items, {dir, db, rank, branch: options.branch}); } finally { fs.rmSync(waitFile, {force: true}); }
+  if (!slot) return {action: 'skipped', why: 'no off-lease tree within 4 h'};
+  const tree = slot.tree;
   try {
     spawnSync('git', ['-C', canonical, 'fetch', '-q', 'origin', 'main'], {encoding: 'utf8'});
     const base = resolveCommit(canonical, 'origin/main');
@@ -1394,8 +1443,10 @@ async function offLeaseProof(options, {canonical, dir, db, owner}) {
     const env = {...checksEnvironment(canonical), WA_SHIP_BASE: base};
     const plan = spawnSync('bash', ['scripts/ship-check.sh', '--plan'], {cwd: tree, encoding: 'utf8', env});
     const planLine = String(plan.stdout || '').split('\n').find(l => l.startsWith('plan ')) || '';
-    if (!forced && !planLine.startsWith('plan full')) { say(`off the lease: ${options.branch} ${planLine || 'has no plan'} - it runs on the lease`); return {action: 'narrow', plan: planLine}; }
-    say(`off the lease: ${options.branch}@${tip.slice(0, 12)} ${forced ? 'ran past the holder bound on the lease' : 'reaches the WHOLE suite'}; running it on ${merged.slice(0, 12)} (origin/main ${base.slice(0, 12)} + the branch) in ${tree}, before it queues`);
+    // A landing-path ship rides alone and holds the lease, so it arrives PROVEN, whatever its plan (Fable 01/12, #262).
+    const alone = touchesTrainAlone(canonical, base, options.branch);
+    if (!forced && !alone && !planLine.startsWith('plan full')) { say(`off the lease: ${options.branch} ${planLine || 'has no plan'} - it runs on the lease`); return {action: 'narrow', plan: planLine}; }
+    say(`off the lease: ${options.branch}@${tip.slice(0, 12)} ${forced ? 'ran past the holder bound on the lease' : alone ? 'touches the landing path (it rides alone, so it arrives proven)' : 'reaches the WHOLE suite'}; running it on ${merged.slice(0, 12)} (origin/main ${base.slice(0, 12)} + the branch) in ${tree}, before it queues`);
     const started = Date.now();
     const log = path.join(dir, `offlease-${tip.slice(0, 12)}.log`);
     const captured = await captureCommand({cwd: tree, command: `nice -n 10 ${SHIP_CHECK}`, env, log});
@@ -1418,7 +1469,7 @@ async function offLeaseProof(options, {canonical, dir, db, owner}) {
     }
     say(`off the lease: ${SHIP_CHECK} exited ${captured.code} (the machine, not the code); the landing runs its own checks`);
     return {action: 'unknown', code: captured.code};
-  } finally { releaseLease('offlease-tree'); }
+  } finally { releaseLease(slot.lease); }
 }
 
 // ---- the train's helpers ------------------------------------------------------------------------------------------
@@ -1486,8 +1537,10 @@ function staticDoor(options, {canonical, dir}) {
   const items = path.join(dir, '..', 'wa-factory');
   fs.mkdirSync(items, {recursive: true});
   const tree = path.join(items, 'static-tree');
-  // A tree with none of the checks (on main or on the branch) has nothing to learn here.
-  if (!STATIC_CHECKS.some(([, file]) => ['origin/main', options.branch].some(ref => git(canonical, ['cat-file', '-e', `${ref}:${file}`]).status === 0))) return;
+  // A tree with none of the checks (on main or on the branch) has nothing to learn here - unless it is a ship, whose
+  // PLAN is learned here too, so a narrow ship never waits behind the off-lease tree just to learn it (Fable 01/12).
+  const hasChecks = STATIC_CHECKS.some(([, file]) => ['origin/main', options.branch].some(ref => git(canonical, ['cat-file', '-e', `${ref}:${file}`]).status === 0));
+  if (!hasChecks && !options.ship) return null;
   fs.mkdirSync(path.join(items, 'leases'), {recursive: true});
   const lease = holdLease(items, 'static-tree', {busyMs: 300000});
   try {
@@ -1500,9 +1553,15 @@ function staticDoor(options, {canonical, dir}) {
     git(tree, ['reset', '-q', '--hard', 'origin/main']);
     git(tree, ['clean', '-q', '-fd']);
     const m = git(tree, ['-c', 'user.name=landing-queue', '-c', 'user.email=landing-queue@localhost', 'merge', '-q', '--no-ff', '-m', 'static door', options.branch]);
-    if (m.status !== 0) { git(tree, ['merge', '--abort']); return; }   // the landing names a conflict itself
-    const res = runStaticChecks(tree);
-    if (!res.failed.length) { if (res.ran.length) say(`static door: ${res.ran.join(', ')} green on origin/main + ${options.branch} (${res.seconds}s)`); return; }
+    if (m.status !== 0) { git(tree, ['merge', '--abort']); return null; }   // the landing names a conflict itself
+    const res = hasChecks ? runStaticChecks(tree) : {failed: [], ran: [], seconds: 0};
+    let planLine = null;
+    if (options.ship && !res.failed.length && fs.existsSync(path.join(tree, 'scripts', 'ship-check.sh'))) {
+      const plan = spawnSync('bash', ['scripts/ship-check.sh', '--plan'], {cwd: tree, encoding: 'utf8', timeout: 120000,
+        env: {...checksEnvironment(canonical), WA_SHIP_BASE: resolveCommit(canonical, 'origin/main')}});
+      planLine = String(plan.stdout || '').split('\n').find(l => l.startsWith('plan ')) || null;
+    }
+    if (!res.failed.length) { if (res.ran.length) say(`static door: ${res.ran.join(', ')} green on origin/main + ${options.branch} (${res.seconds}s)${planLine ? `; ${planLine}` : ''}`); return planLine; }
     const line = res.failed.map(f => `${f.name}: ${f.tail}`).join('; ');
     fs.appendFileSync(path.join(items, 'static-refusals.tsv'), `${now()}\t${options.branch}\t${res.failed.map(f => f.name).join(',')}\n`);
     throw new QueueError(`static_failed: ${options.branch} merged on origin/main fails a static check before it queues (${res.seconds}s, off the lease): ${line}. Nothing was queued.`, 75, 'static_failed');
@@ -1536,8 +1595,8 @@ async function commandLand(options) {
   // installable reads the standing fact first, and the row never blocks it.
   if (!options.resumeRow) {
     // STATIC FACTS ARE LEARNED AT THE DOOR (Fable 01/12: #242 held the lease 1944 s to learn orphan-tests).
-    if (!options.dryRun) staticDoor(options, {canonical, dir});
-    await offLeaseProof(options, {canonical, dir, db, owner});
+    const plan = options.dryRun ? null : staticDoor(options, {canonical, dir});
+    await offLeaseProof(options, {canonical, dir, db, owner, plan});
   }
   const acquired = await enqueueAndWait(options);
   if (!acquired.granted) return acquired;

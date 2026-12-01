@@ -43,6 +43,17 @@ export function holdLease(dir, uuid, {busyMs = 5000} = {}) {
   return db;
 }
 
+// Take the lease only if it is free now (a probe's instant is waited out, a real holder is not): the db, or null.
+// A failed try closes its handle, so a waiter that tries every few seconds for hours holds nothing.
+export function tryLease(dir, uuid, {busyMs = 200} = {}) {
+  let db;
+  try { db = new DatabaseSync(leaseFile(dir, uuid)); } catch { return null; }
+  try { db.exec(`PRAGMA busy_timeout=${Number(busyMs) || 0}; PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE`); }
+  catch { try { db.close(); } catch {} return null; }
+  held.set(uuid, db);
+  return db;
+}
+
 export function releaseLease(uuid) {
   const db = held.get(uuid);
   held.delete(uuid);
