@@ -15,7 +15,7 @@
 //   node scripts/landing-queue.mjs record --tree <ref> [--command "<what ran>"] [--owner <id>]
 //   node scripts/landing-queue.mjs submit --branch <name> --commit <sha> [--mission <name>] [--priority]
 //                                          [--note <text>] [--json] [--repo <dir>]
-//   node scripts/landing-queue.mjs land --branch <name> [--checks "<cmd>"] [--dry-run] [--no-push]
+//   node scripts/landing-queue.mjs land --branch <name> [--class speed|revert|fix|feature] [--checks "<cmd>"] [--dry-run] [--no-push]
 //                                       [--owner <session id>] [--lease-seconds <s>] [--repo <dir>]
 //   node scripts/landing-queue.mjs preflight --branch <name> [--checks "<cmd>"] [--worktree <dir>]
 //                                           [--lane gate|none] [--owner <session id>] [--repo <dir>]
@@ -37,7 +37,7 @@ import {fileURLToPath} from 'node:url';
 import {
   QueueError, classifyDelta, treeDigest, candidateTree, canonicalDirt, describeDirt, git, gitOk,
   mainWorktree, openQueue, queueDir, logRow, resolveOwner, holderOf, reclaimPass, grantNext,
-  queuePosition, waitingRows, heartbeat, resolveCommit, bootId, hostName, proofOf, recordProof,
+  queuePosition, waitingRows, classOf, heartbeat, resolveCommit, bootId, hostName, proofOf, recordProof,
   baselineOf, recordBaseline, checkCommandKey, recoverUnpushed, writeHolder, clearHolder, gitCommonDir,
 } from './lib/landing-queue.mjs';
 import {parseCheckLog, baselineRecord, judgeRun, describeRun} from './lib/landing-baseline.mjs';
@@ -203,7 +203,7 @@ function commandStatus(options) {
       pid: holder.pid, reason: holder.reason || '',
     },
     waiting: waiting.map((row, index) => ({
-      position: index + 1, id: row.id, owner: row.owner, branch: row.branch, waiting_seconds: now() - row.created_at,
+      position: index + 1, id: row.id, owner: row.owner, branch: row.branch, class: row.class || 'feature', waiting_seconds: now() - row.created_at,
     })),
     reclaimed,
     recovery: recovery.action === 'none' ? null : recovery,
@@ -223,7 +223,7 @@ function commandStatus(options) {
     ? `holder #${holder.id} ${holder.owner} (${holder.owner_source}) on ${holder.branch}${holder.kind === 'deploy' ? ' [deploy: pinning a build commit]' : ''}, held ${age(holder.started_at)}${holder.lease_held ? '' : ' [LEASE NOT HELD - reclaimable]'}, expires in ${Math.max(0, (holder.expires_at || 0) - now())}s`
     : 'free: nobody holds the canonical checkout');
   if (waiting.length) {
-    lines.push(`waiting ${waiting.length}: ` + waiting.map((row, i) => `#${i + 1} #${row.id} ${row.owner} (${row.branch}, ${age(row.created_at)})`).join(', '));
+    lines.push(`waiting ${waiting.length}: ` + waiting.map((row, i) => `#${i + 1} #${row.id} ${row.owner} (${row.branch}, ${row.class || 'feature'}, ${age(row.created_at)})`).join(', '));
   }
   lines.push(dirt.dirty
     ? `canonical ${canonical}: DIRTY ${dirt.count} file(s) - ${describeDirt(dirt)}${holder ? ' (the holder is landing, so this may be its merge)' : ' - belongs to nobody holding the lease; a landing is refused until it is clean'}`
@@ -306,13 +306,14 @@ async function enqueueAndWait(options) {
   const base = resolveCommit(repo, 'origin/main');
   if (!base) throw new QueueError(`origin/main is not resolvable in ${repo}; fetch first`, 75, 'no_base');
   const lease = crypto.randomUUID();
-  db.prepare(`INSERT INTO queue(owner,owner_source,owner_evidence,branch,worktree,canonical,kind,state,lease,pid,host,boot,base,created_at,lease_seconds)
-              VALUES(?,?,?,?,?,?,?,'waiting',?,?,?,?,?,?,?)`)
+  const rowClass = classOf({kind: options.kind, requested: options.class, branch});
+  db.prepare(`INSERT INTO queue(owner,owner_source,owner_evidence,branch,worktree,canonical,kind,class,state,lease,pid,host,boot,base,created_at,lease_seconds)
+              VALUES(?,?,?,?,?,?,?,?,'waiting',?,?,?,?,?,?,?)`)
     .run(owner.id, owner.source, JSON.stringify(owner.evidence), branch, path.resolve(options.repo || process.cwd()),
-      canonical, options.kind === 'deploy' ? 'deploy' : 'landing', lease, process.pid, hostName(), bootId(), base, now(),
+      canonical, options.kind === 'deploy' ? 'deploy' : 'landing', rowClass, lease, process.pid, hostName(), bootId(), base, now(),
       Number(options.leaseSeconds || (options.kind === 'deploy' ? 300 : 1800)));
   const id = Number(db.prepare('SELECT last_insert_rowid() AS id').get().id);
-  logRow(db, id, 'enqueued', `${owner.id} (${owner.source}) ${options.kind === 'deploy' ? 'deploy-pin ' : ''}branch ${branch} on ${canonical}, base ${base.slice(0, 12)}`);
+  logRow(db, id, 'enqueued', `${owner.id} (${owner.source}) ${options.kind === 'deploy' ? 'deploy-pin ' : ''}branch ${branch} on ${canonical}, base ${base.slice(0, 12)}, class ${rowClass}`);
   log(`#${id} enqueued for ${owner.id} (${owner.source}): branch ${branch}, base ${base.slice(0, 12)}`);
 
   if (options.noWait) {
