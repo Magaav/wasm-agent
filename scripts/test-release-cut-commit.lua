@@ -49,7 +49,10 @@ g, x = land.release_commit_check(repo, a)
 ok(g and x.verdict == green, "the verdict is read from <git dir>/wa-factory/health.log", x and (x.error or x.observed))
 -- The flag survives a resume (it is a start key) and the CLI knows it.
 local src = io.open("lua/core/land.lua"):read("a")
-ok(src:find('"no_health", "release_commit" }', 1, true) ~= nil, "--commit is a start key, so a resumed cut keeps its commit")
+-- THE KEYS ARE READ AS A LIST, not as a literal run of text: a flag added beside them (--gate-full, 01/12) is not
+-- a regression of --commit, and a row that pinned the exact line said so.
+local start_keys = src:match("local START_KEYS = {[^}]*}") or ""
+ok(start_keys:find('"release_commit"', 1, true) ~= nil, "--commit is a start key, so a resumed cut keeps its commit")
 ok(src:find('flag == "--commit" then', 1, true) ~= nil and src:find("options.release_commit = value", 1, true) ~= nil, "the CLI maps --commit to options.release_commit")
 sh("rm -rf '" .. repo .. "'")
 print("release-cut-commit: " .. n .. " checks, " .. failed .. " failed")

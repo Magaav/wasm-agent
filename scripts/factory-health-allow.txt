@@ -1,0 +1,14 @@
+# ROWS A FULL RUN MAY REPORT RED AND A RELEASE MAY STILL BE CUT (Fable 01/12, amendment 17:04Z).
+#
+# scripts/factory-health.sh confirms every red row of a full run ALONE. A row that is green alone is flaky and
+# does not block a green verdict; when the confirm runs 0 rows ("flaky (alone 0/0)") it proved nothing, and a
+# "0 blocking green" verdict can then hide a row that is deterministically red in the tree being released.
+# A release keeps health's verdict only when every full-run red behind it is named HERE (see
+# lua/core/land.lua, M.health_gate_keep): this file is the reviewable statement of which rows that is acceptable
+# for, and it is read from the tree being released, so the bytes that ship decide.
+#
+# One row per line: <row name>  [# reason]. A name with no reason is read as "no reason given".
+# Measured 01/12 (health 15:13Z, 644df553c598, 2 flaky): both rows below were waved through "alone 0/0", and the
+# v0.1.3 cut's own gate then stopped on fast-skip-count after 50 minutes.
+factory-locks     # the lock table's rows read the machine's own lock state; red in a full run, 0 rows alone: not the tree's bytes
+fast-skip-count   # the fast path's own skip counter: its row reads the runner's inventory, which differs between a full and a narrowed run

@@ -49,6 +49,9 @@ M.ACTING = {
   { verb = "release", lines = {
     "usage: wa release cut [--commit <sha>] --run <id> [--resume] [--until <step>] [--no-deploy] [--signer local|<node>]",
     "  --commit <sha>: cut that commit - it must be on origin/main and judged green by factory health",
+    "  a tree factory health judged green keeps the gate: the checks are recorded kept-from-health, not re-run",
+    "  --gate-full: run the gate itself, never factory health's kept verdict (a red it only confirmed 0 rows of",
+    "  must also be named in scripts/factory-health-allow.txt, or the gate runs)",
     "       wa release trust-key ... --node <peer>   another node's trust set",
     "  a release writes a commit on main (the public channel's index) and it cannot be undone quietly" } },
   { verb = "clean", lines = {
