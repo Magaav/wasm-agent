@@ -232,6 +232,14 @@ function commandStatus(options) {
     if (riders.length) lines.push(`riding: ${riders.map(r => `#${r.id} ${r.branch} on train #${r.train}`).join(', ')}`);
     // THE TRAIN ON THE BOARD (Fable 01/12): its size and the checks seconds per landed row; OVER BOUND when a train's
     // checks passed the holder's bound.
+    // STATIC FACTS OFF THE LEASE: a lease spent learning one must stay 0.
+    {
+      const since = now() - 86400;
+      const onLease = db.prepare("SELECT COUNT(*) AS n FROM queue WHERE state='refused' AND reason LIKE 'static_failed%' AND ended_at>?").get(since).n;
+      let atDoor = 0;
+      try { atDoor = fs.readFileSync(path.join(dir, '..', 'wa-factory', 'static-refusals.tsv'), 'utf8').split('\n').filter(l => Number(l.split('\t')[0]) > since).length; } catch {}
+      lines.push(`static: refused at the door (24 h) ${atDoor}; refused after holding the lease on a static check (24 h) ${onLease}${onLease ? ' - RED, must be 0' : ''}`);
+    }
     const lastTrain = db.prepare("SELECT queue_id, detail FROM log WHERE action='train' ORDER BY id DESC LIMIT 1").get();
     if (lastTrain) {
       let size = 1; try { size = 1 + JSON.parse(lastTrain.detail).riders.length; } catch {}
@@ -298,6 +306,53 @@ async function commandAcquire(options) {
 // `land`. It refuses a dirty tree that belongs to nobody BEFORE queueing (a lander that waits ten
 // minutes to be told its destination is dirty has been charged the wait for nothing - the measured
 // cost of the same class: ~25 minutes of canonical edits blocked a deploy for ~7).
+// ---- A WAITER NEVER DECIDES WITH OLD CODE (Fable 01/12) ---------------------------------------------------------------
+// A lander runs the queue code it loaded when it started; a lander that waited through a landing of the queue itself
+// would grant by rules main no longer has (01/12: #243 granted ahead of a speed row by pre-#240 code). Each waiter
+// compares the blobs of the code it loaded with origin/main's, and when they differ it re-executes from a SNAPSHOT of
+// origin/main's queue code (never the canonical working tree, which can hold a holder's unpushed candidate), keeping
+// its row (--resume-row: same id, same place).
+const QUEUE_CODE = ['scripts/landing-queue.mjs', 'scripts/lib/landing-queue.mjs', 'scripts/lib/sqlite-lease.mjs',
+  'scripts/lib/ship-select.mjs', 'scripts/lib/deploy-gate.mjs', 'scripts/lib/landing-baseline.mjs'];
+const QUEUE_CODE_EXTRA = ['scripts/gate-lane.mjs', 'scripts/queue.mjs'];
+const SELF_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const blobOf = text => crypto.createHash('sha1').update(`blob ${Buffer.byteLength(text)}\0`).update(text).digest('hex');
+const LOADED_CODE = (() => {
+  try { return QUEUE_CODE.map(p => blobOf(fs.readFileSync(path.join(SELF_ROOT, p)))).join(','); } catch { return null; }
+})();
+let codeCheckedAt = '';
+// The origin/main sha whose queue code differs from what this process loaded, or null (same code, or not answerable:
+// a tree without the queue's code on main - the fixtures - never re-executes).
+function newerQueueCode(canonical) {
+  if (!LOADED_CODE || process.env.WA_LANDING_NO_REEXEC === '1') return null;
+  const tip = resolveCommit(canonical, 'origin/main');
+  if (!tip || tip === codeCheckedAt) return null;
+  const blobs = QUEUE_CODE.map(p => { const r = git(canonical, ['rev-parse', '-q', '--verify', `${tip}:${p}`]); return r.status === 0 ? String(r.stdout).trim() : null; });
+  if (blobs.some(b => !b)) { codeCheckedAt = tip; return null; }
+  if (blobs.join(',') === LOADED_CODE) { codeCheckedAt = tip; return null; }
+  return tip;
+}
+function reexecFromMain({canonical, dir, db, id, tip, log}) {
+  const depth = Number(process.env.WA_LANDING_REEXEC_DEPTH || 0);
+  if (depth >= 5) { log(`#${id} queue code moved again but this lander already re-executed ${depth} times; staying`); codeCheckedAt = tip; return null; }
+  const snap = path.join(dir, 'queue-code', tip.slice(0, 12));
+  if (!fs.existsSync(path.join(snap, 'scripts', 'landing-queue.mjs'))) {
+    const tmp = `${snap}.tmp-${process.pid}`;
+    fs.rmSync(tmp, {recursive: true, force: true}); fs.mkdirSync(tmp, {recursive: true});
+    const present = [...QUEUE_CODE, ...QUEUE_CODE_EXTRA].filter(p => git(canonical, ['cat-file', '-e', `${tip}:${p}`]).status === 0);
+    const arc = spawnSync('bash', ['-c', 'git -C "$1" archive "$2" -- "${@:4}" | tar -x -C "$3"', 'x', canonical, tip, tmp, ...present], {encoding: 'utf8'});
+    if (arc.status !== 0) { log(`#${id} could not snapshot origin/main ${tip.slice(0, 12)}'s queue code (${String(arc.stderr).trim()}); staying`); codeCheckedAt = tip; return null; }
+    fs.rmSync(snap, {recursive: true, force: true}); fs.renameSync(tmp, snap);
+  }
+  const argv = process.argv.slice(2);
+  const at = argv.indexOf('--resume-row'); if (at >= 0) argv.splice(at, 2);
+  logRow(db, id, 'reexec', JSON.stringify({from: LOADED_CODE.slice(0, 12), main: tip, pid: process.pid}));
+  log(`#${id} the queue's code on main moved (${tip.slice(0, 12)}): re-executing this lander on it, same row, same place`);
+  const child = spawnSync(process.execPath, [path.join(snap, 'scripts', 'landing-queue.mjs'), ...argv, '--resume-row', String(id)],
+    {stdio: 'inherit', env: {...process.env, WA_LANDING_REEXEC_DEPTH: String(depth + 1)}});
+  process.exit(child.status === null ? 76 : child.status);
+}
+
 async function enqueueAndWait(options) {
   if (!options.branch) throw new QueueError('this command needs --branch <name>', 75, 'usage');
   const {repo, canonical, dir, db} = open(options);
@@ -325,16 +380,28 @@ async function enqueueAndWait(options) {
   }
   const base = resolveCommit(repo, 'origin/main');
   if (!base) throw new QueueError(`origin/main is not resolvable in ${repo}; fetch first`, 75, 'no_base');
-  const lease = crypto.randomUUID();
+  let lease = crypto.randomUUID();
+  let id;
+  if (options.resumeRow) {
+    // A re-executed lander takes its own row back: same id, same place.
+    const row = db.prepare('SELECT * FROM queue WHERE id=?').get(Number(options.resumeRow));
+    if (!row || row.branch !== branch || !['waiting', 'riding', 'granted', 'landed'].includes(row.state)) {
+      throw new QueueError(`resume_refused: #${options.resumeRow} is not a live row of ${branch} (${row ? row.state : 'missing'})`, 75, 'resume_refused');
+    }
+    id = row.id; lease = row.lease;
+    db.prepare('UPDATE queue SET pid=? WHERE id=?').run(process.pid, id);
+    log(`#${id} resumed by a re-executed lander (pid ${process.pid}); still ${row.state}`);
+  } else {
   const rowClass = classOf({kind: options.kind, requested: options.class, branch});
   db.prepare(`INSERT INTO queue(owner,owner_source,owner_evidence,branch,worktree,canonical,kind,class,state,lease,pid,host,boot,base,created_at,lease_seconds)
               VALUES(?,?,?,?,?,?,?,?,'waiting',?,?,?,?,?,?,?)`)
     .run(owner.id, owner.source, JSON.stringify(owner.evidence), branch, path.resolve(options.repo || process.cwd()),
       canonical, options.kind === 'deploy' ? 'deploy' : 'landing', rowClass, lease, process.pid, hostName(), bootId(), base, now(),
       Number(options.leaseSeconds || (options.kind === 'deploy' ? 300 : 1800)));
-  const id = Number(db.prepare('SELECT last_insert_rowid() AS id').get().id);
+  id = Number(db.prepare('SELECT last_insert_rowid() AS id').get().id);
   logRow(db, id, 'enqueued', `${owner.id} (${owner.source}) ${options.kind === 'deploy' ? 'deploy-pin ' : ''}branch ${branch} on ${canonical}, base ${base.slice(0, 12)}, class ${rowClass}`);
   log(`#${id} enqueued for ${owner.id} (${owner.source}): branch ${branch}, base ${base.slice(0, 12)}`);
+  }
 
   if (options.noWait) {
     const position = queuePosition(db, id);
@@ -345,12 +412,12 @@ async function enqueueAndWait(options) {
       `#${id} NOT granted (--no-wait): position ${position}, ${holder ? `holder #${holder.id} ${holder.owner} on ${holder.branch}` : 'no holder'}`);
     return {id, granted: false, position, exit: 75};
   }
-  const granted = await waitForLease({db, dir, id, lease, options: {...options, log}});
+  const granted = await waitForLease({db, dir, id, lease, options: {...options, log}, canonical});
   if (!granted.granted) return granted;
   return {id, lease, granted: true, row: db.prepare('SELECT * FROM queue WHERE id=?').get(id)};
 }
 
-async function waitForLease({db, dir, id, lease, options}) {
+async function waitForLease({db, dir, id, lease, options, canonical}) {
   const log = options.log || say;
   const deadline = options.waitTimeout ? now() + Number(options.waitTimeout) : null;
   let announced = -1;
@@ -360,6 +427,8 @@ async function waitForLease({db, dir, id, lease, options}) {
     // person clears it every waiter keeps waiting - nobody is handed a tree whose state nobody can vouch for.
     const stuck = fs.existsSync(stuckFile(dir)) ? fs.readFileSync(stuckFile(dir), 'utf8').trim() : '';
     if (stuck && !saidStuck) { saidStuck = true; log(`#${id} waiting: the queue is STUCK and grants nothing: ${stuck}`); }
+    // Before this waiter may grant anything, its code must be main's.
+    if (options.command === 'land' && canonical) { const tip = newerQueueCode(canonical); if (tip) reexecFromMain({canonical, dir, db, id, tip, log}); }
     const granted = stuck ? null : grantNext(db, dir);
     const row = db.prepare('SELECT * FROM queue WHERE id=?').get(id);
     if (row.state !== 'waiting') {
@@ -1391,6 +1460,58 @@ export function trainSuspect(canonical, upstream, members, names) {
   return hits.length === 1 ? hits[0] : null;
 }
 
+// ---- the static checks -------------------------------------------------------------------------------------------------
+// Sub-10 s checks that read only the tree. They run at ENQUEUE on origin/main + the branch, off the lease, and refuse
+// before the row queues; on the lease they run FIRST, before any suite. A check the tree does not have is not run.
+const STATIC_CHECKS = [
+  ['orphan-tests', 'scripts/test-orphan-tests.mjs', ['node', 'scripts/test-orphan-tests.mjs']],
+  ['wit-lint', 'scripts/wit-lint.sh', ['bash', 'scripts/wit-lint.sh']],
+  ['wit-async', 'scripts/lint-wit-async.mjs', ['node', 'scripts/lint-wit-async.mjs']],
+];
+// {failed: [{name, tail}], ran: [names], seconds}. Exit 1 is a finding; anything else (a timeout, a crash) is not
+// this branch's fact and is left to the suite.
+function runStaticChecks(tree) {
+  const started = Date.now();
+  const failed = []; const ran = [];
+  for (const [name, file, argv] of STATIC_CHECKS) {
+    if (!fs.existsSync(path.join(tree, file))) continue;
+    const r = spawnSync(argv[0], argv.slice(1), {cwd: tree, encoding: 'utf8', timeout: 60000, env: {...process.env, WA_STATIC_DOOR: '1'}});
+    ran.push(name);
+    if (r.status === 1) failed.push({name, tail: String((r.stdout || '') + (r.stderr || '')).trim().split('\n').slice(-4).join(' | ')});
+  }
+  return {failed, ran, seconds: Math.round((Date.now() - started) / 1000)};
+}
+function staticDoor(options, {canonical, dir}) {
+  if (process.env.WA_LANDING_STATIC_DOOR === '0') return;
+  const items = path.join(dir, '..', 'wa-factory');
+  fs.mkdirSync(items, {recursive: true});
+  const tree = path.join(items, 'static-tree');
+  // A tree with none of the checks (on main or on the branch) has nothing to learn here.
+  if (!STATIC_CHECKS.some(([, file]) => ['origin/main', options.branch].some(ref => git(canonical, ['cat-file', '-e', `${ref}:${file}`]).status === 0))) return;
+  fs.mkdirSync(path.join(items, 'leases'), {recursive: true});
+  const lease = holdLease(items, 'static-tree', {busyMs: 300000});
+  try {
+    if (!fs.existsSync(path.join(tree, '.git'))) {
+      fs.rmSync(tree, {recursive: true, force: true});
+      const add = git(canonical, ['worktree', 'add', '-q', '--detach', tree, 'origin/main']);
+      if (add.status !== 0) { say(`static door: no tree (${String(add.stderr).trim()}); the landing runs them first instead`); return; }
+    }
+    git(tree, ['merge', '--abort']);
+    git(tree, ['reset', '-q', '--hard', 'origin/main']);
+    git(tree, ['clean', '-q', '-fd']);
+    const m = git(tree, ['-c', 'user.name=landing-queue', '-c', 'user.email=landing-queue@localhost', 'merge', '-q', '--no-ff', '-m', 'static door', options.branch]);
+    if (m.status !== 0) { git(tree, ['merge', '--abort']); return; }   // the landing names a conflict itself
+    const res = runStaticChecks(tree);
+    if (!res.failed.length) { if (res.ran.length) say(`static door: ${res.ran.join(', ')} green on origin/main + ${options.branch} (${res.seconds}s)`); return; }
+    const line = res.failed.map(f => `${f.name}: ${f.tail}`).join('; ');
+    fs.appendFileSync(path.join(items, 'static-refusals.tsv'), `${now()}\t${options.branch}\t${res.failed.map(f => f.name).join(',')}\n`);
+    throw new QueueError(`static_failed: ${options.branch} merged on origin/main fails a static check before it queues (${res.seconds}s, off the lease): ${line}. Nothing was queued.`, 75, 'static_failed');
+  } finally {
+    git(tree, ['merge', '--abort']);
+    try { lease.close(); } catch {}
+  }
+}
+
 async function commandLand(options) {
   if (!options.branch) throw new QueueError('land needs --branch <name>', 75, 'usage');
   // A SHIP PICKS ITS OWN CHECKS (five-lanes step 1, 30/11; Victor: "a landing runs NO gate; the gate runs only at
@@ -1413,7 +1534,11 @@ async function commandLand(options) {
   // Before this lander touches anything: what did the LAST landing publish? Printed per target, with a
   // named warning row for each target it left uncovered - a lander that is about to make a commit
   // installable reads the standing fact first, and the row never blocks it.
-  await offLeaseProof(options, {canonical, dir, db, owner});
+  if (!options.resumeRow) {
+    // STATIC FACTS ARE LEARNED AT THE DOOR (Fable 01/12: #242 held the lease 1944 s to learn orphan-tests).
+    if (!options.dryRun) staticDoor(options, {canonical, dir});
+    await offLeaseProof(options, {canonical, dir, db, owner});
+  }
   const acquired = await enqueueAndWait(options);
   if (!acquired.granted) return acquired;
   const id = acquired.id;
@@ -1574,6 +1699,17 @@ async function commandLand(options) {
     // a red that names the holder or no single rider sends every rider back to its place and judges the holder alone.
     // Not on a train: a row that touches the landing path or the sentinel (it rides alone), a row proven off the lease
     // (its proof is for its own tree), a deploy pin, a dry run.
+    // STATIC CHECKS FIRST ON THE LEASE: a fact the tree states is learned in seconds, not after the suite.
+    if (merged !== headAt && process.env.WA_LANDING_STATIC_DOOR !== 'lease-off') {
+      const st = runStaticChecks(canonical);
+      if (st.failed.length) {
+        mark('checks');
+        const rollback = proveRollback(canonical, dir, db, id, headAt);
+        const line = st.failed.map(f => `${f.name}: ${f.tail}`).join('; ');
+        finish('refused', `static_failed on the lease (${st.seconds}s, before any suite): ${line}; rolled back (${rollback.line})`);
+        throw new QueueError(`static_failed: ${options.branch} on ${merged.slice(0, 12)}: ${line}; nothing was pushed (${rollback.line}).`, 75, 'static_failed');
+      }
+    }
     const train = [];
     const holderMerge = merged;
     const holderClass = (db.prepare('SELECT class FROM queue WHERE id=?').get(id) || {}).class || 'feature';
@@ -2213,6 +2349,7 @@ async function commandSubmit(options) {
 async function main() {
   const [command, ...argv] = process.argv.slice(2);
   const options = parseArgs(argv);
+  options.command = command;
   let result;
   if (command === 'status') result = commandStatus(options);
   else if (command === 'acquire') result = await commandAcquire(options);
