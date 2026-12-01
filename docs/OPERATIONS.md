@@ -212,7 +212,10 @@ reconciliation, not automatic replay; lack of attachment is not proof of death. 
 The model Bash and operation-start paths share session cwd selection and explicit
 cwd escape checks. Bash passes cwd to the native launcher, not a prefixed shell
 `cd`. `cwd_requested` preserves the original tool value (empty for omitted/empty);
-`cwd_source` names `explicit`, `session_workspace` or `node`. `cwd` keeps its native
+`cwd_source` names `explicit`, `session_workspace`, `session_run` or `node`, and
+`project_map`/`project_path` when the call came from another node and THIS node
+resolved the caller's project against its own disk (docs/EXECUTION.md, "A peer
+call's directory"). `cwd` keeps its native
 compatibility shape, and canonical `effective_cwd` identifies the launcher directory
 used by the relevant-operation index. These fields do not observe later shell
 `cd` commands or arbitrary filesystem access. No process-global chdir or OS sandbox

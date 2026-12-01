@@ -19,6 +19,14 @@ local agentlib = dofile("lua/core/agent.lua")
 -- item 5): the same module lua/core/tools.lua snapshots around a local command, so one change reads the
 -- same whichever machine ran it.
 local bash_changes = dofile("lua/core/bash_changes.lua")
+-- WHERE A PEER'S CALL RUNS ON THIS NODE (mission remote-bash-runs-in-the-project): the one resolver for
+-- the caller's project, its own mapping and this node's disk. lua/core/tools.lua sends the directory the
+-- caller means; this side decides, because only this side can see its own filesystem.
+local project_map = dofile("lua/core/project_map.lua")
+-- The two capabilities that RUN a command somewhere, so they are the two a caller's project can choose a
+-- directory for. A table, not a chain of comparisons in the dispatch below: scripts/test-node-dispatch-wiring.lua
+-- reads that dispatch as source and finds a branch by the text of its own comparison.
+local CWD_PROJECT_CAPABILITIES = { bash = true, operation = true }
 local users = dofile("lua/core/users.lua")
 local toolslib = dofile("lua/core/tools.lua")
 local nodeslib = dofile("lua/core/nodes.lua")
@@ -1387,8 +1395,17 @@ local function adopt_bash(args, caller, author, request)
   local properties = type(declared) == "table" and type(declared.properties) == "table" and declared.properties or {}
   local start = { action = "start", command = command, cwd = args.cwd, timeout_seconds = seconds,
     background = true }
+  -- The directory's provenance, when this node resolved it itself (project_map / project_path, see
+  -- wa_peer_dispatch) or an older caller stated its own name for it: lua/core/tools.lua launch_cwd reads it
+  -- as the operation record's cwd_source, so the receipt says WHICH rule chose the directory.
+  if type(args.cwd_source) == "string" and args.cwd_source ~= "" then start.cwd_source = args.cwd_source end
   for key, value in pairs(args) do
-    if key ~= "budget_ms" and key ~= "command" and key ~= "cwd" and key ~= "timeout_seconds" then
+    -- cwd_project and cwd_source are the CALLER's word about where the call runs, read by wa_peer_dispatch
+    -- below and never fields of the tool being run - cwd_source travels to start on its own line after the
+    -- loop. Measured on 4b1b3d31a: without this, a peer bash carrying cwd_source was REFUSED as
+    -- peer_bash_field_not_adoptable and ran nothing, which is how the old caller_session path died.
+    if key ~= "budget_ms" and key ~= "command" and key ~= "cwd" and key ~= "timeout_seconds"
+        and key ~= "cwd_source" and key ~= "cwd_project" then
       if properties[key] ~= nil then
         start[key] = value
       else
@@ -1736,13 +1753,53 @@ function wa_peer_dispatch(capability, args, caller, author, request)
   -- at once, and a batch is read-only on the wire. This sits in THIS function - the one seam both the
   -- relay's own dispatch (node_capability's fallthrough) and a test can reach - so what is checked is
   -- what runs.
+  -- WHERE THIS CALL RUNS ON THIS NODE (mission remote-bash-runs-in-the-project, points 2 and 4).
+  -- cwd_project is the directory the CALLER means, and it is a path on the caller's machine: it is not a
+  -- directory HERE just because it is one there. An explicit cwd is the caller's own answer and is used as
+  -- given; otherwise the one resolver decides against this node's own disk - this node's mapping of that
+  -- project, the same path when it exists here, else this node's own default directory - with effective_cwd
+  -- and cwd_source saying which answered, and cwd_note naming both fixes when neither did.
+  -- It sits above the adoption branch because adoption forwards this call to operation start, and a caller's
+  -- project field is not a field of that tool.
+  local cwd_note
+  if CWD_PROJECT_CAPABILITIES[capability] and type(args) == "table"
+      and type(args.cwd_project) == "string" and args.cwd_project ~= "" then
+    local wanted = args.cwd_project
+    local copy = {}
+    for key, value in pairs(args) do if key ~= "cwd_project" then copy[key] = value end end
+    args = copy
+    if args.cwd == nil or args.cwd == "" then
+      local resolved = project_map.resolve(wanted) or {}
+      if type(resolved.cwd) == "string" and resolved.cwd ~= "" then
+        args.cwd, args.cwd_source = resolved.cwd, resolved.source
+      else
+        -- NOTHING IS INVENTED AND NOTHING IS SILENT: the call runs in this node's own directory, which is
+        -- what a peer without the project has, and the answer says so and names the two ways to fix it. A
+        -- refusal here would refuse every remote command sent from inside a project - including the ones
+        -- that have nothing to do with a project - and point 2 of the brief asks for this node's default.
+        cwd_note = { note = resolved.note or project_map.note(wanted), fix = project_map.fix(wanted) }
+      end
+    end
+  end
+  -- Every answer this function produces passes here, so the note cannot be lost on one shape (a settled
+  -- command, an adopted handle, an operation receipt) and appear on another.
+  local function answered(value)
+    if cwd_note and type(value) == "table" and value.error == nil then
+      -- The sentence names the directory itself, so no field echoes it: a key that only half the shapes
+      -- carry (a command answer is slimmed, an operation receipt is not) would read as "unknown" on the
+      -- other half, and unknown is not empty.
+      value.cwd_note = cwd_note.note
+      if value.fix == nil then value.fix = cwd_note.fix end
+    end
+    return value
+  end
   if capability == "bash" and type(args) == "table" and tonumber(args.budget_ms) then
-    return adopt_bash(args, caller, author, request)
+    return answered(adopt_bash(args, caller, author, request))
   end
   -- The caller's role, not a hard-coded one: `verify_peer` proved it is a master, and passing
   -- the proof through means a future caller that is not a master cannot inherit these tools by
   -- accident - it would have to be granted, not merely un-refused.
-  return toolslib.dispatch(memory, capability, args, users.normalize(caller.role), {
+  return answered(toolslib.dispatch(memory, capability, args, users.normalize(caller.role), {
     user_id = author,
     node_id = nodeslib.node_name(),
     peer_call = true,
@@ -1754,7 +1811,7 @@ function wa_peer_dispatch(capability, args, caller, author, request)
     -- from, since a peer cannot say what someone else's session was shown.
     read_pages = type(request) == "table" and request.read_pages or nil,
     record_change = type(request) == "table" and request.record_change == true or nil,
-  })
+  }))
 end
 
 -- A verified call's answer is signed by this node over the caller's request signature and the reply
