@@ -250,6 +250,9 @@ status    [--json]                          holder, queue with positions, canoni
 acquire   --branch <name> [--no-wait]       enqueue and hold the lease (blocks; for your own runner)
           [--wait-timeout <s>] [--lease-seconds <s>] [--no-hold]
 record    --tree <ref> [--command <what ran>] record a proof for a tree's retest digest
+prove     --branch <name> [--worktree <dir>] THE WORKER IS THE PROVER: merge origin/main into the branch,
+                                           run its ship check in that tree at low priority, record the
+                                           proof (green) or hand the failing rows back (red)
 classify  --from <rev> --to <rev> [--json]  what moved and whether it forces a retest
 baseline  [--command <cmd>] [--commit <rev>] what main already fails, by name (the landing baseline)
           [--record <log>] [--exit-code <n>] [--json]
@@ -262,8 +265,8 @@ history   [--limit <n>] [--json]
 ```
 
 `--owner <id>` wherever a lander acts. Exit codes: 0 success; 75 refused (named, terminal - a refusal
-is never retried by itself); 76 the queue or the repository could not answer. `preflight` adds one: 1,
-the checks ran and failed (the check's own result, not a refusal - nothing is recorded).
+is never retried by itself); 76 the queue or the repository could not answer. `preflight` and `prove` add
+one: 1, the checks ran and failed (the check's own result, not a refusal - nothing is recorded).
 
 ## The deploy gate: a landing must be installable
 
@@ -347,6 +350,63 @@ grant a slot is a refusal (`preflight_lane_blocked`) that names the holder; `--l
   retest`. A red run records nothing, exits 1 and leaves the landing to run its own checks.
 - **A skip is reported.** The fast path's own `N skipped` count is printed with the proof, because a
   proof recorded over a skipped check is not a proof of that check.
+
+## The worker is the prover: lease seconds, not suite seconds
+
+MEASURED (landing-queue log, #280-#296): 12 landings in four hours; 10 of them held the lease 223-1522 s,
+median 325 s, because the merged tree's checks ran **on** the lease. Two refusals held it 1463 s and 906 s
+with nothing landed at all (`checks_failed`, `checks_overrun`), and 24 h had 26 refusals of 82, every one
+met by the lease. The lease is one resource for the whole node, so a suite on it is the queue.
+
+The proof therefore belongs to the tree that is being proved. `prove` is that step, and it is a command -
+never a model's sentence:
+
+```
+node scripts/landing-queue.mjs prove --branch change/x [--worktree <dir>] --owner <session id>
+landing-queue: prove change/x: merged origin/main 0a1b2c3d4e5f into the branch at 9f8e7d6c5b4a (job 1a)
+landing-queue: prove change/x@9f8e7d6c5b4a: plan narrow 1 row(s), running bash scripts/ship-check.sh in
+               /home/wa/wt-x at low priority
+landing-queue: prove change/x@9f8e7d6c5b4a: green in 74s on origin/main 0a1b2c3d4e5f + the branch
+               (plan narrow 1 row(s)); the proof is for that tree, so a landing of this branch merges and
+               pushes only (round 1 of 3)
+```
+
+- **a. The main it would land on is merged INTO THE BRANCH** - in the worker's own worktree - so the tree
+  that is proven is the tree the queue will push. A conflict is aborted and comes back to the same worker
+  with its paths (`prove_conflict`), a round counted.
+- **a merge is a commit on main, and carries its identity.** The merge commit is authored and committed as the
+  repository's configured `user.name`/`user.email` (the canonical checkout's, the lander's own); a repository
+  with either unset is refused by name (`prove_no_identity`) before anything is merged.
+- **b. The ship check runs in that tree**, for the branch's own plan, at low priority
+  (`scripts/lib/low-priority.sh`), and in a base tree of its own slot (`ship-base-work-<slot>`; the off-lease
+  line uses `ship-base-offlease-<slot>`, the door `ship-base-door`), so one proof never waits on another
+  slot's red-row re-run on main.
+- **`WA_PROVE_SLOTS` at a time (default 2).** Five workers ending together are not five ship checks on one node:
+  a prove takes a slot as a lease in `<git dir>/wa-factory` (`scripts/factory-locks.tsv`, `prove-slot`), and a
+  prove that finds them all taken waits, saying whose work it is waiting for in one line - the holders' branch,
+  pid and age - then runs when one ends.
+- **c. Red** hands the failing rows back (each one named, `exit 1`), counts the round, and after three
+  rounds of it the branch is on the status line as **needs a human**. A green proof is round zero again.
+- **d. Green** records the proof for the merged tree - its sha and the retest digest its checks can read
+  - so the landing that follows finds it.
+
+What it never does: take the landing lease, write the canonical checkout, enqueue a row, merge into main
+or push. A worker that runs it is still a worker; `land` is still the lane's.
+
+### What a landing does with it
+
+- **A proof for the tree it pushes: merge and push only.** The landed row's phases show `checks` absent,
+  and the lease is held for seconds. `status` prints the median `lease seconds` (target 30) and the
+  worker-proof rounds / branches that need a human.
+- **A branch commit after the proof voids it** - the tree is another tree. The door then proves it again
+  off the lease, and only for what moved: `WA_SHIP_DIFF_BASE` is the tree it was last proven on.
+- **Main moving under a proof** is the same case from the other side: a proof covers a TREE, never a tip.
+  Only the rows main's own move reaches are run again, and they are run in a proof tree (`door-proof-tree`,
+  `offlease-tree-*`), never on the lease. A whole-suite ship never runs its checks under the lease at all.
+- **A proof for another tree never counts.** The queue compares the tree the landing would push (by its
+  retest digest, which is what a check can read) and, for a worker's own proof, its sha with the branch
+  tip. Both mismatches are said in the landing's own line.
+
 
 ## What it is not
 

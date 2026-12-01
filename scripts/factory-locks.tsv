@@ -1,6 +1,7 @@
 name	file	token	path	takers	longest_hold_s	rule
 landing-lease	scripts/landing-queue.mjs	holdLease(dir, lease)	<git dir>/wa-landing-queue (sqlite lease)	lease path (the granted lander)	1800	lease-only
 offlease-slot	scripts/landing-queue.mjs	tryLease(items, lease)	<git dir>/wa-factory offlease-tree, offlease-tree-2 (sqlite lease)	off-lease proofs (low-priority.sh)	3600	low-only: the lease path never takes it
+prove-slot	scripts/landing-queue.mjs	tryLease(items, 'prove-slot-'	<git dir>/wa-factory prove-slot-1..N (sqlite lease; WA_PROVE_SLOTS, default 2)	a worker's own proof (prove, low-priority.sh)	14400	low-only: the lease path never takes it
 door-wait-helper	scripts/landing-queue.mjs	function waitLeaseSync(	(the polling wait every door lease goes through)	door, door proof	3600	shared, bounded 3600 s (door_busy)
 door-wait-helper	scripts/landing-queue.mjs	tryLease(items, uuid)	(the poll inside waitLeaseSync)	door, door proof	3600	shared, bounded 3600 s (door_busy)
 door-proof-tree	scripts/landing-queue.mjs	waitLeaseSync(items, 'door-proof-tree'	<git dir>/wa-factory/door-proof-tree (sqlite lease)	door proofs (low-priority.sh)	3600	low-only: the lease path never takes it

@@ -20,5 +20,6 @@ bash "$here/scripts/lib/low-priority.sh" bash -c 'sleep 1; :' & p=$!; sleep 0.3
 case "$(ps -o args= -p $p)" in "bash -c sleep 1; :") ok "exec: the launcher's pid is the command's own" ;; *) bad "pid $p is $(ps -o args= -p $p)" ;; esac
 wait $p
 c=$(grep -c 'lib/low-priority.sh" bash "$M/' "$here/scripts/mission.sh"); [ "$c" = 3 ] && ok "mission.sh start (both) and amend launch low" || bad "mission.sh launches low: $c of 3"
-c=$(grep -c 'LOW_CMD(SHIP_CHECK)' "$here/scripts/landing-queue.mjs"); [ "$c" = 2 ] && grep -q 'bash scripts/lib/low-priority.sh ${command}; else nice -n 19 ionice -c3' "$here/scripts/landing-queue.mjs" && ok "the off-lease and door proofs run low (nice 19 + idle IO where the tree has no wrapper)" || bad "proofs low: $c of 2"
+# THREE PROOF SITES (lease-is-seconds): the off-lease line, the door, and the worker's own tree (prove).
+c=$(grep -c 'LOW_CMD(SHIP_CHECK)' "$here/scripts/landing-queue.mjs"); [ "$c" = 3 ] && grep -q 'bash scripts/lib/low-priority.sh ${command}; else nice -n 19 ionice -c3' "$here/scripts/landing-queue.mjs" && ok "the off-lease, door and worker proofs run low (nice 19 + idle IO where the tree has no wrapper)" || bad "proofs low: $c of 3"
 exit $fail
