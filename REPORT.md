@@ -293,6 +293,17 @@ it rebuilt the binary and the components for the merged tree and ran 66 other su
 fixture, `test-exec-timeout.lua` whose child could not run under that load); no row was skipped. As before, the
 one file's edit was set aside for the length of the run and restored before committing (the commit carries it).
 
+**One more merge, and one environment bug found by it.** `origin/main` moved again after the run (1ec07fec7, three release
+commits touching none of this branch's files), so the branch was merged onto it too - no conflict. Re-running the seven
+rows from inside a turn then turned six of them red with `land from a worker (WASM_AGENT_IN_TURN=1) is refused`: the
+fixture cleared only two of the five markers `scripts/landing-queue.mjs` refuses a land on (`WA_SESSION`,
+`WA_MISSION` and `WASM_AGENT_IN_TURN` survived), an environment the runner never meant to hand them - the one-file
+suite had the same two deletes, so this was not the split's doing. The fixture now clears all five and the cases that
+TEST a marker still set it per call. All seven rows are green on the merged tree: 25 + 39 + 24 + 28 + 16 + 17 + 53 =
+**202**. One caveat worth knowing when reading a row's count: without `cargo` on PATH the deploy row takes its own
+documented `SKIP` path and reports **18** checks instead of 28 (my first run in this session's shell did, because that
+shell had no toolchain on PATH); with `/home/victor/wasm-agent/toolchain/cargo/bin` on PATH it is 28.
+
 ## Appendix: all 202 checks
 
 Columns: seconds in the old file (its own delta), cumulative seconds, the row it lives in now, the check.

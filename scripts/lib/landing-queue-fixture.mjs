@@ -86,8 +86,16 @@ export function createQueueFixture({part}) {
   // (scripts/landing-queue.mjs, ship_checks_fixed).
   // The bound is judged strictly in the fixture (a loaded test machine must not stretch it) unless a case says otherwise.
   const ENV = {...process.env, WA_LANDING_QUEUE_LEDGER: LEDGER, WA_LANDING_FIXTURE: '1', WA_LANDING_OVERRUN_LOAD: '100000'};
+  // EVERY WORKER MARKER THE QUEUE REFUSES A LAND ON (scripts/landing-queue.mjs, LANE_MARKERS + WASM_AGENT_IN_TURN):
+  // the fixture is a lane, so it must look like one. Found the hard way on 01/12: the row was run inside a turn, the
+  // ambient WASM_AGENT_IN_TURN=1 survived (only two of the five were deleted), and `land` refused every case with
+  // "land from a worker ... is refused" - six rows red for an environment the runner never meant to hand them. The
+  // cases that TEST a marker set it explicitly per call, which still wins over this.
   delete ENV.WASM_AGENT_SESSION_ID;
   delete ENV.WA_SESSION_ID;
+  delete ENV.WA_SESSION;
+  delete ENV.WA_MISSION;
+  delete ENV.WASM_AGENT_IN_TURN;
   delete ENV.WA_LANDING_QUEUE_DIR;
 
   // THE FIXTURE IS THE LANE (Fable 26/11): `land` now needs the lane token, so this row's home holds one - what a real
