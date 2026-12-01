@@ -225,6 +225,13 @@ function commandStatus(options) {
   {
     const items = path.join(gitOk(canonical, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim(), 'wa-factory');
     const off = offLeaseStatus(db, items);
+    // THE LEASE MUST NEVER IDLE WHILE SHIPS WAIT (Fable 01/12).
+    if (!holder) {
+      const waitingRows = db.prepare("SELECT COUNT(*) n FROM queue WHERE state='waiting'").get().n;
+      const n = waitingRows + off.waiting;
+      const lastEnd = db.prepare('SELECT MAX(ended_at) t FROM queue').get().t;
+      if (n > 0 && lastEnd) { const idle = Math.max(0, now() - lastEnd); lines.push(`lease idle ${idle} s while ${n} wait (lease or off-lease)${idle > 60 ? ' - RED' : ''}`); }
+    }
     lines.push(`offlease: waiting ${off.waiting}, oldest ${off.oldest} s, last proof ${off.lastSeconds === null ? 'none' : `${off.lastSeconds} s`}; unaccounted paths (24 h): ${off.unaccounted.length}${off.unaccounted.length ? ` (${off.unaccounted.slice(0, 5).join(', ')}${off.unaccounted.length > 5 ? ', ...' : ''})` : ''}`);
   }
   {
@@ -356,7 +363,9 @@ function reexecFromMain({canonical, dir, db, id, tip, log}) {
 async function enqueueAndWait(options) {
   if (!options.branch) throw new QueueError('this command needs --branch <name>', 75, 'usage');
   const {repo, canonical, dir, db} = open(options);
-  const owner = resolveOwner(options);
+  // THE OWNER IS CHECKED WHEN THE LANDER STARTS (Fable 01/12): a lander that spent an hour proving its branch off the
+  // lease is still its owner - its own live process is the presence; re-asking the ledger here threw a green proof away.
+  const owner = options.ownerResolved || resolveOwner(options);
   const branch = options.branch;
   const log = options.log || say;
   // A claim that looks free may still be the residue of a lander that died between its merge and its
@@ -944,6 +953,7 @@ function commandClassify(options) {
 // THE HOLDER'S BOUND: twice the median checks phase of the last 20 landings that ran checks, capped at 900 s (Fable
 // 01/12), never under 120 s; 900 s until five landings have a measured checks phase. WA_LANDING_CHECKS_BOUND
 // (seconds) overrides it - the queue's own fixtures, and a person who says so.
+const OVERRUN_LOAD = Number(process.env.WA_LANDING_OVERRUN_LOAD || 12);
 export function checksBoundSeconds(db) {
   const forced = Number(process.env.WA_LANDING_CHECKS_BOUND || 0);
   if (forced > 0) return forced;
@@ -962,16 +972,25 @@ export function checksBoundSeconds(db) {
 // A BOUND IS A FACT, NOT A HOPE (Fable 01/12: #236 held the lease 3007 s under a lease that "expired in 1800s"):
 // with timeoutMs the command runs in its own process group, and past the bound the whole group is stopped (TERM,
 // then KILL 10 s later) and the result says overrun - never a verdict on the code.
-function captureCommand({cwd, command, log, env = process.env, echo = true, timeoutMs = 0}) {
+// The machine's 1-minute load, read where it is (law 7: a bound must not measure load).
+function load1() {
+  try { return Number(fs.readFileSync('/proc/loadavg', 'utf8').split(' ')[0]) || 0; } catch { return os.loadavg()[0] || 0; }
+}
+
+// extend(): asked when the timeout fires; a number of ms > 0 lets the run go on that much longer (once), 0 stops it.
+function captureCommand({cwd, command, log, env = process.env, echo = true, timeoutMs = 0, extend = null}) {
   return new Promise(resolve => {
     const child = spawn(command, {shell: true, cwd, env, detached: timeoutMs > 0});
-    let overrun = false, timer = null;
+    let overrun = false, timer = null, extended = null;
     if (timeoutMs > 0) {
-      timer = setTimeout(() => {
+      const fire = () => {
+        const more = !extended && extend ? Number(extend()) || 0 : 0;
+        if (more > 0) { extended = {at: Date.now(), load: load1()}; timer = setTimeout(fire, more); return; }
         overrun = true;
         try { process.kill(-child.pid, 'SIGTERM'); } catch {}
         setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }, 10000).unref();
-      }, timeoutMs);
+      };
+      timer = setTimeout(fire, timeoutMs);
     }
     let output = '';
     const take = chunk => { const text = chunk.toString(); output += text; if (echo) process.stdout.write(text); };
@@ -984,8 +1003,8 @@ function captureCommand({cwd, command, log, env = process.env, echo = true, time
     child.on('close', code => {
       if (timer) clearTimeout(timer);
       try { fs.writeFileSync(log, output, 'utf8'); } catch { /* the row carries it */ }
-      if (overrun) { resolve({code: 124, output, log, overrun: true}); return; }
-      resolve({code: code === null ? 126 : code, output, log});
+      if (overrun) { resolve({code: 124, output, log, overrun: true, extended}); return; }
+      resolve({code: code === null ? 126 : code, output, log, extended});
     });
   });
 }
@@ -1403,8 +1422,10 @@ async function offLeaseProof(options, {canonical, dir, db, owner, plan: doorPlan
   // THE PLAN BEFORE THE LEASE (Fable 01/12: four narrow ships waited behind one whole-suite proof to learn a plan that
   // takes seconds). The static door learned it on the same merge; a narrow ship that is not a landing-path ship goes
   // straight to the queue and never waits for the off-lease tree.
-  if (!forced && doorPlan && !doorPlan.startsWith('plan full') && !touchesTrainAlone(canonical, resolveCommit(canonical, 'origin/main'), options.branch)) {
-    say(`off the lease: ${options.branch} ${doorPlan} (learned at the door) - it runs on the lease`);
+  // Landing-path ships proved their own plan at the door; a forced re-entry with a narrow plan was stopped by load,
+  // not by its size (the bound now lets a loaded run go on) - neither waits behind whole-suite proofs (Fable 01/12).
+  if (doorPlan && !doorPlan.startsWith('plan full')) {
+    say(`off the lease: ${options.branch} ${doorPlan} (learned at the door)${forced ? ' - a narrow re-entry' : ''} - it runs on the lease`);
     return {action: 'narrow', plan: doorPlan};
   }
   const items = path.join(gitOk(canonical, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim(), 'wa-factory');
@@ -1532,7 +1553,7 @@ function runStaticChecks(tree) {
   }
   return {failed, ran, seconds: Math.round((Date.now() - started) / 1000)};
 }
-function staticDoor(options, {canonical, dir}) {
+function staticDoor(options, {canonical, dir, db = null, owner = null}) {
   if (process.env.WA_LANDING_STATIC_DOOR === '0') return;
   const items = path.join(dir, '..', 'wa-factory');
   fs.mkdirSync(items, {recursive: true});
@@ -1561,7 +1582,33 @@ function staticDoor(options, {canonical, dir}) {
         env: {...checksEnvironment(canonical), WA_SHIP_BASE: resolveCommit(canonical, 'origin/main')}});
       planLine = String(plan.stdout || '').split('\n').find(l => l.startsWith('plan ')) || null;
     }
-    if (!res.failed.length) { if (res.ran.length) say(`static door: ${res.ran.join(', ')} green on origin/main + ${options.branch} (${res.seconds}s)${planLine ? `; ${planLine}` : ''}`); return planLine; }
+    if (!res.failed.length) {
+      if (res.ran.length) say(`static door: ${res.ran.join(', ')} green on origin/main + ${options.branch} (${res.seconds}s)${planLine ? `; ${planLine}` : ''}`);
+      // A NARROW LANDING-PATH SHIP ARRIVES PROVEN ON ITS OWN PLAN (Fable 01/12): it runs that plan here, on the same
+      // merge, in minutes - never in the whole-suite line, which is for plan=full only.
+      // A forced re-entry (stopped at the holder's bound) proves its own narrow plan here the same way.
+      if (planLine && !planLine.startsWith('plan full') && db && (options.offLeaseForced || touchesTrainAlone(canonical, resolveCommit(canonical, 'origin/main'), options.branch))) {
+        const merged = resolveCommit(tree, 'HEAD');
+        const tip = resolveCommit(canonical, options.branch);
+        const started = Date.now();
+        const log = path.join(dir, `door-proof-${tip.slice(0, 12)}.log`);
+        say(`static door: ${options.branch} ${options.offLeaseForced ? 'ran past the holder bound' : 'touches the landing path'}; proving its own plan (${planLine}) here on ${merged.slice(0, 12)}`);
+        const run = spawnSync('bash', ['-c', `nice -n 10 ${SHIP_CHECK}`], {cwd: tree, encoding: 'utf8', timeout: 3600000, maxBuffer: 256 << 20,
+          env: {...checksEnvironment(canonical), WA_SHIP_BASE: resolveCommit(canonical, 'origin/main')}});
+        fs.writeFileSync(log, `${run.stdout || ''}${run.stderr || ''}`);
+        const took = Math.round((Date.now() - started) / 1000);
+        if (run.status === 0) {
+          const digest = treeDigest(canonical, merged).retest;
+          recordProof(db, {digest, tree: merged, by: owner.id, command: SHIP_CHECK, log: `door ${log}; exit 0 in ${took}s`});
+          logRow(db, 0, 'offlease-proven', JSON.stringify({branch: options.branch, tip, merged, digest, seconds: took, forced: false, at: 'door'}));
+          say(`static door: its own plan green in ${took}s; it goes to the lease proven`);
+        } else if (run.status === 1) {
+          logRow(db, 0, 'offlease-refused', JSON.stringify({branch: options.branch, tip, merged, exit: 1, seconds: took, log, at: 'door'}));
+          throw new QueueError(`checks_failed: at the door, ${SHIP_CHECK} on ${merged.slice(0, 12)} (origin/main + ${options.branch}) found a failure this branch adds (${took}s). Nothing was queued. Log ${log}`, 75, 'checks_failed');
+        } else say(`static door: its own plan exited ${run.status} (the machine, not the code) in ${took}s; the lease runs it`);
+      }
+      return planLine;
+    }
     const line = res.failed.map(f => `${f.name}: ${f.tail}`).join('; ');
     fs.appendFileSync(path.join(items, 'static-refusals.tsv'), `${now()}\t${options.branch}\t${res.failed.map(f => f.name).join(',')}\n`);
     throw new QueueError(`static_failed: ${options.branch} merged on origin/main fails a static check before it queues (${res.seconds}s, off the lease): ${line}. Nothing was queued.`, 75, 'static_failed');
@@ -1590,12 +1637,13 @@ async function commandLand(options) {
   if (!options.dryRun) requireTheLane('land', options);
   const {repo, canonical, dir, db} = open(options);
   const owner = resolveOwner(options);
+  options.ownerResolved = owner;
   // Before this lander touches anything: what did the LAST landing publish? Printed per target, with a
   // named warning row for each target it left uncovered - a lander that is about to make a commit
   // installable reads the standing fact first, and the row never blocks it.
   if (!options.resumeRow) {
     // STATIC FACTS ARE LEARNED AT THE DOOR (Fable 01/12: #242 held the lease 1944 s to learn orphan-tests).
-    const plan = options.dryRun ? null : staticDoor(options, {canonical, dir});
+    const plan = options.dryRun ? null : staticDoor(options, {canonical, dir, db, owner});
     await offLeaseProof(options, {canonical, dir, db, owner, plan});
   }
   const acquired = await enqueueAndWait(options);
@@ -1845,7 +1893,14 @@ async function commandLand(options) {
       let captured = await captureCommand({
         cwd: canonical, command: options.checks, env: checksEnvironment(canonical, shipEnv),
         log: path.join(dir, `checks-${merged.slice(0, 12)}.log`), timeoutMs: boundS * 1000,
+        // THE BOUND MUST NOT MEASURE LOAD (law 7, Fable 01/12): past the bound with load1 at or above OVERRUN_LOAD the
+        // run goes on to twice the bound, and the row says it was slow under load; below it, it is an overrun.
+        extend: () => load1() >= OVERRUN_LOAD ? boundS * 1000 : 0,
       });
+      if (captured.extended) {
+        say(`#${id} slow under load ${captured.extended.load.toFixed(1)}: past the ${boundS}s bound, allowed to ${2 * boundS}s`);
+        logRow(db, id, 'slow-under-load', JSON.stringify({load1: captured.extended.load, bound: boundS}));
+      }
       // The ship's own phases, in the queue's phases row (law 1: a record, not a parsed line).
       try { const sp = JSON.parse(fs.readFileSync(phasesFile, 'utf8')); for (const [k, v] of Object.entries(sp)) phases[`ship_${k}`] = Number(v) || 0; fs.rmSync(phasesFile, {force: true}); } catch {}
       if (captured.overrun) {
