@@ -136,6 +136,9 @@ basecommit=$(git rev-parse "$base") || { say "cannot resolve $base"; exit 1; }
 # measured confirmation of one red row cost 650 s + 1000 s of COLD builds of main. Warm, it is a row's own time.
 # A LOW RUN HAS ITS OWN BASE TREE (01/12: a keystone's door proof waited 13 min on this lock behind a worker's
 # 38-min base run). scripts/lib/low-priority.sh names ship-base-background; the lease holder keeps ship-base.
+# AND A TREE PER PROOF SLOT (amendment 01/12 16:00Z: an off-lease ship-check waited 40+ min on ship-base-background
+# while another slot's confirmation held it): the queue names ship-base-offlease-<slot>, ship-base-door and
+# ship-base-work (scripts/landing-queue.mjs), so two proofs never queue on one another about main.
 base_name="${WA_SHIP_BASE_NAME:-ship-base}"
 base_tree="$items/$base_name"
 exec 8>"$items/$base_name.lock"; flock 8
