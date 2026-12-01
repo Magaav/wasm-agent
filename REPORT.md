@@ -3,7 +3,8 @@
 Mission: find why the land fixture's `chmod +x` step fails in main-health's tree, fix the runner; get
 main-health's scratch homes out of the operator store. Base `origin/main` at `1ec07fec7`, work on
 `change/main-health-fixture-and-home` in this worktree. **One amendment was received and acted on in
-full: 2026-12-01T17:04:08Z** (the release cut's tree placement — see its own section below).
+full: 2026-12-01T17:04:08Z** (the release cut's tree placement) **and 2026-12-01T17:15:57Z** (the
+installed node running the runner's tree Lua) — each has its own section below.
 
 ## 1. The eight fixture rows: not the worktree — the disk cap read a filename as work
 
@@ -93,6 +94,27 @@ new cut is taken from main — the measurement above is what its row does with t
 sets, not a run of the new runner inside that tree; and no row in `scripts/` places scratch beside the tree
 while ignoring `WA_TEST_ROOT` (`grep` for a `dirname "$ROOT"`/default that does not consult it, plus the
 `.cjs`/`.mjs` rows, returns nothing), so the one export covers the class rather than this one row.
+
+## The second amendment (2026-12-01T17:15:57Z): the installed node ran the runner's tree Lua
+
+**Acted on.** `fresh-install` is red under `scripts/fast.sh` because the runner exports
+`WASM_AGENT_LUA_ROOT=<tree>` to every row, and the node the prover installs from a release then loads the
+TREE's Lua instead of the copy inside its own bundle. Reproduced first, on this tree before the fix:
+`WASM_AGENT_LUA_ROOT=$PWD bash scripts/test-fresh-install.sh` → **14 failed / 15 passed**, every failure
+`fresh-install: updater_not_current: fresh: the updater beside the binary does not answer 'already runs the
+newest published bundle' for v0.1.1-fixture` — the planner's measurement, on my tree.
+
+Fixed where the installed bytes are run, so it holds for every caller (a cut's own fresh step included, not
+just this row):
+
+* `scripts/verify-fresh-install.sh`: one named helper, `drop_developer_lua_root()` (`unset
+  WASM_AGENT_LUA_ROOT`), called inside every subshell that runs the INSTALLED node — `run_in_scratch`,
+  `build_field`, `version_line`, `probe_health` (`serve`/`/health`) and `updater_current`
+  (`wa update --check`, the one that was red).
+* `scripts/test-fresh-install.sh`: a new case, "1b", makes the whole proof **again** with
+  `WASM_AGENT_LUA_ROOT=$ROOT` exported and requires the fresh line, the updater line and exit 0 — so the
+  row now proves the prover is immune instead of merely happening to run without the variable. **This case
+  fails on the base** (it is the red reproduced above).
 
 ## 3. Rows that are not mine (and were not touched)
 
