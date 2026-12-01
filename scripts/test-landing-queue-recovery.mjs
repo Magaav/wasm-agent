@@ -11,7 +11,7 @@ import {spawnSync} from 'node:child_process';
 import {DatabaseSync} from 'node:sqlite';
 import {createQueueFixture, detachUnderWaCli} from './lib/landing-queue-fixture.mjs';
 
-detachUnderWaCli(import.meta.url);
+await detachUnderWaCli(import.meta.url);
 const fx = createQueueFixture({part: 'recovery'});
 const {WORK, ORIGIN, CANONICAL, SESSION, check, git, q, qJson, lander, release, fixture, branch, waitUntilFree} = fx;
 

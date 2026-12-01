@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createQueueFixture, detachUnderWaCli} from './lib/landing-queue-fixture.mjs';
 
-detachUnderWaCli(import.meta.url);
+await detachUnderWaCli(import.meta.url);
 const fx = createQueueFixture({part: 'lease'});
 const {CANONICAL, SESSION, OTHER, check, q, qJson, rowIdOf, lander, waitFor, release, fixture, branch} = fx;
 

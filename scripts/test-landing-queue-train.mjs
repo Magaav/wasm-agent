@@ -10,7 +10,7 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {createQueueFixture, detachUnderWaCli} from './lib/landing-queue-fixture.mjs';
 
-detachUnderWaCli(import.meta.url);
+await detachUnderWaCli(import.meta.url);
 const fx = createQueueFixture({part: 'train'});
 const {WORK, ORIGIN, CANONICAL, SESSION, check, git, q, qJson, rowIdOf, lander, waitFor, release, fixture, branch, waitUntilFree, endHolder} = fx;
 

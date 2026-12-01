@@ -12,7 +12,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {DEPLOY_WORKSPACES} from './lib/deploy-gate.mjs';
 import {createQueueFixture, detachUnderWaCli} from './lib/landing-queue-fixture.mjs';
 
-detachUnderWaCli(import.meta.url);
+await detachUnderWaCli(import.meta.url);
 const fx = createQueueFixture({part: 'deploy'});
 const {REPO, WORK, ORIGIN, CANONICAL, SESSION, check, git, q, rowIdOf, lander, waitFor, release, fixture, branch} = fx;
 

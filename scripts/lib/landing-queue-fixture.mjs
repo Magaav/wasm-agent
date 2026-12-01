@@ -44,14 +44,33 @@ function underWaCli() {
   }
   return null;
 }
-export function detachUnderWaCli(entryUrl) {
+// A DETACHED RUN STILL OWES THE RUNNER ITS VERDICT (measured 01/12). `setsid --fork` was called and the row exited on
+// its status line, which setsid prints at once: under a session the row reported "ok (50ms)" while the checks ran on in
+// a process fast.sh later killed as a leak (`fast: LEAK pid ... outlived its row and is stopped`) - a green row that had
+// proved nothing, and one that would have become seven. So the detached run writes its exit code where this process can
+// read it, and this process does not exit until it does.
+const STATUS_FILE = 'WA_LANE_TEST_STATUS';
+const STATUS_WAIT_MS = 900000; // longer than any row's own watchdog: a row that hangs is named by the runner, not here
+export async function detachUnderWaCli(entryUrl) {
   if (process.env.WA_LANE_TEST_DETACHED) return;
   const ancestor = underWaCli();
   if (!ancestor) return;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-lane-status-'));
+  const status = path.join(dir, `status-${process.pid}`);
   console.log(`landing queue: this run is under ${ancestor}, and a land refuses that; detaching once so the lane cases judge a real lane`);
-  const detached = spawnSync('setsid', ['--fork', process.execPath, fileURLToPath(entryUrl), ...process.argv.slice(2)],
-    {stdio: 'inherit', env: {...process.env, WA_LANE_TEST_DETACHED: '1'}});
-  process.exit(detached.status === null ? 1 : detached.status);
+  spawnSync('setsid', ['--fork', process.execPath, fileURLToPath(entryUrl), ...process.argv.slice(2)],
+    {stdio: 'inherit', env: {...process.env, WA_LANE_TEST_DETACHED: '1', [STATUS_FILE]: status}});
+  const deadline = Date.now() + STATUS_WAIT_MS;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(status)) {
+      const code = Number(fs.readFileSync(status, 'utf8').trim());
+      fs.rmSync(dir, {recursive: true, force: true});
+      process.exit(Number.isFinite(code) ? code : 1);
+    }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  console.error(`landing queue: the detached run never reported its verdict within ${STATUS_WAIT_MS / 1000}s; nothing was proved`);
+  process.exit(1);
 }
 
 // One fixture per row: everything a case may touch, and the six helpers every part used in the one file.
@@ -240,6 +259,11 @@ export function createQueueFixture({part}) {
       console.error(`${label}: FAILED after ${passed} checks: ${error.message}`);
       console.error(`fixture for diagnosis: ${WORK}`);
       process.exitCode = 1;
+    } finally {
+      // THE VERDICT THE DETACHING PROCESS WAITS FOR (see detachUnderWaCli): the row's exit code, written where the
+      // process that started the detached run can read it. Absent when nothing detached.
+      const status = process.env[STATUS_FILE];
+      if (status) { try { fs.writeFileSync(status, String(process.exitCode || 0)); } catch {} }
     }
   }
   return {REPO, CLI, SESSION, OTHER, WORK, ORIGIN, CANONICAL, SIDE, LEDGER, ENV, HOME_DIR, LANE_TOKEN,

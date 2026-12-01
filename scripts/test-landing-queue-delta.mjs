@@ -12,7 +12,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {compiledInput, treeDigest, CHECK_INPUTS, testRelevant} from './lib/landing-queue.mjs';
 import {createQueueFixture, detachUnderWaCli} from './lib/landing-queue-fixture.mjs';
 
-detachUnderWaCli(import.meta.url);
+await detachUnderWaCli(import.meta.url);
 const fx = createQueueFixture({part: 'delta'});
 const {REPO, WORK, ORIGIN, CANONICAL, SESSION, check, git, q, qJson, rowIdOf, lander, waitFor, release, fixture, branch, upstreamMove} = fx;
 
