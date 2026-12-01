@@ -2842,12 +2842,15 @@ impl.gate = function(run, options)
   -- the verdict line itself, and no row runs - the ~20-35 min a health-green cut used to spend re-proving what
   -- health had just proved on the same bytes. `--full` and `--checks` are a human asking for the rows anyway, so
   -- they override it, and a tree health never judged falls through to the loop below unchanged.
+  local health_keep_rows = nil
   if run.journal and run.journal.release and not options.full and not options.checks and not options.gate_full then
     local kept, why = M.health_gate_keep(run)
     local keep_commit = tostring(run.journal.tree_commit or "")
     local keep_tree = tostring(run.journal.tree_sha or "")
     if kept then
-      local checks = M.gate_checks(run, options)
+      -- ONLY WHAT HEALTH RAN IS KEPT (Fable's read, 01/12): a check health's full run does not execute is not
+      -- covered by its verdict, so it runs here even when the verdict is green (M.health_split).
+      local checks, not_covered = M.health_split(M.gate_checks(run, options))
       local rows = {}
       for _, check in ipairs(checks) do
         -- key = "" ON PURPOSE: M.gate_history only takes rows keyed by a check's own data, and a health keep is
@@ -2857,19 +2860,27 @@ impl.gate = function(run, options)
           tree_commit = keep_commit, tree_sha = keep_tree, key = "",
           kept = true, kept_from = "health", health = kept.verdict, health_commit = kept.commit }
       end
-      run.journal.gate = rows
       -- THE REDS AND THE REASON GO INTO THE JOURNAL, not only into a sentence (item 3 of the amendment): a reader
       -- can see what health waved through, how it was confirmed, and where the allow-list that made it acceptable
       -- lives. `hole` is recorded only when it was true - absent means every red WAS proven flaky alone.
       local keep_text = M.health_keep_text(kept)
       run.journal.gate_health = { commit = kept.commit, tree_sha = kept.tree_sha, verdict = kept.verdict,
-        reds = kept.reds, hole = kept.hole or nil, allow_file = kept.allow_file, why = keep_text, at = now() }
-      save(run)
+        reds = kept.reds, hole = kept.hole or nil, allow_file = kept.allow_file, why = keep_text, at = now(),
+        kept_checks = M.check_names(checks), runs_here = M.check_names(not_covered) }
       evidence(string.format("gate: KEPT - factory health judged %s green on this tree (%s): %s\n",
         tostring(kept.commit):sub(1, 12), keep_tree:sub(1, 12), tostring(kept.verdict)))
       evidence("gate: what the verdict rested on: " .. keep_text .. "\n")
-      return true, { detail = string.format("kept from factory health: %s judged '0 blocking green' on tree %s (%d check(s) not re-run); %s",
-        tostring(kept.commit):sub(1, 12), keep_tree:sub(1, 12), #rows, keep_text) }
+      if #not_covered == 0 then
+        run.journal.gate = rows
+        save(run)
+        return true, { detail = string.format("kept from factory health: %s judged '0 blocking green' on tree %s (%d check(s) not re-run); %s",
+          tostring(kept.commit):sub(1, 12), keep_tree:sub(1, 12), #rows, keep_text) }
+      end
+      evidence("gate: kept from health: " .. table.concat(M.check_names(checks), ", ") ..
+        "; health does not run, so they run here: " .. table.concat(M.check_names(not_covered), ", ") .. "\n")
+      health_keep_rows = {}
+      for _, row in ipairs(rows) do health_keep_rows[row.name] = row end
+      save(run)
     end
     evidence("gate: health did not keep it: " .. tostring(why) .. "\n")
   elseif run.journal and run.journal.release then
@@ -2964,7 +2975,11 @@ impl.gate = function(run, options)
       local found = history[check.name .. "\n" .. tree_sha]
       if found and tostring(found.row.key) == key and tostring(found.row.tree_sha) == tree_sha then older = found end
     end
-    if tree_commit ~= "" and prior and prior.ok == true and prior.retry == nil and not prior.vacuous
+    if health_keep_rows and health_keep_rows[check.name] then
+      rows[#rows + 1] = health_keep_rows[check.name]
+      run.journal.gate = rows
+      save(run)
+    elseif tree_commit ~= "" and prior and prior.ok == true and prior.retry == nil and not prior.vacuous
         and prior.tree_commit == tree_commit and prior.key == key then
       evidence(string.format("%s: kept - passed on %s with this command in an earlier attempt (%s test(s), %ss)\n",
         check.name, tree_commit:sub(1, 12), tostring(prior.tests or 0), tostring(prior.seconds or "?")))
@@ -3112,6 +3127,12 @@ impl.gate = function(run, options)
     run.journal.gate = rows
     save(run)
     end -- not kept
+  end
+  if health_keep_rows and run.journal.gate_health then
+    local gh = run.journal.gate_health
+    return true, { detail = string.format("kept from factory health: %s judged '0 blocking green' on tree %s (%s kept, not re-run); ran here because health does not run them: %s (all passed, weighted (%s)); %s",
+      tostring(gh.commit):sub(1, 12), tostring(gh.tree_sha):sub(1, 12), table.concat(gh.kept_checks or {}, ", "),
+      table.concat(gh.runs_here or {}, ", "), decorator ~= "" and decorator or "no weight available", tostring(gh.why)) }
   end
   return true, { detail = string.format("%d check(s) passed, weighted (%s)", #rows,
                   decorator ~= "" and decorator or "no weight available") }
@@ -6304,6 +6325,29 @@ end
 -- is named in this file, with its reason - a deliberate, reviewable statement in the repository, not a silence in
 -- a log. A verdict whose reds were really run alone (a/b with b>0) needs no entry: it proved them flaky.
 M.HEALTH_ALLOW_FILE = "scripts/factory-health-allow.txt"
+
+-- THE GATE CHECKS FACTORY HEALTH'S FULL RUN EXECUTES (Fable 01/12), the one table the keep reads. Health runs
+-- `bash scripts/fast.sh` whole: that IS the gate's `fast`, and fast.sh runs `check prompt-docs bash
+-- scripts/sync-prompt-docs.sh --check`, the gate's prompt-docs command byte for byte (a row holds both to it).
+-- Not here, so they run in the gate: codemode-component (test-codemode-component.sh; fast has only its .lua
+-- test), cargo-codemode (fast runs test-gate-cargo-codemode.sh, a test OF the script), cargo-wa-whatsapp (fast's
+-- crates run only when touched), discrimination (relative to a round; fast runs test-discriminates-test.mjs).
+M.HEALTH_RUNS = { fast = true, ["prompt-docs"] = true }
+
+-- <checks> -> covered, not_covered: the gate's checks split by M.HEALTH_RUNS, order kept.
+function M.health_split(checks)
+  local covered, rest = {}, {}
+  for _, check in ipairs(checks or {}) do
+    if M.HEALTH_RUNS[tostring(check.name)] then covered[#covered + 1] = check else rest[#rest + 1] = check end
+  end
+  return covered, rest
+end
+
+function M.check_names(checks)
+  local names = {}
+  for _, check in ipairs(checks or {}) do names[#names + 1] = tostring(check.name) end
+  return names
+end
 
 -- <text> -> name -> reason. One row per line; `#` starts a comment; anything after the name is the reason.
 function M.health_allow_list(text)

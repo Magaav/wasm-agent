@@ -10,5 +10,5 @@
 # One row per line: <row name>  [# reason]. A name with no reason is read as "no reason given".
 # Measured 01/12 (health 15:13Z, 644df553c598, 2 flaky): both rows below were waved through "alone 0/0", and the
 # v0.1.3 cut's own gate then stopped on fast-skip-count after 50 minutes.
-factory-locks     # the lock table's rows read the machine's own lock state; red in a full run, 0 rows alone: not the tree's bytes
-fast-skip-count   # the fast path's own skip counter: its row reads the runner's inventory, which differs between a full and a narrowed run
+factory-locks     # its narrow-plan row was refused narrow_under_suite_lock because main-health itself holds the suite lock while it runs; fixed on main in 6c109860 (#290) - remove this line once a green verdict exists on a tree that has it
+fast-skip-count   # refused(real_node_home): the health tree and the cut's tree live under ~/.wasm-agent, inside the operator store; runner placement bug, fix in main-health-fixture-and-home - remove this line when that lands

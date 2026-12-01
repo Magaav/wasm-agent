@@ -90,7 +90,10 @@ ok(kept == nil and contains(why, "no tree"), "a run that records no tree keeps n
 kept, why = land.health_gate_keep(run_of("k6", a, ta), "")
 ok(kept == nil, "an empty health log keeps nothing (a cut on a node health never ran still gates)", why)
 
--- ---------------------------------------------------------------- the gate RECORDS the keep and runs no check
+-- ---------------------------------------------------------------- the gate RECORDS the keep and runs no check health ran
+-- discrimination is not run by health's full run (M.HEALTH_RUNS), so the gate runs it: the fixture gives it a
+-- script that passes, so a row below can tell "ran here" from "kept from health".
+sh("mkdir -p " .. q(repo .. "/scripts") .. " && printf '#!/bin/bash\\necho discriminates-fixture\\nexit 0\\n' > " .. q(repo .. "/scripts/test-discriminates.sh"))
 local function gate_run(id, extra)
   land.exec("mkdir -p " .. q(land.run_dir(id) .. "/evidence"), "", 60)
   local journal = { run = id, release = true, repo = repo, tree = repo, tree_commit = b, tree_sha = tb,
@@ -106,12 +109,13 @@ ok(contains(result and result.detail, "kept from factory health"), "and says it 
 ok(contains(result and result.detail, A), "naming the commit health judged", result and result.detail)
 local rows = run.journal.gate or {}
 local asked = land.gate_checks(run, {})
-ok(#rows == #asked and #rows >= 1, "one row per check the plan asked for, none of them run", #rows .. " of " .. #asked)
-local every_kept = #rows > 0
+ok(#rows == #asked and #rows >= 1, "one row per check the plan asked for", #rows .. " of " .. #asked)
+local right = #rows > 0
 for _, row in ipairs(rows) do
-  if row.kept ~= true or row.kept_from ~= "health" then every_kept = false end
+  local from_health = row.kept == true and row.kept_from == "health"
+  if from_health ~= (land.HEALTH_RUNS[row.name] == true) then right = false end
 end
-ok(every_kept, "and every one of them is kept")
+ok(right, "a check health ran is kept from health; every other check ran here (none is kept from health)")
 ok(rows[1] and rows[1].kept == true and rows[1].kept_from == "health", "the row is marked kept, from health")
 ok(rows[1] and rows[1].health == green, "and carries the verdict line itself", rows[1] and rows[1].health)
 ok(rows[1] and tostring(rows[1].key) == "", "a health row has no suite identity, so no later run can inherit it as one")
@@ -268,5 +272,22 @@ ok(contains(shipped, "factory-locks") and contains(shipped, "fast-skip-count"),
   "and this repository's own allow-list names the two rows measured on 01/12")
 
 sh("rm -rf " .. q(repo))
+-- ONLY WHAT HEALTH RAN IS KEPT (Fable's read 01/12): of the six gate checks health's full run executes fast and
+-- prompt-docs; the other four run in the gate even when the verdict is green.
+do
+  local land_mod = dofile("lua/core/land.lua")
+  local six = {}
+  for _, n in ipairs({ "cargo-codemode", "cargo-wa-whatsapp", "codemode-component", "discrimination", "fast", "prompt-docs" }) do six[#six + 1] = { name = n } end
+  local covered, rest = land_mod.health_split(six)
+  local c, r = table.concat(land_mod.check_names(covered), ","), table.concat(land_mod.check_names(rest), ",")
+  ok(c == "fast,prompt-docs", "a green verdict keeps only the checks health ran: fast and prompt-docs", c)
+  ok(r == "cargo-codemode,cargo-wa-whatsapp,codemode-component,discrimination", "a check health does not run is run by the gate even when the verdict is green", r)
+  local fastsh = io.open("scripts/fast.sh"):read("a")
+  local pd
+  for _, check in ipairs(land_mod.DEFAULT_CHECKS or {}) do if check.name == "prompt-docs" then pd = check.command end end
+  ok(pd ~= nil and fastsh:find("check prompt-docs " .. pd, 1, true) ~= nil, "health's fast.sh runs the gate's prompt-docs command byte for byte, so keeping it is not a guess", pd)
+  local src = io.open("lua/core/land.lua"):read("a")
+  ok(src:find("if health_keep_rows and health_keep_rows[check.name] then", 1, true) ~= nil, "the gate loop takes a kept row from health and runs every other check")
+end
 print("release-gate-keeps-health: " .. n .. " checks, " .. failed .. " failed")
 os.exit(failed == 0 and 0 or 1)
