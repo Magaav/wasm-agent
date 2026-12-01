@@ -1709,6 +1709,32 @@ function commandRelease(options) {
   return {id: row.id, state};
 }
 
+// WITHDRAW IS A VERB, NOT A HAND EDIT (factory law 9, Fable 01/12). MEASURED 01/12: #227 (a health revert) was withdrawn
+// by an UPDATE on the queue's database, and that exposed a waiter that granted itself. A waiting row is ended here:
+// the lane (or its own owner) names the row and the evidence, the row becomes 'withdrawn' with a log row that names the
+// writer, and its lander - which re-reads its row on every pass - exits naming the state and is never granted. A row
+// that holds the lease is not a waiting row: it ends by its own refusal or by reconcile, never by a withdrawal.
+function commandWithdraw(options) {
+  requireTheLane('withdraw', options);
+  const {db} = open(options);
+  if (!options.id) throw new QueueError('withdraw needs --id <n>', 75, 'usage');
+  if (!options.evidence || String(options.evidence).trim().length < 8) {
+    throw new QueueError('withdraw needs --evidence saying why the row is no longer wanted (it is the record of the decision)', 75, 'evidence_required');
+  }
+  const row = db.prepare('SELECT * FROM queue WHERE id=?').get(Number(options.id));
+  if (!row) throw new QueueError(`no queue row #${options.id}`, 75, 'queue_row_missing');
+  if (row.state !== 'waiting') {
+    throw new QueueError(`not_waiting: #${row.id} is ${row.state}${row.state === 'granted' ? ' (it holds the lease: it ends by its own refusal, or by reconcile)' : `: ${row.reason || ''}`}; only a waiting row is withdrawn`, 75, 'not_waiting');
+  }
+  const writer = `${options.owner || process.env.WA_SESSION || 'unknown'} via landing-queue withdraw (pid ${process.pid}, ${hostName()})`;
+  const reason = `withdrawn: ${String(options.evidence).trim()}`;
+  const changed = db.prepare("UPDATE queue SET state='withdrawn', reason=?, ended_at=? WHERE id=? AND state='waiting'").run(reason, now(), row.id).changes;
+  if (!changed) throw new QueueError(`not_waiting: #${row.id} left the waiting state while it was being withdrawn`, 75, 'not_waiting');
+  logRow(db, row.id, 'withdrawn', `${reason}; by ${writer}; branch ${row.branch}, owner ${row.owner}`);
+  say(`#${row.id} withdrawn (${row.branch}): ${String(options.evidence).trim()}; its lander exits without the lease`);
+  return {id: row.id, state: 'withdrawn', reason};
+}
+
 // The one way a person ends a row the queue will not decide: an expired holder whose process still
 // runs, or a holder whose claim is contradicted by its lease. The evidence is required and logged;
 // with --force the row is ended even though its pid is alive, and the holder's own token check turns
@@ -1864,10 +1890,11 @@ async function main() {
   else if (command === 'preflight') result = await commandPreflight(options);
   else if (command === 'release') result = commandRelease(options);
   else if (command === 'reconcile') result = commandReconcile(options);
+  else if (command === 'withdraw') result = commandWithdraw(options);
   else if (command === 'classify') result = commandClassify(options);
   else if (command === 'baseline') result = commandBaseline(options);
   else if (command === 'history') result = commandHistory(options);
-  else throw new QueueError('usage: landing-queue.mjs status|acquire|pin|prune-pins|record|submit|land|preflight|release|reconcile|classify|baseline|history [options]', 75, 'usage');
+  else throw new QueueError('usage: landing-queue.mjs status|acquire|pin|prune-pins|record|submit|land|preflight|release|reconcile|withdraw|classify|baseline|history [options]', 75, 'usage');
   if (result && result.exit) process.exitCode = result.exit;
   // A preflight that ran the checks and found them red is the check's own result, not a refusal: exit 1
   // so a caller can tell it from `0 recorded` and from the named refusals (75) and lane errors (76).
