@@ -838,9 +838,10 @@ try {
     const landerB = lander(['land', '--branch', 'change/after-a', '--owner', SESSION, '--checks', 'echo fixture-checks-ran']);
     await waitFor(landerB, /enqueued/, 'B to enqueue while A is in its checks');
     await new Promise(resolve => setTimeout(resolve, 1500));
-    check('B\'s enqueue does not push A\'s merge while A\'s checks run', git(ORIGIN, 'rev-parse', 'refs/heads/main').trim() === originBeforeA,
-      `origin/main is ${git(ORIGIN, 'rev-parse', 'refs/heads/main').trim()}, A's merge is ${mergeA}`);
-    fs.writeFileSync(goA, 'go\n');
+    const originDuringA = git(ORIGIN, 'rev-parse', 'refs/heads/main').trim();
+    fs.writeFileSync(goA, 'go\n'); // release A before judging, so a red here never leaves A waiting forever
+    check('B\'s enqueue does not push A\'s merge while A\'s checks run', originDuringA === originBeforeA,
+      `origin/main is ${originDuringA}, A's merge is ${mergeA}`);
     await landerA.ended;
     check('A is refused by its checks', landerA.code === 75 && /checks_failed/.test(landerA.out), `code ${landerA.code}: ${landerA.out.slice(-1500)}`);
     check('...and its refusal proves the rollback', /rolled back to [0-9a-f]{12} \(HEAD == [0-9a-f]{12}, proven\)/.test(landerA.out), landerA.out);
