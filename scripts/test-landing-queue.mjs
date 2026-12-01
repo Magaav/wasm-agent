@@ -1316,14 +1316,20 @@ try {
     const proved = prove('change/prove', TREE, {STUB_SHIP_RUNS: runs, STUB_SHIP_BASES: bases});
     const provedOut = proved.stdout + proved.stderr;
     check('prove merges the main the branch would land on into the branch (job 1a)',
-      proved.status === 0 && /merged origin\/main [0-9a-f]{12} into the branch at [0-9a-f]{12} \(job 1a\)/.test(provedOut)
+      proved.status === 0 && /merged origin\/main [0-9a-f]{12} into the branch at [0-9a-f]{12}[^\n]*\(job 1a\)/.test(provedOut)
       && git(CANONICAL, 'rev-parse', 'change/prove').trim() !== beforeProve
       && /^merge origin\/main \([0-9a-f]{12}\) into change\/prove$/.test(git(CANONICAL, 'log', '-1', '--format=%s', 'change/prove').trim()), provedOut);
+    // AMENDMENT 2 (01/12 18:41Z): the merge reaches main, so it is authored and committed as the repository's own
+    // identity - the one the lander's commits have - never an invented one.
+    check('...and the merge commit carries the repository identity, author and committer (amendment 2)',
+      git(CANONICAL, 'log', '-1', '--format=%an|%ae|%cn|%ce', 'change/prove').trim()
+        === 'Magaav|73175452+Magaav@users.noreply.github.com|Magaav|73175452+Magaav@users.noreply.github.com',
+      git(CANONICAL, 'log', '-1', '--format=%an|%ae|%cn|%ce %s', 'change/prove').trim());
     check('...runs the ship check for its plan in the WORKER tree, at low priority (job 1b)',
       /plan narrow 1 row\(s\), running bash scripts\/ship-check.sh in .*worker-tree-prove at low priority/.test(provedOut)
       && runsOf(runs).length === 1 && fs.realpathSync(runsOf(runs)[0]) === fs.realpathSync(TREE), provedOut + JSON.stringify(runsOf(runs)));
     check('...in a base tree of its own, so no other proof slot can hold its red-row re-run (amendment 16:00Z)',
-      runsOf(bases).length === 1 && runsOf(bases)[0] === 'ship-base-work', JSON.stringify(runsOf(bases)));
+      runsOf(bases).length === 1 && runsOf(bases)[0] === 'ship-base-work-1', JSON.stringify(runsOf(bases)));
     check('...and records the proof for the merged tree (job 1d: the tree sha, written by the run)',
       /green in \d+s on origin\/main [0-9a-f]{12} \+ the branch/.test(provedOut)
       && qJson(['history', '--limit', '40']).some(e => { try { const f = JSON.parse(e.detail); return e.action === 'worker-proven' && f.branch === 'change/prove' && f.merged && f.base && f.digest; } catch { return false; } }), provedOut);
@@ -1353,7 +1359,7 @@ try {
       movedLand.status === 0 && /the worker's proof is for [0-9a-f]{12} and the branch has moved since - a commit after a proof voids it/.test(movedOut), movedOut);
     check('...the tree that lands is proven OFF the lease, not on it',
       runsOf(runs2).length === 2 && /door-proof-tree$/.test(runsOf(runs2)[1]) && !runsOf(runs2).some(dir => fs.realpathSync(dir) === fs.realpathSync(CANONICAL)), JSON.stringify(runsOf(runs2)) + movedOut);
-    check('...and the door re-proves it in a base tree of its own (amendment 16:00Z)', JSON.stringify(runsOf(bases2)) === JSON.stringify(['ship-base-work', 'ship-base-door']), JSON.stringify(runsOf(bases2)));
+    check('...and the door re-proves it in a base tree of its own (amendment 16:00Z)', JSON.stringify(runsOf(bases2)) === JSON.stringify(['ship-base-work-1', 'ship-base-door']), JSON.stringify(runsOf(bases2)));
 
     // (3) MAIN MOVES UNDER A PROOF: only what moved is proven again, in a proof tree, and the landing is still a merge.
     branch('change/prove-upstream', 'docs/prove-upstream.md', '# upstream\n');
@@ -1427,6 +1433,65 @@ try {
     check('a tree with no ship check is refused by name, before anything is merged',
       noShip.status === 75 && /prove_no_ship_check/.test(noShip.stdout + noShip.stderr) && git(CANONICAL, 'rev-parse', 'change/prove-noship').trim() === noShipTip,
       noShip.stdout + noShip.stderr);
+
+    // NO IDENTITY, NO MERGE (amendment 2): a repository with no configured identity refuses the proof, before any
+    // merge is made. Both configs are blanked for the length of one call, and restored at once.
+    branch('change/prove-noid', 'docs/prove-noid.md', '# no identity\n');
+    const TREE7 = path.join(WORK, 'worker-tree-noid');
+    git(CANONICAL, 'worktree', 'add', '-q', TREE7, 'change/prove-noid');
+    const noIdTip = git(CANONICAL, 'rev-parse', 'change/prove-noid').trim();
+    const blankHome = path.join(WORK, 'home-no-identity');
+    fs.mkdirSync(blankHome, {recursive: true});
+    let noId;
+    try {
+      git(CANONICAL, 'config', '--unset', 'user.name');
+      git(CANONICAL, 'config', '--unset', 'user.email');
+      noId = prove('change/prove-noid', TREE7, {HOME: blankHome, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null'});
+    } finally {
+      try { git(CANONICAL, 'config', 'user.name', 'Magaav'); } catch {}
+      try { git(CANONICAL, 'config', 'user.email', '73175452+Magaav@users.noreply.github.com'); } catch {}
+    }
+    check('a repository with no identity is refused by name, and nothing is merged',
+      noId.status === 75 && /prove_no_identity: .*has no identity configured/.test(noId.stdout + noId.stderr)
+        && git(CANONICAL, 'rev-parse', 'change/prove-noid').trim() === noIdTip,
+      noId.stdout + noId.stderr);
+
+
+    // A BOUND ON CONCURRENT PROVES (amendment 2): WA_PROVE_SLOTS at a time, a slot for each, its own base tree each,
+    // and a third prove that waits and says whose work it is waiting for. The stub holds until the test lets go.
+    {
+      const HOLD_STUB = '#!/usr/bin/env bash\nif [ "${1:-}" = --plan ]; then echo "plan narrow 1 row(s)"; exit 0; fi\necho "$PWD" >> "${STUB_SHIP_RUNS:-/dev/null}"\necho "${WA_SHIP_BASE_NAME:-}" >> "${STUB_SHIP_BASES:-/dev/null}"\ni=0; while [ ! -e "${STUB_PROVE_HOLD:-/nonexistent}" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done\necho "stub ship-check green"; exit 0\n';
+      const hold = path.join(WORK, 'prove-slot-hold');
+      const slotRuns = path.join(WORK, 'prove-slot-runs');
+      const slotBases = path.join(WORK, 'prove-slot-bases');
+      const slotEnv = {WA_PROVE_SLOTS: '2', STUB_PROVE_HOLD: hold, STUB_SHIP_RUNS: slotRuns, STUB_SHIP_BASES: slotBases};
+      const trees = [];
+      for (const n of ['1', '2', '3']) {
+        branch('change/slot-' + n, 'scripts/ship-check.sh', HOLD_STUB);
+        const tree = path.join(WORK, 'worker-tree-slot-' + n);
+        git(CANONICAL, 'worktree', 'add', '-q', tree, 'change/slot-' + n);
+        trees.push(tree);
+      }
+      const proves = ['1', '2', '3'].map((n, i) => lander(['prove', '--branch', 'change/slot-' + n, '--worktree', trees[i], '--owner', SESSION], slotEnv));
+      // Which of the three waits is a race, not a fact: wait for ANY of them to say it, so the row measures the
+      // bound and the line, not the scheduler.
+      let waited = '';
+      for (let i = 0; i < 600 && !waited; i++) {
+        const said = proves.find(p => /waiting for a prove slot/.test(p.out));
+        if (said) waited = said.out; else await new Promise(r => setTimeout(r, 100));
+      }
+      check('a third prove waits for a slot, one line, naming the two it waits for',
+        /waiting for a prove slot \(2 at a time\): change\/slot-\d \(pid \d+, \d+ s\), change\/slot-\d \(pid \d+, \d+ s\)/.test(waited), waited);
+      for (let i = 0; i < 120 && runsOf(slotRuns).length < 2; i++) await new Promise(r => setTimeout(r, 100));
+      check('...and only two ship checks run while both slots are taken', runsOf(slotRuns).length === 2, JSON.stringify(runsOf(slotRuns)));
+      fs.writeFileSync(hold, 'go');
+      for (const p of proves) await p.ended;
+      const slotNames = runsOf(slotBases);
+      check('...then all three run, each in the base tree of its slot',
+        proves.every(p => p.code === 0) && runsOf(slotRuns).length === 3
+          && slotNames.length === 3 && new Set(slotNames).size === 2 && slotNames.every(n => /^ship-base-work-[12]$/.test(n)),
+        proves.map(p => p.code).join(',') + ' ' + JSON.stringify(slotNames) + proves.map(p => p.out).join('\n'));
+    }
 
     // A DIRTY TREE HAS NO SHA TO PROVE: the proof names the tree, so uncommitted work is refused by name.
     fs.writeFileSync(path.join(TREE, 'docs/prove-dirty.md'), '# uncommitted\n');

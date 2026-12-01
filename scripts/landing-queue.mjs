@@ -1646,6 +1646,67 @@ function recordProveRound(db, row) {
 
 const proveSlug = branch => String(branch).replace(/[^a-z0-9]+/gi, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'branch';
 
+// THE REPOSITORY'S OWN IDENTITY (amendment 2, 01/12 18:41Z): the merge the worker makes reaches main, so it is
+// authored and committed as the lander's commits are - the configured user.name/user.email, never an invented one.
+function repoIdentity(canonical) {
+  const read = key => String(git(canonical, ['config', key]).stdout || '').trim();
+  return {name: read('user.name'), email: read('user.email')};
+}
+
+// A BOUND ON CONCURRENT PROVES (amendment 2). Five workers ending together meant five ship checks (some whole plans,
+// ~40 min each) on one node and every red one in ONE base tree. A prove takes one of WA_PROVE_SLOTS slots (default 2)
+// as a lease in <git dir>/wa-factory - the same primitive the off-lease line uses - and its base tree is the slot's
+// own (ship-base-work-<slot>). A prove that finds both taken waits, and says whose work it is waiting for.
+const proveSlots = () => Math.max(1, Number(process.env.WA_PROVE_SLOTS || 2) || 2);
+const proveSlotDir = items => path.join(items, 'prove-slots');
+const proveSlotFile = (items, slot) => path.join(proveSlotDir(items), `slot-${slot}.json`);
+
+// Who holds the slots, as a fact about live processes: a file names a holder only while its pid is alive.
+function proveSlotHolders(items, count) {
+  const holders = [];
+  for (let i = 1; i <= count; i++) {
+    let fact = null;
+    try { fact = JSON.parse(fs.readFileSync(proveSlotFile(items, i), 'utf8')); } catch { continue; }
+    const pid = Number(fact && fact.pid ? fact.pid : 0);
+    let alive = false;
+    try { if (pid > 0) { process.kill(pid, 0); alive = true; } } catch { alive = false; }
+    if (!alive) continue;
+    holders.push(`${fact.branch || 'unknown'} (pid ${pid}, ${Math.max(0, now() - Number(fact.since || now()))} s)`);
+  }
+  return holders;
+}
+
+async function takeProveSlot(items, branch) {
+  const count = proveSlots();
+  // A LEASE NEEDS ITS DIRECTORY: openDb does not create one, and a missing dir would make every tryLease answer
+  // 'held' - a prove that waits four hours for a slot nobody holds (measured while writing this).
+  fs.mkdirSync(path.join(items, 'leases'), {recursive: true});
+  fs.mkdirSync(proveSlotDir(items), {recursive: true});
+  const deadline = Date.now() + 4 * 3600 * 1000;
+  let said = false;
+  while (Date.now() < deadline) {
+    for (let i = 1; i <= count; i++) {
+      const lease = 'prove-slot-' + i;
+      if (!tryLease(items, 'prove-slot-' + i)) continue;
+      fs.writeFileSync(proveSlotFile(items, i), JSON.stringify({branch, pid: process.pid, since: now()}));
+      return {slot: i, lease, items};
+    }
+    if (!said) {
+      said = true;
+      const holders = proveSlotHolders(items, count);
+      say(`prove ${branch}: waiting for a prove slot (${count} at a time)${holders.length ? `: ${holders.join(', ')}` : ''}`);
+    }
+    await sleep(2000);
+  }
+  return null;
+}
+
+function releaseProveSlot(slot) {
+  if (!slot) return;
+  try { fs.rmSync(proveSlotFile(slot.items, slot.slot), {force: true}); } catch {}
+  releaseLease(slot.lease);
+}
+
 async function commandProve(options) {
   if (!options.branch) throw new QueueError('prove needs --branch <name> (the branch your worktree holds)', 75, 'usage');
   const {repo, canonical, dir, db} = open(options);
@@ -1676,70 +1737,86 @@ async function commandProve(options) {
   if (!fs.existsSync(path.join(worktree.path, 'scripts', 'ship-check.sh'))) {
     throw new QueueError('prove_no_ship_check: ' + worktree.path + ' has no scripts/ship-check.sh, so this tree has no plan to run. Nothing was proven, merged into the branch, enqueued or pushed.', 75, 'prove_no_ship_check');
   }
+  // NO IDENTITY, NO MERGE (amendment 2): the merge commit is a commit on main, and main's commits carry the
+  // repository's configured identity. Refused before anything is merged.
+  const identity = repoIdentity(canonical);
+  if (!identity.name || !identity.email) {
+    throw new QueueError('prove_no_identity: ' + canonical + " has no identity configured (user.name='" + identity.name + "', user.email='" + identity.email + "'), and the merge commit prove makes becomes a commit on main: it must carry it.\n  Set it: git -C " + canonical + " config user.name \"<name>\" && git -C " + canonical + " config user.email \"<address>\"\n  Nothing was merged, enqueued or pushed.", 75, 'prove_no_identity');
+  }
   const quiet = options.json ? () => {} : say;
-  // THE MAIN IT WOULD LAND ON (job 1a): fetched here, and merged INTO THE BRANCH, so the tree that is proven is the
-  // tree the queue will push - not the branch's tip on an older main.
-  spawnSync('git', ['-C', worktree.path, 'fetch', '-q', 'origin', 'main'], {encoding: 'utf8'});
-  const base = resolveCommit(canonical, 'origin/main');
-  if (!base) throw new QueueError('prove_base_unknown: origin/main does not resolve in ' + canonical + '; nothing was proven', 75, 'prove_base_unknown');
-  let head = tip;
-  const contains = spawnSync('git', ['-C', worktree.path, 'merge-base', '--is-ancestor', base, tip], {encoding: 'utf8'});
-  if (contains.status !== 0) {
-    const merge = spawnSync('git', ['-C', worktree.path, '-c', 'user.name=prove', '-c', 'user.email=prove@localhost',
-      'merge', '--no-ff', '--no-edit', '-q', '-m', 'merge origin/main (' + base.slice(0, 12) + ') into ' + branch, base], {encoding: 'utf8'});
-    if (merge.status !== 0) {
-      const conflicts = String(spawnSync('git', ['-C', worktree.path, 'diff', '--name-only', '--diff-filter=U'], {encoding: 'utf8'}).stdout || '').trim().split('\n').filter(Boolean);
-      spawnSync('git', ['-C', worktree.path, 'merge', '--abort'], {encoding: 'utf8'});
-      const rounds = recordProveRound(db, {action: 'worker-conflict', branch, tip, base, names: conflicts});
-      const not = conflicts.length ? conflicts.join(', ') : 'see git status';
-      throw new QueueError('prove_conflict: origin/main ' + base.slice(0, 12) + ' does not merge into ' + branch + ' (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ').'
-        + '\n  Yours to resolve, in ' + worktree.path + ': ' + not
-        + '\n  The merge was aborted and nothing was proven, enqueued, merged into main or pushed.', 75, 'prove_conflict');
+  const items = path.join(gitOk(canonical, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim(), 'wa-factory');
+  // A SLOT BEFORE THE WORK (amendment 2): the node proves WA_PROVE_SLOTS branches at a time, and a prove that has to
+  // wait says whose work it is waiting for.
+  const slot = await takeProveSlot(items, branch);
+  if (!slot) throw new QueueError('prove_no_slot: ' + branch + ' waited 4 h for one of ' + proveSlots() + ' prove slots on ' + canonical + '; nothing was merged, proven, enqueued or pushed (the holders are in ' + proveSlotDir(items) + ')', 75, 'prove_no_slot');
+  try {
+    // THE MAIN IT WOULD LAND ON (job 1a): fetched here, and merged INTO THE BRANCH, so the tree that is proven is the
+    // tree the queue will push - not the branch's tip on an older main.
+    spawnSync('git', ['-C', worktree.path, 'fetch', '-q', 'origin', 'main'], {encoding: 'utf8'});
+    const base = resolveCommit(canonical, 'origin/main');
+    if (!base) throw new QueueError('prove_base_unknown: origin/main does not resolve in ' + canonical + '; nothing was proven', 75, 'prove_base_unknown');
+    let head = tip;
+    const contains = spawnSync('git', ['-C', worktree.path, 'merge-base', '--is-ancestor', base, tip], {encoding: 'utf8'});
+    if (contains.status !== 0) {
+      const merge = spawnSync('git', ['-C', worktree.path, '-c', 'user.name=' + identity.name, '-c', 'user.email=' + identity.email,
+        'merge', '--no-ff', '--no-edit', '-q', '-m', 'merge origin/main (' + base.slice(0, 12) + ') into ' + branch, base], {encoding: 'utf8'});
+      if (merge.status !== 0) {
+        const conflicts = String(spawnSync('git', ['-C', worktree.path, 'diff', '--name-only', '--diff-filter=U'], {encoding: 'utf8'}).stdout || '').trim().split('\n').filter(Boolean);
+        spawnSync('git', ['-C', worktree.path, 'merge', '--abort'], {encoding: 'utf8'});
+        const rounds = recordProveRound(db, {action: 'worker-conflict', branch, tip, base, names: conflicts});
+        const not = conflicts.length ? conflicts.join(', ') : 'see git status';
+        throw new QueueError('prove_conflict: origin/main ' + base.slice(0, 12) + ' does not merge into ' + branch + ' (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ').'
+          + '\n  Yours to resolve, in ' + worktree.path + ': ' + not
+          + '\n  The merge was aborted and nothing was proven, enqueued, merged into main or pushed.', 75, 'prove_conflict');
+      }
+      head = gitOk(worktree.path, ['rev-parse', 'HEAD']).trim();
+      // The merge is a commit like any other: it carries the repository's identity, author and committer.
+      quiet('prove ' + branch + ': merged origin/main ' + base.slice(0, 12) + ' into the branch at ' + head.slice(0, 12) + ' as ' + identity.name + ' <' + identity.email + '> (job 1a)');
     }
-    head = gitOk(worktree.path, ['rev-parse', 'HEAD']).trim();
-    quiet('prove ' + branch + ': merged origin/main ' + base.slice(0, 12) + ' into the branch at ' + head.slice(0, 12) + ' (job 1a)');
-  }
-  // ITS OWN BASE TREE (amendment 01/12 16:00Z): a red proof re-runs its names on main in a tree no other slot
-  // writes, so a worker's proof never waits on the door's, the off-lease line's or the lease's base lock.
-  const env = {...checksEnvironment(canonical), WA_SHIP_BASE: base, WA_SHIP_BASE_NAME: 'ship-base-work'};
-  const planRun = spawnSync('bash', ['scripts/ship-check.sh', '--plan'], {cwd: worktree.path, encoding: 'utf8', timeout: 300000, env});
-  const planLine = String(planRun.stdout || '').split('\n').find(line => line.startsWith('plan ')) || '';
-  const failedFile = path.join(dir, 'prove-failed-' + proveSlug(branch) + '-' + head.slice(0, 12) + '.tsv');
-  const log = path.join(dir, 'prove-' + proveSlug(branch) + '-' + head.slice(0, 12) + '.log');
-  fs.rmSync(failedFile, {force: true});
-  // LOW PRIORITY (job 1b): the proof runs beside the lease and beside health, never in front of them.
-  quiet('prove ' + branch + '@' + head.slice(0, 12) + ': ' + (planLine || 'no plan') + ', running ' + SHIP_CHECK + ' in ' + worktree.path + ' at low priority');
-  const started = Date.now();
-  const captured = await captureCommand({cwd: worktree.path, command: LOW_CMD(SHIP_CHECK), log,
-    env: {...env, WA_SHIP_FAILED: failedFile, WA_SHIP_PHASES: path.join(dir, 'prove-phases-' + proveSlug(branch) + '.json')}});
-  const took = Math.round((Date.now() - started) / 1000);
-  const after = {head: gitOk(worktree.path, ['rev-parse', 'HEAD']).trim(), clean: gitOk(worktree.path, ['status', '--porcelain']).trim() === ''};
-  if (captured.code === 0 && (!after.clean || after.head !== head)) {
-    quiet('prove ' + branch + ': the tree moved under the run (' + after.head.slice(0, 12) + ', ' + (after.clean ? 'clean' : 'dirty') + '); no proof recorded');
-    return {ok: false, exit: 75, branch, tree: head, seconds: took, log, why: 'tree moved under the run'};
-  }
-  if (captured.code === 0) {
-    const digest = treeDigest(canonical, head).retest;
-    recordProof(db, {digest, tree: head, by: owner.id, command: SHIP_CHECK, log: 'prove ' + log + '; exit 0 in ' + took + 's'});
-    const rounds = recordProveRound(db, {action: 'worker-proven', branch, merged: head, base, seconds: took, plan: planLine, by: owner.id, digest});
-    const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': green in ' + took + 's on origin/main ' + base.slice(0, 12) + ' + the branch (' + (planLine || 'no plan') + '); the proof is for that tree, so a landing of this branch merges and pushes only (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ')';
-    quiet('  log ' + log);
-    return emit({ok: true, exit: 0, branch, tree: head, base, digest, plan: planLine, seconds: took, rounds, log, owned_by: owner.id}, options, line);
-  }
-  if (captured.code === 1) {
-    const names = readShipFailed(failedFile);
-    const rounds = recordProveRound(db, {action: 'worker-refused', branch, merged: head, base, seconds: took, plan: planLine, names: names.map(n => n.name), by: owner.id});
-    const rows = names.length ? names.map(n => '  red: ' + n.name + (n.section ? ' (' + n.section + ')' : '')).join('\n') : '  (no failing name was recorded; the log is ' + log + ')';
-    const needsHuman = rounds >= PROVE_ROUNDS_MAX();
-    const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': RED in ' + took + 's (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ')' + (needsHuman ? ' - NEEDS A HUMAN: this branch has spent its rounds' : ' - fix the rows below and prove again');
-    quiet(rows);
-    return emit({ok: false, exit: 1, branch, tree: head, base, seconds: took, rounds, needs_human: needsHuman, names: names.map(n => n.name), log}, options, line);
-  }
-  recordProveRound(db, {action: 'worker-unknown', branch, merged: head, base, seconds: took, exit: captured.code, plan: planLine, by: owner.id});
-  const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': ' + SHIP_CHECK + ' exited ' + captured.code + ' in ' + took + 's - the machine, not the code; nothing was proven (log ' + log + ')';
-  quiet(line);
-  return {ok: false, exit: 75, branch, tree: head, base, seconds: took, exit_code: captured.code, log};
+    // ITS OWN BASE TREE, PER SLOT (amendment 01/12 16:00Z, and amendment 2): a red proof re-runs its names on main in a
+    // tree no other slot writes, so a worker's proof never waits on the door's, the off-lease line's or another
+    // proof's base lock.
+    const env = {...checksEnvironment(canonical), WA_SHIP_BASE: base, WA_SHIP_BASE_NAME: 'ship-base-work-' + slot.slot};
+    const planRun = spawnSync('bash', ['scripts/ship-check.sh', '--plan'], {cwd: worktree.path, encoding: 'utf8', timeout: 300000, env});
+    const planLine = String(planRun.stdout || '').split('\n').find(line => line.startsWith('plan ')) || '';
+    const failedFile = path.join(dir, 'prove-failed-' + proveSlug(branch) + '-' + head.slice(0, 12) + '.tsv');
+    const log = path.join(dir, 'prove-' + proveSlug(branch) + '-' + head.slice(0, 12) + '.log');
+    fs.rmSync(failedFile, {force: true});
+    // LOW PRIORITY (job 1b): the proof runs beside the lease and beside health, never in front of them.
+    quiet('prove ' + branch + '@' + head.slice(0, 12) + ': ' + (planLine || 'no plan') + ', running ' + SHIP_CHECK + ' in ' + worktree.path + ' at low priority (prove slot ' + slot.slot + ' of ' + proveSlots() + ')');
+    const started = Date.now();
+    const captured = await captureCommand({cwd: worktree.path, command: LOW_CMD(SHIP_CHECK), log,
+      env: {...env, WA_SHIP_FAILED: failedFile, WA_SHIP_PHASES: path.join(dir, 'prove-phases-' + proveSlug(branch) + '.json')}});
+    const took = Math.round((Date.now() - started) / 1000);
+    const after = {head: gitOk(worktree.path, ['rev-parse', 'HEAD']).trim(), clean: gitOk(worktree.path, ['status', '--porcelain']).trim() === ''};
+    if (captured.code === 0 && (!after.clean || after.head !== head)) {
+      quiet('prove ' + branch + ': the tree moved under the run (' + after.head.slice(0, 12) + ', ' + (after.clean ? 'clean' : 'dirty') + '); no proof recorded');
+      return {ok: false, exit: 75, branch, tree: head, seconds: took, log, why: 'tree moved under the run'};
+    }
+    if (captured.code === 0) {
+      const digest = treeDigest(canonical, head).retest;
+      recordProof(db, {digest, tree: head, by: owner.id, command: SHIP_CHECK, log: 'prove ' + log + '; exit 0 in ' + took + 's'});
+      const rounds = recordProveRound(db, {action: 'worker-proven', branch, merged: head, base, seconds: took, plan: planLine, by: owner.id, digest});
+      const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': green in ' + took + 's on origin/main ' + base.slice(0, 12) + ' + the branch (' + (planLine || 'no plan') + '); the proof is for that tree, so a landing of this branch merges and pushes only (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ')';
+      quiet('  log ' + log);
+      return emit({ok: true, exit: 0, branch, tree: head, base, digest, plan: planLine, seconds: took, rounds, slot: slot.slot, log, owned_by: owner.id}, options, line);
+    }
+    if (captured.code === 1) {
+      const names = readShipFailed(failedFile);
+      const rounds = recordProveRound(db, {action: 'worker-refused', branch, merged: head, base, seconds: took, plan: planLine, names: names.map(n => n.name), by: owner.id});
+      const rows = names.length ? names.map(n => '  red: ' + n.name + (n.section ? ' (' + n.section + ')' : '')).join('\n') : '  (no failing name was recorded; the log is ' + log + ')';
+      const needsHuman = rounds >= PROVE_ROUNDS_MAX();
+      const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': RED in ' + took + 's (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ')' + (needsHuman ? ' - NEEDS A HUMAN: this branch has spent its rounds' : ' - fix the rows below and prove again');
+      quiet(rows);
+      return emit({ok: false, exit: 1, branch, tree: head, base, seconds: took, rounds, needs_human: needsHuman, names: names.map(n => n.name), slot: slot.slot, log}, options, line);
+    }
+    recordProveRound(db, {action: 'worker-unknown', branch, merged: head, base, seconds: took, exit: captured.code, plan: planLine, by: owner.id});
+    const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': ' + SHIP_CHECK + ' exited ' + captured.code + ' in ' + took + 's - the machine, not the code; nothing was proven (log ' + log + ')';
+    quiet(line);
+    return {ok: false, exit: 75, branch, tree: head, base, seconds: took, exit_code: captured.code, slot: slot.slot, log};
+  } finally { releaseProveSlot(slot); }
 }
+
 
 // ---- the train's helpers ------------------------------------------------------------------------------------------
 const TRAIN_MAX = Number(process.env.WA_LANDING_TRAIN_MAX || 6);
