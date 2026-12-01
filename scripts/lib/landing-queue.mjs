@@ -502,13 +502,29 @@ export function recoverUnpushed({canonical, db, apply = true, say = () => {}}) {
     return {action: 'refused', code: 'unpushed_canonical_dirty', ...detail,
       reason: `HEAD ${head.slice(0, 12)} is an unpushed landing merge of ${merge[1]} but the tree has ${dirt.count} uncommitted change(s): ${describeDirt(dirt)}`};
   }
-  // A merge is finished only when its landing DECIDED to push it. A landing that ended refused or abandoned
-  // decided the opposite (30/11: #176 abandoned with its checks never run, and this function pushed its merge
-  // at #177's acquire). Such a merge is rolled back below, never pushed.
+  // A MERGE IS FINISHED ONLY WHEN ITS LANDING DECIDED TO PUSH IT, AND ITS HOLDER IS GONE (Fable 01/12).
+  // Measured 30/11 23:50:14Z: #220's ENQUEUE pushed #219's merge while #219's checks were still running (its holder
+  // alive, its row granted); #219 was refused 351 s later, "rolled back" a tree whose merge was already on origin, and
+  // #220 then fast-forwarded onto it - a refused landing on main. Ten such pushes in the history, each one a merge
+  // published before its checks ended. So:
+  //   - a LIVE landing (its row still granted after reclaimPass) owns the tree: nothing is touched;
+  //   - a merge is pushed only when its row was RECLAIMED (the holder died) AND the row recorded `push-decided` for
+  //     exactly this commit - the decision commandLand writes after its checks and gates, immediately before its push;
+  //   - anything else (refused, abandoned, a reclaimed holder that died before deciding, no row at all) was never
+  //     decided: it is rolled back, and kept on a rescue ref.
   const last = db ? db.prepare('SELECT id, state FROM queue WHERE branch=? ORDER BY id DESC LIMIT 1').get(merge[1]) : null;
-  const decidedAgainst = last && ['abandoned', 'refused'].includes(last.state);
+  if (last && last.state === 'granted') {
+    return {action: 'none', live: true, branch: merge[1], ...detail,
+      reason: `HEAD ${head.slice(0, 12)} is the merge of #${last.id} (${merge[1]}), whose landing is still running: its holder owns the tree`};
+  }
+  const decided = Boolean(last && last.state === 'reclaimed' && db.prepare(
+    "SELECT 1 FROM log WHERE queue_id=? AND action='push-decided' AND detail=? LIMIT 1").get(last.id, head));
+  const decidedAgainst = !decided;
   if (!apply) return {action: decidedAgainst ? 'would_roll_back' : 'would_push', branch: merge[1], ...detail};
-  if (decidedAgainst) detail.push_error = `its landing #${last.id} ended ${last.state}, so the merge was never decided`;
+  if (decidedAgainst) {
+    detail.push_error = last ? `its landing #${last.id} ended ${last.state} without a recorded push decision for ${head.slice(0, 12)}, so the merge was never decided`
+      : `no landing row names ${merge[1]}, so nobody decided to push it`;
+  }
   const push = decidedAgainst ? {status: 1, stderr: detail.push_error} : git(canonical, ['push', 'origin', 'main']);
   if (push.status === 0) {
     const readback = gitOk(canonical, ['ls-remote', 'origin', 'refs/heads/main']).trim().split(/\s+/)[0];

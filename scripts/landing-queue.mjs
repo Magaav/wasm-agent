@@ -288,7 +288,7 @@ async function enqueueAndWait(options) {
   // push: reclaim the dead row first, then finish (or undo) the effect it left in the tree before the
   // dirty check reads it. Both are logged; neither is inferred from a timeout.
   reclaimPass(db, dir);
-  const recovery = recoverUnpushed({canonical, db, apply: true, say: log});
+  const recovery = fs.existsSync(stuckFile(dir)) ? {action: 'none'} : recoverUnpushed({canonical, db, apply: true, say: log});
   if (recovery.action === 'refused') {
     throw new QueueError(`${recovery.code}: ${recovery.reason}.\n`
       + `  The canonical checkout ${canonical} is not a landing's to finish: a person must decide whether that`
@@ -333,8 +333,13 @@ async function waitForLease({db, dir, id, lease, options}) {
   const log = options.log || say;
   const deadline = options.waitTimeout ? now() + Number(options.waitTimeout) : null;
   let announced = -1;
+  let saidStuck = false;
   for (;;) {
-    const granted = grantNext(db, dir);
+    // A STUCK QUEUE GRANTS NOTHING (Fable 01/12): a rollback that could not be proven leaves stuck.json, and until a
+    // person clears it every waiter keeps waiting - nobody is handed a tree whose state nobody can vouch for.
+    const stuck = fs.existsSync(stuckFile(dir)) ? fs.readFileSync(stuckFile(dir), 'utf8').trim() : '';
+    if (stuck && !saidStuck) { saidStuck = true; log(`#${id} waiting: the queue is STUCK and grants nothing: ${stuck}`); }
+    const granted = stuck ? null : grantNext(db, dir);
     const row = db.prepare('SELECT * FROM queue WHERE id=?').get(id);
     if (row.state !== 'waiting') break;
     const position = queuePosition(db, id);
@@ -1261,6 +1266,11 @@ async function commandLand(options) {
       headAt = resolveCommit(canonical, 'HEAD');
     }
     startedAt = headAt;
+    // THE BASE IS ORIGIN/MAIN AS FETCHED UNDER THE LEASE (Fable 01/12), and the merge starts from exactly it.
+    if (headAt !== upstream) {
+      finish('refused', `base_not_origin_main: HEAD ${headAt.slice(0, 12)} is not origin/main ${upstream.slice(0, 12)} after the catch-up`);
+      throw new QueueError(`base_not_origin_main: ${canonical} is at ${headAt.slice(0, 12)} and origin/main is ${upstream.slice(0, 12)}; a landing merges onto origin/main exactly (nothing was merged or pushed)`, 75, 'base_not_origin_main');
+    }
 
     // 2. What moved upstream while this row waited, and does it force a rerun? The digest decides;
     //    the classification explains it.
@@ -1405,17 +1415,17 @@ async function commandLand(options) {
         }
       }
       if (outcome.verdict !== 'pass') {
-        const rollback = git(canonical, ['reset', '--hard', headAt]);
+        const rollback = proveRollback(canonical, dir, db, id, headAt);
         const detail = describeRun(judged.run);
         if (outcome.verdict === 'environment') {
-          finish('refused', `environment_blocked: the checks could not run on ${merged.slice(0, 12)} (unchanged after a serial retry): ${outcome.why}; rolled back to ${headAt.slice(0, 12)}`);
+          finish('refused', `environment_blocked: the checks could not run on ${merged.slice(0, 12)} (unchanged after a serial retry): ${outcome.why}; rolled back to ${headAt.slice(0, 12)} (${rollback.line})`);
           throw new QueueError(`environment_blocked: ${outcome.why}.\n${detail}\n`
-            + `  This is the machine (fork/spawn limits), not a verdict on ${options.branch}: the merge was rolled back to ${headAt.slice(0, 12)} (reset ${rollback.status === 0 ? 'ok' : 'FAILED'}) and nothing was pushed. Retry the landing; no code change is needed. The check log is ${judged.log}.`,
+            + `  This is the machine (fork/spawn limits), not a verdict on ${options.branch}: the merge was rolled back to ${headAt.slice(0, 12)} (${rollback.line}) and nothing was pushed. Retry the landing; no code change is needed. The check log is ${judged.log}.`,
           75, 'environment_blocked');
         }
-        finish('refused', `checks_failed: ${outcome.verdict} on ${merged.slice(0, 12)}: ${outcome.why}; rolled back to ${headAt.slice(0, 12)}`);
+        finish('refused', `checks_failed: ${outcome.verdict} on ${merged.slice(0, 12)}: ${outcome.why}; rolled back to ${headAt.slice(0, 12)} (${rollback.line})`);
         throw new QueueError(`checks_failed: ${outcome.why}` + (outcome.baseline_environment && outcome.baseline_environment.length ? ` (main's own environment-only failures: ${outcome.baseline_environment.join(', ')})` : '') + `.\n${detail}\n`
-          + `  ${options.branch} is WORSE than main's baseline for check inputs ${treeDigest(canonical, upstream).retest.slice(0, 12)}: a failing name main does not fail, or a stricter section it passes. The merge was rolled back to ${headAt.slice(0, 12)} (reset ${rollback.status === 0 ? 'ok' : 'FAILED'}) and nothing was pushed. The check log is ${judged.log}.`,
+          + `  ${options.branch} is WORSE than main's baseline for check inputs ${treeDigest(canonical, upstream).retest.slice(0, 12)}: a failing name main does not fail, or a stricter section it passes. The merge was rolled back to ${headAt.slice(0, 12)} (${rollback.line}) and nothing was pushed. The check log is ${judged.log}.`,
         75, 'checks_failed');
       }
       say(`#${id} checks passed in ${took}s on ${merged.slice(0, 12)}: ${outcome.why}`);
@@ -1441,11 +1451,11 @@ async function commandLand(options) {
         say(`#${id} deploy gate ${check.state === 'ok' ? 'ok' : check.state.toUpperCase()}: ${check.name} - ${check.detail}`);
       }
       if (!gate.ok) {
-        const rollback = git(canonical, ['reset', '--hard', headAt]);
-        finish('refused', `undeployable: ${gate.why}; rolled back to ${headAt.slice(0, 12)}`);
+        const rollback = proveRollback(canonical, dir, db, id, headAt);
+        finish('refused', `undeployable: ${gate.why}; rolled back to ${headAt.slice(0, 12)} (${rollback.line})`);
         throw new QueueError(`undeployable: a deploy of this tree cannot work, and a landing is what makes a commit installable.\n${gate.why}\n`
           + `  These are the deploy's own preconditions (scripts/lib/deploy-gate.mjs): ${gate.checks.map(check => `${check.name}=${check.state}`).join(', ')}.\n`
-          + `  The merge was rolled back to ${headAt.slice(0, 12)} (reset ${rollback.status === 0 ? 'ok' : 'FAILED'}) and nothing was pushed. Fix it in ${options.branch} and land again.`,
+          + `  The merge was rolled back to ${headAt.slice(0, 12)} (${rollback.line}) and nothing was pushed. Fix it in ${options.branch} and land again.`,
         75, 'undeployable');
       }
       logRow(db, id, 'deploy-gate', gate.line);
@@ -1456,6 +1466,28 @@ async function commandLand(options) {
       return {id, granted: true, merged, pushed: false, gate};
     }
     heartbeat(db, id, lease);
+    // THE PUSH ADVANCES MAIN BY THIS LANDING ONLY (Fable 01/12): its first-parent line from origin/main is its own merge
+    // (or nothing, when the branch was already contained) - never a merge some other landing left in the tree - and
+    // origin/main is still the base this landing merged onto.
+    const remoteNow = gitOk(canonical, ['ls-remote', 'origin', 'refs/heads/main']).trim().split(/\s+/)[0];
+    const line = gitOk(canonical, ['rev-list', '--first-parent', `${upstream}..${merged}`]).trim().split('\n').filter(Boolean);
+    const ownOnly = merged === upstream ? line.length === 0 : (line.length === 1 && line[0] === merged);
+    // ...and no OTHER landing's merge rides along on the branch side: a branch cut from the canonical main while a
+    // landing held it carries that landing's unvetted merge (measured in the test of this rule). A branch's own merges
+    // of origin/main are not landing merges (their subject is git's, not `merge(<branch>): `), and are fine.
+    const foreign = gitOk(canonical, ['log', '--merges', '--format=%H %s', `${upstream}..${merged}`]).trim().split('\n').filter(Boolean)
+      .filter(entry => !entry.startsWith(merged) && /^[0-9a-f]+ merge\([^)]+\): /.test(entry));
+    if (remoteNow !== upstream || !ownOnly || foreign.length) {
+      const why = remoteNow !== upstream
+        ? `origin/main moved to ${String(remoteNow).slice(0, 12)} while this landing held the lease (its base is ${upstream.slice(0, 12)})`
+        : !ownOnly ? `the pushed range ${upstream.slice(0, 12)}..${merged.slice(0, 12)} has ${line.length} first-parent commit(s), not only this landing's merge`
+        : `the pushed range carries ${foreign.length} other landing merge(s) that origin/main does not have: ${foreign.map(entry => entry.slice(0, 12) + entry.slice(40, 100)).join('; ')} - ${options.branch} was cut from a canonical main a landing was holding; rebuild it from origin/main`;
+      const rollback = proveRollback(canonical, dir, db, id, headAt);
+      finish('refused', `push_range_foreign: ${why}; rolled back to ${headAt.slice(0, 12)} (${rollback.line})`);
+      throw new QueueError(`push_range_foreign: ${why}. Nothing was pushed; the merge was rolled back (${rollback.line}).`, 75, 'push_range_foreign');
+    }
+    // The decision, recorded before the effect: recovery finishes a dead holder's push only when this row exists.
+    logRow(db, id, 'push-decided', merged);
     const push = git(canonical, ['push', 'origin', 'main']);
     if (push.status !== 0) {
       finish('refused', `push_failed: ${String(push.stderr || '').trim().split('\n').slice(-3).join(' | ')}`);
@@ -1502,14 +1534,31 @@ async function commandLand(options) {
       if (!pushed && startedAt && head && head !== startedAt) {
         const keep = `refs/wa/abandoned/${head.slice(0, 12)}`;
         const kept = git(canonical, ['update-ref', keep, head]).status === 0;
-        const reset = git(canonical, ['reset', '--hard', startedAt]);
-        rollback = `; rolled back to ${startedAt.slice(0, 12)} (reset ${reset.status === 0 ? 'ok' : 'FAILED'}${kept ? `, merge kept on ${keep}` : ''})`;
+        const proof = proveRollback(canonical, dir, db, id, startedAt);
+        rollback = `; rolled back to ${startedAt.slice(0, 12)} (${proof.line}${kept ? `, merge kept on ${keep}` : ''})`;
       }
       finish('abandoned', `error: ${error.code || 'failed'}: ${String(error.message).split('\n')[0]}${rollback}`);
     }
     throw error;
   }
 }
+
+// A REFUSAL PROVES ITS ROLLBACK (Fable 01/12). "rolled back to <base>" was a sentence: the reset's status went only into
+// the thrown text, and nothing checked HEAD afterwards. Now the reset is followed by the fact - HEAD is the base and the
+// tree is clean - and a failed proof is STUCK: a stuck.json beside the queue, a log row, a loud line, and no grant to
+// anyone until a person puts the tree back and removes the file.
+function proveRollback(canonical, dir, db, id, to) {
+  const reset = git(canonical, ['reset', '--hard', to]);
+  const head = resolveCommit(canonical, 'HEAD');
+  const dirt = canonicalDirt(canonical);
+  if (reset.status === 0 && head === to && !dirt.dirty) return {ok: true, line: `HEAD == ${to.slice(0, 12)}, proven`};
+  const why = `rollback_unproven: #${id} reset to ${to.slice(0, 12)} ${reset.status === 0 ? 'ran' : 'FAILED'} and HEAD is ${head ? head.slice(0, 12) : 'unreadable'}${dirt.dirty ? ` with ${dirt.count} uncommitted change(s)` : ''}`;
+  fs.writeFileSync(stuckFile(dir), `${JSON.stringify({at: now(), id, to, head, why})}\n`);
+  logRow(db, id, 'stuck', why);
+  say(`STUCK: ${why}. The queue grants nothing until a person puts ${canonical} at ${to.slice(0, 12)} and removes ${stuckFile(dir)}`);
+  return {ok: false, line: `${why} - queue STUCK`};
+}
+const stuckFile = dir => path.join(dir, 'stuck.json');
 
 // ---- preflight ----------------------------------------------------------------------------------
 //
