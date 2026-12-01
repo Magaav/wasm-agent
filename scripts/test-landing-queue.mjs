@@ -857,6 +857,49 @@ try {
     check('...and origin/main still does not contain A\'s merge',
       spawnSync('git', ['-C', CANONICAL, 'merge-base', '--is-ancestor', mergeA, git(ORIGIN, 'rev-parse', 'refs/heads/main').trim()]).status === 1);
     check('...and its rollback is proven', /HEAD == [0-9a-f]{12}, proven/.test(rides.stderr + rides.stdout), rides.stdout + rides.stderr);
+    // BY FACT, NOT ONLY BY SUBJECT (Fable 01/12): the same unlanded merge under a reworded subject. The queue's log knows
+    // every merge it made by sha; the fixture records the reworded commit as A's merge, which is what the log would say
+    // had the queue written that subject itself.
+    const aId = Number((/#(\d+)/.exec(landerA.out) || [])[1]);
+    const parentsA = git(CANONICAL, 'rev-list', '--parents', '-n', '1', mergeA).trim().split(' ').slice(1);
+    const reworded = spawnSync('git', ['-C', CANONICAL, 'commit-tree', `${mergeA}^{tree}`, ...parentsA.flatMap(p => ['-p', p]), '-m', 'tidy docs'],
+      {encoding: 'utf8', env: {...process.env, GIT_AUTHOR_NAME: 'f', GIT_AUTHOR_EMAIL: 'f@x', GIT_COMMITTER_NAME: 'f', GIT_COMMITTER_EMAIL: 'f@x'}}).stdout.trim();
+    const fdb = new DatabaseSync(path.join(CANONICAL, '.git', 'wa-landing-queue', 'queue.sqlite'));
+    fdb.prepare("INSERT INTO log(at, queue_id, action, detail) VALUES (?, ?, 'merged', ?)").run(Math.floor(Date.now() / 1000), aId, reworded);
+    fdb.close();
+    git(CANONICAL, 'branch', '-f', 'change/rides-reworded', reworded);
+    const rides2 = q(['land', '--branch', 'change/rides-reworded', '--owner', SESSION, '--checks', 'echo fixture-checks-ran']);
+    check('a foreign merge with a reworded subject is still refused, by the queue\'s own record',
+      rides2.status === 75 && /push_range_foreign/.test(rides2.stdout + rides2.stderr) && new RegExp(`the queue's merge for #${aId}`).test(rides2.stdout + rides2.stderr), rides2.stdout + rides2.stderr);
+    check('...and origin/main still does not contain it',
+      spawnSync('git', ['-C', CANONICAL, 'merge-base', '--is-ancestor', reworded, git(ORIGIN, 'rev-parse', 'refs/heads/main').trim()]).status === 1);
+  }
+  // A ROW ENDED WHILE IT WAITED IS NEVER GRANTED (Fable 01/12; withdrawing #227 by hand showed it: the waiter left its
+  // loop and took the lease). A holder keeps the lease; two landers wait; the first one's row is withdrawn from outside.
+  // When the holder releases, the withdrawn lander exits naming its state, the NEXT waiter is granted and lands, and the
+  // withdrawn branch never reaches main.
+  {
+    const hold = lander(['acquire', '--branch', 'change/holds', '--owner', SESSION, '--wait-seconds', '60']);
+    const holdId = rowIdOf(await waitFor(hold, /GRANTED/, 'the fixture holder to be granted'));
+    branch('change/withdrawn-waiter', 'docs/withdrawn-waiter.md', '# withdrawn\n');
+    branch('change/next-waiter', 'docs/next-waiter.md', '# next\n');
+    const waiter = lander(['land', '--branch', 'change/withdrawn-waiter', '--owner', SESSION, '--checks', 'echo fixture-checks-ran']);
+    const waited = await waitFor(waiter, /#(\d+)[^\n]*waiting/, 'the first waiter to queue behind the holder');
+    const waiterId = Number(/#(\d+)[^\n]*waiting/.exec(waited)[1]);
+    const next = lander(['land', '--branch', 'change/next-waiter', '--owner', SESSION, '--checks', 'echo fixture-checks-ran']);
+    await waitFor(next, /#(\d+)[^\n]*waiting/, 'the second waiter to queue');
+    const wdb = new DatabaseSync(path.join(CANONICAL, '.git', 'wa-landing-queue', 'queue.sqlite'));
+    wdb.prepare("UPDATE queue SET state='withdrawn', reason='fixture: withdrawn from outside' WHERE id=?").run(waiterId);
+    wdb.close();
+    q(['release', '--id', String(holdId), '--result', 'abandoned', '--evidence', 'fixture holder done']);
+    await waiter.ended;
+    check('a waiter whose row was withdrawn exits naming the state, without the lease',
+      waiter.code === 75 && /ended while waiting: withdrawn/.test(waiter.out) && !/merged change\/withdrawn-waiter/.test(waiter.out), waiter.out);
+    await next.ended;
+    check('...the next waiter is granted and lands', next.code === 0, next.out);
+    check('...and the withdrawn branch never merges into main',
+      spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:docs/withdrawn-waiter.md']).status !== 0
+        && spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:docs/next-waiter.md']).status === 0);
   }
   // A GATE THAT CANNOT BE RUN IS UNKNOWN, NOT A DRIFTING PIN (28/11). The gate is executed from the CANONICAL
 // checkout (landing-queue.mjs runs `bash <canonical>/scripts/landing-component-gate.sh`), so the case is a

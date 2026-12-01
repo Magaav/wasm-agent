@@ -341,7 +341,14 @@ async function waitForLease({db, dir, id, lease, options}) {
     if (stuck && !saidStuck) { saidStuck = true; log(`#${id} waiting: the queue is STUCK and grants nothing: ${stuck}`); }
     const granted = stuck ? null : grantNext(db, dir);
     const row = db.prepare('SELECT * FROM queue WHERE id=?').get(id);
-    if (row.state !== 'waiting') break;
+    if (row.state !== 'waiting') {
+      // ONLY A GRANT ENDS THE WAIT WITH THE LEASE (01/12: withdrawing #227 by hand showed it). A row someone else
+      // ended while it waited (withdrawn, refused, abandoned) is over: until now the loop broke out and took the
+      // lease anyway, granting a row nobody granted.
+      if (row.state === 'granted') break;
+      log(`#${id} ended while waiting: ${row.state}${row.reason ? ` (${row.reason})` : ''}; nothing was granted`);
+      return {id, granted: false, state: row.state, exit: 75};
+    }
     const position = queuePosition(db, id);
     const holder = holderOf(db, dir);
     if (granted && granted.id === id) break;
@@ -1346,6 +1353,9 @@ async function commandLand(options) {
         throw new QueueError(`merge_failed: ${options.branch} onto ${upstream.slice(0, 12)}: ${String(merge.stderr || merge.stdout || '').trim().split('\n').slice(-3).join(' | ')}; the merge was aborted and main is unchanged`, 75, 'merge_failed');
       }
       merged = resolveCommit(canonical, 'HEAD');
+      // The fact the push check reads (Fable 01/12): every merge the queue makes is recorded by sha, so a merge of a
+      // row that never landed is recognised whatever its subject says.
+      logRow(db, id, 'merged', merged);
       say(`#${id} merged ${options.branch} into main at ${merged.slice(0, 12)} (${rerun ? 'after a retest' : 'no rebase, no retest'})`);
     mark('merge');
     }
@@ -1475,13 +1485,22 @@ async function commandLand(options) {
     // ...and no OTHER landing's merge rides along on the branch side: a branch cut from the canonical main while a
     // landing held it carries that landing's unvetted merge (measured in the test of this rule). A branch's own merges
     // of origin/main are not landing merges (their subject is git's, not `merge(<branch>): `), and are fine.
-    const foreign = gitOk(canonical, ['log', '--merges', '--format=%H %s', `${upstream}..${merged}`]).trim().split('\n').filter(Boolean)
-      .filter(entry => !entry.startsWith(merged) && /^[0-9a-f]+ merge\([^)]+\): /.test(entry));
+    // Two signals, either refuses: the queue's own subject form, and the FACT - a commit in the range that the queue's
+    // log recorded as the merge of ANOTHER row whose landing did not land.
+    const inRange = gitOk(canonical, ['log', '--format=%H %P %s', `${upstream}..${merged}`]).trim().split('\n').filter(Boolean)
+      .map(entry => { const [sha, ...rest] = entry.split(' '); const parents = rest.filter(part => /^[0-9a-f]{40}$/.test(part)); return {sha, parents: parents.length, subject: rest.slice(parents.length).join(' ')}; });
+    const unlanded = sha => db.prepare("SELECT log.queue_id AS id, queue.state AS state FROM log JOIN queue ON queue.id = log.queue_id WHERE log.action='merged' AND log.detail=? AND log.queue_id<>? AND queue.state<>'landed' LIMIT 1").get(sha, id);
+    const foreign = inRange.filter(commit => commit.sha !== merged).flatMap(commit => {
+      const fact = unlanded(commit.sha);
+      if (fact) return [`${commit.sha} (the queue's merge for #${fact.id}, which ended ${fact.state}) ${commit.subject}`];
+      if (commit.parents === 2 && /^merge\([^)]+\): /.test(commit.subject)) return [`${commit.sha} ${commit.subject}`];
+      return [];
+    });
     if (remoteNow !== upstream || !ownOnly || foreign.length) {
       const why = remoteNow !== upstream
         ? `origin/main moved to ${String(remoteNow).slice(0, 12)} while this landing held the lease (its base is ${upstream.slice(0, 12)})`
         : !ownOnly ? `the pushed range ${upstream.slice(0, 12)}..${merged.slice(0, 12)} has ${line.length} first-parent commit(s), not only this landing's merge`
-        : `the pushed range carries ${foreign.length} other landing merge(s) that origin/main does not have: ${foreign.map(entry => entry.slice(0, 12) + entry.slice(40, 100)).join('; ')} - ${options.branch} was cut from a canonical main a landing was holding; rebuild it from origin/main`;
+        : `the pushed range carries ${foreign.length} other landing merge(s) that origin/main does not have: ${foreign.map(entry => entry.slice(0, 12) + entry.slice(40, 140)).join('; ')} - ${options.branch} was cut from a canonical main a landing was holding; rebuild it from origin/main`;
       const rollback = proveRollback(canonical, dir, db, id, headAt);
       finish('refused', `push_range_foreign: ${why}; rolled back to ${headAt.slice(0, 12)} (${rollback.line})`);
       throw new QueueError(`push_range_foreign: ${why}. Nothing was pushed; the merge was rolled back (${rollback.line}).`, 75, 'push_range_foreign');
