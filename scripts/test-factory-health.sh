@@ -150,6 +150,17 @@ ok 'grep -qP "^\d+\t$z_tip\tmain red: z since ${z_prev:0:12}" "$ITEMS/health.stu
 land h13 g13; z3=$(g rev-parse HEAD)
 Z_ALONE=2 WA_HEALTH_MEASURE="$T/measure-z" WA_HEALTH_ROW="$T/row-z" bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$T/out" 2>&1
 ok 'grep -qP "^\d+\t$z3\tcould not run z alone" "$ITEMS/health.stuck" && ! grep -qP "\trequested\t$z3\t" "$ITEMS/artifacts.tsv"' 'a row that could not be run alone is STUCK, never read as red or green'
+# The real health_row_at (no seam): a check declared with an env prefix exists; a name fast.sh lacks is absent (3).
+( unset WA_HEALTH_ROW
+  R2="$T/hr-repo"; git init -q "$R2"; mkdir -p "$R2/scripts"
+  printf '%s\n' 'WA_BIN="$bin" check pref-row bash scripts/x.sh' '  check plain-row bash scripts/y.sh' > "$R2/scripts/fast.sh"
+  git -C "$R2" add -A; git -C "$R2" -c user.name=t -c user.email=t@t commit -qm r2
+  . "$ROOT/scripts/lib/health-row.sh"; W2="$T/hr-work"; mkdir -p "$W2"; c=$(git -C "$R2" rev-parse HEAD)
+  health_row_at "$R2" "$T/hr-tree" "$W2" "$W2/log" "$c" checks pref-row; a=$?
+  health_row_at "$R2" "$T/hr-tree" "$W2" "$W2/log" "$c" checks plain-row; b=$?
+  health_row_at "$R2" "$T/hr-tree" "$W2" "$W2/log" "$c" checks no-such-row; z=$?
+  echo "$a $b $z" > "$T/hr-rc" )
+ok '[ "$(cat "$T/hr-rc")" = "2 2 3" ]' "a check with an env prefix or plain is found (ran, no result: 2); a name fast.sh lacks is absent (3): $(cat "$T/hr-rc" 2>/dev/null)"
 # A row a landing ADDS (Fable 01/12; measured: test-low-priority made health STUCK for 1.7 h): absent at the previous
 # tip is "new in this landing" - judged on the tip alone, bisected to the landing that added it, never STUCK.
 cat > "$T/measure-n" <<'EOF'

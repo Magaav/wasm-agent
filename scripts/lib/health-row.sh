@@ -12,7 +12,9 @@ health_row_at() {
   if [ -n "${WA_HEALTH_ROW:-}" ]; then $WA_HEALTH_ROW "$tree" "$2" "$3"; return; fi
   case "$2" in
     lua) [ -f "$tree/$3" ] || return 3 ;;
-    *) grep -qE "^[[:space:]]*check[[:space:]]+$3[[:space:]]" "$tree/scripts/fast.sh" 2>/dev/null || return 3 ;;
+    # `check <name>` anywhere on its line: rows are declared with env prefixes too (WA_BIN="$bin" check memory-setup-once ...;
+    # measured 01/12: the start-anchored form read that real row as absent, 3/3).
+    *) grep -qE "(^|[[:space:];&|])check[[:space:]]+$3([[:space:]]|$)" "$tree/scripts/fast.sh" 2>/dev/null || return 3 ;;
   esac
   : > "$work/rows"; : > "$work/checks"
   case "$2" in lua) echo "$3" > "$work/rows" ;; *) echo none > "$work/rows"; echo "$3" > "$work/checks" ;; esac
