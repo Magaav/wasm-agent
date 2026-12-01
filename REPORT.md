@@ -304,6 +304,11 @@ TEST a marker still set it per call. All seven rows are green on the merged tree
 documented `SKIP` path and reports **18** checks instead of 28 (my first run in this session's shell did, because that
 shell had no toolchain on PATH); with `/home/victor/wasm-agent/toolchain/cargo/bin` on PATH it is 28.
 
+The full narrowed run above belongs to `9957cd5d9` + `64d1b0366` (the amendment's merge). The two commits after
+it - the second merge and the fixture environment fix - touch only this mission's test files and this report, and on
+the tree they leave the seven rows were re-run green one by one (the list just above); the fast path's other 66 check
+rows and 71 Lua rows were not re-run for them.
+
 ## Appendix: all 202 checks
 
 Columns: seconds in the old file (its own delta), cumulative seconds, the row it lives in now, the check.
