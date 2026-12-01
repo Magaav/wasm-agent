@@ -11,6 +11,8 @@
 set -uo pipefail
 [ $# -gt 0 ] || { echo "usage: low-priority.sh <command...>" >&2; exit 2; }
 # Red rows re-run on main in a base tree of their own, never on the lease's (scripts/ship-check.sh, 01/12).
+# The node build lock is the lease's (scripts/factory-locks.tsv build-host, lease-only): low work never queues on it.
+export WA_BUILD_HOST_LOCK_HELD=1
 export WA_SHIP_BASE_NAME="${WA_SHIP_BASE_NAME:-ship-base-background}"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-${WA_LOW_JOBS:-4}}" WA_FAST_JOBS="${WA_FAST_JOBS:-${WA_LOW_JOBS:-4}}"
 # NO LOCK THE LEASE WAITS ON (01/12 10:01: #279 on the lease was refused "stalled" - its component build sat 900 s on

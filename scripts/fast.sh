@@ -1263,6 +1263,8 @@ check no-progress-watchdog bash scripts/test-no-progress-watchdog.sh
   check build-heartbeat bash scripts/test-build-heartbeat.sh
   # Everything beside the lease runs low: nice 19, idle IO, 4 jobs (Fable 01/12, load 28 on 16 cores).
   check low-priority bash scripts/test-low-priority.sh
+  # Every lock the factory takes is in scripts/factory-locks.tsv, with its rule (Fable 01/12: find them by reading).
+  check factory-locks node scripts/test-factory-locks.mjs
   # The gate's own cost, kept honest (change/gate-speed, 21/11): a NEW target dir is seeded from the
   # newest sibling for the same toolchain (a cold wa-host build measured 144 s, the same build seeded 61 s
   # / 64 s), and one heavy build runs at a time with a job cap. Both rows are seconds and self-contained:
