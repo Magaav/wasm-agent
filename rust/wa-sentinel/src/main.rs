@@ -213,6 +213,22 @@ fn request_lock_path() -> PathBuf {
     sentinel_dir().join("request.lock")
 }
 
+/// IS THIS STILL MY BOX? (factory law 3, Fable 01/12). MEASURED 01/12 01:28Z: a row started a watcher in a scratch home,
+/// its cleanup removed the home, and the watcher ran on for minutes - every tick's `stop_path()` goes through
+/// `sentinel_dir()`, which RECREATES the box, so a stop file could never be seen and nothing ended it. The watcher
+/// holds its lock file open; when the file at the lock's path is no longer that file (removed, or replaced by a new
+/// box), the box it was started for is gone and the watcher exits - without touching the path, so nothing is recreated.
+pub(crate) fn box_still_mine(lock: &std::fs::File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(held), Ok(now)) = (lock.metadata(), std::fs::metadata(path)) else { return false };
+        held.dev() == now.dev() && held.ino() == now.ino()
+    }
+    #[cfg(not(unix))]
+    { let _ = (lock, path); true }
+}
+
 fn open_lock(path: &Path) -> Result<std::fs::File> {
     Ok(std::fs::OpenOptions::new()
         .create(true)
@@ -3779,10 +3795,18 @@ fn watch() -> Result<()> {
         say("settled an unreported deploy left by the previous watcher (see sentinel.log: deploy-outcome)");
     }
     let mut swept = Instant::now();
+    let watched_lock = watcher_lock_path();
     if !load_triggers().is_empty() {
         say(&format!("triggers: {}", triggers_path().display()));
     }
     loop {
+        // First, and before anything that resolves the box (sentinel_dir() would recreate a removed one).
+        if !box_still_mine(&_watcher_lock, &watched_lock) {
+            intake_stop.store(true,std::sync::atomic::Ordering::Release);
+            let _=intake_thread.join();
+            say(&format!("my box is gone ({} is no longer the lock this watcher holds) - stopping", watched_lock.display()));
+            return Ok(());
+        }
         if stop_path().exists() || service_stopping() {
             intake_stop.store(true,std::sync::atomic::Ordering::Release);
             let _=intake_thread.join();

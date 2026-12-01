@@ -83,4 +83,22 @@ out=$(run "$F" "$W/other/wa-sentinel" stop); rc=$?
 [ "$rc" = 2 ] && printf '%s' "$out" | grep -q 'refused(foreign_home)' || FAIL "a second sentinel against a claimed fresh home must be refused: rc $rc: $out"
 ok "fresh home: the first caller claims it and a second sentinel is refused"
 
+# 4. A WATCHER WHOSE BOX IS REMOVED EXITS (law 3, 01/12): measured, a row removed its scratch home under a running
+# watcher, which ran on - every tick recreated the box, so a stop file could never be seen. The row starts one in a
+# fresh home, removes the home, and the watcher must be gone within the bound; the row's own cleanup stops it by the
+# pid it started, never by a pattern.
+B="$W/boxgone"; mkdir -p "$B"
+env -i PATH="$W/bin:/usr/bin:/bin" HOME="$B" WASM_AGENT_PORT=18977 WASM_AGENT_CLIENT_PORT=18978 WA_SENTINEL_AUTOSTART=0 WA_SENTINEL_SUPERVISOR=none \
+  WA_SENTINEL_UNIT=wa-sentinel-fixture.service "$COPY/wa-sentinel" watch > "$W/boxgone.log" 2>&1 &
+WPID=$!
+trap 'kill "$WPID" 2>/dev/null; rm -rf "$W"' EXIT
+for _ in $(seq 100); do [ -f "$B/.wasm-agent/sentinel/sentinel.pid" ] && break; kill -0 "$WPID" 2>/dev/null || break; sleep 0.1; done
+kill -0 "$WPID" 2>/dev/null || FAIL "the fixture watcher did not start: $(tail -3 "$W/boxgone.log")"
+rm -rf "$B"
+gone=no; for _ in $(seq 200); do kill -0 "$WPID" 2>/dev/null || { gone=yes; break; }; sleep 0.1; done
+[ "$gone" = yes ] || FAIL "a watcher whose box was removed is still running 20 s later (pid $WPID): $(tail -3 "$W/boxgone.log")"
+grep -q 'node on port 18977' "$W/boxgone.log" || FAIL "the fixture watcher did not watch its own port (never the live 8799): $(grep 'node on port' "$W/boxgone.log")"
+grep -q 'my box is gone' "$W/boxgone.log" || FAIL "the watcher exited without saying why: $(tail -3 "$W/boxgone.log")"
+ok "a watcher whose box is removed exits by itself and says why"
+
 echo "sentinel-foreign-home: $pass checks passed"
