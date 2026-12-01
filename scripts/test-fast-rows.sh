@@ -241,12 +241,22 @@ printf "full\trust/wa-operations-runner/src/operations.rs\tno row list covers it
 echo "# WHOLE SUITE: rust/wa-operations-runner/src/operations.rs" >&2
 exit 3
 ' > "$WORK/wide/scripts/required-rows.sh"
-wide_status=0; wa_fast_required_rows "$WORK/wide" "$WORK/wide.rows" "$WORK/wide.why" || wide_status=$?
+wide_status=0; wa_fast_required_or_alone "$WORK/wide" "$WORK/wide.rows" "$WORK/wide.why" || wide_status=$?
 [ "$wide_status" = 3 ] || fail "a ship's run lost the whole-suite answer of its diff: exit $wide_status"
-alone_status=0; WA_FAST_ALONE=1 wa_fast_required_rows "$WORK/wide" "$WORK/alone.rows" "$WORK/alone.why" || alone_status=$?
+alone_status=0; WA_FAST_ALONE=1 wa_fast_required_or_alone "$WORK/wide" "$WORK/alone.rows" "$WORK/alone.why" || alone_status=$?
 [ "$alone_status" = 0 ] && [ ! -s "$WORK/alone.rows" ] || fail "a run about named rows alone was widened by the diff: exit $alone_status, $(cat "$WORK/alone.rows")"
 printf 'scripts/test-a.lua\nscripts/test-b.lua\n' > "$WORK/request-named"
 named="$(wa_fast_row_merge "$WORK/request-named" "$WORK/alone.rows" 2>/dev/null)" || fail "the named request was refused after an alone answer"
 [ "$named" = "$(printf 'scripts/test-a.lua\nscripts/test-b.lua')" ] || fail "a named run did not run exactly its names: $named"
+ok
+# ...and the path-level wa_fast_required_rows (required-rows.sh's own) is untouched: its callers still get their answer.
+paths_report="$(wa_fast_required_rows lua/core/tools.lua 2>/dev/null)" || fail "wa_fast_required_rows lost its answer for one path"
+printf '%s\n' "$paths_report" | grep -qE '^row	scripts/test-' || fail "wa_fast_required_rows no longer names a row for lua/core/tools.lua: $paths_report"
+alone_paths="$(WA_FAST_ALONE=1 wa_fast_required_rows lua/core/tools.lua 2>/dev/null)" || fail "WA_FAST_ALONE broke the path-level answer"
+[ "$alone_paths" = "$paths_report" ] || fail "WA_FAST_ALONE changed the path-level answer"
+ok
+# A CONFIRMATION RUNS IN PARALLEL, CAPPED AT 4 (Fable 01/12): never WA_FAST_JOBS=1, never more than 4 at once.
+grep -q 'WA_FAST_ALONE=1 WA_FAST_JOBS=1' "$ROOT/scripts/ship-check.sh" && fail "ship-check's confirmation still runs one row at a time"
+grep -qE 'confirm_jobs=.*\[ "\$confirm_jobs" -gt 4 \].*confirm_jobs=4' "$ROOT/scripts/ship-check.sh" || fail "ship-check's confirmation is not capped at 4 jobs"
 ok
 echo "fast-rows ok ($checks checks)"
