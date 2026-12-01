@@ -43,6 +43,16 @@ g, x = err(a, green .. "\n" .. red)
 ok(not g and x.error == "release_commit_not_green" and tostring(x.observed):find("1 blocking green", 1, true), "the LAST verdict decides: a later red refuses", x and x.observed)
 g, x = err(a, red .. "\n" .. green)
 ok(g and x.sha == a and x.verdict == green, "a commit on main whose last verdict is '0 blocking green' is cut, and the verdict line is returned", x and (x.error or x.verdict))
+-- A FULLY CLEAN TIP (Fable 01/12 22:35Z; measured 6cb0f44c6c2e refused release_commit_not_judged): health's only
+-- line for it was "green on the full suite" - a verdict, green. A later red for that sha still wins; another sha's
+-- later verdict does not hide it.
+local clean = "2026-12-01T22:29:34Z factory-health: " .. A .. " green on the full suite: artifact requested for the release lane"
+g, x = err(a, red .. "\n" .. clean)
+ok(g and x.verdict == clean, "a commit whose last verdict is health's full-green line is cut", x and (x.error or x.verdict))
+g, x = err(a, clean .. "\n" .. red)
+ok(not g and x.error == "release_commit_not_green", "a later red for the same sha wins over the full-green line", x and x.error)
+g, x = err(a, clean .. "\nfactory-health: " .. b:sub(1, 12) .. " judged: 0 reverted, 0 not reverted, 0 flaky, 3 blocking green")
+ok(g and x.verdict == clean, "another sha's later verdict does not hide this sha's own", x and (x.error or x.verdict))
 -- The health log is read from <git dir>/wa-factory/health.log when no text is given.
 sh("mkdir -p '" .. repo .. "/.git/wa-factory' && printf '%s\\n' '" .. green .. "' > '" .. repo .. "/.git/wa-factory/health.log'")
 g, x = land.release_commit_check(repo, a)

@@ -90,6 +90,33 @@ ok(kept == nil and contains(why, "no tree"), "a run that records no tree keeps n
 kept, why = land.health_gate_keep(run_of("k6", a, ta), "")
 ok(kept == nil, "an empty health log keeps nothing (a cut on a node health never ran still gates)", why)
 
+-- A FULLY CLEAN TIP (Fable 01/12 22:35Z): health's only line for it was "green on the full suite" (no "judged:"
+-- line on that path until then) - measured: 6cb0f44c6c2e, the cut refused release_commit_not_judged. It is a green
+-- verdict with no red behind it: the gate keeps, with empty reds and no allow file.
+local clean = "2026-12-01T22:29:34Z factory-health: " .. C .. " green on the full suite: artifact requested for the release lane"
+local clean_log = red .. "\n2026-12-01T22:04:26Z factory-health: measuring " .. C .. " (previous " .. A .. ")\n" .. clean .. "\n" ..
+  "2026-12-01T22:29:34Z factory-health: " .. C .. ": no row turned red since " .. A .. "\n"
+ok(land.health_verdict(clean_log, C) == clean and land.health_is_green(clean), "a fully clean tip's full-green line is its verdict, and green")
+kept, why = land.health_gate_keep(run_of("k7", c, tc), clean_log)
+ok(kept and kept.commit == c and kept.verdict == clean and #(kept.reds or {}) == 0 and not kept.hole,
+  "a fully clean tip keeps the gate: empty reds and no hole, so no allow-list entry is needed",
+  why or (kept and ("commit " .. tostring(kept.commit) .. " verdict " .. tostring(kept.verdict) .. " reds " .. #(kept.reds or {}) ..
+    " hole " .. tostring(kept.hole) .. " allow " .. tostring(kept.allow_file))))
+kept, why = land.health_gate_keep(run_of("k8", c, tc), clean_log .. "2026-12-01T22:40:00Z factory-health: " .. C ..
+  " judged: 1 reverted, 0 not reverted, 0 flaky, 1 blocking green\n")
+ok(kept == nil, "a LATER red verdict for the same sha still wins over its full-green line", why)
+kept, why = land.health_gate_keep(run_of("k9", c, tc), clean_log .. "2026-12-01T22:50:00Z factory-health: " .. A ..
+  " judged: 0 reverted, 0 not reverted, 3 flaky, 2 blocking green\n")
+ok(kept and kept.commit == c, "another tip's later verdict does not hide this sha's own (the last line FOR THAT SHA decides)", why)
+-- THE FALLBACK SCAN TAKES EACH SHA'S LAST VERDICT, not any green line it ever had: with judged lines only, a green
+-- verdict for C followed by a red one for C must not keep the gate through the "another commit, same tree" scan.
+kept, why = land.health_gate_keep(run_of("k10", b, tc), "2026-12-01T20:00:00Z factory-health: " .. C ..
+  " judged: 0 reverted, 0 not reverted, 0 flaky, 0 blocking green\n2026-12-01T21:00:00Z factory-health: " .. C ..
+  " judged: 1 reverted, 0 not reverted, 0 flaky, 1 blocking green\n")
+ok(kept == nil, "a sha whose LAST verdict is red keeps nothing through the same-tree scan, whatever green it had before", kept and kept.verdict)
+ok(land.health_verdict_sha("factory-health: " .. C .. " green on the full suite: x") == nil,
+  "the full-green form counts only with health's timestamped prefix")
+
 -- ---------------------------------------------------------------- the gate RECORDS the keep and runs no check health ran
 -- discrimination is not run by health's full run (M.HEALTH_RUNS), so the gate runs it: the fixture gives it a
 -- script that passes, so a row below can tell "ran here" from "kept from health".
