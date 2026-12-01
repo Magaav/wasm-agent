@@ -464,19 +464,36 @@ fn agent_for_call(url: &str) -> Result<ureq::Agent, String> {
     Ok(crate::http_transport::agent(build_config(url, body)?))
 }
 
-/// The agent for one provider stream, with the caller's own deadline on the wait for a response
-/// and on the silence between body reads. A child still runs under its shutdown-aware transport.
-fn agent_for_stream(url: &str, first_response_seconds: u64) -> Result<ureq::Agent, String> {
+/// The agent for one provider stream: an idle bound on the silence between body reads, and the REQUEST's own
+/// deadline as the only total.
+///
+/// THE FIRST-RESPONSE DEADLINE BOUNDS THE HEADERS ONLY (mission body-timeout-never-ends-a-run, 01/12). This
+/// used to copy it into the body as well - `read.min(first_response_seconds)` reached
+/// `timeout_recv_body(Some(..))`, which ureq 3 reads as a TOTAL for the whole body, not as a per-read bound
+/// - so every chat-completions answer that talked for longer than its own first-token deadline (90 s + 1 s
+/// per 4k tokens of context over 32k: 96-120 s in the measured sessions) was cut mid-sentence with
+/// "timeout: receive body". The 29/11 fix (947a31327) removed that total from the SSE path only; this is the
+/// same transport for every streaming path, and the text it fails with names the bound and its owner.
+fn agent_for_stream(url: &str, first_response_seconds: u64, total_seconds: u64, owner: &str)
+    -> Result<(ureq::Agent, crate::http_transport::StreamControl), String> {
     let (_, read, respond) = http_timeouts();
-    let read = read.min(first_response_seconds.max(1));
-    let respond = respond.min(first_response_seconds.max(1));
-    let body = match crate::subagents::remaining_budget() {
-        Some(remaining) => remaining.as_secs().clamp(1, read.max(1)),
-        None => read,
+    let respond = match first_response_seconds {
+        0 => respond,
+        first => respond.min(first.max(1)),
     };
+    let idle = std::time::Duration::from_secs(read);
+    let asked = std::time::Duration::from_secs(total_seconds.max(1));
+    // A child's remaining budget IS the child's own deadline: it narrows the request, and the failure text
+    // says which of the two set the number, so a cut stream is never reported as the wrong owner's timeout.
+    let (total, owner) = match crate::subagents::remaining_budget() {
+        Some(remaining) if remaining < asked => (remaining.max(std::time::Duration::from_secs(1)),
+            format!("{owner} narrowed by a subagent's remaining budget")),
+        _ => (asked, owner.to_string()),
+    };
+    let config = config_builder_with(url, respond)?;
     // The same transport for a child and for this process (change/esc-stops-now): the provider read is
     // where a run waits longest, so it is the one that must be wakeable by whoever interrupts it.
-    Ok(crate::http_transport::agent(build_config_with(url, body, respond)?))
+    Ok(crate::http_transport::stream_agent(config, idle, total, owner))
 }
 
 /// Unified cancellation for the Lua loop: true when the current run or the
@@ -2901,13 +2918,20 @@ pub extern "C-unwind" fn http_stream(l: *mut LuaState) -> c_int {
     let headers_json = arg_string(l, 3).unwrap_or_else(|| "{}".into());
     let body = arg_string(l, 4).unwrap_or_default();
     let headers = parse_headers(&headers_json);
-    // An optional fifth argument names this call's own deadline: `{"first_response_seconds": N}`.
-    // Absent (the default for every other caller) keeps the process-wide timeouts exactly as they
-    // were, so a long streaming answer is never capped by a provider's choice to bound itself.
-    let first = arg_string(l, 5).and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    // An optional fifth argument names this call's own deadlines: `{"first_response_seconds": N}` bounds the
+    // wait for the response HEADERS, `{"seconds": N}` the whole request (the argument `host.http_sse` already
+    // takes). Absent, the headers keep the process-wide response deadline and the request keeps the same
+    // 3600 s default http_sse has - so a long streaming answer is never capped by a provider's choice to
+    // bound its own first byte.
+    let options = arg_string(l, 5).and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let first = options.as_ref()
         .and_then(|options| options.get("first_response_seconds").and_then(|value| value.as_u64()))
         .filter(|seconds| (1..=3600).contains(seconds))
         .unwrap_or(0);
+    let total_seconds = options.as_ref()
+        .and_then(|options| options.get("seconds").and_then(|value| value.as_u64()))
+        .filter(|seconds| (1..=86400).contains(seconds))
+        .unwrap_or(3600);
     // A CLI run has no SSE sink, so the deltas this call emits would be dropped. Hand them to the
     // interpreter instead: `wa_stream_event` (lua/core/cli_view.lua) turns each one into the event the
     // view already knows how to print. Same thread, same state, guarded against re-entry.
@@ -2915,7 +2939,7 @@ pub extern "C-unwind" fn http_stream(l: *mut LuaState) -> c_int {
         unsafe { call_lua_stream_event(l, payload) }
     });
     let _forwarding = crate::serve::forward_events_to(forwarder);
-    let outcome = stream_completion(l, &method, &url, &headers, &body, first);
+    let outcome = stream_completion(l, &method, &url, &headers, &body, first, total_seconds);
     match outcome {
         Ok(value) => push_json(l, &value),
         Err(error) => push_json(l, &json!({"error": error})),
@@ -2983,8 +3007,15 @@ pub extern "C-unwind" fn http_sse(l: *mut LuaState) -> c_int {
     }
     let _heartbeat = crate::serve::Heartbeat::start();
     let (_, read, _) = http_timeouts();
-    let total = std::time::Duration::from_secs(seconds as u64);
-    let total = crate::subagents::remaining_budget().map(|remaining| total.min(remaining)).unwrap_or(total);
+    // The caller's seconds are THIS request's own deadline (a stream has no shorter one), narrowed by a
+    // child's remaining budget - and the owner is named, because a failure that says "total 90 s" without
+    // saying who set 90 s is a riddle, not a report.
+    let asked = std::time::Duration::from_secs(seconds as u64);
+    let (total, total_owner) = match crate::subagents::remaining_budget() {
+        Some(remaining) if remaining < asked => (remaining.max(std::time::Duration::from_secs(1)),
+            format!("http_sse(seconds={seconds}) narrowed by a subagent's remaining budget")),
+        _ => (asked, format!("http_sse(seconds={seconds})")),
+    };
     let (_, _, respond) = http_timeouts();
     let config = match config_builder_with(&url, respond) {
         Ok(config) => config,
@@ -2996,7 +3027,7 @@ pub extern "C-unwind" fn http_sse(l: *mut LuaState) -> c_int {
         }
     };
     let (stream_agent, stream_control) = crate::http_transport::stream_agent(
-        config, std::time::Duration::from_secs(read), total);
+        config, std::time::Duration::from_secs(read), total, total_owner);
     let mut request = stream_agent.post(&url);
     for (key, value) in &headers {
         request = request.header(key, value);
@@ -3005,7 +3036,7 @@ pub extern "C-unwind" fn http_sse(l: *mut LuaState) -> c_int {
         Ok(response) => response,
         Err(error) => {
             crate::subagents::clear_active_socket();
-            push_json(l, &json!({"error": error.to_string(), "termination": "request_failed"}));
+            push_json(l, &json!({"error": stream_control.explain(error.to_string()), "termination": "request_failed"}));
             return 1;
         }
     };
@@ -3032,8 +3063,9 @@ pub extern "C-unwind" fn http_sse(l: *mut LuaState) -> c_int {
     crate::subagents::clear_active_socket();
     let mut value = match outcome {
         Ok((lines, termination)) => json!({"status": status, "lines": lines, "termination": termination}),
-        Err(failure) => json!({"error": failure.message, "termination": failure.termination,
-            "status": status, "lines": failure.lines}),
+        // The bound that fired, named (explain, http_transport.rs), on top of the transport's own words.
+        Err(failure) => json!({"error": stream_control.explain(failure.message),
+            "termination": failure.termination, "status": status, "lines": failure.lines}),
     };
     if let Some(limits) = limit_headers {
         value["limit_headers"] = limits;
@@ -3446,13 +3478,13 @@ fn stall_marker(error: &ureq::Error, first_response_seconds: u64) -> Option<Stri
 /// (subagents::register_active_socket -> shutdown_foreground_sockets). Leaving it registered after the
 /// call returns would hand the next Esc a pooled connection that is no longer this call's, so every
 /// exit - the answered one, the refused one and the cancelled one - goes through here.
-fn stream_completion(l: *mut LuaState, method: &str, url: &str, headers: &[(String, String)], body: &str, first_response_seconds: u64) -> Result<Value, String> {
-    let outcome = stream_completion_inner(l, method, url, headers, body, first_response_seconds);
+fn stream_completion(l: *mut LuaState, method: &str, url: &str, headers: &[(String, String)], body: &str, first_response_seconds: u64, total_seconds: u64) -> Result<Value, String> {
+    let outcome = stream_completion_inner(l, method, url, headers, body, first_response_seconds, total_seconds);
     crate::subagents::clear_active_socket();
     outcome
 }
 
-fn stream_completion_inner(l: *mut LuaState, method: &str, url: &str, headers: &[(String, String)], body: &str, first_response_seconds: u64) -> Result<Value, String> {
+fn stream_completion_inner(l: *mut LuaState, method: &str, url: &str, headers: &[(String, String)], body: &str, first_response_seconds: u64, total_seconds: u64) -> Result<Value, String> {
     use std::io::BufRead;
     let started = std::time::Instant::now();
     let mut ttft_ms: Option<u128> = None;
@@ -3467,7 +3499,11 @@ fn stream_completion_inner(l: *mut LuaState, method: &str, url: &str, headers: &
         crate::subagents::clear_active_socket();
         return Err("run_cancelled".into());
     }
-    let agent = if first_response_seconds > 0 { agent_for_stream(url, first_response_seconds)? } else { agent_for_call(url)? };
+    // ONE TRANSPORT FOR EVERY STREAM (mission body-timeout-never-ends-a-run, item 1): the same shutdown-aware
+    // agent `http_sse` reads over, so no streaming path hands ureq a total for the body. A caller that names
+    // no first-response deadline still gets the process-wide one for the headers.
+    let (agent, stream_control) = agent_for_stream(url, first_response_seconds, total_seconds,
+        &format!("http_stream(seconds={total_seconds})"))?;
     let mut request = agent.post(url);
     for (key, value) in headers {
         request = request.header(key, value);
@@ -3479,12 +3515,16 @@ fn stream_completion_inner(l: *mut LuaState, method: &str, url: &str, headers: &
         if run_cancel_requested() { return "run_cancelled".to_string(); }
         // Keep the transport's own words - the retry predicates and the failure layer match on them -
         // and add the stall marker only where it is true (stall_marker above).
-        match stall_marker(&error, first_response_seconds) {
+        let text = match stall_marker(&error, first_response_seconds) {
             Some(marker) => format!("{error}{marker}"),
             None => error.to_string(),
-        }
+        };
+        // ...and which bound fired, when one of this transport's own did (explain, http_transport.rs).
+        stream_control.explain(text)
     })?;
     let status = response.status().as_u16();
+    // Everything below is the body: from here the idle bound applies, and no total other than the request's.
+    stream_control.received_headers();
     if status != 200 {
         let retry_after = retry_after_ms(response.headers());
         let text = response.into_body().read_to_string().unwrap_or_default();
@@ -3532,7 +3572,7 @@ fn stream_completion_inner(l: *mut LuaState, method: &str, url: &str, headers: &
         // A cancelled run or child stops reading its provider stream at the next
         // chunk; a silent provider is woken by the socket shutdown the cancel path
         // performs. The read is bounded by the child's remaining budget through
-        // `agent_for_call`.
+        // `agent_for_stream`.
         if run_cancel_requested() {
             crate::subagents::clear_active_socket();
             return Err("run_cancelled".into());
@@ -3546,7 +3586,9 @@ fn stream_completion_inner(l: *mut LuaState, method: &str, url: &str, headers: &
                     crate::subagents::clear_active_socket();
                     return Err("run_cancelled".into());
                 }
-                return Err(error.to_string());
+                // Which bound ended the body travels with the error (explain, http_transport.rs): a reader
+                // can tell a stream that went quiet from one killed by a total below its own deadline.
+                return Err(stream_control.explain(error.to_string()));
             }
         };
         let Some(data) = line.trim().strip_prefix("data:") else { continue };
@@ -7224,7 +7266,7 @@ mod decision_stream_tests {
         // The events the reader emits are captured in this call's own sink, which is why the
         // assertion below sees them and an outer sink would not.
         let events = crate::serve::capture_events(|| {
-            *result.borrow_mut() = stream_completion(std::ptr::null_mut(), "POST", &format!("http://{address}/fixture"), &[], "{}", 0).unwrap();
+            *result.borrow_mut() = stream_completion(std::ptr::null_mut(), "POST", &format!("http://{address}/fixture"), &[], "{}", 0, 3600).unwrap();
         });
         server.join().unwrap();
         (result.into_inner(), events)
@@ -7542,7 +7584,7 @@ mod stream_tests {
         });
         let result = std::cell::RefCell::new(Value::Null);
         let events = crate::serve::capture_events(|| {
-            *result.borrow_mut() = stream_completion(std::ptr::null_mut(), "POST", &format!("http://{address}/fixture"), &[], "{}", 0).unwrap();
+            *result.borrow_mut() = stream_completion(std::ptr::null_mut(), "POST", &format!("http://{address}/fixture"), &[], "{}", 0, 3600).unwrap();
         });
         server.join().unwrap();
         (result.into_inner(), events)
@@ -8641,7 +8683,7 @@ mod tls_anchor_tests {
     /// transport. Both are built from the same config, and both must answer the same way.
     fn agents(url: &str) -> Vec<ureq::Agent> {
         vec![
-            agent_for_stream(url, 5).expect("the anchors this environment names"),
+            agent_for_stream(url, 5, 3600, "test").expect("the anchors this environment names").0,
             crate::http_transport::agent(build_config(url, 10).expect("the anchors this environment names")),
         ]
     }
@@ -8674,8 +8716,8 @@ mod tls_anchor_tests {
     fn a_broken_bundle_does_not_refuse_a_plain_http_request() {
         let _env = Env::set_text(wa_tls::CERT_FILE, "/nonexistent/wa-capabilities/typo.pem");
         let server = scratch::Server::start_plain();
-        let mut response = agent_for_stream(&server.url("/v1/messages"), 5)
-            .expect("a plain request needs no anchors")
+        let mut response = agent_for_stream(&server.url("/v1/messages"), 5, 3600, "test")
+            .expect("a plain request needs no anchors").0
             .get(&server.url("/v1/messages"))
             .call()
             .expect("the plain server answers");
@@ -8700,7 +8742,7 @@ mod tls_anchor_tests {
     #[test]
     fn a_broken_bundle_refuses_the_call_with_the_bundle_in_the_message() {
         let _env = Env::set_text(wa_tls::CERT_FILE, "/nonexistent/wa-capabilities/typo.pem");
-        let error = agent_for_stream("https://example.invalid/", 5)
+        let error = agent_for_stream("https://example.invalid/", 5, 3600, "test")
             .expect_err("a named source that cannot be read is not a fall back");
         assert!(error.contains("SSL_CERT_FILE"), "{error}");
         assert!(error.contains("typo.pem"), "{error}");
@@ -8710,7 +8752,134 @@ mod tls_anchor_tests {
         // already, and the anchors it was built with are the ones wa-tls gave at that moment.
         assert!(build_config("https://example.invalid/", 10).is_err());
         assert!(build_config_with("https://example.invalid/", 10, 5).is_err());
-        assert!(agent_for_stream("https://example.invalid/", 5).is_err());
+        assert!(agent_for_stream("https://example.invalid/", 5, 3600, "test").is_err());
+    }
+}
+
+/// THE STREAMING BODY'S BOUND, ON THE PROVIDER PATH ITSELF (mission body-timeout-never-ends-a-run, 01/12).
+///
+/// Two facts are pinned here, and the first one failed on the base:
+///
+///   * a body that is still TALKING outlives its own first-response deadline. `agent_for_stream` used to pass
+///     `read.min(first_response_seconds)` to ureq as `timeout_recv_body`, which ureq 3 reads as a TOTAL for the
+///     whole body - so a chat-completions answer longer than 90 s + 1 s per 4k tokens of context (96-120 s in
+///     the measured sessions) was cut mid-sentence while it was arriving perfectly well;
+///   * no streaming path (agent_for_stream, stream_completion_inner, http_sse) hands ureq a body total at all:
+///     the body is bounded by an idle read and by the request's own deadline, both owned by
+///     http_transport::StreamControl.
+#[cfg(test)]
+mod stream_body_bound_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    /// A server that answers the headers at once and then talks: one chunk every `gap`, `chunks` times.
+    fn talking_server(gap: Duration, chunks: usize) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut bytes = Vec::new();
+            let mut byte = [0u8];
+            while socket.read(&mut byte).unwrap_or(0) == 1 {
+                bytes.push(byte[0]);
+                if bytes.ends_with(b"\r\n\r\n") { break; }
+            }
+            if socket.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").is_err() { return; }
+            for _ in 0..chunks {
+                std::thread::sleep(gap);
+                if socket.write_all(b"3\r\nx\n\n\r\n").is_err() { return; }
+            }
+            let _ = socket.write_all(b"0\r\n\r\n");
+        });
+        (url, worker)
+    }
+
+    #[test]
+    fn a_talking_body_outlives_its_first_response_deadline() {
+        // 15 chunks, 100 ms apart: the body is still arriving well past the 1 s first-response deadline that
+        // used to bound the whole body. On the base this read failed with "timeout: receive body".
+        let (url, worker) = talking_server(Duration::from_millis(100), 15);
+        let (agent, control) = agent_for_stream(&url, 1, 3600, "test http_stream")
+            .expect("a loopback stream needs no anchors");
+        let response = agent.get(&url).call().expect("the headers arrive at once");
+        control.received_headers();
+        let mut body = String::new();
+        let read = std::io::BufReader::new(response.into_body().into_reader())
+            .read_to_string(&mut body)
+            .map_err(|error| control.explain(error.to_string()));
+        assert!(read.is_ok(), "a talking body must not be cut: {:?}", read.err());
+        assert_eq!(body, "x\n\n".repeat(15), "every chunk arrived");
+        worker.join().unwrap();
+    }
+
+    /// THE BASE'S OWN WIRING, EXECUTED HERE (item 4's "fails on the base", measured without a second build).
+    ///
+    /// This is byte-for-byte what the base did: take the smaller of the read timeout and the first-response
+    /// deadline, hand it to the config as `timeout_recv_body`, build the plain agent. Against a body that keeps
+    /// talking, that total is what ends the read - the measured "timeout: receive body" of 01/12. The row above
+    /// is the same stream through agent_for_stream and it completes; this one is the refusal it replaced.
+    #[test]
+    fn the_base_wiring_cuts_a_talking_body_at_its_first_response_deadline() {
+        let (url, worker) = talking_server(Duration::from_millis(100), 15);
+        let first_response_seconds = 1u64;
+        let read = http_timeouts().1.min(first_response_seconds);
+        let agent = crate::http_transport::agent(
+            build_config_with(&url, read, http_timeouts().2).expect("a loopback stream needs no anchors"));
+        let response = agent.get(&url).call().expect("the headers arrive at once");
+        let mut body = String::new();
+        let error = std::io::BufReader::new(response.into_body().into_reader())
+            .read_to_string(&mut body)
+            .expect_err("the base's body total ends a body that is still talking");
+        assert!(error.to_string().contains("receive body"), "{error}");
+        assert!(body.len() < "x\n\n".repeat(15).len(), "it was cut before the end: {} bytes", body.len());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_stream_that_talks_inside_its_request_deadline_finishes() {
+        // 8 chunks, 100 ms apart, under a 2 s request deadline and the same 1 s first-response deadline: the
+        // header deadline may not reach the body, and a stream still talking inside the request's own total is
+        // never cut.
+        let (url, worker) = talking_server(Duration::from_millis(100), 8);
+        let (agent, control) = agent_for_stream(&url, 1, 2, "test http_stream")
+            .expect("a loopback stream needs no anchors");
+        let response = agent.get(&url).call().expect("the headers arrive at once");
+        control.received_headers();
+        let mut body = String::new();
+        assert!(std::io::BufReader::new(response.into_body().into_reader())
+            .read_to_string(&mut body).is_ok());
+        assert_eq!(body, "x\n\n".repeat(8));
+        worker.join().unwrap();
+    }
+
+    /// The body of one top-level function in this file, from its `fn` line to the next one that starts in
+    /// column 0. A static row is enough here and it is cheap: the rule is "this call never appears in these
+    /// functions", and a runtime assertion on it would need a provider that stalls for a real 90 s.
+    fn function_body<'a>(source: &'a str, name: &str) -> &'a str {
+        let start = source.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("{name} is in this file"));
+        let rest = &source[start..];
+        let end = rest[1..].find("\nfn ").map(|offset| offset + 1).unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    #[test]
+    fn no_streaming_path_hands_ureq_a_total_for_the_body() {
+        let source = include_str!("host.rs");
+        for name in ["agent_for_stream", "stream_completion_inner", "http_sse"] {
+            let body = function_body(source, name);
+            assert!(!body.contains("timeout_recv_body"),
+                "{name} must not configure a body total: the body is bounded by the idle read and by the \
+                 request's own deadline (http_transport::StreamControl)");
+            assert!(!body.contains("build_config("),
+                "{name} must not build the config that carries a body total (build_config_with/stream_agent)");
+        }
+        // The one owner: the streaming agent is built by the shutdown-aware stream transport, which removes
+        // any body total a caller hands it.
+        assert!(function_body(source, "agent_for_stream").contains("http_transport::stream_agent"));
+        assert!(function_body(source, "http_sse").contains("http_transport::stream_agent"));
     }
 }
 
