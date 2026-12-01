@@ -235,7 +235,7 @@ function commandStatus(options) {
     // STATIC FACTS OFF THE LEASE: a lease spent learning one must stay 0.
     {
       const since = now() - 86400;
-      const onLease = db.prepare("SELECT COUNT(*) AS n FROM queue WHERE state='refused' AND reason LIKE 'static_failed%' AND ended_at>?").get(since).n;
+      const onLease = db.prepare("SELECT COUNT(*) AS n FROM queue WHERE state='refused' AND code='static_failed' AND ended_at>?").get(since).n;
       let atDoor = 0;
       try { atDoor = fs.readFileSync(path.join(dir, '..', 'wa-factory', 'static-refusals.tsv'), 'utf8').split('\n').filter(l => Number(l.split('\t')[0]) > since).length; } catch {}
       lines.push(`static: refused at the door (24 h) ${atDoor}; refused after holding the lease on a static check (24 h) ${onLease}${onLease ? ' - RED, must be 0' : ''}`);
@@ -1563,7 +1563,7 @@ async function commandLand(options) {
     mark('rest');
     logRow(db, id, 'phases', JSON.stringify(phases));
     const row = db.prepare('SELECT * FROM queue WHERE id=?').get(id);
-    db.prepare('UPDATE queue SET state=?, reason=?, ended_at=?, result=? WHERE id=?').run(state, reason, now(), extra.result || '', id);
+    db.prepare('UPDATE queue SET state=?, reason=?, ended_at=?, result=?, code=? WHERE id=?').run(state, reason, now(), extra.result || '', extra.code || (state === 'refused' ? String(reason).split(':')[0] : null), id);
     logRow(db, id, state, reason);
     clearHolder(dir, id);
     releaseLease(lease);
@@ -1706,7 +1706,7 @@ async function commandLand(options) {
         mark('checks');
         const rollback = proveRollback(canonical, dir, db, id, headAt);
         const line = st.failed.map(f => `${f.name}: ${f.tail}`).join('; ');
-        finish('refused', `static_failed on the lease (${st.seconds}s, before any suite): ${line}; rolled back (${rollback.line})`);
+        finish('refused', `static_failed on the lease (${st.seconds}s, before any suite): ${line}; rolled back (${rollback.line})`, {code: 'static_failed'});
         throw new QueueError(`static_failed: ${options.branch} on ${merged.slice(0, 12)}: ${line}; nothing was pushed (${rollback.line}).`, 75, 'static_failed');
       }
     }

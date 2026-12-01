@@ -278,6 +278,8 @@ CREATE TABLE IF NOT EXISTS queue(
   -- alone = 1: a train EJECTED this row (reach named it on a red train); it is never taken onto a train again and is
   -- judged by its own lone landing - only that run can refuse it (Fable 01/12).
   alone INTEGER NOT NULL DEFAULT 0,
+  -- code: the refusal's code (the QueueError code), so a count reads a field, never a sentence (law 1).
+  code TEXT,
   state TEXT NOT NULL, reason TEXT,
   lease TEXT NOT NULL, pid INTEGER NOT NULL, host TEXT NOT NULL, boot TEXT NOT NULL,
   base TEXT NOT NULL,
@@ -322,6 +324,7 @@ export function openQueue(dir) {
   if (!columns.includes('class')) db.exec("ALTER TABLE queue ADD COLUMN class TEXT NOT NULL DEFAULT 'feature'");
   if (!columns.includes('train')) db.exec('ALTER TABLE queue ADD COLUMN train INTEGER');
   if (!columns.includes('alone')) db.exec('ALTER TABLE queue ADD COLUMN alone INTEGER NOT NULL DEFAULT 0');
+  if (!columns.includes('code')) db.exec('ALTER TABLE queue ADD COLUMN code TEXT');
   return db;
 }
 

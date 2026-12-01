@@ -1132,7 +1132,10 @@ try {
     const holdId = rowIdOf(await waitFor(hold, /GRANTED/, 'the holder to be granted'));
     branch('change/reexec', 'scripts/reexec.sh', 'echo r\n');
     git(CANONICAL, 'checkout', '-q', 'main');
-    const w = lander(['land', '--branch', 'change/reexec', '--owner', SESSION, '--checks', 'echo fixture-checks-ran']);
+    // A SHIP (no --checks): after the re-exec its checks are main's scripts/ship-check.sh in the CANONICAL checkout,
+    // not anything next to the snapshot, which holds only the queue's code.
+    const shipRuns = path.join(WORK, 'reexec-ship-runs');
+    const w = lander(['land', '--branch', 'change/reexec', '--owner', SESSION], {STUB_SHIP_RUNS: shipRuns, STUB_PLAN: 'narrow 1 row(s)'});
     const wId = Number(/#(\d+)[^\n]*waiting/.exec(await waitFor(w, /#(\d+)[^\n]*waiting/, 'the waiter to queue'))[1]);
     // main's queue code moves: the queue's own files, one line different.
     const files = ['scripts/landing-queue.mjs', 'scripts/lib/landing-queue.mjs', 'scripts/lib/sqlite-lease.mjs', 'scripts/lib/ship-select.mjs', 'scripts/lib/deploy-gate.mjs', 'scripts/lib/landing-baseline.mjs'];
@@ -1148,6 +1151,8 @@ try {
     check('a waiter whose queue code moved on main re-executes before it can grant', /re-executing this lander/.test(w.out) && at('reexec') >= 0, w.out + JSON.stringify(h));
     check('...the grant is made by the new code, on the same row', at('granted') >= 0 && h.every(e => e.queue_id === wId) && h.filter(e => e.action === 'enqueued').length === 1 && /resumed by a re-executed lander/.test(w.out), JSON.stringify(h));
     check('...and it lands', w.code === 0 && /landed/.test(w.out), w.out);
+    const shipCwd = fs.existsSync(shipRuns) ? fs.readFileSync(shipRuns, 'utf8').trim().split('\n') : [];
+    check('...its ship check ran from the canonical checkout, after the re-exec', shipCwd.length >= 1 && shipCwd.every(d => fs.realpathSync(d) === fs.realpathSync(CANONICAL)), JSON.stringify(shipCwd));
     // Put main back to a tree without the queue's code, so the case below is not run by a snapshot.
     for (const f of files) fs.rmSync(path.join(CANONICAL, f), {force: true});
     git(CANONICAL, 'add', '-A'); git(CANONICAL, 'commit', '-q', '-m', 'fixture: no queue code on main again');
