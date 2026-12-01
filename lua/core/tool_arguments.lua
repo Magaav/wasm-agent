@@ -46,6 +46,13 @@ M.INTERNAL = {
   background = 'operation start priority flag, set by lua/core/tools.lua from code mode',
   -- `operation`'s own control flag: the kernel's control call (a catalogue probe), never a model's word.
   control = 'operation control call, sent by the kernel',
+  -- Where a peer call runs (mission remote-bash-runs-in-the-project): cwd_project is the directory the
+  -- CALLER means, written by lua/core/tools.lua peer_args_with_cwd, and cwd_source is the receiving node's own
+  -- name for the rule that answered it, written by lua/core/server.lua wa_peer_dispatch. Neither is a field of
+  -- bash or of operation start - both are the runtime's word ABOUT the call, and the peer consumes them
+  -- before dispatch, so a peer that reads them as unknown fields would be reading the runtime's own bookkeeping.
+  cwd_project = 'the directory a peer call means (lua/core/tools.lua peer_args_with_cwd)',
+  cwd_source = 'which rule chose a peer call directory (lua/core/server.lua wa_peer_dispatch)',
   -- The pending layer asks an await for the command's output in the same call (lua/core/codemode_pending.lua):
   -- the answer is the call's, not a field of the tool the model is naming.
   output = 'code-mode pending: ask the await for output (lua/core/codemode_pending.lua)',

@@ -32,6 +32,13 @@ M.KEEP = {
   operation_id = true, timeout_ms = true,
   stdout_truncated = true, stderr_truncated = true, output_truncated = true, output_complete = true,
   stdout_elided_bytes = true, stderr_elided_bytes = true, stdout_bytes = true, stderr_bytes = true,
+  -- WHERE IT RAN (mission remote-bash-runs-in-the-project, and point C of the bash contract): on a peer call
+  -- this is the one fact a caller cannot infer - the session's own directory is on ANOTHER machine - and
+  -- effective_cwd is the name the contract promised. cwd_source says WHICH rule chose it (explicit,
+  -- session_workspace, session_run, node, project_map, project_path), and cwd_note is the sentence a caller
+  -- acts on when the peer had no copy of the project. The local answer grows by the two short keys only;
+  -- scripts/test-peer-project-cwd.lua measures the bytes on both paths.
+  effective_cwd = true, cwd_source = true, cwd_note = true,
   -- Hints and refusals, which are what a caller acts on: the pointer to the omitted body, the Windows
   -- staged-script note ($0 is the file path), and the words every refusal carries.
   output_hint = true, staged_script_note = true,

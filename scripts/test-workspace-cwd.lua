@@ -27,7 +27,11 @@ local function dispatch(name,args,ctx) return tools.dispatch(memory,name,args,'m
 local ATTRIBUTION={'effective_cwd','cwd_requested','cwd_source','cwd','cwd_substitution','cwd_note','promoted'}
 local function attribution(r,ctx)
  if type(r)~='table' then return r end
- for _,key in ipairs(ATTRIBUTION) do if r[key]~=nil then return r end end
+ -- WHICH SHAPE IS THIS (mission remote-bash-runs-in-the-project, point C): a command's ANSWER now carries
+ -- effective_cwd and cwd_source - the one launch fact a caller cannot infer, and on a peer call the only
+ -- place it exists - so those two no longer prove an answer IS the record. cwd_requested and cwd are only
+ -- ever on the record, and a value that already is one (an await) has them.
+ if r.cwd_requested~=nil or r.cwd~=nil or r.cwd_substitution~=nil then return r end
  if type(r.operation_id)~='string' or r.error~=nil then return r end
  -- The TOOL, not host.operation: the record belongs to the session that started the work, and the tool
  -- is what stamps that session (a raw host.operation call is a sessionless caller and is refused by name).
@@ -42,8 +46,15 @@ local function verify(r,w,marker,requested,where,ctx)
  r=attribution(r,ctx)
  check(slim.operation_id~=nil,'a command answer names its operation record: '..json.encode(slim))
  -- The slim shape itself: the launch directory is on the record, not in the answer (mission slim-tool-results).
- check(slim.effective_cwd==nil and slim.cwd==nil and slim.cwd_requested==nil and slim.cwd_source==nil
-   and slim.timing==nil,'the answer a caller receives carries no launch directory and no timing: '..json.encode(slim))
+ -- WHERE IT RAN IS THE ONE LAUNCH FACT THE ANSWER KEEPS (mission remote-bash-runs-in-the-project, point C
+ -- of the bash contract): on a peer call the directory is on ANOTHER machine, so a caller cannot infer it,
+ -- while cwd (the path that was requested) and the substitution bookkeeping stay on the record. Measured
+ -- without it: a remote bash answered exit 0 and nothing said which tree it had run in.
+ -- A shape that is not a command's envelope (a refusal, a handle) is judged by the checks below it, not
+ -- here: this row asserts what a COMMAND's answer carries.
+ check(slim.error~=nil or (slim.effective_cwd~=nil and slim.cwd_source~=nil and slim.cwd==nil
+   and slim.cwd_requested==nil and slim.timing==nil),
+   'the answer a caller receives says where it ran and carries no timing: '..json.encode(slim))
  check(r.code==0 or r.ok==true,'actual process succeeded: '..json.encode(r))
  local pwd,git=tostring(r.stdout):match('([^\r\n]+)\r?\n([^\r\n]+)')
  -- pwd -W gives native paths under Git Bash; Unix uses pwd -P.

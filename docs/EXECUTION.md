@@ -163,10 +163,32 @@ operation receipts persist launch cwd. Bash and `operation start` select an omit
 cwd from the bound session before native spawn, including nested Bash in code mode.
 Explicit relative cwd is resolved under that binding; required bindings never use
 the legacy missing-directory fallback. `cwd_requested` retains the original tool
-request, `cwd_source` distinguishes `explicit`, `session_workspace` and `node`, and
-`effective_cwd` is the canonical **launcher** directory used by release fencing.
-A later shell `cd` is command behavior, not automatically observed cwd metadata.
-Missing/corrupt operation evidence fails visibly.
+request, `cwd_source` distinguishes `explicit`, `session_workspace`, `session_run`,
+`node`, and - on a call that crossed from another node - `project_map` or
+`project_path`, and `effective_cwd` is the canonical **launcher** directory used by
+release fencing. A later shell `cd` is command behavior, not automatically observed
+cwd metadata. Missing/corrupt operation evidence fails visibly.
+
+### A peer call's directory (remote bash and `operation start`)
+
+A call that crosses to another node runs under that node's synthetic `peer:<node_id>`
+session, which has no worktree there, so the caller's directory is a path on ANOTHER
+machine and is never applied blind. The rule on both sides is one sentence, owned by
+`lua/core/project_map.lua`: an explicit `cwd` is used as given on the peer; without
+one, the peer runs the call in ITS copy of the directory the caller means - its own
+mapping of that project, else a directory at the same path when one exists there -
+and otherwise in its own default directory. The answer always says which:
+`effective_cwd` is the directory that really ran, `cwd_source` is `explicit`,
+`project_map`, `project_path` or `node`, and when this node has neither copy
+`cwd_note` names the directory the caller meant plus both repairs (pass `cwd`, or map
+the project here). A read-only command inside the project is still a read, so it may
+travel in a `calls` batch with its project, one signed round trip.
+
+A mapping is a file the operator writes on the node that RUNS the work:
+`<data>/projects.json`, one JSON object from the caller's directory to that node's
+copy - `{"/home/victor/Work/colmeio": "/srv/colmeio"}`. A node that keeps the project
+at the same path needs no mapping. The record keeps `cwd_source`, so
+`operation {action:"status", id}` answers the rule after the fact.
 
 Release intent and outcome persist as `releasing`, `release_unknown`, or `released`.
 A lost removal receipt is reconciled against both the directory and Git registry.
