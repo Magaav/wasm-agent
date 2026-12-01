@@ -619,14 +619,8 @@ fast_components_prepare() {
   # rows' cargo tests use): a second target dir per worktree is what 13/11 left behind 73 of.
   # A timing file beside the build, so the summary can say what each component cost to compile.
   component_times="$work/component-times.tsv"; : > "$component_times" 2>/dev/null || true
-  # A BUILD IS NOT A STALL (01/12: two proofs refused "SHIP-FAIL stalled" after 900 s that were this silent component
-  # build, cold, queued behind another build at load 15+): one stdout line every WA_BUILD_HEARTBEAT_S while it runs.
-  comp_started=$(date +%s)
-  ( while sleep "${WA_BUILD_HEARTBEAT_S:-120}"; do echo "fast: components still building after $(( $(date +%s) - comp_started ))s (log: $log)"; done ) &
-  comp_hb=$!
   if WA_COMPONENTS_DIR="$(native "$cache/set")" WA_COMPONENT_BUILD_TIMINGS="$component_times" \
        bash scripts/build-components.sh $FAST_COMPONENT_NAMES >"$log" 2>&1; then comp_rc=0; else comp_rc=$?; fi
-  kill "$comp_hb" 2>/dev/null; wait "$comp_hb" 2>/dev/null
   if [ "$comp_rc" = 0 ]; then
     FAST_COMPONENT_SOURCE="$(native "$cache/set")"
     export FAST_COMPONENT_SOURCE
@@ -1108,28 +1102,13 @@ check() {
   if [ "$check_jobs" -le 1 ]; then check_now "$@"; return; fi
   check_seq=$((check_seq + 1)); local tag; tag=$(printf '%04d' "$check_seq")
   while [ "$(jobs -rp | wc -l)" -ge "$check_jobs" ]; do wait -n 2>/dev/null || break; done
-  printf '%s\n' "$1" > "$work/checks/$tag.name"
   ( ran=0 fails=0 skipped=0 envfails=0 failed_rows=""
     check_now "$@" > "$work/checks/$tag.out" 2>&1
     printf '%s\t%s\t%s\t%s\t%s\n' "$ran" "$fails" "$skipped" "$envfails" "$failed_rows" > "$work/checks/$tag.tally" ) &
   check_pending="$check_pending $tag"
 }
 check_drain() { # wait for the pool, then print each row's lines and add its counts, in listed order
-  local tag r f s e rows pool hb
-  # A POOLED CHECK IS NOT A STALL (01/12: sqlite-open-helper's door proof was refused "stalled" - the pool prints only
-  # when it drains, and test-landing-queue alone is ~530 s idle). While it drains, every WA_BUILD_HEARTBEAT_S (120)
-  # one line names the checks still running; a check that hangs is named, and the proof's own bound stops it.
-  pool=$(jobs -rp)
-  if [ -n "$pool" ]; then
-    ( started=$(date +%s)
-      while sleep "${WA_BUILD_HEARTBEAT_S:-120}"; do
-        left=""; for t in $check_pending; do [ -e "$work/checks/$t.tally" ] || left="$left $(cat "$work/checks/$t.name" 2>/dev/null || echo "$t")"; done
-        echo "fast: checks still running after $(( $(date +%s) - started ))s:${left:- (finishing)}"
-      done ) &
-    hb=$!
-    wait $pool 2>/dev/null
-    kill "$hb" 2>/dev/null; wait "$hb" 2>/dev/null
-  fi
+  local tag r f s e rows
   wait
   for tag in $check_pending; do
     cat "$work/checks/$tag.out" 2>/dev/null
@@ -1284,6 +1263,8 @@ check no-progress-watchdog bash scripts/test-no-progress-watchdog.sh
   check build-heartbeat bash scripts/test-build-heartbeat.sh
   # Everything beside the lease runs low: nice 19, idle IO, 4 jobs (Fable 01/12, load 28 on 16 cores).
   check low-priority bash scripts/test-low-priority.sh
+  # Every lock the factory takes is in scripts/factory-locks.tsv, with its rule (Fable 01/12: find them by reading).
+  check factory-locks node scripts/test-factory-locks.mjs
   # The gate's own cost, kept honest (change/gate-speed, 21/11): a NEW target dir is seeded from the
   # newest sibling for the same toolchain (a cold wa-host build measured 144 s, the same build seeded 61 s
   # / 64 s), and one heavy build runs at a time with a job cap. Both rows are seconds and self-contained:
