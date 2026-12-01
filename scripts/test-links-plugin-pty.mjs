@@ -50,6 +50,10 @@ function check(name, condition, detail = '') {
 
 const LINK = 'https://example.invalid/docs/a';
 const PATHTEXT = './notes.md';
+// The pane is wide enough for the hover notice of the absolute path the test asserts on: a row run under a long
+// scratch root (fast.sh's TMPDIR under .git/wa-factory/.wa-scratch) cut the notice at 100 columns, so the check
+// read red on every main since 01/12 while the product drew exactly what it should (repro: TMPDIR=<long> alone).
+const COLS = Math.max(100, path.join(WORK, PATHTEXT).length + 40);
 const ENV = {
   PATH: STUBS + ':/usr/bin:/bin',
   HOME,
@@ -137,7 +141,7 @@ async function toggle(expect) {
 let started = false;
 try {
   const command = ['env', '-i', ...ENVLIST, BIN, '--db', DB, 'chat', '--session', SID].join(' ');
-  const launch = tmux(['new-session', '-d', '-s', SESSION, '-x', '100', '-y', '40', '-c', WORK, command]);
+  const launch = tmux(['new-session', '-d', '-s', SESSION, '-x', String(COLS), '-y', '40', '-c', WORK, command]);
   if (launch.status !== 0) throw new Error('tmux could not start the session: ' + launch.stderr);
   started = true;
   tmux(['set-option', '-t', SESSION, 'set-clipboard', 'on']);
@@ -154,9 +158,9 @@ try {
     JSON.parse(fs.readFileSync(path.join(HOME, '.wasm-agent', 'ux-plugins.json'), 'utf8')).links === true);
 
   // ---- 2. neon: the answer is drawn again at a new width ---------------------------------------------
-  tmux(['resize-window', '-t', SESSION, '-x', '99']);
+  tmux(['resize-window', '-t', SESSION, '-x', String(COLS - 1)]);
   await sleep(400);
-  tmux(['resize-window', '-t', SESSION, '-x', '100']);
+  tmux(['resize-window', '-t', SESSION, '-x', String(COLS)]);
   await soft(() => paintedRow(LINK).includes(NEON), 'the link drawn neon', 15000);
   check('on: the link is drawn neon blue', paintedRow(LINK).includes(NEON), JSON.stringify(paintedRow(LINK)));
   check('on: the path is neon too', paintedRow(PATHTEXT).split(PATHTEXT)[0].lastIndexOf(NEON) > paintedRow(PATHTEXT).split(PATHTEXT)[0].lastIndexOf('edit'),
