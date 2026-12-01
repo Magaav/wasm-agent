@@ -1,5 +1,6 @@
 -- Coordinator-owned closure, not a scheduler, child approval, or installer.
--- All external writes are preceded by a durable non-replayable reservation.
+-- A closure never requests an install (Fable 30/11, option D): it records the source it needs, satisfied when the
+-- installed commit contains it. Old reservations from before still read through observe/reconcile, never replayed.
 local json=dofile('lua/vendor/json.lua')
 local memory=dofile('lua/core/memory.lua')
 local users=dofile('lua/core/users.lua')
@@ -215,6 +216,7 @@ local function refresh(ctx,s)
   end
   if s.inflight then
     local request=s.requests[#s.requests];s.obligation=request and request.state=='queued' and 'queued' or 'held'
+  elseif s.needs then s.obligation='waiting_proven'
   elseif s.qualified then s.obligation='ready' end
   s.activity=active>0 and 'working' or 'idle'
 end
@@ -263,6 +265,38 @@ local function observe(s)
   s.inflight=nil;s.blocker=nil;s.obligation='installed_verified'
   if s.generation then s.generation.closed=true end
 end
+-- CLOSURES NEVER REQUEST AN INSTALL (Fable 30/11, option D item 3). A wave whose children changed the install
+-- records the source it needs; the artifact row deploys proven builds through deploy-proven, and this obligation
+-- is satisfied when the installed commit CONTAINS that source (ancestry, so a later proven build counts too).
+-- Until then the wave reads "landed, waiting for a proven build <sha>" and admissions stay open: nothing is
+-- reserved, so nothing can be replayed or held.
+local function installed_commit()
+  local wave_deploy=dofile('lua/core/wave_deploy.lua')
+  return wave_deploy.installed(dofile('lua/core/update.lua').install_dir())
+end
+function M.contains(main,needed,installed)
+  if type(needed)~='string' or type(installed)~='string' or installed=='' then return false end
+  -- Exit 1 is "not contained"; anything else unreadable is not contained either: the wave keeps waiting.
+  local r=command_output.run('git -C '..q(main)..' merge-base --is-ancestor '..q(needed)..' '..q(installed),main,120)
+  return r~=nil and r.code==0
+end
+local function satisfy(s,repo,installed)
+  if not s.needs then return end
+  if not installed then installed=installed_commit() end
+  if not M.contains(repo.main,s.needs.source.sha,installed) then return end
+  local need=s.needs
+  for id,fingerprint in pairs(need.fingerprints or {}) do
+    local child=s.children[id];if child and child.fingerprint==fingerprint then child.covered=fingerprint end
+  end
+  need.state='installed';need.installed=installed;need.satisfied_at=host.now()
+  s.requests[#s.requests+1]=need;s.needs=nil;s.blocker=nil;s.obligation='installed_verified'
+  if s.generation then s.generation.closed=true end
+  return need
+end
+M.satisfy=satisfy
+local function waiting_line(sha) return 'landed, waiting for a proven build '..tostring(sha):sub(1,12) end
+M.waiting_line=waiting_line
+
 function M.admission_guard(ctx)
   local scope=authority(ctx);if not scope then return end
   local repo=repository(ctx);if not repo then return end
@@ -381,7 +415,7 @@ function M.control(args,ctx)
         assert(args.revision==s.revision,'wave_revision_conflict')
         s.enabled=false;s.qualified=nil;s.revision=s.revision+1
       elseif args.action~='status' and args.action~='accept' and args.action~='qualify' and args.action~='reconcile' then error('wave_action_invalid') end
-      if s.repository then refresh(ctx,s);observe(s) end
+      if s.repository then refresh(ctx,s);observe(s);pcall(satisfy,s,repo) end
       if args.action=='reconcile' then
         assert(type(args.evidence)=='string' and args.evidence:find('%S'),'wave_original_evidence_required')
         assert(args.revision==s.revision and s.inflight,'wave_reconciliation_binding_required')
@@ -429,12 +463,18 @@ function M.finalize(ctx)
     local repo,why=repository(ctx);if not repo then return {not_applicable=true,reason=why} end
     bound(s,scope,repo)
     assert(not ctx.current or ctx.current(),'wave_coordinator_candidate_changed')
-    local reservation,observation
+    local observation
     memory.transaction(function()
       s=load(ctx);bound(s,scope,repo)
       local previous=s.inflight
       local prepared,why=pcall(function()
         refresh(ctx,s);observe(s)
+        local had_need=s.needs
+        local satisfied=satisfy(s,repo)
+        if satisfied then
+          observation={installed_verified=true,source=satisfied.source,installed=satisfied.installed,notification='installed commit contains the needed source'}
+          return
+        end
         if previous and not s.inflight then
           local installed=s.requests[#s.requests]
           observation={installed_verified=true,source=installed.source,verification=installed.verification,notification='separate native return state'}
@@ -465,14 +505,18 @@ function M.finalize(ctx)
           return
         end
         local current=source(repo)
-        local binary=binary_ready(s,repo,current)
-        -- Consume normal publication/build facts durably. No per-child approval,
-        -- qualify call, checklist, special build flag or runtime test gate.
-        s.qualified={source=current,binary=binary,revision=s.revision,childset=s.childset,
-          authority='published source + ordinary verified coordinator build',run=ctx.run_id}
-        reservation={id=host.uuid(),state='reserved',source=current,scope=scope,qualified=s.qualified,fingerprints={}}
-        for id,child in pairs(s.children) do reservation.fingerprints[id]=child.fingerprint end
-        s.inflight=reservation.id;s.requests[#s.requests+1]=reservation;s.qualified=nil
+        -- Record the need; never request. A later published source supersedes an earlier need (it contains it).
+        local need={id=had_need and had_need.id or host.uuid(),state='waiting_proven',source=current,scope=scope,
+          fingerprints={},at=had_need and had_need.at or host.now()}
+        for id,child in pairs(s.children) do need.fingerprints[id]=child.fingerprint end
+        s.needs=need;s.qualified=nil;s.obligation='waiting_proven'
+        -- The install may already contain it (a proven build landed first): then it is satisfied now.
+        local now_satisfied=satisfy(s,repo)
+        if now_satisfied then
+          observation={installed_verified=true,source=now_satisfied.source,installed=now_satisfied.installed,notification='installed commit contains the needed source'}
+          return
+        end
+        observation={waiting_proven=true,state='waiting_proven',needs_source=current.sha,line=waiting_line(current.sha)}
       end)
       if not prepared then
         -- Persist observed invalidation/unknowns rather than rolling them back
@@ -482,26 +526,9 @@ function M.finalize(ctx)
       end
       save(ctx,s) -- BEFORE any queue call; crash here holds, never retries.
     end)
-    if not reservation then return observation end
-    local update=dofile('lua/core/update.lua')
-    local receipt=update.request_bound({session_id=ctx.session_id,owner=ctx.user_id,sha=reservation.source.sha,tree=reservation.source.tree,root=repo.main,obligation_id=reservation.id,
-      prequeue=function()
-        return memory.transaction(function()
-          assert(not ctx.current or ctx.current(),'wave_coordinator_candidate_changed_before_queue')
-          local current=load(ctx);refresh(ctx,current)
-          assert(current.enabled and current.inflight==reservation.id and current.revision==reservation.qualified.revision and current.active==0,'wave_activity_changed_before_queue')
-          assert(ready(current,repo),'wave_readiness_changed_before_queue')
-          recheck_binary(current,repo,reservation.qualified)
-          save(ctx,current);return true
-        end)
-      end})
-    memory.transaction(function()
-      s=load(ctx);assert(s.inflight==reservation.id,'wave_reservation_changed')
-      local record=s.requests[#s.requests];record.receipt=receipt;record.state=receipt.queued and 'queued' or 'held'
-      s.obligation=record.state;s.blocker=receipt.error
-      save(ctx,s)
-    end)
-    return receipt
+    -- Nothing below the journal: a closure records its need and returns. The old reserve-and-request path is
+    -- gone (option D item 3); an inflight record from before still reads through observe/reconcile above.
+    return observation
   end)
   if not ok then
     -- Persist blockers without deleting an admitted reservation or original receipt.
@@ -526,6 +553,7 @@ function M.report(ctx,ok,result)
     local state=decode(memory.meta_get(key(ctx))) or {}
     local last=state.requests and state.requests[#state.requests]
     local phase=value.deferred and 'deferred' or value.installed_verified and 'installed_verified'
+      or value.waiting_proven and 'waiting_proven'
       or value.error and 'held'
       or (value.queued or value.state=='queued') and 'queued'
       or value.not_applicable and 'not_applicable' or 'held'
@@ -549,7 +577,8 @@ function M.report(ctx,ok,result)
     if phase=='held' then
       text='SELF installation held ('..(code or 'wave_request_held')..'); inspect wave_autoflush status and the native closure report.'
     elseif phase=='queued' then text='SELF installation queued; installation is not yet verified.'
-    elseif phase=='installed_verified' then text='SELF installation verified by the native installation proof.'
+    elseif phase=='waiting_proven' then text='SELF change '..value.line..'; the installed commit will contain it.'
+    elseif phase=='installed_verified' then text=value.installed and ('SELF change installed: the installed commit '..tostring(value.installed):sub(1,12)..' contains it.') or 'SELF installation verified by the native installation proof.'
     -- A wave with no install impact of its own still has an install: the wave end is where the node
     -- asks about it, and that answer is the whole notice rather than nothing at all.
     elseif phase=='not_applicable' then text=deploy end
