@@ -332,6 +332,13 @@ each; the code-mode script pause's own totals (`lua/core/codemode.lua:281`), kep
 budget; how a turn is drawn - `lua/core/cli_view.lua` draws it and `lua/core/chat.lua` draws it again on replay; how
 a build is installed - `/update`, `wa update` and the installer each decide a precondition of one install.
 
+- **Law 20. Off means off for the factory too.** Every feature, component and test group has one status in the
+  feature registry - live, dormant or removed - and the build, the landing plans, health and the deploy proof all read
+  it. A dormant feature is not built, runs no check on a landing that does not touch its own paths, and its reds are
+  listed under its own row, never charged to a landing and never fixed forward by whoever met them. A test with no
+  live feature and no owner is deleted, not repaired (01/12: the graph, dormant since 23/11, was still built on every
+  proof, had 16 test files, drew 30 commits and was red on main six times in a day).
+
 ### What enforces each law
 
 A row that exists but does not test the law is not enforcement. So each CLAUSE states either the row that tests it
@@ -358,6 +365,7 @@ or the brief that will.
 | law 11. "same program" includes the embedded Lua | `check-embedded-lua-closure.mjs`, `check-embedded-runtime.lua` |
 | law 12. async WIT for new or moved interfaces | `scripts/lint-wit-async.mjs` + `scripts/test-wit-async-lint.sh` (879891bf, on `change/async-born-interfaces`, NOT landed) |
 | law 13. a new gate runs advisory until a rehearsal is green | NOT ENFORCED YET - `release-rehearsal` |
+| law 20. off means off for the factory | NOT ENFORCED YET - `dormant-costs-nothing` |
 
 **The honest count, in laws: 16 clauses. 3 are enforced by a row that tests the law itself** (1, 8, 11; the async lint, 12,
 is enforced on a branch that has not landed). **3 are enforced in part** (2, 3a, 6a: a landed row covers one clause and
