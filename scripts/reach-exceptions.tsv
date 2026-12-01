@@ -1,0 +1,6 @@
+# REACH EXCEPTIONS (Fable 01/12): places where a path is built from parts so reach-by-literal (scripts/lib/fast-rows.sh
+# naming rule) does not see it. A workaround for law 1 (a sentence - here a literal - decides), allowed only when
+# listed here with an owner. Do not copy the pattern; add a row or fix reach.
+# file	what is built from parts	owner	why
+scripts/test-required-rows.sh	scripts/lib/deploy-gate.mjs (helper="scripts/lib/deploy-""gate.mjs")	orchestrator	the carrier-chain case needs a path no test names
+scripts/test-landing-queue.mjs	scripts/lib/deploy-gate.mjs ('scripts/lib/deploy-' + 'gate.mjs', the re-exec case)	orchestrator	the re-exec case copies the queue code; naming it would make this test a direct reader of the carrier

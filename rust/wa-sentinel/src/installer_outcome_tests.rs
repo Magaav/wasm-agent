@@ -240,6 +240,16 @@ fn the_retry_hint_never_offers_a_commit_deploy_sh_would_refuse() {
     let first = git(&repo, &["rev-parse", "HEAD"]);
     git(&repo, &["update-ref", "refs/remotes/origin/main", &first]);
     fixture.set("WA_DEPLOY_ROOT", repo.display().to_string());
+    // MOVED 30/11 (Fable, (iv), the commit that made --expected-sha "this exact proven sha"): deploy.sh now takes a
+    // demanded commit that is ON origin/main and PROVEN, so the fixture proves `first` the way the factory does
+    // (artifacts.tsv, read by the repository's own scripts/lib/deploy-target.sh). The rule this test pins is
+    // unchanged: the hint never offers a pin deploy.sh would refuse.
+    std::fs::create_dir_all(repo.join("scripts/lib")).expect("fixture lib dir");
+    std::fs::copy(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/lib/deploy-target.sh"),
+        repo.join("scripts/lib/deploy-target.sh")).expect("deploy-target.sh");
+    std::fs::create_dir_all(repo.join(".git/wa-factory")).expect("factory dir");
+    std::fs::write(repo.join(".git/wa-factory/artifacts.tsv"),
+        format!("1\tbuilt\t{first}\tnode-x in 9s; installable by download: yes\n")).expect("artifacts.tsv");
 
     let failed = |id: &str| -> Value {
         serde_json::from_slice(&std::fs::read(fixture.state().join("failed").join(format!("{id}.json")))
@@ -252,22 +262,27 @@ fn the_retry_hint_never_offers_a_commit_deploy_sh_would_refuse() {
     };
     let pins = |detail: &str, sha: &str| detail.contains(&format!("--expected-sha {sha}"));
 
-    // 1. The demanded commit is exactly HEAD and origin/main: deploy.sh takes it, so the hint offers it.
+    // 1. The demanded commit is on origin/main and proven: deploy.sh takes it, so the hint offers it.
     let detail = refuse("1795475320000000000-4242-00000000000000000010", json!({"verb": "deploy",
         "id": "1795475320000000000-4242-00000000000000000010", "queued_at": 1795475320u64,
         "expected_sha": first, "reason": REASON}));
     assert!(pins(&detail, &first), "the pin deploy.sh takes is offered: {detail}");
-    assert!(detail.contains("still exactly origin/main"), "and it says the installer takes it: {detail}");
+    assert!(detail.contains("on origin/main and proven"), "and it says the installer takes it: {detail}");
 
-    // 2. main has moved on: the same demanded commit would be refused now, so the hint does not name it.
+    // 2. main has moved on. The proven `first` is still taken (a proven commit behind the tip is the point), and the
+    //    new tip, with no artifact, would be refused - so the hint does not name it.
     git(&repo, &["-c", "commit.gpgsign=false", "commit", "--allow-empty", "-q", "-m", "main moved on"]);
     let later = git(&repo, &["rev-parse", "HEAD"]);
     git(&repo, &["update-ref", "refs/remotes/origin/main", &later]);
+    let detail = refuse("1795475320000000000-4242-00000000000000000015", json!({"verb": "deploy",
+        "id": "1795475320000000000-4242-00000000000000000015", "queued_at": 1795475320u64,
+        "expected_sha": first, "reason": REASON}));
+    assert!(pins(&detail, &first), "a proven commit behind the tip is still a pin deploy.sh takes: {detail}");
     let detail = refuse("1795475320000000000-4242-00000000000000000011", json!({"verb": "deploy",
         "id": "1795475320000000000-4242-00000000000000000011", "queued_at": 1795475320u64,
-        "expected_sha": first, "reason": REASON}));
-    assert!(!pins(&detail, &first), "no pin the installer would refuse: {detail}");
-    assert!(detail.contains("not exactly origin/main now"), "and it says which absence it is: {detail}");
+        "expected_sha": later, "reason": REASON}));
+    assert!(!pins(&detail, &later), "no pin the installer would refuse: {detail}");
+    assert!(detail.contains("not a proven commit on origin/main now"), "and it says which absence it is: {detail}");
 
     // 3. A demanded commit at the wrong LENGTH is refused too ("expected SHA is not exact origin/main"): a pin
     //    is a full commit SHA, so an abbreviated one is never offered - even when it names what is main now.
@@ -287,7 +302,7 @@ fn the_retry_hint_never_offers_a_commit_deploy_sh_would_refuse() {
     // names the sentinel's door second. A person must not be handed the internal verb first.
     let detail = refuse("1795475320000000000-4242-00000000000000000014", json!({"verb": "deploy",
         "id": "1795475320000000000-4242-00000000000000000014", "queued_at": 1795475320u64,
-        "expected_sha": later, "reason": "/update: deploy /srv/tree through the gate"}));
+        "expected_sha": first, "reason": "/update: deploy /srv/tree through the gate"}));
     assert!(detail.contains("run wa update again (or: wa-sentinel request deploy --reason '/update: deploy /srv/tree through the gate' --expected-sha "),
         "the product verb leads, and the sentinel's door follows it: {detail}");
     assert!(!detail.contains("re-request with:"), "and the internal verb is never the lead: {detail}");
@@ -332,4 +347,157 @@ fn a_spawned_installer_that_ended_without_a_verdict_fails_and_requeues_once() {
         None => std::env::remove_var("WASM_AGENT_HOME"),
     }
     let _ = std::fs::remove_dir_all(&home);
+}
+
+
+/// 7. NOT PROVEN IS AN ANSWER (Fable 30/11, option D item 4), RECOGNISED BY ITS CODE: the installer refused a sha with no
+/// published artifact and named the newest proven one. Asking again cannot change that, so the request fails once and is
+/// NOT re-queued. What decides is structure - `"outcome":"not_proven"` in the request's own result.json, or exit 75 in
+/// process-exit.json - never the sentence, which is for people: the same sentence with neither is re-queued as before.
+#[test]
+fn a_not_proven_answer_is_recognised_by_its_code_and_never_requeued() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let home = std::env::temp_dir().join(format!("wa-installer-outcome-np-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join("sentinel/done")).unwrap();
+    let previous = std::env::var_os("WASM_AGENT_HOME");
+    std::env::set_var("WASM_AGENT_HOME", &home);
+    let why = format!("deploy: refused(target_not_proven): ffd2a0a5dd92 has no release installable by download; the newest proven commit is {OLD} - ask for that one: --commit {OLD}, or --expected-sha {OLD} from a sentinel. Nothing was built.");
+    let case = |n: u32, files: &[(&str, Value)]| -> (String, bool) {
+        let id = format!("1795474711497868497-2091036-000000000000000000{n:02}");
+        let request = json!({"verb": "deploy", "id": id, "queued_at": 1795474711u64, "expected_sha": TARGET, "reason": REASON});
+        wa_operation::atomic_json(&sentinel_dir().join("done").join(format!("{id}.json")),
+            &json!({"at": 1795475320u64, "ok": true, "phase": "spawned", "detail": "deploy started detached", "request": request})).unwrap();
+        let dir = sentinel_dir().join("deploy-protocol").join(&id);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, value) in files { wa_operation::atomic_json(&dir.join(name), value).unwrap(); }
+        assert!(installer_outcome::fail_unobserved(&id, &why).unwrap(), "the request ends");
+        let failed: Value = serde_json::from_slice(&std::fs::read(sentinel_dir().join("failed").join(format!("{id}.json"))).unwrap()).unwrap();
+        (failed["detail"].as_str().unwrap_or("").to_string(), sentinel_dir().join("requeue").join(format!("{id}.json")).exists())
+    };
+    let (detail, requeued) = case(70, &[("result.json", json!({"verdict": "failed", "ok": false, "outcome": "not_proven", "newest_proven": OLD}))]);
+    assert!(!requeued, "outcome=not_proven: nothing is parked to ask again ({detail})");
+    assert!(detail.contains("not re-queued") && detail.contains(OLD), "said plainly, with the newest proven sha: {detail}");
+    let (detail, requeued) = case(71, &[("process-exit.json", json!({"exit": {"wait_ok": true, "success": false, "code": 75}}))]);
+    assert!(!requeued, "exit 75 alone is the same answer ({detail})");
+    let (detail, requeued) = case(72, &[("result.json", json!({"verdict": "failed", "ok": false}))]);
+    assert!(requeued, "the sentence alone, with no field and no 75, is an ordinary refusal and keeps its one re-queue ({detail})");
+    match previous {
+        Some(value) => std::env::set_var("WASM_AGENT_HOME", value),
+        None => std::env::remove_var("WASM_AGENT_HOME"),
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// 8. --expected-sha IS "THIS EXACT PROVEN SHA" (Fable 30/11, (iv)): a proven commit behind the tip is accepted, the
+/// unproven tip is not, and a tree without scripts/lib/deploy-target.sh proves nothing. The library is the
+/// repository's own, copied into a fixture whose main is A -> B, with A proven by the factory's artifacts.tsv.
+#[test]
+fn expected_sha_is_accepted_when_on_main_and_proven_not_when_it_is_the_tip() {
+    let dir = std::env::temp_dir().join(format!("wa-expected-proven-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git").arg("-C").arg(&dir).args(args)
+            .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_INDEX_FILE")
+            .output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run(&["init", "-q"]);
+    run(&["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "A"]);
+    let a = run(&["rev-parse", "HEAD"]);
+    run(&["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "B"]);
+    let b = run(&["rev-parse", "HEAD"]);
+    run(&["update-ref", "refs/remotes/origin/main", &b]);
+    assert!(!deploy_protocol::expected_sha_accepted_at(&dir, &a), "no library: nothing is proven");
+    let lib = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/lib/deploy-target.sh");
+    std::fs::create_dir_all(dir.join("scripts/lib")).unwrap();
+    std::fs::copy(&lib, dir.join("scripts/lib/deploy-target.sh")).unwrap();
+    std::fs::create_dir_all(dir.join(".git/wa-factory")).unwrap();
+    std::fs::write(dir.join(".git/wa-factory/artifacts.tsv"),
+        format!("1\tbuilt\t{a}\tnode-x in 9s; installable by download: yes\n")).unwrap();
+    assert!(deploy_protocol::expected_sha_accepted_at(&dir, &a), "a proven commit behind the tip is accepted");
+    assert!(!deploy_protocol::expected_sha_accepted_at(&dir, &b), "the unproven tip is not");
+    assert!(!deploy_protocol::expected_sha_accepted_at(&dir, "not-a-sha"), "nor a name that is not a full sha");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 9. NO UNPROVEN CODE RUNS WITH INSTALL POWER (Fable 30/11, read of d984e5e8b). A canonical checkout at the tip B, whose
+/// deploy.sh would write a TIP marker, and a proven A behind it: the script the sentinel resolves for A is A's own, in a
+/// pin outside the checkout, and running it never writes the TIP marker. With it, the two other rules of that read:
+/// a remote one commit ahead of the local tracking ref is fetched, not refused; a checkout behind origin/main says
+/// which of the two moved; and a proven sha that predates deploy-by-proof is refused naming the newest that supports it.
+#[test]
+fn the_sentinel_runs_the_proven_shas_script_never_the_tips() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let base = std::env::temp_dir().join(format!("wa-proven-pin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let sh = |dir: &Path, args: &[&str]| -> String {
+        let out = std::process::Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@e", "-c", "commit.gpgsign=false"]).args(args)
+            .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_INDEX_FILE").output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let remote = base.join("remote.git");
+    let author = base.join("author");
+    let canon = base.join("canonical");
+    let marker = base.join("marker");
+    sh(&base, &["init", "-q", "--bare", "-b", "main", &remote.to_string_lossy()]);
+    sh(&base, &["clone", "-q", &remote.to_string_lossy(), &author.to_string_lossy()]);
+    sh(&author, &["checkout", "-q", "-B", "main"]);
+    let write_script = |label: &str| {
+        std::fs::create_dir_all(author.join("scripts/lib")).unwrap();
+        std::fs::write(author.join("scripts/deploy.sh"), format!("#!/bin/sh\necho {label} >> '{}'\n", marker.display())).unwrap();
+    };
+    write_script("OLD");
+    sh(&author, &["add", "-A"]); sh(&author, &["commit", "-q", "-m", "P0: before deploy-by-proof"]);
+    let p0 = sh(&author, &["rev-parse", "HEAD"]);
+    write_script("A");
+    std::fs::write(author.join("scripts/lib/deploy-target.sh"), "# deploy-by-proof\n").unwrap();
+    sh(&author, &["add", "-A"]); sh(&author, &["commit", "-q", "-m", "A: proven"]);
+    let a = sh(&author, &["rev-parse", "HEAD"]);
+    write_script("TIP");
+    sh(&author, &["add", "-A"]); sh(&author, &["commit", "-q", "-m", "B: the tip, reached rows only"]);
+    sh(&author, &["push", "-q", "origin", "main"]);
+    sh(&base, &["clone", "-q", "-b", "main", &remote.to_string_lossy(), &canon.to_string_lossy()]);
+    std::fs::create_dir_all(canon.join(".git/wa-factory")).unwrap();
+    std::fs::write(canon.join(".git/wa-factory/artifacts.tsv"), format!("1\tbuilt\t{p0}\tinstallable by download: yes\n2\tbuilt\t{a}\tinstallable by download: yes\n")).unwrap();
+    let install = base.join("install");
+    std::fs::create_dir_all(&install).unwrap();
+    std::fs::write(install.join("runtime-worktree.txt"), canon.to_string_lossy().as_bytes()).unwrap();
+    let previous = std::env::var_os("WA_INSTALL_DIR");
+    std::env::set_var("WA_INSTALL_DIR", &install);
+
+    // The remote moves one commit ahead; the canonical repository has not fetched it (normal at 10 landings an hour).
+    write_script("C");
+    sh(&author, &["add", "-A"]); sh(&author, &["commit", "-q", "-m", "C: published seconds ago"]);
+    sh(&author, &["push", "-q", "origin", "main"]);
+
+    let script = deploy_protocol::canonical_script(&a).expect("a proven sha behind a remote that moved is resolved, not refused");
+    assert!(!script.starts_with(&canon) || script.components().any(|c| c.as_os_str() == "proven-pins"),
+        "the script is in the proven pin, not the checkout: {}", script.display());
+    assert!(script.to_string_lossy().contains("proven-pins"), "{}", script.display());
+    let ran = std::process::Command::new("sh").arg(&script).status().unwrap();
+    assert!(ran.success());
+    let written = std::fs::read_to_string(&marker).unwrap_or_default();
+    assert_eq!(written.trim(), "A", "the proven sha's own script ran");
+    assert!(!written.contains("TIP") && !written.contains('C'), "the tip's copy never ran: {written:?}");
+
+    // The fetch above moved origin/main to C; the checkout is still at B. Which of the two moved is said.
+    let behind = deploy_protocol::canonical_script(&a).expect_err("a checkout behind origin/main is not at main");
+    assert!(format!("{behind:#}").contains("is behind origin/main"), "{behind:#}");
+    sh(&canon, &["merge", "-q", "--ff-only", "origin/main"]);
+
+    let old = deploy_protocol::canonical_script(&p0).expect_err("a proven build without deploy-by-proof is refused");
+    let old = format!("{old:#}");
+    assert!(old.contains("proven_build_predates_deploy_by_proof"), "{old}");
+    assert!(old.contains(&format!("newest proven that supports it: {a}")), "{old}");
+
+    match previous {
+        Some(value) => std::env::set_var("WA_INSTALL_DIR", value),
+        None => std::env::remove_var("WA_INSTALL_DIR"),
+    }
+    let _ = std::fs::remove_dir_all(&base);
 }

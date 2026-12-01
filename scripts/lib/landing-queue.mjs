@@ -269,6 +269,17 @@ CREATE TABLE IF NOT EXISTS queue(
   -- kind is what status and the log say when one of them waits for the other, and it is how a
   -- deploy's short claim on the tree is told apart from a lander's long one.
   kind TEXT NOT NULL DEFAULT 'landing',
+  -- What the row is FOR, and so when it is granted (Fable 01/12: FIFO cost the night - the reach fix that made six
+  -- landings cheap sat fourth). The grant takes the highest class waiting, FIFO inside a class: see CLASS_ORDER.
+  class TEXT NOT NULL DEFAULT 'feature',
+  -- THE TRAIN (Fable 01/12): a waiting row the holder took onto its train is 'riding' with train = the holder's id; it
+  -- lands in the holder's one push, or goes back to 'waiting' when the train does not land.
+  train INTEGER,
+  -- alone = 1: a train EJECTED this row (reach named it on a red train); it is never taken onto a train again and is
+  -- judged by its own lone landing - only that run can refuse it (Fable 01/12).
+  alone INTEGER NOT NULL DEFAULT 0,
+  -- code: the refusal's code (the QueueError code), so a count reads a field, never a sentence (law 1).
+  code TEXT,
   state TEXT NOT NULL, reason TEXT,
   lease TEXT NOT NULL, pid INTEGER NOT NULL, host TEXT NOT NULL, boot TEXT NOT NULL,
   base TEXT NOT NULL,
@@ -310,6 +321,10 @@ export function openQueue(dir) {
   // lose the history that explains a blocked tree).
   const columns = db.prepare('PRAGMA table_info(queue)').all().map(column => column.name);
   if (!columns.includes('kind')) db.exec("ALTER TABLE queue ADD COLUMN kind TEXT NOT NULL DEFAULT 'landing'");
+  if (!columns.includes('class')) db.exec("ALTER TABLE queue ADD COLUMN class TEXT NOT NULL DEFAULT 'feature'");
+  if (!columns.includes('train')) db.exec('ALTER TABLE queue ADD COLUMN train INTEGER');
+  if (!columns.includes('alone')) db.exec('ALTER TABLE queue ADD COLUMN alone INTEGER NOT NULL DEFAULT 0');
+  if (!columns.includes('code')) db.exec('ALTER TABLE queue ADD COLUMN code TEXT');
   return db;
 }
 
@@ -502,13 +517,29 @@ export function recoverUnpushed({canonical, db, apply = true, say = () => {}}) {
     return {action: 'refused', code: 'unpushed_canonical_dirty', ...detail,
       reason: `HEAD ${head.slice(0, 12)} is an unpushed landing merge of ${merge[1]} but the tree has ${dirt.count} uncommitted change(s): ${describeDirt(dirt)}`};
   }
-  // A merge is finished only when its landing DECIDED to push it. A landing that ended refused or abandoned
-  // decided the opposite (30/11: #176 abandoned with its checks never run, and this function pushed its merge
-  // at #177's acquire). Such a merge is rolled back below, never pushed.
+  // A MERGE IS FINISHED ONLY WHEN ITS LANDING DECIDED TO PUSH IT, AND ITS HOLDER IS GONE (Fable 01/12).
+  // Measured 30/11 23:50:14Z: #220's ENQUEUE pushed #219's merge while #219's checks were still running (its holder
+  // alive, its row granted); #219 was refused 351 s later, "rolled back" a tree whose merge was already on origin, and
+  // #220 then fast-forwarded onto it - a refused landing on main. Ten such pushes in the history, each one a merge
+  // published before its checks ended. So:
+  //   - a LIVE landing (its row still granted after reclaimPass) owns the tree: nothing is touched;
+  //   - a merge is pushed only when its row was RECLAIMED (the holder died) AND the row recorded `push-decided` for
+  //     exactly this commit - the decision commandLand writes after its checks and gates, immediately before its push;
+  //   - anything else (refused, abandoned, a reclaimed holder that died before deciding, no row at all) was never
+  //     decided: it is rolled back, and kept on a rescue ref.
   const last = db ? db.prepare('SELECT id, state FROM queue WHERE branch=? ORDER BY id DESC LIMIT 1').get(merge[1]) : null;
-  const decidedAgainst = last && ['abandoned', 'refused'].includes(last.state);
+  if (last && last.state === 'granted') {
+    return {action: 'none', live: true, branch: merge[1], ...detail,
+      reason: `HEAD ${head.slice(0, 12)} is the merge of #${last.id} (${merge[1]}), whose landing is still running: its holder owns the tree`};
+  }
+  const decided = Boolean(last && last.state === 'reclaimed' && db.prepare(
+    "SELECT 1 FROM log WHERE queue_id=? AND action='push-decided' AND detail=? LIMIT 1").get(last.id, head));
+  const decidedAgainst = !decided;
   if (!apply) return {action: decidedAgainst ? 'would_roll_back' : 'would_push', branch: merge[1], ...detail};
-  if (decidedAgainst) detail.push_error = `its landing #${last.id} ended ${last.state}, so the merge was never decided`;
+  if (decidedAgainst) {
+    detail.push_error = last ? `its landing #${last.id} ended ${last.state} without a recorded push decision for ${head.slice(0, 12)}, so the merge was never decided`
+      : `no landing row names ${merge[1]}, so nobody decided to push it`;
+  }
   const push = decidedAgainst ? {status: 1, stderr: detail.push_error} : git(canonical, ['push', 'origin', 'main']);
   if (push.status === 0) {
     const readback = gitOk(canonical, ['ls-remote', 'origin', 'refs/heads/main']).trim().split(/\s+/)[0];
@@ -572,6 +603,8 @@ export function reclaimPass(db, dir) {
       : `holder pid ${row.pid} is not observable on this boot (recorded ${row.host}/${row.boot}, now ${hostName()}/${bootId()}), lease ${row.lease} not held`;
     const reason = `reclaimed after ${elapsed}s: ${why}`;
     db.prepare("UPDATE queue SET state='reclaimed', reason=?, ended_at=? WHERE id=? AND state='granted'").run(reason, now(), row.id);
+    // Its riders were never landed: they wait again, in their own places.
+    db.prepare("UPDATE queue SET state='waiting', train=NULL WHERE train=? AND state='riding'").run(row.id);
     clearHolder(dir, row.id);
     logRow(db, row.id, 'reclaimed', `${reason}; owner ${row.owner}, branch ${row.branch}, base ${row.base}`);
     reclaimed.push({id: row.id, owner: row.owner, reason});
@@ -654,17 +687,36 @@ export function recordBaseline(db, {digest, command, host = hostName(), commit, 
     .run(digest, checkCommandKey(command), host, commit || '', JSON.stringify(record), now(), by || '');
 }
 
+// ONE QUEUE, CLASSES (Fable 01/12). A landing that makes the factory faster goes first (every landing behind it
+// pays less), then a revert (main is red until it lands) and a deploy pin (a short claim on the tree), then a fix,
+// then a feature. Inside a class the order is the order of arrival. This is the only place the order is written:
+// the grant, a waiter's position, status and "next is" all read it.
+export const CLASSES = ['speed', 'revert', 'deploy', 'fix', 'feature'];
+export const CLASS_ORDER = "CASE class WHEN 'speed' THEN 0 WHEN 'revert' THEN 1 WHEN 'deploy' THEN 1 WHEN 'fix' THEN 2 ELSE 3 END, id";
+// The class a row takes: a deploy pin is 'deploy'; one named (--class) must be a known class and cannot claim
+// 'deploy'; a health revert branch is 'revert'; anything else is a feature until its lander says otherwise.
+export function classOf({kind, requested, branch}) {
+  if (kind === 'deploy') return 'deploy';
+  if (requested !== undefined && requested !== true) {
+    if (!CLASSES.includes(requested) || requested === 'deploy') {
+      throw new QueueError(`unknown_class: --class ${requested} is not one of speed, revert, fix, feature`, 75, 'unknown_class');
+    }
+    return requested;
+  }
+  return /^factory\/revert-[0-9a-f]{12}$/.test(branch || '') ? 'revert' : 'feature';
+}
+
 export function queuePosition(db, id) {
-  const waiting = db.prepare("SELECT id FROM queue WHERE state='waiting' ORDER BY id").all().map(r => r.id);
+  const waiting = db.prepare(`SELECT id FROM queue WHERE state='waiting' ORDER BY ${CLASS_ORDER}`).all().map(r => r.id);
   const index = waiting.indexOf(id);
   return index < 0 ? 0 : index + 1;
 }
 
 export function waitingRows(db) {
-  return db.prepare("SELECT id,owner,branch,created_at FROM queue WHERE state='waiting' ORDER BY id").all();
+  return db.prepare(`SELECT id,owner,branch,class,created_at FROM queue WHERE state='waiting' ORDER BY ${CLASS_ORDER}`).all();
 }
 
-// Try to hand the lease to the lowest waiting row. Runs inside ONE immediate transaction, so two
+// Try to hand the lease to the first waiting row in CLASS_ORDER. Runs inside ONE immediate transaction, so two
 // waiters can never both observe "no holder" and both claim the tree.
 export function grantNext(db, dir, {nowS = now()} = {}) {
   db.exec('BEGIN IMMEDIATE');
@@ -672,7 +724,7 @@ export function grantNext(db, dir, {nowS = now()} = {}) {
     reclaimPass(db, dir);
     const holder = db.prepare("SELECT * FROM queue WHERE state='granted' ORDER BY id LIMIT 1").get();
     if (holder) { db.exec('COMMIT'); return null; }
-    const next = db.prepare("SELECT * FROM queue WHERE state='waiting' ORDER BY id LIMIT 1").get();
+    const next = db.prepare(`SELECT * FROM queue WHERE state='waiting' ORDER BY ${CLASS_ORDER} LIMIT 1`).get();
     if (!next) { db.exec('COMMIT'); return null; }
     const started = nowS;
     const expires = started + (Number(next.lease_seconds) || 1800);

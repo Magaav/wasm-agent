@@ -51,7 +51,11 @@ fn canonical_selection_revalidates_exact_remote_main_without_spawning() {
     let _lock=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let home=std::env::temp_dir().join(format!("wa-canonical-{}",std::process::id()));
     std::fs::create_dir_all(home.join("install")).unwrap();
-    let root=home.join("repo");std::fs::create_dir_all(root.join("scripts")).unwrap();
+    let root=home.join("repo");std::fs::create_dir_all(root.join("scripts/lib")).unwrap();
+    // MOVED 30/11 (Fable's read of d984e5e8b, the commit that made the sentinel run the proven sha's own script): the
+    // fixture carries deploy-by-proof (scripts/lib/deploy-target.sh), and the script selected is that sha's copy in its
+    // proven pin - never the checkout's own file. The refusals below are unchanged.
+    std::fs::write(root.join("scripts/lib/deploy-target.sh"),"# deploy-by-proof fixture\n").unwrap();
     let git=|args:&[&str]| {let out=std::process::Command::new("git").arg("-C").arg(&root).args(args).output().unwrap();assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));String::from_utf8_lossy(&out.stdout).trim().to_owned()};
     git(&["init","-b","main"]);git(&["config","user.email","fixture@example.invalid"]);git(&["config","user.name","fixture"]);
     std::fs::write(root.join("scripts/deploy.sh"),"never execute fixture selection\n").unwrap();git(&["add","."]);git(&["commit","-m","fixture"]);
@@ -59,7 +63,10 @@ fn canonical_selection_revalidates_exact_remote_main_without_spawning() {
     git(&["remote","add","origin",root.to_str().unwrap()]);git(&["fetch","origin"]);
     std::fs::write(home.join("install/runtime-worktree.txt"),root.display().to_string()).unwrap();
     let previous=std::env::var_os("WA_INSTALL_DIR");std::env::set_var("WA_INSTALL_DIR",home.join("install"));
-    assert_eq!(deploy_protocol::canonical_script(&sha).unwrap(),root.join("scripts/deploy.sh"));
+    let selected=deploy_protocol::canonical_script(&sha).unwrap();
+    assert_ne!(selected,root.join("scripts/deploy.sh"),"the checkout's own copy is never the one selected");
+    assert!(selected.to_string_lossy().contains("proven-pins")&&selected.ends_with("scripts/deploy.sh"),"{}",selected.display());
+    assert_eq!(std::fs::read_to_string(&selected).unwrap(),"never execute fixture selection\n","the selected script is the sha's own bytes");
     assert!(deploy_protocol::canonical_script(&"b".repeat(40)).is_err());
     std::fs::write(root.join("dirty"),"changed").unwrap();assert!(deploy_protocol::canonical_script(&sha).is_err());
     std::fs::remove_file(root.join("dirty")).unwrap();git(&["checkout","-b","wrong"]);assert!(deploy_protocol::canonical_script(&sha).is_err());

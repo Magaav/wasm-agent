@@ -39,6 +39,9 @@ function M.mcp_view()
         key = 'openclaw:whatsapp_native', id = 'whatsapp_native', name = 'whatsapp_native', peer = 'openclaw',
         type = 'MCP', node = 'openclaw', node_phrase = 'on openclaw',
         where = 'openclaw', scope = 'peer', transport = 'native', state = 'enabled', enabled = true,
+        -- The node's own state, as `mcp_command.peer_connector` carries it (`federation.peer_state`): the row
+        -- is named after the node and says whether that node answers (mission peer-tools-say-where-they-live).
+        peer_online = true, peer_state = { state = 'online', phrase = 'online' },
         tool_count = 1, approved = 1, discovered = 1, revision = 7,
         policy = { tier = 'mcp', managed_by = 'openclaw (lua/core/mcp.lua there)',
           approval = 'approved on openclaw as read or write; this node calls it through the fabric' },
@@ -100,6 +103,7 @@ function M.mcp_view()
       {
         key = 'mail:whatsapp_native', id = 'whatsapp_native', name = 'whatsapp_native', peer = 'mail',
         type = 'MCP', node = 'mail', node_phrase = 'on mail', where = 'mail', scope = 'peer', transport = 'native',
+        peer_online = true, peer_state = { state = 'online', phrase = 'online' },
         state = 'enabled', enabled = true, tool_count = 1, approved = 1, discovered = 1, revision = 3,
         policy = { tier = 'mcp', approval = 'approved on mail as read or write' },
         tools = {

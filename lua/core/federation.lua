@@ -18,7 +18,7 @@
 -- them from a flat list of tool names.
 local json = dofile('lua/vendor/json.lua')
 
-local M = { SCHEMA = 2, TTL = 600, RETRY = 60, PREFIX = 'peer_' }
+local M = { SCHEMA = 2, TTL = 600, RETRY = 60, PREFIX = 'peer_', KEEP = 7 * 86400, RECHECK_S = 1 }
 
 -- Is this name a spelling of the ONE WhatsApp surface (`lua/core/whatsapp.lua`)?
 --
@@ -395,11 +395,31 @@ end
 
 -- ---------------------------------------------------------------- local side
 
-local function sanitize(text) return (tostring(text or ''):gsub('[^%w_-]', '_')) end
+-- A NAME THE SANDBOX CAN BIND (mission peer-tools-say-where-they-live, item 3). Both halves map every
+-- character that is not a word character to `_`, exactly as the guest's own identifier rule does
+-- (`codemode_policy.js_name`, `rust/components/codemode` js_name). It kept `-` before, so a connector id
+-- with a hyphen - `mcp_colmeio-cloud_search`, on work, 30/11 - produced `peer_work__mcp_colmeio-cloud_search`:
+-- the name the index advertised, a model copied, and `tools.<that name>` is not JavaScript at all (it parses
+-- as a subtraction), while `tools["..."]` only reached it through the proxy's key table. One spelling,
+-- produced the same way on both sides of the seam, so the name the index prints is the member the sandbox binds.
+local function sanitize(text) return (tostring(text or ''):gsub('[^%w]', '_')) end
 
 -- `peer_<peer>__<tool>`, inside the 64-character function-name limit (a hash keeps a long one unique).
 function M.local_name(peer_name, tool_name)
   local name = M.PREFIX .. sanitize(peer_name) .. '__' .. sanitize(tool_name)
+  if #name <= 64 then return name end
+  return name:sub(1, 55) .. '_' .. host.sha256(name):sub(1, 8)
+end
+
+-- THE SPELLING THIS NODE USED BEFORE THE RULE CHANGED (Fable's read of 49f75388a, change 1). It kept `-`,
+-- so work's colmeio-cloud tool was advertised as `peer_work__mcp_colmeio-cloud_search`. A saved spell or an
+-- old transcript still says that, and a name copied from one keeps working: `M.resolve` falls back to this
+-- spelling and the answer names the spelling to use from now on, once (`M.call`'s `renamed_to`). It is
+-- never ADVERTISED - the index prints `M.local_name` only - so nothing new is learned in a stale spelling.
+local function sanitize_old(text) return (tostring(text or ''):gsub('[^%w_-]', '_')) end
+
+function M.old_name(peer_name, tool_name)
+  local name = M.PREFIX .. sanitize_old(peer_name) .. '__' .. sanitize_old(tool_name)
   if #name <= 64 then return name end
   return name:sub(1, 55) .. '_' .. host.sha256(name):sub(1, 8)
 end
@@ -438,6 +458,7 @@ end
 M.BUDGET = 15
 function M.refresh()
   local nodes = dofile('lua/core/nodes.lua')
+  local before = load_cache()
   local cache = { at = host.now(), peers = {} }
   local started = host.now()
   -- THE ROSTER, NEVER A LIVE PROBE (Victor 22/11: "it keeps on hanging a lot before it starts working").
@@ -450,9 +471,33 @@ function M.refresh()
   -- inside a turn BEFORE its first model call - the one place the roster's 120 ms CPU window was paid on
   -- the operator's behalf every time (review r1, 23/11). The display paths keep the measured figure.
   local ok, list = pcall(nodes.list, { live_capabilities = false, quick_resources = true })
+  -- WHO THIS FABRIC STILL KNOWS (Fable's read of 49f75388a, change 2). The roster is read before the
+  -- catalogues are asked, and it answers two different questions: `online ~= false` is "ask it now", and
+  -- membership at all is "this node is still ours". A peer that is DOWN is still bound - its entry is kept
+  -- below, because that is what lets every surface say "offline since ..." - and a peer that was UNBOUND or
+  -- removed from the roster is kept by nothing: it drops out at this refresh, with its names.
+  local roster = {}
+  -- AND ONLY FROM A ROSTER THAT READ A PEER. A list that names no other node is what a failed rendezvous
+  -- read, an empty fleet and a hermetic test all look like, and none of them is evidence that a peer was
+  -- removed: so a peer is dropped by this refresh only when the read NAMED at least one peer. (It counted the
+  -- list's own length once, and a caller that names its one peer and nothing else - the local row is the
+  -- reader's own invention, a test's roster need not carry it - then dropped nothing at all: the old names
+  -- outlived the fleet that held them, and a call was answered from a catalogue nobody stood behind.)
+  -- `nodes.roster_unreadable` says nothing here on purpose - it is about the last roster read of the
+  -- caller's own module instance, and this refresh may be handed its roster by a stub.
+  local roster_read = ok and type(list) == 'table'
+  local roster_peers = 0
+  for _, node in ipairs(ok and list or {}) do
+    if not node.local_node then
+      local id = node.node_id or node.id
+      if id ~= nil then roster[tostring(id)] = true; roster_peers = roster_peers + 1 end
+    end
+  end
+  roster_read = roster_read and roster_peers > 0
   for _, node in ipairs(ok and list or {}) do
     if not node.local_node and node.online ~= false then
-      local entry = { name = node.name or node.node_id, node_id = node.node_id or node.id, at = host.now() }
+      local entry = { name = node.name or node.node_id, node_id = node.node_id or node.id, at = host.now(),
+        online = true, last_seen = host.now() }
       local reachable, why = true, nil
       if nodes.reachable then
         local rok, r, reason = pcall(nodes.reachable, node)
@@ -489,6 +534,31 @@ function M.refresh()
       cache.peers[entry.node_id] = entry
     end
   end
+  -- A PEER THAT WAS NOT ASKED IS STILL THE PLACE ITS TOOLS LIVE (mission peer-tools-say-where-they-live,
+  -- items 2, 4 and 5). This used to rebuild the cache from the online peers only, so a peer going down
+  -- DELETED every name it held: `wa mcp list` counted rows it would not name, /mcp had no row for the node,
+  -- the model's connector index lost the whole group (measured 30/11: work offline, its colmeio-cloud tools
+  -- gone from the index with nothing said), and the names came back under a different set the moment it
+  -- returned. The last answer is kept instead, marked offline with when it was last seen: the names are
+  -- stable, every surface can say "offline since ...", and a call answers from this fact at once instead of
+  -- spending the relay hold on a node that is known to be down. `error` is set so a reader that only knows
+  -- that field (an older surface) still sees a peer that is not healthy.
+  for node_id, previous in pairs(before.peers or {}) do
+    if cache.peers[node_id] == nil and type(previous) == 'table'
+       and (not roster_read or roster[tostring(node_id)] == true) then
+      local kept = {}
+      for key, value in pairs(previous) do kept[key] = value end
+      kept.node_id = kept.node_id or node_id
+      kept.online, kept.offline = false, true
+      kept.last_seen = tonumber(previous.last_seen) or tonumber(previous.at) or tonumber(before.at) or host.now()
+      -- WHEN THIS NODE LAST LOOKED, not when the peer was last seen: `M.recheck` spends one cheap question on a
+      -- mark older than RETRY, so a peer that comes back is callable at once instead of at the next ten-minute
+      -- refresh, and one that is still down is still refused at once.
+      kept.offline_at = host.now()
+      kept.error = 'peer_offline'
+      cache.peers[node_id] = kept
+    end
+  end
   meta_set(CACHE_KEY, json.encode(cache))
   return cache
 end
@@ -516,10 +586,17 @@ end
 
 -- Peer names from the last refresh, cache only (never waits on the network): the code-mode hint names
 -- them so an empty-context model knows other nodes exist before it calls `nodes` (29/10).
+--
+-- A PEER THAT IS DOWN IS STILL NAMED (mission peer-tools-say-where-they-live, item 5). This skipped every
+-- peer with an error, so one node going offline REWROTE the sentence - and text that changes when a peer
+-- merely goes down is a prompt prefix that misses the cache for every later session, carrying an
+-- availability claim inside the one part of the prompt that is frozen for a session's life. `M.refresh`
+-- now keeps a peer's last answer when it stops answering, so these are the peers this node KNOWS; which of
+-- them answers right now is a result-time fact (`tools.nodes()`, a call's own answer, `wa mcp list`).
 function M.cached_peers()
   local names = {}
   for _, peer in pairs(load_cache().peers or {}) do
-    if peer.name and not peer.error then names[#names + 1] = tostring(peer.name) end
+    if peer.name ~= nil then names[#names + 1] = tostring(peer.name) end
   end
   table.sort(names)
   return names
@@ -612,19 +689,67 @@ function M.declares(peer_name, tool_name, field)
   end
   return nil, 'unknown'
 end
-function M.schemas()
+-- WHICH ADVERTISED NAMES STAND FOR MORE THAN ONE TOOL: name -> {"<peer>: <tool>", ...}, only the names
+-- with two or more claimants. The one owner of the question, read by the catalogue (which marks both
+-- entries), by the model's connector index (which says the name is a collision), and by a call or a select
+-- (which refuse it by name). A clean catalogue answers an empty table and costs one loop.
+function M.collisions(cache)
+  cache = type(cache) == 'table' and cache or load_cache()
+  local claims = {}
+  for _, peer in pairs(cache.peers or {}) do
+    if not M.expired(peer) then
+      for _, tool in ipairs(peer.tools or {}) do
+        if not whatsapp_spelling(tool.name) then
+          local name = M.local_name(peer.name, tool.name)
+          claims[name] = claims[name] or {}
+          local list = claims[name]
+          list[#list + 1] = tostring(peer.name) .. ': ' .. tostring(tool.name)
+        end
+      end
+    end
+  end
   local out = {}
-  for _, peer in pairs(M.catalog().peers or {}) do
-    for _, tool in ipairs(peer.tools or {}) do
-      -- A peer's WhatsApp spelling is not a tool here, whatever the peer says: its one surface is this
-      -- node's own `mcp_whatsapp_<verb>`, which asks the account node itself. Skipping it in the
-      -- catalogue is what keeps it out of the model's tool list, `searchTools` and `describeTool` at
-      -- once - a name that is not offered cannot be discovered.
-      if not whatsapp_spelling(tool.name) then
-        out[#out + 1] = { type = 'function', ['function'] = {
-          name = M.local_name(peer.name, tool.name),
-          description = '[on peer ' .. tostring(peer.name) .. '] ' .. tostring(tool.description or ''),
-          parameters = peer_parameters(tool) } }
+  for name, list in pairs(claims) do
+    if #list > 1 then table.sort(list); out[name] = list end
+  end
+  return out
+end
+
+function M.schemas()
+  local cache = M.catalog()
+  -- TWO TOOLS, ONE ADVERTISED NAME (Fable's read of 49f75388a, change 1). `sanitize` maps every character
+  -- outside `[%w_]` to `_`, so a peer's `mcp_colmeio-cloud_search` and `mcp_colmeio_cloud_search` become
+  -- the same name. Listing one of them and dropping the other is exactly the silent shadow this mission
+  -- closes, so BOTH stay listed, each one's description says which name it collides with, and a call by
+  -- that name is refused by name (`M.call`, `M.collision_refusal`) instead of running one of them at
+  -- random. The collision is a fact of the catalogue, so it is answered here and read from here.
+  local claims = M.collisions(cache)
+  local out = {}
+  for _, peer in pairs(cache.peers or {}) do
+    -- AN EXPIRED CATALOGUE IS NOT OFFERED (change 2): its names leave the model's index, which is the one
+    -- change availability is allowed to make in the prompt (once per peer per week, never on a flap).
+    if not M.expired(peer) then
+      for _, tool in ipairs(peer.tools or {}) do
+        -- A peer's WhatsApp spelling is not a tool here, whatever the peer says: its one surface is this
+        -- node's own `mcp_whatsapp_<verb>`, which asks the account node itself. Skipping it in the
+        -- catalogue is what keeps it out of the model's tool list, `searchTools` and `describeTool` at
+        -- once - a name that is not offered cannot be discovered.
+        if not whatsapp_spelling(tool.name) then
+          local name = M.local_name(peer.name, tool.name)
+          local mark = ''
+          local rivals = claims[name]
+          if rivals then
+            local others = {}
+            for _, entry in ipairs(rivals) do
+              if entry ~= (tostring(peer.name) .. ': ' .. tostring(tool.name)) then others[#others + 1] = entry end
+            end
+            mark = '[name collision: ' .. name .. ' is also ' .. table.concat(others, ', ') .. '] '
+          end
+          out[#out + 1] = { type = 'function', ['function'] = {
+            name = name,
+            description = '[on peer ' .. tostring(peer.name) .. '] ' .. mark .. tostring(tool.description or ''),
+            parameters = peer_parameters(tool) } }
+        end
       end
     end
   end
@@ -638,17 +763,227 @@ end
 function M.resolve(name)
   if type(name) ~= 'string' or name:sub(1, #M.PREFIX) ~= M.PREFIX then return nil end
   if whatsapp_spelling(name) then return nil end
+  local claims = M.claimants(name)
+  if #claims == 1 then return claims[1].peer, claims[1].tool end
+  if #claims > 1 then return nil end -- several tools carry this name: refused by name, never one at random
+  -- THE SPELLING BEFORE THE RULE CHANGED still resolves, so a saved spell or an old transcript works; the
+  -- answer says the name to use from now on (`M.call`'s `renamed_to`).
   for _, peer in pairs(load_cache().peers or {}) do
     for _, tool in ipairs(peer.tools or {}) do
-      if not whatsapp_spelling(tool.name) and M.local_name(peer.name, tool.name) == name then return peer, tool end
+      if not whatsapp_spelling(tool.name) and M.old_name(peer.name, tool.name) == name then return peer, tool end
     end
   end
   return nil
 end
 
+-- Every tool whose ADVERTISED name is exactly this one. One is a resolution, two are a collision, none is
+-- not a peer tool: the one answer, so a call, a `select:` and a test cannot disagree about a name. An EXPIRED
+-- peer's tools still answer here on purpose: their names left the index (nobody is taught them), and a spell
+-- or a transcript that still says one gets the true sentence - that peer is offline, the tool did not run -
+-- rather than `federation_tool_unknown`, which would read as a tool that never existed.
+function M.claimants(name)
+  local found = {}
+  if type(name) ~= 'string' or name:sub(1, #M.PREFIX) ~= M.PREFIX then return found end
+  if whatsapp_spelling(name) then return found end
+  for _, peer in pairs(load_cache().peers or {}) do
+    for _, tool in ipairs(peer.tools or {}) do
+      if not whatsapp_spelling(tool.name) and M.local_name(peer.name, tool.name) == name then
+        found[#found + 1] = { peer = peer, tool = tool }
+      end
+    end
+  end
+  return found
+end
+
+-- The name to use from now on when NAME is the spelling before the rule changed; nil for every other name.
+function M.renamed(name)
+  if type(name) ~= 'string' or name:sub(1, #M.PREFIX) ~= M.PREFIX then return nil end
+  for _, peer in pairs(load_cache().peers or {}) do
+    for _, tool in ipairs(peer.tools or {}) do
+      if not whatsapp_spelling(tool.name) and M.old_name(peer.name, tool.name) == name then
+        local now = M.local_name(peer.name, tool.name)
+        if now ~= name then return now end
+      end
+    end
+  end
+  return nil
+end
+
+-- ONE NAME, SEVERAL TOOLS: the sentence a call, a `select:` and a person's list all read, and the answer
+-- itself. Both tools are named, because the caller has to know WHICH tools one name stood for; neither
+-- ran, so nothing is owed.
+function M.collision_text(name, claims)
+  local where = {}
+  for _, claim in ipairs(claims or {}) do
+    where[#where + 1] = tostring(claim.peer.name) .. ': ' .. tostring(claim.tool.name)
+  end
+  table.sort(where)
+  return string.format('%s names %d different tools (%s): neither ran. The name is ambiguous on this node, '
+    .. 'not a tool - no call can choose between them.', tostring(name), #where, table.concat(where, ', '))
+end
+
+function M.collision_refusal(name, claims)
+  local where = {}
+  for _, claim in ipairs(claims or {}) do
+    where[#where + 1] = tostring(claim.peer.name) .. ': ' .. tostring(claim.tool.name)
+  end
+  table.sort(where)
+  return { ok = false, error = 'federation_name_collision:' .. tostring(name), effect = 'none',
+    name = tostring(name), candidates = where, message = M.collision_text(name, claims) }
+end
+
 function M.is_read(name)
   local _, tool = M.resolve(name)
   return tool ~= nil and tool.effect == 'read'
+end
+
+-- WHERE ONE TOOL LIVES AND WHETHER IT CAN BE CALLED NOW - the ONE answer every surface reads (mission
+-- peer-tools-say-where-they-live, item 2). The model's connector index, `/mcp`, `wa mcp list` and the call
+-- itself all ask this function, so they cannot disagree about a name; before it, each surface answered
+-- differently and the person was told "5 hidden" about rows of three nodes none of them named.
+--
+-- CACHE ONLY, never the network: `nodes.list` starts one probe child per peer with a 20 s deadline
+-- (`docs/missions/reports/why-probe-takes-20s.md` owns that cost), and a list that paid it to draw a row
+-- would be exactly the silent wait this mission closes. `state` is what this node last heard, and when.
+function M.age_phrase(at)
+  local seconds = math.max(0, (tonumber(host.now()) or 0) - (tonumber(at) or 0))
+  -- '1 min', not 'less than a minute': this phrase is read after 'since ... ago' in a sentence whose job
+  -- is to be short (Fable's change 3), and 'since less than a minute ago' is a mouthful in a rendering that
+  -- has to fit on a row. It stays true: a peer marked offline is at least a refresh old in practice.
+  if seconds < 60 then return '1 min' end
+  local minutes = math.floor(seconds / 60)
+  if minutes < 60 then return string.format('%d min', minutes) end
+  local hours = math.floor(minutes / 60)
+  if hours < 48 then return string.format('%d h', hours) end
+  return string.format('%d days', math.floor(hours / 24))
+end
+
+-- A KEPT CATALOGUE EXPIRES (Fable's read of 49f75388a, change 2): one still bound but away longer than
+-- M.KEEP keeps its entry - so every surface can still say when it was last seen - and loses its names. The
+-- tools are not offered, not listed and not in the model's index; `wa mcp list` folds the node to one line
+-- ("work (offline 9 days): 2 tools, not listed"). This is the ONE place availability may change the prompt
+-- prefix, and it changes once per peer per week, never on a flap.
+function M.expired(entry)
+  if type(entry) ~= 'table' or (entry.online ~= false and entry.offline ~= true) then return false end
+  local seen = tonumber(entry.last_seen) or tonumber(entry.at)
+  return seen ~= nil and (host.now() - seen) > (tonumber(M.KEEP) or (7 * 86400))
+end
+
+-- One peer's state, as data and as the phrase a reader reads: online / offline since <age> / unknown.
+-- `age` is the same span without the words ("9 days"), `expired` says its names are not listed any more.
+function M.peer_state(entry)
+  if type(entry) ~= 'table' then return { state = 'unknown', phrase = 'unknown' } end
+  if entry.online == false or entry.offline == true then
+    local seen = tonumber(entry.last_seen) or tonumber(entry.at)
+    local age = seen and M.age_phrase(seen) or nil
+    return { state = 'offline', since = seen, age = age, expired = M.expired(entry),
+      phrase = age and ('offline since ' .. age .. ' ago') or 'offline' }
+  end
+  return { state = 'online', phrase = 'online', expired = false }
+end
+
+-- IS THIS PEER STILL DOWN? Asked only when a call meets a mark older than RETRY, and THE CALL IS BOUNDED
+-- (Fable's read of 49f75388a, change 4): two cheap facts, and never the expensive question.
+--
+-- What it asks: the roster this node already holds (a cached read, no probe child - the 20 s fan-out of
+-- `wa nodes probe` is `docs/missions/reports/why-probe-takes-20s.md`'s cost and `live_capabilities = false`
+-- keeps it out), then `nodes.reachable`, the /lookup precheck that report added (~10 ms), which says whether
+-- the peer is ATTACHED. `true` is the only answer that means "a call will be delivered": false and nil both
+-- mean the relay would hold a call to it for ATTACH_HOLD = 20 s, so nothing is sent.
+--
+-- What it does NOT ask: the peer's catalogue. A catalogue is what a REFRESH is for; a call needs the peer to
+-- be reachable, and the tool's own name, which it already has from the kept catalogue - so the call that
+-- asked this runs with the name it was given, in this same turn, and costs two cheap facts instead of a
+-- relay round trip. The whole recheck is bounded by M.RECHECK_S: a step that has already spent it answers
+-- `still down` instead of starting the next one. nil means `still down`.
+function M.recheck(node_id)
+  local started = host.now()
+  local cache = load_cache()
+  local peer = cache.peers[node_id]
+  if type(peer) ~= 'table' then return nil end
+  local nodes = dofile('lua/core/nodes.lua')
+  local function spent() return (host.now() - started) > (tonumber(M.RECHECK_S) or 1) end
+  local function still_down()
+    peer.offline_at = host.now()
+    cache.peers[node_id] = peer
+    meta_set(CACHE_KEY, json.encode(cache))
+    return nil
+  end
+  local function row_of(list)
+    for _, node in ipairs(type(list) == 'table' and list or {}) do
+      if not node.local_node and (node.node_id == node_id or node.id == node_id) then return node end
+    end
+    return nil
+  end
+  local ok, list = pcall(nodes.list, { cached = true, live_capabilities = false, quick_resources = true })
+  local row = ok and row_of(list) or nil
+  if row == nil and not spent() then
+    local ok_live, live = pcall(nodes.list, { live_capabilities = false, quick_resources = true })
+    row = ok_live and row_of(live) or nil
+  end
+  -- The roster does not know it, or says it is down: no question is worth a relay call.
+  if row == nil or row.online == false then return still_down() end
+  if nodes.reachable then
+    local rok, reachable = pcall(nodes.reachable, row)
+    -- NOT ATTACHED IS NOT ATTACHED, and an unanswered precheck is not a yes either.
+    if not rok or reachable ~= true then return still_down() end
+  end
+  if spent() then return still_down() end
+  peer.online, peer.offline, peer.error = true, nil, nil
+  peer.offline_at = nil
+  peer.last_seen = host.now()
+  cache.peers[node_id] = peer
+  meta_set(CACHE_KEY, json.encode(cache))
+  return peer
+end
+
+-- The placement of a federated tool, or nil when the name is not one.
+function M.placement(name)
+  local peer, tool = M.resolve(name)
+  if not peer then return nil end
+  local state = M.peer_state(peer)
+  return { peer = tostring(peer.name), node_id = peer.node_id, tool = tostring(tool.name),
+    local_name = M.local_name(peer.name, tool.name), state = state.state, since = state.since,
+    phrase = state.phrase, age = state.age, expired = state.expired == true,
+    tools = #(peer.tools or {}) }
+end
+
+-- THE SAME CONNECTOR'S SAME TOOL ON ANOTHER PEER THAT ANSWERS RIGHT NOW, or nil (change 3). The offline
+-- answer offers another node only when this node can prove that node holds the tool: the peer's own
+-- connector list says which connector exports the tool, and another peer's list says it exports the same
+-- tool of the same connector. A suggestion that is not true is worse than no suggestion, which is why the
+-- sentence this replaced ("Do not look for this tool on another node") could not stay either.
+function M.elsewhere(peer, tool)
+  if type(peer) ~= 'table' or type(tool) ~= 'table' then return nil end
+  local connector = nil
+  for _, item in ipairs(peer.connectors or {}) do
+    for _, exported in ipairs(item.tools or {}) do
+      if exported.name == tool.name then connector = item.id or item.name end
+    end
+  end
+  if connector == nil then return nil end
+  local hit = nil
+  for _, other in pairs(load_cache().peers or {}) do
+    if other ~= peer and M.peer_state(other).state == 'online' and not M.expired(other) then
+      for _, item in ipairs(other.connectors or {}) do
+        if (item.id or item.name) == connector then
+          for _, exported in ipairs(item.tools or {}) do
+            if exported.name == tool.name then
+              local name = M.local_name(other.name, tool.name)
+              if hit == nil or name < hit.local_name then
+                hit = { peer = tostring(other.name), tool = tostring(tool.name), local_name = name }
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  if hit == nil then return nil end
+  -- A name this node would refuse to call is not a suggestion: several tools under it is a collision, and
+  -- an expired catalogue is not listed at all.
+  if #M.claimants(hit.local_name) ~= 1 then return nil end
+  return hit
 end
 
 function M.call(name, args)
@@ -669,11 +1004,59 @@ function M.call(name, args)
     if use then answer.use = use end
     return answer
   end
+  -- ONE NAME, SEVERAL TOOLS (change 1): refused BY NAME, naming both, before anything is sent.
+  local claims = M.claimants(name)
+  if #claims > 1 then return M.collision_refusal(name, claims) end
   local peer, tool = M.resolve(name)
   if not peer then return { ok = false, error = 'federation_tool_unknown', effect = 'none' } end
+  -- OFFLINE IS SAID ONCE, FIRST, AND AT ONCE (item 4). Every route to a peer tool ends in this function - a
+  -- script's tools.<name>, a direct call, `tools.remote`'s federation half - so the answer is the same on
+  -- all of them, it costs no probe and no relay hold, and it names the peer, when it was last seen and what
+  -- the caller can do. `effect:'none'` is literal: nothing was sent, so nothing ran and nothing is owed.
+  local state = M.peer_state(peer)
+  if state.state == 'offline' and (host.now() - (tonumber(peer.offline_at) or 0)) > M.RETRY then
+    -- THE MARK MAY BE OLDER THAN A COMEBACK. One question per RETRY (the gate the catalogue refresh already
+    -- uses), and the answer decides: a peer that is back runs the call in this same turn - the operator's own
+    -- case, "with work online it calls the tool in one call" - and one that is still down is refused below,
+    -- at once, because the question itself never pays the relay's attach hold.
+    if M.recheck(peer.node_id) ~= nil then
+      local fresh_peer, fresh_tool = M.resolve(name)
+      if fresh_peer ~= nil then peer, tool = fresh_peer, fresh_tool end
+    end
+    state = M.peer_state(peer)
+  end
+  if state.state == 'offline' then
+    -- ONE SHORT TRUE SENTENCE (change 3). The fact a caller needs is three things: which node, since when,
+    -- and that the tool did not run - so nothing is owed and nothing has to be checked or undone. It used
+    -- to be said three times (headline, message, next), and the third said something FALSE: a tool that
+    -- belongs to one node may well exist on another, and when this node can prove it does, that is said
+    -- once, with the name to call there (`M.elsewhere`).
+    local peer_name = tostring(peer.name)
+    local also = M.elsewhere(peer, tool)
+    -- THE TOOL IS NAMED BY THE NAME THE CALLER CALLED - the advertised spelling everybody shares - and never
+    -- by the peer's own. This peer's own tool is `mcp_colmeio-cloud_search`; the name the model reads, calls
+    -- and copies into a spell is `peer_work__mcp_colmeio_cloud_search`, so naming the former would send it
+    -- looking for a second spelling that no surface prints. Old spellings resolve to this one before here.
+    local called_name = M.local_name(peer_name, tool.name)
+    local sentence = string.format('%s is %s: %s did not run, nothing was sent.', peer_name, state.phrase,
+      called_name)
+    if also then
+      sentence = sentence .. ' The same connector is on ' .. also.peer .. ': ' .. also.local_name .. '.'
+    end
+    return { ok = false, effect = 'none', online = false, state = 'offline', since = state.since,
+      peer = peer_name, node_id = peer.node_id, tool = called_name,
+      error = 'peer_offline:' .. peer_name, message = sentence, retryable = true,
+      alternative = also and { peer = also.peer, tool = also.local_name } or nil }
+  end
+  -- A NAME FROM BEFORE THE RULE CHANGED resolved above through `M.old_name`; the answer names the spelling to
+  -- use from now on, once. Computed from the claim count already in hand, so an advertised name costs nothing.
+  local renamed_to = (#claims == 0) and M.renamed(name) or nil
   local answer = dofile('lua/core/nodes.lua').remote_call(peer.node_id, 'federation',
     { action = 'call', name = tool.name, args = args or {} })
-  if type(answer) == 'table' then answer.peer = answer.peer or peer.name end
+  if type(answer) == 'table' then
+    answer.peer = answer.peer or peer.name
+    if renamed_to then answer.renamed_to = renamed_to end
+  end
   -- A PEER THAT CANNOT SERVE A CONNECTOR CALL SAYS SO, IN WORDS THE READER CAN ACT ON (24/11, G blocker).
   --
   -- The failure this names was measured on three pairs (main->main, main->v0.1.1, v0.1.1->v0.1.1): the peer

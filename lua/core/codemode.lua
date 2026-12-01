@@ -459,6 +459,16 @@ local function global_answer(name)
 end
 local function tool_lookup(catalog,execution,dispatch)
  local builtins=builtin_entries()
+ -- THE ONE OWNER OF A FEDERATED NAME (mission peer-tools-say-where-they-live, Fable's read of 49f75388a,
+ -- changes 1 and 3). Two questions about a peer tool are answered only there - is this the spelling from
+ -- before the name rule changed (it still resolves, and the answer names the spelling to use now), and does
+ -- this name stand for more than one tool (then it is refused by name, never answered for one of them).
+ -- Loaded once per lookup, so a `select:` costs no dofile and cannot disagree with a call.
+ local federation_owner=nil
+ do
+  local ok,module=pcall(dofile,'lua/core/federation.lua')
+  if ok and type(module)=='table' then federation_owner=module end
+ end
  local function copy(value) local out={} for key,item in pairs(value)do out[key]=item end return out end
  local function names()
   local list={}
@@ -494,9 +504,35 @@ local function tool_lookup(catalog,execution,dispatch)
  end
  local function entry(name,list)
   local wanted=tostring(name)
+  -- ONE NAME, SEVERAL TOOLS: refused here too, by name and with both candidates, so `select:`/`describeTool`
+  -- never silently answer for one of two tools the catalogue lists under one name.
+  if federation_owner and type(federation_owner.claimants)=='function' then
+   local claims=federation_owner.claimants(wanted)
+   if #claims>1 then
+    local candidates={}
+    for _,claim in ipairs(claims)do candidates[#candidates+1]=tostring(claim.peer.name)..': '..tostring(claim.tool.name) end
+    table.sort(candidates)
+    return {name=wanted,found=false,missing=true,error='federation_name_collision',callable=false,
+      candidates=candidates,reason=federation_owner.collision_text(wanted,claims)}
+   end
+  end
   local exact=false
   for _,schema in ipairs(catalog)do if schema['function'].name==wanted then exact=true break end end
-  if not exact then wanted=stem(wanted) or wanted end
+  local renamed_from=nil
+  if not exact then
+   wanted=stem(wanted) or wanted
+   -- THE SPELLING BEFORE THE NAME RULE CHANGED kept `-` (`peer_work__mcp_colmeio-cloud_search`): a saved
+   -- spell or an old transcript that asks for it gets the tool, and the answer's own `name` is the spelling
+   -- to use from now on - said once, by being the answer.
+   if federation_owner and type(federation_owner.renamed)=='function' then
+    local now=federation_owner.renamed(wanted)
+    if now then
+     for _,schema in ipairs(catalog)do
+      if schema['function'].name==now then renamed_from=wanted;wanted=now break end
+     end
+    end
+   end
+  end
   for _,schema in ipairs(catalog)do
    local f=schema['function']
    if f.name==wanted then
@@ -505,6 +541,7 @@ local function tool_lookup(catalog,execution,dispatch)
     local out={name=f.name,description=tostring(f.description or ''),parameters=f.parameters,
       schema=schema,execution=status,callable=not fenced}
     if fenced then out.route=route_of(f.name,status) end
+    if renamed_from then out.renamed_from=renamed_from end
     return out
    end
   end

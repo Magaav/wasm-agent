@@ -222,7 +222,7 @@ lua/core/server.lua||scripts/test-turn-signal.lua scripts/test-remote-pending.lu
 lua/core/federation.lua||scripts/test-federation.lua scripts/test-mcp-share.lua scripts/test-mcp-command.lua scripts/test-remote-field-support.lua scripts/test-whatsapp-one-surface.lua scripts/test-node-dispatch-wiring.lua|The federation's view of a tool call and of a peer.
 lua/core/feature_*.lua lua/core/features*.lua lua/core/canaries/* config/features/*|via:lua/core/land.lua|scripts/test-feature-canary.lua scripts/test-feature-health.lua scripts/test-feature-notice.lua scripts/test-land-canary-step.lua scripts/test-land-until.lua scripts/test-features-defaults.lua scripts/test-features-gate.lua|The features registry and its readers. scripts/test-land-until.lua exercises the landing's canary one hop away (scripts/lib/land-row.lua -> lua/core/land.lua, which dofiles lua/core/feature_canary.lua).
 lua/core/land.lua scripts/lib/land-*.lua scripts/lib/land*.mjs||scripts/test-land-plan.lua scripts/test-land-resume.lua scripts/test-land-sign.lua scripts/test-land-review.lua scripts/test-land-rows.lua scripts/test-land-resume-19-11.lua scripts/test-land-marks.lua scripts/test-land-release.lua scripts/test-land-gate-rows.lua scripts/test-land-gate-log.lua scripts/test-land-until.lua scripts/test-land-quick.lua scripts/test-land-quick-tests.lua scripts/test-land-quick-components.lua scripts/test-land-quick-main.lua scripts/test-land-quick-install.lua scripts/test-land-health-program.lua scripts/test-land-linux.lua scripts/test-land-canary-step.lua scripts/test-release-channel-e2e.lua scripts/test-event-ledger.lua scripts/test-no-silent-stops.lua scripts/test-graph-crash-recovery.lua scripts/test-hotreload.lua scripts/test-speed-board.lua|The landing machine: its steps, its ready box, its journal, and the rows that run a landing end to end.
-rust/* !rust/wa-term/*||*|A Rust crate with no derived row list: every row this fast path starts IS the shipped binary (`WA_SCRIPT=<row> wa`), and the pty rows drive it, so no list of rows can be proved to cover a change here - the whole suite runs. rust/wa-term/* has its own derived list above, and it is the one crate whose drawing rules the transcript rows judge directly.
+rust/* !rust/wa-term/* !rust/wa-sentinel/*||*|A Rust crate with no derived row list: every row this fast path starts IS the shipped binary (`WA_SCRIPT=<row> wa`), and the pty rows drive it, so no list of rows can be proved to cover a change here - the whole suite runs. rust/wa-term/* has its own derived list above, and it is the one crate whose drawing rules the transcript rows judge directly. rust/wa-sentinel/* is NOT the node binary (a separate program no Lua row runs; ship-select.mjs NOT_THE_NODE agrees): its rows are the ones that name its files (test-seamless reads src/main.rs) and its checks are the deploy area's (Fable 01/12: every sentinel ship ran all 633 checks).
 scripts/release* scripts/lib/release*||scripts/test-release-channel-e2e.lua scripts/test-release-sign.lua scripts/test-land-release.lua scripts/test-update-release-updater.lua|The release path a landing's linux step and a cut run.
 scripts/fast.sh scripts/lib/fast-rows.sh scripts/lib/fast-row-exec.sh scripts/fast-path.exclude|mirror:scripts/lib/fast-rows.sh|scripts/test-fast-row-environment.lua scripts/test-land-rows.lua scripts/test-land-gate-rows.lua scripts/test-release-sign.lua|The runner and its row inventory: the rows that read those files.
 MAP
@@ -286,6 +286,43 @@ wa_fast_is_document() {
 # EXIT 3 WHEN ANY `full` LINE WAS PRINTED, 0 OTHERWISE, 2 on a caller bug (no path, an empty path). The status
 # is the contract: a caller that ignored it would narrow a run on an unaccounted change, which is exactly the
 # failure this map exists to stop, so the answer "run everything" cannot be missed by reading stdout.
+# REACH THROUGH CARRIERS: a path no row or test names may still be read by a SCRIPT that one does - a helper sourced
+# by a script a check runs. Follow the files that name it (scripts/, verify/, factory/; never a test file, never the
+# path itself) up to three steps, and answer with what reaches the end of each chain:
+#   row   <row>    a Lua row names a carrier: it runs (as if it named the path)
+#   none  <path>   a check names a carrier: checks always run, so the change is exercised (named in the why)
+#   full  <path>   the runner itself (scripts/fast.sh) carries it: every row runs through it, so the whole suite
+# Empty output = no chain reaches a row or a check (the caller keeps its default: the whole suite).
+wa_fast_reach_through_carriers() {
+  local path="$1" candidates="$2" other_tests="$3" depth=0 frontier next p c carriers out="" seen_c=" "
+  frontier="$path"
+  while [ "$depth" -lt 3 ] && [ -n "$frontier" ]; do
+    next=""
+    for p in $frontier; do
+      # A carrier USES the path: a line that names it and is not a comment (a mention in prose is not a read).
+      carriers=$(git grep -nF -- "$p" -- 'scripts/*' 'verify/*' 'factory/*' 2>/dev/null \
+        | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(#|--|//|\*)' | cut -d: -f1 | sort -u | grep -vE '^scripts/test-' | grep -vxF -- "$path" || true)
+      for c in $carriers; do
+        case "$seen_c" in *" $c "*) continue ;; esac
+        seen_c="$seen_c$c "
+        if [ "$c" = scripts/fast.sh ]; then
+          out="$out$(printf 'full\t%s\tscripts/fast.sh (the runner every row goes through) uses it via %s' "$path" "$p")"$'\n'; continue
+        fi
+        local r t
+        for r in $(grep -lF -- "$c" $candidates 2>/dev/null < /dev/null || true); do
+          out="$out$(printf 'row\t%s\tthe row names %s, which uses %s' "$r" "$c" "$p")"$'\n'
+        done
+        for t in $(grep -lF -- "$c" $other_tests 2>/dev/null < /dev/null || true); do
+          wa_fast_runs_as_check "$t" && out="$out$(printf 'none\t%s\tcheck %s runs %s, which uses %s' "$path" "$t" "$c" "$p")"$'\n'
+        done
+        next="$next $c"
+      done
+    done
+    frontier="$next"; depth=$((depth + 1))
+  done
+  printf '%s' "$out"
+}
+
 wa_fast_required_rows() {
   local path
   if [ $# -eq 0 ]; then
@@ -375,6 +412,27 @@ wa_fast_required_rows() {
           printf 'skip\t%s\tonly %s names it, and a narrowed run does not execute that test (the full gate does)\n' "$path" "$one"
         fi
       done
+    elif [ -n "${WA_REQUIRED_BASE:-}" ] && [ ! -e "$path" ] && git cat-file -e "${WA_REQUIRED_BASE}:$path" 2>/dev/null; then
+      # A PATH THE CHANGE DELETED, AND NOTHING LEFT IN THE TREE NAMES IT (Fable 01/12: #230's revert removed
+      # scripts/deploy-proven-run.sh and the whole suite ran for it). A DELETION IS A FACT OF THE DIFF - the path is
+      # in the base and not in the tree - so only a diff run (required-rows.sh exports its base) can say it; a
+      # --paths what-if that names a missing path is still the stated default below. Every row and test was searched
+      # above by name and none names it, so no row can read its absence: what named it was deleted with it, or is a
+      # check that changed with it (the ship's check selection sees that change by its own rule).
+      printf 'none\t%s\tdeleted, and nothing left in the tree names it - no row can read its absence\n' "$path"
+    elif reach=$(wa_fast_reach_through_carriers "$path" "$candidates" "$other_tests") && [ -n "$reach" ]; then
+      # REACHED THROUGH WHAT USES IT (Fable 01/12: #236's helpers - scripts/lib/node-process.sh, lua-swap.sh,
+      # verify/gate-home-liveness.sh - held the lease 1791 s as "unaccounted" while the scripts that source them were
+      # each run by a check). See wa_fast_reach_through_carriers.
+      while IFS=$'\t' read -r kind one why; do
+        [ -n "$kind" ] || continue
+        if [ "$kind" = row ]; then
+          case "$seen" in *" $one "*) continue ;; esac
+          seen="$seen$one "
+        fi
+        printf '%s\t%s\t%s\n' "$kind" "$one" "$why"
+      done <<< "$reach"
+      grep -q '^full' <<< "$reach" && full=1
     elif wa_fast_is_document "$path"; then
       printf 'none\t%s\tno row names this document and no rule covers it: what it needs are checks (docs/HOST.md -> prompt-docs), not rows\n' "$path"
     else

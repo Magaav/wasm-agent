@@ -54,6 +54,7 @@ SESSION=""
 PROMPT=""
 REQUEST_ID=""
 EXPECTED_SHA=""
+DEPLOY_TARGET_ARG=""
 while [ $# -gt 0 ]; do
   case "$1" in
     # --force exists for one decision and one only: replacing a running commit that the target does not
@@ -63,6 +64,8 @@ while [ $# -gt 0 ]; do
     --require-main) REQUIRE_MAIN=1; shift ;;
     --request-id) REQUEST_ID="${2:-}"; shift 2 ;;
     --expected-sha) EXPECTED_SHA="${2:-}"; shift 2 ;;
+    # --commit <sha>: deploy THAT proven artifact (Fable 30/11), from a detached worktree at it; see step 0a.
+    --commit) DEPLOY_TARGET_ARG="${2:-}"; shift 2 ;;
     --reason) REASON="${2:-}"; shift 2 ;;
     --session) SESSION="${2:-}"; shift 2 ;;
     --prompt) PROMPT="${2:-}"; shift 2 ;;
@@ -165,7 +168,7 @@ sentinel_restart() {
   # The supervisor is long-lived and must start from the machine's own answer, not from one deploy's.
   case "${WA_DEPLOY_SENTINEL_SUDO:-0}" in
     0) env -u WA_DEPLOY_ROOT -u WA_DEPLOY_PIN -u WA_DEPLOY_PIN_DIR -u WA_DEPLOY_BUILD_TARGET \
-         -u WA_CODEMODE_TARGET_DIR "$INSTALL_DIR/$SENTINEL_NAME" restart ;;
+         -u WA_CODEMODE_TARGET_DIR WA_INSTALL_DIR="$INSTALL_DIR" "$INSTALL_DIR/$SENTINEL_NAME" restart ;;
     1)
       case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) echo 'sentinel sudo restart is POSIX-only' >&2; return 1 ;; esac
       sudo -n env "WASM_AGENT_HOME=$(wa_home_dir)" "WA_INSTALL_DIR=$INSTALL_DIR" \
@@ -201,10 +204,11 @@ write_result() { # ok detail [verdict] [problems]
   # THE SHARED RESULT BELONGS TO THE DEPLOY THAT HOLDS THE RECORD (25/11, item 6): a refusal that never touched the
   # install writes its own request's result and a log line, never this file.
   local record
-  record="$(printf '{"verdict":"%s","problems":%s,"ok":%s,"commit":"%s","branch":"%s","node_sha256":"%s","sentinel_sha256":"%s","watcher_pid":"%s","detail":"%s","reason":"%s","at":"%s","request_id":"%s","expected_sha":"%s","phases":%s}' \
+  record="$(printf '{"verdict":"%s","problems":%s,"ok":%s,"commit":"%s","branch":"%s","node_sha256":"%s","sentinel_sha256":"%s","watcher_pid":"%s","detail":"%s","reason":"%s","at":"%s","request_id":"%s","expected_sha":"%s","phases":%s,"outcome":"%s","newest_proven":"%s"}' \
     "$verdict" "$problems" "$1" "${COMMIT:-}" "${BRANCH:-}" "${HASH:-}" "${SENTINEL_HASH:-}" \
     "${SENTINEL_NEW_PID:-${SENTINEL_WATCH_PID:-}}" "$(_esc "$2")" "$(_esc "$REASON")" \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(_esc "$REQUEST_ID")" "$(_esc "$EXPECTED_SHA")" "$(wa_phases_json)")"
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(_esc "$REQUEST_ID")" "$(_esc "$EXPECTED_SHA")" "$(wa_phases_json)" \
+    "$(_esc "${DEPLOY_OUTCOME:-}")" "$(_esc "${NEWEST_PROVEN:-}")")"
   if [ "${HOLDS_ALIVE:-1}" = 1 ]; then
     printf '%s\n' "$record" > "$INSTALL_DIR/deploy-result.json" 2>/dev/null || true
   fi
@@ -294,6 +298,9 @@ fail() {
   printf '%s\t%s\t%s\t%s\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" "${COMMIT:-unknown}" "${BRANCH:-unknown}" "$*" \
     >> "$INSTALL_DIR/deploy.log" 2>/dev/null
   write_result false "$*"
+  # FAIL_CODE: a refusal that is a DIFFERENT answer, not an error - 75 (EX_TEMPFAIL) is "the target is on main and
+  # its artifact is not published yet", which a requester may ask again for once it is (Fable 30/11).
+  [ -z "${FAIL_CODE:-}" ] || exit "$FAIL_CODE"
   # A requested deploy is answered, including when the answer is no - but not from here. The report belongs to
   # the sentinel that spawned this script (`deploy_outcome`), which settles it from the `result.json` written
   # just above, from this process's exit status, or from its own watchdog. It used to be queued here, and that
@@ -463,6 +470,21 @@ fi
 if [ -n "${WA_SERVICE_DIR:-}" ] && ! wa_same_dir "$WA_SERVICE_DIR" "$INSTALL_DIR"; then
   fail "the service runs the node from $WA_SERVICE_DIR (${WA_SERVICE_CLAIM:-no source named}) and this deploy would install into $INSTALL_DIR - they are different installs. Install where the service runs (WA_INSTALL_DIR=$WA_SERVICE_DIR), or repoint the service at $INSTALL_DIR and reload it, then deploy"
 fi
+# THE HOME SAYS WHO ITS SENTINEL IS (Fable 01/12, foreign_home): <home>/.wasm-agent/sentinel/owner names the sentinel
+# that serves this home, and a sentinel anywhere else is refused by the binary itself. The installer is the one writer
+# that may move it, and only when the move is NAMED: a deploy into another install dir than the recorded owner's is
+# refused here, before anything is installed, unless WA_DEPLOY_SENTINEL_OWNER_MOVE=1 says the home moves on purpose.
+SENTINEL_OWNER_FILE="$(wa_config_dir)/sentinel/owner"
+# The name is the non-Windows one on purpose: SENTINEL_NAME is resolved much later (from the built binary), and
+# Windows has no owner record (the case below). Reading SENTINEL_NAME here was "unbound" under set -u (#231).
+SENTINEL_OWNER_NEW="$(CDPATH= cd -- "$INSTALL_DIR" 2>/dev/null && pwd -P)/wa-sentinel"
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) SENTINEL_OWNER_FILE="" ;; esac
+if [ -n "$SENTINEL_OWNER_FILE" ] && [ -f "$SENTINEL_OWNER_FILE" ]; then
+  SENTINEL_OWNER_WAS="$(head -1 "$SENTINEL_OWNER_FILE" 2>/dev/null | tr -d '\r')"
+  if [ -n "$SENTINEL_OWNER_WAS" ] && [ "$SENTINEL_OWNER_WAS" != "$SENTINEL_OWNER_NEW" ] && [ "${WA_DEPLOY_SENTINEL_OWNER_MOVE:-0}" != 1 ]; then
+    fail "refused(sentinel_owner_elsewhere): this home ($(wa_home_dir)) is served by the sentinel recorded in $SENTINEL_OWNER_FILE ($SENTINEL_OWNER_WAS), and this deploy would install $SENTINEL_OWNER_NEW. A scratch install never takes over a live home. If the home really moves, say so: WA_DEPLOY_SENTINEL_OWNER_MOVE=1. Nothing was written."
+  fi
+fi
 if [ -n "${WA_SERVICE_DIR:-}" ] && [ -n "$EXPLICIT_INSTALL" ]; then
   echo "deploy: $INSTALL_DIR is where the machine runs its node (${WA_SERVICE_CLAIM:-unknown})"
 elif [ -n "${WA_SERVICE_DIR:-}" ]; then
@@ -508,6 +530,63 @@ cd "$ROOT" || fail "cannot enter the worktree to deploy from: $ROOT"
 # fact recorded about where the deploy came from names this directory. If it is a canonical checkout a
 # landing may move it at any moment; the build reads a pinned worktree instead (step 3c).
 SOURCE_ROOT="$ROOT"
+
+# 0a. A NAMED TARGET IS A PROVEN ARTIFACT (Fable 30/11, the deploy lane's first rule). `--commit <sha>` deploys that
+#     commit when it is on origin/main AND a release installs it by download (scripts/lib/deploy-target.sh); anything
+#     else is refused naming the newest commit that is. It never moves a node backwards: a target the installed commit
+#     already contains is refused unless WA_DEPLOY_ROLLBACK=1 says this is a rollback. The deploy then runs from a
+#     detached worktree at the target - this script, that tree's sources - and step 0b's ancestry rule accepts it.
+# --expected-sha (the sentinel's protocol deploy) asks the same question: "this exact proven sha" (Fable 30/11, (iv)).
+if [ -n "$EXPECTED_SHA" ] && [ -n "$DEPLOY_TARGET_ARG" ] && [ "$EXPECTED_SHA" != "$DEPLOY_TARGET_ARG" ]; then
+  fail "refused(target_twice): --commit $DEPLOY_TARGET_ARG and --expected-sha $EXPECTED_SHA name two targets; give one"
+fi
+[ -n "$DEPLOY_TARGET_ARG" ] || DEPLOY_TARGET_ARG="$EXPECTED_SHA"
+DEPLOY_PROVEN=""
+if [ -n "$DEPLOY_TARGET_ARG" ]; then
+  . "$(cd "$(dirname "$0")" && pwd)/lib/deploy-target.sh" || fail "refused(target_lib_missing): scripts/lib/deploy-target.sh is not beside this script"
+  git -C "$ROOT" fetch -q origin 2>/dev/null || true
+  TARGET_SHA="$(git -C "$ROOT" rev-parse --verify -q "$DEPLOY_TARGET_ARG^{commit}" 2>/dev/null)" \
+    || fail "refused(target_unknown): $DEPLOY_TARGET_ARG is not a commit this checkout has (git fetch, or name a full sha)"
+  git -C "$ROOT" merge-base --is-ancestor "$TARGET_SHA" origin/main 2>/dev/null \
+    || fail "refused(target_not_on_main): ${TARGET_SHA:0:12} is not on origin/main; a deploy installs main commits only"
+  if wa_deploy_proven "$ROOT" "$TARGET_SHA"; then
+    DEPLOY_PROVEN=yes
+  elif [ "${WA_DEPLOY_UNPROVEN:-0}" = 1 ]; then
+    # (v): building a commit no release installs is allowed only when asked for by name, and the install record says so.
+    DEPLOY_PROVEN=unproven-by-request
+    note "WA_DEPLOY_UNPROVEN=1: ${TARGET_SHA:0:12} has no release installable by download; building it from source, recorded as proven=unproven-by-request"
+  else
+    NEWEST_PROVEN="$(wa_deploy_newest_proven "$ROOT")" || NEWEST_PROVEN=""
+    # The machine-readable line a requester reads (the old one sees a refusal; the new one can ask for this sha).
+    echo "deploy: newest_proven=${NEWEST_PROVEN:-none}" >&2
+    # Not yet proven: on main and newer than the newest proven - its artifact may still be on its way. Exit 75.
+    if [ -n "$NEWEST_PROVEN" ] && git -C "$ROOT" merge-base --is-ancestor "$NEWEST_PROVEN" "$TARGET_SHA" 2>/dev/null; then FAIL_CODE=75; fi
+    [ -n "$NEWEST_PROVEN" ] || FAIL_CODE=""
+    # THE ANSWER IS A FIELD, NOT A SENTENCE (Fable 30/11): result.json carries outcome=not_proven and newest_proven,
+    # and a sentinel keys on that (or on exit 75) - the sentence below is for people and may be reworded.
+    DEPLOY_OUTCOME=not_proven
+    fail "refused(target_not_proven): ${TARGET_SHA:0:12} has no release installable by download; the newest proven commit is ${NEWEST_PROVEN:-none found among the newest ${WA_DEPLOY_PROVEN_SCAN:-20} commits of origin/main}${NEWEST_PROVEN:+ - ask for that one: --commit $NEWEST_PROVEN, or --expected-sha $NEWEST_PROVEN from a sentinel}. Nothing was built."
+  fi
+  INSTALLED_SHA="$(sed -n 's/^commit=//p' "$INSTALL_DIR/installed.txt" 2>/dev/null | head -1)"
+  if [ -n "$INSTALLED_SHA" ] && [ "$INSTALLED_SHA" != "$TARGET_SHA" ] && [ "${WA_DEPLOY_ROLLBACK:-0}" != 1 ] \
+    && git -C "$ROOT" cat-file -e "$INSTALLED_SHA^{commit}" 2>/dev/null \
+    && git -C "$ROOT" merge-base --is-ancestor "$TARGET_SHA" "$INSTALLED_SHA" 2>/dev/null; then
+    fail "refused(target_behind_installed): ${TARGET_SHA:0:12} is older than the installed ${INSTALLED_SHA:0:12}; a deploy moves forward only (WA_DEPLOY_ROLLBACK=1 with --reason for a rollback). Nothing was built."
+  fi
+  if [ "$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)" != "$TARGET_SHA" ]; then
+    TARGET_TREES="${WA_DEPLOY_PIN_DIR:-${TMPDIR:-/tmp}/wa-deploy-pins}"
+    TARGET_TREE="$TARGET_TREES/target-${TARGET_SHA:0:12}"
+    mkdir -p "$TARGET_TREES" || fail "refused(target_tree_unwritable): $TARGET_TREES"
+    if [ "$(git -C "$TARGET_TREE" rev-parse HEAD 2>/dev/null)" != "$TARGET_SHA" ]; then
+      git -C "$ROOT" worktree remove --force "$TARGET_TREE" >/dev/null 2>&1; rm -rf "$TARGET_TREE"
+      git -C "$ROOT" worktree add -q --detach "$TARGET_TREE" "$TARGET_SHA" >/dev/null 2>&1 \
+        || fail "refused(target_tree_failed): could not make a worktree at ${TARGET_SHA:0:12} in $TARGET_TREE"
+    fi
+    note "deploying the proven artifact ${TARGET_SHA:0:12} from $TARGET_TREE (the checkout $SOURCE_ROOT is at $(git -C "$ROOT" rev-parse --short=12 HEAD))"
+    ROOT="$TARGET_TREE"; SOURCE_ROOT="$ROOT"; export WA_DEPLOY_ROOT="$ROOT"
+    cd "$ROOT" || fail "cannot enter $ROOT"
+  fi
+fi
 
 # THE DEPLOY SAYS IT IS RUNNING BEFORE ANY NETWORK - AND AFTER THE REFUSALS THAT NEED NONE (25/11, Fable).
 # The record used to be written after the lock claim - after the components preflight, the git fetches, the program
@@ -633,16 +712,26 @@ while :; do
   # A detached worktree is a build pin, and no landing ever moves one. Waiting the whole bound for it to
   # become origin/main was 600 s spent on an answer that cannot change (wasm_the_first 2026-11-11, where
   # the cause was WA_DEPLOY_ROOT inherited by the watcher from the deploy that started it). Say it once.
-  if [ "$HEAD_NOW" != "$MAIN_NOW" ] && [ "$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" = "HEAD" ]; then
-    fail "refused(source_pin_stale): $SOURCE_ROOT is a detached worktree at ${HEAD_NOW:0:12} and origin/main is ${MAIN_NOW:0:12}; a landing never fast-forwards a detached tree, so this wait could only time out after ${WA_TREE_WAIT}s. Unset WA_DEPLOY_ROOT (a deploy exports it for the processes it starts and a watcher started by one inherits it), or point it at the canonical checkout. Nothing was built."
+  # ANCESTRY DECIDES FIRST (Fable 30/11): a detached tree at a commit that IS on main is a main commit (the rule just
+  # below), and deploying a proven artifact means exactly such a tree. Only a detached tree OFF main is stale.
+  # "On main" means on ANY main this checkout deploys from - origin and each wa.deployRemote (the rule below asks
+  # the same set): a detached tree on host/main is not stale.
+  PIN_ON_MAIN=no
+  for PIN_REMOTE in origin $(git config --get-all wa.deployRemote 2>/dev/null); do
+    git merge-base --is-ancestor "$HEAD_NOW" "$PIN_REMOTE/main" 2>/dev/null && { PIN_ON_MAIN=yes; break; }
+  done
+  if [ "$HEAD_NOW" != "$MAIN_NOW" ] && [ "$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" = "HEAD" ] \
+    && [ "$PIN_ON_MAIN" = no ]; then
+    fail "refused(source_pin_stale): $SOURCE_ROOT is a detached worktree at ${HEAD_NOW:0:12}, which is not on origin/main (${MAIN_NOW:0:12}): a deploy installs main commits only, and a landing never fast-forwards a detached tree, so this wait could only time out after ${WA_TREE_WAIT}s. Unset WA_DEPLOY_ROOT (a deploy exports it for the processes it starts and a watcher started by one inherits it), or point it at the canonical checkout. Nothing was built."
   fi
   # IS THIS TREE ON MAIN, OR IS IT THE TIP? (P0, 27/11: a peer's update waited the full 600 s and refused
   # `canonical_busy` while the factory landed every ~10 minutes - with HEAD == origin/main as the test, a tree whose
   # deploy fetches can never install, because origin/main never stops moving.) Ancestry answers the question the
   # deploy actually needs: a tree on a main commit that has since moved forward IS main. A clean tree is still
   # required, and a commit that is NOT an ancestor still waits and then refuses by name.
-  if [ "$DIRT_NOW" = "0" ] && [ -n "$HEAD_NOW" ] && [ -n "$MAIN_NOW" ]     && git merge-base --is-ancestor "$HEAD_NOW" "$MAIN_NOW" 2>/dev/null; then
-    [ "$HEAD_NOW" = "$MAIN_NOW" ] || note "the tree is on ${HEAD_NOW:0:12}, which is on origin/main (${MAIN_NOW:0:12}) but not its tip: deploying the tree as it is, which is a main commit"
+  # Any main this checkout deploys from counts (PIN_ON_MAIN above: origin and each wa.deployRemote).
+  if [ "$DIRT_NOW" = "0" ] && [ -n "$HEAD_NOW" ] && [ -n "$MAIN_NOW" ] && [ "$PIN_ON_MAIN" = yes ]; then
+    [ "$HEAD_NOW" = "$MAIN_NOW" ] || note "the tree is on ${HEAD_NOW:0:12}, which is on $PIN_REMOTE/main but not origin/main's tip (${MAIN_NOW:0:12}): deploying the tree as it is, which is a main commit"
     break
   fi
   if [ "$TREE_WAITED" -ge "$WA_TREE_WAIT" ]; then
@@ -761,7 +850,8 @@ RELEASE="$(git describe --tags --exact-match "$COMMIT" 2>/dev/null | sed 's/^v//
 if [ -n "$EXPECTED_SHA" ]; then
   case "$REQUEST_ID" in ''|*[!a-zA-Z0-9-]*) fail "invalid protocol request id" ;; esac
   [ "$(git rev-parse HEAD)" = "$EXPECTED_SHA" ] || fail "source changed from expected SHA before build"
-  [ "$(git rev-parse origin/main)" = "$EXPECTED_SHA" ] || fail "expected SHA is not exact origin/main"
+  # On main, not the tip (Fable 30/11, (iv)): step 0a proved it, and checks it again here against the fetched main.
+  git merge-base --is-ancestor "$EXPECTED_SHA" origin/main 2>/dev/null || fail "expected SHA is not on origin/main"
 fi
 
 # 2b. The port this deploy will be restarted onto, and who is holding it right now.
@@ -777,7 +867,7 @@ fi
 if command -v wa_port_pid >/dev/null 2>&1; then
   LISTENER_PID="$(wa_port_pid "$PORT")"
   SERVICE_PID="$(wa_service_pid)"
-  RECORDED_PID="$(tr -d '[:space:]' < "$INSTALL_DIR/serve.pid" 2>/dev/null)"
+  RECORDED_PID="$( { tr -d '[:space:]' < "$INSTALL_DIR/serve.pid"; } 2>/dev/null)"
   EXPECTED_PID="${SERVICE_PID:-$RECORDED_PID}"
   LISTENER_IMAGE=""
   [ -n "$LISTENER_PID" ] && LISTENER_IMAGE="$(wa_pid_image "$LISTENER_PID")"
@@ -2261,6 +2351,14 @@ else
   echo "deploy: sentinel $SENTINEL_NAME installed"
   SENTINEL_HASH="$(sha256sum < "$INSTALL_DIR/$SENTINEL_NAME" 2>/dev/null | awk '{print $1}')"
 fi
+# The installer records who serves this home (see sentinel_owner_elsewhere above); the binary refuses every other one.
+if [ -n "$SENTINEL_OWNER_FILE" ]; then
+  mkdir -p "$(dirname "$SENTINEL_OWNER_FILE")" \
+    && printf '%s\nwritten by deploy.sh at %s%s\n' "$SENTINEL_OWNER_NEW" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+         "$([ "${SENTINEL_OWNER_WAS:-$SENTINEL_OWNER_NEW}" = "$SENTINEL_OWNER_NEW" ] || echo " (moved from ${SENTINEL_OWNER_WAS}, WA_DEPLOY_SENTINEL_OWNER_MOVE=1)")" > "$SENTINEL_OWNER_FILE" \
+    || fail "could not record this home's sentinel in $SENTINEL_OWNER_FILE"
+  echo "deploy: this home's sentinel is $SENTINEL_OWNER_NEW (recorded in $SENTINEL_OWNER_FILE)"
+fi
 # THE MODE IS SET, NOT INHERITED (24/11, Fable). `cp -f` over an existing file keeps the DESTINATION's
 # mode and a fresh copy takes the source's, so what ends up installed depended on what happened to be at
 # the destination - a supervisor left 0644 by an older path would be "installed" un-runnable, and the only
@@ -2388,10 +2486,10 @@ record_installed() {
   # `install_dir=` is the record's own statement of where it was written, and of which directory the machine
   # runs the node from. A record that cannot say that is a record a later reader has to guess about - and
   # `~/.wasm-agent/installed.txt`, empty on the node this rule was written for, is what guessing looks like.
-  printf 'commit=%s\nbranch=%s\ndirty=%s\nsha256=%s\nsentinel_sha256=%s\nupgrade_sha256=%s\ninstall_dir=%s\nservice_install_dir=%s\nsource_provenance=clean-built-by-deploy\nrecord_role=final\nvia=deploy.sh\nsource_worktree=%s\nbuild_pin=%s\nat=%s\nreason=%s\n' \
+  printf 'commit=%s\nbranch=%s\ndirty=%s\nsha256=%s\nsentinel_sha256=%s\nupgrade_sha256=%s\ninstall_dir=%s\nservice_install_dir=%s\nsource_provenance=clean-built-by-deploy\nrecord_role=final\nvia=deploy.sh\nsource_worktree=%s\nbuild_pin=%s\nat=%s\nreason=%s\nproven=%s\n' \
     "$record_commit" "$BRANCH" "$record_dirty" "$HASH" "$SENTINEL_HASH" "$UPGRADE_HASH" "$INSTALL_DIR" "${WA_SERVICE_DIR:-unverified}" \
     "${SOURCE_ROOT:-$ROOT}" "${BUILD_PIN:-unpinned}" \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$reason_line" \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$reason_line" "${DEPLOY_PROVEN:-unchecked}" \
     > "$record_tmp" || fail "node installed, but installed.txt could not be written"
   # The identity the binary reported, beside the ids above: with build_info=yes a reader can see that commit=
   # is the bytes' own answer rather than this deploy's intention, and an ancestry override is a record instead
@@ -2619,11 +2717,11 @@ elif [ ! -f "$SENTINEL_CONFIG/sentinel/stop" ]; then
   if [ -n "$WATCHER_SUPERVISOR" ]; then
     echo "deploy: starting the sentinel through its unit: $WATCHER_COMMAND"
     env -u WA_DEPLOY_ROOT -u WA_DEPLOY_PIN -u WA_DEPLOY_PIN_DIR -u WA_DEPLOY_BUILD_TARGET \
-      -u WA_CODEMODE_TARGET_DIR WA_SENTINEL_SUPERVISOR="$WATCHER_SUPERVISOR" \
+      -u WA_CODEMODE_TARGET_DIR WA_SENTINEL_SUPERVISOR="$WATCHER_SUPERVISOR" WA_INSTALL_DIR="$INSTALL_DIR" \
       "$INSTALL_DIR/$SENTINEL_NAME" start || fail_installed "node installed, but the sentinel would not start" "$WATCHER_COMMAND"
   else
     env -u WA_DEPLOY_ROOT -u WA_DEPLOY_PIN -u WA_DEPLOY_PIN_DIR -u WA_DEPLOY_BUILD_TARGET \
-      -u WA_CODEMODE_TARGET_DIR "$INSTALL_DIR/$SENTINEL_NAME" start || fail_installed "node installed, but the sentinel would not start" "$WATCHER_COMMAND"
+      -u WA_CODEMODE_TARGET_DIR WA_INSTALL_DIR="$INSTALL_DIR" "$INSTALL_DIR/$SENTINEL_NAME" start || fail_installed "node installed, but the sentinel would not start" "$WATCHER_COMMAND"
   fi
   SENTINEL_NEW_PID=""
   for _ in $(seq 1 50); do
@@ -2899,7 +2997,8 @@ if [ -d "$ROOT/jobs" ] && [ -d "$ROOT/scripts" ]; then
       echo "deploy: job $JOB_NAME unchanged"
       continue
     fi
-    if "$INSTALL_DIR/$SENTINEL_NAME" job put "$INSTALL_DIR/scripts/$JOB_NAME.job.json" >/dev/null 2>&1; then
+    # The sentinel is told which install it is (Fable 01/12, foreign_home): it acts only on the home it is installed in.
+    if WA_INSTALL_DIR="$INSTALL_DIR" "$INSTALL_DIR/$SENTINEL_NAME" job put "$INSTALL_DIR/scripts/$JOB_NAME.job.json" >/dev/null 2>&1; then
       PIPELINE=$((PIPELINE + 1))
       # The store disables a job whose definition changed, and that is deliberate: editing invalidates
       # approval. So the deploy must not quietly re-enable it from the file - the operator's checkbox is the
@@ -2980,7 +3079,8 @@ esac
 echo "deploy: /health -> $(curl -s -m 5 "http://127.0.0.1:$PORT/health" | head -c 260)"
 if [ -n "$EXPECTED_SHA" ]; then
   [ "$(git rev-parse HEAD)" = "$EXPECTED_SHA" ] && [ -z "$(git status --porcelain)" ] \
-    && [ "$(git ls-remote origin refs/heads/main | awk '{print $1}')" = "$EXPECTED_SHA" ] \
+    && { REMOTE_MAIN_NOW="$(git ls-remote origin refs/heads/main | awk '{print $1}')"; [ "$REMOTE_MAIN_NOW" = "$EXPECTED_SHA" ] \
+         || { git fetch -q origin 2>/dev/null; git merge-base --is-ancestor "$EXPECTED_SHA" "$REMOTE_MAIN_NOW" 2>/dev/null; }; } \
     || fail "source changed before final installation record"
 fi
 PROOF_NODE_SCRIPT="$ROOT/scripts/sentinel-install-proof.mjs"; PROOF_NODE_ROOT="$ROOT"; PROOF_NODE_INSTALL="$INSTALL_DIR"

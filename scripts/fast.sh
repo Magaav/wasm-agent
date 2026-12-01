@@ -1234,6 +1234,8 @@ if command -v node >/dev/null 2>&1; then
   # lander THAT, so a branch rewritten after submit is rejected stale_sha instead of landing a moved tip.
   check queue-pin node scripts/test-queue-pin.mjs
   check landing-queue node scripts/test-landing-queue.mjs
+  # The lease a lander takes waits out another process's probe (01/12: #237's lander died on "database is locked").
+  check sqlite-lease node scripts/test-sqlite-lease.mjs
 check ship-check node scripts/test-ship-check.mjs
 check live-home-guard-test bash scripts/test-live-home-guard.sh
 check release-lane bash scripts/test-release-lane.sh
@@ -1308,6 +1310,14 @@ WA_BIN="$bin" check deploy-wait bash scripts/test-deploy-wait.sh
 # fixture repository whose bundle main is behind origin/main, and the node's own Lua prints the pause,
 # 'did not happen' and release lines - each must name the commit a deploy would install.
 WA_BIN="$bin" check deploy-target bash scripts/test-deploy-target.sh
+# One owner for how a release file is fetched (Fable 30/11, (c)): a tokenless home takes the public URL and never the API.
+check release-fetch bash scripts/test-release-fetch.sh
+# Deploy deploys a proven artifact (Fable 30/11): --commit, refusal naming the newest proven, forward only, ancestry
+# before source_pin_stale.
+check deploy-proven-target bash scripts/test-deploy-proven-target.sh
+# A deploy installs main commits only - origin/main or a wa.deployRemote main - and a detached tree off every main is
+# refused by name before anything is built (30/11: red since 62c3c064b/06499e5f6 moved what the control stops at).
+check deploy-on-main bash scripts/test-deploy-on-main.sh
 # THE UPGRADE FROM THE LAST RELEASE (Fable 24/11): a ledger created by v0.1.1's own setup, upgraded by THIS
 # tree, must have a fresh ledger's columns and must dispatch a wake. RED on main: self_wakes missing run_id.
 WA_BIN="$bin" check ledger-upgrade bash scripts/test-ledger-upgrade.sh
@@ -1515,6 +1525,7 @@ check operation-status-waits env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scri
 # A SENTINEL TOLD WHERE ITS HOME IS MUST NEVER OPEN THE OPERATOR ONE (28/11, P0): with WASM_AGENT_HOME set it
 # reports that home, writes its tree there, and leaves HOME alone.
 check sentinel-home bash scripts/test-sentinel-home.sh
+check sentinel-foreign-home bash scripts/test-sentinel-foreign-home.sh
 # TURNING THE INSTANCE ON MUST MAKE IT REACHABLE (29/11, Victor): on work a stale sentinel.pid said 16, pid 16 was
 # alive again in the new container namespace, and the watcher refused to start until a person typed `wa`.
 check sentinel-boot-reachable bash scripts/test-sentinel-boot-reachable.sh
@@ -1565,6 +1576,14 @@ check status-resets env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-
   # reports down as up come home. It replaces the previous round's "one notch = one PageUp" row, which
   # is the behaviour the operator rejected. The real binary in a private tmux pty, as the rows above.
   WA_BIN="$bin" check wheel-lines-pty node scripts/test-wheel-lines-pty.mjs
+  # CLICK-AND-DRAG SELECTS TEXT IN THE INPUT BOX (drag-selects-in-the-input, Victor 30/11: "we cannot
+  # click and drag and select text inside the text-area. we can with shift and the keyboard but we
+  # cannot with mouse"): real SGR press/motion/release reports over the draft box - one line, a
+  # multi-line draft, wide characters, after a resize, mid-run - with the crossed cells highlighted and
+  # Ctrl+C saying "Copied N characters", typing replacing the selection, a click clearing it, and a
+  # drag that leaves the box keeping the selection the region the PRESS was in. On the base every one
+  # of those failed: the box got no press at all. The real binary in a private tmux pty, as above.
+  WA_BIN="$bin" check drag-selects-pty node scripts/test-drag-selects-pty.mjs
   # THE LAST REQUEST STAYS ON THE TOP ROW, AND A MESSAGE HAS ONE OF ITS OWN ABOVE IT (pinned-prompt-
   # and-notice-row, Victor 23/11 11:20Z): during a streaming run the request is the first row of the
   # window; a copy is announced on the notice row ABOVE it and never on the session status bar; the

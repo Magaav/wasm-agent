@@ -29,8 +29,20 @@ BASE="${WA_ROW_SCRATCH_ROOT:-${TMPDIR:-/tmp}}"
 case "$BASE" in */.wasm-agent|*/.wasm-agent/*) BASE=/tmp ;; esac
 W=$(mktemp -d "$BASE/wa-vfreal-XXXXXX") || { echo 'FAIL: no scratch' >&2; exit 2; }
 cleanup() {
+  # THE WATCHER THIS ROW STARTED IS STOPPED BY ITS RECORDED PID AND PROVEN GONE before the home is removed (law 3,
+  # 01/12). MEASURED: this row SKIPped after starting one, the two stops did not end it, and rm -rf removed the home
+  # under it - the watcher ran on with the LIVE install's binary until it was found and stopped by hand.
+  local wpid=""
+  wpid=$(tr -d '[:space:]' < "$W/home/.wasm-agent/sentinel/sentinel.pid" 2>/dev/null)
   WA_SENTINEL_SUPERVISOR=none "$SENTINEL" stop >/dev/null 2>&1
   WA_SENTINEL_SUPERVISOR=none "$SENTINEL" stop >/dev/null 2>&1
+  if [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null \
+     && tr '\0' '\n' < "/proc/$wpid/environ" 2>/dev/null | grep -qxF "HOME=$W/home"; then
+    for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$wpid" 2>/dev/null || break; sleep 0.5; done
+    kill "$wpid" 2>/dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$wpid" 2>/dev/null || break; sleep 0.2; done
+    kill -0 "$wpid" 2>/dev/null && echo "test-version-folders-real-upgrade: LEAK: its watcher pid $wpid survived the stop and a TERM" >&2
+  fi
   chmod -R u+w "$W" 2>/dev/null; rm -rf "$W"
 }
 trap cleanup EXIT
