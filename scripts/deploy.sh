@@ -699,17 +699,24 @@ while :; do
   # the cause was WA_DEPLOY_ROOT inherited by the watcher from the deploy that started it). Say it once.
   # ANCESTRY DECIDES FIRST (Fable 30/11): a detached tree at a commit that IS on main is a main commit (the rule just
   # below), and deploying a proven artifact means exactly such a tree. Only a detached tree OFF main is stale.
+  # "On main" means on ANY main this checkout deploys from - origin and each wa.deployRemote (the rule below asks
+  # the same set): a detached tree on host/main is not stale.
+  PIN_ON_MAIN=no
+  for PIN_REMOTE in origin $(git config --get-all wa.deployRemote 2>/dev/null); do
+    git merge-base --is-ancestor "$HEAD_NOW" "$PIN_REMOTE/main" 2>/dev/null && { PIN_ON_MAIN=yes; break; }
+  done
   if [ "$HEAD_NOW" != "$MAIN_NOW" ] && [ "$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" = "HEAD" ] \
-    && ! git merge-base --is-ancestor "$HEAD_NOW" "$MAIN_NOW" 2>/dev/null; then
-    fail "refused(source_pin_stale): $SOURCE_ROOT is a detached worktree at ${HEAD_NOW:0:12} and origin/main is ${MAIN_NOW:0:12}; a landing never fast-forwards a detached tree, so this wait could only time out after ${WA_TREE_WAIT}s. Unset WA_DEPLOY_ROOT (a deploy exports it for the processes it starts and a watcher started by one inherits it), or point it at the canonical checkout. Nothing was built."
+    && [ "$PIN_ON_MAIN" = no ]; then
+    fail "refused(source_pin_stale): $SOURCE_ROOT is a detached worktree at ${HEAD_NOW:0:12}, which is not on origin/main (${MAIN_NOW:0:12}): a deploy installs main commits only, and a landing never fast-forwards a detached tree, so this wait could only time out after ${WA_TREE_WAIT}s. Unset WA_DEPLOY_ROOT (a deploy exports it for the processes it starts and a watcher started by one inherits it), or point it at the canonical checkout. Nothing was built."
   fi
   # IS THIS TREE ON MAIN, OR IS IT THE TIP? (P0, 27/11: a peer's update waited the full 600 s and refused
   # `canonical_busy` while the factory landed every ~10 minutes - with HEAD == origin/main as the test, a tree whose
   # deploy fetches can never install, because origin/main never stops moving.) Ancestry answers the question the
   # deploy actually needs: a tree on a main commit that has since moved forward IS main. A clean tree is still
   # required, and a commit that is NOT an ancestor still waits and then refuses by name.
-  if [ "$DIRT_NOW" = "0" ] && [ -n "$HEAD_NOW" ] && [ -n "$MAIN_NOW" ]     && git merge-base --is-ancestor "$HEAD_NOW" "$MAIN_NOW" 2>/dev/null; then
-    [ "$HEAD_NOW" = "$MAIN_NOW" ] || note "the tree is on ${HEAD_NOW:0:12}, which is on origin/main (${MAIN_NOW:0:12}) but not its tip: deploying the tree as it is, which is a main commit"
+  # Any main this checkout deploys from counts (PIN_ON_MAIN above: origin and each wa.deployRemote).
+  if [ "$DIRT_NOW" = "0" ] && [ -n "$HEAD_NOW" ] && [ -n "$MAIN_NOW" ] && [ "$PIN_ON_MAIN" = yes ]; then
+    [ "$HEAD_NOW" = "$MAIN_NOW" ] || note "the tree is on ${HEAD_NOW:0:12}, which is on $PIN_REMOTE/main but not origin/main's tip (${MAIN_NOW:0:12}): deploying the tree as it is, which is a main commit"
     break
   fi
   if [ "$TREE_WAITED" -ge "$WA_TREE_WAIT" ]; then
@@ -845,7 +852,7 @@ fi
 if command -v wa_port_pid >/dev/null 2>&1; then
   LISTENER_PID="$(wa_port_pid "$PORT")"
   SERVICE_PID="$(wa_service_pid)"
-  RECORDED_PID="$(tr -d '[:space:]' < "$INSTALL_DIR/serve.pid" 2>/dev/null)"
+  RECORDED_PID="$( { tr -d '[:space:]' < "$INSTALL_DIR/serve.pid"; } 2>/dev/null)"
   EXPECTED_PID="${SERVICE_PID:-$RECORDED_PID}"
   LISTENER_IMAGE=""
   [ -n "$LISTENER_PID" ] && LISTENER_IMAGE="$(wa_pid_image "$LISTENER_PID")"
