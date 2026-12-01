@@ -2881,8 +2881,9 @@ impl.gate = function(run, options)
       health_keep_rows = {}
       for _, row in ipairs(rows) do health_keep_rows[row.name] = row end
       save(run)
+    else
+      evidence("gate: health did not keep it: " .. tostring(why) .. "\n")
     end
-    evidence("gate: health did not keep it: " .. tostring(why) .. "\n")
   elseif run.journal and run.journal.release then
     -- THE KEEP WAS ASKED FOR AND REFUSED BY A FLAG, and the evidence says WHICH flag: a run whose gate took the
     -- long way has to be indistinguishable from one the operator asked to be long.

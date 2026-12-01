@@ -116,6 +116,10 @@ for _, row in ipairs(rows) do
   if from_health ~= (land.HEALTH_RUNS[row.name] == true) then right = false end
 end
 ok(right, "a check health ran is kept from health; every other check ran here (none is kept from health)")
+do
+  local ev = land.exec("cat " .. q(land.run_dir("keepA") .. "/evidence/gate.log") .. " 2>/dev/null", "", 30).stdout or ""
+  ok(contains(ev, "gate: KEPT") and not contains(ev, "did not keep"), "a partly-kept gate's evidence says KEPT and never 'did not keep'", ev:sub(1, 300))
+end
 ok(rows[1] and rows[1].kept == true and rows[1].kept_from == "health", "the row is marked kept, from health")
 ok(rows[1] and rows[1].health == green, "and carries the verdict line itself", rows[1] and rows[1].health)
 ok(rows[1] and tostring(rows[1].key) == "", "a health row has no suite identity, so no later run can inherit it as one")
