@@ -1721,6 +1721,7 @@ check fast-failed-evidence bash scripts/test-fast-failed-evidence.sh
 # row-at-sha): on this branch each was an exit-127 FAIL, so the split reported eleven failures that were
 # only files that were never here. A row is wired where its script lives.
 check publish-artifacts bash scripts/test-publish-artifacts.sh
+check manifest-header bash scripts/test-manifest-header.sh
 # THE DEPLOY'S ANCESTRY AND ITS RECORD (round 4 of the deploy-ancestry review). Seven files were written with
 # that fix and named by no harness, so every gate here was green without running one of them; the full gate now
 # runs all seven (scripts/test.sh) and these are the ones measured at seconds - a landing round that touches the
