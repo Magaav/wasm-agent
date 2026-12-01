@@ -374,10 +374,17 @@ landing-queue: prove change/x@9f8e7d6c5b4a: green in 74s on origin/main 0a1b2c3d
 - **a. The main it would land on is merged INTO THE BRANCH** - in the worker's own worktree - so the tree
   that is proven is the tree the queue will push. A conflict is aborted and comes back to the same worker
   with its paths (`prove_conflict`), a round counted.
+- **a merge is a commit on main, and carries its identity.** The merge commit is authored and committed as the
+  repository's configured `user.name`/`user.email` (the canonical checkout's, the lander's own); a repository
+  with either unset is refused by name (`prove_no_identity`) before anything is merged.
 - **b. The ship check runs in that tree**, for the branch's own plan, at low priority
-  (`scripts/lib/low-priority.sh`), and in a base tree of its own slot (`ship-base-work`; the off-lease
+  (`scripts/lib/low-priority.sh`), and in a base tree of its own slot (`ship-base-work-<slot>`; the off-lease
   line uses `ship-base-offlease-<slot>`, the door `ship-base-door`), so one proof never waits on another
   slot's red-row re-run on main.
+- **`WA_PROVE_SLOTS` at a time (default 2).** Five workers ending together are not five ship checks on one node:
+  a prove takes a slot as a lease in `<git dir>/wa-factory` (`scripts/factory-locks.tsv`, `prove-slot`), and a
+  prove that finds them all taken waits, saying whose work it is waiting for in one line - the holders' branch,
+  pid and age - then runs when one ends.
 - **c. Red** hands the failing rows back (each one named, `exit 1`), counts the round, and after three
   rounds of it the branch is on the status line as **needs a human**. A green proof is round zero again.
 - **d. Green** records the proof for the merged tree - its sha and the retest digest its checks can read
