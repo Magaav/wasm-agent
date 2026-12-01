@@ -1262,6 +1262,28 @@ async function commandLand(options) {
     }
     startedAt = headAt;
 
+    // A REVERT IS RE-JUDGED AT ITS TURN (Fable 01/12). A health revert was decided on an older tip; a fix may have
+    // landed while it waited (#227 waited behind #225, which fixed the very row it was reverting for). So at the head
+    // of the queue, on the tip it would land on, the row that made it red runs again (`--rejudge <command>`, given the
+    // tip as its last argument; exit 0 green, 1 red, anything else unjudged). Green: the revert WITHDRAWS itself,
+    // named, exit 4, nothing merged. Red or unjudged: its reason still holds (or cannot be shown not to), so it lands.
+    if (options.rejudge) {
+      if (!/^factory\/revert-[0-9a-f]{12}$/.test(options.branch || '')) {
+        finish('refused', `rejudge_not_a_revert: ${options.branch}`);
+        throw new QueueError(`rejudge_not_a_revert: --rejudge is for factory/revert-<sha12> branches only, not ${options.branch}`, 75, 'rejudge_not_a_revert');
+      }
+      const culprit = options.branch.slice('factory/revert-'.length);
+      const judged = spawnSync('bash', ['-c', `${options.rejudge} "$1"`, 'rejudge', headAt],
+        {cwd: canonical, encoding: 'utf8', timeout: 3600 * 1000, maxBuffer: 64 * 1024 * 1024});
+      const row = options.rejudgeRow || 'its row';
+      if (judged.status === 0) {
+        const reason = `revert of ${culprit} withdrawn: ${row} is green at ${headAt.slice(0, 12)}`;
+        finish('withdrawn', reason);
+        return emit({id, withdrawn: true, branch: options.branch, tip: headAt, row, exit: 4}, options);
+      }
+      say(`#${id} revert of ${culprit} re-judged at ${headAt.slice(0, 12)}: ${row} is ${judged.status === 1 ? 'still red' : `unjudged (exit ${judged.status})`}; the revert lands`);
+    }
+
     // 2. What moved upstream while this row waited, and does it force a rerun? The digest decides;
     //    the classification explains it.
     const row = heartbeat(db, id, lease);
