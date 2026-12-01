@@ -168,7 +168,7 @@ sentinel_restart() {
   # The supervisor is long-lived and must start from the machine's own answer, not from one deploy's.
   case "${WA_DEPLOY_SENTINEL_SUDO:-0}" in
     0) env -u WA_DEPLOY_ROOT -u WA_DEPLOY_PIN -u WA_DEPLOY_PIN_DIR -u WA_DEPLOY_BUILD_TARGET \
-         -u WA_CODEMODE_TARGET_DIR "$INSTALL_DIR/$SENTINEL_NAME" restart ;;
+         -u WA_CODEMODE_TARGET_DIR WA_INSTALL_DIR="$INSTALL_DIR" "$INSTALL_DIR/$SENTINEL_NAME" restart ;;
     1)
       case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) echo 'sentinel sudo restart is POSIX-only' >&2; return 1 ;; esac
       sudo -n env "WASM_AGENT_HOME=$(wa_home_dir)" "WA_INSTALL_DIR=$INSTALL_DIR" \
@@ -2687,11 +2687,11 @@ elif [ ! -f "$SENTINEL_CONFIG/sentinel/stop" ]; then
   if [ -n "$WATCHER_SUPERVISOR" ]; then
     echo "deploy: starting the sentinel through its unit: $WATCHER_COMMAND"
     env -u WA_DEPLOY_ROOT -u WA_DEPLOY_PIN -u WA_DEPLOY_PIN_DIR -u WA_DEPLOY_BUILD_TARGET \
-      -u WA_CODEMODE_TARGET_DIR WA_SENTINEL_SUPERVISOR="$WATCHER_SUPERVISOR" \
+      -u WA_CODEMODE_TARGET_DIR WA_SENTINEL_SUPERVISOR="$WATCHER_SUPERVISOR" WA_INSTALL_DIR="$INSTALL_DIR" \
       "$INSTALL_DIR/$SENTINEL_NAME" start || fail_installed "node installed, but the sentinel would not start" "$WATCHER_COMMAND"
   else
     env -u WA_DEPLOY_ROOT -u WA_DEPLOY_PIN -u WA_DEPLOY_PIN_DIR -u WA_DEPLOY_BUILD_TARGET \
-      -u WA_CODEMODE_TARGET_DIR "$INSTALL_DIR/$SENTINEL_NAME" start || fail_installed "node installed, but the sentinel would not start" "$WATCHER_COMMAND"
+      -u WA_CODEMODE_TARGET_DIR WA_INSTALL_DIR="$INSTALL_DIR" "$INSTALL_DIR/$SENTINEL_NAME" start || fail_installed "node installed, but the sentinel would not start" "$WATCHER_COMMAND"
   fi
   SENTINEL_NEW_PID=""
   for _ in $(seq 1 50); do
@@ -2967,7 +2967,8 @@ if [ -d "$ROOT/jobs" ] && [ -d "$ROOT/scripts" ]; then
       echo "deploy: job $JOB_NAME unchanged"
       continue
     fi
-    if "$INSTALL_DIR/$SENTINEL_NAME" job put "$INSTALL_DIR/scripts/$JOB_NAME.job.json" >/dev/null 2>&1; then
+    # The sentinel is told which install it is (Fable 01/12, foreign_home): it acts only on the home it is installed in.
+    if WA_INSTALL_DIR="$INSTALL_DIR" "$INSTALL_DIR/$SENTINEL_NAME" job put "$INSTALL_DIR/scripts/$JOB_NAME.job.json" >/dev/null 2>&1; then
       PIPELINE=$((PIPELINE + 1))
       # The store disables a job whose definition changed, and that is deliberate: editing invalidates
       # approval. So the deploy must not quietly re-enable it from the file - the operator's checkbox is the

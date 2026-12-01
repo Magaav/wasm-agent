@@ -125,6 +125,8 @@ mod quiet_launch_tests;
 mod intake_tests;
 #[cfg(test)]
 mod queue_tests;
+#[cfg(test)]
+mod foreign_home_tests;
 // Withdrawing a request: the operator's answer to a request that is held and no longer wanted, and the
 // refusal that keeps a claimed one running. A file of its own because it is about the queue's contract.
 #[cfg(test)]
@@ -452,6 +454,68 @@ pub(crate) fn client_port() -> u16 {
 /// Where the installed binary lives. Not derived from the config directory: the install and the state
 /// are in different places, and guessing wrong made `restart` report "nothing installed at
 /// C:\Users\Victor\wasm-agent\wa.exe" - a path that never existed.
+// A SENTINEL ACTS ONLY ON THE HOME IT IS INSTALLED IN (Fable 01/12). MEASURED 30/11 23:14Z: a scratch install's copy
+// of this binary, run as `<scratch>/install/wa-sentinel stop` from a shell whose HOME was the operator's, resolved the
+// LIVE home - it wrote the live stop file and asked the live unit manager to stop wa-sentinel.service, twice, and the
+// live sentinel stayed down for two hours. Bytes cannot tell the two apart (the scratch copy was a copy); the place
+// can. A verb that changes the node or writes into the box runs only when this executable IS the home's sentinel:
+// it sits in the home's install directory (WA_INSTALL_DIR, else ~/.local/bin), or it is the binary the sentinel
+// unit's ExecStart names. A home whose install directory holds no sentinel at all has nothing to confuse it with
+// (a fresh scratch home, a first start) and is not refused.
+pub(crate) fn foreign_home(exe: &Path, install_dir: &Path, unit_binaries: &[PathBuf]) -> Option<String> {
+    let name = exe.file_name()?;
+    let installed = install_dir.join(name);
+    if !installed.exists() {
+        return None;
+    }
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let me = real(exe);
+    if me == real(&installed) || unit_binaries.iter().any(|unit| real(unit) == me) {
+        return None;
+    }
+    Some(format!(
+        "refused(foreign_home): this sentinel is {}, and the home it resolved ({}) belongs to the sentinel installed at {}. Nothing was written and no manager was asked. Run the home's own sentinel, or point HOME/WASM_AGENT_HOME and WA_INSTALL_DIR at this install's home.",
+        me.display(), home().display(), installed.display()
+    ))
+}
+
+/// The binaries a loaded sentinel unit starts, read from systemd (either manager); empty when there is none.
+fn sentinel_unit_binaries() -> Vec<PathBuf> {
+    if cfg!(windows) { return Vec::new(); }
+    let unit = std::env::var("WA_SENTINEL_UNIT").ok().filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "wa-sentinel.service".to_string());
+    let mut found = Vec::new();
+    for user in [false, true] {
+        let mut command = std::process::Command::new("systemctl");
+        if user { command.arg("--user"); }
+        let Ok(output) = command.args(["show", &unit, "-p", "ExecStart", "--value"]).output() else { continue };
+        let text = String::from_utf8_lossy(&output.stdout).to_string();
+        for part in text.split(';') {
+            if let Some(path) = part.trim().strip_prefix("path=") {
+                found.push(PathBuf::from(path.trim()));
+            }
+        }
+    }
+    found
+}
+
+/// The verbs the place rule covers: lifecycle, and everything that writes into the box or performs from it.
+fn place_ruled(verb: &str) -> bool {
+    matches!(verb, "request" | "job" | "protocol" | "recover" | "autostart" | "once" | "start" | "restart" | "stop")
+}
+
+fn refuse_foreign_home(verb: &str) -> Result<()> {
+    if cfg!(windows) || !place_ruled(verb) { return Ok(()); }
+    let Ok(exe) = std::env::current_exe() else { return Ok(()); };
+    let install_dir = installed_binary().parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    // The cheap answer first: the unit is asked only when the place alone does not settle it.
+    if foreign_home(&exe, &install_dir, &[]).is_none() { return Ok(()); }
+    match foreign_home(&exe, &install_dir, &sentinel_unit_binaries()) {
+        Some(refusal) => bail!("{refusal}"),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn installed_binary() -> PathBuf {
     if let Ok(value) = std::env::var("WA_INSTALL_DIR") {
         if !value.is_empty() {
@@ -4587,6 +4651,10 @@ fn main() -> Result<()> {
     }
     let verb = args.first().map(String::as_str).unwrap_or("status");
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
+    if let Err(refusal) = refuse_foreign_home(verb) {
+        eprintln!("  sentinel: {refusal:#}");
+        std::process::exit(2);
+    }
     let outcome = match verb {
         "request" => request(rest),
         "job" => jobs::cli(rest),
