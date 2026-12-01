@@ -1405,9 +1405,12 @@ end
 
 -- 1, 2, 4, 8, 16, 30 s, jittered and capped at 30 s: the operator's own rule (01/12), so a provider that
 -- comes back is asked again before a minute has passed rather than after an exponential climb.
+-- THE CAP IS ON THE WAIT, AFTER THE JITTER (01/12): capping the base and then jittering it +-25% let the wait reach
+-- 37.5 s, half the time at the cap - measured as health's "turned red" on test-provider-body-stall-retry.lua, on
+-- 0afded70 and on its parent alike.
 function M.body_timeout_backoff_ms(attempt)
   local seconds = math.min(30, 2 ^ math.max(0, (tonumber(attempt) or 1) - 1))
-  return math.floor(seconds * 1000 * (0.75 + math.random() * 0.5))
+  return math.min(30000, math.floor(seconds * 1000 * (0.75 + math.random() * 0.5)))
 end
 
 -- Bounded on purpose: an unclassified failure may already have been billed upstream, and retrying it
@@ -1425,7 +1428,7 @@ end
 -- 1, 2, 4, 8, 16 s, jittered: the same shape as a lost link, without its patience.
 function M.unknown_backoff_ms(attempt)
   local seconds = math.min(30, 2 ^ (math.max(1, tonumber(attempt) or 1) - 1))
-  return math.floor(seconds * 1000 * (0.75 + math.random() * 0.5))
+  return math.min(30000, math.floor(seconds * 1000 * (0.75 + math.random() * 0.5)))
 end
 
 -- How many times a transient failure is retried, with exponential backoff (2, 4, 8, 16 s, jittered).
