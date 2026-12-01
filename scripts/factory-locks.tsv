@@ -12,10 +12,10 @@ build-target	scripts/lib/build-target.sh	.wa-build.lock	<build root>/target/<tre
 build-target	scripts/lib/build-target.sh	flock -w "${WA_BUILD_LOCK_WAIT	<build root>/target/<tree>/.wa-build.lock	the builds of that one tree	1800	per-tree: one tree, one owner
 component-src	scripts/build-components.sh	.src.lock	<component build root>/.src.lock	every component build	1200	split: <root>-background for everything under low-priority.sh and background-lane.sh
 ship-base	scripts/ship-check.sh	$base_name.lock	<git dir>/wa-factory/ship-base.lock	ship-check red-row confirmation	1800	split: ship-base-background for everything under low-priority.sh
-suite	scripts/main-health.sh	-o "$lock"	~/Work/missions/.suite.lock	health, worker preflight, nightly, drive	7200	shared among low work only; the lease path never takes it
-suite	scripts/preflight.sh	$LOCK	~/Work/missions/.suite.lock	worker preflight	7200	shared among low work only; the lease path never takes it
-suite	factory/nightly-suite.sh	"$lock"	~/Work/missions/.suite.lock	nightly suite	7200	shared among low work only; the lease path never takes it
-suite	scripts/drive.sh	"$suite_lock"	~/Work/missions/.suite.lock	drive (legacy landings)	7200	shared among low work only; the lease path never takes it
+suite	scripts/main-health.sh	-o "$lock"	~/Work/missions/.suite.lock	health, worker preflight, nightly, drive	7200	whole-suite runs only (shared among low work; a narrow ship-check refuses to run under it; the lease path never takes it)
+suite	scripts/preflight.sh	$LOCK	~/Work/missions/.suite.lock	worker preflight	7200	whole-suite runs only (shared among low work; a narrow ship-check refuses to run under it; the lease path never takes it)
+suite	factory/nightly-suite.sh	"$lock"	~/Work/missions/.suite.lock	nightly suite	7200	whole-suite runs only (shared among low work; a narrow ship-check refuses to run under it; the lease path never takes it)
+suite	scripts/drive.sh	"$suite_lock"	~/Work/missions/.suite.lock	drive (legacy landings)	7200	whole-suite runs only (shared among low work; a narrow ship-check refuses to run under it; the lease path never takes it)
 drive	scripts/drive.sh	9>"$lock"	~/Work/missions/.drive.lock	one drive.sh	-	single-run: -n, never waited on
 drive	scripts/drive.sh	flock -n 9	~/Work/missions/.drive.lock	one drive.sh	-	single-run: -n, never waited on
 health-tree	scripts/main-health.sh	tree.lock	<health root>/tree.lock	one health measurement	7200	single-run: health only

@@ -12,7 +12,7 @@ const check = (ok, what, detail = '') => { n++; if (ok) console.log('ok - ' + wh
 const [head, ...rows] = fs.readFileSync(path.join(ROOT, 'scripts/factory-locks.tsv'), 'utf8').trim().split('\n').map(l => l.split('\t'));
 check(head.join(',') === 'name,file,token,path,takers,longest_hold_s,rule', 'the table has its columns', head.join(','));
 check(rows.every(r => r.length === 7 && r.every(c => c !== '')), 'every row fills every column', rows.filter(r => r.length !== 7).map(r => r[0]).join(' '));
-const RULE = /^(lease-only|low-only|split: |shared|single-run|per-tree|per-mission|per-run)/;
+const RULE = /^(lease-only|low-only|split: |shared|whole-suite runs only|single-run|per-tree|per-mission|per-run)/;
 check(rows.every(r => RULE.test(r[6])), 'every row names its rule', rows.filter(r => !RULE.test(r[6])).map(r => r[0] + ': ' + r[6]).join('; '));
 const TAKES = /(\bflock\s+(-[a-z]+\s+)*("|\$|[0-9]|-w|-o|-n)|holdLease\(|tryLease\(|waitLeaseSync\(|holdReuseLock\(|\bexec [0-9]>>?"?[^ ]*lock)/;
 const SKIP = /command -v flock|export function|^\s*(#|\/\/|\*)/;
@@ -39,5 +39,22 @@ const low = fs.readFileSync(path.join(ROOT, 'scripts/lib/low-priority.sh'), 'utf
 check(/WA_BUILD_HOST_LOCK_HELD=1/.test(low), 'low-priority.sh never queues on the node build lock (build-host is lease-only)');
 check(/WA_COMPONENT_BUILD_ROOT=.*-background/.test(low), 'low-priority.sh builds components in the -background root (component-src is split)');
 check(/WA_SHIP_BASE_NAME=.*ship-base-background/.test(low), 'low-priority.sh confirms reds in ship-base-background (ship-base is split)');
+check(/refused\(narrow_under_suite_lock\)/.test(fs.readFileSync(path.join(ROOT, 'scripts/ship-check.sh'), 'utf8')), 'a narrow ship-check refuses to run under the suite lock (suite: whole-suite runs only)');
+{ // the real block from ship-check.sh, under a real flock on a scratch .suite.lock
+  const {spawnSync} = await import('node:child_process');
+  const os = await import('node:os');
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-locks-'));
+  const sc = fs.readFileSync(path.join(ROOT, 'scripts/ship-check.sh'), 'utf8');
+  const body = sc.slice(sc.indexOf('# A NARROW PLAN NEVER WAITS'), sc.indexOf('\nfi\n', sc.indexOf('# A NARROW PLAN NEVER WAITS')) + 4);
+  for (const full of [0, 1]) fs.writeFileSync(path.join(d, 'p' + full + '.sh'), 'say(){ echo "$*"; }\nfull=' + full + '\n' + body + 'echo ran\n');
+  const run = (args) => spawnSync(args[0], args.slice(1), {encoding: 'utf8'});
+  const under = run(['flock', '-o', path.join(d, '.suite.lock'), 'bash', path.join(d, 'p0.sh')]);
+  check(under.status === 2 && /narrow_under_suite_lock/.test(under.stdout), 'a narrow plan under flock on the suite lock is refused by name', under.stdout);
+  const plain = run(['bash', path.join(d, 'p0.sh')]);
+  check(plain.status === 0 && /ran/.test(plain.stdout), 'a narrow plan without the lock runs', plain.stdout);
+  const whole = run(['flock', '-o', path.join(d, '.suite.lock'), 'bash', path.join(d, 'p1.sh')]);
+  check(whole.status === 0 && /ran/.test(whole.stdout), 'a whole-suite run under the suite lock runs', whole.stdout);
+  fs.rmSync(d, {recursive: true, force: true});
+}
 console.log('factory-locks: ' + n + ' checks, ' + failed + ' failed (' + rows.length + ' rows)');
 process.exit(failed ? 1 : 0);

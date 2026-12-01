@@ -72,6 +72,21 @@ if [ "$plan_only" = 1 ]; then
   exit 0
 fi
 phase select
+# A NARROW PLAN NEVER WAITS ON THE SUITE LOCK (Fable 01/12; scripts/factory-locks.tsv suite: whole-suite runs only).
+# Two workers' narrow ship-checks sat 15 min in 'flock -o ~/Work/missions/.suite.lock' behind health's whole suite.
+# flock -o does not pass its fd down, so the wrapper is found on this run's ancestor chain.
+if [ "$full" = 0 ]; then
+  a=$PPID
+  while [ -n "$a" ] && [ "$a" -gt 1 ] 2>/dev/null; do
+    # The process itself must BE flock (comm), holding the suite lock file - not any command line that mentions one.
+    [ "$(cat "/proc/$a/comm" 2>/dev/null)" = flock ] && case "$(tr '\0' ' ' < "/proc/$a/cmdline" 2>/dev/null)" in
+      *"${WA_SUITE_LOCK:-.suite.lock}"*|*/.suite.lock*)
+        say "refused(narrow_under_suite_lock): a narrow plan does not take the suite lock - it is for whole-suite runs only. Run bash scripts/ship-check.sh without flock."
+        exit 2 ;;
+    esac
+    a=$(awk '{print $4}' "/proc/$a/stat" 2>/dev/null)
+  done
+fi
 if [ "$full" = 0 ]; then
   [ -s "$work/rows" ] || echo none > "$work/rows"
   say "$(grep -cvx none "$work/rows" | tr -d ' ') Lua row(s) + core rows, $(head -1 "$work/select.err" | sed 's/^ship-select: //')"
