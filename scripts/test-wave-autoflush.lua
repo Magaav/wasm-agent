@@ -1,3 +1,6 @@
+-- SUPERSEDED IN PART (Fable 30/11, option D item 3): the closure no longer reserves and calls update.request_bound;
+-- it records the source it needs (scripts/test-wave-need-source.lua). The queue_calls assertions below describe the
+-- old path and are kept with this harness, which is a registered orphan (scripts/test-orphans.json).
 -- Private native SQLite/Git + actual agent loop. All queue effects below are LABELLED FAKE.
 -- Inherited child/run guards are preserved. No real Sentinel or provider call.
 local json=dofile('lua/vendor/json.lua')
