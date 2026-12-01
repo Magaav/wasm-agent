@@ -6352,12 +6352,25 @@ end
 
 -- <text> <short sha> -> the LAST `factory-health: <short> judged: ...` line for that commit, or nil. The last one
 -- wins because a commit can be judged more than once and the newest judgement is the verdict.
+-- A FULLY CLEAN TIP'S VERDICT (Fable 01/12 22:35Z): scripts/factory-health.sh wrote its "judged:" line only on its
+-- red/flaky path, and a tip green on the full suite with no red row at all said only
+-- "<ts> factory-health: <sha12> green on the full suite: artifact requested for the release lane" - so the cleanest
+-- possible verdict (6cb0f44c6c2e, 01/12 22:29Z) was unreadable here and the cut was refused release_commit_not_judged.
+-- Both forms are verdicts now; the full-green one is anchored on the timestamped factory-health prefix and the sha.
+local FULL_GREEN = "^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%dZ factory%-health: (%x+) green on the full suite: "
+-- <line> -> the sha12 this line is a verdict about, or nil.
+function M.health_verdict_sha(line)
+  line = tostring(line or "")
+  return line:match("factory%-health: (%x+) judged:") or line:match(FULL_GREEN)
+end
+
+-- <health text> <sha12> -> the LAST verdict line FOR THAT SHA (a later tip's verdict never hides it), or nil.
 function M.health_verdict(text, short)
   short = trim(tostring(short or ""))
   if short == "" then return nil end
   local verdict = nil
   for line in tostring(text or ""):gmatch("[^\r\n]+") do
-    if line:find("factory-health: " .. short .. " judged:", 1, true) then verdict = line end
+    if M.health_verdict_sha(line) == short then verdict = line end
   end
   return verdict
 end
@@ -6365,7 +6378,8 @@ end
 -- <verdict line> -> true when it is a green judgement: nothing blocking was left. A line that cannot say that is
 -- not a green one (unknown is never yes).
 function M.health_is_green(verdict)
-  return tostring(verdict or ""):find("0 blocking green", 1, true) ~= nil
+  verdict = tostring(verdict or "")
+  return verdict:find("0 blocking green", 1, true) ~= nil or verdict:match(FULL_GREEN) ~= nil
 end
 
 -- <repo> <commit or short sha> -> the TREE object that commit carries, or nil.
@@ -6462,7 +6476,7 @@ function M.health_run_reds(text, verdict)
   -- so no red of this run's full pass can fall outside the window).
   local from = 1
   for index = at - 1, 1, -1 do
-    if lines[index]:match("factory%-health: %x+ judged:") then from = index + 1 break end
+    if M.health_verdict_sha(lines[index]) then from = index + 1 break end
   end
   for index = at - 1, from, -1 do
     if lines[index]:find("factory-health: measuring ", 1, true) then from = index + 1 break end
@@ -6524,8 +6538,9 @@ function M.health_gate_keep(run, health_text)
     -- and main had already moved to a merge commit of the same content - a green verdict about the same bytes.
     local candidates, seen = {}, {}
     for line in tostring(health_text or ""):gmatch("[^\r\n]+") do
-      local short = line:match("factory%-health: (%x+) judged:")
-      if short and not seen[short] and M.health_is_green(line) then
+      -- A sha counts only when its LAST verdict is green: a later red for it must not be bypassed through here.
+      local short = M.health_verdict_sha(line)
+      if short and not seen[short] and M.health_is_green(M.health_verdict(health_text, short)) then
         seen[short] = true
         candidates[#candidates + 1] = short
       end

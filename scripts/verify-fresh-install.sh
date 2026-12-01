@@ -193,6 +193,17 @@ seed_node() { # PREFIX
 # the fixture path is either there or the inherited PATH is used unchanged.
 with_path() { if [ -n "${1:-}" ]; then RUN_PATH="$1:$PATH"; else RUN_PATH="$PATH"; fi; }
 
+# AN INSTALLED NODE IS JUDGED ON ITS OWN BUNDLE'S LUA (amendment 01/12 17:15:57Z, measured on 644df553). The
+# caller may be a runner that exports WASM_AGENT_LUA_ROOT for its rows - scripts/fast.sh does, for every row -
+# and a node installed from a release that inherits it loads THIS TREE's Lua instead of the copy in its bundle.
+# Measured: green bare, 14-15 checks red with only WASM_AGENT_LUA_ROOT=<tree> added, refused at
+#   updater_not_current: the updater beside the binary does not answer 'already runs the newest published
+#   bundle' for v0.1.1-fixture
+# with WASM_AGENT_HOME or WASM_AGENT_MANAGED=0 alone changing nothing. So every command this prover runs
+# against the INSTALLED bytes drops the developer root: it is a statement about the caller's checkout, never
+# about the release. scripts/test-fresh-install.sh proves the drop with its own case, and it fails on the base.
+drop_developer_lua_root() { unset WASM_AGENT_LUA_ROOT; }
+
 # One install, in its own HOME, with the channel this script read and the prefix under that HOME. '$@' is the
 # command and its own arguments (the front door takes --join none, the core --rendezvous none); the common tail
 # is appended so no proof can forget --no-service or pick a port this machine already serves.
@@ -202,6 +213,7 @@ run_in_scratch() { # HOME PREFIX PATHEXTRA INDEX LOG -- COMMAND...
   port="$(free_port)"; client="$(free_port)"
   (
     cd "$work" || exit 99
+    drop_developer_lua_root
     export HOME="$home" XDG_CACHE_HOME="$home/.cache" XDG_CONFIG_HOME="$home/.config"
     export WA_NO_FONT_SETUP=1 WA_INSTALL_BASE="$base" WA_INSTALL_REF="$ref" WA_INSTALL_DIR="$prefix"
     export WA_LINUX_RELEASE_INDEX_URL="$idx"
@@ -217,8 +229,8 @@ run_in_scratch() { # HOME PREFIX PATHEXTRA INDEX LOG -- COMMAND...
 }
 
 record_field() { sed -n "s/^$2=//p" "$1/installed.txt" 2>/dev/null | head -1; }
-build_field() { ( cd "$work" && HOME="$2" "$1/wa" --build-info 2>/dev/null ) | sed -n "s/^$3=//p" | head -1; }
-version_line() { ( cd "$work" && HOME="$2" "$1/wa" --version 2>&1 ) | head -1; }
+build_field() { ( cd "$work" && drop_developer_lua_root && HOME="$2" "$1/wa" --build-info 2>/dev/null ) | sed -n "s/^$3=//p" | head -1; }
+version_line() { ( cd "$work" && drop_developer_lua_root && HOME="$2" "$1/wa" --version 2>&1 ) | head -1; }
 
 # /health, from the installed node, on a port nothing else serves. The process is one THIS script started, and
 # it is stopped by pid: no pattern, no name, nothing else on this machine can be hit by it.
@@ -227,6 +239,7 @@ probe_health() { # PREFIX HOME -> body on stdout; 0 when ok:true
   port="$(free_port)"; client="$(free_port)"
   (
     cd "$work" || exit 99
+    drop_developer_lua_root
     export HOME="$home" XDG_CACHE_HOME="$home/.cache" XDG_CONFIG_HOME="$home/.config" WA_INSTALL_DIR="$prefix"
     export WA_NO_FONT_SETUP=1
     exec "$prefix/wa" serve --port "$port" --client-port "$client" --ui "$prefix/ui"
@@ -253,6 +266,7 @@ except Exception: print("")' 2>/dev/null; }
 updater_current() { # PREFIX HOME LOG PATHEXTRA -> 0 when it says current
   local prefix="$1" home="$2" log="$3" pathextra="$4" out
   out="$( cd "$work" || exit 99
+    drop_developer_lua_root
     export HOME="$home" XDG_CACHE_HOME="$home/.cache" XDG_CONFIG_HOME="$home/.config" WA_INSTALL_DIR="$prefix"
     export WA_NO_FONT_SETUP=1 WA_INSTALL_BASE="$base" WA_INSTALL_REF="$ref" WA_LINUX_RELEASE_INDEX_URL="$index_url"
     case "$index_url$base" in *file://*) export WA_INSTALL_ALLOW_LOCAL=1 WA_LINUX_RELEASE_ALLOW_LOCAL=1 ;; esac
@@ -295,6 +309,46 @@ verify_installed() { # LABEL PREFIX HOME TAG LOG PATHEXTRA
   updater_current "$prefix" "$home" "$log" "$pathextra" \
     || refuse updater_not_current "$label: the updater beside the binary does not answer 'already runs the newest published bundle' for $tag (the transcript is in $log)" 1
   say "$label: wa update --check -> current"
+  plain_verbs_clean "$label" "$prefix" "$home" "$log" "$pathextra"
+}
+
+# THE NODE AS A PERSON USES IT (Fable 01/12, measured in the v0.1.3 rehearsal): an upgrade from public v0.1.2 to a
+# bundle with no wa-term installed, verified, answered /health and said "already runs the newest published bundle" -
+# and then EVERY command printed `wa: term_program_missing: no wa-term beside this node`, exit 0. A grep for one
+# success line cannot see that. So every leg runs plain verbs and is red on a non-zero exit OR any
+# `wa: <error_code>:` line, wherever it appears in the output.
+PLAIN_VERBS="status paths"
+plain_verbs_clean() { # LABEL PREFIX HOME LOG PATHEXTRA
+  local label="$1" prefix="$2" home="$3" log="$4" pathextra="$5" verb out code bad
+  for verb in $PLAIN_VERBS; do
+    out="$( cd "$work" || exit 99
+      drop_developer_lua_root
+      export HOME="$home" XDG_CACHE_HOME="$home/.cache" XDG_CONFIG_HOME="$home/.config" WA_INSTALL_DIR="$prefix" WA_NO_FONT_SETUP=1
+      with_path "$pathextra"; PATH="$RUN_PATH" timeout 120 "$prefix/wa" $verb 2>&1 )"; code=$?
+    printf '$ wa %s (exit %s)\n%s\n' "$verb" "$code" "$out" >> "$log"
+    [ "$code" = 0 ] \
+      || refuse plain_verb_failed "$label: \`wa $verb\` on the installed node exited $code: $(printf '%s' "$out" | tail -1 | cut -c1-200)" 1
+    bad="$(printf '%s\n' "$out" | grep -m1 -E '^wa: [a-z][a-z0-9_]*:' || true)"
+    [ -z "$bad" ] \
+      || refuse plain_verb_error "$label: \`wa $verb\` on the installed node exited 0 but printed: $(printf '%s' "$bad" | cut -c1-240)" 1
+  done
+  say "$label: wa $(printf '%s' "$PLAIN_VERBS" | sed 's/ /, wa /g') -> clean (exit 0, no wa: <error> line)"
+  # ONE OPERATION (a bash call through the operations supervisor). Measured 01/12 on the rehearsal's upgraded node:
+  # operations_supervisor_missing: wa-operations-supervisor is neither beside this binary nor on PATH. The PATH here
+  # is the install prefix and the system dirs ONLY: an operator's ~/.local/bin carries a supervisor of its own and
+  # would hide a bundle that lacks one (measured: the same probe answers ok with it on PATH).
+  printf '%s\n' 'local r = host.exec("echo wa-op-ok", "", 30)' \
+    'local text = type(r) == "table" and (r.stdout or "") or tostring(r or "")' \
+    'local ok = (type(r) == "table" and r.code == 0 or text:find("\"code\":0", 1, true)) and text:find("wa-op-ok", 1, true)' \
+    'if ok then print("wa-op-ok") else print("wa: operation_failed: " .. text:sub(1, 300)) end' > "$work/op-probe.lua"
+  out="$( cd "$work" || exit 99
+    drop_developer_lua_root
+    export HOME="$home" XDG_CACHE_HOME="$home/.cache" XDG_CONFIG_HOME="$home/.config" WA_NO_FONT_SETUP=1 WA_SCRIPT="$work/op-probe.lua"
+    PATH="$prefix${pathextra:+:$pathextra}:/usr/local/bin:/usr/bin:/bin" timeout 120 "$prefix/wa" --db "$home/op-probe.db" 2>&1 )"; code=$?
+  printf '$ WA_SCRIPT=op-probe.lua wa (exit %s)\n%s\n' "$code" "$out" >> "$log"
+  printf '%s\n' "$out" | grep -qx 'wa-op-ok' \
+    || refuse operation_failed "$label: an operation (host.exec, through wa-operations-supervisor) did not run on the installed node: $(printf '%s\n' "$out" | grep -m1 -E '^wa: ' | cut -c1-240)" 1
+  say "$label: an operation through the supervisor -> ran (wa-op-ok)"
 }
 
 node_note() { [ "$with_node" = 1 ] && printf '' || printf '; the MCP Node runtime was a stand-in answering v%s (--with-node downloads the real one)' "$node_version"; }

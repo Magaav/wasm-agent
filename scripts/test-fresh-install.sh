@@ -64,6 +64,9 @@ esac
 NODEV=24.22.1
 SENTINEL="$(dirname "$BIN")/wa-sentinel"
 [ -x "$SENTINEL" ] || SENTINEL=""
+# THE OTHER MEMBERS travel beside wa in a real bundle (scripts/lib/node-binaries.sh WA_BUNDLE_MEMBERS): the wa this
+# fixture installs is main's, and it needs wa-term beside it (term_program_missing otherwise, measured 01/12).
+. "$ROOT/scripts/lib/node-binaries.sh" || { printf 'FAIL node_binaries_lib: scripts/lib/node-binaries.sh cannot be loaded\n' >&2; exit 1; }
 
 # ---- one signed release ---------------------------------------------------------------------------------
 # mkbundle <dir> <wa_version> [member] -> the archive beside <dir> plus its manifest sha, on stdout
@@ -71,7 +74,22 @@ mkbundle() {
   local dir="$1" version="$2" tamper="$3"
   mkdir -p "$dir/ui" "$dir/scripts/linux" || return 1
   cp "$BIN" "$dir/wa" || return 1
-  if [ -n "$SENTINEL" ]; then cp "$SENTINEL" "$dir/wa-sentinel"; else cp "$BIN" "$dir/wa-sentinel"; fi || return 1
+  # THE STAND-IN SENTINEL IS NEVER wa ITSELF (measured 01/12 18:47Z): `wa status` asks `wa-sentinel status`
+  # (lua/core/status.lua), so a copy of wa there answered by running `wa status` again - a fork chain in every scratch
+  # install, load 56 on 16 cores. With no real sentinel beside WA_BIN the stand-in is a real ELF that answers nothing.
+  if [ -n "$SENTINEL" ]; then cp "$SENTINEL" "$dir/wa-sentinel"; else cp "$(type -P true)" "$dir/wa-sentinel"; fi || return 1
+  # Shaped like scripts/release-linux.sh: members= names every WA_BUNDLE_MEMBERS sibling, each carried. Tamper
+  # no-<member>: the member absent from the archive and from members= (no-wa-term: no members= line, today's shape).
+  # Tamper unshipped-<member>: members= names it and the archive does not carry it (the installer must refuse).
+  local member members="wa"
+  for member in $WA_BUNDLE_MEMBERS; do
+    [ "$tamper" = "no-$member" ] || members="$members $member"
+    [ "$member" = wa-sentinel ] && continue
+    [ "$tamper" = "no-$member" ] || [ "$tamper" = "unshipped-$member" ] && continue
+    [ -x "$(dirname "$BIN")/$member" ] \
+      || { printf 'FAIL fixture_member_absent: %s is not beside WA_BIN (%s); build it (cargo build -p %s)\n' "$member" "$BIN" "$member" >&2; return 1; }
+    cp "$(dirname "$BIN")/$member" "$dir/$member" || return 1
+  done
   printf '<html>fixture ui %s</html>\n' "$version" > "$dir/ui/index.html" || return 1
   # THE UPDATER travels in the bundle, which is what makes the upgrade proof possible: the installed node updates
   # itself with the bytes it was installed with.
@@ -80,6 +98,9 @@ mkbundle() {
   ( cd "$dir" && find . -type f ! -name files.sha256 -printf '%P\n' | LC_ALL=C sort | while read -r f; do sha256sum -- "$f"; done ) > "$dir/files.sha256" || return 1
   printf 'schema=wa-linux-bundle/1\nsource_commit=%s\ntarget_triple=%s\nnode_version=%s\nwa_version=%s\nfiles_sha256=%s\n' \
     "$COMMIT" "$TARGET" "$NODEV" "$version" "$(sha256sum "$dir/files.sha256" | cut -d' ' -f1)" > "$dir/bundle.manifest" || return 1
+  # no-wa-term is TODAY'S PUBLIC SHAPE (no members= line at all); any other no-<member> is a list that leaves it out.
+  [ "$tamper" = evil-name ] && members="$members wa-x/../../.bashrc"
+  [ "$tamper" = no-wa-term ] || printf 'members=%s\n' "$members" >> "$dir/bundle.manifest" || return 1
   [ "$tamper" = member ] && printf 'tampered after the sums were taken\n' >> "$dir/ui/index.html"
   tar -C "$(dirname "$dir")" -czf "$dir.tar.gz" "$(basename "$dir")" || return 1
   sha256sum "$dir/bundle.manifest" | cut -d' ' -f1
@@ -153,6 +174,22 @@ contains 'wa update --check -> current' && ok 'the updater beside the binary ans
 contains '/health answered ok:true' && ok 'the installed node answered /health' || bad 'the health line' "$out"
 if contains 'scratch kept'; then bad 'a successful run kept its scratch directory' "$out"; else ok 'a successful run removed its scratch directory'; fi
 
+# ---- 1b. a developer Lua root in the environment never reaches the installed node (amendment 01/12 17:15:57Z)
+# scripts/fast.sh exports WASM_AGENT_LUA_ROOT=<tree> for every row, and a node installed from a release that
+# inherits it runs the TREE's Lua instead of the copy in its bundle: measured on 644df553, this row is green bare
+# and 14 checks red with that ONE variable added - refused at
+#   updater_not_current: the updater beside the binary does not answer 'already runs the newest published bundle'
+# (WASM_AGENT_HOME or WASM_AGENT_MANAGED=0 alone change nothing). The prover must drop it for its installed
+# bytes, so the whole proof is made again with it exported. THIS CASE FAILS ON THE BASE.
+out=$(WASM_AGENT_LUA_ROOT="$ROOT" bash "$PROVER" --commit "$COMMIT" --base "file://$T/base" --ref main \
+      --root "$T/scratch-luaroot" --timeout 300 2>&1); rc=$?
+[ "$rc" = 0 ] && ok 'a proof under an exported WASM_AGENT_LUA_ROOT still proves the channel: the installed node runs its bundle, not this tree' \
+  || bad 'the proof under a developer Lua root' "$out"
+contains "$(printf 'proof\tfresh\t%s\tproved' "$TARGET")" \
+  && ok 'the fresh install is still a proved line with a developer Lua root exported' || bad 'the fresh proof line under a developer Lua root' "$out"
+contains 'wa update --check -> current' \
+  && ok 'and the installed updater still answers current with it exported' || bad 'the updater line under a developer Lua root' "$out"
+
 # ---- 2. the two opt-outs are named, never silent --------------------------------------------------------
 run_proof "$T/base" skip --no-aarch64 --no-upgrade
 [ "$rc" = 0 ] && ok 'a run that opts out still answers 0' || bad 'the opt-out run' "$out"
@@ -223,6 +260,74 @@ run_proof "$T/base-pin" pin
 [ "$rc" = 1 ] && printf '%s' "$out" | grep -q 'installer_hash_mismatch' \
   && ok 'a core whose hash is not the entry installer pin installs nothing (installer_hash_mismatch)' || bad 'the installer pin refusal' "$out"
 [ -d "$T/scratch-pin" ] && ok 'and the failing run kept its scratch directory' || bad 'the kept scratch directory'
+
+# ---- 5. A BUNDLE MISSING A MEMBER (Fable 01/12): the v0.1.3 rehearsal installed, verified and said "current" for a
+# bundle with no wa-term, and every command then printed `wa: term_program_missing`. The prover must be red on it.
+NOTERM_DIR="$T/noterm"
+NOTERM_MANIFEST="$(mkbundle "$NOTERM_DIR" "0.1.1-fixture" no-wa-term)" || bad 'the no-wa-term fixture could not be built'
+mkdir -p "$T/rel-noterm"; cp "$NOTERM_DIR.tar.gz" "$T/rel-noterm/wa-linux-$SHORT.tar.gz"
+python3 "$ROOT/scripts/lib/release-fixture-sign.py" "$T/rel-noterm" --key A >/dev/null 2>&1
+cp -a "$T/base" "$T/base-noterm"
+write_index "$T/base-noterm" \
+  "$(entry "v0.1.1-fixture" "$NOTERM_MANIFEST" "$T/rel-noterm/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-noterm/wa-linux-$SHORT.tar.gz")" "$PIN")" \
+  "$(entry "v0.1.0-fixture" "$PREV_MANIFEST" "$T/rel-prev/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-prev/wa-linux-$SHORT.tar.gz")" "$PIN")"
+run_proof "$T/base-noterm" noterm
+[ "$rc" = 1 ] && printf '%s' "$out" | grep -q 'plain_verb_error: fresh: .wa status.' \
+  && ok 'a bundle without wa-term is RED: wa status prints wa: term_program_missing and the prover refuses (plain_verb_error), though the updater says current' \
+  || bad 'the bundle missing wa-term was not refused by plain_verb_error' "$out"
+printf '%s' "$out" | grep -q 'term_program_missing' && ok 'and the refusal quotes the node own words (term_program_missing)' || bad 'the term_program_missing word' "$out"
+
+# ---- 5a. A BUNDLE WITHOUT THE SUPERVISOR: wa status is clean, and the one operation is what shows it (Fable 01/12).
+NOSUP_DIR="$T/nosup"
+NOSUP_MANIFEST="$(mkbundle "$NOSUP_DIR" "0.1.1-fixture" no-wa-operations-supervisor)" || bad 'the no-supervisor fixture could not be built'
+mkdir -p "$T/rel-nosup"; cp "$NOSUP_DIR.tar.gz" "$T/rel-nosup/wa-linux-$SHORT.tar.gz"
+python3 "$ROOT/scripts/lib/release-fixture-sign.py" "$T/rel-nosup" --key A >/dev/null 2>&1
+cp -a "$T/base" "$T/base-nosup"
+write_index "$T/base-nosup" \
+  "$(entry "v0.1.1-fixture" "$NOSUP_MANIFEST" "$T/rel-nosup/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-nosup/wa-linux-$SHORT.tar.gz")" "$PIN")" \
+  "$(entry "v0.1.0-fixture" "$PREV_MANIFEST" "$T/rel-prev/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-prev/wa-linux-$SHORT.tar.gz")" "$PIN")"
+run_proof "$T/base-nosup" nosup
+[ "$rc" = 1 ] && printf '%s' "$out" | grep -q 'operation_failed: fresh: an operation' \
+  && ok 'a bundle without wa-operations-supervisor is RED: the one operation fails (operation_failed)' \
+  || bad 'the bundle missing the supervisor was not refused by operation_failed' "$out"
+printf '%s' "$out" | grep -q 'operations_supervisor_missing' && ok 'and the refusal quotes the node own words (operations_supervisor_missing)' || bad 'the operations_supervisor_missing word' "$out"
+
+# ---- 5b. A MANIFEST THAT NAMES A MEMBER THE ARCHIVE DOES NOT CARRY installs nothing (bootstrap: bundle_member_missing).
+UNSHIP_DIR="$T/unship"
+UNSHIP_MANIFEST="$(mkbundle "$UNSHIP_DIR" "0.1.1-fixture" unshipped-wa-term)" || bad 'the unshipped-wa-term fixture could not be built'
+mkdir -p "$T/rel-unship"; cp "$UNSHIP_DIR.tar.gz" "$T/rel-unship/wa-linux-$SHORT.tar.gz"
+python3 "$ROOT/scripts/lib/release-fixture-sign.py" "$T/rel-unship" --key A >/dev/null 2>&1
+cp -a "$T/base" "$T/base-unship"
+write_index "$T/base-unship" \
+  "$(entry "v0.1.1-fixture" "$UNSHIP_MANIFEST" "$T/rel-unship/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-unship/wa-linux-$SHORT.tar.gz")" "$PIN")" \
+  "$(entry "v0.1.0-fixture" "$PREV_MANIFEST" "$T/rel-prev/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-prev/wa-linux-$SHORT.tar.gz")" "$PIN")"
+run_proof "$T/base-unship" unship
+[ "$rc" = 1 ] && printf '%s' "$out" | grep -q 'bundle_member_missing: bundle.manifest names wa-term' \
+  && ok 'a manifest naming wa-term with no wa-term in the archive installs nothing (bundle_member_missing)' \
+  || bad 'the unshipped member was not refused by the installer' "$out"
+
+# ---- 5c. A MEMBER NAME THAT IS A PATH is refused before any file test (Fable 01/12: the glob let it through).
+EVIL_DIR="$T/evil"
+EVIL_MANIFEST="$(mkbundle "$EVIL_DIR" "0.1.1-fixture" evil-name)" || bad 'the evil-name fixture could not be built'
+mkdir -p "$T/rel-evil"; cp "$EVIL_DIR.tar.gz" "$T/rel-evil/wa-linux-$SHORT.tar.gz"
+python3 "$ROOT/scripts/lib/release-fixture-sign.py" "$T/rel-evil" --key A >/dev/null 2>&1
+cp -a "$T/base" "$T/base-evil"
+write_index "$T/base-evil" \
+  "$(entry "v0.1.1-fixture" "$EVIL_MANIFEST" "$T/rel-evil/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-evil/wa-linux-$SHORT.tar.gz")" "$PIN")" \
+  "$(entry "v0.1.0-fixture" "$PREV_MANIFEST" "$T/rel-prev/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-prev/wa-linux-$SHORT.tar.gz")" "$PIN")"
+run_proof "$T/base-evil" evil
+[ "$rc" = 1 ] && printf '%s' "$out" | grep -qF "bundle_member_invalid: bundle.manifest names member 'wa-x/../../.bashrc'" \
+  && ok 'a signed manifest naming wa-x/../../.bashrc installs nothing (bundle_member_invalid)' \
+  || bad 'the path-shaped member name was not refused' "$out"
+
+# ---- 6. NOTHING OUTLIVES THE ROW: a process whose binary sits under this test's scratch is a leak (the 01/12 storm
+# was 58 of them). Counted, then stopped, so a red here never leaves the machine loaded.
+leaked=""
+for p in $(pgrep -u "$(id -u)" . 2>/dev/null); do
+  case "$(readlink "/proc/$p/exe" 2>/dev/null)" in "$T"/*) leaked="$leaked $p" ;; esac
+done
+[ -z "$leaked" ] && ok 'no process from the scratch installs outlives the row (0 left)' \
+  || { bad "processes from the scratch installs outlived the row:$leaked" "$(for p in $leaked; do ps -o pid=,args= -p "$p"; done 2>/dev/null | head -5)"; kill $leaked 2>/dev/null; }
 
 if [ "$failed" = 0 ]; then printf '\nfresh-install-test ok (%d checks)\n' "$pass"; else printf '\nfresh-install-test FAILED (%d passed, %d failed)\n' "$pass" "$failed"; fi
 [ "$failed" = 0 ]

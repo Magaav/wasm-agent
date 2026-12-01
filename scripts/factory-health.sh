@@ -161,6 +161,9 @@ if [ ! -s "$work/all" ]; then
   cp "$work/now.json" "$state"
   if [ -z "$prev" ]; then say "first measurement recorded: 0 red row(s) on ${tip:0:12}; nothing to compare yet"
   else say "${tip:0:12}: no row turned red since ${prev:0:12}"; fi
+  # ONE VERDICT FORMAT (Fable 01/12 22:35Z): a fully clean tip ends in the same "judged:" line as every other tip, so
+  # the release lane's reader (lua/core/land.lua M.health_verdict) never has to know which path wrote it.
+  say "${tip:0:12} judged: 0 reverted, 0 not reverted, 0 flaky, 0 blocking green"
   exit 0
 fi
 # Rows already red in the previous tip's full run (empty when there is none).

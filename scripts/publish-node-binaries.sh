@@ -488,7 +488,10 @@ emit_manifest() { # <out dir> -> manifest path, after every member is checked
     # The frozen identity, never `date` at the moment of writing: see the stamp block above. The fallback
     # only fires on a run that could not write its stamp, and it says so there.
     echo "built_utc=${BUILT_UTC:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
-    echo '# target wa_sha256 wa_bytes wa-sentinel_sha256 wa-sentinel_bytes wa-term_sha256 wa-term_bytes'
+    # THE HEADER NAMES EVERY COLUMN THE ROWS WRITE (measured 01/12, the v0.1.3 cut's ship): the supervisor's pair was
+    # written into each row with no name here, and publish-artifacts-branch.sh finds a member's columns BY NAME -
+    # manifest_incomplete: the row for aarch64-unknown-linux-gnu names no wa-operations-supervisor_sha256/_bytes column.
+    echo '# target wa_sha256 wa_bytes wa-sentinel_sha256 wa-sentinel_bytes wa-term_sha256 wa-term_bytes wa-operations-supervisor_sha256 wa-operations-supervisor_bytes'
     for triple in $MANIFEST_TRIPLES; do
       local wa="$dir/wa-$triple-$SHORT" sentinel="$dir/wa-sentinel-$triple-$SHORT" program="$dir/wa-term-$triple-$SHORT"
       local supervisor="$dir/wa-operations-supervisor-$triple-$SHORT"

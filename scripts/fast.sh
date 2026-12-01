@@ -720,6 +720,18 @@ export WA_BIN="$bin"
 # just proved is outside the operator store and outside the tree under test.
 mkdir -p "$work/tmp" 2>/dev/null || true
 export TMPDIR="$work/tmp" GATE_ROOT="$work"
+# THE ROW'S FALLBACK SCRATCH ROOT, EXPORTED (measured 01/12, mission main-health-fixture-and-home). Ten rows
+# default their scratch to `${WA_TEST_ROOT:-$(dirname "$ROOT")/.wa-test-<name>-$$}` - "beside the tree" -
+# and a health node's tree IS inside the operator store (~/.wasm-agent/main-health/tree), so on main-health
+# fast-skip-count went red on every sha with its own guard's words:
+#   refused(real_node_home): /home/victor/.wasm-agent/main-health/.wa-test-fast-skip-<pid>/home is the
+#   operator home or inside the operator store /home/victor/.wasm-agent
+# The runner knows a scratch root it has ALREADY proved outside the store (and outside the tree), so it says
+# so instead of letting each row guess: every one of those defaults then lands inside this run's own scratch,
+# which is reclaimed with the run. It is a DIRECTORY, not the root itself, because those rows `rm -rf` what
+# they make under it.
+mkdir -p "$work/rows" 2>/dev/null || true
+export WA_TEST_ROOT="$work/rows"
 export FAST_BIN="$bin" FAST_ROOT="$(native "$ROOT")" FAST_WORK="$work" NAMED_SKIPS="$named_skips"
 mkdir -p "$FAST_WORK/logs"
 # The definition of "run this test hermetically" lives in scripts/lib/fast-row-exec.sh, so the
@@ -1265,6 +1277,7 @@ check no-progress-watchdog bash scripts/test-no-progress-watchdog.sh
   check low-priority bash scripts/test-low-priority.sh
   # Every lock the factory takes is in scripts/factory-locks.tsv, with its rule (Fable 01/12: find them by reading).
   check factory-locks node scripts/test-factory-locks.mjs
+  check door-slots node scripts/test-door-slots.mjs
   # The gate's own cost, kept honest (change/gate-speed, 21/11): a NEW target dir is seeded from the
   # newest sibling for the same toolchain (a cold wa-host build measured 144 s, the same build seeded 61 s
   # / 64 s), and one heavy build runs at a time with a job cap. Both rows are seconds and self-contained:
@@ -1721,6 +1734,7 @@ check fast-failed-evidence bash scripts/test-fast-failed-evidence.sh
 # row-at-sha): on this branch each was an exit-127 FAIL, so the split reported eleven failures that were
 # only files that were never here. A row is wired where its script lives.
 check publish-artifacts bash scripts/test-publish-artifacts.sh
+check manifest-header bash scripts/test-manifest-header.sh
 # THE DEPLOY'S ANCESTRY AND ITS RECORD (round 4 of the deploy-ancestry review). Seven files were written with
 # that fix and named by no harness, so every gate here was green without running one of them; the full gate now
 # runs all seven (scripts/test.sh) and these are the ones measured at seconds - a landing round that touches the

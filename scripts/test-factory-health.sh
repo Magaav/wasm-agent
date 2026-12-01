@@ -41,6 +41,8 @@ ITEMS="$REPO/.git/wa-factory"
 H; ok '[ $? = 0 ] && grep -q "first measurement recorded" "$T/out"' 'the first run records main and compares nothing'
 base=$(g rev-parse HEAD)
 ok 'grep -qP "\trequested\t$base\thealth green" "$ITEMS/artifacts.tsv"' 'a tip green on the full suite is requested from the release lane'
+# ONE VERDICT FORMAT (Fable 01/12 22:35Z): a fully clean tip ends in the same judged line the release lane reads.
+ok 'grep -qE "factory-health: ${base:0:12} judged: 0 reverted, 0 not reverted, 0 flaky, 0 blocking green$" "$T/out"' 'a fully clean tip ends in the judged line the release lane reads'
 H; ok 'grep -q "already measured" "$T/out"' 'a tip is measured once'
 land l1 a; land l2 broken; m2=$(g rev-parse HEAD); land l3 c; tip=$(g rev-parse HEAD)
 H; rc=$?
