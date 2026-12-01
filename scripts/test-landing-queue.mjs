@@ -811,6 +811,35 @@ try {
       git(CANONICAL, 'rev-parse', 'HEAD').trim() === headBefore && git(ORIGIN, 'rev-parse', 'refs/heads/main').trim() === headBefore);
     git(CANONICAL, 'worktree', 'remove', '--force', workerTree);
   }
+  // A REVERT IS RE-JUDGED AT ITS TURN (Fable 01/12). The row is "fixed exists at the tip": red at A, so a revert
+  // queued there lands; a fix lands at B; the next revert, decided before B, re-runs the row at its turn on B's tip,
+  // finds it green and withdraws itself - named, exit 4, nothing merged. --rejudge on any other branch is refused.
+  {
+    const judgeFile = path.join(WORK, 'judge-x.sh');
+    fs.writeFileSync(judgeFile, `#!/bin/sh\n# the row x: green when the tip it is given has the fix\ngit -C ${JSON.stringify(CANONICAL)} cat-file -e "$1:fixed" 2>/dev/null && exit 0; exit 1\n`);
+    const judge = `sh ${JSON.stringify(judgeFile)}`;
+    const HEALTH = `health@${os.hostname()}`;
+    branch('factory/revert-aaaaaaaaaaaa', 'docs/revert-a.md', '# revert a\n');
+    const atA = q(['land', '--branch', 'factory/revert-aaaaaaaaaaaa', '--owner', HEALTH, '--checks', 'echo fixture-checks-ran',
+      '--rejudge', judge, '--rejudge-row', 'x']);
+    check('red at its turn: the revert lands', atA.status === 0 && /re-judged at [0-9a-f]{12}: x is still red; the revert lands/.test(atA.stdout + atA.stderr), atA.stdout + atA.stderr);
+    branch('change/the-fix', 'fixed', 'the fix\n');
+    const fix = q(['land', '--branch', 'change/the-fix', '--owner', SESSION, '--checks', 'echo fixture-checks-ran']);
+    check('the fix lands at B', fix.status === 0, fix.stdout + fix.stderr);
+    const atB = git(ORIGIN, 'rev-parse', 'refs/heads/main').trim();
+    branch('factory/revert-bbbbbbbbbbbb', 'docs/revert-b.md', '# revert b\n');
+    const late = q(['land', '--branch', 'factory/revert-bbbbbbbbbbbb', '--owner', HEALTH, '--checks', 'echo fixture-checks-ran',
+      '--rejudge', judge, '--rejudge-row', 'x']);
+    check('green at its turn: the revert withdraws itself (exit 4)', late.status === 4, late.stdout + late.stderr);
+    check('...named, with the row and the tip', new RegExp(`revert of bbbbbbbbbbbb withdrawn: x is green at ${atB.slice(0, 12)}`).test(late.stdout + late.stderr), late.stdout + late.stderr);
+    check('...and nothing was merged or pushed', git(ORIGIN, 'rev-parse', 'refs/heads/main').trim() === atB && git(CANONICAL, 'rev-parse', 'HEAD').trim() === atB);
+    const row = qJson(['history', '--limit', '20']).find(r => r.action === 'withdrawn');
+    check('the queue history records it as withdrawn', Boolean(row) && /withdrawn: x is green/.test(row.detail || ''), JSON.stringify(row));
+    branch('change/not-a-revert', 'docs/not-a-revert.md', '# no\n');
+    const wrong = q(['land', '--branch', 'change/not-a-revert', '--owner', SESSION, '--checks', 'echo fixture-checks-ran', '--rejudge', 'true']);
+    check('--rejudge on a branch that is not a health revert is refused', wrong.status === 75 && /rejudge_not_a_revert/.test(wrong.stderr), wrong.stdout + wrong.stderr);
+    check('...before anything merged', git(ORIGIN, 'rev-parse', 'refs/heads/main').trim() === atB);
+  }
   // A REFUSED LANDING NEVER REACHES MAIN (Fable 01/12; red before the fix). Measured 30/11: #219 held the lease and was
   // in its checks; #220's ENQUEUE ran the dead-holder recovery, which pushed #219's merge; #219 was refused, and #220
   // landed on top of it. Here: A merges and waits in its checks, B enqueues meanwhile, A is refused, B lands - and
