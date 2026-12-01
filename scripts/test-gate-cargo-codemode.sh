@@ -57,8 +57,6 @@ run "$work/tree.log" WASM_AGENT_SHARED_BUILD_DIR=0 >/dev/null 2>&1
 [ "$(cut -d'|' -f1 "$work/tree.log" 2>/dev/null | sort -u)" = "$ROOT/rust/target" ] && ok "WASM_AGENT_SHARED_BUILD_DIR=0 still means the tree's rust/target" \
   || bad "WASM_AGENT_SHARED_BUILD_DIR=0 gave: $(cat "$work/tree.log" 2>/dev/null | tr '\n' ' ')"
 
-if [ "$fails" = 0 ]; then echo "test-gate-cargo-codemode: ok"; exit 0; fi
-echo "test-gate-cargo-codemode: $fails failed"; exit 1
 # WHERE THE TESTS LIVE, AND A RUN OF NOTHING IS RED (Fable 01/12: 0 tests, exit 0, three days unseen).
 grep -q -- "-p wa-kernel-runtime sandbox_host" <(grep -v -- "--no-run" "$work/named.log") \
   && ok "the tests run where code mode lives: -p wa-kernel-runtime sandbox_host" \
@@ -75,3 +73,5 @@ run "$work/zero.log" >"$work/zero.out" 2>"$work/zero.err"; zcode=$?
 [ "$zcode" != 0 ] && grep -q "0 tests ran" "$work/zero.err" && ok "a run whose filter matches 0 tests FAILS, by name (never exit 0 with nothing proved)" \
   || bad "a 0-test run exited $zcode: $(tail -2 "$work/zero.err" | tr '\n' ' ')"
 
+if [ "$fails" = 0 ]; then echo "test-gate-cargo-codemode: ok"; exit 0; fi
+echo "test-gate-cargo-codemode: $fails failed"; exit 1
