@@ -428,7 +428,7 @@ async function waitForLease({db, dir, id, lease, options, canonical}) {
     const stuck = fs.existsSync(stuckFile(dir)) ? fs.readFileSync(stuckFile(dir), 'utf8').trim() : '';
     if (stuck && !saidStuck) { saidStuck = true; log(`#${id} waiting: the queue is STUCK and grants nothing: ${stuck}`); }
     // Before this waiter may grant anything, its code must be main's.
-    if (options.command === 'land' && canonical) { const tip = newerQueueCode(canonical); if (tip) reexecFromMain({canonical, dir, db, id, tip, log}); }
+    if (options.verb === 'land' && canonical) { const tip = newerQueueCode(canonical); if (tip) reexecFromMain({canonical, dir, db, id, tip, log}); }
     const granted = stuck ? null : grantNext(db, dir);
     const row = db.prepare('SELECT * FROM queue WHERE id=?').get(id);
     if (row.state !== 'waiting') {
@@ -2371,7 +2371,7 @@ async function commandSubmit(options) {
 async function main() {
   const [command, ...argv] = process.argv.slice(2);
   const options = parseArgs(argv);
-  options.command = command;
+  options.verb = command;
   let result;
   if (command === 'status') result = commandStatus(options);
   else if (command === 'acquire') result = await commandAcquire(options);
