@@ -68,7 +68,8 @@ const SIDE = path.join(WORK, 'side');
 const LEDGER = path.join(WORK, 'ledger.db');
 // WA_LANDING_FIXTURE: these fixtures name their own stub check command on `land`, which a real ship may not
 // (scripts/landing-queue.mjs, ship_checks_fixed).
-const ENV = {...process.env, WA_LANDING_QUEUE_LEDGER: LEDGER, WA_LANDING_FIXTURE: '1'};
+// The bound is judged strictly in the fixture (a loaded test machine must not stretch it) unless a case says otherwise.
+const ENV = {...process.env, WA_LANDING_QUEUE_LEDGER: LEDGER, WA_LANDING_FIXTURE: '1', WA_LANDING_OVERRUN_LOAD: '100000'};
 delete ENV.WASM_AGENT_SESSION_ID;
 delete ENV.WA_SESSION_ID;
 delete ENV.WA_LANDING_QUEUE_DIR;
@@ -972,6 +973,28 @@ try {
     const ph = qJson(['history', '--limit', '30']).find(e => e.action === 'phases' && /"checks":\d+/.test(e.detail || ''));
     check('...and the phases row counts the checks it spent', Boolean(ph), JSON.stringify(ph));
   }
+  // THE BOUND MUST NOT MEASURE LOAD (law 7, Fable 01/12): past the bound with load1 at or above the overrun load, the
+  // run goes on to twice the bound, lands, and the row says it was slow under load.
+  {
+    for (let i = 0; i < 90 && qJson(['status']).verdict !== 'free'; i++) await new Promise(r => setTimeout(r, 1000));
+    git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+    branch('change/slow-under-load', 'scripts/slow-under-load.sh', 'echo s\n');
+    const r = q(['land', '--branch', 'change/slow-under-load', '--owner', SESSION, '--checks', 'sleep 5; echo done'], {env: {WA_LANDING_CHECKS_BOUND: '3', WA_LANDING_OVERRUN_LOAD: '0'}});
+    const o = r.stdout + r.stderr;
+    check('a run past its bound under load goes on to twice the bound and lands', r.status === 0 && /slow under load [0-9.]+: past the 3s bound, allowed to 6s/.test(o), o);
+    check('...and the row records it (json)', qJson(['history', '--limit', '20']).some(e => e.action === 'slow-under-load' && /"bound":3/.test(e.detail || '')));
+  }
+  // THE LEASE MUST NEVER IDLE WHILE SHIPS WAIT (Fable 01/12): the board says how long it has been free with ships waiting.
+  {
+    for (let i = 0; i < 90 && qJson(['status']).verdict !== 'free'; i++) await new Promise(r => setTimeout(r, 1000));
+    const wd = path.join(CANONICAL, '.git', 'wa-factory', 'offlease-waiters');
+    fs.mkdirSync(wd, {recursive: true});
+    const wf = path.join(wd, `${process.pid}.json`);
+    fs.writeFileSync(wf, JSON.stringify({since: Math.floor(Date.now() / 1000), branch: 'change/idle-probe', rank: 3}));
+    const st = q(['status']).stdout;
+    fs.rmSync(wf, {force: true});
+    check('a free lease with a ship waiting says how long it has idled', /lease idle \d+ s while [1-9]\d* wait \(lease or off-lease\)/.test(st), st);
+  }
   // A WHOLE-SUITE SHIP IS PROVEN OFF THE LEASE (Fable 01/12). The fixture's ship check is a stub that plans "full":
   // the lander runs it on origin/main + the branch in the off-lease tree before queuing, records the proof, and the
   // landing then needs no retest - the lease is held for the merge and push only.
@@ -1002,8 +1025,10 @@ try {
     const slowShip = q(['land', '--branch', 'change/slow-narrow', '--owner', SESSION], {env: {STUB_SHIP_RUNS: runs2, STUB_PLAN: 'narrow 1 row(s)', STUB_SLOW_ON_LEASE: '1', WA_LANDING_CHECKS_BOUND: '2'}});
     const o2 = slowShip.stdout + slowShip.stderr;
     const ran2 = fs.existsSync(runs2) ? fs.readFileSync(runs2, 'utf8').trim().split('\n') : [];
-    check('a narrow ship stopped at the bound is proven off the lease and lands', slowShip.status === 0 && /checks_overrun/.test(o2) && /ran past the holder bound on the lease/.test(o2), o2);
-    check('...one on-lease run (stopped), one off-lease run, nothing after', ran2.length === 2 && !/offlease-tree$/.test(ran2[0]) && /offlease-tree$/.test(ran2[1]), JSON.stringify(ran2));
+    // Moved by solo/lease-never-idles (Fable 01/12 07:47): a forced re-entry proves its OWN narrow plan at the door
+    // (the static tree, minutes), never in the whole-suite off-lease line.
+    check('a narrow ship stopped at the bound is proven on its own plan at the door and lands', slowShip.status === 0 && /checks_overrun/.test(o2) && /ran past the holder bound; proving its own plan/.test(o2), o2);
+    check('...one on-lease run (stopped), one door run, nothing after', ran2.length === 2 && !/(offlease|static)-tree$/.test(ran2[0]) && /static-tree$/.test(ran2[1]), JSON.stringify(ran2));
     check('...and it is on main', spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:scripts/slow-narrow.sh']).status === 0);
   }
   // ONE QUEUE, CLASSES (Fable 01/12: the reach fix that made six landings cheap sat fourth behind them). A holder keeps
@@ -1137,7 +1162,9 @@ try {
     check('...the others land on the train, and X lands alone at its turn', ls.every(l => l.code === 0) && !/landed on train/.test(ls[1].out), all);
   }
   // A LANDING-PATH SHIP ARRIVES PROVEN (Fable 01/12, #262: 978 s of lease to learn two reds). A narrow ship that
-  // touches a path that rides alone is proven off the lease before it queues, not on the lease.
+  // touches a path that rides alone is proven off the lease before it queues, not on the lease. Moved by
+  // solo/lease-never-idles (Fable 01/12 07:47: "proven means their OWN plan run off the lease, never the whole-suite
+  // tree line"): it is proven at the door, in the static tree, and never waits in the off-lease line.
   {
     for (let i = 0; i < 90 && qJson(['status']).verdict !== 'free'; i++) await new Promise(r => setTimeout(r, 1000));
     git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
@@ -1145,7 +1172,7 @@ try {
     branch('change/landing-path-ship', 'scripts/fast.sh', '#!/usr/bin/env bash\necho fixture-fast\n');
     const r = q(['land', '--branch', 'change/landing-path-ship', '--owner', SESSION], {env: {STUB_SHIP_RUNS: runs, STUB_PLAN: 'narrow 1 row(s)'}});
     const ranIn = fs.existsSync(runs) ? fs.readFileSync(runs, 'utf8').trim().split('\n') : [];
-    check('a narrow ship that touches the landing path is proven off the lease before it queues', r.status === 0 && /touches the landing path/.test(r.stdout + r.stderr) && ranIn.length === 1 && /offlease-tree$/.test(ranIn[0]), r.stdout + r.stderr + JSON.stringify(ranIn));
+    check('a narrow ship that touches the landing path is proven off the lease before it queues', r.status === 0 && /touches the landing path/.test(r.stdout + r.stderr) && ranIn.length === 1 && /static-tree$/.test(ranIn[0]), r.stdout + r.stderr + JSON.stringify(ranIn));
   }
   // THE PLAN BEFORE THE LEASE (Fable 01/12: four narrow ships waited behind one whole-suite proof). With the off-lease
   // tree's lease held by someone else, a narrow ship still learns its plan at the door and queues at once.
