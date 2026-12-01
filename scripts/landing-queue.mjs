@@ -227,6 +227,21 @@ function commandStatus(options) {
     const off = offLeaseStatus(db, items);
     lines.push(`offlease: waiting ${off.waiting}, oldest ${off.oldest} s, last proof ${off.lastSeconds === null ? 'none' : `${off.lastSeconds} s`}; unaccounted paths (24 h): ${off.unaccounted.length}${off.unaccounted.length ? ` (${off.unaccounted.slice(0, 5).join(', ')}${off.unaccounted.length > 5 ? ', ...' : ''})` : ''}`);
   }
+  {
+    const riders = db.prepare("SELECT id, branch, train FROM queue WHERE state='riding' ORDER BY id").all();
+    if (riders.length) lines.push(`riding: ${riders.map(r => `#${r.id} ${r.branch} on train #${r.train}`).join(', ')}`);
+    // THE TRAIN ON THE BOARD (Fable 01/12): its size and the checks seconds per landed row; OVER BOUND when a train's
+    // checks passed the holder's bound.
+    const lastTrain = db.prepare("SELECT queue_id, detail FROM log WHERE action='train' ORDER BY id DESC LIMIT 1").get();
+    if (lastTrain) {
+      let size = 1; try { size = 1 + JSON.parse(lastTrain.detail).riders.length; } catch {}
+      const ph = db.prepare("SELECT detail FROM log WHERE action='phases' AND queue_id=? ORDER BY id DESC LIMIT 1").get(lastTrain.queue_id);
+      let checksS = null; try { checksS = ph ? Number(JSON.parse(ph.detail).checks || 0) : null; } catch {}
+      const landedN = db.prepare("SELECT COUNT(*) AS n FROM queue WHERE (id=? OR train=?) AND state='landed'").get(lastTrain.queue_id, lastTrain.queue_id).n;
+      const bound = checksBoundSeconds(db);
+      lines.push(`train: last #${lastTrain.queue_id} size ${size}, checks ${checksS === null ? '?' : checksS} s, ${landedN ? Math.round((checksS || 0) / landedN) : '?'} s per landed row${checksS !== null && checksS > bound ? ` - OVER BOUND (${bound} s)` : ''}`);
+    }
+  }
   if (waiting.length) {
     lines.push(`waiting ${waiting.length}: ` + waiting.map((row, i) => `#${i + 1} #${row.id} ${row.owner} (${row.branch}, ${row.class || 'feature'}, ${age(row.created_at)})`).join(', '));
   }
@@ -1566,7 +1581,7 @@ async function commandLand(options) {
       && !options.offLeaseForced && merged !== headAt && !touchesTrainAlone(canonical, upstream, options.branch)
       && !(options.ship && offLeaseProvenFor(db, options.branch, resolveCommit(canonical, options.branch)));
     if (trainAllowed) {
-      const candidates = db.prepare(`SELECT id, branch FROM queue WHERE state='waiting' AND kind='landing' AND class=? AND id<>? ORDER BY id LIMIT 12`).all(holderClass, id);
+      const candidates = db.prepare(`SELECT id, branch FROM queue WHERE state='waiting' AND kind='landing' AND class=? AND id<>? AND alone=0 ORDER BY id LIMIT 12`).all(holderClass, id);
       for (const rider of candidates) {
         if (train.length >= TRAIN_MAX - 1) break;
         const tip = resolveCommit(canonical, rider.branch);
@@ -1676,15 +1691,23 @@ async function commandLand(options) {
         }
       }
       // A RED TRAIN IS SPLIT BY REACH, NOT BY TURNS: the names that failed point at the member whose change they read.
+      // THE TRAIN NEVER REFUSES A RIDER (Fable 01/12): reach is evidence for EJECTING, not a verdict - a flaky name, or a
+      // red that the holder and a rider make together, would convict the wrong row. The suspect goes back to 'waiting'
+      // marked alone (never on a train again) and its own lone landing is the only run that can refuse it.
+      let ejected = null;
       while (outcome.verdict !== 'pass' && outcome.verdict !== 'environment' && train.length) {
         const names = readShipFailed(failedFile);
         const suspect = trainSuspect(canonical, upstream, [{id, branch: options.branch}, ...train], names);
         let keep = [];
-        if (suspect && suspect.id !== id) {
-          const why = `checks_failed on train #${id}: ${names.map(n => n.name).join(', ')} - the failing name(s) read what ${suspect.branch} changed (${suspect.why})`;
-          db.prepare("UPDATE queue SET state='refused', reason=?, ended_at=?, train=NULL WHERE id=? AND state='riding'").run(why, now(), suspect.id);
-          logRow(db, suspect.id, 'refused', why);
-          say(`#${id} train red: ${why}; #${suspect.id} is refused and the rest run again`);
+        // Still red on the SAME names without the ejected row: the ejection was wrong - say so, judge the holder alone.
+        const sameAgain = ejected && names.some(n => ejected.names.includes(n.name));
+        if (sameAgain) logRow(db, ejected.id, 'ejection-wrong', JSON.stringify({train: id, names: names.map(n => n.name)}));
+        if (suspect && suspect.id !== id && !ejected) {
+          const fact = {train: id, names: names.map(n => n.name), why: suspect.why};
+          db.prepare("UPDATE queue SET state='waiting', train=NULL, alone=1 WHERE id=? AND state='riding'").run(suspect.id);
+          logRow(db, suspect.id, 'ejected', JSON.stringify(fact));
+          say(`#${id} train red: ${fact.names.join(', ')} read what ${suspect.branch} changed (${suspect.why}); #${suspect.id} is EJECTED - back to its place, judged alone at its turn - and the rest run again`);
+          ejected = {id: suspect.id, names: fact.names};
           keep = train.filter(t => t.id !== suspect.id);
         } else {
           for (const t of train) db.prepare("UPDATE queue SET state='waiting', train=NULL WHERE id=? AND state='riding'").run(t.id);
@@ -1712,6 +1735,9 @@ async function commandLand(options) {
           throw new QueueError(`checks_overrun: the train re-run passed its bound of ${boundS}s on ${merged.slice(0, 12)}; nothing was pushed (${rollback.line}).`, 75, 'checks_overrun');
         }
         judged = judgedRun(captured, 'train re-run');
+        // The run that measures the tree that will be pushed is the LAST one: the new main's baseline must not carry
+        // an ejected row's failure (it would excuse that row's own lone run).
+        candidateRun = judged.run;
         if (!judged.run.ok && !options.ship && !baseline) baseline = await ensureBaseline({id, canonical, upstream, command: options.checks, dir, db, say});
         outcome = judged.run.ok ? {verdict: 'pass', why: 'the checks passed on the re-run train'}
           : options.ship ? shipOutcome(captured, judged.run) : judgeRun({baseline, run: judged.run});
@@ -2027,6 +2053,10 @@ function commandWithdraw(options) {
   }
   const row = db.prepare('SELECT * FROM queue WHERE id=?').get(Number(options.id));
   if (!row) throw new QueueError(`no queue row #${options.id}`, 75, 'queue_row_missing');
+  // A RIDING ROW IS THE TRAIN'S UNTIL IT RETURNS (Fable 01/12): the holder may already have decided to push it.
+  if (row.state === 'riding') {
+    throw new QueueError(`riding: #${row.id} is riding train #${row.train}; withdraw it after it returns (the train lands it, or puts it back in its place)`, 75, 'riding');
+  }
   if (row.state !== 'waiting') {
     throw new QueueError(`not_waiting: #${row.id} is ${row.state}${row.state === 'granted' ? ' (it holds the lease: it ends by its own refusal, or by reconcile)' : `: ${row.reason || ''}`}; only a waiting row is withdrawn`, 75, 'not_waiting');
   }

@@ -1058,12 +1058,54 @@ try {
     q(['release', '--id', String(holdId), '--result', 'abandoned', '--evidence', 'fixture holder done']);
     for (const l of ls) await l.ended;
     const all = ls.map(l => l.out).join('\n----\n');
-    check('a red train refuses the rider its failing name reads', ls[1].code === 75 && /ended while waiting: refused/.test(ls[1].out) && /test-bad-train\.lua/.test(ls[1].out), all);
+    const h2 = qJson(['history', '--limit', '120']);
+    const badRow = h2.find(e => e.action === 'enqueued' && /change\/red-bad /.test(e.detail || ''));
+    check('a red train EJECTS the rider its failing name reads (a record, not a refusal)', badRow && h2.some(e => e.queue_id === badRow.queue_id && e.action === 'ejected' && /test-bad-train\.lua/.test(e.detail)), JSON.stringify(h2.filter(e => badRow && e.queue_id === badRow.queue_id)));
+    check('...and only its own lone run refuses it', ls[1].code === 75 && /checks_failed/.test(ls[1].out) && !/ended while waiting/.test(ls[1].out), ls[1].out);
     check('...and the rest land', ls[0].code === 0 && ls[2].code === 0, all);
     check('...main has the good cars and not the bad one',
       spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:scripts/red-g1.sh']).status === 0
       && spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:scripts/red-g2.sh']).status === 0
       && spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:scripts/test-bad-train.lua']).status !== 0, all);
+  }
+  // A FLAKY NAME NEVER CONVICTS A RIDER (Fable 01/12). The first train run is red on a name that reads rider X's change;
+  // X is ejected (not refused), the rest land, and X - whose lone run is green - lands too. While X rides, withdraw on
+  // it is refused: the train may already have decided its push.
+  {
+    for (let i = 0; i < 90 && qJson(['status']).verdict !== 'free'; i++) await new Promise(r => setTimeout(r, 1000));
+    git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+    const TRAIN = {WA_LANDING_TRAIN: '1'};
+    const flag = path.join(WORK, 'flaky-flag'); fs.writeFileSync(flag, 'red');
+    const slept = path.join(WORK, 'flaky-slept');
+    const checks = `if [ -e ${flag} ] && [ -e scripts/flaky-x.sh ]; then [ -e ${slept} ] || { touch ${slept}; sleep 8; }; printf "lua\\tscripts/flaky-x.sh\\n" >> "$WA_SHIP_FAILED"; echo "FAIL scripts/flaky-x.sh"; exit 1; fi; echo fixture-checks-ran`;
+    const hold = lander(['acquire', '--branch', 'change/f-holds', '--owner', SESSION, '--wait-seconds', '60']);
+    const holdId = rowIdOf(await waitFor(hold, /GRANTED/, 'the holder to be granted'));
+    branch('change/flaky-h', 'scripts/flaky-h.sh', 'echo h\n');
+    branch('change/flaky-x', 'scripts/flaky-x.sh', 'echo x\n');
+    branch('change/flaky-y', 'scripts/flaky-y.sh', 'echo y\n');
+    const ls = []; const ids = [];
+    for (const b of ['change/flaky-h', 'change/flaky-x', 'change/flaky-y']) {
+      const l = lander(['land', '--branch', b, '--owner', SESSION, '--checks', checks], TRAIN);
+      const w = await waitFor(l, /#(\d+)[^\n]*waiting/, `${b} to queue`);
+      ids.push(Number(/#(\d+)[^\n]*waiting/.exec(w)[1])); ls.push(l);
+    }
+    q(['release', '--id', String(holdId), '--result', 'abandoned', '--evidence', 'fixture holder done']);
+    // While the train's first run sleeps, X rides: a withdraw is refused by name.
+    let riding = false;
+    for (let i = 0; i < 480 && !riding; i++) { riding = /riding: .*flaky-x on train/.test(q(['status']).stdout); if (!riding) await new Promise(r => setTimeout(r, 250)); }
+    const wd = q(['withdraw', '--id', String(ids[1]), '--owner', SESSION, '--evidence', 'fixture: withdraw while riding']);
+    check('withdraw on a riding row is refused: it is the train\'s until it returns', riding && wd.status === 75 && /riding: #\d+ is riding train #\d+; withdraw it after it returns/.test(wd.stdout + wd.stderr), wd.stdout + wd.stderr);
+    // The flake clears once X is ejected (its lone run is green).
+    for (let i = 0; i < 120; i++) {
+      if (qJson(['history', '--limit', '60']).some(e => e.queue_id === ids[1] && e.action === 'ejected')) break;
+      await new Promise(r => setTimeout(r, 500));
+    }
+    fs.rmSync(flag, {force: true});
+    for (const l of ls) await l.ended;
+    const all = ls.map(l => l.out).join('\n----\n');
+    const hx = qJson(['history', '--limit', '120']).filter(e => e.queue_id === ids[1]);
+    check('a flaky name ejects rider X - never refuses it', hx.some(e => e.action === 'ejected') && !hx.some(e => e.action === 'refused'), JSON.stringify(hx));
+    check('...the others land on the train, and X lands alone at its turn', ls.every(l => l.code === 0) && !/landed on train/.test(ls[1].out), all);
   }
   // A GATE THAT CANNOT BE RUN IS UNKNOWN, NOT A DRIFTING PIN (28/11). The gate is executed from the CANONICAL
 // checkout (landing-queue.mjs runs `bash <canonical>/scripts/landing-component-gate.sh`), so the case is a

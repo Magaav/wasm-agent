@@ -275,6 +275,9 @@ CREATE TABLE IF NOT EXISTS queue(
   -- THE TRAIN (Fable 01/12): a waiting row the holder took onto its train is 'riding' with train = the holder's id; it
   -- lands in the holder's one push, or goes back to 'waiting' when the train does not land.
   train INTEGER,
+  -- alone = 1: a train EJECTED this row (reach named it on a red train); it is never taken onto a train again and is
+  -- judged by its own lone landing - only that run can refuse it (Fable 01/12).
+  alone INTEGER NOT NULL DEFAULT 0,
   state TEXT NOT NULL, reason TEXT,
   lease TEXT NOT NULL, pid INTEGER NOT NULL, host TEXT NOT NULL, boot TEXT NOT NULL,
   base TEXT NOT NULL,
@@ -318,6 +321,7 @@ export function openQueue(dir) {
   if (!columns.includes('kind')) db.exec("ALTER TABLE queue ADD COLUMN kind TEXT NOT NULL DEFAULT 'landing'");
   if (!columns.includes('class')) db.exec("ALTER TABLE queue ADD COLUMN class TEXT NOT NULL DEFAULT 'feature'");
   if (!columns.includes('train')) db.exec('ALTER TABLE queue ADD COLUMN train INTEGER');
+  if (!columns.includes('alone')) db.exec('ALTER TABLE queue ADD COLUMN alone INTEGER NOT NULL DEFAULT 0');
   return db;
 }
 
