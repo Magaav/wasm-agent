@@ -454,29 +454,44 @@ pub(crate) fn client_port() -> u16 {
 /// Where the installed binary lives. Not derived from the config directory: the install and the state
 /// are in different places, and guessing wrong made `restart` report "nothing installed at
 /// C:\Users\Victor\wasm-agent\wa.exe" - a path that never existed.
-// A SENTINEL ACTS ONLY ON THE HOME IT IS INSTALLED IN (Fable 01/12). MEASURED 30/11 23:14Z: a scratch install's copy
-// of this binary, run as `<scratch>/install/wa-sentinel stop` from a shell whose HOME was the operator's, resolved the
-// LIVE home - it wrote the live stop file and asked the live unit manager to stop wa-sentinel.service, twice, and the
-// live sentinel stayed down for two hours. Bytes cannot tell the two apart (the scratch copy was a copy); the place
-// can. A verb that changes the node or writes into the box runs only when this executable IS the home's sentinel:
-// it sits in the home's install directory (WA_INSTALL_DIR, else ~/.local/bin), or it is the binary the sentinel
-// unit's ExecStart names. A home whose install directory holds no sentinel at all has nothing to confuse it with
-// (a fresh scratch home, a first start) and is not refused.
-pub(crate) fn foreign_home(exe: &Path, install_dir: &Path, unit_binaries: &[PathBuf]) -> Option<String> {
-    let name = exe.file_name()?;
-    let installed = install_dir.join(name);
-    if !installed.exists() {
-        return None;
-    }
+// A SENTINEL ACTS ONLY ON THE HOME WHOSE SENTINEL IT IS (Fable 01/12). MEASURED 30/11 23:14Z and 23:15Z: a scratch
+// install's copy of this binary, run as `<scratch>/install/wa-sentinel stop` from a shell whose HOME was the
+// operator's, resolved the LIVE home - it wrote the live stop file and asked the live unit manager to stop
+// wa-sentinel.service, and the live sentinel stayed down for two hours.
+//
+// THE HOME SAYS WHO ITS SENTINEL IS, NOT THE CALLER'S ENVIRONMENT (Fable's read): the box records its owner,
+// <home>/.wasm-agent/sentinel/owner = the canonical path of the sentinel that serves this home. It is written by the
+// installer (deploy.sh, named) and by the first place-ruled call of a home that has none. WA_INSTALL_DIR never
+// overrides it - a scratch script that exports WA_INSTALL_DIR=<scratch install> with the operator's HOME is exactly
+// the incident with one more variable set. Bytes cannot decide either (the scratch copy was a byte copy).
+//   * a recorded owner: only that binary, or the binary the sentinel unit's ExecStart names (the node runs
+//     /usr/local/bin/wa-sentinel beside ~/.local/bin's copy), may run a place-ruled verb;
+//   * no record (migration): the home is claimed by the sentinel its unit names, else by <home>/.local/bin's - never
+//     by whoever calls first with an env var; a refused caller writes nothing, not even the record;
+//   * no record and no installed sentinel: a fresh home, and the first place-ruled call claims it.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Place { Allow, Claim(PathBuf), Refuse(String) }
+
+pub(crate) fn place_decision(exe: &Path, owner: Option<&Path>, home_installed: Option<&Path>, unit_binaries: &[PathBuf]) -> Place {
     let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let me = real(exe);
-    if me == real(&installed) || unit_binaries.iter().any(|unit| real(unit) == me) {
-        return None;
+    let unit_names_me = unit_binaries.iter().any(|unit| real(unit) == me);
+    let refuse = |who: &Path, why: &str| Place::Refuse(format!(
+        "refused(foreign_home): this sentinel is {}, and the home it resolved ({}) belongs to {} ({why}). Nothing was written and no manager was asked. Run that sentinel, or point HOME/WASM_AGENT_HOME at this sentinel's own home.",
+        me.display(), home().display(), who.display()));
+    if let Some(owner) = owner {
+        return if real(owner) == me || unit_names_me { Place::Allow } else { refuse(owner, "recorded in its box as the owner") };
     }
-    Some(format!(
-        "refused(foreign_home): this sentinel is {}, and the home it resolved ({}) belongs to the sentinel installed at {}. Nothing was written and no manager was asked. Run the home's own sentinel, or point HOME/WASM_AGENT_HOME and WA_INSTALL_DIR at this install's home.",
-        me.display(), home().display(), installed.display()
-    ))
+    let claimant = unit_binaries.first().cloned().or_else(|| home_installed.filter(|path| path.exists()).map(Path::to_path_buf));
+    match claimant {
+        Some(claimant) if real(&claimant) == me || unit_names_me => Place::Claim(me),
+        Some(claimant) => refuse(&claimant, "the sentinel its unit names or the one installed in the home"),
+        None => Place::Claim(me),
+    }
+}
+
+pub(crate) fn owner_path() -> PathBuf {
+    home().join(".wasm-agent").join("sentinel").join("owner")
 }
 
 /// The binaries a loaded sentinel unit starts, read from systemd (either manager); empty when there is none.
@@ -499,20 +514,34 @@ fn sentinel_unit_binaries() -> Vec<PathBuf> {
     found
 }
 
-/// The verbs the place rule covers: lifecycle, and everything that writes into the box or performs from it.
+/// The verbs the place rule covers: lifecycle, the watcher, and everything that writes into the box or performs from it.
 fn place_ruled(verb: &str) -> bool {
-    matches!(verb, "request" | "job" | "protocol" | "recover" | "autostart" | "once" | "start" | "restart" | "stop")
+    matches!(verb, "request" | "job" | "protocol" | "recover" | "autostart" | "once" | "start" | "restart" | "stop" | "watch")
 }
 
 fn refuse_foreign_home(verb: &str) -> Result<()> {
     if cfg!(windows) || !place_ruled(verb) { return Ok(()); }
     let Ok(exe) = std::env::current_exe() else { return Ok(()); };
-    let install_dir = installed_binary().parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-    // The cheap answer first: the unit is asked only when the place alone does not settle it.
-    if foreign_home(&exe, &install_dir, &[]).is_none() { return Ok(()); }
-    match foreign_home(&exe, &install_dir, &sentinel_unit_binaries()) {
-        Some(refusal) => bail!("{refusal}"),
-        None => Ok(()),
+    let owner = std::fs::read_to_string(owner_path()).ok()
+        .map(|text| text.lines().next().unwrap_or("").trim().to_string())
+        .filter(|text| !text.is_empty()).map(PathBuf::from);
+    let name = exe.file_name().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("wa-sentinel"));
+    let home_installed = home().join(".local").join("bin").join(name);
+    // The cheap answer first: the unit is asked only when the record and the home alone refuse.
+    let mut decision = place_decision(&exe, owner.as_deref(), Some(&home_installed), &[]);
+    if matches!(decision, Place::Refuse(_)) || (owner.is_none() && matches!(decision, Place::Claim(_))) {
+        decision = place_decision(&exe, owner.as_deref(), Some(&home_installed), &sentinel_unit_binaries());
+    }
+    match decision {
+        Place::Allow => Ok(()),
+        Place::Claim(me) => {
+            let path = owner_path();
+            if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+            std::fs::write(&path, format!("{}\nclaimed by {verb} at {}\n", me.display(), now_epoch()))
+                .with_context(|| format!("record this home's sentinel in {}", path.display()))?;
+            Ok(())
+        }
+        Place::Refuse(refusal) => bail!("{refusal}"),
     }
 }
 

@@ -6,10 +6,11 @@
 # the live unit manager to stop wa-sentinel.service ("supervisor-stop ... sentinel stop went to the unit manager",
 # twice in the live sentinel.log), and the live sentinel stayed down until 01/12 01:15Z.
 #
-# WHAT THIS ROW PINS, on the real binary and a fixture home (never the operator's): a copy of the sentinel outside the
-# home's install directory is refused (exit 2, refused(foreign_home)) for stop, start and request - no stop file, no
-# request file, no call to the unit manager - while the home's own installed sentinel is not refused, and a home with
-# no installed sentinel is not refused either.
+# WHAT THIS ROW PINS, on the real binary and fixture homes (never the operator's): the home's box records its owner
+# (<home>/.wasm-agent/sentinel/owner), and a sentinel that is not it is refused (exit 2, refused(foreign_home)) for
+# stop, start, watch and request even with WA_INSTALL_DIR naming its own dir - no stop file, no request, no owner
+# change, no manager action. A home with no record is claimed by its installed sentinel, never by a copy calling
+# first; a fresh home is claimed by its first caller, and then only by it.
 #
 # Hermetic: temp directories only, systemctl is a stub on PATH that logs. Skips (exit 0) when no binary can be had.
 set -uo pipefail
@@ -33,34 +34,53 @@ fi
 
 W=$(mktemp -d "${TMPDIR:-/tmp}/sentinel-foreign-home.XXXXXX") || FAIL 'no temp dir'
 trap 'rm -rf "$W"' EXIT
-H="$W/home"; INST="$H/.local/bin"; COPY="$W/scratch/install"
-mkdir -p "$INST" "$COPY" "$W/bin" "$W/fresh"
-cp "$SENTINEL" "$INST/wa-sentinel"; cp "$SENTINEL" "$COPY/wa-sentinel"
+COPY="$W/scratch/install"; mkdir -p "$COPY" "$W/bin"; cp "$SENTINEL" "$COPY/wa-sentinel"
 printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/systemctl-calls.log"\nexit 0\n' "$W" > "$W/bin/systemctl"; chmod +x "$W/bin/systemctl"
-run() { env -i PATH="$W/bin:/usr/bin:/bin" HOME="$1" WA_SENTINEL_UNIT=wa-sentinel-fixture.service timeout 30 "${@:2}" 2>&1; }
+mkhome() { mkdir -p "$1/.local/bin"; cp "$SENTINEL" "$1/.local/bin/wa-sentinel"; }
+# The incident's environment plus the one variable most scratch scripts export: WA_INSTALL_DIR names the scratch install.
+run() { local home=$1; shift; env -i PATH="$W/bin:/usr/bin:/bin" HOME="$home" WA_INSTALL_DIR="$COPY" WA_SENTINEL_UNIT=wa-sentinel-fixture.service timeout 20 "$@" 2>&1; }
+owner_of() { head -1 "$1/.wasm-agent/sentinel/owner" 2>/dev/null; }
+refused_clean() { # <home> <what> <rc> <out> <owner before>
+  [ "$3" = 2 ] && printf '%s' "$4" | grep -q 'refused(foreign_home)' || FAIL "$2 must be refused (exit 2, foreign_home): rc $3: $4"
+  [ ! -e "$1/.wasm-agent/sentinel/stop" ] || FAIL "$2 wrote the home's stop file"
+  [ -z "$(ls -A "$1/.wasm-agent/sentinel/requests" 2>/dev/null)" ] || FAIL "$2 wrote a request into the home's box"
+  [ "$(owner_of "$1")" = "$5" ] || FAIL "$2 changed the home's owner record: '$(owner_of "$1")', was '$5'"
+  if [ -f "$W/systemctl-calls.log" ] && grep -vqE '^(--user )?show ' "$W/systemctl-calls.log"; then
+    FAIL "$2 asked the unit manager to act: $(cat "$W/systemctl-calls.log")"
+  fi
+}
 
-for verb in stop start "request restart --reason fixture"; do
+# 1. A HOME WITH A RECORDED OWNER: a copy is refused for every place-ruled verb, WA_INSTALL_DIR notwithstanding.
+H="$W/live"; mkhome "$H"; mkdir -p "$H/.wasm-agent/sentinel"
+OWNER="$(cd "$H/.local/bin" && pwd -P)/wa-sentinel"; printf '%s\nfixture\n' "$OWNER" > "$H/.wasm-agent/sentinel/owner"
+for verb in stop start watch "request restart --reason fixture"; do
   rm -f "$W/systemctl-calls.log"
   # shellcheck disable=SC2086
   out=$(run "$H" "$COPY/wa-sentinel" $verb); rc=$?
-  [ "$rc" = 2 ] && printf '%s' "$out" | grep -q 'refused(foreign_home)' \
-    || FAIL "a scratch copy's \"$verb\" against another home's install must be refused (exit 2, foreign_home): rc $rc: $out"
-  printf '%s' "$out" | grep -q "$INST/wa-sentinel" || FAIL "the refusal must name the home's own sentinel: $out"
-  [ ! -e "$H/.wasm-agent/sentinel/stop" ] || FAIL "\"$verb\" from the copy wrote the home's stop file"
-  [ -z "$(ls -A "$H/.wasm-agent/sentinel/requests" 2>/dev/null)" ] || FAIL "\"$verb\" from the copy wrote a request into the home's box"
-  # Only the ExecStart question (`show ... -p ExecStart`) may reach the manager; never stop/start/restart.
-  if [ -f "$W/systemctl-calls.log" ] && grep -vqE '^(--user )?show ' "$W/systemctl-calls.log"; then
-    FAIL "\"$verb\" from the copy asked the unit manager to act: $(cat "$W/systemctl-calls.log")"
-  fi
-  ok "a scratch copy's $verb is refused: no stop file, no request, no manager action"
+  refused_clean "$H" "a scratch copy's \"$verb\" (WA_INSTALL_DIR=the copy's dir) against a home with a recorded owner" "$rc" "$out" "$OWNER"
+  printf '%s' "$out" | grep -q "$OWNER" || FAIL "the refusal must name the recorded owner: $out"
+  ok "recorded owner: a scratch copy's $verb is refused with WA_INSTALL_DIR set - no stop file, no request, no manager action"
 done
+out=$(run "$H" "$H/.local/bin/wa-sentinel" stop); printf '%s' "$out" | grep -q foreign_home && FAIL "the recorded owner was refused: $out"
+ok "recorded owner: the owner itself is not refused"
 
-out=$(run "$H" "$INST/wa-sentinel" stop); rc=$?
-printf '%s' "$out" | grep -q 'foreign_home' && FAIL "the home's own sentinel was refused: $out"
-ok "the home's own installed sentinel is not refused (rc $rc)"
+# 2. A HOME WITH NO RECORD (migration): claimed by its installed sentinel, never by a copy that calls first.
+M="$W/unrecorded"; mkhome "$M"
+rm -f "$W/systemctl-calls.log"
+out=$(run "$M" "$COPY/wa-sentinel" stop); rc=$?
+refused_clean "$M" "a scratch copy's stop against an unrecorded home with an installed sentinel" "$rc" "$out" ""
+ok "no record: a copy calling first is refused and records nothing"
+out=$(run "$M" "$M/.local/bin/wa-sentinel" stop); printf '%s' "$out" | grep -q foreign_home && FAIL "the home's installed sentinel was refused: $out"
+[ "$(owner_of "$M")" = "$(cd "$M/.local/bin" && pwd -P)/wa-sentinel" ] || FAIL "the installed sentinel did not claim the home: '$(owner_of "$M")'"
+ok "no record: the home's installed sentinel claims it"
 
-out=$(run "$W/fresh" "$COPY/wa-sentinel" stop); rc=$?
-printf '%s' "$out" | grep -q 'foreign_home' && FAIL "a home with no installed sentinel was refused: $out"
-ok "a home with no installed sentinel is not refused (rc $rc)"
+# 3. A FRESH HOME (no record, nothing installed): the first caller claims it, and then only it.
+F="$W/fresh"; mkdir -p "$F"
+out=$(run "$F" "$COPY/wa-sentinel" stop); printf '%s' "$out" | grep -q foreign_home && FAIL "a fresh home was refused: $out"
+[ "$(owner_of "$F")" = "$(cd "$COPY" && pwd -P)/wa-sentinel" ] || FAIL "the first caller did not claim the fresh home: '$(owner_of "$F")'"
+mkdir -p "$W/other"; cp "$SENTINEL" "$W/other/wa-sentinel"
+out=$(run "$F" "$W/other/wa-sentinel" stop); rc=$?
+[ "$rc" = 2 ] && printf '%s' "$out" | grep -q 'refused(foreign_home)' || FAIL "a second sentinel against a claimed fresh home must be refused: rc $rc: $out"
+ok "fresh home: the first caller claims it and a second sentinel is refused"
 
 echo "sentinel-foreign-home: $pass checks passed"

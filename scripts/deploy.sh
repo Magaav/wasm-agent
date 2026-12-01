@@ -470,6 +470,19 @@ fi
 if [ -n "${WA_SERVICE_DIR:-}" ] && ! wa_same_dir "$WA_SERVICE_DIR" "$INSTALL_DIR"; then
   fail "the service runs the node from $WA_SERVICE_DIR (${WA_SERVICE_CLAIM:-no source named}) and this deploy would install into $INSTALL_DIR - they are different installs. Install where the service runs (WA_INSTALL_DIR=$WA_SERVICE_DIR), or repoint the service at $INSTALL_DIR and reload it, then deploy"
 fi
+# THE HOME SAYS WHO ITS SENTINEL IS (Fable 01/12, foreign_home): <home>/.wasm-agent/sentinel/owner names the sentinel
+# that serves this home, and a sentinel anywhere else is refused by the binary itself. The installer is the one writer
+# that may move it, and only when the move is NAMED: a deploy into another install dir than the recorded owner's is
+# refused here, before anything is installed, unless WA_DEPLOY_SENTINEL_OWNER_MOVE=1 says the home moves on purpose.
+SENTINEL_OWNER_FILE="$(wa_config_dir)/sentinel/owner"
+SENTINEL_OWNER_NEW="$(CDPATH= cd -- "$INSTALL_DIR" 2>/dev/null && pwd -P)/$SENTINEL_NAME"
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) SENTINEL_OWNER_FILE="" ;; esac
+if [ -n "$SENTINEL_OWNER_FILE" ] && [ -f "$SENTINEL_OWNER_FILE" ]; then
+  SENTINEL_OWNER_WAS="$(head -1 "$SENTINEL_OWNER_FILE" 2>/dev/null | tr -d '\r')"
+  if [ -n "$SENTINEL_OWNER_WAS" ] && [ "$SENTINEL_OWNER_WAS" != "$SENTINEL_OWNER_NEW" ] && [ "${WA_DEPLOY_SENTINEL_OWNER_MOVE:-0}" != 1 ]; then
+    fail "refused(sentinel_owner_elsewhere): this home ($(wa_home_dir)) is served by the sentinel recorded in $SENTINEL_OWNER_FILE ($SENTINEL_OWNER_WAS), and this deploy would install $SENTINEL_OWNER_NEW. A scratch install never takes over a live home. If the home really moves, say so: WA_DEPLOY_SENTINEL_OWNER_MOVE=1. Nothing was written."
+  fi
+fi
 if [ -n "${WA_SERVICE_DIR:-}" ] && [ -n "$EXPLICIT_INSTALL" ]; then
   echo "deploy: $INSTALL_DIR is where the machine runs its node (${WA_SERVICE_CLAIM:-unknown})"
 elif [ -n "${WA_SERVICE_DIR:-}" ]; then
@@ -2328,6 +2341,14 @@ else
   cp -f "$SENTINEL_SOURCE" "$INSTALL_DIR/$SENTINEL_NAME" 2>/dev/null || fail "could not place $SENTINEL_NAME"
   echo "deploy: sentinel $SENTINEL_NAME installed"
   SENTINEL_HASH="$(sha256sum < "$INSTALL_DIR/$SENTINEL_NAME" 2>/dev/null | awk '{print $1}')"
+fi
+# The installer records who serves this home (see sentinel_owner_elsewhere above); the binary refuses every other one.
+if [ -n "$SENTINEL_OWNER_FILE" ]; then
+  mkdir -p "$(dirname "$SENTINEL_OWNER_FILE")" \
+    && printf '%s\nwritten by deploy.sh at %s%s\n' "$SENTINEL_OWNER_NEW" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+         "$([ "${SENTINEL_OWNER_WAS:-$SENTINEL_OWNER_NEW}" = "$SENTINEL_OWNER_NEW" ] || echo " (moved from ${SENTINEL_OWNER_WAS}, WA_DEPLOY_SENTINEL_OWNER_MOVE=1)")" > "$SENTINEL_OWNER_FILE" \
+    || fail "could not record this home's sentinel in $SENTINEL_OWNER_FILE"
+  echo "deploy: this home's sentinel is $SENTINEL_OWNER_NEW (recorded in $SENTINEL_OWNER_FILE)"
 fi
 # THE MODE IS SET, NOT INHERITED (24/11, Fable). `cp -f` over an existing file keeps the DESTINATION's
 # mode and a fresh copy takes the source's, so what ends up installed depended on what happened to be at
