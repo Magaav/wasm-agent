@@ -47,6 +47,41 @@ local builders = {
     if type(view) ~= "table" or view.ok == false then return nil end
     return command.views(view, { max_pages = M.MAX_PANELS })
   end,
+  -- `/sessions` (Victor, 28/11): "open the session list while a turn is running ... and come back". It was
+  -- the one read-only day-to-day panel still QUEUED behind the turn: the reader typed it, the host read
+  -- the line, and nothing appeared until the last token. The page is the SAME `sessions_view.page` the
+  -- blocking walk draws, so the mid-run list and the between-runs list cannot disagree.
+  --
+  -- WHAT THE CLIENT CANNOT DO, said here because the panel is where a reader would look for it: choosing a
+  -- session SWITCHES this process's REPL, and that is an operation (it moves the agent, the ledger cursor
+  -- and the transcript), which the reader thread cannot make while the turn holds the interpreter. So a
+  -- row carries `run = "/session <id>"` (Victor 29/11, the mid-turn switch): the host queues that line, and
+  -- the switch is made by itself the moment the turn ends - the turn's answer lands in the session that
+  -- asked, and the page says so.
+  ["/sessions"] = function(opts)
+    -- DECLINES, never raises (the rule every builder here follows, said at `M.collect`): a snapshot taken
+    -- for the reader must not become a refusal in the node's log, and `scripts/test-local-views.lua`
+    -- counts refusals - a builder that threw where its store is absent would make that count wrong for a
+    -- reason that has nothing to do with the panel. No store, no page: nothing published, nothing said.
+    local loaded, view = pcall(dofile, "lua/core/sessions_view.lua")
+    if not loaded or type(view) ~= "table" or type(view.page) ~= "function" then return nil end
+    local built, page = pcall(view.page, { session_id = opts.session_id, user_id = opts.user_id or "master",
+      limit = 200, back = opts.back })
+    if not built or type(page) ~= "table" then return nil end
+    for _, option in ipairs(page.options or {}) do
+      if option.session and tostring(option.session) ~= tostring(opts.session_id) then
+        option.run = "/session " .. tostring(option.session)
+      end
+    end
+    page.keys_action = nil
+    -- Said ON the page: the host draws its own key hint under a published page, so the page's hint is not
+    -- where a reader would see it.
+    local lines = { "Enter switches now - the running turn keeps going in its own session, and its answer stays there" }
+    for _, line in ipairs(page.lines or {}) do lines[#lines + 1] = line end
+    page.lines = lines
+    page.hint = "Enter switches now (the turn keeps running in its session) \u{b7} Esc closes"
+    return { command = "/sessions", captured_at = host.now(), views = { page } }
+  end,
   ["/login"] = function(opts)
     local manager = dofile("lua/core/provider_management.lua")
     local pages = manager.login_views(manager.state("local-operator"), {})

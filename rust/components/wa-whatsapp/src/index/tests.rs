@@ -1091,7 +1091,7 @@ fn a_legacy_group_chat_a_search_hit_names_is_a_chat_every_question_accepts() {
 
     // 2. `whatsapp_read`: the hit's chat validates (the seam rule) and the thread holds the message.
     let ask = verified(seam::Request { op: "read".into(), chat: Some(chat.clone()), ..Default::default() });
-    assert_eq!(ask.chat.as_ref().map(|chat| chat.jid()), Some(LEGACY.to_string()));
+    assert_eq!(ask.chat.clone(), Some(LEGACY.to_string()));
     let answer = block_on(read(&store, &ask)).unwrap();
     assert_eq!(answer["ok"], true);
     assert_eq!(answer["chat"], LEGACY);
@@ -1167,10 +1167,17 @@ fn a_legacy_group_chat_a_search_hit_names_is_a_chat_every_question_accepts() {
         ("1-@g.us", "bad_chat"),
         ("120363000000000001@newsletter", "unsupported_chat"),
     ] {
+        // WHERE THE RULE LIVES (c23edfad6, 28/11: "the index keeps the shape, the component owns the rule"): the seam's
+        // validate keeps only the KEY shape (an address with no spaces), and the exact-JID rule is the component's
+        // `chat::accept` - which the node asks first for every op (rust/wa-capabilities/src/whatsapp_query.rs). This
+        // loop asserted the rule on `seam::Request::validate` and went red on that commit.
         for op in ["read", "contacts", "message", "backfill"] {
             let request = seam::Request { op: op.into(), chat: Some(bad.into()), ..Default::default() };
-            assert_eq!(request.validate().unwrap_err().code, code, "{op} {bad}");
+            if let Ok(verified) = request.validate() {
+                assert!(verified.chat_name.is_none(), "{op} {bad}: an address is never re-read as a name");
+            }
         }
+        assert_eq!(chat::accept(bad).unwrap_err().code, code, "{bad}");
         assert_eq!(chat::jid(bad).unwrap_err(), code, "{bad}");
     }
     // A bare number has no `@`, so it is a *name* to resolve, never an address to invent: `read` and
@@ -1179,8 +1186,11 @@ fn a_legacy_group_chat_a_search_hit_names_is_a_chat_every_question_accepts() {
     let numeric = seam::Request { op: "read".into(), chat: Some("5511999999999".into()), ..Default::default() };
     assert_eq!(numeric.validate().expect("a name to resolve").chat_name.as_deref(), Some("5511999999999"));
     assert_eq!(chat::jid("5511999999999").unwrap_err(), "bad_chat");
-    let send = seam::Request { op: "search".into(), chat: Some("5511999999999".into()), q: Some("x".into()), ..Default::default() };
-    assert_eq!(send.validate().unwrap_err().code, "bad_chat", "a search filter is an exact chat");
+    // A bare number as a search filter is still refused - now by the COMPONENT, which is where the
+    // subjects are: the seam carries a name, and only a group's subject opens the filter.
+    let send = verified(seam::Request { op: "search".into(), chat: Some("5511999999999".into()), q: Some("x".into()), ..Default::default() });
+    let refused = block_on(search(&store, &send)).unwrap();
+    assert_eq!(refused["error"], "whatsapp_search_bad_chat", "a search filter is an exact chat or a group subject: {refused}");
     // Nothing was written for a refused request, and the thread is still the one message.
     let answer = block_on(read(&store, &verified(seam::Request { op: "read".into(), chat: Some(LEGACY.into()), ..Default::default() }))).unwrap();
     assert_eq!(answer["count"], 1, "{answer}");
@@ -1388,6 +1398,13 @@ fn every_chat() -> seam::Verified {
 
 fn named(q: &str) -> seam::Verified {
     verified(seam::Request { op: "contacts".into(), q: Some(q.into()), ..Default::default() })
+}
+
+/// The same question, asking for each chat's name history (WhatsApp names item 6: off by default).
+fn with_names(q: &str) -> seam::Verified {
+    let mut request = named(q);
+    request.names = true;
+    request
 }
 
 /// A store with a write budget, and a count of what it allowed: the component's kv grant is a token
@@ -1616,12 +1633,12 @@ fn an_address_book_name_finds_the_chat_the_phone_saved_it_under() {
     let store = Memory::new();
     // The person talks under a push name of their own choosing; the operator saved them as `Laura ❤️`.
     block_on(put(&store, &direct(LAURA, "Lou", "L1", base(), "bom dia"))).unwrap();
-    assert_eq!(block_on(contacts(&store, &named("Laura"))).unwrap()["count"], 0, "nothing carries that name yet");
+    assert_eq!(block_on(contacts(&store, &with_names("Laura"))).unwrap()["count"], 0, "nothing carries that name yet");
 
     block_on(set_contact(&store, &saved(LAURA, "Laura ❤️", "", "5511977777777@s.whatsapp.net", base() + 1))).unwrap();
 
     // Case is ignored, the emoji is ignored, and the answer says where the name came from.
-    let answer = block_on(contacts(&store, &named("laura"))).unwrap();
+    let answer = block_on(contacts(&store, &with_names("laura"))).unwrap();
     assert_eq!(answer["count"], 1, "{answer}");
     assert_eq!(answer["chat"], LAURA);
     let candidate = &answer["candidates"][0];
@@ -1700,6 +1717,134 @@ fn a_lid_chat_is_found_by_the_phone_number_the_index_learned_for_it() {
     assert_eq!(by_name["chat"], LID, "{by_name}");
     let by_number = block_on(contacts(&store, &named("5511977777777"))).unwrap();
     assert_eq!(by_number["chat"], LID, "{by_number}");
+}
+
+// ---- whatsapp-names-as-the-owner-sees-them (Victor's run, 28/11). Scratch fixtures only. -------------
+
+/// A `@lid` chat that never carried its phone number on an envelope: the only evidence of the pair is the
+/// LID<->PN mapping `whatsapp-rust` keeps, which reaches the index AFTER the address book did.
+fn lid_only(name: &str, id: &str, ts: i64) -> Record {
+    let mut record = direct(LID, name, id, ts, "oi");
+    record.sender_alt = String::new();
+    record
+}
+
+#[test]
+fn whatsapp_names_item1_a_saved_name_reaches_a_lid_chat_when_the_mapping_arrives_last() {
+    // The order of Victor's run: the chat exists under its @lid only, the address book is synced (keyed by
+    // the phone number), and the LID<->PN mapping comes last. Each piece is in the store; the saved name
+    // must end on the @lid chat.
+    let store = Memory::new();
+    block_on(put(&store, &lid_only("Zed", "Z1", base()))).unwrap();
+    block_on(set_contact(&store, &saved(LAURA, "Zelda Exemplo", "", LAURA, base() + 1))).unwrap();
+    let before = block_on(contacts(&store, &named("Zelda Exemplo"))).unwrap();
+    assert_eq!(before["count"], 0, "no alias yet, so nothing joins the two: {before}");
+
+    let pass = block_on(learn_aliases(&store, &[(LID.to_string(), LAURA.to_string())])).unwrap();
+    assert_eq!(pass.learned, 1, "the mapping is kept: it joins a chat the index has");
+    assert_eq!(pass.named, 1, "and the @lid chat gains the saved name");
+
+    let after = block_on(contacts(&store, &named("Zelda Exemplo"))).unwrap();
+    assert_eq!(after["count"], 1, "{after}");
+    assert_eq!(after["chat"], LID, "the chat the messages are in");
+    assert_eq!(after["candidates"][0]["matched_source"], "address_book");
+    assert_eq!(after["candidates"][0]["confidence"], "exact");
+}
+
+#[test]
+fn some_words_are_listed_when_no_chat_carries_every_word_and_never_answer_the_chat() {
+    // 29/11: "Fernanda Menezes" answered 0 candidates while a person saved as "Zelda" alone was in the index.
+    let store = Memory::new();
+    block_on(put(&store, &direct(LAURA, "Zelda", "L1", base(), "oi"))).unwrap();
+    block_on(put(&store, &direct(BRUNO, "Bruno Outra", "B1", base() + 2, "oi"))).unwrap();
+    let answer = block_on(contacts(&store, &named("zelda silva"))).unwrap();
+    assert_eq!(answer["count"], 0, "no chat carries both words: {answer}");
+    assert!(answer["chat"].is_null(), "a partial match is never the answer: {answer}");
+    assert_eq!(answer["ambiguous"], true, "{answer}");
+    assert_eq!(answer["some_words"][0]["chat"], LAURA, "{answer}");
+    assert_eq!(answer["some_words"][0]["words_matched"], "1 of 2", "{answer}");
+    assert_eq!(answer["some_words"][0]["matched_source"], "some_words", "{answer}");
+    assert_eq!(answer["some_words"].as_array().map(Vec::len), Some(1), "only chats with a word of the question: {answer}");
+    // A one-word question has no "some": nothing is added.
+    let one = block_on(contacts(&store, &named("silva"))).unwrap();
+    assert!(one.get("some_words").is_none(), "{one}");
+}
+
+#[test]
+fn whatsapp_names_item2_two_words_from_two_names_of_one_chat_are_found() {
+    // The first word lives in the saved name, the second in the contact's own push name.
+    let store = Memory::new();
+    block_on(put(&store, &direct(LAURA, "Exemplo Silva", "L1", base(), "oi"))).unwrap();
+    block_on(set_contact(&store, &saved(LAURA, "Zelda", "", LAURA, base() + 1))).unwrap();
+    block_on(put(&store, &direct(BRUNO, "Zelda Outra", "B1", base() + 2, "oi"))).unwrap();
+
+    let answer = block_on(contacts(&store, &named("zelda silva"))).unwrap();
+    assert_eq!(answer["count"], 1, "only the chat that carries BOTH words: {answer}");
+    assert_eq!(answer["chat"], LAURA);
+    assert_eq!(answer["candidates"][0]["matched_source"], "words");
+    assert_eq!(answer["candidates"][0]["confidence"], "partial", "word by word ranks below a whole-name match");
+
+    // A whole-name match still outranks a word-by-word one.
+    let exact = block_on(contacts(&store, &named("zelda outra"))).unwrap();
+    assert_eq!(exact["candidates"][0]["chat"], BRUNO, "{exact}");
+    assert_eq!(exact["candidates"][0]["confidence"], "exact");
+}
+
+#[test]
+fn whatsapp_names_item3_an_emoticon_and_an_unaccented_name_find_the_chat() {
+    let store = Memory::new();
+    block_on(put(&store, &direct(LAURA, "", "L1", base(), "oi"))).unwrap();
+    block_on(set_contact(&store, &saved(LAURA, "Zelda \u{2764}\u{fe0f}", "", LAURA, base() + 1))).unwrap();
+    block_on(put(&store, &direct(BRUNO, "Jo\u{e3}o Teste", "B1", base() + 2, "oi"))).unwrap();
+
+    let heart = block_on(contacts(&store, &named("Zelda <3"))).unwrap();
+    assert_eq!(heart["chat"], LAURA, "<3 is the heart the phone shows: {heart}");
+    assert_eq!(heart["candidates"][0]["confidence"], "exact", "{heart}");
+
+    let joao = block_on(contacts(&store, &named("joao"))).unwrap();
+    assert_eq!(joao["chat"], BRUNO, "joao finds the name with the tilde: {joao}");
+}
+
+#[test]
+fn whatsapp_names_item7_contacts_says_which_scope_it_searched() {
+    // whatsapp-names item 7: an empty `chat` must say "searched all chats", not look like a search of one chat.
+    // Scratch fixtures only.
+    let store = Memory::new();
+    block_on(put(&store, &direct(LAURA, "Zelda", "L1", base(), "oi"))).unwrap();
+    let mut empty = named("Zelda");
+    empty.chat = Some(String::new());
+    let answer = block_on(contacts(&store, &empty)).unwrap();
+    assert_eq!(answer["scope"], "searched all chats: the chat argument was empty", "{answer}");
+    assert_eq!(answer["count"], 1, "the search still ran, across every chat: {answer}");
+
+    let mut given = named("Zelda");
+    given.chat = Some(LAURA.to_string());
+    let ignored = block_on(contacts(&store, &given)).unwrap();
+    assert!(ignored["scope"].as_str().unwrap_or("").contains("ignored"), "a chat given to contacts is said to be ignored: {ignored}");
+
+    let none = block_on(contacts(&store, &named("Zelda"))).unwrap();
+    assert!(none.get("scope").is_none(), "no chat argument, no scope sentence: {none}");
+}
+
+#[test]
+fn whatsapp_names_item5_an_empty_answer_says_why_per_word() {
+    // whatsapp-names item 5: "Zelda Nada" finds nothing as a whole, but "zelda" is a saved name and "nada" is
+    // nowhere. The answer must say, per word, the closest chat and whether the address book holds the word.
+    // Scratch fixtures only.
+    let store = Memory::new();
+    block_on(put(&store, &direct(LAURA, "Lou", "L1", base(), "oi"))).unwrap();
+    block_on(set_contact(&store, &saved(LAURA, "Zelda", "", LAURA, base() + 1))).unwrap();
+    let answer = block_on(contacts(&store, &named("Zelda Nada"))).unwrap();
+    let explain = answer["explain"].as_array().expect("an empty answer carries explain");
+    let zelda = explain.iter().find(|e| e["word"] == "zelda").expect("zelda explained");
+    assert_eq!(zelda["closest_chat"], LAURA, "{answer}");
+    assert_eq!(zelda["address_book_has_it"], true, "{answer}");
+    let nada = explain.iter().find(|e| e["word"] == "nada").expect("nada explained");
+    assert!(nada["closest_chat"].is_null(), "{answer}");
+    assert_eq!(nada["address_book_has_it"], false, "{answer}");
+    // A non-empty answer carries no explanation.
+    let found = block_on(contacts(&store, &named("Zelda"))).unwrap();
+    assert!(found.get("explain").is_none(), "{found}");
 }
 
 #[test]
@@ -2347,7 +2492,7 @@ fn a_contact_saved_by_number_names_the_lid_chat_its_envelope_mapped() {
     block_on(set_contact(&store, &saved_by_number(AB_PN, "Laura <3", base() + 1))).unwrap();
 
     for spelling in ["Laura <3", "laura <3", "LAURA <3", "Laura 3"] {
-        let answer = block_on(contacts(&store, &named(spelling))).unwrap();
+        let answer = block_on(contacts(&store, &with_names(spelling))).unwrap();
         assert_eq!(answer["chat"], AB_LID, "{spelling}: {answer}");
         let candidate = &answer["candidates"][0];
         assert_eq!(candidate["confidence"], "exact", "{spelling}: {answer}");
@@ -2360,19 +2505,19 @@ fn a_contact_saved_by_number_names_the_lid_chat_its_envelope_mapped() {
         assert!(names.iter().any(|entry| entry["name"] == "Laura <3" && entry["source"] == "address_book"), "{candidate}");
     }
     // The first name alone is a prefix of the saved name, and finds the same chat.
-    let first = block_on(contacts(&store, &named("Laura"))).unwrap();
+    let first = block_on(contacts(&store, &with_names("Laura"))).unwrap();
     assert_eq!(first["chat"], AB_LID, "{first}");
     assert_eq!(first["candidates"][0]["confidence"], "prefix", "{first}");
     assert_eq!(first["candidates"][0]["matched_source"], "address_book", "{first}");
     // The push name still finds it, and the reader sees the saved name beside it.
-    let push = block_on(contacts(&store, &named("Laah"))).unwrap();
+    let push = block_on(contacts(&store, &with_names("Laah"))).unwrap();
     assert_eq!(push["chat"], AB_LID, "{push}");
     assert_eq!(push["candidates"][0]["matched_source"], "push_name");
     assert_eq!(push["candidates"][0]["name"], "Laura <3");
     // A rename on the phone replaces the name on the `@lid` chat too.
     block_on(set_contact(&store, &saved_by_number(AB_PN, "Laura M", base() + 2))).unwrap();
-    assert_eq!(block_on(contacts(&store, &named("Laura <3"))).unwrap()["count"], 0);
-    assert_eq!(block_on(contacts(&store, &named("Laura M"))).unwrap()["chat"], AB_LID);
+    assert_eq!(block_on(contacts(&store, &with_names("Laura <3"))).unwrap()["count"], 0);
+    assert_eq!(block_on(contacts(&store, &with_names("Laura M"))).unwrap()["chat"], AB_LID);
 }
 
 #[test]
@@ -2536,12 +2681,51 @@ fn one_person_under_a_lid_and_a_number_is_one_candidate() {
     let same = candidate["same_person"].as_array().expect("same_person");
     assert_eq!(same.len(), 1);
     assert_eq!(same[0]["chat"], AB_PN);
+    // A folded chat is NAMED here, so it is not missing: `matched` counts chats, `count` counts rows,
+    // and nothing is truncated or hidden (25/11 - before this, the same answer said `matched: 2`,
+    // `count: 1`, `truncated: true` and named no missing row, because the fold is not a loss).
+    assert_eq!(answer["matched"], 2, "{answer}");
+    assert_eq!(answer["truncated"], false, "one person under two addresses hides nothing: {answer}");
+    assert!(answer.get("hidden").is_none(), "{answer}");
     // Somebody else with the same saved name is still a second person: ambiguity is about people.
     block_on(put(&store, &direct(LAURA_TWO, "Laura", "Z1", base() + 30, "oi"))).unwrap();
     block_on(set_contact(&store, &saved_by_number(LAURA_TWO, "Laura <3", base() + 31))).unwrap();
     let two = block_on(contacts(&store, &named("Laura <3"))).unwrap();
     assert_eq!(two["count"], 2, "{two}");
     assert_eq!(two["ambiguous"], true, "{two}");
+}
+
+/// A request with room for fewer chats than matched used to answer `matched: 3` beside two rows and a
+/// bare `truncated: true`: the reader counted a list that did not add up and could not tell how many
+/// were missing or where they went (measured 25/11). The answer now carries the count and the reason.
+#[test]
+fn a_limit_that_hides_matches_says_how_many_and_why() {
+    let store = Memory::new();
+    block_on(put(&store, &direct(LAURA, "Laura", "L1", base(), "bom dia"))).unwrap();
+    block_on(put(&store, &direct(LAURA_TWO, "Laura", "L2", base() + 1, "oi"))).unwrap();
+    block_on(put(&store, &direct(BRUNO, "Laura", "L3", base() + 2, "e ai"))).unwrap();
+
+    let room_for_two = verified(seam::Request {
+        op: "contacts".into(), q: Some("Laura".into()), limit: Some(2), ..Default::default()
+    });
+    let answer = block_on(contacts(&store, &room_for_two)).unwrap();
+    assert_eq!(answer["matched"], 3, "{answer}");
+    assert_eq!(answer["count"], 2, "the list carries two rows: {answer}");
+    assert_eq!(answer["truncated"], true, "{answer}");
+    assert_eq!(answer["hidden"], 1, "the third match is counted, never dropped: {answer}");
+    let why = answer["hidden_why"].as_str().unwrap_or_default();
+    assert!(why.contains("names 2 of the 3 chats") && why.contains("limit:3"),
+        "the reason names both numbers and the way to see the rest: {why}");
+
+    // With room for all three the answer is whole: nothing truncated, nothing counted as missing.
+    let room_for_three = verified(seam::Request {
+        op: "contacts".into(), q: Some("Laura".into()), limit: Some(3), ..Default::default()
+    });
+    let whole = block_on(contacts(&store, &room_for_three)).unwrap();
+    assert_eq!(whole["count"], 3, "{whole}");
+    assert_eq!(whole["truncated"], false, "a whole list is not truncated: {whole}");
+    assert!(whole.get("hidden").is_none(), "and counts nothing as hidden: {whole}");
+    assert!(whole.get("hidden_why").is_none(), "{whole}");
 }
 
 /// A transcript is text this node already derived, so a search answer that cuts it must say so and
@@ -2620,4 +2804,633 @@ fn a_cut_transcript_says_so_and_the_two_exact_ops_return_it_whole() {
     assert_eq!(hit["transcript"], short);
     assert!(hit.get("transcript_truncated").is_none(), "a whole transcript is not flagged: {hit}");
     assert!(hit.get("transcript_full").is_none(), "nothing to point at: {hit}");
+}
+
+// ---- the read contract of 23/11: fresh, ordered, monotone, one history --------------------------
+
+/// A chat of this test's own, so the process-wide monotonic guard (`observe_as_of`) cannot see an
+/// earlier test's answer for the same address.
+const FRESH_CHAT: &str = "5511977776666@s.whatsapp.net";
+
+fn read_of(store: &Memory, chat: &str) -> serde_json::Value {
+    block_on(read(store, &verified(seam::Request { op: "read".into(), chat: Some(chat.into()), limit: Some(20), ..Default::default() }))).unwrap()
+}
+
+#[test]
+fn a_read_says_how_fresh_it_is_and_two_reads_in_a_row_never_go_backwards() {
+    let store = Memory::new();
+    block_on(put(&store, &direct(FRESH_CHAT, "Ana", "A1", base(), "um"))).unwrap();
+    let first = read_of(&store, FRESH_CHAT);
+    assert_eq!(first["as_of"], base(), "as_of is the newest message the index holds: {first}");
+    assert_eq!(first["as_of_iso"], "2025-10-09T08:53:20Z");
+    assert_eq!(first["as_of_local"], "2025-10-09 05:53");
+    assert_eq!(first["order"]["key"], "ts", "the order key, said out loud");
+    assert_eq!(first["order"]["direction"], "newest_first");
+    assert_eq!(first["order"]["cursor"], "next_before");
+    assert_eq!(first["index"]["state"], "current");
+    assert_eq!(first["index"]["pending"], 0);
+    assert_eq!(first["index"]["lag_ms"], 0);
+    assert!(first.get("as_of_regressed").is_none(), "nothing regressed on a first read");
+
+    // A second read of the same chat, with nothing new: the same picture, and the same as_of.
+    let second = read_of(&store, FRESH_CHAT);
+    assert_eq!(second["as_of"], first["as_of"], "two reads in a row agree: {second}");
+    assert_eq!(second["messages"], first["messages"]);
+    assert_eq!(second["count"], 1);
+
+    // A message arrives: the next read is newer, and says so by its own number.
+    block_on(put(&store, &direct(FRESH_CHAT, "Ana", "A2", base() + 60_000, "dois"))).unwrap();
+    let third = read_of(&store, FRESH_CHAT);
+    assert_eq!(third["as_of"], base() + 60_000, "{third}");
+    assert_eq!(third["messages"][0]["id"], "A2");
+    assert!(third.get("as_of_regressed").is_none(), "newer is not a regression");
+
+    // Records leaving the index (a retention pass, a restored month) is the ONE honest way a read can
+    // be older than an earlier one, and the answer then says so instead of quietly going backwards.
+    let thread = format!("{PREFIX}m/{FRESH_CHAT}/{}/{}", inv(base() + 60_000), "A2");
+    block_on(store.del(thread.as_bytes())).unwrap();
+    block_on(store.del(key_id(FRESH_CHAT, "A2").as_bytes())).unwrap();
+    let fourth = read_of(&store, FRESH_CHAT);
+    assert_eq!(fourth["as_of"], base());
+    assert_eq!(fourth["as_of_regressed"]["was_ms"], base() + 60_000, "{fourth}");
+    assert_eq!(fourth["as_of_regressed"]["now_ms"], base());
+    assert!(fourth["as_of_regressed"]["was_iso"].as_str().unwrap().ends_with('Z'));
+    assert!(
+        fourth["as_of_regressed"]["reason"].as_str().unwrap().contains("retention"),
+        "the reason names what can do this: {fourth}"
+    );
+}
+
+#[test]
+fn one_chat_is_one_history_under_both_of_its_addresses() {
+    // The 23/11 finding, at the read: the same person under `@lid` and under the phone number answered
+    // with two different histories. The alias row (`ix/al`) joins them, and a read by either is the same
+    // read.
+    let store = Memory::new();
+    let lid = "72103978127548@lid";
+    let pn = "5511977776667@s.whatsapp.net";
+    block_on(put(&store, &direct(lid, "Laura", "L1", base(), "pelo lid"))).unwrap();
+    block_on(put(&store, &direct(lid, "Laura", "L2", base() + 1_000, "pelo lid dois"))).unwrap();
+    block_on(put(&store, &direct(pn, "Laura", "P1", base() + 2_000, "pelo numero"))).unwrap();
+    block_on(remember_alias(&store, lid, pn)).unwrap();
+
+    let by_lid = read_of(&store, lid);
+    let by_pn = read_of(&store, pn);
+    let ids = |answer: &serde_json::Value| -> Vec<String> {
+        answer["messages"].as_array().unwrap().iter().map(|message| message["id"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(ids(&by_lid), vec!["P1", "L2", "L1"], "the merged history, newest first: {by_lid}");
+    assert_eq!(ids(&by_pn), ids(&by_lid), "the same messages from either address");
+    assert_eq!(by_pn["as_of"], by_lid["as_of"]);
+    assert_eq!(by_lid["as_of"], base() + 2_000);
+    assert_eq!(by_lid["count"], 3);
+    // Both addresses are named, so a caller can see why the answer holds more than the address it asked
+    // about - and the answer keeps the chat it was asked about as `chat`.
+    assert_eq!(by_lid["chat"], lid);
+    assert_eq!(by_lid["addresses"], serde_json::json!([lid, pn]));
+    assert_eq!(by_pn["chat"], pn);
+    // An address the index knows nothing about still answers: it is its own history, and it says so.
+    let stranger = read_of(&store, "5511977776668@s.whatsapp.net");
+    assert_eq!(stranger["count"], 0);
+    assert_eq!(stranger["as_of"], serde_json::Value::Null, "no message, no as_of: null is not a time");
+    assert!(stranger.get("addresses").is_none());
+}
+
+#[test]
+fn a_message_accepted_and_not_written_yet_is_named_pending_and_the_answer_says_it_is_behind() {
+    // READ YOUR WRITES: the moment after a send, the answer must never be a silent picture from before
+    // it. A record the component has accepted and not written is named, with how far behind the wire the
+    // answer is - and the same answer turns back to `current` once the write landed.
+    let store = Memory::new();
+    block_on(put(&store, &direct(FRESH_CHAT, "Ana", "B1", base(), "antes do envio"))).unwrap();
+    let pending = Pace {
+        pending: vec![(FRESH_CHAT.to_string(), "SENT1".to_string())],
+        pending_total: 1,
+        newest_seen: base() + 30_000,
+        catching_up: false,
+        behind: vec![(FRESH_CHAT.to_string(), base())],
+    };
+    let asking = verified(seam::Request { op: "read".into(), chat: Some(FRESH_CHAT.into()), limit: Some(20), ..Default::default() });
+    let behind = block_on(read_paced(&store, &asking, &pending)).unwrap();
+    assert_eq!(behind["index"]["state"], "catching_up", "{behind}");
+    assert_eq!(behind["index"]["pending"], 1);
+    assert_eq!(behind["index"]["lag_ms"], 30_000, "how far behind the newest message it has SEEN");
+    assert_eq!(behind["index"]["newest_seen_ms"], base() + 30_000);
+    assert_eq!(behind["pending"], serde_json::json!(["SENT1"]));
+    // No note: the tool's own description says what to do about `pending` (Fable, 24/11), so a healthy
+    // answer carries the field alone. `pending` is the one field that cannot be misread.
+    assert!(behind.get("pending_note").is_none(), "no note beside a field that explains itself: {behind}");
+    // The id is a message of another chat: it is not this read's pending list.
+    let elsewhere = Pace { pending: vec![(OTHER.to_string(), "SENT2".to_string())], ..pending.clone() };
+    let other = block_on(read_paced(&store, &asking, &elsewhere)).unwrap();
+    assert!(other.get("pending").is_none(), "another chat's pending id is not named here: {other}");
+
+    // The write lands: the very same pending list now names nothing, and the answer is current again.
+    block_on(put(&store, &direct(FRESH_CHAT, "Ana", "SENT1", base() + 30_000, "acabei de mandar"))).unwrap();
+    let after = block_on(read_paced(&store, &asking, &pending)).unwrap();
+    assert!(after.get("pending").is_none(), "{after}");
+    assert_eq!(after["index"]["pending"], 0);
+    assert_eq!(after["index"]["state"], "current");
+    assert_eq!(after["as_of"], base() + 30_000, "the sent message is in the history, and as_of says so");
+    assert_eq!(after["messages"][0]["id"], "SENT1");
+}
+
+/// Fable (24/11 ~05:05Z): a note is sent ONLY where the field alone would be misread, and a healthy answer
+/// carries the fields alone. One assertion per note, both halves.
+#[test]
+fn a_note_appears_only_in_the_case_it_explains() {
+    // 1. Not connected: `connected: false` alone reads as a fact about this chat, so it carries a note.
+    let mut healthy = serde_json::json!({"ok": true});
+    crate::view::note_freshness(&mut healthy, Some(12), true);
+    assert_eq!(healthy["last_received_s"], 12);
+    assert_eq!(healthy["connected"], true);
+    assert!(healthy.get("connected_note").is_none(), "a connected node explains nothing: {healthy}");
+    assert!(healthy.get("last_received_note").is_none(), "a node that has received explains nothing: {healthy}");
+    let mut down = serde_json::json!({"ok": true});
+    crate::view::note_freshness(&mut down, Some(12), false);
+    assert!(down["connected_note"].as_str().unwrap().contains("not connected"), "{down}");
+    // 2. Never received: `last_received_s: null` alone reads as "the chat is quiet", which it is not.
+    let mut fresh_start = serde_json::json!({"ok": true});
+    crate::view::note_freshness(&mut fresh_start, None, true);
+    assert_eq!(fresh_start["last_received_s"], serde_json::Value::Null);
+    assert!(fresh_start["last_received_note"].as_str().unwrap().contains("not written any message"), "{fresh_start}");
+    assert!(fresh_start.get("connected_note").is_none(), "{fresh_start}");
+    // 3. Relevance order: a list in score order above a newer message, so it says it is not a date list.
+    assert!(search_order_block(seam::Order::Relevance)["note"].as_str().unwrap().contains("NOT in date order"));
+    assert!(search_order_block(seam::Order::Newest).get("note").is_none(), "newest first needs no note");
+    // 4. Two addresses joined: the answer holds more than the address asked about, so it says so - and a
+    // single-address answer carries no such note at all (asserted in
+    // `one_chat_is_one_history_under_both_of_its_addresses`, where the stranger has no `addresses`).
+    let store = Memory::new();
+    let lid = "72103978127549@lid";
+    let pn = "5511977776669@s.whatsapp.net";
+    block_on(put(&store, &direct(lid, "Laura", "J1", base(), "oi"))).unwrap();
+    block_on(put(&store, &direct(pn, "Laura", "J2", base() + 1_000, "oi de novo"))).unwrap();
+    block_on(remember_alias(&store, lid, pn)).unwrap();
+    let joined = read_of(&store, lid);
+    assert_eq!(joined["resolved_form"], "lid -> phone");
+    assert!(joined["resolved_note"].as_str().unwrap().contains("holds both"), "{joined}");
+    let alone = read_of(&store, "5511977776670@s.whatsapp.net");
+    assert!(alone.get("resolved_note").is_none(), "one address, no note: {alone}");
+    assert!(alone.get("resolved_form").is_none());
+}
+
+#[test]
+fn a_search_says_how_new_its_newest_match_is_and_how_caught_up_the_writer_is() {
+    let store = Memory::new();
+    block_on(put(&store, &direct(FRESH_CHAT, "Ana", "Q1", base(), "o boleto vence amanha"))).unwrap();
+    let answer = block_on(search(&store, &search_request("boleto"))).unwrap();
+    assert_eq!(answer["as_of"], base(), "{answer}");
+    assert_eq!(answer["as_of_scope"], "matches", "a search is not one chat, and says so");
+    // A search with terms and no chat narrows to relevance (item G), and says so in the answer.
+    assert_eq!(answer["order"]["by"], "relevance");
+    assert_eq!(answer["order"]["direction"], "best_first");
+    assert_eq!(answer["index"]["state"], "current");
+    // Nothing matched: no as_of, and the shape is still the same shape.
+    let none = block_on(search(&store, &search_request("inexistente"))).unwrap();
+    assert_eq!(none["as_of"], serde_json::Value::Null);
+    assert_eq!(none["index"]["state"], "current");
+}
+
+#[test]
+fn a_chat_scoped_search_answers_newest_first_and_says_so() {
+    // Item G (23/11): a search of one chat answered OLD audios by relevance and a reader took the list
+    // for the tail of the conversation. Scoped to a chat, the default is newest first, and the answer
+    // names the order and the newest match's time (`as_of`) so "nothing newer" is never inferred.
+    let store = Memory::new();
+    block_on(put(&store, &direct(FRESH_CHAT, "Ana", "G1", base(), "segue o boleto antigo"))).unwrap();
+    block_on(put(&store, &direct(FRESH_CHAT, "Ana", "G2", base() + 60_000, "segue o boleto novo"))).unwrap();
+    let ask = verified(seam::Request { op: "search".into(), q: Some("boleto".into()), chat: Some(FRESH_CHAT.into()), ..Default::default() });
+    let answer = block_on(search(&store, &ask)).unwrap();
+    let ids: Vec<&str> = answer["hits"].as_array().unwrap().iter().map(|hit| hit["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec!["G2", "G1"], "newest first: {answer}");
+    assert_eq!(answer["order"]["by"], "newest");
+    assert_eq!(answer["order"]["key"], "ts");
+    assert_eq!(answer["order"]["direction"], "newest_first");
+    assert_eq!(answer["as_of"], base() + 60_000);
+    // Every hit carries when it was sent, so a list can be read in time.
+    assert_eq!(answer["hits"][0]["at"], base() + 60_000);
+    assert!(answer["hits"][0]["at_iso"].as_str().unwrap().ends_with('Z'));
+    // The caller may still ask for relevance, and then the answer says which order that was.
+    let by_relevance = verified(seam::Request { op: "search".into(), q: Some("boleto".into()), chat: Some(FRESH_CHAT.into()), order: Some("relevance".into()), ..Default::default() });
+    let answer = block_on(search(&store, &by_relevance)).unwrap();
+    assert_eq!(answer["order"]["by"], "relevance");
+    assert_eq!(answer["order"]["key"], "score");
+    assert!(answer["order"]["note"].as_str().unwrap().contains("NOT in date order"), "a relevance list says it is not a date list: {answer}");
+    assert_eq!(answer["as_of"], base() + 60_000, "even by relevance, as_of says how new the newest match is");
+}
+
+#[test]
+fn a_search_with_no_terms_answers_newest_first_and_a_relevance_search_keeps_its_order() {
+    let store = Memory::new();
+    block_on(put(&store, &direct(FRESH_CHAT, "Ana", "N1", base(), "primeiro"))).unwrap();
+    block_on(put(&store, &direct(FRESH_CHAT, "Ana", "N2", base() + 5_000, "segundo"))).unwrap();
+    // No query terms: "what arrived" is the question, so newest first.
+    let plain = verified(seam::Request { op: "search".into(), chat: Some(FRESH_CHAT.into()), ..Default::default() });
+    let answer = block_on(search(&store, &plain)).unwrap();
+    assert_eq!(answer["hits"][0]["id"], "N2", "{answer}");
+    assert_eq!(answer["order"]["by"], "newest");
+    // Terms across the account: relevance, which the answer says out loud.
+    let across = verified(seam::Request { op: "search".into(), q: Some("segundo".into()), ..Default::default() });
+    let answer = block_on(search(&store, &across)).unwrap();
+    assert_eq!(answer["order"]["by"], "relevance");
+}
+
+#[test]
+fn a_message_this_node_sent_is_in_search_the_moment_its_record_is_written() {
+    // Item C, the evidence of 24/11: after a send the component reports as delivered, a search did not
+    // return the message, so delivery was confirmed only from the component log. The component writes
+    // the sent record into the index before the send answers, and this is that record: the same store
+    // answers a search for its text and a read of its chat.
+    let store = Memory::new();
+    let sent = Record {
+        chat: FRESH_CHAT.into(),
+        id: "SENT9".into(),
+        sender: FRESH_CHAT.into(),
+        own: true,
+        ts: base() + 90_000,
+        received: base() + 90_000,
+        kind: "text".into(),
+        text: "mensagem que acabei de mandar".into(),
+        source: crate::record::SOURCE_LIVE.into(),
+        ..Record::default()
+    };
+    assert!(block_on(search(&store, &search_request("acabei"))).unwrap()["hits"].as_array().unwrap().is_empty(), "nothing yet");
+    block_on(put(&store, &sent)).unwrap();
+    let hits = block_on(search(&store, &search_request("acabei"))).unwrap();
+    assert_eq!(hits["count"], 1, "a message this node sent is searchable at once: {hits}");
+    assert_eq!(hits["hits"][0]["id"], "SENT9");
+    assert_eq!(hits["hits"][0]["chat"], FRESH_CHAT);
+    assert_eq!(hits["as_of"], base() + 90_000);
+    let read = read_of(&store, FRESH_CHAT);
+    assert_eq!(read["messages"][0]["id"], "SENT9", "and a read of the chat holds it: {read}");
+    assert_eq!(read["as_of"], base() + 90_000);
+}
+
+#[test]
+fn a_chat_whose_last_two_messages_are_a_text_and_a_voice_note_reads_both_with_the_transcript_inline() {
+    // Item D, the evidence of 24/11: the useful answer was a text and the new request a voice note, and
+    // without the transcript inline a reader would have missed it. Both are in the thread, in order, and
+    // the note carries its transcript as `text` (plus `transcript` and the way to the whole one).
+    let store = Memory::new();
+    let mut note = direct(FRESH_CHAT, "Ana", "V2", base() + 1_000, "");
+    note.kind = "voice".into();
+    note.transcript = "item quatro: revisar o contrato".into();
+    block_on(put(&store, &direct(FRESH_CHAT, "Ana", "T1", base(), "resposta util"))).unwrap();
+    block_on(put(&store, &note)).unwrap();
+    let read = read_of(&store, FRESH_CHAT);
+    let messages = read["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["id"], "V2", "newest first: {read}");
+    assert_eq!(messages[0]["text"], "item quatro: revisar o contrato", "the note's text IS the transcript");
+    assert_eq!(messages[0]["transcript"], "item quatro: revisar o contrato");
+    assert_eq!(messages[0]["kind"], "voice");
+    assert_eq!(messages[1]["id"], "T1");
+    assert_eq!(messages[1]["text"], "resposta util");
+    assert_eq!(read["as_of"], base() + 1_000);
+    // ...and a search finds the voice note by what was said in it.
+    let hits = block_on(search(&store, &search_request("revisar"))).unwrap();
+    assert_eq!(hits["count"], 1, "a search finds a note by its transcript: {hits}");
+    assert_eq!(hits["hits"][0]["id"], "V2");
+    assert_eq!(hits["hits"][0]["text"], "item quatro: revisar o contrato");
+}
+
+#[test]
+fn a_search_that_mixes_chats_labels_every_hit_with_its_chat_and_a_read_never_mixes_them() {
+    // What "among messages from other chats" means for a read: a read is one chat by construction (it
+    // refuses without one), and a search that spans chats labels every row with the chat it came from,
+    // so a message is never read as belonging to the conversation the reader had in mind.
+    let store = Memory::new();
+    block_on(put(&store, &direct(FRESH_CHAT, "Ana", "M1", base(), "o boleto da Ana"))).unwrap();
+    block_on(put(&store, &direct(OTHER, "Bia", "M2", base() + 1_000, "o boleto da Bia"))).unwrap();
+    let hits = block_on(search(&store, &search_request("boleto"))).unwrap();
+    assert_eq!(hits["count"], 2);
+    let chats: Vec<&str> = hits["hits"].as_array().unwrap().iter().map(|hit| hit["chat"].as_str().unwrap()).collect();
+    assert!(chats.contains(&FRESH_CHAT) && chats.contains(&OTHER), "each hit names its chat: {hits}");
+    for hit in hits["hits"].as_array().unwrap() {
+        assert!(hit["chat_name"].as_str().is_some_and(|name| !name.is_empty()), "and the chat's name: {hit}");
+    }
+    // A read without a chat is refused, not answered with a mixture.
+    let bare = seam::Request { op: "read".into(), ..Default::default() }.validate();
+    assert_eq!(bare.unwrap_err().code, "chat_required");
+}
+
+/// P1.3 of whatsapp-index-heals-itself: a search hit carries the newest time the INDEX holds for that
+/// chat (`ChatCard.last`), not only the message's own time - a page of hits from three chats is only
+/// readable when each says how current its chat is. The item's own words: "newest_ts exists in index.rs
+/// but isn't exposed".
+#[test]
+fn a_search_hit_carries_the_newest_timestamp_its_chat_has() {
+    let store = Memory::new();
+    block_on(put(&store, &direct(LAURA, "Laura", "S1", base(), "o boleto vence amanha"))).unwrap();
+    block_on(put(&store, &direct(LAURA, "Laura", "S2", base() + 60_000, "boleto pago"))).unwrap();
+    let answer = block_on(search(&store, &search_request("boleto"))).unwrap();
+    let hits = answer["hits"].as_array().expect("hits");
+    assert_eq!(hits.len(), 2);
+    println!("BEFORE/AFTER hit={}", serde_json::to_string(&hits[0]).unwrap());
+    for hit in hits {
+        assert_eq!(
+            hit["chat_newest_ts"].as_i64(),
+            Some(base() + 60_000),
+            "the chat's newest indexed time, not the hit's own: {hit}"
+        );
+    }
+}
+
+/// P2.3 of whatsapp-index-heals-itself: contacts pages, so chat 21 and beyond is reachable. `next` names
+/// the page's own last chat, and `before: next` continues exactly there - two pages never overlap, and the
+/// last page names no next.
+#[test]
+fn contacts_pages_with_a_cursor_so_the_rest_are_reachable() {
+    let store = Memory::new();
+    for i in 0..25u32 {
+        let chat = format!("55119777000{i:02}@s.whatsapp.net");
+        let name = format!("Contato {i:02}");
+        block_on(put(&store, &direct(&chat, &name, &format!("P{i:02}"), base() + i as i64 * 1000, "oi"))).unwrap();
+    }
+    let page = |before: Option<&str>| {
+        let request = verified(seam::Request {
+            op: "contacts".into(),
+            q: Some("Contato".into()),
+            limit: Some(20),
+            before: before.map(str::to_string),
+            ..Default::default()
+        });
+        block_on(contacts(&store, &request)).unwrap()
+    };
+    let chats = |answer: &serde_json::Value| -> Vec<String> {
+        answer["candidates"].as_array().expect("candidates").iter().map(|c| c["chat"].as_str().unwrap_or_default().to_string()).collect()
+    };
+
+    let first = page(None);
+    assert_eq!(first["matched"], 25, "the index knows twenty-five");
+    assert_eq!(chats(&first).len(), 20, "a page is the cap");
+    assert_eq!(first["truncated"], true);
+    let cursor = first["next"].as_str().expect("a cursor for the second page");
+    assert_eq!(Some(cursor), chats(&first).last().map(String::as_str), "the cursor is this page's last chat");
+
+    let second = page(Some(cursor));
+    assert_eq!(chats(&second).len(), 5, "the remaining five are a page away, not lost");
+    assert_eq!(second["matched"], 25, "the count is the index's, not the page's");
+    assert_eq!(second["truncated"], false);
+    assert!(second["next"].is_null(), "the last page names no next");
+    let first_page = chats(&first);
+    let second_page = chats(&second);
+    let overlap: Vec<&String> = second_page.iter().filter(|chat| first_page.contains(chat)).collect();
+    assert!(overlap.is_empty(), "two pages never overlap: {overlap:?}");
+
+    // A cursor the ranking no longer holds (the index moved between calls) is not an empty answer: the
+    // page starts at the beginning and the counts still say what the index has.
+    let stale = page(Some("55119777000999@s.whatsapp.net"));
+    assert_eq!(chats(&stale).len(), 20, "a stale cursor still answers a page");
+    assert_eq!(stale["matched"], 25);
+}
+
+/// P1.2 of whatsapp-index-heals-itself: while catching up, the answer NAMES the chats that are behind and
+/// the instant each fell behind - and a current answer names none, because there is no work to name.
+#[test]
+fn catching_up_names_the_chats_that_are_behind_and_since_when() {
+    let chat_a = "55119777000aa-like@s.whatsapp.net";
+    let chat_b = CHAT;
+    // Two chats behind, `chat_b` longer than `chat_a`; one chat already written (not in `behind`).
+    let pace = Pace {
+        pending: vec![(chat_a.to_string(), "M1".into())],
+        pending_total: 3,
+        newest_seen: base() + 120_000,
+        catching_up: false,
+        behind: vec![(chat_a.to_string(), base() + 60_000), (chat_b.to_string(), base())],
+    };
+    let state = index_state(&pace, base() + 120_000 - 30_000);
+    assert_eq!(state["state"], "catching_up", "records waiting is catching up: {state}");
+    let behind = state["behind"].as_array().expect("a list");
+    assert_eq!(behind.len(), 2);
+    assert_eq!(behind[0]["chat"], chat_b, "oldest first: the chat that waited longest is named first");
+    assert_eq!(behind[0]["since_ms"].as_i64(), Some(base()));
+    assert_eq!(behind[1]["chat"], chat_a);
+    assert_eq!(behind[1]["since_ms"].as_i64(), Some(base() + 60_000));
+    assert!(behind[0]["since_local"].as_str().unwrap_or_default().len() > 10, "a caller can read it as a time");
+    assert_eq!(state["pending"], 3, "the count is exact, the list is bounded");
+
+    // A queued history sync with nothing written yet: still catching up, and it names nobody rather than
+    // inventing a chat.
+    let queued = Pace { catching_up: true, ..Default::default() };
+    let state = index_state(&queued, base());
+    assert_eq!(state["state"], "catching_up");
+    assert_eq!(state["behind"].as_array().map(Vec::len), Some(0));
+
+    // Nothing waiting: `current`, and no `behind` list to misread.
+    let quiet = Pace { newest_seen: base(), ..Default::default() };
+    let state = index_state(&quiet, base());
+    assert_eq!(state["state"], "current");
+    assert_eq!(state["behind"].as_array().map(Vec::len), Some(0), "current never lists chats");
+}
+
+/// P1.4 of whatsapp-index-heals-itself: a text the STORE cut is not silently a whole text. The hit says
+/// the index holds a part, and names the op and the file that hold the rest.
+#[test]
+fn a_cut_transcript_names_the_op_and_the_file_that_hold_the_whole() {
+    let store = Memory::new();
+    block_on(put(&store, &direct(CHAT, "Ana", "V1", base(), ""))).unwrap();
+    // Longer than a record keeps: `attach_text` is bounded at `record::MAX_TEXT`.
+    let long = format!("nota {} {}", "palavra ".repeat(600), "fim");
+    assert!(long.chars().count() > record::MAX_TEXT, "the fixture is longer than the bound");
+    block_on(attach_text(&store, CHAT, "V1", &long, Source::Transcript)).unwrap();
+
+    let stored = block_on(load(&store, CHAT, "V1")).unwrap().expect("the record");
+    let view = crate::view::message(&stored, None, false);
+    assert_eq!(view["transcript_cut"], true, "the answer says the index holds a part: {view}");
+    let full = &view["transcript_full"];
+    assert_eq!(full["tool"], "whatsapp_message", "the op that returns the stored part");
+    assert_eq!(full["chars_stored"], record::MAX_TEXT, "how much is held, stated");
+    assert_eq!(full["whole_in"]["tool"], "whatsapp_download", "and the op that returns the whole: the file");
+    assert_eq!(full["whole_in"]["chat"], CHAT);
+    assert_eq!(full["whole_in"]["id"], "V1");
+    // A text inside the bound is NOT marked cut, and keeps the old pointer shape (or none).
+    let view = crate::view::message(&direct(CHAT, "Ana", "V2", base(), "curta"), None, false);
+    assert!(view.get("transcript_cut").is_none(), "a whole text is never marked cut");
+}
+
+/// P2.2 of whatsapp-index-heals-itself: a GROUP is named by its subject and nothing else, so a search can
+/// be narrowed by that subject - and when several chats carry it, the answer is the candidates, never a
+/// pick. `contacts` already resolved a subject (`matched_source: group_subject`); this is the search half.
+#[test]
+fn search_narrows_by_a_group_subject_and_never_picks_among_several() {
+    let store = Memory::new();
+    let group = "120363000000000001@g.us";
+    block_on(put(&store, &direct(group, "", "G1", base(), "o boleto do condominio"))).unwrap();
+    block_on(set_subject(&store, group, "Família")).unwrap();
+    block_on(put(&store, &direct(LAURA, "Laura", "S1", base() + 1000, "boleto da Laura"))).unwrap();
+
+    // The subject resolves the chat, so the search sees only that group's messages.
+    let request = verified(seam::Request {
+        op: "search".into(),
+        q: Some("boleto".into()),
+        chat: Some("familia".into()),
+        ..Default::default()
+    });
+    let answer = block_on(search(&store, &request)).unwrap();
+    let hits = answer["hits"].as_array().expect("hits");
+    assert_eq!(hits.len(), 1, "only the group carries that subject: {answer}");
+    assert_eq!(hits[0]["chat"], group);
+
+    // A subject nothing carries is a named refusal, not an empty answer.
+    let missing = verified(seam::Request {
+        op: "search".into(),
+        q: Some("boleto".into()),
+        chat: Some("ninguem tem este nome".into()),
+        ..Default::default()
+    });
+    let answer = block_on(search(&store, &missing)).unwrap();
+    assert_eq!(answer["error"], "whatsapp_search_bad_chat", "a name no group carries is the old refusal: {answer}");
+
+    // Two chats carrying the same subject: the candidates, and no pick.
+    let other = "120363000000000002@g.us";
+    block_on(put(&store, &direct(other, "", "G2", base() + 500, "outro boleto"))).unwrap();
+    block_on(set_subject(&store, other, "Família")).unwrap();
+    let ambiguous = verified(seam::Request {
+        op: "search".into(),
+        q: Some("boleto".into()),
+        chat: Some("familia".into()),
+        ..Default::default()
+    });
+    let answer = block_on(search(&store, &ambiguous)).unwrap();
+    assert_eq!(answer["error"], "whatsapp_search_chat_ambiguous", "never a silent pick: {answer}");
+    assert_eq!(answer["candidates"].as_array().map(Vec::len), Some(2));
+}
+
+/// P2.1 of whatsapp-index-heals-itself, the index half: subjects come from what the node already holds,
+/// a subject this node fetched is never overwritten, a chat the index has not seen is counted instead of
+/// invented, and the groups still nameless are listed for the sync to fetch.
+#[test]
+fn subjects_seed_from_what_the_node_holds_and_the_rest_are_listed() {
+    let store = Memory::new();
+    let nameless = "120363000000000011@g.us";
+    let fetched = "120363000000000012@g.us";
+    block_on(put(&store, &direct(nameless, "", "G11", base(), "oi"))).unwrap();
+    block_on(put(&store, &direct(fetched, "", "G12", base(), "oi"))).unwrap();
+    block_on(set_subject(&store, fetched, "Família")).unwrap();
+    block_on(put(&store, &direct(LAURA, "Laura", "S1", base(), "oi"))).unwrap();
+
+    // One group with no subject, one with a fetched subject, one chat the index has never seen.
+    let pairs = vec![
+        (nameless.to_string(), "Condomínio".to_string()),
+        (fetched.to_string(), "Um Nome Antigo".to_string()),
+        ("120363000000000099@g.us".to_string(), "Desconhecido".to_string()),
+    ];
+    let (applied, kept, unknown) = block_on(seed_subjects(&store, &pairs)).unwrap();
+    assert_eq!((applied, kept, unknown), (1, 1, 1), "one filled, one kept, one the index never saw");
+
+    let named = block_on(card_of(&store, nameless)).unwrap().expect("the card");
+    assert_eq!(named.subject, "Condomínio", "the journal's title filled the nameless group");
+    let kept_card = block_on(card_of(&store, fetched)).unwrap().expect("the card");
+    assert_eq!(kept_card.subject, "Família", "a fetched subject is never overwritten by an older title");
+
+    // A person chat is never given a subject, and the missing list is only groups.
+    let missing = block_on(subjects_missing(&store)).unwrap();
+    assert!(missing.is_empty(), "every group has a name now: {missing:?}");
+
+    let other = "120363000000000013@g.us";
+    block_on(put(&store, &direct(other, "", "G13", base(), "oi"))).unwrap();
+    assert_eq!(block_on(subjects_missing(&store)).unwrap(), vec![other.to_string()], "what a sync must fetch");
+}
+
+/// The decided limit rule (26/11): over the cap is CLAMPED AND SAID, never a refusal, and the same shape in
+/// all three list tools. Under the cap nothing is said - behaviour beyond the rule is identical.
+#[test]
+fn a_limit_over_the_cap_is_clamped_and_said_in_every_list_tool() {
+    let store = Memory::new();
+    for i in 0..25u32 {
+        let chat = format!("55119777100{i:02}@s.whatsapp.net");
+        block_on(put(&store, &direct(&chat, &format!("Contato {i:02}"), &format!("P{i:02}"), base() + i as i64 * 1000, "boleto"))).unwrap();
+    }
+    let run = |op: &str, limit: u32| -> serde_json::Value {
+        let request = match op {
+            "contacts" => verified(seam::Request { op: "contacts".into(), q: Some("Contato".into()), limit: Some(limit), ..Default::default() }),
+            "search" => verified(seam::Request { op: "search".into(), q: Some("Contato".into()), limit: Some(limit), ..Default::default() }),
+            _ => verified(seam::Request { op: "read".into(), chat: Some(CHAT.into()), limit: Some(limit), ..Default::default() }),
+        };
+        let answer = match op {
+            "contacts" => block_on(contacts(&store, &request)),
+            "search" => block_on(search(&store, &request)),
+            _ => block_on(read(&store, &request)),
+        };
+        answer.unwrap()
+    };
+
+    // Contacts keeps 20 of the 50 asked, and says which it asked for.
+    let over = run("contacts", 50);
+    assert_eq!(over["limit_asked"]["asked"], 50, "{over}");
+    assert_eq!(over["limit_asked"]["kept"], seam::CONTACTS_MAX);
+    assert!(over["limit_asked"]["said"].as_str().unwrap_or_default().contains("of 50 asked"), "the sentence names the ask");
+    assert_eq!(over["ok"], true, "clamped is not refused: {over}");
+
+    // Search keeps 50 of 80, read keeps 100 of 200: the same block, the same sentence shape.
+    let search_over = run("search", 80);
+    assert_eq!(search_over["limit_asked"]["asked"], 80, "{search_over}");
+    assert_eq!(search_over["limit_asked"]["kept"], seam::SEARCH_MAX);
+    let read_over = run("read", 200);
+    assert_eq!(read_over["limit_asked"]["kept"], seam::READ_MAX);
+    assert_eq!(read_over["limit_asked"]["asked"], 200);
+
+    // Under the cap: nothing is said, and the old shape is untouched.
+    let under = run("contacts", 5);
+    assert!(under.get("limit_asked").is_none(), "a kept limit is not a clamp: {under}");
+}
+
+/// P2.1's real source: a group message carries its subject in the message's own context
+/// (`ContextInfo.groupSubject`), so the index learns a group's name from traffic it already receives -
+/// no metadata lookup, no journal. A subject the node already fetched is never overwritten.
+#[test]
+fn a_group_message_teaches_the_index_its_subject() {
+    let store = Memory::new();
+    let group = "120363000000000021@g.us";
+    let mut first = direct(group, "", "G21", base(), "oi");
+    first.group = true;
+    first.chat_subject = "Condomínio".into();
+    block_on(put(&store, &first)).unwrap();
+
+    let card = block_on(card_of(&store, group)).unwrap().expect("the card");
+    assert_eq!(card.subject, "Condomínio", "the message's context named the group");
+    assert!(block_on(subjects_missing(&store)).unwrap().is_empty(), "nothing left to ask the phone for");
+
+    // A later message carrying an older subject does not overwrite what the node holds.
+    let mut second = direct(group, "", "G22", base() + 1000, "mais");
+    second.group = true;
+    second.chat_subject = "Outro Nome".into();
+    block_on(put(&store, &second)).unwrap();
+    assert_eq!(block_on(card_of(&store, group)).unwrap().expect("card").subject, "Condomínio");
+
+    // A direct chat is never given a subject, even if a context carried one.
+    let mut person = direct(LAURA, "Laura", "S21", base(), "oi");
+    person.chat_subject = "Nao e grupo".into();
+    block_on(put(&store, &person)).unwrap();
+    assert_eq!(block_on(card_of(&store, LAURA)).unwrap().expect("card").subject, "");
+
+    // And the ranking answers by that name, saying which field matched.
+    let answer = block_on(contacts(&store, &named("Condomínio"))).unwrap();
+    let best = &answer["candidates"][0];
+    assert_eq!(best["chat"], group);
+    assert_eq!(best["matched_source"], "group_subject", "the answer says the subject matched: {answer}");
+}
+
+/// P1.2's rule at the seam where it is decided: a RECORDED hole is catching up even when nothing is waiting
+/// to be written, and it names the chat that fell silent and the instant the index stopped.
+#[test]
+fn a_recorded_hole_is_catching_up_even_with_an_empty_inbox() {
+    let gap = Gap { chat: "120363000000000099@g.us".into(), from_ms: 1_760_000_000_000, to_ms: 1_760_086_400_000 };
+
+    let (catching_up, behind) = fold_gaps(false, Vec::new(), std::slice::from_ref(&gap));
+    assert!(catching_up, "a known hole is being behind, not current");
+    assert_eq!(behind, vec![(gap.chat.clone(), gap.from_ms)], "the chat and the instant it stopped");
+
+    // No holes and nothing pending: current, and nobody named.
+    let (catching_up, behind) = fold_gaps(false, Vec::new(), &[]);
+    assert!(!catching_up);
+    assert!(behind.is_empty());
+
+    // A chat already named (a record waiting) is not named twice: one entry per chat.
+    let (catching_up, behind) = fold_gaps(true, vec![(gap.chat.clone(), gap.to_ms)], std::slice::from_ref(&gap));
+    assert!(catching_up);
+    assert_eq!(behind.len(), 1, "one entry per chat: {behind:?}");
+    assert_eq!(behind[0].1, gap.to_ms, "the waiting record keeps its instant");
 }

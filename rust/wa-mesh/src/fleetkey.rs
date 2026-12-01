@@ -76,7 +76,7 @@ fn inside(path: &Path, root: &Path) -> bool {
 
 /// Is `path` (or anything above it) inside a git checkout? The check is `<dir>/.git` existing, which
 /// covers both a normal clone (a directory) and a linked worktree (a file).
-fn in_git_checkout(path: &Path) -> bool {
+pub(crate) fn in_git_checkout(path: &Path) -> bool {
     let mut current = Some(lexical(&absolute(path)));
     while let Some(directory) = current {
         if directory.join(".git").exists() {

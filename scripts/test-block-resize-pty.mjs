@@ -245,8 +245,10 @@ const RULES = {
   // The pin is clipped to the frame's own width by `clip_row` (transcript.rs), so its limit is the
   // window and not the column before the scrollbar.
   pinned_request: {find: rows => rows.slice(0, 3).filter(row => lead(row).startsWith('\u276f how many files')).slice(0, 1), edge: 'wraps', limit: columns => columns},
-  // notice_line pads to width - 1: the row's last column belongs to the scrollbar, whether a bar is
-  // drawn on that frame or not (measured on the row itself).
+  // The notice is CENTRED on the region (width - 1: the row's last column belongs to the scrollbar), since
+  // d200ac2ed (26/11): `(width - len) / 2` blank cells to its left (transcript.rs notice_line). This row was written
+  // when it was right-aligned one column short of the edge; the property it holds is the same - its start column
+  // follows the width.
   notice: {find: rows => rows.slice(0, 3).filter(row => row.includes('Draft kept')), edge: 'aligned', limit: columns => columns - 1},
   pill: {find: rows => rows.filter(row => row.includes('Jump to bottom') || /\u2193 \d+ more line/.test(row)).slice(-1), edge: 'centred'},
 };
@@ -416,8 +418,8 @@ try {
           JSON.stringify(rows.map(row => [width(row), shot.available, row])));
       }
       if (rule.edge === 'aligned') {
-        check(label + ': the notice is right-aligned on its row, so its start column follows the width',
-          rows.every(row => startColumn(row) + width(lead(row)) === (rule.limit ? rule.limit(columns) : shot.available)),
+        check(label + ': the notice is centred on its row, so its start column follows the width',
+          rows.every(row => startColumn(row) === Math.floor(((rule.limit ? rule.limit(columns) : shot.available) - width(lead(row))) / 2)),
           JSON.stringify(rows.map(row => [startColumn(row), width(lead(row)), shot.available])));
       }
     }

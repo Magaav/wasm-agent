@@ -45,6 +45,8 @@ M.modes = {
 -- accepts and the parity check therefore also requires an arm for.
 M.commands = {
   { name = "/session", usage = "/session", hint = "print the session id (resume with wa --resume <id>)" },
+  { name = "/sessions", usage = "/sessions", local_view = true, -- drawn by the client mid-run (28/11)
+    hint = "the sessions on this node: pick one, c copies its id, r renames it" },
   { name = "/status", usage = "/status", hint = "this session's id, the model, and each provider's usage and limits" },
   { name = "/turns", usage = "/turns [N]", hint = "the last N <turn> notes of this session (#33): what hurt, what it buys, what to focus on" },
   { name = "/wakes", usage = "/wakes", hint = "list this session's pending self-wakes (next due, cadence, last error)" },
@@ -52,6 +54,11 @@ M.commands = {
     name = "/undo",
     usage = "/undo",
     hint = "put back the last file change this session recorded: here, or on the node that holds the file",
+  },
+  {
+    name = "/redo",
+    usage = "/redo",
+    hint = "apply that change again after an undo: here, or on the node that holds the file",
   },
   { name = "/wake", usage = "/wake cancel <id>", hint = "cancel one pending self-wake" },
   { name = "/vault", usage = "/vault <name> <value>", hint = "store a key as <name>.key: the agent uses it by name, never sees it" },
@@ -118,6 +125,11 @@ M.commands = {
     usage = "/keybindings",
     local_view = true, -- a read-only view: the window draws it mid-run from the published rows
     hint = "every special key the console handles: what it does and where, generated from the table the editor dispatches on",
+  },
+  {
+    name = "/plugins",
+    usage = "/plugins",
+    hint = "the UX plugins (links: neon links and paths that open on a click), each turned on or off on its page",
   },
   { name = "/help", usage = "/help", hint = "this help, and /keybindings for the keys" },
   { name = "/exit", usage = "/exit", alias = { "/quit" }, hint = "quit" },

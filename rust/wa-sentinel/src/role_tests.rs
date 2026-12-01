@@ -501,8 +501,13 @@ fn a_deploys_unit_leaves_the_control_group_and_is_told_what_to_restart() {
     let command = role::deploy_unit_command("wa-deploy-1-2", &capture, "sh", &args, false, "watch-the-node.service");
     assert_eq!(command[0], "systemd-run", "a transient unit is started by the manager: {command:?}");
     assert!(command.contains(&"--unit=wa-deploy-1-2".to_string()), "{command:?}");
+    // Since e2da99620 (28/11) a NON-ROOT caller's argv is always a `--user` one (it can never ask the system manager,
+    // which would prompt polkit for a password), so the slice is the user manager's. This asserted system.slice on
+    // every host and failed on any non-root run; the property it holds is the same either way: the unit is placed
+    // in a slice of its own manager, never left in the caller's control group.
+    let expected = if crate::role::current_uid() == Some(0) { "--slice=system.slice" } else { "--slice=user.slice" };
     assert!(
-        command.contains(&"--slice=system.slice".to_string()),
+        command.contains(&expected.to_string()),
         "a transient unit left in the caller's slice is in the caller's control group: {command:?}"
     );
     assert!(

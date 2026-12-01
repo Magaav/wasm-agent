@@ -127,15 +127,91 @@ function M.tools()
   return dofile("lua/core/toolchain.lua").line()
 end
 
+-- THE WATCHER IS ONE LINE, AND ITS ABSENCE NAMES THE FIX (Fable 26/11, work).
+--
+-- MEASURED on work (a Docker container with no systemd), twice on 26/11: `wa-sentinel start` failed, its reason went to
+-- the container's stdout, and `wa status` - the page a person reads - said nothing about the watcher at all, running or
+-- not. The only surface that refused was `wa update`, and its sentence began by sending the reader somewhere else. So the
+-- fact gets a line here, ALWAYS: running with its pid, or not running with the one command that starts it.
+--
+-- `opts` is a test's seam (read_file, alive, sentinel, config): production calls it with nothing.
+function M.watcher_line(opts)
+  opts = opts or {}
+  local reader = opts.read_file or (type(host) == "table" and host.read_file or nil)
+  local config = opts.config or M.config_path()
+  local sentinel = opts.sentinel
+  if sentinel == nil then
+    local ok, update = pcall(dofile, "lua/core/update.lua")
+    if ok and type(update) == "table" and type(update.install_dir) == "function" then
+      local named_ok, dir = pcall(update.install_dir)
+      if named_ok and type(dir) == "string" and dir ~= "" then sentinel = dir .. "/wa-sentinel" end
+    end
+    sentinel = sentinel or "wa-sentinel"
+  end
+  local not_running = "watcher   not running - start it: " .. sentinel .. " start"
+
+  -- ASK THE OWNER (law 17, 28/11). MEASURED on the live laptop: `wa status` said "watcher not running" while
+  -- `wa-sentinel status` said "sentinel: up watching (pid 2121399)" and the unit was active - two answers to one
+  -- question. The cause was not a stale pid file: this function probed with `host.exec("kill -0 N")`, and host.exec
+  -- returns a JSON STRING, so `answer.code` was never read and the probe could only ever answer "not running".
+  -- The sentinel is the owner of that fact (it also knows about the systemd supervisor), so in production the line
+  -- comes from its own answer. The test seams below are kept and take precedence: a row must not need a real sentinel.
+  if type(opts.alive) ~= "function" and opts.read_file == nil then
+    local ok, raw = pcall(host.exec, sentinel .. " status", "", 30)
+    local text = ""
+    if ok and type(raw) == "string" then
+      local decoded_ok, decoded = pcall(function() return json.decode(raw) end)
+      if decoded_ok and type(decoded) == "table" then text = tostring(decoded.stdout or "") .. tostring(decoded.stderr or "")
+      else text = raw end
+    end
+    local up_pid = text:match("sentinel:%s+up[^\n]-%(pid%s+(%d+)%)")
+    if up_pid then return "watcher   running (pid " .. up_pid .. ")" end
+    if text:match("sentinel:%s+down") then return not_running end
+    -- The owner could not be asked (no binary, no answer): fall through to the pid file, and say nothing it cannot know.
+  end
+
+  local raw = ""
+  if type(reader) == "function" then raw = tostring(reader(config .. "/sentinel/sentinel.pid") or "") end
+  local pid = raw:match("^%s*(%d+)")
+  local alive = false
+  if pid then
+    if type(opts.alive) == "function" then alive = opts.alive(tonumber(pid)) == true
+    else
+      -- `kill -0` reads without signalling, and host.exec answers a JSON string: decode it before reading `code`.
+      local ok, answer = pcall(host.exec, "kill -0 " .. pid, "", 20)
+      local code = nil
+      if ok and type(answer) == "string" then
+        local decoded_ok, decoded = pcall(function() return json.decode(answer) end)
+        if decoded_ok and type(decoded) == "table" then code = tonumber(decoded.code) end
+      elseif ok and type(answer) == "table" then code = tonumber(answer.code) end
+      alive = code == 0
+    end
+  end
+  if alive then return "watcher   running (pid " .. pid .. ")" end
+  return not_running
+end
+
 -- Ordered: identity first, then what would break a turn, then the paths.
 function M.lines()
   local lines = {
     "node      " .. M.node_id(),
     "model     " .. M.model(),
     "session   " .. M.session(),
+    -- The watcher's fact, always: a page that says nothing about it is how two failed starts went unseen on work.
+    M.watcher_line(),
   }
   local unfinished = M.unfinished()
   if unfinished then lines[#lines + 1] = "unfinished " .. unfinished end
+  -- AN ABANDONED RESUME IS A DEBT NOBODY SEES (r7-add): the session stopped and only the record knows. The count
+  -- and the oldest age, counted from the records themselves (`deploy_pause.abandoned_count`), never a model call.
+  local ok_pause, pause = pcall(dofile, "lua/core/deploy_pause.lua")
+  if ok_pause and type(pause) == "table" and type(pause.abandoned_count) == "function" then
+    local counted = pause.abandoned_count()
+    if counted and (tonumber(counted.count) or 0) > 0 then
+      lines[#lines + 1] = "abandoned resumes " .. tostring(counted.count)
+        .. (counted.oldest_age_seconds and (" (oldest " .. M.age_text(counted.oldest_age_seconds) .. ")") or "")
+    end
+  end
   lines[#lines + 1] = "tools     " .. M.tools()
   lines[#lines + 1] = "tree      " .. M.working_tree()
   -- The node's one root: how big it is, how full its filesystem is against the cap, and when the last
@@ -187,15 +263,56 @@ local function iso_seconds(text)
   return days * 86400 + tonumber(h) * 3600 + tonumber(mi) * 60 + tonumber(se)
 end
 
+-- THE COUNTDOWN (Victor, 28/11): '28d 02h 08m 01s', zero-padded hh/mm/ss, days never padded.
+--
+-- WHY NOT THE OLD '%.1fh'. Three reasons, all of them his: a reader cannot subtract 3.0h from a clock; the
+-- shape changed with the size (2m, 3.0h, 1.4d), so a column of them did not line up; and an ISO timestamp
+-- that the parser did not recognise was printed raw, end to end, which is what a /status row showed.
+--
+-- THE RULE, in one place: the largest unit that is not zero starts the string, every unit after it is two
+-- digits, and only DAYS are ever unpadded (a feature nobody wants read as "0d"). Under a minute reads "08s".
+-- CELLS, NOT BYTES: every bar glyph is three bytes, so a width computed with # puts the second column
+-- three times too far right (measured: an 68-cell header line at a 60-column width).
+local function cells(text)
+  local n = 0
+  for _ in tostring(text or ''):gmatch('[%z\1-\127\194-\244][\128-\191]*') do n = n + 1 end
+  return n
+end
+
+function M.countdown(seconds)
+  local s = math.max(0, math.floor(tonumber(seconds) or 0))
+  local d = math.floor(s / 86400)
+  local h = math.floor((s % 86400) / 3600)
+  local m = math.floor((s % 3600) / 60)
+  local sec = s % 60
+  if d > 0 then return string.format("%dd %02dh %02dm %02ds", d, h, m, sec) end
+  if h > 0 then return string.format("%02dh %02dm %02ds", h, m, sec) end
+  if m > 0 then return string.format("%02dm %02ds", m, sec) end
+  return string.format("%02ds", sec)
+end
+
+-- WHEN THE WINDOW RESETS, from a number or an ISO timestamp WITH OR WITHOUT FRACTIONAL SECONDS.
+-- The fraction is what broke it: '2026-11-28T13:25:55.000Z' did not parse, so the row printed the raw string
+-- (measured on Victor's screen, 28/11). A value that still cannot be read answers nil, and the caller says so
+-- in words rather than printing a timestamp nobody asked for.
+local function reset_at(value)
+  local n = tonumber(value)
+  if n then
+    if n > 1e12 then n = n / 1000 end
+    return n
+  end
+  local text = tostring(value or "")
+  if text == "" then return nil end
+  text = text:gsub("(T%d%d:%d%d:%d%d)%.%d+", "%1")
+  return iso_seconds(text)
+end
+
 local function resets(value)
-  local at = tonumber(value) or iso_seconds(value)
+  local at = reset_at(value)
   if not at then return value and (" resets " .. tostring(value)) or "" end
-  if at > 1e12 then at = at / 1000 end
   local left = at - host.now()
   if left <= 0 then return " resets now" end
-  if left < 3600 then return string.format(" resets in %dm", math.ceil(left / 60)) end
-  if left < 172800 then return string.format(" resets in %.1fh", left / 3600) end
-  return string.format(" resets in %.1fd", left / 86400)
+  return " resets in " .. M.countdown(left)
 end
 
 -- A bar of `width` cells for `percent` (0-100), eighths for the partial cell. Coloured by how close
@@ -250,19 +367,161 @@ function M.age_text(seconds)
   return string.format("as of %d d ago", math.floor(s / 86400 + 0.5))
 end
 
--- Answers the limits, the problem that came with them, WHEN they were read, and whether this call
--- read them itself (`fresh`) or drew a reading already in hand (`cached`): the caller says the age
--- only for the second kind.
+-- THE BLOCK ONE PROVIDER DRAWS, IN TWO COLUMNS (Victor, 28/11). The ONE builder: the /status page, the mid-run
+-- snapshot and its row all come through here, and rust/wa-capabilities/src/limits.rs port of it is pinned to
+-- this by a test on both sides.
+--
+--   opencode-go  (in use)                  resets in
+--   5h  <bar>  5%                          28d 02h 08m 01s
+--   7d  <bar> 12%                          20d 04h 11m 30s
+--   just now
+--
+-- WHY TWO COLUMNS. One row carried the window, the bar, the percent AND the reset time, so at a narrow panel the
+-- console cut the LAST field - the one a reader cannot infer (measured 23/11: 43 cells and still cut at 52 wide
+-- once a bar grew). With the reset in its own column the header says what it is once, the rows line up, and the
+-- only thing that ever shrinks is the BAR - the columns keep their headers (Victor's rule for narrow width).
+--
+-- NO LEFT PADDING (his ask: it must fit a compact terminal). The old rows began with two spaces and the widest
+-- table this page draws has no margin.
+function M.limit_block(limits, opts)
+  opts = opts or {}
+  local windows = {}
+  for _, window in ipairs({ { "5h", "rolling" }, { "7d", "weekly" }, { "30d", "monthly" } }) do
+    local entry = type(limits) == "table" and limits[window[2]]
+    if type(entry) == "table" then
+      windows[#windows + 1] = { label = window[1], percent = tonumber(entry.percent) or 0, at = reset_at(entry.resetsAt) }
+    end
+  end
+  local now = tonumber(opts.now) or host.now()
+  local right = {}
+  local right_width = #'resets in'
+  for i, window in ipairs(windows) do
+    local text
+    if window.at == nil then
+      text = 'unknown'
+    elseif window.at - now <= 0 then
+      text = 'now'
+    else
+      text = M.countdown(window.at - now)
+    end
+    right[i] = text
+    right_width = math.max(right_width, #text)
+  end
+  local widest_label = 3
+  for _, window in ipairs(windows) do widest_label = math.max(widest_label, cells(window.label)) end
+
+  -- RENDER, THEN MEASURE, THEN TRY AGAIN (28/11). The first cut computed the bar's room from a formula and was
+  -- two cells short at a 36-column width - a paragraph of arithmetic that disagreed with the line it produced.
+  -- Drawing it and measuring what came out cannot disagree: the bar gives way a cell at a time until the widest
+  -- line fits, and the columns (label and countdown) are never touched.
+  local function build(bar_width)
+    local lines = { { left = opts.title or '', right = 'resets in' } }
+    for i, window in ipairs(windows) do
+      lines[#lines + 1] = {
+        left = string.format('%-' .. tostring(widest_label) .. 's %s %3.0f%%',
+          window.label, M.bar(window.percent, bar_width, opts.color), window.percent),
+        right = right[i],
+      }
+    end
+    local widest = 0
+    for _, line in ipairs(lines) do widest = math.max(widest, cells(line.left)) end
+    local out = {}
+    for _, line in ipairs(lines) do
+      if line.left == '' then
+        out[#out + 1] = 'resets in'
+      else
+        out[#out + 1] = line.left .. string.rep(' ', widest - cells(line.left) + 2) .. line.right
+      end
+    end
+    return out, widest + 2 + right_width
+  end
+
+  local width = tonumber(opts.width) or 0
+  local bar_width = 16
+  local lines, widest_row = build(bar_width)
+  if width > 0 then
+    while widest_row > width and bar_width > 4 do
+      bar_width = bar_width - 1
+      lines, widest_row = build(bar_width)
+    end
+  end
+  return lines, #windows
+end
+
+-- The rows only (every caller that wants the block with its header calls M.limit_block).
+function M.limit_rows(limits, opts)
+  local lines = M.limit_block(limits, opts)
+  local rows = {}
+  for i = 2, #lines do rows[#rows + 1] = lines[i] end
+  return rows
+end
+
+-- Answers the limits, a named problem, how old the reading is, and the door's state.
+--
+-- The read is the HOST's now (provider.limits asks `host.limits_start`/`limits_poll`), so this never
+-- waits - mid-run or between runs. The snapshot memory below is kept only so a caller that must not
+-- talk to anything at all (`opts.cached`) still has the last numbers; it is never the reason a
+-- reading is missing.
 local function limits_of(id, opts)
   local seen = M._limits[id]
-  local now = host.now()
-  if seen and (opts.cached or now - seen.at < (opts.max_age or 30)) then
-    return seen.limits, seen.problem, seen.at, "cached"
+  local limits, problem, age, state = provider.limits(id)
+  if type(limits) == "table" and next(limits) ~= nil then
+    M._limits[id] = { at = host.now() - (tonumber(age) or 0), limits = limits, problem = problem }
+    return limits, problem, tonumber(age) or 0, state or "ready"
   end
-  if opts.cached then return nil, "read on the next /status between runs", nil, nil end
-  local limits, problem = provider.limits(id)
-  M._limits[id] = { at = now, limits = limits, problem = problem }
-  return limits, problem, now, "fresh"
+  if seen and type(seen.limits) == "table" and next(seen.limits) ~= nil then
+    return seen.limits, seen.problem, host.now() - seen.at, "ready"
+  end
+  return limits, problem, tonumber(age), state or "none"
+end
+
+-- The layout of the provider blocks (M.session_lines). A column needs room for a limits row at the smallest bar
+-- (label, 4-cell bar, percent, countdown: ~30 cells) and its indent.
+M.GAP = 4
+M.MIN_COLUMN = 34
+local function visible_cells(text) return cells((tostring(text or ''):gsub('\27%[[%d;]*m', ''))) end
+M.visible_cells = visible_cells
+
+function M.columns_for(count, width)
+  width = tonumber(width)
+  if not width or count <= 1 then return 1 end
+  for k = count, 2, -1 do
+    if math.floor((width - M.GAP * (k - 1)) / k) >= M.MIN_COLUMN then return k end
+  end
+  return 1
+end
+
+-- Blocks (each a list of lines) in rows of `per_row` columns, each column padded to its widest line (never past
+-- `column_width`), one blank line before each row of blocks.
+function M.side_by_side(blocks, per_row, column_width)
+  local out = {}
+  per_row = math.max(1, tonumber(per_row) or 1)
+  for first = 1, #blocks, per_row do
+    out[#out + 1] = ""
+    local group = {}
+    for i = first, math.min(#blocks, first + per_row - 1) do group[#group + 1] = blocks[i] end
+    if #group == 1 then
+      for _, line in ipairs(group[1]) do out[#out + 1] = line end
+    else
+      local widths, height = {}, 0
+      for i, blk in ipairs(group) do
+        local w = 0
+        for _, line in ipairs(blk) do w = math.max(w, visible_cells(line)) end
+        widths[i] = column_width and math.min(w, column_width) or w
+        height = math.max(height, #blk)
+      end
+      for r = 1, height do
+        local parts = {}
+        for i, blk in ipairs(group) do
+          local line = blk[r] or ""
+          if i < #group then line = line .. string.rep(" ", math.max(0, widths[i] - visible_cells(line)) + M.GAP) end
+          parts[#parts + 1] = line
+        end
+        out[#out + 1] = (table.concat(parts):gsub("%s+$", ""))
+      end
+    end
+  end
+  return out
 end
 
 -- `/status`: rows for the CLI's panel (or printed where there is none). `opts.color` paints the bars;
@@ -286,6 +545,18 @@ function M.session_lines(session_id, opts)
       parts[#parts + 1] = string.format("cache %.0f%%", 100 * (total.cacheRead or 0) / total.prompt)
     end
     lines[#lines + 1] = dim("Usage    ") .. table.concat(parts, dim("  \194\183  "))
+    -- THE CACHE IN TOKENS, NOT ONLY A PERCENT (28/11, the owner checking the Claude subscription): what
+    -- the provider said it read from and wrote to its prompt cache, summed over the session's calls, and
+    -- the last call's own pair - the number that says whether THIS round hit. Every route's usage is
+    -- normalized to the same two counters (telemetry.normalize), so opencode-go and Anthropic read alike.
+    if total.cache_known then
+      local last = observed.last and observed.last.normalized or {}
+      local cache = { "read " .. tokens(total.cacheRead or 0), "write " .. tokens(total.cacheWrite or 0) }
+      if tonumber(last.cacheRead) then
+        cache[#cache + 1] = "last call read " .. tokens(last.cacheRead) .. " write " .. tokens(last.cacheWrite or 0)
+      end
+      lines[#lines + 1] = dim("Cache    ") .. table.concat(cache, dim("  \194\183  "))
+    end
     -- THE COST, ON ITS OWN ROW AND NAMED FOR WHOSE NUMBER IT IS (Victor 23/11). It used to be the last
     -- segment of the Usage row, which measured 55 cells on his screen and - measured in a pty at 100
     -- columns on 23/11 - is CUT by the panel: the row the reader got ended at `out 100`, so a cost that
@@ -307,27 +578,83 @@ function M.session_lines(session_id, opts)
   else
     lines[#lines + 1] = dim("Usage    ") .. "not yet observed in this session"
   end
-  for _, item in ipairs(reported_providers(settings.provider)) do
-    lines[#lines + 1] = ""
-    lines[#lines + 1] = bold(item.id) .. (item.id == settings.provider and dim("  (in use)") or "")
-    local limits, problem, at, freshness = limits_of(item.id, opts)
-    local shown = 0
-    for _, window in ipairs({ { "5h", "rolling" }, { "7d", "weekly" }, { "30d", "monthly" } }) do
-      local entry = type(limits) == "table" and limits[window[2]]
-      if type(entry) == "table" then
-        local percent = tonumber(entry.percent) or 0
-        lines[#lines + 1] = string.format("  %-4s %s %4s%%  %s", window[1], M.bar(percent, 24, opts.color),
-          string.format("%.0f", percent), dim((resets(entry.resetsAt):gsub("^ ", ""))))
-        shown = shown + 1
-      end
+  -- EVERY SUBSCRIPTION SIDE BY SIDE (29/11, Victor: "that was good check all subs side by side"). Stacked, three
+  -- providers made the page taller than the panel, which paged it and left opencode-go's rows on page 2 under its bare
+  -- name. Each provider is now its own block, laid out in columns as wide as the panel allows (M.side_by_side), and
+  -- stacked only when even two will not fit. A mid-run marker (expanded by the console) stays full-width below them.
+  local panel_width = tonumber(opts.width)
+  if not panel_width and host and host.terminal_size then
+    -- Asked of the host directly: this runs on every mid-run snapshot (each round), and loading cli_view.lua
+    -- here for one number put a module load on the Esc path (esc-stops-pty went red on landing #137 and #138).
+    local ok, raw = pcall(host.terminal_size)
+    local decoded = ok and type(raw) == "string" and json.decode(raw) or nil
+    local columns = type(decoded) == "table" and tonumber(decoded.columns) or nil
+    panel_width = columns and (columns - 4) or nil
+  end
+  local providers_shown = reported_providers(settings.provider)
+  local per_row = M.columns_for(#providers_shown, panel_width)
+  local column_width = panel_width and math.floor((panel_width - M.GAP * (per_row - 1)) / per_row) or nil
+  local blocks, trailing = {}, {}
+  for _, item in ipairs(providers_shown) do
+    local blk = {}
+    local width_here = column_width
+    -- THE PROVIDER LINE IS COLUMN 1'S HEADER (Victor, 28/11): 'opencode-go  (in use)' sits above the window
+    -- rows and the words 'resets in' sit above the countdowns, once, instead of on every row.
+    -- A snapshot the CONSOLE draws mid-run names the rows it must fill itself: the interpreter is
+    -- inside the turn then, so nothing here can repaint when the read lands. The marker is one line;
+    -- the console expands it from the door on every draw (rust/wa-capabilities/src/limits.rs).
+    -- THE PROVIDER IS NAMED IN EVERY SHAPE (28/11, the owner after /login -> Anthropic): the mid-run
+    -- snapshot used to carry only the marker, so the console drew bars with no name over them, and a
+    -- provider whose limits nobody reports drew nothing at all. The name and "(in use)" come first now.
+    if item.reports_limits == false then
+      blk[#blk + 1] = bold(item.id) .. (item.id == settings.provider and dim("  (in use)") or "")
+      blk[#blk + 1] = dim("  limits: not reported by this provider")
+      blocks[#blocks + 1] = blk
+      goto continue_provider_done
     end
+    if opts and opts.limits_marker and not item.limits_from_replies then
+      blk[#blk + 1] = bold(item.id) .. (item.id == settings.provider and dim("  (in use)") or "")
+      blk[#blk + 1] = string.char(1) .. "limits:" .. tostring(item.id)
+      trailing[#trailing + 1] = blk
+      goto continue_provider_done
+    end
+    local limits, problem, age, state = limits_of(item.id, opts)
+    -- ONE NAMED BUILDER FOR A LIMITS ROW (27/11, Victor's `/status` regression). It was built inline here, so no row
+    -- could measure what the panel actually draws without running a whole session. Two things this fixes at once:
+    --   1. the row is now measurable (scripts/test-status-resets.lua calls exactly this);
+    --   2. it FITS THE PANEL. The reset time is the LAST thing on the line and the console cuts a row to its box
+    --      (clip_cells(text, width - BOX_CHROME)); at 24 cells of bar the row measured 53 and the reset fell off a
+    --      narrow panel - the exact shape this repo already recorded for the cost segment (55 cells, cut at 100
+    --      columns, 23/11). A 16-cell bar costs nothing a reader used and keeps the reset inside 44 cells.
+    -- The block draws its OWN header (the provider line, then 'resets in'), so the page adds nothing here but
+    -- the lines it returns; the freshness line below stays where it was.
+    local title = item.id .. (item.id == settings.provider and "  (in use)" or "")
+    local block = M.limit_block(limits, { width = width_here, title = title, now = opts and opts.now })
+    local shown = #block - 1
+    blk[#blk + 1] = bold(item.id) .. (item.id == settings.provider and dim("  (in use)") or "")
+    for i = 2, #block do blk[#blk + 1] = block[i] end
     if shown == 0 then
-      lines[#lines + 1] = dim("  limits unavailable" .. (problem and (": " .. problem) or ""))
-    elseif freshness == "cached" and at then
+      -- Nothing to draw yet: say WHAT is happening, never "come back between runs" - the read is
+      -- already on its way, on the host's own thread (Victor 25/11).
+      if state == "loading" then
+        blk[#blk + 1] = dim("  loading limits\226\128\166")
+      elseif state == "failed" and problem then
+        blk[#blk + 1] = dim("  limits: " .. problem)
+      else
+        blk[#blk + 1] = dim("  limits: asking the provider\226\128\166")
+      end
+    elseif tonumber(age) then
       -- The rows above are a reading, not a measurement taken now: say how old it is, so a bar on the
       -- screen mid-run cannot be read as this second's allowance.
-      lines[#lines + 1] = dim("  " .. M.age_text(host.now() - at))
+      blk[#blk + 1] = dim("  " .. M.age_text(age))
     end
+    blocks[#blocks + 1] = blk
+    ::continue_provider_done::
+  end
+  for _, row in ipairs(M.side_by_side(blocks, per_row, column_width)) do lines[#lines + 1] = row end
+  for _, blk in ipairs(trailing) do
+    lines[#lines + 1] = ""
+    for _, row in ipairs(blk) do lines[#lines + 1] = row end
   end
   return lines
 end

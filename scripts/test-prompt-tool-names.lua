@@ -117,6 +117,13 @@ do
   local profile = subagents.resolve("orchestration-worker", { role = "master" })
   local list = agent.subagent_tool_list(profile, "master")
   local own = names_of(list)
+  -- THROUGH THE ONE DOOR (19c773a03, Victor 28/11: every model sees only `run`, and run reaches every tool): a
+  -- profile that grants `run` reaches the rest of its grant through it, the way the master envelope's stack
+  -- index does above - so a granted tool the prompt names is reachable. A name the profile does NOT grant is
+  -- still refused, and a profile without `run` is judged by its declared list alone.
+  if own.run then
+    for _, name in ipairs(profile.allowed_tools or {}) do own[name] = true end
+  end
   local prompt = agent.subagent_system_prompt({ subagent = profile, role = "master" }, list)
   for name in pairs(mentioned(prompt)) do
     ok(own[name], "subagent prompt names `" .. name .. "`, which its profile does not grant")

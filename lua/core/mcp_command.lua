@@ -16,7 +16,16 @@ local json = dofile('lua/vendor/json.lua')
 local M = {}
 
 local function mcp_module() return dofile('lua/core/mcp.lua') end
-local function federation() return dofile('lua/core/federation.lua') end
+-- The federation module, loaded ONCE for the life of this file's copy. It used to be a `dofile` per
+-- call, and it is called once per peer tool (`local_name`) while a catalogue is composed: MEASURED on avell
+-- 25/11, 34 peer tools cost ~45 ms of file loading for a table that never changed. Live reload swaps this
+-- file (`lua/core/reload.lua`), so the memo is per version of the module, which is the same rule the page
+-- builder above follows.
+local federation_module
+local function federation()
+  if federation_module == nil then federation_module = dofile('lua/core/federation.lua') end
+  return federation_module
+end
 
 -- A connector's state, from what the registry already recorded: enabled, or the last thing that failed.
 -- `probe` is the handshake, `last_call` the last tool call; either failing is the error the reader needs,
@@ -63,6 +72,22 @@ local function origin_of(mcp, definition)
   return 'custom'
 end
 
+-- THE STDIO CHILD'S OWN LIFE (mission connector-supervisor, item 3). A connector that keeps a read session
+-- keeps a process, and "it went quiet" and "its child was killed" are the two things a reader cannot tell
+-- apart from a tool count. mcp_session keeps one row per connector (started, healthy, restarting, stopped)
+-- and this reads it - memoised, the same rule the federation module above follows: the file is loaded once
+-- per version of the module, never once per connector.
+local session_module
+local function session_row(id)
+  if session_module == nil then
+    local ok, module = pcall(dofile, 'lua/core/mcp_session.lua')
+    session_module = ok and type(module) == 'table' and module or false
+  end
+  if not session_module then return nil end
+  local ok, row = pcall(session_module.session_state, id)
+  if not ok or type(row) ~= 'table' then return nil end
+  return row
+end
 local function local_connector(mcp, server, revision)
   local state, error = local_state(server)
   local definition = server.definition or {}
@@ -156,7 +181,7 @@ local function local_connector(mcp, server, revision)
     -- where a reader learns which key to store, and a value never crosses this boundary.
     secret_env = definition.secret_env,
     note = retired or (superseded and 'superseded_by_mcp_whatsapp' or nil),
-    tools = tools,
+    tools = tools, session = session_row(server.id),
     policy = { tier = 'mcp', managed_by = 'lua/core/mcp.lua',
       approval = 'each tool is approved locally as read or write; a connector stays disabled until a probe passed',
       note = 'Trusted executable code, not a sandbox. Enabling requires a successful probe and every approved tool present.' },
@@ -200,6 +225,12 @@ local function peer_connector(peer, connector, exported)
     type = connector.origin and (tostring(connector.origin) .. ' MCP') or 'MCP', origin = connector.origin,
     node = tostring(peer.name), node_phrase = 'on ' .. tostring(peer.name),
     node_id = peer.node_id, where = tostring(peer.name), scope = 'peer',
+    -- WHERE IT LIVES AND WHETHER IT CAN BE CALLED NOW (mission peer-tools-say-where-they-live, item 2): both
+    -- facts come from `federation.peer_state`, the one owner of them, and never from a second reading of the
+    -- cache here. A peer nothing has been heard from is `unknown`, which is not `online`.
+    peer_online = peer.online ~= false and peer.offline ~= true,
+    peer_state = federation().peer_state(peer),
+    peer_last_seen = tonumber(peer.last_seen) or tonumber(peer.at),
     name = connector.name or connector.id, transport = connector.transport or 'unknown',
     state = connector.state or (connector.enabled and 'enabled' or 'disabled'), error = connector.error,
     enabled = connector.enabled == true,
@@ -280,6 +311,9 @@ function M.peer_connectors(opts)
         list[#list + 1] = {
           key = tostring(peer.name) .. ':' .. id, id = id, peer = peer.name, node_id = peer.node_id,
           where = tostring(peer.name), scope = 'peer', name = group.name, transport = group.transport,
+          peer_online = peer.online ~= false and peer.offline ~= true,
+          peer_state = federation().peer_state(peer),
+          peer_last_seen = tonumber(peer.last_seen) or tonumber(peer.at),
           state = 'enabled', enabled = true, tool_count = #group.tools, approved = #group.tools,
           discovered = #group.tools, tools = group.tools,
           policy = { tier = 'mcp', managed_by = tostring(peer.name),
@@ -296,7 +330,11 @@ function M.peer_connectors(opts)
     end
   end
   table.sort(silent)
-  return list, { ok = true, at = cache.at, silent = silent }
+  -- `cache` rides along with the rows: a paint asks for the catalogue ONCE and hands the same answer to
+  -- the WhatsApp row below (`owner_catalog`), which used to ask the store for it twice more - MEASURED on
+  -- avell 25/11, one `meta_get` on the operator's 2 GB store is 47 ms, so 150 ms of a 3.5 s `wa mcp list`
+  -- was the same catalogue queried three times.
+  return list, { ok = true, at = cache.at, silent = silent, cache = cache }
 end
 
 -- The list `/mcp` prints and the window renders. `read_only` is the guest's answer: the same inventory,
@@ -315,6 +353,75 @@ local function builtin_services(opts)
   return { row }
 end
 
+-- An age, in the words a reader can act on: the list never asks another node, so the rows it shows for
+-- other nodes are the last answer this node kept, and how old that answer is decides whether to trust it.
+function M.age_phrase(at)
+  local seconds = (tonumber(host.now()) or 0) - (tonumber(at) or 0)
+  if seconds < 0 then seconds = 0 end
+  if seconds < 60 then return 'less than a minute' end
+  local minutes = math.floor(seconds / 60)
+  if minutes < 60 then return string.format('%d min', minutes) end
+  local hours = math.floor(minutes / 60)
+  if hours < 24 then return string.format('%d h %d min', hours, minutes % 60) end
+  return string.format('%d days', math.floor(hours / 24))
+end
+
+-- Ask every online peer for its catalogue, NOW, and say what came back.
+--
+-- This is the only path of this file that waits on another node, and only because a reader asked for it:
+-- `/mcp refresh` in a chat, `wa mcp list --refresh` from a shell. Every paint (`M.list` with
+-- `opts.cache_only`, which is what the chat, the mid-run snapshot and `wa mcp list` do) reads the cache
+-- and prints its age instead. The refresh itself keeps `federation.refresh`'s own budget and roster rule -
+-- nothing about WHO is asked changes here, only WHEN.
+function M.refresh_peers()
+  local ok, cache = pcall(function() return federation().refresh() end)
+  if not ok or type(cache) ~= 'table' then
+    return { ok = false, error = 'federation_refresh_failed', detail = tostring(cache) }
+  end
+  local answered, silent, tools, connectors = {}, {}, 0, 0
+  for _, peer in pairs(cache.peers or {}) do
+    local name = tostring(peer.name or peer.node_id or '?')
+    -- The same rule `peer_connectors` draws its rows by: a peer that answered with no tool and an error did
+    -- not answer, and is named rather than counted.
+    if #(peer.tools or {}) == 0 and peer.error then
+      -- The NAME only: the registry's error code (`refresh_budget_spent`, `no_answer`) is not a word to put in
+      -- a sentence a person reads (Fable, 25/11) - the catalogue's own page names it where a reader is
+      -- diagnosing, and this line says the one thing the reader needs: who did not answer in time.
+      silent[#silent + 1] = name
+    else
+      answered[#answered + 1] = name
+      tools = tools + #(peer.tools or {})
+      connectors = connectors + #(peer.connectors or {})
+    end
+  end
+  table.sort(answered)
+  table.sort(silent)
+  return { ok = true, at = cache.at, peers = answered, silent = silent, tools = tools, connectors = connectors,
+    total = #answered + #silent }
+end
+
+-- What a refresh did, in one line a reader can check against the rows below it.
+function M.refresh_text(answer)
+  answer = type(answer) == 'table' and answer or {}
+  if answer.ok ~= true then
+    -- The reason first, the code in brackets after it (Fable, 25/11): a reader gets the sentence, and a
+    -- person diagnosing gets the exact code without it being the sentence.
+    return 'the other nodes were not asked again: ' .. tostring(answer.detail or 'no reason given')
+      .. ' (' .. tostring(answer.error or 'unknown') .. ')'
+  end
+  if (tonumber(answer.total) or 0) == 0 then
+    return 'catalogue re-read: this node has no online peer to ask'
+  end
+  local text = string.format('catalogue re-read: %d of %d peer%s answered · %d connector%s · %d tool%s',
+    #(answer.peers or {}), answer.total, answer.total == 1 and '' or 's',
+    tonumber(answer.connectors) or 0, (tonumber(answer.connectors) or 0) == 1 and '' or 's',
+    tonumber(answer.tools) or 0, (tonumber(answer.tools) or 0) == 1 and '' or 's')
+  if type(answer.silent) == 'table' and #answer.silent > 0 then
+    text = text .. ' · no answer in time: ' .. table.concat(answer.silent, ', ')
+  end
+  return text
+end
+
 function M.list(ctx, opts)
   opts = opts or {}
   local role = type(ctx) == 'table' and ctx.role or 'guest'
@@ -324,7 +431,15 @@ function M.list(ctx, opts)
   local connectors = {}
   -- The built-in services first, then this node's registry, then the peers'. One list: every row says
   -- which node it lives on, so nothing needs a heading over a group of them.
-  for _, entry in ipairs(builtin_services(opts)) do connectors[#connectors + 1] = entry end
+  -- The catalogue is handed down rather than re-read: `service_row` asks it twice (who owns the account,
+  -- and the "is it up" check), and `opts.owner_catalog` is the seam it already has for a caller that has
+  -- the answer. Absent a peer read at all (the cache was unreadable), it falls back to its own read.
+  local builtin_opts = opts
+  if type(peers_meta) == 'table' and type(peers_meta.cache) == 'table' then
+    local shared = peers_meta.cache
+    builtin_opts = setmetatable({ owner_catalog = function() return shared end }, { __index = opts })
+  end
+  for _, entry in ipairs(builtin_services(builtin_opts)) do connectors[#connectors + 1] = entry end
   for _, entry in ipairs(local_list) do connectors[#connectors + 1] = entry end
   for _, entry in ipairs(peer_list) do connectors[#connectors + 1] = entry end
   local enabled, tools, built_in = 0, 0, 0
@@ -333,10 +448,26 @@ function M.list(ctx, opts)
     tools = tools + (tonumber(entry.tool_count) or 0)
     if entry.type == 'built-in' then built_in = built_in + 1 end
   end
+  -- HOW OLD THE PEER HALF IS, worked out HERE and not in the renderer: `list` is the one place that knows
+  -- when the cache was written (`peers_meta.at`) and whether it holds anything worth dating. Absent when this
+  -- node holds no peer answer at all, because "read never ago" is noise on a node with no peers.
+  local peers_age
+  if type(peers_meta) == 'table' and tonumber(peers_meta.at) and tonumber(peers_meta.at) > 0
+    and (#peer_list > 0 or (type(peers_meta.silent) == 'table' and #peers_meta.silent > 0)) then
+    peers_age = M.age_phrase(peers_meta.at)
+  end
+  -- NEVER READ IS NOT "NO PEER CONNECTORS" (25/11). A cache with no `at` means this node has not asked
+  -- anybody yet - a node bound a minute ago, or one whose first read is still ahead. Without a word on the
+  -- page that reads exactly like "there is nothing on the other nodes", which is the one thing this list
+  -- cannot know from an empty cache. Only a master's view carries peers at all (`read_only` is the guest's),
+  -- so only a master is told.
+  local peers_never = type(peers_meta) == 'table' and peers_meta.ok == true
+    and not (tonumber(peers_meta.at) and tonumber(peers_meta.at) > 0) and read_only == false
   return {
     ok = true, connectors = connectors, read_only = read_only, role = role,
     revision = registry and registry.revision, registry_error = registry and registry.error,
     peers_at = peers_meta and peers_meta.at, peers_silent = peers_meta and peers_meta.silent,
+    peers_age = peers_age, peers_never = peers_never or nil,
     counts = { connectors = #connectors, services = #connectors, built_in = built_in,
       mcp = #connectors - built_in, here = #local_list, from_peers = #peer_list,
       enabled = enabled, tools = tools },
@@ -466,6 +597,10 @@ end
 -- callback: the client cannot run one (it has no registry), so an option the client can draw has to be a
 -- line the interpreter executes. Mid-run that line is queued for the next turn, and the balloon says so.
 local balloon = dofile('lua/core/balloon.lua')
+-- The list itself (two groups, a mark, a short name, a tool count) lives in its own module, because it is
+-- rows and nothing else: "we should list wasm-agent built-in MCPs and User MCPs and simplificate just list
+-- how many tools it has" (Victor, 24/11). This file keeps owning the connectors and the pages.
+local mcp_list = dofile('lua/core/mcp_list.lua')
 -- A page line that carries data (a list of input fields, a note, a peer list) is wrapped to the
 -- client's 400-character limit before it is a line: `rust/wa-cli-views/src/spec.rs` refuses the WHOLE
 -- view for one long line, and a refused `/mcp` page is one the reader never sees (Victor, 21/11).
@@ -504,25 +639,24 @@ function M.state_label(entry)
   return STATE_LABELS[tostring(entry.state)] or tostring(entry.state or 'unknown')
 end
 
--- "6 tools", "1 tool", "no tool".
-local function tools_phrase(count)
-  count = tonumber(count) or 0
-  if count == 0 then return 'no tool' end
-  return string.format('%d tool%s', count, count == 1 and '' or 's')
+-- The stdio child's life as one line a reader scans (mission connector-supervisor, item 3). The reason names
+-- what ended the session, never a code: `ended` is its process, `idle` is the child's own idle exit, and
+-- `not_submitted` is a call the far end refused before it could be sent.
+M.SESSION_STATE = { started = 'starting', healthy = 'healthy', restarting = 'restarting', stopped = 'stopped' }
+M.SESSION_REASON = { idle = 'it had gone idle', ended = 'its process ended', not_submitted = 'a call could not be sent' }
+function M.session_line(session)
+  local line = 'session: ' .. (M.SESSION_STATE[tostring(session.state)] or tostring(session.state or 'unknown'))
+  local restarts = tonumber(session.restarts) or 0
+  if restarts > 0 then
+    line = line .. string.format(' \u{b7} restarted %s', restarts == 1 and 'once' or (restarts .. ' times'))
+    local reason = M.SESSION_REASON[tostring(session.because)]
+    if reason then line = line .. ' (' .. reason .. ')' end
+  end
+  return line .. ' \u{b7} ' .. M.age_phrase(session.at) .. ' ago'
 end
-
--- What one row's second column says: the type, where it runs, how it stands, and how much it carries.
---
--- One function for every service, because that is the whole point of the list: WhatsApp (built in) and
--- Gmail (an MCP connector on another node) are read the same way, and the node is a column rather than a
--- heading that only some rows live under.
-local function row_hint(entry)
-  local count = entry.count_phrase
-  if count == nil then count = tools_phrase(entry.tool_count) end
-  return string.format('%s \u{b7} %s \u{b7} %s \u{b7} %s',
-    tostring(entry.type or 'MCP'), tostring(entry.node_phrase or ('on ' .. tostring(entry.where or '?'))),
-    M.state_label(entry), tostring(count))
-end
+-- "6 tools", "1 tool", "no tool": the list's own wording, so a row and a Tools page cannot count the same
+-- connector two ways.
+local function tools_phrase(count) return mcp_list.tools_phrase(count) end
 
 -- The vault keys this connector's definition names (`secret_env`), by name. Only the NAMES: a value never
 -- leaves the vault, and this page is the only place a reader learns which name to store.
@@ -583,7 +717,9 @@ function M.tools_page(entry, links, back)
   options[#options + 1] = { label = 'Back', hint = 'the connector', back = true }
   local lines = {
     string.format('%s \u{b7} %s', tostring(entry.key),
-      #(entry.tools or {}) == 0 and 'no tool' or tools_phrase(#(entry.tools or {}))),
+      -- The count phrase of the row above, so the two pages cannot say "no tools" and "no tool" about
+      -- the same connector (Fable 24/11).
+      tools_phrase(#(entry.tools or {}))),
   }
   if #(entry.tools or {}) == 0 then
     lines[#lines + 1] = 'This connector gives the model no tool: it has not been probed, or it exposes none.'
@@ -610,6 +746,7 @@ function M.detail_page(entry, links, opts)
     string.format('state: %s \u{b7} %s callable now (approved %s, discovered %s)', M.state_label(entry),
       tostring(entry.tool_count or 0), tostring(entry.approved or 0), tostring(entry.discovered or 0)),
   }
+  if type(entry.session) == 'table' then push(lines, M.session_line(entry.session)) end
   if entry.count_phrase then push(lines, 'carries: ' .. tostring(entry.count_phrase)) end
   if entry.note then push(lines, 'note: ' .. tostring(entry.note)) end
   if entry.observed then push(lines, 'last observation: ' .. tostring(entry.observed)) end
@@ -665,36 +802,25 @@ end
 function M.views(view, opts)
   opts = opts or {}
   view = view or { connectors = {}, counts = {} }
-  local counts = view.counts or {}
   local pages = {}
-  local lines = {
-    string.format('%d services \u{b7} %d built-in, %d MCP \u{b7} %d connected \u{b7} %d tools callable now',
-      counts.services or counts.connectors or 0, counts.built_in or 0,
-      counts.mcp or ((counts.connectors or 0) - (counts.built_in or 0)), counts.enabled or 0, counts.tools or 0),
-  }
-  if view.read_only then
-    lines[#lines + 1] = 'read-only: ' .. tostring(view.note)
-  end
-  local list = balloon.page({ title = 'Services', lines = lines, options = {}, selected = 1,
-    hint = 'Enter opens a service \u{b7} Esc or \u{2190} closes' })
-  pages[1] = list
-  if #(view.connectors or {}) == 0 then
-    list.lines[#list.lines + 1] = 'none: no service is registered on this node, and no peer exports one.'
-  end
-  -- Peers that did not answer the last refresh: one line, not rows posing as connectors.
-  if type(view.peers_silent) == 'table' and #view.peers_silent > 0 then
-    local age = tonumber(view.peers_at) and math.max(0, math.floor(((tonumber(host.now()) or 0) - view.peers_at) / 60)) or nil
-    push(list.lines, 'peers not answering: ' .. table.concat(view.peers_silent, ', ')
-      .. (age and string.format(' (last refresh %d min ago)', age) or ''))
-  end
+  -- THE LIST IS TWO GROUPS OF ROWS (24/11): "wasm-agent built-in MCPs", then "User MCPs", a mark and a tool
+  -- count per connector, and one folded row for the connectors that live on other nodes and one for the retired
+  -- entries. `mcp_list` composes the rows - it decides nothing about a connector's state or origin, it reads
+  -- what this file already worked out - and this function is what turns a row into a page link.
+  local plan = mcp_list.plan(view, { state_label = M.state_label })
+  local link_of = {}
   -- A panel stack has a cap (`max_pages`, the client's MAX_VIEWS = 64 for the mid-run snapshot): over it,
   -- the per-tool pages go and each Tools page still names every tool (17/11, work: 72 panels were refused
   -- whole, so mid-run /mcp never showed and was rebuilt at every round).
+  -- `list_only`: the caller prints the list and nothing else (`wa mcp list`, which renders the first
+  -- page as text). Building the 130 pages a full stack holds - every connector's detail, its tools and every
+  -- tool's page - cost 60 ms of the 3.5 s `wa mcp list` for pages that were never read; the rows are the
+  -- same, only the links to them are absent. `--all` and every in-chat walk build the whole stack.
   local total = 1
   for _, entry in ipairs(view.connectors or {}) do total = total + 2 + #(entry.tools or {}) end
   local compact = tonumber(opts.max_pages) ~= nil and total > tonumber(opts.max_pages)
   local index = 1
-  for _, entry in ipairs(view.connectors or {}) do
+  for _, entry in ipairs(opts.list_only and {} or view.connectors or {}) do
     index = index + 1
     local detail_index = index
     index = index + 1
@@ -710,13 +836,90 @@ function M.views(view, opts)
     for tool_number, tool in ipairs(entry.tools or {}) do
       if tool_pages[tool_number] then pages[tool_pages[tool_number]] = M.tool_page(tool, entry, detail_index) end
     end
-    local hint = row_hint(entry)
-    if entry.error and tostring(entry.error) ~= '' then
-      hint = hint .. ' \u{b7} ' .. balloon.fit(tostring(entry.error), 28)
+    -- A connector opens the page it always opened: the detail, with its tools, its state and its actions.
+    link_of[entry.key] = detail_index
+  end
+  -- The folded rows: one page per fold, each a row per connector that would otherwise repeat a name in the
+  -- list above. A row here links to the SAME detail page, so the two spellings of one connector are one
+  -- connector.
+  local fold_page = {}
+  for _, fold in ipairs(opts.list_only and {} or plan.folded) do
+    index = index + 1
+    local options = {}
+    for _, row in ipairs(fold.rows) do
+      options[#options + 1] = { label = row.label, hint = row.hint, page = link_of[row.key] }
     end
-    list.options[#list.options + 1] = {
-      label = tostring(entry.name or entry.key), hint = hint, page = detail_index,
-    }
+    options[#options + 1] = { label = 'Back', hint = 'the list', back = true }
+    -- The fold's own sentence, wrapped: a line that is cut by the renderer ("the same connector on another
+    -- node is not a second...") is the same defect this change removes from the rows.
+    local fold_lines = {}
+    for _, line in ipairs(fold.lines) do push(fold_lines, line) end
+    pages[index] = balloon.page({ title = fold.title, lines = fold_lines, options = options, selected = 1 })
+    -- WHICH KIND OF PAGE THIS IS, as data (mission peer-tools-say-where-they-live): a fold is now one page
+    -- per node (`peers:<node>`), so a reader - the window, a test, a client - can no longer tell a fold from
+    -- a connector's own page by its title, and matching on words was how the tests did it before. `fold`
+    -- names the kind, and the title stays the node's own name.
+    pages[index].fold = fold.kind
+    fold_page[fold.kind] = index
+  end
+  local lines = { plan.lines[1] }
+  if view.read_only then
+    -- The reason, in one row that fits: the guest's own note is a paragraph, and a list is not the place
+    -- for it (it is on the connector's page, in full).
+    lines[#lines + 1] = 'read-only: a master turns a connector on or off'
+  end
+  local list = balloon.page({ title = plan.title, lines = lines, options = {}, selected = 1, numbered = false,
+    hint = 'Enter opens a connector \u{b7} Esc or \u{2190} closes' })
+  pages[1] = list
+  if #(view.connectors or {}) == 0 then
+    list.lines[#list.lines + 1] = 'no MCP servers: none on this node and none shared by another node.'
+  end
+  -- HOW OLD THE PEER HALF IS (25/11). The list never asks another node, so its peer rows are the last
+  -- answer this node kept; the age is the one fact that says whether to trust them, and the verb that
+  -- re-reads them is the CALLER's (`opts.refresh_verb`): the same builder draws a chat balloon and
+  -- `wa mcp list`, and a reader has to be told the spelling their own surface answers to.
+  if view.peers_age then
+    push(list.lines, string.format('other nodes: read %s ago · %s re-reads them',
+      tostring(view.peers_age), tostring(opts.refresh_verb or '/mcp refresh')))
+  elseif view.peers_never then
+    -- The verb is the same one; it is "reads" here because there is nothing yet to re-read.
+    push(list.lines, string.format('other nodes: not read yet · %s reads them',
+      tostring(opts.refresh_verb or '/mcp refresh')))
+  end
+  -- Peers that did not answer the last refresh: one line, not rows posing as connectors.
+  if type(view.peers_silent) == 'table' and #view.peers_silent > 0 then
+    local age = tonumber(view.peers_at) and math.max(0, math.floor(((tonumber(host.now()) or 0) - view.peers_at) / 60)) or nil
+    push(list.lines, 'peers not answering: ' .. table.concat(view.peers_silent, ', ')
+      .. (age and string.format(' (last refresh %d min ago)', age) or ''))
+  end
+  -- One heading per group, in the order `mcp_list` gives them, and the heading row is the first row's:
+  -- an empty group keeps its heading and says why it is empty there, because a heading with nothing under
+  -- it reads as a rendering bug.
+  for _, section in ipairs(plan.sections) do
+    -- An empty group has no row to carry its heading, and a heading with nothing under it reads as a
+    -- rendering bug. So the list says it once, under the count, and the groups that DO have rows keep
+    -- their heading: "1 server" alone would leave a reader wondering whether nothing was added or the
+    -- list simply did not look.
+    if #section.rows == 0 then
+      lines[#lines + 1] = section.group == 'built_in'
+        and 'no built-in MCPs on this node'
+        or 'no user MCPs on this node'
+    end
+    for position, row in ipairs(section.rows) do
+      list.options[#list.options + 1] = {
+        heading = position == 1 and section.heading or nil,
+        label = row.label, hint = row.hint, page = link_of[row.key],
+      }
+    end
+  end
+  for position, fold in ipairs(plan.folded) do
+    -- The row is the words the brief asks for and nothing else: the count of what it hides is IN the label
+    -- ("On other nodes - 2 hidden"), so a hint here would only be a second sentence on a list row.
+    -- The FIRST folded row carries an empty heading: that is the blank row that sets the folds apart from
+    -- the group above them, so "1 retired" and "On other nodes" do not read as connectors of this node
+    -- (Fable, 24/11).
+    list.options[#list.options + 1] = { label = fold.label, page = fold_page[fold.kind],
+      heading = position == 1 and '' or nil }
   end
   return { command = '/mcp', captured_at = host.now and host.now() or os.time(), views = pages, view = view }
 end

@@ -30,14 +30,22 @@ local M = {}
 -- reader (and the row) can tell an answer from an execution.
 M.ACTING = {
   { verb = "update", lines = {
-    "usage: wa update [--check]   update THIS node (tree: the Sentinel deploy; release: the verified bundle)",
-    "       wa update <node> [--commit <sha>] [--binary|--tree|--release] [--reason <text>] [--json]",
+    "usage: wa update [--check] [--detach|--follow]   update THIS node (tree: the Sentinel deploy; release: the verified bundle)",
+    "       wa update <node> [--commit <sha>] [--binary|--tree|--release] [--reason <text>] [--json] [--detach|--follow]",
     "       wa update <node> --status | --rollback | --to <sha> | --pin | --unpin",
-    "  --check is read-only: it says whether this node is behind what an update would install" } },
+    "  --check is read-only: it says whether this node is behind what an update would install",
+    "  --follow follows the install to its end, and is the default; --detach asks and returns at once" } },
   { verb = "land", lines = {
     "usage: wa land --ready | --branches a,b [--dry-run] [--no-deploy]   the landing pipeline, as one machine",
     "       wa land --resume | status [--run <id>] | ready <branch> <sha>   continue, read, or record a READY line",
     "  it merges, gates, pushes, moves main, publishes, deploys and publishes the public channel" } },
+  { verb = "factory", lines = {
+    "usage: wa factory status [--json] [--repo <checkout>]   the five lanes on one screen",
+    "  ship | deploy | release | update | install: each number against its target, what runs, what is stuck",
+    "       wa factory health [--repo <checkout>]   the full suite on the newest main, beside the train;",
+    "  a row a landing turned red is confirmed alone, bisected, and that landing reverted through the queue",
+    "       wa factory measure [--repo <checkout>]   time a fresh install and an update from the public channel",
+    "       wa factory artifact [--repo <checkout>]  build and sign the newest health-green commit (release environment)" } },
   { verb = "release", lines = {
     "usage: wa release cut --run <id> [--resume] [--until <step>] [--no-deploy] [--signer local|<node>]",
     "       wa release trust-key ... --node <peer>   another node's trust set",

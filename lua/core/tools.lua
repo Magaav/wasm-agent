@@ -25,6 +25,10 @@ local web = dofile('lua/core/web.lua')
 local diagnose = dofile("lua/core/diagnose.lua")
 local workspaces = dofile("lua/core/workspaces.lua")
 local resources = dofile("lua/core/resources.lua")
+-- Where a peer should run the call: this node's own mapping of the project, the same path when that
+-- exists there, else that node's default (lua/core/project_map.lua). One owner for the rule, so the
+-- receiving side and this one cannot drift.
+local project_map = dofile("lua/core/project_map.lua")
 -- Hook points around one tool call (docs/HOOKS.md). Declared with the other module dependencies
 -- because both the dispatch wrapper at the bottom of this file and the parallel-bash gate read it.
 local hookslib = dofile("lua/core/hooks.lua")
@@ -93,6 +97,12 @@ local REMOTE_OWN = { node = true, capability = true, args = true }
 -- one of them would ignore it (mission tool-args-honest-and-same-on-peers, mixed-fleet follow-up). Only
 -- what this node learned to send in that mission is named; a capability absent from this table sends
 -- everything, exactly as before.
+-- ONE LOAD, NOT ONE PER CALL: dofile re-executes the file, and asking it inside the bash branch (a 2 000-line
+-- module) is a cost paid on every command - including the one a stop is interrupting.
+local pending_native = dofile('lua/core/codemode_pending.lua')
+-- The code-mode module, loaded ONCE. `fence_wraps` asks it on every dispatch, and asking it with `dofile`
+-- re-executed the whole module per tool call (cost, and module-level state reset each time). Review, 28/11.
+local codemode_lib = dofile('lua/core/codemode.lua')
 local PEER_FIELD_SUPPORT = { bash = { 'stdin' }, operation = { 'stdin' }, grep = { 'context' } }
 local REMOTE_EXAMPLE = '{"node":"<name>","capability":"bash","command":"ls -la"}'
 
@@ -328,6 +338,36 @@ end
 local STDIN_MAX_BYTES = 1048576
 M.STDIN_MAX_BYTES = STDIN_MAX_BYTES
 
+-- THE MEANING OF A FIELD TRAVELS WITH THE FIELD (mission adoption-carries-every-field).
+--
+-- `stdin` and `timeout_seconds` are declared by `bash` AND by `operation`, because a peer that adopts a
+-- bash call with `budget_ms` hands it to `operation start` (lua/core/server.lua, adopt_bash). A rule
+-- written in ONE handler therefore does not reach the other, and the same call ran as a different call -
+-- measured on bd37681f through the real executor: with budget_ms, `stdin = 5` ran `cat` on the adoption
+-- path where the local and peer calls answered `invalid_stdin`, 1048577 bytes were fed to the command
+-- instead of being refused `stdin_too_large`, and `timeout_seconds = 0` ran under the node's 900 s
+-- ceiling instead of answering `invalid_timeout_seconds`. So the rule lives HERE, once, and the bash
+-- handler, the `operation` start arm and the adoption wrapper all ask this function: the name a call
+-- answers is the same name on every route, and a value one route refuses is refused by all of them.
+--
+-- A field that is absent asks nothing: a caller that sends no stdin keeps the null device it always got.
+local function field_refusal(args)
+  if type(args) ~= "table" then return nil end
+  local stdin = args.stdin
+  if stdin ~= nil then
+    if type(stdin) ~= "string" then return { error = "invalid_stdin", effect = "none" } end
+    if #stdin > STDIN_MAX_BYTES then
+      return { error = "stdin_too_large", bytes = #stdin, max_bytes = STDIN_MAX_BYTES, effect = "none" }
+    end
+  end
+  local timeout = args.timeout_seconds
+  if timeout ~= nil and (type(timeout) ~= "number" or timeout % 1 ~= 0 or timeout < 1 or timeout > 86400) then
+    return { error = "invalid_timeout_seconds" }
+  end
+  return nil
+end
+M.field_refusal = field_refusal
+
 -- THE GRAPH IS OFF BY DEFAULT ON EVERY NODE FROM G (docs/GRAPH.md, 23/11). A dormant feature must cost the
 -- model nothing: no catalogue line, no `searchTools` hit, no schema bytes in the prompt. The switch is the
 -- `graph` row of the one feature resolver, so it is `policy.json`'s `features.graph` (live: the resolver
@@ -407,7 +447,15 @@ M.shared = {
     limit = { type = "integer", minimum = 1, maximum = 8 },
     offset = { type = "integer", minimum = 0 },
     snapshot = { type = "string", description = "Carry the returned snapshot when continuing a metadata page." } }),
-  schema("capabilities", "List permitted tools and their current workspace execution limits; permission is not executability.", {}),
+  -- A FILTER, BECAUSE THE LIST IS LONG AND ONE FACT IS SHORT. Measured 25/11: an agent read all 90
+  -- entries to learn one tool's workspace status. With no arguments this answers exactly what it always
+  -- answered (byte for byte - the row that says so is scripts/test-capabilities-filter.lua); with
+  -- `names` or `status` it answers only the entries asked for.
+  schema("capabilities", "List permitted tools and their current workspace execution limits; permission is not executability. With no arguments: the whole catalogue. With names or status: only those entries, so one fact costs one entry instead of ninety.", {
+    names = { type = "array", maxItems = 200, items = { type = "string", maxLength = 128 },
+      description = "Only these tools, by exact name. A name this catalogue does not carry is refused by name, never dropped from the answer." },
+    status = { type = "string", description = "Only the entries whose workspace execution status is this exact word." },
+  }, nil, { additionalProperties = false }),
   -- Fleet knowledge and the fleet's own view (docs/FLEET-OPS.md). Both are looked up on purpose:
   -- nothing from `lessons` is injected into a session, and `fleetview` changes nothing.
   schema("lessons", "Recall or add what this fleet learned the hard way (symptom, cause, fix, rule). Look it up on purpose with action=recall before touching fleet control - the fleetops skill says when - and add one with action=add when a failure would otherwise repeat. Nothing here is injected automatically: an empty recall means these words are not in the store, not that no lesson exists.", {
@@ -424,7 +472,11 @@ M.shared = {
   schema("fleetview", "One read-only call for the whole fabric: every node's online/last_seen, version/commit, health, disk, components and the features they carry, running operations and jobs, and recent incidents from telemetry and lessons. Unknown facts are named in each node's `missing` and left absent - never a zero - so read `missing` before concluding a node is healthy. Changes nothing.", {
     lessons = { type = "boolean", description = "Attach matching lessons to the nodes they name (default true)." } }),
   schema('tool_search','Find tools by keyword, or load an exact list: `query` for keywords, or `names` to load several known tools at once with names=[...] (exact tool names, as many as you need; query="select:a,b,c" is the same request). Each permitted name is loaded and pinned like a keyword hit; a name that is unknown or not permitted comes back in `missing` with the nearest permitted names instead. A tool you already know needs no search: call it with tool_call.',{query={type='string',maxLength=256,description='Keywords. Or "select:a,b,c" - the batch spelling of names.'},names={type='array',minItems=1,items={type='string',maxLength=256},description='Exact tool names to load in one atomic batch (limit does not truncate it); exclusive with query.'},limit={type='integer',minimum=1,maximum=8}},{}),
-  schema('tool_call','Call any permitted tool by `name` with `arguments`. checked=true validates the arguments against its schema first. `calls` runs 1-8 known independent pure reads in one call (serially); `cursor` pages a large batch result.',{name={type='string'},arguments={type='object'},checked={type='boolean'},calls={type='array',minItems=1,maxItems=8,items={type='object',properties={name={type='string'},arguments={type='object'}},required={'name','arguments'}}},cursor={type='string'}}),
+  -- OPEN BY DECLARATION, like `remote`: a parameter written BESIDE the name is moved into the target's
+  -- `arguments` (`tool_call({name="read", path=...})`, one of the shapes the wrapper exists for), so the
+  -- names this schema declares are not the whole set the tool takes - the target's are. Closing it would
+  -- refuse the normalization that answers the weaker models this tool was built for (25/11).
+  schema('tool_call','Call any permitted tool by `name` with `arguments`. checked=true validates the arguments against its schema first. `calls` runs 1-8 known independent pure reads in one call (serially); `cursor` pages a large batch result.',{name={type='string'},arguments={type='object'},checked={type='boolean'},calls={type='array',minItems=1,maxItems=8,items={type='object',properties={name={type='string'},arguments={type='object'}},required={'name','arguments'}}},cursor={type='string'}}, nil, { additionalProperties = true }),
   schema("subagent", "Start and supervise a child agent on a bounded task, with its own context, transcript and a restricted tool profile (`profiles` lists approved ones; a profile only narrows your tools). `start` returns a receipt, not a result: collect with `await` (one bounded wait) or `status`/`result`, stop with `cancel`. Reuse the exact recorded subagent/dispatch or native attempt ID for `status`: one direct lookup, not `list` rediscovery. Never guess or strip a `child:` session name into an ID; if the ID is missing, use `lookup_session` with its `conversation_id`. A placed task in state `unknown` may or may not have arrived: only `reconcile` may retry or cancel it. `session` reads the child's conversation; `message` queues its next turn. `message`, `steer` and `steer_session` require a non-empty `idempotency_key`; reuse it only for the same request.", {
     action = { type = "string", enum = { "start", "status", "list", "lookup_session", "result", "await", "cancel", "reconcile", "profiles", "message", "steer", "steer_session", "steering_status", "session", "events", "fleet" } },
     text = { type = "string", description = "message: queue a follow-up; steer: amend active child; steer_session: amend active main session. Steering fences calls not yet admitted, never undoes in-flight effects." },
@@ -638,14 +690,18 @@ M.admin = {
     params = { type = "object", description = "Values for the spell's declared parameters." },
     binary = { type = "string", description = "For an `upgrade` step: the wa binary to install. Defaults to the step's own value." },
     path = { type = "string", description = "Where to write the plan. Defaults to <state>/spell-plans/<name>.json." } }, { "name" }),
-  schema("remote", "Run a capability on another wasm-agent node (peer). Nodes are discovered by ed25519 key through the rendezvous, so the name or node_id is enough. Put the capability's own parameters at this same level, flat: {\"node\":\"<name>\",\"capability\":\"bash\",\"command\":\"ls\"} or {\"node\":\"<name>\",\"capability\":\"read\",\"path\":\"/etc/hosts\"} or {\"node\":\"<name>\",\"capability\":\"edit\",\"path\":\"...\",\"edits\":[{\"old_text\":\"...\",\"new_text\":\"...\"}]}: an edit there is the edit you know here - exactly-once match, the nearest region on a miss, the read-before-edit fence judged by what this session read on that node - and the change is recorded here, so /undo restores that file there. Text reads work; image results are refused until the node protocol has bounded binary transfer. Inside codemode tools.remote runs the read-only capabilities (read, ls, grep, sessions, session, search_messages, recall, read-only bash ...); effects run here, outside. capability:\"batch\" with calls:[{capability,...},...] runs up to 8 reads in one round trip.", {
+  schema("remote", "Run a capability on another wasm-agent node (peer). Nodes are discovered by ed25519 key through the rendezvous, so the name or node_id is enough. Put the capability's own parameters at this same level, flat: {\"node\":\"<name>\",\"capability\":\"bash\",\"command\":\"ls\"} or {\"node\":\"<name>\",\"capability\":\"read\",\"path\":\"/etc/hosts\"} or {\"node\":\"<name>\",\"capability\":\"edit\",\"path\":\"...\",\"edits\":[{\"old_text\":\"...\",\"new_text\":\"...\"}]}: an edit there is the edit you know here - exactly-once match, the nearest region on a miss, the read-before-edit fence judged by what this session read on that node - and the change is recorded here, so /undo restores that file there. Text reads work. A picture read (png, jpeg, gif, webp, up to 1000000 bytes) returns the picture with this call's result; not inside a calls batch. A whole file moves in one call: capability \"fetch\" brings {path} on that node to {to} here, and \"put\" sends a local {path} to {to} there, answered with the path, bytes and sha256; not inside a calls batch. Inside codemode tools.remote runs the read-only capabilities (read, ls, grep, sessions, session, search_messages, recall, read-only bash ...); effects run here, outside. capability:\"batch\" with calls:[{capability,...},...] runs up to 8 reads in one round trip.", {
     node = { type = "string", description = "Peer name or node_id (the nodes tool lists them)." },
     capability = { type = "string", description = "Tool to run on that node, e.g. bash, read, client, shell." },
     command = { type = "string", description = "For bash/shell: the command." },
     path = { type = "string", description = "For read/ls/write/edit: the path on that node." },
     args = { type = "object", description = "Optional older form: the capability's parameters nested here. Prefer the flat form." },
     calls = { type = "array", minItems = 1, maxItems = 8, description = "With capability \"batch\": 1-8 read-only entries {capability, <its params>} run on the peer in ONE signed round trip, ordered results. Reads, history and read-only bash only.",
-      items = { type = "object", properties = { capability = { type = "string" } }, required = { "capability" } } }
+      -- Each entry carries the CAPABILITY's own parameters beside `capability` (the description above), so
+      -- the entry is open by declaration for the same reason the tool is: a closed item would refuse the
+      -- `path` it exists to forward (25/11, measured on scripts/test-codemode-model-boundary.lua).
+      items = { type = "object", properties = { capability = { type = "string" } }, required = { "capability" },
+        additionalProperties = true } }
     -- This schema does NOT declare the capability's own parameters and cannot: they are the other tool's
     -- (a bash `cwd`, an edit's `edits`, a read's `offset`). Saying so keeps the one argument validator from
     -- refusing a field `remote` is meant to forward - the open declaration is the honest one here, not a
@@ -930,7 +986,7 @@ function M.catalog(role)
       -- results come back through the same pathway.
       local run_tool=dofile('lua/core/raw_code.lua').run_tool_schema()
       list[#list+1]=schema(run_tool.name,run_tool.description,run_tool.schema.properties,run_tool.schema.required)
-      list[#list+1]=schema('codemode','JavaScript sandbox that calls approved native tools: await tools.<name>(args), text(value), return. Preferred for multi-step programmatic work. Connector tools (MCP servers such as mail and WhatsApp, peers) are callable only here; peers are read with tools.remote. searchTools("text"|"*") finds tools (searchTools("select:a,b") adds their schemas). Await every call; effectful calls run serially. A call still running after wait_s (default 60) returns {state:"pending", op}; wait(op | [ops]) resumes it and batches with other calls. No filesystem, network or Node APIs. '..dofile('lua/core/raw_code.lua').BATCHING:gsub('run%(code%)','codemode')..'',{code={type='string'},timeout_ms={type='integer',minimum=1,maximum=300000}},{'code'})
+  -- list[#list+1]=schema('codemode','JavaScript sandbox that calls approved native tools: await tools.<name>(args), text(value), return. Preferred for multi-step programmatic work. Connector tools (MCP servers such as mail and WhatsApp, peers) are callable only here; peers are read with tools.remote. searchTools("text"|"*") finds tools (searchTools("select:a,b") adds their schemas). Await every call; effectful calls run serially. A call still running after wait_s (default 60) returns {state:"pending", op}; wait(op | [ops]) resumes it and batches with other calls. No filesystem, network or Node APIs. '..dofile('lua/core/raw_code.lua').BATCHING:gsub('run%(code%)','codemode')..'',{code={type='string'},timeout_ms={type='integer',minimum=1,maximum=300000}},{'code'})
     end
     for _, item in ipairs(mcp.schemas()) do list[#list+1]=item end
     -- Every online peer's connectors, run on that peer (lua/core/federation.lua). Masters only.
@@ -1083,14 +1139,108 @@ local function shell_quote(value)
   return "'" .. tostring(value or ""):gsub("'", "'\\''") .. "'"
 end
 
+-- THE CALLER'S DIRECTORY GOES WITH A PEER CALL, AS A PROJECT AND NOT AS A PATH (30/11, re-measured on
+-- 4b1b3d31a before anything was written). A peer runs under the synthetic session peer:<node_id>, which has
+-- no worktree and no recorded directory on the RECEIVING node, so its bash or operation starts in whatever
+-- directory that node's serving process happens to be in. Until this change the caller's own absolute path
+-- travelled as cwd plus cwd_source = "caller_session", and on that base BOTH halves were wrong:
+--   * the peer's adoption path answered peer_bash_field_not_adoptable: unknown field cwd_source and ran
+--     NOTHING (lua/core/server.lua adopt_bash forwards only operation start's declared fields), so every
+--     peer bash from a session with a recorded directory was refused on the wire;
+--   * a cwd that exists only on this machine was used as given, the launch failed there, and the operation
+--     layer substituted another directory and ran in it (cwd_substitution, measured).
+-- The caller's directory is still a fact this side has, so it still travels - as the DIRECTORY IT MEANS,
+-- cwd_project, which the peer resolves against its own disk (lua/core/project_map.lua): its mapping of that
+-- project, the same path when it exists there, else its own default, with effective_cwd and cwd_source
+-- saying which one answered. This node's path is never applied to another machine blind, and an explicit
+-- cwd still wins, as given.
+-- Forward declaration: a Lua local is in scope only from its definition, and this file is one chunk, so the
+-- helper below would otherwise call the GLOBAL of that name, which is nil (measured: tools.lua:1097, caught by
+-- scripts/test-federation.lua before this shipped). Assigned right after session_cwd is defined.
+local session_cwd_for_peer
+local function peer_args_with_cwd(memory, ctx, capability, args)
+  if capability ~= "bash" and capability ~= "operation" then return args end
+  if type(args) ~= "table" then return args end
+  -- An explicit cwd is the caller's own answer, and it travels as given: the peer does not second-guess it.
+  if args.cwd ~= nil and args.cwd ~= "" then return args end
+  if args.cwd_project ~= nil and args.cwd_project ~= "" then return args end
+  local cwd = session_cwd_for_peer and session_cwd_for_peer(memory, ctx) or ""
+  local project = project_map.describe(cwd)
+  if not project then return args end
+  local copy = {}
+  for key, value in pairs(args) do copy[key] = value end
+  copy.cwd_project = project
+  return copy
+end
+
 -- The directory this session's tools operate in. "" is the node's own working directory - the
 -- behavior every session had before a session could own a worktree - so an untouched session is
 -- unchanged. `memory` may be nil (a schema-only dispatch), which is why this is guarded.
+-- The session's directory AND where it came from, so a receipt can be honest about it (24/11):
+-- "worktree" (a bound checkout), "run" (the directory its first run was served from) or "node" (nothing
+-- recorded - the node's own directory, which is the old behaviour and now the ONLY case that borrows it).
+local function session_dir(memory, ctx)
+  if not memory or not ctx or not ctx.session_id then return "", "node" end
+  if memory.session_worktree then
+    local ok, path = pcall(memory.session_worktree, ctx.session_id)
+    if ok and type(path) == "string" and path ~= "" then return path, "worktree" end
+  end
+  -- THIS TURN'S OWN DECISION, when the run that is serving it made one (an attended run re-records the
+  -- person's terminal directory, lua/core/agent.lua M.record_run_directory). It travels in the context, so the
+  -- prompt's directory, this answer and the child's cwd are one tree for the length of the turn.
+  if type(ctx.run_dir) == "string" and ctx.run_dir ~= "" then return ctx.run_dir end
+  if memory.session_cwd then
+    local ok, run = pcall(memory.session_cwd, ctx.session_id)
+    if ok and type(run) == "string" and run ~= "" then return run, "run" end
+  end
+  return "", "node"
+end
+
 local function session_cwd(memory, ctx)
-  if not memory or not ctx or not ctx.session_id or not memory.session_worktree then return "" end
-  local ok, path = pcall(memory.session_worktree, ctx.session_id)
-  if not ok or type(path) ~= "string" then return "" end
-  return path
+  if not memory or not ctx or not ctx.session_id then return "" end
+  if memory.session_worktree then
+    local ok, path = pcall(memory.session_worktree, ctx.session_id)
+    if ok and type(path) == "string" and path ~= "" then return path end
+  end
+  -- THE DIRECTORY THE SESSION'S FIRST RUN WAS SERVED FROM (24/11). With no worktree this used to answer
+  -- "" - "the node's own directory" - and the child inherited whatever process served the turn, so the
+  -- same session ran in its mission directory under the CLI and in the canonical checkout when the NODE
+  -- served it (resume after a deploy pause, a wake, a peer's call). Measured by change/worker-write-guard
+  -- (docs/missions/reports/worker-write-guard.md, section 15). A worktree still WINS: a bound checkout is a
+  -- stronger statement than a starting directory.
+  if memory.session_cwd then
+    local ok, run = pcall(memory.session_cwd, ctx.session_id)
+    if ok and type(run) == "string" and run ~= "" then return run end
+  end
+  return ""
+end
+
+-- A SESSION DIRECTORY THAT IS GONE IS REFUSED BY NAME (24/11), never silently replaced. The node's own
+-- directory is not this session's: substituting it is how an operation came to run in the canonical
+-- checkout, and a silent substitution also turns "your worktree was released" into a write in the wrong
+-- tree. Answers nil when there is nothing to refuse (no directory, or it is there).
+session_cwd_for_peer = session_cwd
+
+local function session_cwd_refusal(path)
+  if type(path) ~= "string" or path == "" then return nil end
+  if not host.list_dir then return nil end
+  local ok, raw = pcall(host.list_dir, path)
+  if not ok then return nil end
+  -- Three shapes, each decided explicitly: a table (this host), a JSON string (the shape the workspace
+  -- preflight reads), or something this code does not understand - and an answer it cannot read is NOT
+  -- "gone", because refusing a valid directory is worse than letting the launch fail loudly.
+  local decoded = raw
+  if type(decoded) == "string" then
+    local good
+    good, decoded = pcall(json.decode, raw)
+    if not good then return nil end
+  end
+  if type(decoded) ~= "table" then return nil end
+  if decoded.error == nil then return nil end
+  return { error = "session_cwd_gone", cwd = path, cwd_source = "session_run", effect = "none",
+    note = "this session's directory (" .. path .. ") is not there any more, so nothing was started. The node "
+      .. "does not substitute its own directory for a session's: bind a worktree (session_worktree) or pass "
+      .. "cwd explicitly." }
 end
 
 -- Resolve a tool path against the session's directory. An absolute path is left alone; a relative
@@ -1310,14 +1460,37 @@ local function required_workspace_error(memory, ctx, name, args)
   return nil
 end
 
-local function launch_cwd(memory, ctx, requested)
+-- The launch sources a PEER may state about a directory it resolved itself (mission
+-- remote-bash-runs-in-the-project, point 2): its own mapping of the caller's project, or the same path that
+-- exists on it. Anything else a caller sends by that name is not a source this node knows, and is recorded as
+-- the plain fact - the caller chose the directory - which is what explicit has always meant. caller_session
+-- stays for an OLDER caller that still sends its absolute path with its own name on it.
+local ASKED_CWD_SOURCE = { caller_session = true, project_map = true, project_path = true }
+
+local function launch_cwd(memory, ctx, requested, asked_source)
   local workspace = memory and ctx.session_id and memory.session_workspace and memory.session_workspace(ctx.session_id)
   -- `session` is not a launch detail: it is WHOSE work this is. The operation record carries it, so the
   -- shell an agent starts belongs to the session that asked and to no other (session isolation,
   -- findings 1 and 2). An empty value stays empty - a call nobody names is nobody's.
-  return {requested=requested or "", source=(requested and requested~="") and "explicit" or
-    ((session_cwd(memory,ctx) or "")~="" and "session_workspace" or "node"),
-    required=workspace and workspace.required == true or false, session=(ctx and ctx.session_id) or ""}
+  -- THE SOURCE IS A FACT, NOT A GUESS (24/11): explicit | caller_session (a peer's directory travelled with
+  -- the call) | session_workspace | session_run (the directory the session's first run was served from) |
+  -- node (nothing recorded - the node's own directory, the only case that borrows it).
+  local source
+  if requested ~= nil and requested ~= "" then
+    local asked = tostring(asked_source or "")
+    source = ASKED_CWD_SOURCE[asked] and asked or "explicit"
+  else
+    local _, from = session_dir(memory, ctx)
+    source = (from == "worktree") and "session_workspace" or (from == "run") and "session_run" or "node"
+  end
+  -- WHERE THE OWNER WRITES HOW A STOP ENDED (30/11). A script's call lives in its code-mode scope's index, and its stop
+  -- answers within STOP_CONFIRM_MS; past that (a loaded machine) the record said "not confirmed" for ever, because only
+  -- the native bash call named a file for the owner's facts. Every call started inside a scope now names it, so how
+  -- the group ended is recorded by the one process that saw it, however late. (The native call sets its own below.)
+  local scope = ctx and type(ctx.pending_scope) == "string" and ctx.pending_scope ~= "" and ctx.pending_scope or nil
+  return {requested=requested or "", source=source,
+    required=workspace and workspace.required == true or false, session=(ctx and ctx.session_id) or "",
+    stop_record=scope and pending_native.stop_record_path(scope) or nil}
 end
 
 local function run(command, timeout_seconds, cwd, provenance, stdin)
@@ -1428,6 +1601,10 @@ local function remote_batch(memory, args, role, ctx)
     local params = {}
     if type(entry.args) == "table" then for key, value in pairs(entry.args) do params[key] = value end end
     for key, value in pairs(entry) do if key ~= "capability" and key ~= "args" then params[key] = value end end
+    -- THE PROJECT TRAVELS IN A BATCH TOO (mission remote-bash-runs-in-the-project, point 3): a read-only
+    -- command inside the project is a read here and on the peer, and it needs the same directory on both
+    -- sides. Resolved per entry and sent with it, so eight reads stay ONE hop rather than becoming eight.
+    params = peer_args_with_cwd(memory, ctx, entry.capability, params)
     if entry.capability == "remote" or entry.capability == "batch" then return { error = "remote_cannot_recurse", index = index, effect = "none" } end
     local fenced = M.remote_read_refusal(entry.capability, params)
     if fenced then fenced.index = index; return fenced end
@@ -1437,7 +1614,7 @@ local function remote_batch(memory, args, role, ctx)
   if not node then return { error = "unknown_node:" .. tostring(args.node), online_nodes = online_nodes(), effect = "none" } end
   local function one(entry)
     if node.local_node then return M.dispatch(memory, entry.capability, entry.args, role, ctx) end
-    return nodeslib.remote_call(node.node_id or args.node, entry.capability, entry.args)
+    return nodeslib.remote_call(node.node_id or args.node, entry.capability, peer_args_with_cwd(memory, ctx, entry.capability, entry.args))
   end
   local results, round_trips, fallback = {}, 0, nil
   if node.local_node then
@@ -1467,8 +1644,29 @@ local function remote_batch(memory, args, role, ctx)
   local failed = 0
   for index, entry in ipairs(entries) do
     local value = results[index]
-    if carries_local_images(value) then
-      value = { error = "remote_image_transport_unsupported", capability = entry.capability }; results[index] = value
+    -- A picture that a peer sent as BYTES (image_data) is refused here too: a batch never asked for
+    -- bytes (`image_bytes` is a single call's field), and adopting one into an entry with no image
+    -- message to ride on would put a megabyte of base64 in the script's JSON. A peer that answers it
+    -- anyway gets the same named refusal rather than a leak.
+    local sent_bytes = type(value) == "table" and type(value.image_data) == "table"
+    if carries_local_images(value) or sent_bytes then
+      -- A PICTURE DOES NOT TRAVEL IN A BATCH (mission run-images-two-node, item 2). One call carries one
+      -- picture because the picture rides out with THAT call's own result (lua/core/remote_image.lua: the
+      -- caller verifies the digest the peer named, stores the bytes here, and hands the pipeline this
+      -- node's own reference). Eight ordered text entries have no such place, and the answer must never
+      -- be a path on the other machine - so the entry is refused BY NAME and the refusal says the one
+      -- form that works, with this node and this path in it, instead of leaving the model to guess.
+      local path = tostring(entry.args and entry.args.path or "")
+      local name = tostring((value._images or {})[1] and (value._images[1].name or value._images[1].sha256) or "image")
+      value = { error = "remote_image_batch_unsupported", capability = entry.capability, node = node.name,
+        path = path, image = name,
+        note = "The picture " .. name .. " on " .. tostring(node.name) .. " was not sent: a calls batch "
+          .. "carries text only (1-8 reads in one signed round trip). Read it as its own call - "
+          .. "tools.remote({node:\"" .. tostring(node.name) .. "\",capability:\"read\",path:\"" .. path
+          .. "\"}) - and the picture arrives with that call result, up to 1000000 bytes.",
+        fix = 'send {"node":"' .. tostring(node.name) .. '","capability":"read","path":"' .. path
+          .. '"} as its own remote call, not as an entry of calls' }
+      results[index] = value
     end
     if type(value) ~= "table" or value.error or value.ok == false then failed = failed + 1 end
     -- A page read in a BATCH was still served to this session (mission remote-edit-first-class). Without
@@ -1601,6 +1799,17 @@ function M.written_body(path, content, read_back)
       .. 'does not report success.' }
 end
 
+-- Whether the code-mode fence turns this call into a one-line script. Named, so a test can ask it without
+-- dispatching anything: `run` and `codemode` are the code-mode door ITSELF and must not be wrapped - a run
+-- call wrapped in a script makes the script call `tools.run`, which drove the same script a second time
+-- (measured 28/11: two sessions, two component opens, ~44 ms of guest work per call).
+local function fence_wraps(name, ctx)
+  if name == nil then return false end
+  return codemode_policy.enforced(ctx) and not (ctx and ctx.codemode_nested)
+    and not codemode_lib.DIRECT_ONLY[name]
+end
+M.fence_wraps = fence_wraps
+
 function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
   args = args or {}
   local requested_cwd = args.cwd
@@ -1650,9 +1859,12 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
   -- any other script member only when the call is the model's own (`tool_call_id` + `tool_call_name`, set
   -- by the tool loop; a facade's inner calls share the ctx but not the name),
   -- so an internal or peer caller keeps the answer shape it was built on. DIRECT_ONLY stays direct.
-  if codemode_policy.enforced(ctx) and not ctx.codemode_nested and name ~= 'codemode' then
+  -- `DIRECT_ONLY` is checked HERE, not only in the branch below: a tool the table names is never a script
+  -- step, and `run` is the code-mode door itself - wrapping it made the script call `tools.run`, which drove
+  -- the same script a second time (measured 28/11: two sessions, two component opens, per call).
+  if fence_wraps(name, ctx) then
     local wrap = codemode_policy.connector(name)
-    if not wrap and ctx.tool_call_id ~= nil and ctx.tool_call_name == name and not dofile('lua/core/codemode.lua').DIRECT_ONLY[name] then
+    if not wrap and ctx.tool_call_id ~= nil and ctx.tool_call_name == name and not codemode_lib.DIRECT_ONLY[name] then
       for _, schema in ipairs(M.all(role, ctx)) do
         if schema['function'] and schema['function'].name == name then wrap = true; break end
       end
@@ -1739,8 +1951,16 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     local scope=''
     if args.calls~=nil or args.cursor~=nil then
       local workspace=memory and ctx.session_id and memory.session_workspace and memory.session_workspace(ctx.session_id) or nil
+      -- THE SCOPE IS WHO, NOT WHERE (red on main, 24/11). This hash used to include the session's working
+      -- directory, and a session's directory can now legitimately CHANGE while it runs: the first run of a
+      -- session RECORDS it (lua/core/agent.lua, M.record_run_directory), so a cursor issued before the first
+      -- run and resumed after it computed a different hash and answered
+      -- `batch_cursor_scope_changed` to a session that had done nothing wrong (measured:
+      -- scripts/test-codemode-model-boundary.lua, "the cached continuation answers after the live files
+      -- changed"). The identity that matters is the session and its workspace binding; the retained page is
+      -- absolute content, so resuming it from another directory discloses nothing new.
       scope=host.sha256(json.encode({kind='routed_read_batch',user=ctx.user_id or user_id,role=role,
-        session=ctx.session_id or '',cwd=memory and session_cwd(memory,ctx) or platform.cwd(),workspace=workspace,profile=ctx.subagent and ctx.subagent.allowed or nil}))
+        session=ctx.session_id or '',workspace=workspace,profile=ctx.subagent and ctx.subagent.allowed or nil}))
     end
     return dofile('lua/core/routed_calls.lua').invoke(routed_catalog() or M.all(role),args,ctx,scope,function(target,parameters,fragment)
       local original=ctx.tool_arguments_json;ctx.tool_arguments_json=fragment
@@ -1894,12 +2114,31 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     args.session = grant.session or ""
     args.node_scope = grant.node == true
     if args.action == "start" then
+      -- THE FIELDS' RULE IS THE ONE `bash` APPLIES (field_refusal above), because an ADOPTED bash call
+      -- lands on this arm (lua/core/server.lua adopt_bash). A caller that reached this path with a value the
+      -- local call refuses - a non-text stdin, more text than the schema declares, an invalid
+      -- timeout_seconds - used to launch the command anyway (measured on bd37681f: stdin = 5 and 1048577
+      -- bytes both ran), which is a refusal turned into a run.
+      local refused_fields = field_refusal(args)
+      if refused_fields then return refused_fields end
       -- An explicit start is backgrounded by definition - the caller gets a receipt and moves on - so
       -- it runs at low CPU priority unless a caller that DOES wait for a while says otherwise
       -- (18/11 round 2, finding 9).
       if args.background == nil then args.background = true end
-      args._launch_cwd = cwd_provenance or launch_cwd(memory,ctx,requested_cwd)
-      if args.cwd == nil or args.cwd == "" then args.cwd = session_cwd(memory,ctx) end
+      args._launch_cwd = cwd_provenance or launch_cwd(memory,ctx,requested_cwd,args.cwd_source)
+      args.cwd_source = nil
+      -- IT WAS READ ON THE LINE ABOVE, so it is not a field of the launch: the runner refuses an unknown
+      -- start field by name (rust/wa-operations-runner, operation_unknown_field) and cwd_source is not one -
+      -- MEASURED, the first version of this change answered "operation_unknown_field: cwd_source" and
+      -- launched nothing. The provenance travels in _launch_cwd, which the runner does read.
+      if args.cwd == nil or args.cwd == "" then
+        local from_session = session_cwd(memory,ctx)
+        -- Same rule as `bash`: a session directory that is gone refuses the start by name instead of
+        -- launching the operation in the node's own directory (24/11).
+        local gone = session_cwd_refusal(from_session)
+        if gone then return gone end
+        args.cwd = from_session
+      end
       -- The same two walls `bash` has had since the 11/11 home wipe: the text is refused before
       -- anything is launched, and the shell runs a command whose resolved targets refuse too. This
       -- path had neither - `host.exec` is wrapped by `path_guard.install`, `operation start` was not -
@@ -1917,6 +2156,30 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     local ok, raw = pcall(host.operation, args.action or "status", json.encode(args))
     if not ok then return {error=tostring(raw)} end
     local answer = json.decode(raw)
+    -- A STATUS OF A RUNNING OPERATION WAITS, IT DOES NOT SNAP (28/11, waiting-costs-no-turns).
+    -- MEASURED: `status wait_ms=5000` on a running operation answered in 30 ms and ignored the budget, while `wait`
+    -- on the same operation blocked 2.75 s until it settled, so knowing how a long job was doing cost one WHOLE MODEL
+    -- TURN per look (ledger, 2 days: 59 of 6,917 rounds; 0.92% of tokens).
+    --
+    -- NO BUDGET IS WRITTEN HERE (law 17). "How long may this wait" has one owner - lua/core/codemode_pending.lua,
+    -- DEFAULT_WAIT_S with its MAX_WAIT_S ceiling - and this branch spends that owner's budget through its waiter. The
+    -- caller's own wait_ms is passed through and clamped by the owner; nothing is read from the environment, because a
+    -- product whose wait can be set by an env var has two owners again.
+    do
+      local act = tostring(args.action or "")
+      local state = type(answer) == "table" and tostring(answer.state or "") or ""
+      local running = (state == "running" or state == "accepted" or state == "pending" or state == "queued")
+      local opid = answer.operation_id or args.id
+      if act == "status" and running and opid then
+        local pending = dofile("lua/core/codemode_pending.lua")
+        local asked_s = tonumber(args.wait_ms)
+        if asked_s ~= nil then asked_s = asked_s / 1000 end
+        local settled = pending.wait_for_settle(function(step)
+          return M.dispatch(memory, "operation", step, role, ctx)
+        end, opid, asked_s)
+        if type(settled) == "table" and settled.error == nil then answer = settled end
+      end
+    end
     -- A command that just SETTLED may have removed a file this run wrote: the record is where the
     -- card's lines come from (announce_gone above). One flag read per recorded file per poll, and only
     -- after a settle, so the display costs a reader nothing until there is something to show.
@@ -2098,12 +2361,65 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       if not ok then error(value) end;return value
     end,execution)
   elseif name == "capabilities" then
-    local list,execution={},{}
+    -- THE WHOLE CATALOGUE, DESCRIBED ONCE. A filter selects from THESE entries; it never describes a
+    -- subset of its own, so a filtered answer and the unfiltered one cannot disagree about an entry.
+    local whole,execution={},{}
     local describe,workspace=M.discovery_execution(memory,ctx)
     for _,item in ipairs(routed_catalog() or M.all(role)) do
-      local tool=item['function'].name;list[#list+1]=tool;execution[tool]=describe(tool)
+      local tool=item['function'].name;whole[#whole+1]=tool;execution[tool]=describe(tool)
     end
-    return {role=role,capabilities=list,execution=execution,workspace=workspace,
+    -- ONE FACT SHOULD NOT COST NINETY ENTRIES (25/11: an agent read all 90 to learn one tool's workspace
+    -- status). `names` and `status` narrow the answer to the entries asked for, and neither of them
+    -- narrows it silently: a name this catalogue does not carry, a status word no entry carries, or an
+    -- empty names array is REFUSED by name rather than answered with a list that would read as "there
+    -- are no such tools". The order is the catalogue's own, and no arguments answers exactly what this
+    -- tool answered before the filter existed - same keys, same order, same bytes.
+    local asked_names,asked_status=args.names,args.status
+    local wanted
+    if asked_names~=nil then
+      if type(asked_names)~='table' or asked_names[1]==nil then
+        return {error='capabilities_names_required',received=type(asked_names),effect='none',
+          note='`names` is a non-empty array of exact tool names; omit it to ask for the whole catalogue.'}
+      end
+      local unknown={};wanted={}
+      for _,asked in ipairs(asked_names) do
+        local wanted_name=tostring(asked)
+        if execution[wanted_name]~=nil then wanted[wanted_name]=true else unknown[#unknown+1]=wanted_name end
+      end
+      if #unknown>0 then
+        table.sort(unknown)
+        return {error='unknown_capability',unknown=unknown,role=role,effect='none',
+          note='Nothing is listed: a name this catalogue does not carry is named here rather than dropped from an answer that would look complete. searchTools finds a tool by what it does.'}
+      end
+    end
+    if asked_status~=nil then
+      if type(asked_status)~='string' then
+        return {error='capabilities_status_required',received=type(asked_status),effect='none',
+          note='`status` is one workspace execution status word; omit it to ask for every entry.'}
+      end
+      local present={}
+      for _,tool in ipairs(whole) do present[execution[tool].status]=true end
+      if not present[asked_status] then
+        local accepted={}
+        for word in pairs(present) do accepted[#accepted+1]=word end
+        table.sort(accepted)
+        return {error='unknown_capability_status',requested=asked_status,accepted=accepted,effect='none',
+          note='`status` is one of the workspace execution statuses this catalogue carries; accept is the list, and no arguments is every entry.'}
+      end
+    end
+    if wanted==nil and asked_status==nil then
+      return {role=role,capabilities=whole,execution=execution,workspace=workspace,
+        note='Permitted catalogue, not an execution guarantee. Inspect workspace status before invocation; native permissions, arguments, profile and effect checks remain authoritative.'}
+    end
+    local list,kept={},{}
+    for _,tool in ipairs(whole) do
+      if (wanted==nil or wanted[tool]) and (asked_status==nil or execution[tool].status==asked_status) then
+        list[#list+1]=tool;kept[tool]=execution[tool]
+      end
+    end
+    return {role=role,capabilities=list,execution=kept,workspace=workspace,
+      filter={names=wanted~=nil and asked_names or nil,status=asked_status,matched=#list,total=#whole,
+        note='Only the entries the filter names are listed; capabilities() with no arguments is the whole catalogue.'},
       note='Permitted catalogue, not an execution guarantee. Inspect workspace status before invocation; native permissions, arguments, profile and effect checks remain authoritative.'}
   elseif name == "subagent" then
     -- One Lua facade for the model and for the HTTP control route; the owner is
@@ -2129,24 +2445,36 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     end
     return result
   elseif name == "bash" then
+    -- ESC STOPS WHAT THE TURN STARTED, WHATEVER DOOR STARTED IT (decision (a), 27/11). The record is opened HERE,
+    -- at the top of the branch, before anything can return early: the reader's own bash is the same command in the
+    -- same process group as a script's, so it belongs in the same pending store. It is pcall'd - a record that
+    -- cannot be written must never cost the command.
+    local native_handle = nil
+    if ctx.native_tool_call == true and pending_native then
+      local ok_open, opened = pcall(pending_native.native_open,
+        'native:' .. tostring(ctx.session_id or 'session'), 'bash', args, false)
+      native_handle = ok_open and opened or nil
+    end
     if not args.command or args.command == "" then return { error = "command_required" } end
+    -- The bytes the command reads and the deadline it runs under are judged by the ONE rule above
+    -- (field_refusal), never by a copy: refused by name above the bound, never clipped, because a command
+    -- given half its input hangs or writes the wrong thing and the caller has to know which happened - and
+    -- the same answer has to come back whether the call runs here or is adopted into an operation.
+    local refused_fields = field_refusal(args)
+    if refused_fields then return refused_fields end
     local timeout = args.timeout_seconds
-    if timeout ~= nil and (type(timeout) ~= "number" or timeout % 1 ~= 0 or timeout < 1 or timeout > 86400) then
-      return { error = "invalid_timeout_seconds" }
-    end
-    -- The bytes the command reads. Refused by name above the bound, never clipped: a command given half its
-    -- input is a command that hangs or writes the wrong thing, and the caller has to know which happened.
     local stdin = args.stdin
-    if stdin ~= nil then
-      if type(stdin) ~= "string" then return { error = "invalid_stdin", effect = "none" } end
-      if #stdin > STDIN_MAX_BYTES then
-        return { error = "stdin_too_large", bytes = #stdin, max_bytes = STDIN_MAX_BYTES, effect = "none" }
-      end
-    end
     -- An explicit `args.cwd` still wins; a session's worktree is the default, and "" keeps the
     -- node's own cwd.
     local cwd = args.cwd
-    if cwd == nil or cwd == "" then cwd = session_cwd(memory, ctx) end
+    local cwd_from_session = false
+    if cwd == nil or cwd == "" then cwd = session_cwd(memory, ctx); cwd_from_session = true end
+    -- A directory the session recorded that is GONE is refused here, before anything runs: a shell in the
+    -- node's checkout is the defect this guard exists for (24/11).
+    if cwd_from_session then
+      local gone = session_cwd_refusal(cwd)
+      if gone then return gone end
+    end
     -- A common `git commit` path gets a bounded, opt-in pre-commit review. The first
     -- attempt with unread leads returns them without executing the command. A repeated
     -- attempt on the same patch is allowed so a false positive cannot trap the agent;
@@ -2175,9 +2503,13 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
         -- Low CPU priority is for work nobody is waiting for (18/11 round 2, finding 9): the code-mode
         -- pending layer says whether this call is backgrounded, and a call the script is actively
         -- awaiting keeps the node's own priority.
-        background = ctx.background_operation == true }, role, ctx, launch_cwd(memory,ctx,requested_cwd), true)
+        background = ctx.background_operation == true }, role, ctx,
+        launch_cwd(memory,ctx,requested_cwd,args.cwd_source), true)
     end
-    local provenance = launch_cwd(memory,ctx,requested_cwd)
+    -- The same asked-source rule operation start uses: a directory the RECEIVING node resolved for a peer
+    -- call (project_map / project_path) is what this answer must say, not the generic explicit that
+    -- would read as if the caller had chosen the path itself (mission remote-bash-runs-in-the-project).
+    local provenance = launch_cwd(memory,ctx,requested_cwd,args.cwd_source)
     -- The name the reader knows this call by, for the session-status-content row while the command
     -- runs (docs/TOOL-PROGRESS.md). A label the host draws; it is not a policy fact.
     provenance.tool = "bash"
@@ -2196,7 +2528,59 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       watched = bash_changes.before(cwd,
         ctx.read_only_command and ctx.read_only_command(args.command) or nil)
     end
-    local result = run(args.command, timeout, cwd, provenance, stdin)
+    -- ESC STOPS WHAT THE TURN STARTED, WHATEVER DOOR STARTED IT (decision (a), 27/11). The reader's own `bash`
+    -- is the same command, in the same process group, as a script's - but only the script's was registered in
+    -- the pending store, so its stop wrote no record and the line "stopped: <command>" had nowhere to come
+    -- from. The call is opened in the SAME index here, and settled with the stop facts the operations layer
+    -- reports for it (never a value invented in Lua). A script's nested bash is already inside that index, so
+    -- it is not opened twice.
+    local native_handle = nil
+    if ctx.native_tool_call == true then
+      -- A failure here must never cost the command: the record is best effort, the work is not.
+      local ok_open, opened = pcall(pending_native.native_open, 'native:' .. tostring(ctx.session_id or 'session'), 'bash', args, false)
+      native_handle = ok_open and opened or nil
+      -- AND WHERE THE RUNNER PUTS WHAT IT SAW (28/11): the operations layer is the one owner that observes
+      -- the stop, so the call names the file it writes its facts to. The caller's answer never waits for it.
+      if native_handle ~= nil then
+        provenance.stop_record = pending_native.stop_record_path('native:' .. tostring(ctx.session_id or 'session'))
+      end
+
+    end
+    local started_at = host.now()
+    -- A STOP ABORTS run() ITSELF, so a plain call never comes back and the record was left saying "running" for
+    -- ever (measured 27/11: every scenario's record was state=running, stop=null). The call is caught here so the
+    -- record is closed on BOTH paths - the command's own answer, and the stop that ends it early - and then the
+    -- raise goes on exactly as before.
+    local ok_run, result = pcall(run, args.command, timeout, cwd, provenance, stdin)
+    if native_handle then
+      local cancelled = type(result) == 'table'
+        and (result.cancelled == true or result.stopped == true or result.stop ~= nil
+          or tostring(result.error or ''):find('cancel', 1, true) ~= nil)
+      local note = pending_native.native_settle(native_handle,
+        function(n, a) return M.dispatch(memory, n, a, role, ctx) end,
+        { operation_id = type(result) == 'table' and result.operation_id or nil,
+          cancelled = cancelled or (not ok_run and tostring(result):find('cancel', 1, true) ~= nil),
+          stop = type(result) == 'table' and result.stop or nil,
+          signal = type(result) == 'table' and result.signal or nil,
+          survivors = type(result) == 'table' and result.survivors or nil,
+          after_s = 0 })
+      if note ~= nil then ctx.stop_notice = note end
+    end
+    if not ok_run then error(result, 0) end
+    if native_handle then
+      local cancelled = type(result) == 'table'
+        and (result.cancelled == true or result.stopped == true or result.stop ~= nil
+          or tostring(result.error or ''):find('cancel', 1, true) ~= nil)
+      local note = pending_native.native_settle(native_handle,
+        function(n, a) return M.dispatch(memory, n, a, role, ctx) end,
+        { operation_id = type(result) == 'table' and result.operation_id or nil,
+          cancelled = cancelled,
+          stop = type(result) == 'table' and result.stop or nil,
+          signal = type(result) == 'table' and result.signal or nil,
+          survivors = type(result) == 'table' and result.survivors or nil,
+          after_s = host.now() - started_at })
+      if note ~= nil then ctx.stop_notice = note end
+    end
     -- The phase breakdown is AGGREGATE EVIDENCE, not context: it leaves the answer a caller receives
     -- (lua/core/bash_result.lua) and the agent records it on this call's tool span from here
     -- (lua/core/agent.lua, tool_output.execution_timing), so the numbers are neither lost nor spent on
@@ -2300,6 +2684,10 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     if before == nil then
       before = (host.path_kind and host.path_kind(path) == "file") and false or ""
     end
+    -- What this session was shown of the file gates a whole-file write as it gates an edit (23/11:
+    -- a page written back over the file it was cut from destroyed 281 424 bytes and answered ok:true).
+    local partial = file_tools.write_page_problem(ctx and ctx.session_id, path, before, args.content or "")
+    if partial then return on_this_node(partial) end
     local verified
     local ok = host.write_file and host.write_file(path, args.content or "")
     if ok then
@@ -2651,6 +3039,66 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       return { error = "unknown_node:" .. tostring(call.node), online_nodes = online_nodes(),
         note = "No peer is named " .. tostring(call.node) .. ". Use one of online_nodes (or a node_id from the nodes tool)." }
     end
+    -- ONE TRANSFER, ANY FILE, EITHER DIRECTION (mission files-move-between-nodes, item 1).
+    -- `fetch` brings a file from that node HERE and `put` sends this node's file THERE, as one call:
+    -- `lua/core/remote_transfer.lua` owns the pieces, the digests, the resume and the rename, and the
+    -- pieces are ordinary signed peer calls (`fetch_chunk`/`put_chunk`), so no new port and no new
+    -- trust is involved. An effect on a filesystem, so it never travels in a `calls` batch.
+    --
+    -- WHICH PATH IS THIS NODE'S: a `fetch`'s `to` is a path HERE and is resolved as every local path
+    -- is (this session's working directory, then the fence); a `put`'s `path` is the local one, while
+    -- its `to` names a path on the PEER and the transfer refuses a relative one there. A call
+    -- addressed to this node runs the same two capabilities in process - identical rules, no wire.
+    if call.capability == "fetch" or call.capability == "put" then
+      -- The name this call uses for the peer, computed HERE because the branch sits above the point
+      -- the ordinary path computes it (`target` below): a transfer that called remote_call(nil, ...)
+      -- answered unknown_node:nil (measured 24/11 in the two-node row).
+      -- THE NODE ID, not the display name: two nodes may carry the same name (a scratch pair takes the
+      -- machine's own name when neither home set one, and this row met exactly that: peer "wt" resolved
+      -- back to "wt" here and the mount refused self_call). An id is the one name a call cannot get wrong.
+      local peer_name = node.node_id or node.name
+      local transfer = dofile('lua/core/remote_transfer.lua')
+      local asked = {}
+      for key, value in pairs(type(call.args) == "table" and call.args or {}) do asked[key] = value end
+      if call.capability == "fetch" then
+        local named = asked.to
+        if type(named) ~= "string" or named == "" then
+          -- No `to`: the file keeps its own name in this session's working directory.
+          local base = type(asked.path) == "string" and asked.path:match("([^/\\]+)$") or nil
+          named = base
+        end
+        if type(named) ~= "string" or named == "" then
+          return { error = "transfer_destination_required", capability = "fetch", path = asked.path,
+            note = "name where the file lands on THIS node: {capability:\"fetch\", path:\"/there/x\", to:\"x\"}." }
+        end
+        asked.to = resolve_path(memory, ctx, named)
+      else
+        asked.path = resolve_path(memory, ctx, asked.path)
+      end
+      -- THIS NODE'S half is guarded as the tool it stands for (orchestrator's read, 30/11): a fetch WRITES its
+      -- `to` here (and may overwrite it), a put READS its `path` here. Without this, a fetch could replace
+      -- connector code or a key file and a put could send the vault to a peer - the peer halves were guarded,
+      -- this node's were not.
+      do
+        local guard = dofile('lua/core/secret_guard.lua')
+        local denied = call.capability == "fetch" and guard.check("write", { path = asked.to })
+          or (call.capability == "put" and guard.check("read", { path = asked.path })) or nil
+        if denied then return denied end
+      end
+      local options = { overwrite = asked.overwrite == true }
+      if node.local_node then
+        -- Addressed to THIS node: served in process by the same two capabilities, so the guards,
+        -- the policy, the resume and the refusals are the ones a peer meets, and no byte crosses a wire
+        -- only to come back.
+        local transport = { remote_call = function(_, capability, piece)
+          local module = dofile('lua/core/remote_transfer.lua')
+          if capability == "fetch_chunk" then return module.serve_fetch(piece) end
+          return module.serve_put(piece)
+        end }
+        return transfer[call.capability](peer_name, asked.path, asked.to, options, transport)
+      end
+      return transfer[call.capability](peer_name, asked.path, asked.to, options)
+    end
     -- What the peer must know about this SESSION, not about the answer: the page of a file it was
     -- served there, and that it wants the before/after text of a change back. Both travel in the signed
     -- body (nodes.lua M.remote_call options) and never in `args`, which is the model's own text.
@@ -2689,6 +3137,16 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
         local snapshot = file_tools.page_snapshot(ctx.session_id, call.args.path, target)
         options.read_pages = { record = snapshot or false }
       end
+    elseif not node.local_node and call.capability == "bash" and type(ctx) == "table"
+        and ctx.watch_changes == true then
+      -- THE FILES A PEER'S COMMAND CHANGED, ASKED FOR (mission run-images-two-node, item 5). The
+      -- caller's branch below turns a `changes` list into one row per file, and the peer's bash branch
+      -- answers that list to a caller that asked - but nothing ever asked on a real call: the option was
+      -- set for edit and write only, so a `bash` on a peer came back without it and the reader saw no row
+      -- at all (measured in a pty on a scratch pair, 24/11: the command created the file, the answer was
+      -- `exit 0`, and no card was drawn). A session that watches its changes asks; a bare dispatch, a
+      -- script and a peer call from another node do not, so nobody pays for a list nobody draws.
+      options = { record_change = true }
     end
     local result
     if node.local_node then
@@ -2719,12 +3177,33 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
         -- answers exactly what it answered before, and the refusal below is unchanged (an old node keeps
         -- working; nothing is assumed about the peer's build).
         local sent = call.capability == "read" and dofile('lua/core/remote_image.lua').request(call.args) or call.args
-        result=nodeslib.remote_call(call.node, call.capability, sent, options)
+        result=nodeslib.remote_call(call.node, call.capability, peer_args_with_cwd(memory, ctx, call.capability, sent), options)
       end
       if type(result) == "table" and REMOTE_REFUSALS[result.error] then
         result.online_nodes = online_nodes()
         result.next = REMOTE_REFUSALS[result.error]
       end
+    end
+    -- A MEDIA FILE A PEER PRODUCED LANDS HERE (mission files-move-between-nodes, item 5).
+    -- `mcp_whatsapp_download` writes the decrypted media on the node that runs the account and answers a
+    -- PATH - a path on the wrong machine, which is what a caller here could not open
+    -- (whatsapp-transcription-works item e). The file is brought with the node transfer, checked against
+    -- the bytes that arrived, and the answer names THIS node's copy; the peer's own path travels as
+    -- `remote_path` so nothing is lost. A download that did not travel is the transfer's own refusal,
+    -- never a path to another machine.
+    if not node.local_node and call.capability == "mcp_whatsapp_download" and type(result) == "table"
+        and result.error == nil and type(result.path) == "string" and result.path ~= "" then
+      local transfer = dofile('lua/core/remote_transfer.lua')
+      local name = tostring(result.filename or result.path:match("[^/]+$") or "download")
+      local to = resolve_path(memory, ctx, name)
+      local moved = transfer.fetch(node.node_id or node.name, result.path, to, {})
+      if type(moved) ~= "table" or moved.ok ~= true then return moved end
+      result.remote_path, result.path = result.path, to
+      result.sha256 = moved.sha256
+      result.bytes = moved.bytes
+      result.fetched = { calls = moved.calls, ms = moved.ms, resumed_from = moved.resumed_from }
+      result.note = "the media was written on that node and brought here by one transfer: this path is "
+        .. "the copy on THIS node"
     end
     -- A file this call changed on ANOTHER node (Victor 22/11: every create/edit has to be visible). The
     -- peer's answer carries no text this node could draw - an edit's digests address the PEER's store -
@@ -2774,8 +3253,12 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     -- wrong machine, and naming an adopted picture "on the wrong machine" would refuse the very transfer
     -- this branch is here to accept (measured: the refusal fired on a successful adoption).
     local adopted
-    if type(result) == "table" and result.image_data ~= nil then
-      local reference, problem = dofile('lua/core/remote_image.lua').adopt(memory, result)
+    -- TWO SHAPES, one place: bytes inside the answer (a picture that fits in one signed answer), or a
+    -- reference to a picture too big for one, which is brought with the node transfer here
+    -- (mission files-move-between-nodes, item 4: the 1 MB cap stops refusing and starts transferring).
+    if type(result) == "table" and (result.image_data ~= nil or result.image_transfer ~= nil) then
+      local reference, problem = dofile('lua/core/remote_image.lua').adopt(memory, result,
+        { node = node.node_id or node.name, transfer = dofile('lua/core/remote_transfer.lua') })
       if not reference then return problem end
       adopted = reference
     end
@@ -3077,6 +3560,8 @@ local dispatch = M.dispatch
 -- exists to prevent. Every other nested dispatch is a boundary, and it is an argument rather than
 -- ambient state on `ctx`, so a nested *different* call cannot inherit a suppression it was never
 -- granted.
+
+
 function M.dispatch(memory,name,args,role,ctx,cwd_provenance,same_call)
   ctx=ctx or {}
   -- Every return of this wrapper is a refusal a model may read, so all of them pass the one renderer.

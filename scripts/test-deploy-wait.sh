@@ -192,11 +192,42 @@ inside_first_call() { # <calls-before>
   return 1
 }
 
+# A 7b case gets its OWN ledger: a tick dispatches at most eight due rows, so six cases sharing one ledger
+# measured each other's backlog instead of the resume under test (measured 24/11: the dispatch assertion moved
+# between cases from run to run).
+lua_db() { DW_MODE="$1" WA_SCRIPT="scripts/lib/deploy-wait-e2e.lua" "$BIN" --db "$2" 2>&1 | grep -v 'served natively'; }
 lua() { # <mode> [extra env...]
   DW_MODE="$1" WA_SCRIPT="scripts/lib/deploy-wait-e2e.lua" "$BIN" --db "$DB" 2>&1 | grep -v 'served natively'
 }
 counts() { lua count | sed -n 's/.*\(sessions=[0-9]* messages=[0-9]* resume_wakes=[0-9]*\).*/\1/p' | tail -1; }
 field() { printf '%s' "$1" | sed -n "s/.*$2=\\([0-9]*\\).*/\\1/p"; }
+
+# WAIT FOR THE RECORD, NOT FOR A SLEEP (Fable 26/11: the gate failed TWICE under load on "the held wakes run once
+# the deploy ends: still 0", and main-health once, and each time the row passed alone).
+#
+# The cause is a race, not a slow machine: this row boots a REAL node at its first step, and that node has its own
+# tick loop. When the deploy ends, EITHER ticker may perform the held wakes - the node's 2-second loop between this
+# shell's steps, or the `lua tick` this row runs - so `dispatched=0` from the row's own tick can be the right answer
+# to the wrong question. The row used to read that single number, once, as the whole claim.
+#
+# So the claim is now read from the ledger it is about, and the row keeps asking until the ledger agrees or its
+# deadline passes. Each round runs the row's own tick first, so a node that is NOT ticking still gets the wakes
+# performed by this row - the assertion cannot pass by waiting for something nobody does. The deadline is wall
+# clock, not a sleep: a loaded machine spends more rounds on the same correct state, and a real regression costs the
+# deadline and then fails with the ledger's own number.
+LAST_TICK=""
+LAST_VALUE=""
+await_zero() { # <lua mode> <field> -> 0 when the ledger says zero, polling with a deadline; 1 at the deadline
+  local mode=$1 fld=$2 deadline=$(( $(date +%s) + ${WA_DEPLOY_WAIT_DEADLINE:-60} )) value
+  while :; do
+    LAST_TICK="$(lua tick)"
+    value="$(field "$(lua "$mode")" "$fld")"
+    LAST_VALUE="${value:-0}"
+    [ "${value:-0}" = "0" ] && return 0
+    [ "$(date +%s)" -ge "$deadline" ] && return 1
+    sleep 0.2
+  done
+}
 
 # A request in the box, and the installer's own marker file: the two states a deploy goes through.
 write_request() {
@@ -459,12 +490,24 @@ same "$(field "$tick" dispatched)" "0" "a CLAIMED request holds the wakes too: t
 step "6. the deploy ends: the node performs the held wakes, the resume among them, exactly once"
 marker_down
 clear_request
-tick="$(lua tick)"
-neq "$(field "$tick" dispatched)" "0" "the held wakes run once the deploy ends"
-if [ "$(field "$tick" runs)" = "$(field "$tick" dispatched)" ]; then ok "each dispatch reached the scheduler"; else fail "dispatch and runs disagree: $tick"; fi
+# THE WAKE RUNS ONCE THE DEPLOY ENDS, AND EITHER TICKER MAY BE THE ONE THAT RUNS IT (Fable 26/11). See await_zero
+# above: the claim is about the LEDGER, and the row asks it until it agrees or the deadline passes - each round
+# asking its own tick first, so nothing here passes by waiting for a ticker nobody started.
+if await_zero pending due; then
+  dispatched="$(field "$LAST_TICK" dispatched)"
+  if [ "${dispatched:-0}" != "0" ]; then
+    ok "the held wakes run once the deploy ends (this row's tick dispatched $dispatched; the ledger holds no due wake)"
+  else
+    ok "the held wakes run once the deploy ends (the served node's own tick performed them; this tick dispatched 0 and the ledger holds none due)"
+  fi
+else
+  fail "the held wakes run once the deploy ends: still ${LAST_VALUE:-?} due wake(s) pending after ${WA_DEPLOY_WAIT_DEADLINE:-60}s ($LAST_TICK)"
+fi
+if [ "$(field "$LAST_TICK" runs)" = "$(field "$LAST_TICK" dispatched)" ]; then ok "each dispatch reached the scheduler"; else fail "dispatch and runs disagree: $LAST_TICK"; fi
 tick="$(lua tick)"
 same "$(field "$tick" dispatched)" "0" "and exactly once: a second tick dispatches nothing"
-same "$(field "$(lua count)" resume_wakes)" "0" "the resumed session's wake is settled, not left pending"
+if await_zero count resume_wakes; then ok "the resumed session's wake is settled, not left pending";
+else fail "the resumed session's wake is still pending after ${WA_DEPLOY_WAIT_DEADLINE:-60}s (${LAST_VALUE:-?})"; fi
 
 step "7b. a pause whose RESUME WAS LOST is re-armed and resumed: three session kinds, both endings"
 # THE G BLOCKER (Fable, 23/11 ~22:00Z). MEASURED on this laptop: session 603425eb paused at 19:29:43Z and sat TWO
@@ -478,25 +521,36 @@ step "7b. a pause whose RESUME WAS LOST is re-armed and resumed: three session k
 for ending in install withdraw; do
   for kind in served worker selfwake; do
     clear_request; marker_down 2>/dev/null || true
-    out="$(DW_KIND="$kind" DW_COUNT=1 lua pause-lost)"
+    DW7="$WORK/7b-$kind-$ending.db"
+    rm -f "$DW7"
+    out="$(DW_KIND="$kind" DW_COUNT=1 lua_db pause-lost "$DW7")"
     session="$(printf '%s' "$out" | sed -n 's/^sessions=//p' | cut -d, -f1)"
     if [ -n "$session" ]; then ok "$kind/$ending: a paused session whose resume row is unknown";
     else fail "$kind/$ending: the fixture wrote no paused session: $out"; fi
     write_request
     [ "$ending" = "install" ] && marker_up
-    tick="$(lua tick)"
+    tick="$(lua_db tick "$DW7")"
     same "$(field "$tick" dispatched)" "0" "$kind/$ending: nothing runs while the deploy waits"
     same "$(field "$tick" rearmed)" "0" "$kind/$ending: and nothing is re-armed while it waits"
     [ "$ending" = "install" ] && marker_down
     clear_request
-    tick="$(lua tick)"
+    tick="$(lua_db tick "$DW7")"
     same "$(field "$tick" rearmed)" "1" "$kind/$ending: the lost resume is re-armed by the NODE, with no watchdog"
     # The re-armed row is scheduled one second out (`selfloop.schedule` never arms a past time), so the tick that
     # re-arms it RELEASES it and the next one dispatches it: measured `rearmed=1 dispatched=0`, then
     # `dispatched=1 released=1`. The guarantee is the resume, not which tick of the 200 ms loop performs it.
-    [ "$(field "$tick" dispatched)" = "0" ] && tick="$(lua tick)"
+    # The re-armed row is one second out, so the tick that arms it releases it and a LATER tick dispatches it;
+    # how many ticks that takes is the node's business (the real cadence is 200 ms, and a tick dispatches at most
+    # eight rows, so other sessions' rows can be ahead of this one). The guarantee is the resume, so it is
+    # allowed twelve ticks and no more: a real node ticks five times a second, and a tick dispatches at most
+    # eight rows, so the rows of the earlier cases can be ahead of this one for a few ticks.
+    tries=0
+    while [ "$(field "$tick" dispatched)" = "0" ] && [ "$tries" -lt 12 ]; do
+      tries=$((tries + 1))
+      tick="$(lua_db tick "$DW7")"
+    done
     neq "$(field "$tick" dispatched)" "0" "$kind/$ending: and the resumed turn is dispatched"
-    tick2="$(lua tick)"
+    tick2="$(lua_db tick "$DW7")"
     same "$(field "$tick2" rearmed)" "0" "$kind/$ending: once, not once per tick"
   done
 done

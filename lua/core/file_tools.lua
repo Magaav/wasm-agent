@@ -120,6 +120,24 @@ local function line_of(text,byte)
   return line
 end
 
+-- What this session WAS shown of the file, as a phrase a refusal can read out. The fence below answers
+-- "covered_pages said false", which is a fact about a record the caller cannot see: the refusal must hand
+-- back the page the caller had, because working out which of its own reads was the partial one is the
+-- round the caller is trying not to spend (eight worker notes, 20-23/11: a cheap look then an edit
+-- costs a second full read, and the refusal did not say which line the anchor was on).
+local function served_lines(page)
+  if type(page)~='table' then return 'no lines at this version' end
+  if page.whole then return 'no lines at this version' end
+  local parts={}
+  for _,r in ipairs(page.ranges or {}) do
+    local first=tonumber(r.first_line) or 0
+    local last=tonumber(r.last_line) or first
+    parts[#parts+1]=first==last and tostring(first) or (first..'-'..last)
+  end
+  if #parts==0 then return 'no lines at this version' end
+  return 'lines '..table.concat(parts,', ')
+end
+
 -- One recognisable line of what a range held: whitespace collapsed, bounded, never a newline. The
 -- echo exists to be *seen*, so it has to survive the tool envelope on one line.
 local function snippet(value)
@@ -323,6 +341,35 @@ local function readable_pages(pages)
       first_line=tonumber(range.first_line) or 0,last_line=tonumber(range.last_line) or 0}
   end
   return {version=pages.version,whole=pages.whole==true,ranges=clean}
+end
+
+-- A WHOLE-FILE WRITE WHOSE BODY IS A PAGE THE SESSION WAS ONLY SHOWN PART OF. The read fence refuses an
+-- EDIT whose anchor came from a page nobody was given; a `write` was not fenced at all, and the same
+-- session could read 24 576 bytes of a 306 000-byte file and write that page back as the file - measured
+-- 23/11 on 0d8657e5 through a real run block: `const r = await tools.read({path}); await tools.write({path,
+-- content: r.content})` answered `ok:true` and left 24 576 bytes where 306 000 had been. The read said
+-- `truncated:true` on its face; the write said nothing, and the two notes about this shape (up to 22/11
+-- 16:36) are the reason the read half was fixed first.
+-- The rule is the exact case and nothing wider: the file exists, this session was served THIS version, one
+-- of the served ranges is a PART of the file, and the body is exactly those bytes. Anything else - a new
+-- body, a whole-file read, an edit - passes exactly as before.
+function M.write_page_problem(scope,path,before,content)
+  if type(scope)~='string' or scope=='' then return nil end
+  if type(path)~='string' or type(before)~='string' or type(content)~='string' then return nil end
+  local page=PAGES[page_key(scope,path)]
+  if type(page)~='table' or page.whole then return nil end
+  if page.version~=host.sha256(before) then return nil end
+  for _,r in ipairs(page.ranges or {}) do
+    local first,last=tonumber(r.first_byte),tonumber(r.last_byte)
+    if first and last and last<#before and #content==(last-first+1)
+        and before:sub(first,last)==content then
+      return {error='write_of_partial_read_page',path=path,effect='none',
+        served=served_lines(page),file_bytes=#before,written_bytes=#content,
+        first_line=tonumber(r.first_line),last_line=tonumber(r.last_line),
+        next={read={path=path,offset=1,limit=2000}}}
+    end
+  end
+  return nil
 end
 
 -- Nil scope (a direct module call, a batch that carries no session) records nothing and is never
@@ -811,14 +858,25 @@ function M.edit(args,record,prepare_only,scope,pages,want_change)
   if page~=nil then
     for _,r in ipairs(ranges) do
       if covered_pages(page,hash,r.a,r.b)==false then
+        local anchor_line=line_of(text,r.a)
+        local anchor_last_line=line_of(text,r.b)
+        -- The call that shows the anchor, built here so the caller does not have to derive it: the line
+        -- it is on, plus the lines the anchor itself covers and a little after, so quoting it needs no
+        -- second look. It is a call, not a sentence, and it is the shape `read` takes: `offset` is the
+        -- LINE (`file_tools.M.read` reads it as one) and `limit` is a count of lines. Spelled this way
+        -- because the first draft of this refusal said `line`, which `read` does not accept - the round
+        -- it was meant to save went on a `schema_extra` instead.
+        local limit=math.min(math.max(anchor_last_line-anchor_line+4,12),200)
         return {error='edit_anchor_outside_read_page',path=args.path,edit=r.index,
-          anchor_byte=r.a,anchor_line=line_of(text,r.a),
-          anchor_last_byte=r.b,anchor_last_line=line_of(text,r.b),
+          anchor_byte=r.a,anchor_line=anchor_line,
+          anchor_last_byte=r.b,anchor_last_line=anchor_last_line,
           pages=page and page.ranges or nil,
+          served=served_lines(page),
+          next={read={path=args.path,offset=anchor_line,limit=limit}},
           note='this session read only part of this file: some of the bytes the anchor covers were '
-            ..'never returned by a read. Read the page that holds it (read with offset/column, or '
-            ..'truncation.next) and quote the bytes from that page; a whole-file read of the same '
-            ..'version clears this.'}
+            ..'never returned by a read. Read from line '..anchor_line..' (read takes offset for the '
+            ..'line and limit for the count) and quote the bytes from that page, or read the whole '
+            ..'file; a whole-file read of the same version clears this.'}
       end
     end
   end

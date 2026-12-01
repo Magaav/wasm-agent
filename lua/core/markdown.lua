@@ -130,6 +130,38 @@ local function link_span(rest)
   return tonumber(first), tonumber(stop)
 end
 
+-- THE LINKS PLUGIN (Victor 29/11, /plugins): with it on, a link and a path a reader could open glow neon blue
+-- and underlined, and the host's pointer path opens what a click lands on (rust/wa-capabilities/src/ux_plugins.rs).
+-- The path detector is the host's too (wa-text), for the same reason the URL one is: drawn and clicked alike.
+local function links_plugin()
+  if type(host) ~= "table" or type(host.ux_plugin) ~= "function" then return false end
+  local ok, on = pcall(host.ux_plugin, "links")
+  return ok and on == true
+end
+M.links_plugin = links_plugin
+local NEON = { "underline", "linkNeon" }
+local PATH = { style = NEON }
+local function path_span(rest)
+  if type(host) ~= "table" or type(host.path_span) ~= "function" then return nil end
+  local ok, raw = pcall(host.path_span, rest)
+  if not ok or type(raw) ~= "string" then return nil end
+  local first, stop = raw:match("^(%d+),(%d+)$")
+  if not first then return nil end
+  return tonumber(first), tonumber(stop)
+end
+local LINK_ROLES = { mdLink = true, mdLinkUrl = true }
+-- A link's own roles, neon while the plugin is on: one place, so every link form follows it.
+local function neon_links(out)
+  for _, piece in ipairs(out) do
+    if type(piece.style) == "table" then
+      for _, role in ipairs(piece.style) do
+        if LINK_ROLES[role] then piece.style = NEON; break end
+      end
+    end
+  end
+  return out
+end
+
 local INLINE = {
   { pattern = "`([^`]+)`", style = "mdCode" },
   -- `***x***` first (17/11: it rendered as `*x*` in italic - the italic rule took the inner pair).
@@ -190,6 +222,7 @@ end
 -- them (`{ "bold", "text" }`); `cli_view.paint` applies each in turn.
 local function inline(text, base)
   local out, rest = {}, tostring(text or "")
+  local neon = links_plugin()
   while rest ~= "" do
     local at, found = nil, nil
     for _, form in ipairs(INLINE) do
@@ -210,6 +243,13 @@ local function inline(text, base)
         at, found = start, { start = start, stop = stop, form = LINK }
       end
     end
+    -- A path, with the links plugin on: the same footing again.
+    if neon then
+      local start, stop = path_span(rest)
+      if start and (at == nil or start < at) then
+        at, found = start, { start = start, stop = stop, form = PATH }
+      end
+    end
     if not at then break end
     if at > 1 then
       out[#out + 1] = { text = rest:sub(1, at - 1), style = base }
@@ -226,11 +266,19 @@ local function inline(text, base)
       -- the match itself is the text. Reading only the capture dropped the whole word.
       local piece = found.first
       if piece == nil then piece = rest:sub(found.start, found.stop) end
-      out[#out + 1] = { text = piece, style = form.style or base }
+      local style = form.style or base
+      -- `rust/x.rs` in backticks is still a path to open: with the plugin on, a code span that is
+      -- exactly one path glows like the bare path does.
+      if neon and form.style == "mdCode" then
+        local start, stop = path_span(piece)
+        if start == 1 and stop == #piece then style = NEON end
+      end
+      out[#out + 1] = { text = piece, style = style }
     end
     rest = rest:sub(found.stop + 1)
   end
   if rest ~= "" then out[#out + 1] = { text = rest, style = base } end
+  if neon then neon_links(out) end
   return out
 end
 M.inline = inline

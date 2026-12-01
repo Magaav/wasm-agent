@@ -73,6 +73,49 @@ function M.providers()
       -- The key pi's store publishes this route's ids under.
       pi_provider = "opencode-go",
     },
+    -- A CLAUDE SUBSCRIPTION (Pro/Max), signed in with `/login` (OAuth, the flow pi uses) and reached
+    -- ONLY through wa-vault: the vault holds the account tokens, renews them and sets the Bearer header,
+    -- so this route carries the placeholder like opencode-go does. With no vault there is nowhere to keep
+    -- the tokens, so the route is unconfigured (empty base URL) and `/login` says why.
+    -- The request is wa's own - its system prompt and the one `run` tool - folded onto POST /v1/messages
+    -- by lua/core/adapters/anthropic_messages.lua, which also owns everything a subscription request
+    -- must carry.
+    {
+      id = "anthropic",
+      label = "Anthropic (Claude subscription)",
+      base_url = vault.base("anthropic") or "",
+      api_key = vault.base("anthropic") and vault.PLACEHOLDER or "",
+      upstream_host = vault.ROUTES["anthropic"].upstream_host,
+      transport = "anthropic-messages",
+      subscription = true,
+      pi_provider = "anthropic",
+      -- pi's current ids (github.com/earendil-works/pi @356d346e48a8,
+      -- packages/ai/catalog/providers/anthropic.ts:18 MODELS_55, and :23 claude-fable-5-2).
+      models = { "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2" },
+      default_model = "claude-sonnet-5-5",
+      -- THE WINDOWS COME WITH EVERY REPLY (29/11). This said no reading existed and set reports_limits = false;
+      -- MEASURED through the vault the same day, every subscription reply carries anthropic-ratelimit-unified-5h-*
+      -- and -7d-* (utilization and reset). The host hands them over (http_sse limit_headers), M.observe_limits
+      -- keeps the last reading, and M.limits answers it - no extra request, so nothing to read before a reply.
+      limits_from_replies = true,
+    },
+    -- THE OFFICIAL CLAUDE CLI AS A ROUTE (mission claude-inside-wa, part B, route 1). It speaks no HTTP: wa spawns
+    -- `claude -p --output-format stream-json --verbose` and maps its stream (lua/core/claude_cli.lua). The
+    -- credential is the CLI's own, in the operator's home - this route never sees a token, holds none, and has
+    -- nothing to print. `base_url` and `api_key` are deliberately absent: there is no endpoint to call and no key
+    -- to send.
+    {
+      id = "claude-cli",
+      label = "Anthropic (Claude subscription, via the official CLI)",
+      transport = "claude-cli",
+      models = { "claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5" },
+      key_less = true,
+      base_url = "claude-cli:",
+      default_model = "claude-sonnet-4-5",
+      api_key = "cli-owned",
+      -- Its stream's rate_limit_event carries both windows (lua/core/claude_cli.lua -> observed_limits).
+      limits_from_replies = true,
+    },
   }
 end
 
@@ -592,6 +635,11 @@ local ATTRIBUTION = {
     -- (an operator can still point WASM_AGENT_LLM_BASE_URL at it).
     host = "api.openai.com",
   },
+  {
+    -- Anthropic routes nothing by a session header; a conversation stays warm through the
+    -- `cache_control` breakpoints the adapter places (lua/core/adapters/anthropic_messages.lua).
+    host = "api.anthropic.com",
+  },
 }
 
 -- The authority of a base URL, lowercased: "https://opencode.ai/zen/go/v1" gives
@@ -624,7 +672,8 @@ end
 function M.attribution_gaps()
   local gaps = {}
   for _, provider in ipairs(M.providers()) do
-    if not M.attribution_rule(provider) then
+    -- The claude-cli route spawns the official CLI and sends no HTTP request, so it has no headers to decide.
+    if provider.transport ~= "claude-cli" and not M.attribution_rule(provider) then
       gaps[#gaps + 1] = tostring(provider.id) .. " -> " ..
         tostring(base_host(provider.base_url) or provider.base_url)
     end
@@ -668,6 +717,14 @@ function M.list_models(id)
   local now = (host and host.now and host.now()) or 0
   local entry = M._cache[provider.id]
   if entry and (now - entry.at) < 300 then return entry.models end
+  -- A route that declares its ids lists them: the subscription has no catalogue door to ask.
+  if provider.transport == "anthropic-messages" and type(provider.models) == "table" then
+    local models = {}
+    for _, id in ipairs(provider.models) do
+      if M.serves(id, provider) ~= false then models[#models + 1] = id end
+    end
+    return models
+  end
 
   local models = {}
   if provider.api_key ~= "" then
@@ -698,35 +755,68 @@ end
 -- Rolling usage limits from the provider (`rolling` = 5h, `weekly` = 7d,
 -- `monthly` = 30d), each `{status, percent, resetsAt}`. Cached briefly.
 -- `provider_id` asks about one provider rather than the active one (`/status` lists them all).
+-- The limits the provider publishes, read by the HOST on its own thread and never on this one.
+--
+-- It used to be a blocking `host.http` GET here, which is fine between runs and impossible mid-run:
+-- the interpreter is inside the turn, so a `/status` opened mid-run had nothing to draw and told the
+-- reader to come back between runs. The door (`host.limits_start` / `limits_poll`) answers at once
+-- and does the GET on a thread of the host's own; this function only starts a read when one is due
+-- and answers whatever the door has.
+--
+-- Returns the usage object (the three windows), a named failure, its AGE in seconds, and the door's
+-- state ("ready", "loading", "failed", "none") - so a caller can draw a spinner, draw bars with
+-- their age, or draw one line saying why, without ever waiting.
+-- A route whose windows arrive on its replies (limits_from_replies): lua/core/observed_limits.lua keeps the last reading.
+function M.observe_limits(provider_id, headers) return dofile("lua/core/observed_limits.lua").observe(provider_id, headers) end
+
 function M.limits(provider_id)
   local provider = M.active()
   if provider_id and provider_id ~= provider.id then
     provider = nil
     for _, item in ipairs(M.providers()) do if item.id == provider_id then provider = item end end
-    if not provider then return {}, "unknown provider" end
+    if not provider then return {}, "unknown provider", nil, "failed" end
   end
+  if provider.limits_from_replies then return dofile("lua/core/observed_limits.lua").read(provider.id) end
   local configured = provider.api_key ~= ""
-  if not configured then return {}, "provider not configured" end
-  local now = (host and host.now and host.now()) or 0
-  local cache_key = provider.id .. "\n" .. provider.base_url
-  M._limits_by = M._limits_by or {}
-  local cached = M._limits_by[cache_key]
-  if cached and (now - cached.at) < 30 then return cached.limits, cached.error end
-  local limits = {}
-  local ok, err = pcall(function()
-    local url = provider.base_url:gsub("/+$", "") .. "/usage"
-    local headers = headers_for(provider)
-    local response = json.decode(host.http("GET", url, json.encode(headers), ""))
-    if response and tonumber(response.status) == 200 then
-      local ok, payload = pcall(json.decode, response.body)
-      if ok and type(payload) == "table" and type(payload.usage) == "table" then
-        limits = payload.usage
+  if not configured then return {}, "provider not configured", nil, "failed" end
+  if not (host and host.limits_start and host.limits_poll) then return {}, "this host has no limits door", nil, "failed" end
+  local id = provider.id
+  local held = {}
+  local ok, text = pcall(host.limits_poll, id)
+  if ok and type(text) == "string" then held = json.decode(text) or {} end
+  -- Due: nothing at all, a failed read to retry, or a reading past the window the panel refreshes at.
+  local age = tonumber(held.age_s)
+  local due = held.state == "none" or held.state == "failed" or (held.state == "ready" and (age or 0) >= 30)
+  if due and held.state ~= "loading" then
+    -- The read starts now and answers later; THIS call still draws what the door already had -
+    -- a failure stays a failure line while its retry is in flight, and old bars stay on screen
+    -- with their age. Only a door that has nothing at all is reported as loading.
+    -- The provider, and nothing else: the host resolves the URL itself (Fable, 26/11).
+    pcall(host.limits_start, id)
+    -- A DOOR THAT HAD NOTHING IS WAITED FOR, BRIEFLY (27/11, main-health on 702e4342): the first
+    -- `/status` between runs drew "loading limits..." and nothing repainted it - the panel only redraws on
+    -- a key, so the reader who asked once saw a spinner and the reading that arrived a moment later was
+    -- never drawn. The read is a small GET on the host's own thread; waiting for its FIRST answer is
+    -- bounded here (12 x 25 ms = 300 ms, well inside the panel's own budget) and only when the door had
+    -- no reading at all. A failure or an old reading is still drawn as it is, never waited on.
+    if held.state == nil or held.state == "none" then
+      for _ = 1, 12 do
+        if type(host.sleep) == "function" then pcall(host.sleep, 25) end
+        local more, again = pcall(host.limits_poll, id)
+        if more and type(again) == "string" then
+          local next_held = json.decode(again)
+          if type(next_held) == "table" and next_held.state ~= nil and next_held.state ~= "none" and next_held.state ~= "loading" then
+            held = next_held
+            break
+          end
+        end
       end
     end
-  end)
-  local failure = (not ok) and redact.text(tostring(err)) or nil
-  M._limits_by[cache_key] = { at = now, limits = limits, error = failure }
-  return limits, failure
+  end
+  local failure = held.error and redact.text(tostring(held.error)) or nil
+  local state = held.state
+  if state == nil or state == "none" then state = "loading" end
+  return type(held.usage) == "table" and held.usage or {}, failure, tonumber(held.age_s), state
 end
 
 -- Prompt-cache routing. Providers cache the *prefix* of a request (system +
@@ -829,8 +919,37 @@ end
 
 -- Follow Pi's per-model compatibility contract; an unknown model stays unknown.
 -- Only public model metadata is read from Pi's local store, never credentials.
+-- THE CLAUDE SUBSCRIPTION'S THINKING, per model, from pi (github.com/earendil-works/pi @356d346e48a8).
+-- Kept here, not read from the operator's pi store: the store's level maps use JSON null for "not offered"
+-- (`minimal: null`), which a decoded Lua table cannot tell from "not listed", and the levels pi offers
+-- depend on that difference (packages/ai/src/models.ts:1318-1327, getSupportedThinkingLevels: a null
+-- level is refused, xhigh/max only when mapped, the rest offered).
+--   * Opus/Sonnet/Haiku 5.5: CLAUDE_55_THINKING_LEVELS (packages/ai/catalog/families/anthropic.ts, end of
+--     file: minimal null, low..max mapped) -> low, medium, high, xhigh, max (pinned by
+--     packages/ai/test/supports-xhigh.test.ts:26-57). `off` is not offered: Anthropic rejects
+--     `thinking: {type: "disabled"}` on these models (families/anthropic.ts, cannotTurnThinkingOff).
+--   * Fable 5.2: `thinkingLevelMap: { off: null }` (packages/ai/catalog/providers/anthropic.ts:34) plus
+--     the family's xhigh/max (families/anthropic.ts, applyClaudeFamilyRules `fable-5`) -> minimal..max,
+--     minimal sent as effort "low" (packages/ai/src/api/anthropic-messages.ts:1071-1088).
+--   * All four take per-message effort (supportsClaudeMidConvoEffort, families/anthropic.ts), so pi sends
+--     its managed-effort shape for them (anthropic-messages.ts:1430-1441); the adapter builds it.
+--   * 128000 output tokens (packages/ai/catalog/providers/anthropic.ts:31; supports-xhigh.test.ts:31,47).
+--   * The default level is pi's: DEFAULT_THINKING_LEVEL = "medium" (packages/coding-agent/src/core/defaults.ts:3).
+local CLAUDE_55_LEVELS = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+M.ANTHROPIC_THINKING = {
+  ["claude-opus-5-5"] = CLAUDE_55_LEVELS,
+  ["claude-sonnet-5-5"] = CLAUDE_55_LEVELS,
+  ["claude-haiku-5-5"] = CLAUDE_55_LEVELS,
+  ["claude-fable-5-2"] = { minimal = "low", low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" },
+}
+
 function M.capabilities(model)
   local provider_id = M.active().id
+  if provider_id == "anthropic" and M.ANTHROPIC_THINKING[model] then
+    return {reasoning=true, compat={forceAdaptiveThinking=true, supportsMidConvoEffort=true},
+      levels=M.ANTHROPIC_THINKING[model], default_level="medium", max_output=128000,
+      source="pi-anthropic-catalog"}
+  end
   local store = pi_store()
   local profile = store and store[provider_id]
   if type(profile)=="table" then
@@ -873,7 +992,8 @@ function M.reasoning(model)
   for _, level in ipairs(levels) do if level==selected then valid=true end end
   if not valid then
     selected="provider"
-    for _, level in ipairs(levels) do if level=="high" then selected=level end end
+    local default = cap.default_level or "high"
+    for _, level in ipairs(levels) do if level==default then selected=level end end
   end
   -- The store's flag is a claim about the provider, and a conservative one: this provider
   -- accepts an assistant message that carries no reasoning_content at all (measured: both
@@ -1034,6 +1154,43 @@ end
 -- `provider_error: ` prefix, so a reader can tell "the provider stalled" from "the provider refused".
 function M.is_stalled(problem)
   return tostring(problem or ""):find("provider_stalled", 1, true) ~= nil
+end
+
+-- A STALL IS A PAUSE, NOT AN ENDING (mission turn-survives-a-provider-stall, item 1).
+--
+-- `is_transient` refuses a response timeout on purpose: the short replay inside this module already
+-- fired, so what is left is the provider needing longer than its deadline. That refusal is why a stall
+-- used to END the run - and, one self-wake later, the turn. The retry now happens INSIDE the same run
+-- (agent.lua's transient loop takes this class), so the turn id, its step count, its clock and its
+-- deltas continue, and the person reads one pause instead of a new prompt row.
+--
+-- The budget is stated here and nowhere else: the default is the original request plus one
+-- pause-retry; 1 turns the pause off explicitly, and anything below 1 or above 4 is clamped rather than
+-- trusted (a stall with "no retry" must be said on purpose).
+M.STALLED_ATTEMPTS = 2
+
+-- The clamp, as a pure function of a value: no environment read in product code, ever - a budget that can
+-- be changed by whoever starts the process is not a budget anyone can reason about. A row hands this a
+-- number directly, which is how the bounds are pinned.
+function M.clamped_stalled_attempts(value)
+  local n = tonumber(value)
+  if n == nil then return M.STALLED_ATTEMPTS end
+  n = math.floor(n)
+  if n < 1 then return 1 end
+  if n > 4 then return 4 end
+  return n
+end
+
+function M.stalled_attempts()
+  return M.STALLED_ATTEMPTS
+end
+
+-- The pause before the next attempt: 2 s, 4 s, 8 s ... capped at 30 s and jittered, so two nodes that
+-- stall together do not re-ask together.
+function M.stalled_backoff_ms(attempt)
+  local step = math.max(0, (tonumber(attempt) or 1) - 1)
+  local base = math.min(30000, 2000 * (2 ^ step))
+  return math.floor(base * (0.75 + math.random() * 0.5))
 end
 
 -- The named event. Same shape as the update banner's bus fact (schema + version + ids + a bounded
@@ -1300,6 +1457,22 @@ function M.retry_after_ms(problem)
   return ms and tonumber(ms) or nil
 end
 
+-- THE HORIZON OF A RATE-LIMIT WAIT (28/11, P0 starvation). MEASURED on the laptop: a session pinned to opencode-go
+-- got 429 with retry_after_ms ~106,000,000 (29 h) and retried every 30 s for 9,768 s on a SHARED node thread,
+-- holding it 81x past the 120 s bound while 31 other sessions queued behind it for 2.5 h. A wait the provider
+-- itself says is longer than a turn can honestly hold is not a transient wait: the turn ends and says when the
+-- provider serves again. The horizon is a product constant, not an environment knob (no override in product code).
+M.RATE_LIMIT_HORIZON_MS = 120000
+function M.exceeds_rate_limit_horizon(retry_after_ms)
+  return type(retry_after_ms) == 'number' and retry_after_ms > M.RATE_LIMIT_HORIZON_MS
+end
+-- The one line a user reads when a turn ends on a provider limit: the wait in hours or minutes, never raw ms.
+function M.rate_limit_horizon_message(retry_after_ms)
+  local secs = math.floor(retry_after_ms / 1000)
+  local span = secs >= 3600 and string.format('%.1f h', secs / 3600) or string.format('%d min', math.max(1, math.floor(secs / 60)))
+  return 'provider limit reached, resets in ' .. span .. '; this turn ended instead of holding the node. Retry later or switch provider.'
+end
+
 function M.rate_limit_backoff_ms(attempt, retry_after_ms)
   local ceiling = M.rate_limit_max_delay_ms()
   if retry_after_ms then return math.min(ceiling, retry_after_ms) end
@@ -1519,6 +1692,74 @@ local function http_problem(status, body, retry_after_ms)
   return redact.text(message)
 end
 
+-- A streamed POST /v1/messages (the Claude subscription). `host.http_stream` reads one dialect, the
+-- OpenAI chunk; this protocol's events are read here, a line at a time over `host.http_sse`, and
+-- folded by the adapter's own `from_stream`. While it streams, each text, thinking and tool-argument
+-- fragment goes to the window through the same `wa_stream_event` door the OpenAI stream feeds.
+function M.messages_stream(adapter, provider, model, url, headers, serialized, opts, binding)
+  local payloads, blocks, first_at = {}, {}, nil
+  local started = host.monotonic_ms and host.monotonic_ms() or nil
+  local forward = rawget(_G, "wa_stream_event")
+  local function emit(event)
+    if type(forward) == "function" then pcall(forward, json.encode(event)) end
+  end
+  local function on_line(line)
+    line = tostring(line or "")
+    if line:sub(1, 5) ~= "data:" then return true end
+    local data = line:sub(6):gsub("^ ", "")
+    payloads[#payloads + 1] = data
+    if not first_at and started then first_at = host.monotonic_ms() end
+    local decoded, event = pcall(json.decode, data)
+    if not decoded or type(event) ~= "table" then return true end
+    local index = tonumber(event.index) or 0
+    if event.type == "content_block_start" then
+      local block = type(event.content_block) == "table" and event.content_block or {}
+      blocks[index] = { id = tostring(block.id or ""), name = tostring(block.name or "") }
+    elseif event.type == "content_block_delta" then
+      local delta = type(event.delta) == "table" and event.delta or {}
+      if delta.type == "text_delta" then emit({ type = "delta", text = delta.text })
+      elseif delta.type == "thinking_delta" then emit({ type = "reasoning", text = delta.thinking })
+      elseif delta.type == "input_json_delta" then
+        local block = blocks[index] or {}
+        emit({ type = "tool_call_delta", index = index, call_id = block.id, name = block.name, arguments = delta.partial_json })
+      end
+    elseif event.type == "message_stop" then
+      return false
+    end
+    return true
+  end
+  local result = json.decode(host.http_sse("POST", url, json.encode(headers), serialized, on_line))
+  if result.error then
+    local problem = redact.text("provider_error: " .. tostring(result.error))
+    if M.is_stalled(problem) then pcall(M.announce_stalled, problem, opts) end
+    error(problem)
+  end
+  if result.limit_headers and provider.limits_from_replies then pcall(M.observe_limits, provider.id, result.limit_headers) end
+  if tonumber(result.status) ~= 200 then
+    error(http_problem(result.status, result.body, result.retry_after_ms))
+  end
+  local record, problem = adapter.from_stream(payloads)
+  if not record then error(redact.text(tostring(problem))) end
+  return {
+    content = record.answer_text or "",
+    commentary = record.commentary or "",
+    final_phase = "",
+    reasoning = record.reasoning or "",
+    reasoning_items = record.reasoning_items,
+    finish_reason = record.finish_reason,
+    tool_calls = record.tool_calls or {},
+    usage = record.usage,
+    normalized = record,
+    model = model,
+    serving_response_model = model,
+    request_id = record.request_id,
+    ttft_ms = first_at and started and (first_at - started) or nil,
+    stream_complete = not record.cut,
+    termination = result.termination,
+    chunks = #payloads,
+  }
+end
+
 -- `stream` forwards content deltas to the UI and still returns the whole
 -- message (content + tool_calls + usage) so the tool loop can continue.
 function M.complete(messages, tools, stream, opts)
@@ -1539,6 +1780,9 @@ function M.complete_with(model, messages, tools, stream, opts)
   end
   local settings = M.settings()
   local provider = M.active()
+  if provider.transport == "claude-cli" then
+    return M.claude_cli_complete(provider, model or settings.model, messages, tools)
+  end
   local body = { model = model or settings.model, messages = messages }
   -- Servability comes first, before `request_options`, the URL, the headers and the ledger
   -- span exist: a model this route cannot serve is refused here, so no bytes leave and no
@@ -1548,6 +1792,22 @@ function M.complete_with(model, messages, tools, stream, opts)
   local serving_request_binding=serving_request(provider,body.model)
   -- Pi's output cap and reasoning fields follow the model compatibility contract.
   local fields, effective = M.request_options(body.model,messages,opts)
+  -- The Messages protocol (the Claude subscription): the same messages and tools, folded by the adapter.
+  local messages_api = provider.transport == "anthropic-messages" and adapters.for_transport(provider.transport) or nil
+  -- The thinking level for this request, when the model takes one (provider.capabilities): pi's effort
+  -- name for the level /reasoning chose (the level map), sent in pi's managed-effort shape.
+  local messages_effort, managed_effort = nil, false
+  if messages_api then
+    local cap = M.capabilities(body.model)
+    local chosen = effective.reasoning
+    if chosen and chosen.supported and type(cap.levels) == "table" then messages_effort = cap.levels[chosen.selected] end
+    managed_effort = messages_effort ~= nil and cap.compat.supportsMidConvoEffort == true
+  end
+  if messages_api then
+    body = messages_api.request(messages, tools, { model = body.model, stream = stream,
+      max_tokens = fields.max_tokens or fields.max_completion_tokens, subscription = provider.subscription,
+      effort = messages_effort, managed_effort = managed_effort })
+  else
   for key,value in pairs(fields) do body[key]=value end
   if tools and #tools > 0 then
     body.tools = tools
@@ -1555,8 +1815,10 @@ function M.complete_with(model, messages, tools, stream, opts)
   end
   for key, value in pairs(M.cache_params(opts)) do body[key] = value end
   if stream then body.stream=true; body.stream_options={include_usage=true} end
-  local url = provider.base_url:gsub("/+$", "") .. "/chat/completions"
+  end
+  local url = provider.base_url:gsub("/+$", "") .. (messages_api and "/v1/messages" or "/chat/completions")
   local headers, attribution = headers_for(provider, opts.session_id)
+  if messages_api and provider.subscription then messages_api.subscription_headers(headers, { managed_effort = managed_effort }) end
   local serialized=json.encode(body)
   local audit_started=telemetry.clock()
   local prefix_comparison=prefix_audit.observe(opts.session_id,opts.kind,body,{
@@ -1586,6 +1848,9 @@ function M.complete_with(model, messages, tools, stream, opts)
   -- Count the provider boundary, not a decision round or pre-request refusal.
   if opts.on_call_start then opts.on_call_start(opts.kind or "model_call",request_meta,M.budget(body.model).context) end
   local ok,result=pcall(function()
+  if stream and messages_api then
+    return M.messages_stream(messages_api, provider, body.model, url, headers, serialized, opts, serving_request_binding)
+  end
   if stream then
     local result = json.decode(host.http_stream("POST", url, json.encode(headers), serialized,
       json.encode({ first_response_seconds = M.first_response_seconds(opts.context_tokens) })))
@@ -1650,6 +1915,7 @@ function M.complete_with(model, messages, tools, stream, opts)
     commentary = record.commentary or "",
     final_phase = "",
     reasoning = record.reasoning,
+    reasoning_items = record.reasoning_items,
     finish_reason = record.finish_reason,
     tool_calls = record.tool_calls,
     usage = record.usage,
@@ -1659,6 +1925,12 @@ function M.complete_with(model, messages, tools, stream, opts)
     request_id = record.request_id,
   }
   end)
+  -- The reply's thinking blocks (with their signatures) and the effort it was asked at ride on the reply as
+  -- `reasoning_items`: the agent stores them with the assistant row and hands them back on every later
+  -- request of the session, unchanged, which the Messages API requires of a thinking block.
+  if ok and messages_api and type(result) == "table" then
+    result.reasoning_items = messages_api.reply_items(result, body.model, managed_effort and messages_effort or nil)
+  end
   if not ok then
     local observation=telemetry.finish(span,{ok=false,error=result,model=body.model,provider=provider.id,
       normalized=telemetry.normalize(nil)})
@@ -1684,6 +1956,12 @@ function M.complete_with(model, messages, tools, stream, opts)
   result.request_meta=request_meta
   result.span_id=span.id
   return result
+end
+
+-- Whether the route in use takes a reply's `reasoning_items` back on later requests (the Messages route's
+-- signed thinking blocks). Other routes send the messages as they are, so the field is never put on them.
+function M.replays_items()
+  return M.active().transport == "anthropic-messages"
 end
 
 function M.reasoning_of(message)
@@ -1928,6 +2206,61 @@ function M.empty_reply_reason(result)
   end
   return string.format(
     "the provider returned an empty message with no tool call and no text (%s)", where)
+end
+
+-- ONE TURN THROUGH THE OFFICIAL CLI (route `claude-cli`).
+--
+-- WHAT IS FAITHFUL: the conversation text reaches the model exactly as wa assembled it (system prompt, then the
+-- turns, then the latest user message), the answer comes back as `content`, and usage/cost come from the CLI's own
+-- `result` event. WHAT IS NOT, and is therefore REFUSED BY NAME rather than silently dropped: wa's tool schemas
+-- cannot be handed to a CLI that has its own tools, so a request carrying tools is answered with
+-- `claude_cli_tools_unsupported` instead of a turn in which the model quietly cannot act. When the CLI route grows
+-- tool support (MCP or an agent loop), this is the function that changes.
+function M.claude_cli_complete(provider, model, messages, tools)
+  if tools and #tools > 0 then
+    error("claude_cli_tools_unsupported: the claude-cli route carries no tool schemas yet; ask for a turn without tools, or pick an HTTP provider", 0)
+  end
+  local claude = dofile("lua/core/claude_cli.lua")
+  local bin = env("WASM_AGENT_CLAUDE_BIN")
+  if bin == nil or bin == "" then
+    local h = io.popen("command -v claude 2>/dev/null")
+    bin = h and (h:read("*l") or "") or ""
+    if h then h:close() end
+  end
+  local prompt = {}
+  for _, message in ipairs(messages or {}) do
+    local role = message.role or "user"
+    local text = message.content
+    if type(text) == "table" then
+      local parts = {}
+      for _, part in ipairs(text) do
+        if type(part) == "table" and part.type == "text" then parts[#parts + 1] = part.text or "" end
+      end
+      text = table.concat(parts, "\n")
+    end
+    if type(text) == "string" and text ~= "" then
+      prompt[#prompt + 1] = (role == "assistant" and "Assistant: " or (role == "system" and "" or "User: ")) .. text
+    end
+  end
+  local out, why = claude.complete(bin, table.concat(prompt, "\n\n"), model)
+  if not out then error(why, 0) end
+  return {
+    content = out.text or "",
+    commentary = "",
+    reasoning = out.thinking or "",
+    finish_reason = (out.result and out.result.stop_reason) or "end_turn",
+    tool_calls = {},
+    usage = {
+      prompt_tokens = out.result and out.result.input_tokens or 0,
+      completion_tokens = out.result and out.result.output_tokens or 0,
+      cache_read_input_tokens = out.result and out.result.cache_read or 0,
+      cache_creation_input_tokens = out.result and out.result.cache_write or 0,
+    },
+    model = model,
+    serving_response_model = model,
+    request_id = out.session_id,
+    route = "claude-cli",
+  }
 end
 
 return M

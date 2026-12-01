@@ -1100,7 +1100,7 @@ end
 
 -- Send a request to a node: directly when it advertises a routable endpoint,
 -- otherwise through the relay. `headers` are forwarded to the target.
-function M.request(node, path, body, inner_headers)
+function M.request(node, path, body, inner_headers, limits)
   local headers = normalize_headers(inner_headers)
   headers["Content-Type"] = headers["Content-Type"] or "application/json"
   local endpoint = M.endpoint(node)
@@ -1129,6 +1129,17 @@ function M.request(node, path, body, inner_headers)
     -- The three numbers live in ONE place (M.RELAY_*), because the model-facing error names the cap it
     -- hit and a number written twice drifts (19/11, item E).
     local DEADLINE, started = M.RELAY_DEADLINE_SECONDS, host.now()
+    -- A CALLER WITH A DEADLINE OF ITS OWN (mission why-probe-takes-20s, measured 24/11). The relay holds a
+    -- call to a node that is NOT attached for ATTACH_HOLD = 20 s (rust/wa-rendezvous/src/rendezvous.rs) on
+    -- EVERY attempt, and this loop makes RELAY_ATTEMPTS of them: a caller given 20 s of life of its own - a
+    -- `wa nodes probe` child - therefore never reads an answer at all (measured against a stub relay: 20.3 s,
+    -- 40.4 s, 60 s, nothing printed, killed). `limits` lets such a caller say how many attempts it can
+    -- afford; every other caller passes nothing and keeps the fleet-wide policy byte for byte.
+    local ATTEMPTS = M.RELAY_ATTEMPTS
+    if type(limits) == "table" then
+      DEADLINE = tonumber(limits.deadline_s) or DEADLINE
+      ATTEMPTS = tonumber(limits.attempts) or ATTEMPTS
+    end
     -- One caller holds at most M.RELAY_MAX_IN_FLIGHT relayed calls to this node (see the constant).
     -- Refused BEFORE anything is sent, so a full queue costs the peer nothing.
     local slot, slot_problem = M.acquire_slot(node.node_id)
@@ -1145,7 +1156,7 @@ function M.request(node, path, body, inner_headers)
       M.release_slot(node.node_id)
       return value
     end
-    for attempt = 1, M.RELAY_ATTEMPTS do
+    for attempt = 1, ATTEMPTS do
       local relay_headers = M.signed_headers("relay-send")
       if not relay_headers then return finish({ error = "no_identity", node = node.name, retryable = false }) end
       local envelope = json.encode({
@@ -1225,13 +1236,13 @@ function M.request(node, path, body, inner_headers)
       -- The count comes from the ONE constant the loop above iterates (not a second literal 3), so a
       -- change to RELAY_ATTEMPTS cannot leave this backoff on the old count (round 3, item 7).
       -- Jittered: 750 ms doubling, capped at 8 s, never the same instant for every caller.
-      if attempt < M.RELAY_ATTEMPTS then host.sleep(M.relay_backoff_ms(attempt) / 1000) end
+      if attempt < ATTEMPTS then host.sleep(M.relay_backoff_ms(attempt) / 1000) end
     end
     -- Say that it is retryable, and which reason it kept hitting: "could not
     -- reach the node" and "the node is busy" call for different next steps. The cap itself travels with
     -- the answer, so the sentence the model reads is built from what this loop enforced.
     return finish({ error = last_error or "relay_timeout", rid = rid, retryable = true,
-      deadline_seconds = DEADLINE, attempts = M.RELAY_ATTEMPTS })
+      deadline_seconds = DEADLINE, attempts = ATTEMPTS })
   end
   return { error = "no_route" }
 end
@@ -1377,15 +1388,47 @@ local NODE_CAPS_TTL = 120
 local NODE_CAPS_RETRY = 60
 local caps_cache = {} -- node_id -> { at, capabilities, reason }
 
+-- THE HOLD A PROBE CANNOT AFFORD (mission why-probe-takes-20s, measured 24/11 on this base).
+--
+-- A probe child is given PROBE_DEADLINE_S = 20 s by M.list, and the ask it makes was bounded by nothing.
+-- Two facts of the transports, both outside this file, make that fatal for a peer that is merely not
+-- polling the relay: the relay holds a call to a node that is NOT attached for ATTACH_HOLD = 20 s per
+-- attempt (rust/wa-rendezvous/src/rendezvous.rs), and M.request makes RELAY_ATTEMPTS = 3 of them. Measured
+-- against a stub relay that behaves as the real one does: the child posted /relay/send at 256 ms, was held
+-- 20 s, retried, and needed 60 s to learn what the rendezvous could have told it in one /lookup. The parent
+-- killed it at its 20 s deadline with NOTHING PRINTED - and every call inside that deadline joined the same
+-- child, so a cold window answered probe_pending on call1 AND call2 (measured through the tools path,
+-- nodes.list{wait_s=0.5, keep_running=true}): the capability column never fills.
+--
+-- The rendezvous already answers this question before anyone pays for it: /lookup carries `relay_attached`
+-- (rendezvous.rs:565) and M.reachable reads it. So a peer with no direct endpoint that the rendezvous says
+-- is NOT attached is answered BY NAME, now, instead of after a hold nobody can afford. Unknown stays
+-- unknown (M.reachable answers nil for an older rendezvous or a failed lookup): then the relay is still
+-- tried, exactly as before. lua/core/federation.lua has skipped such peers on this same fact since 30/10.
+local PROBE_ASK_ATTEMPTS = 1
+
 -- A read-only signed call to one peer, without the mesh first (this is a discovery read and must not
 -- change routing state for real calls) and without a refusal's retry policy.
-local function ask_capabilities(node)
+local function ask_capabilities(node, opts)
   local id = tostring(node.node_id or "")
   local cache_entry = caps_cache[id]
   local now = host.now()
   if cache_entry then
     local ttl = (cache_entry.capabilities and #cache_entry.capabilities > 0) and NODE_CAPS_TTL or NODE_CAPS_RETRY
     if (now - cache_entry.at) < ttl then return cache_entry.capabilities, cache_entry.reason end
+  end
+  -- A PEER THE RENDEZVOUS ALREADY KNOWS IS NOT ATTACHED IS NAMED, NOT WAITED OUT (see
+  -- PROBE_ASK_ATTEMPTS above for the measurement). One /lookup, ~10 ms, instead of a 20 s attach hold the
+  -- caller is killed inside of. Only a peer with NO direct endpoint: an advertised address is a path of its
+  -- own, and reachability of the relay says nothing about it. A rendezvous that does not answer the question
+  -- (nil) leaves the relay attempt exactly where it was.
+  if not M.endpoint(node) then
+    local reachable, why = M.reachable(node)
+    if reachable == false then
+      local reason = tostring(why or "not_attached")
+      caps_cache[id] = { at = now, reason = reason }
+      return nil, reason
+    end
   end
   local body = json.encode({ from_node_id = (M.identity() or {}).node_id, to_node_id = node.node_id,
     request_id = host.uuid(), capability = "capabilities", args = {} })
@@ -1394,7 +1437,10 @@ local function ask_capabilities(node)
     caps_cache[id] = { at = now, reason = tostring(problem) }
     return nil, tostring(problem)
   end
-  local response = M.request(node, "/node/call", body, headers)
+  -- ONE ATTEMPT when this ask runs inside a child that will be killed (a probe): a second hold is 20 s
+  -- it does not have. Every other caller passes no opts and keeps the fleet-wide retry policy.
+  local limits = type(opts) == "table" and opts.limits or nil
+  local response = M.request(node, "/node/call", body, headers, limits)
   if not response then
     caps_cache[id] = { at = now, reason = "remote_unreachable" }
     return nil, "remote_unreachable"
@@ -1431,7 +1477,7 @@ end
 
 function M.peer_capabilities(node, opts)
   if type(node) ~= "table" or node.local_node then return nil, "not_a_peer" end
-  return ask_capabilities(node)
+  return ask_capabilities(node, opts)
 end
 
 --- What this node ALREADY knows about its peers' capabilities, and how old each answer is.
@@ -1492,7 +1538,7 @@ function M.probe(selector)
   local node = M.find(selector)
   if not node then return { error = "node_unknown", node = tostring(selector or "") } end
   if node.local_node then return { node_id = node.node_id, local_node = true } end
-  local capabilities, why = ask_capabilities(node)
+  local capabilities, why = ask_capabilities(node, { limits = { attempts = PROBE_ASK_ATTEMPTS } })
   return { node_id = node.node_id, capabilities = capabilities, reason = capabilities and "asked" or tostring(why or "unknown") }
 end
 
@@ -1654,7 +1700,14 @@ M.RELAY_PEER_BUDGET_MS = 35000
 -- The reasons the relay deadline produces. Any of them means the same thing to the caller: the answer did
 -- not arrive in time, and the action may or may not have run on that node.
 M.RELAY_DEADLINE_REASONS = { relay_timeout = true, node_no_answer = true, node_not_attached = true,
-  node_busy = true, request_in_flight = true }
+  node_busy = true, request_in_flight = true,
+  -- The relay's OWN answer when the node did not answer inside the deadline its caller was given
+  -- (rust/wa-rendezvous/src/relay_client.rs, spawn_responder: a 504 with this code). Measured 24/11: two
+  -- `wa update work --tree --commit 53bb69b1` runs were rendered "remote_refused/relay_request_timeout,
+  -- layer node" - the master was told the node had REFUSED a request the node had not even reached,
+  -- while the node went on working for another 66 s and wrote its own, different refusal. A deadline is
+  -- not a refusal, and a code the relay really sends belongs in the list a caller reads it by.
+  relay_request_timeout = true }
 
 -- Model-facing: the real cap, and the exact call that does the same work ON that node instead of through
 -- the relay. Numbers are read from the constants above, never written twice.
@@ -1779,9 +1832,16 @@ function M.remote_call(selector, capability, args, options)
       local name = tostring(node.name or node.node_id or "the peer")
       return { error = "remote_error", detail = detail, node = node.name,
         retryable = response.retryable, rid = response.rid,
+        -- NOT KNOWN YET, in one field every caller can read (mission fleet-update-survives-a-slow-relay,
+        -- item 2): the deadline passed, and whether the action ran on that node is not known. The error
+        -- code stays remote_error because that is what the callers and rows already read; the FIELD is
+        -- what a caller that must not call this "refused" branches on (lua/core/remote_update.lua,
+        -- lua/core/land.lua). A sentence that led with the code alone let a deadline be reported as a
+        -- refusal twice on 24/11.
+        not_known_yet = true, state = "unknown",
         deadline_seconds = response.deadline_seconds or M.RELAY_DEADLINE_SECONDS,
         attempts = response.attempts or M.RELAY_ATTEMPTS,
-        message = M.relay_deadline_note(node, detail),
+        message = "NOT KNOWN YET - " .. M.relay_deadline_note(node, detail),
         fix = string.format('Start the work on that node and await it there: '
           .. 'tools.remote({node:"%s", capability:"operation", action:"start", command:"<the command>"}) '
           .. 'then tools.remote({node:"%s", capability:"operation", action:"await", id:"<id>", '
@@ -1797,6 +1857,34 @@ function M.remote_call(selector, capability, args, options)
   if tonumber(response.status) ~= 200 then
     -- The node answered, but not 200. Its body is unsigned: keep the allow-listed code only.
     local code = M.relay_code(response.body)
+    -- A DEADLINE IS NOT A REFUSAL (mission fleet-update-survives-a-slow-relay, item 2). The relay
+    -- answers its own 504 relay_request_timeout when the node did not answer inside the deadline this
+    -- caller was given (rust/wa-rendezvous/src/relay_client.rs, spawn_responder). MEASURED 24/11 on
+    -- work: `wa update work --tree --commit 53bb69b1` answered
+    -- {error:"remote_refused", reason:"relay_request_timeout", node_status:504, layer:"node"} - "the
+    -- node refused" - while the node was 66 s into a request it had accepted and had refused nothing
+    -- at all. So the deadline codes answer not_known_yet: retryable, unverified, and pointing at the
+    -- read-back that CAN settle it. The list is an allow-list: every other non-200 keeps the refusal
+    -- rendering it had, so a real unknown_caller is still a refusal with its hint.
+    if code and M.RELAY_DEADLINE_REASONS[code] then
+      local layer = response.transport == "direct" and "node" or "relay"
+      local name = tostring(node.name or node.node_id or "the peer")
+      return { error = "not_known_yet", reason = code, not_known_yet = true, state = "unknown",
+        layer = layer, node = node.name,
+        relay_status = layer == "relay" and tonumber(response.status) or nil,
+        node_status = layer == "node" and tonumber(response.status) or nil,
+        transport = response.transport, verified = false, retryable = true, rid = response.rid,
+        deadline_seconds = M.RELAY_DEADLINE_SECONDS, attempts = M.RELAY_ATTEMPTS,
+        message = string.format("NOT KNOWN YET: %s did not answer inside the deadline this call was given "
+          .. "(%d s) and the answer was %s, which says nothing about whether it ran - it was NOT refused. "
+          .. "Read the request back by its id on that node before asking again: a second request with the "
+          .. "same id starts nothing new.", name, M.RELAY_DEADLINE_SECONDS, tostring(code)),
+        fix = string.format("ask that node what became of it: tools.remote({node:%s, capability:%s, "
+          .. "args:{action:status, id:<id>}}) - the id is in the request you sent, and the node "
+          .. "answers accepted/running/installed/failed from its own records.",
+          string.format("%q", name), string.format("%q", tostring(capability or "the capability"))),
+        input = tostring(capability or "the remote call") }
+    end
     if code then
       local refusal = M.refusal("node", code, tonumber(response.status), node)
       refusal.transport = response.transport

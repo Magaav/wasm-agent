@@ -161,7 +161,8 @@ M.schema_at=schema_at
 
 -- What the call actually sent at that path: the kind, so a type refusal says "sent string" instead of
 -- leaving the model to re-read its own text. Parsed from the argument text the boundary carries.
-local function received_kind(text,path)
+-- The parsed node the call sent at `path` (`arguments.limit`), or nil.
+local function received_node(text,path)
  if type(text)~='string' or text=='' or type(path)~='string' then return nil end
  local node=contract.parse(text)
  if not node then return nil end
@@ -175,6 +176,12 @@ local function received_kind(text,path)
   if not cursor then return nil end
  end
  if type(cursor)~='table' then return nil end
+ return cursor
+end
+
+local function received_kind(text,path)
+ local cursor=received_node(text,path)
+ if not cursor then return nil end
  if cursor.kind=='number' then
   if cursor.value%1==0 then return 'integer' end
   return 'number'
@@ -182,6 +189,36 @@ local function received_kind(text,path)
  return cursor.kind
 end
 M.received_kind=received_kind
+
+-- THE RANGE A RANGE REFUSAL NAMES (whatsapp-finds-a-chat-by-name item 4, refusals-that-help): "limit must be 1-50,
+-- got 200" in one sentence, read from the schema the call was checked against and the value the call sent, so a
+-- model fixes the call in the next round instead of guessing the bound. Empty when the schema gives no bound.
+local function num(v) if v%1==0 then return string.format('%d',v) end return tostring(v) end
+local function bounds(low,high,unit)
+ unit=unit or ''
+ if (high or low)==1 and not (low and high) then unit=(unit:gsub('s$','')) end
+ if low and high then return num(low)..'-'..num(high)..unit end
+ if low then return 'at least '..num(low)..unit end
+ if high then return 'at most '..num(high)..unit end
+ return nil
+end
+local function range_clause(head,schema,sent)
+ if type(schema)~='table' then return '' end
+ local want,got
+ if head=='schema_range' then
+  want=bounds(schema.minimum,schema.maximum)
+  if sent and sent.kind=='number' then got=num(sent.value) end
+ elseif head=='schema_length' then
+  want=bounds(schema.minLength,schema.maxLength,' characters')
+  if sent and sent.kind=='string' then got=num(utf8 and utf8.len(sent.value) or #sent.value) end
+ elseif head=='schema_items' then
+  want=bounds(schema.minItems,schema.maxItems,' items')
+  if sent and sent.kind=='array' then got=num(#(sent.children or {})) end
+ end
+ if not want then return '' end
+ return ': it must be '..want..(got and (', got '..got) or '')
+end
+M.range_clause=range_clause
 
 -- Codes whose cause is read from their own site. Every entry here was written against the code it
 -- describes; a wrong sentence is worse than a generic true one, so an entry exists only where the
@@ -221,6 +258,12 @@ local CODES={
   fix='rename one of the two arguments and send the call again{example_clause}.'},
  schema_unsupported={message='the schema of {tool} uses a JSON-Schema keyword this node does not implement, so it cannot know what the tool accepts and refused the call rather than guess ({origin}).',
   fix='this is a tool-definition problem, not a call problem: report the keyword named in the code; the tool cannot be called until its schema is one this node validates.'},
+ -- The one rule (lua/core/json_contract.lua, 25/11): an object schema is CLOSED unless it says
+ -- otherwise, so a name it does not declare is refused before anything runs. The suggestion is the
+ -- schema's own nearest name, carried by the code's own detail ("unknown_argument:q - did you mean
+ -- query?"), so no site restates it and the sentence cannot disagree with the code.
+ unknown_argument={message='{tool} does not take the argument `{input}` - its own schema never declares that name, so nothing was dispatched ({origin}).',
+  fix='drop `{input}`{did_you_mean}; {tool} takes {accepted}'},
  schema_extra={message='{tool} does not take the argument `{input}`; the call carried a name that is not in its schema ({origin}).',
   fix='drop `{input}`; {tool} takes {accepted}'},
  schema_required={message='{tool} needs `{input}` and the call did not carry it ({origin}).',
@@ -229,11 +272,11 @@ local CODES={
   fix='send `{input}` as {expected}: {tool} takes {accepted}'},
  schema_enum={message='`{input}` for {tool} is not one of the values it accepts ({origin}).',
   fix='send one of {expected} for `{input}`: {tool} takes {accepted}'},
- schema_range={message='`{input}` for {tool} is outside the range it accepts ({origin}).',
+ schema_range={message='`{input}` for {tool} is outside the range it accepts{range} ({origin}).',
   fix='send `{input}` within {expected}: {tool} takes {accepted}'},
- schema_length={message='`{input}` for {tool} is the wrong length for what it accepts ({origin}).',
+ schema_length={message='`{input}` for {tool} is the wrong length for what it accepts{range} ({origin}).',
   fix='send `{input}` within {expected}: {tool} takes {accepted}'},
- schema_items={message='`{input}` for {tool} carries the wrong number of items ({origin}).',
+ schema_items={message='`{input}` for {tool} carries the wrong number of items{range} ({origin}).',
   fix='send `{input}` within {expected}: {tool} takes {accepted}'},
  schema_anyof={message='the arguments for {tool} match none of the call shapes it accepts, and `{input}` is the first place they part ({origin}).',
   fix='send one of the accepted shapes; {tool} takes {accepted}.'},
@@ -376,8 +419,8 @@ local CODES={
   fix='send ONE form: `{"path","old_text","new_text"}` or `{"path","edits":[{"selection","replacement_lines"}]}`.'},
  edits_required_1_to_64={message='`edits` must be a dense array of 1 to 64 edits and the call sent something else ({origin}).',
   fix='send `edits` as an array of 1 to 64 objects, no nils and no holes.'},
- edit_anchor_outside_read_page={message='this session read only part of this file, and the anchor is outside every byte range that read returned, so it was quoted from a page nobody was given ({origin}).',
-  fix='read the page that holds the anchor (read with offset/column, or the truncation.next the partial page named) and quote the bytes from it; a whole-file read of the same version clears this.'},
+ edit_anchor_outside_read_page={message='the anchor sits on line {line} of this file, and this session read only part of this file: at this version it was shown {served}, so the bytes it quotes came from a page nobody was given ({origin}).',
+  fix='nothing was written: `read` with `offset` {read_offset} (the line) and `limit` {read_limit} shows the bytes at the anchor, then send the same edit; a whole-file read clears this too.'},
  edit_read_page_invalid={message='the page record this call carried for the file on that node could not be read, so whether the anchor was ever shown to this session is unknown ({origin}).',
   fix='nothing was changed. That record is written by the node holding the session, never by hand: if this repeats, that node and this one are on different versions - check `nodes` and update the older one.'},
  old_text_not_found={message='`old_text` appears nowhere in the file, so nothing could be replaced ({origin}).',
@@ -386,6 +429,8 @@ local CODES={
   fix='include enough surrounding text to make the match unique, or use the range form with a `selection` receipt.'},
  overlapping_edits={message='two edits in the same call touch the same bytes ({origin}).',
   fix='merge them into one edit, or drop the overlapping one.'},
+ write_of_partial_read_page={message='the body is exactly the {written_bytes} bytes this session was shown of a {file_bytes}-byte file ({served}), so this write would replace the file with a window onto it ({origin}).',
+  fix='nothing was written. Read the whole file first, or change the part you mean with `edit` (`old_text`/`new_text`); a `write` needs the complete body.'},
  write_failed={message='the write reached the filesystem and did not succeed; its effect is unknown ({origin}).',
   fix='read the path to see what landed before writing again; a replay of an unknown effect is refused by design.'},
  read_range_out_of_bounds={message='the requested line is past the end of the file ({origin}).',
@@ -679,6 +724,11 @@ local CODES={
   fix='the forms are `results.get(hashOrOp)`, `results.last(n)`, `results.diff(a,b)` and `results.reuse(tool,{max_age_s})`.'},
  remote_error={message='the peer call failed on the far side ({origin}).',
   fix='read the peer own words in `detail`; the call reached it, so check the effect there before sending it again.'},
+ -- A relayed call that passed the deadline its caller was given: the answer did not arrive in time, and
+ -- whether the action ran on that node is NOT KNOWN. It is not a refusal, and the caller must not report
+ -- it as one (measured 24/11: two `wa update work` runs were shown to the operator as the node refusing).
+ not_known_yet={message='the deadline passed before that node answered, so whether it ran is not known ({origin}).',
+  fix='read the request back by its id on that node (its own status action answers accepted/running/installed/failed) before asking again; a second request with the same id starts nothing new.'},
  -- placement and the orchestration queue (the coordinator\'s own surface)
  placement_queue_full={message='this owner already has the maximum number of queued placements, so the request was dropped ({origin}).',
   fix='wait for a queued task to settle (its state is readable on the task row), or place fewer tasks in one round.'},
@@ -1002,28 +1052,51 @@ function M.build(code,fields,ctx)
   if #named>0 then origin=table.concat(named,', ') end
  end
  local input=refused_input(fields,ctx)
+ -- The one refusal that has to hand back the reader's own position instead of naming it (the anchor
+ -- fence, `edit_anchor_outside_read_page`): the line the anchor really sits on, the call that shows it,
+ -- and what the session had been served. A site that carries none of these renders no placeholder text.
+ local next_read=type(fields.next)=='table' and type(fields.next.read)=='table' and fields.next.read or nil
  local path=detail or nil
  local field=path_field(path) or path_field(fields.field or fields.option or '')
  local vars={origin=origin,site=ctx.site or 'the call',tool=ctx.tool or fields.tool or 'this tool',
   detail=detail and bounded(detail,M.MAX_MESSAGE) or '',input=input or '',
   field=field or '',rule=words(head),code=head,
   accepted=M.accepted(ctx.parameters) or 'the arguments its own schema lists',
+  -- Filled only for the one refusal that makes a suggestion; every other sentence renders it as nothing,
+  -- so a template can carry it without a second sentence for the common case.
+  did_you_mean='',range='',
   expected='',received='',example=fields.example or ctx.example or '',
   -- `{example_clause}` is ", e.g. X" and `{example_sentence}` is " Then send: X."; both empty when the
   -- site recorded no example, so a sentence never ends in "e.g. ." or "Then send: .".
   example_clause=((fields.example or ctx.example) and (', e.g. '..tostring(fields.example or ctx.example))) or '',
   example_sentence=((fields.example or ctx.example) and (' Then send: '..tostring(fields.example or ctx.example)..'.')) or '',
-  available_sentence=available_sentence(fields,ctx)}
+  available_sentence=available_sentence(fields,ctx),
+  line=fields.anchor_line and tostring(fields.anchor_line) or '',
+  read_offset=next_read and next_read.offset and tostring(next_read.offset)
+    or (fields.anchor_line and tostring(fields.anchor_line) or ''),
+  read_limit=next_read and next_read.limit and tostring(next_read.limit) or '',
+  served=fields.served and bounded(fields.served,80) or '',
+  file_bytes=fields.file_bytes and tostring(fields.file_bytes) or '',
+  written_bytes=fields.written_bytes and tostring(fields.written_bytes) or ''}
  if fields.input==nil and detail then vars.input=bounded(detail) end
  -- A code with no detail (`{error='unknown_tool'}`) still names a tool in the call itself, so the
  -- sentence says which one instead of quoting nothing.
  if vars.input=='' then vars.input=input or tostring(fields.tool or ctx.tool or '') end
+ -- `unknown_argument:q - did you mean query?`: the contract's own words carry the name sent and the name
+ -- it read as nearest, so the sentence repeats both without any site restating them.
+ if head=='unknown_argument' and type(detail)=='string' then
+  local sent,did=detail:match('^(.-) %- did you mean (.+)%?$')
+  if sent and did and sent~='' and did~='' then
+   vars.field=sent;vars.input=sent;vars.did_you_mean=', did you mean `'..did..'`?'
+  end
+ end
  -- A `schema_*` code records a PATH (`arguments.limit`); what a model has to change is its last name.
  if head:match('^schema_') and vars.field~='' then vars.input=vars.field end
  if path then
   local schema=schema_at(ctx.parameters or fields.parameters,path)
   vars.expected=schema and (schema_type(schema) or 'the type its schema gives') or 'the type its schema gives'
   vars.received=received_kind(ctx.input,path) or received_kind(fields.input,path) or 'another type'
+  vars.range=range_clause(head,schema,received_node(ctx.input,path) or received_node(fields.input,path))
   if vars.field=='' then vars.field=path_field(path) or '' end
  end
  -- The family that describes this code, matched once and used for both halves of the sentence.

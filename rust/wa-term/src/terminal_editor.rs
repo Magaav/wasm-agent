@@ -228,6 +228,15 @@ impl Editor {
     fn replace(&mut self, text: &str) { self.chars = text.chars().collect(); self.cursor = self.chars.len(); }
     fn insert(&mut self, ch: char) { self.delete_selection(); self.chars.insert(self.cursor, ch); self.cursor += 1; }
     /// The selected range `[start, end)`, when there is one.
+    /// The draft as it stands (its text, without bash mode's `!`): what the node shows and what the
+    /// wire reads (`editor_state`).
+    pub fn draft(&self) -> String { self.text() }
+    /// The history the node recalls with Up/Down, newest last: the node keeps it in Lua's config and
+    /// hands it over with the rest of the state.
+    pub fn set_history(&mut self, history: Vec<String>) {
+        self.history = history;
+        self.history_at = None;
+    }
     pub fn selection(&self) -> Option<(usize, usize)> {
         let anchor = self.anchor?;
         let cursor = self.cursor.min(self.chars.len());
@@ -1009,15 +1018,37 @@ pub fn carries_secret(line: &str) -> bool {
 const QUEUED_MAX: usize = 3;
 const PLACEHOLDER: &str = "Type a message, or / for commands";
 
+/// One row of a panel's list.
+///
+/// `heading` is the name of the group this row STARTS (`/mcp`'s "wasm-agent built-in MCPs", "User MCPs"):
+/// the renderer draws it as a row of its own, above this one, and no key ever selects it - the letters and
+/// digits a page offers index OPTIONS, and a heading is not one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PanelOption {
+    pub label: String,
+    pub hint: String,
+    pub heading: Option<String>,
+    /// What a CLICK on this row puts on the clipboard (`copy` in the spec): the full id behind a
+    /// shortened row, a path, a command. None on every page that did not ask for one.
+    pub copy: Option<String>,
+}
+
 /// A panel over the bottom of the screen, the way Claude Code shows `/model` or `/usage`: a title, a
 /// few lines, then a list to pick from or a field to type in, and Esc closes it. Lua describes it
 /// (`host.panel`) and gets back what the reader chose; while it is open every keystroke is its own.
 ///
 /// A secret field shows bullets and nothing else, never enters the editor's history and never
 /// reaches the transcript: its text goes only into the result handed to the caller.
+/// What a row of a panel is, for the pointer: an option, or a line of a copy fence.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hit { Option(usize), Line(usize) }
+
 #[derive(Default)]
 pub struct Panel {
-    pub title: String, pub lines: Vec<String>, pub options: Vec<(String, String)>, pub selected: usize,
+    pub title: String, pub lines: Vec<String>, pub options: Vec<PanelOption>, pub selected: usize,
+    /// Whether the rows are numbered. A menu is numbered; a page of groups is not (`/mcp`'s list, 24/11:
+    /// "no numbering" - the number in front of a row is one thing the operator asked to be rid of).
+    pub numbered: bool,
     pub input: Option<bool>, pub placeholder: String, pub hint: String,
     /// A field that keeps its spaces: what an `input: "line"` page types into. A `text` field drops
     /// whitespace (it has always been a name, a key or a path); a message draft is a sentence, and a
@@ -1027,6 +1058,14 @@ pub struct Panel {
     /// (`{"e": 2}`). Opt-in per page, so no other panel's keys change: pressing a letter on a list
     /// that did not name it still does nothing.
     pub keys: Vec<(u8, usize)>,
+    /// The letters a page names as an ACTION rather than a row (`{"c": "copy"}`): pressing one asks
+    /// the caller for it - `{"action": "key", "key": "copy", "index": <the row the reader was on>}`
+    /// - and the panel is NOT finished by it, because the list is still there to pick from.
+    pub key_actions: Vec<(u8, String)>,
+    /// What a click on each of `lines` copies (`{"text": ..., "copy": ...}` in the spec): a COPY FENCE, the
+    /// one the chat draws (`┌─ ⧉ title`, Victor's copy fence law 29/11). Parallel to `lines`; None for a
+    /// line that copies nothing, which is every line a page gives as a plain string.
+    pub line_copies: Vec<Option<String>>,
     text: Vec<char>, escape: Vec<u8>, paste: bool, utf8: Vec<u8>,
     pub result: Option<serde_json::Value>, pub width: usize, pub rows: usize,
 }
@@ -1034,11 +1073,27 @@ pub struct Panel {
 impl Panel {
     pub fn from_spec(spec: &serde_json::Value, width: usize, rows: usize) -> Panel {
         let text = |key: &str| spec.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let lines = spec.get("lines").and_then(|v| v.as_array()).map(|a| a.iter()
-            .map(|l| l.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
-        let options: Vec<(String, String)> = spec.get("options").and_then(|v| v.as_array()).map(|a| a.iter().map(|o| (
-            o.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            o.get("hint").and_then(|v| v.as_str()).unwrap_or("").to_string())).collect()).unwrap_or_default();
+        // A line is a string, or `{"text", "copy"}`: a row of a copy fence, which a click (or Ctrl+Y) copies.
+        let (lines, line_copies): (Vec<String>, Vec<Option<String>>) = spec.get("lines").and_then(|v| v.as_array())
+            .map(|a| a.iter().map(|l| match l.as_str() {
+                Some(text) => (text.to_string(), None),
+                None => (l.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    l.get("copy").and_then(|v| v.as_str()).filter(|text| !text.is_empty()).map(str::to_string)),
+            }).unzip()).unwrap_or_default();
+        // One row, with the group it may START (`heading`): the renderer draws that name as a row of its
+        // own above this one, and no key selects it. The field is absent on every page that has groups of
+        // one, which is every page but `/mcp`'s list.
+        let options: Vec<PanelOption> = spec.get("options").and_then(|v| v.as_array()).map(|a| a.iter().map(|o|
+            PanelOption {
+                label: o.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                hint: o.get("hint").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                // An EMPTY heading is kept: it is the blank row that sets a block of rows apart from the group
+                // above it, and dropping it here would put the folded rows back among the connectors.
+                heading: o.get("heading").and_then(|v| v.as_str()).map(str::to_string),
+                copy: o.get("copy").and_then(|v| v.as_str()).filter(|text| !text.is_empty()).map(str::to_string),
+            }).collect()).unwrap_or_default();
+        // A page that does not say is numbered: every panel that existed before this field was one.
+        let numbered = spec.get("numbered").and_then(|v| v.as_bool()).unwrap_or(true);
         let input = match spec.get("input").and_then(|v| v.as_str()) {
             Some("secret") => Some(true),
             Some("text") => Some(false),
@@ -1064,6 +1119,14 @@ impl Panel {
                 Some((byte[0].to_ascii_lowercase(), option))
             })
             .collect()).unwrap_or_default();
+        let key_actions: Vec<(u8, String)> = spec.get("keys_action").and_then(|v| v.as_object())
+            .map(|object| object.iter().filter_map(|(letter, action)| {
+                let byte = letter.as_bytes();
+                if byte.len() != 1 { return None; }
+                let name = action.as_str()?.to_string();
+                if name.is_empty() { return None; }
+                Some((byte[0].to_ascii_lowercase(), name))
+            }).collect()).unwrap_or_default();
         let selected = spec.get("selected").and_then(|v| v.as_u64()).map(|n| (n as usize).saturating_sub(1)).unwrap_or(0)
             .min(options.len().saturating_sub(1));
         let hint = match text("hint") {
@@ -1072,18 +1135,26 @@ impl Panel {
             _ if !options.is_empty() => "\u{2191}\u{2193} to move \u{b7} Enter to select \u{b7} Esc or \u{2190} to go back".into(),
             _ => "Esc or \u{2190} to go back".into(),
         };
-        Panel { title: text("title"), lines, options, selected, input, placeholder: text("placeholder"), hint,
-            spaces, keys, text: value, width, rows, ..Default::default() }
+        Panel { title: text("title"), lines, options, selected, numbered, input, placeholder: text("placeholder"), hint,
+            spaces, keys, key_actions, line_copies, text: value, width, rows, ..Default::default() }
     }
 
+    /// The rows a page's group headings take: one each, and only on a page that has them (`/mcp`'s list).
+    /// Counted over every option rather than only the visible ones - an upper bound, so the window never
+    /// grows past the screen because a heading appeared in it.
+    fn heading_rows(&self) -> usize {
+        self.options.iter().filter(|option| option.heading.is_some()).count()
+    }
     /// How many options are on screen at once; the window follows the selection.
     fn visible_options(&self) -> usize {
         let fixed = 2 + 2 + self.lines.len() + 1 + 2; // dividers, title + gap, lines, gap, gap + hint
-        self.options.len().min(PANEL_OPTIONS).min(self.rows.saturating_sub(fixed + 2).max(1))
+        let headings = self.heading_rows();
+        self.options.len().min(PANEL_OPTIONS).min(self.rows.saturating_sub(fixed + 2 + headings).max(1))
     }
     fn body(&self) -> usize {
         let choice = if self.input.is_some() { 2 } else if self.options.is_empty() { 0 } else { 1 + self.visible_options() };
-        2 + self.lines.len() + choice + 2
+        let headings = if self.input.is_some() || self.options.is_empty() { 0 } else { self.heading_rows() };
+        2 + self.lines.len() + choice + headings + 2
     }
     pub fn pasting(&self) -> bool { self.paste }
     /// Rows the panel takes, borders included.
@@ -1111,7 +1182,9 @@ impl Panel {
         // field, every printable byte is the text being typed.
         if self.input.is_none() {
             if let Some(act) = keymap::panel_digit(byte) { self.perform(act, byte); return; }
-            if !self.options.is_empty() {
+            // `key_actions` counts too: a page whose letters are ACTIONS (`c` copies, `r` renames) has
+            // named its letters just as much as one whose letters pick rows.
+            if !self.options.is_empty() || !self.key_actions.is_empty() {
                 if let Some(act) = keymap::panel_letter() { self.perform(act, byte); return; }
             }
         }
@@ -1166,18 +1239,39 @@ impl Panel {
                         self.selected = index - 1;
                         self.finish(serde_json::json!({"action": "select", "index": *index}));
                     }
+                } else if let Some((_, action)) = self.key_actions.iter().find(|(named, _)| *named == letter) {
+                    // An ACTION letter: the reader asked for something to happen to the row they are on,
+                    // not to pick it. It finishes the page like every other answer - a panel that keeps
+                    // drawing while its answer is already with the caller reads keys and does nothing
+                    // (measured: Esc and Enter were swallowed after `c`). The caller re-opens the list
+                    // when it wants the reader back on it.
+                    self.finish(serde_json::json!({"action": "key", "key": action,
+                        "index": self.selected + 1}));
                 }
             }
             A::Backspace => { if self.input.is_some() { self.text.pop(); } }
             A::ClearField => { if self.input.is_some() { self.text.clear(); } }
+            // Ctrl+Y: what the page offers to copy - the row the reader is on when it carries an id, else
+            // the page's copy fence. Answered as the copy key, so the caller has one path for both.
+            A::Copy => {
+                let row = self.options.get(self.selected).is_some_and(|option| option.copy.is_some());
+                let line = self.line_copies.iter().position(Option::is_some);
+                if row {
+                    self.finish(serde_json::json!({"action": "key", "key": "copy", "index": self.selected + 1}));
+                } else if let Some(line) = line {
+                    self.finish(serde_json::json!({"action": "key", "key": "copy", "index": self.selected + 1, "line": line + 1}));
+                }
+            }
         }
     }
 
     /// The panel, anchored to the bottom row, and the cursor where typing goes (hidden otherwise):
     /// a divider above and below, and the text at the edge - no box, no padding.
-    pub fn render(&self) -> String {
+    /// THE ROWS THIS PANEL DRAWS, and which OPTION each one is (`None` for a title, a line, a heading
+    /// and the hint). One plan, used by `render` and by the pointer: a click that hit-tested a second
+    /// copy of this layout would drift from what is on the screen.
+    fn plan(&self) -> (Vec<(String, Option<Hit>)>, Option<(usize, usize)>) {
         let w = self.width.max(20);
-        // Colour sequences (`ESC [ ... m`, a `/status` bar) take no cells: copied through, not counted.
         let fit = |text: &str| -> String {
             let mut out = String::new(); let mut used = 0; let mut sequence = false;
             for ch in text.chars() {
@@ -1188,13 +1282,20 @@ impl Panel {
             if sequence || out.contains('\x1b') { out.push_str(RESET); }
             out
         };
-        let mut rows: Vec<String> = Vec::new();
-        rows.push(format!("\x1b[1m{}{RESET}", fit(&self.title)));
-        rows.push(String::new());
-        for text in &self.lines { rows.push(fit(text)); }
+        let mut rows: Vec<(String, Option<Hit>)> = Vec::new();
+        rows.push((format!("\x1b[1m{}{RESET}", fit(&self.title)), None));
+        rows.push((String::new(), None));
+        for (index, text) in self.lines.iter().enumerate() {
+            let copies = self.line_copies.get(index).is_some_and(Option::is_some);
+            let shown = fit(text);
+            // A copy fence's opening row carries the icon where the chat's does (`┌─ ⧉ title`): the same
+            // function places it, so a page and the chat cannot draw two different fences.
+            let shown = if copies { crate::transcript::icon_after_corner(&shown).map(|(row, _)| row).unwrap_or(shown) } else { shown };
+            rows.push((shown, copies.then_some(Hit::Line(index))));
+        }
         let mut cursor = None;
         if let Some(secret) = self.input {
-            rows.push(String::new());
+            rows.push((String::new(), None));
             let (body, col) = if self.text.is_empty() {
                 (format!("{PROMPT}{HINT}{}{RESET}", fit(&self.placeholder)), 2)
             } else if secret {
@@ -1207,33 +1308,92 @@ impl Panel {
                 (shown, used)
             };
             cursor = Some((rows.len(), col));
-            rows.push(body);
+            rows.push((body, None));
         } else if !self.options.is_empty() {
-            rows.push(String::new());
-            let label_width = self.options.iter().map(|(l, _)| l.chars().count()).max().unwrap_or(0) + 2;
+            rows.push((String::new(), None));
+            let label_width = self.options.iter().map(|option| option.label.chars().count()).max().unwrap_or(0) + 2;
             let shown = self.visible_options();
             let start = self.selected.saturating_sub(shown - 1).min(self.options.len() - shown);
-            for (index, (label, hint)) in self.options.iter().enumerate().skip(start).take(shown) {
+            for (index, option) in self.options.iter().enumerate().skip(start).take(shown) {
+                // A group's name, drawn as a row of its own above the row it starts: never a choice, never
+                // marked, and a blank row keeps it apart from the group above it.
+                if let Some(heading) = option.heading.as_deref() {
+                    if index > 0 { rows.push((String::new(), None)); }
+                    if !heading.is_empty() { rows.push((fit(heading), None)); }
+                }
                 let mark = if index == self.selected { "\u{276f}" } else { " " };
                 let digits = self.options.len().to_string().len();
-                let head = fit(&format!("{mark} {:>digits$}. {:<label_width$}", index + 1, label));
+                let head = if self.numbered {
+                    fit(&format!("{mark} {:>digits$}. {:<label_width$}", index + 1, option.label))
+                } else {
+                    fit(&format!("{mark} {:<label_width$}", option.label))
+                };
                 let room = w.saturating_sub(head.chars().map(cell_width).sum());
-                let tail: String = clip_cells(hint, room);
-                rows.push(if index == self.selected { format!("{SELECTED}{head}{tail}{RESET}") }
-                    else { format!("{head}{HINT}{tail}{RESET}") });
+                let tail: String = clip_cells(&option.hint, room);
+                rows.push((if index == self.selected { format!("{SELECTED}{head}{tail}{RESET}") }
+                    else { format!("{head}{HINT}{tail}{RESET}") }, Some(Hit::Option(index))));
             }
         }
-        rows.push(String::new());
+        rows.push((String::new(), None));
         let hint = if self.options.len() > self.visible_options() {
             format!("{} \u{b7} {}/{}", self.hint, self.selected + 1, self.options.len())
         } else { self.hint.clone() };
-        rows.push(format!("{HINT}{}{RESET}", fit(&hint)));
+        rows.push((format!("{HINT}{}{RESET}", fit(&hint)), None));
         let keep = self.height().saturating_sub(2);
         if rows.len() > keep {
             let drop = (rows.len() - keep).min(rows.len().saturating_sub(2));
             rows.drain(2..2 + drop);
             if let Some((row, _)) = cursor.as_mut() { *row -= drop; }
         }
+        (rows, cursor)
+    }
+
+    /// Which option a screen row (1-based) is, when it is one: what a click on this panel means.
+    pub fn option_at(&self, screen_row: usize) -> Option<usize> {
+        match self.hit_at(screen_row)? { Hit::Option(index) => Some(index), Hit::Line(_) => None }
+    }
+
+    fn hit_at(&self, screen_row: usize) -> Option<Hit> {
+        let (plan, _) = self.plan();
+        let top = self.rows.saturating_sub(plan.len() + 1);
+        if screen_row <= top { return None; }
+        plan.get(screen_row - top - 1).and_then(|(_, hit)| *hit)
+    }
+
+    /// The text a click on this row copies, when the page gave that row one (`copy` in the spec): an
+    /// option's id, or a copy fence's text.
+    pub fn copy_at(&self, screen_row: usize) -> Option<String> {
+        match self.hit_at(screen_row)? {
+            Hit::Option(index) => self.options.get(index).and_then(|option| option.copy.clone()),
+            Hit::Line(index) => self.line_copies.get(index).cloned().flatten(),
+        }
+    }
+
+    /// A press on the page (Victor 29/11: /sessions click-to-copy, /login's link in a copy fence). A row that
+    /// copies something answers the page the way its copy KEY does - `{"action": "key", "key": "copy", ...}` -
+    /// so the caller copies and says so on its own page, by one path. `true` when the press was an answer.
+    pub fn click(&mut self, screen_row: usize) -> bool {
+        if self.result.is_some() { return false; }
+        match self.hit_at(screen_row) {
+            Some(Hit::Option(index)) if self.options.get(index).is_some_and(|option| option.copy.is_some()) => {
+                self.selected = index;
+                self.finish(serde_json::json!({"action": "key", "key": "copy", "index": index + 1, "via": "click"}));
+                true
+            }
+            Some(Hit::Line(index)) if self.line_copies.get(index).is_some_and(Option::is_some) => {
+                self.finish(serde_json::json!({"action": "key", "key": "copy", "index": self.selected + 1,
+                    "line": index + 1, "via": "click"}));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn render(&self) -> String {
+        let w = self.width.max(20);
+        // Colour sequences (`ESC [ ... m`, a `/status` bar) take no cells: copied through, not counted.
+        let (plan, cursor) = self.plan();
+        let rows: Vec<String> = plan.into_iter().map(|(text, _)| text).collect();
         let top = self.rows.saturating_sub(rows.len() + 1);
         let divider = format!("{PANEL}{}{RESET}", "\u{2500}".repeat(w));
         let mut frame = format!("\x1b[?25l\x1b[{top};1H\x1b[2K{divider}");
@@ -1303,33 +1463,8 @@ pub fn clip_cells(text: &str, room: usize) -> String {
 /// (the context ball's level, lua/core/cli_view.lua), and counting its bytes as characters would
 /// clip a row that fits the terminal, while cutting inside one would print the rest as text
 /// (Victor, 19/11: a status row measures what the terminal draws).
-// UTF-8 is not a terminal column count. Keep CJK and emoji inside the viewport;
-// combining marks share their preceding cell. A full grapheme engine would also
-// handle ZWJ sequences, but this covers the common terminal width contract.
-fn cell_width(ch: char) -> usize {
-    let cp = ch as u32;
-    // Text variation selectors and zero-width joiners take no cell; the emoji selector U+FE0F
-    // (`❤️` = `❤` + it) widens its base to two cells, so it counts as the second (the default 1).
-    // lua/core/markdown.lua (`cell`) is this function's twin: a table Lua lays out is wrapped here.
-    if (0x300..=0x36f).contains(&cp) || (0x1ab0..=0x1aff).contains(&cp)
-        || (0xfe00..=0xfe0e).contains(&cp) || (0x200b..=0x200d).contains(&cp) { return 0; }
-    if (0x1100..=0x115f).contains(&cp) || (0x2e80..=0xa4cf).contains(&cp)
-        || (0xac00..=0xd7a3).contains(&cp) || (0xf900..=0xfaff).contains(&cp)
-        || (0xfe10..=0xfe6f).contains(&cp) || (0xff01..=0xff60).contains(&cp)
-        || (0x1f300..=0x1faff).contains(&cp) || wide_emoji(cp) { 2 } else { 1 }
-}
-
-/// The emoji below U+1F300 that a terminal draws TWO cells wide (Unicode `Emoji_Presentation`, East
-/// Asian Width W): `\u{23f3}` is the run block's waiting mark. Counted as one cell, its row was padded
-/// one cell too far, the scrollbar's glyph wrapped onto the next row and scrolled the pane (Victor
-/// 21/11: "the scrollbar splits while a call waits").
-fn wide_emoji(cp: u32) -> bool {
-    matches!(cp, 0x231a..=0x231b | 0x23e9..=0x23ec | 0x23f0 | 0x23f3 | 0x25fd..=0x25fe | 0x2614..=0x2615
-        | 0x2648..=0x2653 | 0x267f | 0x2693 | 0x26a1 | 0x26aa..=0x26ab | 0x26bd..=0x26be | 0x26c4..=0x26c5
-        | 0x26ce | 0x26d4 | 0x26ea | 0x26f2..=0x26f3 | 0x26f5 | 0x26fa | 0x26fd | 0x2705 | 0x270a..=0x270b
-        | 0x2728 | 0x274c | 0x274e | 0x2753..=0x2755 | 0x2757 | 0x2795..=0x2797 | 0x27b0 | 0x27bf
-        | 0x2b1b..=0x2b1c | 0x2b50 | 0x2b55)
-}
+// The table is wa-text's (29/11, one owner for the three copies).
+fn cell_width(ch: char) -> usize { wa_text::cell_width(ch) }
 
 #[cfg(test)]
 mod tests {
@@ -1403,6 +1538,72 @@ mod tests {
         panel.feed(0x1b);
         panel.escape();
         assert_eq!(panel.result, Some(serde_json::json!({"action": "cancel"})));
+    }
+
+    /// A page of groups (`/mcp`'s list, 24/11): a heading is a row of its own above the row it starts, and
+    /// it is never a choice; `numbered: false` is a list a reader scans rather than a menu to count.
+    #[test]
+    fn a_group_heading_is_a_row_of_its_own_and_never_a_choice() {
+        let spec = serde_json::json!({
+            "title": "MCP servers",
+            "lines": ["3 servers"],
+            "numbered": false,
+            "options": [
+                {"label": "\u{2714} WhatsApp", "hint": "8 tools", "heading": "wasm-agent built-in MCPs"},
+                {"label": "\u{2714} Colmeio bills", "hint": "25 tools", "heading": "User MCPs"},
+                {"label": "! Reports", "hint": "needs token"},
+                {"label": "On other nodes - 2 hidden", "heading": ""},
+                {"label": "1 retired"},
+            ],
+            "selected": 1,
+        });
+        let mut panel = Panel::from_spec(&spec, 80, 24);
+        let frame = panel.render();
+        let rows = drawn_rows(&frame);
+        let at = |needle: &str| rows.iter().position(|row| row.contains(needle));
+        let built_in = at("wasm-agent built-in MCPs").expect("the first heading is drawn");
+        let whatsapp = at("WhatsApp").expect("its row is drawn");
+        let user = at("User MCPs").expect("the second heading is drawn");
+        let bills = at("Colmeio bills").expect("its row is drawn");
+        assert!(built_in < whatsapp && whatsapp < user && user < bills, "each heading is above its group: {rows:?}");
+        // The second heading gets a blank row of its own above it, so the groups read as two.
+        assert_eq!(rows[user - 1], "", "a blank row separates the groups: {rows:?}");
+        assert_eq!(rows[built_in - 1], "", "and the first heading sits under the title's own gap: {rows:?}");
+        // THE RIGHT COLUMN IS ONE COLUMN, whatever glyph starts the row. The check mark is three bytes and one
+        // cell; a renderer that pads by BYTES puts its hint two cells to the left of every other row's, which is
+        // exactly what /mcp's 80-column text capture did before 24/11 (measured: head chars 28 vs 30). Cells
+        // here, because a cell is what a terminal draws.
+        let column_of = |needle: &str, hint: &str| -> usize {
+            let row = rows.iter().find(|row| row.contains(needle)).unwrap_or_else(|| panic!("no row {needle}"));
+            let at = row.find(hint).unwrap_or_else(|| panic!("no hint {hint} in {row:?}"));
+            visible_cells(&row[..at]) + 1
+        };
+        assert_eq!(column_of("WhatsApp", "8 tools"), column_of("Reports", "needs token"),
+            "the check row and the warning row start their hint in the same column: {rows:?}");
+        assert_eq!(column_of("Colmeio bills", "25 tools"), column_of("Reports", "needs token"),
+            "and so does every row between them: {rows:?}");
+        // An EMPTY heading is a gap and nothing else: the folded rows sit under it, apart from the group
+        // above, and no row of text is drawn for it.
+        let folded = at("On other nodes").expect("the folded row is drawn");
+        assert_eq!(rows[folded - 1], "", "a blank row sets the folded rows apart: {rows:?}");
+        let above = rows[folded - 2].trim_end().to_string();
+        assert!(above.contains("! Reports") && above.trim_end().ends_with("needs token"),
+            "and nothing but the gap is drawn above them: {rows:?}");
+        // Not numbered: the rows are a list, not a menu.
+        assert!(!frame.contains("1. "), "nothing is numbered: {frame:?}");
+        assert!(frame.contains("\u{276f}"), "the reader's row is still marked");
+        // The keys index OPTIONS, so a heading never shifts them: Down from the first row lands on the
+        // second, and Enter returns 2 - not 3, which is where a heading-as-option would have put it.
+        panel.feed(b'\x1b');
+        panel.feed(b'[');
+        panel.feed(b'B');
+        assert_eq!(panel.selected, 1, "the second option is selected, headings do not count");
+        panel.feed(b'\r');
+        assert_eq!(panel.result, Some(serde_json::json!({"action": "select", "index": 2})));
+        // A page that says nothing about numbering keeps the numbers it always drew.
+        let numbered = serde_json::json!({"title": "Menu", "options": [{"label": "one"}, {"label": "two"}]});
+        let plain = Panel::from_spec(&numbered, 80, 24);
+        assert!(plain.render().contains("1. one"), "a menu is still numbered");
     }
 
     #[test]
@@ -2138,6 +2339,112 @@ mod tests {
         let mut p = Panel::from_spec(&plain, 60, 30);
         type_panel(&mut p, b"c");
         assert_eq!(p.result, None, "a page that named no letter keeps none");
+    }
+
+    // A letter that names an ACTION (`keys_action`) answers with the row the reader was on and does NOT
+    // pick it: `/sessions` copies the id of the row under the cursor without switching to it.
+    #[test]
+    fn a_letter_that_names_an_action_answers_with_the_row_it_was_on() {
+        let spec = serde_json::json!({
+            "title": "Sessions",
+            "options": [{"label": "this one"}, {"label": "beta"}, {"label": "gamma"}],
+            "selected": 2,
+            "keys_action": {"c": "copy", "r": "rename"},
+        });
+        let mut p = Panel::from_spec(&spec, 60, 30);
+        type_panel(&mut p, b"c");
+        assert_eq!(p.result.take(), Some(serde_json::json!({"action": "key", "key": "copy", "index": 2})),
+            "c asks for the action on the second row");
+        // It finishes the page like any other answer (a panel that keeps drawing after its answer has gone
+        // reads keys and does nothing), and the caller re-opens it on the same row.
+        type_panel(&mut p, &[0x1b, b'[', b'B']);
+        type_panel(&mut p, b"R");
+        assert_eq!(p.result.take(), Some(serde_json::json!({"action": "key", "key": "rename", "index": 3})),
+            "Down then R: the action follows the cursor, and the letter is case-blind");
+        // A letter nobody named is still not a key.
+        type_panel(&mut p, b"z");
+        assert_eq!(p.result, None, "an unnamed letter does nothing");
+    }
+
+    // A CLICK lands on a screen row, and a row of options is not where the panel starts: the hit test
+    // walks the same plan the renderer draws (one plan, never a second copy of the layout).
+    #[test]
+    fn a_click_on_a_row_finds_the_option_that_row_is() {
+        let spec = serde_json::json!({
+            "title": "Sessions",
+            "lines": ["two here"],
+            "options": [
+                {"label": "alpha", "copy": "11111111-1111-1111-1111-111111111111"},
+                {"label": "beta", "hint": "answered", "copy": "22222222-2222-2222-2222-222222222222"},
+                {"label": "gamma"},
+            ],
+        });
+        let p = Panel::from_spec(&spec, 60, 30);
+        // Nine rows in a 30-row screen: title, blank, one line, blank, three options, blank, hint - so
+        // the first option is screen row 21 + 4 and the hint is the last one.
+        assert_eq!(p.option_at(25), Some(0), "the first option row");
+        assert_eq!(p.copy_at(26).as_deref(), Some("22222222-2222-2222-2222-222222222222"), "beta copies its id");
+        assert_eq!(p.copy_at(27), None, "a row with no copy payload copies nothing");
+        assert_eq!(p.option_at(24), None, "the blank row above the options is not one");
+        assert_eq!(p.option_at(29), None, "the hint row is not one");
+    }
+
+    // Victor 29/11: a click on a row that copies answers the page as its copy KEY does, so the caller copies
+    // and confirms on its own page by one path; a click anywhere else is not an answer.
+    #[test]
+    fn a_click_on_a_copy_row_answers_the_copy_key_and_nothing_else_does() {
+        let spec = serde_json::json!({
+            "title": "Sessions",
+            "lines": ["two here"],
+            "options": [
+                {"label": "alpha", "copy": "11111111-1111-1111-1111-111111111111"},
+                {"label": "beta", "copy": "22222222-2222-2222-2222-222222222222"},
+                {"label": "gamma"},
+            ],
+            "keys_action": {"c": "copy"},
+        });
+        let mut p = Panel::from_spec(&spec, 60, 30);
+        assert!(!p.click(27), "gamma copies nothing: not an answer");
+        assert!(!p.click(24), "the blank row above the options: not an answer");
+        assert_eq!(p.result, None);
+        assert!(p.click(26), "beta copies its id");
+        assert_eq!(p.result.take(), Some(serde_json::json!({"action": "key", "key": "copy", "index": 2, "via": "click"})));
+        assert_eq!(p.selected, 1, "and the cursor is on the row that was clicked");
+    }
+
+    // A COPY FENCE on a page (/login's link): the opening row carries the chat's own icon, placed by the same
+    // function (`┌─ ⧉ title`), every row of it copies the text, and Ctrl+Y copies it from a page with a field.
+    #[test]
+    fn a_copy_fence_on_a_page_wears_the_chat_icon_and_copies_by_click_or_ctrl_y() {
+        let link = "https://example.invalid/sign-in?state=abc";
+        let spec = serde_json::json!({
+            "title": "Sign in",
+            "lines": [
+                "Open this link.",
+                {"text": "\u{250c}\u{2500} sign-in link", "copy": link},
+                {"text": format!("\u{2502} {link}"), "copy": link},
+                {"text": "\u{2514}\u{2500}", "copy": link},
+            ],
+            "input": "secret",
+        });
+        let mut p = Panel::from_spec(&spec, 60, 30);
+        let frame = p.render();
+        assert!(frame.contains("\u{250c}\u{2500} \u{29c9} sign-in link"), "the fence opens with the chat's icon: {frame:?}");
+        assert_eq!(frame.matches('\u{29c9}').count(), 1, "one icon, on the opening row");
+        let (plan, _) = p.plan();
+        let top = p.rows.saturating_sub(plan.len() + 1);
+        let fence_rows: Vec<usize> = plan.iter().enumerate()
+            .filter(|(_, (_, hit))| matches!(hit, Some(Hit::Line(_)))).map(|(at, _)| top + 1 + at).collect();
+        assert_eq!(fence_rows.len(), 3, "the three fence rows are copy targets: {fence_rows:?}");
+        for row in &fence_rows { assert_eq!(p.copy_at(*row).as_deref(), Some(link), "row {row} copies the link"); }
+        assert_eq!(p.copy_at(top + 3), None, "the plain line above the fence copies nothing");
+        assert!(p.click(fence_rows[1]));
+        assert_eq!(p.result.take(), Some(serde_json::json!({"action": "key", "key": "copy", "index": 1, "line": 3, "via": "click"})));
+        // Ctrl+Y on the secret field: the page's fence, and the field is not typed into.
+        p.feed(25);
+        assert_eq!(p.result.take(), Some(serde_json::json!({"action": "key", "key": "copy", "index": 1, "line": 2})));
+        p.feed(b'x');
+        assert_eq!(p.result, None, "letters still go into the field");
     }
 
     fn type_panel_action(spec: &serde_json::Value, key: u8, expected: usize) {

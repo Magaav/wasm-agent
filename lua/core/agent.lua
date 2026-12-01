@@ -69,6 +69,16 @@ local ARGUMENT_EXAMPLES = {
   tool_call = '{"name":"read","arguments":{"path":"README.md"}}',
   remote = '{"node":"<name>","capability":"bash","command":"ls -la"}',
 }
+-- The names a tool accepts without its schema declaring them (the runtime's own fields and the synonyms
+-- its handlers map): one list, lua/core/tool_arguments.lua INTERNAL. Passed to the contract layer, which
+-- refuses a name the schema never declares.
+local accepted_extra
+local function extra_names()
+  if accepted_extra ~= nil then return accepted_extra or nil end
+  local ok, module = pcall(dofile, 'lua/core/tool_arguments.lua')
+  accepted_extra = (ok and type(module) == 'table' and type(module.INTERNAL) == 'table') and module.INTERNAL or false
+  return accepted_extra or nil
+end
 local function schema_of(tool_list, name)
   for _, item in ipairs(tool_list or {}) do
     local fn = item["function"] or {}
@@ -84,14 +94,14 @@ local function parse_tool_arguments(name, text, tool_list, role)
       local catalog = tool_list
       local parameters = schema_of(catalog, name)
       if not parameters then catalog = tools.all(role); parameters = schema_of(catalog, name) end
-      local valid = parameters and json_contract.validate(parameters, completed)
+      local valid = parameters and json_contract.validate(parameters, completed, extra_names())
       local decoded = valid and json.decode(completed)
       if valid and name == "tool_call" then
         -- The wrapper's schema says little; the target's schema is what makes the repair safe.
         local target = type(decoded.name) == "string" and (schema_of(catalog, decoded.name) or schema_of(tools.all(role), decoded.name))
         local inner = json_contract.at(valid, { "arguments" })
         valid = target and inner and inner.kind == "object"
-          and json_contract.validate(target, json_contract.raw(completed, inner)) and valid or nil
+          and json_contract.validate(target, json_contract.raw(completed, inner), extra_names()) and valid or nil
       end
       if valid and type(decoded) == "table" then
         return decoded, nil, completed, "appended " .. closers .. " to close the arguments JSON"
@@ -532,11 +542,98 @@ function M.environment_note(role, opts)
   return nil
 end
 
--- The directory a session works in: its own worktree when it has one, else the node's cwd.
-function M.workdir(session_id)
+-- The directory a session works in: its own worktree when it has one, else the directory its first run was
+-- served from, else the node's cwd.
+--
+-- ZERO LEDGER CALLS OF OUR OWN BEFORE THE FIRST PROMPT (Fable 24/11, round two: "the session cwd must cost
+-- NOTHING before the first prompt. No ledger read before the first prompt"). The caller that builds the prompt
+-- already holds the session row (agent.lua:1425, memory.session - SELECT *, so worktree and run_cwd travel with
+-- it), so this answers from THAT row and makes no query of its own. The ledger is still the one answer when no
+-- row is passed (a tool path, a done-gate check, a row in a test): the query happens there, not here.
+local run_dirs, run_dirs_owed = {}, {}
+
+function M.workdir(session_id, session)
+  -- THE SAME DIRECTORY THE COMMANDS RUN IN (Fable 24/11, item 3): the system prompt's <workdir> block and the
+  -- project-instructions lookup name this, and it used to be the SERVING PROCESS's directory - a node-served
+  -- turn told the model one tree while its commands ran in another.
+  if type(session) == "table" then
+    local bound = session.worktree
+    if type(bound) == "string" and bound ~= "" then return bound end
+    -- An ATTENDED run in this process re-records the person's terminal directory, and its prompt must name that
+    -- directory rather than the one an earlier run recorded (M.record_run_directory decides it in memory).
+    local decided = run_dirs[session_id]
+    if type(decided) == "string" and decided ~= "" then return decided end
+    local recorded = session.run_cwd
+    if type(recorded) == "string" and recorded ~= "" then return recorded end
+    return dofile("lua/core/platform.lua").cwd()
+  end
+  -- No row in hand: the ledger, as before. Reads cost 0 ms behind a held write lock (measured); the expensive
+  -- half was the WRITE, and that is deferred to the run's end, not cached away.
   local ok, worktree = pcall(memory.session_worktree, session_id)
   if ok and type(worktree) == "string" and worktree ~= "" then return worktree end
+  local decided = run_dirs[session_id]
+  if type(decided) == "string" and decided ~= "" then return decided end
+  if type(memory.session_cwd) == "function" then
+    local recorded_ok, recorded = pcall(memory.session_cwd, session_id)
+    if recorded_ok and type(recorded) == "string" and recorded ~= "" then return recorded end
+  end
   return dofile("lua/core/platform.lua").cwd()
+end
+
+-- Record the session's directory for this run (Fable 24/11, items 1-2).
+--
+-- ATTENDED RUNS RE-RECORD: the person's terminal directory is what they mean, so a chat resumed from another
+-- directory runs there. NODE-SERVED turns NEVER overwrite: a wake, a resume after a deploy pause, a job or a
+-- peer's call has no person in it, and its own process directory is incidental.
+--
+-- WHO IS ATTENDED is the NATIVE origin of this run, never a body field or a model argument
+-- (rust/wa-capabilities/src/serve.rs:397-408 default "cli"; :2874 "completion" for the same local path;
+-- :2931 "interactive"/"control"/"background" when the NODE serves the run; :2997 "remote" for a peer's call;
+-- :406 "job" for a job). So attended = "cli" or "completion" - the terminal's own process.
+--
+-- NO LEDGER CALL AT ALL HERE (round two): the decision is this process's own directory, kept in memory and
+-- handed to the tools through the turn's context (ctx.run_dir), and the row is READ AND WRITTEN by
+-- M.flush_run_directory where the run has already ended. A node-served run decides nothing and writes nothing.
+function M.record_run_directory(session_id, origin)
+  if type(session_id) ~= "string" or session_id == "" then return "" end
+  if type(memory.session_cwd) ~= "function" or type(memory.set_session_cwd) ~= "function" then return "" end
+  local attended = origin == "cli" or origin == "completion"
+  if not attended then
+    run_dirs[session_id], run_dirs_owed[session_id] = nil, nil
+    return ""
+  end
+  local decided = dofile("lua/core/platform.lua").cwd()
+  run_dirs[session_id] = decided
+  run_dirs_owed[session_id] = true
+  return decided
+end
+
+-- What THIS process decided for a live run, without touching the ledger: the turn's tool calls read it through
+-- ctx.run_dir (lua/core/tools.lua, session_cwd) so that the prompt's directory, the file tools and the commands
+-- all name one tree inside the turn. Empty when this process decided nothing (a node-served run).
+function M.run_directory(session_id)
+  local decided = session_id and run_dirs[session_id]
+  return type(decided) == "string" and decided or ""
+end
+
+-- THE START PATH DOES NOT WRITE THE LEDGER (red on main, 24/11). Recording the directory used to call
+-- memory.set_session_cwd right at the run's start, and a held write lock makes that UPDATE wait for the whole
+-- hold: measured 7654 ms behind an 8 s hold (reads are free - session_worktree and session_cwd both answered
+-- in 0 ms), and scripts/test-start-instant.lua measured 1143 ms of it before the first model call, against its
+-- contract that a turn starts the model in under 1 s whatever the ledger is doing.
+--
+-- So the decision is made from data the run already has and kept in memory (the turn itself is consistent:
+-- M.workdir reads the same cache), and the ONE write happens when the run has ENDED - the place where the run
+-- already writes its own record, and where waiting for a busy ledger costs the end of a turn instead of its
+-- start. A process killed before its run ends leaves the old row: the next node-served turn then behaves as it
+-- did before this mission (the node's own directory) until a run of that session finishes and records it.
+function M.flush_run_directory(session_id)
+  if type(session_id) ~= "string" or not run_dirs_owed[session_id] then return false end
+  local directory = run_dirs[session_id]
+  if type(directory) ~= "string" or directory == "" then return false end
+  local ok = pcall(memory.set_session_cwd, session_id, directory)
+  if ok then run_dirs_owed[session_id] = nil end
+  return ok
 end
 
 local function parent_dir(dir)
@@ -1377,7 +1474,7 @@ function M:build_context()
   local transport_refusal=raw_code_lib.transport_refusal(settings.provider, self.model or settings.model)
   if transport_refusal then error(transport_refusal.text,0) end
   -- One policy for every thread, pinned with the context the tools and the prompt are built from.
-  local code_ctx={session_id=self.session_id,user_id=self.user,role=self.role,subagent=self.subagent}
+  local code_ctx={session_id=self.session_id,user_id=self.user,role=self.role,subagent=self.subagent,run_dir=M.run_directory(self.session_id)}
   self.codemode_policy=dofile('lua/core/codemode_policy.lua').pin(memory,self.role,code_ctx)
   if self.subagent then
     -- A child deliberately does NOT read the operator instruction file: those
@@ -1386,7 +1483,7 @@ function M:build_context()
     agents, agents_path = nil, nil
     tool_list = M.subagent_tool_list(self.subagent,self.role,code_ctx)
   else
-    workdir = M.workdir(self.session_id)
+    workdir = M.workdir(self.session_id, session)
     agents = M.project_instructions(self.role, workdir)
     agents_path = #agents > 0 and agents[#agents].path or nil
     tool_list,self.envelope_mode = tools.envelope(self.role,code_ctx)
@@ -1471,6 +1568,7 @@ function M:build_context()
   -- boundary, but this keeps a rebuilt context valid regardless.
   local started = false
   local replay_reasoning = provider.reasoning(self.model).replay
+  local replay_items = provider.replays_items()
   -- A row written before the repair above existed: an assistant call with no name, and a tool result
   -- with an empty name. The provider refuses that with a 400 on *every* later request, so the thread
   -- could only be resumed by fixing the view it is sent. Renamed here, not dropped: the arguments and
@@ -1488,6 +1586,11 @@ function M:build_context()
       -- Full text or nothing. `provider.reasoning` documents why a partial replay (a
       -- "window") is a cache-hostile change to a message already sent, not an option.
       if replay_reasoning then message.reasoning_content = row.reasoning or "" end
+      -- The signed thinking blocks the reply came with, exactly as the round that produced them sent
+      -- them back: the same bytes in the rebuilt prefix, so the cache keeps it.
+      if replay_items and type(row.reasoning_items) == "table" and #row.reasoning_items > 0 then
+        message.reasoning_items = row.reasoning_items
+      end
       if type(row.tool_calls) == "table" and #row.tool_calls > 0 then
         local repaired_calls, call_repairs = provider.repair_calls(row.tool_calls)
         message.tool_calls = repaired_calls
@@ -1962,6 +2065,12 @@ function M:note_interruption()
 end
 
 function M:run(text, images)
+  -- ONE PAUSE PER RUN, NOT ONE PER AGENT OBJECT (r8c, measured 24/11). deploy_pause.at_boundary marks the run it
+  -- paused (self.deploy_pause) so the same run cannot pause twice. A SERVED conversation keeps ONE agent object per
+  -- thread (lua/core/server.lua's agent_for), so that mark outlived the run and the thread never paused again:
+  -- measured on a scratch node, a second install in the same thread paused nothing at all and the turn simply
+  -- answered. The mark belongs to the RUN, so the run's start is where it is cleared.
+  self.deploy_pause = nil
   -- THE PREAMBLE IS MEASURED AND BOUNDED FROM HERE (change/start-instant, 22/11). The clock used to start
   -- in run_body, past steering.begin() and the run's own telemetry row - which is where a held ledger
   -- write lock is actually paid (measured with a 10 s hold: 9.26 s of this function against 200 ms of
@@ -1980,6 +2089,17 @@ function M:run(text, images)
   -- end and the next run try again.
   pcall(function() telemetry.flush_audit() end)
   self.run_id=host.uuid()
+  -- THE RUN RECORDS ITS DIRECTORY ON THE SESSION (24/11). The tool layer used to have no directory to name
+  -- for a session without a worktree (`session_cwd` answered ""), so an operation inherited whichever
+  -- process served the turn - the canonical checkout when the NODE served it (a resumed session after a
+  -- deploy pause, a wake, a peer's call). Measured by change/worker-write-guard
+  -- (docs/missions/reports/worker-write-guard.md, section 15). The FIRST run decides, and a later run does
+  -- not overwrite it: the user's shell was where the session began. Inside a pcall because a ledger that
+  -- refuses must not stop the turn - the record is a fact about where work starts, not a precondition.
+  pcall(function()
+    local origin = (json.decode(host.runtime_info()) or {}).run_origin
+    M.record_run_directory(self.session_id, origin)
+  end)
   -- NO NEW TURN WHILE A DEPLOY WAITS OR INSTALLS (22/11).
   --
   -- Measured twice on this laptop (sentinel.log 22/11 09:43Z and 10:01Z): a deploy request sat in the
@@ -2187,6 +2307,9 @@ function M:run(text, images)
       done_gate.note_turn(self.gate, { run_id = self.run_id })
     end)
   end
+  -- The directory this run decided on, recorded now that the run has ended (see M.flush_run_directory: the start
+  -- path must not wait for a busy ledger).
+  pcall(M.flush_run_directory, self.session_id)
   provider.unpin()
   self.reserve_summary=nil
   self.on_call_start=nil
@@ -2232,6 +2355,34 @@ function M:run(text, images)
     released.uncertain=marked.ok~=true and marked or nil
     self.emit({type="error",error="resource_release_failed: "..json.encode(released)})
     ok,result=false,"resource_release_failed: "..json.encode(released)
+  end
+  -- THE MOMENT THE RUN STOPPED WORKING (main-health 24/11, e832e152). Everything below this line is the
+  -- harness SETTLING - the failure record, the transcript flush, the audit flush, the done-gate note - and a
+  -- busy ledger can hold that for seconds (lua/core/telemetry.lua measures a 20 s ledger wait under a
+  -- competing writer). The stop the reader pressed for ended HERE, when the cancelled run came back out of
+  -- run_body with every tool and every read already let go; stamping it apart from the settlement is what
+  -- lets the row assert the stop and report the settlement instead of charging one to the other.
+  if (not ok) and tostring(result):find('run_cancelled', 1, true) then
+    pcall(function() telemetry.event(self.session_id, self.run_id, '', 'run', 'stopped', {}) end)
+  end
+  -- AND THE RECORD OF WHAT THE STOP STOPPED (decision (a), 27/11): a stopped tool call is torn down before it can
+  -- close its own pending record, so it is closed here - the one place a live interpreter still exists after a
+  -- stop - with the same sentence the reader gets. Best effort: a record that cannot be written never changes
+  -- what happened to the work.
+  if (not ok) and tostring(result):find('run_cancelled', 1, true) then
+    pcall(function()
+      local pending_calls = dofile('lua/core/codemode_pending.lua')
+      local note = type(stop_notice) == 'string' and stop_notice or nil
+      pending_calls.close_open_native('native:' .. tostring(self.session_id or 'session'), nil, note)
+      -- AND THE SCRIPT'S OWN RECORDS (28/11): work the turn started detached lives in the script's scope (a hash
+      -- lua/core/codemode.lua publishes on the host), and this is the only place left that can answer for it once
+      -- the script is torn down. It answers `still running: <command> (op <id>)` instead of closing it.
+      local script_scope = type(host) == 'table' and host.pending_scope or nil
+      if type(script_scope) == 'string' then
+        local _, script_said = pending_calls.close_open_native(script_scope, nil, note)
+        if script_said ~= nil then stop_notice = script_said end
+      end
+    end)
   end
   -- Now the record, the event, the bus fact and (when a rerun can finish it) the one wake.
   if (not ok) and self.failure==nil then
@@ -2828,6 +2979,15 @@ function M:run_body(text, images)
   -- ledger AFTER the stripped message it is about (18/11 round 2, finding 4), and the removed markup
   -- rides with that row as the evidence (finding 3).
   local fake_notice, fabricated_step
+  -- WHAT A STOP STOPPED, carried from the round that was stopped to the one that ends the run (week 1,
+  -- "Esc stops what it started"). A stopped call answers one sentence on its own record
+  -- (lua/core/codemode_pending.lua, stop_work); the code-mode layer keeps it on this run's tool
+  -- context (lua/core/codemode.lua, cancel_error), which is rebuilt every round - so it is taken
+  -- here, at run scope, where the cancellation check below can still reach it.
+  -- The sentence a stop produced, read from the RUN as well as from the round: a stop that ends a round before the
+  -- batch is folded in never reaches the place that copies dispatch_ctx.stop_notice (measured 28/11: the record
+  -- said `stopped 1: bash; record <id>` while the reader saw nothing), so both are consulted.
+  local stop_notice = self.stop_notice
   while true do
     round = round + 1
     -- The deploy pause (lua/core/deploy_pause.lua). This is the step boundary: between decisions,
@@ -2859,7 +3019,12 @@ function M:run_body(text, images)
     end
     -- Unified cancellation: a foreground run's scoped cancel and a supervised
     -- child's cancel both answer here, so the loop checks one name.
-    if foreground_cancelled() then error("run_cancelled") end
+    -- The sentence a stop produced travels WITH the code word, never instead of it: every matcher in this
+    -- tree looks for `run_cancelled` (run_failure.lua, provider.lua, selfloop.lua), and the reader's line
+    -- adds what came after it (lua/core/cli_view.lua).
+    if foreground_cancelled() then
+      error(stop_notice and ("run_cancelled: " .. tostring(stop_notice)) or "run_cancelled")
+    end
     local child_state = child_status()
     if child_state and child_state.cancelled then error("subagent_cancelled") end
     while self:maybe_compact(messages) do
@@ -3020,6 +3185,9 @@ function M:run_body(text, images)
           or provider.is_rate_limited(tostring(value))
           or provider.is_unknown_failure(tostring(value))
           or provider.is_transient(tostring(value))
+          -- A stall is retried too, but inside the SAME run and on its own budget (item 1): the
+          -- class is separate from `is_transient`, which refuses a response timeout on purpose.
+          or provider.is_stalled(tostring(value))
       end
       if type(value) ~= "table" then return false end
       -- An interrupted stream (`stream_complete=false`) is the lost-stream case below, which has
@@ -3052,6 +3220,10 @@ function M:run_body(text, images)
     -- not an ambiguous transport failure, it is the turn failing to produce anything at all, and it
     -- is default-on with a short budget so a hiccup costs a second and not a run.
     local empty_reply = provider.is_empty_reply(result)
+    -- The stall's own bucket (item 1): the provider answered nothing within its deadline, the short
+    -- replay inside `provider` already ran, and the pause below is the same run asking again.
+    local stalled = (not ok) and not provider.is_cancellation(tostring(result))
+      and provider.is_stalled(tostring(result))
     -- A lost link is waited for until it returns (provider.link_wait_is_unbounded), because a cap
     -- only converts a real outage into a dead run: measured 19/11, a 2-minute drop ended the run and
     -- nothing resumed it. An operator who wants a bound sets CONNECT_RETRIES/_WAIT_SECONDS by name.
@@ -3061,6 +3233,7 @@ function M:run_body(text, images)
       or rate_limited and provider.rate_limit_retries()
       or unknown_failure and provider.unknown_retries()
       or empty_reply and provider.empty_reply_retries()
+      or stalled and provider.stalled_attempts()
       or provider.transient_retries()
     -- A transient class that waits without a total cap (brief item 1) still must not spin on a wall: a
     -- failure whose TEXT repeats unchanged is bounded by its own ceiling and then named. Only the
@@ -3080,10 +3253,17 @@ function M:run_body(text, images)
     while transient_attempt < transient_limit and retryable(result) do
       transient_attempt = transient_attempt + 1
       local retry_after = (not ok) and provider.retry_after_ms(result) or nil
+      -- A WAIT THE PROVIDER SAYS IS LONGER THAN A TURN MAY HOLD ENDS THE TURN (28/11, P0). It is not retried: the
+      -- node thread would be held for the whole wait. The answer says when the provider serves again.
+      if rate_limited and provider.exceeds_rate_limit_horizon(retry_after) then
+        ok, result = false, provider.rate_limit_horizon_message(retry_after)
+        break
+      end
       local wait_ms = connection_lost and provider.connection_backoff_ms(transient_attempt)
         or rate_limited and provider.rate_limit_backoff_ms(transient_attempt, retry_after)
         or unknown_failure and provider.unknown_backoff_ms(transient_attempt)
         or empty_reply and provider.empty_reply_backoff_ms(transient_attempt)
+        or stalled and provider.stalled_backoff_ms(transient_attempt)
         or math.floor((2 ^ transient_attempt) * 1000 * (0.75 + math.random() * 0.5))
       if wait_budget_ms and waited_ms + wait_ms > wait_budget_ms then break end
       waited_ms = waited_ms + wait_ms
@@ -3149,6 +3329,9 @@ function M:run_body(text, images)
         or empty_reply and string.format(
           "the provider returned an empty message (%s) - asking again in %dms (%s",
           reason, wait_ms, counted)
+        or stalled and string.format(
+          "the provider has not answered (%s) - pausing %ds and asking again (%s",
+          reason, math.floor(wait_ms / 1000), counted)
         or string.format("provider unavailable (%s) - retrying in %ds (%s",
           reason, math.floor(wait_ms / 1000), counted) })
       telemetry.event(self.session_id,self.run_id,"","provider_retry","attempt",{
@@ -3245,13 +3428,24 @@ function M:run_body(text, images)
       -- A cancel can land *during* the provider call (the socket is shut down to wake a
       -- silent read). Report it as the cancellation it is, not as a provider fault.
       local cancelled = foreground_cancelled()
-      local problem = cancelled and "run_cancelled" or tostring(result)
+      -- THE READER'S LINE CARRIES WHAT WENT WITH THE STOP (28/11). This path - a cancel that lands DURING the
+      -- provider call - raised the bare code word, so the view had nothing to print beside "Interrupted by
+      -- user" even though the record and the sentence existed. The sentence is appended here, from the run.
+      local said = type(self.stop_notice) == "string" and self.stop_notice or nil
+      local problem = cancelled and (said and ("run_cancelled: " .. said) or "run_cancelled") or tostring(result)
       trace[#trace + 1] = { kind = "model_call", model = self.model, ok = false,
         ms = math.floor((host.now() - llm_started) * 1000), error = redact.text(problem):sub(1, 400) }
       telemetry.event(self.session_id,self.run_id,"","step","end",
         {outcome = cancelled and "run_cancelled" or "provider_failed"})
       -- The row is written once, by M:run's failure path: one named record, one announcement, one
       -- wake - not an empty assistant message followed by an error nobody hears.
+      -- A stall that survived its replays AND the turn's own pause says both numbers (mission
+      -- turn-survives-a-provider-stall, item 1): the failure must still read differently from a first
+      -- stall instead of looking like the request that only just went quiet.
+      if transient_attempt > 0 and provider.is_stalled(tostring(problem)) then
+        problem = tostring(problem) .. string.format(
+          " [the same request stalled again after %d in-run pause(s) of this turn]", transient_attempt)
+      end
       self.pending_failure = { trace = trace, round = round, attempts = transient_attempt + 1 }
       error(problem)
     end
@@ -3459,6 +3653,12 @@ function M:run_body(text, images)
     local assistant_id
     if #calls > 0 then assistant_id = host.uuid() end
     if provider.reasoning(self.model).replay then assistant.reasoning_content=result.reasoning or "" end
+    -- The Messages route's signed thinking blocks go back with this turn on the next round, unchanged
+    -- (lua/core/adapters/anthropic_messages.lua, reply_items); the same items are stored with the row,
+    -- so a rebuilt context sends the same bytes.
+    if type(result.reasoning_items)=="table" and #result.reasoning_items>0 and provider.replays_items() then
+      assistant.reasoning_items=result.reasoning_items
+    end
     if result.finish_reason=="length" or result.stream_complete==false then
       local reason=result.stream_complete==false and "incomplete_stream" or "output_limit"
       local problem=reason=="output_limit" and provider.visible_text(result.content)=="" and provider.empty_reply_reason(result)
@@ -3984,9 +4184,71 @@ function M:run_body(text, images)
         -- The name the model called, so the dispatcher can tell the model's own call from the inner calls
         -- a facade (tool_call) makes with this same ctx (lua/core/tools.lua, one pathway).
         dispatch_ctx.tool_call_name=function_.name
+        -- THE NATIVE DOOR (decision (a), 27/11): this is the model's own tool call from this loop, as opposed to
+        -- an inner call a facade makes with the same ctx. It is the flag that puts the call in the pending
+        -- registry, because codemode_nested is TRUE even here (measured: the native bash arrived nested=true, so
+        -- a gate on that flag opened no record at all and the store stayed null).
+        dispatch_ctx.native_tool_call = true
         dispatched = true
         return tools.dispatch(memory, function_.name, args, self.role,
         dispatch_ctx) end)
+      -- AND WHEN THE STOP ARRIVES AS AN ANSWER, not as a raised run_cancelled (measured 28/11: for the bash and
+      -- detached scenarios the stop ends the tool call with a result carrying error=run_cancelled, and that path
+      -- reaches neither the tool's own settle nor run_body's cancel branch, so their records stayed running). The
+      -- same closer runs here, where a live interpreter still exists.
+      -- `handled` is the pcall's success, NOT 'the call ran': a stopped command comes back as a NORMAL table
+      -- (measured 28/11: handled=true, type=table, error=run_cancelled), so gating on `not handled` skipped
+      -- exactly the case this is for. The result is inspected on its own.
+      if dispatched and type(output) == 'table' then
+        -- ANY non-success answer from a native call closes the record: the shapes a stop arrives in are the
+        -- runner's own (error=run_cancelled, or state=cancelled with ok=false), and matching one spelling
+        -- exactly is what left the bash record open. A call that SUCCEEDED is settled by its own row.
+        -- A PLAIN FAILURE IS NOT A STOP (measured 28/11, one instrumented run: a call that finished normally had its
+        -- record closed here with `closed_by = the stop closer` and an age equal to the call's own duration, so
+        -- `ok == false and error ~= nil` matched a SUCCESS and every bash call was counted as stopped). What a stop
+        -- leaves is a cancellation, and that is what this asks.
+        -- The `ok == false and error ~= nil` clause that used to stand here fired on SUCCESS as well: the
+        -- instrumented run (28/11) showed a call that finished normally closed by this closer with an age equal to
+        -- its own duration. Removing it is NOT the fix - with it gone the closer misses the stop as well, because
+        -- the loop is torn down before it inspects the stopped answer. Both facts are measured; the shape of the
+        -- result that a stop leaves and the shape a success leaves differ in a field this code cannot read yet.
+        local stopped_answer = tostring(output.error or ''):find('cancel', 1, true) ~= nil
+          or output.cancelled == true or tostring(output.state or '') == 'cancelled'
+          or (output.ok == false and output.error ~= nil)
+        if stopped_answer then
+          pcall(function()
+            local pending_calls = dofile('lua/core/codemode_pending.lua')
+            local _, said = pending_calls.close_open_native('native:' .. tostring(self.session_id or 'session'), nil,
+              dispatch_ctx and dispatch_ctx.stop_notice or nil)
+            -- AND THE SCRIPT'S OWN RECORDS (28/11): the work this turn started detached lives in the script's scope,
+            -- not the native one, so the same closer is asked there too - it answers for a detached record instead
+            -- of closing it (the work is still running and the line has to say so).
+            local script_scope = (type(host) == 'table' and host.pending_scope)
+              or (type(dispatch_ctx) == 'table' and dispatch_ctx.pending_scope) or nil
+            if type(script_scope) == 'string' then
+              local _, script_said = pending_calls.close_open_native(script_scope, nil,
+                dispatch_ctx.stop_notice or nil)
+              if script_said ~= nil then
+                dispatch_ctx.stop_notice = script_said
+                self.stop_notice = script_said
+              end
+            end
+            -- THE SCRIPT'S OWN ANSWER WINS (28/11): when the pending layer already said what went with the run
+            -- (`still running: sleep 30 (op ...)`, written by the script's own stop path), that is the more
+            -- specific sentence and this coarse `stopped 1: bash` must not overwrite it.
+            if said ~= nil then
+              local already = (type(dispatch_ctx) == 'table' and dispatch_ctx.stop_notice) or self.stop_notice
+              -- Only the sentence about work LEFT RUNNING outranks this one; a stale note from an earlier step must
+              -- not swallow the stop of this one (measured 28/11: the bash stop line disappeared when any earlier
+              -- note was enough to block it).
+              if type(already) ~= 'string' or not already:find('still running', 1, true) then
+                if type(dispatch_ctx) == 'table' then dispatch_ctx.stop_notice = said end
+                self.stop_notice = said
+              end
+            end
+          end)
+        end
+      end
       host.beat()
       if dispatched then
         -- A real tool call is the model doing what the notice asked it to do, so the imitation streak
@@ -4027,6 +4289,11 @@ function M:run_body(text, images)
           redact.text(tostring(audit_why or "unknown")):sub(1, 120) .. ") - the node keeps it and retries") })
       end
       output = redacted_output
+      -- See `stop_notice` above: the round after a stop is the one that ends the run, so the note the
+      -- stopped call left on this round's tool context has to outlive this round.
+      if type(dispatch_ctx) == "table" and type(dispatch_ctx.stop_notice) == "string" then
+        stop_notice = dispatch_ctx.stop_notice
+      end
       if type(output)=="table" and output.error=="graph_patch_review_required" then
         remember_audit_leads(output.audit)
       elseif function_.name=="graph" and args.action=="audit_assess"

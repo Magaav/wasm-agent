@@ -10,7 +10,14 @@ function M.setting()
  -- works inside code mode" (measured 2026-10-27). Unset now means native; an operator who wants
  -- the worktree fence back asks for it by name.
  if value=='' then return 'native' end
- if value~='native' and value~='off' and value~='default' then error('invalid_codemode_setting:'..value) end
+ if value=='default' then
+  -- THE CODEMODE TOOL IS GONE (27/11, run-is-the-only-declared-door): `default` existed only to enable the worktree-fenced
+  -- codemode TOOL, and `run(code)` is the door now. Accepting it would silently select a mode that changes nothing the
+  -- model is offered, so it is refused BY NAME instead - an operator who set it learns what to set instead.
+  error('codemode_tool_removed: WASM_AGENT_CODEMODE=default only ever enabled the codemode tool, which no longer exists; '
+    ..'run(code) is the one door, and this variable now selects the engine only (native or off)')
+ end
+ if value~='native' and value~='off' then error('invalid_codemode_setting:'..value) end
  return value
 end
 function M.eligible(memory,role,ctx,mode)
@@ -18,7 +25,8 @@ function M.eligible(memory,role,ctx,mode)
  if ctx.subagent then
   local child=ctx.subagent;local allowed=child.allowed or {}
   -- Explicit wrapper authorization never grants a missing primitive or delegation.
-  if not allowed.codemode or not allowed.read or not allowed.write or not allowed.edit or not allowed.bash then return false end
+  -- `run` is the declared door since 19c773a03 (27/11); a profile that still names `codemode` means the same.
+  if not (allowed.run or allowed.codemode) or not allowed.read or not allowed.write or not allowed.edit or not allowed.bash then return false end
   if child.id~='orchestration-worker' then return false end
  end
  if mode=='native' then return true end -- historical MASTER opt-in, still native-fenced
@@ -155,11 +163,24 @@ function M.connector_index(catalog)
  local whatsapp=nil
  local loaded,module=pcall(dofile,'lua/core/whatsapp.lua')
  if loaded and type(module)=='table' and module.tool then whatsapp=module end
+ -- TWO TOOLS UNDER ONE ADVERTISED NAME (Fable's read of 49f75388a, change 1): the line prints both names -
+ -- neither is shadowed - and says why the same name appears twice, in one clause. A clean catalogue answers
+ -- an empty table and changes no byte of the index.
+ local collisions={}
+ local fed_ok,fed=pcall(dofile,'lua/core/federation.lua')
+ if fed_ok and type(fed)=='table' and type(fed.collisions)=='function' then
+  local c_ok,c=pcall(fed.collisions)
+  if c_ok and type(c)=='table' then collisions=c end
+ end
  for _,item in ipairs(catalog or {})do
   local f=item['function'] or {};local name=f.name
   if M.connector(name) then
    local text=tostring(f.description or '')
    local server=text:match('^MCP (%S+) / ([^:]+):')
+   -- A peer's group KEY stays 'peer <name>' so it can never merge with a local connector that happens to
+   -- carry the same id (a node literally named `mail` next to a `mail` connector); the LABEL is the node's
+   -- own name, which is the "<peer>: <tool>" the brief asks for. The tools' own names already start
+   -- `peer_<peer>__`, so the node is said once by the label and once by the name - never by "this node".
    if not server then server=text:match('^%[on peer ([^%]]+)%]');if server then server='peer '..server end end
    -- One surface, one line per name: the nine `mcp_whatsapp_<verb>` tools are the same family on every
    -- node (#118), so they are grouped under the surface rather than listed as nine unrelated connectors.
@@ -191,6 +212,10 @@ function M.connector_index(catalog)
   if family then
    for _,name in ipairs(list) do if not whatsapp.tool(name) then family=false end end
   end
+  local clashes,clashed={},{}
+  for _,name in ipairs(list) do
+   if collisions[name] and not clashed[name] then clashed[name]=true;clashes[#clashes+1]=name end
+  end
   if family then
    for _,name in ipairs(list) do
     lines[#lines+1]='- '..sigs[name]
@@ -215,10 +240,21 @@ function M.connector_index(catalog)
     local rest={};for i=9,#list do rest[#rest+1]=listed(list[i]) end
     shown=shown..sep..'+'..(#list-8)..' more: '..table.concat(rest,', ')
    end
-   lines[#lines+1]='- '..server..': '..shown
+   lines[#lines+1]='- '..(server:gsub('^peer ',''))..': '..shown
+  end
+  if #clashes>0 then
+   -- Said once, next to the line it qualifies, and only when there is one: a call or a select by such a
+   -- name is refused by name with both tools, so a model that reads this one clause never spends a call
+   -- finding out.
+   lines[#lines] = lines[#lines]..' [name collision: '..table.concat(clashes,', ')..' stands for more than one tool]'
   end
  end
- local head='Connectors on this node (code mode only; exact callable names with their arguments, ? = optional'
+ -- WHERE THE CONNECTORS LIVE (mission peer-tools-say-where-they-live, item 2). This sentence said "on this
+ -- node" over a list that also carries one group per peer: a model read work's colmeio-cloud tools as its own
+ -- node's (avell, 30/11) and spent four calls on a path that was not here. The exact names keep the node in
+ -- the name (`peer_<peer>__<tool>`), the group label is the peer's own name, and the sentence no longer claims
+ -- a home for anything. Shorter than what it replaces, measured in scripts/test-peer-tools-where.lua.
+ local head='Connectors (code mode only; exact callable names with their arguments, ? = optional'
  if shaped then head=head..'; → what the script receives, keys only' end
  return head..'; await searchTools("select:<name>") gives a full schema):\n'..table.concat(lines,'\n')
 end
@@ -245,7 +281,10 @@ M.guidance=table.concat(GUIDANCE_LINES,'\n')
 function M.peer_index()
  local ok,names=pcall(function()return dofile('lua/core/federation.lua').cached_peers()end)
  if not ok or type(names)~='table' or #names==0 then return nil end
- return 'Peers seen online at the last refresh (tools.nodes() is current): '..table.concat(names,', ',1,math.min(#names,12))..(#names>12 and (', +'..(#names-12)..' more') or '')
+ -- The peers this node KNOWS, not only the ones that answered just now: a sentence that changes when a peer
+ -- merely goes offline is a prompt prefix that misses its cache for every later session (item 5). Whether one
+ -- answers is a result-time fact, and `tools.nodes()` is the call that says so.
+ return 'Other nodes on this fabric (tools.nodes() is current): '..table.concat(names,', ',1,math.min(#names,12))..(#names>12 and (', +'..(#names-12)..' more') or '')
 end
 -- ONE guidance source, for every thread (Victor 21/11: one path): raw_code.guidance_for() - the
 -- run-tool sentence with the batching instruction riding inside it. The codemode lines above are never

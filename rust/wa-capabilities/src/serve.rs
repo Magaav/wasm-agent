@@ -98,6 +98,20 @@ static UI_SEEN_MS: AtomicU64 = AtomicU64::new(0);
 /// that can say "the UI reported this at 12:04" is a node whose window can be diagnosed without a log dive.
 static UI_ERROR: Mutex<Option<(String, u64)>> = Mutex::new(None);
 
+/// The node's OWN wake state, as its last placement tick reported it (`wa_orchestrator_tick` ->
+/// `selfloop.wake_facts`, `lua/core/selfloop.lua`), with the monotonic millisecond it arrived.
+///
+/// MEASURED 24/11: this laptop's node delivered ZERO self-wakes for 2.5 hours (15:15Z -> 17:55Z). The tick
+/// raised "no such column: run_id" before its claim loop; /health answered normally the whole time and the
+/// loopback self-wake canary passed throughout, because that canary runs a CHILD node with a fresh ledger.
+/// Nothing said the live node's loop was dead, and the only symptom was the absence of deliveries.
+///
+/// Published HERE rather than computed in /health, for the reason /health exists: the accept thread answers it
+/// with no interpreter at all, and a wedged or dead interpreter is exactly when a watcher asks. The facts are
+/// additive; `known: false` is a named answer and never a healthy one - a reader that treats a missing field
+/// as "fine" is the blindness this field ends.
+static WAKES: Mutex<Option<(serde_json::Value, u64)>> = Mutex::new(None);
+
 /// Replay window for an active run after its browser connection goes away. Events through the latest
 /// transcript checkpoint are already recoverable from the session ledger, so only the unsaved tail is
 /// retained here. This is process memory and is discarded as soon as the run settles.
@@ -206,6 +220,37 @@ fn pending_started(run_id: u64) {
     if let Ok(mut list) = pending_registry().lock() { list.retain(|entry| entry.run_id != run_id); }
 }
 
+/// host.run_state(run_id) (r8a): `queued`, `running` or `unknown`, from the same facts /health publishes - the
+/// pending list (admitted, not yet picked up) and the scheduler's live run records.
+pub fn run_state(run_id: u64) -> &'static str {
+    if pending_snapshot().iter().any(|entry| entry.run_id == run_id) {
+        return "queued";
+    }
+    scheduler::run_state(run_id)
+}
+
+/// How long a RUN may wait for a node-thread before the node refuses it by name (27/11). ZERO means unbounded,
+/// the same operator choice `WA_DEPLOY_HOLD_BOUND=0` makes on the sentinel side. MEASURED: a turn admitted behind
+/// a busy node sat in this queue with nothing bounding it - its caller held an open socket with no bytes, and the
+/// only bound in the system was the deploy's own, which failed the DEPLOY instead of answering the turn.
+/// Completions keep their own, longer-standing bound (`completion_wait_bound_seconds`).
+fn queue_wait_bound_ms() -> u64 {
+    env_usize("WA_QUEUE_WAIT_BOUND", 120) as u64 * 1000
+}
+
+/// One rule, used by the refusal and by `/health`, so the two can never disagree - and so the boundary (equal
+/// counts as expired) has one test.
+fn queue_entry_expired(waited_ms: u64, bound_ms: u64) -> bool {
+    bound_ms > 0 && waited_ms >= bound_ms
+}
+
+/// How long `run_id` has been admitted and not started, while it still is. `None` means a node-thread took it.
+fn pending_waited_ms(run_id: u64) -> Option<u64> {
+    if run_id == 0 { return None; }
+    let list = pending_registry().lock().ok()?;
+    list.iter().find(|entry| entry.run_id == run_id).map(|entry| now_ms().saturating_sub(entry.since_ms))
+}
+
 fn pending_snapshot() -> Vec<PendingRun> {
     pending_registry().lock().map(|list| list.clone()).unwrap_or_default()
 }
@@ -219,12 +264,26 @@ fn queue_sessions_health(pending: &[PendingRun]) -> serde_json::Value {
         "count": pending.len(),
         "named": pending.iter().filter(|entry| !entry.session.is_empty()).count(),
         "truncated": pending.len() > PENDING_PUBLISHED,
+        // THE RUN BOUND TRAVELS WITH THE ENTRIES: the sentinel reads the node's own number instead of inventing
+        // one, and `expired` is the node saying "this entry no longer holds me" - the fact that also makes the
+        // refusal at the dequeue happen.
+        "wait_bound_ms": queue_wait_bound_ms(),
         "entries": pending.iter().take(PENDING_PUBLISHED).map(|entry| serde_json::json!({
             "run_id": entry.run_id,
             "session": entry.session,
             "node_thread": entry.node_thread,
             "kind": entry.kind,
             "waited_ms": now_ms().saturating_sub(entry.since_ms),
+            // RED BY NAME PAST THE BOUND (r7c): a completion that has waited longer than the bound is the defect
+            // this round exists for, and /health names its session and how long, instead of leaving it to be
+            // inferred from a number nobody compares.
+            "over_bound": now_ms().saturating_sub(entry.since_ms) >= completion_wait_bound_seconds().saturating_mul(1000),
+            // A RUN past its own bound: the node refuses it by name when a thread frees (`queue_wait_expired`), so
+            // it neither holds the node nor leaves its caller on an open socket. A completion answers through
+            // `over_bound` above, which is r7c's rule and stays as it is.
+            "expired": entry.kind != "completion"
+                && queue_entry_expired(now_ms().saturating_sub(entry.since_ms), queue_wait_bound_ms()),
+            "bound_seconds": completion_wait_bound_seconds(),
         })).collect::<Vec<_>>(),
     })
 }
@@ -297,6 +356,31 @@ fn build_core(bridge: Option<&'static CoreBridge>, factory: &(dyn Fn() -> Lua + 
 static POOL: OnceLock<Pool> = OnceLock::new();
 static NODE_THREAD_BEATS: OnceLock<Vec<AtomicU64>> = OnceLock::new();
 static NODE_THREAD_BUSY: OnceLock<Vec<Mutex<Option<(String, u64)>>>> = OnceLock::new();
+/// Which run lanes are LENT to background work (r7c). A borrow is held for the run, not for a clock, and it is
+/// handed back when that run ends (`end_work`), so a person's next run never waits behind a wake for longer than
+/// the wake itself - and at most `borrowable_reserve()` lanes are ever lent at once.
+static BORROWED_LANES: OnceLock<Vec<std::sync::atomic::AtomicBool>> = OnceLock::new();
+
+fn borrowed_reserve(index: usize) -> bool {
+    BORROWED_LANES.get().and_then(|lanes| lanes.get(index)).map(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(false)
+}
+
+fn mark_borrowed(index: usize) {
+    if let Some(lanes) = BORROWED_LANES.get() {
+        if let Some(flag) = lanes.get(index) {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+fn release_borrow(index: usize) {
+    if let Some(lanes) = BORROWED_LANES.get() {
+        if let Some(flag) = lanes.get(index) {
+            flag.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 /// Which session each node-thread is currently running, if any.
 ///
 /// This is what makes concurrent *runs* safe. A run is routed by session: the same session always goes to
@@ -322,6 +406,26 @@ pub(crate) fn test_mark_turn(value: bool) {
 #[cfg(test)]
 pub(crate) fn test_set_run_cancel(flag: Option<Arc<AtomicBool>>) {
     set_current_run_cancel(flag);
+}
+
+/// The ONE wait a tool call obeys, in milliseconds.
+///
+/// `lua/core/codemode_pending.lua` owns the number (`DEFAULT_WAIT_S = 60`, ceiling 300 s) and hands the
+/// budget it computed to the call, because the budget is a property of the CALL and not of the process:
+/// a script that says `wait_s: 5` and one that says nothing run in the same host. A call that names none
+/// gets that same default. The fallback exists only so a caller outside a script is bounded at all, and
+/// it is the shared default rather than a crate's own smaller number - which is what the two
+/// `WAIT_MS = 2_000` index constants were, and why a slow read crossed the seam as a throw.
+///
+/// `scripts/test-waits-follow-the-shared-rule.lua` refuses any capability that keeps a private wait
+/// BELOW this one; this function is the only place a capability may read a wait from.
+pub fn wait_ms(args: &serde_json::Value) -> u64 {
+    // The budget the CALL named, and 0 when it named none: 0 is "queue the job and answer at once with
+    // its id", which is a real answer (the handle) rather than a guess at how long to hold the node.
+    // The shared bound - 60 s, 300 s at most - is `lua/core/codemode_pending.lua`'s, and the executor
+    // there is what spends it. main's `email_query.rs` carried this function; it lives here now so both
+    // the mail and the WhatsApp doors obey ONE rule.
+    args.get("__wait_ms").and_then(serde_json::Value::as_u64).unwrap_or(0)
 }
 
 fn env_usize(name: &str, fallback: usize) -> usize {
@@ -382,6 +486,26 @@ fn run_capacity() -> usize {
 fn is_control_route(request: &Request) -> bool {
     let path = split_path(&request.path).0;
     path == "/subagents" || (request.method == "POST" && matches!(path.as_str(), "/provider" | "/model" | "/reasoning"))
+}
+
+/// BACKGROUND MAY BORROW ONE RESERVE LANE (r7c, Fable 24/11). A single background lane is not a pool: when its
+/// one turn legitimately works for twenty minutes, every other session's wake waits behind it, and "the lane has
+/// made no progress" does not help because there is nowhere else to go. The rule, as a number: with a reserve of
+/// `interactive_reserve()` lanes, at most `borrowable()` of them may be lent to background work, so a person's next
+/// run always finds a lane of its own; a borrowed lane is handed back the moment the background run ends, and
+/// `borrowed_reserve()` (the borrow is held for the run, not for a time) is what /health reports.
+fn borrowable_for(reserve: usize) -> usize {
+    if reserve <= 1 { 0 } else { 1 }
+}
+
+fn borrowable_reserve() -> usize {
+    borrowable_for(interactive_reserve())
+}
+
+/// The bound past which a waiting completion is RED in /health: a wake that has queued longer than this is the
+/// defect class this round exists for, and the line names it.
+fn completion_wait_bound_seconds() -> u64 {
+    env_usize("WASM_AGENT_COMPLETION_WAIT_SECONDS", 30) as u64
 }
 
 /// The admission deadline, including queue residence and resolver wait. It never holds the listener.
@@ -446,6 +570,15 @@ pub fn run_cancel_requested() -> bool {
     CURRENT_RUN_CANCEL.with(|cell| {
         cell.borrow().as_ref().map(|flag| flag.load(Ordering::SeqCst)).unwrap_or(false)
     })
+}
+
+/// Whether THIS thread is running a call relayed from a peer (install_relay_context put a cancel flag on
+/// it). It is the one fact that separates a wait the run's own interpreter is making - which must wake
+/// the moment the run is cancelled, so a stop is instant - from a wait a RELAYED caller is making, whose
+/// interruption is the relay's own business and whose operation must not be disturbed by the node's
+/// cancel (scripts/test-remote-pending.lua and the adoption test in wa-capabilities both pin that).
+pub fn current_call_is_relayed() -> bool {
+    CURRENT_RUN_CANCEL.with(|cell| cell.borrow().is_some())
 }
 
 /// Install (or clear) the current-run cancel flag for this node-thread thread.
@@ -613,6 +746,93 @@ fn node_thread_busy_label(index: usize) -> Option<String> {
         .map(|(label, _)| label)
 }
 
+/// How long the current label has been held, in ms. A node-thread that BEATS is not proof that it PROGRESSES:
+/// MEASURED (24/11) a lane sat inside `wa_completion_run` for 29 minutes while its beat kept the "idle" test
+/// happy, and every other session's completion queued behind it. Progress is the only honest test.
+fn node_thread_busy_for_ms(index: usize) -> Option<u64> {
+    let since = NODE_THREAD_BUSY
+        .get()
+        .and_then(|slots| slots.get(index))
+        .and_then(|slot| slot.lock().ok().and_then(|guard| guard.clone()))
+        .map(|(_, since)| since)?;
+    Some(now_ms().saturating_sub(since))
+}
+
+/// The bound past which a held label counts as STALLED, not busy: long enough for a real turn's slow host call,
+/// short enough that a person does not wait behind a dead lane (`WASM_AGENT_NODE_STALL_SECONDS` overrides it).
+fn node_stall_seconds() -> u64 {
+    std::env::var("WASM_AGENT_NODE_STALL_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(120)
+}
+
+/// The rule itself, pure so it can be asserted without the process-wide busy table other tests share.
+fn held_past_bound(held_ms: u64, bound_seconds: u64) -> bool {
+    held_ms >= bound_seconds.saturating_mul(1000)
+}
+
+/// The state a lane reports (r7c, Fable 24/11; r8b item 5, Fable 24/11). "stalled" is the WEDGED case only -
+/// no beat for `stall_seconds()`, AND no operation of its own pending, AND no tool activity - because a lane
+/// working a long turn still beats, and painting it red would make every turn longer than two minutes look like a
+/// dead node (measured: 79230887 after the restart was working and would have read stalled). A lane holding a
+/// label is "busy", with `held_seconds` beside it; the RED-by-name signal is a COMPLETION WAITING past
+/// `completion_wait_bound_seconds()` (`over_bound`), never a lane at work.
+///
+/// A LANE WAITING ON ITS OWN OPERATION IS "waiting", NOT STALLED (r8b item 5). MEASURED (run 1382,
+/// `_orch/evidence/dead-beat-3-ca09c1c4/NOTE.md`): a turn polled its own backgrounded operation every ~5 minutes,
+/// and each poll is one short host call - so the lane beat AT the polls and never between them, and /health
+/// flipped the lane between "stalled" and "busy" for as long as that work ran, while the operation was alive and
+/// progressing. The 10:19Z restart most likely killed run 1349 live on that false signal. The operation's own
+/// state is proof of life, so `waiting_on` (the id of the unsettled operation this lane's conversation owns)
+/// keeps the lane out of "stalled" and names it instead.
+fn lane_state(age_ms: u64, held_ms: Option<u64>, stall_seconds: u64, held_bound_seconds: u64,
+              waiting_on: Option<&str>) -> &'static str {
+    if stall_seconds > 0 && age_ms >= stall_seconds.saturating_mul(1000) {
+        if waiting_on.is_some() { "waiting" } else { "stalled" }
+    } else if held_ms.map(|held| held >= held_bound_seconds.saturating_mul(1000)).unwrap_or(false) {
+        // A lane at work for longer than the bound is BUSY - `held_seconds` says how long - never stalled.
+        "busy"
+    } else if age_ms < 1000 {
+        "alive"
+    } else {
+        "busy"
+    }
+}
+
+/// The operation a lane is WAITING ON, if any: an unsettled operation the RUN this lane is executing started
+/// (r8b item 5). `ops` is `operations::health()`'s node-wide list, read once per /health body.
+///
+/// THE RUN IS THE IDENTITY, NOT THE CONVERSATION. Measured on this row's fixture (a real node, a real turn): the
+/// operation a turn starts answers `owner: "run:1"` and a `session` that is the run's OWN scope, not the
+/// conversation the lane is writing - so matching on the session found nothing and the lane stayed "busy" while
+/// it was demonstrably waiting. The lane knows its run id (`node_thread_run_id`), and the operation's owner names
+/// the same number, so that pair is what is matched; a session match is kept as the fallback for an operation
+/// adopted another way (an op a session started outside a run).
+fn waiting_op_for_run(ops: &[serde_json::Value], run_id: u64, session: &str) -> Option<(String, bool)> {
+    let owned = format!("run:{run_id}");
+    let by_owner = (run_id != 0).then(|| ops.iter()
+        .find(|op| op.get("owner").and_then(|value| value.as_str()) == Some(owned.as_str())));
+    // THE SESSION FALLBACK IS FOR A LANE WITH NO RUN (r8b 5a, Fable 24/11). As written it also ran for a lane
+    // that HAS a run id and no operation of its own: any unsettled operation of the same conversation - an older
+    // turn's background command, still running - then made a truly wedged lane read "waiting". A lane that knows
+    // its run is answered by that run alone; the session is only the identity of a lane that has none.
+    let by_session = (|| {
+        if run_id != 0 || session.is_empty() { return None; }
+        ops.iter().find(|op| op.get("session").and_then(|value| value.as_str()) == Some(session))
+    })();
+    by_owner.flatten().or(by_session).and_then(|op| {
+        let id = op.get("operation_id").and_then(|value| value.as_str()).map(str::to_string)?;
+        // AN OVERDUE OPERATION IS NOT PROOF OF LIFE (r8b 5b, Fable 24/11). `overdue` is the operation's own
+        // word for "past the deadline it declared and still unsettled" - the case the supervisor acts on - so a
+        // lane waiting on it is not alive because of it. The id is still returned, so /health can say what the
+        // lane is stuck behind, but the caller must not let it out of "stalled".
+        let overdue = op.get("overdue").and_then(|value| value.as_bool()).unwrap_or(false);
+        Some((id, overdue))
+    })
+}
+
+fn node_thread_is_stalled(index: usize) -> bool {
+    node_thread_busy_for_ms(index).map(|held| held_past_bound(held, node_stall_seconds())).unwrap_or(false)
+}
+
 /// The conversation a node-thread holds, if any. `/health` reports it, and the window uses it to
 /// scope an in-flight run to its own conversation instead of assuming any chat run is its own.
 fn node_thread_session(index: usize) -> Option<String> {
@@ -639,12 +859,18 @@ fn spawn_node_thread(slots: &mut Vec<Option<std::sync::mpsc::SyncSender<Work>>>,
     // `min_index`/`max_index` keep a spawned node-thread inside its lane. Background work starts at the
     // interactive reserve, and run node-threads stop below the control floor; gaps are `None`, which is
     // exactly what an unused slot is.
+    // A SLOT IS NOT A THREAD (r8, 24/11): the completion path hands its `Work::Completion` to `slots[index]` and counts
+    // it admitted. If the slot exists but no thread is reading it, the item waits for ever and nothing says so - the
+    // shape measured after the 04:37:03Z boot. This line names the spawn; the interpreter build's own line follows it.
+    eprintln!("[spawn] run node-thread requested (min {min_index}, max {max_index})");
     let index = (min_index..slots.len().min(max_index + 1))
         .find(|index| slots[*index].is_none())
         .unwrap_or_else(|| slots.len().max(min_index));
     if index > max_index {
+        eprintln!("[spawn] refused: no free slot between {min_index} and {max_index}");
         return None;
     }
+    eprintln!("[spawn] run node-thread at slot {index}");
     // Building an interpreter opens the database (`expect` on failure) on the accept thread; a full disk or
     // a permissions change then took the whole node down. A failed build is now one refused request (503,
     // the caller retries) and a log line, and the next spawn tries again. On the component core the same
@@ -763,9 +989,14 @@ fn pick_run_node_thread(class: scheduler::RunClass, claimed: &std::collections::
     // different priority, so a run is never admitted to a node-thread the control lane owns.
     let ceiling = run_capacity().saturating_sub(1);
     let beats = NODE_THREAD_BEATS.get()?;
+    // LANES THAT ALREADY HAVE OUR WORK QUEUED (r8, 24/11). A completion that was admitted and then released by its
+    // own refusal is invisible to `claimed` (scheduler.rs:298, owners only), and its label is set only when the
+    // node-thread STARTS it - so a second admission in the same tick saw the same lane as free and stacked behind it.
+    // MEASURED live: runs 1349 and 1350 of two different sessions admitted to node-thread 2 in one second.
+    let queued_lanes: std::collections::HashSet<usize> = pending_snapshot().into_iter().map(|entry| entry.node_thread).collect();
     let mut idle: Vec<usize> = live_node_thread_ids()
         .into_iter()
-        .filter(|index| *index >= floor && *index <= ceiling && !claimed.contains(index) && node_thread_busy_label(*index).is_none() && !node_thread_is_wedged(*index))
+        .filter(|index| *index >= floor && *index <= ceiling && !claimed.contains(index) && !queued_lanes.contains(index) && node_thread_busy_label(*index).is_none() && !node_thread_is_wedged(*index) && !node_thread_is_stalled(*index))
         .filter(|index| {
             // A node-thread that has not beaten is as idle as one that never existed; a node-thread that has gone
             // quiet is not idle, whatever its label says.
@@ -780,6 +1011,34 @@ fn pick_run_node_thread(class: scheduler::RunClass, claimed: &std::collections::
     if !idle.is_empty() {
         let start = pool.next.fetch_add(1, Ordering::Relaxed);
         return Some(idle[start % idle.len()]);
+    }
+    // NOTHING ELIGIBLE - and a background run still has to run somewhere (24/11). When every lane a completion
+    // could legally use is stalled, waiting for the interactive reserve to free is a promise nobody keeps: measured,
+    // four completions of three sessions sat 1761 s behind one dead lane while an idle reserve lane existed. A
+    // stalled lane is not a person's next run, so a reserve lane that is idle and not stalled is offered to
+    // background work as the last resort, and the line says so.
+    if background {
+        let reserve: Vec<usize> = live_node_thread_ids()
+            .into_iter()
+            .filter(|index| *index < floor && *index <= ceiling && !claimed.contains(index) && !queued_lanes.contains(index)
+                && node_thread_busy_label(*index).is_none() && !node_thread_is_wedged(*index) && !node_thread_is_stalled(*index))
+            .collect();
+        if borrowable_reserve() > 0 {
+            if let Some(index) = reserve.first().copied() {
+                let borrowed = reserve.iter().filter(|lane| borrowed_reserve(**lane)).count();
+                if borrowed < borrowable_reserve() {
+                    mark_borrowed(index);
+                    eprintln!("[placement] no background lane is eligible (busy or stalled): background run borrows reserve node-thread {index} ({borrowed} already borrowed); it is handed back when the run ends");
+                    return Some(index);
+                }
+                // The line said "refusing" and the code QUEUES, one paragraph below: the saturated branch hands the
+                // item to a background lane's bounded queue - what /health shows as `queue_sessions` with its
+                // waited_ms - and if that lane refuses the send (queue full) admission answers `not_started`, the
+                // wake's row goes back to `pending` with a due time and a line (r7, `M.note_dispatch_failure`). The
+                // item always comes back; it is never dropped. The words now say exactly that.
+                eprintln!("[placement] no background lane is eligible and the borrow is spent ({}/{}); it queues on a background lane's bounded queue and is visible in /health until it runs, or comes back as pending if that queue refuses", borrowed, borrowable_reserve());
+            }
+        }
     }
     // No idle node-thread: grow the pool if the ceiling allows. `spawn_node_thread` never reuses node-thread 0 (it is
     // always running), so a spawned node-thread is always outside the interactive reserve.
@@ -881,6 +1140,8 @@ fn begin_work(label: String) {
 
 fn end_work() {
     let index = node_thread_id();
+    // A borrowed lane goes back the moment its run ends (r7c): the borrow is for the run, never for a clock.
+    release_borrow(index);
     if index == 0 {
         if let Ok(mut slot) = IN_FLIGHT.lock() {
             *slot = None;
@@ -1022,6 +1283,56 @@ fn stall_exit_seconds() -> u64 {
 /// running (and which step), done, or failed. The watcher writes one small file per request; this reads
 /// them so the window can show the queue and its failures instead of the operator having to read
 /// sentinel.log. Reading is the node's job here because /health is the one endpoint every client polls.
+/// WHAT THIS NODE IS INSTALLED FROM, AND WHO IS SUPERVISING IT (installer-refuses-a-target, item 4 - 25/11).
+///
+/// Two facts an operator cannot get from anywhere else, each the shape of a measured incident:
+///   * `runtime_worktree.txt` names the tree the node runs from (written at install time). On 24/11 it named a path
+///     that no longer existed and nothing said so - the node answered /health, drew a prompt and could not update.
+///   * the supervisor is only watching THIS node when its own record names this home and its pid is alive. That same
+///     night the live unit was rewritten to a scratch binary and port, so the live node had NO supervisor for 38
+///     minutes while every endpoint it served looked healthy.
+///
+/// `known: false` is a named answer here too: a missing record is not "no supervisor", it is "nobody can say".
+fn install_health() -> serde_json::Value {
+    let home = wa_host_support::paths::resolve_home();
+    let home_path = std::path::Path::new(&home);
+    // The install directory: `WA_INSTALL_DIR` when an installer named one, else the platform default this node
+    // writes its records to (`<home>/.local/bin` on unix). Read, never invented.
+    let install = std::env::var("WA_INSTALL_DIR").ok().filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home_path.join(".local").join("bin"));
+    let worktree_file = install.join("runtime-worktree.txt");
+    let worktree = std::fs::read_to_string(&worktree_file).ok().map(|text| text.trim().to_string()).filter(|t| !t.is_empty());
+    let (worktree_state, worktree_exists) = match worktree.as_deref() {
+        None => ("no_record", false),
+        Some(path) if std::path::Path::new(path).exists() => ("ok", true),
+        Some(_) => ("missing", false),
+    };
+    let sentinel_record = home_path.join(".wasm-agent").join("sentinel").join("node.json");
+    let (supervisor_state, supervisor_pid) = match std::fs::read_to_string(&sentinel_record)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+    {
+        None => ("unknown", None),
+        Some(record) => {
+            let recorded_home = record.get("home").and_then(|v| v.as_str()).unwrap_or("");
+            let pid = record.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
+            let alive = pid > 0 && std::path::Path::new(&format!("/proc/{pid}")).exists();
+            let state = if recorded_home != home { "watching_another_home" } else if alive { "watching" } else { "stale_record" };
+            (state, Some(pid))
+        }
+    };
+    serde_json::json!({
+        "install_dir": install.display().to_string(),
+        "runtime_worktree": worktree,
+        "runtime_worktree_state": worktree_state,
+        "runtime_worktree_exists": worktree_exists,
+        "supervisor": supervisor_state,
+        "supervisor_pid": supervisor_pid,
+        "known": true,
+    })
+}
+
 fn sentinel_queue_health() -> serde_json::Value {
     fn text(value: Option<&serde_json::Value>) -> String {
         value.and_then(|v| v.as_str()).unwrap_or("").chars().take(240).collect()
@@ -1221,6 +1532,57 @@ fn emit_run_finished(session: &str, run_id: u64) {
 /// Which Lua core this node runs, and what the agent-core instance pool has done (docs/KERNEL.md,
 /// "A2.4"). `mode` is always present so a client never has to infer it; the pool numbers are present
 /// only when the component core is in use, because a native node has no pool to report.
+/// Store what one placement tick answered about the node's own wakes (`{"wakes": {...}}`).
+///
+/// An answer this process cannot read is reported by NAME rather than dropped: a fact nobody can read is not a
+/// fact that says the loop is healthy ("unknown is not yes"), and the tick's own raise below is the same rule.
+fn publish_wakes(answer: &str) {
+    let facts = serde_json::from_str::<serde_json::Value>(answer)
+        .ok()
+        .and_then(|value| value.get("wakes").cloned())
+        .filter(|value| value.is_object());
+    let value = match facts {
+        Some(facts) => facts,
+        None => serde_json::json!({
+            "known": false,
+            "reason": "wake_facts_unreadable",
+            "note": "the placement tick answered without wake facts",
+            "answer": answer.chars().take(200).collect::<String>(),
+        }),
+    };
+    if let Ok(mut slot) = WAKES.lock() { *slot = Some((value, now_ms())); }
+}
+
+/// The same, for a tick call that did not return at all: the Lua entry raised or the bridge refused it.
+fn publish_wakes_failed(error: &str) {
+    let value = serde_json::json!({
+        "known": false,
+        "reason": "tick_call_failed",
+        "error": error.chars().take(200).collect::<String>(),
+    });
+    if let Ok(mut slot) = WAKES.lock() { *slot = Some((value, now_ms())); }
+}
+
+/// `/health`'s `wakes`: the last tick's facts, plus how long ago they were published. `published_age_ms` is the
+/// age of the ANSWER, not of the loop - a tick that stopped running leaves the last facts in place, and this is
+/// the number that grows while nothing republishes them.
+fn wakes_health() -> serde_json::Value {
+    let published = WAKES.lock().ok().and_then(|slot| slot.clone());
+    match published {
+        Some((mut facts, at)) => {
+            if let Some(object) = facts.as_object_mut() {
+                object.insert("published_age_ms".into(), serde_json::json!(now_ms().saturating_sub(at)));
+            }
+            facts
+        }
+        None => serde_json::json!({
+            "known": false,
+            "reason": "wakes_not_reported_yet",
+            "note": "no placement tick has published wake facts since this node started",
+        }),
+    }
+}
+
 fn core_health() -> serde_json::Value {
     let pool = POOL.get();
     let bridge = pool.and_then(|pool| pool.bridge);
@@ -1308,6 +1670,71 @@ fn execution_path_health() -> serde_json::Value {
 
 #[cfg(test)]
 mod execution_path_tests {
+    /// r7c (Fable, 24/11): a lane held ten minutes with a LIVE BEAT is busy, not stalled. Stalled is the wedged case
+    /// - a dead beat - and painting a working node red would make every long turn look like a dead node.
+    #[test]
+    fn a_lane_held_ten_minutes_with_a_live_beat_is_busy_not_stalled() {
+        // Live beat (age 200 ms), label held ten minutes: BUSY, with held_seconds, never stalled.
+        assert_eq!(super::lane_state(200, Some(600_000), 30, 120, None), "busy", "ten minutes of work with a live beat is busy");
+        assert_eq!(super::lane_state(200, None, 30, 120, None), "alive");
+        assert_eq!(super::lane_state(5_000, Some(1_000), 30, 120, None), "busy");
+        // A dead beat past the stall bound is the wedged case, whatever the label says.
+        assert_eq!(super::lane_state(31_000, Some(600_000), 30, 120, None), "stalled");
+        // r8b item 5: the SAME dead beat, with an operation of this lane's own still running, is waiting - the
+        // measured 1382 shape (a turn polling its own 3-minute operation every ~5 minutes never beat between polls).
+        assert_eq!(super::lane_state(31_000, Some(600_000), 30, 120, Some("op-1-2-3")), "waiting",
+            "a lane waiting on its own operation is not wedged");
+        assert_eq!(super::lane_state(86_400_000, None, 30, 120, Some("op-1-2-3")), "waiting", "a day of waiting is still waiting");
+        // ...and the operation must be the LANE's own: a lane whose conversation owns nothing is still stalled.
+        assert_eq!(super::lane_state(31_000, None, 30, 120, None), "stalled");
+        let ops = vec![serde_json::json!({"operation_id": "op-own", "session": "s-1", "owner": "run:7"}),
+                       serde_json::json!({"operation_id": "op-other", "session": "s-2", "owner": "run:8"}),
+                       serde_json::json!({"operation_id": "op-session", "session": "s-3", "owner": "session"})];
+        // THE RUN THE LANE IS EXECUTING IS THE IDENTITY (measured: a turn's operation answers owner "run:1" and a
+        // session that is the run's own scope, not the conversation).
+        assert_eq!(super::waiting_op_for_run(&ops, 7, ""), Some(("op-own".to_string(), false)));
+        assert_eq!(super::waiting_op_for_run(&ops, 9, ""), None, "another run's operation is not this lane's");
+        // AN OVERDUE OPERATION IS NOT PROOF OF LIFE (r8b 5b): the id is still reported (so /health can say what
+        // the lane is stuck behind) with `true`, and the caller passes None to lane_state, which is "stalled".
+        let overdue = vec![serde_json::json!({"operation_id": "op-late", "session": "s-4", "owner": "run:11",
+            "overdue": true})];
+        assert_eq!(super::waiting_op_for_run(&overdue, 11, ""), Some(("op-late".to_string(), true)));
+        assert_eq!(super::lane_state(31_000, None, 30, 120, None), "stalled",
+            "a lane waiting on an OVERDUE operation is stalled: the operation is not proof of life");
+        // The session is the fallback for an operation adopted outside a run.
+        assert_eq!(super::waiting_op_for_run(&ops, 0, "s-3"), Some(("op-session".to_string(), false)));
+        // ...and ONLY for a lane with no run: a lane that knows its run is answered by that run alone, or it is
+        // not waiting at all. (Run 9 owns nothing; session s-3 has an operation; the answer must be None.)
+        assert_eq!(super::waiting_op_for_run(&ops, 9, "s-3"), None,
+            "a lane with a run id does not inherit another turn's operation through the conversation");
+        assert_eq!(super::waiting_op_for_run(&ops, 0, "s-9"), None, "another conversation's operation is not this lane's");
+        assert_eq!(super::waiting_op_for_run(&ops, 0, ""), None, "no run and no conversation: nothing to wait on");
+    }
+
+    /// r7c (Fable, 24/11): one background lane is not a pool. With a reserve of two lanes, exactly one may be lent
+    /// to background work, so a person's next run always finds a lane of its own; with a reserve of one, nothing is
+    /// lent, because lending it would leave the person with no lane at all.
+    #[test]
+    fn background_borrows_at_most_one_reserve_lane() {
+        assert_eq!(super::borrowable_for(1), 0, "a single reserve lane is never lent");
+        assert_eq!(super::borrowable_for(2), 1, "two reserve lanes: one may be lent");
+        assert_eq!(super::borrowable_for(4), 1, "more reserve lanes still lend only one");
+        assert!(super::completion_wait_bound_seconds() > 0, "the wait bound is a real number of seconds");
+    }
+
+    /// r7c (24/11): the beat says the loop is turning, not that the work advances. MEASURED live: one lane sat
+    /// 29 minutes inside a completion while its label never changed, /health called it busy, and placement kept
+    /// offering it. Progress is the test, and this is the rule - pure, because the busy table is process-wide and
+    /// other tests in this binary write it.
+    #[test]
+    fn a_lane_that_beats_but_does_not_progress_is_stalled() {
+        assert!(super::held_past_bound(600_000, 120), "a label held ten minutes is a stall");
+        assert!(super::held_past_bound(120_000, 120), "the bound itself counts");
+        assert!(!super::held_past_bound(119_999, 120), "a second short of it is still work");
+        assert!(!super::held_past_bound(0, 120), "a label taken this instant is busy, not stalled");
+        assert!(super::node_stall_seconds() > 0, "the bound is a real number of seconds");
+    }
+
     use super::execution_path_from;
 
     /// Nothing set anywhere is the ordinary case: one path, no refusal.
@@ -1363,8 +1790,10 @@ fn health_body_for(session: &str, node_wide: bool, owner: &str) -> Vec<u8> {
     let scope = crate::operations::health_scope_for(session, node_wide, owner);
     let operations = scope["operations"].clone();
     let age_ms = live_node_thread_ids().into_iter().map(node_thread_age_ms).max().unwrap_or(0);
-    let stalled = age_ms >= stall_seconds() * 1000 || operation_overdue;
-    let state = if stalled { "stalled" } else if age_ms < 1000 { "alive" } else { "busy" };
+    // THE AGGREGATE IS DERIVED FROM THE LANES (r8b item 5), further down, once each lane has answered: "stalled"
+    // is a claim about a lane (no beat AND no pending operation of its own), and an overdue operation is its own
+    // fact (`operation_overdue`) - it is not this node being wedged. The list is read once here for every lane.
+    let lane_operations = crate::operations::health().as_array().cloned().unwrap_or_default();
     let mut current = IN_FLIGHT.lock().ok().and_then(|slot| {
         slot.as_ref().map(|(label, started)| {
             // `session` is the conversation this run is writing, so a window can tell whether
@@ -1401,6 +1830,14 @@ fn health_body_for(session: &str, node_wide: bool, owner: &str) -> Vec<u8> {
                     .and_then(|slots| slots.get(index))
                     .and_then(|slot| slot.lock().ok().and_then(|guard| guard.clone()));
                 let run = busy.as_ref().is_some_and(|(label, _)| label.starts_with("POST /chat"));
+                let lane_waiting_op = waiting_op_for_run(&lane_operations, node_thread_run_id(index).unwrap_or(0),
+                    node_thread_session(index).as_deref().unwrap_or(""));
+                // Only a LIVE operation keeps the lane out of "stalled"; an overdue one is named in
+                // `waiting_operation` (so a reader sees what it is stuck behind) and flagged
+                // `waiting_operation_overdue`, and the state says "stalled" - both facts, not one.
+                let lane_overdue = lane_waiting_op.as_ref().map(|(_, overdue)| *overdue).unwrap_or(false);
+                let lane_waiting: Option<String> = lane_waiting_op.map(|(id, _)| id);
+                let lane_live_wait = if lane_overdue { None } else { lane_waiting.as_deref() };
                 if current.is_none() && run {
                     if let Some((label, started)) = &busy {
                         current = Some(serde_json::json!({"label":label,"ms":now_ms().saturating_sub(*started),"node_thread_id":index,"session":node_thread_session(index),"run_id":node_thread_run_id(index),"run_key":node_thread_run_id(index).map(|id|id.to_string())}));
@@ -1413,7 +1850,22 @@ fn health_body_for(session: &str, node_wide: bool, owner: &str) -> Vec<u8> {
                     "session": node_thread_session(index),
                     "run_id": node_thread_run_id(index),
                     "run_key": node_thread_run_id(index).map(|id|id.to_string()),
-                    "state": if age >= stall_seconds() * 1000 { "stalled" } else if age < 1000 { "alive" } else { "busy" },
+                    // A LANE THAT BEATS BUT DOES NOT PROGRESS IS STALLED (r7c, 24/11): the beat only says the loop
+                    // is turning. Measured: one lane sat 29 minutes inside `wa_completion_run` with a fresh beat
+                    // and a "child completion" label, and /health called it busy the whole time. `stalled` names
+                    // it, with the label, the session and how long it has been held, so it is not invisible again.
+                    "state": lane_state(age, node_thread_busy_for_ms(index), stall_seconds(), node_stall_seconds(),
+                        lane_live_wait),
+                    // An operation past its own deadline is a fact the state does not hide: the lane is stalled AND
+                    // this is what it is stuck behind.
+                    "waiting_operation_overdue": lane_overdue,
+                    // WHICH OPERATION THIS LANE IS WAITING ON (r8b item 5): the id, so "is it alive?" is answered by
+                    // the operation's own state and a reader never has to guess from a beat that only comes on polls.
+                    "waiting_operation": lane_waiting,
+                    "held_seconds": node_thread_busy_for_ms(index).map(|held| held / 1000),
+                    "held_past_bound": node_thread_is_stalled(index),
+                    "held_bound_seconds": node_stall_seconds(),
+                    "borrowed": borrowed_reserve(index),
                     "age_ms": age,
                     "busy_ms": busy.as_ref().map(|(_, started)| now_ms().saturating_sub(*started)),
                     "label": busy.as_ref().map(|(label, _)| label.clone()),
@@ -1434,10 +1886,15 @@ fn health_body_for(session: &str, node_wide: bool, owner: &str) -> Vec<u8> {
         .and_then(|value| value.as_u64())
         .or_else(|| subagent_health.get("active_count").and_then(|value| value.as_u64()))
         .unwrap_or(subagent_queued + subagent_running);
+    // A CHILD THAT PAUSED FOR AN INSTALL IS NOT WORK IN FLIGHT (24/11): it let go at its own step boundary and
+    // is owed a resume, so it must not keep `node_state` busy behind a deploy that is waiting for exactly that
+    // idle moment. `paused` is the count of them, and `active` keeps its meaning (queued + running).
+    let subagent_paused = subagent_health.get("paused").and_then(|value| value.as_u64()).unwrap_or(0);
     let subagent_counts = serde_json::json!({
         "queued": subagent_queued,
         "running": subagent_running,
         "active": subagent_active,
+        "paused": subagent_paused,
     });
     // ONE derived answer to "is this node working?", computed from THIS snapshot and published, so no
     // consumer re-derives it from separate reads. scripts/upgrade.sh did exactly that - four string
@@ -1467,6 +1924,17 @@ fn health_body_for(session: &str, node_wide: bool, owner: &str) -> Vec<u8> {
         .and_then(|value| value.as_str())
         == Some("upgrading")
         && deploy_state_fresh;
+    // THE AGGREGATE, FROM THE LANES (r8b item 5): one wedged lane is the node being stalled, and a lane waiting
+    // on its own operation is not wedged. With no lane to ask (no pool), the oldest beat answers as it always did.
+    let stalled = if node_threads.is_empty() {
+        age_ms >= stall_seconds() * 1000
+    } else {
+        node_threads.iter().any(|thread| thread.get("state").and_then(|value| value.as_str()) == Some("stalled"))
+    };
+    let state = if stalled { "stalled" } else if age_ms < 1000 { "alive" } else { "busy" };
+    let waiting_operation = node_threads
+        .iter()
+        .find_map(|thread| thread.get("waiting_operation").and_then(|value| value.as_str()).map(str::to_string));
     let busy_threads = node_threads
         .iter()
         .filter(|thread| thread.get("label").map(|label| !label.is_null()).unwrap_or(false))
@@ -1523,6 +1991,9 @@ fn health_body_for(session: &str, node_wide: bool, owner: &str) -> Vec<u8> {
         // waiting for an idle node, and that script also has to read *older* nodes: renaming the key is
         // a coordinated change, not this one (see the report).
         "worker": state,
+        // The operation the node's run lane is waiting on, if any (r8b item 5): the id, so a supervisor, a window
+        // and a supervisor's log can say "waiting on op-<id>" instead of reading a poll gap as a dead lane.
+        "waiting_operation": waiting_operation,
         "stalled_ms": age_ms,
         "queue": QUEUED.load(Ordering::Relaxed),
         // The same count, itemised: one entry per run admitted and not started (empty when the node is
@@ -1640,6 +2111,15 @@ fn health_body_for(session: &str, node_wide: bool, owner: &str) -> Vec<u8> {
         // The sentinel queue: every request it was asked to perform, its state, its current step and
         // its failures. Without this the only account of a queued restart was a log line.
         "sentinel": sentinel_queue_health(),
+        // WHAT THIS NODE IS INSTALLED FROM, AND WHO IS SUPERVISING IT (installer-refuses-a-target, item 4): a
+        // runtime-worktree.txt naming a path that no longer exists, and a supervisor whose record names another home -
+        // the 24/11 shape - said nothing before this field.
+        "install": install_health(),
+        // THE NODE'S OWN WAKE STATE (Fable 24/11, from the live stall): the last placement tick's outcome by name
+        // (`ok` / `selfloop_tick_failed`), the due and dispatchable counts, the age of the oldest dispatchable
+        // due row and the last dispatch time. Additive: nothing above moved. `known: false` is a named answer,
+        // so a watcher can refuse to call an unknown loop healthy instead of reading silence as health.
+        "wakes": wakes_health(),
     })
     .to_string()
     .into_bytes()
@@ -1961,6 +2441,9 @@ fn deploy_refusal_body(answer: &serde_json::Value, authenticated: bool) -> serde
 /// How long a client refused for a waiting deploy should wait before asking again (`retry_after_seconds` in the
 /// refusal body). The deploy's own bound is minutes, and the node reports a paused turn within one step.
 const DEPLOY_WAITING_RETRY_SECONDS: u64 = 30;
+
+/// When to try a refused turn again: one number, so no client invents its own backoff.
+const QUEUE_WAIT_RETRY_SECONDS: u64 = 30;
 
 fn resolve_admission(
     tx: &std::sync::mpsc::SyncSender<ResolveRequest>,
@@ -2380,8 +2863,16 @@ pub fn run(first: Core, factory: Box<dyn Fn() -> Lua + Send + Sync>, port: u16, 
         }
     };
     std::thread::Builder::new().name("wa-placement".into()).spawn(move || loop {
-        if let Err(error) = placement.call_string("wa_orchestrator_tick", &[]) {
-            eprintln!("[placement] {error}");
+        // WHAT THE NODE'S OWN WAKE STATE IS, published from the one thread that runs the tick (Fable 24/11, from
+        // the live stall: 2.5 hours of zero dispatch with /health answering). `wa_orchestrator_tick` answers the
+        // facts even when the tick itself raised, so a dead loop is named by the same call that moves it; a call
+        // that does not return is named too, and neither is ever stored as healthy.
+        match placement.call_string("wa_orchestrator_tick", &[]) {
+            Ok(answer) => publish_wakes(&answer),
+            Err(error) => {
+                publish_wakes_failed(&error);
+                eprintln!("[placement] {error}");
+            }
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
     }).expect("placement node-thread");
@@ -2391,6 +2882,7 @@ pub fn run(first: Core, factory: Box<dyn Fn() -> Lua + Send + Sync>, port: u16, 
     // inside the first millisecond of the process, so 0 would be ambiguous between "never" and "at time 0".
     let _ = NODE_THREAD_BEATS.set((0..=ceiling).map(|_| AtomicU64::new(u64::MAX)).collect());
     let _ = NODE_THREAD_BUSY.set((0..=ceiling).map(|_| Mutex::new(None)).collect());
+    let _ = BORROWED_LANES.set((0..=ceiling).map(|_| std::sync::atomic::AtomicBool::new(false)).collect());
     let _ = NODE_THREAD_SESSION.set((0..=ceiling).map(|_| Mutex::new(None)).collect());
     let _ = NODE_THREAD_RUN.set((0..=ceiling).map(|_| Mutex::new(None)).collect());
     let _ = POOL.set(Pool {
@@ -2896,6 +3388,25 @@ fn node_thread_loop(
                 continue;
             }
             Ok(Work::Http(mut stream, request)) => {
+                // A TURN THAT WAITED PAST THE QUEUE BOUND IS REFUSED BY NAME, NOT STARTED (27/11). It is answered
+                // here because this is the one place the entry and the caller's socket exist together: below this
+                // line the run is running and the bound no longer means anything.
+                if let Some(waited_ms) = pending_waited_ms(request.run_id) {
+                    let bound = queue_wait_bound_ms();
+                    if queue_entry_expired(waited_ms, bound) {
+                        pending_started(request.run_id);
+                        QUEUED.fetch_sub(1, Ordering::Relaxed);
+                        if is_read_route(&request) || is_control_route(&request) { release_read_destination(index); }
+                        if is_run_route(&request) { scheduler::complete_run(request.run_id); }
+                        let body = format!(
+                            "{{\"error\":\"queue_wait_expired\",\"not_started\":true,\"waited_ms\":{waited_ms},\"wait_bound_ms\":{bound},\"retry_after_seconds\":{QUEUE_WAIT_RETRY_SECONDS},\"effect\":\"none\",\"hint\":\"the node admitted this turn and did not start it within the wait bound, so nothing ran\"}}"
+                        );
+                        let _ = respond(&mut stream, 503, "application/json", body.as_bytes());
+                        beat();
+                        idle_since = std::time::Instant::now();
+                        continue;
+                    }
+                }
                 if test_stall && !stalled_once {
                     stalled_once = true;
                     eprintln!("[serve] test hook: stalling node-thread 0 on purpose");
@@ -3647,7 +4158,18 @@ mod query_value_tests {
 
 #[cfg(test)]
 mod pending_queue_tests {
-    use super::{pending_admitted, pending_snapshot, pending_started};
+    use super::{pending_admitted, pending_snapshot, pending_started, queue_entry_expired, queue_wait_bound_ms};
+
+    /// THE RUN BOUND ITSELF (27/11): equal counts as expired (the entry waited the whole bound), and 0 is the
+    /// documented operator choice of no bound - the shape `WA_DEPLOY_HOLD_BOUND=0` uses on the sentinel side.
+    #[test]
+    fn a_run_is_expired_only_at_or_past_the_bound() {
+        assert!(!queue_entry_expired(119_000, 120_000));
+        assert!(queue_entry_expired(120_000, 120_000));
+        assert!(queue_entry_expired(121_000, 120_000));
+        assert!(!queue_entry_expired(u64::MAX, 0), "0 is the unbounded choice, not an instant expiry");
+        assert_eq!(queue_wait_bound_ms(), 120_000, "the default is 120 s weighted in ms; a move must be deliberate");
+    }
 
     /// The registry answers "who is queued": the conversation, the node-thread and the kind. A run that is
     /// given its place back, or that a node-thread starts, is not waiting any more - and an id of 0 (a read or
@@ -3797,7 +4319,20 @@ pub(crate) fn enqueue_completion(body: &str) -> serde_json::Value {
     if session.is_empty() || owner.is_empty() || POOL.get().is_none() {
         return serde_json::json!({"error":"completion_runtime_unavailable","not_started":true});
     }
-    match scheduler::admit(session,owner,scheduler::RunClass::Background,pick_run_node_thread) {
+    let admitted = scheduler::admit(session,owner,scheduler::RunClass::Background,pick_run_node_thread);
+    // NAMED, EVERY TIME (r8, 24/11). MEASURED on the live node: after the boot at 04:37:03Z not one self_wake was ever
+    // delivered - the claims were accepted (`dispatching`, attempts 1) and the journal said nothing at all about them,
+    // so the link that dropped the item could not be identified. This is that link's own line: what was admitted, to
+    // which node-thread, and the refusal by name when there was one.
+    match &admitted {
+        scheduler::Decision::Run { node_thread, run_id, .. } =>
+            eprintln!("[completion] admitted run {run_id} of session {session} to node-thread {node_thread}"),
+        scheduler::Decision::Behind { node_thread, run_id, .. } =>
+            eprintln!("[completion] admitted run {run_id} of session {session} BEHIND, node-thread {node_thread}"),
+        scheduler::Decision::Refused(reason) =>
+            eprintln!("[completion] refused for session {session}: {}", reason.as_error().0),
+    }
+    match admitted {
         scheduler::Decision::Run {run_id,node_thread,cancel,sockets}
         | scheduler::Decision::Behind {run_id,node_thread,cancel,sockets} => {
             let recorded=scheduler::global().is_some_and(|s| s.record_request(run_id,body).is_ok());
@@ -3912,24 +4447,10 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
     }
 }
 
-/// The UI file a request names, or `None` if the name could leave the UI directory. Every component
-/// must be a plain name: no `..`, and no root or prefix, because on Windows `ui.join("C:/Users/..")` or a
-/// `\\server\share` path *replaces* the base instead of extending it. A file that exists must also
-/// resolve inside the UI directory, so a link inside it cannot point elsewhere.
-fn ui_file(ui: &std::path::Path, relative: &str) -> Option<std::path::PathBuf> {
-    use std::path::Component;
-    let candidate = std::path::Path::new(relative);
-    if relative.contains("..") || relative.contains('\\') || relative.contains(':')
-        || !candidate.components().all(|part| matches!(part, Component::Normal(_)))
-    {
-        return None;
-    }
-    let file = ui.join(candidate);
-    match (file.canonicalize(), ui.canonicalize()) {
-        (Ok(real), Ok(root)) if !real.starts_with(&root) => None,
-        _ => Some(file),
-    }
-}
+// The static tier (`serve_static`): the guard below, `content_type`, and the program that serves the same
+// bytes all live there now, so the door and the program cannot disagree about what a path may name.
+use crate::serve_static::ui_file;
+// refuses a traversal travels with the answer, so the program and the door cannot disagree about it.
 
 /// Answered on the accept thread, without the interpreter: the two facts a node is
 /// asked for when it looks unwell, and the files the window needs to redraw itself.
@@ -3968,6 +4489,21 @@ fn static_reply(ui: &std::path::Path, request: &Request) -> Option<Reply> {
     } else {
         route.trim_start_matches('/').to_string()
     };
+    // THE STATIC TIER, WHEN AN OPERATOR NAMED ITS PROGRAM (ready-serve-own-program.md): the bytes answer
+    // from the process that owns them. An unset switch is today's path, unchanged, below.
+    if let Some(answer) = crate::serve_static::fetch(&relative) {
+        return match answer {
+            // The program's own answer, with its status: a refusal it made leaves as the same refusal.
+            Ok(Some((status, bytes))) => Some((
+                status,
+                if status == 200 { crate::serve_static::content_type(&relative) } else { "text/plain" },
+                bytes,
+            )),
+            // Not held by the program: the agent thread decides, exactly as when the file is absent here.
+            Ok(None) => None,
+            Err(error) => Some((503, "application/json", format!("{{\"error\":{}}}", json_escape(&error)).into_bytes())),
+        };
+    }
     let Some(file) = ui_file(ui, &relative) else {
         return Some((400, "text/plain", b"bad path".to_vec()));
     };
@@ -3975,7 +4511,7 @@ fn static_reply(ui: &std::path::Path, request: &Request) -> Option<Reply> {
     // handled by `dispatch`), so absence is not a 404 here - it means "ask the
     // agent thread". That keeps the route table in exactly one place.
     match std::fs::read(&file) {
-        Ok(bytes) => Some((200, content_type(&relative), bytes)),
+        Ok(bytes) => Some((200, crate::serve_static::content_type(&relative), bytes)),
         Err(_) => None,
     }
 }
@@ -4280,11 +4816,22 @@ fn dispatch(
             } else {
                 route.trim_start_matches('/').to_string()
             };
+            if let Some(answer) = crate::serve_static::fetch(&relative) {
+                return match answer {
+                    Ok(Some((status, bytes))) => Some((
+                        status,
+                        if status == 200 { crate::serve_static::content_type(&relative) } else { "text/plain" },
+                        bytes,
+                    )),
+                    Ok(None) => Some((404, "text/plain; charset=utf-8", b"not found".to_vec())),
+                    Err(error) => Some((503, "application/json", format!("{{\"error\":{}}}", json_escape(&error)).into_bytes())),
+                };
+            }
             let Some(file) = ui_file(ui, &relative) else {
                 return Some((400, "text/plain", b"bad path".to_vec()));
             };
             return match std::fs::read(&file) {
-                Ok(bytes) => Some((200, content_type(&relative), bytes)),
+                Ok(bytes) => Some((200, crate::serve_static::content_type(&relative), bytes)),
                 Err(_) => Some((404, "text/plain; charset=utf-8", b"not found".to_vec())),
             };
         }
@@ -4398,29 +4945,10 @@ fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8])
     stream.flush()
 }
 
-fn content_type(path: &str) -> &'static str {
-    match path.rsplit('.').next().unwrap_or("") {
-        "html" => "text/html; charset=utf-8",
-        "js" => "text/javascript; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "json" => "application/json; charset=utf-8",
-        "webmanifest" => "application/manifest+json; charset=utf-8",
-        "wasm" => "application/wasm",
-        // wa's two faces are served from the ui dir (ui/fonts/), as the .ttf files the installer copies.
-        // A font served as application/octet-stream still loads in most browsers, but the type is what
-        // the page asked for and a wrong one is a silent cost (no font MIME handling, no cache
-        // partitioning by type): the node says what the bytes are.
-        "ttf" => "font/ttf",
-        "woff2" => "font/woff2",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        _ => "application/octet-stream",
-    }
-}
 
 #[cfg(test)]
 mod content_type_tests {
-    use super::content_type;
+    use crate::serve_static::content_type;
     #[test]
     fn inline_csp_hashes_browser_normalized_line_endings() {
         assert_eq!(super::content_security_policy(b"<script>one\r\ntwo\rthree</script>"),

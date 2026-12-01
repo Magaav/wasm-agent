@@ -30,13 +30,13 @@ local scan_after=0
 -- database is locked` in serve.log - a tick that met a lock and raised instead of waiting, losing that
 -- tick's completions for no reason.
 local sqlite_busy=dofile('lua/core/sqlite_busy.lua')
+local sql_answer=dofile('lua/core/sql_answer.lua')
+-- The owner runs the statement (lua/core/sql_answer.lua); the outbox keeps its own policy: a refusal is this
+-- module's error, and the retry below decides how long it waits first.
 local function sql_once(method,s,p)
-  local ok,raw=pcall(host[method],s,json.encode(p or {}))
-  if not ok then error(tostring(raw),0) end
-  local r=json.decode(raw)
-  if type(r)~='table' then error('no_result_from_host',0) end
-  if r.error then error(tostring(r.error),0) end
-  return r
+  local value,why=sql_answer.run(method,s,p)
+  if not value then error(tostring(why),0) end
+  return value
 end
 local function sql(method,s,p)
   return sqlite_busy.retry(method=='sql_exec' and 'completion outbox write' or 'completion outbox read',
@@ -241,6 +241,44 @@ local function deliver(row,boot)
   end
 end
 
+-- A CHILD THAT PAUSED FOR A NODE INSTALL IS GIVEN BACK BY THE NODE (24/11).
+--
+-- MEASURED (the follow-up of deploy-never-starved, re-measured 24/11 02:39Z on a stub node): a child in flight
+-- held the deploy for as long as it ran and the bound could not pass over it - `wa-sentinel status` said
+-- `(no session named)  1 subagent(s) running, 0 queued`, and past its bound the request could neither proceed nor
+-- be failed. `lua/core/deploy_pause.lua`'s `child_boundary` now ends a child's run at its own step boundary with state
+-- `paused` and the continuation prompt its pause wrote. The node owes that run a re-start, and this is where it is
+-- paid: the same tick that delivers child completions asks the runtime for the run back, once nothing waits for a
+-- deploy. It is the runtime's own verb (`host.subagent('resume')`, rust/wa-capabilities/src/subagents.rs), not a
+-- new turn: the SAME task, its same session, its same receipt - so its completion still reaches the parent that
+-- asked for it, and nothing is started twice.
+--
+-- Nothing here is guessed: a row whose child is `paused` while a deploy still waits is left exactly as it is (the
+-- tick does not even reach this function while one waits, `deploy_hold` below), and a refusal from the runtime is
+-- written on the row, by name.
+local function give_back(row, api, result, user)
+  if deploy_hold() then return end
+  local resumed = api.control({action='resume', id=row.target_id},
+    {user_id=row.owner, role=user.role, session_id=row.parent_session})
+  local refused = type(resumed)=='table' and not resumed.resumed
+  local detail
+  if not refused then
+    detail = 'paused for a node install; given back to the runtime, which continues the same run from its own session'
+  else
+    detail = 'paused for a node install; the runtime did not give it back: '
+      .. tostring(resumed.error or json.encode(resumed)):sub(1, 200)
+  end
+  exec("UPDATE child_completions SET detail=? WHERE child_id=? AND state='watching'",{detail,row.child_id})
+  -- A refusal that no later tick can cure is named and settled here rather than retried for ever. A spawn that
+  -- failed is not one of those: the run is still paused and the next tick tries again.
+  if refused then
+    local error=tostring(resumed.error or '')
+    if error:match('^subagent_not_resumable') or error=='unknown_subagent' or error:match('^forbidden_subagent') then
+      exec("UPDATE child_completions SET state='unknown',detail=? WHERE child_id=? AND state='watching'",{detail,row.child_id})
+    end
+  end
+end
+
 -- One watched row, from its child's status to a decision about that child. The packet is written
 -- first and the wake is claimed from it, so both the skip and the delivery carry the same evidence.
 local function settle(row,api,boot)
@@ -250,7 +288,13 @@ local function settle(row,api,boot)
     return
   end
   local result=api.control({action='status',id=row.target_id},{user_id=row.owner,role=user.role,session_id=row.parent_session})
-  if not (result.subagent_id and (result.settled or result.state=='unknown')) then return end
+  if not (result.subagent_id and (result.settled or result.state=='unknown')) then
+    -- A CHILD THAT PAUSED FOR A NODE INSTALL IS NOT A SETTLEMENT. It is owed its own run back, and the parent is
+    -- owed the completion that run will produce - so the row stays `watching` and this pass hands the run back
+    -- (give_back, above). Anything else is still "not settled yet", exactly as before.
+    if result.subagent_id and result.state=='paused' then give_back(row, api, result, user) end
+    return
+  end
   -- `SubagentStop`: a child's run settled. Fired at the one place a settlement is observed, with
   -- the state the receipt reports and no prompt text - the parent's own transcript already holds
   -- anything the hook would need to read, and a hook cannot change a settled child.
@@ -334,7 +378,15 @@ function wa_completion_run(raw)
   -- serialization and cancel flag) but is not a child settlement: `lua/core/selfloop.lua` owns its
   -- admission and its transcript turn. Routed here because the run half is the same node-thread.
   if type(args)=='table' and args.kind=='self_wake' then
-    local ok,result=pcall(dofile('lua/core/selfloop.lua').run_wake,args)
+    local module=dofile('lua/core/selfloop.lua')
+    local ok,result=pcall(module.run_wake,args)
+    -- NO SILENT PATH (r7, 24/11): a wake that raised, or answered an error, used to write NOTHING - the row stayed
+    -- `dispatching` and no line named it (measured: three resume wakes of session e540de37, on the live node). The row
+    -- and the log get the outcome here, every time.
+    local failed = (not ok) or type(result)~='table' or result.error~=nil
+    if failed and type(module.note_dispatch_failure)=='function' then
+      pcall(module.note_dispatch_failure, args, ok and result or {error=tostring(result)})
+    end
     return json.encode(ok and result or {error=tostring(result)})
   end
   local row=query('SELECT * FROM child_completions WHERE child_id=? AND owner=? AND parent_session=?',{args.id,args.owner,args.session_id})[1]
@@ -380,7 +432,16 @@ function wa_completion_run(raw)
   -- refusal beside it, and the next tick after the deploy delivers it once (the same shape a capacity refusal
   -- already uses, and the same bound: a row is retried, never replayed as a new settlement).
   if ok and type(result) == 'string' and bot.turn_refused ~= nil and tostring(bot.turn_refused) == result then
+    local next_detail=deferred_detail(row,result)
     exec('UPDATE child_completions SET state=? WHERE child_id=? AND state=?',{'ready',row.child_id,'running'})
+    -- THE SAME SENTENCE TWICE IS NOT A WRITE (27/11, main-health red on 032f4dd4: a row counted one write
+    -- over three waiting ticks and went red). `deferred_detail` answers the row's own detail when the note
+    -- is already there, so the UPDATE is skipped here - the skip its comment always described. A tick
+    -- that finds nothing new now writes nothing, and the count is a property of the code rather than of
+    -- where the scan cursor happened to land.
+    if next_detail ~= tostring(row.detail or '') then
+      exec('UPDATE child_completions SET detail=? WHERE child_id=?',{next_detail,row.child_id})
+    end
     exec('UPDATE child_completions SET detail=? WHERE child_id=?',{deferred_detail(row,result),row.child_id})
     return json.encode({not_started=true,deploy_waiting=result})
   end

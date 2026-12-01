@@ -59,6 +59,17 @@ fn core_source(name: &str) -> String {
     }
 }
 
+/// Whether `name` is a module of the Lua tree this binary carries: a relative `lua/...*.lua` name, with no
+/// `..` and no absolute prefix. It is the one shape a `WA_SCRIPT` path may have when it is not a file on
+/// this machine (a loopback canary's task, an installed node's own module), and it is what decides whether
+/// the carried tree is asked for the source instead of a panic (Fable 24/11, G).
+fn is_lua_tree_name(name: &str) -> bool {
+    name.starts_with("lua/")
+        && name.ends_with(".lua")
+        && !name.contains("..")
+        && !std::path::Path::new(name).is_absolute()
+}
+
 /// An installed Lua tree: Lua-only deploys install `lua-core/` beside the binary instead of
 /// recompiling it (scripts/deploy.sh fast path). It replaces the compiled-in copy - not dev mode:
 /// no WASM_AGENT_LUA_ROOT semantics, no checkout paths - and only when its manifest verifies:
@@ -105,6 +116,31 @@ fn load_lua_tree() -> Result<LuaTree, String> {
         return Err("incomplete tree (no lua/core/init.lua)".into());
     }
     Ok(LuaTree { commit, files })
+}
+
+/// WHAT TREE THIS PROCESS RUNS, for `wa --build-info` and for the Lua part's interface check (Fable 25/11):
+/// the installed tree's commit and a digest of its bytes, or ("embedded", "") when the compiled-in copy is what
+/// runs. The digest is over the same files the loader verified, in a stated order, so two nodes can compare it.
+pub(crate) fn lua_tree_report() -> (String, String) {
+    match installed_tree() {
+        Some(tree) => {
+            let mut names: Vec<&String> = tree.files.keys().collect();
+            names.sort();
+            let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+            for name in names {
+                hasher.update(name.as_bytes());
+                hasher.update(b"=");
+                if let Some(text) = tree.files.get(name) {
+                    let one = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+                    hasher.update(one.as_ref());
+                }
+                hasher.update(b"\n");
+            }
+            let digest: String = hasher.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
+            (tree.commit.clone(), digest)
+        }
+        None => ("embedded".to_string(), String::new()),
+    }
 }
 
 fn installed_tree() -> Option<&'static LuaTree> {
@@ -158,7 +194,8 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 
 fn db_path(args: &[String]) -> String {
     flag(args, "--db").unwrap_or_else(|| {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        // The node home by the product rule, never by the environment: the host reads the same file.
+        let home = wa_host_support::paths::resolve_home();
         format!("{home}/.wasm-agent/memory.db")
     })
 }
@@ -241,7 +278,44 @@ fn load_env_file() -> Vec<(String, String)> {
     loaded
 }
 
+/// A READER THAT WALKED AWAY IS NOT A CRASH (Fable, 25/11).
+///
+/// MEASURED on this node: `wa --version | (a reader that closes its end)`, `wa --build-info | …` and
+/// `wa features | …` printed
+/// `thread 'main' panicked at library/std/src/io/stdio.rs:…: failed printing to stdout: Broken pipe (os error 32)`
+/// and exited 101, and `wa call <node> … | head -1` did the same. Closing the pipe is what `head` is FOR; the print
+/// macros unwrap their write, so an ordinary pipeline reads to a person as a crash.
+///
+/// ONE HOOK, SO EVERY PRINTING COMMAND IS COVERED: the subcommands that print from Rust all go through those macros,
+/// and a rule at each `println!` would be one rule per call site, remembered or not. Only the stdout print path is
+/// quietened - `std` formats the payload as `failed printing to stdout: <io::Error>`, and an EPIPE there exits 141
+/// (128 + SIGPIPE, the shell's own convention for this) with NOTHING on stderr. Every other stdout write error, every
+/// panic anywhere else, keeps the default handler and its message: a reader that left is not the same fact as "the
+/// node went away", and `wa call`'s connection errors must keep saying so.
+///
+/// The words are matched because that is the shape `std` hands a hook: the payload of a print-macro panic is a
+/// formatted String, not the `io::Error`. `os error 32` is EPIPE on every platform this binary builds for, and
+/// "Broken pipe" is kept as a second witness for a build whose strerror is localised.
+fn quiet_when_the_reader_leaves() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let text = payload
+            .downcast_ref::<String>()
+            .map(|value| value.as_str())
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        if text.contains("failed printing to stdout")
+            && (text.contains("os error 32") || text.contains("Broken pipe"))
+        {
+            std::process::exit(141);
+        }
+        previous(info);
+    }));
+}
+
 fn main() {
+    quiet_when_the_reader_leaves();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The binary answering for itself, before anything else can fail: `--build-info` is what every install
     // path writes its record from, and `--contains` is what a deploy asks the running binary before it
@@ -259,6 +333,15 @@ fn main() {
         }
         std::process::exit(build_info::contains_command(&asked));
     }
+
+    // `wa:terminal` is granted by the kernel runtime (the home every other world lives in), but the document it
+    // paints through is THIS binary's client - the kernel runtime cannot reach it. Install it before anything can
+    // import the world; a node that skipped this would answer `terminal_document_absent` instead of painting.
+    wa_kernel_runtime::terminal_host::install(Box::new(wa_capabilities::screen::document(None)));
+
+    // `wa:process` is granted by the kernel runtime; the supervisor seam it runs on is THIS binary's, installed
+    // beside the terminal document for the same reason: the kernel runtime cannot reach the node's own client.
+    wa_kernel_runtime::process_world::install(Box::new(wa_capabilities::operations::SupervisorRunner));
     // `wa dev` before anything that touches the node. It builds and runs a component crate from its
     // own `.wa-dev/` directory, so it needs no database, no graph, no Lua tree, and - since it is a
     // development loop - no node environment file either: a dev run must not pick up a node's
@@ -336,6 +419,13 @@ fn main() {
             }
         }
     }
+    // `wa --interface`: the host DECLARES the Lua interface it offers, so a Lua part can be refused by name before
+    // a pointer ever names it (Fable 25/11, lua-core-is-a-signed-part item 3). It is the same digest the tree
+    // manifest carries as `capabilities`, answered before the interpreter and the database are touched.
+    if args.first().is_some_and(|arg| arg == "--interface") {
+        println!("{}", capabilities::digest());
+        return;
+    }
     if args.first().is_some_and(|arg| arg == "--capability-digest") {
         println!("{}", capabilities::digest());
         return;
@@ -347,7 +437,18 @@ fn main() {
     // model, no ledger and no node, and it must be answerable on a node whose core will not start.
     // `HOME` is already resolved above, so `policy_path()` and the component directory are the ones a
     // running node would use.
-    if args.first().is_some_and(|arg| arg == "features") {
+    // A VERB IS NOT THE TABLE (Fable 24/11, G). `wa features canary [name|json]` and every other verb are
+    // the Lua core's (`lua/core/features_cli.lua`), and this fast path swallowed them: on this laptop's
+    // installed build 53bb69b1, `wa features canary self-wake` printed only the table and exited 3, and
+    // `wa features canary json` printed the table too - the exact command the release step asks every node
+    // (`lua/core/land.lua`, ask_node -> "wa features canary json", parsed by canary_answer), so the fleet's
+    // canary collect could never be answered by an installed node.
+    //
+    // So this path answers only the shapes it implements - `features` with no argument, or with `--json` -
+    // and anything else falls through to the interpreter, which is the one place those verbs live. The
+    // fast path keeps its property (it needs no model, no ledger and no node) for the two shapes it keeps.
+    let features_verb = args.iter().skip(1).any(|arg| !arg.starts_with('-'));
+    if !features_verb && args.first().is_some_and(|arg| arg == "features") {
         let policy = wa_features::policy_path();
         let list = wa_features::status_all();
         // The mesh's own switch (docs/MESH.md), beside the table: `mesh_component` says which *code*
@@ -419,7 +520,12 @@ fn main() {
         // file, embedded at build time) and the bytes' own name (commit, release tag or pin). A version alone
         // says nothing about WHICH bytes - that was the 18/11 lie - and a sha alone does not say which release
         // a person is running (Victor, 23/11).
-        println!("wasm-agent v{} \u{00b7} v{}", build_info::product_version(), identity);
+        // THE `v` IS THE ONE build_info::display_label ADDS, never a literal here: a label that already
+        // names a release (`v0.1.1`, the tag `scripts/linux/bootstrap.sh` writes into installed.txt) is
+        // printed as it is. A literal `v{}` printed `vv0.1.1` on every node installed from the public
+        // channel, measured 24/11 (scripts/test-version-prints-once.sh).
+        println!("wasm-agent v{} \u{00b7} {}", build_info::product_version(),
+            build_info::display_label(&identity));
         return;
     }
     // Every node and node-thread gets rg, including service launches with a sparse PATH. Installation
@@ -530,19 +636,10 @@ fn main() {
       // the files on disk - which is how two tests in the image branch passed while
       // loading code that did not contain the feature they were testing. The fallback
       // stays for the shipping case, where no root is set at all.
-    let bootstrap = "LOADED_SOURCES = {}; function dofile(path) \
-         local root = host.getenv('WASM_AGENT_LUA_ROOT'); \
-         if root and root ~= '' then \
-           local text = host.read_file(root .. '/' .. path); \
-           if not text then error('lua_root_unreadable: ' .. root .. '/' .. path) end; \
-           LOADED_SOURCES[path] = host.sha256(text); \
-             return assert(load(text, '@' .. root .. '/' .. path))() \
-         end; \
-         local source = EMBEDDED[path]; \
-         if not source then error('embedded module missing: ' .. tostring(path)) end; \
-         LOADED_SOURCES[path] = host.sha256(source); \
-         return assert(load(source, '@' .. path))() end; \
-         pcall(function() dofile('lua/core/path_guard.lua').install(host) end)";
+    let bootstrap = format!(
+        "{}\n         pcall(function() dofile('lua/core/path_guard.lua').install(host) end)",
+        "LOADED_SOURCES = {}; DOFILE_CHUNKS = {}; DOFILE_COMPILES = 0; DOFILE_HASHES = 0; function dofile(path) local root = host.getenv('WASM_AGENT_LUA_ROOT'); local key, text, name; if root and root ~= '' then key = root .. '/' .. path; text = host.read_file(key); if not text then error('lua_root_unreadable: ' .. key) end; name = '@' .. key else key = path; text = EMBEDDED[path]; if not text then error('embedded module missing: ' .. tostring(path)) end; name = '@' .. path end; local cached = DOFILE_CHUNKS[key]; if cached and cached.text == text then return cached.chunk() end; LOADED_SOURCES[path] = host.sha256(text); DOFILE_HASHES = DOFILE_HASHES + 1; DOFILE_COMPILES = DOFILE_COMPILES + 1; local chunk = assert(load(text, name)); DOFILE_CHUNKS[key] = { text = text, chunk = chunk }; return chunk() end"
+    );
     // Every interpreter gets the path guard before anything runs in it, and this is the one place that
     // reaches all of them: `boot_state` builds the main interpreter, every pool node-thread, every
     // subagent child and every `--core-component` run. It used to be installed by `lua/core/init.lua`
@@ -556,7 +653,7 @@ fn main() {
     // Installed from the same module the CLI loads, so there is one rule and not two, and `pcall` keeps a
     // binary whose tree predates the module running its scripts: the guard is then simply absent, and
     // the canary names that gap instead of every script failing.
-    if let Err(error) = lua.do_string(bootstrap, "bootstrap") {
+    if let Err(error) = lua.do_string(&bootstrap, "bootstrap") {
         eprintln!("lua error: {error}");
         std::process::exit(1);
     }
@@ -664,7 +761,23 @@ fn main() {
         if lua_root().is_none() {
             eprintln!("lua root unset: using embedded modules; edits under lua/ are NOT under test");
         }
-        let source = std::fs::read_to_string(&script).unwrap_or_else(|e| panic!("read {script}: {e}"));
+        // THE SCRIPT A CHILD IS ASKED TO RUN MAY NOT BE ON THIS FILESYSTEM (Fable 24/11, G). A loopback
+        // canary spawns the node with `WA_SCRIPT=lua/core/canaries/tasks/<name>.lua`, a path inside the lua
+        // tree; on a checkout that is a file, and on an INSTALLED node the very same module lives in this
+        // binary (or in the installed lua tree) and nowhere on disk. MEASURED on the installed build
+        // 53bb69b1, run from a directory that is not a checkout: every loopback canary died with
+        //   "read lua/core/canaries/tasks/self-wake.lua: No such file or directory (os error 2)"
+        // so the canary verb could not answer on a node at all. The file is still preferred when it is
+        // there (that is what a test editing `lua/` runs), and a name that is in neither is an error that
+        // names the path - never a silent substitute.
+        let source = match std::fs::read_to_string(&script) {
+            Ok(source) => source,
+            Err(error) if is_lua_tree_name(&script) => {
+                eprintln!("script {script}: {error}; reading the same module from the lua tree this binary carries");
+                core_source(&script)
+            }
+            Err(error) => panic!("read {script}: {error}"),
+        };
         if let Err(error) = lua.do_string(&source, &script) {
             host::restore_input();
             eprintln!("lua error: {error}");
@@ -689,6 +802,25 @@ fn main() {
         return;
     }
 
+    // THE DOOR’S STATIC TIER (slice 1 of ready-serve-own-program.md): this binary in a second mode, owning
+    // the UI file bytes the door answers before admission. Its own process, its own files.
+    if command == "serve-static" {
+        if lua_args.iter().skip(1).any(|arg| arg == "--help" || arg == "-h") {
+            println!("usage: wa serve-static [--root <ui dir>] [--port 8792] [--rendezvous <file>]\n  serve the web UI files as their own program (blocks until stopped)\n  the node reaches it through <home>/.wasm-agent/serve-static.json, which this program writes (no environment variable decides it)");
+            return;
+        }
+        let port = flag(&lua_args, "--port").and_then(|value| value.parse().ok()).unwrap_or(8792);
+        let root = flag(&lua_args, "--root").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("ui"));
+        let home = wa_host_support::paths::resolve_home();
+        let rendezvous = flag(&lua_args, "--rendezvous").map(PathBuf::from).unwrap_or_else(|| {
+            PathBuf::from(home).join(".wasm-agent/serve-static.json")
+        });
+        if let Err(error) = wa_capabilities::serve_static::serve(root, port, rendezvous) {
+            eprintln!("serve-static: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if command == "serve" {
         if let Err(error) = lua.do_string(&core_source("lua/core/server.lua"), "lua/core/server.lua") {
             eprintln!("lua error: {error}");

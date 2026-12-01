@@ -5,6 +5,8 @@ set -euo pipefail
 # "smoke ok" over a run that skipped the UI tests claims more than it did.
 SKIPPED=0
 cd "$(dirname "$0")/.."
+. "$(cd "$(dirname "$0")/.." && pwd)/scripts/lib/git-env.sh" && wa_git_isolate
+# ^ EVERY ROW THIS RUNNER STARTS INHERITS A CLEAN GIT ENVIRONMENT (27/11): one owner clears it before the first row.
 export PATH="$HOME/.cargo/bin:$PATH"
 
 # The disk is a reserved resource too, and this is the reservation. It is read here - before the
@@ -196,6 +198,25 @@ run_proof_fixture waveOwnerMutations 3 node scripts/test-wave-owner-mutations.mj
 run_proof_fixture waveCorners 24 node scripts/test-wave-activity-corners.mjs
 run_proof_fixture waveDerived 55 node scripts/test-wave-derived-state.mjs
 gate_run node scripts/test-wave-withdrawal.mjs
+gate_run node scripts/test-rows-clear-git-env.mjs
+# AN INSTALLER DOES NOT INHERIT A GIT REPOSITORY (installer-refuses-a-target, item 7): deploy.sh, upgrade.sh and the
+# bootstraps must clear GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE before their first git call, because a git hook hands
+# them to every child and the installer would then resolve somebody else's repository as its ROOT.
+gate_run bash scripts/test-installer-clears-git-env.sh
+# A REFUSED DEPLOY DOES NOT WRITE THE RUNNING DEPLOY'S RESULT (installer-refuses-a-target, item 6): a refusal that never
+# took the running-state record writes only its own request, so a follower of the first deploy never reads the
+# second one's refusal as its own failure.
+gate_run bash scripts/test-deploy-refusal-keeps-the-running-result.sh
+# /health NAMES ITS INSTALL AND ITS SUPERVISOR (installer-refuses-a-target, item 4): a runtime-worktree.txt naming a
+# path that no longer exists, and a supervisor record naming another home - the 24/11 shape - are both answered.
+WA_BIN="$BIN" gate_run bash scripts/test-health-names-its-install.sh
+# A ROW BUILDS ITS ENVIRONMENT ONCE (installer-refuses-a-target, item 10): a statement that runs an installer through a
+# line continuation lost its env prefix to one stray line on 25/11 and deployed to the LIVE install.
+gate_run bash scripts/test-rows-build-one-environment.sh
+# A RELEASE DOOR NAMES A MISSING INSTALL BEFORE IT EXECS ANYTHING (installer-refuses-a-target, item 11): a node
+# installed from a bundle with no scripts/release-install.sh answered bash 127 and a mute "failed"; it now answers
+# release_install_missing with a code of its own.
+gate_run bash scripts/test-release-door-names-a-missing-install.sh  # a row that writes a git repository must clear git's redirect (or say why)
 
 # The node's build heat and build seeding (change/gate-speed, 21/11). Both are about the gate itself, so
 # they belong in the gate: one heavy build at a time with a bounded job count, and a NEW target dir
@@ -235,6 +256,10 @@ gate_run cargo build --offline --manifest-path rust/wa-sentinel/Cargo.toml
 # installer refuses a non-rooted scratch (`absolute existing install/home required`) and the whole gate
 # dies on a proof directory it created itself - measured 2026-10-26, gate lane #238 and #239.
 SERVICE_PROOF="$(git rev-parse --absolute-git-dir)/service-gate-$(date +%s)-$$"
+# A CONTAINER'S WATCHER START RETRIES AND SAYS SO (Fable 26/11, work): deploy/wa-start-watcher.sh - bounded backoff, a line
+# per try, and one give-up line in sentinel.log when it runs out. The entrypoint the image ships calls it instead of a bare
+# `wa-sentinel start`.
+gate_run bash scripts/test-sentinel-start-retry.sh
 gate_run node scripts/test-sentinel-service.cjs "$PWD/rust/wa-sentinel/target/debug/wa-sentinel.exe" "$(cygpath -w "$SERVICE_PROOF/cli")"
 gate_run powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(cygpath -w "$PWD/scripts/test-sentinel-service-installer.ps1")" -Scratch "$(cygpath -w "$SERVICE_PROOF/installer")"
 INTAKE_PROOF="$(git rev-parse --absolute-git-dir)/intake-gate-$(date +%s)-$$"
@@ -256,7 +281,18 @@ else
 fi
 gate_run node scripts/test-install-isolation.mjs
 gate_run node scripts/test-gate-check.mjs
+# AN ENTRY GUARD ASKS BY REAL PATH (24/11, work): the host build of a deploy ran through a symlinked pin
+# worktree and did NOTHING - empty output, exit 0 - so the deploy died 361 s later with 'no built binary'
+# and no line saying why. Cheap: it never builds, and it keeps the fragile idiom from being copied.
+gate_run node scripts/test-main-module-entry.mjs
 gate_run node scripts/test-landing-queue.mjs
+# THE INVENTORY STAYS AN INVENTORY (Fable 27/11): every private wait below the shared 60 s and every crate that crosses a
+# queue or a socket must be named in docs/missions/reports/seam-inventory.md, and the inventory must carry at least one
+# KEEP with its reason. It derives the facts from the tree, so a new private wait cannot appear unlisted.
+gate_run node scripts/test-seam-inventory.mjs
+# ONE QUESTION, ONE OWNER (ARCHITECTURE.md law 17, Victor 27/11): a second answer to a question the seam inventory already
+# gives an owner fails by name. It derives the waits from the tree, so a new private timeout cannot be added quietly.
+gate_run node scripts/test-one-question-one-owner.mjs
 gate_run node scripts/test-deploy-pin-prune.mjs
 run_proof_fixture producer 16 node scripts/test-producer-admission.mjs
 gate_run node scripts/test-full-gate-proof.mjs
@@ -338,6 +374,10 @@ gate_run cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-st
 # worker calls, the audio's lease rule, the component slot that mirrors a job, and the operator view.
 # The library above proves the two-node *logic*; these prove the host's dispatch and admission.
 gate_run cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-kernel-runtime stt_node::
+# The stt seam as a component (wit/stt): build the artifact, then prove the seam against it - the
+# guest admits a call, refuses its own replay from its own ledger, and the five capabilities answer
+# byte-identically with the component absent and installed (scripts/test-stt-seam.sh).
+gate_run bash scripts/test-stt-seam.sh --offline
 gate_run cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-capabilities graph::tests
 # WASI components and service components (docs/COMPONENTS.md, docs/SERVICE-COMPONENTS.md). Three
 # fixtures, one per runner, each with its own end-to-end test in wa-kernel-runtime: `svc-echo-wasip1` (a plain
@@ -369,6 +409,11 @@ fi
 gate_run cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-kernel-runtime -- components::tests services::tests service_components::tests service_components_v2::tests state_host::tests bus_host::tests queue_host::tests drain::tests
 gate_run cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-governance -- node_policy::tests node_telemetry::tests store::tests
 gate_run cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-capabilities -- capabilities::tests
+# A capability's registration is DATA (mission capability-registration-is-data): every row lives in a
+# file under src/capability_rows/, one file per area, and capabilities.rs declares none - so adding or
+# moving a capability never edits the file every other capability edits. Both rows read the sources on
+# disk. The first fails on the code before that change, by name: 152 rows were still in capabilities.rs.
+gate_run cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-capabilities --test capability_registration --test capability_row_discovery
 # Run the serve-level invariants, each a measured regression: routing by session (a wake carries its
 # conversation in the body's `thread`, not the auth header) and the UI version tracking content rather
 # than mtime (a `cp -f` of identical files must not force every open page to reload).
@@ -509,8 +554,63 @@ if [ "$lease_order" = "77" ]; then
 else
   [ "$lease_order" = "0" ] || exit "$lease_order"
 fi
+# `wa update requests` and its sweep, driven through the VERB the operator types, on a scratch home
+# (update-requests-settle, item 3 end to end; orphan-tests, 27/11).
+WA_BIN="$BIN" gate_run bash scripts/test-piped-start.sh                              # the path every worker takes: first line through a pipe
+WA_BIN="$BIN" gate_run bash scripts/test-update-requests-cli.sh
 WA_BIN="$BIN" gate_run bash scripts/test-install-record.sh            # installed.txt is the binary's own answer
+# fail() IN TWO HALVES (25/11, Fable's A, B, C): main own body before the swap, and the same four writes with a
+# verdict of its own after it. This branch had replaced it with printf + exit, which lost the status file, the
+# deploy.log line, the result.json and the exit status every reader keys on.
+gate_run bash scripts/test-deploy-fail-verdict.sh                      # a refusal writes four things, and exit 1
+# ALIVE-FIRST (25/11, Fable's G): the deploy says it is running before the preflight, the fetches and the download,
+# and nobody else may take that record over or erase it. scripts/test-deploy-alive-first.sh reads the order off
+# deploy.sh and puts the record's ownership rules through the real functions.
+gate_run bash scripts/test-deploy-alive-first.sh                       # the record is written first, and it is ours
+gate_run bash scripts/test-deploy-guards-before-alive.sh                 # a refused deploy leaves NO running record and pauses nobody (Fable 25/11)
+gate_run bash scripts/test-install-window.sh                             # the web installer picks the exact build it was asked for (orphan check, 25/11)
+# The version window (Fable 25/11, the orphan rule): a fixture feed, so no node, no network, no clock.
+# It lives on the gate rather than in the declared list for the same reason its sibling above does.
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-version-window.lua" "$BIN" --db "$DB.version-window" | grep "version window ok"
+# A FINISHED INSTALL SETTLES THE REQUEST IT SERVED (update-requests-settle): the STATE, finished_at and the
+# installed commit land in the record FILE, which is what a caller reads - and a second read rewrites nothing.
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-update-settles.lua" "$BIN" --db "$DB.update-settles" | grep "update settles ok"
+# A CANARY THAT CANNOT SEE AN ACCOUNT IS NOT A BROKEN FEATURE (25/11 stop): not_proven is a third state beside
+# pass/fail/off, account canaries answer it only when the node has no account of that kind, and a canary proven
+# on no node asked is red.
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-canary-not-proven.lua" "$BIN" --db "$DB.canary-not-proven" | grep "canary not proven ok"
+
+# THE CUT CANARIES STEP IS ADVISORY UNTIL THE REHEARSAL IS GREEN (Fable 26/11, r6): the step runs, names every finding
+# - a FAIL, an unreachable node, a cutting canary proven nowhere, the rollback line - under the heading
+# LIVE CHECKS (advisory until rehearsed), and the cut continues to the tag. The row drives land.impl.canaries with
+# fixture canaries; the wrapper owns the scratch root the test-home guard needs and runs the tree under test.
+gate_run bash scripts/test-release-canaries-advisory.sh
+# THE TAG RULE (Fable 26/11): a full version takes Latest, a suffix never does; and WHEN a release may wear
+# the badge is decided at the END, by scripts/lib/release-latest.sh. Both rows extract the SHIPPED expression
+# and run it on the tags a cut meets - no copy of the rule, and no node, so seconds each (orphan-tests, 27/11).
+gate_run bash scripts/test-release-full-tag.sh
+gate_run bash scripts/test-release-latest-gate.sh
+# THE CUT BUILDS ITS OWN RELEASE (25/11, nextcloud-b): a tree-less node runs the binary EMBEDDED Lua, so a
+# release renamed from a cover gives it the cover Lua while --build-info names the release commit. A commit
+# whose compiled inputs a published release already covers must still be BUILT by the cut.
+gate_run bash scripts/test-cut-builds-own.sh                                # the cut builds node-<sha12> even when a signed cover already covers the commit
+# A COVER IS THE SAME PROGRAM ONLY IF ITS EMBEDDED LUA IS EQUAL TOO (week 1, 25/11): the publisher names
+# the Lua tree its bytes embed (lua_inputs=), and scripts/upgrade.sh - the one path that installs new
+# bytes - refuses a cover on a tree-less node unless that tree equals the target commit's, by name.
+gate_run bash scripts/test-cover-lua.sh                                    # a cover carries another commit Lua: the tree-less door refuses it, by name
+gate_run bash scripts/test-deploy-hold-never-fails-our-load.sh             # a hold under our own load waits or proceeds, never fails at the bound (72bd8ec22)
+gate_run bash scripts/test-deploy-sweep-after-record.sh                  # a refused second deploy never sweeps a live install's staged file (Fable 25/11)
+gate_run bash scripts/test-installer-doors.sh                              # a scratch run reads its OWN unit and its OWN port, never the operator's (Fable 25/11)
+gate_run bash scripts/test-broken-pipe.sh                                  # a reader that walks away (head, a pager) is a quiet 141, never a panic (Fable 25/11)
+
 gate_run bash scripts/test-install-guards.sh                          # every installer refuses an unprovable identity
+# NOTHING A ROW RUNS MAY REACH THE OPERATOR'S INSTALL (25/11, Fable's G condition). A harness of 24/11 replaced
+# HOME, ran the real deploy, reported "ok (16 checks, 0 failed)" - and left a wa-sentinel with HOME=/home/victor and
+# no WASM_AGENT_PORT behind, having rewritten the LIVE unit file, restarted the LIVE sentinel and run it on the LIVE
+# ledger. This row measures the six dimensions on a real child of scripts/lib/scratch-installer.sh, proves its
+# checker catches that harness and clears the wrapper's own leftover, and fails any row that strips the turn guard
+# or detaches an installer it cannot isolate. It runs nothing that installs.
+gate_run bash scripts/test-installer-data-isolation.sh
 gate_run bash scripts/test-deploy-ancestry.sh                         # a deploy never silently goes backwards
 WA_BIN="$BIN" gate_run bash scripts/test-node-pins.sh                 # a rollback is a record, and it gates the next move
 # One name for the build, composed in Rust: the pin ledger is fleet-wide, so a record for ANOTHER node
@@ -528,7 +628,22 @@ gate_run bash scripts/test-publish-shared-commit.sh                   # a publis
 gate_run bash scripts/test-bootstrap-gate.sh                          # the release-install path honours its override
 WA_BIN="$BIN" WA_TEST_SCRATCH_HOME=1 gate_run bash scripts/test-build-info.sh  # the bytes answer for themselves (--build-info)
 WA_BIN="$BIN" WA_TEST_SCRATCH_HOME=1 gate_run bash scripts/test-ancestry-window.sh  # the window reaches the previous release, and its floor is named
-WA_BIN="$BIN" WA_TEST_SCRATCH_HOME=1 gate_run bash scripts/test-publish-from-ancestry.sh  # a --from publish names the floor it verifies, and never dies on it
+WA_BIN="$BIN" WA_TEST_SCRATCH_HOME=1 gate_run bash scripts/test-publish-from-ancestry.sh
+WA_BIN="$BIN" WA_TEST_SCRATCH_HOME=1 gate_run bash scripts/test-publish-builds-the-program.sh
+WA_BIN="$BIN" WA_TEST_SCRATCH_HOME=1 gate_run bash scripts/test-deploy-behind-tip.sh  # wired from the orphan sweep (27/11): passes in seconds and guards something no other row does
+WA_BIN="$BIN" WA_TEST_SCRATCH_HOME=1 gate_run bash scripts/test-fast-cargo-lock.sh  # wired from the orphan sweep (27/11): passes in seconds and guards something no other row does
+WA_BIN="$BIN" WA_TEST_SCRATCH_HOME=1 gate_run bash scripts/test-fast-report-assertions.sh  # wired from the orphan sweep (27/11): passes in seconds and guards something no other row does
+WA_BIN="$BIN" WA_TEST_SCRATCH_HOME=1 gate_run bash scripts/test-no-stray-root-files.sh  # wired from the orphan sweep (27/11): passes in seconds and guards something no other row does
+WA_BIN="$BIN" WA_TEST_SCRATCH_HOME=1 gate_run bash scripts/test-peer-update-installs.sh  # wired from the orphan sweep (27/11): passes in seconds and guards something no other row does
+WA_BIN="$BIN" WA_TEST_SCRATCH_HOME=1 gate_run bash scripts/test-release-completeness-403.sh  # wired from the orphan sweep (27/11): passes in seconds and guards something no other row does
+WA_BIN="$BIN" WA_TEST_SCRATCH_HOME=1 gate_run bash scripts/test-rows-cost.sh  # wired from the orphan sweep (27/11): passes in seconds and guards something no other row does
+WA_BIN="$BIN" WA_TEST_SCRATCH_HOME=1 gate_run bash scripts/test-runner-reports.sh  # wired from the orphan sweep (27/11): passes in seconds and guards something no other row does
+WA_BIN="$BIN" WA_TEST_SCRATCH_HOME=1 gate_run bash scripts/test-supervisor-ships.sh  # wired from the orphan sweep (27/11): passes in seconds and guards something no other row does
+WA_BIN="$BIN" WA_TEST_SCRATCH_HOME=1 gate_run bash scripts/test-update-binding-first-second.sh  # wired from the orphan sweep (27/11): passes in seconds and guards something no other row does
+WA_BIN="$BIN" WA_TEST_SCRATCH_HOME=1 gate_run bash scripts/test-update-channel-row.sh  # wired from the orphan sweep (27/11): passes in seconds and guards something no other row does
+WA_BIN="$BIN" WA_TEST_SCRATCH_HOME=1 gate_run bash scripts/test-update-prefers-the-bundle.sh  # wired from the orphan sweep (27/11): passes in seconds and guards something no other row does
+WA_BIN="$BIN" WA_TEST_SCRATCH_HOME=1 gate_run bash scripts/test-version-folders-real-upgrade.sh
+WA_BIN="$BIN" WA_TEST_SCRATCH_HOME=1 gate_run bash scripts/test-tmp-cleanliness.sh  # the suite's own hygiene: no row roots a temp family at a literal /tmp, and tmp_low is refused by name (~30 s)  # wired from the orphan sweep (27/11): passes in seconds and guards something no other row does  # the publisher BUILDS wa-term for every target (stub toolchains; 2 s)  # a --from publish names the floor it verifies, and never dies on it
 # The suite must exercise the Lua in the working tree. cargo rebuilds the binary when a
 # Lua file changes (they are include_str!-ed), so this is belt as well as braces - but it
 # is the difference between testing the tree and testing a build artefact, and it went
@@ -565,17 +680,88 @@ command -v cygpath >/dev/null 2>&1 && export WA_COMPONENTS_DIR="$(cygpath -w "$G
 # sha256 and size check, the atomic swap and the rollback. No toolchain, no node: the component itself
 # is proved by the graph tests below and by scripts/check-graph-component.lua during a deploy.
 gate_run bash scripts/test-deploy-components.sh
+# THE FALLBACK BUILD'S RUSTC WRAPPER, AND THE REFUSAL A NODE WITHOUT A TOOLCHAIN OWES (24/11, work). The
+# wrapper install trusted a file it had not tested and a directory it had not tested at all, so on work the
+# deploy's fallback build died with "could not execute process wa-remap-rustc ... Permission denied (os error
+# 13)" after two minutes of toolchain fetch, naming none of it. This row proves the install repairs a copy
+# without its execute bit, refuses (by name) a directory this process cannot write or execute from, never
+# quietly replaces an explicit WA_REMAP_DIR, falls back from an unusable TMPDIR to the home cache saying why,
+# and that a PATH without cargo/rustup refuses the component stage AT ONCE with component_build_impossible
+# instead of starting a build. No network, no cargo, no node.
+gate_run bash scripts/test-component-build-wrapper.sh
+# IS A PUBLISHED COMMIT INSTALLABLE BY DOWNLOAD? (24/11). Publishing is per landing and covered the node
+# binary only, while a node also needs the components bundle named by the sha256 of components.lock - so a
+# landing that moved the lock published a binary whose bundle was never made (components-df6f97708c72: HTTP
+# 404) and every node without a toolchain refused the update, with nothing saying which asset was missing.
+# This row asks every URL the node release and that commit's lock name for a HEAD, against a LOCAL stand-in
+# of the channel (no network, no gh, no node): complete, the 24/11 shape (bundle absent), a missing
+# signature, a missing manifest, a channel that does not answer (unknown, never complete), and that the tag
+# asked for is the one the COMMIT's lock names rather than the working tree's.
+gate_run bash scripts/test-release-completeness.sh
+# AN INSTALLER RUN IN A HARNESS IS ISOLATED OR IT DOES NOT RUN (25/11, mission release-node-updates, the G
+# condition). A scratch run that inherited the desktop's XDG_CONFIG_HOME rewrote the LIVE
+# wa-sentinel.service that night; this row proves the guard refuses a live-looking environment, that it passes
+# a scratch one, and that the installer-running harnesses in this tree call it.
+gate_run bash scripts/test-installer-data-isolation.sh
+# THE LANDING'S SECOND PUBLISH (24/11). Publishing covered the node binary only, so a landing that moved
+# components.lock published a binary whose components bundle was never made (components-df6f97708c72: HTTP
+# 404) and no node without a toolchain could update. The row proves the step in scripts/lib/landing-components-
+# publish.sh: OFF by default (nothing uploaded, the log says this landing is not installable by download and
+# names the flag), unknown when the channel cannot answer (never "missing, so publish"), and with
+# WA_PUBLISH_COMPONENTS=1 the bundle verified by the REAL publish-components.sh and uploaded with every pinned
+# asset plus components.lock, --latest=false, under components-<sha12 of the lock>, over an existing tag rather
+# than recreating it, and refused when the bytes are not the pins. gh is a shim that only records its
+# arguments; no network, no cargo, no node.
+gate_run bash scripts/test-publish-components-at-landing.sh
+# THE COMPONENTS QUESTION, ASKED BEFORE A DEPLOY TOUCHES ANYTHING (24/11, work 20:56Z: "wa update" spent
+# 117 s - a binary download, then two minutes of toolchain fetch for a fallback build - and died inside cargo,
+# for an answer available in its first second: the bundle its lock names was not published and the node could
+# not build one). scripts/lib/deploy-components.sh's wa_components_preflight, and scripts/deploy.sh's own first
+# lines, are that question: local bytes first (no network), then the channel, then "can this node build it".
+gate_run bash scripts/test-components-preflight.sh
 # The shipped set: a component is shipped by being PINNED (`components.lock`), and a deploy installs,
 # records and rolls back that whole set (docs/FEATURES.md). Proves the lock (production set, no fixture),
 # the set's install/rollback/refusal mechanics on a fixture lock, and - when this checkout has built
 # artifacts - the real set end to end. No toolchain, no network, no node.
 gate_run bash scripts/test-deploy-components-shipped.sh
+# WHAT NONE OF THE ABOVE ASKS: does a fresh build of this tree still produce the pinned bytes? Half 1 of
+# test-component-pins.sh compares the lock to the SOURCE, half 2 to a COPY of bytes somebody built, so
+# eleven lines sat at artifacts no build of main produced (23/11: ten of them - another machine's rustc,
+# and another checkout path for the five components with a `path =` dependency). This row rebuilds them
+# through the shipped pipeline and compares sha256 and size to the lock, so a pin nothing here can
+# reproduce is red instead of green. It needs wasi-sdk and minutes, which is why it is here and not in
+# scripts/fast.sh.
+gate_run bash scripts/test-component-lock-rebuild.sh
 # The same idea one level up: the node BINARY from a release, so a node that cannot afford a rebuild
 # (openclaw: 2 cores, 99% disk) installs the bytes another machine built (docs/COMPONENTS.md "The node
 # binary itself"). Two halves, both with fixtures and no network, no cargo, no zig and no gh: the deploy
 # side (verify, cache, the refusals, the disk-conditioned fallback, and the order of the calls inside
 # scripts/deploy.sh) and the publish side (--check, --from, every way a manifest can be wrong).
 gate_run bash scripts/test-deploy-node-binaries.sh
+# A COVERING RELEASE ON A NODE THAT MUST CHANGE ITS BINARY (24/11, work 22:17Z). deploy.sh took node-39e862d60bad
+# for a scripts-only tree, installed it, swapped, restarted the node - and then refused build_commit_mismatch
+# because it expected the bytes to report HEAD instead of the release's own commit, leaving the INTERIM record
+# and the scripts unshipped. The row runs the REAL deploy end to end on a scratch node seeded with that interim
+# record: exit 0, commit=/lua_tree= the tree, binary_commit= the bytes, scripts shipped, `wa --version` naming
+# both, verify-install green. It needs the network (the covering release is a published one) and cannot start a
+# sentinel in a scratch HOME on a machine with a systemd user session, so it says SKIP by name when it cannot
+# run - never a pass by absence.
+gate_run bash scripts/test-deploy-covering-release.sh
+# IS THIS COMMIT INSTALLABLE BY DOWNLOAD? The row that was missing (24/11): work's update downloaded and
+# verified node-9a0c589adfa0 and then had no components bundle to install - components-df6f97708c72 is
+# HTTP 404, because publishing is per landing and covers the node binary only - so a node without a
+# toolchain could not install the landing at all, and nothing said so before the fleet step. The row asks
+# the node's own question on a scratch HOME with no cargo/rustup/rustc/zig on PATH and empty caches: the
+# binary from its release, every pinned component from components-<sha12 of the lock>, installed, and the
+# pair proves itself through scripts/check-component-proof.lua. It reads the real release channel and it is
+# RED until the assets it needs are published, so the gate does not spend a network round on it unless
+# asked: WA_INSTALLABLE_BY_DOWNLOAD=1 bash scripts/test-installable-by-download.sh [<commit>].
+if [ "${WA_INSTALLABLE_BY_DOWNLOAD:-0}" = 1 ]; then
+  gate_run bash scripts/test-installable-by-download.sh
+else
+  echo "SKIP: installable-by-download (needs the network and the published release channel; WA_INSTALLABLE_BY_DOWNLOAD=1 runs it, and it is the cut condition before the fleet step)"
+  SKIPPED=$((SKIPPED + 1))
+fi
 # THE VERIFIED BYTES MUST BE INSTALLABLE (21/11, hand fix 3 of the node-7ddbfa98036a rollout). A release asset
 # arrives 0644; wa_node_binary_download verified the signature, every sha256 and every size and left the bit off,
 # and scripts/upgrade.sh refuses a candidate without it ("no new binary to install") - so release-install.sh, the
@@ -586,6 +772,12 @@ gate_run bash scripts/test-deploy-node-binaries.sh
 # fetched again (and that a hand-edited entry is not).
 gate_run bash scripts/test-release-install-exec.sh
 gate_run bash scripts/test-node-binaries.sh
+# THE TRANSFER ITSELF (24/11, the `wa update` that refused on `work`): a release-asset download with NO
+# total-time cap, a STALL window instead, resume on a partial file, and a refusal that names curl's exit, the
+# HTTP status, the bytes and the attempts - plus the progress line a follower reads. Every row is against a
+# local stub HTTP server on 127.0.0.1 (tests/fixtures/http-stub/server.py): no network, no fleet. The 55 MB row
+# is a real >120 s transfer, which is why this is here and not in scripts/fast.sh.
+gate_run bash scripts/test-node-download.sh
 # The glibc floor at both ends: the bytes an artifact needs against the libc the installing host has
 # (18/11, mail: a published binary needed GLIBC_2.39 on a glibc 2.35 node and was down two days). Hermetic -
 # fixture ELFs, a stand-in host version, and the three installers' own refusals.
@@ -938,6 +1130,9 @@ rm -f "$DB.update.lua"
 # the refusal names the command that starts one. It drives the real command path with a stub host, so it
 # needs no node, no install and no request box of this machine's.
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-update-watcher.lua" "$BIN" --db "$DB" | grep "update watcher decision ok"
+# THE WATCHER IS ON `wa status`, AND ITS ABSENCE NAMES THE FIX (Fable 26/11, work): the page a person reads said nothing
+# about the watcher while two starts had failed. Four answers on the module's seam, then the real path in a scratch home.
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-status-watcher-line.lua" "$BIN" --db "$DB.status-watcher" | grep "status watcher line ok"
 # Whether a published release is newer than the one this node runs. Pure comparison plus a fixture
 # feed: no network, no clock. It is here because a node that cannot say "I am behind" updates only
 # when someone remembers to.
@@ -961,14 +1156,44 @@ WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-update-release.lua" "$BIN" --db "$D
 # runtime-worktree.txt, then a cwd holding rust/Cargo.toml), and nothing in the module is stubbed.
 gate_run bash -c 'd=$(mktemp -d); mkdir -p "$d/cwd" "$d/install"; cd "$d/cwd" || exit 1; WASM_AGENT_LUA_ROOT="$1" WASM_AGENT_HOME="$d" WA_INSTALL_DIR="$d/install" WA_SCRIPT="$1/scripts/test-update-treeless.lua" "$2" --db "$d/db"' _ "$WASM_AGENT_LUA_ROOT" "$BIN" > "$DB.treeless.log" 2>&1
 grep -q "update treeless ok" "$DB.treeless.log" || { tail -12 "$DB.treeless.log" >&2; exit 1; }
+# THE FOLLOW DOES NOT END ON AN UNREADABLE STATUS (25/11, mission release-node-updates D3). "wa update <node>"
+# printed "unknown - node_no_answer - 0s" and returned while the request was still running on that node, and the
+# loop had no bound at all. This row drives M.follow_remote through its own seams (call, clock, out, sleep) with
+# the relay deadline's REAL shape (nodes.remote_call:1786-1800): the deadline is "no answer yet", the follow
+# keeps polling to its bound, a refusal still ends it, and the module's own bound ends a follow nobody bounded.
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-remote-follow.lua" "$BIN" --db "$DB.remote-follow" | grep "remote follow ok"
+# A CHILD SHELL DOES NOT INSTALL, AND THE ACCEPTED TAIL IS NOT A CHILD (25/11, mission release-node-updates
+# D7). The fleet step was accepted and then refused by the peer's own detached child ("update_coordinator_only")
+# because the operation manager stamps every detached operation with the spawner's provenance. These rows drive
+# the real update.run and the real run_accepted: the child refusal is unchanged, the tail that continues a
+# verified master request is not stopped by it, and the accept verb runs only a record this node wrote.
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-update-child-guard.lua" "$BIN" --db "$DB.update-child-guard" | grep "update child guard ok"
 # The pre-update backup skips every lock file the Rust sources open (binding.transport.sqlite broke /update, 04/11).
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-backup-locks.lua" "$BIN" --db "$DB.backup-locks" | grep "backup locks ok"
 # The same decisions through the route, on a node whose install dir is a fixture. Its sentinel is a
 # stub: a live check that dropped a request into the operator's real request box could install a
 # placeholder over the node that is running. It also asserts that it did not.
 WA_BIN="$BIN" bash scripts/test-update.sh 8874 | grep "the real sentinel's request box is untouched"
+# `wa update` FOLLOWS THE INSTALL IT ASKED FOR (Fable/Victor 24/11, slice 1). MEASURED on work the same day:
+# nothing was printed while a deploy compiled 48 of 456 crates after 3.5 minutes, and nothing at all when a
+# build died 361 s in. This row drives the REAL command against a scratch node whose stub deploy writes the
+# same files a real one writes (`scripts/lib/build-status.sh`, `queue::observe`, `write_result`) and asserts:
+# the first line names target and download-or-build; every phase prints with its elapsed time; the final line
+# names the commit (exit 0); a failed build prints phase, reason, elapsed and next (exit 1); `--detach`
+# returns in under 4 s naming the re-attach command; `--follow` attaches to the deploy in flight; and
+# `--check` answers for the installed commit and the one behind it from the local release list. It refuses a
+# home inside the operator's store (scripts/lib/scratch-home.sh) and touches no node but its own.
+WA_BIN="$BIN" gate_run bash scripts/test-update-follow.sh | grep 'update follow ok'
+# THE WAIT BETWEEN SNAPSHOTS IS AN EVENT, NOT A 1 s POLL (mission update-is-one-line, step 9): a phase the
+# deploy already wrote must not wait for a tick, and a command that finished in 200 ms must not pay a sleep.
+# The row proves `inotifywait` fires on a real file write, that the wait is bounded so it cannot hang the
+# command, and that the follower uses it (and that a caller handing a sleep seam still gets its sleep).
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-update-wait.lua" "$BIN" --db "$DB.update-wait" | grep "update wait ok"
+
 # The idle wait before an upgrade is bounded by *lack of progress*, not wall time. A legitimate
 # 40-minute turn must not make every queued upgrade wait, fail, and retry while the node stays busy.
+# No test may run the installer with the operator's real data dir: one run pauses every session here.
+bash scripts/test-installer-data-isolation.sh 2>&1 | tee "$DB.installer-isolation.log" | grep -q "installer data isolation ok" || { tail -20 "$DB.installer-isolation.log" >&2; exit 1; }
 gate_run bash scripts/test-upgrade-idle.sh | grep 'upgrade idle-wait ok'
 # AN INSTALL CARRIES THE UI THE RELEASE SHIPS, faces included (mission fonts-install item 1, 21/11): the measured
 # node had ui/ dated 16/11 with no fonts/ at all, so the page's own stylesheet 404ed and 'wa setup fonts' had no
@@ -982,6 +1207,14 @@ gate_run bash scripts/test-upgrade-ui-fonts.sh | grep 'ui fonts install: ok'
 # node-7ddbfa98036a while the bytes were node-bfad4f8fbe59). This asserts both the source shape and, on a real
 # scratch node, that /health follows a record written after it started - with no restart.
 WA_BIN="$BIN" gate_run bash scripts/test-health-build-label.sh | grep 'health build label: ok'
+# THE VERSION LINE NAMES WHAT THIS NODE RUNS (Fable, 24/11). MEASURED after a scripts-only landing
+# (fe108a8c): installed.txt said commit=fe108a8c - the Lua tree that fast-path deploy installed - while
+# `wa --version` and /health said v9a0c589a, the binary's compile-time commit. The one command an operator
+# is told to check named a commit that does not hold what the node runs. This row installs a fast-path
+# record in a scratch home and asserts that --version, /health (a real node) and `wa update --follow`'s
+# final line all name the tree, that a record naming the bytes adds no tree, and that an empty record
+# still answers a name.
+gate_run bash scripts/test-version-names-the-tree.sh | grep 'version names the tree: ok'
 # The watchdog (docs/KERNEL.md, "Watchdog"): its own tests plus the CLI contract the upgrade path depends on,
 # then a scratch install upgraded THROUGH the flag - including the assertion that the default path does not
 # touch the watchdog at all. The fake kernel is `wa-watchdog selftest-kernel`; no real node is involved.
@@ -989,6 +1222,13 @@ gate_run bash scripts/test-watchdog.sh | grep 'test-watchdog: ok'
 # The fast path own per-row watchdog: a hung row names itself and takes every child it forked with it
 # (scripts/lib/fast-watchdog.sh; measured 18/11 on avell - a fixture child outlived its row).
 gate_run bash scripts/test-fast-watchdog.sh | grep 'test-fast-watchdog: ok'
+# A RUN THAT CANNOT SAY WHY IT STOPPED IS THE DEFECT (Fable, 24/11). scripts/fast.sh opened its owner lock
+# with `exec 8>>"$work/lock" 2>/dev/null`, and `exec` with only redirections applies them to the shell for
+# the rest of its life: every later message of the run went to /dev/null, the runner's own "narrowed run
+# REFUSED ... is not a row this run can execute" included. MEASURED three times on 24/11: a narrowed plan
+# naming one excluded row exited 2 in eight seconds with nothing on either stream. This row drives that
+# exact plan and asserts the refusal is printed and names the bad row.
+gate_run bash scripts/test-fast-stderr.sh | grep 'test-fast-stderr: ok'
 gate_run bash scripts/test-gate-cargo-codemode.sh | grep 'test-gate-cargo-codemode: ok'
 gate_run bash scripts/test-fast-watchdog-reap.sh | grep 'test-fast-watchdog-reap: ok'
 gate_run bash scripts/test-scratch-home.sh | grep 'test-scratch-home: ok'
@@ -1020,6 +1260,10 @@ gate_run bash scripts/test-nodes-probe-instances.sh | grep 'nodes probe instance
 # A REAL node probes a stub peer over HTTP: the only row that can see an ownerless await or a wait_s the
 # host ignores, because every other probe row stubs the host (test-nodes-probe-real.sh).
 gate_run bash scripts/test-nodes-probe-real.sh | grep 'test-nodes-probe-real: ok'
+# A peer the rendezvous reports as NOT relay-attached is named instead of waited out: the relay is
+# never asked, so no probe child pays the ATTACH_HOLD the parent kills it inside of
+# (scripts/test-nodes-probe-not-attached.sh, mission why-probe-takes-20s).
+gate_run bash scripts/test-nodes-probe-not-attached.sh | grep 'test-nodes-probe-not-attached: ok'
 gate_run bash scripts/test-watchdog-upgrade.sh | grep 'test-watchdog-upgrade: ok'
 # Context budget is per model (provider.budget), and it is NOT the same thing as
 # provider.limits, which fetches the account's rate limits for the UI. Confusing
@@ -1256,6 +1500,11 @@ WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-remote-refusals.lua" "$BIN" --db "$
 # the real pending executor over a relay stand-in, so adoption, wait(op), cancel(op) and the
 # exactly-once append are measured without a second machine and without the real fleet.
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-remote-pending.lua" "$BIN" --db "$DB.remote-pending" | grep 'remote pending ok'
+# THE FLEET STEP'S OWN PATH, END TO END (mission fleet-update-survives-a-slow-relay, item c): two real
+# processes, a real relay that withholds the answer past the master's deadline, and the product's own
+# discovery, authority and relay loop on both sides. It starts its own scratch rendezvous, a real
+# `wa serve` for the peer and a relay process; nothing builds anything and no live node is touched.
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-accept-two-process.lua" "$BIN" --db "$DB.accept-two-process" | grep 'accept two process ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-run-counts.lua" "$BIN" --db "$DB.run-counts" | grep 'run counts ok'
 # The turn note (#33): the <turn> block kept and stripped from the answer, the day roll-up `wa turns
 # --day` answers, the split keeping every byte on both sides of the block, the stored note drawn as
@@ -1313,6 +1562,10 @@ rm -rf "$POSTING_HOME"
 # The node clock is its OS local time with a numeric offset, not a bare UTC value; the model must
 # be able to ask for it (`time`) and see the zone in its environment line.
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-time.lua" "$BIN" --db "$DB.time" | grep 'node local time ok'
+# THE WHATSAPP REGISTRY DOOR, run where the components are: the door is a host capability and answers
+# `whatsapp_ops_slow` with the job it enqueued when no worker is up, so it needs its own home with the
+# whatsapp-index component in it - which is why it is excluded from the fast path and lives here.
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-whatsapp-registry.lua" "$BIN" --db "$DB.whatsapp-registry" | grep 'whatsapp registry ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-telemetry-incremental.lua" "$BIN" --db "$DB.telemetry-incremental" | grep 'telemetry incremental ok'
 # The prompt index is an authored cue, not a slice of the schema description. Without this,
 # the same text is sent twice and nothing in the suite notices when the slicing returns.
@@ -1369,7 +1622,89 @@ gate_run bash scripts/test-session-park.sh
 # marker covering only the swap. A real node refuses new turns and holds due wakes while it waits; the real
 # sentinel binary names each holder and, past its bound, proceeds over the sessions that have PAUSED only.
 WA_BIN="$BIN" gate_run bash scripts/test-deploy-wait.sh
+# WHAT A REQUEST RECORDS WHEN A NAMED MAIN IS BEHIND ORIGIN (24/11, G blocker): the real sentinel writes the
+# request in a fixture repository whose `wa.deployRemote` main is seven days behind origin/main, and the
+# node's own Lua reads the box and prints the pause, 'did not happen' and release lines. Every one of them
+# must name the commit a deploy would install, never the bundle's stale main.
+WA_BIN="$BIN" gate_run bash scripts/test-deploy-target.sh
+# A PAUSE'S RELEASE SAYS WHAT HAPPENED, DECIDED BY THE INSTALLED RECORD (r8c 1, mission one-resume-per-install):
+# the pause record names installed.txt's tree and bytes, a scripts-only install makes the release say
+# "[deploy] installed", a marker gone with nothing installed says "[deploy] the update did not happen", the resume
+# queue is collapsed PER SESSION, and a parked session's rows are left alone.
+GATE_ROOT="$GATE_ROOT" WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-deploy-release-honest.lua" "$BIN" --db "$DB.deploy-release-honest" | grep 'deploy release ok'
+# THE RULE EVERY LEDGER-WRITING ROW PASSES FIRST, AND THE ROOT A RUNNER GIVES IT (factory-small-items, 25/11): the
+# allow-list admits a home under GATE_ROOT/TMPDIR or the row contract's WA_ROW_SCRATCH_ROOT, refuses one under
+# neither by name, and still refuses a home that carries the live node's own markers. Measured: the row runner gives
+# HOME=<root>/home with TMPDIR=<root>/tmp, and the old guard refused every Lua row there (row 20261125T223107Z-6213).
+GATE_ROOT="$GATE_ROOT" WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-home-guard.lua" "$BIN" --db "$DB.home-guard" | grep 'home guard ok'
+# ONE KEPT TURN PER SESSION, AND A DIFFERENT MESSAGE IS APPENDED (r8c 2): the real writer into the real ledger, the
+# bound on what a kept prompt holds, and the line that says the bound cut.
+GATE_ROOT="$GATE_ROOT" WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-kept-message-one.lua" "$BIN" --db "$DB.kept-message-one" | grep 'kept-message-one ok'
+# WHEN A PAUSE IS RELEASED, AND WHAT ONE INSTALL COSTS A SESSION (the r8c SECOND part, MEASURED):
+# the four phases of a real install (request waiting, claimed and performing, the installer's marker, done) on the
+# sentinel's own lanes and the installer's own marker file - the release fires in none of the first three, so the
+# suspected "gap" is covered by the CLAIMED lane; a due resume held by a waiting deploy spends no resume turn; and a
+# session that paused three times inside one install is owed ONE paid resume turn, not three.
+GATE_ROOT="$GATE_ROOT" WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-resume-window.lua" "$BIN" --db "$DB.resume-window" | grep 'resume window ok'
+# A DEPLOY THAT IS RUNNING HOLDS A PAUSED SESSION (r8c 21:15Z): the sentinel detaches the deploy and moves the request
+# to done/ in 8 s, so for the minutes a Rust install compiles there is no request, no claimed request and no marker -
+# the deploy's own running state is what says the install is still coming. Its reader's judgement (start time,
+# zombie, recycled pid, the record's own bound, no /proc), the wait every caller sees, and the release that must not
+# happen while it runs.
+GATE_ROOT="$GATE_ROOT" WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-deploy-alive.lua" "$BIN" --db "$DB.deploy-alive" | grep 'deploy alive ok'
+# THE SAME HOLD ON A REAL NODE (r8c G blocker): the deploy is claimed and moved to done/ at once, then compiles
+# for 60 s with no request, no claimed request and no marker; killed, scripts-only and back-to-back, every resume
+# counted at the loopback model.
+WA_BIN="$BIN" gate_run bash scripts/test-deploy-alive-hold.sh
+# THE VERSION FOLDERS (slice (b), Fable's nine requirements): one variable names versions/ and current in
+# the share root beside ui; a version folder is made once and sealed; an unchanged member is a HARD LINK;
+# installed.txt is a link to current's own record; retention keeps 3 and never current, the one before it, a
+# version a live process runs from, or a pinned one; and a full disk is refused by name before anything is
+# staged. Rows R3/R5 (a kill at every migration boundary) and R8 (the sentinel) come with their commits.
+gate_run bash scripts/test-versions.sh
+# THE INSTALLER OF A VERSION FOLDER, and a cut at every step boundary (R3): the install's own wa answers after a
+# SIGKILL at each of the 8 steps and the same install runs again to the end. It is an INSTALLER row, so it is
+# isolated by construction (scripts/lib/scratch-env.sh: clean prefix + stub systemctl + the checker) and refuses
+# to run unless the checker says ISOLATED - Fable's G condition, which is the row below it.
+WA_BIN="$BIN" gate_run bash scripts/test-version-install.sh
+# THE NODE SHAPE AND ITS TWO HALVES (version folders, Fable 25/11): the conversion (adopt, once per node, with its
+# rollback), the sentinel order/fallback, and the whole sequence through a failed restart and a failed move. Each
+# applies its own scratch env (scripts/lib/scratch-env.sh) and refuses a live node by name, so they run here the
+# way the row runner runs them (orphan-tests, 27/11: they were wired nowhere).
+gate_run bash scripts/test-versions-adopt.sh
+gate_run bash scripts/test-sentinel-version-move.sh
+gate_run bash scripts/test-version-sequence.sh
+# The shared scratch checker the version-folder rows use (scripts/lib/scratch-env.sh), judged on its own:
+# every live dimension refused by name, an IN-A-TURN run refused rather than stripped, ISOLATED when clean.
+gate_run bash scripts/test-scratch-env.sh
+# THE LUA CORE AS A PART (Fable 25/11): the lock line, the verifier and the declared interface - a good part
+# verifies, a truncated/flipped/tampered one is refused by name, an interface mismatch names BOTH digests, and a
+# tarball path that escapes is refused. Milliseconds; no install, no pointer, no network.
+gate_run bash scripts/test-lua-part.sh
+# A lua part is accepted only under the SAME trusted-key check as a node build (27/11): unsigned or signed by a key
+# this node does not carry is refused by name before anything is unpacked.
+gate_run bash scripts/test-lua-part-signature.sh
+# THE PART IS PINNED (lua-core-is-a-signed-part slice 1): release.lock names the bytes of the lua part, and a
+# fresh build of this tree must BE those bytes - a pin nobody can reproduce is worse than none. Also judges that
+# one changed byte is refused by name (lua_part_digest_mismatch) and a foreign interface is refused by name
+# (lua_part_interface_mismatch). Seconds; no node, no cargo, nothing published.
+WA_BIN="$BIN" gate_run bash scripts/test-release-lock-pin.sh
+# THE HOST DECLARES ITS LUA INTERFACE (wa --interface) and names the tree in force with its digest
+# (wa --build-info lua_tree/lua_tree_digest). A binary older than the verbs SKIPS by name.
+WA_BIN="$BIN" gate_run bash scripts/test-lua-interface.sh
+# THE G CONDITION ITSELF: the checker rejects every live dimension on its own (HOME, install dir, unit dir, the
+# real systemctl, the ledger path, XDG_CONFIG_HOME, a live port, a vault URL), the installer row asks it before
+# it runs anything, and neutralising a live-inheriting harness lands on ISOLATED with no live file changed.
+# The half requirement 5 asks for: on the next start, wa IT ITSELF puts back a link the pointer names and a cut
+# left absent - and never replaces a real directory. The module's contract (no pointer / half-done / real dir /
+# idempotent) has its own row; the shell row above proves the same through the real start path.
+GATE_ROOT="$GATE_ROOT" WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-version-repair.lua" "$BIN" --db "$DB.version-repair" | grep 'version repair ok'
 WA_BIN="$BIN" gate_run bash scripts/test-deploy-bound.sh
+# THE RUNNING SUBAGENT CHILD (24/11): the named limit of the two rows above. A child in flight held the deploy for
+# as long as it ran and the bound could not pass over it (its holder named no session), and a swap over a running
+# child lost its work. One scratch home and ledger: a real node, a REAL child on the runtime's own thread, the real
+# sentinel binary, a fake installer, and the node's own placement tick giving the paused run back afterwards.
+WA_BIN="$BIN" gate_run bash scripts/test-deploy-child.sh
 # The installer's own pause marker is the other half of the same signal: its bytes, its atomic write and its
 # clear (`scripts/lib/deploy-signal.sh`). Its reader's judgement is the Lua row above.
 gate_run bash scripts/test-deploy-signal.sh
@@ -1495,11 +1830,17 @@ WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-edit-aliases.lua" "$BIN" --db "$DB.
 # hint and no store appears; with "graph": true it is back. It runs with nothing set on purpose - the rows
 # below switch the feature on in their own home (scripts/lib/test-graph-on.lua) because they exercise it.
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-graph-dormant.lua" "$BIN" --db "$DB.graph-dormant" | grep 'graph dormant ok'
-# The deploy's own graph proof, held against the two ways it can lie (docs/GRAPH.md, step 3e): with the graph
-# dormant on the node and the switch set for the proof process it PASSES through the staged component; without
-# the switch it fails by name; and a component whose bytes are not its pin still fails it.
-WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-deploy-graph-proof.lua" "$BIN" --db "$DB.deploy-graph-proof" | grep 'deploy graph proof ok'
+# The deploy's component proof (Fable's steer, 24/11), held against every way it can lie: it passes with the
+# graph dormant AND with it enabled (it depends on no optional feature), it fails when the staged component's
+# bytes are not its pin, and the dormant graph's refusal is BY NAME. Also proves graph.wasm's own answers when
+# a node uses it, which is the coverage that left the deploy with the steer.
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-deploy-component-proof.lua" "$BIN" --db "$DB.deploy-component-proof" | grep 'deploy component proof ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-graph-tool.lua" "$BIN" --db "$DB.graph-tool" | grep 'graph tool ok'
+# TWO ROOTS NEVER SHARE ONE GRAPH STORE (_queue/graph-one-store-per-root.md, closed 28/11): the property
+# is two library tests, and this row fails if either is renamed, deleted or goes red - the cargo gate
+# alone would stay green through a deletion, which is the hole this names.
+gate_run bash scripts/test-graph-one-store-per-root.sh 2>&1 | grep 'graph one-store-per-root ok'
+
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-graph-freshness.lua" "$BIN" --db "$DB.graph-freshness" | grep 'graph freshness ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-graph-workspace.lua" "$BIN" --db "$DB.graph-workspace" | grep 'graph workspace ok'
 # Focused automatic indexing / explicit projection contracts; no inference or Engine jobs.
@@ -1515,6 +1856,12 @@ MCP_NODE="$(command -v node)"
 if command -v cygpath >/dev/null 2>&1; then MCP_NODE="$(cygpath -m "$MCP_NODE")"; fi
 MCP_TEST_SOURCE="$WASM_AGENT_LUA_ROOT" WA_NODE="$MCP_NODE" WA_MCP_SCRIPT_DIR="$WASM_AGENT_LUA_ROOT/scripts" \
   WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-mcp.lua" "$BIN" --db "$DB.mcp" | grep 'mcp native ok'
+MCP_TEST_SOURCE="$WASM_AGENT_LUA_ROOT" WA_NODE="$MCP_NODE" WA_MCP_SCRIPT_DIR="$WASM_AGENT_LUA_ROOT/scripts" \
+  WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-mcp-supervisor.lua" "$BIN" --db "$DB.mcp-supervisor" | grep 'test-mcp-supervisor: '
+# A connector's stdio child is a process with a life (mission connector-supervisor): killing it mid-chat
+# costs ONE call - the session is replaced inside that call and a call that was provably never submitted is
+# retried once, in place - and /mcp says which state it went through. Before this row, the first read after
+# a kill answered mcp_session_unavailable and so did every later one.
 # A connector that names a vault entry is approved by the OPERATOR, and the approval is a digest over
 # every file its launch can run (docs/VAULT.md, rounds 5-6): the request file the child reads, the
 # interpreter the values are put in, every argument resolved from the connector's own directory, and
@@ -1526,6 +1873,13 @@ WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-mcp-vault-approval.lua" WASM_AGENT_
   "$BIN" --db "$MCP_VAULT_HOME/ledger.db" | grep 'mcp vault approval ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-secret-guard.lua" WASM_AGENT_HOME="$MCP_VAULT_HOME" \
   "$BIN" --db "$MCP_VAULT_HOME/guard.db" | grep 'secret guard ok'
+# 23/11: the checkout's own scripts/ was a secret root, so on a node whose WASM_AGENT_LUA_ROOT names the
+# checkout every agent tool refused the repo's own tests, benches and probes (scripts/main-health.sh,
+# scripts/lib/speed-stats.lua, scripts/speed/probe_common.py). It is now the tree the agent works in, and
+# what an approval covers there - the connector runtime, lua/core/mcp.lua M.RUNTIME - is refused BY NAME.
+# The row runs with the gate's own WASM_AGENT_LUA_ROOT, so it proves the shape a tree node has.
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-secret-guard-tree.lua" WASM_AGENT_HOME="$MCP_VAULT_HOME" \
+  "$BIN" --db "$MCP_VAULT_HOME/guard-tree.db" | grep 'secret guard tree ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-mcp-request-shape.lua" WASM_AGENT_HOME="$MCP_VAULT_HOME" \
   "$BIN" --db "$MCP_VAULT_HOME/shape.db" | grep 'mcp request shape ok'
 # The Rust half of the same contract (round 8): the allow-list, the --native voucher and the file-kind
@@ -1672,6 +2026,16 @@ else
   [ "$stt_two_nodes" = "0" ] || exit "$stt_two_nodes"
 fi
 # Real projector, isolated home, exact artifact recovery. No paid model or ignored A/B switch.
+# A federated connector READ between two real nodes on one machine (24/11). The master runs a peer's
+# connector as `peer_<node>__<tool>`; the call crosses the signed peer call, arrives in the peer's outbound
+# relay lane, and there the node starts a persistent MCP read session as a supervised operation. Three
+# processes (a scratch rendezvous, the caller, an enrolled peer), two scratch homes, its own ports, no
+# model, no vault, no live fleet. It exists because the failure lives BETWEEN processes: the relay lane
+# makes the request the thread's runtime owner (`relay:<rid>`), Lua names an owner of its own, and the
+# operation manager compares them. Measured before 138f621d: every pair (main->main, main->v0.1.1,
+# v0.1.1->v0.1.1) answered `mcp_session_startup_failed` / `operation_not_yours` and left a 3600 s read
+# session parked on the peer, while the same read on the peer itself answered ok.
+gate_run node scripts/test-federated-connector-read.mjs "$BIN"
 WA_BIN="$BIN" bash scripts/bench-tool-budget.sh
 WA_BIN="$BIN" bash scripts/bench-tool-tail.sh
 # Which conversation a turn lands in. The name a client sends is the only thing that
@@ -2062,6 +2426,10 @@ gate_run node tests/test-wa-fonts.mjs
 # captured transcript is free of escape sequences - so it is asserted without a model:
 # the view is handed the events agent.lua emits, with a clock the test controls.
 WA_SCRIPT=scripts/test-cli-view.lua "$BIN" --db "$DB.view" | grep "cli view ok"
+# A RESTART DRAWS THE SAME TRANSCRIPT A LIVE TURN DOES (Victor 27/11): one stored turn - text beside a
+# tool call, reasoning, and the model note - is drawn live and through every replay path (restart,
+# --continue, a node-run wake, a /sessions switch); no Commentary heading, no raw note tags, the same answer.
+WA_SCRIPT=scripts/test-restart-redraw.lua "$BIN" --db "$DB.view-redraw" | grep "restart redraw ok" || redraw=1
 # A STOP IS NOT A FAILURE TO REPLAY (change/esc-stops-now, item 4): a provider call that comes back
 # cancelled is asked exactly once, waits for nothing and writes no provider_retry row, while the
 # unclassified-provider bucket it used to fall into still replays its own kind of failure. Measured in
@@ -2076,11 +2444,26 @@ WA_SCRIPT=scripts/test-opening.lua "$BIN" --db "$DB.opening" | grep "opening: ok
 # memory the render tests use (wa_term::scroll::vt). The row SKIPS - by name, never as a pass - when the
 # gate hands it no binary to drive.
 gate_run env WA_BIN="$BIN" cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-term --test opening
+# THE COLLAPSE LANDS WHERE THE CHAT DRAWS, AND NOTHING MOVES IT (Fable, 24/11: the one-row flick). At 80x24,
+# 120x40 and 200x60, frame by frame in a real pty: the star's cell in the opening's LAST frame, in the
+# chat's FIRST frame and on the settled screen is the same, and no frame in between draws it anywhere else -
+# the assertion a comparison of settled screens cannot make. It SKIPS by name without WA_BIN.
+gate_run env WA_BIN="$BIN" cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-term --test collapse
 # The ICON SETS, each rendered through the same view (item 4 of the wa-fonts mission, Victor 19/11):
 # wa Icons is GLUED and one cell per icon, nerd keeps the one space, unicode needs no font and ascii
 # needs no glyph at all. The proof is a CELL count - the glued row must be exactly its gapped icons
 # narrower than the spaced one - because a table lookup cannot notice a character that costs a cell.
 WA_SCRIPT=scripts/test-icons.lua "$BIN" --db "$DB.icons" | grep "icons: ok"
+# THE UNKNOWN-FONT LINE AND THE REMEMBERED CHOICE (item 6, Victor 23/11), across TWO starts of the same
+# node in a real pty: on a tty whose font cannot be measured wa says the line once, `/icons wa` writes
+# `icons = wa` into this node's config file, and the next start neither repeats the line nor forgets the set.
+# It SKIPS by name when the gate hands it no binary.
+gate_run env WA_BIN="$BIN" cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-term --test icons
+# THE STOCK-FONT SET, MEASURED IN THE FONT FILES (item 7, Victor 23/11): every glyph of the unicode set is
+# East-Asian Narrow/Neutral, present in the machine's stock monospace faces, and exactly one cell wide in
+# each - read out of the fonts' own cmap and hmtx. A family that is not installed is NAMED as unmeasured,
+# never counted as a pass.
+gate_run python3 scripts/test-unicode-icons.py | grep "unicode-icons: ok"
 # WHICH face draws those icons in THIS terminal (item 5, Victor 21/11): the glued wa set only where
 # wa Icons really is the face, a window older than its config spaced, and an unknown terminal unicode.
 # The /proc walk runs across two REAL processes (a copy of the shell named foot), because that is where
@@ -2131,6 +2514,12 @@ WASM_AGENT_MODEL_LIMITS='{"test-model":{"context":200000,"reserve":40000}}' \
 # the welcome box printed the literal 0.1.0 on every node until this. The one function supplies the
 # banner, wa --version, /health and the update banner, so a divergence is this test.
 WA_SCRIPT=scripts/test-build-identity.lua "$BIN" --db "$DB.identity" | grep "build identity ok"
+# AND THE `v` IN FRONT OF THAT NAME IS ADDED ONCE (Fable, 24/11): a node installed from the public channel has
+# `release=v0.1.1` in its installed.txt and `wa --version` printed `wasm-agent v0.1.1 . vv0.1.1` - every fleet
+# node is a channel install, so every one of them would have printed `vv0.1.2` after the next update. The row drives
+# the real binary with four install records: a channel release, a `binary_release`, a `node-<sha12>` tag and no
+# record at all.
+WA_BIN="$BIN" gate_run bash scripts/test-version-prints-once.sh
 # A terminal resize, in every component that draws a rule, a box or a right-aligned part: each is
 # rendered at 80, 200 and back at 60 and must fit the terminal it is drawn in - a width measured once
 # left the welcome rule and the code-mode box at the old size, and wider than a shrunk window (Victor,
@@ -2283,6 +2672,10 @@ WA_BIN="$BIN" bash scripts/test-serve-cwd-boot.sh > "$DB.cwd-boot.log" 2>&1 || {
   echo "the serve-cwd boot fixture failed; its output:"; tail -20 "$DB.cwd-boot.log"; exit 1; }
 # A skip is named, never silently a pass: the row needs python3 and curl.
 grep -E "^(serve cwd boot ok|SKIP test-serve-cwd-boot)" "$DB.cwd-boot.log"
+# Slice 1 of ready-serve-own-program.md: the door's static tier answered by its own program
+# (`wa serve-static`) - two real processes, identical bytes, identical refusal, and a named refusal once the
+# program is gone.
+gate_run node scripts/test-serve-static.cjs "$BIN"
 ISOLATION_PORT=$(node scripts/free-test-port-block.cjs)
 WA_BIN="$BIN" bash scripts/test-run-isolation.sh "$ISOLATION_PORT" > "$DB.isolation.log" 2>&1 || {
   echo "the run-isolation fixture failed; its output:"; tail -40 "$DB.isolation.log"; exit 1; }
@@ -2755,6 +3148,10 @@ echo "attach tests ok"
 # Local mock provider only; no account, paid model or external browser required.
 gate_run node scripts/test-operation-control.cjs "$BIN"
 gate_run node scripts/test-operation-control.cjs "$BIN" --await
+# Slice 1 of ready-operations-own-program.md: the same operation verbs answered by the supervisor
+# (`wa operations-supervisor`) - two real processes, identical answers, identical cancellation, identical
+# env withholding.
+gate_run node scripts/test-operation-supervisor.cjs "$BIN"
 
 # Actual child runtime and real sentinel deliveries, never a /subagents route stub.
 gate_phase_begin subagents
@@ -2762,6 +3159,28 @@ run_proof_fixture policy 62 node scripts/test-subagents-policy.cjs "$BIN"
 run_proof_fixture children 18 node scripts/test-subagents.cjs "$BIN"
 run_proof_fixture fleet 20 node scripts/test-orchestrator.cjs "$BIN"
 gate_run node scripts/test-completion-wake.cjs "$BIN"
+# THE NODE REPORTS ITS OWN WAKE STATE (Fable 24/11, from the live stall: 2.5 hours of zero dispatch while /health
+# answered and the loopback canary stayed green, because that canary runs a CHILD node with a fresh ledger). A
+# real scratch node - own HOME, WASM_AGENT_HOME/DATA/DB, own port, stub provider - must show a due wake
+# dispatched with last_tick ok, and must NAME selfloop_tick_failed, with the oldest dispatchable age growing,
+# when a column its tick reads is dropped from its own ledger. `wakes` is /health's, so nothing here costs a turn.
+gate_run node scripts/test-node-wake-facts.cjs "$BIN"
+# THE RULE EVERY READER OF THE FACTS RUNS (r8c item G, approved 24/11). Four reds by name - wakes_unknown,
+# selfloop_tick_failed, self_wake_stalled, wakes_not_publishing - each produced on a REAL scratch node and judged
+# by the SHIPPED judge (scripts/lib/health-wakes.sh for the shell readers, run end to end through
+# scripts/verify-install.sh, and the same rule in jq), plus the green case. Not a copy of the rule: a row that
+# re-implemented it would pass while the shipped judge was wrong.
+gate_run node scripts/test-health-wakes-rule.cjs "$BIN"
+# A FACTORY SERVICE RUNS THE CLONE'S factory/ SCRIPT, NEVER A HAND COPY (factory-is-small-and-tested, 27/11): the
+# health loop ran ~/Work/missions/_orch/health-loop.sh, so queues #123 and #142 changed nothing for three hours. This
+# row names every unit whose ExecStart runs a factory script from outside a clone, and lists the _orch copies that
+# have a factory/ twin.
+gate_run node scripts/test-factory-runs-from-a-clone.mjs
+# A CRATE UNDER rust/ THAT CARGO CANNOT BUILD IS A CRATE NOBODY CAN TEST (27/11): cargo test -p wa-mesh refused
+# while its suite sat in the tree and bench-mesh.sh still asked for it, and the 435 wa-mesh-test-* dirs in /tmp came
+# from rows that could no longer run. Reachability is derived (members, then path dependencies, then a crate's own
+# [workspace]), in both directions: an unreachable crate, and a script asking cargo for a package it cannot build.
+gate_run node scripts/test-crates-are-reachable.mjs
 if [ "${OS:-}" = "Windows_NT" ]; then
   gate_run python scripts/test-sentinel-owned-job.py --repo "$PWD" --evidence "$(git rev-parse --git-path owned-return-gate-$$)"
   run_proof_fixture sentinelInstall 30 python scripts/test-sentinel-owned-job.py --repo "$PWD" --evidence "$(git rev-parse --git-path private-install-gate-$$)" --script "$PWD/scripts/test-sentinel-private-install.cjs" --deadline 1800
@@ -2817,9 +3236,22 @@ gate_run bash scripts/test-termux.sh
 # The PUBLIC Linux channel's publisher: build (stubbed), sign (fixture key), verify, upload (fake GitHub), index,
 # and the freshness verdict - with the index left untouched by every refusal. Hermetic, 2 s.
 gate_run bash scripts/test-linux-channel.sh
+# The INSTALL PROOF a release now ends with (scripts/verify-fresh-install.sh): the public one-liner into a scratch
+# HOME, /health, the updater's --check, the arm64 bundle under qemu-user and the upgrade from the previous release,
+# judged here against a fixture channel of local files - plus every refusal by name, including a broken index entry
+# (the case Victor's acceptance turns on). Linux only: it installs and runs ELF binaries.
+if [ "$(uname -s)" = Linux ]; then gate_run bash scripts/test-fresh-install.sh
+else echo 'SKIP: install proof row (needs a Linux host)'; SKIPPED=$((SKIPPED + 1)); fi
 # `wa <verb> --help` runs nothing (Fable 23/11: `wa update --help` ran a local update). Every acting verb the
 # tree declares, driven on this host, its own scratch home and database.
 gate_run bash scripts/test-cli-help.sh
+
+# THE MODEL-FACING SURFACE, MEASURED BEFORE THE RELEASE GOES OUT (item model-facing-changes-are-measured, Victor 25/11).
+# It runs ONE fixed task set against two commits and prints one table of request, prompt, tool, tool-result, token, round
+# and wall-time numbers with a better/same/worse mark per cell; any worse cell outside wall time fails. The release gate
+# is where it belongs and not the fast path: three tasks x two trees cost ~4 minutes, which is a release concern, and the
+# question it answers ("did this make things worse for the model?") is asked once per release, not once per landing.
+gate_run bash scripts/test-model-facing-diff.sh
 # The channel STEP, end to end: the real step, the real publisher and the real builder (the build and gh stand
 # in) - the join that failed on release F (23/11). Needs a Linux host, the same fixtures, a scratch vault.
 if [ "$(uname -s)" = Linux ]; then gate_run bash scripts/test-release-channel-e2e.sh

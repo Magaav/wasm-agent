@@ -175,7 +175,15 @@ local function new_record(kind, target, reason, caller, args)
   local identity = nodes.identity() or {}
   return {
     schema = RECORD_SCHEMA,
-    id = host.uuid(),
+    -- THE ID IS THE IDEMPOTENCY KEY (item 2). A master sends the id it wrote its own pending record
+    -- under (args.id), so the record on this node, the answer this node gives, and the read-back a
+    -- caller makes after its deadline expired are ONE name - and a retried request can never start a
+    -- second update. An older caller that names none gets a fresh uuid, exactly as before.
+    id = (function()
+      local asked = trim(args and args.id)
+      if asked ~= '' and asked:match('^[%w%-_%.]+$') and not asked:find('%.%.', 1, true) then return asked end
+      return host.uuid()
+    end)(),
     kind = kind,
     state = 'requested',
     requested_at = math.floor(host.now()),
@@ -346,9 +354,12 @@ local function run_wrapper(label, body, record)
   local text = table.concat(lines, '\n')
   local tried = {}
   for dir in scripts:gmatch('[^;]+') do
-    dir = trim(dir)
-    if dir ~= '' then
-      local path = slashes(dir) .. '/remote-' .. label .. '-' .. stamp .. '.sh'
+    -- A LOOP VARIABLE IS NOT REASSIGNED (25/11). Lua 5.5 makes the loop variable a const and refuses the file over
+    -- the reassignment below; the PRODUCT's interpreter (Lua 5.4, checked through the node's WA_SCRIPT seam) loads
+    -- it either way. This is the cleanup that keeps a newer host toolchain from turning that into a real refusal.
+    local d = trim(dir)
+    if d ~= '' then
+      local path = slashes(d) .. '/remote-' .. label .. '-' .. stamp .. '.sh'
       local ok, wrote = pcall(host.write_file, path, text)
       if ok and wrote == true then
         shell('chmod +x ' .. quote(path) .. ' 2>/dev/null')
@@ -452,6 +463,12 @@ local function request_release(record)
     -- ...and WHO ASKED, exported for the same reason: a var=value prefix on its own line runs `value` as a
     -- command, and upgrade.sh reads this one to record the caller in installed.txt.
     'export WA_UPGRADE_VIA=remote-update.sh',
+    -- A PATH IS CHECKED BEFORE IT IS EXECUTED (25/11, item 11 of installer-refuses-a-target): on a node installed from a
+    -- release bundle, a release door that stayed open across an install with no scripts/release-install.sh exec'd a
+    -- missing file, bash exited 127, and the door said "failed" - a word that names nothing an operator can act on. The
+    -- guard runs ON THE PEER, before the exec, and answers by name with a code of its own.
+    'if [ ! -f ' .. quote(script) .. ' ]; then echo "release_install_missing: ' .. quote(script) ..
+      ' is not on this node, so this release door has nothing to run; install the release bundle or name an install with one" >&2; exit 78; fi',
     'exec bash ' .. quote(script) .. ' ' .. quote(record.target_commit),
   }
   return request_run(record, 'release', body, 'release install')
@@ -569,9 +586,30 @@ function M.admit(args, caller)
       routed_from = kind
       kind = 'release'
     else
-      return { error = 'no_runtime_tree', effect = 'none',
+      -- ONE LINE, AND THE LINE CARRIES THE COMMAND (mission release-node-updates, D1, 25/11). This used to
+      -- answer three lines of prose that named mode="release" and no command at all, so the fleet step -
+      -- which asks for an exact commit - was told what a release IS and not what to type, and a person had to
+      -- work out that --release also takes the commit they already had. Measured 25/11 on a scratch peer
+      -- installed from the published v0.1.1 bundle: "wa update peer011 --commit <sha>" answered
+      -- no_runtime_tree with that prose, and the same request with --release --commit <sha> was accepted.
+      --
+      -- WHO PICKS THE DOOR: the fleet step, from the node's install kind (a release node gets
+      -- --release --commit, a tree node gets --commit), and the judge of an update stays the node's own
+      -- installed.txt. A person who types the wrong door gets the right command back, with their commit
+      -- already in it, on one line: reply.one_line is honoured by M.summary, reply.next carries the same
+      -- command for a tool, and M.next_line keeps it from being printed twice.
+      local name = trim(nodes.node_name())
+      if name == '' then name = '<node>' end
+      -- WITHOUT A COMMIT THERE IS NOTHING TO PUT IN IT: the release door takes a 40-hex commit
+      -- (scripts/release-install.sh refuses release_commit_required without one), so the line asks for one
+      -- instead of ending in an empty --commit.
+      local want = trim(commit)
+      if want == '' then want = '<40-hex>' end
+      local command = 'wa update ' .. name .. ' --release --commit ' .. want
+      return { error = 'no_runtime_tree', effect = 'none', one_line = true,
         observed = 'this node has no runtime-worktree.txt and does not run from a checkout, so there is no tree to move to a commit',
-        next = 'this node is installed from a release: ask for it with mode="release" (wa update <node> --release), which fetches the published release and installs it as a neighbour process' }
+        message = name .. ' is installed from a release, not a checkout: move it with: ' .. command,
+        next = command }
     end
   end
   local record = new_record(kind, '', reason, caller, args)
@@ -584,6 +622,41 @@ function M.admit(args, caller)
   end
   record.server.install = facts.install
   record.server.tree = facts.tree and slashes(facts.tree) or nil
+  -- ACCEPT FIRST (mission fleet-update-survives-a-slow-relay, item 2). The deploy door is the slow one
+  -- - measured on `work` 24/11: 101 s of pre-update backup plus 6-10 s of facts and fetch - and the
+  -- relay holds a queued call 42 s. So the id is claimed and recorded BEFORE any of that work, which is
+  -- what makes a retry unable to start a second update and what a caller reads back by id after its
+  -- deadline expired. The cheap, decisive refusals below still answer synchronously: they are the same
+  -- checks in the same order, they just now also land on the record that already names the id.
+  local accept = dofile('lua/core/accepted.lua')
+  local accept_root = M.accept_root()
+  local claimed = nil
+  if kind == 'node' then
+    local opened = accept.accept({ root = accept_root, id = record.id, kind = 'remote-update',
+      detail = { commit = commit, reason = record.reason, session = trim(args.session),
+        requester = { node_id = tostring(record.requester.node_id or ''), name = tostring(record.requester.name or '') } } })
+    if opened.ok ~= true then
+      return { error = tostring(opened.error or 'accept_refused'), effect = 'none', capability = M.CAPABILITY,
+        observed = tostring(opened.observed or ''), next = opened.next,
+        message = 'this node could not take the request, so nothing was started.' }
+    end
+    if opened.already then
+      -- A SECOND REQUEST UNDER ONE ID STARTS NOTHING. It answers what the first one is doing, which is
+      -- exactly what a caller whose relay deadline expired needs to read.
+      local existing = M.record(record.id)
+      local phase = M.accept_phase(record.id)
+      return { ok = true, already = true, status = tostring((existing and existing.state) or phase.state or 'accepted'),
+        state = tostring((existing and existing.state) or phase.state or 'accepted'),
+        record = record.id, kind = (existing and existing.kind) or kind,
+        commit = (existing and existing.target_commit) or commit,
+        detail = (existing and existing.detail) or phase.detail,
+        target_node = { node_id = tostring((nodes.identity() or {}).node_id or ''), name = tostring(nodes.node_name() or '') },
+        requested_at = (existing and existing.requested_at) or nil,
+        message = 'this id was already accepted on this node: nothing new was started, and the answer is what that request is doing.',
+        next = 'read it back with {action="status", id="' .. record.id .. '"}' }
+    end
+    claimed = opened
+  end
   if rollback then
     -- The commit a rollback is about is the one being replaced, and it is read (not guessed) from the
     -- install record: an operator asking later needs to know what was undone.
@@ -658,6 +731,13 @@ function M.admit(args, caller)
   -- A RELEASE INSTALL MOVES NO TREE: there is nothing to fast-forward, and the commit is the one the
   -- signed manifest names and release-install.sh verifies. installed_contains is asked of the install
   -- record afterwards, exactly as it is after a tree deploy.
+  local function refuse(answer)
+    if claimed then
+      accept.finish({ root = accept_root, id = claimed.id, state = 'failed',
+        detail = tostring(answer.error or 'refused') .. (answer.observed and (' - ' .. tostring(answer.observed)) or '') })
+    end
+    return answer
+  end
   local prepared, refusal = nil, nil
   if kind == 'release' then
     prepared = { commit = commit, tree = facts.tree }
@@ -675,7 +755,7 @@ function M.admit(args, caller)
     -- A refusal is recorded too, and the answer names the record: "why not" is evidence an operator
     -- reads on the peer, not an error word the master has to guess about.
     refusal.audit_id = record.id
-    return routed(refusal)
+    return routed(refuse(refusal))
   end
   record.target_commit = prepared.commit
   record.server.origin_main = prepared.origin_main
@@ -684,7 +764,53 @@ function M.admit(args, caller)
   if kind == 'rendezvous' then done, error = request_rendezvous(record)
   elseif kind == 'binary' then done, error = request_binary(record)
   elseif kind == 'release' then done, error = request_release(record)
-  else done, error = request_node(record) end
+  else
+    -- THE TAIL RUNS DETACHED (item 2): the pre-update backup and the sentinel request are what made the
+    -- accept 108 s against a 42 s deadline. They are handed to a child of this node's own operation
+    -- manager (lua/core/accepted.lua), which outlives this peer call, and the caller is answered
+    -- "accepted" at once. The child is this same product (`wa update --accept <id>`), so there is still
+    -- ONE answer to "what a deploy is": M.run_accepted below runs the same update.run() the inline path
+    -- runs, and writes the same record fields.
+    if claimed then
+      -- THE RECORD GOES DOWN BEFORE THE CHILD EXISTS (review item a). The child finds its work by
+      -- reading THIS record, so a child started first could read nothing - and M.run_accepted would have
+      -- to answer "nothing to do" while the caller had already been told "accepted", leaving the
+      -- request accepted forever. The record is written here, the child is started below, and the
+      -- operation id is added to the same record afterwards.
+      record.state = 'accepted'
+      record.accept = { at = claimed.accepted_at, detached = false }
+      if not write_record(record) then
+        accept.finish({ root = accept_root, id = record.id, state = 'failed',
+          detail = 'the accept record could not be written, so no child was started' })
+        return { error = 'accept_record_not_written', effect = 'none', capability = M.CAPABILITY, id = record.id,
+          observed = 'the request was claimed and its record could not be written to ' .. accept_root,
+          message = 'nothing was started: a deploy nobody can read back by id is a deploy nobody can check.',
+          next = 'check that ' .. accept_root .. ' is writable by this node, then ask again' }
+      end
+    end
+    local spawned = claimed and M.spawn_accepted(record) or nil
+    if spawned and spawned.ok == true then
+      record.accept.detached = true
+      record.accept.operation = tostring(spawned.operation and spawned.operation.id or '')
+      audit('accepted', record, 'detached: operation ' .. tostring(spawned.operation and spawned.operation.id or 'unknown'))
+      write_record(record)
+      local identity = nodes.identity() or {}
+      return routed({ ok = true, status = 'accepted', state = 'accepted', record = record.id, kind = kind,
+        commit = record.target_commit, detached = true,
+        operation = tostring(spawned.operation and spawned.operation.id or ''),
+        target_node = { node_id = tostring(identity.node_id or ''), name = tostring(nodes.node_name() or '') },
+        requester = record.requester.name ~= '' and record.requester.name or record.requester.node_id,
+        requested_at = record.requested_at,
+        message = 'accepted: this node is preparing the deploy (the pre-update backup, then the request to its own Sentinel) detached from this call. This is not installed yet.',
+        next = 'read it back with {action="status", id="' .. record.id .. '"}: accepted, then running, then installed or failed' })
+    end
+    -- NO DETACHED PATH (an older host with no operation manager, or a start that was refused): the work
+    -- runs inside this call, as it always did, and the answer SAYS so - a caller that waited 100 s is
+    -- told why rather than left to guess.
+    record.inline = true
+    record.inline_because = tostring(spawned and spawned.error or 'no_accept')
+    done, error = request_node(record)
+  end
   if not done then
     error.effect = 'none'
     error.capability = M.CAPABILITY
@@ -750,21 +876,57 @@ local function pin_restored_commit(restored)
 end
 
 -- What the peer can prove about one request, from files that survive the install it performs.
+-- Exported for the row that drives it (scripts/test-remote-update-record.lua): a failure record whose sentence nobody
+-- can test is how "no installer block" survived two retries. The local name stays, so no call site changes.
 local function outcome_of(record)
   local facts = M.facts()
   local sentinel_dir = facts.sentinel_dir
   local id = record.sentinel_request_id or ''
   local outcome = { state = 'queued' }
+  -- THE DEPLOY OWN LAST VERDICT, for a record that would otherwise be silent (work, 27/11 twice: the record said "no
+  -- installer block for this request" while deploy.out held `refused(...)` and the exit line). Read once here, lazily,
+  -- and only when a failure needs it: deploy.out appends across installs, so only the last block's verdict is used, and
+  -- an empty log yields nothing rather than an invented sentence.
+  local deploy_out_verdict
+  local function last_deploy_verdict()
+    if deploy_out_verdict ~= nil then return deploy_out_verdict end
+    deploy_out_verdict = ''
+    local text = read(sentinel_dir .. '/deploy.out')
+    if not text then return deploy_out_verdict end
+    local block = text:match("%-%-%- deploy [^\r\n]*%-%-%-(.*)$") or text
+    local found
+    for line in block:gmatch("[^\r\n]+") do
+      local s = trim(line)
+      if s:find('refused%(') or s:find('^deploy: failed') or s:find('^install: the ') then found = s end
+    end
+    deploy_out_verdict = found or ''
+    return deploy_out_verdict
+  end
   local function settled(state, detail, extra)
     outcome.state = state
     outcome.detail = detail
+    if state == 'failed' then
+      local verdict = last_deploy_verdict()
+      if verdict ~= '' then
+        if detail == nil or detail == '' then
+          outcome.detail = verdict
+        elseif not tostring(detail):find(verdict, 1, true) then
+          outcome.detail = tostring(detail) .. ' - ' .. verdict
+        end
+      end
+    end
     for key, value in pairs(extra or {}) do outcome[key] = value end
     return outcome
   end
   -- The installer's own verdict for this exact request id, in the install directory.
   local result = decode(read(facts.install .. '/deploy-result.json'))
   if result and tostring(result.request_id or '') == id and id ~= '' then
-    outcome.installer = { ok = result.ok == true, commit = result.commit, at = result.at, detail = result.detail }
+    -- THE VERDICT, NOT ONLY ok (25/11, Fable's B, this reader). After the swap a deploy that installed the node and
+    -- could not finish writes ok=false with verdict=installed_with_problems and problems=N: ok alone would tell a
+    -- fleet operator the request FAILED, which is false (the node serves the new build) and a clean 'installed'
+    -- would be false too.
+    outcome.installer = { ok = result.ok == true, commit = result.commit, at = result.at, detail = result.detail,
+      verdict = tostring(result.verdict or ''), problems = tonumber(result.problems or 0) or 0 }
   end
   if record.kind == 'rendezvous' or record.kind == 'rollback' then
     local what = record.kind == 'rollback' and 'the rollback' or 'the rendezvous deploy'
@@ -806,12 +968,25 @@ local function outcome_of(record)
   local ledger = decode(read(sentinel_dir .. '/deploy-outcome/' .. id .. '.json'))
   if ledger and ledger.state == 'settled' then
     local state = ledger.outcome == 'success' and 'installed' or (ledger.outcome == 'silent' and 'silent' or 'failed')
-    if state == 'installed' and ledger.outcome == 'success' and not same_commit(installed.commit, record.target_commit) then
+    -- installed_with_problems is TERMINAL AND INSTALLED (the node serves the new build): it keeps the state every
+    -- caller already handles, and carries the two fields that stop it reading as a clean success.
+    local problems_flag = false
+    local problems_n = 0
+    if ledger.outcome == 'installed_with_problems' then
+      state = 'installed'
+      problems_flag = true
+      problems_n = tonumber(ledger.problems or (outcome.installer and outcome.installer.problems) or 0) or 0
+    end
+    -- AN INSTALL WITH PROBLEMS IS STILL AN INSTALL (25/11, Fable's fix 3): this check used to run only for
+    -- outcome == 'success', so an install that finished with a problem on the WRONG commit was reported as a clean
+    -- installed of the commit that was asked for. Whoever is serving the build must be the commit that was asked.
+    if state == 'installed' and not same_commit(installed.commit, record.target_commit) then
       -- The installer said success for this request, but the install record does not name the commit
       -- that was asked for: report what is installed rather than repeat the claim.
       return settled('unknown', tostring(ledger.detail or '') .. '; installed.txt names ' .. tostring(installed.commit))
     end
-    return settled(state, tostring(ledger.detail or ledger.outcome), { settled_at = ledger.settled_at })
+    return settled(state, tostring(ledger.detail or ledger.outcome),
+      { settled_at = ledger.settled_at, installed_with_problems = problems_flag, problems = problems_n })
   end
   local done = decode(read(sentinel_dir .. '/done/' .. id .. '.json'))
   if done then
@@ -823,6 +998,185 @@ local function outcome_of(record)
     return settled('running', tostring(done.detail or 'the installer is running'))
   end
   return outcome
+end
+
+-- WHERE THE ACCEPT RECORDS LIVE, and what they say. One directory, named by the id the master sent, so
+-- the deploy record (this file's own <id>.json), the caller's pending record and the accept record are
+-- one name read from three places - never a second answer to "what happened to my request".
+M.outcome_of = outcome_of
+
+function M.accept_root() return M.dir() .. '/accepted' end
+
+-- The generic phase of one id (lua/core/accepted.lua), in this module's words: a tail that finished
+-- QUEUED a deploy request, and "done" here must never read as "installed" - only the installer's own
+-- installed.txt says that, and outcome_of is what reads it.
+function M.accept_phase(id)
+  local ok, accept = pcall(dofile, 'lua/core/accepted.lua')
+  if not ok or type(accept) ~= 'table' then return { record = false, state = 'unknown', detail = 'lua/core/accepted.lua could not be loaded' } end
+  local status = accept.status({ root = M.accept_root(), id = id })
+  local record = accept.record(M.accept_root(), id) or {}
+  local detail = record.detail or {}
+  local state = tostring(status.state or 'unknown')
+  if state == 'done' then state = 'queued' end
+  -- The accept record's `detail` is the table the accepting call stored (commit, reason, requester); a
+  -- LATER phase detail is a sentence. Only the sentence goes in the summary (a table printed as
+  -- "table: 0x..." reached the caller's one-line answer, measured by the two-process row).
+  local phase_detail = type(status.detail) == 'string' and status.detail
+    or (type(record.detail) == 'string' and record.detail or nil)
+  return {
+    record = status.record == true, state = state, detail = phase_detail,
+    detached = status.detached, operation = status.operation or (record.operation and record.operation.id),
+    accepted_at = status.accepted_at or record.accepted_at, start_problem = status.start_problem,
+    commit = tostring(detail.commit or ''),
+    requester_node_id = tostring(detail.requester and detail.requester.node_id or ''),
+    summary = status.summary,
+  }
+end
+
+-- The node's own binary, by the path the host knows (the same one lua/core/idle_reads.lua uses). Both
+-- fallbacks are named rather than guessed: an install path with no binary is a refusal, not a blank.
+local function node_program()
+  if type(host.runtime_info) == 'function' then
+    local ok, raw = pcall(host.runtime_info)
+    local info = ok and decode(raw) or nil
+    local path = slashes(tostring(info and info.binary_path or ''))
+    if path ~= '' then return path end
+  end
+  local install = slashes(update.install_dir())
+  if install == '' then return '' end
+  return install .. '/' .. update.binary_name()
+end
+
+-- THE DETACHED CHILD: this same product, run as `wa update --accept <id>` through the node's own
+-- operation manager. It is one process, started by the accept and outliving the peer call, and it runs
+-- M.run_accepted below - the same update.run() the inline path runs.
+function M.spawn_accepted(record)
+  local accept = dofile('lua/core/accepted.lua')
+  local program = node_program()
+  if program == '' then
+    return { ok = false, error = 'node_program_unknown',
+      observed = 'this node could not name its own binary, so the deploy could not be started detached' }
+  end
+  local argv = { 'update', '--accept', tostring(record.id) }
+  -- The ledger this process was TOLD to use, never a default the child would resolve for itself - the
+  -- same rule lua/core/idle_reads.lua follows.
+  local db = tostring(host.getenv('WASM_AGENT_DB') or '')
+  if db ~= '' then table.insert(argv, 1, '--db'); table.insert(argv, 2, db) end
+  local started = accept.detach({ root = M.accept_root(), id = record.id, kind = 'remote-update',
+    detail = { commit = record.target_commit, reason = record.reason,
+      requester = { node_id = tostring(record.requester.node_id or ''), name = tostring(record.requester.name or '') } },
+    program = program, args = argv, timeout_seconds = 3600, owner = accept.OWNER })
+  return started
+end
+
+-- THE DETACHED SIDE: `wa update --accept <id>` on the node that accepted the request. It reads the two
+-- records the accepting call left behind, runs the same update.run() the inline path runs, and writes
+-- the same fields - then settles the accept record, which is what a polling caller reads.
+function M.run_accepted(record_id)
+  local id = trim(record_id)
+  local ok_accept, accept = pcall(dofile, 'lua/core/accepted.lua')
+  if not ok_accept or type(accept) ~= 'table' then return { error = 'update_unavailable', detail = 'lua/core/accepted.lua could not be loaded' } end
+  local root = M.accept_root()
+  local record = M.record(id)
+  if not record then
+    -- A CHILD STARTED FOR AN ID THIS NODE CANNOT FIND IS A FAILURE, AND IT SAYS SO (review item a).
+    -- The deploying call writes its record BEFORE it starts this child, so a missing record is not "the
+    -- tail has not run yet" - it is a child whose work does not exist. The accept is settled FAILED here
+    -- so a caller polling it learns that, instead of reading "accepted" forever, and nothing is prepared.
+    -- (This branch used to be pasted from read_status and read a `caller` that does not exist here.)
+    local detail = 'no deploy record names this id on this node, so nothing was prepared'
+    accept.finish({ root = root, id = id, state = 'failed', detail = detail })
+    return { ok = false, error = 'accept_record_missing', id = id, effect = 'none', detail = detail,
+      message = 'the child that prepares this deploy found no record to prepare, so the request failed.',
+      next = "read the accept record and this node's log; nothing was backed up and nothing was queued" }
+  end
+  -- ONCE (review item b): this verb is a claim, and only the caller that wins it runs. `wa update
+  -- --accept <id>` on an id that is running, queued, done or failed answers what it is and starts
+  -- nothing - one request, one deploy, however many times it is asked.
+  -- THE PHASE DECIDES FIRST: an id that is running, queued, done or failed is answered, never run again
+  -- (review item b). The claim below closes the race between two callers that both read "accepted"; this
+  -- check is what makes a SECOND verb after a finished run answer instead of queueing a second deploy.
+  local opened = M.accept_phase(id)
+  if opened.record then
+    local state = tostring(opened.state or '')
+    -- AN ALLOW-LIST, because `unknown` must never read as "go ahead": only an id nobody has claimed yet
+    -- (no state), or one whose work detach() has started (`running`), may run. Everything else - queued,
+    -- done, failed, accepted-and-already-claimed - is answered and starts nothing.
+    local may_run = (state == '' or state == 'accepted' or state == 'running')
+    if not may_run then
+      return { ok = true, already = true, state = state, record = id,
+        detail = tostring(opened.detail or ('this id is already ' .. state)),
+        message = 'this id is already ' .. state .. ' on this node: nothing new was started',
+        next = 'read it back with {action="status", id="' .. id .. '"}' }
+    end
+  end
+  local claim = accept.claim_running({ root = root, id = id })
+  if claim.ok ~= true and claim.error then
+    -- A CLAIM THAT COULD NOT BE MADE IS NOT A CLAIM THAT WAS LOST (Fable's review of a+b). With mkdir
+    -- unanswered this node cannot prove the run has not already happened, and answering "already" would
+    -- leave the caller polling "accepted" until its deadline for a run nobody started. So the accept is
+    -- settled FAILED with the reason, and the answer says nothing ran.
+    local detail = tostring(claim.error) .. (claim.observed and (' - ' .. tostring(claim.observed)) or '')
+    accept.finish({ root = root, id = id, state = 'failed', detail = 'the one-run claim could not be made: ' .. detail })
+    return { ok = false, error = tostring(claim.error), id = id, record = id, effect = 'none', detail = detail,
+      message = 'this node could not prove this deploy had not already run, so nothing was started and the request is settled failed.',
+      next = 'check that the records directory ' .. root .. ' is writable by this node, then ask again' }
+  end
+  if claim.ok ~= true then
+    local phase = M.accept_phase(id)
+    local state = tostring(phase.state or record.state or 'accepted')
+    return { ok = true, already = true, state = state, record = id,
+      detail = tostring(claim.detail or ('this id is already ' .. state)),
+      message = 'this id is already ' .. state .. ' on this node: nothing new was started',
+      next = 'read it back with {action="status", id="' .. id .. '"}' }
+  end
+  accept.finish({ root = root, id = id, state = 'running', detail = 'preparing the deploy on this node (backup, then the sentinel request)' })
+  local options = { skip_source_sync = true, expected_commit = tostring(record.target_commit or ''),
+    reason = tostring(record.reason or ''), signed_request = true,
+    -- THE OPERATOR'S OVERRIDE CROSSES THIS BOUNDARY OR IT DOES NOT EXIST (the same rule O3 wrote into
+    -- the other doors): an accept that dropped `forced` would have the tail queue an ordinary deploy, and
+    -- deploy.sh would refuse it on the node's own pin one step later with the reason lost.
+    force = record.forced == true }
+  local session = trim(record.requester and record.requester.session)
+  if session ~= '' then options.session_id = session end
+  -- The same seam install_dir/sentinel_dir travel by on the inline path (M.facts_options, set by a
+  -- fixture and never by the module): the detached side must be told which install it is preparing, or a
+  -- test's child would read this machine's real one.
+  for key, value in pairs(M.facts_options or {}) do options[key] = value end
+  local ran, verdict = pcall(update.run, options)
+  local detail, state
+  if not ran then
+    state = 'failed'
+    detail = 'the deploy could not be prepared on this node: ' .. tostring(verdict)
+  elseif verdict == nil then
+    state, detail = 'failed', 'update.run answered nothing'
+  elseif verdict.ok ~= true or verdict.status ~= 'queue' then
+    state = 'failed'
+    detail = tostring(verdict.error or verdict.status or 'update_refused')
+      .. (verdict.observed and (' - ' .. tostring(verdict.observed)) or '')
+    record.state, record.outcome = tostring(verdict.status or 'refused'), 'refused'
+  else
+    state = 'done'
+    detail = "queued: this node's own Sentinel performs the deploy under its existing rules (not installed yet)"
+    record.state = 'queued'
+    record.door = 'deploy'
+    record.request_path = tostring(verdict.request or '')
+    record.sentinel_request_id = request_id_of(record.request_path)
+    record.sentinel = tostring(verdict.sentinel or '')
+    if verdict.backup then record.backup = verdict.backup end
+    if record.accept then record.accept.detached = true end
+  end
+  record.detail = detail
+  if state == 'failed' then
+    record.state = record.state or 'failed'
+    record.outcome = record.outcome or 'failed'
+  end
+  write_record(record)
+  audit(state == 'failed' and 'refused' or 'admitted', record, detail)
+  accept.finish({ root = root, id = id, state = state, detail = detail,
+    result = { request = record.request_path, sentinel_request_id = record.sentinel_request_id } })
+  return { ok = state ~= 'failed', state = record.state, detail = detail, record = id,
+    request = record.request_path }
 end
 
 -- One record, as the master reads it. The first time an outcome is known it is written into the
@@ -850,6 +1204,28 @@ function M.read_status(args, caller)
       note = 'a remote update record is readable by the node that asked for it' }
   end
   local outcome = outcome_of(record)
+  -- A REFUSED DEPLOY IS NOT "QUEUED" (found by scripts/test-accept-two-process.lua): outcome_of answers
+  -- `queued` for a record whose install it cannot see, and a request the node REFUSED - origin/main
+  -- unavailable, tree dirty, sentinel stopped - stayed `queued` for as long as anyone asked, which is the
+  -- same lie as reporting a deadline as a refusal, pointing the other way. The record's own outcome is
+  -- the evidence, and it is reported as failed with the peer's reason.
+  if (tostring(record.outcome or '') == 'refused' or tostring(record.state or '') == 'refused')
+    and outcome.state ~= 'installed' and outcome.state ~= 'failed' then
+    outcome.state = 'failed'
+    outcome.refused = true
+    outcome.detail = tostring(record.detail or record.state or 'refused')
+  end
+  -- WHILE THE DETACHED TAIL RUNS, THE RECORD SAYS WHAT IT IS DOING. outcome_of answers "queued" for a
+  -- request whose deploy has not been handed over yet; the accept record knows whether this node has
+  -- started (running) or is still preparing (accepted), which is the answer a caller polls for.
+  if tostring(record.state or '') == 'accepted' and record.outcome == nil and outcome.state == 'queued' then
+    local phase = M.accept_phase(id)
+    if phase.record and phase.state then
+      outcome.state = phase.state
+      outcome.detail = phase.detail or outcome.detail
+      outcome.detached = phase.detached
+    end
+  end
   local reply = {
     ok = true, record = id, kind = record.kind, commit = record.target_commit,
     state = outcome.state, detail = outcome.detail,
@@ -860,9 +1236,15 @@ function M.read_status(args, caller)
     contains_target = outcome.contains_target == true,
     server = record.server,
   }
+  -- SETTLE THE STATE TOO (update-requests-settle, Fable 26/11). This block already wrote the OUTCOME - and left
+  -- `state` at `queued` forever, which is why openclaw held 78 records saying queued about installs that worked: a
+  -- reader of the FILE (the cut's wait) reads `state`, and `installed` had no writer at all. The state is now what
+  -- the install proved, and the time it finished under the name a reader asks for.
   if (outcome.state == 'installed' or outcome.state == 'failed' or outcome.state == 'silent') and record.outcome == nil then
+    record.state = outcome.state
     record.outcome = outcome.state
     record.settled_at = math.floor(host.now())
+    record.finished_at = record.settled_at
     record.installed_commit = outcome.installed_commit
     record.detail = outcome.detail
     write_record(record)
@@ -873,6 +1255,75 @@ end
 
 -- What this node would do, without doing it: the facts a master needs before it asks (or that a
 -- test needs to see). Read-only.
+-- THE SWEEP (update-requests-settle, Fable 26/11): a request no install will ever serve is CLOSED with a NAMED
+-- reason, never left `queued` forever. It deletes NOTHING - a closed record is a record with a state and a reason,
+-- and it stays readable - and it is idempotent: a second run closes nothing.
+--
+--   superseded_by <id>   a NEWER request from the same requester exists, so this one will never be served
+--   expired              nothing served it within the age (default 24 h: "no request older than a day says queued")
+--
+-- What it does NOT touch: a record that is installed/failed/refused/silent (settled already), and one that is
+-- younger than the age and still the newest its requester made.
+--
+--   M.sweep({ max_age_seconds = 86400, dry_run = true })  -> what it would close, closes nothing
+function M.sweep(opts)
+  opts = opts or {}
+  local max_age = tonumber(opts.max_age_seconds) or 86400
+  local now = math.floor(host.now())
+  local listing = shell('ls -1t ' .. quote(M.dir()) .. ' 2>/dev/null')
+  local closed, kept, scanned = {}, {}, 0
+  local seen_by_node = {}
+  local names = {}
+  for name in tostring(listing and listing.stdout or ''):gmatch('[^\r\n]+') do
+    if name:match('%.json$') then names[#names + 1] = name end
+  end
+  -- NEWEST FIRST BY THE RECORD'S OWN requested_at, not by file mtime: three records written in the same second have
+  -- no useful mtime order, and the row caught it (a superseded record was chosen as the survivor).
+  local ordered = {}
+  for _, name in ipairs(names) do
+    local id = trim((tostring(name):gsub('%.json$', '')))
+    local record = M.record(id)
+    if record then ordered[#ordered + 1] = { id = id, requested = tonumber(record.requested_at or 0) or 0 } end
+  end
+  table.sort(ordered, function(a, b) return a.requested > b.requested end)
+  for _, entry in ipairs(ordered) do
+    local id = entry.id
+    local record = M.record(id)
+    if record then
+      scanned = scanned + 1
+      local node = tostring(record.requester and record.requester.node_id or '')
+      local state = tostring(record.state or '')
+      if state == 'queued' then
+        local requested = tonumber(record.requested_at or 0) or 0
+        local reason
+        if node ~= '' and seen_by_node[node] then
+          reason = 'superseded_by ' .. seen_by_node[node]
+        elseif requested > 0 and (now - requested) > max_age then
+          reason = 'expired'
+        end
+        if reason then
+          closed[#closed + 1] = { id = id, reason = reason, age_seconds = requested > 0 and (now - requested) or nil }
+          if not opts.dry_run then
+            record.closed_reason = reason
+            record.closed_at = now
+            record.state = reason:match('^superseded_by') and 'superseded' or 'expired'
+            record.detail = tostring(record.detail or '') .. (record.detail and ' | ' or '') .. 'closed: ' .. reason
+            write_record(record)
+            audit('closed', record, reason)
+          end
+        else
+          kept[#kept + 1] = id
+        end
+      else
+        kept[#kept + 1] = id
+      end
+      if node ~= '' and not seen_by_node[node] then seen_by_node[node] = id end
+    end
+  end
+  return { ok = true, scanned = scanned, closed = closed, kept = #kept, dry_run = opts.dry_run == true,
+    max_age_seconds = max_age }
+end
+
 function M.check(args, caller)
   local author = nodes.author_of(caller)
   if not author then return { error = 'forbidden_role', effect = 'none' } end
@@ -974,6 +1425,9 @@ end
 function M.summary(reply)
   if type(reply) ~= 'table' then return 'no answer from the peer' end
   if reply.error then
+    -- A REFUSAL THAT KNOWS ITS ONE LINE SAYS IT (D1, 25/11): the release node's refusal carries the exact
+    -- command in reply.message, and prose about what a release is would only push it off the line.
+    if reply.one_line and type(reply.message) == 'string' and trim(reply.message) ~= '' then return trim(reply.message) end
     local detail = tostring(reply.observed or reply.message or '')
     return string.format('%s %s%s%s', tostring(reply.node or 'peer'), tostring(reply.error),
       detail ~= '' and (': ' .. detail) or '',
@@ -986,6 +1440,20 @@ function M.summary(reply)
   if reply.detail and reply.detail ~= '' then parts[#parts + 1] = tostring(reply.detail) end
   if reply.installed_commit and reply.installed_commit ~= '' and state ~= 'installed' then parts[#parts + 1] = 'installed ' .. tostring(reply.installed_commit) end
   return table.concat(parts, '; ')
+end
+
+-- The refusal's fix, unless the line already carries it. An answer that says the same command twice is
+-- not one line, and the operator reads the same sentence twice for nothing.
+function M.next_line(reply)
+  if type(reply) ~= 'table' then return nil end
+  local fix = trim(reply.next)
+  if fix == '' then return nil end
+  -- The line the caller will print: reply.summary when the reply carries one, else the sentence
+  -- M.summary builds from it (a refusal straight out of admit() has no summary field yet).
+  local line = trim(reply.summary)
+  if line == '' then line = M.summary(reply) end
+  if line:find(fix, 1, true) then return nil end
+  return fix
 end
 
 -- Ask a peer to update itself. One signed call; the peer answers with the record id and the
@@ -1092,8 +1560,46 @@ function M.request(call, selector, options)
   local mode = trim(options.mode)
   if mode ~= '' and mode ~= 'tree' then args.mode = mode end
   if options.rollback == true then args.rollback = true end
+  -- THE ID THE WHOLE REQUEST IS KNOWN BY (item 2). The master names it and remembers it BEFORE the call,
+  -- so a deadline that expires mid-flight still leaves a name to read back on both sides - and a retry
+  -- that reuses it cannot start a second update on the node.
+  local request_id = trim(options.id)
+  if request_id == '' then request_id = host.uuid() end
+  args.id = request_id
+  remember(request_id, { node = tostring(selector), selector = tostring(selector), state = 'sent',
+    commit = trim(options.commit), session = trim(options.session), requested_at = math.floor(host.now()),
+    requested_by = 'this node' })
   local reply = call(selector, M.CAPABILITY, args)
-  if type(reply) ~= 'table' then return { ok = false, error = 'remote_answer_unreadable', node = tostring(selector) } end
+  if type(reply) ~= 'table' then return { ok = false, error = 'remote_answer_unreadable', node = tostring(selector), id = request_id } end
+  if reply.not_known_yet == true or tostring(reply.error or '') == 'not_known_yet' then
+    -- NOT A REFUSAL (item 2). The deadline expired before that node answered, and whether the request
+    -- ran is not known: the answer says exactly that, keeps the id, and names the read-back. MEASURED
+    -- 24/11: two `wa update work` runs were reported as `remote_refused ... layer node` this way, while
+    -- the node went on working for another 66 s.
+    remember(request_id, { state = 'unknown', not_known_yet = true, reason = tostring(reply.reason or '') })
+    return { ok = false, error = 'not_known_yet', not_known_yet = true, refused = false, state = 'unknown',
+      id = request_id, node = reply.node or tostring(selector), reason = reply.reason, layer = reply.layer,
+      retryable = reply.retryable == true,
+      message = tostring(reply.message or 'the deadline passed before that node answered'),
+      summary = string.format('NOT KNOWN YET: %s did not answer inside the deadline; whether it accepted the request is unknown, and it was NOT refused.', tostring(reply.node or selector)),
+      next = 'read it back: wa update ' .. tostring(selector) .. ' --status --id ' .. tostring(request_id) }
+  end
+  -- THE ONE LINE FOR A RELEASE-INSTALLED NODE (mission release-node-updates, D1, 25/11). A peer with no tree
+  -- refuses an ordinary commit request with no_runtime_tree, and the node that has the most to say about it -
+  -- one installed from the published v0.1.1 bundle - cannot be changed any more: its own sentence is three
+  -- lines of prose that names mode="release" and no command at all. The coordinator holds the two things that
+  -- sentence needs (the selector the operator used, and the commit they asked for), so the fix is stated HERE,
+  -- in one line, whatever the peer's build answers. The peer's own words are NOT dropped: they stay in
+  -- observed, and the new line is message/summary. Only a caller that named no mode gets it: a --binary or
+  -- --release request has already said which door it wants.
+  if tostring(reply.error or '') == 'no_runtime_tree' and trim(options.commit) ~= ''
+    and (trim(options.mode) == '' or trim(options.mode) == 'tree') then
+    local command = 'wa update ' .. tostring(selector) .. ' --release --commit ' .. trim(options.commit)
+    reply.one_line = true
+    reply.message = tostring(selector) .. ' is installed from a release, not a checkout: move it with: ' .. command
+    reply.next = command
+    reply.summary = reply.message
+  end
   local record_id = tostring(reply.record or reply.audit_id or '')
   if record_id ~= '' then
     remember(record_id, {
@@ -1207,6 +1713,126 @@ function M.schedule_followup(session, node, reply, in_seconds)
   return scheduled
 end
 
+-- ---- following one remote update ----------------------------------------------------------------
+--
+-- `wa update <node>` does not return after asking (Fable/Victor, 24/11, slice 1). The person who typed it
+-- reads the peer's own answer until it settles, with the time it took - the same rule as the local form,
+-- and the same reason: a command that prints one line and stops has told nobody whether the install is
+-- still going, stuck, or dead. The peer's `status` action already answers queued/running/installed/failed/
+-- silent from its own durable files (`outcome_of`), so NOTHING NEW CROSSES THE BOUNDARY: this is a loop
+-- over a call that already exists.
+--
+-- The poll is SPACED (10 s). A fabric call every second for ten minutes is a relay storm, and this tree
+-- has already paid for one (19/11): a terminal command is not entitled to a node's whole attention.
+M.REMOTE_POLL = 10
+M.REMOTE_HEARTBEAT = 60
+M.REMOTE_DETACHED = "detached: the install continues on %s; re-attach with wa update %s --follow"
+-- THE BOUND THE FOLLOW KEEPS TO (mission release-node-updates, D3, 25/11). A follow with no bound is a
+-- command that can never come back: `wa update <node>` passed neither o.polls nor o.seconds, so a node that
+-- stopped answering left the terminal waiting for ever, and the only way out was Ctrl-C - which says nothing
+-- about what happened. One hour, because a deploy that BUILDS can legitimately run that long (measured: the
+-- 101 s backup alone, and a cold build of minutes to tens of minutes); past it the follow says so, names the
+-- re-attach command, and exits non-zero - unknown is not yes.
+M.REMOTE_FOLLOW_BOUND = 3600
+-- The duration in the answer's own words, one function for the follow line and the bound's sentence.
+function M.elapsed(seconds)
+  local s = math.max(0, math.floor(tonumber(seconds) or 0))
+  if s >= 3600 then return string.format('%dh%02dm', math.floor(s / 3600), math.floor(s / 60) % 60) end
+  if s >= 60 then return string.format('%dm%02ds', math.floor(s / 60), s % 60) end
+  return s .. 's'
+end
+-- NO ANSWER YET, AND STILL RUNNING: an answer that is not an answer. nodes.remote_call answers a relay
+-- deadline with {error="remote_error", detail=..., not_known_yet=true, state="unknown"} (lua/core/nodes.lua
+-- :1786-1800) and M.status passes that through unchanged - the request is still running on that node, which
+-- is the one thing the caller must not be told to stop watching. A refusal is the node's own word and still
+-- ends the follow.
+function M.not_an_answer(reply)
+  if type(reply) ~= 'table' then return true end
+  if reply.not_known_yet == true then return true end
+  if tostring(reply.error or '') == "remote_answer_unreadable" then return true end
+  return reply.error ~= nil and trim(reply.state) == "unknown"
+end
+
+-- `call` and the seams (`out`, `clock`, `sleep`, `poll`, `polls`, `seconds`) are parameters for the same
+-- reason as `event_ledger.follow`'s: a test drives the loop without a node, a port or a wall clock.
+function M.follow_remote(call, selector, id, options)
+  local o = type(options) == 'table' and options or {}
+  local out = o.out or function(line) print(line) end
+  local clock = o.clock or function() return tonumber(host.now and host.now() or os.time()) or os.time() end
+  local pause = o.sleep or function(seconds)
+    if host.sleep then host.sleep(math.max(1, math.floor(seconds * 1000))) end
+  end
+  local poll = tonumber(o.poll) or M.REMOTE_POLL
+  local started = clock()
+  local last_state, last_at, rounds, printed = nil, nil, 0, 0
+  local function elapsed(seconds)
+    local s = math.max(0, math.floor(tonumber(seconds) or 0))
+    if s >= 3600 then return string.format('%dh%02dm', math.floor(s / 3600), math.floor(s / 60) % 60) end
+    if s >= 60 then return string.format('%dm%02ds', math.floor(s / 60), s % 60) end
+    return s .. 's'
+  end
+  while true do
+    local now = clock()
+    local reply = M.status(call, selector, { id = id, session = o.session })
+    if type(reply) ~= 'table' then return { ok = false, state = 'unreadable', seconds = now - started, printed = printed } end
+    -- AN UNREADABLE ANSWER IS NOT A STATE (D3). This loop used to end on it, printing "unknown - node_no_answer"
+    -- at 0 s: the peer had accepted the request and was working on it, and the operator was told to stop
+    -- watching. It is "no answer yet", the poll continues, and the bound above is what ends it.
+    local unreadable = M.not_an_answer(reply)
+    local state = trim(reply.state)
+    if unreadable then state = 'no_answer' end
+    if state == '' then state = reply.error and 'refused' or 'queued' end
+    local label = tostring(reply.node or selector)
+    local detail = trim(reply.detail)
+    if detail == '' then detail = trim(reply.error) end
+    if state ~= last_state or not last_at or (now - last_at) >= M.REMOTE_HEARTBEAT then
+      local body
+      if state == 'installed' then
+        local commit = tostring(reply.installed_commit or reply.commit or ''):sub(1, 12)
+        if reply.installed_with_problems == true then
+          -- NEVER A CLEAN 'installed' FOR EXIT 3, and never 'FAILED' either: the node serves the new build and the
+          -- deploy did not finish its job.
+          local n = tonumber(reply.problems or 0) or 0
+          body = 'installed ' .. commit .. ', with ' .. tostring(n) .. ' problem(s): '
+            .. (detail ~= '' and detail or '(no detail recorded)') .. ' on ' .. label
+        else
+          body = 'installed ' .. commit .. ' on ' .. label
+        end
+      elseif state == 'failed' then
+        body = 'FAILED on ' .. label .. (detail ~= '' and (': ' .. detail) or '')
+      elseif state == 'no_answer' then
+        -- "NO ANSWER YET", never "refused": the relay's deadline is not the node's word, and the request it
+        -- carries is still running there.
+        body = label .. ': no answer yet' .. (detail ~= '' and (' \226\128\148 ' .. detail) or '')
+      elseif state == 'silent' then
+        -- "NO ANSWER", not "SILENT": the peer did not report, and the word has to say what is missing rather
+        -- than describe a sound (Fable 24/11, D).
+        body = 'NO ANSWER from ' .. label .. (detail ~= '' and (': ' .. detail) or '')
+      else
+        body = label .. ': ' .. state .. (detail ~= '' and (' \226\128\148 ' .. detail) or '')
+      end
+      out(body .. ' \194\183 ' .. elapsed(now - started))
+      printed = printed + 1
+      last_state, last_at = state, now
+    end
+    if state == 'installed' or state == 'failed' or state == 'silent' then
+      return { ok = state == 'installed' and reply.installed_with_problems ~= true, state = state, reply = reply,
+        seconds = now - started, rounds = rounds, printed = printed }
+    end
+    if reply.error and not unreadable then
+      return { ok = false, state = 'refused', reply = reply, seconds = now - started, rounds = rounds, printed = printed }
+    end
+    rounds = rounds + 1
+    local bound = tonumber(o.seconds)
+    if not bound and not o.polls then bound = M.REMOTE_FOLLOW_BOUND end
+    if (o.polls and rounds >= o.polls) or (bound and (now - started) >= bound) then
+      return { ok = false, state = state, unknown = true, timed_out = true, reply = reply,
+        seconds = now - started, rounds = rounds, printed = printed }
+    end
+    pause(poll)
+  end
+end
+
 -- What the peer would do, without asking it to do it. Read-only on both sides: one signed call whose
 -- handler (`M.check`) gathers facts and writes nothing.
 function M.inspect(call, selector, options)
@@ -1255,6 +1881,11 @@ function M.cli(argv)
       else options.await = value end
       index = index + 2
     elseif flag == '--status' or flag == '--watch' then options.status = true; index = index + 1
+    -- Follow by itself (Fable/Victor, 24/11, slice 1): `--detach` asks and returns, `--follow` attaches to
+    -- the newest record without asking for anything, and with neither `wa update <node>` waits for the
+    -- node's own answer and prints it with the time it took.
+    elseif flag == '--detach' then options.detach = true; index = index + 1
+    elseif flag == '--follow' then options.follow = true; index = index + 1
     elseif flag == '--commit' or flag == '--id' or flag == '--reason' or flag == '--session' or flag == '--node' then
       local key = flag:sub(3)
       local value = argv[index + 1]
@@ -1267,6 +1898,8 @@ function M.cli(argv)
     elseif flag == '--help' or flag == '-h' then
       print('wa update <node> [--commit <sha>] [--binary|--tree|--release] [--rendezvous] [--reason <text>] [--session <id>] [--json]')
       print('wa update <node> --status [--id <record>] [--json]')
+      print('wa update <node> [--follow|--detach]  asks, then follows the node\'s own answer until it settles')
+      print('  --follow   attach to the newest record without asking again; --detach asks and returns')
       print('wa update <node> --rollback   put back the pair that node\'s last install replaced, and PIN it there')
       print('wa update <node> --to <sha>   move it to that commit on purpose, and PIN it there')
       print('wa update <node> --pin [--commit <sha>] [--bytes <sha256>]   record a pin only; nothing is deployed')
@@ -1366,12 +1999,18 @@ function M.cli(argv)
         summary = 'pinned ' .. tostring(selector) .. ': ' .. tostring(written.summary) }
     end
   elseif options.status then reply = M.status(nodes.remote_call, selector, options)
+  -- `--follow` ASKS FOR NOTHING: it reads the newest record this caller asked for, and the loop below
+  -- waits on it. A second request would be a second install.
+  elseif options.follow then reply = M.status(nodes.remote_call, selector, options)
   else reply = M.request(nodes.remote_call, selector, options) end
   if as_json then
     print(json.encode(reply))
   elseif reply.error then
     print(M.summary(reply))
-    if reply.next then print('next: ' .. tostring(reply.next)) end
+    -- THE FIX IS PRINTED ONCE (D1, 25/11): a one-line refusal already carries the command, and saying it
+    -- again under "next:" is the same sentence twice.
+    local fix = M.next_line(reply)
+    if fix then print('next: ' .. fix) end
   elseif options.status then
     if reply.notice and reply.notice_text then print(reply.notice_text) end
     print(M.summary(reply))
@@ -1391,7 +2030,44 @@ function M.cli(argv)
   end
   if reply.error then return 1 end
   if options.status and reply.state == 'failed' then return 1 end
+  -- FOLLOW BY ITSELF (slice 1, Fable/Victor 24/11). One command, and it says what happened:
+  --   * `--detach`: the line printed above names the one command that re-attaches, and this returns;
+  --   * `--follow`: attach to the newest record and wait on it (nothing is asked for);
+  --   * neither: a request was just written, so wait on THAT record;
+  --   * `--json` or `--status` or a pin verb: one answer, unchanged - an agent parses those, and a
+  --     command whose output shape a caller depends on does not start printing lines it did not print.
+  if not as_json and not options.pin and not options.unpin then
+    local attach = nil
+    if options.follow then
+      if reply.state == 'installed' or reply.state == 'failed' or reply.state == 'silent' then return reply.state == 'installed' and 0 or 1 end
+      attach = reply.record or ''
+    elseif not options.status and not options.detach and reply.ok ~= false then
+      attach = reply.record or ''
+    end
+    if options.detach and reply.record then
+      print(string.format(M.REMOTE_DETACHED, tostring(selector), tostring(selector)))
+    end
+    if attach ~= nil and not options.detach then
+      -- THE BOUND IS NAMED HERE, ONCE (D3, 25/11): a follow that can never come back is not a follow. The loop
+      -- polls through a relay deadline ("no answer yet") and stops at this bound, printing what to type to
+      -- re-attach instead of a state it does not have - and exits non-zero, because unknown is not yes.
+      local result = M.follow_remote(nodes.remote_call, selector, attach,
+        { session = options.session, seconds = M.REMOTE_FOLLOW_BOUND })
+      if result.timed_out then
+        print(string.format('%s: no answer yet after %s - the request is still that node\'s; re-attach with: wa update %s --follow',
+          tostring(selector), M.elapsed(M.REMOTE_FOLLOW_BOUND), tostring(selector)))
+      end
+      return result.ok == true and 0 or 1
+    end
+  end
   return 0
 end
 
+
+
+-- THE DECISION IS REACHABLE FROM A TEST (25/11, Fable fix 3): `outcome_of` is the function that decides whether a
+-- settled request reads as installed, and it was local to this file, so the one-line condition change that makes an
+-- install-with-problems on the WRONG commit report `unknown` could only be proved by reading it. The seam names
+-- it for scripts/test-remote-update.lua, which drives it against a real fixture install and sentinel dir.
+M._outcome_of = outcome_of
 return M

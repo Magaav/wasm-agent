@@ -6,11 +6,27 @@ function wa_binding_tick() return dofile('lua/vendor/json.lua').encode(binding.t
 -- lanes run on different threads.
 function wa_binding_serve(raw) return dofile('lua/vendor/json.lua').encode(binding.serve(raw)) end
 local json = dofile("lua/vendor/json.lua")
+-- THE ONE WAY A LUA MODULE IS LOADED (law 18). `reload.require` reads WASM_AGENT_LUA_ROOT first and
+-- falls back to the binary, which is what the rest of lua/core uses; this file uses it too instead of
+-- keeping a second answer of its own.
+local reload = dofile("lua/core/reload.lua")
 local memory = dofile("lua/core/memory.lua")
 local changeset = dofile("lua/core/changeset.lua")
 local provider = dofile("lua/core/provider.lua")
 local windowlib = dofile("lua/core/model_window.lua")
 local agentlib = dofile("lua/core/agent.lua")
+-- The files a peer command changed, for the caller that draws them (mission run-images-two-node,
+-- item 5): the same module lua/core/tools.lua snapshots around a local command, so one change reads the
+-- same whichever machine ran it.
+local bash_changes = dofile("lua/core/bash_changes.lua")
+-- WHERE A PEER'S CALL RUNS ON THIS NODE (mission remote-bash-runs-in-the-project): the one resolver for
+-- the caller's project, its own mapping and this node's disk. lua/core/tools.lua sends the directory the
+-- caller means; this side decides, because only this side can see its own filesystem.
+local project_map = dofile("lua/core/project_map.lua")
+-- The two capabilities that RUN a command somewhere, so they are the two a caller's project can choose a
+-- directory for. A table, not a chain of comparisons in the dispatch below: scripts/test-node-dispatch-wiring.lua
+-- reads that dispatch as source and finds a branch by the text of its own comparison.
+local CWD_PROJECT_CAPABILITIES = { bash = true, operation = true }
 local users = dofile("lua/core/users.lua")
 local toolslib = dofile("lua/core/tools.lua")
 local nodeslib = dofile("lua/core/nodes.lua")
@@ -1149,7 +1165,7 @@ local function adopted_result(id, author, caller, settled_state)
     session_id = adopt_session(caller) }
   local out = type(settled_state) == "table" and settled_state or nil
   if out == nil then
-    local state = toolslib.dispatch(memory, "operation", { action = "status", id = id }, "master", ctx)
+    local state = toolslib.dispatch(memory, "operation", { action = "status", id = id, wait_ms = 0 }, "master", ctx)
     out = type(state) == "table" and state or {}
   end
   -- A STREAM READ IN FULL HERE IS NOT "OMITTED". tools.lua's list/await pruning marks a body as omitted
@@ -1291,7 +1307,7 @@ local function adopted_open(caller, author)
         local pause = 200
         local deadline = (tonumber(host.monotonic_ms and host.monotonic_ms() or 0) or 0) + 2000
         repeat
-          local state = toolslib.dispatch(memory, "operation", { action = "status", id = id }, "master", ctx)
+          local state = toolslib.dispatch(memory, "operation", { action = "status", id = id, wait_ms = 0 }, "master", ctx)
           if type(state) == "table" then
             local name = tostring(state.state or "")
             if state.cancelled == true or name == "cancelled" or state.settled == true then stopped = true end
@@ -1317,10 +1333,38 @@ local function adopted_open(caller, author)
   return open, nil, reaped
 end
 
-local function adopt_bash(args, caller, author)
+-- The list a caller that draws rows receives: path, line counts, and whether the file was created or
+-- deleted. The same five names lua/core/tools.lua sends for a local command, and no text at all.
+local function adopted_changes(watched, answer)
+  if watched == nil or type(answer) ~= "table" or answer.error ~= nil then return nil end
+  local files, refused = bash_changes.changed(watched)
+  if (not files or #files == 0) and (not refused or #refused == 0) then return nil end
+  local summary = {}
+  for _, item in ipairs(files or {}) do
+    local added, removed = changeset.line_delta(item.before_text or "", item.after_text or "")
+    summary[#summary + 1] = { path = item.path, added = added, removed = removed,
+      created = (item.before_text or "") == "", deleted = item.deleted == true }
+  end
+  for _, item in ipairs(refused or {}) do
+    summary[#summary + 1] = { path = item.path, refused = tostring(item.why or "unreadable") }
+  end
+  answer.changes = summary
+  return summary
+end
+
+local function adopt_bash(args, caller, author, request)
   local budget = math.max(1000, math.floor(tonumber(args.budget_ms) or 0))
   local command = type(args.command) == "string" and args.command or ""
   if command == "" then return { error = "command_required", effect = "none" } end
+  -- THE FIELD'S RULE TRAVELS WITH THE FIELD (mission adoption-carries-every-field). Adoption is the one
+  -- path that REWRITES a caller's field - timeout_seconds is clamped to this node's ceiling below - so a
+  -- value the local call refuses has to be refused HERE, before the clamp turns it into a number the caller
+  -- never asked for. Measured on bd37681f with budget_ms: `timeout_seconds = 0` ran under the 900 s ceiling
+  -- where the same call without budget_ms answered invalid_timeout_seconds, and `stdin = 5` ran the command
+  -- where it answered invalid_stdin. The rule itself is lua/core/tools.lua's field_refusal - the one `bash`
+  -- and `operation start` ask too - so the adoption path cannot drift from them.
+  local field_problem = toolslib.field_refusal(args)
+  if field_problem then return field_problem end
   -- budget_ms is the caller's word about how long IT may wait, never a field of the operation tool:
   -- the command is started with what the caller asked for and nothing invented.
   -- The ceiling this node gives an adopted command, whatever the caller asked for, and the number the
@@ -1351,18 +1395,55 @@ local function adopt_bash(args, caller, author)
   local properties = type(declared) == "table" and type(declared.properties) == "table" and declared.properties or {}
   local start = { action = "start", command = command, cwd = args.cwd, timeout_seconds = seconds,
     background = true }
+  -- The directory's provenance, when this node resolved it itself (project_map / project_path, see
+  -- wa_peer_dispatch) or an older caller stated its own name for it: lua/core/tools.lua launch_cwd reads it
+  -- as the operation record's cwd_source, so the receipt says WHICH rule chose the directory.
+  if type(args.cwd_source) == "string" and args.cwd_source ~= "" then start.cwd_source = args.cwd_source end
   for key, value in pairs(args) do
-    if key ~= "budget_ms" and key ~= "command" and key ~= "cwd" and key ~= "timeout_seconds" then
+    -- cwd_project and cwd_source are the CALLER's word about where the call runs, read by wa_peer_dispatch
+    -- below and never fields of the tool being run - cwd_source travels to start on its own line after the
+    -- loop. Measured on 4b1b3d31a: without this, a peer bash carrying cwd_source was REFUSED as
+    -- peer_bash_field_not_adoptable and ran nothing, which is how the old caller_session path died.
+    if key ~= "budget_ms" and key ~= "command" and key ~= "cwd" and key ~= "timeout_seconds"
+        and key ~= "cwd_source" and key ~= "cwd_project" then
       if properties[key] ~= nil then
         start[key] = value
       else
-        return { error = "peer_bash_field_not_adoptable", field = tostring(key), effect = "none",
-          carried = (function() local list = {}; for name in pairs(properties) do list[#list + 1] = tostring(name) end; table.sort(list); return list end)(),
-          note = "this node's adoption path (budget_ms) cannot carry `" .. tostring(key)
-            .. "` into the supervised operation, so the call is refused rather than run without it; send the "
-            .. "same call without budget_ms, or declare the field on the operation tool's own schema." }
+        -- AN UNKNOWN FIELD NAMES ITSELF, THE FIELDS THAT WOULD HAVE BEEN TAKEN, AND THE NEAREST ONE
+        -- (refusals-that-help (k)). Measured: `tools.remote` bash with `time_seconds` was refused with 'a check
+        -- on what the node applied did not hold: peer bash field not adoptable' and the fix 'read detail, then
+        -- re-read the state' - naming neither the field nor the field the caller meant. The nearest name comes
+        -- from the schema validator's own helper, so 'q' -> 'query' stays one rule (law 18).
+        local list = {}
+        for name in pairs(properties) do list[#list + 1] = tostring(name) end
+        table.sort(list)
+        -- FOUND THROUGH THE SHARED LOADER ONLY (law 18/19, post-landing read of cf870be7): this file used to
+        -- `pcall(dofile, 'lua/core/json_contract.lua')`, a path relative to the process's cwd, and a node whose
+        -- cwd is not the lua root lost `nearest` to the swallowed pcall. The answer is not a private loader
+        -- here - a second answer to "how is a module loaded" - but the loader the rest of lua/core uses.
+        local contract = reload.require('lua/core/json_contract.lua')
+        local nearest = type(contract) == 'table' and type(contract.nearest_name) == 'function'
+          and contract.nearest_name(tostring(key), properties) or nil
+        -- ONE SENTENCE, IN ONE PLACE (post-landing read of q#92): the refusal used to say the same thing in
+        -- `message`, `fix` and `note`, three times the bytes for one fact. The sentence lives in `fix`, which
+        -- is the field a caller (and this tree's own refusal table) reads for what to do next.
+        local sentence = 'unknown field ' .. tostring(key) .. '; accepted fields are '
+          .. table.concat(list, ', ') .. (nearest and ('; nearest: ' .. tostring(nearest)) or '')
+        return { error = 'peer_bash_field_not_adoptable', field = tostring(key), nearest = nearest,
+          effect = 'none', carried = list, fix = sentence }
       end
     end
+  end
+  -- THE FILES THIS COMMAND CHANGES, ASKED FOR BY THE CALLER (mission run-images-two-node, item 5). A peer
+  -- command is ADOPTED here - supervised as this node's own operation - so it never passes the bash branch
+  -- of lua/core/tools.lua where a local command's change list is computed. A caller that draws rows
+  -- (record_change, the same word a write or edit uses) asked for the list; the snapshot is taken around
+  -- the operation exactly as lua/core/bash_changes.lua documents, and only the paths and their line counts
+  -- travel back - never a file's text. A command that outlives this call's hold answers no list: the
+  -- snapshot belongs to the window this call observed, and nothing is claimed about the rest.
+  local watched = nil
+  if type(request) == "table" and request.record_change == true then
+    watched = bash_changes.before(args.cwd)
   end
   local started = wa_peer_dispatch("operation", start, caller, author)
   local id = type(started) == "table" and tostring(started.operation_id or "") or ""
@@ -1392,6 +1473,7 @@ local function adopt_bash(args, caller, author)
       -- A command that fitted the budget answers its own result, and the reap this call performed (if
       -- any) still travels with it: the fact belongs to the CALL, not to the shape of its answer.
       local settled_answer = adopted_result(id, author, caller, state)
+      adopted_changes(watched, settled_answer)
       if #reaped > 0 then
         settled_answer.reaped = reaped
         settled_answer.reaped_note = "an earlier adopted command of yours outlived the ceiling this node "
@@ -1401,12 +1483,16 @@ local function adopt_bash(args, caller, author)
     end
     if state.error ~= nil then break end
   end
+  -- EVERY STATUS READ HERE IS A LOOK, NOT A WAIT (wait_ms = 0): since 4e9d31da0 (28/11) a status of a running
+  -- operation waits on the owner's budget by default - right for a model's look, wrong for this loop, which
+  -- paces itself and must hand back a handle at the caller's budget_ms (scripts/test-remote-call-bound.lua).
   -- THE LAST WORD IS A STATUS READ, never an assumption: a command that settled while this call looked
   -- (or before it asked) answers its own result, exactly as the synchronous path did. Only a command that
   -- is STILL RUNNING is adopted below.
-  local final = toolslib.dispatch(memory, "operation", { action = "status", id = id }, "master", ctx)
+  local final = toolslib.dispatch(memory, "operation", { action = "status", id = id, wait_ms = 0 }, "master", ctx)
   if type(final) == "table" and (final.settled == true or tostring(final.state or "") == "settled") then
     local final_answer = adopted_result(id, author, caller, final)
+    adopted_changes(watched, final_answer)
     if #reaped > 0 then
       final_answer.reaped = reaped
       final_answer.reaped_note = "an earlier adopted command of yours outlived the ceiling this node gave "
@@ -1430,7 +1516,7 @@ local function adopt_bash(args, caller, author)
     local pause = 200
     local seen = "running"
     for _ = 1, 5 do
-      local state = toolslib.dispatch(memory, "operation", { action = "status", id = id }, "master", ctx)
+      local state = toolslib.dispatch(memory, "operation", { action = "status", id = id, wait_ms = 0 }, "master", ctx)
       if type(state) == "table" then
         seen = tostring(state.state or "running")
         if state.settled == true or seen == "cancelled" or state.cancelled == true then
@@ -1568,6 +1654,18 @@ local function node_capability(capability, args, caller, request)
     -- a master receives the model's words about the harness with third-party text stripped, never a
     -- transcript. A read in every sense: the ledger is opened for SELECT and nothing is written.
     return dofile("lua/core/turnfeed.lua").serve(args)
+  elseif capability == "fetch_chunk" then
+    -- One branch per capability (scripts/test-node-dispatch-wiring.lua reads each name's own return).
+    return dofile("lua/core/remote_transfer.lua").serve_fetch(args)
+  elseif capability == "put_chunk" then
+    -- ONE transfer between nodes (lua/core/remote_transfer.lua, mission files-move-between-nodes):
+    -- one PIECE per signed call. `fetch_chunk` reads from this node and `put_chunk` writes to it, and
+    -- each runs the guard of the tool it stands for - secret_guard's `read` and `write` names, the
+    -- same check `tools.dispatch` runs for those tools - so a transfer can reach nothing a read or a
+    -- write could not. The pieces are graded by the mesh as `read` and as `control` (MESH_VERBS), the
+    -- size and piece ceilings are THIS node's policy, and the file only appears after this node
+    -- recomputes its whole sha256 and renames it (host.rename_file refuses an existing target).
+    return dofile("lua/core/remote_transfer.lua").serve_put(args)
   elseif capability == "capabilities" then
     -- What THIS node accepts for the role the verified caller holds (item 7 of the node-ops round):
     -- a peer reported capabilities = [] to every caller because the field was never filled. The work
@@ -1655,13 +1753,53 @@ function wa_peer_dispatch(capability, args, caller, author, request)
   -- at once, and a batch is read-only on the wire. This sits in THIS function - the one seam both the
   -- relay's own dispatch (node_capability's fallthrough) and a test can reach - so what is checked is
   -- what runs.
+  -- WHERE THIS CALL RUNS ON THIS NODE (mission remote-bash-runs-in-the-project, points 2 and 4).
+  -- cwd_project is the directory the CALLER means, and it is a path on the caller's machine: it is not a
+  -- directory HERE just because it is one there. An explicit cwd is the caller's own answer and is used as
+  -- given; otherwise the one resolver decides against this node's own disk - this node's mapping of that
+  -- project, the same path when it exists here, else this node's own default directory - with effective_cwd
+  -- and cwd_source saying which answered, and cwd_note naming both fixes when neither did.
+  -- It sits above the adoption branch because adoption forwards this call to operation start, and a caller's
+  -- project field is not a field of that tool.
+  local cwd_note
+  if CWD_PROJECT_CAPABILITIES[capability] and type(args) == "table"
+      and type(args.cwd_project) == "string" and args.cwd_project ~= "" then
+    local wanted = args.cwd_project
+    local copy = {}
+    for key, value in pairs(args) do if key ~= "cwd_project" then copy[key] = value end end
+    args = copy
+    if args.cwd == nil or args.cwd == "" then
+      local resolved = project_map.resolve(wanted) or {}
+      if type(resolved.cwd) == "string" and resolved.cwd ~= "" then
+        args.cwd, args.cwd_source = resolved.cwd, resolved.source
+      else
+        -- NOTHING IS INVENTED AND NOTHING IS SILENT: the call runs in this node's own directory, which is
+        -- what a peer without the project has, and the answer says so and names the two ways to fix it. A
+        -- refusal here would refuse every remote command sent from inside a project - including the ones
+        -- that have nothing to do with a project - and point 2 of the brief asks for this node's default.
+        cwd_note = { note = resolved.note or project_map.note(wanted), fix = project_map.fix(wanted) }
+      end
+    end
+  end
+  -- Every answer this function produces passes here, so the note cannot be lost on one shape (a settled
+  -- command, an adopted handle, an operation receipt) and appear on another.
+  local function answered(value)
+    if cwd_note and type(value) == "table" and value.error == nil then
+      -- The sentence names the directory itself, so no field echoes it: a key that only half the shapes
+      -- carry (a command answer is slimmed, an operation receipt is not) would read as "unknown" on the
+      -- other half, and unknown is not empty.
+      value.cwd_note = cwd_note.note
+      if value.fix == nil then value.fix = cwd_note.fix end
+    end
+    return value
+  end
   if capability == "bash" and type(args) == "table" and tonumber(args.budget_ms) then
-    return adopt_bash(args, caller, author)
+    return answered(adopt_bash(args, caller, author, request))
   end
   -- The caller's role, not a hard-coded one: `verify_peer` proved it is a master, and passing
   -- the proof through means a future caller that is not a master cannot inherit these tools by
   -- accident - it would have to be granted, not merely un-refused.
-  return toolslib.dispatch(memory, capability, args, users.normalize(caller.role), {
+  return answered(toolslib.dispatch(memory, capability, args, users.normalize(caller.role), {
     user_id = author,
     node_id = nodeslib.node_name(),
     peer_call = true,
@@ -1673,7 +1811,7 @@ function wa_peer_dispatch(capability, args, caller, author, request)
     -- from, since a peer cannot say what someone else's session was shown.
     read_pages = type(request) == "table" and request.read_pages or nil,
     record_change = type(request) == "table" and request.record_change == true or nil,
-  })
+  }))
 end
 
 -- A verified call's answer is signed by this node over the caller's request signature and the reply
@@ -1705,8 +1843,13 @@ end
 -- Without one the legacy list is the whole rule, unchanged.
 local MESH_VERBS = {
   read = { read = true, ls = true, grep = true, sessions = true, session = true,
-    search_messages = true, recall = true, status = true, health = true, turns = true },
+    search_messages = true, recall = true, status = true, health = true, turns = true,
+    -- A transfer's reading half is a read with a byte offset, and nothing else: it is graded where
+    -- `read` is, so a read-only grant covers it and a control grant is not needed to take a file.
+    fetch_chunk = true },
   control = { bash = true, write = true, edit = true, shell = true, chat = true, client = true,
+    -- The writing half of a transfer is a write, graded with it.
+    put_chunk = true,
     set_role = true, set_model = true, set_model_less = true, set_provider = true, subagent = true, spell_save = true,
     spell_run = true, access = true, services = true },
 }
@@ -1854,6 +1997,12 @@ local MANAGED_CAPABILITIES = { status=true, set_role=true, read=true, write=true
   -- asks a peer for - without it every peer reported capabilities = [] whatever it could do.
   capabilities=true,
   operation=true,
+  -- The two halves of ONE transfer between nodes (lua/core/remote_transfer.lua, mission
+  -- files-move-between-nodes): `fetch_chunk` serves a bounded piece of a path this node holds and
+  -- `put_chunk` receives one. `fetch_chunk` is graded `read` and `put_chunk` `control` in MESH_VERBS,
+  -- and each runs the same guard the read/write tool runs, so admitting these names admits nothing a
+  -- read or a write on this node does not already allow. Masters only, like every name above.
+  fetch_chunk=true, put_chunk=true,
   -- The speech queue's worker path (docs/QUEUE.md "Phase 2"). An enrolled worker may take,
   -- heartbeat and settle a job; it cannot enqueue, requeue or read another job's audio.
   stt=true,
@@ -2463,6 +2612,7 @@ function wa_sync_tick()
           kind = "command", owner = "backup-periodic", background = true }))
         local answer = launched and (json.decode(receipt) or {}) or {}
         if answer.operation_id then
+          backup_mod.mark_started(answer.operation_id)
           host.log("backup: periodic snapshot started as operation " .. tostring(answer.operation_id))
         else
           host.log("backup: periodic snapshot could not start: " .. tostring(answer.error or receipt))

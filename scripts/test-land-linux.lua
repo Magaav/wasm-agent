@@ -51,7 +51,8 @@ for index = (position.deploy or 0) + 1, (position.linux or 0) - 1 do
 end
 eq(table.concat(between_ring_and_channel, ","), "canaries",
   "the channel step comes after the deploy, and only a step that does not move main may sit between them")
-eq(position.linux, (position.report or 0) - 1, "and the report is still last")
+eq(position.report, #land.STEPS, "and the report is still the last step")
+eq(position.fresh, (position.linux or 0) + 1, "with the install proof - the step right after the channel - between them")
 ok(position.publish ~= nil and position.deploy ~= nil, "both neighbours exist")
 eq(land.EVENT_STEP.linux, "linux-channel", "its ledger row has a name of its own")
 eq(land.version_tag("0.1.0"), "v0.1.0", "the channel tag IS the product version (Victor, 22/11)")

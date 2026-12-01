@@ -38,7 +38,23 @@ h.check(type(report) == 'table' and report.ok == true, 'undo', 'the undo refused
 h.check(host.read_file(demo) == 'one\ntwo\nthree\n', 'undo', 'the file does not hold its previous text again')
 
 h.stage('readback')
+-- A second /undo is an ANSWER, not a refusal: every file already holds its previous text, so there is
+-- nothing to put back (mission undo-polish - the base answered `refused (version_moved)`, which reads like
+-- something broke).
 local again = undo.run({ session_id = sid, memory = memory, changeset = changeset, nodes = nodes })
-h.check(type(again) == 'table' and again.ok == false and again.category == 'version_moved', 'readback',
-  'a second undo did not refuse by name: ' .. tostring(json.encode(again)))
+h.check(type(again) == 'table' and again.ok == false and again.category == 'nothing_to_undo', 'readback',
+  'a second undo did not answer nothing_to_undo: ' .. tostring(json.encode(again)))
+h.check(tostring(again.lines[1] or ''):find('already put back', 1, true) ~= nil, 'readback',
+  'and did not say the change is already put back: ' .. tostring(again.lines and again.lines[1]))
+
+h.stage('redo')
+-- The way back, through the same door shape: the change is applied again, and a second redo is an answer.
+local forward = undo.redo({ session_id = sid, memory = memory, changeset = changeset, nodes = nodes })
+h.check(type(forward) == 'table' and forward.ok == true, 'redo',
+  'the redo refused: ' .. tostring(json.encode(forward)))
+h.check(host.read_file(demo) == 'one\nTWO\nthree\n', 'redo', 'the file does not hold the change again')
+local forward_twice = undo.redo({ session_id = sid, memory = memory, changeset = changeset, nodes = nodes })
+h.check(type(forward_twice) == 'table' and forward_twice.ok == false
+  and forward_twice.category == 'nothing_to_undo', 'redo',
+  'a second redo did not answer nothing_to_undo: ' .. tostring(json.encode(forward_twice)))
 h.ok()

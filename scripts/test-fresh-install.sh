@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# Fixture suite for `scripts/verify-fresh-install.sh` - the release's install proof.
+#
+# WHY THIS ROW EXISTS (Fable 22/11, Victor 23/11): the prover is what makes "a release installs its own published
+# bundle" a fact rather than a paragraph, so its own refusals have to be proven OFFLINE, before a real cut pays
+# for them. This row builds a whole PUBLIC CHANNEL out of local files - the index, the front door's core and the
+# libs it sources, the trusted keys that travel with the core, two signed bundles, and a previous release to
+# upgrade from - points the prover at it with --base file://DIR, and checks every line it answers.
+#
+# WHAT IT PROVES: the three proofs on a good channel (fresh and upgrade proved, the arm64 and desktop lines as
+# NAMED not_proved), the transcript that carries the signature and the installer pin, the updater's own --check,
+# and the refusals: a malformed index entry, a foreign schema, an unparseable index, an unreachable index, a commit
+# the channel does not publish, a tampered bundle member, a release with no signature beside it, and a core whose
+# hash is not the entry's installer pin. Every failing case also proves the scratch directory is KEPT.
+#
+# The bundle's binaries are THIS NODE'S OWN wa (WA_BIN, or wa on PATH): bootstrap.sh asks the candidate to report
+# its own build and refuses a bundle whose bytes name another commit, so a stand-in would prove nothing. The two
+# fixture releases therefore carry the same binary and differ in tag, manifest and a member - which exercises the
+# update path, not a commit transition (a second real commit's binary does not exist on a test machine).
+#
+#   WA_BIN=/path/to/wa bash scripts/test-fresh-install.sh
+set -o pipefail
+# A NAMED SKIP, never a silent pass: the prover installs and runs a LINUX ELF bundle, so a host that is not Linux
+# cannot prove anything here - and a row that quietly passed on such a host would say the proof had been made.
+if [ "$(uname -s)" != Linux ]; then
+  printf 'SKIP: the install proof runs a Linux bundle; this host is %s\n' "$(uname -s)"
+  exit 0
+fi
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+PROVER="$ROOT/scripts/verify-fresh-install.sh"
+tmpdir="$TMPDIR"; [ -n "$tmpdir" ] || tmpdir=/tmp
+T=$(mktemp -d "$tmpdir/wa-fresh-install-test.XXXXXX") || { printf 'FAIL tmpdir_unavailable: cannot create a temp dir under %s\n' "$tmpdir" >&2; exit 1; }
+trap 'rm -rf "$T"' EXIT
+# A TMPDIR on a noexec mount makes every "the candidate runs" check a false failure (31/10: a 256M noexec /tmp
+# produced 13 confusing FAILs and no clue). Refuse by name, with the remedy.
+if ! ( cp /bin/true "$T/.exec-probe" && "$T/.exec-probe" ) >/dev/null 2>&1; then
+  printf 'FAIL tmpdir_noexec: %s cannot execute a file; set TMPDIR to a normal filesystem (not a noexec mount)\n' "$T" >&2
+  exit 1
+fi
+rm -f "$T/.exec-probe"
+# The installer writes its config under WASM_AGENT_HOME when set, and this row hands the prover a scratch HOME of
+# its own: the operator's store must not be reachable through the environment.
+unset WASM_AGENT_HOME WA_INSTALL_DIR WA_INSTALL_BASE WA_INSTALL_REF WA_LINUX_RELEASE_INDEX_URL
+pass=0; failed=0
+ok()  { pass=$((pass+1)); printf 'ok   %s\n' "$1"; }
+bad() { failed=$((failed+1)); printf 'FAIL %s\n' "$1"; if [ -n "$2" ]; then printf '%s\n' "$2" | tail -8 | sed 's/^/     /'; fi; }
+
+# ---- the binary a bundle carries, and the target this machine installs -----------------------------------
+BIN="$WA_BIN"
+[ -n "$BIN" ] || BIN="$(command -v wa 2>/dev/null)"
+[ -n "$BIN" ] && [ -x "$BIN" ] || { printf 'FAIL wa_binary_missing: set WA_BIN to a wa binary (fast.sh exports it)\n' >&2; exit 1; }
+INFO="$(cd "$T" && "$BIN" --build-info 2>/dev/null)" || INFO=""
+COMMIT="$(printf '%s\n' "$INFO" | sed -n 's/^commit=//p' | head -1)"
+case "$COMMIT" in
+  [0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;;
+  *) printf 'FAIL wa_binary_cannot_name_its_build: %s answered no commit from --build-info; a bundle built around it would prove nothing\n' "$BIN" >&2; exit 1 ;;
+esac
+[ "$(printf '%s' "$COMMIT" | wc -c | tr -d ' ')" = 40 ] || { printf 'FAIL wa_binary_commit_not_full: --build-info answered %s\n' "$COMMIT" >&2; exit 1; }
+SHORT="$(printf '%.12s' "$COMMIT")"
+case "$(uname -m)" in
+  aarch64|arm64) TARGET=aarch64-unknown-linux-musl ;;
+  *) TARGET=x86_64-unknown-linux-musl ;;
+esac
+NODEV=24.22.1
+SENTINEL="$(dirname "$BIN")/wa-sentinel"
+[ -x "$SENTINEL" ] || SENTINEL=""
+
+# ---- one signed release ---------------------------------------------------------------------------------
+# mkbundle <dir> <wa_version> [member] -> the archive beside <dir> plus its manifest sha, on stdout
+mkbundle() {
+  local dir="$1" version="$2" tamper="$3"
+  mkdir -p "$dir/ui" "$dir/scripts/linux" || return 1
+  cp "$BIN" "$dir/wa" || return 1
+  if [ -n "$SENTINEL" ]; then cp "$SENTINEL" "$dir/wa-sentinel"; else cp "$BIN" "$dir/wa-sentinel"; fi || return 1
+  printf '<html>fixture ui %s</html>\n' "$version" > "$dir/ui/index.html" || return 1
+  # THE UPDATER travels in the bundle, which is what makes the upgrade proof possible: the installed node updates
+  # itself with the bytes it was installed with.
+  cp "$ROOT/scripts/install.sh" "$dir/scripts/install.sh" || return 1
+  chmod +x "$dir/scripts/install.sh" || return 1
+  ( cd "$dir" && find . -type f ! -name files.sha256 -printf '%P\n' | LC_ALL=C sort | while read -r f; do sha256sum -- "$f"; done ) > "$dir/files.sha256" || return 1
+  printf 'schema=wa-linux-bundle/1\nsource_commit=%s\ntarget_triple=%s\nnode_version=%s\nwa_version=%s\nfiles_sha256=%s\n' \
+    "$COMMIT" "$TARGET" "$NODEV" "$version" "$(sha256sum "$dir/files.sha256" | cut -d' ' -f1)" > "$dir/bundle.manifest" || return 1
+  [ "$tamper" = member ] && printf 'tampered after the sums were taken\n' >> "$dir/ui/index.html"
+  tar -C "$(dirname "$dir")" -czf "$dir.tar.gz" "$(basename "$dir")" || return 1
+  sha256sum "$dir/bundle.manifest" | cut -d' ' -f1
+}
+
+# ---- the channel a fresh machine reads ----------------------------------------------------------------
+# mkbase <root> -> the front door's own layout: <root>/main and <root>/<commit> hold what scripts/install.sh
+# fetches (the index, the core, the libs it sources and the trusted keys that travel with it).
+mkbase() {
+  local root="$1" ref
+  for ref in main "$COMMIT"; do
+    mkdir -p "$root/$ref/releases" "$root/$ref/scripts/linux" "$root/$ref/scripts/lib" "$root/$ref/config" || return 1
+    cp "$ROOT/scripts/linux/bootstrap.sh" "$root/$ref/scripts/linux/bootstrap.sh" || return 1
+    cp "$ROOT/scripts/lib/release-signing.sh" "$ROOT/scripts/lib/release_verify.py" \
+       "$ROOT/scripts/lib/install-record.sh" "$ROOT/scripts/lib/node-pins.sh" "$root/$ref/scripts/lib/" || return 1
+    # THE KEYS TRAVEL WITH THE CORE, which is exactly what v0.1.0-alpha.16 forgot: without this file a fresh
+    # machine has no trusted key and every install is refused.
+    cp "$ROOT/tests/fixtures/release-sign/keys.txt" "$root/$ref/config/release-keys.txt" || return 1
+  done
+}
+entry() { # TAG MANIFEST ARCHIVE SIZE PIN -> one index entry
+  printf '{"tag":"%s","commit":"%s","commit_short":"%s","target":"%s","arch":"x64","manifest_sha256":"%s","url":"file://%s","size":%s,"node_version":"%s","built_utc":"2026-11-23T00:00:00Z","installer_sha256":"%s"}' \
+    "$1" "$COMMIT" "$SHORT" "$TARGET" "$2" "$3" "$4" "$NODEV" "$5"
+}
+write_index() { # ROOT NEW_ENTRY PREV_ENTRY
+  printf '{\n  "schema": "wasm-agent-linux-release-index",\n  "schema_version": 1,\n  "notes": "newest first",\n  "releases": [\n    %s,\n    %s\n  ]\n}\n' "$2" "$3" > "$1/main/releases/index-linux.json"
+}
+testsize() { wc -c < "$1" | tr -d ' '; }
+
+# ---- the prover, run on one fixture channel -----------------------------------------------------------
+run_proof() { # BASE_ROOT CASE EXTRA... -> stdout+stderr in $out, status in $rc
+  local root="$1" case_name="$2"; shift 2
+  out=$(bash "$PROVER" --commit "$COMMIT" --base "file://$root" --ref main --root "$T/scratch-$case_name" --timeout 300 "$@" 2>&1)
+  rc=$?
+}
+
+# ---- 1. a good channel: three proofs, five lines, and a scratch directory that is cleaned up -------------
+NEW_DIR="$T/new"; PREV_DIR="$T/prev"
+NEW_MANIFEST="$(mkbundle "$NEW_DIR" "0.1.1-fixture")" || { printf 'FAIL fixture_bundle_failed: could not build the fixture bundle\n' >&2; exit 1; }
+PREV_MANIFEST="$(mkbundle "$PREV_DIR" "0.1.0-fixture")" || { printf 'FAIL fixture_bundle_failed: could not build the previous bundle\n' >&2; exit 1; }
+mkdir -p "$T/rel-new" "$T/rel-prev"
+cp "$NEW_DIR.tar.gz" "$T/rel-new/wa-linux-$SHORT.tar.gz"
+cp "$PREV_DIR.tar.gz" "$T/rel-prev/wa-linux-$SHORT.tar.gz"
+python3 "$ROOT/scripts/lib/release-fixture-sign.py" "$T/rel-new" --key A >/dev/null 2>&1 || { printf 'FAIL fixture_signing_failed: the new release was not signed\n' >&2; exit 1; }
+python3 "$ROOT/scripts/lib/release-fixture-sign.py" "$T/rel-prev" --key A >/dev/null 2>&1 || { printf 'FAIL fixture_signing_failed: the previous release was not signed\n' >&2; exit 1; }
+mkbase "$T/base" || { printf 'FAIL fixture_channel_failed: could not build the fixture channel\n' >&2; exit 1; }
+PIN="$(sha256sum "$T/base/$COMMIT/scripts/linux/bootstrap.sh" | cut -d' ' -f1)"
+write_index "$T/base" \
+  "$(entry "v0.1.1-fixture" "$NEW_MANIFEST" "$T/rel-new/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-new/wa-linux-$SHORT.tar.gz")" "$PIN")" \
+  "$(entry "v0.1.0-fixture" "$PREV_MANIFEST" "$T/rel-prev/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-prev/wa-linux-$SHORT.tar.gz")" "$PIN")"
+
+out=$(bash "$PROVER" --help 2>&1); rc=$?
+[ "$rc" = 0 ] && printf '%s' "$out" | grep -q -- '--commit' && ok '--help prints the usage and exits 0' || bad 'usage' "$out"
+
+contains() { printf '%s\n' "$out" | grep -qF -- "$1"; }
+run_proof "$T/base" good
+[ "$rc" = 0 ] && ok 'the good channel is proved end to end (exit 0)' || bad 'the good channel was not proved' "$out"
+contains "$(printf 'proof\tfresh\t%s\tproved' "$TARGET")" \
+  && ok 'the fresh install is a proved line, tab separated, with its target' || bad 'the fresh proof line' "$out"
+contains "$(printf 'proof\tupgrade\t%s\tproved' "$TARGET")" \
+  && ok 'the upgrade from the previous published bundle is proved' || bad 'the upgrade proof line' "$out"
+contains "$(printf 'proof\taarch64\taarch64-unknown-linux-musl\tnot_proved')" \
+  && ok 'the arm64 proof is a NAMED not_proved line (this fixture publishes no arm64 bundle)' || bad 'the aarch64 line' "$out"
+contains "no aarch64" && ok 'and it says why: the channel publishes no arm64 entry for this commit' || bad 'the aarch64 reason' "$out"
+contains "$(printf 'proof\tmacos\t-\tnot_proved')" && ok 'macOS is one not_proved line, never implied coverage' || bad 'the macOS line' "$out"
+contains "$(printf 'proof\twindows\t-\tnot_proved')" && ok 'Windows is the other' || bad 'the Windows line' "$out"
+contains "proved 2, not proved 3" && ok 'the verdict counts them: two proved, three not proved' || bad 'the verdict line' "$out"
+contains 'is signed (release-signing-' && ok 'the transcript shows the release signature being verified' || bad 'the signature line' "$out"
+contains 'pinned by the index entry' && ok 'and the core being checked against the entry installer pin' || bad 'the installer pin line' "$out"
+contains 'wa update --check -> current' && ok 'the updater beside the binary answers --check with current' || bad 'the updater check' "$out"
+contains '/health answered ok:true' && ok 'the installed node answered /health' || bad 'the health line' "$out"
+if contains 'scratch kept'; then bad 'a successful run kept its scratch directory' "$out"; else ok 'a successful run removed its scratch directory'; fi
+
+# ---- 2. the two opt-outs are named, never silent --------------------------------------------------------
+run_proof "$T/base" skip --no-aarch64 --no-upgrade
+[ "$rc" = 0 ] && ok 'a run that opts out still answers 0' || bad 'the opt-out run' "$out"
+contains "--no-aarch64 was given" && ok 'the arm64 proof says it was skipped, and by which flag' || bad 'the arm64 skip' "$out"
+contains "--no-upgrade was given" && ok 'the upgrade proof says the same' || bad 'the upgrade skip' "$out"
+contains "proved 1, not proved 4" && ok 'and only the fresh install was proved' || bad 'the opt-out verdict' "$out"
+
+# ---- 3. a deliberately broken index entry stops the prover by name --------------------------------------
+cp -a "$T/base" "$T/base-broken-entry"
+python3 - "$T/base-broken-entry/main/releases/index-linux.json" <<'PY'
+import json,sys
+path=sys.argv[1]
+doc=json.load(open(path))
+doc["releases"][0]["manifest_sha256"]="not-a-sha256"
+json.dump(doc,open(path,"w"),indent=1)
+PY
+run_proof "$T/base-broken-entry" broken
+[ "$rc" = 2 ] && ok 'a malformed entry for this commit is exit 2 (nothing could be decided)' || bad 'a malformed entry' "$out"
+printf '%s' "$out" | grep -q 'fresh-install: index_invalid: malformed entry' \
+  && ok 'and it is named index_invalid, quoting the entry it refused' || bad 'the index_invalid refusal' "$out"
+
+cp -a "$T/base" "$T/base-schema"
+printf '{"schema":"something-else","schema_version":1,"releases":[]}\n' > "$T/base-schema/main/releases/index-linux.json"
+run_proof "$T/base-schema" schema
+[ "$rc" = 2 ] && printf '%s' "$out" | grep -q 'index_invalid: schema' && ok 'a foreign schema is refused by name' || bad 'the schema refusal' "$out"
+
+cp -a "$T/base" "$T/base-garbage"
+printf 'not json at all\n' > "$T/base-garbage/main/releases/index-linux.json"
+run_proof "$T/base-garbage" garbage
+[ "$rc" = 2 ] && printf '%s' "$out" | grep -q 'index_invalid: not JSON' && ok 'an unparseable index is refused' || bad 'the garbage index refusal' "$out"
+
+cp -a "$T/base" "$T/base-missing"
+rm -f "$T/base-missing/main/releases/index-linux.json"
+run_proof "$T/base-missing" missing
+[ "$rc" = 2 ] && printf '%s' "$out" | grep -q 'channel_unreachable' && ok 'an index that cannot be fetched is channel_unreachable' || bad 'the unreachable index' "$out"
+
+out=$(bash "$PROVER" --commit 0123456789abcdef0123456789abcdef01234567 --base "file://$T/base" --ref main --root "$T/scratch-other" --timeout 300 2>&1); rc=$?
+[ "$rc" = 1 ] && printf '%s' "$out" | grep -q 'fresh-install: not_published:' \
+  && ok 'a commit the channel does not publish is not_published (exit 1): a fresh machine would install another commit' \
+  || bad 'the not_published refusal' "$out"
+
+# ---- 4. the signature path: a tampered member, a release with no signature, a core the pin does not name ----
+TAMPER_DIR="$T/tamper"
+TAMPER_MANIFEST="$(mkbundle "$TAMPER_DIR" "0.1.1-fixture" member)" || bad 'the tampered fixture could not be built'
+mkdir -p "$T/rel-tamper"; cp "$TAMPER_DIR.tar.gz" "$T/rel-tamper/wa-linux-$SHORT.tar.gz"
+python3 "$ROOT/scripts/lib/release-fixture-sign.py" "$T/rel-tamper" --key A >/dev/null 2>&1
+cp -a "$T/base" "$T/base-tamper"
+write_index "$T/base-tamper" \
+  "$(entry "v0.1.1-fixture" "$TAMPER_MANIFEST" "$T/rel-tamper/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-tamper/wa-linux-$SHORT.tar.gz")" "$PIN")" \
+  "$(entry "v0.1.0-fixture" "$PREV_MANIFEST" "$T/rel-prev/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-prev/wa-linux-$SHORT.tar.gz")" "$PIN")"
+run_proof "$T/base-tamper" tamper
+[ "$rc" = 1 ] && printf '%s' "$out" | grep -q 'fresh-install: install_failed' && ok 'a bundle whose member differs from its files.sha256 fails the install' || bad 'the tampered bundle' "$out"
+printf '%s' "$out" | grep -q 'hash_mismatch' && ok 'and the refusal quotes the core own words (hash_mismatch)' || bad 'the hash_mismatch word' "$out"
+
+cp -a "$T/base" "$T/base-unsigned"
+rm -f "$T/rel-new/SHA256SUMS" "$T/rel-new/SHA256SUMS.sig"
+python3 "$ROOT/scripts/lib/release-fixture-sign.py" "$T/rel-new" --key A --unsigned >/dev/null 2>&1
+run_proof "$T/base-unsigned" unsigned
+[ "$rc" = 1 ] && printf '%s' "$out" | grep -q 'release_unsigned' && ok 'a release with no signature beside it installs nothing (release_unsigned)' || bad 'the unsigned release' "$out"
+python3 "$ROOT/scripts/lib/release-fixture-sign.py" "$T/rel-new" --key A >/dev/null 2>&1
+
+cp -a "$T/base" "$T/base-pin"
+WRONG_PIN=0000000000000000000000000000000000000000000000000000000000000000
+write_index "$T/base-pin" \
+  "$(entry "v0.1.1-fixture" "$NEW_MANIFEST" "$T/rel-new/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-new/wa-linux-$SHORT.tar.gz")" "$WRONG_PIN")" \
+  "$(entry "v0.1.0-fixture" "$PREV_MANIFEST" "$T/rel-prev/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-prev/wa-linux-$SHORT.tar.gz")" "$WRONG_PIN")"
+run_proof "$T/base-pin" pin
+[ "$rc" = 1 ] && printf '%s' "$out" | grep -q 'installer_hash_mismatch' \
+  && ok 'a core whose hash is not the entry installer pin installs nothing (installer_hash_mismatch)' || bad 'the installer pin refusal' "$out"
+[ -d "$T/scratch-pin" ] && ok 'and the failing run kept its scratch directory' || bad 'the kept scratch directory'
+
+if [ "$failed" = 0 ]; then printf '\nfresh-install-test ok (%d checks)\n' "$pass"; else printf '\nfresh-install-test FAILED (%d passed, %d failed)\n' "$pass" "$failed"; fi
+[ "$failed" = 0 ]

@@ -1,18 +1,11 @@
 -- The wave end's installation check.
 --
--- A merged fix is not installed because it was merged. The only process that may replace this node is
--- the sentinel, and what it reads is its drop-box: `<config>/sentinel/requests/<id>.json` - the very
--- file `wa-sentinel request deploy` writes. So when a wave ends - the last child has settled and none
--- is running or queued - this module answers one question, "does this node already run origin/main?",
--- and when it does not, writes that one request file. It never installs, restarts, deploys or runs the
--- sentinel: the request is a question, the answer is `installed.txt` on a later turn, and the wave's
--- own report line says which of the two happened.
---
--- The order of the checks IS the safety property. An active wave, an unreadable install record, an
--- unreadable origin/main, a dirty build tree, an already pending request and a request already written
--- for this wave each end in "nothing was written", and each is named in the line rather than silently
--- doing nothing. The tree is checked before the write because a deploy builds the tree it is given:
--- a dirty one would install something nobody reviewed.
+-- A merged fix is not installed because it was merged. The only process that may replace this node is the
+-- sentinel, and since option D (Fable 30/11) the only thing that asks it is the artifact row: a release-proven
+-- build reaches a node through `deploy-proven`, never from a wave. So when a wave ends this module answers one
+-- question, "does this node already run origin/main?", and when it does not, says the change has landed and is
+-- waiting for a proven build. IT NEVER WRITES A REQUEST: no drop-box file, no install, no restart, no sentinel.
+-- The answer is `installed.txt` on a later turn, satisfied when the installed commit contains the target.
 local json=dofile('lua/vendor/json.lua')
 local output=dofile('lua/core/command_output.lua')
 local M={}
@@ -142,30 +135,6 @@ function M.pending(requests_dir,target)
   return found
 end
 
--- The request file itself: the same fields `wa-sentinel request deploy --reason ...` writes, written
--- through `host.write_file` (temp, fsync, rename) so the watcher never reads a half-written one. No
--- `session` and no `prompt`: nobody is woken for this, because the install is owed to every turn that
--- runs after it, not to one conversation that asked.
-function M.write(requests_dir,target,installed,now)
-  now=now or host.now()
-  local id=string.format('%d-%s',math.floor(now),host.uuid())
-  local request={verb='deploy',
-    reason='wave end: installed '..short(installed)..' is not origin/main '..short(target),
-    queued_at=math.floor(now),target_commit=target}
-  local path=tostring(requests_dir):gsub('[/\\]+$','')..'/'..id..'.json'
-  local text=json.encode(request)..'\n'
-  if not host.write_file(path,text) then return nil,'deploy_request_write_failed' end
-  local back=host.read_file(path)
-  if not back then return nil,'deploy_request_write_unverified' end
-  if host.sha256(back)~=host.sha256(text) then return nil,'deploy_request_write_changed' end
-  local ok,decoded=pcall(json.decode,back)
-  if not ok or type(decoded)~='table' or decoded.verb~='deploy' or not M.same_commit(decoded.target_commit,target)
-      or type(decoded.queued_at)~='number' then
-    return nil,'deploy_request_unreadable'
-  end
-  return {id=id,path=path,text=text,sha256=host.sha256(text),request=request}
-end
-
 local function outcome(state,reason,detail)
   local out={state=state}
   assert(state~='skipped' or type(reason)=='string','wave_deploy_reason_required')
@@ -184,67 +153,26 @@ local function lines(paths)
   return table.concat(shown,', ')
 end
 
--- Decide and, at most once per wave and per target, write the request.
---
--- `input` is gathered by the caller: `active` is the wave's own count of running or queued children,
--- `wave` is the wave id this decision belongs to, `install` holds `installed.txt`, `main` is the
--- canonical checkout a deploy builds from, and `requests` is the sentinel's drop-box. `state` is the
--- durable per-wave record the caller already owns, so running this twice in one wave cannot write two
--- requests - and a crash between the write and the save is still caught, by the pending scan.
+-- Decide; write nothing. `input`: `active` is the wave's own count of running or queued children, `install` holds
+-- `installed.txt`, `main` is the canonical checkout. `state`/`requests` from older callers are carried through
+-- untouched - a request is never written from here (option D item 3).
 function M.ensure(input)
   local state=input.state or {}
   local out
-  -- Nothing may deploy mid-wave. The next finalize decides, and this one says why it did nothing.
   if (input.active or 0)>0 then
-    out=outcome('skipped','wave active');out.active=input.active
-    out.record=state
-    return out
+    out=outcome('skipped','wave active');out.active=input.active;out.record=state;return out
   end
   local installed,why=M.installed(input.install)
-  if not installed then
-    out=outcome('skipped','install record unreadable',why);out.record=state;return out
-  end
+  if not installed then out=outcome('skipped','install record unreadable',why);out.record=state;return out end
   local target,why_target=M.target(input.main)
   if not target then
     out=outcome('skipped','origin/main unreadable',why_target);out.installed=installed;out.record=state;return out
   end
   if M.same_commit(installed,target) then
-    out=outcome('not_needed');out.installed,out.target=installed,target;out.record=state
-    return out
+    out=outcome('not_needed');out.installed,out.target=installed,target;out.record=state;return out
   end
-  local paths,why_dirty=M.dirty(input.main)
-  if not paths then
-    out=outcome('skipped','source status unreadable',why_dirty);out.record=state;return out
-  end
-  if #paths>0 then
-    out=outcome('skipped','source dirty',lines(paths));out.paths=paths;out.record=state
-    return out
-  end
-  -- One request per wave id, even if the wave's end is finalized twice.
-  if input.wave~=nil and state.wave==input.wave and state.request then
-    out=outcome('skipped','already requested this wave',short(state.target or target))
-    out.request=state.request;out.record=state
-    return out
-  end
-  local pending,why_pending=M.pending(input.requests,target)
-  if not pending then
-    out=outcome('skipped','request queue unreadable',why_pending);out.record=state;return out
-  end
-  if #pending>0 then
-    out=outcome('skipped','already pending',short(target));out.request=pending[1].id
-    out.pending=#pending;out.record=state
-    return out
-  end
-  local written,why_write=M.write(input.requests,target,installed,input.now)
-  if not written then
-    out=outcome('skipped','request not written',why_write);out.record=state;return out
-  end
-  state.wave=input.wave;state.target=target;state.installed=installed
-  state.request=written.id;state.path=written.path;state.request_sha256=written.sha256
-  state.at=written.request.queued_at
-  out={state='queued',target=target,installed=installed,request=written.id,path=written.path,
-    line='deploy: queued '..short(target),record=state}
-  return out
+  return {state='waiting_proven',installed=installed,target=target,needs=target,record=state,
+    line='deploy: landed, waiting for a proven build '..short(target)}
 end
 
 -- The one line a wave's report carries about the install.

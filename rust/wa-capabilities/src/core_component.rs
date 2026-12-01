@@ -90,7 +90,7 @@ const SSE_ARGS: usize = 6;
 /// The names the **kernel itself** answers, before the capability registry is consulted.
 ///
 /// They are about the node, not about a capability: there is no native `host.*` C function to forward
-/// them to, so unlike every other name in the bridge they cannot come from `capabilities::REGISTRY`.
+/// them to, so unlike every other name in the bridge they cannot come from `capabilities::registry()`.
 /// They cross the same import with the same value shapes, and `__names` lists them so the guest's
 /// `if host.local_tz then` reads the truth for this kernel.
 ///
@@ -98,6 +98,14 @@ const SSE_ARGS: usize = 6;
 ///   guest cannot work out for itself: wasi-libc has no zone database, so `os.date` in the component
 ///   is UTC while the node it serves is not.
 pub const KERNEL_CALLS: &[&str] = &["local_tz"];
+
+/// Capabilities whose ANSWER cannot cross v1's value shapes (a flat string map at most), left out of `__names`
+/// so a guest reads them as absent and takes the path it keeps for a host without them (29/11). Measured:
+/// `host.sql_rows` (253d666c2) answers a list of row tables; listed, the guest's `lua/core/memory.lua` took
+/// it, and every boot that read the ledger failed with `unsupported_in_component_v1:sql_rows` - all five
+/// core_bridge rows. Unlisted, memory.lua answers the same rows through `sql_query`'s JSON, as
+/// scripts/test-sql-rows.lua proves the two paths agree.
+pub const ANSWER_CANNOT_CROSS: &[&str] = &["sql_rows"];
 
 /// The chunk name the guest's own errors report for [`LOCAL_TZ_LUA`].
 const LOCAL_TZ_NAME: &str = "local_tz";
@@ -626,11 +634,14 @@ impl State {
             Some(_) => return Err("local_tz_invalid_epoch: the epoch must be a whole number of seconds".to_string()),
         };
         let mut answer = self.runtime_clock(epoch)?;
-        let zone = wa_local_tz::zone_id(crate::host::resolved_env("TZ").as_deref());
-        if let Some(id) = zone.id {
+        // The identifier comes from the `tz` component (wa-capabilities/src/tz_component.rs); a node with no
+        // such artifact says so in `zone_source` instead of answering a zone it did not read.
+        let (zone_id, zone_source) = crate::tz_component::zone()
+            .unwrap_or((None, "tz_component_absent".to_string()));
+        if let Some(id) = zone_id {
             answer.push(("zone_id".to_string(), id.into_bytes()));
         }
-        answer.push(("zone_source".to_string(), zone.source.as_bytes().to_vec()));
+        answer.push(("zone_source".to_string(), zone_source.into_bytes()));
         answer.push(("epoch".to_string(), epoch.to_string().into_bytes()));
         Ok(vec![Value::StringMap(answer)])
     }
@@ -836,7 +847,8 @@ impl State {
         match name {
             // The guest's boot: which names `host.*` resolves, the shipping Lua modules, the script.
             "__names" => {
-                let mut names: Vec<&str> = crate::capabilities::REGISTRY.iter().map(|c| c.name).collect();
+                let mut names: Vec<&str> = crate::capabilities::registry().iter().map(|c| c.name)
+                    .filter(|name| !ANSWER_CANNOT_CROSS.contains(name)).collect();
                 // The kernel's own calls cross the same import but have no registry entry (see
                 // `KERNEL_CALLS`); a guest resolves `host.<name>` from this list, so leaving them out
                 // would make `host.local_tz` read as absent in a kernel that answers it.
@@ -864,7 +876,7 @@ impl State {
                 "unsupported_in_component_v1:{name} (the interactive console reader belongs to the CLI; a \
                  --core-component run has no editor to read into)"
             )),
-            _ if !crate::capabilities::REGISTRY.iter().any(|c| c.name == name) => Err(format!("unknown_capability:{name}")),
+            _ if !crate::capabilities::registry().iter().any(|c| c.name == name) => Err(format!("unknown_capability:{name}")),
             _ => self.dispatch(name, args),
         }
     }
@@ -1021,18 +1033,15 @@ pub fn boot_native_state(home: &str, db: &str, args: &[String], embedded: &[(&st
     lua.set_global("EMBEDDED");
     // The native bootstrap, byte for byte (`wa-host/src/main.rs`): a test run must resolve modules the
     // same way, root first and the embedded copy second.
-    const BOOTSTRAP: &str = "LOADED_SOURCES = {}; function dofile(path) \
-         local root = host.getenv('WASM_AGENT_LUA_ROOT'); \
-         if root and root ~= '' then \
-           local text = host.read_file(root .. '/' .. path); \
-           if not text then error('lua_root_unreadable: ' .. root .. '/' .. path) end; \
-           LOADED_SOURCES[path] = host.sha256(text); \
-             return assert(load(text, '@' .. root .. '/' .. path))() \
-         end; \
-         local source = EMBEDDED[path]; \
-         if not source then error('embedded module missing: ' .. tostring(path)) end; \
-         LOADED_SOURCES[path] = host.sha256(source); \
-         return assert(load(source, '@' .. path))() end";
+    // ONE COMPILE PER MODULE PER PROCESS (Fable 28/11, idle-costs-nothing). It used to `load` - parse and
+    // compile - the same file on every call, and the placement tick calls `dofile` for three modules every
+    // two seconds: measured `wa-placement` at 3.73 % of a core on an idle node, ~75 ms of CPU per tick.
+    // The cache is keyed by the module's own TEXT, which is the strongest possible check and the reason hot
+    // reload is untouched: an embedded source cannot change inside a process, and a root-mode file that
+    // changed differs in its text, so it recompiles. The chunk is still CALLED every time, so a module body
+    // that runs per call behaves exactly as before; only the parse and the compile are skipped.
+    // `DOFILE_COMPILES` is the counter a test reads to prove an idle tick compiles nothing.
+    const BOOTSTRAP: &str = r#"LOADED_SOURCES = {}; DOFILE_CHUNKS = {}; DOFILE_COMPILES = 0; DOFILE_HASHES = 0; function dofile(path) local root = host.getenv('WASM_AGENT_LUA_ROOT'); local key, text, name; if root and root ~= '' then key = root .. '/' .. path; text = host.read_file(key); if not text then error('lua_root_unreadable: ' .. key) end; name = '@' .. key else key = path; text = EMBEDDED[path]; if not text then error('embedded module missing: ' .. tostring(path)) end; name = '@' .. path end; local cached = DOFILE_CHUNKS[key]; if cached and cached.text == text then return cached.chunk() end; LOADED_SOURCES[path] = host.sha256(text); DOFILE_HASHES = DOFILE_HASHES + 1; DOFILE_COMPILES = DOFILE_COMPILES + 1; local chunk = assert(load(text, name)); DOFILE_CHUNKS[key] = { text = text, chunk = chunk }; return chunk() end"#;
     lua.do_string(BOOTSTRAP, "bootstrap").map_err(|e| wasmtime::Error::msg(format!("boot_state: {e}")))?;
     lua.own(host as Box<dyn std::any::Any + Send>);
     Ok(lua)
@@ -2115,6 +2124,40 @@ mod tests {
 
     /// The pool a test uses: the real component, a native interpreter per instance (the shipping
     /// boot's shape: registry + own connection + `EMBEDDED`), one slot unless a test says otherwise.
+    /// An idle node's tick must not pay to parse and compile what it already holds (idle-costs-nothing,
+    /// Fable 28/11). The placement thread calls `dofile` for three modules every two seconds: measured
+    /// `wa-placement` at 3.73 % of a core on an idle node, ~75 ms of CPU per tick, most of it `load`.
+    ///
+    /// The body still runs on every call - that is what a caller depends on - and only the parse, the
+    /// compile and the hash are skipped. The second half proves the cache cannot freeze an edit: the
+    /// module's TEXT is the key, so different text compiles again. That is the hot-reload guarantee.
+    #[test]
+    fn a_dofile_compiles_once_until_the_module_changes() {
+        let home = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
+        let home = format!("{home}/wa-dofile-cache-home");
+        let _ = std::fs::create_dir_all(&home);
+        let embedded = [("lua/probe.lua", "PROBE_RUNS = (PROBE_RUNS or 0) + 1; return PROBE_RUNS")];
+        let lua = boot_native_state(&home, ":memory:", &[], &embedded).expect("boot the native state");
+        lua.do_string(
+            "PROBE_RUNS = 0; \
+             local a = dofile('lua/probe.lua'); \
+             local b = dofile('lua/probe.lua'); \
+             local c = dofile('lua/probe.lua'); \
+             assert(a == 1 and b == 2 and c == 3, 'the body must run on every call, got ' .. tostring(a) .. ',' .. tostring(b) .. ',' .. tostring(c)); \
+             assert(DOFILE_COMPILES == 1, 'compiled ' .. tostring(DOFILE_COMPILES) .. ' times for three calls'); \
+             assert(DOFILE_HASHES == 1, 'hashed ' .. tostring(DOFILE_HASHES) .. ' times for three calls')",
+            "three calls, one compile",
+        ).expect("three dofile calls compile once, hash once and run the body three times");
+        // The invalidation: different text is a different key, so the next call compiles again.
+        lua.do_string(
+            "EMBEDDED['lua/probe.lua'] = 'PROBE_RUNS = (PROBE_RUNS or 0) + 100; return PROBE_RUNS'; \
+             local d = dofile('lua/probe.lua'); \
+             assert(d == 103, 'an edited module must run its new body, got ' .. tostring(d)); \
+             assert(DOFILE_COMPILES == 2, 'an edited module must compile again, got ' .. tostring(DOFILE_COMPILES))",
+            "an edited module compiles again",
+        ).expect("edited text recompiles and runs");
+    }
+
     fn pool(max_instances: usize, warm: usize, acquire_timeout: Duration) -> Option<CoreComponentPool> {
         let wasm = std::fs::read(agent_core_wasm()?).expect("read agent-core");
         // A scratch home, not the operator's: the boot reads `~/.wasm-agent/env`, and a test must not
@@ -2368,9 +2411,10 @@ assert(tonumber(later.utc_offset_minutes) ~= nil, 'the host must answer a second
         let (sign, hours, mins) = if minutes < 0 { ("-", -minutes / 60, -minutes % 60) } else { ("+", minutes / 60, minutes % 60) };
         assert_eq!(field("utc_offset"), Some(format!("{sign}{hours:02}:{mins:02}")), "the offset text must be the minutes");
         // The identifier is the OS's, and it is this machine's: the crate reads it, the kernel answers it.
-        let zone = wa_local_tz::zone_id(crate::host::resolved_env("TZ").as_deref());
-        assert_eq!(field("zone_source"), Some(zone.source.to_string()));
-        assert_eq!(field("zone_id"), zone.id);
+        let (zone_id, zone_source) = crate::tz_component::zone()
+            .unwrap_or((None, "tz_component_absent".to_string()));
+        assert_eq!(field("zone_source"), Some(zone_source));
+        assert_eq!(field("zone_id"), zone_id);
         // The abbreviation, when this platform has one, is the C runtime's - a name and not an offset.
         if let Some(zone) = field("zone") {
             assert!(!zone.is_empty(), "an empty zone name is an absence, not a name");
@@ -2397,12 +2441,13 @@ assert(tonumber(later.utc_offset_minutes) ~= nil, 'the host must answer a second
         let native_text = native.call_string("clock_text", &[&CLOCK_EPOCH.to_string()]).expect("the native core reads its clock");
         // The identifier and its source are what the *host* adds; the guest cannot read TZ, /etc/localtime
         // or the Windows key for itself, which is why the call exists at all.
-        let zone = wa_local_tz::zone_id(crate::host::resolved_env("TZ").as_deref());
+        let (zone_id, zone_source) = crate::tz_component::zone()
+            .unwrap_or((None, "tz_component_absent".to_string()));
         let args = vec![
             CLOCK_EPOCH.to_string(),
             native_text.clone(),
-            zone.source.to_string(),
-            zone.id.clone().unwrap_or_else(|| "none".to_string()),
+            zone_source.clone(),
+            zone_id.clone().unwrap_or_else(|| "none".to_string()),
         ];
         let mut lease = pool.acquire().expect("acquire an instance");
         let (report, error) = lease.run_script_outcome(Script::source("local-tz.lua", CLOCK_GUEST), &args).expect("the guest runs");

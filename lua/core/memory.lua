@@ -266,11 +266,8 @@ local function migrate_shape()
 
   -- 3. The stored span kinds move with the readers: a `turn` span is the step (one model call and the
   --    tools it asked for), a `turn_span` is the run, and an `llm` span is a model call.
-  if table_exists("harness_events") then
-    exec("UPDATE harness_events SET kind='step' WHERE kind='turn'")
-    exec("UPDATE harness_events SET kind='run' WHERE kind='turn_span'")
-    exec("UPDATE harness_events SET kind='model_call' WHERE kind='llm'")
-  end
+    --    Moved OUT of this transaction to rename_harness_kinds() below (a data migration is never one full-table
+  --    statement under the write lock).
 
   -- 4. `turn_id` held a *run* in `runs` and `harness_events` (both are given the run's own id), and a -- naming-check: allow (a migration, or a wire key for a peer that has not migrated)
   --    *message* in the full-text index above - which is why this is three renames and not one.
@@ -293,6 +290,13 @@ local function migrate()
   -- exactly as it did before sessions could own one, so this column changes nothing until a
   -- session opts in. See docs/SESSION-FIRST.md.
   add_column("sessions", "worktree", "TEXT NOT NULL DEFAULT ''")
+  -- THE DIRECTORY THE SESSION'S FIRST RUN WAS SERVED FROM (24/11). A session with no worktree still has
+  -- a directory, and before this column the tool layer had none to name: `session_cwd` answered "" and the
+  -- child inherited whatever process happened to serve the turn - the canonical checkout when the NODE
+  -- served it (a resumed session after a deploy pause, a wake, a peer's call). Measured by
+  -- change/worker-write-guard (docs/missions/reports/worker-write-guard.md, section 15). '' keeps the old
+  -- behaviour for a session that never ran, because nothing has been recorded yet.
+  add_column("sessions", "run_cwd", "TEXT NOT NULL DEFAULT ''")
   add_column("sessions", "workspace_required", "INTEGER NOT NULL DEFAULT 0")
   add_column("sessions", "workspace_state", "TEXT NOT NULL DEFAULT 'unbound'")
   add_column("sessions", "workspace_branch", "TEXT NOT NULL DEFAULT ''")
@@ -377,6 +381,53 @@ end
 -- The schema this binary writes. Bump it with any migration a previous binary would misread.
 local SCHEMA_VERSION = 1
 
+-- WHAT THIS BINARY'S SETUP WOULD APPLY, as one number: the schema plus the code that migrates (this file and
+-- telemetry's setup). FNV-1a 64 over their bytes - no host hash is needed and a collision costs one skipped
+-- idempotent migration at worst... which is why the inputs are the whole files: any edit to them re-migrates once.
+local function setup_fingerprint()
+  -- Test seam (scripts/test-memory-setup-once.sh): two builds sharing one store, without building two binaries.
+  local forced = os.getenv("WA_SETUP_FINGERPRINT")
+  if forced and forced ~= "" then return forced end
+  local parts = {}
+  for _, name in ipairs({ "lua/core/schema.sql", "lua/core/memory.lua", "lua/core/telemetry.lua" }) do
+    parts[#parts + 1] = (EMBEDDED and EMBEDDED[name]) or host.read_file(name) or ("missing:" .. name)
+  end
+  local text = table.concat(parts, "\0")
+  local h = -3750763034362895579 -- 0xcbf29ce484222325
+  for i = 1, #text do
+    h = h ~ text:byte(i)
+    h = h * 1099511628211
+  end
+  return string.format("%016x", h)
+end
+M._setup_fingerprint = setup_fingerprint
+
+-- A DATA MIGRATION IS NEVER ONE FULL-TABLE STATEMENT UNDER THE WRITE LOCK (wa-always-opens item 2, 30/11).
+-- The span-kind rename (`turn` -> step, `turn_span` -> run, `llm` -> model_call) ran as three UPDATEs inside setup's
+-- one transaction on every start of every wa process, and `kind` has no index: measured on avell's 2.8 GB store
+-- (774,105 rows), page cache cold, 52.4 s + 11.8 s holding the write lock - what kept Victor out of wa for ~70 s.
+-- Now: done once (meta 'harness_kinds_renamed'); it first ASKS, as a read (a WAL read blocks no writer), whether any
+-- row has an old kind; then writes in rowid chunks of RENAME_CHUNK rows, one short transaction each. Interrupted, it
+-- records nothing, and the next start continues where the rows say (the WHERE skips rows already renamed).
+local RENAME_CHUNK = 2000
+M._rename_chunk = function(n) RENAME_CHUNK = n end
+local function rename_harness_kinds()
+  if not table_exists("harness_events") or meta_get("harness_kinds_renamed") then return end
+  local old = "kind IN ('turn','turn_span','llm')"
+  local first = query("SELECT MIN(rowid) AS lo, MAX(rowid) AS hi FROM harness_events WHERE " .. old)[1] or {}
+  local lo, hi = tonumber(first.lo), tonumber(first.hi)
+  if lo then
+    while lo <= hi do
+      in_transaction(function()
+        exec("UPDATE harness_events SET kind = CASE kind WHEN 'turn' THEN 'step' WHEN 'turn_span' THEN 'run' ELSE 'model_call' END"
+          .. " WHERE rowid >= ? AND rowid < ? AND " .. old, { lo, lo + RENAME_CHUNK })
+      end)
+      lo = lo + RENAME_CHUNK
+    end
+  end
+  in_transaction(function() meta_set("harness_kinds_renamed", host.now()) end)
+end
+
 function M.setup()
   -- Migrations are idempotent but they WRITE. Every interpreter opens its own
   -- connection now, so a second interpreter booting while another holds a write
@@ -391,10 +442,31 @@ function M.setup()
     error(string.format("database_newer_than_binary: schema %d, this binary knows %d - upgrade wa or restore a backup",
       version, SCHEMA_VERSION))
   end
+  -- ALREADY APPLIED: a READ, never the write lock (wa-always-opens item 2, 30/11). Every wa process - the CLI,
+  -- serve, every idle-reads child the TUI starts per tick - ran the whole migration below in one write
+  -- transaction on every start; on a 2.8 GB store with a cold page cache that held the write lock for over a
+  -- minute. When this store already carries this binary's fingerprint, there is nothing to apply.
+  -- One meta row PER fingerprint applied, never one value: two builds share a store (the installed wa and a
+  -- build-tree wa, an old serve and a new CLI, a blue-green swap), and a single value would flip between them and
+  -- re-migrate on every start - exactly while the factory runs.
+  local fingerprint = setup_fingerprint()
+  local applied_key = "setup_applied:" .. fingerprint
+  local function applied() return version == SCHEMA_VERSION and table_exists("meta") and meta_get(applied_key) ~= nil end
+  if applied() then
+    if os.getenv("WA_SETUP_TRACE") == "1" then io.stderr:write("setup: already applied\n") end
+    return
+  end
   -- All of it is one transaction under the write lock: `wa serve` and a CLI `wa` booting together both
   -- ran "check, then ALTER" and one failed on "duplicate column"; a crash mid-way left a half-renamed
   -- database. SQLite DDL is transactional, so now it is all applied or none of it.
   in_transaction(function()
+  -- RE-CHECKED UNDER THE LOCK: two processes starting on a new build both read "absent" above; the second one
+  -- gets the lock after the first committed, sees its row, and applies nothing.
+  if applied() then
+    if os.getenv("WA_SETUP_TRACE") == "1" then io.stderr:write("setup: already applied (seen under the lock)\n") end
+    return
+  end
+  if os.getenv("WA_SETUP_TRACE") == "1" then io.stderr:write("setup: applying " .. fingerprint .. "\n") end
   -- The shape migration runs *before* the schema. `schema.sql` creates `messages`, so a rename that
   -- arrived after it would find the name taken, skip, and strand the old rows in a table nothing reads
   -- any more. Renaming first moves the rows; the schema then fills in whatever a fresh database lacks.
@@ -402,6 +474,7 @@ function M.setup()
   local schema = (EMBEDDED and EMBEDDED["lua/core/schema.sql"]) or host.read_file("lua/core/schema.sql")
   if not schema then error("schema_missing") end
   exec(schema)
+  if os.getenv("WA_SETUP_FAIL_AFTER_SCHEMA") == "1" then error("setup_test_failure: injected after the schema (WA_SETUP_FAIL_AFTER_SCHEMA)") end
 
   -- The journal's vocabulary changed with the rename, and the old log is kept exactly as it was.
   -- Rewriting it would erase which word each entry was written with, and the log is the record of what
@@ -429,7 +502,11 @@ function M.setup()
     if first[1] then M.name_session(row.id, first[1].content or "") end
   end
   exec("PRAGMA user_version=" .. SCHEMA_VERSION)
+  -- Recorded INSIDE the transaction: a migration that fails or is interrupted rolls this back with everything
+  -- else, so the next start retries it.
+  meta_set(applied_key, host.now())
   end)
+  rename_harness_kinds()
   -- The schema is now present on this connection; later interpreters skip the DDL.
   if host.mark_db_ready then host.mark_db_ready() end
 end
@@ -1006,6 +1083,24 @@ function M.set_session_worktree(session_id, path)
   return path
 end
 
+-- The directory this session's runs start in, when it has no worktree. '' means "nothing recorded".
+function M.session_cwd(session_id)
+  local rows = query("SELECT run_cwd FROM sessions WHERE id=?", {session_id})
+  local value = rows[1] and rows[1].run_cwd
+  return type(value) == "string" and value or ""
+end
+
+-- Record it once, at the session's first run: the directory a session is served from is a fact about the
+-- session, not about whichever process serves the next turn. A later call does not overwrite it (the first
+-- answer is the one the user's shell was in); a worktree binding still wins over it in `session_cwd`
+-- (lua/core/tools.lua), because a bound checkout is a stronger statement than a starting directory.
+function M.set_session_cwd(session_id, path)
+  path = tostring(path or "")
+  exec("UPDATE sessions SET run_cwd=? WHERE id=?", {path, session_id})
+  M.journal("session", session_id, M.session(session_id))
+  return path
+end
+
 function M.set_session_mode(session_id, mode)
   mode = (mode == "debug") and "debug" or "default"
   exec("UPDATE sessions SET mode=?, updated_at=? WHERE id=?", {mode, host.now(), session_id})
@@ -1179,6 +1274,31 @@ end
 -- the on-disk format, not an implementation detail to change casually.
 
 local BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+-- Renaming a thread (/sessions, r on a row): the title is the name the reader sees in every list, so it
+-- is the session's own row and nothing else changes. An empty name is refused rather than stored - a
+-- blank title is what an unnamed session already has, and clearing a name a reader typed is not
+-- something a keypress should do quietly.
+function M.rename_session(session_id, title)
+  session_id, title = tostring(session_id or ""), tostring(title or "")
+  title = title:gsub("^%s+", ""):gsub("%s+$", "")
+  if session_id == "" or title == "" then return false end
+  if #title > 200 then title = title:sub(1, 200) end
+  exec("UPDATE sessions SET title = ? WHERE id = ?", { title, session_id })
+  return true
+end
+
+-- The FIRST thing a person said in a thread, for the lists that name an unnamed session by it
+-- (/sessions): one row, the newest query the store has an index for. A thread with no user turn yet is
+-- "" - the caller decides what to show instead.
+function M.first_user_line(session_id)
+  session_id = tostring(session_id or "")
+  if session_id == "" then return "" end
+  local rows = query("SELECT content FROM messages WHERE session_id=? AND role='user' ORDER BY seq ASC LIMIT 1",
+    { session_id }) or {}
+  local row = rows[1]
+  return row and tostring(row.content or "") or ""
+end
 
 function M.base64_decode(text)
   if type(text) ~= "string" or text == "" then return "" end
@@ -1448,7 +1568,9 @@ local TOOL_CALL_COLUMNS="id,seq,session_id,role,tool_call_id,tool_name,tool_call
 -- So a caller that reads rows to REPLAY them says `view='transcript'` and gets the columns it uses.
 -- The two columns are still read by the callers that want them: this is an allow-list for the hot
 -- path, not a change to the row.
-local TRANSCRIPT_COLUMNS="id,seq,session_id,role,content,images,tool_calls,tool_call_id,tool_name,tokens,ms,ok,debug,created_at,reasoning,phase"
+-- `reasoning_items` is read here because a replay SENDS it: the Messages route's signed thinking blocks
+-- must go back with their assistant turn (lua/core/adapters/anthropic_messages.lua).
+local TRANSCRIPT_COLUMNS="id,seq,session_id,role,content,images,tool_calls,tool_call_id,tool_name,tokens,ms,ok,debug,created_at,reasoning,phase,reasoning_items"
 function M.session_messages(session_id, opts)
   opts = opts or {}
   local limit = opts.limit or 200
@@ -1484,6 +1606,10 @@ function M.session_messages(session_id, opts)
     row.tool_calls = json.decode(row.tool_calls)
     if opts.view~='tool_calls' and row.trace ~= nil then row.trace = json.decode(row.trace) end
     if row.images then row.images = decode(row.images) end
+    if opts.view=='transcript' then
+      local items = type(row.reasoning_items) == "string" and row.reasoning_items ~= "" and decode(row.reasoning_items) or nil
+      row.reasoning_items = type(items) == "table" and items or nil
+    end
     -- An older row has `{}` rather than a summary, and `{}` decodes to an empty table
     -- that is truthy in Lua - so turn it into nil here. Otherwise every turn written
     -- before this column existed would claim a diff topic and render an empty one.

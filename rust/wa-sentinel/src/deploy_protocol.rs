@@ -190,7 +190,17 @@ pub(crate) fn retire_preinstall(id:&str,reason:&str)->Result<Value> {
     let effect:Value=serde_json::from_slice(&std::fs::read(dir.join("effect.json"))?)?;
     let mut active:Value=serde_json::from_slice(&std::fs::read(sentinel_dir().join("protocol-effect.json"))?)?;
     if !same_effect(&active,&effect) || active["phase"]!="admitted" {bail!("preinstall_reservation_mismatch");}
-    let root=canonical_root()?;let current=git(&root,&["rev-parse","HEAD"])?;canonical_script(&current)?;
+    let root=canonical_root()?;let current=git(&root,&["rev-parse","HEAD"])?;
+    // The proven pin, not the tip (Fable 30/11): the script this proof judges is the one at the expected sha. An effect
+    // recorded before proven pins named the canonical checkout's own deploy.sh (the codemode preinstall's fixed source
+    // among them) and is judged by the rule it was admitted under.
+    let recorded=Path::new(effect["script"].as_str().unwrap_or(""));
+    if instance::same_path(recorded,&root.join("scripts/deploy.sh")) {
+        canonical_tip_script(&current)?;
+    } else {
+        let pinned=canonical_script(intent["expected_sha"].as_str().context("preinstall_sha_missing")?)?;
+        if !instance::same_path(recorded,&pinned) {bail!("preinstall_script_path_mismatch");}
+    }
     git(&root,&["merge-base","--is-ancestor",intent["expected_sha"].as_str().context("preinstall_sha_missing")?,&current])?;
     let script=git(&root,&["show",&format!("{}:scripts/deploy.sh",intent["expected_sha"].as_str().unwrap())])?;
     // Git stdout trim affects the final newline; digest the blob through output, not git()'s text view.
@@ -221,7 +231,7 @@ pub(crate) fn retire_preinstall(id:&str,reason:&str)->Result<Value> {
         || node["binary_sha256"].as_str()!=Some(hex_digest(&std::fs::read(&binary)?).as_str()) {bail!("preinstall_target_changed_during_proof");}
     if retained_helper.is_some() {
         if git(&root,&["rev-parse","HEAD"])?!=current {bail!("preinstall_codemode_source_changed_during_proof");}
-        canonical_script(&current)?;codemode_preinstall::source(&root,&intent,&effect)?;
+        canonical_tip_script(&current)?;codemode_preinstall::source(&root,&intent,&effect)?;
         let current_node:Value=serde_json::from_slice(&std::fs::read(sentinel_dir().join("node.json"))?)?;
         if current_node!=node {bail!("preinstall_codemode_node_record_changed_during_proof");}
     }
@@ -359,7 +369,8 @@ fn verify_install_inner(id:&str,reconcile_reason:Option<&str>,historical:bool) -
     if binding["owner"]!=intent["owner"] {bail!("verification_owner_mismatch");}
     let canonical=canonical_root()?;
     let expected=if historical {git(&canonical,&["rev-parse","HEAD"])?}else{intent["expected_sha"].as_str().context("expected_sha_missing")?.to_owned()};
-    let script=canonical_script(&expected)?;
+    // Historical effects were recorded against the canonical checkout itself; every other proof runs from the proven pin.
+    let script=if historical {canonical_tip_script(&expected)?} else {canonical_script(&expected)?};
     let root=script.parent().and_then(Path::parent).context("verification_root_missing")?;
     let install=installed_binary().parent().context("install_parent_missing")?.to_path_buf();
     if historical && (!instance::same_path(Path::new(effect["source"].as_str().unwrap_or("")),root)
@@ -421,41 +432,133 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// The commit a deploy queued right now would install: `origin/main` of the tree a deploy builds from.
-///
-/// `request deploy` records this into the request file at the moment it is written, so a later `status`
-/// can say what will be installed even after main has moved. It is advisory evidence, never authority:
-/// `canonical_script` revalidates the source SHA before building and before swapping, so a stale recorded
-/// commit cannot widen what a deploy does - it can only tell an operator what was asked for and when.
-pub(crate) fn target_commit() -> Option<String> {
-    // The same override `deploy.sh` honours, so the recorded commit is the one the deploy would build.
-    let root = std::env::var("WA_DEPLOY_ROOT")
+/// The tree a deploy would build from: the same override `deploy.sh` honours (`WA_DEPLOY_ROOT`), else the
+/// canonical checkout the running binary was installed from.
+fn deploy_root() -> Option<PathBuf> {
+    std::env::var("WA_DEPLOY_ROOT")
         .ok()
         .map(|value| PathBuf::from(value.trim()))
         .filter(|path| path.is_dir())
         .map(Ok)
         .unwrap_or_else(canonical_root)
-        .ok()?;
-    target_commit_at(&root).ok()
+        .ok()
 }
 
-/// `origin/main` as `root` sees it, or an error saying what could not be read.
+/// The commit a deploy queued right now would install, recorded into the request file when it is written.
 ///
-/// Split from the root resolution so a fixture repository can prove that what a request recorded at
-/// request time survives a later move of main.
+/// `request deploy` records this at the moment the request is written, so a later `status` can say what will
+/// be installed even after main has moved. It is advisory evidence, never authority: `canonical_script`
+/// revalidates the source SHA before building and before swapping, so a stale recorded commit cannot widen
+/// what a deploy does - it can only tell an operator what was asked for and when. The rule itself is stated
+/// once, in `docs/DEPLOY-TARGET.md`, and both halves cite it.
+pub(crate) fn target_commit() -> Option<String> {
+    target_commit_at(&deploy_root()?).ok()
+}
+
+/// A `git` answer that is allowed to be "no" or "cannot tell" - both are `None`.
 ///
-/// A checkout that names another source of main (`git config wa.deployRemote <remote>`, deploy.sh rule 2 -
-/// the laptop sandbox's host bundle, 29/10) deploys that remote's main, so that is the commit recorded.
+/// The rule's questions ("is HEAD on this main?", "how far behind is HEAD?") are answered by exit status, and
+/// a ref this checkout cannot read must not be read as a yes: `deploy.sh` skips a main it cannot resolve, and
+/// so does this. The bailing `git` above stays for what a deploy cannot proceed without.
+fn git_answer(root: &Path, args: &[&str]) -> Option<String> {
+    quiet_command("git").arg("-C").arg(root).args(args).output().ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// The refs that may name main for `root`, built the way `deploy.sh` rule 2 builds its `MAIN_REFS`:
+/// `origin/main` first, then each `wa.deployRemote` remote's main, and only refs this checkout can resolve.
+/// The same set, so a request cannot be recorded against a main the installer would never look at.
+fn main_refs(root: &Path) -> Vec<String> {
+    let mut refs: Vec<String> = Vec::new();
+    let mut remotes: Vec<String> = vec!["origin".into()];
+    for remote in git(root, &["config", "--get-all", "wa.deployRemote"]).unwrap_or_default().lines() {
+        let remote = remote.trim();
+        if !remote.is_empty() { remotes.push(remote.to_string()); }
+    }
+    for remote in remotes {
+        let main = format!("{remote}/main");
+        if refs.contains(&main) { continue; }
+        if git_answer(root, &["rev-parse", "--verify", "-q", &main]).is_some() { refs.push(main); }
+    }
+    refs
+}
+
+/// HEAD, when `deploy.sh` rule 2 would accept it as what to install: on one of `refs` and behind none of
+/// them. `None` for a "no" AND for a question this checkout cannot answer - unknown is not a yes, and a
+/// recorded target must never name a commit the installer would refuse.
+fn installable_head(root: &Path, refs: &[String]) -> Option<String> {
+    let head = git_answer(root, &["rev-parse", "HEAD"])?;
+    // With no readable main at all deploy.sh's rule 2 does not run; the sentinel does not mirror that
+    // unchecked build (docs/DEPLOY-TARGET.md), it records origin/main or nothing.
+    if refs.is_empty() { return None; }
+    if !refs.iter().any(|main| git_answer(root, &["merge-base", "--is-ancestor", "HEAD", main]).is_some()) {
+        return None; // not on a named main: deploy.sh refuses an unmerged branch, and so does this
+    }
+    for main in refs {
+        let behind = git_answer(root, &["rev-list", "--count", &format!("HEAD..{main}")])?;
+        if behind != "0" { return None; } // behind a named main: deploy.sh refuses, and so does this
+    }
+    Some(head)
+}
+
+/// What a deploy of `root` would install: the rule stated once in `docs/DEPLOY-TARGET.md`.
+///
+/// HEAD when `deploy.sh` would accept it; `origin/main` otherwise, which is what a deploy installs once the
+/// tree is on main and behind none of them. Never a named remote's main - a `wa.deployRemote` bundle may be
+/// days behind, and recording its tip is how every request on `work` came to name `74d48431` while the
+/// installer built `345e51be` (24/11) - and never a main that is behind `origin/main`.
+///
+/// No fetch: this records what this checkout can see when the request is written, and `deploy.sh` fetches and
+/// revalidates its mains before it builds. A request must not depend on a network call to be written.
+///
+/// Split from the root resolution so a fixture repository can prove what a request records, and that what it
+/// recorded survives a later move of main.
 pub(crate) fn target_commit_at(root: &Path) -> Result<String> {
-    let named = git(root, &["config", "--get-all", "wa.deployRemote"]).unwrap_or_default();
-    let main = named.lines().map(|remote| format!("{}/main", remote.trim()))
-        .find(|main| git(root, &["rev-parse", "--verify", "-q", main]).is_ok())
-        .unwrap_or_else(|| "origin/main".into());
-    let commit = git(root, &["rev-parse", &main]).with_context(|| format!("{main} is not readable"))?;
+    let refs = main_refs(root);
+    let commit = match installable_head(root, &refs) {
+        Some(head) => head,
+        None => git(root, &["rev-parse", "origin/main"])
+            .context("origin/main is not readable, and HEAD is not on a named main it is not behind")?,
+    };
     if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("{main} is not a full commit SHA: {commit}");
+        bail!("recorded target is not a full commit SHA: {commit}");
     }
     Ok(commit)
+}
+
+/// Whether `deploy.sh` would accept `sha` as `--expected-sha` right now. Since 30/11 (Fable, (iv)) that is "this
+/// exact PROVEN sha": a commit on origin/main of the tree a deploy would build, with a release that installs it by
+/// download (`scripts/lib/deploy-target.sh`, the one owner of that question - asked here, not re-derived). It was
+/// "exactly HEAD and exactly origin/main", which made every proven commit behind the tip unrequestable. A text that
+/// NAMES a `--expected-sha` command asks this first, so the command it offers is never one the installer must
+/// refuse (measured 24/11: the retry hint offered the stale bundle's main).
+pub(crate) fn expected_sha_accepted_at(root: &Path, sha: &str) -> bool {
+    let sha = sha.trim();
+    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) { return false; }
+    git(root, &["merge-base", "--is-ancestor", sha, "origin/main"]).is_ok() && proven_at(root, sha)
+}
+
+/// Is `sha` proven - installable by download - by the tree's own `scripts/lib/deploy-target.sh`? A tree without the
+/// library (older than 30/11) or a check that cannot run is a "no": unknown is never proven.
+///
+/// WHY ASKING THE TREE'S OWN LIBRARY IS SAFE (Fable 30/11): what is finally installed is a signed artifact, verified
+/// with the trusted keys, and the release lane signs only green shas. A wrong "yes" here cannot install unproven bits;
+/// at worst it lets a request reach an installer that then refuses to verify them.
+pub(crate) fn proven_at(root: &Path, sha: &str) -> bool {
+    let lib = root.join("scripts").join("lib").join("deploy-target.sh");
+    if !lib.is_file() { return false; }
+    quiet_command("bash")
+        .args(["-c", ". \"$1\" && wa_deploy_proven \"$2\" \"$3\"", "proven"])
+        .arg(&lib).arg(root).arg(sha)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        .status().map(|status| status.success()).unwrap_or(false)
+}
+
+/// `expected_sha_accepted_at` over the tree a deploy would build. A deploy root that cannot be read is a "no":
+/// a hint may say less, but it may not offer a command nobody can show the installer would take.
+pub(crate) fn expected_sha_accepted(sha: &str) -> bool {
+    deploy_root().is_some_and(|root| expected_sha_accepted_at(&root, sha))
 }
 
 /// Select only the configured runtime repository's PRIMARY checkout. No request-supplied path.
@@ -471,17 +574,112 @@ fn canonical_root() -> Result<PathBuf> {
     Ok(canonical.to_path_buf())
 }
 
+/// THE SCRIPT A PROTOCOL DEPLOY EXECUTES IS THE PROVEN SHA'S OWN (Fable 30/11, read of d984e5e8b): no unproven code
+/// runs with install power. The tip's deploy.sh - a commit that may have landed two minutes ago on reached rows only -
+/// is never executed on this path. The sentinel itself resolves a detached worktree pinned at `expected` and returns
+/// THAT tree's scripts/deploy.sh, which then also proves the target (scripts/deploy.sh step 0a). A proven build older
+/// than deploy-by-proof answers with its own old rule; it is refused here first, by name.
 pub(crate) fn canonical_script(expected: &str) -> Result<PathBuf> {
+    let script = proven_root(expected)?.join("scripts").join("deploy.sh");
+    if !script.is_file() { bail!("proven deploy.sh missing at {}", script.display()); }
+    Ok(script)
+}
+
+/// The OLD exact-tip rule, kept only for historical verification (`verify_install_inner(.., historical=true)`), whose
+/// effects were recorded against the canonical checkout's own path and must be compared against it. It executes no
+/// installer.
+pub(crate) fn canonical_tip_script(expected: &str) -> Result<PathBuf> {
     let root=canonical_root()?;let canonical=root.as_path();
     if git(canonical, &["symbolic-ref", "--short", "HEAD"])? != "main" { bail!("canonical checkout is not main"); }
     if !git(canonical, &["status", "--porcelain"])?.is_empty() { bail!("canonical checkout is dirty"); }
     if git(canonical, &["rev-parse", "HEAD"])? != expected || git(canonical, &["rev-parse", "origin/main"])? != expected {
         bail!("canonical source is not exact expected pushed origin/main SHA");
     }
-    // A local tracking ref alone is not proof that this SHA is still published.
     let published = git(canonical, &["ls-remote", "origin", "refs/heads/main"])?;
     if published.split_whitespace().next() != Some(expected) { bail!("remote main does not name expected SHA"); }
     let script = canonical.join("scripts").join("deploy.sh");
     if !script.is_file() { bail!("canonical deploy.sh missing"); }
     Ok(script)
+}
+
+/// Does the canonical repository have this commit object? A published tip a few seconds newer than the last fetch is
+/// normal at ten landings an hour, and "missing here" must never read as "not an ancestor".
+fn have_commit(root: &Path, sha: &str) -> bool {
+    git(root, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok()
+}
+
+/// `ancestor` is contained in `descendant`: fetch origin main ONCE when either object is missing, then decide. Only a
+/// real non-ancestor is a "no"; an object still missing after the fetch is an error that says so.
+fn contains_after_fetch(root: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
+    if !have_commit(root, ancestor) || !have_commit(root, descendant) {
+        let _ = git(root, &["fetch", "-q", "origin", "main"]);
+        for sha in [ancestor, descendant] {
+            if !have_commit(root, sha) { bail!("commit {sha} is not in the canonical repository even after fetching origin main"); }
+        }
+    }
+    Ok(git(root, &["merge-base", "--is-ancestor", ancestor, descendant]).is_ok())
+}
+
+/// The canonical checkout's facts, then the detached worktree pinned at `expected`: on main, published, clean, and
+/// carrying deploy-by-proof (scripts/lib/deploy-target.sh). The pin lives in the canonical repository's own git
+/// directory (`wa-factory/proven-pins/<sha12>`) and is reused while it is still exactly `expected` and clean.
+pub(crate) fn proven_root(expected: &str) -> Result<PathBuf> {
+    if expected.len() != 40 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) { bail!("expected SHA is not a full commit SHA: {expected}"); }
+    let root=canonical_root()?;let canonical=root.as_path();
+    if git(canonical, &["symbolic-ref", "--short", "HEAD"])? != "main" { bail!("canonical checkout is not main"); }
+    if !git(canonical, &["status", "--porcelain"])?.is_empty() { bail!("canonical checkout is dirty"); }
+    // WHICH OF THE TWO MOVED (Fable 30/11): the canonical checkout and origin/main differ for a few seconds around every
+    // landing. Fetch once, then say which one is behind instead of one sentence for both.
+    let mut head = git(canonical, &["rev-parse", "HEAD"])?;
+    let mut main = git(canonical, &["rev-parse", "origin/main"])?;
+    if head != main {
+        let _ = git(canonical, &["fetch", "-q", "origin", "main"]);
+        head = git(canonical, &["rev-parse", "HEAD"])?;
+        main = git(canonical, &["rev-parse", "origin/main"])?;
+    }
+    if head != main {
+        if git(canonical, &["merge-base", "--is-ancestor", &head, &main]).is_ok() {
+            bail!("canonical checkout HEAD {} is behind origin/main {}: origin/main moved and the checkout has not been fast-forwarded yet (a landing in progress)", &head[..12], &main[..12]);
+        }
+        bail!("canonical checkout HEAD {} is not on origin/main {}: the checkout moved off main", &head[..12], &main[..12]);
+    }
+    if !contains_after_fetch(canonical, expected, "origin/main")? { bail!("expected SHA is not on origin/main"); }
+    // A local tracking ref alone is not proof that this SHA is still published.
+    let published = git(canonical, &["ls-remote", "origin", "refs/heads/main"])?;
+    let published = published.split_whitespace().next().unwrap_or("").to_string();
+    if published.len() != 40 { bail!("remote main could not be read (ls-remote answered {published:?})"); }
+    if published != expected && !contains_after_fetch(canonical, expected, &published)? {
+        bail!("remote main {} does not contain expected SHA", &published[..12]);
+    }
+    let common = PathBuf::from(git(canonical, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?);
+    let pins = common.join("wa-factory").join("proven-pins");
+    let pin = pins.join(&expected[..12]);
+    let current = git(&pin, &["rev-parse", "HEAD"]).ok();
+    let clean = current.is_some() && git(&pin, &["status", "--porcelain"]).map(|s| s.is_empty()).unwrap_or(false);
+    if current.as_deref() != Some(expected) || !clean {
+        std::fs::create_dir_all(&pins)?;
+        let _ = git(canonical, &["worktree", "remove", "--force", &pin.to_string_lossy()]);
+        let _ = std::fs::remove_dir_all(&pin);
+        let _ = git(canonical, &["worktree", "prune"]);
+        git(canonical, &["worktree", "add", "-q", "--detach", &pin.to_string_lossy(), expected])?;
+    }
+    if git(&pin, &["rev-parse", "HEAD"])? != expected { bail!("proven pin {} is not at {}", pin.display(), &expected[..12]); }
+    if !git(&pin, &["status", "--porcelain"])?.is_empty() { bail!("proven pin {} is dirty", pin.display()); }
+    if !pin.join("scripts").join("lib").join("deploy-target.sh").is_file() {
+        let newest = newest_supporting(canonical, &common).unwrap_or_else(|| "none known".to_string());
+        bail!("proven_build_predates_deploy_by_proof: {} has no scripts/lib/deploy-target.sh, so its own deploy.sh would refuse a commit behind the tip; newest proven that supports it: {newest}", &expected[..12]);
+    }
+    Ok(pin)
+}
+
+/// The newest commit the factory's record proves (artifacts.tsv, "installable by download: yes") that is on origin/main
+/// AND carries deploy-by-proof - answered with git alone, so no tip code runs to name it.
+fn newest_supporting(canonical: &Path, common: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(common.join("wa-factory").join("artifacts.tsv")).ok()?;
+    text.lines().rev().filter_map(|line| {
+        let fields: Vec<&str> = line.split('\t').collect();
+        (fields.len() >= 4 && (fields[1] == "built" || fields[1] == "covered")
+            && fields[3].contains("installable by download: yes")).then(|| fields[2].to_string())
+    }).find(|sha| git(canonical, &["merge-base", "--is-ancestor", sha, "origin/main"]).is_ok()
+        && git(canonical, &["cat-file", "-e", &format!("{sha}:scripts/lib/deploy-target.sh")]).is_ok())
 }

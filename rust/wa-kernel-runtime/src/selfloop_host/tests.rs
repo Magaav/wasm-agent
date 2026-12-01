@@ -68,6 +68,11 @@ fn create_database(path: &Path) {
                fired_at REAL NOT NULL DEFAULT 0, created_at REAL NOT NULL, updated_at REAL NOT NULL,
                attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '',
                boot TEXT NOT NULL DEFAULT '');
+             -- The schedule's holds (lua/core/selfloop.lua's own DDL): the plan reads them since d17ac6a56
+             -- (24/11), and without the table every plan answered `no such table: self_wake_pauses`.
+             CREATE TABLE IF NOT EXISTS self_wake_pauses (
+               session_id TEXT PRIMARY KEY, owner TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
+               paused_at REAL NOT NULL, kind TEXT NOT NULL DEFAULT 'pause');
              CREATE TABLE IF NOT EXISTS self_notes (
                session_id TEXT PRIMARY KEY, text TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL);
              CREATE TABLE IF NOT EXISTS self_notes_archive (

@@ -202,6 +202,12 @@ printf '#!/bin/sh\necho installed\n' > "$inst/wa"; chmod +x "$inst/wa" 2>/dev/nu
 printf 'commit=0000000000000000000000000000000000000000\nbranch=main\n' > "$inst/installed.txt"
 inst_sha="$(sha "$inst/wa")"
 candidate="$WORK/candidate"; mkelf "$candidate" 3e GLIBC_2.2.5 GLIBC_2.39; chmod +x "$candidate" 2>/dev/null || true
+
+# THE SIBLINGS A CANDIDATE SHIPS WITH. upgrade.sh refuses a candidate whose wa-term or
+# wa-operations-supervisor is missing (term_program_missing, operations_supervisor_missing) BEFORE the floor check,
+# so a lone candidate never reaches the rule this case is about: measured, it answered 2 instead of 3.
+printf '#!/bin/sh\nexit 0\n' > "$WORK/wa-term"; chmod +x "$WORK/wa-term"
+printf '#!/bin/sh\nexit 0\n' > "$WORK/wa-operations-supervisor"; chmod +x "$WORK/wa-operations-supervisor"
 # A fixture tree stands in for the checkout, with ONE stubbed lib: turn-guard.sh. upgrade.sh refuses to run
 # inside a turn on the node it would replace (correctly - that is the node this suite is running in), and
 # that refusal is about the caller, not about the bytes; the glibc guard is what this case is measuring.
@@ -213,7 +219,13 @@ cp "$UPGRADE" "$fake/scripts/upgrade.sh"
 cp "$ROOT/scripts/lib/glibc-floor.sh" "$ROOT/scripts/lib/service-target.sh" \
    "$ROOT/scripts/lib/install-record.sh" "$ROOT/scripts/lib/node-pins.sh" "$fake/scripts/lib/"
 printf 'turn_owner() { :; }\nsentinel_supervises() { return 1; }\n' > "$fake/scripts/lib/turn-guard.sh"
-out="$(WA_INSTALL_DIR="$inst" WA_GLIBC_HOST=2.35 bash "$fake/scripts/upgrade.sh" "$candidate" 2>&1)"; rc=$?
+# ITS OWN DATA DIR (24/11). This runs a copy of the REAL upgrade.sh, so it inherits whatever state dir the
+# environment names - and upgrade.sh writes the deploy-pending signal there ("${WASM_AGENT_DATA:-
+# ${WASM_AGENT_HOME:-$HOME}/.wasm-agent}/deploy-pending.json", :648) before it waits, which makes every
+# running turn on this machine pause. This case is refused at the glibc guard (:172) long before the signal,
+# so it never leaked - but it is one case away from doing so, and the rule is the environment, not luck.
+mkdir -p "$WORK/home" "$WORK/data"
+out="$(HOME="$WORK/home" WASM_AGENT_HOME="$WORK/home" WASM_AGENT_DATA="$WORK/data"   WA_INSTALL_DIR="$inst" WA_GLIBC_HOST=2.35 bash "$fake/scripts/upgrade.sh" "$candidate" 2>&1)"; rc=$?
 expect_status 3 "$rc" "upgrade.sh with a candidate needing GLIBC_2.39 on a 2.35 host"
 contains "$out" "glibc_floor_exceeded:" "upgrade.sh names the glibc refusal"
 contains "$out" "needs GLIBC_2.39" "upgrade.sh names the candidate's version"

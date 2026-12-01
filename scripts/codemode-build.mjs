@@ -4,6 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import cp from 'node:child_process';
 import {fileURLToPath} from 'node:url';
+import {isMain} from './lib/main-module.mjs';
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const WASM='d4c9375f2b1ca4dc95f72c8aa2982a7a9951ac8011490d79c6582df732b4bbd9';
 const PRELUDE='57c8dc8c0e812117d82167fa751bc368f249d5aaee56d321066fc5280c785281';
@@ -145,7 +146,12 @@ export function build(root,dir=assetPath(root),waveGeneration=null,target=null){
   for(const f of before.assets.files)fs.copyFileSync(path.join(dir,f.name),path.join(snapshot,f.name),fs.constants.COPYFILE_EXCL);
   receipt.snapshot=verifyAssets(root,snapshot);
   const env={...process.env,WA_CODEMODE_BUILD_ASSETS:fs.realpathSync(snapshot),CARGO_TARGET_DIR:targetDir(root),WA_BUILD_SOURCE_COMMIT:before.source_commit,WA_BUILD_SOURCE_TREE:before.source_tree,WA_BUILD_WAVE_GENERATION:waveGeneration||''};
-  const args=target?['zigbuild','--release','--offline','--locked','-p','wa-host','--target',target]:['build','--release','--offline','--locked','-p','wa-host'];
+  // THE NODE IS THREE PROGRAMS (29/11): wa, the wa-term that draws its prompt, and the wa-operations-supervisor every
+  // command runs under. This built wa-host alone, so a deploy that had to build from source refused itself every time
+  // (term_program_missing) - measured on the laptop's deploy of a328d0439 - and a by-hand copy of wa+wa-term left the
+  // node without a supervisor, its commands and its periodic backup refusing for 42 h (operations_supervisor_missing).
+  const programs=['-p','wa-host','-p','wa-term','-p','wa-operations-supervisor'];
+  const args=target?['zigbuild','--release','--offline','--locked',...programs,'--target',target]:['build','--release','--offline','--locked',...programs];
   receipt.target=target;receipt.cargo_args=args;receipt.cargo_env={WA_CODEMODE_BUILD_ASSETS:env.WA_CODEMODE_BUILD_ASSETS,CARGO_TARGET_DIR:env.CARGO_TARGET_DIR};
   // WA_BUILD_CARGO_LOG (29/10): cargo's stderr goes to that file as it is written, so deploy.sh can draw
   // `Compiling <crate>` live; it is read back afterwards, so the evidence below is the same bytes.
@@ -237,7 +243,7 @@ export function qualifyWave(root,receiptFile,generation,openedAt,installedBinary
  requireValue(sha(fs.readFileSync(binary))===digest&&sha(fs.readFileSync(receiptFile))===sha(raw),'wave_candidate_changed_during_inspection');
  return {ok:true,binary:fs.realpathSync(binary),binary_sha256:digest,installed_sha256:installed,receipt:fs.realpathSync(receiptFile),receipt_sha256:sha(raw),source_commit:r.source_commit,source_tree:r.source_tree,platform:process.platform,arch:process.arch,generation,build_generation:r.wave_generation,evidence:r.evidence,inspection:'existing verified build receipt + physical bytes; no runtime tests'};
 }
-if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
+if(isMain(import.meta.url)){
  try{
   const [action,root,...extra]=process.argv.slice(2);requireValue(root&&path.isAbsolute(root),'absolute_source_root_required');
   if(action==='assets-path'){requireValue(extra.length===0,'usage');console.log(assetPath(root));}

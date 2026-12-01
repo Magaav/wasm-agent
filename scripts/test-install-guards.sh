@@ -278,6 +278,13 @@ stub "$UPGDIR/wa" "$H40" false 0
 CANDIDATE="$WORK/vendor-candidate"
 printf '#!/bin/sh\ncase "$1" in\n  --version) echo "wasm-agent 9.9.9 (vendor build, no stamp)" ;;\n  *) exit 1 ;;\nesac\n' > "$CANDIDATE"
 chmod +x "$CANDIDATE"
+# AND THE PROGRAM THAT DRAWS THE TERMINAL, beside it: a real vendor artifact ships wa-term next to the node
+# binary, and upgrade.sh refuses the pair-missing case by name (term_program_missing, measured: without this the
+# six override cases below never ran - the run refused before reaching the rule they are about).
+printf '#!/bin/sh\nexit 0\n' > "$WORK/wa-term"; chmod +x "$WORK/wa-term"
+# The supervisor too: since 03579b19 a node that installs without wa-operations-supervisor loses every bash, so
+# upgrade.sh refuses that pair by name as well (operations_supervisor_missing) before any rule below is reached.
+printf '#!/bin/sh\nexit 0\n' > "$WORK/wa-operations-supervisor"; chmod +x "$WORK/wa-operations-supervisor"
 # Two ports nothing is using, asked of the kernel rather than guessed: upgrade.sh installs nothing here, but a
 # run that reached the port step must not collide with the /health server above.
 free_port() { python3 -c 'import socket\ns=socket.socket()\ns.bind(("127.0.0.1",0))\nprint(s.getsockname()[1])\ns.close()' 2>/dev/null; }
@@ -329,6 +336,30 @@ if grep -nE '(fail|say|die|note|printf|echo) "[^"]*`' "$ROOT"/scripts/deploy.sh 
   bad "an installer still runs a command inside a message (backticks in double quotes)"
 else
   ok "no installer message runs a command"
+fi
+
+echo "test-install-guards: no orphaned message line (a comment block that lost its #)"
+# MEASURED 24/11 (work's 2d7ac300 deploy, during proving): "scripts/deploy.sh: line 1529: deploy: command not found".
+# A wrapped COMMENT block ended one line early, so its last line - "deploy must never refuse because another session
+# landed while it ran." - was at column 0 and bash ran `deploy` as a command. Non-fatal, and invisible: the deploy
+# went on. The shape is one word, a space, and a sentence that ends in a full stop, directly under a comment.
+FIXTURE2="$WORK/orphan-fixture.sh"
+printf '%s\n' '# a comment block that ends one line early,' '# and its last line is no longer a comment.' 'deploy must never refuse because another session landed while it ran.' > "$FIXTURE2"
+orphans() { # <files...> -> prints file:line for each orphaned message line
+  # `line=$0` FIRST: without it every expression below is empty, the rule matches nothing, and the check passes
+  # on the very file it was written for (measured while writing it - the fixture that must fail did not).
+  awk '
+    { line=$0 }
+    line ~ /^[A-Za-z]/ && line ~ / / && line !~ /[;|&()$`\"'"'"'=<>{}\[\]\\]/ && line ~ /[.):]$/ && prev ~ /^#/ { print FILENAME ":" NR ": " line }
+    { prev=line }
+  ' "$@" 2>/dev/null
+}
+if [ -n "$(orphans "$FIXTURE2")" ]; then ok "the check catches the orphaned line that was shipped"; else bad "the check does not catch a comment block that lost its #"; fi
+if out="$(orphans "$ROOT"/scripts/deploy.sh "$ROOT"/scripts/upgrade.sh "$ROOT"/scripts/fleet-install.sh \
+      "$ROOT"/scripts/linux/bootstrap.sh "$ROOT"/scripts/rollback-node.sh "$ROOT"/scripts/lib/*.sh 2>/dev/null)" && [ -n "$out" ]; then
+  bad "an installer still executes a line of a message: $(printf '%s' "$out" | head -3 | tr '\n' ' ')"
+else
+  ok "no installer executes a line of a message"
 fi
 
 printf 'test-install-guards: %s checks, %s failed\n' "$checks" "$failed"

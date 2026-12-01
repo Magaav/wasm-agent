@@ -127,29 +127,37 @@ local function file_transport(file)
   return transport
 end
 
--- Is the file still exactly what the run left there? `left` is the recorded after-text.
+-- Is the file still exactly the text a step expects there? `left` is that text: the run's after-text
+-- for the undo's check, the before-text for the redo's.
 -- A local file is compared as text, exactly as it always was; a file on a peer is compared by digest,
 -- because sending a 200 KB file back to ask "is it still this?" is the cost this design avoids. A peer
 -- that cannot be asked is a refusal with a name, never a pass: an unknown answer must not undo.
-local function unchanged(file, left)
+--
+-- `since` names WHAT moved, and it is the only difference between the two guards: an undo refuses
+-- `changed_since_turn` (the file is no longer what the run left there) and a redo refuses
+-- `changed_since_undo` (the file is no longer what the undo put back). Both read the file through
+-- `file_transport`, so both ask the NODE THAT HOLDS IT.
+local function unchanged(file, left, since)
+  since = since or "turn"
+  local moved, gone = "changed_since_" .. since .. ":", "missing_since_" .. since .. ":"
   local transport, problem = file_transport(file)
   if not transport then
     if problem == "no_node_transport" then return nil, problem .. ":" .. file.path end
     local now = host.read_file and host.read_file(file.path)
-    if now ~= nil and now ~= left then return nil, "changed_since_turn:" .. file.path end
-    if now == nil and left ~= "" then return nil, "missing_since_turn:" .. file.path end
+    if now ~= nil and now ~= left then return nil, moved .. file.path end
+    if now == nil and left ~= "" then return nil, gone .. file.path end
     return true
   end
   if type(transport.digest) ~= "function" then return nil, "no_node_transport:" .. file.path end
   local digest, why = transport.digest(file.path)
   if digest == nil then
     if why == "not_found" then
-      if left ~= "" then return nil, "missing_since_turn:" .. file.path end
+      if left ~= "" then return nil, gone .. file.path end
       return true
     end
     return nil, "node_unreadable:" .. tostring(why or "unknown") .. ":" .. file.path
   end
-  if digest ~= host.sha256(left) then return nil, "changed_since_turn:" .. file.path end
+  if digest ~= host.sha256(left) then return nil, moved .. file.path end
   return true
 end
 
@@ -557,11 +565,14 @@ function M.redo(entry)
     if text == nil then return nil, "previous_text_missing:" .. file.path end
     back[index] = text
   end
+  -- The guard asks the NODE THAT HOLDS THE FILE, through the same transport the undo uses, and it is the
+  -- undo's own guard with the other text to expect: a redo runs only while every file still holds what
+  -- the undo put back. Before this, the loop read `host.read_file(file.path)` for EVERY file - so the redo
+  -- of a change made on a peer compared a LOCAL file of the same path (and a local file that was not there
+  -- skipped the check entirely), which is measured on the base commit by scripts/test-redo-remote.lua.
   for index, file in ipairs(entry.files) do
-    local now = host.read_file and host.read_file(file.path)
-    if now ~= nil and now ~= back[index] then
-      return nil, "changed_since_undo:" .. file.path
-    end
+    local ok, cannot = unchanged(file, back[index], "undo")
+    if not ok then return nil, cannot end
   end
   return M.apply_all(entry, wanted, "redone")
 end

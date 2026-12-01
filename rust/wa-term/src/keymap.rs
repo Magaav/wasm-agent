@@ -157,12 +157,12 @@ impl NavAct {
 
 /// What a key does to a panel page.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PanelAct { Prev, Next, Back, Choose, Cancel, ChooseDigit, ChooseLetter, Backspace, ClearField }
+pub enum PanelAct { Prev, Next, Back, Choose, Cancel, ChooseDigit, ChooseLetter, Backspace, ClearField, Copy }
 
 impl PanelAct {
     pub const ALL: &'static [PanelAct] = &[
         PanelAct::Prev, PanelAct::Next, PanelAct::Back, PanelAct::Choose, PanelAct::Cancel,
-        PanelAct::ChooseDigit, PanelAct::ChooseLetter, PanelAct::Backspace, PanelAct::ClearField,
+        PanelAct::ChooseDigit, PanelAct::ChooseLetter, PanelAct::Backspace, PanelAct::ClearField, PanelAct::Copy,
     ];
 }
 
@@ -454,6 +454,9 @@ pub const BINDINGS: &[Binding] = &[
     p("Typing", "Backspace", Trigger::Byte(8), PanelAct::Backspace, "delete the last character of the field"),
     p("Typing", "Backspace", Trigger::Byte(127), PanelAct::Backspace, "the same, as the terminal's DEL byte"),
     p("Typing", "Ctrl+U", Trigger::Byte(21), PanelAct::ClearField, "clear the field"),
+    // A control key, so it works on a page with a field too (/login's code field takes every letter).
+    p("Copying", "Ctrl+Y", Trigger::Byte(25), PanelAct::Copy,
+      "copy what the page offers to copy: its link, or the id of the row you are on"),
 
     // ---- the pointer -----------------------------------------------------------------------
     g("Press", Pose::Press, Gesture::BarJump,

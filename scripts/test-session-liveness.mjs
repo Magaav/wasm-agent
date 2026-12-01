@@ -78,7 +78,9 @@ const deadPid = spawnSync(process.execPath, ['-e', '0']).pid;
   const file = ledger('stale-beat', {updated: now() - 4000, presence: [process.pid, 4000]});
   const error = refusal(() => owner(file));
   check('a stopped heartbeat is not liveness', error && error.code === 'owner_stale', JSON.stringify(error));
-  check('and the refusal reports the presence age', error && /heartbeat is 4000s old/.test(error.message), error && error.message);
+  // 4000 or 4001: the ledger is written at now() - 4000 and read a moment later, and on a loaded host that moment
+  // can cross a second (measured 29/11 under the full fast suite: "4001s old"). The age is still the one written.
+  check('and the refusal reports the presence age', error && /heartbeat is 400[01]s old/.test(error.message), error && error.message);
 }
 
 // ---- 4. no presence at all: the row is all there is, and it says died ----------------------------

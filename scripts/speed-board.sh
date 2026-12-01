@@ -14,6 +14,8 @@
 #   first_token      Enter -> the first model byte, local fixture      (scripts/speed/probe-first-token.py)
 #   tool_roundtrip   one tools.read inside run(code=...)               (scripts/speed/probe-tool-roundtrip.lua)
 #   remote_roundtrip one signed peer call to a scratch node            (scripts/speed/probe-remote.sh)
+#   esc_stop         Esc -> a usable prompt, worst leg, in a pty       (scripts/speed/probe-esc-stop.sh)
+#   piped_start      a piped wa chat -> its first line                 (scripts/speed/probe-piped-start.sh)
 #   landing          branch approved -> "Local is evolved"             (land-quick's own record)
 #   release          cut -> published                                  (the release journal)
 #
@@ -227,7 +229,7 @@ if python3 -c "import sys; sys.exit(0 if float('$load_before') > float('$ceiling
 
 if [ -z "$guard" ]; then
   if [ -z "$bin" ] || [ ! -x "$bin" ]; then
-    for row in start first_token tool_roundtrip remote_roundtrip; do
+    for row in start first_token tool_roundtrip remote_roundtrip esc_stop piped_start; do
       skip_row "$row" unavailable "no binary to measure (pass --bin; a scratch worktree has none)"
     done
   else
@@ -235,9 +237,11 @@ if [ -z "$guard" ]; then
     measure_row first_token probe-first-token
     measure_row tool_roundtrip probe-tool-roundtrip
     measure_row remote_roundtrip probe-remote
+    measure_row esc_stop probe-esc-stop
+    measure_row piped_start probe-piped-start
   fi
 else
-  for row in start first_token tool_roundtrip remote_roundtrip; do
+  for row in start first_token tool_roundtrip remote_roundtrip esc_stop piped_start; do
     skip_row "$row" guarded "the machine was at load $load_before on $cores cores (ceiling $ceiling)"
   done
 fi

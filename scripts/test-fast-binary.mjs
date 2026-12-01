@@ -169,6 +169,29 @@ try {
     check(result.stderr.includes("WA_BIN="), "the refusal names WA_BIN as the way to choose a binary on purpose");
   }
 
+  // 2b. A binary from an EARLIER commit of this tree whose compiled inputs are this tree's (only lua/ moved since):
+  //     fresh, and it says whose embedded Lua it carries. A Rust change since makes it stale again, and so does
+  //     WA_FAST_REBUILD_ON_LUA=1. (30/11: a one-line Lua ship spent 183 s rebuilding a binary no row needed.)
+  {
+    const { repo } = fixture({ treeBinary: false });
+    writeFileSync(join(repo, "scripts", "lib", "node-binaries.sh"), readFileSync(join(dirname(LIB), "node-binaries.sh")));
+    run("git", ["-C", repo, "add", "-A"]); run("git", ["-C", repo, "commit", "-qm", "libs"]);
+    const built = run("git", ["-C", repo, "rev-parse", "HEAD"]).stdout.trim();
+    stubBinary(join(repo, "rust", "target", "release", "wa"), { commit: built, sha: "b" });
+    writeFileSync(join(repo, "lua", "core", "agent.lua"), "-- a Lua change\n");
+    run("git", ["-C", repo, "commit", "-qam", "lua only"]);
+    const lua = plan(repo);
+    check(lua.verdict === "fresh" && lua.action === "use", `a Lua-only change since the build reuses it, got ${lua.verdict}/${lua.action} (${lua.why})`);
+    check(/has this tree's compiled inputs: only 1 non-compiled path/.test(lua.why) && lua.why.includes(built.slice(0, 12)),
+      `and says whose embedded Lua it carries: ${lua.why}`);
+    check(plan(repo, { WA_FAST_REBUILD_ON_LUA: "1" }).verdict === "stale", "WA_FAST_REBUILD_ON_LUA=1 rebuilds anyway");
+    mkdirSync(join(repo, "rust", "wa-x", "src"), { recursive: true });
+    writeFileSync(join(repo, "rust", "wa-x", "src", "lib.rs"), "pub fn x() {}\n");
+    run("git", ["-C", repo, "add", "rust/wa-x"]); run("git", ["-C", repo, "commit", "-qm", "rust"]);
+    const rust = plan(repo);
+    check(rust.verdict === "stale", `a compiled input changed since the build: stale, got ${rust.verdict} (${rust.why})`);
+  }
+
   // 3. No tree binary at all: the installed one is not silently used; it is refused, not chosen.
   {
     const { dir, repo } = fixture({ treeBinary: false });

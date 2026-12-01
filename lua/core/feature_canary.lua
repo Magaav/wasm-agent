@@ -20,7 +20,13 @@
 --     'unknown' rendered as 'fine' is exactly the bug.
 --
 -- WHAT A CANARY IS ON THE DISK: a module at <canary dir>/<row.canary>.lua returning
---   { mode = 'loopback'|'read', run = function(ctx) -> ok, stage, detail }
+--   { mode = 'child-node'|'read', run = function(ctx) -> ok, stage, detail }
+--
+-- `child-node` means what it says: the exercise runs in a PROCESS THIS NODE SPAWNS, with its own home and
+-- ledger (feature_canary.child), so it can only prove that the CODE works - never that the LIVE node's own
+-- loop is alive. It was called `loopback` until 24/11, and that word read as "this node": on 24/11 the
+-- node delivered zero self-wakes for 2.5 hours while `self-wake PASS` kept printing, because the canary's
+-- child had a fresh ledger and a counted dispatcher. The live node's own state is /health.wakes.
 -- The registry row names it (canary), and scripts/check-features-registry.mjs refuses a row whose module
 -- is not there - a feature that ships without an exercise fails a check.
 local json = dofile('lua/vendor/json.lua')
@@ -70,7 +76,7 @@ function M.dir(named) return named or getenv('WA_CANARY_DIR') or M.DIR end
 
 function M.path(canary, dir) return M.dir(dir) .. '/' .. tostring(canary) .. '.lua' end
 
--- The binary a loopback canary spawns: the node's own. WA_BIN is how the suite hands a row the binary of
+-- The binary a child-node canary spawns: the node's own. WA_BIN is how the suite hands a row the binary of
 -- the tree under test; a node answers from its PATH. With neither, the canary is refused by name - a
 -- canary that cannot spawn the node must not report that the feature works.
 function M.binary()
@@ -166,8 +172,12 @@ function M.run(feature, opts)
   end
   local scratch, scratch_why = make_scratch(row.canary)
   local ctx = {
-    feature = row.name, canary = row.canary, row = row, mode = module.mode or 'loopback',
+    feature = row.name, canary = row.canary, row = row, mode = module.mode or 'child-node',
     scratch = scratch, home = paths.config(), now = tonumber(host.now()) or 0,
+    -- THE CALLER MODE REACHES THE CANARY (26/11): land passes cutting = true from inside a cut, and this ctx
+    -- dropped it, so release-update (which answers not_proven/cutting on such a node) could only answer FAIL -
+    -- a node that WAS cutting was judged as if it had already run the new build.
+    cutting = opts.cutting == true,
   }
   local called, ok, ran_stage, ran_detail = pcall(module.run, ctx)
   remove_scratch(scratch)
@@ -183,6 +193,18 @@ function M.run(feature, opts)
     return {
       feature = row.name, canary = row.canary, mode = ctx.mode, ok = false, off = true,
       stage = tostring(ran_stage or 'off'), detail = ran_detail and tostring(ran_detail) or nil,
+    }
+  end
+  -- THE FOURTH OUTCOME: 'not_proven'. A canary asked a question this node cannot answer - the mailbox and the
+  -- linked device live elsewhere - answers `return 'not_proven', stage, why`. No detector decides this:
+  -- the canary own answer does (Fable, 25/11).
+  -- It is NOT a pass (nothing was proven) and NOT a failure (nothing here is broken), and it records nothing:
+  -- the row's last real success keeps its own time, exactly as 'off' does. The release step refuses a release
+  -- whose canary is not_proven on EVERY node asked (feature_canary.aggregate).
+  if ok == 'not_proven' then
+    return {
+      feature = row.name, canary = row.canary, mode = ctx.mode, ok = false, not_proven = true,
+      stage = tostring(ran_stage or 'not_proven'), detail = ran_detail and tostring(ran_detail) or nil,
     }
   end
   if scratch_why and (ok == false or ok == nil) then ran_detail = tostring(ran_detail or '') .. ' (' .. scratch_why .. ')' end
@@ -212,7 +234,7 @@ function M.run_all(opts)
         local result = M.run(row.name, opts)
         -- An 'off' canary records NOTHING: neither a success (nothing was proven) nor a failure (nothing is
         -- broken), so the row's last real success keeps its own time and the reason is the operator's switch.
-        if not result.off then
+        if not result.off and not result.not_proven then
           result.recorded = feature_health.record(row.name, result.ok, {
             stage = result.stage, detail = result.detail, source = 'canary' }) and true or false
         end
@@ -226,7 +248,7 @@ end
 -- One line per result: what an operator and the release report read.
 function M.lines(results)
   local out = {}
-  local passed, failed, off, skipped = 0, 0, 0, 0
+  local passed, failed, off, skipped, notproven = 0, 0, 0, 0, 0
   for _, result in ipairs(results or {}) do
     if result.skipped then
       skipped = skipped + 1
@@ -234,16 +256,63 @@ function M.lines(results)
     elseif result.off then
       off = off + 1
       out[#out + 1] = string.format('  %-22s OFF   %s: %s', result.feature, tostring(result.stage), tostring(result.detail))
+    elseif result.not_proven then
+      notproven = notproven + 1
+      out[#out + 1] = string.format('  %-22s NOT PROVEN  %s: %s', result.feature, tostring(result.stage), tostring(result.detail))
     elseif result.ok then
       passed = passed + 1
-      out[#out + 1] = string.format('  %-22s PASS  %s', result.feature, tostring(result.stage))
+      -- THE MODE IS PART OF THE VERDICT (r8c item G). "self-wake PASS delivered" read as "this node's own
+      -- loop works" while the node delivered nothing for 2.5 hours on 24/11; the line now says WHOSE code was
+      -- exercised: a child-node the canary spawned, or a read this process made - never the live node's loop,
+      -- which is /health.wakes.
+      out[#out + 1] = string.format('  %-22s PASS  %s: %s', result.feature, tostring(result.mode or 'child-node'), tostring(result.stage))
     else
       failed = failed + 1
-      out[#out + 1] = string.format('  %-22s FAIL  %s: %s', result.feature, tostring(result.stage), tostring(result.detail))
+      out[#out + 1] = string.format('  %-22s FAIL  %s: %s: %s', result.feature, tostring(result.mode or 'child-node'), tostring(result.stage), tostring(result.detail))
     end
   end
-  table.insert(out, 1, string.format('canaries: %d passed, %d failed, %d off, %d off-node', passed, failed, off, skipped))
+  table.insert(out, 1, string.format('canaries: %d passed, %d failed, %d off, %d not proven, %d off-node', passed, failed, off, notproven, skipped))
   return out
+end
+
+-- <answers> -> { failed = {...}, off = {...}, proven_nowhere = {...} }
+-- answers: a list of { node = <name>, results = { <run_all/run result tables> } } - this node first.
+--
+-- PROVEN NOWHERE IS NAMED, NOT RED (26/11, Fable, which removes the rule of 25/11). This aggregate still says
+-- WHICH features no node could answer, and each entry carries the reason it gave (its stage, e.g. no_data).
+-- What that means for the release is decided one level up (land's canaries step): a not_proven no_data is
+-- listed under "NOT PROVEN ON ANY NODE" and the step passes, because the canary runs in a CLI process on a
+-- serving node and cannot see what that node serves. A FAIL and a cutting (release-update) proven nowhere stay
+-- red there - see M.release_not_proven in lua/core/land.lua.
+function M.aggregate(answers)
+  local proven, asked, stage_of, failed, off, nowhere = {}, {}, {}, {}, {}, {}
+  for _, answer in ipairs(answers or {}) do
+    local node = tostring((type(answer) == "table" and answer.node) or "?")
+    for _, result in ipairs((type(answer) == "table" and answer.results) or {}) do
+      local feature = tostring(result.feature)
+      if result.ok and not result.skipped then proven[feature] = true end
+      if result.off then
+        off[#off + 1] = node .. "/" .. feature .. " (" .. tostring(result.stage) .. ")"
+      elseif result.skipped then
+        -- off-node is not an answer about this feature's health
+      elseif result.not_proven then
+        asked[feature] = (asked[feature] or 0) + 1
+        stage_of[feature] = tostring(result.stage or "not_proven")
+      elseif result.ok then
+        -- a pass on this node: already recorded above, and it is not a failure of anything
+      else
+        failed[#failed + 1] = string.format("%s %s (%s)", node, feature, tostring(result.stage))
+      end
+    end
+  end
+  for feature, count in pairs(asked) do
+    if not proven[feature] then
+      nowhere[#nowhere + 1] = string.format("%s (%s; not proven on %d node(s) asked)",
+        feature, tostring(stage_of[feature] or "not_proven"), count)
+    end
+  end
+  table.sort(failed); table.sort(nowhere)
+  return { failed = failed, off = off, proven_nowhere = nowhere }
 end
 
 return M

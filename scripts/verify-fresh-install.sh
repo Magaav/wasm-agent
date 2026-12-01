@@ -1,0 +1,412 @@
+#!/usr/bin/env bash
+# A RELEASE PROVES ITSELF BY INSTALLING ITS OWN PUBLIC BUNDLE (Fable 22/11).
+#
+#   bash scripts/verify-fresh-install.sh --commit <sha40> [--base URL|file://DIR] [--ref REF] [--index URL]
+#        [--root DIR] [--keep] [--with-node] [--no-aarch64] [--no-upgrade] [--timeout SECONDS]
+#
+# WHAT IT PROVES, and why it is a program and not a paragraph in a report: a release is done when a machine that
+# has NOTHING can install it. Every 22/11 cut published a bundle nobody had tried on a fresh machine, and the one
+# that was tried (v0.1.0-alpha.16, a scratch HOME) was refused - the installer fetched the verifier but not the
+# keys it verifies against. This runs the whole public path, after the channel is published:
+#
+#   fresh    the PUBLIC ONE-LINER (scripts/install.sh, the line a new machine pastes) into a scratch HOME and its
+#            default prefix ~/.local/bin: the front door reads the channel index, fetches the core from the commit
+#            the entry names and checks it against the entry's installer pin, the core verifies the release's
+#            signature against the keys that travelled with it and every member against files.sha256, the binary
+#            is asked to name its own build, the node is started once and asked /health, and the updater shipped
+#            beside the binary answers --check with "current". No service is installed and no font is touched.
+#   aarch64  the same proof for the arm64 bundle under qemu-user, when this machine can execute a foreign ELF:
+#            the arch is reported by a fixture "uname" on PATH (the way scripts/test-install.sh proves the
+#            platform matrix) and every executed byte of the bundle goes through binfmt_misc's qemu-aarch64. The
+#            proof LINE says so, because qemu is not a real arm64 machine. When qemu-user, its binfmt handler or
+#            the arm64 entry is missing, this is a NAMED not_proved - never a silent skip and never green.
+#   upgrade  the PREVIOUS bundle the channel publishes is installed into its own scratch HOME, and then THAT
+#            install's own updater (<prefix>/scripts/install.sh --update, the command `wa update` runs) moves it
+#            to this release: the record, the binary's own build and /health must all name the new commit.
+#
+# WHERE IT READS THE CHANNEL: --base/--ref/--index. The default is the live public channel, which is what a fresh
+# machine reads. A fixture points it at a directory (--base file://DIR) holding what scripts/install.sh fetches
+# (DIR/REF/releases/index-linux.json, DIR/REF/scripts/linux/bootstrap.sh, the libs it sources and
+# config/release-keys.txt) - the shape scripts/test-install.sh builds. A file: channel needs the product's own
+# opt-in variables, and this script sets them for exactly those calls and no others (an allow-list).
+#
+# THE OUTPUT IS A CONTRACT (wa release cut's `fresh` step parses it):
+#   stdout  the transcript, and one line per proof, tab separated:
+#             proof<TAB>fresh|aarch64|upgrade|macos|windows<TAB><target or -><TAB>proved|not_proved<TAB><detail>
+#   stderr  fresh-install: <name>: <detail> for a refusal, which names the step's failure.
+#   exit    0 every proof it could attempt is proved (the ones it could not are named not_proved)
+#           1 a proof was attempted and FAILED (the refusal names it; the scratch directory is kept)
+#           2 nothing could be decided: usage, an unreadable channel, a commit the channel does not publish
+#
+# The scratch directory is removed on success and KEPT on failure, and its path is printed: a failure here is a
+# release-step failure and the evidence has to outlive the run that made it.
+set -uo pipefail
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)" || exit 2
+REPO_SLUG="Magaav/wasm-agent"
+DEFAULT_BASE="https://raw.githubusercontent.com/$REPO_SLUG"
+
+commit=""; base="$DEFAULT_BASE"; ref="main"; index_url=""; root=""
+keep=0; with_node=0; want_aarch64=1; want_upgrade=1; install_timeout=900
+work=""; node_version=""; EXTRA_KEYS=""
+
+say() { printf 'fresh-install: %s\n' "$*"; }
+note() { printf 'fresh-install: note: %s\n' "$*"; }
+proved=0; not_proved=0
+proof() { # KIND TARGET STATE DETAIL -> one contract line, and the counters the verdict ends with
+  case "$3" in proved) proved=$((proved+1)) ;; *) not_proved=$((not_proved+1)) ;; esac
+  printf 'proof\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4"
+}
+keep_scratch() { [ -n "$work" ] && [ -d "$work" ] && printf 'fresh-install: scratch kept at %s\n' "$work" >&2; }
+refuse() { # NAME DETAIL [EXIT] -> names the failure, keeps the scratch (cleanup prints where it is)
+  printf 'fresh-install: %s: %s\n' "$1" "$2" >&2
+  keep=1
+  exit "${3:-1}"
+}
+usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --commit) commit="${2:?--commit needs a value}"; shift 2 ;;
+    --base) base="${2:?--base needs a value}"; shift 2 ;;
+    --ref) ref="${2:?--ref needs a value}"; shift 2 ;;
+    --index) index_url="${2:?--index needs a value}"; shift 2 ;;
+    --root) root="${2:?--root needs a value}"; shift 2 ;;
+    --timeout) install_timeout="${2:?--timeout needs a value}"; shift 2 ;;
+    --keep) keep=1; shift ;;
+    --with-node) with_node=1; shift ;;
+    --no-aarch64) want_aarch64=0; shift ;;
+    --no-upgrade) want_upgrade=0; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) printf 'fresh-install: usage: unknown option %s (see --help)\n' "$1" >&2; exit 2 ;;
+  esac
+done
+base="${base%/}"
+[ -n "$index_url" ] || index_url="$base/$ref/releases/index-linux.json"
+case "$commit" in
+  [0-9a-f]*) ;;
+  *) printf 'fresh-install: usage: --commit takes a commit sha (got %s)\n' "${commit:-nothing}" >&2; exit 2 ;;
+esac
+[ "${#commit}" -eq 40 ] || { printf 'fresh-install: usage: --commit takes the FULL 40-hex commit (got %s)\n' "$commit" >&2; exit 2; }
+short="${commit:0:12}"
+
+if [ -n "$root" ]; then
+  mkdir -p "$root" || { printf 'fresh-install: scratch_unwritable: %s\n' "$root" >&2; exit 2; }
+  work="$(mktemp -d "$root/proof.XXXXXX")" || { printf 'fresh-install: scratch_unwritable: %s\n' "$root" >&2; exit 2; }
+else
+  work="$(mktemp -d "${TMPDIR:-/tmp}/wa-fresh-proof.XXXXXX")" || { printf 'fresh-install: scratch_unwritable: TMPDIR is not writable\n' >&2; exit 2; }
+fi
+cleanup() { if [ "$keep" = 1 ] || [ "${failed:-0}" = 1 ]; then keep_scratch; else rm -rf "$work"; fi; }
+trap cleanup EXIT
+
+fetch() { # URL DEST -> 0 copied, 1 not
+  case "$1" in
+    https://*|http://*) curl -fsSL --retry 2 --connect-timeout 20 -o "$2" "$1" 2>>"$work/fetch.err" ;;
+    file://*) cp -f -- "${1#file://}" "$2" 2>>"$work/fetch.err" ;;
+    *) printf 'url_scheme_refused: %s\n' "$1" >>"$work/fetch.err"; return 1 ;;
+  esac
+}
+
+say "channel $index_url"
+say "release $short: the proofs are this machine's own arch, the same under qemu-user for aarch64, and the upgrade from the previous published bundle"
+fetch "$index_url" "$work/index.json" \
+  || refuse channel_unreachable "$index_url could not be fetched ($(tail -1 "$work/fetch.err" 2>/dev/null)): no fresh machine can install from a channel this machine cannot read" 2
+
+# THE ENTRIES, read once: `new` is the entry this release published for a target, `prev` is the entry BELOW it
+# for the same target - the release a machine that installed earlier is still running. A malformed index is the
+# channel's own refusal (schema or entry), never something this script patches over: a broken entry is exactly
+# what a real machine would refuse, and the release must stop here rather than publish a channel nobody can use.
+selection="$(python3 - "$work/index.json" "$commit" <<'PY'
+import json,sys,re
+path,commit=sys.argv[1],sys.argv[2]
+try: doc=json.load(open(path))
+except Exception: print("ERR index_invalid: not JSON"); sys.exit()
+if doc.get("schema")!="wasm-agent-linux-release-index" or doc.get("schema_version")!=1:
+    print("ERR index_invalid: schema %r v%r is not wasm-agent-linux-release-index v1"%(doc.get("schema"),doc.get("schema_version"))); sys.exit()
+rows=[r for r in (doc.get("releases") or []) if isinstance(r,dict)]
+def complete(r):
+    return all(isinstance(r.get(k),str) and r.get(k) for k in ("tag","commit","target","manifest_sha256","url","node_version")) \
+        and isinstance(r.get("size"),int) and re.fullmatch(r"[0-9a-f]{64}",r["manifest_sha256"]) \
+        and re.fullmatch(r"[0-9a-f]{40}",r["commit"])
+def line(kind,row):
+    pin=row.get("installer_sha256") or ""
+    pin=pin if re.fullmatch(r"[0-9a-f]{64}",pin) else "absent"
+    return "\t".join([kind,row["target"],row["tag"],row["commit"],row["manifest_sha256"],row["url"],str(row["size"]),row["node_version"],pin])
+for target in ("x86_64-unknown-linux-musl","aarch64-unknown-linux-musl"):
+    for index,row in enumerate(rows):
+        if row.get("target")!=target or row.get("commit")!=commit: continue
+        if not complete(row): print("ERR index_invalid: malformed entry for %s at %s"%(target,commit[:12])); sys.exit()
+        print(line("new",row))
+        older=None
+        for later in rows[index+1:]:
+            if later.get("target")==target: older=later; break
+        if older is None:
+            for earlier in reversed(rows[:index]):
+                if earlier.get("target")==target: older=earlier; break
+        if older is not None and complete(older): print(line("prev",older))
+        break
+PY
+)"
+case "$selection" in
+  ERR*) refuse "${selection#ERR }" "the channel index cannot be used as it is: this release is not proved, and a machine reading the same entry would refuse it too" 2 ;;
+esac
+while IFS=$'\t' read -r kind target tag entry_commit manifest url size nodever pin; do
+  [ -n "${kind:-}" ] || continue
+  say "entry $kind $target $tag ($(printf '%.12s' "$entry_commit")) $size bytes"
+done <<< "$selection"
+
+host_arch="$(uname -m)"
+case "$host_arch" in
+  x86_64|amd64) host_target=x86_64-unknown-linux-musl ;;
+  aarch64|arm64) host_target=aarch64-unknown-linux-musl ;;
+  *) host_target="" ;;
+esac
+arm_target=aarch64-unknown-linux-musl
+entry_of() { printf '%s\n' "$selection" | awk -F'\t' -v k="$1" -v t="$2" '$1==k && $2==t {print; exit}'; }
+field() { printf '%s' "$1" | cut -f"$2"; }
+new_entry="$(entry_of new "$host_target")"
+prev_entry="$(entry_of prev "$host_target")"
+new_tag="$(field "$new_entry" 3)"
+node_version="$(field "$new_entry" 8)"
+[ -n "$node_version" ] || node_version="unknown"
+if [ -z "$host_target" ]; then
+  proof fresh "-" not_proved "this machine is $host_arch, and the channel publishes only x86_64 and aarch64 bundles, so there is nothing to install and check here"
+elif [ -z "$new_entry" ]; then
+  refuse not_published "the channel publishes no $host_target bundle for $short: a fresh machine on this arch would install SOME OTHER commit, so this release is not installable from its own channel" 1
+fi
+
+# ---------------------------------------------------------------- the machinery every proof shares
+free_port() { python3 -c 'import socket
+s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'; }
+
+# THE MCP NODE RUNTIME IS NOT WHAT THIS PROVES. bootstrap.sh downloads the pinned Node (30-60 MB, SHASUMS256
+# verified) for the MCP connectors when it is absent; the proof of the RELEASE is the wa pair, the channel and
+# the record. So a stand-in that answers v<node_version> is placed first, the transcript says so, and
+# --with-node downloads the real runtime instead.
+seed_node() { # PREFIX
+  mkdir -p "$1/node/bin" || return 1
+  printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo v%s; else echo "stand-in for the pinned Node runtime"; fi\n' "$node_version" > "$1/node/bin/node" || return 1
+  chmod +x "$1/node/bin/node"
+}
+
+# An empty PATH prefix must not become a leading empty element (which `bash` reads as the current directory):
+# the fixture path is either there or the inherited PATH is used unchanged.
+with_path() { if [ -n "${1:-}" ]; then RUN_PATH="$1:$PATH"; else RUN_PATH="$PATH"; fi; }
+
+# One install, in its own HOME, with the channel this script read and the prefix under that HOME. '$@' is the
+# command and its own arguments (the front door takes --join none, the core --rendezvous none); the common tail
+# is appended so no proof can forget --no-service or pick a port this machine already serves.
+run_in_scratch() { # HOME PREFIX PATHEXTRA INDEX LOG -- COMMAND...
+  local home="$1" prefix="$2" pathextra="$3" idx="$4" log="$5"; shift 6
+  local port client
+  port="$(free_port)"; client="$(free_port)"
+  (
+    cd "$work" || exit 99
+    export HOME="$home" XDG_CACHE_HOME="$home/.cache" XDG_CONFIG_HOME="$home/.config"
+    export WA_NO_FONT_SETUP=1 WA_INSTALL_BASE="$base" WA_INSTALL_REF="$ref" WA_INSTALL_DIR="$prefix"
+    export WA_LINUX_RELEASE_INDEX_URL="$idx"
+    # A trust root named by ONE proof and no other: see the upgrade section (a core run from this checkout trusts
+    # this checkout's keys, while a fresh machine trusts the keys the channel publishes).
+    if [ -n "$EXTRA_KEYS" ]; then export WA_RELEASE_KEYS="$EXTRA_KEYS"; fi
+    case "$idx$base" in
+      *file://*) export WA_INSTALL_ALLOW_LOCAL=1 WA_LINUX_RELEASE_ALLOW_LOCAL=1 ;;
+    esac
+    with_path "$pathextra"; PATH="$RUN_PATH" timeout "$install_timeout" "$@" \
+      --prefix "$prefix" --no-service --port "$port" --client-port "$client"
+  ) >"$log" 2>&1
+}
+
+record_field() { sed -n "s/^$2=//p" "$1/installed.txt" 2>/dev/null | head -1; }
+build_field() { ( cd "$work" && HOME="$2" "$1/wa" --build-info 2>/dev/null ) | sed -n "s/^$3=//p" | head -1; }
+version_line() { ( cd "$work" && HOME="$2" "$1/wa" --version 2>&1 ) | head -1; }
+
+# /health, from the installed node, on a port nothing else serves. The process is one THIS script started, and
+# it is stopped by pid: no pattern, no name, nothing else on this machine can be hit by it.
+probe_health() { # PREFIX HOME -> body on stdout; 0 when ok:true
+  local prefix="$1" home="$2" port client pid body="" i
+  port="$(free_port)"; client="$(free_port)"
+  (
+    cd "$work" || exit 99
+    export HOME="$home" XDG_CACHE_HOME="$home/.cache" XDG_CONFIG_HOME="$home/.config" WA_INSTALL_DIR="$prefix"
+    export WA_NO_FONT_SETUP=1
+    exec "$prefix/wa" serve --port "$port" --client-port "$client" --ui "$prefix/ui"
+  ) >"$work/health-$port.log" 2>&1 &
+  pid=$!
+  for i in $(seq 1 120); do
+    body="$(curl -fsS -m 2 "http://127.0.0.1:$port/health" 2>/dev/null)" && break
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.5
+  done
+  for i in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; kill -TERM "$pid" 2>/dev/null; sleep 0.1; done
+  kill -KILL "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  printf '%s' "$body"
+  case "$body" in *'"ok":true'*) return 0 ;; esac
+  return 1
+}
+health_field() { printf '%s' "$1" | python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("build") or "")
+except Exception: print("")' 2>/dev/null; }
+
+# THE UPDATER'S OWN CHECK: 'wa update --check' is the product command, and on a release install it runs the
+# updater that came with the bundle (scripts/install.sh --check) and compares the record with the channel.
+updater_current() { # PREFIX HOME LOG PATHEXTRA -> 0 when it says current
+  local prefix="$1" home="$2" log="$3" pathextra="$4" out
+  out="$( cd "$work" || exit 99
+    export HOME="$home" XDG_CACHE_HOME="$home/.cache" XDG_CONFIG_HOME="$home/.config" WA_INSTALL_DIR="$prefix"
+    export WA_NO_FONT_SETUP=1 WA_INSTALL_BASE="$base" WA_INSTALL_REF="$ref" WA_LINUX_RELEASE_INDEX_URL="$index_url"
+    case "$index_url$base" in *file://*) export WA_INSTALL_ALLOW_LOCAL=1 WA_LINUX_RELEASE_ALLOW_LOCAL=1 ;; esac
+    with_path "$pathextra"; PATH="$RUN_PATH" "$prefix/wa" update --check 2>&1 )"
+  printf '%s\n' "$out" >> "$log"
+  case "$out" in *"already runs the newest published bundle"*) return 0 ;; esac
+  return 1
+}
+
+# What an install of THIS release must have done, asked of the bytes and of the transcript. Every failure names
+# the part that is missing; 'the installer said it was fine' is never the evidence.
+verify_installed() { # LABEL PREFIX HOME TAG LOG PATHEXTRA
+  local label="$1" prefix="$2" home="$3" tag="$4" log="$5" pathextra="$6" seen version body hbuild pin
+  EXTRA_KEYS=""
+  seen="$(build_field "$prefix" "$home" commit)"
+  [ "$seen" = "$commit" ] \
+    || refuse install_wrong_commit "$label: the binary at $prefix/wa reports commit '${seen:-nothing}' and the channel entry names $short, so the bytes installed are not the release" 1
+  [ "$(record_field "$prefix" release)" = "$tag" ] \
+    || refuse record_release_mismatch "$label: installed.txt says release='$(record_field "$prefix" release)' and the channel entry is $tag" 1
+  grep -q 'is signed (release-signing-' "$log" \
+    || refuse signature_not_verified "$label: the install transcript carries no 'is signed (release-signing-...)' line, so the release's signature was not the thing that let these bytes in" 1
+  grep -q 'verified: .*- every member matches' "$log" \
+    || refuse members_not_verified "$label: the install transcript carries no 'every member matches' line, so files.sha256 was not checked against the archive" 1
+  pin="$(field "$new_entry" 9)"
+  if [ "$pin" != absent ]; then
+    grep -q 'pinned by the index entry' "$log" \
+      || refuse installer_pin_not_checked "$label: the entry carries installer_sha256 and the transcript does not say the core it fetched was checked against it" 1
+  else
+    note "$label: the entry predates installer_sha256 (installer_pin=absent), so the front door did not pin the core it fetched; the core still verified the release against the keys it carried"
+  fi
+  version="$(version_line "$prefix" "$home")"
+  say "$label: $prefix/wa --version -> $version"
+  if ! body="$(probe_health "$prefix" "$home")"; then
+    refuse health_failed "$label: the installed node did not answer /health with ok:true on a free port (log: $(ls "$work"/health-*.log 2>/dev/null | tail -1); last line: $(tail -1 "$(ls "$work"/health-*.log 2>/dev/null | tail -1)" 2>/dev/null))" 1
+  fi
+  hbuild="$(health_field "$body")"
+  [ "$hbuild" = "$tag" ] \
+    || refuse health_build_mismatch "$label: /health answered build='$hbuild' and the channel entry is $tag" 1
+  say "$label: /health answered ok:true, build $hbuild"
+  updater_current "$prefix" "$home" "$log" "$pathextra" \
+    || refuse updater_not_current "$label: the updater beside the binary does not answer 'already runs the newest published bundle' for $tag (the transcript is in $log)" 1
+  say "$label: wa update --check -> current"
+}
+
+node_note() { [ "$with_node" = 1 ] && printf '' || printf '; the MCP Node runtime was a stand-in answering v%s (--with-node downloads the real one)' "$node_version"; }
+
+# ---------------------------------------------------------------- 1. the fresh install (this machine)
+if [ -n "$host_target" ]; then
+  home="$work/home-fresh"; prefix="$home/.local/bin"; log="$work/install-fresh.log"
+  say "== fresh: the public one-liner, $new_tag for $host_target, into $prefix (no service, no fonts)"
+  [ "$with_node" = 1 ] || seed_node "$prefix"
+  if ! run_in_scratch "$home" "$prefix" "" "$index_url" "$log" -- \
+        sh "$ROOT/scripts/install.sh" --base "$base" --ref "$ref" --join none; then
+    sed 's/^/  | /' "$log" 2>/dev/null
+    refuse install_failed "fresh: the public one-liner refused ($(tail -2 "$log" 2>/dev/null | tr '\n' ' '))" 1
+  fi
+  sed 's/^/  | /' "$log" 2>/dev/null
+  verify_installed fresh "$prefix" "$home" "$new_tag" "$log" ""
+  proof fresh "$host_target" proved "$new_tag from the public one-liner into a scratch HOME: the core was pinned by the index entry and the release's signature verified, wa --build-info names $short, /health answered ok:true with build $new_tag, wa update --check says current$(node_note)"
+fi
+
+# ---------------------------------------------------------------- 2. the same install for aarch64 under qemu-user
+REAL_UNAME="$(command -v uname || echo /usr/bin/uname)"
+binfmt_ok() { [ -r /proc/sys/fs/binfmt_misc/qemu-aarch64 ] && grep -qx enabled /proc/sys/fs/binfmt_misc/qemu-aarch64 2>/dev/null; }
+arm_entry="$(entry_of new "$arm_target")"
+arm_tag="$(field "$arm_entry" 3)"
+if [ "$want_aarch64" != 1 ]; then
+  proof aarch64 "$arm_target" not_proved "--no-aarch64 was given: the arm64 bundle of this release was NOT installed or run, here or anywhere"
+elif [ -z "$arm_entry" ]; then
+  proof aarch64 "$arm_target" not_proved "the channel publishes no $arm_target bundle for $short, so there is no arm64 bundle to install"
+else
+  qemu="$(command -v qemu-aarch64-static 2>/dev/null || command -v qemu-aarch64 2>/dev/null || true)"
+  if [ -z "$qemu" ]; then
+    proof aarch64 "$arm_target" not_proved "qemu-user for aarch64 is not installed on this machine (qemu-aarch64-static or qemu-aarch64 on PATH), so the arm64 bundle published for $short cannot be executed here; install qemu-user-static, or run this proof on an arm64 node"
+  elif ! binfmt_ok; then
+    proof aarch64 "$arm_target" not_proved "qemu-user is installed ($qemu) but /proc/sys/fs/binfmt_misc/qemu-aarch64 is not an enabled handler, so this kernel cannot execute an arm64 ELF; register it (systemctl restart systemd-binfmt) or run this proof on an arm64 node"
+  else
+    home="$work/home-aarch64"; prefix="$home/.local/bin"; log="$work/install-aarch64.log"
+    mkdir -p "$work/fakebin-aarch64"
+    printf '#!/bin/sh\ncase "$1" in\n  -m) echo aarch64 ;;\n  *) exec %s "$@" ;;\nesac\n' "$REAL_UNAME" > "$work/fakebin-aarch64/uname"
+    chmod +x "$work/fakebin-aarch64/uname"
+    say "== aarch64: $arm_tag for $arm_target under $qemu, arch reported by a fixture uname (binfmt handler enabled)"
+    [ "$with_node" = 1 ] || seed_node "$prefix"
+    if ! run_in_scratch "$home" "$prefix" "$work/fakebin-aarch64" "$index_url" "$log" -- \
+          sh "$ROOT/scripts/install.sh" --base "$base" --ref "$ref" --join none; then
+      sed 's/^/  | /' "$log" 2>/dev/null
+      refuse install_failed "aarch64: the public one-liner refused the arm64 bundle ($(tail -2 "$log" 2>/dev/null | tr '\n' ' '))" 1
+    fi
+    sed 's/^/  | /' "$log" 2>/dev/null
+    verify_installed aarch64 "$prefix" "$home" "$arm_tag" "$log" "$work/fakebin-aarch64"
+    proof aarch64 "$arm_target" proved "$arm_tag installed and run under qemu-user ($(basename "$qemu"), binfmt handler enabled): the arch this machine reported came from a fixture uname on PATH, and every bundle byte that executed went through qemu, so this proves the bytes and the installer path for arm64 - not real arm64 hardware$(node_note)"
+  fi
+fi
+
+# ---------------------------------------------------------------- 3. the upgrade from the previous published bundle
+if [ "$want_upgrade" != 1 ]; then
+  proof upgrade "$host_target" not_proved "--no-upgrade was given: this release did not prove that it can be installed OVER the previous one"
+elif [ -z "$prev_entry" ]; then
+  proof upgrade "$host_target" not_proved "the channel publishes no earlier $host_target entry, so no machine can be running an older bundle of this channel"
+else
+  prev_tag="$(field "$prev_entry" 3)"; prev_commit="$(field "$prev_entry" 4)"
+  python3 - "$work/index.json" "$prev_entry" "$work/prev-index.json" <<'PY'
+import json,sys
+doc=json.load(open(sys.argv[1]))
+fields=sys.argv[2].split("\t")
+doc["releases"]=[{"tag":fields[2],"commit":fields[3],"target":fields[1],"manifest_sha256":fields[4],"url":fields[5],"size":int(fields[6]),"node_version":fields[7]}]
+json.dump(doc,open(sys.argv[3],"w"),indent=1)
+PY
+  home="$work/home-upgrade"; prefix="$home/.local/bin"
+  log="$work/install-upgrade.log"; log2="$work/update-upgrade.log"
+  say "== upgrade: $prev_tag ($(printf '%.12s' "$prev_commit")) first, then that install's own updater to $new_tag"
+  [ "$with_node" = 1 ] || seed_node "$prefix"
+  # THE TRUST ROOT OF THIS ONE INSTALL. The previous bundle is installed by the core from THIS checkout, whose
+  # root config/release-keys.txt is what that core trusts - but a machine installing the previous release trusted
+  # the keys the channel published beside that core. So they are fetched from where a fresh machine fetches them
+  # and named for this install only; without them the core verifies against the release tree's key set and can
+  # refuse a bundle the channel itself vouches for (measured: release_signature_invalid for the fixture key).
+  CHANNEL_KEYS="$work/channel-release-keys.txt"
+  if fetch "$base/$ref/config/release-keys.txt" "$CHANNEL_KEYS"; then
+    EXTRA_KEYS="$CHANNEL_KEYS"
+    say "trust root for this install: $base/$ref/config/release-keys.txt (the keys the channel publishes)"
+  else
+    EXTRA_KEYS=""
+    note "the channel serves no config/release-keys.txt, so the previous install trusts this tree's keys"
+  fi
+  # THE PREVIOUS BUNDLE, through the core: the channel's newest entry is THIS release, so the front door would
+  # (rightly) install this one; a machine that installed the previous release then ran exactly this core.
+  if ! run_in_scratch "$home" "$prefix" "" "file://$work/prev-index.json" "$log" -- \
+        bash "$ROOT/scripts/linux/bootstrap.sh" --index "file://$work/prev-index.json" --rendezvous none; then
+    sed 's/^/  | /' "$log" 2>/dev/null
+    refuse install_failed "upgrade: the previous bundle $prev_tag refused to install ($(tail -2 "$log" 2>/dev/null | tr '\n' ' '))" 1
+  fi
+  sed 's/^/  | /' "$log" 2>/dev/null
+  seen="$(build_field "$prefix" "$home" commit)"
+  [ "$seen" = "$prev_commit" ] \
+    || refuse previous_wrong_commit "upgrade: $prefix/wa reports commit '${seen:-nothing}' and $prev_tag is $prev_commit, so the upgrade would not start from the previous release" 1
+  if [ ! -x "$prefix/scripts/install.sh" ]; then
+    proof upgrade "$host_target" not_proved "$prev_tag shipped no updater beside its binary (a machine on it updates through the old bootstrap clone), so the update path this release ships is not exercised here"
+  else
+    say "== upgrade: $prev_tag's own updater ($prefix/scripts/install.sh --update)"
+    if ! run_in_scratch "$home" "$prefix" "" "$index_url" "$log2" -- \
+          sh "$prefix/scripts/install.sh" --update --base "$base" --ref "$ref" --join none; then
+      sed 's/^/  | /' "$log2" 2>/dev/null
+      refuse update_failed "upgrade: $prev_tag's own updater refused to install $new_tag ($(tail -2 "$log2" 2>/dev/null | tr '\n' ' '))" 1
+    fi
+    sed 's/^/  | /' "$log2" 2>/dev/null
+    verify_installed upgrade "$prefix" "$home" "$new_tag" "$log2" ""
+    proof upgrade "$host_target" proved "$prev_tag ($(printf '%.12s' "$prev_commit")) installed from the channel, then its own updater --update installed $new_tag: the record, the binary's own build and /health all name $short, and wa update --check says current$(node_note)"
+  fi
+fi
+
+# ---------------------------------------------------------------- the platforms this channel does not cover
+proof macos - not_proved "no public bundle channel for macOS: scripts/install.sh refuses by name (no_published_bundle_for_macos), so this release does not prove a Mac install"
+proof windows - not_proved "no public bundle channel for Windows: Windows installs through scripts/install.ps1, which this release does not run or prove"
+
+say "proved $proved, not proved $not_proved: a not_proved line names exactly what is missing and is never a pass"
+exit 0

@@ -28,6 +28,8 @@
 #   WA_MAIN_HEALTH_NICE   the priority (default 19: a health run never competes with a landing)
 #   WA_MAIN_HEALTH_KEEP=1 keep the scratch worktree (for reading a red row's own log)
 set -uo pipefail
+# This script's own tree (the no-progress watchdog lives beside it; the tree it measures may not have it yet).
+here_mh="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 usage() { sed -n '2,4p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 repo=${WA_MAIN_HEALTH_REPO:-$HOME/wasm-agent/checkout}
 out=${WA_MAIN_HEALTH_OUT:-}
@@ -40,6 +42,7 @@ while [ $# -gt 0 ]; do
   case $1 in
     --repo) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --repo needs a directory" >&2; exit 2; }; repo=$2; shift 2 ;;
     --out) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --out needs a file" >&2; exit 2; }; out=$2; shift 2 ;;
+    --sha) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --sha needs a commit" >&2; exit 2; }; want_sha=$2; shift 2 ;;
     --keep) keep=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "main-health: refused(unknown_argument): $1" >&2; usage >&2; exit 2 ;;
@@ -73,26 +76,48 @@ for tool in git flock nice; do
 done
 command -v jq >/dev/null 2>&1 || { echo "main-health: refused(jq_missing): jq is not on PATH, so the result file cannot be read" >&2; exit 2; }
 [ -d "$repo/.git" ] || [ -f "$repo/.git" ] || { echo "main-health: refused(no_repo): $repo is not a git checkout" >&2; exit 2; }
-sha=$(git -C "$repo" rev-parse --verify -q main 2>/dev/null) || {
-  echo "main-health: refused(no_main): $repo has no main to measure" >&2; exit 2; }
+# WHICH TIP IS GRADED, AND BY WHOM (28/11, operator). MEASURED: the loop announced "grading 12379703" and this script
+# graded 9eaa1dbc - the CHECKOUT's local `main` branch, which lags origin/main by however long nobody pulled, while the
+# loop claims origin/main. So a green page could be about a commit from hours ago and the line blamed a tip nobody
+# measured. Two fixes: the caller may pass the tip it claimed (--sha), and the default is origin/main AFTER a fetch,
+# never a local branch that only moves when a human pulls.
+want_sha=${want_sha:-}
+if [ -n "$want_sha" ]; then
+  sha=$(git -C "$repo" rev-parse --verify -q "$want_sha^{commit}" 2>/dev/null) || {
+    echo "main-health: refused(bad_sha): $repo does not have $want_sha" >&2; exit 2; }
+else
+  git -C "$repo" fetch -q origin 2>/dev/null || true
+  sha=$(git -C "$repo" rev-parse --verify -q origin/main 2>/dev/null) || \
+  sha=$(git -C "$repo" rev-parse --verify -q main 2>/dev/null) || {
+    echo "main-health: refused(no_main): $repo has no main to measure" >&2; exit 2; }
+fi
 short=${sha:0:12}
 
 mkdir -p "$root" "$(dirname "$out")" || { echo "main-health: refused(root_unwritable): $root or $out" >&2; exit 2; }
 # THE LOCK'S DIRECTORY TOO: flock cannot open a file in a directory that is not there, and the answer would
 # then be "no result file" about a run that never started (measured: a scratch home with no missions root).
 mkdir -p "$(dirname "$lock")" 2>/dev/null || { echo "main-health: refused(lock_unwritable): $(dirname "$lock")" >&2; exit 2; }
-tree=$root/wt-$short-$$
+# ONE STABLE WORKTREE OF MAIN'S TIP, reused (30/11). It used to be wt-<sha>-<pid>, a new path per run, and the
+# build root keys a cargo target dir by tree path: every health run - one after every landing since
+# five-lanes step 3 - paid a COLD build of the node binary and every component, at nice 19 but beside every
+# ship. One path keeps the builds warm; a lock keeps two runs from sharing it. The suite still runs in a tree
+# of its own, so a run that writes cannot touch the operator's checkout.
+tree=$root/tree
+exec 7>"$root/tree.lock"
+flock 7
 cleanup() {
   if [ "$keep" = 1 ]; then echo "main-health: kept $tree"; return; fi
-  git -C "$repo" worktree remove --force "$tree" >/dev/null 2>&1 || rm -rf "$tree"
-  git -C "$repo" worktree prune >/dev/null 2>&1 || true
+  git -C "$tree" clean -qfd >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
-
-# A SCRATCH WORKTREE OF MAIN'S TIP: the suite always runs in a tree of its own, so a run that writes (a
-# result file, a build child) cannot touch the operator's checkout.
-git -C "$repo" worktree add --quiet --detach "$tree" "$sha" >/dev/null 2>&1 || {
-  echo "main-health: refused(worktree_failed): cannot check out $sha into $tree" >&2; exit 2; }
+if git -C "$tree" rev-parse --git-dir >/dev/null 2>&1; then
+  git -C "$tree" checkout --quiet --detach --force "$sha" >/dev/null 2>&1 && git -C "$tree" clean -qfd >/dev/null 2>&1 || {
+    echo "main-health: refused(worktree_failed): cannot move $tree to $sha" >&2; exit 2; }
+else
+  rm -rf "$tree"; git -C "$repo" worktree prune >/dev/null 2>&1 || true
+  git -C "$repo" worktree add --quiet --detach "$tree" "$sha" >/dev/null 2>&1 || {
+    echo "main-health: refused(worktree_failed): cannot check out $sha into $tree" >&2; exit 2; }
+fi
 result=$root/fast-result-$short.json
 rm -f "$result"
 started=$(date +%s)
@@ -102,7 +127,7 @@ if ! flock -n -o "$lock" true 2>/dev/null; then
   { wa_lock_wait_note "$lock" 2>/dev/null || true; } >> "$root/fast-$short.log"
 fi
 WA_FAST_RESULT=$result WA_FAST_KEEP_LOGS=$root/fast-logs-$short \
-  flock -o "$lock" nice -n "$nice_level" bash -c "cd '$tree' && bash scripts/fast.sh" \
+  flock -o "$lock" nice -n "$nice_level" bash "$here_mh/scripts/no-progress-watchdog.sh" --name main-health -- bash -c "cd '$tree' && bash scripts/fast.sh" \
   > "$root/fast-$short.log" 2>&1
 rc=$?
 seconds=$(( $(date +%s) - started ))

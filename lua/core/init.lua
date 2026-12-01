@@ -49,6 +49,22 @@ do
   end
 end
 
+-- A NODE THAT STARTS AFTER A CUT FINISHES THE MIGRATION ITSELF (slice (b), requirement 5). The shell half
+-- renames a legacy path aside and then links it through the pointer, so a cut between the two leaves the path
+-- absent on purpose (the binary falls back to its compiled-in Lua and says so once). Putting it back cannot be a
+-- shell script - the script may be the thing that is missing - so it happens here, before the tree is needed and
+-- before the ledger is opened. It is inert on a node with no version pointer (today's layout) and it never
+-- replaces a real file or directory. Its own module, so the one rule has one place.
+do
+  local ok, repair = pcall(dofile, "lua/core/version_repair.lua")
+  if ok and type(repair) == "table" and type(repair.repair) == "function" then
+    local ok2, result = pcall(repair.repair, {})
+    if ok2 and type(result) == "table" and (result.repaired or 0) > 0 then
+      io.stderr:write("wa: finished a half-done version migration (" .. result.repaired .. " link(s) put back)\n")
+    end
+  end
+end
+
 memory.setup()
 
 local function line(item)
@@ -112,6 +128,13 @@ end
 -- first and falls through to this node's own update when the second word is not a node name.
 -- `wa update --all` is the read-only table of every node this node can see (lua/core/update_all.lua).
 if command == "update" or command == "--update" then
+  -- `wa update requests [--sweep]` FIRST: the record listing and the named sweep (update-requests-settle). Parsed here
+  -- because `requests` must never be mistaken for a node name by the fabric form below.
+  if args[2] == "requests" then
+    local rest = {}
+    for i = 2, #args do rest[#rest + 1] = args[i] end
+    os.exit(dofile("lua/core/update_requests_cli.lua").run(rest) or 0)
+  end
   -- `wa update --all`: one read-only table over the fabric (lua/core/update_all.lua). Parsed BEFORE the
   -- fabric form below, because that one reads its first word as a node name and falls through on a flag -
   -- and `--all` must never be mistaken for a node called `--all` on the path that installs things.
@@ -122,25 +145,189 @@ if command == "update" or command == "--update" then
       return
     end
   end
+  -- ONE COMMAND, AND IT TELLS YOU WHAT HAPPENED (Fable/Victor, 24/11, slice 1). Parsed before anything
+  -- acts: `--follow` attaches to a deploy already in flight and asks for nothing; `--detach` writes the
+  -- request and returns; with neither, `wa update` writes the request and follows it to its end.
+  -- MEASURED on `work`, 24/11: `wa update` printed nothing for minutes while a build ran, and 361 s into
+  -- a build that died it printed nothing at all. Nobody should have to know a file path, or a second
+  -- command, to learn what the install they started is doing or how it ended.
+  local check, follow_only, detach, verbose = false, false, false, false
+  for i = 2, #args do
+    local flag = tostring(args[i])
+    if flag == "--check" then check = true
+    elseif flag == "--follow" then follow_only = true
+    elseif flag == "--detach" then detach = true
+    elseif flag == "--verbose" then verbose = true end
+  end
   local remote = dofile("lua/core/remote_update.lua").cli(args)
   if remote ~= nil then os.exit(remote) end
-  local check = false
-  for i = 2, #args do if args[i] == "--check" then check = true end end
+  -- `wa update --accept <id>`: THE DETACHED SIDE of a request this node already accepted
+  -- (lua/core/remote_update.lua, M.spawn_accepted). It is the child the accepting peer call starts, so
+  -- the expensive tail of a remote request - the pre-update backup (101 s measured on `work` 24/11), then
+  -- the request to this node's own Sentinel - runs after the caller's relay deadline has expired, and the
+  -- accept record it settles is what that caller polls by id. Not a verb a human types: the id is on the
+  -- record the accept wrote.
+  local accept_index = nil
+  for i = 2, #args do if args[i] == "--accept" then accept_index = i end end
+  if accept_index then
+    local accepted_id = args[accept_index + 1]
+    if type(accepted_id) ~= "string" or accepted_id == "" then
+      print("wa update --accept <id>: the id of the request this node accepted is required")
+      os.exit(2)
+    end
+    local answered = dofile("lua/core/remote_update.lua").run_accepted(accepted_id)
+    print(tostring(answered and (answered.detail or answered.error) or "the accepted request produced no answer"))
+    os.exit((answered and answered.ok == true) and 0 or 1)
+  end
+  -- THE SCREEN FIRST, THE MODULES AFTER (bug 4, Victor 27/11: "wa update took a really long time to output the
+  -- first line. We need instantaneous"). MEASURED before this reorder on this node: `wa update --follow` put its
+  -- first byte on a pipe at 585 ms, while `wa --version` answered in 6 ms - so the cost was this branch loading
+  -- update.lua, redact.lua and update_follow.lua (three dofiles) BEFORE the screen existed. The line is drawn
+  -- now, then the modules are read, because nothing on the first line depends on them.
+  -- the ONE line and the ONE last line (mission update-is-one-line); it decides nothing, it draws
+  local screen = dofile("lua/core/update_screen.lua")
+  local early_ui = nil
+  if not check then
+    early_ui = screen.new({ verbose = verbose })
+    early_ui:phase(screen.START)
+  end
   local updater = dofile("lua/core/update.lua")
-  local report = check and updater.check({}) or updater.run({ reason = "requested with `wa update`" })
   local redact = dofile("lua/core/redact.lua")
+  local follow = dofile("lua/core/update_follow.lua")
   if check then
+    local report = updater.check({})
     print(redact.text(report.message or json.encode(report)))
     -- The published release, as a second, separate fact (the window's banner reads the same check).
     local feed = updater.run({ check = true })
     if feed.release and feed.release.state == "behind" then print(redact.text("release feed: " .. feed.release.message)) end
-  else
-    print(redact.text(report.message or json.encode(report)))
-    if report.release and report.release.state == "behind" then print(redact.text("release: " .. report.release.message)) end
-    if report.observed and not report.ok then print(redact.text("observed: " .. tostring(report.observed))) end
+    -- (b)(i), Fable 24/11: "is there a published artifact for the commit I am on, and for the one I am
+    -- behind by". Two things the first version got wrong, both fixed here:
+    --   * IT REFRESHES FIRST. `--check` is the one place a person ASKS, and it answered from a list three
+    --     days old. Bounded (`banner.REFRESH_SECONDS`), and a failed refresh is named with the old list's
+    --     own date - never silently skipped, never read as "this is current".
+    --   * IT NAMES THE RELEASE THE INSTALLER WOULD TAKE. "no published binary for <sha>" is true by name
+    --     and false in effect: the installer also accepts a release built from the same compiled inputs.
+    --     `listing` runs that lookup (`M.covering`) and prints the tag it finds; when the lookup cannot
+    --     run, its own fallback sentence says what the installer will do at install time.
+    local banner_ok, banner = pcall(dofile, "lua/core/update_banner.lua")
+    if banner_ok and type(banner) == "table" and type(banner.listing) == "function" then
+      local refreshed = { ok = false, reason = "refresh_unavailable" }
+      if type(banner.refresh) == "function" then
+        refreshed = banner.refresh({ tree = report.tree, seconds = banner.REFRESH_SECONDS })
+      end
+      local listing = banner.listing({
+        installed = report.installed, target = report.target, tree = report.tree,
+        read = refreshed.ok and "just now" or nil,
+        refresh_failed = (not refreshed.ok) and tostring(refreshed.reason or "refresh_failed") or nil,
+        cache_root = updater.install_dir() .. "/node-binaries",
+        seconds = banner.REFRESH_SECONDS,
+      })
+      for _, line in ipairs(listing.lines or {}) do print(redact.text(line)) end
+    end
+    return
   end
-  if report.next then print(redact.text("next: " .. report.next)) end
-  if report.ok == false then os.exit(1) end
+  -- ONE MOVING LINE, AND ONE LAST LINE THAT SAYS WHAT HAPPENED (mission update-is-one-line, Fable and
+  -- Victor 25/11). The screen is opened BEFORE anything is read, fetched or asked: the first line is on the
+  -- terminal in the first milliseconds. MEASURED with the old path on a scratch node with no network: the
+  -- first byte came at 1.2-1.6 s, because `updater.facts`, the git fetch, the sentinel round trip and the
+  -- pre-update backup all ran before anything was printed - and on `work` those seconds are a network's.
+  -- Nothing the installer says is printed: it goes to the log the last line names, and `--verbose` streams
+  -- it for the person who asks for it.
+  local ui = early_ui or screen.new({ verbose = verbose })
+  local function now_s() return tonumber(host.now and host.now() or os.time()) or 0 end
+  if not early_ui then ui:phase(screen.START) end
+  local asking_since = now_s()
+  local report, plan
+  -- `--verbose` notes: the sentences the quiet screen does not print (the install's plan, the sentinel's
+  -- queue line, the advice). Collected whatever the mode, printed only when somebody asked.
+  local notes = {}
+  if follow_only then
+    -- No request is written: attach to the newest deploy this node still has in flight, and say so
+    -- plainly when there is none.
+    local request, why = follow.latest({})
+    if not request then
+      ui:finish(screen.not_updated("there is no deploy in flight to follow: " .. tostring(why)))
+      os.exit(1)
+    end
+    report = { ok = true, request = request }
+    notes[#notes + 1] = "following the newest deploy on this node: " .. tostring(request)
+  else
+    -- THE FAST PATH FIRST (budget: "already up to date" under 1 s and ONE request, no git fetch, no
+    -- sentinel round trip). It is a local read plus ONE `git ls-remote`, and it answers only when the
+    -- install record, the tree's HEAD and origin's main AGREE; any unknown falls through to the slow path.
+    local quick = updater.up_to_date({})
+    if quick.known == true and quick.current == true then
+      ui:finish(screen.current(quick.commit))
+      return
+    end
+    report = updater.run({ reason = "requested with `wa update`" })
+    -- THE PLAN SAID WHAT THIS INSTALL IS: a download or a build (follow.plan). It is a note now: on the
+    -- screen the phase itself says `downloading` or `compiling`, from the installer's own words.
+    if report.ok == true then
+      plan = follow.plan({ target = report.commit or "", tree = report.tree, install = report.install })
+      for _, line in ipairs(plan.lines or {}) do notes[#notes + 1] = redact.text(line) end
+    end
+    if report.message then notes[#notes + 1] = redact.text(report.message) end
+    if report.release and report.release.state == "behind" then notes[#notes + 1] = redact.text("release: " .. tostring(report.release.message)) end
+    if report.observed and not report.ok then notes[#notes + 1] = redact.text("observed: " .. tostring(report.observed)) end
+    if report.next then notes[#notes + 1] = redact.text("next: " .. tostring(report.next)) end
+  end
+  if verbose then
+    for _, line in ipairs(notes) do ui:line(line) end
+    ui:line(redact.text(follow.HINT))
+  end
+  -- NOT UPDATED: one sentence, and the promise the person needs to walk away - the node still runs what it
+  -- ran. The log line names where the installer's own words are, when there are any.
+  if report.ok ~= true then
+    ui:finish(screen.not_updated(redact.text(report.message or report.error or report.status or "the update did not run")))
+    os.exit(1)
+  end
+  -- A QUESTION ALREADY ANSWERED: this node runs the commit an update would install. Nothing is written,
+  -- nothing is fetched and nothing is asked of the sentinel (`update.up_to_date`, the fast path).
+  if report.status == "current" then
+    ui:finish(screen.current(report.installed_commit or report.commit))
+    return
+  end
+  local p = follow.paths({})
+  -- A RELEASE INSTALL QUEUES A UNIT AND IS NOT WATCHED FROM HERE: its log is the unit's own. MEASURED
+  -- 25/11: the old path followed a sentinel request that a release update never writes, and ended 1800 s
+  -- later on a failure it had invented.
+  if report.queued == true and report.request == nil then
+    ui:finish(screen.not_updated("the install is queued as " .. tostring(report.unit or "a unit") ..
+      " and had not reported when this command ended"), report.log or p.deploy_out)
+    return
+  end
+  if detach and not follow_only then
+    ui:finish(redact.text(follow.DETACHED), follow.request_log({ request = report.request }) or p.deploy_out)
+    return
+  end
+  -- `triple` travels into the follow because the one line that may say "building from source" names the
+  -- machine's channel: it is printed only when the installer itself declared a build.
+  local result = follow.follow({ request = report.request, started_at = asking_since,
+    target = report.commit or "", triple = plan and plan.triple or nil, install = report.install,
+    screen = ui, verbose = verbose })
+  -- ONE LOG FILE PER UPDATE, named in the last line (item 4): a deploy appends every install to one file,
+  -- so this request's own section is copied to its own file. When the copy cannot be made the deploy's own
+  -- log is named instead - the person is never left without the words.
+  local log = follow.request_log({ request = report.request }) or p.deploy_out
+  local taken = math.max(0, now_s() - asking_since)
+  local commit = result.commit or report.commit or ""
+  if result.state == "installed" then
+    ui:finish(screen.updated(updater.version_at(report.tree, commit), commit, taken), log)
+    return
+  end
+  if result.state == "installed_with_problems" then
+    -- THE INSTALL HAPPENED and something else did not: the good news first, because it is the true one.
+    ui:finish(screen.with_problems(commit, result.problems, result.detail), log)
+    os.exit(1)
+  end
+  if result.unperformed or result.timed_out or result.unknown then
+    ui:finish(screen.not_updated("this deploy is still queued: the sentinel has not started it (" ..
+      tostring(result.body or "no phase reported") .. ")"), log)
+    os.exit(1)
+  end
+  ui:finish(screen.not_updated(result.detail or result.body or "the deploy did not install this node"), log)
+  os.exit(1)
   return
 end
 
@@ -153,6 +340,14 @@ end
 -- `wa events --follow --kind land` prints the steps as they happen, one JSON object per line with --json.
 if command == "events" then
   local code = dofile("lua/core/event_ledger.lua").cli(args)
+  if code and code ~= 0 then os.exit(code) end
+  return
+end
+
+-- `wa factory status`: the five lanes (ship | deploy | release | update | install) on one screen
+-- (lua/core/factory.lua, mission five-lanes step 0).
+if command == "factory" then
+  local code = dofile("lua/core/factory.lua").cli(args)
   if code and code ~= 0 then os.exit(code) end
   return
 end
@@ -170,6 +365,15 @@ end
 if command == "release" then
   -- `wa release cut`: the RELEASE loop (FACTORY.md rule 1) - a signed release from main's tip, rolled to the
   -- fleet. It is lua/core/land.lua's state machine with nothing to land, so that module answers it.
+  -- `wa release rehearse` (lua/core/release_rehearse.lua): the gates a cut depends on, run against the real fleet,
+  -- changing nothing. Not `wa update` and not a release: no build, tag, publish or deploy - it reads each ring
+  -- node own record and asks every node for its canaries. The release verb is the binary own (rust/wa-host/src/ release.rs)
+  -- plus this door, so the verb lives HERE and not in a second `command == release` branch.
+  if args[2] == "rehearse" then
+    local code = dofile("lua/core/release_rehearse.lua").run({ table.unpack(args, 3) })
+    if code and code ~= 0 then os.exit(code) end
+    return
+  end
   if args[2] == "cut" then
     local code = dofile("lua/core/land.lua").release_cli(args)
     if code and code ~= 0 then os.exit(code) end
@@ -505,6 +709,12 @@ elseif command == "services" then
   -- node. Every verb goes through the registry's own master gate (lua/core/services.lua).
   local code = dofile("lua/core/services_cli.lua").run({ table.unpack(args, 2) })
   if code and code ~= 0 then os.exit(code) end
+elseif command == "mcp" then
+  -- `wa mcp list`: the same two groups and columns `/mcp` draws, as plain text, with no turn and no model
+  -- (lua/core/mcp_cli.lua, `run_cli`). It prints the balloon's own first page rather than a table of its
+  -- own, so the window and a pipe cannot disagree about a row.
+  local answer = dofile("lua/core/mcp_cli.lua").run_cli({ table.unpack(args, 2) })
+  if type(answer) == "table" and answer.exit then os.exit(answer.exit) end
 elseif command == "approve" then
   -- The operator's gate on outgoing WhatsApp drafts (lua/core/approve.lua, docs/APPROVE.md): the
   -- switch, the queue of drafts, and the decision. Every answer comes from the node that HOLDS THE
@@ -777,6 +987,7 @@ elseif command == "help" or command == "--help" or command == "-h" then
   print("    stt status | stt role <producer|worker|both|off> [--producer <node>]  this node's speech role, changed live")
   print("    capabilities [--json]  what this node can do: every registered host capability")
   print("    services list|status|start|stop|enable|disable <name>  service components, no turn required")
+  print("    mcp list [--all] [--width <columns>]  the MCP connectors this node can use, in two groups")
   print("    eval capture|list|run|report|verdict|reviewer  freeze real tasks, replay isolated, review a branch, read metrics")
   print("    whatsapp archive list|cut|restore|unload|push|expire [YYYY-MM]  the index's monthly archives")
   print("    whatsapp posting status|on|off|allow <chats>|alerts on|off|language <code>  the component's transcript posting switch")

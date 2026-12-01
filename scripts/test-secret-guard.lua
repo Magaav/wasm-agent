@@ -22,6 +22,33 @@ local sg=dofile('lua/core/secret_guard.lua')
 local checks=0;local function check(v,label)assert(v,label);checks=checks+1 end
 local ctx={user_id='master',role='master'}
 local function call(name,args)return tools.dispatch(memory,name,args,'master',ctx)end
+-- ---- text the model AUTHORS is not an open (worker notes 145, 251, 253) ---------------------------
+-- MEASURED 23/11 on 0d8657e5: `bash` with a commit message that merely NAMES a guarded path was refused,
+-- so the whole command was lost and the round went on rewording a sentence. A message literal cannot
+-- reach the path; a message holding a substitution can, and stays refused.
+local function bash(command) return call('bash',{command=command}) end
+local told = bash('git commit -m "the registry is no longer editable in ~/.wasm-agent/memory.db"')
+check(told == nil or told.error ~= 'secret_path_denied','a commit message may name the path: '..json.encode(told))
+local told_single = bash("git commit -m 'the fix documents ~/.wasm-agent/memory.db'")
+check(told_single == nil or told_single.error ~= 'secret_path_denied','single quotes too: '..json.encode(told_single))
+local body = bash('gh pr create --title x --body "what the memory.db fix does"')
+check(body == nil or body.error ~= 'secret_path_denied','--body is a message as well: '..json.encode(body))
+-- ...and every shape that can actually OPEN the path is still refused.
+local opened = bash('sqlite3 ~/.wasm-agent/memory.db "select 1"')
+check(opened and opened.error=='secret_path_denied','the path itself is still refused: '..json.encode(opened))
+local substituted = bash('git commit -m "$(cat ~/.wasm-agent/memory.db)"')
+check(substituted and substituted.error=='secret_path_denied','a message that RUNS something is refused: '..json.encode(substituted))
+local chained = bash('git commit -m "a message" && cat ~/.wasm-agent/memory.db')
+check(chained and chained.error=='secret_path_denied','a second command in the same line is still seen: '..json.encode(chained))
+local notamessage = bash('cat --bodyfile ~/.wasm-agent/memory.db')
+check(notamessage and notamessage.error=='secret_path_denied','an option that merely STARTS like a message is not one: '..json.encode(notamessage))
+-- A document the model writes is its own text: only its PATH is judged, never its words.
+local wrote = call('write',{path=data..'/notes/report.md',content='the store is '..data..'/memory.db and it is refused'})
+check(wrote and wrote.ok~=false,'a document may quote the path: '..json.encode(wrote))
+-- The store note names the surface that actually reads the ledger (`wa events`), not only the vault tools.
+local store = sg.check('read',{path=data..'/memory.db'})
+check(store and store.note and store.note:find('wa events',1,true)~=nil,'the store note names wa events: '..json.encode(store and store.note))
+
 for _,c in ipairs({{'read',{path='~/.wasm-agent/secrets/mail-x.env'}},{'ls',{path='/home/agent/.wasm-agent/secrets'}},
   {'grep',{pattern='PASS',path='$HOME/.wasm-agent/secrets'}},{'bash',{command='cat ~/.wasm-agent/secrets/mail-x.env'}},
   {'bash',{command='python3 -c "open(\'/home/agent/.wasm-agent/secrets/x\')"'}},{'read',{path='~/.config/wasm-agent-sandbox/vault.env'}},
@@ -102,5 +129,14 @@ check(sg.check('write', {path = data .. '/memory.db'}) ~= nil, 'the resolved dat
 check(sg.check('read', {path = data .. '/scripts/mcp-client.mjs'}) ~= nil, 'and its script directory')
 check(sg.check('write', {path = '/tmp/an-ordinary-note.txt', content='x'}) == nil,
   'an ordinary file outside every root is still allowed')
+
+-- A message to git or gh is data; the same option letters on another program are not (30/11): `sort -m` merges the
+-- quoted FILES, so stripping its operand would let a secret path through unread.
+check(sg.check('bash', {command = 'git commit -m "notes about .wasm-agent/secrets"'}) == nil,
+  'a git commit message that names a secret root is data, not a read')
+check(sg.check('bash', {command = "sort -m '~/.wasm-agent/secrets/k'"}) ~= nil,
+  'sort -m with a secret path is still refused: -m is a message only for git and gh')
+check(sg.check('bash', {command = "git log; sort -m '~/.wasm-agent/secrets/k'"}) ~= nil,
+  'and a git command earlier in the line does not make a later -m a message')
 
 print(string.format('secret guard ok (%d checks)', checks))

@@ -39,6 +39,8 @@ local BROAD = {
   bash = true, shell = true, client = true, remote = true,
   write = true, edit = true, spell_save = true, spell_run = true, spell_export = true,
   resource = true, integrate = true, codemode = true,
+  -- `run` is the code-mode door since 19c773a03 (27/11) and reaches every tool a script may call.
+  run = true,
 }
 
 -- THE GRAPH'S OWN SENTENCE AND NAME, KEPT APART (docs/GRAPH.md, 23/11). The graph is OFF by default, and a
@@ -75,7 +77,7 @@ local BUILTIN = {
     schema_version=1,id='orchestration-worker',builtin=true,operator_authorized=true,
     description='Explicit orchestration-mode task owner: implement, focused self-review, integrate and report. No nested workers or Sentinel.',
     instructions='Own the operator task end to end in your allocated worktree. Read session_worktree status, project docs and relevant skills. Implement using write/edit, self-review honestly, run focused checks, commit with Agent provenance, fetch/sync/refactor conflicts until mergeable, then use integrate to land through canonical main and verify remote. Do not directly edit canonical files, bypass hooks, force push or invent verification. If semantic conflict cannot be resolved safely, report the exact blocker and preserve work. No full release gate unless explicitly requested. NEVER call Sentinel, /update, deploy/install/restart scripts or write installed UI/assets/configuration. Only the coordinator publishes UI or installs code after readiness. Do not spawn children; no polling model loop. Complete and report; coordinator followup comes only after your report.',
-    allowed_tools={'skill','capabilities','recall','memories','session','search_messages','read','grep','ls','diagnose','write','edit','bash','operation','session_worktree','tool_result','integrate','codemode'},
+    allowed_tools={'skill','capabilities','recall','memories','session','search_messages','read','grep','ls','diagnose','write','edit','bash','operation','session_worktree','tool_result','integrate','run'},
     resources={},limits={max_depth=0,timeout_seconds=0,max_output_bytes=131072,max_prompt_bytes=262144},
   },
   guest = {
@@ -702,6 +704,15 @@ function M.control(args, ctx)
   ctx = derive_ctx(ctx)
   local action = tostring(args.action or "list")
   if action=='orchestration_mode' then return dofile('lua/core/orchestration_mode.lua').control(args,ctx) end
+  -- GIVING A PAUSED CHILD BACK (24/11). Owned by the NODE, never by a model or a client: the completion outbox calls
+  -- it from the node's own tick, once nothing waits for a deploy (`lua/core/completions.lua`). The child's session is
+  -- not the caller's - it is the run the runtime admitted - so the identity that reaches the host is the PARENT
+  -- session that owns the child, checked again there (`in_session_tree`).
+  if action=='resume' then
+    if ctx.subagent then return { error = 'subagent_recursion_forbidden' } end
+    return json.decode(host.subagent('resume', json.encode({
+      owner_user = ctx.user_id, session = ctx.session_id, id = tostring(args.id or args.subagent_id or '') })))
+  end
   if ctx.subagent then
     -- A child has no subagents of its own and may not inspect or control any.
     return { error = "subagent_recursion_forbidden" }
@@ -976,9 +987,29 @@ function wa_subagent_run(receipt_json)
   if tostring(receipt.context or "") ~= "" then
     prompt = prompt .. "\n\nContext:\n" .. tostring(receipt.context)
   end
+  -- A CHILD THE RUNTIME IS GIVING BACK (24/11): this run paused at a step boundary for a node install and the swap
+  -- is over. The continuation prompt says so - the same run, its own session's transcript, re-establish the real
+  -- state first - instead of the original task text, which would read as a fresh start (lua/core/deploy_pause.lua,
+  -- `child_resume_prompt`).
+  local resume = receipt.resume
+  if type(resume) == "table" and type(resume.prompt) == "string" and resume.prompt ~= "" then
+    prompt = resume.prompt
+  end
   local ran, reply = pcall(child.run, child, prompt, {})
   if not ran then
     return report("failed", { error = redact.text(tostring(reply)), session_id = receipt.session_id })
+  end
+  -- A PAUSED CHILD IS NOT A CHILD THAT ANSWERED (24/11). `deploy_pause.child_boundary` ended this run at its own
+  -- step because the node is waiting for, or installing, a build. The reply is that sentence, not a result: report
+  -- `paused` with the resume prompt and NO `reply`, so the runtime keeps the run resumable and the parent's
+  -- `await` answers "paused" instead of accepting the pause sentence as the work.
+  if child.deploy_pause then
+    return report("paused", {
+      note = redact.text(tostring(reply or "")),
+      resume = { prompt = tostring(child.deploy_pause_resume or prompt),
+        since = tonumber(child.deploy_pause.since), source = child.deploy_pause.source or "install" },
+      session_id = receipt.session_id,
+    })
   end
   reply = tostring(reply or "")
   local truncated = false
@@ -1069,18 +1100,60 @@ function wa_subagents(body, session)
 end
 
 local completions=dofile('lua/core/completions.lua')
+-- One entry per phase that met a lock: `{streak, until_ms}` (see `phase` below).
+local PHASE_BACKOFF = {}
+local PHASE_BACKOFF_BASE_MS = 2000
+local PHASE_BACKOFF_MAX_MS = 16000
 local sqlite_busy=dofile('lua/core/sqlite_busy.lua')
 -- One phase of the tick. A phase that meets a LOCK is deferred: the next tick is two seconds away, so
 -- losing this one is free, and raising would fail the call for weather (`[placement] lua/core/
 -- completions.lua:28: database is locked`, measured 2026-11-12 in serve.log). Any other failure keeps
 -- failing loudly - a bug must not become a quiet line.
 local function phase(name,fn)
+  -- A PHASE THAT MEETS A LOCK BACKS OFF, IT DOES NOT RE-TRY IN A LOOP (r7c, Fable 24/11). The node's own
+  -- placement thread calls this tick every two seconds; when the database is busy a phase that keeps asking is
+  -- CPU spent on a question hit already has an answer to, and MEASURED on the live node that thread ran at ~49 %
+  -- of a core for 29 minutes. The backoff is per phase, doubles from one skip to eight, and resets on the first
+  -- phase that succeeds - so a busy minute costs a handful of attempts instead of hundreds, and a healthy node is
+  -- untouched (the branch is only entered when a lock was actually seen).
+  local now_ms = tonumber(host.now and host.now())
+  local skip_until = PHASE_BACKOFF[name] and PHASE_BACKOFF[name].until_ms or 0
+  if now_ms and now_ms < skip_until then return end
   local ok,problem=pcall(fn)
-  if ok then return end
+  if ok then
+    if PHASE_BACKOFF[name] then PHASE_BACKOFF[name] = nil end
+    return
+  end
   local text=tostring(problem)
   if not sqlite_busy.is_busy(text) then error(problem,0) end
-  if host.log then pcall(host.log,'tick '..name..' deferred: '..text) end
+  local streak = (PHASE_BACKOFF[name] and PHASE_BACKOFF[name].streak or 0) + 1
+  local wait_ms = math.min(PHASE_BACKOFF_MAX_MS, PHASE_BACKOFF_BASE_MS * 2 ^ (streak - 1))
+  PHASE_BACKOFF[name] = { streak = streak, until_ms = (now_ms or 0) + wait_ms }
+  if host.log then pcall(host.log,'tick '..name..' deferred: '..text..' (skip '..wait_ms..' ms)') end
 end
+-- The last self-loop tick: when it ran and what it said if it raised (read by /health's wake facts).
+local SELFLOOP_TICK_AT, SELFLOOP_TICK_ERROR, SELFLOOP_TICK_LOGGED = 0, "", ""
+function M.selfloop_tick_state() return { at = SELFLOOP_TICK_AT, error = SELFLOOP_TICK_ERROR } end
+
+-- The one rule the tick's caller follows, pure enough to drive from a row: a raise is logged BY NAME, once per
+-- distinct error, and a clean tick clears the memo so a returning error is logged again.
+function M.record_tick(called, failure)
+  SELFLOOP_TICK_AT = os.time()
+  if called then
+    SELFLOOP_TICK_ERROR, SELFLOOP_TICK_LOGGED = "", ""
+    SELFLOOP_TICK_OKS = (SELFLOOP_TICK_OKS or 0) + 1
+    return
+  end
+  local reason = tostring(failure):gsub("^.*:%d+: ", ""):sub(1, 200)
+  SELFLOOP_TICK_ERROR = reason
+  if reason ~= SELFLOOP_TICK_LOGGED then
+    SELFLOOP_TICK_LOGGED = reason
+    if type(host) == "table" and type(host.log) == "function" then
+      pcall(host.log, "selfloop_tick_failed: " .. reason)
+    end
+  end
+end
+
 function wa_orchestrator_tick()
   phase('orchestrator',function() dofile("lua/core/orchestrator.lua").tick(M) end)
   phase('completions',function() completions.tick(M) end)
@@ -1092,8 +1165,37 @@ function wa_orchestrator_tick()
   -- dispatches. This is the half that works with ONLY the node serving - no terminal, no reader
   -- (lua/core/handle_wake.lua).
   phase('handle-wake',function() dofile('lua/core/handle_wake.lua').sweep() end)
-  pcall(dofile('lua/core/selfloop.lua').tick)
-  return "ok"
+  -- THE TICK NEVER DIES SILENTLY (Fable 24/11, from the live stall). MEASURED: this was a bare `pcall`, so when
+  -- the tick raised - "no such column: run_id", on a ledger created before r8a3 - nothing anywhere said so: the
+  -- node answered /health, looked alive, and dispatched nothing for 2.5 hours. The rule lives in M.record_tick so a
+  -- row can drive it with the same code the tick runs (a fixture that just breaks the schema can be healed by
+  -- setup()'s own upgrade before the tick ever runs).
+  local called, failure = pcall(dofile('lua/core/selfloop.lua').tick)
+  M.record_tick(called, failure)
+  -- The tick's own result, handed to the facts: it is how the node says which due rows it is deliberately NOT
+  -- dispatching (a build waits or installs), so a landing node is not reported as a stalled one.
+  local tick_result = called and type(failure) == "table" and failure or nil
+  -- AND THE NODE SAYS WHAT ITS OWN WAKE STATE IS (Fable 24/11, from the live stall). This entry is what the
+  -- placement thread calls every two seconds; its answer is stored by the serving layer and published as
+  -- /health's `wakes` (rust/wa-capabilities/src/serve.rs), so a dead tick is visible from outside with no
+  -- interpreter and no paid turn. The facts are read AFTER M.record_tick has recorded the outcome, so the
+  -- raise that stops a dispatch is in the same answer that reports it - and a tick that raised still reports.
+  -- ONE instance of the scheduler serves both halves of this answer: the one that is handed this tick's
+  -- outcome is the one asked for the facts. (`dofile` runs the file again, so the table it answers from is
+  -- not the one a second load would return - handing the outcome to a DIFFERENT copy would report `unknown`.)
+  local scheduler = dofile('lua/core/selfloop.lua')
+  if type(scheduler.set_tick_state_source) == "function" then scheduler.set_tick_state_source(M.selfloop_tick_state) end
+  local facts_ok, facts = pcall(function() return scheduler.wake_facts({ tick_out = tick_result }) end)
+  if not facts_ok then
+    return json.encode({ wakes = { known = false, reason = "wake_facts_failed",
+      error = tostring(facts):sub(1, 200) } })
+  end
+  facts.known = true
+  return json.encode({ wakes = facts })
 end
+
+-- THE NODE'S ENTRY, ALSO BY NAME ON THE MODULE (r8c iii): the node calls the global, and a row that wants to
+-- exercise it had no reachable handle - so the same function object is exported here.
+M.orchestrator_tick = wa_orchestrator_tick
 
 return M

@@ -3,7 +3,8 @@
 //! These are the only things the Lua agent cannot do by itself. Everything the
 //! agent *decides* lives in Lua; everything it *needs from the platform* lives
 //! here, so the same Lua can later run as a WASM component with these imports.
-use wa_host_support::lua::{arg_integer, arg_string, cstr, lua_createtable, lua_pushinteger,
+pub(crate) use wa_files::{file_digest, file_magic_value, which_on_path};
+use wa_host_support::lua::{arg_bytes, arg_integer, arg_string, cstr, lua_createtable, lua_pushinteger,
     lua_pushlstring, lua_pushnil, lua_pushnumber, lua_rawseti, lua_setfield, lua_touserdata,
     upvalue_index, LuaState};
 // The one answer shape shared with the kernel entry points (`components`, `service`, `state`), which
@@ -194,22 +195,6 @@ pub extern "C-unwind" fn canonical_path(l: *mut LuaState) -> c_int {
     1
 }
 
-/// A bare name resolved through the PROCESS environment's PATH - the one a spawned child inherits, and
-/// the one the kernel uses to start a program (operations.rs, the `program` branch of `start`).
-///
-/// host.executable_on_path below is the same answer from Lua, and it is not the same as
-/// host.getenv("PATH"): that reads the host's config overrides first (resolved_env), so a node whose
-/// config sets a PATH named one interpreter while the child ran another (round 7).
-pub(crate) fn which_on_path(name: &str) -> Option<String> {
-    let path = std::env::var("PATH").ok()?;
-    for dir in std::env::split_paths(&path) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate.to_string_lossy().to_string());
-        }
-    }
-    None
-}
 
 /// The shell `host.exec` runs commands with.
 ///
@@ -417,6 +402,13 @@ fn build_config(url: &str, read: u64) -> Result<ureq::config::Config, String> {
 /// anything was reported (measured 10/11: 12 minutes, session a073ee85). `first_response_seconds`
 /// lets that call bound itself in tens of seconds and name the outcome (`provider_stalled`).
 fn build_config_with(url: &str, read: u64, respond: u64) -> Result<ureq::config::Config, String> {
+    Ok(config_builder_with(url, respond)?.timeout_recv_body(Some(std::time::Duration::from_secs(read))).build())
+}
+
+/// The builder every config here starts from: connect, response deadline and trust - and NO body bound, which
+/// each use names for itself (a request its read timeout; a stream none, see http_transport::stream_agent).
+fn config_builder_with(url: &str, respond: u64)
+    -> Result<ureq::config::ConfigBuilder<ureq::typestate::AgentScope>, String> {
     let (connect, _, _) = http_timeouts();
     // Whose certificates are trusted is the machine's answer, not this call's - for a request that
     // can consult an anchor at all. wa-tls reads SSL_CERT_FILE / SSL_CERT_DIR the way OpenSSL does; a
@@ -427,12 +419,11 @@ fn build_config_with(url: &str, read: u64, respond: u64) -> Result<ureq::config:
     let mut builder = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_connect(Some(std::time::Duration::from_secs(connect)))
-        .timeout_recv_response(Some(std::time::Duration::from_secs(respond)))
-        .timeout_recv_body(Some(std::time::Duration::from_secs(read)));
+        .timeout_recv_response(Some(std::time::Duration::from_secs(respond)));
     if wa_tls::is_tls(url) {
         builder = builder.tls_config(wa_tls::tls_config().map_err(|error| error.to_string())?);
     }
-    Ok(builder.build())
+    Ok(builder)
 }
 
 fn agent(url: &str) -> Result<ureq::Agent, String> {
@@ -574,7 +565,18 @@ pub(crate) fn run_cancel_requested() -> bool {
     RUN_CANCEL_PROBE.get().map(|probe| probe()).unwrap_or(false) || cli_interrupted() || crate::subagents::cancel_requested()
 }
 
-    /// Answers JSON text (one string the caller decodes with `lua/vendor/json.lua`), never a Lua table.
+/// Answers JSON text (one string the caller decodes with `lua/vendor/json.lua`), never a Lua table.
+/// host.run_state(run_id) -> JSON text of {state: "queued"|"running"|"unknown"}
+///
+/// The Lua side asks this about the run a wake was admitted as (r8a): a resume whose completion is queued or running
+/// is LIVE, and re-arming it would spend a second paid turn behind the first.
+pub extern "C-unwind" fn run_state(l: *mut LuaState) -> c_int {
+    let run_id = unsafe { wa_host_support::lua::lua_tointegerx(l, 1, std::ptr::null_mut()) } as u64;
+    push_json(l, &json!({"state": crate::serve::run_state(run_id)}));
+    1
+}
+
+/// Answers JSON text (one string the caller decodes with `lua/vendor/json.lua`), never a Lua table.
 /// host.run_cancelled() -> JSON text of {cancelled, run_cancel, subagent_cancel}
 ///
 /// `cancelled` is true while either source is set. A foreground run's scoped
@@ -899,8 +901,11 @@ pub extern "C-unwind" fn sql_rows(l: *mut LuaState) -> c_int {
 
 /// host.sha256(text) -> hex
 pub extern "C-unwind" fn sha256(l: *mut LuaState) -> c_int {
-    let text = arg_string(l, 1).unwrap_or_default();
-    let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+    // BYTES, not a lossily decoded string: a caller that hashes a piece of a file is naming the piece,
+    // and two different pieces must not be able to answer one digest (a non-UTF-8 byte is still a
+    // byte). For text the two readings are identical.
+    let text = arg_bytes(l, 1).unwrap_or_default();
+    let digest = ring::digest::digest(&ring::digest::SHA256, &text);
     let hex: String = digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
     unsafe { lua_pushlstring(l, hex.as_ptr() as *const c_char, hex.len()) };
     1
@@ -1017,6 +1022,77 @@ pub extern "C-unwind" fn read_file(l: *mut LuaState) -> c_int {
     }
 }
 
+/// `host.read_range(path, offset, length) -> bytes | nil, reason`
+///
+/// The read a transfer between nodes is made of (`lua/core/remote_transfer.lua`). `read_file` answers a
+/// whole *text* file and refuses anything binary or over 8 MiB, so an artifact had no way to cross a
+/// node boundary in bounded memory: the only route was a shell slicing it with `dd`, one process per
+/// piece. This is the same read, bounded by the CALLER: at most `READ_RANGE_MAX_BYTES` at a byte
+/// offset, and nothing of the file is held past the piece answered.
+///
+/// An offset at or past the end answers the EMPTY string, which is the one honest answer there (a file
+/// has no bytes past its end, and a caller that knows the size reads it as end-of-file). A missing
+/// path, a directory, an unreadable file or a length past the ceiling answers nil and the reason by
+/// name - those are not "no bytes", and a caller that cannot tell them apart would write a truncated
+/// file and call it a transfer.
+pub(crate) const READ_RANGE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The decision `read_range` makes, split out so it can be tested without a Lua state.
+fn read_range_bytes(path: &str, offset: u64, length: u64) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    if length > READ_RANGE_MAX_BYTES {
+        return Err(format!("read_range_limit:{length}>{READ_RANGE_MAX_BYTES}"));
+    }
+    let metadata = std::fs::metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            format!("read_range_missing:{path}")
+        } else {
+            format!("read_range_unreadable:{error}")
+        }
+    })?;
+    if metadata.is_dir() { return Err(format!("read_range_is_a_directory:{path}")); }
+    let mut file = std::fs::File::open(path).map_err(|error| format!("read_range_unreadable:{error}"))?;
+    file.seek(SeekFrom::Start(offset)).map_err(|error| format!("read_range_unreadable:{error}"))?;
+    let mut buffer = vec![0u8; length as usize];
+    let mut filled = 0usize;
+    while filled < buffer.len() {
+        match file.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(taken) => filled += taken,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(format!("read_range_unreadable:{error}")),
+        }
+    }
+    buffer.truncate(filled);
+    Ok(buffer)
+}
+
+/// host.read_range(path, offset, length) -> that piece of the file as a Lua string, or `nil, reason`.
+/// Not JSON: the bytes ARE the answer (the same shape `read_file` keeps), so a chunk crosses the C ABI
+/// once, at its own size, and nothing re-encodes it.
+pub extern "C-unwind" fn read_range(l: *mut LuaState) -> c_int {
+    let path = arg_string(l, 1).unwrap_or_default();
+    let offset = arg_integer(l, 2).unwrap_or(0).max(0) as u64;
+    let length = arg_integer(l, 3).unwrap_or(0).max(0) as u64;
+    if path.is_empty() {
+        unsafe { wa_host_support::lua::lua_pushnil(l) };
+        let reason = "read_range_path_required";
+        unsafe { lua_pushlstring(l, reason.as_ptr() as *const c_char, reason.len()) };
+        return 2;
+    }
+    match read_range_bytes(&path, offset, length) {
+        Ok(bytes) => {
+            unsafe { lua_pushlstring(l, bytes.as_ptr() as *const c_char, bytes.len()) };
+            1
+        }
+        Err(reason) => {
+            unsafe { wa_host_support::lua::lua_pushnil(l) };
+            unsafe { lua_pushlstring(l, reason.as_ptr() as *const c_char, reason.len()) };
+            2
+        }
+    }
+}
+
 /// host.isatty(stream) -> boolean: is "stdout" (default), "stderr" or "stdin" a terminal?
 /// Not named `isatty` in Rust: with #[no_mangle] that replaced libc's own isatty process-wide, and the
 /// first caller (the test harness) crashed.
@@ -1114,128 +1190,13 @@ pub extern "C-unwind" fn file_magic(l: *mut LuaState) -> c_int {
     1
 }
 
-pub(crate) fn file_magic_value(path: &str) -> serde_json::Value {
-    use std::io::Read;
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) => return json!({"path": path, "magic": "missing",
-            "error": format!("{:?}", error.kind())}),
-    };
-    if metadata.is_dir() { return json!({"path": path, "magic": "unreadable", "size": metadata.len()}); }
-    if metadata.len() == 0 { return json!({"path": path, "magic": "empty", "size": 0}); }
-    // Round 9: a bounded HEAD, not four bytes. A PE's magic is not at its start - it is at the offset
-    // e_lfanew names - so four bytes cannot tell an MZ-only file from a real PE, and that difference is
-    // exactly what the allow-list needs. Still never the whole file: a hundred-megabyte interpreter costs
-    // these MAGIC_HEAD_BYTES and no more.
-    let mut head = Vec::with_capacity(MAGIC_HEAD_BYTES.min(metadata.len() as usize));
-    match std::fs::File::open(path) {
-        Ok(file) => match file.take(MAGIC_HEAD_BYTES as u64).read_to_end(&mut head) {
-            Ok(_) => {}
-            Err(error) => return json!({"path": path, "magic": "unreadable",
-                "error": format!("{:?}", error.kind())}),
-        },
-        Err(error) => return json!({"path": path, "magic": "unreadable",
-            "error": format!("{:?}", error.kind())}),
-    };
-    let magic = classify_magic(&head);
-    json!({"path": path, "magic": magic, "size": metadata.len()})
-}
 
-/// How many leading bytes the kind is decided from: a bounded head, never the whole file. Large enough
-/// for a PE's e_lfanew (typically 0x80-0x100) and for a universal binary's arch table.
-pub(crate) const MAGIC_HEAD_BYTES: usize = 4096;
 
-/// The most architectures a universal (fat) Mach-O header may name. It is also what separates 0xcafebabe
-/// the FAT BINARY from 0xcafebabe the JAVA CLASS: a class file follows it with minor+MAJOR version, and no
-/// Java class has a major below 45, while a fat header names one to a few architectures.
-const FAT_MAX_ARCH: u32 = 15;
 
-/// This HOST's own executable format: the only one a "native binary" may be. An ELF on macOS is a foreign
-/// binary, and foreign is not native - the allow-list admits what this node can actually run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HostFormat { Elf, MachO, Pe, Unknown }
 
-pub(crate) fn host_format() -> HostFormat {
-    if cfg!(target_os = "linux") || cfg!(target_os = "android") { HostFormat::Elf }
-    else if cfg!(target_os = "macos") || cfg!(target_os = "ios") { HostFormat::MachO }
-    else if cfg!(target_os = "windows") { HostFormat::Pe }
-    // A host this build was not written for: no format is native there (unknown is not yes).
-    else { HostFormat::Unknown }
-}
 
-fn native_if(is_host: bool, family: &'static str) -> &'static str {
-    if is_host { family } else { "foreign" }
-}
 
-/// The host's own kind of each leading-byte shape: `elf`, `macho`, `pe` only for THIS host's format, and
-/// `foreign` for another platform's executable. Also `script` (a shebang), `text`, `binary`, `empty`,
-/// `missing` or `unreadable`.
-pub(crate) fn classify_magic(head: &[u8]) -> &'static str {
-    classify_magic_on(head, host_format())
-}
 
-/// The classifier with the HOST named, so every case is testable on any machine: an ELF is `elf` on
-/// Linux and `foreign` on macOS or Windows, and the same holds for the other two.
-pub(crate) fn classify_magic_on(head: &[u8], host: HostFormat) -> &'static str {
-    if head.starts_with(b"\x7fELF") { return native_if(host == HostFormat::Elf, "elf"); }
-    if head.len() >= 4 {
-        let magic = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
-        match magic {
-            // The thin Mach-O headers: 32/64-bit, each in both byte orders.
-            0xfeed_face | 0xfeed_facf | 0xcefa_edfe | 0xcffa_edfe => {
-                return native_if(host == HostFormat::MachO, "macho");
-            }
-            // The universal (fat) header, big-endian and its byte-swapped twin. Its count is what tells it
-            // apart from a Java class, which starts with the same four bytes.
-            0xcafe_babe => {
-                return match fat_arch_count(head, false) {
-                    Some(_) => native_if(host == HostFormat::MachO, "macho"),
-                    None => "binary",
-                };
-            }
-            0xbeba_feca => {
-                return match fat_arch_count(head, true) {
-                    Some(_) => native_if(host == HostFormat::MachO, "macho"),
-                    None => "binary",
-                };
-            }
-            _ => {}
-        }
-    }
-    // PE: "MZ" alone is not an executable - the COFF header starts at e_lfanew (offset 0x3c) and begins
-    // with "PE\0\0". A file whose e_lfanew is out of range, or does not point at "PE\0\0", is a DOS stub
-    // or a decoy, never a native binary.
-    if head.starts_with(b"MZ") {
-        return if pe_header_at(head).is_some() { native_if(host == HostFormat::Pe, "pe") } else { "binary" };
-    }
-    if head.starts_with(b"#!") { return "script"; }
-    if head.iter().all(|byte| *byte == 0x09 || *byte == 0x0a || *byte == 0x0d || (0x20..0x7f).contains(byte)) {
-        return "text";
-    }
-    "binary"
-}
-
-/// The architecture count of a universal header, or None when the header is not one: a count of 0 or more
-/// than FAT_MAX_ARCH, or a table that does not fit in the bytes read, is not a fat binary (and a Java
-/// class, whose next four bytes are a version, is never read as one).
-fn fat_arch_count(head: &[u8], little_endian: bool) -> Option<u32> {
-    if head.len() < 8 { return None; }
-    let raw = [head[4], head[5], head[6], head[7]];
-    let count = if little_endian { u32::from_le_bytes(raw) } else { u32::from_be_bytes(raw) };
-    if count == 0 || count > FAT_MAX_ARCH { return None; }
-    // Each entry is 20 bytes: a header whose table is not even present is not a universal binary.
-    if head.len() < 8 + 20 * count as usize { return None; }
-    Some(count)
-}
-
-/// The offset a PE's COFF header is at, when these bytes really hold one.
-fn pe_header_at(head: &[u8]) -> Option<usize> {
-    if head.len() < 0x40 { return None; }
-    let offset = u32::from_le_bytes([head[0x3c], head[0x3d], head[0x3e], head[0x3f]]) as usize;
-    if offset < 0x40 || offset + 4 > head.len() { return None; }
-    if &head[offset..offset + 4] != b"PE\0\0" { return None; }
-    Some(offset)
-}
 
 /// host.file_sha256(path) -> hex, or nil plus a named reason.
 ///
@@ -1260,28 +1221,7 @@ pub extern "C-unwind" fn file_sha256(l: *mut LuaState) -> c_int {
     }
 }
 
-/// A file's sha256, read in chunks; bounded by FILE_DIGEST_MAX_BYTES.
-pub(crate) const FILE_DIGEST_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
-pub(crate) fn file_digest(path: &str) -> Result<String, String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path).map_err(|error| format!("unreadable: {error}"))?;
-    if let Ok(metadata) = file.metadata() {
-        if metadata.len() > FILE_DIGEST_MAX_BYTES {
-            return Err(format!("too_large: {} bytes", metadata.len()));
-        }
-    }
-    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
-    let mut buffer = vec![0u8; 256 * 1024];
-    loop {
-        match file.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => context.update(&buffer[..read]),
-            Err(error) => return Err(format!("unreadable: {error}")),
-        }
-    }
-    Ok(context.finish().as_ref().iter().map(|byte| format!("{byte:02x}")).collect())
-}
 
 /// Identify the image formats the provider path accepts from their bytes, never
 /// from an extension supplied by a file name.
@@ -1633,6 +1573,14 @@ pub extern "C-unwind" fn write_file(l: *mut LuaState) -> c_int {
 /// existing permissions - and a line that only reached the page cache is not a kept record at all. The
 /// fsync is the point of the capability, which is why it is not an option on an existing one.
 fn append_durably(path: &str, text: &str) -> bool {
+    append_bytes_durably(path, text.as_bytes())
+}
+
+/// The same append, over BYTES: what a file assembled from arbitrary pieces is made of
+/// (`lua/core/remote_transfer.lua`, the node transfer). `append_file` takes its argument through
+/// `arg_string`, which decodes through `from_utf8_lossy` - three bytes that are not UTF-8 became nine -
+/// so a capability that writes a chunk must not go through it (measured 24/11).
+fn append_bytes_durably(path: &str, bytes: &[u8]) -> bool {
     use std::io::Write;
     let target = std::path::PathBuf::from(path);
     if let Some(parent) = target.parent() {
@@ -1652,10 +1600,21 @@ fn append_durably(path: &str, text: &str) -> bool {
         Ok(file) => file,
         Err(_) => return false,
     };
-    if file.write_all(text.as_bytes()).is_err() {
+    if file.write_all(bytes).is_err() {
         return false;
     }
     file.sync_all().is_ok()
+}
+
+/// host.append_bytes(path, bytes) -> one boolean: THOSE BYTES are on the device, byte for byte.
+/// The same durability and owner-only creation as `append_file`, without the UTF-8 assumption, so a
+/// transfer can assemble a binary file a piece at a time.
+pub extern "C-unwind" fn append_bytes(l: *mut LuaState) -> c_int {
+    let path = arg_string(l, 1).unwrap_or_default();
+    let bytes = arg_bytes(l, 2).unwrap_or_default();
+    let ok = !path.is_empty() && append_bytes_durably(&path, &bytes);
+    unsafe { wa_host_support::lua::lua_pushboolean(l, ok as c_int) };
+    1
 }
 
 pub extern "C-unwind" fn append_file(l: *mut LuaState) -> c_int {
@@ -1762,9 +1721,57 @@ pub extern "C-unwind" fn operation(l: *mut LuaState) -> c_int {
     let action = arg_string(l, 1).unwrap_or_default();
     let args = arg_string(l, 2).unwrap_or_else(|| "{}".into());
     let result = serde_json::from_str(&args).map_err(|e|e.to_string())
-        .and_then(|args|crate::operations::control(&action, &args, shell_config()));
+        .and_then(|args: Value| if action == "wait" { operation_wait(&args) }
+            else { crate::operations::control(&action, &args, shell_config()) });
     push_json(l, &result.unwrap_or_else(|error|json!({"ok":false,"error":error})));
     1
+}
+
+/// How long one `wait` asks the supervisor for, at most, before this process looks at its own Esc again.
+/// Each slice is one HTTP request to the supervisor on loopback, so this is the trade: 100 ms keeps a
+/// waited bash call at ten requests a second and puts at most a tenth of a second between Esc and the
+/// stop - inside the row's 300 ms budget with room for the stop itself.
+const OPERATION_WAIT_SLICE_MS: u64 = 100;
+
+/// A `wait` the reader can stop (r1125, 29/11).
+///
+/// The supervisor is ANOTHER PROCESS (`rust/wa-operations-supervisor`): its `wait` cannot see this CLI's
+/// interrupt flag, so it held the call for the whole slice code mode asked for (`SLICE_MS`, 1000 ms) and Esc
+/// on a bash call was seen only when that slice ran out. Measured on main: Esc -> stop 915-952 ms in every
+/// run, the slice minus its first few tens of ms - `scripts/test-esc-stops-pty.mjs`'s bash and detached rows.
+/// Raising the supervisor's own tick did nothing (measured: 910-921 ms), because the flag it would read is
+/// its own and nobody sets it.
+///
+/// So the wait is cut HERE, on the side that owns the flag: the caller's budget is asked for in short
+/// slices, and between two slices a cancelled run answers at once with `interrupted`, which
+/// `operation_poll` (lua/core/codemode_pending.lua) already turns into the stop. Nothing is cancelled by
+/// this function - the stop stays the caller's, with its record - and a wait that is not interrupted asks
+/// the supervisor for exactly the time it asked for, one slice at a time.
+fn operation_wait(args: &Value) -> Result<Value, String> {
+    let budget = args["wait_ms"].as_u64().unwrap_or(1000).min(10000);
+    let started = std::time::Instant::now();
+    loop {
+        // Esc that arrived before this wait was asked for is answered without asking the supervisor at all.
+        if run_cancel_requested() {
+            let mut answered = crate::operations::control("status", args, shell_config())?;
+            answered["interrupted"] = json!(true);
+            return Ok(answered);
+        }
+        let spent = started.elapsed().as_millis() as u64;
+        let slice = budget.saturating_sub(spent).min(OPERATION_WAIT_SLICE_MS).max(1);
+        let mut asked = args.clone();
+        asked["wait_ms"] = json!(slice);
+        let state = crate::operations::control("wait", &asked, shell_config())?;
+        if state["settled"] == true || state["ok"] == false && state.get("error").is_some() {
+            return Ok(state);
+        }
+        if run_cancel_requested() {
+            let mut answered = state;
+            answered["interrupted"] = json!(true);
+            return Ok(answered);
+        }
+        if started.elapsed().as_millis() as u64 >= budget { return Ok(state); }
+    }
 }
 
     /// Answers JSON text (one string the caller decodes with `lua/vendor/json.lua`), never a Lua table.
@@ -2217,6 +2224,24 @@ pub extern "C-unwind" fn invoke(l: *mut LuaState) -> c_int {
 /// `retry-after-ms` wins over `retry-after` (seconds). An HTTP-date form is deliberately not parsed:
 /// no provider we use has sent one, and guessing a clock offset is worse than returning `None`.
 /// A missing header returns `None`; the caller decides its own cap.
+/// THE SUBSCRIPTION'S OWN WINDOWS (29/11, Victor: `/status` drew "limits: not reported" for anthropic). Every reply on
+/// a Claude subscription carries `anthropic-ratelimit-unified-*` headers - MEASURED through the vault on 29/11:
+/// `5h-utilization: 0.01`, `5h-reset: 1796002200`, `7d-utilization: 0.05`, `7d-reset`, `status: allowed`, ... - and
+/// the host dropped them with every other header. Only that prefix is handed over, as name -> value: utilization
+/// fractions, epoch resets and allow/reject words, nothing that identifies the account or carries a credential.
+fn unified_limit_headers(headers: &ureq::http::HeaderMap) -> Option<Value> {
+    let mut found = serde_json::Map::new();
+    for (name, value) in headers.iter() {
+        let name = name.as_str();
+        if let Some(rest) = name.strip_prefix("anthropic-ratelimit-unified-") {
+            if let Ok(text) = value.to_str() {
+                found.insert(rest.to_string(), json!(text.chars().take(64).collect::<String>()));
+            }
+        }
+    }
+    if found.is_empty() { None } else { Some(Value::Object(found)) }
+}
+
 fn retry_after_ms(headers: &ureq::http::HeaderMap) -> Option<u64> {
     if let Some(value) = headers.get("retry-after-ms").and_then(|value| value.to_str().ok()) {
         if let Ok(ms) = value.trim().parse::<u64>() {
@@ -2228,7 +2253,61 @@ fn retry_after_ms(headers: &ureq::http::HeaderMap) -> Option<u64> {
 }
 
     /// Answers JSON text (one string the caller decodes with `lua/vendor/json.lua`), never a Lua table.
-/// host.http(method, url, headers_json, body) -> {status, body} | {error}
+/// The agent for a limits read: the same transport a provider call uses, with the read bounded by the
+/// door's own eight seconds rather than the model call's budget.
+pub(crate) fn limits_agent(url: &str) -> Result<ureq::Agent, String> {
+    let read = crate::limits::READ_TIMEOUT_SECONDS;
+    let (connect, _, _) = http_timeouts();
+    let mut builder = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        // NO redirects: a limits read carries the provider key, and a redirect is exactly how that key
+        // would leave for another origin. ureq's default drops the Authorization header on a redirect
+        // (`redirect_auth_headers = Never`), but following none is the rule that needs no trust.
+        .max_redirects(0)
+        .timeout_connect(Some(std::time::Duration::from_secs(connect.min(read))))
+        .timeout_recv_response(Some(std::time::Duration::from_secs(read)))
+        .timeout_recv_body(Some(std::time::Duration::from_secs(read)));
+    if wa_tls::is_tls(url) {
+        builder = builder.tls_config(wa_tls::tls_config().map_err(|error| error.to_string())?);
+    }
+    Ok(builder.build().into())
+}
+
+/// host.limits_start(provider, url) -> a JSON string (never a Lua table): the door's answer at once,
+/// `{"state": "loading", ...}`. Decode it with json.decode.
+/// The read happens on a thread of the host program's own; a turn never waits for it.
+pub extern "C-unwind" fn limits_start(l: *mut LuaState) -> c_int {
+    let provider = arg_string(l, 1).unwrap_or_default();
+    // A URL from the caller is refused, by name, and NOT repeated in the answer: the host resolves
+    // the provider's base URL itself, so no caller can aim the provider key at another host.
+    let supplied = arg_string(l, 2).unwrap_or_default();
+    if !supplied.trim().is_empty() {
+        push_json(l, &json!({"state": "failed",
+            "error": "limits_url_refused: this host resolves the provider's URL itself; a caller-given URL is refused"}));
+        return 1;
+    }
+    push_json(l, &crate::limits::start(&provider));
+    1
+}
+
+/// host.limits_poll(provider) -> a JSON string (never a Lua table): `{"state":
+/// "loading"|"ready"|"failed"|"none", usage?, age_s?, error?}`. Decode it with json.decode.
+pub extern "C-unwind" fn limits_poll(l: *mut LuaState) -> c_int {
+    let provider = arg_string(l, 1).unwrap_or_default();
+    push_json(l, &crate::limits::poll(&provider));
+    1
+}
+
+/// host.limits_forget(provider) -> nil. Drop this process's slot; the next start reads afresh.
+pub extern "C-unwind" fn limits_forget(l: *mut LuaState) -> c_int {
+    let provider = arg_string(l, 1).unwrap_or_default();
+    crate::limits::forget(&provider);
+    1
+}
+
+
+/// host.http(method, url, headers_json, body) -> a JSON string (never a Lua table): `{status, body}` or
+/// `{error}`. Decode it with json.decode.
 pub extern "C-unwind" fn http(l: *mut LuaState) -> c_int {
     let method = arg_string(l, 1).unwrap_or_else(|| "POST".into()).to_uppercase();
     let url = arg_string(l, 2).unwrap_or_default();
@@ -2906,7 +2985,8 @@ pub extern "C-unwind" fn http_sse(l: *mut LuaState) -> c_int {
     let (_, read, _) = http_timeouts();
     let total = std::time::Duration::from_secs(seconds as u64);
     let total = crate::subagents::remaining_budget().map(|remaining| total.min(remaining)).unwrap_or(total);
-    let config = match build_config(&url, read) {
+    let (_, _, respond) = http_timeouts();
+    let config = match config_builder_with(&url, respond) {
         Ok(config) => config,
         // No answer about trust, so no request: the shape every other refusal here takes.
         Err(error) => {
@@ -2931,6 +3011,7 @@ pub extern "C-unwind" fn http_sse(l: *mut LuaState) -> c_int {
     };
     let status = response.status().as_u16();
     stream_control.received_headers();
+    let limit_headers = unified_limit_headers(response.headers());
     if status != 200 {
         let retry_after = retry_after_ms(response.headers());
         let text = response.into_body().read_to_string().unwrap_or_default();
@@ -2940,17 +3021,23 @@ pub extern "C-unwind" fn http_sse(l: *mut LuaState) -> c_int {
         if let Some(ms) = retry_after {
             value["retry_after_ms"] = json!(ms);
         }
+        if let Some(limits) = &limit_headers {
+            value["limit_headers"] = limits.clone();
+        }
         push_json(l, &value);
         return 1;
     }
     let reader = std::io::BufReader::new(response.into_body().into_reader());
     let outcome = read_sse_lines(reader, |line| call_lua_string(l, 5, line));
     crate::subagents::clear_active_socket();
-    let value = match outcome {
+    let mut value = match outcome {
         Ok((lines, termination)) => json!({"status": status, "lines": lines, "termination": termination}),
         Err(failure) => json!({"error": failure.message, "termination": failure.termination,
             "status": status, "lines": failure.lines}),
     };
+    if let Some(limits) = limit_headers {
+        value["limit_headers"] = limits;
+    }
     push_json(l, &value);
     1
 }
@@ -3820,6 +3907,10 @@ pub extern "C-unwind" fn build_identity(l: *mut LuaState) -> c_int {
         // same file wa-host embeds): the welcome box and every other surface read it here rather than keeping
         // a copy. `unknown` when a build was stamped from a tree that has no VERSION file.
         "product_version": PRODUCT_VERSION.trim(),
+        // Does the tree this binary was built from carry the icon font (item 7)? The publisher copies that
+        // file into the release and refuses a set without it, so this is the fact `/icons` needs before it
+        // prints a curl of the release asset: an older tree answers false, and then there is no link to print.
+        "release_fonts": RELEASE_FONTS,
     }));
     1
 }
@@ -4104,26 +4195,34 @@ struct ConsoleInput {
     eof: bool,
     stop: bool,
     running: bool,
-    raw: Option<wa_term::terminal_editor::RawMode>,
-    editor: Option<wa_term::terminal_editor::Editor>,
+    raw: Option<crate::tty::RawMode>,
+    /// The input box, as the program's editor last answered it: the node holds no editor and lays
+    /// out from these numbers (`Some` exactly while the box is open). Refreshed by `sync_editor`.
+    editor: Option<crate::screen::EditorState>,
     /// An open panel (`host.panel`): it owns the keys and the bottom of the screen until closed.
-    panel: Option<wa_term::terminal_editor::Panel>,
+    panel: Option<crate::screen::PanelState>,
     /// The output region's last row as this process last set it; 0 = the view's own layout.
     region: usize,
-    /// The chat as blocks (wa_term::transcript), drawn into the output region by this process.
-    transcript: wa_term::transcript::Transcript,
+    /// The chat as blocks (the program's transcript), drawn into the output region by this process - or,
+    /// by the terminal program across `crate::screen`'s wire - the only path since the last slice.
+    transcript: crate::screen::Screen,
     /// When the debounced FULL repaint after a resize is due (item G): a resize sets it to now + the
     /// debounce, and a later call that finds it passed clears the screen and the scrollback and draws
     /// the whole transcript again at the new width. Cleared once done.
     repaint_after: Option<std::time::Instant>,
     /// While the transcript has focus (Up on an empty draft), its key decoder.
-    nav: Option<wa_term::transcript::NavDecoder>,
-    /// A mouse report split across two reads: its start, waiting for the rest (wa_term::selection).
+    /// The chat has focus (Up on an empty draft). The decoder itself is the program's: it is the
+    /// transcript's key, and the transcript lives there.
+    nav: bool,
+    /// A mouse report split across two reads: its start, waiting for the rest (crate::selection).
     mouse_pending: Vec<u8>,
     /// The chat text being selected with the mouse; Ctrl+C copies it (OSC 52).
     selection: Option<Selection>,
     /// A mouse drag that began in the input box: the draft index it started at (the editor selects to it).
     box_drag: Option<usize>,
+    /// The links plugin's hover (crate::ux_plugins): the row, first column and text of the link or path the
+    /// pointer is on, so a pointer moving inside one link costs no frame.
+    link_hover: Option<(usize, usize, String)>,
     /// Images pasted with Ctrl+V this session, by the number in their `[Image #n]` token: (mime, base64).
     pasted_images: Vec<(String, String)>,
     /// The image tokens this host itself put into the draft in progress, and the ones that survived
@@ -4133,10 +4232,16 @@ struct ConsoleInput {
     submitted_images: Vec<usize>,
     /// `host.transcript_hold(true)`: writes are kept, not drawn, until the hold ends (a replay).
     transcript_held: bool,
-    /// The long tool call's line as this process last drew it (`wa_term::tool_progress`, the host's own
+    /// The long tool call's line as this process last drew it (`wa_tool_progress::render`, the host's own
     /// ticker). It lives in that call's **block** in the transcript, never on the
     /// session-status-content row (Victor, 2026-11-10); kept so an unchanged phrase is not redrawn.
     tool_progress: String,
+    /// A panel whose limits rows the CONSOLE fills itself: the provider, and the spec those rows
+    /// belong in. Mid-run the interpreter is inside the turn, so only this thread can repaint the
+    /// rows when the read lands (crate::limits::row_texts). Cleared when the panel closes.
+    panel_limits: Option<(String, String, Value)>,
+    /// The limits rows the open panel is SHOWING, so a repaint happens only when they change.
+    panel_lines: Vec<Value>,
     /// The `/status` panel as Lua last described it (`host.status_snapshot`), shown by this thread when
     /// `/status` is submitted during a run - Lua is blocked in the model call then and cannot open it.
     status_snapshot: Option<Value>,
@@ -4147,14 +4252,16 @@ struct ConsoleInput {
     balloon: bool,
     /// The opening (`wa_term::opening`), while it is playing: its frames are this thread's, on the
     /// alternate screen, and every other write is held until it ends.
-    opening: Option<wa_term::opening::Opening>,
+    /// The launch animation while it plays: the program draws its frames, this thread writes them.
+    opening: Option<crate::screen::OpeningView>,
     /// When the opening must be over whatever frame it is on, and how far its own pacing is stretched
     /// to land on it (`WA_OPENING_MS` is a test's knob; it can shorten the opening, never lengthen it).
     opening_until: Option<std::time::Instant>,
     opening_scale: f32,
     /// The restore-on-panic hook armed for the opening, put back when it ends.
-    opening_hook: Option<wa_term::scroll::PanicRestore>,
+    opening_hook: Option<crate::screen_guard::PanicRestore>,
 }
+
 
 /// A mouse selection over the chat area: where the drag started and where it is, in screen cells, the
 /// plain rows on screen when it started (the view is frozen while it lasts, so they stay true), the
@@ -4163,36 +4270,94 @@ struct ConsoleInput {
 /// following the bottom - it goes back to following when the selection ends.
 struct Selection { anchor: (usize, usize), head: (usize, usize), rows: Vec<String>, following: bool, cols: usize }
 
+/// Which region of the screen a pointer report is over - the ONE owner of that question. Above the
+/// output region's last row is the chat; below it is the input box; and while the reader is navigating
+/// the chat the pointer starts nothing at all, because the box is not being typed into and the chat's
+/// own gestures are the keys'.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Region { Chat, Draft, Neither }
+
+fn region_of(nav: bool, row: usize, rows: usize) -> Region {
+    if nav { return Region::Neither; }
+    if row <= rows { Region::Chat } else { Region::Draft }
+}
+
+/// Whether a gesture from the keymap's table can be what a report over `region` means. The table owns
+/// which gestures there are and in what order they are tried (`/keybindings` prints it); this owns
+/// which of them the pointer is even over, so a report cannot be swallowed by a gesture for another
+/// region. Every gesture is one region's or both's.
+fn gesture_applies(gesture: crate::screen::Gesture, region: Region) -> bool {
+    use crate::screen::Gesture::*;
+    match gesture {
+        // The bar answers for itself in every region (`bar_press`: the chat's last column, the rows it
+        // drew a track on), exactly as it did before there was a region gate - so a press on the thumb
+        // still scrolls while the transcript has the keys. Not a second region test to disagree with it.
+        BarJump => true,
+        // The draft's: the rows below the chat, and nowhere else.
+        DraftPress => region == Region::Draft,
+        // The chat's: its pinned request, its notice row, its pill, a fold, a link, a block's copy icon,
+        // and its own selection.
+        PinJump | NoticeDismiss | JumpBottom | ExpandToggle | LinkCopy | BlockCopy | TranscriptSelection
+            => region == Region::Chat,
+        // These are decided by the state they act on - a drag that began in the box, the bar's hover,
+        // a copy icon under the pointer - so they answer for both regions.
+        SelectDrag | Wheel | Hover => true,
+    }
+}
+
+/// The draft index a drag points at. Inside the box that is the editor's own answer (`index_at`); a
+/// pointer that left the box - up into the chat, or down over the footer - keeps the selection the
+/// box's and clamps it to the draft's first or last character, the way every editor does, instead of
+/// freezing it or handing the drag to the chat.
+fn drag_index(state: &mut ConsoleInput, row: usize, col: usize) -> Option<usize> {
+    let (top, bottom) = state.editor.as_ref()?.box_rows()?;
+    if row < top { state.transcript.editor_index_at(top + 1, 0) }
+    else if row >= bottom { state.transcript.editor_index_at(bottom.saturating_sub(1), usize::MAX) }
+    else { state.transcript.editor_index_at(row, col) }
+}
+
 fn clear_selection(state: &mut ConsoleInput) {
     if let Some(selection) = state.selection.take() {
         if selection.following { state.transcript.sync(); }
-        state.transcript.dirty = true;
+        state.transcript.mark_dirty();
     }
 }
 
 /// One mouse report from the terminal. Ignored while a panel is open (it owns the screen's bottom).
-fn handle_mouse(state: &mut ConsoleInput, event: wa_term::selection::Mouse) {
-    use wa_term::keymap::{self, Gesture, Pose};
-    use wa_term::selection::Mouse;
-    if state.panel.is_some() { return; }
+fn handle_mouse(state: &mut ConsoleInput, event: crate::selection::Mouse) {
+    use crate::screen::{Gesture, Pose};
+    use crate::selection::Mouse;
+    // An open panel owns the screen's bottom, and here its mouse too: the panel is the PROGRAM'S (a wire
+    // handle, `screen::PanelState`), so which row a press is on - and what that row copies - is the
+    // program's answer (`panel_click`). A row that copies answers the page as its copy key does, and the
+    // host's panel loop hands that answer to the caller, which copies and says so on its own page
+    // (Victor 29/11: /sessions click-to-copy, /login's link in a copy fence). Every other report is ignored.
+    if state.panel.is_some() {
+        if let Mouse::Press(row, col) = event {
+            let after = state.transcript.panel_click(row, col);
+            state.panel = Some(after);
+        }
+        return;
+    }
     let Some(editor) = state.editor.as_ref().filter(|editor| editor.row > 0) else { return };
     let (width, rows) = (editor.width, output_rows(None, editor));
     // Which gestures a pointer event means, and in which order they are tried, is the table's answer
-    // (wa_term::keymap, the Mouse surface) - the same table /keybindings prints. A press a link
+    // (the keymap, the Mouse surface) - the same table /keybindings prints. A press a link
     // claims is a link copy because the table lists LinkCopy before the transcript's selection.
     match event {
         Mouse::WheelUp(row, _) | Mouse::WheelDown(row, _) => {
             let up = matches!(event, Mouse::WheelUp(..));
-            for gesture in keymap::gestures(Pose::Wheel) {
+            for gesture in state.transcript.keymap_gestures(Pose::Wheel) {
                 if let Gesture::Wheel = gesture {
                     // The pointer is over the input box and its draft has more rows than it shows:
                     // the wheel is the box's (Victor 21/11). Anywhere else, or a draft that fits,
                     // it is the transcript's as before.
-                    let over_box = state.nav.is_none() && state.editor.as_ref().and_then(|input| input.box_rows())
+                    let over_box = !state.nav && state.editor.as_ref().and_then(|input| input.box_rows())
                         .is_some_and(|(top, bottom)| row >= top && row <= bottom);
-                    if over_box && state.editor.as_mut().is_some_and(|input| input.wheel(up, 3)) {
+                    if over_box && state.transcript.editor_wheel(up, 3) {
+                        sync_editor(state);
                         let frame = layout_frame(state);
-                        let _ = wa_term::terminal_editor::write(&frame);
+                        let _ = crate::tty::write(&frame);
                         return;
                     }
                     clear_selection(state);
@@ -4211,14 +4376,24 @@ fn handle_mouse(state: &mut ConsoleInput, event: wa_term::selection::Mouse) {
         }
         Mouse::Press(row, col) => {
             clear_selection(state);
+            // A press starts a pointer gesture: whatever drag was running (a release the terminal
+            // never sent, a lost event) ends here, so this press alone decides what a drag extends.
+            state.box_drag = None;
             // What the pointer can press - a copy icon's row, an expandable line, the bar's thumb,
             // the pinned request, the pill - is recorded by the last VIEW, and that view is the one
             // the reader was looking at. Drawing it again here makes the maps and the geometry the
             // press is reported in the same ones: one screenful of text per press, and a click can
             // no longer land on a row some other frame put somewhere else.
             let _ = state.transcript.view(width, rows);
-            let over_transcript = row <= rows && state.nav.is_none();
-            for gesture in keymap::gestures(Pose::Press) {
+            // WHICH REGION the report is over is decided ONCE, here, and the table's gestures are then
+            // tried only where they belong (`gesture_applies`). A gesture that is not the pointer's
+            // FALLS THROUGH to the next; it must never end the walk, or a press meant for another
+            // region is swallowed - which is what three chat gestures listed before the draft's did
+            // to every press in the input box (Victor 30/11: a drag over the draft selected nothing,
+            // and not even a click moved the cursor).
+            let region = region_of(state.nav, row, rows);
+            for gesture in state.transcript.keymap_gestures(Pose::Press) {
+                if !gesture_applies(gesture, region) { continue; }
                 match gesture {
                     // The scrollbar's own gesture, before the selection's: a press in the bar's column
                     // (the screen's last one, while the bar is drawn there) jumps the view there and
@@ -4227,74 +4402,79 @@ fn handle_mouse(state: &mut ConsoleInput, event: wa_term::selection::Mouse) {
                     // A press in the input box places the cursor; a drag from there selects
                     // (operator 17/11).
                     Gesture::DraftPress => {
-                        if row > rows && state.nav.is_none() {
-                            let hit = state.editor.as_mut().and_then(|input| {
-                                let index = input.index_at(row, col)?;
-                                input.click(index);
-                                Some(index)
-                            });
-                            if let Some(index) = hit {
-                                state.box_drag = Some(index);
-                                let frame = layout_frame(state);
-                                let _ = wa_term::terminal_editor::write(&frame);
-                            }
-                            return;
+                        // The region says this press is the box's, so the press cannot land anywhere
+                        // else: the cursor goes to the cell, and the drag that may follow extends from
+                        // it (`box_drag`).
+                        if let Some(index) = state.transcript.editor_index_at(row, col) {
+                            state.transcript.editor_click(index);
+                            sync_editor(state);
+                            state.box_drag = Some(index);
+                            let frame = layout_frame(state);
+                            let _ = crate::tty::write(&frame);
                         }
+                        return;
                     }
                     // The pinned request on the top row: a press scrolls to the turn it stands for.
                     // Claimed before the content gestures, because the row IS the pin (the chat
                     // does not draw under it).
                     Gesture::PinJump => {
-                        if !over_transcript { return; }
                         if state.transcript.on_pin(row) && state.transcript.jump_to_pinned(width) {
                             let frame = layout_frame(state);
-                            let _ = wa_term::terminal_editor::write(&frame);
+                            let _ = crate::tty::write(&frame);
                             return;
                         }
                     }
-                    // The notice row: a press takes the message away now.
+                    // The row the message floats over: a press there takes it away now.
                     Gesture::NoticeDismiss => {
-                        if !over_transcript { return; }
                         if state.transcript.on_notice(row) && state.transcript.clear_notice() {
                             let frame = layout_frame(state);
-                            let _ = wa_term::terminal_editor::write(&frame);
+                            let _ = crate::tty::write(&frame);
                             return;
                         }
                     }
                     // The jump-to-bottom pill, on the region's last row: back to the newest output,
                     // and following it again - the key (the table's Bottom) does the same.
                     Gesture::JumpBottom => {
-                        if !over_transcript { return; }
                         if state.transcript.on_pill(row, col, rows) {
                             state.transcript.to_bottom();
-                            state.transcript.dirty = true;
+                            state.transcript.mark_dirty();
                             let frame = layout_frame(state);
-                            let _ = wa_term::terminal_editor::write(&frame);
+                            let _ = crate::tty::write(&frame);
                             return;
                         }
                     }
                     // An expandable line (a folded code-mode result): the press opens or folds it.
                     Gesture::ExpandToggle => {
-                        if !over_transcript { return; }
                         if state.transcript.expand_at(row) {
                             let frame = layout_frame(state);
-                            let _ = wa_term::terminal_editor::write(&frame);
+                            let _ = crate::tty::write(&frame);
                             return;
                         }
                     }
                     // A link under the pointer: copied (operator 17/11 - "copy it to the clipboard").
                     Gesture::LinkCopy => {
-                        if !over_transcript { return; }
+                        // With the links plugin on, a press on a link or a path OPENS it (a web link in the
+                        // default browser, a path as its file or folder) instead of copying it.
+                        if crate::ux_plugins::on("links") {
+                            if let Some((target, _, _)) = followable_at(state, row, col, width, rows) {
+                                let what = crate::ux_plugins::resolve(&target, &std::env::current_dir().unwrap_or_default());
+                                let said = crate::ux_plugins::open(&what);
+                                say(state, said, false);
+                                let frame = layout_frame(state);
+                                let _ = crate::tty::write(&frame);
+                                return;
+                            }
+                        }
                         if !state.transcript.bar_active() {
                             let shown = state.transcript.view(width, rows);
                             if let Some(url) = shown.get(row.saturating_sub(1))
-                                .and_then(|line| wa_term::links::at(&wa_term::selection::plain(line), col))
+                                .and_then(|line| crate::links::at(&crate::selection::plain(line), col))
                             {
-                                let _ = wa_term::terminal_editor::write(&wa_term::selection::osc52(&url));
+                                let _ = crate::tty::write(&crate::selection::osc52(&url));
                                 let count = url.chars().count();
                                 say(state, format!("Copied link ({count} character{})", if count == 1 { "" } else { "s" }), false);
                                 let frame = layout_frame(state);
-                                let _ = wa_term::terminal_editor::write(&frame);
+                                let _ = crate::tty::write(&frame);
                                 return;
                             }
                         }
@@ -4303,28 +4483,26 @@ fn handle_mouse(state: &mut ConsoleInput, event: wa_term::selection::Mouse) {
                     // the affordance on, so a press there is a copy and a press anywhere else is a
                     // selection - one gesture, one meaning, no mode to learn.
                     Gesture::BlockCopy => {
-                        if !over_transcript { return; }
                         if let Some(text) = state.transcript.copy_at(row, col) {
-                            let _ = wa_term::terminal_editor::write(&wa_term::selection::osc52(&text));
+                            let _ = crate::tty::write(&crate::selection::osc52(&text));
                             let count = text.chars().count();
                             say(state, format!("Copied {count} character{}", if count == 1 { "" } else { "s" }), false);
                             let frame = layout_frame(state);
-                            let _ = wa_term::terminal_editor::write(&frame);
+                            let _ = crate::tty::write(&frame);
                             return;
                         }
                     }
                     Gesture::TranscriptSelection => {
-                        if !over_transcript { return; }
                         let following = state.transcript.following();
                         state.transcript.page(0); // freeze: what is selected must not scroll away under the pointer
-                        let shown: Vec<String> = state.transcript.view(width, rows).iter().map(|r| wa_term::selection::plain(r)).collect();
+                        let shown: Vec<String> = state.transcript.view(width, rows).iter().map(|r| crate::selection::plain(r)).collect();
                         // The chat's columns only: a press on the bar's last column, or anywhere past
                         // the text, is a press on the chat's last column (a press that IS the bar's
                         // went to `keymap`'s BarJump, above).
                         let cols = state.transcript.text_width(width);
                         let at = (row, col.min(cols));
                         state.selection = Some(Selection { anchor: at, head: at, rows: shown, following, cols });
-                        state.transcript.dirty = true;
+                        state.transcript.mark_dirty();
                         return;
                     }
                     _ => {}
@@ -4334,14 +4512,31 @@ fn handle_mouse(state: &mut ConsoleInput, event: wa_term::selection::Mouse) {
         // Motion with no button down (SGR 35, which 1003 reports): the pointer is on the bar or it is
         // not. Only that flip sets dirty, so a moving pointer costs no frame.
         Mouse::Motion(row, col) => {
-            for gesture in keymap::gestures(Pose::Motion) {
+            // The links plugin (Victor 29/11): a link or a path under the pointer glows, and the notice row
+            // says where it goes. Only a change of target draws, so a moving pointer inside one costs nothing.
+            if crate::ux_plugins::on("links") {
+                let found = followable_at(state, row, col, width, rows);
+                let key = found.as_ref().map(|(_, start, text)| (row, *start, text.clone()));
+                if key != state.link_hover {
+                    state.link_hover = key;
+                    if let Some((target, _, _)) = found {
+                        let what = crate::ux_plugins::resolve(&target, &std::env::current_dir().unwrap_or_default());
+                        say(state, crate::ux_plugins::hover_notice(&what), false);
+                    }
+                    // The glow is the frame's (links_overlay): a redraw moves it to the new target, or off.
+                    state.transcript.mark_dirty();
+                    let frame = layout_frame(state);
+                    let _ = crate::tty::write(&frame);
+                }
+            }
+            for gesture in state.transcript.keymap_gestures(Pose::Motion) {
                 if let Gesture::Hover = gesture {
                     state.transcript.bar_hover(row, col, width);
                     let expand = row <= rows && state.transcript.expand_hover(row);
                     let copy = row <= rows && state.transcript.copy_hover(row, col);
                     if expand || copy {
                         let frame = layout_frame(state);
-                        let _ = wa_term::terminal_editor::write(&frame);
+                        let _ = crate::tty::write(&frame);
                     }
                     return;
                 }
@@ -4350,17 +4545,32 @@ fn handle_mouse(state: &mut ConsoleInput, event: wa_term::selection::Mouse) {
         Mouse::Drag(row, col) | Mouse::Release(row, col) => {
             // The draft's own drag comes first (it began in the box), then the bar's thumb; anything
             // else is the transcript's selection, which is the gesture that always applies.
-            for gesture in keymap::gestures(if matches!(event, Mouse::Release(..)) { Pose::Release } else { Pose::Drag }) {
+            for gesture in state.transcript.keymap_gestures(if matches!(event, Mouse::Release(..)) { Pose::Release } else { Pose::Drag }) {
                 match gesture {
                     Gesture::SelectDrag if state.box_drag.is_some() => {
+                        // The PRESS decided the region, and it was the box's, so the drag stays the
+                        // box's even when the pointer wanders out of it (see `drag_index`).
                         let anchor = state.box_drag.unwrap_or(0);
-                        if let Some(input) = state.editor.as_mut() {
-                            if let Some(index) = input.index_at(row, col) { input.select(anchor, index); }
+                        if let Some(index) = drag_index(state, row, col) {
+                            if index == anchor {
+                                // The pointer never left the cell it pressed: that is a click, and a
+                                // click ends the selection where it lands (Editor::click).
+                                state.transcript.editor_click(index);
+                            } else {
+                                // A drag selects the cells it crossed, EDGES in: index_at answers the
+                                // index of the character UNDER the pointer, which is the edge NEARER the
+                                // press, so the far edge of that cell is its index + 1. Dragging across
+                                // "word" and stopping on the "d" keeps the "d" - what a terminal
+                                // highlight does, and what Shift+Right over the same cells does.
+                                let (start, end) = if index > anchor { (anchor, index + 1) } else { (index, anchor + 1) };
+                                state.transcript.editor_select(start, end);
+                            }
+                            sync_editor(state);
                         }
                         // (the editor borrow ends here; the frame below reads the whole state)
                         if matches!(event, Mouse::Release(..)) { state.box_drag = None; }
                         let frame = layout_frame(state);
-                        let _ = wa_term::terminal_editor::write(&frame);
+                        let _ = crate::tty::write(&frame);
                         return;
                     }
                     // A drag that began on the bar scrolls it, and the button coming up lets the thumb go.
@@ -4384,12 +4594,12 @@ fn handle_mouse(state: &mut ConsoleInput, event: wa_term::selection::Mouse) {
             // reached wa. The selection is on the clipboard the moment the button comes up; Super+C then
             // finds it there, and Ctrl+C still copies and clears as before.
             if matches!(event, Mouse::Release(..)) {
-                let text = wa_term::selection::text(&selection.rows, selection.anchor, selection.head, selection.cols);
-                let _ = wa_term::terminal_editor::write(&wa_term::selection::osc52(&text));
+                let text = crate::selection::text(&selection.rows, selection.anchor, selection.head, selection.cols);
+                let _ = crate::tty::write(&crate::selection::osc52(&text));
                 let count = text.chars().count();
                 say(state, format!("Copied {count} character{}", if count == 1 { "" } else { "s" }), false);
             }
-            state.transcript.dirty = true;
+            state.transcript.mark_dirty();
         }
         Mouse::Other => {}
     }
@@ -4398,8 +4608,8 @@ fn handle_mouse(state: &mut ConsoleInput, event: wa_term::selection::Mouse) {
 /// Ctrl+C with a selection: copy it to the terminal's clipboard and say so in the footer.
 fn copy_selection(state: &mut ConsoleInput) -> bool {
     let Some(selection) = state.selection.as_ref() else { return false };
-    let text = wa_term::selection::text(&selection.rows, selection.anchor, selection.head, selection.cols);
-    let _ = wa_term::terminal_editor::write(&wa_term::selection::osc52(&text));
+    let text = crate::selection::text(&selection.rows, selection.anchor, selection.head, selection.cols);
+    let _ = crate::tty::write(&crate::selection::osc52(&text));
     let count = text.chars().count();
     clear_selection(state);
     say(state, format!("Copied {count} character{}", if count == 1 { "" } else { "s" }), false);
@@ -4411,13 +4621,13 @@ static CONSOLE_INPUT: OnceLock<(Mutex<ConsoleInput>, std::sync::Condvar)> = Once
 fn console_input() -> &'static (Mutex<ConsoleInput>, std::sync::Condvar) {
     CONSOLE_INPUT.get_or_init(|| {
         let mut state = ConsoleInput::default();
-        // The inline transcript's scrollbar obeys the same knob as the fullscreen console's
-        // (`WA_TUI_SCROLLBAR`, docs/TERMINAL.md, #115): one setting, one meaning, in both layouts.
-        if let Some(bar) = std::env::var("WA_TUI_SCROLLBAR").ok()
-            .and_then(|value| wa_term::scroll::settings::Scrollbar::parse(&value))
-        {
-            state.transcript.scrollbar = bar;
-        }
+        // The transcript in `state` is the terminal program's (`crate::screen`, the wire): it has no
+        // in-process path any more (the last slice of `wa-term-own-program` deleted it), and the first
+        // call attaches - refusing by name if the program is missing or speaks another protocol.
+        // The inline transcript's scrollbar keeps the PROGRAM'S default. It used to be read from an
+        // environment variable here; a product behaviour that an operator's environment can change is a
+        // second configuration surface nobody documents, so the node asks for nothing and the program
+        // decides (docs/TERMINAL.md, #115: one setting, one meaning, in both layouts).
         (Mutex::new(state), std::sync::Condvar::new())
     })
 }
@@ -4437,32 +4647,33 @@ fn write_at_editor(text: &str) -> std::io::Result<()> {
                 text.replace("{O}", &current_region(&state, editor).to_string())
                     .replace("{S}", &editor.status_row().to_string())
             } else { text.to_string() };
-            if state.panel.is_some() { return wa_term::terminal_editor::write(&text); }
-            wa_term::terminal_editor::write(&format!("\x1b[?25l{}{}\x1b[?25h",
-                text.replace("\x1b[?25h", ""), editor.cursor_frame()))
+            if state.panel.is_some() { return crate::tty::write(&text); }
+            crate::tty::write(&format!("\x1b[?25l{}{}\x1b[?25h",
+                text.replace("\x1b[?25h", ""), &editor.cursor_frame))
         }
-        None => wa_term::terminal_editor::write(text),
+        None => crate::tty::write(text),
     }
 }
 
-fn current_region(state: &ConsoleInput, editor: &wa_term::terminal_editor::Editor) -> usize {
+fn current_region(state: &ConsoleInput, editor: &crate::screen::EditorState) -> usize {
     if state.region == 0 { editor.row.saturating_sub(6) } else { state.region }
 }
 
 /// The rows the chat occupies on screen now (`1..=` this): the terminal minus the bottom - the
 /// input box with its status, menu and footer rows, or an open panel.
-fn output_rows(panel: Option<&wa_term::terminal_editor::Panel>, editor: &wa_term::terminal_editor::Editor) -> usize {
+fn output_rows(panel: Option<&crate::screen::PanelState>, editor: &crate::screen::EditorState) -> usize {
     match panel {
-        Some(panel) => (editor.row + 1).saturating_sub(panel.height().max(7)),
+        Some(panel) => (editor.row + 1).saturating_sub(panel.height.max(7)),
         None => editor.out_bottom(),
     }
 }
 
 /// How far one PageUp/PageDown moves the chat: a third of the rows it occupies at the key press.
-fn page_rows(state: &ConsoleInput) -> isize {
+fn page_rows(state: &mut ConsoleInput) -> isize {
     let area = state.editor.as_ref().filter(|editor| editor.row > 0).map(|editor| output_rows(state.panel.as_ref(), editor));
-    // No framed screen (cannot happen while keys page; kept total): the old ten-row step.
-    wa_term::transcript::page_step(area.unwrap_or(30))
+    // No framed screen (cannot happen while keys page; kept total): the old ten-row step. The
+    // arithmetic is the transcript's, asked over the wire: one place decides how far a page is.
+    state.transcript.page_step(area.unwrap_or(30))
 }
 
 /// The rows the bottom of the screen needs now, applied, and that bottom drawn: the box (with the
@@ -4479,43 +4690,91 @@ fn layout_frame(state: &mut ConsoleInput) -> String {
     if want >= 1 && want != have {
         frame.push_str(&format!("\x1b[1;{want}r"));
         for row in want + 1..=rows { frame.push_str(&format!("\x1b[{row};1H\x1b[2K")); }
-        state.transcript.dirty = true;
+        state.transcript.mark_dirty();
     }
-    if state.transcript.dirty && want >= 1 {
+    if state.transcript.dirty() && want >= 1 {
         frame.push_str(&state.transcript.render(width, want));
         if let Some(selection) = state.selection.as_ref() {
-            frame.push_str(&wa_term::selection::overlay(&selection.rows, selection.anchor, selection.head, selection.cols));
+            frame.push_str(&crate::selection::overlay(&selection.rows, selection.anchor, selection.head, selection.cols));
             // The overlay cleared every row it touched - the bar's column with them - so the track
             // is drawn back where the transcript put it: the highlight never covers the bar.
             frame.push_str(&state.transcript.bar_frame(width));
+        } else if state.panel.is_none() && crate::ux_plugins::on("links") {
+            frame.push_str(&links_overlay(state, width, want));
         }
-        state.transcript.dirty = false;
+        state.transcript.clean();
     }
+    if state.editor.is_none() { return frame }
+    // Mouse reports stay on while a page is open (Victor 29/11): a press reaches the page (`handle_mouse`),
+    // which is how /sessions copies on a click and /login's copy fence works. Nothing is toggled here.
     let Some(editor) = state.editor.as_ref() else { return frame };
-    let frame = frame + &match state.panel.as_ref() { Some(panel) => panel.render(), None => editor.render() };
+    let frame = frame + &match state.panel {
+        Some(_) => state.transcript.panel_render(),
+        None => state.transcript.editor_render(),
+    };
     state.region = want.max(1);
     frame
+}
+
+/// The links plugin: what a reader can follow at (row, col) of the chat - a URL or a path - with the screen
+/// column its first cell is on and its text, so the glow is drawn over exactly those cells.
+fn followable_at(state: &mut ConsoleInput, row: usize, col: usize, width: usize, rows: usize)
+    -> Option<(wa_text::links::Target, usize, String)>
+{
+    if row == 0 || row > rows || state.transcript.bar_active() { return None; }
+    let shown = state.transcript.view(width, rows);
+    let line = crate::selection::plain(shown.get(row - 1)?);
+    let (target, (start, end)) = wa_text::links::target_at(&line, col)?;
+    let first = 1 + line.chars().take(start).map(wa_text::cell_width).sum::<usize>();
+    Some((target, first, line.chars().skip(start).take(end - start).collect()))
+}
+
+/// The links plugin's paint over the chat (Victor 29/11): every link and path on screen neon blue and underlined,
+/// and the one under the pointer glowing (bold, on a dark blue band). Drawn by the frame itself, after the
+/// transcript's rows, so a link written before the plugin was turned on glows too, and every later frame keeps
+/// it - a glow written beside the frame was gone with the next one. The cursor is put back where it was.
+fn links_overlay(state: &mut ConsoleInput, width: usize, rows: usize) -> String {
+    let shown = state.transcript.view(width, rows);
+    let mut out = String::new();
+    for (index, painted) in shown.iter().enumerate() {
+        let line = crate::selection::plain(painted);
+        let row = index + 1;
+        let mut spans = wa_text::links::spans(&line);
+        spans.extend(wa_text::links::path_spans(&line));
+        for (start, end) in spans {
+            let col = 1 + line.chars().take(start).map(wa_text::cell_width).sum::<usize>();
+            let text: String = line.chars().skip(start).take(end - start).collect();
+            let hovered = state.link_hover.as_ref().is_some_and(|(r, c, t)| *r == row && *c == col && *t == text);
+            let style = if hovered { "\x1b[1;4;38;2;0;229;255;48;2;0;43;66m" } else { "\x1b[4;38;2;0;229;255m" };
+            out.push_str(&format!("\x1b[{row};{col}H{style}{text}\x1b[0m"));
+        }
+    }
+    if out.is_empty() { out } else { format!("\x1b7{out}\x1b8") }
 }
 
 /// Say something on the transcript's NOTICE ROW: this is THE one place a transient TUI message is
 /// written - a copy, a paste, an attachment, the editor's own one-keystroke notes, a refusal. It
 /// used to live in `Editor::notice`, on the session status bar's row, which is exactly what Victor
 /// asked to stop (23/11 11:20Z: "so we never lose vision of the session status bar"): a message
-/// there pushed the run's own line aside. The row is above the pinned request at the top of the
-/// transcript, it is nobody else's, and it goes after about two seconds - or, when `sticky`, on the
-/// next key (an error the reader has to see).
+/// there pushed the run's own line aside. It FLOATS over the chat now, on the region's top row -
+/// the row under the pinned request while that one holds row 0 - so it takes no row and moves
+/// nothing (26/11: as a reserved row it shifted the whole conversation by one, twice per copy), and
+/// it goes after about two seconds - or, when `sticky`, on the next key (an error the reader has to
+/// see).
 fn say(state: &mut ConsoleInput, text: impl Into<String>, sticky: bool) -> bool {
     let text = text.into();
     state.transcript.notice(&text, std::time::Instant::now(), sticky)
 }
 
 /// The editor still composes its own one-keystroke notes in `Editor::notice` (`Interrupting\u{2026}`,
-/// `Draft kept`); they are TUI messages like any other, so they are handed to the notice row before
-/// the frame is drawn. `Editor::render` no longer paints that field, so the row it used to overwrite
+/// `Draft kept`); they are TUI messages like any other, so they are handed to the notice (the
+/// message that floats over the chat) before the frame is drawn. `Editor::render` no longer paints that field, so the row it used to overwrite
 /// - the session status bar - cannot be taken by a message again.
 fn flush_editor_notice(state: &mut ConsoleInput) -> bool {
-    let text = state.editor.as_mut().map(|editor| std::mem::take(&mut editor.notice)).unwrap_or_default();
+    if state.editor.is_none() { return false }
+    let text = state.transcript.editor_take_notice();
     if text.is_empty() { return false }
+    sync_editor(state);
     say(state, text, false)
 }
 
@@ -4527,7 +4786,7 @@ fn expire_notice() {
     if !state.transcript.expire_notice(std::time::Instant::now()) { return }
     if state.editor.as_ref().is_none_or(|editor| editor.row == 0) || state.panel.is_some() { return }
     let frame = layout_frame(&mut state);
-    let _ = wa_term::terminal_editor::write(&frame);
+    let _ = crate::tty::write(&frame);
 }
 
 fn status_visible() -> bool {
@@ -4552,18 +4811,40 @@ fn refresh_editor_size() -> Option<usize> {
     Some(state.editor.as_ref()?.status_row())
 }
 
-/// The rebuild row (wa_term::build_status) as it reads now; redrawn only when its text changed - a
-/// row coming or going moves the status line and the chat's last row, which `layout_frame` applies.
-fn refresh_build(state: &mut ConsoleInput) {
-    let Some(editor) = state.editor.as_mut() else { return };
-    let build = wa_term::build_status::current(editor.width);
-    if build == editor.build { return; }
-    editor.build = build;
-    let frame = layout_frame(state);
-    let _ = wa_term::terminal_editor::write(&frame);
+/// After a call that can move the box (a key, a resize, a session line): the editor's own numbers,
+/// cached for the layout. Nothing is guessed here; every number comes from the editor that owns it.
+fn sync_editor(state: &mut ConsoleInput) {
+    if state.editor.is_none() { return }
+    let fresh = state.transcript.editor_state();
+    state.editor = Some(fresh);
 }
 
-/// A long tool call's line (`wa_term::tool_progress`, docs/TOOL-PROGRESS.md) as it reads now, drawn
+/// The box's state as a setup call: what the node SETS on the editor, sent as one object.
+fn editor_setup_of(state: &ConsoleInput) -> crate::screen::EditorSetup {
+    match &state.editor {
+        Some(editor) => editor.setup(),
+        None => crate::screen::EditorSetup::default(),
+    }
+}
+
+/// Send the state and keep what the editor answers with.
+fn set_editor(state: &mut ConsoleInput, setup: crate::screen::EditorSetup) {
+    state.transcript.editor_setup(&setup);
+    sync_editor(state);
+}
+
+/// The rebuild row (wa_tool_progress::build) as it reads now; redrawn only when its text changed - a
+/// row coming or going moves the status line and the chat's last row, which `layout_frame` applies.
+fn refresh_build(state: &mut ConsoleInput) {
+    let Some(editor) = state.editor.as_ref() else { return };
+    let build = wa_tool_progress::build::current(editor.width);
+    if build == editor.build { return; }
+    set_editor(state, crate::screen::EditorSetup { build: Some(build), ..Default::default() });
+    let frame = layout_frame(state);
+    let _ = crate::tty::write(&frame);
+}
+
+/// A long tool call's line (`wa_tool_progress::render`, docs/TOOL-PROGRESS.md) as it reads now, drawn
 /// **inside that call's own block** in the transcript - never on the session-status-content row, which
 /// belongs to the update notice and its loader (Victor, 2026-11-10). Redrawn only when its text
 /// changed, for the same reason `refresh_build` is.
@@ -4580,16 +4861,16 @@ fn refresh_tool_progress(state: &mut ConsoleInput) {
     let session = crate::subagents::current_owner().unwrap_or_default();
     // The count is the operation manager's (item 3 round 4): the row says "ops", and wa-term can only
     // count files. One other session holding four unsettled operations is four.
-    let mut row = wa_term::tool_progress::current(width, &session, crate::operations::elsewhere_count(&session));
+    let mut row = wa_tool_progress::render::current(width, &session, crate::operations::elsewhere_count(&session));
     // Never inside a code-mode block: its call rows already say ⏳/✓/✗ in place, and this row coming and going
     // under the block moved everything above it up and down (operator 17/11, measured in the TUI).
-    if state.transcript.blocks.last().is_some_and(|block| block.code) { row = String::new(); }
+    if state.transcript.last_is_code() { row = String::new(); }
     if row == state.tool_progress { return; }
     state.tool_progress = row;
     let text = if state.tool_progress.is_empty() { None } else { Some(state.tool_progress.as_str()) };
     state.transcript.live(text);
     let frame = layout_frame(state);
-    let _ = wa_term::terminal_editor::write(&frame);
+    let _ = crate::tty::write(&frame);
 }
 
 /// The framed layout, bottom up (the twin of `cli_view.screen_rows` with an editor):
@@ -4598,7 +4879,7 @@ fn refresh_tool_progress(state: &mut ConsoleInput) {
 const EDITOR_MIN_ROWS: i32 = 10;
 
 fn resize_console(state: &mut ConsoleInput, columns: usize, rows: usize) {
-    let Some(editor) = state.editor.as_mut() else { return };
+    let Some(editor) = state.editor.as_ref() else { return };
     if editor.row == rows - 1 && editor.width == columns { return; }
     let old_rows = editor.row + 1;
     // Item G: a resize is answered by ONE repaint from state, 150 ms after the last event of the
@@ -4607,15 +4888,17 @@ fn resize_console(state: &mut ConsoleInput, columns: usize, rows: usize) {
     state.repaint_after = Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
     let mut frame = String::from("\x1b[?25l");
     for row in (state.region + 1).max(1)..=old_rows.min(rows) { frame.push_str(&format!("\x1b[{row};1H\x1b[2K")); }
-    editor.row = rows - 1;
-    editor.width = columns;
-    if let Some(panel) = state.panel.as_mut() { panel.width = columns; panel.rows = rows; }
-    state.transcript.dirty = true;
-    let want = output_rows(state.panel.as_ref(), editor);
+    set_editor(state, crate::screen::EditorSetup { row: Some(rows - 1), width: Some(columns), ..Default::default() });
+    if state.panel.is_some() {
+        let sized = state.transcript.panel_size(columns, rows);
+        state.panel = Some(sized);
+    }
+    state.transcript.mark_dirty();
+    let want = output_rows(state.panel.as_ref(), state.editor.as_ref().expect("just set"));
     frame.push_str(&format!("\x1b[1;{}r", want.max(1)));
     state.region = want.max(1);
     frame.push_str(&layout_frame(state));
-    let _ = wa_term::terminal_editor::write(&frame);
+    let _ = crate::tty::write(&frame);
 }
 
 /// The debounced full repaint after a resize (item G): once the burst has been quiet for the
@@ -4644,10 +4927,10 @@ fn repaint_if_due() {
     state.repaint_after = None;
     if state.editor.as_ref().is_none_or(|editor| editor.row == 0) { return }
     let mut frame = String::from(REPAINT_CLEAR);
-    state.transcript.dirty = true;
+    state.transcript.mark_dirty();
     let rest = layout_frame(&mut state);
     frame.push_str(&rest);
-    let _ = wa_term::terminal_editor::write(&frame);
+    let _ = crate::tty::write(&frame);
 }
 
 #[cfg(test)]
@@ -4720,7 +5003,7 @@ fn console_reader() {
             //
             // While the OPENING owns the screen (host.opening_start) this loop is also its clock: one
             // frame per wait, and a resize ends it. The chat's own rows are not drawn then - every
-            // write is held (wa_term::terminal_editor::write) and goes out when it ends.
+            // write is held (crate::tty::write) and goes out when it ends.
             #[cfg(unix)]
             loop {
                 if byte_ready(opening_wait()) { break; }
@@ -4732,6 +5015,15 @@ fn console_reader() {
                 let _ = refresh_editor_size();
                 expire_notice();
                 repaint_if_due();
+                // A /status panel open over a run draws its limits rows itself: the interpreter is
+                // inside the turn, so this thread is the only one that can repaint them.
+                limit_tick();
+            }
+            // While a panel waits on the door, the read is BOUNDED: the tick above only runs between
+            // keystrokes otherwise, and a `/status` panel that turned from loading to bars because the
+            // reader happened to press a key is not the panel this feature promised.
+            while limits_waiting() && !byte_ready(150) {
+                limit_tick();
             }
             let mut chunk = [0u8; 512];
             let read = read_chunk(&mut handle, &mut chunk);
@@ -4753,83 +5045,90 @@ fn console_reader() {
                             resize_console(&mut state, columns as usize, rows as usize);
                         }
                     }
-                    // Mouse reports (wa_term::selection) are taken out first; the rest is keys, as before.
+                    // Mouse reports (crate::selection) are taken out first; the rest is keys, as before.
                     let mut data = std::mem::take(&mut state.mouse_pending);
                     data.extend_from_slice(&chunk[..n]);
-                    let (keys, mice, pending) = wa_term::selection::take(&data);
+                    let (keys, mice, pending) = crate::selection::take(&data);
                     state.mouse_pending = pending;
-                    // An error on the notice row stays until the next KEY. A mouse report is not one:
+                    // An error on the notice stays until the next KEY. A mouse report is not one:
                     // the release of the very click that copied something arrives a few milliseconds
                     // after the press that set the message, and clearing on it made "Copied N
                     // characters" vanish before a reader could see it (measured: the tui-chrome row's
                     // copy icon click reported nothing on screen).
-                    if !keys.is_empty() && state.transcript.clear_notice() { state.transcript.dirty = true; }
+                    if !keys.is_empty() && state.transcript.clear_notice() { state.transcript.mark_dirty(); }
                     for event in mice { handle_mouse(&mut state, event); }
                     for &byte in &keys {
-                        if let Some(panel) = state.panel.as_mut() { panel.feed(byte); continue; }
+                        if state.panel.is_some() {
+                            let after = state.transcript.panel_key(byte);
+                            state.panel = Some(after);
+                            continue;
+                        }
                         // Ctrl+O pins a block expanded, so the code-mode block that follows cannot
                         // collapse it (and the same key lets it go). It is the transcript's key: the
                         // draft has no row for it, so it is taken here before the editor. Which byte
                         // that is, is the keymap's answer (Console surface), not this loop's.
-                        if wa_term::keymap::console_byte(byte) == Some(wa_term::keymap::HostAct::Pin)
+                        if state.transcript.keymap_console(byte) == Some(crate::screen::HostAct::Pin)
                             && state.selection.is_none() && state.transcript.pin_toggle().is_some() {
                             let frame = layout_frame(&mut state);
-                            let _ = wa_term::terminal_editor::write(&frame);
+                            let _ = crate::tty::write(&frame);
                             continue;
                         }
                         // Ctrl+C with a selection copies it; any other key ends the selection first.
                         if state.selection.is_some() {
-                            if wa_term::keymap::console_byte(byte) == Some(wa_term::keymap::HostAct::CopySelection)
+                            if state.transcript.keymap_console(byte) == Some(crate::screen::HostAct::CopySelection)
                                 && copy_selection(&mut state) { continue; }
                             clear_selection(&mut state);
                         }
-                        if let Some(nav) = state.nav.as_mut() {
-                            use wa_term::transcript::NavKey;
-                            let key = nav.feed(byte);
+                        if state.nav {
+                            let key = state.transcript.nav_key(byte);
                             match &key {
-                                NavKey::None => {}
-                                NavKey::Up => { state.transcript.focus_prev(); }
-                                NavKey::Down => { if !state.transcript.focus_next() { state.transcript.sync(); state.nav = None; } }
-                                NavKey::Right => state.transcript.set_expanded(true),
-                                NavKey::Left => state.transcript.set_expanded(false),
-                                NavKey::Pin => { state.transcript.pin_toggle(); }
-                                NavKey::PageUp | NavKey::PageDown => {
-                                    let page = page_rows(&state);
-                                    state.transcript.page(if matches!(key, NavKey::PageUp) { page } else { -page });
+                                crate::screen::NavKey::None => {}
+                                crate::screen::NavKey::Up => { state.transcript.focus_prev(); }
+                                crate::screen::NavKey::Down => { if !state.transcript.focus_next() { state.transcript.sync(); state.nav = false; } }
+                                crate::screen::NavKey::Right => state.transcript.set_expanded(true),
+                                crate::screen::NavKey::Left => state.transcript.set_expanded(false),
+                                crate::screen::NavKey::Pin => { state.transcript.pin_toggle(); }
+                                crate::screen::NavKey::PageUp | crate::screen::NavKey::PageDown => {
+                                    let page = page_rows(&mut state);
+                                    state.transcript.page(if matches!(key, crate::screen::NavKey::PageUp) { page } else { -page });
                                 }
-                                NavKey::Exit | NavKey::Bottom => { state.transcript.sync(); state.nav = None; }
-                                NavKey::Other(bytes) => {
+                                crate::screen::NavKey::Exit | crate::screen::NavKey::Bottom => { state.transcript.sync(); state.nav = false; }
+                                crate::screen::NavKey::Other(bytes) => {
                                     // Typing goes back to the draft (synced to the bottom), keystroke included.
-                                    state.transcript.sync(); state.nav = None;
-                                    if let Some(input) = state.editor.as_mut() { for &b in bytes.iter() { let _ = input.feed(b); } }
+                                    state.transcript.sync(); state.nav = false;
+                                    for &b in bytes.iter() { let _ = state.transcript.editor_key(b); }
+                                    sync_editor(&mut state);
                                 }
                             }
                             continue;
                         }
-                        let Some(input) = state.editor.as_mut() else { break };
-                        match input.feed(byte) {
-                            wa_term::terminal_editor::Action::Nav => {
+                        if state.editor.is_none() { break }
+                        let action = state.transcript.editor_key(byte);
+                        sync_editor(&mut state);
+                        match action {
+                            crate::screen::EditorAction::Nav => {
                                 // Navigating freezes the view where it is; output keeps arriving below.
                                 if state.transcript.topics().is_empty() { continue; }
                                 state.transcript.hold();
                                 state.transcript.focus_prev();
-                                state.nav = Some(Default::default());
+                                state.transcript.nav_open();
+                                state.nav = true;
                             }
-                            wa_term::terminal_editor::Action::Bottom => state.transcript.sync(),
-                            action @ (wa_term::terminal_editor::Action::PageUp | wa_term::terminal_editor::Action::PageDown) => {
-                                let page = page_rows(&state);
-                                let up = action == wa_term::terminal_editor::Action::PageUp;
+                            crate::screen::EditorAction::Bottom => state.transcript.sync(),
+                            action @ (crate::screen::EditorAction::PageUp | crate::screen::EditorAction::PageDown) => {
+                                let page = page_rows(&mut state);
+                                let up = action == crate::screen::EditorAction::PageUp;
                                 state.transcript.page(if up { page } else { -page });
                             }
                             // Enter and Ctrl+Enter share every line of this arm; the ONE difference is
                             // recorded below, when the line is queued: send_now says whether the reader
                             // asked for it at once (and then, only while a run is in flight, the run's own
                             // interrupt is raised, which is what ends a script's wait).
-                            action @ (wa_term::terminal_editor::Action::Submit(_)
-                              | wa_term::terminal_editor::Action::SubmitNow(_)) => {
+                            action @ (crate::screen::EditorAction::Submit(_)
+                              | crate::screen::EditorAction::SubmitNow(_)) => {
                                 let (text, send_now) = match action {
-                                    wa_term::terminal_editor::Action::SubmitNow(text) => (text, true),
-                                    wa_term::terminal_editor::Action::Submit(text) => (text, false),
+                                    crate::screen::EditorAction::SubmitNow(text) => (text, true),
+                                    crate::screen::EditorAction::Submit(text) => (text, false),
                                     _ => unreachable!(),
                                 };
                                 // `/status` while a run is in flight: shown now, over the box, from the
@@ -4837,9 +5136,21 @@ fn console_reader() {
                                 let running = state.editor.as_ref().is_some_and(|e| e.status);
                                 if running && text.trim() == "/status" {
                                     let dims = state.editor.as_ref().map(|e| (e.width, e.row + 1));
-                                    if let (Some(spec), Some((width, rows))) = (state.status_snapshot.clone(), dims) {
-                                        state.panel = Some(wa_term::terminal_editor::Panel::from_spec(&spec, width, rows));
+                                    if let (Some(snapshot), Some((width, rows))) = (state.status_snapshot.clone(), dims) {
+                                        let spec = crate::limits::expand_rows(&snapshot, epoch_seconds() as u64);
+                                        state.panel = Some(state.transcript.panel_open(&spec, width, rows));
                                         state.host_panel = true;
+                                        // A spec that names a provider's limits keeps its rows live: the
+                                        // reader's tick repaints them when the read lands, mid-run and
+                                        // without the reader closing anything.
+                                        state.panel_limits = crate::limits::marker_of(&snapshot);
+                                        state.panel_lines = spec_lines(&spec);
+                                        if let Some((provider, _url, _)) = state.panel_limits.clone() {
+                                            // The panel opens the read now, off the turn, at once. The
+                                            // URL is the host's to resolve; the snapshot names only the
+                                            // provider.
+                                            let _ = crate::limits::start(&provider);
+                                        }
                                         continue;
                                     }
                                 }
@@ -4852,9 +5163,19 @@ fn console_reader() {
                                     if let wa_cli_views::Route::Local(spec) = route {
                                         let dims = state.editor.as_ref().map(|e| (e.width, e.row + 1));
                                         if let Some((width, rows)) = dims {
-                                            state.panel = Some(wa_term::terminal_editor::Panel::from_spec(&spec, width, rows));
+                                            // The same live-rows contract as the mid-run snapshot: a
+                                            // published /status carries the marker, and the console
+                                            // fills it from the door on every draw.
+                                            // A published view is drawn AS IT IS: its lines can carry a
+                                            // model's or a tool's text, so a limits marker inside one
+                                            // is not the host's to obey (Fable, 26/11). Only the /status
+                                            // snapshot - written by this host from Lua's own status
+                                            // lines - can name a provider.
+                                            let drawn = crate::limits::expand_rows(&spec, epoch_seconds() as u64);
+                                            state.panel = Some(state.transcript.panel_open(&drawn, width, rows));
                                             state.host_panel = true;
                                             state.balloon = true;
+
                                             continue;
                                         }
                                     }
@@ -4865,7 +5186,8 @@ fn console_reader() {
                                     wa_cli_views::dismiss();
                                     state.balloon = false;
                                     state.host_panel = false;
-                                    state.panel = None;
+                                    state.transcript.panel_close();
+state.panel = None;
                                 }
                                 // A queued Enter never ends anything; a send-now line raises the run's
                                 // interrupt exactly while a run is in flight (a Ctrl+Enter at an idle
@@ -4880,14 +5202,14 @@ fn console_reader() {
                                 state.lines.push(if send_now { TypedLine::now(text) } else { TypedLine::queued(text) });
                                 sync_queued(&mut state);
                             }
-                            wa_term::terminal_editor::Action::Eof => { state.eof = true; state.running = false; break; }
+                            crate::screen::EditorAction::Eof => { state.eof = true; state.running = false; break; }
                             // The editor put its own notice (`Interrupting…`) in the footer's place; the
                             // frame below draws it. The draft is never touched by Ctrl+C.
-                            wa_term::terminal_editor::Action::Interrupt => raise_cli_interrupt(2),
+                            crate::screen::EditorAction::Interrupt => raise_cli_interrupt(2),
                             // The draft's selection to the clipboard (Ctrl+C / Ctrl+Insert with text selected):
                             // OSC 52, the same write the transcript's copy icon makes.
-                            wa_term::terminal_editor::Action::Copy(text) => {
-                                let _ = wa_term::terminal_editor::write(&wa_term::selection::osc52(&text));
+                            crate::screen::EditorAction::Copy(text) => {
+                                let _ = crate::tty::write(&crate::selection::osc52(&text));
                                 let count = text.chars().count();
                                 say(&mut state, format!("Copied {count} character{}", if count == 1 { "" } else { "s" }), false);
                             }
@@ -4895,65 +5217,69 @@ fn console_reader() {
                             // clipboard image: the same attachment inserted the same way. One
                             // function decides the token number, keeps the bytes and records that
                             // this draft carries it; the two arms differ only in what they replace.
-                            wa_term::terminal_editor::Action::Pasted(from) => {
+                            crate::screen::EditorAction::Pasted(from) => {
                                 attach_pasted_path(&mut state, from);
                             }
                             // Ctrl+V is ONE read of the clipboard that does the right thing: an image
                             // type listed is the `[Image #n]` it always was, and otherwise the text is
                             // pasted exactly as a bracketed paste puts it - a path to an image in that
                             // text becoming the same attachment a dropped path is (Action::Pasted).
-                            wa_term::terminal_editor::Action::Paste => match read_clipboard() {
+                            crate::screen::EditorAction::Paste => match read_clipboard() {
                                 Ok(Clipboard::Image(mime, bytes)) => {
                                     let (token, kb, size) = attach_image(&mut state, &mime, bytes);
-                                    if let Some(editor) = state.editor.as_mut() { editor.insert_text(&token); }
+                                    state.transcript.editor_insert(&token);
+                                    sync_editor(&mut state);
                                     say(&mut state, attachment_notice(&token, kb, size), false);
                                 }
                                 Ok(Clipboard::Text(text)) => {
-                                    let from = match state.editor.as_mut().map(|e| e.paste(&text)) {
-                                        Some(wa_term::terminal_editor::Action::Pasted(from)) => Some(from),
+                                    let pasted = state.transcript.editor_paste(&text);
+                                    sync_editor(&mut state);
+                                    let from = match pasted {
+                                        crate::screen::EditorAction::Pasted(from) => Some(from),
                                         _ => None,
                                     };
                                     if let Some(from) = from { attach_pasted_path(&mut state, from); }
                                 }
                                 Err(reason) => { say(&mut state, reason, true); }
                             }
-                            wa_term::terminal_editor::Action::None => {}
+                            crate::screen::EditorAction::None => {}
                         }
                     }
                     // A lone Esc: the terminal sent nothing after it.
                     // Never inside a paste: `docker exec` and slow links split a paste anywhere, and an Esc
                     // that is really the start of its end marker would leave the draft stuck in paste mode.
-                    let pasting = state.panel.as_ref().map(|panel| panel.pasting())
+                    let pasting = state.panel.as_ref().map(|panel| panel.pasting)
                         .or_else(|| state.editor.as_ref().map(|input| input.pasting())).unwrap_or(false);
-                    let escape = wa_term::keymap::console_escape();
+                    let escape = state.transcript.keymap_escape();
                     // Esc interrupts the run, as Ctrl+C does, and it does so as ONE act (see
                     // raise_cli_interrupt): the flag, the stamp and the socket shutdown.
                     let mut escape_interrupt = false;
                     if !state.eof && escape.is_some() && keys.last().copied() == escape && !pasting && !byte_ready(120) {
-                        if let Some(panel) = state.panel.as_mut() { panel.escape(); }
-                        else if let Some(nav) = state.nav.as_mut() {
-                            if nav.lone_escape() { state.transcript.sync(); state.nav = None; }
+                        if state.panel.is_some() { let after = state.transcript.panel_escape(); state.panel = Some(after); }
+                        else if state.nav {
+                            // The chat's own decoder decides whether this Esc closes it: the program holds it.
+                            if state.transcript.nav_lone_escape() { state.transcript.sync(); state.nav = false; }
                         }
-                        else if let Some(input) = state.editor.as_mut() {
+                        else if state.editor.is_some() {
                             // Esc closes the slash menu first; with nothing to close and a run in flight
                             // (the status row is up) it interrupts the run, as Ctrl+C does.
-                            // Bash mode is left the same way, never interrupting the run.
-                            let menu_open = input.menu_rows() > 0 || input.bash;
-                            input.escape();
-                            // The interrupt is raised after the editor's own borrow ends, because raising it
-                            // also shuts a socket down and cannot run under a borrow of this state.
-                            if !menu_open && input.status {
-                                input.notice = "Interrupting\u{2026}".into();
-                                escape_interrupt = true;
-                            }
+                            // Bash mode is left the same way, never interrupting the run. The editor's
+                            // own notice it composes for this key comes back with the state.
+                            let menu_open = state.editor.as_ref().is_some_and(|e| e.menu_rows() > 0 || e.bash);
+                            let status = state.editor.as_ref().is_some_and(|e| e.status);
+                            state.transcript.editor_escape();
+                            sync_editor(&mut state);
+                            // The interrupt is raised after the editor's state is refreshed, because
+                            // raising it also shuts a socket down and cannot run under a borrow of this state.
+                            if !menu_open && status { escape_interrupt = true; }
                         }
                         if escape_interrupt { raise_cli_interrupt(1); }
                     }
                     // An answer to a panel this thread owns. `/status` closes on it; a published
                     // balloon walks its stack - draw the next page, go back, close, or queue the
                     // chosen action for the interpreter's next turn.
-                    if state.host_panel && state.panel.as_ref().map_or(true, |panel| panel.result.is_some()) {
-                        let answer = state.panel.as_mut().and_then(|panel| panel.result.take());
+                    if state.host_panel && state.panel.as_ref().map_or(true, |panel| panel.done) {
+                        let answer = state.transcript.panel_take();
                         let dims = state.editor.as_ref().map(|e| (e.width, e.row + 1));
                         let mut closed = true;
                         if state.balloon {
@@ -4961,7 +5287,7 @@ fn console_reader() {
                                 Some(answer) => match wa_cli_views::answer(&answer, wa_cli_views::now_seconds()) {
                                     wa_cli_views::Answer::Draw(spec) => {
                                         if let Some((width, rows)) = dims {
-                                            state.panel = Some(wa_term::terminal_editor::Panel::from_spec(&spec, width, rows));
+                                            state.panel = Some(state.transcript.panel_open(&spec, width, rows));
                                             closed = false;
                                         }
                                     }
@@ -4979,15 +5305,16 @@ fn console_reader() {
                             }
                         }
                         if closed {
-                            state.panel = None;
+                            state.transcript.panel_close();
+state.panel = None;
                             state.host_panel = false;
                             state.balloon = false;
-                            state.transcript.dirty = true;
+                            state.transcript.mark_dirty();
                         }
                     }
                     flush_editor_notice(&mut state);
                     let frame = layout_frame(&mut state);
-                    if !frame.is_empty() { let _ = wa_term::terminal_editor::write(&frame); }
+                    if !frame.is_empty() { let _ = crate::tty::write(&frame); }
                     wake.notify_all();
                     if state.eof { return; }
                 }
@@ -5046,11 +5373,25 @@ pub extern "C-unwind" fn input_start(l: *mut LuaState) -> c_int {
                 push_json(l, &json!({"started": true, "editor": state.editor.is_some()}));
                 return 1;
             }
+            // The transcript behind the wire (`WA_TERM_REMOTE=1`) must answer its handshake before
+            // this process takes the screen: a program that is missing, or that speaks another
+            // protocol, is refused BY NAME here, never discovered mid-frame. Today's path
+            // (`Screen::Local`) never returns one, so this is dead on the default path.
+            if let Some(failure) = state.transcript.attach_error() {
+                eprintln!("wa: {}", failure.line());
+                unsafe { wa_host_support::lua::lua_pushnil(l) };
+                return 1;
+            }
             state.raw = if arg_integer(l, 1) == Some(1) && console_size().is_some()
                 && std::env::var("WASM_AGENT_CLI_EDITOR").unwrap_or_default() != "off" {
-                wa_term::terminal_editor::try_raw()
+                crate::tty::try_raw()
             } else { None };
-            state.editor = state.raw.as_ref().map(|_| wa_term::terminal_editor::Editor::default());
+            if state.raw.is_some() {
+                state.transcript.editor_open();
+                set_editor(&mut state, crate::screen::EditorSetup { ..Default::default() });
+                sync_editor(&mut state);
+                state.editor = Some(state.transcript.editor_state());
+            }
             state.running = true;
             state.stop = false;
         }
@@ -5081,7 +5422,7 @@ static OPENING_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 #[cfg(unix)]
 extern "C" fn opening_atexit() {
     if !OPENING_UP.load(std::sync::atomic::Ordering::SeqCst) { return; }
-    let bytes = wa_term::opening::leave_bytes();
+    let bytes = crate::screen_guard::leave_bytes(crate::screen_guard::Mode::Fullscreen);
     unsafe { libc::write(1, bytes.as_ptr() as *const libc::c_void, bytes.len()); }
 }
 
@@ -5093,11 +5434,17 @@ fn register_opening_atexit() {
     ONCE.call_once(|| {});
 }
 
+/// The opening's own facts that this side needs without asking: how long it may run (a constant of
+/// the animation, not of this process) - the frames themselves come from the program.
+mod opening {
+    pub const TOTAL_MS: u64 = 2000;
+}
+
 /// How long the opening may take: `opening::TOTAL_MS`, or `WA_OPENING_MS` for a test. Clamped to the
 /// same ceiling, because a knob that makes the CLI slower to start is not a knob this offers.
 fn opening_budget_ms() -> u64 {
     std::env::var("WA_OPENING_MS").ok().and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(wa_term::opening::TOTAL_MS).clamp(100, wa_term::opening::TOTAL_MS)
+        .unwrap_or(opening::TOTAL_MS).clamp(100, opening::TOTAL_MS)
 }
 
 /// How long the reader thread waits before the next frame: the opening's own pacing, stretched to its
@@ -5107,29 +5454,59 @@ fn opening_wait() -> i32 {
     let state = lock.lock().unwrap_or_else(|e| e.into_inner());
     let Some(opening) = state.opening.as_ref() else { return 150 };
     let scale = if state.opening_scale > 0.0 { state.opening_scale } else { 1.0 };
-    let mut wait = opening.delay() as f32 * scale;
+    let mut wait = opening.delay_ms as f32 * scale;
     if let Some(until) = state.opening_until {
         wait = wait.min(until.saturating_duration_since(std::time::Instant::now()).as_secs_f32() * 1000.0);
     }
     (wait as i32).clamp(1, 150)
 }
 
-/// One beat of the opening: a resize or the end of the budget ends it, otherwise one frame is drawn.
+/// Where the chat's output region ends, ready for `Opening::region_bottom`: the editor's own rows from the
+/// bottom (`out_bottom`: footer, the box, the status line), one less because the opening counts from 0.
+///
+/// This is the ONE number the star's cell is measured from, and it is asked of the code that OWNS those
+/// rows - `TerminalEditor::out_bottom`, the same layout the status line above the box is on - never
+/// estimated here. `None` until the box has been laid out (`host.input_editor`): a target computed from an
+/// editor with no rows is not a target (rule 1).
+fn opening_region_bottom(state: &ConsoleInput) -> Option<usize> {
+    let editor = state.editor.as_ref().filter(|editor| editor.row > 0)?;
+    Some(editor.out_bottom().saturating_sub(1))
+}
+
+/// One beat of the opening: a window that changed size RETARGETS it, the end of the budget ends it,
+/// otherwise one frame is drawn.
 fn opening_tick(state: &mut ConsoleInput) {
     let Some(opening) = state.opening.as_ref() else { return };
-    let (width, height) = (opening.width(), opening.height());
-    // A window that changed size ends the opening: the simple answer to "it must survive a resize",
-    // and the one that cannot leave a frame drawn for a width the window no longer has.
+    let (width, height) = (opening.width, opening.height);
+    // A RESIZE RETARGETS (Victor, 23/11: the star must land where the chat prints it). The sequence keeps
+    // playing on the new screen, and the star's cell is recomputed for the new window - the same block,
+    // wrapped at the new width, hanging from the new output region's last row. A window that no longer
+    // holds the box (under the opening's own floor) has no such cell: that ends it, exactly as a window
+    // under 60x14 never had an opening at all.
     if let Some((columns, rows)) = console_size() {
-        if columns as usize != width || rows as usize != height { finish_opening(state); return; }
+        if columns as usize != width || rows as usize != height {
+            if columns < OPENING_MIN_COLUMNS || rows < OPENING_MIN_ROWS {
+                finish_opening(state);
+                return;
+            }
+            // The chat's own rows first, so the opening reads the layout of the window that exists now.
+            if state.editor.as_ref().is_some_and(|editor| editor.row > 0) {
+                resize_console(state, columns as usize, rows as usize);
+            }
+            let bottom = opening_region_bottom(state);
+            if let Some(view) = state.transcript.opening_resize(columns as usize, rows as usize) {
+                state.opening = Some(view);
+            }
+            if let Some(bottom) = bottom { state.transcript.opening_region_bottom(bottom); }
+        }
     }
     if state.opening_until.is_some_and(|until| std::time::Instant::now() >= until) {
         finish_opening(state);
         return;
     }
-    let painted = state.opening.as_mut().and_then(|opening| opening.step());
+    let painted = state.transcript.opening_step();
     match painted {
-        Some(bytes) => { if !bytes.is_empty() { let _ = wa_term::terminal_editor::write_now(&bytes); } }
+        Some(bytes) => { if !bytes.is_empty() { let _ = crate::tty::write_now(&bytes); } }
         None => finish_opening(state),
     }
 }
@@ -5140,16 +5517,17 @@ fn opening_tick(state: &mut ConsoleInput) {
 /// the animation goes, and the screen behind it is exactly what a start without an opening shows.
 fn finish_opening(state: &mut ConsoleInput) {
     if state.opening.take().is_none() { return; }
+    state.transcript.opening_close();
     state.opening_until = None;
     OPENING_UP.store(false, std::sync::atomic::Ordering::SeqCst);
     if let Some(hook) = state.opening_hook.take() { hook.restore(); }
-    let _ = wa_term::terminal_editor::write_now(&wa_term::opening::leave_bytes());
-    let held = wa_term::terminal_editor::release();
-    if !held.is_empty() { let _ = wa_term::terminal_editor::write_now(&held); }
-    state.transcript.dirty = true;
+    let _ = crate::tty::write_now(&crate::screen_guard::leave_bytes(crate::screen_guard::Mode::Fullscreen));
+    let held = crate::tty::release();
+    if !held.is_empty() { let _ = crate::tty::write_now(&held); }
+    state.transcript.mark_dirty();
     if state.editor.as_ref().is_some_and(|editor| editor.row > 0) && state.panel.is_none() {
         let frame = layout_frame(state);
-        if !frame.is_empty() { let _ = wa_term::terminal_editor::write(&frame); }
+        if !frame.is_empty() { let _ = crate::tty::write(&frame); }
     }
 }
 
@@ -5189,21 +5567,26 @@ pub extern "C-unwind" fn opening_start(l: *mut LuaState) -> c_int {
     let budget = opening_budget_ms();
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.as_nanos() as u64).unwrap_or(1);
-    let mut opening = wa_term::opening::Opening::new(columns as usize, rows as usize, seed);
-    let scale = (budget as f32 / opening.planned_ms().max(1) as f32).clamp(0.05, 1.0);
-    let frames = opening.frames();
-    wa_term::terminal_editor::hold();
+    // The animation is the PROGRAM's from here on: it owns the frames, this thread writes them.
+    let view = state.transcript.opening_start(columns as usize, rows as usize, seed);
+    if view.frames == 0 {
+        push_json(l, &json!({"started": false, "reason": "program"}));
+        return 1;
+    }
+    let scale = (budget as f32 / view.planned_ms.max(1) as f32).clamp(0.05, 1.0);
+    let frames = view.frames;
+    crate::tty::hold();
     OPENING_UP.store(true, std::sync::atomic::Ordering::SeqCst);
     register_opening_atexit();
-    state.opening_hook = Some(wa_term::scroll::screen::install_panic_restore_with(
-        wa_term::scroll::Mode::Fullscreen,
-        |bytes| { let _ = wa_term::terminal_editor::write_now(bytes); }));
-    let _ = wa_term::terminal_editor::write_now(wa_term::opening::enter_bytes());
-    let first = opening.step();
+    state.opening_hook = Some(crate::screen_guard::install_panic_restore_with(
+        crate::screen_guard::Mode::Fullscreen,
+        |bytes| { let _ = crate::tty::write_now(bytes); }));
+    let _ = crate::tty::write_now(&crate::screen_guard::enter_bytes(crate::screen_guard::Mode::Fullscreen));
+    let first = state.transcript.opening_step();
     state.opening_scale = scale;
     state.opening_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(budget));
-    state.opening = Some(opening);
-    if let Some(bytes) = first { if !bytes.is_empty() { let _ = wa_term::terminal_editor::write_now(&bytes); } }
+    state.opening = Some(view);
+    if let Some(bytes) = first { if !bytes.is_empty() { let _ = crate::tty::write_now(&bytes); } }
     push_json(l, &json!({"started": true, "frames": frames, "budget_ms": budget}));
     1
 }
@@ -5221,8 +5604,16 @@ pub extern "C-unwind" fn opening_header(l: *mut LuaState) -> c_int {
         .unwrap_or_default();
     let (lock, _) = console_input();
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    // The rows the block will be drawn on, asked of the editor that owns them, in the same breath as the
+    // block itself: the block is laid out at the window's width (`transcript::wrap_rows`, its own) and hung
+    // from the output region's last row, so the last frame of the opening is the first frame of the chat.
+    let bottom = opening_region_bottom(&state);
     let ok = match state.opening.as_mut() {
-        Some(opening) if !lines.is_empty() => { opening.header(&lines); true }
+        Some(_) if !lines.is_empty() => {
+            state.transcript.opening_header(&lines);
+            if let Some(bottom) = bottom { state.transcript.opening_region_bottom(bottom); }
+            true
+        }
         _ => false,
     };
     unsafe { wa_host_support::lua::lua_pushboolean(l, if ok { 1 } else { 0 }) };
@@ -5241,12 +5632,10 @@ pub extern "C-unwind" fn input_editor(l: *mut LuaState) -> c_int {
     let height = arg_integer(l, 3).unwrap_or(1).clamp(1, 3) as usize;
     let (lock, _) = console_input();
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let ok = if let Some(editor) = state.editor.as_mut() {
-        editor.row = row;
-        editor.width = width;
-        editor.height = height;
+    let ok = if state.editor.is_some() {
+        set_editor(&mut state, crate::screen::EditorSetup { row: Some(row), width: Some(width), height: Some(height), ..Default::default() });
         let frame = layout_frame(&mut state);
-        wa_term::terminal_editor::write(&format!("\x1b[?2004h{}{frame}", wa_term::selection::ENABLE)).is_ok()
+        crate::tty::write(&format!("\x1b[?2004h{}{frame}", crate::selection::ENABLE)).is_ok()
     } else { false };
     unsafe { wa_host_support::lua::lua_pushboolean(l, if ok { 1 } else { 0 }) };
     1
@@ -5273,7 +5662,7 @@ pub extern "C-unwind" fn panel(l: *mut LuaState) -> c_int {
         state.host_panel = false;
         if state.panel.take().is_some() {
             let frame = layout_frame(&mut state);
-            let _ = wa_term::terminal_editor::write(&frame);
+            let _ = crate::tty::write(&frame);
         }
         drop(state);
         push_json(l, &json!({"action": "closed"}));
@@ -5281,12 +5670,12 @@ pub extern "C-unwind" fn panel(l: *mut LuaState) -> c_int {
     };
     let deadline = spec.get("timeout_ms").and_then(|v| v.as_u64())
         .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
-    state.panel = Some(wa_term::terminal_editor::Panel::from_spec(&spec, width, rows));
+    state.panel = Some(state.transcript.panel_open(&spec, width, rows));
     state.host_panel = false;
     let frame = layout_frame(&mut state);
-    let _ = wa_term::terminal_editor::write(&frame);
+    let _ = crate::tty::write(&frame);
     let answer = loop {
-        if let Some(result) = state.panel.as_mut().and_then(|panel| panel.result.take()) { break result; }
+        if let Some(result) = state.transcript.panel_take() { break result; }
         if state.eof || state.stop || state.panel.is_none() { break json!({"action": "cancel"}); }
         match deadline {
             Some(at) => {
@@ -5309,12 +5698,11 @@ pub extern "C-unwind" fn editor_footer(l: *mut LuaState) -> c_int {
     let right = arg_string(l, 2);
     let (lock, _) = console_input();
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let ok = if let Some(editor) = state.editor.as_mut() {
-        editor.footer = text;
-        if let Some(right) = right { editor.footer_right = right; }
-        if editor.row > 0 && state.panel.is_none() {
+    let ok = if state.editor.is_some() {
+        set_editor(&mut state, crate::screen::EditorSetup { footer: Some(text), footer_right: right, ..Default::default() });
+        if state.editor.as_ref().is_some_and(|editor| editor.row > 0) && state.panel.is_none() {
             let frame = layout_frame(&mut state);
-            wa_term::terminal_editor::write(&frame).is_ok()
+            crate::tty::write(&frame).is_ok()
         } else { true }
     } else { false };
     unsafe { wa_host_support::lua::lua_pushboolean(l, if ok { 1 } else { 0 }) };
@@ -5331,14 +5719,11 @@ pub extern "C-unwind" fn editor_wakes(l: *mut LuaState) -> c_int {
     let text = arg_string(l, 1).unwrap_or_default();
     let (lock, _) = console_input();
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let changed = state.editor.as_mut().map(|editor| {
-        let changed = editor.wakes != text;
-        editor.wakes = text;
-        changed
-    }).unwrap_or(false);
+    let changed = state.editor.as_ref().is_some_and(|editor| editor.wakes != text);
+    if changed { set_editor(&mut state, crate::screen::EditorSetup { wakes: Some(text), ..Default::default() }); }
     let ok = if changed {
         let frame = layout_frame(&mut state);
-        frame.is_empty() || wa_term::terminal_editor::write(&frame).is_ok()
+        frame.is_empty() || crate::tty::write(&frame).is_ok()
     } else { true };
     unsafe { wa_host_support::lua::lua_pushboolean(l, if ok { 1 } else { 0 }) };
     1
@@ -5353,14 +5738,11 @@ pub extern "C-unwind" fn editor_notice(l: *mut LuaState) -> c_int {
     let text = arg_string(l, 1).unwrap_or_default();
     let (lock, _) = console_input();
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let changed = state.editor.as_mut().map(|editor| {
-        let changed = editor.session_notice != text;
-        editor.session_notice = text;
-        changed
-    }).unwrap_or(false);
+    let changed = state.editor.as_ref().is_some_and(|editor| editor.session_notice != text);
+    if changed { set_editor(&mut state, crate::screen::EditorSetup { session_notice: Some(text), ..Default::default() }); }
     let ok = if changed {
         let frame = layout_frame(&mut state);
-        frame.is_empty() || wa_term::terminal_editor::write(&frame).is_ok()
+        frame.is_empty() || crate::tty::write(&frame).is_ok()
     } else { true };
     unsafe { wa_host_support::lua::lua_pushboolean(l, if ok { 1 } else { 0 }) };
     1
@@ -5378,10 +5760,55 @@ pub extern "C-unwind" fn transcript_write(l: *mut LuaState) -> c_int {
     state.transcript.write_marked(&text, request);
     let ok = if state.editor.as_ref().is_some_and(|e| e.row > 0) && state.panel.is_none() && !state.transcript_held {
         let frame = layout_frame(&mut state);
-        wa_term::terminal_editor::write(&frame).is_ok()
+        crate::tty::write(&frame).is_ok()
     } else { true };
     unsafe { wa_host_support::lua::lua_pushboolean(l, if ok { 1 } else { 0 }) };
     1
+}
+
+/// The lines a spec draws, as the panel is showing them: what a repaint compares against.
+fn spec_lines(spec: &Value) -> Vec<Value> {
+    spec.get("lines").and_then(Value::as_array).cloned().unwrap_or_default()
+}
+
+/// Repaint the open panel's limits rows from the door, in place. Called from the reader thread's tick,
+/// which is the only thing running while the interpreter is inside a turn; nothing is drawn when the
+/// rows did not change, so an idle panel costs one `row_texts` call per tick and no frame.
+fn refresh_panel_limits(state: &mut ConsoleInput) {
+    let Some((provider, _url, spec)) = state.panel_limits.clone() else { return };
+    if let Some(path) = std::env::var_os("WA_LIMITS_DEBUG").filter(|path| !path.is_empty()) {
+        use std::io::Write as _;
+        if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(log, "[limits] tick provider={provider} poll={}", crate::limits::poll(&provider));
+        }
+    }
+    if state.panel.is_none() { state.panel_limits = None; state.panel_lines.clear(); return }
+    let fresh = crate::limits::expand_rows(&spec, epoch_seconds() as u64);
+    // What the panel is SHOWING is the yardstick, not the spec: the spec keeps its marker (it is the
+    // template this repaint reads), so comparing with it would repaint once and then never again
+    // once the drawn rows were stored over it.
+    if fresh.get("lines") == Some(&Value::Array(state.panel_lines.clone())) { return }
+    let Some((width, rows)) = state.editor.as_ref().map(|editor| (editor.width, editor.row + 1)) else { return };
+    state.panel = Some(state.transcript.panel_open(&fresh, width, rows));
+    state.panel_lines = spec_lines(&fresh);
+    let frame = layout_frame(state);
+    let _ = crate::tty::write(&frame);
+}
+
+/// Whether an open panel is waiting on the limits door (so the reader's read is bounded).
+fn limits_waiting() -> bool {
+    let (lock, _) = console_input();
+    let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    state.panel_limits.is_some()
+}
+
+/// The tick's entry point: the console lock is taken only while a panel waits on the door.
+fn limit_tick() {
+    let (lock, _) = console_input();
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let live = state.panel_limits.is_some();
+    if state.panel_limits.is_none() { return }
+    refresh_panel_limits(&mut state);
 }
 
 /// `host.status_snapshot(spec_json)`: the panel `/status` shows if it is submitted while a run is in
@@ -5422,9 +5849,9 @@ pub extern "C-unwind" fn transcript_hold(l: *mut LuaState) -> c_int {
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
     let was = std::mem::replace(&mut state.transcript_held, on);
     if was && !on && state.editor.as_ref().is_some_and(|e| e.row > 0) && state.panel.is_none() {
-        state.transcript.dirty = true;
+        state.transcript.mark_dirty();
         let frame = layout_frame(&mut state);
-        let _ = wa_term::terminal_editor::write(&frame);
+        let _ = crate::tty::write(&frame);
     }
     unsafe { wa_host_support::lua::lua_pushboolean(l, 1) };
     1
@@ -5454,7 +5881,7 @@ pub extern "C-unwind" fn transcript_fold(l: *mut LuaState) -> c_int {
     let ok = state.transcript.fold_code(&summary);
     if ok && state.editor.as_ref().is_some_and(|e| e.row > 0) && state.panel.is_none() && !state.transcript_held {
         let frame = layout_frame(&mut state);
-        let _ = wa_term::terminal_editor::write(&frame);
+        let _ = crate::tty::write(&frame);
     }
     unsafe { wa_host_support::lua::lua_pushboolean(l, if ok { 1 } else { 0 }) };
     1
@@ -5472,7 +5899,7 @@ pub extern "C-unwind" fn transcript_rewrite(l: *mut LuaState) -> c_int {
     let ok = state.transcript.rewrite(offset, &text);
     if ok && state.editor.as_ref().is_some_and(|e| e.row > 0) && state.panel.is_none() && !state.transcript_held {
         let frame = layout_frame(&mut state);
-        let _ = wa_term::terminal_editor::write(&frame);
+        let _ = crate::tty::write(&frame);
     }
     unsafe { wa_host_support::lua::lua_pushboolean(l, if ok { 1 } else { 0 }) };
     1
@@ -5492,7 +5919,7 @@ pub extern "C-unwind" fn transcript_live(l: *mut LuaState) -> c_int {
     if text.trim().is_empty() { state.transcript.live(None) } else { state.transcript.live(Some(&text)) }
     let ok = if state.editor.as_ref().is_some_and(|e| e.row > 0) && state.panel.is_none() && !state.transcript_held {
         let frame = layout_frame(&mut state);
-        wa_term::terminal_editor::write(&frame).is_ok()
+        crate::tty::write(&frame).is_ok()
     } else { true };
     unsafe { wa_host_support::lua::lua_pushboolean(l, if ok { 1 } else { 0 }) };
     1
@@ -5543,7 +5970,7 @@ pub extern "C-unwind" fn transcript_expand(l: *mut LuaState) -> c_int {
 /// `host.transcript_card(ranges_json)`: the DIFF BODY of a card in the NEXT `transcript_write` -
 /// `[{"from": <first line of that write>, "to": <last line>}]`, inclusive. A block that carries one is
 /// a card: one blank row above and below it, never folded to three rows, and drawn open up to
-/// `wa_term::transcript::CARD_ROWS` lines per range with ONE row counting what it hid - a press on
+/// `card_rows` lines per range with ONE row counting what it hid - a press on
 /// that row or Ctrl+O on the newest card draws every line. The rows are all written either way: this
 /// is a display bound over a block the transcript already holds, and the frame, the heading and the
 /// counts are never part of what folds (lua/core/diff_view.lua).
@@ -6021,10 +6448,13 @@ fn attach_pasted_path(state: &mut ConsoleInput, from: usize) {
 /// The same, with the allowed directories injected: a test drives the real function without writing into
 /// the node's own state root, and the launch path passes the real list.
 fn attach_pasted_path_in(state: &mut ConsoleInput, from: usize, roots: &[std::path::PathBuf]) {
-    let Some((text, to)) = state.editor.as_ref().map(|e| (e.slice(from, e.cursor()), e.cursor())) else { return };
-    let Some((mime, bytes)) = dropped_image_in(&text, roots) else { return };
+    let draft = state.editor.as_ref().map(|e| e.draft.clone()).unwrap_or_default();
+    let chars = draft.chars().count();
+    let slice: String = draft.chars().skip(from).collect();
+    let Some((mime, bytes)) = dropped_image_in(&slice, roots) else { return };
     let (token, kb, size) = attach_image(state, &mime, bytes);
-    if let Some(editor) = state.editor.as_mut() { editor.replace_range(from, to, &token); }
+    state.transcript.editor_replace(from, chars, &token);
+    sync_editor(state);
     say(state, attachment_notice(&token, kb, size), false);
 }
 
@@ -6046,13 +6476,13 @@ pub extern "C-unwind" fn transcript_copy_first(l: *mut LuaState) -> c_int {
 }
 
 /// `host.link_span(text)`: the first bare URL in `text` as "start,stop", 1-based byte offsets
-/// inclusive (Lua string positions), or nil. This is THE URL detector (`wa_term::links`): the renderer
+/// inclusive (Lua string positions), or nil. This is THE URL detector (crate::links): the renderer
 /// (`lua/core/markdown.lua`) underlines what this answers, and a click copies what a lookup in the same
 /// function answers, so the two can no longer disagree about where a link ends. Two numbers in one
 /// string rather than a table: the only caller slices the line with them.
 pub extern "C-unwind" fn link_span(l: *mut LuaState) -> c_int {
     let text = arg_string(l, 1).unwrap_or_default();
-    match wa_term::links::first_bytes(&text) {
+    match crate::links::first_bytes(&text) {
         Some((start, end)) => {
             let answer = format!("{},{}", start + 1, end);
             unsafe { lua_pushlstring(l, answer.as_ptr() as *const c_char, answer.len()) };
@@ -6062,14 +6492,53 @@ pub extern "C-unwind" fn link_span(l: *mut LuaState) -> c_int {
     1
 }
 
+/// `host.path_span(text)`: the first path a reader could open in `text`, as "start,stop" (1-based byte
+/// offsets inclusive), or nil - wa-text's detector, the one the links plugin's click resolves.
+pub extern "C-unwind" fn path_span(l: *mut LuaState) -> c_int {
+    let text = arg_string(l, 1).unwrap_or_default();
+    match wa_text::links::first_path_bytes(&text) {
+        Some((start, end)) => {
+            let answer = format!("{},{}", start + 1, end);
+            unsafe { lua_pushlstring(l, answer.as_ptr() as *const c_char, answer.len()) };
+        }
+        None => unsafe { wa_host_support::lua::lua_pushnil(l) },
+    }
+    1
+}
+
+/// `host.ux_plugins()`: every UX plugin this build knows, as JSON `[{name, about, on}]` (crate::ux_plugins).
+pub extern "C-unwind" fn ux_plugins(l: *mut LuaState) -> c_int {
+    let rows: Vec<Value> = crate::ux_plugins::KNOWN.iter()
+        .map(|(name, about)| json!({"name": name, "about": about, "on": crate::ux_plugins::on(name)})).collect();
+    let text = Value::Array(rows).to_string();
+    unsafe { lua_pushlstring(l, text.as_ptr() as *const c_char, text.len()) };
+    1
+}
+
+/// `host.ux_plugin(name, "on"|"off"?)`: with one argument, is it on (a boolean); with two, switch it and
+/// answer true, or the refusal's words (an unknown name, an unwritable file).
+pub extern "C-unwind" fn ux_plugin(l: *mut LuaState) -> c_int {
+    let name = arg_string(l, 1).unwrap_or_default();
+    match arg_string(l, 2).as_deref() {
+        None => unsafe { wa_host_support::lua::lua_pushboolean(l, crate::ux_plugins::on(&name) as c_int) },
+        Some(value) => match crate::ux_plugins::set(&name, value == "on") {
+            Ok(()) => unsafe { wa_host_support::lua::lua_pushboolean(l, 1) },
+            Err(words) => unsafe { lua_pushlstring(l, words.as_ptr() as *const c_char, words.len()); },
+        },
+    }
+    1
+}
+
 /// `host.keybindings()`: every special key the console handles, as JSON - one row per binding,
 /// `{surface, title, group, key, does}`, in the order `/keybindings` prints them. The rows come from
-/// `wa_term::keymap`, which is the table the editor, the slash menu, the transcript's blocks, a
+/// the keymap, which is the table the editor, the slash menu, the transcript's blocks, a
 /// panel, the pointer and this reader thread all dispatch on, and the fullscreen console's rows come
 /// from the settings it obeys (`WA_TUI_KEYS`) - so the list a reader is shown is generated from the
 /// behaviour, never written beside it.
 pub extern "C-unwind" fn keybindings(l: *mut LuaState) -> c_int {
-    let answer = wa_term::keymap::json();
+    let (lock, _) = console_input();
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let answer = state.transcript.keymap_json();
     unsafe { lua_pushlstring(l, answer.as_ptr() as *const c_char, answer.len()) };
     1
 }
@@ -6102,7 +6571,7 @@ pub extern "C-unwind" fn transcript_head(l: *mut LuaState) -> c_int {
     let ok = state.transcript.head(&text);
     if ok && state.editor.as_ref().is_some_and(|e| e.row > 0) && state.panel.is_none() && !state.transcript_held {
         let frame = layout_frame(&mut state);
-        let _ = wa_term::terminal_editor::write(&frame);
+        let _ = crate::tty::write(&frame);
     }
     unsafe { wa_host_support::lua::lua_pushboolean(l, if ok { 1 } else { 0 }) };
     1
@@ -6114,14 +6583,14 @@ pub extern "C-unwind" fn editor_status(l: *mut LuaState) -> c_int {
     let on = unsafe { wa_host_support::lua::lua_toboolean(l, 1) } != 0;
     let (lock, _) = console_input();
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let ok = if let Some(editor) = state.editor.as_mut() {
+    let ok = if let Some(editor) = state.editor.as_ref() {
         if editor.status != on {
             // The notice is not on this row any more (it has one of its own at the top of the
             // transcript), so a run starting or ending says nothing about a message.
-            editor.status = on;
-            if editor.row > 0 && state.panel.is_none() {
+            set_editor(&mut state, crate::screen::EditorSetup { status: Some(on), ..Default::default() });
+            if state.editor.as_ref().is_some_and(|editor| editor.row > 0) && state.panel.is_none() {
                 let frame = layout_frame(&mut state);
-                let _ = wa_term::terminal_editor::write(&frame);
+                let _ = crate::tty::write(&frame);
             }
         }
         true
@@ -6132,17 +6601,20 @@ pub extern "C-unwind" fn editor_status(l: *mut LuaState) -> c_int {
 
 /// `host.input_commands(json)`: what the slash menu offers, `[{name, args, hint}]`.
 pub extern "C-unwind" fn input_commands(l: *mut LuaState) -> c_int {
-    let list: Vec<wa_term::terminal_editor::Command> = arg_string(l, 1)
+    let commands: Vec<(String, bool, String)> = arg_string(l, 1)
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|value| value.as_array().cloned()).unwrap_or_default().iter()
-        .filter_map(|item| Some(wa_term::terminal_editor::Command {
-            name: item.get("name")?.as_str()?.to_string(),
-            args: item.get("args").and_then(|v| v.as_bool()).unwrap_or(false),
-            hint: item.get("hint").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        })).collect();
+        .filter_map(|item| Some((
+            item.get("name")?.as_str()?.to_string(),
+            item.get("args").and_then(|v| v.as_bool()).unwrap_or(false),
+            item.get("hint").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        ))).collect();
     let (lock, _) = console_input();
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let ok = if let Some(editor) = state.editor.as_mut() { editor.commands = list; true } else { false };
+    let ok = if state.editor.is_some() {
+        set_editor(&mut state, crate::screen::EditorSetup { commands: Some(commands), ..Default::default() });
+        true
+    } else { false };
     unsafe { wa_host_support::lua::lua_pushboolean(l, if ok { 1 } else { 0 }) };
     1
 }
@@ -6152,8 +6624,11 @@ pub extern "C-unwind" fn input_commands(l: *mut LuaState) -> c_int {
 fn sync_queued(state: &mut ConsoleInput) -> bool {
     let queued: Vec<String> = state.held.iter()
         .chain(state.lines.iter().map(|line| &line.text)).cloned().collect();
-    match state.editor.as_mut() {
-        Some(editor) if editor.queued != queued => { editor.queued = queued; true }
+    match state.editor.as_ref() {
+        Some(editor) if editor.queued != queued => {
+            set_editor(state, crate::screen::EditorSetup { queued: Some(queued), ..Default::default() });
+            true
+        }
         _ => false,
     }
 }
@@ -6162,7 +6637,7 @@ fn sync_queued(state: &mut ConsoleInput) -> bool {
 fn redraw_bottom(state: &mut ConsoleInput) {
     if state.editor.as_ref().is_some_and(|e| e.row > 0) && state.panel.is_none() {
         let frame = layout_frame(state);
-        if !frame.is_empty() { let _ = wa_term::terminal_editor::write(&frame); }
+        if !frame.is_empty() { let _ = crate::tty::write(&frame); }
     }
 }
 
@@ -6265,14 +6740,15 @@ pub fn restore_input() {
         // flow: a blank alternate screen with no cursor is the one failure a terminal program must not
         // have (docs/TERMINAL.md, "Giving the terminal back").
         finish_opening(&mut state);
-        if state.editor.is_some() { let _ = wa_term::terminal_editor::write(&format!("\x1b[?2004l{}", wa_term::selection::DISABLE)); }
+        if state.editor.is_some() { let _ = crate::tty::write(&format!("\x1b[?2004l{}", crate::selection::DISABLE)); }
         state.selection = None;
         state.mouse_pending.clear();
         state.editor = None;
-        state.panel = None;
+        state.transcript.panel_close();
+state.panel = None;
         state.region = 0;
         state.transcript = Default::default();
-        state.nav = None;
+        state.nav = false;
         state.raw = None; // Drop restores the original console mode and input codepage.
         wake.notify_all();
     }
@@ -6424,9 +6900,9 @@ mod terminal_tests {
     #[test]
     fn a_steer_is_listed_until_it_is_taken() {
         let mut state = super::ConsoleInput::default();
-        let mut editor = wa_term::terminal_editor::Editor::default();
-        editor.row = 39; editor.width = 80; editor.height = 3; editor.status = true;
-        state.editor = Some(editor);
+        let mut state = super::ConsoleInput::default();
+        state.transcript = program_screen();
+        state.editor = Some(open_box(&mut state.transcript, 39, 80, 3, true));
         let bottom = state.editor.as_ref().unwrap().out_bottom();
         state.lines.push(super::TypedLine::queued("use the new requirement".into()));
         assert!(super::sync_queued(&mut state));
@@ -6446,18 +6922,43 @@ mod terminal_tests {
     #[test]
     fn a_page_is_a_third_of_the_chat_rows_on_screen() {
         let mut state = super::ConsoleInput::default();
-        let mut editor = wa_term::terminal_editor::Editor::default();
-        editor.row = 39; editor.width = 80; editor.height = 3;
-        state.editor = Some(editor);
+        state.transcript = program_screen();
+        state.editor = Some(open_box(&mut state.transcript, 39, 80, 3, false));
         let area = state.editor.as_ref().unwrap().out_bottom();
         assert_eq!(area, 36, "a 40-row terminal: footer, box borders and one draft row below the chat");
-        assert_eq!(super::page_rows(&state), 12);
-        state.editor.as_mut().unwrap().status = true;
-        assert_eq!(super::page_rows(&state), 11, "a run's status row is not chat: 35 rows, a third is 11");
-        state.editor.as_mut().unwrap().row = 9;
+        assert_eq!(super::page_rows(&mut state), 12);
+        super::set_editor(&mut state, crate::screen::EditorSetup { status: Some(true), ..Default::default() });
+        assert_eq!(super::page_rows(&mut state), 11, "a run's status row is not chat: 35 rows, a third is 11");
+        super::set_editor(&mut state, crate::screen::EditorSetup { row: Some(9), ..Default::default() });
         let small = state.editor.as_ref().unwrap().out_bottom();
         assert!(small < 6, "a 10-row terminal leaves under six chat rows: {small}");
-        assert_eq!(super::page_rows(&state), 1, "and a page there is still one row, never zero");
+        assert_eq!(super::page_rows(&mut state), 1, "and a page there is still one row, never zero");
+    }
+
+    /// An input box opened by the program at a size, with its state read back: the tests lay out the
+    /// same way the console does, from the editor's own numbers.
+    pub(super) fn open_box(transcript: &mut crate::screen::Screen, row: usize, width: usize, height: usize, status: bool) -> crate::screen::EditorState {
+        transcript.editor_open();
+        transcript.editor_setup(&crate::screen::EditorSetup {
+            row: Some(row), width: Some(width), height: Some(height), status: Some(status), ..Default::default()
+        });
+        transcript.editor_state()
+    }
+
+    /// The terminal program, for the tests that need a chat to have been drawn: the transcript is on
+    /// the wire now, so a `ConsoleInput` with the default handle has no rows to point a mouse at. It is
+    /// found the way the console finds it; a test that cannot find it FAILS with the build command,
+    /// because a mouse test over an empty chat proves nothing.
+    pub(super) fn program_screen() -> crate::screen::Screen {
+        let beside = std::env::current_exe().ok().and_then(|exe| {
+            exe.ancestors().skip(1).take(6).flat_map(|ancestor| {
+                [ancestor.join("wa-term"), ancestor.join("release").join("wa-term")]
+            }).find(|path| path.is_file())
+        });
+        match beside {
+            Some(path) => crate::screen::Screen::remote_at(path),
+            None => panic!("no wa-term program beside the test binary: build it with 'cargo build -p wa-term --bin wa-term'"),
+        }
     }
 
     /// The wheel moves the chat ONE row per event (Victor 22/11 20:30Z: "the mouse scroll on TUI chat
@@ -6467,8 +6968,8 @@ mod terminal_tests {
     /// read the way the reader reads it - the chat's first visible row. PageUp/PageDown keep their third.
     #[test]
     fn one_wheel_event_moves_the_chat_one_row() {
-        use wa_term::selection::Mouse;
-        use wa_term::terminal_editor::Action;
+        use crate::selection::Mouse;
+        use crate::screen::EditorAction as Action;
         // The chat's first visible row, as the reader would point at it: its own line number.
         fn first(state: &mut super::ConsoleInput) -> usize {
             let area = super::output_rows(state.panel.as_ref(), state.editor.as_ref().unwrap());
@@ -6478,9 +6979,11 @@ mod terminal_tests {
                 .unwrap_or_else(|| panic!("no line number in {row:?}"))
         }
         fn a_long_chat(state: &mut super::ConsoleInput) {
-            let mut editor = wa_term::terminal_editor::Editor::default();
-            editor.row = 39; editor.width = 80; editor.height = 3;
-            state.editor = Some(editor);
+            // Every chat here is drawn by the terminal PROGRAM (wa-term-own-program): the wheel instances below
+            // were left on the default handle when the test moved, so they drew nothing and the row failed on
+            // an empty screen. The setup attaches it once, for all four.
+            state.transcript = program_screen();
+            state.editor = Some(open_box(&mut state.transcript, 39, 80, 3, false));
             for n in 0..400 { state.transcript.write(&format!("line {n}\n")); }
             let _ = super::layout_frame(state); // one frame: the transcript knows its height
         }
@@ -6490,9 +6993,9 @@ mod terminal_tests {
         a_long_chat(&mut keys);
         let bottom = first(&mut keys);
         let mut action = Action::None;
-        for byte in b"\x1b[5~" { action = keys.editor.as_mut().unwrap().feed(*byte); }
+        for byte in b"\x1b[5~" { action = keys.transcript.editor_key(*byte); }
         assert!(matches!(action, Action::PageUp), "the sequence is PageUp's, not another key's");
-        let page = super::page_rows(&keys);
+        let page = super::page_rows(&mut keys);
         assert_eq!(page, 12, "an 80x40 terminal pages twelve chat rows");
         keys.transcript.page(page);
         let from_key = first(&mut keys);
@@ -6530,11 +7033,10 @@ mod terminal_tests {
     /// `/status` - keeps the mouse to itself, as it did before the bar existed.
     #[test]
     fn a_press_on_the_bar_scrolls_it_and_starts_no_selection() {
-        use wa_term::selection::Mouse;
+        use crate::selection::Mouse;
         let mut state = super::ConsoleInput::default();
-        let mut editor = wa_term::terminal_editor::Editor::default();
-        editor.row = 39; editor.width = 80; editor.height = 3;
-        state.editor = Some(editor);
+        state.transcript = program_screen();
+        state.editor = Some(open_box(&mut state.transcript, 39, 80, 3, false));
         for n in 0..400 { state.transcript.write(&format!("line {n}\n")); }
         let _ = super::layout_frame(&mut state); // one frame: the transcript knows its bar
         let rows = super::output_rows(None, state.editor.as_ref().unwrap());
@@ -6555,10 +7057,57 @@ mod terminal_tests {
         assert!(state.selection.is_some(), "text is still selected with the mouse");
         // An open panel owns the screen's bottom, and its mouse.
         state.selection = None;
-        state.panel = Some(wa_term::terminal_editor::Panel::from_spec(&json!({"title": "balloon"}), 80, rows));
+        state.panel = Some(state.transcript.panel_open(&json!({"title": "balloon"}), 80, rows));
         super::handle_mouse(&mut state, Mouse::Press(3, 80));
         super::handle_mouse(&mut state, Mouse::Motion(5, 80));
         assert!(state.selection.is_none() && !state.transcript.bar_active(), "the open panel kept the mouse");
+    }
+
+    /// The links plugin (Victor 29/11), through the host's own mouse path: off, a press on a link copies it as
+    /// before; on, the pointer over a link or a path remembers it (the glow and the notice draw once per
+    /// target), and a press opens it - the URL itself, or the path resolved against the working directory.
+    #[test]
+    fn the_links_plugin_opens_what_a_press_lands_on_and_only_when_it_is_on() {
+        use crate::selection::Mouse;
+        crate::ux_plugins::TEST_SWITCHES.with(|cell| *cell.borrow_mut() = Some(json!({})));
+        crate::ux_plugins::OPENED.with(|opened| opened.borrow_mut().clear());
+        let mut state = super::ConsoleInput::default();
+        state.transcript = program_screen();
+        state.editor = Some(open_box(&mut state.transcript, 39, 80, 3, false));
+        state.transcript.write("see https://example.com/a now\nedit Cargo.toml and rust/nowhere/x.rs:3\n");
+        let _ = super::layout_frame(&mut state);
+        let rows = super::output_rows(None, state.editor.as_ref().unwrap());
+        let shown: Vec<String> = state.transcript.view(80, rows).iter().map(|line| crate::selection::plain(line)).collect();
+        let at = |needle: &str| {
+            let row = shown.iter().position(|line| line.contains(needle)).expect(needle);
+            (row + 1, shown[row].find(needle).unwrap() + 2)
+        };
+        let (url_row, url_col) = at("https://example.com/a");
+        // Off: the pointer draws nothing new and a press is the link copy it always was.
+        super::handle_mouse(&mut state, Mouse::Motion(url_row, url_col));
+        assert!(state.link_hover.is_none(), "off, a hover is not followed");
+        super::handle_mouse(&mut state, Mouse::Press(url_row, url_col));
+        super::handle_mouse(&mut state, Mouse::Release(url_row, url_col));
+        assert!(crate::ux_plugins::OPENED.with(|opened| opened.borrow().is_empty()), "off, a press opens nothing");
+        // On: the hover knows the link, and a press opens exactly it.
+        crate::ux_plugins::set("links", true).unwrap();
+        super::handle_mouse(&mut state, Mouse::Motion(url_row, url_col));
+        assert_eq!(state.link_hover.as_ref().map(|(_, _, text)| text.as_str()), Some("https://example.com/a"));
+        super::handle_mouse(&mut state, Mouse::Press(url_row, url_col));
+        super::handle_mouse(&mut state, Mouse::Release(url_row, url_col));
+        let (path_row, path_col) = at("rust/nowhere/x.rs:3");
+        super::handle_mouse(&mut state, Mouse::Motion(path_row, path_col));
+        assert_eq!(state.link_hover.as_ref().map(|(_, _, text)| text.as_str()), Some("rust/nowhere/x.rs:3"));
+        super::handle_mouse(&mut state, Mouse::Press(path_row, path_col));
+        super::handle_mouse(&mut state, Mouse::Release(path_row, path_col));
+        let (toml_row, toml_col) = at("Cargo.toml");
+        super::handle_mouse(&mut state, Mouse::Motion(toml_row, toml_col));
+        assert!(state.link_hover.is_none(), "a bare file name is not a path (no directory, nothing to resolve)");
+        super::handle_mouse(&mut state, Mouse::Motion(url_row, 1));
+        assert!(state.link_hover.is_none(), "and leaving the link forgets it");
+        assert_eq!(crate::ux_plugins::OPENED.with(|opened| opened.borrow().clone()), vec!["https://example.com/a".to_string()],
+            "the URL opened; the path that does not exist was not handed to the desktop");
+        crate::ux_plugins::TEST_SWITCHES.with(|cell| *cell.borrow_mut() = None);
     }
 
     /// A drag over the chat copies the chat (Victor, 21/11: every pasted line ended in the scrollbar's
@@ -6568,11 +7117,10 @@ mod terminal_tests {
     /// transcript really drew a bar into.
     #[test]
     fn a_drag_onto_the_bar_column_copies_the_chat_and_never_the_bar() {
-        use wa_term::selection::Mouse;
+        use crate::selection::Mouse;
         let mut state = super::ConsoleInput::default();
-        let mut editor = wa_term::terminal_editor::Editor::default();
-        editor.row = 39; editor.width = 80; editor.height = 3;
-        state.editor = Some(editor);
+        state.transcript = program_screen();
+        state.editor = Some(open_box(&mut state.transcript, 39, 80, 3, false));
         for n in 0..400 { state.transcript.write(&format!("line {n}\n")); }
         let _ = super::layout_frame(&mut state); // one frame: the transcript knows its bar
         assert!(state.transcript.bar().is_some(), "a long chat draws a bar to scroll");
@@ -6583,12 +7131,12 @@ mod terminal_tests {
         super::handle_mouse(&mut state, Mouse::Drag(5, 80));
         let selection = state.selection.as_ref().expect("a drag keeps it");
         assert_eq!(selection.head.1, 79, "the drag stops where the chat stops, not on the bar");
-        let text = wa_term::selection::text(&selection.rows, selection.anchor, selection.head, selection.cols);
+        let text = crate::selection::text(&selection.rows, selection.anchor, selection.head, selection.cols);
         assert!(!text.contains(['\u{2502}', '\u{2503}', '\u{2588}']), "no glyph of the bar: {text:?}");
         assert!(text.lines().all(|line| line == line.trim_end()), "and no trailing spaces: {text:?}");
         assert!(text.lines().count() >= 3, "three rows were dragged over: {text:?}");
         // The highlight is clamped the same way: it never paints the bar's column.
-        let frame = wa_term::selection::overlay(&selection.rows, selection.anchor, selection.head, selection.cols);
+        let frame = crate::selection::overlay(&selection.rows, selection.anchor, selection.head, selection.cols);
         assert!(!frame.contains(['\u{2502}', '\u{2503}', '\u{2588}']), "the overlay leaves the bar alone: {frame:?}");
     }
 
@@ -7820,23 +8368,25 @@ mod image_and_token_tests {
         let dir = scratch_dir("pasted-image-path");
         let path = scratch(&dir, "pasted.png", PNG);
         let mut state = ConsoleInput::default();
-        let mut editor = wa_term::terminal_editor::Editor::default();
-        editor.insert_text(&path.to_string_lossy());
-        state.editor = Some(editor);
+        state.transcript = super::terminal_tests::program_screen();
+        state.editor = Some(super::terminal_tests::open_box(&mut state.transcript, 39, 80, 3, false));
+        state.transcript.editor_insert(&path.to_string_lossy());
+        state.editor = Some(state.transcript.editor_state());
         attach_pasted_path_in(&mut state, 0, &allowed(&dir));
         let editor = state.editor.as_ref().expect("the editor");
-        assert_eq!(editor.slice(0, editor.cursor()), "[Image #1]", "the path became the token");
+        assert_eq!(editor.draft, "[Image #1]", "the path became the token");
         assert_eq!(state.draft_images, vec![1], "and it is this draft's, so the message carries it");
         assert_eq!(state.pasted_images.len(), 1);
         assert_eq!(state.pasted_images[0].0, "image/png");
         // A path outside the allowed directories is NOT read: it stays the text it was.
         let mut state = ConsoleInput::default();
-        let mut editor = wa_term::terminal_editor::Editor::default();
-        editor.insert_text("/etc/hostname");
-        state.editor = Some(editor);
+        state.transcript = super::terminal_tests::program_screen();
+        state.editor = Some(super::terminal_tests::open_box(&mut state.transcript, 39, 80, 3, false));
+        state.transcript.editor_insert("/etc/hostname");
+        state.editor = Some(state.transcript.editor_state());
         attach_pasted_path_in(&mut state, 0, &allowed(&dir));
         let editor = state.editor.as_ref().expect("the editor");
-        assert_eq!(editor.slice(0, editor.cursor()), "/etc/hostname");
+        assert_eq!(editor.draft, "/etc/hostname");
         assert!(state.pasted_images.is_empty(), "nothing was attached");
     }
 
@@ -7929,7 +8479,8 @@ mod image_and_token_tests {
 /// "script" about the shell wrapper. It had no unit test of its own (found 18/11).
 #[cfg(test)]
 mod classify_magic_tests {
-    use super::{classify_magic, classify_magic_on, file_magic_value, HostFormat};
+    use wa_operations_runner::files::{classify_magic, classify_magic_on, HostFormat};
+    use super::file_magic_value;
 
     /// A PE stub whose e_lfanew points at a real "PE\0\0" header.
     fn pe() -> Vec<u8> {
@@ -8160,5 +8711,130 @@ mod tls_anchor_tests {
         assert!(build_config("https://example.invalid/", 10).is_err());
         assert!(build_config_with("https://example.invalid/", 10, 5).is_err());
         assert!(agent_for_stream("https://example.invalid/", 5).is_err());
+    }
+}
+
+#[cfg(test)]
+mod read_range_tests {
+    use super::{read_range_bytes, READ_RANGE_MAX_BYTES};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temporary(name: &str) -> std::path::PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        std::env::temp_dir().join(format!(
+            "wa-read-range-{}-{}-{name}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[test]
+    fn a_range_is_the_bytes_at_that_offset_and_nothing_more() {
+        let file = temporary("probe.bin");
+        std::fs::write(&file, (0u8..=255).collect::<Vec<u8>>()).unwrap();
+        let path = file.to_str().unwrap();
+        assert_eq!(read_range_bytes(path, 0, 4).unwrap(), vec![0, 1, 2, 3]);
+        assert_eq!(read_range_bytes(path, 250, 16).unwrap(), vec![250, 251, 252, 253, 254, 255]);
+        // PAST THE END is the empty piece: no bytes exist there, and that is an answer, not a failure.
+        assert!(read_range_bytes(path, 256, 16).unwrap().is_empty());
+        assert!(read_range_bytes(path, 999, 1).unwrap().is_empty());
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn a_missing_path_or_a_directory_or_a_long_piece_is_named() {
+        let directory = temporary("dir");
+        std::fs::create_dir_all(&directory).unwrap();
+        let dir = directory.to_str().unwrap();
+        assert!(read_range_bytes(dir, 0, 1).unwrap_err().starts_with("read_range_is_a_directory:"));
+        assert!(read_range_bytes(&format!("{dir}/absent.bin"), 0, 1).unwrap_err()
+            .starts_with("read_range_missing:"));
+        let file = temporary("small.bin");
+        std::fs::write(&file, b"x").unwrap();
+        let too_long = read_range_bytes(file.to_str().unwrap(), 0, READ_RANGE_MAX_BYTES + 1)
+            .unwrap_err();
+        assert_eq!(too_long, format!("read_range_limit:{}>{}", READ_RANGE_MAX_BYTES + 1, READ_RANGE_MAX_BYTES));
+        let _ = std::fs::remove_file(file);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+}
+
+#[cfg(test)]
+mod append_bytes_tests {
+    use super::append_bytes_durably;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temporary(name: &str) -> std::path::PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        std::env::temp_dir().join(format!(
+            "wa-append-bytes-{}-{}-{name}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    // THE MEASUREMENT THIS CAPABILITY EXISTS FOR (24/11, files-move-between-nodes): assembled through
+    // `append_file`, these five bytes became eleven, because `arg_string` decodes through
+    // `from_utf8_lossy` and each byte that is not UTF-8 became U+FFFD. A transfer that assembled a file
+    // that way wrote a longer file than it sent, and its whole-file digest then refused it - correctly,
+    // and after moving every byte.
+    #[test]
+    fn bytes_that_are_not_utf8_are_written_exactly() {
+        let file = temporary("binary.bin");
+        let path = file.to_str().unwrap();
+        let piece = [0xC8u8, 0xC9, 0xCA, 0x00, 0xFF];
+        assert!(append_bytes_durably(path, &piece));
+        assert_eq!(std::fs::read(&file).unwrap(), piece.to_vec());
+        assert!(append_bytes_durably(path, &piece));
+        assert_eq!(std::fs::read(&file).unwrap(), [piece.to_vec(), piece.to_vec()].concat());
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+#[cfg(test)]
+mod pointer_region_tests {
+    use super::*;
+    use crate::screen::Gesture;
+
+    /// The program's Press gesture list, in the order the keymap table gives it (wa-term's keymap,
+    /// printed by /keybindings). The node does not own that order - the program answers it over the
+    /// wire - so this copy is the CONTRACT the node's dispatch rests on: a gesture the table lists
+    /// before the draft's must be one the box's region REJECTS, or the press never reaches it.
+    const PRESSES: &[Gesture] = &[
+        Gesture::BarJump, Gesture::PinJump, Gesture::NoticeDismiss, Gesture::JumpBottom,
+        Gesture::DraftPress, Gesture::ExpandToggle, Gesture::LinkCopy, Gesture::BlockCopy,
+        Gesture::TranscriptSelection,
+    ];
+
+    fn reached(region: Region) -> Vec<Gesture> {
+        PRESSES.iter().copied().filter(|gesture| gesture_applies(*gesture, region)).collect()
+    }
+
+    #[test]
+    fn a_press_in_the_input_box_reaches_the_drafts_gesture_and_no_chat_gesture_stops_it() {
+        // The bug this locks out (Victor 30/11): every press below the chat walked into the pinned
+        // request's, the notice's and the pill's arm first, each of which answered "not mine" with a
+        // `return` - so a drag over the draft selected nothing, and a click did not even move the
+        // cursor. The bar is the only other gesture a box press walks into, and it decides for itself
+        // whether the press is on its column and its track.
+        assert_eq!(reached(Region::Draft), vec![Gesture::BarJump, Gesture::DraftPress]);
+        assert_eq!(region_of(false, 38, 36), Region::Draft, "below the output's last row is the box");
+    }
+
+    #[test]
+    fn a_press_over_the_chat_reaches_the_chats_gestures_and_never_the_drafts() {
+        let chat = reached(Region::Chat);
+        assert!(chat.contains(&Gesture::TranscriptSelection) && chat.contains(&Gesture::PinJump), "{chat:?}");
+        assert!(!chat.contains(&Gesture::DraftPress), "the draft's press is not the chat's: {chat:?}");
+        assert_eq!(region_of(false, 20, 36), Region::Chat);
+        assert_eq!(region_of(false, 36, 36), Region::Chat, "the output's own last row is still the chat's");
+    }
+
+    #[test]
+    fn while_the_transcript_has_the_keys_the_pointer_starts_nothing() {
+        assert_eq!(region_of(true, 20, 36), Region::Neither, "navigating the chat: the keys are the chat's");
+        // Only the bar: its column and its track are the transcript's own answer (`bar_press`), which is
+        // how a press on the thumb scrolled while the transcript had the keys before this change too.
+        assert_eq!(reached(Region::Neither), vec![Gesture::BarJump]);
     }
 }

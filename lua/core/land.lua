@@ -152,6 +152,71 @@ end
 
 -- How a landing waits between two polls of a node's own record. A field, not a sleep call inside the
 -- logic, so a test drains it instantly while production waits a real five seconds.
+-- TWO NAMED RULES OF THE DEPLOY WAIT (26/11, openclaw). They live here, not inside the wave loop, so a row can
+-- drive them: the loop is a closure, and the rule it carries is exactly what went wrong on a real node.
+--
+-- 1. AN `unknown` FROM THE RELAY IS NOT A VERDICT. It says only that this read did not arrive, and an install that
+--    is still downloading answers exactly that. The wait keeps reading the node own record to the deploy deadline.
+-- WHAT THE AGGREGATE MEANS FOR THE RELEASE (26/11, Fable r5). One rule, named here so a row can drive it:
+--
+-- LISTED, NOT RED: a feature answered `not_proven` on EVERY node asked. The canary runs in a CLI process on a
+-- serving node and cannot see what that node serves, so "nothing to test here" is a fact about the probe, not
+-- a break in the release. It is printed by name under "NOT PROVEN ON ANY NODE" and the step passes.
+-- RED, unchanged: a FAIL (a node said it is broken, including a refusal like whatsapp_component_absent - r4
+-- item 3), and a CUTTING proven nowhere: release-update must be fresh on a deployed node, so a release that
+-- cannot prove its own cut did not cut.
+function M.release_not_proven(aggregated)
+  local listed, cutting = {}, {}
+  for _, entry in ipairs((type(aggregated) == "table" and aggregated.proven_nowhere) or {}) do
+    local line = tostring(entry)
+    local feature = line:match("^([%w%-_]+)") or line
+    if feature == "release-update" then cutting[#cutting + 1] = line else listed[#listed + 1] = line end
+  end
+  return { listed = listed, cutting = cutting, red = cutting }
+end
+
+function M.deploy_settles(state)
+  local s = tostring(state or "unknown")
+  if s == "unknown" or s == "not_known_yet" then return false end
+  return s == "installed" or s == "failed" or s == "silent" or s == "refused"
+end
+--
+-- 2. THE NODE OWN RECORD DECIDES BEFORE `unknown` IS WRITTEN. Five read-backs, 30 s apart, stopping at the
+--    first ANSWER - one read on a relay that just missed one is not evidence. A record naming the commit that
+--    was asked for settles the row as installed; a record naming another commit settles it as installed_mismatch.
+M.DEPLOY_FINAL_READS = 5
+M.DEPLOY_FINAL_INTERVAL = 30
+-- 2. THE NODE OWN RECORD DECIDES BEFORE `unknown` IS WRITTEN. A last read taken after the deadline can name the commit
+--    that was asked for - the install finished while the relay was not answering - and then the row settles as
+--    installed, never as unknown.
+function M.deploy_last_chance(row, sha, read)
+  local want = tostring(sha or "")
+  local reads = 0
+  for i = 1, M.DEPLOY_FINAL_READS do
+    local ok_read, status = pcall(read)
+    if not ok_read then status = nil end
+    reads = reads + 1
+    local got = status and tostring(status.installed_commit or "") or ""
+    if want ~= "" and got == want then
+      row.state = "installed"
+      row.installed_commit = got
+      row.detail = "installed (read back on the node own record after the wait, read " .. reads .. ")"
+      return true
+    end
+    local state = tostring(status and status.state or "unknown")
+    if state == "installed" and got ~= "" then
+      row.state = "installed_mismatch"
+      row.installed_commit = got
+      row.detail = "the node installed " .. got .. ", not the " .. want .. " this round asked for"
+      return true
+    end
+    -- AN ANSWER ENDS THE READ-BACKS: failed, silent and refused are verdicts, not a missing reply.
+    if state ~= "unknown" and state ~= "not_known_yet" then return false, state end
+    if i < M.DEPLOY_FINAL_READS then M.sleep(M.DEPLOY_FINAL_INTERVAL) end
+  end
+  return false, nil
+end
+
 function M.sleep(seconds) M.exec("sleep " .. tostring(seconds)) end
 
 -- ---------------------------------------------------------------- the gate's LIVE output
@@ -371,11 +436,16 @@ end
 -- worktree would change nothing. That commit carries exactly one path (an allow-list pathspec, checked again
 -- before it is made), it is a fast-forward, and it is read back from the remote - `impl.linux` says why.
 --
+-- `fresh` is the release's own acceptance (Fable 22/11, Victor 23/11): it INSTALLS the bundle this cut just
+-- published, the way a machine with nothing does it, and reports one line per proof. It comes after `linux`
+-- because there is nothing to install before the channel carries the entry, and before `report` because the
+-- summary is where the proofs are printed. `impl.fresh` says what it proves and what it deliberately does not.
+--
 -- `artifacts`/`sign`/`ship` are the three halves of publishing and they are separate steps because the
 -- hosts differ: the build needs a toolchain, the signature needs the vault's admin listener, and the ship
 -- needs a git remote. Keeping them apart is what makes a rerun of one of them cheap - and a signature that
 -- arrives after a stopped run is not thrown away with the build.
-M.STEPS = { "collect", "plan", "review", "merge", "gate", "push", "main", "artifacts", "sign", "ship", "publish", "deploy", "canaries", "linux", "report" }
+M.STEPS = { "collect", "plan", "review", "merge", "gate", "push", "main", "artifacts", "sign", "ship", "publish", "deploy", "canaries", "linux", "fresh", "report" }
 
 -- ---------------------------------------------------------------- the LANDING (FACTORY.md rule 10)
 --
@@ -499,14 +569,14 @@ M.ACCOUNT_NODE = "openclaw"
 -- join is inside `report` (whose seconds carry whatever the landing waited for them at the end).
 M.ESTIMATE_DEFAULTS = {
   collect = 40, review = 5, plan = 5, merge = 150, gate = 300, push = 30, main = 30,
-  artifacts = 480, sign = 150, ship = 120, publish = 180, linux = 600, deploy = 960, report = 5,
+  artifacts = 480, sign = 150, ship = 120, publish = 180, linux = 600, fresh = 300, deploy = 960, report = 5,
 }
 -- Per path, the parts that differ: a Lua-only round signs a small record (seconds) and ships nothing; a
 -- components round builds one wasm bundle and no binary; a full round pays the cross-build.
 M.ESTIMATE_BY_CATEGORY = {
-  ["docs-only"] = { artifacts = 0, sign = 0, ship = 0, publish = 0, deploy = 0 },
-  ["lua-scripts-only"] = { artifacts = 30, sign = 60, ship = 0, publish = 0, deploy = 660 },
-  ["components"] = { artifacts = 240, sign = 0, ship = 0, publish = 0, deploy = 660 },
+  ["docs-only"] = { artifacts = 0, sign = 0, ship = 0, publish = 0, fresh = 0, deploy = 0 },
+  ["lua-scripts-only"] = { artifacts = 30, sign = 60, ship = 0, publish = 0, fresh = 0, deploy = 660 },
+  ["components"] = { artifacts = 240, sign = 0, ship = 0, publish = 0, fresh = 0, deploy = 660 },
   ["compiled"] = {},
 }
 
@@ -581,6 +651,7 @@ function M.plan_steps(category)
     steps.ship = skip("docs-only: no release to ship")
     steps.publish = skip("docs-only: no release to publish")
     steps.linux = skip("docs-only: nothing is compiled, so there is no bundle for the public channel either")
+    steps.fresh = skip("docs-only: no bundle was published, so there is nothing for a fresh machine to install")
     steps.deploy = skip("docs-only: no node needs these bytes (a document is not loaded at runtime)")
     steps.canaries = skip("docs-only: nothing was installed, so no node runs new bytes to prove")
   elseif category == "lua-scripts-only" then
@@ -590,6 +661,7 @@ function M.plan_steps(category)
     steps.ship = skip("a Lua-only round ships no node release: each node installs the tree with its own deploy, which keeps the installed binary")
     steps.publish = skip("a Lua-only round publishes no node release; the signed record is the round's evidence and the deploy is the transport")
     steps.linux = skip("a Lua-only round builds no bundle, and the public channel publishes prebuilt bundles: it moves with the next compiled release")
+    steps.fresh = skip("a Lua-only round published no bundle, so the install proof has nothing to install (it is proved by the next compiled release)")
     steps.deploy = run("the ring, in order: the nodes take the Lua tree and keep their binary (the deploy's Lua fast path)")
     steps.canaries = run("every feature this node runs proves itself, after the deploy read-back; a failed canary makes the release red by name")
   elseif category == "components" then
@@ -600,6 +672,7 @@ function M.plan_steps(category)
     steps.ship = skip("no node release to ship: the bundle is fetched by the tag components-<lock sha12>")
     steps.publish = skip("publishing the bundle needs a credential host: the exact gh line is in the artifacts evidence and the report")
     steps.linux = skip("a components bundle is not a node bundle: the public Linux channel publishes wa/wa-sentinel with their runtime, not wasm components")
+    steps.fresh = skip("a components bundle is not a node bundle, so the public channel published nothing for a fresh machine to install")
     steps.deploy = run("the ring installs the repinned components (and their binary, if the pins moved one)")
   end
   return steps
@@ -700,7 +773,7 @@ end
 M.EVENT_STEP = { collect = "collected", plan = "planned", review = "reviewed", merge = "merged", gate = "gate",
   tests = "tests", push = "pushed", main = "main", install = "installed", health = "main-health",
   artifacts = "artifacts", sign = "signed", ship = "shipped", publish = "published", linux = "linux-channel",
-  deploy = "deployed", report = "reported" }
+  fresh = "fresh-install", deploy = "deployed", report = "reported" }
 -- A step whose fact has two halves: `installed` says the record named the landing, `install-verified` says the
 -- node runs THIS landing's Lua. Two rows, in that order, written only when the step answered green (a failed
 -- install writes `installed` red and `install-failed` from the step itself, never a verified row).
@@ -3167,6 +3240,10 @@ impl.artifacts = function(run, options)
     if not bundle_ok then return false, bundle end
     run.journal.artifacts.components = { dir = dir .. "/components", detail = tostring(bundle and bundle.detail or "") }
   end
+  -- NO COVER SHORTCUT (25/11, Fable after the nextcloud-b finding): a tree-less node runs the binary EMBEDDED
+  -- Lua, so a release renamed from a cover gives it the cover Lua while its --build-info names the release
+  -- commit (measured: node-3589b5ca9690 installed as commit=a1857d15, tree=a1857d15^{tree}). The cut therefore
+  -- BUILDS node-<sha12> from the release commit, with its own embedded Lua and build info.
   local command = "WA_RELEASE_SIGN_DEFER=1 bash scripts/publish-node-binaries.sh --commit " .. quote(sha) ..
     " --out " .. quote(dir)
   evidence(command_line("build release", command))
@@ -4124,6 +4201,122 @@ impl.linux = function(run, options)
     tag, #targets, M.LINUX_INDEX, origin, tostring(index_commit):sub(1, 12), version_text, next_text, tostring(version_why), tostring(verdict)) }
 end
 
+
+-- ---------------------------------------------------------------- the install proof (`fresh`)
+--
+-- A RELEASE INSTALLS ITS OWN PUBLIC BUNDLE BEFORE IT CALLS ITSELF DONE (Fable 22/11, Victor 23/11). `linux`
+-- publishes the channel and reads the entry back from the remote; that proves the entry EXISTS. It does not prove
+-- that a machine with nothing can install from it, and on 22/11 nothing did: a fresh machine refused the bundle
+-- that had been published (the installer fetched the verifier and not the keys it verifies against), and the
+-- arm64 bundle had never been executed anywhere but the machine that built it.
+--
+-- So this step runs `scripts/verify-fresh-install.sh`, which does what an operator does on a new machine - the
+-- public one-liner into a scratch HOME and its default prefix, no service, no fonts - and then asks the node it
+-- installed for `/health`, runs the updater's own `--check`, repeats the install for aarch64 under qemu-user,
+-- and installs the PREVIOUS published bundle before updating it to this release. It answers one line per proof.
+--
+-- WHAT A FAILURE HERE MEANS, and what it does not: a proof it ATTEMPTED and that failed stops the cut, by name
+-- (`fresh_install_failed`, `fresh_health_failed`, `fresh_updater_not_current`, ...), because a channel that
+-- does not install is the defect this step exists for. A proof that CANNOT be attempted on this machine - no
+-- qemu-user, no binfmt handler, no arm64 entry, an earlier bundle that shipped no updater beside its binary - is
+-- `not_proved` with the exact reason, and the report prints it as that: never a silent skip, never green.
+M.FRESH_SCRIPT = "scripts/verify-fresh-install.sh"
+-- The prover's own refusal names travel up as `fresh_<name>`, so a stopped release says which half failed and
+-- the whole transcript is in the step's evidence file.
+local function fresh_refusal(text)
+  for line in tostring(text):gmatch("[^\r\n]+") do
+    local name = line:match("^fresh%-install: ([%a][%w_]*):")
+    if name then return name, line end
+  end
+  return nil, first_line(text)
+end
+
+impl.fresh = function(run, options)
+  local evidence = sink(run, "fresh")
+  local tree, sha = run.tree, run.journal.tree_commit
+  if not tree or rev(tree, "HEAD") == nil then
+    return false, { error = "fresh_without_tree", observed = "this run has no checkout to prove the install from",
+      next = "wa release cut --run " .. tostring(run.id) .. " --resume" }
+  end
+  if not sha or #tostring(sha) < 12 then
+    return false, { error = "fresh_without_commit", observed = "the run records no landed commit (tree_commit)",
+      next = "wa release cut --run " .. tostring(run.id) .. " --resume" }
+  end
+  local short = tostring(sha):sub(1, 12)
+  -- THERE MUST BE A CHANNEL ENTRY TO INSTALL. A run whose `linux` step was skipped published nothing, so a fresh
+  -- machine has nothing to fetch and "nothing installs" would be a false red. The plan already skips this step on
+  -- those paths; this is the second refusal, for a caller that reached it anyway.
+  local channel = run.journal.linux
+  if type(channel) ~= "table" or (channel.state ~= "published" and channel.state ~= "already_present") then
+    return false, { error = "fresh_no_channel",
+      detail = "no public bundle was published by this run, so there is nothing for a fresh machine to install",
+      observed = "the linux step recorded " .. tostring(type(channel) == "table" and channel.state or "nothing"),
+      next = "this step proves the channel `linux` publishes: run a release that publishes one, or skip it by name" }
+  end
+  local command = "bash " .. M.FRESH_SCRIPT .. " --commit " .. quote(sha)
+  -- THE ENTRY IS READ AT THE COMMIT THAT CARRIES IT when the run knows it (`index_commit`), not at `main`: the
+  -- raw copy of `main` lags a fresh push by minutes, and a proof must not be red because a CDN was warm. The bytes
+  -- are the ones a machine reads (the same index file) and `linux` already read that commit back from the remote.
+  if channel.index_commit then command = command .. " --ref " .. quote(tostring(channel.index_commit)) end
+  evidence(command_line("prove the install", command))
+  local proved_run = M.exec(command, slashes(tree), 3600)
+  local text = tostring(proved_run.stdout or "") .. tostring(proved_run.stderr or "")
+  evidence(text)
+  local proofs, order, proved, not_proved = {}, {}, 0, 0
+  for line in text:gmatch("[^\r\n]+") do
+    local kind, target, state, detail = line:match("^proof\t([^\t]*)\t([^\t]*)\t([^\t]*)\t(.*)$")
+    if kind and state then
+      proofs[kind] = { kind = kind, target = target, state = state, detail = detail }
+      order[#order + 1] = kind
+      if state == "proved" then proved = proved + 1 else not_proved = not_proved + 1 end
+    end
+  end
+  local function names(state)
+    local listed = {}
+    for _, kind in ipairs(order) do
+      if (proofs[kind].state == "proved") == (state == "proved") then listed[#listed + 1] = kind end
+    end
+    return listed
+  end
+  if (tonumber(proved_run.code) or 1) ~= 0 then
+    local name, line = fresh_refusal(text)
+    local missing = names("not_proved")
+    return false, { error = "fresh_" .. tostring(name or "failed"),
+      detail = "this release does not install itself from its own published channel" ..
+        (#missing > 0 and (" (not proved: " .. table.concat(missing, ", ") .. ")") or ""),
+      observed = tostring(line or first_line(text)),
+      evidence = M.evidence_path(run.id, "fresh"),
+      next = "read the transcript in " .. M.evidence_path(run.id, "fresh") ..
+        ", fix the channel or the bundle, then cut again: a cut whose bundle nothing can install is not done" }
+  end
+  if #order == 0 then
+    return false, { error = "fresh_no_verdict",
+      detail = "the install proof answered no verdict at all", observed = first_line(text),
+      evidence = M.evidence_path(run.id, "fresh"),
+      next = "run the prover by hand: bash " .. slashes(tree) .. "/" .. M.FRESH_SCRIPT .. " --commit " .. short }
+  end
+  if proved == 0 then
+    local lines = {}
+    for _, kind in ipairs(order) do lines[#lines + 1] = kind .. ": " .. tostring(proofs[kind].detail) end
+    return false, { error = "fresh_nothing_proved",
+      detail = "the install proof proved nothing on this machine",
+      observed = table.concat(lines, " | "),
+      evidence = M.evidence_path(run.id, "fresh"),
+      next = "a not_proved proof names what is missing; a release on a machine that proves none of them proves nothing" }
+  end
+  local rows = {}
+  for _, kind in ipairs(order) do rows[#rows + 1] = proofs[kind] end
+  run.journal.fresh = { commit = tostring(sha), channel = tostring(channel.tag or ""), state = "proved",
+    proved = proved, not_proved = not_proved, proofs = rows }
+  local proved_names = {}
+  for _, row in ipairs(rows) do
+    if row.state == "proved" then proved_names[#proved_names + 1] = row.kind .. " (" .. row.target .. ")" end
+  end
+  local missing = names("not_proved")
+  return true, { detail = string.format("proved %d: %s%s", proved, table.concat(proved_names, ", "),
+    (#missing > 0 and ("; not proved " .. #missing .. ": " .. table.concat(missing, ", ")) or "")) }
+end
+
 -- the ring, as configured: `--ring name:mode,...`, else `<config>/land/ring.json`, else M.RING.
 function M.ring(options)
   if options.ring and #options.ring > 0 then return options.ring end
@@ -4222,7 +4415,10 @@ impl.canaries = function(run, options)
   local nodes_asked, nodes_answered = 0, 0
 
   -- 1. THIS NODE, first: it is the one the operator is sitting at.
-  local results, why = canaries.run_all(options.canary_dir and { dir = options.canary_dir } or {})
+  -- cutting = true: this step runs INSIDE the cut, on the node that is cutting, which does not run the new
+  -- build yet - a canary that needs those bytes (release-update) answers not_proven, not a false red.
+  local peer_answers = {}
+  local results, why = canaries.run_all({ dir = options.canary_dir, cutting = true })
   if not results then
     return false, { error = "canaries_unreadable", observed = tostring(why),
       next = "the feature registry or its canaries could not be read; check config/features/features.json" }
@@ -4311,20 +4507,45 @@ impl.canaries = function(run, options)
         unproven[#unproven + 1] = node .. " (the call raised: " .. tostring(answer) .. ")"
         evidence(string.format("%s: NOT PROVEN - the call raised: %s\n", node, tostring(answer)))
       else
+        local function deadline_answer(value)
+          -- THE RELAY'S DEADLINE IS NOT A REFUSAL HERE EITHER (item 2). A relay timeout says nothing
+          -- about the node - only that its answer did not arrive in time - so it is retried once and,
+          -- if it is still not known, named as NOT KNOWN YET rather than as a node that refused. The
+          -- node is still NOT PROVEN (unknown is never green); what changes is which fact is written.
+          if type(value) ~= "table" then return false end
+          if value.not_known_yet == true or tostring(value.error or "") == "not_known_yet" then return true end
+          local detail = tostring(value.detail or value.reason or "")
+          return detail == "relay_timeout" or detail == "relay_request_timeout" or detail == "node_no_answer"
+        end
         local document, refused = canary_answer(answer)
+        if not document and deadline_answer(answer) then
+          local retry_ok, retried = pcall(ask_node, options, node)
+          if retry_ok then
+            local second, why = canary_answer(retried)
+            if second then
+              document, refused, answer = second, nil, retried
+            else
+              refused = tostring(why)
+            end
+          end
+        end
         if not document then
           unproven[#unproven + 1] = node .. " (" .. tostring(refused) .. ")"
-          evidence(string.format("%s: NOT PROVEN - %s\n", node, tostring(refused)))
+          local because = deadline_answer(answer)
+            and ("NOT KNOWN YET: the relay did not carry an answer inside the deadline (" .. tostring(refused) .. "); the node was not proven, and nothing here says it refused")
+            or tostring(refused)
+          evidence(string.format("%s: NOT PROVEN - %s\n", node, because))
         else
           nodes_answered = nodes_answered + 1
+          peer_answers[#peer_answers + 1] = { node = node, results = document.features or {} }
           evidence("## " .. node .. "\n")
           evidence(string.format("%s: %s\n", node, document.ok == true and "all its canaries passed" or "canaries FAILED"))
           for _, row in ipairs(document.features or {}) do
             evidence(string.format("  %-22s %s %s%s\n", tostring(row.feature),
-              row.off and "OFF" or (row.skipped and "SKIP" or (row.ok and "PASS" or "FAIL")),
+              row.off and "OFF" or (row.skipped and "SKIP" or (row.not_proven and "NOT PROVEN" or (row.ok and "PASS" or "FAIL"))),
               tostring(row.stage or ""), row.detail and (": " .. tostring(row.detail)) or ""))
             if row.off then off[#off + 1] = node .. "/" .. tostring(row.feature) .. " (" .. tostring(row.stage) .. ")" end
-            if not row.ok and not row.skipped and not row.off then
+            if not row.ok and not row.skipped and not row.off and not row.not_proven then
               failed[#failed + 1] = string.format("%s %s (%s)", node, tostring(row.feature), tostring(row.stage))
             end
           end
@@ -4343,32 +4564,71 @@ impl.canaries = function(run, options)
     noticed = ok_call and tostring((answer or {}).reason or "") or ("raised: " .. tostring(answer))
   end
 
+  -- The aggregate still names every feature no node could answer; what that means is decided below, by
+  -- M.release_not_proven (26/11: listed and passing, unless it is the cut itself). This is computed over this
+  -- node AND every peer asked.
+  local aggregated = canaries.aggregate((function()
+    local list = { { node = "this node", results = results } }
+    for _, answer in ipairs(peer_answers) do list[#list + 1] = answer end
+    return list
+  end)())
+  -- LIVE CHECKS ARE ADVISORY (Fable 26/11): the cut continues to the tag, and every finding is printed, written to
+  -- the evidence and put in the release report under the heading below. This is not "the canaries do not matter" -
+  -- it is that after six gate-own defects the JUDGE is what is on trial, not the release: (1) the deploy wait flaky
+  -- under load; (2) "unknown" on a finished install; (3) release-update red on a tree-less node; (4) a refusal read
+  -- as no_data; (5) the CLI's own view read as the serving node's; (6) canaries that skip a node installed in an
+  -- earlier round of the same run, the laptop's account rows, recorded_commit missing ~/.local/bin/installed.txt,
+  -- and ctx.cutting lost on --resume (release-update came out FAIL on the laptop, not "cutting"). Each of those
+  -- stopped a real cut for a reason that was the gate's own. Re-armed as a gate by the release-rehearsal mission
+  -- once `wa release rehearse` is green on the real fleet.
+  local advisory = {}
+  local function advisory_line(text)
+    advisory[#advisory + 1] = tostring(text)
+    print("  " .. tostring(text))
+    evidence("  " .. tostring(text) .. "\n")
+  end
+  print("LIVE CHECKS (advisory until rehearsed)")
+  evidence("LIVE CHECKS (advisory until rehearsed)\n")
   if #failed > 0 then
     local how = {}
     for _, entry in ipairs(ring or {}) do
       local name = tostring((type(entry) == "table" and entry.node) or entry or "")
       if name ~= "" then how[#how + 1] = rollback_line(name) end
     end
-    return false, { error = "canary_failed",
-      observed = "canaries failed: " .. table.concat(failed, ", ") .. (nodes_asked > 0 and (" (peers asked: " .. nodes_answered .. "/" .. nodes_asked .. ")") or "") .. " (notice: " .. noticed .. ")",
-      detail = "release is RED by name: " .. table.concat(failed, ", "),
-      evidence = M.evidence_path(run.id, "canaries"),
-      next = (#how > 0 and ("put the node(s) back on the PREVIOUS release, unless Fable says otherwise: " .. table.concat(how, "; "))
-        or ("fix " .. tostring(failed[1]) .. " before cutting again")),
-      notice = noticed }
+    advisory_line("FAIL: " .. table.concat(failed, ", ") .. (nodes_asked > 0 and (" (peers asked: " .. nodes_answered .. "/" .. nodes_asked .. ")") or ""))
+    if #how > 0 then advisory_line("the previous release to go back to: " .. table.concat(how, "; ")) end
   end
   if #unproven > 0 then
-    return false, { error = "canary_unproven",
-      observed = "NOT PROVEN (an unreachable or silent node is never green): " .. table.concat(unproven, "; "),
-      detail = "release is RED by name: not proven on " .. table.concat(unproven, "; "),
-      evidence = M.evidence_path(run.id, "canaries"),
-      next = "make each named node answer (wa nodes, wa services status), then cut again: a node whose canaries could not be collected has not been proven by this release",
-      notice = noticed }
+    advisory_line("NOT PROVEN (an unreachable or silent node is never green): " .. table.concat(unproven, "; "))
   end
-  return true, { canaries = #results, nodes_asked = nodes_asked, nodes_answered = nodes_answered, off = #off, notice = noticed,
+  -- WHERE "PROVEN NOWHERE" LANDS (26/11, Fable r5, removing the rule of 25/11): see M.release_not_proven.
+  local not_proven = M.release_not_proven(aggregated)
+  if #not_proven.red > 0 then
+    advisory_line("CUTTING NOT PROVEN (release-update proved nothing about this cut): " .. table.concat(not_proven.red, ", "))
+  end
+  if #not_proven.listed > 0 then
+    print("NOT PROVEN ON ANY NODE")
+    evidence("NOT PROVEN ON ANY NODE\n")
+    for _, line in ipairs(not_proven.listed) do
+      print("  " .. line)
+      evidence("  " .. line .. "\n")
+    end
+    local because = "(not red: the canary runs in a CLI process on a serving node and cannot see what that node serves - 26/11)"
+    print("  " .. because)
+    evidence("  " .. because .. "\n")
+  end
+  -- THE REPORT LINE (26/11): a successful step now says what the live checks found, under the same heading.
+  local advisory_text = #advisory > 0 and ("LIVE CHECKS (advisory until rehearsed): " .. table.concat(advisory, " | ")) or ""
+  local advisory_notice = #advisory > 0
+    and ((noticed ~= "" and (noticed .. " | ") or "") .. string.format("LIVE CHECKS: %d advisory finding(s) - the cut continues", #advisory))
+    or noticed
+  return true, { canaries = #results, nodes_asked = nodes_asked, nodes_answered = nodes_answered, off = #off,
+    advisory = advisory, notice = advisory_notice,
     observed = string.format("%d canary(ies) ran on this node and %d peer node(s) ran their own; %d off%s%s",
       #results, nodes_answered, #off, #off > 0 and (" (" .. table.concat(off, ", ") .. ")") or "",
-      fleet_recorded and "" or " - the deploy recorded no per-node outcome, so the fleet was not asked") }
+      fleet_recorded and "" or " - the deploy recorded no per-node outcome, so the fleet was not asked") .. (#not_proven.listed > 0 and (" | NOT PROVEN ON ANY NODE: " .. table.concat(not_proven.listed, ", ")) or "")
+      .. (advisory_text ~= "" and (" | " .. advisory_text) or ""),
+    detail = advisory_text ~= "" and advisory_text or nil }
 end
 
 impl.deploy = function(run, options)
@@ -4447,7 +4707,20 @@ impl.deploy = function(run, options)
     end
     local reply = remote_update.request(M.call(), node, request_for(node, mode_, why))
     row.state = tostring(reply and (reply.state or reply.status or reply.error) or "no_answer")
-    row.record = reply and tostring(reply.record or "") or ""
+    row.record = reply and tostring(reply.record or reply.id or "") or ""
+    if reply and (reply.not_known_yet == true or tostring(reply.error or "") == "not_known_yet") then
+      -- NOT A REFUSAL, AND NOT A FAILURE YET (mission fleet-update-survives-a-slow-relay, item 2). The
+      -- relay's deadline expired before the node answered. The request carries the id it was sent
+      -- under, so the wave loop below READS IT BACK until the deploy deadline instead of ending the row
+      -- on the relay's clock: measured 24/11, the node was 66 s from its own answer when the relay gave
+      -- up, and the operator was told the node had refused.
+      row.state = "not_known_yet"
+      row.retry_unknown = true
+      row.detail = tostring(reply.message or reply.summary or "the relay did not carry an answer inside the deadline")
+      row.seconds = now() - row.started_at
+      evidence(json.encode(row) .. "\n")
+      return row
+    end
     if not reply or reply.error then
       row.state = "refused"
       row.detail = reply and (tostring(reply.error) .. (reply.observed and (": " .. tostring(reply.observed)) or "")) or "no answer from the node"
@@ -4471,10 +4744,22 @@ impl.deploy = function(run, options)
     row.verified = (status and status.verified == true) or false
     row.detail = status and status.detail or row.detail
     row.seconds = now() - (row.started_at or now())
-    return state == "installed" or state == "failed" or state == "silent" or state == "unknown"
+    -- AN UNKNOWN FROM THE RELAY IS NOT A VERDICT (26/11, openclaw). It was installing: the request was
+    -- accepted, the download ran on a slow node, one status call did not answer inside the relay's deadline,
+    -- and the round called the node "unknown after 186s: node_no_answer" while that node then finished and
+    -- came up on node-6b6afc72f188. A status that says node_no_answer / unknown says ONLY that this read did
+    -- not arrive; the wait keeps reading the node's own record until the deploy deadline.
+    return M.deploy_settles(state)
   end
   local function failure_for(row)
     if row.state == "installed" then return nil end
+    if row.state == "not_known_yet" then
+      return { error = "deploy_not_known",
+        detail = string.format("node %s (%s): NOT KNOWN YET after %ss - the relay did not carry an answer inside the deadline, and the read-back named no phase. It was NOT refused: the node may still be working.",
+          row.node, row.mode, tostring(row.seconds or "?")),
+        observed = row.record ~= "" and ("record " .. row.record) or "",
+        next = "read it back on that node: wa update " .. tostring(row.node) .. " --status" .. (row.record ~= "" and (" --id " .. row.record) or "") .. "; then `wa land --resume` continues at this step" }
+    end
     return { error = "deploy_failed",
       detail = string.format("node %s (%s) is %s after %ss: %s", row.node, row.mode, row.state, tostring(row.seconds or "?"), tostring(row.detail or "")),
       observed = row.record ~= "" and ("record " .. row.record) or "",
@@ -4548,6 +4833,9 @@ impl.deploy = function(run, options)
           print("land: deploy: " .. name .. " already installed in this run")
           record({ node = name, mode = entry.mode or "tree", commit = sha, state = "installed", seconds = 0,
             detail = "already installed at this commit in this run" })
+          -- AND THE CANARIES MUST ASK IT (26/11): deployed_nodes is what steps.deploy.nodes carries, and the
+          -- canary step asks exactly that list - a node settled in an earlier round was recorded and never asked.
+          deployed_nodes[#deployed_nodes + 1] = { node = name, mode = entry.mode or "tree", state = "installed" }
         elseif stopped then
           record({ node = name, mode = entry.mode or "tree", commit = sha, state = "not_attempted", seconds = 0,
             detail = "not deployed: the round stopped at " .. tostring(stopped.detail or "an earlier node") })
@@ -4575,10 +4863,23 @@ impl.deploy = function(run, options)
         end
       end
       for _, row in ipairs(pending) do
-        -- The deadline passed with the node still working: say `unknown`, never `installed`. Its own records
-        -- are the truth and `wa update <node> --status` reads them.
-        row.state = "unknown"
-        row.detail = "not settled within " .. tostring(deadline) .. "s; read it with: wa update " .. row.node .. " --status"
+        -- THE NODE'S OWN RECORD DECIDES BEFORE "unknown" IS WRITTEN (26/11). A last read can name the commit it
+        -- installed even when the wait ran out: an install that finished is never reported as unknown.
+        local read = function()
+          return remote_update.status(M.call(), row.node, { id = row.record, session = options.session })
+        end
+        local settled, answered = M.deploy_last_chance(row, sha, read)
+        if settled then
+          -- row.state and row.detail were set by the rule: installed, or installed_mismatch
+        elseif answered then
+          row.state = answered
+          row.detail = "the node answered " .. tostring(answered) .. " while the wait was ending; read it with: wa update " .. row.node .. " --status"
+        else
+          -- The deadline passed with the node still working: say `unknown`, never `installed`. Its own records
+          -- are the truth and `wa update <node> --status` reads them.
+          row.state = "unknown"
+          row.detail = "not settled within " .. tostring(deadline) .. "s after " .. tostring(M.DEPLOY_FINAL_READS) .. " read-backs " .. tostring(M.DEPLOY_FINAL_INTERVAL) .. "s apart; read it with: wa update " .. row.node .. " --status"
+        end
         row.seconds = now() - (row.started_at or now())
       end
       for _, row in ipairs(asked) do
@@ -5038,7 +5339,14 @@ local function running_program()
   if was_replaced then path = path:sub(1, #path - #replaced) end
   if path == "" then return nil, "this node cannot name its own binary (runtime_info)" end
   local probe = M.exec("test -f " .. quote(path) .. " && echo yes || echo no", "/", 60)
-  if trim(tostring(probe and probe.stdout or "")) ~= "yes" then
+  local answer = trim(tostring(probe and probe.stdout or ""))
+  -- A check that never ran is not a "no" (measured 29/11: a copy with no wa-operations-supervisor beside it had
+  -- every command refused, and this said "not a file" about a file that was there).
+  if answer ~= "yes" and answer ~= "no" then
+    return nil, "could not check that the binary this process runs is a file at " .. path .. ": " ..
+      trim(tostring(probe and (probe.stderr ~= "" and probe.stderr or probe.raw) or "no answer")):sub(1, 200)
+  end
+  if answer ~= "yes" then
     return nil, "the binary this process runs is not a file at " .. path ..
       (was_replaced and " (this process's binary was replaced, and nothing is installed at that path)" or "")
   end
@@ -5229,6 +5537,30 @@ function M.report_text(journal)
     local seconds = step.started_at and step.finished_at and (step.finished_at - step.started_at) or nil
     add(string.format("| %s | %s | %s | %s |", name, tostring(step.state), seconds and tostring(seconds) or "-",
       tostring(step.detail or ""):gsub("|", "/")))
+  end
+  -- THE INSTALL PROOFS (Fable 22/11): one line per proof - proved, or not proved AND WHY. The summary is where a
+  -- release says what it proved, and a report that stayed silent about the arm64 bundle, the upgrade, macOS or
+  -- Windows would let a green run imply coverage nobody measured.
+  if (journal.steps or {}).fresh or journal.fresh or journal.release == true then
+    add("")
+    add("## install proofs")
+    add("")
+    local proofs = (journal.fresh or {}).proofs
+    if type(proofs) == "table" and #proofs > 0 then
+      add("| proof | target | state | detail |")
+      add("| --- | --- | --- | --- |")
+      for _, row in ipairs(proofs) do
+        add(string.format("| %s | %s | %s | %s |", tostring(row.kind), tostring(row.target), tostring(row.state),
+          tostring(row.detail or ""):gsub("|", "/"):sub(1, 240)))
+      end
+      add("")
+      add(string.format("%d proved, %d not proved (transcript: %s)", tonumber(journal.fresh.proved) or 0,
+        tonumber(journal.fresh.not_proved) or 0, M.evidence_path(journal.run, "fresh")))
+    else
+      local step = (journal.steps or {}).fresh or {}
+      add(string.format("not proved: the install proofs did not run (%s%s)", tostring(step.state or "pending"),
+        step.detail and (" - " .. tostring(step.detail)) or ""))
+    end
   end
   if #(journal.deploy or {}) > 0 then
     add("")

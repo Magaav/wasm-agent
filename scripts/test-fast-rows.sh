@@ -182,6 +182,11 @@ grep -qx scripts/test-tool-schema-fidelity.lua <<< "$core" || fail "the every-to
 ok
 grep -qx scripts/test-codemode-parity.lua <<< "$core" || fail "the catalogue-parity row is not a never-dropped row"
 ok
+# 24/11: every file under lua/ is judged by this row (a host.<name> the registry does not have is nil at
+# runtime and the call skips its work - r4b's host.delete_file). The round that adds such a file is the
+# round that can turn the row red, so a narrowing must never drop it.
+grep -qx scripts/test-host-capability-names.lua <<< "$core" || fail "the host-capability-name row is not a never-dropped row: a round that writes a lua/ file would never run the row that judges it"
+ok
 # Every core row is a row this runner can execute (a misspelling here would silently drop the guarantee),
 # measured against this tree's REAL row inventory (the list the landing planner draws from), not against
 # the three-row fixture above: a request for one ordinary row still runs every never-dropped row.
@@ -214,5 +219,18 @@ while IFS= read -r path; do
       || fail "$row reads the generated $path but is not a never-dropped row (a round that regenerates it elsewhere would never run this row)"
   done
 done <<< "$outputs"
+ok
+# "none" (30/11): an explicit request for no Lua row beyond the core ones - what a run that confirms one CHECK alone
+# sends. An empty request is still refused (it would run nothing); "none" runs exactly the core rows.
+printf 'none\n' > "$WORK/request-none"
+only_core="$(wa_fast_row_filter "$WORK/candidates-real" "$WORK/request-none" 2>/dev/null)" || fail "a request of none was refused"
+[ "$only_core" = "$core" ] || fail "a request of none did not run exactly the core rows: $only_core"
+ok
+# WA_FAST_ALONE=1 (30/11): a run that confirms one row alone gets that row and nothing else - no core rows.
+alone_rows="$(WA_FAST_ALONE=1 wa_fast_row_filter "$WORK/candidates-real" "$WORK/request-none" 2>/dev/null)" || fail "an alone request of none was refused"
+[ -z "$alone_rows" ] || fail "an alone request of none still ran rows: $alone_rows"
+printf '%s\n' "$probe_row" > "$WORK/request-alone"
+alone_one="$(WA_FAST_ALONE=1 wa_fast_row_filter "$WORK/candidates-real" "$WORK/request-alone" 2>/dev/null)" || fail "an alone request was refused"
+[ "$alone_one" = "$probe_row" ] || fail "an alone request ran more than its row: $alone_one"
 ok
 echo "fast-rows ok ($checks checks)"

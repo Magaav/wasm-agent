@@ -15,6 +15,11 @@
 # no test may run the whole suite to test the recorder).
 #
 #   bash scripts/test-main-health.sh
+# ONE OWNER for "run git where this row means, not where the caller redirects git" (27/11): a suite started from a git
+# hook exports GIT_DIR/GIT_INDEX_FILE/GIT_WORK_TREE, and a bare `git init`/`git config` then writes into the shared
+# repository instead of this row’s fixture. scripts/lib/git-env.sh is the one place that clears them.
+. "$(cd "$(dirname "$0")/.." && pwd)/scripts/lib/git-env.sh"
+git() { wa_git "$@"; }
 set -uo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 script=$root/scripts/main-health.sh
@@ -134,8 +139,11 @@ ok
 ok
 [ "$(jq -r '.seconds >= 0' "$json")" = true ] || fail "the record lost the seconds"
 ok
-# The worktree the run built is gone: a health run must not leave trees behind (the 13/11 lesson).
-[ "$(git -C "$repo" worktree list | grep -c "main-health") " = "0 " ] || fail "the health run left a worktree behind: $(git -C "$repo" worktree list)"
+# ONE TREE, ALWAYS THE SAME ONE (moved by "main-health: one stable worktree", 30/11 - a new path per run was a
+# cold build per run). The 13/11 lesson still holds as "trees never pile up": exactly one main-health tree, at
+# <root>/tree, and every later run in this file must leave it at one (checked again at the end).
+[ "$(git -C "$repo" worktree list | grep -c "main-health") " = "1 " ] && git -C "$repo" worktree list | grep -q "main-health/tree " \
+  || fail "the health run must keep exactly one worktree, at main-health/tree: $(git -C "$repo" worktree list)"
 ok
 
 # ---- 2. red: the row is named, with its first line, and the exit is non-zero ------------------------
@@ -270,5 +278,8 @@ if grep -qxF -- '--bin' "$MAIN_HEALTH_TEST_ARGS"; then
 fi
 ok
 grep -qF 'another build replaced it while this run measured' <<< "$out" || fail "main-health does not name why the binary was refused: $out"
+ok
+# Still one tree after every run above: reused, never piled up.
+[ "$(git -C "$repo" worktree list | grep -c "main-health") " = "1 " ] || fail "health runs piled up trees: $(git -C "$repo" worktree list)"
 ok
 echo "test-main-health ok ($checks checks)"

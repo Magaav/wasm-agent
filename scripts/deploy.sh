@@ -34,6 +34,11 @@
 #      and upgrade.sh's Linux default were two other directories, the unit's process could not bind :8799
 #      (`os error 98`, held by a stray node) and exited 0, and the deploy reported success. The answers live
 #      in scripts/lib/service-target.sh, which is the one expression this project has for that question.
+# INHERITED GIT VARIABLES ARE NOT THIS INSTALLER'S (25/11, item 7 of installer-refuses-a-target): a deploy or
+# an upgrade started from a shell that carries GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE (a git hook hands them to every
+# child) would resolve somebody else's repository as its ROOT. scripts/lib/git-env.sh is the one owner; the clear
+# runs before this script's FIRST git call, which the row scripts/test-installer-clears-git-env.sh asserts.
+. "$(cd "$(dirname "$0")/.." && pwd)/scripts/lib/git-env.sh" && wa_git_isolate
 set -uo pipefail
 
 # Refuse before even source/target resolution when the non-login shell lacks its tools.
@@ -49,6 +54,7 @@ SESSION=""
 PROMPT=""
 REQUEST_ID=""
 EXPECTED_SHA=""
+DEPLOY_TARGET_ARG=""
 while [ $# -gt 0 ]; do
   case "$1" in
     # --force exists for one decision and one only: replacing a running commit that the target does not
@@ -58,6 +64,8 @@ while [ $# -gt 0 ]; do
     --require-main) REQUIRE_MAIN=1; shift ;;
     --request-id) REQUEST_ID="${2:-}"; shift 2 ;;
     --expected-sha) EXPECTED_SHA="${2:-}"; shift 2 ;;
+    # --commit <sha>: deploy THAT proven artifact (Fable 30/11), from a detached worktree at it; see step 0a.
+    --commit) DEPLOY_TARGET_ARG="${2:-}"; shift 2 ;;
     --reason) REASON="${2:-}"; shift 2 ;;
     --session) SESSION="${2:-}"; shift 2 ;;
     --prompt) PROMPT="${2:-}"; shift 2 ;;
@@ -86,7 +94,7 @@ WA_LIB="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/lib/service-target.sh"
 # whoever asked for it sees the same progress, and a missing toolchain is named (or fetched) before a build.
 # node-pins is the NODE's own pin record (what a rollback left here), read before anything is replaced:
 # a deploy that builds first and asks later has already spent the build (round-3 item 6).
-for wa_lib_part in build-status build-requirements deploy-components node-binaries glibc-floor retire-unshipped install-record node-pins runtime-binding node-runtime sentinel-unit; do
+for wa_lib_part in build-status build-requirements deploy-components release-completeness node-binaries glibc-floor retire-unshipped install-record node-pins runtime-binding node-runtime sentinel-unit; do
   [ -f "$(dirname "$0")/lib/$wa_lib_part.sh" ] && . "$(dirname "$0")/lib/$wa_lib_part.sh"
 done
 # The one writer of installed.txt and the one ancestry verdict (scripts/lib/install-record.sh). A deploy
@@ -110,8 +118,17 @@ wa_node_path >/dev/null \
 NODE_BIN="$(wa_node_require)" \
   || { printf 'deploy: refused(node_runtime_missing): %s\n' "$(wa_node_refusal)" >&2; exit 2; }
 EXPLICIT_INSTALL="${WA_INSTALL_DIR:-}"
-PORT="${WA_PORT:-8799}"
-CLIENT_PORT="${WA_CLIENT_PORT:-8800}"
+# WHICH NODE THIS DEPLOY TALKS TO (25/11). These two lines used to read `WA_PORT`/`WA_CLIENT_PORT` alone, so a
+# runner that exports the node's own spelling (`WASM_AGENT_PORT` - what rust/wa-sentinel reads and
+# scripts/lib/sentinel-unit.sh writes) had this deploy probing the LIVE 8799 node while it installed a scratch
+# one. `service-target.sh` (sourced above) now holds the one expression, and both spellings are honoured.
+if command -v wa_node_port >/dev/null 2>&1; then
+  PORT="$(wa_node_port)"
+  CLIENT_PORT="$(wa_node_client_port)"
+else
+  PORT="${WA_PORT:-${WASM_AGENT_PORT:-8799}}"
+  CLIENT_PORT="${WA_CLIENT_PORT:-${WASM_AGENT_CLIENT_PORT:-8800}}"
+fi
 if command -v wa_install_target >/dev/null 2>&1; then
   INSTALL_DIR="$(wa_install_target)"
   wa_read_service_claim || true
@@ -125,6 +142,7 @@ else
   WA_SERVICE_CLAIM=""
 fi
 SENTINEL_CONFIG="${WASM_AGENT_HOME:-${USERPROFILE:-$HOME}}/.wasm-agent"
+
 
 # The sentinel executes `run` scripts only from directories named here, and the install's own scripts
 # live in <install>/scripts. Without this, every job whose action is `run` fails with "run is disabled:
@@ -150,7 +168,7 @@ sentinel_restart() {
   # The supervisor is long-lived and must start from the machine's own answer, not from one deploy's.
   case "${WA_DEPLOY_SENTINEL_SUDO:-0}" in
     0) env -u WA_DEPLOY_ROOT -u WA_DEPLOY_PIN -u WA_DEPLOY_PIN_DIR -u WA_DEPLOY_BUILD_TARGET \
-         -u WA_CODEMODE_TARGET_DIR "$INSTALL_DIR/$SENTINEL_NAME" restart ;;
+         -u WA_CODEMODE_TARGET_DIR WA_INSTALL_DIR="$INSTALL_DIR" "$INSTALL_DIR/$SENTINEL_NAME" restart ;;
     1)
       case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) echo 'sentinel sudo restart is POSIX-only' >&2; return 1 ;; esac
       sudo -n env "WASM_AGENT_HOME=$(wa_home_dir)" "WA_INSTALL_DIR=$INSTALL_DIR" \
@@ -164,33 +182,125 @@ sentinel_restart() {
 # this says what the *deploy* did, so a woken run reads one small file instead of re-deriving the answer
 # from installed.txt, deploy.log, hashes and the sentinel status. `fail` writes it too, so a refusal is a
 # result and not only a log line.
-write_result() { # ok detail
+# DOES THIS DEPLOY HOLD THE RUNNING-STATE RECORD? (25/11, item 6 of installer-refuses-a-target): a deploy that was
+# refused before it wrote that record - deploy_alive_held, the deploy lock, a preflight refusal - must NOT rewrite
+# the shared deploy-result.json, because the follower of the FIRST deploy reads it by timestamp and would call a
+# running install "failed". 1 = this deploy may write the shared result; 0 = it writes only its own request and the log.
+HOLDS_ALIVE=0
+
+write_result() { # ok detail [verdict] [problems]
   case "$REQUEST_ID" in *[!a-zA-Z0-9-]*) REQUEST_ID="" ;; esac
   _esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\r\n' '  '; }
   # `phases` is the same measurement the deploy's own output printed (`deploy: [phase] <name> <s>`), read
   # from `wa_phase`'s trace: a record that says what the deploy DID without saying where its minutes went
   # is the half a reader cannot act on. `[]` when the lib recorded none (an old deploy script, a refusal
   # before the first phase) - never a missing field, and never a number this script invented.
-  printf '{"ok":%s,"commit":"%s","branch":"%s","node_sha256":"%s","sentinel_sha256":"%s","watcher_pid":"%s","detail":"%s","reason":"%s","at":"%s","request_id":"%s","expected_sha":"%s","phases":%s}\n' \
-    "$1" "${COMMIT:-}" "${BRANCH:-}" "${HASH:-}" "${SENTINEL_HASH:-}" \
+  # THE VERDICT IS A THIRD THING, NOT A BOOLEAN (25/11, Fable's B). ok=false is what "failed" looks like to every
+  # reader there is, and after the swap nothing failed: the build installed and the deploy did not finish its job.
+  # So the field is named for that state (`installed_with_problems`) and every reader prefers it when it is there;
+  # a file written by an older deploy has no verdict, and then ok means what it always meant.
+  local verdict="${3:-}" problems="${4:-0}"
+  [ -n "$verdict" ] || { [ "$1" = true ] && verdict=installed || verdict=failed; }
+  # THE SHARED RESULT BELONGS TO THE DEPLOY THAT HOLDS THE RECORD (25/11, item 6): a refusal that never touched the
+  # install writes its own request's result and a log line, never this file.
+  local record
+  record="$(printf '{"verdict":"%s","problems":%s,"ok":%s,"commit":"%s","branch":"%s","node_sha256":"%s","sentinel_sha256":"%s","watcher_pid":"%s","detail":"%s","reason":"%s","at":"%s","request_id":"%s","expected_sha":"%s","phases":%s,"outcome":"%s","newest_proven":"%s"}' \
+    "$verdict" "$problems" "$1" "${COMMIT:-}" "${BRANCH:-}" "${HASH:-}" "${SENTINEL_HASH:-}" \
     "${SENTINEL_NEW_PID:-${SENTINEL_WATCH_PID:-}}" "$(_esc "$2")" "$(_esc "$REASON")" \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(_esc "$REQUEST_ID")" "$(_esc "$EXPECTED_SHA")" "$(wa_phases_json)" > "$INSTALL_DIR/deploy-result.json" 2>/dev/null || true
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(_esc "$REQUEST_ID")" "$(_esc "$EXPECTED_SHA")" "$(wa_phases_json)" \
+    "$(_esc "${DEPLOY_OUTCOME:-}")" "$(_esc "${NEWEST_PROVEN:-}")")"
+  if [ "${HOLDS_ALIVE:-1}" = 1 ]; then
+    printf '%s\n' "$record" > "$INSTALL_DIR/deploy-result.json" 2>/dev/null || true
+  fi
+  # THIS REQUEST'S OWN RESULT IS ITS OWN (25/11, Fable's read of 6c361037): the copy below used to take the SHARED file, so a
+  # refused request whose shared write was skipped published the RUNNING deploy's verdict as its own ("installed") and the
+  # refusal disappeared. A request that does not hold the record writes its own JSON directly - verdict failed, its own
+  # detail - and never copies anybody else's.
   if [ -n "$REQUEST_ID" ]; then
     mkdir -p "$SENTINEL_CONFIG/sentinel/deploy-protocol/$REQUEST_ID"
-    cp "$INSTALL_DIR/deploy-result.json" "$SENTINEL_CONFIG/sentinel/deploy-protocol/$REQUEST_ID/result.json" 2>/dev/null || true
+    printf '%s\n' "$record" > "$SENTINEL_CONFIG/sentinel/deploy-protocol/$REQUEST_ID/result.json" 2>/dev/null || true
   fi
 }
 
 # A refusal is evidence: the gate saying no, with a reason, at a moment. Printing to stderr is not enough -
 # after the fact, "did it refuse anything?" has to be answerable. Every refusal is appended to
 # <install>/deploy.log with the time, what it was about, and why.
+# NOTHING THAT CAN REFUSE RUNS AFTER THE SWAP (24/11). upgrade.sh restarts the node; from that moment the
+# new bytes SERVE, so a refusal there leaves a node running bytes nobody recorded - exactly what work hit
+# at 22:17Z: an interim installed.txt (commit=, record_role=interim), no lua_tree=, no binary_commit=, the
+# new scripts never shipped, and `refused(build_commit_mismatch)` 94 s into a deploy that had already
+# succeeded. Every post-swap problem is therefore RECORDED in installed.txt and named, and the run exits 3
+# ("installed, with problems") - an exit code that says do not read this as a clean success, without
+# pretending the install did not happen. The one check that must refuse (are the bytes the commit they
+# were taken for?) runs BEFORE the swap, on the staged binary.
+SWAPPED=0
+POST_SWAP_PROBLEMS=0
+POST_SWAP_LOG=""
+# ONE SENTENCE IN, ONE SENTENCE RECORDED. It took `$1` and two call sites passed two arguments
+# (`post_swap_problem "recording" "<what>"`), so the record kept the word "recording" and lost the message that
+# said what went wrong - measured by Fable in the review of 25/11. `$*` joins whatever it is given, so even an old
+# call site records the whole sentence, and every call site is one argument now regardless.
+post_swap_problem() { # <what - the whole sentence>
+  POST_SWAP_PROBLEMS=$((POST_SWAP_PROBLEMS + 1))
+  POST_SWAP_LOG="${POST_SWAP_LOG}${POST_SWAP_LOG:+; }$*"
+  note "post-swap problem: $*"
+}
+# Append what went wrong to the record that already exists. The interim record is what a half state leaves;
+# a line appended to it is at least a fact a reader can see, and it is never written over a final record's
+# identity lines.
+record_post_swap_problems() {
+  [ -n "${INSTALL_DIR:-}" ] && [ -f "$INSTALL_DIR/installed.txt" ] || return 0
+  { printf 'post_swap_problem_count=%s\n' "$POST_SWAP_PROBLEMS"
+    printf 'post_swap_problem=%s\n' "$(printf '%s' "$POST_SWAP_LOG" | tr '\r\n' '  ' | cut -c1-1000)"
+  } >> "$INSTALL_DIR/installed.txt" 2>/dev/null || true
+}
+
+# ONE HELPER FOR "INSTALLED, WITH PROBLEMS" (25/11, Fable's fix 1). This verdict used to be written in two places and
+# they drifted: fail()'s post-swap branch passed the verdict to write_result, and the NORMAL end of a deploy - the
+# watcher case, the most common one - called write_result without it, so result.json said verdict=failed for an
+# install that had SUCCEEDED with a problem. The sentinel's deploy_outcome and the remote follow both read that file,
+# so the common case was reported as a failure. Both ends call this, and cannot drift again.
+record_installed_with_problems() {
+  INSTALLED_VERDICT="installed, with ${POST_SWAP_PROBLEMS} problem(s): ${POST_SWAP_LOG}"
+  wa_status_unfollow
+  wa_status installed "installed, with ${POST_SWAP_PROBLEMS} problem(s)"
+  printf '%s\t%s\t%s\t%s\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" "${COMMIT:-unknown}" "${BRANCH:-unknown}" "$INSTALLED_VERDICT" \
+    >> "$INSTALL_DIR/deploy.log" 2>/dev/null
+  write_result false "$POST_SWAP_LOG" installed_with_problems "$POST_SWAP_PROBLEMS"
+}
+
+# THE ONE fail() THE WHOLE SCRIPT USES, IN TWO HALVES (25/11, Fable's A and B).
+#
+# BEFORE THE SWAP it IS main's fail, byte for byte. This branch had replaced it with a print-and-exit, which lost
+# four things a failed deploy owes its readers: the status file marked failed (wa_status_unfollow + wa_status failed,
+# so the row above the operator's input stops drawing a build that is gone), the deploy.log line (the evidence "did
+# this refuse anything?"), `write_result false` (deploy-result.json, which the sentinel's deploy_outcome, `wa update`'s
+# final line and the remote follow read), and the exit status 1 that all of them key on. It also read the SECOND WORD
+# of a message as an exit code (`local rc="${2:-2}"`). Nothing about that half is this branch's business.
+#
+# AFTER THE SWAP the node already serves the new bytes, so the four writes happen with a verdict OF ITS OWN -
+# "installed, with N problem(s)" - and exit 3. Never "failed" (nothing failed: the build installed) and never a
+# clean "installed" (the deploy did not finish its job): a reader that only knew ok=true/false would call this
+# either a clean install or a failure, and both are lies. The verdict travels in three places a reader can see: the
+# record's post_swap_problem= lines, the result's `verdict` field (write_result's third argument), and this text.
 fail() {
+  local message="$*"
+  if [ "${SWAPPED:-0}" = 1 ]; then
+    post_swap_problem "$(printf '%s' "$message" | tr '\r\n' '  ' | cut -c1-600)"
+    record_post_swap_problems
+    record_installed_with_problems
+    printf 'deploy: %s\n' "$INSTALLED_VERDICT" >&2
+    exit 3
+  fi
   echo "deploy: $*" >&2
   wa_status_unfollow
   wa_status failed "${WA_STATUS_PHASE:-preflight}: $(printf '%s' "$*" | cut -c1-90)"
   printf '%s\t%s\t%s\t%s\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" "${COMMIT:-unknown}" "${BRANCH:-unknown}" "$*" \
     >> "$INSTALL_DIR/deploy.log" 2>/dev/null
   write_result false "$*"
+  # FAIL_CODE: a refusal that is a DIFFERENT answer, not an error - 75 (EX_TEMPFAIL) is "the target is on main and
+  # its artifact is not published yet", which a requester may ask again for once it is (Fable 30/11).
+  [ -z "${FAIL_CODE:-}" ] || exit "$FAIL_CODE"
   # A requested deploy is answered, including when the answer is no - but not from here. The report belongs to
   # the sentinel that spawned this script (`deploy_outcome`), which settles it from the `result.json` written
   # just above, from this process's exit status, or from its own watchdog. It used to be queued here, and that
@@ -215,14 +325,18 @@ fail() {
 # request was performed when the machine still cannot perform the next one.
 fail_installed() { # <what> <the one command that starts the watcher>
   local what="$1" command="$2"
+  # RECORDED, NOT EXITED (24/11, Fable's item 2). This is the last refusal left on the far side of the swap:
+  # it fired when the watcher would not start and TOOK THE REST OF THE INSTALL WITH IT - the scripts are
+  # shipped after this point, so work's `/tmp`-era half state was reproduced by it in the covering-release row
+  # (a final record, and no scripts/lib beside the install). The node is installed and answering by now, so the
+  # deploy goes on, ships everything else, writes the command that starts the watcher into the RECORD, and
+  # finishes as "installed, with problems" (exit 3) - the same outcome the rest of the far side now has.
+  post_swap_problem "$what (no watcher is running: $command)"
   echo "deploy: $what" >&2
   echo "deploy: the node is installed and answering; start its watcher with: $command" >&2
-  wa_status_unfollow
+  printf 'watcher_command=%s\n' "$command" >> "$INSTALL_DIR/installed.txt" 2>/dev/null || true
   wa_status installed "no watcher is running: $command"
-  printf '%s\t%s\t%s\t%s\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" "${COMMIT:-unknown}" "${BRANCH:-unknown}" \
-    "$what (no watcher is running: $command)" >> "$INSTALL_DIR/deploy.log" 2>/dev/null
-  write_result false "$what (the node is installed and answering; no watcher is running: $command)"
-  exit 1
+  return 0
 }
 
 # The other half of "a refusal is evidence": a check that *could not run* is evidence too, and it must look
@@ -234,6 +348,18 @@ note() {
   printf '%s\t%s\t%s\tnote: %s\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" "${COMMIT:-unknown}" "${BRANCH:-unknown}" "$*" \
     >> "$INSTALL_DIR/deploy.log" 2>/dev/null
 }
+
+# THE DEPLOY-RUNNING RECORD: ITS LIBRARY IS LOADED HERE, THE RECORD IS WRITTEN BELOW (25/11, Fable). The path is
+# resolved before the script changes directory. lua/core/deploy_pause.lua reads the record and holds sessions while
+# the pid it names is alive.
+DEPLOY_ALIVE_DIR="${WASM_AGENT_DATA:-${WASM_AGENT_HOME:-$HOME}/.wasm-agent}"
+DEPLOY_ALIVE_LIB="$(dirname "$0")/lib/deploy-alive.sh"
+[ -r "$DEPLOY_ALIVE_LIB" ] || DEPLOY_ALIVE_LIB="${SOURCE_ROOT:-/nonexistent}/scripts/lib/deploy-alive.sh"
+if [ -r "$DEPLOY_ALIVE_LIB" ]; then
+  . "$DEPLOY_ALIVE_LIB"
+else
+  note "the deploy-alive library is missing ($DEPLOY_ALIVE_LIB): a session paused in this deploy may be resumed while it compiles"
+fi
 
 # A staged copy that never reached its rename is residue, and nothing used to look for one.
 #
@@ -334,10 +460,8 @@ if [ ! -d "$INSTALL_DIR" ]; then
   fail "refused(install_dir_missing): the install directory does not exist and carries no install record: $INSTALL_DIR (installed.txt: absent, serve.pid: absent, source: ${WA_SERVICE_CLAIM:-no service and no node on :$PORT named one}). A deploy writes installed.txt, the scripts and the binary into this directory, so every write would fail one at a time and none of them would say why. Either this is a first install - create the directory first (mkdir -p) or run scripts/install.sh, which does - or the machine's own answer is being read in the wrong vocabulary: state it explicitly (WA_INSTALL_DIR=<where the node lives>) after checking it yourself with scripts/lib/service-target.sh. Nothing was written."
 fi
 
-# Before this deploy builds anything: collect what a killed earlier deploy left staged (see the rule above).
-# It runs this early on purpose - a 248 MB leftover should not sit through a build, and the bound means the
-# sweep's own cost cannot grow with the junk.
-sweep_stale_staging
+# (The sweep of what a killed earlier deploy left staged runs below, right after the deploy-running record is
+# written: see there.)
 
 # 0. The machine's own answer to "where does the node live" is the service that runs it, and a deploy that
 #    disagrees with that must refuse instead of installing quietly beside the running node. Two installs on
@@ -345,6 +469,21 @@ sweep_stale_staging
 #    other, and every verification that reads the wrong directory passes.
 if [ -n "${WA_SERVICE_DIR:-}" ] && ! wa_same_dir "$WA_SERVICE_DIR" "$INSTALL_DIR"; then
   fail "the service runs the node from $WA_SERVICE_DIR (${WA_SERVICE_CLAIM:-no source named}) and this deploy would install into $INSTALL_DIR - they are different installs. Install where the service runs (WA_INSTALL_DIR=$WA_SERVICE_DIR), or repoint the service at $INSTALL_DIR and reload it, then deploy"
+fi
+# THE HOME SAYS WHO ITS SENTINEL IS (Fable 01/12, foreign_home): <home>/.wasm-agent/sentinel/owner names the sentinel
+# that serves this home, and a sentinel anywhere else is refused by the binary itself. The installer is the one writer
+# that may move it, and only when the move is NAMED: a deploy into another install dir than the recorded owner's is
+# refused here, before anything is installed, unless WA_DEPLOY_SENTINEL_OWNER_MOVE=1 says the home moves on purpose.
+SENTINEL_OWNER_FILE="$(wa_config_dir)/sentinel/owner"
+# The name is the non-Windows one on purpose: SENTINEL_NAME is resolved much later (from the built binary), and
+# Windows has no owner record (the case below). Reading SENTINEL_NAME here was "unbound" under set -u (#231).
+SENTINEL_OWNER_NEW="$(CDPATH= cd -- "$INSTALL_DIR" 2>/dev/null && pwd -P)/wa-sentinel"
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) SENTINEL_OWNER_FILE="" ;; esac
+if [ -n "$SENTINEL_OWNER_FILE" ] && [ -f "$SENTINEL_OWNER_FILE" ]; then
+  SENTINEL_OWNER_WAS="$(head -1 "$SENTINEL_OWNER_FILE" 2>/dev/null | tr -d '\r')"
+  if [ -n "$SENTINEL_OWNER_WAS" ] && [ "$SENTINEL_OWNER_WAS" != "$SENTINEL_OWNER_NEW" ] && [ "${WA_DEPLOY_SENTINEL_OWNER_MOVE:-0}" != 1 ]; then
+    fail "refused(sentinel_owner_elsewhere): this home ($(wa_home_dir)) is served by the sentinel recorded in $SENTINEL_OWNER_FILE ($SENTINEL_OWNER_WAS), and this deploy would install $SENTINEL_OWNER_NEW. A scratch install never takes over a live home. If the home really moves, say so: WA_DEPLOY_SENTINEL_OWNER_MOVE=1. Nothing was written."
+  fi
 fi
 if [ -n "${WA_SERVICE_DIR:-}" ] && [ -n "$EXPLICIT_INSTALL" ]; then
   echo "deploy: $INSTALL_DIR is where the machine runs its node (${WA_SERVICE_CLAIM:-unknown})"
@@ -391,6 +530,141 @@ cd "$ROOT" || fail "cannot enter the worktree to deploy from: $ROOT"
 # fact recorded about where the deploy came from names this directory. If it is a canonical checkout a
 # landing may move it at any moment; the build reads a pinned worktree instead (step 3c).
 SOURCE_ROOT="$ROOT"
+
+# 0a. A NAMED TARGET IS A PROVEN ARTIFACT (Fable 30/11, the deploy lane's first rule). `--commit <sha>` deploys that
+#     commit when it is on origin/main AND a release installs it by download (scripts/lib/deploy-target.sh); anything
+#     else is refused naming the newest commit that is. It never moves a node backwards: a target the installed commit
+#     already contains is refused unless WA_DEPLOY_ROLLBACK=1 says this is a rollback. The deploy then runs from a
+#     detached worktree at the target - this script, that tree's sources - and step 0b's ancestry rule accepts it.
+# --expected-sha (the sentinel's protocol deploy) asks the same question: "this exact proven sha" (Fable 30/11, (iv)).
+if [ -n "$EXPECTED_SHA" ] && [ -n "$DEPLOY_TARGET_ARG" ] && [ "$EXPECTED_SHA" != "$DEPLOY_TARGET_ARG" ]; then
+  fail "refused(target_twice): --commit $DEPLOY_TARGET_ARG and --expected-sha $EXPECTED_SHA name two targets; give one"
+fi
+[ -n "$DEPLOY_TARGET_ARG" ] || DEPLOY_TARGET_ARG="$EXPECTED_SHA"
+DEPLOY_PROVEN=""
+if [ -n "$DEPLOY_TARGET_ARG" ]; then
+  . "$(cd "$(dirname "$0")" && pwd)/lib/deploy-target.sh" || fail "refused(target_lib_missing): scripts/lib/deploy-target.sh is not beside this script"
+  git -C "$ROOT" fetch -q origin 2>/dev/null || true
+  TARGET_SHA="$(git -C "$ROOT" rev-parse --verify -q "$DEPLOY_TARGET_ARG^{commit}" 2>/dev/null)" \
+    || fail "refused(target_unknown): $DEPLOY_TARGET_ARG is not a commit this checkout has (git fetch, or name a full sha)"
+  git -C "$ROOT" merge-base --is-ancestor "$TARGET_SHA" origin/main 2>/dev/null \
+    || fail "refused(target_not_on_main): ${TARGET_SHA:0:12} is not on origin/main; a deploy installs main commits only"
+  if wa_deploy_proven "$ROOT" "$TARGET_SHA"; then
+    DEPLOY_PROVEN=yes
+  elif [ "${WA_DEPLOY_UNPROVEN:-0}" = 1 ]; then
+    # (v): building a commit no release installs is allowed only when asked for by name, and the install record says so.
+    DEPLOY_PROVEN=unproven-by-request
+    note "WA_DEPLOY_UNPROVEN=1: ${TARGET_SHA:0:12} has no release installable by download; building it from source, recorded as proven=unproven-by-request"
+  else
+    NEWEST_PROVEN="$(wa_deploy_newest_proven "$ROOT")" || NEWEST_PROVEN=""
+    # The machine-readable line a requester reads (the old one sees a refusal; the new one can ask for this sha).
+    echo "deploy: newest_proven=${NEWEST_PROVEN:-none}" >&2
+    # Not yet proven: on main and newer than the newest proven - its artifact may still be on its way. Exit 75.
+    if [ -n "$NEWEST_PROVEN" ] && git -C "$ROOT" merge-base --is-ancestor "$NEWEST_PROVEN" "$TARGET_SHA" 2>/dev/null; then FAIL_CODE=75; fi
+    [ -n "$NEWEST_PROVEN" ] || FAIL_CODE=""
+    # THE ANSWER IS A FIELD, NOT A SENTENCE (Fable 30/11): result.json carries outcome=not_proven and newest_proven,
+    # and a sentinel keys on that (or on exit 75) - the sentence below is for people and may be reworded.
+    DEPLOY_OUTCOME=not_proven
+    fail "refused(target_not_proven): ${TARGET_SHA:0:12} has no release installable by download; the newest proven commit is ${NEWEST_PROVEN:-none found among the newest ${WA_DEPLOY_PROVEN_SCAN:-20} commits of origin/main}${NEWEST_PROVEN:+ - ask for that one: --commit $NEWEST_PROVEN, or --expected-sha $NEWEST_PROVEN from a sentinel}. Nothing was built."
+  fi
+  INSTALLED_SHA="$(sed -n 's/^commit=//p' "$INSTALL_DIR/installed.txt" 2>/dev/null | head -1)"
+  if [ -n "$INSTALLED_SHA" ] && [ "$INSTALLED_SHA" != "$TARGET_SHA" ] && [ "${WA_DEPLOY_ROLLBACK:-0}" != 1 ] \
+    && git -C "$ROOT" cat-file -e "$INSTALLED_SHA^{commit}" 2>/dev/null \
+    && git -C "$ROOT" merge-base --is-ancestor "$TARGET_SHA" "$INSTALLED_SHA" 2>/dev/null; then
+    fail "refused(target_behind_installed): ${TARGET_SHA:0:12} is older than the installed ${INSTALLED_SHA:0:12}; a deploy moves forward only (WA_DEPLOY_ROLLBACK=1 with --reason for a rollback). Nothing was built."
+  fi
+  if [ "$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)" != "$TARGET_SHA" ]; then
+    TARGET_TREES="${WA_DEPLOY_PIN_DIR:-${TMPDIR:-/tmp}/wa-deploy-pins}"
+    TARGET_TREE="$TARGET_TREES/target-${TARGET_SHA:0:12}"
+    mkdir -p "$TARGET_TREES" || fail "refused(target_tree_unwritable): $TARGET_TREES"
+    if [ "$(git -C "$TARGET_TREE" rev-parse HEAD 2>/dev/null)" != "$TARGET_SHA" ]; then
+      git -C "$ROOT" worktree remove --force "$TARGET_TREE" >/dev/null 2>&1; rm -rf "$TARGET_TREE"
+      git -C "$ROOT" worktree add -q --detach "$TARGET_TREE" "$TARGET_SHA" >/dev/null 2>&1 \
+        || fail "refused(target_tree_failed): could not make a worktree at ${TARGET_SHA:0:12} in $TARGET_TREE"
+    fi
+    note "deploying the proven artifact ${TARGET_SHA:0:12} from $TARGET_TREE (the checkout $SOURCE_ROOT is at $(git -C "$ROOT" rev-parse --short=12 HEAD))"
+    ROOT="$TARGET_TREE"; SOURCE_ROOT="$ROOT"; export WA_DEPLOY_ROOT="$ROOT"
+    cd "$ROOT" || fail "cannot enter $ROOT"
+  fi
+fi
+
+# THE DEPLOY SAYS IT IS RUNNING BEFORE ANY NETWORK - AND AFTER THE REFUSALS THAT NEED NONE (25/11, Fable).
+# The record used to be written after the lock claim - after the components preflight, the git fetches, the program
+# download and provisioning: the WHOLE download on a fleet node (49 s on work). During it nothing said a deploy was
+# alive. So it moved to the top of the script (rc-cover, 97e201d5) - and that was one step too far: measured the same
+# day (deploy.log 09:48Z-10:00Z), a deploy that this script then REFUSED ("deploying from a CLI turn needs a sentinel
+# supervising the node", "cannot deploy from a turn running on the node it would replace") had already written the
+# record, so a deploy that was never going to run took the live record and paused sessions. The record is written
+# HERE: after every check above (the turn guards, the gate shell, the install directory, the service's own install),
+# none of which touches the network, and before the first thing that does (0e, the components question).
+# A LIVE HOLDER'S FILE IS NEVER TAKEN OVER, and the trap below clears only our own: a second deploy that is turned
+# away must not release the sessions the first one is holding.
+if ! command -v wa_deploy_alive_write >/dev/null 2>&1; then
+  # no record mechanism: nothing can be "held" here, so this deploy writes the shared result as it always did
+  HOLDS_ALIVE=1
+fi
+if command -v wa_deploy_alive_write >/dev/null 2>&1; then
+  # A REFUSAL IS NOT SWALLOWED (25/11, measured in the runner: rows/20261125T044552Z). The 2>/dev/null here hid
+  # refused(deploy_alive_held) and the deploy then walked on - through the pin check, to a fail that cleared the
+  # record it had been refused to touch. A second deploy that a live one is holding must stop HERE, by name.
+  _alive_err="${TMPDIR:-/tmp}/deploy-alive.$$.err"
+  if wa_deploy_alive_write "$DEPLOY_ALIVE_DIR" "${WA_DEPLOY_IDLE_BOUND:-1800}" "${COMMIT:-unknown}" 2>"$_alive_err"; then
+    rm -f "$_alive_err"
+    HOLDS_ALIVE=1
+    note "deploy: running state written (pid $$)"
+  else
+    _alive_rc=$?
+    _alive_msg="$(tr '\n' ' ' < "$_alive_err" 2>/dev/null)"
+    rm -f "$_alive_err"
+    case "$_alive_msg" in
+      "refused(deploy_alive_held)"*)
+        # A REFUSED DEPLOY DOES NOT OWN THE RECORD (25/11, item 6): the deploy that IS running holds it, and this one
+        # must not rewrite the result its follower is reading.
+        HOLDS_ALIVE=0
+        # A REFUSAL BEFORE ANYTHING WAS TOUCHED IS A PRE-SWAP REFUSAL (25/11, Fable's fix 2): it used to exit 3
+        # with problems=1, and exit 3 now MEANS "installed, with problems" - a lie about a deploy that never
+        # touched the node. fail() is the pre-swap path: exit 1, problems 0, the same four writes as every other.
+        fail "$_alive_msg"
+        ;;
+    esac
+    # NO RECORD MECHANISM IS NOT A CONFLICT (25/11): with no `wa_deploy_alive_write` there is no running-state record
+    # to own, so the shared result keeps being written exactly as before.
+    HOLDS_ALIVE=1
+    note "could not write the deploy-running state in $DEPLOY_ALIVE_DIR: a session paused in this deploy may be resumed while it compiles"
+  fi
+fi
+command -v wa_deploy_alive_clear >/dev/null 2>&1 && trap 'command -v wa_deploy_alive_clear >/dev/null 2>&1 && wa_deploy_alive_clear "$DEPLOY_ALIVE_DIR"' EXIT
+
+# Before this deploy builds anything: collect what a killed earlier deploy left staged (see the rule above
+# sweep_stale_staging). Early on purpose - a 248 MB leftover should not sit through a build, and the bound means the
+# sweep's own cost cannot grow with the junk. AFTER THE RECORD on purpose (25/11, the orchestrator's read of this
+# hunk): a second deploy started while a live one installs is refused above (deploy_alive_held) BEFORE it can sweep,
+# so it never deletes the staged files of the install that is still running.
+sweep_stale_staging
+
+# 0e. THE COMPONENTS, ASKED BEFORE ANYTHING IS TOUCHED (24/11, work at 20:56Z). The update downloaded and
+#     verified node-9a0c589adfa0, then found no bundle for its lock (components-df6f97708c72: HTTP 404),
+#     spent two minutes fetching a toolchain for a fallback build, and died inside cargo - 117 s for an
+#     answer that was available in the first second. A core and its components are ONE install
+#     (docs/KERNEL.md, stream C), so a deploy whose components cannot be supplied has nothing to do here:
+#     it says which bundle is missing and why this node cannot make one, and stops before the binary
+#     decision, the build, or the download.
+#
+#     The question costs one sha256 per component and no network when they are already installed; the
+#     channel is asked only when something is missing. An UNANSWERABLE question (no network, no lib) is a
+#     note, not a refusal: the deploy then goes on and fails later where it can say more.
+if command -v wa_components_preflight >/dev/null 2>&1 && command -v wa_components_shipped >/dev/null 2>&1; then
+  PREFLIGHT_NAMES="$(wa_components_shipped "$ROOT" 2>/dev/null)"
+  if [ -n "$PREFLIGHT_NAMES" ]; then
+    PREFLIGHT_SAID="$(wa_components_preflight "$ROOT" "$INSTALL_DIR" $PREFLIGHT_NAMES 2>&1)"; PREFLIGHT_RC=$?
+    case "$PREFLIGHT_RC" in
+      0) [ -z "$PREFLIGHT_SAID" ] || note "$PREFLIGHT_SAID" ;;
+      2) note "$PREFLIGHT_SAID" ;;
+      *) fail "refused(component_not_installable): $PREFLIGHT_SAID. The components are the other half of this install, so nothing was fetched, built or installed. Publish that bundle where its bytes were pinned (bash scripts/publish-components.sh, then the gh line it prints), install it from a directory (WA_DEPLOY_COMPONENT_SOURCE=<dir> holding <name>.wasm and <name>.json for every pinned name), or give this node a toolchain (cargo and rustup) and let the deploy build them." ;;
+    esac
+  fi
+fi
+
 # Arm the checkout's git hooks by default (CRLF, main guard, generated prompt docs). Advisory: a
 # config write cannot dirty the tree, and a failure here never stops a deploy.
 [ -f "$ROOT/scripts/setup-hooks.sh" ] && bash "$ROOT/scripts/setup-hooks.sh" "$ROOT" || true
@@ -438,12 +712,30 @@ while :; do
   # A detached worktree is a build pin, and no landing ever moves one. Waiting the whole bound for it to
   # become origin/main was 600 s spent on an answer that cannot change (wasm_the_first 2026-11-11, where
   # the cause was WA_DEPLOY_ROOT inherited by the watcher from the deploy that started it). Say it once.
-  if [ "$HEAD_NOW" != "$MAIN_NOW" ] && [ "$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" = "HEAD" ]; then
-    fail "refused(source_pin_stale): $SOURCE_ROOT is a detached worktree at ${HEAD_NOW:0:12} and origin/main is ${MAIN_NOW:0:12}; a landing never fast-forwards a detached tree, so this wait could only time out after ${WA_TREE_WAIT}s. Unset WA_DEPLOY_ROOT (a deploy exports it for the processes it starts and a watcher started by one inherits it), or point it at the canonical checkout. Nothing was built."
+  # ANCESTRY DECIDES FIRST (Fable 30/11): a detached tree at a commit that IS on main is a main commit (the rule just
+  # below), and deploying a proven artifact means exactly such a tree. Only a detached tree OFF main is stale.
+  # "On main" means on ANY main this checkout deploys from - origin and each wa.deployRemote (the rule below asks
+  # the same set): a detached tree on host/main is not stale.
+  PIN_ON_MAIN=no
+  for PIN_REMOTE in origin $(git config --get-all wa.deployRemote 2>/dev/null); do
+    git merge-base --is-ancestor "$HEAD_NOW" "$PIN_REMOTE/main" 2>/dev/null && { PIN_ON_MAIN=yes; break; }
+  done
+  if [ "$HEAD_NOW" != "$MAIN_NOW" ] && [ "$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" = "HEAD" ] \
+    && [ "$PIN_ON_MAIN" = no ]; then
+    fail "refused(source_pin_stale): $SOURCE_ROOT is a detached worktree at ${HEAD_NOW:0:12}, which is not on origin/main (${MAIN_NOW:0:12}): a deploy installs main commits only, and a landing never fast-forwards a detached tree, so this wait could only time out after ${WA_TREE_WAIT}s. Unset WA_DEPLOY_ROOT (a deploy exports it for the processes it starts and a watcher started by one inherits it), or point it at the canonical checkout. Nothing was built."
   fi
-  [ "$HEAD_NOW" = "$MAIN_NOW" ] && [ "$DIRT_NOW" = "0" ] && break
+  # IS THIS TREE ON MAIN, OR IS IT THE TIP? (P0, 27/11: a peer's update waited the full 600 s and refused
+  # `canonical_busy` while the factory landed every ~10 minutes - with HEAD == origin/main as the test, a tree whose
+  # deploy fetches can never install, because origin/main never stops moving.) Ancestry answers the question the
+  # deploy actually needs: a tree on a main commit that has since moved forward IS main. A clean tree is still
+  # required, and a commit that is NOT an ancestor still waits and then refuses by name.
+  # Any main this checkout deploys from counts (PIN_ON_MAIN above: origin and each wa.deployRemote).
+  if [ "$DIRT_NOW" = "0" ] && [ -n "$HEAD_NOW" ] && [ -n "$MAIN_NOW" ] && [ "$PIN_ON_MAIN" = yes ]; then
+    [ "$HEAD_NOW" = "$MAIN_NOW" ] || note "the tree is on ${HEAD_NOW:0:12}, which is on $PIN_REMOTE/main but not origin/main's tip (${MAIN_NOW:0:12}): deploying the tree as it is, which is a main commit"
+    break
+  fi
   if [ "$TREE_WAITED" -ge "$WA_TREE_WAIT" ]; then
-    fail "refused(canonical_busy): $SOURCE_ROOT is not exactly origin/main after waiting ${WA_TREE_WAIT}s (HEAD ${HEAD_NOW:0:12}, origin/main ${MAIN_NOW:0:12}, ${DIRT_NOW} uncommitted change(s)); a landing is in progress or the tree owns edits nobody has committed. Nothing was built. The queue's status names its holder."
+    fail "refused(canonical_busy): $SOURCE_ROOT is not on origin/main after waiting ${WA_TREE_WAIT}s (HEAD ${HEAD_NOW:0:12} is not an ancestor of origin/main ${MAIN_NOW:0:12}, ${DIRT_NOW} uncommitted change(s)); a landing that never stops is not a reason to wait, so this is refusal after the bound, not a rule about the tip"
   fi
   [ "$TREE_WAITED" = "0" ] && note "waiting for the canonical tree to be exactly origin/main: HEAD ${HEAD_NOW:0:12}, origin/main ${MAIN_NOW:0:12}, ${DIRT_NOW} uncommitted change(s) - a landing is in progress"
   sleep 5
@@ -473,6 +765,12 @@ if [ -z "${WA_RUNTIME_WORKTREE:-}" ]; then
     fail "canonical runtime binding refused before anything was built: $WA_RUNTIME_PREFLIGHT"
   fi
   note "runtime worktree resolved before the build: $WA_RUNTIME_PREFLIGHT"
+  # WHAT THE PREFLIGHT VERIFIED, kept for the install-time question (Victor on work, 27/11: the deploy passed
+  # here, compiled for 1961 s, then refused with `deploy source must be the exact fetched origin/main` - a
+  # sentence that cannot be acted on because it does not say WHAT moved). Both shas are recorded now, so the
+  # late refusal names the difference instead of repeating the rule.
+  WA_RUNTIME_PREFLIGHT_HEAD="$(git -C "$BINDING_PREFLIGHT_REPO" rev-parse HEAD 2>/dev/null || true)"
+  WA_RUNTIME_PREFLIGHT_MAIN="$(git -C "$BINDING_PREFLIGHT_REPO" rev-parse "${WA_DEPLOY_MAIN_REF:-origin/main}" 2>/dev/null || true)"
 fi
 
 # 1. Clean. A build from a half-edited tree is not reproducible, and the file being edited is often the one
@@ -487,6 +785,11 @@ BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 # git bundle (remote `host`) before it is pushed anywhere, and the sentinel deploys it. The rules are the
 # same against every named main: behind ANY of them refuses, and HEAD must be ON one of them. A tree behind
 # origin/main is still refused when the other remote is ahead, so a stale laptop cannot undo GitHub's main.
+# THE RULE IS STATED ONCE, in docs/DEPLOY-TARGET.md, and the sentinel's recorded target
+# (rust/wa-sentinel/src/deploy_protocol.rs, target_commit_at) follows that statement: a change to it
+# belongs in both places in one commit. Measured 24/11: the sentinel recorded a host bundle's main
+# seven days behind because it read the named remote instead of the rule below, while this loop
+# installed HEAD - and every text that spoke by the record named the stale commit.
 MAIN_REFS=""
 for MAIN_REMOTE in origin $(git config --get-all wa.deployRemote 2>/dev/null); do
   case " $MAIN_REFS " in *" $MAIN_REMOTE/main "*) continue ;; esac
@@ -496,13 +799,20 @@ done
 MAIN_REFS="${MAIN_REFS# }"
 DEPLOY_MAIN_REF=origin/main
 for MAIN_REF in $MAIN_REFS; do
-  [ "$(git rev-parse "$MAIN_REF")" = "$(git rev-parse HEAD)" ] && { DEPLOY_MAIN_REF="$MAIN_REF"; break; }
+  # THE FOURTH ANSWER, JOINED (work retry 4): this picked the main ref only when HEAD EQUALLED it, so a tree that was
+  # on main but behind its tip selected no ref at all and the checks below read an empty one. Ancestry is the rule.
+  git merge-base --is-ancestor HEAD "$MAIN_REF" 2>/dev/null && { DEPLOY_MAIN_REF="$MAIN_REF"; break; }
 done
 export WA_DEPLOY_MAIN_REF="$DEPLOY_MAIN_REF"
 if [ -n "$MAIN_REFS" ]; then
   for MAIN_REF in $MAIN_REFS; do
     BEHIND="$(git rev-list --count "HEAD..$MAIN_REF" 2>/dev/null || echo 0)"
-    [ "$BEHIND" = "0" ] || fail "this tree is $BEHIND commit(s) behind $MAIN_REF; merge main first (a node that cannot see main cannot see its own fixes)"
+  # THE THIRD ANSWER TO "IS THIS TREE MAIN", JOINED TO THE ONE OWNER (work retry 4, 27/11: the deploy said "the tree
+  # is on 27b99c8ee9ec, which is on origin/main ... deploying the tree as it is" and then refused two lines later with
+  # "this tree is 23 commit(s) behind origin/main; merge main first"). Step 0b decides that question by ancestry, and a
+  # remote update deliberately fast-forwards the tree to a NAMED commit that may sit behind a moving tip. So being
+  # behind is a fact to say, never a refusal: only a commit that is not on main at all is refused, at 0b.
+  [ "$BEHIND" = "0" ] || note "the tree is $BEHIND commit(s) behind $MAIN_REF; deploying it as it is (it is a main commit, which is the rule at 0b)"
   done
   # ... and a tree AHEAD of main is the other half of the same failure. An unmerged `change/`
   # branch deploys fine, and then main lags the live binary, so the next main-side deploy is
@@ -521,6 +831,17 @@ if [ -n "$MAIN_REFS" ]; then
     || fail "this tree's commit $(git rev-parse --short HEAD) is not on $(printf '%s' "$MAIN_REFS" | sed 's/ / or /g'); merge it to main and deploy from there - an unmerged deploy leaves main behind the live node"
 fi
 COMMIT="$(git rev-parse --short HEAD)"
+# THE ALIVE RECORD NAMES THE COMMIT AS SOON AS THERE IS ONE (25/11, measured during the rc-cover install): the record
+# is written as the deploy's first act, before COMMIT is resolved, so it said "commit":"unknown" - and a worker turn
+# held during that install was told it was "waiting for the install of unknown". Same pid, same start time: only the
+# commit changes, and the write still refuses a holder that is not us.
+if command -v wa_deploy_alive_write >/dev/null 2>&1 && [ -n "${DEPLOY_ALIVE_DIR:-}" ]; then
+  wa_deploy_alive_write "$DEPLOY_ALIVE_DIR" "${WA_DEPLOY_IDLE_BOUND:-1800}" "$COMMIT" >/dev/null 2>&1 || true
+fi
+# THE FULL ID, for the record (24/11): `COMMIT` is a display id (12 hex) and installed.txt names ids a reader
+# compares - a covering install records commit= as the TREE it installed, and a 12-hex value there is refused
+# by the record's own 40-hex rule.
+COMMIT_FULL="$(git rev-parse HEAD)"
 # The release this commit IS, when it is one. Recorded at install so the node can answer "am I behind?"
 # without resolving a tag back to a commit over the network: `lua/core/release.lua` compares tags, and
 # an install with no tag answers `unknown` rather than "up to date". Empty is a fact (a commit that was
@@ -529,7 +850,8 @@ RELEASE="$(git describe --tags --exact-match "$COMMIT" 2>/dev/null | sed 's/^v//
 if [ -n "$EXPECTED_SHA" ]; then
   case "$REQUEST_ID" in ''|*[!a-zA-Z0-9-]*) fail "invalid protocol request id" ;; esac
   [ "$(git rev-parse HEAD)" = "$EXPECTED_SHA" ] || fail "source changed from expected SHA before build"
-  [ "$(git rev-parse origin/main)" = "$EXPECTED_SHA" ] || fail "expected SHA is not exact origin/main"
+  # On main, not the tip (Fable 30/11, (iv)): step 0a proved it, and checks it again here against the fetched main.
+  git merge-base --is-ancestor "$EXPECTED_SHA" origin/main 2>/dev/null || fail "expected SHA is not on origin/main"
 fi
 
 # 2b. The port this deploy will be restarted onto, and who is holding it right now.
@@ -545,7 +867,7 @@ fi
 if command -v wa_port_pid >/dev/null 2>&1; then
   LISTENER_PID="$(wa_port_pid "$PORT")"
   SERVICE_PID="$(wa_service_pid)"
-  RECORDED_PID="$(tr -d '[:space:]' < "$INSTALL_DIR/serve.pid" 2>/dev/null)"
+  RECORDED_PID="$( { tr -d '[:space:]' < "$INSTALL_DIR/serve.pid"; } 2>/dev/null)"
   EXPECTED_PID="${SERVICE_PID:-$RECORDED_PID}"
   LISTENER_IMAGE=""
   [ -n "$LISTENER_PID" ] && LISTENER_IMAGE="$(wa_pid_image "$LISTENER_PID")"
@@ -922,6 +1244,15 @@ if [ "$LUA_FAST" = 1 ]; then
   NEW_SENTINEL="$INSTALL_DIR/wa-sentinel"; [ -f "$NEW_SENTINEL.exe" ] && NEW_SENTINEL="$NEW_SENTINEL.exe"
   [ -x "$NEW_SENTINEL" ] || fail "Lua fast path: no installed sentinel at $NEW_SENTINEL"
   case "$(echo "$NEW_SENTINEL" | tr '[:upper:]' '[:lower:]')" in *.exe) SENTINEL_NAME="wa-sentinel.exe" ;; *) SENTINEL_NAME="wa-sentinel" ;; esac
+  # THE KEPT BINARY KEEPS ITS PROGRAMS (29/11): upgrade.sh looks for wa-term and the supervisor beside its candidate, and
+  # the candidate is a hash-named copy under rust/target/release, where neither stands - so every Lua-only deploy
+  # refused term_program_missing (MEASURED: the laptop's deploy of fb1f6dc7f). The installed ones are the right ones.
+  NEW_TERM="$INSTALL_DIR/wa-term"; [ -f "$NEW_TERM.exe" ] && NEW_TERM="$NEW_TERM.exe"
+  NEW_SUPERVISOR="$INSTALL_DIR/wa-operations-supervisor"; [ -f "$NEW_SUPERVISOR.exe" ] && NEW_SUPERVISOR="$NEW_SUPERVISOR.exe"
+  [ -x "$NEW_TERM" ] || fail "refused(term_program_missing): Lua fast path: no installed wa-term at $NEW_TERM; deploy with WA_DEPLOY_FULL=1 to build it"
+  [ -x "$NEW_SUPERVISOR" ] || fail "refused(supervisor_program_missing): Lua fast path: no installed wa-operations-supervisor at $NEW_SUPERVISOR; deploy with WA_DEPLOY_FULL=1 to build it"
+  WA_UPGRADE_TERM="$NEW_TERM"; export WA_UPGRADE_TERM
+  WA_UPGRADE_SUPERVISOR="$NEW_SUPERVISOR"; export WA_UPGRADE_SUPERVISOR
   BUILD_LOGS="${WASM_AGENT_DATA:-${WASM_AGENT_HOME:-$HOME}/.wasm-agent}/build-logs"
   echo "deploy: compiled 0 crate(s) (Lua fast path)"
 else
@@ -951,6 +1282,12 @@ BINARY_DIR=""
 BINARY_TRIPLE=""
 SENTINEL_SOURCE=""
 BINARY_STAGE="$INSTALL_DIR/node-binary.next"
+
+# NOTHING THAT CAN REFUSE RUNS AFTER THE SWAP (24/11). upgrade.sh restarts the node; from that moment the
+# new bytes SERVE, so a refusal there leaves a node running bytes nobody recorded - which is what work hit
+# at 22:17Z (an interim installed.txt, no lua_tree=, no binary_commit=, the scripts never shipped). Every
+# post-swap problem is therefore RECORDED and named, and the deploy exits 3 (installed, with problems) at
+# the end: the exit code says "do not trust this as a clean success" without pretending nothing happened.
 if [ "${WA_DEPLOY_BUILD_ONLY:-0}" = 1 ]; then
   echo "deploy: WA_DEPLOY_BUILD_ONLY=1 - this tree builds its own binary; no published one is installed"
 elif ! command -v wa_node_binaries_prepare >/dev/null 2>&1; then
@@ -991,6 +1328,15 @@ else
   done <<BINARY_LINES
 $BINARY_PLAN
 BINARY_LINES
+  # A COVERING RELEASE PUBLISHED BEFORE THE PROGRAM EXISTED has no `wa-term`: it was built when the node
+  # drew its own terminal and nothing was installed beside it. That release is still the right bytes for
+  # this tree's compiled inputs, and refusing it would make an update IMPOSSIBLE that worked yesterday -
+  # the pair rule is about what gets INSTALLED, never about refusing to update. So a set without the
+  # program is not used: this tree is built instead, which produces both, and the note says why.
+  if [ "$BINARY_RC" = 0 ] && command -v wa_node_set_has_program >/dev/null 2>&1      && ! wa_node_set_has_program "$BINARY_STAGE"; then
+    note "the covering release has no wa-term (published before the program shipped with the node): building this tree instead, so the node and its program are installed together"
+    BINARY_RC=8
+  fi
   case "$BINARY_RC" in
     0)
       PREBUILT_BINARIES=1
@@ -998,7 +1344,13 @@ BINARY_LINES
       NEW_SENTINEL="$BINARY_STAGE/wa-sentinel"
       # Presence, not the exec bit: a filesystem where `chmod` is a no-op (this checkout's /c mount) would
       # refuse a good binary, and the prove gate below executes it anyway - a file that cannot run fails there.
-      [ -f "$NEW" ] && [ -f "$NEW_SENTINEL" ] || fail "refused(prebuilt_binary_incomplete): the staged binary is missing $NEW or $NEW_SENTINEL; nothing installed"
+      NEW_TERM="$BINARY_STAGE/wa-term"
+      [ -f "$NEW_TERM" ] || NEW_TERM="$BINARY_STAGE/wa-term.exe"
+      # THE SUPERVISOR SHIPS WITH wa TOO (P0, 27/11): since 03579b19 `wa` runs it for every bash/operations call, so a
+      # set staged without it installs a node that answers nothing. Same refusal shape as wa-term above.
+      NEW_SUPERVISOR="$BINARY_STAGE/wa-operations-supervisor"
+      [ -f "$NEW_SUPERVISOR" ] || NEW_SUPERVISOR="$BINARY_STAGE/wa-operations-supervisor.exe"
+      [ -f "$NEW" ] && [ -f "$NEW_SENTINEL" ] && [ -f "$NEW_TERM" ] && [ -f "$NEW_SUPERVISOR" ] || fail "refused(prebuilt_binary_incomplete): the staged set is missing $NEW, $NEW_SENTINEL or $NEW_TERM. The program that draws the terminal ships WITH the node - both, or neither - so nothing was installed."
       SENTINEL_NAME="wa-sentinel"
       if [ -n "${WA_DEPLOY_BINARY_SOURCE:-}" ]; then
         BINARY_PROVENANCE="prebuilt-source"
@@ -1007,9 +1359,32 @@ BINARY_LINES
         BINARY_SOURCE_COMMIT=""
       else
         BINARY_PROVENANCE="prebuilt-release"
+        # BINARY_COMMIT IS THIS TREE'S COMMIT, AND BINARY_SOURCE_COMMIT IS THE RELEASE'S (24/11). They are
+        # the same id for a release of this commit and DIFFERENT for a covering release - the newest
+        # published build whose compiled inputs digest matches, which is what a scripts-only landing
+        # installs. The bytes are a build of BINARY_SOURCE_COMMIT; the tree this deploy installs is
+        # BINARY_COMMIT. Conflating the two made deploy.sh expect the bytes to report HEAD, refuse the
+        # install AFTER the swap (refused(build_commit_mismatch) on work, 22:17Z) and leave the interim
+        # record - a node running new bytes with nothing recorded about them.
         BINARY_COMMIT="$(git rev-parse HEAD)"
-        BINARY_RELEASE="${BINARY_RELEASE:-$(wa_node_release_tag "$BINARY_COMMIT")}"
+        BINARY_RELEASE="${BINARY_RELEASE:-$(wa_node_release_tag "$BINARY_SOURCE_COMMIT" 2>/dev/null || wa_node_release_tag "$BINARY_COMMIT")}"
         BINARY_SOURCE_COMMIT="${BINARY_SOURCE_COMMIT:-$BINARY_COMMIT}"
+      fi
+      # THE COMMIT THE STAGED BYTES MUST REPORT, AND THE PROOF OF IT, HERE - BEFORE ANYTHING IS REPLACED.
+      # A check that can refuse belongs on this side of the swap: after upgrade.sh has restarted the node,
+      # a refusal leaves the half state this rule exists to prevent (new bytes running, the interim record
+      # as the install's last word). The staged binary is executed, exactly as the prove gate below executes
+      # it, and it must name the commit it was taken for: the release's own source commit for a prebuilt
+      # install (which is HEAD when the release is this commit's build), never the deployed tree when that
+      # differs - the tree is recorded as commit=, the bytes as binary_commit=.
+      BINARY_EXPECT_COMMIT="${BINARY_SOURCE_COMMIT:-${BINARY_COMMIT:-$COMMIT}}"
+      if command -v wa_build_info >/dev/null 2>&1; then
+        STAGED_INFO="$(wa_build_info "$NEW")" || STAGED_INFO=""
+        STAGED_COMMIT="$(wa_build_field "$STAGED_INFO" commit 2>/dev/null)"
+        if [ -n "$STAGED_COMMIT" ] && [ "$STAGED_COMMIT" != unknown ] && ! wa_same_commit "$STAGED_COMMIT" "$BINARY_EXPECT_COMMIT"; then
+          fail "refused(build_commit_mismatch): the staged binary at $NEW reports commit ${STAGED_COMMIT:0:12} but this deploy took it for ${BINARY_EXPECT_COMMIT:0:12} (release ${BINARY_RELEASE:-unknown}) - the bytes are not the commit they were taken for (a stale cache entry, a mislabelled release, or a manifest whose source_commit is not the build's). Nothing has been replaced and nothing was recorded."
+        fi
+        [ "$STAGED_COMMIT" = unknown ] && note "the staged binary cannot report its own build; the record below will say binary_commit=unknown and why"
       fi
       # The supervisor comes from the SAME verified directory, and it must still be the bytes the manifest
       # pins. WHY (openclaw, 06/11, the first prebuilt deploy of 75ac2964): the node installed and the
@@ -1059,6 +1434,14 @@ BINARY_LINES
         fail "refused(no_prebuilt_binary): nothing is published for $(git rev-parse --short HEAD) on $(wa_node_target_triple 2>/dev/null || echo 'this host') and this deploy was asked for a published binary only (WA_DEPLOY_PREBUILT_ONLY=1); nothing was built and nothing installed. Publish it (bash scripts/publish-node-binaries.sh --ensure --publish on the building host) or run the deploy without that variable"
       fi
       if command -v wa_node_disk_floor_ok >/dev/null 2>&1 && wa_node_disk_floor_ok "$ROOT"; then
+      # THE SHELF NOTE (Victor on work, 27/11). "no published binary for this commit" is true and useless alone: it
+      # does not say whether the shelf holds anything, or how stale it is - and the operator had to infer "the factory
+      # is behind" from a screenshot afterwards. The sentence is built by wa_node_shelf_note so it can be proven
+      # without a build (scripts/test-node-shelf-note.sh), and it never invents a distance it cannot measure.
+      PUBLISHED_REPO="${WA_NODE_BINARIES_REPO:-$(git remote get-url origin 2>/dev/null | sed -n 's|.*[:/]\([^/]\{1,\}/[^/]\{1,\}\)$|\1|p')}"
+      PUBLISHED_REPO="${PUBLISHED_REPO%.git}"
+      PUBLISHED_NEWEST="$(wa_node_release_list "$PUBLISHED_REPO" 1 2>/dev/null | head -1)"
+      echo "deploy: $(wa_node_shelf_note "$PUBLISHED_NEWEST" "$(git rev-parse HEAD)")"
         echo "deploy: no published binary for this commit; building this tree (disk floor ok)"
       else
         fail "refused(no_prebuilt_binary_and_disk_floor): no published binary for $(git rev-parse --short HEAD) on $(wa_node_target_triple 2>/dev/null || echo 'this host'), and this machine is below the disk floor a build needs - so neither path can install this commit. Publish it (bash scripts/publish-node-binaries.sh on a machine with cargo, then the printed gh command), pass WA_DEPLOY_BINARY_SOURCE=<dir>, or free space (scripts/reclaim-disk.sh). Nothing installed."
@@ -1173,7 +1556,10 @@ if ! wa_deploy_lock_claim "$DEPLOY_LOCK" "$DEPLOY_LOCK_LOG" "$SOURCE_ROOT"; then
   fail "${WA_DEPLOY_LOCK_REASON:-another deploy/onStale build holds $DEPLOY_LOCK; nothing built}"
 fi
 DEPLOY_LOCK_HELD=1
-trap 'wa_deploy_lock_release "$DEPLOY_LOCK" "$DEPLOY_LOCK_LOG"' EXIT
+# THE LOCK AND THE ALIVE RECORD ARE CLEARED TOGETHER FROM HERE (25/11, Fable's G). The WRITE happens at the top of this
+# script, before any network; what this line adds is the lock release, so one trap owns both from the moment the lock
+# is held. Clearing the alive file is a no-op unless this process wrote it (scripts/lib/deploy-alive.sh).
+trap 'command -v wa_deploy_alive_clear >/dev/null 2>&1 && wa_deploy_alive_clear "$DEPLOY_ALIVE_DIR"; wa_deploy_lock_release "$DEPLOY_LOCK" "$DEPLOY_LOCK_LOG"' EXIT
 
 # 3c. PIN THE COMMIT THE BUILD READS. The build used to read the tree this command was pointed at, and on
 #     wasm_the_first a landing merged into the canonical checkout while a deploy was staging it: the staged
@@ -1321,6 +1707,21 @@ case "$NEW_SENTINEL_LOWER" in
   *.exe) SENTINEL_NAME="wa-sentinel.exe" ;;
   *)     SENTINEL_NAME="wa-sentinel" ;;
 esac
+
+# AND THE PROGRAM THAT DRAWS THE TERMINAL (wa-term-own-program). `wa` runs `wa-term` from beside itself,
+# so a deploy that installs one and not the other leaves a node that starts and cannot open a prompt -
+# the refusal below is that bug, caught before anything is staged, sealed or swapped. (The FIRST landing
+# of this work was reverted for exactly this: the installed `wa` had no `wa-term` beside it.)
+NEW_TERM="$DEPLOY_BUILD_TARGET/release/wa-term.exe"
+[ -f "$NEW_TERM" ] || NEW_TERM="$DEPLOY_BUILD_TARGET/release/wa-term"
+# AND THE SUPERVISOR (P0, 27/11): `wa` runs `wa-operations-supervisor` for every bash/operations call; a deploy that
+# builds one and not the other installs a node whose commands all refuse (operations_supervisor_missing).
+NEW_SUPERVISOR="$DEPLOY_BUILD_TARGET/release/wa-operations-supervisor.exe"
+[ -f "$NEW_SUPERVISOR" ] || NEW_SUPERVISOR="$DEPLOY_BUILD_TARGET/release/wa-operations-supervisor"
+[ -x "$NEW_TERM" ] || fail "refused(term_program_missing): no built program at $NEW_TERM. The workspace builds it (cargo build --release --manifest-path rust/Cargo.toml produces wa-term beside wa) and the node cannot draw a prompt without it; nothing was built into the install and nothing was installed."
+[ -x "$NEW_SUPERVISOR" ] || fail "refused(supervisor_program_missing): no built program at $NEW_SUPERVISOR. wa runs wa-operations-supervisor for every command and every periodic backup, so a node installed without it refuses them all (operations_supervisor_missing); scripts/codemode-build.mjs builds it beside wa. Nothing was installed."
+WA_UPGRADE_TERM="$NEW_TERM"; export WA_UPGRADE_TERM
+WA_UPGRADE_SUPERVISOR="$NEW_SUPERVISOR"; export WA_UPGRADE_SUPERVISOR
 fi
 
 # 5. Prove it answers before it goes near the running node. A build that cannot start must not replace one
@@ -1476,24 +1877,31 @@ echo "deploy: $COMPONENT_COUNT pinned component(s) staged:$COMPONENT_SET"
 # The pair has to answer, not merely load: a component built for another engine, or a core whose
 # graph path is broken, fails here with nothing installed.
 COMPONENT_PROOF_HOME="$(mktemp -d)"
-# THE GRAPH IS OFF BY DEFAULT (docs/GRAPH.md, 23/11) AND THIS PROOF STILL HAS TO PROVE THE COMPONENT. The
-# switch below is the documented per-process one: with it, `host.graph_*` answers through the STAGED
-# component exactly as a node that uses the graph does; without it, the call is refused as dormant before
-# the component is touched - which would prove nothing at all about the bytes being installed. The proof
-# itself refuses by name if the switch is missing (`scripts/check-graph-component.lua`), so it cannot
-# silently degrade back into proving nothing.
+# TWO PROPERTIES, AND NEITHER DEPENDS ON AN OPTIONAL FEATURE (Fable, 24/11). The proof asks: (1) does the
+# candidate binary answer a call through a STAGED component - through `memory`, whose feature is on by
+# default on every node and whose bytes `components.lock` pins for every install kind, so no switch is ever
+# set here; and (2) does a DORMANT feature refuse BY NAME - the graph is off by default (docs/GRAPH.md) and
+# the proof asserts `graph_dormant` comes back from THIS binary, which is the state every node ships in.
+# scripts/check-component-proof.lua holds both; a proof that had to switch a feature on could not prove the
+# state a node is actually in.
 if ! WA_COMPONENTS_DIR="$COMPONENT_STAGE" WASM_AGENT_HOME="$COMPONENT_PROOF_HOME" WASM_AGENT_MANAGED=0 \
-  WA_GRAPH_WATCH=0 WA_GRAPH_COMPONENT=1 WA_SCRIPT="$ROOT/scripts/check-graph-component.lua" \
+  WA_SCRIPT="$ROOT/scripts/check-component-proof.lua" \
   env -u WASM_AGENT_RENDEZVOUS -u WASM_AGENT_RELAY -u WA_GRAPH_ROOT -u WA_GRAPH_DB \
   "$NEW" --db "$COMPONENT_PROOF_HOME/proof.db" >"$COMPONENT_PROOF_HOME/proof.log" 2>&1; then
   tail -5 "$COMPONENT_PROOF_HOME/proof.log" 2>/dev/null | sed 's/^/  component: /' >&2
+  # WHICH COMPONENT, WHICH CALL (P0, 27/11: work's update refused with the sentence below and nothing else, so the
+  # operator could not tell memory from graph, or a call from a dormant refusal). The proof prints a step before each
+  # check; the last one it reached is the answer, and when it printed none the refusal says that too instead of
+  # guessing.
+  PROOF_STEP="$(grep 'component proof step:' "$COMPONENT_PROOF_HOME/proof.log" 2>/dev/null | tail -1 | sed 's/^component proof step: //')"
   rm -rf "$COMPONENT_PROOF_HOME"
-  fail "refused(component_proof_failed): the candidate binary did not answer a graph call through the staged component; nothing installed"
+  [ -n "$PROOF_STEP" ] || PROOF_STEP="the proof printed no step, so it failed before the first check"
+  fail "refused(component_proof_failed): $PROOF_STEP - the staged components were:$COMPONENT_SET; nothing installed"
 fi
-COMPONENT_PROOF="$(grep -c 'graph component ok' "$COMPONENT_PROOF_HOME/proof.log" 2>/dev/null)"
+COMPONENT_PROOF="$(grep -c 'component proof ok' "$COMPONENT_PROOF_HOME/proof.log" 2>/dev/null)"
 rm -rf "$COMPONENT_PROOF_HOME"
-[ "$COMPONENT_PROOF" = "1" ] || fail "refused(component_proof_failed): the graph proof did not print its verdict; nothing installed"
-echo "deploy: the candidate binary answers graph calls through the staged component"
+[ "$COMPONENT_PROOF" = "1" ] || fail "refused(component_proof_failed): the component proof did not print its verdict; nothing installed"
+echo "deploy: the candidate binary answers through the staged component, and its dormant graph refuses by name"
 
 wa_phase proving
 SCRATCH=$((PORT + 40))
@@ -1501,7 +1909,7 @@ SCRATCH_HOME="$(mktemp -d)"
 # The binary is checked against the bytes it is about to install, not against the checkout they were
 # copied from: that checkout can move between the staging and this line (the race named above), and the
 # staged tree's own manifest already pins every file's sha256 and the binary's capability digest. A
-deploy must never refuse because another session landed while it ran.
+# deploy must never refuse because another session landed while it ran.
 EMBEDDED_ROOT="$LUA_STAGE"; EMBEDDED_SCRIPT="$ROOT/scripts/check-embedded-runtime.lua"; EMBEDDED_HOME="$SCRATCH_HOME"
 if command -v cygpath >/dev/null 2>&1; then
   EMBEDDED_ROOT="$(cygpath -w "$EMBEDDED_ROOT")"; EMBEDDED_SCRIPT="$(cygpath -w "$EMBEDDED_SCRIPT")"
@@ -1555,6 +1963,21 @@ case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) CANDIDATE="$CANDIDATE.ex
 mkdir -p "$(dirname "$CANDIDATE")" || fail "cannot create the candidate directory $(dirname "$CANDIDATE")"
 cp -f "$NEW" "$CANDIDATE" || fail "cannot preserve the proved candidate"
 chmod +x "$CANDIDATE" 2>/dev/null || true
+# THE CANDIDATE CARRIES ITS PROGRAMS (29/11). upgrade.sh installs wa-term and wa-operations-supervisor from
+# WA_UPGRADE_TERM / WA_UPGRADE_SUPERVISOR, or from beside its candidate. Only the build path exported them; the
+# prebuilt-release path set NEW_TERM/NEW_SUPERVISOR inside its staging directory, exported nothing, and deletes
+# that directory on the next line - so every install of a published release refused term_program_missing
+# (MEASURED: the laptop's deploy of afa07cfd4 from node-afa07cfd4130). Whatever path chose them, the two programs
+# are copied here, beside this immutable candidate, and named to upgrade.sh from here.
+CANDIDATE_PROGRAMS="$CANDIDATE.programs"
+mkdir -p "$CANDIDATE_PROGRAMS" || fail "cannot create $CANDIDATE_PROGRAMS for the candidate's programs"
+for program in "${NEW_TERM:-}" "${NEW_SUPERVISOR:-}"; do
+  [ -n "$program" ] && [ -f "$program" ] || fail "refused(candidate_programs_missing): wa-term or wa-operations-supervisor was not chosen for this candidate ('${NEW_TERM:-}', '${NEW_SUPERVISOR:-}'); the node is installed with both or not at all"
+  cp -f "$program" "$CANDIDATE_PROGRAMS/$(basename "$program")" || fail "cannot keep $(basename "$program") beside the candidate"
+  chmod +x "$CANDIDATE_PROGRAMS/$(basename "$program")" 2>/dev/null || true
+done
+WA_UPGRADE_TERM="$CANDIDATE_PROGRAMS/$(basename "$NEW_TERM")"; export WA_UPGRADE_TERM
+WA_UPGRADE_SUPERVISOR="$CANDIDATE_PROGRAMS/$(basename "$NEW_SUPERVISOR")"; export WA_UPGRADE_SUPERVISOR
 # The staged published binary has been copied to the hash-named candidate: the stage is not install state.
 [ "${PREBUILT_BINARIES:-0}" = 1 ] && rm -rf "$BINARY_STAGE"
 
@@ -1587,6 +2010,101 @@ UPGRADE="$ROOT/scripts/upgrade.sh"
 if [ -n "$EXPECTED_SHA" ]; then
   [ "$(git rev-parse HEAD)" = "$EXPECTED_SHA" ] && [ -z "$(git status --porcelain)" ] || fail "source changed from expected SHA before install"
 fi
+# THE VERSION-FOLDER INSTALL: ONE SWITCH, OFF AT LANDING (Fable 25/11, condition b). It is turned on per node, on
+# Fable's word, the laptop first - so nothing in this branch changes how any node installs until someone sets it.
+# With it off, this file is byte-for-byte the install path it was.
+#
+# WHAT THE SWITCH DOES, in the order the case runs it (the sequence is immediately below, not somewhere else):
+#   1 convert    scripts/versions-adopt.sh converts an in-place node ONCE, verifies it, and rolls itself back if
+#                the verification fails - the deploy stops there with the in-place install untouched;
+#   2 stage      upgrade.sh runs with WA_VERSION_STAGING: it writes the program, itself and the record into the
+#                staging tree and exits 0 (no swap, no restart); the deploy adds lua-core, scripts and ui, and
+#                REFUSES BY NAME if any of them is missing - a version sealed without them would be incomplete
+#                while looking complete;
+#   3 seal+point scripts/version-install.sh seals the tree (one folder, one rename) and moves the pointer BEFORE
+#                any restart, so a restart can only ever run a complete, immutable version;
+#   4 restart    upgrade.sh runs again through the pointer: the installed program is already the new bytes, so it
+#                takes its own already-the-installed-one branch and only restarts and verifies;
+#   5 sentinel   scripts/lib/sentinel-move.sh moves the sentinel LAST, only once the node answered on the new
+#                version, and a failed start leaves the previous version supervising.
+# If the restart fails, current is moved BACK by one rename (no copy, no reinstall) and the sentinel makes the next
+# restart. NOT here: retiring upgrade.sh own $BACKUP copy, and the other two record writers guard calls.
+case "${WA_VERSION_FOLDERS:-0}" in
+  0) : ;;
+  1)
+    # THE SEQUENCE, in the order Fable approved. Nothing here runs unless the switch is on, and every step fails
+    # the deploy by name rather than continuing.
+    . "$ROOT/scripts/lib/versions.sh"
+    . "$ROOT/scripts/lib/sentinel-move.sh"
+    VF_SHARE="$(wa_share_root)"
+    VF_ID="$(wa_version_id "$EXPECTED_SHA")" || fail "version_folders_id: cannot name the version for $EXPECTED_SHA"
+    VF_PREV="$(wa_version_current 2>/dev/null || true)"
+
+    # 1. THE CONVERSION, first and verified: convert an in-place node once, or say it is already on a folder.
+    #    If it fails, its own rollback has already put the in-place install back and the deploy stops here.
+    bash "$ROOT/scripts/versions-adopt.sh" --install "$INSTALL_DIR" --share "$VF_SHARE" \
+      || fail "version_folders_adopt_failed: the conversion step failed; the in-place install is untouched"
+
+    # 2. STAGE the new version: upgrade.sh writes the program, itself and the record into the staging tree and
+    #    stops (no swap, no restart). It is the same invocation the live path uses, with one variable more.
+    [ -n "$VF_SHARE" ] && [ -n "$VF_ID" ] \
+      || fail "version_folders_names: an empty share root or version id (share='$VF_SHARE' id='$VF_ID') - refusing before anything is removed"
+    VF_STAGE="$VF_SHARE/versions/.stage-$VF_ID"
+    rm -rf "$VF_STAGE"; mkdir -p "$VF_STAGE" || fail "version_folders_stage_unwritable: $VF_STAGE"
+    WA_VERSION_STAGING="$VF_STAGE" \
+      WA_UPGRADE_FORCE_REASON="$([ "${FORCE:-0}" = 1 ] && printf '%s' "${REASON:-}")" \
+      WA_INSTALL_DIR="$INSTALL_DIR" WA_PORT="$PORT" WA_CLIENT_PORT="$CLIENT_PORT" \
+      WA_UPGRADE_REASON="$REASON" WA_UPGRADE_VIA=deploy.sh WA_UPGRADE_EMBEDDED_PROVEN="$EMBEDDED_PROVEN" \
+      bash "$UPGRADE" "$CANDIDATE" >> "$INSTALL_DIR/deploy-upgrade.log" 2>&1 \
+      || fail "version_folders_stage_failed: see $INSTALL_DIR/deploy-upgrade.log"
+    #    the trees the version also holds (the program and the record were staged by upgrade.sh). EACH ONE IS
+    #    REQUIRED: a version folder missing lua-core, scripts or ui is INCOMPLETE but would look complete once
+    #    sealed, so a missing or uncopyable member fails the deploy by name instead of being skipped (Fable 25/11
+    #    fix c - the first version wrote "cp -a ... || true" here).
+    [ -d "$LUA_STAGE" ] || fail "version_folders_member_missing: lua-core ($LUA_STAGE is not there)"
+    cp -a "$LUA_STAGE" "$VF_STAGE/lua-core" \
+      || fail "version_folders_member_failed: lua-core ($LUA_STAGE -> $VF_STAGE/lua-core)"
+    [ -d "$ROOT/scripts" ] || fail "version_folders_member_missing: scripts ($ROOT/scripts is not there)"
+    mkdir -p "$VF_STAGE/scripts" && cp -a "$ROOT/scripts/." "$VF_STAGE/scripts/" \
+      || fail "version_folders_member_failed: scripts ($ROOT/scripts -> $VF_STAGE/scripts)"
+    [ -d "$ROOT/ui" ] || fail "version_folders_member_missing: ui ($ROOT/ui is not there)"
+    cp -a "$ROOT/ui" "$VF_STAGE/ui" \
+      || fail "version_folders_member_failed: ui ($ROOT/ui -> $VF_STAGE/ui)"
+
+    # 3. SEAL it and MOVE THE POINTER - before any restart, so the restart runs a complete, immutable version.
+    bash "$ROOT/scripts/version-install.sh" --staging "$VF_STAGE" --commit "$EXPECTED_SHA" --install "$INSTALL_DIR" \
+      || fail "version_folders_seal_failed: the staged version could not be sealed or pointed at"
+
+    # 4. RESTART through the pointer. The installed program is now the new bytes, so upgrade.sh takes its own
+    #    "already the installed one" branch: it restarts and verifies, and its existing rollback is untouched - the
+    #    rollback BECOMING a pointer move is the next hunk, not a reason to change the swap today.
+    WA_UPGRADE_FORCE_REASON="$([ "${FORCE:-0}" = 1 ] && printf '%s' "${REASON:-}")" \
+      WA_INSTALL_DIR="$INSTALL_DIR" WA_PORT="$PORT" WA_CLIENT_PORT="$CLIENT_PORT" \
+      WA_UPGRADE_REASON="$REASON" WA_UPGRADE_VIA=deploy.sh WA_UPGRADE_EMBEDDED_PROVEN="$EMBEDDED_PROVEN" \
+      bash "$UPGRADE" "$CANDIDATE" >> "$INSTALL_DIR/deploy-upgrade.log" 2>&1 \
+      || {
+        # THE ROLLBACK IS THE POINTER (Fable 25/11: rollback = a pointer move + a restart, zero operator steps).
+        # The restart failed with the pointer on the new version; move it back to the one that was running, so the
+        # NEXT restart - and the sentinel is always there to make one - brings the node up on the version that
+        # worked. No file is copied, nothing is reinstalled, and the deploy says exactly what it did.
+        if [ -n "$VF_PREV" ]; then
+          wa_version_point "$VF_PREV" >/dev/null \
+            && note "version folders: the restart failed, so current is back on $VF_PREV (a pointer move, no reinstall); the sentinel brings the node up on it"
+        fi
+        fail "version_folders_restart_failed: see $INSTALL_DIR/deploy-upgrade.log (current ${VF_PREV:+is back on $VF_PREV; }the new version $VF_ID is sealed and kept)"
+      }
+
+    # 5. THE SENTINEL moves last, only now that the node answered on the new version; a failed start leaves the
+    #    previous version supervising (scripts/lib/sentinel-move.sh).
+    if [ -n "$VF_PREV" ]; then
+      WA_SENTINEL_NODE_HEALTHY=1 wa_sentinel_move "$INSTALL_DIR" "$VF_SHARE/versions/$VF_PREV" || \
+        note "the sentinel did not move cleanly (see above); the node is on $VF_ID"
+    fi
+    note "version folders: current -> $VF_ID (previous ${VF_PREV:-none}); the deploy continues with its own checks"
+    ;;
+  *) fail "version_folders_switch: WA_VERSION_FOLDERS must be 0 or 1, not $WA_VERSION_FOLDERS" ;;
+esac
+
 echo "deploy: installing through upgrade.sh"
 wa_phase installing
 # No log to follow: the heartbeat keeps the row alive through upgrade.sh's wait for an idle node.
@@ -1600,7 +2118,7 @@ if [ -z "${WA_RUNTIME_WORKTREE:-}" ]; then
     BINDING_SCRIPT="$(cygpath -w "$BINDING_SCRIPT")"; BINDING_REPO="$(cygpath -w "$BINDING_REPO")"
   fi
   WA_RUNTIME_WORKTREE="$("$NODE_BIN" "$BINDING_SCRIPT" "$BINDING_REPO" 2>&1)" \
-    || fail "canonical runtime binding refused: $WA_RUNTIME_WORKTREE"
+    || fail "canonical runtime binding refused: $WA_RUNTIME_WORKTREE$(wa_runtime_binding_moved_note "$BINDING_REPO" "$WA_RUNTIME_PREFLIGHT_HEAD" "$WA_RUNTIME_PREFLIGHT_MAIN")"
   # The same question asked again, now that the build is done, and compared with the preflight answer: the
   # binding must still be clean and equal to main, and it must still be the tree step 0c chose. Comparison
   # lives in scripts/lib/runtime-binding.sh so it can be tested without a build (review of 18/11, item 9).
@@ -1699,8 +2217,8 @@ fi
 
 # wa-deploy-upgrade-invocation: begin
 # Everything upgrade.sh is told goes on the command's own lines, and the COMMENTS LIVE ABOVE IT on purpose.
-# That is not style. bash drops a simple command's whole `VAR=value \` prefix when a comment line sits
-# inside the continuation, and MEASURED on 2026-10-02 (`FOO=1 \` / `# comment` / `bash -c 'echo "[$FOO]"'`
+# That is not style. bash drops a simple command's whole `VAR=value ` prefix when a comment line sits
+# inside the continuation, and MEASURED on 2026-10-02 (`FOO=1 ` / `# comment` / `bash -c 'echo "[$FOO]"'`
 # printed `[]`) it drops it silently while still running the command - so comment lines that were once
 # between the assignments and `bash "$UPGRADE"` here meant upgrade.sh never received WA_UPGRADE_VIA,
 # WA_UPGRADE_REASON or WA_INSTALL_DIR. The install record of a deploy then said `via=upgrade.sh` and
@@ -1735,6 +2253,8 @@ if [ "$UPGRADE_STATUS" = "3" ]; then
   fail "the node upgraded, but its script or install record failed (exit 3); inspect the live pid and installed.txt"
 fi
 [ "$UPGRADE_STATUS" = "0" ] || fail "upgrade.sh failed (exit $UPGRADE_STATUS); its own output is in $INSTALL_DIR/deploy-upgrade.log"
+# FROM HERE THE NEW BYTES SERVE: every failure below is recorded, never a refusal (see fail()).
+SWAPPED=1
 
 # 7. Verify that the node answering is *this* install: the listener's pid must be the pid the install
 #    recorded. Without this, a second node on the port answers /health and the deploy reports success for
@@ -1831,6 +2351,23 @@ else
   echo "deploy: sentinel $SENTINEL_NAME installed"
   SENTINEL_HASH="$(sha256sum < "$INSTALL_DIR/$SENTINEL_NAME" 2>/dev/null | awk '{print $1}')"
 fi
+# The installer records who serves this home (see sentinel_owner_elsewhere above); the binary refuses every other one.
+if [ -n "$SENTINEL_OWNER_FILE" ]; then
+  mkdir -p "$(dirname "$SENTINEL_OWNER_FILE")" \
+    && printf '%s\nwritten by deploy.sh at %s%s\n' "$SENTINEL_OWNER_NEW" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+         "$([ "${SENTINEL_OWNER_WAS:-$SENTINEL_OWNER_NEW}" = "$SENTINEL_OWNER_NEW" ] || echo " (moved from ${SENTINEL_OWNER_WAS}, WA_DEPLOY_SENTINEL_OWNER_MOVE=1)")" > "$SENTINEL_OWNER_FILE" \
+    || fail "could not record this home's sentinel in $SENTINEL_OWNER_FILE"
+  echo "deploy: this home's sentinel is $SENTINEL_OWNER_NEW (recorded in $SENTINEL_OWNER_FILE)"
+fi
+# THE MODE IS SET, NOT INHERITED (24/11, Fable). `cp -f` over an existing file keeps the DESTINATION's
+# mode and a fresh copy takes the source's, so what ends up installed depended on what happened to be at
+# the destination - a supervisor left 0644 by an older path would be "installed" un-runnable, and the only
+# thing that noticed was a test that happened to build its fixture at 0644. Every install is executable
+# now, whatever was there before or arrives in the asset. `chmod` is a no-op on the Windows shell this
+# block also runs in, hence the guard.
+if [ -f "$INSTALL_DIR/$SENTINEL_NAME" ] && command -v chmod >/dev/null 2>&1; then
+  chmod 0755 "$INSTALL_DIR/$SENTINEL_NAME" 2>/dev/null || true
+fi
 # wa-deploy-sentinel-install: end
 
 # The install's facts are true HERE - the node's bytes, the sentinel's bytes, the shipped upgrade.sh - so the
@@ -1867,9 +2404,13 @@ record_installed() {
   # Which id this deploy EXPECTS is still a fact worth checking, so it is stated and compared: this commit for
   # a build, the release manifest's source commit for a prebuilt install, and the binary's existing commit
   # for a Lua fast-path deploy (which installs no binary at all).
+  # THE BYTES ARE THE RELEASE'S BUILD, NOT THIS TREE'S (24/11): for a prebuilt install the id the binary
+  # must report is the RELEASE's source commit (BINARY_SOURCE_COMMIT), which equals this tree's commit when
+  # the release is that commit's own build and differs when the release covers it. Expecting HEAD here is
+  # what refused a correct covering install on work at 22:17Z, after the swap.
   record_expected="$COMMIT"
   case "${BINARY_PROVENANCE:-}" in
-    prebuilt-*) [ -n "${BINARY_COMMIT:-}" ] && record_expected="$BINARY_COMMIT" ;;
+    prebuilt-*) record_expected="${BINARY_SOURCE_COMMIT:-${BINARY_COMMIT:-$COMMIT}}" ;;
   esac
   [ "${LUA_FAST:-0}" = 1 ] && [ -n "${INSTALLED_BINARY_COMMIT:-}" ] && record_expected="$INSTALLED_BINARY_COMMIT"
   record_commit=""; record_tree=unknown; record_dirty=unknown; record_build=absent
@@ -1890,7 +2431,17 @@ record_installed() {
       note "the installed binary cannot report its own build (build_info=absent): installed.txt records commit=unknown, not this deploy's intention"
     fi
   elif ! wa_same_commit "$record_commit" "$record_expected"; then
-    fail "refused(build_commit_mismatch): the binary installed at $INSTALLED_BIN_FOR_RECORD reports commit ${record_commit:0:12} but this deploy meant to install ${record_expected:0:12} - the bytes are not the commit they were taken for (a stale build artifact, a reused target directory, or a mislabelled release). Nothing was recorded over the previous record."
+    # BEFORE THE SWAP IT IS STILL A REFUSAL; AFTER IT, A RECORDED PROBLEM (24/11). A build whose bytes are not
+    # the commit they were taken for must never be installed, and this step is reached before the install on
+    # that path - scripts/test-install-record.sh pins it by name. Once upgrade.sh has restarted the node the
+    # bytes serve, so a refusal there would leave the state this check exists to prevent (new bytes running
+    # under an INTERIM record): the disagreement is then recorded, with the bytes' own answer as
+    # binary_commit= and record_expected= naming what was proved.
+    if [ "${SWAPPED:-0}" = 1 ]; then
+      post_swap_problem "recording: the installed binary reports commit ${record_commit:0:12} but this deploy proved ${record_expected:0:12}"
+    else
+      fail "refused(build_commit_mismatch): the binary at $INSTALLED_BIN_FOR_RECORD reports commit ${record_commit:0:12} but this deploy meant to install ${record_expected:0:12} - the bytes are not the commit they were taken for (a stale build artifact, a reused target directory, or a mislabelled release). Nothing was recorded over the previous record."
+    fi
   fi
   # COMMIT= IS THE LUA TREE'S ON A FAST-PATH INSTALL (21/11), and that is not a belief: the tree at $COMMIT is
   # what this deploy installed beside the binary it kept, and commit= is what every reader of this record asks
@@ -1904,27 +2455,41 @@ record_installed() {
   if [ "${LUA_FAST:-0}" = 1 ]; then
     record_commit="$COMMIT"
   fi
+  # A COVERING PREBUILT INSTALL IS TWO FACTS, and commit= is the one every reader asks about the INSTALL
+  # (24/11): the tree this deploy installed, exactly as a Lua fast-path deploy records it, while the bytes
+  # are binary_commit= below. Written as the bytes' commit instead, a node that installed a covering build
+  # of a later scripts-only commit reported itself behind main on every update check - the same defect the
+  # fast path fixed on 21/11, one path over.
+  if [ "${BINARY_PROVENANCE:-}" = prebuilt-release ] && [ -n "${BINARY_SOURCE_COMMIT:-}" ] && [ "$BINARY_SOURCE_COMMIT" != "$COMMIT_FULL" ]; then
+    record_commit="$COMMIT_FULL"
+  fi
   # A prebuilt record's commit= is the manifest's 40-hex identity or it is not a record of a verified
   # install: a short id is a name that can collide, and it would be the id the checks downstream compare.
   # Checked BEFORE the write, so a record no reader can act on is never the one that lands.
   case "${BINARY_PROVENANCE:-}" in
     prebuilt-*)
       if [ "${#record_commit}" != 40 ] || [ -n "$(printf '%s' "$record_commit" | tr -d '0123456789abcdef')" ]; then
-        fail "installed.txt would record commit=$record_commit for a prebuilt install, which is not a 40-hex commit id; the record must name the id the manifest was verified against"
+        # ONE ARGUMENT (25/11, Fable's C): the label and the sentence were two arguments, so the record kept
+        # the word "recording" and lost what went wrong. The label belongs in the sentence.
+        post_swap_problem "recording: commit=$record_commit is not a 40-hex commit id, so the record names it as unknown with record_id_why="
+        record_id_why="commit=$record_commit is not a 40-hex commit id"
+        record_commit=unknown
       fi
       # ...and the commit the BYTES are a build of, when that is another one (the digest fallback): it is
       # the id a later fast-path deploy reads back as binary_commit=, so it is held to the same rule.
       if [ -n "${BINARY_SOURCE_COMMIT:-}" ] && { [ "${#BINARY_SOURCE_COMMIT}" != 40 ] || [ -n "$(printf '%s' "$BINARY_SOURCE_COMMIT" | tr -d '0123456789abcdef')" ]; }; then
-        fail "installed.txt would record binary_source_commit=$BINARY_SOURCE_COMMIT, which is not a 40-hex commit id; the record must name the id the manifest's source_commit was verified against"
+        post_swap_problem "recording: binary_source_commit=$BINARY_SOURCE_COMMIT is not a 40-hex commit id, so binary_commit= is recorded as unknown with binary_id_why="
+        BINARY_ID_WHY="binary_source_commit=$BINARY_SOURCE_COMMIT is not a 40-hex commit id"
+        BINARY_SOURCE_COMMIT=""
       fi ;;
   esac
   # `install_dir=` is the record's own statement of where it was written, and of which directory the machine
   # runs the node from. A record that cannot say that is a record a later reader has to guess about - and
   # `~/.wasm-agent/installed.txt`, empty on the node this rule was written for, is what guessing looks like.
-  printf 'commit=%s\nbranch=%s\ndirty=%s\nsha256=%s\nsentinel_sha256=%s\nupgrade_sha256=%s\ninstall_dir=%s\nservice_install_dir=%s\nsource_provenance=clean-built-by-deploy\nrecord_role=final\nvia=deploy.sh\nsource_worktree=%s\nbuild_pin=%s\nat=%s\nreason=%s\n' \
+  printf 'commit=%s\nbranch=%s\ndirty=%s\nsha256=%s\nsentinel_sha256=%s\nupgrade_sha256=%s\ninstall_dir=%s\nservice_install_dir=%s\nsource_provenance=clean-built-by-deploy\nrecord_role=final\nvia=deploy.sh\nsource_worktree=%s\nbuild_pin=%s\nat=%s\nreason=%s\nproven=%s\n' \
     "$record_commit" "$BRANCH" "$record_dirty" "$HASH" "$SENTINEL_HASH" "$UPGRADE_HASH" "$INSTALL_DIR" "${WA_SERVICE_DIR:-unverified}" \
     "${SOURCE_ROOT:-$ROOT}" "${BUILD_PIN:-unpinned}" \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$reason_line" \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$reason_line" "${DEPLOY_PROVEN:-unchecked}" \
     > "$record_tmp" || fail "node installed, but installed.txt could not be written"
   # The identity the binary reported, beside the ids above: with build_info=yes a reader can see that commit=
   # is the bytes' own answer rather than this deploy's intention, and an ancestry override is a record instead
@@ -1946,14 +2511,21 @@ record_installed() {
   # hand-placed binary - and WHERE the build ran is a separate fact, because a reader that conflates the
   # two would have to guess, and a node that installs a published binary must be able to say so.
   if [ -n "${BINARY_RELEASE:-}" ]; then
-    # binary_commit= keeps its meaning for its existing readers (the Lua fast path reads it back as the
-    # commit whose build the installed binary is): the bytes' own commit. binary_source_commit= is the same
-    # fact under the name a digest-fallback install needs - the release's source commit, which differs from
-    # this tree's commit= exactly when the install reused an older commit's compiled inputs.
-    printf 'binary_source=%s\nbinary_release=%s\nbinary_commit=%s\nbinary_source_commit=%s\n' \
-      "${BINARY_PROVENANCE:-prebuilt-release}" "$BINARY_RELEASE" \
-      "${BINARY_SOURCE_COMMIT:-${BINARY_COMMIT:-$COMMIT}}" "${BINARY_SOURCE_COMMIT:-${BINARY_COMMIT:-$COMMIT}}" >> "$record_tmp" \
-      || fail "node installed, but the binary source lines could not be written"
+    # A PREBUILT RECORD NAMES BOTH FACTS (24/11, Fable): commit= above is the TREE this deploy installed (and
+    # lua_tree= says the same, as the fast path does), while binary_commit= is the commit the installed BYTES
+    # are a build of - the release's source commit, which differs from commit= exactly when the release covers
+    # a later scripts-only tree. record_expected= is what was proved against the staged binary BEFORE the
+    # swap, kept in the record so a reader can see the proof and not only its outcome. A malformed id is
+    # named in a *_why= line rather than substituted with a plausible one.
+    if [ -n "${BINARY_ID_WHY:-}" ]; then binary_commit_said=unknown; else binary_commit_said="${BINARY_SOURCE_COMMIT:-${BINARY_COMMIT:-$COMMIT}}"; fi
+    {
+      printf 'binary_source=%s\nbinary_release=%s\nbinary_commit=%s\n' \
+        "${BINARY_PROVENANCE:-prebuilt-release}" "$BINARY_RELEASE" "$binary_commit_said"
+      [ -z "${BINARY_ID_WHY:-}" ] || printf 'binary_id_why=%s\n' "$BINARY_ID_WHY"
+      printf 'binary_source_commit=%s\n' "$binary_commit_said"
+      printf 'record_expected=%s\n' "$record_expected"
+      [ -z "${record_id_why:-}" ] || printf 'record_id_why=%s\n' "$record_id_why"
+    } >> "$record_tmp" || fail "node installed, but the binary source lines could not be written"
   fi
   # Appended as its own line, only when this commit is a release: a command substitution would strip the
   # newline and leave `reason=` and `release=` sharing a line, which no reader parses.
@@ -2017,9 +2589,17 @@ record_installed() {
   local recorded_commit
   recorded_commit="$(sed -n 's/^commit=//p' "$INSTALL_DIR/installed.txt" 2>/dev/null | head -1)"
   case "$recorded_commit" in
-    ''|unknown) fail "installed.txt would record commit=unknown; refusing to write a record no check can use" ;;
+    # RECORDED, NOT REFUSED (review 27/11): this step is reached AFTER the swap and deploy.sh's own rule is a
+    # refusal BEFORE it and a recorded problem after it - a fail here leaves the new bytes running under the
+    # interim record, the state that rule exists to prevent. The why is already on the record (record_id_why)
+    # from the non-40-hex path above; this line names the consequence for a reader.
+    ''|unknown) post_swap_problem "recording: installed.txt names commit=unknown, which a staleness check reads as nothing to do" ;;
   esac
 }
+# EXPORTED: upgrade.sh runs as a CHILD process (bash "$UPGRADE") and its staging path calls this writer,
+# so "the same writer as the live path" is only true when the child inherits it. Without this the staging path
+# staged the program and then died on "record_installed: command not found".
+export -f record_installed
 
 # Record what is installed HERE, not only at the end. Every fact this record names - the exact commit, the
 # binary hash, the sentinel hash, the install directory - is already true at this point, and the steps that
@@ -2137,11 +2717,11 @@ elif [ ! -f "$SENTINEL_CONFIG/sentinel/stop" ]; then
   if [ -n "$WATCHER_SUPERVISOR" ]; then
     echo "deploy: starting the sentinel through its unit: $WATCHER_COMMAND"
     env -u WA_DEPLOY_ROOT -u WA_DEPLOY_PIN -u WA_DEPLOY_PIN_DIR -u WA_DEPLOY_BUILD_TARGET \
-      -u WA_CODEMODE_TARGET_DIR WA_SENTINEL_SUPERVISOR="$WATCHER_SUPERVISOR" \
+      -u WA_CODEMODE_TARGET_DIR WA_SENTINEL_SUPERVISOR="$WATCHER_SUPERVISOR" WA_INSTALL_DIR="$INSTALL_DIR" \
       "$INSTALL_DIR/$SENTINEL_NAME" start || fail_installed "node installed, but the sentinel would not start" "$WATCHER_COMMAND"
   else
     env -u WA_DEPLOY_ROOT -u WA_DEPLOY_PIN -u WA_DEPLOY_PIN_DIR -u WA_DEPLOY_BUILD_TARGET \
-      -u WA_CODEMODE_TARGET_DIR "$INSTALL_DIR/$SENTINEL_NAME" start || fail_installed "node installed, but the sentinel would not start" "$WATCHER_COMMAND"
+      -u WA_CODEMODE_TARGET_DIR WA_INSTALL_DIR="$INSTALL_DIR" "$INSTALL_DIR/$SENTINEL_NAME" start || fail_installed "node installed, but the sentinel would not start" "$WATCHER_COMMAND"
   fi
   SENTINEL_NEW_PID=""
   for _ in $(seq 1 50); do
@@ -2223,6 +2803,7 @@ ship_file "$ROOT/scripts/lib/turn-guard.sh" "$INSTALL_DIR/scripts/lib/turn-guard
 ship_file "$ROOT/scripts/lib/build-status.sh" "$INSTALL_DIR/scripts/lib/build-status.sh" "scripts/lib/build-status.sh beside deploy.sh"
 ship_file "$ROOT/scripts/lib/deploy-lock.sh" "$INSTALL_DIR/scripts/lib/deploy-lock.sh" "scripts/lib/deploy-lock.sh beside deploy.sh (the build lock a dead holder cannot block)"
 ship_file "$ROOT/scripts/lib/deploy-signal.sh" "$INSTALL_DIR/scripts/lib/deploy-signal.sh" "scripts/lib/deploy-signal.sh beside deploy.sh (the deploy-pending signal)"
+ship_file "$ROOT/scripts/lib/deploy-alive.sh" "$INSTALL_DIR/scripts/lib/deploy-alive.sh" "scripts/lib/deploy-alive.sh beside deploy.sh (the deploy runs for minutes before it writes the deploy-pending signal)"
 # ...and the unit a deploy installs when the machine has nothing outside owning the watcher: the NEXT deploy
 # runs the copy beside the binary, and without this file the branch that gives a fresh install a supervisor
 # would quietly fall back to the path that cannot start one.
@@ -2238,11 +2819,22 @@ ship_file "$ROOT/scripts/lib/runtime-binding.sh" "$INSTALL_DIR/scripts/lib/runti
 ship_file "$ROOT/scripts/lib/node-runtime.sh" "$INSTALL_DIR/scripts/lib/node-runtime.sh" "scripts/lib/node-runtime.sh beside deploy.sh (which node, and a named refusal when there is none)"
 
 ship_file "$ROOT/scripts/lib/deploy-components.sh" "$INSTALL_DIR/scripts/lib/deploy-components.sh" "scripts/lib/deploy-components.sh beside deploy.sh"
+ship_file "$ROOT/scripts/lib/release-completeness.sh" "$INSTALL_DIR/scripts/lib/release-completeness.sh" "scripts/lib/release-completeness.sh beside deploy.sh (the question about a published components bundle, asked before anything is touched)"
 # ...and the node-binary resolver, for the same reason the component lib is shipped: `request deploy` runs the
 # INSTALLED copy of this script, and a copy with no resolver beside it does not refuse - it notes "no
 # node-binaries helper" and builds the tree, which is the one thing a node without a toolchain (openclaw, 2
 # cores, no disk for ~600 crates) cannot do. Measured 06/11: the prebuilt path was reached only from the tree.
 ship_file "$ROOT/scripts/lib/node-binaries.sh" "$INSTALL_DIR/scripts/lib/node-binaries.sh" "scripts/lib/node-binaries.sh beside deploy.sh"
+# ...and the shared transfer both resolvers source (scripts/lib/download-asset.sh). The installed copy is what
+# the sentinel runs: without this line a tree-less node refuses every asset by name
+# (node_download_lib_missing / component_download_lib_missing) - correct, and useless for installing.
+ship_file "$ROOT/scripts/lib/download-asset.sh" "$INSTALL_DIR/scripts/lib/download-asset.sh" "scripts/lib/download-asset.sh beside deploy.sh (the one asset transfer)"
+# ...AND THE LIB THE SHIPPED VERIFIER READS (24/11). scripts/verify-install.sh looks for
+# scripts/lib/health-wakes.sh BESIDE ITSELF to judge the self-wake loop, and a deploy shipped the verifier
+# without it - so on every installed node that check said `scripts/lib/health-wakes.sh is missing from this
+# tree` and the loop was never actually judged (measured in the covering-release row; it would have been
+# skipped on work the same way). One line, and the verifier can answer.
+ship_file "$ROOT/scripts/lib/health-wakes.sh" "$INSTALL_DIR/scripts/lib/health-wakes.sh" "scripts/lib/health-wakes.sh beside the verifier that reads it (the self-wake loop check)"
 # ...and the glibc floor, which both deploy.sh and upgrade.sh source (scripts/lib/glibc-floor.sh): an
 # installed copy that cannot measure the artifact's floor against this host's libc is the copy that would
 # install a binary the node cannot start.
@@ -2279,7 +2871,8 @@ ship_file "$ROOT/scripts/check-disk-floor.sh" "$INSTALL_DIR/scripts/check-disk-f
 ship_file "$ROOT/scripts/lib/proc-use.mjs" "$INSTALL_DIR/scripts/lib/proc-use.mjs" "the reclaim pass's process evidence"
 ship_file "$ROOT/components.lock" "$INSTALL_DIR/components.lock" "components.lock beside deploy.sh (the pins this install verified)"
 ship_file "$ROOT/scripts/codemode-build.mjs" "$INSTALL_DIR/scripts/codemode-build.mjs" "offline native shipping build contract"
-ship_file "$ROOT/scripts/check-graph-component.lua" "$INSTALL_DIR/scripts/check-graph-component.lua" "the graph component proof the deploy runs"
+ship_file "$ROOT/scripts/check-component-proof.lua" "$INSTALL_DIR/scripts/check-component-proof.lua" "the component proof the deploy runs"
+ship_file "$ROOT/scripts/check-graph-component.lua" "$INSTALL_DIR/scripts/check-graph-component.lua" "the graph component answer check an operator (and scripts/test-deploy-component-proof.lua) can run"
 ship_file "$ROOT/scripts/check-embedded-runtime.lua" "$INSTALL_DIR/scripts/check-embedded-runtime.lua" "embedded source and native asset readiness checker"
 ship_file "$ROOT/scripts/verify-install.sh" "$INSTALL_DIR/scripts/verify-install.sh" "installation verifier"
 ship_file "$ROOT/scripts/sentinel-install-proof.mjs" "$INSTALL_DIR/scripts/sentinel-install-proof.mjs" "request-bound installation proof"
@@ -2404,7 +2997,8 @@ if [ -d "$ROOT/jobs" ] && [ -d "$ROOT/scripts" ]; then
       echo "deploy: job $JOB_NAME unchanged"
       continue
     fi
-    if "$INSTALL_DIR/$SENTINEL_NAME" job put "$INSTALL_DIR/scripts/$JOB_NAME.job.json" >/dev/null 2>&1; then
+    # The sentinel is told which install it is (Fable 01/12, foreign_home): it acts only on the home it is installed in.
+    if WA_INSTALL_DIR="$INSTALL_DIR" "$INSTALL_DIR/$SENTINEL_NAME" job put "$INSTALL_DIR/scripts/$JOB_NAME.job.json" >/dev/null 2>&1; then
       PIPELINE=$((PIPELINE + 1))
       # The store disables a job whose definition changed, and that is deliberate: editing invalidates
       # approval. So the deploy must not quietly re-enable it from the file - the operator's checkbox is the
@@ -2485,7 +3079,8 @@ esac
 echo "deploy: /health -> $(curl -s -m 5 "http://127.0.0.1:$PORT/health" | head -c 260)"
 if [ -n "$EXPECTED_SHA" ]; then
   [ "$(git rev-parse HEAD)" = "$EXPECTED_SHA" ] && [ -z "$(git status --porcelain)" ] \
-    && [ "$(git ls-remote origin refs/heads/main | awk '{print $1}')" = "$EXPECTED_SHA" ] \
+    && { REMOTE_MAIN_NOW="$(git ls-remote origin refs/heads/main | awk '{print $1}')"; [ "$REMOTE_MAIN_NOW" = "$EXPECTED_SHA" ] \
+         || { git fetch -q origin 2>/dev/null; git merge-base --is-ancestor "$EXPECTED_SHA" "$REMOTE_MAIN_NOW" 2>/dev/null; }; } \
     || fail "source changed before final installation record"
 fi
 PROOF_NODE_SCRIPT="$ROOT/scripts/sentinel-install-proof.mjs"; PROOF_NODE_ROOT="$ROOT"; PROOF_NODE_INSTALL="$INSTALL_DIR"
@@ -2502,6 +3097,14 @@ fi
 if [ -f "$ROOT/scripts/lib/seeded-agents-md.sh" ]; then
   . "$ROOT/scripts/lib/seeded-agents-md.sh"
   retire_seeded_agents_md "$SENTINEL_CONFIG" "$ROOT/scripts/lib/seeded-agents-md.sha256" || true
+fi
+if [ "$POST_SWAP_PROBLEMS" -gt 0 ]; then
+  # The install happened; the problems are named in the record and in this result, and the exit code says
+  # the difference between "installed cleanly" and "installed, with N things wrong".
+  record_post_swap_problems
+  record_installed_with_problems
+  echo "deploy: INSTALLED WITH $POST_SWAP_PROBLEMS PROBLEM(S) - the node runs $COMMIT and installed.txt records each one as post_swap_problem=: $POST_SWAP_LOG" >&2
+  exit 3
 fi
 write_result true "installed $COMMIT; watcher ${SENTINEL_NEW_PID:-${SENTINEL_WATCH_PID:-none}}"
 wa_phase ""

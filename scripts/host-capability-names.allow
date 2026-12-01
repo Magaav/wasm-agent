@@ -1,0 +1,51 @@
+# The exceptions scripts/test-host-capability-names.lua grants, one access per line:
+#
+#     <path under lua/>   <capability name | host[] | host>   <why, in one line>
+#
+# A line's third column is the whole point: an entry without a reason is refused by the check itself
+# (host_capability_allow_reason_missing), and so is an entry that names an access the file no longer
+# has (host_capability_allow_stale), so this list stays a record of real exceptions and cannot rot
+# into a blanket exemption. `host[]` covers `host[expr]`, a name no text scan can resolve; `host`
+# covers a file that rebinds `host` (host_capability_host_shadowed).
+#
+# Lines starting with # and blank lines are ignored.
+
+# ---- a name reached through a resolver: the name is a parameter, the literals are the file's own
+lua/core/cli_input.lua      host[]        host_fn(name) asks whether an input_* capability is present; the names are this file's literals
+lua/core/event_ledger.lua   host[]        sql(method, ...) is this file's ledger wrapper; its exec/query aliases pass "sql_exec"/"sql_query"
+lua/core/orchestrator.lua   host[]        sql(kind, ...) is this file's ledger wrapper; its exec/query aliases pass "sql_exec"/"sql_query"
+lua/core/provider.lua       host[]        serving_sql(verb, ...) is the availability ledger's call; it gets 'sql_exec' or 'sql_query'
+lua/core/selfloop.lua       host[]        sql(method, ...) is this file's ledger wrapper; its exec/query aliases pass "sql_exec"/"sql_query"
+lua/core/state.lua          host[]        sql_once(verb, ...) is the selection store's one call; it gets 'sql_exec' or 'sql_query'
+lua/core/steering.lua       host[]        sql(method, ...) is this file's ledger wrapper; its exec/query aliases pass 'sql_exec'/'sql_query'
+lua/core/telemetry.lua      host[]        attempt(method, ...) is the spool's only host call; it gets "sql_query" or "sql_exec"
+lua/core/turn_journal.lua   host[]        sql(method, ...) is this file's ledger wrapper; its exec/query aliases pass "sql_exec"/"sql_query"
+lua/core/users.lua          host[]        sql(method, ...) refuses first when host[method] is absent, then calls it with "sql_exec"/"sql_query"
+
+lua/core/sql_answer.lua    host[]        run(method, ...) is the one shared ledger call; its callers pass "sql_exec" or "sql_query"
+lua/core/provider_component.lua host[]    host[M.CAPABILITY] is the provider component's capability ('provider'), registered when the component loads, not a host row
+lua/core/canaries/serving.lua host[]      host[tool] answers a canary through the node's own capability of that name; the tool names are the canary list's literals
+
+# ---- a value Lua keeps on the shared host table, not a capability
+lua/core/codemode.lua       pending_scope a script's scope hash, published on the host table (the one object every module instance shares) for agent.lua's stop closer
+lua/core/agent.lua          pending_scope reads codemode.lua's published scope hash; nil when no script ran, and the type check skips it
+
+# ---- a door no binary registers yet, probed and passed over by a type check
+lua/core/canaries/serving.lua canary_ask  the serving door a node may register; absent today, so ask() falls through to the routed and local paths by its type check
+
+# ---- a name that comes from a table the product declares, and is therefore checked where it is written
+lua/core/canaries/guard.lua host[]        host[name] over M.FORBIDDEN, this file's own list of the two send capabilities it stubs and restores
+lua/core/graph.lua          host[]        call(name, ...) dispatches the graph_* capabilities; capability(name) refuses an absent one by name
+lua/core/mcp.lua            host[]        host[cap] where cap is a key of this file's NATIVE_CAPS literal table
+lua/core/tools.lua          host[]        host[name] for the email_send / email_send_status tools, both declared as literals in this file
+lua/core/whatsapp.lua       host[]        host[tool.capability] over the account tool table's whatsapp_* rows; an absent one is named, not silent
+
+# ---- a file that rebinds `host`, so its host.* names cannot be judged by a text scan
+lua/core/provider.lua       host          a provider's upstream HOST NAME is a local called `host` here (attribution_rule), a URL, not the capability table
+
+# ---- a name this native registry does not have, called on purpose and guarded by type()
+lua/core/model_gateway.lua  model_gateway the component's capability is not wired yet (docs/MODEL-GATEWAY.md); type() guards it and answers component_capability_missing
+lua/core/platform.lua       local_tz      a kernel/guest call, not a native capability (docs/KERNEL.md, "the node's own zone"); type() guards it
+lua/core/provider.lua       bus_publish   the bus is a component guest call (docs/BUS.md), absent on the native registry; guarded by `if host.bus_publish then`
+lua/core/run_failure.lua    bus_publish   the bus is a component guest call (docs/BUS.md), absent on the native registry; guarded by `if host.bus_publish then`
+lua/core/update_banner.lua  bus_publish   the bus is a component guest call (docs/BUS.md), absent on the native registry; guarded by `if host.bus_publish then`

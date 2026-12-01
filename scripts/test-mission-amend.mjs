@@ -175,6 +175,14 @@ function waitFor(predicate, label, timeout = 120000) {
   });
 }
 
+// One WRITE to this fixture's own scratch store, for the row a node loses: the subject
+// here is what mission.sh answers when the node's record is there and when it is not, and that record is this
+// file's own (DB is inside WORK, checked against the operator's home above).
+function exec(sql, ...params) {
+  const db = new DatabaseSync(DB);
+  try { return db.prepare(sql).run(...params); } finally { db.close(); }
+}
+
 // One read of the node's own store, retried: the worker process writes it while this fixture reads it.
 function query(sql, ...params) {
   const deadline = Date.now() + 30000;
@@ -202,12 +210,34 @@ function steerState(session) {
 // Only pids this file started are ever signalled, and only while their cmdline still names this fixture's
 // scratch directory (FACTORY rule 17: never by name pattern, and never a number the kernel reused).
 let ownPids = [];
+// OURS is a process whose cmdline, cwd OR environment names this fixture's scratch directory. Measured 30/11: the
+// factory-shaped worker runs as plain `wa chat --once priority: 1 ...` (by name, through the shim), so its cmdline
+// never names WORK and a cmdline-only check left it running - 12 of them on avell, ppid 1, up to 6.7 h old, each
+// with its scratch home deleted under it. The descendants of our pids are collected too, so a worker whose pid was
+// never recorded (a failure before the check that records it) still goes with the fixture.
+function ownsFixture(pid) {
+  const read = file => { try { return fs.readFileSync(`/proc/${pid}/${file}`, 'utf8'); } catch { return ''; } };
+  let cwd = ''; try { cwd = fs.readlinkSync(`/proc/${pid}/cwd`); } catch {}
+  return read('cmdline').includes(WORK) || cwd.startsWith(WORK) || read('environ').split('\0').some(entry => entry.includes(WORK));
+}
+function descendants(pid, seen = new Set()) {
+  let tasks = []; try { tasks = fs.readdirSync(`/proc/${pid}/task`); } catch { return seen; }
+  for (const task of tasks) {
+    let list = ''; try { list = fs.readFileSync(`/proc/${pid}/task/${task}/children`, 'utf8'); } catch {}
+    for (const child of list.trim().split(/\s+/).map(Number).filter(n => Number.isInteger(n) && n > 0)) {
+      if (!seen.has(child)) { seen.add(child); descendants(child, seen); }
+    }
+  }
+  return seen;
+}
 function killOwn() {
+  const all = new Set();
   for (const pid of ownPids) {
     if (!Number.isInteger(pid) || pid <= 0) continue;
-    let cmd = '';
-    try { cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' '); } catch { continue; }
-    if (!cmd.includes(WORK)) continue;
+    all.add(pid); descendants(pid, all);
+  }
+  for (const pid of all) {
+    if (pid === process.pid || !ownsFixture(pid)) continue;
     try { process.kill(pid, 'SIGTERM'); } catch {}
   }
 }
@@ -434,6 +464,134 @@ try {
     oldBoundary.filter(message => message.role === 'user' && String(message.content || '').includes(stamp4)).length === 1,
     JSON.stringify(oldBoundary).slice(-700));
 
+
+  // ---- 8. THE MISSION THE FACTORY LAUNCHES, AMENDED DURING ITS FIRST TURN (23/11)
+  // Measured 23/11 07:55Z on speed-board-gets-a-binary: amend answered "no session of this mission is running or
+  // recorded" for a worker that was running (pid 2586090, `wa chat --once priority: 1 ...` under run.sh). The
+  // shape below is the factory's own, taken from ~/Work/missions/launch.sh + start.sh: run.sh cds to the MISSION
+  // DIR and runs ONE `wa chat --once "$(cat prompt.md)"`, prompt.md's first line is a priority line (so the
+  // node's session title is "priority: 1", which singles out no mission), there is no run.lock, and err.log
+  // gains its "wa: session <id> ok" line only when the turn ENDS. A systemd unit starts run.sh with the
+  // operator's home as its cwd, which is why it cds itself; nothing else here is invented.
+  const factory = path.join(MISSIONS, 'factoryfirst');
+  fs.mkdirSync(path.join(factory, 'wt'), {recursive: true});
+  const factoryBrief = 'priority: 1\n\n# factoryfirst: the factory writes this prompt\n\nDo the work.\n';
+  fs.writeFileSync(path.join(factory, 'brief.md'), factoryBrief);
+  fs.writeFileSync(path.join(factory, 'prompt.md'), factoryBrief);
+  const shim = path.join(WORK, 'shim');
+  fs.mkdirSync(shim, {recursive: true});
+  fs.symlinkSync(BIN, path.join(shim, 'wa'));
+  const factoryEnv = {...ENV, PATH: shim + path.delimiter + ENV.PATH};   // run.sh calls `wa` by name, as launch.sh's does
+  fs.writeFileSync(path.join(factory, 'run.sh'),
+    '#!/bin/bash\n'
+    + `M=${factory}; cd $M || exit 1\n`
+    + 'wa chat --once "$(cat $M/prompt.md)" >> $M/out.log 2>> $M/err.log\n'
+    + 'rc=$?\n'
+    + 'echo "rc=$rc" > $M/done\n');
+  fs.chmodSync(path.join(factory, 'run.sh'), 0o755);
+  const factoryIndex = requests.length;
+  const releaseFactory = holdNext(factoryIndex);
+  const factoryRun = spawn('bash', [path.join(factory, 'run.sh')],
+    {cwd: HOME, env: factoryEnv, stdio: ['ignore', 'pipe', 'pipe']});
+  ownPids.push(factoryRun.pid);
+  let factoryErr = '';
+  factoryRun.stderr.on('data', chunk => { factoryErr += String(chunk); });
+  const factoryEnded = new Promise(resolve => factoryRun.on('close', code => resolve(code)));
+  await waitFor(() => requests.length > factoryIndex, "the factory-shaped worker's first model request");
+  const workerPid = await waitFor(() => {
+    const list = fs.readFileSync(`/proc/${factoryRun.pid}/task/${factoryRun.pid}/children`, 'utf8').trim();
+    const pid = Number(list.split(/\s+/)[0]);
+    return Number.isInteger(pid) && pid > 0 ? pid : null;
+  }, 'the process run.sh started');
+  ownPids.push(workerPid);
+  const presence = await waitFor(() => {
+    const rows = query('SELECT session_id, pid FROM session_presence WHERE pid=?', workerPid);
+    return rows.length ? {session: String(rows[0].session_id), pid: Number(rows[0].pid)} : null;
+  }, "the node's presence row for the running worker");
+  check('the factory-shaped worker is a real run the node records as in flight, served by the process run.sh started',
+    new RegExp(`^${presence.session}$`).test(presence.session) && presence.pid === workerPid, JSON.stringify(presence));
+  check('nothing on disk names its session during the first turn: no run.lock, and no session line in err.log',
+    !fs.existsSync(path.join(factory, 'run.lock'))
+      && !/wa: session [0-9a-f-]{36} /.test(read(path.join(factory, 'err.log'))),
+    `${read(path.join(factory, 'run.lock'))} | ${read(path.join(factory, 'err.log')).slice(-300)}`);
+  const noteF1 = 'The factory-launched mission takes a change during its first turn.';
+  const noteF1File = path.join(WORK, 'note-factory1.txt');
+  fs.writeFileSync(noteF1File, noteF1 + '\n');
+  const f1 = mission('amend', 'factoryfirst', noteF1File);
+  const stampF1 = (f1.stdout.match(/amendment (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)/) || [])[1];
+  check("amend finds the factory-launched worker in its FIRST turn, from the node's own presence row",
+    f1.status === 0 && /queued for run/.test(f1.stdout) && f1.stdout.includes(presence.session),
+    `${f1.status} ${f1.stdout}${f1.stderr}`);
+  check('and it names the receipt the node accepted, so it is a delivery and not a claim',
+    Boolean(stampF1) && /receipt [0-9a-f-]{36}/.test(f1.stdout) && /the node says queued/.test(f1.stdout), f1.stdout);
+
+  // ---- 9. A NODE STORE THAT CANNOT BE READ IS "CANNOT BE TOLD", NOT "NO SESSION" (23/11)
+  // The other half of the 07:55Z shape: the read itself does not answer (a store being repaired, busy, or
+  // replaced). The read is retried first (MISSION_PRESENCE_READ_TRIES bounds it here), and when it still cannot be
+  // made the refusal carries the store, what sqlite answered, and how many times it asked - and it names the
+  // worker this script can still see with no store at all, so the operator is not told a mission is idle.
+  const emptyNode = path.join(WORK, 'node-without-a-store');
+  fs.mkdirSync(emptyNode, {recursive: true});
+  const noteF2 = 'A change while the node store cannot be read.';
+  const noteF2File = path.join(WORK, 'note-factory2.txt');
+  fs.writeFileSync(noteF2File, noteF2 + '\n');
+  const f2 = spawnSync('bash', [path.join(REPO, 'scripts', 'mission.sh'), 'amend', 'factoryfirst', noteF2File],
+    {cwd: REPO, env: {...ENV, MISSION_NODE_HOME: emptyNode, MISSION_PRESENCE_READ_TRIES: '2'},
+      encoding: 'utf8', timeout: 120000, stdio: ['ignore', 'pipe', 'pipe']});
+  // the refusal names the amendment by its stamp ("<stamp> is in <brief> and is not appended twice"), which is the
+  // same record the retry below reads, so the stamp is taken from there.
+  const stampF2 = (f2.stdout.match(/mission: (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) is in /) || [])[1];
+  check('a node store that cannot be read is never reported as "no session of this mission is running or recorded"',
+    f2.status === 1 && !/no session of this mission is running or recorded/.test(f2.stdout),
+    `${f2.status} ${f2.stdout}${f2.stderr}`);
+  check('the refusal carries the store it could not read and how many times it asked',
+    /memory\.db is missing or unreadable, after 2 attempt\(s\)/.test(f2.stdout), f2.stdout);
+  check('and it names the worker it can see without any store, so nobody is told this mission is idle',
+    new RegExp(`a worker IS working in .*\\(pid ${workerPid}: wa chat`).test(f2.stdout), f2.stdout);
+  check('nothing is delivered, and the text is in the brief under its stamp',
+    /nothing was delivered/.test(f2.stdout) && Boolean(stampF2)
+      && fs.readFileSync(path.join(factory, 'brief.md'), 'utf8').includes(`## Amendment ${stampF2} (from the planner)`));
+  check('amend.log records the attempt as undelivered, with the reason as its detail',
+    / undelivered - - cannot_tell_session/.test(read(path.join(factory, 'amend.log'))), read(path.join(factory, 'amend.log')));
+
+  // ---- 10. THE SAME COMMAND DELIVERS THAT SAME STAMP ONCE THE NODE ANSWERS AGAIN - not a second amendment
+  const f3 = mission('amend', 'factoryfirst', noteF2File);
+  check('once the node answers, the same command delivers that same stamp, not a second one',
+    f3.status === 0 && f3.stdout.includes(stampF2) && /without appending it again/.test(f3.stdout)
+      && /queued for run/.test(f3.stdout),
+    `${f3.status} ${f3.stdout}${f3.stderr}`);
+  check('and it is in the brief once, under one heading',
+    fs.readFileSync(path.join(factory, 'brief.md'), 'utf8').split(`## Amendment ${stampF2} (from the planner)`).length === 2,
+    fs.readFileSync(path.join(factory, 'brief.md'), 'utf8').slice(-400));
+
+  // ---- 11. THE WORKER IS THERE AND THE NODE'S ROW FOR IT IS GONE (23/11)
+  // The 07:55Z answer's other candidate: the session of a live worker is named by ONE record, the node's
+  // session_presence row, and (measured above) that row is the only thing on this node that ties a session to this
+  // mission's directory - the title is "priority: 1" for every brief that starts with a priority line. When the
+  // row is gone, nothing can honestly name the session, and the old code printed "no session of this mission is
+  // running or recorded" for a worker the operator could see in ps. The refusal must instead name the WORKER THE
+  // SCRIPT CAN SEE, its pid, and why no session is named. The row is deleted from this fixture's own store, which
+  // is exactly how a node that lost it looks; nothing else about the run changes (the node still says it is in
+  // flight - that is a different table).
+  exec('delete from session_presence where pid=?', workerPid);
+  const noteF3 = 'A third change, while the node has lost the row that names the worker.';
+  const noteF3File = path.join(WORK, 'note-factory3.txt');
+  fs.writeFileSync(noteF3File, noteF3 + '\n');
+  const f4 = mission('amend', 'factoryfirst', noteF3File);
+  check('a live worker the node records no session for is NOT reported as "no session ... running or recorded"',
+    f4.status === 1 && !/no session of this mission is running or recorded/.test(f4.stdout),
+    `${f4.status} ${f4.stdout}${f4.stderr}`);
+  check('the refusal names the worker this script can see, with its pid, so the operator knows something runs',
+    new RegExp(`a worker IS working in .*\\(pid ${workerPid}: wa chat`).test(f4.stdout), f4.stdout);
+  check('and it says why the node names no session for it',
+    /mission: why: the node records no session for that process/.test(f4.stdout), f4.stdout);
+  check('nothing is delivered to a session it cannot name, and amend.log keeps the attempt with its reason',
+    /nothing was delivered/.test(f4.stdout)
+      && (/ undelivered - - cannot_tell_session/g.test(read(path.join(factory, 'amend.log')))));
+  releaseFactory();
+  const factoryCode = await factoryEnded;
+  check('the factory-shaped worker finished the turn it was given', factoryCode === 0, `${factoryCode} ${factoryErr.slice(-400)}`);
+
   console.log(`mission amend: ${passed} checks passed`);
 } catch (error) {
   console.error(`mission amend: FAILED after ${passed} checks: ${error.message}`);
@@ -443,6 +601,11 @@ try {
 } finally {
   server.close();
   killOwn();
+  // Nothing of the fixture outlives it (30/11: the factory-shaped worker did, 12 times over).
+  await new Promise(resolve => setTimeout(resolve, 1500));
+  const left = fs.readdirSync('/proc').map(Number).filter(pid => Number.isInteger(pid) && pid > 0 && pid !== process.pid && ownsFixture(pid));
+  if (left.length) { console.error('FAIL the fixture left processes running: ' + left.join(' ')); process.exitCode = 1; for (const pid of left) { try { process.kill(pid, 'SIGKILL'); } catch {} } }
+  else console.log('ok - nothing of the fixture is left running');
   if (process.exitCode && KEEP_FAILED) console.error('fixture kept for diagnosis: ' + WORK);
   else fs.rmSync(WORK, {recursive: true, force: true});
 }

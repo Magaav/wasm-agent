@@ -7,6 +7,8 @@ edition = "2021"
 # the split - nothing below it needs it and nothing in it needs the host - so a UI change rebuilds it
 # and the binary, and nothing else.
 [dependencies]
+# Cell widths and the link/path detector, one owner (29/11).
+wa-text = { path = "../wa-text" }
 wa-host-support = { path = "../wa-host-support" }
 # The row's *decision* (parsers, tail, stall rule, row text) for a long tool call: a leaf with one
 # dependency, shared with `wa-capabilities` (which feeds it the operation's tail) and pinned against
@@ -14,6 +16,9 @@ wa-host-support = { path = "../wa-host-support" }
 wa-tool-progress = { path = "../wa-tool-progress" }
 serde_json = "1"
 base64 = "0.23"
+# The wire to the node (`src/session.rs`, `src/bin/wa-term.rs`). A leaf with two dependencies, so the
+# node can keep speaking it after it stops linking this crate.
+wa-term-proto = { path = "../wa-term-proto" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

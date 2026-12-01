@@ -20,8 +20,8 @@
 --     ownership (owner, owner_boot, owner_process_id, session), the launch directory (cwd, cwd_requested,
 --     cwd_source, effective_cwd), containment and priority (containment, cpu_priority), cleanup
 --     bookkeeping (cleanup, cleanup_budget_ms), duplicate state (state, status, process_exit_code,
---     process_exit_elapsed_ms, settled, promoted, adopted, overdue, output_streams_closed) and the
---     record's own file paths (stdout_path, stderr_path - the peer's layout, on a remote call).
+--     process_exit_elapsed_ms, promoted, adopted, overdue, output_streams_closed) and the record's own
+--     file paths (stdout_path, stderr_path - the peer's layout, on a remote call).
 -- A result that is not a command envelope (no stdout and no code - a transport refusal, an admission
 -- refusal, a `{state:"pending"}` handle) is passed through UNTOUCHED: unknown is not empty, and a shape
 -- this module does not recognise is not one it may rewrite.
@@ -32,6 +32,13 @@ M.KEEP = {
   operation_id = true, timeout_ms = true,
   stdout_truncated = true, stderr_truncated = true, output_truncated = true, output_complete = true,
   stdout_elided_bytes = true, stderr_elided_bytes = true, stdout_bytes = true, stderr_bytes = true,
+  -- WHERE IT RAN (mission remote-bash-runs-in-the-project, and point C of the bash contract): on a peer call
+  -- this is the one fact a caller cannot infer - the session's own directory is on ANOTHER machine - and
+  -- effective_cwd is the name the contract promised. cwd_source says WHICH rule chose it (explicit,
+  -- session_workspace, session_run, node, project_map, project_path), and cwd_note is the sentence a caller
+  -- acts on when the peer had no copy of the project. The local answer grows by the two short keys only;
+  -- scripts/test-peer-project-cwd.lua measures the bytes on both paths.
+  effective_cwd = true, cwd_source = true, cwd_note = true,
   -- Hints and refusals, which are what a caller acts on: the pointer to the omitted body, the Windows
   -- staged-script note ($0 is the file path), and the words every refusal carries.
   output_hint = true, staged_script_note = true,
@@ -44,6 +51,19 @@ M.KEEP = {
   -- (the watcher delivers the cards to the view instead), so the model's own answer never grows one.
   changes = true,
   blocked_by = true, blocked_reason = true, denied_by = true, permission = true,
+  -- WHY IT NEVER RAN (added 23/11, found by the mission slim-settled-handle's own narrowed run): a call
+  -- that timed out in the node's QUEUE is not a command that failed - `queue_state: "timed_out"` with
+  -- `queue_waited_ms` is the difference between "it ran and broke" and "it never started", and
+  -- `blocked_on` (kind, lock path, holder pid) is what a parked operation was waiting for
+  -- (rust/wa-operation/src/lib.rs, blocked.rs). Both producers drop them today, so a script that read the
+  -- queue's own name off a direct call lost it too (scripts/test-codemode-queue-timeout.lua, check 7).
+  -- Absent in the normal case, so the family costs nothing until a caller needs it.
+  queue_state = true, queue_waited_ms = true, blocked_on = true, blocked_note = true,
+  -- `settled`: whether the work ENDED. On a failed entry it is the difference between a settled failure
+  -- and an outcome nobody knows ("unknown is not yes", and scripts/test-codemode-queue-timeout.lua holds
+  -- the pair `ok:false, settled:true`). On a running one it is the live-wait fact a pending handle already
+  -- carries, so the word means the same thing in both shapes.
+  settled = true,
 }
 
 -- One command's envelope: the streams or an exit code. Every other shape is somebody else's answer.
@@ -97,18 +117,55 @@ function M.slim(value, args)
   if not envelope(value) then return value end
   local out = {}
   for key, item in pairs(value) do if M.KEEP[key] then out[key] = item end end
+  -- ONE NAME FOR THE EXIT (refusals-that-help (j)). KEEP keeps `code` and drops `process_exit_code` as a
+  -- duplicate of it, but a PEER's bash answer carries only `process_exit_code` - so on the remote path the
+  -- exit was dropped while the same command run here kept it, and a command that exited 1 reached the
+  -- caller as a success. The fact is kept under the one name KEEP declares for it.
+  if out.code == nil and type(value.process_exit_code) == 'number' then out.code = value.process_exit_code end
   local said = type(args) == 'table' and M.rg_replace(args.command) or nil
   if said then out.note = out.note and (out.note .. ' ' .. said) or said end
   return out
+end
+
+-- WHICH MACHINE ANSWERED, WHEN IT IS THIS ONE (mission slim-settled-handle, item 3). A peer's answer
+-- names its node and a local one named nothing, so "which machine ran this" was answered by an ABSENT
+-- field - an inference, and the first thing a compacted context loses. `write` and `edit` already
+-- carry it on this node (mission write-names-its-node, lua/core/tools.lua `on_this_node`); this is the
+-- same fact for a command, and the same measured trade: `,"node":"avell"` is 15 bytes on a 261-byte
+-- direct answer (+5.7%; 12 bytes in a checkout whose directory is `wt`), against a round spent finding
+-- out where a command ran. Read once per process - the name does not change inside a session - and
+-- absent when it cannot be read, because a receipt never invents a node.
+--
+-- Only the answer to a LOCAL `bash` call gets it, decided by the call: a peer's answer keeps its own
+-- node and is never relabelled, and a shape that is not a command envelope is still passed through
+-- untouched - a refusal, a pending handle and a read page keep exactly the fields they had.
+local function this_node()
+  if M.NODE ~= nil then return M.NODE or nil end
+  local ok, name = pcall(function() return dofile('lua/core/nodes.lua').node_name() end)
+  M.NODE = (ok and type(name) == 'string' and name ~= '') and name or false
+  return M.NODE or nil
 end
 
 -- Which answer is a command's, decided by the call that asked for it, never by the answer's own text:
 -- `bash` here, and a peer's `bash` through `remote` - one call or an entry of a read-only batch.
 -- A peer that predates this shape answers fat; the caller slims it, so an old node costs the caller
 -- nothing new and the shape a script reads is the same whoever ran the command.
+--
+-- TWO PRODUCERS, ONE SHAPE, THREE PLACES THAT CALL THIS (mission slim-settled-handle, 23/11): the
+-- dispatcher wraps every call in it (lua/core/tools.lua), a script's call is slimmed by
+-- lua/core/codemode.lua, and a call RESUMED from a handle is slimmed by
+-- lua/core/codemode_pending.lua (`script_result`) - so a command answers the same fields whether it
+-- settled inside its wait, was collected by `wait(op)`, was announced as a settled handle or ran as a
+-- direct call. The operation record keeps every field either way.
 function M.slim_for(name, args, value)
   if type(value) ~= 'table' then return value end
-  if name == 'bash' then return M.slim(value, args) end
+  if name == 'bash' then
+    local out = M.slim(value, args)
+    -- A fresh table means this was a command envelope; anything else is somebody else's answer,
+    -- returned as it arrived (see this_node above).
+    if out ~= value and out.node == nil then out.node = this_node() end
+    return out
+  end
   if name ~= 'remote' or type(args) ~= 'table' then return value end
   if args.capability == 'bash' then return M.slim(value, args) end
   local calls, results = args.calls, value.results

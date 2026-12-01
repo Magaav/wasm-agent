@@ -41,6 +41,17 @@ const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const RESOLVER = path.join(REPO, 'scripts', 'lib', 'build-target.sh');
 const WORK_STARTED = Date.now();
 const WORK = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-onebuild-'));
+// The scratch is ITSELF a repository, always: the fixture trees below are not checkouts of their own, and a
+// tree inside another repository must not take that repository's commit as its source identity (29/11: the
+// landing's scratch sat under ~/wasm-agent, a repository, and tree B was seeded from tree A and ran base=1).
+// Without this the row only measured that when the machine happened to put TMPDIR inside a repo.
+// It ignores everything under it, so its status stays the same while the trees build - the landing's case,
+// where the whole scratch was one untracked directory of the enclosing repository.
+fs.writeFileSync(path.join(WORK, '.gitignore'), '*\n');
+for (const args of [['init', '-q'], ['add', '-f', '.gitignore'], ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'scratch']]) {
+  const r = spawnSync('git', ['-C', WORK, ...args], {encoding: 'utf8'});
+  if (r.status !== 0) throw new Error(`onebuild: cannot make the scratch a repository (git ${args[0]}): ${r.stderr}`);
+}
 const HOME = path.join(WORK, 'home');
 const ROOT = path.join(HOME, '.wasm-agent');
 const BUILD_ROOT = path.join(ROOT, 'build');
@@ -223,8 +234,19 @@ let TREE_A_MOVED = TREE_A;
   fs.writeFileSync(path.join(foreign, '.git'), 'gitdir: nowhere\n');
   fs.writeFileSync(path.join(foreign, 'target', 'keep'), 'not ours\n');
 
-  const r = bash(`. "${RESOLVER}"; wa_build_sweep`);
+  // THE SWEEP'S STEP 5 READS THE GIT DIR OF \`${WA_BUILD_THIS_TREE:-$PWD}\` (29/11): with neither set, this row's cwd -
+  // the real checkout - was swept, and the checkout's own .git/wa-fast-components/target was deleted and counted
+  // (a fifth dir, red under the landing that had just filled it). Step 5 is proved below on a scratch repo; here
+  // the tree is the scratch HOME, which is no checkout.
+  // The per-landing publish's own target dir (scripts/landing-queue.mjs PUBLISH_TARGET_DIR, 30/11): keyed by purpose,
+  // not by a tree, so no live tree owns it - and #189's cross build failed mid-compile when a ship check's sweep
+  // deleted it. It is kept like deploy-<commit>; the cap still evicts it by age.
+  const publishDir = path.join(TARGET_ROOT, 'publish-node');
+  fs.mkdirSync(path.join(publishDir, 'release'), {recursive: true});
+  fs.writeFileSync(path.join(publishDir, 'release', 'wa'), 'built\n');
+  const r = bash(`. "${RESOLVER}"; wa_build_sweep`, {WA_BUILD_THIS_TREE: HOME});
   check('the sweep ran', r.status === 0, r.err);
+  check('the publish target dir survives the sweep (no tree owns it, by design)', fs.existsSync(path.join(publishDir, 'release', 'wa')));
   for (const [label, dir] of [['an old-layout island', oldIsland], ['the pre-one-root deploy cache', path.join(ROOT, 'build-cache')],
     ['rust/target beside a checkout', path.join(TREE_B, 'rust', 'target')], ['rust/target-ops beside a checkout', path.join(TREE_B, 'rust', 'target-ops')]]) {
     check(`${label} is gone`, !fs.existsSync(dir), dir);

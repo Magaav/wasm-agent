@@ -11,6 +11,7 @@ local paths = dofile("lua/core/paths.lua")
 -- Everything this REPL prints is captured by whatever launched it (a terminal,
 -- an orchestrator, a test), so it all goes out through the redactor.
 local redact = dofile("lua/core/redact.lua")
+local run_failure = dofile("lua/core/run_failure.lua")
 local updater = dofile("lua/core/update.lua")
 -- What a run looks like while it is running. The view owns the status line, the tool
 -- lines and the footer; this file owns the session, the commands and the prompt.
@@ -121,6 +122,12 @@ local function printer(view)
       -- output does: it is text this process did not write and is about to print.
       ready = { type = "reasoning", text = redact.text(tostring(event.text or "")) }
     end
+    -- THE TURN DRAWS ONLY WHILE ITS SESSION IS ON SCREEN (P0 turn-owns-its-session, 30/11). A session picked
+    -- mid-turn moves the VIEW, never the turn: everything the turn writes still goes to its own session (the agent's
+    -- session_id is not touched until the turn ends), and its rows are drawn again from the ledger when the reader
+    -- comes back. Drawing them over another session's thread is the bug this gate is.
+    if view.on_turn_event then pcall(view.on_turn_event, event) end
+    if view.turn_hidden then return end
     -- A rendering bug must not kill the run it is describing, and must not be silent
     -- either: the view says so once and the run keeps going.
     local handled, problem = pcall(view.event, view, ready)
@@ -462,6 +469,53 @@ function M.run(argv)
   local function publish_views(opts)
     return local_views.publish_all(view, opts)
   end
+  -- THE MID-TURN SWITCH (P0 turn-owns-its-session, 30/11). Defined below, with switch_to.
+  local mid_turn_switch
+  local mid_turn = { viewing = nil }
+  -- The lines the round boundary hands the turn, and the session picks among what arrived. A `/session <id>` from the
+  -- mid-run /sessions page moves the view now (mid_turn_switch); an ordinary line typed while another session is on
+  -- screen belongs to THAT session, so it is tagged and waits for the turn's end instead of steering this turn.
+  -- The session picks among the lines that arrived (and tags the ones typed in another session). Asked at every
+  -- round boundary AND on the turn's own events, at most every 100 ms (view.on_turn_event): between two rounds
+  -- the interpreter is inside the model call and runs only when the stream hands it an event, so the event is
+  -- the only moment a pick can be seen while an answer streams.
+  local function take_switches()
+    pcall(input.interrupt, input)
+    local pending = input.pending or {}
+    local index = 1
+    while index <= #pending do
+      local entry = pending[index]
+      local target = tostring(entry.text or ""):match("^%s*/session%s+(%S+)%s*$")
+      if target then
+        table.remove(pending, index)
+        if mid_turn_switch then mid_turn_switch(target) end
+      else
+        if view.turn_hidden and entry.for_session == nil then
+          entry.for_session = mid_turn.viewing
+          view:accepted(tostring(entry.text or ""))
+        end
+        index = index + 1
+      end
+    end
+    pcall(input.held, input)
+  end
+  local last_switch_check = 0
+  view.on_turn_event = function()
+    local now = host.now()
+    if now - last_switch_check < 0.1 then return end
+    last_switch_check = now
+    take_switches()
+  end
+  local function steer_lines()
+    local lines = {}
+    if not view.turn_hidden then
+      lines = input:take_steering()
+      for _, text in ipairs(lines) do view:accepted(text) end
+    end
+    take_switches()
+    return lines
+  end
+  local function views_session() return mid_turn.viewing or agent.session_id end
   agent.steer = function()
     if refresh_status then refresh_status() end
     -- The round boundary: the model's call has returned, so this is a frame in the middle of a run - the
@@ -470,10 +524,8 @@ function M.run(argv)
     -- The round boundary: the only other moment at which this side runs during a run. `cached` keeps
     -- the rendezvous out of the turn's critical path - a snapshot is allowed to be a minute old and to
     -- say so, and is not allowed to make the model wait.
-    publish_views({ max_age = local_views.MAX_AGE, cached = true, session_id = agent.session_id, ctx = { user_id = USER, role = "master", session_id = agent.session_id } })
-    local lines = input:take_steering()
-    for _, line in ipairs(lines) do view:accepted(line) end
-    return lines
+    publish_views({ max_age = local_views.MAX_AGE, cached = true, session_id = views_session(), ctx = { user_id = USER, role = "master", session_id = agent.session_id } })
+    return steer_lines()
   end
 
   -- The screen first, so the welcome block is output like any other and sits right above the input.
@@ -490,6 +542,28 @@ function M.run(argv)
     -- banner's own inputs to the view keeps the rule as a MARKER, so it is expanded where the row is
     -- drawn (the host's transcript, per frame) and this view can draw the block again when the width
     -- moves (METHODS:resized).
+    -- THE LINES UNDER THE BANNER ARE COMPUTED BEFORE IT (Fable, 24/11: the one-row flick). Written by
+    -- `view:note` AFTER `view:welcome` they were a second write and so a second frame, and because the
+    -- transcript is bottom-anchored the block drew one row short in the first one: the welcome star landed
+    -- a row lower for one paint and jumped up in the next. They now travel with the block (`notes =`), so
+    -- the chat FIRST paint is the block the opening LAST frame paints.
+    -- (Declared HERE, above the call that reads it, 29/11: written below `view:welcome` the table was a
+    -- global nil when `notes = under_banner` was read, so the icons notice and the reload line never reached
+    -- the banner since 486df971c - wa-term/tests/icons.rs, which runs only when wa-term changes, caught it.)
+    local under_banner = {}
+    local icons_notice = cli_view.icons_notice()
+    if icons_notice and icons_notice ~= "" then
+      -- Once at start, and only while the font cannot be measured here (item 6, Victor 23/11): a container
+      -- or an ssh session has no terminal in its ancestry, so wa says which glyphs it is drawing and the
+      -- one command that makes them ours. A config line silences it (`/icons wa` writes one).
+      under_banner[#under_banner + 1] = cli_view.paint("  " .. icons_notice, "dim", view.live)
+    end
+    -- The reload source, said on the line under the banner as well as on the status bar: a reader who is
+    -- about to edit a command file needs to know that this session will pick the edit up, and from where.
+    if reload.status() then
+      under_banner[#under_banner + 1] = cli_view.paint("  \194\183 " .. reload.status()
+        .. ": the UI and commands come from " .. tostring(reload.root()), "warning", view.live)
+    end
     view:welcome({
       live = view.live,
       -- The width the terminal has NOW, read through the view, whose own frames refresh it. The
@@ -515,6 +589,8 @@ function M.run(argv)
       continued = resume_last or session_id ~= nil,
       workspace = view.workspace,
       branch = view.branch,
+      -- The lines under the banner, written in the SAME frame as it (see above).
+      notes = under_banner,
       -- The banner is the last place a user can be told before they type: a thread
       -- that was cut off mid-answer looks like one that is simply quiet, and the
       -- recovery below (the model is told in its context) is invisible from here.
@@ -537,15 +613,6 @@ function M.run(argv)
         if not ok or handed == false then opening = false end
       end
     end
-    -- The reload source, said on the line under the banner as well as on the status bar: a reader who is
-    -- about to edit a command file needs to know that this session will pick the edit up, and from where.
-    if reload.status() then
-      -- A line of the welcome block, so it is drawn again with the block when the window changes width
-      -- (`METHODS:note`): printed straight to the terminal it was the same stale-width row the banner
-      -- rule was, one line quieter.
-      view:note(cli_view.paint("  \194\183 " .. reload.status() .. ": the UI and commands come from "
-        .. tostring(reload.root()), "warning", view.live))
-    end
   end
 
   -- Continuing a thread is the resume (operator, 13/11: "interrupting a session should be in sync with
@@ -555,6 +622,17 @@ function M.run(argv)
   -- fires once at its next claim. A reader who closes this without continuing leaves them held, and the
   -- footer says `2 wakes paused`.
   if resume_last or session_id then
+    -- THE ABANDONED RESUME SAYS SO, ONCE (r7-add): the re-arm chain is spent, so this session will never
+    -- continue by itself. One line, before any prompt, plain view and TUI alike, never a model turn.
+    do
+      local notice_ok, pause = pcall(dofile, "lua/core/deploy_pause.lua")
+      if notice_ok and type(pause) == "table" and type(pause.abandoned_notice) == "function" then
+        local notice = pause.abandoned_notice(agent.session_id)
+        if notice and notice.text then
+          print(cli_view.paint("  " .. notice.text, "dim", view.live))
+        end
+      end
+    end
     local resumed_ok, resumed = pcall(function()
       return dofile("lua/core/selfloop.lua").resume(agent.session_id)
     end)
@@ -612,11 +690,17 @@ function M.run(argv)
   -- from tool children (rust/wa-operation/src/lib.rs, DENY_ENV). See lua/core/idle_reads.lua.
   local function snapshot_status(opts)
     if not (host.status_snapshot and view.editor and view.stdout) then return end
+    -- The console fills the limits rows itself from the door (it is the only side running mid-run),
+    -- so EVERY snapshot names them instead of drawing them: one marker line, expanded on each draw.
+    opts = opts or {}
+    opts.limits_marker = true
     local built, spec = pcall(status_panel, opts)
     if built then pcall(host.status_snapshot, json.encode(spec)) end
   end
 
-  refresh_status = function() snapshot_status({ color = view.live, cached = true }) end
+  -- limits_marker: the CONSOLE fills those rows itself, from the door, on every draw - mid-run the
+  -- interpreter is inside the turn and cannot repaint when a read lands (status-limits-load-on-open).
+  refresh_status = function() snapshot_status({ color = view.live, cached = true, limits_marker = true }) end
 
   -- The model's own wakes (docs/SELF-LOOP.md). A node fires them from its placement tick; an
   -- interactive CLI has no served scheduler, so it claims a due wake between waits and runs the turn
@@ -686,11 +770,20 @@ function M.run(argv)
       end
     end
     local ok, reply = pcall(agent.run, agent, line, #images > 0 and images or nil)
+    -- THE TURN ENDED WHILE ANOTHER SESSION WAS ON SCREEN (turn-owns-its-session): its answer is in its own session
+    -- (nothing of it is drawn here), and the REPL moves to the session on screen, already drawn.
+    if view.turn_hidden and mid_turn.finish then
+      mid_turn.finish(ok, reply)
+      if wake_if_due then wake_if_due() end
+      return M.turn_ok(ok, agent)
+    end
     if not ok then
       -- A STOP IS A STOP: if this run came back cancelled, its key is recorded here, at the end of the
       -- run it ended, before anything else can go wrong (change/esc-stops-now, item 3).
       if tostring(reply):find('run_cancelled', 1, true) then record_interrupt() end
-      view:failed(redact.text(tostring(reply)))
+      -- The failure, not the three paths Lua prefixed it with (item 2): `human_line` is the same
+      -- classification the row carries, with its leading locations stripped.
+      view:failed(redact.text(run_failure.human_line(tostring(reply))))
     else
       -- The view prints the reply when nothing streamed (an error before the first
       -- token, or a provider without streaming), so the turn is never silent.
@@ -749,6 +842,14 @@ function M.run(argv)
     end
     -- The session id goes to stderr, so stdout stays the run's own output for a caller capturing it,
     -- and the id is still there to resume the thread or steer a later run of it.
+    -- The message survives a refusal (r8a/12): the turn did not start, so the words go to the session's next turn.
+    if not ran_ok and prompt ~= "" then
+      local kept = M.keep_refused_message(agent.session_id, prompt, agent.user, agent.turn_refused)
+      if kept then
+        print("  kept: the start was refused, so this message is session " .. agent.session_id
+          .. "'s next turn (wake " .. kept .. ")")
+      end
+    end
     -- A RUN REFUSED BY A WAITING BUILD IS NOT A FAILED ONE (23/11): `not started` is the third word the runners
     -- already act on (exit 2 with `deploy_waiting`, docs/SCRIPTED-RUNS.md) - a turn that wrote nothing and ran
     -- nothing was never "failed".
@@ -847,6 +948,34 @@ function M.run(argv)
     seen_seq = ok and tonumber(bounds and bounds.last_seq) or seen_seq
   end
   mark_seen()
+  -- The facts of a turn this process is NOT running (a node wake): the CLI attaches by cursor and draws
+  -- them as they happen (mission turn-survives-a-provider-stall, item 3 / C2), instead of waiting for the
+  -- turn to end and replaying it as history. The cursor starts at the NEWEST fact so a fresh CLI does not
+  -- redraw a session's past; `catch_up` below keeps drawing the rows this does not cover (the answer).
+  local turn_tail = dofile("lua/core/turn_tail.lua")
+  local tail_state = nil
+  local function attach()
+    if not (view.editor and view.stdout) then return end
+    if not tail_state then
+      local telemetry = dofile("lua/core/telemetry.lua")
+      local newest = telemetry.events(agent.session_id, 0, 1)
+      local cursor = 0
+      if newest and newest.available then
+        local batch = telemetry.events(agent.session_id, 0, 1000)
+        for _, row in ipairs((batch and batch.events) or {}) do cursor = math.max(cursor, tonumber(row.seq) or 0) end
+      end
+      tail_state = { cursor = cursor }
+    end
+    local hold = host.transcript_hold
+    if hold then pcall(hold, true) end
+    pcall(turn_tail.poll, view, agent.session_id, tail_state)
+    -- Esc while attached (mission turn-survives-a-provider-stall, item 3 / C2b): the turn is not ours,
+    -- so the flag this process reads cannot stop it - the node's own POST /runs can. One key, one line,
+    -- and a local turn's Esc is untouched because this needs a run id the tail drew.
+    pcall(turn_tail.cancel_on_interrupt, view, agent.session_id, tail_state, input)
+    if hold then pcall(hold, false) end
+  end
+
   local function catch_up()
     if not (view.editor and view.stdout) then return end
     local ok, bounds = pcall(memory.session_message_bounds, agent.session_id)
@@ -862,7 +991,9 @@ function M.run(argv)
     last_caught = host.now()
     local hold = host.transcript_hold
     if hold then pcall(hold, true) end
-    pcall(view.replay, view, rows, { rule = false })
+    -- `answer = true`: this is a TURN, not history (mission turn-survives-a-provider-stall, item 3) - the
+    -- same blocks a typed turn shows, not the Commentary topic a replayed transcript uses.
+    pcall(view.replay, view, rows, { rule = false, answer = true })
     if hold then pcall(hold, false) end
   end
 
@@ -907,9 +1038,17 @@ function M.run(argv)
 
   local function read_line()
     view:prompt()
+    -- THE PROMPT, BY THE NODE'S OWN CLOCK (red-r3, 24/11). What the reader gets back is a prompt they can
+    -- type into, so the row budgets that - but a pty can only say when it NOTICED the redraw. This stamp
+    -- says when this process put the prompt on the screen, so the split "Esc -> run stopped -> prompt" is
+    -- the node's own arithmetic and the pty number is readable against it instead of instead of it.
+    pcall(function()
+      return dofile('lua/core/telemetry.lua').event(agent.session_id, '', '', 'input', 'prompt', {})
+    end)
     while true do
       record_interrupt()
       restart_if_due()
+      attach()
       catch_up()
       idle_refresh()
       sweep_handles_if_due()
@@ -976,7 +1115,178 @@ function M.run(argv)
   -- from the same renderer. No arm below calls `print`, `host.panel` or `io.write` itself, and
   -- `scripts/test-cli-balloon.lua` fails when one does.
   local balloon = reload.require("lua/core/balloon.lua")
+  -- SWITCHING THREADS IN THIS PROCESS (sessions-is-a-balloon, Victor + Fable 26/11).
+  --
+  -- A thread is entered at start and used to be left only by starting the CLI again: `/session` prints
+  -- the id and the resume line because there was nothing else it could do. A switch is that boot's
+  -- last third - take the id, remember where we came from, replay that thread's newest messages under
+  -- a line that says whose they are - without a new process. Nothing is stopped: a turn running in
+  -- another process (a served session, a worker) keeps running, which is why the row says its state.
+  local switched_from = nil
+  -- One thread's newest messages, drawn once (the resume path's replay, with its own window).
+  local function replay_thread(target)
+    local REPLAY = tonumber(host.getenv("WASM_AGENT_CLI_REPLAY")) or 400
+    if REPLAY <= 0 then return end
+    local total = memory.message_count(target)
+    local rows = memory.session_messages(target, { limit = REPLAY }) or {}
+    local skipped = math.max(0, total - #rows)
+    local hold = host.transcript_hold
+    if hold then pcall(hold, true) end
+    local replayed, problem = pcall(view.replay, view, rows, { skipped = skipped })
+    if hold then pcall(hold, false) end
+    if not replayed then view:warn(redact.text("could not draw the thread: " .. tostring(problem))) end
+  end
+  local function session_name(session, id)
+    local name = tostring(session and session.title or "")
+    if name == "" then name = "(unnamed) " .. tostring(id):sub(1, 8) .. "\u{2026}" end
+    return name
+  end
+  local function switch_to(target, opts)
+    target = tostring(target or "")
+    if target == "" then return false, "no session given" end
+    if target == tostring(agent.session_id) then return true end
+    local session = memory.session(target)
+    if not session then return false, "no such session: " .. target end
+    local parked_hold = dofile("lua/core/selfloop.lua").hold(target)
+    if parked_hold and parked_hold.kind == "park" then
+      return false, "session " .. target .. " is parked (wa session release " .. target .. ")"
+    end
+    local came_from = tostring(agent.session_id)
+    agent.session_id = target
+    switched_from = came_from
+    -- The mid-run /sessions snapshot marks the session a run is in and queues a switch to the others, so the
+    -- one taken before this switch is wrong now: forgotten, it is rebuilt at the next run's start (it stayed
+    -- up to MAX_AGE old, and marked the session the reader had left as "here").
+    pcall(local_views.forget, "/sessions")
+    local name = tostring(session.title or "")
+    if name == "" then name = "(unnamed) " .. target:sub(1, 8) .. "\u{2026}" end
+    print(cli_view.paint("  \u{2192} switched to " .. redact.text(name) .. "  " .. target:sub(1, 8)
+      .. "\u{2026}", "dim", view.live))
+    -- The thread's newest messages, drawn once - unless the mid-turn switch already drew them.
+    if not (type(opts) == "table" and opts.drawn) then replay_thread(target) end
+    refresh_model()
+    return true
+  end
+
+  -- THE VIEW MOVES, THE TURN STAYS (P0 turn-owns-its-session, Victor 29/11: "fundamental"). A session picked on the
+  -- mid-run /sessions page arrives here at the turn's next round boundary (steer_lines). The turn keeps its session:
+  -- agent.session_id is not touched, so every row it writes - answer, tools, usage, title - lands in the session that
+  -- asked. Only the screen changes: the picked thread is drawn, the turn's own drawing is muted (printer), and lines
+  -- typed now wait for the turn's end and run in the session they were typed in. Picking the turn's session again
+  -- draws it from the ledger - everything the turn has written so far - and unmutes it.
+
+  -- Esc stops only the turn ON SCREEN (turn-owns-its-session, item 5): the host raises the Esc interrupt only while the
+  -- editor's status row is up (rust/wa-capabilities/src/host.rs, escape_interrupt), so the row goes away while another
+  -- session is viewed and comes back with the turn's own session. Ctrl+C stays the hard stop it always was.
+  local function turn_status_row(on)
+    if view.editor and view.stdout and host.editor_status then pcall(host.editor_status, on) end
+  end
+  mid_turn_switch = function(target)
+    target = tostring(target or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if target == "" then return end
+    local turn_session = tostring(agent.session_id)
+    pcall(local_views.forget, "/sessions")
+    if target == turn_session then
+      if not view.turn_hidden then return end
+      view.turn_hidden = false
+      mid_turn.viewing = nil
+      turn_status_row(true)
+      print(cli_view.paint("  \u{2190} back to " .. redact.text(session_name(memory.session(target), target))
+        .. "  " .. target:sub(1, 8) .. "\u{2026} - its turn is still running", "dim", view.live))
+      replay_thread(target)
+      return
+    end
+    local session = memory.session(target)
+    if not session then print(cli_view.paint("  ! no such session: " .. redact.text(target), "warning", view.live)) return end
+    local parked_hold = dofile("lua/core/selfloop.lua").hold(target)
+    if parked_hold and parked_hold.kind == "park" then
+      print(cli_view.paint("  ! session " .. target .. " is parked (wa session release " .. target .. ")", "warning", view.live))
+      return
+    end
+    view.turn_hidden = true
+    mid_turn.viewing = target
+    print(cli_view.paint("  \u{2192} viewing " .. redact.text(session_name(session, target)) .. "  " .. target:sub(1, 8)
+      .. "\u{2026} - the turn in " .. redact.text(session_name(memory.session(turn_session), turn_session))
+      .. " keeps running and its answer stays there; what you send now runs here when it ends", "dim", view.live))
+    replay_thread(target)
+    turn_status_row(false)
+  end
+  -- The turn ended while another session was on screen: its answer is in its own session (nothing of it was drawn
+  -- here), and the REPL moves to the session on screen, already drawn.
+  mid_turn.finish = function(ok, reply)
+    local asked_in, now_on = tostring(agent.session_id), mid_turn.viewing
+    view.turn_hidden = false
+    mid_turn.viewing = nil
+    if now_on then switch_to(now_on, { drawn = true }) end
+    print(cli_view.paint("  \u{2713} the turn in " .. redact.text(session_name(memory.session(asked_in), asked_in))
+      .. " " .. (ok and "finished" or ("ended: " .. redact.text(run_failure.human_line(tostring(reply)))))
+      .. " - its answer is there (/sessions)", ok and "dim" or "warning", view.live))
+  end
+  -- A line typed while another session was on screen (steer_lines tagged it) runs in that session.
+  input.before_line = function(session_for_line)
+    if session_for_line and session_for_line ~= tostring(agent.session_id) then
+      local switched, why = switch_to(session_for_line)
+      if not switched then print(cli_view.paint("  ! " .. redact.text(tostring(why)), "warning", view.live)) end
+    end
+  end
+
   local ui = balloon.for_view(view, { print = print, redact = redact })
+
+  -- The id on the clipboard: OSC 52, which every terminal this CLI runs in understands and which needs no
+  -- `wl-copy` beside it (the link click already copies this way). The base64 is the session's own id, so
+  -- nothing but an id can ever be put there.
+  -- Any text on the clipboard the same way (the /login sign-in link uses it too): OSC 52, then the notice.
+  local function copy_text(text, opts)
+    text = tostring(text or "")
+    if text == "" then return false end
+    local encoded = memory.base64_encode(text)
+    view:control("\27]52;c;" .. encoded .. "\7")
+    -- THE SAME NOTICE THE CLICK USES (the brief: the line confirms "copied", using the copied-notice):
+    -- the host notice row, not a transcript line - a copy must not push the conversation down, and
+    -- both ways of copying say the same sentence.
+    -- A PAGE says it itself (`quiet`): a copy made from an open page is confirmed on that page, never on the
+    -- chat's notice row behind it (Victor 29/11, /login's copy fence).
+    if host and host.editor_notice and not (type(opts) == "table" and opts.quiet) then
+      pcall(host.editor_notice, string.format("Copied (%d characters)", #text))
+    end
+    return true
+  end
+  -- From /sessions' page, which says "Copied (N characters)" on itself: quiet on the chat's notice row.
+  local function copy_id(id)
+    id = tostring(id or "")
+    if id == "" then return false end
+    return copy_text(id, { quiet = true })
+  end
+  -- Rename through the panel's own field, then the ledger: the title is what every list shows.
+  local function rename_session(id)
+    local session = memory.session(tostring(id or ""))
+    if not session then ui.say("  no such session") return false end
+    local page = {
+      title = "Rename " .. (tostring(session.title or "") ~= "" and tostring(session.title) or tostring(id):sub(1, 8)),
+      lines = { "the name every list shows for this thread" },
+      input = "line",
+      placeholder = "name",
+      hint = "Enter saves \u{b7} Esc cancels",
+    }
+    local answer = ui.show({page})
+    local text = type(answer) == "table" and answer.action == "submit" and tostring(answer.text or "") or ""
+    if text == "" then return false end
+    if not memory.rename_session(id, text) then ui.say("  the name was empty; nothing changed") return false end
+    ui.say("  renamed to " .. text)
+    return true
+  end
+
+
+  -- /LOGIN IS CHEAP BECAUSE THIS ALREADY ASKED ONCE (claude-inside-wa, slice 4b).
+  -- Measured on this node: the vault status that /login paints costs 51.6 ms per provider, and a paint pays it
+  -- before drawing anything - so the first /login of a session waited ~56 ms for information the session could
+  -- have gathered while the reader was reading the banner. This is that gather: one call, once, after the
+  -- session is drawn (not before it, so the first frame is unaffected), and the cache serves /login from it.
+  -- Wrapped: a provider store that cannot answer must not stop a chat from starting.
+  pcall(function()
+    local management = reload.require('lua/core/provider_management.lua')
+    if management and management.state then management.state('local-operator') end
+  end)
 
   while true do
     -- Whatever the last command wrote (a turn, a `!` line, /new) is this CLI's own: already shown.
@@ -1060,8 +1370,26 @@ function M.run(argv)
       else
         for _, row in ipairs(report.lines or {}) do ui.say(row) end
       end
+    elseif line == "/redo" then
+      -- The way back through the same door (`lua/core/undo_command.lua`): the files of the newest change
+      -- THIS session recorded, applied again - verified on the node that holds them, as the undo verifies
+      -- its own work. Like /undo it is the reader's and never reaches the model.
+      local done, report = pcall(reload.require("lua/core/undo_command.lua").redo,
+        { session_id = agent.session_id })
+      if not done then
+        ui.say(redact.text(tostring(report)))
+      else
+        for _, row in ipairs(report.lines or {}) do ui.say(row) end
+      end
     elseif line == "/session" then
       ui.say(agent.session_id)
+    elseif line:sub(1, 9) == "/session " then
+      -- `/session <id>` switches to that thread: the line the mid-run /sessions page queues when a row is
+      -- picked during a turn (lua/core/local_views.lua), so the switch is made the moment the turn ends and
+      -- the turn's answer stays in the session that asked. Typed by hand it is the same switch.
+      local target = line:sub(10):gsub("^%s+", ""):gsub("%s+$", "")
+      local switched, why = switch_to(target)
+      if not switched then ui.say(redact.text("! " .. tostring(why))) end
     elseif line == "/wakes" or line == "/wake" or line:sub(1, 6) == "/wake " then
       -- The model's own schedule (docs/SELF-LOOP.md), as a balloon: one row per wake, and a cancel is
       -- still `/wake cancel <id>`.
@@ -1150,10 +1478,8 @@ function M.run(argv)
       agent.operator_present = true
       agent.steer = function()
         if refresh_status then refresh_status() end
-        publish_views({ max_age = local_views.MAX_AGE, cached = true, session_id = agent.session_id, ctx = { user_id = USER, role = "master", session_id = agent.session_id } })
-        local lines = input:take_steering()
-        for _, text in ipairs(lines) do view:accepted(text) end
-        return lines
+        publish_views({ max_age = local_views.MAX_AGE, cached = true, session_id = views_session(), ctx = { user_id = USER, role = "master", session_id = agent.session_id } })
+        return steer_lines()
       end
       ui.say(redact.text(notice))
     elseif line == "/model" or line == "/reasoning" or line == "/thinking" then
@@ -1164,6 +1490,65 @@ function M.run(argv)
       })
       refresh_model()
       if not done then ui.say(redact.text(tostring(problem))) end
+    elseif line == "/plugins" then
+      -- The UX plugins, switched on or off on their own page (lua/core/plugins_view.lua).
+      reload.require("lua/core/plugins_view.lua").run(ui)
+    elseif line == "/sessions" or line:sub(1, 10) == "/sessions " then
+      -- The sessions on this node, as a balloon (lua/core/sessions_view.lua): one row per session,
+      -- with its state and age. Picking one switches (the switch itself is the REPL's, below); a pipe
+      -- gets the plain list.
+      local sessions = reload.require("lua/core/sessions_view.lua")
+      -- The list comes back after an action: `c` and `r` finish the panel (a page whose answer has gone to
+      -- the caller reads keys and does nothing), so the reader gets the list again, on the same row.
+      local focus = nil
+      local notice = nil
+      local workers_open = false
+      local filter = line:sub(11):gsub("^%s+", ""):gsub("%s+$", "")
+      if filter == "" then filter = nil end
+      while true do
+        local answer = sessions.run(ui, { session_id = agent.session_id, user_id = USER, limit = 200,
+          back = switched_from, selected = focus, filter = filter, notice = notice,
+          workers_open = workers_open })
+        if type(answer) ~= "table" then break end
+        if answer.action == "key" then
+          local option = (sessions.page({ session_id = agent.session_id, user_id = USER, limit = 200,
+            back = switched_from, filter = filter })).options[tonumber(answer.index) or 0] or {}
+          if answer.key == "copy" then
+            local copied = option.copy or option.session
+            if copy_id(copied) then notice = string.format("Copied (%d characters)", #tostring(copied)) end
+          elseif answer.key == "rename" then rename_session(option.session)
+          elseif answer.key == "filter" then
+            -- A field of its own: a name typed into the list would be read as letters (they are keys
+            -- there), so the filter is asked for on a page that has an input.
+            local asked = ui.show({ { title = "Filter sessions",
+              lines = { filter and ("now: " .. filter) or "the whole list" },
+              input = "line", placeholder = "a name, or the start of an id",
+              hint = "Enter filters \u{b7} Esc cancels" } })
+            local text = type(asked) == "table" and asked.action == "submit"
+              and (tostring(asked.text or ""):gsub("^%s+", ""):gsub("%s+$", "")) or nil
+            if text ~= nil then filter = (text ~= "") and text or nil end
+            focus = nil
+          end
+          focus = focus or tonumber(answer.index)
+        elseif answer.action == "select" then
+          -- The balloon hands back { action, page, index, option }: the id, the origin flag and the
+          -- group-heading flag all live on the ROW, not on the answer.
+          local row = type(answer.option) == "table" and answer.option or {}
+          if row.toggle then
+            -- The heading is not a session: Enter folds its group away, or opens it.
+            workers_open = not workers_open
+            focus, notice = nil, nil
+          else
+            local chosen = tostring(row.session or "")
+            local ok, problem = switch_to(chosen)
+            if not ok then ui.say("  " .. tostring(problem)) end
+            if ok and row.origin then switched_from = nil end
+            break
+          end
+        else
+          break
+        end
+      end
     elseif line == "/login" or line == "/provider" then
       -- Credentials never pass through this REPL/editor, whose lines have recall history: a ChatGPT
       -- login is a device code entered in the browser, an API key is pasted in the balloon's secret
@@ -1172,6 +1557,8 @@ function M.run(argv)
       local flow = line == "/login" and manager.login_cli or manager.provider_cli
       local done, problem = pcall(flow, {
         print = ui.print, show = ui.show,
+        -- Only a live console has a clipboard to write to: a pipe would get the escape as text.
+        copy = function(text, opts) return view.live and copy_text(text, opts) or false end,
         paint = function(text, role) return cli_view.paint(text, role, view.live) end,
       })
       refresh_model()
@@ -1186,10 +1573,31 @@ function M.run(argv)
         local set, source = view_lib.icon_set()
         ui.say("  icons " .. tostring(set) .. "  (" .. tostring(source) .. ")")
         ui.say("  choose: wa (wa Icons, glued), nerd, unicode, ascii")
+        -- THE FONT ON THE DRAWING MACHINE (item 7, Victor 23/11): while this window is not drawing wa Icons,
+        -- the one line that puts the font on the machine whose terminal shows these rows - a container cannot
+        -- install it for the window it is drawn in. Nothing is printed when no release can be named.
+        if tostring(set) ~= "wa" then
+          -- The link, or the reason it cannot stand (Fable, 24/11): `release_fonts` says whether the tree these
+          -- bytes were built from carries the font (the publisher refuses a release without it), and the label
+          -- says which release tag the assets live under - `node-<sha12>`, or a product tag. Neither, and the
+          -- reader is told why instead of being sent to a 404.
+          local icons_lib = dofile("lua/core/icons.lua")
+          local identity = dofile("lua/core/build_identity.lua").identity()
+          local line, why = icons_lib.fetch_line(identity.label, { fonts = identity.fonts })
+          if line then ui.say("  wa Icons on this machine: " .. line)
+          elseif why then ui.say("  " .. why) end
+        end
       else
         local chosen, why = view_lib.use_icons(asked)
         if not chosen then ui.say("  " .. tostring(why))
-        else ui.say("  icons " .. asked) end
+        else
+          -- REMEMBERED FOR THIS NODE'S USER (item 6, Victor 23/11): `icons = <set>` in the config file, so
+          -- a reader on a machine whose font cannot be measured types it once and every later start here
+          -- draws it - and stops saying why it could not tell.
+          local file, problem = dofile("lua/core/icons.lua").remember(asked)
+          if file then ui.say("  icons " .. asked .. "  (remembered in " .. file .. ")")
+          else ui.say("  icons " .. asked .. "  (this session only: " .. tostring(problem) .. ")") end
+        end
       end
     elseif line == "/stats" then
       local stats = memory.stats()
@@ -1242,7 +1650,27 @@ function M.run(argv)
         status("updating", "queued \194\183 waiting for this node to be idle")
       elseif report.ok == false then status("failed", tostring(report.error or report.status or "refused"):sub(1, 60))
       end
-      ui.say(redact.text(report.message or json.encode(report)))
+      -- THE SAME LAST LINE `wa update` PRINTS (Victor, 27/11: the TUI went quiet after "checking for updates" and
+      -- the update's own outcome never reached the session that asked for it). The verdict sentence is built by
+      -- update_screen - the module the shell path uses - so the two surfaces cannot drift into saying different
+      -- things about the same deploy, and a FAILED update is said out loud rather than left in a status file.
+      local screen = dofile("lua/core/update_screen.lua")
+      local seconds = math.max(0, math.floor((host.now and host.now() or os.time()) - started))
+      local failed = report.ok ~= true
+      local verdict
+      if failed then
+        verdict = screen.not_updated(tostring(report.message or report.error or "the update did not happen"))
+      else
+        verdict = screen.updated(report.version, tostring(report.commit or report.installed_commit or ""), seconds)
+      end
+      status(failed and "failed" or "installed", verdict)
+      ui.say(redact.text(verdict))
+      if failed then
+        -- A FAILED UPDATE BELONGS IN THE THREAD, not only in build-status.json: the person asked here, and this
+        -- is the surface they are reading.
+        local detail = tostring(report.message or "")
+        if detail ~= "" and not verdict:find(detail, 1, true) then ui.say(redact.text("  " .. detail)) end
+      end
       if report.release and report.release.state == "behind" then
         ui.say(redact.text("release: " .. report.release.message))
       end
@@ -1374,6 +1802,26 @@ M.start_notice = start_notice
 -- `completed`, and `turn_refused` stays nil), so it exits 0 and its work resumes from the wake it scheduled.
 -- `scripts/test-thinking-block.lua` asserts all four combinations, and `scripts/test-deploy-wait.sh` step 4
 -- asserts the paused one end to end (rc=0 with a deploy waiting).
+-- A REFUSED START DOES NOT EAT THE MESSAGE (r8a/12, Fable 24/11). MEASURED at 10:50Z: two briefs were silently
+-- lost - one refused `run_resource_refused` because the session's claim was held by its own duplicate node run, one
+-- refused `deploy_waiting` because an install was waiting. The CLI printed the refusal, exited, and the message never
+-- entered the session. A message a person (or a runner) handed to the CLI is a promise: if the turn could not start,
+-- the message becomes the session's next turn as a pending wake, and the CLI says so. It is never dropped.
+function M.keep_refused_message(session_id, message, owner, refusal)
+  if type(message) ~= "string" or message == "" then return nil end
+  if type(session_id) ~= "string" or session_id == "" then return nil end
+  local loaded, selfloop = pcall(dofile, "lua/core/selfloop.lua")
+  if not loaded or type(selfloop) ~= "table" or type(selfloop.schedule) ~= "function" then return nil end
+  -- ONE KEPT TURN PER SESSION (r8c 2): seven refusals of the same session used to mean seven queued copies of
+  -- the same message (measured: session 99946441, 16:35-16:49Z). The dedupe lives in the module that owns the
+  -- ledger (`selfloop.keep_pending_message`), so a CLI, a runner and a test all get the same rule.
+  if type(selfloop.keep_pending_message) ~= "function" then return nil end
+  local armed = selfloop.keep_pending_message(session_id, owner, message,
+    "kept: the start was refused, so this message is the session's next turn", { in_seconds = 60 })
+  if type(armed) == "table" and armed.id then return tostring(armed.id) end
+  return nil
+end
+
 function M.exit_code(ok, agent)
   if ok then return 0 end
   if M.deploy_refused(agent) then return 2 end

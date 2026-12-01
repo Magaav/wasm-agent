@@ -54,25 +54,45 @@ pub(crate) struct Holder {
     /// operation settled. It starts after an install, never before, so the install never waits on it (see the
     /// module note, measurement 2).
     pub completion: bool,
+    /// The node says this RUN waited past its own queue bound (`queue_sessions.wait_bound_ms`), so it refuses it by
+    /// name the moment a thread frees. Named here for the operator, and it does NOT hold the bound: waiting for it
+    /// would fail an install on work that cannot begin and will not run (27/11).
+    pub expired: bool,
+    /// This holder is a SUBAGENT CHILD the runtime itself reports as `paused` - it stopped at its own step
+    /// boundary for this install and is owed a resume, so it keeps no thread of the node busy. The node's record
+    /// is the proof, exactly as a pause record is for a turn; a child the node calls `running` is not this.
+    pub paused: bool,
 }
 
 impl Holder {
     fn new(session: impl Into<String>, label: impl Into<String>, ms: u64) -> Holder {
-        Holder { session: session.into(), label: label.into(), ms, queued: false, completion: false }
+        Holder { session: session.into(), label: label.into(), ms, queued: false, completion: false, expired: false, paused: false }
     }
 
     pub(crate) fn admitted(session: impl Into<String>, label: impl Into<String>, ms: u64) -> Holder {
-        Holder { session: session.into(), label: label.into(), ms, queued: true, completion: false }
+        Holder { session: session.into(), label: label.into(), ms, queued: true, completion: false, expired: false, paused: false }
+    }
+
+    /// A subagent child, named by the session it writes. `paused` is the node's own word for it (`/health`'s
+    /// `subagents_detail.tasks[].state`), never this reader's guess.
+    pub(crate) fn child(session: impl Into<String>, label: impl Into<String>, ms: u64, paused: bool) -> Holder {
+        Holder { session: session.into(), label: label.into(), ms, queued: false, completion: false, expired: false, paused }
     }
 
     /// A child completion, admitted and not started. Its own constructor, because "admitted and not started"
     /// and "admitted, not started, and a completion" are the two answers the bound treats differently.
     pub(crate) fn completion(session: impl Into<String>, label: impl Into<String>, ms: u64) -> Holder {
-        Holder { session: session.into(), label: label.into(), ms, queued: true, completion: true }
+        Holder { session: session.into(), label: label.into(), ms, queued: true, completion: true, expired: false, paused: false }
+    }
+
+    /// A RUN the node has already bounded out: named, and not a hold. It is not a completion, so no rule about
+    /// completions applies to it.
+    pub(crate) fn expired_run(session: impl Into<String>, label: impl Into<String>, ms: u64) -> Holder {
+        Holder { session: session.into(), label: label.into(), ms, queued: true, completion: false, expired: true, paused: false }
     }
 
     fn counted(label: impl Into<String>, completion: bool) -> Holder {
-        Holder { session: String::new(), label: label.into(), ms: 0, queued: false, completion }
+        Holder { session: String::new(), label: label.into(), ms: 0, queued: false, completion, expired: false, paused: false }
     }
 }
 
@@ -82,6 +102,20 @@ fn field_u64(entry: &Value, key: &str) -> u64 {
 
 fn field_str(entry: &Value, key: &str) -> String {
     entry.get(key).and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+/// How long a child has been at it, from the runtime's own `started_at` (epoch seconds, float) - 0 when the
+/// snapshot does not say, which the line reports as "for an unrecorded time" rather than as a measured zero.
+fn child_ms(entry: &Value) -> u64 {
+    let started = entry.get("started_at").and_then(Value::as_f64).unwrap_or(0.0);
+    if started <= 0.0 {
+        return 0;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs_f64())
+        .unwrap_or(started);
+    ((now - started).max(0.0) * 1000.0) as u64
 }
 
 /// The sessions that keep this node busy, and for how long.
@@ -135,6 +169,9 @@ pub(crate) fn holders_from(health: &Value) -> Vec<Holder> {
     // `queue_sessions` (`rust/wa-capabilities/src/serve.rs`, `pending_admitted`); a NODE THAT DOES NOT is still
     // read correctly, as the single unnamed holder it can prove.
     let queue = field_u64(health, "queue");
+    // The run bound the node publishes with its entries. Read, never invented: a sentinel that chose its own
+    // number would be judging the node against a rule the node does not run.
+    let wait_bound = health.get("queue_sessions").map(|sessions| field_u64(sessions, "wait_bound_ms")).unwrap_or(0);
     let mut listed = 0u64;
     let mut named = 0u64;
     let mut unnamed_completions = 0u64;
@@ -152,10 +189,17 @@ pub(crate) fn holders_from(health: &Value) -> Vec<Holder> {
             }
             named += 1;
             let label = if completion { "child completion, admitted, not started" } else { "admitted, not started" };
+            let waited = field_u64(entry, "waited_ms");
+            // THE NODE'S OWN EXPIRY (27/11): it publishes `wait_bound_ms` beside the entries and marks a run
+            // `expired`; an older node that names neither is read exactly as before.
+            let expired = !completion && entry.get("expired").and_then(Value::as_bool)
+                .unwrap_or(wait_bound > 0 && waited >= wait_bound);
             holders.push(if completion {
-                Holder::completion(session, label, field_u64(entry, "waited_ms"))
+                Holder::completion(session, label, waited)
+            } else if expired {
+                Holder::expired_run(session, label, waited)
             } else {
-                Holder::admitted(session, label, field_u64(entry, "waited_ms"))
+                Holder::admitted(session, label, waited)
             });
         }
     }
@@ -174,11 +218,50 @@ pub(crate) fn holders_from(health: &Value) -> Vec<Holder> {
             unnamed_other == 0 && unlisted == 0,
         ));
     }
+    // A SUBAGENT CHILD, NAMED BY ITS SESSION (24/11). MEASURED (this laptop, 24/11 02:39Z, the stub node of
+    // scripts/test-deploy-child.sh): a deploy held behind one running child was told
+    // `(no session named)  1 subagent(s) running, 0 queued` - a holder with no session, so `paused()` could
+    // not be asked about it and `bound_verdict` could only WAIT, for ever. The node now lists its live children
+    // under `subagents_detail.tasks` (the runtime's own view: session, profile, state, since when), and each
+    // one is a holder this reader can name and judge - a child that `state: paused` has let go of the node, and
+    // one that is `running` is work an install would interrupt, by name.
+    let mut children = 0u64;
+    if let Some(tasks) = health
+        .get("subagents_detail")
+        .and_then(|detail| detail.get("tasks"))
+        .and_then(Value::as_array)
+    {
+        for entry in tasks {
+            let session = field_str(entry, "session_id");
+            // A child the runtime cannot name is not invented as one: it falls through to the counted holder
+            // below, which is exactly the older behaviour.
+            if session.is_empty() {
+                continue;
+            }
+            let profile = field_str(entry, "profile");
+            let label = if profile.is_empty() { "subagent child".to_string() } else { format!("subagent {profile}") };
+            let paused = field_str(entry, "state") == "paused";
+            // Only a child that is NOT paused is one of the node's running/queued counts. Counting a paused one
+            // here would hide an unnamed running child: running 1 (unnamed) + paused 1 (named) would leave
+            // nothing unnamed, and the bound could pass over work in flight (orchestrator's read, 30/11).
+            if !paused {
+                children += 1;
+            }
+            holders.push(Holder::child(session, label, child_ms(entry), paused));
+        }
+    }
     if let Some(subagents) = health.get("subagents").and_then(Value::as_object) {
         let running = subagents.get("running").and_then(Value::as_u64).unwrap_or(0);
         let queued = subagents.get("queued").and_then(Value::as_u64).unwrap_or(0);
-        if running > 0 || queued > 0 {
-            holders.push(Holder::new("", format!("{running} subagent(s) running, {queued} queued"), 0));
+        // The counts are the authority on HOW MANY; the list decides how many of them are named. A node that
+        // names all of them leaves only holders a reader can judge; a node that names fewer (or none, an older
+        // node) still reports the remainder as the anonymous holder it can prove - never dropped, never
+        // invented.
+        let unnamed = (running + queued).saturating_sub(children);
+        if unnamed > 0 {
+            let named_running = running.saturating_sub(children.min(running));
+            let named_queued = queued.saturating_sub(children.saturating_sub(running));
+            holders.push(Holder::new("", format!("{named_running} subagent(s) running, {named_queued} queued"), 0));
         }
     }
     // AN OVERDUE OPERATION IS WORK, AND IT NAMES NOBODY (23/11). `activity_of` calls the node busy on
@@ -234,6 +317,10 @@ where
                 // Neither \"working\" nor \"paused\": it has not started, and it is the one kind of not-started
                 // turn an install cannot hurt (module note, measurement 2).
                 "  not started yet, and does not hold the deploy"
+            } else if holder.paused {
+                // The runtime's own word: this child stopped at its step boundary for the install and is owed a
+                // resume. It is not working, and it is not the reader's guess either.
+                "  paused for the deploy"
             } else if holder.queued {
                 // "working" would be a lie about a turn that has not run a single step.
                 "  not started yet"
@@ -291,6 +378,13 @@ where
         if holder.completion {
             continue;
         }
+        // A CHILD THAT THE RUNTIME REPORTS AS `paused` HAS ALREADY LET GO (24/11): it stopped at its own step
+        // boundary for this install and the node owes it a resume, which happens after the swap. Passing over it
+        // is the same act as passing over a session that recorded a pause - the proof is the runtime's record
+        // instead of the session's own file.
+        if holder.paused {
+            continue;
+        }
         if holder.session.is_empty() {
             unnamed.get_or_insert_with(|| format!(
                 "the holder `{}` names no session, so nothing proves it paused", holder.label));
@@ -300,6 +394,9 @@ where
         // step boundary (lua/core/deploy_pause.lua), so a queued turn can never have one for this request - and
         // passing over it would start work under an install. It is reported, by name, and the request fails.
         if holder.queued {
+            // EXPIRED IS NOT A HOLD (27/11): the node said this run waited past its own bound and refuses it by
+            // name at the next free thread, so failing the install on it would fail on work that cannot start.
+            if holder.expired { continue; }
             named.get_or_insert_with(|| format!(
                 "session {} has a turn admitted and not started ({})", short(&holder.session), holder.label));
             continue;

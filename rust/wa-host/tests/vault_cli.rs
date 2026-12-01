@@ -39,13 +39,26 @@ struct Home {
     dir: PathBuf,
 }
 
+/// Where a test home goes: the first temp directory that no git checkout contains (29/11). The fleet key's
+/// import refuses a path `git add` reaches (`key_path_in_git_checkout`), and the fast runner's TMPDIR sits
+/// in `<checkout's parent>/.wa-scratch`, which is inside a checkout on a node whose parent directory is one -
+/// two rows here were red for that alone. None is a named failure.
+fn scratch_root() -> PathBuf {
+    let in_checkout = |start: &std::path::Path| start.ancestors().any(|dir| dir.join(".git").exists());
+    let candidates = [std::env::temp_dir(), PathBuf::from("/tmp"), PathBuf::from("/var/tmp")];
+    for candidate in &candidates {
+        if !in_checkout(candidate) { return candidate.clone(); }
+    }
+    panic!("vault_cli needs a scratch directory outside any git checkout; every candidate is inside one: {candidates:?}");
+}
+
 impl Home {
     fn new(tag: &str) -> Home {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("wa-vault-cli-{tag}-{}-{nanos}", std::process::id()));
+        let dir = scratch_root().join(format!("wa-vault-cli-{tag}-{}-{nanos}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".wasm-agent")).expect("temp home");
         Home { dir }

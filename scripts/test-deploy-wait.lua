@@ -60,6 +60,20 @@ end
 local live = wait.decode(request(), "1700000000000000000-1-0.json", NOW)
 eq(live.verb, "deploy", "a deploy is a wait")
 eq(live.to, SHA, "the wait names the commit that is coming")
+-- THE COMMIT THE TEXTS NAME (24/11). A request carries the commit it DEMANDED when it has one
+-- (`--expected-sha`: deploy.sh revalidates it and installs nothing else) and otherwise the target it RECORDED
+-- when it was written. That recorded value is now what a deploy would install - on `work` it was a host bundle's
+-- main seven days behind, while the installer built HEAD (docs/DEPLOY-TARGET.md) - and the pause line an
+-- operator reads is composed from this field, so it names the commit that is actually coming.
+local awaiting = wait.decode(json.encode({ verb = "deploy", target_commit = SHA, queued_at = NOW - 10 }),
+  "1700000000000000000-1-0.json", NOW)
+eq(awaiting.to, SHA, "a request that only recorded a target names it")
+local both = wait.decode(json.encode({ verb = "deploy", expected_sha = SHA,
+  target_commit = "74d48431a1b2c3d4e5f60718293a4b5c6d7e8f90", queued_at = NOW - 10 }),
+  "1700000000000000000-1-0.json", NOW)
+eq(both.to, SHA, "a demanded commit outranks the recorded target")
+says(pause.say(awaiting), SHA:sub(1, 12), "the pause line's (target commit ...) names the commit that is coming")
+says(pause.not_happened_text(awaiting, NOW), SHA:sub(1, 12), "and so does the line for an install that did not happen")
 eq(live.since, NOW - 120, "and when it was asked for")
 eq(live.source, "request", "a file in the box is a request")
 eq(live.bound_seconds, wait.DEFAULT_BOUND, "with the harness bound when none is given")
@@ -153,7 +167,12 @@ says(refusal, "deploy_waiting:", "a refusal starts with the name a log and a tes
 says(refusal, "wa-sentinel request withdraw 1700000000000000000-1-0", "and names the way out")
 says(refusal, "Nothing was lost", "and says a wait is not a failure")
 local unnamed = wait.refusal({ id = "x", since = NOW - 5 }, NOW)
-says(unnamed, "an unnamed commit", "a request that recorded no commit says so")
+says(unnamed, "an install that is starting",
+  "a request that recorded no commit says an install is starting")
+ok(unnamed:find("waiting for the install of", 1, true) == nil
+   and unnamed:find("8082b42e1111", 1, true) == nil,
+  "and names no commit, because there is none to name")
+says(unnamed, "deploy request x", "it still names the request that is waiting")
 
 -- 4. One predicate for both halves of the signal: the installer's marker still wins (its sentence is the one
 -- an operator and the deploy tests already read), and with no marker the request answers instead.

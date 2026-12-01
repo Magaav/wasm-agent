@@ -119,6 +119,8 @@ mod quiet_launch_tests;
 mod intake_tests;
 #[cfg(test)]
 mod queue_tests;
+#[cfg(test)]
+mod foreign_home_tests;
 // Withdrawing a request: the operator's answer to a request that is held and no longer wanted, and the
 // refusal that keeps a claimed one running. A file of its own because it is about the queue's contract.
 #[cfg(test)]
@@ -200,6 +202,22 @@ fn request_lock_path() -> PathBuf {
     sentinel_dir().join("request.lock")
 }
 
+/// IS THIS STILL MY BOX? (factory law 3, Fable 01/12). MEASURED 01/12 01:28Z: a row started a watcher in a scratch home,
+/// its cleanup removed the home, and the watcher ran on for minutes - every tick's `stop_path()` goes through
+/// `sentinel_dir()`, which RECREATES the box, so a stop file could never be seen and nothing ended it. The watcher
+/// holds its lock file open; when the file at the lock's path is no longer that file (removed, or replaced by a new
+/// box), the box it was started for is gone and the watcher exits - without touching the path, so nothing is recreated.
+pub(crate) fn box_still_mine(lock: &std::fs::File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(held), Ok(now)) = (lock.metadata(), std::fs::metadata(path)) else { return false };
+        held.dev() == now.dev() && held.ino() == now.ino()
+    }
+    #[cfg(not(unix))]
+    { let _ = (lock, path); true }
+}
+
 fn open_lock(path: &Path) -> Result<std::fs::File> {
     Ok(std::fs::OpenOptions::new()
         .create(true)
@@ -216,16 +234,57 @@ enum WatcherState {
     LegacyUnverified(u32),
 }
 
-fn classify_watcher(lock_busy: bool, recorded_pid: Option<u32>, recorded_pid_alive: bool) -> WatcherState {
+fn classify_watcher(lock_busy: bool, recorded_pid: Option<u32>, recorded_pid_trusted: bool) -> WatcherState {
     if lock_busy {
         WatcherState::Running
-    } else if let Some(pid) = recorded_pid.filter(|_| recorded_pid_alive) {
+    } else if let Some(pid) = recorded_pid.filter(|_| recorded_pid_trusted) {
         // A pre-lock sentinel might still be watching. Do not start a second watcher based on
         // incomplete evidence; require an operator to check status/service before retrying.
         WatcherState::LegacyUnverified(pid)
     } else {
         WatcherState::NotRunning
     }
+}
+
+/// DOES THE PID FILE STILL NAME A WATCHER? (29/11, Victor: "just turning the node instance on should make it reachable".)
+///
+/// MEASURED on work (a docker container): the lifetime lock was free, `sentinel.pid` still said `16` from the container
+/// before, and in the NEW pid namespace pid 16 was alive again - almost certainly the entrypoint's own `wa-sentinel
+/// start`, the third child it spawns. A bare `kill -0` said "alive", so the watcher refused to start with
+/// "unverified live pid 16; refusing a second watcher" and NOTHING ran until a person typed `wa`. A pid file that
+/// outlives its pid namespace is therefore not evidence of a watcher; two facts replace it:
+///
+///   (a) the recorded pid is not our own process - in a fresh namespace our own pid IS the number the stale file
+///       carries, and a process cannot be a second copy of itself;
+///   (b) the recorded pid is really a `wa-sentinel ... watch` process, read from /proc/<pid>/exe and cmdline, so a
+///       recycled number held by any other program is not mistaken for the watcher.
+///
+/// Where /proc says nothing (Windows), only (a) is applied: the fallback keeps its old meaning rather than inventing
+/// a pass, because there the pid cannot be recycled across a container restart the way it was here.
+fn watcher_pid_trusted(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() { return false; }
+    if !pid_alive(pid) { return false; }
+    #[cfg(windows)] { true }
+    #[cfg(not(windows))] { pid_looks_like_watch(pid) }
+}
+
+/// /proc evidence that this pid runs the watcher: the executable is a wa-sentinel, and its arguments name the watch
+/// verb. Both halves are required - the entrypoint also runs `wa-sentinel`, but with `start` (which is the very process
+/// that inherited the stale number).
+#[cfg(not(windows))]
+fn pid_looks_like_watch(pid: u32) -> bool {
+    let exe_named = std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+        .and_then(|path| path.file_name().and_then(|name| name.to_str().map(|s| s.to_string())))
+        .map(|name| name.starts_with("wa-sentinel"))
+        .unwrap_or(false);
+    let args: Vec<String> = std::fs::read(format!("/proc/{pid}/cmdline")).map(|raw| {
+        String::from_utf8_lossy(&raw).split('\0').filter(|part| !part.is_empty()).map(|part| part.to_string()).collect()
+    }).unwrap_or_default();
+    if args.is_empty() { return false; }
+    let named = exe_named || args.first().map(|first| {
+        first.rsplit('/').next().map(|name| name.starts_with("wa-sentinel")).unwrap_or(false)
+    }).unwrap_or(false);
+    named && args.iter().any(|arg| arg == "watch")
 }
 
 /// Probe the lifetime lock held only by `watch`. The pid fallback detects an older installed build
@@ -243,8 +302,8 @@ fn watcher_state() -> Result<WatcherState> {
     if lock_busy {return Ok(WatcherState::Running);}
     let pid = std::fs::read_to_string(pid_path()).ok()
         .and_then(|text| text.trim().parse::<u32>().ok());
-    let alive = pid.map(pid_alive).unwrap_or(false);
-    Ok(classify_watcher(lock_busy, pid, alive))
+    let trusted = pid.map(watcher_pid_trusted).unwrap_or(false);
+    Ok(classify_watcher(lock_busy, pid, trusted))
 }
 
 fn queue_lock() -> Result<std::fs::File> {
@@ -400,6 +459,97 @@ pub(crate) fn client_port() -> u16 {
 /// Where the installed binary lives. Not derived from the config directory: the install and the state
 /// are in different places, and guessing wrong made `restart` report "nothing installed at
 /// C:\Users\Victor\wasm-agent\wa.exe" - a path that never existed.
+// A SENTINEL ACTS ONLY ON THE HOME WHOSE SENTINEL IT IS (Fable 01/12). MEASURED 30/11 23:14Z and 23:15Z: a scratch
+// install's copy of this binary, run as `<scratch>/install/wa-sentinel stop` from a shell whose HOME was the
+// operator's, resolved the LIVE home - it wrote the live stop file and asked the live unit manager to stop
+// wa-sentinel.service, and the live sentinel stayed down for two hours.
+//
+// THE HOME SAYS WHO ITS SENTINEL IS, NOT THE CALLER'S ENVIRONMENT (Fable's read): the box records its owner,
+// <home>/.wasm-agent/sentinel/owner = the canonical path of the sentinel that serves this home. It is written by the
+// installer (deploy.sh, named) and by the first place-ruled call of a home that has none. WA_INSTALL_DIR never
+// overrides it - a scratch script that exports WA_INSTALL_DIR=<scratch install> with the operator's HOME is exactly
+// the incident with one more variable set. Bytes cannot decide either (the scratch copy was a byte copy).
+//   * a recorded owner: only that binary, or the binary the sentinel unit's ExecStart names (the node runs
+//     /usr/local/bin/wa-sentinel beside ~/.local/bin's copy), may run a place-ruled verb;
+//   * no record (migration): the home is claimed by the sentinel its unit names, else by <home>/.local/bin's - never
+//     by whoever calls first with an env var; a refused caller writes nothing, not even the record;
+//   * no record and no installed sentinel: a fresh home, and the first place-ruled call claims it.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Place { Allow, Claim(PathBuf), Refuse(String) }
+
+pub(crate) fn place_decision(exe: &Path, owner: Option<&Path>, home_installed: Option<&Path>, unit_binaries: &[PathBuf]) -> Place {
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let me = real(exe);
+    let unit_names_me = unit_binaries.iter().any(|unit| real(unit) == me);
+    let refuse = |who: &Path, why: &str| Place::Refuse(format!(
+        "refused(foreign_home): this sentinel is {}, and the home it resolved ({}) belongs to {} ({why}). Nothing was written and no manager was asked. Run that sentinel, or point HOME/WASM_AGENT_HOME at this sentinel's own home.",
+        me.display(), home().display(), who.display()));
+    if let Some(owner) = owner {
+        return if real(owner) == me || unit_names_me { Place::Allow } else { refuse(owner, "recorded in its box as the owner") };
+    }
+    let claimant = unit_binaries.first().cloned().or_else(|| home_installed.filter(|path| path.exists()).map(Path::to_path_buf));
+    match claimant {
+        Some(claimant) if real(&claimant) == me || unit_names_me => Place::Claim(me),
+        Some(claimant) => refuse(&claimant, "the sentinel its unit names or the one installed in the home"),
+        None => Place::Claim(me),
+    }
+}
+
+pub(crate) fn owner_path() -> PathBuf {
+    home().join(".wasm-agent").join("sentinel").join("owner")
+}
+
+/// The binaries a loaded sentinel unit starts, read from systemd (either manager); empty when there is none.
+fn sentinel_unit_binaries() -> Vec<PathBuf> {
+    if cfg!(windows) { return Vec::new(); }
+    let unit = std::env::var("WA_SENTINEL_UNIT").ok().filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "wa-sentinel.service".to_string());
+    let mut found = Vec::new();
+    for user in [false, true] {
+        let mut command = std::process::Command::new("systemctl");
+        if user { command.arg("--user"); }
+        let Ok(output) = command.args(["show", &unit, "-p", "ExecStart", "--value"]).output() else { continue };
+        let text = String::from_utf8_lossy(&output.stdout).to_string();
+        for part in text.split(';') {
+            if let Some(path) = part.trim().strip_prefix("path=") {
+                found.push(PathBuf::from(path.trim()));
+            }
+        }
+    }
+    found
+}
+
+/// The verbs the place rule covers: lifecycle, the watcher, and everything that writes into the box or performs from it.
+fn place_ruled(verb: &str) -> bool {
+    matches!(verb, "request" | "job" | "protocol" | "recover" | "autostart" | "once" | "start" | "restart" | "stop" | "watch")
+}
+
+fn refuse_foreign_home(verb: &str) -> Result<()> {
+    if cfg!(windows) || !place_ruled(verb) { return Ok(()); }
+    let Ok(exe) = std::env::current_exe() else { return Ok(()); };
+    let owner = std::fs::read_to_string(owner_path()).ok()
+        .map(|text| text.lines().next().unwrap_or("").trim().to_string())
+        .filter(|text| !text.is_empty()).map(PathBuf::from);
+    let name = exe.file_name().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("wa-sentinel"));
+    let home_installed = home().join(".local").join("bin").join(name);
+    // The cheap answer first: the unit is asked only when the record and the home alone refuse.
+    let mut decision = place_decision(&exe, owner.as_deref(), Some(&home_installed), &[]);
+    if matches!(decision, Place::Refuse(_)) || (owner.is_none() && matches!(decision, Place::Claim(_))) {
+        decision = place_decision(&exe, owner.as_deref(), Some(&home_installed), &sentinel_unit_binaries());
+    }
+    match decision {
+        Place::Allow => Ok(()),
+        Place::Claim(me) => {
+            let path = owner_path();
+            if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+            std::fs::write(&path, format!("{}\nclaimed by {verb} at {}\n", me.display(), now_epoch()))
+                .with_context(|| format!("record this home's sentinel in {}", path.display()))?;
+            Ok(())
+        }
+        Place::Refuse(refusal) => bail!("{refusal}"),
+    }
+}
+
 pub(crate) fn installed_binary() -> PathBuf {
     if let Ok(value) = std::env::var("WA_INSTALL_DIR") {
         if !value.is_empty() {
@@ -452,6 +602,22 @@ pub(crate) fn audit(verb: &str, detail: &str, reason: &str) {
 pub(crate) fn say(message: &str) {
     #[cfg(windows)] if windows_service::active() {windows_service::log(message);return;}
     println!("  {message}");
+}
+
+/// A START THAT FAILS IS WRITTEN DOWN, NOT ONLY PRINTED (Fable 26/11, the work container).
+///
+/// MEASURED on work (a Docker container with no systemd), twice on 26/11 (10:36Z and 18:05Z): wa-entrypoint ran
+/// `wa-sentinel autostart on` and then `wa-sentinel start`, the start failed, and its reason went to the container's
+/// stdout only - the last "sentinel started" line in sentinel.log was 25/11 20:59Z. An hour later `wa update` answered
+/// "no sentinel watcher ownership was verified", so whoever read the node had two symptoms and no cause: the ONE file
+/// they read said nothing about either start.
+///
+/// The failure is therefore audited beside every other lifecycle fact, in the same tabbed shape (epoch, then
+/// `start_failed`, then the reason), and only for `start`: a `stop` that fails is already reported by the verb and by
+/// the exit code, and logging every verb's failure here would grow the file for reasons it was not written for.
+pub(crate) fn note_failed_start(verb: &str, error: &anyhow::Error) {
+    if verb != "start" { return; }
+    audit("start_failed", &format!("{error:#}"), "the watcher was not started; nothing is watching this node");
 }
 
 // ---------------------------------------------------------------- the node
@@ -512,9 +678,16 @@ pub(crate) fn node_activity() -> Option<bool> {
 /// graceful maintenance treats as busy. Scalars and arrays for `subagents` are rejected: the
 /// contract is one object, not "whatever looks like a count".
 pub(crate) fn activity_of(value: &Value) -> Option<bool> {
-    if !value.get("ok").and_then(Value::as_bool)? {
-        return Some(false); // stalled
-    }
+    // A STALLED NODE IS NOT A BUSY ONE (r8b (i), Fable 24/11). `ok:false` is how the runtime says a lane's beat
+    // is gone; the old first line read that as "busy", so a dead lane held every restart and every deploy behind
+    // an idle gate that could never open, and the node needed a human. The contract is NOT loosened: every field
+    // below is still required (a body missing one is ambiguous, which is still busy), and "not busy" needs the
+    // whole picture - no run in flight, no queue, no operation, no subagent - plus the runtime saying the stall
+    // is a stall. A node that refuses runs for another reason (`run_journal_failed`) stays busy: interrupting it
+    // is not what it needs.
+    let ok = value.get("ok").and_then(Value::as_bool)?;
+    let stalled_worker = value.get("worker").and_then(Value::as_str).map(|word| word == "stalled").unwrap_or(false);
+    let journal_failed = value.get("run_journal_failed").and_then(Value::as_bool).unwrap_or(false);
     // These are required by the health contract. The old code defaulted `current`/`queue` to idle,
     // which is how a supervisor stops a node whose state it cannot actually see.
     let current = value.get("current")?;
@@ -529,14 +702,31 @@ pub(crate) fn activity_of(value: &Value) -> Option<bool> {
     if overdue {
         return Some(false);
     }
-    // `workers` must be present, and each child must be an object with a string state. A malformed
-    // child is ambiguous, not alive.
+    // A STALLED NODE IS NOT A BUSY ONE, BUT ONLY AN EMPTY ONE IS IDLE (r8b (i), Fable 24/11, corrected in
+    // change/deploy-hold-r8b-2): the first cut of this returned Some(true) HERE - before the operations and
+    // subagents checks below - so a stalled node with an unsettled background operation or a running subagent
+    // read IDLE, and graceful maintenance (a deploy, a restart) would have killed that work. The decision is
+    // therefore made at the END, after every other fact has been read; what a stall may skip is only the
+    // "every worker is alive" loop, because that is the state the word describes.
+    let stalled_now = !ok && stalled_worker && !journal_failed;
+    // `workers` must be present and every child an object with a string state, whatever the state says (a
+    // malformed child is ambiguous, never idle).
     let workers = value.get("workers")?.as_array()?;
-    for worker in workers {
-        let state = worker.as_object()?.get("state")?.as_str()?;
-        if state != "alive" {
-            return Some(false);
+    if !stalled_now {
+        for worker in workers {
+            let state = worker.as_object()?.get("state")?.as_str()?;
+            if state != "alive" {
+                return Some(false);
+            }
         }
+    } else {
+        // Still validated when the stall is what is being read: a malformed entry is ambiguous, not idle.
+        for worker in workers {
+            worker.as_object()?.get("state")?.as_str()?;
+        }
+    }
+    if !ok && !stalled_now {
+        return Some(false); // not ok, and not the wedge this supervisor can clear: busy
     }
     // `execution_schema` is the runtime declaring which execution summary it reports. Schema 1
     // requires `subagents`; a legacy body may omit both. Any *other* schema is one this sentinel
@@ -621,6 +811,12 @@ pub(crate) fn activity_of(value: &Value) -> Option<bool> {
                 }
             }
         }
+    }
+    // EVERYTHING ELSE SAID IDLE: now the stall can be honoured. A dead lane with nothing in flight has no work
+    // to interrupt, so maintenance may proceed; with the `stalled_now` guard above, an operation, a subagent or
+    // a pending run has already answered Some(false) long before this line.
+    if stalled_now {
+        return Some(true);
     }
     Some(true)
 }
@@ -1096,18 +1292,43 @@ fn unit_ownership(unit: &str, load_state: &str, exec_start: &str, binary: &Path)
 fn owning_unit(binary: &Path) -> Option<String> {
     let unit = std::env::var("WA_SERVICE_UNIT").ok().filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "wa-serve.service".to_string());
-    let show = |field: &str| -> String {
-        std::process::Command::new("systemctl")
+    // EITHER MANAGER (r8b (i), Fable 24/11): this laptop's node is a `systemd --user` unit, and `systemctl show`
+    // without `--user` cannot see one - so the ownership question would answer "no unit" on the very node the
+    // bug was measured on, and recovery would fall back to the pid refusal. Both managers are asked, system
+    // first, and the first that reports the unit loaded answers.
+    let show = |user: bool, field: &str| -> String {
+        let mut command = std::process::Command::new("systemctl");
+        if user { command.arg("--user"); }
+        command
             .args(["show", &unit, "-p", field, "--value"])
             .output()
             .ok()
             .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
             .unwrap_or_default()
     };
-    match unit_ownership(&unit, &show("LoadState"), &show("ExecStart"), binary) {
-        Ownership::Unit(unit) => Some(unit),
-        Ownership::Spawn => None,
+    for user in [false, true] {
+        if show(user, "LoadState") != "loaded" { continue; }
+        if let Ownership::Unit(unit) = unit_ownership(&unit, "loaded", &show(user, "ExecStart"), binary) {
+            return Some(unit);
+        }
     }
+    None
+}
+
+/// The manager a unit lives in: false for the system manager, true for the user manager. Read, never guessed -
+/// `systemctl show` of the unit answers which one knows it at all.
+#[cfg(target_os = "linux")]
+fn unit_is_user(unit: &str) -> bool {
+    let loaded = |user: bool| -> bool {
+        let mut command = std::process::Command::new("systemctl");
+        if user { command.arg("--user"); }
+        command.args(["show", unit, "-p", "LoadState", "--value"])
+            .output()
+            .ok()
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim() == "loaded")
+            .unwrap_or(false)
+    };
+    !loaded(false) && loaded(true)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1120,7 +1341,10 @@ fn owning_unit(_binary: &Path) -> Option<String> {
 /// this process guessed.
 #[cfg(target_os = "linux")]
 fn start_via_unit(unit: &str) -> Result<u32> {
-    let output = std::process::Command::new("systemctl")
+    let user = unit_is_user(unit);
+    let mut restart = std::process::Command::new("systemctl");
+    if user { restart.arg("--user"); }
+    let output = restart
         .args(["restart", unit])
         .output()
         .context("run systemctl restart")?;
@@ -1131,7 +1355,9 @@ fn start_via_unit(unit: &str) -> Result<u32> {
              this watcher will not spawn a second serve beside it - run `sudo systemctl restart {unit}`"
         );
     }
-    let pid = std::process::Command::new("systemctl")
+    let mut show = std::process::Command::new("systemctl");
+    if user { show.arg("--user"); }
+    let pid = show
         .args(["show", unit, "-p", "MainPID", "--value"])
         .output()
         .ok()
@@ -2058,6 +2284,33 @@ fn verb_recover(reason:&str)->Result<String> {
         }
         watchdog::Plan::Refuse { detail } => bail!("{detail}"),
     }
+    // A NODE THE OS OWNS IS RECOVERED THROUGH ITS UNIT (r8b (i), Fable 24/11). MEASURED on this laptop: the
+    // node is run by `wa-serve.service` (systemd --user), so the pid on the port is NOT the pid this sentinel
+    // recorded - it never started it - and `stop_node_verified` refused with "refusing to stop pid N ... it is
+    // not the node this sentinel started (record pid M)". The only remedy was a human `systemctl restart`.
+    //
+    // A livelock guard is the wrong fix and killing a pid the unit owns is worse (systemd restarts it, and two
+    // serves on one port is the 61,117-restart incident). The unit IS the supervisor, so recovery is a fact
+    // asked of it: `systemctl restart <unit>` stops what it owns and starts the same bytes, and the MainPID it
+    // reports becomes the record. When no unit owns this install the pid path below runs exactly as before.
+    let owner = owning_unit(&binary);
+    say(&format!("recover: the node's owner is {} (unit {}, installed {})",
+        match &owner { Some(unit) => format!("the unit {unit}"), None => "no unit: this watcher spawns it".to_string() },
+        std::env::var("WA_SERVICE_UNIT").unwrap_or_else(|_| "wa-serve.service".into()), binary.display()));
+    if let Some(unit) = owner {
+        say(&format!("asking {unit} to restart the node (the OS owns it, not this watcher)"));
+        let pid = start_via_unit(&unit)?;
+        let mut up = false;
+        for _ in 0..start_wait_secs().saturating_mul(2) {
+            if node_is_up() { up = true; break; }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        if !up {
+            bail!("recovery restarted {unit} (MainPID {pid}) but health was not confirmed within {}s", start_wait_secs());
+        }
+        audit("recover", "unit restart of the installed bytes", reason);
+        return Ok(format!("node recovered through {unit} (MainPID {pid}); interrupted effects must be reconciled"));
+    }
     if pid_on_port(node_port()).is_some() {stop_node_verified(reason,false)?;}
     start_and_verify(&binary,reason).map_err(|error|anyhow::anyhow!("recovery started the node but health was not confirmed: {error}"))?;
     Ok("node recovered; interrupted effects must be reconciled".into())
@@ -2494,18 +2747,6 @@ impl Held {
     }
 }
 
-/// How long a session is given to reach a step boundary before a wait for idle is reported as bounded.
-/// The installer writes the same number into the deploy-pending marker and its phase record
-/// (`WA_DEPLOY_IDLE_BOUND`, scripts/upgrade.sh); this is the sentinel's read of that one knob, so the
-/// deferral line and the installer cannot disagree about how long "waiting" may last.
-pub(crate) fn deploy_idle_bound_secs() -> u64 {
-    std::env::var("WA_DEPLOY_IDLE_BOUND")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(1800)
-}
-
 /// How long a deploy request may be held for a busy node before it proceeds over PAUSED sessions only.
 ///
 /// Three minutes (22/11): a session on this build pauses at its next step boundary, so the node is idle in
@@ -2788,9 +3029,18 @@ pub(crate) fn replay_requeues() -> u32 {
     back
 }
 
+/// The held line's words, with THE bound the hold is enforced by (`hold_bound_secs`, the one the request loop
+/// compares `waited` with). It printed the installer's idle bound (`WA_DEPLOY_IDLE_BOUND`, 1800 s) while the hold
+/// passed over paused sessions at 180 s (deploy-bound-number, 22/11): one number on screen, another enforced.
+fn hold_line(why: &str, bound: u64) -> String {
+    if bound == 0 {
+        return format!("{why} (waiting for idle; running turns pause at their next step, no bound: WA_DEPLOY_HOLD_BOUND=0)");
+    }
+    format!("{why} (waiting for idle; running turns pause at their next step, bound {bound}s)")
+}
+
 fn announce_hold(held: &mut Held, key: &str, verb: &str, why: &str, asked: &str) {
-    let bound = deploy_idle_bound_secs();
-    let why = format!("{why} (waiting for idle; running turns pause at their next step, bound {bound}s)");
+    let why = hold_line(why, hold_bound_secs());
     if let Ok(bytes) = std::fs::read(sentinel_dir().join("requests").join(key)) {
         if let Ok(request) = serde_json::from_slice::<Value>(&bytes) {
             if let Err(error) = deploy_protocol::record(&request, key.trim_end_matches(".json"), "held", &why) {
@@ -3198,7 +3448,7 @@ fn request(args: &[String]) -> Result<()> {
     if verb == "deploy" && !fields.contains_key("expected-sha") {
         match deploy_protocol::target_commit() {
             Some(commit) => { fields.insert("target_commit".into(), json!(commit.clone())); recorded_commit = Some(commit); }
-            None => say("no target commit recorded: origin/main of the deploy tree could not be read"),
+            None => say("no target commit recorded: the commit a deploy of the deploy tree would install could not be read"),
         }
     }
     if let Some(sha) = fields.remove("expected-sha") {
@@ -3263,7 +3513,7 @@ fn request(args: &[String]) -> Result<()> {
     say("the sentinel performs it - it is the only thing that stops or starts this node");
     if let Some(commit) = &recorded_commit {
         // The commit is a fact about this request, not about main: main may move before it runs.
-        say(&format!("target commit {commit} recorded (origin/main now; a later move of main does not change this request)"));
+        say(&format!("target commit {commit} recorded (what a deploy now would install; a later move of main does not change this request)"));
     }
     // What the queue implies, at the moment of writing. A verb that replaces the node runs only when the node
     // is idle - and the turn writing the request is exactly what makes the node busy, so continuing it is how
@@ -3503,10 +3753,18 @@ fn watch() -> Result<()> {
         say("settled an unreported deploy left by the previous watcher (see sentinel.log: deploy-outcome)");
     }
     let mut swept = Instant::now();
+    let watched_lock = watcher_lock_path();
     if !load_triggers().is_empty() {
         say(&format!("triggers: {}", triggers_path().display()));
     }
     loop {
+        // First, and before anything that resolves the box (sentinel_dir() would recreate a removed one).
+        if !box_still_mine(&_watcher_lock, &watched_lock) {
+            intake_stop.store(true,std::sync::atomic::Ordering::Release);
+            let _=intake_thread.join();
+            say(&format!("my box is gone ({} is no longer the lock this watcher holds) - stopping", watched_lock.display()));
+            return Ok(());
+        }
         if stop_path().exists() || service_stopping() {
             intake_stop.store(true,std::sync::atomic::Ordering::Release);
             let _=intake_thread.join();
@@ -3947,17 +4205,96 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// One line, because the operator question this answers is "is it up", and the `/health` document that
 /// used to be inlined here is four kilobytes of JSON that the answer had to be read past. That document
 /// has its own verb now (`wa-sentinel health`); it is evidence for a machine, not a status line.
-pub(crate) fn node_line(port: u16, up: bool, pid: Option<u32>) -> String {
-    format!(
-        "node:      {}  port {port}  {}",
-        if up { "up  " } else { "down" },
-        match pid {
-            Some(pid) => format!("pid {pid}"),
-            None if up => "pid unknown: the port answers but no owner could be read".to_string(),
-            None => "no process on the port".to_string(),
+///
+/// WHO ANSWERS (Fable 26/11, the work container). MEASURED on work: `wa-sentinel status` said
+/// `node:      down  port 8799  no process on the port` *while* `wa call work` was being answered. A person reading that
+/// line concludes the node is gone and the mesh says otherwise, and the line named neither the process that answered nor
+/// the door it answered on - so there was nothing to check next. The line therefore names the process when it can
+/// (`pid N (wa serve)`), says when that process is a `wa` CLI rather than a watcher (`pid N (wa chat - an interactive wa,
+/// not a watcher)`), and - when the node's port is empty but something with this home answers the mesh - appends that
+/// fact with its pid and door.
+///
+/// `who` and `mesh` are passed in rather than read here, so the wording is a test's: `describe_argv` takes a pid's argv
+/// and nothing else.
+pub(crate) fn node_line(port: u16, up: bool, pid: Option<u32>, who: Option<String>, mesh: Option<String>) -> String {
+    let owner = match pid {
+        Some(pid) => match who.filter(|named| !named.is_empty()) {
+            Some(named) => format!("pid {pid} ({named})"),
+            None => format!("pid {pid}"),
+        },
+        None if up => "pid unknown: the port answers but no owner could be read".to_string(),
+        None => "no process on the port".to_string(),
+    };
+    let mut line = format!("node:      {}  port {port}  {owner}", if up { "up  " } else { "down" });
+    if !up {
+        if let Some(mesh) = mesh.filter(|named| !named.is_empty()) {
+            line.push_str(&format!("; the mesh is answered by {mesh}, which is not this node"));
         }
-    )
+    }
+    line
 }
+
+/// What a process's own argv says it is, in the words a status line can use: `wa serve`, `wa chat - an interactive wa,
+/// not a watcher`, `wa-sentinel watch`, or the program's own name when it is neither.
+pub(crate) fn describe_argv(argv: &str) -> String {
+    let fields: Vec<&str> = argv.split_whitespace().collect();
+    let first = match fields.first() { Some(first) => *first, None => return String::new() };
+    let program = first.rsplit('/').next().unwrap_or(first);
+    let subcommand = fields.iter().skip(1).find(|arg| !arg.starts_with('-')).copied().unwrap_or("");
+    match program {
+        "wa-sentinel" | "wa-sentinel.exe" => {
+            if subcommand.is_empty() { "wa-sentinel".to_string() } else { format!("wa-sentinel {subcommand}") }
+        }
+        "wa" | "wa.exe" => match subcommand {
+            "" => "wa".to_string(),
+            "serve" => "wa serve".to_string(),
+            other => format!("wa {other} - an interactive wa, not a watcher"),
+        },
+        other => other.to_string(),
+    }
+}
+
+/// A pid's own argv, space-separated, when this host can read it (`/proc`; nothing else is portable).
+#[cfg(not(windows))]
+pub(crate) fn process_argv(pid: u32) -> Option<String> {
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let joined = String::from_utf8_lossy(&raw).split('\0').filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
+    let trimmed = joined.trim().to_string();
+    if trimmed.is_empty() { None } else { Some(trimmed) }
+}
+#[cfg(windows)]
+pub(crate) fn process_argv(_pid: u32) -> Option<String> { None }
+
+/// SOMETHING WITH THIS NODE'S HOME IS RUNNING WHILE NOTHING HOLDS ITS PORT (Fable 26/11, the work container).
+///
+/// MEASURED on work: `status` said `node: down  port 8799  no process on the port` while `wa call work` was answered -
+/// an interactive `wa` had this node's home open. The line named no process at all, so the next thing to check had to be
+/// guessed. This walks `/proc` for a `wa` door whose environment carries this node's home - skipping this process's own
+/// pid and skipping `wa serve`, which would be holding the port - and names the first: pid and door.
+#[cfg(not(windows))]
+pub(crate) fn mesh_answer() -> Option<String> {
+    let home = std::env::var("WASM_AGENT_HOME").unwrap_or_default();
+    if home.is_empty() { return None; }
+    let needle = format!("WASM_AGENT_HOME={home}");
+    let me = std::process::id();
+    let mut entries: Vec<u32> = std::fs::read_dir("/proc").ok()?
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .collect();
+    entries.sort_unstable();
+    for pid in entries {
+        if pid == me { continue; }
+        let argv = match process_argv(pid) { Some(argv) => argv, None => continue };
+        let what = describe_argv(&argv);
+        if what == "wa serve" || !(what == "wa" || what.starts_with("wa ") || what.starts_with("wa-sentinel ")) { continue; }
+        let environ = match std::fs::read(format!("/proc/{pid}/environ")) { Ok(raw) => raw, Err(_) => continue };
+        if String::from_utf8_lossy(&environ).split('\0').any(|pair| pair == needle) {
+            return Some(format!("pid {pid} ({what})"));
+        }
+    }
+    None
+}
+#[cfg(windows)]
+pub(crate) fn mesh_answer() -> Option<String> { None }
 
 /// The sentinel fact `status` prints. A sentinel has no port - it is a process that reads a queue and
 /// supervises the node - so the line says that instead of leaving a blank where a port would be.
@@ -4040,7 +4377,13 @@ fn status() -> Result<()> {
     // from a file could name the node that *was* serving this port, which is the mistake `status` must not
     // make. When the node is down there is nothing to ask.
     let node_pid = if node_up { pid_on_port(port) } else { None };
-    say(&node_line(port, node_up, node_pid));
+    say(&node_line(
+        port,
+        node_up,
+        node_pid,
+        node_pid.and_then(process_argv).as_deref().map(describe_argv),
+        if node_up { None } else { mesh_answer() },
+    ));
     // WHO IS THE WATCHER, decided by the fact a stray pid cannot fake: the lifetime lock only `watch` holds.
     // Measured 2026-10-20: a deploy's own child could not open the watcher process with SYNCHRONIZE, so a
     // status that required that open called a live watcher (pid 8528, serving requests, lock held) "down",
@@ -4100,8 +4443,8 @@ fn status() -> Result<()> {
     say(&format!("requests:  {pending} waiting, {done} done, {failed} failed"));
     // THE HEALTH LINE (23/11, G blocker): how many sessions are paused for a deploy right now, and how long the
     // oldest has been waiting. A pause is a promise this node resumes; a promise two hours old must be visible.
-    let (paused_count, paused_oldest, paused_abandoned) = paused_summary(now_epoch());
-    say(&format!("paused sessions: {paused_count}, oldest {}, abandoned: {paused_abandoned}",
+    let (paused_live, paused_oldest, paused_stale, paused_abandoned) = paused_summary(now_epoch());
+    say(&format!("paused sessions: {paused_live}, oldest {}, stale: {paused_stale}, abandoned: {paused_abandoned}",
         match paused_oldest {
             Some(since) => age(now_epoch(), since),
             None => "none".to_string(),
@@ -4175,9 +4518,19 @@ fn status() -> Result<()> {
 /// by two hours with nothing visible anywhere. One line, always printed, so "paused sessions: 0, oldest none" is a
 /// fact an operator can check rather than an absence they have to notice. The records are the ones
 /// lua/core/deploy_pause.lua writes at the moment a session pauses (`<data>/deploy-paused/<session>.json`).
-pub(crate) fn paused_summary(now: u64) -> (usize, Option<u64>, usize) {
+/// The window a pause can be live in: the SAME number as lua/core/deploy_pause.lua's RESUME_WINDOW_SECONDS
+/// (6 h). One constant, stated here, because the health line must count what the repair acts on - a record the
+/// repair would never touch is not a promise in flight.
+pub(crate) fn pause_window_secs() -> u64 { 6 * 3600 }
+
+/// (live, oldest live, stale, abandoned) - see [`paused_summary`].
+pub(crate) fn paused_summary(now: u64) -> (usize, Option<u64>, usize, usize) {
     let mut count = 0usize;
     let mut oldest: Option<u64> = None;
+    // A record older than the window, or one the node cannot date, is STALE: it can never be resumed, and the
+    // sweep closes it. Counted apart, so "paused sessions" is work in flight and not a graveyard (measured 24/11:
+    // 53 records, "oldest 1d", none of them live).
+    let mut stale = 0usize;
     // A pause the node gave up on (lua/core/deploy_pause.lua `mark_abandoned`): the resume could not run after its
     // re-arms, and that is a fact an operator must see, not a pause that quietly stays.
     let mut abandoned = 0usize;
@@ -4197,14 +4550,18 @@ pub(crate) fn paused_summary(now: u64) -> (usize, Option<u64>, usize) {
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or(Value::Null);
             let since = record.get("since").and_then(Value::as_u64).filter(|at| *at > 0);
             // An undated record is still a pause the node owes: it is COUNTED, and it never reads as "none".
-            if let Some(since) = since {
-                if since <= now && oldest.map(|at| since < at).unwrap_or(true) {
-                    oldest = Some(since);
+            match since {
+                Some(since) if since <= now && now - since <= pause_window_secs() => {
+                    if oldest.map(|at| since < at).unwrap_or(true) {
+                        oldest = Some(since);
+                    }
                 }
+                _ => stale += 1,
             }
         }
     }
-    (count, oldest, abandoned)
+    let live = count.saturating_sub(stale);
+    (live, oldest, stale, abandoned)
 }
 
 fn print_help() {
@@ -4305,6 +4662,10 @@ fn main() -> Result<()> {
     }
     let verb = args.first().map(String::as_str).unwrap_or("status");
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
+    if let Err(refusal) = refuse_foreign_home(verb) {
+        eprintln!("  sentinel: {refusal:#}");
+        std::process::exit(2);
+    }
     let outcome = match verb {
         "request" => request(rest),
         "job" => jobs::cli(rest),
@@ -4390,6 +4751,12 @@ fn main() -> Result<()> {
         }
     };
     if let Err(error) = outcome {
+        // A START THAT FAILS IS WRITTEN DOWN, NOT ONLY PRINTED (Fable 26/11, the work container). MEASURED twice on
+        // 26/11 (10:36Z, 18:05Z): the entrypoint ran `wa-sentinel autostart on` then `wa-sentinel start`, the start
+        // failed, and the reason went to the container's stdout only - the last "sentinel started" line in
+        // sentinel.log was 25/11 20:59Z. An hour later `wa update` said "no sentinel watcher ownership was verified",
+        // so the operator had two symptoms and no cause: the one file they read said nothing about either start.
+        note_failed_start(service_args.first().map(String::as_str).unwrap_or(""), &error);
         eprintln!("  sentinel: {error:#}");
         std::process::exit(1);
     }
@@ -4474,6 +4841,8 @@ mod self_update_tests {
     fn watcher_probe_fails_closed_for_running_legacy_pid_and_distinguishes_stopped() {
         assert_eq!(classify_watcher(true, Some(22), true), WatcherState::Running);
         assert_eq!(classify_watcher(false, Some(22), true), WatcherState::LegacyUnverified(22));
+        // 29/11: alive is not enough - a pid that is our own, or not a watcher, is NotRunning (see watcher_pid_trusted).
+        assert_eq!(classify_watcher(false, Some(22), false), WatcherState::NotRunning);
         assert_eq!(classify_watcher(false, Some(22), false), WatcherState::NotRunning);
         assert_eq!(classify_watcher(false, None, false), WatcherState::NotRunning);
     }
@@ -4654,6 +5023,47 @@ mod self_update_tests {
             "operation_overdue": false, "workers": [{"id": 0, "state": "busy"}]});
         assert_eq!(activity_of(&busy_run), Some(false));
 
+        // A STALLED NODE IS NOT A BUSY ONE (r8b (i)): a dead lane used to hold every restart and deploy behind
+        // an idle gate that could never open, and the node needed a human. The whole picture is required - no
+        // run, no queue, no operation, no subagent - and the runtime must say the stall is a stall.
+        let stalled_idle = json!({"ok": false, "worker": "stalled", "run_journal_failed": false,
+            "current": null, "queue": 0, "operation_overdue": false, "execution_schema": 1, "operations": [],
+            "subagents": {"queued": 0, "running": 0, "active": 0},
+            "workers": [{"id": 0, "state": "stalled"}]});
+        assert_eq!(activity_of(&stalled_idle), Some(true),
+            "a stalled node with nothing in flight has no work to interrupt");
+        // ...but a stalled node that still has a run in flight is busy, whatever the lane says.
+        let stalled_with_run = json!({"ok": false, "worker": "stalled", "run_journal_failed": false,
+            "current": {"label": "POST /chat"}, "queue": 0, "operation_overdue": false, "execution_schema": 1,
+            "operations": [], "subagents": {"queued": 0, "running": 0, "active": 0},
+            "workers": [{"id": 0, "state": "stalled"}]});
+        assert_eq!(activity_of(&stalled_with_run), Some(false));
+        // ...AND AN UNSETTLED OPERATION OR A RUNNING SUBAGENT IS STILL WORK (r8b (i), the ordering bug): the first
+        // cut answered idle before these checks, so a deploy or a restart would have killed that work.
+        let stalled_with_operation = json!({"ok": false, "worker": "stalled", "run_journal_failed": false,
+            "current": null, "queue": 0, "operation_overdue": false, "execution_schema": 1,
+            "operations": [{"operation_id": "op-1", "state": "running", "overdue": false}],
+            "subagents": {"queued": 0, "running": 0, "active": 0},
+            "workers": [{"id": 0, "state": "stalled"}]});
+        assert_eq!(activity_of(&stalled_with_operation), Some(false),
+            "a stalled node with an unsettled background operation is not idle");
+        let stalled_with_subagent = json!({"ok": false, "worker": "stalled", "run_journal_failed": false,
+            "current": null, "queue": 0, "operation_overdue": false, "execution_schema": 1, "operations": [],
+            "subagents": {"queued": 0, "running": 1, "active": 1},
+            "workers": [{"id": 0, "state": "stalled"}]});
+        assert_eq!(activity_of(&stalled_with_subagent), Some(false),
+            "a stalled node with a running subagent is not idle");
+        // ...and a node that refuses runs for another reason is not a wedge this supervisor can clear.
+        let journal_failed = json!({"ok": false, "worker": "stalled", "run_journal_failed": true,
+            "current": null, "queue": 0, "operation_overdue": false, "execution_schema": 1, "operations": [],
+            "subagents": {"queued": 0, "running": 0, "active": 0},
+            "workers": [{"id": 0, "state": "stalled"}]});
+        assert_eq!(activity_of(&journal_failed), Some(false));
+        // A body that says ok:false without saying it is a stall is still ambiguous-busy, not idle.
+        let not_ok_unknown = json!({"ok": false, "current": null, "queue": 0, "operation_overdue": false,
+            "workers": [{"id": 0, "state": "busy"}]});
+        assert_eq!(activity_of(&not_ok_unknown), Some(false));
+
         let queued = json!({"ok": true, "current": null, "queue": 3, "operation_overdue": false,
             "workers": [{"id": 0, "state": "alive"}]});
         assert_eq!(activity_of(&queued), Some(false));
@@ -4783,6 +5193,21 @@ mod self_update_tests {
 #[cfg(test)]
 mod watcher_ownership_tests {
     use super::*;
+    #[test]
+    fn a_stale_pid_from_another_pid_namespace_does_not_block_the_start() {
+        // MEASURED on work (docker, 10:31Z): the container restarted, the lock was free, sentinel.pid said 16 from the
+        // container before, and pid 16 in the NEW namespace was alive - the entrypoint's own `wa-sentinel start`.
+        // The watcher refused ("unverified live pid 16") and the node stayed down until a person typed `wa`.
+        // Two facts now replace "the number exists": it is not us, and it is a watcher.
+        assert!(!watcher_pid_trusted(std::process::id()), "our own pid is never a watcher we must not duplicate");
+        // This test binary is alive and is not a wa-sentinel watch: a recycled number held by any other program.
+        assert!(!watcher_pid_trusted(std::process::id() + 0), "an alive non-watcher pid is not evidence");
+        assert!(!watcher_pid_trusted(0), "pid 0 is not a watcher");
+        // And the classification that uses it: with nothing trusted, a free lock means NotRunning, so `start` runs.
+        assert_eq!(classify_watcher(false, Some(std::process::id()), watcher_pid_trusted(std::process::id())),
+            WatcherState::NotRunning);
+    }
+
     #[test]
     fn watcher_identity_never_promotes_a_recycled_pid() {
         assert_eq!(classify_watcher(true,Some(22),true),WatcherState::Running);

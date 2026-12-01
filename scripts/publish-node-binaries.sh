@@ -75,6 +75,19 @@ RUNNER="${WA_PUBLISH_RUNNER:-}"
 TARGET_DIR_FLAG=""
 say() { printf 'publish-node-binaries: %s\n' "$*"; }
 fail() { printf 'publish-node-binaries: %s\n' "$*" >&2; exit "${2:-2}"; }
+# WHERE THIS SCRIPT'S OWN LIBS ARE: beside it, not beside --repo. A copy of this publisher into a fixture tree
+# (scripts/test-land-signing.sh does exactly that) must keep building and publishing binaries, so the two steps
+# this file learned on 24/11 are sourced when they are there and REFUSED BY NAME when they are not - a
+# --publish run then says it cannot answer the components question instead of guessing at it.
+SELF="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)"
+_STEPS_OK=1
+for _lib in release-completeness.sh landing-components-publish.sh; do
+  if [ -f "$SELF/scripts/lib/$_lib" ]; then . "$SELF/scripts/lib/$_lib"; else _STEPS_OK=0; fi
+done
+if [ "$_STEPS_OK" != 1 ]; then
+  components_step() { say "components: scripts/lib/landing-components-publish.sh is not beside this publisher, so this run cannot publish the components bundle or say whether the landing is installable by download"; return 2; }
+  publish_report() { say "installable-by-download: unknown (scripts/lib/release-completeness.sh is not beside this publisher)"; return 2; }
+fi
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --repo) [ "$#" -ge 2 ] || fail 'repo_value_required'; ROOT="$2"; shift 2 ;;
@@ -113,6 +126,15 @@ esac
 # tree and every node worktree.
 git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1 || fail "not_a_checkout: $ROOT"
 . "$ROOT/scripts/lib/node-binaries.sh"
+# THE LUA TREE THE BINARY EMBEDS (rust/wa-host/build.rs collects lua/core, lua/vendor and the four
+# AGENTS documents with include_str!). It is deliberately NOT a compiled input - a node WITH a tree stages
+# its own lua-core beside the binary and never reads the embedded copy - but a TREE-LESS node runs exactly
+# this, so a release records its digest (lua_inputs=) and a cover is verified against it
+# (scripts/upgrade.sh). One definition, the same file list the deploy already stages
+# (scripts/lib/lua-tree.sh).
+[ -f "$ROOT/scripts/lib/lua-tree.sh" ] \
+  || fail "lua_tree_lib_missing: $ROOT/scripts/lib/lua-tree.sh (the digest of the Lua a binary embeds is what makes a cover checkable)"
+. "$ROOT/scripts/lib/lua-tree.sh"
 . "$ROOT/scripts/lib/build-requirements.sh"
 # The glibc floor measurement, shared with the three installers (scripts/lib/glibc-floor.sh): the number this
 # script refuses to publish above and the number an installer refuses to run are the same measurement of the
@@ -137,8 +159,16 @@ find_zig() {
   python_zig="$(python3 -c 'import ziglang,os;print(os.path.join(os.path.dirname(ziglang.__file__),"zig.exe" if os.name=="nt" else "zig").replace(chr(92),"/"))' 2>/dev/null)" \
     || python_zig="$(python -c 'import ziglang,os;print(os.path.join(os.path.dirname(ziglang.__file__),"zig.exe" if os.name=="nt" else "zig").replace(chr(92),"/"))' 2>/dev/null)" \
     || python_zig=""
+  # THE NODE'S OWN BUILD RECORD (29/11): <home>/.wasm-agent/build.env names WA_BUILD_ZIG, the zig every other
+  # build on this node links with (scripts/lib/build-requirements.sh). The landing's publish refused
+  # zig_missing on a node whose record named /home/.../toolchain/zig/zig - the one place it did not look.
+  local record recorded=""
+  record="${WASM_AGENT_HOME:-$HOME/.wasm-agent}/build.env"
+  [ -f "$record" ] && recorded="$(sed -n 's/^WA_BUILD_ZIG=//p' "$record" 2>/dev/null | tail -1)"
   for candidate in \
     "${WA_ZIG:-}" \
+    "${WA_BUILD_ZIG:-}" \
+    "$recorded" \
     "$HOME/.local/bin/zig" \
     "$HOME/.local/bin/zig.exe" \
     "$HOME/.cargo/bin/zig" \
@@ -365,6 +395,13 @@ if [ "$ENSURE" = 1 ]; then
   done
   if [ -z "$ensure_missing" ]; then
     say "covered: $ensure_tag covers the compiled inputs of $COMMIT for $MANIFEST_TRIPLES (source_commit $ensure_commit); nothing to build or publish"
+    # ...except the components bundle, which no release of any commit covers: it is keyed by the sha256 of
+    # THIS commit's components.lock. A landing that only moves the lock lands here, and it is exactly the
+    # landing whose nodes could not update at all (24/11).
+    if [ "$PUBLISH" = 1 ]; then
+      components_step || true
+      publish_report
+    fi
     exit 0
   fi
   say "not covered for$ensure_missing; building $MANIFEST_TRIPLES (a deploy of $COMMIT needs this release)"
@@ -388,18 +425,23 @@ fi
 asset_list() {
   local triple
   for triple in $MANIFEST_TRIPLES; do
-    printf 'wa-%s-%s wa-sentinel-%s-%s\n' "$triple" "$SHORT" "$triple" "$SHORT"
+    # THE MEMBER LIST IS ONE PLACE (law 17). A member added here is published, verified, staged and installed by
+    # every loop that reads WA_BUNDLE_MEMBERS, instead of a new hand-written pair in each of them.
+    # the ONE list (scripts/lib/node-binaries.sh): full names, so nothing is prefixed twice
+    members=""; for m in $WA_BUNDLE_MEMBERS; do members="$members $m-$triple-$SHORT"; done
+    printf 'wa-%s-%s%s\n' "$triple" "$SHORT" "$members"
   done
 }
 
 if [ "$CHECK" = 1 ] && [ -z "$FROM" ]; then
   say "would build $COMMIT for: $MANIFEST_TRIPLES"
-  say "with: cargo zigbuild --release --offline --locked -p wa-host --target <triple>.$GLIBC_FLOOR (and wa-sentinel likewise)"
+  say "with: cargo zigbuild --release --offline --locked -p wa-host -p wa-term -p wa-operations-supervisor --target <triple>.$GLIBC_FLOOR (and wa-sentinel likewise)"
   say "zig: ${ZIG_BIN:-none found (a build would refuse with zig_missing; pass WA_ZIG or install pip ziglang)}"
   [ -n "$ZIG_BIN" ] && say "cargo zigbuild uses: CARGO_ZIGBUILD_ZIG_COMMAND=$CARGO_ZIGBUILD_ZIG_COMMAND"
   say "cargo target dir: $TARGET_DIR (one directory for wa-host and wa-sentinel; --target-dir overrides)"
   say "code-mode assets: $CODEMODE${ASSETS:+ ($ASSETS)}${ASSETS_WHY:+ - $ASSETS_WHY}"
   say "compiled inputs: $(wa_compiled_inputs_digest "$ROOT" "$COMMIT" 2>&1) (a later commit with this digest installs this release)"
+  say "lua inputs: $(wa_lua_tree_digest "$ROOT" "$COMMIT" 2>&1) (the Lua tree this binary EMBEDS: a tree-less node runs it, so a cover must match it)"
   say "release tag: $TAG   (repo $REPO_SLUG)${LOCAL:+ [--local: not publishable]}"
   say "would write $OUT/node-$SHORT.manifest and: $(asset_list)"
   say "would print (not run) the gh release command; nothing was built"
@@ -407,10 +449,14 @@ if [ "$CHECK" = 1 ] && [ -z "$FROM" ]; then
 fi
 
 mkdir -p "$OUT" || fail "bundle_unwritable: $OUT"
+# The font rides beside the binaries: one page of glyphs, the same bytes the tree commits, in this release's
+# assets and in its signed SHA256SUMS (see asset_list).
+cp "$ROOT/assets/fonts/waIcons-Regular.ttf" "$OUT/waIcons-Regular.ttf" \
+  || fail "font_missing: $ROOT/assets/fonts/waIcons-Regular.ttf" 2
 
 # ---- the artifact set, from a build here or from --from --------------------------------------------
 emit_manifest() { # <out dir> -> manifest path, after every member is checked
-  local dir="$1" triple manifest tmp digest
+  local dir="$1" triple manifest tmp digest lua_digest
   manifest="$dir/node-$SHORT.manifest"
   tmp="$dir/.node-$SHORT.manifest.$$"
   # The compiled-inputs digest is a fact about the COMMIT, not about this machine's build, so it is read
@@ -418,6 +464,10 @@ emit_manifest() { # <out dir> -> manifest path, after every member is checked
   # release a docs-only descendant cannot use, which is the whole reason the row exists.
   digest="$(wa_compiled_inputs_digest "$ROOT" "$COMMIT")" || fail "compiled_inputs_unavailable: cannot digest the compiled inputs of $COMMIT" 2
   [ -n "$digest" ] || fail "compiled_inputs_unavailable: no sha256 tool for the compiled-inputs digest" 7
+  # A release with no lua_inputs row cannot serve a cover on a tree-less node, so it is refused HERE rather
+  # than discovered there: the row is a fact about $COMMIT that its tree answers, exactly like the digest above.
+  lua_digest="$(wa_lua_tree_digest "$ROOT" "$COMMIT")" || fail "lua_inputs_unavailable: cannot digest the Lua tree the binary of $COMMIT embeds" 2
+  [ -n "$lua_digest" ] || fail "lua_inputs_unavailable: no sha256 tool for the Lua-tree digest" 7
   {
     echo 'schema=wasm-agent-node-binaries/1'
     echo "source_commit=$COMMIT"
@@ -429,6 +479,7 @@ emit_manifest() { # <out dir> -> manifest path, after every member is checked
     echo "unpushed=${ALLOW_UNPUSHED_COMMIT:+yes}"
     [ -n "${ALLOW_UNPUSHED_REASON:-}" ] && echo "unpushed_reason=${ALLOW_UNPUSHED_REASON}"
     echo "compiled_inputs=$digest"
+    echo "lua_inputs=$lua_digest"
     echo "rustc_version=$(rustc --version 2>/dev/null | sed 's/^rustc //')"
     echo "zig_version=$(zig version 2>/dev/null || echo unknown)"
     [ -n "${BUILD_SECONDS:-}" ] && echo "build_seconds=$BUILD_SECONDS"
@@ -437,14 +488,24 @@ emit_manifest() { # <out dir> -> manifest path, after every member is checked
     # The frozen identity, never `date` at the moment of writing: see the stamp block above. The fallback
     # only fires on a run that could not write its stamp, and it says so there.
     echo "built_utc=${BUILT_UTC:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
-    echo '# target wa_sha256 wa_bytes wa-sentinel_sha256 wa-sentinel_bytes'
+    echo '# target wa_sha256 wa_bytes wa-sentinel_sha256 wa-sentinel_bytes wa-term_sha256 wa-term_bytes'
     for triple in $MANIFEST_TRIPLES; do
-      local wa="$dir/wa-$triple-$SHORT" sentinel="$dir/wa-sentinel-$triple-$SHORT"
+      local wa="$dir/wa-$triple-$SHORT" sentinel="$dir/wa-sentinel-$triple-$SHORT" program="$dir/wa-term-$triple-$SHORT"
+      local supervisor="$dir/wa-operations-supervisor-$triple-$SHORT"
       [ -f "$wa" ] || fail "binary_missing: $wa" 2
       [ -f "$sentinel" ] || fail "binary_missing: $sentinel" 2
-      printf '%s %s %s %s %s\n' "$triple" \
+      [ -f "$program" ] || fail "binary_missing: $program" 2
+      # A BUNDLE WITHOUT THE SUPERVISOR IS REFUSED HERE (P0, 27/11): since 03579b19 `wa` needs its sibling and
+      # nothing shipped it, so every node installing such a build lost every command. Refusing at PUBLISH is the
+      # only place that stops one existing.
+      [ -f "$supervisor" ] || fail "binary_missing: $supervisor (wa-operations-supervisor: a node that installs without it loses every bash/operations call)" 2
+      # THE SUPERVISOR IS TWO TRAILING COLUMNS, NEVER INSERTED: a reader that predates them still parses the first seven
+      # fields, which is how wa-term became a column and how this stays a format old nodes can read.
+      printf '%s %s %s %s %s %s %s %s %s\n' "$triple" \
         "$(wa_node_sha256 "$wa")" "$(wc -c < "$wa" | tr -d '[:space:]')" \
-        "$(wa_node_sha256 "$sentinel")" "$(wc -c < "$sentinel" | tr -d '[:space:]')"
+        "$(wa_node_sha256 "$sentinel")" "$(wc -c < "$sentinel" | tr -d '[:space:]')" \
+        "$(wa_node_sha256 "$program")" "$(wc -c < "$program" | tr -d '[:space:]')" \
+        "$(wa_node_sha256 "$supervisor")" "$(wc -c < "$supervisor" | tr -d '[:space:]')"
     done
   } > "$tmp" || fail "manifest_unwritable: $tmp"
   mv -f "$tmp" "$manifest" || fail "manifest_unwritable: $manifest"
@@ -477,6 +538,15 @@ if [ -n "$FROM" ]; then
   if [ -n "$INCOMING" ] && [ "$INCOMING" != "$DIGEST" ]; then
     fail "compiled_inputs_mismatch: $FROM's manifest records compiled_inputs=$INCOMING and $COMMIT's tree is $DIGEST, so that manifest is not this commit's" 5
   fi
+  # The Lua row is recomputed for the same reason, and it is the row a TREE-LESS node is judged by: a
+  # manifest naming another Lua tree than $COMMIT's is a build of another PROGRAM, whatever its compiled
+  # inputs hash to (25/11: node-3589b5ca9690 carried node-a1857d15887c's bytes because the digests were equal).
+  LUA_DIGEST="$(wa_lua_tree_digest "$ROOT" "$COMMIT")" || fail "lua_inputs_unavailable: cannot digest the Lua tree the binary of $COMMIT embeds" 2
+  [ -n "$LUA_DIGEST" ] || fail "lua_inputs_unavailable: no sha256 tool for the Lua-tree digest" 7
+  LUA_INCOMING="$(wa_node_manifest_value "$OUT/node-$SHORT.manifest" lua_inputs)"
+  if [ -n "$LUA_INCOMING" ] && [ "$LUA_INCOMING" != "$LUA_DIGEST" ]; then
+    fail "lua_inputs_mismatch: $FROM's manifest records lua_inputs=$LUA_INCOMING and $COMMIT's Lua tree is $LUA_DIGEST, so those bytes embed another program than this commit's" 5
+  fi
   # The identity travels with the bytes, and it is never re-invented here: `--from` runs on a host that may
   # not be able to build, and a fresh built_utc is exactly what invalidates the signature made over the sums
   # the signing host saw.
@@ -487,32 +557,45 @@ if [ -n "$FROM" ]; then
     stamp_write "$FROM_UTC" "$FROM_SECONDS" || say "warning: the build stamp $BUILD_STAMP could not be written"
     say "identity taken from $FROM: built_utc=$FROM_UTC${FROM_SECONDS:+ build_seconds=$FROM_SECONDS}"
   fi
-  if [ "$INCOMING" = "$DIGEST" ]; then
+  if [ "$INCOMING" = "$DIGEST" ] && [ "$LUA_INCOMING" = "$LUA_DIGEST" ]; then
     # Already this commit's: NOT rewritten. A manifest rewritten byte-for-byte is still a different file to
     # anything that hashed it (mtime, inode, a concurrent reader), and the sums that name it must stay
     # exactly the bytes the signing host signed.
-    say "manifest kept byte-for-byte (compiled_inputs=$DIGEST already recorded)"
+    say "manifest kept byte-for-byte (compiled_inputs=$DIGEST, lua_inputs=$LUA_DIGEST already recorded)"
   else
-    awk -v d="$DIGEST" '
+    awk -v d="$DIGEST" -v l="$LUA_DIGEST" '
       /^compiled_inputs=/ {next}
+      /^lua_inputs=/ {next}
       {print}
-      /^source_tree=/ {print "compiled_inputs=" d; done = 1}
-      END {if (!done) print "compiled_inputs=" d}
+      /^source_tree=/ {print "compiled_inputs=" d; print "lua_inputs=" l; done = 1}
+      END {if (!done) {print "compiled_inputs=" d; print "lua_inputs=" l}}
     ' "$OUT/node-$SHORT.manifest" > "$OUT/.node-$SHORT.manifest.$$.tmp" \
       && mv -f "$OUT/.node-$SHORT.manifest.$$.tmp" "$OUT/node-$SHORT.manifest" \
       || fail "manifest_unwritable: $OUT/node-$SHORT.manifest" 2
   fi
-  for triple in $MANIFEST_TRIPLES; do
-    for name in "wa-$triple-$SHORT" "wa-sentinel-$triple-$SHORT"; do
+  # THE ONE MEMBER LIST (law 17), not a hand-written trio: this loop named wa-, wa-sentinel- and wa-term- and
+  # left the supervisor behind, so a --from publish of a COMPLETE set could never succeed - the bundle step
+  # below requires wa-operations-supervisor and refused the copy this loop had just skipped (measured: a set
+  # with all four members in --from gave binary_missing for the supervisor in the bundle, exit 2).
+  while read -r line; do
+    for name in $line; do
       [ -f "$FROM/$name" ] || fail "binary_missing: $FROM/$name" 2
       cp -f "$FROM/$name" "$OUT/.$name.$$" && mv -f "$OUT/.$name.$$" "$OUT/$name" || fail "bundle_unwritable: $OUT/$name" 2
     done
-  done
+  done <<< "$(asset_list)"
   # The manifest travels with the binaries, so the pin checked below is the pin that ships.
   for triple in $MANIFEST_TRIPLES; do
     pin="$(wa_node_manifest_pin "$OUT/node-$SHORT.manifest" "$triple")" || fail "manifest_incomplete: no row for $triple" 2
     set -- $pin
-    for pair in "wa-$triple-$SHORT:$1:$2" "wa-sentinel-$triple-$SHORT:$3:$4"; do
+    # THE PROGRAM IS VERIFIED TOO (wa-term-own-program): a release whose node is pinned and whose
+    # program is not is exactly the install this whole change exists to prevent, and it would be
+    # refused on every node instead of here.
+    [ "$#" -ge 4 ] || fail "manifest_incomplete: no row for $triple" 2
+    if ! term_pin="$(wa_node_manifest_program "$OUT/node-$SHORT.manifest" "$triple")"; then
+      fail "manifest_incomplete: the row for $triple does not pin wa-term - this release would install a node that cannot draw a prompt; republish with this script" 2
+    fi
+    set -- "$1" "$2" "$3" "$4" "${term_pin% *}" "${term_pin#* }"
+    for pair in "wa-$triple-$SHORT:$1:$2" "wa-sentinel-$triple-$SHORT:$3:$4" "wa-term-$triple-$SHORT:$5:$6"; do
       name="${pair%%:*}"; rest="${pair#*:}"; want_sha="${rest%%:*}"; want_bytes="${rest##*:}"
       actual="$(wa_node_sha256 "$OUT/$name")" || fail 'sha256_tool_missing: no sha256sum or shasum' 7
       [ "$actual" = "$want_sha" ] || fail "artifact_not_pinned: $name is $actual, the manifest pins $want_sha" 5
@@ -527,7 +610,7 @@ else
   # ---- build ---------------------------------------------------------------------------------------
   command -v cargo >/dev/null 2>&1 || fail 'cargo_missing: the build half needs cargo'
   command -v cargo-zigbuild >/dev/null 2>&1 || fail 'cargo_zigbuild_missing: cargo install cargo-zigbuild (and put zig on PATH: pip install ziglang)'
-  [ -n "$ZIG_BIN" ] || fail 'zig_missing: no zig was found on PATH, in the pip package `ziglang`, in ~/.local/bin or in build/zig; install it (pip install ziglang) or name it with WA_ZIG=/path/to/zig'
+  [ -n "$ZIG_BIN" ] || fail 'zig_missing: no zig was found in WA_ZIG, WA_BUILD_ZIG or the build record (<home>/.wasm-agent/build.env), on PATH, in the pip package `ziglang`, in ~/.local/bin or in build/zig; install it (pip install ziglang) or name it with WA_ZIG=/path/to/zig'
   # Windows spawns a `zig cc` process per C file, and 16 at once runs the desktop heap out: measured on
   # wasm_the_first, `cargo zigbuild` at the default 16 jobs failed with `Not enough quota is available to
   # process this command. (os error 1816)` inside cc-rs, on zstd/lua, not on anything this tree wrote.
@@ -573,7 +656,7 @@ else
   for zig_target in $ZIG_TARGETS; do
     triple="${zig_target%%.2.*}"
     started=$(date +%s)
-    ( cd "$ROOT/rust" && cargo zigbuild --release --offline --locked -p wa-host --target "$zig_target" ) > "$OUT/build-wa-$triple.log" 2>&1 \
+    ( cd "$ROOT/rust" && cargo zigbuild --release --offline --locked -p wa-host -p wa-term -p wa-operations-supervisor --target "$zig_target" ) > "$OUT/build-wa-$triple.log" 2>&1 \
       || { tail -20 "$OUT/build-wa-$triple.log" >&2; fail "build_failed: wa for $zig_target (log $OUT/build-wa-$triple.log)" 8; }
     ( cd "$ROOT/rust" && cargo zigbuild --release --offline --locked --manifest-path wa-sentinel/Cargo.toml --target "$zig_target" ) > "$OUT/build-sentinel-$triple.log" 2>&1 \
       || { tail -20 "$OUT/build-sentinel-$triple.log" >&2; fail "build_failed: wa-sentinel for $zig_target (log $OUT/build-sentinel-$triple.log)" 8; }
@@ -586,9 +669,25 @@ else
     [ -f "$sentinel_bin" ] || sentinel_bin="$target_dir/$triple/release/wa-sentinel"
     [ -f "$wa_bin" ] || fail "binary_missing: no built wa for $zig_target under $target_dir" 8
     [ -f "$sentinel_bin" ] || fail "binary_missing: no built wa-sentinel for $zig_target under $target_dir" 8
+# THE PROGRAM THAT DRAWS THE TERMINAL ships in the same payload (wa-term-own-program): a node
+# installed without it starts and cannot open a prompt, which is why this work was once reverted.
+    term_bin="$target_dir/$zig_target/release/wa-term"
+    [ -f "$term_bin" ] || term_bin="$target_dir/$triple/release/wa-term"
+    [ -f "$term_bin" ] || fail "binary_missing: no built wa-term for $zig_target under $target_dir" 8
+    # AND THE SUPERVISOR `wa` RUNS FOR EVERY BASH/OPERATIONS CALL (P0, 27/11). It is built above (the zigbuild line names
+    # its crate) and the manifest demands it - but the copy into out/ still took only three binaries, so a publish that
+    # built for 170 s per target died on the asset it never placed: `binary_missing: .../out/wa-operations-supervisor-...`.
+    supervisor_bin="$target_dir/$zig_target/release/wa-operations-supervisor"
+    [ -f "$supervisor_bin" ] || supervisor_bin="$target_dir/$triple/release/wa-operations-supervisor"
+    [ -f "$supervisor_bin" ] || fail "binary_missing: no built wa-operations-supervisor for $zig_target under $target_dir" 8
     cp -f "$wa_bin" "$OUT/.wa-$triple-$SHORT.$$" && mv -f "$OUT/.wa-$triple-$SHORT.$$" "$OUT/wa-$triple-$SHORT" || fail "bundle_unwritable: $OUT" 2
     cp -f "$sentinel_bin" "$OUT/.wa-sentinel-$triple-$SHORT.$$" && mv -f "$OUT/.wa-sentinel-$triple-$SHORT.$$" "$OUT/wa-sentinel-$triple-$SHORT" || fail "bundle_unwritable: $OUT" 2
-    chmod +x "$OUT/wa-$triple-$SHORT" "$OUT/wa-sentinel-$triple-$SHORT" 2>/dev/null || true
+    cp -f "$term_bin" "$OUT/.wa-term-$triple-$SHORT.$$" && mv -f "$OUT/.wa-term-$triple-$SHORT.$$" "$OUT/wa-term-$triple-$SHORT" || fail "bundle_unwritable: $OUT" 2
+    cp -f "$supervisor_bin" "$OUT/.wa-operations-supervisor-$triple-$SHORT.$$" \
+      && mv -f "$OUT/.wa-operations-supervisor-$triple-$SHORT.$$" "$OUT/wa-operations-supervisor-$triple-$SHORT" \
+      || fail "bundle_unwritable: $OUT" 2
+    chmod +x "$OUT/wa-$triple-$SHORT" "$OUT/wa-sentinel-$triple-$SHORT" "$OUT/wa-term-$triple-$SHORT" \
+      "$OUT/wa-operations-supervisor-$triple-$SHORT" 2>/dev/null || true
   done
   BUILD_SECONDS=$(( $(date +%s) - build_started ))
   emit_manifest "$OUT" >/dev/null || fail "manifest_unwritable: $OUT" 2
@@ -601,7 +700,15 @@ fi
 for triple in $MANIFEST_TRIPLES; do
   pin="$(wa_node_manifest_pin "$OUT/node-$SHORT.manifest" "$triple")" || fail "manifest_incomplete: no row for $triple" 2
   set -- $pin
-  for pair in "wa-$triple-$SHORT:$1:$2" "wa-sentinel-$triple-$SHORT:$3:$4"; do
+    # THE PROGRAM IS VERIFIED TOO (wa-term-own-program): a release whose node is pinned and whose
+    # program is not is exactly the install this whole change exists to prevent, and it would be
+    # refused on every node instead of here.
+    [ "$#" -ge 4 ] || fail "manifest_incomplete: no row for $triple" 2
+    if ! term_pin="$(wa_node_manifest_program "$OUT/node-$SHORT.manifest" "$triple")"; then
+      fail "manifest_incomplete: the row for $triple does not pin wa-term - this release would install a node that cannot draw a prompt; republish with this script" 2
+    fi
+    set -- "$1" "$2" "$3" "$4" "${term_pin% *}" "${term_pin#* }"
+    for pair in "wa-$triple-$SHORT:$1:$2" "wa-sentinel-$triple-$SHORT:$3:$4" "wa-term-$triple-$SHORT:$5:$6"; do
     name="${pair%%:*}"; rest="${pair#*:}"; want_sha="${rest%%:*}"; want_bytes="${rest##*:}"
     file="$OUT/$name"
     [ -f "$file" ] || fail "binary_missing: $file" 2
@@ -702,7 +809,11 @@ done
 say "bundle: $OUT"
 say "release tag: $TAG (source_commit $COMMIT)"
 say "pins: $OUT/node-$SHORT.manifest"
-assets="$(asset_list) node-$SHORT.manifest"
+# THE ICONS THE DRAWING MACHINE NEEDS (item 7, Victor 23/11) ride beside the binaries and inside this
+# release's SHA256SUMS - the list the vault's release-signing key signs - so `/icons` can print a curl of a
+# SIGNED asset (lua/core/icons.lua M.fetch_line names the URL). NOT in asset_list(): that list is the
+# manifest's binary set, which a set built on another host is verified against, and a font is not a binary.
+assets="$(asset_list) node-$SHORT.manifest waIcons-Regular.ttf"
 # SHA256SUMS for the node release, built from the bytes about to be uploaded: the manifest is the pin a
 # deploy verifies (source_commit + sha256/size per triple), and this is the same set in the flat form every
 # other release of this project publishes, so a mirror, an audit or a human with `sha256sum -c` needs no
@@ -752,6 +863,15 @@ else
   if [ -f "$OUT/SHA256SUMS.sig" ] && [ "${WA_RELEASE_SIGN_DEFER:-0}" = 1 ] && [ "${PUBLISH:-0}" != 1 ] && ! wa_release_verify_sums "$OUT" >/dev/null 2>&1; then
     mv -f "$OUT/SHA256SUMS.sig" "$OUT/SHA256SUMS.sig.stale" && say "signature_stale: $OUT/SHA256SUMS.sig is not a signature over the sums just written (they changed after it was made); moved aside as $OUT/SHA256SUMS.sig.stale - sign the new $OUT/SHA256SUMS where the vault is (bash scripts/sign-release.sh $OUT/SHA256SUMS) and run this again (WA_RELEASE_SIGN_DEFER=1: the new sums are signed on the vault's host)"
   fi
+  # A RUN THAT SIGNS ITSELF (no deferral) replaces a signature over other sums (30/11: the release lane's bundle
+  # directory is reused; the first BUILD after a run of "covered" commits found 8dd2e0b's signature from 15:52 and
+  # refused with exit 6, although line "signing $OUT/SHA256SUMS" below was about to sign the new sums with the vault).
+  # The old signature is moved aside by name; this run's own signature, made from the vault over these exact sums, is
+  # what ships, and nothing is published if that signing fails (release_not_signed). Under deferral the signature
+  # comes from elsewhere, so a stale one stays a refusal there (above, and the check below).
+  if [ -f "$OUT/SHA256SUMS.sig" ] && [ "${WA_RELEASE_SIGN_DEFER:-0}" != 1 ] && ! wa_release_verify_sums "$OUT" >/dev/null 2>&1; then
+    mv -f "$OUT/SHA256SUMS.sig" "$OUT/SHA256SUMS.sig.stale" && say "signature_replaced: $OUT/SHA256SUMS.sig was over other sums (another build); moved aside as $OUT/SHA256SUMS.sig.stale, and this run signs the new sums with the vault"
+  fi
   if [ -f "$OUT/SHA256SUMS.sig" ]; then
     wa_release_verify_sums "$OUT" || fail \
       "signature_stale: $OUT/SHA256SUMS.sig is not a signature over the sums just written (they changed after it was made), so nothing is published; sign the new $OUT/SHA256SUMS where the vault is (bash scripts/sign-release.sh $OUT/SHA256SUMS) and run this again" 6
@@ -784,8 +904,13 @@ else
   say "signing $OUT/SHA256SUMS (wa-vault release-signing; nothing is published unsigned)"
   wa_release_sign_sums "$OUT/SHA256SUMS" "$OUT/SHA256SUMS.sig" || fail \
     "release_not_signed: the sums were not signed by wa-vault, so this release is not published (set WA_VAULT_ADMIN_URL/WA_VAULT_ADMIN_TOKEN where the vault's operator tooling reads them, and create the release-signing key on its admin page)" 6
+  # VERIFIED AFTER SIGNING (Fable 30/11, with signature_replaced): the signature this run uploads is checked over these
+  # sums with the trusted keys a node uses, before anything is published - a vault that signed with a key nodes do not
+  # trust, or over other bytes, is a refusal here and not a release no node can install.
+  wa_release_verify_sums "$OUT" || fail \
+    "release_signature_invalid: the vault's signature over $OUT/SHA256SUMS does not verify with this tree's trusted keys, so nothing is published" 6
   assets="$assets SHA256SUMS.sig"
-  say "signature $OUT/SHA256SUMS.sig ($(sed -n 's/^key //p' "$OUT/SHA256SUMS.sig"))"
+  say "signature $OUT/SHA256SUMS.sig ($(sed -n 's/^key //p' "$OUT/SHA256SUMS.sig"); verified with the trusted keys)"
 fi
 # gh is a native process: a /c/... path is not one it can open (AGENTS.md's oldest trap). Converted here,
 # in the line a human pastes, so the printed command works from this shell.
@@ -823,6 +948,8 @@ if [ "$PUBLISH" = 1 ]; then
       || fail "publish_failed: gh release create $TAG" 8
     say "published $TAG: https://github.com/$REPO_SLUG/releases/tag/$TAG"
   fi
+  components_step || true
+  publish_report
 fi
 say "A node then needs nothing but this: bash scripts/deploy.sh (it fetches $TAG for its own triple,"
 say "checks source_commit and every sha256/size, caches it under <install>/node-binaries/$SHORT)${RUN_DONE:+; ran: $RUN_DONE}"

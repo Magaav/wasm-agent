@@ -56,6 +56,22 @@ for f = 1, 80 do
 end
 
 local first = decode(host.graph_index(json.encode({root = root, wait_ms = 120000})), 'the first index')
+-- A COMPONENT THE RUNNER DID NOT PROVISION IS A SKIP, NEVER THIS ROW'S VERDICT (mission flaky-twice).
+-- `scripts/fast.sh` builds `graph` from this tree and installs it in each row's own home; when that build
+-- fails it says so and downgrades to a skip - "rows that need one print SKIP with that reason; a skip is
+-- counted as a skip, not a pass". This row used to hard-fail instead, so a machine too busy to build a
+-- component went red against the CODE: flaky.tsv has it on 04:08Z (hang) and 06:27Z (load 2.55 ... the
+-- verdict was `graph_component_unavailable: component_not_installed:graph`, which is the runner's promise
+-- and not a fact about the store). The absence is the runner's answer and it already gave it; a component
+-- that IS installed and then misbehaves is still this row's failure, and still fails below.
+local function component_not_installed(answer)
+  local text = json.encode(answer or {})
+  return text:find('component_not_installed:graph', 1, true) ~= nil
+end
+if not first.ok and component_not_installed(first) then
+  print('SKIP test-graph-quarantine-evidence: the `graph` component is not installed in this home - the runner builds it from this tree (scripts/build-components.sh) and says so when it cannot; this row has nothing to quarantine without it')
+  return
+end
 assert(first.ok and (first.nodes or 0) > 0, 'the first index did not build: ' .. json.encode(first.error or first))
 local db = assert(first.db, 'the index answer does not name its store')
 local dir = assert(db:match('^(.*)[/\\][^/\\]+$'), 'the store path has no directory')
@@ -107,6 +123,10 @@ end
 local round = 0
 local function quarantine_once(what, wanted)
   round = round + 1
+  -- Counted BEFORE the tear (30/11): the node may quarantine on its own as soon as the store is torn and the
+  -- content changes, before `graph_notify` below. Counted after, that copy was already in `before` and the wait
+  -- below could never end - measured in landing #173: two copies on disk, 3 s apart, and a 120 s timeout.
+  local before = #copies()
   tear_the_store()
   local verdict, code = sql(immutable(db), 'pragma integrity_check(100000);')
   assert(code ~= 0 or verdict ~= 'ok', what .. ': the torn store still passes integrity_check, so this row would measure nothing')
@@ -114,7 +134,6 @@ local function quarantine_once(what, wanted)
   -- edge write walks the `edges` b-tree this row zeroed. A function that calls nobody writes no edge, the
   -- write never touches the torn page, and the index answers `ok` - measured on this node, 23/11.
   assert(host.write_file(root .. ('/changed_%d.lua'):format(round), ('local function changed_%d(a) return evidence_1_1(a) end'):format(round)))
-  local before = #copies()
   decode(host.graph_notify(json.encode({root = root})), 'notify')
   local deadline = os.time() + 120
   while #copies() <= before do

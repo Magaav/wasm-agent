@@ -263,6 +263,22 @@ context boundary, atomically with its read receipt, into its transcript as a use
   gate uses), and - for a mission staged the way the factory's own launcher does it, brief first and no marker -
   the session the node records as working in the mission's directory (`session_presence` plus `/proc/<pid>/cwd`).
   Then `run.lock`, then the `wa: session` line a finished run left in the logs.
+  Measured 23/11 on a scratch node with a mission launched the factory's way (`run.sh` cds to the mission dir,
+  one `wa chat --once`, a prompt whose first line is `priority: 1`): the presence row names the CLI process and
+  its cwd is the mission dir, so the second way is the one that answers - with a `wa serve` running in that node
+  as here, and without one. The title way is dead for those briefs by design: `priority: 1` is 11 characters and
+  the title match wants 20 or more, which is what keeps `priority: 1` from matching every other worker.
+- **A read it could not make is a refusal by name, never "no session".** Measured 23/11 07:55Z
+  (`speed-board-gets-a-binary`): `amend` answered `no session of this mission is running or recorded` for a
+  worker that was running, with its pid 2586090 in `ps`, because the presence read returned nothing it could
+  place and the reason was dropped. The read is now retried (`MISSION_PRESENCE_READ_TRIES`, 3 by default, one
+  second apart) with a sqlite busy timeout, its reason travels to the refusal as `why: <store> is missing or
+  unreadable, after N attempt(s) ...`, and the refusal names the worker the script can still see with no store
+  at all (`/proc`: cwd is the mission dir or its worktree, the command is a `wa`), with its pid. That fact is
+  never used to PICK a session - a title is not an identity - and the text stays in the brief under its stamp,
+  so the same command delivers that stamp once the node answers (`undelivered - - cannot_tell_session` in
+  `amend.log`). `no session of this mission is running or recorded` is kept for the case it describes: every
+  read answered, and none named a session.
   The resume runs from a runner `amend` writes (`amend-run.sh`), in `amend`'s own environment: a resume
   spawned through `host.exec` gets a scrubbed environment, and a mission's provider settings arrive that way
   (measured: the resumed CLI answered "No provider is configured" and made no model request).
@@ -272,13 +288,18 @@ context boundary, atomically with its read receipt, into its transcript as a use
   named in the report by its UTC stamp.
 - **It refuses by name**: no mission, no `brief.md`, an amendment of no words, more than 32000 bytes (the
   door takes 32768 including the label), a mission with no session running or recorded, a node that cannot be
-  asked, and another `start`/`clean`/`amend` holding the mission's lock. A refusal appends nothing, except
+  asked, a node store that could not be read (named with the reason, and with the worker's pid when a worker is
+  running in the mission's directory), and another `start`/`clean`/`amend` holding the mission's lock. A refusal appends nothing, except
   the one case where the text is already in the brief and only the delivery failed: then `amend.log` records
   `undelivered` and the same command delivers it later, once.
 
-Its fixture is `node scripts/test-mission-amend.mjs` (43 checks, on the fast path): a scratch repository, a
+Its fixture is `node scripts/test-mission-amend.mjs` (59 checks, on the fast path): a scratch repository, a
 scratch node store and a real `wa chat --once` against a local SSE fixture, with the amendment sent by another
-process while the first turn is held at its model request.
+process while the first turn is held at its model request. It also launches a mission the factory's own way
+(`run.sh`, cwd the mission dir, a `priority: 1` prompt, no `run.lock`) and amends it during its first turn, and
+it removes the worker's presence row and points the node store at a directory that has none: both cases fail on
+the code before this round - the second one with the incident's own sentence, `no session of this mission is
+running or recorded`.
 
 #### A mission started the factory's way: `serve.env`, and a resume that really runs
 

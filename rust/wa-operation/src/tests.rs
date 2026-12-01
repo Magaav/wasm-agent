@@ -499,6 +499,33 @@ fn output_and_exit_are_distinct() {
     remove_fixture(root);
 }
 #[test]
+fn a_deadline_is_a_stop_the_group_ends_on_term_and_the_record_says_so() {
+    let (m, root) = fixture();
+    // A command that outlives its deadline. `sleep 30` answers SIGTERM at once, so what the record must
+    // show is a stop that ended ON TERM inside the grace: the grace exists for the commands that do not,
+    // and `needed_kill` is what tells the two apart - measured, never assumed.
+    let mut spec = shell("sleep 30");
+    spec.timeout = Duration::from_millis(300);
+    let id = m.start(spec).unwrap();
+    let s = settled(&m, &id);
+    assert_eq!(
+        s["error"], "deadline_exceeded",
+        "a deadline that ran out is not a completed command: {s}"
+    );
+    let stop = &s["stop"];
+    assert!(
+        stop.is_object(),
+        "the record must say how the command was ended (week 1: a deadline is a STOP): {s}"
+    );
+    assert_eq!(stop["signal"], "TERM", "the group is asked before it is killed: {s}");
+    assert_eq!(stop["grace_ms"], crate::process::STOP_GRACE_MS, "{s}");
+    assert_eq!(stop["needed_kill"], false, "sleep answers TERM, so the grace was enough: {s}");
+    assert_eq!(stop["survivors"], false, "nothing was left in the group: {s}");
+    drop(m);
+    remove_fixture(root);
+}
+
+#[test]
 fn normal_command_succeeds_and_closes_stdin() {
     let (m, root) = fixture();
     let id = m.start(shell("read input; printf done")).unwrap();
@@ -582,6 +609,17 @@ fn deadline_covers_both_streams_without_serial_graces() {
     // an operation that settled in 207 ms (04/11). The wall bound stays only as a hang guard.
     assert!(s["elapsed_ms"].as_u64().unwrap_or(u64::MAX) < 1400, "{s}");
     assert!(start.elapsed() < Duration::from_secs(10), "{s}");
+    // The deadline begins at admission, and admission can wait for a slot: the pool (MAX_ACTIVE less
+    // CONTROL_RESERVE, six) is process-wide, so the other tests of this binary running beside this one -
+    // several holding a `sleep 30` shell - can keep it full past 150 ms. Then the same deadline ends the
+    // operation in the queue, named operation_queue_timeout since cbeea484d (18/11), before any shell ran:
+    // nothing was printed and there are no streams to settle. Red on the fast path's merged tree 29/11.
+    if s["error"] == "operation_queue_timeout" {
+        assert_eq!(s["stdout"].as_str().unwrap_or(""), "", "{s}");
+        drop(m);
+        remove_fixture(root);
+        return;
+    }
     assert_eq!(s["error"], "deadline_exceeded");
     // The deadline begins at admission, before the supervisor creates its
     // record and starts the shell. On a loaded host it can expire before the
@@ -1703,8 +1741,8 @@ fn a_handle_whose_owner_is_gone_names_its_output_and_cancels_at_once() {
     assert_eq!(state["stdout_bytes"], 30, "the stdout SIZE is the file's, not a zero: {state}");
     assert_eq!(state["stderr_bytes"], 19, "and stderr's: {state}");
     assert_eq!(state["output_bytes"], 49, "the total is those two: {state}");
-    assert!(state["owner_gone_note"].as_str().unwrap_or("").contains("readable by id"),
-        "and the answer says where to read it: {state}");
+    assert!(state["owner_gone_note"].as_str().unwrap_or("").contains("tools.operation({action:\"read\", id})"),
+        "and the answer spells the call that reads it, not prose: {state}");
     // The bytes really are readable BY ID through the manager, which is the point of naming them.
     let page = reader.read(id, "stdout", 0, 4096).unwrap();
     assert!(page["content"].as_str().unwrap_or("").contains("suite row 1 ok"), "{page}");
@@ -1717,3 +1755,34 @@ fn a_handle_whose_owner_is_gone_names_its_output_and_cancels_at_once() {
     assert_eq!(cancelled["stdout_bytes"], 30, "and it still names the output: {cancelled}");
     drop(reader); remove_fixture(base);
 }
+
+/// A `GIT_*` name that can choose a repository, an index or a working tree is never inherited by a tool
+/// child (report `docs/missions/reports/session-isolation-git.md`): the deploy-hold worker's commit landed
+/// in another live session's worktree because the child kept the node's own `GIT_DIR` and `GIT_INDEX_FILE`.
+///
+/// This is the RULE, on the function both spawns call. What it does to a real child is the row
+/// `scripts/test-git-env-isolation.sh`, which crosses two processes - a rule test alone cannot see that.
+#[test]
+fn a_git_name_that_can_choose_a_repository_is_withheld_from_tool_children() {
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX", "GIT_QUARANTINE_PATH",
+                 "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_SHALLOW_FILE",
+                 "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE"] {
+        assert!(denied_env(name), "{name} must not be inherited by a tool child");
+    }
+    // A name git adds after this line is withheld too: the family is the rule, not the list.
+    assert!(denied_env("GIT_SOMETHING_GIT_ADDS_NEXT_YEAR"));
+    // The names that cannot pick a repository still arrive, so a hermetic config, an ssh wrapper and a
+    // terminal that must not prompt keep working in a child.
+    for name in GIT_ENV_KEEP {
+        assert!(!denied_env(name), "{name} is on the keep list and must still arrive");
+    }
+    // A name or a date is not inherited either: a commit is authored by the repository's identity.
+    assert!(denied_env("GIT_AUTHOR_NAME") && denied_env("GIT_COMMITTER_DATE"));
+    // Case is not a way past it (the rule upper-cases the name it is handed).
+    assert!(denied_env("git_dir") && denied_env("Git_Work_Tree"));
+    // The credential rule this list already carried is untouched, and nothing else was swept in with it.
+    assert!(denied_env("OPENAI_API_KEY") && denied_env("GH_TOKEN"));
+    assert!(!denied_env("PATH") && !denied_env("HOME") && !denied_env("WASM_AGENT_HOME"));
+}
+

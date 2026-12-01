@@ -95,13 +95,57 @@ An uncertain control requires inspection and a new explicit decision.
 
 A connector belongs to the machine that holds it (a linked WhatsApp device, a mail credential file, a
 loopback service), so a copied definition cannot run elsewhere. `lua/core/federation.lua` leaves each
-connector where it is: a master lists each online peer's enabled connector tools as
+connector where it is: a master lists each peer's enabled connector tools as
 `peer_<peer>__<tool>` and a call runs ON that peer through the signed node call, under
 that peer's own guards - its write gates, approvals and refusals still decide. Nothing secret moves and no
-node is configured by hand. The catalog refreshes when a node is bound (the binding tick that reaches
-`accepted`), when a peer is promoted to master, and when it is older than ten minutes; listing tools reads
-the cache and never waits on the network. A peer on an older build (no `federation` capability) is kept in
-the catalog with its reason and no tools. Guests neither list nor call. Proof: `scripts/test-federation.lua`.
+node is configured by hand.
+
+The name is the ONE spelling every surface uses and the sandbox can bind (30/11): both halves map every
+character outside `[%w_]` to `_`, exactly as the guest's own identifier rule does, so a connector whose tool
+names carry a hyphen (`mcp_colmeio-cloud_search` on work) becomes `peer_work__mcp_colmeio_cloud_search` -
+the name the model's connector index prints, the name `tools.<name>` binds inside a script, and the name
+`select:` resolves. `federation.placement(name)` is the one owner of where a name lives and whether it can be
+called now; the index, `/mcp`, `wa mcp list` and the call itself all read it, from the cache and never from
+the network.
+
+TWO TOOLS UNDER ONE NAME ARE REFUSED BY NAME. The mapping is not one-to-one: a peer's
+`mcp_colmeio-cloud_search` and `mcp_colmeio_cloud_search` both become `peer_work__mcp_colmeio_cloud_search`.
+Both are still listed - one is never silently shadowed by the other - each catalogue entry says which name it
+collides with, the connector index says the name stands for more than one tool, and a call, a `select:` or a
+`describeTool` by that name answers `federation_name_collision` with both candidates and runs nothing
+(`federation.claimants` / `federation.collision_text`). The spelling from before the rule changed (it kept
+`-`: `peer_work__mcp_colmeio-cloud_search`) still RESOLVES - `federation.old_name` - so a saved spell or an old
+transcript works, and the answer carries `renamed_to` with the name to use from now on, once.
+
+A PEER THAT STOPS ANSWERING KEEPS ITS LAST CATALOGUE, marked offline with when it was last seen. Its names
+therefore stay listed (the refresh no longer deletes a node's tools when the node goes down), `wa mcp list`
+says `work (offline since 3 h ago): colmeio-cloud 2 tools`, and a call to one of its tools answers at once
+with ONE short true sentence - `work is offline since 3 h ago: peer_work__mcp_colmeio_cloud_search did not
+run, nothing was sent.` - with the tool named by the callable name, never by the peer's own spelling (work's
+own tool is `mcp_colmeio-cloud_search`, which no surface prints or binds, so teaching it would send the
+reader after a name that does not exist; the answer's own `tool` field carries the same callable name). The
+sentence adds `The same connector is on <node>: <callable name>.` only when another peer that answers right
+now really holds that tool (`M.elsewhere`). No probe and no relay hold: the answer comes from
+`M.peer_state`, and nothing is dispatched. A mark older than `federation.RETRY` is rechecked once by
+`federation.recheck`, which asks two cheap facts and never the peer's catalogue - the roster this node
+holds, then the `/lookup` precheck that says whether the peer is attached - so a node that comes back is
+callable in the same turn (the call uses the tool name it already has), and a peer that is black-holed costs
+neither the relay's 20 s attach hold nor a catalogue question. The recheck is bounded by
+`federation.RECHECK_S` (1 s).
+
+A KEPT CATALOGUE EXPIRES: a node that leaves the roster (unbound or removed) drops out at the next refresh
+that could read a roster naming at least one peer (a read naming nobody removed nothing - that is a read
+that did not happen), and one still bound but last seen longer ago than `federation.M.KEEP` (7 days) keeps its
+entry and folds to one row, `work (offline 9 days): 2 tools, not listed`, with its names gone from the model's
+connector index. That expiry is the ONE case where availability changes the prompt prefix, once per peer per
+week - never on a flap: a peer going offline or online changes no byte of the connector index (measured: 1022
+bytes either way with one fixture peer, `scripts/test-peer-tools-where.lua`).
+
+The catalog refreshes when a node is bound (the binding tick that reaches `accepted`), when a peer is
+promoted to master, and when it is older than ten minutes; listing tools reads the cache and never waits on
+the network. A peer on an older build (no `federation` capability) is kept in the catalog with its reason and
+no tools. Guests neither list nor call. Proof: `scripts/test-federation.lua`,
+`scripts/test-peer-tools-where.lua`.
 
 ## Credentials by vault reference, and sharing a connector
 
@@ -118,8 +162,31 @@ definition, plus the script files a custom one runs (built-in scripts ship with 
 replaced). The peer writes them into its own script directory, moves every path from the sender's home to
 its own, and registers the definition **disabled**. No credential travels: the answer names the vault
 entries to store there (`wa vault set <entry> --stdin`), then `/mcp <key> probe` and `/mcp <key> on`.
-`/mcp`'s first page says which connectors are built-in (they run a shipped script, e.g. Gmail's
-`mcp-mail.mjs`) and which are custom.
+`/mcp`'s first page is two groups of rows (`lua/core/mcp_list.lua`, 24/11): **wasm-agent built-in MCPs**
+(a connector that runs a shipped script - Gmail's `mcp-mail.mjs` - and the built-in WhatsApp service) and
+**User MCPs** (added on this node). A row is a mark, a short name (32 characters at most) and `"<n> tools"`,
+or - when the connector is not healthy - the state in at most two words (`needs token`, `server changed`,
+`not reachable`, `disabled`) in place of the count. A name is a name: a description never appears in a row,
+and nothing in a row is cut at 80 columns. The same connector on another node is not a row of its own: one
+folded row PER NODE, named after the node with its state and what it holds - `work (offline since 3 h ago):
+colmeio-cloud 2 tools` - opens to rows named `<connector> on <node>`. It used to be a single row counting
+what it hid (`On other nodes - <n> hidden`), which named no node and did not list a node that was down; a
+retired registry entry is still folded under `<n> retired`, because its tools are no longer offered to the
+model. A folded page says which kind it is (`page.fold`), so a renderer or a test never has to recognise it
+by its words. Enter on a row opens exactly what it opened before: the connector, its state, its error in full, its
+tools and their input fields, and the actions (`Reconnect`, `Turn on`/`Turn off`, `Sign in`).
+`wa mcp list` prints the same groups and the same columns as plain text, with no turn and no model
+(`lua/core/mcp_cli.lua`, `run_cli`); `wa mcp list --all` also prints what the list folds away, since a pipe
+cannot open a row. Built-in or added-here is decided once, by `mcp_command.origin_of`, and carried on the row
+as `origin`.
+
+Neither surface asks another node to draw itself (25/11). The rows for the connectors that live on other
+nodes come from the federation cache, and the list says how old that answer is and which verb re-reads it:
+`other nodes: read 3 min ago · /mcp refresh re-reads them` in a chat, `· wa mcp list --refresh re-reads them`
+in a pipe. The WhatsApp row's chat count is the one other number that needs a node, so it is read only when
+the count is already cached (the row then says `chats unknown`); `--refresh` and `/mcp refresh` are the one
+path of each surface that waits, and they say what came back. A pipe has no keys, so `wa mcp list` does not
+print the panel's key hint row (`Enter opens a connector · Esc or ← closes`) - the chat panel does.
 
 ### What an approval covers, and what the kernel re-checks
 

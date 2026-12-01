@@ -458,11 +458,19 @@ judge_bytes() {
   # The tool names first: they are what discriminates. The bare op name is not - measured, the build
   # pinned before waroute contains the word `contacts` three times already (from the map and the
   # protocol library) and `whatsapp_contacts` not once, so only the tool name tells the two builds apart.
+  # THE TOOL NAME IS BUILT AT RUNTIME SINCE whatsapp-leaves-the-host. That mission moved the ops from
+  # typed variants to `{op, ...}` data over the seam, so the joined literal `whatsapp_backfill` is no
+  # longer in the module: measured on the build of this tree, `whatsapp_` appears 66 times and `backfill`
+  # 5, and `whatsapp_backfill` 0. The promise this check makes - these bytes answer every op the seam
+  # defines - is unchanged; what changed is the shape it is checked against. The prefix is asserted once
+  # and each op's own wire word in the loop, which is what a payload actually carries. The two builds the
+  # note above tells apart are still told apart: the pre-waroute build has `contacts` three times and
+  # `whatsapp_` zero, this one has both.
+  contains "$wa_copy" 'whatsapp_' || fail "the pinned bytes carry no 'whatsapp_' name at all: they are not a build of the WhatsApp seam"
   local variant opname tool
   while IFS=' ' read -r variant opname tool; do
     [ -n "$variant" ] || continue
-    contains "$wa_copy" "$tool" || fail "the pinned bytes do not know $tool (Op::$variant): the build is older than the seam - rebuild and repin (scripts/publish-components.sh prints the line)"
-    contains "$wa_copy" "$opname" || fail "the pinned bytes do not carry the op name '$opname' (Op::$variant): rebuild and repin"
+    contains "$wa_copy" "$opname" || fail "the pinned bytes do not carry the op name '$opname' (Op::$variant): the build is older than the seam - rebuild and repin"
   done <<< "$ops"
   # The validation path itself, by a wording both builds carry: the refusal sentence a bad op answers.
   # (The sentence's own words are not pinned here - they are prose and were reworded on 13/11; the op
@@ -485,6 +493,9 @@ self_test() {
     local dir="$1"
     mkdir -p "$dir/rust/components/fixture-comp/src" "$dir/rust/fixture-dep/src"
     printf 'fixture-comp 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 100\n' > "$dir/components.lock"
+    # A pinned component must have a manifest.json (44c33dee2: the publish build skips a crate without one, and that is
+    # refused by name). The fixture is a buildable component, so it carries one, as every real component does.
+    printf '{\n  "name": "fixture-comp",\n  "kind": "mcp",\n  "needs_wasi_sdk": false\n}\n' > "$dir/rust/components/fixture-comp/manifest.json"
     printf '[package]\nname = "fixture-comp"\n\n[dependencies]\nfixture-dep = { path = "../../fixture-dep" }\n' > "$dir/rust/components/fixture-comp/Cargo.toml"
     printf 'pub fn a() -> u32 { 1 }\n' > "$dir/rust/components/fixture-comp/src/lib.rs"
     printf '[package]\nname = "fixture-dep"\n\n[lib]\npath = "src/lib.rs"\n' > "$dir/rust/fixture-dep/Cargo.toml"
@@ -608,6 +619,8 @@ Components-Unchanged: fixture-comp"
   mkdir -p "$bytesrepo/rust/components/graph/src" "$bytesrepo/rust/components/mesh/src" "$bytesgood" "$bytesbad"
   printf 'pub fn g() -> u32 { 1 }\n' > "$bytesrepo/rust/components/graph/src/lib.rs"
   printf 'pub fn m() -> u32 { 1 }\n' > "$bytesrepo/rust/components/mesh/src/lib.rs"
+  # Both are buildable components, so each carries a manifest.json (44c33dee2: a pin whose crate has none is refused).
+  for c in graph mesh; do printf '{\n  "name": "%s",\n  "kind": "mcp",\n  "needs_wasi_sdk": false\n}\n' "$c" > "$bytesrepo/rust/components/$c/manifest.json"; done
   printf 'graph bytes of the pinned build\n' > "$bytesgood/graph.wasm"
   printf 'mesh bytes of the pinned build\n' > "$bytesgood/mesh.wasm"
   cp -f "$bytesgood/graph.wasm" "$bytesbad/graph.wasm"
@@ -638,6 +651,9 @@ Components-Unchanged: fixture-comp"
   local race="$work/race"
   mkdir -p "$race/rust/wa-whatsapp-index/src" "$race/scripts/lib" "$race/components-pinned-src"
   cp -f "$ROOT/scripts/lib/deploy-components.sh" "$race/scripts/lib/deploy-components.sh"
+  # The shared transfer the component lib sources (scripts/lib/download-asset.sh): without it beside the copy,
+  # a download refuses by name instead of proving the row.
+  cp -f "$ROOT/scripts/lib/download-asset.sh" "$race/scripts/lib/download-asset.sh"
   cat > "$race/rust/wa-whatsapp-index/src/lib.rs" <<'SEAM'
 pub const ALL: [Op; 2] = [
     Op::Query,
@@ -727,5 +743,20 @@ SEAM
 
 if [ "$self_test" = 1 ]; then self_test; exit $?; fi
 [ "$bytes_only" = 1 ] || judge_source "$repo" "$base_ref" || exit $?
+
+# Every name components.lock pins must be buildable by the publish build. The 27/11 miss: `vision` was
+# pinned while its crate had no manifest.json, so `scripts/build-components.sh` skipped it, the publish
+# bundle carried no vision.wasm and publishing went red (q#119) with every local row green.
+unbuildable=""
+for name in $(awk '/^[[:space:]]*(#|$)/ {next} $1 != "" && $2 ~ /^[0-9a-f]+$/ {print $1}' "$repo/components.lock"); do
+  [ -d "$repo/rust/components/$name" ] || continue
+  [ -f "$repo/rust/components/$name/manifest.json" ] || unbuildable="$unbuildable $name"
+done
+if [ -n "$unbuildable" ]; then
+  echo "component-pins: FAIL unbuildable:$unbuildable - pinned in components.lock but skipped by scripts/build-components.sh (no rust/components/<name>/manifest.json), so the publish bundle cannot carry it" >&2
+  exit 1
+fi
+say "component-pins: every pinned name is one the publish build produces"
+
 [ "$source_only" = 1 ] && exit 0
 judge_bytes "$repo"

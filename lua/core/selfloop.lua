@@ -68,6 +68,12 @@ local SCHEMA = {
     status TEXT NOT NULL DEFAULT 'pending',
     reason TEXT NOT NULL DEFAULT '',
     prompt TEXT NOT NULL DEFAULT '',
+    -- THE RUN THE NODE ADMITTED FOR THIS WAKE (r8a, Fable 24/11). MEASURED live: a resume's completion was admitted
+    -- to a busy lane and its row went `unknown` inside the reconciler while the run was still QUEUED, so the reclaim
+    -- re-armed a duplicate that queued BEHIND on the same lane - never helping, and costing a paid turn later. The
+    -- row now remembers which run it became, so "is this wake still alive?" is answered by the node's own queue rather
+    -- than by a clock.
+    run_id INTEGER,
     due_at REAL,
     every_seconds REAL,
     on_topics TEXT NOT NULL DEFAULT '[]',
@@ -83,6 +89,9 @@ local SCHEMA = {
   )]],
   [[CREATE INDEX IF NOT EXISTS self_wakes_due_idx ON self_wakes(status, due_at)]],
   [[CREATE INDEX IF NOT EXISTS self_wakes_session_idx ON self_wakes(session_id, status, due_at)]],
+  -- The last dispatch (`selfloop.wake_facts`): `attempts>0` is "a claim handed this row to the scheduler",
+  -- and this index makes the newest of those a range end instead of a walk of the ledger /health polls.
+  [[CREATE INDEX IF NOT EXISTS self_wakes_attempt_idx ON self_wakes(attempts, updated_at)]],
   [[CREATE TABLE IF NOT EXISTS self_notes (
     session_id TEXT PRIMARY KEY,
     text TEXT NOT NULL DEFAULT '',
@@ -108,20 +117,40 @@ local SCHEMA = {
   )]],
 }
 
+-- COLUMNS THE CODE READS THAT AN OLDER LEDGER DOES NOT HAVE (Fable 24/11, from the live stall).
+--
+-- MEASURED: `run_id` (r8a) was declared inside `CREATE TABLE IF NOT EXISTS self_wakes` ONLY. `IF NOT EXISTS`
+-- leaves an existing table exactly as it was, so every node installed from an older build and then updated kept a
+-- `self_wakes` without that column - and the tick's first call, `deploy_pause.ensure_resumes`, raises
+-- "no such column: run_id" before the claim loop. On the live node that cost 2.5 hours of zero dispatch (the
+-- raise was swallowed by a bare pcall, see lua/core/subagents.lua). The `kind` column and `resume_chain` were
+-- added one ALTER at a time, which is exactly how one gets forgotten: the CREATE and the upgrade are two lists.
+--
+-- From here they are ONE list. A new column goes in the CREATE above and in THIS table, and a row asserts that an
+-- upgraded ledger's column set equals a fresh ledger's for every table (scripts/test-ledger-upgrade.sh).
+local UPGRADE_COLUMNS = {
+  { table = "self_wake_pauses", column = "kind", definition = "TEXT NOT NULL DEFAULT 'pause'" },
+  { table = "self_wakes", column = "resume_chain", definition = "INTEGER NOT NULL DEFAULT 0" },
+  { table = "self_wakes", column = "run_id", definition = "INTEGER" },
+}
+
 -- Create the five tables once per interpreter. `IF NOT EXISTS` makes a second interpreter safe; the
 -- flag keeps the (write-locking) DDL off every call.
 function M.setup()
   if ready then return true end
   for _, statement in ipairs(SCHEMA) do exec(statement, {}) end
-  -- `kind` arrived with the park (22/11): `CREATE TABLE IF NOT EXISTS` leaves an existing ledger's table
-  -- exactly as it is, so the column is added by a conditional ALTER. Without it every ledger older than
-  -- this line would read a park as a pause - and a pause is lifted by coming back to the session, which
-  -- is the one thing a park must never be.
-  local has_kind = false
-  for _, row in ipairs(query("PRAGMA table_info(self_wake_pauses)", {})) do
-    if tostring(row.name or "") == "kind" then has_kind = true end
+  -- EVERY COLUMN THE CODE READS, BY THE ONE LIST ABOVE. The pair (column, definition) cannot be added in one
+  -- place and forgotten in the other: one loop reads PRAGMA and adds what is missing, and the row that upgrades a
+  -- released ledger asserts the result equals a fresh one, table by table.
+  for _, column in ipairs(UPGRADE_COLUMNS) do
+    local present = false
+    for _, row in ipairs(query("PRAGMA table_info(" .. column.table .. ")", {})) do
+      if tostring(row.name or "") == column.column then present = true end
+    end
+    if not present then
+      exec("ALTER TABLE " .. column.table .. " ADD COLUMN " .. column.column .. " " .. column.definition, {})
+    end
   end
-  if not has_kind then exec("ALTER TABLE self_wake_pauses ADD COLUMN kind TEXT NOT NULL DEFAULT 'pause'", {}) end
   ready = true
   return true
 end
@@ -165,6 +194,25 @@ local function slice(text, limit)
   text = tostring(text or "")
   if #text <= limit then return text end
   return text:sub(1, limit)
+end
+
+-- WHERE THE LAST TICK'S OUTCOME COMES FROM. The tick that drives this module records its own outcome
+-- (`lua/core/subagents.lua`'s `selfloop_tick_state`), and it hands that reader here once, at load: this
+-- module does not reach back into the one that drives it (a dofile cycle per tick, and two copies of the
+-- scheduler's own state).
+local tick_state_source
+function M.set_tick_state_source(fn) tick_state_source = fn end
+
+-- WHEN THIS PROCESS STARTED TICKING (Fable 24/11, from the install that would have failed a good build). The stall
+-- rule has to count a due row's age from the moment THIS process could have dispatched it: right after a restart,
+-- rows that came due during the install are minutes old and the first tick has not run yet, so judging them by
+-- their own date would call every good install a stall. Per PROCESS, not per instance: `dofile` runs this file
+-- again for every tick, so a module-local would reset on every call - the Lua state is the process's own.
+function M.note_tick(now)
+  now = tonumber(now) or tonumber(host.now())
+  if type(WAKE_FIRST_TICK_AT) ~= "number" or WAKE_FIRST_TICK_AT <= 0 then WAKE_FIRST_TICK_AT = now end
+  WAKE_TICKS_SINCE_START = (tonumber(WAKE_TICKS_SINCE_START) or 0) + 1
+  return WAKE_FIRST_TICK_AT, WAKE_TICKS_SINCE_START
 end
 
 -- ---------------------------------------------------------------- the self-loop seam
@@ -366,6 +414,86 @@ local function entry_matches(entry, topic, payload, row)
   return false
 end
 
+-- ONE KEPT TURN PER SESSION (r8c 2, Fable 24/11). MEASURED: session 99946441 accumulated SEVEN pending
+-- "kept: the start was refused, so this message is the session's next turn" rows between 16:35Z and 16:49Z.
+-- The writer was lua/core/chat.lua's `keep_refused_message`, which scheduled a NEW wake on every refused start -
+-- so a runner that retried the same message seven times queued the same promise seven times, and the session's
+-- next turn would have replayed that message up to seven times. r8a3's merge/withdraw could not help: it folds
+-- RESUMES and `handle:` wakes (M.withdraw_siblings), and a kept message is neither.
+--
+-- The rule: a session has at most ONE pending kept message. A later refusal RE-ARMS that row with the words as
+-- they stand now (the latest message is the one kept) instead of adding another, and answers the id of the row
+-- it reused so the CLI's line names a wake that exists.
+function M.keep_pending_message(session_id, owner, prompt, reason, opts)
+  M.setup()
+  session_id, owner = tostring(session_id or ""), tostring(owner or "master")
+  prompt, reason = tostring(prompt or ""), tostring(reason or "")
+  if session_id == "" or prompt == "" or reason == "" then return nil end
+  local now = clock(opts)
+  local seconds = tonumber(opts and opts.in_seconds) or 60
+  -- ONE KEPT TURN, INCLUDING WHAT IS ALREADY QUEUED (Fable 24/11): a session that had 27 kept rows kept them -
+  -- preventing new ones fixes nothing for a queue that already exists. Every other pending kept row of this session
+  -- is superseded here, first, and the survivor is the oldest (its row is the one re-armed with the latest words).
+  exec([[UPDATE self_wakes SET status='superseded', last_error='superseded: one kept message per session', updated_at=?
+    WHERE session_id=? AND reason=? AND status='pending' AND id NOT IN (
+      SELECT id FROM (SELECT id FROM self_wakes WHERE session_id=? AND reason=? AND status='pending'
+        ORDER BY created_at LIMIT 1))]], { now, session_id, reason, session_id, reason })
+  local existing = query([[SELECT id, prompt FROM self_wakes WHERE session_id=? AND owner=? AND reason=?
+    AND status='pending' ORDER BY created_at LIMIT 1]], { session_id, owner, reason })[1]
+  if existing then
+    -- APPEND, DO NOT REPLACE (r8c 2, Fable 24/11): two DIFFERENT messages from a person are two things they said, and
+    -- the first version kept only the newest - message A refused and kept, then message B refused and kept, left B
+    -- alone and A gone with nothing said. The row now holds both in the order they arrived, bounded (M.KEPT_PROMPT_LIMIT)
+    -- and saying so when the bound cuts. The same words again add nothing, so a runner retrying one message still
+    -- leaves one copy.
+    local words, cut = M.keep_prompt_text(existing.prompt, prompt)
+    exec([[UPDATE self_wakes SET prompt=?, due_at=?, updated_at=? WHERE id=? AND status='pending']],
+      { words, now + seconds, now, tostring(existing.id) })
+    return { ok = true, id = tostring(existing.id), reused = true, appended = (words ~= tostring(existing.prompt or "")) or nil,
+      cut = cut or nil }
+  end
+  local new_words, new_cut = M.keep_prompt_text("", prompt)
+  local armed = M.schedule({ in_seconds = seconds, reason = reason, prompt = new_words },
+    { session_id = session_id, user_id = owner })
+  if type(armed) == "table" and type(armed.wake) == "table" and armed.wake.id then
+    return { ok = true, id = tostring(armed.wake.id), reused = false, cut = new_cut or nil }
+  end
+  return nil
+end
+
+-- THE BOUND ON WHAT A SESSION KEEPS (r8c 2, Fable 24/11). A kept prompt is what the session's next turn reads, and a
+-- person can hand over more than a prompt holds: the row keeps their messages in order and stops at this many
+-- characters, keeping the NEWEST words (the ones just handed over) and cutting the oldest.
+M.KEPT_PROMPT_LIMIT = 8000
+-- Said INSIDE the prompt when the bound cut: a session holding part of what was kept must not read as if it held all
+-- of it. `%d` is the limit, so the line cannot disagree with the rule.
+M.KEPT_CUT_TEXT = "[kept] the earlier kept messages were cut here: a kept prompt is bounded at %d characters, and the most recent messages are what this row keeps"
+
+-- The kept prompt after one more message: append in order, never duplicate the same words, bound at the tail so the
+-- newest message survives whole, and cut on a UTF-8 boundary (a Lua string is bytes, and half a character is not a
+-- message). `cut` is true when something went, so the caller can say so where it reports.
+function M.keep_prompt_text(kept, message, limit)
+  kept, message = tostring(kept or ""), tostring(message or "")
+  limit = tonumber(limit) or M.KEPT_PROMPT_LIMIT
+  if kept == "" then
+    kept = message
+  elseif message ~= "" and kept ~= message and kept:sub(-(#message + 2)) ~= "\n\n" .. message then
+    kept = kept .. "\n\n" .. message
+  end
+  if #kept <= limit then return kept, false end
+  local notice = string.format(M.KEPT_CUT_TEXT, limit)
+  local room = limit - #notice - 1
+  if room < 1 then return notice:sub(1, limit), true end
+  local start = #kept - room + 1
+  while start <= #kept do
+    local byte = kept:byte(start)
+    if byte < 0x80 or byte >= 0xC0 then break end
+    start = start + 1
+  end
+  return notice .. "\n" .. kept:sub(start), true
+end
+
+
 function M.schedule(args, ctx)
   M.setup()
   args = args or {}
@@ -438,6 +566,48 @@ function M.schedule(args, ctx)
       note = "A probe with no recheck cadence could only run once. Give every_seconds for a time wake, or use an event wake." }
   end
 
+  -- AT MOST ONE PENDING RESUME PER SESSION (r6, 24/11). Two resume rows for one session are two paid turns for one
+  -- pause: MEASURED on session c67c0609 - three automated turns from two resume rows, one of them armed while the other
+  -- was still owed. Arming a resume while one is pending or dispatching REPLACES it instead of adding one:
+  --
+  --   * one row, and it is the OLDEST `created_at` (a session must not stay resumable for ever by re-arming: the
+  --     six-hour window is measured from that field);
+  --   * the LARGEST `resume_chain` (the re-arm count carries over, so the cap of two still bites);
+  --   * its own `due_at`, prompt and `updated_at` are refreshed, and the row is `pending` again.
+  local resume_reason
+  do
+    local loaded, pause = pcall(dofile, "lua/core/deploy_pause.lua")
+    if loaded and type(pause) == "table" then resume_reason = pause.RESUME_REASON end
+  end
+  local inherited_created, inherited_chain
+  if resume_reason ~= nil and reason == resume_reason then
+    -- ONLY A `pending` ROW IS REPLACED (r6b, 24/11). A `dispatching` row is the turn that is pausing RIGHT NOW: it
+    -- ends `delivered` through `M.finish`, so replacing it would let that finish land on the new resume and lose it -
+    -- the back-to-back install case of this evening. The new row is owed instead, and it INHERITS the chain's oldest
+    -- `created_at` and its count, so a session cannot stay resumable for ever by re-arming.
+    local pending_row = query([[SELECT * FROM self_wakes WHERE session_id=? AND reason=? AND status='pending'
+      ORDER BY created_at LIMIT 1]], { session.id, reason })[1]
+    if pending_row then
+      local chain = math.max(tonumber(pending_row.resume_chain) or 0, tonumber(args.resume_chain) or 0)
+      exec([[UPDATE self_wakes SET status='pending', prompt=?, due_at=?, updated_at=?, last_error='', resume_chain=?
+        WHERE id=?]], { prompt, due_at, now, chain, pending_row.id })
+      local row = query("SELECT * FROM self_wakes WHERE id=?", { pending_row.id })[1]
+      -- THE ANSWER IS THE CONTRACT'S `wake` AND NOTHING ELSE (parity, 24/11). `replaced` and `inherited` were
+      -- Lua-side bookkeeping about the r6/r6b resume collapse, and a `schedule` answer carrying a key the
+      -- component ('the component carries the contract', wit/selfloop/selfloop.wit: the result is a `wake`)
+      -- cannot produce is a parity defect, not extra information: measured, scripts/test-selfloop-component.lua:115
+      -- 'PARITY: schedule a time wake differs' on the extra key alone. No caller read either key (nothing in
+      -- lua/ or scripts/ reads `schedule(...).replaced` or `.inherited`), and which row won is in the answer's
+      -- `wake.id` plus the superseded rows in the ledger.
+      return { ok = true, wake = view(row, now) }
+    end
+    local running = query([[SELECT * FROM self_wakes WHERE session_id=? AND reason=? AND status='dispatching'
+      ORDER BY created_at LIMIT 1]], { session.id, reason })[1]
+    if running then
+      inherited_created = tonumber(running.created_at)
+      inherited_chain = tonumber(running.resume_chain) or 0
+    end
+  end
   local id = host.uuid()
   local at = now
   -- Two statements rather than one with a nil parameter: the store encodes parameters as JSON, and a
@@ -453,6 +623,11 @@ function M.schedule(args, ctx)
     else
       exec("UPDATE self_wakes SET due_at=? WHERE id=?", { due_at, id })
     end
+  end
+  if inherited_created ~= nil or inherited_chain ~= nil or tonumber(args.resume_chain) ~= nil then
+    local chain = math.max(inherited_chain or 0, tonumber(args.resume_chain) or 0)
+    exec([[UPDATE self_wakes SET created_at=?, resume_chain=? WHERE id=?]],
+      { inherited_created or at, chain, id })
   end
   local row = query("SELECT * FROM self_wakes WHERE id=?", { id })[1]
   return { ok = true, wake = view(row, at) }
@@ -1217,12 +1392,64 @@ function M.finish(row, ok, detail, opts)
   if every and every > 0 then
     status = "pending"
     exec([[UPDATE self_wakes SET status=?, due_at=?, probe_result='', event_json='', updated_at=?,
-      last_error=? WHERE id=?]], { status, now + every, now, ok and "" or slug(detail), row.id })
+      last_error=? WHERE id=? AND status='dispatching']], { status, now + every, now, ok and "" or slug(detail), row.id })
     return { status = status, due_at = now + every }
   end
+  -- THE BELT (r6b): a row that someone re-armed while this turn ran is NOT overwritten by this turn's ending. Without
+  -- the guard, `delivered` landed on the new resume and lost it (the back-to-back install case, measured tonight).
   exec([[UPDATE self_wakes SET status=?, due_at=NULL, probe_result='', event_json='', updated_at=?,
-    last_error=? WHERE id=?]], { status, now, ok and "" or slug(detail), row.id })
+    last_error=? WHERE id=? AND status='dispatching']], { status, now, ok and "" or slug(detail), row.id })
+  -- A ROW THAT WAS NEVER CLAIMED IS STILL THE CALLER'S TO SETTLE (r7c, 24/11). MEASURED at
+  -- scripts/test-selfloop.lua:193: an event wake and a message wake were settled by their publishers and stayed
+  -- `pending`, so a new interpreter saw three pending wakes instead of one (red on 4c720beb, green on 85d4d950).
+  -- The belt above is unchanged and still protects a row someone RE-ARMED: that row has been claimed at least
+  -- once (`attempts >= 1`), and this second write cannot touch it.
+  exec([[UPDATE self_wakes SET status=?, due_at=NULL, probe_result='', event_json='', updated_at=?,
+    last_error=? WHERE id=? AND status='pending' AND (attempts IS NULL OR attempts=0)]],
+    { status, now, ok and "" or slug(detail), row.id })
   return { status = status, due_at = nil }
+end
+
+-- ONE RESUME TURN PER INTERRUPTION (r8a, Fable 24/11). Two paid turns for one pause were measured live: at 10:19:17Z
+-- a handle wake ("a pending call settled", run 1359) and at 10:21:02Z the deploy resume (run 1360) - six assistant
+-- steps for one interruption; and three resumes of another session sat queued on one lane. So a resume that RUNS
+-- withdraws, before it starts:
+--   * every other resume row of the session that has not run (status pending/dispatching), and
+--   * every pending HANDLE wake of the same session: a deploy resume and a handle settle due together are ONE
+--     interruption, not two (11).
+-- A superseded row's completion answers `self_wake_not_dispatching` and spends no model turn, so whichever route
+-- delivers first wins - node dispatch, re-arm, attended CLI resume or the watchdog.
+function M.withdraw_siblings(row, now)
+  if type(row) ~= "table" or tostring(row.session_id or "") == "" then return { withdrawn = 0 } end
+  local stamp = tonumber(now) or (tonumber(host.now()) or os.time())
+  -- Read the candidates and decide in Lua: a row is a sibling when it is another RESUME of this session or a HANDLE
+  -- wake of it. Matching the reason exactly in SQL was brittle (the stored reason carries the request's own words),
+  -- and a rule that silently matches nothing is the defect class this mission removes.
+  local candidates = query([[SELECT id, reason FROM self_wakes
+    WHERE session_id=? AND id<>? AND status IN ('pending','dispatching')]], { tostring(row.session_id), tostring(row.id) })
+  candidates = type(candidates) == "table" and candidates or {}
+  local withdrawn = 0
+  for _, candidate in ipairs(candidates) do
+    local id = tostring(candidate.id or "")
+    local reason = tostring(candidate.reason or "")
+    local is_handle = id:match("^handle:") ~= nil
+    -- Same reason, or the same opening words: a resume row's stored reason carries the request's own words after the
+    -- shared prefix, so an exact match matched nothing on the live ledger.
+    local wanted = tostring(row.reason or "")
+    local is_resume = reason == wanted or (wanted ~= "" and reason:sub(1, 24) == wanted:sub(1, 24))
+    if is_handle or is_resume then
+      local done = exec([[UPDATE self_wakes SET status='superseded', last_error=?, updated_at=?
+        WHERE id=? AND status IN ('pending','dispatching')]],
+        { is_handle and "superseded: folded into the resume of this session" or "superseded: another resume of this session ran",
+          stamp, id })
+      withdrawn = withdrawn + (type(done) == "table" and tonumber(done.changes) or 0)
+    end
+  end
+  if withdrawn > 0 and type(host) == "table" and type(host.log) == "function" then
+    pcall(host.log, string.format("selfloop: resume of session %s withdrew %d other wake(s) before they ran",
+      tostring(row.session_id), withdrawn))
+  end
+  return { withdrawn = withdrawn }
 end
 
 -- The scheduler's entry (`wa_completion_run` with kind="self_wake").
@@ -1233,6 +1460,66 @@ end
 -- session claim, the claim is held by a turn the deploy paused, and the run does not start (lua/core/agent.lua,
 -- deploy_pause.claim_wait). The row goes back with a new time, exactly as the gate's own deferral does, so the wake
 -- is performed after the swap instead of being consumed by its own refusal.
+-- The two codes the runtime uses for "the session's run claim is held by another live run"
+-- (lua/core/run_failure.lua names the same pair). An ALLOW-LIST: a wake is put back only for a refusal that
+-- says "try again when the claim is free", never for a failure that means something else.
+local RESOURCE_REFUSALS = { "run_resource_refused", "resource_busy" }
+
+function M.resource_refused(text)
+  local message = tostring(text or "")
+  for _, code in ipairs(RESOURCE_REFUSALS) do
+    if message:find(code, 1, true) then return true end
+  end
+  return false
+end
+
+-- THE STATUS OF A WAKE ROW, NAMED ONCE (review 24/11). Two modules act on this vocabulary: selfloop writes it
+-- (claim_due -> dispatching, finish -> delivered/failed, a withdrawal -> cancelled) and
+-- lua/core/codemode_pending.lua reads it to decide whether the wake or a script has already told the model. It
+-- was spelled as string literals in both places once, and they drifted on the first try: the reader tested a
+-- status ("claimed") that does not exist, so a wake that was IN FLIGHT - 'dispatching', its own turn holding it
+-- and running right now - was not recognised as the notice, and that turn's first script said the same news a
+-- second time. One name, one reader, no drift.
+M.STATUS_PENDING = "pending"
+M.STATUS_DISPATCHING = "dispatching"   -- claimed by a turn that is running right now
+M.STATUS_DELIVERED = "delivered"
+
+-- Is a wake in this status ALREADY the notice to the model? 'dispatching' means a turn holds it and is telling
+-- the model at this moment; 'delivered' means it has told it. In both, a script must say nothing.
+function M.wake_is_notice(status)
+  status = tostring(status or "")
+  return status == M.STATUS_DISPATCHING or status == M.STATUS_DELIVERED
+end
+
+-- Is a wake in this status still OWED - i.e. withdrawable by a script that has just told the model itself?
+function M.wake_is_owed(status)
+  return tostring(status or "") == M.STATUS_PENDING
+end
+
+-- THE WAKE THAT CARRIED THIS HANDLE'S NEWS IS NOT OWED ANY MORE (G blocker, Fable 24/11).
+--
+-- A script that has just been told (lua/core/codemode_pending.lua, M.announce) means the model already knows
+-- the call settled, so the durable wake for that handle must deliver NOTHING NEW - otherwise the same news
+-- arrives twice, once in the turn and once in a turn of its own. Only a PENDING row is withdrawn: a row that
+-- was already claimed or delivered keeps its record, because that turn really happened.
+function M.withdraw_handle_wake(op)
+  M.setup()
+  local id = "handle:" .. tostring(op or "")
+  if id == "handle:" then return false end
+  local write = exec("UPDATE self_wakes SET status='cancelled', last_error='announced in turn', updated_at=? "
+    .. "WHERE id=? AND status='pending'", { clock({}), id })
+  return (tonumber(write and write.changes) or 0) == 1
+end
+
+-- What became of the wake that carried this handle's news: "pending", "claimed", "delivered", "cancelled",
+-- "failed", or nil when no wake was ever scheduled for it. Read-only, one row by its own id.
+function M.handle_wake_state(op)
+  M.setup()
+  local rows = query("SELECT status FROM self_wakes WHERE id=?", { "handle:" .. tostring(op or "") })
+  local status = rows[1] and rows[1].status
+  return type(status) == "string" and status or nil
+end
+
 function M.defer_refused(row, refusal, opts)
   opts = opts or {}
   local now = tonumber(opts.now) or os.time()
@@ -1244,6 +1531,31 @@ function M.defer_refused(row, refusal, opts)
   if not called then return { error = tostring(changed) } end
   if type(changed) == "table" and tonumber(changed.changes) == 0 then return { error = "wake_not_pending" } end
   return { deferred = true, wake_id = row.id, due_at = next_at, deploy_waiting = tostring(refusal or "") }
+end
+
+-- A WAKE THAT WAS DISPATCHED AND THEN RAISED OR ANSWERED AN ERROR WROTE NOTHING (r7, 24/11): the row stayed
+-- `dispatching` for ever and no line named it. Called by `wa_completion_run` on every non-run outcome: the row goes
+-- back to `pending` with a due time when it is still this wake's to retry, or keeps whatever the run did, and one log
+-- line names the wake, its session and the reason.
+function M.note_dispatch_failure(args, answer)
+  args = args or {}
+  local id = tostring(args.id or args.wake_id or "")
+  local reason = type(answer) == "table" and tostring(answer.error or answer.status or answer.detail or "") or tostring(answer)
+  if id == "" then return { error = "wake_dispatch_failure_without_an_id" } end
+  local now = tonumber(host.now()) or os.time()
+  local row = query("SELECT * FROM self_wakes WHERE id=?", { id })[1]
+  local retried = false
+  if row and tostring(row.status) == "dispatching" then
+    exec([[UPDATE self_wakes SET status='pending', due_at=?, last_error=?, updated_at=? WHERE id=? AND status='dispatching']],
+      { now + backoff(tonumber(row.attempts) or 0), "dispatch_failed: " .. reason:sub(1, 300), now, id })
+    retried = true
+  end
+  if type(host) == "table" and type(host.log) == "function" then
+    pcall(host.log, string.format("selfloop: wake %s of session %s did NOT run: %s%s",
+      id, tostring(args.session_id or (row and row.session_id) or ""), reason:sub(1, 300),
+      retried and " (row back to pending, retried)" or ""))
+  end
+  return { noted = true, retried = retried }
 end
 
 function M.run_wake(args)
@@ -1285,7 +1597,30 @@ function M.run_wake(args)
       WHERE id=? AND status='dispatching']], { row.due_at, now, deploy_text:sub(1, 400), row.id })
     return { deferred = true, wake_id = row.id, deploy_waiting = deploy_text }
   end
-  -- A wake whose only input is a settled handle IS the wake-only round (21/11): counted here, where
+  -- THE SESSION IS BEING RUN SOMEWHERE ELSE RIGHT NOW: DEFER, DO NOT WAIT (r7c, 24/11).
+  -- MEASURED on the live node: a resume wake's completion was handed a node-thread, could not take its session's
+  -- claim because an attended CLI turn held it, and the node-thread never came back - 29 minutes, with three other
+  -- sessions' wakes queued behind it and 1 761 s recorded on the queue. The claim is asked of the store that holds
+  -- it (`deploy_pause.claim_state`, the r5d rule) BEFORE the turn: `held` costs this wake one row write, one log
+  -- line and a due time, and the node-thread is free before a turn is ever attempted. `unknown` is not a yes and it
+  -- is not a wait either: the run's own claim still decides, and `agent.lua` refuses that turn with the same words
+  -- instead of blocking - which is the belt this pre-check does not need to be perfect.
+  local claim_state = dep("deploy_pause").claim_state(row.session_id)
+  if claim_state == "held" then
+    local deferred = M.defer_refused(row, "session_busy", { now = now })
+    if type(host) == "table" and type(host.log) == "function" then
+      pcall(host.log, string.format("selfloop: wake %s of session %s deferred: another run holds the session claim",
+        tostring(row.id), tostring(row.session_id)))
+    end
+    deferred.session_busy = true
+    return deferred
+  end
+    -- ONE RESUME TURN PER INTERRUPTION (r8a): the withdrawal itself lives in `M.withdraw_siblings`, so a row can
+  -- assert it without starting a turn.
+  if tostring(row.reason or "") == tostring(dep("deploy_pause").RESUME_REASON) then
+    M.withdraw_siblings(row, now)
+  end
+-- A wake whose only input is a settled handle IS the wake-only round (21/11): counted here, where
   -- the step is about to run, so the number is turns and not sweeps (lua/core/counters.lua).
   if tostring(row.id or ""):match("^handle:") then
     pcall(function() dofile("lua/core/counters.lua").bump("wake_only_round") end)
@@ -1325,6 +1660,15 @@ function M.run_wake(args)
     M.finish(row, false, 'vetoed by hook ' .. tostring(vetoed.blocked_by) .. ': ' .. tostring(vetoed.reason), { now = now })
     return { error = 'self_wake_vetoed', reason = tostring(vetoed.reason or ''), effect = 'none' }
   end
+  -- A RESUME THAT MEETS AN INSTALL ALREADY WAITING SPENDS NOTHING (r6, 24/11). The gate at the top of this function ran
+  -- when the row was DISPATCHED; the installer's marker can appear in between, and the pause only happens at round 2
+  -- (`agent.lua`, `at_boundary` runs for round > 1) - so such a turn always pays its first model call before it can
+  -- pause (measured: session c67c0609's seq 238, a turn that started while e832e152 was installing). Re-read it HERE,
+  -- after the claim and before the model, and put the row back with the same sentence the other refusals use.
+  local waiting_now = dep("deploy_pause").refuse(now, args.deploy_wait)
+  if waiting_now then
+    return M.defer_refused(row, waiting_now, { now = now })
+  end
   local agentlib = dep("agent")
   local bot = agentlib.new(row.session_id, function(event) host.stream(json.encode(event)) end,
     user.role, row.owner, "")
@@ -1339,6 +1683,22 @@ function M.run_wake(args)
   if ok and dep("deploy_pause").is_refusal(bot.turn_refused) then
     return M.defer_refused(row, tostring(bot.turn_refused), { now = clock({}) })
   end
+  -- THE SAME FOR A SESSION ANOTHER RUN TOOK BETWEEN THE PRE-CHECK AND THE TURN (r7c, 24/11): `agent.lua` refuses
+  -- that turn with `resources.BUSY_REFUSAL` instead of blocking its node-thread, and the wake goes back to pending
+  -- with its time, exactly as a deploy wait does. The race is one statement wide, so the row is kept, not failed.
+  if ok and dep("resources").is_busy_refusal(bot.turn_refused) then
+    return M.defer_refused(row, "session_busy", { now = clock({}) })
+  end
+  -- A WAKE WHOSE TURN WAS REFUSED BECAUSE THE SESSION WAS BUSY HAS NOT BEEN DELIVERED EITHER (G blocker,
+  -- Fable 24/11). The gate above catches the refusal the agent RETURNS; a session claim held by another live
+  -- run is the same situation arriving by the other door - the agent RAISES
+  -- `run_resource_refused: {"error":"resource_busy", ...}`. Measured on the live node 24/11: eight settle
+  -- wakes in ninety minutes ended `status='failed'` with that text and no due_at, so the model was never told
+  -- its call had settled unless it happened to poll. Same treatment as the gate's own deferral below: the row
+  -- goes back with a new time and is performed once the claim is released.
+  if not ok and M.resource_refused(result) then
+    return M.defer_refused(row, tostring(result), { now = clock({}) })
+  end
   if not ok and M.cancelled_stop(result) then
     local settled = M.settle_interrupted(row, { now = clock({}) })
     return { cancelled = true, wake_id = row.id, status = settled.status }
@@ -1347,15 +1707,97 @@ function M.run_wake(args)
   return ok and { ok = true } or { error = tostring(result) }
 end
 
+-- ---- what the node's OWN wake state is ------------------------------------------------------------
+--
+-- THE NODE MUST REPORT ITS OWN WAKE STATE (Fable 24/11, from the live stall). MEASURED: this laptop's node
+-- delivered zero self-wakes for 2.5 hours (15:15Z -> 17:55Z). The tick raised "no such column: run_id" before
+-- its claim loop, and nothing said so: /health answered, and the loopback self-wake canary passed the whole
+-- time because it runs a CHILD node with a fresh ledger. The fleet was blind three times that day, and the
+-- only symptom was the absence of deliveries.
+--
+-- These are the facts a post-install check and a watchdog read instead, from the node itself (/health's
+-- `wakes`, fed every placement tick by `wa_orchestrator_tick`):
+--
+--   last_tick         when it last ran, and its outcome BY NAME: `ok`, or `selfloop_tick_failed` with the
+--                     error it raised (the seam is `subagents.selfloop_tick_state()`)
+--   due               pending rows whose time has come
+--   dispatchable      of those, the ones no hold covers: the SAME `self_wake_pauses` exclusion the plan uses
+--                     (rust/components/selfloop/src/lib.rs), so a held session's rows never make a node that
+--                     is doing the right thing look stalled
+--   held_due          the rest of the due rows: held, and why `dispatchable` is smaller than `due`
+--   oldest_dispatchable_age_s  how long the earliest dispatchable row has been due. This is the number that
+--                     GROWS while a lane is idle and nothing is delivered - the stall, in one field
+--   last_dispatch_at  when a row was last handed to the run scheduler (a claim is what sets `attempts`)
+--
+-- Cheap on purpose: four indexed aggregates, no row walked in Lua - and NOTHING here reads a column the claim
+-- loop could be missing. That is deliberate: the facts must still come back when the tick itself cannot run,
+-- which is exactly the state they exist to report.
+function M.wake_facts(opts)
+  M.setup()
+  local now = clock(opts or {})
+  local state = (opts or {}).tick or (type(tick_state_source) == "function" and tick_state_source() or nil)
+  -- NO SOURCE IS NOT A HEALTHY TICK. A caller that asks without one gets `unknown` and says so; only a tick
+  -- that ran and did not raise reports `ok`.
+  local tick = { at = tonumber(state and state.at or 0) or 0, outcome = "unknown", error = "" }
+  if state then
+    local raised = tostring(state.error or "")
+    if raised ~= "" then
+      tick.outcome, tick.error = "selfloop_tick_failed", raised
+    else
+      tick.outcome = "ok"
+    end
+  end
+  local due = query([[SELECT COUNT(*) AS n FROM self_wakes
+    WHERE status='pending' AND due_at IS NOT NULL AND due_at<=?]], { now })[1]
+  local live = query([[SELECT COUNT(*) AS n, MIN(due_at) AS oldest FROM self_wakes
+    WHERE status='pending' AND due_at IS NOT NULL AND due_at<=?
+    AND session_id NOT IN (SELECT session_id FROM self_wake_pauses)]], { now })[1]
+  local held = query([[SELECT COUNT(*) AS n FROM self_wakes
+    WHERE status='pending' AND due_at IS NOT NULL AND due_at<=?
+    AND session_id IN (SELECT session_id FROM self_wake_pauses)]], { now })[1]
+  -- `attempts` is incremented by the claim that hands a row to the run scheduler, so the newest row ever
+  -- claimed is the last dispatch. Indexed (`self_wakes_attempt_idx`), so this is a range end, not a walk.
+  local dispatched = query("SELECT MAX(updated_at) AS at FROM self_wakes WHERE attempts>0", {})[1]
+  local oldest = tonumber(live and live.oldest)
+  -- HOW LONG THIS PROCESS HAS BEEN TICKING, and how many ticks it ran: the age a stall may count a row by, and the
+  -- reader's proof that a tick has happened at all (a WAITING, not a red, before the first one).
+  local first_tick = tonumber(WAKE_FIRST_TICK_AT)
+  local ticking_for = first_tick and first_tick > 0 and math.max(0, math.floor(now - first_tick)) or nil
+  -- ROWS THE NODE IS DELIBERATELY HOLDING FOR A DEPLOY: the last tick refused them because a build waits or
+  -- installs (deploy_pause), which is not a stall. Passed through from the tick's own result.
+  local waiter = (opts or {}).tick_out
+  local deploy_held = type(waiter) == "table"
+    and (tonumber(waiter.deploy_wait_due) or (tonumber(waiter.deploy_waiting) == 1 and tonumber(waiter.deferred) or nil))
+    or 0
+  return {
+    last_tick = tick,
+    due = tonumber(due and due.n) or 0,
+    dispatchable = tonumber(live and live.n) or 0,
+    held_due = tonumber(held and held.n) or 0,
+    -- ALWAYS A NUMBER, 0 when nothing is due: a reader cannot tell "nothing is due" from "the field is not
+    -- there", and the rule treats a missing field as unknown (a red).
+    oldest_dispatchable_age_s = oldest and math.max(0, math.floor(now - oldest)) or 0,
+    last_dispatch_at = tonumber(dispatched and dispatched.at or 0) or nil,
+    first_tick_at = first_tick,
+    ticking_for_s = ticking_for or 0,
+    ticks_since_start = tonumber(WAKE_TICKS_SINCE_START) or 0,
+    deploy_waiting = tonumber(deploy_held) or 0,
+    now = now,
+  }
+end
+
 -- The scheduler's tick, called from the node's placement thread (`wa_orchestrator_tick`).
 --
 -- `opts.dispatch(row)` returns a receipt: `{accepted=true}` (the run scheduler will call back),
 -- `{not_started=true, error=...}` (put it back, retry later) or `{error=...}` (an ambiguous outcome:
 -- never replayed). Tests inject one; the node uses `enqueue_completion`.
 function M.tick(opts)
-  M.setup()
   opts = opts or {}
   local now = clock(opts)
+  -- BEFORE SETUP, so the count is the process's own even when setup is what raises: a tick that cannot get as far
+  -- as its claim loop is exactly the one the facts must name (the 24/11 stall raised in setup's shadow).
+  M.note_tick(now)
+  M.setup()
   local out = { dispatched = 0, skipped = 0, deferred = 0, unknown = 0, reconciled = 0, paused = 0, deploy_waiting = 0 }
   -- A pause for a deploy is released when the deploy ENDS, not when its bound runs out (deploy_pause). This
   -- runs before the due-row query below, so a row released here is dispatched in the same tick - and it is the
@@ -1364,6 +1806,12 @@ function M.tick(opts)
   -- AND A RESUME THAT WAS LOST IS RE-ARMED (23/11): a row that ended `unknown` (its dispatch was cut by the very
   -- install it paused for) is a debt, and the node pays it here, in the same tick, once nothing waits.
   local rearmed = dep("deploy_pause").ensure_resumes(now, { exec = exec, query = query, read = opts.deploy_marker })
+  -- AND SO DOES THE RECORD SWEEP (r6, 24/11): it used to run LAST, after the gate below - and the gate returns whenever
+  -- a deploy waits or installs, which on a landing node is most of the time, so it closed nothing for hours (measured:
+  -- 56 records, `stale: 39` growing, no <data>/pause-sweep.last). A record older than the window cannot be the pause of
+  -- a deploy installing now, so closing it never needs to wait for idle.
+  local closed = dep("deploy_pause").sweep_records(now, { read = opts.deploy_marker })
+  if tonumber(closed) and tonumber(closed) > 0 then out.pause_records_closed = tonumber(closed) end
   if type(rearmed) == "table" and tonumber(rearmed.rearmed) and tonumber(rearmed.rearmed) > 0 then
     out.resume_rearmed = tonumber(rearmed.rearmed)
   end
@@ -1385,14 +1833,28 @@ function M.tick(opts)
     out.deferred = (tonumber(out.deferred) or 0) + #due
     return out
   end
-  -- The sessions whose schedule is held (an interrupted run), read once per tick: a held session's rows
-  -- are left exactly as they are - pending, in their order - so the tick dispatches none of them and a
-  -- resume fires each one once. Read here rather than filtered in SQL on both paths, because the
-  -- component's plan is a fixed shape and the node's half of the tick owns the dispatch decision.
+  -- A ROW THAT CANNOT BE DISPATCHED THIS TICK NEVER TAKES A SLOT (Fable 24/11 12:55Z, the wake starvation).
+  --
+  -- MEASURED on the live node: no self-wake was dispatched between 10:27Z and 12:55Z while a parked session
+  -- (icons 5f0fb651) had 13 overdue rows. The plan hands the tick the 8 earliest-due pending rows (DUE_LIMIT,
+  -- rust/components/selfloop/src/logic.rs:31) and this loop then skipped every one of them, because its
+  -- session is held - so every page of every tick was 8 held rows and nothing else was ever reached. The
+  -- proof is the canary: a wake of a FREE session, due 12:39:04Z, was still pending an hour later.
+  --
+  -- The hold is therefore part of the plan's own query, on BOTH paths (the component's plan and the native
+  -- row query below): a held row is not a candidate, so it can never consume a slot a dispatchable row needs.
+  -- The rows are left exactly as they were - pending, in their order - so a resume fires each one once. The set
+  -- is still read here as the guard for a node whose installed component predates that exclusion: such a row is
+  -- skipped, never dispatched.
   local held = {}
   for _, row in ipairs(query("SELECT session_id FROM self_wake_pauses", {})) do
     held[tostring(row.session_id)] = true
   end
+  -- The held rows that are due, counted over the whole ledger and once for both paths: the number the page used
+  -- to report only when a held row happened to land among its first 8.
+  local held_due = query([[SELECT COUNT(*) AS n FROM self_wakes WHERE status='pending' AND due_at IS NOT NULL
+    AND due_at<=? AND session_id IN (SELECT session_id FROM self_wake_pauses)]], { now })[1]
+  out.paused = tonumber(held_due and held_due.n) or 0
   -- The state machine's half (which rows are due, what a probe decided, who won the claim, what the
   -- scheduler said) is the component's; the node's half (running the probe, dispatching the turn) is
   -- this loop's, on both paths.
@@ -1403,8 +1865,10 @@ function M.tick(opts)
       local probe_fn = opts.probe or M.run_probe
       for _, row in ipairs(plan.due or {}) do
         local skip = false
+        -- Not reachable through the plan, whose query excludes a held session (see the block above): kept as
+        -- the guard for a node running a component older than that exclusion, and already counted in
+        -- out.paused.
         if held[tostring(row.session_id or "")] then
-          out.paused = out.paused + 1
           skip = true
         end
         if not skip and tostring(row.probe or "") ~= "" then
@@ -1461,14 +1925,17 @@ function M.tick(opts)
     updated_at=? WHERE status='dispatching' AND updated_at<?]], { now, now - stale })
   out.reconciled = tonumber(old.changes) or 0
 
-  local rows = query("SELECT * FROM self_wakes WHERE status='pending' AND due_at IS NOT NULL AND due_at<=? ORDER BY due_at LIMIT 8",
+  -- A HELD SESSION'S ROWS ARE NOT CANDIDATES, IN THE QUERY ITSELF (Fable 24/11: one parked session's 13 overdue
+  -- rows filled every page of 8 and no other wake on the node was dispatched for two hours). The page is the 8
+  -- earliest DISPATCHABLE rows, so a row this tick cannot dispatch never takes a slot from one it can.
+  local rows = query([[SELECT * FROM self_wakes WHERE status='pending' AND due_at IS NOT NULL AND due_at<=?
+    AND session_id NOT IN (SELECT session_id FROM self_wake_pauses) ORDER BY due_at LIMIT 8]],
     { now })
   local probe_fn = opts.probe or M.run_probe
   for _, row in ipairs(rows) do
     local skip = false
     if held[tostring(row.session_id or "")] then
-      out.paused = out.paused + 1
-      skip = true
+      skip = true -- already counted in out.paused above
     end
     if not skip and tostring(row.probe or "") ~= "" then
       local role = (dep("users").find(row.owner) or {}).role or "master"
@@ -1532,9 +1999,22 @@ function M.dispatch_default(row)
   local ok, raw = pcall(host.enqueue_completion, json.encode({
     kind = "self_wake", id = row.id, wake_id = row.id, owner = row.owner, session_id = row.session_id,
   }))
-  if not ok then return { error = "wake_dispatch_failed: " .. slug(raw) } end
-  local receipt = type(raw) == "string" and json.decode(raw) or raw
-  if type(receipt) ~= "table" then return { error = "wake_dispatch_answer_unreadable" } end
+  local receipt = ok and (type(raw) == "string" and json.decode(raw) or raw) or { error = "wake_dispatch_failed: " .. slug(raw) }
+  if type(receipt) ~= "table" then receipt = { error = "wake_dispatch_answer_unreadable" } end
+  -- A DISPATCH IS A FACT WITH A NAME (r7, 24/11). MEASURED on the live node: resume wakes ed7970e3, 7e34cac9 and
+  -- b076ba0e were each claimed (`dispatching`, attempts 1) and then NOTHING - no run, no message, no journal line -
+  -- three times, until the operator's watchdog resumed the session by hand. Nothing anywhere named the wake, so the
+  -- failure was invisible. This line is the dispatch's own record: which wake, which session, and what the node's
+  -- queue answered. A receipt that is `accepted` and never becomes a run is now a line an operator can grep.
+  -- The admitted run goes ON THE ROW (r8a): the durable marker `ensure_resumes` needs, so a queued or running run is
+  -- live and a genuine loss is still repaired.
+  if type(receipt) == "table" and receipt.accepted and tonumber(receipt.run_id) then
+    pcall(exec, [[UPDATE self_wakes SET run_id=? WHERE id=?]], { tonumber(receipt.run_id), tostring(row.id) })
+  end
+  if type(host) == "table" and type(host.log) == "function" then
+    pcall(host.log, string.format("selfloop: dispatched wake %s of session %s (reason %s): %s",
+      tostring(row.id), tostring(row.session_id), tostring(row.reason):sub(1, 40), tostring(json.encode(receipt)):sub(1, 200)))
+  end
   return receipt
 end
 

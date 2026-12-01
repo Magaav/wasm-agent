@@ -23,12 +23,45 @@ import os from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
+import crypto from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {fileURLToPath} from 'node:url';
 import {parseCheckLog, baselineRecord, judgeRun} from './lib/landing-baseline.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(REPO, 'scripts', 'landing-queue.mjs');
+
+// THE ROW JUDGES THE LANE FROM OUTSIDE A SESSION (Fable 26/11), exactly as scripts/test-landing-queue.mjs does: `land`
+// refuses a process under a `wa` CLI, so a run started from a chat detaches once with `setsid` rather than having every
+// landing it judges refused before it begins. The gate starts it from plain bash and never reaches this branch.
+function underWaCli() {
+  let pid = process.pid;
+  for (let hops = 0; hops < 40 && pid > 1; hops++) {
+    let status;
+    try { status = fs.readFileSync(`/proc/${pid}/stat`, 'utf8'); } catch { return null; }
+    const ppid = Number(status.slice(status.lastIndexOf(')') + 2).split(' ')[1]);
+    if (!Number.isFinite(ppid) || ppid <= 1) return null;
+    let cmdline = '';
+    try { cmdline = fs.readFileSync(`/proc/${ppid}/cmdline`, 'utf8').split('\0').filter(Boolean).join(' '); } catch { return null; }
+    const argv = cmdline.split(' ').filter(Boolean);
+    const base = path.basename(argv[0] || '');
+    if (base === 'wa' || base === 'wa.exe') {
+      const subcommand = argv.slice(1).find(arg => !arg.startsWith('-')) || '';
+      return subcommand === 'serve' ? null : `wa ${subcommand}`.trim();
+    }
+    pid = ppid;
+  }
+  return null;
+}
+if (!process.env.WA_LANE_TEST_DETACHED) {
+  const ancestor = underWaCli();
+  if (ancestor) {
+    console.log(`landing baseline: this run is under ${ancestor}, and a land refuses that; detaching once`);
+    const detached = spawnSync('setsid', ['--fork', process.execPath, fileURLToPath(import.meta.url), ...process.argv.slice(2)],
+      {stdio: 'inherit', env: {...process.env, WA_LANE_TEST_DETACHED: '1'}});
+    process.exit(detached.status === null ? 1 : detached.status);
+  }
+}
 const SESSION = '33333333-4444-5555-6666-777777777777';
 const WORK = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-landing-baseline-'));
 const ORIGIN = path.join(WORK, 'origin.git');
@@ -36,10 +69,20 @@ const CANONICAL = path.join(WORK, 'canonical');
 const LEDGER = path.join(WORK, 'ledger.db');
 const COUNTER = path.join(WORK, 'check-runs');
 const CHURN = path.join(WORK, 'churn');
-const ENV = {...process.env, WA_LANDING_QUEUE_LEDGER: LEDGER};
+// WA_LANDING_FIXTURE: these fixtures name their own stub check command on `land`, which a real ship may not
+// (scripts/landing-queue.mjs, ship_checks_fixed).
+const ENV = {...process.env, WA_LANDING_QUEUE_LEDGER: LEDGER, WA_LANDING_FIXTURE: '1'};
 delete ENV.WASM_AGENT_SESSION_ID;
 delete ENV.WA_SESSION_ID;
 delete ENV.WA_LANDING_QUEUE_DIR;
+// THE FIXTURE IS THE LANE (Fable 26/11): `land` now requires the lane token (scripts/landing-queue.mjs), so this row's
+// home holds one - what a real lane's home holds - or every landing it judges would be refused before it began.
+const HOME_DIR = path.join(WORK, 'home');
+const LANE_TOKEN = path.join(HOME_DIR, '.wasm-agent', 'lane', 'land.token');
+ENV.WASM_AGENT_HOME = HOME_DIR;
+fs.mkdirSync(path.dirname(LANE_TOKEN), {recursive: true});
+fs.writeFileSync(LANE_TOKEN, crypto.randomBytes(32).toString('base64'));
+fs.chmodSync(LANE_TOKEN, 0o600);
 
 let passed = 0;
 const started = Date.now();
@@ -108,6 +151,9 @@ check('an environment-only failure is a retry, not a verdict', environmentJudged
   JSON.stringify(environmentJudged));
 check('the marker is parsed, so the queue does not have to guess from the text', environment.failures[0].environment === true && environment.verdict === 'failed');
 
+// A FAIL line with ONE label (a contract check) is named by that label, never 'undefined <label>' (29/11).
+const oneLabel = parseCheckLog(['FAIL deploy-alive-hold (exit 1):   fixture kept', 'FAIL rust wa-term (exit 101): x'].join('\n'), {exitCode: 1});
+check('a one-label FAIL line is named by its label', JSON.stringify(oneLabel.failures.map(f => f.name)) === JSON.stringify(['deploy-alive-hold', 'rust wa-term']), JSON.stringify(oneLabel.failures));
 const unnamed = parseCheckLog('Something went wrong\n', {exitCode: 1});
 check('a check command that names no failure is unproven, not passed', judgeRun({baseline: knownBaseline, run: unnamed}).verdict === 'unproven');
 
@@ -133,6 +179,13 @@ function fixture() {
     'echo "publish-node-binaries ok: node-fixture"', '',
   ].join('\n'));
   fs.chmodSync(path.join(CANONICAL, 'scripts/publish-node-binaries.sh'), 0o755);
+  // The component-pin gate a landing runs from the tree it judges (added 27/11): without it the spawn exits 127,
+  // which is neither 0 nor 2, so the queue reads it as "does not rebuild to its pin" and refuses every landing
+  // component_not_reproducible (measured 28/11 in this row and in test-landing-queue). This row judges the known-
+  // failures baseline, not component pins, so the fixture answers the way a tree with nothing pinned would.
+  fs.writeFileSync(path.join(CANONICAL, "scripts/landing-component-gate.sh"),
+    "#!/usr/bin/env bash\necho \"landing-component-gate: no pinned component alive in this fixture\"\nexit 0\n");
+  fs.chmodSync(path.join(CANONICAL, "scripts/landing-component-gate.sh"), 0o755);
   git(CANONICAL, 'add', '-A');
   git(CANONICAL, 'commit', '-q', '-m', 'base');
   git(CANONICAL, 'remote', 'add', 'origin', ORIGIN);

@@ -51,16 +51,12 @@ local function dep(name)
   return deps[name]
 end
 
+local sql_answer = dofile("lua/core/sql_answer.lua")
+-- The owner runs the statement (lua/core/sql_answer.lua); the gate keeps its own policy: any refusal is this
+-- module's error, with the store's name in front of it.
 local function sql(method, statement, params)
-  local raw = host[method](statement, json.encode(params or {}))
-  local value = raw
-  if type(raw) == "string" then
-    local ok, decoded = pcall(json.decode, raw)
-    if not ok then error("done_gate_store: unreadable answer") end
-    value = decoded
-  end
-  if type(value) ~= "table" then error("done_gate_store: no answer from " .. method) end
-  if value.error then error(tostring(value.error)) end
+  local value, why = sql_answer.run(method, statement, params)
+  if not value then error("done_gate_store: " .. tostring(why)) end
   return value
 end
 local function exec(statement, params) return sql("sql_exec", statement, params) end
@@ -132,6 +128,13 @@ end
 function M.session_cwd(session_id)
   local ok, worktree = pcall(function() return dep("memory").session_worktree(session_id) end)
   if ok and type(worktree) == "string" and worktree ~= "" then return worktree end
+  -- THE SAME RULE THE AGENT USES (24/11): the directory recorded on the session comes before the node's
+  -- own, or a check would run in a different tree than the commands it checks.
+  local memory = dep("memory")
+  if type(memory.session_cwd) == "function" then
+    local recorded_ok, recorded = pcall(memory.session_cwd, session_id)
+    if recorded_ok and type(recorded) == "string" and recorded ~= "" then return recorded end
+  end
   local platform_ok, cwd = pcall(function() return dep("platform").cwd() end)
   if platform_ok and type(cwd) == "string" then return cwd end
   return ""

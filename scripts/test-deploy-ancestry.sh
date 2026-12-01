@@ -20,6 +20,11 @@
 # path that can succeed.
 #
 # Usage:  bash scripts/test-deploy-ancestry.sh
+# ONE OWNER for "run git where this row means, not where the caller redirects git" (27/11): a suite started from a git
+# hook exports GIT_DIR/GIT_INDEX_FILE/GIT_WORK_TREE, and a bare `git init`/`git config` then writes into the shared
+# repository instead of this row’s fixture. scripts/lib/git-env.sh is the one place that clears them.
+. "$(cd "$(dirname "$0")/.." && pwd)/scripts/lib/git-env.sh"
+git() { wa_git "$@"; }
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 checks=0; failed=0
@@ -86,8 +91,13 @@ echo "test-deploy-ancestry: running $(printf '%s' "$LOST" | cut -c1-12) (not in 
 deploy() { # <install-dir> <args...> -> sets DEPLOY_OUT, DEPLOY_RC
   local dir="$1"; shift
   rm -f "$WORK/out" "$WORK/rc"
+  # THE ONE FIXTURE THAT KEEPS THE MARKER OUT, and it says so on the statement: setsid --fork re-roots the process
+  # tree on purpose (this row's SUBJECT is the guard's ancestry rule), so the marker is the only thing left that
+  # could answer, and it is removed so the ancestry is what is measured. Everything it can write is named here and
+  # is scratch: HOME and WASM_AGENT_HOME are the same scratch home, the install is the fixture's own directory, and
+  # the port is 18799. scripts/test-installer-data-isolation.sh allows exactly this shape and nothing looser.
   setsid --fork env -u WASM_AGENT_IN_TURN -u WA_SESSION_ID PATH="$SHIM:$PATH" \
-    WA_PORT=18799 WA_CLIENT_PORT=18800 WA_INSTALL_DIR="$dir" WA_DEPLOY_PREBUILT_ONLY=1 \
+    HOME="$AGENT_HOME" WA_PORT=18799 WA_CLIENT_PORT=18800 WA_INSTALL_DIR="$dir" WA_DEPLOY_PREBUILT_ONLY=1 \
     WASM_AGENT_HOME="$AGENT_HOME" \
     bash -c 'timeout 300 bash "$1" "${@:2}" >"'$WORK'/out" 2>&1; echo $? > "'$WORK'/rc"' runner \
       "$TREE/scripts/deploy.sh" "$@" >/dev/null 2>&1
@@ -238,8 +248,9 @@ if git clone -q --depth 1 "file://$ROOT" "$SHALLOWTREE" 2>/dev/null; then
   deploy_in() { # <tree> <install-dir> <args...>
     local tree="$1" dir="$2"; shift 2
     rm -f "$WORK/out" "$WORK/rc"
+    # the same statement as deploy() above, and the same reason it names its own scratch HOME.
     setsid --fork env -u WASM_AGENT_IN_TURN -u WA_SESSION_ID PATH="$SHIM:$PATH" \
-      WA_PORT=18799 WA_CLIENT_PORT=18800 WA_INSTALL_DIR="$dir" WA_DEPLOY_PREBUILT_ONLY=1 \
+      HOME="$AGENT_HOME" WA_PORT=18799 WA_CLIENT_PORT=18800 WA_INSTALL_DIR="$dir" WA_DEPLOY_PREBUILT_ONLY=1 \
       WASM_AGENT_HOME="$AGENT_HOME" \
       bash -c 'timeout 300 bash "$1" "${@:2}" >"'$WORK'/out" 2>&1; echo $? > "'$WORK'/rc"' runner \
         "$tree/scripts/deploy.sh" "$@" >/dev/null 2>&1

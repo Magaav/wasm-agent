@@ -93,6 +93,24 @@ check(notes.message:find('does not take the argument `content`', 1, true) ~= nil
 check(notes.fix:find('text', 1, true) ~= nil, 'the accepted argument is in the fix: ' .. notes.fix)
 check(notes.input:find('a note', 1, true) ~= nil, 'the offending input is quoted: ' .. notes.input)
 
+-- A range refusal names the range and the value sent (whatsapp-finds-a-chat-by-name item 4: the model was refused
+-- schema_range:arguments.limit with no bound, and guessed).
+local limits = { type = 'object', properties = { limit = { type = 'integer', minimum = 1, maximum = 50 },
+  chat = { type = 'string', maxLength = 8 }, ids = { type = 'array', minItems = 1, items = { type = 'string' } } } }
+local ranged = refusal.finalize({ error = 'schema_range:arguments.limit' },
+  { tool = 'whatsapp_read', parameters = limits, input = '{"limit":200}' })
+check(ranged.error == 'schema_range:arguments.limit', 'the range code is unchanged')
+check(ranged.message:find('it must be 1-50, got 200', 1, true) ~= nil, 'a range refusal names the range and the value: ' .. ranged.message)
+local long = refusal.finalize({ error = 'schema_length:arguments.chat' },
+  { tool = 'whatsapp_read', parameters = limits, input = '{"chat":"0123456789"}' })
+check(long.message:find('at most 8 characters, got 10', 1, true) ~= nil, 'a length refusal names the bound: ' .. long.message)
+local few = refusal.finalize({ error = 'schema_items:arguments.ids' },
+  { tool = 'whatsapp_read', parameters = limits, input = '{"ids":[]}' })
+check(few.message:find('at least 1 item, got 0', 1, true) ~= nil, 'an items refusal names the bound: ' .. few.message)
+local unbounded = refusal.finalize({ error = 'schema_range:arguments.limit' },
+  { tool = 'whatsapp_read', parameters = { type = 'object' }, input = '{"limit":200}' })
+check(not unbounded.message:find('must be', 1, true), 'no schema bound, no invented one: ' .. unbounded.message)
+
 local noarg = refusal.finalize({ error = 'json_contract_invalid:json_number_invalid', input = 'undefined' },
   { tool = 'nodes', site = 'the code-mode component loop', parameters = { type = 'object' } })
 check(noarg.error == 'json_contract_invalid:json_number_invalid', 'the contract code is unchanged')

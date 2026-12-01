@@ -82,6 +82,14 @@ local DECLARED = {
   'rust/components/svc-queue-echo/wit/deps/queue/queue.wit',
   'rust/components/wa-email/wit/deps/queue/queue.wit',
   'rust/components/wa-whatsapp/wit/deps/queue/queue.wit',
+  -- the provider component's copies (341091e49, 28/11)
+  'rust/components/provider/wit/deps/kernel.wit',
+  'rust/components/provider/wit/deps/clocks.wit',
+  'rust/components/provider/wit/deps/cli.wit',
+  'rust/components/provider/wit/deps/filesystem.wit',
+  'rust/components/provider/wit/deps/random.wit',
+  'rust/components/provider/wit/deps/sockets.wit',
+  'rust/components/provider/wit/deps/provider.wit',
 }
 
 -- ---- 0. the generator this row judges -------------------------------------------------------------

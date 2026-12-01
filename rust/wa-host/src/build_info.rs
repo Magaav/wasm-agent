@@ -37,8 +37,11 @@ pub fn product_version() -> &'static str {
 /// The identity document, one `key=value` per line - the same shape `installed.txt` uses, so a record can
 /// be written by copying fields and a reader needs no parser beyond `sed -n 's/^key=//p'`.
 pub fn render() -> String {
+    // WHICH TREE RUNS, and which bytes (Fable 25/11, lua-core-is-a-signed-part item 4): the installed Lua the
+    // loader already verified, or "embedded" for the compiled-in copy. One call, no path guessing here.
+    let (lua_tree, lua_tree_digest) = crate::lua_tree_report();
     format!(
-        "version={}\ncommit={}\ntree={}\ndirty={}\nsource={}\nsource_shared={}\nbuilt_epoch={}\nancestors={}\nancestors_complete={}\nancestors_floor={}\n",
+        "version={}\ncommit={}\ntree={}\ndirty={}\nsource={}\nsource_shared={}\nbuilt_epoch={}\nancestors={}\nancestors_complete={}\nancestors_floor={}\nlua_tree={}\nlua_tree_digest={}\n",
         product_version(),
         if COMMIT.is_empty() { "unknown" } else { COMMIT },
         if TREE.is_empty() { "unknown" } else { TREE },
@@ -49,6 +52,8 @@ pub fn render() -> String {
         ANCESTORS.len(),
         if ANCESTORS_COMPLETE { "true" } else { "false" },
         if ANCESTORS_FLOOR.is_empty() { "unknown" } else { ANCESTORS_FLOOR },
+        lua_tree,
+        if lua_tree_digest.is_empty() { "-" } else { lua_tree_digest.as_str() },
     )
 }
 
@@ -99,6 +104,38 @@ pub fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
+/// A label AS A TERMINAL SHOWS IT: the one rule for the `v` a reader sees in front of it.
+///
+/// A commit label is prefixed (`v2104a4d8`); a `node-<sha12>` release tag and a label that already
+/// carries its own `v` are printed as they are. MEASURED 24/11 on a machine installed from the public
+/// channel: `wa --version` answered `wasm-agent v0.1.1 . vv0.1.1`, because `--version` prefixed a
+/// label that was already the published release tag (`installed.txt`'s `release=v0.1.1`, written by
+/// `scripts/linux/bootstrap.sh`). EVERY node `scripts/install.sh` installs is one of those, so every
+/// one of them would have printed `vv0.1.2` after the next update - and nothing failed: a version line
+/// is read by people, not by a check.
+///
+/// `lua/core/cli_view.lua`'s `with_v` is the same rule for the welcome box (a Lua surface cannot call
+/// this function), and `scripts/test-version-prints-once.sh` holds both surfaces to one table of cases
+/// against the binaries themselves.
+pub fn display_label(label: &str) -> String {
+    if label.starts_with('v') || label.starts_with("node-") {
+        label.to_string()
+    } else {
+        format!("v{label}")
+    }
+}
+
+/// Two ids that name the same commit: equal, or one a prefix of the other (both at least seven hex).
+/// The records carry whatever the writer had - `git rev-parse --short` (7-8), the twelve `ship.sh`
+/// printed, or a full 40 - so equality alone would call one commit two.
+fn same_commit(left: &str, right: &str) -> bool {
+    let clean = |value: &str| value.trim().to_ascii_lowercase();
+    let (a, b) = (clean(left), clean(right));
+    let looks_like_commit = |value: &str| value.len() >= 7 && value.chars().all(|c| c.is_ascii_hexdigit());
+    if !looks_like_commit(&a) || !looks_like_commit(&b) { return false; }
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
 pub fn install_label(state: &std::path::Path, install: &std::path::Path, node_name: &str, node_id: &str) -> String {
     let base = label();
     let field = |path: &std::path::Path, key: &str| -> Option<String> {
@@ -115,10 +152,32 @@ pub fn install_label(state: &std::path::Path, install: &std::path::Path, node_na
         .or_else(|| field(&install.join("installed.txt"), "release"));
     let pin = std::fs::read_to_string(state.join("pins.txt")).ok()
         .and_then(|text| active_pin_for(&text, node_name, node_id));
-    match (released, pin) {
+    // WHAT THIS INSTALL RUNS, WHEN IT IS NOT WHAT THESE BYTES ARE (Fable, 24/11).
+    //
+    // MEASURED on this node after a scripts-only landing: installed.txt said `commit=fe108a8c` (the LUA TREE
+    // that deploy installed - scripts/deploy.sh, 21/11) while `wa --version` and /health said `v9a0c589a`,
+    // the binary's compile-time commit, because the fast path keeps the older binary beside the newer tree.
+    // The one command Victor is told to check named a commit that does not hold what he runs. So when the
+    // record's commit is not these bytes' own, the label names BOTH: the bytes first (they are what is
+    // executing), then the tree this install put beside them.
+    //
+    // AND THE ONE FIELD THAT SAYS SO IS `lua_tree=`, not `commit=`. MEASURED shapes of the record
+    // (`scripts/deploy.sh`): a Lua fast-path deploy writes `commit=` = the TREE and `lua_tree=` = the tree;
+    // a prebuilt deploy writes `commit=` = the BINARY and `lua_tree=` = the tree it installed beside it; a
+    // release install (the bootstrap) writes no `lua_tree=` at all. So "the tree is not the bytes" is
+    // exactly `lua_tree=` present and different - read from `commit=` instead, an ordinary release record
+    // (whose `commit=` names the release's source, not these bytes) grew a tree half it does not have, and
+    // `scripts/test-version-prints-once.sh` says so by name.
+    let tree = field(&install.join("installed.txt"), "lua_tree")
+        .filter(|value| value != "unknown" && !COMMIT.is_empty() && !same_commit(value, COMMIT));
+    let label = match (released, pin) {
         (_, Some(commit)) => format!("{} (pinned)", &commit[..commit.len().min(8)]),
         (Some(release), None) => release,
         (None, None) => base,
+    };
+    match tree {
+        Some(tree) => format!("{label} \u{00b7} tree {}", &tree[..tree.len().min(12)]),
+        None => label,
     }
 }
 
@@ -275,6 +334,44 @@ mod tests {
         assert!(document.ends_with('\n'), "the document is line-oriented");
     }
 
+    /// A SCRIPTS-ONLY INSTALL NAMES BOTH. MEASURED on this node, 24/11: installed.txt said
+    /// `commit=fe108a8c` (the Lua tree the deploy installed) while `wa --version` and /health said
+    /// `v9a0c589a`, the binary's compile-time commit - the fast path keeps the older binary beside the
+    /// newer tree. The label names the bytes AND the tree when they differ, and nothing extra when they
+    /// are one commit in two spellings.
+    #[test]
+    fn install_label_names_the_tree_when_the_bytes_are_older() {
+        let root = std::env::temp_dir().join(format!("wa-build-info-label-{}", std::process::id()));
+        let install = root.join("install");
+        let state = root.join("state");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let tree = "fe108a8c9d1e0b2a3c4d5e6f708192a3b4c5d6e7";
+        std::fs::write(install.join("installed.txt"),
+            format!("commit={tree}\nlua_tree={tree}\nlua_fast_path=1\n")).unwrap();
+        if COMMIT.is_empty() || COMMIT == "unknown" {
+            // A build that cannot name a commit must not invent one, and it has nothing to compare.
+            assert_eq!(install_label(&state, &install, "", ""), "unknown build");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let label = install_label(&state, &install, "", "");
+        assert!(label.contains(&format!("tree {}", &tree[..12])), "the label names the tree the install runs: {label}");
+        assert!(label.contains(&COMMIT[..COMMIT.len().min(8)]), "and it still names the bytes: {label}");
+        // The SAME commit, spelled short: one commit is not two.
+        std::fs::write(install.join("installed.txt"),
+            format!("commit={}\n", &COMMIT[..COMMIT.len().min(7)])).unwrap();
+        let same = install_label(&state, &install, "", "");
+        assert!(!same.contains("tree "), "a record naming these bytes adds no tree: {same}");
+        // A record that names nothing, or says unknown, adds nothing either.
+        std::fs::write(install.join("installed.txt"), "commit=unknown\n").unwrap();
+        assert!(!install_label(&state, &install, "", "").contains("tree "));
+        std::fs::write(install.join("installed.txt"), "").unwrap();
+        assert!(!install_label(&state, &install, "", "").contains("tree "));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A build with no git and no stamp says unknown rather than inventing an identity.
     #[test]
     fn an_unstamped_build_never_claims_a_commit() {
@@ -319,6 +416,20 @@ mod tests {
         assert_eq!(contains(""), Contains::Unknown("no_commit_named"));
         assert_eq!(contains("abc"), Contains::Unknown("commit_too_short"));
         assert_eq!(contains("zzzzzzzz"), Contains::Unknown("commit_not_hex"));
+    }
+
+    /// THE `v` IS DECIDED IN ONE PLACE, and a label that already names a release does not get a second
+    /// one. The four shapes a label can have, as `install_label` composes them.
+    #[test]
+    fn a_label_is_prefixed_once() {
+        assert_eq!(display_label("2104a4d8"), "v2104a4d8", "a commit label is prefixed");
+        assert_eq!(display_label("2104a4d8+dirty"), "v2104a4d8+dirty", "dirty or not");
+        assert_eq!(display_label("v0.1.1"), "v0.1.1",
+            "a published channel release already carries its v - this was the doubled one");
+        assert_eq!(display_label("node-7fa1b2c3d4e5"), "node-7fa1b2c3d4e5",
+            "a node release tag is printed as it is");
+        assert_eq!(display_label("abc12345 (pinned)"), "vabc12345 (pinned)",
+            "a pin is a commit label with a word after it, and keeps the one v");
     }
 
     /// A pin for ANOTHER node does not mark this one "(pinned)" - the ledger is fleet-wide, and the
