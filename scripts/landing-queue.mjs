@@ -1396,6 +1396,9 @@ function offleaseLine(items) {
   } catch {}
   return line.sort((a, b) => a.rank - b.rank || a.since - b.since || a.pid - b.pid);
 }
+// A proof runs low (scripts/lib/low-priority.sh: nice 19, idle IO, 4 jobs, its own component root and base tree). A tree
+// without the wrapper (a fixture, a tree from before it) runs at nice 19 + idle IO, never at the lease's priority.
+const LOW_CMD = (command) => `if [ -f scripts/lib/low-priority.sh ]; then bash scripts/lib/low-priority.sh ${command}; else nice -n 19 ionice -c3 ${command}; fi`;
 async function takeOffleaseSlot(items, {db, rank, branch}) {
   const deadline = Date.now() + 4 * 3600 * 1000;
   let said = false;
@@ -1472,7 +1475,7 @@ async function offLeaseProof(options, {canonical, dir, db, owner, plan: doorPlan
     say(`off the lease: ${options.branch}@${tip.slice(0, 12)} ${forced ? 'ran past the holder bound on the lease' : alone ? 'touches the landing path (it rides alone, so it arrives proven)' : 'reaches the WHOLE suite'}; running it on ${merged.slice(0, 12)} (origin/main ${base.slice(0, 12)} + the branch) in ${tree}, before it queues`);
     const started = Date.now();
     const log = path.join(dir, `offlease-${tip.slice(0, 12)}.log`);
-    const captured = await captureCommand({cwd: tree, command: `bash scripts/lib/low-priority.sh ${SHIP_CHECK}`, env, log});
+    const captured = await captureCommand({cwd: tree, command: LOW_CMD(SHIP_CHECK), env, log});
     const took = Math.round((Date.now() - started) / 1000);
     // A proof is for the tree that was checked: one that no longer reads back as the merge is unknown, not green.
     if (captured.code === 0 && !pinned()) {
@@ -1595,7 +1598,7 @@ function doorProof(options, {canonical, dir, db, owner, merged, tip, planLine}) 
     const started = Date.now();
     const log = path.join(dir, `door-proof-${tip.slice(0, 12)}.log`);
     say(`static door: ${options.branch} ${options.offLeaseForced ? 'ran past the holder bound' : 'touches the landing path'}; proving its own plan (${planLine}) on ${merged.slice(0, 12)} in ${tree}`);
-    const run = spawnSync('bash', ['-c', `bash scripts/lib/low-priority.sh ${SHIP_CHECK}`], {cwd: tree, encoding: 'utf8', timeout: 3600000, maxBuffer: 256 << 20,
+    const run = spawnSync('bash', ['-c', LOW_CMD(SHIP_CHECK)], {cwd: tree, encoding: 'utf8', timeout: 3600000, maxBuffer: 256 << 20,
       env: {...checksEnvironment(canonical), WA_SHIP_BASE: resolveCommit(canonical, 'origin/main')}});
     fs.writeFileSync(log, `${run.stdout || ''}${run.stderr || ''}`);
     const took = Math.round((Date.now() - started) / 1000);
