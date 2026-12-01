@@ -148,7 +148,7 @@
     },
     {
       "file": "scripts/test-failure-history.cjs",
-      "reason": "fails standalone on its own fixture (`AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:`) - the fixture or the test needs repair before it can gate anything"
+      "reason": "fails standalone on its own fixture (`AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:`) - the fixture or the test needs repair before it can gate anything. Its queue assertions (one request_bound call, reserved crash holds) describe the closure before option D (Fable 30/11); a closure now records the source it needs and never requests - scripts/test-wave-need-source.lua (fast) owns that question"
     },
     {
       "file": "scripts/test-final-answer-browser.mjs",

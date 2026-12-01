@@ -153,3 +153,9 @@ done
 if [ "$rc" = 0 ] && grep -q 'publish-node-binaries: covered:' "$log"; then row covered "$newest" "${tag:-covered} in ${secs}s; $installable; code $code"; echo "factory-artifact: ${newest:0:12} covered (${tag:-}); $installable"
 elif [ "$rc" = 0 ]; then row built "$newest" "${tag:-node-${newest:0:12}} in ${secs}s; $installable; code $code"; echo "factory-artifact: ${newest:0:12} built and published as ${tag:-node-${newest:0:12}}; $installable"
 else why=$(grep -v '^\s*$' "$log" | tail -1 | cut -c1-200); row failed "$newest" "exit $rc: $why; code $code"; echo "factory-artifact: ${newest:0:12} FAILED: $why"; exit 1; fi
+# THE ARTIFACT ROW TRIGGERS THE DEPLOY (Fable 30/11, option D): a "yes" row asks the nodes in deploy-nodes.tsv (the
+# canary only) to install it. The build lock is released first - the wait for a node's verdict is not a build.
+if [ "${installable#installable by download: }" = yes ]; then
+  exec 9>&-
+  bash "$art_here/deploy-proven-trigger.sh" --repo "$repo" "$newest" || echo "factory-artifact: the deploy trigger for ${newest:0:12} failed; the row stands"
+fi
