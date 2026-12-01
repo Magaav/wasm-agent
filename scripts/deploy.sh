@@ -204,10 +204,11 @@ write_result() { # ok detail [verdict] [problems]
   # THE SHARED RESULT BELONGS TO THE DEPLOY THAT HOLDS THE RECORD (25/11, item 6): a refusal that never touched the
   # install writes its own request's result and a log line, never this file.
   local record
-  record="$(printf '{"verdict":"%s","problems":%s,"ok":%s,"commit":"%s","branch":"%s","node_sha256":"%s","sentinel_sha256":"%s","watcher_pid":"%s","detail":"%s","reason":"%s","at":"%s","request_id":"%s","expected_sha":"%s","phases":%s}' \
+  record="$(printf '{"verdict":"%s","problems":%s,"ok":%s,"commit":"%s","branch":"%s","node_sha256":"%s","sentinel_sha256":"%s","watcher_pid":"%s","detail":"%s","reason":"%s","at":"%s","request_id":"%s","expected_sha":"%s","phases":%s,"outcome":"%s","newest_proven":"%s"}' \
     "$verdict" "$problems" "$1" "${COMMIT:-}" "${BRANCH:-}" "${HASH:-}" "${SENTINEL_HASH:-}" \
     "${SENTINEL_NEW_PID:-${SENTINEL_WATCH_PID:-}}" "$(_esc "$2")" "$(_esc "$REASON")" \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(_esc "$REQUEST_ID")" "$(_esc "$EXPECTED_SHA")" "$(wa_phases_json)")"
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(_esc "$REQUEST_ID")" "$(_esc "$EXPECTED_SHA")" "$(wa_phases_json)" \
+    "$(_esc "${DEPLOY_OUTCOME:-}")" "$(_esc "${NEWEST_PROVEN:-}")")"
   if [ "${HOLDS_ALIVE:-1}" = 1 ]; then
     printf '%s\n' "$record" > "$INSTALL_DIR/deploy-result.json" 2>/dev/null || true
   fi
@@ -546,6 +547,9 @@ if [ -n "$DEPLOY_TARGET_ARG" ]; then
     # Not yet proven: on main and newer than the newest proven - its artifact may still be on its way. Exit 75.
     if [ -n "$NEWEST_PROVEN" ] && git -C "$ROOT" merge-base --is-ancestor "$NEWEST_PROVEN" "$TARGET_SHA" 2>/dev/null; then FAIL_CODE=75; fi
     [ -n "$NEWEST_PROVEN" ] || FAIL_CODE=""
+    # THE ANSWER IS A FIELD, NOT A SENTENCE (Fable 30/11): result.json carries outcome=not_proven and newest_proven,
+    # and a sentinel keys on that (or on exit 75) - the sentence below is for people and may be reworded.
+    DEPLOY_OUTCOME=not_proven
     fail "refused(target_not_proven): ${TARGET_SHA:0:12} has no release installable by download; the newest proven commit is ${NEWEST_PROVEN:-none found among the newest ${WA_DEPLOY_PROVEN_SCAN:-20} commits of origin/main}${NEWEST_PROVEN:+ - ask for that one: --commit $NEWEST_PROVEN, or --expected-sha $NEWEST_PROVEN from a sentinel}. Nothing was built."
   fi
   INSTALLED_SHA="$(sed -n 's/^commit=//p' "$INSTALL_DIR/installed.txt" 2>/dev/null | head -1)"
