@@ -193,6 +193,17 @@ seed_node() { # PREFIX
 # the fixture path is either there or the inherited PATH is used unchanged.
 with_path() { if [ -n "${1:-}" ]; then RUN_PATH="$1:$PATH"; else RUN_PATH="$PATH"; fi; }
 
+# AN INSTALLED NODE IS JUDGED ON ITS OWN BUNDLE'S LUA (amendment 01/12 17:15:57Z, measured on 644df553). The
+# caller may be a runner that exports WASM_AGENT_LUA_ROOT for its rows - scripts/fast.sh does, for every row -
+# and a node installed from a release that inherits it loads THIS TREE's Lua instead of the copy in its bundle.
+# Measured: green bare, 14-15 checks red with only WASM_AGENT_LUA_ROOT=<tree> added, refused at
+#   updater_not_current: the updater beside the binary does not answer 'already runs the newest published
+#   bundle' for v0.1.1-fixture
+# with WASM_AGENT_HOME or WASM_AGENT_MANAGED=0 alone changing nothing. So every command this prover runs
+# against the INSTALLED bytes drops the developer root: it is a statement about the caller's checkout, never
+# about the release. scripts/test-fresh-install.sh proves the drop with its own case, and it fails on the base.
+drop_developer_lua_root() { unset WASM_AGENT_LUA_ROOT; }
+
 # One install, in its own HOME, with the channel this script read and the prefix under that HOME. '$@' is the
 # command and its own arguments (the front door takes --join none, the core --rendezvous none); the common tail
 # is appended so no proof can forget --no-service or pick a port this machine already serves.
@@ -202,6 +213,7 @@ run_in_scratch() { # HOME PREFIX PATHEXTRA INDEX LOG -- COMMAND...
   port="$(free_port)"; client="$(free_port)"
   (
     cd "$work" || exit 99
+    drop_developer_lua_root
     export HOME="$home" XDG_CACHE_HOME="$home/.cache" XDG_CONFIG_HOME="$home/.config"
     export WA_NO_FONT_SETUP=1 WA_INSTALL_BASE="$base" WA_INSTALL_REF="$ref" WA_INSTALL_DIR="$prefix"
     export WA_LINUX_RELEASE_INDEX_URL="$idx"
@@ -217,8 +229,8 @@ run_in_scratch() { # HOME PREFIX PATHEXTRA INDEX LOG -- COMMAND...
 }
 
 record_field() { sed -n "s/^$2=//p" "$1/installed.txt" 2>/dev/null | head -1; }
-build_field() { ( cd "$work" && HOME="$2" "$1/wa" --build-info 2>/dev/null ) | sed -n "s/^$3=//p" | head -1; }
-version_line() { ( cd "$work" && HOME="$2" "$1/wa" --version 2>&1 ) | head -1; }
+build_field() { ( cd "$work" && drop_developer_lua_root && HOME="$2" "$1/wa" --build-info 2>/dev/null ) | sed -n "s/^$3=//p" | head -1; }
+version_line() { ( cd "$work" && drop_developer_lua_root && HOME="$2" "$1/wa" --version 2>&1 ) | head -1; }
 
 # /health, from the installed node, on a port nothing else serves. The process is one THIS script started, and
 # it is stopped by pid: no pattern, no name, nothing else on this machine can be hit by it.
@@ -227,6 +239,7 @@ probe_health() { # PREFIX HOME -> body on stdout; 0 when ok:true
   port="$(free_port)"; client="$(free_port)"
   (
     cd "$work" || exit 99
+    drop_developer_lua_root
     export HOME="$home" XDG_CACHE_HOME="$home/.cache" XDG_CONFIG_HOME="$home/.config" WA_INSTALL_DIR="$prefix"
     export WA_NO_FONT_SETUP=1
     exec "$prefix/wa" serve --port "$port" --client-port "$client" --ui "$prefix/ui"
@@ -253,6 +266,7 @@ except Exception: print("")' 2>/dev/null; }
 updater_current() { # PREFIX HOME LOG PATHEXTRA -> 0 when it says current
   local prefix="$1" home="$2" log="$3" pathextra="$4" out
   out="$( cd "$work" || exit 99
+    drop_developer_lua_root
     export HOME="$home" XDG_CACHE_HOME="$home/.cache" XDG_CONFIG_HOME="$home/.config" WA_INSTALL_DIR="$prefix"
     export WA_NO_FONT_SETUP=1 WA_INSTALL_BASE="$base" WA_INSTALL_REF="$ref" WA_LINUX_RELEASE_INDEX_URL="$index_url"
     case "$index_url$base" in *file://*) export WA_INSTALL_ALLOW_LOCAL=1 WA_LINUX_RELEASE_ALLOW_LOCAL=1 ;; esac

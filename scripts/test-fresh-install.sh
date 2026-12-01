@@ -153,6 +153,22 @@ contains 'wa update --check -> current' && ok 'the updater beside the binary ans
 contains '/health answered ok:true' && ok 'the installed node answered /health' || bad 'the health line' "$out"
 if contains 'scratch kept'; then bad 'a successful run kept its scratch directory' "$out"; else ok 'a successful run removed its scratch directory'; fi
 
+# ---- 1b. a developer Lua root in the environment never reaches the installed node (amendment 01/12 17:15:57Z)
+# scripts/fast.sh exports WASM_AGENT_LUA_ROOT=<tree> for every row, and a node installed from a release that
+# inherits it runs the TREE's Lua instead of the copy in its bundle: measured on 644df553, this row is green bare
+# and 14 checks red with that ONE variable added - refused at
+#   updater_not_current: the updater beside the binary does not answer 'already runs the newest published bundle'
+# (WASM_AGENT_HOME or WASM_AGENT_MANAGED=0 alone change nothing). The prover must drop it for its installed
+# bytes, so the whole proof is made again with it exported. THIS CASE FAILS ON THE BASE.
+out=$(WASM_AGENT_LUA_ROOT="$ROOT" bash "$PROVER" --commit "$COMMIT" --base "file://$T/base" --ref main \
+      --root "$T/scratch-luaroot" --timeout 300 2>&1); rc=$?
+[ "$rc" = 0 ] && ok 'a proof under an exported WASM_AGENT_LUA_ROOT still proves the channel: the installed node runs its bundle, not this tree' \
+  || bad 'the proof under a developer Lua root' "$out"
+contains "$(printf 'proof\tfresh\t%s\tproved' "$TARGET")" \
+  && ok 'the fresh install is still a proved line with a developer Lua root exported' || bad 'the fresh proof line under a developer Lua root' "$out"
+contains 'wa update --check -> current' \
+  && ok 'and the installed updater still answers current with it exported' || bad 'the updater line under a developer Lua root' "$out"
+
 # ---- 2. the two opt-outs are named, never silent --------------------------------------------------------
 run_proof "$T/base" skip --no-aarch64 --no-upgrade
 [ "$rc" = 0 ] && ok 'a run that opts out still answers 0' || bad 'the opt-out run' "$out"

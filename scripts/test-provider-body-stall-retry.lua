@@ -88,7 +88,16 @@ local first=provider.body_timeout_backoff_ms(1)
 local second=provider.body_timeout_backoff_ms(2)
 check(first>=750 and first<=1250,'the first wait is about 1 s, jittered: '..first)
 check(second>=1500 and second<=2500,'the second is about 2 s: '..second)
-check(provider.body_timeout_backoff_ms(12)<=30000,'and the wait is capped at 30 s: '..provider.body_timeout_backoff_ms(12))
+-- The cap is on the WAIT (after the jitter), sampled: one call is a coin flip on a cap applied before the jitter
+-- (01/12: red on 0afded70 and on its parent; the message, a second call, printed 27896). 500 draws make it certain.
+local worst, worst_unknown = 0, 0
+for _ = 1, 500 do
+  worst = math.max(worst, provider.body_timeout_backoff_ms(12))
+  worst_unknown = math.max(worst_unknown, provider.unknown_backoff_ms(12))
+end
+check(worst<=30000,'and the wait is capped at 30 s, jitter included (worst of 500): '..worst)
+check(worst>=22500,'and the cap is still a wait worth having (worst of 500): '..worst)
+check(worst_unknown<=30000,'an unclassified failure waits under the same cap (worst of 500): '..worst_unknown)
 
 -- ------------------------------------------------------------------ the turn answers after the stalls
 local sid=session('provider-body-stall')
