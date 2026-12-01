@@ -176,14 +176,46 @@ function M.plan(view, opts)
   -- find the heading and the reason it is empty, not a list that silently lacks it.
   sections[#sections + 1] = { group = 'built_in', heading = M.BUILT_IN, rows = rows_of(built_in) }
   sections[#sections + 1] = { group = 'user', heading = M.USER, rows = rows_of(user) }
+  -- A PEER IS NAMED, WITH WHAT IT HOLDS AND ITS STATE (mission peer-tools-say-where-they-live, item 2).
+  -- The row here used to be one folded "On other nodes - 5 hidden": five rows a person could not see, from
+  -- three nodes none of them named - and a node that was DOWN was not listed at all, so work, the only node
+  -- holding colmeio-cloud, was invisible in exactly the case the person needed to see it (measured on avell,
+  -- 30/11). One folded row per node instead: the label is the node, its state and what it holds, and its
+  -- rows are that node's connectors. A node with no state word is `state unknown`, never `online`.
   local folded = {}
-  local peer_rows_list = peer_rows(peers)
-  if #peer_rows_list > 0 then
+  local peer_order, per_peer = {}, {}
+  for _, entry in ipairs(peers) do
+    local where = tostring(entry.where or '?')
+    local group = per_peer[where]
+    if not group then group = { entries = {}, tools = 0 }; per_peer[where] = group; peer_order[#peer_order + 1] = where end
+    group.entries[#group.entries + 1] = entry
+    group.tools = group.tools + (tonumber(entry.tool_count) or 0)
+    local state = type(entry.peer_state) == 'table' and entry.peer_state.phrase or nil
+    if group.phrase == nil and state ~= nil then group.phrase = tostring(state) end
+  end
+  table.sort(peer_order)
+  local peer_rows_list = {}
+  for _, where in ipairs(peer_order) do
+    local group = per_peer[where]
+    local names = {}
+    for _, entry in ipairs(group.entries) do names[#names + 1] = tostring(entry.name or entry.id or '?') end
+    table.sort(names)
+    local holds = #names == 1 and (names[1] .. ' ' .. M.tools_phrase(group.tools))
+      or string.format('%d connectors, %s', #names, M.tools_phrase(group.tools))
+    local phrase = group.phrase or 'state unknown'
+    local lines = { 'Connectors that live on ' .. where .. '.' }
+    -- Only a state this node actually HOLDS gets the sentence: `state unknown` (a row from a view that never
+    -- asked) is not a promise that a call answers at once.
+    if group.phrase ~= nil and phrase ~= 'online' then
+      lines[#lines + 1] = 'They run on ' .. where .. ', which is ' .. phrase
+        .. ': a call answers at once and does not run until that node answers again.'
+    end
+    local rows = peer_rows(group.entries)
+    for _, row in ipairs(rows) do peer_rows_list[#peer_rows_list + 1] = row end
     folded[#folded + 1] = {
-      kind = 'peers', title = 'On other nodes',
-      label = string.format('On other nodes - %d hidden', #peer_rows_list),
-      lines = { 'Connectors that live on other nodes.' },
-      rows = peer_rows_list,
+      kind = 'peers:' .. where, title = where,
+      label = string.format('%s (%s): %s', where, phrase, holds),
+      lines = lines, rows = rows,
     }
   end
   if #retired_rows > 0 then

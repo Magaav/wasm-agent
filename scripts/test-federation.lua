@@ -103,8 +103,23 @@ host.getenv=env
 
 -- Peers in the code-mode hint, from the cache only (29/10).
 local policy=dofile('lua/core/codemode_policy.lua')
-check(policy.prompt({}):find('Peers seen online at the last refresh',1,true) and policy.prompt({}):find('openclaw',1,true),'the hint names cached peers')
-check(not table.concat(federation.cached_peers(),','):find('old-build',1,true),'a peer that did not answer is not advertised')
+check(policy.prompt({}):find('Other nodes on this fabric',1,true) and policy.prompt({}):find('openclaw',1,true),'the hint names cached peers')
+-- AND IT KEEPS NAMING A PEER THAT GOES DOWN (mission peer-tools-say-where-they-live, item 5): the sentence is
+-- part of the frozen prompt prefix, so a peer merely going offline must not rewrite it, and a session must
+-- never read an availability claim out of it. The names are the peers this node KNOWS.
+local list_before=nodes.list
+nodes.list=function() return {{node_id='self',name='here',local_node=true,online=true},
+  {node_id='peer-1',name='openclaw',online=false,last_seen=1796000000}} end
+federation.refresh()
+check(policy.prompt({}):find('openclaw',1,true)~=nil,'a peer that went offline is still named, not edited out: '..policy.prompt({}))
+nodes.list=list_before
+federation.refresh()
+-- A PEER THAT ANSWERED WITH AN ERROR IS STILL A NODE (mission peer-tools-say-where-they-live, item 5). This
+-- asserted the opposite - that such a peer is dropped from the named list - which made an older build's
+-- refusal rewrite the prompt prefix, and made one node's build look like a node that does not exist. The list
+-- names nodes; what each can serve is a result-time fact (the connector rows, `/mcp`, a call's own answer).
+check(table.concat(federation.cached_peers(),','):find('old-build',1,true) ~= nil,
+  'a peer that answered with an error is still named: ' .. table.concat(federation.cached_peers(),','))
 check(policy.guidance:find('tools.nodes()',1,true) and policy.guidance:find('tools.remote({node, capability',1,true),'the hint names the peer list and the remote call; the rest is found with searchTools')
 
 -- History on a peer and the read-only remote batch, against stubbed peers (29/10).

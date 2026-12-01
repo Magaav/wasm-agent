@@ -180,12 +180,23 @@ ok(gaps == 1, "the folded rows are set apart by one blank row: " .. gaps)
 ok(#headings == 2 and headings[1] == "wasm-agent built-in MCPs" and headings[2] == "User MCPs",
   "the list has the two headings, in that order: " .. table.concat(headings, " | "))
 ok(set.views[1].lines[1] == "5 servers", "the title line counts the servers it lists: " .. tostring(set.views[1].lines[1]))
+-- A folded row opens a page that says which kind it is (`page.fold`, mission peer-tools-say-where-they-live):
+-- one page per NODE now, titled with the node's own name, so the kind is read as data instead of guessed from
+-- words. Two peer nodes and one retired entry are three folded rows; five server rows, and no row repeats.
 local folded_rows = {}
 for _, option in ipairs(root_opts) do
-  if option.label == "On other nodes - 2 hidden" or option.label == "1 retired" then folded_rows[#folded_rows + 1] = option end
+  local page = option.page and set.views[option.page]
+  if page and page.fold then folded_rows[#folded_rows + 1] = option end
 end
-ok(#folded_rows == 2, "one folded row for the peer connectors and one for the retired entry")
-ok(#root_opts == 7, "five server rows and two folded rows, no sixth row for a repeat: " .. #root_opts)
+ok(#folded_rows == 3, "one folded row per peer node and one for the retired entry: " .. #folded_rows)
+ok(#root_opts == 8, "five server rows and three folded rows, no row for a repeat: " .. #root_opts)
+local peer_rows = {}
+for _, option in ipairs(folded_rows) do
+  if tostring(option.label):find('online', 1, true) then peer_rows[#peer_rows + 1] = option.label end
+end
+table.sort(peer_rows)
+ok(table.concat(peer_rows, ' | ') == "mail (online): whatsapp_native 1 tool | openclaw (online): whatsapp_native 1 tool",
+  "a peer is named, with its state and what it holds: " .. table.concat(peer_rows, ' | '))
 
 -- The links a client has to understand: a page link is 0-based in the spec, and the run options are the
 -- only actions it may take.
@@ -270,7 +281,7 @@ snapshot("login-provider-80x24.txt", balloon.text({ login[2] }, 80))
 -- MCPs and simplificate just list how many tools it has").
 local list_text = balloon.text({ set.views[1] }, 80)
 for _, word in ipairs({ "MCP servers", "5 servers", "wasm-agent built-in MCPs", "User MCPs",
-  "2 tools", "needs token", "not reachable", "On other nodes - 2 hidden", "1 retired" }) do
+  "2 tools", "needs token", "not reachable", "mail (online): whatsapp_native 1 tool", "1 retired" }) do
   ok(has(list_text, word), "the list says it: " .. word)
 end
 -- WhatsApp is ONCE, under the built-in heading: not once per node that carries the same connector.

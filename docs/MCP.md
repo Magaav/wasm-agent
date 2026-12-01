@@ -95,10 +95,28 @@ An uncertain control requires inspection and a new explicit decision.
 
 A connector belongs to the machine that holds it (a linked WhatsApp device, a mail credential file, a
 loopback service), so a copied definition cannot run elsewhere. `lua/core/federation.lua` leaves each
-connector where it is: a master lists each online peer's enabled connector tools as
+connector where it is: a master lists each peer's enabled connector tools as
 `peer_<peer>__<tool>` and a call runs ON that peer through the signed node call, under
 that peer's own guards - its write gates, approvals and refusals still decide. Nothing secret moves and no
-node is configured by hand. The catalog refreshes when a node is bound (the binding tick that reaches
+node is configured by hand.
+
+The name is the ONE spelling every surface uses and the sandbox can bind (30/11): both halves map every
+character outside `[%w_]` to `_`, exactly as the guest's own identifier rule does, so a connector whose tool
+names carry a hyphen (`mcp_colmeio-cloud_search` on work) becomes `peer_work__mcp_colmeio_cloud_search` -
+the name the model's connector index prints, the name `tools.<name>` binds inside a script, and the name
+`select:` resolves. `federation.placement(name)` is the one owner of where a name lives and whether it can be
+called now; the index, `/mcp`, `wa mcp list` and the call itself all read it, from the cache and never from
+the network.
+
+A PEER THAT STOPS ANSWERING KEEPS ITS LAST CATALOGUE, marked offline with when it was last seen. Its names
+therefore stay listed (the refresh no longer deletes a node's tools when the node goes down), `wa mcp list`
+says `work (offline since 3 h ago): colmeio-cloud 2 tools`, and a call to one of its tools answers at once with
+the peer, that age and what to do - no probe, no relay hold (`M.call`, from `M.peer_state`). A mark older than
+`federation.RETRY` is rechecked once by `federation.recheck` (the roster's `/lookup` precheck, then the
+peer's own catalogue only if it is attached), so a node that comes back is callable in the same turn instead
+of at the next ten-minute refresh. Availability is a result-time fact and never enters the prompt prefix: a
+peer going offline or online changes no byte of the connector index (measured: 1030 bytes either way,
+`scripts/test-peer-tools-where.lua`). The catalog refreshes when a node is bound (the binding tick that reaches
 `accepted`), when a peer is promoted to master, and when it is older than ten minutes; listing tools reads
 the cache and never waits on the network. A peer on an older build (no `federation` capability) is kept in
 the catalog with its reason and no tools. Guests neither list nor call. Proof: `scripts/test-federation.lua`.
@@ -124,9 +142,12 @@ entries to store there (`wa vault set <entry> --stdin`), then `/mcp <key> probe`
 or - when the connector is not healthy - the state in at most two words (`needs token`, `server changed`,
 `not reachable`, `disabled`) in place of the count. A name is a name: a description never appears in a row,
 and nothing in a row is cut at 80 columns. The same connector on another node is not a row of its own: one
-folded row at the end, `On other nodes - <n> hidden`, opens to rows named `<connector> on <node>`; a retired
-registry entry is folded the same way under `<n> retired`, because its tools are no longer offered to the
-model. Enter on a row opens exactly what it opened before: the connector, its state, its error in full, its
+folded row PER NODE, named after the node with its state and what it holds - `work (offline since 3 h ago):
+colmeio-cloud 2 tools` - opens to rows named `<connector> on <node>`. It used to be a single row counting
+what it hid (`On other nodes - <n> hidden`), which named no node and did not list a node that was down; a
+retired registry entry is still folded under `<n> retired`, because its tools are no longer offered to the
+model. A folded page says which kind it is (`page.fold`), so a renderer or a test never has to recognise it
+by its words. Enter on a row opens exactly what it opened before: the connector, its state, its error in full, its
 tools and their input fields, and the actions (`Reconnect`, `Turn on`/`Turn off`, `Sign in`).
 `wa mcp list` prints the same groups and the same columns as plain text, with no turn and no model
 (`lua/core/mcp_cli.lua`, `run_cli`); `wa mcp list --all` also prints what the list folds away, since a pipe

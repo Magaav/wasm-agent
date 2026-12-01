@@ -100,13 +100,28 @@ do
   -- The folds: what is not a row of this node.
   local folds = {}
   for _, fold in ipairs(plan.folded) do folds[fold.kind] = fold end
-  ok(folds.peers and folds.peers.label == 'On other nodes - 2 hidden', 'the peer connectors are one folded row: '
-    .. tostring(folds.peers and folds.peers.label))
+  -- ONE FOLDED ROW PER NODE, NAMED WITH ITS STATE AND WHAT IT HOLDS (mission peer-tools-say-where-they-live,
+  -- item 2). It used to be one row for all of them, "On other nodes - 2 hidden": rows a reader could not
+  -- see, from nodes none of them named, and a node that was down was not listed at all.
+  local peer_folds, peer_text = {}, {}
+  for _, fold in ipairs(plan.folded) do
+    if tostring(fold.kind):sub(1, 6) == 'peers:' then
+      peer_folds[#peer_folds + 1] = fold; peer_text[#peer_text + 1] = tostring(fold.label)
+    end
+  end
+  table.sort(peer_text)
+  ok(#peer_folds == 2, 'one folded row per node, not one for all of them: ' .. #peer_folds)
+  ok(table.concat(peer_text, ' | ')
+    == 'mail (online): whatsapp_native 1 tool | openclaw (online): whatsapp_native 1 tool',
+    'each row is the node, its state and what it holds: ' .. table.concat(peer_text, ' | '))
+  local hidden = false
+  for _, fold in ipairs(plan.folded) do if tostring(fold.label):find('hidden', 1, true) then hidden = true end end
+  ok(not hidden, 'and no folded row counts what it hides any more: ' .. table.concat(peer_text, ' | '))
   local peer_labels = {}
-  for _, row in ipairs(folds.peers.rows) do peer_labels[#peer_labels + 1] = row.name end
+  for _, fold in ipairs(peer_folds) do for _, row in ipairs(fold.rows) do peer_labels[#peer_labels + 1] = row.name end end
   table.sort(peer_labels)
   ok(table.concat(peer_labels, ',') == 'whatsapp_native on mail,whatsapp_native on openclaw',
-    'and its page names the connector AND the node: ' .. table.concat(peer_labels, ','))
+    'and each page names the connector AND the node: ' .. table.concat(peer_labels, ','))
   ok(folds.retired and folds.retired.label == '1 retired', 'a retired entry is folded too: '
     .. tostring(folds.retired and folds.retired.label))
   ok(folds.retired and #folds.retired.lines == 1 and has(folds.retired.lines[1], 'no longer offered'),
@@ -255,8 +270,8 @@ ok(has(text80, '\u{2714} Healthy'), 'the healthy connector is a check and its na
   .. tostring(text80:match('[^\n]*Healthy[^\n]*')))
 ok(has(text80, 'needs token'), 'the connector whose far end refused the token says so in two words: '
   .. tostring(text80:match('[^\n]*needs token[^\n]*')))
-ok(has(text80, 'On other nodes - '), 'the peer connectors are folded into one row: '
-  .. tostring(text80:match('[^\n]*On other nodes[^\n]*')))
+ok(has(text80, 'mail (online): '), 'the node holding a peer connector is a row, named with its state: '
+  .. tostring(text80:match('[^\n]*online[^\n]*')))
 ok(has(text80, '1 retired'), 'and the retired entry is folded too: ' .. tostring(text80:match('[^\n]*retired[^\n]*')))
 ok(not has(text80, 'WhatsApp Go'), 'the retired row is not one of the two groups')
 -- ONE WhatsApp row: the built-in service, and the peer's connector is behind the fold, not beside it.
@@ -269,8 +284,10 @@ local rows_opened, rows_total = 0, 0
 for _, option in ipairs(root.options) do
   if option.page then
     rows_total = rows_total + 1
-    local title = tostring(detail_titles[option.page] or '')
-    if title ~= 'On other nodes' and title ~= 'Retired' and title ~= 'Not classified' then rows_opened = rows_opened + 1 end
+    -- A fold page says so itself (`page.fold`), instead of being recognised by its words: a fold is one page
+    -- per node now, titled with the node's own name.
+    local page = set.views[option.page]
+    if not (page and page.fold) then rows_opened = rows_opened + 1 end
   end
 end
 -- One row per connector on this node: the built-in service, the healthy connector and the one whose far
@@ -320,8 +337,10 @@ do
   local all_answer = dofile('lua/core/mcp_cli.lua').run_cli({ 'list', '--all' },
     { print = function(line) all[#all + 1] = line end, ctx = ctx, list_options = { cache_only = true, counts = false } })
   ok(all_answer.ok == true, 'wa mcp list --all answers')
-  ok(has(table.concat(all, '\n'), 'On other nodes') and has(table.concat(all, '\n'), 'retired'),
-    'and it prints the pages a pipe cannot open')
+  -- The fold pages are the peers' own pages now, titled with the node's name and opening with where its
+  -- connectors live (mission peer-tools-say-where-they-live): a pipe can be told what a keyboard opens.
+  ok(has(table.concat(all, '\n'), 'Connectors that live on mail') and has(table.concat(all, '\n'), 'retired'),
+    'and it prints the pages a pipe cannot open: ' .. tostring(table.concat(all, '\n'):match('[^\n]*live on[^\n]*')))
   local refused_flag = {}
   local bad = dofile('lua/core/mcp_cli.lua').run_cli({ 'list', '--everything' },
     { print = function(line) refused_flag[#refused_flag + 1] = line end, ctx = ctx })
@@ -374,8 +393,8 @@ do
     .. tostring(text:match('[^\n]*other nodes[^\n]*')))
   ok(has(text, 'wa mcp list --refresh re-reads them'), 'with the verb that re-reads them: '
     .. tostring(text:match('[^\n]*re-reads[^\n]*')))
-  ok(has(text, 'On other nodes - 1 hidden'), 'the peer rows are there, from the cache: '
-    .. tostring(text:match('[^\n]*On other nodes[^\n]*')))
+  ok(has(text, 'mail (online): '), 'the peer is a row from the cache, named with its state: '
+    .. tostring(text:match('[^\n]*online[^\n]*')))
   ok(not has(text, 'Esc or \u{2190}'), 'and no key hint ends it: a pipe has no keys')
   ok(elapsed_ms < 1000, string.format('a read of a cached catalogue is under a second: %.0f ms', elapsed_ms))
 

@@ -395,7 +395,14 @@ end
 
 -- ---------------------------------------------------------------- local side
 
-local function sanitize(text) return (tostring(text or ''):gsub('[^%w_-]', '_')) end
+-- A NAME THE SANDBOX CAN BIND (mission peer-tools-say-where-they-live, item 3). Both halves map every
+-- character that is not a word character to `_`, exactly as the guest's own identifier rule does
+-- (`codemode_policy.js_name`, `rust/components/codemode` js_name). It kept `-` before, so a connector id
+-- with a hyphen - `mcp_colmeio-cloud_search`, on work, 30/11 - produced `peer_work__mcp_colmeio-cloud_search`:
+-- the name the index advertised, a model copied, and `tools.<that name>` is not JavaScript at all (it parses
+-- as a subtraction), while `tools["..."]` only reached it through the proxy's key table. One spelling,
+-- produced the same way on both sides of the seam, so the name the index prints is the member the sandbox binds.
+local function sanitize(text) return (tostring(text or ''):gsub('[^%w]', '_')) end
 
 -- `peer_<peer>__<tool>`, inside the 64-character function-name limit (a hash keeps a long one unique).
 function M.local_name(peer_name, tool_name)
@@ -438,6 +445,7 @@ end
 M.BUDGET = 15
 function M.refresh()
   local nodes = dofile('lua/core/nodes.lua')
+  local before = load_cache()
   local cache = { at = host.now(), peers = {} }
   local started = host.now()
   -- THE ROSTER, NEVER A LIVE PROBE (Victor 22/11: "it keeps on hanging a lot before it starts working").
@@ -452,7 +460,8 @@ function M.refresh()
   local ok, list = pcall(nodes.list, { live_capabilities = false, quick_resources = true })
   for _, node in ipairs(ok and list or {}) do
     if not node.local_node and node.online ~= false then
-      local entry = { name = node.name or node.node_id, node_id = node.node_id or node.id, at = host.now() }
+      local entry = { name = node.name or node.node_id, node_id = node.node_id or node.id, at = host.now(),
+        online = true, last_seen = host.now() }
       local reachable, why = true, nil
       if nodes.reachable then
         local rok, r, reason = pcall(nodes.reachable, node)
@@ -489,6 +498,30 @@ function M.refresh()
       cache.peers[entry.node_id] = entry
     end
   end
+  -- A PEER THAT WAS NOT ASKED IS STILL THE PLACE ITS TOOLS LIVE (mission peer-tools-say-where-they-live,
+  -- items 2, 4 and 5). This used to rebuild the cache from the online peers only, so a peer going down
+  -- DELETED every name it held: `wa mcp list` counted rows it would not name, /mcp had no row for the node,
+  -- the model's connector index lost the whole group (measured 30/11: work offline, its colmeio-cloud tools
+  -- gone from the index with nothing said), and the names came back under a different set the moment it
+  -- returned. The last answer is kept instead, marked offline with when it was last seen: the names are
+  -- stable, every surface can say "offline since ...", and a call answers from this fact at once instead of
+  -- spending the relay hold on a node that is known to be down. `error` is set so a reader that only knows
+  -- that field (an older surface) still sees a peer that is not healthy.
+  for node_id, previous in pairs(before.peers or {}) do
+    if cache.peers[node_id] == nil and type(previous) == 'table' then
+      local kept = {}
+      for key, value in pairs(previous) do kept[key] = value end
+      kept.node_id = kept.node_id or node_id
+      kept.online, kept.offline = false, true
+      kept.last_seen = tonumber(previous.last_seen) or tonumber(previous.at) or tonumber(before.at) or host.now()
+      -- WHEN THIS NODE LAST LOOKED, not when the peer was last seen: `M.recheck` spends one cheap question on a
+      -- mark older than RETRY, so a peer that comes back is callable at once instead of at the next ten-minute
+      -- refresh, and one that is still down is still refused at once.
+      kept.offline_at = host.now()
+      kept.error = 'peer_offline'
+      cache.peers[node_id] = kept
+    end
+  end
   meta_set(CACHE_KEY, json.encode(cache))
   return cache
 end
@@ -516,10 +549,17 @@ end
 
 -- Peer names from the last refresh, cache only (never waits on the network): the code-mode hint names
 -- them so an empty-context model knows other nodes exist before it calls `nodes` (29/10).
+--
+-- A PEER THAT IS DOWN IS STILL NAMED (mission peer-tools-say-where-they-live, item 5). This skipped every
+-- peer with an error, so one node going offline REWROTE the sentence - and text that changes when a peer
+-- merely goes down is a prompt prefix that misses the cache for every later session, carrying an
+-- availability claim inside the one part of the prompt that is frozen for a session's life. `M.refresh`
+-- now keeps a peer's last answer when it stops answering, so these are the peers this node KNOWS; which of
+-- them answers right now is a result-time fact (`tools.nodes()`, a call's own answer, `wa mcp list`).
 function M.cached_peers()
   local names = {}
   for _, peer in pairs(load_cache().peers or {}) do
-    if peer.name and not peer.error then names[#names + 1] = tostring(peer.name) end
+    if peer.name ~= nil then names[#names + 1] = tostring(peer.name) end
   end
   table.sort(names)
   return names
@@ -651,6 +691,85 @@ function M.is_read(name)
   return tool ~= nil and tool.effect == 'read'
 end
 
+-- WHERE ONE TOOL LIVES AND WHETHER IT CAN BE CALLED NOW - the ONE answer every surface reads (mission
+-- peer-tools-say-where-they-live, item 2). The model's connector index, `/mcp`, `wa mcp list` and the call
+-- itself all ask this function, so they cannot disagree about a name; before it, each surface answered
+-- differently and the person was told "5 hidden" about rows of three nodes none of them named.
+--
+-- CACHE ONLY, never the network: `nodes.list` starts one probe child per peer with a 20 s deadline
+-- (`docs/missions/reports/why-probe-takes-20s.md` owns that cost), and a list that paid it to draw a row
+-- would be exactly the silent wait this mission closes. `state` is what this node last heard, and when.
+function M.age_phrase(at)
+  local seconds = math.max(0, (tonumber(host.now()) or 0) - (tonumber(at) or 0))
+  if seconds < 60 then return 'less than a minute' end
+  local minutes = math.floor(seconds / 60)
+  if minutes < 60 then return string.format('%d min', minutes) end
+  local hours = math.floor(minutes / 60)
+  if hours < 48 then return string.format('%d h', hours) end
+  return string.format('%d days', math.floor(hours / 24))
+end
+
+-- One peer's state, as data and as the phrase a reader reads: online / offline since <age> / unknown.
+function M.peer_state(entry)
+  if type(entry) ~= 'table' then return { state = 'unknown', phrase = 'unknown' } end
+  if entry.online == false or entry.offline == true then
+    local seen = tonumber(entry.last_seen) or tonumber(entry.at)
+    return { state = 'offline', since = seen,
+      phrase = seen and ('offline since ' .. M.age_phrase(seen) .. ' ago') or 'offline' }
+  end
+  return { state = 'online', phrase = 'online' }
+end
+
+-- IS THIS PEER STILL DOWN? Asked only when a call meets a mark older than RETRY, and answered without the
+-- relay's attach hold: the roster says who is online (a cached read), `nodes.reachable` is the /lookup
+-- precheck `docs/missions/reports/why-probe-takes-20s.md` added (~10 ms, never the hold), and only a peer that
+-- is attached is asked for its catalogue. A peer that answers is written back as online, so the call that
+-- asked this runs; a peer that does not is re-marked with when this node last looked. nil means `still down`.
+function M.recheck(node_id)
+  local cache = load_cache()
+  local peer = cache.peers[node_id]
+  if type(peer) ~= 'table' then return nil end
+  local nodes = dofile('lua/core/nodes.lua')
+  local function still_down()
+    peer.offline_at = host.now()
+    cache.peers[node_id] = peer
+    meta_set(CACHE_KEY, json.encode(cache))
+    return nil
+  end
+  local ok, list = pcall(nodes.list, { live_capabilities = false, quick_resources = true })
+  local row = nil
+  for _, node in ipairs(ok and type(list) == 'table' and list or {}) do
+    if not node.local_node and (node.node_id == node_id or node.id == node_id) then row = node end
+  end
+  -- The roster does not know it, or says it is down: no question is worth a relay call.
+  if row == nil or row.online == false then return still_down() end
+  if nodes.reachable then
+    local rok, reachable = pcall(nodes.reachable, row)
+    if rok and reachable == false then return still_down() end
+  end
+  local answer = nodes.remote_call(node_id, 'federation', { action = 'catalog' })
+  if type(answer) ~= 'table' or answer.ok ~= true or type(answer.tools) ~= 'table' then return still_down() end
+  peer.online, peer.offline, peer.error = true, nil, nil
+  peer.offline_at = nil
+  peer.at, peer.last_seen = host.now(), host.now()
+  peer.tools = answer.tools
+  if type(answer.connectors) == 'table' then peer.connectors = answer.connectors end
+  if type(answer.version) == 'string' and answer.version ~= '' then peer.version = answer.version end
+  cache.peers[node_id] = peer
+  meta_set(CACHE_KEY, json.encode(cache))
+  return peer
+end
+
+-- The placement of a federated tool, or nil when the name is not one.
+function M.placement(name)
+  local peer, tool = M.resolve(name)
+  if not peer then return nil end
+  local state = M.peer_state(peer)
+  return { peer = tostring(peer.name), node_id = peer.node_id, tool = tostring(tool.name),
+    local_name = M.local_name(peer.name, tool.name), state = state.state, since = state.since,
+    phrase = state.phrase, tools = #(peer.tools or {}) }
+end
+
 function M.call(name, args)
   if whatsapp_spelling(name) then
     -- The one surface answers this question, on this node, routed to the account node: say so with the
@@ -671,6 +790,35 @@ function M.call(name, args)
   end
   local peer, tool = M.resolve(name)
   if not peer then return { ok = false, error = 'federation_tool_unknown', effect = 'none' } end
+  -- OFFLINE IS SAID ONCE, FIRST, AND AT ONCE (item 4). Every route to a peer tool ends in this function - a
+  -- script's tools.<name>, a direct call, `tools.remote`'s federation half - so the answer is the same on
+  -- all of them, it costs no probe and no relay hold, and it names the peer, when it was last seen and what
+  -- the caller can do. `effect:'none'` is literal: nothing was sent, so nothing ran and nothing is owed.
+  local state = M.peer_state(peer)
+  if state.state == 'offline' and (host.now() - (tonumber(peer.offline_at) or 0)) > M.RETRY then
+    -- THE MARK MAY BE OLDER THAN A COMEBACK. One question per RETRY (the gate the catalogue refresh already
+    -- uses), and the answer decides: a peer that is back runs the call in this same turn - the operator's own
+    -- case, "with work online it calls the tool in one call" - and one that is still down is refused below,
+    -- at once, because the question itself never pays the relay's attach hold.
+    if M.recheck(peer.node_id) ~= nil then
+      local fresh_peer, fresh_tool = M.resolve(name)
+      if fresh_peer ~= nil then peer, tool = fresh_peer, fresh_tool end
+    end
+    state = M.peer_state(peer)
+  end
+  if state.state == 'offline' then
+    local peer_name = tostring(peer.name)
+    return { ok = false, effect = 'none', online = false, state = 'offline', since = state.since,
+      peer = peer_name, node_id = peer.node_id, tool = tostring(tool.name),
+      error = 'peer_offline:' .. peer_name .. ' (' .. state.phrase .. ')',
+      headline = peer_name .. ' is ' .. state.phrase .. ', so ' .. tostring(tool.name) .. ' did not run',
+      message = peer_name .. ' is ' .. state.phrase .. ', so ' .. tostring(tool.name) .. ' did not run: nothing '
+        .. 'was sent and nothing needs undoing. The tool lives on ' .. peer_name .. ' and stays listed under '
+        .. 'its name here; it answers again as soon as that node does.',
+      next = 'tools.nodes() says who is up now; start ' .. peer_name .. ' to get it back. Do not look for '
+        .. 'this tool on another node - a tool that belongs to ' .. peer_name .. ' is not there.',
+      retryable = true }
+  end
   local answer = dofile('lua/core/nodes.lua').remote_call(peer.node_id, 'federation',
     { action = 'call', name = tool.name, args = args or {} })
   if type(answer) == 'table' then answer.peer = answer.peer or peer.name end
