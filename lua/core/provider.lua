@@ -703,9 +703,31 @@ local function headers_for(provider, session_id)
   return headers, rule
 end
 
--- Model catalogue for a provider (defaults to the active one). Cached, then
--- falls back to the provider's default model so the dropdown is never empty.
-function M.list_models(id)
+-- THE CATALOGUE THIS PROCESS ALREADY KNOWS, in the one table every instance of this module can see.
+-- `dofile` hands each caller its own copy of this file, so a cache held in `M` was invisible to the
+-- next module that asked - and the `/model` page a run in flight draws is built by another one
+-- (`lua/core/local_views.lua` -> `lua/core/model_cli.lua`), so that page could never show a catalogue
+-- this session had already read (mission menus-open-mid-run). `lua/core/reload.lua` is the module the
+-- process keeps, which is why its store is where state that must outlive an instance lives
+-- (docs/HOTRELOAD.md). Read as `reload.state("provider").catalogue[<provider id>] = {at, models}`.
+local function catalogue()
+  local ok, core = pcall(dofile, "lua/core/reload.lua")
+  local store = ok and type(core) == "table" and type(core.state) == "function" and core.state("provider")
+  if type(store) ~= "table" then
+    M._cache = M._cache or {}
+    return M._cache
+  end
+  if type(store.catalogue) ~= "table" then store.catalogue = {} end
+  return store.catalogue
+end
+
+-- Model catalogue for a provider (defaults to the active one). Cached, then falls back to the
+-- provider's default model so the dropdown is never empty.
+-- `opts.cached` forbids the catalogue read (mission menus-open-mid-run): the `/model` page is
+-- published for a reader whose run is in flight, and a snapshot may show what this process already
+-- knows - never hold a turn while it asks. Absent, or false, and this is the call it always was.
+function M.list_models(id, opts)
+  opts = opts or {}
   local provider = nil
   if id then
     for _, candidate in ipairs(M.providers()) do
@@ -713,9 +735,9 @@ function M.list_models(id)
     end
   end
   provider = provider or M.active()
-  M._cache = M._cache or {}
+  local cache = catalogue()
   local now = (host and host.now and host.now()) or 0
-  local entry = M._cache[provider.id]
+  local entry = cache[provider.id]
   if entry and (now - entry.at) < 300 then return entry.models end
   -- A route that declares its ids lists them: the subscription has no catalogue door to ask.
   if provider.transport == "anthropic-messages" and type(provider.models) == "table" then
@@ -725,6 +747,10 @@ function M.list_models(id)
     end
     return models
   end
+
+  -- The catalogue is a network read: a caller that may not wait answers "not known here" instead
+  -- (nil, not an empty list - "not read yet" and "this provider lists nothing" are different facts).
+  if opts.cached then return nil end
 
   local models = {}
   if provider.api_key ~= "" then
@@ -748,7 +774,7 @@ function M.list_models(id)
   end
   if #models == 0 then models[1] = provider.default_model end
 
-  M._cache[provider.id] = { at = now, models = models }
+  cache[provider.id] = { at = now, models = models }
   return models
 end
 

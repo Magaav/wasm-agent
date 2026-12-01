@@ -1404,6 +1404,13 @@ check release-channel bash scripts/test-release-channel-e2e.sh
   # reader thread draws it mid-run; this row measures the open, the close, the reopen and that the held turn
   # keeps running across all of it.
   WA_BIN="$bin" check sessions-midrun-pty node scripts/test-sessions-midrun-pty.mjs
+  # A COMMAND'S MENU OPENS AT ONCE, AND ONLY THE CHOICE THAT CHANGES THE RUNNING TURN WAITS (mission
+  # menus-open-mid-run, Victor 30/11): `/reasoning` typed into a held turn puts its levels on screen
+  # before the turn ends, Esc queues nothing, a different level picked there is recorded for the NEXT
+  # request while the one in flight keeps the level it was pinned to, and a command whose effect must
+  # wait (`/reload`) still runs after the turn. The fixture HOLDS the completion until the row releases
+  # it, so "mid-run" is a fact and not a duration.
+  WA_BIN="$bin" check reasoning-midrun-pty node scripts/test-reasoning-midrun-pty.mjs
   # THE COPY NOTICE IS A BALLOON (q99, Victor 23/11): the notice reserves rows at the top, pushes the
   # chat down and gives the space back. A mouse press on a fence icon opens it, which only a real pty
   # with SGR 1006 can exercise - wired here 27/11, it landed declared nowhere.

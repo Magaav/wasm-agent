@@ -34,9 +34,34 @@ M.MAX_PANELS = 64
 --
 -- Every builder is the SAME builder its command uses between runs, in `lua/core/balloon.lua`'s page shape:
 -- `/nodes` (nodes_cli.views), `/mcp` (mcp_command.views - the list, a connector, its tools), `/login`
--- (provider_management.login_views) and `/help` (the command registry). One builder, two renderers; there
--- is no second copy of a label that can drift while the run is in flight.
+-- (provider_management.login_views), `/help` (the command registry) and the two MENUS whose pick is
+-- recorded for the next request, `/reasoning` (alias `/thinking`) and `/model` (`model_cli.page`,
+-- below). One builder, two renderers; there is no second copy of a label that can drift while the run
+-- is in flight.
+-- THE MENUS THAT OPEN MID-RUN (mission menus-open-mid-run, Victor 30/11: "/reasoning gets queued
+-- after triggered, it should get queued after we open the menu, pick a different reasoning then
+-- select it"). A menu is not a read-only view: its pick CHANGES something. It opens mid-run anyway,
+-- because looking is free - and the pick arrives as a `run` line (`/reasoning high`) that
+-- `chat.lua`'s mid-turn door applies at the round boundary, for the NEXT request. The running turn
+-- keeps the model and the level it was pinned to, so no request already sent changes.
+--
+-- ONE BUILDER, TWO RENDERERS: the page is `model_cli.page`'s, the same one the blocking walk draws
+-- between runs (`M.run`). Built here with `cached` on - a snapshot may show what this process already
+-- knows and may never hold a turn - so `/model` declines until its catalogue has been read once in
+-- this session; `/reasoning` reads only the settings and always builds.
+local function model_menu(name)
+  local ok, menu = pcall(dofile, "lua/core/model_cli.lua")
+  if not ok or type(menu) ~= "table" or type(menu.page) ~= "function" then return nil end
+  local built, page = pcall(menu.page, name, { run = true, cached = true })
+  if not built or type(page) ~= "table" then return nil end
+  return { command = name, captured_at = host.now(), views = { page } }
+end
+
 local builders = {
+  ["/model"] = function() return model_menu("/model") end,
+  ["/reasoning"] = function() return model_menu("/reasoning") end,
+  -- The alias is its own name to the client: `route` answers the line the reader typed.
+  ["/thinking"] = function() return model_menu("/thinking") end,
   ["/nodes"] = function(opts) return dofile("lua/core/nodes_cli.lua").views(opts) end,
   ["/mcp"] = function(opts)
     local command = dofile("lua/core/mcp_command.lua")

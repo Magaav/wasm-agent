@@ -415,8 +415,9 @@ function M.run(argv)
   -- What is on disk now is the build this process runs: a later change is a new install.
   if host.binary_changed then pcall(host.binary_changed) end
   -- The host reads complete lines while the interpreter is in a provider/tool call.
-  -- Give the next model round any waiting messages; slash commands still belong to
-  -- the REPL and remain queued for after the run.
+  -- Give the next model round any waiting messages; a slash command still belongs to the REPL and
+  -- waits for the run to end - except the menus and the picks the registry says apply at the next
+  -- request, which `take_switches` below takes at a round boundary (mission menus-open-mid-run).
   local height = view.rows()
   local input = cli_input.new({
     -- A scripted run reads no stdin of its own. The host's reader thread would sit on a stream nobody
@@ -479,16 +480,44 @@ function M.run(argv)
   -- round boundary AND on the turn's own events, at most every 100 ms (view.on_turn_event): between two rounds
   -- the interpreter is inside the model call and runs only when the stream hands it an event, so the event is
   -- the only moment a pick can be seen while an answer streams.
+  -- THE MID-RUN PICK THAT APPLIES AT THE NEXT REQUEST (mission menus-open-mid-run, Victor 30/11:
+  -- "/reasoning gets queued after triggered, it should get queued after we open the menu, pick a
+  -- different reasoning then select it"). `/reasoning` and `/model` are `effect = "next_request"` in
+  -- the command registry (`lua/core/commands.lua`): their MENU opens at once - the client draws the
+  -- published page, `lua/core/local_views.lua` - and a pick comes back as the line that page queued
+  -- (`/reasoning high`). It is applied here, in `take_switches`, because that is the door already
+  -- open mid-turn: the value is written to the settings the NEXT request is pinned from, while this
+  -- turn keeps the model and the level it was pinned to at its start (`provider.pin`). Nothing already
+  -- sent changes and no prompt prefix moves. Esc, or the level already in force, queues nothing.
+  local function apply_next_request(line)
+    local picker = reload.require('lua/core/model_cli.lua')
+    local ok, problem = pcall(picker.run, line, {
+      print = print,
+      paint = function(text, role) return cli_view.paint(text, role, view.live) end,
+    })
+    if not ok then view:line(cli_view.paint(redact.text("  ! " .. tostring(problem)), "error", view.live)) end
+    -- The footer carries the level, so it is redrawn now rather than at the next prompt: the sentence
+    -- above says "from the next request" and the row under the box is where the reader checks it.
+    refresh_model()
+    pcall(view.session_draw, view)
+    return ok
+  end
   local function take_switches()
     pcall(input.interrupt, input)
     local pending = input.pending or {}
     local index = 1
     while index <= #pending do
       local entry = pending[index]
-      local target = tostring(entry.text or ""):match("^%s*/session%s+(%S+)%s*$")
+      local text = tostring(entry.text or "")
+      local target = text:match("^%s*/session%s+(%S+)%s*$")
+      local command, argument = text:match("^%s*(/%S+)%s+(.-)%s*$")
       if target then
         table.remove(pending, index)
         if mid_turn_switch then mid_turn_switch(target) end
+      elseif command and argument ~= "" and commands.effect(command) == "next_request" then
+        -- A choice the reader already made, and no effect on the turn it was made in.
+        table.remove(pending, index)
+        apply_next_request(text)
       else
         if view.turn_hidden and entry.for_session == nil then
           entry.for_session = mid_turn.viewing
@@ -1482,13 +1511,20 @@ function M.run(argv)
         return steer_lines()
       end
       ui.say(redact.text(notice))
-    elseif line == "/model" or line == "/reasoning" or line == "/thinking" then
+    elseif line == "/model" or line:sub(1, 7) == "/model "
+      or line == "/reasoning" or line:sub(1, 11) == "/reasoning "
+      or line == "/thinking" or line:sub(1, 10) == "/thinking " then
+      -- One arm for three names, and for a choice as well as a menu (mission menus-open-mid-run):
+      -- with no argument it opens the page; with one (`/reasoning high`, typed by hand or the line a
+      -- mid-run page queued when this interpreter was too busy to apply it) it records the choice and
+      -- says so, in the one sentence `model_cli.apply` owns.
       local picker = reload.require('lua/core/model_cli.lua')
-      local done, problem = pcall(line == "/model" and picker.model or picker.reasoning, {
+      local done, problem = pcall(picker.run, line, {
         print = ui.print, show = ui.show,
         paint = function(text, role) return cli_view.paint(text, role, view.live) end,
       })
       refresh_model()
+      view:session_draw()
       if not done then ui.say(redact.text(tostring(problem))) end
     elseif line == "/plugins" then
       -- The UX plugins, switched on or off on their own page (lua/core/plugins_view.lua).

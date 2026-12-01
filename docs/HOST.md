@@ -610,6 +610,17 @@ that line is the whole of "talk to wa while it works" (Victor, 21/11, copying Cl
 * Between runs both keys are the same thing: a send-now line at an idle prompt is an ordinary
   Enter, and the interrupt is raised only while a run is in flight, so it can never cancel a run
   that has not started.
+* **A slash command with a menu or a page opens NOW, mid-run.** A line that is only "/prompt text"
+  waits because only the interpreter can turn it into a turn; a `/reasoning`, a `/sessions` or a
+  `/nodes` does NOT, because the client draws its page from a published snapshot
+  (`host.local_view`, `lua/core/local_views.lua`) while the interpreter is inside the model call.
+  What waits is the command's EFFECT, declared on its row in `lua/core/commands.lua`: `"now"` (a
+  view, a copy, a session switch - the default), `"next_request"` (the pick is recorded at once and
+  the next request carries it; `/reasoning`, `/thinking`, `/model`, whose running turn keeps the
+  level it was pinned to) or `"after_turn"` (one named reason per command: `/update`, `/undo`,
+  `/new`, `/approve`...). A pick from a mid-run page arrives as the line the page queued
+  (`/reasoning high`), and `chat.lua`'s mid-turn door applies it at the next round boundary; Esc,
+  or the value already in force, queues nothing.
 
 Risk/limits: the editor uses a three-row viewport; long drafts remain intact but older
 rows scroll out of that viewport. Ctrl+C never discards the draft: during a run it interrupts

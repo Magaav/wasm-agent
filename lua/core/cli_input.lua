@@ -230,7 +230,9 @@ end
 
 -- Take complete, ordinary messages for the current run at a model-round boundary.
 -- A slash command (or a `!` bash line) is REPL control, not model input: leave it and everything behind
--- it in the queue so ordering is preserved. Never block the model waiting for a key.
+-- it in the queue so ordering is preserved. Never block the model waiting for a key. A command whose
+-- effect applies at the next request (`/reasoning`, `/model`) is taken by `chat.lua`'s own mid-turn door
+-- (`take_switches`) instead, which is the one place that knows what may be applied while a turn runs.
 function METHODS:take_steering()
   if self.supported and not self.eof then
     local lines, eof, _, kinds, ats = M.arrived(0, self.deps)
