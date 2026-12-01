@@ -189,6 +189,14 @@ function M.release(data, now)
   for _, check in ipairs(type(journal.gate) == "table" and journal.gate or {}) do gate_s = gate_s + (tonumber(check.seconds) or 0) end
   local release = { measured = true, run = newest, at = tonumber(journal.created_at), gate_s = gate_s,
     commit = tostring(journal.base or ""):sub(1, 12), finished = journal.finished_at or journal.done_at }
+  -- GO -> PUBLISHED, read from the journal's own publish record (item 4): the number this lane's line has always
+  -- named a target for. Absent is absent - a run that published nothing prints no number, never a zero.
+  local publish = type(journal.publish) == "table" and journal.publish or {}
+  release.published_s = tonumber(publish.seconds_from_go)
+  if not release.published_s then
+    local go, at = tonumber(journal.created_at), tonumber(publish.at)
+    if publish.state == "published" and go and at and at >= go then release.published_s = at - go end
+  end
   local deploy = { measured = false }
   for _, entry in ipairs(type(journal.deploy) == "table" and journal.deploy or {}) do
     local seconds = tonumber(entry.seconds)
@@ -397,8 +405,9 @@ function M.render(report)
     deploy.seconds, tostring(deploy.node), tostring(deploy.state), t.deploy.seconds, ago(now, deploy.at))
     or string.format("deploy   not measured (target %d s)", t.deploy.seconds)
   local release = L.release or {}
-  out[#out + 1] = release.measured and string.format("release  last cut %s at %s, gate %d s (target cut->published %d min)  %s",
-    release.run, release.commit, release.gate_s, t.release.minutes, ago(now, release.at))
+  out[#out + 1] = release.measured and string.format("release  last cut %s at %s, gate %d s, go->published %s (target cut->published %d min)  %s",
+    release.run, release.commit, release.gate_s,
+    release.published_s and (release.published_s .. " s") or "not measured", t.release.minutes, ago(now, release.at))
     or string.format("release  not measured (target %d min)", t.release.minutes)
   local art = report.artifacts
   if art then

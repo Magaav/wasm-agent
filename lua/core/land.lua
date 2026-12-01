@@ -1672,6 +1672,32 @@ function M.duration_text(seconds)
   return string.format("%dm%02ds", math.floor(total / 60), total % 60)
 end
 
+-- GO -> PUBLISHED (Fable 01/12, item 4): the one number the release lane is judged on, and the one nobody could
+-- read. `wa factory status` has printed a target of "cut -> published" minutes for months while the journal held
+-- only the gate's seconds, so the lane's real cost was folklore. GO is the moment the run was opened - the
+-- decision to cut, which starts the gate, the build and the signing - and PUBLISHED is the moment the publisher
+-- answered and node-<sha12> existed on GitHub. Both are recorded by the publish step (an epoch, and the seconds
+-- between them) so the status line reads a fact of the run, not a claim about it. A run opened again by
+-- `--resume` keeps its ORIGINAL go: the number is how long that cut took, pauses included, which is what the
+-- operator waited.
+function M.go_at(journal)
+  journal = type(journal) == "table" and journal or {}
+  return tonumber(journal.created_at) or tonumber(journal.started_at)
+end
+
+-- <journal> -> seconds from go to published, or nil when this run did not publish (yet).
+function M.go_to_published(journal)
+  journal = type(journal) == "table" and journal or {}
+  local publish = type(journal.publish) == "table" and journal.publish or {}
+  local seconds = tonumber(publish.seconds_from_go)
+  if seconds then return seconds end
+  -- A RUN THAT FOUND THE RELEASE ALREADY PUBLISHED did not publish it: the epoch it records is when it LOOKED,
+  -- so turning that into go -> published would measure a resume, not a cut. Only a publication is measured.
+  local go, at = M.go_at(journal), tonumber(publish.at)
+  if go and at and at >= go and tostring(publish.state or "published") == "published" then return at - go end
+  return nil
+end
+
 -- <category> [runs] -> {seconds, per_step, from, samples}. Each step's expected time is the MEDIAN of the
 -- runs that actually ran it (a skipped step measured 0 and would drag the median to nothing), falling back
 -- per step to the hand-run round of 13/11 - so the first plan is comparable with every later one.
@@ -3685,7 +3711,8 @@ impl.publish = function(run, options)
   local state_of_release = release_state()
   if state_of_release == "present" then
     evidence("release " .. tag .. " already exists; not published again\n")
-    run.journal.publish = { tag = tag, state = "already_present", signed = true, key_id = artifacts.key_id }
+    run.journal.publish = { tag = tag, state = "already_present", signed = true, key_id = artifacts.key_id,
+      at = now() }
     return true, { detail = "release " .. tag .. " already published (not repeated)" }
   end
   if state_of_release == "present_no_assets" then
@@ -3788,10 +3815,17 @@ impl.publish = function(run, options)
       observed = first_line(text ~= "" and text or "the publisher answered nothing"),
       next = "the publisher's own words are in " .. M.evidence_path(run.id, "publish") }
   end
+  -- THE NUMBER THE LANE IS JUDGED ON, written where it happens (M.go_to_published). `at` is the moment the
+  -- publisher answered; `seconds_from_go` is measured from the run's own opening, never from a clock read later.
+  local published_at, go = now(), M.go_at(run.journal)
   run.journal.publish = { tag = tag, state = "published", signed = true, key_id = artifacts.key_id,
-    account = routed and account or nil }
+    account = routed and account or nil, at = published_at,
+    seconds_from_go = (go and published_at >= go) and (published_at - go) or nil }
+  local took = M.go_to_published(run.journal)
+  if took then evidence("publish: go -> published " .. M.duration_text(took) .. "\n") end
   return true, { detail = "release " .. tag .. " published (signed, key " .. tostring(artifacts.key_id) .. ")" ..
-    (routed and (", on " .. account) or "") }
+    (routed and (", on " .. account) or "") ..
+    (took and (" in " .. M.duration_text(took) .. " from go") or "") }
 end
 
 -- ---------------------------------------------------------------- the public channel (`linux`)
@@ -4398,8 +4432,12 @@ impl.fresh = function(run, options)
   end
   local rows = {}
   for _, kind in ipairs(order) do rows[#rows + 1] = proofs[kind] end
+  -- THE INSTALL PROOF CARRIES THE SAME MEASURE (item 4): when the scratch home was proved against this release,
+  -- the run also knows how long this release took to be provable, from the same go.
+  local proved_at, go = now(), M.go_at(run.journal)
   run.journal.fresh = { commit = tostring(sha), channel = tostring(channel.tag or ""), state = "proved",
-    proved = proved, not_proved = not_proved, proofs = rows }
+    proved = proved, not_proved = not_proved, proofs = rows, at = proved_at,
+    seconds_from_go = (go and proved_at >= go) and (proved_at - go) or nil }
   local proved_names = {}
   for _, row in ipairs(rows) do
     if row.state == "proved" then proved_names[#proved_names + 1] = row.kind .. " (" .. row.target .. ")" end
@@ -6287,6 +6325,7 @@ function M.release_commit_check(repo, wanted, health_text)
   end
   return true, { sha = sha, verdict = verdict }
 end
+
 -- ---------------------------------------------------------------- factory health's verdict as a kept gate
 --
 -- A RELEASE OF A TREE HEALTH JUDGED GREEN DOES NOT RE-PROVE IT (Fable 01/12, item 3). The gate could keep a
@@ -6591,6 +6630,8 @@ end
 function M.release_dry_run(run, options)
   local repo = M.repo()
   print("release: dry run - nothing is fetched, built, signed, pushed, published or deployed")
+  -- WHICH ENVIRONMENT THE CUT WILL RUN IN (item 2), printed before any other line that reads as ready.
+  for _, line in ipairs(M.release_environment_lines(M.release_lane_plan())) do print(line) end
   print("release: journal would be " .. M.journal_path(run.id))
   local tip = repo and rev(repo, "origin/main") or nil
   if options.release_commit then
@@ -6626,11 +6667,317 @@ function M.release_dry_run(run, options)
   return 0
 end
 
+
+-- ---------------------------------------------------------------- the release lane's own unit
+--
+-- THE CUT RUNS INSIDE THE RELEASE LANE'S OWN UNIT BY ITSELF (Fable 01/12, item 2). Measured 01/12 (the v0.1.3
+-- cut): `wa release cut` could not sign at all - "no host was found that can reach wa-vault's admin listener" -
+-- because the vault's URL and the token's path live in ONE file, ~/.wasm-agent/lane/release.env, that only
+-- orch-release.service reads (EnvironmentFile=). The cut was then run BY HAND as a transient user unit with that
+-- file, a PATH that had ~/.cargo/bin (cargo, cargo-zigbuild) and ~/.local/bin (zig) in it, the GH binary from
+-- mise, and the two ADDRESSES gh needs to read its token from the desktop keyring (XDG_RUNTIME_DIR and
+-- DBUS_SESSION_BUS_ADDRESS). Every one of those was a human step, and a human step is a way for the signing
+-- environment to be missing, wrong or copied somewhere it must not be.
+--
+-- So `wa release cut` starts ITSELF as a transient user unit when it is not already one:
+--   * the EnvironmentFile is named as a PATH only - systemd reads the file, so no secret ever passes through a
+--     shell, a command line, a log line or a message from here (this module never reads that file's values);
+--   * the PATH is discovered from the caller's own shell plus the conventional tool directories and mise's gh - a
+--     program, not a list in a document, so the lane cannot forget a tool the way 01/12 forgot three;
+--   * the child is marked twice - the environment marker and an `--in-lane` flag - so no run can ever start a
+--     second unit in a loop, and the dry run can say which environment the cut will run in.
+-- A node with no systemd-run, or with no lane environment file, says so BY NAME and runs the cut in the shell it
+-- was given (that is what happened on every cut before this, and it is still a true answer) - and `--in-lane`
+-- asks for that deliberately.
+
+function M.release_lane_dir() return slashes(paths.config()) .. "/lane" end
+function M.release_lane_env() return M.release_lane_dir() .. "/release.env" end
+-- THE LANE'S OWN WORK DIRECTORY: not the directory the environment file sits in (that one holds the signing
+-- environment (0600, read by the orch-release unit and by nothing else; scripts/live-home-guard.sh refuses any row
+-- that even opens a file there), and NOT the journal root either (a directory there is a run, and `wa land status`
+-- and every reader of the journals count them). A PATH probe and a cut log are not secrets and are not runs.
+function M.release_lane_work() return slashes(paths.config()) .. "/release-lane" end
+function M.release_lane_marker() return "WA_RELEASE_LANE_UNIT" end
+
+-- The unit this process IS, or nil. Set by the unit's own environment (M.release_lane_command).
+function M.release_in_lane()
+  local name = trim(tostring((host.getenv and host.getenv(M.release_lane_marker())) or ""))
+  return name ~= "" and name or nil
+end
+
+-- The programs the lane's own steps ask for by name: the channel check runs cargo-zigbuild and rustup, the
+-- publishing check runs gh, the build runs cargo and zig. One list, read by the discovery below.
+M.LANE_PATH_TOOLS = { "cargo", "cargo-zigbuild", "zig", "gh", "rustup", "git", "bash", "node", "python3" }
+
+-- <facts {home, path}> -> {<dir>...}: the PATH the lane's unit runs with, as directories that EXIST. In ORDER:
+-- the caller's own program dirs, the conventional tool dirs, mise's gh, then the system dirs. One shell call, not
+-- one probe per candidate: a cut asks this once and the answer is printed by the dry run.
+function M.release_lane_path(facts)
+  facts = type(facts) == "table" and facts or {}
+  local home = trim(tostring(facts.home or slashes(paths.home())))
+  local caller = tostring(facts.path or (host.getenv and host.getenv("PATH") or ""))
+  -- A FILE, NOT AN INLINE `bash -c` SCRIPT: the discovery is a loop with quotes, globs and braces in it, and an
+  -- inline copy of that is one more language's worth of quoting between the author and the shell.
+  local probe_path = M.release_lane_work() .. "/path-probe.sh"
+  local out_path = M.release_lane_work() .. "/path-probe." .. tostring(now()) .. ".out"
+  local script = table.concat({
+    "# written by wa release cut: which directories the lane's unit runs with (nothing here is a secret)",
+    "set -u",
+    'for d in ${CALLER_PATH//:/ }; do',
+    '  case "$d" in /*) ;; *) continue ;; esac',
+    '  for t in cargo cargo-zigbuild zig gh rustup git bash node python3; do',
+    '    if [ -x "$d/$t" ]; then printf "%s\\n" "$d"; break; fi',
+    "  done",
+    "done",
+    'for d in "$HOME/.cargo/bin" "$HOME/.local/bin"; do [ -d "$d" ] && printf "%s\\n" "$d"; done',
+    -- mise keeps a tool at installs/<tool>/<version>/bin and at the resolved installs/<tool>/latest/<release>/bin.
+    'for d in "$HOME"/.local/share/mise/installs/*/*/bin "$HOME"/.local/share/mise/installs/*/*/*/bin; do [ -x "$d/gh" ] && printf "%s\\n" "$d"; done',
+    'for d in /usr/local/bin /usr/bin /bin /usr/local/sbin /usr/sbin /sbin; do [ -d "$d" ] && printf "%s\\n" "$d"; done',
+  }, "\n") .. "\n"
+  local dirs, seen = {}, {}
+  M.exec("mkdir -p " .. quote(M.release_lane_work()), "", 60)
+  if not write(probe_path, script) then return dirs end
+  M.exec("HOME=" .. quote(home) .. " CALLER_PATH=" .. quote(caller) .. " bash " .. quote(probe_path) .. " > " .. quote(out_path) .. " 2>/dev/null", "", 60)
+  local written = read(out_path) or ""
+  M.exec("rm -f " .. quote(out_path), "", 30)
+  for dir in tostring(written):gmatch("[^\r\n]+") do
+    dir = trim(dir)
+    if dir ~= "" and dir:sub(1, 1) == "/" and not seen[dir] then
+      seen[dir] = true
+      dirs[#dirs + 1] = dir
+    end
+  end
+  return dirs
+end
+
+-- <{home, path}> -> {do_run, unit, env_file, path, path_dirs, xdg_runtime_dir, dbus_address, program,
+--                     working_directory, log, why_not}. What the cut would run in, and - when it cannot be a lane
+-- unit - WHY, by name. Pure enough to print in a dry run and to assert in a row: it starts nothing.
+function M.release_lane_plan(facts)
+  facts = type(facts) == "table" and facts or {}
+  local stamp = tostring(now())
+  local plan = { unit = "wa-release-cut-" .. stamp, env_file = M.release_lane_env(),
+                 log = M.release_lane_work() .. "/cut-" .. stamp .. ".log" }
+  plan.path_dirs = M.release_lane_path(facts)
+  plan.path = table.concat(plan.path_dirs, ":")
+  local uid = trim(tostring((M.exec("id -u", "", 30) or {}).stdout or ""))
+  local runtime = trim(tostring((host.getenv and host.getenv("XDG_RUNTIME_DIR")) or ""))
+  if runtime == "" and uid ~= "" then runtime = "/run/user/" .. uid end
+  plan.xdg_runtime_dir = runtime
+  plan.dbus_address = runtime ~= "" and ("unix:path=" .. runtime .. "/bus") or ""
+  plan.program = select(1, running_program())
+  plan.working_directory = trim(tostring((M.exec("pwd", "", 30) or {}).stdout or ""))
+  -- THE SAME LEDGER AND THE SAME HOME AS THE CALLER (item 2, hand step 7 of 01/12). `--db` is read by the host
+  -- BEFORE the verb, so a Lua argv never carries it: the child would open the operator's default ledger and, with
+  -- on-disk Lua, be refused - a cut that started in its own unit and could not open the run it was asked to
+  -- continue. The host always answers WASM_AGENT_DB (the resolved path), so the child is given exactly it, and a
+  -- CANDIDATE node's WASM_AGENT_HOME travels too (a test or a dev node has a home of its own; without it the unit
+  -- would be refused as "on-disk Lua against the operator's ledger").
+  plan.db = trim(tostring((host.getenv and host.getenv("WASM_AGENT_DB")) or ""))
+  plan.home_env = trim(tostring((host.getenv and host.getenv("WASM_AGENT_HOME")) or ""))
+  plan.allow_dev_home = trim(tostring((host.getenv and host.getenv("WASM_AGENT_ALLOW_DEV_HOME")) or ""))
+  local inside = M.release_in_lane()
+  if inside then
+    plan.inside = inside
+    plan.why_not = "this process is already the release lane's unit " .. inside
+    return plan
+  end
+  if not plan.program then
+    plan.why_not = "this node cannot name its own binary (host.runtime_info), so there is nothing to start in a unit"
+    return plan
+  end
+  -- THE PROBE RUNS WITH THE PATH THE UNIT WILL HAVE, plus the caller's own: a node's shell here can be as bare as
+  -- systemd's, and what decides whether a unit can start is whether THIS machine has systemd-run somewhere the
+  -- lane's PATH reaches.
+  plan.spawn_path = ((host.getenv and host.getenv("PATH") or "") .. ":" .. (plan.path or "")):gsub("^:", "")
+  local have = trim(tostring((M.exec("PATH=" .. quote(plan.spawn_path) .. " command -v systemd-run >/dev/null 2>&1 && echo yes || echo no", "", 60) or {}).stdout or ""))
+  if have ~= "yes" then
+    plan.why_not = "systemd-run is not on PATH here, so there is no release lane unit to start"
+    return plan
+  end
+  local readable = trim(tostring((M.exec("test -r " .. quote(plan.env_file) .. " && echo yes || echo no", "", 60) or {}).stdout or ""))
+  if readable ~= "yes" then
+    plan.why_not = "the release lane's environment file " .. plan.env_file ..
+      " is not readable (factory/release-env.sh --apply writes it), so a unit would have no vault URL and no token to sign with"
+    return plan
+  end
+  plan.do_run = true
+  return plan
+end
+
+-- <plan> <argv> -> the shell command that starts the unit. The EnvironmentFile is a PATH - its values are never
+-- read, quoted or printed by this module, so nothing secret can reach a command line, a log or a message.
+function M.release_lane_command(plan, argv, mode)
+  plan = type(plan) == "table" and plan or {}
+  local waiting = tostring(mode or "start") == "wait"
+  local words, marked = {}, false
+  for _, word in ipairs(type(argv) == "table" and argv or {}) do
+    words[#words + 1] = tostring(word)
+    if tostring(word) == "--in-lane" then marked = true end
+  end
+  -- `wa release cut` hands this function its own argv, which already begins with `release cut`; a caller that
+  -- hands it only the flags gets them added, so the child is always exactly `wa release cut <the same words>`.
+  if words[1] ~= "release" or words[2] ~= "cut" then
+    table.insert(words, 1, "cut")
+    table.insert(words, 1, "release")
+  end
+  if not marked then words[#words + 1] = "--in-lane" end
+  local parts = {
+    "export PATH=" .. quote(tostring(plan.spawn_path or (host.getenv and host.getenv("PATH") or ""))) .. ";",
+    "export XDG_RUNTIME_DIR=" .. quote(plan.xdg_runtime_dir or "") .. ";",
+    "systemd-run --user --collect --quiet --unit " .. quote(plan.unit) .. (waiting and " --wait --pipe" or ""),
+    "-p EnvironmentFile=" .. quote(tostring(plan.env_file or "")),
+    "--setenv=PATH=" .. quote(tostring(plan.path or "")),
+    "--setenv=XDG_RUNTIME_DIR=" .. quote(plan.xdg_runtime_dir or ""),
+    "--setenv=DBUS_SESSION_BUS_ADDRESS=" .. quote(plan.dbus_address or ""),
+    "--setenv=" .. quote(M.release_lane_marker() .. "=" .. tostring(plan.unit)),
+  }
+  -- A WAITED RUN KEEPS ITS OWN OUTPUT (the pipe), because a dry run is a question a person is waiting on; the
+  -- backgrounded cut appends to the unit's log instead, so the answer outlives the terminal that asked.
+  if not waiting then
+    parts[#parts + 1] = "-p StandardOutput=append:" .. quote(tostring(plan.log or ""))
+    parts[#parts + 1] = "-p StandardError=append:" .. quote(tostring(plan.log or ""))
+  end
+  parts[#parts + 1] = "-p WorkingDirectory=" .. quote(tostring(plan.working_directory or ""))
+  -- THE SAME CODE AS THE CALLER, when the caller named a tree: an on-disk Lua root (`WASM_AGENT_LUA_ROOT`) is how
+  -- a checkout runs its own Lua through an installed binary, and a unit that dropped it would run DIFFERENT code
+  -- under the same command line - the failure hand step 5 of 01/12 was made of.
+  local lua_root = trim(tostring((host.getenv and host.getenv("WASM_AGENT_LUA_ROOT")) or ""))
+  if lua_root ~= "" then parts[#parts + 1] = "--setenv=WASM_AGENT_LUA_ROOT=" .. quote(lua_root) end
+  if tostring(plan.home_env or "") ~= "" then parts[#parts + 1] = "--setenv=WASM_AGENT_HOME=" .. quote(plan.home_env) end
+  if tostring(plan.allow_dev_home or "") ~= "" then
+    parts[#parts + 1] = "--setenv=WASM_AGENT_ALLOW_DEV_HOME=" .. quote(plan.allow_dev_home)
+  end
+  parts[#parts + 1] = quote(tostring(plan.program or ""))
+  -- `--db` BEFORE THE VERB, as the host reads it. An empty value is the host's own default, and naming it would
+  -- be a guess: only what the caller was actually given is passed on.
+  if tostring(plan.db or "") ~= "" then
+    parts[#parts + 1] = "--db"
+    parts[#parts + 1] = quote(plan.db)
+  end
+  for _, word in ipairs(words) do parts[#parts + 1] = quote(word) end
+  return table.concat(parts, " \\\n  ")
+end
+
+-- <plan> <argv> -> started, {unit, log, command, answer} | false, {error, observed, next}. Starts the unit and
+-- reads systemd-run's own answer: a start that failed is a refusal BY NAME, and nothing has been fetched or built.
+function M.release_lane_spawn(plan, argv)
+  M.exec("mkdir -p " .. quote(M.release_lane_work()), "", 60)
+  local command = M.release_lane_command(plan, argv)
+  local result = M.exec(command, tostring(plan.working_directory or ""), 120) or {}
+  if (result.code or 1) ~= 0 then
+    return false, { error = "release_lane_unit_failed",
+      observed = first_line(tostring(result.stderr or "") ~= "" and result.stderr or result.stdout),
+      command = command,
+      next = "wa release cut --in-lane   (run the cut in this shell instead), or read `systemctl --user status " ..
+        tostring(plan.unit) .. "`" }
+  end
+  return true, { unit = plan.unit, log = plan.log, command = command,
+                 answer = trim(tostring(result.stdout or "")) }
+end
+
+-- <plan> <argv> -> true, {code, stdout, stderr} | false, {error, observed, next}. Runs the cut's own dry run
+-- INSIDE the unit in the foreground (`--wait --pipe`) and answers with the child's exit code, so a refused
+-- `--commit` still exits 2 and the readiness rows are the ones the LANE would see - signing asked where the
+-- vault's URL is, gh asked with the keyring addresses.
+function M.release_lane_run(plan, argv)
+  M.exec("mkdir -p " .. quote(M.release_lane_work()), "", 60)
+  local command = M.release_lane_command(plan, argv, "wait")
+  local result = M.exec(command, tostring(plan.working_directory or ""), 600) or {}
+  if (result.code or 1) == 125 then
+    return false, { error = "release_lane_unit_failed",
+      observed = first_line(tostring(result.stderr or "")), command = command,
+      next = "wa release cut --dry-run --in-lane   (ask this shell instead: it has no vault URL)" }
+  end
+  return true, { code = result.code or 1, stdout = tostring(result.stdout or ""), stderr = tostring(result.stderr or "") }
+end
+
+-- <plan> -> the lines the start and the DRY RUN print: which environment the cut will run in, by name. Never a
+-- value from the environment file - only its path, the PATH, and the two addresses gh needs.
+function M.release_environment_lines(plan)
+  plan = type(plan) == "table" and plan or M.release_lane_plan()
+  local lines = {}
+  if plan.inside then
+    lines[#lines + 1] = "release: environment: this process IS the release lane's unit " .. tostring(plan.inside) ..
+      " (its EnvironmentFile was read by systemd: the signing and publishing checks run here)"
+    return lines
+  end
+  if not plan.do_run then
+    lines[#lines + 1] = "release: environment: NOT the release lane's unit - " .. tostring(plan.why_not)
+    if plan.env_file then
+      lines[#lines + 1] = "release:   so the cut would run in this shell: EnvironmentFile=" .. tostring(plan.env_file) ..
+        (plan.env_file_readable == false and " (not readable)" or "") .. ", PATH=" .. tostring(plan.path or "")
+    end
+    return lines
+  end
+  lines[#lines + 1] = "release: environment: a transient user unit " .. tostring(plan.unit) .. ", started by this command"
+  lines[#lines + 1] = "release:   EnvironmentFile=" .. tostring(plan.env_file) .. " (read by systemd; this program never reads, prints or copies its values)"
+  lines[#lines + 1] = "release:   PATH=" .. tostring(plan.path or "")
+  lines[#lines + 1] = "release:   gh reads its token from the desktop keyring: XDG_RUNTIME_DIR=" .. tostring(plan.xdg_runtime_dir or "") ..
+    ", DBUS_SESSION_BUS_ADDRESS=" .. tostring(plan.dbus_address or "") .. " (addresses only)"
+  lines[#lines + 1] = "release:   code " .. tostring(plan.program or "") .. ", log " .. tostring(plan.log or "") ..
+    " (journalctl --user -u " .. tostring(plan.unit) .. ")"
+  if tostring(plan.db or "") ~= "" then lines[#lines + 1] = "release:   ledger " .. tostring(plan.db) end
+  return lines
+end
+
+-- <argv> -> nil when this process should run the cut itself, or the EXIT CODE when it did something else.
+-- `--dry-run`, `--help`, `--status` and `--in-lane` never start a unit: the first three answer a question, and the
+-- last one is this same decision made by a person.
+function M.release_lane_enter(argv)
+  argv = type(argv) == "table" and argv or {}
+  local asked = {}
+  for _, word in ipairs(argv) do asked[tostring(word)] = true end
+  if asked["--help"] or asked["-h"] or asked["--status"] or asked["--in-lane"] then return nil end
+  if M.release_in_lane() then return nil end
+  local plan = M.release_lane_plan()
+  if not plan.do_run then
+    print("release: environment: NOT the release lane's unit - " .. tostring(plan.why_not))
+    print("release:   the cut runs in this shell, with this shell's environment (wa release cut --dry-run says the same)")
+    return nil
+  end
+  -- THE DRY RUN IS ASKED IN THE LANE'S OWN ENVIRONMENT, IN THE FOREGROUND (item 2). The readiness rows are the
+  -- point of a dry run, and asked in a plain shell they answer the 01/12 failure - "signing: not ready, no host
+  -- reaches the vault" - because the vault's URL lives in the unit's EnvironmentFile and nowhere else. So the
+  -- parent says which unit would run, runs ITS OWN `--dry-run --in-lane` there with `--wait --pipe`, prints the
+  -- child's answer and returns its exit code (a refused --commit still exits 2). Nothing is fetched, built,
+  -- signed, published or deployed by a dry run, in the unit or out of it.
+  if asked["--dry-run"] then
+    for _, line in ipairs(M.release_environment_lines(plan)) do print(line) end
+    print("release:   the answers below are asked INSIDE that unit (systemd-run --user --wait --pipe):")
+    local ran, answer = M.release_lane_run(plan, argv)
+    if not ran then
+      print("release: refused(" .. tostring(answer.error) .. "): " .. tostring(answer.observed or ""))
+      print("release: next: " .. tostring(answer.next))
+      return 1
+    end
+    local child = tostring(answer.stdout or ""):gsub("%s+$", "")
+    if child ~= "" then print(child) end
+    if tostring(answer.stderr or "") ~= "" then io.stderr:write(tostring(answer.stderr)) end
+    return tonumber(answer.code) or 1
+  end
+  local started, answer = M.release_lane_spawn(plan, argv)
+  if not started then
+    print("release: refused(" .. tostring(answer.error) .. "): " .. tostring(answer.observed or ""))
+    print("release: next: " .. tostring(answer.next))
+    return 1
+  end
+  for _, line in ipairs(M.release_environment_lines(plan)) do print(line) end
+  print("release: queued in " .. tostring(answer.unit) .. ": it builds, signs, publishes and deploys inside the release lane's own unit")
+  print("release: follow it with `journalctl --user -u " .. tostring(answer.unit) .. " -f` or `tail -f " .. tostring(answer.log) .. "`")
+  return 0
+end
+
 -- `wa release cut ...`: the release loop's door (lua/core/init.lua hands `release cut` here; every other
 -- `wa release` verb belongs to the binary and lua/core/release_trust.lua). The flags are `wa land`'s own.
 function M.release_cli(argv)
   argv = type(argv) == "table" and argv or {}
   if argv[1] ~= "release" or argv[2] ~= "cut" then return nil end
+  -- THE CUT'S ENVIRONMENT, BEFORE ANYTHING ELSE (item 2): a transient user unit that reads the lane's
+  -- EnvironmentFile and runs with the PATH the signing and publishing steps need. Nothing is fetched or written
+  -- before it, and a start that failed is a refusal by name with the command that runs the cut here instead.
+  local entered = M.release_lane_enter(argv)
+  if entered ~= nil then return entered end
   local forwarded = { "land", "--release" }
   for index = 3, #argv do forwarded[#forwarded + 1] = argv[index] end
   return M.cli(forwarded)
@@ -6639,8 +6986,13 @@ end
 -- ---------------------------------------------------------------- `wa land status` / `ready`
 
 function M.status_text(journal)
-  local lines = { string.format("run %s: %s%s", tostring(journal.run), tostring(journal.result),
-    journal.stopped_at and (" at " .. tostring(journal.stopped_at)) or "") }
+  -- GO -> PUBLISHED ON THE STATUS LINE (item 4): the first line a reader sees answers how long this release took,
+  -- in the same words `wa factory status` uses for its target.
+  local published = M.go_to_published(journal)
+  local lines = { string.format("run %s: %s%s%s", tostring(journal.run), tostring(journal.result),
+    journal.stopped_at and (" at " .. tostring(journal.stopped_at)) or "",
+    published and (" - go -> published " .. M.duration_text(published) .. " (" ..
+      tostring((journal.publish or {}).tag or "published") .. ")") or "") }
   for _, name in ipairs(M.steps_for(journal)) do
     local step = (journal.steps or {})[name] or { state = "pending" }
     lines[#lines + 1] = string.format("  %-10s %-8s %s", name, tostring(step.state), tostring(step.detail or ""))
@@ -7024,6 +7376,11 @@ function M.cli(argv)
     elseif flag == "--ready" then options.ready = true; index = index + 1
     elseif flag == "--release" then options.release = true; index = index + 1
     elseif flag == "--dry-run" then options.dry_run = true; index = index + 1
+    elseif flag == "--in-lane" then
+      -- The cut runs in THIS shell, without starting a unit: the answer for a node with no systemd-run, and the
+      -- way a person (or a row) says "here, exactly here". The unit's own child carries it too, so no run can
+      -- ever start a second unit in a loop.
+      options.in_lane = true; index = index + 1
     elseif flag == "--full" then options.full = true; index = index + 1
     elseif flag == "--gate-full" then
       -- `wa release cut --gate-full`: THE GATE ITSELF, whatever factory health judged (Fable 01/12, amendment
@@ -7115,8 +7472,9 @@ function M.cli(argv)
       print("wa land --rollback                 put every node's kept pair back (reverse ring order)")
       print("wa land mark <step> --evidence <file> [--run <id>]   record a step done out of band, after re-verifying it")
       print("wa land status [--run <id>]        the journal, read-only")
-      print("wa release cut [--dry-run] [--no-deploy] [--signer <node|local>] [--account <node>] [--run <id>] [--resume]")
-      print("                                   a signed release FROM MAIN'S TIP, rolled to the fleet; lands nothing")
+      print("wa release cut [--dry-run] [--commit <sha>] [--in-lane] [--no-deploy] [--signer <node|local>] [--run <id>] [--resume]")
+      print("                                   a signed release of main's tip (or --commit), rolled to the fleet; lands nothing")
+      print("                                   it starts itself in the release lane's unit (--dry-run says which environment)")
       print("wa land ready <branch> <sha> [--brief <file>]   record a READY line for a finished branch")
       print("  --repo <dir> --incoming <remote> --origin <remote> --ring node:mode,... --json")
       print("  --canary <node> --account <node>  which node goes first (default work) and last (default openclaw)")
