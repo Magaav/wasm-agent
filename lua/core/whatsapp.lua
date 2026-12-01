@@ -365,11 +365,18 @@ function M.service_row(opts)
   elseif owner then
     -- The owner is in the fleet catalog only if it answered it recently; that is the only "is it up"
     -- this node can honestly report about another machine.
+    --
+    -- AND AN ANSWER IT STOPPED GIVING IS NOT AN ANSWER (mission peer-tools-say-where-they-live): the cache
+    -- now KEEPS a peer that stopped answering, marked offline, so being present is no longer evidence of being
+    -- up. `federation.peer_state` is the one owner of that question; without this an account node that went
+    -- down would still be drawn as connected.
     local seen = false
+    local federation_now = dofile('lua/core/federation.lua')
     -- The same cache the owner came from when this is a cache-only row (see fleet above).
-    local ok, catalog = pcall(fleet or function() return dofile('lua/core/federation.lua').catalog() end)
+    local ok, catalog = pcall(fleet or function() return federation_now.catalog() end)
     for _, peer in pairs(ok and type(catalog) == 'table' and catalog.peers or {}) do
-      if type(peer) == 'table' and peer.name == owner then seen = true end
+      if type(peer) == 'table' and peer.name == owner
+        and federation_now.peer_state(peer).state == 'online' then seen = true end
     end
     if seen then state = 'connected'
     else

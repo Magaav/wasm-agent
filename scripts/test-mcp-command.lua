@@ -115,11 +115,13 @@ check(tostring(root.lines[1]):match('^%d+ servers?$') ~= nil,
 local headings, rows = {}, {}
 -- The folded rows open a page of their own ('On other nodes', 'Retired'); a server row opens a connector.
 -- The two are told apart by what they open, so this test does not depend on a row's words to sort them.
+-- A folded page carries its own kind (`page.fold`: 'peers:<node>', 'retired', 'other' - mission
+-- peer-tools-say-where-they-live), because a fold is now one page PER NODE and its title is that node's
+-- name: telling a fold from a connector's page by matching words stopped working, and a contract read as
+-- data is what a renderer and a test can rely on.
 local folded_page_index = {}
 for index, page in ipairs(set.views) do
-  if page.title == 'On other nodes' or page.title == 'Retired' or page.title == 'Not classified' then
-    folded_page_index[index] = true
-  end
+  if page.fold ~= nil then folded_page_index[index] = true end
 end
 for _, option in ipairs(root.options) do
   if option.heading then headings[#headings + 1] = option.heading end
@@ -178,11 +180,15 @@ for _, row in ipairs(rows) do
   check(not row.hint:find('\u{b7}', 1, true), 'no row is a chain of columns: ' .. row.hint)
 end
 -- The peer's connector is behind the fold, named "<connector> on <node>" on the page it opens.
+-- and it is named after the NODE, with its state and what it holds (mission peer-tools-say-where-they-live,
+-- item 2: a peer is "<peer>: <tool>", never "N hidden").
 local peer_fold = nil
+local labels = {}
 for _, option in ipairs(root.options) do
-  if option.label == 'On other nodes - 1 hidden' then peer_fold = option end
+  labels[#labels + 1] = tostring(option.label)
+  if option.label == 'openclaw (online): Native reads 1 tool' then peer_fold = option end
 end
-check(peer_fold ~= nil, 'the peer connector is one folded row, not a row beside the local one')
+check(peer_fold ~= nil, 'the peer is one folded row, named with its state and its tool count: ' .. table.concat(labels, ' | '))
 local peer_page = peer_fold and set.views[peer_fold.page]
 check(peer_page ~= nil and peer_page.options[1] and peer_page.options[1].label:find(' on openclaw', 1, true) ~= nil,
   'the folded page names the connector and the node: ' .. tostring(peer_page and peer_page.options[1] and peer_page.options[1].label))

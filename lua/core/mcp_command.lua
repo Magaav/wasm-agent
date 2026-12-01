@@ -225,6 +225,12 @@ local function peer_connector(peer, connector, exported)
     type = connector.origin and (tostring(connector.origin) .. ' MCP') or 'MCP', origin = connector.origin,
     node = tostring(peer.name), node_phrase = 'on ' .. tostring(peer.name),
     node_id = peer.node_id, where = tostring(peer.name), scope = 'peer',
+    -- WHERE IT LIVES AND WHETHER IT CAN BE CALLED NOW (mission peer-tools-say-where-they-live, item 2): both
+    -- facts come from `federation.peer_state`, the one owner of them, and never from a second reading of the
+    -- cache here. A peer nothing has been heard from is `unknown`, which is not `online`.
+    peer_online = peer.online ~= false and peer.offline ~= true,
+    peer_state = federation().peer_state(peer),
+    peer_last_seen = tonumber(peer.last_seen) or tonumber(peer.at),
     name = connector.name or connector.id, transport = connector.transport or 'unknown',
     state = connector.state or (connector.enabled and 'enabled' or 'disabled'), error = connector.error,
     enabled = connector.enabled == true,
@@ -305,6 +311,9 @@ function M.peer_connectors(opts)
         list[#list + 1] = {
           key = tostring(peer.name) .. ':' .. id, id = id, peer = peer.name, node_id = peer.node_id,
           where = tostring(peer.name), scope = 'peer', name = group.name, transport = group.transport,
+          peer_online = peer.online ~= false and peer.offline ~= true,
+          peer_state = federation().peer_state(peer),
+          peer_last_seen = tonumber(peer.last_seen) or tonumber(peer.at),
           state = 'enabled', enabled = true, tool_count = #group.tools, approved = #group.tools,
           discovered = #group.tools, tools = group.tools,
           policy = { tier = 'mcp', managed_by = tostring(peer.name),
@@ -846,6 +855,11 @@ function M.views(view, opts)
     local fold_lines = {}
     for _, line in ipairs(fold.lines) do push(fold_lines, line) end
     pages[index] = balloon.page({ title = fold.title, lines = fold_lines, options = options, selected = 1 })
+    -- WHICH KIND OF PAGE THIS IS, as data (mission peer-tools-say-where-they-live): a fold is now one page
+    -- per node (`peers:<node>`), so a reader - the window, a test, a client - can no longer tell a fold from
+    -- a connector's own page by its title, and matching on words was how the tests did it before. `fold`
+    -- names the kind, and the title stays the node's own name.
+    pages[index].fold = fold.kind
     fold_page[fold.kind] = index
   end
   local lines = { plan.lines[1] }
