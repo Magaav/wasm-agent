@@ -449,6 +449,16 @@ wa_fast_required_rows() {
 # `added<TAB><row><TAB><why>` - a narrowed run that leaves out a required row says so BY NAME. A row this fast
 # path cannot run is printed as `skipped<TAB><row><TAB><why>` and never added (the filter would refuse it).
 # Exit 3 when the report demands the whole suite, 2 when a file cannot be read.
+# <root> <rows-out> <why-out> -> required-rows.sh's answer for this branch (its exit: 0, 3 whole suite, else unreadable),
+# EXCEPT for a run about named rows alone (WA_FAST_ALONE=1: ship-check's confirmation, health's row_at, the queue's
+# rejudge): that run asks about exactly its names, so nothing is required beyond them and the diff never widens it
+# (Fable 01/12 20:49Z; measured: a 5-name confirmation ran the whole suite serially, one row_at ran 460 rows).
+wa_fast_required_rows() {
+  local root="$1" out="$2" why="$3"
+  if [ "${WA_FAST_ALONE:-0}" = 1 ]; then : > "$out"; : > "$why"; return 0; fi
+  bash "$root/scripts/required-rows.sh" > "$out" 2> "$why"
+}
+
 wa_fast_row_merge() {
   local request="${1:-}" report="${2:-}" line kind one why seen=" " full=0
   if [ ! -f "$request" ]; then printf 'fast_narrow:request_unreadable: %s\n' "$request" >&2; return 2; fi

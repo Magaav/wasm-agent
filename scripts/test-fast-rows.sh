@@ -233,4 +233,20 @@ printf '%s\n' "$probe_row" > "$WORK/request-alone"
 alone_one="$(WA_FAST_ALONE=1 wa_fast_row_filter "$WORK/candidates-real" "$WORK/request-alone" 2>/dev/null)" || fail "an alone request was refused"
 [ "$alone_one" = "$probe_row" ] || fail "an alone request ran more than its row: $alone_one"
 ok
+# NAMED ROWS RUN EXACTLY THEIR NAMES (Fable 01/12 20:49Z): a branch whose diff makes required-rows answer WHOLE SUITE
+# (exit 3) still widens a ship's run, but never a run about named rows alone (a confirmation, health's row_at, a rejudge).
+mkdir -p "$WORK/wide/scripts"
+printf '#!/usr/bin/env bash
+printf "full\trust/wa-operations-runner/src/operations.rs\tno row list covers it\n"
+echo "# WHOLE SUITE: rust/wa-operations-runner/src/operations.rs" >&2
+exit 3
+' > "$WORK/wide/scripts/required-rows.sh"
+wide_status=0; wa_fast_required_rows "$WORK/wide" "$WORK/wide.rows" "$WORK/wide.why" || wide_status=$?
+[ "$wide_status" = 3 ] || fail "a ship's run lost the whole-suite answer of its diff: exit $wide_status"
+alone_status=0; WA_FAST_ALONE=1 wa_fast_required_rows "$WORK/wide" "$WORK/alone.rows" "$WORK/alone.why" || alone_status=$?
+[ "$alone_status" = 0 ] && [ ! -s "$WORK/alone.rows" ] || fail "a run about named rows alone was widened by the diff: exit $alone_status, $(cat "$WORK/alone.rows")"
+printf 'scripts/test-a.lua\nscripts/test-b.lua\n' > "$WORK/request-named"
+named="$(wa_fast_row_merge "$WORK/request-named" "$WORK/alone.rows" 2>/dev/null)" || fail "the named request was refused after an alone answer"
+[ "$named" = "$(printf 'scripts/test-a.lua\nscripts/test-b.lua')" ] || fail "a named run did not run exactly its names: $named"
+ok
 echo "fast-rows ok ($checks checks)"

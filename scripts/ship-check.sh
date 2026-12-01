@@ -183,9 +183,11 @@ if [ -n "$suspects" ]; then
   printf '%s' "$suspects" | awk -F'\t' '$1!="lua" && $1!="checks" && $2!=""{print $2}' > "$work/s.other"
   say "confirming $(printf '%s' "$suspects" | grep -c .) name(s): once more alone here and once more on main"
   # Here and on main AT ONCE (two trees, two build dirs): the answer is the slower of the two rows, not their sum.
-  WA_FAST_ALONE=1 WA_FAST_JOBS=1 WA_FAST_ROWS="$work/s.rows" WA_FAST_CHECKS="$work/s.checks" WA_FAST_RESULT="$work/here2.json" bash "$wd" --name ship-check-confirm -- bash scripts/fast.sh > "$work/here2.log" 2>&1 &
+  # IN PARALLEL, like the first run (Fable 01/12 20:49Z): WA_FAST_JOBS=1 made a 5-name confirmation one row at a time.
+  # Alone means these names and nothing else (fast.sh never widens an ALONE run), not one row at a time.
+  WA_FAST_ALONE=1 WA_FAST_ROWS="$work/s.rows" WA_FAST_CHECKS="$work/s.checks" WA_FAST_RESULT="$work/here2.json" bash "$wd" --name ship-check-confirm -- bash scripts/fast.sh > "$work/here2.log" 2>&1 &
   here2_pid=$!
-  ( cd "$base_tree" && WA_FAST_ALONE=1 WA_FAST_JOBS=1 WA_FAST_ROWS="$work/s.rows" WA_FAST_CHECKS="$work/s.checks" WA_FAST_RESULT="$work/base2.json" \
+  ( cd "$base_tree" && WA_FAST_ALONE=1 WA_FAST_ROWS="$work/s.rows" WA_FAST_CHECKS="$work/s.checks" WA_FAST_RESULT="$work/base2.json" \
       bash "$wd" --name ship-check-confirm-base -- bash scripts/fast.sh ) > "$work/base2.log" 2>&1
   wait "$here2_pid"
   fails_of() { node -e '
