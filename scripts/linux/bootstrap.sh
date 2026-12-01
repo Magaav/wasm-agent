@@ -115,6 +115,15 @@ if [ "$rollback" = 1 ]; then
   prev="$prefix/.prev"
   [ -d "$prev" ] || fail "rollback_unavailable: $prev does not exist; this install recorded no previous release (an install from before rollback existed cannot be rolled back)"
   for f in wa wa-sentinel; do [ -f "$prev/$f" ] || fail "rollback_incomplete: $prev/$f is missing"; done
+  # wa and wa-sentinel are required (checked above); any other member the previous install kept comes back too. Every
+  # name is checked EXACTLY before anything is stopped or written (Fable 01/12): it becomes a path this script writes.
+  restore="wa wa-sentinel"
+  for f in "$prev"/wa-*; do
+    [ -f "$f" ] || continue
+    [[ "${f##*/}" =~ ^wa(-[a-z0-9]+)*$ ]] \
+      || fail "bundle_member_invalid: $prev holds '${f##*/}', which is not a member name (^wa(-[a-z0-9]+)*$); nothing was restored"
+    case "${f##*/}" in wa-sentinel) ;; *) restore="$restore ${f##*/}" ;; esac
+  done
   was=$(sed -n 's/^release=//p' "$prefix/installed.txt" 2>/dev/null | head -1 || true)
   to=$(sed -n 's/^release=//p' "$prev/installed.txt" 2>/dev/null | head -1 || true)
   say "rollback: restoring ${to:-the previous binary pair} (replacing ${was:-the installed one})"
@@ -122,12 +131,6 @@ if [ "$rollback" = 1 ]; then
     systemctl --user stop wa-sentinel.service || true
   fi
   # Rename, not overwrite: the new file is complete before it becomes the one the path names.
-  # wa and wa-sentinel are required (checked above); any other member the previous install kept comes back too.
-  restore="wa wa-sentinel"
-  for f in "$prev"/wa-*; do
-    [ -f "$f" ] || continue
-    case "${f##*/}" in wa-sentinel) ;; *) restore="$restore ${f##*/}" ;; esac
-  done
   for f in $restore; do
     cp -p "$prev/$f" "$prefix/.$f.rollback" 2>/dev/null || cp -p "$prev/$f" "$prefix/.$f.rollback" \
       || fail "rollback_failed: could not copy $prev/$f"
@@ -286,7 +289,9 @@ if [ "$state" != current ] || [ "$check" = 1 ]; then
   # shipped only those two left an upgraded node printing term_program_missing on every command.
   members="$(mval members)"; [ -n "$members" ] || members="wa wa-sentinel"
   for f in $members; do
-    case "$f" in wa|wa-[a-z0-9-]*) ;; *) fail "bundle_member_invalid: bundle.manifest names member '$f'" ;; esac
+    # EXACT, before any file test (Fable 01/12): a glob let 'wa-x/../../.bashrc' through, and the name becomes an
+    # install path. The manifest is signed; an installer still does not trust a name it then writes to.
+    [[ "$f" =~ ^wa(-[a-z0-9]+)*$ ]] || fail "bundle_member_invalid: bundle.manifest names member '$f' (a member is ^wa(-[a-z0-9]+)*$: no slash, no dot); nothing installed"
     [ -f "$bundle/$f" ] || fail "bundle_member_missing: bundle.manifest names $f and the archive does not carry it; nothing installed"
     [ "$(od -An -tx1 -j18 -N1 "$bundle/$f" | tr -d ' ')" = "$elf_machine" ] || fail "elf_machine_mismatch: $f is not built for $target"
   done

@@ -99,6 +99,7 @@ mkbundle() {
   printf 'schema=wa-linux-bundle/1\nsource_commit=%s\ntarget_triple=%s\nnode_version=%s\nwa_version=%s\nfiles_sha256=%s\n' \
     "$COMMIT" "$TARGET" "$NODEV" "$version" "$(sha256sum "$dir/files.sha256" | cut -d' ' -f1)" > "$dir/bundle.manifest" || return 1
   # no-wa-term is TODAY'S PUBLIC SHAPE (no members= line at all); any other no-<member> is a list that leaves it out.
+  [ "$tamper" = evil-name ] && members="$members wa-x/../../.bashrc"
   [ "$tamper" = no-wa-term ] || printf 'members=%s\n' "$members" >> "$dir/bundle.manifest" || return 1
   [ "$tamper" = member ] && printf 'tampered after the sums were taken\n' >> "$dir/ui/index.html"
   tar -C "$(dirname "$dir")" -czf "$dir.tar.gz" "$(basename "$dir")" || return 1
@@ -304,6 +305,20 @@ run_proof "$T/base-unship" unship
 [ "$rc" = 1 ] && printf '%s' "$out" | grep -q 'bundle_member_missing: bundle.manifest names wa-term' \
   && ok 'a manifest naming wa-term with no wa-term in the archive installs nothing (bundle_member_missing)' \
   || bad 'the unshipped member was not refused by the installer' "$out"
+
+# ---- 5c. A MEMBER NAME THAT IS A PATH is refused before any file test (Fable 01/12: the glob let it through).
+EVIL_DIR="$T/evil"
+EVIL_MANIFEST="$(mkbundle "$EVIL_DIR" "0.1.1-fixture" evil-name)" || bad 'the evil-name fixture could not be built'
+mkdir -p "$T/rel-evil"; cp "$EVIL_DIR.tar.gz" "$T/rel-evil/wa-linux-$SHORT.tar.gz"
+python3 "$ROOT/scripts/lib/release-fixture-sign.py" "$T/rel-evil" --key A >/dev/null 2>&1
+cp -a "$T/base" "$T/base-evil"
+write_index "$T/base-evil" \
+  "$(entry "v0.1.1-fixture" "$EVIL_MANIFEST" "$T/rel-evil/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-evil/wa-linux-$SHORT.tar.gz")" "$PIN")" \
+  "$(entry "v0.1.0-fixture" "$PREV_MANIFEST" "$T/rel-prev/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-prev/wa-linux-$SHORT.tar.gz")" "$PIN")"
+run_proof "$T/base-evil" evil
+[ "$rc" = 1 ] && printf '%s' "$out" | grep -qF "bundle_member_invalid: bundle.manifest names member 'wa-x/../../.bashrc'" \
+  && ok 'a signed manifest naming wa-x/../../.bashrc installs nothing (bundle_member_invalid)' \
+  || bad 'the path-shaped member name was not refused' "$out"
 
 # ---- 6. NOTHING OUTLIVES THE ROW: a process whose binary sits under this test's scratch is a leak (the 01/12 storm
 # was 58 of them). Counted, then stopped, so a red here never leaves the machine loaded.
