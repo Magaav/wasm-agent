@@ -150,6 +150,25 @@ ok 'grep -qP "^\d+\t$z_tip\tmain red: z since ${z_prev:0:12}" "$ITEMS/health.stu
 land h13 g13; z3=$(g rev-parse HEAD)
 Z_ALONE=2 WA_HEALTH_MEASURE="$T/measure-z" WA_HEALTH_ROW="$T/row-z" bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$T/out" 2>&1
 ok 'grep -qP "^\d+\t$z3\tcould not run z alone" "$ITEMS/health.stuck" && ! grep -qP "\trequested\t$z3\t" "$ITEMS/artifacts.tsv"' 'a row that could not be run alone is STUCK, never read as red or green'
+# A row a landing ADDS (Fable 01/12; measured: test-low-priority made health STUCK for 1.7 h): absent at the previous
+# tip is "new in this landing" - judged on the tip alone, bisected to the landing that added it, never STUCK.
+cat > "$T/measure-n" <<'EOF'
+#!/usr/bin/env bash
+"$T/measure-z" "$@"
+git -C "$REPO" cat-file -e "$1:nrow" 2>/dev/null && jq '.failed += [{"row":"n","section":"checks"}]' "$2" > "$2.t" && mv "$2.t" "$2"
+exit 0
+EOF
+cat > "$T/row-n" <<'EOF'
+#!/usr/bin/env bash
+[ "$3" = n ] && { [ -f "$1/nrow" ] || exit 3; exit 1; }
+exec "$T/row-z" "$@"
+EOF
+chmod +x "$T/measure-n" "$T/row-n"
+land h15 g15
+Z_ALONE=0 WA_HEALTH_MEASURE="$T/measure-n" WA_HEALTH_ROW="$T/row-n" bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$T/out" 2>&1
+land h16 nrow; n16=$(g rev-parse HEAD); land h17 g17; n_tip=$(g rev-parse HEAD)
+Z_ALONE=0 WA_HEALTH_MEASURE="$T/measure-n" WA_HEALTH_ROW="$T/row-n" bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$T/out" 2>&1
+ok 'grep -qP "\treverted\tn\t${n16:0:12} reverted" "$ITEMS/items.tsv" && ! grep -qP "^\d+\t$n_tip\tcould not run n" "$ITEMS/health.stuck" && grep -q "n: not at .* new since then" "$T/out"' 'a row the previous tip does not have is new: judged on the tip, bisected to the landing that added it, never STUCK'
 
 # In a real scope (where the user's systemd answers): a fixture that started its own session goes with the run.
 if systemd-run --user --scope --quiet true >/dev/null 2>&1; then
