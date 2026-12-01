@@ -1509,6 +1509,12 @@ check release-channel bash scripts/test-release-channel-e2e.sh
   # against a local SSE fixture, and reads the rows back. A row of this run for the same reason
   # fence-card-pty is one: a view change cannot be judged by a Lua double alone.
   WA_BIN="$bin" check run-live-pty node scripts/test-run-live-pty.mjs
+  # THE READER DOES NOT GET THE SAME ANSWER TWICE (mission body-timeout-never-ends-a-run, item 3a). The same
+  # private-tmux shape: a local SSE fixture streams part of an answer and then goes quiet (the transport's idle
+  # bound is set to 2 s for the child), the run re-asks the same question, and the pane must show the cut text
+  # ONCE, one muted line saying it was cut off, the real answer after it - and the code block of the step that
+  # already ran, untouched. A Lua double cannot read a wrapped mark off a screen; this row does.
+  WA_BIN="$bin" check body-stall-replay-pty node scripts/test-body-stall-replay-pty.mjs
   # A RUN BLOCK'S RESULT IS ONE ROW THE READER OPENS (chat-view-round-2, item 4, Victor 23/11: "script
   # output should show 'script output · <n> chars' so we can expand"): the real binary in a private tmux
   # pty against a local SSE fixture - one row with the count, Ctrl+O opens it in place and folds it back,

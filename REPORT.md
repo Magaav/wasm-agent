@@ -84,7 +84,7 @@ reached its end), so no partial call can run, and the re-ask carries the same me
 same message count and the same last message on both attempts. Text already streamed to the reader is streamed
 again on the replay; the status line says the same question is being asked again, so the reader is not lied to.
 
-## Item 3 - the duplicate answer on a replay (FIXED, view-level proof) and the codeact boxes (REPORTED, NOT FIXED)
+## Item 3 - the duplicate answer on a replay (FIXED, proved in a pty) and the codeact boxes (REPORTED, NOT FIXED)
 
 ### 3a. The reader was handed the same answer twice (FIXED - amendment 13:35Z)
 
@@ -104,9 +104,43 @@ cannot unprint what a reader has read, so "the same text twice" had to be resolv
   earlier tool block and its output are still on screen after the replay.
 - `scripts/test-cli-view.lua` still passes (570 checks), so the new event did not disturb the layout rows.
 
-NOT proved: this is the VIEW's own output, not a pty run of the whole CLI against a stalling scratch provider.
-The pty proof the amendment asks for (both halves: no duplicate text, and the earlier code boxes staying) is
-still owed and is the first step of the item-3b brief below.
+PROVED IN A PTY (amendment 13:35Z). `scripts/test-body-stall-replay-pty.mjs` drives the REAL binary in a
+private tmux pty against a local SSE fixture that plays the provider: request 1 answers a `run` tool call (so a
+code block is on screen before the stall), request 2 streams `the answer that was cut` and then goes SILENT with
+the socket open, request 3 is the same question answered in full. The child runs with
+`WASM_AGENT_HTTP_READ_TIMEOUT=2` - the product's 180 s idle bound, made two seconds so the row costs seconds
+instead of minutes, and it is the same bound that ended the measured runs. 10 checks, green (`RC=0`), and the
+pane it read was:
+
+```
+Running your script · 0.0s · run 1 · step 1
+const a = await tools.bash({ command: 'seq 1 3' });
+return { seq: a };
+  ✓ bash · 163ms
+    1
+    2
+    3
+⏺ {"seq":"1\n2\n3"}
+Thinking · 2.1s · run 1 · step 1
+
+the answer that was cut
+! the provider went quiet mid-answer (...lua/core/provider.lua:199…)
+↻ the provider went quiet mid-answer - the text above was cut off; the same question is being asked
+  again
+
+the answer that was whole
+2 rounds · 1 tool · 5.4s
+```
+
+What that proves, in the amendment's own words: the cut text appears ONCE, one muted line says it was cut off and
+that the same question is being asked again, the real answer follows the mark, and the code block of the step
+that already ran (the script, its `✓ bash` row, its `1 2 3` output and its result row) is still there. The row is
+wired into `scripts/fast.sh` beside `run-live-pty` (`check body-stall-replay-pty`), so it is a witness and not an
+orphan. The `! ` line above the mark is the existing status notice for a retry, not a second mark - the mark's own
+text is counted once.
+
+That run also shows the whole class fix end to end: the transport's idle bound fired at 2 s, the run said the
+body went quiet, the same question was asked again, and the answer arrived - no `run_failed`, no lost turn.
 
 ### 3b. The run's code boxes vanishing after run_failed (NOT FIXED)
 
