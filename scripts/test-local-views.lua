@@ -185,7 +185,7 @@ if login_ok and type(login_pages) == "table" then scan("/login", login_pages) en
 local log_lines = {}
 host.log = function(text) log_lines[#log_lines + 1] = tostring(text) end
 -- How many of those lines name one view: the fake client below refuses EVERY view, so a refusal of
--- /nodes is one line among the five the same round produces, and "once" is about that view's line.
+-- /nodes is one line among the eight the same round produces, and "once" is about that view's line.
 local function naming(name)
   local count = 0
   for _, line in ipairs(log_lines) do if line:find(name, 1, true) then count = count + 1 end end

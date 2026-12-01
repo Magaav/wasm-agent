@@ -53,18 +53,22 @@ M.commands = {
   {
     name = "/undo",
     usage = "/undo",
+    effect = "after_turn", why = "it rewrites files the running turn may still be writing",
     hint = "put back the last file change this session recorded: here, or on the node that holds the file",
   },
   {
     name = "/redo",
     usage = "/redo",
+    effect = "after_turn", why = "it rewrites files the running turn may still be writing",
     hint = "apply that change again after an undo: here, or on the node that holds the file",
   },
   { name = "/wake", usage = "/wake cancel <id>", hint = "cancel one pending self-wake" },
-  { name = "/vault", usage = "/vault <name> <value>", hint = "store a key as <name>.key: the agent uses it by name, never sees it" },
+  { name = "/vault", usage = "/vault <name> <value>", effect = "after_turn", why = "it changes a credential the running turn was pinned to",
+    hint = "store a key as <name>.key: the agent uses it by name, never sees it" },
   {
     name = "/new",
     usage = "/new",
+    effect = "after_turn", why = "it moves the REPL to a new session, and the running turn owns the one it is in",
     hint = "start a new session: the next turn lands in an empty session, the one you left is untouched",
   },
   { name = "/remember", usage = "/remember <text>", hint = "store a memory" },
@@ -73,35 +77,58 @@ M.commands = {
   {
     name = "/login",
     usage = "/login",
+    effect = "after_turn", why = "it changes the credential lane the running turn is pinned to",
     hint = "sign in to a provider: ChatGPT by device code, or paste an API key (kept in wa-vault)",
   },
-  { name = "/model", usage = "/model", hint = "pick the model from what the active provider serves" },
-  { name = "/reasoning", usage = "/reasoning", alias = { "/thinking" }, hint = "set how much the model reasons (low, high, max...)" },
-  { name = "/provider", usage = "/provider", hint = "pick the provider for the next turns" },
+  { name = "/model", usage = "/model", effect = "next_request", menu = true, -- opens mid-run; the pick applies at the next request
+    hint = "pick the model from what the active provider serves" },
+  {
+    name = "/reasoning",
+    usage = "/reasoning",
+    alias = { "/thinking" },
+    effect = "next_request", -- opens mid-run; the level applies at the next request
+    menu = true,
+    hint = "set how much the model reasons (low, high, max...)",
+  },
+  { name = "/provider", usage = "/provider", effect = "after_turn", why = "it changes the provider lane the running turn is pinned to",
+    hint = "pick the provider for the next turns" },
   { name = "/stats", usage = "/stats", hint = "database counts" },
   {
     name = "/icons",
     usage = "/icons [set]",
+    effect = "after_turn", why = "it writes the glyph set the running turn's output is drawn with",
     hint = "which glyphs the status and footer rows draw: wa = wa Icons (glued), nerd, unicode or ascii (no argument: say which set is in force)",
   },
-  { name = "/console", usage = "/console", hint = "toggle the console: every event and a tool's whole output, unclipped" },
+  { name = "/console", usage = "/console", effect = "after_turn", why = "it changes what this console draws of the running turn",
+    hint = "toggle the console: every event and a tool's whole output, unclipped" },
   {
     name = "/efficiency_report",
     usage = "/efficiency_report",
     hint = "deterministic cost/context report: token domination, KV cache, USD, and a readable prefix artifact",
   },
-  { name = "/orchestration", usage = "/orchestration", alias = { "/ochestration" }, hint = "toggle native task routing on/off; workers merge and report, coordinator alone updates" },
-  { name = "/update", usage = "/update", hint = "install the newest build in this node's tree (the sentinel does it, once idle); the footer shows 'Update available (<sha>)' when a newer release is published" },
-  { name = "/merge", usage = "/merge", hint = "merge internal branches; leave open PR work for review" },
-  { name = "/merge all", usage = "/merge all", hint = "include all open PRs after review and required checks" },
-  { name = "/bind", usage = "/bind [service]", hint = "two-sided fabric consent; permanent asks for no expiry; status/renew/run stay local" },
-  { name = "/unbind", usage = "/unbind", hint = "revoke remote access; retain local identity and history" },
+  { name = "/orchestration", usage = "/orchestration", alias = { "/ochestration" }, effect = "after_turn", why = "it changes how turns route, and the running one already routed",
+    hint = "toggle native task routing on/off; workers merge and report, coordinator alone updates" },
+  { name = "/update", usage = "/update", effect = "after_turn", why = "it installs a build and the sentinel restarts this process, which is mid-turn",
+    hint = "install the newest build in this node's tree (the sentinel does it, once idle); the footer shows 'Update available (<sha>)' when a newer release is published" },
+  { name = "/merge", usage = "/merge", effect = "after_turn", why = "it lands branches in the tree the running turn lives in",
+    hint = "merge internal branches; leave open PR work for review" },
+  { name = "/merge all", usage = "/merge all", effect = "after_turn", why = "it lands branches in the tree the running turn lives in",
+    hint = "include all open PRs after review and required checks" },
+  { name = "/bind", usage = "/bind [service]", effect = "after_turn", why = "it changes access with another node while this process is mid-turn",
+    hint = "two-sided fabric consent; permanent asks for no expiry; status/renew/run stay local" },
+  { name = "/unbind", usage = "/unbind", effect = "after_turn", why = "it changes access with another node while this process is mid-turn",
+    hint = "revoke remote access; retain local identity and history" },
   { name = "/nodes", usage = "/nodes [pending]", local_view = true, hint = "browse the cluster's nodes, or administrator pairing requests" },
-  { name = "/accept", usage = "/accept <code>", hint = "confirm exact pairing request as network guest" },
-  { name = "/promote", usage = "/promote <node>", hint = "confirm network master, never administrator" },
-  { name = "/demote", usage = "/demote <node>", hint = "confirm network guest; preserve local CLI" },
-  { name = "/revoke", usage = "/revoke <node>", hint = "confirm exact binding revocation" },
-  { name = "/restart", usage = "/restart", hint = "restart wa into this session (also automatic when a new build is installed)" },
+  { name = "/accept", usage = "/accept <code>", effect = "after_turn", why = "it changes access with another node while this process is mid-turn",
+    hint = "confirm exact pairing request as network guest" },
+  { name = "/promote", usage = "/promote <node>", effect = "after_turn", why = "it changes access with another node while this process is mid-turn",
+    hint = "confirm network master, never administrator" },
+  { name = "/demote", usage = "/demote <node>", effect = "after_turn", why = "it changes access with another node while this process is mid-turn",
+    hint = "confirm network guest; preserve local CLI" },
+  { name = "/revoke", usage = "/revoke <node>", effect = "after_turn", why = "it changes access with another node while this process is mid-turn",
+    hint = "confirm exact binding revocation" },
+  { name = "/restart", usage = "/restart", effect = "after_turn", why = "it ends and restarts this process, which is running a turn",
+    hint = "restart wa into this session (also automatic when a new build is installed)" },
   {
     name = "/hooks",
     usage = "/hooks [reload]",
@@ -110,14 +137,20 @@ M.commands = {
   {
     name = "/approve",
     usage = "/approve [on|off]",
+    effect = "after_turn", -- its page still opens mid-run (lua/core/approve.lua's publish)
+    why = "a decision is applied by the interpreter, after the turn",
     hint = "approve outgoing WhatsApp drafts: the switch, the queue, and Enter / e / r to send, edit or reject",
+  },
+  {
     name = "/reload",
     usage = "/reload",
+    effect = "after_turn", why = "it swaps the command layer the running turn is executing",
     hint = "live reload: which tree the UI comes from, what was swapped and what failed",
   },
   {
     name = "/mcp",
     usage = "/mcp [<key>] [on|off]",
+    effect = "after_turn", why = "on/off switches a connector the running turn's tool set was read from",
     hint = "every MCP connector, here and from peers: state, tools, and the exact names the model is given; on/off changes one",
   },
   {
@@ -129,11 +162,37 @@ M.commands = {
   {
     name = "/plugins",
     usage = "/plugins",
+    effect = "after_turn", why = "its keys write the UX plugin switches the reader's screen is using",
     hint = "the UX plugins (links: neon links and paths that open on a click), each turned on or off on its page",
   },
   { name = "/help", usage = "/help", hint = "this help, and /keybindings for the keys" },
-  { name = "/exit", usage = "/exit", alias = { "/quit" }, hint = "quit" },
+  { name = "/exit", usage = "/exit", alias = { "/quit" }, effect = "after_turn", why = "it ends this process, whose turn is running",
+    hint = "quit" },
 }
+
+-- WHEN A COMMAND'S EFFECT LANDS, relative to a turn that is already running (mission
+-- menus-open-mid-run, Victor 30/11: "/reasoning gets queued after triggered, it should get queued
+-- after we open the menu, pick a different reasoning then select it ... fix it").
+--
+-- The rule, in Victor's own words for the same day: a command with a MENU or a PAGE opens at once,
+-- even mid-run - the reader may look while the turn thinks. What can wait is an EFFECT, and each
+-- command that has one declares it on its row (`effect`, with `why` for the one that has to wait):
+--
+--   "now" (the default)   the answer is the reader's as soon as it is given: a read-only view, a
+--                         copy, a session switch. Nothing is queued.
+--   "next_request"        the pick is RECORDED at once and applies to the next request. The running
+--                         turn keeps the model and the reasoning level it was pinned to at its start
+--                         (`provider.pin`), so nothing already sent changes and no prompt prefix moves.
+--   "after_turn"          the effect cannot be applied while this interpreter is inside the model
+--                         call, or applying it would change what the running turn is doing. `why`
+--                         carries the one reason; the rows are the whole list (`M.after_turn()`).
+--
+-- Only a page the CLIENT can draw from a snapshot opens mid-run: the reader thread draws it while
+-- this interpreter is blocked (`lua/core/local_views.lua`, `host.local_view`), the way `/nodes`,
+-- `/sessions` and `/mcp` already do. A command that only PRINTS (a `/turns`, a `/stats`) has no such
+-- page, so it still waits for the turn to end - its row says "now" and what is missing is the
+-- channel, not the intent. `scripts/test-menus-midrun.lua` holds the two lists together.
+M.EFFECTS = { "now", "next_request", "after_turn" }
 
 -- Where a hint starts. A fixed column, and wide enough for the longest row, so the list reads as a
 -- table: a column that shifts with every long usage makes a one-command change a diff of every line.
@@ -174,6 +233,55 @@ function M.menu()
   local list = {}
   for _, row in ipairs(M.commands) do
     list[#list + 1] = { name = row.name, args = row.usage ~= row.name, hint = row.hint }
+  end
+  return list
+end
+
+-- The row for a name or an alias, or nil when this file does not promise it.
+function M.row(name)
+  name = tostring(name or "")
+  for _, row in ipairs(M.commands) do
+    if row.name == name then return row end
+    for _, alias in ipairs(row.alias or {}) do
+      if alias == name then return row end
+    end
+  end
+  return nil
+end
+
+-- When a command's effect lands relative to a running turn (`M.EFFECTS`): "now" (the default, and
+-- what an unknown name gets), "next_request", or "after_turn". Nothing here decides behaviour on its
+-- own - `chat.lua`'s mid-turn door and `lua/core/local_views.lua`'s builders read this one answer.
+function M.effect(name)
+  local row = M.row(name)
+  local effect = row and row.effect or "now"
+  for _, known in ipairs(M.EFFECTS) do
+    if known == effect then return effect end
+  end
+  return "now"
+end
+
+-- The commands that open a MENU mid-run: the row says so (`menu = true`), its alias included, and
+-- `lua/core/local_views.lua` publishes exactly these as pages the client can draw while a run holds
+-- the interpreter. A name here with no builder is a page the reader would never see, which
+-- `scripts/test-menus-midrun.lua` refuses.
+function M.menus()
+  local names = {}
+  for _, row in ipairs(M.commands) do
+    if row.menu then
+      names[#names + 1] = row.name
+      for _, alias in ipairs(row.alias or {}) do names[#names + 1] = alias end
+    end
+  end
+  return names
+end
+
+-- The commands whose effect waits for the turn's end, each with its one reason - the short named
+-- list, read from the rows rather than kept beside them.
+function M.after_turn()
+  local list = {}
+  for _, row in ipairs(M.commands) do
+    if row.effect == "after_turn" then list[#list + 1] = { name = row.name, why = tostring(row.why or "") } end
   end
   return list
 end
