@@ -267,7 +267,7 @@ ok(contains(forced_text, "NOT kept: --gate-full"), "and the evidence says which 
 -- The flag exists in the CLI, travels with a resume, and the allow-list ship with the tree.
 local source = io.open("lua/core/land.lua"):read("a") or ""
 ok(contains(source, 'flag == "--gate-full" then'), "the CLI parses --gate-full")
-ok(contains(source, '\"release_commit\", \"gate_full\" }') or contains(source, '"gate_full" }'),
+ok((source:match("local START_KEYS = (%b{})") or ""):find('"gate_full"', 1, true) ~= nil,
   "and --gate-full is a start key, so a resumed cut keeps its intent")
 ok(contains(source, 'M.HEALTH_ALLOW_FILE = "scripts/factory-health-allow.txt"'),
   "the allow-list is one named file in the repository")
