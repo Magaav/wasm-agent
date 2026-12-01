@@ -180,3 +180,159 @@ same content under its true message.
 ## 9. Amendments
 
 None arrived during this run.
+
+---
+
+# Second session: Fable's read of 49f75388a (five changes)
+
+The first session's commit in this tree is `dce89fbd2` (the same content the report above describes). This
+session made Fable's five changes on top of it. Every one has a test in `scripts/test-peer-tools-where.lua`
+(now 82 checks, was 38) and every one is green here.
+
+## 1. Name collisions, and the spelling before the rule
+
+`sanitize` maps every character outside `[%w_]` to `_`, so a peer's `mcp_colmeio-cloud_search` and
+`mcp_colmeio_cloud_search` became ONE advertised name, and the first one walked silently won.
+
+* `federation.collisions(cache)` is the one owner of "this name stands for more than one tool"
+  (`name -> {"<peer>: <tool>", ...}`).
+* The catalogue keeps BOTH entries - neither is shadowed - and each entry's description says which name it
+  collides with (`[name collision: peer_work__... is also work: mcp_colmeio_cloud_search]`).
+* The model's connector index adds ONE clause to the peer's line:
+  `[name collision: <name> stands for more than one tool]`.
+* A call, a `select:` and a `describeTool` by that name answer `federation_name_collision` with both
+  candidates, and nothing runs (`federation.claimants` / `collision_text` / `collision_refusal`, and the same
+  question asked in `lua/core/codemode.lua`'s `entry`, so the two loops agree).
+* The OLD spelling still RESOLVES: `federation.old_name` is the pre-change rule (it kept `-`), `M.resolve`
+  falls back to it after the advertised names, `M.call` answers `renamed_to = <new name>` once, and
+  `select:<old>` returns the entry under the new `name` with `renamed_from`. Nothing new is ever advertised
+  in the stale spelling: the index prints `local_name` only.
+
+Test: a rival tool is added to the fixture peer, then `#bearers == 2`, the index holds the one clause, both
+catalogue descriptions carry their marker, the call and the select are refused with two candidates, and after
+the rival is removed the name resolves again. The old spelling is exercised on the call (`renamed_to`), on a
+current name (`renamed_to == nil`) and on `describe`/`discover`.
+
+## 2. A kept catalogue expires
+
+* A node that is no longer in the roster is not asked and not kept: `M.refresh` now records the roster's own
+  ids and keeps a previous entry only when the roster still knows it. And ONLY when the read knew at least one
+  peer (`#list > 1`): a roster naming nobody is what a failed rendezvous read, an empty fleet and a hermetic
+  test all look like, and none of them is evidence that a node was removed. (`scripts/test-federation.lua`
+  caught exactly that on my first cut - its fixture swaps in a one-row roster and expects the peer kept.)
+* `federation.M.KEEP = 7 * 86400` and `federation.expired(entry)`: a peer still bound but last seen longer
+  ago keeps its ENTRY (so every surface can say when it was last seen) and loses its NAMES -
+  `M.schemas` skips its tools, so they are not offered, not in `searchTools`, and their line leaves the model's
+  connector index; `wa mcp list` folds it to one row,
+  `work (offline 9 days): 2 tools, not listed`, with no rows under it. This is the ONE case where availability
+  changes the prompt prefix, and it happens once per peer per week, not on a flap.
+* An expired peer's name still RESOLVES on a call (a saved spell gets the true sentence - that node is offline,
+  the tool did not run - instead of `federation_tool_unknown`), it is just no longer taught.
+
+Test: the fixture clock is moved nine days forward (`host.now`), the entry is still known and `expired`, the
+index has no peer name, the list says exactly `work (offline 9 days): 2 tools, not listed` with 0 rows, the
+call still answers offline, and after the clock is put back the same refresh lists the names again. Then the
+peer is taken out of the roster (with another peer still named): it drops out at that refresh, its name no
+longer resolves and the list has no row for it; and a roster that names no peer at all removes nothing.
+
+## 3. The offline answer is one short true sentence
+
+`federation.call` on an offline peer now answers:
+
+    "work is offline since 3 h ago: mcp_colmeio-cloud_search did not run, nothing was sent."
+
+plus, ONLY when this node can prove another peer that answers right now holds the same tool of the same
+connector (`M.elsewhere`, read from both peers' own connector lists):
+
+    " The same connector is on nextcloud: peer_nextcloud__mcp_colmeio_cloud_search."
+
+`headline` and `next` are gone, and so is "Do not look for this tool on another node", which was false. The
+machine fields stay (`error = peer_offline:<peer>`, `state`, `since`, `peer`, `tool`, `effect = 'none'`,
+`retryable`, and `alternative` when the sentence names one).
+
+MEASURED, same fixture and same state (`/tmp/measure-offline.lua`, run against `dce89fbd2` exported to
+`/tmp/ptl-prev` and against this tree):
+
+| | before (`dce89fbd2`) | after |
+|---|---|---|
+| the offline answer, JSON bytes | 739 | 297 |
+| roughly, tokens | ~185 | ~74 |
+| connector index bytes (peer online / offline) | 1022 / 1022 | 1022 / 1022 |
+
+Also changed beside it: `M.age_phrase` says `1 min` instead of `less than a minute` for the first minute, so the
+sentence reads `offline since 1 min ago` instead of `since less than a minute ago`.
+
+Test: the sentence is compared byte for byte, exactly one full stop, no `headline`, no `next`, no "Do not look
+for", under 420 bytes; with a second peer holding the same connector and tool the sentence names it and carries
+`alternative`, and with that peer gone neither appears.
+
+## 4. The call is bounded
+
+The recheck no longer asks the peer's CATALOGUE - that is a refresh's job. It asks two cheap facts only: the
+roster this node already holds (`nodes.list{cached=true, live_capabilities=false, quick_resources=true}`, no
+probe child: `docs/missions/reports/why-probe-takes-20s.md` owns that 20 s), and `nodes.reachable`, the
+/lookup precheck (~10 ms) which says whether the peer is ATTACHED. `false` and `nil` both mean the relay would
+hold a call for `ATTACH_HOLD = 20 s`, so nothing is sent; only `true` marks the peer online, and the call then
+runs with the tool name it already had from the kept catalogue. The whole recheck is guarded by
+`federation.RECHECK_S = 1`: a step that has already spent it answers `still down` instead of starting the next.
+
+MEASURED (stale mark older than RETRY, roster says online, the peer black-holed; `/tmp/measure-bound3.lua`,
+run on both trees):
+
+| | before (`dce89fbd2`) | after |
+|---|---|---|
+| calls that reach the peer | 2 (one catalogue question inside the recheck, then the tool call) | 0 |
+| the call's own time, this fixture | 0.043 s | 0.002 s |
+
+The 20 s the brief names is the relay's ATTACH_HOLD, which the fixture cannot spend: `host.sleep` is ignored
+inside a script run (measured: two `sleep(20)` calls cost 0.04 s), so the stub that stands in for a black-holed
+peer BUSY-WAITS 20 s instead - a regression would therefore hang the test for 20 s and fail its `< 1.5 s`
+assertion, while the green path never runs that line at all. The assertion that cannot be faked is
+`call_calls == 0`.
+
+Honest limit: the recheck's remaining steps are not interruptible - a Lua function cannot cancel a blocking
+`host.http` call. What IS bounded is the number of questions and their kind: no catalogue, no relay call, no
+probe child, and two cheap facts (the second of which, the /lookup precheck, is the report's ~10 ms). If the
+RENDEZVOUS itself is unreachable, that read is bounded by `host.http`'s own timeouts, and that is a registry
+outage, not a peer: nothing here can shorten it, and it is not the attach hold.
+
+## 5. Why `lua/core/whatsapp.lua` changed
+
+Because it is a MEASURED side effect of change 2 of the first session, not an unrelated edit: `M.refresh` now
+KEEPS a peer that stopped answering, so "the account node is in the federation catalogue" stopped meaning "it
+is up". `whatsapp.service_row` drew that node as `connected` on the strength of being present. The hunk is one
+condition: the owner counts as seen only when `federation.peer_state(peer).state == 'online'`, and the same
+module instance is loaded once instead of twice in that branch. Without it the built-in WhatsApp row would say
+"connected" about a node that had been down for days - the same class of lie this mission exists to remove.
+It is kept, and the commit message says so.
+
+## What was run, and what was not
+
+Green in this tree, each row through the installed `wa` with `WASM_AGENT_LUA_ROOT` = this tree and its own
+scratch `WASM_AGENT_HOME`/ledger (the test numbers are the rows' own counts):
+
+`test-peer-tools-where` (82 checks, was 38), `test-federation` (50), `test-mcp-list` (103),
+`test-mcp-command` (136), `test-cli-balloon` (97), `test-codemode-boundary` (33), `test-codemode-friction`
+(21, run through `operation` because the node's bash guard refuses a call whose `wa` child leaves a supervisor
+behind), `test-tool-schema-fidelity` (71), `test-tool-search-globals` (36), `test-capabilities-filter` (93),
+`test-whatsapp-one` (206), `test-whatsapp-route` (32), `test-mcp-registry-state` (24),
+`test-mcp-retired-connector` (17), `test-return-shapes` (39), `test-remote-field-support` (13),
+`test-peer-bash-changes` (17). `scripts/sync-prompt-docs.lua`: 4 blocks current.
+
+Not done, and said plainly:
+
+* **The code-mode COMPONENT still was not executed.** This tree has no built `wa-codemode` component, so the
+  Rust guest's own `searchTools`/call path is not exercised here; the parity asserted is structural (the
+  advertised name is `^[%w_]+$`) plus the Lua loop's `lookup`, which is the same function the seam calls.
+  `scripts/test-codemode-component.lua` covers that seam where a component is installed and says SKIP without
+  one.
+* **`bash scripts/fast.sh` was not run.** It builds thirteen wasm components from this tree before its first
+  row; the first session could not get it to its rows in ~20 minutes and this session did not repeat the
+  attempt. There is no fast-path verdict for this branch and I am not claiming one.
+* The live `wa mcp list` on this node still cannot show a `work (offline ...)` row, for the reason the first
+  session gave: this node's federation cache has never held work's catalogue. The path is proved by the test's
+  fixture.
+
+Amendments: none arrived during this session (`brief.md` carries none; `fable-read-1.md` is the text the brief
+was built from, and all five of its points are the five sections above).
+

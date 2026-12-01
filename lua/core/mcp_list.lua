@@ -192,6 +192,14 @@ function M.plan(view, opts)
     group.tools = group.tools + (tonumber(entry.tool_count) or 0)
     local state = type(entry.peer_state) == 'table' and entry.peer_state.phrase or nil
     if group.phrase == nil and state ~= nil then group.phrase = tostring(state) end
+    -- AN EXPIRED CATALOGUE IS ONE LINE, NOT A NAME (Fable's read of 49f75388a, change 2): a peer this node
+    -- has not heard from for longer than `federation.M.KEEP` keeps its entry and loses its names, here as in
+    -- the model's index. The state and the span travel on `peer_state`, the one owner of both.
+    local peer_state = type(entry.peer_state) == 'table' and entry.peer_state or nil
+    if peer_state and peer_state.expired == true then
+      group.expired = true
+      group.age = group.age or peer_state.age
+    end
   end
   table.sort(peer_order)
   local peer_rows_list = {}
@@ -204,18 +212,30 @@ function M.plan(view, opts)
       or string.format('%d connectors, %s', #names, M.tools_phrase(group.tools))
     local phrase = group.phrase or 'state unknown'
     local lines = { 'Connectors that live on ' .. where .. '.' }
-    -- Only a state this node actually HOLDS gets the sentence: `state unknown` (a row from a view that never
-    -- asked) is not a promise that a call answers at once.
-    if group.phrase ~= nil and phrase ~= 'online' then
-      lines[#lines + 1] = 'They run on ' .. where .. ', which is ' .. phrase
-        .. ': a call answers at once and does not run until that node answers again.'
+    local rows, label
+    -- A PEER THAT HAS BEEN AWAY LONGER THAN THE KEEP BOUND (change 2): one row, its state, its count and that
+    -- the names are not listed - the count is still true, the names are what expired.
+    if group.expired then
+      label = string.format('%s (offline %s): %s, not listed', where, group.age or 'a week',
+        M.tools_phrase(group.tools))
+      rows = {}
+      lines = { string.format('This node has not heard from %s for %s, so its tools are not listed and not '
+        .. 'offered any more.', where, group.age or 'a week'),
+        'Nothing was deleted: they are listed again the moment it answers.' }
+    else
+      -- Only a state this node actually HOLDS gets the sentence: `state unknown` (a row from a view that
+      -- never asked) is not a promise that a call answers at once.
+      if group.phrase ~= nil and phrase ~= 'online' then
+        lines[#lines + 1] = 'They run on ' .. where .. ', which is ' .. phrase
+          .. ': a call answers at once and does not run until that node answers again.'
+      end
+      rows = peer_rows(group.entries)
+      for _, row in ipairs(rows) do peer_rows_list[#peer_rows_list + 1] = row end
+      label = string.format('%s (%s): %s', where, phrase, holds)
     end
-    local rows = peer_rows(group.entries)
-    for _, row in ipairs(rows) do peer_rows_list[#peer_rows_list + 1] = row end
     folded[#folded + 1] = {
       kind = 'peers:' .. where, title = where,
-      label = string.format('%s (%s): %s', where, phrase, holds),
-      lines = lines, rows = rows,
+      label = label, lines = lines, rows = rows,
     }
   end
   if #retired_rows > 0 then

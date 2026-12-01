@@ -163,6 +163,15 @@ function M.connector_index(catalog)
  local whatsapp=nil
  local loaded,module=pcall(dofile,'lua/core/whatsapp.lua')
  if loaded and type(module)=='table' and module.tool then whatsapp=module end
+ -- TWO TOOLS UNDER ONE ADVERTISED NAME (Fable's read of 49f75388a, change 1): the line prints both names -
+ -- neither is shadowed - and says why the same name appears twice, in one clause. A clean catalogue answers
+ -- an empty table and changes no byte of the index.
+ local collisions={}
+ local fed_ok,fed=pcall(dofile,'lua/core/federation.lua')
+ if fed_ok and type(fed)=='table' and type(fed.collisions)=='function' then
+  local c_ok,c=pcall(fed.collisions)
+  if c_ok and type(c)=='table' then collisions=c end
+ end
  for _,item in ipairs(catalog or {})do
   local f=item['function'] or {};local name=f.name
   if M.connector(name) then
@@ -203,6 +212,10 @@ function M.connector_index(catalog)
   if family then
    for _,name in ipairs(list) do if not whatsapp.tool(name) then family=false end end
   end
+  local clashes,clashed={},{}
+  for _,name in ipairs(list) do
+   if collisions[name] and not clashed[name] then clashed[name]=true;clashes[#clashes+1]=name end
+  end
   if family then
    for _,name in ipairs(list) do
     lines[#lines+1]='- '..sigs[name]
@@ -228,6 +241,12 @@ function M.connector_index(catalog)
     shown=shown..sep..'+'..(#list-8)..' more: '..table.concat(rest,', ')
    end
    lines[#lines+1]='- '..(server:gsub('^peer ',''))..': '..shown
+  end
+  if #clashes>0 then
+   -- Said once, next to the line it qualifies, and only when there is one: a call or a select by such a
+   -- name is refused by name with both tools, so a model that reads this one clause never spends a call
+   -- finding out.
+   lines[#lines] = lines[#lines]..' [name collision: '..table.concat(clashes,', ')..' stands for more than one tool]'
   end
  end
  -- WHERE THE CONNECTORS LIVE (mission peer-tools-say-where-they-live, item 2). This sentence said "on this
