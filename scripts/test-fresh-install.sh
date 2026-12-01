@@ -78,11 +78,17 @@ mkbundle() {
   # (lua/core/status.lua), so a copy of wa there answered by running `wa status` again - a fork chain in every scratch
   # install, load 56 on 16 cores. With no real sentinel beside WA_BIN the stand-in is a real ELF that answers nothing.
   if [ -n "$SENTINEL" ]; then cp "$SENTINEL" "$dir/wa-sentinel"; else cp "$(type -P true)" "$dir/wa-sentinel"; fi || return 1
-  local member
+  # Shaped like scripts/release-linux.sh: members= names every WA_BUNDLE_MEMBERS sibling, each carried. Tamper
+  # no-<member>: the member absent from the archive and from members= (no-wa-term: no members= line, today's shape).
+  # Tamper unshipped-<member>: members= names it and the archive does not carry it (the installer must refuse).
+  local member members="wa"
   for member in $WA_BUNDLE_MEMBERS; do
+    [ "$tamper" = "no-$member" ] || members="$members $member"
     [ "$member" = wa-sentinel ] && continue
-    [ "$tamper" = "no-$member" ] && continue
-    [ -x "$(dirname "$BIN")/$member" ] && { cp "$(dirname "$BIN")/$member" "$dir/$member" || return 1; }
+    [ "$tamper" = "no-$member" ] || [ "$tamper" = "unshipped-$member" ] && continue
+    [ -x "$(dirname "$BIN")/$member" ] \
+      || { printf 'FAIL fixture_member_absent: %s is not beside WA_BIN (%s); build it (cargo build -p %s)\n' "$member" "$BIN" "$member" >&2; return 1; }
+    cp "$(dirname "$BIN")/$member" "$dir/$member" || return 1
   done
   printf '<html>fixture ui %s</html>\n' "$version" > "$dir/ui/index.html" || return 1
   # THE UPDATER travels in the bundle, which is what makes the upgrade proof possible: the installed node updates
@@ -92,6 +98,8 @@ mkbundle() {
   ( cd "$dir" && find . -type f ! -name files.sha256 -printf '%P\n' | LC_ALL=C sort | while read -r f; do sha256sum -- "$f"; done ) > "$dir/files.sha256" || return 1
   printf 'schema=wa-linux-bundle/1\nsource_commit=%s\ntarget_triple=%s\nnode_version=%s\nwa_version=%s\nfiles_sha256=%s\n' \
     "$COMMIT" "$TARGET" "$NODEV" "$version" "$(sha256sum "$dir/files.sha256" | cut -d' ' -f1)" > "$dir/bundle.manifest" || return 1
+  # no-wa-term is TODAY'S PUBLIC SHAPE (no members= line at all); any other no-<member> is a list that leaves it out.
+  [ "$tamper" = no-wa-term ] || printf 'members=%s\n' "$members" >> "$dir/bundle.manifest" || return 1
   [ "$tamper" = member ] && printf 'tampered after the sums were taken\n' >> "$dir/ui/index.html"
   tar -C "$(dirname "$dir")" -czf "$dir.tar.gz" "$(basename "$dir")" || return 1
   sha256sum "$dir/bundle.manifest" | cut -d' ' -f1
@@ -267,6 +275,35 @@ run_proof "$T/base-noterm" noterm
   && ok 'a bundle without wa-term is RED: wa status prints wa: term_program_missing and the prover refuses (plain_verb_error), though the updater says current' \
   || bad 'the bundle missing wa-term was not refused by plain_verb_error' "$out"
 printf '%s' "$out" | grep -q 'term_program_missing' && ok 'and the refusal quotes the node own words (term_program_missing)' || bad 'the term_program_missing word' "$out"
+
+# ---- 5a. A BUNDLE WITHOUT THE SUPERVISOR: wa status is clean, and the one operation is what shows it (Fable 01/12).
+NOSUP_DIR="$T/nosup"
+NOSUP_MANIFEST="$(mkbundle "$NOSUP_DIR" "0.1.1-fixture" no-wa-operations-supervisor)" || bad 'the no-supervisor fixture could not be built'
+mkdir -p "$T/rel-nosup"; cp "$NOSUP_DIR.tar.gz" "$T/rel-nosup/wa-linux-$SHORT.tar.gz"
+python3 "$ROOT/scripts/lib/release-fixture-sign.py" "$T/rel-nosup" --key A >/dev/null 2>&1
+cp -a "$T/base" "$T/base-nosup"
+write_index "$T/base-nosup" \
+  "$(entry "v0.1.1-fixture" "$NOSUP_MANIFEST" "$T/rel-nosup/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-nosup/wa-linux-$SHORT.tar.gz")" "$PIN")" \
+  "$(entry "v0.1.0-fixture" "$PREV_MANIFEST" "$T/rel-prev/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-prev/wa-linux-$SHORT.tar.gz")" "$PIN")"
+run_proof "$T/base-nosup" nosup
+[ "$rc" = 1 ] && printf '%s' "$out" | grep -q 'operation_failed: fresh: an operation' \
+  && ok 'a bundle without wa-operations-supervisor is RED: the one operation fails (operation_failed)' \
+  || bad 'the bundle missing the supervisor was not refused by operation_failed' "$out"
+printf '%s' "$out" | grep -q 'operations_supervisor_missing' && ok 'and the refusal quotes the node own words (operations_supervisor_missing)' || bad 'the operations_supervisor_missing word' "$out"
+
+# ---- 5b. A MANIFEST THAT NAMES A MEMBER THE ARCHIVE DOES NOT CARRY installs nothing (bootstrap: bundle_member_missing).
+UNSHIP_DIR="$T/unship"
+UNSHIP_MANIFEST="$(mkbundle "$UNSHIP_DIR" "0.1.1-fixture" unshipped-wa-term)" || bad 'the unshipped-wa-term fixture could not be built'
+mkdir -p "$T/rel-unship"; cp "$UNSHIP_DIR.tar.gz" "$T/rel-unship/wa-linux-$SHORT.tar.gz"
+python3 "$ROOT/scripts/lib/release-fixture-sign.py" "$T/rel-unship" --key A >/dev/null 2>&1
+cp -a "$T/base" "$T/base-unship"
+write_index "$T/base-unship" \
+  "$(entry "v0.1.1-fixture" "$UNSHIP_MANIFEST" "$T/rel-unship/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-unship/wa-linux-$SHORT.tar.gz")" "$PIN")" \
+  "$(entry "v0.1.0-fixture" "$PREV_MANIFEST" "$T/rel-prev/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-prev/wa-linux-$SHORT.tar.gz")" "$PIN")"
+run_proof "$T/base-unship" unship
+[ "$rc" = 1 ] && printf '%s' "$out" | grep -q 'bundle_member_missing: bundle.manifest names wa-term' \
+  && ok 'a manifest naming wa-term with no wa-term in the archive installs nothing (bundle_member_missing)' \
+  || bad 'the unshipped member was not refused by the installer' "$out"
 
 # ---- 6. NOTHING OUTLIVES THE ROW: a process whose binary sits under this test's scratch is a leak (the 01/12 storm
 # was 58 of them). Counted, then stopped, so a red here never leaves the machine loaded.

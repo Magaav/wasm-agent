@@ -122,7 +122,13 @@ if [ "$rollback" = 1 ]; then
     systemctl --user stop wa-sentinel.service || true
   fi
   # Rename, not overwrite: the new file is complete before it becomes the one the path names.
-  for f in wa wa-sentinel; do
+  # wa and wa-sentinel are required (checked above); any other member the previous install kept comes back too.
+  restore="wa wa-sentinel"
+  for f in "$prev"/wa-*; do
+    [ -f "$f" ] || continue
+    case "${f##*/}" in wa-sentinel) ;; *) restore="$restore ${f##*/}" ;; esac
+  done
+  for f in $restore; do
     cp -p "$prev/$f" "$prefix/.$f.rollback" 2>/dev/null || cp -p "$prev/$f" "$prefix/.$f.rollback" \
       || fail "rollback_failed: could not copy $prev/$f"
     mv -f "$prefix/.$f.rollback" "$prefix/$f" || fail "rollback_failed: could not put $prev/$f in place"
@@ -275,9 +281,17 @@ if [ "$state" != current ] || [ "$check" = 1 ]; then
   ( cd "$bundle" && sha256sum --quiet --strict -c files.sha256 ) >/dev/null 2>&1 || fail 'hash_mismatch: a bundle member differs from files.sha256'
   listed=$(wc -l < "$bundle/files.sha256"); present=$(cd "$bundle" && find . -type f ! -name bundle.manifest ! -name files.sha256 | wc -l)
   [ "$listed" = "$present" ] || fail "bundle_unlisted_files: $present files, $listed listed"
-  for f in wa wa-sentinel; do
+  # THE MEMBERS THE BUNDLE NAMES (members= in bundle.manifest, written by scripts/release-linux.sh from the one list
+  # WA_BUNDLE_MEMBERS). A manifest without the line is an older bundle: wa and wa-sentinel. Measured 01/12: a bundle that
+  # shipped only those two left an upgraded node printing term_program_missing on every command.
+  members="$(mval members)"; [ -n "$members" ] || members="wa wa-sentinel"
+  for f in $members; do
+    case "$f" in wa|wa-[a-z0-9-]*) ;; *) fail "bundle_member_invalid: bundle.manifest names member '$f'" ;; esac
+    [ -f "$bundle/$f" ] || fail "bundle_member_missing: bundle.manifest names $f and the archive does not carry it; nothing installed"
     [ "$(od -An -tx1 -j18 -N1 "$bundle/$f" | tr -d ' ')" = "$elf_machine" ] || fail "elf_machine_mismatch: $f is not built for $target"
   done
+  case " $members " in *" wa "*) ;; *) fail "bundle_member_missing: bundle.manifest's members= does not name wa" ;; esac
+  case " $members " in *" wa-sentinel "*) ;; *) fail "bundle_member_missing: bundle.manifest's members= does not name wa-sentinel" ;; esac
   ran=$("$bundle/wa" --version 2>&1) || fail "candidate_does_not_run: wa --version failed on this machine ($libc${glibc:+ $glibc}, bundle $target): $(printf '%s' "$ran" | head -2 | tr '\n' ' ')"
   # AND IT REPORTS ITS OWN BUILD. The index names the commit the bundle was built from; the binary knows. On
   # 18/11 a node ran a build of 8 commits that were on no landed branch under the record commit=14963b6f, so
@@ -427,10 +441,10 @@ if [ "$state" != current ]; then
   # The pair this install replaces, kept whole so `--rollback` restores a release rather than a file:
   # the two binaries AND the record that says which release they are. Small, bounded, one generation.
   rm -rf "$prefix/.prev" && mkdir -p "$prefix/.prev"
-  for f in wa wa-sentinel installed.txt; do
+  for f in $members installed.txt; do
     [ -f "$prefix/$f" ] && cp -p "$prefix/$f" "$prefix/.prev/$f" 2>/dev/null || true
   done
-  for f in wa wa-sentinel; do install -m755 "$bundle/$f" "$prefix/$f.new" && mv -f "$prefix/$f.new" "$prefix/$f"; done
+  for f in $members; do install -m755 "$bundle/$f" "$prefix/$f.new" && mv -f "$prefix/$f.new" "$prefix/$f"; done
   for d in ui scripts; do
     rm -rf "$prefix/$d.new" "$prefix/$d.old"
     cp -r "$bundle/$d" "$prefix/$d.new"
@@ -464,6 +478,10 @@ if [ "$state" != current ]; then
     fi
     echo "sha256=$(sha256sum "$prefix/wa" | cut -d' ' -f1)"
     echo "sentinel_sha256=$(sha256sum "$prefix/wa-sentinel" | cut -d' ' -f1)"
+    echo "members=$members"
+    for f in $members; do
+      case "$f" in wa|wa-sentinel) ;; *) echo "$f-sha256=$(sha256sum "$prefix/$f" | cut -d' ' -f1)" ;; esac
+    done
     echo "release=$tag"
     echo "source_commit=$commit"
     echo "ancestry_checked=${ANCESTRY_CHECKED:-no}"
