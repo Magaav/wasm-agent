@@ -10,6 +10,8 @@
 # WA_LOW_PRIORITY_DRY=1 prints the command line and the caps, and exits 0.
 set -uo pipefail
 [ $# -gt 0 ] || { echo "usage: low-priority.sh <command...>" >&2; exit 2; }
+# Red rows re-run on main in a base tree of their own, never on the lease's (scripts/ship-check.sh, 01/12).
+export WA_SHIP_BASE_NAME="${WA_SHIP_BASE_NAME:-ship-base-background}"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-${WA_LOW_JOBS:-4}}" WA_FAST_JOBS="${WA_FAST_JOBS:-${WA_LOW_JOBS:-4}}"
 # NO LOCK THE LEASE WAITS ON (01/12 10:01: #279 on the lease was refused "stalled" - its component build sat 900 s on
 # <component build root>/.src.lock behind nice-19 worker builds). Low work builds components in a root of its own,
@@ -21,6 +23,6 @@ fi
 prefix=(nice -n 19)
 command -v ionice >/dev/null 2>&1 && prefix+=(ionice -c3)
 if [ "${WA_LOW_PRIORITY_DRY:-}" = 1 ]; then
-  printf '%s\n' "${prefix[*]} $*"; printf 'CARGO_BUILD_JOBS=%s WA_FAST_JOBS=%s WA_COMPONENT_BUILD_ROOT=%s\n' "$CARGO_BUILD_JOBS" "$WA_FAST_JOBS" "${WA_COMPONENT_BUILD_ROOT:-}"; exit 0
+  printf '%s\n' "${prefix[*]} $*"; printf 'CARGO_BUILD_JOBS=%s WA_FAST_JOBS=%s WA_COMPONENT_BUILD_ROOT=%s WA_SHIP_BASE_NAME=%s\n' "$CARGO_BUILD_JOBS" "$WA_FAST_JOBS" "${WA_COMPONENT_BUILD_ROOT:-}" "$WA_SHIP_BASE_NAME"; exit 0
 fi
 exec "${prefix[@]}" "$@"

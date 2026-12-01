@@ -8,7 +8,10 @@ printf '%s' "$dry" | grep -q '^nice -n 19' && ok "nice 19" || bad "no nice 19: $
 command -v ionice >/dev/null 2>&1 && { printf '%s' "$dry" | grep -q 'ionice -c3' && ok "idle IO" || bad "no ionice -c3: $dry"; }
 printf '%s' "$dry" | grep -q 'CARGO_BUILD_JOBS=4 WA_FAST_JOBS=4' && ok "builds and runners capped at 4" || bad "caps: $dry"
 dry2=$(env -u WA_COMPONENT_BUILD_ROOT WA_LOW_PRIORITY_DRY=1 bash "$here/scripts/lib/low-priority.sh" true)
-printf '%s' "$dry2" | grep -q 'WA_COMPONENT_BUILD_ROOT=.*-background$' && ok "components build in a root the lease does not lock" || bad "component root: $dry2"
+printf '%s' "$dry2" | grep -q 'WA_COMPONENT_BUILD_ROOT=.*-background ' && ok "components build in a root the lease does not lock" || bad "component root: $dry2"
+dry3=$(env -u WA_SHIP_BASE_NAME WA_LOW_PRIORITY_DRY=1 bash "$here/scripts/lib/low-priority.sh" true)
+printf '%s' "$dry3" | grep -q 'WA_SHIP_BASE_NAME=ship-base-background$' && ok "red rows re-run on main in a base tree the lease does not lock" || bad "base tree: $dry3"
+grep -q 'base_tree="$items/$base_name"' "$here/scripts/ship-check.sh" && ok "ship-check takes its base tree and lock by that name" || bad "ship-check base name"
 n=$(env -u CARGO_BUILD_JOBS bash "$here/scripts/lib/low-priority.sh" bash -c 'echo "$CARGO_BUILD_JOBS $(ps -o ni= -p $$)"')
 [ "$(echo $n)" = "4 19" ] && ok "the command runs at nice 19 with 4 jobs" || bad "ran as: $n"
 bash "$here/scripts/lib/low-priority.sh" bash -c 'sleep 1; :' & p=$!; sleep 0.3

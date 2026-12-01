@@ -25,6 +25,9 @@ while [ $# -gt 0 ]; do case $1 in
 [ -n "$items" ] || items="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || echo /tmp)/wa-factory"
 log=$(mktemp "${TMPDIR:-/tmp}/watchdog-XXXXXX.log")
 setsid "$@" > "$log" 2>&1 < /dev/null & child=$!
+# The group this started goes with this watchdog: a TERM or INT to the watchdog is passed to the whole group (01/12:
+# a worker's ship-check was stopped and its watchdog's setsid'd fast.sh ran on, orphaned, writing to no one).
+trap 'kill -TERM -- "-$child" 2>/dev/null; sleep 2; kill -KILL -- "-$child" 2>/dev/null; rm -f "$log"; exit 143' TERM INT
 tail -n +1 -f --pid="$child" "$log" 2>/dev/null & streamer=$!
 poll=${WA_STALL_POLL_S:-5}
 # <ticks>\t<flock command or empty>: the CPU ticks of every live process under $child, and the first flock among them.

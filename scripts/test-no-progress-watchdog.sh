@@ -26,4 +26,8 @@ ok '[ "$rc" = 4 ] && ! grep -q STALLED "$T/out"' 'CPU in a descendant that made 
 W --name lock-wait --seconds 2 -- bash -c 'flock "'"$T"'/lock" true; exit 3' > "$T/out" 2>&1; rc=$?
 wait $holder
 ok '[ "$rc" = 3 ] && ! grep -q STALLED "$T/out" && grep -q "watchdog: lock-wait waiting on a lock: flock" "$T/out"' 'a silent wait on a named lock is said once and is not a stall'
+# Stopping the watchdog stops the group it started (01/12: an orphaned fast.sh outlived its watchdog).
+WA_STALL_POLL_S=1 bash "$ROOT/scripts/no-progress-watchdog.sh" --items "$T/items" --name stopped --seconds 60 -- bash -c 'sleep 60 & echo $! > "'"$T"'/inner"; wait' > "$T/out" 2>&1 & wpid=$!
+sleep 2; kill -TERM $wpid; wait $wpid; sleep 3
+ok '! kill -0 "$(cat "$T/inner")" 2>/dev/null' 'a TERM to the watchdog stops the group it started'
 echo "no-progress watchdog: $n checks passed"

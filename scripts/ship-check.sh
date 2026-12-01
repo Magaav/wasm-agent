@@ -114,8 +114,11 @@ say "$(wc -l < "$work/failed" | tr -d ' ') failing name(s) here; re-running them
 basecommit=$(git rev-parse "$base") || { say "cannot resolve $base"; exit 1; }
 # ONE STABLE BASE TREE, reused under a lock (30/11): a new worktree path per run is a new cargo target dir, and the
 # measured confirmation of one red row cost 650 s + 1000 s of COLD builds of main. Warm, it is a row's own time.
-base_tree="$items/ship-base"
-exec 8>"$items/ship-base.lock"; flock 8
+# A LOW RUN HAS ITS OWN BASE TREE (01/12: a keystone's door proof waited 13 min on this lock behind a worker's
+# 38-min base run). scripts/lib/low-priority.sh names ship-base-background; the lease holder keeps ship-base.
+base_name="${WA_SHIP_BASE_NAME:-ship-base}"
+base_tree="$items/$base_name"
+exec 8>"$items/$base_name.lock"; flock 8
 if git -C "$base_tree" rev-parse --git-dir >/dev/null 2>&1; then
   git -C "$base_tree" checkout -q --detach --force "$basecommit" 2>/dev/null && git -C "$base_tree" clean -qfd 2>/dev/null \
     || { say "cannot move $base_tree to $base"; exit 1; }
