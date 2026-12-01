@@ -170,7 +170,7 @@ fi
 # The row, alone, at one commit, in one stable tree (warm builds across the bisect).
 tree="$items/health-tree"
 . "$here/scripts/lib/health-row.sh"
-row_at() { # commit section name -> 0 green, 1 red, 2 could not run it (never read as red)
+row_at() { # commit section name -> 0 green, 1 red, 2 could not run it (never read as red), 3 the row is not at that commit
   local t0=$SECONDS rc
   health_row_at "$repo" "$tree" "$work" "$log" "$1" "$2" "$3"; rc=$?
   if [ "$1" = "$tip" ]; then confirm_s=$((confirm_s + SECONDS - t0)); confirm_n=$((confirm_n + 1)); else bisect_s=$((bisect_s + SECONDS - t0)); fi
@@ -187,12 +187,15 @@ while IFS="$(printf '\t')" read -r section name; do
   # the second run is only for a row that was red the first time.
   row_at "$tip" "$section" "$name"; a=$?; b=$a
   [ "$a" = 1 ] && { row_at "$tip" "$section" "$name"; b=$?; }
-  if [ "$a" = 2 ] || [ "$b" = 2 ]; then item unjudged "$name" "health: could not run it alone at ${tip:0:12}"; stuck_on "could not run $name alone at ${tip:0:12} (see health.log)"; continue; fi
+  if [ "$a" -ge 2 ] || [ "$b" -ge 2 ]; then item unjudged "$name" "health: could not run it alone at ${tip:0:12}"; stuck_on "could not run $name alone at ${tip:0:12} (see health.log)"; continue; fi
   if [ "$a" != 1 ] || [ "$b" != 1 ]; then item flaky "$name" "health: red in the full run, alone $a/$b at ${tip:0:12}"; say "$name: flaky (alone $a/$b), not acted on and not blocking green"; flaky_n=$((flaky_n + 1)); continue; fi
   if [ -z "$prev" ] || grep -qxF "$name" "$work/old"; then
     item main-red "$name" "health: red alone at ${tip:0:12}, red in the previous full run"; stuck_on "main red: $name since ${prev:0:12} (red in its full run, red twice alone at ${tip:0:12})"; continue
   fi
   row_at "$prev" "$section" "$name"; g=$?
+  # A row the previous tip does not have is NEW in (prev, tip]: judged on the tip alone, and its red is the landing's
+  # red - the bisect below finds the landing that added it (absent reads as not red).
+  [ "$g" = 3 ] && say "$name: not at ${prev:0:12} - new since then, judged on the tip alone (red twice there)"
   if [ "$g" = 2 ]; then item unjudged "$name" "health: could not run it alone at ${prev:0:12}"; stuck_on "could not run $name alone at ${prev:0:12} (see health.log)"; continue; fi
   if [ "$g" = 1 ]; then item main-red "$name" "health: red alone at ${prev:0:12} too"; stuck_on "main red: $name since ${prev:0:12} (red twice alone at ${tip:0:12}, red alone at ${prev:0:12})"; continue; fi
   blocking=$((blocking + 1))   # a landing broke it: the tip is red until the revert lands

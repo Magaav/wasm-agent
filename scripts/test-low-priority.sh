@@ -12,7 +12,9 @@ printf '%s' "$dry2" | grep -q 'WA_COMPONENT_BUILD_ROOT=.*-background ' && ok "co
 dry3=$(env -u WA_SHIP_BASE_NAME WA_LOW_PRIORITY_DRY=1 bash "$here/scripts/lib/low-priority.sh" true)
 printf '%s' "$dry3" | grep -q 'WA_SHIP_BASE_NAME=ship-base-background$' && ok "red rows re-run on main in a base tree the lease does not lock" || bad "base tree: $dry3"
 grep -q 'base_tree="$items/$base_name"' "$here/scripts/ship-check.sh" && ok "ship-check takes its base tree and lock by that name" || bad "ship-check base name"
-n=$(env -u CARGO_BUILD_JOBS bash "$here/scripts/lib/low-priority.sh" bash -c 'echo "$CARGO_BUILD_JOBS $(ps -o ni= -p $$)"')
+# The nice value from /proc/<pid>/stat (field 19), not ps: under SCHED_IDLE (the health lane, background-lane.sh) ps
+# prints "-" for the nice column though the value is set (measured 01/12: health red "ran as: 4 -" at 83d96465, 5x).
+n=$(env -u CARGO_BUILD_JOBS bash "$here/scripts/lib/low-priority.sh" bash -c 'echo "$CARGO_BUILD_JOBS $(awk "{print \$19}" /proc/$$/stat)"')
 [ "$(echo $n)" = "4 19" ] && ok "the command runs at nice 19 with 4 jobs" || bad "ran as: $n"
 bash "$here/scripts/lib/low-priority.sh" bash -c 'sleep 1; :' & p=$!; sleep 0.3
 case "$(ps -o args= -p $p)" in "bash -c sleep 1; :") ok "exec: the launcher's pid is the command's own" ;; *) bad "pid $p is $(ps -o args= -p $p)" ;; esac
