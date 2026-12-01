@@ -1258,7 +1258,7 @@ try {
     const wId = Number(/#(\d+)[^\n]*waiting/.exec(await waitFor(w, /#(\d+)[^\n]*waiting/, 'the waiter to queue'))[1]);
     // main's queue code moves: the queue's own files, one line different.
     // + sqlite-open.mjs (solo/sqlite-open-helper): the queue's code imports it, so main's snapshot carries it.
-    const files = ['scripts/landing-queue.mjs', 'scripts/lib/landing-queue.mjs', 'scripts/lib/sqlite-lease.mjs', 'scripts/lib/ship-select.mjs', 'scripts/lib/deploy-' + 'gate.mjs', 'scripts/lib/landing-baseline.mjs', 'scripts/lib/sqlite-open.mjs'];
+    const files = ['scripts/landing-queue.mjs', 'scripts/lib/landing-queue.mjs', 'scripts/lib/sqlite-lease.mjs', 'scripts/lib/ship-select.mjs', 'scripts/lib/deploy-' + 'gate.mjs', 'scripts/lib/landing-baseline.mjs', 'scripts/lib/sqlite-open.mjs', 'scripts/lib/door-slots.mjs'];
     const src = path.resolve(path.dirname(CLI), '..');
     for (const f of files) { fs.mkdirSync(path.dirname(path.join(CANONICAL, f)), {recursive: true}); fs.copyFileSync(path.join(src, f), path.join(CANONICAL, f)); }
     fs.appendFileSync(path.join(CANONICAL, 'scripts/landing-queue.mjs'), '\n// fixture: the queue code moved\n');

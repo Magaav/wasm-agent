@@ -343,7 +343,10 @@ async function commandAcquire(options) {
 // origin/main's queue code (never the canonical working tree, which can hold a holder's unpushed candidate), keeping
 // its row (--resume-row: same id, same place).
 const QUEUE_CODE = ['scripts/landing-queue.mjs', 'scripts/lib/landing-queue.mjs', 'scripts/lib/sqlite-lease.mjs',
-  'scripts/lib/ship-select.mjs', 'scripts/lib/deploy-gate.mjs', 'scripts/lib/landing-baseline.mjs'];
+  'scripts/lib/ship-select.mjs', 'scripts/lib/deploy-gate.mjs', 'scripts/lib/landing-baseline.mjs',
+  // door-slots.mjs is the door proof's code (imported): a snapshot without it could not start, and a change to it is
+  // a change to the queue's rules (caught by test-landing-queue's re-exec row, 01/12).
+  'scripts/lib/door-slots.mjs'];
 // sqlite-open.mjs is imported by the queue's code: a snapshot without it could not start (re-exec would die).
 const QUEUE_CODE_EXTRA = ['scripts/gate-lane.mjs', 'scripts/queue.mjs', 'scripts/lib/sqlite-open.mjs'];
 const SELF_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
