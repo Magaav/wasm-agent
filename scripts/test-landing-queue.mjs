@@ -1359,7 +1359,7 @@ try {
       movedLand.status === 0 && /the worker's proof is for [0-9a-f]{12} and the branch has moved since - a commit after a proof voids it/.test(movedOut), movedOut);
     check('...the tree that lands is proven OFF the lease, not on it',
       runsOf(runs2).length === 2 && /door-proof-tree$/.test(runsOf(runs2)[1]) && !runsOf(runs2).some(dir => fs.realpathSync(dir) === fs.realpathSync(CANONICAL)), JSON.stringify(runsOf(runs2)) + movedOut);
-    check('...and the door re-proves it in a base tree of its own (amendment 16:00Z)', JSON.stringify(runsOf(bases2)) === JSON.stringify(['ship-base-work-1', 'ship-base-door']), JSON.stringify(runsOf(bases2)));
+    check('...and the door re-proves it in a base tree of its own (amendment 16:00Z)', JSON.stringify(runsOf(bases2)) === JSON.stringify(['ship-base-work-1', 'ship-base-door-1']), JSON.stringify(runsOf(bases2)));
 
     // (3) MAIN MOVES UNDER A PROOF: only what moved is proven again, in a proof tree, and the landing is still a merge.
     branch('change/prove-upstream', 'docs/prove-upstream.md', '# upstream\n');
