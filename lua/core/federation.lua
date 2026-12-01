@@ -477,17 +477,23 @@ function M.refresh()
   -- below, because that is what lets every surface say "offline since ..." - and a peer that was UNBOUND or
   -- removed from the roster is kept by nothing: it drops out at this refresh, with its names.
   local roster = {}
-  -- AND ONLY FROM A ROSTER THAT WAS READ. A list that names no other node is what a failed rendezvous read,
-  -- an empty fleet and a hermetic test all look like, and none of them is evidence that a peer was removed:
-  -- so a peer is dropped by this refresh only when the read knew at least one peer. `nodes.roster_unreadable`
-  -- says nothing here on purpose - it is about the last roster read of the caller's own module instance.
-  local roster_read = ok and type(list) == 'table' and #list > 1
+  -- AND ONLY FROM A ROSTER THAT READ A PEER. A list that names no other node is what a failed rendezvous
+  -- read, an empty fleet and a hermetic test all look like, and none of them is evidence that a peer was
+  -- removed: so a peer is dropped by this refresh only when the read NAMED at least one peer. (It counted the
+  -- list's own length once, and a caller that names its one peer and nothing else - the local row is the
+  -- reader's own invention, a test's roster need not carry it - then dropped nothing at all: the old names
+  -- outlived the fleet that held them, and a call was answered from a catalogue nobody stood behind.)
+  -- `nodes.roster_unreadable` says nothing here on purpose - it is about the last roster read of the
+  -- caller's own module instance, and this refresh may be handed its roster by a stub.
+  local roster_read = ok and type(list) == 'table'
+  local roster_peers = 0
   for _, node in ipairs(ok and list or {}) do
     if not node.local_node then
       local id = node.node_id or node.id
-      if id ~= nil then roster[tostring(id)] = true end
+      if id ~= nil then roster[tostring(id)] = true; roster_peers = roster_peers + 1 end
     end
   end
+  roster_read = roster_read and roster_peers > 0
   for _, node in ipairs(ok and list or {}) do
     if not node.local_node and node.online ~= false then
       local entry = { name = node.name or node.node_id, node_id = node.node_id or node.id, at = host.now(),
