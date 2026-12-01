@@ -94,11 +94,21 @@ local function contains(haystack, needle, message)
     message .. " (looked for " .. tostring(needle) .. " in " .. tostring(haystack):sub(1, 400) .. ")")
 end
 
+-- A HOST REFUSAL IS NOT AN EMPTY FAILURE (measured 01/12, mission main-health-fixture-and-home). The host
+-- answers {"error": ...} when it refuses the launch itself, with no streams at all - the disk cap is the one
+-- this cost: run on a node whose root was 85.1% full, the fixture's own
+-- `chmod +x scripts/publish-node-binaries.sh ...` was read as build work and refused, and reading only
+-- code/stdout/stderr turned that into "fixture: exec bits failed (1)" with nothing after it, on eight rows,
+-- for a fact about the machine. lua/core/land.lua carries the same rule for a step's command (its 19/11
+-- measurement); this is the fixture's copy, so a refusal can never again be reported as an empty stream.
 local function shell(command, cwd)
   local raw = real_host.exec(command, cwd or "")
   local decoded_ok, decoded = pcall(json.decode, raw)
   if not decoded_ok or type(decoded) ~= "table" then return 1, tostring(raw), "" end
-  return tonumber(decoded.code) or 1, tostring(decoded.stdout or ""), tostring(decoded.stderr or "")
+  local code = tonumber(decoded.code)
+  local out, err = tostring(decoded.stdout or ""), tostring(decoded.stderr or "")
+  if code == nil and decoded.error ~= nil then return 1, out, "host_error: " .. tostring(decoded.error) end
+  return code or 1, out, err
 end
 
 local function must(command, why, cwd)
