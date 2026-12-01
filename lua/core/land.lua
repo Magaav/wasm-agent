@@ -589,7 +589,7 @@ M.GATE_ALWAYS = { "fast", "prompt-docs", "discrimination" }
 -- the checks that are NOT inside the fast path are listed here.
 M.GATE_TRIGGERS = {
   ["codemode-component"] = { "^lua/core/codemode", "^rust/components/codemode", "^rust/wa%-capabilities/src/codemode", "^scripts/codemode", "^scripts/build%-codemode" },
-  ["cargo-codemode"] = { "^lua/core/codemode", "^scripts/gate%-cargo%-codemode", "^rust/components/codemode", "^rust/wa%-capabilities/src/codemode", "^scripts/codemode", "^wit/model/codemode" },
+  ["cargo-codemode"] = { "^lua/core/codemode", "^scripts/gate%-cargo%-codemode", "^rust/components/codemode", "^rust/wa%-capabilities/src/codemode", "^rust/wa%-kernel%-runtime/src/sandbox_host", "^scripts/codemode", "^wit/model/codemode" },
   ["cargo-wa-whatsapp"] = { "^rust/components/wa%-whatsapp", "^rust/wa%-whatsapp%-outbox", "^rust/wa%-whatsapp%-index", "^wit/whatsapp" },
 }
 
