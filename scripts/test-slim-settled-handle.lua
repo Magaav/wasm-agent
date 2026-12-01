@@ -105,9 +105,14 @@ check(#keys(settled) <= 25, 'which is a caller\'s fields, not a record\'s (' .. 
 check(settled.state == 'done', 'the entry says it is done: ' .. tostring(settled.state))
 check(type(settled.op) == 'string' and settled.op ~= '', 'and which handle it is: ' .. tostring(settled.op))
 check(settled.tool == 'bash', 'and which tool answered: ' .. tostring(settled.tool))
+-- WHERE IT RAN IS NOT A RECORD DETAIL ANY MORE (mission remote-bash-runs-in-the-project, point C of the bash
+-- contract): on a peer call the directory is on another machine, so a settled entry that dropped it left the
+-- caller with an exit code and no idea which tree it came from.
+check(type(settled.effective_cwd) == 'string' and type(settled.cwd_source) == 'string',
+  'and where it ran: ' .. tostring(settled.effective_cwd) .. ' (' .. tostring(settled.cwd_source) .. ')')
 check(settled.stdout == 'done\n' and settled.code == 0 and settled.ok == true,
   'the command output arrives: ' .. json.encode(settled):sub(1, 240))
-for _, key in ipairs({ 'timing', 'effective_cwd', 'owner_boot', 'owner', 'session', 'containment',
+for _, key in ipairs({ 'timing', 'owner_boot', 'owner', 'session', 'containment',
     'cpu_priority', 'stdout_path', 'stderr_path', 'process_exit_code', 'output_streams_closed',
     'state_name', 'last_output_elapsed_ms' }) do
   check(settled[key] == nil, 'a record field reached the script: ' .. key)
@@ -151,7 +156,10 @@ check(#outside(row) == 0, 'the announced row is the same allow-listed shape: '
   .. table.concat(outside(row), ','))
 check(row.state == 'done' and row.stdout == 'nobody watched\n' and row.code == 0 and row.ok == true,
   'and it is the answer itself: ' .. json.encode(row):sub(1, 300))
-check(row.timing == nil and row.effective_cwd == nil, 'not the record behind it')
+-- Where it ran is the one launch fact an announced row keeps as well (mission
+-- remote-bash-runs-in-the-project, point C): clocks and ownership stay on the record.
+check(row.timing == nil and row.owner == nil and type(row.effective_cwd) == 'string',
+  'not the record behind it, but where it ran: ' .. tostring(row.effective_cwd))
 check(type(row.result_sha256) == 'string', 'with its retained hash for results.get()')
 
 -- 7. The note built from the COMMAND survives the handle (parity with the direct path): the command text
@@ -180,7 +188,9 @@ check(type(shown) == 'table' and type(shown.result) == 'table',
 local shown_text = json.encode(shown.result)
 check(shown_text:find('timing', 1, true) == nil,
   'the view of a command call carries no operation timing: ' .. shown_text:sub(1, 300))
-check(shown_text:find('effective_cwd', 1, true) == nil, 'nor the launch directory')
+-- The view keeps where the command ran, for the same reason the answer does (mission
+-- remote-bash-runs-in-the-project, point C); the clocks and the record's bookkeeping stay out.
+check(shown_text:find('effective_cwd', 1, true) ~= nil, 'and it says where the command ran: ' .. shown_text:sub(1, 300))
 check(shown_text:find('shown', 1, true) ~= nil, 'and it is the command\'s own answer: ' .. shown_text:sub(1, 300))
 
 -- 9. The fields that say WHY a call never ran, and whether it settled, stay: the mission's own narrowed
