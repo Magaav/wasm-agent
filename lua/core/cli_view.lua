@@ -3436,6 +3436,28 @@ function METHODS:event(event)
     end
     return self:console_event(event)
   end
+  -- A REPLAYED STEP RESETS ITS PARTIAL (mission body-timeout-never-ends-a-run; Victor 01/12: "keep on moving
+  -- seamlessly"). A body that went quiet mid-answer is asked again (agent.lua's body-stall bucket), and the text
+  -- that already streamed must not read as two answers. Whatever it held is written once, the stream is closed,
+  -- and one muted line says the text above is the attempt that was cut off - a terminal cannot unprint what a
+  -- reader has already read, so the mark is what makes the second copy the answer and the first one evidence.
+  -- The blocks of the calls that already ran are NOT touched: they are committed rows, not this stream.
+  if kind == "replay" then
+    local drew = self.dstream ~= nil
+      and ((self.dstream.shown or 0) > 0 or #(self.dstream.buf or "") > (self.dstream.shown or 0))
+    self:delta_reset()
+    self:flow_end()
+    self:commentary_flush()
+    self:model_waiting()
+    if drew then
+      self:clear()
+      self:topic(false)
+      self:line(paint(DOT .. " " .. M.clip(tostring(event.reason
+        or "the provider stopped talking mid-answer"), self.limit)
+        .. " - the text above was cut off; the same question is being asked again", "muted", self.live))
+    end
+    return
+  end
   if kind == "status" then
     local text = tostring(event.text or "")
     if text == "thinking" or text == "model" then

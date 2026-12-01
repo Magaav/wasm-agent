@@ -3366,6 +3366,12 @@ function M:run_body(text, images)
         waited = waited + 250
       end
       if stop then ok, result = false, stop break end
+      -- A SECOND COPY OF THE SAME ANSWER IS NOT A SECOND ANSWER: the view closes the partial it already
+      -- streamed and marks it, so the reader is not handed the same text twice as if it were new
+      -- (cli_view, event "replay"). The blocks of the calls that ran stay where they are.
+      if not ok and provider.is_body_timeout(tostring(result)) then
+        self.emit({ type = "replay", reason = "the provider went quiet mid-answer" })
+      end
       call_opts.attempt = (call_opts.attempt or 1) + 1
       ok, result = pcall(provider.complete_with, self.model, messages, tool_list, self.stream, call_opts)
       -- A later attempt that also reports a dead link keeps the patient policy (and the budget):
