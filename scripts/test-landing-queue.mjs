@@ -974,15 +974,30 @@ try {
     check('...and the phases row counts the checks it spent', Boolean(ph), JSON.stringify(ph));
   }
   // THE BOUND MUST NOT MEASURE LOAD (law 7, Fable 01/12): past the bound with load1 at or above the overrun load, the
-  // run goes on to twice the bound, lands, and the row says it was slow under load.
+  // run goes on one bound at a time while it prints, lands, and the row says it was slow under load. A HOLDER IS
+  // STOPPED FOR NO PROGRESS, NEVER FOR ELAPSED TIME (Fable 01/12: #297 was stopped at 2x900 s under load 23, printing).
   {
     for (let i = 0; i < 90 && qJson(['status']).verdict !== 'free'; i++) await new Promise(r => setTimeout(r, 1000));
     git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
     branch('change/slow-under-load', 'scripts/slow-under-load.sh', 'echo s\n');
     const r = q(['land', '--branch', 'change/slow-under-load', '--owner', SESSION, '--checks', 'sleep 5; echo done'], {env: {WA_LANDING_CHECKS_BOUND: '3', WA_LANDING_OVERRUN_LOAD: '0'}});
     const o = r.stdout + r.stderr;
-    check('a run past its bound under load goes on to twice the bound and lands', r.status === 0 && /slow under load [0-9.]+: past the 3s bound, allowed to 6s/.test(o), o);
+    check('a run past its bound under load goes on and lands', r.status === 0 && /slow under load [0-9.]+: past the 3s bound [0-9]+ time\(s\); it went on while it made progress/.test(o), o);
     check('...and the row records it (json)', qJson(['history', '--limit', '20']).some(e => e.action === 'slow-under-load' && /"bound":3/.test(e.detail || '')));
+    // Past TWICE the bound, still printing: it goes on and lands (the old rule stopped it at 2x).
+    for (let i = 0; i < 90 && qJson(['status']).verdict !== 'free'; i++) await new Promise(r => setTimeout(r, 1000));
+    git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+    branch('change/slow-and-printing', 'scripts/slow-and-printing.sh', 'echo p\n');
+    const p = q(['land', '--branch', 'change/slow-and-printing', '--owner', SESSION, '--checks', 'for i in 1 2 3 4 5; do echo row $i; sleep 2; done'], {env: {WA_LANDING_CHECKS_BOUND: '3', WA_LANDING_OVERRUN_LOAD: '0'}});
+    const po = p.stdout + p.stderr;
+    check('a run past twice its bound under load that is still printing is not stopped: it lands', p.status === 0 && /past the 3s bound [2-9] time\(s\); it went on/.test(po), po);
+    // Past the bound under load with NO output since the last look: no progress, stopped.
+    for (let i = 0; i < 90 && qJson(['status']).verdict !== 'free'; i++) await new Promise(r => setTimeout(r, 1000));
+    git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+    branch('change/slow-and-silent', 'scripts/slow-and-silent.sh', 'echo q\n');
+    const n = q(['land', '--branch', 'change/slow-and-silent', '--owner', SESSION, '--checks', 'echo start; sleep 14; echo late'], {env: {WA_LANDING_CHECKS_BOUND: '3', WA_LANDING_OVERRUN_LOAD: '0', WA_STALL_S: '4', WA_STALL_POLL_S: '1'}});
+    const no = n.stdout + n.stderr;
+    check('a run under load with no progress (no output, no CPU) is stopped by the no-progress watchdog, as an overrun', n.status !== 0 && /checks_overrun: the checks made no progress/.test(no), no);
   }
   // THE LEASE MUST NEVER IDLE WHILE SHIPS WAIT (Fable 01/12): the board says how long it has been free with ships waiting.
   {
