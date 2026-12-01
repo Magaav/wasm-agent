@@ -10,8 +10,8 @@ path's pool, measured three times (and 16.2-20.3 s / 18.2-23.1 s per row-start a
 came from took **535 s**. What made it 535 s was not the arrangement of the checks: it was seven refused `release`
 calls, which cost 420 s of the 535.
 
-No amendment arrived while I worked (nothing was appended to `brief.md`), so there is nothing to act on and
-nothing to name as declined.
+One amendment arrived while I worked, at 2026-12-01T15:28:40Z (the merge onto origin/main): section 6 is what I did
+about it. No amendment was declined.
 
 ## 1. Measured first: where the 535 s goes
 
@@ -214,8 +214,9 @@ That run is what found the detached-run hole in section 2: the seven rows report
 their checks ran on, and fast.sh logged one of them as `LEAK pid ... outlived its row and is stopped`. **That run's
 "ok" for those seven rows is therefore not evidence** - the fix for it is committed after it, and the rows were then
 verified in the row's own shape (a session ancestor) as section 2 records: real durations, exit 0, and a deliberate
-red exiting 1. A second full narrowed run on the fixed code was not made (368 s of it is the other subjects' rows,
-which this change does not touch); the row shape is the same shape, and it is what was measured.
+red exiting 1. The amendment's run after the merge (section 6) is the second narrowed run on the fixed code, and it
+reports those same rows in real seconds inside the runner (3-22 s) with no `LEAK` line, which is that fix seen at
+the door.
 
 **Not run**: the whole suite. The factory runs it.
 
@@ -239,6 +240,58 @@ the flaky case the section above fixes, three runs of the train row after that f
 check was skipped. The one red in the session was my own sabotage run, made to prove a detached failure still exits 1. The machine was heavily
 loaded by other sessions' fast paths throughout (1-minute load 4.8-19.9), which is why the measurement table carries
 the load of every run.
+
+## 6. Amendment 2026-12-01T15:28:40Z: the merge onto origin/main (a5419d9d0)
+
+The planner amended this mission: the queue refused the branch with `merge_conflict in scripts/test-landing-queue.mjs`
+against `origin/main` a5419d9d084b, and asked for the merge, a resolution that keeps both sides' intent, the narrow plan
+re-run, a commit, and this account. That is what this section is.
+
+**What conflicted, and why it looked so large.** The conflict was structural, not semantic. `git diff ca7dfc9a9
+origin/main -- scripts/test-landing-queue.mjs` is six insertions and four deletions in three places - other landings'
+work on the same file today, all of it in the ship and re-exec cases. My branch had meanwhile moved 177 of the file's
+202 checks into six other rows, leaving 25 checks there, so git had no common text to align: it produced one 571-line
+hunk (the whole of main's version against my quarter of it).
+
+**How I resolved it.** I kept my side of that file - it is the lease part, and main's other 177 checks are the six rows
+my branch already carries - and put each of main's three changes where the case it changes now lives:
+
+| main's change (a5419d9d0 and the landings before it) | where it went |
+|---|---|
+| the slow-narrow case's `...one on-lease run (stopped), one door run, nothing after`: `!/(offlease\|static\|door-proof)-tree$/` and `/door-proof-tree$/.test(ran2[1])` | `scripts/test-landing-queue-ship.mjs` (that case's row) |
+| the landing-path ship case: `/door-proof-tree$/.test(ranIn[0])`, plus its comment ("Moved again by solo/sqlite-open-helper: the proof runs in its own door-proof-tree, after the static tree is released") | `scripts/test-landing-queue-ship.mjs` |
+| the re-exec case's `files` list gains `scripts/lib/sqlite-open.mjs`, with its comment | `scripts/test-landing-queue-lane.mjs` (that case's row) |
+
+Each of main's changed lines is in the tree now, byte for byte (`grep -n 'door-proof\|sqlite-open.mjs'` over the seven
+files shows all four lines; `scripts/lib/sqlite-open.mjs` arrived with the merge, and the queue's `QUEUE_CODE_EXTRA`
+names it as main wrote it). **Nothing was dropped or duplicated by the resolution**: the count script still answers
+`check() call sites: before 200 after 200, dropped 0, added 0, identical multisets: true` against the pre-split file,
+and the two rows the resolution touched ran green on the merged tree - `landing queue (ship): 16 checks passed in 23s`,
+`landing queue (lane): 53 checks passed in 11s`.
+
+**The plan after the merge**: `bash scripts/ship-check.sh --plan` answers `an unaccounted change: every row and check
+runs (*)` / `plan full`, for the same reason as before the merge and not because of it - `scripts/reach-exceptions.tsv`
+is matched by no rule in the rows map (section 5). The merge did not change that, so I ran the same narrow equivalent:
+`scripts/required-rows.sh` demands **60** Lua rows for this branch's paths now (71 of 459 after the core rows are added)
+and `ship-select` derives **66** check rows, and the run is:
+
+```
+fast: landing-queue ok (3263ms)          fast: landing-queue-delta ok (4685ms)
+fast: landing-queue-recovery ok (10706ms) fast: landing-queue-deploy ok (4068ms)
+fast: landing-queue-ship ok (22261ms)     fast: landing-queue-train ok (14016ms)
+fast: landing-queue-lane ok (16330ms)
+fast result ok (138 checks, 0 failed, 0 skipped)
+fast path ok (138 checks, 0 skipped, 643s)
+fast-exit=0
+```
+
+Two things in that output matter beyond the green: the seven rows now report **real seconds in the runner**
+(3-22 s) where the earlier run reported 44-52 ms - the detached-run fix from section 2, seen at the door - and
+there is **no `LEAK` line** in the log, where the earlier run had one. The 643 s is the run, not this change:
+it rebuilt the binary and the components for the merged tree and ran 66 other subjects' rows at 1-minute load
+11-24. The two named skips it prints are inside other subjects' rows (`test-cli-view.lua` without the model-limits
+fixture, `test-exec-timeout.lua` whose child could not run under that load); no row was skipped. As before, the
+one file's edit was set aside for the length of the run and restored before committing (the commit carries it).
 
 ## Appendix: all 202 checks
 
