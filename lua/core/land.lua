@@ -2846,7 +2846,7 @@ impl.gate = function(run, options)
   -- THE WAIVED CHECKS, asked again here so a resumed gate (the waiver is a start key) records the same evidence.
   local waived = nil
   if run.journal and run.journal.release and options.waive then
-    local good, answer = M.waive_check(options)
+    local good, answer = M.waive_check(options, M.check_names(M.gate_checks(run, options)))
     if not good then return false, { error = answer.error, detail = answer.observed, observed = answer.observed, next = answer.next } end
     waived = answer
     run.journal.gate_waived = answer.list
@@ -6539,8 +6539,15 @@ end
 -- <options> -> true, { by = {name -> {name, path, sha256, reason}}, list, text } | false, {error, observed, next}.
 -- A WAIVER IS A RECORD, NOT A SKIP (Fable 01/12, law 9): release only; a reason; every entry <check>=<file> whose
 -- file exists and is non-empty, its sha256 taken now. A waiver with no evidence is a refusal by name.
-function M.waive_check(options)
+function M.waive_check(options, check_names)
   local function refuse(err, observed, nxt) return false, { error = err, observed = observed, next = nxt } end
+  -- THE CHECKS A WAIVER MAY NAME: this run's gate checks when the gate asks, else every check the gate can run.
+  local known, known_list = {}, {}
+  if type(check_names) ~= "table" then
+    check_names = {}
+    for _, check in ipairs(M.DEFAULT_CHECKS or {}) do check_names[#check_names + 1] = check.name end
+  end
+  for _, name in ipairs(check_names) do known[tostring(name)] = true; known_list[#known_list + 1] = tostring(name) end
   if not options.release then
     return refuse("waive_not_release", "--waive is for a release cut only", "wa release cut --waive <check>=<evidence file> --waive-reason <text>")
   end
@@ -6558,6 +6565,14 @@ function M.waive_check(options)
     local name, path = tostring(entry):match("^([%w%-%._]+)=(.+)$")
     if not name then
       return refuse("waive_malformed", "--waive " .. tostring(entry) .. " is not <check>=<evidence file>", "wa release cut --waive cargo-codemode=/path/to/transcript.log")
+    end
+    if name == "fast" then
+      return refuse("waive_not_allowed", "fast is the suite: it is kept from factory health's verdict or run, never waived by hand",
+        "drop --waive fast; a red fast is fixed, or the cut takes a commit health judged green")
+    end
+    if not known[name] then
+      return refuse("waive_unknown_check", name .. " is not one of this run's gate checks (" .. table.concat(known_list, ", ") .. ")",
+        "name the check exactly as the gate does: " .. table.concat(known_list, ", "))
     end
     local text = read(path)
     if not text or text == "" then

@@ -30,6 +30,12 @@ g, a = land.waive_check({ release = true, waive = { "cargo-codemode=" .. evidenc
 local want = land.exec("sha256sum '" .. evidence .. "' | cut -d' ' -f1", "", 30).stdout:gsub("%s+$", "")
 ok(g and a.by["cargo-codemode"] and a.by["cargo-codemode"].sha256 == want, "a waiver with evidence is accepted, with the evidence's sha256", a and (a.error or a.text))
 ok(g and a.text:find("waived: stale filter; evidence " .. evidence, 1, true) ~= nil, "and its text names the reason and the evidence path", a and a.text)
+g, a = land.waive_check({ release = true, waive = { "cargo-codemod=" .. evidence }, waive_reason = "typo" })
+ok(not g and a.error == "waive_unknown_check" and a.observed:find("cargo-codemode", 1, true) ~= nil, "a name that is not a gate check is refused by name, with the list", a and a.observed)
+g, a = land.waive_check({ release = true, waive = { "cargo-codemode=" .. evidence }, waive_reason = "x" }, { "fast", "prompt-docs" })
+ok(not g and a.error == "waive_unknown_check", "the gate's own list decides: a check this run does not have is refused", a and a.error)
+g, a = land.waive_check({ release = true, waive = { "fast=" .. evidence }, waive_reason = "x" })
+ok(not g and a.error == "waive_not_allowed", "fast is never waived by hand: kept from health or run", a and a.error)
 -- The gate RECORDS it: the row is WAIVED, not ok-and-run, not kept; the report says WAIVED.
 local src = io.open("lua/core/land.lua"):read("a")
 ok(src:find('"waive", "waive_reason" }', 1, true) ~= nil, "the waiver is a start key, so a resumed cut keeps it")
