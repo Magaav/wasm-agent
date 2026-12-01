@@ -1394,8 +1394,10 @@ async function offLeaseProof(options, {canonical, dir, db, owner}) {
     const env = {...checksEnvironment(canonical), WA_SHIP_BASE: base};
     const plan = spawnSync('bash', ['scripts/ship-check.sh', '--plan'], {cwd: tree, encoding: 'utf8', env});
     const planLine = String(plan.stdout || '').split('\n').find(l => l.startsWith('plan ')) || '';
-    if (!forced && !planLine.startsWith('plan full')) { say(`off the lease: ${options.branch} ${planLine || 'has no plan'} - it runs on the lease`); return {action: 'narrow', plan: planLine}; }
-    say(`off the lease: ${options.branch}@${tip.slice(0, 12)} ${forced ? 'ran past the holder bound on the lease' : 'reaches the WHOLE suite'}; running it on ${merged.slice(0, 12)} (origin/main ${base.slice(0, 12)} + the branch) in ${tree}, before it queues`);
+    // A landing-path ship rides alone and holds the lease, so it arrives PROVEN, whatever its plan (Fable 01/12, #262).
+    const alone = touchesTrainAlone(canonical, base, options.branch);
+    if (!forced && !alone && !planLine.startsWith('plan full')) { say(`off the lease: ${options.branch} ${planLine || 'has no plan'} - it runs on the lease`); return {action: 'narrow', plan: planLine}; }
+    say(`off the lease: ${options.branch}@${tip.slice(0, 12)} ${forced ? 'ran past the holder bound on the lease' : alone ? 'touches the landing path (it rides alone, so it arrives proven)' : 'reaches the WHOLE suite'}; running it on ${merged.slice(0, 12)} (origin/main ${base.slice(0, 12)} + the branch) in ${tree}, before it queues`);
     const started = Date.now();
     const log = path.join(dir, `offlease-${tip.slice(0, 12)}.log`);
     const captured = await captureCommand({cwd: tree, command: `nice -n 10 ${SHIP_CHECK}`, env, log});
