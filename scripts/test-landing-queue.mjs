@@ -353,8 +353,21 @@ function deadMergeRecovery() {
     return git(CANONICAL, 'rev-parse', 'HEAD').trim();
   };
   const before = git(ORIGIN, 'rev-parse', 'refs/heads/main').trim();
+  // ONLY A DECIDED MERGE IS FINISHED (Fable 01/12; this case moved by that rule - until then a merge with no row at
+  // all was pushed here). A holder that recorded push-decided for exactly its merge and then died: its row is held
+  // by an acquire that has exited (reclaimed at the next pass), and the decision row is written as commandLand does.
+  const decidedGrant = q(['acquire', '--branch', 'change/dead-lander', '--owner', SESSION, '--no-wait']);
+  const decidedId = Number((/#(\d+)/.exec(decidedGrant.stdout) || [])[1]);
   const merged = made('change/dead-lander');
-  check('the fixture has an unpushed landing merge and no holder', merged !== before && qJson(['status']).holder === null);
+  {
+    const qdb = new DatabaseSync(path.join(CANONICAL, '.git', 'wa-landing-queue', 'queue.sqlite'));
+    qdb.prepare("INSERT INTO log(at,queue_id,action,detail) VALUES(?,?,'push-decided',?)").run(Math.floor(Date.now() / 1000), decidedId, merged);
+    // What reclaimPass writes for a holder whose lease is gone (the fixture's row never held one: --no-wait).
+    qdb.prepare("UPDATE queue SET state='reclaimed', reason='fixture: holder pid gone after its push decision' WHERE id=?").run(decidedId);
+    qdb.close();
+  }
+  check('the fixture has a decided, unpushed landing merge and no live holder', Boolean(decidedId) && merged !== before && qJson(['status']).holder === null,
+    decidedGrant.stdout + decidedGrant.stderr);
   const reported = qJson(['status']);
   check('status reports the unpushed merge without touching it',
     reported.recovery && reported.recovery.action === 'would_push' && reported.recovery.branch === 'change/dead-lander',
@@ -366,6 +379,15 @@ function deadMergeRecovery() {
   const history = q(['history', '--limit', '20']);
   check('the recovery is recorded with the reason and the commit',
     /recovered: finished the push of a dead holder's landing merge: change\/dead-lander at [0-9a-f]{12}/.test(history.stdout), history.stdout);
+
+  // A merge no landing row names was decided by nobody: rolled back and kept, never pushed (Fable 01/12).
+  const nobodyBefore = git(ORIGIN, 'rev-parse', 'refs/heads/main').trim();
+  const orphan = made('change/nobody-decided');
+  const orphanAcq = q(['acquire', '--branch', 'change/after-nobody', '--owner', SESSION, '--no-wait']);
+  check('a merge nobody decided is rolled back, not pushed', git(ORIGIN, 'rev-parse', 'refs/heads/main').trim() === nobodyBefore
+    && /rolled back a dead holder's unpushed landing merge change\/nobody-decided/.test(orphanAcq.stdout), orphanAcq.stdout + orphanAcq.stderr);
+  check('...and kept on its rescue ref', git(CANONICAL, 'rev-parse', `refs/wa/recovered/${orphan.slice(0, 12)}`).trim() === orphan);
+  git(CANONICAL, 'checkout', '-q', 'main');
 
   // The same residue, a push that cannot be made: roll back and keep the commit reachable.
   const rolled = made('change/dead-unpushed');
@@ -788,6 +810,96 @@ try {
     check('the dry run merged and pushed nothing',
       git(CANONICAL, 'rev-parse', 'HEAD').trim() === headBefore && git(ORIGIN, 'rev-parse', 'refs/heads/main').trim() === headBefore);
     git(CANONICAL, 'worktree', 'remove', '--force', workerTree);
+  }
+  // A REFUSED LANDING NEVER REACHES MAIN (Fable 01/12; red before the fix). Measured 30/11: #219 held the lease and was
+  // in its checks; #220's ENQUEUE ran the dead-holder recovery, which pushed #219's merge; #219 was refused, and #220
+  // landed on top of it. Here: A merges and waits in its checks, B enqueues meanwhile, A is refused, B lands - and
+  // origin/main never contains A's merge.
+  {
+    branch('change/refused-a', 'lua/core/refused_a.lua', 'return "a"\n');
+    const goA = path.join(WORK, 'go-a');
+    const checksA = `if [ -f lua/core/refused_a.lua ]; then while [ ! -f ${goA} ]; do sleep 0.2; done; echo "FAIL fixture-a (exit 1): a contract check only A fails"; exit 1; fi; echo fixture-checks-ran`;
+    const originBeforeA = git(ORIGIN, 'rev-parse', 'refs/heads/main').trim();
+    const landerA = lander(['land', '--branch', 'change/refused-a', '--owner', SESSION, '--checks', checksA]);
+    const outA = await waitFor(landerA, /merged change\/refused-a into main at ([0-9a-f]{12})/, 'A to merge and start its checks', 60000);
+    const mergeA = git(CANONICAL, 'rev-parse', /merged change\/refused-a into main at ([0-9a-f]{12})/.exec(outA)[1]).trim();
+    // B is cut from origin/main (the 30/11 case: #220's branch was its own worktree's, off origin/main).
+    git(CANONICAL, 'fetch', '-q', 'origin');
+    git(CANONICAL, 'branch', 'change/after-a', 'origin/main');
+    {
+      const wt = path.join(WORK, 'after-a-wt');
+      git(CANONICAL, 'worktree', 'add', '-q', wt, 'change/after-a');
+      fs.writeFileSync(path.join(wt, 'docs/after-a.md'), '# after a\n');
+      git(wt, 'add', '-A'); git(wt, 'commit', '-q', '-m', 'change/after-a: a change');
+      git(CANONICAL, 'worktree', 'remove', '--force', wt);
+    }
+    // B2 is cut from the canonical main WHILE A HOLDS IT: it carries A's unvetted merge.
+    branch('change/rides-on-a', 'docs/rides-on-a.md', '# rides on a\n');
+    const landerB = lander(['land', '--branch', 'change/after-a', '--owner', SESSION, '--checks', 'echo fixture-checks-ran']);
+    await waitFor(landerB, /enqueued/, 'B to enqueue while A is in its checks');
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    const originDuringA = git(ORIGIN, 'rev-parse', 'refs/heads/main').trim();
+    fs.writeFileSync(goA, 'go\n'); // release A before judging, so a red here never leaves A waiting forever
+    check('B\'s enqueue does not push A\'s merge while A\'s checks run', originDuringA === originBeforeA,
+      `origin/main is ${originDuringA}, A's merge is ${mergeA}`);
+    await landerA.ended;
+    check('A is refused by its checks', landerA.code === 75 && /checks_failed/.test(landerA.out), `code ${landerA.code}: ${landerA.out.slice(-1500)}`);
+    check('...and its refusal proves the rollback', /rolled back to [0-9a-f]{12} \(HEAD == [0-9a-f]{12}, proven\)/.test(landerA.out), landerA.out);
+    await landerB.ended;
+    check('B is granted and lands', landerB.code === 0, landerB.out);
+    const mainAfter = git(ORIGIN, 'rev-parse', 'refs/heads/main').trim();
+    check('B\'s pushed history does not contain A\'s merge',
+      spawnSync('git', ['-C', CANONICAL, 'merge-base', '--is-ancestor', mergeA, mainAfter]).status === 1, `main ${mainAfter} contains ${mergeA}`);
+    check('...and B\'s merge sits directly on the base A started from', git(CANONICAL, 'rev-parse', `${mainAfter}^1`).trim() === originBeforeA);
+    const rides = q(['land', '--branch', 'change/rides-on-a', '--owner', SESSION, '--checks', 'echo fixture-checks-ran']);
+    check('a branch that carries a refused landing\'s merge is refused before its push, by name',
+      rides.status === 75 && /push_range_foreign: the pushed range carries 1 other landing merge/.test(rides.stderr) && rides.stderr.includes(mergeA.slice(0, 12)), rides.stdout + rides.stderr);
+    check('...and origin/main still does not contain A\'s merge',
+      spawnSync('git', ['-C', CANONICAL, 'merge-base', '--is-ancestor', mergeA, git(ORIGIN, 'rev-parse', 'refs/heads/main').trim()]).status === 1);
+    check('...and its rollback is proven', /HEAD == [0-9a-f]{12}, proven/.test(rides.stderr + rides.stdout), rides.stdout + rides.stderr);
+    // BY FACT, NOT ONLY BY SUBJECT (Fable 01/12): the same unlanded merge under a reworded subject. The queue's log knows
+    // every merge it made by sha; the fixture records the reworded commit as A's merge, which is what the log would say
+    // had the queue written that subject itself.
+    const aId = Number((/#(\d+)/.exec(landerA.out) || [])[1]);
+    const parentsA = git(CANONICAL, 'rev-list', '--parents', '-n', '1', mergeA).trim().split(' ').slice(1);
+    const reworded = spawnSync('git', ['-C', CANONICAL, 'commit-tree', `${mergeA}^{tree}`, ...parentsA.flatMap(p => ['-p', p]), '-m', 'tidy docs'],
+      {encoding: 'utf8', env: {...process.env, GIT_AUTHOR_NAME: 'f', GIT_AUTHOR_EMAIL: 'f@x', GIT_COMMITTER_NAME: 'f', GIT_COMMITTER_EMAIL: 'f@x'}}).stdout.trim();
+    const fdb = new DatabaseSync(path.join(CANONICAL, '.git', 'wa-landing-queue', 'queue.sqlite'));
+    fdb.prepare("INSERT INTO log(at, queue_id, action, detail) VALUES (?, ?, 'merged', ?)").run(Math.floor(Date.now() / 1000), aId, reworded);
+    fdb.close();
+    git(CANONICAL, 'branch', '-f', 'change/rides-reworded', reworded);
+    const rides2 = q(['land', '--branch', 'change/rides-reworded', '--owner', SESSION, '--checks', 'echo fixture-checks-ran']);
+    check('a foreign merge with a reworded subject is still refused, by the queue\'s own record',
+      rides2.status === 75 && /push_range_foreign/.test(rides2.stdout + rides2.stderr) && new RegExp(`the queue's merge for #${aId}`).test(rides2.stdout + rides2.stderr), rides2.stdout + rides2.stderr);
+    check('...and origin/main still does not contain it',
+      spawnSync('git', ['-C', CANONICAL, 'merge-base', '--is-ancestor', reworded, git(ORIGIN, 'rev-parse', 'refs/heads/main').trim()]).status === 1);
+  }
+  // A ROW ENDED WHILE IT WAITED IS NEVER GRANTED (Fable 01/12; withdrawing #227 by hand showed it: the waiter left its
+  // loop and took the lease). A holder keeps the lease; two landers wait; the first one's row is withdrawn from outside.
+  // When the holder releases, the withdrawn lander exits naming its state, the NEXT waiter is granted and lands, and the
+  // withdrawn branch never reaches main.
+  {
+    const hold = lander(['acquire', '--branch', 'change/holds', '--owner', SESSION, '--wait-seconds', '60']);
+    const holdId = rowIdOf(await waitFor(hold, /GRANTED/, 'the fixture holder to be granted'));
+    branch('change/withdrawn-waiter', 'docs/withdrawn-waiter.md', '# withdrawn\n');
+    branch('change/next-waiter', 'docs/next-waiter.md', '# next\n');
+    const waiter = lander(['land', '--branch', 'change/withdrawn-waiter', '--owner', SESSION, '--checks', 'echo fixture-checks-ran']);
+    const waited = await waitFor(waiter, /#(\d+)[^\n]*waiting/, 'the first waiter to queue behind the holder');
+    const waiterId = Number(/#(\d+)[^\n]*waiting/.exec(waited)[1]);
+    const next = lander(['land', '--branch', 'change/next-waiter', '--owner', SESSION, '--checks', 'echo fixture-checks-ran']);
+    await waitFor(next, /#(\d+)[^\n]*waiting/, 'the second waiter to queue');
+    const wdb = new DatabaseSync(path.join(CANONICAL, '.git', 'wa-landing-queue', 'queue.sqlite'));
+    wdb.prepare("UPDATE queue SET state='withdrawn', reason='fixture: withdrawn from outside' WHERE id=?").run(waiterId);
+    wdb.close();
+    q(['release', '--id', String(holdId), '--result', 'abandoned', '--evidence', 'fixture holder done']);
+    await waiter.ended;
+    check('a waiter whose row was withdrawn exits naming the state, without the lease',
+      waiter.code === 75 && /ended while waiting: withdrawn/.test(waiter.out) && !/merged change\/withdrawn-waiter/.test(waiter.out), waiter.out);
+    await next.ended;
+    check('...the next waiter is granted and lands', next.code === 0, next.out);
+    check('...and the withdrawn branch never merges into main',
+      spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:docs/withdrawn-waiter.md']).status !== 0
+        && spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:docs/next-waiter.md']).status === 0);
   }
   // A GATE THAT CANNOT BE RUN IS UNKNOWN, NOT A DRIFTING PIN (28/11). The gate is executed from the CANONICAL
 // checkout (landing-queue.mjs runs `bash <canonical>/scripts/landing-component-gate.sh`), so the case is a
