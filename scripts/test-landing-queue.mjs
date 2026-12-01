@@ -1147,6 +1147,57 @@ try {
     const ranIn = fs.existsSync(runs) ? fs.readFileSync(runs, 'utf8').trim().split('\n') : [];
     check('a narrow ship that touches the landing path is proven off the lease before it queues', r.status === 0 && /touches the landing path/.test(r.stdout + r.stderr) && ranIn.length === 1 && /offlease-tree$/.test(ranIn[0]), r.stdout + r.stderr + JSON.stringify(ranIn));
   }
+  // THE PLAN BEFORE THE LEASE (Fable 01/12: four narrow ships waited behind one whole-suite proof). With the off-lease
+  // tree's lease held by someone else, a narrow ship still learns its plan at the door and queues at once.
+  {
+    for (let i = 0; i < 90 && qJson(['status']).verdict !== 'free'; i++) await new Promise(r => setTimeout(r, 1000));
+    git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+    const items = path.join(CANONICAL, '.git', 'wa-factory');
+    fs.mkdirSync(path.join(items, 'leases'), {recursive: true});
+    const leaseLib = path.join(path.dirname(CLI), 'lib', 'sqlite-lease.mjs');
+    const holder = spawn(process.execPath, ['-e', `import(${JSON.stringify(leaseLib)}).then(m => { m.holdLease(${JSON.stringify(items)}, 'offlease-tree'); console.log('held'); setInterval(() => {}, 1000); })`], {stdio: ['ignore', 'pipe', 'inherit']});
+    await new Promise(r => holder.stdout.once('data', r));
+    try {
+      branch('change/narrow-door', 'scripts/narrow-door.sh', 'echo n\n');
+      const started = Date.now();
+      const r = q(['land', '--branch', 'change/narrow-door', '--owner', SESSION], {env: {STUB_PLAN: 'narrow 1 row(s)'}});
+      check('a narrow ship learns its plan at the door and never waits for the off-lease tree', r.status === 0 && /learned at the door/.test(r.stdout + r.stderr) && Date.now() - started < 60000, r.stdout + r.stderr);
+    } finally { holder.kill('SIGKILL'); }
+  }
+  // THE OFF-LEASE LINE (Fable 01/12): with the first tree busy and nothing heavy beside it, a whole-suite ship takes the
+  // SECOND tree; with both busy, the line is class order - a speed ship that came later is proven before a feature.
+  {
+    for (let i = 0; i < 90 && qJson(['status']).verdict !== 'free'; i++) await new Promise(r => setTimeout(r, 1000));
+    git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+    const items = path.join(CANONICAL, '.git', 'wa-factory');
+    fs.mkdirSync(path.join(items, 'leases'), {recursive: true});
+    const leaseLib = path.join(path.dirname(CLI), 'lib', 'sqlite-lease.mjs');
+    const holdSlot = name => { const h = spawn(process.execPath, ['-e', `import(${JSON.stringify(leaseLib)}).then(m => { m.holdLease(${JSON.stringify(items)}, ${JSON.stringify(name)}); console.log('held'); setInterval(() => {}, 1000); })`], {stdio: ['ignore', 'pipe', 'inherit']}); return new Promise(r => h.stdout.once('data', () => r(h))); };
+    const runs = path.join(WORK, 'slot-runs');
+    const h1 = await holdSlot('offlease-tree');
+    try {
+      branch('change/slot-two', 'scripts/slot-two.sh', 'echo s\n');
+      const r = q(['land', '--branch', 'change/slot-two', '--owner', SESSION], {env: {STUB_SHIP_RUNS: runs, STUB_PLAN: 'full'}});
+      const ran = fs.existsSync(runs) ? fs.readFileSync(runs, 'utf8').trim().split('\n') : [];
+      check('a whole-suite ship takes the second off-lease tree while the first is busy', r.status === 0 && ran.some(d => /offlease-tree-2$/.test(d)), r.stdout + r.stderr + JSON.stringify(ran));
+      const h2 = await holdSlot('offlease-tree-2');
+      try {
+        git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+        branch('change/line-feature', 'scripts/line-feature.sh', 'echo f\n');
+        branch('change/line-speed', 'scripts/line-speed.sh', 'echo s\n');
+        const lf = lander(['land', '--branch', 'change/line-feature', '--owner', SESSION], {STUB_SHIP_RUNS: runs, STUB_PLAN: 'full'});
+        await waitFor(lf, /waits for an off-lease tree/, 'the feature to wait for a tree');
+        const ls = lander(['land', '--branch', 'change/line-speed', '--class', 'speed', '--owner', SESSION], {STUB_SHIP_RUNS: runs, STUB_PLAN: 'full'});
+        await waitFor(ls, /waits for an off-lease tree/, 'the speed ship to wait for a tree');
+        h2.kill('SIGKILL');
+        await ls.ended; await lf.ended;
+        const proven = qJson(['history', '--limit', '80']).filter(e => e.action === 'offlease-proven').map(e => JSON.parse(e.detail).branch);
+        const iS = proven.indexOf('change/line-speed'), iF = proven.indexOf('change/line-feature');
+        // history is newest first: the speed ship was proven first, so it sits LATER in this list
+        check('...and the off-lease line is class order: the later speed ship is proven before the earlier feature', iS >= 0 && iF >= 0 && iS > iF && ls.code === 0 && lf.code === 0, JSON.stringify(proven) + ls.out + lf.out);
+      } finally { h2.kill('SIGKILL'); }
+    } finally { h1.kill('SIGKILL'); }
+  }
   // STATIC FACTS AT THE DOOR (Fable 01/12: #242 held the lease 1944 s to learn orphan-tests). A branch that fails a
   // static check is refused BEFORE it queues; with the door off, the lease runs the static checks FIRST, before the
   // suite ever starts.
