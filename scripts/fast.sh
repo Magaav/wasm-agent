@@ -1313,6 +1313,9 @@ check release-fetch bash scripts/test-release-fetch.sh
 # Deploy deploys a proven artifact (Fable 30/11): --commit, refusal naming the newest proven, forward only, ancestry
 # before source_pin_stale.
 check deploy-proven-target bash scripts/test-deploy-proven-target.sh
+# A deploy installs main commits only - origin/main or a wa.deployRemote main - and a detached tree off every main is
+# refused by name before anything is built (30/11: red since 62c3c064b/06499e5f6 moved what the control stops at).
+check deploy-on-main bash scripts/test-deploy-on-main.sh
 # THE UPGRADE FROM THE LAST RELEASE (Fable 24/11): a ledger created by v0.1.1's own setup, upgraded by THIS
 # tree, must have a fresh ledger's columns and must dispatch a wake. RED on main: self_wakes missing run_id.
 WA_BIN="$bin" check ledger-upgrade bash scripts/test-ledger-upgrade.sh

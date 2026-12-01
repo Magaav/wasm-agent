@@ -70,6 +70,13 @@ TEST_PATH="/usr/bin:/bin:$GIT_BIN"
 command -v cargo >/dev/null 2>&1 && case "$TEST_PATH" in *"$(dirname "$(command -v cargo)")"*) fail "the fixture PATH would still find cargo" ;; esac
 
 RUN_STATUS=0; RUN_OUT=""; RUN_INSTALL=""
+# WA_RUNTIME_WORKTREE names the runtime tree outright: since 62c3c064b (18/11) the canonical runtime binding preflight
+# runs before the build and needs scripts/runtime-install-binding.mjs, which this two-file fixture does not have. The
+# binding has its own tests; the rules under test here (on main, both mains) run before it either way.
+# PAST THE RULES = stopped at the build step. Since 06499e5f6 (06/11) a deploy first looks for a published binary,
+# so a fixture with no toolchain and no release stops at no_prebuilt_binary* rather than cargo_unavailable; both are
+# the build step, after every rule this file tests.
+past_rules() { grep -qE 'refused\((cargo_unavailable|no_prebuilt_binary[a-z_]*)\)' "$1"; }
 run_deploy() { # label head-sha -> status in RUN_STATUS, output in RUN_OUT
   local label="$1" head="$2" home="$WORK/home-$1" install="$WORK/install-$1"
   mkdir -p "$home" "$install" || fail "cannot stage the private home/install for $label"
@@ -78,7 +85,7 @@ run_deploy() { # label head-sha -> status in RUN_STATUS, output in RUN_OUT
   RUN_OUT="$WORK/out-$label.txt"
   env -u LOCALAPPDATA -u APPDATA -u USERPROFILE -u WA_PORT -u WA_INSTALL_DIR \
     HOME="$home" WASM_AGENT_HOME="$home" PATH="$TEST_PATH" \
-    WA_DEPLOY_ROOT="$TREE" WA_INSTALL_DIR="$install" \
+    WA_DEPLOY_ROOT="$TREE" WA_INSTALL_DIR="$install" WA_RUNTIME_WORKTREE="$TREE" \
     WA_PORT=8977 WA_CLIENT_PORT=8978 TMPDIR="$home/tmp" \
     bash "$DEPLOY" --reason "test-deploy-on-main $label" > "$RUN_OUT" 2>&1
   RUN_STATUS=$?
@@ -100,7 +107,7 @@ ok "the refused deploy installed nothing" "no installed.txt and no binary in $RU
 #    pass by refusing everything.
 run_deploy on-main "$MAIN_SHA"
 grep -q 'is not on origin/main' "$RUN_OUT" && fail "a HEAD equal to origin/main was refused for not being on it"
-grep -q 'refused(cargo_unavailable)' "$RUN_OUT" \
+past_rules "$RUN_OUT" \
   || fail "the control run did not get past the on-main check: $(tail -3 "$RUN_OUT")"
 ok "a HEAD that IS origin/main gets past the check" "it stops later, at refused(cargo_unavailable)"
 
@@ -111,7 +118,7 @@ git -C "$TREE" config wa.deployRemote host
 git -C "$TREE" update-ref refs/remotes/host/main "$FEATURE_SHA" || fail "cannot pin host/main"
 run_deploy host-main "$FEATURE_SHA"
 grep -q "commit [0-9a-f]* is not on " "$RUN_OUT" && fail "a HEAD equal to host/main was refused for not being on main"
-grep -q 'refused(cargo_unavailable)' "$RUN_OUT" \
+past_rules "$RUN_OUT" \
   || fail "a HEAD on host/main did not get past the rules: $(tail -3 "$RUN_OUT")"
 ok "a HEAD that IS the named remote's main (ahead of origin/main) gets past the check" "wa.deployRemote=host"
 run_deploy behind-host "$MAIN_SHA"
