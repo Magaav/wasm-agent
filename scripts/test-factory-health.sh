@@ -18,6 +18,7 @@ cat > "$T/measure" <<'EOF'
 # sha out: x is red where the tree has a file named broken; y is red in the full run once l3 landed (file c).
 f=''; git -C "$REPO" cat-file -e "$1:c" 2>/dev/null && f='{"row":"y","section":"checks"}'
 git -C "$REPO" cat-file -e "$1:broken" 2>/dev/null && f='{"row":"x","section":"lua"}'"${f:+,$f}"
+git -C "$REPO" cat-file -e "$1:broken2" 2>/dev/null && f='{"row":"z","section":"checks"}'"${f:+,$f}"
 printf '{"sha":"%s","failed":[%s]}\n' "$1" "$f" > "$2"
 EOF
 cat > "$T/row" <<'EOF'
@@ -26,10 +27,11 @@ cat > "$T/row" <<'EOF'
 echo "$1 $3 $(git -C "$1" rev-parse HEAD)" >> "$T/row-calls"
 case "$3" in
   x) [ -f "$1/broken" ] && exit 1; exit 0 ;;
+  z) [ -f "$1/broken2" ] && exit 1; exit 0 ;;
   y) c=$(cat "$T/y" 2>/dev/null || echo 0); echo $((c + 1)) > "$T/y"; [ $((c % 2)) = 0 ] && exit 1; exit 0 ;;
 esac
 EOF
-printf '#!/usr/bin/env bash\necho "$1" >> "%s/landed"\n' "$T" > "$T/land"
+printf '#!/usr/bin/env bash\necho "$1" >> "%s/landed"; echo "$2" >> "%s/rejudge"; exit "${WA_T_LAND_RC:-0}"\n' "$T" "$T" > "$T/land"
 chmod +x "$T/measure" "$T/row" "$T/land"
 export WA_BG_LANE=0   # the lane's own checks are below; SCHED_IDLE would starve a test run under load
 export REPO T WA_HEALTH_MEASURE="$T/measure" WA_HEALTH_ROW="$T/row" WA_HEALTH_LAND="$T/land" WA_HEALTH_REPO="$REPO"
@@ -48,6 +50,7 @@ ok '[ "$(cat "$T/landed")" = "factory/revert-${m2:0:12}" ]' 'the revert goes thr
 ok '! git -C "$REPO" cat-file -e "factory/revert-${m2:0:12}:broken" 2>/dev/null && git -C "$REPO" cat-file -e "factory/revert-${m2:0:12}:c"' 'the revert removes only that landing (l3 stays)'
 ok '[ "$(git -C "$REPO" rev-parse "factory/revert-${m2:0:12}^")" = "$tip" ]' 'the revert is a new commit on the tip, never a rewrite'
 ok 'git -C "$REPO" log -1 --format=%an%n%B "factory/revert-${m2:0:12}" | grep -q "first landing on main.s first-parent line"' 'the revert says why, in its message'
+ok 'grep -q "scripts/factory-health-row.sh.* lua x$" "$T/rejudge"' 'the revert is queued with its re-judge: the same row, alone, on the tip at its turn'
 ok 'grep -qP "\tflaky\ty\t" "$ITEMS/items.tsv" && ! grep -q "revert-.*y" "$T/landed"' 'y, mixed alone, is a flaky item and nothing is reverted for it'
 calls=$(grep -c " x " "$T/row-calls")
 ok '[ "$calls" -le 5 ]' "the bisect runs x at most 5 times for 3 landings ($calls)"
@@ -163,4 +166,13 @@ if systemd-run --user --scope --quiet true >/dev/null 2>&1; then
 fi
 ok 'grep -qE "phases: waited [0-9]+s, suite [0-9]+s, confirm [0-9]+s \([0-9]+ alone run\(s\)\), bisect [0-9]+s" "$ITEMS/health.log" && [ -s "$ITEMS/health.phases" ]' 'every verdict says where its time went (waited, suite, confirm, bisect), and keeps it for status'
 ok '! grep -q "WA_FAST_ALONE" "$ROOT/scripts/factory-health.sh" || grep -q "WA_FAST_ALONE=1 WA_FAST_JOBS=1" "$ROOT/scripts/factory-health.sh"' 'a confirmation runs its row alone, without the core rows'
+# A REVERT WITHDRAWN AT ITS TURN (Fable 01/12): the queue answers 4 - the row was green on the tip it would land on.
+# Health records the row as fixed forward, counts no revert, and does not block on it.
+land l4 broken2; m4=$(g rev-parse HEAD)
+WA_T_LAND_RC=4 H
+ok 'grep -qP "\tfixed-forward\tz\trevert of ${m4:0:12} withdrawn at its turn" "$ITEMS/items.tsv"' 'a withdrawn revert is recorded as fixed forward'
+ok '! grep -qP "\treverted\tz\t" "$ITEMS/items.tsv"' '...and never as reverted'
+ok 'grep -q "z: fixed forward" "$ITEMS/health.log"' '...and said'
+ok 'WA_HEALTH_ROW="$T/row" bash "$ROOT/scripts/factory-health-row.sh" --repo "$REPO" lua x "$tip"; [ $? = 1 ]' 'the re-judge answers red where the row is still red'
+ok 'WA_HEALTH_ROW="$T/row" bash "$ROOT/scripts/factory-health-row.sh" --repo "$REPO" lua x "$base"; [ $? = 0 ]' '...and green where it is green'
 echo "factory health: $n checks passed"

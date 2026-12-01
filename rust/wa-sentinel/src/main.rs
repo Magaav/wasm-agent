@@ -86,12 +86,6 @@ mod holders_tests;
 
 mod deploy_protocol;
 mod deploy_bootstrap;
-// The artifact row's door (Fable 30/11): sha only, bounded by the proven pin, the signed artifact, forward-only and
-// the node's own auto policy.
-mod deploy_proven;
-#[cfg(test)]
-#[path = "deploy_proven_tests.rs"]
-mod deploy_proven_tests;
 // One deploy, one report, written on disk before the installer starts and settled by whichever process
 // outlives it: the sentinel's wait on the child, the installer's own result file, or the watchdog.
 mod installer_outcome;
@@ -125,6 +119,8 @@ mod quiet_launch_tests;
 mod intake_tests;
 #[cfg(test)]
 mod queue_tests;
+#[cfg(test)]
+mod foreign_home_tests;
 // Withdrawing a request: the operator's answer to a request that is held and no longer wanted, and the
 // refusal that keeps a claimed one running. A file of its own because it is about the queue's contract.
 #[cfg(test)]
@@ -161,11 +157,6 @@ pub(crate) fn home() -> PathBuf {
         }
     }
     std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("."))
-}
-
-pub(crate) fn paths_json() -> Value {
-    let config = home().join(".wasm-agent");
-    json!({"home": home(), "config": config, "box": config.join("sentinel"), "installed_binary": installed_binary()})
 }
 
 fn config_dir() -> PathBuf {
@@ -209,6 +200,22 @@ fn start_lock_path() -> PathBuf {
 
 fn request_lock_path() -> PathBuf {
     sentinel_dir().join("request.lock")
+}
+
+/// IS THIS STILL MY BOX? (factory law 3, Fable 01/12). MEASURED 01/12 01:28Z: a row started a watcher in a scratch home,
+/// its cleanup removed the home, and the watcher ran on for minutes - every tick's `stop_path()` goes through
+/// `sentinel_dir()`, which RECREATES the box, so a stop file could never be seen and nothing ended it. The watcher
+/// holds its lock file open; when the file at the lock's path is no longer that file (removed, or replaced by a new
+/// box), the box it was started for is gone and the watcher exits - without touching the path, so nothing is recreated.
+pub(crate) fn box_still_mine(lock: &std::fs::File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(held), Ok(now)) = (lock.metadata(), std::fs::metadata(path)) else { return false };
+        held.dev() == now.dev() && held.ino() == now.ino()
+    }
+    #[cfg(not(unix))]
+    { let _ = (lock, path); true }
 }
 
 fn open_lock(path: &Path) -> Result<std::fs::File> {
@@ -452,6 +459,97 @@ pub(crate) fn client_port() -> u16 {
 /// Where the installed binary lives. Not derived from the config directory: the install and the state
 /// are in different places, and guessing wrong made `restart` report "nothing installed at
 /// C:\Users\Victor\wasm-agent\wa.exe" - a path that never existed.
+// A SENTINEL ACTS ONLY ON THE HOME WHOSE SENTINEL IT IS (Fable 01/12). MEASURED 30/11 23:14Z and 23:15Z: a scratch
+// install's copy of this binary, run as `<scratch>/install/wa-sentinel stop` from a shell whose HOME was the
+// operator's, resolved the LIVE home - it wrote the live stop file and asked the live unit manager to stop
+// wa-sentinel.service, and the live sentinel stayed down for two hours.
+//
+// THE HOME SAYS WHO ITS SENTINEL IS, NOT THE CALLER'S ENVIRONMENT (Fable's read): the box records its owner,
+// <home>/.wasm-agent/sentinel/owner = the canonical path of the sentinel that serves this home. It is written by the
+// installer (deploy.sh, named) and by the first place-ruled call of a home that has none. WA_INSTALL_DIR never
+// overrides it - a scratch script that exports WA_INSTALL_DIR=<scratch install> with the operator's HOME is exactly
+// the incident with one more variable set. Bytes cannot decide either (the scratch copy was a byte copy).
+//   * a recorded owner: only that binary, or the binary the sentinel unit's ExecStart names (the node runs
+//     /usr/local/bin/wa-sentinel beside ~/.local/bin's copy), may run a place-ruled verb;
+//   * no record (migration): the home is claimed by the sentinel its unit names, else by <home>/.local/bin's - never
+//     by whoever calls first with an env var; a refused caller writes nothing, not even the record;
+//   * no record and no installed sentinel: a fresh home, and the first place-ruled call claims it.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Place { Allow, Claim(PathBuf), Refuse(String) }
+
+pub(crate) fn place_decision(exe: &Path, owner: Option<&Path>, home_installed: Option<&Path>, unit_binaries: &[PathBuf]) -> Place {
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let me = real(exe);
+    let unit_names_me = unit_binaries.iter().any(|unit| real(unit) == me);
+    let refuse = |who: &Path, why: &str| Place::Refuse(format!(
+        "refused(foreign_home): this sentinel is {}, and the home it resolved ({}) belongs to {} ({why}). Nothing was written and no manager was asked. Run that sentinel, or point HOME/WASM_AGENT_HOME at this sentinel's own home.",
+        me.display(), home().display(), who.display()));
+    if let Some(owner) = owner {
+        return if real(owner) == me || unit_names_me { Place::Allow } else { refuse(owner, "recorded in its box as the owner") };
+    }
+    let claimant = unit_binaries.first().cloned().or_else(|| home_installed.filter(|path| path.exists()).map(Path::to_path_buf));
+    match claimant {
+        Some(claimant) if real(&claimant) == me || unit_names_me => Place::Claim(me),
+        Some(claimant) => refuse(&claimant, "the sentinel its unit names or the one installed in the home"),
+        None => Place::Claim(me),
+    }
+}
+
+pub(crate) fn owner_path() -> PathBuf {
+    home().join(".wasm-agent").join("sentinel").join("owner")
+}
+
+/// The binaries a loaded sentinel unit starts, read from systemd (either manager); empty when there is none.
+fn sentinel_unit_binaries() -> Vec<PathBuf> {
+    if cfg!(windows) { return Vec::new(); }
+    let unit = std::env::var("WA_SENTINEL_UNIT").ok().filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "wa-sentinel.service".to_string());
+    let mut found = Vec::new();
+    for user in [false, true] {
+        let mut command = std::process::Command::new("systemctl");
+        if user { command.arg("--user"); }
+        let Ok(output) = command.args(["show", &unit, "-p", "ExecStart", "--value"]).output() else { continue };
+        let text = String::from_utf8_lossy(&output.stdout).to_string();
+        for part in text.split(';') {
+            if let Some(path) = part.trim().strip_prefix("path=") {
+                found.push(PathBuf::from(path.trim()));
+            }
+        }
+    }
+    found
+}
+
+/// The verbs the place rule covers: lifecycle, the watcher, and everything that writes into the box or performs from it.
+fn place_ruled(verb: &str) -> bool {
+    matches!(verb, "request" | "job" | "protocol" | "recover" | "autostart" | "once" | "start" | "restart" | "stop" | "watch")
+}
+
+fn refuse_foreign_home(verb: &str) -> Result<()> {
+    if cfg!(windows) || !place_ruled(verb) { return Ok(()); }
+    let Ok(exe) = std::env::current_exe() else { return Ok(()); };
+    let owner = std::fs::read_to_string(owner_path()).ok()
+        .map(|text| text.lines().next().unwrap_or("").trim().to_string())
+        .filter(|text| !text.is_empty()).map(PathBuf::from);
+    let name = exe.file_name().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("wa-sentinel"));
+    let home_installed = home().join(".local").join("bin").join(name);
+    // The cheap answer first: the unit is asked only when the record and the home alone refuse.
+    let mut decision = place_decision(&exe, owner.as_deref(), Some(&home_installed), &[]);
+    if matches!(decision, Place::Refuse(_)) || (owner.is_none() && matches!(decision, Place::Claim(_))) {
+        decision = place_decision(&exe, owner.as_deref(), Some(&home_installed), &sentinel_unit_binaries());
+    }
+    match decision {
+        Place::Allow => Ok(()),
+        Place::Claim(me) => {
+            let path = owner_path();
+            if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+            std::fs::write(&path, format!("{}\nclaimed by {verb} at {}\n", me.display(), now_epoch()))
+                .with_context(|| format!("record this home's sentinel in {}", path.display()))?;
+            Ok(())
+        }
+        Place::Refuse(refusal) => bail!("{refusal}"),
+    }
+}
+
 pub(crate) fn installed_binary() -> PathBuf {
     if let Ok(value) = std::env::var("WA_INSTALL_DIR") {
         if !value.is_empty() {
@@ -1863,22 +1961,7 @@ fn append_to_capture(path: &Path, text: &str) {
 /// spawn here, which deliberately inherits no handles at all; redirecting the child's output is what the
 /// standard spawn can do and that one cannot, so the flags moved to `winproc::detached_flags`.)
 fn start_deploy_detached(script: &Path, capture: &Path, reason: &str, interpreter: &str, args: &[String]) -> Result<String> {
-    start_deploy_detached_without(script, capture, reason, interpreter, args, &[])
-}
-
-/// The detached child's command, with `remove` taken out of the environment it inherits - one builder, so what a test
-/// inspects is what is spawned. (A systemd-unit deploy does not inherit this process's environment at all.)
-pub(crate) fn detached_command(interpreter: &str, args: &[String], remove: &[&str]) -> Result<std::process::Command> {
-    let mut command = std::process::Command::new(interpreter);
-    wa_operation::shell_env::configure_command(&mut command).context("prepare detached Git shell environment")?;
-    command.args(args);
-    for key in remove { command.env_remove(key); }
-    Ok(command)
-}
-
-/// `start_deploy_detached` with variables the child must NOT inherit (deploy-proven: its test seams, Fable 30/11).
-pub(crate) fn start_deploy_detached_without(script: &Path, capture: &Path, reason: &str, interpreter: &str, args: &[String], remove: &[&str]) -> Result<String> {
-    use std::process::Stdio;
+    use std::process::{Command, Stdio};
     let mut file = open_capture(capture)?;
     // Where the deploy may run is decided from who owns the *watcher* (`role::placement`), never from where
     // this process happens to sit: under a supervisor the deploy becomes its own transient unit, so
@@ -1932,8 +2015,10 @@ pub(crate) fn start_deploy_detached_without(script: &Path, capture: &Path, reaso
         role::Placement::Detached => {}
     }
     write_to_capture(&mut file, &deploy_capture_header(script, reason, "detached", now_epoch()));
-    let mut command = detached_command(interpreter, args, remove)?;
+    let mut command = Command::new(interpreter);
+    wa_operation::shell_env::configure_command(&mut command).context("prepare detached Git shell environment")?;
     command
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::from(file.try_clone().context("duplicate the capture handle for stdout")?))
         .stderr(Stdio::from(file));
@@ -2098,7 +2183,7 @@ fn is_management_verb(verb: &str) -> bool {
 /// child deadline turns that deadlock into a kill. Kept as a named predicate so the next verb that
 /// stops the node has somewhere to be right, and `tests` below fail if it is forgotten.
 fn waits_for_idle(verb: &str) -> bool {
-    matches!(verb, "restart" | "spell" | "deploy" | "stop" | "deploy-proven")
+    matches!(verb, "restart" | "spell" | "deploy" | "stop")
 }
 
 /// Is this the installer? Compared by exact file name, because the `run` door has legitimate scripts whose
@@ -2376,7 +2461,6 @@ fn perform(request: &Value) -> Result<String> {
                 verb_deploy_script(&script, request["id"].as_str().unwrap_or(""), session, prompt, reason, &deploy_capture_path(), forced)
             }
         }
-        "deploy-proven" => deploy_proven::perform(request),
         "run" => {
             validate_run_continuation(request)?;
             let script = request.get("script").and_then(Value::as_str).unwrap_or("");
@@ -3202,7 +3286,7 @@ fn deploy_requests_in(dir: &Path) -> Result<Vec<PathBuf>> {
 /// The verbs `request` accepts - the same set `perform` knows how to carry out. It lives here, next to the
 /// parser, because `request` is what must refuse a verb it does not recognise: a request file whose only
 /// possible outcome is `unknown verb` is durable state created by a question.
-const REQUEST_VERBS: [&str; 8] = ["restart", "recover", "wake", "deploy", "run", "spell", "stop", "deploy-proven"];
+const REQUEST_VERBS: [&str; 7] = ["restart", "recover", "wake", "deploy", "run", "spell", "stop"];
 
 fn print_request_help() {
     println!("wa-sentinel request <verb> [options]");
@@ -3297,15 +3381,7 @@ fn request(args: &[String]) -> Result<()> {
         }
         if !args[index].starts_with("--") { bail!("request option must start with --; no request written"); }
         let key = args[index].trim_start_matches("--").to_string();
-        // deploy-proven TAKES THE SHA AND NOTHING ELSE (Fable 30/11): no reason, owner, session or flag - the door's
-        // behaviour may not depend on anything a requester can word. Its reason is the sentinel's own (below).
-        if verb == "deploy-proven" && key != "sha" {
-            bail!("deploy-proven takes exactly --sha <full sha>, not {}; no request written", args[index]);
-        }
-        if verb != "deploy-proven" && key == "sha" {
-            bail!("--sha belongs to deploy-proven; no request written");
-        }
-        if !["reason","session","owner","prompt","script","file","expected-sha","sha"].contains(&key.as_str()) {
+        if !["reason","session","owner","prompt","script","file","expected-sha"].contains(&key.as_str()) {
             bail!("unknown request option {}; no request written",args[index]);
         }
         if fields.contains_key(&key) { bail!("duplicate request option; no request written"); }
@@ -3314,15 +3390,6 @@ fn request(args: &[String]) -> Result<()> {
         index += 2;
     }
     if verb=="run"{validate_run_continuation(&Value::Object(fields.clone()))?;}
-    if verb == "deploy-proven" {
-        if dedupe_deploy || fields.contains_key("force") { bail!("deploy-proven takes exactly --sha <full sha>; no request written"); }
-        let sha = fields.get("sha").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
-        if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-            bail!("deploy-proven needs --sha <full 40-hex commit sha>; no request written");
-        }
-        fields.insert("sha".into(), json!(sha.clone()));
-        fields.insert("reason".into(), json!(format!("artifact row {}", &sha[..12])));
-    }
     // THE FORCE NEEDS ITS REASON, at the door: a request file whose only possible outcome is "refused for want of
     // a reason" is durable state created by a question (round-3 item 5).
     if fields.get("force").and_then(Value::as_bool)==Some(true) && verb!="deploy" {
@@ -3396,7 +3463,7 @@ fn request(args: &[String]) -> Result<()> {
     // still running), and the session's report fell through to the 900s watchdog instead of arriving with the
     // installer's own verdict. The record id and the request id are the same string on purpose: it is how a
     // result file, a queue step and a ledger record are known to be about one deploy.
-    if (verb == "deploy" || verb == "deploy-proven") && !fields.contains_key("id") {
+    if verb == "deploy" && !fields.contains_key("id") {
         fields.insert("id".into(), json!(stamp));
     }
     let path = sentinel_dir().join("requests").join(format!("{stamp}.json"));
@@ -3686,10 +3753,18 @@ fn watch() -> Result<()> {
         say("settled an unreported deploy left by the previous watcher (see sentinel.log: deploy-outcome)");
     }
     let mut swept = Instant::now();
+    let watched_lock = watcher_lock_path();
     if !load_triggers().is_empty() {
         say(&format!("triggers: {}", triggers_path().display()));
     }
     loop {
+        // First, and before anything that resolves the box (sentinel_dir() would recreate a removed one).
+        if !box_still_mine(&_watcher_lock, &watched_lock) {
+            intake_stop.store(true,std::sync::atomic::Ordering::Release);
+            let _=intake_thread.join();
+            say(&format!("my box is gone ({} is no longer the lock this watcher holds) - stopping", watched_lock.display()));
+            return Ok(());
+        }
         if stop_path().exists() || service_stopping() {
             intake_stop.store(true,std::sync::atomic::Ordering::Release);
             let _=intake_thread.join();
@@ -4587,6 +4662,10 @@ fn main() -> Result<()> {
     }
     let verb = args.first().map(String::as_str).unwrap_or("status");
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
+    if let Err(refusal) = refuse_foreign_home(verb) {
+        eprintln!("  sentinel: {refusal:#}");
+        std::process::exit(2);
+    }
     let outcome = match verb {
         "request" => request(rest),
         "job" => jobs::cli(rest),
@@ -4654,9 +4733,6 @@ fn main() -> Result<()> {
         },
         "once" => {let _lock=jobs::lock()?;process_requests(false,&mut Held::default()).map(|n| say(&format!("{n} request(s) handled"))) },
         "status" => status(),
-        // WHERE THIS SENTINEL'S BOX IS, as this binary resolves it (Fable 30/11): the deploy trigger asks instead of
-        // deriving it in bash, so the two cannot disagree. Pure: it creates nothing.
-        "paths" => { println!("{}", paths_json()); Ok(()) },
         // The `/health` document on its own verb: `status` is the operator's short read and must stay
         // short, while this is the machine-readable body a script or a person debugging parses. A flag on
         // `status` would have kept the four-kilobyte wall one keystroke away from the facts.

@@ -169,22 +169,12 @@ fi
 
 # The row, alone, at one commit, in one stable tree (warm builds across the bisect).
 tree="$items/health-tree"
+. "$here/scripts/lib/health-row.sh"
 row_at() { # commit section name -> 0 green, 1 red, 2 could not run it (never read as red)
-  if [ ! -d "$tree" ]; then git -C "$repo" worktree add -q --detach "$tree" "$1" >/dev/null 2>&1 || return 2
-  else git -C "$tree" checkout -q --detach --force "$1" >/dev/null 2>&1 || return 2; fi
-  if [ -n "${WA_HEALTH_ROW:-}" ]; then $WA_HEALTH_ROW "$tree" "$2" "$3"; return; fi
-  : > "$work/rows"; : > "$work/checks"
-  case "$2" in lua) echo "$3" > "$work/rows" ;; *) echo none > "$work/rows"; echo "$3" > "$work/checks" ;; esac
-  rm -f "$work/row.json"
-  local t0=$SECONDS
-  ( cd "$tree" && WA_FAST_ALONE=1 WA_FAST_JOBS=1 WA_FAST_ROWS="$work/rows" WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/row.json" \
-      nice -n 19 bash scripts/fast.sh ) >> "$log" 2>&1
+  local t0=$SECONDS rc
+  health_row_at "$repo" "$tree" "$work" "$log" "$1" "$2" "$3"; rc=$?
   if [ "$1" = "$tip" ]; then confirm_s=$((confirm_s + SECONDS - t0)); confirm_n=$((confirm_n + 1)); else bisect_s=$((bisect_s + SECONDS - t0)); fi
-  [ -s "$work/row.json" ] || return 2
-  # The row must have RUN: a result that does not name it judged nothing.
-  jq -e --arg n "$3" '[.checks[] | select(.name == $n)] | length > 0' "$work/row.json" >/dev/null 2>&1 || return 2
-  jq -e --arg n "$3" '[.checks[] | select(.name == $n and .status == "fail")] | length == 0' "$work/row.json" >/dev/null 2>&1 && return 0
-  return 1
+  return $rc
 }
 
 reverted=0; refused=0; blocking=0; flaky_n=0; stuck=''
@@ -235,8 +225,12 @@ again with the row green.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" >> "$log" 2>&1
   git -C "$repo" worktree remove --force "$rt" >/dev/null 2>&1
-  if [ -n "${WA_HEALTH_LAND:-}" ]; then $WA_HEALTH_LAND "$branch"; lrc=$?
-  else (cd "$repo" && node scripts/landing-queue.mjs land --branch "$branch" --owner "health@$(hostname)") >> "$log" 2>&1; lrc=$?; fi
+  # RE-JUDGED AT ITS TURN (Fable 01/12): the queue runs this row again on the tip the revert would land on, and a
+  # green row there withdraws the revert (exit 4) - a fix that landed while it waited is fixed forward.
+  rejudge="bash $(printf '%q' "$here/scripts/factory-health-row.sh") --repo $(printf '%q' "$repo") $(printf '%q' "$section") $(printf '%q' "$name")"
+  if [ -n "${WA_HEALTH_LAND:-}" ]; then $WA_HEALTH_LAND "$branch" "$rejudge"; lrc=$?
+  else (cd "$repo" && node scripts/landing-queue.mjs land --branch "$branch" --owner "health@$(hostname)" --rejudge "$rejudge" --rejudge-row "$name") >> "$log" 2>&1; lrc=$?; fi
+  if [ "$lrc" = 4 ]; then item fixed-forward "$name" "revert of ${culprit:0:12} withdrawn at its turn: $name is green on the tip it would land on"; say "$name: fixed forward - the revert of ${culprit:0:12} withdrew itself"; blocking=$((blocking - 1)); continue; fi
   if [ "$lrc" = 0 ]; then item reverted "$name" "${culprit:0:12} reverted by $branch"; say "$name: reverted ${culprit:0:12} ($branch landed)"; reverted=$((reverted + 1))
   else item revert-refused "$name" "$branch exit $lrc"; say "$name: the queue refused $branch (exit $lrc)"; refused=$((refused + 1)); fi
 done < "$work/all"

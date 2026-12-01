@@ -267,10 +267,36 @@ ok
 [ "$(sed -n '$p' "$WORK/diff2.out")" = '*' ] || fail "the whole suite was not the answer: $(cat "$WORK/diff2.out")"
 grep -qF lua/core/unmapped.lua "$WORK/diff2.err" || fail "the untracked path was not named: $(cat "$WORK/diff2.err")"
 ok
+# A DELETED PATH NOTHING LEFT NAMES reaches no row (Fable 01/12: #230's revert removed two scripts and the whole suite
+# ran for them). A deletion is a fact of the diff: the path is in the base and not in the tree.
+( cd "$fixture" && rm -f lua/core/unmapped.lua && git rm -q lua/core/agent.lua && bash scripts/required-rows.sh > "$WORK/del.out" 2> "$WORK/del.err" ); status=$?
+[ "$status" = 0 ] || fail "a deletion nothing names demanded the whole suite (exit $status): $(cat "$WORK/del.err")"
+grep -q 'lua/core/agent.lua: deleted, and nothing left in the tree names it' "$WORK/del.err" || fail "the deletion's answer did not say why: $(cat "$WORK/del.err")"
+ok
 # NO MAIN, NO GUESS: a tree where the base cannot be resolved exits 4 instead of narrowing to nothing.
 printf '' > "$WORK/repo/.git/HEAD"
 ( cd "$fixture" && bash scripts/required-rows.sh > /dev/null 2> "$WORK/nobase.err" ); status=$?
 [ "$status" = 4 ] || fail "a repository with no resolvable base exited $status, not 4: $(cat "$WORK/nobase.err")"
 ok
 
+# THE SENTINEL IS NOT THE NODE BINARY (Fable 01/12): every sentinel ship ran all 633 checks because rust/* demanded the
+# whole suite, and the one row that reads sentinel source (test-seamless) was reached only by that accident. A change
+# under rust/wa-sentinel/ requires the rows that NAME its files - test-seamless reads src/main.rs - and not the suite.
+out=$(bash scripts/required-rows.sh --paths rust/wa-sentinel/src/main.rs 2>/dev/null); status=$?
+[ "$status" = 0 ] || fail "a wa-sentinel change demanded the whole suite (exit $status): $out"
+grep -qxF scripts/test-seamless.lua <<< "$out" || fail "a wa-sentinel/src/main.rs change did not reach the row that reads it (test-seamless.lua): $out"
+ok
+# ...while the node's own crates still demand everything (the rule's exception is the sentinel alone).
+bash scripts/required-rows.sh --paths rust/wa-host/src/lib.rs >/dev/null 2>&1; status=$?
+[ "$status" = 3 ] || fail "a node crate change (rust/wa-host) stopped demanding the whole suite (exit $status)"
+ok
+# REACH THROUGH CARRIERS (Fable 01/12, #236): a helper no row names is reached through the script that USES it, when a
+# check runs that script - the queue's deploy-gate helper is imported by scripts/landing-queue.mjs, which a check
+# runs. It was "no rule matches: the whole suite".
+# The path is spelled in two parts so this file does not name it (a test that names a path reaches it directly).
+helper="scripts/lib/deploy-""gate.mjs"
+out=$(bash scripts/required-rows.sh --paths "$helper" 2>&1); status=$?
+[ "$status" = 0 ] || fail "a helper a checked script uses still demanded the whole suite (exit $status): $out"
+grep -q "$helper: check scripts/test-.* runs scripts/landing-queue.mjs, which uses $helper" <<< "$out" || fail "the carrier answer did not name its chain: $out"
+ok
 echo "required rows ok ($checks checks, $rules rules in the map)"

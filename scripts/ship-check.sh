@@ -13,10 +13,21 @@
 #      and red here = the branch's: exit 1, each named on a "FAIL <name>" line.
 #
 # Exit: 0 ship it; 1 a failure this branch adds; 3 the machine could not run the checks (the queue retries).
-# Env: WA_SHIP_BASE (default origin/main) - what "the diff" and "main" mean.
+# Env: WA_SHIP_BASE (default origin/main) - what "main" means (where a red name is re-run to see if it is main's own).
+#      WA_SHIP_DIFF_BASE (default WA_SHIP_BASE) - what "the diff" is measured from. The queue sets it to a tree this
+#      branch was already PROVEN on (off the lease, scripts/landing-queue.mjs), so a retest after main moved selects
+#      only what moved upstream since that proof, not the whole branch again.
+#      WA_SHIP_PHASES - a file this run writes its phase seconds to (json), so the queue's phases row is not "rest".
+#      WA_SHIP_FAILED - a file each CHARGED name is appended to ("section<TAB>name"): the queue splits a red train by it.
+# --plan: say what this run WOULD run ("plan full" or "plan narrow <n> row(s)") and exit 0, running nothing.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 2
 base=${WA_SHIP_BASE:-origin/main}
+diff_base=${WA_SHIP_DIFF_BASE:-$base}
+plan_only=0; [ "${1:-}" = --plan ] && plan_only=1
+phase_t=$(date +%s); phases_json=""
+phase() { local now; now=$(date +%s); phases_json="$phases_json${phases_json:+,}\"$1\":$((now - phase_t))"; phase_t=$now
+  [ -n "${WA_SHIP_PHASES:-}" ] && printf '{%s}\n' "$phases_json" > "$WA_SHIP_PHASES"; true; }
 work=$(mktemp -d "${TMPDIR:-/tmp}/ship-check-XXXXXX")
 cleanup() { rm -rf "$work"; }
 trap cleanup EXIT
@@ -27,21 +38,25 @@ started=$(date +%s)
 full=0
 # NODE RUST BECOMES THE LUA IT REACHES (scripts/lib/rust-reach.mjs): the changed paths, with a crate compiled into
 # the node replaced by the Lua files that call what its hunks define. Its cargo rows are fast.sh's own choice.
-node scripts/lib/rust-reach.mjs --base "$base" > "$work/paths" 2> "$work/reach.err"; rrc=$?
+node scripts/lib/rust-reach.mjs --base "$diff_base" > "$work/paths" 2> "$work/reach.err"; rrc=$?
 [ -s "$work/reach.err" ] && sed 's/^/  /' "$work/reach.err" | head -20
 if [ "$rrc" = 0 ]; then
   mapfile -t paths < "$work/paths"
-  if [ "${#paths[@]}" -gt 0 ]; then bash scripts/required-rows.sh --paths "${paths[@]}" > "$work/required" 2> "$work/required.err"; rc=$?
+  # The base travels with the paths, so a path the diff DELETED is read as a deletion (scripts/lib/fast-rows.sh).
+  if [ "${#paths[@]}" -gt 0 ]; then WA_REQUIRED_BASE="$diff_base" bash scripts/required-rows.sh --paths "${paths[@]}" > "$work/required" 2> "$work/required.err"; rc=$?
   else printf '# no path left once the Rust is followed\n' > "$work/required"; rc=0; fi
 elif [ "$rrc" = 3 ]; then rc=3; printf '*\n' > "$work/required"
 else
   say "rust-reach exit $rrc ($(tail -1 "$work/reach.err")): following the paths as they are"
-  git diff --name-only "$base" > "$work/paths"; mapfile -t paths < "$work/paths"
-  bash scripts/required-rows.sh "$base" > "$work/required" 2> "$work/required.err"; rc=$?
+  git diff --name-only "$diff_base" > "$work/paths"; mapfile -t paths < "$work/paths"
+  bash scripts/required-rows.sh "$diff_base" > "$work/required" 2> "$work/required.err"; rc=$?
 fi
 case $rc in
   0) grep -v '^#' "$work/required" | grep -vx '\*' > "$work/rows" || true ;;
-  3) full=1; say "an unaccounted change: every row and check runs ($(grep -v '^#' "$work/required" | head -1))" ;;
+  3) full=1; say "an unaccounted change: every row and check runs ($(grep -v '^#' "$work/required" | head -1))"
+     # Each path that made it the whole suite, recorded (the queue's status counts them: the goal is 0).
+     grep -h '^# WHOLE SUITE: ' "$work/required" "$work/required.err" 2>/dev/null | sed 's/^# WHOLE SUITE: \([^:]*\):.*/\1/' | sort -u \
+       | while IFS= read -r p; do printf '%s\t%s\n' "$(date -u +%s)" "$p"; done >> "$items/unaccounted.tsv" ;;
   *) full=1; say "required-rows exit $rc ($(head -1 "$work/required.err")): every row and check runs" ;;
 esac
 # Every fast.sh here runs under the no-progress watchdog (scripts/no-progress-watchdog.sh, WA_STALL_S): a run whose
@@ -52,6 +67,11 @@ if [ "$full" = 0 ] && ! node scripts/lib/ship-select.mjs --fast scripts/fast.sh 
     > "$work/checks" 2> "$work/select.err"; then
   full=1; say "ship-select failed ($(tail -1 "$work/select.err")): every check runs"
 fi
+if [ "$plan_only" = 1 ]; then
+  if [ "$full" = 1 ]; then echo "plan full"; else echo "plan narrow $(grep -cvx none "$work/rows" 2>/dev/null | tr -d ' ') row(s)"; fi
+  exit 0
+fi
+phase select
 if [ "$full" = 0 ]; then
   [ -s "$work/rows" ] || echo none > "$work/rows"
   say "$(grep -cvx none "$work/rows" | tr -d ' ') Lua row(s) + core rows, $(head -1 "$work/select.err" | sed 's/^ship-select: //')"
@@ -59,6 +79,7 @@ if [ "$full" = 0 ]; then
 else
   WA_FAST_RESULT="$work/here.json" bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
 fi
+phase run
 if [ "$code" = 0 ]; then say "green in $(( $(date +%s) - started ))s"; exit 0; fi
 if [ "$code" = 3 ]; then say "the machine could not run the checks (exit 3)"; exit 3; fi
 if [ "$code" = 124 ]; then say "fast.sh stopped printing for ${WA_STALL_S:-900} s and was stopped (see the STALLED line)"; echo "SHIP-FAIL stalled (no progress; the STALLED line above names where)"; exit 1; fi
@@ -78,6 +99,15 @@ awk -F'\t' '$1=="lua"{print $2}' "$work/failed" > "$work/failed.rows"
 [ -s "$work/failed.rows" ] || echo none > "$work/failed.rows"
 awk -F'\t' '$1=="checks"{print $2}' "$work/failed" > "$work/failed.checks"
 awk -F'\t' '$1!="lua" && $1!="checks"{print $2}' "$work/failed" > "$work/failed.other"
+# A SECTION THAT CANNOT BE RE-RUN BY NAME (a crate's cargo tests) IS CHARGED NOW (Fable 01/12, #236: a red
+# `rust wa-sqlite` paid a main re-run and a here/main confirmation of nothing - 1200 s - and was charged anyway).
+if [ -s "$work/failed.other" ]; then
+  while IFS= read -r other; do [ -n "$other" ] && echo "SHIP-FAIL $other (not re-runnable by name: charged here, nothing re-run)"; done < "$work/failed.other"
+  # The charged names as a record, for the queue (a red train is split by what each name reads).
+  [ -n "${WA_SHIP_FAILED:-}" ] && awk -F'\t' '$1!="lua" && $1!="checks"' "$work/failed" >> "$WA_SHIP_FAILED"
+  say "$(grep -c . "$work/failed.other") failure(s) this branch adds in sections that cannot be re-run by name ($(( $(date +%s) - started ))s)"
+  phase charged; exit 1
+fi
 say "$(wc -l < "$work/failed" | tr -d ' ') failing name(s) here; re-running them on $base to see which are main's own"
 
 # Main, for exactly those names. Crate/other sections are not re-runnable by name: charged here.
@@ -93,12 +123,14 @@ else
   rm -rf "$base_tree"; git worktree prune 2>/dev/null
   git worktree add --detach -q "$base_tree" "$basecommit" 2>/dev/null || { say "cannot make a worktree of $base"; exit 1; }
 fi
-( cd "$base_tree" && WA_FAST_ROWS="$work/failed.rows" WA_FAST_CHECKS="$work/failed.checks" WA_FAST_RESULT="$work/base.json" \
+# ALONE (WA_FAST_ALONE=1, scripts/lib/fast-rows.sh): one question about named rows - not the 32 core rows again.
+( cd "$base_tree" && WA_FAST_ALONE=1 WA_FAST_ROWS="$work/failed.rows" WA_FAST_CHECKS="$work/failed.checks" WA_FAST_RESULT="$work/base.json" \
     bash "$wd" --name ship-check-base -- bash scripts/fast.sh ) > "$work/base.log" 2>&1
 node -e '
   const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
   for (const c of r.checks || []) if (c.status === "fail") console.log(c.section + "\t" + c.name);
 ' "$work/base.json" > "$work/base.failed" 2>/dev/null || true
+phase main
 
 # CONFIRMED, NOT GUESSED (30/11, #181): one green run on main does not make a red row the branch's - this machine's
 # load-sensitive rows (esc-stops-pty: "120 ms per unit of load") and known-unstable ones (codemode-seam-bytes was in
@@ -124,9 +156,12 @@ if [ -n "$suspects" ]; then
   printf '%s' "$suspects" | awk -F'\t' '$1=="checks"{print $2}' > "$work/s.checks"
   printf '%s' "$suspects" | awk -F'\t' '$1!="lua" && $1!="checks" && $2!=""{print $2}' > "$work/s.other"
   say "confirming $(printf '%s' "$suspects" | grep -c .) name(s): once more alone here and once more on main"
-  WA_FAST_JOBS=1 WA_FAST_ROWS="$work/s.rows" WA_FAST_CHECKS="$work/s.checks" WA_FAST_RESULT="$work/here2.json" bash "$wd" --name ship-check-confirm -- bash scripts/fast.sh > "$work/here2.log" 2>&1
-  ( cd "$base_tree" && WA_FAST_JOBS=1 WA_FAST_ROWS="$work/s.rows" WA_FAST_CHECKS="$work/s.checks" WA_FAST_RESULT="$work/base2.json" \
+  # Here and on main AT ONCE (two trees, two build dirs): the answer is the slower of the two rows, not their sum.
+  WA_FAST_ALONE=1 WA_FAST_JOBS=1 WA_FAST_ROWS="$work/s.rows" WA_FAST_CHECKS="$work/s.checks" WA_FAST_RESULT="$work/here2.json" bash "$wd" --name ship-check-confirm -- bash scripts/fast.sh > "$work/here2.log" 2>&1 &
+  here2_pid=$!
+  ( cd "$base_tree" && WA_FAST_ALONE=1 WA_FAST_JOBS=1 WA_FAST_ROWS="$work/s.rows" WA_FAST_CHECKS="$work/s.checks" WA_FAST_RESULT="$work/base2.json" \
       bash "$wd" --name ship-check-confirm-base -- bash scripts/fast.sh ) > "$work/base2.log" 2>&1
+  wait "$here2_pid"
   fails_of() { node -e '
     const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
     for (const c of r.checks || []) if (c.status === "fail") console.log(c.section + "\t" + c.name);
@@ -141,6 +176,7 @@ if [ -n "$suspects" ]; then
     fi
     if grep -qxF "$key" "$work/here2.failed" && ! grep -qxF "$key" "$work/base2.failed"; then
       echo "SHIP-FAIL $name (red twice here, green twice on main $(git rev-parse --short "$basecommit"))"; new=$((new + 1))
+      [ -n "${WA_SHIP_FAILED:-}" ] && printf '%s\t%s\n' "$section" "$name" >> "$WA_SHIP_FAILED"
     else
       flaky="$flaky $name"
       printf '%s\tflaky\t%s\tmixed on confirmation (here2 %s, main2 %s)\t%s\n' "$(date -u +%s)" "$name" \
@@ -149,6 +185,7 @@ if [ -n "$suspects" ]; then
     fi
   done <<< "$suspects"
 fi
+phase confirm
 [ -n "$flaky" ] && say "flaky, not charged:$flaky (recorded in $items/items.tsv)"
 if [ "$new" = 0 ]; then say "green in $(( $(date +%s) - started ))s: no failure this branch adds"; exit 0; fi
 say "$new failure(s) this branch adds ($(( $(date +%s) - started ))s)"
