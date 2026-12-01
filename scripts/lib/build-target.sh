@@ -641,16 +641,6 @@ wa_build_host_lock() {
   fi
   lock=$(wa_build_lock_path)
   mkdir -p "$(dirname "$lock")" 2>/dev/null || true
-  # A BUILD IS NOT A STALL (01/12: a door proof was refused "SHIP-FAIL stalled" after 900 s of silence that was a cold
-  # build queued behind another build's host lock, at load 15+). While this waits for the lock and while it builds, one
-  # line every WA_BUILD_HEARTBEAT_S (120) says so on stderr - the no-progress watchdog then stops only a run whose ROWS
-  # went silent. The heartbeat dies with the build.
-  local hb_started hb
-  hb_started=$(date +%s)
-  ( while sleep "${WA_BUILD_HEARTBEAT_S:-120}"; do
-      printf 'onebuild: still in the build after %ss (waiting for the node build lock or compiling)\n' "$(( $(date +%s) - hb_started ))" >&2
-    done ) &
-  hb=$!
   (
     # -o: the lock is the wait's, never a child's. A build that leaves a compiler or a test behind must
     # not keep the node's build queue blocked after it exits.
@@ -669,7 +659,6 @@ wa_build_host_lock() {
     WA_BUILD_HOST_LOCK_HELD=1 "$@"
   ) 8>>"$lock"
   status=$?
-  kill "$hb" 2>/dev/null; wait "$hb" 2>/dev/null
   return "$status"
 }
 
