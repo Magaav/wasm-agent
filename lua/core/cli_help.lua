@@ -47,7 +47,8 @@ M.ACTING = {
     "       wa factory measure [--repo <checkout>]   time a fresh install and an update from the public channel",
     "       wa factory artifact [--repo <checkout>]  build and sign the newest health-green commit (release environment)" } },
   { verb = "release", lines = {
-    "usage: wa release cut --run <id> [--resume] [--until <step>] [--no-deploy] [--signer local|<node>]",
+    "usage: wa release cut [--commit <sha>] --run <id> [--resume] [--until <step>] [--no-deploy] [--signer local|<node>]",
+    "  --commit <sha>: cut that commit - it must be on origin/main and judged green by factory health",
     "       wa release trust-key ... --node <peer>   another node's trust set",
     "  a release writes a commit on main (the public channel's index) and it cannot be undone quietly" } },
   { verb = "clean", lines = {

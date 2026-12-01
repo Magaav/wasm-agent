@@ -1360,7 +1360,17 @@ impl.collect = function(run, options)
   run.journal.base = base
   run.journal.base_ref = base_ref
   run.journal.repo = repo
-  if options.release then
+  if options.release and options.release_commit then
+    -- A NAMED COMMIT (M.release_commit_check): on main and judged green by factory health, or nothing is built.
+    local ok, answer = M.release_commit_check(repo, options.release_commit)
+    if not ok then return false, answer end
+    evidence("release commit " .. answer.sha .. " (named by --commit); health: " .. answer.verdict .. "\n")
+    base, base_ref = answer.sha, "--commit " .. answer.sha:sub(1, 12) .. " (" .. answer.verdict .. ")"
+    run.journal.base, run.journal.base_ref, run.journal.release_verdict = base, base_ref, answer.verdict
+    local made, problem = M.release_tree(run, repo, base, evidence)
+    if not made then return false, problem end
+    run.journal.main_sha = base
+  elseif options.release then
     -- THE RELEASE IS OF origin's MAIN, and of nothing else. When the incoming main is ahead of it a landing
     -- pushed and did not fast-forward main yet: releasing that tip would publish a commit main does not have.
     if origin_main and base ~= origin_main then
@@ -1378,7 +1388,8 @@ impl.collect = function(run, options)
   run.journal.origin = M.origin()
   run.journal.branches = branches
   if options.release then
-    return true, { detail = string.format("release of main's tip %s (%s): no branch to land", base:sub(1, 12), base_ref) }
+    return true, { detail = string.format("release of %s %s (%s): no branch to land",
+      options.release_commit and "the named commit" or "main's tip", base:sub(1, 12), base_ref) }
   end
   return true, { detail = string.format("base %s, %d branch(es): %s", base:sub(1, 12), #branches,
                   table.concat((function()
@@ -5767,7 +5778,7 @@ end
 -- resumed landing is the SAME landing (FACTORY.md rule 10), and a resume must not quietly become the full
 -- pipeline, or lose the `--fix-main` that made it legal.
 local START_KEYS = { "full", "no_deploy", "account", "signer", "canary", "session", "release",
-  "landing", "gate", "fix_main", "no_health" }
+  "landing", "gate", "fix_main", "no_health", "release_commit" }
 
 local function remember_start(run, options)
   local start = run.journal.start or {}
@@ -6146,6 +6157,55 @@ function M.dry_run(run, options)
   return 0
 end
 
+-- ---------------------------------------------------------------- `wa release cut --commit <sha>`
+--
+-- A RELEASE OF WHAT HEALTH JUDGED (Fable 01/12, Victor's "take ownership of the deploy lane and release"). A cut that
+-- can only take main's moving tip can never cut the commit factory health proved green while landings go on:
+-- measured 01/12 15:15Z, health judged 644df553 green and main was already at e36aa170, so `wa release cut` would have
+-- cut a commit with no verdict. `--commit` names the commit, and two facts are checked before anything is built:
+--   1. it is on main: an ancestor of (or equal to) origin/main - a release never ships a commit main does not have;
+--   2. factory health judged it green - "the release lane runs only health-green code" is a check now, not a
+--      convention. The verdict is the LAST `factory-health: <sha12> judged: ...` line in <git dir>/wa-factory/health.log
+--      (scripts/factory-health.sh writes it), green when it says "0 blocking green"; that line is printed.
+-- <repo> <wanted> [<health text>] -> true, {sha, verdict} | false, {error, observed, next}
+function M.release_commit_check(repo, wanted, health_text)
+  wanted = trim(wanted)
+  if wanted == "" or not wanted:match("^%x+$") or #wanted < 7 then
+    return false, { error = "release_commit_invalid", observed = "--commit '" .. wanted .. "' is not a commit sha (7+ hex)",
+      next = "wa release cut --commit <sha from a green factory-health verdict>" }
+  end
+  local sha = rev(repo, wanted)
+  if not sha then
+    return false, { error = "release_commit_unknown", observed = wanted .. " is not a commit in " .. slashes(repo),
+      next = "git -C " .. slashes(repo) .. " fetch origin, then cut again" }
+  end
+  local main = rev(repo, "origin/main")
+  local ancestor = main and M.exec("git -C " .. quote(slashes(repo)) .. " merge-base --is-ancestor " .. quote(sha) .. " " .. quote(main), repo, 120) or {}
+  if not main or (ancestor.code or 1) ~= 0 then
+    return false, { error = "release_commit_not_on_main",
+      observed = sha:sub(1, 12) .. " is not on origin/main (" .. tostring(main and main:sub(1, 12) or "unresolved") .. ")",
+      next = "land it first; a release ships only a commit main has" }
+  end
+  if health_text == nil then
+    local common = trim(first_line((M.exec("git -C " .. quote(slashes(repo)) .. " rev-parse --git-common-dir", repo, 60) or {}).stdout))
+    if common ~= "" and not common:match("^/") then common = slashes(repo) .. "/" .. common end
+    health_text = read(common .. "/wa-factory/health.log") or ""
+  end
+  local short, verdict = sha:sub(1, 12), nil
+  for line in tostring(health_text):gmatch("[^\r\n]+") do
+    if line:find("factory-health: " .. short .. " judged:", 1, true) then verdict = line end
+  end
+  if not verdict then
+    return false, { error = "release_commit_not_judged", observed = "factory health has no verdict for " .. short,
+      next = "wait for factory health to judge it (wa factory health), or name a commit it judged green" }
+  end
+  if not verdict:find("0 blocking green", 1, true) then
+    return false, { error = "release_commit_not_green", observed = "factory health's verdict for " .. short .. ": " .. verdict,
+      next = "name a commit factory health judged green (its line ends '0 blocking green')" }
+  end
+  return true, { sha = sha, verdict = verdict }
+end
+
 -- `wa release cut --dry-run`: the plan, and whether signing and publishing are ready. Nothing is fetched,
 -- written, built or asked of GitHub beyond `gh auth status`.
 function M.release_dry_run(run, options)
@@ -6153,8 +6213,21 @@ function M.release_dry_run(run, options)
   print("release: dry run - nothing is fetched, built, signed, pushed, published or deployed")
   print("release: journal would be " .. M.journal_path(run.id))
   local tip = repo and rev(repo, "origin/main") or nil
+  if options.release_commit then
+    local ok, answer = false, { error = "no_repository", observed = "this node has no checkout" }
+    if repo then ok, answer = M.release_commit_check(repo, options.release_commit) end
+    if ok then
+      print("release: from the named commit " .. answer.sha:sub(1, 12) .. " (on origin/main " .. (tip and tip:sub(1, 12) or "?") .. ")  health: " .. answer.verdict)
+    else
+      print("release: refused(" .. tostring(answer.error) .. "): " .. tostring(answer.observed or ""))
+      if answer.next then print("release:   next: " .. tostring(answer.next)) end
+      -- A REFUSED COMMIT ENDS THE DRY RUN (Fable's read): no "ready" lines after it, as if the cut could run.
+      return 2
+    end
+  else
   print("release: from origin/main " .. (tip and tip:sub(1, 12) or "(unknown here)") .. " as this checkout has it (the run fetches first)  repository " .. tostring(repo))
-  print("release: steps: collect (main's tip) - plan - review/merge/push/main skipped (nothing to land) - gate (every check; kept where this tree already passed) - artifacts - sign - ship - publish - " ..
+  end
+  print("release: steps: collect (" .. (options.release_commit and "the named commit" or "main's tip") .. ") - plan - review/merge/push/main skipped (nothing to land) - gate (every check; kept where this tree already passed) - artifacts - sign - ship - publish - " ..
     (options.no_deploy and "deploy skipped (--no-deploy)" or "deploy") .. " - report")
   if not options.no_deploy then
     local waves = M.deploy_waves(M.ring(options), options)
@@ -6589,6 +6662,10 @@ function M.cli(argv)
       local value = read_value(flag); if not value then return 2 end
       options.account = value; index = index + 2
     elseif flag == "--no-deploy" then options.no_deploy = true; index = index + 1
+    elseif flag == "--commit" then
+      -- `wa release cut --commit <sha>`: a release of the commit factory health judged (M.release_commit_check).
+      local value = read_value(flag); if not value then return 2 end
+      options.release_commit = value; index = index + 2
     elseif flag == "--rollback" then options.rollback = true; index = index + 1
     elseif flag == "--signer" then
       local value = read_value(flag); if not value then return 2 end
