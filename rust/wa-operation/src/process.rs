@@ -23,6 +23,13 @@ pub fn operation_nice() -> i32 {
 /// measures this product promises a usable prompt inside 300 ms, with the work gone behind it.
 pub const STOP_GRACE_MS: u64 = 250;
 
+/// How long a stop watches for survivors right after the KILL (see `Process::stop`).
+///
+/// Named rather than written where it is used, because it is not only the stop's own business: it is
+/// the second half of what a stopped operation spends before it can settle, so the waiter's alarm is
+/// derived from it as well (rust/wa-operation/src/lib.rs, SETTLE_AFTER_DEADLINE_MS).
+pub const SURVIVOR_LOOK_MS: u64 = 100;
+
 /// What a stop did, in the words the operation's own record carries back to the caller.
 pub struct Stopped {
     /// "TERM" when the group went on the polite signal, "KILL" when the grace ran out first, and "NONE"
@@ -207,7 +214,7 @@ impl Process {
             // that a truthful "still there" costs the stop nothing worth measuring.
             let killed_at = std::time::Instant::now();
             survivors = true;
-            while killed_at.elapsed() < std::time::Duration::from_millis(100) {
+            while killed_at.elapsed() < std::time::Duration::from_millis(SURVIVOR_LOOK_MS) {
                 let _ = self.child.try_wait();
                 survivors = self.descendants()?;
                 if !survivors {

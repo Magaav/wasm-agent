@@ -261,7 +261,17 @@ code can affect things outside its own process tree on either platform.
 
 Filesystem calls, process creation and a broken OS can themselves stall. The host
 wait facade reports an overdue supervisor rather than beating forever; `/health`
-reports active operations and overdue state independently. This does not safely
+reports active operations and overdue state independently.
+
+The two timeout outcomes have ONE owner (mission `bash-field-parity-timeout-race`,
+01/12, #286). The operation's own settle names `deadline_exceeded`; a waiter's alarm
+names `operation_supervisor_overdue` only once the operation has had its whole settle
+allowance past its deadline - the poll that notices the deadline, the stop's TERM grace
+and survivor look, and the cleanup budget (`SETTLE_AFTER_DEADLINE_MS` and
+`OVERDUE_MARGIN_MS` in `rust/wa-operation/src/lib.rs`). Before that ordering existed
+both were timed from `deadline + CLEANUP_MS`, the alarm rang a third of a second BEFORE
+the settle it was meant to outlast, and a command that used its cleanup allowance was
+reported as a stuck supervisor. This does not safely
 kill arbitrary Rust threads or make an unresponsive kernel recoverable. A control
 plane failure still requires the independent sentinel/service manager.
 

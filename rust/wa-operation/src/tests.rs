@@ -525,6 +525,71 @@ fn a_deadline_is_a_stop_the_group_ends_on_term_and_the_record_says_so() {
     remove_fixture(root);
 }
 
+/// ONE OWNER NAMES THE TIMEOUT OUTCOME (change/bash-field-parity-timeout-race, #286, Fable 01/12).
+///
+/// The operation's own settle says `deadline_exceeded`; a waiter's alarm says
+/// `operation_supervisor_overdue` ("the supervisor has stopped making progress"). Both were timed from
+/// `deadline + CLEANUP_MS`, and because the stop itself costs STOP_GRACE_MS + SURVIVOR_LOOK_MS the alarm
+/// was EARLIER than the settle it was supposed to outlast - so a command that used its drain allowance got
+/// one code or the other depending on which poll landed first. Two facts, checked: the ordering of the two
+/// thresholds, and the behaviour of a command that really does hold its drain open.
+#[test]
+fn the_waiter_s_alarm_rings_after_the_operation_s_own_deadline_answer() {
+    let stop_cost = crate::process::STOP_GRACE_MS + crate::process::SURVIVOR_LOOK_MS;
+    assert!(
+        crate::SETTLE_AFTER_DEADLINE_MS >= crate::CLEANUP_MS + stop_cost,
+        "the operation's settle allowance must cover the drain AND the stop that ends it: {} < {} + {}",
+        crate::SETTLE_AFTER_DEADLINE_MS,
+        crate::CLEANUP_MS,
+        stop_cost
+    );
+    let alarm = crate::SETTLE_AFTER_DEADLINE_MS + crate::OVERDUE_MARGIN_MS;
+    assert!(
+        alarm - crate::SETTLE_AFTER_DEADLINE_MS >= stop_cost,
+        "and the waiter's alarm must ring at least a whole stop after it ({alarm} ms), so no loaded\
+         machine can reorder the two answers"
+    );
+}
+
+/// THE FORCED LATE POLL: a command that cannot settle before deadline + CLEANUP_MS.
+///
+/// `setsid` leaves the process group the deadline kills, so the sleep it starts keeps the operation's
+/// stdout pipe open past the drain allowance; `trap '' TERM` makes the stop spend its whole grace. The
+/// operation therefore settles at about deadline + 2 s - and the waiter that polls it must still be told
+/// `deadline_exceeded`, never `operation_supervisor_overdue` (the base answers the alarm every time on
+/// this input, which is why the row it broke was red twice in the queue and green twice on main).
+#[cfg(unix)]
+#[test]
+fn a_command_still_draining_past_its_deadline_names_deadline_exceeded_and_never_alarms_overdue() {
+    let (m, root) = fixture();
+    let mut spec = shell("trap '' TERM; setsid sleep 2 & sleep 30");
+    spec.timeout = Duration::from_millis(1000);
+    let id = m.start(spec).unwrap();
+    let started = Instant::now();
+    let mut alarming = None;
+    let state = loop {
+        let state = m.wait(&id, Duration::from_millis(25)).unwrap();
+        if state["overdue"] == true && alarming.is_none() {
+            alarming = Some(state["elapsed_ms"].clone());
+        }
+        if state["settled"] == true {
+            break state;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the operation never settled, so nothing can be said about which answer a waiter gets: {state}"
+        );
+    };
+    assert_eq!(
+        alarming, None,
+        "the waiter's alarm rang at {alarming:?} ms, before the operation could name its own timeout\
+         outcome - that is the two codes 1 s apart (#286): {state}"
+    );
+    assert_eq!(state["error"], "deadline_exceeded", "{state}");
+    drop(m);
+    remove_fixture(root);
+}
+
 #[test]
 fn normal_command_succeeds_and_closes_stdin() {
     let (m, root) = fixture();
