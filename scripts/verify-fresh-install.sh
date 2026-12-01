@@ -309,6 +309,46 @@ verify_installed() { # LABEL PREFIX HOME TAG LOG PATHEXTRA
   updater_current "$prefix" "$home" "$log" "$pathextra" \
     || refuse updater_not_current "$label: the updater beside the binary does not answer 'already runs the newest published bundle' for $tag (the transcript is in $log)" 1
   say "$label: wa update --check -> current"
+  plain_verbs_clean "$label" "$prefix" "$home" "$log" "$pathextra"
+}
+
+# THE NODE AS A PERSON USES IT (Fable 01/12, measured in the v0.1.3 rehearsal): an upgrade from public v0.1.2 to a
+# bundle with no wa-term installed, verified, answered /health and said "already runs the newest published bundle" -
+# and then EVERY command printed `wa: term_program_missing: no wa-term beside this node`, exit 0. A grep for one
+# success line cannot see that. So every leg runs plain verbs and is red on a non-zero exit OR any
+# `wa: <error_code>:` line, wherever it appears in the output.
+PLAIN_VERBS="status paths"
+plain_verbs_clean() { # LABEL PREFIX HOME LOG PATHEXTRA
+  local label="$1" prefix="$2" home="$3" log="$4" pathextra="$5" verb out code bad
+  for verb in $PLAIN_VERBS; do
+    out="$( cd "$work" || exit 99
+      drop_developer_lua_root
+      export HOME="$home" XDG_CACHE_HOME="$home/.cache" XDG_CONFIG_HOME="$home/.config" WA_INSTALL_DIR="$prefix" WA_NO_FONT_SETUP=1
+      with_path "$pathextra"; PATH="$RUN_PATH" timeout 120 "$prefix/wa" $verb 2>&1 )"; code=$?
+    printf '$ wa %s (exit %s)\n%s\n' "$verb" "$code" "$out" >> "$log"
+    [ "$code" = 0 ] \
+      || refuse plain_verb_failed "$label: \`wa $verb\` on the installed node exited $code: $(printf '%s' "$out" | tail -1 | cut -c1-200)" 1
+    bad="$(printf '%s\n' "$out" | grep -m1 -E '^wa: [a-z][a-z0-9_]*:' || true)"
+    [ -z "$bad" ] \
+      || refuse plain_verb_error "$label: \`wa $verb\` on the installed node exited 0 but printed: $(printf '%s' "$bad" | cut -c1-240)" 1
+  done
+  say "$label: wa $(printf '%s' "$PLAIN_VERBS" | sed 's/ /, wa /g') -> clean (exit 0, no wa: <error> line)"
+  # ONE OPERATION (a bash call through the operations supervisor). Measured 01/12 on the rehearsal's upgraded node:
+  # operations_supervisor_missing: wa-operations-supervisor is neither beside this binary nor on PATH. The PATH here
+  # is the install prefix and the system dirs ONLY: an operator's ~/.local/bin carries a supervisor of its own and
+  # would hide a bundle that lacks one (measured: the same probe answers ok with it on PATH).
+  printf '%s\n' 'local r = host.exec("echo wa-op-ok", "", 30)' \
+    'local text = type(r) == "table" and (r.stdout or "") or tostring(r or "")' \
+    'local ok = (type(r) == "table" and r.code == 0 or text:find("\"code\":0", 1, true)) and text:find("wa-op-ok", 1, true)' \
+    'if ok then print("wa-op-ok") else print("wa: operation_failed: " .. text:sub(1, 300)) end' > "$work/op-probe.lua"
+  out="$( cd "$work" || exit 99
+    drop_developer_lua_root
+    export HOME="$home" XDG_CACHE_HOME="$home/.cache" XDG_CONFIG_HOME="$home/.config" WA_NO_FONT_SETUP=1 WA_SCRIPT="$work/op-probe.lua"
+    PATH="$prefix${pathextra:+:$pathextra}:/usr/local/bin:/usr/bin:/bin" timeout 120 "$prefix/wa" --db "$home/op-probe.db" 2>&1 )"; code=$?
+  printf '$ WA_SCRIPT=op-probe.lua wa (exit %s)\n%s\n' "$code" "$out" >> "$log"
+  printf '%s\n' "$out" | grep -qx 'wa-op-ok' \
+    || refuse operation_failed "$label: an operation (host.exec, through wa-operations-supervisor) did not run on the installed node: $(printf '%s\n' "$out" | grep -m1 -E '^wa: ' | cut -c1-240)" 1
+  say "$label: an operation through the supervisor -> ran (wa-op-ok)"
 }
 
 node_note() { [ "$with_node" = 1 ] && printf '' || printf '; the MCP Node runtime was a stand-in answering v%s (--with-node downloads the real one)' "$node_version"; }

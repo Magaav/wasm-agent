@@ -414,6 +414,14 @@ eq 'the record moved to the new release' "$(rec release)" v0.0.0-test2
 eq 'the replaced release is kept for rollback' "$(sed -n 's/^release=//p' "$P/.prev/installed.txt" 2>/dev/null | head -1)" v0.0.0-test
 [ -f "$P/.prev/wa" ] && ok 'and its binary with it' || bad 'previous binary not kept'
 
+# A name in .prev that is not a member name is refused before anything is restored (Fable 01/12): it would be a path.
+wa_now=$(sha_of "$P/wa"); printf 'x\n' > "$P/.prev/wa-x.y"
+real_front "$T/i1.json" --rollback
+[ "$rc" != 0 ] && printf '%s' "$out" | grep -q "bundle_member_invalid: .* holds 'wa-x.y'" \
+  && ok 'a .prev entry that is no member name refuses the rollback (bundle_member_invalid)' || bad 'rollback name check' "$out"
+eq 'and nothing was restored' "$(sha_of "$P/wa")" "$wa_now"
+rm -f "$P/.prev/wa-x.y"
+
 real_front "$T/i1.json" --rollback
 [ "$rc" = 0 ] && ok 'rollback (exit 0)' || bad 'rollback' "$out"
 eq 'rollback put the previous bytes back' "$(sha_of "$P/wa")" "$wa_before"
