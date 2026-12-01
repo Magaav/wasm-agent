@@ -475,7 +475,9 @@ fi
 # that may move it, and only when the move is NAMED: a deploy into another install dir than the recorded owner's is
 # refused here, before anything is installed, unless WA_DEPLOY_SENTINEL_OWNER_MOVE=1 says the home moves on purpose.
 SENTINEL_OWNER_FILE="$(wa_config_dir)/sentinel/owner"
-SENTINEL_OWNER_NEW="$(CDPATH= cd -- "$INSTALL_DIR" 2>/dev/null && pwd -P)/$SENTINEL_NAME"
+# The name is the non-Windows one on purpose: SENTINEL_NAME is resolved much later (from the built binary), and
+# Windows has no owner record (the case below). Reading SENTINEL_NAME here was "unbound" under set -u (#231).
+SENTINEL_OWNER_NEW="$(CDPATH= cd -- "$INSTALL_DIR" 2>/dev/null && pwd -P)/wa-sentinel"
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) SENTINEL_OWNER_FILE="" ;; esac
 if [ -n "$SENTINEL_OWNER_FILE" ] && [ -f "$SENTINEL_OWNER_FILE" ]; then
   SENTINEL_OWNER_WAS="$(head -1 "$SENTINEL_OWNER_FILE" 2>/dev/null | tr -d '\r')"
