@@ -54,6 +54,7 @@ SESSION=""
 PROMPT=""
 REQUEST_ID=""
 EXPECTED_SHA=""
+DEPLOY_TARGET_ARG=""
 while [ $# -gt 0 ]; do
   case "$1" in
     # --force exists for one decision and one only: replacing a running commit that the target does not
@@ -63,6 +64,8 @@ while [ $# -gt 0 ]; do
     --require-main) REQUIRE_MAIN=1; shift ;;
     --request-id) REQUEST_ID="${2:-}"; shift 2 ;;
     --expected-sha) EXPECTED_SHA="${2:-}"; shift 2 ;;
+    # --commit <sha>: deploy THAT proven artifact (Fable 30/11), from a detached worktree at it; see step 0a.
+    --commit) DEPLOY_TARGET_ARG="${2:-}"; shift 2 ;;
     --reason) REASON="${2:-}"; shift 2 ;;
     --session) SESSION="${2:-}"; shift 2 ;;
     --prompt) PROMPT="${2:-}"; shift 2 ;;
@@ -294,6 +297,9 @@ fail() {
   printf '%s\t%s\t%s\t%s\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" "${COMMIT:-unknown}" "${BRANCH:-unknown}" "$*" \
     >> "$INSTALL_DIR/deploy.log" 2>/dev/null
   write_result false "$*"
+  # FAIL_CODE: a refusal that is a DIFFERENT answer, not an error - 75 (EX_TEMPFAIL) is "the target is on main and
+  # its artifact is not published yet", which a requester may ask again for once it is (Fable 30/11).
+  [ -z "${FAIL_CODE:-}" ] || exit "$FAIL_CODE"
   # A requested deploy is answered, including when the answer is no - but not from here. The report belongs to
   # the sentinel that spawned this script (`deploy_outcome`), which settles it from the `result.json` written
   # just above, from this process's exit status, or from its own watchdog. It used to be queued here, and that
@@ -509,6 +515,60 @@ cd "$ROOT" || fail "cannot enter the worktree to deploy from: $ROOT"
 # landing may move it at any moment; the build reads a pinned worktree instead (step 3c).
 SOURCE_ROOT="$ROOT"
 
+# 0a. A NAMED TARGET IS A PROVEN ARTIFACT (Fable 30/11, the deploy lane's first rule). `--commit <sha>` deploys that
+#     commit when it is on origin/main AND a release installs it by download (scripts/lib/deploy-target.sh); anything
+#     else is refused naming the newest commit that is. It never moves a node backwards: a target the installed commit
+#     already contains is refused unless WA_DEPLOY_ROLLBACK=1 says this is a rollback. The deploy then runs from a
+#     detached worktree at the target - this script, that tree's sources - and step 0b's ancestry rule accepts it.
+# --expected-sha (the sentinel's protocol deploy) asks the same question: "this exact proven sha" (Fable 30/11, (iv)).
+if [ -n "$EXPECTED_SHA" ] && [ -n "$DEPLOY_TARGET_ARG" ] && [ "$EXPECTED_SHA" != "$DEPLOY_TARGET_ARG" ]; then
+  fail "refused(target_twice): --commit $DEPLOY_TARGET_ARG and --expected-sha $EXPECTED_SHA name two targets; give one"
+fi
+[ -n "$DEPLOY_TARGET_ARG" ] || DEPLOY_TARGET_ARG="$EXPECTED_SHA"
+DEPLOY_PROVEN=""
+if [ -n "$DEPLOY_TARGET_ARG" ]; then
+  . "$(cd "$(dirname "$0")" && pwd)/lib/deploy-target.sh" || fail "refused(target_lib_missing): scripts/lib/deploy-target.sh is not beside this script"
+  git -C "$ROOT" fetch -q origin 2>/dev/null || true
+  TARGET_SHA="$(git -C "$ROOT" rev-parse --verify -q "$DEPLOY_TARGET_ARG^{commit}" 2>/dev/null)" \
+    || fail "refused(target_unknown): $DEPLOY_TARGET_ARG is not a commit this checkout has (git fetch, or name a full sha)"
+  git -C "$ROOT" merge-base --is-ancestor "$TARGET_SHA" origin/main 2>/dev/null \
+    || fail "refused(target_not_on_main): ${TARGET_SHA:0:12} is not on origin/main; a deploy installs main commits only"
+  if wa_deploy_proven "$ROOT" "$TARGET_SHA"; then
+    DEPLOY_PROVEN=yes
+  elif [ "${WA_DEPLOY_UNPROVEN:-0}" = 1 ]; then
+    # (v): building a commit no release installs is allowed only when asked for by name, and the install record says so.
+    DEPLOY_PROVEN=unproven-by-request
+    note "WA_DEPLOY_UNPROVEN=1: ${TARGET_SHA:0:12} has no release installable by download; building it from source, recorded as proven=unproven-by-request"
+  else
+    NEWEST_PROVEN="$(wa_deploy_newest_proven "$ROOT")" || NEWEST_PROVEN=""
+    # The machine-readable line a requester reads (the old one sees a refusal; the new one can ask for this sha).
+    echo "deploy: newest_proven=${NEWEST_PROVEN:-none}" >&2
+    # Not yet proven: on main and newer than the newest proven - its artifact may still be on its way. Exit 75.
+    if [ -n "$NEWEST_PROVEN" ] && git -C "$ROOT" merge-base --is-ancestor "$NEWEST_PROVEN" "$TARGET_SHA" 2>/dev/null; then FAIL_CODE=75; fi
+    [ -n "$NEWEST_PROVEN" ] || FAIL_CODE=""
+    fail "refused(target_not_proven): ${TARGET_SHA:0:12} has no release installable by download; the newest proven commit is ${NEWEST_PROVEN:-none found among the newest ${WA_DEPLOY_PROVEN_SCAN:-20} commits of origin/main}${NEWEST_PROVEN:+ - ask for that one: --commit $NEWEST_PROVEN, or --expected-sha $NEWEST_PROVEN from a sentinel}. Nothing was built."
+  fi
+  INSTALLED_SHA="$(sed -n 's/^commit=//p' "$INSTALL_DIR/installed.txt" 2>/dev/null | head -1)"
+  if [ -n "$INSTALLED_SHA" ] && [ "$INSTALLED_SHA" != "$TARGET_SHA" ] && [ "${WA_DEPLOY_ROLLBACK:-0}" != 1 ] \
+    && git -C "$ROOT" cat-file -e "$INSTALLED_SHA^{commit}" 2>/dev/null \
+    && git -C "$ROOT" merge-base --is-ancestor "$TARGET_SHA" "$INSTALLED_SHA" 2>/dev/null; then
+    fail "refused(target_behind_installed): ${TARGET_SHA:0:12} is older than the installed ${INSTALLED_SHA:0:12}; a deploy moves forward only (WA_DEPLOY_ROLLBACK=1 with --reason for a rollback). Nothing was built."
+  fi
+  if [ "$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)" != "$TARGET_SHA" ]; then
+    TARGET_TREES="${WA_DEPLOY_PIN_DIR:-${TMPDIR:-/tmp}/wa-deploy-pins}"
+    TARGET_TREE="$TARGET_TREES/target-${TARGET_SHA:0:12}"
+    mkdir -p "$TARGET_TREES" || fail "refused(target_tree_unwritable): $TARGET_TREES"
+    if [ "$(git -C "$TARGET_TREE" rev-parse HEAD 2>/dev/null)" != "$TARGET_SHA" ]; then
+      git -C "$ROOT" worktree remove --force "$TARGET_TREE" >/dev/null 2>&1; rm -rf "$TARGET_TREE"
+      git -C "$ROOT" worktree add -q --detach "$TARGET_TREE" "$TARGET_SHA" >/dev/null 2>&1 \
+        || fail "refused(target_tree_failed): could not make a worktree at ${TARGET_SHA:0:12} in $TARGET_TREE"
+    fi
+    note "deploying the proven artifact ${TARGET_SHA:0:12} from $TARGET_TREE (the checkout $SOURCE_ROOT is at $(git -C "$ROOT" rev-parse --short=12 HEAD))"
+    ROOT="$TARGET_TREE"; SOURCE_ROOT="$ROOT"; export WA_DEPLOY_ROOT="$ROOT"
+    cd "$ROOT" || fail "cannot enter $ROOT"
+  fi
+fi
+
 # THE DEPLOY SAYS IT IS RUNNING BEFORE ANY NETWORK - AND AFTER THE REFUSALS THAT NEED NONE (25/11, Fable).
 # The record used to be written after the lock claim - after the components preflight, the git fetches, the program
 # download and provisioning: the WHOLE download on a fleet node (49 s on work). During it nothing said a deploy was
@@ -633,7 +693,10 @@ while :; do
   # A detached worktree is a build pin, and no landing ever moves one. Waiting the whole bound for it to
   # become origin/main was 600 s spent on an answer that cannot change (wasm_the_first 2026-11-11, where
   # the cause was WA_DEPLOY_ROOT inherited by the watcher from the deploy that started it). Say it once.
-  if [ "$HEAD_NOW" != "$MAIN_NOW" ] && [ "$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" = "HEAD" ]; then
+  # ANCESTRY DECIDES FIRST (Fable 30/11): a detached tree at a commit that IS on main is a main commit (the rule just
+  # below), and deploying a proven artifact means exactly such a tree. Only a detached tree OFF main is stale.
+  if [ "$HEAD_NOW" != "$MAIN_NOW" ] && [ "$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" = "HEAD" ] \
+    && ! git merge-base --is-ancestor "$HEAD_NOW" "$MAIN_NOW" 2>/dev/null; then
     fail "refused(source_pin_stale): $SOURCE_ROOT is a detached worktree at ${HEAD_NOW:0:12} and origin/main is ${MAIN_NOW:0:12}; a landing never fast-forwards a detached tree, so this wait could only time out after ${WA_TREE_WAIT}s. Unset WA_DEPLOY_ROOT (a deploy exports it for the processes it starts and a watcher started by one inherits it), or point it at the canonical checkout. Nothing was built."
   fi
   # IS THIS TREE ON MAIN, OR IS IT THE TIP? (P0, 27/11: a peer's update waited the full 600 s and refused
@@ -761,7 +824,8 @@ RELEASE="$(git describe --tags --exact-match "$COMMIT" 2>/dev/null | sed 's/^v//
 if [ -n "$EXPECTED_SHA" ]; then
   case "$REQUEST_ID" in ''|*[!a-zA-Z0-9-]*) fail "invalid protocol request id" ;; esac
   [ "$(git rev-parse HEAD)" = "$EXPECTED_SHA" ] || fail "source changed from expected SHA before build"
-  [ "$(git rev-parse origin/main)" = "$EXPECTED_SHA" ] || fail "expected SHA is not exact origin/main"
+  # On main, not the tip (Fable 30/11, (iv)): step 0a proved it, and checks it again here against the fetched main.
+  git merge-base --is-ancestor "$EXPECTED_SHA" origin/main 2>/dev/null || fail "expected SHA is not on origin/main"
 fi
 
 # 2b. The port this deploy will be restarted onto, and who is holding it right now.
@@ -2388,10 +2452,10 @@ record_installed() {
   # `install_dir=` is the record's own statement of where it was written, and of which directory the machine
   # runs the node from. A record that cannot say that is a record a later reader has to guess about - and
   # `~/.wasm-agent/installed.txt`, empty on the node this rule was written for, is what guessing looks like.
-  printf 'commit=%s\nbranch=%s\ndirty=%s\nsha256=%s\nsentinel_sha256=%s\nupgrade_sha256=%s\ninstall_dir=%s\nservice_install_dir=%s\nsource_provenance=clean-built-by-deploy\nrecord_role=final\nvia=deploy.sh\nsource_worktree=%s\nbuild_pin=%s\nat=%s\nreason=%s\n' \
+  printf 'commit=%s\nbranch=%s\ndirty=%s\nsha256=%s\nsentinel_sha256=%s\nupgrade_sha256=%s\ninstall_dir=%s\nservice_install_dir=%s\nsource_provenance=clean-built-by-deploy\nrecord_role=final\nvia=deploy.sh\nsource_worktree=%s\nbuild_pin=%s\nat=%s\nreason=%s\nproven=%s\n' \
     "$record_commit" "$BRANCH" "$record_dirty" "$HASH" "$SENTINEL_HASH" "$UPGRADE_HASH" "$INSTALL_DIR" "${WA_SERVICE_DIR:-unverified}" \
     "${SOURCE_ROOT:-$ROOT}" "${BUILD_PIN:-unpinned}" \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$reason_line" \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$reason_line" "${DEPLOY_PROVEN:-unchecked}" \
     > "$record_tmp" || fail "node installed, but installed.txt could not be written"
   # The identity the binary reported, beside the ids above: with build_info=yes a reader can see that commit=
   # is the bytes' own answer rather than this deploy's intention, and an ancestry override is a record instead
@@ -2980,7 +3044,8 @@ esac
 echo "deploy: /health -> $(curl -s -m 5 "http://127.0.0.1:$PORT/health" | head -c 260)"
 if [ -n "$EXPECTED_SHA" ]; then
   [ "$(git rev-parse HEAD)" = "$EXPECTED_SHA" ] && [ -z "$(git status --porcelain)" ] \
-    && [ "$(git ls-remote origin refs/heads/main | awk '{print $1}')" = "$EXPECTED_SHA" ] \
+    && { REMOTE_MAIN_NOW="$(git ls-remote origin refs/heads/main | awk '{print $1}')"; [ "$REMOTE_MAIN_NOW" = "$EXPECTED_SHA" ] \
+         || { git fetch -q origin 2>/dev/null; git merge-base --is-ancestor "$EXPECTED_SHA" "$REMOTE_MAIN_NOW" 2>/dev/null; }; } \
     || fail "source changed before final installation record"
 fi
 PROOF_NODE_SCRIPT="$ROOT/scripts/sentinel-install-proof.mjs"; PROOF_NODE_ROOT="$ROOT"; PROOF_NODE_INSTALL="$INSTALL_DIR"
