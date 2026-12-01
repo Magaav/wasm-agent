@@ -64,6 +64,9 @@ esac
 NODEV=24.22.1
 SENTINEL="$(dirname "$BIN")/wa-sentinel"
 [ -x "$SENTINEL" ] || SENTINEL=""
+# THE OTHER MEMBERS travel beside wa in a real bundle (scripts/lib/node-binaries.sh WA_BUNDLE_MEMBERS): the wa this
+# fixture installs is main's, and it needs wa-term beside it (term_program_missing otherwise, measured 01/12).
+. "$ROOT/scripts/lib/node-binaries.sh" || { printf 'FAIL node_binaries_lib: scripts/lib/node-binaries.sh cannot be loaded\n' >&2; exit 1; }
 
 # ---- one signed release ---------------------------------------------------------------------------------
 # mkbundle <dir> <wa_version> [member] -> the archive beside <dir> plus its manifest sha, on stdout
@@ -71,7 +74,16 @@ mkbundle() {
   local dir="$1" version="$2" tamper="$3"
   mkdir -p "$dir/ui" "$dir/scripts/linux" || return 1
   cp "$BIN" "$dir/wa" || return 1
-  if [ -n "$SENTINEL" ]; then cp "$SENTINEL" "$dir/wa-sentinel"; else cp "$BIN" "$dir/wa-sentinel"; fi || return 1
+  # THE STAND-IN SENTINEL IS NEVER wa ITSELF (measured 01/12 18:47Z): `wa status` asks `wa-sentinel status`
+  # (lua/core/status.lua), so a copy of wa there answered by running `wa status` again - a fork chain in every scratch
+  # install, load 56 on 16 cores. With no real sentinel beside WA_BIN the stand-in is a real ELF that answers nothing.
+  if [ -n "$SENTINEL" ]; then cp "$SENTINEL" "$dir/wa-sentinel"; else cp "$(type -P true)" "$dir/wa-sentinel"; fi || return 1
+  local member
+  for member in $WA_BUNDLE_MEMBERS; do
+    [ "$member" = wa-sentinel ] && continue
+    [ "$tamper" = "no-$member" ] && continue
+    [ -x "$(dirname "$BIN")/$member" ] && { cp "$(dirname "$BIN")/$member" "$dir/$member" || return 1; }
+  done
   printf '<html>fixture ui %s</html>\n' "$version" > "$dir/ui/index.html" || return 1
   # THE UPDATER travels in the bundle, which is what makes the upgrade proof possible: the installed node updates
   # itself with the bytes it was installed with.
@@ -239,6 +251,31 @@ run_proof "$T/base-pin" pin
 [ "$rc" = 1 ] && printf '%s' "$out" | grep -q 'installer_hash_mismatch' \
   && ok 'a core whose hash is not the entry installer pin installs nothing (installer_hash_mismatch)' || bad 'the installer pin refusal' "$out"
 [ -d "$T/scratch-pin" ] && ok 'and the failing run kept its scratch directory' || bad 'the kept scratch directory'
+
+# ---- 5. A BUNDLE MISSING A MEMBER (Fable 01/12): the v0.1.3 rehearsal installed, verified and said "current" for a
+# bundle with no wa-term, and every command then printed `wa: term_program_missing`. The prover must be red on it.
+NOTERM_DIR="$T/noterm"
+NOTERM_MANIFEST="$(mkbundle "$NOTERM_DIR" "0.1.1-fixture" no-wa-term)" || bad 'the no-wa-term fixture could not be built'
+mkdir -p "$T/rel-noterm"; cp "$NOTERM_DIR.tar.gz" "$T/rel-noterm/wa-linux-$SHORT.tar.gz"
+python3 "$ROOT/scripts/lib/release-fixture-sign.py" "$T/rel-noterm" --key A >/dev/null 2>&1
+cp -a "$T/base" "$T/base-noterm"
+write_index "$T/base-noterm" \
+  "$(entry "v0.1.1-fixture" "$NOTERM_MANIFEST" "$T/rel-noterm/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-noterm/wa-linux-$SHORT.tar.gz")" "$PIN")" \
+  "$(entry "v0.1.0-fixture" "$PREV_MANIFEST" "$T/rel-prev/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-prev/wa-linux-$SHORT.tar.gz")" "$PIN")"
+run_proof "$T/base-noterm" noterm
+[ "$rc" = 1 ] && printf '%s' "$out" | grep -q 'plain_verb_error: fresh: .wa status.' \
+  && ok 'a bundle without wa-term is RED: wa status prints wa: term_program_missing and the prover refuses (plain_verb_error), though the updater says current' \
+  || bad 'the bundle missing wa-term was not refused by plain_verb_error' "$out"
+printf '%s' "$out" | grep -q 'term_program_missing' && ok 'and the refusal quotes the node own words (term_program_missing)' || bad 'the term_program_missing word' "$out"
+
+# ---- 6. NOTHING OUTLIVES THE ROW: a process whose binary sits under this test's scratch is a leak (the 01/12 storm
+# was 58 of them). Counted, then stopped, so a red here never leaves the machine loaded.
+leaked=""
+for p in $(pgrep -u "$(id -u)" . 2>/dev/null); do
+  case "$(readlink "/proc/$p/exe" 2>/dev/null)" in "$T"/*) leaked="$leaked $p" ;; esac
+done
+[ -z "$leaked" ] && ok 'no process from the scratch installs outlives the row (0 left)' \
+  || { bad "processes from the scratch installs outlived the row:$leaked" "$(for p in $leaked; do ps -o pid=,args= -p "$p"; done 2>/dev/null | head -5)"; kill $leaked 2>/dev/null; }
 
 if [ "$failed" = 0 ]; then printf '\nfresh-install-test ok (%d checks)\n' "$pass"; else printf '\nfresh-install-test FAILED (%d passed, %d failed)\n' "$pass" "$failed"; fi
 [ "$failed" = 0 ]
