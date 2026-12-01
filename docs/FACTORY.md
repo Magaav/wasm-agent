@@ -3,6 +3,7 @@
 > numbers are not the cost of landing a wave and must not be used to price one.
 
 Architecture laws: ARCHITECTURE.md (your brief names the ones that apply).
+Off means off for the factory too (ARCHITECTURE.md law 20): a dormant feature is not built, not checked by a landing that does not touch it, and its reds are never charged to a landing.
 
 # The factory — running a batch of delegated work to landed code
 
