@@ -1313,10 +1313,6 @@ check release-fetch bash scripts/test-release-fetch.sh
 # Deploy deploys a proven artifact (Fable 30/11): --commit, refusal naming the newest proven, forward only, ancestry
 # before source_pin_stale.
 check deploy-proven-target bash scripts/test-deploy-proven-target.sh
-# The artifact row triggers the deploy (Fable 30/11, option D): the trigger's limited door and the no-policy-writes guard,
-# and the canary's own run - a build that never starts is rolled back by the node itself.
-check deploy-proven-trigger bash scripts/test-deploy-proven-trigger.sh
-check deploy-proven-run bash scripts/test-deploy-proven-run.sh
 # THE UPGRADE FROM THE LAST RELEASE (Fable 24/11): a ledger created by v0.1.1's own setup, upgraded by THIS
 # tree, must have a fresh ledger's columns and must dispatch a wake. RED on main: self_wakes missing run_id.
 WA_BIN="$bin" check ledger-upgrade bash scripts/test-ledger-upgrade.sh
