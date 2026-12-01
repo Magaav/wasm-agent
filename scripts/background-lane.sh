@@ -36,5 +36,5 @@ if [ "$n" -ge 2 ] && command -v taskset >/dev/null 2>&1; then prefix+=(taskset -
 command -v chrt >/dev/null 2>&1 && prefix+=(chrt --idle 0)
 prefix+=(nice -n 19)
 command -v ionice >/dev/null 2>&1 && prefix+=(ionice -c3)
-if [ "${WA_BG_LANE_DRY:-}" = 1 ]; then printf '%s\n' "${prefix[*]} $*"; printf 'env WA_BUILD_HOST_LOCK_HELD=%s WA_COMPONENT_BUILD_ROOT=%s CARGO_BUILD_JOBS=%s WA_FAST_JOBS=%s\n' "$WA_BUILD_HOST_LOCK_HELD" "${WA_COMPONENT_BUILD_ROOT:-}" "$CARGO_BUILD_JOBS" "$WA_FAST_JOBS"; exit 0; fi
+if [ "${WA_BG_LANE_DRY:-}" = 1 ]; then printf '%s\n' "${prefix[*]} $*"; printf 'env WA_BUILD_HOST_LOCK_HELD=%s WA_COMPONENT_BUILD_ROOT=%s\n' "$WA_BUILD_HOST_LOCK_HELD" "${WA_COMPONENT_BUILD_ROOT:-}"; printf 'caps CARGO_BUILD_JOBS=%s WA_FAST_JOBS=%s\n' "$CARGO_BUILD_JOBS" "$WA_FAST_JOBS"; exit 0; fi
 exec "${prefix[@]}" "$@"
