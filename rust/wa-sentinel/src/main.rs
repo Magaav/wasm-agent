@@ -86,6 +86,12 @@ mod holders_tests;
 
 mod deploy_protocol;
 mod deploy_bootstrap;
+// The artifact row's door (Fable 30/11): sha only, bounded by the proven pin, the signed artifact, forward-only and
+// the node's own auto policy.
+mod deploy_proven;
+#[cfg(test)]
+#[path = "deploy_proven_tests.rs"]
+mod deploy_proven_tests;
 // One deploy, one report, written on disk before the installer starts and settled by whichever process
 // outlives it: the sentinel's wait on the child, the installer's own result file, or the watchdog.
 mod installer_outcome;
@@ -155,6 +161,11 @@ pub(crate) fn home() -> PathBuf {
         }
     }
     std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("."))
+}
+
+pub(crate) fn paths_json() -> Value {
+    let config = home().join(".wasm-agent");
+    json!({"home": home(), "config": config, "box": config.join("sentinel"), "installed_binary": installed_binary()})
 }
 
 fn config_dir() -> PathBuf {
@@ -1852,7 +1863,22 @@ fn append_to_capture(path: &Path, text: &str) {
 /// spawn here, which deliberately inherits no handles at all; redirecting the child's output is what the
 /// standard spawn can do and that one cannot, so the flags moved to `winproc::detached_flags`.)
 fn start_deploy_detached(script: &Path, capture: &Path, reason: &str, interpreter: &str, args: &[String]) -> Result<String> {
-    use std::process::{Command, Stdio};
+    start_deploy_detached_without(script, capture, reason, interpreter, args, &[])
+}
+
+/// The detached child's command, with `remove` taken out of the environment it inherits - one builder, so what a test
+/// inspects is what is spawned. (A systemd-unit deploy does not inherit this process's environment at all.)
+pub(crate) fn detached_command(interpreter: &str, args: &[String], remove: &[&str]) -> Result<std::process::Command> {
+    let mut command = std::process::Command::new(interpreter);
+    wa_operation::shell_env::configure_command(&mut command).context("prepare detached Git shell environment")?;
+    command.args(args);
+    for key in remove { command.env_remove(key); }
+    Ok(command)
+}
+
+/// `start_deploy_detached` with variables the child must NOT inherit (deploy-proven: its test seams, Fable 30/11).
+pub(crate) fn start_deploy_detached_without(script: &Path, capture: &Path, reason: &str, interpreter: &str, args: &[String], remove: &[&str]) -> Result<String> {
+    use std::process::Stdio;
     let mut file = open_capture(capture)?;
     // Where the deploy may run is decided from who owns the *watcher* (`role::placement`), never from where
     // this process happens to sit: under a supervisor the deploy becomes its own transient unit, so
@@ -1906,10 +1932,8 @@ fn start_deploy_detached(script: &Path, capture: &Path, reason: &str, interprete
         role::Placement::Detached => {}
     }
     write_to_capture(&mut file, &deploy_capture_header(script, reason, "detached", now_epoch()));
-    let mut command = Command::new(interpreter);
-    wa_operation::shell_env::configure_command(&mut command).context("prepare detached Git shell environment")?;
+    let mut command = detached_command(interpreter, args, remove)?;
     command
-        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::from(file.try_clone().context("duplicate the capture handle for stdout")?))
         .stderr(Stdio::from(file));
@@ -2074,7 +2098,7 @@ fn is_management_verb(verb: &str) -> bool {
 /// child deadline turns that deadlock into a kill. Kept as a named predicate so the next verb that
 /// stops the node has somewhere to be right, and `tests` below fail if it is forgotten.
 fn waits_for_idle(verb: &str) -> bool {
-    matches!(verb, "restart" | "spell" | "deploy" | "stop")
+    matches!(verb, "restart" | "spell" | "deploy" | "stop" | "deploy-proven")
 }
 
 /// Is this the installer? Compared by exact file name, because the `run` door has legitimate scripts whose
@@ -2352,6 +2376,7 @@ fn perform(request: &Value) -> Result<String> {
                 verb_deploy_script(&script, request["id"].as_str().unwrap_or(""), session, prompt, reason, &deploy_capture_path(), forced)
             }
         }
+        "deploy-proven" => deploy_proven::perform(request),
         "run" => {
             validate_run_continuation(request)?;
             let script = request.get("script").and_then(Value::as_str).unwrap_or("");
@@ -3177,7 +3202,7 @@ fn deploy_requests_in(dir: &Path) -> Result<Vec<PathBuf>> {
 /// The verbs `request` accepts - the same set `perform` knows how to carry out. It lives here, next to the
 /// parser, because `request` is what must refuse a verb it does not recognise: a request file whose only
 /// possible outcome is `unknown verb` is durable state created by a question.
-const REQUEST_VERBS: [&str; 7] = ["restart", "recover", "wake", "deploy", "run", "spell", "stop"];
+const REQUEST_VERBS: [&str; 8] = ["restart", "recover", "wake", "deploy", "run", "spell", "stop", "deploy-proven"];
 
 fn print_request_help() {
     println!("wa-sentinel request <verb> [options]");
@@ -3272,7 +3297,15 @@ fn request(args: &[String]) -> Result<()> {
         }
         if !args[index].starts_with("--") { bail!("request option must start with --; no request written"); }
         let key = args[index].trim_start_matches("--").to_string();
-        if !["reason","session","owner","prompt","script","file","expected-sha"].contains(&key.as_str()) {
+        // deploy-proven TAKES THE SHA AND NOTHING ELSE (Fable 30/11): no reason, owner, session or flag - the door's
+        // behaviour may not depend on anything a requester can word. Its reason is the sentinel's own (below).
+        if verb == "deploy-proven" && key != "sha" {
+            bail!("deploy-proven takes exactly --sha <full sha>, not {}; no request written", args[index]);
+        }
+        if verb != "deploy-proven" && key == "sha" {
+            bail!("--sha belongs to deploy-proven; no request written");
+        }
+        if !["reason","session","owner","prompt","script","file","expected-sha","sha"].contains(&key.as_str()) {
             bail!("unknown request option {}; no request written",args[index]);
         }
         if fields.contains_key(&key) { bail!("duplicate request option; no request written"); }
@@ -3281,6 +3314,15 @@ fn request(args: &[String]) -> Result<()> {
         index += 2;
     }
     if verb=="run"{validate_run_continuation(&Value::Object(fields.clone()))?;}
+    if verb == "deploy-proven" {
+        if dedupe_deploy || fields.contains_key("force") { bail!("deploy-proven takes exactly --sha <full sha>; no request written"); }
+        let sha = fields.get("sha").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+        if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("deploy-proven needs --sha <full 40-hex commit sha>; no request written");
+        }
+        fields.insert("sha".into(), json!(sha.clone()));
+        fields.insert("reason".into(), json!(format!("artifact row {}", &sha[..12])));
+    }
     // THE FORCE NEEDS ITS REASON, at the door: a request file whose only possible outcome is "refused for want of
     // a reason" is durable state created by a question (round-3 item 5).
     if fields.get("force").and_then(Value::as_bool)==Some(true) && verb!="deploy" {
@@ -3354,7 +3396,7 @@ fn request(args: &[String]) -> Result<()> {
     // still running), and the session's report fell through to the 900s watchdog instead of arriving with the
     // installer's own verdict. The record id and the request id are the same string on purpose: it is how a
     // result file, a queue step and a ledger record are known to be about one deploy.
-    if verb == "deploy" && !fields.contains_key("id") {
+    if (verb == "deploy" || verb == "deploy-proven") && !fields.contains_key("id") {
         fields.insert("id".into(), json!(stamp));
     }
     let path = sentinel_dir().join("requests").join(format!("{stamp}.json"));
@@ -4612,6 +4654,9 @@ fn main() -> Result<()> {
         },
         "once" => {let _lock=jobs::lock()?;process_requests(false,&mut Held::default()).map(|n| say(&format!("{n} request(s) handled"))) },
         "status" => status(),
+        // WHERE THIS SENTINEL'S BOX IS, as this binary resolves it (Fable 30/11): the deploy trigger asks instead of
+        // deriving it in bash, so the two cannot disagree. Pure: it creates nothing.
+        "paths" => { println!("{}", paths_json()); Ok(()) },
         // The `/health` document on its own verb: `status` is the operator's short read and must stay
         // short, while this is the machine-readable body a script or a person debugging parses. A flag on
         // `status` would have kept the four-kilobyte wall one keystroke away from the facts.
