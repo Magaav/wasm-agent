@@ -120,7 +120,12 @@ async function flakyName() {
   const TRAIN = {WA_LANDING_TRAIN: '1'};
   const flag = path.join(WORK, 'flaky-flag'); fs.writeFileSync(flag, 'red');
   const slept = path.join(WORK, 'flaky-slept');
-  const checks = `if [ -e ${flag} ] && [ -e scripts/flaky-x.sh ]; then [ -e ${slept} ] || { touch ${slept}; sleep 3; }; rm -f ${flag}; printf "lua\\tscripts/flaky-x.sh\\n" >> "$WA_SHIP_FAILED"; echo "FAIL scripts/flaky-x.sh"; exit 1; fi; echo fixture-checks-ran`;
+  const goOn = path.join(WORK, 'flaky-go');
+  // THE TRAIN'S FIRST RUN WAITS FOR THIS CASE, NOT FOR A CLOCK (measured 01/12): a `sleep 8` held the window open for
+  // the `riding` poll below and cost 8 s; the `sleep 3` this mission first cut it to was narrow enough that the poll
+  // missed it and burned its whole 120 s bound (run 3 of the first measurement triple did exactly that - a flaky
+  // check, which is a weakened one). The stub now holds its run until this case has made the withdraw attempt.
+  const checks = `if [ -e ${flag} ] && [ -e scripts/flaky-x.sh ]; then [ -e ${slept} ] || { touch ${slept}; while [ ! -e ${goOn} ]; do sleep 0.05; done; }; rm -f ${flag}; printf "lua\\tscripts/flaky-x.sh\\n" >> "$WA_SHIP_FAILED"; echo "FAIL scripts/flaky-x.sh"; exit 1; fi; echo fixture-checks-ran`;
   const hold = lander(['acquire', '--branch', 'change/f-holds', '--owner', SESSION, '--wait-seconds', '60']);
   const holdId = rowIdOf(await waitFor(hold, /GRANTED/, 'the holder to be granted'));
   branch('change/flaky-h', 'scripts/flaky-h.sh', 'echo h\n');
@@ -137,6 +142,9 @@ async function flakyName() {
   let riding = false;
   for (let i = 0; i < 1200 && !riding; i++) { riding = /riding: .*flaky-x on train/.test(q(['status']).stdout); if (!riding) await new Promise(r => setTimeout(r, 100)); }
   const wd = q(['withdraw', '--id', String(ids[1]), '--owner', SESSION, '--evidence', 'fixture: withdraw while riding']);
+  // LET THE RUN FINISH WHATEVER HAPPENED: opened before the check, so a red here can never leave the train's stub
+  // waiting for a case that has already thrown.
+  fs.writeFileSync(goOn, 'go\n');
   check('withdraw on a riding row is refused: it is the train\'s until it returns', riding && wd.status === 75 && /riding: #\d+ is riding train #\d+; withdraw it after it returns/.test(wd.stdout + wd.stderr), wd.stdout + wd.stderr);
   // The flake clears once X is ejected (its lone run is green).
   for (let i = 0; i < 120; i++) {
