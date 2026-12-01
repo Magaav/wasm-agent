@@ -365,27 +365,13 @@ wa_component_fetch_assets() {
     done
     return 0
   fi
-  if command -v gh >/dev/null 2>&1; then
-    out="$(gh release download "$tag" -R "$repo" -D "$dest" \
-      -p "$name.wasm" -p "$name.json" -p components.lock 2>&1)"; rc=$?
-    if [ "$rc" -eq 0 ] && [ -f "$dest/$name.wasm" ] && [ -f "$dest/$name.json" ] && [ -f "$dest/components.lock" ]; then
-      return 0
-    fi
-    # gh without a token on the node, a release that is not there yet: the anonymous URL may still work. gh's
-    # OWN last line is kept - a missing token, a rate limit and a missing asset otherwise sound the same.
-    echo "component_release_gh_failed: gh could not download $tag from $repo (exit $rc: $(printf '%s\n' "$out" | sed '/^[[:space:]]*$/d' | tail -n 1)); trying the public asset URL" >&2
-    rm -f "$dest/$name.wasm" "$dest/$name.json" "$dest/components.lock"
-  fi
-  command -v curl >/dev/null 2>&1 || {
-    echo "component_release_unreachable: $name: no curl and no gh on this host, so nothing can be fetched" >&2
-    return 8
-  }
-  command -v wa_download_asset >/dev/null 2>&1 || {
+  command -v wa_release_fetch >/dev/null 2>&1 || {
     echo "component_download_lib_missing: scripts/lib/download-asset.sh is not beside this tree, so the $name bundle cannot be fetched" >&2
     return 8
   }
+  # ONE OWNER (scripts/lib/download-asset.sh wa_release_fetch): gh only with a token, else the public URL first.
   for asset in $assets; do
-    if reason="$(wa_download_asset "https://github.com/$repo/releases/download/$tag/$asset" "$dest/$asset" "$asset")"; then continue; fi
+    if reason="$(wa_release_fetch "$repo" "$tag" "$asset" "$dest" "$asset")"; then continue; fi
     echo "component_release_unreachable: ${reason#node_release_unreachable: }" >&2
     rm -f "$dest/$asset" "$dest/$asset.part" "$dest/$asset.part.hdr" "$dest/$asset.part.code" "$dest/$asset.part.err"
     return 8

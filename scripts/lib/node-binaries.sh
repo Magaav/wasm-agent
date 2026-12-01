@@ -607,23 +607,12 @@ wa_node_fetch_asset() {
     rm -f "$dest/$asset" "$dest/$asset.part" "$dest/$asset.part.hdr" "$dest/$asset.part.code" "$dest/$asset.part.err"
     return 8
   fi
-  if command -v gh >/dev/null 2>&1; then
-    out="$(gh release download "$tag" -R "$repo" -D "$dest" -p "$asset" 2>&1)"; rc=$?
-    if [ "$rc" -eq 0 ] && [ -f "$dest/$asset" ]; then
-      return 0
-    fi
-    # gh without a token on the node, or a release that is not there yet: the anonymous URL may work. gh's
-    # OWN last line is kept - a missing token, a rate limit and a missing asset otherwise sound the same.
-    printf 'node_release_gh_failed: gh could not download %s/%s (exit %s: %s); trying the public asset URL\n' \
-      "$tag" "$asset" "$rc" "$(printf '%s\n' "$out" | sed '/^[[:space:]]*$/d' | tail -n 1)"
-    rm -f "$dest/$asset"
-  fi
-  command -v curl >/dev/null 2>&1 || { printf 'node_release_unreachable: %s/%s: no curl and no gh on this host, so nothing can be fetched\n' "$tag" "$asset"; return 8; }
-  command -v wa_download_asset >/dev/null 2>&1 || {
+  command -v wa_release_fetch >/dev/null 2>&1 || {
     printf 'node_download_lib_missing: scripts/lib/download-asset.sh is not beside this tree, so %s cannot be fetched\n' "$asset"
     return 8
   }
-  out="$(wa_download_asset "https://github.com/$repo/releases/download/$tag/$asset" "$dest/$asset" "$(wa_download_label "$asset")")"; rc=$?
+  # ONE OWNER (scripts/lib/download-asset.sh wa_release_fetch): gh only with a token, else the public URL first.
+  out="$(wa_release_fetch "$repo" "$tag" "$asset" "$dest" "$(wa_download_label "$asset")")"; rc=$?
   [ -z "$out" ] || printf '%s\n' "$out"
   [ "$rc" -eq 0 ] && return 0
   rm -f "$dest/$asset" "$dest/$asset.part" "$dest/$asset.part.hdr" "$dest/$asset.part.code" "$dest/$asset.part.err"
