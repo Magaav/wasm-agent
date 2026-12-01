@@ -31,6 +31,10 @@ scripts/test-graph-watch.lua  # lua error: [string "scripts/test-graph-watch.lua
 scripts/test-history-search.lua  # 
 scripts/test-mcp.lua  # lua error: [string "scripts/test-mcp.lua"]:16: assertion failed!
 scripts/test-mcp-recovery.lua  # lua error: [string "scripts/test-mcp-recovery.lua"]:4: assertion failed!
+# The fast path gives a row no WA_NODE, no MCP_TEST_SOURCE and no POSIX shell to kill a child with: this one
+# starts a real stdio session against scripts/fixtures/mcp-peer.mjs and kills it with a real signal, so it
+# runs in the full gate (scripts/test.sh) where those are provided.
+scripts/test-mcp-supervisor.lua  # lua error: [string "scripts/test-mcp-supervisor.lua"]:15: assertion failed!
 scripts/test-native-target-alias.lua  # lua error: [string "scripts/test-native-target-alias.lua"]:4: attempt to concatenate a nil
 scripts/test-native-target-resource.lua  # lua error: [string "scripts/test-native-target-resource.lua"]:7: attempt to concatenate a 
 scripts/test-operation-reconcile-json.lua  # lua error: [string "scripts/test-operation-reconcile-json.lua"]:4: assertion failed!
