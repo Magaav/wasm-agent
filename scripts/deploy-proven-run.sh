@@ -10,10 +10,12 @@
 #    ITSELF (scripts/rollback-node.sh, the pair deploy.sh kept) - no operator step.
 # The verdict is one JSON line in --result: {"sha","ok","seconds","why","rolled_back","at"}, which the release lane
 # reads into the artifact row ("deploy: running in Ns" | "deploy: failed <why>").
-# Seams (tests): WA_DEPLOY_PROVEN_DEPLOY, WA_DEPLOY_PROVEN_HEALTH, WA_DEPLOY_PROVEN_ROLLBACK replace the three commands.
+# Seams (tests only): WA_DEPLOY_PROVEN_DEPLOY, _HEALTH, _ROLLBACK replace the three commands and WA_DEPLOY_PROVEN_BOUND the
+# bound - honoured ONLY under --seams-from-env, which the sentinel never passes (and it strips the four from the
+# environment it starts this with): nothing in a node's environment decides what runs with install power (Fable 30/11).
 set -uo pipefail
 here="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-SHA="" ID="" RESULT="" PORT="" INSTALL=""
+SHA="" ID="" RESULT="" PORT="" INSTALL="" SEAMS=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --sha) SHA="${2:-}"; shift 2 ;;
@@ -21,13 +23,18 @@ while [ $# -gt 0 ]; do
     --result) RESULT="${2:-}"; shift 2 ;;
     --port) PORT="${2:-}"; shift 2 ;;
     --install) INSTALL="${2:-}"; shift 2 ;;
+    --seams-from-env) SEAMS=1; shift ;;
     *) echo "deploy-proven-run: unknown argument $1" >&2; exit 2 ;;
   esac
 done
 case "$SHA" in *[!0-9a-f]*|'') echo "deploy-proven-run: --sha must be a full sha" >&2; exit 2 ;; esac
 [ "${#SHA}" = 40 ] && [ -n "$RESULT" ] && [ -n "$PORT" ] && [ -n "$INSTALL" ] || { echo "deploy-proven-run: --sha --result --port --install are required" >&2; exit 2; }
+if [ "$SEAMS" != 1 ]; then unset WA_DEPLOY_PROVEN_DEPLOY WA_DEPLOY_PROVEN_HEALTH WA_DEPLOY_PROVEN_ROLLBACK WA_DEPLOY_PROVEN_BOUND; fi
 start=$(date +%s)
 BOUND="${WA_DEPLOY_PROVEN_BOUND:-120}"
+# WAS ANYTHING REPLACED? A FACT ON DISK, NOT A LOG SENTENCE (Fable 30/11): deploy.sh writes <install>/rollback/kept.txt
+# when it keeps the pair it is about to replace. Kept after this run started = there is something to put back.
+mark="$(mktemp)"; kept="$INSTALL/rollback/kept.txt"
 verdict() { # ok why rolled_back
   mkdir -p "$(dirname "$RESULT")"
   local why; why=$(printf '%s' "$2" | tr '\r\n"\\' '    ' | cut -c1-300)
@@ -40,13 +47,14 @@ rollback() {
   if [ -n "${WA_DEPLOY_PROVEN_ROLLBACK:-}" ]; then $WA_DEPLOY_PROVEN_ROLLBACK
   else WA_INSTALL_DIR="$INSTALL" WA_PORT="$PORT" bash "$INSTALL/scripts/rollback-node.sh" --install "$INSTALL" --reason "deploy-proven ${SHA:0:12}: $1"; fi
 }
-log="$(mktemp)"; trap 'rm -f "$log"' EXIT
+log="$(mktemp)"; trap 'rm -f "$log" "$mark"' EXIT
+sleep 1   # mtime granularity: anything kept from here on is newer than the mark
 if [ -n "${WA_DEPLOY_PROVEN_DEPLOY:-}" ]; then $WA_DEPLOY_PROVEN_DEPLOY >"$log" 2>&1; rc=$?
 else WA_INSTALL_DIR="$INSTALL" WA_PORT="$PORT" bash "$here/deploy.sh" --commit "$SHA" --request-id "$ID" --reason "artifact row ${SHA:0:12}" >"$log" 2>&1; rc=$?; fi
 cat "$log"
 last=$(grep -v '^\s*$' "$log" | tail -1)
-# Refused before the swap (1, 2, 75): nothing was replaced, so there is nothing to put back.
-if [ "$rc" != 0 ] && [ "$rc" != 3 ] && ! grep -q 'deploy: kept the current pair for a rollback' "$log"; then
+# Refused before the swap (1, 2, 75) and nothing kept: nothing was replaced, so there is nothing to put back.
+if [ "$rc" != 0 ] && [ "$rc" != 3 ] && ! [ "$kept" -nt "$mark" ]; then
   verdict false "deploy refused before the swap (exit $rc): $last" false; exit 1
 fi
 waited=0

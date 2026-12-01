@@ -232,10 +232,14 @@ function M.artifacts(text)
       elseif kind == "deploy" then
         local node, rest = detail:match("^([^:]+): (.*)$")
         local seconds = rest and tonumber(rest:match("^running in (%d+)s"))
-        out.deploys = out.deploys or {}
-        out.deploys[#out.deploys + 1] = { sha = sha, at = at, node = node or "?", ok = seconds ~= nil, seconds = seconds,
-          why = seconds and nil or (rest or detail):gsub("^failed ", "") }
-        if #out.deploys > 10 then table.remove(out.deploys, 1) end
+        -- A covered sha swapped nothing: it is not a deploy, so it stays out of the last ten.
+        if not (rest and rest:find("^covered")) then
+          out.deploys = out.deploys or {}
+          out.deploys[#out.deploys + 1] = { sha = sha, at = at, node = node or "?", ok = seconds ~= nil, seconds = seconds,
+            waiting = rest and rest:find("^waiting for idle") ~= nil or nil,
+            why = seconds and nil or ((rest or detail):gsub("^failed ", "")) }
+          if #out.deploys > 10 then table.remove(out.deploys, 1) end
+        end
       end
     end
   end
@@ -445,11 +449,11 @@ function M.render(report)
     local d, parts2 = art.deploys, {}
     if d and #d > 0 then
       local last = d[#d]
-      parts2[#parts2 + 1] = last.ok
-        and string.format("%s %s running in %d s (artifact row -> running) %s", last.node, last.sha:sub(1, 12), last.seconds, ago(now, last.at))
+      parts2[#parts2 + 1] = last.waiting and string.format("%s %s waiting for idle %s", last.node, last.sha:sub(1, 12), ago(now, last.at))
+        or last.ok and string.format("%s %s running in %d s (artifact row -> running) %s", last.node, last.sha:sub(1, 12), last.seconds, ago(now, last.at))
         or string.format("%s %s FAILED: %s %s", last.node, last.sha:sub(1, 12), tostring(last.why):sub(1, 60), ago(now, last.at))
       local tens = {}
-      for _, row in ipairs(d) do tens[#tens + 1] = row.ok and (row.seconds .. "s") or "fail" end
+      for _, row in ipairs(d) do tens[#tens + 1] = row.ok and (row.seconds .. "s") or (row.waiting and "wait" or "fail") end
       parts2[#parts2 + 1] = "last " .. #d .. ": " .. table.concat(tens, " ")
     else parts2[#parts2 + 1] = "no artifact has been deployed by its row yet" end
     local inst = report.installed

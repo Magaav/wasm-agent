@@ -163,6 +163,11 @@ pub(crate) fn home() -> PathBuf {
     std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("."))
 }
 
+pub(crate) fn paths_json() -> Value {
+    let config = home().join(".wasm-agent");
+    json!({"home": home(), "config": config, "box": config.join("sentinel"), "installed_binary": installed_binary()})
+}
+
 fn config_dir() -> PathBuf {
     let dir = home().join(".wasm-agent");
     let _ = std::fs::create_dir_all(&dir);
@@ -1858,7 +1863,22 @@ fn append_to_capture(path: &Path, text: &str) {
 /// spawn here, which deliberately inherits no handles at all; redirecting the child's output is what the
 /// standard spawn can do and that one cannot, so the flags moved to `winproc::detached_flags`.)
 fn start_deploy_detached(script: &Path, capture: &Path, reason: &str, interpreter: &str, args: &[String]) -> Result<String> {
-    use std::process::{Command, Stdio};
+    start_deploy_detached_without(script, capture, reason, interpreter, args, &[])
+}
+
+/// The detached child's command, with `remove` taken out of the environment it inherits - one builder, so what a test
+/// inspects is what is spawned. (A systemd-unit deploy does not inherit this process's environment at all.)
+pub(crate) fn detached_command(interpreter: &str, args: &[String], remove: &[&str]) -> Result<std::process::Command> {
+    let mut command = std::process::Command::new(interpreter);
+    wa_operation::shell_env::configure_command(&mut command).context("prepare detached Git shell environment")?;
+    command.args(args);
+    for key in remove { command.env_remove(key); }
+    Ok(command)
+}
+
+/// `start_deploy_detached` with variables the child must NOT inherit (deploy-proven: its test seams, Fable 30/11).
+pub(crate) fn start_deploy_detached_without(script: &Path, capture: &Path, reason: &str, interpreter: &str, args: &[String], remove: &[&str]) -> Result<String> {
+    use std::process::Stdio;
     let mut file = open_capture(capture)?;
     // Where the deploy may run is decided from who owns the *watcher* (`role::placement`), never from where
     // this process happens to sit: under a supervisor the deploy becomes its own transient unit, so
@@ -1912,10 +1932,8 @@ fn start_deploy_detached(script: &Path, capture: &Path, reason: &str, interprete
         role::Placement::Detached => {}
     }
     write_to_capture(&mut file, &deploy_capture_header(script, reason, "detached", now_epoch()));
-    let mut command = Command::new(interpreter);
-    wa_operation::shell_env::configure_command(&mut command).context("prepare detached Git shell environment")?;
+    let mut command = detached_command(interpreter, args, remove)?;
     command
-        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::from(file.try_clone().context("duplicate the capture handle for stdout")?))
         .stderr(Stdio::from(file));
@@ -4636,6 +4654,9 @@ fn main() -> Result<()> {
         },
         "once" => {let _lock=jobs::lock()?;process_requests(false,&mut Held::default()).map(|n| say(&format!("{n} request(s) handled"))) },
         "status" => status(),
+        // WHERE THIS SENTINEL'S BOX IS, as this binary resolves it (Fable 30/11): the deploy trigger asks instead of
+        // deriving it in bash, so the two cannot disagree. Pure: it creates nothing.
+        "paths" => { println!("{}", paths_json()); Ok(()) },
         // The `/health` document on its own verb: `status` is the operator's short read and must stay
         // short, while this is the machine-readable body a script or a person debugging parses. A flag on
         // `status` would have kept the four-kilobyte wall one keystroke away from the facts.

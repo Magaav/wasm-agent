@@ -20,12 +20,15 @@ CANARY="$W/canary"; mkdir -p "$CANARY"
 # The stub sentinel: records that it was asked, then answers as the node would (WA_STUB: ok | fail | refuse).
 cat > "$W/sentinel" <<'EOF'
 #!/bin/sh
+h="${WASM_AGENT_HOME:-$HOME}"; box="$h/.wasm-agent/sentinel"
+[ "$1" = paths ] && { printf '{"home":"%s","box":"%s"}\n' "$h" "$box"; exit 0; }
 echo "$WASM_AGENT_HOME $*" >> "$STUB_LOG"
-box="$WASM_AGENT_HOME/.wasm-agent/sentinel"; mkdir -p "$box/deploy-proven" "$box/failed"
+mkdir -p "$box/deploy-proven" "$box/failed" "$box/requests"
 sha="$4"; short=$(printf '%s' "$sha" | cut -c1-12)
 case "$WA_STUB" in
   ok) printf '{"sha":"%s","ok":true,"why":"running","at":"%s"}\n' "$sha" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$box/deploy-proven/$short.json" ;;
   fail) printf '{"sha":"%s","ok":false,"why":"/health did not report %s within 120s; rolled back to the previous build"}\n' "$sha" "$short" > "$box/deploy-proven/$short.json" ;;
+  idle) printf '{"verb":"deploy-proven","sha":"%s"}\n' "$sha" > "$box/requests/r.json" ;;
   refuse) printf '{"request":{"verb":"deploy-proven","sha":"%s"},"ok":false,"detail":"deploy_proven_policy_ask: this node is ask"}\n' "$sha" > "$box/failed/x.json" ;;
 esac
 EOF
@@ -54,15 +57,32 @@ has "a failed deploy is recorded with its reason" "$(last)" "canary: failed /hea
 WA_STUB=refuse trig
 has "a refusal is recorded by name" "$(last)" "canary: failed refused: deploy_proven_policy_ask"
 
-echo "test-deploy-proven-trigger: the live node is never asked"
+echo "test-deploy-proven-trigger: a request the node has not reached yet"
+rm -f "$CANARY/.wasm-agent/sentinel/deploy-proven/"*.json
+WA_STUB=idle trig
+has "it reads waiting for idle, not failed" "$(last)" "canary: waiting for idle"
+
+echo "test-deploy-proven-trigger: the live node is never asked (HOME is a fake live home here)"
+FAKE="$W/live"; mkdir -p "$FAKE/.wasm-agent/sentinel" "$FAKE/.local/bin"
+cp "$W/sentinel" "$FAKE/.local/bin/wa-sentinel"; chmod +x "$FAKE/.local/bin/wa-sentinel"
+ln -s "$FAKE" "$W/link-home"; ln -s "$FAKE/.wasm-agent" "$W/link-config"; ln -s "$FAKE/.local/bin/wa-sentinel" "$W/link-sentinel"
+ltrig() { HOME="$FAKE" WA_DEPLOY_PROVEN_WAIT=4 bash "$ROOT/scripts/deploy-proven-trigger.sh" --repo "$REPO" "$SHA" >/dev/null 2>&1; }
 : > "$STUB_LOG"
-printf 'live\t%s\t%s\n' "$HOME" "$W/sentinel" > "$F/deploy-nodes.tsv"
-WA_STUB=ok trig
-has "a row naming the live home is refused" "$(last)" "live: refused it names the live home"
-printf 'live2\t%s\t%s\n' "$CANARY" "$HOME/.local/bin/wa-sentinel" > "$F/deploy-nodes.tsv"
-WA_STUB=ok trig
-has "a row naming the live install is refused" "$(last)" "live2: refused it names the live install"
-[ ! -s "$STUB_LOG" ] && ok "...and no request file was written for either" || bad "the live node was asked: $(cat "$STUB_LOG")"
+for case in "home	$FAKE	$W/sentinel" "config	$FAKE/.wasm-agent	$W/sentinel" "linkhome	$W/link-home	$W/sentinel" \
+            "linkconfig	$W/link-config	$W/sentinel" "linksentinel	$CANARY	$W/link-sentinel" "livebin	$CANARY	$FAKE/.local/bin/wa-sentinel"; do
+  printf '%s\n' "$case" > "$F/deploy-nodes.tsv"
+  WA_STUB=ok ltrig
+  has "refused: ${case%%	*}" "$(last)" "${case%%	*}: refused"
+done
+[ ! -s "$STUB_LOG" ] && ok "...and no request was written for any of them" || bad "the live node was asked: $(cat "$STUB_LOG")"
+[ -z "$(ls -A "$FAKE/.wasm-agent/sentinel")" ] && ok "the live box is untouched" || bad "something was written into the live box"
+
+echo "test-deploy-proven-trigger: a covered sha has nothing to swap"
+printf 'canary\t%s\t%s\n' "$CANARY" "$W/sentinel" > "$F/deploy-nodes.tsv"
+printf '%s\tcovered\t%s\tnode-y covered in 2s; installable by download: yes; code y\n' "$(date -u +%s)" "$SHA" >> "$F/artifacts.tsv"
+: > "$STUB_LOG"; WA_STUB=ok trig
+has "one row says covered" "$(last)" "all: covered, nothing to install"
+[ ! -s "$STUB_LOG" ] && ok "...and no node was asked" || bad "a covered sha asked a node"
 
 echo "test-deploy-proven-trigger: the guard - no factory script writes a deploy-policy"
 allowed='rust/wa-sentinel/src/deploy_proven.rs rust/wa-sentinel/src/deploy_proven_tests.rs scripts/test-deploy-proven-trigger.sh scripts/deploy-proven-trigger.sh lua/core/factory.lua scripts/test-factory-status.lua'

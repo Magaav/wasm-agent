@@ -12,6 +12,8 @@
 //! Each refusal (policy ask, unknown sha, not proven, backward, a pin older than this door) settles ONCE, named, and is
 //! never re-queued: asking again cannot change the answer, and the next artifact row asks for the next sha.
 //!
+//! A node whose installed commit cannot be read is refused (deploy_proven_installed_unknown): unknown is never yes.
+//!
 //! The install itself is the pin's scripts/deploy-proven-run.sh, detached (it outlives the swap it causes): deploy.sh
 //! --commit S, then /health must report S within the bound, or the node puts its previous build back by itself
 //! (rollback-node.sh). Its verdict is <sentinel>/deploy-proven/<sha12>.json, which the lane reads into the row.
@@ -45,7 +47,11 @@ pub(crate) fn admit(sha: &str) -> Result<(PathBuf, PathBuf)> {
     }
     let installed = deploy_outcome::installed_commit();
     let installed_sha = installed.trim();
-    if installed_sha.len() == 40 && installed_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+    // UNKNOWN IS NEVER YES (Fable 30/11): forward-only cannot be shown without the installed commit, so it is refused.
+    if installed_sha.len() != 40 || !installed_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("deploy_proven_installed_unknown: the installed commit cannot be read ({installed_sha}); forward-only cannot be shown, so nothing is installed");
+    }
+    {
         if installed_sha.eq_ignore_ascii_case(sha) {
             bail!("deploy_proven_already_installed: {} is what this node runs", &sha[..12]);
         }
@@ -72,5 +78,10 @@ pub(crate) fn perform(request: &Value) -> Result<String> {
     let args = vec![script_arg, "--sha".into(), sha.clone(), "--request-id".into(), id.into(),
         "--result".into(), result_path(&sha).to_string_lossy().to_string(), "--port".into(), node_port().to_string(),
         "--install".into(), installed_binary().parent().map(Path::to_path_buf).unwrap_or_default().to_string_lossy().to_string()];
-    start_deploy_detached(&script, &deploy_capture_path(), &reason, &interpreter, &args)
+    start_deploy_detached_without(&script, &deploy_capture_path(), &reason, &interpreter, &args, &SEAMS)
 }
+
+/// The run script's test seams and bound. NO TEST SEAM IN THE INSTALL PATH'S ENVIRONMENT (Fable 30/11): the sentinel
+/// starts the script with these removed, and the script honours them only under --seams-from-env, which the sentinel
+/// never passes - so nothing in this process's environment decides what runs with install power.
+pub(crate) const SEAMS: [&str; 4] = ["WA_DEPLOY_PROVEN_DEPLOY", "WA_DEPLOY_PROVEN_HEALTH", "WA_DEPLOY_PROVEN_ROLLBACK", "WA_DEPLOY_PROVEN_BOUND"];

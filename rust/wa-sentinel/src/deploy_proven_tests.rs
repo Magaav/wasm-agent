@@ -99,6 +99,13 @@ fn deploy_proven_refusals_are_named_before_any_effect() {
     let install = env.dir.join("install");
     std::fs::write(install.join("runtime-worktree.txt"), canon.to_string_lossy().as_bytes()).unwrap();
     std::fs::write(install.join("installed.txt"), format!("commit={b}\n")).unwrap();
+    // Unknown installed commit: refused, named (Fable 30/11).
+    std::fs::write(install.join("installed.txt"), "commit=unknown\n").unwrap();
+    let unknown = format!("{:#}", deploy_proven::admit(&b).unwrap_err());
+    assert!(unknown.contains("deploy_proven_installed_unknown"), "{unknown}");
+    std::fs::remove_file(install.join("installed.txt")).unwrap();
+    assert!(format!("{:#}", deploy_proven::admit(&b).unwrap_err()).contains("deploy_proven_installed_unknown"), "no record at all is unknown too");
+    std::fs::write(install.join("installed.txt"), format!("commit={b}\n")).unwrap();
     let back = format!("{:#}", deploy_proven::admit(&a).unwrap_err());
     assert!(back.contains("deploy_proven_not_forward"), "backward is refused: {back}");
     let same = format!("{:#}", deploy_proven::admit(&b).unwrap_err());
@@ -112,4 +119,26 @@ fn deploy_proven_refusals_are_named_before_any_effect() {
     let unproven = format!("{:#}", deploy_proven::admit(&b).unwrap_err());
     assert!(unproven.contains("deploy_proven_not_proven"), "{unproven}");
     env.set("WASM_AGENT_HOME", env.dir.join("home").to_string_lossy().to_string());
+}
+
+/// NO TEST SEAM IN THE INSTALL PATH'S ENVIRONMENT (Fable 30/11): a seam set in the sentinel's own environment is removed
+/// from the run it starts; and the `paths` answer the trigger reads creates nothing.
+#[test]
+fn a_sentinel_started_run_never_inherits_a_seam_and_paths_writes_nothing() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let mut env = Env::new("seams");
+    for seam in deploy_proven::SEAMS { env.set(seam, "/bin/true".to_string()); }
+    let command = detached_command("bash", &["run.sh".to_string()], &deploy_proven::SEAMS).unwrap();
+    let envs: Vec<(String, Option<String>)> = command.get_envs()
+        .map(|(k, v)| (k.to_string_lossy().to_string(), v.map(|v| v.to_string_lossy().to_string()))).collect();
+    for seam in deploy_proven::SEAMS {
+        assert!(envs.contains(&(seam.to_string(), None)), "{seam} is removed from the child's environment: {envs:?}");
+    }
+    let script = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/deploy-proven-run.sh")).unwrap();
+    assert!(script.contains("--seams-from-env"), "and the script reads seams only under the flag the sentinel never passes");
+    let home = env.dir.join("fresh-home");
+    env.set("WASM_AGENT_HOME", home.to_string_lossy().to_string());
+    let paths = paths_json();
+    assert_eq!(paths["box"].as_str().unwrap(), home.join(".wasm-agent/sentinel").to_string_lossy());
+    assert!(!home.exists(), "asking where the box is creates nothing");
 }

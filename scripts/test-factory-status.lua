@@ -191,9 +191,11 @@ do
   local A = ('a'):rep(40)
   local rows = { (NOW - 900) .. '\tbuilt\t' .. A .. '\tnode-x in 9s; installable by download: yes; code x' }
   for i = 1, 11 do rows[#rows + 1] = (NOW - 800 + i) .. '\tdeploy\t' .. A .. '\tcanary: running in ' .. (40 + i) .. 's (artifact row -> running)' end
+  rows[#rows + 1] = (NOW - 70) .. '\tdeploy\t' .. A .. '\tall: covered, nothing to install (an earlier release has these binaries)'
   rows[#rows + 1] = (NOW - 60) .. '\tdeploy\t' .. A .. '\tcanary: failed /health did not report aaaaaaaaaaaa within 120s; rolled back to the previous build'
   local art = factory.artifacts(table.concat(rows, '\n'))
   check(art.deploys and #art.deploys == 10, 'the newest ten deploy rows are kept')
+  check(art.deploys[#art.deploys].why and art.deploys[#art.deploys].why:find('did not report', 1, true), 'a covered row is not a deploy: the newest is still the failure')
   check(art.published and art.published.sha == A, 'a deploy row does not change what is published')
   report.artifacts = art
   report.installed = { sha = ('b'):rep(40), behind = 3 }
