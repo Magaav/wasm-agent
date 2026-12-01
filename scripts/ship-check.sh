@@ -82,7 +82,7 @@ fi
 phase run
 if [ "$code" = 0 ]; then say "green in $(( $(date +%s) - started ))s"; exit 0; fi
 if [ "$code" = 3 ]; then say "the machine could not run the checks (exit 3)"; exit 3; fi
-if [ "$code" = 124 ]; then say "fast.sh stopped printing for ${WA_STALL_S:-900} s and was stopped (see the STALLED line)"; echo "SHIP-FAIL stalled (no progress; the STALLED line above names where)"; exit 1; fi
+if [ "$code" = 124 ]; then say "fast.sh made no progress for ${WA_STALL_S:-900} s - no output, no CPU, no lock wait - and was stopped (see the STALLED line)"; echo "SHIP-FAIL stalled (no progress; the STALLED line above names where)"; exit 1; fi
 
 # The names that failed here, by section.
 node -e '
