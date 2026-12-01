@@ -11,9 +11,16 @@
 set -uo pipefail
 [ $# -gt 0 ] || { echo "usage: low-priority.sh <command...>" >&2; exit 2; }
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-${WA_LOW_JOBS:-4}}" WA_FAST_JOBS="${WA_FAST_JOBS:-${WA_LOW_JOBS:-4}}"
+# NO LOCK THE LEASE WAITS ON (01/12 10:01: #279 on the lease was refused "stalled" - its component build sat 900 s on
+# <component build root>/.src.lock behind nice-19 worker builds). Low work builds components in a root of its own,
+# <default>-background (the one background-lane.sh uses), so the lease's root has only the lease on it.
+here_lp="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [ -z "${WA_COMPONENT_BUILD_ROOT:-}" ] && . "$here_lp/component-build-root.sh" 2>/dev/null; then
+  export WA_COMPONENT_BUILD_ROOT="$(wa_component_build_root_default)-background"
+fi
 prefix=(nice -n 19)
 command -v ionice >/dev/null 2>&1 && prefix+=(ionice -c3)
 if [ "${WA_LOW_PRIORITY_DRY:-}" = 1 ]; then
-  printf '%s\n' "${prefix[*]} $*"; printf 'CARGO_BUILD_JOBS=%s WA_FAST_JOBS=%s\n' "$CARGO_BUILD_JOBS" "$WA_FAST_JOBS"; exit 0
+  printf '%s\n' "${prefix[*]} $*"; printf 'CARGO_BUILD_JOBS=%s WA_FAST_JOBS=%s WA_COMPONENT_BUILD_ROOT=%s\n' "$CARGO_BUILD_JOBS" "$WA_FAST_JOBS" "${WA_COMPONENT_BUILD_ROOT:-}"; exit 0
 fi
 exec "${prefix[@]}" "$@"
