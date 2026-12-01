@@ -41,9 +41,9 @@ if [ -n "$expected" ] && [ "$(cut -d'|' -f1 "$work/named.log" | sort -u)" = "$ex
 else
   bad "cargo was given $(cut -d'|' -f1 "$work/named.log" | sort -u | tr '\n' ' '), expected $expected"
 fi
-sed -n 1p "$work/named.log" | grep -q -- '--no-run .*-p wa-capabilities' && ok "the first call is the test build (--no-run), the one that waits on the node build lock" \
+sed -n 1p "$work/named.log" | grep -q -- '--no-run .*-p wa-kernel-runtime' && ok "the first call is the test build (--no-run), the one that waits on the node build lock" \
   || bad "the first cargo call is not the --no-run build: $(sed -n 1p "$work/named.log")"
-sed -n 2p "$work/named.log" | grep -q -- 'test --release --offline --manifest-path rust/Cargo.toml -p wa-capabilities codemode$' \
+sed -n 2p "$work/named.log" | grep -q -- 'test --release --offline --manifest-path rust/Cargo.toml -p wa-kernel-runtime sandbox_host$' \
   && ok "the second call is the gate's own command, unchanged" || bad "the test command changed: $(sed -n 2p "$work/named.log")"
 printf '%s\n' "$out" | grep -q '^test result: ok. 3 passed' && ok "the test result line the gate counts is on stdout" \
   || bad "no 'test result' line on stdout: $out"
@@ -59,3 +59,19 @@ run "$work/tree.log" WASM_AGENT_SHARED_BUILD_DIR=0 >/dev/null 2>&1
 
 if [ "$fails" = 0 ]; then echo "test-gate-cargo-codemode: ok"; exit 0; fi
 echo "test-gate-cargo-codemode: $fails failed"; exit 1
+# WHERE THE TESTS LIVE, AND A RUN OF NOTHING IS RED (Fable 01/12: 0 tests, exit 0, three days unseen).
+grep -q -- "-p wa-kernel-runtime sandbox_host" <(grep -v -- "--no-run" "$work/named.log") \
+  && ok "the tests run where code mode lives: -p wa-kernel-runtime sandbox_host" \
+  || bad "the test run did not name -p wa-kernel-runtime sandbox_host: $(grep -v -- --no-run "$work/named.log" | tr '\n' ' ')"
+cat > "$work/bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+printf '%s|%s\n' "${CARGO_TARGET_DIR:-<unset>}" "$*" >> "$STUB_LOG"
+case " $* " in *" --no-run "*) exit 0 ;; esac
+echo "running 0 tests"
+echo "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 384 filtered out; finished in 0.00s"
+STUB
+chmod +x "$work/bin/cargo"
+run "$work/zero.log" >"$work/zero.out" 2>"$work/zero.err"; zcode=$?
+[ "$zcode" != 0 ] && grep -q "0 tests ran" "$work/zero.err" && ok "a run whose filter matches 0 tests FAILS, by name (never exit 0 with nothing proved)" \
+  || bad "a 0-test run exited $zcode: $(tail -2 "$work/zero.err" | tr '\n' ' ')"
+
