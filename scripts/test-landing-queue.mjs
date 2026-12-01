@@ -115,8 +115,8 @@ const rowIdOf = text => {
 
 // A lander in another PROCESS, which is the only way to test a lease: it must outlive this script's
 // own call. Output is captured line by line so a test can wait for a specific claim.
-function lander(args) {
-  const child = spawn(process.execPath, [CLI, ...args, '--repo', CANONICAL], {env: ENV});
+function lander(args, extraEnv = {}) {
+  const child = spawn(process.execPath, [CLI, ...args, '--repo', CANONICAL], {env: {...ENV, ...extraEnv}});
   child.out = '';
   child.stdout.on('data', chunk => { child.out += String(chunk); });
   child.stderr.on('data', chunk => { child.out += String(chunk); });
@@ -1004,6 +1004,66 @@ try {
     check('...the speed landing first: the feature merged on top of it', iSpeed > iFeature && iFeature >= 0, order.slice(0, 6).join(' | '));
     const enq = qJson(['history', '--limit', '40']).filter(e => e.action === 'enqueued' && /change\/c-(speed|feature)/.test(e.detail || ''));
     check('...and the log records each class', enq.some(e => /c-speed.*class speed/.test(e.detail)) && enq.some(e => /c-feature.*class feature/.test(e.detail)), JSON.stringify(enq));
+  }
+  // THE MERGE TRAIN (Fable 01/12). Three landings wait behind a holder; when it lets go, the first is granted, takes the
+  // other two onto its train, runs the checks ONCE on the three merges, and lands all three in one push - each with its
+  // own merge commit and its own decision record; the riders' landers exit 0 naming the train.
+  {
+    for (let i = 0; i < 90 && qJson(['status']).verdict !== 'free'; i++) await new Promise(r => setTimeout(r, 1000));
+    git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+    const TRAIN = {WA_LANDING_TRAIN: '1'};
+    const runs = path.join(WORK, 'train-check-runs');
+    const checks = `echo "$(git rev-parse HEAD)" >> ${runs}; echo fixture-checks-ran`;
+    const hold = lander(['acquire', '--branch', 'change/t-holds', '--owner', SESSION, '--wait-seconds', '60']);
+    const holdId = rowIdOf(await waitFor(hold, /GRANTED/, 'the holder to be granted'));
+    const cars = ['t1', 't2', 't3'].map(n => { branch(`change/train-${n}`, `scripts/train-${n}.sh`, `echo ${n}\n`); return n; });
+    const landers = [];
+    for (const n of cars) {
+      const l = lander(['land', '--branch', `change/train-${n}`, '--owner', SESSION, '--checks', checks], TRAIN);
+      await waitFor(l, /#(\d+)[^\n]*waiting/, `train-${n} to queue`);
+      landers.push(l);
+    }
+    q(['release', '--id', String(holdId), '--result', 'abandoned', '--evidence', 'fixture holder done']);
+    for (const l of landers) await l.ended;
+    check('a train lands every car', landers.every(l => l.code === 0), landers.map(l => l.out).join('\n----\n'));
+    check('...the riders\' landers say which train carried them', /landed on train #\d+/.test(landers[1].out) && /landed on train #\d+/.test(landers[2].out), landers[1].out + landers[2].out);
+    const ranOn = fs.existsSync(runs) ? fs.readFileSync(runs, 'utf8').trim().split('\n') : [];
+    check('...the checks ran ONCE, on the three merges', ranOn.length === 1, JSON.stringify(ranOn));
+    const fp = git(ORIGIN, 'log', '--format=%s', '--first-parent', '-3', 'refs/heads/main').trim().split('\n');
+    check('...each car keeps its own merge commit, in queue order', /train-t3/.test(fp[0]) && /train-t2/.test(fp[1]) && /train-t1/.test(fp[2]), fp.join(' | '));
+    const hist = qJson(['history', '--limit', '80']);
+    check('...and each has its own decision record', ['t1', 't2', 't3'].every(n => {
+      const row = hist.find(e => e.action === 'enqueued' && new RegExp(`change/train-${n} `).test(e.detail || ''));
+      return row && hist.some(e => e.action === 'push-decided' && e.queue_id === row.queue_id);
+    }), JSON.stringify(hist.filter(e => /push-decided|train/.test(e.action))));
+  }
+  // A RED TRAIN IS SPLIT BY REACH: the failing name reads what one rider changed; that rider is refused, the rest run
+  // again and land.
+  {
+    for (let i = 0; i < 90 && qJson(['status']).verdict !== 'free'; i++) await new Promise(r => setTimeout(r, 1000));
+    git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+    const TRAIN = {WA_LANDING_TRAIN: '1'};
+    const checks = 'if [ -e scripts/test-bad-train.lua ]; then printf "lua\\tscripts/test-bad-train.lua\\n" >> "$WA_SHIP_FAILED"; echo "FAIL scripts/test-bad-train.lua"; exit 1; fi; echo fixture-checks-ran';
+    const hold = lander(['acquire', '--branch', 'change/r-holds', '--owner', SESSION, '--wait-seconds', '60']);
+    const holdId = rowIdOf(await waitFor(hold, /GRANTED/, 'the holder to be granted'));
+    branch('change/red-g1', 'scripts/red-g1.sh', 'echo g1\n');
+    branch('change/red-bad', 'scripts/test-bad-train.lua', 'print("bad")\n');
+    branch('change/red-g2', 'scripts/red-g2.sh', 'echo g2\n');
+    const ls = [];
+    for (const b of ['change/red-g1', 'change/red-bad', 'change/red-g2']) {
+      const l = lander(['land', '--branch', b, '--owner', SESSION, '--checks', checks], TRAIN);
+      await waitFor(l, /#(\d+)[^\n]*waiting/, `${b} to queue`);
+      ls.push(l);
+    }
+    q(['release', '--id', String(holdId), '--result', 'abandoned', '--evidence', 'fixture holder done']);
+    for (const l of ls) await l.ended;
+    const all = ls.map(l => l.out).join('\n----\n');
+    check('a red train refuses the rider its failing name reads', ls[1].code === 75 && /ended while waiting: refused/.test(ls[1].out) && /test-bad-train\.lua/.test(ls[1].out), all);
+    check('...and the rest land', ls[0].code === 0 && ls[2].code === 0, all);
+    check('...main has the good cars and not the bad one',
+      spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:scripts/red-g1.sh']).status === 0
+      && spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:scripts/red-g2.sh']).status === 0
+      && spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:scripts/test-bad-train.lua']).status !== 0, all);
   }
   // A GATE THAT CANNOT BE RUN IS UNKNOWN, NOT A DRIFTING PIN (28/11). The gate is executed from the CANONICAL
 // checkout (landing-queue.mjs runs `bash <canonical>/scripts/landing-component-gate.sh`), so the case is a

@@ -18,6 +18,7 @@
 #      branch was already PROVEN on (off the lease, scripts/landing-queue.mjs), so a retest after main moved selects
 #      only what moved upstream since that proof, not the whole branch again.
 #      WA_SHIP_PHASES - a file this run writes its phase seconds to (json), so the queue's phases row is not "rest".
+#      WA_SHIP_FAILED - a file each CHARGED name is appended to ("section<TAB>name"): the queue splits a red train by it.
 # --plan: say what this run WOULD run ("plan full" or "plan narrow <n> row(s)") and exit 0, running nothing.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 2
@@ -102,6 +103,8 @@ awk -F'\t' '$1!="lua" && $1!="checks"{print $2}' "$work/failed" > "$work/failed.
 # `rust wa-sqlite` paid a main re-run and a here/main confirmation of nothing - 1200 s - and was charged anyway).
 if [ -s "$work/failed.other" ]; then
   while IFS= read -r other; do [ -n "$other" ] && echo "SHIP-FAIL $other (not re-runnable by name: charged here, nothing re-run)"; done < "$work/failed.other"
+  # The charged names as a record, for the queue (a red train is split by what each name reads).
+  [ -n "${WA_SHIP_FAILED:-}" ] && awk -F'\t' '$1!="lua" && $1!="checks"' "$work/failed" >> "$WA_SHIP_FAILED"
   say "$(grep -c . "$work/failed.other") failure(s) this branch adds in sections that cannot be re-run by name ($(( $(date +%s) - started ))s)"
   phase charged; exit 1
 fi
@@ -173,6 +176,7 @@ if [ -n "$suspects" ]; then
     fi
     if grep -qxF "$key" "$work/here2.failed" && ! grep -qxF "$key" "$work/base2.failed"; then
       echo "SHIP-FAIL $name (red twice here, green twice on main $(git rev-parse --short "$basecommit"))"; new=$((new + 1))
+      [ -n "${WA_SHIP_FAILED:-}" ] && printf '%s\t%s\n' "$section" "$name" >> "$WA_SHIP_FAILED"
     else
       flaky="$flaky $name"
       printf '%s\tflaky\t%s\tmixed on confirmation (here2 %s, main2 %s)\t%s\n' "$(date -u +%s)" "$name" \
