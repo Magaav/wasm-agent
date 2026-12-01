@@ -720,6 +720,18 @@ export WA_BIN="$bin"
 # just proved is outside the operator store and outside the tree under test.
 mkdir -p "$work/tmp" 2>/dev/null || true
 export TMPDIR="$work/tmp" GATE_ROOT="$work"
+# THE ROW'S FALLBACK SCRATCH ROOT, EXPORTED (measured 01/12, mission main-health-fixture-and-home). Ten rows
+# default their scratch to `${WA_TEST_ROOT:-$(dirname "$ROOT")/.wa-test-<name>-$$}` - "beside the tree" -
+# and a health node's tree IS inside the operator store (~/.wasm-agent/main-health/tree), so on main-health
+# fast-skip-count went red on every sha with its own guard's words:
+#   refused(real_node_home): /home/victor/.wasm-agent/main-health/.wa-test-fast-skip-<pid>/home is the
+#   operator home or inside the operator store /home/victor/.wasm-agent
+# The runner knows a scratch root it has ALREADY proved outside the store (and outside the tree), so it says
+# so instead of letting each row guess: every one of those defaults then lands inside this run's own scratch,
+# which is reclaimed with the run. It is a DIRECTORY, not the root itself, because those rows `rm -rf` what
+# they make under it.
+mkdir -p "$work/rows" 2>/dev/null || true
+export WA_TEST_ROOT="$work/rows"
 export FAST_BIN="$bin" FAST_ROOT="$(native "$ROOT")" FAST_WORK="$work" NAMED_SKIPS="$named_skips"
 mkdir -p "$FAST_WORK/logs"
 # The definition of "run this test hermetically" lives in scripts/lib/fast-row-exec.sh, so the

@@ -965,6 +965,63 @@ pub(crate) fn default_operation_timeout_seconds(kind: &str) -> u64 {
     }
 }
 
+/// THE WORDS A SHELL WOULD ACTUALLY RUN, not every word on the line.
+///
+/// MEASURED 01/12 (mission main-health-fixture-and-home, main-health at e36aa170, this node's root at
+/// 85.1% full): the land fixture's own setup step ran
+/// `chmod +x scripts/publish-node-binaries.sh scripts/publish-artifacts-branch.sh ...` through `host.exec`,
+/// the NAME "publish-node-binaries" was read as build work, and the disk cap refused the chmod of a
+/// script - a command that allocates nothing - with
+/// `{"error":"disk_cap: ... so new build work is refused by name"}`. Eight rows went red at
+/// "fixture: exec bits failed (1)" and the cause was invisible, because a refusal with no streams carries
+/// no message (scripts/lib/land-row.lua now names it too). A name in the ARGUMENT list decides nothing:
+/// only the command position does - each segment's program, and the script a runner or a subcommand is
+/// asked to run.
+fn command_words(command: &str) -> Vec<String> {
+    // Words that run the word after them (`bash scripts/fast.sh`, `sudo bash deploy.sh`).
+    const RUNNERS: [&str; 21] = [
+        "bash", "sh", "zsh", "dash", "fish", "lua", "luajit", "node", "deno", "bun", "python", "python3",
+        "perl", "ruby", "pwsh", "powershell", "env", "sudo", "doas", "nohup", "exec",
+    ];
+    // Programs whose SECOND word names the work (`cargo build`, `wa update`).
+    const SUBCOMMAND: [&str; 9] = ["cargo", "npm", "pnpm", "yarn", "make", "zig", "go", "wa", "git"];
+    // Shell keywords that may sit in front of a segment's program.
+    const LEADING: [&str; 9] = ["do", "then", "else", "if", "while", "until", "!", "{", "}"];
+    let text = command.replace(['\n', ';', '|', '&', '(', ')', '`'], "\n");
+    let mut words = Vec::new();
+    for segment in text.split('\n') {
+        let tokens: Vec<String> = segment
+            .split_whitespace()
+            .map(|token| token.trim_matches(|c| c == '\'' || c == '"').to_string())
+            .collect();
+        let mut head: Vec<String> = Vec::new();
+        for token in tokens {
+            // `WA_FOO=1 bash x` sets a variable; `--flag=value` is an argument and never a program.
+            let assignment = token.contains('=')
+                && !token.starts_with('-')
+                && token.split('=').next().is_some_and(|name| {
+                    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                });
+            if head.is_empty() {
+                if LEADING.contains(&token.as_str()) || assignment { continue }
+                head.push(token);
+                continue;
+            }
+            let previous = head.last().map(|word| word.to_ascii_lowercase()).unwrap_or_default();
+            if RUNNERS.contains(&previous.as_str()) {
+                if !assignment { head.push(token) }
+                continue;
+            }
+            if SUBCOMMAND.contains(&previous.as_str()) && head.len() == 1 {
+                head.push(token);
+            }
+            break;
+        }
+        if !head.is_empty() { words.push(head.join(" ").to_ascii_lowercase()) }
+    }
+    words
+}
+
 /// What this operation is: the caller's explicit `kind`, or a conservative read of its command line.
 /// An explicit kind is validated; an inference is only ever used to pick a default, and the receipt says
 /// which one was used, so a wrong guess costs time and never silently shortens the caller's intent.
@@ -973,15 +1030,16 @@ pub(crate) fn operation_kind(args: &Value, command: &str) -> Result<&'static str
         return OPERATION_KINDS.iter().copied().find(|known| *known == kind)
             .ok_or_else(|| format!("operation_kind_unknown:{kind}: expected one of {}", OPERATION_KINDS.join(", ")));
     }
-    let text = command.to_ascii_lowercase();
+    let words = command_words(command);
+    let head = |needle: &str| words.iter().any(|word| word.contains(needle));
     if ["cargo build", "build-window.sh", "codemode-build", "publish-node-binaries", "build-components", "build-plugins"]
-        .iter().any(|needle| text.contains(needle)) {
+        .iter().any(|needle| head(needle)) {
         return Ok("build");
     }
-    if ["deploy.sh", "upgrade.sh", "install.sh", "wa update", "wa update"].iter().any(|needle| text.contains(needle)) {
+    if ["deploy.sh", "upgrade.sh", "install.sh", "wa update"].iter().any(|needle| head(needle)) {
         return Ok("deploy");
     }
-    if ["test.sh", "fast.sh", "cargo test", "test-", "bench-"].iter().any(|needle| text.contains(needle)) {
+    if ["test.sh", "fast.sh", "cargo test", "test-", "bench-"].iter().any(|needle| head(needle)) {
         return Ok("test");
     }
     Ok("command")
@@ -2072,6 +2130,23 @@ mod operation_deadline_tests {
         assert_eq!(operation_kind(&json!({}), "bash scripts/deploy.sh").unwrap(), "deploy");
         assert_eq!(operation_kind(&json!({}), "git status").unwrap(), "command");
         assert_eq!(operation_kind(&json!({}), "rm -rf /tmp/x").unwrap(), "command");
+        // A name in the ARGUMENT list is not the work (measured 01/12, mission
+        // main-health-fixture-and-home): the land fixture's own setup step, refused by the disk cap at
+        // "fixture: exec bits failed (1)" because the chmod named scripts/publish-node-binaries.sh.
+        assert_eq!(operation_kind(&json!({}),
+            "chmod +x scripts/publish-node-binaries.sh scripts/publish-artifacts-branch.sh scripts/sign-release.sh scripts/publish-linux-channel.sh scripts/check-linux-channel-fresh.sh scripts/verify-fresh-install.sh").unwrap(), "command");
+        assert_eq!(operation_kind(&json!({}), "chmod +x scripts/test-fast-skip-count.sh").unwrap(), "command");
+        assert_eq!(operation_kind(&json!({}), "ls -l scripts/deploy.sh scripts/fast.sh").unwrap(), "command");
+        assert_eq!(operation_kind(&json!({}), "cat scripts/build-window.sh").unwrap(), "command");
+        assert_eq!(operation_kind(&json!({}), "git add -A && git commit -q -m base").unwrap(), "command");
+        // ...and the positions that DO decide it, so the guard is narrowed and not gone.
+        assert_eq!(operation_kind(&json!({}), "scripts/publish-node-binaries.sh --all").unwrap(), "build");
+        assert_eq!(operation_kind(&json!({}), "bash scripts/test-fast-skip-count.sh").unwrap(), "test");
+        assert_eq!(operation_kind(&json!({}), "WA_FAST_JOBS=4 bash scripts/fast.sh").unwrap(), "test");
+        assert_eq!(operation_kind(&json!({}), "(cd rust && cargo build --release)").unwrap(), "build");
+        assert_eq!(operation_kind(&json!({}), "sudo bash scripts/deploy.sh --yes").unwrap(), "deploy");
+        assert_eq!(operation_kind(&json!({}), "for f in a b; do bash scripts/build-window.sh; done").unwrap(), "build");
+        assert_eq!(operation_kind(&json!({}), "true 2>/dev/null && bash scripts/fast.sh --quick").unwrap(), "test");
     }
 
     #[test]
