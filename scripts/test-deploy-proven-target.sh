@@ -98,6 +98,10 @@ deploy "$INSTALL" --expected-sha "$P2" --request-id t1 --reason t
 shows "...by name" "$DEPLOY_OUT" "refused(target_not_proven): ${P2:0:12}"
 shows "...with the machine-readable newest proven" "$DEPLOY_OUT" "newest_proven=$P1"
 shows "...and the sha it may ask for" "$DEPLOY_OUT" "--expected-sha $P1"
+# The answer is a FIELD a sentinel keys on (Fable 30/11), not the sentence above.
+T1_RESULT="$(find "$AGENT_HOME" -path '*deploy-protocol/t1/result.json' 2>/dev/null | head -1)"
+shows "the request's result.json says outcome=not_proven" "$(cat "$T1_RESULT" 2>/dev/null)" '"outcome":"not_proven"'
+shows "...and names the newest proven" "$(cat "$T1_RESULT" 2>/dev/null)" "\"newest_proven\":\"$P1\""
 # A proven sha behind the tip is taken: it is on main, not the tip, and that is the point.
 deploy "$INSTALL" --expected-sha "$P1" --request-id t2 --reason t
 hides "a proven sha behind the tip is not refused as 'not exact origin/main'" "$DEPLOY_OUT" "not exact origin/main"

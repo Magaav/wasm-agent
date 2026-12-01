@@ -155,13 +155,23 @@ fn retry_hint(request: &Value) -> String {
         format!("re-request with: wa-sentinel request deploy --reason '{reason}'{pin}")
     };
     let why = if accepted {
-        " - that commit is still exactly origin/main, so deploy.sh accepts it"
+        " - that commit is on origin/main and proven, so deploy.sh accepts it"
     } else if expected.is_empty() {
         " - no --expected-sha: this request demanded no commit, and a commit it only recorded when it was written is not a pin deploy.sh would accept"
     } else {
-        " - no --expected-sha: the commit it demanded is not exactly origin/main now, and deploy.sh refuses an expected SHA that is not"
+        " - no --expected-sha: the commit it demanded is not a proven commit on origin/main now, and deploy.sh refuses an expected SHA that is not"
     };
     format!("{command}{why}")
+}
+
+/// Did the installer ANSWER "not proven" (Fable 30/11)? Keyed on structure, never on its sentence: the exit code the
+/// sentinel recorded for this request (`process-exit.json`, 75) or the outcome field deploy.sh wrote in this
+/// request's own `result.json` (`"outcome":"not_proven"`). Either file missing or unreadable is a "no".
+pub(crate) fn answered_not_proven(id: &str) -> bool {
+    let dir = sentinel_dir().join("deploy-protocol").join(id);
+    let read = |name: &str| std::fs::read(dir.join(name)).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    read("process-exit.json").is_some_and(|record| record["exit"]["code"] == json!(75))
+        || read("result.json").is_some_and(|record| record["outcome"] == json!("not_proven"))
 }
 
 /// THE REQUEST A SPAWNED INSTALLER NEVER FINISHED ENDS HERE: `failed/` with the installer's own reason, one queue
@@ -183,13 +193,21 @@ pub(crate) fn fail_unobserved(id: &str, why: &str) -> Result<bool> {
     if !request.is_object() {
         return Ok(false);
     }
+    // NOT PROVEN IS AN ANSWER, NOT A FAILURE TO RETRY (Fable 30/11, option D item 4): the installer refused a sha with
+    // no published artifact and named the newest proven one. Asking again cannot change that answer; the artifact
+    // row is what triggers an install of a proven sha. So it is recorded and settled once, and never re-queued.
+    let answered = answered_not_proven(id);
     let retry = retry_hint(&request);
-    let detail = format!("the installer ended and nothing was installed: {why}; it is re-queued automatically once, when this node is next quiet; {retry}");
+    let detail = if answered {
+        format!("the installer answered and nothing was installed: {why}; not re-queued - a commit with no published artifact is installed when its artifact row triggers the deploy, not by asking again")
+    } else {
+        format!("the installer ended and nothing was installed: {why}; it is re-queued automatically once, when this node is next quiet; {retry}")
+    };
     wa_operation::atomic_json(&failed_path, &json!({
         "request": request, "ok": false, "phase": "unobserved", "detail": detail, "at": now_epoch()
     }))?;
     queue::observe(&request, id, "failed", "unobserved", &detail);
-    if request.get("requeued").and_then(Value::as_bool) != Some(true) {
+    if !answered && request.get("requeued").and_then(Value::as_bool) != Some(true) {
         schedule_requeue(&request, &format!("{id}.json"), &detail)?;
     }
     // ONE NOTICE, when the request named a session: the deploy-outcome record is the exactly-once path to it.
