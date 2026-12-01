@@ -116,6 +116,26 @@ just this row):
   row now proves the prover is immune instead of merely happening to run without the variable. **This case
   fails on the base** (it is the red reproduced above).
 
+Verification, all on this node with the binary this tree builds:
+
+| check | result |
+| --- | --- |
+| before the fix, on this tree: `WASM_AGENT_LUA_ROOT=$PWD bash scripts/test-fresh-install.sh` | **red**, "fresh-install-test FAILED (15 passed, 14 failed)", every failure `updater_not_current` |
+| after the fix, bare | **green**, "fresh-install-test ok (32 checks)" |
+| after the fix, with `WASM_AGENT_LUA_ROOT=$PWD` exported (the runner's shape) | **green**, "fresh-install-test ok (32 checks)" |
+| the new case against the BASE prover (`git show 2e68212bd:scripts/verify-fresh-install.sh`), variable exported | **red**: "FAILED (15 passed, 17 failed)", with the three new lines failing by name — "the proof under a developer Lua root", "the fresh proof line under a developer Lua root", "the updater line under a developer Lua root" |
+
+One trap worth writing down, because it cost a run: the first post-fix attempt was red with **7** failures for
+an unrelated reason — `bootstrap: downgrade_refused(dirty_running_binary)`, because the `wa` I built earlier
+in the mission came from a tree with uncommitted edits (`--build-info` said `dirty=true`). Rebuilt from the
+committed tree (`f496e0cae0af`, `dirty=false`) the row is green both ways. **A fixture binary must be built
+after the commit, not before it.**
+
+`fresh-install` is a row of `scripts/fast.sh` (`check fresh-install bash scripts/test-fresh-install.sh`), so
+this is the row the runner was turning red. The other rows that run an installer
+(`test-install.sh`, `test-bootstrap-gate.sh`, `test-update-*`) were green in main-health's own 12:36Z run
+beside the same runner, so the leak does not reach them; I did not audit them one by one.
+
 ## 3. Rows that are not mine (and were not touched)
 
 * `scripts/test-start-directory.lua` — `disk_cap ... 85.1% full` at 12:36Z: the machine, fixed by hand at
