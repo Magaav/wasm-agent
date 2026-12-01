@@ -1102,28 +1102,13 @@ check() {
   if [ "$check_jobs" -le 1 ]; then check_now "$@"; return; fi
   check_seq=$((check_seq + 1)); local tag; tag=$(printf '%04d' "$check_seq")
   while [ "$(jobs -rp | wc -l)" -ge "$check_jobs" ]; do wait -n 2>/dev/null || break; done
-  printf '%s\n' "$1" > "$work/checks/$tag.name"
   ( ran=0 fails=0 skipped=0 envfails=0 failed_rows=""
     check_now "$@" > "$work/checks/$tag.out" 2>&1
     printf '%s\t%s\t%s\t%s\t%s\n' "$ran" "$fails" "$skipped" "$envfails" "$failed_rows" > "$work/checks/$tag.tally" ) &
   check_pending="$check_pending $tag"
 }
 check_drain() { # wait for the pool, then print each row's lines and add its counts, in listed order
-  local tag r f s e rows pool hb
-  # A POOLED CHECK IS NOT A STALL (01/12: sqlite-open-helper's door proof was refused "stalled" - the pool prints only
-  # when it drains, and test-landing-queue alone is ~530 s idle). While it drains, every WA_BUILD_HEARTBEAT_S (120)
-  # one line names the checks still running; a check that hangs is named, and the proof's own bound stops it.
-  pool=$(jobs -rp)
-  if [ -n "$pool" ]; then
-    ( started=$(date +%s)
-      while sleep "${WA_BUILD_HEARTBEAT_S:-120}"; do
-        left=""; for t in $check_pending; do [ -e "$work/checks/$t.tally" ] || left="$left $(cat "$work/checks/$t.name" 2>/dev/null || echo "$t")"; done
-        echo "fast: checks still running after $(( $(date +%s) - started ))s:${left:- (finishing)}"
-      done ) &
-    hb=$!
-    wait $pool 2>/dev/null
-    kill "$hb" 2>/dev/null; wait "$hb" 2>/dev/null
-  fi
+  local tag r f s e rows
   wait
   for tag in $check_pending; do
     cat "$work/checks/$tag.out" 2>/dev/null
