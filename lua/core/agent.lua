@@ -3188,6 +3188,9 @@ function M:run_body(text, images)
           -- A stall is retried too, but inside the SAME run and on its own budget (item 1): the
           -- class is separate from `is_transient`, which refuses a response timeout on purpose.
           or provider.is_stalled(tostring(value))
+          -- A body that went quiet mid-answer is the third timeout class (mission
+          -- body-timeout-never-ends-a-run, item 3): its own unbounded budget, its own line.
+          or provider.is_body_timeout(tostring(value))
       end
       if type(value) ~= "table" then return false end
       -- An interrupted stream (`stream_complete=false`) is the lost-stream case below, which has
@@ -3224,6 +3227,13 @@ function M:run_body(text, images)
     -- replay inside `provider` already ran, and the pause below is the same run asking again.
     local stalled = (not ok) and not provider.is_cancellation(tostring(result))
       and provider.is_stalled(tostring(result))
+    -- A BODY THAT WENT QUIET IS A PAUSE, NOT AN ENDING (mission body-timeout-never-ends-a-run, item 3). The
+    -- provider accepted the request and stopped talking; no tool call can have come back from a stream that
+    -- never finished, so this step is asked again. Victor's rule (01/12): "if provider hangs, it should keep
+    -- on retrying until it gets back and we keep on moving seamlessly" - unbounded while it stays a stall,
+    -- 1..30 s backoff, Esc ends it, and WASM_AGENT_PROVIDER_BODY_RETRIES bounds it by name.
+    local body_stall = (not ok) and not provider.is_cancellation(tostring(result))
+      and provider.is_body_timeout(tostring(result))
     -- A lost link is waited for until it returns (provider.link_wait_is_unbounded), because a cap
     -- only converts a real outage into a dead run: measured 19/11, a 2-minute drop ended the run and
     -- nothing resumed it. An operator who wants a bound sets CONNECT_RETRIES/_WAIT_SECONDS by name.
@@ -3234,6 +3244,7 @@ function M:run_body(text, images)
       or unknown_failure and provider.unknown_retries()
       or empty_reply and provider.empty_reply_retries()
       or stalled and provider.stalled_attempts()
+      or body_stall and provider.body_timeout_retries()
       or provider.transient_retries()
     -- A transient class that waits without a total cap (brief item 1) still must not spin on a wall: a
     -- failure whose TEXT repeats unchanged is bounded by its own ceiling and then named. Only the
@@ -3264,6 +3275,7 @@ function M:run_body(text, images)
         or unknown_failure and provider.unknown_backoff_ms(transient_attempt)
         or empty_reply and provider.empty_reply_backoff_ms(transient_attempt)
         or stalled and provider.stalled_backoff_ms(transient_attempt)
+        or body_stall and provider.body_timeout_backoff_ms(transient_attempt)
         or math.floor((2 ^ transient_attempt) * 1000 * (0.75 + math.random() * 0.5))
       if wait_budget_ms and waited_ms + wait_ms > wait_budget_ms then break end
       waited_ms = waited_ms + wait_ms
@@ -3332,6 +3344,9 @@ function M:run_body(text, images)
         or stalled and string.format(
           "the provider has not answered (%s) - pausing %ds and asking again (%s",
           reason, math.floor(wait_ms / 1000), counted)
+        or body_stall and string.format(
+          "the provider went quiet mid-answer (%s) - asking the same question again in %ds (%s",
+          reason, math.max(1, math.floor(wait_ms / 1000 + 0.5)), counted)
         or string.format("provider unavailable (%s) - retrying in %ds (%s",
           reason, math.floor(wait_ms / 1000), counted) })
       telemetry.event(self.session_id,self.run_id,"","provider_retry","attempt",{
@@ -3385,6 +3400,12 @@ function M:run_body(text, images)
         empty_reply = true
         transient_limit = provider.empty_reply_retries()
       end
+    end
+    -- A body stall that survived its budget says so in the failure, the way the first-response replay does:
+    -- the row must not read like the first quiet second of the run.
+    if not ok and transient_attempt > 0 and provider.is_body_timeout(tostring(result)) then
+      result = tostring(result) .. string.format(
+        " [the body stalled again after %d replay(s) of the same request]", transient_attempt)
     end
     -- The link came back: ONE line saying how long it was out, and the run continues from the same
     -- step (the request was retried, never re-executed - it produced no answer, so no tool call it

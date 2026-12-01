@@ -1264,10 +1264,38 @@ local TRANSIENT_TEXT = { "connection reset", "connection refused", "broken pipe"
   -- present in one list alone silently disables the retry it was added for.
   "connection was aborted", "os error 10053" }
 
+-- A BODY THAT WENT QUIET MID-ANSWER IS A PAUSE, NOT AN ENDING (mission body-timeout-never-ends-a-run, item 3;
+-- Victor 01/12: "if provider hangs, it should keep on retrying until it gets back and we keep on moving
+-- seamlessly"). The provider accepted the request and then stopped talking; no tool call can have come back
+-- from it, so re-asking the same step is safe - and until 01/12 the run ended instead, because
+-- `is_response_timeout` wants the literal "receive response" and the generic transient budget is opt-in.
+--
+-- Two shapes count, and they are the same fact: the transport's own words ("timeout: receive body", ureq's
+-- TimeoutReason::RecvBody) and the host's marker, which also names the bound that fired, its size and who set
+-- the request's total (host.rs, http_transport::StreamControl::explain). The marker is deliberately NOT
+-- "provider_stalled": a lost response and a lost body are different budgets and different predicates.
+function M.is_body_timeout(problem)
+  local text = tostring(problem or ""):lower()
+  if text:find("provider_body_stalled", 1, true) then return true end
+  return text:find("timeout: receive body", 1, true) ~= nil
+end
+
+-- A REQUEST'S OWN DEADLINE that expired in the body is NOT the same failure: the time this run was given is
+-- spent, so asking again spends the same budget twice. It keeps its own name, and the text says whose
+-- deadline it was and how long it was (http_transport::StreamControl::explain).
+function M.is_request_deadline(problem)
+  local text = tostring(problem or ""):lower()
+  return text:find("the request's own deadline of", 1, true) ~= nil
+end
+
 function M.is_transient(problem)
   local text = tostring(problem or ""):lower()
   -- Lost response headers have their own, deliberately smaller budget (`response_timeout_retries`).
   if M.is_response_timeout(text) then return false end
+  -- A body that went quiet has its OWN budget and its own line (body_timeout_retries below); the generic
+  -- transient bucket is opt-in and defaults to 0, which is exactly how this class ended a run unnoticed.
+  if M.is_body_timeout(text) then return false end
+  if M.is_request_deadline(text) then return false end
   -- Errors arrive with Lua's `file:line:` prefixes, so the markers are found, not anchored.
   local status = text:match("provider_http_(%d+)")
   if status then return TRANSIENT_STATUS[status] == true end
@@ -1330,8 +1358,30 @@ function M.is_unknown_failure(problem)
   if text == "" then return false end
   if not (text:find("provider_error:", 1, true) or text:find("provider_http_", 1, true)) then return false end
   if M.is_final(text) or M.is_link_down(text) or M.is_connection_lost(text) then return false end
-  if M.is_rate_limited(text) or M.is_response_timeout(text) or M.is_transient(text) then return false end
+  if M.is_rate_limited(text) or M.is_response_timeout(text) or M.is_body_timeout(text)
+      or M.is_request_deadline(text) or M.is_transient(text) then return false end
   return true
+end
+
+-- HOW LONG A QUIET BODY IS WAITED FOR (mission body-timeout-never-ends-a-run, item 3). Unbounded by default,
+-- like a lost link: the wait itself is the recovery, and only Esc or a class that is final ends the run. An
+-- operator who wants a bound names it, and WASM_AGENT_PROVIDER_RETRIES=0 is the off-switch every other
+-- provider budget already honours.
+function M.body_timeout_retries()
+  local off = env("WASM_AGENT_PROVIDER_RETRIES")
+  if off ~= nil and trim(off) == "0" then return 0 end
+  local raw = env("WASM_AGENT_PROVIDER_BODY_RETRIES")
+  if raw == nil or trim(raw) == "" then return math.huge end
+  local count = tonumber(raw)
+  if not count then return math.huge end
+  return math.max(0, math.min(100, math.floor(count)))
+end
+
+-- 1, 2, 4, 8, 16, 30 s, jittered and capped at 30 s: the operator's own rule (01/12), so a provider that
+-- comes back is asked again before a minute has passed rather than after an exponential climb.
+function M.body_timeout_backoff_ms(attempt)
+  local seconds = math.min(30, 2 ^ math.max(0, (tonumber(attempt) or 1) - 1))
+  return math.floor(seconds * 1000 * (0.75 + math.random() * 0.5))
 end
 
 -- Bounded on purpose: an unclassified failure may already have been billed upstream, and retrying it
@@ -1419,6 +1469,9 @@ end
 function M.repeats_are_a_wall(problem)
   local text = tostring(problem or ""):lower()
   if M.is_link_down(text) then return false end
+  -- A quiet body is the same text every time it happens, and it is a PAUSE: bounding it by repetition would
+  -- end the run on the second identical stall, which is the behaviour this class exists to remove.
+  if M.is_body_timeout(text) or M.is_request_deadline(text) then return false end
   local status = text:match("provider_http_(%d+)")
   if status then return status == "500" end
   -- No status at all: the unknown bucket, which is already bounded by its own count.
