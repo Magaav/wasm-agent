@@ -232,8 +232,11 @@ which this change does not touch); the row shape is the same shape, and it is wh
 - The three test files this split added live in `scripts/`; `scripts/test-orphans.json` and `scripts/test.sh` were
   checked/updated, but no other inventory of JavaScript rows was touched.
 
-**Pre-existing failures**: none observed. Every row was green in every run of this session - 5 sequential runs, 4
-measurement triples (28 row runs) and the narrowed fast path - and no check was skipped. The machine was heavily
+**Pre-existing failures**: none observed. Every row was green in every run of this session: two sequential sweeps of
+the seven rows (the first before the split was committed, the last on the committed code), three complete measurement
+triples (21 row runs each counted one run at a time), a fourth triple whose third run I stopped reading when it showed
+the flaky case the section above fixes, three runs of the train row after that fix, and the narrowed fast path. No
+check was skipped. The one red in the session was my own sabotage run, made to prove a detached failure still exits 1. The machine was heavily
 loaded by other sessions' fast paths throughout (1-minute load 4.8-19.9), which is why the measurement table carries
 the load of every run.
 
