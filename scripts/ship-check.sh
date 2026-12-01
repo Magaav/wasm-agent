@@ -78,6 +78,11 @@ phase select
 if [ "$full" = 0 ]; then
   a=$PPID
   while [ -n "$a" ] && [ "$a" -gt 1 ] 2>/dev/null; do
+    # A ROW OF A WHOLE-SUITE RUN IS NOT A NARROW RUN UNDER THE LOCK (measured 01/12: health's own suite, under the real
+    # suite lock, ran test-factory-locks, whose fixture narrow plan walked up past fast.sh to health's flock and was
+    # refused - a red on main from the guard itself). The walk stops at the first whole-suite runner: a lock above it
+    # is that run's.
+    case "$(tr '\0' ' ' < "/proc/$a/cmdline" 2>/dev/null)" in *scripts/fast.sh*) break ;; esac
     # The process itself must BE flock (comm), holding the suite lock file - not any command line that mentions one.
     [ "$(cat "/proc/$a/comm" 2>/dev/null)" = flock ] && case "$(tr '\0' ' ' < "/proc/$a/cmdline" 2>/dev/null)" in
       *"${WA_SUITE_LOCK:-.suite.lock}"*|*/.suite.lock*)
