@@ -323,7 +323,7 @@ async function commandAcquire(options) {
 const QUEUE_CODE = ['scripts/landing-queue.mjs', 'scripts/lib/landing-queue.mjs', 'scripts/lib/sqlite-lease.mjs',
   'scripts/lib/ship-select.mjs', 'scripts/lib/deploy-gate.mjs', 'scripts/lib/landing-baseline.mjs'];
 // sqlite-open.mjs is imported by the queue's code: a snapshot without it could not start (re-exec would die).
-const QUEUE_CODE_EXTRA = ['scripts/gate-lane.mjs', 'scripts/queue.mjs', 'scripts/lib/sqlite-open.mjs'];
+const QUEUE_CODE_EXTRA = ['scripts/gate-lane.mjs', 'scripts/queue.mjs', 'scripts/lib/sqlite-open.mjs', 'scripts/no-progress-watchdog.sh'];
 const SELF_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const blobOf = text => crypto.createHash('sha1').update(`blob ${Buffer.byteLength(text)}\0`).update(text).digest('hex');
 const LOADED_CODE = (() => {
@@ -979,15 +979,15 @@ function load1() {
   try { return Number(fs.readFileSync('/proc/loadavg', 'utf8').split(' ')[0]) || 0; } catch { return os.loadavg()[0] || 0; }
 }
 
-// extend(): asked when the timeout fires; a number of ms > 0 lets the run go on that much longer (once), 0 stops it.
+// extend(): asked EACH time the timeout fires; a number of ms > 0 lets the run go on that much longer, 0 stops it.
 function captureCommand({cwd, command, log, env = process.env, echo = true, timeoutMs = 0, extend = null}) {
   return new Promise(resolve => {
     const child = spawn(command, {shell: true, cwd, env, detached: timeoutMs > 0});
     let overrun = false, timer = null, extended = null;
     if (timeoutMs > 0) {
       const fire = () => {
-        const more = !extended && extend ? Number(extend()) || 0 : 0;
-        if (more > 0) { extended = {at: Date.now(), load: load1()}; timer = setTimeout(fire, more); return; }
+        const more = extend ? Number(extend()) || 0 : 0;
+        if (more > 0) { extended = {at: Date.now(), load: load1(), times: (extended ? extended.times : 0) + 1}; timer = setTimeout(fire, more); return; }
         overrun = true;
         try { process.kill(-child.pid, 'SIGTERM'); } catch {}
         setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }, 10000).unref();
@@ -1935,23 +1935,32 @@ async function commandLand(options) {
       fs.rmSync(failedFile, {force: true});
       say(`#${id} retest required; running ${options.checks} on the merged tree ${merged.slice(0, 12)} (bound ${boundS}s${proven ? `; the diff is from ${proven.slice(0, 12)}, where this branch was proven off the lease` : ''})`);
       const started = Date.now();
+      // NO PROGRESS HAS ONE OWNER (Fable 01/12: #297 was stopped at 2x900 s under load 23 while it still printed rows):
+      // the checks run under scripts/no-progress-watchdog.sh - no output, no CPU in the tree and no lock wait for
+      // WA_STALL_S stops them, and that STALLED is an overrun, never a verdict. Past the bound under load the queue no
+      // longer stops a holder for elapsed time; below OVERRUN_LOAD the bound is still an overrun, as before.
+      // The watchdog beside this code (a re-executed lander runs from a snapshot of main's queue code), else the
+      // checkout's; a tree with neither (an old fixture) runs the checks bare, under the bound alone.
+      const watchdog = [path.join(SELF_ROOT, 'scripts', 'no-progress-watchdog.sh'), path.join(canonical, 'scripts', 'no-progress-watchdog.sh')].find(p => fs.existsSync(p));
+      const sq = s => `'${String(s).replace(/'/g, `'\\''`)}'`;
       let captured = await captureCommand({
-        cwd: canonical, command: options.checks, env: checksEnvironment(canonical, shipEnv),
+        cwd: canonical, command: watchdog ? `bash ${sq(watchdog)} --name checks -- bash -c ${sq(options.checks)}` : options.checks, env: checksEnvironment(canonical, shipEnv),
         log: path.join(dir, `checks-${merged.slice(0, 12)}.log`), timeoutMs: boundS * 1000,
         // THE BOUND MUST NOT MEASURE LOAD (law 7, Fable 01/12): past the bound with load1 at or above OVERRUN_LOAD the
-        // run goes on to twice the bound, and the row says it was slow under load; below it, it is an overrun.
+        // run goes on, one bound at a time, and the row says it was slow under load; below it, it is an overrun.
         extend: () => load1() >= OVERRUN_LOAD ? boundS * 1000 : 0,
       });
+      if (!captured.overrun && /^STALLED checks: /m.test(captured.output || '')) captured = {...captured, overrun: true, stalled: true};
       if (captured.extended) {
-        say(`#${id} slow under load ${captured.extended.load.toFixed(1)}: past the ${boundS}s bound, allowed to ${2 * boundS}s`);
-        logRow(db, id, 'slow-under-load', JSON.stringify({load1: captured.extended.load, bound: boundS}));
+        say(`#${id} slow under load ${captured.extended.load.toFixed(1)}: past the ${boundS}s bound ${captured.extended.times} time(s); it went on while it made progress`);
+        logRow(db, id, 'slow-under-load', JSON.stringify({load1: captured.extended.load, bound: boundS, extended: captured.extended.times}));
       }
       // The ship's own phases, in the queue's phases row (law 1: a record, not a parsed line).
       try { const sp = JSON.parse(fs.readFileSync(phasesFile, 'utf8')); for (const [k, v] of Object.entries(sp)) phases[`ship_${k}`] = Number(v) || 0; fs.rmSync(phasesFile, {force: true}); } catch {}
       if (captured.overrun) {
         mark('checks');
         const rollback = proveRollback(canonical, dir, db, id, headAt);
-        finish('refused', `checks_overrun: the checks passed their bound of ${boundS}s (2x the median checks phase, cap 900 s) on ${merged.slice(0, 12)} and were stopped; rolled back to ${headAt.slice(0, 12)} (${rollback.line}); evidence ${captured.log}`);
+        finish('refused', captured.stalled ? `checks_overrun: the checks made no progress (STALLED: no output, no CPU, no lock wait for WA_STALL_S) on ${merged.slice(0, 12)} and were stopped; rolled back to ${headAt.slice(0, 12)} (${rollback.line}); evidence ${captured.log}` : `checks_overrun: the checks passed their bound of ${boundS}s (2x the median checks phase, cap 900 s) on ${merged.slice(0, 12)} and were stopped; rolled back to ${headAt.slice(0, 12)} (${rollback.line}); evidence ${captured.log}`);
         throw new QueueError(`checks_overrun: ${options.checks} ran past its bound of ${boundS}s on ${merged.slice(0, 12)} and was stopped. Not a verdict on ${options.branch}: the merge was rolled back to ${headAt.slice(0, 12)} (${rollback.line}), nothing was pushed, and the next row is granted. The log so far is ${captured.log}.`, 75, 'checks_overrun');
       }
       let took = Math.round((Date.now() - started) / 1000);
