@@ -1960,7 +1960,7 @@ async function commandLand(options) {
       if (captured.overrun) {
         mark('checks');
         const rollback = proveRollback(canonical, dir, db, id, headAt);
-        finish('refused', captured.stalled ? `checks_overrun: the checks made no progress (STALLED: no output, no CPU, no lock wait for WA_STALL_S) on ${merged.slice(0, 12)} and were stopped; rolled back to ${headAt.slice(0, 12)}` : `checks_overrun: the checks passed their bound of ${boundS}s (2x the median checks phase, cap 900 s) on ${merged.slice(0, 12)} and were stopped; rolled back to ${headAt.slice(0, 12)} (${rollback.line}); evidence ${captured.log}`);
+        finish('refused', captured.stalled ? `checks_overrun: the checks made no progress (STALLED: no output, no CPU, no lock wait for WA_STALL_S) on ${merged.slice(0, 12)} and were stopped; rolled back to ${headAt.slice(0, 12)} (${rollback.line}); evidence ${captured.log}` : `checks_overrun: the checks passed their bound of ${boundS}s (2x the median checks phase, cap 900 s) on ${merged.slice(0, 12)} and were stopped; rolled back to ${headAt.slice(0, 12)} (${rollback.line}); evidence ${captured.log}`);
         throw new QueueError(`checks_overrun: ${options.checks} ran past its bound of ${boundS}s on ${merged.slice(0, 12)} and was stopped. Not a verdict on ${options.branch}: the merge was rolled back to ${headAt.slice(0, 12)} (${rollback.line}), nothing was pushed, and the next row is granted. The log so far is ${captured.log}.`, 75, 'checks_overrun');
       }
       let took = Math.round((Date.now() - started) / 1000);
