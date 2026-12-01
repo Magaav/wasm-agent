@@ -290,4 +290,13 @@ ok
 bash scripts/required-rows.sh --paths rust/wa-host/src/lib.rs >/dev/null 2>&1; status=$?
 [ "$status" = 3 ] || fail "a node crate change (rust/wa-host) stopped demanding the whole suite (exit $status)"
 ok
+# REACH THROUGH CARRIERS (Fable 01/12, #236): a helper no row names is reached through the script that USES it, when a
+# check runs that script - the queue's deploy-gate helper is imported by scripts/landing-queue.mjs, which a check
+# runs. It was "no rule matches: the whole suite".
+# The path is spelled in two parts so this file does not name it (a test that names a path reaches it directly).
+helper="scripts/lib/deploy-""gate.mjs"
+out=$(bash scripts/required-rows.sh --paths "$helper" 2>&1); status=$?
+[ "$status" = 0 ] || fail "a helper a checked script uses still demanded the whole suite (exit $status): $out"
+grep -q "$helper: check scripts/test-.* runs scripts/landing-queue.mjs, which uses $helper" <<< "$out" || fail "the carrier answer did not name its chain: $out"
+ok
 echo "required rows ok ($checks checks, $rules rules in the map)"

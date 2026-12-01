@@ -272,6 +272,14 @@ CREATE TABLE IF NOT EXISTS queue(
   -- What the row is FOR, and so when it is granted (Fable 01/12: FIFO cost the night - the reach fix that made six
   -- landings cheap sat fourth). The grant takes the highest class waiting, FIFO inside a class: see CLASS_ORDER.
   class TEXT NOT NULL DEFAULT 'feature',
+  -- THE TRAIN (Fable 01/12): a waiting row the holder took onto its train is 'riding' with train = the holder's id; it
+  -- lands in the holder's one push, or goes back to 'waiting' when the train does not land.
+  train INTEGER,
+  -- alone = 1: a train EJECTED this row (reach named it on a red train); it is never taken onto a train again and is
+  -- judged by its own lone landing - only that run can refuse it (Fable 01/12).
+  alone INTEGER NOT NULL DEFAULT 0,
+  -- code: the refusal's code (the QueueError code), so a count reads a field, never a sentence (law 1).
+  code TEXT,
   state TEXT NOT NULL, reason TEXT,
   lease TEXT NOT NULL, pid INTEGER NOT NULL, host TEXT NOT NULL, boot TEXT NOT NULL,
   base TEXT NOT NULL,
@@ -314,6 +322,9 @@ export function openQueue(dir) {
   const columns = db.prepare('PRAGMA table_info(queue)').all().map(column => column.name);
   if (!columns.includes('kind')) db.exec("ALTER TABLE queue ADD COLUMN kind TEXT NOT NULL DEFAULT 'landing'");
   if (!columns.includes('class')) db.exec("ALTER TABLE queue ADD COLUMN class TEXT NOT NULL DEFAULT 'feature'");
+  if (!columns.includes('train')) db.exec('ALTER TABLE queue ADD COLUMN train INTEGER');
+  if (!columns.includes('alone')) db.exec('ALTER TABLE queue ADD COLUMN alone INTEGER NOT NULL DEFAULT 0');
+  if (!columns.includes('code')) db.exec('ALTER TABLE queue ADD COLUMN code TEXT');
   return db;
 }
 
@@ -592,6 +603,8 @@ export function reclaimPass(db, dir) {
       : `holder pid ${row.pid} is not observable on this boot (recorded ${row.host}/${row.boot}, now ${hostName()}/${bootId()}), lease ${row.lease} not held`;
     const reason = `reclaimed after ${elapsed}s: ${why}`;
     db.prepare("UPDATE queue SET state='reclaimed', reason=?, ended_at=? WHERE id=? AND state='granted'").run(reason, now(), row.id);
+    // Its riders were never landed: they wait again, in their own places.
+    db.prepare("UPDATE queue SET state='waiting', train=NULL WHERE train=? AND state='riding'").run(row.id);
     clearHolder(dir, row.id);
     logRow(db, row.id, 'reclaimed', `${reason}; owner ${row.owner}, branch ${row.branch}, base ${row.base}`);
     reclaimed.push({id: row.id, owner: row.owner, reason});

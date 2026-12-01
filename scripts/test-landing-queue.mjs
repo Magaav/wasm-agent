@@ -115,8 +115,8 @@ const rowIdOf = text => {
 
 // A lander in another PROCESS, which is the only way to test a lease: it must outlive this script's
 // own call. Output is captured line by line so a test can wait for a specific claim.
-function lander(args) {
-  const child = spawn(process.execPath, [CLI, ...args, '--repo', CANONICAL], {env: ENV});
+function lander(args, extraEnv = {}) {
+  const child = spawn(process.execPath, [CLI, ...args, '--repo', CANONICAL], {env: {...ENV, ...extraEnv}});
   child.out = '';
   child.stdout.on('data', chunk => { child.out += String(chunk); });
   child.stderr.on('data', chunk => { child.out += String(chunk); });
@@ -956,6 +956,56 @@ try {
     check('...and the withdrawn branch never merges',
       spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:docs/w-unwanted.md']).status !== 0);
   }
+  // A HOLDER HAS A BOUND (Fable 01/12: #236 held the lease 3007 s under "expires in 1800s"). Checks that run past it
+  // are stopped by process group, the merge is rolled back, the refusal is checks_overrun (not a verdict), and the
+  // phases row says where the seconds went.
+  {
+    for (let i = 0; i < 90 && qJson(['status']).verdict !== 'free'; i++) await new Promise(r => setTimeout(r, 1000));
+    git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+    branch('change/slow-checks', 'scripts/slow-checks.sh', 'echo slow\n');
+    const t0 = Date.now();
+    const slow = q(['land', '--branch', 'change/slow-checks', '--owner', SESSION, '--checks', 'sleep 60; echo never'], {env: {WA_LANDING_CHECKS_BOUND: '2'}});
+    const secs = (Date.now() - t0) / 1000;
+    check('checks past the holder bound are stopped and refused as checks_overrun', slow.status === 75 && /checks_overrun: .*bound of 2s/.test(slow.stdout + slow.stderr), slow.stdout + slow.stderr);
+    check('...within the bound plus the stop, not the command\'s 60 s', secs < 40, `${secs}s`);
+    check('...nothing reached main', spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:scripts/slow-checks.sh']).status !== 0);
+    const ph = qJson(['history', '--limit', '30']).find(e => e.action === 'phases' && /"checks":\d+/.test(e.detail || ''));
+    check('...and the phases row counts the checks it spent', Boolean(ph), JSON.stringify(ph));
+  }
+  // A WHOLE-SUITE SHIP IS PROVEN OFF THE LEASE (Fable 01/12). The fixture's ship check is a stub that plans "full":
+  // the lander runs it on origin/main + the branch in the off-lease tree before queuing, records the proof, and the
+  // landing then needs no retest - the lease is held for the merge and push only.
+  {
+    for (let i = 0; i < 90 && qJson(['status']).verdict !== 'free'; i++) await new Promise(r => setTimeout(r, 1000));
+    git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+    const runs = path.join(WORK, 'stub-ship-runs');
+    branch('change/stub-ship', 'scripts/ship-check.sh', '#!/usr/bin/env bash\nif [ "${1:-}" = --plan ]; then echo "plan ${STUB_PLAN:-full}"; exit 0; fi\necho "$PWD" >> "${STUB_SHIP_RUNS:-/dev/null}"\ncase "$PWD" in *offlease-tree) ;; *) [ "${STUB_SLOW_ON_LEASE:-0}" = 1 ] && sleep 60 ;; esac\necho "stub ship-check green"; exit 0\n');
+    const stub = q(['land', '--branch', 'change/stub-ship', '--owner', SESSION, '--checks', 'echo fixture-checks-ran']);
+    check('(the fixture lands its stub ship check)', stub.status === 0, stub.stdout + stub.stderr);
+    git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+    branch('change/whole-suite', 'scripts/whole-suite.sh', 'echo whole\n');
+    const ship = q(['land', '--branch', 'change/whole-suite', '--owner', SESSION], {env: {STUB_SHIP_RUNS: runs}});
+    const out = ship.stdout + ship.stderr;
+    check('a ship whose plan is the whole suite runs it off the lease, before it queues',
+      /off the lease: change\/whole-suite@[0-9a-f]+ reaches the WHOLE suite/.test(out) && out.indexOf('off the lease') < out.indexOf('enqueued'), out);
+    const ran = fs.existsSync(runs) ? fs.readFileSync(runs, 'utf8').trim().split('\n') : [];
+    check('...in the off-lease tree, once', ran.length === 1 && /wa-factory\/offlease-tree$/.test(ran[0]), JSON.stringify(ran));
+    check('...and lands on that proof with no retest under the lease', ship.status === 0 && /retest skipped|already proven/.test(out) && !/retest required/.test(out), out);
+    check('...the proof is a record (json)', qJson(['history', '--limit', '40']).some(e => { try { const f = JSON.parse(e.detail); return e.action === 'offlease-proven' && f.branch === 'change/whole-suite' && f.merged && f.digest; } catch { return false; } }));
+    check('status names the off-lease tree and the unaccounted paths', /offlease: waiting \d+, oldest \d+ s, last proof \d+ s; unaccounted paths \(24 h\): \d+/.test(q(['status']).stdout), q(['status']).stdout);
+
+    // A NARROW SHIP SLOWER THAN THE BOUND IS NEVER A DEAD END (Fable 01/12): stopped on the lease, it is proven off
+    // the lease and re-enters; with main unmoved it then lands on that proof, no second on-lease run.
+    git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+    const runs2 = path.join(WORK, 'stub-ship-runs-2');
+    branch('change/slow-narrow', 'scripts/slow-narrow.sh', 'echo slow\n');
+    const slowShip = q(['land', '--branch', 'change/slow-narrow', '--owner', SESSION], {env: {STUB_SHIP_RUNS: runs2, STUB_PLAN: 'narrow 1 row(s)', STUB_SLOW_ON_LEASE: '1', WA_LANDING_CHECKS_BOUND: '2'}});
+    const o2 = slowShip.stdout + slowShip.stderr;
+    const ran2 = fs.existsSync(runs2) ? fs.readFileSync(runs2, 'utf8').trim().split('\n') : [];
+    check('a narrow ship stopped at the bound is proven off the lease and lands', slowShip.status === 0 && /checks_overrun/.test(o2) && /ran past the holder bound on the lease/.test(o2), o2);
+    check('...one on-lease run (stopped), one off-lease run, nothing after', ran2.length === 2 && !/offlease-tree$/.test(ran2[0]) && /offlease-tree$/.test(ran2[1]), JSON.stringify(ran2));
+    check('...and it is on main', spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:scripts/slow-narrow.sh']).status === 0);
+  }
   // ONE QUEUE, CLASSES (Fable 01/12: the reach fix that made six landings cheap sat fourth behind them). A holder keeps
   // the lease; a feature queues, then a speed landing queues AFTER it. On release the speed landing is granted first,
   // and the feature lands after it, on top of it. An unknown class is refused before anything queues.
@@ -983,6 +1033,159 @@ try {
     check('...the speed landing first: the feature merged on top of it', iSpeed > iFeature && iFeature >= 0, order.slice(0, 6).join(' | '));
     const enq = qJson(['history', '--limit', '40']).filter(e => e.action === 'enqueued' && /change\/c-(speed|feature)/.test(e.detail || ''));
     check('...and the log records each class', enq.some(e => /c-speed.*class speed/.test(e.detail)) && enq.some(e => /c-feature.*class feature/.test(e.detail)), JSON.stringify(enq));
+  }
+  // THE MERGE TRAIN (Fable 01/12). Three landings wait behind a holder; when it lets go, the first is granted, takes the
+  // other two onto its train, runs the checks ONCE on the three merges, and lands all three in one push - each with its
+  // own merge commit and its own decision record; the riders' landers exit 0 naming the train.
+  {
+    for (let i = 0; i < 90 && qJson(['status']).verdict !== 'free'; i++) await new Promise(r => setTimeout(r, 1000));
+    git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+    const TRAIN = {WA_LANDING_TRAIN: '1'};
+    const runs = path.join(WORK, 'train-check-runs');
+    const checks = `echo "$(git rev-parse HEAD)" >> ${runs}; echo fixture-checks-ran`;
+    const hold = lander(['acquire', '--branch', 'change/t-holds', '--owner', SESSION, '--wait-seconds', '60']);
+    const holdId = rowIdOf(await waitFor(hold, /GRANTED/, 'the holder to be granted'));
+    const cars = ['t1', 't2', 't3'].map(n => { branch(`change/train-${n}`, `scripts/train-${n}.sh`, `echo ${n}\n`); return n; });
+    const landers = [];
+    for (const n of cars) {
+      const l = lander(['land', '--branch', `change/train-${n}`, '--owner', SESSION, '--checks', checks], TRAIN);
+      await waitFor(l, /#(\d+)[^\n]*waiting/, `train-${n} to queue`);
+      landers.push(l);
+    }
+    q(['release', '--id', String(holdId), '--result', 'abandoned', '--evidence', 'fixture holder done']);
+    for (const l of landers) await l.ended;
+    check('a train lands every car', landers.every(l => l.code === 0), landers.map(l => l.out).join('\n----\n'));
+    check('...the riders\' landers say which train carried them', /landed on train #\d+/.test(landers[1].out) && /landed on train #\d+/.test(landers[2].out), landers[1].out + landers[2].out);
+    const ranOn = fs.existsSync(runs) ? fs.readFileSync(runs, 'utf8').trim().split('\n') : [];
+    check('...the checks ran ONCE, on the three merges', ranOn.length === 1, JSON.stringify(ranOn));
+    const fp = git(ORIGIN, 'log', '--format=%s', '--first-parent', '-3', 'refs/heads/main').trim().split('\n');
+    check('...each car keeps its own merge commit, in queue order', /train-t3/.test(fp[0]) && /train-t2/.test(fp[1]) && /train-t1/.test(fp[2]), fp.join(' | '));
+    const hist = qJson(['history', '--limit', '80']);
+    check('...and each has its own decision record', ['t1', 't2', 't3'].every(n => {
+      const row = hist.find(e => e.action === 'enqueued' && new RegExp(`change/train-${n} `).test(e.detail || ''));
+      return row && hist.some(e => e.action === 'push-decided' && e.queue_id === row.queue_id);
+    }), JSON.stringify(hist.filter(e => /push-decided|train/.test(e.action))));
+  }
+  // A RED TRAIN IS SPLIT BY REACH: the failing name reads what one rider changed; that rider is refused, the rest run
+  // again and land.
+  {
+    for (let i = 0; i < 90 && qJson(['status']).verdict !== 'free'; i++) await new Promise(r => setTimeout(r, 1000));
+    git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+    const TRAIN = {WA_LANDING_TRAIN: '1'};
+    const checks = 'if [ -e scripts/test-bad-train.lua ]; then printf "lua\\tscripts/test-bad-train.lua\\n" >> "$WA_SHIP_FAILED"; echo "FAIL scripts/test-bad-train.lua"; exit 1; fi; echo fixture-checks-ran';
+    const hold = lander(['acquire', '--branch', 'change/r-holds', '--owner', SESSION, '--wait-seconds', '60']);
+    const holdId = rowIdOf(await waitFor(hold, /GRANTED/, 'the holder to be granted'));
+    branch('change/red-g1', 'scripts/red-g1.sh', 'echo g1\n');
+    branch('change/red-bad', 'scripts/test-bad-train.lua', 'print("bad")\n');
+    branch('change/red-g2', 'scripts/red-g2.sh', 'echo g2\n');
+    const ls = [];
+    for (const b of ['change/red-g1', 'change/red-bad', 'change/red-g2']) {
+      const l = lander(['land', '--branch', b, '--owner', SESSION, '--checks', checks], TRAIN);
+      await waitFor(l, /#(\d+)[^\n]*waiting/, `${b} to queue`);
+      ls.push(l);
+    }
+    q(['release', '--id', String(holdId), '--result', 'abandoned', '--evidence', 'fixture holder done']);
+    for (const l of ls) await l.ended;
+    const all = ls.map(l => l.out).join('\n----\n');
+    const h2 = qJson(['history', '--limit', '120']);
+    const badRow = h2.find(e => e.action === 'enqueued' && /change\/red-bad /.test(e.detail || ''));
+    check('a red train EJECTS the rider its failing name reads (a record, not a refusal)', badRow && h2.some(e => e.queue_id === badRow.queue_id && e.action === 'ejected' && /test-bad-train\.lua/.test(e.detail)), JSON.stringify(h2.filter(e => badRow && e.queue_id === badRow.queue_id)));
+    check('...and only its own lone run refuses it', ls[1].code === 75 && /checks_failed/.test(ls[1].out) && !/ended while waiting/.test(ls[1].out), ls[1].out);
+    check('...and the rest land', ls[0].code === 0 && ls[2].code === 0, all);
+    check('...main has the good cars and not the bad one',
+      spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:scripts/red-g1.sh']).status === 0
+      && spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:scripts/red-g2.sh']).status === 0
+      && spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:scripts/test-bad-train.lua']).status !== 0, all);
+  }
+  // A FLAKY NAME NEVER CONVICTS A RIDER (Fable 01/12). The first train run is red on a name that reads rider X's change;
+  // X is ejected (not refused), the rest land, and X - whose lone run is green - lands too. While X rides, withdraw on
+  // it is refused: the train may already have decided its push.
+  {
+    for (let i = 0; i < 90 && qJson(['status']).verdict !== 'free'; i++) await new Promise(r => setTimeout(r, 1000));
+    git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+    const TRAIN = {WA_LANDING_TRAIN: '1'};
+    const flag = path.join(WORK, 'flaky-flag'); fs.writeFileSync(flag, 'red');
+    const slept = path.join(WORK, 'flaky-slept');
+    const checks = `if [ -e ${flag} ] && [ -e scripts/flaky-x.sh ]; then [ -e ${slept} ] || { touch ${slept}; sleep 8; }; rm -f ${flag}; printf "lua\\tscripts/flaky-x.sh\\n" >> "$WA_SHIP_FAILED"; echo "FAIL scripts/flaky-x.sh"; exit 1; fi; echo fixture-checks-ran`;
+    const hold = lander(['acquire', '--branch', 'change/f-holds', '--owner', SESSION, '--wait-seconds', '60']);
+    const holdId = rowIdOf(await waitFor(hold, /GRANTED/, 'the holder to be granted'));
+    branch('change/flaky-h', 'scripts/flaky-h.sh', 'echo h\n');
+    branch('change/flaky-x', 'scripts/flaky-x.sh', 'echo x\n');
+    branch('change/flaky-y', 'scripts/flaky-y.sh', 'echo y\n');
+    const ls = []; const ids = [];
+    for (const b of ['change/flaky-h', 'change/flaky-x', 'change/flaky-y']) {
+      const l = lander(['land', '--branch', b, '--owner', SESSION, '--checks', checks], TRAIN);
+      const w = await waitFor(l, /#(\d+)[^\n]*waiting/, `${b} to queue`);
+      ids.push(Number(/#(\d+)[^\n]*waiting/.exec(w)[1])); ls.push(l);
+    }
+    q(['release', '--id', String(holdId), '--result', 'abandoned', '--evidence', 'fixture holder done']);
+    // While the train's first run sleeps, X rides: a withdraw is refused by name.
+    let riding = false;
+    for (let i = 0; i < 480 && !riding; i++) { riding = /riding: .*flaky-x on train/.test(q(['status']).stdout); if (!riding) await new Promise(r => setTimeout(r, 250)); }
+    const wd = q(['withdraw', '--id', String(ids[1]), '--owner', SESSION, '--evidence', 'fixture: withdraw while riding']);
+    check('withdraw on a riding row is refused: it is the train\'s until it returns', riding && wd.status === 75 && /riding: #\d+ is riding train #\d+; withdraw it after it returns/.test(wd.stdout + wd.stderr), wd.stdout + wd.stderr);
+    // The flake clears once X is ejected (its lone run is green).
+    for (let i = 0; i < 120; i++) {
+      if (qJson(['history', '--limit', '60']).some(e => e.queue_id === ids[1] && e.action === 'ejected')) break;
+      await new Promise(r => setTimeout(r, 500));
+    }
+    fs.rmSync(flag, {force: true});
+    for (const l of ls) await l.ended;
+    const all = ls.map(l => l.out).join('\n----\n');
+    const hx = qJson(['history', '--limit', '120']).filter(e => e.queue_id === ids[1]);
+    check('a flaky name ejects rider X - never refuses it', hx.some(e => e.action === 'ejected') && !hx.some(e => e.action === 'refused'), JSON.stringify(hx));
+    check('...the others land on the train, and X lands alone at its turn', ls.every(l => l.code === 0) && !/landed on train/.test(ls[1].out), all);
+  }
+  // STATIC FACTS AT THE DOOR (Fable 01/12: #242 held the lease 1944 s to learn orphan-tests). A branch that fails a
+  // static check is refused BEFORE it queues; with the door off, the lease runs the static checks FIRST, before the
+  // suite ever starts.
+  {
+    for (let i = 0; i < 90 && qJson(['status']).verdict !== 'free'; i++) await new Promise(r => setTimeout(r, 1000));
+    git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+    const ran = path.join(WORK, 'static-suite-ran');
+    branch('change/static-red', 'scripts/wit-lint.sh', 'echo "wit-lint: fixture finding"; exit 1\n');
+    const door = q(['land', '--branch', 'change/static-red', '--owner', SESSION, '--checks', `touch ${ran}`]);
+    const enq = qJson(['history', '--limit', '40']).some(e => e.action === 'enqueued' && /change\/static-red /.test(e.detail || ''));
+    check('a static finding is refused at the door, before the row queues', door.status === 75 && /static_failed: .*before it queues.*wit-lint: fixture finding/.test(door.stderr) && !enq && !fs.existsSync(ran), door.stdout + door.stderr);
+    branch('change/static-red-lease', 'scripts/lint-wit-async.mjs', 'console.log("wit-async: fixture finding"); process.exit(1);\n');
+    const onLease = spawnSync(process.execPath, [CLI, 'land', '--branch', 'change/static-red-lease', '--owner', SESSION, '--checks', `touch ${ran}`, '--repo', CANONICAL], {env: {...ENV, WA_LANDING_STATIC_DOOR: '0'}, encoding: 'utf8'});
+    check('...and on the lease the static checks run first: refused before the suite starts', onLease.status === 75 && /static_failed/.test(onLease.stderr) && !fs.existsSync(ran), onLease.stdout + onLease.stderr);
+    check('...and the board says a lease was spent on a static fact', /refused after holding the lease on a static check \(24 h\) 1 - RED/.test(q(['status']).stdout + q(['status']).stderr), q(['status']).stdout);
+  }
+  // A WAITER NEVER DECIDES WITH OLD CODE (Fable 01/12). A lander waits; main's queue code changes under it; the next
+  // grant is made by the new code - the waiter re-executed itself from a snapshot of main, same row, same place.
+  {
+    for (let i = 0; i < 90 && qJson(['status']).verdict !== 'free'; i++) await new Promise(r => setTimeout(r, 1000));
+    git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+    const hold = lander(['acquire', '--branch', 'change/x-holds', '--owner', SESSION, '--wait-seconds', '60']);
+    const holdId = rowIdOf(await waitFor(hold, /GRANTED/, 'the holder to be granted'));
+    branch('change/reexec', 'scripts/reexec.sh', 'echo r\n');
+    git(CANONICAL, 'checkout', '-q', 'main');
+    // A SHIP (no --checks): after the re-exec its checks are main's scripts/ship-check.sh in the CANONICAL checkout,
+    // not anything next to the snapshot, which holds only the queue's code.
+    const shipRuns = path.join(WORK, 'reexec-ship-runs');
+    const w = lander(['land', '--branch', 'change/reexec', '--owner', SESSION], {STUB_SHIP_RUNS: shipRuns, STUB_PLAN: 'narrow 1 row(s)'});
+    const wId = Number(/#(\d+)[^\n]*waiting/.exec(await waitFor(w, /#(\d+)[^\n]*waiting/, 'the waiter to queue'))[1]);
+    // main's queue code moves: the queue's own files, one line different.
+    const files = ['scripts/landing-queue.mjs', 'scripts/lib/landing-queue.mjs', 'scripts/lib/sqlite-lease.mjs', 'scripts/lib/ship-select.mjs', 'scripts/lib/deploy-' + 'gate.mjs', 'scripts/lib/landing-baseline.mjs'];
+    const src = path.resolve(path.dirname(CLI), '..');
+    for (const f of files) { fs.mkdirSync(path.dirname(path.join(CANONICAL, f)), {recursive: true}); fs.copyFileSync(path.join(src, f), path.join(CANONICAL, f)); }
+    fs.appendFileSync(path.join(CANONICAL, 'scripts/landing-queue.mjs'), '\n// fixture: the queue code moved\n');
+    git(CANONICAL, 'add', '-A'); git(CANONICAL, 'commit', '-q', '-m', 'fixture: the queue code moves');
+    git(CANONICAL, 'push', '-q', 'origin', 'main');
+    q(['release', '--id', String(holdId), '--result', 'abandoned', '--evidence', 'fixture holder done']);
+    await w.ended;
+    const h = qJson(['history', '--limit', '60']).filter(e => e.queue_id === wId);
+    const at = a => h.findIndex(e => e.action === a);
+    check('a waiter whose queue code moved on main re-executes before it can grant', /re-executing this lander/.test(w.out) && at('reexec') >= 0, w.out + JSON.stringify(h));
+    check('...the grant is made by the new code, on the same row', at('granted') >= 0 && h.every(e => e.queue_id === wId) && h.filter(e => e.action === 'enqueued').length === 1 && /resumed by a re-executed lander/.test(w.out), JSON.stringify(h));
+    check('...and it lands', w.code === 0 && /landed/.test(w.out), w.out);
+    const shipCwd = fs.existsSync(shipRuns) ? fs.readFileSync(shipRuns, 'utf8').trim().split('\n') : [];
+    check('...its ship check ran from the canonical checkout, after the re-exec', shipCwd.length >= 1 && shipCwd.every(d => fs.realpathSync(d) === fs.realpathSync(CANONICAL)), JSON.stringify(shipCwd));
+    // Put main back to a tree without the queue's code, so the case below is not run by a snapshot.
+    for (const f of files) fs.rmSync(path.join(CANONICAL, f), {force: true});
+    git(CANONICAL, 'add', '-A'); git(CANONICAL, 'commit', '-q', '-m', 'fixture: no queue code on main again');
+    git(CANONICAL, 'push', '-q', 'origin', 'main');
   }
   // A GATE THAT CANNOT BE RUN IS UNKNOWN, NOT A DRIFTING PIN (28/11). The gate is executed from the CANONICAL
 // checkout (landing-queue.mjs runs `bash <canonical>/scripts/landing-component-gate.sh`), so the case is a

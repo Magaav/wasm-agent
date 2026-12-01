@@ -286,6 +286,43 @@ wa_fast_is_document() {
 # EXIT 3 WHEN ANY `full` LINE WAS PRINTED, 0 OTHERWISE, 2 on a caller bug (no path, an empty path). The status
 # is the contract: a caller that ignored it would narrow a run on an unaccounted change, which is exactly the
 # failure this map exists to stop, so the answer "run everything" cannot be missed by reading stdout.
+# REACH THROUGH CARRIERS: a path no row or test names may still be read by a SCRIPT that one does - a helper sourced
+# by a script a check runs. Follow the files that name it (scripts/, verify/, factory/; never a test file, never the
+# path itself) up to three steps, and answer with what reaches the end of each chain:
+#   row   <row>    a Lua row names a carrier: it runs (as if it named the path)
+#   none  <path>   a check names a carrier: checks always run, so the change is exercised (named in the why)
+#   full  <path>   the runner itself (scripts/fast.sh) carries it: every row runs through it, so the whole suite
+# Empty output = no chain reaches a row or a check (the caller keeps its default: the whole suite).
+wa_fast_reach_through_carriers() {
+  local path="$1" candidates="$2" other_tests="$3" depth=0 frontier next p c carriers out="" seen_c=" "
+  frontier="$path"
+  while [ "$depth" -lt 3 ] && [ -n "$frontier" ]; do
+    next=""
+    for p in $frontier; do
+      # A carrier USES the path: a line that names it and is not a comment (a mention in prose is not a read).
+      carriers=$(git grep -nF -- "$p" -- 'scripts/*' 'verify/*' 'factory/*' 2>/dev/null \
+        | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(#|--|//|\*)' | cut -d: -f1 | sort -u | grep -vE '^scripts/test-' | grep -vxF -- "$path" || true)
+      for c in $carriers; do
+        case "$seen_c" in *" $c "*) continue ;; esac
+        seen_c="$seen_c$c "
+        if [ "$c" = scripts/fast.sh ]; then
+          out="$out$(printf 'full\t%s\tscripts/fast.sh (the runner every row goes through) uses it via %s' "$path" "$p")"$'\n'; continue
+        fi
+        local r t
+        for r in $(grep -lF -- "$c" $candidates 2>/dev/null < /dev/null || true); do
+          out="$out$(printf 'row\t%s\tthe row names %s, which uses %s' "$r" "$c" "$p")"$'\n'
+        done
+        for t in $(grep -lF -- "$c" $other_tests 2>/dev/null < /dev/null || true); do
+          wa_fast_runs_as_check "$t" && out="$out$(printf 'none\t%s\tcheck %s runs %s, which uses %s' "$path" "$t" "$c" "$p")"$'\n'
+        done
+        next="$next $c"
+      done
+    done
+    frontier="$next"; depth=$((depth + 1))
+  done
+  printf '%s' "$out"
+}
+
 wa_fast_required_rows() {
   local path
   if [ $# -eq 0 ]; then
@@ -383,6 +420,19 @@ wa_fast_required_rows() {
       # above by name and none names it, so no row can read its absence: what named it was deleted with it, or is a
       # check that changed with it (the ship's check selection sees that change by its own rule).
       printf 'none\t%s\tdeleted, and nothing left in the tree names it - no row can read its absence\n' "$path"
+    elif reach=$(wa_fast_reach_through_carriers "$path" "$candidates" "$other_tests") && [ -n "$reach" ]; then
+      # REACHED THROUGH WHAT USES IT (Fable 01/12: #236's helpers - scripts/lib/node-process.sh, lua-swap.sh,
+      # verify/gate-home-liveness.sh - held the lease 1791 s as "unaccounted" while the scripts that source them were
+      # each run by a check). See wa_fast_reach_through_carriers.
+      while IFS=$'\t' read -r kind one why; do
+        [ -n "$kind" ] || continue
+        if [ "$kind" = row ]; then
+          case "$seen" in *" $one "*) continue ;; esac
+          seen="$seen$one "
+        fi
+        printf '%s\t%s\t%s\n' "$kind" "$one" "$why"
+      done <<< "$reach"
+      grep -q '^full' <<< "$reach" && full=1
     elif wa_fast_is_document "$path"; then
       printf 'none\t%s\tno row names this document and no rule covers it: what it needs are checks (docs/HOST.md -> prompt-docs), not rows\n' "$path"
     else
