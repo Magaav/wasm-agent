@@ -108,7 +108,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {spawn, spawnSync} from 'node:child_process';
-import {DatabaseSync} from 'node:sqlite';
+import {openDb} from './lib/sqlite-open.mjs';
 import {fileURLToPath} from 'node:url';
 // The lease and the two process facts are shared with the landing queue (scripts/landing-queue.mjs):
 // one definition of "held", so a node replacement is decided the same way by both lanes.
@@ -144,7 +144,7 @@ function stateDir(options) {
 function openLane(dir) {
   fs.mkdirSync(path.join(dir, 'leases'), {recursive: true});
   fs.mkdirSync(path.join(dir, 'logs'), {recursive: true});
-  const db = new DatabaseSync(path.join(dir, 'lane.sqlite'));
+  const db = openDb(path.join(dir, 'lane.sqlite'), {busyMs: 5000});
   // A waiter, a status call and a holder all write this database from separate processes: the
   // busiest it gets is one transaction at a time, and a busy timeout is what keeps them from
   // failing each other. Nothing here polls more often than poll-ms.
@@ -904,7 +904,7 @@ function commandDefer(options) {
 }
 function commandValidate(options) {
   const dir=stateDir(options);
-  const db=new DatabaseSync(path.join(dir,'lane.sqlite'),{readOnly:true});
+  const db=openDb(path.join(dir,'lane.sqlite'),{readOnly:true,busyMs:5000});
   try {
     const entry=row(db,options.id);
     if (!entry || entry.state !== 'running' || entry.lease !== options.lease
@@ -955,7 +955,7 @@ function commandReconcile(options) {
 }
 function commandStatus(options, readOnly = false) {
   const dir = stateDir(options);
-  const db = readOnly ? new DatabaseSync(path.join(dir, 'lane.sqlite'), {readOnly:true}) : openLane(dir);
+  const db = readOnly ? openDb(path.join(dir, 'lane.sqlite'), {readOnly: true, busyMs: 5000}) : openLane(dir);
   const capacity = capacityOf(options);
   const moved = readOnly ? [] : reconcileHolders(db, dir);
   const limit = Number.isFinite(options.limit) ? options.limit : 20;

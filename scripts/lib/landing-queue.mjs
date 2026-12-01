@@ -35,7 +35,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {spawnSync} from 'node:child_process';
-import {DatabaseSync} from 'node:sqlite';
+import {openDb, busyOnce, isBusy, BusyError} from './sqlite-open.mjs';
 import {holdLease, releaseLease, leaseHeld, pidAlive} from './sqlite-lease.mjs';
 
 export class QueueError extends Error {
@@ -311,11 +311,14 @@ CREATE INDEX IF NOT EXISTS log_queue ON log(queue_id,id);
 
 export function openQueue(dir) {
   fs.mkdirSync(path.join(dir, 'leases'), {recursive: true});
-  const db = new DatabaseSync(path.join(dir, 'queue.sqlite'));
   // Several landers, a status call and the holder all write this file from separate processes: one
   // transaction at a time is the whole load, and a busy timeout is what keeps them off each other.
-  db.exec('PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
-  db.exec(SCHEMA);
+  const db = busyOnce(() => {
+    const handle = openDb(path.join(dir, 'queue.sqlite'), {busyMs: 10000, wal: true});
+    handle.exec('PRAGMA synchronous=FULL;');
+    handle.exec(SCHEMA);
+    return handle;
+  }, 'the queue database (queue.sqlite)');
   // A queue that was opened before `kind` existed keeps its rows and gains the column, so the deploy
   // interlock does not require an empty queue (the alternative - a fresh database on upgrade - would
   // lose the history that explains a blocked tree).
@@ -420,11 +423,16 @@ export function resolveOwner({owner, ledger, ownerMaxAge = 900, env = process.en
     throw new QueueError(`owner_unverifiable: session ${owner} cannot be checked: no ledger at ${ledgerPath} (set WASM_AGENT_DB or WA_LANDING_QUEUE_LEDGER). ${REFUSED_OWNER}`, 75, 'owner_unverifiable');
   }
   let db;
-  try { db = new DatabaseSync(ledgerPath, {readOnly: true}); } catch (error) {
+  // The ledger is wa's own memory.db, written all the time by live sessions: a reader without a busy timeout died on
+  // it (01/12). Opened with one, and its first read is retried once before it is a named db_busy.
+  try { db = openDb(ledgerPath, {readOnly: true, busyMs: 10000}); } catch (error) {
+    if (isBusy(error)) throw new QueueError(`db_busy: the ledger ${ledgerPath} stayed busy: ${error.message}. Nothing was decided; run the command again.`, 75, 'db_busy');
     throw new QueueError(`owner_unverifiable: cannot read ${ledgerPath}: ${error.message}`, 75, 'owner_unverifiable');
   }
   try {
-    const session = db.prepare('SELECT id,ended_at,updated_at,started_at FROM sessions WHERE id=?').get(owner);
+    let session;
+    try { session = busyOnce(() => db.prepare('SELECT id,ended_at,updated_at,started_at FROM sessions WHERE id=?').get(owner), `the ledger ${ledgerPath}`); }
+    catch (error) { if (error instanceof BusyError) throw new QueueError(error.message, 75, 'db_busy'); throw error; }
     if (!session) {
       throw new QueueError(`owner_unknown_to_harness: no session ${owner} in ${ledgerPath}; that id is not a session on this node`, 75, 'owner_unknown_to_harness');
     }

@@ -31,6 +31,7 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
+import {isBusy} from './lib/sqlite-open.mjs';
 import crypto from 'node:crypto';
 import {spawn, spawnSync, execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
@@ -321,7 +322,8 @@ async function commandAcquire(options) {
 // its row (--resume-row: same id, same place).
 const QUEUE_CODE = ['scripts/landing-queue.mjs', 'scripts/lib/landing-queue.mjs', 'scripts/lib/sqlite-lease.mjs',
   'scripts/lib/ship-select.mjs', 'scripts/lib/deploy-gate.mjs', 'scripts/lib/landing-baseline.mjs'];
-const QUEUE_CODE_EXTRA = ['scripts/gate-lane.mjs', 'scripts/queue.mjs'];
+// sqlite-open.mjs is imported by the queue's code: a snapshot without it could not start (re-exec would die).
+const QUEUE_CODE_EXTRA = ['scripts/gate-lane.mjs', 'scripts/queue.mjs', 'scripts/lib/sqlite-open.mjs'];
 const SELF_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const blobOf = text => crypto.createHash('sha1').update(`blob ${Buffer.byteLength(text)}\0`).update(text).digest('hex');
 const LOADED_CODE = (() => {
@@ -1553,7 +1555,63 @@ function runStaticChecks(tree) {
   }
   return {failed, ran, seconds: Math.round((Date.now() - started) / 1000)};
 }
-function staticDoor(options, {canonical, dir, db = null, owner = null}) {
+// A DOOR WAIT NEVER BLOCKS INSIDE SQLITE (01/12: three landers died "database is locked" in holdLease's 300 s busy wait
+// while a door proof held the static tree). It polls tryLease, says so once, and gives up named after an hour.
+function waitLeaseSync(items, uuid, what, {deadlineS = 3600} = {}) {
+  const until = Date.now() + deadlineS * 1000;
+  let said = false;
+  for (;;) {
+    const lease = tryLease(items, uuid);
+    if (lease) return lease;
+    if (Date.now() > until) throw new QueueError(`door_busy: ${what} stayed held for ${deadlineS}s; nothing was queued - run the land again`, 75, 'door_busy');
+    if (!said) { said = true; say(`${what}: held by another lander; waiting`); }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
+  }
+}
+
+function staticDoor(options, ctx) {
+  const out = {};
+  const planLine = staticDoorChecks(options, {...ctx, out});
+  // The proof runs AFTER the static tree is released, in its own tree: a minutes-long proof never holds the door
+  // every other lander needs for seconds.
+  if (out.proof) doorProof(options, {...ctx, ...out.proof});
+  return planLine;
+}
+
+function doorProof(options, {canonical, dir, db, owner, merged, tip, planLine}) {
+  const items = path.join(dir, '..', 'wa-factory');
+  const tree = path.join(items, 'door-proof-tree');
+  const lease = waitLeaseSync(items, 'door-proof-tree', 'the door proof tree');
+  try {
+    if (!fs.existsSync(path.join(tree, '.git'))) {
+      fs.rmSync(tree, {recursive: true, force: true});
+      git(canonical, ['worktree', 'prune']);
+      const add = git(canonical, ['worktree', 'add', '-q', '--detach', tree, merged]);
+      if (add.status !== 0) { say(`static door: no proof tree (${String(add.stderr).trim()}); the lease runs its checks`); return; }
+    }
+    git(tree, ['checkout', '-q', '--detach', '--force', merged]);
+    git(tree, ['clean', '-q', '-fd']);
+    if (resolveCommit(tree, 'HEAD') !== merged) { say('static door: the proof tree did not read back as the merge; the lease runs its checks'); return; }
+    const started = Date.now();
+    const log = path.join(dir, `door-proof-${tip.slice(0, 12)}.log`);
+    say(`static door: ${options.branch} ${options.offLeaseForced ? 'ran past the holder bound' : 'touches the landing path'}; proving its own plan (${planLine}) on ${merged.slice(0, 12)} in ${tree}`);
+    const run = spawnSync('bash', ['-c', `nice -n 10 ${SHIP_CHECK}`], {cwd: tree, encoding: 'utf8', timeout: 3600000, maxBuffer: 256 << 20,
+      env: {...checksEnvironment(canonical), WA_SHIP_BASE: resolveCommit(canonical, 'origin/main')}});
+    fs.writeFileSync(log, `${run.stdout || ''}${run.stderr || ''}`);
+    const took = Math.round((Date.now() - started) / 1000);
+    if (run.status === 0) {
+      const digest = treeDigest(canonical, merged).retest;
+      recordProof(db, {digest, tree: merged, by: owner.id, command: SHIP_CHECK, log: `door ${log}; exit 0 in ${took}s`});
+      logRow(db, 0, 'offlease-proven', JSON.stringify({branch: options.branch, tip, merged, digest, seconds: took, forced: false, at: 'door'}));
+      say(`static door: its own plan green in ${took}s; it goes to the lease proven`);
+    } else if (run.status === 1) {
+      logRow(db, 0, 'offlease-refused', JSON.stringify({branch: options.branch, tip, merged, exit: 1, seconds: took, log, at: 'door'}));
+      throw new QueueError(`checks_failed: at the door, ${SHIP_CHECK} on ${merged.slice(0, 12)} (origin/main + ${options.branch}) found a failure this branch adds (${took}s). Nothing was queued. Log ${log}`, 75, 'checks_failed');
+    } else say(`static door: its own plan exited ${run.status} (the machine, not the code) in ${took}s; the lease runs it`);
+  } finally { releaseLease('door-proof-tree'); try { lease.close(); } catch {} }
+}
+
+function staticDoorChecks(options, {canonical, dir, db = null, owner = null, out = {}}) {
   if (process.env.WA_LANDING_STATIC_DOOR === '0') return;
   const items = path.join(dir, '..', 'wa-factory');
   fs.mkdirSync(items, {recursive: true});
@@ -1563,7 +1621,7 @@ function staticDoor(options, {canonical, dir, db = null, owner = null}) {
   const hasChecks = STATIC_CHECKS.some(([, file]) => ['origin/main', options.branch].some(ref => git(canonical, ['cat-file', '-e', `${ref}:${file}`]).status === 0));
   if (!hasChecks && !options.ship) return null;
   fs.mkdirSync(path.join(items, 'leases'), {recursive: true});
-  const lease = holdLease(items, 'static-tree', {busyMs: 300000});
+  const lease = waitLeaseSync(items, 'static-tree', 'the static door');
   try {
     if (!fs.existsSync(path.join(tree, '.git'))) {
       fs.rmSync(tree, {recursive: true, force: true});
@@ -1588,24 +1646,7 @@ function staticDoor(options, {canonical, dir, db = null, owner = null}) {
       // merge, in minutes - never in the whole-suite line, which is for plan=full only.
       // A forced re-entry (stopped at the holder's bound) proves its own narrow plan here the same way.
       if (planLine && !planLine.startsWith('plan full') && db && (options.offLeaseForced || touchesTrainAlone(canonical, resolveCommit(canonical, 'origin/main'), options.branch))) {
-        const merged = resolveCommit(tree, 'HEAD');
-        const tip = resolveCommit(canonical, options.branch);
-        const started = Date.now();
-        const log = path.join(dir, `door-proof-${tip.slice(0, 12)}.log`);
-        say(`static door: ${options.branch} ${options.offLeaseForced ? 'ran past the holder bound' : 'touches the landing path'}; proving its own plan (${planLine}) here on ${merged.slice(0, 12)}`);
-        const run = spawnSync('bash', ['-c', `nice -n 10 ${SHIP_CHECK}`], {cwd: tree, encoding: 'utf8', timeout: 3600000, maxBuffer: 256 << 20,
-          env: {...checksEnvironment(canonical), WA_SHIP_BASE: resolveCommit(canonical, 'origin/main')}});
-        fs.writeFileSync(log, `${run.stdout || ''}${run.stderr || ''}`);
-        const took = Math.round((Date.now() - started) / 1000);
-        if (run.status === 0) {
-          const digest = treeDigest(canonical, merged).retest;
-          recordProof(db, {digest, tree: merged, by: owner.id, command: SHIP_CHECK, log: `door ${log}; exit 0 in ${took}s`});
-          logRow(db, 0, 'offlease-proven', JSON.stringify({branch: options.branch, tip, merged, digest, seconds: took, forced: false, at: 'door'}));
-          say(`static door: its own plan green in ${took}s; it goes to the lease proven`);
-        } else if (run.status === 1) {
-          logRow(db, 0, 'offlease-refused', JSON.stringify({branch: options.branch, tip, merged, exit: 1, seconds: took, log, at: 'door'}));
-          throw new QueueError(`checks_failed: at the door, ${SHIP_CHECK} on ${merged.slice(0, 12)} (origin/main + ${options.branch}) found a failure this branch adds (${took}s). Nothing was queued. Log ${log}`, 75, 'checks_failed');
-        } else say(`static door: its own plan exited ${run.status} (the machine, not the code) in ${took}s; the lease runs it`);
+        out.proof = {merged: resolveCommit(tree, 'HEAD'), tip: resolveCommit(canonical, options.branch), planLine};
       }
       return planLine;
     }
@@ -1614,6 +1655,7 @@ function staticDoor(options, {canonical, dir, db = null, owner = null}) {
     throw new QueueError(`static_failed: ${options.branch} merged on origin/main fails a static check before it queues (${res.seconds}s, off the lease): ${line}. Nothing was queued.`, 75, 'static_failed');
   } finally {
     git(tree, ['merge', '--abort']);
+    releaseLease('static-tree');
     try { lease.close(); } catch {}
   }
 }
@@ -2527,6 +2569,8 @@ async function main() {
 }
 
 main().catch(error => {
+  // A busy sqlite that outlived its timeout is a named refusal (db_busy, 75), never a crash (Fable 01/12).
+  if (!(error instanceof QueueError) && isBusy(error)) error = new QueueError(`db_busy: a sqlite file stayed busy past its timeout (${error.message}). Nothing was decided; run the command again.`, 75, 'db_busy');
   const detail = error instanceof QueueError ? error.message : `${error.message}\n${error.stack || ''}`;
   console.error(`landing-queue: ${error.code || 'error'}: ${detail}`);
   process.exitCode = error.exit || 76;

@@ -20,7 +20,7 @@
 // person's decision, never a silent steal.
 import fs from 'node:fs';
 import path from 'node:path';
-import {DatabaseSync} from 'node:sqlite';
+import {openDb} from './sqlite-open.mjs';
 
 // Leases this process itself holds, so a re-entrant check does not open a second handle to a file
 // it is already locking (SQLite would refuse and the answer would read as "held by someone else").
@@ -37,8 +37,8 @@ export function leaseFile(dir, uuid) { return path.join(dir, 'leases', `${uuid}.
 // waits out a probe (bounded: a probe holds the lock for microseconds; a real holder is never this file's taker,
 // since every lease is one row's own uuid).
 export function holdLease(dir, uuid, {busyMs = 5000} = {}) {
-  const db = new DatabaseSync(leaseFile(dir, uuid));
-  db.exec(`PRAGMA busy_timeout=${Number(busyMs) || 0}; PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE`);
+  const db = openDb(leaseFile(dir, uuid), {busyMs});
+  db.exec('PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE');
   held.set(uuid, db);
   return db;
 }
@@ -47,8 +47,8 @@ export function holdLease(dir, uuid, {busyMs = 5000} = {}) {
 // A failed try closes its handle, so a waiter that tries every few seconds for hours holds nothing.
 export function tryLease(dir, uuid, {busyMs = 200} = {}) {
   let db;
-  try { db = new DatabaseSync(leaseFile(dir, uuid)); } catch { return null; }
-  try { db.exec(`PRAGMA busy_timeout=${Number(busyMs) || 0}; PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE`); }
+  try { db = openDb(leaseFile(dir, uuid), {busyMs}); } catch { return null; }
+  try { db.exec('PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE'); }
   catch { try { db.close(); } catch {} return null; }
   held.set(uuid, db);
   return db;
@@ -67,8 +67,8 @@ export function leaseHeld(dir, uuid) {
   const file = leaseFile(dir, uuid);
   if (!fs.existsSync(file)) return false;
   let probe;
-  try { probe = new DatabaseSync(file); } catch { return true; }
-  try { probe.exec('PRAGMA busy_timeout=0'); probe.exec('BEGIN EXCLUSIVE'); probe.exec('ROLLBACK'); return false; }
+  try { probe = openDb(file, {busyMs: 0}); } catch { return true; }
+  try { probe.exec('BEGIN EXCLUSIVE'); probe.exec('ROLLBACK'); return false; }
   catch { return true; } finally { try { probe.close(); } catch {} }
 }
 
