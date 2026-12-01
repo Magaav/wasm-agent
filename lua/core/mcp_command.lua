@@ -72,6 +72,22 @@ local function origin_of(mcp, definition)
   return 'custom'
 end
 
+-- THE STDIO CHILD'S OWN LIFE (mission connector-supervisor, item 3). A connector that keeps a read session
+-- keeps a process, and "it went quiet" and "its child was killed" are the two things a reader cannot tell
+-- apart from a tool count. mcp_session keeps one row per connector (started, healthy, restarting, stopped)
+-- and this reads it - memoised, the same rule the federation module above follows: the file is loaded once
+-- per version of the module, never once per connector.
+local session_module
+local function session_row(id)
+  if session_module == nil then
+    local ok, module = pcall(dofile, 'lua/core/mcp_session.lua')
+    session_module = ok and type(module) == 'table' and module or false
+  end
+  if not session_module then return nil end
+  local ok, row = pcall(session_module.session_state, id)
+  if not ok or type(row) ~= 'table' then return nil end
+  return row
+end
 local function local_connector(mcp, server, revision)
   local state, error = local_state(server)
   local definition = server.definition or {}
@@ -165,7 +181,7 @@ local function local_connector(mcp, server, revision)
     -- where a reader learns which key to store, and a value never crosses this boundary.
     secret_env = definition.secret_env,
     note = retired or (superseded and 'superseded_by_mcp_whatsapp' or nil),
-    tools = tools,
+    tools = tools, session = session_row(server.id),
     policy = { tier = 'mcp', managed_by = 'lua/core/mcp.lua',
       approval = 'each tool is approved locally as read or write; a connector stays disabled until a probe passed',
       note = 'Trusted executable code, not a sandbox. Enabling requires a successful probe and every approved tool present.' },
@@ -614,6 +630,21 @@ function M.state_label(entry)
   return STATE_LABELS[tostring(entry.state)] or tostring(entry.state or 'unknown')
 end
 
+-- The stdio child's life as one line a reader scans (mission connector-supervisor, item 3). The reason names
+-- what ended the session, never a code: `ended` is its process, `idle` is the child's own idle exit, and
+-- `not_submitted` is a call the far end refused before it could be sent.
+M.SESSION_STATE = { started = 'starting', healthy = 'healthy', restarting = 'restarting', stopped = 'stopped' }
+M.SESSION_REASON = { idle = 'it had gone idle', ended = 'its process ended', not_submitted = 'a call could not be sent' }
+function M.session_line(session)
+  local line = 'session: ' .. (M.SESSION_STATE[tostring(session.state)] or tostring(session.state or 'unknown'))
+  local restarts = tonumber(session.restarts) or 0
+  if restarts > 0 then
+    line = line .. string.format(' \u{b7} restarted %s', restarts == 1 and 'once' or (restarts .. ' times'))
+    local reason = M.SESSION_REASON[tostring(session.because)]
+    if reason then line = line .. ' (' .. reason .. ')' end
+  end
+  return line .. ' \u{b7} ' .. M.age_phrase(session.at) .. ' ago'
+end
 -- "6 tools", "1 tool", "no tool": the list's own wording, so a row and a Tools page cannot count the same
 -- connector two ways.
 local function tools_phrase(count) return mcp_list.tools_phrase(count) end
@@ -706,6 +737,7 @@ function M.detail_page(entry, links, opts)
     string.format('state: %s \u{b7} %s callable now (approved %s, discovered %s)', M.state_label(entry),
       tostring(entry.tool_count or 0), tostring(entry.approved or 0), tostring(entry.discovered or 0)),
   }
+  if type(entry.session) == 'table' then push(lines, M.session_line(entry.session)) end
   if entry.count_phrase then push(lines, 'carries: ' .. tostring(entry.count_phrase)) end
   if entry.note then push(lines, 'note: ' .. tostring(entry.note)) end
   if entry.observed then push(lines, 'last observation: ' .. tostring(entry.observed)) end
