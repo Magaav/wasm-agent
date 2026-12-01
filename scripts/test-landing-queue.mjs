@@ -901,6 +901,32 @@ try {
       spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:docs/withdrawn-waiter.md']).status !== 0
         && spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:docs/next-waiter.md']).status === 0);
   }
+  // WITHDRAW IS A VERB (factory law 9, Fable 01/12): the hand UPDATE that withdrew #227 becomes `withdraw`. A waiting row
+  // withdrawn by the verb: its lander exits naming the state, the log names the writer, the branch never merges. A
+  // granted row, a missing evidence, and a row already ended are refused.
+  {
+    const hold = lander(['acquire', '--branch', 'change/w-holds', '--owner', SESSION, '--wait-seconds', '60']);
+    const holdId = rowIdOf(await waitFor(hold, /GRANTED/, 'the holder to be granted'));
+    branch('change/w-unwanted', 'docs/w-unwanted.md', '# unwanted\n');
+    const unwanted = lander(['land', '--branch', 'change/w-unwanted', '--owner', SESSION, '--checks', 'echo fixture-checks-ran']);
+    const queued = await waitFor(unwanted, /#(\d+)[^\n]*waiting/, 'the unwanted branch to queue');
+    const unwantedId = Number(/#(\d+)[^\n]*waiting/.exec(queued)[1]);
+    const noEvidence = q(['withdraw', '--id', String(unwantedId), '--owner', SESSION]);
+    check('withdraw without evidence is refused', noEvidence.status === 75 && /evidence_required|withdraw needs --evidence/.test(noEvidence.stdout + noEvidence.stderr), noEvidence.stdout + noEvidence.stderr);
+    const ofHolder = q(['withdraw', '--id', String(holdId), '--owner', SESSION, '--evidence', 'fixture: a holder is not withdrawn']);
+    check('a row that holds the lease is not withdrawn', ofHolder.status === 75 && /not_waiting: #\d+ is granted/.test(ofHolder.stdout + ofHolder.stderr), ofHolder.stdout + ofHolder.stderr);
+    const done = q(['withdraw', '--id', String(unwantedId), '--owner', SESSION, '--evidence', 'fixture: no longer wanted']);
+    check('the verb withdraws a waiting row', done.status === 0 && /withdrawn \(change\/w-unwanted\)/.test(done.stdout + done.stderr), done.stdout + done.stderr);
+    const again = q(['withdraw', '--id', String(unwantedId), '--owner', SESSION, '--evidence', 'fixture: twice']);
+    check('...a second withdrawal is refused by the state', again.status === 75 && /not_waiting: #\d+ is withdrawn/.test(again.stdout + again.stderr), again.stdout + again.stderr);
+    const logged = qJson(['history', '--limit', '30']).find(entry => entry.action === 'withdrawn' && /via landing-queue withdraw/.test(entry.detail || ''));
+    check('...and the log names the writer', Boolean(logged), JSON.stringify(logged));
+    q(['release', '--id', String(holdId), '--result', 'abandoned', '--evidence', 'fixture holder done']);
+    await unwanted.ended;
+    check('...its lander exits naming the state, never granted', unwanted.code === 75 && /ended while waiting: withdrawn/.test(unwanted.out), unwanted.out);
+    check('...and the withdrawn branch never merges',
+      spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:docs/w-unwanted.md']).status !== 0);
+  }
   // A GATE THAT CANNOT BE RUN IS UNKNOWN, NOT A DRIFTING PIN (28/11). The gate is executed from the CANONICAL
 // checkout (landing-queue.mjs runs `bash <canonical>/scripts/landing-component-gate.sh`), so the case is a
 // canonical tree without it - not a branch that deletes it, which changes nothing. Before the fix the spawn
