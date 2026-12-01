@@ -4,7 +4,7 @@ offlease-slot	scripts/landing-queue.mjs	tryLease(items, lease)	<git dir>/wa-fact
 prove-slot	scripts/landing-queue.mjs	tryLease(items, 'prove-slot-'	<git dir>/wa-factory prove-slot-1..N (sqlite lease; WA_PROVE_SLOTS, default 2)	a worker's own proof (prove, low-priority.sh)	14400	low-only: the lease path never takes it
 door-wait-helper	scripts/landing-queue.mjs	function waitLeaseSync(	(the polling wait every door lease goes through)	door, door proof	3600	shared, bounded 3600 s (door_busy)
 door-wait-helper	scripts/landing-queue.mjs	tryLease(items, uuid)	(the poll inside waitLeaseSync)	door, door proof	3600	shared, bounded 3600 s (door_busy)
-door-proof-tree	scripts/landing-queue.mjs	waitLeaseSync(items, 'door-proof-tree'	<git dir>/wa-factory/door-proof-tree (sqlite lease)	door proofs (low-priority.sh)	3600	low-only: the lease path never takes it
+door-proof-slot	scripts/lib/door-slots.mjs	tryLease(items, name)	<git dir>/wa-factory door-proof-tree, door-proof-tree-2..N (sqlite lease; WA_DOOR_SLOTS, default 2)	door proofs (low-priority.sh)	3600	low-only: the lease path never takes it
 static-tree	scripts/landing-queue.mjs	waitLeaseSync(items, 'static-tree'	<git dir>/wa-factory/static-tree (sqlite lease)	the static door (seconds of static checks; no proof runs under it)	120	shared, bounded 3600 s (door_busy)
 gate-lane	scripts/gate-lane.mjs	holdLease(dir, lease)	<lane dir> (sqlite lease, capacity N)	gate-lane callers (merge lane, disk floor) - not the landing queue	3600	shared, bounded by the lane queue; not on the landing path
 merge-lane-tree	scripts/merge-lane.mjs	holdReuseLock(	<git dir>/wa-merge-lane-tree.lock	merge lane (delivery trigger) - not the landing queue	3600	shared, bounded; not on the landing path

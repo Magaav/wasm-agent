@@ -379,7 +379,7 @@ landing-queue: prove change/x@9f8e7d6c5b4a: green in 74s on origin/main 0a1b2c3d
   with either unset is refused by name (`prove_no_identity`) before anything is merged.
 - **b. The ship check runs in that tree**, for the branch's own plan, at low priority
   (`scripts/lib/low-priority.sh`), and in a base tree of its own slot (`ship-base-work-<slot>`; the off-lease
-  line uses `ship-base-offlease-<slot>`, the door `ship-base-door`), so one proof never waits on another
+  line uses `ship-base-offlease-<slot>`, the door `ship-base-door-<slot>`), so one proof never waits on another
   slot's red-row re-run on main.
 - **`WA_PROVE_SLOTS` at a time (default 2).** Five workers ending together are not five ship checks on one node:
   a prove takes a slot as a lease in `<git dir>/wa-factory` (`scripts/factory-locks.tsv`, `prove-slot`), and a
