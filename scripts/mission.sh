@@ -6,6 +6,9 @@
 #   scripts/mission.sh status [name]                 # every mission, or one: the node's run, counts
 #   scripts/mission.sh report <name>                 # status + the evidence a handover needs
 #   scripts/mission.sh verify <name> <cmd...>        # run <cmd> in the worktree, record its rc
+#   scripts/mission.sh prove  <name>                 # THE WORKER IS THE PROVER: merge origin/main into the mission's
+#                                                    # branch, run its ship check in its own tree at low priority,
+#                                                    # and record the proof (green) or hand back the rows (red)
 #   scripts/mission.sh clean  <name> [--force]       # drop the worktree, keep the evidence
 #   scripts/mission.sh amend  <name> <file|->        # append a change to brief.md AND deliver it to the worker
 #                                                    # running now, at its next context boundary
@@ -1561,6 +1564,57 @@ cmd_verify() {
   return "$rc"
 }
 
+# ---------------------------------------------------------------- prove
+# THE WORKER IS THE PROVER (lease-is-seconds, Fable 01/12). Measured on this node (landing-queue log #280-#296): 10 of
+# 12 landings held the landing lease 223-1522 s, median 325 s, because the merged tree's checks ran ON the lease, and
+# two refusals held it 1463 s and 906 s with nothing landed. The proof belongs to the tree that is being proved, so the
+# last deterministic step of a mission's worker is this one, and it is a command - never the model's sentence:
+#
+#   a. merge origin/main into the branch, in the mission's own worktree; a conflict comes back here, with its paths;
+#   b. run scripts/ship-check.sh for the branch's plan in that tree, at low priority;
+#   c. red: the failing rows are printed, and rounds are counted (three, then the status line says needs a human);
+#   d. green: the proof is recorded for the merged tree, and the landing that follows is a merge and a push.
+#
+# It lands nothing: no lease, no canonical checkout, no push. The landing verb is still the lane's. This runs in the
+# mission's worktree whether or not the mission's run is released - it writes that worktree (the merge commit, job 1a)
+# and the queue's proof record, and that is exactly what a worker's last step is for.
+cmd_prove() {
+  local name=${1-}; [ -n "$name" ] || die "usage: mission.sh prove <name>"
+  check_name "$name"
+  shift || true
+  local M; M=$(m_dir "$name"); [ -f "$M/env" ] || die "no such mission: $M (stage it first)"
+  local branch wt owner repo
+  branch=$(sed -n "s/^BRANCH='\(.*\)'$/\1/p" "$M/env")
+  wt=$(wt_of "$M")
+  [ -n "$branch" ] && [ -d "$wt" ] || die "mission $name has no BRANCH or no worktree in $M/env"
+  # AN EXPLICIT --owner WINS (measured while proving this mission: the runner had bound no session and the node had no
+  # presence row for the worktree, and the refusal below fired before the caller's own --owner was read).
+  local args_extra=("$@") owner='' owner_given=0 i=0
+  while [ "$i" -lt "${#args_extra[@]}" ]; do
+    case ${args_extra[$i]} in
+      --owner) owner=${args_extra[$((i + 1))]:-}; owner_given=1 ;;
+      --owner=*) owner=${args_extra[$i]#--owner=}; owner_given=1 ;;
+    esac
+    i=$((i + 1))
+  done
+  [ -n "$owner" ] || owner=$(lock_field "$M" SESSION)
+  [ -n "$owner" ] || owner=${WASM_AGENT_SESSION_ID:-${WA_SESSION_ID:-}}
+  # The lock is bound to the session by the runner, and the runner may not have bound it yet; the node's own presence
+  # row for this worktree is the next best answer, and it is the node's word rather than a guess.
+  if [ -z "$owner" ]; then
+    owner=$(node_presence "$M" "$wt" 2>/dev/null | awk -F'\t' '$1 ~ /^[0-9a-f]{8}-[0-9a-f-]{27}$/ {print $1; exit}')
+  fi
+  repo=${MISSION_REPO:-$REPO}
+  local args=(prove --branch "$branch" --worktree "$wt" --repo "$repo")
+  # The proof is evidence: who ran what, on which tree. A proof with no owner is refused by the queue by name (never
+  # recorded anonymously); here it is named with the command that supplies one.
+  [ -n "$owner" ] || die "mission.sh prove: no session id for $name (its run.lock names none and the node has no presence row for $wt); pass one: mission.sh prove $name --owner <session id>"
+  [ "$owner_given" = 1 ] || args+=(--owner "$owner")
+  args+=("${args_extra[@]}")
+  node "$repo/scripts/landing-queue.mjs" "${args[@]}"
+}
+
+
 # ---------------------------------------------------------------- clean
 cmd_clean() {
   local name=${1-} force=no
@@ -1616,6 +1670,7 @@ case ${1-} in
   status) shift; cmd_status "$@" ;;
   report) shift; cmd_report "$@" ;;
   verify) shift; cmd_verify "$@" ;;
+  prove) shift; cmd_prove "$@" ;;
   clean) shift; cmd_clean "$@" ;;
   amend) shift; cmd_amend "$@" ;;
   ''|-h|--help|help) usage ;;
