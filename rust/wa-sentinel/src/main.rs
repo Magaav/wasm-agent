@@ -119,6 +119,8 @@ mod quiet_launch_tests;
 mod intake_tests;
 #[cfg(test)]
 mod queue_tests;
+#[cfg(test)]
+mod foreign_home_tests;
 // Withdrawing a request: the operator's answer to a request that is held and no longer wanted, and the
 // refusal that keeps a claimed one running. A file of its own because it is about the queue's contract.
 #[cfg(test)]
@@ -441,6 +443,97 @@ pub(crate) fn client_port() -> u16 {
 /// Where the installed binary lives. Not derived from the config directory: the install and the state
 /// are in different places, and guessing wrong made `restart` report "nothing installed at
 /// C:\Users\Victor\wasm-agent\wa.exe" - a path that never existed.
+// A SENTINEL ACTS ONLY ON THE HOME WHOSE SENTINEL IT IS (Fable 01/12). MEASURED 30/11 23:14Z and 23:15Z: a scratch
+// install's copy of this binary, run as `<scratch>/install/wa-sentinel stop` from a shell whose HOME was the
+// operator's, resolved the LIVE home - it wrote the live stop file and asked the live unit manager to stop
+// wa-sentinel.service, and the live sentinel stayed down for two hours.
+//
+// THE HOME SAYS WHO ITS SENTINEL IS, NOT THE CALLER'S ENVIRONMENT (Fable's read): the box records its owner,
+// <home>/.wasm-agent/sentinel/owner = the canonical path of the sentinel that serves this home. It is written by the
+// installer (deploy.sh, named) and by the first place-ruled call of a home that has none. WA_INSTALL_DIR never
+// overrides it - a scratch script that exports WA_INSTALL_DIR=<scratch install> with the operator's HOME is exactly
+// the incident with one more variable set. Bytes cannot decide either (the scratch copy was a byte copy).
+//   * a recorded owner: only that binary, or the binary the sentinel unit's ExecStart names (the node runs
+//     /usr/local/bin/wa-sentinel beside ~/.local/bin's copy), may run a place-ruled verb;
+//   * no record (migration): the home is claimed by the sentinel its unit names, else by <home>/.local/bin's - never
+//     by whoever calls first with an env var; a refused caller writes nothing, not even the record;
+//   * no record and no installed sentinel: a fresh home, and the first place-ruled call claims it.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Place { Allow, Claim(PathBuf), Refuse(String) }
+
+pub(crate) fn place_decision(exe: &Path, owner: Option<&Path>, home_installed: Option<&Path>, unit_binaries: &[PathBuf]) -> Place {
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let me = real(exe);
+    let unit_names_me = unit_binaries.iter().any(|unit| real(unit) == me);
+    let refuse = |who: &Path, why: &str| Place::Refuse(format!(
+        "refused(foreign_home): this sentinel is {}, and the home it resolved ({}) belongs to {} ({why}). Nothing was written and no manager was asked. Run that sentinel, or point HOME/WASM_AGENT_HOME at this sentinel's own home.",
+        me.display(), home().display(), who.display()));
+    if let Some(owner) = owner {
+        return if real(owner) == me || unit_names_me { Place::Allow } else { refuse(owner, "recorded in its box as the owner") };
+    }
+    let claimant = unit_binaries.first().cloned().or_else(|| home_installed.filter(|path| path.exists()).map(Path::to_path_buf));
+    match claimant {
+        Some(claimant) if real(&claimant) == me || unit_names_me => Place::Claim(me),
+        Some(claimant) => refuse(&claimant, "the sentinel its unit names or the one installed in the home"),
+        None => Place::Claim(me),
+    }
+}
+
+pub(crate) fn owner_path() -> PathBuf {
+    home().join(".wasm-agent").join("sentinel").join("owner")
+}
+
+/// The binaries a loaded sentinel unit starts, read from systemd (either manager); empty when there is none.
+fn sentinel_unit_binaries() -> Vec<PathBuf> {
+    if cfg!(windows) { return Vec::new(); }
+    let unit = std::env::var("WA_SENTINEL_UNIT").ok().filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "wa-sentinel.service".to_string());
+    let mut found = Vec::new();
+    for user in [false, true] {
+        let mut command = std::process::Command::new("systemctl");
+        if user { command.arg("--user"); }
+        let Ok(output) = command.args(["show", &unit, "-p", "ExecStart", "--value"]).output() else { continue };
+        let text = String::from_utf8_lossy(&output.stdout).to_string();
+        for part in text.split(';') {
+            if let Some(path) = part.trim().strip_prefix("path=") {
+                found.push(PathBuf::from(path.trim()));
+            }
+        }
+    }
+    found
+}
+
+/// The verbs the place rule covers: lifecycle, the watcher, and everything that writes into the box or performs from it.
+fn place_ruled(verb: &str) -> bool {
+    matches!(verb, "request" | "job" | "protocol" | "recover" | "autostart" | "once" | "start" | "restart" | "stop" | "watch")
+}
+
+fn refuse_foreign_home(verb: &str) -> Result<()> {
+    if cfg!(windows) || !place_ruled(verb) { return Ok(()); }
+    let Ok(exe) = std::env::current_exe() else { return Ok(()); };
+    let owner = std::fs::read_to_string(owner_path()).ok()
+        .map(|text| text.lines().next().unwrap_or("").trim().to_string())
+        .filter(|text| !text.is_empty()).map(PathBuf::from);
+    let name = exe.file_name().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("wa-sentinel"));
+    let home_installed = home().join(".local").join("bin").join(name);
+    // The cheap answer first: the unit is asked only when the record and the home alone refuse.
+    let mut decision = place_decision(&exe, owner.as_deref(), Some(&home_installed), &[]);
+    if matches!(decision, Place::Refuse(_)) || (owner.is_none() && matches!(decision, Place::Claim(_))) {
+        decision = place_decision(&exe, owner.as_deref(), Some(&home_installed), &sentinel_unit_binaries());
+    }
+    match decision {
+        Place::Allow => Ok(()),
+        Place::Claim(me) => {
+            let path = owner_path();
+            if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+            std::fs::write(&path, format!("{}\nclaimed by {verb} at {}\n", me.display(), now_epoch()))
+                .with_context(|| format!("record this home's sentinel in {}", path.display()))?;
+            Ok(())
+        }
+        Place::Refuse(refusal) => bail!("{refusal}"),
+    }
+}
+
 pub(crate) fn installed_binary() -> PathBuf {
     if let Ok(value) = std::env::var("WA_INSTALL_DIR") {
         if !value.is_empty() {
@@ -4545,6 +4638,10 @@ fn main() -> Result<()> {
     }
     let verb = args.first().map(String::as_str).unwrap_or("status");
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
+    if let Err(refusal) = refuse_foreign_home(verb) {
+        eprintln!("  sentinel: {refusal:#}");
+        std::process::exit(2);
+    }
     let outcome = match verb {
         "request" => request(rest),
         "job" => jobs::cli(rest),
