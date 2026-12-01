@@ -4270,6 +4270,52 @@ struct ConsoleInput {
 /// following the bottom - it goes back to following when the selection ends.
 struct Selection { anchor: (usize, usize), head: (usize, usize), rows: Vec<String>, following: bool, cols: usize }
 
+/// Which region of the screen a pointer report is over - the ONE owner of that question. Above the
+/// output region's last row is the chat; below it is the input box; and while the reader is navigating
+/// the chat the pointer starts nothing at all, because the box is not being typed into and the chat's
+/// own gestures are the keys'.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Region { Chat, Draft, Neither }
+
+fn region_of(nav: bool, row: usize, rows: usize) -> Region {
+    if nav { return Region::Neither; }
+    if row <= rows { Region::Chat } else { Region::Draft }
+}
+
+/// Whether a gesture from the keymap's table can be what a report over `region` means. The table owns
+/// which gestures there are and in what order they are tried (`/keybindings` prints it); this owns
+/// which of them the pointer is even over, so a report cannot be swallowed by a gesture for another
+/// region. Every gesture is one region's or both's.
+fn gesture_applies(gesture: crate::screen::Gesture, region: Region) -> bool {
+    use crate::screen::Gesture::*;
+    match gesture {
+        // The bar answers for itself in every region (`bar_press`: the chat's last column, the rows it
+        // drew a track on), exactly as it did before there was a region gate - so a press on the thumb
+        // still scrolls while the transcript has the keys. Not a second region test to disagree with it.
+        BarJump => true,
+        // The draft's: the rows below the chat, and nowhere else.
+        DraftPress => region == Region::Draft,
+        // The chat's: its pinned request, its notice row, its pill, a fold, a link, a block's copy icon,
+        // and its own selection.
+        PinJump | NoticeDismiss | JumpBottom | ExpandToggle | LinkCopy | BlockCopy | TranscriptSelection
+            => region == Region::Chat,
+        // These are decided by the state they act on - a drag that began in the box, the bar's hover,
+        // a copy icon under the pointer - so they answer for both regions.
+        SelectDrag | Wheel | Hover => true,
+    }
+}
+
+/// The draft index a drag points at. Inside the box that is the editor's own answer (`index_at`); a
+/// pointer that left the box - up into the chat, or down over the footer - keeps the selection the
+/// box's and clamps it to the draft's first or last character, the way every editor does, instead of
+/// freezing it or handing the drag to the chat.
+fn drag_index(state: &mut ConsoleInput, row: usize, col: usize) -> Option<usize> {
+    let (top, bottom) = state.editor.as_ref()?.box_rows()?;
+    if row < top { state.transcript.editor_index_at(top + 1, 0) }
+    else if row >= bottom { state.transcript.editor_index_at(bottom.saturating_sub(1), usize::MAX) }
+    else { state.transcript.editor_index_at(row, col) }
+}
+
 fn clear_selection(state: &mut ConsoleInput) {
     if let Some(selection) = state.selection.take() {
         if selection.following { state.transcript.sync(); }
@@ -4330,14 +4376,24 @@ fn handle_mouse(state: &mut ConsoleInput, event: crate::selection::Mouse) {
         }
         Mouse::Press(row, col) => {
             clear_selection(state);
+            // A press starts a pointer gesture: whatever drag was running (a release the terminal
+            // never sent, a lost event) ends here, so this press alone decides what a drag extends.
+            state.box_drag = None;
             // What the pointer can press - a copy icon's row, an expandable line, the bar's thumb,
             // the pinned request, the pill - is recorded by the last VIEW, and that view is the one
             // the reader was looking at. Drawing it again here makes the maps and the geometry the
             // press is reported in the same ones: one screenful of text per press, and a click can
             // no longer land on a row some other frame put somewhere else.
             let _ = state.transcript.view(width, rows);
-            let over_transcript = row <= rows && !state.nav;
+            // WHICH REGION the report is over is decided ONCE, here, and the table's gestures are then
+            // tried only where they belong (`gesture_applies`). A gesture that is not the pointer's
+            // FALLS THROUGH to the next; it must never end the walk, or a press meant for another
+            // region is swallowed - which is what three chat gestures listed before the draft's did
+            // to every press in the input box (Victor 30/11: a drag over the draft selected nothing,
+            // and not even a click moved the cursor).
+            let region = region_of(state.nav, row, rows);
             for gesture in state.transcript.keymap_gestures(Pose::Press) {
+                if !gesture_applies(gesture, region) { continue; }
                 match gesture {
                     // The scrollbar's own gesture, before the selection's: a press in the bar's column
                     // (the screen's last one, while the bar is drawn there) jumps the view there and
@@ -4346,22 +4402,22 @@ fn handle_mouse(state: &mut ConsoleInput, event: crate::selection::Mouse) {
                     // A press in the input box places the cursor; a drag from there selects
                     // (operator 17/11).
                     Gesture::DraftPress => {
-                        if row > rows && !state.nav {
-                            let hit = state.transcript.editor_index_at(row, col);
-                            if hit.is_some() { state.transcript.editor_click(hit.unwrap()); sync_editor(state); }
-                            if let Some(index) = hit {
-                                state.box_drag = Some(index);
-                                let frame = layout_frame(state);
-                                let _ = crate::tty::write(&frame);
-                            }
-                            return;
+                        // The region says this press is the box's, so the press cannot land anywhere
+                        // else: the cursor goes to the cell, and the drag that may follow extends from
+                        // it (`box_drag`).
+                        if let Some(index) = state.transcript.editor_index_at(row, col) {
+                            state.transcript.editor_click(index);
+                            sync_editor(state);
+                            state.box_drag = Some(index);
+                            let frame = layout_frame(state);
+                            let _ = crate::tty::write(&frame);
                         }
+                        return;
                     }
                     // The pinned request on the top row: a press scrolls to the turn it stands for.
                     // Claimed before the content gestures, because the row IS the pin (the chat
                     // does not draw under it).
                     Gesture::PinJump => {
-                        if !over_transcript { return; }
                         if state.transcript.on_pin(row) && state.transcript.jump_to_pinned(width) {
                             let frame = layout_frame(state);
                             let _ = crate::tty::write(&frame);
@@ -4370,7 +4426,6 @@ fn handle_mouse(state: &mut ConsoleInput, event: crate::selection::Mouse) {
                     }
                     // The row the message floats over: a press there takes it away now.
                     Gesture::NoticeDismiss => {
-                        if !over_transcript { return; }
                         if state.transcript.on_notice(row) && state.transcript.clear_notice() {
                             let frame = layout_frame(state);
                             let _ = crate::tty::write(&frame);
@@ -4380,7 +4435,6 @@ fn handle_mouse(state: &mut ConsoleInput, event: crate::selection::Mouse) {
                     // The jump-to-bottom pill, on the region's last row: back to the newest output,
                     // and following it again - the key (the table's Bottom) does the same.
                     Gesture::JumpBottom => {
-                        if !over_transcript { return; }
                         if state.transcript.on_pill(row, col, rows) {
                             state.transcript.to_bottom();
                             state.transcript.mark_dirty();
@@ -4391,7 +4445,6 @@ fn handle_mouse(state: &mut ConsoleInput, event: crate::selection::Mouse) {
                     }
                     // An expandable line (a folded code-mode result): the press opens or folds it.
                     Gesture::ExpandToggle => {
-                        if !over_transcript { return; }
                         if state.transcript.expand_at(row) {
                             let frame = layout_frame(state);
                             let _ = crate::tty::write(&frame);
@@ -4400,7 +4453,6 @@ fn handle_mouse(state: &mut ConsoleInput, event: crate::selection::Mouse) {
                     }
                     // A link under the pointer: copied (operator 17/11 - "copy it to the clipboard").
                     Gesture::LinkCopy => {
-                        if !over_transcript { return; }
                         // With the links plugin on, a press on a link or a path OPENS it (a web link in the
                         // default browser, a path as its file or folder) instead of copying it.
                         if crate::ux_plugins::on("links") {
@@ -4431,7 +4483,6 @@ fn handle_mouse(state: &mut ConsoleInput, event: crate::selection::Mouse) {
                     // the affordance on, so a press there is a copy and a press anywhere else is a
                     // selection - one gesture, one meaning, no mode to learn.
                     Gesture::BlockCopy => {
-                        if !over_transcript { return; }
                         if let Some(text) = state.transcript.copy_at(row, col) {
                             let _ = crate::tty::write(&crate::selection::osc52(&text));
                             let count = text.chars().count();
@@ -4442,7 +4493,6 @@ fn handle_mouse(state: &mut ConsoleInput, event: crate::selection::Mouse) {
                         }
                     }
                     Gesture::TranscriptSelection => {
-                        if !over_transcript { return; }
                         let following = state.transcript.following();
                         state.transcript.page(0); // freeze: what is selected must not scroll away under the pointer
                         let shown: Vec<String> = state.transcript.view(width, rows).iter().map(|r| crate::selection::plain(r)).collect();
@@ -4498,12 +4548,24 @@ fn handle_mouse(state: &mut ConsoleInput, event: crate::selection::Mouse) {
             for gesture in state.transcript.keymap_gestures(if matches!(event, Mouse::Release(..)) { Pose::Release } else { Pose::Drag }) {
                 match gesture {
                     Gesture::SelectDrag if state.box_drag.is_some() => {
+                        // The PRESS decided the region, and it was the box's, so the drag stays the
+                        // box's even when the pointer wanders out of it (see `drag_index`).
                         let anchor = state.box_drag.unwrap_or(0);
-                        if let Some(input) = state.editor.as_mut() {
-                            if let Some(index) = state.transcript.editor_index_at(row, col) {
-                                state.transcript.editor_select(anchor, index);
-                                sync_editor(state);
+                        if let Some(index) = drag_index(state, row, col) {
+                            if index == anchor {
+                                // The pointer never left the cell it pressed: that is a click, and a
+                                // click ends the selection where it lands (Editor::click).
+                                state.transcript.editor_click(index);
+                            } else {
+                                // A drag selects the cells it crossed, EDGES in: index_at answers the
+                                // index of the character UNDER the pointer, which is the edge NEARER the
+                                // press, so the far edge of that cell is its index + 1. Dragging across
+                                // "word" and stopping on the "d" keeps the "d" - what a terminal
+                                // highlight does, and what Shift+Right over the same cells does.
+                                let (start, end) = if index > anchor { (anchor, index + 1) } else { (index, anchor + 1) };
+                                state.transcript.editor_select(start, end);
                             }
+                            sync_editor(state);
                         }
                         // (the editor borrow ends here; the frame below reads the whole state)
                         if matches!(event, Mouse::Release(..)) { state.box_drag = None; }
@@ -8726,5 +8788,53 @@ mod append_bytes_tests {
         assert!(append_bytes_durably(path, &piece));
         assert_eq!(std::fs::read(&file).unwrap(), [piece.to_vec(), piece.to_vec()].concat());
         let _ = std::fs::remove_file(file);
+    }
+}
+
+#[cfg(test)]
+mod pointer_region_tests {
+    use super::*;
+    use crate::screen::Gesture;
+
+    /// The program's Press gesture list, in the order the keymap table gives it (wa-term's keymap,
+    /// printed by /keybindings). The node does not own that order - the program answers it over the
+    /// wire - so this copy is the CONTRACT the node's dispatch rests on: a gesture the table lists
+    /// before the draft's must be one the box's region REJECTS, or the press never reaches it.
+    const PRESSES: &[Gesture] = &[
+        Gesture::BarJump, Gesture::PinJump, Gesture::NoticeDismiss, Gesture::JumpBottom,
+        Gesture::DraftPress, Gesture::ExpandToggle, Gesture::LinkCopy, Gesture::BlockCopy,
+        Gesture::TranscriptSelection,
+    ];
+
+    fn reached(region: Region) -> Vec<Gesture> {
+        PRESSES.iter().copied().filter(|gesture| gesture_applies(*gesture, region)).collect()
+    }
+
+    #[test]
+    fn a_press_in_the_input_box_reaches_the_drafts_gesture_and_no_chat_gesture_stops_it() {
+        // The bug this locks out (Victor 30/11): every press below the chat walked into the pinned
+        // request's, the notice's and the pill's arm first, each of which answered "not mine" with a
+        // `return` - so a drag over the draft selected nothing, and a click did not even move the
+        // cursor. The bar is the only other gesture a box press walks into, and it decides for itself
+        // whether the press is on its column and its track.
+        assert_eq!(reached(Region::Draft), vec![Gesture::BarJump, Gesture::DraftPress]);
+        assert_eq!(region_of(false, 38, 36), Region::Draft, "below the output's last row is the box");
+    }
+
+    #[test]
+    fn a_press_over_the_chat_reaches_the_chats_gestures_and_never_the_drafts() {
+        let chat = reached(Region::Chat);
+        assert!(chat.contains(&Gesture::TranscriptSelection) && chat.contains(&Gesture::PinJump), "{chat:?}");
+        assert!(!chat.contains(&Gesture::DraftPress), "the draft's press is not the chat's: {chat:?}");
+        assert_eq!(region_of(false, 20, 36), Region::Chat);
+        assert_eq!(region_of(false, 36, 36), Region::Chat, "the output's own last row is still the chat's");
+    }
+
+    #[test]
+    fn while_the_transcript_has_the_keys_the_pointer_starts_nothing() {
+        assert_eq!(region_of(true, 20, 36), Region::Neither, "navigating the chat: the keys are the chat's");
+        // Only the bar: its column and its track are the transcript's own answer (`bar_press`), which is
+        // how a press on the thumb scrolled while the transcript had the keys before this change too.
+        assert_eq!(reached(Region::Neither), vec![Gesture::BarJump]);
     }
 }

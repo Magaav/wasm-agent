@@ -1566,6 +1566,14 @@ check status-resets env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-
   # reports down as up come home. It replaces the previous round's "one notch = one PageUp" row, which
   # is the behaviour the operator rejected. The real binary in a private tmux pty, as the rows above.
   WA_BIN="$bin" check wheel-lines-pty node scripts/test-wheel-lines-pty.mjs
+  # CLICK-AND-DRAG SELECTS TEXT IN THE INPUT BOX (drag-selects-in-the-input, Victor 30/11: "we cannot
+  # click and drag and select text inside the text-area. we can with shift and the keyboard but we
+  # cannot with mouse"): real SGR press/motion/release reports over the draft box - one line, a
+  # multi-line draft, wide characters, after a resize, mid-run - with the crossed cells highlighted and
+  # Ctrl+C saying "Copied N characters", typing replacing the selection, a click clearing it, and a
+  # drag that leaves the box keeping the selection the region the PRESS was in. On the base every one
+  # of those failed: the box got no press at all. The real binary in a private tmux pty, as above.
+  WA_BIN="$bin" check drag-selects-pty node scripts/test-drag-selects-pty.mjs
   # THE LAST REQUEST STAYS ON THE TOP ROW, AND A MESSAGE HAS ONE OF ITS OWN ABOVE IT (pinned-prompt-
   # and-notice-row, Victor 23/11 11:20Z): during a streaming run the request is the first row of the
   # window; a copy is announced on the notice row ABOVE it and never on the session status bar; the
