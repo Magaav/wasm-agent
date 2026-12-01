@@ -52,6 +52,9 @@ check(/refused\(narrow_under_suite_lock\)/.test(fs.readFileSync(path.join(ROOT, 
   check(under.status === 2 && /narrow_under_suite_lock/.test(under.stdout), 'a narrow plan under flock on the suite lock is refused by name', under.stdout);
   const plain = run(['bash', path.join(d, 'p0.sh')]);
   check(plain.status === 0 && /ran/.test(plain.stdout), 'a narrow plan without the lock runs', plain.stdout);
+  fs.mkdirSync(path.join(d, 'scripts')); fs.writeFileSync(path.join(d, 'scripts/fast.sh'), 'bash ' + JSON.stringify(path.join(d, 'p0.sh')) + '\n');
+  const row = run(['flock', '-o', path.join(d, '.suite.lock'), 'bash', path.join(d, 'scripts/fast.sh')]);
+  check(row.status === 0 && /ran/.test(row.stdout), 'a narrow plan run as a row of a whole-suite run under the lock runs (the lock is that run\'s)', row.stdout);
   const whole = run(['flock', '-o', path.join(d, '.suite.lock'), 'bash', path.join(d, 'p1.sh')]);
   check(whole.status === 0 && /ran/.test(whole.stdout), 'a whole-suite run under the suite lock runs', whole.stdout);
   fs.rmSync(d, {recursive: true, force: true});
