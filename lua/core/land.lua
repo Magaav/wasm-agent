@@ -2836,6 +2836,60 @@ impl.gate = function(run, options)
     end
     return true, { detail = string.format("the whole fast path is green on the merged tree (%ds)", now() - started) }
   end
+  -- A RELEASE OF A TREE FACTORY HEALTH JUDGED GREEN DOES NOT RUN THE SUITE AGAIN (Fable 01/12, item 3).
+  -- M.health_gate_keep answers whether health's newest green verdict is about THE SAME TREE this cut ships (the
+  -- tree object, not the commit: a merge carries a timestamp). When it is, every check is recorded as KEPT with
+  -- the verdict line itself, and no row runs - the ~20-35 min a health-green cut used to spend re-proving what
+  -- health had just proved on the same bytes. `--full` and `--checks` are a human asking for the rows anyway, so
+  -- they override it, and a tree health never judged falls through to the loop below unchanged.
+  local health_keep_rows = nil
+  if run.journal and run.journal.release and not options.full and not options.checks and not options.gate_full then
+    local kept, why = M.health_gate_keep(run)
+    local keep_commit = tostring(run.journal.tree_commit or "")
+    local keep_tree = tostring(run.journal.tree_sha or "")
+    if kept then
+      -- ONLY WHAT HEALTH RAN IS KEPT (Fable's read, 01/12): a check health's full run does not execute is not
+      -- covered by its verdict, so it runs here even when the verdict is green (M.health_split).
+      local checks, not_covered = M.health_split(M.gate_checks(run, options))
+      local rows = {}
+      for _, check in ipairs(checks) do
+        -- key = "" ON PURPOSE: M.gate_history only takes rows keyed by a check's own data, and a health keep is
+        -- not a suite verdict this module earned. Another run must not inherit it as one.
+        rows[#rows + 1] = { name = check.name, ok = true, code = 0, seconds = 0, tests = 0,
+          detail = "kept from factory health's verdict on this tree, not run here",
+          tree_commit = keep_commit, tree_sha = keep_tree, key = "",
+          kept = true, kept_from = "health", health = kept.verdict, health_commit = kept.commit }
+      end
+      -- THE REDS AND THE REASON GO INTO THE JOURNAL, not only into a sentence (item 3 of the amendment): a reader
+      -- can see what health waved through, how it was confirmed, and where the allow-list that made it acceptable
+      -- lives. `hole` is recorded only when it was true - absent means every red WAS proven flaky alone.
+      local keep_text = M.health_keep_text(kept)
+      run.journal.gate_health = { commit = kept.commit, tree_sha = kept.tree_sha, verdict = kept.verdict,
+        reds = kept.reds, hole = kept.hole or nil, allow_file = kept.allow_file, why = keep_text, at = now(),
+        kept_checks = M.check_names(checks), runs_here = M.check_names(not_covered) }
+      evidence(string.format("gate: KEPT - factory health judged %s green on this tree (%s): %s\n",
+        tostring(kept.commit):sub(1, 12), keep_tree:sub(1, 12), tostring(kept.verdict)))
+      evidence("gate: what the verdict rested on: " .. keep_text .. "\n")
+      if #not_covered == 0 then
+        run.journal.gate = rows
+        save(run)
+        return true, { detail = string.format("kept from factory health: %s judged '0 blocking green' on tree %s (%d check(s) not re-run); %s",
+          tostring(kept.commit):sub(1, 12), keep_tree:sub(1, 12), #rows, keep_text) }
+      end
+      evidence("gate: kept from health: " .. table.concat(M.check_names(checks), ", ") ..
+        "; health does not run, so they run here: " .. table.concat(M.check_names(not_covered), ", ") .. "\n")
+      health_keep_rows = {}
+      for _, row in ipairs(rows) do health_keep_rows[row.name] = row end
+      save(run)
+    else
+      evidence("gate: health did not keep it: " .. tostring(why) .. "\n")
+    end
+  elseif run.journal and run.journal.release then
+    -- THE KEEP WAS ASKED FOR AND REFUSED BY A FLAG, and the evidence says WHICH flag: a run whose gate took the
+    -- long way has to be indistinguishable from one the operator asked to be long.
+    local asked = options.gate_full and "--gate-full" or (options.full and "--full" or "--checks")
+    evidence("gate: health's verdict is NOT kept: " .. asked .. " asks for the gate itself\n")
+  end
   local tree = run.tree
   -- Which checks: the plan's set (M.gate_checks), which is never smaller than the always-on core, and - when
   -- the plan mapped rows and the round is not full - a WA_FAST_ROWS file for `scripts/fast.sh` so a Lua-only
@@ -2922,7 +2976,11 @@ impl.gate = function(run, options)
       local found = history[check.name .. "\n" .. tree_sha]
       if found and tostring(found.row.key) == key and tostring(found.row.tree_sha) == tree_sha then older = found end
     end
-    if tree_commit ~= "" and prior and prior.ok == true and prior.retry == nil and not prior.vacuous
+    if health_keep_rows and health_keep_rows[check.name] then
+      rows[#rows + 1] = health_keep_rows[check.name]
+      run.journal.gate = rows
+      save(run)
+    elseif tree_commit ~= "" and prior and prior.ok == true and prior.retry == nil and not prior.vacuous
         and prior.tree_commit == tree_commit and prior.key == key then
       evidence(string.format("%s: kept - passed on %s with this command in an earlier attempt (%s test(s), %ss)\n",
         check.name, tree_commit:sub(1, 12), tostring(prior.tests or 0), tostring(prior.seconds or "?")))
@@ -3070,6 +3128,12 @@ impl.gate = function(run, options)
     run.journal.gate = rows
     save(run)
     end -- not kept
+  end
+  if health_keep_rows and run.journal.gate_health then
+    local gh = run.journal.gate_health
+    return true, { detail = string.format("kept from factory health: %s judged '0 blocking green' on tree %s (%s kept, not re-run); ran here because health does not run them: %s (all passed, weighted (%s)); %s",
+      tostring(gh.commit):sub(1, 12), tostring(gh.tree_sha):sub(1, 12), table.concat(gh.kept_checks or {}, ", "),
+      table.concat(gh.runs_here or {}, ", "), decorator ~= "" and decorator or "no weight available", tostring(gh.why)) }
   end
   return true, { detail = string.format("%d check(s) passed, weighted (%s)", #rows,
                   decorator ~= "" and decorator or "no weight available") }
@@ -5778,7 +5842,7 @@ end
 -- resumed landing is the SAME landing (FACTORY.md rule 10), and a resume must not quietly become the full
 -- pipeline, or lose the `--fix-main` that made it legal.
 local START_KEYS = { "full", "no_deploy", "account", "signer", "canary", "session", "release",
-  "landing", "gate", "fix_main", "no_health", "release_commit" }
+  "landing", "gate", "fix_main", "no_health", "release_commit", "gate_full" }
 
 local function remember_start(run, options)
   local start = run.journal.start or {}
@@ -6186,24 +6250,263 @@ function M.release_commit_check(repo, wanted, health_text)
       observed = sha:sub(1, 12) .. " is not on origin/main (" .. tostring(main and main:sub(1, 12) or "unresolved") .. ")",
       next = "land it first; a release ships only a commit main has" }
   end
-  if health_text == nil then
-    local common = trim(first_line((M.exec("git -C " .. quote(slashes(repo)) .. " rev-parse --git-common-dir", repo, 60) or {}).stdout))
-    if common ~= "" and not common:match("^/") then common = slashes(repo) .. "/" .. common end
-    health_text = read(common .. "/wa-factory/health.log") or ""
-  end
-  local short, verdict = sha:sub(1, 12), nil
-  for line in tostring(health_text):gmatch("[^\r\n]+") do
-    if line:find("factory-health: " .. short .. " judged:", 1, true) then verdict = line end
-  end
+  if health_text == nil then health_text = M.health_log(repo) end
+  local short, verdict = sha:sub(1, 12), M.health_verdict(health_text, sha:sub(1, 12))
   if not verdict then
     return false, { error = "release_commit_not_judged", observed = "factory health has no verdict for " .. short,
       next = "wait for factory health to judge it (wa factory health), or name a commit it judged green" }
   end
-  if not verdict:find("0 blocking green", 1, true) then
+  if not M.health_is_green(verdict) then
     return false, { error = "release_commit_not_green", observed = "factory health's verdict for " .. short .. ": " .. verdict,
       next = "name a commit factory health judged green (its line ends '0 blocking green')" }
   end
   return true, { sha = sha, verdict = verdict }
+end
+-- ---------------------------------------------------------------- factory health's verdict as a kept gate
+--
+-- A RELEASE OF A TREE HEALTH JUDGED GREEN DOES NOT RE-PROVE IT (Fable 01/12, item 3). The gate could keep a
+-- green check across runs of ITS OWN KIND (M.gate_history: a `wa land` journal) and from nowhere else, so a cut
+-- of a commit health had just judged paid for the same rows again - the last five cuts' gates took 1073-1434 s.
+-- Health runs the whole suite on main's tip (scripts/factory-health.sh) and writes ONE line per judgement; that
+-- line is the verdict, and what a release may keep is the verdict about THE SAME TREE: health names a commit,
+-- this asks git for that commit's tree object, and compares it with the tree the cut is about to ship. Two
+-- commits with the same tree object are the same bytes, so the same rows answer the same thing - and the tree is
+-- the comparison, never the commit, because a merge commit carries its own timestamp (the reason M.gate_history
+-- is keyed on tree_sha in the first place).
+--
+-- A tree health never judged runs the gate exactly as before, and a run the keep did not cover says why in the
+-- gate's evidence, by name, with the tree it compared.
+
+-- <repo> -> the text of factory health's log (<git common dir>/wa-factory/health.log), or "" when there is none.
+function M.health_log(repo)
+  local located = M.exec("git -C " .. quote(slashes(repo)) .. " rev-parse --git-common-dir", repo, 60) or {}
+  local common = trim(first_line(tostring(located.stdout or "")))
+  if (located.code or 1) ~= 0 or common == "" then return "" end
+  if not common:match("^/") then common = slashes(repo) .. "/" .. common end
+  return read(common .. "/wa-factory/health.log") or ""
+end
+
+-- <text> <short sha> -> the LAST `factory-health: <short> judged: ...` line for that commit, or nil. The last one
+-- wins because a commit can be judged more than once and the newest judgement is the verdict.
+function M.health_verdict(text, short)
+  short = trim(tostring(short or ""))
+  if short == "" then return nil end
+  local verdict = nil
+  for line in tostring(text or ""):gmatch("[^\r\n]+") do
+    if line:find("factory-health: " .. short .. " judged:", 1, true) then verdict = line end
+  end
+  return verdict
+end
+
+-- <verdict line> -> true when it is a green judgement: nothing blocking was left. A line that cannot say that is
+-- not a green one (unknown is never yes).
+function M.health_is_green(verdict)
+  return tostring(verdict or ""):find("0 blocking green", 1, true) ~= nil
+end
+
+-- <repo> <commit or short sha> -> the TREE object that commit carries, or nil.
+function M.commit_tree(repo, commit)
+  local wanted = trim(tostring(commit or ""))
+  if wanted == "" then return nil end
+  local result = M.exec("git -C " .. quote(slashes(repo)) .. " rev-parse --verify --quiet " .. quote(wanted .. "^{tree}"), repo, 120)
+  if (result.code or 1) ~= 0 then return nil end
+  local sha = trim(first_line(tostring(result.stdout or "")))
+  return sha:match("^%x+$") and sha or nil
+end
+
+
+-- THE ROWS A FULL RUN MAY REPORT RED AND HEALTH MAY STILL CALL FLAKY (Fable 01/12, amendment 17:04Z, item 3).
+-- scripts/factory-health.sh runs the whole suite and then CONFIRMS every red row alone; a row that is green alone
+-- is "flaky (alone a/b), not acted on and not blocking green". When b is 0 the confirm ran NO row at all - it
+-- proved nothing - and "0 blocking green" then hides a row that may be deterministically red in this very tree.
+-- That is what happened on 01/12: health judged 644df553c598 green with `factory-locks` and `fast-skip-count`
+-- waved through `(alone 0/0)`, and the v0.1.3 cut's own gate then stopped on fast-skip-count after 50 minutes.
+--
+-- So a verdict whose run waved reds through with a 0-row confirm is kept ONLY when EVERY full-run red of that run
+-- is named in this file, with its reason - a deliberate, reviewable statement in the repository, not a silence in
+-- a log. A verdict whose reds were really run alone (a/b with b>0) needs no entry: it proved them flaky.
+M.HEALTH_ALLOW_FILE = "scripts/factory-health-allow.txt"
+
+-- THE GATE CHECKS FACTORY HEALTH'S FULL RUN EXECUTES (Fable 01/12), the one table the keep reads. Health runs
+-- `bash scripts/fast.sh` whole: that IS the gate's `fast`, and fast.sh runs `check prompt-docs bash
+-- scripts/sync-prompt-docs.sh --check`, the gate's prompt-docs command byte for byte (a row holds both to it).
+-- Not here, so they run in the gate: codemode-component (test-codemode-component.sh; fast has only its .lua
+-- test), cargo-codemode (fast runs test-gate-cargo-codemode.sh, a test OF the script), cargo-wa-whatsapp (fast's
+-- crates run only when touched), discrimination (relative to a round; fast runs test-discriminates-test.mjs).
+M.HEALTH_RUNS = { fast = true, ["prompt-docs"] = true }
+
+-- <checks> -> covered, not_covered: the gate's checks split by M.HEALTH_RUNS, order kept.
+function M.health_split(checks)
+  local covered, rest = {}, {}
+  for _, check in ipairs(checks or {}) do
+    if M.HEALTH_RUNS[tostring(check.name)] then covered[#covered + 1] = check else rest[#rest + 1] = check end
+  end
+  return covered, rest
+end
+
+function M.check_names(checks)
+  local names = {}
+  for _, check in ipairs(checks or {}) do names[#names + 1] = tostring(check.name) end
+  return names
+end
+
+-- <text> -> name -> reason. One row per line; `#` starts a comment; anything after the name is the reason.
+function M.health_allow_list(text)
+  local allow = {}
+  for line in tostring(text or ""):gmatch("[^\r\n]+") do
+    local bare = trim((tostring(line):gsub("#.*$", "")))
+    local name, reason = bare:match("^(%S+)%s*(.*)$")
+    if name and name ~= "" then allow[name] = trim(reason) end
+  end
+  return allow
+end
+
+-- <run> -> text, path: the allow-list, in this order: the TREE BEING RELEASED (the bytes that ship decide what may
+-- ship), the run's checkout, and the Lua the lane itself runs (`WASM_AGENT_LUA_ROOT`, the pinned release tree of
+-- the lane). The last one is not a loophole: a cut resumed on a tree that predates this file - 01/12's 644df553 is
+-- exactly that - has to be judgeable by the lane's own code, which is where the list then lives. Absent from all
+-- three is an empty list, and an empty list allows nothing, which is the safe answer.
+function M.health_allow_text(run)
+  local journal = (run and run.journal) or {}
+  local roots = { tostring(journal.tree or ""), tostring(journal.repo or ""),
+                  trim(tostring((host.getenv and host.getenv("WASM_AGENT_LUA_ROOT")) or "")) }
+  for _, root in ipairs(roots) do
+    if root ~= "" then
+      local text = read(slashes(root) .. "/" .. M.HEALTH_ALLOW_FILE)
+      if text then return text, slashes(root) .. "/" .. M.HEALTH_ALLOW_FILE end
+    end
+  end
+  return "", nil
+end
+
+-- <health text> <verdict line> -> { rows = {{name, alone, total}}, hole = bool } | nil, why. THE FULL-RUN REDS
+-- BEHIND A VERDICT: the section of the log between the previous verdict (or the run's own `measuring` line) and
+-- this verdict, where each waved-through red says `<row>: flaky (alone a/b)`. `hole` is true when any of them was
+-- confirmed with a 0-row run: the confirm proved nothing, so the verdict has to be judged by the allow-list.
+function M.health_run_reds(text, verdict)
+  local lines = {}
+  for line in tostring(text or ""):gmatch("[^\r\n]+") do lines[#lines + 1] = line end
+  if #lines == 0 then return nil, "the health log is empty" end
+  local wanted, at = trim(tostring(verdict or "")), nil
+  if wanted == "" then return nil, "there is no verdict line to read a run from" end
+  for index = #lines, 1, -1 do
+    if trim(lines[index]) == wanted then at = index break end
+  end
+  if not at then return nil, "the verdict line is not in the health log" end
+  -- ONE RUN IS THE SECTION BETWEEN TWO VERDICTS: health runs are serialized under their own lock, so this is the
+  -- run that produced the verdict - and a `measuring` line inside it only makes the start later (never earlier,
+  -- so no red of this run's full pass can fall outside the window).
+  local from = 1
+  for index = at - 1, 1, -1 do
+    if lines[index]:match("factory%-health: %x+ judged:") then from = index + 1 break end
+  end
+  for index = at - 1, from, -1 do
+    if lines[index]:find("factory-health: measuring ", 1, true) then from = index + 1 break end
+  end
+  local rows, hole = {}, false
+  for index = from, at - 1 do
+    local name, alone, total = lines[index]:match("factory%-health: (.+): flaky %(alone (%d+)/(%d+)%)")
+    if name then
+      local row = { name = trim(name), alone = tonumber(alone) or 0, total = tonumber(total) or 0 }
+      rows[#rows + 1] = row
+      if row.total == 0 then hole = true end
+    end
+  end
+  return { rows = rows, hole = hole, from = from, at = at }
+end
+
+-- <keep> -> the one sentence the gate step's detail, the journal and a human read: how many full-run reds were
+-- behind the verdict, and why they were allowed to be.
+function M.health_keep_text(kept)
+  local parts = {}
+  for _, red in ipairs((kept and kept.reds) or {}) do
+    parts[#parts + 1] = tostring(red.name) .. " (alone " .. tostring(red.alone) .. "/" .. tostring(red.total) .. ")"
+  end
+  if #parts == 0 then return "no full-run red was behind the verdict" end
+  local listed = table.concat(parts, ", ")
+  if kept.hole then
+    return #parts .. " full-run red(s) behind the verdict, waved through by a 0-row confirm and each named in " ..
+      tostring(kept.allow_file or M.HEALTH_ALLOW_FILE) .. ": " .. listed
+  end
+  return #parts .. " full-run red(s) behind the verdict, each green again alone: " .. listed
+end
+
+-- <run> [health text] -> { commit, tree_sha, verdict } | nil, why. The ONE place that decides whether factory
+-- health's verdict covers the tree this run ships, so the gate and a row ask the same question.
+function M.health_gate_keep(run, health_text)
+  local journal = (run and run.journal) or {}
+  local tree_sha = tostring(journal.tree_sha or "")
+  local commit = tostring(journal.tree_commit or "")
+  if tree_sha == "" or commit == "" then
+    return nil, "the run records no tree and no commit, so no health verdict can be about it"
+  end
+  local repo = tostring(journal.repo or "") ~= "" and tostring(journal.repo) or M.repo()
+  if not repo then return nil, "this node names no checkout, so factory health's log cannot be read" end
+  if health_text == nil then health_text = M.health_log(repo) end
+  local found = nil
+  -- THE COMMIT THIS RELEASE NAMES FIRST. The usual case is `--commit <the sha health judged>`, so the verdict is
+  -- already about the right commit and only its TREE has to agree with the one being shipped.
+  local verdict = M.health_verdict(health_text, commit:sub(1, 12))
+  if verdict and M.health_is_green(verdict) then
+    local judged_tree = M.commit_tree(repo, commit)
+    if judged_tree ~= tree_sha then
+      return nil, "factory health judged " .. commit:sub(1, 12) .. " green, but that commit's tree " ..
+        tostring(judged_tree or "unreadable"):sub(1, 12) .. " is not the tree this run ships (" ..
+        tree_sha:sub(1, 12) .. "): the gate runs"
+    end
+    found = { commit = commit, tree_sha = tree_sha, verdict = verdict }
+  else
+    -- ANY OTHER COMMIT HEALTH JUDGED GREEN WHOSE TREE IS THIS TREE. Measured 01/12: health judged 644df553 green
+    -- and main had already moved to a merge commit of the same content - a green verdict about the same bytes.
+    local candidates, seen = {}, {}
+    for line in tostring(health_text or ""):gmatch("[^\r\n]+") do
+      local short = line:match("factory%-health: (%x+) judged:")
+      if short and not seen[short] and M.health_is_green(line) then
+        seen[short] = true
+        candidates[#candidates + 1] = short
+      end
+    end
+    for index = #candidates, 1, -1 do
+      if M.commit_tree(repo, candidates[index]) == tree_sha then
+        -- THE FULL SHA, not the short one the log prints: a journal names the commit a reader can resolve years
+        -- later, and the resolver is the same one that read the tree.
+        local full = rev(repo, candidates[index]) or candidates[index]
+        found = { commit = full, tree_sha = tree_sha, verdict = M.health_verdict(health_text, candidates[index]) }
+        break
+      end
+    end
+    if not found then
+      return nil, "factory health has no green verdict for a commit whose tree is " .. tree_sha:sub(1, 12) ..
+        " (" .. #candidates .. " green verdict(s) in the log), so the gate runs"
+    end
+  end
+  -- THE REDS BEHIND THE VERDICT (Fable 01/12, amendment 17:04Z). "0 blocking green" is a statement about the red
+  -- rows health CONFIRMED alone; a red whose confirm ran 0 rows ("flaky (alone 0/0)") was proved nothing about, and
+  -- that is exactly the shape of 01/12: fast-skip-count was deterministically red in the cut's tree, health waved
+  -- it through 0/0, and the cut's own gate then stopped on it after 50 minutes. So the run behind the verdict is
+  -- read, and when any red was confirmed with a 0-row run EVERY full-run red of that run must be named in the
+  -- repository's allow-list; the reds and the reason are returned so the journal and the gate detail carry them.
+  local reds, why_reds = M.health_run_reds(health_text, found.verdict)
+  if not reds then
+    return nil, "the run behind " .. tostring(found.commit):sub(1, 12) .. "'s verdict could not be read (" ..
+      tostring(why_reds) .. "), so what it waved through is unknown: the gate runs"
+  end
+  local allow_text, allow_path = M.health_allow_text(run)
+  local allow = M.health_allow_list(allow_text)
+  local blocked, listed = {}, {}
+  for _, red in ipairs(reds.rows) do
+    listed[#listed + 1] = tostring(red.name) .. " (alone " .. tostring(red.alone) .. "/" .. tostring(red.total) .. ")"
+    if reds.hole and not allow[red.name] then blocked[#blocked + 1] = tostring(red.name) end
+  end
+  if #blocked > 0 then
+    return nil, "factory health's verdict for " .. tostring(found.commit):sub(1, 12) ..
+      " is green only because " .. #reds.rows .. " full-run red(s) were waved through as flaky and its own confirm " ..
+      "ran 0 rows for at least one of them: " .. table.concat(listed, ", ") .. ". " .. table.concat(blocked, ", ") ..
+      (allow_path and (" is not named in " .. allow_path) or (" is named in no " .. M.HEALTH_ALLOW_FILE)) ..
+      ": the gate runs"
+  end
+  found.reds, found.hole, found.allow_file = reds.rows, reds.hole, allow_path
+  return found
 end
 
 -- `wa release cut --dry-run`: the plan, and whether signing and publishing are ready. Nothing is fetched,
@@ -6641,6 +6944,11 @@ function M.cli(argv)
     elseif flag == "--release" then options.release = true; index = index + 1
     elseif flag == "--dry-run" then options.dry_run = true; index = index + 1
     elseif flag == "--full" then options.full = true; index = index + 1
+    elseif flag == "--gate-full" then
+      -- `wa release cut --gate-full`: THE GATE ITSELF, whatever factory health judged (Fable 01/12, amendment
+      -- 17:04Z). The keep is a shortcut for a tree health proved on the same bytes; this is the flag that says
+      -- "do not take that shortcut", and it needs no other flag beside it to mean the whole gate.
+      options.gate_full = true; options.full = true; index = index + 1
     elseif flag == "--gate" then
       -- THE GATE ON A LANDING, asked for by name (FACTORY.md rule 10: a landing runs no gate; the gate belongs
       -- to the release, and this is the one way to ask for it anyway).
@@ -6724,6 +7032,7 @@ function M.cli(argv)
       print("  --canary <node> --account <node>  which node goes first (default work) and last (default openclaw)")
       print("  --until <step>         stop cleanly after that step: exit 0, result stopped_at_until")
       print("  --full                 ignore the plan: run every step and the whole suite (no narrowed rows)")
+      print("  --gate-full            run the gate itself on a release: do not keep factory health's verdict")
       print("  --signer <node|local>   where the release is signed (default: the node whose WA_VAULT_ADMIN_URL is set)")
       return 0
     elseif flag:sub(1, 2) ~= "--" then

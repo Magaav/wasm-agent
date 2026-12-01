@@ -234,6 +234,46 @@ release through that install's own updater. A proof it attempted and that failed
 make is `not_proved` with the exact reason. The report carries it as `## install proofs`: one line per proof,
 proved or not proved and why, with macOS and Windows named as not proved (no public channel) instead of implied.
 
+The gate accepts **factory health's verdict for the same tree**: `scripts/factory-health.sh` writes one
+`factory-health: <sha12> judged: ... 0 blocking green` line per judgement, and a release whose tree object is
+the tree of a commit judged green records every check as kept-from-health (with the verdict line and the judged
+commit in the journal) instead of running the suite again. The comparison is the tree, not the commit, because a
+merge commit carries its own timestamp - the 01/12 case was health judging `644df553` green while main had moved
+to a merge of the same content. A tree health did not judge runs the gate as before; `--full` or `--checks` is a
+human asking for the rows and overrides the keep.
+
+**What the verdict must rest on.** "0 blocking green" is a statement about the red rows health ran ALONE: a row
+red in the full run and green alone is flaky, `flaky (alone a/b)`. When `b` is 0 the confirm ran no row at all -
+it proved nothing - and the verdict can hide a row that is deterministically red in the tree being released
+(measured 01/12: `factory-locks` and `fast-skip-count` were waved through `(alone 0/0)` and the v0.1.3 cut's own
+gate then stopped on `fast-skip-count`). So the run behind the verdict is read, and when any red was confirmed
+with a 0-row run, EVERY full-run red of that run must be named in `scripts/factory-health-allow.txt` (read from
+the tree being released, one row per line with its reason). The reds, how each was confirmed, the hole and the
+allow-list go into the journal (`gate_health`) and into the gate step's detail; a red the file does not name
+refuses the keep BY NAME and the gate runs. A red whose confirm really ran needs no entry. `--gate-full` is the
+old behaviour on demand: the gate itself, never the kept verdict, and the evidence says so. Before the journal, the fetch
+and the build it asks three questions and refuses by name with the fix: can the signer reach the vault, is `gh`
+signed in where the publish runs, and does main contain the previous release from a full (not shallow) history.
+A bare `wa land --resume` never continues a release run, and a bare `wa release cut --resume` never continues a
+landing.
+
+`linux` publishes the PUBLIC channel - `releases/index-linux.json`, the bundle a machine with NO node installs
+from (`scripts/install.sh` -> `scripts/linux/bootstrap.sh`) - and `fresh` then INSTALLS what it published: the
+public one-liner into a scratch HOME and its default prefix, the release signature and the installer pin,
+`/health` from the node it installed, the updater's own `--check`, the same install plus `/health` for the
+arm64 bundle under qemu-user when this machine can execute one, and the upgrade from the PREVIOUS published
+release through that install's own updater. A proof it attempted and that failed stops the cut by name
+(`fresh_install_failed`, `fresh_health_failed`, `fresh_updater_not_current`, ...); a proof this machine cannot
+make is `not_proved` with the exact reason. The report carries it as `## install proofs`: one line per proof,
+proved or not proved and why, with macOS and Windows named as not proved (no public channel) instead of implied.
+
+### What a release cost: go -> published
+
+The publish step records `at` and `seconds_from_go` (from the run's own opening, never from a clock read later),
+and the `fresh` step records the same measure for the install proof. `wa land status` prints it on its first line
+and `wa factory status` prints it against the `cut -> published` target, which until 01/12 was a target nobody
+measured. A run that published nothing prints no number - absent is absent, never a zero.
+
 ## Resumable, and what it refuses to repeat
 
 The journal is `<config>/land/<run>/journal.json`; each step's evidence is
