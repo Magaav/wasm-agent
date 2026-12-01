@@ -107,6 +107,9 @@ function finishFixture(name, gateScript) {
   git(dir, 'config', 'user.name', 'fixture');
   git(dir, 'config', 'user.email', 'fixture@local.invalid');
   fs.copyFileSync(laneCli,path.join(dir,'scripts','gate-lane.mjs'));
+  // gate-lane.mjs opens sqlite through scripts/lib/sqlite-open.mjs (solo/sqlite-open-helper): the copy carries it.
+  fs.mkdirSync(path.join(dir,'scripts','lib'),{recursive:true});
+  fs.copyFileSync(path.join(repo,'scripts','lib','sqlite-open.mjs'),path.join(dir,'scripts','lib','sqlite-open.mjs'));
   fs.writeFileSync(path.join(dir, 'scripts', 'test.sh'), gateScript);
   git(dir, 'add', '-A');
   git(dir, 'commit', '-qm', `fixture: ${name}`);

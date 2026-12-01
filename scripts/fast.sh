@@ -619,8 +619,15 @@ fast_components_prepare() {
   # rows' cargo tests use): a second target dir per worktree is what 13/11 left behind 73 of.
   # A timing file beside the build, so the summary can say what each component cost to compile.
   component_times="$work/component-times.tsv"; : > "$component_times" 2>/dev/null || true
+  # A BUILD IS NOT A STALL (01/12: two proofs refused "SHIP-FAIL stalled" after 900 s that were this silent component
+  # build, cold, queued behind another build at load 15+): one stdout line every WA_BUILD_HEARTBEAT_S while it runs.
+  comp_started=$(date +%s)
+  ( while sleep "${WA_BUILD_HEARTBEAT_S:-120}"; do echo "fast: components still building after $(( $(date +%s) - comp_started ))s (log: $log)"; done ) &
+  comp_hb=$!
   if WA_COMPONENTS_DIR="$(native "$cache/set")" WA_COMPONENT_BUILD_TIMINGS="$component_times" \
-       bash scripts/build-components.sh $FAST_COMPONENT_NAMES >"$log" 2>&1; then
+       bash scripts/build-components.sh $FAST_COMPONENT_NAMES >"$log" 2>&1; then comp_rc=0; else comp_rc=$?; fi
+  kill "$comp_hb" 2>/dev/null; wait "$comp_hb" 2>/dev/null
+  if [ "$comp_rc" = 0 ]; then
     FAST_COMPONENT_SOURCE="$(native "$cache/set")"
     export FAST_COMPONENT_SOURCE
     echo "fast: components $(printf '%s' "$FAST_COMPONENT_NAMES") built from this tree and pinned in $cache/set"
@@ -1256,6 +1263,10 @@ check no-progress-watchdog bash scripts/test-no-progress-watchdog.sh
   # kind resolves through, one child per tree inside it, a sweep that deletes what older layouts left,
   # the build cap that evicts the oldest, and the measurement that keeps the per-tree child honest.
   check onebuild node scripts/test-onebuild.mjs
+  # Every queue/factory sqlite handle opens through one helper with a busy timeout (Fable 01/12, two lander deaths).
+  check sqlite-open node scripts/test-sqlite-open.mjs
+  # A build is not a stall: the build lock and the compile say so while they run (01/12, a door proof refused as stalled).
+  check build-heartbeat bash scripts/test-build-heartbeat.sh
   # The gate's own cost, kept honest (change/gate-speed, 21/11): a NEW target dir is seeded from the
   # newest sibling for the same toolchain (a cold wa-host build measured 144 s, the same build seeded 61 s
   # / 64 s), and one heavy build runs at a time with a job cap. Both rows are seconds and self-contained:
