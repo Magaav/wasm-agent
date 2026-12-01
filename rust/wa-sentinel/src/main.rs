@@ -86,6 +86,12 @@ mod holders_tests;
 
 mod deploy_protocol;
 mod deploy_bootstrap;
+// The artifact row's door (Fable 30/11): sha only, bounded by the proven pin, the signed artifact, forward-only and
+// the node's own auto policy.
+mod deploy_proven;
+#[cfg(test)]
+#[path = "deploy_proven_tests.rs"]
+mod deploy_proven_tests;
 // One deploy, one report, written on disk before the installer starts and settled by whichever process
 // outlives it: the sentinel's wait on the child, the installer's own result file, or the watchdog.
 mod installer_outcome;
@@ -2074,7 +2080,7 @@ fn is_management_verb(verb: &str) -> bool {
 /// child deadline turns that deadlock into a kill. Kept as a named predicate so the next verb that
 /// stops the node has somewhere to be right, and `tests` below fail if it is forgotten.
 fn waits_for_idle(verb: &str) -> bool {
-    matches!(verb, "restart" | "spell" | "deploy" | "stop")
+    matches!(verb, "restart" | "spell" | "deploy" | "stop" | "deploy-proven")
 }
 
 /// Is this the installer? Compared by exact file name, because the `run` door has legitimate scripts whose
@@ -2352,6 +2358,7 @@ fn perform(request: &Value) -> Result<String> {
                 verb_deploy_script(&script, request["id"].as_str().unwrap_or(""), session, prompt, reason, &deploy_capture_path(), forced)
             }
         }
+        "deploy-proven" => deploy_proven::perform(request),
         "run" => {
             validate_run_continuation(request)?;
             let script = request.get("script").and_then(Value::as_str).unwrap_or("");
@@ -3177,7 +3184,7 @@ fn deploy_requests_in(dir: &Path) -> Result<Vec<PathBuf>> {
 /// The verbs `request` accepts - the same set `perform` knows how to carry out. It lives here, next to the
 /// parser, because `request` is what must refuse a verb it does not recognise: a request file whose only
 /// possible outcome is `unknown verb` is durable state created by a question.
-const REQUEST_VERBS: [&str; 7] = ["restart", "recover", "wake", "deploy", "run", "spell", "stop"];
+const REQUEST_VERBS: [&str; 8] = ["restart", "recover", "wake", "deploy", "run", "spell", "stop", "deploy-proven"];
 
 fn print_request_help() {
     println!("wa-sentinel request <verb> [options]");
@@ -3272,7 +3279,15 @@ fn request(args: &[String]) -> Result<()> {
         }
         if !args[index].starts_with("--") { bail!("request option must start with --; no request written"); }
         let key = args[index].trim_start_matches("--").to_string();
-        if !["reason","session","owner","prompt","script","file","expected-sha"].contains(&key.as_str()) {
+        // deploy-proven TAKES THE SHA AND NOTHING ELSE (Fable 30/11): no reason, owner, session or flag - the door's
+        // behaviour may not depend on anything a requester can word. Its reason is the sentinel's own (below).
+        if verb == "deploy-proven" && key != "sha" {
+            bail!("deploy-proven takes exactly --sha <full sha>, not {}; no request written", args[index]);
+        }
+        if verb != "deploy-proven" && key == "sha" {
+            bail!("--sha belongs to deploy-proven; no request written");
+        }
+        if !["reason","session","owner","prompt","script","file","expected-sha","sha"].contains(&key.as_str()) {
             bail!("unknown request option {}; no request written",args[index]);
         }
         if fields.contains_key(&key) { bail!("duplicate request option; no request written"); }
@@ -3281,6 +3296,15 @@ fn request(args: &[String]) -> Result<()> {
         index += 2;
     }
     if verb=="run"{validate_run_continuation(&Value::Object(fields.clone()))?;}
+    if verb == "deploy-proven" {
+        if dedupe_deploy || fields.contains_key("force") { bail!("deploy-proven takes exactly --sha <full sha>; no request written"); }
+        let sha = fields.get("sha").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+        if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("deploy-proven needs --sha <full 40-hex commit sha>; no request written");
+        }
+        fields.insert("sha".into(), json!(sha.clone()));
+        fields.insert("reason".into(), json!(format!("artifact row {}", &sha[..12])));
+    }
     // THE FORCE NEEDS ITS REASON, at the door: a request file whose only possible outcome is "refused for want of
     // a reason" is durable state created by a question (round-3 item 5).
     if fields.get("force").and_then(Value::as_bool)==Some(true) && verb!="deploy" {
@@ -3354,7 +3378,7 @@ fn request(args: &[String]) -> Result<()> {
     // still running), and the session's report fell through to the 900s watchdog instead of arriving with the
     // installer's own verdict. The record id and the request id are the same string on purpose: it is how a
     // result file, a queue step and a ledger record are known to be about one deploy.
-    if verb == "deploy" && !fields.contains_key("id") {
+    if (verb == "deploy" || verb == "deploy-proven") && !fields.contains_key("id") {
         fields.insert("id".into(), json!(stamp));
     }
     let path = sentinel_dir().join("requests").join(format!("{stamp}.json"));

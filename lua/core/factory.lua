@@ -203,6 +203,13 @@ end
 -- install, the installer's own --update, and the update verb - which can refuse where the installer would not.
 -- THE RELEASE LANE'S ARTIFACTS (scripts/factory-artifact.sh rows): the newest built or covered commit, the newest
 -- request still waiting, the newest failure. A ship publishes nothing since 30/11; this is where binaries come from.
+-- Where this node's install record is: WA_INSTALL_DIR, else ~/.local/bin (the live install). Read only.
+function M.install_dir()
+  local dir = os.getenv("WA_INSTALL_DIR")
+  if dir and dir ~= "" then return dir end
+  return (os.getenv("HOME") or ".") .. "/.local/bin"
+end
+
 function M.artifacts(text)
   local out = {}
   local state = {}
@@ -219,7 +226,17 @@ function M.artifacts(text)
         state[sha] = "uninstallable"
       elseif kind == "requested" then if state[sha] ~= "done" then state[sha] = "waiting"; out.waiting = { sha = sha, at = at } end
       elseif kind == "failed" then out.failed = { sha = sha, at = at, detail = detail }; state[sha] = "failed"
-      elseif kind == "skipped" then state[sha] = "skipped" end
+      elseif kind == "skipped" then state[sha] = "skipped"
+      -- THE ARTIFACT ROW'S DEPLOYS (Fable 30/11, option D): scripts/deploy-proven-trigger.sh writes one row per node:
+      -- "<node>: running in <s>s (artifact row -> running)" or "<node>: failed <why>". The newest ten are kept.
+      elseif kind == "deploy" then
+        local node, rest = detail:match("^([^:]+): (.*)$")
+        local seconds = rest and tonumber(rest:match("^running in (%d+)s"))
+        out.deploys = out.deploys or {}
+        out.deploys[#out.deploys + 1] = { sha = sha, at = at, node = node or "?", ok = seconds ~= nil, seconds = seconds,
+          why = seconds and nil or (rest or detail):gsub("^failed ", "") }
+        if #out.deploys > 10 then table.remove(out.deploys, 1) end
+      end
     end
   end
   if out.waiting and state[out.waiting.sha] ~= "waiting" then out.waiting = nil end
@@ -291,6 +308,16 @@ function M.collect(opts)
     if p then
       local r = M.run("git -C '" .. repo .. "' rev-list --count " .. p.sha .. "..origin/main")
       p.behind = r and r.code == 0 and tonumber((r.stdout or ""):match("%d+")) or nil
+      -- THIS NODE IS ASK (Fable 30/11): it is never sent a request; status says how far the newest proven build is ahead
+      -- of what it runs, read only from installed.txt and git.
+      local installed = (M.read(M.install_dir() .. "/installed.txt") or ""):match("commit=(%x+)")
+      if installed and #installed == 40 then
+        report.installed = { sha = installed }
+        if installed ~= p.sha then
+          local a = M.run("git -C '" .. repo .. "' rev-list --count " .. installed .. ".." .. p.sha)
+          report.installed.behind = a and a.code == 0 and tonumber((a.stdout or ""):match("%d+")) or nil
+        else report.installed.behind = 0 end
+      end
     end
   end
   if repo then
@@ -414,7 +441,24 @@ function M.render(report)
     if art.failed and (not art.published or art.failed.at > art.published.at) then
       parts[#parts + 1] = "FAILED " .. art.failed.sha:sub(1, 12) .. ": " .. tostring(art.failed.detail):sub(1, 60)
     end
-    out[#out + 1] = "artifact " .. table.concat(parts, "; ")
+    -- deploy: the artifact row -> canary running S, the last ten, and how far this (ask) node is behind the newest proven.
+    local d, parts2 = art.deploys, {}
+    if d and #d > 0 then
+      local last = d[#d]
+      parts2[#parts2 + 1] = last.ok
+        and string.format("%s %s running in %d s (artifact row -> running) %s", last.node, last.sha:sub(1, 12), last.seconds, ago(now, last.at))
+        or string.format("%s %s FAILED: %s %s", last.node, last.sha:sub(1, 12), tostring(last.why):sub(1, 60), ago(now, last.at))
+      local tens = {}
+      for _, row in ipairs(d) do tens[#tens + 1] = row.ok and (row.seconds .. "s") or "fail" end
+      parts2[#parts2 + 1] = "last " .. #d .. ": " .. table.concat(tens, " ")
+    else parts2[#parts2 + 1] = "no artifact has been deployed by its row yet" end
+    local inst = report.installed
+    if inst and art.published then
+      parts2[#parts2 + 1] = (inst.behind == 0) and ("this node runs the newest proven " .. art.published.sha:sub(1, 12))
+        or string.format("this node: proven %s is %s commit(s) ahead of installed (ask)", art.published.sha:sub(1, 12), tostring(inst.behind or "?"))
+    end
+    -- One screen (at most 12 lines): the deploy facts close the artifact line rather than opening a new one.
+    out[#out + 1] = "artifact " .. table.concat(parts, "; ") .. " | deploy: " .. table.concat(parts2, "; ")
   end
   local upd, ins = L.update or {}, L.install or {}
   local verb = upd.verb and (upd.verb.code == 0 and (", wa update " .. fmt(upd.verb.seconds) .. " s")

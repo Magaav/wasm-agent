@@ -185,6 +185,27 @@ check(select(2, factory.render(report):gsub('\n', '')) <= 12, 'still one screen'
 report.store = { watched = false }
 check(factory.render(report):find('live store not watched', 1, true), 'an unwatched store says so')
 
+-- THE ARTIFACT ROW'S DEPLOYS (Fable 30/11, option D): one row per node from scripts/deploy-proven-trigger.sh; status shows
+-- the newest (artifact row -> running), the last ten, and how far this ask node is behind the newest proven.
+do
+  local A = ('a'):rep(40)
+  local rows = { (NOW - 900) .. '\tbuilt\t' .. A .. '\tnode-x in 9s; installable by download: yes; code x' }
+  for i = 1, 11 do rows[#rows + 1] = (NOW - 800 + i) .. '\tdeploy\t' .. A .. '\tcanary: running in ' .. (40 + i) .. 's (artifact row -> running)' end
+  rows[#rows + 1] = (NOW - 60) .. '\tdeploy\t' .. A .. '\tcanary: failed /health did not report aaaaaaaaaaaa within 120s; rolled back to the previous build'
+  local art = factory.artifacts(table.concat(rows, '\n'))
+  check(art.deploys and #art.deploys == 10, 'the newest ten deploy rows are kept')
+  check(art.published and art.published.sha == A, 'a deploy row does not change what is published')
+  report.artifacts = art
+  report.installed = { sha = ('b'):rep(40), behind = 3 }
+  local text = factory.render(report)
+  check(text:find('canary aaaaaaaaaaaa FAILED: /health did not report', 1, true), 'the newest deploy failed, and says why:\n' .. text)
+  check(text:find('last 10: 43s 44s 45s 46s 47s 48s 49s 50s 51s fail', 1, true), 'the last ten, one word each:\n' .. text)
+  check(text:find('this node: proven aaaaaaaaaaaa is 3 commit(s) ahead of installed (ask)', 1, true), 'the ask node is told, not sent:\n' .. text)
+  report.installed = { sha = A, behind = 0 }
+  check(factory.render(report):find('this node runs the newest proven', 1, true), 'a node on the newest proven says so')
+  report.artifacts, report.installed = nil, nil
+end
+
 -- No checkout: the lane says how to name one instead of failing the whole screen.
 factory.repo = function() return nil end
 local bare = factory.collect({ data = '/scratch' })
