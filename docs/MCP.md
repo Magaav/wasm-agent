@@ -119,15 +119,19 @@ transcript works, and the answer carries `renamed_to` with the name to use from 
 
 A PEER THAT STOPS ANSWERING KEEPS ITS LAST CATALOGUE, marked offline with when it was last seen. Its names
 therefore stay listed (the refresh no longer deletes a node's tools when the node goes down), `wa mcp list`
-says `work (offline since 3 h ago): colmeio-cloud 2 tools`, and a call to one of its tools answers at once with
-ONE short true sentence - `work is offline since 3 h ago: mcp_colmeio-cloud_search did not run, nothing was
-sent.` - plus `The same connector is on <node>: <callable name>.` only when another peer that answers right now
-really holds that tool (`M.elsewhere`). No probe and no relay hold: the answer comes from `M.peer_state`, and
-nothing is dispatched. A mark older than `federation.RETRY` is rechecked once by `federation.recheck`, which
-asks two cheap facts and never the peer's catalogue - the roster this node holds, then the `/lookup` precheck
-that says whether the peer is attached - so a node that comes back is callable in the same turn (the call
-uses the tool name it already has), and a peer that is black-holed costs neither the relay's 20 s attach hold
-nor a catalogue question. The recheck is bounded by `federation.RECHECK_S` (1 s).
+says `work (offline since 3 h ago): colmeio-cloud 2 tools`, and a call to one of its tools answers at once
+with ONE short true sentence - `work is offline since 3 h ago: peer_work__mcp_colmeio_cloud_search did not
+run, nothing was sent.` - with the tool named by the callable name, never by the peer's own spelling (work's
+own tool is `mcp_colmeio-cloud_search`, which no surface prints or binds, so teaching it would send the
+reader after a name that does not exist; the answer's own `tool` field carries the same callable name). The
+sentence adds `The same connector is on <node>: <callable name>.` only when another peer that answers right
+now really holds that tool (`M.elsewhere`). No probe and no relay hold: the answer comes from
+`M.peer_state`, and nothing is dispatched. A mark older than `federation.RETRY` is rechecked once by
+`federation.recheck`, which asks two cheap facts and never the peer's catalogue - the roster this node
+holds, then the `/lookup` precheck that says whether the peer is attached - so a node that comes back is
+callable in the same turn (the call uses the tool name it already has), and a peer that is black-holed costs
+neither the relay's 20 s attach hold nor a catalogue question. The recheck is bounded by
+`federation.RECHECK_S` (1 s).
 
 A KEPT CATALOGUE EXPIRES: a node that leaves the roster (unbound or removed) drops out at the next refresh
 that could read a roster naming at least one peer (a read naming nobody removed nothing - that is a read

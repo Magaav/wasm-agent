@@ -1027,13 +1027,18 @@ function M.call(name, args)
     -- once, with the name to call there (`M.elsewhere`).
     local peer_name = tostring(peer.name)
     local also = M.elsewhere(peer, tool)
+    -- THE TOOL IS NAMED BY THE NAME THE CALLER CALLED - the advertised spelling everybody shares - and never
+    -- by the peer's own. This peer's own tool is `mcp_colmeio-cloud_search`; the name the model reads, calls
+    -- and copies into a spell is `peer_work__mcp_colmeio_cloud_search`, so naming the former would send it
+    -- looking for a second spelling that no surface prints. Old spellings resolve to this one before here.
+    local called_name = M.local_name(peer_name, tool.name)
     local sentence = string.format('%s is %s: %s did not run, nothing was sent.', peer_name, state.phrase,
-      tostring(tool.name))
+      called_name)
     if also then
       sentence = sentence .. ' The same connector is on ' .. also.peer .. ': ' .. also.local_name .. '.'
     end
     return { ok = false, effect = 'none', online = false, state = 'offline', since = state.since,
-      peer = peer_name, node_id = peer.node_id, tool = tostring(tool.name),
+      peer = peer_name, node_id = peer.node_id, tool = called_name,
       error = 'peer_offline:' .. peer_name, message = sentence, retryable = true,
       alternative = also and { peer = also.peer, tool = also.local_name } or nil }
   end

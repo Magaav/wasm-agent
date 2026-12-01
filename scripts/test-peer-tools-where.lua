@@ -182,9 +182,16 @@ check(json.encode(scripted):find('peer_offline:work',1,true)~=nil,
   'a script learns it in one call too: '..json.encode(scripted):sub(1,400))
 
 -- ---------------------------------------------------------------- ONE SHORT TRUE SENTENCE (change 3)
-check(tostring(offline.message)=='work is offline since 1 min ago: mcp_colmeio-cloud_search did not run, nothing was sent.',
-  'the offline answer is one sentence, with the peer, the age, the tool and that nothing was sent: '
+check(tostring(offline.message)=='work is offline since 1 min ago: peer_work__mcp_colmeio_cloud_search did not run, nothing was sent.',
+  'the offline answer is one sentence, with the peer, the age, the tool AS CALLED and that nothing was sent: '
   ..tostring(offline.message))
+-- ONE SPELLING EVERYWHERE: the peer's own tool name has a hyphen in it (mcp_colmeio-cloud_search); that is not a
+-- name any surface prints, binds or accepts, so the answer may not teach it. The name the model called is the
+-- only one in the words and in the machine fields.
+check(not json.encode(offline):find('mcp_colmeio-cloud_search',1,true),
+  'the peer\'s own hyphenated spelling appears nowhere in the answer: '..json.encode(offline))
+check(offline.tool=='peer_work__mcp_colmeio_cloud_search','and the answer\'s own tool field is that same name: '
+  ..tostring(offline.tool))
 check(offline.headline==nil and offline.next==nil,'and it is said ONCE: no headline, no next: '..json.encode(offline))
 check(not tostring(offline.message):find('Do not look for',1,true),'and nothing false about other nodes')
 check(select(2,tostring(offline.message):gsub('%.',''))==1,'one sentence: exactly one full stop, at the end: '
