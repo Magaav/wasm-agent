@@ -950,7 +950,7 @@ try {
     for (let i = 0; i < 90 && qJson(['status']).verdict !== 'free'; i++) await new Promise(r => setTimeout(r, 1000));
     git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
     const runs = path.join(WORK, 'stub-ship-runs');
-    branch('change/stub-ship', 'scripts/ship-check.sh', '#!/usr/bin/env bash\nif [ "${1:-}" = --plan ]; then echo "plan full"; exit 0; fi\necho "$PWD" >> "${STUB_SHIP_RUNS:-/dev/null}"; echo "stub ship-check green"; exit 0\n');
+    branch('change/stub-ship', 'scripts/ship-check.sh', '#!/usr/bin/env bash\nif [ "${1:-}" = --plan ]; then echo "plan ${STUB_PLAN:-full}"; exit 0; fi\necho "$PWD" >> "${STUB_SHIP_RUNS:-/dev/null}"\ncase "$PWD" in *offlease-tree) ;; *) [ "${STUB_SLOW_ON_LEASE:-0}" = 1 ] && sleep 60 ;; esac\necho "stub ship-check green"; exit 0\n');
     const stub = q(['land', '--branch', 'change/stub-ship', '--owner', SESSION, '--checks', 'echo fixture-checks-ran']);
     check('(the fixture lands its stub ship check)', stub.status === 0, stub.stdout + stub.stderr);
     git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
@@ -962,7 +962,20 @@ try {
     const ran = fs.existsSync(runs) ? fs.readFileSync(runs, 'utf8').trim().split('\n') : [];
     check('...in the off-lease tree, once', ran.length === 1 && /wa-factory\/offlease-tree$/.test(ran[0]), JSON.stringify(ran));
     check('...and lands on that proof with no retest under the lease', ship.status === 0 && /retest skipped|already proven/.test(out) && !/retest required/.test(out), out);
-    check('...the proof is a record', qJson(['history', '--limit', '40']).some(e => e.action === 'offlease-proven' && /^change\/whole-suite /.test(e.detail || '')));
+    check('...the proof is a record (json)', qJson(['history', '--limit', '40']).some(e => { try { const f = JSON.parse(e.detail); return e.action === 'offlease-proven' && f.branch === 'change/whole-suite' && f.merged && f.digest; } catch { return false; } }));
+    check('status names the off-lease tree and the unaccounted paths', /offlease: waiting \d+, oldest \d+ s, last proof \d+ s; unaccounted paths \(24 h\): \d+/.test(q(['status']).stdout), q(['status']).stdout);
+
+    // A NARROW SHIP SLOWER THAN THE BOUND IS NEVER A DEAD END (Fable 01/12): stopped on the lease, it is proven off
+    // the lease and re-enters; with main unmoved it then lands on that proof, no second on-lease run.
+    git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+    const runs2 = path.join(WORK, 'stub-ship-runs-2');
+    branch('change/slow-narrow', 'scripts/slow-narrow.sh', 'echo slow\n');
+    const slowShip = q(['land', '--branch', 'change/slow-narrow', '--owner', SESSION], {env: {STUB_SHIP_RUNS: runs2, STUB_PLAN: 'narrow 1 row(s)', STUB_SLOW_ON_LEASE: '1', WA_LANDING_CHECKS_BOUND: '2'}});
+    const o2 = slowShip.stdout + slowShip.stderr;
+    const ran2 = fs.existsSync(runs2) ? fs.readFileSync(runs2, 'utf8').trim().split('\n') : [];
+    check('a narrow ship stopped at the bound is proven off the lease and lands', slowShip.status === 0 && /checks_overrun/.test(o2) && /ran past the holder bound on the lease/.test(o2), o2);
+    check('...one on-lease run (stopped), one off-lease run, nothing after', ran2.length === 2 && !/offlease-tree$/.test(ran2[0]) && /offlease-tree$/.test(ran2[1]), JSON.stringify(ran2));
+    check('...and it is on main', spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:scripts/slow-narrow.sh']).status === 0);
   }
   // A GATE THAT CANNOT BE RUN IS UNKNOWN, NOT A DRIFTING PIN (28/11). The gate is executed from the CANONICAL
 // checkout (landing-queue.mjs runs `bash <canonical>/scripts/landing-component-gate.sh`), so the case is a

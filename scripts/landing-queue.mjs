@@ -222,6 +222,11 @@ function commandStatus(options) {
   lines.push(holder
     ? `holder #${holder.id} ${holder.owner} (${holder.owner_source}) on ${holder.branch}${holder.kind === 'deploy' ? ' [deploy: pinning a build commit]' : ''}, held ${age(holder.started_at)}${holder.lease_held ? '' : ' [LEASE NOT HELD - reclaimable]'}, expires in ${Math.max(0, (holder.expires_at || 0) - now())}s`
     : 'free: nobody holds the canonical checkout');
+  {
+    const items = path.join(gitOk(canonical, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim(), 'wa-factory');
+    const off = offLeaseStatus(db, items);
+    lines.push(`offlease: waiting ${off.waiting}, oldest ${off.oldest} s, last proof ${off.lastSeconds === null ? 'none' : `${off.lastSeconds} s`}; unaccounted paths (24 h): ${off.unaccounted.length}${off.unaccounted.length ? ` (${off.unaccounted.slice(0, 5).join(', ')}${off.unaccounted.length > 5 ? ', ...' : ''})` : ''}`);
+  }
   if (waiting.length) {
     lines.push(`waiting ${waiting.length}: ` + waiting.map((row, i) => `#${i + 1} #${row.id} ${row.owner} (${row.branch}, ${age(row.created_at)})`).join(', '));
   }
@@ -1228,22 +1233,53 @@ export function offLeaseProvenFor(db, branch, tip) {
   if (!tip) return null;
   const rows = db.prepare("SELECT detail FROM log WHERE action='offlease-proven' ORDER BY id DESC LIMIT 200").all();
   for (const row of rows) {
-    const [b, t, merged] = String(row.detail).split(' ');
-    if (b === branch && t === tip && merged) return merged;
+    let fact = null; try { fact = JSON.parse(row.detail); } catch { continue; }
+    if (fact && fact.branch === branch && fact.tip === tip && fact.merged) return fact.merged;
   }
   return null;
 }
 
+// Who is waiting for the off-lease tree, as files (one per waiting pid), so status can say "waiting N, oldest S s".
+const offleaseWaitDir = items => path.join(items, 'offlease-waiters');
+export function offLeaseStatus(db, items) {
+  const dir = offleaseWaitDir(items);
+  let waiting = 0, oldest = 0;
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      const pid = Number(name.replace(/\.json$/, ''));
+      try { process.kill(pid, 0); } catch { continue; }
+      const w = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+      waiting++; oldest = Math.max(oldest, now() - Number(w.since || now()));
+    }
+  } catch {}
+  const last = db.prepare("SELECT detail FROM log WHERE action='offlease-proven' ORDER BY id DESC LIMIT 1").get();
+  let lastSeconds = null; try { lastSeconds = last ? JSON.parse(last.detail).seconds : null; } catch {}
+  // Unaccounted paths: what ship-check named "the whole suite" in the last 24 h (items/unaccounted.tsv).
+  const paths = new Set();
+  try {
+    for (const line of fs.readFileSync(path.join(items, 'unaccounted.tsv'), 'utf8').split('\n')) {
+      const [at, p] = line.split('\t'); if (p && now() - Number(at) < 86400) paths.add(p);
+    }
+  } catch {}
+  return {waiting, oldest, lastSeconds, unaccounted: [...paths]};
+}
+
 async function offLeaseProof(options, {canonical, dir, db, owner}) {
   if (!options.ship || options.dryRun || process.env.WA_LANDING_OFFLEASE === '0') return {action: 'skipped'};
+  // forced: a ship stopped at the holder's bound comes back here (Fable 01/12): nothing slower than the bound runs on
+  // the lease, and nothing is unlandable - it is proven off the lease whatever its plan says.
+  const forced = Boolean(options.offLeaseForced);
   const tip = resolveCommit(canonical, options.branch);
   if (!tip) return {action: 'skipped'};
-  if (offLeaseProvenFor(db, options.branch, tip)) { say(`off the lease: ${options.branch}@${tip.slice(0, 12)} is already proven`); return {action: 'proven-before'}; }
+  if (!forced && offLeaseProvenFor(db, options.branch, tip)) { say(`off the lease: ${options.branch}@${tip.slice(0, 12)} is already proven`); return {action: 'proven-before'}; }
   const items = path.join(gitOk(canonical, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim(), 'wa-factory');
   fs.mkdirSync(path.join(items, 'leases'), {recursive: true});
   const tree = path.join(items, 'offlease-tree');
-  // One at a time: a second whole-suite candidate waits here, off the queue, not in it.
-  holdLease(items, 'offlease-tree', {busyMs: 4 * 3600 * 1000});
+  // One at a time: a second whole-suite candidate waits here, off the queue, not in it - and says so (offLeaseStatus).
+  fs.mkdirSync(offleaseWaitDir(items), {recursive: true});
+  const waitFile = path.join(offleaseWaitDir(items), `${process.pid}.json`);
+  fs.writeFileSync(waitFile, JSON.stringify({since: now(), branch: options.branch}));
+  try { holdLease(items, 'offlease-tree', {busyMs: 4 * 3600 * 1000}); } finally { fs.rmSync(waitFile, {force: true}); }
   try {
     spawnSync('git', ['-C', canonical, 'fetch', '-q', 'origin', 'main'], {encoding: 'utf8'});
     const base = resolveCommit(canonical, 'origin/main');
@@ -1257,23 +1293,36 @@ async function offLeaseProof(options, {canonical, dir, db, owner}) {
     const merge = git('-c', 'user.name=Victor', '-c', 'user.email=vic.scar@gmail.com', 'merge', '--no-ff', '--no-edit', '-q', tip);
     if (merge.status !== 0) { git('merge', '--abort'); return {action: 'skipped', why: 'does not merge (the queue will say so)'}; }
     const merged = git('rev-parse', 'HEAD').stdout.trim();
+    // A FIXED DIR IS PINNED BEFORE IT IS TRUSTED (law 4, Fable 01/12): clean, HEAD read back, and what it serves
+    // recorded in the worktree's OWN git dir (never in the tree, which must read clean).
+    const serves = path.join(git('rev-parse', '--absolute-git-dir').stdout.trim(), 'wa-serves');
+    fs.writeFileSync(serves, `${merged}\n`);
+    const pinned = () => git('rev-parse', 'HEAD').stdout.trim() === merged && git('status', '--porcelain', '--untracked-files=no').stdout.trim() === ''
+      && fs.readFileSync(serves, 'utf8').trim() === merged;
+    if (!pinned()) return {action: 'unknown', why: 'the off-lease tree did not read back as the merge it was set to'};
     const env = {...checksEnvironment(canonical), WA_SHIP_BASE: base};
     const plan = spawnSync('bash', ['scripts/ship-check.sh', '--plan'], {cwd: tree, encoding: 'utf8', env});
     const planLine = String(plan.stdout || '').split('\n').find(l => l.startsWith('plan ')) || '';
-    if (!planLine.startsWith('plan full')) { say(`off the lease: ${options.branch} ${planLine || 'has no plan'} - it runs on the lease`); return {action: 'narrow', plan: planLine}; }
-    say(`off the lease: ${options.branch}@${tip.slice(0, 12)} reaches the WHOLE suite; running it on ${merged.slice(0, 12)} (origin/main ${base.slice(0, 12)} + the branch) in ${tree}, before it queues`);
+    if (!forced && !planLine.startsWith('plan full')) { say(`off the lease: ${options.branch} ${planLine || 'has no plan'} - it runs on the lease`); return {action: 'narrow', plan: planLine}; }
+    say(`off the lease: ${options.branch}@${tip.slice(0, 12)} ${forced ? 'ran past the holder bound on the lease' : 'reaches the WHOLE suite'}; running it on ${merged.slice(0, 12)} (origin/main ${base.slice(0, 12)} + the branch) in ${tree}, before it queues`);
     const started = Date.now();
     const log = path.join(dir, `offlease-${tip.slice(0, 12)}.log`);
     const captured = await captureCommand({cwd: tree, command: `nice -n 10 ${SHIP_CHECK}`, env, log});
     const took = Math.round((Date.now() - started) / 1000);
+    // A proof is for the tree that was checked: one that no longer reads back as the merge is unknown, not green.
+    if (captured.code === 0 && !pinned()) {
+      say(`off the lease: green, but the tree no longer reads back as ${merged.slice(0, 12)} - unknown, no proof recorded; the landing runs its own checks`);
+      return {action: 'unknown', why: 'tree moved under the run'};
+    }
     if (captured.code === 0) {
-      recordProof(db, {digest: treeDigest(canonical, merged).retest, tree: merged, by: owner.id, command: SHIP_CHECK, log: `offlease ${log}; exit 0 in ${took}s`});
-      logRow(db, 0, 'offlease-proven', `${options.branch} ${tip} ${merged}`);
+      const digestRetest = treeDigest(canonical, merged).retest;
+      recordProof(db, {digest: digestRetest, tree: merged, by: owner.id, command: SHIP_CHECK, log: `offlease ${log}; exit 0 in ${took}s`});
+      logRow(db, 0, 'offlease-proven', JSON.stringify({branch: options.branch, tip, merged, digest: digestRetest, seconds: took, forced}));
       say(`off the lease: green in ${took}s; queuing with proof ${merged.slice(0, 12)}`);
       return {action: 'proven', merged, seconds: took};
     }
     if (captured.code === 1) {
-      logRow(db, 0, 'offlease-refused', `${options.branch} ${tip} ${merged} exit 1 in ${took}s; log ${log}`);
+      logRow(db, 0, 'offlease-refused', JSON.stringify({branch: options.branch, tip, merged, exit: 1, seconds: took, log}));
       throw new QueueError(`checks_failed: off the lease, ${SHIP_CHECK} on ${merged.slice(0, 12)} (origin/main ${base.slice(0, 12)} + ${options.branch}) found a failure this branch adds (${took}s). Nothing was queued, merged or pushed. Log ${log}`, 75, 'checks_failed');
     }
     say(`off the lease: ${SHIP_CHECK} exited ${captured.code} (the machine, not the code); the landing runs its own checks`);
@@ -2002,9 +2051,17 @@ async function main() {
     // held by a run that is slower than the train; a second overrun is the refusal it reports.
     try { result = await commandLand(options); }
     catch (error) {
-      if (!(error instanceof QueueError) || error.code !== 'checks_overrun' || !options.ship || options.reentered) throw error;
-      say(`${error.message.split('\n')[0]}\n  re-entering the queue behind the rows waiting (once)`);
-      result = await commandLand({...options, reentered: true, checks: undefined});
+      if (!(error instanceof QueueError) || error.code !== 'checks_overrun' || !options.ship) throw error;
+      // THROUGH THE OFF-LEASE PROOF, not at the tail for another on-lease run (Fable 01/12): an honest 717 s ship under
+      // a 600 s bound would otherwise be stopped forever. Off the lease it has no bound; under the lease it then needs
+      // only what moved since its proof. Three rounds at most - each one a green proof - before it says so.
+      let attempt = 1, last = error;
+      for (;;) {
+        if (attempt > 3) throw new QueueError(`checks_overrun: stopped at the holder bound ${attempt} times even after green off-lease proofs - main moves faster than this branch's retest; ${last.message.split('\n')[0]}`, 75, 'checks_overrun');
+        say(`${last.message.split('\n')[0]}\n  proving it off the lease, then re-entering the queue (round ${attempt})`);
+        try { result = await commandLand({...options, checks: undefined, offLeaseForced: true}); break; }
+        catch (again) { if (!(again instanceof QueueError) || again.code !== 'checks_overrun') throw again; last = again; attempt++; }
+      }
     }
   }
   else if (command === 'preflight') result = await commandPreflight(options);

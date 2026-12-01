@@ -52,7 +52,10 @@ else
 fi
 case $rc in
   0) grep -v '^#' "$work/required" | grep -vx '\*' > "$work/rows" || true ;;
-  3) full=1; say "an unaccounted change: every row and check runs ($(grep -v '^#' "$work/required" | head -1))" ;;
+  3) full=1; say "an unaccounted change: every row and check runs ($(grep -v '^#' "$work/required" | head -1))"
+     # Each path that made it the whole suite, recorded (the queue's status counts them: the goal is 0).
+     grep -h '^# WHOLE SUITE: ' "$work/required" "$work/required.err" 2>/dev/null | sed 's/^# WHOLE SUITE: \([^:]*\):.*/\1/' | sort -u \
+       | while IFS= read -r p; do printf '%s\t%s\n' "$(date -u +%s)" "$p"; done >> "$items/unaccounted.tsv" ;;
   *) full=1; say "required-rows exit $rc ($(head -1 "$work/required.err")): every row and check runs" ;;
 esac
 # Every fast.sh here runs under the no-progress watchdog (scripts/no-progress-watchdog.sh, WA_STALL_S): a run whose
