@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# scripts/lib/low-priority.sh (Fable 01/12): nice 19 + idle IO + 4 jobs, the pid kept; every launcher beside the lease uses it.
+set -uo pipefail
+here="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+fail=0; ok() { echo "ok - $1"; }; bad() { echo "FAIL $1"; fail=1; }
+dry=$(env -u CARGO_BUILD_JOBS -u WA_FAST_JOBS WA_LOW_PRIORITY_DRY=1 bash "$here/scripts/lib/low-priority.sh" true)
+printf '%s' "$dry" | grep -q '^nice -n 19' && ok "nice 19" || bad "no nice 19: $dry"
+command -v ionice >/dev/null 2>&1 && { printf '%s' "$dry" | grep -q 'ionice -c3' && ok "idle IO" || bad "no ionice -c3: $dry"; }
+printf '%s' "$dry" | grep -q 'CARGO_BUILD_JOBS=4 WA_FAST_JOBS=4' && ok "builds and runners capped at 4" || bad "caps: $dry"
+dry2=$(env -u WA_COMPONENT_BUILD_ROOT WA_LOW_PRIORITY_DRY=1 bash "$here/scripts/lib/low-priority.sh" true)
+printf '%s' "$dry2" | grep -q 'WA_COMPONENT_BUILD_ROOT=.*-background ' && ok "components build in a root the lease does not lock" || bad "component root: $dry2"
+dry3=$(env -u WA_SHIP_BASE_NAME WA_LOW_PRIORITY_DRY=1 bash "$here/scripts/lib/low-priority.sh" true)
+printf '%s' "$dry3" | grep -q 'WA_SHIP_BASE_NAME=ship-base-background$' && ok "red rows re-run on main in a base tree the lease does not lock" || bad "base tree: $dry3"
+grep -q 'base_tree="$items/$base_name"' "$here/scripts/ship-check.sh" && ok "ship-check takes its base tree and lock by that name" || bad "ship-check base name"
+n=$(env -u CARGO_BUILD_JOBS bash "$here/scripts/lib/low-priority.sh" bash -c 'echo "$CARGO_BUILD_JOBS $(ps -o ni= -p $$)"')
+[ "$(echo $n)" = "4 19" ] && ok "the command runs at nice 19 with 4 jobs" || bad "ran as: $n"
+bash "$here/scripts/lib/low-priority.sh" bash -c 'sleep 1; :' & p=$!; sleep 0.3
+case "$(ps -o args= -p $p)" in "bash -c sleep 1; :") ok "exec: the launcher's pid is the command's own" ;; *) bad "pid $p is $(ps -o args= -p $p)" ;; esac
+wait $p
+c=$(grep -c 'lib/low-priority.sh" bash "$M/' "$here/scripts/mission.sh"); [ "$c" = 3 ] && ok "mission.sh start (both) and amend launch low" || bad "mission.sh launches low: $c of 3"
+c=$(grep -c 'LOW_CMD(SHIP_CHECK)' "$here/scripts/landing-queue.mjs"); [ "$c" = 2 ] && grep -q 'bash scripts/lib/low-priority.sh ${command}; else nice -n 19 ionice -c3' "$here/scripts/landing-queue.mjs" && ok "the off-lease and door proofs run low (nice 19 + idle IO where the tree has no wrapper)" || bad "proofs low: $c of 2"
+exit $fail

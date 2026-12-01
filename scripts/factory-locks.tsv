@@ -1,0 +1,38 @@
+name	file	token	path	takers	longest_hold_s	rule
+landing-lease	scripts/landing-queue.mjs	holdLease(dir, lease)	<git dir>/wa-landing-queue (sqlite lease)	lease path (the granted lander)	1800	lease-only
+offlease-slot	scripts/landing-queue.mjs	tryLease(items, lease)	<git dir>/wa-factory offlease-tree, offlease-tree-2 (sqlite lease)	off-lease proofs (low-priority.sh)	3600	low-only: the lease path never takes it
+door-wait-helper	scripts/landing-queue.mjs	function waitLeaseSync(	(the polling wait every door lease goes through)	door, door proof	3600	shared, bounded 3600 s (door_busy)
+door-wait-helper	scripts/landing-queue.mjs	tryLease(items, uuid)	(the poll inside waitLeaseSync)	door, door proof	3600	shared, bounded 3600 s (door_busy)
+door-proof-tree	scripts/landing-queue.mjs	waitLeaseSync(items, 'door-proof-tree'	<git dir>/wa-factory/door-proof-tree (sqlite lease)	door proofs (low-priority.sh)	3600	low-only: the lease path never takes it
+static-tree	scripts/landing-queue.mjs	waitLeaseSync(items, 'static-tree'	<git dir>/wa-factory/static-tree (sqlite lease)	the static door (seconds of static checks; no proof runs under it)	120	shared, bounded 3600 s (door_busy)
+gate-lane	scripts/gate-lane.mjs	holdLease(dir, lease)	<lane dir> (sqlite lease, capacity N)	gate-lane callers (merge lane, disk floor) - not the landing queue	3600	shared, bounded by the lane queue; not on the landing path
+merge-lane-tree	scripts/merge-lane.mjs	holdReuseLock(	<git dir>/wa-merge-lane-tree.lock	merge lane (delivery trigger) - not the landing queue	3600	shared, bounded; not on the landing path
+build-host	scripts/lib/build-target.sh	flock -o -w "${WA_BUILD_HOST_LOCK_WAIT	<build root>/build.lock	lease builds; low-priority.sh and background-lane.sh announce it held and never queue on it	3600	lease-only: everything under low-priority.sh / background-lane.sh skips it (WA_BUILD_HOST_LOCK_HELD=1)
+build-target	scripts/lib/build-target.sh	.wa-build.lock	<build root>/target/<tree>/.wa-build.lock	the builds of that one tree	1800	per-tree: one tree, one owner
+build-target	scripts/lib/build-target.sh	flock -w "${WA_BUILD_LOCK_WAIT	<build root>/target/<tree>/.wa-build.lock	the builds of that one tree	1800	per-tree: one tree, one owner
+component-src	scripts/build-components.sh	.src.lock	<component build root>/.src.lock	every component build	1200	split: <root>-background for everything under low-priority.sh and background-lane.sh
+ship-base	scripts/ship-check.sh	$base_name.lock	<git dir>/wa-factory/ship-base.lock	ship-check red-row confirmation	1800	split: ship-base-background for everything under low-priority.sh
+suite	scripts/main-health.sh	-o "$lock"	~/Work/missions/.suite.lock	health, worker preflight, nightly, drive	7200	whole-suite runs only (shared among low work; a narrow ship-check refuses to run under it; the lease path never takes it)
+suite	scripts/preflight.sh	$LOCK	~/Work/missions/.suite.lock	worker preflight	7200	whole-suite runs only (shared among low work; a narrow ship-check refuses to run under it; the lease path never takes it)
+suite	factory/nightly-suite.sh	"$lock"	~/Work/missions/.suite.lock	nightly suite	7200	whole-suite runs only (shared among low work; a narrow ship-check refuses to run under it; the lease path never takes it)
+suite	scripts/drive.sh	"$suite_lock"	~/Work/missions/.suite.lock	drive (legacy landings)	7200	whole-suite runs only (shared among low work; a narrow ship-check refuses to run under it; the lease path never takes it)
+drive	scripts/drive.sh	9>"$lock"	~/Work/missions/.drive.lock	one drive.sh	-	single-run: -n, never waited on
+drive	scripts/drive.sh	flock -n 9	~/Work/missions/.drive.lock	one drive.sh	-	single-run: -n, never waited on
+health-tree	scripts/main-health.sh	tree.lock	<health root>/tree.lock	one health measurement	7200	single-run: health only
+health-tree	scripts/main-health.sh	flock 7	<health root>/tree.lock	one health measurement	7200	single-run: health only
+health	scripts/factory-health.sh	health.lock	<git dir>/wa-factory/health.lock	factory health	7200	single-run: health only
+health	scripts/factory-health.sh	flock -n 9	<git dir>/wa-factory/health.lock	factory health	7200	single-run: health only
+health	scripts/factory-health.sh	flock -w "${WA_HEALTH_WAIT	<git dir>/wa-factory/health.lock	the one waiting health run	7200	single-run: health only
+health-wait	scripts/factory-health.sh	flock -n 8	<git dir>/wa-factory/health.wait	the one waiting health run	-	single-run: -n
+health-wait	scripts/factory-health.sh	flock -u 8	<git dir>/wa-factory/health.wait	the one waiting health run	-	single-run: -n
+artifact	scripts/factory-artifact.sh	artifact.lock	<git dir>/wa-factory/artifact.lock	release artifact build	3600	single-run: -n
+release-lane	factory/release-lane.sh	release-lane.lock	<items>/release-lane.lock	release lane	3600	single-run: -n
+snapshot	factory/reboot-snapshot.sh	.snapshot.lock	<out>/.snapshot.lock	reboot snapshot	60	single-run: -n
+main-binary	factory/lib/main-binary.sh	.build.lock	<target>/.build.lock	health build of main	1800	single-run: -n
+main-binary	factory/lib/main-binary.sh	flock -n 8	<target>/.build.lock	health build of main	1800	single-run: -n
+main-binary	factory/lib/main-binary.sh	flock -n 9	<dir>/.build.lock	health supervisor build	1800	single-run: -n
+mission-start	scripts/mission.sh	flock -n 9	<mission>/start.flock	one mission start/amend/clean	30	per-mission: -n
+mission-start	scripts/mission.sh	(flock -n on $LOCK)	<mission>/start.flock	one mission start/amend/clean (its refusal message)	30	per-mission: -n
+fast-run	scripts/fast.sh	"$stale/lock"	<scratch>/wa-fast-*/lock	one fast.sh run (reclaim probe)	-	per-run: -n
+fast-run	scripts/fast.sh	"$work/lock"	<scratch>/wa-fast-*/lock	one fast.sh run	-	per-run: -n
+fast-run	scripts/fast.sh	flock -n 8	<scratch>/wa-fast-*/lock	one fast.sh run	-	per-run: -n

@@ -24,14 +24,43 @@ use ureq::unversioned::transport::{
 };
 use ureq::Error;
 
+/// Which budget ended a read, so a timeout can say WHICH bound fired instead of leaving ureq's bare phase
+/// words ("timeout: receive body") to be read as "the provider died" (mission
+/// body-timeout-never-ends-a-run, item 1: law 6, tools tell the truth).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bound {
+    /// The silence between two body reads: the stream stopped talking.
+    Idle,
+    /// The whole request's own deadline.
+    Total,
+    /// ureq's own phase deadline before the headers arrived (connect, TLS, response).
+    Phase,
+}
+
+/// A duration as a reader reads it: milliseconds under a second, seconds above it.
+fn span_text(span: Duration) -> String {
+    let ms = span.as_millis();
+    if ms < 1000 { format!("{ms} ms") }
+    else if ms % 1000 == 0 { format!("{} s", ms / 1000) }
+    else { format!("{:.1} s", span.as_secs_f64()) }
+}
+
 /// ureq 3 also considers the preceding response-header deadline during body
 /// reads. Once headers arrive, SSE instead needs an idle-read limit and the
 /// caller's overall deadline; a talking stream must not die at 120 seconds.
 #[derive(Clone, Debug)]
 pub struct StreamControl {
     headers_received: Arc<AtomicBool>,
+    started: std::time::Instant,
     deadline: std::time::Instant,
     idle: Duration,
+    /// The whole request's own deadline - never a cap on the body of a stream that is still talking.
+    total: Duration,
+    /// Who set that deadline, named: the caller's own seconds, or a subagent's remaining budget.
+    owner: Arc<str>,
+    /// Which bound the last failed read hit, and how long the request had been running then. Written on a
+    /// failure path only and read only by explain, so a healthy read never touches it.
+    fired: Arc<std::sync::Mutex<Option<(Bound, Duration)>>>,
 }
 
 impl StreamControl {
@@ -39,16 +68,40 @@ impl StreamControl {
         self.headers_received.store(true, Ordering::SeqCst);
     }
 
-    fn read_budget(&self, timeout: NextTimeout) -> (Option<Duration>, ureq::Timeout) {
+    fn note(&self, bound: Bound) {
+        if let Ok(mut slot) = self.fired.lock() {
+            if slot.is_none() { *slot = Some((bound, self.started.elapsed())); }
+        }
+    }
+
+    /// ureq's own words name the PHASE; this names the BOUND that fired, how long it waited and who set the
+    /// request's own total. The token provider_body_stalled is one a retry classifier can match, the way
+    /// provider_stalled already is for a response that never arrived - so a reader, a log line and the retry
+    /// predicate all read the same fact.
+    pub fn explain(&self, text: String) -> String {
+        let fired = self.fired.lock().ok().and_then(|slot| *slot);
+        match fired {
+            Some((Bound::Idle, elapsed)) => format!(
+                "{text} (provider_body_stalled: no bytes for {}, the idle bound, after {} of the request; \
+                 the request is bounded by a total of {} from {}, and nothing that was cut off was executed)",
+                span_text(self.idle), span_text(elapsed), span_text(self.total), self.owner),
+            Some((Bound::Total, elapsed)) => format!(
+                "{text} (the request's own deadline of {} from {} expired after {})",
+                span_text(self.total), self.owner, span_text(elapsed)),
+            Some((Bound::Phase, _)) | None => text,
+        }
+    }
+
+    fn read_budget(&self, timeout: NextTimeout) -> (Option<Duration>, ureq::Timeout, Bound) {
         let remaining = self.deadline.saturating_duration_since(std::time::Instant::now());
         if self.headers_received.load(Ordering::SeqCst) {
-            if remaining <= self.idle { (Some(remaining), ureq::Timeout::Global) }
-            else { (Some(self.idle), ureq::Timeout::RecvBody) }
+            if remaining <= self.idle { (Some(remaining), ureq::Timeout::Global, Bound::Total) }
+            else { (Some(self.idle), ureq::Timeout::RecvBody, Bound::Idle) }
         } else {
             let phase = timeout.not_zero().map(|value| *value);
             if phase.is_none_or(|value| remaining <= value) {
-                (Some(remaining), ureq::Timeout::Global)
-            } else { (phase, timeout.reason) }
+                (Some(remaining), ureq::Timeout::Global, Bound::Total)
+            } else { (phase, timeout.reason, Bound::Phase) }
         }
     }
 }
@@ -153,8 +206,8 @@ impl Transport for ShutdownTcpTransport {
         // re-check the cancellation flag. A slice timeout is a POLL, not a failure:
         // the read is retried, so a long healthy pause before the first token is not
         // cut short, and the request's own budget still bounds the whole wait.
-        let (budget, reason) = self.stream_control.as_ref().map(|control| control.read_budget(timeout))
-            .unwrap_or_else(|| (timeout.not_zero().map(|value| *value), timeout.reason));
+        let (budget, reason, bound) = self.stream_control.as_ref().map(|control| control.read_budget(timeout))
+            .unwrap_or_else(|| (timeout.not_zero().map(|value| *value), timeout.reason, Bound::Phase));
         let started = std::time::Instant::now();
         // A phase with NO budget of its own (ureq passes none during a TLS handshake, and none for a
         // caller that configured no timeout): one read on the socket's own timeout, exactly as ureq's
@@ -186,6 +239,9 @@ impl Transport for ShutdownTcpTransport {
                 Some(total) => {
                     let elapsed = started.elapsed();
                     if elapsed >= total {
+                        // Which bound fired travels with the error out to the host, which names it in the
+                        // failure text: a body stall and the request's own deadline are different facts.
+                        if let Some(control) = &self.stream_control { control.note(bound); }
                         return Err(Error::Timeout(reason));
                     }
                     (total - elapsed).min(slice)
@@ -309,13 +365,22 @@ pub fn agent(config: Config) -> ureq::Agent {
 /// 500 ms. A stream's body is bounded by THIS transport instead - `idle` per read once the headers are in, and
 /// `total` as the whole request's deadline (StreamControl::read_budget) - so the builder's body total is
 /// removed here, whatever the caller set, and a caller cannot hand one in by mistake.
-pub fn stream_agent(config: ureq::config::ConfigBuilder<ureq::typestate::AgentScope>, idle: Duration, total: Duration)
-    -> (ureq::Agent, StreamControl) {
+pub fn stream_agent(
+    config: ureq::config::ConfigBuilder<ureq::typestate::AgentScope>,
+    idle: Duration,
+    total: Duration,
+    owner: impl Into<Arc<str>>,
+) -> (ureq::Agent, StreamControl) {
     let config = config.timeout_recv_body(None).build();
+    let started = std::time::Instant::now();
     let control = StreamControl {
         headers_received: Arc::new(AtomicBool::new(false)),
-        deadline: std::time::Instant::now() + total,
+        started,
+        deadline: started + total,
         idle,
+        total,
+        owner: owner.into(),
+        fired: Arc::new(std::sync::Mutex::new(None)),
     };
     let chain = ConnectProxyConnector::default()
         .chain(ShutdownTcpConnector { stream_control: Some(control.clone()) })
@@ -362,7 +427,7 @@ mod streaming_timeout_tests {
     #[test]
     fn healthy_stream_outlives_header_timeout() {
         let (url, worker) = server(Duration::ZERO, Duration::from_millis(100), 12);
-        let (agent, control) = stream_agent(config(), Duration::from_millis(500), Duration::from_secs(5));
+        let (agent, control) = stream_agent(config(), Duration::from_millis(500), Duration::from_secs(5), "test body");
         let response = agent.get(&url).call().unwrap();
         control.received_headers();
         let mut body = String::new();
@@ -379,7 +444,7 @@ mod streaming_timeout_tests {
     #[test]
     fn without_the_marker_a_silent_body_has_no_idle_bound() {
         let (url, worker) = server(Duration::ZERO, Duration::from_millis(800), 1);
-        let (agent, _control) = stream_agent(config(), Duration::from_millis(500), Duration::from_secs(3));
+        let (agent, _control) = stream_agent(config(), Duration::from_millis(500), Duration::from_secs(3), "test body");
         let response = agent.get(&url).call().unwrap();
         let mut body = String::new();
         response.into_body().into_reader().read_to_string(&mut body)
@@ -391,27 +456,52 @@ mod streaming_timeout_tests {
     #[test]
     fn silent_headers_still_timeout() {
         let (url, worker) = server(Duration::from_millis(600), Duration::ZERO, 0);
-        let (agent, _) = stream_agent(config(), Duration::from_millis(500), Duration::from_secs(3));
+        let (agent, _) = stream_agent(config(), Duration::from_millis(500), Duration::from_secs(3), "test headers");
         let error = agent.get(&url).call().unwrap_err();
         assert!(error.to_string().contains("receive response"), "{error}");
         worker.join().unwrap();
     }
 
+    /// THE FAILURE NAMES THE BOUND (mission body-timeout-never-ends-a-run, item 1). ureq's own words say the
+    /// PHASE ("receive body"), which is the same text for a stream that went quiet and for a body killed by a
+    /// total below the request's own deadline - and reading the second as the first is what sent this class
+    /// looking for a stall that was not there. `explain` adds which bound fired, its size, and who set the
+    /// request's total, and it carries the token the retry classifier matches.
     #[test]
     fn silent_body_uses_idle_timeout() {
         let (url, worker) = server(Duration::ZERO, Duration::from_millis(800), 1);
-        let (agent, control) = stream_agent(config(), Duration::from_millis(500), Duration::from_secs(3));
+        let (agent, control) = stream_agent(config(), Duration::from_millis(500), Duration::from_secs(3), "test body");
         let response = agent.get(&url).call().unwrap();
         control.received_headers();
         let error = response.into_body().into_reader().read_to_string(&mut String::new()).unwrap_err();
         assert!(error.to_string().contains("receive body"), "{error}");
+        let named = control.explain(error.to_string());
+        assert!(named.contains("provider_body_stalled"), "{named}");
+        assert!(named.contains("idle bound"), "{named}");
+        assert!(named.contains("500 ms"), "the idle bound's size is in the text: {named}");
+        assert!(named.contains("3 s from test body"), "and the request's own total and its owner: {named}");
+        worker.join().unwrap();
+    }
+
+    /// A stream that is still talking is bounded by the REQUEST's deadline, and when that expires the text
+    /// says so and says who set it - never the idle bound, and never a bare ureq phase word.
+    #[test]
+    fn a_request_deadline_that_expires_names_its_own_owner() {
+        let (url, worker) = server(Duration::ZERO, Duration::from_millis(100), 20);
+        let (agent, control) = stream_agent(config(), Duration::from_millis(500), Duration::from_millis(750), "test deadline");
+        let response = agent.get(&url).call().unwrap();
+        control.received_headers();
+        let error = response.into_body().into_reader().read_to_string(&mut String::new()).unwrap_err();
+        let named = control.explain(error.to_string());
+        assert!(named.contains("the request's own deadline of 750 ms from test deadline"), "{named}");
+        assert!(!named.contains("provider_body_stalled"), "a talking body is not a stall: {named}");
         worker.join().unwrap();
     }
 
     #[test]
     fn talking_body_still_obeys_total_deadline() {
         let (url, worker) = server(Duration::ZERO, Duration::from_millis(100), 20);
-        let (agent, control) = stream_agent(config(), Duration::from_millis(500), Duration::from_millis(750));
+        let (agent, control) = stream_agent(config(), Duration::from_millis(500), Duration::from_millis(750), "test deadline");
         let response = agent.get(&url).call().unwrap();
         control.received_headers();
         let error = response.into_body().into_reader().read_to_string(&mut String::new()).unwrap_err();
