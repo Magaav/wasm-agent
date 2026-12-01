@@ -927,6 +927,43 @@ try {
     check('...and the withdrawn branch never merges',
       spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:docs/w-unwanted.md']).status !== 0);
   }
+  // A HOLDER HAS A BOUND (Fable 01/12: #236 held the lease 3007 s under "expires in 1800s"). Checks that run past it
+  // are stopped by process group, the merge is rolled back, the refusal is checks_overrun (not a verdict), and the
+  // phases row says where the seconds went.
+  {
+    for (let i = 0; i < 90 && qJson(['status']).verdict !== 'free'; i++) await new Promise(r => setTimeout(r, 1000));
+    git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+    branch('change/slow-checks', 'scripts/slow-checks.sh', 'echo slow\n');
+    const t0 = Date.now();
+    const slow = q(['land', '--branch', 'change/slow-checks', '--owner', SESSION, '--checks', 'sleep 60; echo never'], {env: {WA_LANDING_CHECKS_BOUND: '2'}});
+    const secs = (Date.now() - t0) / 1000;
+    check('checks past the holder bound are stopped and refused as checks_overrun', slow.status === 75 && /checks_overrun: .*bound of 2s/.test(slow.stdout + slow.stderr), slow.stdout + slow.stderr);
+    check('...within the bound plus the stop, not the command\'s 60 s', secs < 40, `${secs}s`);
+    check('...nothing reached main', spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:scripts/slow-checks.sh']).status !== 0);
+    const ph = qJson(['history', '--limit', '30']).find(e => e.action === 'phases' && /"checks":\d+/.test(e.detail || ''));
+    check('...and the phases row counts the checks it spent', Boolean(ph), JSON.stringify(ph));
+  }
+  // A WHOLE-SUITE SHIP IS PROVEN OFF THE LEASE (Fable 01/12). The fixture's ship check is a stub that plans "full":
+  // the lander runs it on origin/main + the branch in the off-lease tree before queuing, records the proof, and the
+  // landing then needs no retest - the lease is held for the merge and push only.
+  {
+    for (let i = 0; i < 90 && qJson(['status']).verdict !== 'free'; i++) await new Promise(r => setTimeout(r, 1000));
+    git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+    const runs = path.join(WORK, 'stub-ship-runs');
+    branch('change/stub-ship', 'scripts/ship-check.sh', '#!/usr/bin/env bash\nif [ "${1:-}" = --plan ]; then echo "plan full"; exit 0; fi\necho "$PWD" >> "${STUB_SHIP_RUNS:-/dev/null}"; echo "stub ship-check green"; exit 0\n');
+    const stub = q(['land', '--branch', 'change/stub-ship', '--owner', SESSION, '--checks', 'echo fixture-checks-ran']);
+    check('(the fixture lands its stub ship check)', stub.status === 0, stub.stdout + stub.stderr);
+    git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+    branch('change/whole-suite', 'scripts/whole-suite.sh', 'echo whole\n');
+    const ship = q(['land', '--branch', 'change/whole-suite', '--owner', SESSION], {env: {STUB_SHIP_RUNS: runs}});
+    const out = ship.stdout + ship.stderr;
+    check('a ship whose plan is the whole suite runs it off the lease, before it queues',
+      /off the lease: change\/whole-suite@[0-9a-f]+ reaches the WHOLE suite/.test(out) && out.indexOf('off the lease') < out.indexOf('enqueued'), out);
+    const ran = fs.existsSync(runs) ? fs.readFileSync(runs, 'utf8').trim().split('\n') : [];
+    check('...in the off-lease tree, once', ran.length === 1 && /wa-factory\/offlease-tree$/.test(ran[0]), JSON.stringify(ran));
+    check('...and lands on that proof with no retest under the lease', ship.status === 0 && /retest skipped|already proven/.test(out) && !/retest required/.test(out), out);
+    check('...the proof is a record', qJson(['history', '--limit', '40']).some(e => e.action === 'offlease-proven' && /^change\/whole-suite /.test(e.detail || '')));
+  }
   // A GATE THAT CANNOT BE RUN IS UNKNOWN, NOT A DRIFTING PIN (28/11). The gate is executed from the CANONICAL
 // checkout (landing-queue.mjs runs `bash <canonical>/scripts/landing-component-gate.sh`), so the case is a
 // canonical tree without it - not a branch that deletes it, which changes nothing. Before the fix the spawn

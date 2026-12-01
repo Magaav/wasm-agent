@@ -845,9 +845,38 @@ function commandClassify(options) {
 // that succeeded records the measurement it just made of the merged tree as the baseline for the new
 // main, so the next landing on it pays nothing at all.
 
-function captureCommand({cwd, command, log, env = process.env, echo = true}) {
+// THE HOLDER'S BOUND: twice the median checks phase of the last 20 landings that ran checks, capped at 900 s (Fable
+// 01/12), never under 120 s; 900 s until five landings have a measured checks phase. WA_LANDING_CHECKS_BOUND
+// (seconds) overrides it - the queue's own fixtures, and a person who says so.
+export function checksBoundSeconds(db) {
+  const forced = Number(process.env.WA_LANDING_CHECKS_BOUND || 0);
+  if (forced > 0) return forced;
+  const rows = db.prepare("SELECT detail FROM log WHERE action='phases' ORDER BY id DESC LIMIT 200").all();
+  const seconds = [];
+  for (const row of rows) {
+    try { const p = JSON.parse(row.detail); if (Number(p.checks) > 0) seconds.push(Number(p.checks)); } catch {}
+    if (seconds.length >= 20) break;
+  }
+  if (seconds.length < 5) return 900;
+  seconds.sort((a, b) => a - b);
+  const median = seconds[Math.floor(seconds.length / 2)];
+  return Math.max(120, Math.min(900, 2 * median));
+}
+
+// A BOUND IS A FACT, NOT A HOPE (Fable 01/12: #236 held the lease 3007 s under a lease that "expired in 1800s"):
+// with timeoutMs the command runs in its own process group, and past the bound the whole group is stopped (TERM,
+// then KILL 10 s later) and the result says overrun - never a verdict on the code.
+function captureCommand({cwd, command, log, env = process.env, echo = true, timeoutMs = 0}) {
   return new Promise(resolve => {
-    const child = spawn(command, {shell: true, cwd, env});
+    const child = spawn(command, {shell: true, cwd, env, detached: timeoutMs > 0});
+    let overrun = false, timer = null;
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        overrun = true;
+        try { process.kill(-child.pid, 'SIGTERM'); } catch {}
+        setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }, 10000).unref();
+      }, timeoutMs);
+    }
     let output = '';
     const take = chunk => { const text = chunk.toString(); output += text; if (echo) process.stdout.write(text); };
     child.stdout.on('data', take);
@@ -857,7 +886,9 @@ function captureCommand({cwd, command, log, env = process.env, echo = true}) {
       resolve({code: 127, output: `${output}\n${error.message}`, log, error: String(error.message)});
     });
     child.on('close', code => {
+      if (timer) clearTimeout(timer);
       try { fs.writeFileSync(log, output, 'utf8'); } catch { /* the row carries it */ }
+      if (overrun) { resolve({code: 124, output, log, overrun: true}); return; }
       resolve({code: code === null ? 126 : code, output, log});
     });
   });
@@ -1186,6 +1217,70 @@ function requireTheLane(verb, options, extra = {}) {
   if (problem) throw new QueueError(problem, 75, verb === 'reconcile' ? 'lane_only' : 'lane_token');
 }
 
+// ---- off the lease: a whole-suite candidate is proven before it queues ------------------------------------------
+// Fable 01/12: "unaccounted path -> whole suite must not hold the lease". A ship whose plan (ship-check --plan) is the
+// whole suite runs it HERE, before the row is enqueued: on origin/main merged with the branch, in ONE stable worktree
+// (<git dir>/wa-factory/offlease-tree, one at a time - a stable path is a warm build), with no lease. Green records a
+// proof for that merged tree's retest digest and an 'offlease-proven' row (branch, tip, merged commit). The landing
+// then needs no retest when main's check inputs did not move, and otherwise selects only what moved since that tree
+// (WA_SHIP_DIFF_BASE). Red refuses before anything is queued. A narrow plan skips this: on the lease it is cheap.
+export function offLeaseProvenFor(db, branch, tip) {
+  if (!tip) return null;
+  const rows = db.prepare("SELECT detail FROM log WHERE action='offlease-proven' ORDER BY id DESC LIMIT 200").all();
+  for (const row of rows) {
+    const [b, t, merged] = String(row.detail).split(' ');
+    if (b === branch && t === tip && merged) return merged;
+  }
+  return null;
+}
+
+async function offLeaseProof(options, {canonical, dir, db, owner}) {
+  if (!options.ship || options.dryRun || process.env.WA_LANDING_OFFLEASE === '0') return {action: 'skipped'};
+  const tip = resolveCommit(canonical, options.branch);
+  if (!tip) return {action: 'skipped'};
+  if (offLeaseProvenFor(db, options.branch, tip)) { say(`off the lease: ${options.branch}@${tip.slice(0, 12)} is already proven`); return {action: 'proven-before'}; }
+  const items = path.join(gitOk(canonical, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim(), 'wa-factory');
+  fs.mkdirSync(path.join(items, 'leases'), {recursive: true});
+  const tree = path.join(items, 'offlease-tree');
+  // One at a time: a second whole-suite candidate waits here, off the queue, not in it.
+  holdLease(items, 'offlease-tree', {busyMs: 4 * 3600 * 1000});
+  try {
+    spawnSync('git', ['-C', canonical, 'fetch', '-q', 'origin', 'main'], {encoding: 'utf8'});
+    const base = resolveCommit(canonical, 'origin/main');
+    const git = (...args) => spawnSync('git', ['-C', tree, ...args], {encoding: 'utf8'});
+    if (spawnSync('git', ['-C', tree, 'rev-parse', '--git-dir'], {encoding: 'utf8'}).status !== 0) {
+      fs.rmSync(tree, {recursive: true, force: true});
+      spawnSync('git', ['-C', canonical, 'worktree', 'prune'], {encoding: 'utf8'});
+      if (spawnSync('git', ['-C', canonical, 'worktree', 'add', '--detach', '-q', tree, base], {encoding: 'utf8'}).status !== 0) return {action: 'skipped', why: 'no worktree'};
+    }
+    git('merge', '--abort'); git('checkout', '-q', '--detach', '--force', base); git('clean', '-qfd');
+    const merge = git('-c', 'user.name=Victor', '-c', 'user.email=vic.scar@gmail.com', 'merge', '--no-ff', '--no-edit', '-q', tip);
+    if (merge.status !== 0) { git('merge', '--abort'); return {action: 'skipped', why: 'does not merge (the queue will say so)'}; }
+    const merged = git('rev-parse', 'HEAD').stdout.trim();
+    const env = {...checksEnvironment(canonical), WA_SHIP_BASE: base};
+    const plan = spawnSync('bash', ['scripts/ship-check.sh', '--plan'], {cwd: tree, encoding: 'utf8', env});
+    const planLine = String(plan.stdout || '').split('\n').find(l => l.startsWith('plan ')) || '';
+    if (!planLine.startsWith('plan full')) { say(`off the lease: ${options.branch} ${planLine || 'has no plan'} - it runs on the lease`); return {action: 'narrow', plan: planLine}; }
+    say(`off the lease: ${options.branch}@${tip.slice(0, 12)} reaches the WHOLE suite; running it on ${merged.slice(0, 12)} (origin/main ${base.slice(0, 12)} + the branch) in ${tree}, before it queues`);
+    const started = Date.now();
+    const log = path.join(dir, `offlease-${tip.slice(0, 12)}.log`);
+    const captured = await captureCommand({cwd: tree, command: `nice -n 10 ${SHIP_CHECK}`, env, log});
+    const took = Math.round((Date.now() - started) / 1000);
+    if (captured.code === 0) {
+      recordProof(db, {digest: treeDigest(canonical, merged).retest, tree: merged, by: owner.id, command: SHIP_CHECK, log: `offlease ${log}; exit 0 in ${took}s`});
+      logRow(db, 0, 'offlease-proven', `${options.branch} ${tip} ${merged}`);
+      say(`off the lease: green in ${took}s; queuing with proof ${merged.slice(0, 12)}`);
+      return {action: 'proven', merged, seconds: took};
+    }
+    if (captured.code === 1) {
+      logRow(db, 0, 'offlease-refused', `${options.branch} ${tip} ${merged} exit 1 in ${took}s; log ${log}`);
+      throw new QueueError(`checks_failed: off the lease, ${SHIP_CHECK} on ${merged.slice(0, 12)} (origin/main ${base.slice(0, 12)} + ${options.branch}) found a failure this branch adds (${took}s). Nothing was queued, merged or pushed. Log ${log}`, 75, 'checks_failed');
+    }
+    say(`off the lease: ${SHIP_CHECK} exited ${captured.code} (the machine, not the code); the landing runs its own checks`);
+    return {action: 'unknown', code: captured.code};
+  } finally { releaseLease('offlease-tree'); }
+}
+
 async function commandLand(options) {
   if (!options.branch) throw new QueueError('land needs --branch <name>', 75, 'usage');
   // A SHIP PICKS ITS OWN CHECKS (five-lanes step 1, 30/11; Victor: "a landing runs NO gate; the gate runs only at
@@ -1208,6 +1303,7 @@ async function commandLand(options) {
   // Before this lander touches anything: what did the LAST landing publish? Printed per target, with a
   // named warning row for each target it left uncovered - a lander that is about to make a commit
   // installable reads the standing fact first, and the row never blocks it.
+  await offLeaseProof(options, {canonical, dir, db, owner});
   const acquired = await enqueueAndWait(options);
   if (!acquired.granted) return acquired;
   const id = acquired.id;
@@ -1365,12 +1461,26 @@ async function commandLand(options) {
     // against main's known-failures baseline (see ensureBaseline above), not against zero.
     let candidateRun = null;
     if (rerun) {
-      say(`#${id} retest required; running ${options.checks} on the merged tree ${merged.slice(0, 12)}`);
+      const boundS = checksBoundSeconds(db);
+      const phasesFile = path.join(dir, `ship-phases-${id}.json`);
+      // PROVEN OFF THE LEASE (offLeaseProof): the diff a retest selects from is the tree this branch was proven on,
+      // so a whole-suite branch whose base moved pays only for what moved.
+      const proven = options.ship ? offLeaseProvenFor(db, options.branch, resolveCommit(canonical, options.branch)) : null;
+      const shipEnv = options.ship ? {WA_SHIP_PHASES: phasesFile, ...(proven ? {WA_SHIP_DIFF_BASE: proven} : {})} : {};
+      say(`#${id} retest required; running ${options.checks} on the merged tree ${merged.slice(0, 12)} (bound ${boundS}s${proven ? `; the diff is from ${proven.slice(0, 12)}, where this branch was proven off the lease` : ''})`);
       const started = Date.now();
       let captured = await captureCommand({
-        cwd: canonical, command: options.checks, env: checksEnvironment(canonical),
-        log: path.join(dir, `checks-${merged.slice(0, 12)}.log`),
+        cwd: canonical, command: options.checks, env: checksEnvironment(canonical, shipEnv),
+        log: path.join(dir, `checks-${merged.slice(0, 12)}.log`), timeoutMs: boundS * 1000,
       });
+      // The ship's own phases, in the queue's phases row (law 1: a record, not a parsed line).
+      try { const sp = JSON.parse(fs.readFileSync(phasesFile, 'utf8')); for (const [k, v] of Object.entries(sp)) phases[`ship_${k}`] = Number(v) || 0; fs.rmSync(phasesFile, {force: true}); } catch {}
+      if (captured.overrun) {
+        mark('checks');
+        const rollback = proveRollback(canonical, dir, db, id, headAt);
+        finish('refused', `checks_overrun: the checks passed their bound of ${boundS}s (2x the median checks phase, cap 900 s) on ${merged.slice(0, 12)} and were stopped; rolled back to ${headAt.slice(0, 12)} (${rollback.line}); evidence ${captured.log}`);
+        throw new QueueError(`checks_overrun: ${options.checks} ran past its bound of ${boundS}s on ${merged.slice(0, 12)} and was stopped. Not a verdict on ${options.branch}: the merge was rolled back to ${headAt.slice(0, 12)} (${rollback.line}), nothing was pushed, and the next row is granted. The log so far is ${captured.log}.`, 75, 'checks_overrun');
+      }
       let took = Math.round((Date.now() - started) / 1000);
       let judged = judgedRun(captured, 'merged tree');
       // A green candidate needs no baseline at all: there is nothing to compare. Only a red one has to
@@ -1425,6 +1535,7 @@ async function commandLand(options) {
         }
       }
       if (outcome.verdict !== 'pass') {
+        mark('checks');
         const rollback = proveRollback(canonical, dir, db, id, headAt);
         const detail = describeRun(judged.run);
         if (outcome.verdict === 'environment') {
@@ -1886,7 +1997,16 @@ async function main() {
   else if (command === 'prune-pins') result = commandPrunePins(options);
   else if (command === 'record') result = commandRecord(options);
   else if (command === 'submit') result = await commandSubmit(options);
-  else if (command === 'land') result = await commandLand(options);
+  else if (command === 'land') {
+    // A HOLDER STOPPED AT ITS BOUND RE-ENTERS BEHIND (Fable 01/12): once, at the tail, so the rows behind it are not
+    // held by a run that is slower than the train; a second overrun is the refusal it reports.
+    try { result = await commandLand(options); }
+    catch (error) {
+      if (!(error instanceof QueueError) || error.code !== 'checks_overrun' || !options.ship || options.reentered) throw error;
+      say(`${error.message.split('\n')[0]}\n  re-entering the queue behind the rows waiting (once)`);
+      result = await commandLand({...options, reentered: true, checks: undefined});
+    }
+  }
   else if (command === 'preflight') result = await commandPreflight(options);
   else if (command === 'release') result = commandRelease(options);
   else if (command === 'reconcile') result = commandReconcile(options);
