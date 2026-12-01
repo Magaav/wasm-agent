@@ -956,6 +956,34 @@ try {
     check('...and the withdrawn branch never merges',
       spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:docs/w-unwanted.md']).status !== 0);
   }
+  // ONE QUEUE, CLASSES (Fable 01/12: the reach fix that made six landings cheap sat fourth behind them). A holder keeps
+  // the lease; a feature queues, then a speed landing queues AFTER it. On release the speed landing is granted first,
+  // and the feature lands after it, on top of it. An unknown class is refused before anything queues.
+  {
+    const bad = q(['land', '--branch', 'change/next-waiter', '--owner', SESSION, '--class', 'urgent', '--checks', 'echo fixture-checks-ran']);
+    check('an unknown class is refused by name', bad.status === 75 && /unknown_class: --class urgent/.test(bad.stdout + bad.stderr), bad.stdout + bad.stderr);
+    // The cases above end their holders by the acquire's own timeout: wait until the queue is free before holding.
+    for (let i = 0; i < 90 && qJson(['status']).verdict !== 'free'; i++) await new Promise(r => setTimeout(r, 1000));
+    const hold = lander(['acquire', '--branch', 'change/c-holds', '--owner', SESSION, '--wait-seconds', '60']);
+    const holdId = rowIdOf(await waitFor(hold, /GRANTED/, 'the holder to be granted'));
+    branch('change/c-feature', 'docs/c-feature.md', '# feature\n');
+    branch('change/c-speed', 'docs/c-speed.md', '# speed\n');
+    const feature = lander(['land', '--branch', 'change/c-feature', '--owner', SESSION, '--checks', 'echo fixture-checks-ran']);
+    await waitFor(feature, /#(\d+)[^\n]*waiting/, 'the feature to queue first');
+    const speed = lander(['land', '--branch', 'change/c-speed', '--owner', SESSION, '--class', 'speed', '--checks', 'echo fixture-checks-ran']);
+    await waitFor(speed, /#(\d+)[^\n]*waiting/, 'the speed landing to queue second');
+    const st = qJson(['status']);
+    check('status puts the later speed landing first, and says each class',
+      st.waiting[0]?.branch === 'change/c-speed' && st.waiting[0]?.class === 'speed' && st.waiting[1]?.class === 'feature', JSON.stringify(st.waiting));
+    q(['release', '--id', String(holdId), '--result', 'abandoned', '--evidence', 'fixture holder done']);
+    await speed.ended; await feature.ended;
+    check('...both land', speed.code === 0 && feature.code === 0, speed.out + feature.out);
+    const order = git(ORIGIN, 'log', '--format=%s', '--first-parent', 'refs/heads/main').split('\n');
+    const iSpeed = order.findIndex(s => /c-speed/.test(s)), iFeature = order.findIndex(s => /c-feature/.test(s));
+    check('...the speed landing first: the feature merged on top of it', iSpeed > iFeature && iFeature >= 0, order.slice(0, 6).join(' | '));
+    const enq = qJson(['history', '--limit', '40']).filter(e => e.action === 'enqueued' && /change\/c-(speed|feature)/.test(e.detail || ''));
+    check('...and the log records each class', enq.some(e => /c-speed.*class speed/.test(e.detail)) && enq.some(e => /c-feature.*class feature/.test(e.detail)), JSON.stringify(enq));
+  }
   // A GATE THAT CANNOT BE RUN IS UNKNOWN, NOT A DRIFTING PIN (28/11). The gate is executed from the CANONICAL
 // checkout (landing-queue.mjs runs `bash <canonical>/scripts/landing-component-gate.sh`), so the case is a
 // canonical tree without it - not a branch that deletes it, which changes nothing. Before the fix the spawn
