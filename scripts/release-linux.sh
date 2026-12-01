@@ -51,6 +51,11 @@ done
 
 say()  { printf 'release-linux: %s\n' "$*"; }
 fail() { printf 'release-linux: %s\n' "$*" >&2; exit 1; }
+# THE MEMBERS ARE THE ONE LIST (law 17; Fable 01/12): the public bundle carries every sibling the node bundle carries
+# (scripts/lib/node-binaries.sh WA_BUNDLE_MEMBERS). Measured 01/12 in the v0.1.3 rehearsal: this bundle shipped wa +
+# wa-sentinel only, and an upgraded node printed term_program_missing on every command and could run no operation.
+. "$ROOT/scripts/lib/node-binaries.sh" || fail 'node_binaries_lib_unloadable: scripts/lib/node-binaries.sh'
+[ -n "${WA_BUNDLE_MEMBERS:-}" ] || fail 'bundle_members_unknown: WA_BUNDLE_MEMBERS is empty in scripts/lib/node-binaries.sh'
 
 if [ -n "$prebuilt" ]; then
   [ -n "$tag" ] || fail 'publish_tag_required: --publish-bundle publishes; give --publish TAG'
@@ -113,7 +118,7 @@ asset="$name.tar.gz"
 
 if [ "$check" = 1 ]; then
   say "would build   $commit ($triple) ${cross:+cross (cargo-zigbuild)}${cross:-natively}"
-  say "would write   $out/$asset (bundle $name/: wa, wa-sentinel, ui/, scripts/ MCP runtime, bundle.manifest, files.sha256)"
+  say "would write   $out/$asset (bundle $name/: wa $WA_BUNDLE_MEMBERS, ui/, scripts/ MCP runtime, bundle.manifest, files.sha256)"
   [ -n "$tag" ] && say "would publish asset to $REPO release $tag (pre-release when created) and add an entry to releases/index-linux.json (not committed)"
   exit 0
 fi
@@ -179,12 +184,38 @@ sentinel_bin=$(node "$ROOT/scripts/lib/cargo-executable.mjs" "$out/wa-sentinel.a
 [ -x "$sentinel_bin" ] || fail "build_artifact_absent: cargo named $sentinel_bin, which is not an executable file"
 say "sentinel  $sentinel_bin"
 
+# ---- THE OTHER MEMBERS (wa-term, wa-operations-supervisor, ...): one workspace build, cargo names each executable ----
+workspace_members=""
+for member in $WA_BUNDLE_MEMBERS; do [ "$member" = wa-sentinel ] || workspace_members="$workspace_members $member"; done
+member_bins=""
+if [ -n "$workspace_members" ]; then
+  say "building$workspace_members"
+  pkgs=""; for member in $workspace_members; do pkgs="$pkgs -p $member"; done
+  if [ -n "$cross" ]; then
+    # shellcheck disable=SC2086
+    ( cd "$ROOT/rust" && cargo zigbuild --release --offline --locked $pkgs --target "$cross" --message-format=json ) > "$out/members.artifacts.json" 2> "$out/members.log" \
+      || { tail -25 "$out/members.log" >&2; fail "build_failed:$workspace_members"; }
+  else
+    # shellcheck disable=SC2086
+    ( cd "$ROOT/rust" && cargo build --release --offline --locked $pkgs --message-format=json ) > "$out/members.artifacts.json" 2> "$out/members.log" \
+      || { tail -25 "$out/members.log" >&2; fail "build_failed:$workspace_members"; }
+  fi
+  for member in $workspace_members; do
+    bin=$(node "$ROOT/scripts/lib/cargo-executable.mjs" "$out/members.artifacts.json" "$member") \
+      || fail "no built $member: $(tail -1 "$out/members.log")"
+    [ -n "$bin" ] && [ -x "$bin" ] || fail "build_artifact_absent: cargo named '$bin' for $member, which is not an executable file"
+    say "$(printf '%-9s' "${member#wa-}") $bin"
+    member_bins="$member_bins $member=$bin"
+  done
+fi
+
 # ---- stage: exactly the shipped closure ---------------------------------------------------------
 stage="$out/$name"
 rm -rf -- "$stage" "$out/$asset"
 mkdir -p "$stage/ui" "$stage/scripts"
 install -m755 "$wa_bin" "$stage/wa"
 install -m755 "$sentinel_bin" "$stage/wa-sentinel"
+for pair in $member_bins; do install -m755 "${pair#*=}" "$stage/${pair%%=*}"; done
 cp -r "$ROOT/ui/." "$stage/ui/"
 # The MCP runtime the node spawns with Node: the list the node itself checks (lua/core/mcp.lua M.RUNTIME).
 runtime=$(sed -n "/^M.RUNTIME={/,/}/p" "$ROOT/lua/core/mcp.lua" | grep -o "'[^']*\.mjs'" | tr -d "'")
@@ -264,6 +295,9 @@ node "$ROOT/scripts/lib/install-script-doors.mjs" --root "$ROOT" --check "$stage
 built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 {
   echo 'schema=wa-linux-bundle/1'
+  # The installer installs exactly these (scripts/linux/bootstrap.sh); a manifest without the line is an older
+  # bundle and means "wa wa-sentinel".
+  echo "members=wa $WA_BUNDLE_MEMBERS"
   echo "source_commit=$commit"
   echo "source_tree=$(git -C "$ROOT" rev-parse "$commit^{tree}")"
   echo "target_triple=$triple"

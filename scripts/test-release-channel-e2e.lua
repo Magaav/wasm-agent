@@ -117,14 +117,20 @@ case "${1:-}" in
   --version) echo 'cargo 1.89.0 (fixture)'; exit 0 ;;
   fetch) exit 0 ;;
   build|zigbuild)
+    # ONE ARTIFACT PER PACKAGE ASKED FOR (01/12): release-linux.sh builds every bundle member but the sentinel in
+    # one `-p <member> ...` call (the list is WA_BUNDLE_MEMBERS, scripts/lib/node-binaries.sh) and the sentinel
+    # alone by --manifest-path. The stand-in answers exactly the packages it was asked for - no second list here.
     dir="$WA_FAKE_CARGO_DIR/release"; mkdir -p "$dir" || exit 1
-    body="#!/bin/sh
-echo \"wa-sentinel 0.1.0 (fixture)\""
-    printf '%s\n' "$body" > "$dir/wa-sentinel" || exit 1
-    chmod +x "$dir/wa-sentinel"
-    if [ "${WA_FAKE_CARGO_SILENT:-0}" != 1 ]; then
-      printf '%s\n' "{\"reason\":\"compiler-artifact\",\"target\":{\"kind\":[\"bin\"],\"name\":\"wa-sentinel\",\"crate_types\":[\"bin\"]},\"executable\":\"$dir/wa-sentinel\"}"
-    fi
+    names=""; prev=""
+    for a in "$@"; do [ "$prev" = -p ] && names="$names $a"; prev="$a"; done
+    [ -n "$names" ] || names="wa-sentinel"
+    for name in $names; do
+      printf '#!/bin/sh\necho "%s 0.1.0 (fixture)"\n' "$name" > "$dir/$name" || exit 1
+      chmod +x "$dir/$name"
+      if [ "${WA_FAKE_CARGO_SILENT:-0}" != 1 ]; then
+        printf '%s\n' "{\"reason\":\"compiler-artifact\",\"target\":{\"kind\":[\"bin\"],\"name\":\"$name\",\"crate_types\":[\"bin\"]},\"executable\":\"$dir/$name\"}"
+      fi
+    done
     printf '%s\n' '{"reason":"build-finished","success":true}'
     printf '    Finished release profile (fixture)\n' >&2
     exit 0 ;;
