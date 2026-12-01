@@ -48,6 +48,7 @@ import {
 import {parseCheckLog, baselineRecord, judgeRun, describeRun} from './lib/landing-baseline.mjs';
 import {deployGate} from './lib/deploy-gate.mjs';
 import {holdLease, releaseLease, tryLease} from './lib/sqlite-lease.mjs';
+import {takeDoorSlotSync, releaseDoorSlot} from './lib/door-slots.mjs';
 import {SHIP_CHECK, shipOutcome} from './lib/ship-select.mjs';
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -342,7 +343,10 @@ async function commandAcquire(options) {
 // origin/main's queue code (never the canonical working tree, which can hold a holder's unpushed candidate), keeping
 // its row (--resume-row: same id, same place).
 const QUEUE_CODE = ['scripts/landing-queue.mjs', 'scripts/lib/landing-queue.mjs', 'scripts/lib/sqlite-lease.mjs',
-  'scripts/lib/ship-select.mjs', 'scripts/lib/deploy-gate.mjs', 'scripts/lib/landing-baseline.mjs'];
+  'scripts/lib/ship-select.mjs', 'scripts/lib/deploy-gate.mjs', 'scripts/lib/landing-baseline.mjs',
+  // door-slots.mjs is the door proof's code (imported): a snapshot without it could not start, and a change to it is
+  // a change to the queue's rules (caught by test-landing-queue's re-exec row, 01/12).
+  'scripts/lib/door-slots.mjs'];
 // sqlite-open.mjs is imported by the queue's code: a snapshot without it could not start (re-exec would die).
 const QUEUE_CODE_EXTRA = ['scripts/gate-lane.mjs', 'scripts/queue.mjs', 'scripts/lib/sqlite-open.mjs', 'scripts/no-progress-watchdog.sh'];
 const SELF_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -1903,8 +1907,9 @@ function staticDoor(options, ctx) {
 
 function doorProof(options, {canonical, dir, db, owner, merged, tip, planLine, diffBase = null, why = null}) {
   const items = path.join(dir, '..', 'wa-factory');
-  const tree = path.join(items, 'door-proof-tree');
-  const lease = waitLeaseSync(items, 'door-proof-tree', 'the door proof tree');
+  // One of WA_DOOR_SLOTS door slots (scripts/lib/door-slots.mjs; Fable 01/12): never one tree for every lander.
+  const slot = takeDoorSlotSync(items, options.branch, {say});
+  const tree = path.join(items, slot.name);
   try {
     if (!fs.existsSync(path.join(tree, '.git'))) {
       fs.rmSync(tree, {recursive: true, force: true});
@@ -1919,7 +1924,7 @@ function doorProof(options, {canonical, dir, db, owner, merged, tip, planLine, d
     const log = path.join(dir, `door-proof-${tip.slice(0, 12)}.log`);
     say(`static door: ${options.branch} ${why || (options.offLeaseForced ? 'ran past the holder bound' : 'touches the landing path')}; proving its own plan (${planLine}) on ${merged.slice(0, 12)} in ${tree}${diffBase ? ` (the diff is from ${diffBase.slice(0, 12)}, where it was last proven)` : ''}`);
     const run = spawnSync('bash', ['-c', LOW_CMD(SHIP_CHECK)], {cwd: tree, encoding: 'utf8', timeout: 3600000, maxBuffer: 256 << 20,
-      env: {...checksEnvironment(canonical), WA_SHIP_BASE: resolveCommit(canonical, 'origin/main'), WA_SHIP_BASE_NAME: 'ship-base-door',
+      env: {...checksEnvironment(canonical), WA_SHIP_BASE: resolveCommit(canonical, 'origin/main'), WA_SHIP_BASE_NAME: 'ship-base-door-' + slot.slot,
         ...(diffBase ? {WA_SHIP_DIFF_BASE: diffBase} : {})}});
     fs.writeFileSync(log, `${run.stdout || ''}${run.stderr || ''}`);
     const took = Math.round((Date.now() - started) / 1000);
@@ -1932,7 +1937,7 @@ function doorProof(options, {canonical, dir, db, owner, merged, tip, planLine, d
       logRow(db, 0, 'offlease-refused', JSON.stringify({branch: options.branch, tip, merged, exit: 1, seconds: took, log, at: 'door'}));
       throw new QueueError(`checks_failed: at the door, ${SHIP_CHECK} on ${merged.slice(0, 12)} (origin/main + ${options.branch}) found a failure this branch adds (${took}s). Nothing was queued. Log ${log}`, 75, 'checks_failed');
     } else say(`static door: its own plan exited ${run.status} (the machine, not the code) in ${took}s; the lease runs it`);
-  } finally { releaseLease('door-proof-tree'); try { lease.close(); } catch {} }
+  } finally { releaseDoorSlot(slot); }
 }
 
 function staticDoorChecks(options, {canonical, dir, db = null, owner = null, out = {}}) {
