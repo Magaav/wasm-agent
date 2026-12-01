@@ -74,6 +74,9 @@ else
   printf '# required rows for %d named path(s)\n' "${#paths[@]}"
 fi
 
+# A deletion is read against the base (scripts/lib/fast-rows.sh): only a diff run has one.
+# A --paths caller that knows its base (scripts/ship-check.sh) passes it as WA_REQUIRED_BASE; a what-if names none.
+if [ "$diff_mode" = 1 ]; then export WA_REQUIRED_BASE="$base"; fi
 report=$(wa_fast_required_rows "${paths[@]}")
 status=$?
 if [ "$status" != 0 ] && [ "$status" != 3 ]; then exit "$status"; fi
