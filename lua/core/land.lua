@@ -2843,6 +2843,15 @@ impl.gate = function(run, options)
   -- health had just proved on the same bytes. `--full` and `--checks` are a human asking for the rows anyway, so
   -- they override it, and a tree health never judged falls through to the loop below unchanged.
   local health_keep_rows = nil
+  -- THE WAIVED CHECKS, asked again here so a resumed gate (the waiver is a start key) records the same evidence.
+  local waived = nil
+  if run.journal and run.journal.release and options.waive then
+    local good, answer = M.waive_check(options, M.check_names(M.gate_checks(run, options)))
+    if not good then return false, { error = answer.error, detail = answer.observed, observed = answer.observed, next = answer.next } end
+    waived = answer
+    run.journal.gate_waived = answer.list
+    evidence("gate: WAIVED by hand: " .. answer.text .. "\n")
+  end
   if run.journal and run.journal.release and not options.full and not options.checks and not options.gate_full then
     local kept, why = M.health_gate_keep(run)
     local keep_commit = tostring(run.journal.tree_commit or "")
@@ -2976,7 +2985,14 @@ impl.gate = function(run, options)
       local found = history[check.name .. "\n" .. tree_sha]
       if found and tostring(found.row.key) == key and tostring(found.row.tree_sha) == tree_sha then older = found end
     end
-    if health_keep_rows and health_keep_rows[check.name] then
+    if waived and waived.by[check.name] then
+      local w = waived.by[check.name]
+      rows[#rows + 1] = { name = check.name, ok = true, waived = true, code = 0, seconds = 0, tests = 0, key = "",
+        detail = "waived: " .. w.reason .. "; evidence " .. w.path .. " sha256 " .. w.sha256,
+        evidence = w.path, sha256 = w.sha256, tree_commit = tree_commit, tree_sha = tree_sha }
+      run.journal.gate = rows
+      save(run)
+    elseif health_keep_rows and health_keep_rows[check.name] then
       rows[#rows + 1] = health_keep_rows[check.name]
       run.journal.gate = rows
       save(run)
@@ -3129,14 +3145,15 @@ impl.gate = function(run, options)
     save(run)
     end -- not kept
   end
+  local waived_text = waived and ("; WAIVED: " .. waived.text) or ""
   if health_keep_rows and run.journal.gate_health then
     local gh = run.journal.gate_health
-    return true, { detail = string.format("kept from factory health: %s judged '0 blocking green' on tree %s (%s kept, not re-run); ran here because health does not run them: %s (all passed, weighted (%s)); %s",
+    return true, { detail = waived_text:gsub("^; ", "") .. (waived and "; " or "") .. string.format("kept from factory health: %s judged '0 blocking green' on tree %s (%s kept, not re-run); ran here because health does not run them: %s (all passed, weighted (%s)); %s",
       tostring(gh.commit):sub(1, 12), tostring(gh.tree_sha):sub(1, 12), table.concat(gh.kept_checks or {}, ", "),
       table.concat(gh.runs_here or {}, ", "), decorator ~= "" and decorator or "no weight available", tostring(gh.why)) }
   end
   return true, { detail = string.format("%d check(s) passed, weighted (%s)", #rows,
-                  decorator ~= "" and decorator or "no weight available") }
+                  decorator ~= "" and decorator or "no weight available") .. waived_text }
 end
 
 -- push: the landed tip into the incoming repository, read back. A push recorded done is never repeated, and
@@ -5694,7 +5711,7 @@ function M.report_text(journal)
     add("| check | result | seconds | tests |")
     add("| --- | --- | --- | --- |")
     for _, row in ipairs(journal.gate) do
-      local state = row.ok and "ok" or (row.retry and row.retry.ok and "FLAKY UNDER LOAD" or "failed")
+      local state = row.waived and "WAIVED" or (row.ok and "ok" or (row.retry and row.retry.ok and "FLAKY UNDER LOAD" or "failed"))
       add(string.format("| %s | %s | %s | %s |", tostring(row.name), state, tostring(row.seconds or "-"), tostring(row.tests or "-")))
     end
   end
@@ -5842,7 +5859,7 @@ end
 -- resumed landing is the SAME landing (FACTORY.md rule 10), and a resume must not quietly become the full
 -- pipeline, or lose the `--fix-main` that made it legal.
 local START_KEYS = { "full", "no_deploy", "account", "signer", "canary", "session", "release",
-  "landing", "gate", "fix_main", "no_health", "release_commit", "gate_full" }
+  "landing", "gate", "fix_main", "no_health", "release_commit", "gate_full", "waive", "waive_reason" }
 
 local function remember_start(run, options)
   local start = run.journal.start or {}
@@ -5922,6 +5939,14 @@ function M.run(options)
     print("release: refused(release_resume_of_landing): run " .. run.id .. " is a landing, not a release")
     print("release: next: wa land --run " .. run.id .. " --resume   (or a fresh release: wa release cut)")
     return 2
+  end
+  if options.waive or options.waive_reason then
+    local good, answer = M.waive_check(options)
+    if not good then
+      print("release: refused(" .. answer.error .. "): " .. answer.observed)
+      print("release: next: " .. answer.next)
+      return 2
+    end
   end
   if options.dry_run and options.release then return M.release_dry_run(run, options) end
   if options.dry_run then return M.dry_run(run, options) end
@@ -6511,6 +6536,58 @@ end
 
 -- `wa release cut --dry-run`: the plan, and whether signing and publishing are ready. Nothing is fetched,
 -- written, built or asked of GitHub beyond `gh auth status`.
+-- <options> -> true, { by = {name -> {name, path, sha256, reason}}, list, text } | false, {error, observed, next}.
+-- A WAIVER IS A RECORD, NOT A SKIP (Fable 01/12, law 9): release only; a reason; every entry <check>=<file> whose
+-- file exists and is non-empty, its sha256 taken now. A waiver with no evidence is a refusal by name.
+function M.waive_check(options, check_names)
+  local function refuse(err, observed, nxt) return false, { error = err, observed = observed, next = nxt } end
+  -- THE CHECKS A WAIVER MAY NAME: this run's gate checks when the gate asks, else every check the gate can run.
+  local known, known_list = {}, {}
+  if type(check_names) ~= "table" then
+    check_names = {}
+    for _, check in ipairs(M.DEFAULT_CHECKS or {}) do check_names[#check_names + 1] = check.name end
+  end
+  for _, name in ipairs(check_names) do known[tostring(name)] = true; known_list[#known_list + 1] = tostring(name) end
+  if not options.release then
+    return refuse("waive_not_release", "--waive is for a release cut only", "wa release cut --waive <check>=<evidence file> --waive-reason <text>")
+  end
+  local entries = options.waive
+  if type(entries) == "string" then entries = { entries } end
+  if type(entries) ~= "table" or #entries == 0 then
+    return refuse("waive_no_check", "--waive-reason was given but no --waive <check>=<evidence file>", "wa release cut --waive <check>=<evidence file> --waive-reason <text>")
+  end
+  local reason = trim(tostring(options.waive_reason or ""))
+  if reason == "" then
+    return refuse("waive_no_reason", "a waiver needs --waive-reason <text>: why this check is not run here", "add --waive-reason \"<why>\"")
+  end
+  local by, list = {}, {}
+  for _, entry in ipairs(entries) do
+    local name, path = tostring(entry):match("^([%w%-%._]+)=(.+)$")
+    if not name then
+      return refuse("waive_malformed", "--waive " .. tostring(entry) .. " is not <check>=<evidence file>", "wa release cut --waive cargo-codemode=/path/to/transcript.log")
+    end
+    if name == "fast" then
+      return refuse("waive_not_allowed", "fast is the suite: it is kept from factory health's verdict or run, never waived by hand",
+        "drop --waive fast; a red fast is fixed, or the cut takes a commit health judged green")
+    end
+    if not known[name] then
+      return refuse("waive_unknown_check", name .. " is not one of this run's gate checks (" .. table.concat(known_list, ", ") .. ")",
+        "name the check exactly as the gate does: " .. table.concat(known_list, ", "))
+    end
+    local text = read(path)
+    if not text or text == "" then
+      return refuse("waive_no_evidence", "the waiver of " .. name .. " names " .. path .. ", which " .. (text and "is empty" or "does not exist") ..
+        ": a waiver with no evidence is not a waiver", "run the check's proof by hand, save its transcript to that file, then cut again")
+    end
+    local sum = trim(tostring((M.exec("sha256sum " .. quote(path) .. " | cut -d' ' -f1", "", 30) or {}).stdout or ""))
+    by[name] = { name = name, path = path, sha256 = sum, reason = reason }
+    list[#list + 1] = by[name]
+  end
+  local parts = {}
+  for _, w in ipairs(list) do parts[#parts + 1] = w.name .. " (waived: " .. w.reason .. "; evidence " .. w.path .. " sha256 " .. w.sha256:sub(1, 16) .. ")" end
+  return true, { by = by, list = list, text = table.concat(parts, "; ") }
+end
+
 function M.release_dry_run(run, options)
   local repo = M.repo()
   print("release: dry run - nothing is fetched, built, signed, pushed, published or deployed")
@@ -6529,6 +6606,10 @@ function M.release_dry_run(run, options)
     end
   else
   print("release: from origin/main " .. (tip and tip:sub(1, 12) or "(unknown here)") .. " as this checkout has it (the run fetches first)  repository " .. tostring(repo))
+  end
+  if options.waive then
+    local good, answer = M.waive_check(options)
+    if good then print("release: gate waivers (recorded as WAIVED, never passed or kept): " .. answer.text) end
   end
   print("release: steps: collect (" .. (options.release_commit and "the named commit" or "main's tip") .. ") - plan - review/merge/push/main skipped (nothing to land) - gate (every check; kept where this tree already passed) - artifacts - sign - ship - publish - " ..
     (options.no_deploy and "deploy skipped (--no-deploy)" or "deploy") .. " - report")
@@ -6970,6 +7051,15 @@ function M.cli(argv)
       local value = read_value(flag); if not value then return 2 end
       options.account = value; index = index + 2
     elseif flag == "--no-deploy" then options.no_deploy = true; index = index + 1
+    elseif flag == "--waive" then
+      -- `wa release cut --waive <check>=<evidence file>`: THE HONEST HAND STEP (Fable 01/12, law 9) - one gate check
+      -- not run here, recorded as waived with its evidence and reason (M.waive_check), never as passed or kept.
+      local value = read_value(flag); if not value then return 2 end
+      options.waive = options.waive or {}
+      options.waive[#options.waive + 1] = value; index = index + 2
+    elseif flag == "--waive-reason" then
+      local value = read_value(flag); if not value then return 2 end
+      options.waive_reason = value; index = index + 2
     elseif flag == "--commit" then
       -- `wa release cut --commit <sha>`: a release of the commit factory health judged (M.release_commit_check).
       local value = read_value(flag); if not value then return 2 end
@@ -7033,6 +7123,8 @@ function M.cli(argv)
       print("  --until <step>         stop cleanly after that step: exit 0, result stopped_at_until")
       print("  --full                 ignore the plan: run every step and the whole suite (no narrowed rows)")
       print("  --gate-full            run the gate itself on a release: do not keep factory health's verdict")
+      print("  --waive <check>=<file> --waive-reason <text>   release only: that gate check is not run; it is recorded")
+      print("                         as waived with the evidence file's path and sha256 (refused without evidence)")
       print("  --signer <node|local>   where the release is signed (default: the node whose WA_VAULT_ADMIN_URL is set)")
       return 0
     elseif flag:sub(1, 2) ~= "--" then
