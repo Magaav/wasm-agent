@@ -6221,6 +6221,8 @@ function M.release_dry_run(run, options)
     else
       print("release: refused(" .. tostring(answer.error) .. "): " .. tostring(answer.observed or ""))
       if answer.next then print("release:   next: " .. tostring(answer.next)) end
+      -- A REFUSED COMMIT ENDS THE DRY RUN (Fable's read): no "ready" lines after it, as if the cut could run.
+      return 2
     end
   else
   print("release: from origin/main " .. (tip and tip:sub(1, 12) or "(unknown here)") .. " as this checkout has it (the run fetches first)  repository " .. tostring(repo))
