@@ -824,9 +824,11 @@ cmd_start() {
   rm -f "$M/run.pid" "$M/launch.pid"
   # 9>&- : the launcher must not inherit the start lock, or the lock would live as long as the run.
   if command -v setsid >/dev/null 2>&1; then
-    setsid nohup bash "$M/run.sh" >>"$M/out.log" 2>>"$M/err.log" </dev/null 9>&- &
+    # A worker runs low (scripts/lib/low-priority.sh: nice 19, idle IO, 4 build jobs; Fable 01/12): the lease holder's
+    # checks are the train. The wrapper execs, so the pid recorded below is the runner's own.
+    setsid nohup bash "$(dirname -- "${BASH_SOURCE[0]}")/lib/low-priority.sh" bash "$M/run.sh" >>"$M/out.log" 2>>"$M/err.log" </dev/null 9>&- &
   else
-    nohup bash "$M/run.sh" >>"$M/out.log" 2>>"$M/err.log" </dev/null 9>&- &
+    nohup bash "$(dirname -- "${BASH_SOURCE[0]}")/lib/low-priority.sh" bash "$M/run.sh" >>"$M/out.log" 2>>"$M/err.log" </dev/null 9>&- &
   fi
   pid=$!
   # The runner's own pid, recorded before it can write anything: from here on this mission has a launcher even
@@ -1351,7 +1353,7 @@ AMEND_RUNNER
   err_from=$(wc -c <"$M/err.log" 2>/dev/null); err_from=${err_from:-0}
   started=$(date +%s)
   if command -v setsid >/dev/null 2>&1; then
-    setsid nohup bash "$M/amend-run.sh" "$sid" "$label" >>"$M/out.log" 2>>"$M/err.log" </dev/null 9>&- &
+    setsid nohup bash "$(dirname -- "${BASH_SOURCE[0]}")/lib/low-priority.sh" bash "$M/amend-run.sh" "$sid" "$label" >>"$M/out.log" 2>>"$M/err.log" </dev/null 9>&- &
   else
     nohup bash "$M/amend-run.sh" "$sid" "$label" >>"$M/out.log" 2>>"$M/err.log" </dev/null 9>&- &
   fi

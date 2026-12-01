@@ -1472,7 +1472,7 @@ async function offLeaseProof(options, {canonical, dir, db, owner, plan: doorPlan
     say(`off the lease: ${options.branch}@${tip.slice(0, 12)} ${forced ? 'ran past the holder bound on the lease' : alone ? 'touches the landing path (it rides alone, so it arrives proven)' : 'reaches the WHOLE suite'}; running it on ${merged.slice(0, 12)} (origin/main ${base.slice(0, 12)} + the branch) in ${tree}, before it queues`);
     const started = Date.now();
     const log = path.join(dir, `offlease-${tip.slice(0, 12)}.log`);
-    const captured = await captureCommand({cwd: tree, command: `nice -n 10 ${SHIP_CHECK}`, env, log});
+    const captured = await captureCommand({cwd: tree, command: `bash scripts/lib/low-priority.sh ${SHIP_CHECK}`, env, log});
     const took = Math.round((Date.now() - started) / 1000);
     // A proof is for the tree that was checked: one that no longer reads back as the merge is unknown, not green.
     if (captured.code === 0 && !pinned()) {
@@ -1595,7 +1595,7 @@ function doorProof(options, {canonical, dir, db, owner, merged, tip, planLine}) 
     const started = Date.now();
     const log = path.join(dir, `door-proof-${tip.slice(0, 12)}.log`);
     say(`static door: ${options.branch} ${options.offLeaseForced ? 'ran past the holder bound' : 'touches the landing path'}; proving its own plan (${planLine}) on ${merged.slice(0, 12)} in ${tree}`);
-    const run = spawnSync('bash', ['-c', `nice -n 10 ${SHIP_CHECK}`], {cwd: tree, encoding: 'utf8', timeout: 3600000, maxBuffer: 256 << 20,
+    const run = spawnSync('bash', ['-c', `bash scripts/lib/low-priority.sh ${SHIP_CHECK}`], {cwd: tree, encoding: 'utf8', timeout: 3600000, maxBuffer: 256 << 20,
       env: {...checksEnvironment(canonical), WA_SHIP_BASE: resolveCommit(canonical, 'origin/main')}});
     fs.writeFileSync(log, `${run.stdout || ''}${run.stderr || ''}`);
     const took = Math.round((Date.now() - started) / 1000);

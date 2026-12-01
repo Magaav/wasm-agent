@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# scripts/lib/low-priority.sh (Fable 01/12): nice 19 + idle IO + 4 jobs, the pid kept; every launcher beside the lease uses it.
+set -uo pipefail
+here="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+fail=0; ok() { echo "ok - $1"; }; bad() { echo "FAIL $1"; fail=1; }
+dry=$(env -u CARGO_BUILD_JOBS -u WA_FAST_JOBS WA_LOW_PRIORITY_DRY=1 bash "$here/scripts/lib/low-priority.sh" true)
+printf '%s' "$dry" | grep -q '^nice -n 19' && ok "nice 19" || bad "no nice 19: $dry"
+command -v ionice >/dev/null 2>&1 && { printf '%s' "$dry" | grep -q 'ionice -c3' && ok "idle IO" || bad "no ionice -c3: $dry"; }
+printf '%s' "$dry" | grep -q 'CARGO_BUILD_JOBS=4 WA_FAST_JOBS=4' && ok "builds and runners capped at 4" || bad "caps: $dry"
+n=$(env -u CARGO_BUILD_JOBS bash "$here/scripts/lib/low-priority.sh" bash -c 'echo "$CARGO_BUILD_JOBS $(ps -o ni= -p $$)"')
+[ "$(echo $n)" = "4 19" ] && ok "the command runs at nice 19 with 4 jobs" || bad "ran as: $n"
+bash "$here/scripts/lib/low-priority.sh" bash -c 'sleep 1; :' & p=$!; sleep 0.3
+case "$(ps -o args= -p $p)" in "bash -c sleep 1; :") ok "exec: the launcher's pid is the command's own" ;; *) bad "pid $p is $(ps -o args= -p $p)" ;; esac
+wait $p
+c=$(grep -c 'lib/low-priority.sh" bash "$M/' "$here/scripts/mission.sh"); [ "$c" = 3 ] && ok "mission.sh start (both) and amend launch low" || bad "mission.sh launches low: $c of 3"
+c=$(grep -c 'bash scripts/lib/low-priority.sh ${SHIP_CHECK}' "$here/scripts/landing-queue.mjs"); [ "$c" = 2 ] && ok "the off-lease and door proofs run low" || bad "proofs low: $c of 2"
+exit $fail
