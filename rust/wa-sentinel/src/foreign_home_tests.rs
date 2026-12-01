@@ -59,3 +59,17 @@ fn a_fresh_home_is_claimed_by_its_first_caller() {
     let copy = dir.join("scratch/install/wa-sentinel");
     assert!(matches!(place_decision(&copy, None, Some(&dir.join("nothing/wa-sentinel")), &[]), Place::Claim(path) if path == std::fs::canonicalize(&copy).unwrap()));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_watcher_knows_when_its_box_is_gone() {
+    // Law 3: the lock the watcher holds must still be the file at its path; removed or replaced means the box is gone.
+    let dir = tree();
+    let path = dir.join("watcher.lock");
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path).unwrap();
+    assert!(super::box_still_mine(&lock, &path), "the box it opened is its box");
+    std::fs::remove_file(&path).unwrap();
+    assert!(!super::box_still_mine(&lock, &path), "a removed lock is a gone box");
+    std::fs::write(&path, b"").unwrap();
+    assert!(!super::box_still_mine(&lock, &path), "a new box at the same path is not this watcher's");
+}

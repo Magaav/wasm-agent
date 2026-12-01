@@ -1856,6 +1856,12 @@ MCP_NODE="$(command -v node)"
 if command -v cygpath >/dev/null 2>&1; then MCP_NODE="$(cygpath -m "$MCP_NODE")"; fi
 MCP_TEST_SOURCE="$WASM_AGENT_LUA_ROOT" WA_NODE="$MCP_NODE" WA_MCP_SCRIPT_DIR="$WASM_AGENT_LUA_ROOT/scripts" \
   WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-mcp.lua" "$BIN" --db "$DB.mcp" | grep 'mcp native ok'
+MCP_TEST_SOURCE="$WASM_AGENT_LUA_ROOT" WA_NODE="$MCP_NODE" WA_MCP_SCRIPT_DIR="$WASM_AGENT_LUA_ROOT/scripts" \
+  WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-mcp-supervisor.lua" "$BIN" --db "$DB.mcp-supervisor" | grep 'test-mcp-supervisor: '
+# A connector's stdio child is a process with a life (mission connector-supervisor): killing it mid-chat
+# costs ONE call - the session is replaced inside that call and a call that was provably never submitted is
+# retried once, in place - and /mcp says which state it went through. Before this row, the first read after
+# a kill answered mcp_session_unavailable and so did every later one.
 # A connector that names a vault entry is approved by the OPERATOR, and the approval is a digest over
 # every file its launch can run (docs/VAULT.md, rounds 5-6): the request file the child reads, the
 # interpreter the values are put in, every argument resolved from the connector's own directory, and
