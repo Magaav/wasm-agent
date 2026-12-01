@@ -151,6 +151,10 @@ Each row runs green on its own and prints its own count:
 | `landing-queue-lane` | `landing queue (lane): 53 checks passed` |
 | | **202** |
 
+A last sweep of the committed code, one row after another at 1-minute load 25 (the machine was at its busiest):
+seven rows, `exit=0`, 3.3 / 5.1 / 16.1 / 4.8 / 24.6 / 10.9 / 13.8 s - the slowest row still 24.6 s at load 25, and
+the counts 25 + 39 + 24 + 28 + 16 + 17 + 53 = 202.
+
 The appendix lists all 202: its seconds in the old file (the delta since the check before it), its position in the
 old file, the row it lives in now, and its name.
 
