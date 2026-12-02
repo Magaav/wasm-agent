@@ -676,8 +676,13 @@ cmd_stage() {
     printf 'PATH from %s/cargo/bin, CARGO_TARGET_DIR=%s is this mission'"'"'s only build dir. Never build,\n' "$TOOLCHAIN" "$TARGET_ROOT/m-$name"
     printf 'test or sync code on another node. Run long commands once in the foreground with a long timeout;\n'
     printf 'never poll an operation in a loop (the progress guard ends a turn that repeats one). Before calling\n'
-    printf 'a test failure yours, run it on the base (git stash) and name pre-existing failures in REPORT.md.\n'
-    printf 'Write REPORT.md in the worktree root. Commit locally; never push.\n'
+    printf 'a test failure yours, run it on the BASE IN A DETACHED WORKTREE, never by stashing your own tree - the\n'
+    printf 'stash stack is shared by every worktree of the checkout, so a stash taken here can be popped by another:\n'
+    printf '  git worktree add --detach <scratch-dir> %s   ...run the check there...   git worktree remove <scratch-dir>\n' "$base_sha"
+    printf 'Name the pre-existing failures in the report, and name the scratch dir you used.\n'
+    printf 'Write the report to %s/REPORT.md - the MISSION DIR, the absolute path this brief is in - and never into\n' "$M"
+    printf 'the worktree: the report is not part of the tree and is never committed. Commit your code locally;\n'
+    printf 'never push.\n'
     printf '\n## Amendments\n'
     printf 'The brief above is what you were started with. A change can arrive WHILE you work: it reaches you as a\n'
     printf 'message that begins "[amendment <UTC> from the planner]", and the same text is appended to brief.md\n'
@@ -1535,11 +1540,15 @@ one_status() { # <name>
   printf '%-10s %s\n' done "$done"
   printf '%-10s %s\n' failures "$failures"
   [ -n "$last" ] && printf '%-10s %s\n' last "$last"
-  # The handover file, where a session is told to write it (REPORT.md in the worktree root)
-  # and where the repo keeps a round report for a branch that has already landed
-  # (docs/missions/reports/<name>.md). Either one is the handover.
-  if [ -n "$wt" ] && [ -f "$wt/REPORT.md" ]; then
-    printf '%-10s %s\n' report "$wt/REPORT.md ($(wc -c <"$wt/REPORT.md") bytes)"
+  # THE HANDOVER LIVES IN THE MISSION DIR: the brief tells the session to write $M/REPORT.md and never the
+  # worktree (a report in the tree is a report that would be merged into main; the land door refuses such a
+  # branch by name, report_in_tree). It is read HERE FIRST. $wt/REPORT.md stays a FALLBACK for a mission staged
+  # before that rule - the line says which file it read, so an old report is never mistaken for the new one.
+  # docs/missions/reports/<name>.md is the round report the repo keeps for a branch that has already landed.
+  if [ -f "$M/REPORT.md" ]; then
+    printf '%-10s %s\n' report "$M/REPORT.md ($(wc -c <"$M/REPORT.md") bytes)"
+  elif [ -n "$wt" ] && [ -f "$wt/REPORT.md" ]; then
+    printf '%-10s %s\n' report "$wt/REPORT.md ($(wc -c <"$wt/REPORT.md") bytes; the old location, from a mission staged before the report moved to the mission dir)"
   elif [ -n "$wt" ] && [ -f "$wt/docs/missions/reports/$name.md" ]; then
     printf '%-10s %s\n' report "$wt/docs/missions/reports/$name.md ($(wc -c <"$wt/docs/missions/reports/$name.md") bytes)"
   fi
@@ -1579,14 +1588,17 @@ cmd_report() {
   if [ -s "$M/verify.log" ]; then tail -8 "$M/verify.log"; else say 'no verify run yet (mission.sh verify <name> <cmd...>)'; fi
   say ''
   say '-- handover'
-  local wt base_sha sid
+  local wt base_sha sid report
   wt=$(sed -n "s/^WT='\(.*\)'$/\1/p" "$M/env" 2>/dev/null)
   base_sha=$(sed -n "s/^BASE_SHA='\(.*\)'$/\1/p" "$M/env" 2>/dev/null)
-  if [ -n "$wt" ] && [ -f "$wt/REPORT.md" ]; then
-    say "REPORT.md $(wc -c <"$wt/REPORT.md") bytes; commits since base: $(git -C "$wt" log --oneline "$base_sha"..HEAD 2>/dev/null | wc -l)"
-    sed -n '1,12p' "$wt/REPORT.md"
+  # The mission dir first (where the brief says to write it), the worktree only as the old location.
+  report="$M/REPORT.md"
+  [ -f "$report" ] || report="$wt/REPORT.md"
+  if [ -n "$wt" ] && [ -f "$report" ]; then
+    say "$report $(wc -c <"$report") bytes; commits since base: $(git -C "$wt" log --oneline "$base_sha"..HEAD 2>/dev/null | wc -l)"
+    sed -n '1,12p' "$report"
   else
-    say 'no REPORT.md in the worktree yet'
+    say "no REPORT.md in the mission dir yet ($M/REPORT.md)"
   fi
   say ''
   say '-- errors (err.log, last 5)'

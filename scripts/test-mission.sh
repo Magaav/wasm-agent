@@ -213,6 +213,18 @@ MARKER="mission demo in $MISSIONS/demo/wt"
 has "$(cat "$MISSIONS/demo/prompt.md")" '## Where you are' 'the prompt still says where the session is'
 has "$(cat "$MISSIONS/demo/prompt.md")" "$MISSIONS/demo/wt" 'the prompt still names the worktree'
 has "$(cat "$MISSIONS/demo/prompt.md")" 'do not use session_worktree' 'the prompt forbids a session worktree'
+# THE REPORT LIVES IN THE MISSION DIR, AND THE BASE IS RUN IN A DETACHED WORKTREE (mission
+# brief-says-where-the-report-lives, found 02/12 21:27Z): the prompt said "run it on the base (git stash)" and
+# "Write REPORT.md in the worktree root", so every worker measured its base on the stash stack every worktree of
+# the checkout shares, and every worker wrote the handover into the tree a landing merges. Both lines were false.
+prompt=$(cat "$MISSIONS/demo/prompt.md")
+lacks "$prompt" 'git stash' 'the prompt never tells a worker to stash: the stash stack is shared by every worktree'
+has "$prompt" 'DETACHED WORKTREE' 'the base is run in a detached worktree'
+has "$prompt" 'git worktree add --detach' 'with the command that makes one'
+has "$prompt" 'git worktree remove' 'and the one that removes it after'
+has "$prompt" "$MISSIONS/demo/REPORT.md" 'the report is named by its absolute path in the MISSION DIR'
+lacks "$prompt" 'Write REPORT.md in the worktree root' 'and not in the worktree root any more'
+has "$prompt" 'never committed' 'the report is never committed'
 has "$(cat "$MISSIONS/demo/run.sh")" 'run.lock' 'the runner takes the lock before the node is asked for a session'
 has "$(cat "$MISSIONS/demo/run.sh")" 'lease.log' 'the runner records the take/bind/cli-exit in lease.log'
 has "$(cat "$MISSIONS/demo/run.sh")" 'chat --once' 'the runner is one fresh session'
@@ -407,6 +419,18 @@ out=$(run report demo)
 has "$out" '-- lease' 'report has a lease section'
 has "$out" 'cli-exit' 'report quotes the CLI exit from lease.log'
 has "$out" 'no REPORT.md' 'report says the handover file is missing'
+# THE HANDOVER IS READ FROM THE MISSION DIR FIRST, and the worktree copy is only the old location.
+printf '# demo, the handover
+' > "$MISSIONS/demo/REPORT.md"
+has "$(status_of demo)" "$MISSIONS/demo/REPORT.md" 'status reads the report in the mission dir'
+printf 'a stale copy in the tree
+' > "$MISSIONS/demo/wt/REPORT.md"
+has "$(status_of demo)" "$MISSIONS/demo/REPORT.md" 'and the mission-dir report wins over a copy in the worktree'
+has "$(run report demo)" "$MISSIONS/demo/REPORT.md" 'report shows the mission-dir handover'
+rm -f "$MISSIONS/demo/REPORT.md"
+has "$(status_of demo)" "$MISSIONS/demo/wt/REPORT.md" 'the worktree copy is still the fallback for a mission staged before the rule'
+has "$(status_of demo)" 'the old location' 'and the line says that is what it is'
+rm -f "$MISSIONS/demo/wt/REPORT.md"
 mkdir -p "$MISSIONS/demo/wt/docs/missions/reports"
 printf '# demo, round 4
 ' > "$MISSIONS/demo/wt/docs/missions/reports/demo.md"
