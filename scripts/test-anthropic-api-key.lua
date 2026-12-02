@@ -331,10 +331,21 @@ spend.WRITE_FAILURE = nil
 -- cache (cache_control = {type = 'ephemeral'}, no ttl field); if that ever becomes ttl: '1h', the price must
 -- change with it - so the row reads the adapter's own source.
 ok(spend.CACHE_TTL == '5m', 'the ledger prices cache writes at the 5-minute rate')
-local handle = io.open('lua/core/adapters/anthropic_messages.lua', 'rb')
-local adapter_source = handle and handle:read('a') or ''
-if handle then handle:close() end
-ok(adapter_source ~= '', 'the adapter source is readable')
+-- THE SOURCE THE NODE ACTUALLY RUNS. A checkout keeps it in the tree; an installed node has no tree at all
+-- and runs the copy the binary carries (`dofile`'s own rule: EMBEDDED when no lua root is set). Reading only
+-- the file made this section unmeasurable on the very install it is about, and this row now also runs FROM THE
+-- BUILT BINARY with cwd=/ (scripts/test-binary-data-files.sh).
+local function source_of(rel)
+  if type(EMBEDDED) == 'table' and type(EMBEDDED[rel]) == 'string' and EMBEDDED[rel] ~= '' then
+    return EMBEDDED[rel], 'embedded'
+  end
+  local handle = io.open(rel, 'rb')
+  local text = handle and handle:read('a') or ''
+  if handle then handle:close() end
+  return text, 'file '
+end
+local adapter_source, adapter_where = source_of('lua/core/adapters/anthropic_messages.lua')
+ok(adapter_source ~= '', 'the adapter source is readable (' .. tostring(adapter_where) .. ')')
 ok(adapter_source:find('cache_control', 1, true) ~= nil, 'the adapter places cache_control breakpoints')
 ok(adapter_source:find('ttl', 1, true) == nil,
   'and asks for NO ttl, so every breakpoint is the 5-minute cache the ledger prices')

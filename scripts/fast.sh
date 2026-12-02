@@ -1406,6 +1406,12 @@ WA_BIN="$bin" check features-registry node scripts/check-features-registry.mjs
 # verb with NO `--db` and NO lua root, from a directory that is not a checkout, against the same
 # binary every other check row here uses.
 WA_BIN="$bin" check features-canary-installed bash scripts/test-features-canary-installed.sh
+# THE DATA FILES THE BINARY DOES NOT EMBED (mission paid-route-works-from-an-installed-binary): every one of
+# them asked for by a node with no lua root and cwd=/, and then the paid route END TO END from the same binary.
+# FOUND 02/12: lua/core/spend.lua read the prices from a path relative to the working directory, so the paid
+# route refused every request before the model on every binary install - and no row noticed, because every row
+# ran from a checkout.
+WA_BIN="$bin" check binary-data-files bash scripts/test-binary-data-files.sh
 WA_BIN="$bin" check tz-component bash scripts/test-tz-component.sh
 WA_BIN="$bin" check outbox-component bash scripts/test-outbox-component.sh
 if command -v node >/dev/null 2>&1; then

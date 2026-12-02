@@ -88,15 +88,61 @@ local function describe(row)
     usd and string.format("$%.4f", usd) or "an unknown number of dollars")
 end
 
--- The file that owns the prices, as this process can reach it. WASM_AGENT_MODEL_PRICES is the test and operator
--- override; a checkout or an installed node has its tree at WASM_AGENT_LUA_ROOT (the same root that resolves
--- lua/vendor/json.lua).
-function M.prices_path()
+-- WHERE THE PRICES ARE, IN THE ORDER THIS PROCESS CAN REACH THEM. ONE list, read by M.prices and named by
+-- every refusal, so "where it looked" and "what it read" cannot disagree.
+--
+--   1. WASM_AGENT_MODEL_PRICES, the operator's and a test's override - ALONE when it is set, so a fixture can
+--      say "the file is missing" without a copy beside it answering instead.
+--   2. WASM_AGENT_LUA_ROOT/config/model-prices.json: a checkout, the same root that resolves lua/vendor/json.lua.
+--   3. <install dir>/config/model-prices.json: AN INSTALLED NODE. The binary embeds the Lua but NOT config/,
+--      so a node with no LUA_ROOT had nowhere to read the prices from and the paid route refused before the
+--      model on every binary install (MEASURED 02/12: `model_prices_unreadable: no price file at
+--      config/model-prices.json`, 0/10 on the published binary). The install directory is the one rule the
+--      installer, the sentinel and the core already share (lua/core/update.lua `install_dir`, scripts/deploy.sh
+--      INSTALL_DIR) and it is where the tree's own config/ data already lands: config/release-keys.txt ships
+--      to <install>/config/release-keys.txt. The prices ship the same way, in the same parts set
+--      (scripts/deploy-shipped.json, so one-commit-install's manifest covers it), because that file BELONGS to
+--      the operator - a reprice is one dated edit of a data file, not a rebuild of a binary.
+--   4. config/model-prices.json against the working directory, last and only for a checkout that set no root.
+--      It is the relative path that failed on every binary node, so it answers a developer's convenience and
+--      never a node's need.
+M.PRICES_REL = "config/model-prices.json"
+function M.prices_candidates()
+  local out = {}
   local override = host.getenv and host.getenv(M.PRICES_ENV) or ""
-  if override ~= "" then return override end
+  if type(override) == "string" and override ~= "" then return { override } end
   local root = host.getenv and host.getenv("WASM_AGENT_LUA_ROOT") or ""
-  if type(root) == "string" and root ~= "" then return (root:gsub("/+$", "")) .. "/config/model-prices.json" end
-  return "config/model-prices.json"
+  if type(root) == "string" and root ~= "" then
+    out[#out + 1] = (root:gsub("/+$", "")) .. "/" .. M.PRICES_REL
+  end
+  local install = M.install_dir()
+  if install ~= "" then out[#out + 1] = install .. "/" .. M.PRICES_REL end
+  out[#out + 1] = M.PRICES_REL
+  return out
+end
+
+-- WHERE THIS NODE'S INSTALL PUT ITS DATA, or "" when it cannot be named. `lua/core/update.lua` owns the rule
+-- (WA_INSTALL_DIR, else <home>/.local/bin on this OS and <LOCALAPPDATA>/wasm-agent on Windows) and the sentinel
+-- finds the node it restarts by it, so this must not be a second spelling of the same idea. Asked through a
+-- pcall and dofile'd lazily: spend.lua is loaded by provider.lua on the request path, and a module that fails
+-- to load must never take the price guard with it.
+function M.install_dir()
+  local ok, update = pcall(dofile, "lua/core/update.lua")
+  if not ok or type(update) ~= "table" or type(update.install_dir) ~= "function" then return "" end
+  local asked, dir = pcall(update.install_dir)
+  if not asked or type(dir) ~= "string" then return "" end
+  return (dir:gsub("/+$", ""))
+end
+
+-- The file that owns the prices, as this process can reach it: the first candidate that READS, else the first
+-- one it would have read (so a refusal names a real place rather than nothing).
+function M.prices_path()
+  local candidates = M.prices_candidates()
+  for _, path in ipairs(candidates) do
+    local text = host.read_file and host.read_file(path) or nil
+    if type(text) == "string" and text ~= "" then return path end
+  end
+  return candidates[1]
 end
 
 local loaded, loaded_from
@@ -104,18 +150,21 @@ local loaded, loaded_from
 -- change under a run (a reprice is a new build, and the file carries its own date).
 function M.prices()
   if loaded ~= nil then return loaded, loaded_from end
-  local path = M.prices_path()
-  local text = host.read_file and host.read_file(path) or nil
-  if type(text) ~= "string" or text == "" then
-    loaded, loaded_from = false, "no price file at " .. tostring(path)
-    return loaded, loaded_from
+  local tried = {}
+  for _, path in ipairs(M.prices_candidates()) do
+    local text = host.read_file and host.read_file(path) or nil
+    if type(text) == "string" and text ~= "" then
+      local ok, decoded = pcall(json.decode, text)
+      if not ok or type(decoded) ~= "table" or type(decoded.providers) ~= "table" then
+        loaded, loaded_from = false, tostring(path) .. " is not the price document"
+        return loaded, loaded_from
+      end
+      loaded, loaded_from = decoded, path
+      return loaded, loaded_from
+    end
+    tried[#tried + 1] = tostring(path)
   end
-  local ok, decoded = pcall(json.decode, text)
-  if not ok or type(decoded) ~= "table" or type(decoded.providers) ~= "table" then
-    loaded, loaded_from = false, tostring(path) .. " is not the price document"
-    return loaded, loaded_from
-  end
-  loaded, loaded_from = decoded, path
+  loaded, loaded_from = false, "no price file at " .. table.concat(tried, ", or ")
   return loaded, loaded_from
 end
 

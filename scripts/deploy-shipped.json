@@ -30,6 +30,7 @@
     "scripts/sign-release.sh",
     "components.lock",
     "config/release-keys.txt",
+    "config/model-prices.json",
     "scripts/check-graph-component.lua",
     "scripts/lib/shipped-manifest.sh",
     "scripts/lib/shipped-set.mjs"
