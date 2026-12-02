@@ -14,14 +14,14 @@ function check(value,label){assert.ok(value,label);checks++;}
 function run(program,args,cwd=tree,env=process.env){const r=spawnSync(program,args,{cwd,env,encoding:'utf8',windowsHide:true});assert.equal(r.status,0,r.stderr||r.stdout);return r.stdout.trim();}
 const git=(...args)=>run('git',args);
 const writeExec=(file,content)=>{fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,content);fs.chmodSync(file,0o755);};
-function verify(){
+function verify(overrides={}){
   // The host's own service never answers for the fixture: a host running a real node (openclaw, 30/10) or any
   // process that happens to be pid 1234 was read through /proc and the systemd unit. The synthetic /proc
   // says pid 1234 (the mocked listener) runs this fixture's install; no unit is installed.
+  // `overrides` is the one thing a scenario changes about this machine: its PATH, or which /proc it has.
   const env={...process.env,HOME:home,USERPROFILE:home,WA_INSTALL_DIR:install,WA_DEPLOY_ROOT:tree,WASM_AGENT_HOME:undefined,
     WA_PROC_ROOT:procRoot,WA_SERVICE_UNIT_FILE:path.join(mock,'no-such.service'),WA_SERVICE_PID:'0',
-    PATH:`${mock}${path.delimiter}${process.env.PATH}`};
-  env.PATH=`${mock}${path.delimiter}${process.env.PATH}`;
+    PATH:`${mock}${path.delimiter}${process.env.PATH}`,...overrides};
   const r=spawnSync('bash',[verifier,'--json'],{cwd:tree,env,encoding:'utf8',windowsHide:true});
   const result=JSON.parse(r.stdout.trim());
   return {status:r.status,result};
@@ -58,6 +58,16 @@ try {
   fs.writeFileSync(path.join(install,'serve.pid'),'1234');
 
   fs.mkdirSync(path.join(procRoot,'1234'),{recursive:true});fs.writeFileSync(path.join(procRoot,'1234','exe'),path.join(install,'wa')+'\n');
+  // AND THE SYNTHETIC /proc ANSWERS "WHO LISTENS ON 8799" THE WAY A REAL ONE DOES (lesson les-f74ed81fd1cd):
+  // /proc/net/tcp names the listening socket by inode and pid 1234 holds that inode as fd 3, so the fixture can
+  // be verified without the mocked `ss` - which is the dependency being removed. 8799 is 0x225F, read as the
+  // second half of the local address; `0A` is the LISTEN state and column 10 the inode.
+  fs.mkdirSync(path.join(procRoot,'net'),{recursive:true});
+  fs.writeFileSync(path.join(procRoot,'net','tcp'),
+    '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n'+
+    '   0: 0100007F:225F 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4242 1 0000000000000000 100 0 0 10 0\n');
+  fs.mkdirSync(path.join(procRoot,'1234','fd'),{recursive:true});
+  fs.symlinkSync('socket:[4242]',path.join(procRoot,'1234','fd','3'));
   // THE NODE'S OWN WAKE STATE IS PART OF WHAT AN INSTALL IS JUDGED ON (r8c item G, approved 24/11): the fixture's
   // node answers a REAL /health shape, and a dead loop has a scenario of its own below. Without a wakes object the
   // verifier reports UNKNOWN - correctly, and that would make the "consistent fixture" case red.
@@ -139,6 +149,57 @@ try {
     `a final record with a matching verdict passes: ${JSON.stringify(consistent.result.results.filter(item=>item.status!=='ok'))}`);
   check(consistent.result.results.find(item=>item.name==="the deploy's verdict matches the record")?.status==='ok',
     'the matching verdict is reported as ok, not skipped');
+
+  // THE INSTALL VERIFIER DOES NOT DEPEND ON `ss` (lesson les-f74ed81fd1cd). `ss` is an optional utility - a slim
+  // image ships no iproute2 - and the verifier read its absence as "nothing is listening" and reported a healthy
+  // install as FAILED. Two facts, then the fixture that proves they are the ones being tested: a PATH without
+  // `ss` leaves the verdict unchanged (the kernel's /proc answers), and a machine that has none of ss, netstat
+  // and /proc says "not checked" - a skip, never a failure.
+  if(process.platform!=='linux'){
+    console.log('listener-probe scenarios skipped: /proc/net/tcp is a Linux answer');
+  }else{
+    // A *directory* named `ss` does not mask the real utility: bash skips it and finds the real one further
+    // along the PATH (measured), so the PATH is one directory holding every tool this machine has except the
+    // probes. Nothing else about the run changes.
+    const binWithout=(deny)=>{
+      const dir=path.join(root,'bin-without-'+deny.join('-'));
+      if(fs.existsSync(dir)) return dir;
+      fs.mkdirSync(dir,{recursive:true});
+      for(const from of (process.env.PATH||'').split(path.delimiter)){
+        if(!from) continue;
+        let names=[];try{names=fs.readdirSync(from);}catch{continue;}
+        for(const name of names){
+          if(deny.includes(name)) continue;
+          const to=path.join(dir,name);
+          if(fs.existsSync(to)) continue;
+          try{fs.symlinkSync(path.join(from,name),to);}catch{}
+        }
+      }
+      return dir;
+    };
+    // The mocked /health (curl) is the one fixture program the probes must not hide.
+    const mockNoProbe=path.join(root,'mock-no-probe');fs.mkdirSync(mockNoProbe,{recursive:true});
+    fs.copyFileSync(path.join(mock,'curl'),path.join(mockNoProbe,'curl'));
+    const noProbePath=`${mockNoProbe}${path.delimiter}${binWithout(['ss','netstat','lsof','fuser','powershell.exe'])}`;
+    const probes=spawnSync('bash',['-c','command -v ss netstat lsof powershell.exe'],{env:{...process.env,PATH:noProbePath},encoding:'utf8'});
+    check(probes.status!==0&&probes.stdout.trim()==='',`the fixture PATH carries none of the listener probes: ${probes.stdout}`);
+
+    const noSs=verify({PATH:noProbePath});
+    const noSsRows=noSs.result.results.filter(item=>item.name==='the listener is the recorded pid');
+    check(noSs.status===0&&noSs.result.failed===0&&noSs.result.skipped===0,
+      `a PATH without ss leaves the verdict unchanged: ${JSON.stringify(noSs.result.results.filter(item=>item.status!=='ok'))}`);
+    check(noSsRows.length===1&&noSsRows[0].status==='ok'&&/asked via proc/.test(noSsRows[0].detail),
+      `the listener is named from /proc when ss is absent: ${JSON.stringify(noSsRows)}`);
+
+    // A machine with none of the three cannot be asked at all, and that is not the install's failure.
+    const noProbeRoot=path.join(root,'proc-no-probe');fs.mkdirSync(noProbeRoot,{recursive:true});
+    const unasked=verify({PATH:noProbePath,WA_PROC_ROOT:noProbeRoot});
+    const unaskedRows=unasked.result.results.filter(item=>item.name==='the listener is the recorded pid');
+    check(unasked.status===0&&unasked.result.failed===0,
+      `a machine that cannot be asked is not a failed install: ${JSON.stringify(unasked.result.results.filter(item=>item.status==='fail'))}`);
+    check(unaskedRows.length===1&&unaskedRows[0].status==='skip'&&/not checked/.test(unaskedRows[0].detail),
+      `an unnameable listener is "not checked", not FAIL: ${JSON.stringify(unaskedRows)}`);
+  }
   console.log(`verify install checks ok (${checks} checks, 0 skipped; isolated source/install fixture)`);
 } finally {
   assert.equal(path.dirname(path.resolve(root)),path.resolve(os.tmpdir()));
