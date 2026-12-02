@@ -242,15 +242,16 @@ signed in where the publish runs, and does main contain the previous release fro
 A bare `wa land --resume` never continues a release run, and a bare `wa release cut --resume` never continues a
 landing.
 
-`linux` publishes the PUBLIC channel - `releases/index-linux.json`, the bundle a machine with NO node installs
-from (`scripts/install.sh` -> `scripts/linux/bootstrap.sh`) - and `fresh` then INSTALLS what it published: the
-public one-liner into a scratch HOME and its default prefix, the release signature and the installer pin,
-`/health` from the node it installed, the updater's own `--check`, the same install plus `/health` for the
-arm64 bundle under qemu-user when this machine can execute one, and the upgrade from the PREVIOUS published
-release through that install's own updater. A proof it attempted and that failed stops the cut by name
-(`fresh_install_failed`, `fresh_health_failed`, `fresh_updater_not_current`, ...); a proof this machine cannot
-make is `not_proved` with the exact reason. The report carries it as `## install proofs`: one line per proof,
-proved or not proved and why, with macOS and Windows named as not proved (no public channel) instead of implied.
+**The cut starts itself inside the release lane's own unit.** `wa release cut` on a node with systemd starts a
+transient user unit (`wa-release-cut-<epoch>`) whose `EnvironmentFile=` is the lane's one file,
+`~/.wasm-agent/lane/release.env` - the only place the vault's admin URL and the token's path live - and whose
+`PATH` is discovered rather than guessed: the caller's own tool directories, `~/.cargo/bin` (cargo,
+cargo-zigbuild), `~/.local/bin` (zig), mise's `gh`, then the system dirs. It also gets `XDG_RUNTIME_DIR` and
+`DBUS_SESSION_BUS_ADDRESS` (addresses only) so `gh` can read its token from the desktop keyring. No secret is
+read, printed or copied by this program: systemd reads the file, and the paths and addresses are what appears in
+the command and in the dry run. A node with no `systemd-run`, or with no lane environment file, says so by name
+and runs the cut in the shell it was given; `--in-lane` asks for that deliberately. The child carries
+`--in-lane`, so a cut can never start a second unit in a loop.
 
 The gate accepts **factory health's verdict for the same tree**: `scripts/factory-health.sh` writes one
 `factory-health: <sha12> judged: ... 0 blocking green` line per judgement, and a release whose tree object is
@@ -269,11 +270,7 @@ with a 0-row run, EVERY full-run red of that run must be named in `scripts/facto
 the tree being released, one row per line with its reason). The reds, how each was confirmed, the hole and the
 allow-list go into the journal (`gate_health`) and into the gate step's detail; a red the file does not name
 refuses the keep BY NAME and the gate runs. A red whose confirm really ran needs no entry. `--gate-full` is the
-old behaviour on demand: the gate itself, never the kept verdict, and the evidence says so. Before the journal, the fetch
-and the build it asks three questions and refuses by name with the fix: can the signer reach the vault, is `gh`
-signed in where the publish runs, and does main contain the previous release from a full (not shallow) history.
-A bare `wa land --resume` never continues a release run, and a bare `wa release cut --resume` never continues a
-landing.
+old behaviour on demand: the gate itself, never the kept verdict, and the evidence says so.
 
 `linux` publishes the PUBLIC channel - `releases/index-linux.json`, the bundle a machine with NO node installs
 from (`scripts/install.sh` -> `scripts/linux/bootstrap.sh`) - and `fresh` then INSTALLS what it published: the
