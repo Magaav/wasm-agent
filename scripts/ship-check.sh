@@ -36,8 +36,8 @@ cleanup() { rm -rf "$work"; }
 trap cleanup EXIT
 say() { printf 'ship-check: %s\n' "$*"; }
 # THE REASON, NOT ONLY THE NAME (amendment 02/12 15:42Z): a row that fails on both trees with a DIFFERENT first line
-is not the same failure, so it is not "already red on main". scripts/fast-result.mjs records first_error per check;
-these two readers are what the attribution compares.
+# is not the same failure, so it is not "already red on main". scripts/fast-result.mjs records first_error per check;
+# these two readers are what the attribution compares.
 failing_lines() { # <result.json> -> section<TAB>name<TAB>first_error per failing row
   node -e '
     const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));

@@ -43,6 +43,12 @@ first_error_of() { head -1 "$1" 2>/dev/null; }
 WA_FAST_RETRY=""
 work="$SCRATCH/work"
 WORK="$SCRATCH/work"
+# The stray-command guard check_now calls since 02/12 (Fable 16:42Z): without it every case here would print
+# "wa_fast_stray_command_line: command not found" and the guard would stay inert - the same class of defect this
+# very guard exists for.
+stray_body="$(awk '/^wa_fast_stray_command_line\(\) \{/{inside=1} inside{print} inside&&/^}$/{exit}' scripts/fast.sh)"
+[ -n "$stray_body" ] && eval "$stray_body"
+type wa_fast_stray_command_line >/dev/null 2>&1 || wa_fast_stray_command_line() { :; }
 eval "$check_body"
 # How fast.sh calls it with one job (check(): check_jobs <= 1 -> check_now), and the evidence keeper a failing row
 # calls (scripts/test-fast-failed-evidence.sh proves that one): no evidence root here.

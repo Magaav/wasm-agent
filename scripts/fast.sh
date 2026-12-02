@@ -1189,6 +1189,32 @@ check_drain() { # wait for the pool, then print each row's lines and add its cou
   check_pending=""
 }
 check_alone() { check_drain; check_now "$@"; }
+# A STRAY LINE OF PROSE IS A RED ROW, NOT A WARNING (Fable 02/12 16:42Z). MEASURED: two comment lines of
+# scripts/ship-check.sh lost their "# " and bash ran them as commands on every proof; the row exited 0, so its log
+# carried "scripts/ship-check.sh: line 39: is: command not found" and nothing went red. bash -n cannot see it (it is
+# valid syntax) and the exit code hides it, so a script of ours that ran a command it does not have is recorded RED
+# when its output carries one of these lines naming a file under THIS repository's scripts/ tree:
+#   <file>: line <N>: <word>: command not found
+# The file must be ours AND exist: a row that provokes a missing command inside a captured sub-shell prints its own
+# /tmp path (and that output never reaches the row's stream), and a Lua row's message is not this shape. The pattern
+# is anchored - do not widen it.
+wa_fast_stray_command_line() { # <log> [root] -> file:line for each stray line of ours, nothing when clean
+  local log=${1:-} root=${2:-${ROOT:-$(pwd)}} hit f line_no out=''
+  [ -r "$log" ] || return 0
+  root=$(realpath -m -- "$root" 2>/dev/null || printf '%s' "$root")
+  while IFS= read -r hit; do
+    [ -n "$hit" ] || continue
+    f=${hit%: line *}
+    line_no=${hit#*: line }; line_no=${line_no%%:*}
+    case "$f" in /*) ;; *) f="$root/$f" ;; esac
+    f=$(realpath -m -- "$f" 2>/dev/null || printf '%s' "$f")
+    case "$f" in
+      "$root"/scripts/*) [ -f "$f" ] && out="${out}${out:+, }${f#"$root"/}:$line_no" ;;
+    esac
+  done < <(grep -E '^.*: line [0-9]+: .*: command not found$' "$log" 2>/dev/null)
+  printf '%s' "$out"
+}
+
 check_now() { name=$1; shift
   # A SHIP RUNS THE CHECKS ITS DIFF REACHES (five-lanes step 1, 30/11): WA_FAST_CHECKS names them, one per line
   # (scripts/lib/ship-select.mjs derives the list; scripts/ship-check.sh passes it). A check it does not name is
@@ -1243,6 +1269,19 @@ check_now() { name=$1; shift
   for v in ${row_env_saved[@]+"${row_env_saved[@]}"}; do export "${v?}"; done
   ran=$((ran + 1)); ms=$(( $(fast_now_ms) - s ))
   if [ "$c" = 0 ]; then
+    # A STRAY LINE OF PROSE IS A RED ROW, NOT A WARNING (Fable 02/12 16:42Z). Two comment lines of scripts/ship-check.sh
+    # lost their "# " and every proof printed "line 39: is: command not found"; the row exited 0, so nothing was red. A
+    # script of ours that ran a command it does not have has a defect even when its exit code is 0, so this row is RED
+    # and its first error names the file and the line (wa_fast_stray_command_line above, anchored, ours only).
+    local stray
+    stray="$(wa_fast_stray_command_line "$work/check-$name.log" "$ROOT")"
+    if [ -n "$stray" ]; then
+      fails=$((fails + 1)); failed_rows="$failed_rows $name"
+      echo "FAIL $name (exit 0, a stray command): $stray: command not found"
+      echo "fast:   $name ran a line it cannot execute, so it is red; its whole log: $work/check-$name.log"
+      record_row fail checks "$name" 0 "$ms" 0 "$stray: command not found (exit 0: a line of this row's own script ran a command it does not have)"
+      return 0
+    fi
     # A GREEN ROW THAT PRINTED SKIP IS A SKIP, NOT A PASS (item 10 of the node-ops round). Measured 19/11:
     # 52 test files print "SKIP <test>: <reason>" and exit 0 - a component this machine cannot build, a
     # fixture that is not installed. This runner collected those lines into the skips table and then recorded
@@ -1852,6 +1891,10 @@ check nodes-probe-not-attached bash scripts/test-nodes-probe-not-attached.sh
 check fast-row-cleared bash scripts/test-fast-row-cleared.sh
 # Only scripts/test.sh ran it, so it read the pool wrapper for a week after 4523d264b and nobody saw (30/11).
 check fast-skip-count bash scripts/test-fast-skip-count.sh
+# A STRAY LINE OF PROSE IS A RED ROW (Fable 02/12 16:42Z): two comment lines in scripts/ship-check.sh lost their "# "
+# and every proof printed "line 39: is: command not found" while nothing went red. The guard is read out of fast.sh and
+# run here, so a drift between the shipped runner and this row fails here.
+check fast-stray-command bash scripts/test-fast-stray-command.sh
 check fast-failed-evidence bash scripts/test-fast-failed-evidence.sh
 # ROWS THIS BRANCH CANNOT RUN ARE NOT WIRED HERE (review r2, A1). Eleven `check` lines named scripts that
 # only exist on change/node-ops (the probe rows, the build-record rows, the rollback row, the restore row,
