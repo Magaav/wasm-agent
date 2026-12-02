@@ -14,7 +14,7 @@ import {createQueueFixture, detachUnderWaCli} from './lib/landing-queue-fixture.
 
 await detachUnderWaCli(import.meta.url);
 const fx = createQueueFixture({part: 'lane'});
-const {CLI, WORK, ORIGIN, CANONICAL, ENV, SESSION, OTHER, check, git, q, qJson, rowIdOf, lander, waitFor, release, fixture, branch, waitUntilFree, endHolder} = fx;
+const {CLI, WORK, ORIGIN, CANONICAL, SIDE, ENV, SESSION, OTHER, check, git, q, qJson, rowIdOf, lander, waitFor, release, fixture, branch, upstreamMove, waitUntilFree, endHolder} = fx;
 
   // MEASURED 26/11 21:46Z: a worker ran `land --branch change/codemode-seam-leaves-the-host` from its own worktree; the
   // merge went into the canonical checkout and the unpushed merge 5ed64ea4 blocked the install. The four cases below
@@ -185,6 +185,42 @@ async function refusedLanding() {
     spawnSync('git', ['-C', CANONICAL, 'merge-base', '--is-ancestor', reworded, git(ORIGIN, 'rev-parse', 'refs/heads/main').trim()]).status === 1);
 }
 
+// A BRANCH'S OWN MERGE OF ORIGIN/MAIN IS NOT A LANDING MERGE, WHATEVER IT IS CALLED (Fable 02/12; red before the fix).
+// Measured 02/12 16:35Z: stack-2b was refused push_range_foreign because node-pid's own merge of origin/main (2c5092aa5)
+// carried the subject "merge(change/node-pid-has-one-owner): merge origin/main ..." - wa's own merge writes that form,
+// and the queue read a SUBJECT as another landing's merge. It landed by hand (#325) after a subject rewrite on a copy.
+// Here: a branch cut from main, origin/main moves under it, and the branch merges origin/main with exactly that subject.
+// It LANDS, because the queue's own log records no merge for it - the fact is the only signal that refuses.
+async function workerMergeNotForeign() {
+  branch('change/worker-merge', 'docs/worker-merge.md', '# worker merge\n');
+  // The other landing moves main from the side checkout, which earlier cases left behind: bring it to the remote main
+  // first, or its push is rejected and the case proves nothing about the push filter.
+  git(SIDE, 'fetch', '-q', 'origin');
+  git(SIDE, 'reset', '-q', '--hard', 'origin/main');
+  upstreamMove('docs/moved-under.md', '# moved under\n', 'another landing moves main while the worker merges');
+  // The canonical checkout catches up the way it does when another node moved main: a fast-forward, nothing merged, so
+  // the case is the worker's own merge and not a stale canonical tree (which a land refuses by name before this rule).
+  git(CANONICAL, 'merge', '-q', '--ff-only', 'origin/main');
+  git(CANONICAL, 'checkout', '-q', 'change/worker-merge');
+  git(CANONICAL, 'merge', '-q', '--no-ff', '-m', 'merge(change/worker-merge): merge origin/main into change/worker-merge', 'origin/main');
+  git(CANONICAL, 'checkout', '-q', 'main');
+  const tip = git(CANONICAL, 'rev-parse', 'change/worker-merge').trim();
+  const parents = git(CANONICAL, 'rev-list', '--parents', '-n', '1', tip).trim().split(' ').slice(1);
+  check('the case is the queue\'s own form: a two-parent merge whose subject reads merge(<branch>): ',
+    parents.length === 2 && /^merge\(change\/worker-merge\): /.test(git(CANONICAL, 'log', '-1', '--format=%s', tip).trim()),
+    `${parents.length} parent(s): ${git(CANONICAL, 'log', '-1', '--format=%s', tip).trim()}`);
+  const originBefore = git(ORIGIN, 'rev-parse', 'refs/heads/main').trim();
+  const landed = q(['land', '--branch', 'change/worker-merge', '--owner', SESSION, '--checks', 'echo fixture-checks-ran']);
+  check('a worker merge whose subject copies the queue\'s form LANDS', landed.status === 0, landed.stdout + landed.stderr);
+  check('...it is not refused as push_range_foreign', !/push_range_foreign/.test(landed.stdout + landed.stderr), landed.stdout + landed.stderr);
+  const mainAfter = git(ORIGIN, 'rev-parse', 'refs/heads/main').trim();
+  check('...main advanced and carries what the worker merged, not only its own commit',
+    mainAfter !== originBefore && spawnSync('git', ['-C', CANONICAL, 'merge-base', '--is-ancestor', tip, mainAfter]).status === 0
+      && spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:docs/worker-merge.md']).status === 0
+      && spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:docs/moved-under.md']).status === 0,
+    `main ${mainAfter}, worker tip ${tip}`);
+}
+
 // A ROW ENDED WHILE IT WAITED IS NEVER GRANTED (Fable 01/12; withdrawing #227 by hand showed it: the waiter left its
 // loop and took the lease). A holder keeps the lease; two landers wait; the first one's row is withdrawn from outside.
 // When the holder releases, the withdrawn lander exits naming its state, the NEXT waiter is granted and lands, and the
@@ -305,6 +341,7 @@ await fx.run(async () => {
   laneOnly();
   await rejudge();
   await refusedLanding();
+  await workerMergeNotForeign();
   await withdrawnWaiter();
   await withdrawVerb();
   await reexec();
