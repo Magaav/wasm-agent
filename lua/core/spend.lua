@@ -63,6 +63,31 @@ M.PRICES_ENV = "WASM_AGENT_MODEL_PRICES"
 -- changing with it.
 M.CACHE_TTL = "5m"
 
+-- THE BOOK MUST BE WRITABLE, AND A FAILED WRITE MUST NOT BE FORGOTTEN. A reply that cannot be recorded is spend
+-- nobody can see: the ceiling would never arrive, which is the same as having no ceiling. So the capability is
+-- asked for before a request (M.can_record, refused by M.require) and a write that FAILS leaves a flag here that
+-- refuses the next round with the reply's own numbers in the sentence - the request was already made and paid
+-- for, so its usage is reported rather than dropped.
+M.WRITE_FAILURE = nil
+
+function M.can_record()
+  return type(host.append_file) == "function"
+end
+
+-- The unrecorded reply, if there is one (nil otherwise). Read by /stats, a row, and M.gate.
+function M.write_failure()
+  return M.WRITE_FAILURE
+end
+
+local function describe(row)
+  if type(row) ~= "table" then return "" end
+  local usd = tonumber(row.usd)
+  return string.format("%s: %d input, %d output, %d cache read, %d cache write tokens = %s",
+    tostring(row.model or "?"), tonumber(row.input) or 0, tonumber(row.output) or 0,
+    tonumber(row.cache_read) or 0, tonumber(row.cache_write) or 0,
+    usd and string.format("$%.4f", usd) or "an unknown number of dollars")
+end
+
 -- The file that owns the prices, as this process can reach it. WASM_AGENT_MODEL_PRICES is the test and operator
 -- override; a checkout or an installed node has its tree at WASM_AGENT_LUA_ROOT (the same root that resolves
 -- lua/vendor/json.lua).
@@ -177,6 +202,11 @@ function M.require(provider_id, model)
       tostring(M.prices_path()) .. "; this turn was not started. Add the model's prices to that file " ..
       "(it carries the date and the source of every number) or pick a model it prices"
   end
+  if not M.can_record() then
+    return "spend_book_unwritable: this node has no append_file, so what a reply costs could not be recorded, " ..
+      "the day book would stay empty and the daily ceiling would never arrive; this turn was not started and " ..
+      "nothing was sent. Set " .. M.CEILING_ENV .. "=off to run this route unmetered on purpose"
+  end
   return nil
 end
 
@@ -238,7 +268,11 @@ local function round6(value) return math.floor(value * 1000000 + 0.5) / 1000000 
 function M.record(provider_id, model, usage, opts)
   opts = opts or {}
   if type(provider_id) ~= "string" or provider_id == "" then return nil, "no provider named" end
-  if type(host.append_file) ~= "function" then return nil, "host_has_no_append_file" end
+  if not M.can_record() then
+    M.WRITE_FAILURE = { provider = provider_id, model = tostring(model), session = tostring(opts.session or ""),
+      at = math.floor(((host.now and host.now() or os.time() * 1000)) / 1000) }
+    return nil, "spend_book_unwritable: this node has no append_file"
+  end
   local dollars, detail = M.dollars(provider_id, model, usage)
   local row = {
     provider = provider_id, model = tostring(model), session = tostring(opts.session or ""),
@@ -254,7 +288,12 @@ function M.record(provider_id, model, usage, opts)
     row.cache_read, row.cache_write = count("cache_read_tokens"), count("cache_write_tokens")
   end
   local day = M.today()
-  pcall(host.append_file, M.path_for(day), json.encode(row) .. "\n")
+  local wrote, written = pcall(host.append_file, M.path_for(day), json.encode(row) .. "\n")
+  if not wrote or written ~= true then
+    -- The reply is paid for and the book did not take it: keep ITS numbers, so the refusal can report them.
+    M.WRITE_FAILURE = row
+    return nil, "spend_book_unwritable: " .. tostring(M.path_for(day)) .. " did not take the record"
+  end
   -- The window advances one day at a time without listing the directory: the day that falls out of it is a name
   -- this process can compute.
   if type(host.delete_file) == "function" then
@@ -310,7 +349,18 @@ end
 function M.gate(provider_id, opts)
   opts = type(opts) == "table" and opts or {}
   local ceiling = M.ceiling_usd(provider_id)
+  -- "off" is the operator saying "unmetered on purpose", so it disables the book's refusal too.
   if not ceiling then return nil end
+  -- A REPLY THAT COULD NOT BE RECORDED REFUSES THE NEXT ROUND, ONCE, with its own usage in the sentence: the
+  -- spend is real, it is just not in the book, and letting the turn continue would make the total a guess.
+  local unwritten = M.WRITE_FAILURE
+  if unwritten then
+    M.WRITE_FAILURE = nil
+    return "spend_book_unwritable: the reply just made could not be written to " .. tostring(M.path_for(M.today())) ..
+      ", so this turn was stopped at its next round and its spend is not in the daily total: " ..
+      describe(unwritten) .. ". Fix the state directory this node writes (it may be read-only or full), or set " ..
+      M.CEILING_ENV .. "=off to run this route unmetered on purpose"
+  end
   local bucket = M.today_spend(provider_id)
   local spent = tonumber(bucket and bucket.usd) or 0
   local round = tonumber(opts.round)

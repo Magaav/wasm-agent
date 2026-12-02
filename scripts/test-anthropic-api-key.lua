@@ -278,6 +278,54 @@ host.getenv = fixture.getenv({ ANTHROPIC_API_KEY = 'sk-ant-fixture-0001\n', WASM
 spend.forget_prices()
 ok(spend.require('anthropic-api', 'claude-haiku-5-5') == nil, 'and a readable one passes again')
 
+-- ---- 7c2. THE BOOK THAT CANNOT BE WRITTEN -----------------------------------------------------
+-- A reply nobody can record is spend nobody can see: the ceiling would never arrive. So the capability is
+-- asked for before a request, and a write that FAILS refuses the next round with that reply's own numbers.
+local real_append = host.append_file
+ok(type(real_append) == 'function', 'this host has append_file, so the book can be written')
+ok(spend.can_record() == true and spend.require('anthropic-api', 'claude-haiku-5-5') == nil, 'and the guard passes')
+host.append_file = nil
+spend.WRITE_FAILURE = nil
+ok(spend.can_record() == false, 'with no append_file the capability answers false')
+local unwritable = spend.require('anthropic-api', 'claude-haiku-5-5')
+ok(tostring(unwritable):find('spend_book_unwritable', 1, true) ~= nil, 'and the guard REFUSES by that name: ' .. tostring(unwritable))
+ok(tostring(unwritable):find('not started', 1, true) ~= nil, 'before the turn starts')
+ok(tostring(unwritable):find('ceiling would never arrive', 1, true) ~= nil, 'and says what an unrecorded spend means')
+local no_record, why_not = spend.record('anthropic-api', 'claude-haiku-5-5', { input_tokens = 50000, output_tokens = 1000 }, { session = 's-x' })
+ok(no_record == nil and tostring(why_not):find('spend_book_unwritable', 1, true) ~= nil, 'a record with no book answers the same name')
+ok(type(spend.write_failure()) == 'table', 'and the failure is remembered')
+host.append_file = real_append
+
+-- The append itself fails (a read-only or full state directory): the reply is paid for, so its numbers travel.
+host.append_file = function() return false end
+spend.WRITE_FAILURE = nil
+local wrote, detail = spend.record('anthropic-api', 'claude-haiku-5-5',
+  { input_tokens = 50000, output_tokens = 1000 }, { session = 's-y' })
+ok(wrote == nil and tostring(detail):find('spend_book_unwritable', 1, true) ~= nil, 'a failed append is not swallowed: ' .. tostring(detail))
+local kept = spend.write_failure()
+ok(type(kept) == 'table' and kept.input == 50000 and kept.output == 1000, 'the unrecorded reply is kept with its tokens')
+ok(kept and math.abs((kept.usd or 0) - 0.0055) < 1e-9, 'and its dollars: ' .. tostring(kept and kept.usd))
+local stopped_round = spend.gate('anthropic-api', { round = 3 })
+ok(tostring(stopped_round):find('spend_book_unwritable', 1, true) ~= nil,
+  'the NEXT round is refused under the same name: ' .. tostring(stopped_round))
+ok(tostring(stopped_round):find('50000 input', 1, true) ~= nil and tostring(stopped_round):find('$0.0055', 1, true) ~= nil,
+  'and the refusal carries the request that was already made: ' .. tostring(stopped_round))
+ok(tostring(stopped_round):find('stopped at its next round', 1, true) ~= nil, 'and says the turn was stopped')
+ok(spend.write_failure() == nil, 'reported once, then cleared')
+ok(spend.gate('anthropic-api', { round = 4 }) == nil or tostring(spend.gate('anthropic-api', { round = 4 })):find('spend_book_unwritable', 1, true) == nil,
+  'a second round is not refused by the same failure twice')
+spend.record('anthropic-api', 'claude-haiku-5-5', { input_tokens = 1000, output_tokens = 0 }, { session = 's-z' })
+spend.WRITE_FAILURE = nil
+host.append_file = function() return false end
+spend.record('anthropic-api', 'claude-haiku-5-5', { input_tokens = 1000, output_tokens = 0 }, { session = 's-z' })
+host.getenv = fixture.getenv({ ANTHROPIC_API_KEY = 'sk-ant-fixture-0001\n', WASM_AGENT_SPEND_DAILY_USD = 'off' }, real_getenv)
+spend.WRITE_FAILURE = nil
+spend.record('anthropic-api', 'claude-haiku-5-5', { input_tokens = 1000, output_tokens = 0 }, { session = 's-z' })
+ok(spend.gate('anthropic-api', { round = 2 }) == nil, 'off disables the book refusal too: unmetered on purpose')
+host.append_file = real_append
+host.getenv = fixture.getenv({ ANTHROPIC_API_KEY = 'sk-ant-fixture-0001\n' }, real_getenv)
+spend.WRITE_FAILURE = nil
+
 -- ---- 7d. THE CACHE TTL THE PRICE ASSUMES -------------------------------------------------------
 -- The rate a cache write is priced at is the TTL the request asked for. The adapter asks for the 5-minute
 -- cache (cache_control = {type = 'ephemeral'}, no ttl field); if that ever becomes ttl: '1h', the price must
