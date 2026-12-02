@@ -1366,6 +1366,11 @@ if command -v node >/dev/null 2>&1; then
   # path that changes no verdict, Fable's rule that a row this branch's own diff touches is never "already red on main",
   # and the status line's two windows. A real repository, real processes and a stub ship-check.
   check proof-records node scripts/test-proof-records.mjs
+  # WHO ANSWERS "IS THIS ROW RED ON THE BASE" (mission every-proof-leaves-a-record, amendment 02/12 15:31Z): health
+  # answers once when it has a verdict for the base sha and nothing is re-run (scripts/lib/base-verdict.sh); a row it
+  # called green there and that is red here is the BRANCH's, never main's. The row that a probe of a RED branch was
+  # PROVEN GREEN for. Real ship-check.sh, a fixture repo whose check trips over a file the branch adds.
+  check base-verdict bash scripts/test-base-verdict.sh
   # The lease a lander takes waits out another process's probe (01/12: #237's lander died on "database is locked").
   check sqlite-lease node scripts/test-sqlite-lease.mjs
 check ship-check node scripts/test-ship-check.mjs

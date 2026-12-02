@@ -35,7 +35,20 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/ship-check-XXXXXX")
 cleanup() { rm -rf "$work"; }
 trap cleanup EXIT
 say() { printf 'ship-check: %s\n' "$*"; }
+# THE REASON, NOT ONLY THE NAME (amendment 02/12 15:42Z): a row that fails on both trees with a DIFFERENT first line
+is not the same failure, so it is not "already red on main". scripts/fast-result.mjs records first_error per check;
+these two readers are what the attribution compares.
+failing_lines() { # <result.json> -> section<TAB>name<TAB>first_error per failing row
+  node -e '
+    const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+    for (const c of r.checks || []) if (c.status === "fail") console.log([c.section, c.name, String(c.first_error || "").replace(/\t/g, " ").slice(0, 240)].join("\t"));
+  ' "$1" 2>/dev/null || true
+}
+first_failing_line() { # <lines file> <section> <name> -> that row's first failing line, empty when it did not fail
+  awk -F'\t' -v sect="$2" -v want="$3" '$1 == sect && $2 == want { print $3; exit }' "$1" 2>/dev/null
+}
 . "$(dirname -- "$0")/lib/main-red-attribution.sh"
+. "$(dirname -- "$0")/lib/base-verdict.sh"
 items="$(git rev-parse --git-common-dir)/wa-factory"; mkdir -p "$items"
 started=$(date +%s)
 
@@ -111,11 +124,9 @@ if [ "$code" = 0 ]; then say "green in $(( $(date +%s) - started ))s"; exit 0; f
 if [ "$code" = 3 ]; then say "the machine could not run the checks (exit 3)"; exit 3; fi
 if [ "$code" = 124 ]; then say "fast.sh made no progress for ${WA_STALL_S:-900} s - no output, no CPU, no lock wait - and was stopped (see the STALLED line)"; echo "SHIP-FAIL stalled (no progress; the STALLED line above names where)"; exit 1; fi
 
-# The names that failed here, by section.
-node -e '
-  const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-  for (const c of r.checks || []) if (c.status === "fail") console.log(c.section + "\t" + c.name);
-' "$work/here.json" > "$work/failed" 2>/dev/null || true
+# The names that failed here, by section - and WHY, because the reason is half of the comparison now.
+failing_lines "$work/here.json" > "$work/here.lines"
+cut -f1,2 "$work/here.lines" > "$work/failed" 2>/dev/null || : > "$work/failed"
 if [ ! -s "$work/failed" ]; then
   say "fast.sh exited $code and named no failing row: the failure is the runner's own contract, charged to this branch"
   echo "SHIP-FAIL fast.sh (exit $code, no failing row named)"
@@ -135,10 +146,26 @@ if [ -s "$work/failed.other" ]; then
   say "$(grep -c . "$work/failed.other") failure(s) this branch adds in sections that cannot be re-run by name ($(( $(date +%s) - started ))s)"
   phase charged; exit 1
 fi
-say "$(wc -l < "$work/failed" | tr -d ' ') failing name(s) here; re-running them on $base to see which are main's own"
+say "$(wc -l < "$work/failed" | tr -d ' ') failing name(s) here; asking who says they are main's own"
 
 # Main, for exactly those names. Crate/other sections are not re-runnable by name: charged here.
 basecommit=$(git rev-parse "$base") || { say "cannot resolve $base"; exit 1; }
+base_short=$(git rev-parse --short "$basecommit")
+# HEALTH ANSWERS FIRST (amendment 02/12 15:31Z, and it is the most serious defect we have had). MEASURED, the union's
+# prove (0bb467b5d + main e0fcfb45): the branch ADDED scripts/lib/recorded-readers.sh, the check fast-rows was red on
+# it, this leg re-ran that row on a base tree of its own, the re-run also said red - and the ship filed it "already red
+# on main, not this branch's", so the proof said GREEN for a RED branch. Health's own result for that commit
+# (fast-result-e0fcfb454ef2.json) says fast-rows = pass. A re-run is a second opinion, and a second opinion in another
+# environment is not a fact about main.
+#
+# So: when health has a real verdict for the base sha, THAT verdict is the answer and nothing is re-run. One question,
+# one owner (scripts/lib/base-verdict.sh is the reader, and the one place a later owner changes).
+health_says=0
+# The charges made BELOW the base question (a different reason on the same name) are counted here, with the ones the
+# confirmation stage makes, so the exit status is one number however a row was charged.
+new=0; flaky=""
+have_health=$(wa_base_has_verdict "$basecommit" && echo yes || echo no)
+: > "$work/base.failed"
 # ONE STABLE BASE TREE, reused under a lock (30/11): a new worktree path per run is a new cargo target dir, and the
 # measured confirmation of one red row cost 650 s + 1000 s of COLD builds of main. Warm, it is a row's own time.
 # A LOW RUN HAS ITS OWN BASE TREE (01/12: a keystone's door proof waited 13 min on this lock behind a worker's
@@ -148,21 +175,57 @@ basecommit=$(git rev-parse "$base") || { say "cannot resolve $base"; exit 1; }
 # ship-base-work (scripts/landing-queue.mjs), so two proofs never queue on one another about main.
 base_name="${WA_SHIP_BASE_NAME:-ship-base}"
 base_tree="$items/$base_name"
-exec 8>"$items/$base_name.lock"; flock 8
-if git -C "$base_tree" rev-parse --git-dir >/dev/null 2>&1; then
-  git -C "$base_tree" checkout -q --detach --force "$basecommit" 2>/dev/null && git -C "$base_tree" clean -qfd 2>/dev/null \
-    || { say "cannot move $base_tree to $base"; exit 1; }
+# NO LOCK, NO TREE WHEN HEALTH ANSWERS (amendment 02/12 15:31Z): nothing is re-run, so nothing waits on the base lock.
+if [ "$have_health" = yes ]; then
+  health_says=1
+  say "health has graded $base_short ($(wa_base_source "$basecommit")): its verdict says which of these rows are main's own, and no base re-run happens"
 else
-  rm -rf "$base_tree"; git worktree prune 2>/dev/null
-  git worktree add --detach -q "$base_tree" "$basecommit" 2>/dev/null || { say "cannot make a worktree of $base"; exit 1; }
+  say "no health verdict for $base_short: re-running them on $base in a clean tree of that commit, and nothing else"
+  exec 8>"$items/$base_name.lock"; flock 8
+  if git -C "$base_tree" rev-parse --git-dir >/dev/null 2>&1; then
+      # -fdx, NOT -fd (amendment 02/12 15:42Z, step 0's 3.2): ignored files survive -qfd and the tree is reused, so a
+    # base tree is only as clean as the last mover left it. The build directory is NOT in the tree (CARGO_TARGET_DIR
+    # below), so cleaning it costs no rebuild.
+    git -C "$base_tree" checkout -q --detach --force "$basecommit" 2>/dev/null && git -C "$base_tree" clean -qfdx 2>/dev/null \
+      || { say "cannot move $base_tree to $base"; exit 1; }
+  else
+    rm -rf "$base_tree"; git worktree prune 2>/dev/null
+    git worktree add --detach -q "$base_tree" "$basecommit" 2>/dev/null || { say "cannot make a worktree of $base"; exit 1; }
+  fi
+  # THE BASE TREE IS THE BASE COMMIT AND NOTHING ELSE (amendment 02/12 15:31Z (a)): a re-run that can see the branch's
+  # tree answers a different question, and its answer was, measured, the wrong one. Read back before the run.
+  base_tree_ok() {
+    local head dirt
+    head=$(git -C "$base_tree" rev-parse HEAD 2>/dev/null)
+    dirt=$(git -C "$base_tree" status --porcelain --untracked-files=normal 2>/dev/null | head -1)
+    [ "$head" = "$basecommit" ] && [ -z "$dirt" ]
+  }
+  if ! base_tree_ok; then
+    say "the base tree $base_tree does not read back as $base_short and clean (here: $(git -C "$base_tree" rev-parse --short HEAD 2>/dev/null || echo unreadable)); a re-run there says nothing about this branch"
+    exit 3
+  fi
+  # ALONE (WA_FAST_ALONE=1, scripts/lib/fast-rows.sh): one question about named rows - not the 32 core rows again.
+  # AND IN ITS OWN ENVIRONMENT (env -u): the base run must not inherit one variable that names another tree or home -
+  # WASM_AGENT_LUA_ROOT is how a row reaches a tree that is not the one it is running in, which is the defect itself.
+  # IN THE SAME MODE THE BRANCH RAN IN (amendment 02/12 15:42Z, step 0's 2b-i/ii): NOT ALONE. WA_FAST_ALONE=1 makes
+  # the runner skip the core rows, and a row that asserts what the runner normally ADDS (fast-rows, land-rows, ...)
+  # then fails on EVERY commit - measured: the union's base re-run said "the row-environment probe is not first"
+  # while health's normal run of that commit was green. A row red on the base only because of the mode is not main's.
+  # AND WITH ITS OWN BUILD DIRECTORY (step 0's 3.4): a CARGO_TARGET_DIR inherited from the caller is ONE directory for
+  # both trees, so the base verdict could be graded by the branch's binary. Its own dir stays warm across runs.
+  ( cd "$base_tree" && env -u WA_BIN -u WA_FAST_ALONE -u WASM_AGENT_LUA_ROOT -u WASM_AGENT_HOME -u WASM_AGENT_DB -u WA_COMPONENTS_DIR -u WA_FAST_REAL_STATE \
+      CARGO_TARGET_DIR="$items/$base_name.target" \
+      WA_FAST_ROWS="$work/failed.rows" WA_FAST_CHECKS="$work/failed.checks" WA_FAST_RESULT="$work/base.json" \
+      bash "$wd" --name ship-check-base -- bash scripts/fast.sh ) > "$work/base.log" 2>&1
+  if ! base_tree_ok; then
+    say "the base tree moved under the re-run ($(git -C "$base_tree" rev-parse --short HEAD 2>/dev/null || echo unreadable)); its answer is not about $base_short and nothing is judged from it"
+    exit 3
+  fi
 fi
-# ALONE (WA_FAST_ALONE=1, scripts/lib/fast-rows.sh): one question about named rows - not the 32 core rows again.
-( cd "$base_tree" && WA_FAST_ALONE=1 WA_FAST_ROWS="$work/failed.rows" WA_FAST_CHECKS="$work/failed.checks" WA_FAST_RESULT="$work/base.json" \
-    bash "$wd" --name ship-check-base -- bash scripts/fast.sh ) > "$work/base.log" 2>&1
-node -e '
-  const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-  for (const c of r.checks || []) if (c.status === "fail") console.log(c.section + "\t" + c.name);
-' "$work/base.json" > "$work/base.failed" 2>/dev/null || true
+if [ "$health_says" = 0 ] && [ -f "$work/base.json" ]; then
+  failing_lines "$work/base.json" > "$work/base.lines"
+  cut -f1,2 "$work/base.lines" > "$work/base.failed" 2>/dev/null || : > "$work/base.failed"
+fi
 phase main
 
 # CONFIRMED, NOT GUESSED (30/11, #181): one green run on main does not make a red row the branch's - this machine's
@@ -187,7 +250,36 @@ shared=""; suspects=""; differs_file="$work/differs"; : > "$differs_file"
 while IFS="$(printf '\t')" read -r section name; do
   [ -n "$name" ] || continue
   key="$(printf '%s\t%s' "$section" "$name")"
-  if grep -qxF "$key" "$work/base.failed"; then
+  if [ "$health_says" = 1 ]; then
+    # HEALTH'S VERDICT IS THE ANSWER (amendment 02/12 15:31Z (b) and (c)): red in health on the base sha -> main's own,
+    # exactly as before; anything else - green, or a row health never ran - is NOT main's red, so a prove that sees it
+    # red is looking at the branch (or at its own environment) and this leg says so instead of excusing the row.
+    case "$(wa_base_verdict "$basecommit" "$name")" in
+      red)
+        shared="$shared $name"
+        # WHO SAID SO IS KEPT WITH THE ROW (step 0's 3.12: the base's own words were printed and deleted with $work).
+        printf '%s\tmain-red\t%s\t%s\t%s\n' "$(date -u +%s)" "$name" "$base_short" "health: $(wa_base_verdict "$basecommit" "$name") in $(wa_base_source "$basecommit")" >> "$items/items.tsv"
+        ;;
+      *)
+        printf '%s\t%s\n' "$section" "$name" >> "$differs_file"
+        ;;
+    esac
+  elif grep -qxF "$key" "$work/base.failed"; then
+    # NEVER EXCUSED BY NAME ALONE (amendment 02/12 15:42Z): the same row failing on both trees with a DIFFERENT first
+    # line is two different failures, and the one this branch produced is the branch's - charged here, not filed as
+    # main's. Measured (step 0): the base re-run said "the row-environment probe is not first" while the branch said
+    # "a second copy of the row inventory lives in: scripts/lib/recorded-readers.sh" - and the name matched.
+    here_line=$(first_failing_line "$work/here.lines" "$section" "$name")
+    base_line=$(first_failing_line "$work/base.lines" "$section" "$name")
+    if [ -n "$here_line" ] && [ "$here_line" != "$base_line" ]; then
+      if [ "$section" != lua ] && [ "$section" != checks ]; then
+        echo "SHIP-FAIL $name (section $section: not re-runnable by name, charged here)"
+      else
+        echo "SHIP-FAIL $name (red here and on $base_short for a different reason: here \"$here_line\", there \"${base_line:-nothing}\")"
+      fi
+      [ -n "${WA_SHIP_FAILED:-}" ] && printf '%s\t%s\n' "$section" "$name" >> "$WA_SHIP_FAILED"
+      new=$((new + 1))
+    else
     case "$(wa_health_row_state "$health_json" "$basecommit" "$name")" in
       green)
         printf '%s\t%s\n' "$section" "$name" >> "$differs_file"
@@ -197,6 +289,7 @@ while IFS="$(printf '\t')" read -r section name; do
         printf '%s\tmain-red\t%s\t%s\n' "$(date -u +%s)" "$name" "$(git rev-parse --short "$basecommit")" >> "$items/items.tsv"
         ;;
     esac
+    fi
   else
     suspects="$suspects$(printf '%s\t%s' "$section" "$name")"$'\n'
   fi
@@ -215,6 +308,20 @@ done < "$work/failed"
 #   (c) more than three of them: the environment itself is broken, not the tree: exit 3.
 # The decision is a pure function of the plan, the diff and health's record (scripts/lib/main-red-attribution.sh), so
 # each case has its own row (scripts/test-prove-own-row.sh, -tolerates-others.sh, -environment-broken.sh).
+# A ROW HEALTH CALLED GREEN ON THE BASE AND THAT IS RED HERE IS THE BRANCH'S (amendment 02/12 15:31Z (c), whatever
+# a re-run says). When health answered, every differing row is that case: nothing is judged, and the prove exits 3 -
+# the 11:22 tolerance for a handful of not-own rows existed because the base re-run was the only witness; health is a
+# better one, and the union's red branch was proven green through exactly this gap.
+if [ "$health_says" = 1 ] && [ -s "$differs_file" ]; then
+  names=$(awk -F'\t' '{printf "%s ", $2}' "$differs_file")
+  say "health graded $base_short and these rows are RED here, GREEN there: not main's own, and not judged - the branch (or this environment) answers for them"
+  while IFS="$(printf '\t')" read -r section name; do
+    [ -n "$name" ] || continue
+    echo "SHIP-FAIL $name (red in this prove, GREEN in main-health on $base_short: the row is not main's own, and nothing was judged)"
+  done < "$differs_file"
+  say "nothing was judged about this branch for: ${names}(health record: $(wa_base_source "$basecommit"))"
+  exit 3
+fi
 : > "$work/differs.own"
 if [ -s "$differs_file" ]; then
   own_paths=$work/paths; [ -f "$own_paths" ] || own_paths=''
@@ -250,7 +357,6 @@ case "$(wa_prove_differing_verdict "$differs_file" "$work/differs.own")" in
     fi ;;
 esac
 
-new=0; flaky=""
 if [ -n "$suspects" ]; then
   printf '%s' "$suspects" | awk -F'\t' '$1=="lua"{print $2}' > "$work/s.rows"
   [ -s "$work/s.rows" ] || echo none > "$work/s.rows"
@@ -262,25 +368,35 @@ if [ -n "$suspects" ]; then
   # these names and nothing else (fast.sh never widens an ALONE run). At most 4 at once: a confirmation exists to take
   # load out of the answer, and sixteen suspects at once would put it back.
   confirm_jobs=${WA_FAST_JOBS:-$(nproc 2>/dev/null || echo 4)}; [ "$confirm_jobs" -gt 4 ] 2>/dev/null && confirm_jobs=4
-  WA_FAST_JOBS=$confirm_jobs WA_FAST_ALONE=1 WA_FAST_ROWS="$work/s.rows" WA_FAST_CHECKS="$work/s.checks" WA_FAST_RESULT="$work/here2.json" bash "$wd" --name ship-check-confirm -- bash scripts/fast.sh > "$work/here2.log" 2>&1 &
+  # NOT ALONE EITHER (amendment 02/12 15:42Z): both confirmation runs are made the way the branch's own run was, so a
+  # row that only fails when the core rows are missing cannot be re-confirmed into "flaky" - it failed for a reason the
+  # branch never had.
+  WA_FAST_JOBS=$confirm_jobs WA_FAST_ROWS="$work/s.rows" WA_FAST_CHECKS="$work/s.checks" WA_FAST_RESULT="$work/here2.json" bash "$wd" --name ship-check-confirm -- bash scripts/fast.sh > "$work/here2.log" 2>&1 &
   here2_pid=$!
-  ( cd "$base_tree" && WA_FAST_JOBS=$confirm_jobs WA_FAST_ALONE=1 WA_FAST_ROWS="$work/s.rows" WA_FAST_CHECKS="$work/s.checks" WA_FAST_RESULT="$work/base2.json" \
+  ( cd "$base_tree" && env -u WA_FAST_ALONE CARGO_TARGET_DIR="$items/$base_name.target" WA_FAST_JOBS=$confirm_jobs WA_FAST_ROWS="$work/s.rows" WA_FAST_CHECKS="$work/s.checks" WA_FAST_RESULT="$work/base2.json" \
       bash "$wd" --name ship-check-confirm-base -- bash scripts/fast.sh ) > "$work/base2.log" 2>&1
   wait "$here2_pid"
-  fails_of() { node -e '
-    const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-    for (const c of r.checks || []) if (c.status === "fail") console.log(c.section + "\t" + c.name);
-  ' "$1" 2>/dev/null || true; }
-  fails_of "$work/here2.json" > "$work/here2.failed"
-  fails_of "$work/base2.json" > "$work/base2.failed"
+  failing_lines "$work/here2.json" > "$work/here2.lines"
+  failing_lines "$work/base2.json" > "$work/base2.lines"
+  cut -f1,2 "$work/here2.lines" > "$work/here2.failed" 2>/dev/null || : > "$work/here2.failed"
+  cut -f1,2 "$work/base2.lines" > "$work/base2.failed" 2>/dev/null || : > "$work/base2.failed"
   while IFS="$(printf '\t')" read -r section name; do
     [ -n "$name" ] || continue
     key="$(printf '%s\t%s' "$section" "$name")"
     if [ "$section" != "lua" ] && [ "$section" != "checks" ]; then
       echo "SHIP-FAIL $name (section $section: not re-runnable by name, charged here)"; new=$((new + 1)); continue
     fi
-    if grep -qxF "$key" "$work/here2.failed" && ! grep -qxF "$key" "$work/base2.failed"; then
+    here2_red=0; base2_red=0
+    grep -qxF "$key" "$work/here2.failed" && here2_red=1
+    grep -qxF "$key" "$work/base2.failed" && base2_red=1
+    here2_line=$(first_failing_line "$work/here2.lines" "$section" "$name")
+    base2_line=$(first_failing_line "$work/base2.lines" "$section" "$name")
+    if [ "$here2_red" = 1 ] && [ "$base2_red" = 0 ]; then
       echo "SHIP-FAIL $name (red twice here, green twice on main $(git rev-parse --short "$basecommit"))"; new=$((new + 1))
+      [ -n "${WA_SHIP_FAILED:-}" ] && printf '%s\t%s\n' "$section" "$name" >> "$WA_SHIP_FAILED"
+    elif [ "$here2_red" = 1 ] && [ "$base2_red" = 1 ] && [ -n "$here2_line" ] && [ "$here2_line" != "$base2_line" ]; then
+      # THE SAME NAME, A DIFFERENT FAILURE (amendment 02/12 15:42Z): "mixed" would excuse the branch's own red.
+      echo "SHIP-FAIL $name (red on both trees for a different reason: here \"$here2_line\", there \"$base2_line\")"; new=$((new + 1))
       [ -n "${WA_SHIP_FAILED:-}" ] && printf '%s\t%s\n' "$section" "$name" >> "$WA_SHIP_FAILED"
     else
       flaky="$flaky $name"
