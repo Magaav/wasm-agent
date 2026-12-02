@@ -126,7 +126,7 @@ JSON
 # program must be). The bytes are the common stub; only --build-info's commit= differs.
 make_candidate() { # path commit
   local path="$1" commit="$2"
-  sed "s/^commit=.*/commit=$commit/" "$CANDIDATE" > "$path"
+  sed "s/commit=[0-9a-f][0-9a-f]*/commit=$commit/" "$CANDIDATE" > "$path"
   chmod +x "$path"
   cp -f "$path" "${path%/*}/wa-term" 2>/dev/null || true
 }
