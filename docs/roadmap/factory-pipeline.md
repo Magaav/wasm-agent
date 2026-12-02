@@ -48,6 +48,13 @@ The steps follow well-known practice: hermetic tests, content-addressed result c
    - The recorded input list becomes the row's allow-list. A read outside it fails the row by name, and re-recording is an explicit diff in the branch.
    - wa as the sandbox is Victor's suggestion (02/12/2026). The enforcing wa is a pinned release, so a kernel change cannot loosen its own sandbox.
    - Step 0 of rows-record-their-inputs reports what wa can confine today.
+8. **A landing is a ref swap, with no lease** (mission land-is-a-ref-swap).
+   - Landing is merge-tree + commit-tree + push --force-with-lease as the compare-and-swap: no working tree and no lease. Landings that do not interact are batched.
+   - Starts after retest-never-runs-on-the-lease is on main; its step 0 measures what still needs a working tree.
+9. **The node hosts the repository** (node-hosts-the-repository; a design note first, nothing built yet).
+   - Land is an operation with a recorded actor; GitHub becomes a mirror; a second node becomes the first replica.
+
+Steps 8 and 9 take their ideas, not their software, from Anthropic's "Redesigning source control" (13/10/2026).
 
 ## Step 0: the guard the trade depends on
 
