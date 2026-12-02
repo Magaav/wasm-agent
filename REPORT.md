@@ -169,7 +169,34 @@ What the new rows pin, in the order the brief asks for them:
 
 Not acted on: none.
 
+## Commits on this branch
+
+| commit | what |
+| --- | --- |
+| `f6dd627e0` | the route: provider profile, one header decision, the refusals, the spend ledger and its data file, the live vault's route/door/page row, `/login` and `/model`, the transport and window tables, `/stats`, both new rows, and their wiring into `scripts/fast.sh` |
+| `9f8c9b588` | the row map: the two new `scripts/lib/anthropic-api-key-*.lua` helpers were unaccounted paths, so every proof of this branch ran the WHOLE suite. They are named by the `anthropic-api-key` check, which the map's naming rule does not count; the entry that already covers the price file and the vault now covers them (`scripts/required-rows.sh` went from `WHOLE SUITE (*)` to a narrowed plan). |
+
 ## Pre-existing failures
 
 None encountered: every row run for this change is green here, including the two rows that judge the routes I did
 not touch (`test-anthropic-subscription.py`, `test-vault.py`). No `git stash` was used at any point.
+
+## The pre-check, and exactly where it stands
+
+`~/Work/missions/precheck.sh` was started on `f6dd627e0` and **stopped by the orchestrator** (pgid 3781638,
+19:36Z) for machine load while a landing re-proof was running. What that run did prove before it was stopped: it
+built THIS tree's node binary (`.wa-scratch/wa-fast-ZWbpCU/bin/wa`, sha256 `32db5c2c…`, 86,822,536 bytes) and both
+new rows pass on that binary — `scripts/test-anthropic-api-key.lua` **81 checks, 0 failed** and
+`scripts/test-anthropic-api-key.py` **49 checks, 0 failed**. It had selected the whole suite only because of the two
+unaccounted paths `9f8c9b588` fixes.
+
+The pre-check is **gated on a machine condition, not on this change**: per the planner's 19:35Z amendment it may
+run only when no landing is in progress (`pgrep -f "landing-queue.mjs land"`), and
+`change/landing-merge-is-a-recorded-fact` was landing when this turn ended. The command, to run when the machine
+is free:
+
+```
+bash /home/victor/Work/missions/precheck.sh /home/victor/Work/missions/anthropic-api-key-is-a-provider/wt change/anthropic-api-key-is-a-provider
+```
+
+It now plans a narrowed run; exit 4 is a parse failure, 1 a row this branch adds, 3 the machine could not run it.
