@@ -2,6 +2,10 @@
 
 The goal is that every change is proven exactly once, by the rows it can affect, and lands without redoing work. Each step below has a judge: a test that would show the step is unsound.
 
+## The names
+
+The steps follow well-known practice: hermetic tests, content-addressed result caching, test impact analysis, and a planning merge queue (the "not rocket science" rule: main is always green). This is the design of Bazel, Buck and Nix. Ours differs by recording inputs first and enforcing them after.
+
 ## Victor's laws that bind it
 
 - "No rework. A redo - a re-proof, a rerun, a retry, a second amend round - is a defect with a cause and an owner; fix the cause, do not make the redo faster." (02/12/2026)
@@ -32,6 +36,7 @@ The goal is that every change is proven exactly once, by the rows it can affect,
 5. **Results cached by input digest** (content-addressed caching).
    - A green row whose recorded inputs did not change is not run again.
    - Depends on step 4, on the health guard, and on every-proof-leaves-a-record.
+   - The limit of steps 4 and 5: observation can miss an input, and a missed input is a false green. That is why step 7 exists, and why each step has a deliberate-break judge.
 6. **The queue plans the cheapest path up front, deterministically** (a planning merge queue).
    - From each queued branch's diff and the row records, the queue knows which branches interact.
    - Branches that do not interact prove in parallel and land with no re-proof. Branches that interact are stacked.
@@ -40,6 +45,9 @@ The goal is that every change is proven exactly once, by the rows it can affect,
 7. **Inputs enforced, not only recorded.**
    - wa itself is the sandbox where it can be: a pinned released wa enforces, and the tree's wa is what is tested.
    - WASI isolation for what runs in components; OS-level isolation for native children.
+   - The recorded input list becomes the row's allow-list. A read outside it fails the row by name, and re-recording is an explicit diff in the branch.
+   - wa as the sandbox is Victor's suggestion (02/12/2026). The enforcing wa is a pinned release, so a kernel change cannot loosen its own sandbox.
+   - Step 0 of rows-record-their-inputs reports what wa can confine today.
 
 ## Step 0: the guard the trade depends on
 
