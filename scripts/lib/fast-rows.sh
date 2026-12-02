@@ -158,11 +158,20 @@ wa_fast_core_checks() {
 # scripts/lib/canonical-checkout.sh, which the rule already covers, and its own script, which is automatic.
 # `<checks>|<paths>|<why>`, the same shape as `wa_fast_row_map` on purpose - a reader who has read one rule knows
 # how to read the other. `paths` is a space separated list of shell globs (a directory matches nothing: name the
-# files) and the check's own script is added to them by `wa_fast_checks_for`, so it does not have to be repeated
-# here; what those paths IMPORT is added the same way.
+# files) or the single token `@landing-paths`, and the check's own script is added either way by
+# `wa_fast_checks_for`, so it does not have to be repeated here; what those paths IMPORT and what they and these
+# checks SPAWN is added the same way.
+#
+# `@landing-paths` IS A QUESTION FOR THE OWNER, NOT A LIST KEPT HERE (amendment 02/12 10:04Z): the queue already
+# says what the landing path is - QUEUE_CODE + QUEUE_CODE_EXTRA, and TRAIN_ALONE in scripts/landing-queue.mjs - so the
+# token asks the queue itself (`node scripts/landing-queue.mjs landing-paths`, wa_fast_queue_paths) instead of a
+# second, hand-written copy that goes stale the day the queue grows a file. Those paths' imports come next, and one
+# hop of what the queue's own code and these checks SPAWN (ship-check.sh, scripts/lib/fast-rows.sh and
+# lib/ship-select.mjs, low-priority.sh, no-progress-watchdog.sh, ...): read the file for the path names it uses, never
+# typed. An answer the token cannot get makes the group RUN.
 wa_fast_check_map() {
   cat <<'MAP'
-landing-queue queue-journal queue-submit queue-policy queue-approval queue-resume queue-order queue-door queue-rework queue-pin sqlite-lease|scripts/landing-queue.mjs scripts/lib/landing-queue*.mjs scripts/lib/queue/*.mjs scripts/lib/door-slots.mjs scripts/lib/sqlite-lease.mjs scripts/mission.sh scripts/canonical-checkout*.sh scripts/lib/canonical-checkout*.sh|The landing door and the queue behind it: the journal a submit writes, the policy that decides, the approval bound to (branch, sha, policy), the resume and the order of a crashed run, the door every caller knows, the rework a rejection carries, the sha the queue pins, and the lease a lander takes. What these import - the deploy-gate and sqlite-open helpers, the queue's own modules - is added by wa_fast_checks_for, and a why line never names an import, because a listed import drifts and a mention of one reads as a use of it
+landing-queue queue-journal queue-submit queue-policy queue-approval queue-resume queue-order queue-door queue-rework queue-pin sqlite-lease lander-fast-forwards-behind|@landing-paths|The landing door and the queue behind it: the journal a submit writes, the policy that decides, the approval bound to (branch, sha, policy), the resume and the order of a crashed run, the door every caller knows, the rework a rejection carries, the sha the queue pins, the lease a lander takes, and the canonical checkout that is carried forward instead of called diverged. THE PATHS ARE THE QUEUE'S OWN (@landing-paths, `scripts/landing-queue.mjs landing-paths`: QUEUE_CODE, QUEUE_CODE_EXTRA and every file TRAIN_ALONE covers), plus what those import and what they and these checks SPAWN - one owner, so a path the queue starts to own reaches these checks without an edit here, and a why line names no path (a listed path drifts, and a mention of one reads as a use of it)
 MAP
 }
 
@@ -209,13 +218,64 @@ wa_fast_check_script() {
     }' scripts/fast.sh 2>/dev/null | head -1
 }
 
-# -> every check `wa_fast_check_map` rules, one per line.
+# -> every check `wa_fast_check_map` rules AND this tree's runner HAS, one per line. A name the runner does not have
+# yet is skipped, never an error (amendment 02/12 10:04Z: `lander-fast-forwards-behind` is ruled in the map before
+# its check line exists, so whichever of the two ships lands second needs no edit) - and skipped is not un-run: the
+# moment the runner has the check, this list gives it its rule.
 wa_fast_ruled_checks() {
   local checks patterns why c
   while IFS='|' read -r checks patterns why; do
     [ -n "$checks" ] || continue
-    for c in $checks; do printf '%s\n' "$c"; done
+    for c in $checks; do
+      [ -n "$(wa_fast_check_script "$c")" ] || continue
+      printf '%s\n' "$c"
+    done
   done <<< "$(wa_fast_check_map)"
+}
+
+# -> the paths whose change the QUEUE itself calls a change to the landing path, one per line, printed by the ONE
+# owner of that rule: `node scripts/landing-queue.mjs landing-paths` (QUEUE_CODE + QUEUE_CODE_EXTRA + every file
+# TRAIN_ALONE covers). The check rule below takes its paths from here instead of keeping a second, hand-written copy
+# of what the landing path is.
+# EXIT 1 when the answer cannot be read - no node on this machine, no queue code in this tree - and the caller then
+# RUNS the group: the safe direction, and what every narrowed run did before this table existed.
+wa_fast_queue_paths() {
+  [ -f scripts/landing-queue.mjs ] || return 1
+  command -v node >/dev/null 2>&1 || return 1
+  local listed
+  listed=$(node scripts/landing-queue.mjs landing-paths 2>/dev/null) || return 1
+  [ -n "$listed" ] || return 1
+  printf '%s
+' "$listed" | sed '/^$/d'
+}
+
+# -> the queue's OWN CODE (QUEUE_CODE + QUEUE_CODE_EXTRA), one per line: the files whose imports and spawns the check
+# table follows as well. The rule over changed paths (TRAIN_ALONE) is not a reason to read every hub script it covers
+# - scripts/fast.sh is on the landing path and names every row in the tree, so one hop from the WHOLE list would make
+# the whole repository the landing path (measured: 467 paths, every test script among them) - where one hop from the
+# queue's own code is 20 (ship-check.sh, the two selection files, low-priority.sh, factory-health.sh, ...).
+wa_fast_queue_code() {
+  [ -f scripts/landing-queue.mjs ] || return 1
+  command -v node >/dev/null 2>&1 || return 1
+  local listed
+  listed=$(node scripts/landing-queue.mjs landing-paths --code 2>/dev/null) || return 1
+  [ -n "$listed" ] || return 1
+  printf '%s\n' "$listed" | sed '/^$/d'
+}
+
+# <file>... -> the repo paths those files NAME on a line that is not a comment: the row carriers' rule turned around
+# (they ask which file names a path, this asks which paths a file names). ONE HOP ONLY - what it finds is not
+# searched again, because scripts/fast.sh names every row in the tree and following that would make the whole
+# repository the landing path.
+wa_fast_check_spawns() {
+  local f p
+  for f in "$@"; do
+    [ -f "$f" ] || continue
+    while IFS= read -r p; do
+      [ -n "$p" ] && [ -f "$p" ] && printf '%s
+' "$p"
+    done <<< "$(grep -vE '^[[:space:]]*(#|--|//|\*)' "$f" 2>/dev/null | grep -ohE '(scripts|verify|factory)/[A-Za-z0-9._/-]+' | sort -u)"
+  done
 }
 
 # <path>... -> THE CHECK SELECTION of a narrowed run, one `<decision><TAB><check><TAB><why>` line per check this
@@ -236,39 +296,54 @@ wa_fast_checks_for() {
     printf 'fast_checks:no_runner: scripts/fast.sh is not in %s, so no check can be named\n' "$(pwd)" >&2
     return 2
   fi
-  local paths=" $* " c checks patterns why f hit expanded closure reached via script own decided
+  local paths=" $* " c checks patterns why f hit expanded code closure spawns checkscripts reached via script own decided
   for c in $(wa_fast_core_checks); do
     printf 'run\t%s\tcore: a contract over the whole tree, seconds, and no path maps to it\n' "$c"
   done
   while IFS='|' read -r checks patterns why; do
     [ -n "$checks" ] || continue
-    # THE RULE'S OWN PATHS, globs expanded against the tree, and what THEY import: a change to any of them is a
-    # change to the code every check on this rule judges.
-    expanded=""
-    for f in $patterns; do for hit in $f; do [ -f "$hit" ] && expanded="$expanded $hit"; done; done
-    closure=$(wa_fast_check_imports $expanded)
-    reached=""; via=""
-    for f in $expanded $closure; do
-      case "$paths" in *" $f "*) reached=1; via="$f"; break ;; esac
-    done
+    expanded=""; code=""; reached=""; via=""; spawns=""; checkscripts=""
+    case "$patterns" in
+      @*)
+        # A TOKEN IS A QUESTION FOR ANOTHER OWNER. @landing-paths is the queue's own list (wa_fast_queue_paths); an
+        # answer that cannot be read makes the group RUN, never vanish - a narrowing may not turn an unreadable rule
+        # into a silent drop.
+        if [ "$patterns" = @landing-paths ] && expanded=$(wa_fast_queue_paths) && [ -n "$expanded" ]; then
+          code=$(wa_fast_queue_code) || code=""
+        else
+          reached=1; via="the rule's own list could not be read here ($patterns)"
+        fi ;;
+      *)
+        # THE RULE'S OWN GLOBS, expanded against the tree.
+        for f in $patterns; do for hit in $f; do [ -f "$hit" ] && expanded="$expanded $hit"; done; done ;;
+    esac
+    if [ -z "$reached" ]; then
+      # ...AND WHAT THOSE PATHS REACH: their imports (JS, transitively) and what they and these checks SPAWN, one hop
+      # of non-comment path names each - the shell scripts a check runs, and the ones the queue's own code runs.
+      closure=$(wa_fast_check_imports $expanded)
+      spawns=$(wa_fast_check_spawns $code)
+      for c in $checks; do script=$(wa_fast_check_script "$c"); [ -n "$script" ] && checkscripts="$checkscripts $script"; done
+      spawns="$spawns $(wa_fast_check_spawns $checkscripts)"
+      for f in $expanded $closure $spawns; do
+        case "$paths" in *" $f "*) reached=1; via="$f"; break ;; esac
+      done
+    fi
     for c in $checks; do
-      # EACH CHECK IS ALSO ITS OWN ROW: its script (the file the runner runs) and what that imports answer to
-      # that ONE check, never to its siblings - a round that fixed scripts/test-queue-pin.mjs runs queue-pin and
-      # does not drag the whole queue area with it.
+      # EACH CHECK IS ALSO ITS OWN ROW: its script (the file the runner runs) and what that imports answer to that
+      # ONE check, never to its siblings - a round that fixed scripts/test-queue-pin.mjs runs queue-pin and does not
+      # drag the whole queue area with it.
+      [ -n "$(wa_fast_check_script "$c")" ] || continue
       script=$(wa_fast_check_script "$c")
-      own=""
-      if [ -n "$script" ]; then
-        own=$(wa_fast_check_imports "$script")
-        for f in "$script" $own; do case "$paths" in *" $f "*) decided="$f"; break ;; esac; done
-      fi
+      own=$(wa_fast_check_imports "$script")
+      decided=""
+      for f in "$script" $own; do case "$paths" in *" $f "*) decided="$f"; break ;; esac; done
       if [ -n "$reached" ]; then
         printf 'run\t%s\t%s (this change reaches %s)\n' "$c" "$why" "$via"
-      elif [ -n "${decided:-}" ]; then
+      elif [ -n "$decided" ]; then
         printf 'run\t%s\tthis round changed its own file %s\n' "$c" "$decided"
       else
         printf 'skip\t%s\t%s - and this change reaches none of the files it tests, or what those import\n' "$c" "$why"
       fi
-      decided=""
     done
   done <<< "$(wa_fast_check_map)"
   return 0

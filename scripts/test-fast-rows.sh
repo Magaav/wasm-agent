@@ -314,17 +314,31 @@ for name in $core_checks; do
 done
 ok
 
-# 2. THE PLAN OF A SHIP THAT TOUCHES THE QUEUE HAS ALL OF THEM - the door, its modules, what they import, and a
-# check's own script.
+# 2. THE PLAN OF A SHIP THAT TOUCHES THE QUEUE HAS ALL OF THEM - the door, its modules, what they import, what the
+# queue's own code and these checks SPAWN, and the paths the queue itself calls the landing path (amendment 02/12
+# 10:04Z: scripts/ship-check.sh and scripts/lib/landing-baseline.mjs are the two the rule had to borrow from
+# scripts/landing-queue.mjs, which owns them).
 # THE PATHS ARE SPELLED IN TWO PARTS: a test file that names a path becomes a "user" of it for
 # scripts/required-rows.sh (its naming rule), which would change that path's own answer while proving this one.
-for path in "scripts/landing-""queue.mjs" "scripts/lib/landing-""queue.mjs" "scripts/lib/""queue/steps.mjs" \
-            "scripts/lib/""door-slots.mjs" "scripts/lib/deploy-""gate.mjs" "scripts/""mission.sh"; do
+for path in "scripts/landing-""queue.mjs" "scripts/lib/landing-""queue.mjs" \
+            "scripts/lib/""door-slots.mjs" "scripts/lib/deploy-""gate.mjs" "scripts/lib/sqlite-""lease.mjs" \
+            "scripts/ship-""check.sh" "scripts/lib/landing-""baseline.mjs" "scripts/""gate-lane.mjs" \
+            "scripts/""queue.mjs" "scripts/no-progress-""watchdog.sh" "scripts/lib/low-""priority.sh" \
+            "scripts/fast.sh" "scripts/lib/fast-""rows.sh" "scripts/lib/ship-""select.mjs"; do
   plan="$(wa_fast_checks_for "$path")" || fail "the check selection for $path was refused"
   for name in $QUEUE_CHECKS; do
     grep -qxF -- "$name" <<< "$(ran_of "$plan")" || fail "a change to $path does not run $name"
   done
 done
+ok
+# A QUEUE MODULE IS REACHED BY THE CHECKS THAT IMPORT IT, and that is the derived answer, not the whole group: the
+# queue's own list (QUEUE_CODE) does not carry scripts/lib/queue/*.mjs - they are the checks' own fixtures - so the
+# event is judged by the check whose script imports it (scripts/test-queue-pin.mjs imports steps.mjs).
+mod="scripts/lib/""queue/steps.mjs"
+mod_ran="$(ran_of "$(wa_fast_checks_for "$mod")")"
+grep -qxF queue-pin <<< "$mod_ran" || fail "a change to $mod does not run the check that imports it: $mod_ran"
+[ "$(grep -c '^queue-' <<< "$mod_ran")" -ge 1 ] || fail "a change to $mod ran no queue check at all"
+[ "$(grep -c '^queue-' <<< "$mod_ran")" -lt 11 ] || fail "a change to $mod ran the whole group: the per-check import reach is gone"
 ok
 # EACH CHECK IS ITS OWN ROW: the round that changed one check's script runs THAT check, and does not drag the
 # whole area with it (queue-pin's script changed -> queue-pin, and not landing-queue beside it).
@@ -383,6 +397,30 @@ for name in $QUEUE_CHECKS; do
   grep -qxF -- "$name" <<< "$import_ran" || fail "an imported module ($first_import) no longer reaches $name"
 done
 ok
+# 2c. A RULE THAT CANNOT BE ANSWERED RUNS ITS CHECKS (amendment 02/12 10:04Z: fail-safe is right). The queue's own
+# list is asked of the queue; in a tree where that question cannot be answered - no queue code, an old checkout - the
+# group must RUN, because a narrowing may not turn an unreadable rule into a silent drop.
+mkdir -p "$WORK/nolanding/scripts/lib"
+cp "$ROOT/scripts/fast.sh" "$WORK/nolanding/scripts/fast.sh"
+( cd "$WORK/nolanding" && . "$ROOT/scripts/lib/fast-rows.sh" && wa_fast_checks_for scripts/ship-check.sh ) > "$WORK/nolanding.out" 2>/dev/null \
+  || fail "a tree without the queue's code refused to answer at all"
+for name in $QUEUE_CHECKS; do
+  grep -qxF -- "$name" <<< "$(ran_of "$(cat "$WORK/nolanding.out")")" \
+    || fail "with the queue's list unreadable the group did not run: $name is not in the answer"
+done
+ok
+# ...and the FAIL-SAFE IS NOT THE UNRUNNABLE CHECK: a ruled name this tree's runner does not have yet is skipped by
+# the list, never an error (amendment 02/12 10:04Z: `lander-fast-forwards-behind` is ruled here before its check line
+# exists, so whichever of the two ships lands second needs no edit), and the map still carries it so the moment the
+# runner has the check it is ruled. Both facts are asserted: the name is IN the map, and OUT of the ruled list here.
+grep -qF 'lander-fast-forwards-behind' <<< "$(wa_fast_check_map)" \
+  || fail "the queue group lost lander-fast-forwards-behind: a tree that has the check would not rule it"
+if [ -z "$(wa_fast_check_script lander-fast-forwards-behind)" ]; then
+  grep -qxF lander-fast-forwards-behind <<< "$(wa_fast_ruled_checks)" \
+    && fail "a ruled name scripts/fast.sh does not have was listed as a check: a tree without it would refuse its own rows"
+fi
+ok
+
 # 2b. THE SHIP'S OWN PLAN SAYS THE SAME THING (scripts/lib/ship-select.mjs, the line `ship-check --plan` prints):
 # one Lua path plans no queue check, and a ship that touches the queue plans all eleven. This is the assertion the
 # mission measures on a landing: the selector kept its own naming rule for every other check and asks the runner's
