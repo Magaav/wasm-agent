@@ -258,3 +258,28 @@ checks), `scripts/test-services-cli.lua` green (17 checks, lifecycle half skippe
 selection's other 34 rows were not run here, by the 14:06 decision.
 
 Status: **written, pre-check pending** (the orchestrator queues the prove).
+
+## Merge and final pre-check (amendment `2026-12-02T14:26:50Z`, orchestrator 14:27Z)
+
+Merged `origin/main` **e7ca26afb7a1** into `change/node-pid-has-one-owner`. One conflict, in
+`scripts/verify-install.sh`: upstream (7c1d631a2, lesson les-f74ed81fd1cd) asks the listener through
+`wa_port_probe` (ss, then netstat, then the kernel's /proc, and "not checked" when none exists); this branch
+asks the one answer for "which pid is the node". Both kept, in that order: upstream's probe is untouched, the
+comparison is the one answer, and the row is now `the pid on :<port> is the node` — `test-verify-install.mjs`
+filters by that name (its two `the listener is the recorded pid` lookups were updated, so its no-ss and
+unnameable cases still assert what they were written for). Everything else auto-merged, including upstream's
+new `wa_port_probe` beside `wa_read_node_pid` in `scripts/lib/service-target.sh`.
+
+Pre-check on the merged tree (tip `2c5092aa5`), each row alone and in sequence, load measured at the start of
+each batch: **7.05 / 6.81 / 6.81 / 7.15** — all green:
+
+| row | result |
+|---|---|
+| `scripts/test-node-pid-has-one-owner.sh --row unit-verify` | ok (4 checks) |
+| `… --row unit-upgrade` | ok (4 checks) |
+| `… --row no-unit-mismatch` | ok (7 checks) |
+| `scripts/test-services-cli-served.lua` | ok (33 checks) |
+| `scripts/test-services-cli.lua` | 17 checks ok (lifecycle half skipped: no service fixture) |
+| `node scripts/test-verify-install.mjs` | ok (27 checks, 0 skipped) |
+
+The queue's prove on the merged tree is the proof; this pre-check is the cheap one the amendment allows.
