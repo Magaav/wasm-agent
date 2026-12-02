@@ -83,39 +83,76 @@ if [ "$status" = 3 ]; then
 fi
 rows=$(printf '%s\n' "$report" | awk -F"\t" '$1 == "row" { print $2 }' | sort -u)
 
-# THE RECORD MAY ONLY WIDEN (mission rows-record-their-inputs, item 1, Fable 02/12): a row the tree's own
-# measurement saw READ a changed file is added even when no rule names it, and printed by name. Measured on
-# main since #319: change/verify-install-needs-no-ss plans 0 rows while a row reads one of its files - a change
-# that can land without the row that reads it. This is a UNION with no removal path.
+# ---------------------------------------------------------------------------------------------------
+# THE RECORD MAY ONLY WIDEN (mission rows-record-their-inputs, item 1, Fable 02/12), and it FAILS CLOSED:
+# a selection that cannot consult a record which exists is not a selection, so it answers the whole suite and
+# says why (amend 1). A diff that changes the record or its reader is a diff that changes what every selection
+# can prove, so it answers the whole suite too (amend 2).
 . scripts/lib/recorded-readers.sh
 record=$(wa_recorded_file)
 if [ -f "$record" ]; then
-  selected=$(mktemp "${TMPDIR:-/tmp}/wa-required-selected.XXXXXX") || selected=''
-  if [ -n "$selected" ]; then
-    printf '%s\n' "$rows" | sed '/^$/d' > "$selected" || true
-    # THE ROWS THAT READ EVERYTHING: a record that is unusable (no generator line, a tree this history does not
-    # contain), a row file that changed since the recording, and a row the record has no line for. Each is named.
-    rows=$(printf '%s\n%s\n' "$rows" "$(wa_recorded_always | cut -f1)" | sed '/^$/d' | sort -u)
-    printf '%s\n' "$rows" > "$selected"
-    while IFS="$(printf '\t')" read -r one why; do
-      [ -n "${one:-}" ] || continue
-      printf '# recorded row selected whatever the diff is: %s (%s)\n' "$one" "$why" >&2
-    done < <(wa_recorded_always)
-    if wa_recorded_stale; then
-      printf '# record STALE: measured on %s, this tree is %s - used to ADD rows only, never trusted to narrow\n' \
-        "$(wa_recorded_tree | cut -c1-12)" "$(git rev-parse --short HEAD 2>/dev/null)" >&2
-    fi
-    while IFS="$(printf '\t')" read -r kind one why; do
-      [ -n "${kind:-}" ] || continue
-      case "$kind" in
-        add)  printf '# recorded reader added: %s (its record %s)\n' "$one" "$why" >&2
-              rows=$(printf '%s\n%s' "$rows" "$one") ;;
-        skip) printf '# recorded reader NOT added: %s (%s)\n' "$one" "$why" >&2 ;;
-      esac
-    done < <(wa_recorded_widen "$selected" "${paths[@]}")
-    rm -f "$selected"
-    rows=$(printf '%s\n' "$rows" | sed '/^$/d' | sort -u || true)
+  record_owned=$(wa_recorded_touches_itself "${paths[@]}") || record_owned=''
+  if [ -n "$record_owned" ]; then
+    printf '# the selection consults the record and this diff changes it (%s): what the rows read cannot be proven from a record the same diff rewrites, so the whole suite runs\n' "$record_owned" >&2
+    printf '*\n'
+    exit 3
   fi
+else
+  if git cat-file -e "origin/main:records/rows.tsv" 2>/dev/null || git cat-file -e "HEAD:records/rows.tsv" 2>/dev/null; then
+    printf '# no record: rules only - records/rows.tsv is absent from this tree but present on main, so the selection cannot be widened and the whole suite runs\n' >&2
+    printf '*\n'
+    exit 3
+  fi
+fi
+fail_closed() {
+  printf '# %s\n' "$1" >&2
+  printf '*\n'
+  exit 3
+}
+if [ -f "$record" ]; then
+  selected=$(mktemp "${TMPDIR:-/tmp}/wa-required-selected.XXXXXX") || selected=''
+  [ -n "$selected" ] || fail_closed 'the record exists but its selection scratch could not be made (mktemp failed): a selection that cannot consult the record is not a selection, so the whole suite runs'
+  printf '%s\n' "$rows" | sed '/^$/d' > "$selected" || true
+  # THE ROWS THAT READ EVERYTHING (amend 1/3/4's fail-closed half): an unusable record, a row file changed since
+  # the recording, and a runnable row the record has no line for.
+  always=$(wa_recorded_always) || { rm -f "$selected"; fail_closed 'the record exists but could not be consulted: the whole suite runs'; }
+  rows=$(printf '%s\n%s\n' "$rows" "$(printf '%s\n' "$always" | cut -f1)" | sed '/^$/d' | sort -u)
+  printf '%s\n' "$rows" > "$selected"
+  while IFS="$(printf '\t')" read -r one why; do
+    [ -n "${one:-}" ] || continue
+    printf '# recorded row selected whatever the diff is: %s (%s)\n' "$one" "$why" >&2
+  done <<< "$always"
+  if wa_recorded_stale; then
+    printf '# record STALE: measured on %s, this tree is %s - used to ADD rows only, never trusted to narrow\n' \
+      "$(wa_recorded_tree | cut -c1-12)" "$(git rev-parse --short HEAD 2>/dev/null)" >&2
+  fi
+  widen=$(wa_recorded_widen "$selected" "${paths[@]}") || { rm -f "$selected"; fail_closed 'the record exists but could not be consulted (unreadable, or a parser failed): the whole suite runs'; }
+  while IFS="$(printf '\t')" read -r kind one why; do
+    [ -n "${kind:-}" ] || continue
+    case "$kind" in
+      add)  printf '# recorded reader added: %s (its record %s)\n' "$one" "$why" >&2
+            rows=$(printf '%s\n%s' "$rows" "$one") ;;
+      skip) printf '# recorded reader NOT added: %s (%s)\n' "$one" "$why" >&2 ;;
+    esac
+  done <<< "$widen"
+  # THE STALE INPUT SET (amends 3 and 4): a changed path no record line mentions - a new or renamed file cannot
+  # be in a record written before it - is read by every row whose recorded INPUT moved since the record's tree,
+  # because those rows' input sets may have grown to read it. A file A that gains a require of a new file B is
+  # the case: the diff touches only B, and the row that reads A must run.
+  unknown=$(wa_recorded_unknown_paths "${paths[@]}") || { rm -f "$selected"; fail_closed 'the record exists but its unknown-path check could not be made (unreadable or a parser failed): the whole suite runs'; }
+  if [ -n "$unknown" ]; then
+    grown=$(wa_recorded_rows_with_changed_inputs) || { rm -f "$selected"; fail_closed 'the record exists but its stale-input check could not be made: the whole suite runs'; }
+    grown_rows=$(printf '%s\n' "$grown" | cut -f1 | sed '/^$/d' | sort -u)
+    n_grown=$(printf '%s\n' "$grown_rows" | grep -c . || true)
+    n_unknown=$(printf '%s\n' "$unknown" | grep -c . || true)
+    if [ "$n_grown" -gt 0 ]; then
+      printf '# %s changed path(s) no record line mentions (first: %s); %s row(s) whose recorded inputs moved since the record may read them, so they are selected: %s\n' \
+        "$n_unknown" "$(printf '%s\n' "$unknown" | head -1)" "$n_grown" "$(printf '%s\n' "$grown_rows" | head -3 | paste -sd, -)" >&2
+    fi
+    rows=$(printf '%s\n%s\n' "$rows" "$grown_rows" | sed '/^$/d' | sort -u)
+  fi
+  rm -f "$selected"
+  rows=$(printf '%s\n' "$rows" | sed '/^$/d' | sort -u || true)
 fi
 
 if [ -n "$rows" ]; then printf '%s\n' "$rows"; else printf '# no row is required by these paths\n'; fi

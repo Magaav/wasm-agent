@@ -16,18 +16,24 @@
 #   # schema 1: <row>\t<digest>\t<inputs (space separated, tree relative)>\t<directories the row listed>
 # A record written by hand, or one measured on another line of history, is not trusted at all:
 #   * the # tree must be an ancestor of this HEAD, or the record is UNUSABLE: every runnable row is selected
-#     and the reason is named ("reads everything"). A hand-edited record usually breaks the ancestry or the
-#     header, and a record from a rebased line names a tree this branch does not contain;
-#   * a ROW FILE that changed since the record's tree is treated as reading EVERYTHING and selected always: its
-#     recorded inputs describe the old text of the row, so the record says nothing about what it reads now;
-#   * a row with NO line in the record (added since the recording) is selected always, for the same reason.
+#     and the reason is named ("reads everything");
+#   * a ROW FILE that changed since the record's tree is treated as reading EVERYTHING and selected always;
+#   * a row with NO line in the record (added since the recording) is selected always;
+#   * a row whose recorded INPUT changed since the record's tree may have GROWN to read a file the record does
+#     not know: it is selected whenever the diff touches a path no record line mentions (amend 4).
+#
+# FAIL CLOSED. A record that EXISTS but cannot be consulted (unreadable, a parser that fails) is not an empty
+# record: wa_recorded_readers returns 4, and the caller answers the whole suite (Fable 02/12, amend 1).
 #
 # Env: WA_RECORDED_ROWS names another record (a test's fixture).
 #
 #   . scripts/lib/recorded-readers.sh
-#   wa_recorded_readers a.lua b.lua        # -> row<TAB>reads|lists<TAB>key, one line per hit
+#   wa_recorded_readers a.lua b.lua        # -> row<TAB>reads|lists<TAB>key, one line per hit (4 = unreadable)
 #   wa_recorded_widen <selected-file> ...  # -> add|skip<TAB>row<TAB>how key|why, the misses only
 #   wa_recorded_always                     # -> row<TAB>why: rows selected whatever the diff is
+#   wa_recorded_unknown_paths a.lua        # -> the changed paths no record line mentions
+#   wa_recorded_rows_with_changed_inputs   # -> row<TAB>why: rows whose recorded INPUT moved since the record
+#   wa_recorded_touches_itself a.lua       # -> the path, when the diff changes the record/reader/generator
 #   wa_recorded_stale; wa_recorded_tree; wa_recorded_usable
 
 wa_recorded_file() { printf '%s' "${WA_RECORDED_ROWS:-records/rows.tsv}"; }
@@ -45,7 +51,6 @@ wa_recorded_rows_file() {
 }
 
 # 0 when the record may be used at all: it exists, names a tree this history contains, and says what wrote it.
-# 1 otherwise (the caller names the reason and falls back to "every row reads everything").
 wa_recorded_usable() {
   local tree gen
   tree=$(wa_recorded_tree)
@@ -57,8 +62,8 @@ wa_recorded_usable() {
   return 0
 }
 
-# 0 when the record is older than this tree (stale), 1 when it was measured on it.
-# A stale record is still used - only to WIDEN, which the header's own rules allow.
+# 0 when the record is older than this tree (stale), 1 when it was measured on it. A stale record is still used -
+# only to WIDEN, which its own rules allow.
 wa_recorded_stale() {
   local tree head
   tree=$(wa_recorded_tree)
@@ -89,10 +94,8 @@ wa_recorded_tree_reason() {
   printf 'unknown'
 }
 
-# wa_recorded_always -> `row<TAB>why` for every row selected whatever the diff is:
-#   * every runnable row when the record is unusable (absent tree, not an ancestor, no generator line);
-#   * a row file that changed since the record's tree;
-#   * a runnable row with no line in the record.
+# row<TAB>why for every row selected whatever the diff is: every row when the record is unusable, a row file that
+# changed since the record's tree, and a runnable row with no line in the record.
 wa_recorded_always() {
   local f; f=$(wa_recorded_file)
   [ -f "$f" ] || return 0
@@ -104,14 +107,12 @@ wa_recorded_always() {
     return 0
   fi
   local tree; tree=$(wa_recorded_tree)
-  # a row file whose bytes moved since the recording: its recorded inputs describe the old text
   local changed row
   changed=$(git diff --name-only "$tree" HEAD -- 'scripts/test-*.lua' 2>/dev/null || true)
   for row in $changed; do
     [ -f "$row" ] || continue
     printf '%s\tthe record is older than this row file (tree %s), so it reads everything\n' "$row" "${tree:0:12}"
   done
-  # a runnable row the record has no line for (added since the recording)
   local recorded
   recorded=$(wa_recorded_rows_file | cut -f1 | sort -u)
   while IFS= read -r row; do
@@ -121,12 +122,79 @@ wa_recorded_always() {
   done < <(wa_recorded_all_rows)
 }
 
-# wa_recorded_readers <path>... -> `<row>\treads|lists\t<key>`, one line per hit, sorted. A path under a
-# directory a row LISTED is a hit for that row: the row's verdict depends on the set of names in that directory,
-# which is exactly what a new file under `skills/` changes (25 rows list skills/, measured 02/12).
-wa_recorded_readers() {
+# THE RECORD'S OWN INPUTS: a diff that changes the record, its reader or its generator changes what every
+# selection can prove, so the whole suite runs (Fable 02/12, amend 2). The generator lives in the mission dir,
+# but a branch that carries it in the tree is named too.
+wa_recorded_owner_paths() {
+  printf '%s\n' records/rows.tsv scripts/lib/recorded-readers.sh recorder/make-records.mjs
+}
+
+# Prints the changed path and returns 0 when one of them is the record, its reader or its generator.
+wa_recorded_touches_itself() {
+  local p owner
+  owner=$(wa_recorded_owner_paths)
+  for p in "$@"; do
+    if grep -qxF -- "${p#./}" <<< "$owner"; then printf '%s' "$p"; return 0; fi
+  done
+  return 1
+}
+
+# The changed paths NO record line mentions: not an input of any row and not under a directory any row listed.
+# A new or renamed file is exactly this (Fable 02/12, amend 3). Returns 4 when the record cannot be consulted.
+wa_recorded_unknown_paths() {
   local f; f=$(wa_recorded_file)
   [ $# -gt 0 ] && [ -f "$f" ] || return 0
+  [ -r "$f" ] || return 4
+  wa_recorded_usable || return 0
+  local p known
+  for p in "$@"; do
+    known=$(WA_RECORD_PATHS="$p" awk -F'\t' '
+      BEGIN { want = ENVIRON["WA_RECORD_PATHS"] }
+      /^#/ { next }
+      NF < 4 { next }
+      {
+        n_in = split($3, ins, " "); n_dir = split($4, dirs, " ")
+        for (i = 1; i <= n_in; i++) if (ins[i] == want) { print "yes"; exit }
+        for (i = 1; i <= n_dir; i++) if (dirs[i] != "" && index(want, dirs[i] "/") == 1) { print "yes"; exit }
+      }' "$f" 2>/dev/null) || return 4
+    [ -n "$known" ] || printf '%s\n' "$p"
+  done
+}
+
+# row<TAB>why for every row whose recorded INPUT (not only its own row file) changed since the record's tree.
+# Such a row's input set may have GROWN to read a file the record does not know, so it is selected whenever the
+# diff touches a path no record line mentions (amend 4). A file A that gains a require of a new file B is the
+# fixture: the diff touches only B, and the row that reads A is the one that must run.
+wa_recorded_rows_with_changed_inputs() {
+  local f; f=$(wa_recorded_file)
+  [ -f "$f" ] || return 0
+  [ -r "$f" ] || return 4
+  wa_recorded_usable || return 0
+  local tree; tree=$(wa_recorded_tree)
+  local changed
+  changed=$(git diff --name-only "$tree" HEAD 2>/dev/null) || return 4
+  [ -n "$changed" ] || return 0
+  WA_RECORD_CHANGED="$changed" WA_RECORD_TREE="$tree" awk -F'\t' '
+    BEGIN {
+      n = split(ENVIRON["WA_RECORD_CHANGED"], moved, "\n")
+      for (i = 1; i <= n; i++) if (moved[i] != "") M[moved[i]] = 1
+      tree = substr(ENVIRON["WA_RECORD_TREE"], 1, 12)
+    }
+    /^#/ { next }
+    NF < 4 { next }
+    {
+      n_in = split($3, ins, " ")
+      for (i = 1; i <= n_in; i++) if (ins[i] in M) { print $1 "\tits recorded input " ins[i] " changed since the record (tree " tree "), so its reads may have grown"; break }
+    }' "$f" | sort -u
+}
+
+# <row>\treads|lists\t<key>, one line per hit. A path under a directory a row LISTED is a hit for that row.
+# Returns 4 when the record exists but cannot be consulted (the caller must fail closed).
+wa_recorded_readers() {
+  local f; f=$(wa_recorded_file)
+  [ $# -gt 0 ] || return 0
+  [ -f "$f" ] || return 0
+  [ -r "$f" ] || return 4
   wa_recorded_usable || return 0
   WA_RECORD_PATHS="$*" awk -F'\t' '
     BEGIN { n = split(ENVIRON["WA_RECORD_PATHS"], want, " "); for (i = 1; i <= n; i++) if (want[i] != "") want_path[want[i]] = 1 }
@@ -143,16 +211,16 @@ wa_recorded_readers() {
           if (index(p, dirs[i] "/") == 1) { print row "\tlists\t" dirs[i] "/"; break }
         }
       }
-    }' "$f" | sort -u
+    }' "$f" | sort -u || return 4
 }
 
 # wa_recorded_widen <selected-rows-file> <path>... -> the hits whose row is not in <selected>:
-#   add\trow\t<how key>      the row is added to the selection, with what its record reads
+#   add\trow\t<how key>      the row is added to the selection
 #   skip\trow\t<why>\t<key>  a reader this fast path cannot run, named and not added
 wa_recorded_widen() {
   local selected=$1; shift
   local hits row how key
-  hits=$(wa_recorded_readers "$@")
+  hits=$(wa_recorded_readers "$@") || return $?
   [ -n "$hits" ] || return 0
   local excluded candidates
   excluded=$(sed -n 's/^\(scripts\/test-[^ #]*\.lua\).*/\1/p' scripts/fast-path.exclude 2>/dev/null)

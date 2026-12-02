@@ -386,4 +386,47 @@ out=$(WA_RECORDED_ROWS="$record" bash scripts/required-rows.sh --paths docs/READ
 grep -qF 'no "# generator" line' "$WORK/rec.err" || fail "a hand-written record (no generator line) was not named as unusable: $(head -3 "$WORK/rec.err")"
 ok
 
+# 9. FAIL CLOSED ON A SCRATCH THAT CANNOT BE MADE (amend 1): a selection that cannot consult a record which
+#    exists is not a selection - the whole suite runs, named, not the rules' narrow answer.
+TMPDIR=/nonexistent-for-the-record bash scripts/required-rows.sh --paths docs/README.md > "$WORK/fc.out" 2> "$WORK/fc.err"; status=$?
+[ "$status" = 3 ] || fail "a failing mktemp did not answer the whole suite (exit $status)"
+[ "$(sed -n '$p' "$WORK/fc.out")" = '*' ] || fail "a failing mktemp did not print '*': $(cat "$WORK/fc.out")"
+grep -qF 'mktemp failed' "$WORK/fc.err" || fail "a failing mktemp did not say why: $(cat "$WORK/fc.err")"
+ok
+# 10. FAIL CLOSED WHEN THE RECORD IS ABSENT HERE BUT PRESENT ON MAIN (amend 1): print '# no record: rules only'
+#     and answer the whole suite - a tree that cannot see the map proves nothing by narrowing.
+WA_RECORDED_ROWS=/nonexistent/rows.tsv bash scripts/required-rows.sh --paths docs/README.md > "$WORK/fc2.out" 2> "$WORK/fc2.err"; status=$?
+[ "$status" = 3 ] || fail "an absent record on a tree whose HEAD has one did not answer the whole suite (exit $status)"
+[ "$(sed -n '$p' "$WORK/fc2.out")" = '*' ] || fail "an absent record did not print '*': $(cat "$WORK/fc2.out")"
+grep -qF '# no record: rules only' "$WORK/fc2.err" || fail "an absent record was not named: $(cat "$WORK/fc2.err")"
+ok
+# 11. THE RECORD IS AN INPUT OF EVERY SELECTION (amend 2): a diff that changes the record or its reader cannot be
+#     judged by that record, so the whole suite runs, by name - which is also what makes a hand edit of an input
+#     list impossible to land without proving everything.
+for owner in records/rows.tsv scripts/lib/recorded-readers.sh; do
+  bash scripts/required-rows.sh --paths "$owner" > "$WORK/own.out" 2> "$WORK/own.err"; status=$?
+  [ "$status" = 3 ] || fail "a diff touching $owner did not answer the whole suite (exit $status)"
+  [ "$(sed -n '$p' "$WORK/own.out")" = '*' ] || fail "a diff touching $owner did not print '*': $(cat "$WORK/own.out")"
+  grep -qF "$owner" "$WORK/own.err" || fail "a diff touching $owner did not name it: $(cat "$WORK/own.err")"
+done
+ok
+# 12. A STALE INPUT SET (amends 3 and 4): a file A that gained a require of a new file B is the case - the diff
+#     touches only B, the record cannot know B, and the row that reads A may now read B, so it is selected.
+#     Fixture: the record's tree is an ancestor, one row's recorded input is a file that changed since it.
+stale_base=$(git rev-parse HEAD~40 2>/dev/null || true)
+[ -n "$stale_base" ] || fail "the fixture cannot be built: HEAD~40 is not a commit here"
+row_with_input=""; moved_input=""
+while IFS= read -r f; do
+  r=$(awk -F'\t' -v p="$f" '/^#/{next} { m=split($3,a," "); for(i=1;i<=m;i++) if(a[i]==p){print $1; exit} }' records/rows.tsv)
+  [ -n "$r" ] && { row_with_input=$r; moved_input=$f; break; }
+done < <(git diff --name-only "$stale_base" HEAD 2>/dev/null)
+[ -n "$row_with_input" ] || fail "the fixture cannot be built: no recorded row reads a file changed since $stale_base"
+printf '%s\n# tree %s\n' "$gen" "$stale_base" > "$record"
+printf '%s\tdeadbeef\t%s\t\n' "$row_with_input" "$moved_input" >> "$record"
+out=$(WA_RECORDED_ROWS="$record" bash scripts/required-rows.sh --paths docs/README.md 2> "$WORK/rec.err")
+grep -qxF "$row_with_input" <<< "$out" || fail "a row whose recorded input ($moved_input) changed since the record was not selected for an unknown path: $row_with_input"
+grep -qF 'whose recorded inputs moved since the record' "$WORK/rec.err" || fail "the stale-input selection was not named with its reason: $(head -5 "$WORK/rec.err")"
+grep -qF 'docs/README.md' "$WORK/rec.err" || fail "the unknown path was not named: $(head -5 "$WORK/rec.err")"
+ok
+
 echo "required rows ok ($checks checks, $rules rules in the map)"
