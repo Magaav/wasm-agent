@@ -165,7 +165,7 @@ export -f wa_fast_watchdog wa_watchdog_hung 2>/dev/null || true
 # The exec of one Lua row, in the only order that works (scripts/lib/fast-row-exec.sh): the watchdog
 # OUTERMOST - env cannot exec a shell function, which is exit 127 on every row.
 . "$ROOT/scripts/lib/fast-row-exec.sh"
-export -f wa_fast_row_exec 2>/dev/null || true
+export -f wa_fast_row_exec wa_row_unset_flags 2>/dev/null || true
 export -f wa_fast_row_seconds 2>/dev/null || true
 
 # ---- the binary -------------------------------------------------------------------------------------
@@ -718,6 +718,26 @@ fi
 # ran that older binary, which rewrites HOME from WASM_AGENT_HOME without recording the home it replaced,
 # so their guards refused a correct scratch home. WA_BIN is exported here so a row's node is THIS tree.
 export WA_BIN="$bin"
+# AND THE SAME BINARY FOR A ROW THAT SPELLS `wa` (mission prove-environment-sees-what-health-sees, 02/12).
+# The paragraph above fixed the rows that look at WA_BIN; a row that spells `wa` - `env WCT_DAYS=1 ... wa`
+# (scripts/test-wct-query.sh), `wa` on a plain line (scripts/test-wct-waiting.sh) - still resolved PATH. MEASURED
+# on 73f94e74, the same tree and the same binary: wct-query and wct-waiting are GREEN under main-health's
+# environment (the operator PATH, where `wa` is ~/.local/bin/wa) and RED under the prove's (PATH=/usr/local/bin:/usr/bin,
+# which holds no `wa` at all: "env: 'wa': No such file or directory"). Neither is an answer about the tree. So the
+# run's own directory goes FIRST on PATH: a row's `wa` is the binary this run resolved and proved, in health and in
+# a prove alike, and it can no longer reach a build this run did not grade (rule 1 of the fast path's own header).
+row_bin="$work/row-bin"
+mkdir -p "$row_bin" 2>/dev/null || true
+case "$bin" in
+  *.exe) ln -sf "$bin" "$row_bin/wa.exe" 2>/dev/null || true ;;
+  *) ln -sf "$bin" "$row_bin/wa" 2>/dev/null || true ;;
+esac
+if [ -x "$row_bin/wa" ] || [ -x "$row_bin/wa.exe" ]; then
+  PATH="$row_bin:$PATH"; export PATH
+  echo "fast: a row that runs wa runs this run's binary: $row_bin -> $bin"
+else
+  echo "fast: a row that runs wa resolves the caller's PATH: $row_bin could not be made (no symlink here)" >&2
+fi
 # THE ROW SCRATCH ROOT, EXPORTED (item 0, measured). scripts/lib/test-home-guard.lua is an
 # allow-list: a row home must sit under GATE_ROOT (else TMPDIR). This node TMPDIR is INSIDE the
 # operator store, so without this a ledger-writing row refused to run ("this test writes a ledger:
@@ -1159,7 +1179,17 @@ check_now() { name=$1; shift
     [ -d "${WA_FAST_REAL_STATE:-$HOME/.wasm-agent}/components" ] && [ ! -e "$row_home/.wasm-agent/components" ] \
       && ln -s "${WA_FAST_REAL_STATE:-$HOME/.wasm-agent}/components" "$row_home/.wasm-agent/components"
   fi
-  WASM_AGENT_HOME="${WASM_AGENT_HOME:-$row_home}" wa_environment_retry "$name" "$work/check-$name.log" "$@"; c=$?
+  # THE ROW'S ENVIRONMENT IS THE RUNNER'S, NOT THE CALLER'S (wa_row_unset_flags, scripts/lib/fast-row-exec.sh: the
+  # same allow-list every Lua row has had since the node-ops round). MEASURED (mission
+  # prove-environment-sees-what-health-sees, 02/12): a prove runs ship-check from an orchestrator turn, so every
+  # contract check inherited WASM_AGENT_IN_TURN=1, WASM_AGENT_PROVENANCE=orchestrator, the TURN's WASM_AGENT_DB and
+  # WA_MESH=1, and rows that read the machine went red for it - landing-queue, landing-baseline and mission-verb
+  # ("landing is the orchestrator's ... land from a worker is refused") were red in the prove and green in
+  # main-health on the same commit. A row that tests one of these variables sets it itself.
+  local -a row_unset=()
+  while IFS= read -r v; do [ -n "$v" ] && row_unset+=(-u "$v"); done < <(wa_row_unset_flags)
+  WASM_AGENT_HOME="${WASM_AGENT_HOME:-$row_home}" wa_environment_retry "$name" "$work/check-$name.log" \
+    env ${row_unset[@]+"${row_unset[@]}"} "$@"; c=$?
   ran=$((ran + 1)); ms=$(( $(fast_now_ms) - s ))
   if [ "$c" = 0 ]; then
     # A GREEN ROW THAT PRINTED SKIP IS A SKIP, NOT A PASS (item 10 of the node-ops round). Measured 19/11:
@@ -1218,6 +1248,10 @@ if command -v node >/dev/null 2>&1; then
   # Which binary the rows run (11/11): the tree's own and named in the first line, or a named refusal.
   # A lane whose rows graded the canonical checkout's node instead of its own tree was green and wrong.
   check fast-binary node scripts/test-fast-binary.mjs
+  # WHICH ENVIRONMENT THE ROWS RUN IN (mission prove-environment-sees-what-health-sees, 02/12): a prove's rows must
+  # get the runner's environment, not the caller's, and a row health calls green on a commit is never filed as that
+  # commit's red by a prove. Two runs of the same rows, same tree, same binary, differing only in the environment.
+  check prove-environment bash scripts/test-prove-environment.sh
   check instructions node scripts/check-instructions.mjs
   check direct-workflow node scripts/test-direct-workflow-instructions.mjs
   # The mail wrapper's repairs of mail-mcp's API (cursor, account_id, limit range), through the real wrapper.

@@ -32,6 +32,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/ship-check-XXXXXX")
 cleanup() { rm -rf "$work"; }
 trap cleanup EXIT
 say() { printf 'ship-check: %s\n' "$*"; }
+. "$(dirname -- "$0")/lib/main-red-attribution.sh"
 items="$(git rev-parse --git-common-dir)/wa-factory"; mkdir -p "$items"
 started=$(date +%s)
 
@@ -163,17 +164,47 @@ phase main
 # main's own baseline that morning) go red and green by turn. A name red here and green on main is re-run ONCE
 # MORE on each tree, alone: charged only when it is red every time here and green every time on main. Anything
 # mixed is FLAKY - recorded as a factory item, never a refusal.
-shared=""; suspects=""
+#
+# HEALTH OWNS "RED ON MAIN"; THIS LEG ONLY READS IT (mission prove-environment-sees-what-health-sees, 02/12).
+# MEASURED on 73f94e74: this loop wrote 15 names to items.tsv as main's own while main-health's own run of that
+# commit was red on 6 rows and agreed on ONE of them - so 14 rows green in health were filed as main's red, and a
+# landing would have waved them through. A name that health's record for the SAME commit calls green is not main's
+# red: the two environments differ, and this says so by name instead of excusing the row. A record about another
+# commit, or no record at all, is `unknown` and this keeps its old behaviour (unknown is not yes).
+health_json=$(wa_health_record_path)
+shared=""; suspects=""; differs=""
 while IFS="$(printf '\t')" read -r section name; do
   [ -n "$name" ] || continue
-  if grep -qxF "$(printf '%s\t%s' "$section" "$name")" "$work/base.failed"; then
-    shared="$shared $name"
-    printf '%s\tmain-red\t%s\t%s\n' "$(date -u +%s)" "$name" "$(git rev-parse --short "$basecommit")" >> "$items/items.tsv"
+  key="$(printf '%s\t%s' "$section" "$name")"
+  if grep -qxF "$key" "$work/base.failed"; then
+    case "$(wa_health_row_state "$health_json" "$basecommit" "$name")" in
+      green)
+        differs="$differs $name"
+        printf '%s\tenvironment\t%s\tred in this prove (here and on %s), GREEN in main-health on the same commit\t%s\n' \
+          "$(date -u +%s)" "$name" "$(git rev-parse --short "$basecommit")" "$(git rev-parse --short HEAD)" >> "$items/items.tsv"
+        ;;
+      *)
+        shared="$shared $name"
+        printf '%s\tmain-red\t%s\t%s\n' "$(date -u +%s)" "$name" "$(git rev-parse --short "$basecommit")" >> "$items/items.tsv"
+        ;;
+    esac
   else
     suspects="$suspects$(printf '%s\t%s' "$section" "$name")"$'\n'
   fi
 done < "$work/failed"
 [ -n "$shared" ] && say "already red on main, not this branch's:$shared (recorded in $items/items.tsv)"
+# THE PROVE ENVIRONMENT, NAMED, AND NOTHING JUDGED (exit 3: "the machine could not run the checks", which the
+# queue answers with one serial retry and then a named environment_blocked - never a charge against the mission,
+# and never a silent pass). Health grades these rows with another environment; a prove that says "main-red" here
+# would hide that, and a prove that says "green" would be a lie about this tree.
+if [ -n "$differs" ]; then
+  say "environment differs from main-health: red in this prove and GREEN there on $(git rev-parse --short "$basecommit"):$differs"
+  for name in $differs; do
+    echo "SHIP-FAIL $name (environment differs: red in this prove, GREEN in main-health on $(git rev-parse --short "$basecommit"))"
+  done
+  say "nothing was judged about this branch: the prove environment is not the one main-health grades with (health record: $health_json)"
+  exit 3
+fi
 
 new=0; flaky=""
 if [ -n "$suspects" ]; then
