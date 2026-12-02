@@ -135,9 +135,12 @@ also requires `XDG_CONFIG_HOME` to be under the home, and why the fixture row un
 - The tree deploy itself for a v0.1.2-era install (job 6's other path) is **not** proved by the prover - it needs
   that node's checkout, toolchain and sentinel. The evidence for it is the code and this machine's record; the
   prover says so in its own line.
-- `scripts/test-update-release-updater.lua` was **not executed**: it runs under a live `wa` node (`WA_SCRIPT`),
-  which this mission's scratch-home rule keeps out of the loop. The assertions it gained are about the exported
-  string, and the Lua itself compiles (`luac5.4 -p`).
+- `scripts/test-update-release-updater.lua` was run ONCE by hand, under a scratch home outside HOME and with the
+  rendezvous unset (`WA_SCRIPT=scripts/test-update-release-updater.lua`, `WASM_AGENT_LUA_ROOT=<this tree>`,
+  `HOME=WASM_AGENT_HOME=WASM_AGENT_DATA=/tmp/iw-lua-one`): it printed **update release updater ok (25 checks)**,
+  the three new `carried_environment` assertions included. It is not part of either suite above, and the wrapper
+  that launched it reported the node's pool teardown as its own exit status - the script's own verdict line is the
+  result reported here.
 - The full suite (`scripts/test.sh`) was not run; only the two suites above plus syntax checks and the `luac5.4`
   parse of `update.lua`.
 - The six `wa-fresh-proof.*` rendezvous registrations are left in place (the amendment says Fable decides).
