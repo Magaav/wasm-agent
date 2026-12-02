@@ -149,6 +149,15 @@ lua_run() { # <script> <home>
   # empty list for the very variables it exists to report). Every value in the table must be final at the
   # moment it is written; the order is the guarantee.
   base=$(basename "$1")
+  # A ROW'S SCRATCH ROOT IS ITS OWN (measured 02/12, mission three-flakies-at-the-source). WA_TEST_ROOT was ONE
+  # directory for every row of the run, and a row that treats the root it was handed as its own scratch deletes
+  # the scratch of every row running beside it. The victims of that never fail on their own line: nodes-probe-real
+  # answered "lua/core/memory.lua:440: disk I/O error" from a ledger whose directory was gone,
+  # nodes-probe-not-attached lost its stub between cp and node, mission-amend answered ENOENT from mkdtemp on the
+  # root itself. Created here, under the run's root, so no row can reach another's however it cleans up.
+  local row_root
+  mkdir -p "$FAST_WORK/rows" 2>/dev/null || true
+  row_root=$(mktemp -d "$FAST_WORK/rows/$base.XXXXXX" 2>/dev/null) || row_root="${WA_TEST_ROOT:-$FAST_WORK/rows}"
   env_file=$(native "$FAST_WORK/env/$base.env")
   mkdir -p "$FAST_WORK/env" 2>/dev/null || true
   {
@@ -167,6 +176,7 @@ lua_run() { # <script> <home>
     # node it is already inside (`scripts/test-release-sign.lua` asks it to verify the same six releases the
     # shell verifier is judged by). Native path, like every other path handed to a row.
     printf 'WA_FAST_BIN=%s\n' "$FAST_BIN"
+    printf 'WA_TEST_ROOT=%s\n' "$row_root"
   } > "$env_file" 2>/dev/null || true
   # The row: the watchdog outermost (it owns the process group), env second (it builds the row's
   # environment), the binary last. MEASURED 19/11: this ended in 'env ... wa_fast_watchdog ...', and env
@@ -178,5 +188,6 @@ lua_run() { # <script> <home>
     WASM_AGENT_LUA_ROOT="$FAST_ROOT" WASM_AGENT_HOME="$home_native" \
     WA_COMPONENTS_DIR="$components" WA_FAST_COMPONENT_SOURCE="$FAST_COMPONENT_SOURCE" \
     WA_FAST_ROW_ENV="$env_file" WA_FAST_CLEARED="$WA_FAST_CLEARED" WA_FAST_BIN="$FAST_BIN" \
+    WA_TEST_ROOT="$row_root" \
     WASM_AGENT_RENDEZVOUS= WASM_AGENT_RELAY= WASM_AGENT_MANAGED=0 WA_SCRIPT="$1"
 }

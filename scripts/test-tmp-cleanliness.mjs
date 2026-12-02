@@ -421,8 +421,83 @@ function longSleepWitness() {
   pass(`the leak detector still finds a long sleep in its own process group (${found.size} found, killed)`);
 }
 
+// A ROW MAY NOT DELETE THE SCRATCH ROOT THE RUNNER GAVE IT (measured 02/12, mission three-flakies-at-the-source).
+//
+// THE SHAPE, in eight rows of this tree:
+//   SCRATCH="${WA_TEST_ROOT:-$(dirname "$ROOT")/.wa-test-x-$$}"
+//   rm -rf "$SCRATCH"
+// The value IS the root when the runner sets one (scripts/fast.sh exports WA_TEST_ROOT=<run>/rows for every row of
+// the run), so that removal took every sibling row's scratch with it - and it never shows in the victim's own line.
+// Three rows were "flaky, not charged" in proof after proof for it alone: nodes-probe-real answered
+// "lua/core/memory.lua:440: disk I/O error" from a ledger whose directory was gone, nodes-probe-not-attached lost
+// its stub between cp and node, mission-amend answered ENOENT from mkdtemp on the root itself. The runner now hands
+// every row a root of its own (scripts/fast.sh check_now, scripts/lib/fast-row-exec.sh lua_run), and this half keeps
+// a NEW row from being the next offender: a row takes a directory of its own under the root
+// (scripts/lib/scratch-home.sh, wa_test_workdir) and deletes only that.
+const ROOT_VARS = /^(WA_TEST_ROOT|GATE_ROOT|TMPDIR|FAST_WORK)$/;
+
+// The variable an assignment takes ITS WHOLE ROOT from: X="$WA_TEST_ROOT", X="${GATE_ROOT}",
+// X="${WA_TEST_ROOT:-$(dirname "$ROOT")/.wa-test-x-$$}" (the runner's value and the fallback are both roots).
+// X="${WA_TEST_ROOT:-$(dirname "$ROOT")}/sub" is a directory of its own, so nothing follows the expansion.
+function assignedFromRoot(line) {
+  const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)=["']?(.*)$/.exec(line);
+  if (!m) return null;
+  const name = m[1];
+  const rhs = m[2];
+  if (rhs[0] !== '$') return null;
+  let varName;
+  let used;
+  if (rhs[1] === '{') {
+    let depth = 0;
+    let j = 1;
+    for (; j < rhs.length; j += 1) {
+      if (rhs[j] === '{' && rhs[j - 1] === '$') depth += 1;
+      else if (rhs[j] === '}') { depth -= 1; if (depth === 0) break; }
+    }
+    if (depth !== 0) return null;
+    varName = (/^\$\{([A-Za-z_][A-Za-z0-9_]*)/.exec(rhs) || [])[1];
+    used = j + 1;
+  } else {
+    varName = (/^\$([A-Za-z_][A-Za-z0-9_]*)/.exec(rhs) || [])[1];
+    if (!varName) return null;
+    used = 1 + varName.length;
+  }
+  if (!ROOT_VARS.test(varName || '')) return null;
+  if (!/^["']?\s*(?:#.*)?$/.test(rhs.slice(used))) return null;
+  return { name, from: varName };
+}
+
+function rootDeletionScan() {
+  const files = trackedTests();
+  let offenders = 0;
+  for (const file of files) {
+    const full = path.join(root, file);
+    if (!fs.existsSync(full)) continue;
+    const lines = fs.readFileSync(full, 'utf8').split('\n');
+    const roots = new Map();
+    lines.forEach((line, index) => {
+      if (/^\s*(#|\/\/|--)/.test(line)) return;
+      const hit = assignedFromRoot(line);
+      if (hit) { roots.set(hit.name, { line: index + 1, from: hit.from }); return; }
+      for (const [name, where] of roots) {
+        const removes = new RegExp('\\brm\\s+-[A-Za-z]*[rf][A-Za-z]*\\s+["\']?\\$\\{?' + name + '\\}?["\']?\\s*(?:;|$|2>|\\|)');
+        if (!removes.test(line)) continue;
+        offenders += 1;
+        fail(`${file}:${index + 1} deletes ${name}, which is the scratch root the runner gave it (${where.from}, line ${where.line})`,
+          `${line.trim().slice(0, 140)}
+           that root is ONE directory shared by every row of the run (scripts/fast.sh exports WA_TEST_ROOT=<run>/rows),
+           so removing it removes every sibling row's scratch: take a directory of your own under it -
+           SCRATCH="$(wa_test_workdir "$WA_TEST_ROOT" <name>)" (scripts/lib/scratch-home.sh)`);
+        break;
+      }
+    });
+  }
+  if (!offenders) pass(`no scripts/test-* file deletes the scratch root the runner gave it (${files.length} files scanned)`);
+}
+
 console.log('test-tmp-cleanliness: a row cleans up after itself, never mints under a literal /tmp, and the suite refuses a full machine');
 staticScan();
+rootDeletionScan();
 dynamicScan();
 floorScan();
 ptyRowsScan();

@@ -1218,6 +1218,15 @@ check_now() { name=$1; shift
     [ -d "${WA_FAST_REAL_STATE:-$HOME/.wasm-agent}/components" ] && [ ! -e "$row_home/.wasm-agent/components" ] \
       && ln -s "${WA_FAST_REAL_STATE:-$HOME/.wasm-agent}/components" "$row_home/.wasm-agent/components"
   fi
+  # A CHECK ROW'S SCRATCH ROOT IS ITS OWN (measured 02/12, mission three-flakies-at-the-source). WA_TEST_ROOT is
+  # ONE directory for the whole run ("mkdir -p $work/rows", exported below), so a row that treats the root it
+  # was handed as its own scratch deletes the scratch of every row it runs beside - and the deletion never
+  # appears in the victim's own line: nodes-probe-real answered "lua/core/memory.lua:440: disk I/O error" from a
+  # ledger whose directory was gone, nodes-probe-not-attached lost its stub between cp and node, mission-amend
+  # answered ENOENT from mkdtemp on the root itself. Three rows were red in proof after proof for that alone.
+  # Each row gets a directory of its own under the run's root, so no row can reach another's however it cleans up.
+  local row_rows="${WA_TEST_ROOT:-$work/rows}/$name"
+  mkdir -p "$row_rows" 2>/dev/null || row_rows="${WA_TEST_ROOT:-$work/rows}"
   # THE ROW'S ENVIRONMENT IS THE RUNNER'S, NOT THE CALLER'S (wa_row_unset_flags, scripts/lib/fast-row-exec.sh: the
   # same allow-list every Lua row has had since the node-ops round). MEASURED (mission
   # prove-environment-sees-what-health-sees, 02/12): a prove runs ship-check from an orchestrator turn, so every
@@ -1239,7 +1248,8 @@ check_now() { name=$1; shift
     row_env_saved+=("$v=${!v-}")
     unset "$v"
   done < <(wa_row_unset_flags)
-  WASM_AGENT_HOME="${WASM_AGENT_HOME:-$row_home}" wa_environment_retry "$name" "$work/check-$name.log" "$@"; c=$?
+  WA_TEST_ROOT="$row_rows" WASM_AGENT_HOME="${WASM_AGENT_HOME:-$row_home}" \
+    wa_environment_retry "$name" "$work/check-$name.log" "$@"; c=$?
   for v in ${row_env_saved[@]+"${row_env_saved[@]}"}; do export "${v?}"; done
   ran=$((ran + 1)); ms=$(( $(fast_now_ms) - s ))
   if [ "$c" = 0 ]; then
