@@ -309,7 +309,122 @@ it - the second merge and the fixture environment fix - touch only this mission'
 the tree they leave the seven rows were re-run green one by one (the list just above); the fast path's other 66 check
 rows and 71 Lua rows were not re-run for them.
 
-## Appendix: all 202 checks
+## 7. Amendment 2026-12-02T09:25:31Z (re-sent 09:36:38Z): the rebase onto 73f94e74ea7d, and the prove
+
+Asked: fetch, rebase onto `73f94e74ea7d`, keep both sides' intent, stop and list the paths if anything beyond my own
+files conflicts, then prove the mission from the canonical checkout, and report the verdict with the landing-queue
+row seconds before and after.
+
+**State on arrival.** My previous turn was killed by the orchestrator mid-rebase. The worktree had an interactive
+rebase in progress whose one conflict I had resolved with `--ours` - which in a rebase is MAIN's side, not mine - so
+the replayed first commit held main's whole 1546-line file where the split's 116-line lease part belongs. I aborted,
+restored the branch tip (`7d90e1a29`) from the reflog, and redid the rebase with the rerere cache disabled: it had
+recorded that wrong resolution and replayed it silently as "Staged 'scripts/test-landing-queue.mjs' using previous
+resolution".
+
+**The conflict, and whose it was.** One path conflicted on the replay: `scripts/test-landing-queue.mjs`, which is
+this mission's own file (the lease part). Nothing outside my own files conflicted, so per the instruction I did not
+stop. Resolution: the split stands (that file is the lease part; main's other checks live in the rows beside it), and
+main's intent is carried into those rows.
+
+**Why the merge had to be redone as content, not as a merge.** A rebase drops merge commits, and the three edits I had
+resolved from main into the parts yesterday lived only inside the merge commit - so the replay lost them (the
+`door-proof-tree` checks in `-ship`, `sqlite-open.mjs` in `-lane`'s file list). They are reapplied here, with main's
+current text.
+
+**What main put in that file since the split was written** (202 checks when it was split, **209** now), carried as
+follows:
+
+| main's addition | where it went |
+|---|---|
+| THE WORKER IS THE PROVER, jobs 1a-1d, 2 and 3, the slot line, the rounds, the refusals - **27 checks** | new row `scripts/test-landing-queue-prove.mjs`, its block taken verbatim from main |
+| the bound that must not measure load became three cases (one bound at a time while it prints; past twice the bound while still printing; stopped for no progress) | `scripts/test-landing-queue-recovery.mjs`, replacing the single case |
+| the two `door-proof-tree` cases and their comment | `scripts/test-landing-queue-ship.mjs` |
+| the re-exec case's file list gains `sqlite-open.mjs` and `door-slots.mjs` | `scripts/test-landing-queue-lane.mjs` |
+
+**Parity, proved mechanically and not by eye.** A script extracts every `check(...)` statement from main's file and
+from the eight rows (paren-balanced, names AND argument text) and compares them both ways:
+
+```
+main checks: 209  mine: 209
+MISSING (name not in my split): 0
+BODY DIFFERS: 0
+EXTRA in mine: 0
+```
+
+**The rows, all green on the merged tree** (row shape, cargo on PATH; 1-minute load 11-19):
+
+| row | checks | seconds |
+|---|---|---|
+| `landing-queue` (lease) | 25 | 4 |
+| `landing-queue-delta` | 39 | 13 |
+| `landing-queue-recovery` | 26 | 48 |
+| `landing-queue-deploy` | 28 | 29 |
+| `landing-queue-ship` | 16 | 41 |
+| `landing-queue-train` | 17 | 44 |
+| `landing-queue-lane` | 53 | 35 |
+| `landing-queue-prove` | 27 | 7 |
+| **total** | **231 executions (209 sites)** | |
+
+The seconds are higher than yesterday's quiet measurements (ship 19.5-20.9 s then) because this node ran several
+other fast paths throughout; at load below 8 yesterday the slowest row was 16.2-20.3 s.
+
+**The prove itself**: ```
+$ cd /home/victor/wasm-agent/checkout && bash scripts/mission.sh prove landing-queue-test-under-a-minute
+landing-queue: prove change/landing-queue-test-under-a-minute: waiting for a prove slot (2 at a time): ...
+landing-queue: prove change/landing-queue-test-under-a-minute@35c656b29e67: plan full, running bash scripts/ship-check.sh
+               in /home/victor/Work/missions/landing-queue-test-under-a-minute/wt at low priority (prove slot 2 of 2)
+fast: lua 463/463 passed (63 excluded: scripts/fast-path.exclude)
+fast path FAILED (4 of 657 checks, 0 skipped, 1150s)
+ship-check: already red on main, not this branch's: deploy-on-main tz-component
+ship-check: confirming 2 name(s): once more alone here and once more on main
+ship-check: flaky, not charged: nodes-probe-not-attached nodes-probe-real
+ship-check: green in 1479s: no failure this branch adds
+landing-queue: prove ...@35c656b29e67: green in 1479s on origin/main 73f94e74ea7d + the branch (plan full); the proof is
+               for that tree, so a landing of this branch merges and pushes only (round 1 of 3)
+prove-exit=0
+```
+
+**Verdict: GREEN.** `green in 1479s`, prove exit 0, proof recorded for tree `35c656b29e67` = origin/main `73f94e74ea7d` + the
+branch. The fast path itself was **1150 s for 657 checks** (463/463 Lua rows passed); the other ~330 s is the ship check's
+own classification of its reds (below) and the prove's merge. The prove waited ~15 min for a slot first (two other proves
+were running; four fast paths shared this node throughout, 1-minute load 11-19), so the command took ~30 min wall clock.
+
+**The four reds, and why none is this branch's:**
+
+| row | first line | disposition |
+|---|---|---|
+| `tz-component` | `tz-component: no agent-core at .../rust/components/agent-core/target/wasm32-wasip2/release/agent_core.wasm (run bash scripts/build-agent-core.sh)` | **already red on main** - the component was never built in this tree |
+| `deploy-on-main` | `test-deploy-on-main: the refusal does not name the on-main rule: deploy: deploying from a CLI turn needs a sentinel supervising the node (wa-sentinel start); none is watching` | **already red on main** - no sentinel runs on this node |
+| `nodes-probe-real` | `test-nodes-probe-real: nodes list failed (exit 1): lua error: .../lua/core/memory.lua:440: disk I/O error` | **flaky, not charged** - green when re-run alone |
+| `nodes-probe-not-attached` | `test-nodes-probe-not-attached: the probe child printed no answer (exit 1, 100 ms): lua error: .../lua/core/memory.lua:440: disk I/O error` | **flaky, not charged** - green when re-run alone |
+
+The two `disk I/O error` rows came from the machine, not the tree: /tmp holds a 16 G tmpfs and four concurrent proofs
+were writing scratch there. Disk was at 3% when I looked a minute later, and the ship check's own confirmation re-run
+found them green alone.
+
+**The landing-queue rows in this proof, and before it.** This is the number the mission exists for: in yesterday's door
+proofs the queue's evidence was ONE check row, and it cost 530-657 s (13 of 15 proofs; the mission measured 535 s
+again this morning). In this proof it is eight rows, run in the fast path's pool:
+
+| row | before (one row) | after (this proof) |
+|---|---|---|
+| the queue's evidence | **530-657 s**, one `landing-queue` check | — |
+| `landing-queue` (lease, owner, tree) | | **3.1 s** |
+| `landing-queue-delta` | | **9.1 s** |
+| `landing-queue-recovery` | | **32.2 s** |
+| `landing-queue-deploy` | | **25.4 s** |
+| `landing-queue-ship` | | **33.5 s** |
+| `landing-queue-train` | | **40.7 s** |
+| `landing-queue-lane` | | **36.0 s** |
+| `landing-queue-prove` | | **8.6 s** |
+| **what the proof waits for** | 530-657 s, serially, on the lease | **40.7 s** (the slowest row; the eight run 4-wide, and their 188.6 s of work does not add up in front of anything) |
+
+The seconds here are from a node under load 11-19 with four other fast paths running, so they are the pessimistic
+reading; at load below 8 the same eight rows were 3-22 s with the slowest at 20.9 s (section 4), and each row is
+still one check by name - the count did not shrink, it moved.
+
+## Appendix: all 202 checks (the count before main's second change; the tree now carries 209)
 
 Columns: seconds in the old file (its own delta), cumulative seconds, the row it lives in now, the check.
 
