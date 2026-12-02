@@ -47,14 +47,15 @@ async function wholeSuiteShip() {
   // Moved by solo/lease-never-idles (Fable 01/12 07:47): a forced re-entry proves its OWN narrow plan at the door
   // (the static tree, minutes), never in the whole-suite off-lease line.
   check('a narrow ship stopped at the bound is proven on its own plan at the door and lands', slowShip.status === 0 && /checks_overrun/.test(o2) && /ran past the holder bound; proving its own plan/.test(o2), o2);
-  check('...one on-lease run (stopped), one door run, nothing after', ran2.length === 2 && !/(offlease|static)-tree$/.test(ran2[0]) && /static-tree$/.test(ran2[1]), JSON.stringify(ran2));
+  check('...one on-lease run (stopped), one door run, nothing after', ran2.length === 2 && !/(offlease|static|door-proof)-tree$/.test(ran2[0]) && /door-proof-tree$/.test(ran2[1]), JSON.stringify(ran2));
   check('...and it is on main', spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:scripts/slow-narrow.sh']).status === 0);
 }
 
 // A LANDING-PATH SHIP ARRIVES PROVEN (Fable 01/12, #262: 978 s of lease to learn two reds). A narrow ship that
 // touches a path that rides alone is proven off the lease before it queues, not on the lease. Moved by
 // solo/lease-never-idles (Fable 01/12 07:47: "proven means their OWN plan run off the lease, never the whole-suite
-// tree line"): it is proven at the door, in the static tree, and never waits in the off-lease line.
+// tree line"): it is proven at the door, in the static tree, and never waits in the off-lease line. Moved again by
+// solo/sqlite-open-helper: the proof runs in its own door-proof-tree, after the static tree is released.
 async function landingPathShip() {
   await waitUntilFree();
   git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
@@ -62,7 +63,7 @@ async function landingPathShip() {
   branch('change/landing-path-ship', 'scripts/fast.sh', '#!/usr/bin/env bash\necho fixture-fast\n');
   const r = q(['land', '--branch', 'change/landing-path-ship', '--owner', SESSION], {env: {STUB_SHIP_RUNS: runs, STUB_PLAN: 'narrow 1 row(s)'}});
   const ranIn = fs.existsSync(runs) ? fs.readFileSync(runs, 'utf8').trim().split('\n') : [];
-  check('a narrow ship that touches the landing path is proven off the lease before it queues', r.status === 0 && /touches the landing path/.test(r.stdout + r.stderr) && ranIn.length === 1 && /static-tree$/.test(ranIn[0]), r.stdout + r.stderr + JSON.stringify(ranIn));
+  check('a narrow ship that touches the landing path is proven off the lease before it queues', r.status === 0 && /touches the landing path/.test(r.stdout + r.stderr) && ranIn.length === 1 && /door-proof-tree$/.test(ranIn[0]), r.stdout + r.stderr + JSON.stringify(ranIn));
 }
 
 // THE PLAN BEFORE THE LEASE (Fable 01/12: four narrow ships waited behind one whole-suite proof). With the off-lease
