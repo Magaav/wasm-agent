@@ -366,6 +366,13 @@ local function view(row, now)
     last_error = tostring(row.last_error or ""),
   }
   if out.due_at and now then out.in_seconds = math.max(0, math.floor(out.due_at - now + 0.999)) end
+  -- A CANCEL ASKED FOR IN THE WAKE'S OWN TURN READS AS EXACTLY THAT (amendment 02/12 13:02Z): the model that
+  -- cancels its own wake and then lists must see the request, not a row that looks untouched - and it must not
+  -- read as `pending`, which is a wake still armed. The row keeps its real status (`dispatching`: its turn is
+  -- running); this is the sentence a reader needs beside it, and `M.finish` is where it lands.
+  if out.status == "dispatching" and tonumber(row.cancel_requested) and tonumber(row.cancel_requested) > 0 then
+    out.cancel_pending = "cancelling at turn end"
+  end
   return out
 end
 

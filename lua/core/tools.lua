@@ -406,7 +406,7 @@ M.shared = {
   }, { "reason" }),
   schema("wake_list", "List your pending wakes for this session: when each is next due, its cadence or event subscription, its last error, and whether it is being dispatched. `all=true` includes delivered, failed, cancelled and unknown rows.", {
     all = { type = "boolean", description = "Include settled history, not only pending wakes." } }),
-  schema("wake_cancel", "Cancel one of your pending wakes by id (from wake_list). A wake already handed to the run scheduler refuses: cancelling there would claim an effect this call cannot observe.", {
+  schema("wake_cancel", "Cancel one of your wakes by id (from wake_list). You can cancel the wake that started this turn: it stops when the turn ends. A different wake that is running right now refuses; cancel it from its own turn.", {
     id = { type = "string", description = "Wake id from wake_list." } }, { "id" }),
   schema("notes_read", "Read the plan/notes document you own for this session. `version` reads an archived version; `versions=true` lists recent archived versions. A write or compact archives the previous document, so nothing you wrote is lost.", {
     version = { type = "string", description = "Archived version id to read." },
