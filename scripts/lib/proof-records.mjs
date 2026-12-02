@@ -64,7 +64,7 @@ export function parseProofLog(text) {
   const facts = {
     narrowed: null, narrow_request: '', narrow_reason: '',
     rows_selected: null, rows_total: null, checks_selected: null, checks_total: null,
-    classified_main_red: [], classified_flaky: [], red: [],
+    classified_main_red: [], classified_flaky: [], red: [], environment: [],
     verdict_line: '', compiles_s: null, lua_rows: null, lua_passed: null,
   };
   const lines = String(text || '').split('\n');
@@ -108,6 +108,13 @@ export function parseProofLog(text) {
     // ship-check: "flaky, not charged: a b (recorded in .../items.tsv)"
     if ((m = /^ship-check: flaky, not charged:(.*?) \(recorded in /.exec(line))) {
       facts.classified_flaky = splitNames(m[1]);
+      continue;
+    }
+    // ship-check (mission prove-environment-sees-what-health-sees): a row red in this prove and GREEN in main-health on
+    // the same commit. It exits 3 - no verdict on the branch - and this line is what the record can say about it.
+    if ((m = /^ship-check: environment differs from main-health: (.*)$/.exec(line))) {
+      facts.environment = splitNames(m[1]);
+      facts.environment_line = line.replace(/^ship-check: /, '');
       continue;
     }
     // ship-check's charged names: "SHIP-FAIL <name> (<why>)" (one per line, the first red names of this run).
@@ -156,7 +163,7 @@ export function buildProofRecord({
   mission = '', branch = '', sha = '', base = '', diff_base = null,
   started_at = 0, ended_at = 0, verdict = 'died', why = '', slot = null, load = null,
   retest = false, retest_from = null, log = null, branch_path = '',
-  own_row = [], logFacts = null, phases = null, result = null,
+  own_row = [], not_judged = null, flaky_green_alone = [], logFacts = null, phases = null, result = null,
 } = {}) {
   const facts = logFacts || parseProofLog('');
   const split = runSplit(result);
@@ -181,6 +188,14 @@ export function buildProofRecord({
     red: (facts.red || []).slice(0, 5),
     own_row: (own_row || []).slice(0, 5),
     classified: [...(facts.classified_main_red || []), ...(facts.classified_flaky || [])],
+    // WHO NOBODY JUDGED, and who was judged ALONE (Fable 02/12 12:22Z): "flaky" alone is not a refusal - a row that
+    // failed in the run and passed alone on this tree WAS judged (green, alone). A caller that has read the alone
+    // result passes it; without one, every classified name is treated as unjudged (the safe direction: it can only
+    // make a proof red, never green).
+    not_judged: (not_judged === null
+      ? [...(facts.classified_main_red || []), ...(facts.classified_flaky || [])]
+      : (not_judged || [])).slice(0, 8),
+    flaky_green_alone: (flaky_green_alone || []).slice(0, 8),
     narrowed: facts.narrowed === null ? null : Boolean(facts.narrowed),
     narrow_request_or_reason: facts.narrowed ? (facts.narrow_request || '') : (facts.narrow_reason || ''),
     rows_selected: rowsSelected,
@@ -207,12 +222,14 @@ export function buildProofRecord({
   };
 }
 
-// FABLE'S RULE (02/12), as the prover applies it: a row this branch's own diff adds or touches that the check
-// classified as "already red on main" or "flaky" was NOT judged, so the proof is not green. Returns the names, so
-// the verdict can say which.
+// FABLE'S RULE (02/12), as the prover applies it: a row this branch's own diff adds or touches that NOBODY JUDGED
+// (already red on main, or flaky whose alone re-run did not pass) makes the proof not green. Returns the names, so the
+// verdict can say which. The cut is `record.not_judged`, never `record.classified`: a flaky row that passed alone on
+// this tree was judged and must not stop a 50-row plan on one timing flake.
 export function ownRowsNotJudged(record, ownRows) {
   const own = new Set((ownRows || []).map(name => String(name)));
-  return (record && record.classified ? record.classified : []).filter(name => own.has(name));
+  const candidates = record && Array.isArray(record.not_judged) ? record.not_judged : (record && record.classified) || [];
+  return candidates.filter(name => own.has(name));
 }
 
 // ---- status ---------------------------------------------------------------------------------------------------

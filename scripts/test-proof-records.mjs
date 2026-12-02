@@ -51,6 +51,11 @@ const git = (cwd, ...args) => {
 };
 const q = (args, env = {}) => spawnSync(process.execPath, [CLI, ...args, '--repo', CANONICAL],
   {encoding: 'utf8', env: {...ENV, ...env}, timeout: 180000});
+const qJson = args => {
+  const result = q([...args, '--json']);
+  if (result.status !== 0) throw new Error(`landing-queue ${args.join(' ')} failed: ${result.stderr}`);
+  return JSON.parse(result.stdout);
+};
 const recordsOf = branch => proofRecords(fs.existsSync(ITEMS) ? fs.readFileSync(ITEMS, 'utf8') : '').filter(r => r.branch === branch);
 
 // THE STUB IS THE CHECK: it prints what scripts/ship-check.sh prints and leaves what a live run leaves.
@@ -70,6 +75,13 @@ case "\${STUB_MODE:-green}" in
        echo "SHIP-FAIL scripts/test-red-row.lua (red twice here, green twice on main)"
        echo "fast path FAILED (1 of 2 checks, 0 skipped, 42s)"; exit 1 ;;
   ownrow) echo "ship-check: already red on main, not this branch's: scripts/test-own-row.lua (recorded in \${STUB_ITEMS:-items.tsv})" ;;
+  owncheck) echo "ship-check: already red on main, not this branch's: own-check (recorded in \${STUB_ITEMS:-items.tsv})" ;;
+  flakygreen)
+    printf '%s\\tflaky\\t%s\\tmixed on confirmation (here2 green, main2 red)\\t%s\\n' "$(date -u +%s)" scripts/test-own-flaky.lua "$(git rev-parse HEAD | cut -c1-12)" >> "\${STUB_ITEMS:-/dev/null}"
+    echo "ship-check: flaky, not charged: scripts/test-own-flaky.lua (recorded in \${STUB_ITEMS:-items.tsv})" ;;
+  env3) echo "ship-check: environment differs from main-health: red in this prove and GREEN there on $(git rev-parse HEAD | cut -c1-12): own-check"
+        echo "SHIP-FAIL own-check (environment differs: red in this prove, GREEN in main-health on $(git rev-parse HEAD | cut -c1-12))"
+        echo "fast path FAILED (1 of 2 checks, 0 skipped, 42s)"; exit 3 ;;
 esac
 echo "fast: lua 1/1 passed (0 excluded: scripts/fast-path.exclude)"
 echo "fast path ok (2 checks, 0 skipped, 42s)"
@@ -88,6 +100,11 @@ function fixture() {
   fs.writeFileSync(path.join(CANONICAL, 'docs/a.md'), '# a\n');
   fs.writeFileSync(path.join(CANONICAL, 'scripts/ship-check.sh'), STUB);
   fs.chmodSync(path.join(CANONICAL, 'scripts/ship-check.sh'), 0o755);
+  // ONE CHECK LINE, so "a check is a row too" (Fable 02/12 12:22Z) can be judged: the fallback half of the check map is
+  // scripts/fast.sh's own `check <name> <runner> <path>` lines, which a fixture without scripts/lib/fast-rows.sh gets.
+  fs.writeFileSync(path.join(CANONICAL, 'scripts/fast.sh'), '#!/usr/bin/env bash\ncheck own-check bash scripts/test-own-check.sh\ncheck other-check node scripts/test-other-check.mjs\n');
+  fs.writeFileSync(path.join(CANONICAL, 'scripts/test-own-check.sh'), '#!/usr/bin/env bash\nexit 0\n');
+  fs.writeFileSync(path.join(CANONICAL, 'scripts/test-other-check.mjs'), 'process.exit(0);\n');
   git(CANONICAL, 'add', '-A');
   git(CANONICAL, 'commit', '-q', '-m', 'base');
   git(CANONICAL, 'remote', 'add', 'origin', ORIGIN);
@@ -196,6 +213,42 @@ check('...the record says red, why, and names the row', ownRecords.length === 1 
   && ownRecords[0].why === 'own row not judged' && ownRecords[0].own_row[0] === 'scripts/test-own-row.lua', JSON.stringify(ownRecords));
 check('...and it is not recorded as a proof the landing may skip its retest on', !q(['status', '--json']).stdout.includes('"change/own-row"')
   || !/own-row.*proven/.test(q(['history', '--limit', '40']).stdout), 'a worker-proven row was written for an own-row refusal');
+
+// ---- 3b. FABLE'S CUT (02/12 12:22Z): "flaky" alone is not a refusal --------------------------------------------
+// A row that failed in the run and PASSED when re-run alone on this tree was judged (green, alone). It stays "flaky, not
+// charged", and a 50-row plan under load must not go red on one timing flake.
+const flakyTree = branchWith('change/flaky-alone', 'scripts/test-own-flaky.lua', '-- a timing row the branch touches\n');
+const flaky = prove('change/flaky-alone', flakyTree, {STUB_MODE: 'flakygreen', STUB_ITEMS: ITEMS});
+check('a flaky row that passed alone on this tree does not block a proof', flaky.status === 0, flaky.stdout + flaky.stderr);
+const flakyRecords = recordsOf('change/flaky-alone');
+check('...the record is green, the row is named as judged alone, and nothing is listed as unjudged',
+  flakyRecords.length === 1 && flakyRecords[0].verdict === 'green'
+  && flakyRecords[0].flaky_green_alone.includes('scripts/test-own-flaky.lua') && flakyRecords[0].not_judged.length === 0,
+  JSON.stringify(flakyRecords[0] && {verdict: flakyRecords[0].verdict, judged: flakyRecords[0].flaky_green_alone, not_judged: flakyRecords[0].not_judged}));
+
+// ---- 3c. A CHECK IS A ROW TOO: an own check classified red-on-main blocks, by name -------------------------------
+const checkTree = branchWith('change/own-check', 'scripts/test-own-check.sh', '#!/usr/bin/env bash\nexit 0  # changed by the branch\n');
+const ownCheck = prove('change/own-check', checkTree, {STUB_MODE: 'owncheck', STUB_ITEMS: ITEMS});
+check('a check this diff reaches, classified "already red on main", is not green - and it is named',
+  ownCheck.status === 1 && /own row not judged \(own-check\)/.test(ownCheck.stdout), ownCheck.stdout + ownCheck.stderr);
+const ownCheckRecords = recordsOf('change/own-check');
+check('...the record says red, why, and names the check', ownCheckRecords.length === 1 && ownCheckRecords[0].verdict === 'red'
+  && ownCheckRecords[0].own_row[0] === 'own-check', JSON.stringify(ownCheckRecords));
+
+// ---- 3d. ONE VERDICT FOR THE SAME CASE (coordination with prove-environment-sees-what-health-sees) --------------
+// Its rule fires FIRST, inside scripts/ship-check.sh: a row red in this prove and GREEN in main-health on the same
+// commit is reclassified before any "already red on main" line is written, and the check exits 3. This prover then
+// records "died" (no verdict on the branch) and spends NO round - so the same physical case is never counted twice.
+const envTree = branchWith('change/env-verdict', 'scripts/test-other-check.mjs', 'process.exit(0);  // changed by the branch\n');
+const env = prove('change/env-verdict', envTree, {STUB_MODE: 'env3', STUB_ITEMS: ITEMS});
+check('the environment verdict is "no verdict", not a charge against the branch', env.status === 75, `exit ${env.status}: ${env.stdout}${env.stderr}`);
+const envRecords = recordsOf('change/env-verdict');
+check("...its record is died and names the check's own line", envRecords.length === 1 && envRecords[0].verdict === 'died'
+  && /environment differs from main-health/.test(envRecords[0].why), JSON.stringify(envRecords));
+const envRounds = qJson(['history', '--limit', '80']).filter(row => row.action === 'worker-refused' && /change\/env-verdict/.test(String(row.detail || '')));
+check('...and it spends no round: the rule that fires first is the only one that counts', envRounds.length === 0, JSON.stringify(envRounds));
+const redRounds = qJson(['history', '--limit', '80']).filter(row => row.action === 'worker-refused' && /change\/red-proof/.test(String(row.detail || '')));
+check('...while a red prove spends exactly one', redRounds.length === 1, JSON.stringify(redRounds));
 
 // ---- 4. status prints the two windows; history --proves prints the table -----------------------------------------
 fs.writeFileSync(ITEMS, '');

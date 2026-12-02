@@ -1712,9 +1712,10 @@ function writeProofRecord(items, record) {
 const readFileText = file => { try { return fs.readFileSync(file, 'utf8'); } catch { return ''; } };
 const readFileJson = file => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } };
 
-// THE BRANCH'S OWN ROWS: every row scripts/required-rows.sh gives for the branch's own diff (the same map the plan
-// used, asked again), plus every changed path that is itself a row. A row in this set was added or touched by this
-// branch, so Fable's rule applies to it - and to nothing else.
+// THE BRANCH'S OWN ROWS: every Lua row scripts/required-rows.sh gives for the branch's own diff (the same map the plan
+// used, asked again), plus every changed path that is itself a row, PLUS the checks this diff reaches (Fable 02/12
+// 12:22Z: "a check is a row too" - prove-environment's own check-prove-environment is exactly that case). A row in
+// this set was added or touched by this branch, so Fable's rule applies to it - and to nothing else.
 function ownRowsOf(tree, diffBase) {
   const base = diffBase || 'origin/main';
   const changed = String(gitOk(tree, ['diff', '--name-only', base]) || '').trim().split('\n').filter(Boolean);
@@ -1725,7 +1726,51 @@ function ownRowsOf(tree, diffBase) {
     if (!name || name.startsWith('#') || name === '*') continue;
     own.add(name);
   }
-  return {rows: [...own], changed: changed.length, asked: asked.status === 0, why: String(asked.stderr || '').split('\n')[0] || ''};
+  return {rows: [...own], checks: ownChecksOf(tree, changed), changed: changed.length, asked: asked.status === 0,
+    why: String(asked.stderr || '').split('\n')[0] || ''};
+}
+
+// WHICH CHECKS THIS DIFF REACHES. The check map owns that answer (wa_fast_checks_for, scripts/lib/fast-rows.sh) and it
+// is asked in the tree being proved, not copied here. A CORE check is not this diff's (it is a contract over the whole
+// tree and no path maps to it), so the map's own "core:" why is left out. A tree too old for the map - or a fixture
+// with no scripts/fast.sh - falls back to the plain half of it: a check whose own script the diff changes.
+function ownChecksOf(tree, changed) {
+  const names = new Set();
+  if (!changed.length) return [...names];
+  const asked = spawnSync('bash', ['-c', '. scripts/lib/fast-rows.sh 2>/dev/null; type -t wa_fast_checks_for >/dev/null && wa_fast_checks_for "$@"',
+    'wa-own-checks', ...changed], {cwd: tree, encoding: 'utf8', timeout: 180000});
+  for (const line of String(asked.stdout || '').split('\n')) {
+    const [kind, name, why = ''] = line.split('\t');
+    if (kind !== 'run' || !name || why.startsWith('core:')) continue;
+    names.add(name);
+  }
+  if (names.size) return [...names];
+  const runner = readFileText(path.join(tree, 'scripts', 'fast.sh'));
+  const diff = new Set(changed);
+  for (const line of runner.split('\n')) {
+    const m = /^\s*check\s+(\S+)\s+(?:bash|node)\s+(\S+)/.exec(line);
+    if (m && diff.has(m[2])) names.add(m[1]);
+  }
+  return [...names];
+}
+
+// WHO WAS JUDGED ALONE (Fable 02/12 12:22Z): a "flaky" name that PASSED when it was re-run alone on THIS tree was
+// judged (green, alone) and must not block a proof; one that did not pass, or did not run, was judged by nobody. That
+// alone result exists in one place - scripts/ship-check.sh's items.tsv line "mixed on confirmation (here2 <state>,
+// main2 <state>)" - and it is read back for OUR tree (the line names the short HEAD it was measured on). A name with
+// no line at all is NOT judged: unknown is never yes.
+function flakyAloneJudged(items, head, since) {
+  const judged = new Map();
+  const head12 = String(head || '').slice(0, 12);
+  for (const line of readFileText(path.join(items, 'items.tsv')).split('\n')) {
+    const fields = line.split('\t');
+    if (fields.length < 4 || fields[1] !== 'flaky') continue;
+    if (Number(fields[0]) < Number(since || 0)) continue;
+    const measured = String(fields[4] || '');
+    if (head12 && measured && !(measured.startsWith(head12) || head12.startsWith(measured))) continue;
+    judged.set(fields[2], /here2 green/.test(fields[3]));
+  }
+  return judged;
 }
 
 // THE ONE LINE, WRITTEN WHEN A PROOF ENDS - ANY END. Returns the record so a caller can print it or a row can read it.
@@ -1961,12 +2006,21 @@ async function commandProve(options) {
       // FABLE'S RULE, IN THE PROVER (02/12): a row THIS branch's own diff adds or touches that the check classified
       // "already red on main" or "flaky" was never judged, so this proof is not green - and it says which row. Rows the
       // diff does not touch keep that classification: for them it is the truth and the rule says nothing.
-      // The rows the diff touches cost a call to the same map the plan used, so it is only asked when this run actually
-      // classified a name as "already red on main" or "flaky": with no such name the rule cannot fire.
+      // THE CUT (Fable 02/12 12:22Z): only a row NOBODY JUDGED blocks, and only if this branch's own diff adds or
+      // touches it. "already red on main" (red here and on the base) is nobody's verdict; a "flaky" row that PASSED
+      // when re-run alone on this tree WAS judged (green, alone) and stays "flaky, not charged"; a "flaky" that did not
+      // pass alone, or did not run, is nobody's verdict too. Without this cut every 50-row plan under load 20 goes red
+      // on one timing flake, and the line stops.
       const classified = [...(logFacts.classified_main_red || []), ...(logFacts.classified_flaky || [])];
-      const notJudged = classified.length ? ownRowsNotJudged({classified}, ownRowsOf(worktree.path, base).rows) : [];
+      const aloneJudged = classified.length ? flakyAloneJudged(items, head, startedAt) : new Map();
+      const notJudgedNames = [...(logFacts.classified_main_red || []),
+        ...(logFacts.classified_flaky || []).filter(name => aloneJudged.get(name) !== true)];
+      const own = notJudgedNames.length ? ownRowsOf(worktree.path, base) : {rows: [], checks: [], changed: 0};
+      const ownSet = new Set([...own.rows, ...own.checks]);
+      const notJudged = notJudgedNames.filter(name => ownSet.has(name));
       if (notJudged.length) {
         finishProof(items, recordOf({verdict: 'red', why: 'own row not judged', own_row: notJudged,
+          not_judged: notJudgedNames, flaky_green_alone: (logFacts.classified_flaky || []).filter(name => aloneJudged.get(name) === true),
           logFacts: {...logFacts, red: notJudged}}));
         const rounds = recordProveRound(db, {action: 'worker-refused', branch, merged: head, base, seconds: took, plan: planLine, names: notJudged, by: owner.id, own_row: notJudged});
         const needsHuman = rounds >= PROVE_ROUNDS_MAX();
@@ -1975,7 +2029,8 @@ async function commandProve(options) {
         quiet(line);
         return emit({ok: false, exit: 1, branch, tree: head, base, seconds: took, rounds, needs_human: needsHuman, names: notJudged, own_row: notJudged, slot: slot.slot, log}, options, line);
       }
-      finishProof(items, recordOf({verdict: 'green'}));
+      finishProof(items, recordOf({verdict: 'green', not_judged: notJudgedNames,
+        flaky_green_alone: (logFacts.classified_flaky || []).filter(name => aloneJudged.get(name) === true)}));
       const digest = treeDigest(canonical, head).retest;
       recordProof(db, {digest, tree: head, by: owner.id, command: SHIP_CHECK, log: 'prove ' + log + '; exit 0 in ' + took + 's'});
       const rounds = recordProveRound(db, {action: 'worker-proven', branch, merged: head, base, seconds: took, plan: planLine, by: owner.id, digest});
@@ -1993,7 +2048,11 @@ async function commandProve(options) {
       quiet(rows);
       return emit({ok: false, exit: 1, branch, tree: head, base, seconds: took, rounds, needs_human: needsHuman, names: names.map(n => n.name), slot: slot.slot, log}, options, line);
     }
-    finishProof(items, recordOf({verdict: 'died', why: SHIP_CHECK + ' exited ' + captured.code + ': the machine, not the code'}));
+    // NO VERDICT, AND WHOSE RULE SAID SO (mission every-proof-leaves-a-record, coordinating with
+    // prove-environment-sees-what-health-sees): their environment verdict exits 3 like the machine does, so the record
+    // names the check's own line instead of calling every exit 3 "the machine".
+    const envLine = (logFacts.environment_line || '') || ((logFacts.environment || []).length ? 'environment differs from main-health: ' + logFacts.environment.join(' ') : '');
+    finishProof(items, recordOf({verdict: 'died', not_judged: [], why: envLine || (SHIP_CHECK + ' exited ' + captured.code + ': the machine, not the code')}));
     recordProveRound(db, {action: 'worker-unknown', branch, merged: head, base, seconds: took, exit: captured.code, plan: planLine, by: owner.id});
     const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': ' + SHIP_CHECK + ' exited ' + captured.code + ' in ' + took + 's - the machine, not the code; nothing was proven (log ' + log + ')';
     quiet(line);
