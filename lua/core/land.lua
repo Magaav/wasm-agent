@@ -1470,6 +1470,94 @@ function M.changed_paths(run)
   return paths, notes
 end
 
+-- ---------------------------------------------------------------- REPORT.md is not part of the tree
+--
+-- FOUND 02/12 21:27Z (worker remove-false-vault-pointers). The worker brief told every session to write
+-- REPORT.md in the worktree root, which is the tree the merge puts on main: three times in one night the
+-- orchestrator moved a committed REPORT.md out of a branch by hand (35f0bb087, e7c04f92c, 6cca75e16) and one
+-- worker lost an edit to it. The handover belongs to the MISSION DIR, beside its brief, and the brief now says
+-- so; this is the door that makes it true for a branch cut before that rule, and for anything else that tries.
+M.REPORT_IN_TREE = "REPORT.md"
+M.REPORT_IN_TREE_CODE = "report_in_tree"
+
+-- <status> -> the word the refusal uses. Data, because "adds", "changes" and "deletes" are different mistakes
+-- and a refusal that said "touches" for all three would send the reader looking for the wrong thing.
+function M.report_change_word(status)
+  local letter = tostring(status or ""):sub(1, 1)
+  if letter == "A" then return "adds" end
+  if letter == "M" then return "changes" end
+  if letter == "D" then return "deletes" end
+  return "touches (" .. tostring(status) .. ")"
+end
+
+-- <listing> -> hits: the lines of `git diff --name-status --no-renames <fork> <tip>` that touch REPORT.md at the
+-- TREE ROOT, each as {path, how}. Pure, so the rule is proved without a repository. `--no-renames` is what makes
+-- a rename INTO REPORT.md an add of that path, so it is caught here too.
+function M.report_in_tree_paths(listing)
+  local found = {}
+  for line in tostring(listing or ""):gmatch("[^\r\n]+") do
+    local status, path = trim(line):match("^(%a+)%s+(.+)$")
+    if status and trim(path) == M.REPORT_IN_TREE then
+      found[#found + 1] = { path = M.REPORT_IN_TREE, how = M.report_change_word(status) }
+    end
+  end
+  return found
+end
+
+-- <run> -> offences, notes: every COLLECTED branch whose own delta (its fork point to its own tip, exactly as
+-- M.changed_paths reads it) touches REPORT.md at the tree root, and a note for every branch whose diff could not
+-- be read. A git failure is NOT a refusal: it is named in the evidence, because refusing a branch because a
+-- command failed is refusing the wrong thing - and the merge below still fails by itself if git is broken.
+function M.report_in_tree(run)
+  local journal = (run and run.journal) or {}
+  local repo = journal.repo or M.repo()
+  local base = journal.base
+  local offences, notes = {}, {}
+  for _, branch in ipairs(journal.branches or {}) do
+    if base and branch.sha then
+      local fork, fork_error = M.fork_point(repo, base, branch.sha)
+      if not fork then
+        notes[#notes + 1] = "report_in_tree: the diff of " .. tostring(branch.name) ..
+          " could not be read (git merge-base " .. tostring(base) .. " " .. tostring(branch.sha) .. ": " ..
+          tostring(fork_error) .. ")"
+      else
+        local listing = M.exec("git -C " .. quote(slashes(repo)) .. " diff --name-status --no-renames " ..
+          quote(fork) .. " " .. quote(branch.sha), repo, 120)
+        if (listing.code or 1) ~= 0 then
+          notes[#notes + 1] = "report_in_tree: the diff of " .. tostring(branch.name) ..
+            " could not be read (git diff " .. tostring(fork) .. " " .. tostring(branch.sha) .. ": " ..
+            first_line(tostring(listing.stderr ~= "" and listing.stderr or listing.stdout)) .. ")"
+        else
+          for _, hit in ipairs(M.report_in_tree_paths(listing.stdout)) do
+            offences[#offences + 1] = { branch = tostring(branch.name), path = hit.path, how = hit.how }
+          end
+        end
+      end
+    end
+  end
+  return offences, notes
+end
+
+-- <run> <evidence> -> nil | problem: the refusal itself, so the two steps that ask (plan, the first reader of a
+-- branch's diff, and merge, where the branch would reach main) cannot answer it differently.
+function M.report_in_tree_refusal(run, evidence)
+  local offences, notes = M.report_in_tree(run)
+  for _, note in ipairs(notes or {}) do
+    if evidence then evidence(note .. "\n") end
+  end
+  if #offences == 0 then return nil end
+  local named = {}
+  for _, offence in ipairs(offences) do
+    named[#named + 1] = offence.branch .. " " .. offence.how .. " " .. offence.path
+  end
+  local observed = table.concat(named, "; ")
+  M.emit(run, "refused", M.REPORT_IN_TREE_CODE, observed)
+  return { error = M.REPORT_IN_TREE_CODE, observed = observed,
+    next = "the handover belongs to the MISSION DIR, never to the tree: take it off the branch " ..
+      "(git rm --cached REPORT.md, then git commit) and write it to <mission dir>/REPORT.md instead - " ..
+      "a report in the tree is a report the merge would put on main, which is what this refusal prevents" }
+end
+
 -- <run> <paths> -> {category, counts, classifier} from `scripts/lib/land-classify.sh` (the ONE classification:
 -- it calls `wa_compiled_input`, the same function the deploy's Lua fast path and the release digest use).
 -- A tree without the classifier takes the FULL path and says so: a plan that guessed would be a plan that
@@ -1851,6 +1939,12 @@ impl.plan = function(run, options)
   local evidence = sink(run, "plan")
   local repo = run.journal.repo or M.repo()
   local paths, path_notes = M.changed_paths(run)
+  -- THE REPORT IS NOT PART OF THE TREE: a collected branch that adds REPORT.md at the tree root is refused
+  -- here, at the first step that reads a branch's own diff, so the round does not spend a review on a branch
+  -- the merge would refuse anyway. The merge asks the same owner again (M.report_in_tree_refusal), because a
+  -- resumed landing starts at its failed step and can reach the merge without planning.
+  local report_problem = M.report_in_tree_refusal(run, evidence)
+  if report_problem then return false, report_problem end
   if run.journal.release then
     -- A RELEASE CHANGES NO PATH (its tree IS main) and still takes the full path: every check, the node
     -- release, every step after the gate. The plan is built the way an unreadable diff is - nothing is
@@ -2406,6 +2500,15 @@ impl.merge = function(run, options)
         next = "land the fix on its own with `wa land <the fix branch> --fix-main`, or measure main again: " ..
           "bash scripts/main-health.sh --repo <checkout>" }
     end
+  end
+  -- THE DOOR (mission brief-says-where-the-report-lives): a collected branch that adds REPORT.md at the tree
+  -- root stops the landing HERE, by name, before a worktree is made and before a single commit is merged - so
+  -- the file cannot reach main. It is asked at the merge and not only at the plan because a resumed landing
+  -- begins at its failed step: a door one step can walk around is not a door.
+  local report_problem = M.report_in_tree_refusal(run, evidence)
+  if report_problem then
+    print("land: refused " .. M.REPORT_IN_TREE_CODE .. ": " .. tostring(report_problem.observed))
+    return false, report_problem
   end
   local tree = run.tree
   if tree and not rev(tree, "HEAD") then
