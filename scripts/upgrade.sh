@@ -812,6 +812,13 @@ if [ -n "$SHIPPED_LIB" ]; then
   if [ -z "$UPGRADE_PARTS_DIR" ]; then
     if [ "${WA_UPGRADE_PARTS_KEPT:-0}" = "1" ]; then
       say "parts KEPT by request (WA_UPGRADE_PARTS_KEPT=1): this run ships the program and its UI, keeps the scripts, jobs and components it found, and the install is NOT one commit - verify-install names the commit of every part"
+    elif [ ! -f "$INSTALL_DIR/scripts/deploy-shipped.json" ]; then
+      # AN INSTALL THAT HAS NEVER HELD THE DECLARED PARTS cannot be split: there is no other commit's script beside
+      # the program to leave behind, so the program is installed alone and NO manifest claims otherwise. Every
+      # install this rule is for (a node installed by scripts/deploy.sh since the declaration existed) carries
+      # <install>/scripts/deploy-shipped.json, and for those the refusal below is unconditional. A fixture install
+      # that carries only a program is not the drift this refuses, and saying so is cheaper than a flag everywhere.
+      say "no parts tree handed and this install holds no declared parts set (<install>/scripts/deploy-shipped.json is absent): the program is installed alone and nothing beside it can be another commit's - no manifest is written, and verify-install says the install names no parts"
     else
       say "refused(parts_unavailable): the commit this upgrade installs was handed no parts tree (looked for scripts/deploy-shipped.json under ${WA_UPGRADE_PARTS_DIR:-<unset>}, ${SOURCE_ROOT:-<no candidate checkout>} and $ROOT). Shipping the program and leaving another commit's scripts beside it is the drift this path exists to stop. Pass the tree (WA_UPGRADE_PARTS_DIR=<tree>), or say the parts are deliberately kept (WA_UPGRADE_PARTS_KEPT=1). Nothing was installed; the running node is untouched and still answering."
       exit 2

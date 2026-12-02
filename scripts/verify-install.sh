@@ -231,7 +231,7 @@ else
   for rel in scripts/deploy.sh scripts/upgrade.sh scripts/measure-sentinel-io.ps1 scripts/codemode-build.mjs scripts/check-embedded-runtime.lua; do
     part_row install "$rel" "$rel"
   done
-  SKILL_BAD="$(printf '%s\n' "$SHIPPED_BAD" | grep -c '^[a-z]*: config skills/' || true)"
+  SKILL_BAD="$(printf '%s\n' "$SHIPPED_BAD" | grep -c ' config skills/' || true)"
   if [ "$SKILL_BAD" = "0" ]; then
     record ok "shipped skills == the install record" "every skill part matches what $SHIPPED_COMMIT lists"
   else
