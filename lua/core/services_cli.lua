@@ -176,7 +176,10 @@ M.UNIT_NAME_RULE = 'a unit name is letters, digits, @ . _ : - and ends in .servi
 function M.unit_name(value)
   local name = tostring(value or ''):gsub('%s+$', '')
   if name == '' then return nil end
-  if name:find('%.%.', 1, true) then return nil end
+  -- PLAIN, and therefore the LITERAL two dots. A pattern here would match ANY two characters, and an
+  -- escaped pattern ('%.%.') under plain=true matches those four characters and never '..' - so the check
+  -- looked like a guard and was not one.
+  if name:find('..', 1, true) then return nil end
   if not name:match('^[%w@%._:%-]+%.service$') then return nil end
   return name
 end

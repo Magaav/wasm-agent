@@ -139,6 +139,7 @@ ok(#calls == 0, 'and no command line was built from it (' .. #calls .. ' calls)'
 ok(cli.unit_name('wa-serve@x.service') == 'wa-serve@x.service', 'a real unit name is accepted')
 ok(cli.unit_name('wa-serve.service; id') == nil, 'a name with a shell metacharacter is not a unit name')
 ok(cli.unit_name('../../etc/passwd') == nil, 'and neither is a path')
+ok(cli.unit_name('wa..service') == nil, 'and a name with a dot-dot in it is refused (a literal match, not a pattern)')
 ok(cli.unit_name('wa serve.service') == nil, 'and neither is a name with a space in it')
 -- A valid name does reach the probe, unchanged, so the rule is a filter and not a blanket refusal.
 local seen = {}
