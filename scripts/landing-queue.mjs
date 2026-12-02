@@ -16,7 +16,9 @@
 //   node scripts/landing-queue.mjs prove --branch <name> [--worktree <dir>] [--owner <id>] [--json]
 //                                          (a worker, before it ends: merge origin/main into its branch, run the
 //                                           ship check in its own tree at low priority, record the proof or hand
-//                                           the failing rows back - lease-is-seconds, job 1)
+//                                           the failing rows back - lease-is-seconds, job 1; before any of that it
+//                                           PARSES every file the branch changes - scripts/parse-check.mjs - and
+//                                           refuses refused(does_not_parse: <file>:<line>))
 //   node scripts/landing-queue.mjs submit --branch <name> --commit <sha> [--mission <name>] [--priority]
 //                                          [--note <text>] [--json] [--repo <dir>]
 //   node scripts/landing-queue.mjs land --branch <name> [--class speed|revert|fix|feature] [--checks "<cmd>"] [--dry-run] [--no-push]
@@ -36,6 +38,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
 import {isBusy} from './lib/sqlite-open.mjs';
+import {parseChanged, doesNotParseLine} from './parse-check.mjs';
 import crypto from 'node:crypto';
 import {spawn, spawnSync, execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
@@ -342,7 +345,9 @@ async function commandAcquire(options) {
 // compares the blobs of the code it loaded with origin/main's, and when they differ it re-executes from a SNAPSHOT of
 // origin/main's queue code (never the canonical working tree, which can hold a holder's unpushed candidate), keeping
 // its row (--resume-row: same id, same place).
-const QUEUE_CODE = ['scripts/landing-queue.mjs', 'scripts/lib/landing-queue.mjs', 'scripts/lib/sqlite-lease.mjs',
+// parse-check.mjs is IMPORTED by prove (the worker's parse gate): a snapshot of the queue's code without it could not
+// start, and a change to it is a change to the queue's rules - the same reason door-slots.mjs is listed here.
+const QUEUE_CODE = ['scripts/landing-queue.mjs', 'scripts/parse-check.mjs', 'scripts/lib/landing-queue.mjs', 'scripts/lib/sqlite-lease.mjs',
   'scripts/lib/ship-select.mjs', 'scripts/lib/deploy-gate.mjs', 'scripts/lib/landing-baseline.mjs',
   // door-slots.mjs is the door proof's code (imported): a snapshot without it could not start, and a change to it is
   // a change to the queue's rules (caught by test-landing-queue's re-exec row, 01/12).
@@ -1737,6 +1742,33 @@ async function commandProve(options) {
     const files = dirt.split('\n').filter(Boolean);
     throw new QueueError('prove_dirty: ' + worktree.path + ' has ' + files.length + ' uncommitted change(s): ' + files.slice(0, 6).join(', ') + (files.length > 6 ? ', ...' : '')
       + '. Commit them first: a proof records the tree sha it ran on, and a dirty tree has none.', 75, 'prove_dirty');
+  }
+  // A FILE THAT DOES NOT PARSE IS REFUSED IN SECONDS, BEFORE ANYTHING IS QUEUED (mission prove-request-parses-first,
+  // Fable 02/12 16:10Z): a "\n" escape that had become a real newline in lua/core/services_cli.lua:282 reached a
+  // 15-minute proof, and nothing between that commit and the proof had parsed a single file of the branch (stack-2,
+  // 16:05Z). scripts/parse-check.mjs is the ONE owner of "does this parse" - one list of parsers, each file read from
+  // the BRANCH'S COMMIT and not from a worktree - and it is asked here, before a prove slot is taken, before
+  // origin/main is merged and before any ship check runs. A failure answers refused(does_not_parse: <file>:<line>).
+  const parsed = parseChanged({repo: canonical, base: 'origin/main', ref: branch});
+  if (parsed.base_unknown) {
+    throw new QueueError('prove_base_unknown: origin/main does not resolve in ' + canonical + '; nothing was proven', 75, 'prove_base_unknown');
+  }
+  if (!parsed.ok) {
+    const refusedLine = parsed.failures.length
+      ? doesNotParseLine(parsed)
+      : 'refused(no_parser: ' + (parsed.unavailable[0] ? parsed.unavailable[0].file : 'a changed file') + ')';
+    const named = parsed.failures.map(f => '\n  ' + f.file + ':' + f.line + ' (' + f.parser + ': ' + f.detail + ')').join('')
+      + parsed.unavailable.map(u => '\n  ' + u.file + ': nothing on this node parses ' + u.language + ', so it was not judged').join('');
+    throw new QueueError(refusedLine + named
+      + '\n  ' + parsed.checked.length + ' added or modified file(s) of origin/main...' + branch
+      + ' were read from the commit and judged' + (parsed.parsers.length ? ' with ' + parsed.parsers.join(', ') : '')
+      + ' in ' + parsed.seconds + ' s.'
+      + '\n  Nothing was merged, proven, enqueued or pushed: fix the file, commit it, and prove again.',
+      75, parsed.failures.length ? 'does_not_parse' : 'parse_check_no_parser');
+  }
+  if (!options.json) {
+    say('prove ' + branch + ': ' + parsed.checked.length + ' added or modified file(s) of origin/main...' + branch + ' parse'
+      + (parsed.parsers.length ? ' (' + parsed.parsers.join(', ') + ')' : '') + ' in ' + parsed.seconds + ' s');
   }
   if (!fs.existsSync(path.join(worktree.path, 'scripts', 'ship-check.sh'))) {
     throw new QueueError('prove_no_ship_check: ' + worktree.path + ' has no scripts/ship-check.sh, so this tree has no plan to run. Nothing was proven, merged into the branch, enqueued or pushed.', 75, 'prove_no_ship_check');

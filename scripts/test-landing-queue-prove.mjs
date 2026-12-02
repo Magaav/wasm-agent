@@ -42,6 +42,59 @@ async function proveLane() {
     {encoding: 'utf8', env: {...ENV, ...env}, timeout: 180000});
   const runsOf = file => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean) : []);
 
+  // A FILE THAT DOES NOT PARSE IS REFUSED IN SECONDS, BEFORE ANYTHING IS QUEUED (mission prove-request-parses-first,
+  // Fable 02/12 16:10Z): a "\n" escape that had become a real newline in lua/core/services_cli.lua:282 reached a
+  // 15-minute proof, and nothing between that commit and the proof had parsed a single file of the branch (stack-2,
+  // 16:05Z). Each case below is a branch of the fixture that ADDS a file its own parser rejects - and carries the stub
+  // ship check, so the only thing between it and a proof is the parse gate. The answer names the file AND its line,
+  // the branch tip is not merged, no ship check runs, and no proof row is recorded for it.
+  const PARSE_CASES = [
+    ['lua', 'lua/core/broken.lua', 'local x = 1\nlocal y = "a\nb"\nreturn x\n', 2],
+    ['sh', 'scripts/broken.sh', 'if true; then\n  echo hi\n', null],
+    ['mjs', 'scripts/broken.mjs', 'const a = ;\n', 1],
+    ['json', 'scripts/broken.json', '{\n  "a": 1,\n  "b": ,\n}\n', 3],
+  ];
+  // A branch of the fixture with one file of the case's own, and the stub plan every proof in this row runs.
+  const withStub = (name, file, content, message) => {
+    git(CANONICAL, 'checkout', '-q', '-b', name, 'main');
+    fs.mkdirSync(path.dirname(path.join(CANONICAL, file)), {recursive: true});
+    fs.writeFileSync(path.join(CANONICAL, file), content);
+    fs.writeFileSync(path.join(CANONICAL, 'scripts', 'ship-check.sh'), STUB);
+    git(CANONICAL, 'add', '-A');
+    git(CANONICAL, 'commit', '-q', '-m', message);
+    git(CANONICAL, 'checkout', '-q', 'main');
+  };
+  const recorded = name => qJson(['history', '--limit', '120']).some(e => {
+    try { return JSON.parse(e.detail).branch === name; } catch { return false; }
+  });
+  for (const [label, file, content, line] of PARSE_CASES) {
+    const name = 'change/parse-' + label;
+    withStub(name, file, content, name + ': a file that does not parse');
+    const tree = path.join(WORK, 'worker-tree-parse-' + label);
+    git(CANONICAL, 'worktree', 'add', '-q', tree, name);
+    const tip = git(CANONICAL, 'rev-parse', name).trim();
+    const shipped = path.join(WORK, 'parse-runs-' + label);
+    const refused = prove(name, tree, {STUB_SHIP_RUNS: shipped});
+    const said = refused.stdout + refused.stderr;
+    const quoted = file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const named = new RegExp('refused\\(does_not_parse: ' + quoted + ':' + (line === null ? '\\d+' : line) + '\\)').test(said);
+    check('a ' + label + ' file that does not parse is refused as refused(does_not_parse: ' + file + ':' + (line === null ? '<line>' : line) + ')',
+      refused.status === 75 && named && /Nothing was merged, proven, enqueued or pushed/.test(said), said);
+    check('...and nothing was merged, queued or proven for ' + name,
+      git(CANONICAL, 'rev-parse', name).trim() === tip && runsOf(shipped).length === 0 && !recorded(name), said);
+  }
+
+  // A BRANCH THAT PARSES IS PROVEN AS TODAY: the gate says what it judged, with which parsers, in what time.
+  withStub('change/parse-green', 'lua/core/parse-green.lua', 'return 7\n', 'change/parse-green: a file that parses');
+  const greenTree = path.join(WORK, 'worker-tree-parse-green');
+  git(CANONICAL, 'worktree', 'add', '-q', greenTree, 'change/parse-green');
+  const greenRuns = path.join(WORK, 'parse-green-runs');
+  const green = prove('change/parse-green', greenTree, {STUB_SHIP_RUNS: greenRuns});
+  const greenOut = green.stdout + green.stderr;
+  check('a branch that parses is proven as today, and its proof runs',
+    green.status === 0 && runsOf(greenRuns).length === 1 && /green in \d+s on origin\/main/.test(greenOut), greenOut);
+  check('...and the gate says what it judged, with which parsers and in what time',
+    /prove change\/parse-green: 2 added or modified file\(s\) of origin\/main\.\.\.change\/parse-green parse \(luac5\.4 -p \/ Lua 5\.4[^,)]*, bash -n\) in [\d.]+ s/.test(greenOut), greenOut);
   // (1a, 1b, 1d, 2) A worker proves its branch; the landing then merges and pushes only.
   branch('change/prove', 'scripts/ship-check.sh', STUB);
   const runs = path.join(WORK, 'prove-runs');
