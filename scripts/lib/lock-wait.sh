@@ -84,3 +84,30 @@ wa_lock_wait_note() { # <lock file>
   fi
   return 0
 }
+
+# wa_lock_waiter_pids <lock file> -> one pid per line for every process QUEUED on that lock; 1 when nobody is
+# queued; 2 when this host cannot answer (/proc/locks or stat missing). The reader for rule 6 of
+# factory/nightly-suite.sh, which has to know whether a main-health or a landing has been WAITING on the suite
+# lock long enough that the nightly should get out of its way.
+#
+# WHY /proc/locks and not lslocks: lslocks lists the HOLDER of a file lock only, and the waiters are exactly
+# what this question is about. The kernel marks a waiting row with '->' and names its pid - measured on this
+# node 02/12, for both shapes the factory uses: 'flock -o <file> <cmd>' (health, drive, preflight) and
+# 'flock -w N 9' (main-health's own wait) both appeared as '-> FLOCK ADVISORY WRITE <pid> <dev>:<inode> 0 EOF'.
+# The inode is the LAST colon-separated field and the device is not compared, for the reason recorded above:
+# a file under this btrfs subvolume prints a device here that does not equal its st_dev.
+wa_lock_waiter_pids() { # <lock file>
+  local lock=${1-} inode
+  [ -n "$lock" ] || return 2
+  [ -r /proc/locks ] || return 2
+  inode=$(stat -c '%i' -- "$lock" 2>/dev/null) || return 2
+  case "$inode" in ''|*[!0-9]*) return 2 ;; esac
+  awk -v want="$inode" '
+    $2 == "->" {
+      n = split($(3 + 4), parts, ":")      # a waiting row carries one field more than the owner row
+      if (parts[n] != want) next
+      print $(3 + 3)
+      found = 1
+    }
+    END { exit(found ? 0 : 1) }' /proc/locks 2>/dev/null
+}

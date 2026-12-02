@@ -341,13 +341,34 @@ else
   esac
 fi
 SERVE_PID="$(tr -d '[:space:]' < "$INSTALL_DIR/serve.pid" 2>/dev/null)"
-if command -v powershell.exe >/dev/null 2>&1; then
+# WHO LISTENS ON THE PORT IS ASKED OF WHATEVER THIS MACHINE HAS, NOT OF `ss` ALONE (lesson les-f74ed81fd1cd).
+# `ss` is an optional utility - a slim image ships no iproute2, a container no netstat, a PATH may carry
+# neither - and this line used to read its absence as "nothing is listening", so a healthy install came back
+# FAILED because a program nobody promised was not installed. The question goes through the shared probe
+# instead (ss, then netstat, then the kernel's own /proc/net/tcp: the same expression deploy.sh reads), and
+# the probe also says whether this machine could be asked at all. A machine with none of the three is
+# "not checked", never a failure: an install is not judged on tools it does not require.
+LISTENER=""; LISTEN_VIA=""
+if command -v wa_port_pid >/dev/null 2>&1 && command -v wa_port_probe >/dev/null 2>&1; then
+  LISTEN_VIA="$(wa_port_probe)"
+  [ -n "$LISTEN_VIA" ] && LISTENER="$(wa_port_pid "$PORT")"
+elif command -v powershell.exe >/dev/null 2>&1; then
+  # An install older than scripts/lib/service-target.sh keeps the probes this file shipped with.
   LISTENER="$(powershell.exe -NoProfile -Command "Get-NetTCPConnection -State Listen -LocalPort $PORT -ErrorAction SilentlyContinue | Select-Object -First 1 | ForEach-Object { \$_.OwningProcess }" 2>/dev/null | tr -d '\r')"
-else
+  LISTEN_VIA="powershell.exe"
+elif command -v ss >/dev/null 2>&1; then
   LISTENER="$(ss -ltnp 2>/dev/null | awk -v p=":$PORT" '$4 ~ p"$" { if (match($0,/pid=[0-9]+/)) print substr($0,RSTART+4,RLENGTH-4) }' | head -1)"
+  LISTEN_VIA="ss"
 fi
-record "$([ -n "$SERVE_PID" ] && [ "$SERVE_PID" = "$LISTENER" ] && echo ok || echo fail)" \
-  "the listener is the recorded pid" "serve.pid ${SERVE_PID:-none}, listener ${LISTENER:-none}"
+if [ -z "$LISTEN_VIA" ]; then
+  record skip "the listener is the recorded pid" \
+    "not checked: ss, netstat and /proc/net/tcp are all absent, so this machine cannot name the process on :$PORT (serve.pid ${SERVE_PID:-none})"
+elif [ -n "$SERVE_PID" ] && [ "$SERVE_PID" = "$LISTENER" ]; then
+  record ok "the listener is the recorded pid" "serve.pid $SERVE_PID, listener $LISTENER (asked via $LISTEN_VIA)"
+else
+  record fail "the listener is the recorded pid" \
+    "serve.pid ${SERVE_PID:-none}, listener ${LISTENER:-none} (asked via $LISTEN_VIA)"
+fi
 
 # 4. the supervisor
 SENTINEL="$INSTALL_DIR/wa-sentinel.exe"; [ -x "$SENTINEL" ] || SENTINEL="$INSTALL_DIR/wa-sentinel"
