@@ -877,14 +877,25 @@ if command -v wa_port_pid >/dev/null 2>&1; then
     WA_NODE_PID_SOURCE="$( [ -n "$WA_NODE_PID" ] && echo file || echo none )"
     WA_NODE_PID_CLAIM="serve.pid $INSTALL_DIR/serve.pid names ${WA_NODE_PID:-nothing}; no service-target helper beside this script, so nothing asked the machine which pid is the node"
   fi
-  SERVICE_PID="$WA_NODE_PID"
-  RECORDED_PID="$( [ "$WA_NODE_PID_SOURCE" = file ] && printf '%s' "$WA_NODE_PID" )"
-  EXPECTED_PID="$WA_NODE_PID"
+  # THE PORT HOLDER IS NOT "NAMED" (Fable 02/12 14:40Z). wa_read_node_pid answers source=port with the pid of
+  # whoever holds the port, so an EXPECTED_PID taken from it would make "this is the node the deploy will
+  # restart" true for ANY process there - a foreign one included - and the refusal below could never fire.
+  # Only a unit, or a file that names the holder (the library guarantees it did), names the node; a bare port
+  # goes down the "whose install is it" path.
+  case "$WA_NODE_PID_SOURCE" in
+    unit|file) SERVICE_PID="$WA_NODE_PID"; RECORDED_PID="$WA_NODE_PID"; EXPECTED_PID="$WA_NODE_PID" ;;
+    *) SERVICE_PID=""; RECORDED_PID=""; EXPECTED_PID="" ;;
+  esac
   LISTENER_IMAGE=""
   [ -n "$LISTENER_PID" ] && LISTENER_IMAGE="$(wa_pid_image "$LISTENER_PID")"
   LISTENER_DIR=""
   [ -n "$LISTENER_IMAGE" ] && LISTENER_DIR="${LISTENER_IMAGE%/*}"
   [ "$LISTENER_DIR" = "$LISTENER_IMAGE" ] && LISTENER_DIR=""
+  # TWO INSTALLS, ONE PORT - kept from the 29/09 incident and moved to where it can fire: when the process on
+  # the port runs from a different install, no restart this deploy asks for can land on it.
+  if [ -n "$LISTENER_DIR" ] && ! wa_same_dir "$LISTENER_DIR" "$INSTALL_DIR"; then
+    fail "the node holding :$PORT runs $LISTENER_IMAGE, but this deploy would install into $INSTALL_DIR - two installs, one port; installing here would leave the running node untouched and the install that answers unrecorded"
+  fi
   if [ -z "$LISTENER_PID" ]; then
     echo "deploy: nothing is listening on :$PORT; the restart will be the only node on it"
   elif [ -n "$EXPECTED_PID" ] && [ "$EXPECTED_PID" = "$LISTENER_PID" ]; then
@@ -2282,7 +2293,14 @@ esac
 # records the new pid in serve.pid), so the listener must match whichever record names it.
 WA_NODE_PID=""; WA_NODE_PID_SOURCE=none; WA_NODE_PID_CLAIM=""; WA_NODE_UNIT=""
 wa_read_node_pid
-RECORDED="$WA_NODE_PID"
+# AFTER A RESTART ONLY A UNIT, OR A FILE THAT NAMES THE LISTENER, NAMES THE NEW NODE (Fable 02/12 14:40Z):
+# with source=port the answer is whoever holds the port, so RECORDED=LISTENER would hold by construction and
+# the check below could never fail. Port alone means "nothing named the node that came up", which is exactly
+# the red this check exists for (a second node answering on the port for work this deploy did not do).
+case "$WA_NODE_PID_SOURCE" in
+  unit|file) RECORDED="$WA_NODE_PID" ;;
+  *) RECORDED="" ;;
+esac
 if [ "$WA_NODE_PID_SOURCE" != "unit" ] && sentinel_supervises "$INSTALL_DIR"; then
   SENTINEL_RECORDED="$(sed -n 's/.*"pid":\([0-9]*\).*/\1/p' "${WASM_AGENT_HOME:-$HOME}/.wasm-agent/sentinel/node.json" 2>/dev/null | head -1)"
   [ -n "$SENTINEL_RECORDED" ] && [ "$SENTINEL_RECORDED" = "$LISTENER" ] && RECORDED="$SENTINEL_RECORDED"

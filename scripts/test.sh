@@ -540,6 +540,7 @@ set +e
 # scratch install, a stub ss/curl and a stub node binary, and the machine answer stated through the seams
 # scripts/lib/service-target.sh already has (WA_SERVICE_PID / WA_SERVICE_UNIT_FILE).
 gate_run bash scripts/test-node-pid-has-one-owner.sh
+gate_run bash scripts/test-node-pid-parity.sh   # the three implementations of one answer, compared
 gate_run bash scripts/test-deploy-service-target.sh
 SERVICE_TARGET_STATUS=$?
 set -e

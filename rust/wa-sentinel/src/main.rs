@@ -1404,6 +1404,40 @@ fn start_via_unit(unit: &str) -> Result<u32> {
     bail!("node_owned_by_unit: {unit} owns this node's serve; this host cannot ask it")
 }
 
+/// WHICH PID IS THE NODE, as data: (pid, source) with source one of unit|file|port|none. The same order
+/// scripts/lib/service-target.sh and lua/core/services_cli.lua ask it in (02/12) - a unit that runs this
+/// install owns the pid and the file is not read while it does; without a unit the file counts only when it
+/// names the port holder; a bare port holder is said as such.
+fn node_answer() -> (Option<u32>, &'static str) {
+    let binary = installed_binary();
+    if let Some(unit) = owning_unit(&binary) {
+        if let Some(pid) = unit_main_pid(&unit) {
+            return (Some(pid), "unit");
+        }
+    }
+    let holder = pid_on_port(node_port());
+    let recorded = binary
+        .parent()
+        .and_then(|dir| std::fs::read_to_string(dir.join("serve.pid")).ok())
+        .and_then(|text| text.trim().parse::<u32>().ok());
+    match (recorded, holder) {
+        (Some(record), Some(held)) if record == held => (Some(record), "file"),
+        (_, Some(held)) => (Some(held), "port"),
+        (Some(record), None) => (Some(record), "file"),
+        (None, None) => (None, "none"),
+    }
+}
+
+/// `wa-sentinel which-pid`: the answer above as one machine-readable line, `pid<TAB>source`. Read-only, no
+/// effect, and the verb a parity row uses to compare the three implementations of one question.
+fn node_pid_verb() -> Result<()> {
+    match node_answer() {
+        (Some(pid), source) => println!("{pid}\t{source}"),
+        (None, source) => println!("none\t{source}"),
+    }
+    Ok(())
+}
+
 fn start_node(binary: &Path, reason: &str) -> Result<u32> {
     // One node, one supervisor (#101): a unit that runs this install owns serve, so ask it instead of
     // spawning a second node beside it - the second one is what opened the WhatsApp session a second
@@ -4776,6 +4810,9 @@ fn main() -> Result<()> {
         },
         "once" => {let _lock=jobs::lock()?;process_requests(false,&mut Held::default()).map(|n| say(&format!("{n} request(s) handled"))) },
         "status" => status(),
+        // WHICH PID IS THE NODE, for a script or a parity row: the same answer the shell library and the CLI
+        // give, as `pid<TAB>source`. Read-only; it asks and prints, it changes nothing.
+        "which-pid" => node_pid_verb(),
         // The `/health` document on its own verb: `status` is the operator's short read and must stay
         // short, while this is the machine-readable body a script or a person debugging parses. A flag on
         // `status` would have kept the four-kilobyte wall one keystroke away from the facts.

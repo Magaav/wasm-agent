@@ -1000,6 +1000,7 @@ fi
 # then waits on never frees; starting a second node beside it collides. So the swap comes first and the
 # old process is then ended - systemd starts the new binary. Read from the process's own cgroup.
 MANAGED_UNIT=""
+MANAGED_RESTART=exit   # the cgroup path proves Restart=always, so ending the pid IS the unit restart
 if [ "$WATCHDOG" = "0" ] && [ "$SUPERVISED" = "0" ] && [ "$WINDOWS" != "1" ] && [ -n "$OLD_PID" ] && [ -r "/proc/$OLD_PID/cgroup" ]; then
   unit="$(sed -n 's#^0::.*/\([^/]*\.service\)$#\1#p' "/proc/$OLD_PID/cgroup" | head -1)"
   case "$(sed -n 's#^0::/\(user\)\.slice/.*#\1#p' "/proc/$OLD_PID/cgroup")" in user) scope="--user" ;; *) scope="" ;; esac
@@ -1018,7 +1019,8 @@ if [ -z "$MANAGED_UNIT" ] && [ "$WATCHDOG" = "0" ] && [ "$SUPERVISED" = "0" ] &&
     wa_read_node_pid
     if [ "$WA_NODE_PID_SOURCE" = "unit" ]; then
       MANAGED_UNIT="$WA_NODE_UNIT"
-      say "the node is $MANAGED_UNIT: swap first, then end pid ${OLD_PID:-none} and let systemd start the new binary"
+      MANAGED_RESTART=systemctl
+      say "the node is $MANAGED_UNIT: swap first, then ask systemd to restart it and read its MainPID back"
     fi
   fi
 fi
@@ -1052,6 +1054,36 @@ wait_new_listener() {
   done
   return 1
 }
+# Ask systemd to restart the unit that owns the node, then read back the MainPID it reports: that pid, and only
+# that pid, counts once /health answers from it. WHY THIS EXISTS (Fable 02/12 14:40Z): a unit discovered by the
+# shared answer has NOT been proved to restart the node on exit - only the /proc cgroup path checked
+# Restart=always - so "end the pid and let systemd start the new binary" was a guess there. Killing a pid a
+# unit does not restart leaves the node down; asking the unit is the supported path either way, and the policy
+# is said out loud, because an empty Restart= is exactly the case where the guess was wrong.
+unit_restart_and_pid() {
+  local scope policy pid
+  scope="$(wa_service_scope "$MANAGED_UNIT" 2>/dev/null || true)"
+  if [ -n "$scope" ]; then
+    policy="$(systemctl --user show -p Restart --value "$MANAGED_UNIT" 2>/dev/null | tr -d '\r')"
+  else
+    policy="$(systemctl show -p Restart --value "$MANAGED_UNIT" 2>/dev/null | tr -d '\r')"
+  fi
+  case "$policy" in
+    always) say "$MANAGED_UNIT has Restart=$policy and would come back by itself; asking systemd to restart it anyway, so the pid that answers is its own" ;;
+    *)      say "$MANAGED_UNIT has Restart=${policy:-none}, so ending the pid would leave the node down: restarting the unit with systemctl" ;;
+  esac
+  if [ -n "$scope" ]; then systemctl --user restart "$MANAGED_UNIT" 2>&1 | sed 's/^/    /'
+  else systemctl restart "$MANAGED_UNIT" 2>&1 | sed 's/^/    /'; fi
+  for _ in $(seq 1 900); do
+    pid="$(wa_service_pid "$MANAGED_UNIT")"
+    case "$pid" in ''|*[!0-9]*) sleep 0.1; continue ;; esac
+    [ "$pid" = "${OLD_PID:-}" ] && { sleep 0.1; continue; }
+    case "$(health)" in *'"ok":true'*) printf '%s' "$pid"; return 0 ;; esac
+    sleep 0.1
+  done
+  return 1
+}
+
 phase upgrading stopping
 if [ "$WATCHDOG" = "1" ]; then say "the watchdog stops pid $OLD_PID only after the new kernel has answered /health (and puts it back if it does not)"
 elif [ "$SUPERVISED" = "1" ]; then [ -n "$OLD_PID" ] && say "the sentinel will stop the node (pid $OLD_PID) once the files are swapped"
@@ -1314,8 +1346,12 @@ elif [ "$SUPERVISED" = "1" ]; then
   [ "$UI_OK" = "1" ] && sentinel_restart "upgrade: $(basename "$NEW")" && STARTED=1
 elif [ -n "$MANAGED_UNIT" ]; then
   STARTED=0
-  if [ "$UI_OK" = "1" ] && kill "$OLD_PID" 2>/dev/null; then
-    NEW_LISTENER="$(wait_new_listener "$OLD_PID")" && { record_node_pid "$NEW_LISTENER"; STARTED=1; }
+  if [ "$UI_OK" = "1" ]; then
+    if [ "$MANAGED_RESTART" = "systemctl" ]; then
+      NEW_LISTENER="$(unit_restart_and_pid)" && { record_node_pid "$NEW_LISTENER"; STARTED=1; }
+    elif kill "$OLD_PID" 2>/dev/null; then
+      NEW_LISTENER="$(wait_new_listener "$OLD_PID")" && { record_node_pid "$NEW_LISTENER"; STARTED=1; }
+    fi
   fi
 else
   start_node "$INSTALLED"; STARTED=1

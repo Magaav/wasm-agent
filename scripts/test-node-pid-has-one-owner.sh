@@ -177,17 +177,80 @@ row_no_unit_mismatch() {
   has "$row" "$INST/serve.pid" "naming the file it refused to trust"
 }
 
-ROWS="unit-verify unit-upgrade no-unit-mismatch"
+
+# 4. Fable 02/12 14:40Z (1): A FOREIGN PROCESS ON THE PORT IS NOT "THE NODE THIS DEPLOY WILL RESTART".
+# wa_read_node_pid answers source=port with whoever holds the port, so taking EXPECTED_PID from it made that
+# sentence true for any process there and the refusal below it unreachable. The fixture has no unit and no
+# pid file, and the port held by a node of ANOTHER install.
+row_deploy_foreign_port() {
+  scratch
+  local port="$((22000 + (($$ + 13) % 20000)))"
+  printf 'commit=unknown\nvia=fixture\n' > "$INST/installed.txt"
+  printf '#!/bin/sh\nexit 0\n' > "$INST/wa"; chmod +x "$INST/wa"
+  sleep 300 & local foreign=$!
+  cat > "$BIN/ss" <<SH
+#!/bin/sh
+printf 'LISTEN 0 4096 127.0.0.1:$port 0.0.0.0:* users:((\"wa\",pid=$foreign,fd=3))\\n'
+SH
+  cat > "$BIN/wa-sentinel" <<'SH'
+#!/bin/sh
+echo "sentinel: up"
+SH
+  chmod +x "$BIN/ss" "$BIN/wa-sentinel"
+  mkdir -p "$WORK/proc/$foreign"
+  printf '/opt/another-install/wa\n' > "$WORK/proc/$foreign/exe"
+  local log
+  log="$(env HOME="$HOME_DIR" WASM_AGENT_HOME="$HOME_DIR" WA_INSTALL_DIR="$INST" WA_PORT="$port" \
+    WA_DEPLOY_ROOT="$ROOT" WA_PROC_ROOT="$WORK/proc" WA_SERVICE_PID=0 WA_SERVICE_UNIT_FILE="$WORK/no-such.service" \
+    PATH="$BIN:$PATH" timeout 300 bash "$ROOT/scripts/deploy.sh" --reason "row: a foreign port holder" 2>&1)"
+  kill "$foreign" 2>/dev/null
+  has "$log" 'two installs, one port' "a listener from another install is refused as two installs, one port"
+  hasnt "$log" 'the node this deploy will restart' "and the port holder is not called the node this deploy will restart"
+}
+
+# 5. The same fixture with the port held by a node of THIS install and nothing naming it: the gate says so and
+# carries on - it must not claim the holder is named (that was the vacuous sentence), and it must not refuse a
+# node that is this install's.
+row_deploy_unnamed_holder() {
+  scratch
+  local port="$((24000 + (($$ + 17) % 20000)))"
+  printf 'commit=unknown\nvia=fixture\n' > "$INST/installed.txt"
+  printf '#!/bin/sh\nexit 0\n' > "$INST/wa"; chmod +x "$INST/wa"
+  sleep 300 & local holder=$!
+  cat > "$BIN/ss" <<SH
+#!/bin/sh
+printf 'LISTEN 0 4096 127.0.0.1:$port 0.0.0.0:* users:((\"wa\",pid=$holder,fd=3))\\n'
+SH
+  cat > "$BIN/wa-sentinel" <<'SH'
+#!/bin/sh
+echo "sentinel: up"
+SH
+  chmod +x "$BIN/ss" "$BIN/wa-sentinel"
+  mkdir -p "$WORK/proc/$holder"
+  printf '%s/wa\n' "$INST" > "$WORK/proc/$holder/exe"
+  local log
+  log="$(env HOME="$HOME_DIR" WASM_AGENT_HOME="$HOME_DIR" WA_INSTALL_DIR="$INST" WA_PORT="$port" \
+    WA_DEPLOY_ROOT="$ROOT" WA_PROC_ROOT="$WORK/proc" WA_SERVICE_PID=0 WA_SERVICE_UNIT_FILE="$WORK/no-such.service" \
+    PATH="$BIN:$PATH" timeout 300 bash "$ROOT/scripts/deploy.sh" --reason "row: an unnamed holder" 2>&1)"
+  kill "$holder" 2>/dev/null
+  has "$log" 'nothing names it' "a port holder nothing names is said, not called the node"
+  has "$log" 'no unit runs this node' "with the reason: no unit, and no serve.pid naming it"
+  hasnt "$log" 'the node this deploy will restart' "the vacuous sentence is gone"
+}
+
+ROWS="unit-verify unit-upgrade no-unit-mismatch deploy-foreign-port deploy-unnamed-holder"
 case "${1:-}" in
   --row) ROWS="${2:-}"; shift 2 ;;
   ''|--all) shift || true ;;
-  *) echo "usage: bash scripts/test-node-pid-has-one-owner.sh [--row unit-verify|unit-upgrade|no-unit-mismatch]" >&2; exit 2 ;;
+  *) echo "usage: bash scripts/test-node-pid-has-one-owner.sh [--row unit-verify|unit-upgrade|no-unit-mismatch|deploy-foreign-port|deploy-unnamed-holder]" >&2; exit 2 ;;
 esac
 for row in $ROWS; do
   case "$row" in
     unit-verify) echo "== a stale pid file beside a live unit"; row_unit_verify ;;
     unit-upgrade) echo "== an upgrade under a unit"; row_unit_upgrade ;;
     no-unit-mismatch) echo "== no unit and a disagreement"; row_no_unit_mismatch ;;
+    deploy-foreign-port) echo "== a foreign process on the port"; row_deploy_foreign_port ;;
+    deploy-unnamed-holder) echo "== a holder nothing names"; row_deploy_unnamed_holder ;;
     *) echo "test-node-pid-has-one-owner: unknown row '$row'" >&2; exit 2 ;;
   esac
 done

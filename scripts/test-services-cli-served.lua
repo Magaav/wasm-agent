@@ -124,6 +124,33 @@ local stopped = user_unit(0, { read_file = fixture({ [PID_PATH] = '4242\n', ['/p
 local fell = cli.supervisor(stopped)
 ok(fell ~= nil and fell.pid == 4242 and fell.source == 'file', 'a stopped unit leaves the live pid file as the answer')
 
+
+-- 12. A UNIT NAME IS NOT A COMMAND (Fable 02/12 14:40Z): the probe builds a `systemctl … show <unit>` line, so a
+-- name carrying a space or a metacharacter would have become part of it. Only systemd's own name shape is
+-- accepted, and anything else is refused BY NAME with nothing executed.
+local calls = {}
+local function recorder(command) calls[#calls + 1] = command; return '{"code":1,"stdout":"","stderr":""}' end
+local evil = user_unit(4242, { exec = recorder })
+evil.unit = 'wa-serve.service; rm -rf /'
+local refusal = cli.node_pid(evil)
+ok(refusal ~= nil and refusal.refused ~= nil, 'a unit name that is not a name is refused by name')
+has(refusal and refusal.refused or '', 'ends in .service', 'and the refusal says the rule')
+ok(#calls == 0, 'and no command line was built from it (' .. #calls .. ' calls)')
+ok(cli.unit_name('wa-serve@x.service') == 'wa-serve@x.service', 'a real unit name is accepted')
+ok(cli.unit_name('wa-serve.service; id') == nil, 'a name with a shell metacharacter is not a unit name')
+ok(cli.unit_name('../../etc/passwd') == nil, 'and neither is a path')
+ok(cli.unit_name('wa serve.service') == nil, 'and neither is a name with a space in it')
+-- A valid name does reach the probe, unchanged, so the rule is a filter and not a blanket refusal.
+local seen = {}
+local good = user_unit(4242, { exec = function(command)
+  seen[#seen + 1] = command
+  if tostring(command):find('--user', 1, true) then return '{"code":0,"stdout":"4242","stderr":""}' end
+  return '{"code":1,"stdout":"","stderr":"no such unit"}'
+end })
+good.unit = 'wa-serve@blue.service'
+ok(cli.supervisor(good) ~= nil and #seen == 1 and tostring(seen[1]):find('wa-serve@blue.service', 1, true) ~= nil,
+  'a valid unit name is asked for exactly as given')
+
 if failed > 0 then print(string.format('services cli served FAILED (%d checks, %d failed)', checks, failed)) return 1 end
 print(string.format('services cli served ok (%d checks)', checks))
 return 0

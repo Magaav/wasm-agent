@@ -168,12 +168,25 @@ end
 -- options.exec runs one command (host.exec by default, which answers {code,stdout,stderr} as JSON) and is the
 -- row seam; a fixture whose machine has no unit passes one that answers nothing, so the host's own unit is
 -- never read into a scratch test.
+-- A UNIT NAME IS A NAME, NOT A COMMAND (Fable 02/12 14:40Z): the probe used to build `systemctl … show <unit>`
+-- out of WA_SERVICE_UNIT, so anything in that variable - a space, a semicolon, a backtick - would have become part
+-- of a command line. Only this shape is accepted (it is what systemd itself accepts), and anything else is
+-- REFUSED BY NAME rather than run.
+M.UNIT_NAME_RULE = 'a unit name is letters, digits, @ . _ : - and ends in .service'
+function M.unit_name(value)
+  local name = tostring(value or ''):gsub('%s+$', '')
+  if name == '' then return nil end
+  if name:find('%.%.', 1, true) then return nil end
+  if not name:match('^[%w@%._:%-]+%.service$') then return nil end
+  return name
+end
+
 function M.unit_pid(unit, options)
   options = type(options) == 'table' and options or {}
   local exec = options.exec or host.exec
   if type(exec) ~= 'function' then return nil end
-  unit = tostring(unit or '')
-  if unit == '' then return nil end
+  unit = M.unit_name(unit)
+  if not unit then return nil end
   for _, scope in ipairs({ '--user', '' }) do
     local command = 'systemctl ' .. (scope ~= '' and (scope .. ' ') or '') ..
       'show ' .. unit .. ' -p MainPID --value 2>/dev/null'
@@ -197,6 +210,11 @@ function M.node_pid(options)
     unit = unit:gsub('%s+$', '')
   end
   if unit == '' then unit = 'wa-serve.service' end
+  local named = M.unit_name(unit)
+  if not named then
+    return { refused = string.format('refusing to ask systemd about %q: %s', tostring(unit), M.UNIT_NAME_RULE) }
+  end
+  unit = named
   local served = M.unit_pid(unit, options)
   if served then return { pid = served, source = 'unit', unit = unit } end
   local read_file = options.read_file or host.read_file
@@ -220,7 +238,7 @@ function M.supervisor(options)
   options = type(options) == 'table' and options or {}
   local mine = M.own_pid(options)
   local who = M.node_pid(options)
-  if not who or who.pid == mine then return nil end
+  if not who or who.pid == mine then return who and who.refused and { refused = who.refused } or nil end
   return { pid = who.pid, source = who.source, unit = who.unit,
            path = who.path or ('the unit ' .. tostring(who.unit)) }
 end
@@ -230,6 +248,7 @@ function M.served(verb, options)
   if tostring(verb) == 'list' then return nil end
   local sup = M.supervisor(options)
   if not sup then return nil end
+  if sup.refused and not sup.pid then return sup end
   sup.mutating = tostring(verb) ~= 'status'
   sup.line = string.format('served by pid %d (%s); ask it - this CLI is not the node supervisor, so it cannot report or change the node components', sup.pid, sup.path)
   return sup
@@ -253,6 +272,14 @@ function M.run(argv, options)
   end
   -- WHO SERVES THIS NODE, asked before any live state (see M.served).
   local served = M.served(verb, options)
+  if served and served.refused and not served.pid then
+    -- REFUSED BY NAME, and the verb still runs: the name is unusable, so nothing was asked of systemd and no
+    -- command line was built from it. Saying it is the whole point - a silent fallback would hide a typo in
+    -- WA_SERVICE_UNIT behind "no supervisor found".
+    io.stderr:write('services: ' .. served.refused .. '
+')
+    served = nil
+  end
   if served then
     if want_json then
       print(json.encode({ ok = false, error = 'cli_is_not_the_node', state = 'served_by', served_by_pid = served.pid,
