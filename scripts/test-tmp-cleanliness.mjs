@@ -434,70 +434,186 @@ function longSleepWitness() {
 // every row a root of its own (scripts/fast.sh check_now, scripts/lib/fast-row-exec.sh lua_run), and this half keeps
 // a NEW row from being the next offender: a row takes a directory of its own under the root
 // (scripts/lib/scratch-home.sh, wa_test_workdir) and deletes only that.
+// THE VARIABLE A ROW TAKES THE SCRATCH ROOT ITSELF FROM, in each language a row of this tree is written in, or null
+// when the row builds a directory UNDER the root (a subpath is its own and safe to remove). The planner's condition
+// (amendment 2026-12-02T14:55:12Z) is "ANY row that rm -rf's a variable defaulting to WA_TEST_ROOT (or GATE_ROOT/
+// TMPDIR/FAST_WORK)", so all three shapes are read:
+//   shell  SCRATCH="${WA_TEST_ROOT:-$(dirname "$ROOT")/.wa-test-x-$$}"    SCRATCH="$WA_TEST_ROOT"
+//   node   const SCRATCH = process.env.WA_TEST_ROOT || path.join(root, '.wa-test-x');
+//   lua    local scratch = os.getenv('WA_TEST_ROOT') or (root .. '/.wa-test-x')
 const ROOT_VARS = /^(WA_TEST_ROOT|GATE_ROOT|TMPDIR|FAST_WORK)$/;
+const LANGS = ['sh', 'mjs', 'cjs', 'lua'];
 
-// The variable an assignment takes ITS WHOLE ROOT from: X="$WA_TEST_ROOT", X="${GATE_ROOT}",
-// X="${WA_TEST_ROOT:-$(dirname "$ROOT")/.wa-test-x-$$}" (the runner's value and the fallback are both roots).
-// X="${WA_TEST_ROOT:-$(dirname "$ROOT")}/sub" is a directory of its own, so nothing follows the expansion.
 function assignedFromRoot(line) {
+  // shell: NAME="${VAR...}" or NAME="$VAR", and nothing after the expansion but the closing quote.
   const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)=["']?(.*)$/.exec(line);
-  if (!m) return null;
-  const name = m[1];
-  const rhs = m[2];
-  if (rhs[0] !== '$') return null;
-  let varName;
-  let used;
-  if (rhs[1] === '{') {
-    let depth = 0;
-    let j = 1;
-    for (; j < rhs.length; j += 1) {
-      if (rhs[j] === '{' && rhs[j - 1] === '$') depth += 1;
-      else if (rhs[j] === '}') { depth -= 1; if (depth === 0) break; }
+  if (m) {
+    const name = m[1];
+    const rhs = m[2];
+    if (rhs[0] === '$') {
+      let varName;
+      let used;
+      if (rhs[1] === '{') {
+        let depth = 0;
+        let j = 1;
+        for (; j < rhs.length; j += 1) {
+          if (rhs[j] === '{' && rhs[j - 1] === '$') depth += 1;
+          else if (rhs[j] === '}') { depth -= 1; if (depth === 0) break; }
+        }
+        if (depth !== 0) return null;
+        varName = (/^\$\{([A-Za-z_][A-Za-z0-9_]*)/.exec(rhs) || [])[1];
+        used = j + 1;
+      } else {
+        varName = (/^\$([A-Za-z_][A-Za-z0-9_]*)/.exec(rhs) || [])[1];
+        if (!varName) return null;
+        used = 1 + varName.length;
+      }
+      if (!ROOT_VARS.test(varName || '')) return null;
+      if (!/^["']?\s*(?:#.*)?$/.test(rhs.slice(used))) return null;
+      return { name, from: varName, lang: 'sh' };
     }
-    if (depth !== 0) return null;
-    varName = (/^\$\{([A-Za-z_][A-Za-z0-9_]*)/.exec(rhs) || [])[1];
-    used = j + 1;
-  } else {
-    varName = (/^\$([A-Za-z_][A-Za-z0-9_]*)/.exec(rhs) || [])[1];
-    if (!varName) return null;
-    used = 1 + varName.length;
   }
-  if (!ROOT_VARS.test(varName || '')) return null;
-  if (!/^["']?\s*(?:#.*)?$/.test(rhs.slice(used))) return null;
-  return { name, from: varName };
+  // node: const NAME = process.env.VAR ... , unless a path is built on it (process.env.VAR + '/sub').
+  const js = /^\s*(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*process\.env\.([A-Za-z_][A-Za-z0-9_]*)/.exec(line);
+  if (js && ROOT_VARS.test(js[2])) {
+    const rest = line.slice(js.index + js[0].length);
+    if (/^\s*(?:\+|\.\.)/.test(rest)) return null;
+    return { name: js[1], from: js[2], lang: 'mjs' };
+  }
+  // lua: local NAME = os.getenv('VAR') ... , same rule about a path built on it.
+  const lua = /^\s*local\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*os\.getenv\(\s*["']([A-Za-z_][A-Za-z0-9_]*)["']\s*\)/.exec(line);
+  if (lua && ROOT_VARS.test(lua[2])) {
+    const rest = line.slice(lua.index + lua[0].length);
+    if (/^\s*(?:\+|\.\.)/.test(rest)) return null;
+    return { name: lua[1], from: lua[2], lang: 'lua' };
+  }
+  return null;
 }
 
-function rootDeletionScan() {
-  const files = trackedTests();
-  let offenders = 0;
+// WHAT A LINE REMOVES, as the variable it names: `rm -rf "$X"` / `rm -rf "${X}"` / `rm -rf $X` / `fs.rmSync(X, ...)`
+// / `os.execute("rm -rf " .. X)` / `exec('rm -rf ' + X)` / `` `rm -rf ${X}` `` -> 'X'. Anything that is not one whole
+// variable - `rm -rf "$X/sub"`, `rm -f "$X/pid"`, `rm -rf "$X"/sub` - answers null: those are a row's own directory
+// or file, and this half is about the root. Parsed rather than pattern-matched per name, so the rule reads the same
+// for every language and there is one place to check.
+function removalTarget(line) {
+  if (!/\brm\b|rmSync|rmdirSync|unlinkSync/.test(line)) return null;
+  const node = /\b(?:rmSync|rmdirSync|unlinkSync)\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*[,)]/.exec(line);
+  if (node) return node[1];
+  const call = /\brm\s+(?:-[A-Za-z]+\s+)+(.+)$/.exec(line);
+  if (!call) return null;
+  let arg = call[1].trim();
+  arg = arg.split(/;|\s(?:2>|>|\|)/)[0].trim();
+  // the call's own closing bracket and quote: os.execute("rm -rf " .. scratch)  /  exec('rm -rf ' + x')
+  arg = arg.replace(/[)\]}"']+$/, '').replace(/`+$/, '').trim();
+  // a command string with the variable built on it: 'rm -rf ' .. X   'rm -rf ' + X   `rm -rf ${X}`
+  const built = /^["'`].*?(?:\+|\+\+|\.\.)\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*$/.exec(arg);
+  if (built) return built[1];
+  const template = /^`.*\$\{([A-Za-z_$][A-Za-z0-9_$]*)\}.*`\s*$/.exec(arg);
+  if (template) return template[1];
+  // one shell word naming the variable itself
+  arg = arg.replace(/^["']/, '').replace(/["']$/, '');
+  arg = arg.replace(/^\$\{?/, '').replace(/\}?$/, '');
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(arg) ? arg : null;
+}
+
+// The offenders in one list of files: [{file, line, name, from, at, text}]. A function rather than a loop inside the
+// scan, so the witness below runs the SAME rule over rows it plants.
+function rootDeletionOffenders(files, base) {
+  const found = [];
   for (const file of files) {
-    const full = path.join(root, file);
+    const full = path.join(base, file);
     if (!fs.existsSync(full)) continue;
     const lines = fs.readFileSync(full, 'utf8').split('\n');
     const roots = new Map();
     lines.forEach((line, index) => {
       if (/^\s*(#|\/\/|--)/.test(line)) return;
       const hit = assignedFromRoot(line);
-      if (hit) { roots.set(hit.name, { line: index + 1, from: hit.from }); return; }
-      for (const [name, where] of roots) {
-        const removes = new RegExp('\\brm\\s+-[A-Za-z]*[rf][A-Za-z]*\\s+["\']?\\$\\{?' + name + '\\}?["\']?\\s*(?:;|$|2>|\\|)');
-        if (!removes.test(line)) continue;
-        offenders += 1;
-        fail(`${file}:${index + 1} deletes ${name}, which is the scratch root the runner gave it (${where.from}, line ${where.line})`,
-          `${line.trim().slice(0, 140)}
-           that root is ONE directory shared by every row of the run (scripts/fast.sh exports WA_TEST_ROOT=<run>/rows),
-           so removing it removes every sibling row's scratch: take a directory of your own under it -
-           SCRATCH="$(wa_test_workdir "$WA_TEST_ROOT" <name>)" (scripts/lib/scratch-home.sh)`);
-        break;
-      }
+      if (hit) { roots.set(hit.name, { line: index + 1, from: hit.from, lang: hit.lang }); return; }
+      const target = removalTarget(line);
+      if (!target || !roots.has(target)) return;
+      const where = roots.get(target);
+      found.push({ file, line: index + 1, name: target, from: where.from, at: where.line, lang: where.lang, text: line.trim() });
     });
   }
-  if (!offenders) pass(`no scripts/test-* file deletes the scratch root the runner gave it (${files.length} files scanned)`);
+  return found;
+}
+
+function rootDeletionScan() {
+  const files = trackedTests();
+  const offenders = rootDeletionOffenders(files, root);
+  for (const o of offenders) {
+    fail(`${o.file}:${o.line} deletes ${o.name}, which is the scratch root the runner gave it (${o.from}, line ${o.at})`,
+      `${o.text.slice(0, 140)}\n           that root is ONE directory shared by every row of the run (scripts/fast.sh exports WA_TEST_ROOT=<run>/rows),\n           so removing it removes every sibling row's scratch: take a directory of your own under it -\n           SCRATCH="$(wa_test_workdir "$WA_TEST_ROOT" <name>)" (scripts/lib/scratch-home.sh)`);
+  }
+  if (!offenders.length) {
+    const by = {};
+    for (const f of files) { const ext = (f.match(/\.([A-Za-z0-9]+)$/) || [])[1] || '?'; by[ext] = (by[ext] || 0) + 1; }
+    const unseen = LANGS.filter(ext => !by[ext]);
+    if (unseen.length) {
+      fail(`the scan read no ${unseen.join('/')} row, so the rule was not asked about it`,
+        `scripts/test-* of ${Object.keys(by).sort().join(', ')} were read: a language missing here is a hole, not a pass`);
+      return;
+    }
+    const counted = Object.keys(by).sort().map(ext => `${by[ext]} .${ext}`).join(', ');
+    pass(`no scripts/test-* file deletes the scratch root the runner gave it (${files.length} files: ${counted})`);
+  }
+}
+
+// THE RULE CAN STILL FAIL, AND IT IS NOT A BLANKET BAN. Planner amendment 2026-12-02T14:55:12Z: "add one fixture: a
+// NEW row file not among the eight, with that pattern, is red". Four rows are planted that exist nowhere in this
+// tree - one per language, plus a control that takes a directory of its own under the root - and each answer is
+// required: the three shapes must be named at their line, and the control must pass. Without that, the half above
+// would only mean the scan stopped looking.
+function rootDeletionWitness() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-rootdeletion-witness-'));
+  fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true });
+  const planted = [
+    ['scripts/test-planted-sh.sh', [
+      '#!/usr/bin/env bash',
+      'SCRATCH="${WA_TEST_ROOT:-$(dirname "$ROOT")/.wa-test-planted-$$}"',
+      'rm -rf "$SCRATCH"',
+      'mkdir -p "$SCRATCH/home"',
+    ]],
+    ['scripts/test-planted-node.mjs', [
+      'const SCRATCH = process.env.WA_TEST_ROOT || path.join(os.tmpdir(), "wa-planted");',
+      'fs.rmSync(SCRATCH, { recursive: true, force: true });',
+    ]],
+    ['scripts/test-planted-lua.lua', [
+      'local scratch = os.getenv("WA_TEST_ROOT") or (root .. "/wa-planted")',
+      'os.execute("rm -rf " .. scratch)',
+    ]],
+    ['scripts/test-planted-control.sh', [
+      '#!/usr/bin/env bash',
+      'SCRATCH="${WA_TEST_ROOT:-$(dirname "$ROOT")}/.wa-test-planted-$$"',
+      'rm -rf "$SCRATCH"',
+    ]],
+  ];
+  try {
+    for (const [file, body] of planted) fs.writeFileSync(path.join(dir, file), body.join('\n') + '\n');
+    const found = rootDeletionOffenders(planted.map(([file]) => file), dir);
+    const named = new Set(found.map(o => o.file));
+    const must = ['scripts/test-planted-sh.sh', 'scripts/test-planted-node.mjs', 'scripts/test-planted-lua.lua'];
+    const missing = must.filter(f => !named.has(f));
+    if (missing.length) {
+      fail('the root-deletion rule does not catch a row it was just handed',
+        `${missing.join(', ')} were planted with the shape and not named - a rule that cannot fail catches nothing`);
+      return;
+    }
+    if (named.has('scripts/test-planted-control.sh')) {
+      fail('the root-deletion rule flags a row that takes a directory of its own under the root',
+        'the control row removes ${WA_TEST_ROOT}/.wa-test-planted-$$, which is its own directory: the rule is about the root, not about rm -rf');
+      return;
+    }
+    pass(`the root-deletion rule names a planted row in each language (${found.map(o => o.file.replace(/^scripts\//, '') + ':' + o.line).join(', ')}) and leaves a row that takes its own directory under the root alone`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 console.log('test-tmp-cleanliness: a row cleans up after itself, never mints under a literal /tmp, and the suite refuses a full machine');
 staticScan();
 rootDeletionScan();
+rootDeletionWitness();
 dynamicScan();
 floorScan();
 ptyRowsScan();

@@ -155,9 +155,26 @@ lua_run() { # <script> <home>
   # answered "lua/core/memory.lua:440: disk I/O error" from a ledger whose directory was gone,
   # nodes-probe-not-attached lost its stub between cp and node, mission-amend answered ENOENT from mkdtemp on the
   # root itself. Created here, under the run's root, so no row can reach another's however it cleans up.
-  local row_root
-  mkdir -p "$FAST_WORK/rows" 2>/dev/null || true
-  row_root=$(mktemp -d "$FAST_WORK/rows/$base.XXXXXX" 2>/dev/null) || row_root="${WA_TEST_ROOT:-$FAST_WORK/rows}"
+  local row_root='' root_why=''
+  # NEVER A STALE ONE: run_lua reads ROW_SCRATCH_ROOT on a failed row, so the fail-closed return below must not leave
+  # the PREVIOUS row's root there to be named as this row's evidence.
+  ROW_SCRATCH_ROOT=''
+  mkdir -p "$FAST_WORK/rows" 2>/dev/null || root_why="cannot make the run's rows directory"
+  if [ -z "$root_why" ]; then
+    row_root=$(mktemp -d "$FAST_WORK/rows/$base.XXXXXX" 2>/dev/null) || { row_root=''; root_why='mktemp answered nothing'; }
+  fi
+  # IT FAILS CLOSED (planner amendment 2026-12-02T14:55:12Z): there is NO fallback to the shared root. Handing a row
+  # the root the whole run shares is the defect this runner owns - the eight rows that deleted a sibling's scratch
+  # were given exactly that - so a row whose own directory cannot be made is NOT RUN. It says so in the machine's
+  # own words: `mkdir -p ... -> nil` is wa_environment_reason's signature (scripts/lib/fast-environment.sh), so the
+  # row is recorded as the machine, retried once serially, and never as a verdict about the code.
+  if [ -n "$root_why" ]; then
+    printf 'the row was not run: mkdir -p %s -> nil (%s), and a row is never given the root the whole run shares\n' \
+      "$FAST_WORK/rows/$base.XXXXXX" "$root_why"
+    return 1
+  fi
+  # The caller (run_lua) reads this to keep a FAILED row's root as evidence; a passing row's root is removed below.
+  ROW_SCRATCH_ROOT=$row_root
   env_file=$(native "$FAST_WORK/env/$base.env")
   mkdir -p "$FAST_WORK/env" 2>/dev/null || true
   {
@@ -190,4 +207,15 @@ lua_run() { # <script> <home>
     WA_FAST_ROW_ENV="$env_file" WA_FAST_CLEARED="$WA_FAST_CLEARED" WA_FAST_BIN="$FAST_BIN" \
     WA_TEST_ROOT="$row_root" \
     WASM_AGENT_RENDEZVOUS= WASM_AGENT_RELAY= WASM_AGENT_MANAGED=0 WA_SCRIPT="$1"
+  local rc=$?
+  # THE ROW'S OWN ROOT IS REMOVED WHEN THE ROW ENDS (planner amendment 2026-12-02T14:55:12Z), pass or fail: it is
+  # this row's alone, nobody else reads it, and 465 of them per run have no reason to wait for the run's cleanup. A
+  # FAILED row's root is kept as EVIDENCE and only as evidence - run_lua names it in the row's log and the keeper
+  # (wa_fast_keep_failed_logs, scripts/fast.sh) copies it out exactly as it copies any directory a row keeps for
+  # diagnosis, before the run's work dir goes.
+  if [ "$rc" = 0 ]; then
+    rm -rf "$row_root" 2>/dev/null || true
+    ROW_SCRATCH_ROOT=''
+  fi
+  return "$rc"
 }
