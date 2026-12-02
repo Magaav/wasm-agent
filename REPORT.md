@@ -424,6 +424,14 @@ The seconds here are from a node under load 11-19 with four other fast paths run
 reading; at load below 8 the same eight rows were 3-22 s with the slowest at 20.9 s (section 4), and each row is
 still one check by name - the count did not shrink, it moved.
 
+**One caveat, measured after the proof.** `origin/main` moved six commits while the proof ran (`7feaee826`, the
+release lane's work). None of them touches this change's files - `git diff --name-only <merge-base 73f94e74e>
+origin/main` over the eight rows, the fixture, `fast.sh`, `test.sh`, the queue and `docs/LANDING-QUEUE.md` is empty -
+so the proof is a proof of "73f94e74e + this branch", which is what it says it is. I did not merge and re-prove: a
+merge would instantly invalidate the proof again (main is moving every few minutes while five proves run), and the
+queue's own rule covers exactly this case - a proof that main moved under is re-proved OFF the lease for what moved
+(job 3), not repeated whole.
+
 ## Appendix: all 202 checks (the count before main's second change; the tree now carries 209)
 
 Columns: seconds in the old file (its own delta), cumulative seconds, the row it lives in now, the check.
