@@ -31,6 +31,8 @@
 //   node scripts/landing-queue.mjs baseline [--command "<cmd>"] [--commit <rev>] [--record <log>] [--exit-code <n>]
 //                                          [--measure] [--source <label>] [--repo <dir>] [--json]
 //   node scripts/landing-queue.mjs history [--limit <n>] [--json] [--repo <dir>]
+//   node scripts/landing-queue.mjs history --proves [--limit <n>] [--json] [--repo <dir>]
+//                                       (the proof records: one line per proof, newest first)
 //
 // Exit codes: 0 the command's own success; 75 refused (named, terminal - a refusal is never retried
 // by itself); 76 the queue or the repository could not answer.
@@ -53,6 +55,8 @@ import {deployGate} from './lib/deploy-gate.mjs';
 import {holdLease, releaseLease, tryLease} from './lib/sqlite-lease.mjs';
 import {takeDoorSlotSync, releaseDoorSlot} from './lib/door-slots.mjs';
 import {SHIP_CHECK, shipOutcome} from './lib/ship-select.mjs';
+import {proofRecordLine, proofRecords, parseProofLog, buildProofRecord, ownRowsNotJudged,
+  proofWindows, proofStatusLine, proofTableRows, proofTableLine, PROOF_TABLE_HEADER} from './lib/proof-records.mjs';
 
 const now = () => Math.floor(Date.now() / 1000);
 // THE QUEUE'S OWN TOOLCHAIN (30/11, #180): the per-landing publish failed cargo_missing because the caller's PATH
@@ -70,7 +74,7 @@ const say = line => console.log(`landing-queue: ${line}`);
 
 function parseArgs(argv) {
   const options = {json: false};
-  const flags = new Set(['--json', '--no-wait', '--dry-run', '--no-push', '--force', '--measure', '--code']);
+  const flags = new Set(['--json', '--no-wait', '--dry-run', '--no-push', '--force', '--measure', '--proves', '--code']);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (!arg.startsWith('--')) throw new QueueError(`unexpected argument '${arg}'`, 75, 'usage');
@@ -210,9 +214,16 @@ function commandStatus(options) {
     target: 30,
   };
   const workerProofs = workerProofStatus(db);
+  // A PROOF THAT DIED BETWEEN TWO LOOKS IS RECORDED BY THE NEXT LOOK (job 1): status already reclaims a dead lander's
+  // lease; this is the same rule for a prove, whose started record the next reader turns into a "died" line.
+  const itemsDir = path.join(gitOk(canonical, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim(), 'wa-factory');
+  const diedProofs = reclaimProveStarts(itemsDir);
+  const proofFile = proofRecordsFile(itemsDir);
+  const proofs = proofWindows(proofRecords(readFileText(proofFile)), now());
   const state = {
     lease_seconds: leaseSeconds,
     worker_proofs: workerProofs,
+    proofs,
     canonical,
     queue_dir: dir,
     holder: holder && {
@@ -259,6 +270,13 @@ function commandStatus(options) {
   {
     const w = workerProofs;
     lines.push(`worker proofs (24 h): ${w.proven} proven, ${w.rounds} red round(s), rounds ${w.max} per branch; needs a human: ${w.needs_human.length}${w.needs_human.length ? ` (${w.needs_human.slice(0, 5).join(', ')}) - RED` : ''}`);
+  }
+  {
+    // ONE LINE PER PROOF, AGGREGATED (job 2): the last 24 h against the 24 h before, from the proof records
+    // themselves (never from a memory of them). "landing-queue history --proves --limit N" is the same rows in long form.
+    for (const died of diedProofs) lines.push(`proof died without an end record: ${died.branch || 'unknown'} at ${String(died.sha).slice(0, 12) || 'no tree'} (${died.why}) - recorded`);
+    lines.push(proofStatusLine(proofs));
+    if (!proofs.current.proofs && !proofs.previous.proofs) lines.push(`proof records: none in 48 h (they are written at ${proofFile})`);
   }
   {
     const riders = db.prepare("SELECT id, branch, train FROM queue WHERE state='riding' ORDER BY id").all();
@@ -1523,15 +1541,29 @@ async function offLeaseProof(options, {canonical, dir, db, owner, plan: doorPlan
     if (!forced && !alone && !planLine.startsWith('plan full')) { say(`off the lease: ${options.branch} ${planLine || 'has no plan'} - it runs on the lease`); return {action: 'narrow', plan: planLine}; }
     say(`off the lease: ${options.branch}@${tip.slice(0, 12)} ${forced ? 'ran past the holder bound on the lease' : alone ? 'touches the landing path (it rides alone, so it arrives proven)' : 'reaches the WHOLE suite'}; running it on ${merged.slice(0, 12)} (origin/main ${base.slice(0, 12)} + the branch) in ${tree}, before it queues`);
     const started = Date.now();
+    const startedAt = now();
     const log = path.join(dir, `offlease-${tip.slice(0, 12)}.log`);
-    const captured = await captureCommand({cwd: tree, command: LOW_CMD(SHIP_CHECK), env, log});
+    // THE RUN'S OWN ARTIFACTS, KEPT (mission every-proof-leaves-a-record, job 1): the phase seconds and the result file
+    // are what make the difference between the checks' seconds and the Lua rows', and ship-check deletes its own.
+    const phasesFile = path.join(dir, `offlease-phases-${tip.slice(0, 12)}.json`);
+    const resultFile = path.join(dir, `offlease-result-${tip.slice(0, 12)}.json`);
+    fs.rmSync(phasesFile, {force: true});
+    fs.rmSync(resultFile, {force: true});
+    const captured = await captureCommand({cwd: tree, command: LOW_CMD(SHIP_CHECK), log,
+      env: {...env, WA_SHIP_PHASES: phasesFile, WA_SHIP_RESULT: resultFile}});
     const took = Math.round((Date.now() - started) / 1000);
+    // ONE LINE PER PROOF, ANY END (job 1): the off-lease proof is a proof, and it says so where the other ones do.
+    const proofOf = fields => ({mission: '', branch: options.branch, sha: merged, base, diff_base: prior, started_at: startedAt,
+      ended_at: now(), logFacts: parseProofLog(readFileText(log)), phases: readFileJson(phasesFile),
+      result: readFileJson(resultFile), log, ...fields});
     // A proof is for the tree that was checked: one that no longer reads back as the merge is unknown, not green.
     if (captured.code === 0 && !pinned()) {
       say(`off the lease: green, but the tree no longer reads back as ${merged.slice(0, 12)} - unknown, no proof recorded; the landing runs its own checks`);
+      finishProof(items, proofOf({verdict: 'died', why: 'the tree no longer reads back as ' + merged.slice(0, 12) + ' after the run'}));
       return {action: 'unknown', why: 'tree moved under the run'};
     }
     if (captured.code === 0) {
+      finishProof(items, proofOf({verdict: 'green'}));
       const digestRetest = treeDigest(canonical, merged).retest;
       recordProof(db, {digest: digestRetest, tree: merged, by: owner.id, command: SHIP_CHECK, log: `offlease ${log}; exit 0 in ${took}s`});
       logRow(db, 0, 'offlease-proven', JSON.stringify({branch: options.branch, tip, merged, digest: digestRetest, seconds: took, forced}));
@@ -1539,9 +1571,11 @@ async function offLeaseProof(options, {canonical, dir, db, owner, plan: doorPlan
       return {action: 'proven', merged, seconds: took};
     }
     if (captured.code === 1) {
+      finishProof(items, proofOf({verdict: 'red'}));
       logRow(db, 0, 'offlease-refused', JSON.stringify({branch: options.branch, tip, merged, exit: 1, seconds: took, log}));
       throw new QueueError(`checks_failed: off the lease, ${SHIP_CHECK} on ${merged.slice(0, 12)} (origin/main ${base.slice(0, 12)} + ${options.branch}) found a failure this branch adds (${took}s). Nothing was queued, merged or pushed. Log ${log}`, 75, 'checks_failed');
     }
+    finishProof(items, proofOf({verdict: 'died', why: SHIP_CHECK + ' exited ' + captured.code + ': the machine, not the code'}));
     say(`off the lease: ${SHIP_CHECK} exited ${captured.code} (the machine, not the code); the landing runs its own checks`);
     return {action: 'unknown', code: captured.code};
   } finally { releaseLease(slot.lease); }
@@ -1553,6 +1587,11 @@ async function offLeaseProof(options, {canonical, dir, db, owner, plan: doorPlan
 // merged tree's checks ran ON the lease - and two refusals held it 1463 s and 906 s with nothing landed. The lease is
 // one resource for the whole node; a suite on it is the queue. So the proof moves to the tree that is being proved:
 // a worker's own worktree, before the worker ends.
+//
+// EVERY PROOF WRITES ONE LINE WHEN IT ENDS - green, red or died (mission every-proof-leaves-a-record, 02/12), in
+// <git dir>/wa-factory/items.tsv (kind "proof"; scripts/lib/proof-records.mjs): its clock, its seconds, the tree and
+// base, what was selected of what exists, the seconds of checks and of Lua rows, the names, the phase seconds, the
+// slot and the load - and status sums the last 24 h against the 24 h before.
 //
 // `prove` is the deterministic step (job 1) - never the model's sentence:
 //   a. merge origin/main into the branch, in the worker's tree; a conflict is named with its paths, aborted, and goes
@@ -1653,6 +1692,128 @@ function recordProveRound(db, row) {
   return workerProofStatus(db).branches.find(entry => entry.branch === row.branch)?.rounds || 1;
 }
 
+// ---- one line per proof (mission every-proof-leaves-a-record, 02/12) --------------------------------------------
+//
+// WHERE: <git dir>/wa-factory/items.tsv, the file scripts/ship-check.sh and scripts/fast.sh already append what a
+// run did to - a new KIND of line there ("proof"), never a second store. WA_PROOF_RECORDS names another path (a
+// node whose items live elsewhere, or a caller that wants the write to fail on purpose).
+const proofRecordsFile = items => process.env.WA_PROOF_RECORDS || path.join(items, 'items.tsv');
+
+// A FAILURE TO WRITE THE RECORD NEVER CHANGES THE VERDICT (job 1): one stderr line, by name, and the proof ends
+// with the verdict and the exit code it earned.
+function writeProofRecord(items, record) {
+  const file = proofRecordsFile(items);
+  try {
+    fs.mkdirSync(path.dirname(file), {recursive: true});
+    fs.appendFileSync(file, proofRecordLine(record), 'utf8');
+    return true;
+  } catch (error) {
+    console.error('landing-queue: proof record NOT written (' + file + '): ' + error.message
+      + " - the proof's verdict (" + record.verdict + ') and its exit code are unchanged');
+    return false;
+  }
+}
+
+const readFileText = file => { try { return fs.readFileSync(file, 'utf8'); } catch { return ''; } };
+const readFileJson = file => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } };
+
+// THE BRANCH'S OWN ROWS: every Lua row scripts/required-rows.sh gives for the branch's own diff (the same map the plan
+// used, asked again), plus every changed path that is itself a row, PLUS the checks this diff reaches (Fable 02/12
+// 12:22Z: "a check is a row too" - prove-environment's own check-prove-environment is exactly that case). A row in
+// this set was added or touched by this branch, so Fable's rule applies to it - and to nothing else.
+function ownRowsOf(tree, diffBase) {
+  const base = diffBase || 'origin/main';
+  const changed = String(gitOk(tree, ['diff', '--name-only', base]) || '').trim().split('\n').filter(Boolean);
+  const own = new Set(changed.filter(file => /^scripts\/test-[^/]*\.lua$/.test(file)));
+  const asked = spawnSync('bash', ['scripts/required-rows.sh', base], {cwd: tree, encoding: 'utf8', timeout: 180000});
+  for (const line of String(asked.stdout || '').split('\n')) {
+    const name = line.trim();
+    if (!name || name.startsWith('#') || name === '*') continue;
+    own.add(name);
+  }
+  return {rows: [...own], checks: ownChecksOf(tree, changed), changed: changed.length, asked: asked.status === 0,
+    why: String(asked.stderr || '').split('\n')[0] || ''};
+}
+
+// WHICH CHECKS THIS DIFF REACHES. The check map owns that answer (wa_fast_checks_for, scripts/lib/fast-rows.sh) and it
+// is asked in the tree being proved, not copied here. A CORE check is not this diff's (it is a contract over the whole
+// tree and no path maps to it), so the map's own "core:" why is left out. A tree too old for the map - or a fixture
+// with no scripts/fast.sh - falls back to the plain half of it: a check whose own script the diff changes.
+function ownChecksOf(tree, changed) {
+  const names = new Set();
+  if (!changed.length) return [...names];
+  const asked = spawnSync('bash', ['-c', '. scripts/lib/fast-rows.sh 2>/dev/null; type -t wa_fast_checks_for >/dev/null && wa_fast_checks_for "$@"',
+    'wa-own-checks', ...changed], {cwd: tree, encoding: 'utf8', timeout: 180000});
+  for (const line of String(asked.stdout || '').split('\n')) {
+    const [kind, name, why = ''] = line.split('\t');
+    if (kind !== 'run' || !name || why.startsWith('core:')) continue;
+    names.add(name);
+  }
+  if (names.size) return [...names];
+  const runner = readFileText(path.join(tree, 'scripts', 'fast.sh'));
+  const diff = new Set(changed);
+  for (const line of runner.split('\n')) {
+    const m = /^\s*check\s+(\S+)\s+(?:bash|node)\s+(\S+)/.exec(line);
+    if (m && diff.has(m[2])) names.add(m[1]);
+  }
+  return [...names];
+}
+
+// WHO WAS JUDGED ALONE (Fable 02/12 12:22Z): a "flaky" name that PASSED when it was re-run alone on THIS tree was
+// judged (green, alone) and must not block a proof; one that did not pass, or did not run, was judged by nobody. That
+// alone result exists in one place - scripts/ship-check.sh's items.tsv line "mixed on confirmation (here2 <state>,
+// main2 <state>)" - and it is read back for OUR tree (the line names the short HEAD it was measured on). A name with
+// no line at all is NOT judged: unknown is never yes.
+function flakyAloneJudged(items, head, since) {
+  const judged = new Map();
+  const head12 = String(head || '').slice(0, 12);
+  for (const line of readFileText(path.join(items, 'items.tsv')).split('\n')) {
+    const fields = line.split('\t');
+    if (fields.length < 4 || fields[1] !== 'flaky') continue;
+    if (Number(fields[0]) < Number(since || 0)) continue;
+    const measured = String(fields[4] || '');
+    if (head12 && measured && !(measured.startsWith(head12) || head12.startsWith(measured))) continue;
+    judged.set(fields[2], /here2 green/.test(fields[3]));
+  }
+  return judged;
+}
+
+// THE ONE LINE, WRITTEN WHEN A PROOF ENDS - ANY END. Returns the record so a caller can print it or a row can read it.
+function finishProof(items, fields) {
+  const record = buildProofRecord(fields);
+  writeProofRecord(items, record);
+  return record;
+}
+
+// A PROOF THAT NOBODY SAW END (job 1, "died"): the slot file IS the proof's started record - branch, tree, base,
+// pid, slot, load, started. A reader that finds one whose pid is gone writes the record the killed prover could
+// not, with what that file proves and no more, and clears it. It takes no lease, merges nothing and runs nothing.
+function reclaimProveStarts(items) {
+  const died = [];
+  let names = [];
+  try { names = fs.readdirSync(proveSlotDir(items)).filter(name => /^slot-\d+\.json$/.test(name)); } catch { return died; }
+  for (const name of names) {
+    const file = path.join(proveSlotDir(items), name);
+    const fact = readFileJson(file);
+    if (!fact) continue;
+    const pid = Number(fact.pid || 0);
+    if (!pid) continue;
+    let alive = true;
+    try { process.kill(pid, 0); } catch { alive = false; }
+    if (alive) continue;
+    // THE SLOT MAY HAVE BEEN TAKEN AGAIN between the read and the unlink: only the same holder's file is cleared.
+    const again = readFileJson(file);
+    if (!again || Number(again.pid) !== pid || Number(again.since) !== Number(fact.since)) continue;
+    const record = finishProof(items, {mission: fact.mission || '', branch: fact.branch || '', sha: fact.tree || '',
+      base: fact.base || '', started_at: Number(fact.started || fact.since) || 0, ended_at: now(), verdict: 'died',
+      why: 'no end record: pid ' + pid + ' is gone', slot: Number(fact.slot) || null,
+      load: fact.load === undefined ? null : fact.load, retest: Boolean(fact.retest), retest_from: fact.retest_from || ''});
+    try { fs.rmSync(file, {force: true}); } catch {}
+    died.push(record);
+  }
+  return died;
+}
+
 const proveSlug = branch => String(branch).replace(/[^a-z0-9]+/gi, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'branch';
 
 // THE REPOSITORY'S OWN IDENTITY (amendment 2, 01/12 18:41Z): the merge the worker makes reaches main, so it is
@@ -1714,6 +1875,17 @@ function releaseProveSlot(slot) {
   if (!slot) return;
   try { fs.rmSync(proveSlotFile(slot.items, slot.slot), {force: true}); } catch {}
   releaseLease(slot.lease);
+}
+
+// THE STARTED RECORD GROWS AS THE PROOF LEARNS (job 1): the slot file already holds the holder's pid, so it is the
+// one place a later reader can find a proof that never ended. The merge, the tree and the base are added the moment
+// they are known - a killed prove still says what it was proving.
+function noteProveSlot(slot, facts) {
+  if (!slot) return;
+  const file = proveSlotFile(slot.items, slot.slot);
+  const current = readFileJson(file);
+  if (!current || Number(current.pid) !== process.pid) return;
+  try { fs.writeFileSync(file, JSON.stringify({...current, ...facts})); } catch { /* the record survives without it */ }
 }
 
 async function commandProve(options) {
@@ -1786,6 +1958,9 @@ async function commandProve(options) {
   }
   const quiet = options.json ? () => {} : say;
   const items = path.join(gitOk(canonical, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim(), 'wa-factory');
+  // A PROOF THAT DIED IS A RECORD TOO (mission every-proof-leaves-a-record, job 1): before this prove takes a slot,
+  // the reader clears every started record whose prover is gone - one line per proof, died, with what the file proves.
+  for (const died of reclaimProveStarts(items)) quiet('prove ' + (died.branch || 'unknown') + ': a proof started at ' + new Date(died.started_at * 1000).toISOString() + ' never ended (' + died.why + '); recorded');
   // A SLOT BEFORE THE WORK (amendment 2): the node proves WA_PROVE_SLOTS branches at a time, and a prove that has to
   // wait says whose work it is waiting for.
   const slot = await takeProveSlot(items, branch);
@@ -1797,6 +1972,18 @@ async function commandProve(options) {
     const base = resolveCommit(canonical, 'origin/main');
     if (!base) throw new QueueError('prove_base_unknown: origin/main does not resolve in ' + canonical + '; nothing was proven', 75, 'prove_base_unknown');
     let head = tip;
+    // THE PROOF'S OWN START (job 1): its clock, its slot, the machine's load, the main it proves against, and whether
+    // main moved since an earlier green of this branch. It goes into the slot file - the started record a later reader
+    // needs when this process is killed before it can write its line.
+    const startedAt = now();
+    const loadStart = load1();
+    const earlier = lastProvenFact(db, branch);
+    const retest = Boolean(earlier && earlier.base && earlier.base !== base);
+    const proofFacts = {mission: (String(worktree.path).match(/\/missions\/([^/]+)\//) || [])[1] || '',
+      branch, base, started_at: startedAt, slot: slot.slot, load: loadStart,
+      retest, retest_from: retest ? earlier.base : null};
+    noteProveSlot(slot, {mission: proofFacts.mission, tree: tip, base, started: startedAt, load: loadStart,
+      retest: proofFacts.retest, retest_from: proofFacts.retest_from});
     const contains = spawnSync('git', ['-C', worktree.path, 'merge-base', '--is-ancestor', base, tip], {encoding: 'utf8'});
     if (contains.status !== 0) {
       const merge = spawnSync('git', ['-C', worktree.path, '-c', 'user.name=' + identity.name, '-c', 'user.email=' + identity.email,
@@ -1804,6 +1991,9 @@ async function commandProve(options) {
       if (merge.status !== 0) {
         const conflicts = String(spawnSync('git', ['-C', worktree.path, 'diff', '--name-only', '--diff-filter=U'], {encoding: 'utf8'}).stdout || '').trim().split('\n').filter(Boolean);
         spawnSync('git', ['-C', worktree.path, 'merge', '--abort'], {encoding: 'utf8'});
+        // AN END WITH NO VERDICT ON ANY ROW (job 1): the merge never happened, so the record says exactly that.
+        finishProof(items, {...proofFacts, sha: tip, ended_at: now(), verdict: 'red', why: 'merge conflict, no row ran',
+          logFacts: {...parseProofLog(''), red: conflicts.slice(0, 5)}});
         const rounds = recordProveRound(db, {action: 'worker-conflict', branch, tip, base, names: conflicts});
         const not = conflicts.length ? conflicts.join(', ') : 'see git status';
         throw new QueueError('prove_conflict: origin/main ' + base.slice(0, 12) + ' does not merge into ' + branch + ' (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ').'
@@ -1814,6 +2004,7 @@ async function commandProve(options) {
       // The merge is a commit like any other: it carries the repository's identity, author and committer.
       quiet('prove ' + branch + ': merged origin/main ' + base.slice(0, 12) + ' into the branch at ' + head.slice(0, 12) + ' as ' + identity.name + ' <' + identity.email + '> (job 1a)');
     }
+    noteProveSlot(slot, {tree: head});
     // ITS OWN BASE TREE, PER SLOT (amendment 01/12 16:00Z, and amendment 2): a red proof re-runs its names on main in a
     // tree no other slot writes, so a worker's proof never waits on the door's, the off-lease line's or another
     // proof's base lock.
@@ -1822,19 +2013,61 @@ async function commandProve(options) {
     const planLine = String(planRun.stdout || '').split('\n').find(line => line.startsWith('plan ')) || '';
     const failedFile = path.join(dir, 'prove-failed-' + proveSlug(branch) + '-' + head.slice(0, 12) + '.tsv');
     const log = path.join(dir, 'prove-' + proveSlug(branch) + '-' + head.slice(0, 12) + '.log');
+    // THE RUN'S OWN ARTIFACTS, KEPT (job 1): the fast result file is where the seconds of the checks and the seconds of
+    // the Lua rows are told apart, and scripts/ship-check.sh writes it into a temp dir it deletes (WA_SHIP_RESULT).
+    const resultFile = path.join(dir, 'prove-result-' + proveSlug(branch) + '-' + head.slice(0, 12) + '.json');
+    const phasesFile = path.join(dir, 'prove-phases-' + proveSlug(branch) + '.json');
     fs.rmSync(failedFile, {force: true});
+    fs.rmSync(resultFile, {force: true});
+    fs.rmSync(phasesFile, {force: true});
     // LOW PRIORITY (job 1b): the proof runs beside the lease and beside health, never in front of them.
     quiet('prove ' + branch + '@' + head.slice(0, 12) + ': ' + (planLine || 'no plan') + ', running ' + SHIP_CHECK + ' in ' + worktree.path + ' at low priority (prove slot ' + slot.slot + ' of ' + proveSlots() + ')');
     const started = Date.now();
     const captured = await captureCommand({cwd: worktree.path, command: LOW_CMD(SHIP_CHECK), log,
-      env: {...env, WA_SHIP_FAILED: failedFile, WA_SHIP_PHASES: path.join(dir, 'prove-phases-' + proveSlug(branch) + '.json')}});
+      env: {...env, WA_SHIP_FAILED: failedFile, WA_SHIP_PHASES: phasesFile, WA_SHIP_RESULT: resultFile}});
     const took = Math.round((Date.now() - started) / 1000);
+    // WHAT THE RUN SAID, READ BACK ONCE (job 1): the log's own lines, the check's phase seconds and the runner's result.
+    const logFacts = parseProofLog(readFileText(log));
+    const runPhases = readFileJson(phasesFile);
+    const runResult = readFileJson(resultFile);
+    const recordOf = fields => ({...proofFacts, sha: head, diff_base: base, ended_at: now(), logFacts, phases: runPhases,
+      result: runResult, log, ...fields});
     const after = {head: gitOk(worktree.path, ['rev-parse', 'HEAD']).trim(), clean: gitOk(worktree.path, ['status', '--porcelain']).trim() === ''};
     if (captured.code === 0 && (!after.clean || after.head !== head)) {
       quiet('prove ' + branch + ': the tree moved under the run (' + after.head.slice(0, 12) + ', ' + (after.clean ? 'clean' : 'dirty') + '); no proof recorded');
+      // NO VERDICT ABOUT THE TREE THIS PROOF NAMES (job 1): the run proved something else.
+      finishProof(items, recordOf({verdict: 'died', why: 'tree moved under the run: HEAD ' + after.head.slice(0, 12) + (after.clean ? ', clean' : ', dirty')}));
       return {ok: false, exit: 75, branch, tree: head, seconds: took, log, why: 'tree moved under the run'};
     }
     if (captured.code === 0) {
+      // FABLE'S RULE, IN THE PROVER (02/12): a row THIS branch's own diff adds or touches that the check classified
+      // "already red on main" or "flaky" was never judged, so this proof is not green - and it says which row. Rows the
+      // diff does not touch keep that classification: for them it is the truth and the rule says nothing.
+      // THE CUT (Fable 02/12 12:22Z): only a row NOBODY JUDGED blocks, and only if this branch's own diff adds or
+      // touches it. "already red on main" (red here and on the base) is nobody's verdict; a "flaky" row that PASSED
+      // when re-run alone on this tree WAS judged (green, alone) and stays "flaky, not charged"; a "flaky" that did not
+      // pass alone, or did not run, is nobody's verdict too. Without this cut every 50-row plan under load 20 goes red
+      // on one timing flake, and the line stops.
+      const classified = [...(logFacts.classified_main_red || []), ...(logFacts.classified_flaky || [])];
+      const aloneJudged = classified.length ? flakyAloneJudged(items, head, startedAt) : new Map();
+      const notJudgedNames = [...(logFacts.classified_main_red || []),
+        ...(logFacts.classified_flaky || []).filter(name => aloneJudged.get(name) !== true)];
+      const own = notJudgedNames.length ? ownRowsOf(worktree.path, base) : {rows: [], checks: [], changed: 0};
+      const ownSet = new Set([...own.rows, ...own.checks]);
+      const notJudged = notJudgedNames.filter(name => ownSet.has(name));
+      if (notJudged.length) {
+        finishProof(items, recordOf({verdict: 'red', why: 'own row not judged', own_row: notJudged,
+          not_judged: notJudgedNames, flaky_green_alone: (logFacts.classified_flaky || []).filter(name => aloneJudged.get(name) === true),
+          logFacts: {...logFacts, red: notJudged}}));
+        const rounds = recordProveRound(db, {action: 'worker-refused', branch, merged: head, base, seconds: took, plan: planLine, names: notJudged, by: owner.id, own_row: notJudged});
+        const needsHuman = rounds >= PROVE_ROUNDS_MAX();
+        const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': RED: own row not judged (' + notJudged.join(', ') + ') in ' + took + 's (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ')'
+          + (needsHuman ? ' - NEEDS A HUMAN: this branch has spent its rounds' : ' - a row your own diff adds or touches was classified "already red on main" or "flaky", so nothing judged it: run it alone and make it green');
+        quiet(line);
+        return emit({ok: false, exit: 1, branch, tree: head, base, seconds: took, rounds, needs_human: needsHuman, names: notJudged, own_row: notJudged, slot: slot.slot, log}, options, line);
+      }
+      finishProof(items, recordOf({verdict: 'green', not_judged: notJudgedNames,
+        flaky_green_alone: (logFacts.classified_flaky || []).filter(name => aloneJudged.get(name) === true)}));
       const digest = treeDigest(canonical, head).retest;
       recordProof(db, {digest, tree: head, by: owner.id, command: SHIP_CHECK, log: 'prove ' + log + '; exit 0 in ' + took + 's'});
       const rounds = recordProveRound(db, {action: 'worker-proven', branch, merged: head, base, seconds: took, plan: planLine, by: owner.id, digest});
@@ -1844,6 +2077,7 @@ async function commandProve(options) {
     }
     if (captured.code === 1) {
       const names = readShipFailed(failedFile);
+      finishProof(items, recordOf({verdict: 'red'}));
       const rounds = recordProveRound(db, {action: 'worker-refused', branch, merged: head, base, seconds: took, plan: planLine, names: names.map(n => n.name), by: owner.id});
       const rows = names.length ? names.map(n => '  red: ' + n.name + (n.section ? ' (' + n.section + ')' : '')).join('\n') : '  (no failing name was recorded; the log is ' + log + ')';
       const needsHuman = rounds >= PROVE_ROUNDS_MAX();
@@ -1851,6 +2085,11 @@ async function commandProve(options) {
       quiet(rows);
       return emit({ok: false, exit: 1, branch, tree: head, base, seconds: took, rounds, needs_human: needsHuman, names: names.map(n => n.name), slot: slot.slot, log}, options, line);
     }
+    // NO VERDICT, AND WHOSE RULE SAID SO (mission every-proof-leaves-a-record, coordinating with
+    // prove-environment-sees-what-health-sees): their environment verdict exits 3 like the machine does, so the record
+    // names the check's own line instead of calling every exit 3 "the machine".
+    const envLine = (logFacts.environment_line || '') || ((logFacts.environment || []).length ? 'environment differs from main-health: ' + logFacts.environment.join(' ') : '');
+    finishProof(items, recordOf({verdict: 'died', not_judged: [], why: envLine || (SHIP_CHECK + ' exited ' + captured.code + ': the machine, not the code')}));
     recordProveRound(db, {action: 'worker-unknown', branch, merged: head, base, seconds: took, exit: captured.code, plan: planLine, by: owner.id});
     const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': ' + SHIP_CHECK + ' exited ' + captured.code + ' in ' + took + 's - the machine, not the code; nothing was proven (log ' + log + ')';
     quiet(line);
@@ -1973,22 +2212,37 @@ function doorProof(options, {canonical, dir, db, owner, merged, tip, planLine, d
     git(tree, ['clean', '-q', '-fd']);
     if (resolveCommit(tree, 'HEAD') !== merged) { say('static door: the proof tree did not read back as the merge; the lease runs its checks'); return; }
     const started = Date.now();
+    const startedAt = now();
     const log = path.join(dir, `door-proof-${tip.slice(0, 12)}.log`);
+    const phasesFile = path.join(dir, `door-proof-phases-${tip.slice(0, 12)}.json`);
+    const resultFile = path.join(dir, `door-proof-result-${tip.slice(0, 12)}.json`);
+    fs.rmSync(phasesFile, {force: true});
+    fs.rmSync(resultFile, {force: true});
     say(`static door: ${options.branch} ${why || (options.offLeaseForced ? 'ran past the holder bound' : 'touches the landing path')}; proving its own plan (${planLine}) on ${merged.slice(0, 12)} in ${tree}${diffBase ? ` (the diff is from ${diffBase.slice(0, 12)}, where it was last proven)` : ''}`);
     const run = spawnSync('bash', ['-c', LOW_CMD(SHIP_CHECK)], {cwd: tree, encoding: 'utf8', timeout: 3600000, maxBuffer: 256 << 20,
       env: {...checksEnvironment(canonical), WA_SHIP_BASE: resolveCommit(canonical, 'origin/main'), WA_SHIP_BASE_NAME: 'ship-base-door-' + slot.slot,
+        WA_SHIP_PHASES: phasesFile, WA_SHIP_RESULT: resultFile,
         ...(diffBase ? {WA_SHIP_DIFF_BASE: diffBase} : {})}});
     fs.writeFileSync(log, `${run.stdout || ''}${run.stderr || ''}`);
     const took = Math.round((Date.now() - started) / 1000);
+    // ONE LINE PER PROOF, ANY END (job 1): the door proof is a proof too.
+    const proofOf = fields => ({mission: '', branch: options.branch, sha: merged, base: resolveCommit(canonical, 'origin/main'),
+      diff_base: diffBase, started_at: startedAt, ended_at: now(), logFacts: parseProofLog(readFileText(log)),
+      phases: readFileJson(phasesFile), result: readFileJson(resultFile), log, ...fields});
     if (run.status === 0) {
+      finishProof(items, proofOf({verdict: 'green'}));
       const digest = treeDigest(canonical, merged).retest;
       recordProof(db, {digest, tree: merged, by: owner.id, command: SHIP_CHECK, log: `door ${log}; exit 0 in ${took}s`});
       logRow(db, 0, 'offlease-proven', JSON.stringify({branch: options.branch, tip, merged, digest, seconds: took, forced: false, at: 'door'}));
       say(`static door: its own plan green in ${took}s; it goes to the lease proven`);
     } else if (run.status === 1) {
+      finishProof(items, proofOf({verdict: 'red'}));
       logRow(db, 0, 'offlease-refused', JSON.stringify({branch: options.branch, tip, merged, exit: 1, seconds: took, log, at: 'door'}));
       throw new QueueError(`checks_failed: at the door, ${SHIP_CHECK} on ${merged.slice(0, 12)} (origin/main + ${options.branch}) found a failure this branch adds (${took}s). Nothing was queued. Log ${log}`, 75, 'checks_failed');
-    } else say(`static door: its own plan exited ${run.status} (the machine, not the code) in ${took}s; the lease runs it`);
+    } else {
+      finishProof(items, proofOf({verdict: 'died', why: SHIP_CHECK + ' exited ' + run.status + ': the machine, not the code'}));
+      say(`static door: its own plan exited ${run.status} (the machine, not the code) in ${took}s; the lease runs it`);
+    }
   } finally { releaseDoorSlot(slot); }
 }
 
@@ -2897,6 +3151,19 @@ async function commandBaseline(options) {
 
 // ---- history ------------------------------------------------------------------------------------
 function commandHistory(options) {
+  // THE PROOF RECORDS, AS A TABLE (job 2: "one command that prints the last N records as a table" - the existing verb,
+  // not a new script). Same rows the status line counts, one proof per line, newest first.
+  if (options.proves) {
+    const {canonical} = open(options);
+    const itemsDir = path.join(gitOk(canonical, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim(), 'wa-factory');
+    reclaimProveStarts(itemsDir);
+    const records = proofTableRows(proofRecords(readFileText(proofRecordsFile(itemsDir))), Number(options.limit || 10));
+    if (options.json) return emit(records, options);
+    say(PROOF_TABLE_HEADER);
+    for (const record of records) say(proofTableLine(record));
+    if (!records.length) say('(no proof records yet)');
+    return records;
+  }
   const {db} = open(options);
   const limit = Number(options.limit || 40);
   const rows = db.prepare(`SELECT l.at, l.queue_id, l.action, l.detail, q.owner, q.branch
