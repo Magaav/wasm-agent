@@ -89,7 +89,10 @@ BASE="${WA_INSTALL_BASE:-https://raw.githubusercontent.com/$REPO_SLUG}"
 # WA_INSTALL_INDEX names one explicitly, and the linux channel below fills it in with the index it just read.
 INSTALL_INDEX="${WA_INSTALL_INDEX:-}"
 REF="${WA_INSTALL_REF:-main}"
-PREFIX_DIR="${WA_INSTALL_DIR:-$HOME/.local/bin}"
+# THE PREFIX IS RESOLVED AFTER THE ARGUMENTS, NOT HERE: --prefix and an empty HOME both decide it, and under
+# `set -eu` the old `${WA_INSTALL_DIR:-$HOME/.local/bin}` turned an unset HOME into the shell error
+# "HOME: unbound variable" - a refusal nobody can act on, from a line that had not decided anything yet.
+PREFIX_DIR="${WA_INSTALL_DIR:-}"
 PORT=8799; CLIENT_PORT=8800; NO_SERVICE=0
 REPO_DIR="${WA_INSTALL_REPO:-}"
 ACTION=install
@@ -158,6 +161,13 @@ while [ "$#" -gt 0 ]; do
     *) die "unknown_option: $1 (see --help)" ;;
   esac
 done
+# A RUN THAT CANNOT NAME ITS HOME DOES NOT GUESS A PREFIX (mission installer-writes-only-its-own-home, 02/12).
+# With no --prefix the home is the only place wa can go, and an empty home would name /.local/bin - a path in the
+# root directory - so this refuses by name, before the download and before any write.
+if [ -z "$PREFIX_DIR" ]; then
+  [ -n "${HOME:-}" ] || die 'home_unknown: HOME is empty, so this run cannot say which home it belongs to or where wa goes; set HOME, or pass --prefix DIR (with WA_INSTALL_HOME=<the home it belongs to>)'
+  PREFIX_DIR="$HOME/.local/bin"
+fi
 case "$PREFIX_DIR" in /*) ;; *) die "prefix_not_absolute: $PREFIX_DIR" ;; esac
 
 # ONE HOME FOR THE ONE WRITER THIS SCRIPT OWNS (mission installer-writes-only-its-own-home, 02/12). The core
@@ -168,10 +178,25 @@ case "$PREFIX_DIR" in /*) ;; *) die "prefix_not_absolute: $PREFIX_DIR" ;; esac
 # started in a transient user unit whose HOME was the passwd home.
 install_home="${WA_INSTALL_HOME:-${HOME:-}}"
 install_home="${install_home%/}"
+# AND THE CORE IS HANDED THAT ONE HOME, NOT ASKED TO GUESS IT AGAIN (job 1: resolved once, then carried). The core
+# reads WA_INSTALL_HOME first (scripts/linux/bootstrap.sh), so the home this front door judged the prefix against
+# and the home the core writes cannot drift apart - which is how a shell run and the unit it started could each be
+# sure of a different home on 01/12.
+export WA_INSTALL_HOME="$install_home"
+# THE FONTS ARE NOT WRITTEN BY THIS SHELL, AND THEIR HOME IS NOT ALWAYS THIS SHELL'S HOME: 'wa setup fonts'
+# resolves the USER font directory from WA_HOME_BEFORE_OVERRIDE first (lua/core/font_setup.lua user_home(), set by
+# rust/wa-host when it rewrites HOME to WASM_AGENT_HOME), so a run started from a node-spawned shell - HOME a
+# scratch dir, the override the operator's real home - passes a guard that compares the prefix with $HOME and
+# still writes the real ~/.local/share/fonts. The guard compares the prefix with the home the WRITER will use;
+# that is the only comparison that can be true. Fonts are the one writer here, so home_writes is the only flag.
+font_home="${WA_HOME_BEFORE_OVERRIDE:-$install_home}"
+font_home="${font_home%/}"
 home_writes=0
-case "$PREFIX_DIR/" in
-  "$install_home"/*|"$install_home/") home_writes=1 ;;
-esac
+if [ -n "$font_home" ]; then
+  case "$PREFIX_DIR/" in
+    "$font_home"/*|"$font_home/") home_writes=1 ;;
+  esac
+fi
 
 # WHAT THE PREFIX HOLDS NOW (amendment 02/12 00:00:31Z, job 9). THIS SCRIPT MAY NOT SAY "nothing was installed"
 # after the core has written: on 01/12 a container run replaced the whole install and then failed on
@@ -445,8 +470,10 @@ fi
 # NOT run by a check, and WA_NO_FONT_SETUP=1 (or WA_INSTALL_TEST=1, a fixture) turns it off.
 # A failure is the setup's to report: the node is installed either way, so this never fails the install.
 if [ "$ACTION" != check ] && [ "${WA_NO_FONT_SETUP:-}" != 1 ] && [ "${WA_INSTALL_TEST:-0}" != 1 ]; then
-  if [ "$home_writes" != 1 ]; then
-    say "foreign_prefix: fonts: the install prefix $PREFIX_DIR is not under the home $install_home, so wa setup fonts was not run and nothing was written to $install_home"
+  if [ "$home_writes" != 1 ] && [ -z "$font_home" ]; then
+    say "home_unknown: fonts: this run cannot say which home wa setup fonts would write (HOME and WA_HOME_BEFORE_OVERRIDE are both empty), so it was not run"
+  elif [ "$home_writes" != 1 ]; then
+    say "foreign_prefix: fonts: the install prefix $PREFIX_DIR is not under the home $font_home that wa setup fonts writes, so it was not run and nothing was written there"
   elif [ -x "$PREFIX_DIR/wa" ]; then
     "$PREFIX_DIR/wa" setup fonts 2>&1 | sed 's/^/  /' || say "fonts: the font setup reported a problem (run: wa setup fonts --verbose)"
   fi

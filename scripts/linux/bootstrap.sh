@@ -85,14 +85,22 @@ install_home="${WA_INSTALL_HOME:-${HOME:-}}"
 install_home="${install_home%/}"
 prefix_with_slash="$prefix/"
 home_writes=0; env_writes=0; unit_writes=0
-case "$prefix_with_slash" in
-  "$install_home"/*|"$install_home/") home_writes=1 ;;
-esac
+# AN EMPTY HOME IS NOT A HOME THAT MATCHES EVERYTHING. `"$install_home"/*` with an empty home is `/*`, which
+# says every prefix on the machine lives under it - the same "unknown read as yes" shape as the 01/12
+# false-positive. A run that cannot resolve its home writes none of the four things below and says home_unknown,
+# which is what lua/core/update.lua does before it starts a unit (mission installer-writes-only-its-own-home).
+if [ -n "$install_home" ]; then
+  case "$prefix_with_slash" in
+    "$install_home"/*|"$install_home/") home_writes=1 ;;
+  esac
+fi
 data_home="${WASM_AGENT_HOME:-$install_home}"
 data_home="${data_home%/}"
-case "$prefix_with_slash" in
-  "$data_home"/*|"$data_home/") env_writes=1 ;;
-esac
+if [ -n "$data_home" ]; then
+  case "$prefix_with_slash" in
+    "$data_home"/*|"$data_home/") env_writes=1 ;;
+  esac
+fi
 # THE UNIT WRITER HAS A SECOND HOME TO CHECK: the unit directory is ${XDG_CONFIG_HOME:-$HOME/.config}. A run with
 # XDG_CONFIG_HOME inherited from the operator desktop writes the OPERATOR unit even when HOME and the prefix are
 # both scratch - measured 02/12 while writing this row: the fixture install overwrote the operator
@@ -107,7 +115,11 @@ fi
 # ONE WORD FOR THE STATUS, ONE SENTENCE SHAPE: a caller (and a row) reads `foreign_prefix` and the two paths
 # that disagree, instead of inferring a refusal from a file that did not appear.
 foreign_prefix() { # <what> <what-was-not-written>
-  say "foreign_prefix: $1: the install prefix $prefix is not under the home $install_home, so $2 was not written"
+  if [ -z "$install_home" ]; then
+    say "home_unknown: $1: this run cannot say which home the install prefix $prefix belongs to (HOME and WA_INSTALL_HOME are both empty), so $2 was not written"
+  else
+    say "foreign_prefix: $1: the install prefix $prefix is not under the home $install_home, so $2 was not written"
+  fi
 }
 
 say()  { printf 'bootstrap: %s\n' "$*"; }
@@ -712,9 +724,25 @@ node_answers=0
 curl -fsS -m 3 "http://127.0.0.1:$port/health" >/dev/null 2>&1 && node_answers=1
 listening_pid="$(listener_pid "$port")"
 listening_exe=""
-if [ -n "$listening_pid" ]; then listening_exe=$(readlink -f "/proc/$listening_pid/exe" 2>/dev/null || true); fi
-if [ -n "$listening_pid" ] && [ "$listening_exe" = "$prefix/wa" ]; then
-  if [ "$node_answers" = 1 ]; then
+# THE KERNEL TARGET IS READ LITERALLY. A plain readlink keeps the " (deleted)" suffix an in-place update
+# leaves behind; a canonicalizing -f would have to resolve a name that no longer exists, so it is the wrong reader
+# on this side. The prefix side keeps -f, so a symlinked prefix is compared as the path the kernel would name.
+if [ -n "$listening_pid" ]; then listening_exe=$(readlink "/proc/$listening_pid/exe" 2>/dev/null || true); fi
+# AN UPDATE REPLACES THE FILE THE RUNNING NODE WAS STARTED FROM, and the kernel then names that node's exe
+# `<path> (deleted)`. Read as a path, that is the same node: the marker is the kernel's word for "replaced under
+# me", not an identity - and without reading it, the update that installed this bundle would report its OWN live
+# node as somebody else's, on exactly the run that replaced the binary (measured on this node: cp over a running
+# binary turns readlink /proc/<pid>/exe into "<path> (deleted)"). The line says the process predates the update,
+# because it does: the bytes it is running are the previous ones.
+node_replaced=0
+case "$listening_exe" in
+  *" (deleted)") listening_exe="${listening_exe% (deleted)}"; node_replaced=1 ;;
+esac
+prefix_exe=$(readlink -f "$prefix/wa" 2>/dev/null || printf '%s' "$prefix/wa")
+if [ -n "$listening_pid" ] && [ "$listening_exe" = "$prefix_exe" ]; then
+  if [ "$node_answers" = 1 ] && [ "$node_replaced" = 1 ]; then
+    say "node up on 127.0.0.1:$port (UI) / $cport (client bridge) - $("$prefix/wa" --version 2>/dev/null | head -1) (pid $listening_pid; started before this update replaced $prefix/wa, so it runs the previous bytes until it restarts)"
+  elif [ "$node_answers" = 1 ]; then
     say "node up on 127.0.0.1:$port (UI) / $cport (client bridge) - $("$prefix/wa" --version 2>/dev/null | head -1) (pid $listening_pid)"
   else
     say "this install's node is listening on 127.0.0.1:$port (pid $listening_pid) but has not answered /health yet - check: $prefix/wa-sentinel status"
@@ -752,7 +780,11 @@ add_path_block() { # FILE -> 0 wrote the line, 1 already mentions $prefix, 2 cou
 }
 case ":$PATH:" in *":$prefix:"*) on_path=1 ;; *) on_path=0 ;; esac
 if [ "$on_path" = 0 ] && [ "$home_writes" != 1 ]; then
-  foreign_prefix dotfiles "$install_home/.profile, $install_home/.bashrc and $install_home/.zshrc"
+  if [ -n "$install_home" ]; then
+    foreign_prefix dotfiles "$install_home/.profile, $install_home/.bashrc and $install_home/.zshrc"
+  else
+    foreign_prefix dotfiles 'the shell startup files (~/.profile, ~/.bashrc, ~/.zshrc)'
+  fi
 elif [ "$on_path" = 0 ]; then
   path_added=
   [ -f "$HOME/.profile" ] || : > "$HOME/.profile" 2>/dev/null || true

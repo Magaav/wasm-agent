@@ -500,7 +500,12 @@ home_run() { # HOME PREFIX PORT [env...] -- [args...]
   local envs=()
   while [ "$#" -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
   [ "${1:-}" = -- ] && shift
-  out=$(env -u WA_RELEASE_KEYS -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME -u WASM_AGENT_HOME \
+  # WA_HOME_BEFORE_OVERRIDE and the rendezvous are UNSET, not inherited: a shell this node spawned carries the
+  # operator's real home under the override, and inheriting it would make every row judge fonts against the
+  # operator's home (and announce scratch nodes to a real registry, the 01/12 wa-fresh-proof.* leak). Row 4f sets
+  # the override itself, after these -u flags, so the one row that is about it still is.
+  out=$(env -u WA_RELEASE_KEYS -u WA_HOME_BEFORE_OVERRIDE -u WASM_AGENT_RENDEZVOUS -u WASM_AGENT_RELAY \
+        -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME -u WASM_AGENT_HOME \
         HOME="$home" PATH="$T/stubbin:$T/bin:$PATH" \
         WA_INSTALL_ALLOW_LOCAL=1 WA_LINUX_RELEASE_ALLOW_LOCAL=1 WA_LINUX_RELEASE_INDEX_URL="file://$T/i4.json" \
         "${envs[@]}" sh "$FRONT" --base "file://$T/homebase" --prefix "$prefix" --rendezvous none \
@@ -641,6 +646,79 @@ if printf '%s' "$out" | grep -q 'nothing was installed'; then bad 'the front doo
 case "$out" in *"prefix: $LATE holds v9.9.9-late"*) ok 'it names what the prefix holds now (from its own record)' ;; *) bad 'the prefix state line on refusal' "$out" ;; esac
 case "$out" in *'the core wrote it'*) ok 'and says the core wrote it' ;; *) bad 'the wrote-it sentence' "$out" ;; esac
 case "$out" in *'/.prev'*) ok 'it names the pair a rollback would restore' ;; *) bad 'the .prev line' "$out" ;; esac
+
+# 4f. THE FONTS BELONG TO THE HOME THEIR WRITER WILL USE (mission installer-writes-only-its-own-home, 02/12).
+# The font step is the front door's own writer, and 'wa setup fonts' takes its directory from
+# WA_HOME_BEFORE_OVERRIDE when that is set - which it is in a shell a node spawned (HOME rewritten to
+# WASM_AGENT_HOME, the operator's own home recorded in the override). A guard that compared the prefix with $HOME
+# therefore said "under the home" in exactly that shell, and the real ~/.local/share/fonts got new fonts. Two runs
+# of the same prefix-under-HOME install: with the override the writer must refuse, without it must not.
+H8="$T/home8"; P8="$H8/.local/bin"; FAKE_REAL="$T/home8-real-home"
+mkdir -p "$H8" "$FAKE_REAL"
+home_run "$H8" "$P8" "$(freeport)" WA_HOME_BEFORE_OVERRIDE="$FAKE_REAL" -- --no-service >/dev/null 2>&1
+[ "$rc" = 0 ] && ok 'a run whose font home is not the prefix home still installs the bytes (exit 0)' || bad 'the font-home install' "$out"
+case "$out" in *'foreign_prefix: fonts'*) ok 'the font writer refuses by name when the home it would write is not the prefix home' ;; *) bad 'the font writer did not refuse the override home' "$out" ;; esac
+case "$out" in *"$FAKE_REAL"*) ok 'and names that home, so a reader sees which pair disagreed' ;; *) bad 'the font refusal did not name the home it would have written' "$out" ;; esac
+if [ -e "$FAKE_REAL/.local/share/fonts" ]; then bad 'fonts were written into the home the writer named' "$(ls -R "$FAKE_REAL" 2>&1)"; else ok 'and nothing was written into that home'; fi
+H9="$T/home9"; P9="$H9/.local/bin"; mkdir -p "$H9"
+home_run "$H9" "$P9" "$(freeport)" -- --no-service >/dev/null 2>&1
+case "$out" in *'foreign_prefix: fonts'*) bad 'a prefix under its own home had its fonts refused' "$out" ;; *) ok 'and without the override the same install does not refuse its fonts, so the row above saw a guard and not an always-on refusal' ;; esac
+
+# 4g. THE UPDATE REPLACES THE BINARY ITS RUNNING NODE CAME FROM (mission installer-writes-only-its-own-home, 02/12).
+# A self-update installs over the prefix while the old node is still up; the kernel then names that node's exe
+# "<path> (deleted)". The identity check has to read through the kernel's marker - the process IS this install's
+# node - or every in-place update would report the operator's own node as somebody else's on the one run that
+# replaced the file. The fixture makes the replacement the way an update does (mv over the running binary).
+H10="$T/home10"; P10="$H10/.local/bin"; PORT10=$(freeport)
+mkdir -p "$H10"
+home_run "$H10" "$P10" "$PORT10" -- --no-service >/dev/null 2>&1
+[ -x "$P10/wa" ] && ok 'the update leg starts from an install' || bad 'the update leg install' "$out"
+# The kernel names the exe through the path it resolved at exec time; compare with the same resolution of the
+# prefix, so a symlinked TMPDIR cannot make this row fail for a reason that is not the product.
+P10_REAL=$(readlink -f "$P10")
+"$P10/wa" serve --port "$PORT10" --client-port "$((PORT10 + 1))" >/dev/null 2>&1 &
+OLD_PID=$!
+for _ in $(seq 1 100); do curl -fsS -m 1 "http://127.0.0.1:$PORT10/health" >/dev/null 2>&1 && break; sleep 0.1; done
+cp "$P10/wa" "$P10/wa.next" && mv -f "$P10/wa.next" "$P10/wa"
+if [ "$(readlink "/proc/$OLD_PID/exe" 2>/dev/null)" = "$P10_REAL/wa (deleted)" ]; then ok 'the fixture reproduces the update shape: the running node exe reads "(deleted)"'; else bad 'the running node exe did not read as deleted' "$(readlink "/proc/$OLD_PID/exe" 2>&1)"; fi
+home_run "$H10" "$P10" "$PORT10" -- --no-service >/dev/null 2>&1
+case "$out" in *"node up on 127.0.0.1:$PORT10"*) ok 'and after the replacement it is still this install own node (node up)' ;; *) bad 'the replaced binary made the install disown its own node' "$out" ;; esac
+case "$out" in *node_not_ours*) bad 'the install called its own running node somebody else node' "$out" ;; *) ok 'and never node_not_ours about it' ;; esac
+case "$out" in *'previous bytes'*) ok 'it says that process is running the bytes from before the update' ;; *) bad 'the pre-update-process sentence' "$out" ;; esac
+kill "$OLD_PID" 2>/dev/null; wait "$OLD_PID" 2>/dev/null
+
+# 4h. A HOME THAT CANNOT BE RESOLVED IS NOT A HOME THAT MATCHES EVERYTHING (mission
+# installer-writes-only-its-own-home, 02/12). "$install_home"/* with an empty home is /*, which calls every
+# prefix on the machine "under the home" - unknown read as yes, the same shape as the 01/12 false positive. The
+# run installs the bytes and says home_unknown for each writer it will not touch.
+H11="$T/home11"; P11="$H11/.local/bin"; PORT11=$(freeport); CWD11="$T/nowhere11"
+mkdir -p "$H11" "$CWD11"
+# An empty HOME is SET and empty (an unset one stops bash itself under `set -u`). XDG_CACHE_HOME is the one
+# directory the bootstrap needs before it can reach a writer at all, and it is the harness's, not the home's.
+nohome_run() { # [args...]
+  ( cd "$CWD11" && env -u WASM_AGENT_HOME -u WA_HOME_BEFORE_OVERRIDE -u WASM_AGENT_RENDEZVOUS -u WASM_AGENT_RELAY -u WA_RELEASE_KEYS -u XDG_CONFIG_HOME \
+      -u XDG_DATA_HOME HOME= XDG_CACHE_HOME="$T/cache11" \
+      PATH="$T/stubbin:$T/bin:$PATH" WA_INSTALL_ALLOW_LOCAL=1 WA_LINUX_RELEASE_ALLOW_LOCAL=1 \
+      WA_LINUX_RELEASE_INDEX_URL="file://$T/i4.json" \
+      sh "$FRONT" --base "file://$T/homebase" --rendezvous none \
+      --port "$PORT11" --client-port "$((PORT11 + 1))" "$@" 2>&1 )
+}
+mkdir -p "$T/cache11"
+out=$(nohome_run --prefix "$P11"); rc=$?
+[ -x "$P11/wa" ] && ok 'a run with no resolvable home still installs the bytes into its prefix' || bad 'the home_unknown install' "$out"
+for what in env dotfiles unit fonts; do
+  case "$out" in *"home_unknown: $what"*) ok "the $what writer refuses by name (home_unknown)" ;; *) bad "the $what writer did not refuse an unknown home" "$out" ;; esac
+done
+if [ -e "$CWD11/.wasm-agent" ] || [ -e "$CWD11/.profile" ] || [ -e "$CWD11/.config" ]; then bad 'an unknown home wrote state relative to the working directory' "$(ls -a "$CWD11" 2>&1)"; else ok 'and nothing was written where an empty home would have pointed'; fi
+if [ -e "$H11/.wasm-agent" ] || [ -e "$H11/.profile" ]; then bad 'a home the run could not name was written anyway' "$(ls -a "$H11" 2>&1)"; else ok 'and the prefix home was not written without a home to justify it'; fi
+# AND WITH NO PREFIX TO FALL BACK ON, THE RUN REFUSES BY NAME INSTEAD OF INVENTING /.local/bin (or, what the base
+# did, dying on "HOME: unbound variable" under set -u, which is a refusal nobody can act on).
+out=$(nohome_run); rc=$?
+[ "$rc" != 0 ] && ok 'a run with an empty HOME and no --prefix refuses (non-zero)' || bad 'the empty-home refusal exit' "$out"
+case "$out" in *'home_unknown: HOME is empty'*) ok 'and names it home_unknown' ;; *) bad 'the empty-home refusal name' "$out" ;; esac
+case "$out" in *'--prefix DIR'*) ok 'it says what to pass instead' ;; *) bad 'the remedy sentence' "$out" ;; esac
+if printf '%s\n' "$out" | grep -q 'unbound variable'; then bad 'and the refusal is a raw shell error, not a name' "$out"; else ok 'and it is not the raw shell error the base printed'; fi
+if [ -e /.local/bin/wa ]; then bad 'a run with no home installed into the root-relative prefix /.local/bin'; else ok 'and nothing was installed into a root-relative prefix'; fi
 
 # ====================================================================================================
 if [ "$failed" -gt 0 ]; then

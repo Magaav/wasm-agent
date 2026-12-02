@@ -131,6 +131,54 @@ block ungated (so a refused unit was written anyway - the 4b row caught it), and
 `contains()` used `printf | grep -q` under `set -o pipefail`, which reports failure when the needle is found early;
 bigger transcripts exposed it. `contains()` is a literal `case` match now.
 
+## Round 3 - the writer's own home, the replaced binary, an unknown home (WRITTEN, NOT RUN)
+
+The orchestrator's 02/12 09:31Z order is **write-only**: code and commits, no checks, no build, no suite, no
+install or update on this laptop. Everything in this round is therefore justified from the source that decides
+it, not from a run. The last executed green state is commit `c67d5d2b2` (`test-install.sh` 104 checks,
+`test-fresh-install.sh` 50 checks). **This round has not been executed.**
+
+Three writer-side facts, each taken from the code that decides it:
+
+1. **Fonts belong to the home their WRITER uses.** `lua/core/font_setup.lua:50 user_home()` returns
+   `WA_HOME_BEFORE_OVERRIDE` first, and `rust/wa-host/src/main.rs:373` sets that variable to the operator's own
+   home whenever it rewrites HOME to `WASM_AGENT_HOME`. A guard that compared the prefix with `$HOME` therefore
+   said "under the home" in exactly the shell where `wa setup fonts` would write the operator's real
+   `~/.local/share/fonts`. `scripts/install.sh` now compares the prefix with `font_home` (the override when
+   set, else the install home) and refuses `foreign_prefix: fonts`, naming that home.
+2. **An unknown home matches nothing.** `"$install_home"/*` with an empty home is `/*`, which calls every
+   prefix on the machine "under the home" - unknown read as yes, the shape of the 01/12 false positive.
+   `scripts/linux/bootstrap.sh` gates `home_writes`, `env_writes` and `unit_writes` on a non-empty home, and
+   `foreign_prefix` says `home_unknown` instead of inventing a pair of paths. `scripts/install.sh` refuses
+   `home_unknown` for its own fonts writer, and for a run with no `--prefix` and an empty HOME it now names
+   `home_unknown` before anything is downloaded (the base expanded `${WA_INSTALL_DIR:-$HOME/.local/bin}`
+   unguarded under `set -u`, i.e. a raw "HOME: unbound variable", or `/.local/bin` when HOME was merely empty).
+3. **The update replaces the binary its own node is running.** After an in-place update the kernel names the
+   live node's exe `<path> (deleted)`. `bootstrap.sh` strips that marker and still says `node up` (adding
+   "started before this update replaced ... it runs the previous bytes"). Without it, job 2's identity check
+   would disown the install's own node on exactly the run that updated it. The exe side is a plain
+   `readlink /proc/<pid>/exe` - a canonicalizing `-f` has to resolve a name that no longer exists, so it is the
+   wrong reader for the side that must SEE the marker; the prefix side keeps `readlink -f`, so a symlinked
+   prefix compares as the path the kernel would name.
+
+New rows (22 assertions): **4f** (5) the same prefix-under-`$HOME` install twice, with and without
+`WA_HOME_BEFORE_OVERRIDE`: the override home is refused by name and nothing is written there, and the run
+without it is not refused; **4g** (5) a fixture node started from the installed prefix, its binary replaced
+`mv`-over while running, then a re-run: `node up` with the "previous bytes" sentence and never
+`node_not_ours`; **4h** (12) HOME empty, a `--prefix` given: the bytes install and all four writers refuse
+`home_unknown` by name with nothing written where an empty home points; and no `--prefix`: a named refusal,
+not a shell error, and nothing in `/.local/bin`.
+
+**Mixed-file decision** (orchestrator item 2): the uncommitted edits in `scripts/install.sh`,
+`scripts/linux/bootstrap.sh` and `scripts/test-install.sh` were kept, hunk by hunk, because each is one of the
+three changes above or its row - **no hunk was dropped**. Three lines were corrected while reading them, because
+as found they would not have held: the plain `readlink` above; row 4g now compares against
+`readlink -f "$P10"` + `/wa (deleted)` (a symlinked TMPDIR could otherwise fail the row for a reason that is not
+the product); and `home_run`/`nohome_run` now unset `WA_HOME_BEFORE_OVERRIDE`, `WASM_AGENT_RENDEZVOUS` and
+`WASM_AGENT_RELAY` before setting anything (a shell this node spawned carries the operator's home under the
+override, and an inherited rendezvous is how the six `wa-fresh-proof.*` peers were registered). Row 4f sets the
+override after the `-u` flags, so the row that is about the override still is.
+
 ## Tests (all run on this node, fixtures only, no real user manager)
 
 - `bash scripts/test-install.sh` -> **install front door ok (104 checks)**. New: 4a, a prefix under its home
@@ -160,6 +208,9 @@ also requires `XDG_CONFIG_HOME` to be under the home, and why the fixture row un
 
 ## Not done / not verified
 
+- **Round 3 (4f, 4g, 4h and the code under them) was not executed at all** - the 02/12 09:31Z write-only hold.
+  The suite counts above belong to `c67d5d2b2`, before this round. No failure is called pre-existing here
+  because no test was run: the rows and the code they pin are static-reviewed only.
 - The tree deploy itself for a v0.1.2-era install (job 6's other path) is **not** proved by the prover - it needs
   that node's checkout, toolchain and sentinel. The evidence for it is the code and this machine's record; the
   prover says so in its own line.
