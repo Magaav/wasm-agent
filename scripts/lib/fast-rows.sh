@@ -444,6 +444,16 @@ wa_fast_required_rows() {
   return 0
 }
 
+# <root> <rows-out> <why-out> -> required-rows.sh's answer for this branch (its exit: 0, 3 whole suite, else unreadable),
+# EXCEPT for a run about named rows alone (WA_FAST_ALONE=1: ship-check's confirmation, health's row_at, the queue's
+# rejudge): that run asks about exactly its names, so nothing is required beyond them and the diff never widens it
+# (Fable 01/12 20:49Z; measured: a 5-name confirmation ran the whole suite serially, one row_at ran 460 rows).
+wa_fast_required_or_alone() {
+  local root="$1" out="$2" why="$3"
+  if [ "${WA_FAST_ALONE:-0}" = 1 ]; then : > "$out"; : > "$why"; return 0; fi
+  bash "$root/scripts/required-rows.sh" > "$out" 2> "$why"
+}
+
 # <request-file> <required-report> -> the rows a run should execute, one per line on stdout: the request's own
 # rows in their order, then every required row the request OMITTED, which is printed on stderr as
 # `added<TAB><row><TAB><why>` - a narrowed run that leaves out a required row says so BY NAME. A row this fast

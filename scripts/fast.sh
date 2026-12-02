@@ -665,8 +665,14 @@ if [ -n "${WA_FAST_ROWS:-}" ]; then
   # narrowed run had no transcript row in it, and main was red from b79da519 for hours (observed: the rows
   # that draw it were not among the rows that name it).
   required_status=0
-  bash "$ROOT/scripts/required-rows.sh" > "$work/required.rows" 2> "$work/required.why" || required_status=$?
   narrow=1
+  # NAMED ROWS RUN EXACTLY THEIR NAMES (Fable 01/12 20:49Z): a run that asks about named rows ALONE (WA_FAST_ALONE=1:
+  # ship-check's confirmation, health's row_at, the queue's rejudge) is a question about THOSE rows, never a ship of
+  # the branch, so the branch's diff does not widen it. Measured 01/12: the union's 5-name confirmation read "NOT
+  # NARROWED" off rust/wa-operations-runner and ran the whole suite serially (30-60 min at load 1), and health_row_at
+  # of one row ran 460 Lua rows in 1533 s. The first run of a ship is where required-rows decides, as before.
+  wa_fast_required_or_alone "$ROOT" "$work/required.rows" "$work/required.why" || required_status=$?
+  [ "${WA_FAST_ALONE:-0}" = 1 ] && echo "fast: named rows alone (WA_FAST_ALONE=1): exactly the rows in $request - the branch's diff does not widen a question about named rows"
   case "$required_status" in
     0) ;;
     3)
