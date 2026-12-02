@@ -71,6 +71,54 @@ done
 path_now="$(WASM_AGENT_HOME="$SCRATCH/home" bash -c '. scripts/lib/build-requirements.sh; wa_build_env; printf %s "$PATH"')"
 case "$path_now" in *"$SCRATCH/tools/mytool"*) ;; *) fail "WA_BUILD_PATH from the record did not reach PATH: $path_now" ;; esac
 
+# (3b) THE BUILD CAP IS PART OF THE RECORD (amendment 02/12 12:51Z). The 60 G cap on this node was a hand setting
+# (`systemctl --user set-environment`), and a reboot puts the node back to 30 G without a word. The record is the
+# durable form of exactly that setting: the audit accepts the key, wa_build_env exports it, and the one function
+# that decides the cap reads it. An explicit WASM_AGENT_BUILD_CAP_BYTES still wins, because bytes are the more
+# specific answer.
+printf 'WASM_AGENT_BUILD_CAP_GB=60\n' > "$SCRATCH/home/.wasm-agent/build.env"
+out="$(wa_build_env_audit "$SCRATCH/home" 2>&1)" || fail "a record naming the build cap was refused: $out"
+case "$out" in
+  *"entry   WASM_AGENT_BUILD_CAP_GB"*) ;;
+  *) fail "the audit did not accept WASM_AGENT_BUILD_CAP_GB: $out" ;;
+esac
+cap_now="$(WASM_AGENT_HOME="$SCRATCH/home" bash -c '. scripts/lib/build-requirements.sh; wa_build_env >/dev/null 2>&1; . scripts/lib/build-target.sh; wa_build_cap_bytes')"
+[ "$cap_now" = 60000000000 ] || fail "the cap from the record is $cap_now, not 60000000000"
+cap_bytes="$(WASM_AGENT_HOME="$SCRATCH/home" WASM_AGENT_BUILD_CAP_BYTES=1234 bash -c '. scripts/lib/build-requirements.sh; wa_build_env >/dev/null 2>&1; . scripts/lib/build-target.sh; wa_build_cap_bytes')"
+[ "$cap_bytes" = 1234 ] || fail "WASM_AGENT_BUILD_CAP_BYTES in the environment did not win over the record: $cap_bytes"
+
+# (3b) THE BUILD CAP IS PART OF THE RECORD (amendment 02/12 12:51Z). The 60 G cap on this node was a hand setting
+# (`systemctl --user set-environment`), and a reboot puts the node back to 30 G without a word. The record is the
+# durable form of exactly that setting: the audit accepts the key, wa_build_env exports it, and the one function
+# that decides the cap reads it. An explicit WASM_AGENT_BUILD_CAP_BYTES still wins, because bytes are the more
+# specific answer.
+printf 'WASM_AGENT_BUILD_CAP_GB=60\n' > "$SCRATCH/home/.wasm-agent/build.env"
+out="$(wa_build_env_audit "$SCRATCH/home" 2>&1)" || fail "a record naming the build cap was refused: $out"
+case "$out" in
+  *"entry   WASM_AGENT_BUILD_CAP_GB"*) ;;
+  *) fail "the audit did not accept WASM_AGENT_BUILD_CAP_GB: $out" ;;
+esac
+cap_now="$(WASM_AGENT_HOME="$SCRATCH/home" bash -c '. scripts/lib/build-requirements.sh; wa_build_env >/dev/null 2>&1; . scripts/lib/build-target.sh; wa_build_cap_bytes')"
+[ "$cap_now" = 60000000000 ] || fail "the cap from the record is $cap_now, not 60000000000"
+cap_bytes="$(WASM_AGENT_HOME="$SCRATCH/home" WASM_AGENT_BUILD_CAP_BYTES=1234 bash -c '. scripts/lib/build-requirements.sh; wa_build_env >/dev/null 2>&1; . scripts/lib/build-target.sh; wa_build_cap_bytes')"
+[ "$cap_bytes" = 1234 ] || fail "WASM_AGENT_BUILD_CAP_BYTES in the environment did not win over the record: $cap_bytes"
+
+# (3b) THE BUILD CAP IS PART OF THE RECORD (amendment 02/12 12:51Z). The 60 G cap on this node was a hand setting
+# (`systemctl --user set-environment`), and a reboot puts the node back to 30 G without a word. The record is the
+# durable form of exactly that setting: the audit accepts the key, wa_build_env exports it, and the one function
+# that decides the cap reads it. An explicit WASM_AGENT_BUILD_CAP_BYTES still wins, because bytes are the more
+# specific answer.
+printf 'WASM_AGENT_BUILD_CAP_GB=60\n' > "$SCRATCH/home/.wasm-agent/build.env"
+out="$(wa_build_env_audit "$SCRATCH/home" 2>&1)" || fail "a record naming the build cap was refused: $out"
+case "$out" in
+  *"entry   WASM_AGENT_BUILD_CAP_GB"*) ;;
+  *) fail "the audit did not accept WASM_AGENT_BUILD_CAP_GB: $out" ;;
+esac
+cap_now="$(WASM_AGENT_HOME="$SCRATCH/home" bash -c '. scripts/lib/build-requirements.sh; wa_build_env >/dev/null 2>&1; . scripts/lib/build-target.sh; wa_build_cap_bytes')"
+[ "$cap_now" = 60000000000 ] || fail "the cap from the record is $cap_now, not 60000000000"
+cap_bytes="$(WASM_AGENT_HOME="$SCRATCH/home" WASM_AGENT_BUILD_CAP_BYTES=1234 bash -c '. scripts/lib/build-requirements.sh; wa_build_env >/dev/null 2>&1; . scripts/lib/build-target.sh; wa_build_cap_bytes')"
+[ "$cap_bytes" = 1234 ] || fail "WASM_AGENT_BUILD_CAP_BYTES in the environment did not win over the record: $cap_bytes"
+
 # (4) A key present with no value says empty, not absent.
 printf 'WASI_SDK_PATH=\n' > "$SCRATCH/home/.wasm-agent/build.env"
 out="$(wa_build_env_audit "$SCRATCH/home" 2>&1)" || fail "an empty value was refused"

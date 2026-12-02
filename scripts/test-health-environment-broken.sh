@@ -61,4 +61,33 @@ ok '[ ! -e "$work/row-calls" ]' 'NOT ONE row was confirmed alone: there is no pe
 ok 'grep -q "NOT JUDGED (environment)" "$work/out"' 'the run says "not judged: environment" out loud'
 ok 'grep -q "30 rows failed" "$work/out"' 'and names how many rows failed'
 ok '! grep -q "alone run" "$work/out" && ! grep -q "flaky (alone" "$work/out"' 'no confirmation was attempted, so nothing is called flaky'
+# ---- THE OTHER SIDE (amendment 02/12 12:46Z): the binary is THERE and answers, and the rows still do not run alone.
+# That is not a mass break about main either - it is a machine nothing can be judged on - so the verdict stays
+# "not judged: environment", now with the reason that no mass break could be shown.
+printf '#!/bin/sh\necho "wa 0.1.0 (fixture)"\n' > "$work/wa-stub"; chmod +x "$work/wa-stub"
+{ echo '#!/usr/bin/env bash'
+  echo '# the row declarations the alone runs look for'
+  i=0; while [ $i -lt 30 ]; do echo "# check row$i"; i=$((i + 1)); done
+  cat <<'BODY'
+set -uo pipefail
+if [ -n "${WA_FAST_CHECKS:-}" ]; then
+  # selected, and 0 rows run - the shape that used to read as green and then as "flaky"
+  jq -n '{schema:1, env:{bin:"", commit:"", bin_sha256:""}, summary:{checks:0, passed:0, failed:0, skipped:0, ok:true, exit_code:0}, checks:[]}' > "$WA_FAST_RESULT"
+  exit 0
+fi
+jq -n --arg bin "$WA_STUB" 'def rows: [range(0;30) | {name:("row" + (.|tostring)), section:"checks", status:"fail", first_error:"env: the binary went away"}];
+  {schema:1, env:{bin:$bin, commit:"", bin_sha256:""}, summary:{checks:30, passed:0, failed:30, skipped:0, ok:false, exit_code:1}, checks: rows}' > "$WA_FAST_RESULT"
+exit 1
+BODY
+} > "$REPO/scripts/fast.sh"
+chmod +x "$REPO/scripts/fast.sh"
+g add -A; g commit -qm 'thirty reds, alone runs that run nothing'; g push -q origin HEAD:main
+tip2=$(g rev-parse HEAD)
+WA_STUB=$work/wa-stub bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$work/out2" 2>&1; rc2=$?
+ok '[ "$rc2" = 2 ]' "a binary that answers but rows that do not run alone is still not judged (rc $rc2)"
+ok '[ "$(jq -r .sha "$shared" 2>/dev/null)" = "$tip2" ]' 'the record is about the new tip'
+ok '[ "$(jq -r .verdict "$shared" 2>/dev/null)" = "not judged" ] && [ "$(jq -r .not_judged_because "$shared" 2>/dev/null)" = environment ]' 'verdict not judged, because environment'
+ok 'jq -r .reason "$shared" 2>/dev/null | grep -q "no mass break could be shown"' 'and it says no mass break could be shown about main (the rows did not run)'
+ok '[ ! -e "$work/row-calls" ]' 'and still not one row was confirmed alone'
+
 echo "health environment broken: $n checks passed"

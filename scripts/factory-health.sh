@@ -218,11 +218,21 @@ row_at() { # commit section name -> 0 green, 1 red, 2 could not run it (never re
   return $rc
 }
 
+# A MASS RED IS BISECTED ON ONE ROW, NOT ON N (amendment 02/12 12:46Z). Above WA_HEALTH_ENV_MAX_REDS, main-health
+# asked the machine twice (the binary answers, and three of the red rows fail ALONE) and wrote `verdict: red` with
+# `mass_red.confirmed_alone` when the break is real. One landing caused it, so ONE row is confirmed and bisected;
+# the rest stay as the record has them instead of being run one at a time for hours.
+mass_row=$(jq -r 'if .mass_red then (.mass_red.confirmed_alone[0] // "") else "" end' "$shared" 2>/dev/null || true)
+[ -n "$mass_row" ] && say "${tip:0:12} mass red: $(jq -r '.reason // "no reason recorded"' "$shared" 2>/dev/null), so only $mass_row is bisected"
 reverted=0; refused=0; blocking=0; flaky_n=0; stuck=''
 stuck_on() { # reason
   blocking=$((blocking + 1)); [ -n "$stuck" ] || stuck=$1; say "STUCK: $1"; }
 while IFS="$(printf '\t')" read -r section name; do
   [ -n "$name" ] || continue
+  if [ -n "$mass_row" ] && [ "$name" != "$mass_row" ]; then
+    say "mass red: $name is not confirmed row by row (one row answers a mass break: $mass_row)"
+    continue
+  fi
   # 3. CONFIRM, alone, twice.
   # ONE GREEN ALONE ALREADY ANSWERS (30/11): red in the pool and green alone is flaky whatever a second run says, so
   # the second run is only for a row that was red the first time.

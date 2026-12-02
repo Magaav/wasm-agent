@@ -270,7 +270,7 @@ jq --arg sha "$sha" --arg at "$now" --argjson seconds "$seconds" \
    ok: ((.summary.ok == true) and ((.summary.failed // 1) == 0)),
    verdict: (if ((.summary.ok == true) and ((.summary.failed // 1) == 0)) then "green" else "red" end),
    counts: {checks: (.summary.checks // null), passed: (.summary.passed // null), failed: (.summary.failed // null), skipped: (.summary.skipped // null)},
-   failed: [ (.checks // [])[] | select(.status == "fail") | {row: .name, first_lines: [ (if (.first_error // "") == "" then "(the row printed no first line)" else .first_error end) ]} ] }
+   failed: [ (.checks // [])[] | select(.status == "fail") | {row: .name, section: (.section // ""), first_lines: [ (if (.first_error // "") == "" then "(the row printed no first line)" else .first_error end) ]} ] }
 ' "$result" > "$out.tmp" && mv "$out.tmp" "$out" || {
   echo "main-health: refused(write_failed): cannot write $out" >&2; exit 2; }
 
@@ -295,12 +295,57 @@ if [ -n "$fast_bin" ] && [ ! -e "$fast_bin" ] && [ "$reds" -gt 0 ]; then
   exit 2
 fi
 if [ "$reds" -gt "$env_max_reds" ]; then
-  jq --argjson max "$env_max_reds" '
+  # A REAL MASS BREAK IS NOT THE ENVIRONMENT (amendment 02/12 12:46Z). A landing that breaks the kernel or the
+  # runner reddens hundreds of rows WITH the binary in hand; calling that "environment" would leave main red and
+  # nobody saying so, with no row rerun and no revert. So before the environment verdict the machine is asked
+  # twice: is the binary this run measured still there and does it answer, and do THREE of the red rows (the
+  # first, the middle and the last) still fail ALONE on this tree? Three rows that ran and are red (rc 1) are a
+  # verdict about main; anything that did not run (rc 4/2) or a binary that is gone is the machine.
+  binary_ok=0
+  if [ -n "$fast_bin" ] && [ -x "$fast_bin" ]; then
+    if command -v timeout >/dev/null 2>&1; then
+      timeout 30 "$fast_bin" --version >/dev/null 2>&1 && binary_ok=1
+    else
+      "$fast_bin" --version >/dev/null 2>&1 && binary_ok=1
+    fi
+  fi
+  sample_why=''; sample_n=0; sample_red=0; confirmed_json='[]'
+  if [ "$binary_ok" = 1 ]; then
+    . "$here_mh/scripts/lib/health-row.sh"
+    alone_work=$root/alone-$short; mkdir -p "$alone_work"
+    while IFS="$(printf '\t')" read -r s_section s_name; do
+      [ -n "$s_name" ] || continue
+      sample_n=$((sample_n + 1))
+      health_row_at "$repo" "$tree" "$alone_work" "$root/fast-$short.log" "$sha" "$s_section" "$s_name"; s_rc=$?
+      case "$s_rc" in
+        1) sample_red=$((sample_red + 1)); confirmed_json=$(printf '%s' "$confirmed_json" | jq --arg n "$s_name" '. + [$n]') ;;
+        0) sample_why="$s_name is GREEN alone"; break ;;
+        4) sample_why="$s_name did not run alone (0 rows selected)"; break ;;
+        3) sample_why="$s_name does not exist at this commit"; break ;;
+        *) sample_why="could not run $s_name alone (rc $s_rc)"; break ;;
+      esac
+    done < <(jq -r '(.failed // []) as $f | ($f | length) as $n | [ $f[0], $f[($n / 2 | floor)], $f[$n - 1] ] | .[] | "\(.section // "")\t\(.row)"' "$out" 2>/dev/null)
+  else
+    sample_why="the binary this run measured (${fast_bin:-none}) is gone or does not answer --version"
+  fi
+  if [ "$binary_ok" = 1 ] && [ "$sample_n" -ge 1 ] && [ "$sample_red" = "$sample_n" ]; then
+    # N OF N RAN AND ARE RED: this is main, not the machine. The culprit is bisected on ONE of them (the first),
+    # never on all of them - a mass break is one landing, and one row answers it.
+    jq --argjson rows "$reds" --argjson confirmed "$confirmed_json" '
+      . + {verdict: "red", mass_red: {rows: $rows, confirmed_alone: $confirmed},
+           reason: ("mass red: " + ($rows | tostring) + " rows, " + (($confirmed | length) | tostring) + " of " + (($confirmed | length) | tostring) + " confirmed alone")}' \
+      "$out" > "$out.tmp" 2>/dev/null && mv "$out.tmp" "$out"
+    echo "main-health: MASS RED at $short: $reds rows, $sample_red of $sample_n confirmed alone ($(printf '%s' "$confirmed_json" | jq -r 'join(" ")')) - one of them is bisected, not all" >&2
+    rows=$(jq -r '(.failed // []) | map(.row) | join(" ")' "$out" 2>/dev/null | cut -c1-300)
+    echo "main-health: MAIN RED at $short: $rows ($seconds s, mass red) -> $out"
+    exit 1
+  fi
+  jq --argjson max "$env_max_reds" --arg why "${sample_why:-nothing could be run alone}" '
     . + {verdict: "not judged", not_judged_because: "environment",
-         reason: ("environment: " + ((.failed // []) | length | tostring) + " of " + ((.counts.checks // 0) | tostring) + " rows failed, more than " + ($max | tostring) + " - too many for one landing to have caused, so nothing was confirmed or judged"),
+         reason: ("environment: " + ((.failed // []) | length | tostring) + " of " + ((.counts.checks // 0) | tostring) + " rows failed, more than " + ($max | tostring) + ", and no mass break could be shown about main (" + $why + ") - nothing was confirmed or judged"),
          groups: [ (.failed // [])[] | (.first_lines[0] // "(no first line)") ] | group_by(.) | map({first_line: .[0], count: length}) | sort_by(-.count) | .[0:5]}' \
     "$out" > "$out.tmp" 2>/dev/null && mv "$out.tmp" "$out"
-  echo "main-health: NOT JUDGED (environment): $reds rows failed, more than $env_max_reds, so this is the machine and not main; top first lines:" >&2
+  echo "main-health: NOT JUDGED (environment): $reds rows failed, more than $env_max_reds, and ${sample_why:-nothing could be run alone}; top first lines:" >&2
   jq -r '.groups[]? | "  \(.count)x \(.first_line)"' "$out" 2>/dev/null >&2
   exit 2
 fi

@@ -49,8 +49,8 @@ setsid bash "$ROOT/scripts/main-health.sh" --repo "$REPO" --out "$out" > "$work/
 for i in $(seq 1 120); do [ -f "$work/fast-started" ] && break; sleep 1; done
 ok '[ -f "$work/fast-started" ]' 'the fixture suite is running'
 held=$(ls -d "$WASM_AGENT_HOME"/.wasm-agent/build/target/* 2>/dev/null | head -1)
-ok '[ -n "$held" ] && [ -f "$held/.wa-build.hold" ]' 'the run HOLDS its build dir while it runs (the pin a deleter asks about)'
-ok 'grep -q "^pid=" "$held/.wa-build.hold" && kill -0 "$(sed -n s/^pid=//p "$held/.wa-build.hold")" 2>/dev/null' 'and the hold names a pid that is alive'
+ok '[ -n "$held" ] && ls "$held"/.wa-build.hold.d/* >/dev/null 2>&1' 'the run HOLDS its build dir while it runs (one entry per holder)'
+ok 'for e in "$held"/.wa-build.hold.d/*; do grep -q "^pid=" "$e" && kill -0 "$(sed -n s/^pid=//p "$e")" 2>/dev/null || exit 1; done' 'and every entry names a pid that is alive'
 kill -TERM -- "-$pid" 2>/dev/null
 for i in $(seq 1 60); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
 wait "$pid" 2>/dev/null; rc=$?
@@ -60,5 +60,5 @@ ok '[ "$(jq -r .sha "$out" 2>/dev/null)" = "$tip" ]' 'the record names the tip i
 ok '[ "$(jq -r .verdict "$out" 2>/dev/null)" = "not judged" ]' 'and says "not judged"'
 ok '[ "$(jq -r .not_judged_because "$out" 2>/dev/null)" = stopped ]' 'with the reason: stopped'
 ok 'jq -r .reason "$out" 2>/dev/null | grep -q stopped' 'the reason is a sentence, not a code'
-ok '[ ! -f "$held/.wa-build.hold" ]' 'and the hold went with the run (a stale hold pins nothing)'
+ok '! ls "$held"/.wa-build.hold.d/* >/dev/null 2>&1' 'and the hold went with the run (a stale hold pins nothing)'
 echo "health stopped says so: $n checks passed"

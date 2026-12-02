@@ -225,6 +225,13 @@ if [ -n "$fast_build_target" ]; then
     *) [ "$(command -v cygpath 2>/dev/null)" ] && fast_build_target=$(cygpath -w "$fast_build_target") ;;
   esac
   echo "fast: build root $fast_build_target ($(du -sh "$fast_build_target" 2>/dev/null | cut -f1 || echo unmeasured) of a $(wa_build_human "$(wa_build_cap_bytes)") cap)"
+  # A SUITE RUN HOLDS ITS BUILD DIR FOR AS LONG AS IT RUNS (amendment 02/12 12:46Z). This is the same shape as a
+  # health run - build at the start, then rows for ten to twenty minutes out of that directory - and another
+  # prove's cap evicts it the same way it evicted health's (02/12: 511 of 659 rows, and the next victim would have
+  # been a door proof, read as 500 reds of a branch). So every run writes its own hold entry (per pid, with its
+  # start time) and clears it on exit; the deleters ask wa_build_held before anything goes.
+  fast_build_hold=$(wa_build_hold_write "$fast_build_target" "fast run in $ROOT (pid $$)" 2>/dev/null) || fast_build_hold=''
+  [ -n "$fast_build_hold" ] && echo "fast: holding $fast_build_target for this run (a deleter skips a held dir)"
   # NOT exported: a row inherits what it is given, and `CARGO_TARGET_DIR` in a row's environment means
   # "the caller named this directory" to `scripts/lib/fast-binary.sh` - the row would then resolve the
   # fast path against this run's build dir instead of its own fixture (measured on this branch: the
@@ -463,7 +470,7 @@ wa_fast_row_failure_lines() { # <log> [max]
     | tr '\t' ' ' | awk '!seen[$0]++' | head -n "$max" | cut -c1-300
 }
 export -f wa_fast_row_failure_line wa_fast_row_failure_lines wa_fast_row_logs 2>/dev/null || true
-trap 'wa_fast_keep_failed_logs; rm -rf "$work"' EXIT
+trap '[ -n "${fast_build_hold:-}" ] && [ -n "${fast_build_target:-}" ] && wa_build_hold_clear "$fast_build_target" 2>/dev/null; wa_fast_keep_failed_logs; rm -rf "$work"' EXIT
 # THE LIVE HOME GUARD (wa-always-opens item 5, 30/11): beside the whole run, a watch that names any row process
 # opening the operator's live stores; after it, the report fails the run by name for one and reaps what outlived its
 # row. Measured 30/11: Victor could not open wa during a suite, and 12 test workers outlived their runs by hours.
@@ -1283,6 +1290,7 @@ check health-end-to-end bash scripts/test-health-end-to-end.sh
 check health-shares-its-record bash scripts/test-health-shares-its-record.sh
 check health-alone-row bash scripts/test-health-alone-row.sh
 check health-environment-broken bash scripts/test-health-environment-broken.sh
+check health-mass-red bash scripts/test-health-mass-red.sh
 check health-stopped-says-so bash scripts/test-health-stopped-says-so.sh
 check health-line bash scripts/test-health-line.sh
 check store-lock-watch bash scripts/test-store-lock-watch.sh
