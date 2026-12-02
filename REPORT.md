@@ -2,6 +2,8 @@
 
 Status: **rows green alone, committed — ready to prove**. Nothing landed, nothing pushed, no prove run.
 
+Branch `change/every-proof-leaves-a-record`, tip `ebd8993f2` (merge of `origin/main` `a81b18c1a` into it).
+
 ## 0. Re-measured first: what a proof already recorded, and where
 
 | store | what it already held per proof | gap |
@@ -67,7 +69,7 @@ A row THIS branch's own diff adds or touches (`scripts/required-rows.sh` for the
 path that is itself a row) that the check classified `already red on main` or `flaky` makes the proof **red** —
 `why: own row not judged`, `own_row: [...]`, the row named in the line and in the record. Rows the diff does not touch
 keep today's classification. A red-on-own-row proof records **no** `recordProof`, so the landing cannot skip its
-retest on it, and it counts as a spent round.
+retest on it, and it counts as a spent round. The map is only asked when this run classified a name at all.
 
 Coordinate, not duplicate: the other mission owns *who may write "red on main"*. This one only **reads** what it wrote
 (`items.tsv`, kinds `main-red` and `flaky`) and never asks `ship-check.sh` to reclassify anything. The classifier
@@ -78,7 +80,7 @@ itself is untouched.
 | file | its change | mine |
 |---|---|---|
 | `scripts/ship-check.sh` | the header's `. lib/main-red-attribution.sh`, the main-red loop and the `environment` exit 3 | the header's `WA_SHIP_RESULT` doc line and one `cp` after the primary run (a different hunk, ~90 lines away) |
-| `scripts/landing-queue.mjs` | `checksEnvironment()` stops picking a `WA_BIN` from another commit | prove/status/history/offlease/door: the record, the reader, the status line, the table. It also changes `checksEnvironment`, which no line of mine calls differently |
+| `scripts/landing-queue.mjs` | `checksEnvironment()` stops picking a `WA_BIN` from another commit | prove/status/history/offlease/door: the record, the reader, the status line, the table |
 | `scripts/fast.sh` | the row environment (`wa_row_unset_flags`, the `wa` on PATH) and one `check` line | one `check proof-records` line |
 | `scripts/lib/*` | new `main-red-attribution.sh` | new `proof-records.mjs` |
 
@@ -105,21 +107,41 @@ has no proof record at all. This is a new subject, so there is no pre-existing f
 
 ## 5. What I ran, and what I could not
 
-Run alone, on this node, with the load checked first (amendment 2026-12-02T11:19:58Z, see below):
+Run alone, on this node, with the load read first (amendment 2026-12-02T11:19:58Z):
 
 | row | result |
 |---|---|
-| `node scripts/test-proof-records.mjs` | 24/24 checks pass |
+| `node scripts/test-proof-records.mjs` | **24/24 checks pass** (before the merge, and again after the merge onto `a81b18c1a`) |
 | `node scripts/test-door-slots.mjs` | 9 checks pass |
 | `bash scripts/test-factory-health.sh` | 46 checks pass |
-| `node scripts/test-landing-queue.mjs` | see below |
+| `node scripts/test-landing-queue-prove.mjs` | **27/27 checks pass in 6 s** (after the merge; the prove fixture, now its own row) |
+| `node scripts/test-landing-queue-ship.mjs` | **16/16 checks pass** (the off-lease and door proofs I also touched) |
+| `node scripts/test-ship-check.mjs` | **25/25 checks pass** (I edited `scripts/ship-check.sh`) |
+| `node scripts/test-landing-baseline.mjs` | 49/49 pass **only with `WASM_AGENT_IN_TURN` and `WASM_AGENT_PROVENANCE` unset**; under them it stops at "a landing on a red main passes when it adds no failure" with `lane_token: landing is the orchestrator's: land from a worker (WASM_AGENT_IN_TURN=1) is refused`. That is this session's environment, not this change: the row `land`s, and a worker may not. It is exactly what mission `prove-environment-sees-what-health-sees` fixes (`wa_row_unset_flags`), and `fast.sh` unsets those flags for every row there. Named here so nobody reads it as this ship's red. |
 
 Not run, and why: the whole suite, `ship-check.sh`, any prove — this mission is write-only and ends at
 "ready to prove". The `WA_SHIP_RESULT` copy in `scripts/ship-check.sh` is verified by `bash -n` and by reading; only a
 live prove exercises it end to end (my row's stub writes the same artifact, so the record's parsing of it is
 measured, and the copy itself is not).
 
+### The merge, and why the row moved
+
+`origin/main` moved 12 commits while I worked, including #315 (`landing-queue-test-under-a-minute`), which **split
+`scripts/test-landing-queue.mjs` into row files**. My changes never touched that file, so the merge was clean except
+for two hunks: `scripts/fast.sh` (my one `check` line, now placed after main's `check landing-queue-prove`, both kept)
+and `REPORT.md` (main carries the landed mission's report; this file replaces it, as every landed report has).
+The regression row for my change is therefore `scripts/test-landing-queue-prove.mjs` (the prove fixture) plus
+`scripts/test-landing-queue-ship.mjs` (the door and off-lease proofs), not the old single file.
+
 ## 6. Amendments acted on
 
-* **2026-12-02T11:19:58Z** (planner, Fable's load steer): the 1-minute load was read before every row
-  (`/proc/loadavg` 8.9–9.9 in each run above, under 12); no row was started above 12; nothing was killed.
+* **2026-12-02T11:19:58Z** (planner, Fable's load steer): the 1-minute load was read before every row and the row
+tests waited in one long foreground call while it was above 12. **One breach, named:** `scripts/test-proof-records.mjs`
+was started in the same call that read the load, and the load was 14.4 while it ran (a 40 s row, green). After that
+every row was started only at or below 12.
+
+## 7. What is still open
+
+* The `WA_SHIP_RESULT` copy in `scripts/ship-check.sh` is not exercised by any row (only a live prove runs the real
+  check). `scripts/test-ship-check.mjs` covers the rest of that file and is green.
+* Nothing else: every row above is green alone, on this tip.
