@@ -866,27 +866,47 @@ fi
 # it. Waiting until after the swap is what made the earlier version read someone else's outcome.
 if command -v wa_port_pid >/dev/null 2>&1; then
   LISTENER_PID="$(wa_port_pid "$PORT")"
-  SERVICE_PID="$(wa_service_pid)"
-  RECORDED_PID="$( { tr -d '[:space:]' < "$INSTALL_DIR/serve.pid"; } 2>/dev/null)"
-  EXPECTED_PID="${SERVICE_PID:-$RECORDED_PID}"
+  # WHICH PID IS THE NODE: one answer (02/12), shared with verify-install.sh and upgrade.sh. Under a unit it
+  # is systemd's MainPID and the file beside the install is not read at all; without a unit the file counts
+  # only when it names the process holding the port, and a disagreement is SAID, not trusted.
+  WA_NODE_PID=""; WA_NODE_PID_SOURCE=none; WA_NODE_PID_CLAIM=""; WA_NODE_UNIT=""
+  if command -v wa_read_node_pid >/dev/null 2>&1; then
+    wa_read_node_pid
+  else
+    WA_NODE_PID="$( { tr -d '[:space:]' < "$INSTALL_DIR/serve.pid"; } 2>/dev/null)"
+    WA_NODE_PID_SOURCE="$( [ -n "$WA_NODE_PID" ] && echo file || echo none )"
+    WA_NODE_PID_CLAIM="serve.pid $INSTALL_DIR/serve.pid names ${WA_NODE_PID:-nothing}; no service-target helper beside this script, so nothing asked the machine which pid is the node"
+  fi
+  # THE PORT HOLDER IS NOT "NAMED" (Fable 02/12 14:40Z). wa_read_node_pid answers source=port with the pid of
+  # whoever holds the port, so an EXPECTED_PID taken from it would make "this is the node the deploy will
+  # restart" true for ANY process there - a foreign one included - and the refusal below could never fire.
+  # Only a unit, or a file that names the holder (the library guarantees it did), names the node; a bare port
+  # goes down the "whose install is it" path.
+  case "$WA_NODE_PID_SOURCE" in
+    unit|file) SERVICE_PID="$WA_NODE_PID"; RECORDED_PID="$WA_NODE_PID"; EXPECTED_PID="$WA_NODE_PID" ;;
+    *) SERVICE_PID=""; RECORDED_PID=""; EXPECTED_PID="" ;;
+  esac
   LISTENER_IMAGE=""
   [ -n "$LISTENER_PID" ] && LISTENER_IMAGE="$(wa_pid_image "$LISTENER_PID")"
   LISTENER_DIR=""
   [ -n "$LISTENER_IMAGE" ] && LISTENER_DIR="${LISTENER_IMAGE%/*}"
   [ "$LISTENER_DIR" = "$LISTENER_IMAGE" ] && LISTENER_DIR=""
+  # TWO INSTALLS, ONE PORT - kept from the 29/09 incident and moved to where it can fire: when the process on
+  # the port runs from a different install, no restart this deploy asks for can land on it.
+  if [ -n "$LISTENER_DIR" ] && ! wa_same_dir "$LISTENER_DIR" "$INSTALL_DIR"; then
+    fail "the node holding :$PORT runs $LISTENER_IMAGE, but this deploy would install into $INSTALL_DIR - two installs, one port; installing here would leave the running node untouched and the install that answers unrecorded"
+  fi
   if [ -z "$LISTENER_PID" ]; then
     echo "deploy: nothing is listening on :$PORT; the restart will be the only node on it"
   elif [ -n "$EXPECTED_PID" ] && [ "$EXPECTED_PID" = "$LISTENER_PID" ]; then
-    echo "deploy: :$PORT is held by $(wa_pid_label "$LISTENER_PID"), the node this deploy will restart"
+    echo "deploy: :$PORT is held by $(wa_pid_label "$LISTENER_PID"), the node this deploy will restart ($WA_NODE_PID_CLAIM)"
   elif [ -n "$LISTENER_DIR" ] && wa_same_dir "$LISTENER_DIR" "$INSTALL_DIR"; then
-    # The install is the right one, but nothing on this machine claims that pid: a service that is not running
-    # it, or a serve.pid that is stale. Say which, and carry on rather than refusing on a bookkeeping gap.
-    note ":$PORT is held by $(wa_pid_label "$LISTENER_PID"), whose install is this one, but neither the service (${SERVICE_PID:-none running}) nor serve.pid (${RECORDED_PID:-none recorded}) names it"
+    # The install is the right one, but nothing on this machine names that pid: a service that is not running
+    # it, a serve.pid that names a process that is gone, or a unit this probe could not ask. Say which, and
+    # carry on rather than refusing on a bookkeeping gap.
+    note ":$PORT is held by $(wa_pid_label "$LISTENER_PID"), whose install is this one, and nothing names it: $WA_NODE_PID_CLAIM"
   else
-    fail "cannot bind the port this node will be restarted onto: :$PORT is held by $(wa_pid_label "$LISTENER_PID")${LISTENER_IMAGE:+ (install ${LISTENER_DIR:-unknown})}, and this deploy installs into $INSTALL_DIR with the service (${SERVICE_PID:-none running}) and serve.pid (${RECORDED_PID:-none recorded}) naming neither. Stop that process, or deploy the install it belongs to"
-  fi
-  if [ -n "$LISTENER_DIR" ] && ! wa_same_dir "$LISTENER_DIR" "$INSTALL_DIR"; then
-    fail "the node holding :$PORT runs $LISTENER_IMAGE, but this deploy would install into $INSTALL_DIR - two installs, one port; installing here would leave the running node untouched and the install that answers unrecorded"
+    fail "cannot bind the port this node will be restarted onto: :$PORT is held by $(wa_pid_label "$LISTENER_PID")${LISTENER_IMAGE:+ (install ${LISTENER_DIR:-unknown})}, and this deploy installs into $INSTALL_DIR: $WA_NODE_PID_CLAIM. Stop that process, or deploy the install it belongs to"
   fi
 else
   note "no service-target helper beside this script, so nothing asked who holds :$PORT"
@@ -2271,13 +2291,22 @@ esac
 # upgrade.sh's own serve.pid.
 # A watching sentinel is not always the node's owner (openclaw: wa-serve.service owns it and upgrade.sh
 # records the new pid in serve.pid), so the listener must match whichever record names it.
-RECORDED="$(tr -d '[:space:]' < "$INSTALL_DIR/serve.pid" 2>/dev/null)"
-if sentinel_supervises "$INSTALL_DIR"; then
+WA_NODE_PID=""; WA_NODE_PID_SOURCE=none; WA_NODE_PID_CLAIM=""; WA_NODE_UNIT=""
+wa_read_node_pid
+# AFTER A RESTART ONLY A UNIT, OR A FILE THAT NAMES THE LISTENER, NAMES THE NEW NODE (Fable 02/12 14:40Z):
+# with source=port the answer is whoever holds the port, so RECORDED=LISTENER would hold by construction and
+# the check below could never fail. Port alone means "nothing named the node that came up", which is exactly
+# the red this check exists for (a second node answering on the port for work this deploy did not do).
+case "$WA_NODE_PID_SOURCE" in
+  unit|file) RECORDED="$WA_NODE_PID" ;;
+  *) RECORDED="" ;;
+esac
+if [ "$WA_NODE_PID_SOURCE" != "unit" ] && sentinel_supervises "$INSTALL_DIR"; then
   SENTINEL_RECORDED="$(sed -n 's/.*"pid":\([0-9]*\).*/\1/p' "${WASM_AGENT_HOME:-$HOME}/.wasm-agent/sentinel/node.json" 2>/dev/null | head -1)"
   [ -n "$SENTINEL_RECORDED" ] && [ "$SENTINEL_RECORDED" = "$LISTENER" ] && RECORDED="$SENTINEL_RECORDED"
 fi
 if [ -z "$RECORDED" ] || [ -z "$LISTENER" ] || [ "$RECORDED" != "$LISTENER" ]; then
-  fail "the node answering on $PORT is pid $LISTENER, not the pid $RECORDED the install recorded - two nodes, one port"
+  fail "the node answering on $PORT is pid ${LISTENER:-none}, not pid ${RECORDED:-none} the install named - two nodes, one port ($WA_NODE_PID_CLAIM)"
 fi
 # An accumulated node.log can contain a bind error from a previous deployment.
 # The recorded child owning this listener is the current startup verdict; a
