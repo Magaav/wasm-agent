@@ -798,6 +798,19 @@ fi
 # tree a deploy runs from, or a release directory that carries parts).
 UPGRADE_PARTS_DIR=""
 UPGRADE_PARTS_UI=""
+UPGRADE_PARTS_COMMIT=""
+UPGRADE_STAGE=""
+if [ -z "$SHIPPED_LIB" ] && [ "${WA_UPGRADE_PARTS_KEPT:-0}" != "1" ]; then
+  # FAIL CLOSED ON THE LIBRARY TOO (amend 5): a warning and an upgrade that goes on is the split with a note.
+  say "refused(shipped_lib_missing): scripts/lib/shipped-manifest.sh is not beside this upgrade (looked at $ROOT/scripts/lib and $(dirname "$0")/lib), so the parts of the commit it installs cannot be named, shipped or recorded - and an install that cannot say what it is becomes an install of two commits. A deploy ships this lib beside upgrade.sh; until one has, say the parts are deliberately kept (WA_UPGRADE_PARTS_KEPT=1) and verify-install will name the split. Nothing was installed; the running node is untouched."
+  exit 2
+fi
+cleanup_stage() {
+  [ -n "${UPGRADE_STAGE:-}" ] || return 0
+  [ -f "$UPGRADE_STAGE" ] || return 0
+  while IFS=$'\t' read -r _s _r _staged _dst; do [ -n "${_staged:-}" ] && rm -f "$_staged"; done < "$UPGRADE_STAGE"
+  rm -f "$UPGRADE_STAGE"
+}
 if [ -n "$SHIPPED_LIB" ]; then
   # UI assets land at <install>/ui/<asset> unless a caller moved the UI; when it did, the manifest cannot name them
   # by an install-relative path and says nothing rather than something false.
@@ -815,9 +828,7 @@ if [ -n "$SHIPPED_LIB" ]; then
     elif [ ! -f "$INSTALL_DIR/scripts/deploy-shipped.json" ]; then
       # AN INSTALL THAT HAS NEVER HELD THE DECLARED PARTS cannot be split: there is no other commit's script beside
       # the program to leave behind, so the program is installed alone and NO manifest claims otherwise. Every
-      # install this rule is for (a node installed by scripts/deploy.sh since the declaration existed) carries
-      # <install>/scripts/deploy-shipped.json, and for those the refusal below is unconditional. A fixture install
-      # that carries only a program is not the drift this refuses, and saying so is cheaper than a flag everywhere.
+      # install this rule is for carries <install>/scripts/deploy-shipped.json.
       say "no parts tree handed and this install holds no declared parts set (<install>/scripts/deploy-shipped.json is absent): the program is installed alone and nothing beside it can be another commit's - no manifest is written, and verify-install says the install names no parts"
     else
       say "refused(parts_unavailable): the commit this upgrade installs was handed no parts tree (looked for scripts/deploy-shipped.json under ${WA_UPGRADE_PARTS_DIR:-<unset>}, ${SOURCE_ROOT:-<no candidate checkout>} and $ROOT). Shipping the program and leaving another commit's scripts beside it is the drift this path exists to stop. Pass the tree (WA_UPGRADE_PARTS_DIR=<tree>), or say the parts are deliberately kept (WA_UPGRADE_PARTS_KEPT=1). Nothing was installed; the running node is untouched and still answering."
@@ -832,32 +843,69 @@ if [ -n "$SHIPPED_LIB" ]; then
       say "refused(parts_incomplete): $UPGRADE_PARTS_DIR declares these parts and cannot supply them: $(printf '%s' "$UPGRADE_UNUSABLE" | tr '\n' ' ' | tr ';' ' '). Half an install is not an install. Nothing was installed; the running node is untouched and still answering."
       exit 2
     fi
+    # ONE COMMIT IS CHECKED, NOT ASSERTED (amend 1). The parts must BE the commit the program is: a checkout at
+    # another commit, or one whose declared parts are modified, would ship another commit's scripts under this
+    # commit's name - the drift this mission exists for, with a manifest that says it is fine.
+    UPGRADE_PARTS_COMMIT="$(wa_shipped_parts_commit "$UPGRADE_PARTS_DIR")" || UPGRADE_PARTS_COMMIT=""
+    UPGRADE_BINARY_COMMIT="$(wa_build_info "$NEW" 2>/dev/null | sed -n 's/^commit=//p' | head -1 | tr -d '[:space:]')"
+    # A REUSED BUILD is restamped with the commit being installed (install-record.sh, WA_ANCESTRY_REUSED): the
+    # commit of the parts is then that one, not the older stamp the bytes carry.
+    [ -n "${WA_ANCESTRY_REUSED:-}" ] && UPGRADE_BINARY_COMMIT="$WA_ANCESTRY_REUSED"
+    if [ -z "$UPGRADE_PARTS_COMMIT" ]; then
+      say "refused(parts_commit_unknown): $UPGRADE_PARTS_DIR carries no .git and no $WA_SHIPPED_STAMP, so which commit its files are cannot be told, and shipping them under ${UPGRADE_BINARY_COMMIT:0:12}'s name would be exactly the drift this path exists to stop. A release bundle carries $WA_SHIPPED_STAMP beside its parts. Nothing was installed."
+      exit 2
+    fi
+    case "$UPGRADE_BINARY_COMMIT" in
+      ''|unknown) say "refused(parts_other_commit: binary unknown, parts $UPGRADE_PARTS_COMMIT): the candidate cannot name its own build, so whether these parts are its commit cannot be checked. Nothing was installed; the running node is untouched."; exit 2 ;;
+    esac
+    if [ "$UPGRADE_PARTS_COMMIT" != "$UPGRADE_BINARY_COMMIT" ]; then
+      say "refused(parts_other_commit: binary $UPGRADE_BINARY_COMMIT, parts $UPGRADE_PARTS_COMMIT): $UPGRADE_PARTS_DIR is that commit's tree, and this program is another one's - shipping its scripts under this commit's name is the drift this path exists to stop. Deploy the parts tree of ${UPGRADE_BINARY_COMMIT:0:12}, or say the parts are deliberately kept (WA_UPGRADE_PARTS_KEPT=1). Nothing was installed; the running node is untouched."
+      exit 2
+    fi
+    UPGRADE_DIRTY="$(wa_shipped_parts_dirty "$UPGRADE_PARTS_DIR" "$SHIPPED_NODE")"
+    if [ -n "$UPGRADE_DIRTY" ]; then
+      say "refused(parts_dirty): $UPGRADE_PARTS_DIR declares these parts and its checkout has modified them: $(printf '%s' "$UPGRADE_DIRTY" | tr '\n' ' '). A part that is not the commit's bytes is another commit's part wearing this commit's name. Commit or revert them, or say the parts are deliberately kept (WA_UPGRADE_PARTS_KEPT=1). Nothing was installed; the running node is untouched."
+      exit 2
+    fi
+    # STAGE EVERY PART BEFORE THE SWAP (amend 2): after it, only renames - so a part that cannot be copied refuses
+    # while the old install is still whole, instead of exiting 3 with a new program beside old scripts.
+    UPGRADE_STAGE="$INSTALL_DIR/.parts-stage.$$"
+    if ! _stage_out="$(wa_shipped_stage_parts "$UPGRADE_PARTS_DIR" "$INSTALL_DIR" "$HOME_DIR" "$SHIPPED_NODE" "$UPGRADE_PARTS_UI" "$UPGRADE_STAGE" 2>&1)"; then
+      say "refused(parts_unstageable): $UPGRADE_PARTS_DIR could not be staged beside the install: $_stage_out. Nothing was installed; the running node is untouched and still answering."
+      cleanup_stage
+      exit 2
+    fi
     # THE SKILLS ARE PART OF THE SAME COMMIT TOO: when the candidate was not built in a tree, the parts tree this run
-    # was handed is where its skills come from (a release install hands `--release <dir>`, a deploy passes the tree).
-    # Set here, after every earlier use of SOURCE_ROOT (ancestry, pins, the code-mode proof), so nothing above
-    # changes its meaning.
+    # was handed is where its skills come from. Set here, after every earlier use of SOURCE_ROOT (ancestry, pins,
+    # the code-mode proof), so nothing above changes its meaning.
     [ -n "$SOURCE_ROOT" ] || SOURCE_ROOT="$UPGRADE_PARTS_DIR"
-    say "parts of this commit: $UPGRADE_PARTS_DIR ($(wa_shipped_declared "$UPGRADE_PARTS_DIR" "$SHIPPED_NODE" | wc -l | tr -d ' ') declared files, plus the UI)"
+    say "parts of this commit staged (${UPGRADE_PARTS_COMMIT:0:12}): $UPGRADE_PARTS_DIR, $_stage_out files of $(wa_shipped_declared "$UPGRADE_PARTS_DIR" "$SHIPPED_NODE" | wc -l | tr -d ' ') declared ($UPGRADE_STAGE)"
   fi
 fi
 install_parts() {
-  # A part that fails to ship leaves the manifest UNWRITTEN, so the split is loud (verify-install names every
-  # part and the commit it belongs to) instead of recorded as if the install were one commit.
-  # WHICH COMMIT: `$COMMIT` is the commit being installed when this run computed one; the byte-identical path
-  # ("nothing to swap") reaches here without it, and there the INSTALLED BINARY is the one authority (it is what
-  # installed.txt records), so it is asked rather than assumed - `set -u` on an unset COMMIT killed the parts step
-  # of a full upgrade once, measured by scripts/test-one-commit-install.sh.
+  # RENAMES ONLY FROM HERE (amend 2), then the removals this commit implies (amend 3), then the manifest - which is
+  # written from the bytes the install actually holds. A rename that still fails writes the TRUTH: the program's
+  # commit, and every part whose bytes are another commit's, named.
   local _parts_out="" _commit="${COMMIT:-}"
   [ -n "$SHIPPED_LIB" ] || return 0
   [ -n "$UPGRADE_PARTS_DIR" ] || return 0
   [ -n "$_commit" ] || _commit="$(wa_build_info "$INSTALL_DIR/${EXE:-wa}" 2>/dev/null | sed -n 's/^commit=//p' | head -1 | tr -d '[:space:]')"
   [ -n "$_commit" ] || _commit="${SOURCE_COMMIT:-unknown}"
-  if ! _parts_out="$(wa_shipped_ship_parts "$UPGRADE_PARTS_DIR" "$INSTALL_DIR" "$HOME_DIR" "$SHIPPED_NODE" "$UPGRADE_PARTS_UI" 2>&1)"; then
-    say "node upgraded, but the parts of $_commit could not be shipped: $_parts_out"
-    return 1
+  if [ -n "$UPGRADE_STAGE" ] && [ -f "$UPGRADE_STAGE" ]; then
+    if _parts_out="$(wa_shipped_promote_parts "$INSTALL_DIR" "$HOME_DIR" "$UPGRADE_STAGE" 2>&1)"; then
+      [ -z "$_parts_out" ] || printf '%s\n' "$_parts_out" | sed 's/^/deploy: /'
+    else
+      printf '%s\n' "$_parts_out" | sed 's/^/deploy: /'
+      say "node upgraded, but a part could not be renamed into place, so this install is NOT one commit"
+      WA_SHIPPED_TRUTH=1 wa_shipped_manifest_write "$UPGRADE_PARTS_DIR" "$INSTALL_DIR" "$HOME_DIR" "$_commit" "$SHIPPED_NODE" "$UPGRADE_PARTS_UI" >/dev/null 2>&1 || true
+      cleanup_stage
+      return 1
+    fi
   fi
+  wa_shipped_retire_parts "$INSTALL_DIR" "$UPGRADE_PARTS_DIR" "$SHIPPED_NODE" 2>&1 | sed 's/^/deploy: /'
   if ! _parts_out="$(wa_shipped_manifest_write "$UPGRADE_PARTS_DIR" "$INSTALL_DIR" "$HOME_DIR" "$_commit" "$SHIPPED_NODE" "$UPGRADE_PARTS_UI" 2>&1)"; then
     say "node upgraded, but the parts recorded are not the ones $_commit declares, so the install is NOT one commit: $_parts_out"
+    cleanup_stage
     return 1
   fi
   say "installed the parts of $_commit beside the program: $(wa_shipped_commit "$INSTALL_DIR")"
@@ -878,6 +926,7 @@ phase() {
 }
 finish() {
   _rc=$?
+  cleanup_stage 2>/dev/null || true
   if [ "$_rc" -eq 0 ]; then phase done complete; else phase failed "$UPGRADE_PHASE"; fi
 }
 # The deploy-pending signal (lua/core/deploy_pause.lua). Written BEFORE the wait, so a running turn can
@@ -1399,7 +1448,10 @@ if [ "$STARTED" = "1" ] && [ "$UI_OK" = "1" ] && wait_health; then
         && cmp -s "$0" "$INSTALL_DIR/scripts/upgrade.sh" \
         || { rm -f "$INSTALL_DIR/scripts/upgrade.sh.new.$$"; say "node upgraded, but could not ship upgrade.sh"; exit 3; }
     fi
-    for skill_source in "$SOURCE_ROOT"/skills/*; do
+    # THE SKILLS ARE SHIPPED BY THE PARTS STEP WHEN THIS RUN HAS A PARTS TREE (they are declared, config scope):
+    # that is what lets a skill the operator edited be kept beside itself before it is replaced. Without parts, the
+    # program-only run still copies them here, as it always did.
+    [ -n "$UPGRADE_PARTS_DIR" ] || for skill_source in "$SOURCE_ROOT"/skills/*; do
       skill="${skill_source##*/}"
       if [ -n "$SOURCE_ROOT" ] && [ -f "$skill_source/SKILL.md" ]; then
         mkdir -p "$HOME_DIR/skills/$skill"

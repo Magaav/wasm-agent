@@ -81,8 +81,8 @@ wa_scratch_home_guard "$SCRATCH_HOME" || exit 2
 # THE PARTS TREE: a commit's declared parts, the shape scripts/deploy-shipped.json declares and deploy.sh ships. Only
 # the files this row needs, declared in the same file the real tree uses, so the rows below exercise the REAL
 # declaration reader (scripts/lib/shipped-set.mjs) and not a list written for the test.
-make_parts() { # dir id [unreadable-part]
-  local dir="$1" id="$2" broken="${3:-}"
+make_parts() { # dir id [unreadable-part] [parts-commit|nogit]
+  local dir="$1" id="$2" broken="${3:-}" stamp="${4:-1111111111111111111111111111111111111111}"
   mkdir -p "$dir/ui/fonts" "$dir/scripts/lib" "$dir/config" "$dir/skills/one-commit"
   for name in index.html app.js components.js style.css render.wasm manifest.webmanifest service-worker.js icon-192.png icon-512.png; do
     printf '%s %s\n' "$id" "$name" > "$dir/ui/$name"
@@ -114,9 +114,21 @@ JSON
   cp -f "$ROOT/scripts/upgrade.sh" "$dir/scripts/upgrade.sh"
   cp -f "$ROOT"/scripts/lib/*.sh "$dir/scripts/lib/"
   cp -f "$ROOT/scripts/lib/shipped-set.mjs" "$dir/scripts/lib/shipped-set.mjs"
+  # WHICH COMMIT THESE PARTS ARE (amend 1). A release bundle has no .git, so it carries parts-commit.txt; a
+  # checkout answers with its HEAD instead (`nogit`), and then the declared parts must also be unmodified.
+  [ "$stamp" = "nogit" ] || printf '%s\n' "$stamp" > "$dir/parts-commit.txt"
   # THE PART THAT CANNOT BE READ (scenario 3): present in the declaration, unreadable for this user.
   [ -n "$broken" ] && chmod 000 "$dir/$broken"
   return 0
+}
+
+# A CANDIDATE THAT NAMES A GIVEN COMMIT (scenario 5: a real checkout as the parts tree, whose HEAD is what the
+# program must be). The bytes are the common stub; only --build-info's commit= differs.
+make_candidate() { # path commit
+  local path="$1" commit="$2"
+  sed "s/^commit=.*/commit=$commit/" "$CANDIDATE" > "$path"
+  chmod +x "$path"
+  cp -f "$path" "${path%/*}/wa-term" 2>/dev/null || true
 }
 
 # THE INSTALL AS THE OLD COMMIT LEFT IT: scripts from another commit, and a record that names the old commit.
@@ -265,7 +277,8 @@ install_for() { # name -> echoes the scratch install dir, prepared with a record
   printf '%s\n' "$inst"
 }
 
-run_upgrade() { # install release-tree
+run_upgrade() { # install parts-tree [candidate]
+  local _cand="${3:-$CANDIDATE}"
   WA_TEST_PORT="$(free_port)"
   # A NODE IS ALREADY RUNNING on it, as on every machine an upgrade is asked for: upgrade.sh reads the listener's
   # pid to stop it and to compare against the pid the watchdog records, and an install with nothing listening
@@ -284,7 +297,7 @@ run_upgrade() { # install release-tree
     WA_IDLE_TIMEOUT=5 WA_UPGRADE_IDLE_POLL=1 \
     WASM_AGENT_HOME="$SCRATCH_HOME" WA_HOME_BEFORE_OVERRIDE="$SCRATCH_HOME" \
     PATH="$STUB:$PATH" \
-    bash "$2/scripts/upgrade.sh" "$CANDIDATE" 2>&1
+    bash "$2/scripts/upgrade.sh" "$_cand" 2>&1
 }
 
 # $SCRATCH_HOME was made and guarded above; nothing here adopts the caller's home.
@@ -368,6 +381,47 @@ if [ "$BEFORE_WA" = "$AFTER_WA" ]; then ok "the installed program is untouched";
 if [ "$BEFORE_DEPLOY" = "$AFTER_DEPLOY" ]; then ok "the old scripts are still whole (the install is all of one commit, even if it is the old one)"; else bad "the refused upgrade shipped some scripts anyway"; fi
 if [ ! -f "$INST3/shipped.txt" ]; then ok "and no manifest was written for an install that did not happen"; else bad "a manifest was written although the upgrade refused"; fi
 chmod 755 "$BROKEN/scripts/on-stale.sh" 2>/dev/null || true
+
+echo "--- 4. parts that are another commit's are REFUSED: refused(parts_other_commit) ---"
+OTHER="$WORK/parts-other"
+make_parts "$OTHER" other-commit "" 2222222222222222222222222222222222222222
+INST4="$(install_with_old_scripts other)"
+BEFORE4="$(sha256sum < "$INST4/wa" | awk '{print $1}')"
+OUT4="$(run_upgrade "$INST4" "$OTHER")"; RC4=$?
+printf '%s\n' "$OUT4" | sed 's/^/    /'
+case "$OUT4" in
+  *'refused(parts_other_commit: binary 1111111111111111111111111111111111111111, parts 2222222222222222222222222222222222222222)'*)
+    ok "the refusal names both commits: refused(parts_other_commit: binary X, parts Y)" ;;
+  *) bad "expected refused(parts_other_commit) naming binary and parts, got: $OUT4" ;;
+esac
+[ "$RC4" != 0 ] && ok "and the upgrade exits non-zero (rc $RC4)" || bad "a parts tree of another commit was installed"
+[ "$(sha256sum < "$INST4/wa" | awk '{print $1}')" = "$BEFORE4" ] && ok "the installed program is untouched" || bad "the refused upgrade replaced the program anyway"
+[ ! -f "$INST4/shipped.txt" ] && ok "and no manifest was written" || bad "a manifest was written for an install that never happened"
+
+echo "--- 5. a checkout whose DECLARED part is modified is REFUSED: refused(parts_dirty) ---"
+DIRTY="$WORK/parts-dirty"
+make_parts "$DIRTY" dirty-commit "" nogit
+( cd "$DIRTY" && git init -q . && git add -A \
+    && git -c user.email=row@example.invalid -c user.name='one commit row' commit -q -m 'the parts of this commit' ) \
+  || bad "the dirty scenario could not make its parts checkout"
+DHEAD="$(git -C "$DIRTY" rev-parse HEAD)"
+make_candidate "$WORK/candidate-dirty" "$DHEAD"
+printf 'an operator edit that is not in the commit\n' >> "$DIRTY/scripts/on-stale.sh"
+INST5="$(install_with_old_scripts dirty)"
+BEFORE5="$(sha256sum < "$INST5/wa" | awk '{print $1}')"
+OUT5="$(run_upgrade "$INST5" "$DIRTY" "$WORK/candidate-dirty")"; RC5=$?
+printf '%s\n' "$OUT5" | sed 's/^/    /'
+case "$OUT5" in
+  *'refused(parts_dirty)'*) ok "a modified declared part refuses the upgrade: refused(parts_dirty)" ;;
+  *) bad "expected refused(parts_dirty), got: $OUT5" ;;
+esac
+case "$OUT5" in
+  *'scripts/on-stale.sh'*) ok "and names the part that is not the commit's bytes" ;;
+  *) bad "the refusal does not name the modified part" ;;
+esac
+[ "$RC5" != 0 ] && ok "and it exits non-zero (rc $RC5)" || bad "a dirty parts tree was installed"
+[ "$(sha256sum < "$INST5/wa" | awk '{print $1}')" = "$BEFORE5" ] && ok "the installed program is untouched in this case too" || bad "the refused upgrade replaced the program"
+git -C "$DIRTY" checkout -q -- scripts/on-stale.sh 2>/dev/null || true
 
 rm -rf "$WORK"
 trap - EXIT

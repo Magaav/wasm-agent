@@ -72,6 +72,26 @@ function filesIn(root, rel) {
   }
 }
 
+function walk(root, dir) {
+  const out = [];
+  const stack = [dir];
+  while (stack.length) {
+    const cur = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(path.join(root, cur), {withFileTypes: true});
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      const rel = `${cur}/${e.name}`;
+      if (e.isDirectory()) stack.push(rel);
+      else if (e.isFile()) out.push(rel);
+    }
+  }
+  return out;
+}
+
 /** The declared set, expanded against this tree. */
 function expand(root) {
   const decl = readDeclaration(root);
@@ -121,6 +141,11 @@ function expand(root) {
       else missing.push(lib);
     }
   }
+  // THE SKILLS the node reads live in the CONFIG directory, and they are part of this commit too: a deploy installs
+  // them, so they are declared here and the manifest records them under the config scope (scripts/lib/shipped-
+  // manifest.sh's CONFIG_PREFIXES). A part the user edited is still replaced - the existing behaviour - but the
+  // stage step keeps their copy beside it and says so.
+  for (const rel of walk(root, 'skills')) out.add(rel);
   return {files: [...out].sort(), missing: [...new Set(missing)].sort()};
 }
 
