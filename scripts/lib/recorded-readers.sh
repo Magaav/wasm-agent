@@ -107,10 +107,14 @@ wa_recorded_always() {
     return 0
   fi
   local tree; tree=$(wa_recorded_tree)
-  local changed row
-  changed=$(git diff --name-only "$tree" HEAD -- 'scripts/test-*.lua' 2>/dev/null || true)
+  # ROW FILES THAT MOVED: the inventory is the OWNER's (wa_fast_row_candidates), and the diff is asked without a
+  # glob over scripts/test-* - this file must not carry a second idea of which files are rows.
+  local changed row candidates
+  changed=$(git diff --name-only "$tree" HEAD 2>/dev/null || true)
+  candidates=$(wa_fast_row_candidates 2>/dev/null || true)
   for row in $changed; do
-    [ -f "$row" ] || continue
+    [ -n "$candidates" ] || break
+    grep -qxF -- "$row" <<< "$candidates" || continue
     printf '%s\tthe record is older than this row file (tree %s), so it reads everything\n' "$row" "${tree:0:12}"
   done
   local recorded
@@ -223,7 +227,10 @@ wa_recorded_widen() {
   hits=$(wa_recorded_readers "$@") || return $?
   [ -n "$hits" ] || return 0
   local excluded candidates
-  excluded=$(sed -n 's/^\(scripts\/test-[^ #]*\.lua\).*/\1/p' scripts/fast-path.exclude 2>/dev/null)
+  # THE OWNER ANSWERS, NEVER A SECOND COPY (scripts/test-fast-rows.sh: "a second copy of the row inventory lives
+  # in ..."): wa_fast_row_skips reads scripts/fast-path.exclude, wa_fast_row_candidates reads the inventory, and
+  # this file asks both instead of parsing either.
+  excluded=$(wa_fast_row_skips 2>/dev/null | cut -f1)
   candidates=$(wa_fast_row_candidates 2>/dev/null || true)
   while IFS="$(printf '\t')" read -r row how key; do
     [ -n "$row" ] || continue
