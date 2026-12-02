@@ -210,10 +210,35 @@ function M.require(provider_id, model)
   return nil
 end
 
+-- NOW, IN SECONDS, IN ONE PLACE, and the file name and the line's `at` both come from it.
+--
+-- `host.now()` is EPOCH SECONDS as a float (rust/wa-capabilities/src/host.rs, `now`: `as_secs_f64()`), and
+-- `os.time()` is whole seconds, so neither is divided here.
+--
+-- MEASURED 02/12 on the paid route, from a published binary: every line carried `at = 1796250` and the book
+-- wrote `spend/1970-01-21.jsonl`. BOTH readers divided the clock by 1000 - `M.today` as
+-- `host.now() / 1000` and `M.record` as `floor(host.now() / 1000)` - so the node counted epoch seconds as if
+-- they were milliseconds and believed it was 21 January 1970. The rows missed it because the only reader that
+-- compares the day (`scripts/test-anthropic-api-key.lua`) built its path from `spend.today()` itself: a row
+-- that asks a clock what day it is always agrees with that clock.
+--
+-- A host that answered MILLISECONDS is caught by MAGNITUDE, not by a second convention: 10^11 seconds is the
+-- year 5138 and 10^11 milliseconds is 1973, so a value at or above the floor is a millisecond clock and is
+-- divided exactly once.
+M.MILLISECOND_FLOOR = 1e11
+function M.now_seconds()
+  local raw = host.now and host.now() or nil
+  if type(raw) ~= "number" or raw ~= raw or raw <= 0 then
+    local fallback = os.time()
+    return type(fallback) == "number" and fallback or 0
+  end
+  if raw >= M.MILLISECOND_FLOOR then return raw / 1000 end
+  return raw
+end
+
 -- A calendar day on this node's own clock.
 function M.today()
-  local seconds = (host.now and host.now() or os.time() * 1000) / 1000
-  return os.date("%Y-%m-%d", math.floor(seconds))
+  return os.date("%Y-%m-%d", math.floor(M.now_seconds()))
 end
 
 local function day_key(seconds)
@@ -270,7 +295,7 @@ function M.record(provider_id, model, usage, opts)
   if type(provider_id) ~= "string" or provider_id == "" then return nil, "no provider named" end
   if not M.can_record() then
     M.WRITE_FAILURE = { provider = provider_id, model = tostring(model), session = tostring(opts.session or ""),
-      at = math.floor(((host.now and host.now() or os.time() * 1000)) / 1000) }
+      at = math.floor(M.now_seconds()) }
     return nil, "spend_book_unwritable: this node has no append_file"
   end
   local dollars, detail = M.dollars(provider_id, model, usage)
@@ -280,7 +305,7 @@ function M.record(provider_id, model, usage, opts)
     cache_read = detail and detail.cache_read_tokens or 0, cache_write = detail and detail.cache_write_tokens or 0,
     tier = detail and detail.tier or nil, cache_ttl = M.CACHE_TTL,
     usd = dollars and round6(dollars) or nil, unpriced = (dollars == nil) or nil,
-    at = math.floor(((host.now and host.now() or os.time() * 1000)) / 1000),
+    at = math.floor(M.now_seconds()),
   }
   if not dollars then
     local function count(usage_field) return tonumber(type(usage) == "table" and usage[usage_field]) or 0 end
