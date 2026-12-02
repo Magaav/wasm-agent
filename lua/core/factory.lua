@@ -14,6 +14,11 @@
 local M = {}
 
 local json = dofile("lua/vendor/json.lua")
+-- GO -> PUBLISHED has ONE owner, and this lane reads it from there: the factory had re-implemented the measure
+-- beside lua/core/land.lua and the two had already drifted (Fable 02/12: this copy demanded
+-- `publish.state == "published"` while land treated a missing state as published). "wa land status" and this
+-- line now answer the same question the same way, by construction.
+local measure = dofile("lua/core/release_measure.lua")
 
 M.TARGETS = {
   ship = { minutes = 4, per_hour = 10 },
@@ -189,6 +194,10 @@ function M.release(data, now)
   for _, check in ipairs(type(journal.gate) == "table" and journal.gate or {}) do gate_s = gate_s + (tonumber(check.seconds) or 0) end
   local release = { measured = true, run = newest, at = tonumber(journal.created_at), gate_s = gate_s,
     commit = tostring(journal.base or ""):sub(1, 12), finished = journal.finished_at or journal.done_at }
+  -- GO -> PUBLISHED, from the ONE owner (lua/core/release_measure.lua): the number this lane's line has always
+  -- named a target for, decided exactly as "wa land status" decides it. Absent is absent - a run that published
+  -- nothing prints no number, never a zero.
+  release.published_s = measure.go_to_published(journal)
   local deploy = { measured = false }
   for _, entry in ipairs(type(journal.deploy) == "table" and journal.deploy or {}) do
     local seconds = tonumber(entry.seconds)
@@ -397,8 +406,9 @@ function M.render(report)
     deploy.seconds, tostring(deploy.node), tostring(deploy.state), t.deploy.seconds, ago(now, deploy.at))
     or string.format("deploy   not measured (target %d s)", t.deploy.seconds)
   local release = L.release or {}
-  out[#out + 1] = release.measured and string.format("release  last cut %s at %s, gate %d s (target cut->published %d min)  %s",
-    release.run, release.commit, release.gate_s, t.release.minutes, ago(now, release.at))
+  out[#out + 1] = release.measured and string.format("release  last cut %s at %s, gate %d s, go->published %s (target cut->published %d min)  %s",
+    release.run, release.commit, release.gate_s,
+    release.published_s and (release.published_s .. " s") or "not measured", t.release.minutes, ago(now, release.at))
     or string.format("release  not measured (target %d min)", t.release.minutes)
   local art = report.artifacts
   if art then
