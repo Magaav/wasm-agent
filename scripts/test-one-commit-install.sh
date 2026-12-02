@@ -49,6 +49,7 @@ WORK="$(mktemp -d /tmp/wa-onecommit-XXXXXX)"
 # THE PIDS THIS TEST STARTS, and only those: the stub node is killed by the pid the stub watchdog recorded, never
 # by a name pattern (a pkill here once took down a runner's own watcher, 21/11).
 PIDS="$WORK/pids"
+LAST_PORT=""
 : > "$PIDS"
 cleanup() {
   while read -r pid; do
@@ -280,6 +281,9 @@ install_for() { # name -> echoes the scratch install dir, prepared with a record
 run_upgrade() { # install parts-tree [candidate]
   local _cand="${3:-$CANDIDATE}"
   WA_TEST_PORT="$(free_port)"
+  # the scenario that asks /health needs the port, and run_upgrade is CALLED in $(...): a variable it sets is a
+  # variable of a subshell, so the port travels in a file.
+  printf '%s\n' "$WA_TEST_PORT" > "$WORK/last-port"
   # A NODE IS ALREADY RUNNING on it, as on every machine an upgrade is asked for: upgrade.sh reads the listener's
   # pid to stop it and to compare against the pid the watchdog records, and an install with nothing listening
   # takes a different path (start_node) that this test is not about.
@@ -295,7 +299,7 @@ run_upgrade() { # install parts-tree [candidate]
     WA_INSTALL_DIR="$1" WA_PORT="$WA_TEST_PORT" WA_SENTINEL_SCRIPTS="$WORK/no-sentinel" \
     WA_WATCHDOG=1 WA_TEST_PORT="$WA_TEST_PORT" WA_TEST_PIDS="$PIDS" \
     WA_IDLE_TIMEOUT=5 WA_UPGRADE_IDLE_POLL=1 \
-    WASM_AGENT_HOME="$SCRATCH_HOME" WA_HOME_BEFORE_OVERRIDE="$SCRATCH_HOME" \
+    WASM_AGENT_HOME="${RUN_HOME:-$SCRATCH_HOME}" WA_HOME_BEFORE_OVERRIDE="${RUN_HOME:-$SCRATCH_HOME}" \
     PATH="$STUB:$PATH" \
     bash "$2/scripts/upgrade.sh" "$_cand" 2>&1
 }
@@ -422,6 +426,57 @@ esac
 [ "$RC5" != 0 ] && ok "and it exits non-zero (rc $RC5)" || bad "a dirty parts tree was installed"
 [ "$(sha256sum < "$INST5/wa" | awk '{print $1}')" = "$BEFORE5" ] && ok "the installed program is untouched in this case too" || bad "the refused upgrade replaced the program"
 git -C "$DIRTY" checkout -q -- scripts/on-stale.sh 2>/dev/null || true
+
+echo "--- 6. TWO upgrades in a row: the second must not retire the program, the UI or the Lua tree (amend A) ---"
+INST6="$(install_with_old_scripts twice)"
+OUT6a="$(run_upgrade "$INST6" "$PARTS")"
+OUT6b="$(run_upgrade "$INST6" "$PARTS")"
+printf '%s\\n' "$OUT6b" | grep -E 'installed the parts of|removed ' | sed 's/^/    /'
+SURVIVED=0; MISSING6=""
+for f in wa wa-sentinel wa-term wa-operations-supervisor ui/index.html ui/fonts.css ui/fonts/JetBrainsMono-Regular.ttf lua-core/manifest.txt scripts/deploy.sh shipped.txt; do
+  if [ -f "$INST6/$f" ]; then SURVIVED=$((SURVIVED + 1)); else MISSING6="$MISSING6 $f"; fi
+done
+if [ "$SURVIVED" = 10 ]; then
+  ok "after the SECOND upgrade the four programs, the UI, lua-core/manifest.txt, a shipped script and the manifest are all still there (10/10)"
+else
+  bad "the second upgrade removed install parts ($SURVIVED/10 present; missing:$MISSING6): a removal set built from the declared list alone deletes the program"
+fi
+HEALTH6="$(python3 -c 'import sys,urllib.request; print(urllib.request.urlopen("http://127.0.0.1:%s/health" % sys.argv[1], timeout=3).read().decode()[:80])' "$(cat "$WORK/last-port" 2>/dev/null)" 2>/dev/null)"
+case "$HEALTH6" in *'ok'*) ok "and the node answers on its port after the second upgrade: $HEALTH6" ;; *) bad "the node did not answer after the second upgrade (port $(cat "$WORK/last-port" 2>/dev/null)): $HEALTH6" ;; esac
+echo "--- 7. the FIRST upgrade does not litter the home with copies of identical skills (amend B) ---"
+RUN_HOME="$(mktemp -d "$scratch_root/home.XXXXXX")"
+mkdir -p "$RUN_HOME/.wasm-agent/skills/one-commit"
+cp -f "$PARTS/skills/one-commit/SKILL.md" "$RUN_HOME/.wasm-agent/skills/one-commit/SKILL.md"
+INST7="$(install_with_old_scripts firstrun)"
+OUT7="$(run_upgrade "$INST7" "$PARTS")"
+KEPT7="$(find "$RUN_HOME/.wasm-agent" -name '*.kept-*' 2>/dev/null | head -3 | tr '\\n' ' ')"
+if [ -z "$KEPT7" ]; then ok "a skill byte-identical to the one being shipped is neither kept nor staged (no *.kept-* in the home)"; else bad "the first upgrade littered the home with copies of identical skills: $KEPT7"; fi
+printf 'the operator edited this skill\\n' >> "$RUN_HOME/.wasm-agent/skills/one-commit/SKILL.md"
+OUT7b="$(run_upgrade "$INST7" "$PARTS")"
+printf '%s\\n' "$OUT7b" | grep 'kept the file' | sed 's/^/    /'
+KEPT_DIR="$(find "$RUN_HOME/.wasm-agent/kept" -path '*skills/one-commit/SKILL.md' 2>/dev/null | head -1)"
+if [ -n "$KEPT_DIR" ]; then ok "an EDITED skill is kept, outside skills/: ${KEPT_DIR#$RUN_HOME/.wasm-agent/}"; else bad "an edited skill was not kept anywhere"; fi
+INSIDE="$(find "$RUN_HOME/.wasm-agent/skills" -name '*.kept-*' 2>/dev/null | head -3 | tr '\\n' ' ')"
+if [ -z "$INSIDE" ]; then ok "and nothing named *.kept-* is left inside skills/ (a skill is a directory with a SKILL.md; a copy there is carried forward by every later cp -R)"; else bad "kept copies were left inside skills/: $INSIDE"; fi
+echo "--- 8. a part the new commit no longer declares is removed, and said (amend 3) ---"
+PARTS2="$WORK/parts-v2"
+make_parts "$PARTS2" v2-commit
+python3 - "$PARTS2" <<'PYJSON'
+import json,sys,os
+root=sys.argv[1]
+p=os.path.join(root,'scripts','deploy-shipped.json')
+info=json.load(open(p))
+info['files']=[f for f in info['files'] if f != 'scripts/on-stale.sh']
+json.dump(info, open(p,'w'), indent=2)
+os.remove(os.path.join(root,'scripts','on-stale.sh'))
+PYJSON
+OUT8="$(run_upgrade "$INST6" "$PARTS2")"
+printf '%s\\n' "$OUT8" | grep -E 'removed |installed the parts of' | sed 's/^/    /'
+if [ ! -f "$INST6/scripts/on-stale.sh" ]; then ok "the script this commit no longer declares is gone from the install"; else bad "a part the new commit dropped is still on disk"; fi
+case "$OUT8" in *'removed scripts/on-stale.sh'*) ok "and the log names it: removed scripts/on-stale.sh" ;; *) bad "the removal was silent" ;; esac
+SURVIVED8=0
+for f in wa wa-term ui/index.html lua-core/manifest.txt scripts/deploy.sh; do [ -f "$INST6/$f" ] && SURVIVED8=$((SURVIVED8 + 1)); done
+[ "$SURVIVED8" = 5 ] && ok "and the removal pass kept the program, the UI, the Lua tree and the shipped scripts" || bad "the removal pass took more than the dropped script ($SURVIVED8/5)"
 
 rm -rf "$WORK"
 trap - EXIT

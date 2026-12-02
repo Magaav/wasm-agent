@@ -846,7 +846,15 @@ if [ -n "$SHIPPED_LIB" ]; then
     # ONE COMMIT IS CHECKED, NOT ASSERTED (amend 1). The parts must BE the commit the program is: a checkout at
     # another commit, or one whose declared parts are modified, would ship another commit's scripts under this
     # commit's name - the drift this mission exists for, with a manifest that says it is fine.
-    UPGRADE_PARTS_COMMIT="$(wa_shipped_parts_commit "$UPGRADE_PARTS_DIR")" || UPGRADE_PARTS_COMMIT=""
+    # IN A GIT WORK TREE GIT ANSWERS, AND A STAMP THAT DISAGREES IS REFUSED (amend SMALL, 15:46Z): a stale
+    # parts-commit.txt beside a checkout used to win, and the dirty check was then skipped with it.
+    UPGRADE_PARTS_COMMIT=""
+    _parts_commit_out="$(wa_shipped_parts_commit "$UPGRADE_PARTS_DIR")"; _parts_commit_rc=$?
+    case "$_parts_commit_rc" in
+      0) UPGRADE_PARTS_COMMIT="$_parts_commit_out" ;;
+      2) say "refused(parts_stamp_conflict: git $(printf '%s' "$_parts_commit_out" | head -1), stamp $(printf '%s' "$_parts_commit_out" | tail -1)): $UPGRADE_PARTS_DIR is a checkout whose parts-commit.txt names another commit - one of the two is stale, and which bytes these are cannot be told. Remove the stamp, or use a bundle. Nothing was installed."; exit 2 ;;
+      *) UPGRADE_PARTS_COMMIT="" ;;
+    esac
     UPGRADE_BINARY_COMMIT="$(wa_build_info "$NEW" 2>/dev/null | sed -n 's/^commit=//p' | head -1 | tr -d '[:space:]')"
     # A REUSED BUILD is restamped with the commit being installed (install-record.sh, WA_ANCESTRY_REUSED): the
     # commit of the parts is then that one, not the older stamp the bytes carry.
@@ -883,14 +891,20 @@ if [ -n "$SHIPPED_LIB" ]; then
   fi
 fi
 install_parts() {
-  # RENAMES ONLY FROM HERE (amend 2), then the removals this commit implies (amend 3), then the manifest - which is
-  # written from the bytes the install actually holds. A rename that still fails writes the TRUTH: the program's
-  # commit, and every part whose bytes are another commit's, named.
-  local _parts_out="" _commit="${COMMIT:-}"
+  # RENAMES ONLY FROM HERE (amend 2), then the manifest, then the removals this commit implies (amend 3) - computed
+  # as (the PREVIOUS manifest's install rels) minus (the NEW manifest's install rels), because the manifest is the one
+  # owner of what this commit's install contains (amend A, 15:46Z: a keep-list built from the declared set alone
+  # deleted the programs, the UI and the Lua tree on the second upgrade). A rename that still fails writes the
+  # TRUTH: the program's commit, and every part whose bytes are another commit's, named.
+  local _parts_out="" _commit="${COMMIT:-}" _prev_rels=""
   [ -n "$SHIPPED_LIB" ] || return 0
   [ -n "$UPGRADE_PARTS_DIR" ] || return 0
   [ -n "$_commit" ] || _commit="$(wa_build_info "$INSTALL_DIR/${EXE:-wa}" 2>/dev/null | sed -n 's/^commit=//p' | head -1 | tr -d '[:space:]')"
   [ -n "$_commit" ] || _commit="${SOURCE_COMMIT:-unknown}"
+  # WHAT THE INSTALL HELD BEFORE THIS RUN, captured before a single rename: the removal set is this minus the new
+  # manifest, and it is read from the manifest, never from a list of declared files.
+  _prev_rels="$INSTALL_DIR/.parts-prev.$$"
+  wa_shipped_manifest_rels "$INSTALL_DIR" install > "$_prev_rels" 2>/dev/null || : > "$_prev_rels"
   if [ -n "$UPGRADE_STAGE" ] && [ -f "$UPGRADE_STAGE" ]; then
     if _parts_out="$(wa_shipped_promote_parts "$INSTALL_DIR" "$HOME_DIR" "$UPGRADE_STAGE" 2>&1)"; then
       [ -z "$_parts_out" ] || printf '%s\n' "$_parts_out" | sed 's/^/deploy: /'
@@ -899,15 +913,20 @@ install_parts() {
       say "node upgraded, but a part could not be renamed into place, so this install is NOT one commit"
       WA_SHIPPED_TRUTH=1 wa_shipped_manifest_write "$UPGRADE_PARTS_DIR" "$INSTALL_DIR" "$HOME_DIR" "$_commit" "$SHIPPED_NODE" "$UPGRADE_PARTS_UI" >/dev/null 2>&1 || true
       cleanup_stage
+      rm -f "$_prev_rels"
       return 1
     fi
   fi
-  wa_shipped_retire_parts "$INSTALL_DIR" "$UPGRADE_PARTS_DIR" "$SHIPPED_NODE" 2>&1 | sed 's/^/deploy: /'
   if ! _parts_out="$(wa_shipped_manifest_write "$UPGRADE_PARTS_DIR" "$INSTALL_DIR" "$HOME_DIR" "$_commit" "$SHIPPED_NODE" "$UPGRADE_PARTS_UI" 2>&1)"; then
     say "node upgraded, but the parts recorded are not the ones $_commit declares, so the install is NOT one commit: $_parts_out"
     cleanup_stage
+    rm -f "$_prev_rels"
     return 1
   fi
+  # THE REMOVALS, AFTER the new manifest exists: a file the new manifest does not name is a file this commit does not
+  # install. A part it names - a program, a UI file, lua-core/manifest.txt - is never touched.
+  wa_shipped_retire_parts "$INSTALL_DIR" "$_prev_rels" 2>&1 | sed 's/^/deploy: /'
+  rm -f "$_prev_rels"
   say "installed the parts of $_commit beside the program: $(wa_shipped_commit "$INSTALL_DIR")"
   return 0
 }

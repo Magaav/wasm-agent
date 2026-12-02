@@ -119,13 +119,25 @@ wa_shipped_unusable_parts() { # <parts tree> <node bin>
 # <parts-tree> -> the commit the parts tree IS (amend 1): the stamp a release bundle carries, or a checkout's HEAD.
 # Exit 1 when it can say neither: a directory of files that cannot name its commit cannot be shipping that commit.
 wa_shipped_parts_commit() {
-  local parts="${1:?parts tree}" stamp
+  local parts="${1:?parts tree}" stamp git_head
+  # IN A GIT WORK TREE, GIT ANSWERS (amend SMALL, 15:46Z): a stale parts-commit.txt beside a checkout used to win and
+  # thereby skip the dirty check too. A stamp that disagrees with HEAD is refused, not believed.
+  if git -C "$parts" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git_head="$(git -C "$parts" rev-parse HEAD 2>/dev/null)"
+    [ -n "$git_head" ] || return 1
+    if [ -f "$parts/$WA_SHIPPED_STAMP" ]; then
+      stamp="$(head -1 "$parts/$WA_SHIPPED_STAMP" 2>/dev/null | tr -d '[:space:]')"
+      if [ -n "$stamp" ] && [ "$stamp" != "$git_head" ]; then
+        printf '%s\n%s\n' "$git_head" "$stamp"
+        return 2
+      fi
+    fi
+    printf '%s\n' "$git_head"
+    return 0
+  fi
   if [ -f "$parts/$WA_SHIPPED_STAMP" ]; then
     stamp="$(head -1 "$parts/$WA_SHIPPED_STAMP" 2>/dev/null | tr -d '[:space:]')"
     [ -n "$stamp" ] && { printf '%s\n' "$stamp"; return 0; }
-  fi
-  if git -C "$parts" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    git -C "$parts" rev-parse HEAD 2>/dev/null && return 0
   fi
   return 1
 }
@@ -134,8 +146,9 @@ wa_shipped_parts_commit() {
 # carries no .git and cannot be dirty: its stamp plus the verified download are its root of trust, so it answers
 # nothing here (and wa_shipped_walk of a bundle's own digests is what verify-install does later).
 wa_shipped_parts_dirty() {
-  local parts="${1:?parts tree}" nodebin="${2:-node}" rel scope
-  [ -f "$parts/$WA_SHIPPED_STAMP" ] && return 0
+  local parts="${1:?parts tree}" nodebin="${2:-node}" rel scope path
+  # WHICH SOURCE OF TRUTH: git when the parts are a checkout (a stamp cannot see an edit); the stamp only for a
+  # bundle, which carries no .git and was verified on download.
   git -C "$parts" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
   wa_shipped_declared "$parts" "$nodebin" 2>/dev/null | while IFS=$'\t' read -r rel scope; do
     [ -n "$rel" ] || continue
@@ -165,8 +178,19 @@ wa_shipped_stage_parts() { # <parts tree> <install> <config> <node bin> <ui file
     if [ "$scope" = config ] && [ -f "$dst" ]; then
       _was="$(wa_shipped_part_state "$install" config "$rel" 2>/dev/null | awk '{print $1}')"
       _now="$(sha256sum < "$dst" 2>/dev/null | awk '{print $1}')"
+      _src="$(_wa_shipped_digest "$src")"
+      # IDENTICAL TO THE ONE BEING SHIPPED is neither kept nor staged (amend B, 15:46Z): on a FIRST upgrade there is
+      # no previous manifest, and keeping every skill file in the home would litter it with copies of bytes that are
+      # already right. Nothing to do, nothing to say.
+      if [ -n "$_src" ] && [ "$_now" = "$_src" ]; then
+        continue
+      fi
       if [ -z "$_was" ] || [ "$_was" != "$_now" ]; then
-        _kept="$dst.kept-$(date -u +%Y%m%dT%H%M%SZ)"
+        # THE OPERATOR'S COPY GOES OUTSIDE skills/ (amend B): a skill is a directory with a SKILL.md
+        # (lua/core/skills.lua:8,132), and a `*.kept-*` file left inside one is copied forward by every later
+        # `cp -R` of that skill and shipped by anything that packages the directory.
+        _kept="$config/kept/$(date -u +%Y%m%dT%H%M%SZ)/$rel"
+        mkdir -p "$(dirname "$_kept")" || { rm -f "$staged"; printf 'cannot keep the operator copy of %s\n' "$rel" >&2; return 1; }
         cp -p "$dst" "$_kept" 2>/dev/null || { rm -f "$staged"; printf 'cannot keep the operator copy of %s\n' "$rel" >&2; return 1; }
         printf 'kept the file this install found at %s (its bytes were not the ones the last install shipped): %s\n' "$rel" "$_kept" >&2
       fi
@@ -208,11 +232,17 @@ wa_shipped_promote_parts() { # <install> <config> <stage file>
 
 # <install> <parts-tree> <node-bin> -> REMOVALS (amend 3): a part the previous manifest lists (install scope only)
 # and this commit no longer declares is removed, and said. Never a config-scope path: a home is the operator's.
-wa_shipped_retire_parts() { # <install> <parts tree> <node bin>
-  local install="${1:?install}" parts="${2:?parts tree}" nodebin="${3:-node}" rel keep=0 path
+wa_shipped_retire_parts() { # <install> <previous-rels-file>
+  # A REMOVAL IS (what the previous install held) MINUS (what THIS commit's install holds), by construction.
+  # The keep set is the NEW MANIFEST - the one owner of "what this commit's install contains" - and never the
+  # declared list alone: a program, a UI file and lua-core/manifest.txt are parts of the install that the
+  # declaration does not name, so a keep-list built from it deleted wa, wa-sentinel, wa-term, the supervisor, the
+  # UI and the Lua tree on the SECOND upgrade of any install (found by Fable reading this function, 15:46Z; the
+  # row now upgrades twice in a row and checks every one of them).
+  local install="${1:?install}" prev="${2:?previous rels file}" rel keep=0 path
   local -a keep_rels=()
-  while IFS= read -r rel; do [ -n "$rel" ] && keep_rels+=("$rel"); done \
-    < <(wa_shipped_declared "$parts" "$nodebin" 2>/dev/null | awk -F'\t' '$2 != "config" { print $1 }')
+  while IFS= read -r rel; do [ -n "$rel" ] && keep_rels+=("$rel"); done     < <(wa_shipped_manifest_rels "$install" install)
+  [ -f "$prev" ] || return 0
   while IFS= read -r rel; do
     [ -n "$rel" ] || continue
     keep=0
@@ -220,7 +250,7 @@ wa_shipped_retire_parts() { # <install> <parts tree> <node bin>
     [ "$keep" = 1 ] && continue
     [ -f "$install/$rel" ] || continue
     rm -f "$install/$rel" && printf 'removed %s (this commit no longer ships it)\n' "$rel" >&2
-  done < <(wa_shipped_manifest_rels "$install" install)
+  done < "$prev"
   return 0
 }
 
