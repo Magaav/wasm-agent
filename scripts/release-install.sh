@@ -150,12 +150,30 @@ for _asset in $(wa_node_bundle_members "$DIR" "$TRIPLE" "$SOURCE_SHORT"); do
 done
 unset _asset _runtime
 
+# THE PARTS OF THIS COMMIT ON A TREE-LESS NODE (mission an-install-is-one-commit, amend 1). A release directory
+# carries assets and, when the cut bundles them, the commit's declared parts under parts/ with a
+# parts-commit.txt stamp - the stamp is what tells upgrade.sh which commit the files are, since a bundle has no
+# .git. Without them an upgrade here can only install the PROGRAM and leave another commit's scripts beside it,
+# which is the split measured on avell 02/12, so it refuses by name instead of doing it quietly.
+# FOLLOW-UP before any other node updates: the cut (scripts/publish-node-binaries.sh) must write parts/ and
+# parts-commit.txt into the release directory. This script already reads them; nothing else has to change.
+PARTS_DIR=""
+for _parts in "$DIR/parts" "$DIR"; do
+  if [ -f "$_parts/scripts/deploy-shipped.json" ] && [ -f "$_parts/parts-commit.txt" ]; then PARTS_DIR="$_parts"; break; fi
+done
+if [ -z "$PARTS_DIR" ] && [ "${WA_UPGRADE_PARTS_KEPT:-0}" != "1" ]; then
+  fail "release_parts_missing: $DIR carries no parts/ (scripts/deploy-shipped.json + parts-commit.txt), so this upgrade could install the program and leave another commit's scripts beside it - the split this mission exists to stop, and one no verifier could see before this change. The cut must bundle the commit's declared parts (scripts/publish-node-binaries.sh: parts/ + parts-commit.txt) before a tree-less node updates. Say WA_UPGRADE_PARTS_KEPT=1 to accept a program-only install, and verify-install will name every part that is another commit's."
+fi
+[ -z "$PARTS_DIR" ] || say "parts of $SOURCE_COMMIT: $PARTS_DIR (bundled with this release)"
+PARTS_ENV=()
+[ -z "$PARTS_DIR" ] || PARTS_ENV=(WA_UPGRADE_PARTS_DIR="$PARTS_DIR")
+
 say "upgrading: bash scripts/upgrade.sh $CANDIDATE --release $DIR"
 # THE TWO FACTS THE INSTALLER CANNOT COMPUTE ON A TREE-LESS NODE, handed to the one place that judges a cover
 # (scripts/upgrade.sh: release_cover_lua_unknown / _unrecorded / _mismatch). WA_UPGRADE_REQUESTED_COMMIT is the
 # commit this node is being moved TO; WA_RELEASE_LUA_INPUTS is that commit's Lua-tree digest, from the caller
 # that has the tree.
-if ! WA_UPGRADE_REQUESTED_COMMIT="$COMMIT" WA_RELEASE_LUA_INPUTS="$LUA_INPUTS" \
+if ! env WA_UPGRADE_REQUESTED_COMMIT="$COMMIT" WA_RELEASE_LUA_INPUTS="$LUA_INPUTS" "${PARTS_ENV[@]+${PARTS_ENV[@]}}" \
      bash "$UPGRADE" "$CANDIDATE" --release "$DIR"; then
   fail "upgrade_refused: scripts/upgrade.sh did not install $SHORT; it puts the previous bytes back itself, so this node is where it was. Its own words are above."
 fi

@@ -3102,6 +3102,14 @@ gate_run bash scripts/test-deploy-record.sh
 # next deploy compares is the digest of commit=.
 gate_run bash scripts/test-deploy-luafast-record.sh
 gate_run bash scripts/test-deploy-self-ship.sh
+# AN INSTALL IS ONE COMMIT (mission an-install-is-one-commit, 02/12). `wa update` (upgrade.sh) shipped the program,
+# the Lua tree, the UI and the skills and NO script at all, so installed.txt named the new commit while the install
+# kept the previous commit's scripts - measured on avell 02/12, and an update could not clear it because the copy
+# beside the binary was the only deploy.sh a deploy could find. This row runs the REAL upgrade.sh against a scratch
+# install and a scratch PARTS TREE: an install whose scripts are old ends up with the parts tree's bytes and an
+# <install>/shipped.txt naming that commit; verify-install judges it with NO CHECKOUT (and gives the same rows with
+# one); and a part that cannot be read refuses the whole upgrade with the install byte-identical and no manifest.
+gate_run bash scripts/test-one-commit-install.sh | grep 'an install is one commit: ok'
 # The install-time re-check of the canonical runtime binding (review of 18/11, item 9). It was written and
 # then named by no harness - so the defect it pins could come back with every gate green - and the orphan
 # ledger did not see it either, because it only looked at .mjs/.cjs/.js test scripts. Both halves are here
