@@ -88,7 +88,7 @@ end
 -- The unit scope answers first: `--user` names the MainPID, the system manager has nothing.
 local function user_unit(pid, options)
   options = options or {}
-  options.exec = function(command)
+  options.exec = options.exec or function(command)
     if tostring(command):find('--user', 1, true) then
       return '{"code":0,"stdout":"' .. tostring(pid) .. '","stderr":""}'
     end

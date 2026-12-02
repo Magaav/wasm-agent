@@ -187,22 +187,30 @@ row_deploy_foreign_port() {
   local port="$((22000 + (($$ + 13) % 20000)))"
   printf 'commit=unknown\nvia=fixture\n' > "$INST/installed.txt"
   printf '#!/bin/sh\nexit 0\n' > "$INST/wa"; chmod +x "$INST/wa"
+  # A source tree that IS origin/main and clean, so the deploy's own "quiet canonical tree" gate passes at once
+  # and the row judges the PORT gate. Nothing here is the operator's checkout.
+  mkdir -p "$WORK/tree"
+  cp -a "$ROOT/scripts" "$ROOT/lua" "$WORK/tree/" 2>/dev/null || true
+  git -C "$WORK/tree" init -q -b main
+  git -C "$WORK/tree" add -A >/dev/null 2>&1; git -C "$WORK/tree" -c user.name=fixture -c user.email=fixture@example.invalid commit -q --allow-empty -m fixture
+  git -C "$WORK/tree" update-ref refs/remotes/origin/main HEAD
+  git -C "$WORK/tree" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
   sleep 300 & local foreign=$!
   cat > "$BIN/ss" <<SH
 #!/bin/sh
 printf 'LISTEN 0 4096 127.0.0.1:$port 0.0.0.0:* users:((\"wa\",pid=$foreign,fd=3))\\n'
 SH
-  cat > "$BIN/wa-sentinel" <<'SH'
+  cat > "$INST/wa-sentinel" <<'SH'
 #!/bin/sh
 echo "sentinel: up"
 SH
-  chmod +x "$BIN/ss" "$BIN/wa-sentinel"
+  chmod +x "$BIN/ss" "$INST/wa-sentinel"
   mkdir -p "$WORK/proc/$foreign"
   printf '/opt/another-install/wa\n' > "$WORK/proc/$foreign/exe"
   local log
   log="$(env HOME="$HOME_DIR" WASM_AGENT_HOME="$HOME_DIR" WA_INSTALL_DIR="$INST" WA_PORT="$port" \
-    WA_DEPLOY_ROOT="$ROOT" WA_PROC_ROOT="$WORK/proc" WA_SERVICE_PID=0 WA_SERVICE_UNIT_FILE="$WORK/no-such.service" \
-    PATH="$BIN:$PATH" timeout 300 bash "$ROOT/scripts/deploy.sh" --reason "row: a foreign port holder" 2>&1)"
+    WA_DEPLOY_ROOT="$WORK/tree" WA_DEPLOY_TREE_WAIT=10 WA_PROC_ROOT="$WORK/proc" WA_SERVICE_PID=0 WA_SERVICE_UNIT_FILE="$WORK/no-such.service" \
+    PATH="$BIN:$PATH" timeout 90 bash "$ROOT/scripts/deploy.sh" --reason "row: a foreign port holder" 2>&1)"
   kill "$foreign" 2>/dev/null
   has "$log" 'two installs, one port' "a listener from another install is refused as two installs, one port"
   hasnt "$log" 'the node this deploy will restart' "and the port holder is not called the node this deploy will restart"
@@ -216,22 +224,30 @@ row_deploy_unnamed_holder() {
   local port="$((24000 + (($$ + 17) % 20000)))"
   printf 'commit=unknown\nvia=fixture\n' > "$INST/installed.txt"
   printf '#!/bin/sh\nexit 0\n' > "$INST/wa"; chmod +x "$INST/wa"
+  # A source tree that IS origin/main and clean, so the deploy's own "quiet canonical tree" gate passes at once
+  # and the row judges the PORT gate. Nothing here is the operator's checkout.
+  mkdir -p "$WORK/tree"
+  cp -a "$ROOT/scripts" "$ROOT/lua" "$WORK/tree/" 2>/dev/null || true
+  git -C "$WORK/tree" init -q -b main
+  git -C "$WORK/tree" add -A >/dev/null 2>&1; git -C "$WORK/tree" -c user.name=fixture -c user.email=fixture@example.invalid commit -q --allow-empty -m fixture
+  git -C "$WORK/tree" update-ref refs/remotes/origin/main HEAD
+  git -C "$WORK/tree" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
   sleep 300 & local holder=$!
   cat > "$BIN/ss" <<SH
 #!/bin/sh
 printf 'LISTEN 0 4096 127.0.0.1:$port 0.0.0.0:* users:((\"wa\",pid=$holder,fd=3))\\n'
 SH
-  cat > "$BIN/wa-sentinel" <<'SH'
+  cat > "$INST/wa-sentinel" <<'SH'
 #!/bin/sh
 echo "sentinel: up"
 SH
-  chmod +x "$BIN/ss" "$BIN/wa-sentinel"
+  chmod +x "$BIN/ss" "$INST/wa-sentinel"
   mkdir -p "$WORK/proc/$holder"
   printf '%s/wa\n' "$INST" > "$WORK/proc/$holder/exe"
   local log
   log="$(env HOME="$HOME_DIR" WASM_AGENT_HOME="$HOME_DIR" WA_INSTALL_DIR="$INST" WA_PORT="$port" \
-    WA_DEPLOY_ROOT="$ROOT" WA_PROC_ROOT="$WORK/proc" WA_SERVICE_PID=0 WA_SERVICE_UNIT_FILE="$WORK/no-such.service" \
-    PATH="$BIN:$PATH" timeout 300 bash "$ROOT/scripts/deploy.sh" --reason "row: an unnamed holder" 2>&1)"
+    WA_DEPLOY_ROOT="$WORK/tree" WA_DEPLOY_TREE_WAIT=10 WA_PROC_ROOT="$WORK/proc" WA_SERVICE_PID=0 WA_SERVICE_UNIT_FILE="$WORK/no-such.service" \
+    PATH="$BIN:$PATH" timeout 90 bash "$ROOT/scripts/deploy.sh" --reason "row: an unnamed holder" 2>&1)"
   kill "$holder" 2>/dev/null
   has "$log" 'nothing names it' "a port holder nothing names is said, not called the node"
   has "$log" 'no unit runs this node' "with the reason: no unit, and no serve.pid naming it"

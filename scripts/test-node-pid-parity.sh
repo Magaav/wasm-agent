@@ -51,6 +51,9 @@ trap 'rm -rf "$WORK"' EXIT
 INST="$WORK/install"; HOME_DIR="$WORK/home"; BIN="$WORK/bin"
 mkdir -p "$INST" "$HOME_DIR" "$BIN" || exit 2
 printf '#!/bin/sh\nexit 0\n' > "$INST/wa"; chmod +x "$INST/wa"
+# A PORT NOTHING LISTENS ON: with the fixtures' fake ss silent, the real /proc scan runs next, and a
+# fixture that used the node's own port would read THIS machine's node into the comparison.
+PORT=$((30000 + ($$ % 20000)))
 
 # The machine's own answer, stated: one fake systemctl per fixture.
 fake_systemctl() { # <user-scope: 1|0> <loadstate> <mainpid>
@@ -72,7 +75,7 @@ SH
 }
 fake_ss() { # <pid|empty>
   printf '#!/bin/sh\n' > "$BIN/ss"
-  if [ -n "${1:-}" ]; then printf 'echo %s\n' "'LISTEN 0 4096 127.0.0.1:8799 0.0.0.0:* users:((\"wa\",pid=$1,fd=3))'" >> "$BIN/ss"
+  if [ -n "${1:-}" ]; then printf 'echo %s\n' "'LISTEN 0 4096 127.0.0.1:$PORT 0.0.0.0:* users:((\"wa\",pid=$1,fd=3))'" >> "$BIN/ss"
   else printf 'exit 0\n' >> "$BIN/ss"; fi
   chmod +x "$BIN/ss"
 }
@@ -88,16 +91,16 @@ return 0
 LUA
 
 answer_shell() { # -> "<pid|none>	<source>"
-  env HOME="$HOME_DIR" WASM_AGENT_HOME="$HOME_DIR" WA_INSTALL_DIR="$INST" WA_PORT=8799 WA_SERVICE_UNIT=wa-serve.service \
+  env HOME="$HOME_DIR" WASM_AGENT_HOME="$HOME_DIR" WA_INSTALL_DIR="$INST" WA_PORT=$PORT WA_SERVICE_UNIT=wa-serve.service \
     PATH="$BIN:$PATH" bash -c '. "$1/scripts/lib/service-target.sh"; wa_read_node_pid; printf "%s\t%s\n" "${WA_NODE_PID:-none}" "$WA_NODE_PID_SOURCE"' _ "$ROOT" 2>/dev/null
 }
 answer_lua() {
-  env HOME="$HOME_DIR" WASM_AGENT_HOME="$HOME_DIR" WA_INSTALL_DIR="$INST" WA_PORT=8799 WASM_AGENT_PORT=8799 \
+  env HOME="$HOME_DIR" WASM_AGENT_HOME="$HOME_DIR" WA_INSTALL_DIR="$INST" WA_PORT=$PORT WASM_AGENT_PORT=$PORT \
     WA_SERVICE_UNIT=wa-serve.service WASM_AGENT_LUA_ROOT="$ROOT" WA_SCRIPT="$WORK/answer.lua" PATH="$BIN:$PATH" \
     "$NODE" --db "$WORK/p.db" 2>/dev/null | tail -1
 }
 answer_rust() {
-  env HOME="$HOME_DIR" WASM_AGENT_HOME="$HOME_DIR" WA_INSTALL_DIR="$INST" WA_PORT=8799 WASM_AGENT_PORT=8799 \
+  env HOME="$HOME_DIR" WASM_AGENT_HOME="$HOME_DIR" WA_INSTALL_DIR="$INST" WA_PORT=$PORT WASM_AGENT_PORT=$PORT \
     WA_SERVICE_UNIT=wa-serve.service PATH="$BIN:$PATH" "$SENTINEL" which-pid 2>/dev/null | tail -1
 }
 
@@ -115,11 +118,11 @@ run_machine() { # <name> <expected answer for shell+sentinel> <expected answer f
 
 echo "== 1. a unit loaded in the user scope"
 fake_systemctl 1 loaded 4242; fake_ss ""
-run_machine "user-scope unit" "$'4242\tunit'" "$'4242\tunit'"
+run_machine "user-scope unit" $'4242\tunit' $'4242\tunit'
 
 echo "== 2. a unit loaded in the system scope"
 fake_systemctl 0 loaded 4242; fake_ss ""
-run_machine "system-scope unit" "$'4242\tunit'" "$'4242\tunit'"
+run_machine "system-scope unit" $'4242\tunit' $'4242\tunit'
 
 echo "== 3. the unit inactive, a live pid file"
 sleep 300 & LIVE=$!
@@ -137,7 +140,7 @@ run_machine "no file, held port" "$LIVE"$'\t'"port" "none"$'\t'"none"
 
 echo "== 6. nothing at all"
 rm -f "$INST/serve.pid"; fake_systemctl 1 not-found 0; fake_ss ""
-run_machine "nothing" "$'none\tnone'" "$'none\tnone'"
+run_machine "nothing" $'none\tnone' $'none\tnone'
 kill "$LIVE" 2>/dev/null
 
 if [ "$FAILS" -gt 0 ]; then echo "node-pid parity FAILED ($FAILS of $RAN checks)"; exit 1; fi

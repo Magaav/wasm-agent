@@ -228,7 +228,16 @@ function M.node_pid(options)
       local recorded = tonumber(text:match('%d+'))
       if recorded and recorded > 0 and recorded ~= mine then
         -- A pid file outlives its process (deploy.sh says so); liveness decides, never the file.
-        local alive = options.alive and options.alive(recorded) or pcall(read_file, '/proc/' .. tostring(recorded) .. '/cmdline')
+        -- `pcall` ALONE IS NOT LIVENESS (02/12): host.read_file answers nil for a path that is not there instead of
+        -- raising, so pcall returned true for a pid with no /proc entry and a stale file read as a supervisor. The
+        -- answer must be a non-empty cmdline, and a seam that raises (the rows) still counts as "not there".
+        local alive
+        if options.alive then
+          alive = options.alive(recorded) and true or false
+        else
+          local ok, text = pcall(read_file, '/proc/' .. tostring(recorded) .. '/cmdline')
+          alive = (ok and text ~= nil and text ~= '') and true or false
+        end
         if alive then return { pid = recorded, source = 'file', path = path } end
       end
     end
@@ -279,8 +288,7 @@ function M.run(argv, options)
     -- REFUSED BY NAME, and the verb still runs: the name is unusable, so nothing was asked of systemd and no
     -- command line was built from it. Saying it is the whole point - a silent fallback would hide a typo in
     -- WA_SERVICE_UNIT behind "no supervisor found".
-    io.stderr:write('services: ' .. served.refused .. '
-')
+    io.stderr:write('services: ' .. served.refused .. '\n')
     served = nil
   end
   if served then
