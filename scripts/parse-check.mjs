@@ -147,11 +147,24 @@ export function changedFiles(repo, base, ref) {
   return String(r.stdout || '').split('\0').filter(Boolean);
 }
 
-// THE WHOLE ANSWER: {ok, base_unknown, failures, unavailable, checked, parsers, seconds}.
+// The symlinks of a tree, read once: a mode of 120000 is a link, and its blob is the path it points at.
+function symlinkPaths(repo, ref) {
+  const links = new Set();
+  const r = spawnSync('git', ['-C', repo, 'ls-tree', '-r', '-z', '--full-tree', ref], {encoding: 'utf8', maxBuffer: MAX_BUFFER});
+  if (r.status !== 0) return links;
+  for (const entry of String(r.stdout || '').split('\0')) {
+    const tab = entry.indexOf('\t');
+    if (tab < 0) continue;
+    if (entry.slice(0, tab).split(' ')[0] === '120000') links.add(entry.slice(tab + 1));
+  }
+  return links;
+}
+
+// THE WHOLE ANSWER: {ok, base_unknown, failures, unavailable, checked, parsers, skipped, seconds}.
 // `files` lets a caller (a test) hand in a set it already knows; every real caller names a repo, a base and a ref.
 export function parseChanged({repo = process.cwd(), base = 'origin/main', ref, files = null} = {}) {
   const started = Date.now();
-  const result = {ok: true, base_unknown: false, failures: [], unavailable: [], checked: [], parsers: [], seconds: 0};
+  const result = {ok: true, base_unknown: false, failures: [], unavailable: [], checked: [], parsers: [], skipped: [], seconds: 0};
   if (!ref) throw new Error('parse-check: no ref to parse (pass ref, or --ref <branch> on the command line)');
   const list = files || changedFiles(repo, base, ref);
   if (!list) {
@@ -160,7 +173,10 @@ export function parseChanged({repo = process.cwd(), base = 'origin/main', ref, f
     result.seconds = elapsed(started);
     return result;
   }
-  const judged = list.filter(rel => extOf(rel));
+  // A SYMLINK IS NOT SOURCE: git keeps a link's target as its blob, so "parsing" one would judge a path string.
+  const links = symlinkPaths(repo, ref);
+  const judged = list.filter(rel => extOf(rel) && !links.has(rel));
+  result.skipped = list.filter(rel => extOf(rel) && links.has(rel));
   if (!judged.length) {
     result.seconds = elapsed(started);
     return result;
@@ -228,7 +244,8 @@ function cli() {
     for (const u of result.unavailable) console.log(`no_parser: ${u.file}: ${u.language} is not on this node`);
     if (result.ok) {
       console.log(`parse-check ok: ${result.checked.length} added or modified file(s) of ${options.base}...${options.ref} parse`
-        + (result.parsers.length ? ` (${result.parsers.join(', ')})` : '') + ` in ${result.seconds} s`);
+        + (result.parsers.length ? ` (${result.parsers.join(', ')})` : '') + ` in ${result.seconds} s`
+        + (result.skipped.length ? `; ${result.skipped.length} symlink(s) not judged, their blob is a path` : ''));
     }
   }
   process.exitCode = result.base_unknown ? 76 : result.failures.length ? 1 : result.unavailable.length ? 75 : 0;
