@@ -163,7 +163,13 @@ out=$(run none); rc=$?
 ok
 [ "$(jq -r '.ok' "$json")" = false ] || fail "a run that judged nothing is recorded green: $(cat "$json")"
 ok
-jq -r '.why' "$json" | grep -q 'no result file' || fail "the refusal is not named: $(cat "$json")"
+# THE RECORD NAMES WHY, IN THE ONE FORMAT THE GUARD AND THE STATUS LINE READ (mission
+# health-verdict-has-one-owner, 02/12): verdict + reason, not a `why` nobody else writes.
+[ "$(jq -r '.verdict' "$json")" = 'not judged' ] || fail "a run that judged nothing is not recorded as not judged: $(cat "$json")"
+ok
+[ "$(jq -r '.not_judged_because' "$json")" = no_result ] || fail "the refusal is not named: $(cat "$json")"
+ok
+jq -r '.reason' "$json" | grep -q 'no result file' || fail "the refusal says no result file: $(cat "$json")"
 ok
 
 # ---- 4. refused by name when it cannot even start ---------------------------------------------------

@@ -107,7 +107,19 @@ while true; do
   OPEN_NOTE=$(wa_health_open_note "$N")
   if [ -n "$OPEN_NOTE" ]; then echo "$(date -u +%H:%MZ) orch(health): $OPEN_NOTE" >> $H; fi
   TIP_SHA="$N"; TIP_STARTED=$(date +%s)
-  if [ "$N" = "$(cat $M/_orch/health-last 2>/dev/null)" ]; then sleep 300; continue; fi
+  if [ "$N" = "$(cat $M/_orch/health-last 2>/dev/null)" ]; then
+    # A TIP LEFT "NOT JUDGED: STOPPED" IS MEASURED AGAIN ONCE (amendment 02/12 12:46Z): a run stopped by a unit
+    # restart or a newer run judged nothing about main, and "the next landing happens to come" is not an answer.
+    # Once, named, and never in a loop - a tip that stops twice waits for a hand. "environment" is a hand's job
+    # and is never retried here (it already has its item and its line).
+    if jq -e '.verdict == "not judged" and .not_judged_because == "stopped"' "$M/main-health.json" >/dev/null 2>&1 \
+       && [ ! -f "$M/_orch/health-retried-${N:0:8}" ]; then
+      : > "$M/_orch/health-retried-${N:0:8}"
+      echo "$(date -u +%H:%MZ) orch(health): re-measuring ${N:0:8} once: the last run was stopped, so nothing judged it" >> $H
+    else
+      sleep 300; continue
+    fi
+  fi
   # A COLD STAGE NEEDS MORE THAN THE DEFAULT BOUND (28/11: every tip NOT GRADED while c1fcda27 WAS published).
   # MEASURED: the release resolver, asked for a tip whose bundle is on GitHub, stops its digest scan at
   # WA_NODE_RELEASE_DIGEST_SECONDS and answers "no release" - and the default is 20 s. The SAME call with 60 s
@@ -180,6 +192,16 @@ while true; do
     sleep 300; continue
   fi
   S=$(jq -r .sha $M/main-health.json); echo $S > $M/_orch/health-last
+  # A RECORD THAT IS NOT A JUDGEMENT IS NOT MAIN RED (mission health-verdict-has-one-owner, 02/12). An environment
+  # break, a stopped run or a lost binary writes `verdict: "not judged"` with its reason; rerunning ITS rows one at a
+  # time is exactly the two hours of 02/12 (511 rows, every one excused). One line, no loop, and the tip stays open.
+  V=$(jq -r '.verdict // ""' $M/main-health.json)
+  if [ "$V" = "not judged" ]; then
+    rm -f "$M/_orch/health-open"
+    echo "$(date -u +%H:%MZ) orch(health): ${S:0:8} NOT JUDGED: $(jq -r '.reason // "no reason recorded"' $M/main-health.json | cut -c1-200) (no row is rerun: this is not a verdict about main)" >> $H
+    TIP_STARTED=0
+    sleep 300; continue
+  fi
   R=$(jq -r '.failed[]?.row' $M/main-health.json | sort -u)
   STILL=""; for r in $R; do
     case "$KNOWN" in *" $r "*) continue;; esac

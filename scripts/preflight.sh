@@ -208,8 +208,18 @@ else:
             health_error = "the main-health file at %s cannot be read (%s)" % (health_path, problem)
         health_sha = str((health or {}).get("sha") or "")
         same_commit = bool(health_sha) and bool(report.get("main_sha")) and health_sha == str(report["main_sha"])
+        # A RECORD THAT IS NOT A JUDGEMENT EXCUSES NOTHING (mission health-verdict-has-one-owner, 02/12). A run that
+        # was stopped, lost its own binary or saw more reds than one landing can make writes
+        # `verdict: "not judged"` with its reason, and the rows it lists are the MACHINE's, not main's. Read as
+        # "main is red on these", they would excuse exactly the rows nobody has measured - so a not-judged record
+        # is named, and the mission's rows stay its own.
+        health_verdict = str((health or {}).get("verdict") or "")
+        judged = health is not None and health_verdict != "not judged"
+        if health is not None and not judged and not health_error:
+            health_error = "main-health has no real verdict for %s: %s (see %s)" % (
+                health_sha[:12] or "no sha", str(health.get("reason") or "no reason recorded"), health_path)
         red_on_main = set()
-        if health is not None and health.get("ok") is not True:
+        if judged and health.get("ok") is not True:
             for entry in health.get("failed") or []:
                 if isinstance(entry, dict) and entry.get("row"):
                     red_on_main.add(str(entry["row"]))
@@ -223,6 +233,7 @@ else:
         report["failed"] = own
         report["main_health"] = {"path": health_path, "sha": health_sha or None,
                                  "ok": (health or {}).get("ok"), "same_commit": same_commit,
+                                 "verdict": health_verdict or None, "reason": (health or {}).get("reason"),
                                  "red_rows": sorted(red_on_main), "why": health_error}
         state = str(gate.get("state") or "missing")
         # The ROWS are the most useful sentence there is, so they win over the step's own state: a reader

@@ -1,9 +1,18 @@
 # ONE OWNER FOR "IS THIS ROW GREEN AT THIS COMMIT?" (factory-health.sh's confirm and bisect, and the queue's re-judge of a
 # health revert at its turn - scripts/factory-health-row.sh). The row alone, in one stable tree (warm builds).
-#   health_row_at <repo> <tree> <work> <log> <commit> <section> <name> -> 0 green, 1 red, 2 could not run it,
+#   health_row_at <repo> <tree> <work> <log> <commit> <section> <name> -> 0 green, 1 red,
+#   2 the runner did not finish (no result file: a crash, a kill, a full disk),
 #   3 the row does not exist at that commit (Fable 01/12: a row a landing ADDED is new in it - never a reason for no
 #   verdict; measured 01/12: test-low-priority, added by 83d96465, made health STUCK "could not run it alone at
-#   b64d467f" for 1.7 h)
+#   b64d467f" for 1.7 h),
+#   4 THE ROW DID NOT RUN (the alone run selected 0 rows, or the runner recorded it as skip).
+#
+# 4 IS NOT GREEN, AND IT IS NOT FLAKY (mission health-verdict-has-one-owner, 02/12). MEASURED: a health run lost
+# its binary mid-suite and 511 rows went red with "env: '<tree>/release/wa': No such file or directory". Health
+# then "confirmed" each one, alone; every one of those alone runs selected 0 rows and the runner recorded the row
+# as `skip`, which the old rule read as "not failed" and therefore green - so each real red was written down as
+# "flaky (alone 0/0), not acted on", ~10-15 s each and two hours in all, and a REAL red would have been excused
+# the same way. A row that did not run judged nothing, and 4 says exactly that.
 # Seam (tests): WA_HEALTH_ROW <tree> <section> <name> exits 0 green / 1 red.
 health_row_at() {
   local repo=$1 tree=$2 work=$3 log=$4; shift 4
@@ -22,8 +31,11 @@ health_row_at() {
   ( cd "$tree" && WA_FAST_ALONE=1 WA_FAST_JOBS=1 WA_FAST_ROWS="$work/rows" WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/row.json" \
       nice -n 19 bash scripts/fast.sh ) >> "$log" 2>&1
   [ -s "$work/row.json" ] || return 2
-  # The row must have RUN: a result that does not name it judged nothing.
-  jq -e --arg n "$3" '[.checks[] | select(.name == $n)] | length > 0' "$work/row.json" >/dev/null 2>&1 || return 2
+  # THE ROW MUST HAVE RUN, and `pass` or `fail` is the only pair of statuses that means it did: fast.sh records
+  # `skip` for a row that was selected but never executed (its `first_error` carries the reason). A skip is not
+  # a green row - it is a row nothing judged - so it answers 4, never 0.
+  jq -e --arg n "$3" '[.checks[] | select(.name == $n) | select(.status == "pass" or .status == "fail")] | length > 0' \
+    "$work/row.json" >/dev/null 2>&1 || return 4
   jq -e --arg n "$3" '[.checks[] | select(.name == $n and .status == "fail")] | length == 0' "$work/row.json" >/dev/null 2>&1 && return 0
   return 1
 }
