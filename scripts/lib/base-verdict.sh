@@ -54,6 +54,34 @@ wa_health_result_for() { wa_health_file_for "${1:-}" fast-result json; }
 # <commit> -> health's log for it, or empty.
 wa_health_log_for() { wa_health_file_for "${1:-}" fast log; }
 
+# <commit> -> the ROW LIST that run wrote (amendment 02/12 15:49Z): the archive scripts/fast.sh keeps at
+# <root>/rows/<stamp>-<sha12>.tsv, one line per Lua row (exit, ms, row, last line, kind). It is the only record of WHICH
+# rows a run executed, so "not failed" can be read as green only for a row that is LISTED.
+wa_health_rows_for() {
+  local sha=${1:-} dir f base
+  [ -n "$sha" ] || return 0
+  dir="$(wa_health_root)/rows"
+  [ -d "$dir" ] || return 0
+  for f in $(ls -1t "$dir"/*.tsv 2>/dev/null); do
+    base=$(basename "$f")
+    base=${base#*-}
+    base=${base%.tsv}
+    [ -n "$base" ] || continue
+    case "$sha" in "$base"*) printf '%s' "$f"; return 0 ;; esac
+    case "$base" in "$sha"*) printf '%s' "$f"; return 0 ;; esac
+  done
+  return 0
+}
+
+# <rows file> <row> -> green | red | unknown. Listed with exit 0 is green; listed with a non-zero exit is red; NOT
+# LISTED IS UNKNOWN - a row the run never ran was not "not red", it was not graded.
+wa_health_rows_row_state() {
+  local file=${1:-} row=${2:-} exit_code
+  [ -n "$row" ] && [ -r "$file" ] || { printf unknown; return 0; }
+  exit_code=$(awk -F'\t' -v want="$row" '$3 == want { print $1; found = 1; exit } END { if (!found) exit 1 }' "$file" 2>/dev/null) || { printf unknown; return 0; }
+  if [ "${exit_code:-1}" = 0 ]; then printf green; else printf red; fi
+}
+
 # <result file> <row> -> green | red | unknown. A row the result does not name is unknown (health did not run it).
 wa_health_result_row_state() {
   local file=${1:-} row=${2:-} status
@@ -67,12 +95,13 @@ wa_health_result_row_state() {
   esac
 }
 
-# <log> <row> -> green | red | unknown. `red` only for a FAIL line that names it; `green` only when the run carries a
-# verdict line and names the row nowhere as failing, because an unfinished log says nothing about any row.
+# <log> <row> -> green | red | unknown. `red` only for a FAIL line that names it, and `green` ONLY for a row the run
+# NAMED as ok (amendment 02/12 15:49Z): this used to answer green for any name the log did not mention, which turned "a
+# row health never ran" into "green on main" and excused it. An unfinished log says nothing about any row.
 wa_health_log_row_state() {
   local log=${1:-} row=${2:-}
   [ -n "$row" ] && [ -r "$log" ] || { printf unknown; return 0; }
-  if grep -qE '^fast path (ok|FAILED|could not run)' "$log" 2>/dev/null; then :; else printf unknown; return 0; fi
+  grep -qE '^fast path (ok|FAILED|could not run)' "$log" 2>/dev/null || { printf unknown; return 0; }
   if awk -v want="$row" '
       $1 == "FAIL" {
         name = $2
@@ -84,7 +113,7 @@ wa_health_log_row_state() {
   # The runner names a passing check on its own ok line; a Lua row that failed would have printed FAIL above, and the
   # lua summary line says how many ran.
   if grep -qF -- ": $row ok (" "$log" 2>/dev/null || grep -qF -- "ok $row " "$log" 2>/dev/null; then printf green; return 0; fi
-  printf green
+  printf unknown
 }
 
 # <commit> <row> -> green | red | unknown. The verdict health owns, in the order the file header states.
@@ -93,6 +122,12 @@ wa_base_verdict() {
   file=$(wa_health_result_for "$sha")
   if [ -n "$file" ]; then
     state=$(wa_health_result_row_state "$file" "$row")
+    [ "$state" = unknown ] || { printf '%s' "$state"; return 0; }
+  fi
+  # THE RUN'S OWN ROW LIST (amendment 02/12 15:49Z): listed and not failed = green, NOT LISTED = unknown.
+  file=$(wa_health_rows_for "$sha")
+  if [ -n "$file" ]; then
+    state=$(wa_health_rows_row_state "$file" "$row")
     [ "$state" = unknown ] || { printf '%s' "$state"; return 0; }
   fi
   file=$(wa_health_log_for "$sha")

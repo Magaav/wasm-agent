@@ -43,7 +43,8 @@ ok 'health result: another commit is not a verdict for this one' "$(wa_base_has_
 rm -f "$health/fast-result-0123456789ab.json"
 printf 'fast: fast-rows ok (49166ms)\nfast path ok (666 checks, 1 skipped, 1166s)\n' > "$health/fast-0123456789ab.log"
 ok 'health log: a row named ok is green' "$([ "$(wa_base_verdict "$sha" fast-rows)" = green ] && echo 1 || echo 0)" "$(wa_base_verdict "$sha" fast-rows)"
-ok 'health log: a row it does not fail is green (it graded the commit)' "$([ "$(wa_base_verdict "$sha" some-other-row)" = green ] && echo 1 || echo 0)"
+# AMEND 3 (02/12 15:49Z): not failing is not the same as green - the log must NAME the row.
+ok 'health log: a row it never names is unknown, not green' "$([ "$(wa_base_verdict "$sha" some-other-row)" = unknown ] && echo 1 || echo 0)" "$(wa_base_verdict "$sha" some-other-row)"
 printf 'FAIL fast-rows (exit 1): a second copy of the row inventory\nfast path FAILED (666 checks, 1 failed, 1166s)\n' > "$health/fast-0123456789ab.log"
 ok 'health log: a row it FAILED is red' "$([ "$(wa_base_verdict "$sha" fast-rows)" = red ] && echo 1 || echo 0)" "$(wa_base_verdict "$sha" fast-rows)"
 printf 'fast: fast-rows ok (49166ms)\n' > "$health/fast-0123456789ab.log"
@@ -84,7 +85,16 @@ if [ "${WA_FAST_ALONE:-0}" = 1 ]; then reason="${reason:+$reason / }the row-envi
 # a base's OWN red, with the same name (different words) or the same words
 if [ -z "$reason" ] && [ -n "${STUB_BASE_RED_REASON:-}" ]; then reason=$STUB_BASE_RED_REASON; fi
 if [ -z "$reason" ] && [ -n "${STUB_SAME_REASON:-}" ]; then reason='a second copy of the row inventory lives in: scripts/lib/recorded-readers.sh'; fi
+# A FLAKE, NOT A FAILURE: red on the first run here, green on the re-run (amendment 02/12 15:49Z's second half).
+if [ -n "${STUB_COUNT_FILE:-}" ]; then
+  n=0; [ -f "$STUB_COUNT_FILE" ] && n=$(cat "$STUB_COUNT_FILE")
+  n=$((n + 1)); printf '%s' "$n" > "$STUB_COUNT_FILE"
+  if [ "${STUB_FLAKY_ON_RERUN:-0}" = 1 ] && [ "$n" -gt 1 ]; then reason=""; fi
+fi
+# A BASE RED WITH NO FIRST LINE AT ALL (amendment 02/12 15:49Z, amend 2): an empty reason cannot be compared.
+if [ -z "$reason" ] && [ "${STUB_NO_BASE_REASON:-0}" = 1 ] && [ ! -f scripts/lib/recorded-readers.sh ]; then reason=' '; fi
 if [ -n "$reason" ]; then
+  [ "$reason" = ' ' ] && reason=''
   printf '{"schema":1,"runner":"scripts/fast.sh","env":{"commit":"fixture"},"summary":{"checks":1,"passed":0,"failed":1,"skipped":0,"ok":false,"verdict":"fast path","exit_code":1,"elapsed_seconds":1},"checks":[{"name":"fast-rows","section":"checks","status":"fail","ms":1,"environment":false,"first_error":"%s"}]}' "$reason" > "$result"
   if [ -n "${WA_SHIP_FAILED:-}" ]; then printf 'checks\tfast-rows\n' >> "$WA_SHIP_FAILED"; fi
   echo "FAIL fast-rows (exit 1): $reason"; echo 'fast path FAILED (1 checks, 1 failed, 1s)'; exit 1
@@ -129,7 +139,7 @@ mkdir -p "$work/health2"
 printf '%s' '{"sha":"'"$(git -C "$dir" rev-parse main)"'","ok":true}' > "$work/health2/record.json"
 code=$(run_ship "$dir" "$work/health2")
 ok 'with a health verdict for the base, the ship check does not go green' "$([ "$code" != 0 ] && echo 1 || echo 0)" "exit $code: $(tail -3 "$work/out")"
-ok '...it is exit 3: nothing judged, the branch answers' "$([ "$code" = 3 ] && echo 1 || echo 0)" "exit $code: $(tail -3 "$work/out")"
+ok '...it is a VERDICT (exit 1): red twice here, the branch own (amendment 15:49Z)' "$([ "$code" = 1 ] && grep -q 'red twice here' "$work/out" && echo 1 || echo 0)" "exit $code: $(tail -3 "$work/out")"
 ok '...it says health answered, and that nothing was re-run' "$(grep -q 'health has graded' "$work/out" && ! grep -q 're-running them on' "$work/out" && echo 1 || echo 0)" "$(cat "$work/out")"
 ok '...and it never files the row as main own red' "$([ "$(main_red_rows "$dir")" = 0 ] && echo 1 || echo 0)" "$(cat "$dir/.git/wa-factory/items.tsv" 2>/dev/null)"
 ok '...the row is named as the branch to answer' "$(grep -q 'fast-rows' "$work/out" && echo 1 || echo 0)" "$(cat "$work/out")"
@@ -164,6 +174,55 @@ export STUB_SAME_REASON=1
 code5=$(run_ship "$dir5" "$work/health6-empty")
 unset STUB_SAME_REASON
 ok 'the same failure on both trees is still main own (excused, and the prove may be green)' "$([ "$code5" = 0 ] && [ "$(main_red_rows "$dir5")" = 1 ] && echo 1 || echo 0)" "exit $code5, main-red=$(main_red_rows "$dir5"): $(tail -3 "$work/out")"
+
+# 7. AMEND 1 (02/12 15:49Z): health green + red here ENDS IN A VERDICT, not "not judged".
+#    7a. red again on the re-run here -> exit 1, RED, named.
+dir6="$work/fixture-health-red"; fixture "$dir6"
+mkdir -p "$work/health7"
+printf '%s' '{"sha":"'"$(git -C "$dir6" rev-parse main)"'","ok":true}' > "$work/health7/record.json"
+code6=$(run_ship "$dir6" "$work/health7")
+ok 'health green + red here, red again -> a VERDICT: exit 1, not a machine death' "$([ "$code6" = 1 ] && echo 1 || echo 0)" "exit $code6: $(tail -3 "$work/out")"
+ok '...the row is named as the branch own, red twice here' "$(grep -q 'red twice here' "$work/out" && echo 1 || echo 0)" "$(tail -4 "$work/out")"
+ok '...and it is still never filed as main own red' "$([ "$(main_red_rows "$dir6")" = 0 ] && echo 1 || echo 0)" "$(cat "$dir6/.git/wa-factory/items.tsv" 2>/dev/null)"
+#    7b. green on the re-run here -> flaky: recorded with both lines, and the proof goes on.
+dir7="$work/fixture-health-flaky"; fixture "$dir7"
+mkdir -p "$work/health8"
+printf '%s' '{"sha":"'"$(git -C "$dir7" rev-parse main)"'","ok":true}' > "$work/health8/record.json"
+export STUB_COUNT_FILE="$work/confirm-count"; : > "$STUB_COUNT_FILE"
+export STUB_FLAKY_ON_RERUN=1
+code7=$(run_ship "$dir7" "$work/health8")
+unset STUB_FLAKY_ON_RERUN STUB_COUNT_FILE
+ok 'health green + red here, green on the re-run -> flaky, and the proof goes on' "$([ "$code7" = 0 ] && echo 1 || echo 0)" "exit $code7: $(tail -3 "$work/out")"
+ok '...recorded as flaky with the row (and here2 green, which is what the prove rule reads)' \
+  "$(grep -q $'\tflaky\tfast-rows\t' "$dir7/.git/wa-factory/items.tsv" && grep -q 'here2 green' "$dir7/.git/wa-factory/items.tsv" && echo 1 || echo 0)" \
+  "$(cat "$dir7/.git/wa-factory/items.tsv" 2>/dev/null)"
+ok '...and the ship check says so by name' "$(grep -q 'flaky, not charged' "$work/out" && echo 1 || echo 0)" "$(tail -2 "$work/out")"
+
+# 8. AMEND 2 (02/12 15:49Z): an empty reason is not the same reason.
+dir8="$work/fixture-no-reason"; fixture "$dir8"
+export STUB_NO_BASE_REASON=1
+code8=$(run_ship "$dir8" "$work/health9-empty")
+unset STUB_NO_BASE_REASON
+ok 'a base red with NO first line cannot be called the same failure: the row is the branch own' "$([ "$code8" != 0 ] && echo 1 || echo 0)" "exit $code8: $(tail -4 "$work/out")"
+ok '...it says one side recorded no first line' "$(grep -q 'one side recorded no first line' "$work/out" && echo 1 || echo 0)" "$(tail -4 "$work/out")"
+ok '...and it is not written as main own red' "$([ "$(main_red_rows "$dir8")" = 0 ] && echo 1 || echo 0)" "$(cat "$dir8/.git/wa-factory/items.tsv" 2>/dev/null)"
+
+# 9. AMEND 3 (02/12 15:49Z): the log fallback is not green for a row health never ran.
+rm -rf "$work/healthlog"; mkdir -p "$work/healthlog"
+printf 'fast: other-check ok (12ms)\nfast path ok (666 checks, 1 skipped, 1166s)\n' > "$work/healthlog/fast-0123456789ab.log"
+export WA_MAIN_HEALTH_ROOT="$work/healthlog"
+export WA_MAIN_HEALTH="$work/healthlog/none.json"
+unknown_state=$(wa_base_verdict 0123456789abcdef fast-rows)
+ok 'a row the health log never names is UNKNOWN, not green' "$([ "$unknown_state" = unknown ] && echo 1 || echo 0)" "$unknown_state"
+named_state=$(wa_base_verdict 0123456789abcdef other-check)
+ok '...and a row it DOES name stays green' "$([ "$named_state" = green ] && echo 1 || echo 0)" "$named_state"
+# and through the ship check: the unknown row is not excused, and the proof still ends in a verdict.
+dir9="$work/fixture-log-unknown"; fixture "$dir9"
+mkdir -p "$work/health10"
+printf 'fast: other-check ok (12ms)\nfast path ok (666 checks, 1 skipped, 1166s)\n' > "$work/health10/fast-$(git -C "$dir9" rev-parse main | cut -c1-12).log"
+code9=$(run_ship "$dir9" "$work/health10")
+ok 'a row health never ran is not excused: the ship check does not go green' "$([ "$code9" != 0 ] && echo 1 || echo 0)" "exit $code9: $(tail -3 "$work/out")"
+ok '...and it is not filed as main own red either' "$([ "$(main_red_rows "$dir9")" = 0 ] && echo 1 || echo 0)" "$(cat "$dir9/.git/wa-factory/items.tsv" 2>/dev/null)"
 
 rm -rf "$work"
 trap - EXIT

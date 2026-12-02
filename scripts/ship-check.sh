@@ -271,11 +271,17 @@ while IFS="$(printf '\t')" read -r section name; do
     # "a second copy of the row inventory lives in: scripts/lib/recorded-readers.sh" - and the name matched.
     here_line=$(first_failing_line "$work/here.lines" "$section" "$name")
     base_line=$(first_failing_line "$work/base.lines" "$section" "$name")
-    if [ -n "$here_line" ] && [ "$here_line" != "$base_line" ]; then
+    # AN EMPTY REASON IS NOT THE SAME REASON (amendment 02/12 15:49Z): if either side recorded no first line they cannot
+    # be compared, and the row is the branch's.
+    if [ -z "$here_line" ] || [ -z "$base_line" ] || [ "$here_line" != "$base_line" ]; then
       if [ "$section" != lua ] && [ "$section" != checks ]; then
         echo "SHIP-FAIL $name (section $section: not re-runnable by name, charged here)"
       else
-        echo "SHIP-FAIL $name (red here and on $base_short for a different reason: here \"$here_line\", there \"${base_line:-nothing}\")"
+        if [ -z "$here_line" ] || [ -z "$base_line" ]; then
+          echo "SHIP-FAIL $name (red here and on $base_short, and one side recorded no first line: here \"${here_line:-none}\", there \"${base_line:-none}\" - they cannot be called the same)"
+        else
+          echo "SHIP-FAIL $name (red here and on $base_short for a different reason: here \"$here_line\", there \"$base_line\")"
+        fi
       fi
       [ -n "${WA_SHIP_FAILED:-}" ] && printf '%s\t%s\n' "$section" "$name" >> "$WA_SHIP_FAILED"
       new=$((new + 1))
@@ -308,28 +314,50 @@ done < "$work/failed"
 #   (c) more than three of them: the environment itself is broken, not the tree: exit 3.
 # The decision is a pure function of the plan, the diff and health's record (scripts/lib/main-red-attribution.sh), so
 # each case has its own row (scripts/test-prove-own-row.sh, -tolerates-others.sh, -environment-broken.sh).
-# A ROW HEALTH CALLED GREEN ON THE BASE AND THAT IS RED HERE IS THE BRANCH'S (amendment 02/12 15:31Z (c), whatever
-# a re-run says). When health answered, every differing row is that case: nothing is judged, and the prove exits 3 -
-# the 11:22 tolerance for a handful of not-own rows existed because the base re-run was the only witness; health is a
-# better one, and the union's red branch was proven green through exactly this gap.
+# A ROW HEALTH CALLED GREEN ON THE BASE AND THAT IS RED HERE IS THE BRANCH'S - AND IT ENDS IN A VERDICT (amendment 02/12
+# 15:49Z). It used to exit 3 ("not judged"), and the queue files exit 3 as a machine death: a branch's real red became a
+# re-prove instead of a fix, and one load flake on a graded base killed a whole proof with no second look. So the rows
+# health called green are re-run ONCE HERE, in this tree and the same mode:
+#   red again  -> the branch's: exit 1, verdict RED, named ("green in main-health on <sha>, red twice here");
+#   green here -> flaky: recorded with the row and both first lines, the proof goes on. Flaky is a debt with an owner,
+#                 never an excuse (the list is ~/Work/missions/_queue/flaky-0212.md).
 if [ "$health_says" = 1 ] && [ -s "$differs_file" ]; then
-  names=$(awk -F'\t' '{printf "%s ", $2}' "$differs_file")
-  say "health graded $base_short and these rows are RED here, GREEN there: not main's own, and not judged - the branch (or this environment) answers for them"
+  awk -F'\t' '$1=="lua"{print $2}' "$differs_file" > "$work/h.rows"; [ -s "$work/h.rows" ] || echo none > "$work/h.rows"
+  awk -F'\t' '$1=="checks"{print $2}' "$differs_file" > "$work/h.checks"
+  say "confirming $(grep -c . "$differs_file") row(s) health called GREEN on $base_short: once more here, in this tree and the same mode"
+  WA_FAST_ROWS="$work/h.rows" WA_FAST_CHECKS="$work/h.checks" WA_FAST_RESULT="$work/h2.json" \
+    bash "$wd" --name ship-check-confirm-health -- bash scripts/fast.sh > "$work/h2.log" 2>&1 || true
+  failing_lines "$work/h2.json" > "$work/h2.lines"
+  cut -f1,2 "$work/h2.lines" > "$work/h2.failed" 2>/dev/null || : > "$work/h2.failed"
   while IFS="$(printf '\t')" read -r section name; do
     [ -n "$name" ] || continue
-    echo "SHIP-FAIL $name (red in this prove, GREEN in main-health on $base_short: the row is not main's own, and nothing was judged)"
+    key="$(printf '%s\t%s' "$section" "$name")"
+    here_line=$(first_failing_line "$work/here.lines" "$section" "$name")
+    again_line=$(first_failing_line "$work/h2.lines" "$section" "$name")
+    if grep -qxF "$key" "$work/h2.failed"; then
+      echo "SHIP-FAIL $name (red twice here, GREEN in main-health on $base_short: the branch's own; here \"${here_line:-no first line}\", again \"${again_line:-no first line}\")"
+      [ -n "${WA_SHIP_FAILED:-}" ] && printf '%s\t%s\n' "$section" "$name" >> "$WA_SHIP_FAILED"
+      new=$((new + 1))
+    else
+      flaky="$flaky $name"
+      # The detail keeps "here2 green", which is what the prove's own rule reads: a flaky row that passed alone was
+      # JUDGED, and does not block. main2 is health's answer here - no base tree was built.
+      printf '%s\tflaky\t%s\tgreen in main-health on %s and here2 green (here: %s; again: %s)\t%s\n' \
+        "$(date -u +%s)" "$name" "$base_short" "${here_line:-no first line}" "${again_line:-no first line}" \
+        "$(git rev-parse --short HEAD)" >> "$items/items.tsv"
+    fi
   done < "$differs_file"
-  say "nothing was judged about this branch for: ${names}(health record: $(wa_base_source "$basecommit"))"
-  exit 3
+  : > "$differs_file"
 fi
 : > "$work/differs.own"
-if [ -s "$differs_file" ]; then
+if [ "$health_says" = 0 ] && [ -s "$differs_file" ]; then
   own_paths=$work/paths; [ -f "$own_paths" ] || own_paths=''
   while IFS="$(printf '\t')" read -r section name; do
     [ -n "$name" ] || continue
     [ "$(wa_row_is_own "$name" "$section" "$plan_rows" "$plan_checks" "$own_paths")" = yes ] && printf '%s\n' "$name" >> "$work/differs.own"
   done < "$differs_file"
 fi
+if [ "$health_says" = 0 ] && [ -s "$differs_file" ]; then
 case "$(wa_prove_differing_verdict "$differs_file" "$work/differs.own")" in
   refuse-own*)
     say "environment differs from main-health on rows THIS BRANCH'S DIFF REACHES, so nothing was judged: red in this prove and GREEN there on $(git rev-parse --short "$basecommit")"
@@ -356,6 +384,7 @@ case "$(wa_prove_differing_verdict "$differs_file" "$work/differs.own")" in
       say "NOT JUDGED, not this branch's:${notours} (red here and on $(git rev-parse --short "$basecommit"), GREEN in main-health on that commit - recorded as environment in $items/items.tsv)"
     fi ;;
 esac
+fi
 
 if [ -n "$suspects" ]; then
   printf '%s' "$suspects" | awk -F'\t' '$1=="lua"{print $2}' > "$work/s.rows"
@@ -394,7 +423,7 @@ if [ -n "$suspects" ]; then
     if [ "$here2_red" = 1 ] && [ "$base2_red" = 0 ]; then
       echo "SHIP-FAIL $name (red twice here, green twice on main $(git rev-parse --short "$basecommit"))"; new=$((new + 1))
       [ -n "${WA_SHIP_FAILED:-}" ] && printf '%s\t%s\n' "$section" "$name" >> "$WA_SHIP_FAILED"
-    elif [ "$here2_red" = 1 ] && [ "$base2_red" = 1 ] && [ -n "$here2_line" ] && [ "$here2_line" != "$base2_line" ]; then
+    elif [ "$here2_red" = 1 ] && [ "$base2_red" = 1 ] && { [ -z "$here2_line" ] || [ -z "$base2_line" ] || [ "$here2_line" != "$base2_line" ]; }; then
       # THE SAME NAME, A DIFFERENT FAILURE (amendment 02/12 15:42Z): "mixed" would excuse the branch's own red.
       echo "SHIP-FAIL $name (red on both trees for a different reason: here \"$here2_line\", there \"$base2_line\")"; new=$((new + 1))
       [ -n "${WA_SHIP_FAILED:-}" ] && printf '%s\t%s\n' "$section" "$name" >> "$WA_SHIP_FAILED"
