@@ -322,6 +322,24 @@ else
   rm -rf "$work" 2>/dev/null
   exit 2
 fi
+
+# EVERY ROW EXECUTES A PINNED COPY OF WHAT THIS RUN BUILT (mission three-flakies-at-the-source, second commit: the
+# mcp suite lost its own fresh binary mid-run at 15:00:41Z and 76 Lua rows answered `env: .../release/wa: No such
+# file or directory`). The build has just happened - the tree's binary above and its wa-term companion beside it -
+# so they are copied ONCE into this run's own scratch ($work/bin, cp --reflink=auto: free on btrfs, a real copy
+# elsewhere) and every row's path from here on points there. A cap eviction, a cargo relink, another run's build in
+# the same (per-worktree) build root, or a hand can then no longer take a binary from a running suite.
+# scripts/lib/fast-pin.sh carries the measurement and the list.
+. "$ROOT/scripts/lib/fast-pin.sh"
+# NOT IN $( ): the function sets this shell's WA_FAST_PINNED (a command substitution is a subshell and would hand
+# back an empty path - measured, the first run of this block died on `WA_FAST_PINNED_FILES: unbound variable`).
+if wa_fast_pin_run "$work" "$bin" "$(dirname -- "$bin")" && [ -n "${WA_FAST_PINNED:-}" ]; then
+  bin=$WA_FAST_PINNED
+  echo "fast: rows execute a pinned copy of what this run built: $bin ($WA_FAST_PINNED_FILES file(s), $((WA_FAST_PINNED_BYTES / 1024))k - nothing outside this run can take one from it)"
+else
+  echo "fast: refused(pin_failed): this run could not pin the binary it built, so no row will execute an unpinned path" >&2
+  exit 2
+fi
 # A FAILED ROW'S EVIDENCE OUTLIVES THE RUN (item 3 of the harness-fixes-2 round, extended 23/11).
 #
 # The scratch work dir is deleted on exit - that is why the reclaim above exists - so a failed row's own
@@ -624,6 +642,13 @@ fast_components_prepare() {
        bash scripts/build-components.sh $FAST_COMPONENT_NAMES >"$log" 2>&1; then comp_rc=0; else comp_rc=$?; fi
   if [ "$comp_rc" = 0 ]; then
     FAST_COMPONENT_SOURCE="$(native "$cache/set")"
+    # THE COMPONENTS ARE PINNED TOO (mission three-flakies-at-the-source, second commit): a row loads the ones
+    # this run built, from a copy in this run's own scratch, so a rebuild or a pruned cache cannot change what a
+    # suite that is already running loads.
+    if pinned_components=$(wa_fast_pin_components "$FAST_COMPONENT_SOURCE" "$work"); then
+      [ "$pinned_components" = "$FAST_COMPONENT_SOURCE" ] || echo "fast: rows load the pinned components: $pinned_components"
+      FAST_COMPONENT_SOURCE="$pinned_components"
+    fi
     export FAST_COMPONENT_SOURCE
     echo "fast: components $(printf '%s' "$FAST_COMPONENT_NAMES") built from this tree and pinned in $cache/set"
     # What each of those builds cost, from build-components.sh own measurement: the units it
@@ -1087,7 +1112,10 @@ else
   # neither. Measured: three host heartbeat_tests failed with operations_supervisor_missing on every fast run.
   # This tree's own target/release goes first on PATH for the Rust rows, so they find the programs this run
   # built, never an installed copy.
-  rust_path="${fast_build_target:-$ROOT/rust/target}/release:$PATH"
+  # THE PINNED COMPANIONS FIRST (mission three-flakies-at-the-source, second commit): wa-term, wa-sentinel and
+  # wa-operations-supervisor are found here, beside the pinned node, before the build root this run shares with
+  # every other run in this worktree.
+  rust_path="$work/bin:${fast_build_target:-$ROOT/rust/target}/release:$PATH"
   # AND THIS RUN'S COMPONENTS (29/11): since everything-is-a-component (5cad68936, 87b1f7486, 28/11) the WhatsApp
   # query, outbox and email-send rules are components, and a node test with none installed answers
   # *_component_absent before the rule it asserts - nine wa-capabilities tests read that word instead of their own.
@@ -1528,6 +1556,10 @@ WA_BIN="$bin" check sentinel-recover-unit bash scripts/test-sentinel-recover-uni
 WA_BIN="$bin" check deploy-child bash scripts/test-deploy-child.sh
 # fast.sh runs under set -u: every incremented counter is initialised (test-fast-counters.sh).
 check fast-counters bash scripts/test-fast-counters.sh
+# A RUN EXECUTES A PINNED COPY OF WHAT IT BUILT (mission three-flakies-at-the-source, second commit): after the
+# build, scripts/fast.sh copies wa and its companions into the run's own scratch and every row's path points
+# there; this row judges the shipping pin by deleting the build root and running the pinned copy.
+check fast-pin bash scripts/test-fast-pin.sh
 check install-front-door bash scripts/test-install.sh
 # THE PUBLIC LINUX CHANNEL (Fable 22/11): `wa release cut` publishes `releases/index-linux.json` too, and the
 # publisher, its refusals and the freshness verdict are judged here against a fake GitHub - no build, no

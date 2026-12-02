@@ -149,7 +149,7 @@ wa_fast_core_rows() {
 # saying less than a full run.
 wa_fast_core_checks() {
   printf '%s\n' prompt-docs instructions features-registry fast-binary scratch-home \
-    fast-result cli-help orphan-tests
+    fast-result cli-help orphan-tests fast-pin
 }
 
 # A NAME GOES HERE ONLY WHEN THE RUNNER HAS THE CHECK: scripts/test-fast-rows.sh fails, by name, on a ruled check
