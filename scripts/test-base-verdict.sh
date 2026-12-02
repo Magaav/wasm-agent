@@ -83,7 +83,8 @@ fixture() { # <dir>
   cat > "$dir/scripts/fast.sh" <<'FAST'
 #!/usr/bin/env bash
 result=${WA_FAST_RESULT:-/dev/null}
-[ -n "${STUB_ENV_LOG:-}" ] && printf 'alone=%s target=%s\n' "${WA_FAST_ALONE:-unset}" "${CARGO_TARGET_DIR:-unset}" >> "$STUB_ENV_LOG"
+# pwd, because the case below judges the BASE re-run's line and not the here round's (Fable 02/12 17:57Z)
+[ -n "${STUB_ENV_LOG:-}" ] && printf 'pwd=%s\talone=%s\ttarget=%s\n' "$PWD" "${WA_FAST_ALONE:-unset}" "${CARGO_TARGET_DIR:-unset}" >> "$STUB_ENV_LOG"
 reason=""
 # the BRANCH's reason: a second copy of the row inventory is in the tree this run is in
 if [ -f scripts/lib/recorded-readers.sh ]; then reason='a second copy of the row inventory lives in: scripts/lib/recorded-readers.sh'; fi
@@ -171,8 +172,15 @@ ok '...and the ship check does not go green' "$([ "$code2" != 0 ] && echo 1 || e
 dir3="$work/fixture-mode"; fixture "$dir3"
 export STUB_ENV_LOG="$work/base-env.log"; : > "$STUB_ENV_LOG"
 code3=$(run_ship "$dir3" "$work/health4-empty")
-ok 'the base re-run is never WA_FAST_ALONE (a row red only for the mode is not main red)' "$(! grep -q 'alone=1' "$STUB_ENV_LOG" && echo 1 || echo 0)" "$(cat "$STUB_ENV_LOG")"
-ok '...and it builds in its own directory, never the caller one' "$(! grep -q 'target=unset' "$STUB_ENV_LOG" && echo 1 || echo 0)" "$(grep 'target=' "$STUB_ENV_LOG" | head -2)"
+# ONLY THE BASE RE-RUN'S LINE IS THIS CASE'S SUBJECT (Fable 02/12 17:57Z). The stub is invoked twice: the here round
+# runs in THIS tree and inherits the caller's environment - under the prover that is no CARGO_TARGET_DIR at all, so
+# "target=unset" on that line is the caller's fact and not a defect - and the base re-run runs in ship-check's own
+# worktree of the base commit. This row passed by hand because the operator's CARGO_TARGET_DIR leaked into the here line,
+# and went red in the proof on it. The base line is the one whose pwd is not this fixture.
+base_lines=$(awk -F'\t' -v d="pwd=$dir3" '$1 != d' "$STUB_ENV_LOG")
+ok 'the base re-run ran, and its own line is what is judged here' "$([ -n "$base_lines" ] && echo 1 || echo 0)" "$(tr '\n' '|' < "$STUB_ENV_LOG")"
+ok 'the base re-run is never WA_FAST_ALONE (a row red only for the mode is not main red)' "$(! grep -q 'alone=1' <<<"$base_lines" && echo 1 || echo 0)" "$base_lines"
+ok '...and it builds in its own directory, never the caller one' "$(! grep -q 'target=unset' <<<"$base_lines" && echo 1 || echo 0)" "$base_lines"
 ok '...so the branch row is charged, and still never main own red' "$([ "$code3" != 0 ] && [ "$(main_red_rows "$dir3")" = 0 ] && echo 1 || echo 0)" "exit $code3, main-red=$(main_red_rows "$dir3")"
 unset STUB_ENV_LOG
 
