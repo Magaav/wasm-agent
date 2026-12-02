@@ -85,7 +85,13 @@ local SCHEMA = {
     updated_at REAL NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT NOT NULL DEFAULT '',
-    boot TEXT NOT NULL DEFAULT ''
+    boot TEXT NOT NULL DEFAULT '',
+    -- A CANCEL ASKED FOR IN THE WAKE'S OWN TURN (mission 02/12). MEASURED: the one turn certain to see a wake -
+    -- the one it is running - was refused `wake_already_dispatching`, so a wake the model no longer wanted stayed
+    -- armed and its count stayed in the footer. The request is recorded here and applied when the turn ends
+    -- (`M.finish`): a wake cannot be cancelled by a call whose effect it cannot observe, but the turn that owns it
+    -- CAN say so, and this column is where it says it. 0 is "nothing asked".
+    cancel_requested REAL NOT NULL DEFAULT 0
   )]],
   [[CREATE INDEX IF NOT EXISTS self_wakes_due_idx ON self_wakes(status, due_at)]],
   [[CREATE INDEX IF NOT EXISTS self_wakes_session_idx ON self_wakes(session_id, status, due_at)]],
@@ -132,6 +138,7 @@ local UPGRADE_COLUMNS = {
   { table = "self_wake_pauses", column = "kind", definition = "TEXT NOT NULL DEFAULT 'pause'" },
   { table = "self_wakes", column = "resume_chain", definition = "INTEGER NOT NULL DEFAULT 0" },
   { table = "self_wakes", column = "run_id", definition = "INTEGER" },
+  { table = "self_wakes", column = "cancel_requested", definition = "REAL NOT NULL DEFAULT 0" },
 }
 
 -- Create the five tables once per interpreter. `IF NOT EXISTS` makes a second interpreter safe; the
@@ -760,11 +767,41 @@ function M.list(args, ctx)
     parked = summary.parked and true or false }
 end
 
+-- The wake whose OWN turn is calling, from the trace the run carries (`agent.self_wake`, the same list the
+-- transcript marks). "" when this call is not being made from a wake's own turn.
+local function turn_wake_id(ctx)
+  local marker = type(ctx) == "table" and ctx.self_wake or nil
+  if type(marker) ~= "table" then return "" end
+  local entry = type(marker[1]) == "table" and marker[1] or marker
+  if tostring(entry.kind or "") ~= "self_wake" then return "" end
+  return tostring(entry.id or "")
+end
+
 function M.cancel(args, ctx)
   M.setup()
   args = args or {}
   local id = trim(args.id)
   if id == "" then return { error = "wake_id_required", effect = "none" } end
+  local own_turn = turn_wake_id(ctx)
+  -- A CANCEL FROM THE WAKE'S OWN TURN IS ACCEPTED (mission 02/12). MEASURED: the only turn certain to see a wake -
+  -- the one it is running - was refused `wake_already_dispatching`, so the row stayed armed and its count stayed in
+  -- the footer until some other turn cancelled it. It is recorded here and applied when THIS turn ends
+  -- (`M.finish`), which is the one settlement whose effect this call can observe - and it says when, so the model
+  -- is not told the row is gone. Every other dispatching wake keeps the refusal below: this is the running turn's
+  -- own row, not a general licence.
+  if own_turn == id then
+    local owner, session, refusal = owner_of(args, ctx)
+    if not owner then return refusal end
+    local now = clock(args)
+    local row = query("SELECT * FROM self_wakes WHERE id=? AND owner=? AND session_id=?", { id, owner, session.id })[1]
+    if row and row.status == "dispatching" then
+      local marked = exec([[UPDATE self_wakes SET cancel_requested=?, updated_at=? WHERE id=? AND status='dispatching']],
+        { now, now, id })
+      if (tonumber(marked.changes) or 0) == 1 then
+        return { ok = true, cancelled = id, applies = "when this turn ends" }
+      end
+    end
+  end
   local seam_answer = routed("cancel", {
     owner = tostring((ctx or {}).user_id or args.owner or "master"),
     session_id = tostring((ctx or {}).session_id or args.session_id or ""),
@@ -995,7 +1032,7 @@ function M.settle_interrupted(row, opts)
   if type(row) ~= "table" or row.id == nil then return { error = "wake_id_required", effect = "none" } end
   local now = clock(opts)
   local changed = exec([[UPDATE self_wakes SET status='cancelled', due_at=NULL, probe_result='', event_json='',
-    updated_at=?, last_error=? WHERE id=? AND status='dispatching']],
+    cancel_requested=0, updated_at=?, last_error=? WHERE id=? AND status='dispatching']],
     { now, "cancelled by the user before the turn finished", tostring(row.id) })
   return { status = "cancelled", changed = (tonumber(changed.changes) or 0) == 1 }
 end
@@ -1328,6 +1365,80 @@ function M.run_probe(script, row, opts)
   return value, nil
 end
 
+-- ---- the probe gate: ONE owner for "a due wake is probed before it becomes a turn" ----------------
+
+-- MEASURED (session 0cd8e139, 02/12 06:59-07:00 BRT, wake e53f9116, every 600 s, WITH a probe): the wake's turn
+-- carried no probe block and its row's `probe_result` was empty - the probe never ran - so a model turn was spent to
+-- learn that nothing had changed. The node's own tick probed and skipped (`M.tick` below); the terminal's idle
+-- prompt claimed the same row through `M.claim_due` and went straight to the turn. Two claimers, one probe step:
+-- whichever side claims a due wake calls THIS, so "changed:false costs no turn" holds on both paths instead of only
+-- on the one that happened to be written first.
+--
+-- Returns true when the wake must NOT become a turn (nothing changed: the row is re-armed exactly as the model
+-- asked, and no turn is spent), false when it may run - with `row.probe_result` set to what the probe said. A probe
+-- that could not answer returns false with its error stored: a broken probe is the model's to decide about.
+function M.probe_gate(row, now, opts)
+  M.setup()
+  opts = opts or {}
+  now = tonumber(now) or clock(opts)
+  if type(row) ~= "table" or tostring(row.probe or "") == "" then return false end
+  local id = tostring(row.id or "")
+  if id == "" then return false end
+  local role = (dep("users").find(row.owner) or {}).role or "master"
+  local probe_fn = opts.probe or M.run_probe
+  if seam_component() then
+    -- The component owns this row's state machine, so the DECISION and its write stay there; this side only runs
+    -- the script and hands the answer over (it needs the QuickJS sandbox the component cannot have).
+    local called, a, b = pcall(probe_fn, row.probe, row, { role = role, probe_timeout_ms = opts.probe_timeout_ms })
+    local value, why
+    if called then value, why = a, b else value, why = nil, "probe_start_failed: " .. slug(a) end
+    local args
+    if why then
+      -- The failure travels as it is: the model decides what to do about a broken probe.
+      args = { id = id, failure = tostring(why), now = now }
+    else
+      args = { id = id, now = now,
+        result = { changed = (value and value.changed) and true or false, detail = json.encode(value) } }
+    end
+    local decision = routed("probe", args)
+    if decision == "skipped" then return true end
+    -- Whatever the component stored is what the turn must carry.
+    local fresh = query("SELECT probe_result FROM self_wakes WHERE id=?", { id })[1]
+    row.probe_result = tostring(fresh and fresh.probe_result or "")
+    return false
+  end
+  -- A probe that raises is a probe that could not answer: the model decides, exactly as with one that returned a
+  -- reason. `M.run_probe` never raises; an injected runner and a wedged sandbox can, and a claim loop must not die
+  -- on the thing it is checking (this is also what the seam branch above has always done).
+  local called, a, b = pcall(probe_fn, row.probe, row, { role = role, probe_timeout_ms = opts.probe_timeout_ms })
+  local value, why
+  if called then value, why = a, b else value, why = nil, "probe_start_failed: " .. slug(a) end
+  if why then
+    row.probe_result = json.encode({ error = why })
+    exec("UPDATE self_wakes SET probe_result=?, updated_at=? WHERE id=?", { row.probe_result, now, id })
+    return false
+  end
+  if value and value.changed == false then
+    -- Nothing changed: do not spend a model turn. Re-arm exactly as the model asked.
+    local every = tonumber(row.every_seconds)
+    if every then
+      exec("UPDATE self_wakes SET probe_result=?, due_at=?, updated_at=? WHERE id=? AND status='pending'",
+        { json.encode(value), now + every, now, id })
+    else
+      exec("UPDATE self_wakes SET probe_result=?, due_at=NULL, updated_at=? WHERE id=? AND status='pending'",
+        { json.encode(value), now, id })
+    end
+    return true
+  end
+  row.probe_result = json.encode(value)
+  exec("UPDATE self_wakes SET probe_result=?, updated_at=? WHERE id=?", { row.probe_result, now, id })
+  return false
+end
+
+-- How many due rows one claim looks at before it gives up. A no-change row is re-armed out of the way, so the loop
+-- only ever walks rows that are due now; the bound is the tick's own page (the component's DUE_LIMIT), never a spin.
+local DUE_SCAN_LIMIT = 8
+
 -- ---- dispatch ---------------------------------------------------------------------------
 
 -- Pick a due wake and claim it. One compare-and-set means a second process (the CLI beside a served
@@ -1351,22 +1462,29 @@ function M.claim_due(session_id, owner, opts)
     end
     return nil
   end
-  local seam_answer = routed("claim_due", {
-    session_id = session_id,
-    owner = owner,
-    boot = boot_id(opts),
-    now = clock(opts),
-  })
-  if seam_answer then return seam_answer.claimed end
   local now = clock(opts)
-  local row = query([[SELECT * FROM self_wakes WHERE session_id=? AND owner=? AND status='pending'
-    AND due_at IS NOT NULL AND due_at<=? ORDER BY due_at LIMIT 1]], { session_id, owner, now })[1]
-  if not row then return nil end
-  local boot = (opts and opts.boot) or (json.decode(host.runtime_info()) or {}).boot_id or ""
-  local changed = exec([[UPDATE self_wakes SET status='dispatching', boot=?, attempts=attempts+1, updated_at=?
-    WHERE id=? AND status='pending']], { boot, now, row.id })
-  if (tonumber(changed.changes) or 0) ~= 1 then return nil end
-  return query("SELECT * FROM self_wakes WHERE id=?", { row.id })[1]
+  -- A DUE WAKE IS PROBED BEFORE IT BECOMES A TURN ON THIS PATH TOO (mission 02/12, wake e53f9116): this is the
+  -- claim the terminal's idle prompt makes, and it went straight to a model turn - so a probe that said "nothing
+  -- changed" cost exactly the turn it exists to save. `M.probe_gate` re-arms that row and this loop considers the
+  -- next due one, so a no-change row cannot hide a row that really has news.
+  for _ = 1, DUE_SCAN_LIMIT do
+    local row = query([[SELECT * FROM self_wakes WHERE session_id=? AND owner=? AND status='pending'
+      AND due_at IS NOT NULL AND due_at<=? ORDER BY due_at LIMIT 1]], { session_id, owner, now })[1]
+    if not row then return nil end
+    if M.probe_gate(row, now, opts) then
+      pcall(host.log, string.format("selfloop: wake %s of session %s skipped: its probe says nothing changed (re-armed)",
+        tostring(row.id), session_id))
+    else
+      local boot = (opts and opts.boot) or (json.decode(host.runtime_info()) or {}).boot_id or ""
+      local seam_answer = routed("claim", { id = tostring(row.id), boot = boot, now = now })
+      if seam_answer ~= nil then return seam_answer.claimed end
+      local changed = exec([[UPDATE self_wakes SET status='dispatching', boot=?, attempts=attempts+1, updated_at=?
+        WHERE id=? AND status='pending']], { boot, now, row.id })
+      if (tonumber(changed.changes) or 0) ~= 1 then return nil end
+      return query("SELECT * FROM self_wakes WHERE id=?", { row.id })[1]
+    end
+  end
+  return nil
 end
 
 local function backoff(attempts)
@@ -1379,6 +1497,19 @@ end
 -- the failure in the session it failed in.
 function M.finish(row, ok, detail, opts)
   M.setup()
+  -- A CANCEL ASKED FOR IN THE WAKE'S OWN TURN LANDS HERE, WHEN THE TURN ENDS (mission 02/12): the row is
+  -- cancelled instead of re-armed, whatever the turn's outcome and whatever cadence it carries - that is what the
+  -- model asked for, and the footer's count drops with it. Kernel state this file owns, like the pause row, so it
+  -- is read and written before the seam is asked.
+  local asked = query("SELECT cancel_requested FROM self_wakes WHERE id=?", { tostring(row.id) })[1]
+  if tonumber(asked and asked.cancel_requested) and tonumber(asked.cancel_requested) > 0 then
+    local cancelled = exec([[UPDATE self_wakes SET status='cancelled', due_at=NULL, probe_result='', event_json='',
+      cancel_requested=0, last_error=?, updated_at=? WHERE id=? AND status='dispatching']],
+      { "cancelled in its own turn", clock(opts), tostring(row.id) })
+    if (tonumber(cancelled.changes) or 0) == 1 then
+      return { status = "cancelled", due_at = nil, cancel_applied = true }
+    end
+  end
   local seam_answer = routed("finish", {
     id = tostring(row.id),
     ok = (ok and true) or false,
@@ -1862,7 +1993,6 @@ function M.tick(opts)
     local plan = routed("plan", { now = now, stale_seconds = tonumber(opts.stale_seconds) or M.stale_seconds() })
     if plan then
       out.reconciled = tonumber(plan.reconciled) or 0
-      local probe_fn = opts.probe or M.run_probe
       for _, row in ipairs(plan.due or {}) do
         local skip = false
         -- Not reachable through the plan, whose query excludes a held session (see the block above): kept as
@@ -1871,25 +2001,11 @@ function M.tick(opts)
         if held[tostring(row.session_id or "")] then
           skip = true
         end
-        if not skip and tostring(row.probe or "") ~= "" then
-          local role = (dep("users").find(row.owner) or {}).role or "master"
-          local value, why
-          local called, a, b = pcall(probe_fn, row.probe, row, { role = role, probe_timeout_ms = opts.probe_timeout_ms })
-          if called then value, why = a, b else value, why = nil, "probe_start_failed: " .. slug(a) end
-          local args
-          if why then
-            -- The failure travels as it is: the model decides what to do about a broken probe.
-            args = { id = row.id, failure = tostring(why), now = now }
-          else
-            args = { id = row.id, now = now,
-              result = { changed = (value and value.changed) and true or false, detail = json.encode(value) } }
-          end
-          local decision = routed("probe", args)
-          if decision == "skipped" then
-            -- Nothing changed: the wake was re-armed exactly as the model asked, no turn spent.
-            out.skipped = out.skipped + 1
-            skip = true
-          end
+        -- THE PROBE STEP HAS ONE OWNER (M.probe_gate), the same function the CLI's idle prompt calls before it
+        -- turns a due wake into a turn. Nothing changed: the wake was re-armed exactly as the model asked.
+        if not skip and M.probe_gate(row, now, opts) then
+          out.skipped = out.skipped + 1
+          skip = true
         end
         if not skip then
           local claimed = routed("claim", { id = row.id, boot = boot_id(opts), now = now })
@@ -1931,35 +2047,15 @@ function M.tick(opts)
   local rows = query([[SELECT * FROM self_wakes WHERE status='pending' AND due_at IS NOT NULL AND due_at<=?
     AND session_id NOT IN (SELECT session_id FROM self_wake_pauses) ORDER BY due_at LIMIT 8]],
     { now })
-  local probe_fn = opts.probe or M.run_probe
   for _, row in ipairs(rows) do
     local skip = false
     if held[tostring(row.session_id or "")] then
       skip = true -- already counted in out.paused above
     end
-    if not skip and tostring(row.probe or "") ~= "" then
-      local role = (dep("users").find(row.owner) or {}).role or "master"
-      local value, why = probe_fn(row.probe, row, { role = role, probe_timeout_ms = opts.probe_timeout_ms })
-      if why then
-        -- A probe that could not answer wakes the model: it decides what to do about it.
-        row.probe_result = json.encode({ error = why })
-        exec("UPDATE self_wakes SET probe_result=?, updated_at=? WHERE id=?", { row.probe_result, now, row.id })
-      elseif value and value.changed == false then
-        -- Nothing changed: do not spend a model turn. Re-arm exactly as the model asked.
-        local every = tonumber(row.every_seconds)
-        if every then
-          exec("UPDATE self_wakes SET probe_result=?, due_at=?, updated_at=? WHERE id=? AND status='pending'",
-            { json.encode(value), now + every, now, row.id })
-        else
-          exec("UPDATE self_wakes SET probe_result=?, due_at=NULL, updated_at=? WHERE id=? AND status='pending'",
-            { json.encode(value), now, row.id })
-        end
-        out.skipped = out.skipped + 1
-        skip = true
-      else
-        row.probe_result = json.encode(value)
-        exec("UPDATE self_wakes SET probe_result=?, updated_at=? WHERE id=?", { row.probe_result, now, row.id })
-      end
+    -- The same one owner as the seam branch above and as the CLI's own claim (M.probe_gate).
+    if not skip and M.probe_gate(row, now, opts) then
+      out.skipped = out.skipped + 1
+      skip = true
     end
 
     if not skip then
