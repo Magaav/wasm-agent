@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {createQueueFixture, detachUnderWaCli} from './lib/landing-queue-fixture.mjs';
+import {parseChanged, NOT_SOURCE} from './parse-check.mjs';
 
 await detachUnderWaCli(import.meta.url);
 const fx = createQueueFixture({part: 'prove'});
@@ -42,6 +43,96 @@ async function proveLane() {
     {encoding: 'utf8', env: {...ENV, ...env}, timeout: 180000});
   const runsOf = file => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean) : []);
 
+  // A FILE THAT DOES NOT PARSE IS REFUSED IN SECONDS, BEFORE ANYTHING IS QUEUED (mission prove-request-parses-first,
+  // Fable 02/12 16:10Z): a "\n" escape that had become a real newline in lua/core/services_cli.lua:282 reached a
+  // 15-minute proof, and nothing between that commit and the proof had parsed a single file of the branch (stack-2,
+  // 16:05Z). Each case below is a branch of the fixture that ADDS a file its own parser rejects - and carries the stub
+  // ship check, so the only thing between it and a proof is the parse gate. The answer names the file AND its line,
+  // the branch tip is not merged, no ship check runs, and no proof row is recorded for it.
+  const PARSE_CASES = [
+    ['lua', 'lua/core/broken.lua', 'local x = 1\nlocal y = "a\nb"\nreturn x\n', 2],
+    ['sh', 'scripts/broken.sh', 'if true; then\n  echo hi\n', null],
+    ['mjs', 'scripts/broken.mjs', 'const a = ;\n', 1],
+    ['json', 'scripts/broken.json', '{\n  "a": 1,\n  "b": ,\n}\n', 3],
+  ];
+  // A branch of the fixture with one file of the case's own, and the stub plan every proof in this row runs.
+  const withStub = (name, file, content, message) => {
+    git(CANONICAL, 'checkout', '-q', '-b', name, 'main');
+    fs.mkdirSync(path.dirname(path.join(CANONICAL, file)), {recursive: true});
+    fs.writeFileSync(path.join(CANONICAL, file), content);
+    fs.writeFileSync(path.join(CANONICAL, 'scripts', 'ship-check.sh'), STUB);
+    git(CANONICAL, 'add', '-A');
+    git(CANONICAL, 'commit', '-q', '-m', message);
+    git(CANONICAL, 'checkout', '-q', 'main');
+  };
+  const recorded = name => qJson(['history', '--limit', '120']).some(e => {
+    try { return JSON.parse(e.detail).branch === name; } catch { return false; }
+  });
+  for (const [label, file, content, line] of PARSE_CASES) {
+    const name = 'change/parse-' + label;
+    withStub(name, file, content, name + ': a file that does not parse');
+    const tree = path.join(WORK, 'worker-tree-parse-' + label);
+    git(CANONICAL, 'worktree', 'add', '-q', tree, name);
+    const tip = git(CANONICAL, 'rev-parse', name).trim();
+    const shipped = path.join(WORK, 'parse-runs-' + label);
+    const refused = prove(name, tree, {STUB_SHIP_RUNS: shipped});
+    const said = refused.stdout + refused.stderr;
+    const quoted = file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const named = new RegExp('refused\\(does_not_parse: ' + quoted + ':' + (line === null ? '\\d+' : line) + '\\)').test(said);
+    check('a ' + label + ' file that does not parse is refused as refused(does_not_parse: ' + file + ':' + (line === null ? '<line>' : line) + ')',
+      refused.status === 75 && named && /Nothing was merged, proven, enqueued or pushed/.test(said), said);
+    check('...and nothing was merged, queued or proven for ' + name,
+      git(CANONICAL, 'rev-parse', name).trim() === tip && runsOf(shipped).length === 0 && !recorded(name), said);
+  }
+
+  // A BRANCH THAT PARSES IS PROVEN AS TODAY: the gate says what it judged, with which parsers, in what time.
+  withStub('change/parse-green', 'lua/core/parse-green.lua', 'return 7\n', 'change/parse-green: a file that parses');
+  const greenTree = path.join(WORK, 'worker-tree-parse-green');
+  git(CANONICAL, 'worktree', 'add', '-q', greenTree, 'change/parse-green');
+  const greenRuns = path.join(WORK, 'parse-green-runs');
+  const green = prove('change/parse-green', greenTree, {STUB_SHIP_RUNS: greenRuns});
+  const greenOut = green.stdout + green.stderr;
+  check('a branch that parses is proven as today, and its proof runs',
+    green.status === 0 && runsOf(greenRuns).length === 1 && /green in \d+s on origin\/main/.test(greenOut), greenOut);
+  check('...and the gate says what it judged, with which parsers and in what time',
+    /prove change\/parse-green: 2 added or modified file\(s\) of origin\/main\.\.\.change\/parse-green parse \(luac5\.4 -p \/ Lua 5\.4[^,)]*, bash -n\) in [\d.]+ s/.test(greenOut), greenOut);
+  // A RENAME IS AN ADD OF THE NEW PATH (amendment 16:24Z): with rename detection on - git's default - a renamed and
+  // edited file is reported as R, and R is not in --diff-filter=AM, so the new path was never parsed and a broken line
+  // moved into a new name reached the proof. This row makes a REAL rename (asserted) whose new name has a broken line.
+  const big = Array.from({length: 20}, (_, i) => 'local v' + (i + 1) + ' = ' + (i + 1)).join('\n') + '\nreturn v1\n';
+  moveMain('lua/core/rename-src.lua', big, 'fixture: a lua file big enough for a rename to be detected');
+  git(CANONICAL, 'checkout', '-q', '-b', 'change/parse-rename', 'main');
+  git(CANONICAL, 'mv', 'lua/core/rename-src.lua', 'lua/core/rename-dst.lua');
+  fs.writeFileSync(path.join(CANONICAL, 'lua/core/rename-dst.lua'), big.replace('local v3 = 3', 'local v3 = "unfinished'));
+  fs.writeFileSync(path.join(CANONICAL, 'scripts', 'ship-check.sh'), STUB);
+  git(CANONICAL, 'add', '-A');
+  git(CANONICAL, 'commit', '-q', '-m', 'change/parse-rename: a renamed file with a broken line');
+  git(CANONICAL, 'checkout', '-q', 'main');
+  const asRename = git(CANONICAL, 'diff', '--name-only', '--diff-filter=R', 'origin/main...change/parse-rename').trim();
+  const asAdded = git(CANONICAL, 'diff', '--name-only', '--diff-filter=AM', 'origin/main...change/parse-rename').trim();
+  check('(the fixture made a real rename: git reports R, and AM alone does not see the new path)',
+    /rename-dst/.test(asRename) && !/rename-dst/.test(asAdded), asRename + ' | ' + asAdded);
+  const renameTree = path.join(WORK, 'worker-tree-parse-rename');
+  git(CANONICAL, 'worktree', 'add', '-q', renameTree, 'change/parse-rename');
+  const renameRuns = path.join(WORK, 'parse-rename-runs');
+  const renamed = prove('change/parse-rename', renameTree, {STUB_SHIP_RUNS: renameRuns});
+  const renamedOut = renamed.stdout + renamed.stderr;
+  check('a renamed .lua with a broken line is refused: refused(does_not_parse: lua/core/rename-dst.lua:<line>)',
+    renamed.status === 75 && /refused\(does_not_parse: lua\/core\/rename-dst\.lua:\d+\)/.test(renamedOut) && runsOf(renameRuns).length === 0, renamedOut);
+  // THE ONE WAY A FILE IS NOT JUDGED (amendment 16:24Z): a name in NOT_SOURCE, with its reason. The list this branch
+  // ships is EMPTY - measured, see the comment on it - so the mechanism is proved with a list of the row's own, through
+  // the same function prove calls; and prove itself still refuses the same branch, because the real list has no line.
+  check('the list this branch ships is empty: no fixture of this tree is broken on purpose',
+    NOT_SOURCE.size === 0, JSON.stringify([...NOT_SOURCE]));
+  const exempt = parseChanged({repo: CANONICAL, base: 'origin/main', ref: 'change/parse-json',
+    notSource: new Map([['scripts/broken.json', 'a fixture a JSON reader must refuse']])});
+  check('a listed fixture is not refused, and the answer names it and its reason',
+    exempt.ok && exempt.checked.length === 1 && exempt.skipped.length === 1 && exempt.skipped[0].file === 'scripts/broken.json'
+      && /a fixture a JSON reader must refuse/.test(exempt.skipped[0].why), JSON.stringify(exempt));
+  const stillRefused = prove('change/parse-json', path.join(WORK, 'worker-tree-parse-json'));
+  const stillOut = stillRefused.stdout + stillRefused.stderr;
+  check('...and prove still refuses that branch: the shipped list is empty and no switch overrides it',
+    stillRefused.status === 75 && /refused\(does_not_parse: scripts\/broken\.json:3\)/.test(stillOut), stillOut);
   // (1a, 1b, 1d, 2) A worker proves its branch; the landing then merges and pushes only.
   branch('change/prove', 'scripts/ship-check.sh', STUB);
   const runs = path.join(WORK, 'prove-runs');

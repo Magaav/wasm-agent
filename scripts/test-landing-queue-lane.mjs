@@ -259,9 +259,18 @@ async function reexec() {
   const w = lander(['land', '--branch', 'change/reexec', '--owner', SESSION], {STUB_SHIP_RUNS: shipRuns, STUB_PLAN: 'narrow 1 row(s)'});
   const wId = Number(/#(\d+)[^\n]*waiting/.exec(await waitFor(w, /#(\d+)[^\n]*waiting/, 'the waiter to queue'))[1]);
   // main's queue code moves: the queue's own files, one line different.
-  // + sqlite-open.mjs (solo/sqlite-open-helper) and door-slots.mjs (solo/door-proof-slots): the queue's code
-  // imports them, so main's snapshot carries them.
-  const files = ['scripts/landing-queue.mjs', 'scripts/lib/landing-queue.mjs', 'scripts/lib/sqlite-lease.mjs', 'scripts/lib/ship-select.mjs', 'scripts/lib/deploy-' + 'gate.mjs', 'scripts/lib/landing-baseline.mjs', 'scripts/lib/sqlite-open.mjs', 'scripts/lib/door-slots.mjs'];
+  //
+  // THE FILES ARE ASKED OF THE QUEUE ITSELF, never spelled here: `landing-paths --code` is the queue's own answer to
+  // "what is my code" (QUEUE_CODE + QUEUE_CODE_EXTRA, the files a snapshot has to be able to start with, imports and
+  // the modules they spawn), so a file the queue adds to that list arrives on the fixture's main with no edit here.
+  // A hand-written list of eight files was here, and stack-3b went red on it (02/12 17:06Z): when
+  // scripts/parse-check.mjs joined QUEUE_CODE (prove-request-parses-first), main had no copy of it, newerQueueCode()
+  // read one missing blob as "this tree has no queue code on main", and the waiter was granted by the OLD code instead
+  // of re-executing - the case below measured that as a land on the lease.
+  const files = String(spawnSync(process.execPath, [CLI, 'landing-paths', '--code'], {encoding: 'utf8'}).stdout || '')
+    .split('\n').filter(Boolean);
+  check('(the queue says what its code is, and the answer names its own command line)',
+    files.includes('scripts/landing-queue.mjs') && files.length >= 8, JSON.stringify(files));
   const src = path.resolve(path.dirname(CLI), '..');
   for (const f of files) { fs.mkdirSync(path.dirname(path.join(CANONICAL, f)), {recursive: true}); fs.copyFileSync(path.join(src, f), path.join(CANONICAL, f)); }
   fs.appendFileSync(path.join(CANONICAL, 'scripts/landing-queue.mjs'), '\n// fixture: the queue code moved\n');
