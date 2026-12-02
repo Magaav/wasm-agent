@@ -276,6 +276,20 @@ wa_read_node_pid() { # [unit] -> WA_NODE_PID, WA_NODE_PID_SOURCE (unit|file|port
 wa_node_pid() { wa_read_node_pid "${1:-}"; printf '%s' "$WA_NODE_PID"; }
 
 # --- the running node --------------------------------------------------------------------------
+# CAN THIS MACHINE BE ASKED WHO HOLDS A PORT AT ALL? `wa_port_pid` answers from `ss`, from `netstat`, or from
+# the kernel's /proc - and any of the three can be missing: a slim image ships no `ss`, a container no
+# `netstat`, a host without procfs no /proc. An empty pid is then ambiguous, because "nothing is listening" and
+# "nothing here can say" are the same empty string, and a caller that reads the second as the first reports a
+# healthy node as broken. That is lesson les-f74ed81fd1cd exactly: with `ss` off the PATH, verify-install called
+# a healthy install FAILED. This is that distinction as one function - the name of the probe that can answer,
+# or empty when none can.
+wa_port_probe() {
+  if command -v ss >/dev/null 2>&1; then printf 'ss'; return 0; fi
+  if command -v netstat >/dev/null 2>&1; then printf 'netstat'; return 0; fi
+  if [ -d "${WA_PROC_ROOT:-/proc}/net" ]; then printf 'proc'; return 0; fi
+  printf ''
+}
+
 # The pid listening on a TCP port, empty when nothing is or when this machine cannot be asked. `ss` first
 # because it names the pid directly; `netstat -ano` on Windows, matching the *local* address only; and
 # `/proc` last, because a container image often carries none of the tools and answered "nothing is
