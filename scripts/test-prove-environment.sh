@@ -150,8 +150,14 @@ ok 'a record that is not there is unknown' \
 # waving the row through. Read here so a reader does not need a 20-minute prove to see the call site.
 ok 'the prove leg asks health before it files a row as main red' \
   "$(grep -qF 'wa_health_row_state "$health_json" "$basecommit"' "$ROOT/scripts/ship-check.sh" && echo 1 || echo 0)"
-ok 'and it refuses (exit 3) instead of waving the row through' \
-  "$(grep -q 'environment differs from main-health' "$ROOT/scripts/ship-check.sh" && grep -q 'nothing was judged about this branch: the prove environment' "$ROOT/scripts/ship-check.sh" && echo 1 || echo 0)"
+# AND IT ACTS ON IT BY THE OWN-ROWS SPLIT (amendment 2026-12-02T11:22:19Z): the refusal is not a blanket one any more -
+# the decision is the lib's, and the three cases have their own rows (scripts/test-prove-own-row.sh,
+# scripts/test-prove-tolerates-others.sh, scripts/test-prove-environment-broken.sh, which assert each arm's behaviour).
+# What this row keeps is the wiring: the leg asks whose row it is, and every outcome goes through one verdict.
+ok 'and the differing rows go through the own-rows split, not a blanket refusal' \
+  "$(grep -q 'wa_row_is_own' "$ROOT/scripts/ship-check.sh" && grep -q 'wa_prove_differing_verdict' "$ROOT/scripts/ship-check.sh" \
+     && grep -q 'refuse-own\*)' "$ROOT/scripts/ship-check.sh" && grep -q 'refuse-many\*)' "$ROOT/scripts/ship-check.sh" \
+     && grep -q 'NOT JUDGED, not this branch' "$ROOT/scripts/ship-check.sh" && echo 1 || echo 0)"
 
 printf 'test-prove-environment: %s checks, all ok\n' "$checks"
 

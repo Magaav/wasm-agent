@@ -1186,10 +1186,22 @@ check_now() { name=$1; shift
   # WA_MESH=1, and rows that read the machine went red for it - landing-queue, landing-baseline and mission-verb
   # ("landing is the orchestrator's ... land from a worker is refused") were red in the prove and green in
   # main-health on the same commit. A row that tests one of these variables sets it itself.
-  local -a row_unset=()
-  while IFS= read -r v; do [ -n "$v" ] && row_unset+=(-u "$v"); done < <(wa_row_unset_flags)
-  WASM_AGENT_HOME="${WASM_AGENT_HOME:-$row_home}" wa_environment_retry "$name" "$work/check-$name.log" \
-    env ${row_unset[@]+"${row_unset[@]}"} "$@"; c=$?
+  # NOT EXEC'ED THROUGH `env` (measured 02/12 by this change's own prove, and it is the lesson
+  # scripts/lib/fast-row-exec.sh already carries for the Lua rows): `env` cannot run a shell FUNCTION. check_now is
+  # driven directly by scripts/test-fast-failed-evidence.sh and scripts/test-fast-skip-count.sh, whose rows ARE
+  # functions, so the wrapper turned them into `env failing_row` - exit 127, "No such file or directory", an empty
+  # row log and a red "the row's log was not kept". So the runner takes the caller's variables away around the row
+  # and puts them back: the row and every child it forks see none of them, a function is still a function, and the
+  # rows after this one see exactly the environment the runner had (check_now also runs in the pool's subshell, but
+  # WA_FAST_JOBS=1 runs it in fast.sh's own shell, so the restore is not decoration).
+  local -a row_env_saved=()
+  while IFS= read -r v; do
+    [ -n "$v" ] || continue
+    row_env_saved+=("$v=${!v-}")
+    unset "$v"
+  done < <(wa_row_unset_flags)
+  WASM_AGENT_HOME="${WASM_AGENT_HOME:-$row_home}" wa_environment_retry "$name" "$work/check-$name.log" "$@"; c=$?
+  for v in ${row_env_saved[@]+"${row_env_saved[@]}"}; do export "${v?}"; done
   ran=$((ran + 1)); ms=$(( $(fast_now_ms) - s ))
   if [ "$c" = 0 ]; then
     # A GREEN ROW THAT PRINTED SKIP IS A SKIP, NOT A PASS (item 10 of the node-ops round). Measured 19/11:
