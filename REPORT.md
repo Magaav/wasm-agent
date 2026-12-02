@@ -126,5 +126,102 @@ deploy is run from a checkout. Consequence for the update path: an update on ave
 verdict above therefore comes from the repository's own verifier run from `git archive` trees, not from a
 content diff of the installed file. I did not work around the guard.
 
-## Rows (step 1-2)
-Not started yet: step 0 was the ordered first deliverable.
+
+## Amendment acted on: `[amendment 2026-12-02T13:13:41Z from the planner]` (Fable 02/12 ~13:20Z)
+
+The decision (1)+(2)+(3) replaces step 1-2 of the brief; nothing in it was declined. (4) the `deploy.sh`
+self-copy and (5) the turn-guard leak are out of scope and untouched.
+
+### (1) ONE function answers "which pid is the node"
+
+`scripts/lib/service-target.sh` (the file every deploy-side reader already sources):
+
+| function | what it does |
+|---|---|
+| `wa_service_scope [unit]` | the scope a unit lives in: `--user` first, then the system manager; exits 1 when no manager knows the unit. A fixture that answered with `WA_SERVICE_UNIT_FILE`/`WA_SERVICE_PID` is never asked of the host's own managers. |
+| `wa_service_pid [unit]` | the unit's `MainPID`, asked in that scope (was: a bare `systemctl`, which cannot see a `--user` unit). |
+| `wa_read_node_pid [unit]` | **the one answer**: fills `WA_NODE_PID`, `WA_NODE_PID_SOURCE` (`unit`/`file`/`port`/`none`), `WA_NODE_PID_CLAIM`, `WA_NODE_UNIT`. Under a unit the pid file is not read at all; without one the file counts only when it names the port holder, and a disagreement is in the sentence. |
+| `wa_node_pid [unit]` | the pid alone. |
+
+Callers, all of them now asking it instead of reading `serve.pid` themselves:
+
+- `scripts/verify-install.sh` — `the pid on :$PORT is the node` (renamed from `the listener is the recorded pid`).
+  OK means the machine's answer names the pid on the port; a stale file is red **about the record**, with both
+  pids and the file's path in the sentence.
+- `scripts/deploy.sh:867-901` (the port gate) and `:2274` (the post-restart check). The sentinel's
+  `node.json` record is now asked only where the file is the record (`WA_NODE_PID_SOURCE != unit`).
+- `scripts/release-install.sh:167` — sources `scripts/lib/service-target.sh` from its own tree/install.
+- `lua/core/services_cli.lua` — `M.own_pid`, `M.unit_pid`, `M.node_pid`, and `M.supervisor` built on them;
+  the unit is asked through `host.exec` (`--user` first, then the system manager) and the pid file is not read
+  while the unit answers. `serve_pid_paths` also gained `~/.local/bin/serve.pid`: the list did not contain the
+  directory avell's node lives in, so on that machine the CLI read no pid file at all.
+- `rust/wa-sentinel/src/main.rs` — `unit_main_pid()` (new) and `adopt_legacy`: under a unit the listener is
+  adopted when the unit's MainPID names it, and `serve.pid` is not read; without a unit the old rule stands.
+
+### (2) Under a unit nobody writes `serve.pid`
+
+- `scripts/upgrade.sh`: `record_node_pid <pid>` is the one writer; under a unit it writes nothing and removes
+  the copy it finds. All four write sites go through it — the nohup start (`:1160`), the Windows
+  `Start-Process` record (`:1158-1162`), the watchdog's `kernel.pid` copy (`:1303`), the managed-unit restart
+  (`:1318`) and the rollback (`:1400`). `MANAGED_UNIT` is now decided by the shared answer as well as by the
+  `/proc/<pid>/cgroup` read, and the upgrade removes an existing `serve.pid` as soon as it knows a unit owns
+  the node (`:1032-1035`). Without a unit the file stays the record.
+- `rust/wa-sentinel/src/main.rs`: the unit start path already recorded the unit's MainPID instead of spawning,
+  and now also removes a `serve.pid` found beside the install.
+
+### (3) `services_cli` uses the same function
+
+Row 4 below. On a machine with a unit, `wa services stop|start|enable` is refused with
+`served by pid <MainPID> (the unit <unit>); ask it`, instead of running beside the node.
+
+## Rows (red on base, green on the branch)
+
+`bash scripts/test-node-pid-has-one-owner.sh [--row unit-verify|unit-upgrade|no-unit-mismatch]` and the
+last two sections of `scripts/test-services-cli-served.lua`. Registered in the gate at
+`scripts/test.sh:542` (`gate_run bash scripts/test-node-pid-has-one-owner.sh`); the Lua row is a fast-path
+row by name already. Hermetic: a scratch install, a scratch home, a stub `ss`/`curl` and a stub node binary,
+and the machine's answer stated through the seams the library already has (`WA_SERVICE_PID`,
+`WA_SERVICE_UNIT_FILE`). No real install, no real unit, no real manager.
+
+| row | asserts | on `origin/main` (852a101f2) |
+|---|---|---|
+| `unit-verify` — a stale `serve.pid` beside a live unit | the pid check is **ok**, the sentence names the unit and `MainPID 4242`, and the stale pid appears nowhere in the verdict (the file is `chmod 000`) | **RED** (3 of 4): there is no such row, and the file is what is read |
+| `unit-upgrade` — an upgrade under a unit | the run is not refused as a turn, it names `wa-serve.service`, the `serve.pid` copy is **removed**, and it says so | **RED** (3 of 4): the copy survives, and the removal is silent because it does not happen |
+| `no-unit-mismatch` — no unit, file names 4242, port held by 1234 | **red** verdict that names both pids, the file's path, and says the file is `stale` and `not trusted` | **RED** (7 of 7): no such sentence |
+| `services-cli-served` (sections 9-11) | a user unit is the supervisor (pid 4242, `source=unit`), **no pid file read**, `stop` refused, `status` gated but not mutating, the unit wins over a live pid file, a stopped unit falls back to the file | **RED** on the unit half (the CLI has no unit probe at all) |
+
+Base evidence: a worktree at `origin/main` (`852a101f2`) with these two test files copied in — the three
+shell rows above, plus the Lua row run against the same tree.
+
+## Live check on avell (read-only)
+
+`bash scripts/verify-install.sh` from this tree, against the real install:
+
+- `ok the install is where the service runs it - /home/victor/.local/bin (the service wa-serve.service runs
+  /home/victor/.local/bin/wa)` — now read from the **user** unit; before, the plain `systemctl` could not see
+  it and the answer came from the port holder.
+- `ok the pid on :8799 is the node - the unit wa-serve.service runs the node: MainPID 1133, and no serve.pid
+  is read while a unit owns it; listener 1133` — the stale-file red that opened this mission is gone, and the
+  file was not read.
+- The remaining reds in that run are this tree, not the install: `the tree is clean` (uncommitted work) and
+  `shipped scripts/{deploy,upgrade}.sh == repo` (the tree is modified on purpose).
+
+Note: `/home/victor/.local/bin/serve.pid` is still there (2335382) — this mission never writes to, deletes from
+or restarts the real install. The next upgrade run under the unit is what removes it.
+
+The live `wa services status …` was **not** evidence for the Lua row: the installed binary embeds its own Lua
+unless `WASM_AGENT_LUA_ROOT` names a tree, so the row (which runs this tree's Lua) is the evidence.
+
+## Pre-existing failures, not touched
+
+- `bash scripts/test-deploy-service-target.sh`: **15 of 33 on the branch and 15 of 33 on `origin/main`** — the
+  fixture's `deploy.sh` inherits `turn_owner=cli` from this harness and refuses at the turn-owner gate before
+  the check under test (step 0's finding). Unchanged by this patch; the count is identical on both sides.
+
+## What I did not do
+
+- Never touched the real install, `wa-serve.service`, or the real home's files: no write, no delete, no restart.
+- Did not change (4) `deploy.sh`'s self-copy or (5) the turn-guard leak — out of scope by the amendment.
+- `cargo check` of `rust/wa-sentinel` passes; I did not run its full test suite, and no row covers the Rust
+  half (the sentinel's own unit path is exercised by the existing `test-node-instances.sh` suite, which needs a
+  real user manager and skips here).

@@ -135,14 +135,25 @@ function M.serve_pid_paths(options)
   if home ~= '' then
     paths[#paths + 1] = home .. '/AppData/Local/wasm-agent/serve.pid'
     paths[#paths + 1] = home .. '/.local/share/wasm-agent/serve.pid'
+    -- The install directory avell's node actually lives in: without it this reader finds no pid file at
+    -- all on that machine, and `wa services start` refuses nothing.
+    paths[#paths + 1] = home .. '/.local/bin/serve.pid'
   end
   return paths
 end
 
--- <options> -> { pid, path } | nil. options.read_file/options.pid/options.paths are the row seams.
-function M.supervisor(options)
-  options = type(options) == 'table' and options or {}
-  local read_file = options.read_file or host.read_file
+-- WHICH PID IS THE NODE (02/12, Fable). ONE ANSWER, asked in the same order scripts/lib/service-target.sh
+-- asks it, so `wa services` and the scripts that deploy cannot disagree:
+--
+--   1. the unit that runs this install, asked in the scope the unit lives in (`--user` first, then the system
+--      manager - a bare `systemctl` cannot see a user unit, and this laptop's node is one). Under a unit the
+--      pid file is NOT read: a copy beside a unit goes stale the moment systemd restarts the node on its own
+--      (measured on avell 02/12: the file named 2335382, the unit's MainPID was 1133 after the next boot).
+--   2. only without a unit, an install serve.pid, and only when the pid it names is a live node process.
+--
+-- Before this the CLI path list did not contain the directory avell's node lives in, so on that machine
+-- `wa services start` refused nothing and printed its own empty registry as the node state.
+function M.own_pid(options)
   local mine = tonumber(options.pid or 0) or 0
   if mine == 0 then
     local source = type(host.process_identity) == 'function' and host.process_identity or host.runtime_info
@@ -150,18 +161,68 @@ function M.supervisor(options)
     local info = ok and type(raw) == 'string' and (json.decode(raw) or {}) or {}
     mine = tonumber(info.process_id) or 0
   end
+  return mine
+end
+
+-- The unit's MainPID, asked in the scope the unit lives in. <unit>, <options> -> pid | nil.
+-- options.exec runs one command (host.exec by default, which answers {code,stdout,stderr} as JSON) and is the
+-- row seam; a fixture whose machine has no unit passes one that answers nothing, so the host's own unit is
+-- never read into a scratch test.
+function M.unit_pid(unit, options)
+  options = type(options) == 'table' and options or {}
+  local exec = options.exec or host.exec
+  if type(exec) ~= 'function' then return nil end
+  unit = tostring(unit or '')
+  if unit == '' then return nil end
+  for _, scope in ipairs({ '--user', '' }) do
+    local command = 'systemctl ' .. (scope ~= '' and (scope .. ' ') or '') ..
+      'show ' .. unit .. ' -p MainPID --value 2>/dev/null'
+    local ok, raw = pcall(exec, command, '', 5)
+    if ok and type(raw) == 'string' then
+      -- host.exec answers one JSON object; a seam may answer the pid alone. Only a number is a pid.
+      local out = raw:match('"stdout"%s*:%s*"([^"]*)"') or raw
+      local pid = tonumber(out:match('%d+') or '')
+      if pid and pid > 0 then return pid end
+    end
+  end
+  return nil
+end
+
+-- <options> -> { pid, source = 'unit'|'file', path?, unit? } | nil. The one answer.
+function M.node_pid(options)
+  options = type(options) == 'table' and options or {}
+  local unit = options.unit
+  if unit == nil then
+    unit = type(host.getenv) == 'function' and tostring(host.getenv('WA_SERVICE_UNIT') or '') or ''
+    unit = unit:gsub('%s+$', '')
+  end
+  if unit == '' then unit = 'wa-serve.service' end
+  local served = M.unit_pid(unit, options)
+  if served then return { pid = served, source = 'unit', unit = unit } end
+  local read_file = options.read_file or host.read_file
+  local mine = M.own_pid(options)
   for _, path in ipairs(M.serve_pid_paths(options)) do
     local ok, text = pcall(read_file, path)
     if ok and type(text) == 'string' then
-      local pid = tonumber(text:match('%d+'))
-      if pid and pid > 0 and pid ~= mine then
+      local recorded = tonumber(text:match('%d+'))
+      if recorded and recorded > 0 and recorded ~= mine then
         -- A pid file outlives its process (deploy.sh says so); liveness decides, never the file.
-        local alive = options.alive and options.alive(pid) or pcall(read_file, '/proc/' .. tostring(pid) .. '/cmdline')
-        if alive then return { pid = pid, path = path } end
+        local alive = options.alive and options.alive(recorded) or pcall(read_file, '/proc/' .. tostring(recorded) .. '/cmdline')
+        if alive then return { pid = recorded, source = 'file', path = path } end
       end
     end
   end
   return nil
+end
+
+-- <options> -> { pid, path, source, unit } | nil: another process serves this node.
+function M.supervisor(options)
+  options = type(options) == 'table' and options or {}
+  local mine = M.own_pid(options)
+  local who = M.node_pid(options)
+  if not who or who.pid == mine then return nil end
+  return { pid = who.pid, source = who.source, unit = who.unit,
+           path = who.path or ('the unit ' .. tostring(who.unit)) }
 end
 
 -- <verb>, <options> -> nil, or { pid, path, mutating, line } when another process serves this node.

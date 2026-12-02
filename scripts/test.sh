@@ -535,6 +535,11 @@ fi
 # the two port suites above; the two pinned blobs have to be in this repository's object store, and a
 # shallow checkout fails here by name instead of reading as a pass.
 set +e
+# WHICH PID IS THE NODE (02/12): under a unit it is the unit MainPID and no serve.pid is read; an upgrade under
+# a unit writes none and removes the copy it finds; without a unit a mismatch is said by name. Hermetic: a
+# scratch install, a stub ss/curl and a stub node binary, and the machine answer stated through the seams
+# scripts/lib/service-target.sh already has (WA_SERVICE_PID / WA_SERVICE_UNIT_FILE).
+gate_run bash scripts/test-node-pid-has-one-owner.sh
 gate_run bash scripts/test-deploy-service-target.sh
 SERVICE_TARGET_STATUS=$?
 set -e

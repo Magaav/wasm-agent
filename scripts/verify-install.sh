@@ -305,14 +305,29 @@ else
     *) record fail "the self-wake loop" "$WAKE_LINES" ;;
   esac
 fi
-SERVE_PID="$(tr -d '[:space:]' < "$INSTALL_DIR/serve.pid" 2>/dev/null)"
 if command -v powershell.exe >/dev/null 2>&1; then
-  LISTENER="$(powershell.exe -NoProfile -Command "Get-NetTCPConnection -State Listen -LocalPort $PORT -ErrorAction SilentlyContinue | Select-Object -First 1 | ForEach-Object { \$_.OwningProcess }" 2>/dev/null | tr -d '\r')"
+  LISTENER="$(powershell.exe -NoProfile -Command "Get-NetTCPConnection -State Listen -LocalPort $PORT -ErrorAction SilentlyContinue | Select-Object -First 1 | ForEach-Object { \\$_.OwningProcess }" 2>/dev/null | tr -d '\r')"
 else
   LISTENER="$(ss -ltnp 2>/dev/null | awk -v p=":$PORT" '$4 ~ p"$" { if (match($0,/pid=[0-9]+/)) print substr($0,RSTART+4,RLENGTH-4) }' | head -1)"
 fi
-record "$([ -n "$SERVE_PID" ] && [ "$SERVE_PID" = "$LISTENER" ] && echo ok || echo fail)" \
-  "the listener is the recorded pid" "serve.pid ${SERVE_PID:-none}, listener ${LISTENER:-none}"
+# 3c. WHICH PID IS THE NODE (02/12): one answer, shared with deploy.sh and upgrade.sh through
+#     scripts/lib/service-target.sh. Under a unit it is systemd's MainPID and serve.pid is NOT read - a copy
+#     beside a unit goes stale the moment systemd restarts the node on its own (measured on avell 02/12: the
+#     file named 2335382, the unit's MainPID was 1133); without a unit the file must name the process on the
+#     port, and a disagreement is said by name, not trusted.
+WA_NODE_PID=""; WA_NODE_PID_SOURCE=none; WA_NODE_PID_CLAIM=""
+if command -v wa_read_node_pid >/dev/null 2>&1; then
+  wa_read_node_pid
+else
+  WA_NODE_PID="$(tr -d '[:space:]' < "$INSTALL_DIR/serve.pid" 2>/dev/null)"
+  WA_NODE_PID_CLAIM="serve.pid $INSTALL_DIR/serve.pid names ${WA_NODE_PID:-nothing}; no service-target helper beside this script, so nothing asked the machine which pid is the node"
+fi
+# OK means the machine's own answer names the pid on the port: under a unit, systemd's MainPID; without one,
+# a serve.pid that names that process. A file that names anything else is a stale record - the node may well
+# be the one listening, and the red is about the RECORD disagreeing with the machine, which is what a
+# verifier of an install is for. It is said with both pids and the file's path, never as a bare mismatch.
+record "$([ -n "$WA_NODE_PID" ] && [ "$WA_NODE_PID" = "$LISTENER" ] && [ "$WA_NODE_PID_SOURCE" != port ] && echo ok || echo fail)" \
+  "the pid on :$PORT is the node" "$WA_NODE_PID_CLAIM; listener ${LISTENER:-none}"
 
 # 4. the supervisor
 SENTINEL="$INSTALL_DIR/wa-sentinel.exe"; [ -x "$SENTINEL" ] || SENTINEL="$INSTALL_DIR/wa-sentinel"

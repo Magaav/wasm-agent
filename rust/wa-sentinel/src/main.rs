@@ -1041,14 +1041,27 @@ fn verify_target(port: u16, probe_identity: bool) -> Result<u32> {
 /// expected node id, and the live node announces exactly that id. The record is written **before**
 /// the stop, so the creation marker is saved while the process is still alive.
 fn adopt_legacy(port: u16, listener: u32, home: &Path, install: &Path) -> Result<u32> {
-    let serve_pid = install
-        .parent()
-        .and_then(|dir| std::fs::read_to_string(dir.join("serve.pid")).ok())
-        .and_then(|text| text.trim().parse::<u32>().ok());
-    match serve_pid {
-        Some(pid) if pid == listener => {}
-        Some(pid) => bail!("refusing to adopt pid {listener} on port {port}: serve.pid records {pid}"),
-        None => bail!("refusing to adopt pid {listener} on port {port}: no lifecycle record and no serve.pid, so it cannot be proven to be this node"),
+    // WHICH PID IS THE NODE (02/12): ONE ANSWER, in the same order scripts/lib/service-target.sh asks it.
+    // Under a unit it is systemd MainPID and `serve.pid` is NOT read: that file is a copy which goes stale
+    // whenever systemd restarts the node on its own (measured on avell 02/12: the file named 2335382, the
+    // unit MainPID was 1133), and a stale copy is exactly what made this adoption refuse the node the unit
+    // was really running. Without a unit the file stays the record, and it must name this listener.
+    if let Some(unit) = owning_unit(install) {
+        match unit_main_pid(&unit) {
+            Some(pid) if pid == listener => {}
+            Some(pid) => bail!("refusing to adopt pid {listener} on port {port}: {unit} runs pid {pid}, not this listener"),
+            None => bail!("refusing to adopt pid {listener} on port {port}: {unit} owns this node and reports no MainPID"),
+        }
+    } else {
+        let serve_pid = install
+            .parent()
+            .and_then(|dir| std::fs::read_to_string(dir.join("serve.pid")).ok())
+            .and_then(|text| text.trim().parse::<u32>().ok());
+        match serve_pid {
+            Some(pid) if pid == listener => {}
+            Some(pid) => bail!("refusing to adopt pid {listener} on port {port}: serve.pid records {pid}"),
+            None => bail!("refusing to adopt pid {listener} on port {port}: no lifecycle record and no serve.pid, so it cannot be proven to be this node"),
+        }
     }
     match instance::process_image(listener) {
         Some(image) if instance::same_path(&image, install) => {}
@@ -1336,6 +1349,28 @@ fn owning_unit(_binary: &Path) -> Option<String> {
     None
 }
 
+/// The pid the unit reports for the node it runs. systemd MainPID is the one authority under a unit, and the
+/// scope is read rather than assumed (`unit_is_user`): a bare `systemctl show` cannot see a `systemd --user`
+/// unit, and this laptop's node is one.
+#[cfg(target_os = "linux")]
+fn unit_main_pid(unit: &str) -> Option<u32> {
+    let user = unit_is_user(unit);
+    let mut show = std::process::Command::new("systemctl");
+    if user {
+        show.arg("--user");
+    }
+    show.args(["show", unit, "-p", "MainPID", "--value"])
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8_lossy(&output.stdout).trim().parse::<u32>().ok())
+        .filter(|pid| *pid > 0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unit_main_pid(_unit: &str) -> Option<u32> {
+    None
+}
+
 /// Restart through the unit, and record *its* MainPID as the node's pid. That record is the fix for the
 /// stale-`serve.pid` class too: the pid written here is the one the supervisor itself reports, not one
 /// this process guessed.
@@ -1355,17 +1390,11 @@ fn start_via_unit(unit: &str) -> Result<u32> {
              this watcher will not spawn a second serve beside it - run `sudo systemctl restart {unit}`"
         );
     }
-    let mut show = std::process::Command::new("systemctl");
-    if user { show.arg("--user"); }
-    let pid = show
-        .args(["show", unit, "-p", "MainPID", "--value"])
-        .output()
-        .ok()
-        .and_then(|output| String::from_utf8_lossy(&output.stdout).trim().parse::<u32>().ok())
-        .unwrap_or(0);
-    if pid == 0 {
-        bail!("node_owned_by_unit: {unit} restarted but reports no MainPID; check `systemctl status {unit}`");
-    }
+    // ONE ANSWER for "which pid is the node" (02/12): the unit MainPID, asked in the scope the unit lives in.
+    let pid = match unit_main_pid(unit) {
+        Some(pid) => pid,
+        None => bail!("node_owned_by_unit: {unit} restarted but reports no MainPID; check `systemctl status {unit}`"),
+    };
     say(&format!("{unit} restarted; its MainPID is {pid}"));
     Ok(pid)
 }
@@ -1381,7 +1410,21 @@ fn start_node(binary: &Path, reason: &str) -> Result<u32> {
     // time and got the first kicked off the phone.
     if let Some(unit) = owning_unit(binary) {
         say(&format!("{unit} owns this node's serve (systemd); asking the unit instead of spawning a second node"));
-        return start_via_unit(&unit);
+        let pid = start_via_unit(&unit)?;
+        // UNDER A UNIT NOBODY WRITES serve.pid (02/12): systemd owns the pid, and a copy beside the install
+        // goes stale the moment systemd restarts the node without a script watching (measured on avell: the
+        // file named the pid a previous upgrade had restarted the unit onto, while the unit MainPID was the
+        // one started at the next boot). Remove the copy rather than keep a second answer alive.
+        if let Some(dir) = binary.parent() {
+            let file = dir.join("serve.pid");
+            if file.exists() {
+                match std::fs::remove_file(&file) {
+                    Ok(()) => say(&format!("removed {}: {unit} owns this node's pid, so a copy there would be a second answer", file.display())),
+                    Err(error) => audit("serve-pid-remove-failed", &file.display().to_string(), &error.to_string()),
+                }
+            }
+        }
+        return Ok(pid);
     }
     let ui = ui_dir();
     let port = node_port();
