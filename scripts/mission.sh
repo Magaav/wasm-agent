@@ -950,6 +950,32 @@ amend_record() { # <mission dir> <sha> <stamp> <state> <session> <receipt> <deta
   printf '%s %s %s %s %s %s\n' "$2" "$3" "$4" "${5:--}" "${6:--}" "${7:--}" >>"$1/amend.log"
 }
 
+# A STAMP NAMES ONE AMENDMENT, SO TWO IN THE SAME SECOND CANNOT SHARE IT (measured 02/12, mission
+# three-flakies-at-the-source). The stamp was `date -u +%FT%TZ`, so two amendments delivered inside one second
+# carried the SAME stamp: brief.md then held two headings a reader - and the row that asserts one heading per
+# stamp (scripts/test-mission-amend.mjs, "and it is in the brief once, under one heading") - cannot tell apart.
+# It was red in proof after proof on a fact about the clock, never about the code under test. The FORMAT is
+# unchanged (UTC, whole seconds, the form the mission protocol and every other row reads) and a second the
+# mission already carries is skipped, so a stamp still names exactly one amendment and still moves forward -
+# which is the property "an amendment is newer than the brief" rests on.
+amend_stamp_free() { # <mission dir> -> a UTC stamp this mission records no amendment under
+  local dir=${1-} stamp n=0
+  while [ "$n" -lt 3 ]; do
+    stamp=$(date -u +%FT%TZ)
+    if { [ -s "$dir/brief.md" ] && grep -qF -- "## Amendment $stamp (from the planner)" "$dir/brief.md" 2>/dev/null; } \
+      || { [ -s "$dir/amend.log" ] && grep -qF -- " $stamp " "$dir/amend.log" 2>/dev/null; }; then
+      n=$((n + 1))
+      sleep 1
+      continue
+    fi
+    printf '%s\n' "$stamp"
+    return 0
+  done
+  # Three seconds of collisions: a stamp is still printed (an amend that says nothing is worse), and it is the
+  # one the clock gave - the brief's headings may then repeat, which the caller's own words would say.
+  printf '%s\n' "$stamp"
+}
+
 # The note as the worker sees it: the stamp first, so the transcript, brief.md and the report carry the same
 # words and the same time, and the prompt template's instruction (name the amendment by its stamp) can be met.
 amend_label() { printf '[amendment %s from the planner] %s' "$1" "$2"; }
@@ -999,6 +1025,22 @@ amend_turn_started() { # <mission dir> <session id> <epoch the resume started> <
   [ "$state" = active ] && [ "$upd" -ge "$3" ] && return 0
   tail -c +"$(( $4 + 1 ))" "$1/out.log" 2>/dev/null | grep -q '</turn>' && return 0
   return 1
+}
+
+# THE TURN'S OWN LAST WORD (measured 02/12, mission three-flakies-at-the-source). The marker above says a turn was
+# STARTED, and for a mission whose provider cannot be reached the CLI starts one and fails it in the same breath
+# ("run_failed: provider_unreachable", done says rc=1) - so amend answered RESUMED for a resume that ran nothing and
+# scripts/test-mission-amend-resume.mjs case 3 was red in two proofs of three. The resume runner writes the turn's rc
+# into <mission>/done, so that rc is read here. It is only THIS resume's when the stamp in it is the one the resume
+# started at or later: an older turn's done says nothing about this one.
+amend_done_rc() { # <mission dir> <the UTC stamp this resume started at> -> its rc, or nothing
+  local line stamp
+  line=$(cat "$1/done" 2>/dev/null) || return 0
+  [ -n "$line" ] || return 0
+  stamp=$(printf '%s' "$line" | sed -n 's/.*\([0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z\)$/\1/p')
+  [ -n "$stamp" ] || return 0
+  [ "$stamp" \< "$2" ] && return 0
+  printf '%s' "$line" | sed -n 's/^rc=\([0-9][0-9]*\).*/\1/p'
 }
 
 # WHICH SESSION IS THE WORKER. Three answers, in this order, because the worker's own line is late: the CLI
@@ -1144,7 +1186,7 @@ cmd_amend() {
         return 0 ;;
     esac
   fi
-  if [ -n "$stamp" ]; then append=no; else stamp=$(date -u +%FT%TZ); fi
+  if [ -n "$stamp" ]; then append=no; else stamp=$(amend_stamp_free "$M"); fi
 
   if [ "$append" = yes ]; then
     size_before=$(wc -c <"$brief")
@@ -1368,9 +1410,26 @@ AMEND_RUNNER
   # for the turn itself - the node's run lease for this session active after the spawn, or the CLI's own first
   # line of a turn in out.log - and calls it what it is when the runner is gone before that.
   wait_limit=${AMEND_RESUME_WAIT_SECONDS:-60}; case $wait_limit in ''|*[!0-9]*|0) wait_limit=60 ;; esac
-  waited=0; verdict=''
+  # A TURN THAT DIED IN ITS FIRST SECOND IS NOT A TURN (measured 02/12, mission three-flakies-at-the-source: case 3
+  # of scripts/test-mission-amend-resume.mjs - the mission whose provider is not there - was red in two proofs of
+  # three). The marker amend_turn_started looks for is there for an unreachable provider too: the node holds a run
+  # lease for the instant the CLI starts the turn and fails it, so the first poll said "running" and amend answered
+  # RESUMED for a resume that ran nothing. A marker is not the verdict: once the turn has started, the runner's own
+  # rc is read (amend_done_rc) inside a short confirmation window - ended rc=0 inside it is RESUMED, ended badly is
+  # resume_failed with the runner's own words, and still running when the window closes is RESUMED because it is.
+  confirm_limit=${AMEND_RESUME_CONFIRM_SECONDS:-3}; case $confirm_limit in ''|*[!0-9]*|0) confirm_limit=3 ;; esac
+  started_stamp=$(date -u +%FT%TZ)
+  waited=0; verdict=''; confirmed=0; confirm_until=0; turn_rc=''
   while [ "$waited" -lt "$wait_limit" ]; do
-    if amend_turn_started "$M" "$sid" "$started" "$out_from"; then verdict=running; break; fi
+    if [ "$confirmed" = 0 ] && amend_turn_started "$M" "$sid" "$started" "$out_from"; then
+      confirmed=1; confirm_until=$((waited + confirm_limit))
+    fi
+    turn_rc=$(amend_done_rc "$M" "$started_stamp")
+    case $turn_rc in
+      '') [ "$confirmed" = 1 ] && [ "$waited" -ge "$confirm_until" ] && { verdict=running; break; } ;;
+      0) verdict=finished; break ;;
+      *) verdict=died; break ;;
+    esac
     kill -0 "$epid" 2>/dev/null || { verdict=died; break; }
     sleep 1
     waited=$((waited + 1))
@@ -1380,10 +1439,14 @@ AMEND_RUNNER
       amend_record "$M" "$sha" "$stamp" resumed "$sid" - "pid=$epid"
       say "mission: amendment $stamp appended to $brief; the run for session $sid was $state ($finished), so it is RESUMED with the amendment as the message of its next turn (pid $epid), and that turn is running now"
       return 0 ;;
+    finished)
+      amend_record "$M" "$sha" "$stamp" resumed "$sid" - "pid=$epid"
+      say "mission: amendment $stamp appended to $brief; the run for session $sid was $state ($finished), so it is RESUMED with the amendment as the message of its next turn (pid $epid), and that turn ran to its own rc=0"
+      return 0 ;;
     died)
       why=$( { tail -c +"$((out_from + 1))" "$M/out.log" 2>/dev/null | tail -3; tail -c +"$((err_from + 1))" "$M/err.log" 2>/dev/null | tail -3; } | grep -v '^[[:space:]]*$' | tail -4 | tr '\n' ' ')
       amend_record "$M" "$sha" "$stamp" resume_failed "$sid" - "pid=$epid"
-      say "mission: resume_failed: $stamp is appended to $brief, but the runner (pid $epid) exited before the turn started ($(cat "$M/done" 2>/dev/null || echo 'no done file')), so session $sid never ran the amendment"
+      say "mission: resume_failed: $stamp is appended to $brief, but the runner (pid $epid) ended without a turn the worker could read ($(cat "$M/done" 2>/dev/null || echo 'no done file')), so session $sid never ran the amendment"
       [ -n "$why" ] && say "mission: it said: $why"
       say "mission: nothing is appended twice - fix what that line names and run this command again, and it resumes the same session with the same text"
       return 1 ;;
