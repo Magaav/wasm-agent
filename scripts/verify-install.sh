@@ -199,7 +199,65 @@ elif [ -f "$STRAY_RECORD" ]; then
   record ok "there is no second install record" "$STRAY_RECORD is the install directory itself"
 fi
 
-# 2. worktree comparison (hash equality is the only honest proof that what runs is what is in the tree)
+# 2. THE INSTALL AGAINST THE COMMIT IT NAMES (mission an-install-is-one-commit, Fable 02/12).
+# The block that stood here compared the install with a WORKTREE (WA_DEPLOY_ROOT / runtime-worktree.txt), which
+# asked the wrong question and could not answer at all on a node with no checkout: on avell 02/12 it reported
+# "shipped scripts/deploy.sh == repo" red against every candidate tree, while what was actually true was that the
+# install held the previous commit's script and installed.txt named a newer one. What an install must satisfy is
+# its OWN record: <install>/shipped.txt lists every part of the commit installed.txt names, with the digest of the
+# bytes that were installed (scripts/lib/shipped-manifest.sh). So this reads no tree and no git, and a treeless
+# node answers the same question. "Behind main" is a SEPARATE row below and a note, never a failure here.
+SHIPPED_LIB=""
+for shipped_lib in "$INSTALL_DIR/scripts/lib/shipped-manifest.sh" "$(dirname "$0")/lib/shipped-manifest.sh"; do
+  [ -f "$shipped_lib" ] && { . "$shipped_lib"; SHIPPED_LIB="$shipped_lib"; break; }
+done
+SHIPPED_COMMIT=""; SHIPPED_PARTS_FROM=""
+if [ -z "$SHIPPED_LIB" ] || ! command -v wa_shipped_manifest_verify >/dev/null 2>&1; then
+  record fail "the install is one commit" "scripts/lib/shipped-manifest.sh is not in this install, so the parts it holds cannot be compared with the commit it names"
+else
+  SHIPPED_COMMIT="$(wa_shipped_commit "$INSTALL_DIR")"
+  SHIPPED_PARTS_FROM="$(wa_shipped_parts_from "$INSTALL_DIR")"
+  SHIPPED_OUT="$(wa_shipped_manifest_verify "$INSTALL_DIR" "$CONFIG" 2>&1)"; SHIPPED_RC=$?
+  SHIPPED_BAD="$(printf '%s\n' "$SHIPPED_OUT" | grep -v '^ok ' | grep -v '^$' || true)"
+  part_row() { # <scope> <rel> <label>
+    local line
+    line="$(printf '%s\n' "$SHIPPED_BAD" | grep -F "$1 $2" | head -1)"
+    if [ -z "$line" ]; then
+      record ok "shipped $3 == the install record" "$SHIPPED_COMMIT"
+    else
+      record fail "shipped $3 == the install record" "$line"
+    fi
+  }
+  for rel in scripts/deploy.sh scripts/upgrade.sh scripts/measure-sentinel-io.ps1 scripts/codemode-build.mjs scripts/check-embedded-runtime.lua; do
+    part_row install "$rel" "$rel"
+  done
+  SKILL_BAD="$(printf '%s\n' "$SHIPPED_BAD" | grep -c ' config skills/' || true)"
+  if [ "$SKILL_BAD" = "0" ]; then
+    record ok "shipped skills == the install record" "every skill part matches what $SHIPPED_COMMIT lists"
+  else
+    record fail "shipped skills == the install record" "$SKILL_BAD skill part(s) are not the bytes this install shipped"
+  fi
+  if [ "$SHIPPED_RC" = "0" ]; then
+    record ok "the install is one commit" "$SHIPPED_COMMIT - $(printf '%s' "$SHIPPED_OUT" | sed -n 's/^ok //p') parts, from ${SHIPPED_PARTS_FROM:-an unnamed source}"
+  else
+    record fail "the install is one commit" "$(printf '%s\n' "$SHIPPED_OUT" | grep -v '^ok ' | grep -v '^$' | head -6 | tr '\n' ';')"
+  fi
+  # THE RECORD AND THE MANIFEST ARE ONE CLAIM, so they must be the same claim: installed.txt names the commit, the
+  # manifest names the commit of every part. (installed.txt may name it short, so either may be the prefix.)
+  if [ -n "${RECORD_COMMIT:-}" ] && [ -n "$SHIPPED_COMMIT" ]; then
+    case "$SHIPPED_COMMIT" in "$RECORD_COMMIT"*) RECORD_AGREES=1 ;; *) RECORD_AGREES=0 ;; esac
+    case "$RECORD_COMMIT" in "$SHIPPED_COMMIT"*) RECORD_AGREES=1 ;; esac
+    record "$([ "$RECORD_AGREES" = "1" ] && printf 'ok' || printf 'fail')" \
+      "the parts and the record name one commit" "installed.txt ${RECORD_COMMIT:0:12}, the parts ${SHIPPED_COMMIT:0:12}"
+  else
+    record skip "the parts and the record name one commit" "no commit in installed.txt or in the parts manifest"
+  fi
+fi
+true
+
+# 2b. THE BUILD TREE, when this machine has one. These compare the install with the tree that built it, which needs a
+# checkout; none of them decides whether the install is one commit (2 does), and a node with no checkout skips them
+# by name. TREE is the tree this verifier runs from or the runtime worktree - never a candidate commit.
 TREE="$(resolve_root)"
 if [ -n "$TREE" ] && git -C "$TREE" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   HEAD_COMMIT="$(git -C "$TREE" rev-parse --short HEAD 2>/dev/null)"
@@ -207,11 +265,19 @@ if [ -n "$TREE" ] && git -C "$TREE" rev-parse --is-inside-work-tree >/dev/null 2
     if [ "$RECORD_COMMIT" = "$HEAD_COMMIT" ]; then
       record ok "installed commit is the tree HEAD" "$HEAD_COMMIT"
     elif git -C "$TREE" merge-base --is-ancestor "$RECORD_COMMIT" HEAD 2>/dev/null; then
-      record skip "installed commit is the tree HEAD" \
-        "tree is ahead by $(git -C "$TREE" rev-list --count "$RECORD_COMMIT"..HEAD 2>/dev/null) - deploy pending"
+      record skip "installed commit is the tree HEAD"         "tree is ahead by $(git -C "$TREE" rev-list --count "$RECORD_COMMIT"..HEAD 2>/dev/null) - deploy pending"
     else
-      record fail "installed commit is the tree HEAD" \
-        "installed $RECORD_COMMIT is not an ancestor of tree $HEAD_COMMIT (the install is ahead - a downgrade)"
+      record fail "installed commit is the tree HEAD"         "installed $RECORD_COMMIT is not an ancestor of tree $HEAD_COMMIT (the install is ahead - a downgrade)"
+    fi
+    # BEHIND MAIN IS A NOTE, NOT A FAILURE (Fable 02/12): an install one commit behind origin/main is an install
+    # that is ONE COMMIT, which is what this verifier is about. Calling it a failure sent a reader hunting a drift
+    # that did not exist - measured on avell 02/12, where the real fault was parts of two commits in one install.
+    if git -C "$TREE" rev-parse -q --verify origin/main >/dev/null 2>&1; then
+      BEHIND="$(git -C "$TREE" rev-list --count "$RECORD_COMMIT..origin/main" 2>/dev/null || true)"
+      case "$BEHIND" in ''|0) record ok "behind origin/main" "the installed commit contains origin/main" ;; *)
+        record skip "behind origin/main" "$BEHIND commits behind origin/main - a note, not a failure: the install is still one commit" ;; esac
+    else
+      record skip "behind origin/main" "this checkout has no origin/main to compare with"
     fi
   fi
   if [ -n "$(git -C "$TREE" status --porcelain 2>/dev/null)" ]; then
@@ -219,56 +285,25 @@ if [ -n "$TREE" ] && git -C "$TREE" rev-parse --is-inside-work-tree >/dev/null 2
   else
     record ok "the tree is clean"
   fi
-
   INSTALLED_WA="$INSTALL_DIR/wa.exe"; [ -x "$INSTALLED_WA" ] || INSTALLED_WA="$INSTALL_DIR/wa"
   BUILT_WA="$TREE/rust/target/release/wa.exe"; [ -f "$BUILT_WA" ] || BUILT_WA="$TREE/rust/target/release/wa"
   if [ -f "$BUILT_WA" ]; then
-    record "$([ "$(sha "$INSTALLED_WA")" = "$(sha "$BUILT_WA")" ] && echo ok || echo fail)" \
-      "installed node == built node" "installed $(sha "$INSTALLED_WA" | head -c 12) built $(sha "$BUILT_WA" | head -c 12)"
-    record "$([ "$(sha "$INSTALLED_WA")" = "$(sed_field sha256)" ] && echo ok || echo fail)" \
-      "installed node == installed.txt sha256"
+    record "$([ "$(sha "$INSTALLED_WA")" = "$(sha "$BUILT_WA")" ] && echo ok || echo fail)"       "installed node == built node" "installed $(sha "$INSTALLED_WA" | head -c 12) built $(sha "$BUILT_WA" | head -c 12)"
+    record "$([ "$(sha "$INSTALLED_WA")" = "$(sed_field sha256)" ] && echo ok || echo fail)"       "installed node == installed.txt sha256"
   else
     record skip "installed node == built node" "no built node at $BUILT_WA"
   fi
-
   BUILT_SENT="$TREE/rust/wa-sentinel/target/release/wa-sentinel.exe"
   [ -f "$BUILT_SENT" ] || BUILT_SENT="$TREE/rust/wa-sentinel/target/release/wa-sentinel"
   INSTALLED_SENT="$INSTALL_DIR/wa-sentinel.exe"; [ -x "$INSTALLED_SENT" ] || INSTALLED_SENT="$INSTALL_DIR/wa-sentinel"
   if [ -f "$BUILT_SENT" ]; then
-    record "$([ "$(sha "$INSTALLED_SENT")" = "$(sha "$BUILT_SENT")" ] && echo ok || echo fail)" \
-      "installed sentinel == built sentinel" "installed $(sha "$INSTALLED_SENT" | head -c 12) built $(sha "$BUILT_SENT" | head -c 12)"
-    record "$([ "$(sha "$INSTALLED_SENT")" = "$(sed_field sentinel_sha256)" ] && echo ok || echo fail)" \
-      "installed sentinel == installed.txt sentinel_sha256"
+    record "$([ "$(sha "$INSTALLED_SENT")" = "$(sha "$BUILT_SENT")" ] && echo ok || echo fail)"       "installed sentinel == built sentinel" "installed $(sha "$INSTALLED_SENT" | head -c 12) built $(sha "$BUILT_SENT" | head -c 12)"
+    record "$([ "$(sha "$INSTALLED_SENT")" = "$(sed_field sentinel_sha256)" ] && echo ok || echo fail)"       "installed sentinel == installed.txt sentinel_sha256"
   else
     record skip "installed sentinel == built sentinel" "no built sentinel at $BUILT_SENT"
   fi
-
-  for rel in scripts/deploy.sh scripts/upgrade.sh scripts/measure-sentinel-io.ps1 scripts/codemode-build.mjs scripts/check-embedded-runtime.lua; do
-    src="$TREE/$rel"; dst="$INSTALL_DIR/$rel"
-    if [ -f "$src" ]; then
-      record "$([ -f "$dst" ] && cmp -s "$src" "$dst" && echo ok || echo fail)" \
-        "shipped $rel == repo" "$dst"
-    else
-      record skip "shipped $rel == repo" "no $src in the tree"
-    fi
-  done
-  for src in "$TREE"/scripts/wave-* "$TREE"/scripts/lib/wave-* "$TREE/scripts/lib/full-gate-proof.mjs"; do
-    [ -f "$src" ] || continue
-    rel="${src#"$TREE/"}"; dst="$INSTALL_DIR/$rel"
-    record "$([ -f "$dst" ] && cmp -s "$src" "$dst" && echo ok || echo fail)" \
-      "shipped $rel == repo" "$dst"
-  done
-  if [ -d "$TREE/skills" ]; then
-    while IFS= read -r -d '' src; do
-      rel="${src#"$TREE/"}"; dst="$CONFIG/$rel"
-      record "$([ -f "$dst" ] && cmp -s "$src" "$dst" && echo ok || echo fail)" \
-        "shipped $rel == repo" "$dst"
-    done < <(find "$TREE/skills" -type f -print0)
-  else
-    record skip "shipped skills == repo" "no skills in the tree"
-  fi
 else
-  record skip "worktree comparison" "no worktree resolvable (WA_DEPLOY_ROOT / runtime-worktree.txt) - hash calls not run"
+  record skip "the build tree" "no worktree resolvable (WA_DEPLOY_ROOT / runtime-worktree.txt): the tree comparisons cannot be asked, and whether the install is one commit was answered above without one"
 fi
 
 # The current writer and runtime reader share wa_config_dir. Legacy <home>/skills
