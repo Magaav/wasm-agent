@@ -259,4 +259,148 @@ ok
 grep -q 'WA_FAST_ALONE=1 WA_FAST_JOBS=1' "$ROOT/scripts/ship-check.sh" && fail "ship-check's confirmation still runs one row at a time"
 grep -qE 'confirm_jobs=.*\[ "\$confirm_jobs" -gt 4 \].*confirm_jobs=4' "$ROOT/scripts/ship-check.sh" || fail "ship-check's confirmation is not capped at 4 jobs"
 ok
+# ---- 9. THE CHECKS ARE ROWS TOO (mission contract-checks-are-rows, 02/12) -------------------------------
+# A narrowed run executes a CHECK only when the diff reaches the files it tests (scripts/lib/fast-rows.sh,
+# wa_fast_check_map) - and the named core always. The cost this closes is measured: on the door proofs of 01/12
+# `landing-queue` alone took 530-657 s in 13 of 15 of them (713 s was that run's whole path), for a ship that had
+# changed ONE Lua path, because its test file MENTIONS that path.
+ENTRY="scripts/landing-""queue.mjs"
+QUEUE_CHECKS='landing-queue queue-journal queue-submit queue-policy queue-approval queue-resume queue-order queue-door queue-rework queue-pin sqlite-lease'
+ran_of() { awk -F"$(printf '\t')" '$1 == "run" { print $2 }' <<< "$1"; }
+skipped_of() { awk -F"$(printf '\t')" '$1 == "skip" { print $2 }' <<< "$1"; }
+core_checks="$(wa_fast_core_checks)"
+[ -n "$core_checks" ] || fail "wa_fast_core_checks names nothing: the never-dropped core of the checks is empty"
+for name in prompt-docs instructions fast-binary scratch-home features-registry; do
+  grep -qxF -- "$name" <<< "$core_checks" || fail "the never-dropped core of the checks lost $name"
+done
+ok
+# every core check is a check the runner really has (a misspelling here would silently drop the guarantee), and
+# every ruled one too: read out of scripts/fast.sh, not trusted from the list.
+while IFS= read -r name; do
+  [ -n "$name" ] || continue
+  [ -n "$(wa_fast_check_script "$name")" ] || fail "a never-dropped check is not a check of scripts/fast.sh: $name"
+done <<< "$core_checks"
+ok
+while IFS= read -r name; do
+  [ -n "$name" ] || continue
+  [ -n "$(wa_fast_check_script "$name")" ] || fail "a ruled check is not a check of scripts/fast.sh: $name"
+done <<< "$(wa_fast_ruled_checks)"
+ok
+# THE TWO LISTS DO NOT OVERLAP, AND TOGETHER WITH THE REMAINDER THEY ARE THE RUNNER: every check of scripts/fast.sh
+# is core, or ruled, or named by wa_fast_unruled_checks (which is what fast.sh runs whatever the diff says). A check
+# in both lists would be run and skipped by two answers at once.
+both="$(printf '%s\n' "$core_checks" | grep -xFf <(wa_fast_ruled_checks) || true)"
+[ -z "$both" ] || fail "a check is both core and ruled: $both"
+ok
+runner_checks="$(bash -c '. "$0"/scripts/lib/fast-rows.sh; exit 0' "$ROOT"; printf '%s\n' "$core_checks" "$(wa_fast_ruled_checks)" "$(wa_fast_unruled_checks)" | sort -u | grep -c .)"
+named_checks="$(printf '%s\n' "$core_checks"; wa_fast_ruled_checks; wa_fast_unruled_checks | grep -vxFf <(printf '%s\n' "$core_checks") | grep -vxFf <(wa_fast_ruled_checks) )"
+[ -n "$(wa_fast_unruled_checks)" ] || fail "every check of the runner is ruled: the remainder is empty, so this list is not being derived"
+ok
+
+# 1. THE PLAN OF A 1-PATH LUA SHIP HAS NO landing-queue AND NO queue-* CHECK.
+plan_lua="$(wa_fast_checks_for lua/core/agent.lua)" || fail "a narrowed plan for one Lua path was refused"
+ran_lua="$(ran_of "$plan_lua")"
+queue_ran="$(grep -xE 'landing-queue|queue-[a-z-]+' <<< "$ran_lua" || true)"
+[ -z "$queue_ran" ] || fail "the plan of a 1-path Lua ship still runs a queue check: $queue_ran"
+ok
+# ...and the omission is a DECISION, printed with its reason, not a name that fell out of the list.
+for name in $QUEUE_CHECKS; do
+  grep -qxF -- "$name" <<< "$(skipped_of "$plan_lua")" || fail "$name is neither run nor skip in a 1-path Lua plan: its answer is silent"
+done
+ok
+# The core is in that plan, whole: a narrowed run that lost one of them would go green saying less.
+for name in $core_checks; do
+  grep -qxF -- "$name" <<< "$ran_lua" || fail "the plan of a 1-path Lua ship drops the never-dropped check $name"
+done
+ok
+
+# 2. THE PLAN OF A SHIP THAT TOUCHES THE QUEUE HAS ALL OF THEM - the door, its modules, what they import, and a
+# check's own script.
+# THE PATHS ARE SPELLED IN TWO PARTS: a test file that names a path becomes a "user" of it for
+# scripts/required-rows.sh (its naming rule), which would change that path's own answer while proving this one.
+for path in "scripts/landing-""queue.mjs" "scripts/lib/landing-""queue.mjs" "scripts/lib/""queue/steps.mjs" \
+            "scripts/lib/""door-slots.mjs" "scripts/lib/deploy-""gate.mjs" "scripts/""mission.sh"; do
+  plan="$(wa_fast_checks_for "$path")" || fail "the check selection for $path was refused"
+  for name in $QUEUE_CHECKS; do
+    grep -qxF -- "$name" <<< "$(ran_of "$plan")" || fail "a change to $path does not run $name"
+  done
+done
+ok
+# EACH CHECK IS ITS OWN ROW: the round that changed one check's script runs THAT check, and does not drag the
+# whole area with it (queue-pin's script changed -> queue-pin, and not landing-queue beside it).
+plan_one_check="$(wa_fast_checks_for scripts/test-queue-pin.mjs)" || fail "the check selection for one check script was refused"
+[ "$(ran_of "$plan_one_check" | grep -c '^queue-')" = 1 ] || fail "a changed check script ran more than its own check: $(ran_of "$plan_one_check" | tr '\n' ' ')"
+grep -qxF queue-pin <<< "$(ran_of "$plan_one_check")" || fail "a changed check script did not run its own check"
+ok
+
+# 3. A FULL RUN EXECUTES EVERY ONE OF THEM, and the core is in EVERY plan. The guard the runner ships
+# (scripts/fast.sh, read out of it) is what decides: `skip` in the selection is the ONLY thing that drops a check,
+# so with no selection at all - a full run, a named-rows-alone run, a diff that could not be read - every check runs.
+guard="$(awk '/WA_FAST_CHECK_SELECTION:-\}/ { on = 1 } on { print } on && /^  fi$/ { exit }' "$ROOT/scripts/fast.sh")"
+[ -n "$guard" ] || fail "scripts/fast.sh has no check-selection guard: the table above is a rule nobody enforces"
+guard_says() { # <name> -> run | dropped, from the SHIPPED guard
+  local name="$1" out
+  out=$( eval "$guard"; printf '__RUN__' )
+  case "$out" in *__RUN__*) printf 'run\n' ;; *) printf 'dropped\n' ;; esac
+}
+printf 'skip\tqueue-pin\tnot reached\nrun\tlanding-queue\treached\n' > "$WORK/checks.selected"
+WA_FAST_CHECK_SELECTION="$WORK/checks.selected"
+[ "$(guard_says queue-pin)" = dropped ] || fail "the shipped guard did not drop a check the selection skips"
+ok
+[ "$(guard_says landing-queue)" = run ] || fail "the shipped guard dropped a check the selection runs"
+ok
+[ "$(guard_says session-park)" = run ] || fail "the shipped guard dropped a check the selection does not name: an unruled check must run"
+ok
+unset WA_FAST_CHECK_SELECTION
+[ "$(guard_says queue-pin)" = run ] || fail "the shipped guard narrowed a FULL run: with no selection every check runs"
+ok
+# ...and the core is in every plan that exists: a document, a Lua path, a queue path, and a check's own script.
+for path in docs/HOST.md lua/core/agent.lua "$ENTRY" "scripts/test-queue-""pin.mjs"; do
+  plan="$(wa_fast_checks_for "$path")" || fail "the check selection for $path was refused"
+  for name in $core_checks; do
+    grep -qxF -- "$name" <<< "$(ran_of "$plan")" || fail "the plan for $path drops the never-dropped check $name"
+  done
+done
+ok
+# An empty question is not an empty answer: no path is a REFUSAL (exit 2), and a caller treats it as the whole run.
+wa_fast_checks_for >/dev/null 2>&1; status=$?
+[ "$status" = 2 ] || fail "a path-less check selection answered instead of refusing (exit $status)"
+ok
+# THE ONE TABLE, TWO READERS: the runner asks it, and the ship's selector asks it - a second copy of "which checks a
+# change reaches" would let the plan and the run disagree.
+grep -q 'WA_FAST_CHECK_SELECTION' "$ROOT/scripts/fast.sh" || fail "scripts/fast.sh does not consult the check rules"
+grep -q 'wa_fast_checks_for' "$ROOT/scripts/lib/ship-select.mjs" || fail "the ship's selector does not ask the runner's check rules"
+grep -q 'wa_fast_check_map' "$ROOT/scripts/lib/ship-select.mjs" || fail "the ship's selector names no table: it would keep a second copy"
+ok
+# ...and the rule stays DERIVED where it can be: a module the queue's own entry point imports reaches the checks
+# that judge it, without any rule naming that module (the queue entry imports the deploy-gate helper; the rule never lists it).
+imported="$(wa_fast_check_imports "$ENTRY")"
+first_import="$(printf '%s\n' "$imported" | head -1)"
+[ -n "$first_import" ] || fail "$ENTRY imports nothing: the closure assertion below would be vacuous"
+grep -qF -- "$first_import" <<< "$(wa_fast_check_map)" && fail "$first_import is listed in the rule: it is an import, and a list of imports drifts"
+import_ran="$(ran_of "$(wa_fast_checks_for "$first_import")")"
+for name in $QUEUE_CHECKS; do
+  grep -qxF -- "$name" <<< "$import_ran" || fail "an imported module ($first_import) no longer reaches $name"
+done
+ok
+# 2b. THE SHIP'S OWN PLAN SAYS THE SAME THING (scripts/lib/ship-select.mjs, the line `ship-check --plan` prints):
+# one Lua path plans no queue check, and a ship that touches the queue plans all eleven. This is the assertion the
+# mission measures on a landing: the selector kept its own naming rule for every other check and asks the runner's
+# table for these, so the plan and the run cannot disagree.
+QSEL="$(printf "'%s'," $QUEUE_CHECKS)"
+QSEL="[${QSEL%,}]"
+node --input-type=module -e "
+  import {select} from './scripts/lib/ship-select.mjs';
+  import fs from 'node:fs';
+  const fastText = fs.readFileSync('scripts/fast.sh', 'utf8');
+  const pick = changed => select({fastText, changed, read: p => fs.readFileSync(p, 'utf8')}).names;
+  const queue = $QSEL;
+  const one = pick(['lua/core/agent.lua']);
+  const strays = queue.filter(n => one.includes(n));
+  if (strays.length) { console.error('a 1-path Lua ship still plans: ' + strays.join(', ')); process.exit(1); }
+  const touched = pick([process.argv[1]]);
+  const lost = queue.filter(n => !touched.includes(n));
+  if (lost.length) { console.error('a ship touching the queue does not plan: ' + lost.join(', ')); process.exit(1); }
+" "$ENTRY" 2>/dev/null || fail "scripts/lib/ship-select.mjs's plan disagrees with the check table (a 1-path Lua ship plans a queue check, or a queue ship plans less than all eleven)"
+ok
 echo "fast-rows ok ($checks checks)"

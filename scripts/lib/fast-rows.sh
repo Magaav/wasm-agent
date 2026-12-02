@@ -14,10 +14,12 @@
 #   * a requested row that is not a candidate (excluded by scripts/fast-path.exclude, misspelled, or gone) is
 #     a REFUSAL by name, never a silent omission: a plan that asks for a row the runner cannot run has to be
 #     fixed, not quietly obeyed;
-#   * the contract checks inside `scripts/fast.sh` (`prompt-docs`, `instructions`, `landing-queue`,
-#     `landing-baseline`, `fast-binary`, `fast-environment`, `fast-result`, `install-front-door`, the
-#     component-provisioning assertions) are not narrowable at all - they are lines in the runner, so a
-#     narrowed run still executes every one of them.
+#   * the contract checks inside `scripts/fast.sh` USED to be lines in the runner that narrowing could not
+#     touch. Since 02/12 a check has the same kind of ROW a Lua test has - a name and a path rule, in
+#     `wa_fast_core_checks` and `wa_fast_check_map` below: a narrowed run executes a ruled check only when the
+#     diff reaches the files it tests and what those import, the short NAMED core runs always, and a check no
+#     rule covers yet still runs on every narrowed run (`wa_fast_unruled_checks` says which). A FULL run still
+#     executes every one of them.
 #
 # Sourced by scripts/fast.sh; exercised by scripts/test-fast-rows.sh (no node, no cargo, seconds).
 # THE NEVER-DROPPED ROWS. Two kinds, and a third entry is only added with the evidence for it:
@@ -106,6 +108,196 @@ wa_fast_core_rows() {
     scripts/test-wit-deps.lua \
     scripts/test-email-connector.lua scripts/test-whatsapp-send.lua \
     scripts/test-host-capability-names.lua
+}
+# -----------------------------------------------------------------------------------------------------------
+# THE CHECKS ARE ROWS TOO (mission contract-checks-are-rows, 02/12): which of `scripts/fast.sh`'s named CHECKS a
+# narrowed run executes, and which of them it may never drop.
+#
+# WHY. `scripts/fast.sh` runs 186 named checks beside its Lua rows, and the header above used to say they were
+# "not narrowable at all": they were lines in the runner, so EVERY narrowed run executed EVERY one of them. The
+# cost was measured on the door proofs of 01/12 (`.git/wa-landing-queue/door-proof-*.log`): `landing-queue` - a
+# check that drives a whole landing - took 530-657 s in 13 of 15 of them, and a ship that changed ONE Lua path
+# paid it because `scripts/test-landing-queue.mjs` MENTIONS that path. That is a dependency on a string, not on
+# the code the check tests (measured on this tree: `lua/core/agent.lua` alone selects 14 checks and 548-660 s of
+# them are `landing-queue`; `lua/core/land.lua` alone selects 10).
+#
+# SO A CHECK HAS A ROW - a name and a path rule - and the runner asks it (scripts/fast.sh, `check_now`) and the
+# ship's selector asks it too (scripts/lib/ship-select.mjs), from this one table:
+#
+#   * `wa_fast_core_checks`: the short, NAMED, never-dropped core. Contract checks over the whole tree, seconds
+#     each, whose verdict maps to no single path, so a narrowed run executes every one of them whatever the diff
+#     says (and a full run executes them like everything else);
+#   * `wa_fast_check_map`: `<checks>|<paths>|<why>`. A check listed here answers to ITS OWN paths - the files it
+#     tests, and what those import (`wa_fast_check_imports`, read from the files) - and to nothing else: it runs
+#     when the diff reaches one of them, and it does not run for a diff that merely mentions a path its test file
+#     names. A check's OWN SCRIPT is always its requirement: a round that changed `scripts/test-queue-pin.mjs`
+#     runs the check `queue-pin` (`wa_fast_check_script`, read from the runner);
+#   * every other check is not a row yet and still runs on every narrowed run. `wa_fast_unruled_checks` prints
+#     that remainder BY NAME: it is the worklist of the next conversion, never a silent default.
+#
+# A FULL RUN IS UNCHANGED (no WA_FAST_ROWS, no narrowing: every check runs), and the whole suite runs beside the
+# train in main-health on every landing - a check this narrowing leaves out is guarded there, not gated here.
+# `scripts/test-fast-rows.sh` judges both lists against the runner itself: every core and every ruled check is a
+# check `scripts/fast.sh` really has, no name is in both, and each of the three answers (core, reached, not
+# reached) is the one the diff earns.
+
+# The never-dropped checks, one per line. Each is a contract over the WHOLE tree or over the runner's own
+# machinery, so no path rule can map a change to it, and each is seconds - measured in the door proofs of 01/12:
+# prompt-docs 0.1-0.2 s, features-registry 0.04-0.08 s, fast-binary 0.75 s, instructions 1.6 s, scratch-home
+# 0.06 s, fast-result 0.1 s, cli-help 3.3 s, orphan-tests 7.6 s. The last three came with the ship's own
+# selector (five-lanes step 1, 30/11) and stay for the same reason: a ship that dropped one would go green
+# saying less than a full run.
+wa_fast_core_checks() {
+  printf '%s\n' prompt-docs instructions features-registry fast-binary scratch-home \
+    fast-result cli-help orphan-tests
+}
+
+# A NAME GOES HERE ONLY WHEN THE RUNNER HAS THE CHECK: scripts/test-fast-rows.sh fails, by name, on a ruled check
+# scripts/fast.sh does not have - that is the reminder, not a silent entry. WHEN change/lander-fast-forwards-behind
+# LANDS (amendment 02/12 09:52:51Z) its `lander-fast-forwards-behind` belongs on the line below: it tests
+# scripts/lib/canonical-checkout.sh, which the rule already covers, and its own script, which is automatic.
+# `<checks>|<paths>|<why>`, the same shape as `wa_fast_row_map` on purpose - a reader who has read one rule knows
+# how to read the other. `paths` is a space separated list of shell globs (a directory matches nothing: name the
+# files) and the check's own script is added to them by `wa_fast_checks_for`, so it does not have to be repeated
+# here; what those paths IMPORT is added the same way.
+wa_fast_check_map() {
+  cat <<'MAP'
+landing-queue queue-journal queue-submit queue-policy queue-approval queue-resume queue-order queue-door queue-rework queue-pin sqlite-lease|scripts/landing-queue.mjs scripts/lib/landing-queue*.mjs scripts/lib/queue/*.mjs scripts/lib/door-slots.mjs scripts/lib/sqlite-lease.mjs scripts/mission.sh scripts/canonical-checkout*.sh scripts/lib/canonical-checkout*.sh|The landing door and the queue behind it: the journal a submit writes, the policy that decides, the approval bound to (branch, sha, policy), the resume and the order of a crashed run, the door every caller knows, the rework a rejection carries, the sha the queue pins, and the lease a lander takes. What these import - the deploy-gate and sqlite-open helpers, the queue's own modules - is added by wa_fast_checks_for, and a why line never names an import, because a listed import drifts and a mention of one reads as a use of it
+MAP
+}
+
+# <file>... -> every local file those files import, transitively (a relative specifier, three hops), one
+# repo-relative path per line, cwd = the tree root. WHAT THEY IMPORT IS DERIVED, so a module the queue starts to
+# import reaches the checks that judge it the day it arrives, and a `node:` built-in or a bare package is not
+# this tree's code and is not followed.
+wa_fast_check_imports() {
+  local depth=0 frontier="" seen=" " next f base spec p
+  for f in "$@"; do frontier="$frontier $f"; done
+  while [ "$depth" -lt 3 ] && [ -n "${frontier// /}" ]; do
+    next=""
+    for f in $frontier; do
+      [ -f "$f" ] || continue
+      base=$(dirname "$f")
+      while IFS= read -r spec; do
+        [ -n "$spec" ] || continue
+        p=$(realpath -m --relative-to=. "$base/$spec" 2>/dev/null) || continue
+        [ -f "$p" ] || continue
+        case "$seen" in *" $p "*) continue ;; esac
+        seen="$seen$p "; next="$next $p"; printf '%s\n' "$p"
+      done <<< "$(grep -ohE "(from|import|require\()[[:space:]]*['\"]\.[^'\"]*['\"]" "$f" 2>/dev/null | sed -E "s/^[^'\"]*['\"]//; s/['\"]$//")"
+    done
+    frontier="$next"; depth=$((depth + 1))
+  done
+}
+
+# <check> -> the script its line in scripts/fast.sh runs (repo-relative), or nothing. READ FROM THE RUNNER, so a
+# check that is renamed or re-pointed is followed here too - a list of scripts kept beside this table would drift
+# on the first rename (scripts/lib/ship-select.mjs reads the same lines, `checksOf`).
+wa_fast_check_script() {
+  awk -v want="${1:-}" '
+    $1 ~ /^#/ { next }
+    {
+      for (i = 1; i < NF; i++) {
+        if (($i != "check" && $i != "check_alone") || $(i + 1) != want) continue
+        for (j = i + 2; j <= NF; j++) {
+          t = $j
+          gsub(/^[A-Za-z_][A-Za-z0-9_]*=[^ ]*\//, "", t)
+          gsub(/^"/, "", t); gsub(/"$/, "", t)
+          if (t ~ /^scripts\/[^ ]*\.(sh|mjs|js|lua|py|cjs)$/) { print t; exit }
+        }
+      }
+    }' scripts/fast.sh 2>/dev/null | head -1
+}
+
+# -> every check `wa_fast_check_map` rules, one per line.
+wa_fast_ruled_checks() {
+  local checks patterns why c
+  while IFS='|' read -r checks patterns why; do
+    [ -n "$checks" ] || continue
+    for c in $checks; do printf '%s\n' "$c"; done
+  done <<< "$(wa_fast_check_map)"
+}
+
+# <path>... -> THE CHECK SELECTION of a narrowed run, one `<decision><TAB><check><TAB><why>` line per check this
+# table has an answer for:
+#
+#   run   <check>  <why>   a core check; a ruled check this diff reaches (its paths, what they import, or the
+#                          check's own script); a check whose own script changed
+#   skip  <check>  <why>   a ruled check this diff does not reach
+#
+# A check with NO line is not ruled and runs anyway - the caller must treat a missing name as RUN, and exit 2 (no
+# path, no runner) as "run everything", never as "run nothing". cwd = the tree root.
+wa_fast_checks_for() {
+  if [ $# -eq 0 ]; then
+    printf 'fast_checks:no_paths: wa_fast_checks_for needs at least one changed path\n' >&2
+    return 2
+  fi
+  if [ ! -f scripts/fast.sh ]; then
+    printf 'fast_checks:no_runner: scripts/fast.sh is not in %s, so no check can be named\n' "$(pwd)" >&2
+    return 2
+  fi
+  local paths=" $* " c checks patterns why f hit expanded closure reached via script own decided
+  for c in $(wa_fast_core_checks); do
+    printf 'run\t%s\tcore: a contract over the whole tree, seconds, and no path maps to it\n' "$c"
+  done
+  while IFS='|' read -r checks patterns why; do
+    [ -n "$checks" ] || continue
+    # THE RULE'S OWN PATHS, globs expanded against the tree, and what THEY import: a change to any of them is a
+    # change to the code every check on this rule judges.
+    expanded=""
+    for f in $patterns; do for hit in $f; do [ -f "$hit" ] && expanded="$expanded $hit"; done; done
+    closure=$(wa_fast_check_imports $expanded)
+    reached=""; via=""
+    for f in $expanded $closure; do
+      case "$paths" in *" $f "*) reached=1; via="$f"; break ;; esac
+    done
+    for c in $checks; do
+      # EACH CHECK IS ALSO ITS OWN ROW: its script (the file the runner runs) and what that imports answer to
+      # that ONE check, never to its siblings - a round that fixed scripts/test-queue-pin.mjs runs queue-pin and
+      # does not drag the whole queue area with it.
+      script=$(wa_fast_check_script "$c")
+      own=""
+      if [ -n "$script" ]; then
+        own=$(wa_fast_check_imports "$script")
+        for f in "$script" $own; do case "$paths" in *" $f "*) decided="$f"; break ;; esac; done
+      fi
+      if [ -n "$reached" ]; then
+        printf 'run\t%s\t%s (this change reaches %s)\n' "$c" "$why" "$via"
+      elif [ -n "${decided:-}" ]; then
+        printf 'run\t%s\tthis round changed its own file %s\n' "$c" "$decided"
+      else
+        printf 'skip\t%s\t%s - and this change reaches none of the files it tests, or what those import\n' "$c" "$why"
+      fi
+      decided=""
+    done
+  done <<< "$(wa_fast_check_map)"
+  return 0
+}
+
+# <path> -> the RULED checks (wa_fast_check_map) this path reaches, one per line; nothing when it reaches none -
+# including when this tree has no runner to ask (wa_fast_checks_for exits 2), so a caller's default stands.
+wa_fast_check_reached_by() {
+  local ruled
+  [ -n "${1:-}" ] || return 1
+  ruled=$(wa_fast_ruled_checks)
+  [ -n "$ruled" ] || return 1
+  wa_fast_checks_for "$1" 2>/dev/null | awk -F'	' '$1 == "run" { print $2 }' \
+    | grep -xF -f <(printf '%s
+' "$ruled") || true
+}
+
+# -> the checks no rule covers and no core claims: the remainder that still runs on every narrowed run. DERIVED
+# from the runner (every `check <name>` line) minus the two lists, so it cannot drift - it is the worklist of the
+# next conversion, and a reader can see how much of the runner is still unconditional.
+wa_fast_unruled_checks() {
+  local name
+  {
+    awk '$1 ~ /^#/ { next } { for (i = 1; i < NF; i++) if (($i == "check" || $i == "check_alone") && $(i + 1) ~ /^[A-Za-z0-9._-]+$/) print $(i + 1) }' scripts/fast.sh
+  } | sort -u | while IFS= read -r name; do
+    grep -qxF -- "$name" <<< "$(wa_fast_core_checks)" && continue
+    grep -qxF -- "$name" <<< "$(wa_fast_ruled_checks)" && continue
+    printf '%s\n' "$name"
+  done
 }
 
 # The rows this tree's fast path would run, one repo-relative path per line, cwd = the tree root: every
@@ -252,9 +444,10 @@ wa_fast_row_map_rules() {
   done <<< "$rowmap"
 }
 
-# <file> -> 0 when scripts/fast.sh runs it as one of its CHECKS. A check line is not narrowable: a narrowed run
-# executes every one of them, so a test the runner runs that way exercises a change whether the request names it
-# or not. Read from the runner itself rather than from a list here, so the two cannot disagree.
+# <file> -> 0 when scripts/fast.sh runs it as one of its CHECKS. A check is a row too since 02/12 (see the check
+# map below): this asks only whether the runner NAMES the file at all, which is what the carrier answer needs - a
+# ruled check may then narrow it away, and that is the check map's business, not this function's. Read from the
+# runner itself rather than from a list here, so the two cannot disagree.
 wa_fast_runs_as_check() {
   [ -n "${1:-}" ] && [ -f scripts/fast.sh ] || return 1
   awk -v f="$1" '{ for (i = 1; i <= NF; i++) if ($i == f) found = 1 } END { exit(found ? 0 : 1) }' scripts/fast.sh
@@ -300,8 +493,14 @@ wa_fast_reach_through_carriers() {
     next=""
     for p in $frontier; do
       # A carrier USES the path: a line that names it and is not a comment (a mention in prose is not a read).
+      # THIS FILE IS A TABLE, NOT A CALLER (mission contract-checks-are-rows, 02/12): the row map and the check
+      # map NAME paths - a rule says which rows or checks a path reaches - and naming is not using. Counting it
+      # as one turned every path a rule names into "used by scripts/lib/fast-rows.sh, which scripts/fast.sh uses",
+      # i.e. the whole suite for a path the tables had just mapped (measured: scripts/lib/deploy-gate.mjs, whose
+      # only mention here is the check map, answered `*`).
       carriers=$(git grep -nF -- "$p" -- 'scripts/*' 'verify/*' 'factory/*' 2>/dev/null \
-        | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(#|--|//|\*)' | cut -d: -f1 | sort -u | grep -vE '^scripts/test-' | grep -vxF -- "$path" || true)
+        | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(#|--|//|\*)' | cut -d: -f1 | sort -u | grep -vE '^scripts/test-' \
+        | grep -vxF -- "$path" | grep -vxF -- scripts/lib/fast-rows.sh || true)
       for c in $carriers; do
         case "$seen_c" in *" $c "*) continue ;; esac
         seen_c="$seen_c$c "
@@ -398,8 +597,9 @@ wa_fast_required_rows() {
     elif case "$path" in scripts/test-*) true ;; *) false ;; esac; then
       # A TEST FILE THIS RUNNER DOES NOT RUN AS A LUA ROW: a changed .mjs or .sh row, or a .lua row in
       # scripts/fast-path.exclude. The whole suite would not run it either - a .sh row wired as a check in
-      # scripts/fast.sh already runs here (checks are not narrowable), and the nightly gate runs the rest - so
-      # naming the whole suite would cost the run and still leave the change unexercised.
+      # scripts/fast.sh already runs here (every check that has no rule yet runs on every narrowed run, and a
+      # ruled one is decided by wa_fast_check_map), and the nightly gate runs the rest - so naming the whole
+      # suite would cost the run and still leave the change unexercised.
       printf 'skip\t%s\ta test file this fast path does not run as a Lua row (the full gate runs it)\n' "$path"
     elif [ -n "$(grep -lF -- "$path" $other_tests 2>/dev/null < /dev/null | head -1)" ]; then
       # NOTHING THIS RUN CAN EXECUTE NAMES THE PATH, BUT A TEST THAT NAMES IT EXISTS. Two facts, both by name:
@@ -407,7 +607,7 @@ wa_fast_required_rows() {
       # only the full gate runs means the change is exercised there and never here - stated, not assumed.
       for one in $(grep -lF -- "$path" $other_tests 2>/dev/null < /dev/null || true); do
         if wa_fast_runs_as_check "$one"; then
-          printf 'none\t%s\t%s names it and this run always executes that file as a check (checks are not narrowable)\n' "$path" "$one"
+          printf 'none\t%s\t%s names it and this run executes that file as a check unless a rule narrows it away\n' "$path" "$one"
         else
           printf 'skip\t%s\tonly %s names it, and a narrowed run does not execute that test (the full gate does)\n' "$path" "$one"
         fi
@@ -433,6 +633,16 @@ wa_fast_required_rows() {
         printf '%s\t%s\t%s\n' "$kind" "$one" "$why"
       done <<< "$reach"
       grep -q '^full' <<< "$reach" && full=1
+    elif reached_checks=$(wa_fast_check_reached_by "$path") && [ -n "${reached_checks:-}" ]; then
+      # A PATH A CHECK OF THIS RUN JUDGES (mission contract-checks-are-rows, 02/12): the checks are rows with a path
+      # rule now, so a change to the queue's own modules, to a check's own script, or to scripts/mission.sh IS
+      # exercised by a check this narrowed run executes - that is what wa_fast_check_map says, and it is the same
+      # table the ship's selector asks next and scripts/fast.sh enforces. Before the checks were rows this shape had
+      # one answer, the whole suite, because nothing in it was reached by path.
+      printf 'none	%s	the check(s) this narrowed run executes judge it: %s (scripts/lib/fast-rows.sh, wa_fast_check_map)
+' \
+        "$path" "$(printf '%s' "$reached_checks" | tr '
+' ' ')"
     elif wa_fast_is_document "$path"; then
       printf 'none\t%s\tno row names this document and no rule covers it: what it needs are checks (docs/HOST.md -> prompt-docs), not rows\n' "$path"
     else
@@ -483,5 +693,44 @@ wa_fast_row_merge() {
     case "$seen" in *" $one "*) continue ;; esac
     seen="$seen$one "; printf '%s\n' "$one"; printf 'added\t%s\t%s\n' "$one" "$why" >&2
   done < "$report"
+  return 0
+}
+
+# [<base>] -> the paths this round changed, one per line, cwd = the tree root: the diff against <base> with the
+# untracked files included (a worker narrows a run before its last commit as often as after it, and a new file is
+# untracked until it is added - a path the diff does not show is a requirement nothing checked). <base> empty is
+# resolved here, in the order a worktree has them: WA_FAST_BASE, the merge base with main, then with origin/main.
+#
+# THE ONE READER OF THE DIFF: scripts/required-rows.sh asks it which ROWS a change requires and scripts/fast.sh
+# asks it which CHECKS the change reaches, so the two can never disagree about what changed. On success the
+# resolved base is its first line, `# base <sha>` (a comment, so a caller that wants only paths greps it out, and a
+# caller that wants the sha reads it) - a function has no way to leave a variable behind for a caller that reads
+# its stdout through $(...) or a pipe.
+# EXIT 0 with the header and the paths (possibly none), 4 when the base cannot be resolved - with the words
+# scripts/required-rows.sh has always used (no_base, unknown_base), because a caller that narrowed on an
+# unreadable diff would narrow to nothing.
+wa_fast_changed_paths() {
+  local base="${1:-}"
+  if [ -z "$base" ]; then
+    base="${WA_FAST_BASE:-}"
+    if [ -z "$base" ]; then
+      if git rev-parse --verify -q main >/dev/null 2>&1; then
+        base=$(git merge-base HEAD main 2>/dev/null) || base=""
+      elif git rev-parse --verify -q origin/main >/dev/null 2>&1; then
+        base=$(git merge-base HEAD origin/main 2>/dev/null) || base=""
+      fi
+    fi
+  fi
+  if [ -z "$base" ]; then
+    printf 'required-rows:no_base: no main and no origin/main in %s, so the branch\047s changed paths cannot be read (WA_FAST_BASE names a base)\n' "$(pwd)" >&2
+    return 4
+  fi
+  if ! git rev-parse --verify -q "$base^{commit}" >/dev/null 2>&1; then
+    printf 'required-rows:unknown_base: %s is not a commit in %s\n' "$base" "$(pwd)" >&2
+    return 4
+  fi
+  printf '# base %s
+' "$base"
+  { git diff --name-only "$base" 2>/dev/null; git ls-files --others --exclude-standard 2>/dev/null; } | sort -u
   return 0
 }

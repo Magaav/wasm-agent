@@ -11,7 +11,13 @@
 //     and install path selects theirs, the queue and the runner select the landing checks;
 //   * a Rust crate compiled into the node changes the binary every check runs: all checks;
 //   * an unaccounted change (required-rows.sh answered '*') runs all checks;
-//   * CORE checks run always: cheap contract checks over the whole tree.
+//   * a check that became a ROW is selected by THE RUNNER'S OWN RULE, not by this file: `checkRules` below asks
+//     scripts/lib/fast-rows.sh (`wa_fast_core_checks`, `wa_fast_check_map`) which checks this diff reaches, so
+//     the selector and scripts/fast.sh cannot disagree about it (mission contract-checks-are-rows, 02/12: a ship
+//     that changed one Lua path ran `landing-queue` - 530-657 s, a whole landing - because its test file
+//     MENTIONS that path, a dependency on a string and not on the code);
+//   * CORE checks run always: cheap contract checks over the whole tree - the runner's list, read from the same
+//     table (`wa_fast_core_checks`), so there is one core and not two.
 //
 //   node scripts/lib/ship-select.mjs --fast scripts/fast.sh --paths <changed path>...   -> one check name per line
 //   node scripts/lib/ship-select.mjs --fast scripts/fast.sh --base origin/main          -> the same, from git
@@ -19,6 +25,38 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {execFileSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+
+// The tree this selector ships FROM (scripts/lib/ship-select.mjs -> the root): the one that holds the check rules.
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+/** <paths> -> {ruled, reached}: every check scripts/lib/fast-rows.sh has a ROW for, and the reason a check this
+ *  diff reaches was reached (a `<decision> <check> <why>` line, wa_fast_checks_for). null when the rules cannot
+ *  be read - an old checkout, a machine without bash - and `select` then runs EVERY check: a selector that
+ *  narrowed on a table it could not read would narrow to nothing. */
+export function checkRules(paths) {
+  try {
+    const out = execFileSync('bash', ['-c', '. scripts/lib/fast-rows.sh >/dev/null 2>&1 || exit 3; wa_fast_checks_for "$@"',
+      'fast-rows', ...paths], {cwd: REPO, encoding: 'utf8', timeout: 300000, maxBuffer: 8 << 20});
+    const ruled = new Set(), reached = new Map();
+    for (const line of String(out).split('\n')) {
+      const [decision, name, why] = line.split('\t');
+      if (!name) continue;
+      ruled.add(name);
+      if (decision === 'run') reached.set(name, why || 'reached by this diff');
+    }
+    return {ruled, reached};
+  } catch { return null; }
+}
+
+/** The runner's never-dropped core (scripts/lib/fast-rows.sh, wa_fast_core_checks): ONE list, read here rather
+ *  than kept beside it. A tree that cannot answer gives none, and `select`'s own fallback runs every check. */
+export const CORE = (() => {
+  try {
+    return execFileSync('bash', ['-c', '. scripts/lib/fast-rows.sh >/dev/null 2>&1 || exit 3; wa_fast_core_checks'],
+      {cwd: REPO, encoding: 'utf8', timeout: 60000}).split('\n').map(s => s.trim()).filter(Boolean);
+  } catch { return []; }
+})();
 
 // The one check command a ship runs (scripts/landing-queue.mjs land).
 export const SHIP_CHECK = 'bash scripts/ship-check.sh';
@@ -38,8 +76,6 @@ export function shipOutcome(captured, run) {
   return {verdict: 'worse', new_failures: listed,
     why: `${listed.length} failure(s) this branch adds (red here, green on main): ${listed.join(', ') || 'unnamed - see the log'}`};
 }
-
-export const CORE = ['prompt-docs', 'instructions', 'features-registry', 'orphan-tests', 'cli-help', 'fast-result'];
 
 // [pattern over a changed path, pattern over a check NAME it selects]
 export const AREAS = [
@@ -77,10 +113,20 @@ export function select({fastText, changed, required = '', root = '.', read = p =
   if (/^\*$/m.test(required)) { for (const n of all) mark(n, 'unaccounted change: everything'); return {names: all, why}; }
   const binary = changed.find(p => /^rust\/[^/]+\//.test(p) && !NOT_THE_NODE.test(p) && !/\.md$/.test(p));
   if (binary) { for (const n of all) mark(n, `${binary} changes the node binary every check runs`); return {names: all, why}; }
+  // THE RUNNER'S OWN TABLE FIRST (wa_fast_checks_for): a check it has a row for is decided there and by nothing
+  // below. No answer at all is not "nothing reached": it is "this tree cannot say", and then every check runs.
+  const rules = checkRules(changed);
+  if (!rules) {
+    for (const n of all) mark(n, 'scripts/lib/fast-rows.sh could not be read here: every check runs');
+    return {names: all, why};
+  }
   for (const n of CORE) mark(n, 'core');
+  for (const [name, reason] of rules.reached) mark(name, reason);
   const texts = new Map();
   const textOf = s => { if (!texts.has(s)) { try { texts.set(s, read(s)); } catch { texts.set(s, ''); } } return texts.get(s); };
   for (const [name, scripts] of checks) {
+    // A ruled check answers to the runner's table, never to a mention in its own script nor to an area rule.
+    if (rules.ruled.has(name)) continue;
     for (const s of scripts) {
       if (changed.includes(s)) { mark(name, `its script ${s} changed`); break; }
       const text = textOf(s);

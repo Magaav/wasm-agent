@@ -171,8 +171,26 @@ time, never coverage.
 
 `scripts/lib/fast-rows.sh` is where a narrowing is stopped from meaning less than a full run: the always-on
 core rows are added whatever the request says (the row-environment probe, and the ten `scripts/test-land-*.lua`
-parts), the contract checks inside `scripts/fast.sh` are not narrowable at all, an unknown row is a refusal by
-name, and an empty request is refused (a plan that maps nothing asks for the whole suite, never for silence).
+parts), an unknown row is a refusal by name, and an empty request is refused (a plan that maps nothing asks for
+the whole suite, never for silence).
+
+THE CHECKS ARE ROWS TOO (02/12). `scripts/fast.sh` runs ~186 named checks beside its Lua rows, and until then
+every one of them ran on every narrowed run. The cost was measured on the door proofs of 01/12: `landing-queue`
+alone - a check that drives a whole landing - took 530-657 s in 13 of 15 of them, for a ship that had changed ONE
+Lua path, because its test file MENTIONS that path. A check has a row now, in the same file and the same shape
+as a Lua test's row (`wa_fast_core_checks`, `wa_fast_check_map`):
+
+* a RULED check runs when the diff reaches the files it tests and what those import (derived from the files, not
+  listed), or when the round changed the check's own script - and it does not run for a mention;
+* the NAMED core (`prompt-docs`, `instructions`, `features-registry`, `fast-binary`, `scratch-home`,
+  `fast-result`, `cli-help`, `orphan-tests`) runs in every plan, whatever the diff says;
+* a check no rule covers yet still runs on every narrowed run - `wa_fast_unruled_checks` prints that remainder by
+  name, and scripts/test-fast-rows.sh judges both lists against the runner;
+* a FULL run is unchanged and executes every check, and the whole suite runs beside the train in main-health on
+  every landing, so a check a narrowed run leaves out is guarded there, not gated here.
+
+A check the selection skips is printed by name (`fast: <name> NOT RUN: ...`) and is not counted as ran, passed or
+skipped - the same way a check `WA_FAST_CHECKS` does not name is not.
 
 **A failing row is still re-run once alone** under the machine's highest weight, and a row that passes alone
 is reported `flaky under load: <name>` and **still stops the landing** - narrowing changes what runs, never
