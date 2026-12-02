@@ -1252,7 +1252,23 @@ if command -v node >/dev/null 2>&1; then
   # THE SHA THAT WAS READ IS THE SHA THAT LANDS: the queue pins a ref at the request s sha and hands the
   # lander THAT, so a branch rewritten after submit is rejected stale_sha instead of landing a moved tip.
   check queue-pin node scripts/test-queue-pin.mjs
+  # THE LANDING QUEUE IN EIGHT ROWS BY SUBJECT (mission landing-queue-test-under-a-minute, 01/12; the eighth carries the
+  # worker-is-the-prover contract that landed on main while this split was in review). MEASURED 01/12: one
+  # file of 202 checks took 535 s alone, and every landing-path ship pays it at the door and on the lease. No check was
+  # dropped, weakened or merged away - 202 before, 202 after - and each row builds its OWN fixture repository and ledger
+  # (scripts/lib/landing-queue-fixture.mjs), so the pool above runs them in parallel and they share nothing: the slowest
+  # row is landing-queue-ship at 18 s and the eight together are ~25 s of wall clock at load < 8.
   check landing-queue node scripts/test-landing-queue.mjs
+  check landing-queue-delta node scripts/test-landing-queue-delta.mjs
+  check landing-queue-recovery node scripts/test-landing-queue-recovery.mjs
+  check landing-queue-deploy node scripts/test-landing-queue-deploy.mjs
+  check landing-queue-ship node scripts/test-landing-queue-ship.mjs
+  check landing-queue-train node scripts/test-landing-queue-train.mjs
+  check landing-queue-lane node scripts/test-landing-queue-lane.mjs
+  # THE WORKER IS THE PROVER (Fable 01/12, moved out of the one file with the rest of the split when it landed):
+  # prove merges the main a branch would land on into the branch, runs the ship check in the WORKER tree, records
+  # the proof for that tree or hands a red back with its rounds; the landing then merges and pushes only.
+  check landing-queue-prove node scripts/test-landing-queue-prove.mjs
   # The lease a lander takes waits out another process's probe (01/12: #237's lander died on "database is locked").
   check sqlite-lease node scripts/test-sqlite-lease.mjs
 check ship-check node scripts/test-ship-check.mjs
