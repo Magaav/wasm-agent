@@ -340,7 +340,6 @@ else
     *) record fail "the self-wake loop" "$WAKE_LINES" ;;
   esac
 fi
-SERVE_PID="$(tr -d '[:space:]' < "$INSTALL_DIR/serve.pid" 2>/dev/null)"
 # WHO LISTENS ON THE PORT IS ASKED OF WHATEVER THIS MACHINE HAS, NOT OF `ss` ALONE (lesson les-f74ed81fd1cd).
 # `ss` is an optional utility - a slim image ships no iproute2, a container no netstat, a PATH may carry
 # neither - and this line used to read its absence as "nothing is listening", so a healthy install came back
@@ -360,14 +359,28 @@ elif command -v ss >/dev/null 2>&1; then
   LISTENER="$(ss -ltnp 2>/dev/null | awk -v p=":$PORT" '$4 ~ p"$" { if (match($0,/pid=[0-9]+/)) print substr($0,RSTART+4,RLENGTH-4) }' | head -1)"
   LISTEN_VIA="ss"
 fi
-if [ -z "$LISTEN_VIA" ]; then
-  record skip "the listener is the recorded pid" \
-    "not checked: ss, netstat and /proc/net/tcp are all absent, so this machine cannot name the process on :$PORT (serve.pid ${SERVE_PID:-none})"
-elif [ -n "$SERVE_PID" ] && [ "$SERVE_PID" = "$LISTENER" ]; then
-  record ok "the listener is the recorded pid" "serve.pid $SERVE_PID, listener $LISTENER (asked via $LISTEN_VIA)"
+# 3c. WHICH PID IS THE NODE (02/12): one answer, shared with deploy.sh and upgrade.sh through
+#     scripts/lib/service-target.sh. Under a unit it is systemd's MainPID and serve.pid is NOT read - a copy
+#     beside a unit goes stale the moment systemd restarts the node on its own (measured on avell 02/12: the
+#     file named 2335382, the unit's MainPID was 1133); without a unit the file must name the process on the
+#     port, and a disagreement is said by name, not trusted. OK means the machine's own answer names the pid
+#     on the port; a file that names anything else is a stale RECORD, and the red says so with both pids.
+WA_NODE_PID=""; WA_NODE_PID_SOURCE=none; WA_NODE_PID_CLAIM=""
+if command -v wa_read_node_pid >/dev/null 2>&1; then
+  wa_read_node_pid
 else
-  record fail "the listener is the recorded pid" \
-    "serve.pid ${SERVE_PID:-none}, listener ${LISTENER:-none} (asked via $LISTEN_VIA)"
+  WA_NODE_PID="$(tr -d '[:space:]' < "$INSTALL_DIR/serve.pid" 2>/dev/null)"
+  WA_NODE_PID_SOURCE="$( [ -n "$WA_NODE_PID" ] && echo file || echo none )"
+  WA_NODE_PID_CLAIM="serve.pid $INSTALL_DIR/serve.pid names ${WA_NODE_PID:-nothing}; no service-target helper beside this script, so nothing asked the machine which pid is the node"
+fi
+if [ -z "$LISTEN_VIA" ]; then
+  record skip "the pid on :$PORT is the node" \
+    "not checked: ss, netstat and /proc/net/tcp are all absent, so this machine cannot name the process on :$PORT ($WA_NODE_PID_CLAIM)"
+elif [ -n "$WA_NODE_PID" ] && [ "$WA_NODE_PID" = "$LISTENER" ] && [ "$WA_NODE_PID_SOURCE" != port ]; then
+  record ok "the pid on :$PORT is the node" "$WA_NODE_PID_CLAIM (asked via $LISTEN_VIA)"
+else
+  record fail "the pid on :$PORT is the node" \
+    "$WA_NODE_PID_CLAIM; listener ${LISTENER:-none} (asked via $LISTEN_VIA)"
 fi
 
 # 4. the supervisor

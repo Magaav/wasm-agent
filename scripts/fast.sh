@@ -322,6 +322,24 @@ else
   rm -rf "$work" 2>/dev/null
   exit 2
 fi
+
+# EVERY ROW EXECUTES A PINNED COPY OF WHAT THIS RUN BUILT (mission three-flakies-at-the-source, second commit: the
+# mcp suite lost its own fresh binary mid-run at 15:00:41Z and 76 Lua rows answered `env: .../release/wa: No such
+# file or directory`). The build has just happened - the tree's binary above and its wa-term companion beside it -
+# so they are copied ONCE into this run's own scratch ($work/bin, cp --reflink=auto: free on btrfs, a real copy
+# elsewhere) and every row's path from here on points there. A cap eviction, a cargo relink, another run's build in
+# the same (per-worktree) build root, or a hand can then no longer take a binary from a running suite.
+# scripts/lib/fast-pin.sh carries the measurement and the list.
+. "$ROOT/scripts/lib/fast-pin.sh"
+# NOT IN $( ): the function sets this shell's WA_FAST_PINNED (a command substitution is a subshell and would hand
+# back an empty path - measured, the first run of this block died on `WA_FAST_PINNED_FILES: unbound variable`).
+if wa_fast_pin_run "$work" "$bin" "$(dirname -- "$bin")" && [ -n "${WA_FAST_PINNED:-}" ]; then
+  bin=$WA_FAST_PINNED
+  echo "fast: rows execute a pinned copy of what this run built: $bin ($WA_FAST_PINNED_FILES file(s), $((WA_FAST_PINNED_BYTES / 1024))k - nothing outside this run can take one from it)"
+else
+  echo "fast: refused(pin_failed): this run could not pin the binary it built, so no row will execute an unpinned path" >&2
+  exit 2
+fi
 # A FAILED ROW'S EVIDENCE OUTLIVES THE RUN (item 3 of the harness-fixes-2 round, extended 23/11).
 #
 # The scratch work dir is deleted on exit - that is why the reclaim above exists - so a failed row's own
@@ -624,6 +642,13 @@ fast_components_prepare() {
        bash scripts/build-components.sh $FAST_COMPONENT_NAMES >"$log" 2>&1; then comp_rc=0; else comp_rc=$?; fi
   if [ "$comp_rc" = 0 ]; then
     FAST_COMPONENT_SOURCE="$(native "$cache/set")"
+    # THE COMPONENTS ARE PINNED TOO (mission three-flakies-at-the-source, second commit): a row loads the ones
+    # this run built, from a copy in this run's own scratch, so a rebuild or a pruned cache cannot change what a
+    # suite that is already running loads.
+    if pinned_components=$(wa_fast_pin_components "$FAST_COMPONENT_SOURCE" "$work"); then
+      [ "$pinned_components" = "$FAST_COMPONENT_SOURCE" ] || echo "fast: rows load the pinned components: $pinned_components"
+      FAST_COMPONENT_SOURCE="$pinned_components"
+    fi
     export FAST_COMPONENT_SOURCE
     echo "fast: components $(printf '%s' "$FAST_COMPONENT_NAMES") built from this tree and pinned in $cache/set"
     # What each of those builds cost, from build-components.sh own measurement: the units it
@@ -826,6 +851,11 @@ run_lua() { # <script> -> one TSV row: exit, ms, script, verdict line, verdict k
     # a fixture that calls timeout returns, and calling that a hang would be a guess (item 8). The predicate
     # is scripts/lib/fast-watchdog.sh's, not a grep here, so there is one answer to "was this the watchdog".
     if wa_watchdog_hung "$c" "$(cat "$out" 2>/dev/null)"; then kind=hung; last=$(grep "$WA_FAST_WATCHDOG_HANG_LINE" "$out" | tail -1); fi
+    # A FAILED ROW'S OWN SCRATCH ROOT IS EVIDENCE (planner amendment 2026-12-02T14:55:12Z): lua_run kept it because
+    # the row failed, and the keeper copies every directory a failed row names this way - so the row's private root
+    # outlives the run as the copy, exactly as its log does.
+    [ -n "${ROW_SCRATCH_ROOT:-}" ] && [ -d "$ROW_SCRATCH_ROOT" ] \
+      && printf 'row scratch kept for diagnosis: %s\n' "$ROW_SCRATCH_ROOT" >> "$out"
     cp "$out" "$FAST_WORK/logs/$(basename "$f").log" 2>/dev/null || true
   fi
   ms=$(( $(fast_now_ms) - s ))
@@ -848,6 +878,10 @@ if [ -n "$envrows" ]; then
     [ -n "$f" ] || continue
     h=$(mktemp -d "$FAST_WORK/h.XXXXXX"); log="$FAST_WORK/logs/$(basename "$f").retry.log"; s=$(fast_now_ms); c=0
     wa_environment_retry "lua $f" "$log" lua_run "$f" "$h"; c=$?
+    # The serial retry keeps no evidence of its own, so whatever root the row's last attempt left goes with it (a
+    # passing attempt removed its root itself, and ROW_SCRATCH_ROOT is already empty then).
+    [ -n "${ROW_SCRATCH_ROOT:-}" ] && rm -rf "$ROW_SCRATCH_ROOT" 2>/dev/null
+    ROW_SCRATCH_ROOT=''
     kind=ok; [ "$c" != 0 ] && kind=environment
     case "$WA_FAST_RETRY" in
       retried) echo "fast: environment retry passed: $f (exit 0 after the machine refused the first attempt)" ;;
@@ -1078,7 +1112,10 @@ else
   # neither. Measured: three host heartbeat_tests failed with operations_supervisor_missing on every fast run.
   # This tree's own target/release goes first on PATH for the Rust rows, so they find the programs this run
   # built, never an installed copy.
-  rust_path="${fast_build_target:-$ROOT/rust/target}/release:$PATH"
+  # THE PINNED COMPANIONS FIRST (mission three-flakies-at-the-source, second commit): wa-term, wa-sentinel and
+  # wa-operations-supervisor are found here, beside the pinned node, before the build root this run shares with
+  # every other run in this worktree.
+  rust_path="$work/bin:${fast_build_target:-$ROOT/rust/target}/release:$PATH"
   # AND THIS RUN'S COMPONENTS (29/11): since everything-is-a-component (5cad68936, 87b1f7486, 28/11) the WhatsApp
   # query, outbox and email-send rules are components, and a node test with none installed answers
   # *_component_absent before the rule it asserts - nine wa-capabilities tests read that word instead of their own.
@@ -1218,6 +1255,19 @@ check_now() { name=$1; shift
     [ -d "${WA_FAST_REAL_STATE:-$HOME/.wasm-agent}/components" ] && [ ! -e "$row_home/.wasm-agent/components" ] \
       && ln -s "${WA_FAST_REAL_STATE:-$HOME/.wasm-agent}/components" "$row_home/.wasm-agent/components"
   fi
+  # A CHECK ROW'S SCRATCH ROOT IS ITS OWN (measured 02/12, mission three-flakies-at-the-source). WA_TEST_ROOT is
+  # ONE directory for the whole run ("mkdir -p $work/rows", exported below), so a row that treats the root it
+  # was handed as its own scratch deletes the scratch of every row it runs beside - and the deletion never
+  # appears in the victim's own line: nodes-probe-real answered "lua/core/memory.lua:440: disk I/O error" from a
+  # ledger whose directory was gone, nodes-probe-not-attached lost its stub between cp and node, mission-amend
+  # answered ENOENT from mkdtemp on the root itself. Three rows were red in proof after proof for that alone.
+  # Each row gets a directory of its own under the run's root, so no row can reach another's however it cleans up.
+  local row_rows="${WA_TEST_ROOT:-$work/rows}/$name" row_why=''
+  mkdir -p "$row_rows" 2>/dev/null || row_why="mkdir -p $row_rows -> nil"
+  # IT FAILS CLOSED (planner amendment 2026-12-02T14:55:12Z): never the shared root - that is the state this runner
+  # just removed. A check whose own root cannot be made is NOT RUN, and says so in the machine's own words
+  # (`mkdir -p ... -> nil` is wa_environment_reason's signature): a named environment row, retried once serially,
+  # never a verdict about the code. Its root is removed when the row ends (see the end of this function).
   # THE ROW'S ENVIRONMENT IS THE RUNNER'S, NOT THE CALLER'S (wa_row_unset_flags, scripts/lib/fast-row-exec.sh: the
   # same allow-list every Lua row has had since the node-ops round). MEASURED (mission
   # prove-environment-sees-what-health-sees, 02/12): a prove runs ship-check from an orchestrator turn, so every
@@ -1239,10 +1289,22 @@ check_now() { name=$1; shift
     row_env_saved+=("$v=${!v-}")
     unset "$v"
   done < <(wa_row_unset_flags)
-  WASM_AGENT_HOME="${WASM_AGENT_HOME:-$row_home}" wa_environment_retry "$name" "$work/check-$name.log" "$@"; c=$?
+  if [ -n "$row_why" ]; then
+    printf 'the check was not run: %s, and a row is never given the root the whole run shares\n' "$row_why" \
+      > "$work/check-$name.log" 2>/dev/null
+    c=1; WA_FAST_RETRY=environment
+  else
+    WA_TEST_ROOT="$row_rows" WASM_AGENT_HOME="${WASM_AGENT_HOME:-$row_home}" \
+      wa_environment_retry "$name" "$work/check-$name.log" "$@"; c=$?
+  fi
   for v in ${row_env_saved[@]+"${row_env_saved[@]}"}; do export "${v?}"; done
   ran=$((ran + 1)); ms=$(( $(fast_now_ms) - s ))
   if [ "$c" = 0 ]; then
+    # THE CHECK'S OWN ROOT IS REMOVED WHEN THE ROW ENDS (planner amendment 2026-12-02T14:55:12Z): it was this row's
+    # alone, and it has no reason to wait for the run's cleanup. A FAILING row's root is kept as evidence instead -
+    # named in its log where the keeper below reads it, which is how this runner already keeps a row's
+    # kept-for-diagnosis directory.
+    rm -rf "$row_rows" 2>/dev/null || true
     # A GREEN ROW THAT PRINTED SKIP IS A SKIP, NOT A PASS (item 10 of the node-ops round). Measured 19/11:
     # 52 test files print "SKIP <test>: <reason>" and exit 0 - a component this machine cannot build, a
     # fixture that is not installed. This runner collected those lines into the skips table and then recorded
@@ -1274,8 +1336,13 @@ check_now() { name=$1; shift
   local why log="$work/check-$name.log"
   why=$(wa_fast_row_failure_line "$log")
   case "$WA_FAST_RETRY" in environment) envfails=$((envfails + 1)); echo "FAIL $name (exit $c, environment): $(last_line_of "$log")"
+      # Nothing is kept as evidence for a row the machine could not run, so its own root goes with it.
+      rm -rf "$row_rows" 2>/dev/null || true
       record_row fail checks "$name" "$c" "$ms" 1 "$(first_error_of "$log")" ;;
     *) mkdir -p "$work/rerun" 2>/dev/null && { printf 'WA_BIN=%q WA_TEST_SCRATCH_HOME=%q ' "${WA_BIN:-}" "${WA_TEST_SCRATCH_HOME:-}"; printf '%q ' "$@"; } > "$work/rerun/$name" 2>/dev/null
+      # A FAILED CHECK'S OWN ROOT IS EVIDENCE (planner amendment 2026-12-02T14:55:12Z): named here, read by
+      # wa_fast_keep_row just below, and copied out of the run's scratch with the row's log.
+      [ -d "$row_rows" ] && printf 'scratch kept for diagnosis: %s\n' "$row_rows" >> "$log" 2>/dev/null
       local evidence; evidence=$(wa_fast_keep_row "$name" "$log" "${WASM_AGENT_HOME:-$row_home}") || evidence=''
       echo "FAIL $name (exit $c): ${why:-$(tail -3 "$log" | tr '\n' ' ')}${evidence:+ (evidence: $evidence)}"
       echo "fast:   $name failed on that line; its whole log: $log"
@@ -1489,6 +1556,10 @@ WA_BIN="$bin" check sentinel-recover-unit bash scripts/test-sentinel-recover-uni
 WA_BIN="$bin" check deploy-child bash scripts/test-deploy-child.sh
 # fast.sh runs under set -u: every incremented counter is initialised (test-fast-counters.sh).
 check fast-counters bash scripts/test-fast-counters.sh
+# A RUN EXECUTES A PINNED COPY OF WHAT IT BUILT (mission three-flakies-at-the-source, second commit): after the
+# build, scripts/fast.sh copies wa and its companions into the run's own scratch and every row's path points
+# there; this row judges the shipping pin by deleting the build root and running the pinned copy.
+check fast-pin bash scripts/test-fast-pin.sh
 check install-front-door bash scripts/test-install.sh
 # THE PUBLIC LINUX CHANNEL (Fable 22/11): `wa release cut` publishes `releases/index-linux.json` too, and the
 # publisher, its refusals and the freshness verdict are judged here against a fake GitHub - no build, no
