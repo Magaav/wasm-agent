@@ -1763,6 +1763,11 @@ async function commandProve(options) {
       + '\n  ' + parsed.checked.length + ' added or modified file(s) of origin/main...' + branch
       + ' were read from the commit and judged' + (parsed.parsers.length ? ' with ' + parsed.parsers.join(', ') : '')
       + ' in ' + parsed.seconds + ' s.'
+      + (parsed.failures.length
+        ? '\n  Is it a fixture that must not parse (an invalid .json a reader must refuse, a .lua a repair path must find)?'
+          + ' Then it belongs in NOT_SOURCE in scripts/parse-check.mjs, by name and with its reason: the gate skips a listed file'
+          + ' and says so. That list is the only exemption - there is no env switch.'
+        : '')
       + '\n  Nothing was merged, proven, enqueued or pushed: fix the file, commit it, and prove again.',
       75, parsed.failures.length ? 'does_not_parse' : 'parse_check_no_parser');
   }

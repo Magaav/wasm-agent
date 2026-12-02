@@ -140,9 +140,16 @@ function judge(rel, local, dir) {
 }
 
 // ---- the changed set, read from the commit ----------------------------------------------------
-// -z, so a path with a space or a quote is one path and not a git-quoted string. null when the base does not resolve.
+// -z, so a path with a space or a quote is one path and not a git-quoted string.
+//
+// --no-renames IS NOT DECORATION (amendment 02/12 16:24Z): with rename detection on - git's default - a file that is
+// RENAMED AND EDITED is reported as R, and R is not in --diff-filter=AM, so the new path was never parsed and a broken
+// line moved into a new name could still reach a proof. With renames off the same change is a delete of the old path
+// and an ADD of the new one, which is what it is for this question.
+//
+// null when the base does not resolve.
 export function changedFiles(repo, base, ref) {
-  const r = spawnSync('git', ['-C', repo, 'diff', '--name-only', '-z', '--diff-filter=AM', `${base}...${ref}`], {encoding: 'utf8', maxBuffer: MAX_BUFFER});
+  const r = spawnSync('git', ['-C', repo, 'diff', '--name-only', '-z', '--no-renames', '--diff-filter=AM', `${base}...${ref}`], {encoding: 'utf8', maxBuffer: MAX_BUFFER});
   if (r.status !== 0) return null;
   return String(r.stdout || '').split('\0').filter(Boolean);
 }
@@ -160,9 +167,25 @@ function symlinkPaths(repo, ref) {
   return links;
 }
 
+// ---- the one way a file is not judged: a fixture that MUST NOT parse ---------------------------------------------
+// A test may genuinely need a file its own language rejects - an invalid .json a reader must refuse, a .lua with a
+// broken line a repair path must find. A branch that touches such a file would otherwise be refused for ever, so it is
+// listed HERE, once, by name, with the reason it is not source; parseChanged() skips it by name and says so in its
+// answer, and the refusal names this list as the way out. There is NO env switch and NO pattern: one name per line, so
+// a reader sees every hole there is.
+//
+// MEASURED 02/12 (amendment 16:24Z, mission prove-request-parses-first): this tree has none. Every one of its 2420
+// tracked .lua/.sh/.mjs/.cjs/.js/.json files parses with the parsers above (whole-tree scan, 3.9 s, 0 failures), so the
+// list is empty - and it stays empty until a branch shows a file that HAS to be here. Never add a line to make a red
+// prove green: a listed file is not judged again.
+export const NOT_SOURCE = new Map([
+]);
+
 // THE WHOLE ANSWER: {ok, base_unknown, failures, unavailable, checked, parsers, skipped, seconds}.
 // `files` lets a caller (a test) hand in a set it already knows; every real caller names a repo, a base and a ref.
-export function parseChanged({repo = process.cwd(), base = 'origin/main', ref, files = null} = {}) {
+// `notSource` is the exemption list (NOT_SOURCE by default) - injectable, so the row that guards the mechanism does not
+// have to ship a hole in the real list to test one.
+export function parseChanged({repo = process.cwd(), base = 'origin/main', ref, files = null, notSource = NOT_SOURCE} = {}) {
   const started = Date.now();
   const result = {ok: true, base_unknown: false, failures: [], unavailable: [], checked: [], parsers: [], skipped: [], seconds: 0};
   if (!ref) throw new Error('parse-check: no ref to parse (pass ref, or --ref <branch> on the command line)');
@@ -173,10 +196,17 @@ export function parseChanged({repo = process.cwd(), base = 'origin/main', ref, f
     result.seconds = elapsed(started);
     return result;
   }
-  // A SYMLINK IS NOT SOURCE: git keeps a link's target as its blob, so "parsing" one would judge a path string.
+  // A PATH IS NOT JUDGED FOR EXACTLY TWO REASONS, and both are named in the answer: it is a symlink (git keeps its blob
+  // as the path it points at, so "parsing" one would judge a string), or it is a line in NOT_SOURCE (a fixture that must
+  // not parse, listed by name with its reason). Nothing else is skipped, and no env switch turns this off.
   const links = symlinkPaths(repo, ref);
-  const judged = list.filter(rel => extOf(rel) && !links.has(rel));
-  result.skipped = list.filter(rel => extOf(rel) && links.has(rel));
+  const judged = [];
+  for (const rel of list) {
+    if (!extOf(rel)) continue;
+    if (links.has(rel)) { result.skipped.push({file: rel, why: 'a symlink: git keeps its blob as the path it points at'}); continue; }
+    if (notSource.has(rel)) { result.skipped.push({file: rel, why: notSource.get(rel)}); continue; }
+    judged.push(rel);
+  }
   if (!judged.length) {
     result.seconds = elapsed(started);
     return result;
@@ -242,10 +272,11 @@ function cli() {
   } else {
     for (const f of result.failures) console.log(`does_not_parse: ${f.file}:${f.line} (${f.parser}: ${f.detail})`);
     for (const u of result.unavailable) console.log(`no_parser: ${u.file}: ${u.language} is not on this node`);
+    for (const s of result.skipped) console.log(`not_judged: ${s.file} (${s.why})`);
     if (result.ok) {
       console.log(`parse-check ok: ${result.checked.length} added or modified file(s) of ${options.base}...${options.ref} parse`
         + (result.parsers.length ? ` (${result.parsers.join(', ')})` : '') + ` in ${result.seconds} s`
-        + (result.skipped.length ? `; ${result.skipped.length} symlink(s) not judged, their blob is a path` : ''));
+        + (result.skipped.length ? `; ${result.skipped.length} file(s) not judged and named above` : ''));
     }
   }
   process.exitCode = result.base_unknown ? 76 : result.failures.length ? 1 : result.unavailable.length ? 75 : 0;
