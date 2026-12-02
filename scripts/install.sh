@@ -156,6 +156,19 @@ while [ "$#" -gt 0 ]; do
 done
 case "$PREFIX_DIR" in /*) ;; *) die "prefix_not_absolute: $PREFIX_DIR" ;; esac
 
+# ONE HOME FOR THE ONE WRITER THIS SCRIPT OWNS (mission installer-writes-only-its-own-home, 02/12). The core
+# writes the sentinel unit, the env file and the shell startup files; THIS script writes the user's FONTS
+# (`wa setup fonts`, below). All four belong to the home the install lives in - so the rule is stated here in
+# the same words as in scripts/linux/bootstrap.sh, and a prefix outside this home gets no font written into it.
+# In the 01/12 incident the fonts went into the operator's real ~/.local/share/fonts, from a scratch install
+# started in a transient user unit whose HOME was the passwd home.
+install_home="${WA_INSTALL_HOME:-${HOME:-}}"
+install_home="${install_home%/}"
+home_writes=0
+case "$PREFIX_DIR/" in
+  "$install_home"/*|"$install_home/") home_writes=1 ;;
+esac
+
 # ---- 1. what is this machine ---------------------------------------------------------------------
 # `uname` is taken from PATH (not a hardcoded command) because the platform matrix is tested by putting
 # fixture answers on PATH (scripts/test-install.sh) - the only way to prove the mapping on one host.
@@ -220,6 +233,18 @@ fetch() { # URL DEST
   esac
 }
 
+# HOW THIS FRONT DOOR WAS ENTERED, IN ONE PASTE-ABLE LINE (amendment 01/12 23:45:36Z, job 5). The core refuses an
+# install it did not make, and that refusal has to hand back the command that continues it - the same door, the
+# same channel, plus --adopt. A script piped into sh cannot recover its own URL, so this is where it is known.
+if [ -n "$REPO_DIR" ]; then
+  WA_INSTALL_INVOCATION="bash $REPO_DIR/scripts/install.sh"
+else
+  case "$BASE" in
+    file://*) WA_INSTALL_INVOCATION="WA_INSTALL_ALLOW_LOCAL=1 WA_LINUX_RELEASE_ALLOW_LOCAL=1 curl -fsSL $BASE/$REF/scripts/install.sh | sh -s --" ;;
+    *) WA_INSTALL_INVOCATION="curl -fsSL $BASE/$REF/scripts/install.sh | sh -s --" ;;
+  esac
+fi
+export WA_INSTALL_INVOCATION
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/wa-install.XXXXXX") || die 'scratch_unwritable'
 trap 'rm -rf "$tmp"' EXIT
 
@@ -386,7 +411,9 @@ fi
 # NOT run by a check, and WA_NO_FONT_SETUP=1 (or WA_INSTALL_TEST=1, a fixture) turns it off.
 # A failure is the setup's to report: the node is installed either way, so this never fails the install.
 if [ "$ACTION" != check ] && [ "${WA_NO_FONT_SETUP:-}" != 1 ] && [ "${WA_INSTALL_TEST:-0}" != 1 ]; then
-  if [ -x "$PREFIX_DIR/wa" ]; then
+  if [ "$home_writes" != 1 ]; then
+    say "foreign_prefix: fonts: the install prefix $PREFIX_DIR is not under the home $install_home, so wa setup fonts was not run and nothing was written to $install_home"
+  elif [ -x "$PREFIX_DIR/wa" ]; then
     "$PREFIX_DIR/wa" setup fonts 2>&1 | sed 's/^/  /' || say "fonts: the font setup reported a problem (run: wa setup fonts --verbose)"
   fi
 fi

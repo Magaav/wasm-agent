@@ -66,6 +66,50 @@ while [ "$#" -gt 0 ]; do
 done
 case "$port$cport" in *[!0-9]*) echo 'bootstrap: port_invalid' >&2; exit 2 ;; esac
 
+# ONE HOME, AND EVERY WRITE TO IT BELONGS TO IT (mission installer-writes-only-its-own-home, 02/12).
+#
+# This script writes four things into a HOME: the env file (7), the sentinel unit (8), the shell startup
+# files (6, `wa` on PATH), and - through scripts/install.sh - the user's fonts. On 01/12 (avell) `wa update`
+# ran this script from a transient `systemd-run --user` unit, and a transient USER unit's HOME is the PASSWD
+# home, never the caller's: a scratch install therefore wrote its own prefix into the operator's real
+# ~/.profile, ~/.bashrc, ~/.config/systemd/user/wa-sentinel.service and ~/.wasm-agent/env, and the sentinel it
+# installed crash-looped on refused(foreign_home) 3226 times.
+#
+# Two walls now stand where one held. The first: the caller's home TRAVELS into the unit explicitly
+# (lua/core/update.lua writes --setenv=HOME=... into the systemd-run argv), so there is ONE home and it is
+# resolved once, by the shell the operator typed into. The second is here: a run whose install prefix is not
+# under the home it would write refuses that writer, by name, and writes nothing there. A prefix elsewhere is
+# still installed (a system-wide or a scratch-tree install is legitimate) - it just does not hand itself to a
+# home it does not live in.
+install_home="${WA_INSTALL_HOME:-${HOME:-}}"
+install_home="${install_home%/}"
+prefix_with_slash="$prefix/"
+home_writes=0; env_writes=0; unit_writes=0
+case "$prefix_with_slash" in
+  "$install_home"/*|"$install_home/") home_writes=1 ;;
+esac
+data_home="${WASM_AGENT_HOME:-$install_home}"
+data_home="${data_home%/}"
+case "$prefix_with_slash" in
+  "$data_home"/*|"$data_home/") env_writes=1 ;;
+esac
+# THE UNIT WRITER HAS A SECOND HOME TO CHECK: the unit directory is ${XDG_CONFIG_HOME:-$HOME/.config}. A run with
+# XDG_CONFIG_HOME inherited from the operator desktop writes the OPERATOR unit even when HOME and the prefix are
+# both scratch - measured 02/12 while writing this row: the fixture install overwrote the operator
+# wa-sentinel.service, naming a scratch prefix, because only the prefix was compared with HOME. Both have to be
+# under the same home before a unit is written.
+config_home="${XDG_CONFIG_HOME:-$install_home/.config}"
+if [ "$home_writes" = 1 ]; then
+  case "${config_home%/}/" in
+    "$install_home"/*) unit_writes=1 ;;
+  esac
+fi
+# ONE WORD FOR THE STATUS, ONE SENTENCE SHAPE: a caller (and a row) reads `foreign_prefix` and the two paths
+# that disagree, instead of inferring a refusal from a file that did not appear.
+foreign_prefix() { # <what> <what-was-not-written>
+  say "foreign_prefix: $1: the install prefix $prefix is not under the home $install_home, so $2 was not written"
+}
+
 say()  { printf 'bootstrap: %s\n' "$*"; }
 fail() { printf 'bootstrap: %s\n' "$*" >&2; exit 1; }
 # The release-signature gate, from the checkout this script runs out of (scripts/lib/release-signing.sh).
@@ -235,7 +279,21 @@ state=fresh
 if [ -e "$prefix/wa" ] || [ -f "$record" ]; then
   if [ "$installed_via" = linux-bootstrap ]; then state=update
   elif [ "$adopt" = 1 ]; then state=adopt
-  else fail "existing_install_not_ours: $prefix holds a wa this script did not install (${installed_via:-no record}, commit ${installed_commit:-unknown}); a sentinel/deploy-managed node updates through its own deploy. Re-run with --adopt to replace it (backed up first), or --prefix DIR for a separate install"
+  else
+    # A DEAD END IS A REFUSAL THAT DOES NOT SAY WHAT TO DO (amendment 01/12 23:45:36Z, jobs 5 and 6). On a
+    # v0.1.2-era deploy install this said "Re-run with --adopt" without the command to run, so somebody who
+    # arrived through `curl ... | sh` had no way to re-run it, and nothing said which of the two update paths
+    # that node actually has. Both are named now, with the command a person can paste as they came in
+    # (WA_INSTALL_INVOCATION, from scripts/install.sh; a hand-run core falls back to `bash <this file>`).
+    invoked="${WA_INSTALL_INVOCATION:-bash $0}"
+    fail "existing_install_not_ours: $prefix holds a wa this script did not install (${installed_via:-no record}, commit ${installed_commit:-unknown}).
+This is a TREE install (deploy.sh, or a checkout): its own update path is its tree deploy - run \`wa update\` there and the sentinel builds the tree and installs it. This front door installs PUBLISHED BUNDLES, and it does not replace an install it did not make unless it is told to.
+To move this node onto the published bundle channel instead, take it over:
+  ⧉ ${invoked} --adopt
+--adopt BACKS UP the whole prefix first - cp -a $prefix $prefix.pre-bootstrap-<UTC> - and removes nothing, then installs this release. Its --rollback afterwards restores the binary pair it replaced from $prefix/.prev (one generation); to undo the adoption itself, stop the node and put the backup back:
+  ⧉ mv $prefix.pre-bootstrap-<UTC> $prefix
+Or install this bundle beside the existing node and leave that node alone:
+  ⧉ ${invoked} --prefix <a directory of its own>"
   fi
 fi
 if [ "$state" = update ] && [ "$installed_manifest" = "$manifest_sha" ] && [ -x "$prefix/wa" ]; then
@@ -438,6 +496,15 @@ mkdir -p "$prefix"
 if [ "$state" = adopt ]; then
   backup="$prefix.pre-bootstrap-$(date -u +%Y%m%dT%H%M%SZ)"
   cp -a "$prefix" "$backup" && say "previous install backed up to $backup"
+  # A BUNDLE INSTALL IS NOT A TREE INSTALL, and the marker that says otherwise is not decoration: wa-host reads
+  # $prefix/runtime-worktree.txt at startup and refuses to serve when the tree it names is gone
+  # (`runtime_worktree_unavailable`, measured 02/12 by the deploy takeover leg below). Adoption replaces the
+  # bytes with a release bundle, so the marker goes - the copy in $backup keeps the tree install whole, which is
+  # the way back.
+  if [ -f "$prefix/runtime-worktree.txt" ]; then
+    rm -f "$prefix/runtime-worktree.txt"
+    say "adopted: runtime-worktree.txt removed - this node is a published bundle install now (the tree install is in $backup)"
+  fi
 fi
 if [ "$state" != current ]; then
   if [ "$service" = 1 ] && systemctl --user is-active -q wa-sentinel.service 2>/dev/null; then
@@ -528,16 +595,29 @@ fi
 
 # ---- 7. configuration keys this script owns (written only when absent; nothing secret) ---------------
 config="${WASM_AGENT_HOME:-$HOME}/.wasm-agent"
-mkdir -p "$config" && chmod 700 "$config"
 env_file="$config/env"
-touch "$env_file" && chmod 600 "$env_file"
-set_key() { grep -q "^$1=" "$env_file" || { printf '%s=%s\n' "$1" "$2" >> "$env_file"; say "config: $1 set"; }; }
-[ "$rendezvous" = none ] || set_key WASM_AGENT_RENDEZVOUS "$rendezvous"
-[ -n "$masters" ] && set_key WASM_AGENT_TRUSTED_MASTERS "$masters"
-[ "$node_flavor" = none ] || set_key WA_NODE "$node_dir/bin/node"
+if [ "$env_writes" = 1 ]; then
+  mkdir -p "$config" && chmod 700 "$config"
+  touch "$env_file" && chmod 600 "$env_file"
+  set_key() { grep -q "^$1=" "$env_file" || { printf '%s=%s\n' "$1" "$2" >> "$env_file"; say "config: $1 set"; }; }
+  [ "$rendezvous" = none ] || set_key WASM_AGENT_RENDEZVOUS "$rendezvous"
+  [ -n "$masters" ] && set_key WASM_AGENT_TRUSTED_MASTERS "$masters"
+  [ "$node_flavor" = none ] || set_key WA_NODE "$node_dir/bin/node"
+else
+  foreign_prefix env "$env_file"
+fi
 
 # ---- 8. the supervisor -------------------------------------------------------------------------------
-if [ "$service" = 1 ]; then
+# THE UNIT IS THE HOME'S, TOO. `--no-service` was the only thing standing between an install and the operator's
+# live wa-sentinel.service; a prefix outside the home is the second, and it refuses by name instead of writing a
+# unit that names a directory this home does not own.
+if [ "$service" = 1 ] && [ "$unit_writes" != 1 ]; then
+  if [ "$home_writes" = 1 ]; then
+    say "foreign_prefix: unit: the install prefix $prefix is under the home $install_home, but the unit directory ${config_home%/}/systemd/user is not, so no unit was written there"
+  else
+    foreign_prefix unit "${config_home%/}/systemd/user/wa-sentinel.service"
+  fi
+elif [ "$service" = 1 ]; then
   command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1 \
     || fail 'systemd_user_unavailable: no systemd --user session (log in over SSH as this user, or use --no-service and start: wa-sentinel start)'
   unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -583,8 +663,45 @@ fi
 
 # ---- 9. status and the next step -------------------------------------------------------------------
 echo
-if curl -fsS -m 3 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
-  say "node up on 127.0.0.1:$port (UI) / $cport (client bridge) - $("$prefix/wa" --version 2>/dev/null | head -1)"
+# IS THE NODE THAT ANSWERS **THIS** INSTALL? (mission installer-writes-only-its-own-home, 02/12). This asked
+# curl for /health and printed "node up" for ANY process on the port. On 01/12 (avell) a scratch install that
+# started no node was told "node up on 127.0.0.1:8799" because the operator's OWN live node was there - the
+# message an install prints about itself was an answer about somebody else's node, on a port that happens to be
+# the default. A health answer is not an identity; the identity is the process: the pid that holds the LISTEN
+# socket on this port, and what /proc/<pid>/exe points at. Only a process running <prefix>/wa is this install's
+# node. A listener whose owner cannot be read is "cannot tell", and cannot tell is never "node up".
+listener_pid() { # <port> -> the pid holding its LISTEN socket on stdout; nothing when no process does
+  local port=$1 hex inode table pid
+  hex=$(printf '%04X' "$port" 2>/dev/null) || return 0
+  for table in /proc/net/tcp /proc/net/tcp6; do
+    [ -r "$table" ] || continue
+    inode=$(awk -v want=":$hex" '$2 ~ want "$" && $4 == "0A" { print $10; exit }' "$table" 2>/dev/null)
+    [ -n "$inode" ] && break
+  done
+  [ -n "$inode" ] || return 0
+  for pid in /proc/[0-9]*; do
+    if ls -l "$pid/fd" 2>/dev/null | grep -qF "socket:[$inode]"; then printf '%s\n' "${pid#/proc/}"; return 0; fi
+  done
+}
+node_answers=0
+curl -fsS -m 3 "http://127.0.0.1:$port/health" >/dev/null 2>&1 && node_answers=1
+listening_pid="$(listener_pid "$port")"
+listening_exe=""
+if [ -n "$listening_pid" ]; then listening_exe=$(readlink -f "/proc/$listening_pid/exe" 2>/dev/null || true); fi
+if [ -n "$listening_pid" ] && [ "$listening_exe" = "$prefix/wa" ]; then
+  if [ "$node_answers" = 1 ]; then
+    say "node up on 127.0.0.1:$port (UI) / $cport (client bridge) - $("$prefix/wa" --version 2>/dev/null | head -1) (pid $listening_pid)"
+  else
+    say "this install's node is listening on 127.0.0.1:$port (pid $listening_pid) but has not answered /health yet - check: $prefix/wa-sentinel status"
+  fi
+elif [ -n "$listening_pid" ]; then
+  # SOMEBODY ELSE'S NODE. Name it, and do not claim a status this install does not have.
+  say "node_not_ours: port $port is answered by pid $listening_pid, which runs ${listening_exe:-something this user cannot read}, not $prefix/wa - this install is NOT running there"
+  say "start it on a free port: WA_SENTINEL_AUTOSTART=1 WA_INSTALL_DIR=$prefix WASM_AGENT_PORT=$port WASM_AGENT_CLIENT_PORT=$cport $prefix/wa-sentinel start"
+elif [ "$node_answers" = 1 ]; then
+  # A health answer with no listener this user can see: a socket in another user's process, or /proc without
+  # the tables this check reads. Unknown is not yes.
+  say "node_unverified: 127.0.0.1:$port answers /health, but no listening process of this user owns that port, so this install cannot say the node there is its own"
 elif [ "$service" = 1 ]; then
   say "node not answering yet - check: $prefix/wa-sentinel status ; journalctl --user -u wa-sentinel"
 else
@@ -605,7 +722,9 @@ add_path_block() { # FILE -> 0 wrote the line, 1 already mentions $prefix, 2 cou
   } >> "$f" 2>/dev/null || return 2
 }
 case ":$PATH:" in *":$prefix:"*) on_path=1 ;; *) on_path=0 ;; esac
-if [ "$on_path" = 0 ]; then
+if [ "$on_path" = 0 ] && [ "$home_writes" != 1 ]; then
+  foreign_prefix dotfiles "$install_home/.profile, $install_home/.bashrc and $install_home/.zshrc"
+elif [ "$on_path" = 0 ]; then
   path_added=
   [ -f "$HOME/.profile" ] || : > "$HOME/.profile" 2>/dev/null || true
   for f in "$HOME/.profile" "$HOME/.bashrc" "$HOME/.zshrc"; do

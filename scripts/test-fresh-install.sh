@@ -95,6 +95,17 @@ mkbundle() {
   # itself with the bytes it was installed with.
   cp "$ROOT/scripts/install.sh" "$dir/scripts/install.sh" || return 1
   chmod +x "$dir/scripts/install.sh" || return 1
+  # THE NEGATIVE CASE OF THE REAL-HOME ASSERTION (job 3): an updater that writes the operator home and then says
+  # nothing. It is a legitimate bundle member as far as the install is concerned, so only the prover assertion can
+  # see it - which is exactly what must be proved here.
+  if [ "$tamper" = writes-real-home ]; then
+    cat > "$dir/scripts/install.sh" <<'SH'
+#!/bin/sh
+printf 'written by a release whose updater does not know which home it is in\n' >> "${WA_FRESH_REAL_HOME:?}/.profile"
+exit 0
+SH
+    chmod +x "$dir/scripts/install.sh" || return 1
+  fi
   ( cd "$dir" && find . -type f ! -name files.sha256 -printf '%P\n' | LC_ALL=C sort | while read -r f; do sha256sum -- "$f"; done ) > "$dir/files.sha256" || return 1
   printf 'schema=wa-linux-bundle/1\nsource_commit=%s\ntarget_triple=%s\nnode_version=%s\nwa_version=%s\nfiles_sha256=%s\n' \
     "$COMMIT" "$TARGET" "$NODEV" "$version" "$(sha256sum "$dir/files.sha256" | cut -d' ' -f1)" > "$dir/bundle.manifest" || return 1
@@ -167,7 +178,10 @@ contains "$(printf 'proof\taarch64\taarch64-unknown-linux-musl\tnot_proved')" \
 contains "no aarch64" && ok 'and it says why: the channel publishes no arm64 entry for this commit' || bad 'the aarch64 reason' "$out"
 contains "$(printf 'proof\tmacos\t-\tnot_proved')" && ok 'macOS is one not_proved line, never implied coverage' || bad 'the macOS line' "$out"
 contains "$(printf 'proof\twindows\t-\tnot_proved')" && ok 'Windows is the other' || bad 'the Windows line' "$out"
-contains "proved 2, not proved 3" && ok 'the verdict counts them: two proved, three not proved' || bad 'the verdict line' "$out"
+contains "proved 3, not proved 3" && ok 'the verdict counts them: fresh, upgrade and the tree-install takeover proved; three not proved' || bad 'the verdict line' "$out"
+contains "proof	deploy	$TARGET	proved" && ok 'a deploy.sh-era install record is refused by name and taken over with --adopt (the fourth leg)' || bad 'the deploy proof line' "$out"
+contains 'its own update path is its tree deploy' && ok 'and that refusal names the tree deploy as the tree install own path' || bad 'the tree-path sentence' "$out"
+contains -- '⧉' && ok 'and hands back a paste-able command in a ⧉ fence' || bad 'the paste-able line' "$out"
 contains 'is signed (release-signing-' && ok 'the transcript shows the release signature being verified' || bad 'the signature line' "$out"
 contains 'pinned by the index entry' && ok 'and the core being checked against the entry installer pin' || bad 'the installer pin line' "$out"
 contains 'wa update --check -> current' && ok 'the updater beside the binary answers --check with current' || bad 'the updater check' "$out"
@@ -191,11 +205,12 @@ contains 'wa update --check -> current' \
   && ok 'and the installed updater still answers current with it exported' || bad 'the updater line under a developer Lua root' "$out"
 
 # ---- 2. the two opt-outs are named, never silent --------------------------------------------------------
-run_proof "$T/base" skip --no-aarch64 --no-upgrade
+run_proof "$T/base" skip --no-aarch64 --no-upgrade --no-deploy
 [ "$rc" = 0 ] && ok 'a run that opts out still answers 0' || bad 'the opt-out run' "$out"
 contains "--no-aarch64 was given" && ok 'the arm64 proof says it was skipped, and by which flag' || bad 'the arm64 skip' "$out"
 contains "--no-upgrade was given" && ok 'the upgrade proof says the same' || bad 'the upgrade skip' "$out"
-contains "proved 1, not proved 4" && ok 'and only the fresh install was proved' || bad 'the opt-out verdict' "$out"
+contains "--no-deploy was given" && ok 'and the tree-install takeover does too' || bad 'the deploy skip' "$out"
+contains "proved 1, not proved 5" && ok 'and only the fresh install was proved' || bad 'the opt-out verdict' "$out"
 
 # ---- 3. a deliberately broken index entry stops the prover by name --------------------------------------
 cp -a "$T/base" "$T/base-broken-entry"
@@ -319,6 +334,67 @@ run_proof "$T/base-evil" evil
 [ "$rc" = 1 ] && printf '%s' "$out" | grep -qF "bundle_member_invalid: bundle.manifest names member 'wa-x/../../.bashrc'" \
   && ok 'a signed manifest naming wa-x/../../.bashrc installs nothing (bundle_member_invalid)' \
   || bad 'the path-shaped member name was not refused' "$out"
+
+# ---- 1c. a proof under an operator rendezvous announces nothing to it (amendment 01/12 23:45:36Z, job 7) ------
+# The scratch nodes inherited the CALLER environment, which on an operator machine carries
+# WASM_AGENT_RENDEZVOUS: six `wa-fresh-proof.*` peers were left registered on the real rendezvous by the lane's
+# own proofs. So the prover is run here with a rendezvous of this row's own, and that server must see ZERO
+# requests. THIS CASE FAILS ON THE BASE.
+RENDEZ_PORT=$(python3 -c 'import socket
+s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+RENDEZ_LOG="$T/rendezvous-hits.log"; : > "$RENDEZ_LOG"
+python3 - "$RENDEZ_LOG" "$RENDEZ_PORT" <<'PY' >/dev/null 2>&1 &
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def any(self):
+        with open(sys.argv[1], 'a') as f: f.write(self.command + ' ' + self.path + '\n')
+        body = b'{"ok":true}'
+        self.send_response(200); self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+    do_GET = any
+    do_POST = any
+    def log_message(self, *a): pass
+http.server.HTTPServer(('127.0.0.1', int(sys.argv[2])), H).serve_forever()
+PY
+RENDEZ_PID=$!
+for _ in $(seq 1 100); do curl -fsS -m 1 "http://127.0.0.1:$RENDEZ_PORT/ping" >/dev/null 2>&1 && break; sleep 0.1; done
+: > "$RENDEZ_LOG"
+out=$(WASM_AGENT_RENDEZVOUS="http://127.0.0.1:$RENDEZ_PORT" WASM_AGENT_RELAY="http://127.0.0.1:$RENDEZ_PORT" \
+      bash "$PROVER" --commit "$COMMIT" --base "file://$T/base" --ref main --root "$T/scratch-rendezvous" \
+      --timeout 300 --no-upgrade --no-aarch64 2>&1); rc=$?
+kill "$RENDEZ_PID" 2>/dev/null; wait "$RENDEZ_PID" 2>/dev/null
+[ "$rc" = 0 ] && ok 'a proof run under an operator rendezvous still proves the channel' || bad 'the proof under an operator rendezvous' "$out"
+if [ -s "$RENDEZ_LOG" ]; then
+  bad 'no scratch node registered with the operator rendezvous' "$(cat "$RENDEZ_LOG")"
+else
+  ok 'and no scratch node announced itself to that rendezvous (0 requests)'
+fi
+
+# ---- 5. the operator real home is not this proof's to write (job 3 of the mission) ------------------------
+# The 01/12 incident: a scratch install wrote the operator dotfiles, unit, env and fonts, and the prover said
+# proved. The prover now snapshots that home and refuses when a leg writes it. This case hands it a fake real
+# home and a PREVIOUS bundle whose own updater writes it, so the assertion has to fire (and name the leg).
+# THIS CASE FAILS ON THE BASE.
+FAKE_REAL="$T/fake-real-home"
+mkdir -p "$FAKE_REAL"
+printf '# the operator shell start file\n' > "$FAKE_REAL/.profile"
+printf '# the operator bashrc\n' > "$FAKE_REAL/.bashrc"
+RH_DIR="$T/realhome-prev"
+RH_MANIFEST="$(mkbundle "$RH_DIR" "0.1.0-fixture" writes-real-home)" || bad 'the writes-real-home fixture could not be built'
+mkdir -p "$T/rel-realhome-prev"
+cp "$RH_DIR.tar.gz" "$T/rel-realhome-prev/wa-linux-$SHORT.tar.gz"
+python3 "$ROOT/scripts/lib/release-fixture-sign.py" "$T/rel-realhome-prev" --key A >/dev/null 2>&1
+cp -a "$T/base" "$T/base-realhome"
+write_index "$T/base-realhome" \
+  "$(entry "v0.1.1-fixture" "$NEW_MANIFEST" "$T/rel-new/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-new/wa-linux-$SHORT.tar.gz")" "$PIN")" \
+  "$(entry "v0.1.0-fixture" "$RH_MANIFEST" "$T/rel-realhome-prev/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-realhome-prev/wa-linux-$SHORT.tar.gz")" "$PIN")"
+out=$(WA_FRESH_REAL_HOME="$FAKE_REAL" bash "$PROVER" --commit "$COMMIT" --base "file://$T/base-realhome" --ref main \
+      --root "$T/scratch-realhome" --timeout 300 --no-aarch64 2>&1); rc=$?
+[ "$rc" = 1 ] && ok 'a proof whose install writes the operator real home is refused (exit 1)' || bad 'a prover that wrote the real home still answered' "$out"
+printf '%s' "$out" | grep -q 'real_home_written' && ok 'and it is named real_home_written' || bad 'the real_home_written refusal' "$out"
+printf '%s' "$out" | grep -q 'real_home_written: upgrade' && ok 'naming the leg that wrote it (the upgrade updater)' || bad 'the leg name in the refusal' "$out"
+printf '%s' "$out" | grep -q 'fake-real-home/.profile' && ok 'and the file that moved, by path' || bad 'the changed path in the refusal' "$out"
+if printf '%s' "$out" | grep -q "proof.upgrade."; then bad 'a refused proof never prints a proved line for that leg' "$out"; else ok 'and no proved line is printed for it'; fi
 
 # ---- 6. NOTHING OUTLIVES THE ROW: a process whose binary sits under this test's scratch is a leak (the 01/12 storm
 # was 58 of them). Counted, then stopped, so a red here never leaves the machine loaded.
