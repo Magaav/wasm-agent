@@ -67,7 +67,7 @@ const say = line => console.log(`landing-queue: ${line}`);
 
 function parseArgs(argv) {
   const options = {json: false};
-  const flags = new Set(['--json', '--no-wait', '--dry-run', '--no-push', '--force', '--measure']);
+  const flags = new Set(['--json', '--no-wait', '--dry-run', '--no-push', '--force', '--measure', '--code']);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (!arg.startsWith('--')) throw new QueueError(`unexpected argument '${arg}'`, 75, 'usage');
@@ -1036,24 +1036,24 @@ function captureCommand({cwd, command, log, env = process.env, echo = true, time
   });
 }
 
-// The same host binary the rest of this machine uses, handed to a pristine tree as WA_BIN only when it
-// cannot be found on PATH: a fresh `git worktree` has no `rust/target`, so a baseline run there would
-// otherwise answer "no wa binary" and be recorded as a tree with no checks at all. PATH wins when it
-// has one, because that is the binary `scripts/fast.sh` itself would pick, and a baseline measured with
-// a different build than the candidate is not a comparison.
+// THE BINARY IS THE RUNNER'S TO RESOLVE, AND IT IS NEVER HANDED ONE FROM ANOTHER COMMIT (mission
+// prove-environment-sees-what-health-sees, 02/12). This used to pick a WA_BIN for a tree whose PATH had no
+// `wa`: the canonical checkout's release binary, else ~/.local/bin/wa. MEASURED on 73f94e74, the release-cuts
+// prove: the queue's own process runs from an orchestrator turn (PATH=/usr/local/bin:/usr/bin, no `wa`), so
+// this function set WA_BIN=/home/victor/.local/bin/wa - a build of 81611d2a, an OLDER commit whose version line
+// says v0.1.3 while the tree says v0.1.4 - and every row of that prove was graded by it. scripts/fast.sh
+// honours an explicit WA_BIN as the caller's choice (scripts/lib/fast-binary.sh), so the whole run was about
+// bytes main did not have: pin-label and build-info were red "on main" in the prove and green in main-health,
+// which grades with a binary of the tip's own compiled inputs.
+//
+// So the environment here is the caller's and nothing more: scripts/fast.sh resolves (and, when it must,
+// builds) the tree's own binary exactly as main-health does, and it refuses BY NAME when it cannot - which is
+// an honest "could not run" (the queue's environment verdict), never a verdict taken with another commit's
+// node. The parameter stays because every call site passes the tree it is about, and a reader of those lines
+// should be able to see which tree a run is for.
 function checksEnvironment(canonical, extra = {}) {
-  const env = {...process.env, ...extra};
-  if (env.WA_BIN) return env;
-  const dirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
-  const onPath = dirs.flatMap(dir => [path.join(dir, 'wa.exe'), path.join(dir, 'wa')])
-    .find(candidate => { try { return fs.statSync(candidate).isFile(); } catch { return false; } });
-  if (onPath) return env;
-  for (const candidate of [path.join(canonical, 'rust', 'target', 'release', 'wa.exe'),
-    path.join(canonical, 'rust', 'target', 'release', 'wa'),
-    path.join(os.homedir(), '.local', 'bin', 'wa')]) {
-    if (fs.existsSync(candidate)) { env.WA_BIN = candidate; break; }
-  }
-  return env;
+  void canonical;
+  return {...process.env, ...extra};
 }
 
 function judgedRun(captured, what) {
@@ -1828,6 +1828,21 @@ const TRAIN_MAX = Number(process.env.WA_LANDING_TRAIN_MAX || 6);
 // is judged or how a node is replaced is judged on its own.
 const TRAIN_ALONE = /^(scripts\/(landing-queue|ship-check|required-rows|fast)\b|scripts\/lib\/(landing|fast-rows|ship-select|sqlite-lease|rust-reach)|rust\/wa-sentinel\/|scripts\/deploy\.sh$)/;
 const changedPaths = (canonical, upstream, branch) => gitOk(canonical, ['diff', '--name-only', `${upstream}...${branch}`]).trim().split('\n').filter(Boolean);
+// THE LANDING PATH, PRINTED FOR THE CHECK TABLE (amendment 02/12 10:04Z, mission contract-checks-are-rows): the
+// checks that judge the landing queue answer to the SAME paths the queue calls its own - QUEUE_CODE (the code whose
+// change makes a waiter re-exec), QUEUE_CODE_EXTRA (what that code needs to start) and TRAIN_ALONE (what rides
+// alone, above) - so `wa_fast_check_map` (scripts/lib/fast-rows.sh) asks for them here instead of keeping a second,
+// hand-written copy of what the landing path is. TRAIN_ALONE is a rule over changed paths and not a list, so it is
+// matched against the files this tree HAS: a new file under a prefix the rule covers is printed the day it is
+// committed, and the rule itself still judges a changed path at landing time.
+function landingPaths(root = SELF_ROOT) {
+  const paths = new Set([...QUEUE_CODE, ...QUEUE_CODE_EXTRA]);
+  const listing = git(root, ['ls-files']);
+  if (listing.status === 0) {
+    for (const p of String(listing.stdout || '').split('\n')) if (p && TRAIN_ALONE.test(p)) paths.add(p);
+  }
+  return [...paths].sort();
+}
 function touchesTrainAlone(canonical, upstream, branch) {
   try { return changedPaths(canonical, upstream, branch).some(p => TRAIN_ALONE.test(p)); } catch { return true; }
 }
@@ -2884,6 +2899,17 @@ async function commandSubmit(options) {
   return {exit: 0};
 }
 
+// `landing-paths`: every path whose change is a change to the landing path, one per line, and nothing else - it
+// decides nothing, lands nothing and opens no database. Its one caller is the check table that has to answer to the
+// same paths (scripts/lib/fast-rows.sh, wa_fast_queue_paths).
+// `landing-paths --code` prints only the queue's OWN CODE (QUEUE_CODE + QUEUE_CODE_EXTRA): those are the files whose
+// imports and spawns the check table also follows, and the rule over changed paths (TRAIN_ALONE) is not a reason to
+// read every hub script it covers.
+function commandLandingPaths(options) {
+  const list = options.code ? [...QUEUE_CODE, ...QUEUE_CODE_EXTRA].sort() : landingPaths(options.repo || SELF_ROOT);
+  process.stdout.write(list.join('\n') + '\n');
+  return {exit: 0};
+}
 // ---- main ---------------------------------------------------------------------------------------
 async function main() {
   const [command, ...argv] = process.argv.slice(2);
@@ -2922,7 +2948,8 @@ async function main() {
   else if (command === 'classify') result = commandClassify(options);
   else if (command === 'baseline') result = commandBaseline(options);
   else if (command === 'history') result = commandHistory(options);
-  else throw new QueueError('usage: landing-queue.mjs status|acquire|pin|prune-pins|record|prove|submit|land|preflight|release|reconcile|withdraw|classify|baseline|history [options]', 75, 'usage');
+  else if (command === 'landing-paths') result = commandLandingPaths(options);
+  else throw new QueueError('usage: landing-queue.mjs status|acquire|pin|prune-pins|record|prove|submit|land|preflight|release|reconcile|withdraw|classify|baseline|history|landing-paths [options]', 75, 'usage');
   if (result && result.exit) process.exitCode = result.exit;
   // A preflight that ran the checks and found them red is the check's own result, not a refusal: exit 1
   // so a caller can tell it from `0 recorded` and from the named refusals (75) and lane errors (76).

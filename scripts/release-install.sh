@@ -164,11 +164,24 @@ fi
 # 1. THE RUNNING PROCESS IS THOSE BYTES. /proc/<pid>/exe is the kernel's answer, not the script's: a
 #    swap that left the old process running - the exact shape that leaves a node serving an old build
 #    while installed.txt claims the new one - fails here.
+# WHICH PID IS THE NODE (02/12): one answer, shared with deploy.sh, verify-install.sh and upgrade.sh. Under a
+# unit it is systemd's MainPID and serve.pid is NOT read - upgrade.sh removes that file rather than keeping a
+# copy of a fact systemd owns. Without a unit the file must name the process on the node's port.
+WA_LIB="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/lib/service-target.sh"
+[ -f "$WA_LIB" ] || WA_LIB="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)/scripts/lib/service-target.sh"
+[ -f "$WA_LIB" ] && . "$WA_LIB"
 PID_FILE="$INSTALL/serve.pid"
-PID="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
-[ -n "$PID" ] || fail "installed_but_unproven: $PID_FILE names no process, so the running binary could not be read back"
+WA_NODE_PID=""; WA_NODE_PID_SOURCE=none; WA_NODE_PID_CLAIM=""; WA_NODE_UNIT=""
+if command -v wa_read_node_pid >/dev/null 2>&1; then
+  wa_read_node_pid
+  PID="$WA_NODE_PID"
+  [ -n "$PID" ] || fail "installed_but_unproven: nothing names the node's pid: $WA_NODE_PID_CLAIM"
+else
+  PID="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
+  [ -n "$PID" ] || fail "installed_but_unproven: $PID_FILE names no process, so the running binary could not be read back"
+fi
 EXE="$(readlink -f "/proc/$PID/exe" 2>/dev/null || true)"
-[ -n "$EXE" ] || fail "installed_but_unproven: /proc/$PID/exe could not be read (pid $PID from $PID_FILE)"
+[ -n "$EXE" ] || fail "installed_but_unproven: /proc/$PID/exe could not be read (pid $PID from ${WA_NODE_PID_CLAIM:-$PID_FILE})"
 EXPECTED="$(readlink -f "$INSTALL/wa" 2>/dev/null || printf '%s' "$INSTALL/wa")"
 [ "$EXE" = "$EXPECTED" ] || fail "installed_but_unproven: pid $PID runs $EXE, and this install is $EXPECTED; the node is serving bytes this install does not hold"
 say "running binary: pid $PID is $EXE"

@@ -135,14 +135,25 @@ function M.serve_pid_paths(options)
   if home ~= '' then
     paths[#paths + 1] = home .. '/AppData/Local/wasm-agent/serve.pid'
     paths[#paths + 1] = home .. '/.local/share/wasm-agent/serve.pid'
+    -- The install directory avell's node actually lives in: without it this reader finds no pid file at
+    -- all on that machine, and `wa services start` refuses nothing.
+    paths[#paths + 1] = home .. '/.local/bin/serve.pid'
   end
   return paths
 end
 
--- <options> -> { pid, path } | nil. options.read_file/options.pid/options.paths are the row seams.
-function M.supervisor(options)
-  options = type(options) == 'table' and options or {}
-  local read_file = options.read_file or host.read_file
+-- WHICH PID IS THE NODE (02/12, Fable). ONE ANSWER, asked in the same order scripts/lib/service-target.sh
+-- asks it, so `wa services` and the scripts that deploy cannot disagree:
+--
+--   1. the unit that runs this install, asked in the scope the unit lives in (`--user` first, then the system
+--      manager - a bare `systemctl` cannot see a user unit, and this laptop's node is one). Under a unit the
+--      pid file is NOT read: a copy beside a unit goes stale the moment systemd restarts the node on its own
+--      (measured on avell 02/12: the file named 2335382, the unit's MainPID was 1133 after the next boot).
+--   2. only without a unit, an install serve.pid, and only when the pid it names is a live node process.
+--
+-- Before this the CLI path list did not contain the directory avell's node lives in, so on that machine
+-- `wa services start` refused nothing and printed its own empty registry as the node state.
+function M.own_pid(options)
   local mine = tonumber(options.pid or 0) or 0
   if mine == 0 then
     local source = type(host.process_identity) == 'function' and host.process_identity or host.runtime_info
@@ -150,18 +161,98 @@ function M.supervisor(options)
     local info = ok and type(raw) == 'string' and (json.decode(raw) or {}) or {}
     mine = tonumber(info.process_id) or 0
   end
+  return mine
+end
+
+-- The unit's MainPID, asked in the scope the unit lives in. <unit>, <options> -> pid | nil.
+-- options.exec runs one command (host.exec by default, which answers {code,stdout,stderr} as JSON) and is the
+-- row seam; a fixture whose machine has no unit passes one that answers nothing, so the host's own unit is
+-- never read into a scratch test.
+-- A UNIT NAME IS A NAME, NOT A COMMAND (Fable 02/12 14:40Z): the probe used to build `systemctl … show <unit>`
+-- out of WA_SERVICE_UNIT, so anything in that variable - a space, a semicolon, a backtick - would have become part
+-- of a command line. Only this shape is accepted (it is what systemd itself accepts), and anything else is
+-- REFUSED BY NAME rather than run.
+M.UNIT_NAME_RULE = 'a unit name is letters, digits, @ . _ : - and ends in .service'
+function M.unit_name(value)
+  local name = tostring(value or ''):gsub('%s+$', '')
+  if name == '' then return nil end
+  -- PLAIN, and therefore the LITERAL two dots. A pattern here would match ANY two characters, and an
+  -- escaped pattern ('%.%.') under plain=true matches those four characters and never '..' - so the check
+  -- looked like a guard and was not one.
+  if name:find('..', 1, true) then return nil end
+  if not name:match('^[%w@%._:%-]+%.service$') then return nil end
+  return name
+end
+
+function M.unit_pid(unit, options)
+  options = type(options) == 'table' and options or {}
+  local exec = options.exec or host.exec
+  if type(exec) ~= 'function' then return nil end
+  unit = M.unit_name(unit)
+  if not unit then return nil end
+  for _, scope in ipairs({ '--user', '' }) do
+    local command = 'systemctl ' .. (scope ~= '' and (scope .. ' ') or '') ..
+      'show ' .. unit .. ' -p MainPID --value 2>/dev/null'
+    local ok, raw = pcall(exec, command, '', 5)
+    if ok and type(raw) == 'string' then
+      -- host.exec answers one JSON object; a seam may answer the pid alone. Only a number is a pid.
+      local out = raw:match('"stdout"%s*:%s*"([^"]*)"') or raw
+      local pid = tonumber(out:match('%d+') or '')
+      if pid and pid > 0 then return pid end
+    end
+  end
+  return nil
+end
+
+-- <options> -> { pid, source = 'unit'|'file', path?, unit? } | nil. The one answer.
+function M.node_pid(options)
+  options = type(options) == 'table' and options or {}
+  local unit = options.unit
+  if unit == nil then
+    unit = type(host.getenv) == 'function' and tostring(host.getenv('WA_SERVICE_UNIT') or '') or ''
+    unit = unit:gsub('%s+$', '')
+  end
+  if unit == '' then unit = 'wa-serve.service' end
+  local named = M.unit_name(unit)
+  if not named then
+    return { refused = string.format('refusing to ask systemd about %q: %s', tostring(unit), M.UNIT_NAME_RULE) }
+  end
+  unit = named
+  local served = M.unit_pid(unit, options)
+  if served then return { pid = served, source = 'unit', unit = unit } end
+  local read_file = options.read_file or host.read_file
+  local mine = M.own_pid(options)
   for _, path in ipairs(M.serve_pid_paths(options)) do
     local ok, text = pcall(read_file, path)
     if ok and type(text) == 'string' then
-      local pid = tonumber(text:match('%d+'))
-      if pid and pid > 0 and pid ~= mine then
+      local recorded = tonumber(text:match('%d+'))
+      if recorded and recorded > 0 and recorded ~= mine then
         -- A pid file outlives its process (deploy.sh says so); liveness decides, never the file.
-        local alive = options.alive and options.alive(pid) or pcall(read_file, '/proc/' .. tostring(pid) .. '/cmdline')
-        if alive then return { pid = pid, path = path } end
+        -- `pcall` ALONE IS NOT LIVENESS (02/12): host.read_file answers nil for a path that is not there instead of
+        -- raising, so pcall returned true for a pid with no /proc entry and a stale file read as a supervisor. The
+        -- answer must be a non-empty cmdline, and a seam that raises (the rows) still counts as "not there".
+        local alive
+        if options.alive then
+          alive = options.alive(recorded) and true or false
+        else
+          local ok, text = pcall(read_file, '/proc/' .. tostring(recorded) .. '/cmdline')
+          alive = (ok and text ~= nil and text ~= '') and true or false
+        end
+        if alive then return { pid = recorded, source = 'file', path = path } end
       end
     end
   end
   return nil
+end
+
+-- <options> -> { pid, path, source, unit } | nil: another process serves this node.
+function M.supervisor(options)
+  options = type(options) == 'table' and options or {}
+  local mine = M.own_pid(options)
+  local who = M.node_pid(options)
+  if not who or who.pid == mine then return who and who.refused and { refused = who.refused } or nil end
+  return { pid = who.pid, source = who.source, unit = who.unit,
+           path = who.path or ('the unit ' .. tostring(who.unit)) }
 end
 
 -- <verb>, <options> -> nil, or { pid, path, mutating, line } when another process serves this node.
@@ -169,6 +260,7 @@ function M.served(verb, options)
   if tostring(verb) == 'list' then return nil end
   local sup = M.supervisor(options)
   if not sup then return nil end
+  if sup.refused and not sup.pid then return sup end
   sup.mutating = tostring(verb) ~= 'status'
   sup.line = string.format('served by pid %d (%s); ask it - this CLI is not the node supervisor, so it cannot report or change the node components', sup.pid, sup.path)
   return sup
@@ -192,6 +284,13 @@ function M.run(argv, options)
   end
   -- WHO SERVES THIS NODE, asked before any live state (see M.served).
   local served = M.served(verb, options)
+  if served and served.refused and not served.pid then
+    -- REFUSED BY NAME, and the verb still runs: the name is unusable, so nothing was asked of systemd and no
+    -- command line was built from it. Saying it is the whole point - a silent fallback would hide a typo in
+    -- WA_SERVICE_UNIT behind "no supervisor found".
+    io.stderr:write('services: ' .. served.refused .. '\n')
+    served = nil
+  end
   if served then
     if want_json then
       print(json.encode({ ok = false, error = 'cli_is_not_the_node', state = 'served_by', served_by_pid = served.pid,
