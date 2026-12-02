@@ -843,18 +843,24 @@ fi
 install_parts() {
   # A part that fails to ship leaves the manifest UNWRITTEN, so the split is loud (verify-install names every
   # part and the commit it belongs to) instead of recorded as if the install were one commit.
-  local _parts_out=""
+  # WHICH COMMIT: `$COMMIT` is the commit being installed when this run computed one; the byte-identical path
+  # ("nothing to swap") reaches here without it, and there the INSTALLED BINARY is the one authority (it is what
+  # installed.txt records), so it is asked rather than assumed - `set -u` on an unset COMMIT killed the parts step
+  # of a full upgrade once, measured by scripts/test-one-commit-install.sh.
+  local _parts_out="" _commit="${COMMIT:-}"
   [ -n "$SHIPPED_LIB" ] || return 0
   [ -n "$UPGRADE_PARTS_DIR" ] || return 0
+  [ -n "$_commit" ] || _commit="$(wa_build_info "$INSTALL_DIR/${EXE:-wa}" 2>/dev/null | sed -n 's/^commit=//p' | head -1 | tr -d '[:space:]')"
+  [ -n "$_commit" ] || _commit="${SOURCE_COMMIT:-unknown}"
   if ! _parts_out="$(wa_shipped_ship_parts "$UPGRADE_PARTS_DIR" "$INSTALL_DIR" "$HOME_DIR" "$SHIPPED_NODE" "$UPGRADE_PARTS_UI" 2>&1)"; then
-    say "node upgraded, but the parts of ${COMMIT:0:12} could not be shipped: $_parts_out"
+    say "node upgraded, but the parts of $_commit could not be shipped: $_parts_out"
     return 1
   fi
-  if ! _parts_out="$(wa_shipped_manifest_write "$UPGRADE_PARTS_DIR" "$INSTALL_DIR" "$HOME_DIR" "$COMMIT" "$SHIPPED_NODE" "$UPGRADE_PARTS_UI" 2>&1)"; then
-    say "node upgraded, but the parts recorded are not the ones ${COMMIT:0:12} declares, so the install is NOT one commit: $_parts_out"
+  if ! _parts_out="$(wa_shipped_manifest_write "$UPGRADE_PARTS_DIR" "$INSTALL_DIR" "$HOME_DIR" "$_commit" "$SHIPPED_NODE" "$UPGRADE_PARTS_UI" 2>&1)"; then
+    say "node upgraded, but the parts recorded are not the ones $_commit declares, so the install is NOT one commit: $_parts_out"
     return 1
   fi
-  say "installed the parts of $COMMIT beside the program: $COMMIT"
+  say "installed the parts of $_commit beside the program: $(wa_shipped_commit "$INSTALL_DIR")"
   return 0
 }
 

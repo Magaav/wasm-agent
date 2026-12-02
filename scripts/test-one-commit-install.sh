@@ -129,12 +129,23 @@ install_with_old_scripts() { # name -> echoes the install dir
   printf '%s\n' "$inst"
 }
 
-verify_json() { # install -> the verifier's checks as "status<TAB>name" lines
+verify_json() { # <install> [deploy-root] -> the verifier's checks as "status<TAB>name" lines
+  # THE SAME SCRATCH INSTALL AND HOME IN BOTH CALLS. Without WA_INSTALL_DIR the verifier asks the machine where its
+  # node lives and reads the REAL install - measured: the second call of this row did exactly that and compared the
+  # operator's install with a scratch tree. A row never reads the real install.
+  local inst="$1" root="${2:-}"
+  if [ -n "$root" ]; then
+    env WA_DEPLOY_ROOT="$root" WA_INSTALL_DIR="$inst" WA_PORT="8799" \
+      WASM_AGENT_HOME="$SCRATCH_HOME" WA_HOME_BEFORE_OVERRIDE="$SCRATCH_HOME" PATH="$STUB:$PATH" \
+      bash "$inst/scripts/verify-install.sh" --json 2>/dev/null \
+      | python3 -c 'import json,sys; d=json.load(sys.stdin); [print(r["status"]+"\t"+r["name"]) for r in d["results"]]'
+    return 0
+  fi
   env -u WA_DEPLOY_ROOT -u WASM_AGENT_LUA_ROOT \
-    WA_INSTALL_DIR="$1" WA_PORT="${2:-8799}" \
+    WA_INSTALL_DIR="$inst" WA_PORT="8799" \
     WASM_AGENT_HOME="$SCRATCH_HOME" WA_HOME_BEFORE_OVERRIDE="$SCRATCH_HOME" \
     PATH="$STUB:$PATH" \
-    bash "$1/scripts/verify-install.sh" --json 2>/dev/null \
+    bash "$inst/scripts/verify-install.sh" --json 2>/dev/null \
     | python3 -c 'import json,sys; d=json.load(sys.stdin); [print(r["status"]+"\t"+r["name"]) for r in d["results"]]'
 }
 
@@ -328,7 +339,7 @@ if printf '%s\n' "$NO_TREE" | grep -q $'^ok\tshipped scripts/deploy.sh'; then ok
 if printf '%s\n' "$NO_TREE" | grep -q 'the install is one commit'; then ok "the row exists at all, rather than being skipped for want of a tree"; else bad "the row vanished with the checkout"; fi
 # The same question asked WITH a checkout must give the same answer about the install: a row that flips with a tree
 # present is a row that was asking the tree, not the install.
-HAVE_TREE="$(env WA_DEPLOY_ROOT="$PARTS" bash "$INST/scripts/verify-install.sh" --json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); [print(r["status"]+"\t"+r["name"]) for r in d["results"]]')"
+HAVE_TREE="$(verify_json "$INST" "$PARTS")"
 A="$(printf '%s\n' "$NO_TREE" | grep -E 'the install is one commit|shipped ')"
 B="$(printf '%s\n' "$HAVE_TREE" | grep -E 'the install is one commit|shipped ')"
 if [ "$A" = "$B" ]; then ok "the install rows are identical with and without a checkout"; else bad "the install rows changed when a checkout was named (a row is still asking the tree): $(printf '%s\n' "$A") vs $(printf '%s\n' "$B")"; fi

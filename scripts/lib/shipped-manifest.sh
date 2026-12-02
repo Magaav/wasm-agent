@@ -117,7 +117,7 @@ wa_shipped_ship_parts() { # <parts tree> <install> <config> <node bin> <ui files
     shipped=$((shipped + 1))
   done < <(wa_shipped_declared "$parts" "$nodebin")
   for rel in $ui_files; do
-    src="$parts/${rel#ui/}"; dst="$install/$rel"
+    src="$parts/$rel"; dst="$install/$rel"
     [ -f "$src" ] || { printf 'cannot ship %s (not in %s)\n' "$rel" "$parts" >&2; return 1; }
     if [ -f "$dst" ] && cmp -s "$src" "$dst"; then shipped=$((shipped + 1)); continue; fi
     mkdir -p "$(dirname "$dst")" || return 1
