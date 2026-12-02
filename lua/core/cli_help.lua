@@ -47,7 +47,7 @@ M.ACTING = {
     "       wa factory measure [--repo <checkout>]   time a fresh install and an update from the public channel",
     "       wa factory artifact [--repo <checkout>]  build and sign the newest health-green commit (release environment)" } },
   { verb = "release", lines = {
-    "usage: wa release cut [--commit <sha>] [--dry-run] [--in-lane] [--no-deploy] [--signer local|<node>]",
+    "usage: wa release cut [--commit <sha>] [--dry-run] [--in-lane] [--run <id>] [--resume] [--until <step>] [--no-deploy] [--signer local|<node>]",
     "  it starts itself in the release lane's own unit (EnvironmentFile ~/.wasm-agent/lane/release.env, the lane's",
     "  PATH and the keyring addresses), so no hand step and no secret in a shell; --dry-run says which environment",
     "  --in-lane: run the cut in THIS shell instead (no unit)",

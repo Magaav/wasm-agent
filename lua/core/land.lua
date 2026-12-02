@@ -1672,31 +1672,14 @@ function M.duration_text(seconds)
   return string.format("%dm%02ds", math.floor(total / 60), total % 60)
 end
 
--- GO -> PUBLISHED (Fable 01/12, item 4): the one number the release lane is judged on, and the one nobody could
--- read. `wa factory status` has printed a target of "cut -> published" minutes for months while the journal held
--- only the gate's seconds, so the lane's real cost was folklore. GO is the moment the run was opened - the
--- decision to cut, which starts the gate, the build and the signing - and PUBLISHED is the moment the publisher
--- answered and node-<sha12> existed on GitHub. Both are recorded by the publish step (an epoch, and the seconds
--- between them) so the status line reads a fact of the run, not a claim about it. A run opened again by
--- `--resume` keeps its ORIGINAL go: the number is how long that cut took, pauses included, which is what the
--- operator waited.
-function M.go_at(journal)
-  journal = type(journal) == "table" and journal or {}
-  return tonumber(journal.created_at) or tonumber(journal.started_at)
-end
+-- GO -> PUBLISHED ON THE STATUS LINE (Fable 01/12, item 4): the first line a reader sees answers how long this
+-- release took. The measurement itself has ONE owner - lua/core/release_measure.lua - read by this file, by
+-- `wa land status` and by the factory's release lane, because a second copy had already drifted (Fable 02/12:
+-- the factory required `publish.state == "published"` while this treated a missing state as published).
+local measure = dofile("lua/core/release_measure.lua")
 
--- <journal> -> seconds from go to published, or nil when this run did not publish (yet).
-function M.go_to_published(journal)
-  journal = type(journal) == "table" and journal or {}
-  local publish = type(journal.publish) == "table" and journal.publish or {}
-  local seconds = tonumber(publish.seconds_from_go)
-  if seconds then return seconds end
-  -- A RUN THAT FOUND THE RELEASE ALREADY PUBLISHED did not publish it: the epoch it records is when it LOOKED,
-  -- so turning that into go -> published would measure a resume, not a cut. Only a publication is measured.
-  local go, at = M.go_at(journal), tonumber(publish.at)
-  if go and at and at >= go and tostring(publish.state or "published") == "published" then return at - go end
-  return nil
-end
+function M.go_at(journal) return measure.go_at(journal) end
+function M.go_to_published(journal) return measure.go_to_published(journal) end
 
 -- <category> [runs] -> {seconds, per_step, from, samples}. Each step's expected time is the MEDIAN of the
 -- runs that actually ran it (a skipped step measured 0 and would drag the median to nothing), falling back
@@ -6738,12 +6721,20 @@ function M.release_lane_path(facts)
   local script = table.concat({
     "# written by wa release cut: which directories the lane's unit runs with (nothing here is a secret)",
     "set -u",
-    'for d in ${CALLER_PATH//:/ }; do',
+    -- NO WORD SPLITTING AND NO GLOBBING ON THE PATH (Fable 02/12, note b): `${CALLER_PATH//:/ }` split on every
+    -- IFS character, so a directory with a space in its name became two entries and a glob became whatever it
+    -- matched. IFS is a colon here and globbing is off, so a PATH entry is taken byte for byte.
+    "set -f",
+    "IFS=:",
+    'for d in $CALLER_PATH; do',
     '  case "$d" in /*) ;; *) continue ;; esac',
     '  for t in cargo cargo-zigbuild zig gh rustup git bash node python3; do',
     '    if [ -x "$d/$t" ]; then printf "%s\\n" "$d"; break; fi',
     "  done",
     "done",
+    -- back to a shell that globs, for the mise pattern below; the caller's IFS is restored too
+    "set +f",
+    'IFS=$\' \\t\\n\'',
     'for d in "$HOME/.cargo/bin" "$HOME/.local/bin"; do [ -d "$d" ] && printf "%s\\n" "$d"; done',
     -- mise keeps a tool at installs/<tool>/<version>/bin and at the resolved installs/<tool>/latest/<release>/bin.
     'for d in "$HOME"/.local/share/mise/installs/*/*/bin "$HOME"/.local/share/mise/installs/*/*/*/bin; do [ -x "$d/gh" ] && printf "%s\\n" "$d"; done',
