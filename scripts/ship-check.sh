@@ -19,6 +19,9 @@
 #      only what moved upstream since that proof, not the whole branch again.
 #      WA_SHIP_PHASES - a file this run writes its phase seconds to (json), so the queue's phases row is not "rest".
 #      WA_SHIP_FAILED - a file each CHARGED name is appended to ("section<TAB>name"): the queue splits a red train by it.
+#      WA_SHIP_RESULT - a file the caller names: this run's own fast result json (scripts/fast-result.mjs) is copied
+#                       there before the temp dir goes, because that file is where the seconds of the checks and the
+#                       seconds of the Lua rows are told apart (mission every-proof-leaves-a-record, job 1).
 # --plan: say what this run WOULD run ("plan full" or "plan narrow <n> row(s)") and exit 0, running nothing.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 2
@@ -99,6 +102,9 @@ if [ "$full" = 0 ]; then
 else
   WA_FAST_RESULT="$work/here.json" bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
 fi
+# THE RUN'S OWN RESULT, KEPT FOR THE CALLER (mission every-proof-leaves-a-record, job 1): the proof's record is the
+# only place the checks' seconds and the Lua rows' can be compared, and neither a kept log nor a phase second has it.
+[ -n "${WA_SHIP_RESULT:-}" ] && cp -f "$work/here.json" "$WA_SHIP_RESULT" 2>/dev/null
 phase run
 if [ "$code" = 0 ]; then say "green in $(( $(date +%s) - started ))s"; exit 0; fi
 if [ "$code" = 3 ]; then say "the machine could not run the checks (exit 3)"; exit 3; fi
