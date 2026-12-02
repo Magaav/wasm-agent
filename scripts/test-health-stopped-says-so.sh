@@ -15,6 +15,14 @@ ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 [ -f "$ROOT/scripts/main-health.sh" ] || { echo "FAIL no scripts/main-health.sh in this tree"; exit 1; }
 command -v git >/dev/null 2>&1 || { echo "SKIP test-health-stopped-says-so: git is not on PATH"; exit 0; }
 command -v jq >/dev/null 2>&1 || { echo "SKIP test-health-stopped-says-so: jq is not on PATH"; exit 0; }
+# THE ENCLOSING RUN'S ENVIRONMENT IS NOT PART OF THIS FIXTURE (measured 02/12, stack-3b tip daca54b8c: this row was
+# red on the tip that landed it and green alone). A landing runs a check with WA_FAST_CHECKS / WA_FAST_RESULT / WA_BIN
+# EXPORTED (scripts/fast.sh reads them, and a prefix assignment stays in the environment of every child), so a fixture
+# that branches on WA_FAST_CHECKS behaved as an alone run inside its own full run - 0 checks, "green". Same family as
+# scripts/test-main-health.sh's note about WA_BIN. Cleared here; the values a fixture needs are set by its own calls.
+unset WA_FAST_CHECKS WA_FAST_ROWS WA_FAST_RESULT WA_FAST_ALONE WA_FAST_JOBS WA_FAST_KEEP_LOGS \
+      WA_FAST_ALLOW_STALE_BINARY WA_FAST_SKIP_BUILD WA_FAST_CHECK_SELECTION WA_FAST_IN_DOCKER \
+      WA_BIN WA_TEST_ROOT GATE_ROOT
 . "$ROOT/scripts/lib/git-env.sh"
 git() { wa_git "$@"; }
 work=$(TMPDIR=/tmp mktemp -d) || { echo "SKIP test-health-stopped-says-so: mktemp failed"; exit 0; }

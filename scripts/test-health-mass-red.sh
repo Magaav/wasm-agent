@@ -16,6 +16,14 @@ ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 [ -f "$ROOT/scripts/factory-health.sh" ] || { echo "FAIL no scripts/factory-health.sh in this tree"; exit 1; }
 command -v git >/dev/null 2>&1 || { echo "SKIP test-health-mass-red: git is not on PATH"; exit 0; }
 command -v jq >/dev/null 2>&1 || { echo "SKIP test-health-mass-red: jq is not on PATH"; exit 0; }
+# THE ENCLOSING RUN'S ENVIRONMENT IS NOT PART OF THIS FIXTURE (measured 02/12, stack-3b tip daca54b8c: this row was
+# red on the tip that landed it and green alone). A landing runs a check with WA_FAST_CHECKS / WA_FAST_RESULT / WA_BIN
+# EXPORTED (scripts/fast.sh reads them, and a prefix assignment stays in the environment of every child), so a fixture
+# that branches on WA_FAST_CHECKS behaved as an alone run inside its own full run - 0 checks, "green". Same family as
+# scripts/test-main-health.sh's note about WA_BIN. Cleared here; the values a fixture needs are set by its own calls.
+unset WA_FAST_CHECKS WA_FAST_ROWS WA_FAST_RESULT WA_FAST_ALONE WA_FAST_JOBS WA_FAST_KEEP_LOGS \
+      WA_FAST_ALLOW_STALE_BINARY WA_FAST_SKIP_BUILD WA_FAST_CHECK_SELECTION WA_FAST_IN_DOCKER \
+      WA_BIN WA_TEST_ROOT GATE_ROOT
 . "$ROOT/scripts/lib/git-env.sh"
 git() { wa_git "$@"; }
 work=$(TMPDIR=/tmp mktemp -d) || { echo "SKIP test-health-mass-red: mktemp failed"; exit 0; }
@@ -39,7 +47,8 @@ mkdir -p "$REPO/scripts"
   i=0; while [ $i -lt 30 ]; do echo "# check row$i"; i=$((i + 1)); done
   cat <<'BODY'
 set -uo pipefail
-if [ -n "${WA_FAST_CHECKS:-}" ]; then
+# ALONE means what scripts/lib/health-row.sh sets (WA_FAST_ALONE=1), not any inherited selection file.
+if [ "${WA_FAST_ALONE:-0}" = 1 ]; then
   n=$(cat "$WA_FAST_CHECKS")
   printf '%s\n' "$n" >> "$ALONE_LOG"
   # ALONE_GREEN names the sampled rows that happen to be GREEN alone (a load flake): the rest are really red.
