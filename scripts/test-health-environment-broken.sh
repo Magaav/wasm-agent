@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# MORE REDS THAN A LANDING CAN MAKE IS "NOT JUDGED: ENVIRONMENT", AND NOTHING IS CONFIRMED ROW BY ROW (mission
+# health-verdict-has-one-owner, 02/12).
+#
+# MEASURED 02/12: #315's health on a81b18c1 lost its binary mid-suite; 511 of 659 rows went red and health then
+# confirmed all 511 ONE AT A TIME (~2 h), excusing every one as flaky. Above N reds (WA_HEALTH_ENV_MAX_REDS,
+# default 25) the answer is about the machine, so it is written in the shared record as such, with the top first
+# lines grouped, and the confirmation loop never starts.
+#
+# Real chain: scripts/factory-health.sh -> scripts/main-health.sh -> the fixture's scripts/fast.sh, which reports 30
+# failed rows that share one first line (the shape a dead binary produces). The row seam (WA_HEALTH_ROW) is a stub
+# that records being called: it must never be called.
+#
+#   bash scripts/test-health-environment-broken.sh
+set -uo pipefail
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+[ -f "$ROOT/scripts/factory-health.sh" ] || { echo "FAIL no scripts/factory-health.sh in this tree"; exit 1; }
+command -v git >/dev/null 2>&1 || { echo "SKIP test-health-environment-broken: git is not on PATH"; exit 0; }
+command -v jq >/dev/null 2>&1 || { echo "SKIP test-health-environment-broken: jq is not on PATH"; exit 0; }
+. "$ROOT/scripts/lib/git-env.sh"
+git() { wa_git "$@"; }
+work=$(TMPDIR=/tmp mktemp -d) || { echo "SKIP test-health-environment-broken: mktemp failed"; exit 0; }
+trap 'rm -rf "$work"' EXIT
+export HOME=$work/home WASM_AGENT_HOME=$work/node TMPDIR=$work/tmp
+mkdir -p "$HOME" "$WASM_AGENT_HOME" "$TMPDIR" "$work/missions"
+export WA_MISSIONS_ROOT=$work/missions WA_SUITE_LOCK=$work/missions/.suite.lock WA_BG_LANE=0 WA_MAIN_HEALTH_NICE=10
+unset WA_HEALTH_MEASURE WA_BIN WA_FAST_ALLOW_STALE_BINARY WA_FAST_SKIP_BUILD WA_HEALTH_LAND
+n=0
+ok() { if eval "$1"; then n=$((n + 1)); echo "ok - $2"; else echo "FAIL $2"; echo "--- out"; tail -25 "$work/out" 2>/dev/null; exit 1; fi; }
+g() { git -C "$REPO" -c user.name=t -c user.email=t@t "$@"; }
+git init -q --bare "$work/origin.git" -b main
+REPO=$work/canonical; git clone -q "$work/origin.git" "$REPO" 2>/dev/null
+mkdir -p "$REPO/scripts"
+cat > "$REPO/scripts/fast.sh" <<'STUB'
+#!/usr/bin/env bash
+# 30 rows, all red, all with the same first line: what a suite looks like when the binary it runs is gone.
+set -uo pipefail
+jq -n 'def rows: [range(0;30) | {name:("row" + (.|tostring)), status:"fail", first_error:"env: /home/x/build/target/tree-dead/release/wa: No such file or directory"}];
+  {schema:1, env:{bin:"", commit:"", bin_sha256:""}, summary:{checks:30, passed:0, failed:30, skipped:0, ok:false, exit_code:1}, checks: rows}' > "$WA_FAST_RESULT"
+exit 1
+STUB
+chmod +x "$REPO/scripts/fast.sh"; echo base > "$REPO/README"
+g add -A; g commit -qm base; g push -q origin HEAD:main
+tip=$(g rev-parse HEAD)
+shared=$WA_MISSIONS_ROOT/main-health.json
+# THE ROW SEAM: a stub that records every call. It must never run (no per-row confirmation loop).
+cat > "$work/row" <<STUB
+#!/usr/bin/env bash
+echo "\$1 \$2 \$3" >> "$work/row-calls"
+exit 1
+STUB
+chmod +x "$work/row"
+WA_HEALTH_ROW=$work/row bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$work/out" 2>&1; rc=$?
+ok '[ "$rc" = 2 ]' "nothing is judged, so the run exits 2 (got $rc)"
+ok '[ -f "$shared" ]' 'the answer landed in the SHARED record'
+ok '[ "$(jq -r .sha "$shared" 2>/dev/null)" = "$tip" ]' 'about the tip it measured'
+ok '[ "$(jq -r .verdict "$shared" 2>/dev/null)" = "not judged" ]' 'its verdict is "not judged", not red'
+ok '[ "$(jq -r .not_judged_because "$shared" 2>/dev/null)" = environment ]' 'and the reason names the environment'
+ok '[ "$(jq -r .groups[0].count "$shared" 2>/dev/null)" = 30 ]' 'the first lines are grouped (30 rows under one line)'
+ok '[ ! -e "$work/row-calls" ]' 'NOT ONE row was confirmed alone: there is no per-row loop'
+ok 'grep -q "NOT JUDGED (environment)" "$work/out"' 'the run says "not judged: environment" out loud'
+ok 'grep -q "30 rows failed" "$work/out"' 'and names how many rows failed'
+ok '! grep -q "alone run" "$work/out" && ! grep -q "flaky (alone" "$work/out"' 'no confirmation was attempted, so nothing is called flaky'
+echo "health environment broken: $n checks passed"

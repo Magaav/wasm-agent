@@ -1276,6 +1276,15 @@ check live-home-guard-test bash scripts/test-live-home-guard.sh
 check release-lane bash scripts/test-release-lane.sh
 check factory-health bash scripts/test-factory-health.sh
 check health-end-to-end bash scripts/test-health-end-to-end.sh
+# ONE RECORD, ONE WRITER, AND A VERDICT THAT CANNOT BE SILENT (mission health-verdict-has-one-owner, 02/12):
+# the run beside a landing writes the shared main-health.json; a confirmation whose alone run selected 0 rows is
+# "not judged" and never flaky; more reds than a landing can make is "not judged: environment" with no per-row
+# loop; a stopped run says so in the same record; and the status line says how old the last real verdict is.
+check health-shares-its-record bash scripts/test-health-shares-its-record.sh
+check health-alone-row bash scripts/test-health-alone-row.sh
+check health-environment-broken bash scripts/test-health-environment-broken.sh
+check health-stopped-says-so bash scripts/test-health-stopped-says-so.sh
+check health-line bash scripts/test-health-line.sh
 check store-lock-watch bash scripts/test-store-lock-watch.sh
 WA_BIN="$bin" check memory-setup-once bash scripts/test-memory-setup-once.sh
 check factory-artifact bash scripts/test-factory-artifact.sh
@@ -1291,6 +1300,8 @@ check no-progress-watchdog bash scripts/test-no-progress-watchdog.sh
   # kind resolves through, one child per tree inside it, a sweep that deletes what older layouts left,
   # the build cap that evicts the oldest, and the measurement that keeps the per-tree child honest.
   check onebuild node scripts/test-onebuild.mjs
+  # ONE OWNER OF DELETION: the sweep, the cap and the hand`s --path all skip a dir a live process holds.
+  check onebuild-hold bash scripts/test-onebuild-hold.sh
   # Every queue/factory sqlite handle opens through one helper with a busy timeout (Fable 01/12, two lander deaths).
   check sqlite-open node scripts/test-sqlite-open.mjs
   # A build is not a stall: the build lock and the compile say so while they run (01/12, a door proof refused as stalled).
