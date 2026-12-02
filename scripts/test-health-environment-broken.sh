@@ -90,4 +90,36 @@ ok '[ "$(jq -r .verdict "$shared" 2>/dev/null)" = "not judged" ] && [ "$(jq -r .
 ok 'jq -r .reason "$shared" 2>/dev/null | grep -q "no mass break could be shown"' 'and it says no mass break could be shown about main (the rows did not run)'
 ok '[ ! -e "$work/row-calls" ]' 'and still not one row was confirmed alone'
 
+# ---- ONE OF THREE (amendment 02/12 13:03Z): the binary answers, two sampled rows are green alone and one is red. ONE
+# is not a mass break - it confirms nothing about main - so the verdict stays "not judged: environment", and the reason
+# names the sampled rows that were green alone. (Two of three is the other side: see test-health-mass-red.sh.)
+{ echo '#!/usr/bin/env bash'
+  i=0; while [ $i -lt 30 ]; do echo "# check row$i"; i=$((i + 1)); done
+  cat <<'BODY'
+set -uo pipefail
+if [ -n "${WA_FAST_CHECKS:-}" ]; then
+  n=$(cat "$WA_FAST_CHECKS")
+  status=fail
+  case " ${ALONE_GREEN:-} " in *" $n "*) status=pass ;; esac
+  jq -n --arg n "$n" --arg s "$status" '{schema:1, env:{bin:"", commit:"", bin_sha256:""},
+    summary:{checks:1, passed:0, failed:0, skipped:0, ok:false, exit_code:1},
+    checks:[{name:$n, section:"checks", status:$s, first_error:"env: the binary went away"}]}' > "$WA_FAST_RESULT"
+  [ "$status" = pass ] && exit 0
+  exit 1
+fi
+jq -n --arg bin "$WA_STUB" 'def rows: [range(0;30) | {name:("row" + (.|tostring)), section:"checks", status:"fail", first_error:"env: the binary went away"}];
+  {schema:1, env:{bin:$bin, commit:"", bin_sha256:""}, summary:{checks:30, passed:0, failed:30, skipped:0, ok:false, exit_code:1}, checks: rows}' > "$WA_FAST_RESULT"
+exit 1
+BODY
+} > "$REPO/scripts/fast.sh"
+chmod +x "$REPO/scripts/fast.sh"
+g add -A; g commit -qm 'thirty reds, two of three samples green alone'; g push -q origin HEAD:main
+tip3=$(g rev-parse HEAD)
+ALONE_GREEN='row0 row15' WA_STUB=$work/wa-stub bash "$ROOT/scripts/factory-health.sh" --repo "$REPO" > "$work/out3" 2>&1; rc3=$?
+ok '[ "$rc3" = 2 ]' "one of three red alone confirms nothing, so nothing is judged (rc $rc3)"
+ok '[ "$(jq -r .sha "$shared" 2>/dev/null)" = "$tip3" ]' 'the record is about the new tip'
+ok '[ "$(jq -r .verdict "$shared" 2>/dev/null)" = "not judged" ] && [ "$(jq -r .not_judged_because "$shared" 2>/dev/null)" = environment ]' 'verdict not judged, because environment'
+ok 'jq -r .reason "$shared" 2>/dev/null | grep -q "no mass break could be shown"' 'and the reason says no mass break could be shown about main'
+ok 'jq -r .reason "$shared" 2>/dev/null | grep -q "GREEN alone"' 'naming the sampled rows that were green alone'
+
 echo "health environment broken: $n checks passed"

@@ -317,30 +317,36 @@ if [ "$reds" -gt "$env_max_reds" ]; then
       [ -n "$s_name" ] || continue
       sample_n=$((sample_n + 1))
       health_row_at "$repo" "$tree" "$alone_work" "$root/fast-$short.log" "$sha" "$s_section" "$s_name"; s_rc=$?
+      # EVERY SAMPLE IS RUN, even after a green one (amendment 02/12 13:03Z): ONE sampled row that happens to be green
+      # alone is a load flake among hundreds of real reds, and stopping there would turn a broken main into
+      # "environment". The count is what decides, not the first surprising answer.
       case "$s_rc" in
         1) sample_red=$((sample_red + 1)); confirmed_json=$(printf '%s' "$confirmed_json" | jq --arg n "$s_name" '. + [$n]') ;;
-        0) sample_why="$s_name is GREEN alone"; break ;;
-        4) sample_why="$s_name did not run alone (0 rows selected)"; break ;;
-        3) sample_why="$s_name does not exist at this commit"; break ;;
-        *) sample_why="could not run $s_name alone (rc $s_rc)"; break ;;
+        0) sample_why="${sample_why:+$sample_why; }$s_name is GREEN alone" ;;
+        4) sample_why="${sample_why:+$sample_why; }$s_name did not run alone (0 rows selected)" ;;
+        3) sample_why="${sample_why:+$sample_why; }$s_name does not exist at this commit" ;;
+        *) sample_why="${sample_why:+$sample_why; }could not run $s_name alone (rc $s_rc)" ;;
       esac
     done < <(jq -r '(.failed // []) as $f | ($f | length) as $n | [ $f[0], $f[($n / 2 | floor)], $f[$n - 1] ] | .[] | "\(.section // "")\t\(.row)"' "$out" 2>/dev/null)
   else
     sample_why="the binary this run measured (${fast_bin:-none}) is gone or does not answer --version"
   fi
-  if [ "$binary_ok" = 1 ] && [ "$sample_n" -ge 1 ] && [ "$sample_red" = "$sample_n" ]; then
-    # N OF N RAN AND ARE RED: this is main, not the machine. The culprit is bisected on ONE of them (the first),
-    # never on all of them - a mass break is one landing, and one row answers it.
-    jq --argjson rows "$reds" --argjson confirmed "$confirmed_json" '
-      . + {verdict: "red", mass_red: {rows: $rows, confirmed_alone: $confirmed},
-           reason: ("mass red: " + ($rows | tostring) + " rows, " + (($confirmed | length) | tostring) + " of " + (($confirmed | length) | tostring) + " confirmed alone")}' \
+  # TWO OF THREE IS ENOUGH (amendment 02/12 13:03Z). Above a mass red, a landing broke the kernel or the runner; two of
+  # the three sampled rows red ALONE is already a verdict about main, and the third being green alone is a flake. 0 or 1
+  # of 3 confirms nothing, and that is the machine's answer, not main's.
+  if [ "$binary_ok" = 1 ] && [ "$sample_n" -ge 2 ] && [ "$sample_red" -ge 2 ]; then
+    # The culprit is bisected on ONE of them (the first confirmed), never on all of them - a mass break is one
+    # landing, and one row answers it.
+    jq --argjson rows "$reds" --argjson confirmed "$confirmed_json" --argjson tried "$sample_n" '
+      . + {verdict: "red", mass_red: {rows: $rows, confirmed_alone: $confirmed, sampled: $tried},
+           reason: ("mass red: " + ($rows | tostring) + " rows, " + (($confirmed | length) | tostring) + " of " + ($tried | tostring) + " confirmed alone")}' \
       "$out" > "$out.tmp" 2>/dev/null && mv "$out.tmp" "$out"
     echo "main-health: MASS RED at $short: $reds rows, $sample_red of $sample_n confirmed alone ($(printf '%s' "$confirmed_json" | jq -r 'join(" ")')) - one of them is bisected, not all" >&2
     rows=$(jq -r '(.failed // []) | map(.row) | join(" ")' "$out" 2>/dev/null | cut -c1-300)
     echo "main-health: MAIN RED at $short: $rows ($seconds s, mass red) -> $out"
     exit 1
   fi
-  jq --argjson max "$env_max_reds" --arg why "${sample_why:-nothing could be run alone}" '
+  jq --argjson max "$env_max_reds" --arg why "$([ -n "$sample_why" ] && printf '%s' "$sample_why" || printf '%s of %s red alone, so nothing about main was confirmed' "$sample_red" "$sample_n")" '
     . + {verdict: "not judged", not_judged_because: "environment",
          reason: ("environment: " + ((.failed // []) | length | tostring) + " of " + ((.counts.checks // 0) | tostring) + " rows failed, more than " + ($max | tostring) + ", and no mass break could be shown about main (" + $why + ") - nothing was confirmed or judged"),
          groups: [ (.failed // [])[] | (.first_lines[0] // "(no first line)") ] | group_by(.) | map({first_line: .[0], count: length}) | sort_by(-.count) | .[0:5]}' \
