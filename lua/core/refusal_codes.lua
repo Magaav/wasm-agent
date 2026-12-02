@@ -145,6 +145,7 @@ return {
   ['graph_patch_review_required']='tools.lua',
   ['graph_unavailable']='tools.lua',
   ['history_node_not_forwarded']='tools.lua',
+  ['home_unknown']='update.lua',
   ['hook_denied']='tools.lua',
   ['hook_engine_fallback']='hooks.lua',
   ['hook_event_name_mismatch']='hooks.lua',

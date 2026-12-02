@@ -90,14 +90,58 @@ export WA_RELEASE_KEYS="$ROOT/tests/fixtures/release-sign/keys.txt"
 # compiler skips the real chain below by name instead of passing it.
 cat > "$T/wa_stub.c" <<'STUB_C'
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+/* serve --port N: the fixture IS a node, so the installer has a real process whose /proc/<pid>/exe it can read.
+   Without it "node up" could only ever be tested in the direction where it must refuse. */
+static int serve(int argc, char **argv) {
+  int port = 0, i, s, c, n, one = 1;
+  struct sockaddr_in a;
+  char buf[1024], out[256];
+  const char *body = "{\"ok\":true,\"build\":\"fixture\"}";
+  for (i = 1; i + 1 < argc; i++) if (strcmp(argv[i], "--port") == 0) port = atoi(argv[i + 1]);
+  if (port <= 0) return 2;
+  s = socket(AF_INET, SOCK_STREAM, 0);
+  if (s < 0) return 3;
+  setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  memset(&a, 0, sizeof a);
+  a.sin_family = AF_INET; a.sin_port = htons((unsigned short)port); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (bind(s, (struct sockaddr *)&a, sizeof a) != 0) return 4;
+  if (listen(s, 16) != 0) return 5;
+  for (;;) {
+    c = accept(s, 0, 0);
+    if (c < 0) continue;
+    read(c, buf, sizeof buf);
+    n = snprintf(out, sizeof out, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", (int)strlen(body), body);
+    write(c, out, (size_t)n);
+    close(c);
+  }
+}
 int main(int argc, char **argv) {
+  if (argc > 1 && strcmp(argv[1], "serve") == 0) return serve(argc, argv);
   if (argc > 1 && strcmp(argv[1], "--build-info") == 0) {
     printf("version=%s\ncommit=%s\ntree=unknown\ndirty=false\nsource=git\nbuilt_epoch=1\nancestors=3\nancestors_complete=true\n",
            STUB_VERSION, STUB_COMMIT);
     return 0;
   }
   if (argc > 1 && strcmp(argv[1], "--contains") == 0) return 0;
+  /* The font writer cannot be observed in files by a fixture that has no fonts: it records the HOME it was
+     handed instead, and only when the row asks for it (WA_STUB_RECORD), so every other row is unchanged. */
+  if (argc > 2 && strcmp(argv[1], "setup") == 0 && strcmp(argv[2], "fonts") == 0) {
+    const char *rec = getenv("WA_STUB_RECORD");
+    if (rec && rec[0]) {
+      FILE *f = fopen(rec, "a");
+      if (f) {
+        const char *h = getenv("HOME"), *o = getenv("WA_HOME_BEFORE_OVERRIDE");
+        fprintf(f, "setup-fonts HOME=%s OVERRIDE=%s\n", h ? h : "", o ? o : "");
+        fclose(f);
+      }
+    }
+    return 0;
+  }
   printf("wasm-agent %s\n", STUB_VERSION);
   return 0;
 }
@@ -442,6 +486,293 @@ out=$(env HOME="$T/home" PATH="$T/bin:$PATH" WA_OFFLINE=1 sh "$FRONT" --update -
 [ "$rc" != 0 ] && printf '%s' "$out" | grep -q '^install: offline:' && ok 'an offline update refuses cleanly, by name' \
   || bad 'offline update refusal' "$out"
 eq 'and leaves the install exactly as it was' "$(rec release)" v0.0.0-test
+
+# ====================================================================================================
+# 4. ONE HOME, AND A NODE THAT IS THIS INSTALL (mission installer-writes-only-its-own-home, 02/12)
+# ====================================================================================================
+# On 01/12 a scratch install ran in a transient user unit whose HOME was the passwd home and wrote the
+# operator's dotfiles, sentinel unit, env file and fonts; and the installer told that scratch run "node up on
+# 127.0.0.1:8799" because SOMEBODY'S node answered on the default port. Both are proved here, end to end,
+# against the real core and a fixture node whose resumexe is the file the installer installed.
+freeport() { python3 -c 'import socket
+s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'; }
+# The manager is stubbed: this row may start a unit of its own, never the operator's. --no-service is not used
+# where the UNIT WRITER is what is under test, so the stub is what that writer talks to.
+mkdir -p "$T/stubbin"
+for tool in systemctl loginctl systemd-run; do
+  cat > "$T/stubbin/$tool" <<'SH'
+#!/bin/sh
+# Written by scripts/test-install.sh: a scratch installer may not reach a real user manager.
+case "$0" in *loginctl) [ "$1" = show-user ] && { printf 'no\n'; exit 0; } ;; esac
+case "$0" in *systemctl) [ "$2" = show-environment ] && exit 0 ;; esac
+exit 0
+SH
+  chmod +x "$T/stubbin/$tool"
+done
+home_run() { # HOME PREFIX PORT [env...] -- [args...]
+  local home=$1 prefix=$2 port=$3; shift 3
+  local envs=()
+  while [ "$#" -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
+  [ "${1:-}" = -- ] && shift
+  # WA_HOME_BEFORE_OVERRIDE and the rendezvous are UNSET, not inherited: a shell this node spawned carries the
+  # operator's real home under the override, and inheriting it would make every row judge fonts against the
+  # operator's home (and announce scratch nodes to a real registry, the 01/12 wa-fresh-proof.* leak). Row 4f sets
+  # the override itself, after these -u flags, so the one row that is about it still is.
+  out=$(env -u WA_RELEASE_KEYS -u WA_HOME_BEFORE_OVERRIDE -u WASM_AGENT_RENDEZVOUS -u WASM_AGENT_RELAY \
+        -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME -u WASM_AGENT_HOME \
+        HOME="$home" PATH="$T/stubbin:$T/bin:$PATH" \
+        WA_INSTALL_ALLOW_LOCAL=1 WA_LINUX_RELEASE_ALLOW_LOCAL=1 WA_LINUX_RELEASE_INDEX_URL="file://$T/i4.json" \
+        "${envs[@]}" sh "$FRONT" --base "file://$T/homebase" --prefix "$prefix" --rendezvous none \
+        --port "$port" --client-port "$((port + 1))" "$@" 2>&1); rc=$?
+}
+r4=$(mkbundle rel4 v0.0.0-test4 "$COMMIT")
+mkindex "$T/i4.json" "$(entry rel4 v0.0.0-test4 "$COMMIT" "$r4")"
+mkbase "$T/homebase" "$COMMIT" "$T/i4.json"
+
+# 4a. THE PREFIX IS UNDER THE HOME: every writer writes THAT home, and the node answering the port is this
+# install's own process (started by this row, from the prefix just installed).
+H3="$T/home3"; P3="$H3/.local/bin"; PORT3=$(freeport)
+mkdir -p "$H3"
+home_run "$H3" "$P3" "$PORT3" -- --no-service >/dev/null 2>&1
+[ -x "$P3/wa" ] && ok 'a prefix under its own home installs' || bad 'the under-home install did not land' "$out"
+"$P3/wa" serve --port "$PORT3" --client-port "$((PORT3 + 1))" >/dev/null 2>&1 &
+NODE_PID=$!
+for _ in $(seq 1 100); do curl -fsS -m 1 "http://127.0.0.1:$PORT3/health" >/dev/null 2>&1 && break; sleep 0.1; done
+home_run "$H3" "$P3" "$PORT3" -- >/dev/null 2>&1
+[ "$rc" = 0 ] && ok "an install whose prefix is under its home completes (exit $rc)" || bad 'the under-home install (service)' "$out"
+case "$out" in *foreign_prefix*) bad 'a prefix under the home writes it: no foreign_prefix' "$out" ;; *) ok 'a prefix under the home is never foreign_prefix' ;; esac
+[ -f "$H3/.wasm-agent/env" ] && ok 'the env file was written in that home' || bad 'the env file was not written in the home the prefix belongs to' "$out"
+if grep -q '^WA_NODE=' "$H3/.wasm-agent/env" 2>/dev/null; then ok 'and it carries the keys the script owns (WA_NODE)'; else bad 'the env file carries no WA_NODE'; fi
+if grep -qF "$P3" "$H3/.profile" 2>/dev/null; then ok 'the PATH block was written in that home .profile'; else bad 'the PATH block is missing from the home .profile'; fi
+if grep -qF "$P3" "$H3/.config/systemd/user/wa-sentinel.service" 2>/dev/null; then ok 'and the sentinel unit names that prefix, in that home'; else bad 'the unit was not written into the home it belongs to' "$(ls -la "$H3/.config/systemd/user" 2>&1)"; fi
+case "$out" in *"node up on 127.0.0.1:$PORT3"*) ok 'the node answering the port is this install own process, and \"node up\" is said about it (pid/exe under the prefix)' ;; *) bad 'a fixture node started from the installed prefix was not recognised' "$out" ;; esac
+kill "$NODE_PID" 2>/dev/null; wait "$NODE_PID" 2>/dev/null
+
+# 4b. THE PREFIX IS NOT UNDER THE HOME: no writer touches that home, by name - and a FOREIGN node on the port
+# is never reported as this install's (the 01/12 false positive, exactly: a health answer on a port this
+# install does not serve).
+H4="$T/home4"; P4="$T/outside4"; PORT4=$(freeport)
+mkdir -p "$H4" "$P4"
+python3 -c "import http.server,sys
+http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),http.server.SimpleHTTPRequestHandler).serve_forever()" "$PORT4" >/dev/null 2>&1 &
+FOREIGN_PID=$!
+for _ in $(seq 1 100); do curl -fsS -m 1 "http://127.0.0.1:$PORT4/health" >/dev/null 2>&1 && break; sleep 0.1; done
+home_run "$H4" "$P4" "$PORT4" -- >/dev/null 2>&1
+[ "$rc" = 0 ] && ok "an install whose prefix is outside the home still installs the bytes (exit $rc)" || bad 'the outside-home install' "$out"
+for what in env dotfiles unit fonts; do
+  case "$out" in *"foreign_prefix: $what"*) ok "the $what writer refuses by name (foreign_prefix)" ;; *) bad "the $what writer did not refuse a prefix outside the home" "$out" ;; esac
+done
+[ -e "$H4/.wasm-agent/env" ] && bad 'the env file was written into a home the install does not live in' "$(cat "$H4/.wasm-agent/env" 2>/dev/null | sed 's/=.*/=.../')" || ok 'nothing was written to the home env file'
+if [ -e "$H4/.profile" ]; then bad 'a PATH block was written into a home the install does not live in'; else ok 'no dotfile in that home was created'; fi
+if grep -qF "$P4" "$H4/.config/systemd/user/wa-sentinel.service" 2>/dev/null; then bad 'a sentinel unit naming the foreign prefix was written into a home the install does not live in' "$(grep -E 'ExecStart|WA_INSTALL_DIR' "$H4/.config/systemd/user/wa-sentinel.service" 2>&1)"; elif [ -e "$H4/.config/systemd/user/wa-sentinel.service" ]; then bad 'a sentinel unit was written into a home the install does not live in'; else ok 'no sentinel unit was written into that home'; fi
+case "$out" in *node_not_ours*) ok 'a foreign process on the port is named (node_not_ours), not read as this install' ;; *) bad 'a foreign listener on the port was not refused by name' "$out" ;; esac
+case "$out" in *"node up on 127.0.0.1:$PORT4"*) bad 'the installer claimed \"node up\" for somebody else node' "$out" ;; *) ok 'and \"node up\" is not claimed for somebody else node' ;; esac
+kill "$FOREIGN_PID" 2>/dev/null; wait "$FOREIGN_PID" 2>/dev/null
+
+# 4c. AN INSTALL THIS DOOR DID NOT MAKE: a dead end is a refusal that does not say what to do (amendment
+# 01/12 23:45:36Z, job 5). A v0.1.2-era deploy install was told "Re-run with --adopt" and given no command to
+# run. The refusal now names both update paths and hands back the exact command for the way it was invoked.
+FOREIGN="$T/foreign-prefix"; mkdir -p "$FOREIGN"
+cp /bin/true "$FOREIGN/wa"; chmod +x "$FOREIGN/wa"
+# THE RECORD A TREE INSTALL CARRIES, tied to its own bytes with sha256= - the adopt path refuses a record that
+# cannot show what binary its commit is (running_commit_unprovable), which is a guard, not an obstacle.
+printf 'commit=82f5785944d6069e0697fd055772b6119a130ff1\nbranch=main\nvia=upgrade.sh\nsource_provenance=unverified-binary\nsha256=%s\n' \
+  "$(sha256sum "$FOREIGN/wa" | cut -d' ' -f1)" > "$FOREIGN/installed.txt"
+home_run "$T/home5" "$FOREIGN" "$(freeport)" -- --no-service >/dev/null 2>&1
+[ "$rc" != 0 ] && ok 'a prefix this door did not install is refused (non-zero)' || bad 'a foreign prefix was installed over' "$out"
+case "$out" in *existing_install_not_ours*) ok 'and named existing_install_not_ours' ;; *) bad 'the refusal name' "$out" ;; esac
+case "$out" in *'its own update path is its tree deploy'*) ok 'it says which path that node already has (its tree deploy)' ;; *) bad 'the tree-path sentence' "$out" ;; esac
+adopt_line="⧉ WA_INSTALL_ALLOW_LOCAL=1 WA_LINUX_RELEASE_ALLOW_LOCAL=1 curl -fsSL file://$T/homebase/main/scripts/install.sh | sh -s -- --adopt"
+case "$out" in *"$adopt_line"*) ok 'and hands back the exact --adopt command for the way it was invoked (⧉ fence)' ;; *) bad 'the paste-able --adopt command' "$out" ;; esac
+case "$out" in *'cp -a'*'.pre-bootstrap-<UTC>'*) ok 'it says what --adopt backs up and where' ;; *) bad 'the backup sentence' "$out" ;; esac
+case "$out" in *'--rollback'*'.prev'*) ok 'and how to roll back the pair it replaces' ;; *) bad 'the rollback sentence' "$out" ;; esac
+undo_line="⧉ mv $FOREIGN.pre-bootstrap-<UTC> $FOREIGN"
+case "$out" in *"$undo_line"*) ok 'and how to undo the adoption itself' ;; *) bad 'the undo sentence' "$out" ;; esac
+case "$out" in *'--prefix <a directory of its own>'*) ok 'and the third way: install beside it' ;; *) bad 'the beside-it sentence' "$out" ;; esac
+# …AND IT WORKS: --adopt takes the prefix over, keeps the way back, and the record becomes this channel.
+home_run "$T/home5" "$FOREIGN" "$(freeport)" -- --no-service --adopt >/dev/null 2>&1
+[ "$rc" = 0 ] && ok 'the command it printed is the command that works (--adopt exits 0)' || bad 'the adoption it printed' "$out"
+[ "$(sed -n 's/^via=//p' "$FOREIGN/installed.txt" 2>/dev/null | head -1)" = linux-bootstrap ] && ok 'and the record is this channel now' || bad 'the adopted record' "$(cat "$FOREIGN/installed.txt" 2>/dev/null)"
+backupdir="$(ls -d "$FOREIGN".pre-bootstrap-* 2>/dev/null | head -1)"
+[ -n "$backupdir" ] && [ -f "$backupdir/installed.txt" ] && ok 'the whole prefix was backed up first (the copy the refusal promised)' || bad 'the adoption backup' "$(ls -d "$FOREIGN".* 2>/dev/null)"
+
+# 4d. A CONTAINER: NO systemd --user, AND NO HALF INSTALL (amendment 02/12 00:00:31Z, jobs 8 and 9). The measured
+# failure: the bootstrap verified and backed up the install, installed v0.1.3, Node and config, THEN failed on
+# systemd_user_unavailable - and the front door said "nothing was installed" about a prefix it had just replaced.
+# Here systemctl exists and answers NO (a container shape, without needing a container), --no-service is NOT
+# passed, and the whole thing must complete with the state said out loud.
+mkdir -p "$T/containerd/bin"
+cat > "$T/containerd/bin/systemctl" <<'SH'
+#!/bin/sh
+# A container: systemctl is present and the user manager is not.
+exit 1
+SH
+chmod +x "$T/containerd/bin/systemctl"
+H6="$T/home6"; P6="$H6/.local/bin"; PORT6=$(freeport)
+mkdir -p "$H6"
+out=$(env -u WA_RELEASE_KEYS -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME -u WASM_AGENT_HOME \
+      HOME="$H6" PATH="$T/containerd/bin:$T/bin:$PATH" \
+      WA_INSTALL_ALLOW_LOCAL=1 WA_LINUX_RELEASE_ALLOW_LOCAL=1 WA_LINUX_RELEASE_INDEX_URL="file://$T/i4.json" \
+      sh "$FRONT" --base "file://$T/homebase" --prefix "$P6" --rendezvous none \
+      --port "$PORT6" --client-port "$((PORT6 + 1))" 2>&1); rc=$?
+[ "$rc" = 0 ] && ok 'a machine with no systemd --user installs completely instead of half installing (jobs 8 and 9)' || bad 'the container install' "$out"
+if printf '%s\n' "$out" | grep -q 'nothing was installed'; then bad 'no line claims "nothing was installed" when the prefix was written' "$out"; else ok 'and nothing claims "nothing was installed" about a prefix that was'; fi
+prefix_line=$(printf '%s\n' "$out" | grep -n '^bootstrap: preflight: no service will be installed' | head -1 | cut -d: -f1)
+install_line=$(printf '%s\n' "$out" | grep -n '^bootstrap: install ' | head -1 | cut -d: -f1)
+if [ -n "$prefix_line" ] && [ -n "$install_line" ] && [ "$prefix_line" -lt "$install_line" ]; then
+  ok 'the service decision is made BEFORE the first write (the preflight precedes the install line)'
+else
+  bad 'the no-service decision is not a preflight' "$out"
+fi
+case "$out" in *'service=not-configured:'*) ok 'the transcript names the state: service=not-configured' ;; *) bad 'the service=not-configured line' "$out" ;; esac
+case "$out" in *'⧉ WA_SENTINEL_AUTOSTART=1 WA_INSTALL_DIR='*) ok 'and prints the command that finishes it, in a fence' ;; *) bad 'the fenced start command' "$out" ;; esac
+[ -x "$P6/wa" ] && [ -f "$P6/installed.txt" ] && ok 'the binaries and the record are in place' || bad 'the container install left no install' "$out"
+[ -e "$H6/.config/systemd/user/wa-sentinel.service" ] && bad 'a unit was written on a machine with no user manager' || ok 'and no unit was written on a machine that cannot run one'
+case "$out" in *'the service is NOT configured'*) ok 'the last lines say the node is installed and NOT supervised' ;; *) bad 'the final state line' "$out" ;; esac
+case "$out" in *'finish it:'*'⧉'*'wa-sentinel start'*) ok 'with the one command that finishes it' ;; *) bad 'the finish line' "$out" ;; esac
+case "$out" in *'roll it back:'*'⧉'*'--rollback'*) ok 'and the one that rolls it back' ;; *) bad 'the rollback line' "$out" ;; esac
+
+# 4e. …AND WHEN A CORE REFUSES AFTER WRITING, THE FRONT DOOR REPORTS THE PREFIX, NOT "nothing was installed".
+# A stub core that writes a record and then fails is the shape every late refusal has (a killed download, a full
+# disk, a guard that fires at the end).
+mkstub_write() { # <dir> <relative path>
+  mkdir -p "$(dirname "$1/$2")"
+  cat > "$1/$2" <<'SH'
+#!/bin/sh
+prefix=
+while [ $# -gt 0 ]; do case "$1" in --prefix) prefix=$2; shift 2 ;; *) shift ;; esac; done
+mkdir -p "$prefix" 2>/dev/null
+printf 'commit=deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\nrelease=v9.9.9-late\nvia=linux-bootstrap\nat=2026-12-02T00:00:00Z\n' > "$prefix/installed.txt" 2>/dev/null
+mkdir -p "$prefix/.prev" 2>/dev/null
+printf 'bootstrap: installed half of it\nbootstrap: then it refused\n' >&2
+exit 1
+SH
+  chmod +x "$1/$2"
+}
+mkbase "$T/latebase" "$COMMIT" "$T/i4.json"
+mkstub_write "$T/latebase/$COMMIT" scripts/linux/bootstrap.sh
+LATE="$T/late-prefix"
+out=$(env -u WA_RELEASE_KEYS -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u WASM_AGENT_HOME HOME="$T/home7" \
+      PATH="$T/bin:$PATH" WA_INSTALL_ALLOW_LOCAL=1 WA_LINUX_RELEASE_ALLOW_LOCAL=1 \
+      sh "$FRONT" --base "file://$T/latebase" --prefix "$LATE" --rendezvous none --no-service 2>&1); rc=$?
+[ "$rc" != 0 ] && ok 'a core that refuses after writing is a non-zero exit' || bad 'the late refusal exit' "$out"
+if printf '%s' "$out" | grep -q 'nothing was installed'; then bad 'the front door said "nothing was installed" after the core wrote a record' "$out"; else ok 'and the front door does not say "nothing was installed" after a write'; fi
+case "$out" in *"prefix: $LATE holds v9.9.9-late"*) ok 'it names what the prefix holds now (from its own record)' ;; *) bad 'the prefix state line on refusal' "$out" ;; esac
+case "$out" in *'the core wrote it'*) ok 'and says the core wrote it' ;; *) bad 'the wrote-it sentence' "$out" ;; esac
+case "$out" in *'/.prev'*) ok 'it names the pair a rollback would restore' ;; *) bad 'the .prev line' "$out" ;; esac
+
+# 4f. THE FONTS BELONG TO THE HOME THEIR WRITER WILL USE (mission installer-writes-only-its-own-home, 02/12).
+# The font step is the front door's own writer, and 'wa setup fonts' takes its directory from
+# WA_HOME_BEFORE_OVERRIDE when that is set - which it is in a shell a node spawned (HOME rewritten to
+# WASM_AGENT_HOME, the operator's own home recorded in the override). A guard that compared the prefix with $HOME
+# therefore said "under the home" in exactly that shell, and the real ~/.local/share/fonts got new fonts. Two runs
+# of the same prefix-under-HOME install: with the override the writer must refuse, without it must not.
+H8="$T/home8"; P8="$H8/.local/bin"; FAKE_REAL="$T/home8-real-home"
+mkdir -p "$H8" "$FAKE_REAL"
+home_run "$H8" "$P8" "$(freeport)" WA_HOME_BEFORE_OVERRIDE="$FAKE_REAL" -- --no-service >/dev/null 2>&1
+[ "$rc" = 0 ] && ok 'a run whose font home is not the prefix home still installs the bytes (exit 0)' || bad 'the font-home install' "$out"
+case "$out" in *'foreign_prefix: fonts'*) ok 'the font writer refuses by name when the home it would write is not the prefix home' ;; *) bad 'the font writer did not refuse the override home' "$out" ;; esac
+case "$out" in *"$FAKE_REAL"*) ok 'and names that home, so a reader sees which pair disagreed' ;; *) bad 'the font refusal did not name the home it would have written' "$out" ;; esac
+if [ -e "$FAKE_REAL/.local/share/fonts" ]; then bad 'fonts were written into the home the writer named' "$(ls -R "$FAKE_REAL" 2>&1)"; else ok 'and nothing was written into that home'; fi
+H9="$T/home9"; P9="$H9/.local/bin"; mkdir -p "$H9"
+home_run "$H9" "$P9" "$(freeport)" -- --no-service >/dev/null 2>&1
+case "$out" in *'foreign_prefix: fonts'*) bad 'a prefix under its own home had its fonts refused' "$out" ;; *) ok 'and without the override the same install does not refuse its fonts, so the row above saw a guard and not an always-on refusal' ;; esac
+
+# 4g. THE UPDATE REPLACES THE BINARY ITS RUNNING NODE CAME FROM (mission installer-writes-only-its-own-home, 02/12).
+# A self-update installs over the prefix while the old node is still up; the kernel then names that node's exe
+# "<path> (deleted)". The identity check has to read through the kernel's marker - the process IS this install's
+# node - or every in-place update would report the operator's own node as somebody else's on the one run that
+# replaced the file. The fixture makes the replacement the way an update does (mv over the running binary).
+H10="$T/home10"; P10="$H10/.local/bin"; PORT10=$(freeport)
+mkdir -p "$H10"
+home_run "$H10" "$P10" "$PORT10" -- --no-service >/dev/null 2>&1
+[ -x "$P10/wa" ] && ok 'the update leg starts from an install' || bad 'the update leg install' "$out"
+# The kernel names the exe through the path it resolved at exec time; compare with the same resolution of the
+# prefix, so a symlinked TMPDIR cannot make this row fail for a reason that is not the product.
+P10_REAL=$(readlink -f "$P10")
+"$P10/wa" serve --port "$PORT10" --client-port "$((PORT10 + 1))" >/dev/null 2>&1 &
+OLD_PID=$!
+for _ in $(seq 1 100); do curl -fsS -m 1 "http://127.0.0.1:$PORT10/health" >/dev/null 2>&1 && break; sleep 0.1; done
+cp "$P10/wa" "$P10/wa.next" && mv -f "$P10/wa.next" "$P10/wa"
+if [ "$(readlink "/proc/$OLD_PID/exe" 2>/dev/null)" = "$P10_REAL/wa (deleted)" ]; then ok 'the fixture reproduces the update shape: the running node exe reads "(deleted)"'; else bad 'the running node exe did not read as deleted' "$(readlink "/proc/$OLD_PID/exe" 2>&1)"; fi
+home_run "$H10" "$P10" "$PORT10" -- --no-service >/dev/null 2>&1
+case "$out" in *"node up on 127.0.0.1:$PORT10"*) ok 'and after the replacement it is still this install own node (node up)' ;; *) bad 'the replaced binary made the install disown its own node' "$out" ;; esac
+case "$out" in *node_not_ours*) bad 'the install called its own running node somebody else node' "$out" ;; *) ok 'and never node_not_ours about it' ;; esac
+case "$out" in *'previous bytes'*) ok 'it says that process is running the bytes from before the update' ;; *) bad 'the pre-update-process sentence' "$out" ;; esac
+kill "$OLD_PID" 2>/dev/null; wait "$OLD_PID" 2>/dev/null
+
+# 4h. A HOME THAT CANNOT BE RESOLVED IS NOT A HOME THAT MATCHES EVERYTHING (mission
+# installer-writes-only-its-own-home, 02/12). "$install_home"/* with an empty home is /*, which calls every
+# prefix on the machine "under the home" - unknown read as yes, the same shape as the 01/12 false positive. The
+# run installs the bytes and says home_unknown for each writer it will not touch.
+H11="$T/home11"; P11="$H11/.local/bin"; PORT11=$(freeport); CWD11="$T/nowhere11"
+mkdir -p "$H11" "$CWD11"
+# An empty HOME is SET and empty (an unset one stops bash itself under `set -u`). XDG_CACHE_HOME is the one
+# directory the bootstrap needs before it can reach a writer at all, and it is the harness's, not the home's.
+nohome_run() { # [args...]
+  ( cd "$CWD11" && env -u WASM_AGENT_HOME -u WA_HOME_BEFORE_OVERRIDE -u WASM_AGENT_RENDEZVOUS -u WASM_AGENT_RELAY -u WA_RELEASE_KEYS -u XDG_CONFIG_HOME \
+      -u XDG_DATA_HOME HOME= XDG_CACHE_HOME="$T/cache11" \
+      PATH="$T/stubbin:$T/bin:$PATH" WA_INSTALL_ALLOW_LOCAL=1 WA_LINUX_RELEASE_ALLOW_LOCAL=1 \
+      WA_LINUX_RELEASE_INDEX_URL="file://$T/i4.json" \
+      sh "$FRONT" --base "file://$T/homebase" --rendezvous none \
+      --port "$PORT11" --client-port "$((PORT11 + 1))" "$@" 2>&1 )
+}
+mkdir -p "$T/cache11"
+out=$(nohome_run --prefix "$P11"); rc=$?
+[ -x "$P11/wa" ] && ok 'a run with no resolvable home still installs the bytes into its prefix' || bad 'the home_unknown install' "$out"
+for what in env dotfiles unit fonts; do
+  case "$out" in *"home_unknown: $what"*) ok "the $what writer refuses by name (home_unknown)" ;; *) bad "the $what writer did not refuse an unknown home" "$out" ;; esac
+done
+if [ -e "$CWD11/.wasm-agent" ] || [ -e "$CWD11/.profile" ] || [ -e "$CWD11/.config" ]; then bad 'an unknown home wrote state relative to the working directory' "$(ls -a "$CWD11" 2>&1)"; else ok 'and nothing was written where an empty home would have pointed'; fi
+if [ -e "$H11/.wasm-agent" ] || [ -e "$H11/.profile" ]; then bad 'a home the run could not name was written anyway' "$(ls -a "$H11" 2>&1)"; else ok 'and the prefix home was not written without a home to justify it'; fi
+# AND WITH NO PREFIX TO FALL BACK ON, THE RUN REFUSES BY NAME INSTEAD OF INVENTING /.local/bin (or, what the base
+# did, dying on "HOME: unbound variable" under set -u, which is a refusal nobody can act on).
+out=$(nohome_run); rc=$?
+[ "$rc" != 0 ] && ok 'a run with an empty HOME and no --prefix refuses (non-zero)' || bad 'the empty-home refusal exit' "$out"
+case "$out" in *'home_unknown: HOME is empty'*) ok 'and names it home_unknown' ;; *) bad 'the empty-home refusal name' "$out" ;; esac
+case "$out" in *'--prefix DIR'*) ok 'it says what to pass instead' ;; *) bad 'the remedy sentence' "$out" ;; esac
+if printf '%s\n' "$out" | grep -q 'unbound variable'; then bad 'and the refusal is a raw shell error, not a name' "$out"; else ok 'and it is not the raw shell error the base printed'; fi
+if [ -e /.local/bin/wa ]; then bad 'a run with no home installed into the root-relative prefix /.local/bin'; else ok 'and nothing was installed into a root-relative prefix'; fi
+
+# 4i. THE GUARD AND THE WRITER NAME THE SAME HOME (amendment 02/12 09:52:22Z). Every guard judges
+# WA_INSTALL_HOME (and the data/config homes derived from it); the writers used $HOME. With
+# WA_INSTALL_HOME=/scratchA and HOME=/scratchB the guard passed and every write landed in the home the run does
+# not belong to - the 01/12 bug through a new door. Both scratch homes live under $T; the prefix is under A and
+# HOME is B, and B must stay empty while the four writers land in A.
+H12A="$T/home12A"; H12B="$T/home12B"; P12="$H12A/.local/bin"; PORT12=$(freeport); REC12="$T/fonts12.rec"
+mkdir -p "$H12A" "$H12B"; fakenode "$P12"   # the pinned Node stand-in: this row is not about the download
+# The four writers, named exactly as job 1 names them, plus the three fonts the installer knows.
+owner_snapshot() { # HOME -> one line per writer path: absent, or its hash
+  local home=$1 f
+  for f in .profile .bashrc .zshrc .config/systemd/user/wa-sentinel.service .wasm-agent/env \
+           .local/share/fonts/waIcons-Regular.ttf .local/share/fonts/JetBrainsMono-Regular.ttf \
+           .local/share/fonts/JetBrainsMono-Bold.ttf; do
+    if [ -f "$home/$f" ]; then printf '%s  %s\n' "$(sha256sum "$home/$f" | cut -d' ' -f1)" "$f"
+    else printf 'absent  %s\n' "$f"; fi
+  done
+}
+before12=$(owner_snapshot "$H12B")
+# First the bytes and the three non-service writers (--no-service keeps the row off the 60 s health wait).
+home_run "$H12B" "$P12" "$PORT12" WA_INSTALL_HOME="$H12A" WA_STUB_RECORD="$REC12" -- --no-service >/dev/null 2>&1
+[ "$rc" = 0 ] && ok 'a run whose WA_INSTALL_HOME is not its HOME completes (exit 0)' || bad 'the one-owner install' "$out"
+[ -x "$P12/wa" ] && ok 'and the bytes are in the prefix under the judged home' || bad 'the one-owner install landed nothing' "$out"
+if [ -f "$H12A/.profile" ] && grep -qF "$P12" "$H12A/.profile"; then ok 'the dotfiles went into the judged home'; else bad 'the PATH block is not in the judged home .profile' "$(ls -a "$H12A" 2>&1)"; fi
+if [ -f "$H12A/.wasm-agent/env" ] && grep -q '^WA_NODE=' "$H12A/.wasm-agent/env"; then ok 'the env file went into the judged home'; else bad 'the env file is not in the judged home' "$(ls -a "$H12A" 2>&1)"; fi
+if [ -f "$REC12" ] && grep -qxF "setup-fonts HOME=$H12A OVERRIDE=" "$REC12"; then ok 'wa setup fonts ran with HOME set to the judged home, so the font writer reads the home its guard judged'
+elif [ -f "$REC12" ]; then bad 'wa setup fonts ran with another home than the judged one' "$(cat "$REC12")"
+else bad 'wa setup fonts did not run at all, so the font side is unproven' "$out"; fi
+# Then the unit writer, with the manager stubbed and a node already answering so the wait is immediate.
+"$P12/wa" serve --port "$PORT12" --client-port "$((PORT12 + 1))" >/dev/null 2>&1 &
+NODE12=$!
+for _ in $(seq 1 100); do curl -fsS -m 1 "http://127.0.0.1:$PORT12/health" >/dev/null 2>&1 && break; sleep 0.1; done
+home_run "$H12B" "$P12" "$PORT12" WA_INSTALL_HOME="$H12A" WA_STUB_RECORD="$REC12" -- >/dev/null 2>&1
+if [ -f "$H12A/.config/systemd/user/wa-sentinel.service" ] && grep -qF "$P12" "$H12A/.config/systemd/user/wa-sentinel.service"; then ok 'the unit went into the judged config home'; else bad 'the unit is not in the judged config home' "$(ls -a "$H12A/.config/systemd/user" 2>&1)"; fi
+# unit_configured is the READER of that directory: it must look where the writer wrote.
+case "$out" in *'NOT configured'*) bad 'the front door says the service is not configured although the unit is in the judged home (unit_configured asked the other home)' "$out" ;; *) ok 'and the front door sees the unit it wrote, in the judged config home (unit_configured asks the same home)' ;; esac
+kill "$NODE12" 2>/dev/null; wait "$NODE12" 2>/dev/null
+after12=$(owner_snapshot "$H12B")
+if [ "$after12" = "$before12" ]; then ok 'and the home the run does not belong to was not written (dotfiles, env, unit, fonts)'; else bad 'a writer wrote the home the guard never judged' "$(printf '%s\n' "$before12" | diff - <(printf '%s\n' "$after12") 2>&1 | tail -6)"; fi
+if [ -z "$(ls -A "$H12B")" ]; then ok 'and nothing at all was created under that home (not even a download cache)'; else bad 'the run created something under the home it does not belong to' "$(ls -A "$H12B" 2>&1)"; fi
 
 # ====================================================================================================
 if [ "$failed" -gt 0 ]; then
