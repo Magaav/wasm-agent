@@ -3,8 +3,9 @@
 #
 #   bash scripts/fast.sh [--jobs N] [--all-rust] [--docker] [--binary]
 #   WA_FAST_ROWS=<file> bash scripts/fast.sh   # only the Lua rows a planned round's changes touch
-#                                              # (scripts/lib/fast-rows.sh; the always-on core rows and
-#                                              # every contract check still run, an unknown row refuses)
+#                                              # (scripts/lib/fast-rows.sh; the always-on core rows and,
+#                                              # of the checks, the named core and every check the diff
+#                                              # reaches, an unknown row refuses)
 #
 # What it runs, in parallel where it can:
 #   1. every scripts/test-*.lua not listed in scripts/fast-path.exclude, each with its own scratch home and
@@ -704,7 +705,34 @@ if [ -n "${WA_FAST_ROWS:-}" ]; then
       exit 2
     fi
     mv "$work/lua.narrow" "$work/lua.list"
-    echo "fast: narrowed by the landing plan ($request): $(wc -l < "$work/lua.list") of $lua_before Lua rows; the never-dropped core rows are included, and every contract check below still runs"
+    echo "fast: narrowed by the landing plan ($request): $(wc -l < "$work/lua.list") of $lua_before Lua rows; the never-dropped core rows are included, and the checks are narrowed separately, by the files this change reaches (scripts/lib/fast-rows.sh, wa_fast_checks_for)"
+  fi
+  # THE CHECKS THIS CHANGE REACHES (mission contract-checks-are-rows, 02/12): a check is a ROW now. Its path rule
+  # lives beside the row map (scripts/lib/fast-rows.sh: wa_fast_check_map, wa_fast_core_checks) and this is the
+  # one place the runner asks it. `landing-queue` - a check that drives a whole landing, 530-657 s in 13 of the
+  # 15 door proofs of 01/12 - ran for a ship that changed ONE Lua path only because its test file MENTIONS that
+  # path; a ruled check the diff does not reach is NOT RUN here. It is printed by name, and it is not counted as
+  # ran, passed or skipped, exactly as a check WA_FAST_CHECKS does not name is not: it runs beside the train,
+  # where main-health runs the whole suite on every landing (a guard, not a gate). An unreadable diff narrows NO
+  # check - every one of them runs, which is what a full run does.
+  if [ "${WA_FAST_ALONE:-0}" = 1 ]; then
+    echo "fast: named rows alone (WA_FAST_ALONE=1): the caller names the checks it asks about, so this branch's diff narrows none of the checks away"
+  elif wa_fast_changed_paths > "$work/changed.paths" 2> "$work/changed.why"; then
+    changed_list="$(grep -v '^#' "$work/changed.paths" || true)"
+    if [ -n "$changed_list" ]; then
+      mapfile -t changed_paths <<< "$changed_list"
+      if wa_fast_checks_for "${changed_paths[@]}" > "$work/checks.selected" 2> "$work/checks.selected.why"; then
+        export WA_FAST_CHECK_SELECTION="$work/checks.selected"
+        dropped=$(awk -F'\t' '$1 == "skip" { printf "%s ", $2 }' "$work/checks.selected")
+        echo "fast: checks narrowed by this change's $(wc -l <<< "$changed_list") path(s): $(awk -F'\t' '$1 == "run"' "$work/checks.selected" | wc -l) reached or core, ${dropped:+not reached: $dropped}"
+      else
+        echo "fast: no narrowing: the selection could not be made ($(tr '\n' ' ' < "$work/checks.selected.why"))" >&2
+      fi
+    else
+      echo "fast: no narrowing: this branch changed no path against its base"
+    fi
+  else
+    echo "fast: no narrowing: this branch's changed paths could not be read ($(tr '\n' ' ' < "$work/changed.why"))" >&2
   fi
 fi
 timings=$(git rev-parse --git-path wa-fast-timings.tsv 2>/dev/null || true)
@@ -1166,6 +1194,17 @@ check_now() { name=$1; shift
   # (scripts/lib/ship-select.mjs derives the list; scripts/ship-check.sh passes it). A check it does not name is
   # not run here - it runs beside the train, in main-health - and is not counted as ran, passed or skipped.
   if [ -n "${WA_FAST_CHECKS:-}" ] && ! grep -qxF -- "$name" "$WA_FAST_CHECKS" 2>/dev/null; then return 0; fi
+  # A CHECK HAS A ROW TOO (mission contract-checks-are-rows, 02/12). WA_FAST_CHECKS above is the ship's REQUEST;
+  # this is the runner's own answer to "does this change reach what the check tests" (scripts/lib/fast-rows.sh,
+  # wa_fast_checks_for): `skip` for a ruled check the diff does not reach, and no line at all for a check that is
+  # not a row yet, which runs. Read here rather than in a helper so the row's own read-out test
+  # (scripts/test-fast-skip-count.sh) can eval this function with nothing but fast.sh: with no selection file in
+  # the environment the guard is inert, which is exactly a full run.
+  if [ -n "${WA_FAST_CHECK_SELECTION:-}" ]; then
+    case "$(awk -F'\t' -v n="$name" '$2 == n { print $1; exit }' "$WA_FAST_CHECK_SELECTION" 2>/dev/null)" in
+      skip) echo "fast: $name NOT RUN: $(awk -F'\t' -v n="$name" '$2 == n { print $3; exit }' "$WA_FAST_CHECK_SELECTION" 2>/dev/null)"; return 0 ;;
+    esac
+  fi
   s=$(fast_now_ms)
   # EVERY ROW HAS ITS OWN NODE HOME (29/11). WASM_AGENT_HOME is where the product keeps its state
   # (rust/wa-host-support/src/paths.rs resolve_home); a row that did not set one read and wrote the operator's live
@@ -1274,17 +1313,18 @@ if command -v node >/dev/null 2>&1; then
   check direct-workflow node scripts/test-direct-workflow-instructions.mjs
   # The mail wrapper's repairs of mail-mcp's API (cursor, account_id, limit range), through the real wrapper.
   check mcp-mail-repairs node scripts/test-mcp-mail-repairs.mjs
-  # The landing queue's own evidence: one lander at a time, FIFO, reclaim of a dead holder, the
-  # dirty-canonical refusal, and the upstream-delta classification that decides what is retested.
-  # Seconds, self-contained (a fixture repository and a fixture ledger), so it belongs here and not
-  # only in the nightly gate.
   # Does this branch's own test catch this branch's own change? A test that still passes with the
   # branch's non-test changes reverted would not have caught the bug it was written for, and it is
   # named here by its path (19-20/11: three of ten hidden tests did not discriminate, and every
   # review of that round carried a test MUST). Self-contained: a fixture repository, no binary.
   check discrimination node scripts/test-discriminates-test.mjs
+  # The landing queue's own evidence: one lander at a time, FIFO, reclaim of a dead holder, the dirty-canonical
+  # refusal, and the upstream-delta classification that decides what is retested.
   # THE LANDING QUEUE ITSELF (hunk 1, 27/11): its journal is append-only and its submit is idempotent, and
-  # both facts are cheap shelf rows on a temp file - no node, no tree, no push.
+  # both facts are cheap shelf rows on a temp file - no node, no tree, no push. THE ROW `landing-queue` BELOW IS
+  # NOT CHEAP: it drives a whole landing, and it was 530-657 s in 13 of the 15 door proofs of 01/12 - which is
+  # why these eleven checks are ROWS with a path rule now (scripts/lib/fast-rows.sh, wa_fast_check_map) and a
+  # narrowed run executes them only when the diff reaches the queue's own code.
   check queue-journal node scripts/test-queue-journal.mjs
   check queue-submit node scripts/test-queue-submit.mjs
   # THE QUEUE TWO DECISIONS ABOUT A PERSON (hunk 2): what the path policy stops, and that an approval is
