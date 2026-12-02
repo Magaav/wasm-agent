@@ -132,7 +132,7 @@ printf 'a line an installer row appended\n' >> "__REALHOME__/.bashrc"
 echo 'fake suite: 1 row touched the real home'
 SUITE
 )
-sed -i "s#__REALHOME__#$C/realhome#" "$C/tree/scripts/test.sh"
+sed -i "s#__REALHOME__#$C/realhome#g" "$C/tree/scripts/test.sh"
 run_nightly "$C" > "$C/out" 2>&1
 rc=$?
 ok "the wrapper is advisory: exit 0 even when the home was touched" "$rc" 0
@@ -178,6 +178,7 @@ ok "and names them" "$(verdict_field "$C" '.rows.items | map(.name) | join(" ")'
 ok "with their status" "$(verdict_field "$C" '.rows.items | map(.status) | join(" ")')" 'green red'
 ok "a plain rows file is written beside the verdict" "$(cat "$C"/state/*.rows 2>/dev/null | tr '\n' '|' | sed 's/|$//')" "$(printf 'scripts/test-one.sh\tgreen|scripts/test-two.sh\tred')"
 ok "a complete run records the row plan" "$( [ -s "$C/state/nightly-rows-plan.tsv" ] && echo yes || echo no )" yes
+ok "an untouched home gained no top-level entry" "$(verdict_field "$C" .home.new_entries.count)" 0
 ok "the suite never inherits the suite lock's descriptor" "$(grep -c '.suite.lock' "$C/fds" 2>/dev/null; true)" 0
 ok "the verdict carries the gate's own last lines, for the rows it runs inline" "$(verdict_field "$C" 'if (.log_tail | length) > 0 then "yes" else "no" end')" yes
 
@@ -186,7 +187,27 @@ grep -v 'test-two' "$C/tree/scripts/test.sh" > "$C/tree/scripts/test.sh.2" && mv
 run_nightly "$C" > "$C/out2" 2>&1
 ok "a later run that reached one row fewer says so" "$(verdict_field "$C" .rows.did_not_run)" 1
 
+# -------------------------------------- 2c. entries that APPEAR in the home: reported, and NOT a timer-disable
+C=$(make_case newentries <<'SUITE'
+#!/bin/bash
+# 1,464 wa-heat*/wa-seed* directories and 228 .wa-copied-notice files arrived exactly this way: nothing compared
+# the top level of the home before and after the rows.
+mkdir -p "__REALHOME__/wa-heat-1" "__REALHOME__/wa-seed-2"
+printf 'a notice\n' > "__REALHOME__/.wa-copied-notice"
+SUITE
+)
+sed -i "s#__REALHOME__#$C/realhome#g" "$C/tree/scripts/test.sh"
+run_nightly "$C" > "$C/out" 2>&1
+ok "a new top-level entry does not make the night red or touched" "$(verdict_field "$C" .result)" ok
+ok "it is not a timer-disable (the eight tracked files did not move)" "$( [ -f "$C/systemctl.calls" ] && echo called || echo quiet )" quiet
+ok "the tracked eight are still equal" "$(verdict_field "$C" .home.equal)" true
+ok "the entries that appeared are counted" "$(verdict_field "$C" .home.new_entries.count)" 3
+ok "and named" "$(verdict_field "$C" '.home.new_entries.names | join(" ")')" '.wa-copied-notice wa-heat-1 wa-seed-2'
+ok "and the list is complete, not truncated" "$(verdict_field "$C" .home.new_entries.truncated)" false
+
+
 # ------------------------------------------------------------- 3. a real waiter on the lock: the nightly yields
+
 C=$(make_case yielded <<'SUITE'
 #!/bin/bash
 # Rows still running when the night is told to get out of the way. exec -a gives the process a name this row
@@ -245,6 +266,38 @@ nightly_pid=''
 ok "a wrapper killed from outside still stops its rows" "$(gone_within 15 "wa-nightly-suite-$NAME-int")" 0
 ok "and frees the lock for whoever is waiting" "$(flock -n "$C/missions/.suite.lock" true 2>/dev/null && echo free || echo held)" free
 ok "and the verdict names the interruption instead of leaving yesterday's" "$(verdict_field "$C" .result)" stopped_from_outside
+ok "a night stopped from outside still CHECKED the home (first amend)" "$(verdict_field "$C" .home.checked)" true
+ok "and says the home was unchanged, because it looked" "$(verdict_field "$C" .home.equal)" true
+ok "and counts the top-level entries it saw appear" "$(verdict_field "$C" .home.new_entries.count)" 0
+
+# --------------------- 3c. killed WHILE a row was writing the home: the trap takes the after-snapshot and acts
+C=$(make_case interrupted-touched <<'SUITE'
+#!/bin/bash
+# The shape the trap exists for: a row has already written the home when the signal arrives.
+printf 'a line a killed installer row appended\n' >> "__REALHOME__/.bashrc"
+exec -a "__MARK__-it" sleep 120
+SUITE
+)
+sed -i "s#__REALHOME__#$C/realhome#; s#__MARK__#wa-nightly-suite-$NAME#" "$C/tree/scripts/test.sh"
+run_nightly "$C" --exec > "$C/out" 2>&1 &
+nightly_pid=$!
+pgid_seen=$(wait_for_pgid "$C")
+ok "the killed-mid-write case started its suite" "$( [ -n "$pgid_seen" ] && echo yes || echo no )" yes
+wrote=no; i=0
+while [ "$i" -lt 100 ]; do
+  grep -q 'a killed installer row appended' "$C/realhome/.bashrc" 2>/dev/null && { wrote=yes; break; }
+  sleep 0.1; i=$(( i + 1 ))
+done
+ok "the fixture row wrote the real home before the signal" "$wrote" yes
+kill -TERM "$nightly_pid"
+wait "$nightly_pid" 2>/dev/null
+nightly_pid=''
+ok "a night killed mid-write still reports the home it was given" "$(verdict_field "$C" .result)" 'REAL HOME TOUCHED'
+ok "and names the file the killed row wrote" "$(verdict_field "$C" '.home.changed | join(" ")')" '.bashrc'
+ok "and its snapshots differ, because the trap looked" "$(verdict_field "$C" .home.equal)" false
+ok "and it disables the timer from the trap" "$(grep -c . "$C/systemctl.calls" 2>/dev/null || echo 0)" 1
+ok "the killed rows are gone" "$(gone_within 15 "wa-nightly-suite-$NAME-it")" 0
+
 
 # ------------------------------------------------------------------- 4. the 06:00 line: stop, and not red
 C=$(make_case stopline <<'SUITE'
@@ -272,6 +325,19 @@ for face in $faces; do
   ok "the guard's list carries the installer's face $face" "$(printf '%s\n' "$paths" | grep -c "/$face$")" 1
 done
 ok "and it is the directory the installer copies into" "$(printf '%s\n' "$paths" | grep -c '^.local/share/fonts/')" 3
+
+# ONE OWNER FOR THE EIGHT PATHS (Fable's second amend, 02/12). scripts/verify-fresh-install.sh carries its own
+# real_home_snapshot list; that file lands with main, and two copies of one list is exactly how lists drift. So this
+# row compares them the moment a tree carries both, and when they differ it prints the difference back.
+other=$TOP/scripts/verify-fresh-install.sh
+if grep -q 'real_home_snapshot()' "$other" 2>/dev/null; then
+  theirs=$(grep -o '\$REAL_HOME/[^"]*' "$other" | sed 's#^\$REAL_HOME/##' | LC_ALL=C sort -u)
+  mine=$(printf '%s\n' "$paths" | LC_ALL=C sort -u)
+  if [ "$theirs" = "$mine" ]; then same=equal; else same="DIFFER: $(printf '%s\n' "$theirs" | diff - <(printf '%s\n' "$mine") | tr '\n' ' ')"; fi
+  ok "the eight guarded paths are ONE list, here and in scripts/verify-fresh-install.sh" "$same" equal
+else
+  echo "note: scripts/verify-fresh-install.sh carries no real_home_snapshot list in this tree, so there is no second copy to compare yet (it arrives with main; this row compares the two the moment it does)"
+fi
 # The lookup itself, on its own: the account named in a scratch passwd, and a HOME that says something else.
 mkdir -p "$ROOT/probehome"
 printf 'wa-nightly-fixture:x:4242:4242::%s:/bin/bash\n' "$ROOT/probehome" > "$ROOT/probe.passwd"

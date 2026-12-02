@@ -29,6 +29,10 @@
 #      files if it resolves them the same way. Hash only - contents never reach the log, the state dir or this
 #      file (that env file holds secrets). WA_REAL_HOME_PASSWD (a passwd-format file) is the ONE override and
 #      only the row sets it, so a fixture can point the guard at its own scratch home.
+#      AND WHAT APPEARED: the top level of the home is compared too (names only), because 1,464 wa-heat*/wa-seed*
+#      directories and 228 .wa-copied-notice files arrived while nothing looked there. A new entry is REPORTED
+#      (home.new_entries: count, first 20 names, truncated) and is NOT a timer-disable - only the eight tracked
+#      files moving is.
 #      ANY difference -> result "REAL HOME TOUCHED" naming the files, and the wrapper disables its OWN timer
 #      (systemctl --user disable --now <timer>) so the next night cannot touch the same files again unseen.
 #   6. IT YIELDS TO THE LOCK'S REAL OWNERS. main-health takes $missions/.suite.lock after every landing, and so
@@ -57,6 +61,10 @@
 #      table is "every row the gate ran through gate_run/run_proof_fixture" plus the log's own last lines
 #      (log_tail) for the row that stopped it. A wider table needs test.sh to record its inline rows, which is
 #      a change to the gate, not to this wrapper.
+#
+# THE ONE ENDING THAT IS NOT THE END: a nightly stopped from outside (systemctl stop, a reboot, a person) runs the
+# SAME ending through the TERM/INT trap - stop the rows, then the after-snapshot, the compare, the new entries, the
+# timer and the verdict - because a night killed mid-install is the one that was writing the home when it died.
 #
 # Exit status is always 0 (rule 3). Everything a reader needs is nightly.json.
 set -uo pipefail
@@ -211,6 +219,125 @@ stop_suite() {  # [pgid]: SIGTERM the suite's whole process group, SIGKILL if it
   return 0
 }
 
+# --------------------------------------------------------------------------- THE END OF A RUN, ONCE
+# The after half of rule 5, the top-level entries rule 5 now also asks for, the row table of rule 8, the timer and
+# the verdict. It is a function because it has TWO callers: the end of a night that finished, and on_signal (armed
+# further down, before the suite starts) - and the second is the path Fable's first amend is about: a night killed
+# mid-install used to end without looking at the home it had just been writing.
+finish() {  # <the result this ending gives: ok|red|budget_hit|budget_hit_0600|yielded|stopped_from_outside>
+  local suite_end=$1 result_json changed='' changed_lines='' equal_json=null timer_json=null
+  result=$suite_end; suite_result=$suite_end
+  local checked=false changed_known=false
+
+  # RULE 5, after half. A run that ended before its before-snapshot exists says NOT CHECKED: claiming "unchanged"
+  # for a home nobody looked at is the quiet lie this guard exists to stop, in either direction.
+  if [ "${before_ready:-no}" = yes ] && [ -s "$before" ]; then
+    if real_home_snapshot "$real_home" "$after"; then
+      changed_lines=$(home_changed_paths "$before" "$after")
+      changed=$(printf '%s\n' "$changed_lines" | grep -c . || true); : "${changed:=0}"
+      checked=true; changed_known=true
+    else
+      say "real home $real_home: the after-snapshot could not be written to $after - the guard cannot answer, so it says TOUCHED and stops the timer"
+      changed='?'; checked=true; changed_known=true
+    fi
+  else
+    say "real home $real_home: this run ended before its before-snapshot was taken, so the home is NOT CHECKED - not unchanged"
+  fi
+  if [ "$changed_known" = true ]; then
+    case "$changed" in 0) equal_json=true ;; *) equal_json=false ;; esac
+  fi
+
+  # RULE 5's third question (Fable, 02/12): WHAT APPEARED at the top of the home. The eight files above are the ones
+  # an install writes over; 1,464 wa-heat*/wa-seed* directories and 228 .wa-copied-notice files arrived unseen
+  # because nobody compared the top level. Names only, and the first 20 with the rest counted.
+  local entries_json='{"count":null,"names":[],"truncated":false,"known":false}' entries_after='' new_lines=''
+  local new_count='' names_json='' truncated=false
+  if [ "${entries_before_ready:-no}" = yes ]; then
+    if entries_after=$(ls -A -- "$real_home" 2>/dev/null | LC_ALL=C sort); then
+      new_lines=$(LC_ALL=C comm -13 <(printf '%s\n' "$entries_before") <(printf '%s\n' "$entries_after") | grep -v '^$' || true)
+      new_count=$(printf '%s\n' "$new_lines" | grep -c . || true); : "${new_count:=0}"
+      names_json=$(printf '%s\n' "$new_lines" | grep . | head -20 | awk 'BEGIN { first = 1 } { n = $0; gsub(/\\/, "", n); gsub(/"/, "", n); if (!first) printf ","; printf "\"%s\"", n; first = 0 }')
+      [ "$new_count" -gt 20 ] && truncated=true
+      entries_json=$(printf '{"count":%s,"names":[%s],"truncated":%s,"known":true}' "$new_count" "$names_json" "$truncated")
+      if [ "$new_count" -gt 0 ]; then
+        say "real home $real_home: $new_count new top-level entries appeared while the rows ran"
+        printf '%s\n' "$new_lines" | grep . | head -20 | while IFS= read -r entry; do say "  new: $entry"; done
+      fi
+    fi
+  fi
+
+  # RULE 8: the row table, from the gate's own record.
+  : > "$rows_table"
+  if [ -s "$rows_tsv" ]; then
+    awk -F'\t' '
+      NF >= 3 {
+        cmd = ""
+        for (i = 3; i <= NF; i++) cmd = cmd (i > 3 ? " " : "") $i
+        n = split(cmd, tok, " "); name = ""
+        for (i = 1; i <= n; i++) if (tok[i] ~ /^scripts\/test-/) { name = tok[i]; break }
+        if (name == "") for (i = 1; i <= n; i++) if (tok[i] ~ /^scripts\//) { name = tok[i]; break }
+        if (name == "") { name = cmd; gsub(/["\t]/, "", name); if (length(name) > 120) name = substr(name, 1, 120) }
+        gsub(/["\\]/, "", name)
+        print name "\t" ($2 == 0 ? "green" : "red")
+      }' "$rows_tsv" >> "$rows_table"
+  fi
+  rows_ran=$(grep -c . "$rows_table" 2>/dev/null || true); : "${rows_ran:=0}"
+  rows_green=$(awk -F'\t' '$2 == "green"' "$rows_table" 2>/dev/null | grep -c . || true); : "${rows_green:=0}"
+  rows_red=$(awk -F'\t' '$2 == "red"' "$rows_table" 2>/dev/null | grep -c . || true); : "${rows_red:=0}"
+  rows_not_run='null'; rows_not_run_note='unknown: the gate does not publish its plan and no complete earlier run is recorded to compare with'
+  if [ -s "$plan" ]; then
+    # The plan's first line is its own header (# complete run ...), so it is not a row that failed to run.
+    rows_not_run=$(awk -F'\t' 'NR == FNR { ran[$1] = 1; next } $1 != "" && $1 !~ /^#/ && !($1 in ran) { print }' "$rows_table" "$plan" | grep -c . || true)
+    : "${rows_not_run:=0}"
+    rows_not_run_note="counted against the row list of the newest complete run ($(basename "$plan"))"
+  fi
+  if [ "$suite_end" = ok ] || [ "$suite_end" = red ]; then
+    { printf '# complete run %s at %s (%s rows)\n' "$stamp" "${suitesha:0:8}" "$rows_ran"; awk -F'\t' '{ print $1 }' "$rows_table"; } > "$plan" 2>/dev/null || true
+  fi
+
+  # RULE 5, the consequence: on ANY difference the night disables its own timer, so tomorrow's run cannot touch the
+  # same files again without a person having read the verdict.
+  if [ "$changed_known" = true ] && [ "$changed" != '0' ]; then
+    result='REAL HOME TOUCHED'
+    say "REAL HOME TOUCHED: $changed of $(grep -c . "$before" 2>/dev/null || echo 0) paths under $real_home changed while the rows ran:"
+    printf '%s\n' "$changed_lines" | while IFS=$'\t' read -r was now_is path; do
+      [ -n "$path" ] && say "  $path ($(printf '%s' "$was" | cut -c1-12) -> $(printf '%s' "$now_is" | cut -c1-12))"
+    done
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl --user disable --now "$timer" >/dev/null 2>&1
+      disable_rc=$?
+      if [ "$disable_rc" = 0 ]; then
+        timer_json=$(printf '{"name":"%s","disabled":true,"rc":0,"command":"systemctl --user disable --now %s"}' "$(jstr "$timer")" "$(jstr "$timer")")
+        say "timer disabled: systemctl --user disable --now $timer"
+      else
+        timer_json=$(printf '{"name":"%s","disabled":false,"rc":%s,"command":"systemctl --user disable --now %s"}' "$(jstr "$timer")" "$disable_rc" "$(jstr "$timer")")
+        say "timer NOT disabled: systemctl --user disable --now $timer returned $disable_rc - a person has to do it"
+      fi
+    else
+      timer_json=$(printf '{"name":"%s","disabled":false,"rc":null,"command":"systemctl --user disable --now %s","note":"systemctl is not on PATH"}' "$(jstr "$timer")" "$(jstr "$timer")")
+      say "timer NOT disabled: systemctl is not on PATH"
+    fi
+  fi
+
+  say "finished: $result in ${took:-0}s (rc=${rc:-none}, suite $suite_result), $rows_green green / $rows_red red rows, log $(basename "$log")"
+
+  result_json=$(printf '"home":{"real":"%s","before":"%s","after":"%s","checked":%s,"equal":%s,"changed":[%s],"new_entries":%s}' \
+    "$(jstr "$real_home")" "$(jstr "$before")" "$(jstr "$after")" "$checked" "$equal_json" \
+    "$(printf '%s\n' "$changed_lines" | awk -F'\t' 'BEGIN { first = 1 } NF >= 3 { if (!first) printf ","; printf "\"%s\"", $3; first = 0 }')" "$entries_json")
+  if [ -n "${yield_pid:-}" ]; then waiter_json="\"$yield_pid\""; else waiter_json=null; fi
+  local stop_json rows_json log_tail_json
+  stop_json=$(printf '"stop":{"reason":"%s","stop_at":"%s","waiter":%s,"waited_seconds":%s,"waiter_detection":"%s","budget_seconds":%s,"yield_after_seconds":%s}' \
+    "$(jstr "${stop_reason:-finished}")" "$(jstr "${stop_clock:-}")" "$waiter_json" "${yield_waited:-null}" "${waiter_detection:-unknown}" "$budget" "$yield_after")
+  rows_json=$(printf '"rows":{"ran":%s,"green":%s,"red":%s,"did_not_run":%s,"did_not_run_note":"%s","table":"%s","source":"GATE_TIMINGS_TSV, one line per gate_run child (scripts/lib/gate-timing.sh)","items":[%s]}' \
+    "$rows_ran" "$rows_green" "$rows_red" "$rows_not_run" "$(jstr "$rows_not_run_note")" "$(jstr "$rows_table")" "$(json_items_from_table "$rows_table")")
+  log_tail_json=$(tail -40 "$log" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -6 | while IFS= read -r line; do printf '%s\n' "$(jstr "$line" | cut -c1-200)"; done | awk 'BEGIN { first = 1 } { if (!first) printf ","; printf "\"%s\"", $0; first = 0 }')
+
+  printf '{"at":"%s","sha":"%s","rc":%s,"result":"%s","suite_result":"%s","seconds":%s,"log":"%s","jobs":1,%s,%s,%s,"timer":%s,"log_tail":[%s]}\n' \
+    "$stamp" "$suitesha" "${rc:-null}" "$(jstr "$result")" "$(jstr "$suite_result")" "$took" "$(jstr "$log")" \
+    "$result_json" "$rows_json" "$stop_json" "$timer_json" "$log_tail_json" > "$verdict"
+  return 0
+}
+
 # -------------------------------------------------------------------------------------------------- flow
 suitesha=$(git -C "$tree" rev-parse HEAD 2>/dev/null || echo unknown)
 result=''; reason=''; changed=0; changed_lines=''
@@ -274,7 +401,14 @@ if ! real_home_snapshot "$real_home" "$before"; then
   refuse refused snapshot_failed ",\"real_home\":\"$(jstr "$real_home")\""
   exit 0
 fi
+before_ready=yes
 say "real home $real_home: before-snapshot $(basename "$before") hashed ($(grep -c . "$before" 2>/dev/null || echo 0) paths)"
+
+# RULE 5's second question (Fable's third amend, 02/12): WHAT APPEARED at the top of the home. The eight files above
+# are the ones an install WRITES OVER; 1,464 wa-heat*/wa-seed* directories and 228 .wa-copied-notice files arrived
+# unseen because nothing compared the top level before and after. Names only - never the contents of an entry.
+entries_before=''; entries_before_ready=no
+if entries_before=$(ls -A -- "$real_home" 2>/dev/null | LC_ALL=C sort); then entries_before_ready=yes; fi
 
 started=$(date +%s)
 # RULE 8: the gate's own per-row record, into the state dir. GATE_TIMINGS_TSV is honoured by
@@ -283,16 +417,24 @@ started=$(date +%s)
 export GATE_TIMINGS_TSV="$rows_tsv"
 : > "$rows_tsv"
 
-# A NIGHTLY STOPPED FROM OUTSIDE STOPS ITS ROWS TOO (systemctl stop, a reboot, a person): the suite lives in its
-# own process group, so nothing else would end it, and rows running outside any lock are the thing rule 2 forbids.
-# Armed BEFORE the suite starts, and stop_suite reads the group's pid from its own file, so the signal cannot
-# arrive between "the suite exists" and "there is a trap to stop it".
+# A NIGHTLY STOPPED FROM OUTSIDE STOPS ITS ROWS **AND STILL CHECKS THE HOME** (Fable, 02/12, first amend). The trap
+# used to write stopped_from_outside and exit without the after-snapshot - and a night killed mid-install is exactly
+# the night whose rows were writing the home when the signal came. So the trap stops the suite's process group,
+# reads what the suite said, and then runs the SAME ending a finished night runs (finish: after-snapshot, compare,
+# new entries, timer, verdict). Armed before the suite starts, and stop_suite reads the group's pid from its own
+# file, so the signal cannot arrive between "the suite exists" and "there is a trap to stop it".
 pgid=''; suite_pid=''
-# The verdict it leaves says what happened, so the morning read is not yesterday's verdict wearing today's date: it
-# names the interruption and claims NOTHING about the home, which this run did not get to check. Its log and its
-# before-snapshot carry the same stamp as the verdict, so the run is findable; a "log" field here would have to be
-# a JSON fragment built inside a trap, and a malformed one would lose the whole verdict (it did, once).
-trap 'stop_suite "$pgid"; refuse stopped_from_outside signal; exit 143' TERM INT
+stop_reason=''; yield_pid=''; yield_waited=''; waiter_detection=unknown; took=0; rc=''
+on_signal() {
+  stop_suite "$pgid"
+  rc=$(cat "$rc_file" 2>/dev/null || echo '')
+  took=$(( $(date +%s) - ${started:-$(date +%s)} ))
+  stop_reason=signal
+  say "stopped from outside (signal) after ${took}s - stopping the rows, then checking the home as usual"
+  finish stopped_from_outside
+  exit 143
+}
+trap on_signal TERM INT
 
 # The suite runs in its OWN process group (setsid), because yielding or the 06:00 line has to stop every row it
 # forked and not only the leader. --wait keeps the launching subshell alive for the whole run, so this wrapper
@@ -354,86 +496,6 @@ else
 fi
 suite_result=$result
 
-# RULE 5, after half.
-if ! real_home_snapshot "$real_home" "$after"; then
-  say "real home $real_home: the after-snapshot could not be written to $after - the guard cannot answer, so it says TOUCHED and stops the timer"
-  changed='?'
-else
-  changed_lines=$(home_changed_paths "$before" "$after")
-  changed=$(printf '%s\n' "$changed_lines" | grep -c . || true)
-  : "${changed:=0}"
-fi
-
-# RULE 8: the row table, from the gate's own record.
-: > "$rows_table"
-if [ -s "$rows_tsv" ]; then
-  awk -F'\t' '
-    NF >= 3 {
-      cmd = ""
-      for (i = 3; i <= NF; i++) cmd = cmd (i > 3 ? " " : "") $i
-      n = split(cmd, tok, " "); name = ""
-      for (i = 1; i <= n; i++) if (tok[i] ~ /^scripts\/test-/) { name = tok[i]; break }
-      if (name == "") for (i = 1; i <= n; i++) if (tok[i] ~ /^scripts\//) { name = tok[i]; break }
-      if (name == "") { name = cmd; gsub(/["\t]/, "", name); if (length(name) > 120) name = substr(name, 1, 120) }
-      gsub(/["\\]/, "", name)
-      print name "\t" ($2 == 0 ? "green" : "red")
-    }' "$rows_tsv" >> "$rows_table"
-fi
-rows_ran=$(grep -c . "$rows_table" 2>/dev/null || true); : "${rows_ran:=0}"
-rows_green=$(awk -F'\t' '$2 == "green"' "$rows_table" 2>/dev/null | grep -c . || true); : "${rows_green:=0}"
-rows_red=$(awk -F'\t' '$2 == "red"' "$rows_table" 2>/dev/null | grep -c . || true); : "${rows_red:=0}"
-rows_not_run='null'; rows_not_run_note='unknown: the gate does not publish its plan and no complete earlier run is recorded to compare with'
-if [ -s "$plan" ]; then
-  # The plan's first line is its own header (# complete run ...), so it is not a row that failed to run.
-  rows_not_run=$(awk -F'\t' 'NR == FNR { ran[$1] = 1; next } $1 != "" && $1 !~ /^#/ && !($1 in ran) { print }' "$rows_table" "$plan" | grep -c . || true)
-  : "${rows_not_run:=0}"
-  rows_not_run_note="counted against the row list of the newest complete run ($(basename "$plan"))"
-fi
-if [ "$result" = ok ] || [ "$result" = red ]; then
-  { printf '# complete run %s at %s (%s rows)\n' "$stamp" "${suitesha:0:8}" "$rows_ran"; awk -F'\t' '{ print $1 }' "$rows_table"; } > "$plan" 2>/dev/null || true
-fi
-
-# RULE 5, the consequence: on ANY difference the night disables its own timer, so tomorrow's run cannot touch the
-# same files again without a person having read the verdict.
-timer_json='null'
-if [ "$changed" != '0' ]; then
-  result='REAL HOME TOUCHED'
-  say "REAL HOME TOUCHED: $changed of $(grep -c . "$before" 2>/dev/null || echo 0) paths under $real_home changed while the rows ran:"
-  printf '%s\n' "$changed_lines" | while IFS=$'\t' read -r was now_is path; do
-    [ -n "$path" ] && say "  $path ($(printf '%s' "$was" | cut -c1-12) -> $(printf '%s' "$now_is" | cut -c1-12))"
-  done
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl --user disable --now "$timer" >/dev/null 2>&1
-    disable_rc=$?
-    if [ "$disable_rc" = 0 ]; then
-      timer_json=$(printf '{"name":"%s","disabled":true,"rc":0,"command":"systemctl --user disable --now %s"}' "$(jstr "$timer")" "$(jstr "$timer")")
-      say "timer disabled: systemctl --user disable --now $timer"
-    else
-      timer_json=$(printf '{"name":"%s","disabled":false,"rc":%s,"command":"systemctl --user disable --now %s"}' "$(jstr "$timer")" "$disable_rc" "$(jstr "$timer")")
-      say "timer NOT disabled: systemctl --user disable --now $timer returned $disable_rc - a person has to do it"
-    fi
-  else
-    timer_json=$(printf '{"name":"%s","disabled":false,"rc":null,"command":"systemctl --user disable --now %s","note":"systemctl is not on PATH"}' "$(jstr "$timer")" "$(jstr "$timer")")
-    say "timer NOT disabled: systemctl is not on PATH"
-  fi
-fi
-
-say "finished: $result in ${took}s (rc=${rc:-none}, suite $suite_result), $rows_green green / $rows_red red rows, log $(basename "$log")"
-
-changed_json=$(printf '%s\n' "$changed_lines" | awk -F'\t' 'BEGIN { first = 1 } NF >= 3 { if (!first) printf ","; printf "\"%s\"", $3; first = 0 }')
-if [ -n "$yield_pid" ]; then waiter_json="\"$yield_pid\""; else waiter_json=null; fi
-stop_json=$(printf '"stop":{"reason":"%s","stop_at":"%s","waiter":%s,"waited_seconds":%s,"waiter_detection":"%s","budget_seconds":%s,"yield_after_seconds":%s}' \
-  "$(jstr "${stop_reason:-finished}")" "$(jstr "$stop_clock")" "$waiter_json" "${yield_waited:-null}" "$waiter_detection" "$budget" "$yield_after")
-home_json=$(printf '"home":{"real":"%s","before":"%s","after":"%s","equal":%s,"changed":[%s]}' \
-  "$(jstr "$real_home")" "$(jstr "$before")" "$(jstr "$after")" "$([ "$changed" = '0' ] && printf true || printf false)" "${changed_json:-}")
-rows_json=$(printf '"rows":{"ran":%s,"green":%s,"red":%s,"did_not_run":%s,"did_not_run_note":"%s","table":"%s","source":"GATE_TIMINGS_TSV, one line per gate_run child (scripts/lib/gate-timing.sh)","items":[%s]}' \
-  "$rows_ran" "$rows_green" "$rows_red" "$rows_not_run" "$(jstr "$rows_not_run_note")" "$(jstr "$rows_table")" "$(json_items_from_table "$rows_table")")
-
-log_tail_json=$(tail -40 "$log" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -6 | while IFS= read -r line; do printf '%s\n' "$(jstr "$line" | cut -c1-200)"; done | awk 'BEGIN { first = 1 } { if (!first) printf ","; printf "\"%s\"", $0; first = 0 }')
-
-printf '{"at":"%s","sha":"%s","rc":%s,"result":"%s","suite_result":"%s","seconds":%s,"log":"%s","jobs":1,%s,%s,%s,"timer":%s,"log_tail":[%s]}\n' \
-  "$stamp" "$suitesha" "${rc:-null}" "$(jstr "$result")" "$(jstr "$suite_result")" "$took" "$(jstr "$log")" \
-  "$home_json" "$rows_json" "$stop_json" "$timer_json" "$log_tail_json" > "$verdict"
-
+finish "$result"
 rm -f "$pgid_file" "$rc_file" 2>/dev/null || true
 exit 0
