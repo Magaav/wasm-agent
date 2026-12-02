@@ -172,16 +172,19 @@ phase main
 # red: the two environments differ, and this says so by name instead of excusing the row. A record about another
 # commit, or no record at all, is `unknown` and this keeps its old behaviour (unknown is not yes).
 health_json=$(wa_health_record_path)
-shared=""; suspects=""; differs=""
+# The plan this ship already made: a row in it is a row the diff REACHED, which is what "the branch's own" means. A
+# whole-suite plan writes no list, and then the changed paths answer instead (scripts/lib/main-red-attribution.sh:
+# wa_row_is_own).
+plan_rows=$work/rows; [ -f "$plan_rows" ] || plan_rows=''
+plan_checks=$work/checks; [ -f "$plan_checks" ] || plan_checks=''
+shared=""; suspects=""; differs_file="$work/differs"; : > "$differs_file"
 while IFS="$(printf '\t')" read -r section name; do
   [ -n "$name" ] || continue
   key="$(printf '%s\t%s' "$section" "$name")"
   if grep -qxF "$key" "$work/base.failed"; then
     case "$(wa_health_row_state "$health_json" "$basecommit" "$name")" in
       green)
-        differs="$differs $name"
-        printf '%s\tenvironment\t%s\tred in this prove (here and on %s), GREEN in main-health on the same commit\t%s\n' \
-          "$(date -u +%s)" "$name" "$(git rev-parse --short "$basecommit")" "$(git rev-parse --short HEAD)" >> "$items/items.tsv"
+        printf '%s\t%s\n' "$section" "$name" >> "$differs_file"
         ;;
       *)
         shared="$shared $name"
@@ -197,14 +200,49 @@ done < "$work/failed"
 # queue answers with one serial retry and then a named environment_blocked - never a charge against the mission,
 # and never a silent pass). Health grades these rows with another environment; a prove that says "main-red" here
 # would hide that, and a prove that says "green" would be a lie about this tree.
-if [ -n "$differs" ]; then
-  say "environment differs from main-health: red in this prove and GREEN there on $(git rev-parse --short "$basecommit"):$differs"
-  for name in $differs; do
-    echo "SHIP-FAIL $name (environment differs: red in this prove, GREEN in main-health on $(git rev-parse --short "$basecommit"))"
-  done
-  say "nothing was judged about this branch: the prove environment is not the one main-health grades with (health record: $health_json)"
-  exit 3
+# AND IT IS SPLIT BY WHOSE ROW IT IS (amendment 2026-12-02T11:22:19Z, Fable's own-rows rule). Refusing on every
+# differing row would stop the lease line at load 20, where most proofs would show one: a row red here and red in the
+# base tree but green in health is either this environment or a load flake. So:
+#   (a) a differing row this branch's diff reached (its script changed, or a file it reads) is NOT judged: exit 3;
+#   (b) differing rows that are not the branch's own, at most three: each is recorded `environment` and printed by
+#       name, and the prove goes on - it may be green;
+#   (c) more than three of them: the environment itself is broken, not the tree: exit 3.
+# The decision is a pure function of the plan, the diff and health's record (scripts/lib/main-red-attribution.sh), so
+# each case has its own row (scripts/test-prove-own-row.sh, -tolerates-others.sh, -environment-broken.sh).
+: > "$work/differs.own"
+if [ -s "$differs_file" ]; then
+  own_paths=$work/paths; [ -f "$own_paths" ] || own_paths=''
+  while IFS="$(printf '\t')" read -r section name; do
+    [ -n "$name" ] || continue
+    [ "$(wa_row_is_own "$name" "$section" "$plan_rows" "$plan_checks" "$own_paths")" = yes ] && printf '%s\n' "$name" >> "$work/differs.own"
+  done < "$differs_file"
 fi
+case "$(wa_prove_differing_verdict "$differs_file" "$work/differs.own")" in
+  refuse-own*)
+    say "environment differs from main-health on rows THIS BRANCH'S DIFF REACHES, so nothing was judged: red in this prove and GREEN there on $(git rev-parse --short "$basecommit")"
+    for name in $(awk '{print $2}' <<< "$(wa_prove_differing_verdict "$differs_file" "$work/differs.own")"); do
+      echo "SHIP-FAIL $name (the branch's own row, red in this prove and GREEN in main-health on $(git rev-parse --short "$basecommit"); not judged)"
+    done
+    say "the prove environment is not the one main-health grades with, and these rows are this branch's to answer (health record: $health_json)"
+    exit 3 ;;
+  refuse-many*)
+    many=$(awk '{print $2}' <<< "$(wa_prove_differing_verdict "$differs_file" "$work/differs.own")")
+    say "environment differs from main-health on $many row(s) - more than three, so the prove environment itself is broken, not this tree (health on $(git rev-parse --short "$basecommit") is GREEN on them)"
+    while IFS="$(printf '\t')" read -r section name; do [ -n "$name" ] && echo "SHIP-FAIL $name (environment differs: red in this prove, GREEN in main-health on $(git rev-parse --short "$basecommit"))" ; done < "$differs_file"
+    say "nothing was judged about this branch (health record: $health_json)"
+    exit 3 ;;
+  *)
+    # (b) NOT JUDGED, NOT THIS BRANCH'S - named, recorded, and the prove goes on.
+    if [ -s "$differs_file" ]; then
+      notours=$(awk -F'\t' '{printf "%s ", $2}' "$differs_file")
+      while IFS="$(printf '\t')" read -r section name; do
+        [ -n "$name" ] || continue
+        printf '%s\tenvironment\t%s\tred in this prove (here and on %s), GREEN in main-health on the same commit\t%s\n' \
+          "$(date -u +%s)" "$name" "$(git rev-parse --short "$basecommit")" "$(git rev-parse --short HEAD)" >> "$items/items.tsv"
+      done < "$differs_file"
+      say "NOT JUDGED, not this branch's:${notours} (red here and on $(git rev-parse --short "$basecommit"), GREEN in main-health on that commit - recorded as environment in $items/items.tsv)"
+    fi ;;
+esac
 
 new=0; flaky=""
 if [ -n "$suspects" ]; then

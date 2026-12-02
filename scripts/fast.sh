@@ -1252,6 +1252,12 @@ if command -v node >/dev/null 2>&1; then
   # get the runner's environment, not the caller's, and a row health calls green on a commit is never filed as that
   # commit's red by a prove. Two runs of the same rows, same tree, same binary, differing only in the environment.
   check prove-environment bash scripts/test-prove-environment.sh
+  # THE OWN-ROWS SPLIT (amendment 2026-12-02T11:22:19Z): a differing row the branch's diff reached is not judged
+  # (exit 3); one to three that are not the branch's are recorded as environment and the prove goes on; more than
+  # three is the environment itself. A row for each of the three.
+  check prove-own-row bash scripts/test-prove-own-row.sh
+  check prove-tolerates-others bash scripts/test-prove-tolerates-others.sh
+  check prove-environment-broken bash scripts/test-prove-environment-broken.sh
   check instructions node scripts/check-instructions.mjs
   check direct-workflow node scripts/test-direct-workflow-instructions.mjs
   # The mail wrapper's repairs of mail-mcp's API (cursor, account_id, limit range), through the real wrapper.

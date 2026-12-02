@@ -44,3 +44,73 @@ wa_health_row_state() {
   printf green
 }
 
+# -----------------------------------------------------------------------------------------------------------
+# WHEN A DIFFERING ROW STOPS THE LINE (amendment 2026-12-02T11:22:19Z, Fable): THE OWN-ROWS SPLIT.
+#
+# A row that is red here AND red in the base tree, but GREEN in health on that same commit, is either the prove's
+# environment or a load flake - and at load 20 that is most proofs. Refusing on every one of them would stop the
+# lease line with `environment_blocked` for a machine that is merely busy, so the refusal is split by whose row it is:
+#
+#   (a) the differing row is the BRANCH'S OWN - its diff touches the row's script or a file the row reads, or the
+#       brief names it. Not judged: exit 3, as before. A row the branch changed is never tolerated by a record
+#       about another environment.
+#   (b) the differing rows are NOT the branch's own and there are at most three: each is recorded as `environment` in
+#       items.tsv and printed by name ("NOT JUDGED, not this branch's: ..."), and the prove goes on - it may be green.
+#   (c) more than three differing rows: the environment itself is broken, not the tree. Exit 3, as before.
+#
+# Both functions are pure reads of files (the plan's row list, the plan's check list, the changed paths), so the three
+# cases can be run without a prove: scripts/test-prove-own-row.sh, scripts/test-prove-tolerates-others.sh and
+# scripts/test-prove-environment-broken.sh.
+
+# <row name> <section> <plan rows file> <plan checks file> <changed paths file> -> yes | no
+#
+# "The branch's own" is Fable's own-rows rule and it is answered from the plan the ship already made
+# (scripts/lib/ship-select.mjs + scripts/required-rows.sh wrote it): a row in that plan is a row the diff reached -
+# its script changed, or a file it reads did. When the plan cannot answer (a whole-suite plan writes no list, or a
+# caller passed none), the changed paths answer instead: a Lua row IS a script path, and a check's script is named
+# after the check (scripts/test-<name>.sh and friends). A row nothing names is not the branch's own.
+wa_row_is_own() {
+  local name=${1:-} section=${2:-} rows=${3:-} checks=${4:-} paths=${5:-} base
+  [ -n "$name" ] || { printf no; return 0; }
+  if [ "$section" = lua ]; then
+    [ -n "$rows" ] && [ -r "$rows" ] && grep -qxF -- "$name" "$rows" && { printf yes; return 0; }
+  else
+    [ -n "$checks" ] && [ -r "$checks" ] && grep -qxF -- "$name" "$checks" && { printf yes; return 0; }
+  fi
+  if [ -n "$paths" ] && [ -r "$paths" ]; then
+    # The diff names the row's own script: exact for a Lua row, by the check's script name for a check.
+    if [ "$section" = lua ]; then
+      grep -qxF -- "$name" "$paths" && { printf yes; return 0; }
+    else
+      base=$(printf '%s' "$name" | sed 's/[^A-Za-z0-9._-]/_/g')
+      if grep -qE "(^|/)test-${base}[.](sh|mjs|lua|cjs|py)$|(^|/)${base}[.](sh|mjs|lua|cjs|py)$" "$paths" 2>/dev/null; then
+        printf yes; return 0
+      fi
+    fi
+  fi
+  printf no
+}
+
+# <differing rows file: "section<TAB>name" per line> <own names file: one name per line> -> ONE line:
+#   continue                 (b) at most 3, none of them the branch's own
+#   refuse-own <names...>    (a) a differing row is the branch's own
+#   refuse-many <n>          (c) more than 3 differing rows: the environment itself is broken
+wa_prove_differing_verdict() {
+  local differs=${1:-} own=${2:-} count=0 name mine=""
+  if [ -n "$differs" ] && [ -r "$differs" ]; then
+    count=$(grep -c . "$differs" 2>/dev/null || printf 0)
+  fi
+  case "$count" in ''|*[!0-9]*) count=0 ;; esac
+  if [ "$count" = 0 ]; then printf 'continue'; return 0; fi
+  if [ -n "$own" ] && [ -r "$own" ]; then
+    while IFS= read -r name; do
+      [ -n "$name" ] || continue
+      mine="$mine $name"
+    done < "$own"
+  fi
+  # (a) first: a row this branch's diff reached is never tolerated by a record about another environment.
+  [ -n "$mine" ] && { printf 'refuse-own %s' "${mine# }"; return 0; }
+  # (c) then the count: more than three is the machine, not the tree.
+  if [ "$count" -gt 3 ]; then printf 'refuse-many %s' "$count"; return 0; fi
+  printf 'continue'
+}
