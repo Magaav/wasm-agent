@@ -2791,18 +2791,23 @@ async function commandLand(options) {
     const ours = new Set([holderMerge, ...train.map(t => t.merge)].filter(sha => sha !== headAt));
     const ownOnly = merged === upstream ? line.length === 0 : (line.length === ours.size && line.every(sha => ours.has(sha)));
     // ...and no OTHER landing's merge rides along on the branch side: a branch cut from the canonical main while a
-    // landing held it carries that landing's unvetted merge (measured in the test of this rule). A branch's own merges
-    // of origin/main are not landing merges (their subject is git's, not `merge(<branch>): `), and are fine.
-    // Two signals, either refuses: the queue's own subject form, and the FACT - a commit in the range that the queue's
-    // log recorded as the merge of ANOTHER row whose landing did not land.
-    const inRange = gitOk(canonical, ['log', '--format=%H %P %s', `${upstream}..${merged}`]).trim().split('\n').filter(Boolean)
-      .map(entry => { const [sha, ...rest] = entry.split(' '); const parents = rest.filter(part => /^[0-9a-f]{40}$/.test(part)); return {sha, parents: parents.length, subject: rest.slice(parents.length).join(' ')}; });
-    const unlanded = sha => db.prepare("SELECT log.queue_id AS id, queue.state AS state FROM log JOIN queue ON queue.id = log.queue_id WHERE log.action='merged' AND log.detail=? AND log.queue_id<>? AND queue.state<>'landed' LIMIT 1").get(sha, id);
+    // landing held it carries that landing's unvetted merge (measured in the test of this rule). A worker's own merge
+    // of origin/main is not a landing merge: it carries no landing, whatever its subject says, and rides along fine.
+    // ONE SIGNAL, THE FACT (Fable 02/12): a commit in the range that the queue's OWN log recorded as the merge of
+    // ANOTHER row whose landing did not land. Never the subject - `merge(<branch>): ` is a form anyone can write, and
+    // wa's own merge of origin/main writes it (measured 02/12 16:35Z: stack-2b's own merge 2c5092aa5 carried that
+    // subject and every landing of that branch was refused push_range_foreign; it landed by hand after a rewrite on a
+    // copy). The queue's log cannot be written by a branch, so it is the only witness of a merge whose landing did not
+    // land. A branch's own merge of origin/main is never in that log, so it is never read as one.
+    // ...and the fact is read with a LEFT JOIN (Fable 02/12, 16:45:39Z): the record is the log's, so it outlives the row
+    // it names. A recorded merge whose queue row was pruned or removed by hand is still the merge of a row whose landing
+    // did not land - a missing row is not a landing, and it is the case where nobody would ever undo the record.
+    const inRange = gitOk(canonical, ['log', '--format=%H %s', `${upstream}..${merged}`]).trim().split('\n').filter(Boolean)
+      .map(entry => { const [sha, ...rest] = entry.split(' '); return {sha, subject: rest.join(' ')}; });
+    const unlanded = sha => db.prepare("SELECT log.queue_id AS id, queue.state AS state FROM log LEFT JOIN queue ON queue.id = log.queue_id WHERE log.action='merged' AND log.detail=? AND log.queue_id<>? AND (queue.state IS NULL OR queue.state<>'landed') LIMIT 1").get(sha, id);
     const foreign = inRange.filter(commit => !ours.has(commit.sha) && commit.sha !== merged).flatMap(commit => {
       const fact = unlanded(commit.sha);
-      if (fact) return [`${commit.sha} (the queue's merge for #${fact.id}, which ended ${fact.state}) ${commit.subject}`];
-      if (commit.parents === 2 && /^merge\([^)]+\): /.test(commit.subject)) return [`${commit.sha} ${commit.subject}`];
-      return [];
+      return fact ? [`${commit.sha} (the queue's merge for #${fact.id}, ${fact.state ? `which ended ${fact.state}` : 'whose row is gone'}) ${commit.subject}`] : [];
     });
     if (remoteNow !== upstream || !ownOnly || foreign.length) {
       const why = remoteNow !== upstream
