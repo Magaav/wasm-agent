@@ -44,7 +44,20 @@ try {
   writeExec(sentinelBuild,'#!/usr/bin/env bash\necho "sentinel: watching (pid 5678)"; echo "requests: readable"\n');
   fs.copyFileSync(sentinelBuild,path.join(install,'wa-sentinel'));
   git('add','.');git('commit','-qm','built artifact fixture');
+  fs.writeFileSync(path.join(tree,'scripts/deploy-shipped.json'),JSON.stringify({schema:1,files:shipped.filter(rel=>rel.startsWith('scripts/')),globs:[],wave_closure_files:[]},null,2));
+  git('add','.');git('commit','-qm','parts declaration');
+  // A node with a checkout may also say how far behind main it is; that row is a NOTE, so it is made answerable
+  // here rather than skipped (a skipped row in the consistent fixture would hide a real skip).
+  try{git('update-ref','refs/remotes/origin/main','HEAD');}catch{}
   const installedCommit=git('rev-parse','--short','HEAD');
+  const manifestWrite=spawnSync('bash',['-c','. '+JSON.stringify(path.resolve('scripts/lib/shipped-manifest.sh'))+' && wa_shipped_manifest_write "$1" "$2" "$3" "$4" node ""','manifest-writer',tree,install,path.join(home,'.wasm-agent'),git('rev-parse','HEAD')],{cwd:tree,env:{...process.env,WA_SHIPPED_PROGRAMS:'wa wa-sentinel',WA_SHIPPED_LUA:'0'},encoding:'utf8',windowsHide:true});
+  check(manifestWrite.status===0,`the parts manifest is written from the install: ${manifestWrite.stderr||manifestWrite.stdout}`);
+  check(fs.readFileSync(path.join(install,'shipped.txt'),'utf8').startsWith('commit '+git('rev-parse','HEAD')),'the manifest names the commit it belongs to');
+
+  // THE PARTS MANIFEST (mission an-install-is-one-commit, 02/12): the verifier compares the install with the commit
+  // installed.txt names - <install>/shipped.txt - and never with a worktree. The fixture declares the parts this
+  // commit ships in the same file a real tree uses (scripts/deploy-shipped.json) and writes the manifest with the
+  // real writer, so what is exercised below is the owner of the contract, not a hand-made list.
   const hash=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
   const nodeHash=hash(path.join(install,'wa')), sentinelHash=hash(path.join(install,'wa-sentinel'));
   // The record a deploy writes, and the deploy's own verdict beside it. `at=` is what lets the verdict be
@@ -71,7 +84,7 @@ try {
 
   const clean=verify();
   check(clean.status===0&&clean.result.failed===0&&clean.result.skipped===0,`consistent fixture passes without skips: ${JSON.stringify(clean.result.results)}`);
-  check(clean.result.results.some(item=>item.name==='shipped skills/git-orchestrator/SKILL.md == repo'&&item.status==='ok'),'repository skill is compared to its installed copy');
+  check(clean.result.results.some(item=>item.name==='shipped skills == the install record'&&item.status==='ok'),'the skills this commit ships are compared to their installed copies');
   // A DEAD SELF-WAKE LOOP FAILS THE INSTALL, BY NAME (r8c item G). The node can answer 200 and say ok:true for
   // 2.5 hours while it dispatches nothing (measured 24/11); this is the line that refuses it, once per red.
   check(clean.result.results.some(item=>item.name==='the self-wake loop'&&item.status==='ok'),`a healthy node passes the self-wake rule: ${JSON.stringify(clean.result.results.filter(r=>r.name==='the self-wake loop'))}`);
@@ -81,18 +94,18 @@ try {
   check(deadLoop.status===1&&wakeRows.some(r=>r.status==='fail'&&/selfloop_tick_failed/.test(r.detail)),`a dead self-wake loop fails verification by name: ${JSON.stringify(wakeRows)}`);
   check(wakeRows.some(r=>r.status==='fail'&&/self_wake_stalled/.test(r.detail)),`and every red is its own row: ${JSON.stringify(wakeRows)}`);
   mockHealth(HEALTH_OK);
-  check(clean.result.results.some(item=>item.name==='shipped skills/git-orchestrator/scripts/audit.mjs == repo'&&item.status==='ok'),'repository audit helper is compared to its installed copy');
+  check(clean.result.results.some(item=>item.name==='shipped skills == the install record'&&item.status==='ok'),'the skills are compared to their installed copies');
 
   for(const rel of ['scripts/codemode-build.mjs','scripts/check-embedded-runtime.lua']){
     const dest=path.join(install,rel);fs.appendFileSync(dest,'\nprivate installed drift\n');
     const changed=verify();
-    check(changed.status===1&&changed.result.results.some(x=>x.name==='shipped '+rel+' == repo'&&x.status==='fail'),'native shipping helper drift refuses exact verifier equality: '+rel);
+    check(changed.status===1&&changed.result.results.some(x=>x.name==='shipped '+rel+' == the install record'&&x.status==='fail'),'native shipping helper drift refuses exact verifier equality: '+rel);
     fs.copyFileSync(path.join(tree,rel),dest);
   }
   const measurement=path.join(install,'scripts/measure-sentinel-io.ps1');
   fs.rmSync(measurement);
   const missingMeasurement=verify();
-  check(missingMeasurement.status===1&&missingMeasurement.result.results.some(x=>x.name==='shipped scripts/measure-sentinel-io.ps1 == repo'&&x.status==='fail'),'missing shipped measurement fails rather than green installation');
+  check(missingMeasurement.status===1&&missingMeasurement.result.results.some(x=>x.name==='shipped scripts/measure-sentinel-io.ps1 == the install record'&&x.status==='fail'),'missing shipped measurement fails rather than green installation');
   fs.copyFileSync(path.join(tree,'scripts/measure-sentinel-io.ps1'),measurement);
 
   for(const rel of shipped.filter(item=>item.includes('git-orchestrator'))){
@@ -101,7 +114,7 @@ try {
   const drift=verify();
   check(drift.status===1&&drift.result.failed===2&&drift.result.skipped===0,'both source drifts fail verification without masking other checks');
   const failedNames=drift.result.results.filter(item=>item.status==='fail').map(item=>item.name);
-  check(failedNames.includes('shipped skills/git-orchestrator/SKILL.md == repo')&&failedNames.includes('shipped skills/git-orchestrator/scripts/audit.mjs == repo'),'verdict names both exact source/install mismatches');
+  check(failedNames.includes('shipped skills == the install record')&&failedNames.includes('the install is one commit'),'verdict names the drifted skills and that the install is no longer one commit');
   check(fs.readFileSync(path.join(home,'.wasm-agent','skills/git-orchestrator/SKILL.md'),'utf8').endsWith('installed drift fixture\n'),'verifier only observes the installed fixture and does not repair it');
 
   // An INTERIM record is the state a deploy that died after installing the node leaves behind: upgrade.sh

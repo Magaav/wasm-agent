@@ -2635,10 +2635,21 @@ ship_file() { # source destination what
 # never arrive, because shipping it was the step the refusal skipped. Nine deploys, one afternoon. A deploy
 # that fails its proof still leaves the next one able to read the line.
 DEPLOY_SRC="$ROOT/scripts/deploy.sh"
-[ -f "$DEPLOY_SRC" ] || DEPLOY_SRC="$0"
-if [ -f "$DEPLOY_SRC" ]; then
-  ship_file "$DEPLOY_SRC" "$INSTALL_DIR/scripts/deploy.sh" "deploy.sh beside the binary"
+if [ ! -f "$DEPLOY_SRC" ]; then
+  # THE INSTALLED COPY IS NEVER ITS OWN SOURCE (mission an-install-is-one-commit, Fable 02/12). When the sentinel
+  # runs <install>/scripts/deploy.sh, `$0` IS the installed copy, and the old fallback `DEPLOY_SRC="$0"` then
+  # compared that copy with itself: `cmp -s` said equal, the ship returned 0, and the one script that decides what
+  # a deploy ships could never be refreshed by a deploy. Measured consequence on avell: the install kept 29/11's
+  # deploy.sh for three days while installed.txt named a later commit. A deploy that cannot name its own commit's
+  # deploy.sh REFUSES here; the tree being installed, or the release, is the only source.
+  DEPLOY_SELF_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+  DEPLOY_INSTALLED_DIR="$(cd "$INSTALL_DIR/scripts" 2>/dev/null && pwd)"
+  if [ -n "$DEPLOY_SELF_DIR" ] && [ "$DEPLOY_SELF_DIR" != "$DEPLOY_INSTALLED_DIR" ] && [ -f "$0" ]; then
+    DEPLOY_SRC="$0"
+  fi
 fi
+[ -f "$DEPLOY_SRC" ]   || fail "refused(deploy_source_missing): $ROOT/scripts/deploy.sh is not in the tree this deploy builds from (ROOT=$ROOT), and this deploy is running the INSTALLED copy ($0). The source of a deploy's scripts is the release being installed, never <install>/scripts - a deploy that shipped the installed copy would ship whatever drift it found. Nothing was built and nothing was installed."
+ship_file "$DEPLOY_SRC" "$INSTALL_DIR/scripts/deploy.sh" "deploy.sh beside the binary"
 # The rollback the install above makes possible, beside the install: `wa update <node> --rollback` runs
 # THIS copy through the node's own sentinel, so the verb still works on a node whose tree is behind or
 # broken - which is the state a rollback is for.
@@ -2797,6 +2808,12 @@ fi
 # rollback-node.sh: a rollback runs on a node with no checkout, no network and possibly no healthy node, and it
 # still has to write a record that is the restored binary's own answer.
 ship_file "$ROOT/scripts/lib/install-record.sh" "$INSTALL_DIR/scripts/lib/install-record.sh" "scripts/lib/install-record.sh beside deploy.sh and rollback-node.sh (the record written from the binary, and the ancestry verdict)"
+# THE PARTS OF ONE COMMIT (mission an-install-is-one-commit): the one list of what a commit ships
+# (scripts/lib/shipped-set.mjs) and the manifest that makes installed.txt true of every part
+# (scripts/lib/shipped-manifest.sh). upgrade.sh sources the lib from beside itself, so an upgrade without these two
+# beside the binary is an upgrade that cannot ship or record the parts of its commit.
+ship_file "$ROOT/scripts/lib/shipped-manifest.sh" "$INSTALL_DIR/scripts/lib/shipped-manifest.sh" "scripts/lib/shipped-manifest.sh beside deploy.sh and upgrade.sh (the parts manifest)"
+ship_file "$ROOT/scripts/lib/shipped-set.mjs" "$INSTALL_DIR/scripts/lib/shipped-set.mjs" "scripts/lib/shipped-set.mjs beside deploy.sh and upgrade.sh (the declared parts of a commit, expanded)"
 ship_file "$ROOT/scripts/lib/node-pins.sh" "$INSTALL_DIR/scripts/lib/node-pins.sh" "scripts/lib/node-pins.sh beside deploy.sh (this node's own pin, read before anything is built)"
 ship_file "$ROOT/scripts/lib/turn-guard.sh" "$INSTALL_DIR/scripts/lib/turn-guard.sh" "scripts/lib/turn-guard.sh beside deploy.sh"
 # ...and the build's progress file and requirement check, which it sources too (29/10).

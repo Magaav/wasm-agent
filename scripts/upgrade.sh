@@ -98,6 +98,22 @@ for upgrade_lib in "$ROOT/scripts/lib/install-record.sh" "$(dirname "$0")/lib/in
 done
 command -v wa_build_info >/dev/null 2>&1 \
   || { say "refused(install_record_lib_missing): scripts/lib/install-record.sh is not beside this script, and it is what makes installed.txt the binary's own answer; nothing was installed"; exit 2; }
+
+# THE PARTS OF ONE COMMIT (mission an-install-is-one-commit, Fable 02/12). This script shipped the program, the Lua
+# tree, the UI, the skills and itself, and NO script at all: installed.txt then named the new commit while the
+# install kept the previous commit's scripts (measured on avell 02/12: the install held 29/11's scripts/deploy.sh
+# and installed.txt named 81611d2a), and nothing could tell. The parts, the preflight that refuses a part this tree
+# cannot supply, and the manifest that records them are owned by scripts/lib/shipped-manifest.sh, sourced here like
+# install-record.sh. An install that predates the lib can still upgrade once - the deploy that ships this script
+# ships the lib - so a missing lib is SAID, not refused, and that run keeps the parts it has (verify-install then
+# names the split instead of a manifest claiming one commit).
+SHIPPED_LIB=""
+for shipped_lib in "$ROOT/scripts/lib/shipped-manifest.sh" "$(dirname "$0")/lib/shipped-manifest.sh"; do
+  [ -f "$shipped_lib" ] && { . "$shipped_lib"; SHIPPED_LIB="$shipped_lib"; break; }
+done
+[ -n "$SHIPPED_LIB" ] || say "warning: scripts/lib/shipped-manifest.sh is not beside this upgrade: it will ship the program and keep the installed scripts, so the install is NOT one commit and verify-install will say which parts belong to another commit"
+SHIPPED_NODE="${NODE_BIN:-}"
+[ -n "$SHIPPED_NODE" ] || SHIPPED_NODE="$(command -v node 2>/dev/null || command -v node.exe 2>/dev/null || true)"
 # The node's own pin (scripts/lib/node-pins.sh): what a rollback wrote on THIS node, which the coordinator's store
 # cannot protect an install started here from.
 WA_NODE_PINS_LIB=""
@@ -772,6 +788,69 @@ else
   rm -rf "$CHECK_HOME"
 fi
 
+# --- 1c. THE PARTS OF THIS COMMIT: resolved and proven BEFORE anything is touched ----------------
+# Everything above is read-only; the next steps wait for idle and then replace the program. A commit is not one
+# file: it is the program, the scripts beside it, the Lua tree, the UI and the skills. So the parts are resolved
+# here and their absence is a refusal HERE - the old install still whole, still answering - and they are SHIPPED
+# after the swap by install_parts below, because a part shipped before a refused swap would be the same split in
+# the other direction. Where they come from, in order: WA_UPGRADE_PARTS_DIR, the candidate's own checkout
+# ($SOURCE_ROOT - a candidate built in a tree carries that tree's scripts), and this script's parent ($ROOT: the
+# tree a deploy runs from, or a release directory that carries parts).
+UPGRADE_PARTS_DIR=""
+UPGRADE_PARTS_UI=""
+if [ -n "$SHIPPED_LIB" ]; then
+  # UI assets land at <install>/ui/<asset> unless a caller moved the UI; when it did, the manifest cannot name them
+  # by an install-relative path and says nothing rather than something false.
+  if [ "${UI_DIR%/}" = "${INSTALL_DIR%/}/ui" ]; then
+    for _ui in $UI_FILES; do UPGRADE_PARTS_UI="$UPGRADE_PARTS_UI ui/$_ui"; done
+    for _ui in $UI_FONT_FILES; do UPGRADE_PARTS_UI="$UPGRADE_PARTS_UI ui/$_ui"; done
+  fi
+  for _parts in "${WA_UPGRADE_PARTS_DIR:-}" "$SOURCE_ROOT" "$ROOT"; do
+    [ -n "$_parts" ] || continue
+    [ -f "$_parts/scripts/deploy-shipped.json" ] && { UPGRADE_PARTS_DIR="$_parts"; break; }
+  done
+  if [ -z "$UPGRADE_PARTS_DIR" ]; then
+    if [ "${WA_UPGRADE_PARTS_KEPT:-0}" = "1" ]; then
+      say "parts KEPT by request (WA_UPGRADE_PARTS_KEPT=1): this run ships the program and its UI, keeps the scripts, jobs and components it found, and the install is NOT one commit - verify-install names the commit of every part"
+    else
+      say "refused(parts_unavailable): the commit this upgrade installs was handed no parts tree (looked for scripts/deploy-shipped.json under ${WA_UPGRADE_PARTS_DIR:-<unset>}, ${SOURCE_ROOT:-<no candidate checkout>} and $ROOT). Shipping the program and leaving another commit's scripts beside it is the drift this path exists to stop. Pass the tree (WA_UPGRADE_PARTS_DIR=<tree>), or say the parts are deliberately kept (WA_UPGRADE_PARTS_KEPT=1). Nothing was installed; the running node is untouched and still answering."
+      exit 2
+    fi
+  else
+    case "$SHIPPED_NODE" in
+      '') say "refused(parts_node_missing): the parts of ${UPGRADE_PARTS_DIR} are declared in JSON and nothing here can read it (no node beside this upgrade), so what this commit must ship cannot be told. Nothing was installed."; exit 2 ;;
+    esac
+    UPGRADE_UNUSABLE="$(wa_shipped_unusable_parts "$UPGRADE_PARTS_DIR" "$SHIPPED_NODE")"
+    if [ -n "$UPGRADE_UNUSABLE" ]; then
+      say "refused(parts_incomplete): $UPGRADE_PARTS_DIR declares these parts and cannot supply them: $(printf '%s' "$UPGRADE_UNUSABLE" | tr '\n' ' ' | tr ';' ' '). Half an install is not an install. Nothing was installed; the running node is untouched and still answering."
+      exit 2
+    fi
+    # THE SKILLS ARE PART OF THE SAME COMMIT TOO: when the candidate was not built in a tree, the parts tree this run
+    # was handed is where its skills come from (a release install hands `--release <dir>`, a deploy passes the tree).
+    # Set here, after every earlier use of SOURCE_ROOT (ancestry, pins, the code-mode proof), so nothing above
+    # changes its meaning.
+    [ -n "$SOURCE_ROOT" ] || SOURCE_ROOT="$UPGRADE_PARTS_DIR"
+    say "parts of this commit: $UPGRADE_PARTS_DIR ($(wa_shipped_declared "$UPGRADE_PARTS_DIR" "$SHIPPED_NODE" | wc -l | tr -d ' ') declared files, plus the UI)"
+  fi
+fi
+install_parts() {
+  # A part that fails to ship leaves the manifest UNWRITTEN, so the split is loud (verify-install names every
+  # part and the commit it belongs to) instead of recorded as if the install were one commit.
+  local _parts_out=""
+  [ -n "$SHIPPED_LIB" ] || return 0
+  [ -n "$UPGRADE_PARTS_DIR" ] || return 0
+  if ! _parts_out="$(wa_shipped_ship_parts "$UPGRADE_PARTS_DIR" "$INSTALL_DIR" "$HOME_DIR" "$SHIPPED_NODE" "$UPGRADE_PARTS_UI" 2>&1)"; then
+    say "node upgraded, but the parts of ${COMMIT:0:12} could not be shipped: $_parts_out"
+    return 1
+  fi
+  if ! _parts_out="$(wa_shipped_manifest_write "$UPGRADE_PARTS_DIR" "$INSTALL_DIR" "$HOME_DIR" "$COMMIT" "$SHIPPED_NODE" "$UPGRADE_PARTS_UI" 2>&1)"; then
+    say "node upgraded, but the parts recorded are not the ones ${COMMIT:0:12} declares, so the install is NOT one commit: $_parts_out"
+    return 1
+  fi
+  say "installed the parts of $COMMIT beside the program: $COMMIT"
+  return 0
+}
+
 # --- 2. wait for the node to be idle, so no turn is interrupted ----------------------------------
 # --- the upgrade's own state, readable while it happens -------------------------------------------
 # /health publishes this file as `upgrading`, so the window can draw a progress bar and say "restarting"
@@ -1315,6 +1394,9 @@ if [ "$STARTED" = "1" ] && [ "$UI_OK" = "1" ] && wait_health; then
           || { say "node upgraded, but could not ship $skill skill and its helpers"; exit 3; }
       fi
     done
+    # THE PARTS OF THIS COMMIT, after the swap and before the final record: the scripts, the UI, the skills and the
+    # manifest that makes installed.txt true of every one of them (mission an-install-is-one-commit).
+    install_parts || exit 3
     record_install || { say "node upgraded, but final installed.txt could not be recorded"; exit 3; }
     phase upgrading verifying
     say "upgraded and recorded: $(health)"
