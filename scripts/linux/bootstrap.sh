@@ -198,6 +198,25 @@ if [ "$rollback" = 1 ]; then
   exit 0
 fi
 
+# ---- 0b. CAN A SERVICE EXIST HERE? - decided BEFORE anything is written (amendment 02/12 00:00:31Z, job 8) ----
+# MEASURED on a container (Victor's second work screenshot): this script verified and backed up the previous
+# install, installed v0.1.3, the Node runtime and the config - and THEN failed at systemd_user_unavailable, so
+# install.sh printed "nothing was installed" about a prefix that had just been replaced. A refusal that needs no
+# download is decided before the first write, and this one needs none: either there is a user manager to install a
+# unit into, or there is not. A container, a login-less host and a CI runner have none of it - and for those this
+# proceeds as if --no-service had been asked for (the better of the two answers: a curl | sh on a container must
+# not end in a refusal that leaves the operator to compose a second command), naming it and printing the start
+# command in a fence at the end. Nothing below writes before this decision.
+service_why=""
+if [ "$service" = 1 ] && [ "$check" != 1 ]; then
+  if ! command -v systemctl >/dev/null 2>&1; then
+    service=0; service_why="this machine has no systemctl"
+  elif ! systemctl --user show-environment >/dev/null 2>&1; then
+    service=0; service_why="there is no systemd --user session for this user"
+  fi
+  [ -n "$service_why" ] && say "preflight: no service will be installed ($service_why) - this install continues as --no-service and prints the start command at the end; nothing is left half-done"
+fi
+
 # ---- 0. prerequisites ----------------------------------------------------------------------------
 [ "$(uname -s)" = Linux ] || fail "not_linux: $(uname -s) (Android/Termux: scripts/termux/bootstrap.sh; Windows: scripts/install.ps1)"
 case "${PREFIX:-}" in *com.termux*) fail 'termux_detected: Android uses scripts/termux/bootstrap.sh' ;; esac
@@ -618,8 +637,14 @@ if [ "$service" = 1 ] && [ "$unit_writes" != 1 ]; then
     foreign_prefix unit "${config_home%/}/systemd/user/wa-sentinel.service"
   fi
 elif [ "$service" = 1 ]; then
-  command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1 \
-    || fail 'systemd_user_unavailable: no systemd --user session (log in over SSH as this user, or use --no-service and start: wa-sentinel start)'
+  # The preflight (0b) already decided this, before the first write. This is the second look, and it degrades the
+  # same way: a user manager that disappeared between the two must not turn a written prefix into a failed install.
+  if ! command -v systemctl >/dev/null 2>&1 || ! systemctl --user show-environment >/dev/null 2>&1; then
+    service=0; service_why="the systemd --user session went away after the preflight"
+    say "service=not-configured: $service_why"
+  fi
+fi
+if [ "$service" = 1 ] && [ "$unit_writes" = 1 ]; then
   unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
   mkdir -p "$unit_dir"
   cat > "$unit_dir/wa-sentinel.service.new" <<UNIT
@@ -697,7 +722,7 @@ if [ -n "$listening_pid" ] && [ "$listening_exe" = "$prefix/wa" ]; then
 elif [ -n "$listening_pid" ]; then
   # SOMEBODY ELSE'S NODE. Name it, and do not claim a status this install does not have.
   say "node_not_ours: port $port is answered by pid $listening_pid, which runs ${listening_exe:-something this user cannot read}, not $prefix/wa - this install is NOT running there"
-  say "start it on a free port: WA_SENTINEL_AUTOSTART=1 WA_INSTALL_DIR=$prefix WASM_AGENT_PORT=$port WASM_AGENT_CLIENT_PORT=$cport $prefix/wa-sentinel start"
+  say "start it on a free port: ⧉ WA_SENTINEL_AUTOSTART=1 WA_INSTALL_DIR=$prefix WASM_AGENT_PORT=$port WASM_AGENT_CLIENT_PORT=$cport $prefix/wa-sentinel start"
 elif [ "$node_answers" = 1 ]; then
   # A health answer with no listener this user can see: a socket in another user's process, or /proc without
   # the tables this check reads. Unknown is not yes.
@@ -705,7 +730,11 @@ elif [ "$node_answers" = 1 ]; then
 elif [ "$service" = 1 ]; then
   say "node not answering yet - check: $prefix/wa-sentinel status ; journalctl --user -u wa-sentinel"
 else
-  say "installed (no service): start it with  WA_SENTINEL_AUTOSTART=1 WA_INSTALL_DIR=$prefix WASM_AGENT_PORT=$port WASM_AGENT_CLIENT_PORT=$cport $prefix/wa-sentinel start"
+  # THE STATE, NAMED, IN A FENCE A PERSON CAN COPY (amendment 02/12 00:00:31Z, jobs 8 and 9): the binaries are in
+  # place, the service is not, and the one command that finishes it is here - not in a paragraph above.
+  say "service=not-configured: ${service_why:-no service was asked for (--no-service)}"
+  say "installed (no service): the binaries and the record are in place; this node is NOT supervised yet"
+  say "  ⧉ WA_SENTINEL_AUTOSTART=1 WA_INSTALL_DIR=$prefix WASM_AGENT_PORT=$port WASM_AGENT_CLIENT_PORT=$cport $prefix/wa-sentinel start"
 fi
 # ---- 6. `wa` on PATH -------------------------------------------------------------------------------
 # A child cannot change the shell it was started from, but it can make every LATER shell find `wa`: the

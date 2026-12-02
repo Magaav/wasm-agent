@@ -106,13 +106,41 @@ entry, not `$HOME`, because the prover rewrites HOME for its children - over the
    `wa-fresh-proof.*` peers register on the real rendezvous). A row runs the prover with a rendezvous of its own
    and asserts that server received **0 requests**. The six already registered are untouched - Fable decides.
 
+## Amendment 02/12 00:00:31Z (jobs 8 and 9 - both acted on)
+
+8. **The service decision is a preflight, and a machine without a user manager installs completely.**
+   `scripts/linux/bootstrap.sh` gained section 0b, before any write and before the download: if `systemctl` is
+   absent or `systemctl --user show-environment` refuses, the run proceeds **as if `--no-service` had been asked
+   for** (the better of the two answers the amendment allows: a `curl | sh` on a container must not end in a
+   refusal that makes the operator compose a second command), says so, and prints the start command in a fence at
+   the end. The old `fail systemd_user_unavailable` is gone; the second look in section 8 now degrades the same
+   way, so a manager that disappears mid-run cannot turn a written prefix into a failed install.
+   A row builds the container shape without a container (a `systemctl` on PATH that answers no), runs the front
+   door with no `--no-service`, and asserts: exit 0, the preflight line **before** the first install line, the
+   binaries and record in place, no unit written, `service=not-configured`, the fenced start command, the finish
+   line and the rollback line.
+9. **The last line tells the truth about the prefix.** `scripts/install.sh` no longer prints "nothing was
+   installed" after the core returned non-zero: it reports what `$PREFIX_DIR` holds now (its record's release and
+   `via`), the `--adopt` backup if one exists, the `.prev` pair, and the two commands (finish / roll back). On
+   success it also reports the state and, when no unit was written, says so and prints the fenced start command.
+   A row runs a stub core that writes a record and *then* refuses, and asserts the state line, the `wrote it`
+   sentence and the `.prev` line - and that the words "nothing was installed" are gone.
+
+Two of my own mistakes were caught by these rows and are fixed: the section-8 rewrite first left the unit-writing
+block ungated (so a refused unit was written anyway - the 4b row caught it), and `scripts/test-fresh-install.sh`'s
+`contains()` used `printf | grep -q` under `set -o pipefail`, which reports failure when the needle is found early;
+bigger transcripts exposed it. `contains()` is a literal `case` match now.
+
 ## Tests (all run on this node, fixtures only, no real user manager)
 
-- `bash scripts/test-install.sh` -> **install front door ok (89 checks)**. New: 4a, a prefix under its home
+- `bash scripts/test-install.sh` -> **install front door ok (104 checks)**. New: 4a, a prefix under its home
   writes that home's env/dotfiles/unit and is recognised as `node up` (a fixture node serving `/health` from
   the installed prefix); 4b, a prefix outside the home refuses `env`, `dotfiles`, `unit` and `fonts` by name and
   writes nothing there, while a foreign listener on the port is `node_not_ours`; 4c, the exact adoption text and
-  the command it prints (run for real).
+  the command it prints (run for real); 4d, the no-systemd container run (jobs 8 and 9); 4e, a core that refuses
+  after writing. On the base the new rows fail 26 times across the two amendment rounds (14 + 12); the
+  job-8/9 round's 12 are: the container install itself, both "nothing was installed" rows, the preflight order,
+  and the four state lines.
 - `bash scripts/test-fresh-install.sh` -> **fresh-install-test ok (50 checks)**. New: the fourth leg; the
   real-home refusal (`real_home_written: upgrade`, naming the file); the rendezvous row (0 requests).
 - `luac5.4 -p lua/core/update.lua` clean; `bash -n` clean on every script touched.

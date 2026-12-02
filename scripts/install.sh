@@ -90,6 +90,7 @@ BASE="${WA_INSTALL_BASE:-https://raw.githubusercontent.com/$REPO_SLUG}"
 INSTALL_INDEX="${WA_INSTALL_INDEX:-}"
 REF="${WA_INSTALL_REF:-main}"
 PREFIX_DIR="${WA_INSTALL_DIR:-$HOME/.local/bin}"
+PORT=8799; CLIENT_PORT=8800; NO_SERVICE=0
 REPO_DIR="${WA_INSTALL_REPO:-}"
 ACTION=install
 JOIN=
@@ -143,8 +144,11 @@ while [ "$#" -gt 0 ]; do
     --rendezvous) need_value --rendezvous "$@"; JOIN="$2"; JOIN_GIVEN=1; shift 2 ;;
     --prefix) need_value --prefix "$@"; PREFIX_DIR="$2"; shift 2 ;;
     --prefix=*) PREFIX_DIR="${1#--prefix=}"; shift ;;
-    --port|--client-port|--trusted-masters) need_value "$1" "$@"; push "$1"; push "$2"; shift 2 ;;
-    --no-service|--adopt|--force) push "$1"; shift ;;
+    --port) need_value --port "$@"; PORT="$2"; push "$1"; push "$2"; shift 2 ;;
+    --client-port) need_value --client-port "$@"; CLIENT_PORT="$2"; push "$1"; push "$2"; shift 2 ;;
+    --trusted-masters) need_value "$1" "$@"; push "$1"; push "$2"; shift 2 ;;
+    --no-service) NO_SERVICE=1; push "$1"; shift ;;
+    --adopt|--force) push "$1"; shift ;;
     --ref) need_value --ref "$@"; REF="$2"; shift 2 ;;
     --base) need_value --base "$@"; BASE="${2%/}"; shift 2 ;;
     --base=*) BASE="${1#--base=}"; BASE="${BASE%/}"; shift ;;
@@ -168,6 +172,30 @@ home_writes=0
 case "$PREFIX_DIR/" in
   "$install_home"/*|"$install_home/") home_writes=1 ;;
 esac
+
+# WHAT THE PREFIX HOLDS NOW (amendment 02/12 00:00:31Z, job 9). THIS SCRIPT MAY NOT SAY "nothing was installed"
+# after the core has written: on 01/12 a container run replaced the whole install and then failed on
+# systemd_user_unavailable, and the last line said "nothing was installed" about a prefix that had just been
+# rewritten. The state is read from the files this channel itself writes - the record, the backup --adopt makes,
+# and the pair --rollback restores - and it is printed on the way out, every way out.
+prefix_record() { sed -n "s/^$1=//p" "$PREFIX_DIR/installed.txt" 2>/dev/null | head -1; }
+prefix_backup() { ls -d "$PREFIX_DIR".pre-bootstrap-* 2>/dev/null | tail -1; }
+unit_configured() { [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/wa-sentinel.service" ]; }
+prefix_state() { # stdout: one paragraph, always true
+  local release via backup
+  if [ -f "$PREFIX_DIR/installed.txt" ]; then
+    release="$(prefix_record release)"; via="$(prefix_record via)"
+    say "prefix: $PREFIX_DIR holds ${release:-a release its record does not name} (via ${via:-no via=}) - the core wrote it"
+  elif [ -e "$PREFIX_DIR/wa" ]; then
+    say "prefix: $PREFIX_DIR holds a wa with no install record"
+  else
+    say "prefix: $PREFIX_DIR is empty - nothing was written there"
+  fi
+  backup="$(prefix_backup)"
+  [ -n "$backup" ] && say "backup: $backup (the install --adopt replaced, whole)"
+  [ -d "$PREFIX_DIR/.prev" ] && say "the pair this install replaced is in $PREFIX_DIR/.prev (--rollback puts it back)"
+  return 0
+}
 
 # ---- 1. what is this machine ---------------------------------------------------------------------
 # `uname` is taken from PATH (not a hardcoded command) because the platform matrix is tested by putting
@@ -376,7 +404,13 @@ say "running: $CORE_PATH ($CORE_ORIGIN)$( [ "$#" -gt 0 ] && printf ' %s' "$@" )"
 rc=0
 bash "$CORE" "$@" || rc=$?
 if [ "$rc" != 0 ]; then
-  printf 'install: the %s core refused (exit %s); nothing was installed\n' "$CORE_PATH" "$rc" >&2
+  printf 'install: the %s core refused (exit %s).\n' "$CORE_PATH" "$rc" >&2
+  # NOT "nothing was installed": WHAT is installed is a question about the prefix, and the answer is on disk.
+  prefix_state >&2 || true
+  if [ -x "$PREFIX_DIR/scripts/install.sh" ]; then
+    say "to finish an interrupted install: ⧉ $PREFIX_DIR/scripts/install.sh --update" >&2
+    say "to put the replaced pair back:      ⧉ $PREFIX_DIR/scripts/install.sh --rollback" >&2
+  fi
   exit "$rc"
 fi
 
@@ -426,6 +460,18 @@ if [ "$ACTION" = check ]; then
 fi
 say "done. This node updates with the same command that installed it:"
 say "  $PREFIX_DIR/scripts/install.sh --update"
+# WHAT THIS RUN LEFT BEHIND, in full (job 9): the record, the backup an adoption made, the pair a rollback
+# restores - and, when no unit was written, the state that matters most: installed, not supervised.
+prefix_state
+if ! unit_configured; then
+  if [ "$NO_SERVICE" = 1 ]; then
+    say "the service is NOT configured (--no-service): the binaries are in place and this node is not supervised yet."
+  else
+    say "the service is NOT configured (no wa-sentinel.service in ${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user): the binaries are in place and this node is not supervised yet."
+  fi
+  say "finish it:   ⧉ WA_SENTINEL_AUTOSTART=1 WA_INSTALL_DIR=$PREFIX_DIR WASM_AGENT_PORT=$PORT WASM_AGENT_CLIENT_PORT=$CLIENT_PORT $PREFIX_DIR/wa-sentinel start"
+  say "roll it back: ⧉ $PREFIX_DIR/scripts/install.sh --rollback"
+fi
 case ":$PATH:" in
   *":$PREFIX_DIR:"*) ;;
   *) say "  export PATH=\"$PREFIX_DIR:\$PATH\"   (or open a new shell)" ;;

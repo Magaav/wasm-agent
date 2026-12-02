@@ -544,8 +544,8 @@ for what in env dotfiles unit fonts; do
   case "$out" in *"foreign_prefix: $what"*) ok "the $what writer refuses by name (foreign_prefix)" ;; *) bad "the $what writer did not refuse a prefix outside the home" "$out" ;; esac
 done
 [ -e "$H4/.wasm-agent/env" ] && bad 'the env file was written into a home the install does not live in' "$(cat "$H4/.wasm-agent/env" 2>/dev/null | sed 's/=.*/=.../')" || ok 'nothing was written to the home env file'
-[ -e "$H4/.profile" ] && bad 'a PATH block was written into a home the install does not live in' || ok 'no dotfile in that home was created'
-[ -e "$H4/.config/systemd/user/wa-sentinel.service" ] && bad 'a sentinel unit was written into a home the install does not live in' || ok 'no sentinel unit was written into that home'
+if [ -e "$H4/.profile" ]; then bad 'a PATH block was written into a home the install does not live in'; else ok 'no dotfile in that home was created'; fi
+if grep -qF "$P4" "$H4/.config/systemd/user/wa-sentinel.service" 2>/dev/null; then bad 'a sentinel unit naming the foreign prefix was written into a home the install does not live in' "$(grep -E 'ExecStart|WA_INSTALL_DIR' "$H4/.config/systemd/user/wa-sentinel.service" 2>&1)"; elif [ -e "$H4/.config/systemd/user/wa-sentinel.service" ]; then bad 'a sentinel unit was written into a home the install does not live in'; else ok 'no sentinel unit was written into that home'; fi
 case "$out" in *node_not_ours*) ok 'a foreign process on the port is named (node_not_ours), not read as this install' ;; *) bad 'a foreign listener on the port was not refused by name' "$out" ;; esac
 case "$out" in *"node up on 127.0.0.1:$PORT4"*) bad 'the installer claimed \"node up\" for somebody else node' "$out" ;; *) ok 'and \"node up\" is not claimed for somebody else node' ;; esac
 kill "$FOREIGN_PID" 2>/dev/null; wait "$FOREIGN_PID" 2>/dev/null
@@ -576,6 +576,71 @@ home_run "$T/home5" "$FOREIGN" "$(freeport)" -- --no-service --adopt >/dev/null 
 [ "$(sed -n 's/^via=//p' "$FOREIGN/installed.txt" 2>/dev/null | head -1)" = linux-bootstrap ] && ok 'and the record is this channel now' || bad 'the adopted record' "$(cat "$FOREIGN/installed.txt" 2>/dev/null)"
 backupdir="$(ls -d "$FOREIGN".pre-bootstrap-* 2>/dev/null | head -1)"
 [ -n "$backupdir" ] && [ -f "$backupdir/installed.txt" ] && ok 'the whole prefix was backed up first (the copy the refusal promised)' || bad 'the adoption backup' "$(ls -d "$FOREIGN".* 2>/dev/null)"
+
+# 4d. A CONTAINER: NO systemd --user, AND NO HALF INSTALL (amendment 02/12 00:00:31Z, jobs 8 and 9). The measured
+# failure: the bootstrap verified and backed up the install, installed v0.1.3, Node and config, THEN failed on
+# systemd_user_unavailable - and the front door said "nothing was installed" about a prefix it had just replaced.
+# Here systemctl exists and answers NO (a container shape, without needing a container), --no-service is NOT
+# passed, and the whole thing must complete with the state said out loud.
+mkdir -p "$T/containerd/bin"
+cat > "$T/containerd/bin/systemctl" <<'SH'
+#!/bin/sh
+# A container: systemctl is present and the user manager is not.
+exit 1
+SH
+chmod +x "$T/containerd/bin/systemctl"
+H6="$T/home6"; P6="$H6/.local/bin"; PORT6=$(freeport)
+mkdir -p "$H6"
+out=$(env -u WA_RELEASE_KEYS -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME -u WASM_AGENT_HOME \
+      HOME="$H6" PATH="$T/containerd/bin:$T/bin:$PATH" \
+      WA_INSTALL_ALLOW_LOCAL=1 WA_LINUX_RELEASE_ALLOW_LOCAL=1 WA_LINUX_RELEASE_INDEX_URL="file://$T/i4.json" \
+      sh "$FRONT" --base "file://$T/homebase" --prefix "$P6" --rendezvous none \
+      --port "$PORT6" --client-port "$((PORT6 + 1))" 2>&1); rc=$?
+[ "$rc" = 0 ] && ok 'a machine with no systemd --user installs completely instead of half installing (jobs 8 and 9)' || bad 'the container install' "$out"
+if printf '%s\n' "$out" | grep -q 'nothing was installed'; then bad 'no line claims "nothing was installed" when the prefix was written' "$out"; else ok 'and nothing claims "nothing was installed" about a prefix that was'; fi
+prefix_line=$(printf '%s\n' "$out" | grep -n '^bootstrap: preflight: no service will be installed' | head -1 | cut -d: -f1)
+install_line=$(printf '%s\n' "$out" | grep -n '^bootstrap: install ' | head -1 | cut -d: -f1)
+if [ -n "$prefix_line" ] && [ -n "$install_line" ] && [ "$prefix_line" -lt "$install_line" ]; then
+  ok 'the service decision is made BEFORE the first write (the preflight precedes the install line)'
+else
+  bad 'the no-service decision is not a preflight' "$out"
+fi
+case "$out" in *'service=not-configured:'*) ok 'the transcript names the state: service=not-configured' ;; *) bad 'the service=not-configured line' "$out" ;; esac
+case "$out" in *'⧉ WA_SENTINEL_AUTOSTART=1 WA_INSTALL_DIR='*) ok 'and prints the command that finishes it, in a fence' ;; *) bad 'the fenced start command' "$out" ;; esac
+[ -x "$P6/wa" ] && [ -f "$P6/installed.txt" ] && ok 'the binaries and the record are in place' || bad 'the container install left no install' "$out"
+[ -e "$H6/.config/systemd/user/wa-sentinel.service" ] && bad 'a unit was written on a machine with no user manager' || ok 'and no unit was written on a machine that cannot run one'
+case "$out" in *'the service is NOT configured'*) ok 'the last lines say the node is installed and NOT supervised' ;; *) bad 'the final state line' "$out" ;; esac
+case "$out" in *'finish it:'*'⧉'*'wa-sentinel start'*) ok 'with the one command that finishes it' ;; *) bad 'the finish line' "$out" ;; esac
+case "$out" in *'roll it back:'*'⧉'*'--rollback'*) ok 'and the one that rolls it back' ;; *) bad 'the rollback line' "$out" ;; esac
+
+# 4e. …AND WHEN A CORE REFUSES AFTER WRITING, THE FRONT DOOR REPORTS THE PREFIX, NOT "nothing was installed".
+# A stub core that writes a record and then fails is the shape every late refusal has (a killed download, a full
+# disk, a guard that fires at the end).
+mkstub_write() { # <dir> <relative path>
+  mkdir -p "$(dirname "$1/$2")"
+  cat > "$1/$2" <<'SH'
+#!/bin/sh
+prefix=
+while [ $# -gt 0 ]; do case "$1" in --prefix) prefix=$2; shift 2 ;; *) shift ;; esac; done
+mkdir -p "$prefix" 2>/dev/null
+printf 'commit=deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\nrelease=v9.9.9-late\nvia=linux-bootstrap\nat=2026-12-02T00:00:00Z\n' > "$prefix/installed.txt" 2>/dev/null
+mkdir -p "$prefix/.prev" 2>/dev/null
+printf 'bootstrap: installed half of it\nbootstrap: then it refused\n' >&2
+exit 1
+SH
+  chmod +x "$1/$2"
+}
+mkbase "$T/latebase" "$COMMIT" "$T/i4.json"
+mkstub_write "$T/latebase/$COMMIT" scripts/linux/bootstrap.sh
+LATE="$T/late-prefix"
+out=$(env -u WA_RELEASE_KEYS -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u WASM_AGENT_HOME HOME="$T/home7" \
+      PATH="$T/bin:$PATH" WA_INSTALL_ALLOW_LOCAL=1 WA_LINUX_RELEASE_ALLOW_LOCAL=1 \
+      sh "$FRONT" --base "file://$T/latebase" --prefix "$LATE" --rendezvous none --no-service 2>&1); rc=$?
+[ "$rc" != 0 ] && ok 'a core that refuses after writing is a non-zero exit' || bad 'the late refusal exit' "$out"
+if printf '%s' "$out" | grep -q 'nothing was installed'; then bad 'the front door said "nothing was installed" after the core wrote a record' "$out"; else ok 'and the front door does not say "nothing was installed" after a write'; fi
+case "$out" in *"prefix: $LATE holds v9.9.9-late"*) ok 'it names what the prefix holds now (from its own record)' ;; *) bad 'the prefix state line on refusal' "$out" ;; esac
+case "$out" in *'the core wrote it'*) ok 'and says the core wrote it' ;; *) bad 'the wrote-it sentence' "$out" ;; esac
+case "$out" in *'/.prev'*) ok 'it names the pair a rollback would restore' ;; *) bad 'the .prev line' "$out" ;; esac
 
 # ====================================================================================================
 if [ "$failed" -gt 0 ]; then

@@ -166,7 +166,12 @@ write_index "$T/base" \
 out=$(bash "$PROVER" --help 2>&1); rc=$?
 [ "$rc" = 0 ] && printf '%s' "$out" | grep -q -- '--commit' && ok '--help prints the usage and exits 0' || bad 'usage' "$out"
 
-contains() { printf '%s\n' "$out" | grep -qF -- "$1"; }
+# A LITERAL SUBSTRING TEST THAT DOES NOT TRIP OVER pipefail (02/12): this suite runs `set -o pipefail`, and
+# `printf ... | grep -q` reports FAILURE when the needle is found early - grep exits, printf gets SIGPIPE, and
+# pipefail makes that the pipeline status. Latent since the suite had small transcripts; the deploy leg grew them
+# past the pipe buffer and a row that was green went red with the string in front of it. A case pattern matches
+# literally when the needle is quoted, runs no child, and cannot depend on a buffer size.
+contains() { case "$out" in *"$1"*) return 0 ;; esac; return 1; }
 run_proof "$T/base" good
 [ "$rc" = 0 ] && ok 'the good channel is proved end to end (exit 0)' || bad 'the good channel was not proved' "$out"
 contains "$(printf 'proof\tfresh\t%s\tproved' "$TARGET")" \
