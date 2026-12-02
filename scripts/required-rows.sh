@@ -43,27 +43,13 @@ elif [ $# -gt 0 ]; then
 fi
 
 if [ "$diff_mode" = 1 ]; then
-  if [ -z "$base" ]; then base="${WA_FAST_BASE:-}"; fi
-  if [ -z "$base" ]; then
-    # The branch's base, in the order a worker's worktree actually has them. A base that cannot be resolved is
-    # NOT guessed: exit 4 and the caller decides (scripts/fast.sh runs the whole suite rather than narrow).
-    if git rev-parse --verify -q main >/dev/null 2>&1; then
-      base=$(git merge-base HEAD main 2>/dev/null) || base=""
-    elif git rev-parse --verify -q origin/main >/dev/null 2>&1; then
-      base=$(git merge-base HEAD origin/main 2>/dev/null) || base=""
-    fi
-  fi
-  if [ -z "$base" ]; then
-    printf 'required-rows:no_base: no main and no origin/main in %s, so the branch\047s changed paths cannot be read (WA_FAST_BASE names a base)\n' "$(pwd)" >&2
-    exit 4
-  fi
-  if ! git rev-parse --verify -q "$base^{commit}" >/dev/null 2>&1; then
-    printf 'required-rows:unknown_base: %s is not a commit in %s\n' "$base" "$(pwd)" >&2
-    exit 4
-  fi
-  # COMMITTED AND UNCOMMITTED: a worker narrows a run before the last commit as often as after it, and a new
-  # file is untracked until it is added - a path the diff does not show is a requirement nothing checked.
-  listing=$( { git diff --name-only "$base" 2>/dev/null; git ls-files --others --exclude-standard 2>/dev/null; } | sort -u )
+  # THE DIFF, READ IN ONE PLACE (scripts/lib/fast-rows.sh, wa_fast_changed_paths): scripts/fast.sh asks the same
+  # function which CHECKS a change reaches, so the rows and the checks of a narrowed run cannot disagree about
+  # what changed. It resolves the base the way this script documents (WA_FAST_BASE, main, origin/main), includes
+  # the untracked files, and answers with `# base <sha>` first - exit 4 there means nothing was read.
+  listing=$(wa_fast_changed_paths "$base") || exit 4
+  base=$(printf '%s\n' "$listing" | sed -n 's/^# base //p' | head -1)
+  listing=$(printf '%s\n' "$listing" | grep -v '^#' || true)
   if [ -z "$listing" ]; then
     printf '# required rows: no changed path since %s (%s)\n' "$base" "$(git rev-parse --short "$base" 2>/dev/null)"
     exit 0
