@@ -2,7 +2,12 @@
 local vault=dofile('lua/core/vault.lua')
 local M={}
 M.quota='OpenCode Go monthly GoUsageLimitError is account/workspace quota, not proof of an invalid key. Replacing a key from the same exhausted workspace may still fail. No automatic retry, compaction or provider switch.'
-M.routes={{id='opencode-go',label='OpenCode Go'},{id='anthropic',label='Anthropic (Claude subscription)',subscription=true}}
+M.routes={{id='opencode-go',label='OpenCode Go'},
+  {id='anthropic',label='Anthropic (Claude subscription)',subscription=true},
+  -- A KEY, NOT A SIGN-IN (mission anthropic-api-is-a-provider): it appears beside the subscription because
+  -- the two are the same company and the easiest thing in the world to confuse. This one asks for a key,
+  -- spends a balance, and never sees a subscription header (lua/core/provider.lua, M.request_headers).
+  {id='anthropic-api',label='Anthropic (API key)'}}
 local function operator_url(id)
   local url=host.getenv('WASM_AGENT_OPENCODE_GO_OPERATOR_URL') or host.getenv('WASM_AGENT_VAULT_OPERATOR_URL')
   if type(url)~='string' or url:find('[%s@?#]') then return nil end
@@ -83,7 +88,13 @@ function M.state(owner)
       row.source='no vault';row.configured=false;row.enabled=false;row.accounts={}
     else
       row.source='legacy environment'
-      local key=host.getenv('WASM_AGENT_LLM_API_KEY') or host.getenv('OPENCODE_GO_API_KEY') or host.getenv('OPENAI_API_KEY')
+      -- A node with no vault keeps the key in its own environment, and WHICH variable is the route's, not a
+      -- chain every route shares: an Anthropic key read out of OPENAI_API_KEY would be a request the API
+      -- refuses, and a route that reports "configured" for another provider's key is worse than one that
+      -- reports nothing.
+      local key
+      if item.id=='anthropic-api' then key=host.getenv('ANTHROPIC_API_KEY')
+      else key=host.getenv('WASM_AGENT_LLM_API_KEY') or host.getenv('OPENCODE_GO_API_KEY') or host.getenv('OPENAI_API_KEY') end
       row.configured=type(key)=='string' and key~=''
       row.enabled=true
     end

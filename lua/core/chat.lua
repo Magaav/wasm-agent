@@ -1651,6 +1651,14 @@ function M.run(argv)
       for _, name in ipairs({ "wake_only_round", "script_cut_at_cap", "handle_mishandled" }) do
         rows[#rows + 1] = string.format("%-16s %d", name, tonumber(counted[name]) or 0)
       end
+      -- WHAT THE DAY COST on a paid route (mission anthropic-api-is-a-provider): today's dollars and tokens
+      -- per model, this session's share, and the ceiling in force - read from lua/core/spend.lua's day book,
+      -- which is priced from config/model-prices.json. A route with no prices there prints nothing.
+      local spend_lib = dofile("lua/core/spend.lua")
+      local active = dofile("lua/core/provider.lua").active()
+      if spend_lib.priced(active.id) then
+        for _, line in ipairs(spend_lib.report(active.id, agent.session_id)) do rows[#rows + 1] = line end
+      end
       ui.show(balloon.paged("Database", rows, { per = 18, nowrap = true }))
     elseif line == "/console" then
       -- The console is the raw view of the same run: every event as it arrived, and a tool's
