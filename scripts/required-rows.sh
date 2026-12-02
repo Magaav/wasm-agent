@@ -82,5 +82,41 @@ if [ "$status" = 3 ]; then
   exit 3
 fi
 rows=$(printf '%s\n' "$report" | awk -F"\t" '$1 == "row" { print $2 }' | sort -u)
+
+# THE RECORD MAY ONLY WIDEN (mission rows-record-their-inputs, item 1, Fable 02/12): a row the tree's own
+# measurement saw READ a changed file is added even when no rule names it, and printed by name. Measured on
+# main since #319: change/verify-install-needs-no-ss plans 0 rows while a row reads one of its files - a change
+# that can land without the row that reads it. This is a UNION with no removal path.
+. scripts/lib/recorded-readers.sh
+record=$(wa_recorded_file)
+if [ -f "$record" ]; then
+  selected=$(mktemp "${TMPDIR:-/tmp}/wa-required-selected.XXXXXX") || selected=''
+  if [ -n "$selected" ]; then
+    printf '%s\n' "$rows" | sed '/^$/d' > "$selected" || true
+    # THE ROWS THAT READ EVERYTHING: a record that is unusable (no generator line, a tree this history does not
+    # contain), a row file that changed since the recording, and a row the record has no line for. Each is named.
+    rows=$(printf '%s\n%s\n' "$rows" "$(wa_recorded_always | cut -f1)" | sed '/^$/d' | sort -u)
+    printf '%s\n' "$rows" > "$selected"
+    while IFS="$(printf '\t')" read -r one why; do
+      [ -n "${one:-}" ] || continue
+      printf '# recorded row selected whatever the diff is: %s (%s)\n' "$one" "$why" >&2
+    done < <(wa_recorded_always)
+    if wa_recorded_stale; then
+      printf '# record STALE: measured on %s, this tree is %s - used to ADD rows only, never trusted to narrow\n' \
+        "$(wa_recorded_tree | cut -c1-12)" "$(git rev-parse --short HEAD 2>/dev/null)" >&2
+    fi
+    while IFS="$(printf '\t')" read -r kind one why; do
+      [ -n "${kind:-}" ] || continue
+      case "$kind" in
+        add)  printf '# recorded reader added: %s (its record %s)\n' "$one" "$why" >&2
+              rows=$(printf '%s\n%s' "$rows" "$one") ;;
+        skip) printf '# recorded reader NOT added: %s (%s)\n' "$one" "$why" >&2 ;;
+      esac
+    done < <(wa_recorded_widen "$selected" "${paths[@]}")
+    rm -f "$selected"
+    rows=$(printf '%s\n' "$rows" | sed '/^$/d' | sort -u || true)
+  fi
+fi
+
 if [ -n "$rows" ]; then printf '%s\n' "$rows"; else printf '# no row is required by these paths\n'; fi
 exit 0

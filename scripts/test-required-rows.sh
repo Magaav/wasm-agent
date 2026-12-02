@@ -299,4 +299,91 @@ out=$(bash scripts/required-rows.sh --paths "$helper" 2>&1); status=$?
 [ "$status" = 0 ] || fail "a helper a checked script uses still demanded the whole suite (exit $status): $out"
 grep -q "$helper: check scripts/test-.* runs scripts/landing-queue.mjs, which uses $helper" <<< "$out" || fail "the carrier answer did not name its chain: $out"
 ok
+# ---------------------------------------------------------------------------------------------------
+# THE RECORDED MAP AUDITS THE SELECTION (mission rows-record-their-inputs, item 1, Fable 02/12): the tree's own
+# measurement (records/rows.tsv) may ADD a row the rules do not name - and print it by name - and may never
+# remove one. Measured on main since #319: change/verify-install-needs-no-ss planned 0 rows while a row reads
+# one of its files, so a change could land without the row that reads it.
+#
+# The fixtures below carry a '# generator' line on purpose: a record without one is UNUSABLE by design (only
+# the recording run writes the file), and every row then reads everything.
+record="$WORK/record.tsv"
+head_sha=$(git rev-parse HEAD)
+gen='# generator recorder/make-records.mjs'
+# 1. A ROW THE RULES DO NOT NAME, WHOSE RECORD READS THE CHANGED FILE, IS ADDED AND NAMED.
+printf '%s\n# tree %s\n# schema 1\n' "$gen" "$head_sha" > "$record"
+printf 'scripts/test-product-version.lua\tdeadbeef\tdocs/README.md\t\n' >> "$record"
+out=$(WA_RECORDED_ROWS="$record" bash scripts/required-rows.sh --paths docs/README.md 2> "$WORK/rec.err")
+grep -qxF scripts/test-product-version.lua <<< "$out" || fail "a recorded reader of docs/README.md was not added to the selection"
+grep -qF 'recorded reader added: scripts/test-product-version.lua (its record reads docs/README.md)' "$WORK/rec.err" \
+  || fail "the added row was not named with what it reads: $(head -3 "$WORK/rec.err")"
+ok
+# 2. A DIRECTORY A ROW LISTED IS AN INPUT TOO: a changed path under it reaches that row (25 rows list skills/
+#    on this tree, and a new file there changes their listing).
+printf '%s\n# tree %s\n' "$gen" "$head_sha" > "$record"
+printf 'scripts/test-product-version.lua\tdeadbeef\t\tdocs\n' >> "$record"
+out=$(WA_RECORDED_ROWS="$record" bash scripts/required-rows.sh --paths docs/README.md 2> "$WORK/rec.err")
+grep -qxF scripts/test-product-version.lua <<< "$out" || fail "a row that LISTS docs/ was not added for a file under it"
+grep -qF 'its record lists docs/' "$WORK/rec.err" || fail "the directory hit did not say it was a listing: $(head -3 "$WORK/rec.err")"
+ok
+# 3. A STALE RECORD (measured on an ancestor, not on this HEAD) IS NAMED AND STILL WIDENS.
+printf '%s\n# tree %s\n' "$gen" "$(git rev-parse HEAD^1)" > "$record"
+printf 'scripts/test-product-version.lua\tdeadbeef\tdocs/README.md\t\n' >> "$record"
+out=$(WA_RECORDED_ROWS="$record" bash scripts/required-rows.sh --paths docs/README.md 2> "$WORK/rec.err")
+grep -qF 'record STALE' "$WORK/rec.err" || fail "a record measured on an ancestor was not named stale: $(head -3 "$WORK/rec.err")"
+grep -qxF scripts/test-product-version.lua <<< "$out" || fail "a stale record stopped widening"
+ok
+# 4. A RECORDED READER THE FAST PATH DOES NOT RUN IS NAMED, NOT SILENTLY DROPPED.
+printf '%s\n# tree %s\n' "$gen" "$head_sha" > "$record"
+printf 'scripts/test-auth-sessions.lua\tdeadbeef\tdocs/README.md\t\n' >> "$record"
+out=$(WA_RECORDED_ROWS="$record" bash scripts/required-rows.sh --paths docs/README.md 2> "$WORK/rec.err")
+grep -qxF scripts/test-auth-sessions.lua <<< "$out" && fail "an excluded row was added to the selection"
+grep -qF 'recorded reader NOT added: scripts/test-auth-sessions.lua' "$WORK/rec.err" \
+  || fail "an excluded recorded reader was dropped without a name: $(head -3 "$WORK/rec.err")"
+ok
+# 5. THE RECORD CANNOT NARROW: a record that does not mention the rows the rules named leaves every one of them
+#    in the answer.
+printf '%s\n# tree %s\n' "$gen" "$head_sha" > "$record"
+printf 'scripts/test-product-version.lua\tdeadbeef\tdocs/README.md\t\n' >> "$record"
+out=$(WA_RECORDED_ROWS="$record" bash scripts/required-rows.sh --paths rust/wa-sentinel/src/main.rs 2>/dev/null)
+grep -qxF scripts/test-seamless.lua <<< "$out" || fail "a record that does not mention test-seamless removed it from the selection"
+ok
+# 6. A ROW FILE THAT CHANGED SINCE THE RECORDING READS EVERYTHING: the record describes the old text of that
+#    row, so it says nothing about what the row reads now - it is named and selected whatever the diff is.
+# a RUNNABLE row (a scripts/test-*.lua this fast path runs) that changed between an ancestor and HEAD: this
+# check is about rows, so an older tree plus one of the row files that moved since is the fixture.
+row_prev=$(git rev-parse HEAD~40 2>/dev/null || true)
+[ -n "$row_prev" ] || fail "the fixture cannot be built: HEAD~40 is not a commit here"
+row_file=""
+while IFS= read -r candidate; do
+  grep -qxF "$candidate" <<< "$candidates" && { row_file=$candidate; break; }
+done < <(git diff --name-only "$row_prev" HEAD -- 'scripts/test-*.lua' 2>/dev/null)
+[ -n "$row_file" ] || fail "the fixture cannot be built: no runnable row changed between $row_prev and HEAD"
+printf '%s\n# tree %s\n' "$gen" "$row_prev" > "$record"
+printf '%s\tdeadbeef\tdocs/README.md\t\n' "$row_file" >> "$record"
+out=$(WA_RECORDED_ROWS="$record" bash scripts/required-rows.sh --paths docs/README.md 2> "$WORK/rec.err")
+grep -qF 'the record is older than this row file' "$WORK/rec.err" || fail "a row file changed since the recording was not named: $(head -3 "$WORK/rec.err")"
+grep -qxF "$row_file" <<< "$out" || fail "a row file changed since the recording was not selected: $row_file"
+ok
+# 7. A RUNNABLE ROW THE RECORD HAS NO LINE FOR (added since the recording) IS SELECTED ALWAYS, and named.
+printf '%s\n# tree %s\n' "$gen" "$head_sha" > "$record"
+printf 'scripts/test-required-rows.lua\tdeadbeef\tdocs/README.md\t\n' >> "$record"
+out=$(WA_RECORDED_ROWS="$record" bash scripts/required-rows.sh --paths docs/README.md 2> "$WORK/rec.err")
+grep -qF 'no record line for this row' "$WORK/rec.err" || fail "an unrecorded row was not named: $(head -3 "$WORK/rec.err")"
+grep -qxF scripts/test-product-version.lua <<< "$out" || fail "an unrecorded row was not selected always: test-product-version.lua"
+ok
+# 8. AN UNUSABLE RECORD MAKES EVERY ROW READ EVERYTHING, and says why: a tree this history does not contain, or
+#    a file with no '# generator' line (the hand-edit case - only the recording run writes it).
+printf '%s\n# tree 0000000000000000000000000000000000000000\n' "$gen" > "$record"
+printf 'scripts/test-required-rows.lua\tdeadbeef\tdocs/README.md\t\n' >> "$record"
+out=$(WA_RECORDED_ROWS="$record" bash scripts/required-rows.sh --paths docs/README.md 2> "$WORK/rec.err")
+grep -qF 'every row reads everything' "$WORK/rec.err" || fail "an unusable record did not make every row read everything: $(head -3 "$WORK/rec.err")"
+grep -qF 'is not a commit here' "$WORK/rec.err" || fail "an unusable record did not say why: $(head -3 "$WORK/rec.err")"
+grep -qxF scripts/test-product-version.lua <<< "$out" || fail "an unusable record did not select every row"
+printf '# tree %s\n' "$head_sha" > "$record"
+printf 'scripts/test-required-rows.lua\tdeadbeef\tdocs/README.md\t\n' >> "$record"
+out=$(WA_RECORDED_ROWS="$record" bash scripts/required-rows.sh --paths docs/README.md 2> "$WORK/rec.err")
+grep -qF 'no "# generator" line' "$WORK/rec.err" || fail "a hand-written record (no generator line) was not named as unusable: $(head -3 "$WORK/rec.err")"
+ok
+
 echo "required rows ok ($checks checks, $rules rules in the map)"
