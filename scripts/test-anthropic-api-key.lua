@@ -124,6 +124,10 @@ ok(tostring(capped):find('anthropic_api_balance_exhausted', 1, true) ~= nil, 'a 
 ok(refusal(429, '{"error":{"type":"rate_limit_error","message":"slow down"}}', 2000) == nil,
   'an ordinary 429 is left to the rate-limit retry')
 ok(refusal(500, 'boom') == nil, 'a 5xx is left to the transient retry')
+ok(refusal(503, '{"error":{"type":"overloaded_error","message":"payment provider hiccup"}}') == nil,
+  'and a 5xx whose body happens to say payment is still an outage, not a verdict')
+ok(refusal(400, '{"error":{"type":"invalid_request_error","message":"payment required"}}') ~= nil,
+  'a 400 that names payment IS the balance refusal')
 ok(provider.anthropic_api_refusal(subscription, 401, '{}') == nil,
   'the subscription route is not answered here: its 401 is wa-vault\'s sentence to give')
 ok(provider.is_final(tostring(refused)) and provider.is_final(tostring(billing)),
@@ -177,8 +181,11 @@ ok(near(with_cache_over, (40000 * 0.5 + 150000 * 0.05 + 10000 * 0.625 + 100 * 2.
   'over the boundary the cache prices are the higher tier\'s too: ' .. tostring(with_cache_over))
 
 -- ---- 7. the day book, and the ceiling -----------------------------------------------------------
+-- The book is APPEND-ONLY: one line per reply, so two sessions in one home cannot lose each other's rows
+-- (lua/core/state.lua has no locked update for a non-selection key: :104 locks only selection keys, :124-133
+-- is a plain file write). This row reads the lines back through the same API /stats uses.
 local function reset()
-  pcall(host.write_file, dofile('lua/core/state.lua').path(spend.FILE), '')
+  pcall(host.delete_file, spend.path_for(spend.today()))
 end
 reset()
 spend.record('anthropic-api', 'claude-haiku-5-5', { input_tokens = 50000, output_tokens = 1000 }, { session = 'session-1' })
@@ -186,16 +193,23 @@ local bucket = ok(spend.today_spend('anthropic-api'), 'the day book has today\'s
 ok(bucket and math.abs(bucket.usd - 0.0055) < 1e-9, 'its dollars are the request\'s: ' .. tostring(bucket and bucket.usd))
 ok(bucket and bucket.input == 50000 and bucket.output == 1000 and bucket.cache_read == 0 and bucket.cache_write == 0,
   'and its four token counts')
-local document = spend.read()
-local entry = document.sessions['session-1']
-ok(type(entry) == 'table' and math.abs(entry.usd - 0.0055) < 1e-9, 'the session\'s share is recorded too')
 local report = table.concat(spend.report('anthropic-api', 'session-1'), '\n')
 ok(report:find('$0.0055', 1, true) ~= nil, '/stats reads the dollars: ' .. report)
 ok(report:find('cache read', 1, true) ~= nil and report:find('this session', 1, true) ~= nil, 'and the tokens and the session')
 ok(report:find('claude-haiku-5-5', 1, true) ~= nil, 'and the model that spent it')
 
--- A ceiling the day has already crossed.
-host.getenv = fixture.getenv({ ANTHROPIC_API_KEY = 'sk-ant-fixture-0001\n', WASM_AGENT_SPEND_DAILY_USD = '0.001' }, real_getenv)
+-- A SECOND SESSION'S REPLY IS A SECOND LINE, and both survive: the read-modify-write that used to lose one.
+spend.record('anthropic-api', 'claude-haiku-5-5', { input_tokens = 10000, output_tokens = 0 }, { session = 'session-2' })
+local two = spend.today_spend('anthropic-api')
+ok(two and two.requests == 2, 'two replies, two records on the day: ' .. tostring(two and two.requests))
+ok(two and math.abs(two.usd - (0.0055 + 10000 * 0.1 / 1e6)) < 1e-9, 'and the day adds both: ' .. tostring(two and two.usd))
+local lines = 0
+for _ in (host.read_file(spend.path_for(spend.today())) or ''):gmatch('[^\n]+') do lines = lines + 1 end
+ok(lines == 2, 'the day file holds one line per reply (' .. lines .. ')')
+
+-- A ceiling the day has already crossed, but NOT past its hard stop: $0.0065 has been spent below, the ceiling
+-- here is $0.005 and 1.5x is $0.0075 - so the turn-start refusal bites and a running turn still gets its rounds.
+host.getenv = fixture.getenv({ ANTHROPIC_API_KEY = 'sk-ant-fixture-0001\n', WASM_AGENT_SPEND_DAILY_USD = '0.005' }, real_getenv)
 local refused_turn = spend.gate('anthropic-api', { round = 1 })
 ok(tostring(refused_turn):find('anthropic_api_daily_ceiling', 1, true) ~= nil,
   'the ceiling refuses a NEW turn by name: ' .. tostring(refused_turn))
@@ -210,6 +224,72 @@ ok(spend.ceiling_usd('anthropic-api') == nil and spend.gate('anthropic-api', { r
 host.getenv = fixture.getenv({ ANTHROPIC_API_KEY = 'sk-ant-fixture-0001\n' }, real_getenv)
 ok(spend.ceiling_usd('anthropic-api') == spend.DEFAULT_CEILING_USD, 'unset is the default ceiling, not no ceiling')
 ok(spend.gate('anthropic-api', { round = 1 }) == nil, 'and a day under it is not refused')
+
+-- ---- 7b. A RUNNING TURN IS BOUNDED TOO ---------------------------------------------------------
+-- $0.0155 has been spent above (0.0055 + 0.001). With a $0.02 ceiling the day is over and a NEW turn is
+-- refused, but a turn already running still gets its rounds - up to 1.5x the ceiling ($0.03).
+local function spent_today() local b = spend.today_spend('anthropic-api'); return b and b.usd or 0 end
+host.getenv = fixture.getenv({ ANTHROPIC_API_KEY = 'sk-ant-fixture-0001\n', WASM_AGENT_SPEND_DAILY_USD = '0.02' }, real_getenv)
+ok(spent_today() < 0.02, 'the fixture has not reached this ceiling yet: ' .. tostring(spent_today()))
+ok(spend.gate('anthropic-api', { round = 2 }) == nil, 'a running turn under the ceiling keeps its rounds')
+spend.record('anthropic-api', 'claude-haiku-5-5', { input_tokens = 100000, output_tokens = 0 }, { session = 'session-1' })
+spend.record('anthropic-api', 'claude-haiku-5-5', { input_tokens = 100000, output_tokens = 0 }, { session = 'session-1' })
+ok(spent_today() > 0.02 and spent_today() < 0.03, 'now the day is past the ceiling and under the hard stop: ' .. tostring(spent_today()))
+local new_turn = spend.gate('anthropic-api', { round = 1 })
+ok(tostring(new_turn):find('anthropic_api_daily_ceiling', 1, true) ~= nil, 'a NEW turn is refused: ' .. tostring(new_turn))
+ok(spend.gate('anthropic-api', { round = 2 }) == nil, 'and the turn already running is STILL allowed its rounds')
+spend.record('anthropic-api', 'claude-haiku-5-5', { input_tokens = 300000, output_tokens = 0 }, { session = 'session-1' })
+ok(spent_today() > 0.03, 'past 1.5x the ceiling: ' .. tostring(spent_today()))
+local stopped = spend.gate('anthropic-api', { round = 4 })
+ok(tostring(stopped):find('spend_ceiling_hard_stop', 1, true) ~= nil, 'the NEXT ROUND is refused by its own name: ' .. tostring(stopped))
+ok(tostring(stopped):find('anthropic_api_daily_ceiling', 1, true) == nil, 'and it is NOT the turn-start refusal')
+ok(tostring(stopped):find('work done so far is kept', 1, true) ~= nil, 'and it says the turn ends with its work')
+ok(spend.gate('anthropic-api', { round = nil, kind = 'compact' }) ~= nil, 'a compaction in that turn is a round too')
+host.getenv = fixture.getenv({ ANTHROPIC_API_KEY = 'sk-ant-fixture-0001\n', WASM_AGENT_SPEND_DAILY_USD = 'off' }, real_getenv)
+ok(spend.gate('anthropic-api', { round = 4 }) == nil, 'off is no hard stop either')
+host.getenv = fixture.getenv({ ANTHROPIC_API_KEY = 'sk-ant-fixture-0001\n' }, real_getenv)
+
+-- ---- 7c. THE GUARD FAILS CLOSED ---------------------------------------------------------------
+-- A price file this process cannot read, and a model it does not price: both refuse BEFORE a request, by
+-- name. The earlier version recorded such a request at $0 and let it through.
+for _, name in ipairs(api.models) do
+  ok(type(spend.model_prices('anthropic-api', name)) == 'table', name .. ' has a price entry in the data file')
+  local entry = spend.model_prices('anthropic-api', name)
+  if type(entry) == 'table' then
+    for _, tier in ipairs(entry.tiers or {}) do
+      ok(tonumber(tier.input) and tonumber(tier.output) and tonumber(tier.cache_read)
+        and tonumber(tier.cache_write_5m) and tonumber(tier.cache_write_1h),
+        name .. ' prices input, output, cache read, 5m and 1h writes in every tier')
+    end
+  end
+end
+ok(spend.require('anthropic-api', 'claude-haiku-5-5') == nil, 'a priced model passes the guard')
+local unpriced = spend.require('anthropic-api', 'claude-not-a-model')
+ok(tostring(unpriced):find('unpriced_model', 1, true) ~= nil, 'an unpriced model is refused by name: ' .. tostring(unpriced))
+ok(tostring(unpriced):find('not started', 1, true) ~= nil, 'and says no request was made')
+local real_prices_path = spend.prices_path()
+host.getenv = fixture.getenv({ ANTHROPIC_API_KEY = 'sk-ant-fixture-0001\n', WASM_AGENT_MODEL_PRICES = '/nonexistent/model-prices.json' }, real_getenv)
+spend.forget_prices()
+ok(spend.priced('anthropic-api') == false, 'with no readable price file the route is not priced')
+local unreadable = spend.require('anthropic-api', 'claude-haiku-5-5')
+ok(tostring(unreadable):find('model_prices_unreadable', 1, true) ~= nil, 'and the guard REFUSES rather than passing: ' .. tostring(unreadable))
+ok(tostring(unreadable):find('not started', 1, true) ~= nil, 'and says no request was made')
+host.getenv = fixture.getenv({ ANTHROPIC_API_KEY = 'sk-ant-fixture-0001\n', WASM_AGENT_MODEL_PRICES = real_prices_path }, real_getenv)
+spend.forget_prices()
+ok(spend.require('anthropic-api', 'claude-haiku-5-5') == nil, 'and a readable one passes again')
+
+-- ---- 7d. THE CACHE TTL THE PRICE ASSUMES -------------------------------------------------------
+-- The rate a cache write is priced at is the TTL the request asked for. The adapter asks for the 5-minute
+-- cache (cache_control = {type = 'ephemeral'}, no ttl field); if that ever becomes ttl: '1h', the price must
+-- change with it - so the row reads the adapter's own source.
+ok(spend.CACHE_TTL == '5m', 'the ledger prices cache writes at the 5-minute rate')
+local handle = io.open('lua/core/adapters/anthropic_messages.lua', 'rb')
+local adapter_source = handle and handle:read('a') or ''
+if handle then handle:close() end
+ok(adapter_source ~= '', 'the adapter source is readable')
+ok(adapter_source:find('cache_control', 1, true) ~= nil, 'the adapter places cache_control breakpoints')
+ok(adapter_source:find('ttl', 1, true) == nil,
+  'and asks for NO ttl, so every breakpoint is the 5-minute cache the ledger prices')
 
 -- ---- 8. the body: the API's own shape, and none of the subscription's --------------------------
 local messages = { { role = 'system', content = 'wa system prompt' }, { role = 'user', content = 'hello' } }

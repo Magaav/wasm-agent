@@ -866,8 +866,11 @@ function M.anthropic_api_refusal(provider, status, body, retry_after_ms)
     return named .. "_key_refused: the Anthropic API refused this key" .. where .. " (HTTP " .. tostring(code) ..
       ", authentication_error); nothing was retried. " .. M.anthropic_api_key_fix()
   end
+  -- THE WORDS ONLY MEAN ANYTHING ON A STATUS THAT CAN CARRY THEM (docs/api/errors, read 02/12): 400 (a
+  -- workspace spend limit), 402 (billing_error), 403 and 429 (a tier's spend cap). A 5xx whose body happens to
+  -- say "payment" is an outage, not a verdict, and it must stay retryable.
   local balance = code == 402
-  if not balance then
+  if not balance and (code == 400 or code == 403 or code == 429) then
     for _, word in ipairs(M.ANTHROPIC_API_BALANCE_WORDS) do
       if text:find(word, 1, true) then balance = true; break end
     end
@@ -1546,7 +1549,10 @@ local FINAL_TEXT = { "invalid api key", "invalid_api_key", "incorrect api key", 
   "context_overflow", "invalid_request", "bad request",
   -- The paid route's two named refusals (M.anthropic_api_refusal): a key the API will not take and a balance
   -- that is spent are verdicts, not queues, and replaying one spends a night of retries on the same wall.
-  "anthropic_api_key_refused", "anthropic_api_balance_exhausted" }
+  "anthropic_api_key_refused", "anthropic_api_balance_exhausted",
+  -- The spend guard's two names (lua/core/spend.lua): the day is spent, and a turn that started under the
+  -- ceiling was stopped at its next round. Neither is a queue, and replaying one only spends more.
+  "_daily_ceiling", "spend_ceiling_hard_stop" }
 
 function M.is_final(problem)
   local text = tostring(problem or ""):lower()
@@ -2067,12 +2073,18 @@ function M.complete_with(model, messages, tools, stream, opts)
   end
   local settings = M.settings()
   local provider = M.active()
-  -- A PAID ROUTE HAS A DAILY CEILING (lua/core/spend.lua). Asked at the FIRST model call of a turn, so a
-  -- turn already running finishes (and pays for) its own rounds and the next one does not start; refused by
-  -- NAME, like every other wall this loop meets. Only a provider with prices in config/model-prices.json is
-  -- gated, so every other route behaves exactly as it did.
-  if spend.priced(provider.id) then
-    local refusal = spend.gate(provider.id, { round = opts.round, kind = opts.kind })
+  -- A PAID ROUTE MUST BE ABLE TO SAY WHAT THIS REQUEST COSTS BEFORE IT MAKES IT (lua/core/spend.lua). Asked
+  -- on EVERY round and BEFORE the request is built: an unreadable price file or a model the file does not price
+  -- refuses by name, so the guard cannot fail open on the day the file is missing. Then the ceiling: a NEW turn
+  -- is refused at it, and a turn already running is stopped at its next round past the hard stop - never
+  -- unbounded, and never killed mid-stream. Only an x-api-key route (a balance being spent) is treated this way;
+  -- every other route behaves exactly as it did.
+  if provider.credential == "x-api-key" then
+    local priced_model = model or settings.model
+    local refusal = spend.require(provider.id, priced_model)
+    if not refusal then
+      refusal = spend.gate(provider.id, { round = opts.round, kind = opts.kind })
+    end
     if refusal then error(refusal) end
   end
   if provider.transport == "claude-cli" then
