@@ -264,6 +264,23 @@ function M.subscription_headers(headers, opts)
   return headers
 end
 
+-- WHAT AN API-KEY REQUEST CARRIES: the version, and NOTHING of the subscription's (mission
+-- anthropic-api-is-a-provider). An API key is not an OAuth session: the betas above exist so an OAuth token is
+-- accepted, the client identity headers above claim to be Claude Code, and the system prefix above is that
+-- client's own. None of them belongs on a request that spends a balance, and the live vault refuses one by
+-- name when it sees anthropic-beta on this route (vault/wa_vault.py, vault_subscription_header). So the
+-- api-key set is this: the version wa's adapter already sends (M.API_VERSION), the route's own headers, and
+-- the key - which the vault sets upstream and this process never holds.
+function M.api_key_headers(headers)
+  headers["anthropic-version"] = M.API_VERSION
+  headers["anthropic-beta"] = nil
+  headers["x-app"] = nil
+  headers["anthropic-dangerous-direct-browser-access"] = nil
+  local agent = headers["User-Agent"]
+  if type(agent) == "string" and agent:match("^claude%-cli/") then headers["User-Agent"] = nil end
+  return headers
+end
+
 -- What a reply keeps for the requests after it: its thinking blocks, in order, and one `wa_turn` entry
 -- naming the model and the effort it was asked at (the marker that goes before it later). The entry
 -- is wa's own bookkeeping and is never sent as a block. Nil for a reply that carried nothing at all, so
@@ -424,6 +441,13 @@ function M.request(messages, tools, opts)
     -- An adaptive-thinking model without per-message effort (pi :1442-1451): the level is top-level.
     body.thinking = { type = "adaptive", display = "summarized" }
     body.output_config = { effort = opts.effort }
+  elseif opts.api_key_effort then
+    -- AN API KEY, AS THE API'S OWN EXAMPLE SENDS IT (platform.claude.com/docs/en/build-with-claude/
+    -- adaptive-thinking, read 02/12: thinking = {"type": "adaptive"}, output_config = {"effort": "low"}).
+    -- No `display`, no effort MARKERS and no beta: the markers and the betas are the subscription client's,
+    -- and a body field or header that client alone carries is exactly what this route must not send.
+    body.thinking = { type = "adaptive" }
+    body.output_config = { effort = opts.api_key_effort }
   end
   if opts.stream then body.stream = true end
   return body

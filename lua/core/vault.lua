@@ -21,6 +21,11 @@ M.ROUTES = {
   -- A Claude subscription (OAuth). The vault holds the account tokens, refreshes them and sets the
   -- Bearer header; the node posts `<base>/v1/messages` with the placeholder (vault/wa_vault.py).
   ["anthropic"] = { path = "/anthropic", upstream_host = "api.anthropic.com" },
+  -- AN ANTHROPIC API KEY (mission anthropic-api-is-a-provider): the same upstream as the subscription and a
+  -- different credential. The vault drops every inbound auth header, sets x-api-key and the API version, and
+  -- refuses an anthropic-beta on this route by name (vault/wa_vault.py), so no key and no subscription header
+  -- ever reaches this process or the upstream from here.
+  ["anthropic-api"] = { path = "/anthropic-api", upstream_host = "api.anthropic.com" },
 }
 
 function M.url(provider_id)

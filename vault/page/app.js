@@ -12,6 +12,7 @@ const showError = text => { $("err").textContent = text || ""; };
 function showAuth(needed) {
   $("auth").hidden = !needed || !bindingReady;
   $("opencode-go").hidden = needed;
+  $("anthropic-api").hidden = needed;
   $("release-signing").hidden = needed;
 }
 async function api(method, path, body) {
@@ -44,6 +45,10 @@ function render(value) {
       showError("Save reconciled: this exact operation committed. Entitlement remains unknown.");
     } else showError("Save outcome unresolved or superseded. No replay. Reconcile with the operator before authorizing another write.");
   }
+  const api_key_route = value.providers?.["anthropic-api"] || {};
+  $("aapi-state").textContent = api_key_route.configured ? (api_key_route.enabled ? "key configured" : "configured · disabled") : "not configured";
+  $("aapi-enabled").checked = api_key_route.enabled !== false;
+  $("aapi-note").textContent = "Billed per token against this key's balance. The agent cannot read it, and the route sends x-api-key only - never a subscription beta or an OAuth identity.";
   if (value.release_signing) renderSigning(value.release_signing);
   lock();
 }
@@ -51,6 +56,8 @@ function lock() {
   document.querySelectorAll("button,input").forEach(el => { if (!el.closest("#auth")) el.disabled = busy; });
   $("ocg-form").querySelector("button").disabled = busy || !!uncertain;
   $("ocg-remove").disabled = busy || !!uncertain;
+  $("aapi-form").querySelector("button").disabled = busy;
+  $("aapi-remove").disabled = busy;
   // The key's own state decides these, never the shared busy flag alone: a backup is offered only while
   // the vault says it has not been taken, and creating a key is offered only while there is none.
   const signing = snapshot && snapshot.releaseSigning;
@@ -103,6 +110,19 @@ $("ocg-form").addEventListener("submit", event => {
     finally { body.key = ""; } });
 });
 $("ocg-cancel").addEventListener("click", () => { $("ocg-key").value = ""; showError("Entry cancelled; no credential write sent."); });
+$("aapi-form").addEventListener("submit", event => {
+  event.preventDefault(); if (busy || !snapshot) return;
+  const key = $("aapi-key").value.trim(); $("aapi-key").value = "";
+  if (!key) return;
+  if (!confirm("Save this Anthropic API key in this vault? The node will spend its balance, never see the key.")) return;
+  const body = {key, expected_generation: snapshot.providers["anthropic-api"].generation, operation: crypto.randomUUID()};
+  run(async () => { try { return await api("POST", "/api/anthropic-api/key", body); } finally { body.key = ""; } });
+});
+$("aapi-cancel").addEventListener("click", () => { $("aapi-key").value = ""; showError("Entry cancelled; no credential write sent."); });
+$("aapi-remove").addEventListener("click", () => {
+  if (confirm("Remove this vault Anthropic API key? The route stops working until a key is pasted again.")) run(() => api("DELETE", "/api/anthropic-api/key", {expected_generation:snapshot.providers["anthropic-api"].generation}));
+});
+$("aapi-enabled").addEventListener("change", event => run(() => api("POST", "/api/anthropic-api/enabled", {enabled:event.target.checked})));
 $("reconcile").addEventListener("click", refresh);
 $("rs-create").addEventListener("click", () => {
   if (!confirm("Generate the release signing key inside this vault? Releases will be signed with it and its private half will never be readable again except through the one backup offered next.")) return;
@@ -137,6 +157,6 @@ $("ocg-remove").addEventListener("click", () => {
 $("ocg-enabled").addEventListener("change", event => run(() => api("POST", "/api/opencode-go/enabled", {enabled:event.target.checked})));
 // No model probes on this recovery surface.
 $("ocg-test").hidden = true;
-window.addEventListener("pagehide", () => { adminToken = ""; $("ocg-key").value = ""; $("auth-token").value = ""; $("rs-seed").textContent = ""; $("rs-seed").hidden = true; });
+window.addEventListener("pagehide", () => { adminToken = ""; $("ocg-key").value = ""; $("aapi-key").value = ""; $("auth-token").value = ""; $("rs-seed").textContent = ""; $("rs-seed").hidden = true; });
 showAuth(true);
 if(expectedVaultId)bindVault(expectedVaultId);

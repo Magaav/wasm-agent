@@ -1891,6 +1891,16 @@ check status-resets env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-
   # OAuth betas, wa's own prompt and the run tool alone - identical to the opencode-go turn's - and the
   # cache breakpoints moving forward with a byte-stable prefix. Scratch homes, nothing leaves the machine.
   WA_BIN="$bin" check anthropic-subscription python3 scripts/test-anthropic-subscription.py
+  # THE ANTHROPIC API-KEY ROUTE (mission anthropic-api-is-a-provider): the real vault/wa_vault.py in-process with
+  # its Anthropic base at one local stub, and the route the $100 balance is spent through. It pins the vault's
+  # side (a pasted key stored trimmed and 0600, x-api-key and the version set by the vault, every inbound auth
+  # header dropped, an anthropic-beta on this route refused by name, a route with no key answering 401 with
+  # nothing sent), then a real turn (claude-haiku-5-5 streamed, wa's own system prompt with no Claude Code
+  # prefix, one tool, the cache breakpoints, round 2 replaying the tool result) whose every request carries NOT
+  # ONE subscription header, then the two named refusals answered in ONE request each, then the day book's
+  # cache tokens and dollars and a daily ceiling that refuses the next turn while the running one finished.
+  # Scratch homes and a local stub: nothing leaves the machine and no key is real.
+  WA_BIN="$bin" check anthropic-api-key python3 scripts/test-anthropic-api-key.py
   # THE RUN BLOCK AS THE OPERATOR READS IT (change/tui-run-block): the script streams while the
   # fixture sends the code argument in paced deltas, the output is shown once (one compact result
   # row that a click opens and folds, one row per call), and the scrollbar is one bar while a call

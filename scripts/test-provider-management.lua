@@ -1,4 +1,6 @@
--- Synthetic operator contract: the one provider route (OpenCode Go), vault routing, no credential echo.
+-- Synthetic operator contract: the provider routes in order (OpenCode Go first, then the Claude subscription and
+-- the Anthropic API key), vault routing, no credential echo. The ORDER is the contract: OpenCode Go is the route a
+-- node comes up on, so it is first in the list whatever else is added beside it.
 local json=dofile('lua/vendor/json.lua')
 local paths=dofile('lua/core/paths.lua')
 local memory=dofile('lua/core/memory.lua');memory.setup()
@@ -23,11 +25,17 @@ local provider=dofile('lua/core/provider.lua')
 local manager=dofile('lua/core/provider_management.lua')
 check(manager.device==nil,'no device-login flow remains')
 local state=manager.state()
-check(#state.providers==2 and state.providers[1].id=='opencode-go' and state.providers[1].label=='OpenCode Go','OpenCode Go is the first management route')
+check(#state.providers==3 and state.providers[1].id=='opencode-go' and state.providers[1].label=='OpenCode Go','OpenCode Go is the first management route')
 -- The Claude subscription is the second, and it is reached only through the vault: this node vaults
 -- opencode-go by its own variable and has no global vault, so it says so instead of inventing a source.
 check(state.providers[2].id=='anthropic' and state.providers[2].label=='Anthropic (Claude subscription)'
   and state.providers[2].source=='no vault' and state.providers[2].configured==false,'the subscription route needs wa-vault')
+-- The API-KEY route comes third and is a DIFFERENT credential from the subscription above it: on a node with no
+-- global vault it falls back to its own environment variable, and this fixture sets none, so it is unconfigured
+-- rather than borrowing another provider's key.
+check(state.providers[3].id=='anthropic-api' and state.providers[3].label=='Anthropic (API key)'
+  and state.providers[3].source=='legacy environment' and state.providers[3].configured==false
+  and state.providers[3].enabled==true,'the api-key route is third, from its own environment, and unconfigured here')
 check(state.providers[1].source=='vault','truthful source')
 check(state.providers[1].generation==generation and state.providers[1].entitlement=='unknown','presence not entitlement')
 local scoped=manager.state('fixture-owner')
@@ -53,5 +61,5 @@ provider.pin()
 local response=pcall(provider.complete_with,'deepseek-v4.1-flash',{{role='user',content='synthetic fixture'}},{},true,{})
 provider.unpin()
 check(not response and upstream_calls==1,'monthly 429 is visible with no fallback/retry')
-check(#manager.state().providers==2 and provider.active().id=='opencode-go','management remains usable after monthly429 without wrong-provider side effect')
+check(#manager.state().providers==3 and provider.active().id=='opencode-go','management remains usable after monthly429 without wrong-provider side effect')
 print(string.format('provider management: %d checks, 0 skips, 0 paid calls',checks))

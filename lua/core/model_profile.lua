@@ -59,6 +59,12 @@ M.DEFAULT_TRANSPORTS = {
   -- The Claude subscription: the Messages API takes native tool_use calls, so the model acts through
   -- the same one run() tool (lua/core/adapters/anthropic_messages.lua folds it onto that protocol).
   ["anthropic"] = M.TOOL_CALL,
+  -- AN ANTHROPIC API KEY (mission anthropic-api-is-a-provider): the same Messages API and the same native
+  -- tool_use calls as the subscription above, over a different credential - and NOT the subscription's
+  -- session shape. Written from the protocol both routes share; a measured profile from
+  -- `wa conform claude-haiku-5-5` replaces this row the day the operator runs it, which is the rule this
+  -- table exists for: a new provider refuses until someone writes a row or measures one.
+  ["anthropic-api"] = M.TOOL_CALL,
 }
 
 -- The transport this provider uses when no measured profile exists, or nil when nobody decided.

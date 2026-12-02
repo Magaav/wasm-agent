@@ -13,6 +13,7 @@ Two listeners, two audiences:
 
   proxy  (WA_VAULT_PROXY_PORT, default 8810) - the node's side. Fixed routes to fixed upstreams:
          /opencode-go/v1/<path>         -> https://opencode.ai/zen/go/v1/<path>   (API key)
+         /anthropic-api/v1/<path>       -> https://api.anthropic.com/v1/<path>  (API key, x-api-key, raw)
          /status                        -> which providers are configured/enabled; no values
          /login/opencode-go             -> the CLI's `/login`: store/replace the opencode-go key
                                            (keys/opencode-go.key). Write-only, like the admin API: a
@@ -61,7 +62,9 @@ STORE_PATH = os.path.join(DATA_DIR, "vault.json")
 # API keys are files: `<provider>.key`, one line, mode 600, in a directory only this process opens.
 # vault.json keeps what may be said about a key (when, enabled, generation) and never the key itself.
 KEYS_DIR = os.path.join(DATA_DIR, "keys")
-KEY_PROVIDERS = ("opencode-go",)
+# Every provider whose credential is a key FILE this process owns. `anthropic-api` is a paid route: the
+# key is a balance, so it is a key like opencode-go's and nothing like the OAuth account above it.
+KEY_PROVIDERS = ("opencode-go", "anthropic-api")
 
 # --- Anthropic: a Claude subscription (Pro/Max) over OAuth ------------------------------------------
 #
@@ -79,6 +82,10 @@ ANTHROPIC_SCOPES = ("org:create_api_key user:profile user:inference user:session
 ANTHROPIC_BASE = "https://api.anthropic.com"
 # pi stores `expires` five minutes before the server's own expiry (:136, :274); refreshed when that passes.
 ANTHROPIC_EXPIRY_MARGIN_MS = 5 * 60 * 1000
+# The Messages API version an API-KEY request carries (platform.claude.com/docs/en/api/versioning, read
+# 02/12). The vault sets it on this route, so the one header a paid request must have cannot be forgotten by
+# the caller; a node that already sends it gets this same value, replaced rather than duplicated.
+ANTHROPIC_VERSION = "2023-06-01"
 # An authorize URL is good for this long; a code pasted after it is refused and the person starts again.
 ANTHROPIC_PENDING_MS = 30 * 60 * 1000
 _anthropic_pending = {}             # state -> {"verifier", "at"}: in memory only, a restart drops them
@@ -92,7 +99,7 @@ BIND = os.environ.get("WA_VAULT_BIND", "0.0.0.0")
 ADMIN_BIND = os.environ.get("WA_VAULT_ADMIN_BIND", BIND)
 UPSTREAM_TIMEOUT = float(os.environ.get("WA_VAULT_UPSTREAM_TIMEOUT", "3600"))
 
-PROVIDERS = ("opencode-go", "anthropic")
+PROVIDERS = ("opencode-go", "anthropic", "anthropic-api")
 
 # Headers never forwarded upstream: hop-by-hop, the node's own credential and identity, and anything
 # that could steer the request to another host.
@@ -612,17 +619,28 @@ class VaultError(Exception):
         self.status, self.code, self.message = status, code, message
 
 
-def set_opencode_key(key, first_only=False, expected=None, operation=None, door=False):
-    """Store the key in opencode-go.key. `door` is the node-side `/login` (a person pasting in `wa chat`):
-    it may replace a key and turns the provider on; the admin API keeps its generation check."""
+def trim_key(key):
+    """The key as a header may carry it. A pasted or piped value ends in a newline nearly always, and a
+    header value cannot hold one: ASCII whitespace at BOTH ends is removed here, once, at the only door a
+    key enters this process. Whitespace INSIDE a key is refused by `valid_key`, by name - a key with a
+    space in the middle is not a key that lost its newline, it is the wrong value."""
+    return key.strip(" \t\r\n\v\f") if isinstance(key, str) else key
+
+
+def set_provider_key(provider, key, first_only=False, expected=None, operation=None, door=False):
+    """Store `key` in <provider>.key. `door` is the node-side `/login` (a person pasting in `wa chat`): it
+    may replace a key and turns the provider on; the admin API keeps its generation check."""
+    if provider not in KEY_PROVIDERS:
+        raise VaultError(404, "vault_no_route", "no key file for " + str(provider))
+    key = trim_key(key)
     if not valid_key(key):
         raise VaultError(400, "bad_key", "paste the key on its own, one line")
 
     def put(store):
-        previous = entry(store, "opencode-go")
-        if first_only and configured(store, "opencode-go"):
-            raise VaultError(409, "vault_key_exists", "wa-vault already holds an opencode-go key - replace it on the vault page")
-        generation = previous.get("generation", "legacy" if configured(store, "opencode-go") else "absent")
+        previous = entry(store, provider)
+        if first_only and configured(store, provider):
+            raise VaultError(409, "vault_key_exists", "wa-vault already holds a " + provider + " key - replace it on the vault page")
+        generation = previous.get("generation", "legacy" if configured(store, provider) else "absent")
         if not first_only and not door:
             try:
                 valid_operation = isinstance(operation, str) and str(uuid.UUID(operation)) == operation and uuid.UUID(operation).version == 4
@@ -632,12 +650,18 @@ def set_opencode_key(key, first_only=False, expected=None, operation=None, door=
                 raise VaultError(400, "bad_operation", "a canonical opaque UUIDv4 operation id is required")
             if expected != generation:
                 raise VaultError(409, "vault_stale_generation", "credential changed; reconcile status before a new explicit save")
-        write_key("opencode-go", key)
-        store["opencode-go"] = {"set_at": now_ms(),
+        write_key(provider, key)
+        store[provider] = {"set_at": now_ms(),
             "enabled": True if door else previous.get("enabled", True), "generation": str(uuid.uuid4()),
             "operation": operation or str(uuid.uuid4())}
     update_store(put)
-    log("opencode-go key stored in its key file" + (" (from wa chat)" if door else ""))
+    log(provider + " key stored in its key file" + (" (from wa chat)" if door else ""))
+
+
+def set_opencode_key(key, first_only=False, expected=None, operation=None, door=False):
+    """opencode-go's key, through the one writer every key provider shares."""
+    return set_provider_key("opencode-go", key, first_only=first_only, expected=expected,
+                            operation=operation, door=door)
 
 
 # --- Anthropic subscription accounts --------------------------------------------------------------
@@ -889,6 +913,11 @@ def route(path):
         return OPENCODE_BASE + parsed.path[len("/opencode-go/v1"):] + query, "opencode-go"
     if parsed.path.startswith("/anthropic/v1/"):
         return ANTHROPIC_BASE + parsed.path[len("/anthropic"):] + query, "anthropic"
+    # THE PAID ROUTE (mission anthropic-api-is-a-provider): the same upstream as the subscription, a
+    # different credential - a key in x-api-key - and therefore a different path, so the two can never be
+    # confused for one another by a client that pastes the wrong base URL.
+    if parsed.path.startswith("/anthropic-api/v1/"):
+        return ANTHROPIC_BASE + parsed.path[len("/anthropic-api"):] + query, "anthropic-api"
     return None
 
 
@@ -974,6 +1003,17 @@ class ProxyHandler(Handler):
                 # Check and mutation share _store_lock.
                 set_opencode_key(payload.get("key") if isinstance(payload, dict) else None, door=True)
                 return self.send_json(200, {"providers": public_status(read_store())})
+            if self.path == "/login/anthropic-api":
+                try:
+                    payload = json.loads(body) if body else {}
+                except ValueError:
+                    raise VaultError(400, "bad_json", "the body is not JSON")
+                # The same door, the same named risk, and the same promise as opencode-go's: a person pasting
+                # in `wa chat` may place or replace the key and turn the provider on, the key is trimmed once
+                # on the way in (a pasted value ends in a newline nearly always and a header cannot carry
+                # one), and no answer here ever carries a value.
+                set_provider_key("anthropic-api", payload.get("key") if isinstance(payload, dict) else None, door=True)
+                return self.send_json(200, {"providers": public_status(read_store())})
             if self.path in ("/login/anthropic/start", "/login/anthropic/finish", "/login/anthropic/use"):
                 try:
                     payload = json.loads(body) if body else {}
@@ -1013,6 +1053,26 @@ class ProxyHandler(Handler):
             if provider == "anthropic":
                 account, access = anthropic_credential(store)
                 headers["Authorization"] = "Bearer " + access
+            elif provider == "anthropic-api":
+                # A KEY, NOT A SESSION. DROP_REQUEST already removed the node's authorization and x-api-key
+                # headers, so nothing the caller sent can travel with this request; the credential is the one
+                # this process holds, in the one header Anthropic takes it in (no scheme, no Bearer).
+                if not configured(store, provider):
+                    raise VaultError(401, "vault_credential_absent",
+                                     "wa-vault holds no anthropic-api key - paste it with /login in wa chat")
+                if not enabled(store, provider):
+                    raise VaultError(403, "vault_provider_disabled", "anthropic-api is disabled on the vault page")
+                # A SUBSCRIPTION HEADER ON THIS ROUTE IS A BUG, NOT A TASTE: the betas, the claude-cli user
+                # agent and the x-app identity belong to an OAuth session, and an api key that carries them is
+                # spending a balance while claiming to be that client. Refused by name, before anything is sent.
+                for name in headers:
+                    if name.lower() == "anthropic-beta":
+                        raise VaultError(400, "vault_subscription_header",
+                                         "an API-key route does not carry anthropic-beta; the request was not sent")
+                headers["x-api-key"] = read_key(provider)
+                for name in [name for name in headers if name.lower() == "anthropic-version"]:
+                    del headers[name]
+                headers["anthropic-version"] = ANTHROPIC_VERSION
             else:
                 if not configured(store, provider):
                     raise VaultError(401, "vault_credential_absent",
@@ -1275,6 +1335,18 @@ class AdminHandler(Handler):
                 return self.send_json(200, release_backup(named))
             if path == "/api/opencode-go/key" and method == "POST":
                 set_opencode_key(payload.get("key"), expected=payload.get("expected_generation"), operation=payload.get("operation"))
+            elif path == "/api/anthropic-api/key" and method == "POST":
+                set_provider_key("anthropic-api", payload.get("key"), expected=payload.get("expected_generation"),
+                                 operation=payload.get("operation"))
+            elif path == "/api/anthropic-api/key" and method == "DELETE":
+                def remove_anthropic_api(store):
+                    current = public_status(store)["anthropic-api"]["generation"]
+                    if payload.get("expected_generation") != current:
+                        raise VaultError(409, "vault_stale_generation", "credential changed; read status")
+                    delete_key("anthropic-api")
+                    store["anthropic-api"] = {"generation": str(uuid.uuid4()), "enabled": False}
+                update_store(remove_anthropic_api)
+                log("anthropic-api key removed")
             elif path == "/api/opencode-go/key" and method == "DELETE":
                 def remove_go(store):
                     current = public_status(store)["opencode-go"]["generation"]
@@ -1311,9 +1383,15 @@ def test_provider(provider):
         store = read_store()
         if not configured(store, provider):
             return {"ok": False, "detail": "no key stored"}
-        status, body = http_request("GET", OPENCODE_BASE + "/models", {
-            "Authorization": "Bearer " + read_key(provider), "Accept": "application/json",
-            "User-Agent": "wasm-agent/0.1 wa-vault"})
+        if provider == "anthropic-api":
+            # One cheap call with the same two headers the route sends: the version and the key.
+            status, body = http_request("GET", ANTHROPIC_BASE + "/v1/models", {
+                "x-api-key": read_key(provider), "anthropic-version": ANTHROPIC_VERSION,
+                "Accept": "application/json"})
+        else:
+            status, body = http_request("GET", OPENCODE_BASE + "/models", {
+                "Authorization": "Bearer " + read_key(provider), "Accept": "application/json",
+                "User-Agent": "wasm-agent/0.1 wa-vault"})
         detail = "HTTP %d" % status
         if status == 200:
             try:

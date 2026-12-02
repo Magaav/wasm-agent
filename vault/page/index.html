@@ -65,6 +65,24 @@
       <div class="note" id="ocg-note"></div>
     </section>
 
+    <section id="anthropic-api" hidden>
+      <div class="head">
+        <h2>Anthropic (API key)</h2>
+        <span class="state" id="aapi-state">…</span>
+      </div>
+      <p class="note">A paid balance, not a subscription: every request the agent makes on this route is billed per token, and the node's own <code>/stats</code> and daily ceiling read the price file.</p>
+      <form class="row" id="aapi-form">
+        <input id="aapi-key" type="password" autocomplete="off" spellcheck="false" placeholder="paste the API key" />
+        <button class="primary" type="submit">Save</button>
+        <button id="aapi-cancel" type="button">Cancel entry</button>
+      </form>
+      <div class="row">
+        <button id="aapi-remove" type="button">Remove</button>
+        <label class="toggle"><input id="aapi-enabled" type="checkbox" /> enabled</label>
+      </div>
+      <div class="note" id="aapi-note"></div>
+    </section>
+
     <section id="release-signing" hidden>
       <div class="head">
         <h2>Release signing key</h2>
