@@ -45,7 +45,10 @@
 # watchdog, no real node, and nothing outside the temp tree is read or written.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-WORK="$(mktemp -d /tmp/wa-onecommit-XXXXXX)"
+# THE SCRATCH ROOT IS THE RUNNER'S, NOT A LITERAL /tmp (precheck row tmp-cleanliness, 18:39Z: it was red twice
+# here and green on main exactly because of this line). The runner exports TMPDIR (scripts/fast.sh: mkdir -p
+# "$work/tmp"; TMPDIR="$work/tmp") and every sibling row roots its work there.
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/wa-onecommit-XXXXXX")" || { echo "REFUSED one-commit: no scratch directory under ${TMPDIR:-/tmp}" >&2; exit 2; }
 # THE PIDS THIS TEST STARTS, and only those: the stub node is killed by the pid the stub watchdog recorded, never
 # by a name pattern (a pkill here once took down a runner's own watcher, 21/11).
 PIDS="$WORK/pids"
