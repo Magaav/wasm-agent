@@ -128,7 +128,16 @@ FAST
 run_ship() {
   local dir=$1 hroot=$2
   mkdir -p "$hroot"
-  ( cd "$dir" && WA_MAIN_HEALTH_ROOT="$hroot" WA_MAIN_HEALTH="$hroot/record.json" \
+  # WHAT "MAIN" MEANS HERE IS THE FIXTURE'S OWN origin/main, NEVER THE CALLER'S (Fable 02/12 17:44Z). MEASURED in the
+  # stack's proof: the prover exports WA_SHIP_BASE=<the real main sha> for its own ship check, this row inherited it and
+  # ship-check then looked for health's verdict on a commit this fixture never had - "no health verdict for 075a9be:
+  # re-running them on 075a9be ... cannot make a worktree", on a row that passed by hand. The rest of the ship's own
+  # environment is the caller's too: WA_SHIP_RESULT/WA_SHIP_FAILED/WA_SHIP_PHASES are the CALLER's files and this row
+  # must not write into them. Its base and its health record are both the fixture's (the scratch it was given).
+  ( cd "$dir" && env -u WA_SHIP_RESULT -u WA_SHIP_FAILED -u WA_SHIP_PHASES -u WA_SHIP_DIFF_BASE \
+      -u WA_MISSIONS_ROOT -u WA_FAST_FAILED_DIR -u WA_PROOF_RECORDS \
+      WA_SHIP_BASE=origin/main \
+      WA_MAIN_HEALTH_ROOT="$hroot" WA_MAIN_HEALTH="$hroot/record.json" \
       WASM_AGENT_LUA_ROOT="$dir" \
       timeout 300 bash scripts/ship-check.sh ) > "$work/out" 2>&1
   printf '%s' "$?"

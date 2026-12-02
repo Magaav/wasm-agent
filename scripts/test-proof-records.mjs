@@ -33,6 +33,12 @@ const ENV = {...process.env, WA_LANDING_QUEUE_LEDGER: LEDGER, WA_LANDING_FIXTURE
   WA_PROVE_SLOTS: '2', WA_LANDING_STATIC_DOOR: '0'};
 for (const name of ['WASM_AGENT_SESSION_ID', 'WA_SESSION_ID', 'WA_LANDING_QUEUE_DIR', 'WA_PROOF_RECORDS',
   'WASM_AGENT_IN_TURN', 'WASM_AGENT_PROVENANCE', 'WASM_AGENT_DB']) delete ENV[name];
+// THE CALLER'S SHIP IS NOT THIS ROW'S (Fable 02/12 17:44Z, and measured on scripts/test-base-verdict.sh in the same
+// proof): a prover exports WA_SHIP_BASE/WA_SHIP_RESULT/WA_SHIP_FAILED/WA_SHIP_PHASES for its own ship check, and this
+// row's stub ship writes whichever of them it is handed - inheriting them would aim the fixture's run at the CALLER's
+// files. Whatever spawns the stub must set what it wants it to see; nothing here reads the operator's tree.
+for (const name of ['WA_SHIP_BASE', 'WA_SHIP_DIFF_BASE', 'WA_SHIP_RESULT', 'WA_SHIP_FAILED', 'WA_SHIP_PHASES',
+  'WA_MISSIONS_ROOT', 'WA_FAST_FAILED_DIR']) delete ENV[name];
 
 let passed = 0;
 function check(name, condition, detail = '') {
