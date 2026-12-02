@@ -50,7 +50,9 @@ check() { check_now "$@"; }
 # Run inside fast.sh, the runner's own row filter (WA_FAST_CHECKS: the checks a ship's diff reaches) is in this
 # environment, and check_now returned 0 for every case here because none is on that list - measured on #217:
 # "says-skip: recorded '', expected 'skip'", red in fast and green by hand.
-unset WA_FAST_CHECKS
+# WA_FAST_CHECK_SELECTION is its sibling since 02/12 (the checks that are rows, scripts/lib/fast-rows.sh): a
+# selected name here would make every case return early for the same reason, so it goes with it.
+unset WA_FAST_CHECKS WA_FAST_CHECK_SELECTION
 declare -F wa_fast_keep_row >/dev/null || wa_fast_keep_row() { return 1; }
 
 # THE EVIDENCE A FAILING ROW LEAVES BEHIND (23/11). Two /undo pty rows failed in every fast.sh run and
