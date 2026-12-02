@@ -369,7 +369,11 @@ const QUEUE_CODE = ['scripts/landing-queue.mjs', 'scripts/parse-check.mjs', 'scr
   'scripts/lib/ship-select.mjs', 'scripts/lib/deploy-gate.mjs', 'scripts/lib/landing-baseline.mjs',
   // door-slots.mjs is the door proof's code (imported): a snapshot without it could not start, and a change to it is
   // a change to the queue's rules (caught by test-landing-queue's re-exec row, 01/12).
-  'scripts/lib/door-slots.mjs'];
+  'scripts/lib/door-slots.mjs',
+  // proof-records.mjs is IMPORTED by this file (the queue judges the proof record's windows and rows), so a snapshot
+  // without it cannot start: measured 02/12 in stack-3b, the re-exec case of the lane row died with MODULE_NOT_FOUND
+  // proof-records.mjs. A change to it is a change to the queue's rules, exactly as door-slots.mjs and parse-check.mjs.
+  'scripts/lib/proof-records.mjs'];
 // sqlite-open.mjs is imported by the queue's code: a snapshot without it could not start (re-exec would die).
 const QUEUE_CODE_EXTRA = ['scripts/gate-lane.mjs', 'scripts/queue.mjs', 'scripts/lib/sqlite-open.mjs', 'scripts/no-progress-watchdog.sh'];
 const SELF_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
