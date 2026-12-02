@@ -183,6 +183,30 @@ async function refusedLanding() {
     rides2.status === 75 && /push_range_foreign/.test(rides2.stdout + rides2.stderr) && new RegExp(`the queue's merge for #${aId}`).test(rides2.stdout + rides2.stderr), rides2.stdout + rides2.stderr);
   check('...and origin/main still does not contain it',
     spawnSync('git', ['-C', CANONICAL, 'merge-base', '--is-ancestor', reworded, git(ORIGIN, 'rev-parse', 'refs/heads/main').trim()]).status === 1);
+  // THE FACT OUTLIVES THE ROW IT NAMES (Fable 02/12, amendment 16:45:39Z): the log records a merge for a queue id that is
+  // not in the queue table at all (pruned, or deleted by hand). Read with the inner join this was no longer a fact and the
+  // merge rode along; a missing row is not a landing, and nobody will ever undo the record of it.
+  git(CANONICAL, 'checkout', '-q', '-b', 'change/orphan-move', 'main');
+  fs.writeFileSync(path.join(CANONICAL, 'docs/orphan-move.md'), '# orphan move\n');
+  git(CANONICAL, 'add', '-A');
+  git(CANONICAL, 'commit', '-q', '-m', 'change/orphan-move: a change');
+  git(CANONICAL, 'checkout', '-q', '-b', 'change/orphan-row', 'main');
+  git(CANONICAL, 'merge', '-q', '--no-ff', '-m', 'tidy docs', 'change/orphan-move');
+  git(CANONICAL, 'checkout', '-q', 'main');
+  const orphan = git(CANONICAL, 'rev-parse', 'change/orphan-row').trim();
+  const goneId = 640000;
+  const gdb = new DatabaseSync(path.join(CANONICAL, '.git', 'wa-landing-queue', 'queue.sqlite'));
+  gdb.prepare("INSERT INTO log(at, queue_id, action, detail) VALUES (?, ?, 'merged', ?)").run(Math.floor(Date.now() / 1000), goneId, orphan);
+  const rowGone = gdb.prepare('SELECT COUNT(*) AS n FROM queue WHERE id=?').get(goneId);
+  gdb.close();
+  check('the fixture records the merge for a queue id that has no row', Number(rowGone.n) === 0, JSON.stringify(rowGone));
+  const gone = q(['land', '--branch', 'change/orphan-row', '--owner', SESSION, '--checks', 'echo fixture-checks-ran']);
+  check('a recorded merge whose queue row is gone is still refused, by the fact',
+    gone.status === 75 && /push_range_foreign/.test(gone.stdout + gone.stderr) && new RegExp(`the queue's merge for #${goneId}`).test(gone.stdout + gone.stderr), gone.stdout + gone.stderr);
+  check('...and it is named as a row that is gone, not as a landing',
+    /whose row is gone/.test(gone.stdout + gone.stderr), gone.stdout + gone.stderr);
+  check('...and origin/main does not contain it',
+    spawnSync('git', ['-C', CANONICAL, 'merge-base', '--is-ancestor', orphan, git(ORIGIN, 'rev-parse', 'refs/heads/main').trim()]).status === 1);
 }
 
 // A BRANCH'S OWN MERGE OF ORIGIN/MAIN IS NOT A LANDING MERGE, WHATEVER IT IS CALLED (Fable 02/12; red before the fix).

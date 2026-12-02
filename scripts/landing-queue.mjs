@@ -2504,12 +2504,15 @@ async function commandLand(options) {
     // subject and every landing of that branch was refused push_range_foreign; it landed by hand after a rewrite on a
     // copy). The queue's log cannot be written by a branch, so it is the only witness of a merge whose landing did not
     // land. A branch's own merge of origin/main is never in that log, so it is never read as one.
+    // ...and the fact is read with a LEFT JOIN (Fable 02/12, 16:45:39Z): the record is the log's, so it outlives the row
+    // it names. A recorded merge whose queue row was pruned or removed by hand is still the merge of a row whose landing
+    // did not land - a missing row is not a landing, and it is the case where nobody would ever undo the record.
     const inRange = gitOk(canonical, ['log', '--format=%H %s', `${upstream}..${merged}`]).trim().split('\n').filter(Boolean)
       .map(entry => { const [sha, ...rest] = entry.split(' '); return {sha, subject: rest.join(' ')}; });
-    const unlanded = sha => db.prepare("SELECT log.queue_id AS id, queue.state AS state FROM log JOIN queue ON queue.id = log.queue_id WHERE log.action='merged' AND log.detail=? AND log.queue_id<>? AND queue.state<>'landed' LIMIT 1").get(sha, id);
+    const unlanded = sha => db.prepare("SELECT log.queue_id AS id, queue.state AS state FROM log LEFT JOIN queue ON queue.id = log.queue_id WHERE log.action='merged' AND log.detail=? AND log.queue_id<>? AND (queue.state IS NULL OR queue.state<>'landed') LIMIT 1").get(sha, id);
     const foreign = inRange.filter(commit => !ours.has(commit.sha) && commit.sha !== merged).flatMap(commit => {
       const fact = unlanded(commit.sha);
-      return fact ? [`${commit.sha} (the queue's merge for #${fact.id}, which ended ${fact.state}) ${commit.subject}`] : [];
+      return fact ? [`${commit.sha} (the queue's merge for #${fact.id}, ${fact.state ? `which ended ${fact.state}` : 'whose row is gone'}) ${commit.subject}`] : [];
     });
     if (remoteNow !== upstream || !ownOnly || foreign.length) {
       const why = remoteNow !== upstream
