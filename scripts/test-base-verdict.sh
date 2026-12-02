@@ -21,6 +21,13 @@
 #      still main's own.
 set -uo pipefail
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+# GIT'S REDIRECT IS NOT THIS ROW'S (measured 02/12 in stack-3b, and the incident scripts/lib/git-env.sh was written for):
+# a suite started from a git hook exports GIT_DIR/GIT_WORK_TREE to every child, so the fixture repositories below resolved
+# to the OUTER checkout instead of their own scratch directory: ship-check read its base as the suite's origin/main
+# (075a9be5), the health record's sha no longer matched, and this row failed with "no health verdict ... cannot make a
+# worktree of 075a9be" while it passed by hand. Every git command in this file runs after the clear.
+. "$ROOT/scripts/lib/git-env.sh"
+wa_git_isolate
 . "$ROOT/scripts/lib/main-red-attribution.sh"
 . "$ROOT/scripts/lib/base-verdict.sh"
 work=$(mktemp -d "${TMPDIR:-/tmp}/wa-base-verdict-XXXXXX") || { echo 'base-verdict: no scratch directory' >&2; exit 1; }

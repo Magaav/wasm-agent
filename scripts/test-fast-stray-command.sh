@@ -14,12 +14,21 @@
 set -uo pipefail
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$ROOT" || exit 2
-SCRATCH="${WA_TEST_ROOT:-$(dirname "$ROOT")/.wa-test-fast-stray-$$}"
-rm -rf "$SCRATCH"; mkdir -p "$SCRATCH/work" "$SCRATCH/home/.wasm-agent" || exit 2
+# THIS ROW OWNS A DIRECTORY THE RUNNER GAVE IT, NEVER THE ROOT ITSELF (Fable 02/12 17:06Z, the same rule every row
+# follows since three-flakies-at-the-source): WA_TEST_ROOT is ONE directory shared by every row of a run, so removing that
+# root deletes the scratch of the rows running beside this one - which scripts/test-tmp-cleanliness.mjs forbids by name.
+. "$ROOT/scripts/lib/scratch-home.sh"
+WA_ROOT="${WA_TEST_ROOT:-$(wa_scratch_root fast-stray-command)}" || exit 2
+SCRATCH="$(wa_test_workdir "$WA_ROOT" fast-stray-command)" || exit 2
+mkdir -p "$SCRATCH/work" "$SCRATCH/home/.wasm-agent" || exit 2
 cleanup() { local s=$?; set +e; rm -rf "$SCRATCH"; exit $s; }
 trap cleanup EXIT
-. "$ROOT/scripts/lib/scratch-home.sh"
 wa_scratch_home_guard "$SCRATCH/home" || exit 2
+# THE NESTED check_now() CALLS BELOW ARE THIS ROW'S TOO (scripts/fast.sh: row_rows="${WA_TEST_ROOT:-$work/rows}/$name"):
+# without this they would make one directory per case directly in the runner's SHARED root, which belongs to the run and
+# not to this row. Pointed at this row's own scratch, the cleanup above removes them.
+export WA_TEST_ROOT="$SCRATCH/row-roots"
+mkdir -p "$WA_TEST_ROOT" || exit 2
 fail() { echo "FAIL test-fast-stray-command: $*" >&2; exit 1; }
 
 function_body() { # <name> -> the shipped function
