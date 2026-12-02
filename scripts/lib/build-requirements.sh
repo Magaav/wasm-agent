@@ -31,7 +31,12 @@
 # applied and is not is worse than no record at all.
 # The allow-list, in one place, as data: every entry a build may read from the record. A name is added
 # here with the face that consumes it, never read ad hoc at the point of use.
-WA_BUILD_ENV_KEYS="WA_BUILD_PATH WA_BUILD_PROVISION WA_BUILD_ZIG WASI_SDK_PATH WA_BUILD_CARGO_TARGET CARGO_BUILD_JOBS CARGO_INCREMENTAL CARGO_PROFILE_RELEASE_OPT_LEVEL WA_UPGRADE_IDLE_POLL"
+# WASM_AGENT_BUILD_CAP_GB is here because it is a MACHINE setting, not a session one (amendment 02/12 12:51Z):
+# the operator raised this node to 60 G with `systemctl --user set-environment`, which a reboot loses, and the
+# node then silently built to 30 G again. The record is the durable form of exactly that setting; the face that
+# consumes it is scripts/lib/build-target.sh::wa_build_cap_bytes (and rust/wa-capabilities disk.rs), and an
+# explicit WASM_AGENT_BUILD_CAP_BYTES still wins over it because bytes are the more specific answer.
+WA_BUILD_ENV_KEYS="WA_BUILD_PATH WA_BUILD_PROVISION WA_BUILD_ZIG WASI_SDK_PATH WA_BUILD_CARGO_TARGET CARGO_BUILD_JOBS CARGO_INCREMENTAL CARGO_PROFILE_RELEASE_OPT_LEVEL WA_UPGRADE_IDLE_POLL WASM_AGENT_BUILD_CAP_GB"
 
 # What each entry means and, when it is missing or unusable, the ONE line that fixes it.
 wa_build_env_help() { # <key> -> "meaning<TAB>fix"
@@ -41,6 +46,7 @@ wa_build_env_help() { # <key> -> "meaning<TAB>fix"
     WA_BUILD_ZIG) printf 'the zig binary a cross build links with\tset WA_BUILD_ZIG=/path/to/zig (scripts/provision-publish-toolchain.sh installs a pinned one)' ;;
     WASI_SDK_PATH) printf 'the wasi-sdk whose sysroot the components build against\tset WASI_SDK_PATH=/opt/wasi-sdk-24' ;;
     WA_BUILD_CARGO_TARGET) printf 'the target-directory policy a build uses: oneroot is the default (docs/ONEROOT.md)\tset WA_BUILD_CARGO_TARGET=oneroot, or leave it unset for the default' ;;
+    WASM_AGENT_BUILD_CAP_GB) printf 'the build space this node may use, in GB (default 30)\tset WASM_AGENT_BUILD_CAP_GB=60 on a node with room, so a reboot does not put it back to 30' ;;
     *) printf 'unknown build.env key\tremove it: only WA_BUILD_ENV_KEYS are read' ;;
   esac
 }

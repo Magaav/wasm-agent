@@ -37,6 +37,16 @@ wa_health_row_state() {
   if [ "$sha" != "$hsha" ]; then
     case "$sha" in "$hsha"*) ;; *) case "$hsha" in "$sha"*) ;; *) printf unknown; return 0 ;; esac ;; esac
   fi
+  # A RECORD THAT IS NOT A JUDGEMENT ANSWERS NOTHING (mission health-verdict-has-one-owner, 02/12; found by the
+  # stack-3b run of tip daca54b8c). scripts/main-health.sh writes `verdict: "not judged"` with its reason when a run
+  # was stopped, lost its binary or saw more reds than a landing can make - and its `failed` rows are then the
+  # MACHINE's, while every other row was never looked at. Read through the old rule below, a not-judged record would
+  # make a prove call its own red rows "already red on main" (the bug preflight.sh had) and call every unlisted row
+  # GREEN. Neither is a fact, so: unknown, and the caller keeps its own answer.
+  #
+  # THIS IS THE LINE EVERY-PROOF'S READER ENDS AT: scripts/lib/base-verdict.sh:wa_base_verdict asks
+  # wa_health_row_state last, so health's record is read here and nowhere else.
+  if [ "$(jq -r '.verdict // ""' "$json" 2>/dev/null)" = "not judged" ]; then printf unknown; return 0; fi
   # A GREEN RECORD NAMES NO ROWS: `ok: true` is every row green on that commit.
   if [ "$(jq -r '.ok // false' "$json" 2>/dev/null)" = true ]; then printf green; return 0; fi
   rows=$(jq -r '.failed[]?.row' "$json" 2>/dev/null) || { printf unknown; return 0; }

@@ -2,6 +2,9 @@
 # "main is green" as a RECORDED FACT: run the full fast path once on main's own tip and write the verdict down.
 #
 #   bash scripts/main-health.sh [--repo <checkout>] [--out <file>] [--keep]
+#   bash scripts/main-health.sh --line [--record <file>] [--behind <n>] [--max-age <seconds>]
+#       (the AGE of the last real verdict, and how far behind the tip it is: what scripts/health-line.sh and
+#        ~/Work/missions/status.sh print. Read-only, one line, RED past N landings or an hour.)
 #
 # WHY THIS EXISTS (21/11). Main was red from bfad4f8f on `lua5.4 scripts/gen-refusal-codes.lua --check` and
 # nothing said so: land243 and land244 were green (their narrowed gates never ran the row), land245 was the
@@ -10,14 +13,25 @@
 # against a main nobody had measured. So after every landing this runs the whole fast path against the tip
 # that landing produced, at low priority and under the suite lock, and writes:
 #
-#   ~/Work/missions/main-health.json  {sha, ok, failed:[{row, first_lines}], seconds, at, ...}
+#   ~/Work/missions/main-health.json  {sha, verdict, ok, failed:[{row, first_lines}], seconds, at, ...}
+#
+# ONE RECORD, ONE WRITER (mission health-verdict-has-one-owner, 02/12). This file is the ONLY writer of that
+# record: the guard (scripts/preflight.sh) reads it, the status line reads it, and the run that happens BESIDE
+# a landing (scripts/factory-health.sh) points its measurement AT THIS PATH - it never diverts the verdict into
+# its own temp dir. MEASURED 02/12: factory-health passed `--out "$work/mh.json"`, so nothing had written the
+# shared record since 06:35 BRT while four landings went by and the guard read a stale file.
+#
+# `verdict` is the whole answer in one word: "green", "red" or "not judged" (with `reason`). A run that is
+# stopped, loses its binary, cannot finish or sees more reds than a landing can make writes "not judged" HERE,
+# in the same record - silence is the one thing this file may not say (02/12).
 #
 # The preflight and the landing then compare a red row with this file: a row that is red on main ALONE is
 # reported as MAIN RED and is not counted against the mission (scripts/preflight.sh). status.sh prints it on
 # its first line. Nothing here changes a tree: it reads main, builds a scratch worktree of it, runs the suite
 # there and deletes the worktree again.
 #
-# Exit: 0 green, 1 red, 2 refused (nothing was judged - and an unknown verdict is never written as green).
+# Exit: 0 green, 1 red, 2 refused / not judged (nothing was judged - and an unknown verdict is never written
+# as green). The record always says which, and why.
 #
 # Environment:
 #   WA_MAIN_HEALTH_REPO   the checkout whose `main` is measured (default $HOME/wasm-agent/checkout)
@@ -27,6 +41,8 @@
 #   WA_SUITE_LOCK         the suite lock (default <missions root>/.suite.lock)
 #   WA_MAIN_HEALTH_NICE   the priority (default 19: a health run never competes with a landing)
 #   WA_MAIN_HEALTH_KEEP=1 keep the scratch worktree (for reading a red row's own log)
+#   WA_HEALTH_ENV_MAX_REDS more red rows than this is "environment broken", not a verdict about main
+#                         (default 25): no per-row confirmation loop, `not judged` in the record
 set -uo pipefail
 # This script's own tree (the no-progress watchdog lives beside it; the tree it measures may not have it yet).
 here_mh="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -35,20 +51,87 @@ repo=${WA_MAIN_HEALTH_REPO:-$HOME/wasm-agent/checkout}
 out=${WA_MAIN_HEALTH_OUT:-}
 root=${WA_MAIN_HEALTH_ROOT:-$HOME/.wasm-agent/main-health}
 missions=${WA_MISSIONS_ROOT:-$HOME/Work/missions}
+env_max_reds=${WA_HEALTH_ENV_MAX_REDS:-25}
 lock=${WA_SUITE_LOCK:-$missions/.suite.lock}
 nice_level=${WA_MAIN_HEALTH_NICE:-19}
 keep=0
+line_mode=0 behind_max=2 age_max=3600
 while [ $# -gt 0 ]; do
   case $1 in
     --repo) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --repo needs a directory" >&2; exit 2; }; repo=$2; shift 2 ;;
     --out) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --out needs a file" >&2; exit 2; }; out=$2; shift 2 ;;
     --sha) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --sha needs a commit" >&2; exit 2; }; want_sha=$2; shift 2 ;;
     --keep) keep=1; shift ;;
+    --record) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --record needs a file" >&2; exit 2; }; out=$2; shift 2 ;;
+    --behind) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --behind needs a number" >&2; exit 2; }; behind_max=$2; shift 2 ;;
+    --max-age) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --max-age needs seconds" >&2; exit 2; }; age_max=$2; shift 2 ;;
+    --line) line_mode=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "main-health: refused(unknown_argument): $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 [ -n "$out" ] || out=$missions/main-health.json
+
+# ---- the line: how old the last REAL verdict is, and how far behind it is (Fable 02/12) ----------------
+#
+# WHY THIS LIVES HERE. MEASURED 02/12: the shared record was last written at 06:35 BRT (73f94e74) and four landings
+# went by while the status line said "main-health green" - true about a commit from hours earlier. A verdict without
+# its age and its distance is the same bug in one line, and the program that WRITES the record is the one that can
+# describe it (one record, one writer, one reader of the same shape).
+#   exit 0  a real verdict about a tip at most $behind_max landings and $age_max seconds old
+#   exit 1  RED: no record, a record that is not a verdict ("not judged"), or one too old / too far behind
+health_line() {
+  humans() { # <seconds> -> 12m / 2h10m
+    local s=$1
+    if [ "$s" -lt 3600 ]; then printf '%dm' "$((s / 60))"; return; fi
+    printf '%dh%02dm' "$((s / 3600))" "$(((s % 3600) / 60))"
+  }
+  command -v jq >/dev/null 2>&1 || { echo "RED health: jq is not on PATH, so the record cannot be read"; return 2; }
+  if [ ! -f "$out" ]; then
+    echo "RED health: no verdict recorded ($out) - the run beside a landing writes it"
+    return 1
+  fi
+  local sha verdict at reason rows at_s age age_ok behind behind_ok short where when line
+  sha=$(jq -r '.sha // ""' "$out" 2>/dev/null)
+  verdict=$(jq -r '.verdict // (if .ok then "green" else "red" end)' "$out" 2>/dev/null)
+  at=$(jq -r '.at // ""' "$out" 2>/dev/null)
+  reason=$(jq -r '.reason // ""' "$out" 2>/dev/null)
+  rows=$(jq -r '(.failed // []) | length' "$out" 2>/dev/null)
+  case "$sha" in ''|null) sha='' ;; esac
+  age='?'; age_ok=1
+  if [ -n "$at" ] && at_s=$(date -d "$at" +%s 2>/dev/null); then
+    age=$(( $(date +%s) - at_s ))
+    [ "$age" -le "$age_max" ] || age_ok=0
+  else
+    age_ok=0
+  fi
+  behind='?'; behind_ok=1
+  if [ -n "$sha" ] && command -v git >/dev/null 2>&1; then
+    behind=$(git -C "$repo" rev-list --count --first-parent "$sha..origin/main" 2>/dev/null)
+    [ -n "$behind" ] || behind=$(git -C "$repo" rev-list --count --first-parent "$sha..main" 2>/dev/null)
+    if [ -n "$behind" ]; then [ "$behind" -le "$behind_max" ] || behind_ok=0; else behind='?'; behind_ok=0; fi
+  else
+    behind_ok=0
+  fi
+  short=${sha:0:12}
+  where="$([ "$behind" = '?' ] && echo 'landings behind unknown' || echo "$behind landings behind")"
+  when="$([ "$age" = '?' ] && echo 'age unknown' || echo "$(humans "$age") old")"
+  if [ "$verdict" = "not judged" ]; then
+    echo "RED health: no real verdict - the last run (${short:-unknown tip}) was not judged (${reason:-no reason recorded}), $where, $when"
+    return 1
+  fi
+  if [ "$verdict" = "green" ]; then
+    line="health: last verdict ${short:-unknown tip} green, $where, $when"
+  else
+    line="health: last verdict ${short:-unknown tip} MAIN RED${rows:+ (${rows} row(s))}, $where, $when"
+  fi
+  # Two landings is where a verdict stops being about the tip anyone is landing on; an hour is where a run that
+  # takes ~20 minutes should have happened again. Past either, the line is RED.
+  if [ "$behind_ok" = 1 ] && [ "$age_ok" = 1 ]; then echo "$line"; return 0; fi
+  case "$line" in RED\ *) echo "$line" ;; *) echo "RED $line" ;; esac
+  return 1
+}
+if [ "$line_mode" = 1 ]; then health_line; exit $?; fi
 
 # THE TEMP FLOOR, BEFORE MAIN'S TIP IS EVEN CHECKED OUT (item 4 of the tests-clean-their-tmp round, 23/11).
 #
@@ -106,10 +189,36 @@ tree=$root/tree
 exec 7>"$root/tree.lock"
 flock 7
 cleanup() {
+  # THE HOLD GOES WITH THE RUN, always: a dir left held by a dead run would be pinned by nothing but a stale
+  # file (wa_build_held calls a hold whose pid is gone stale, so this is tidiness and not the guarantee).
+  [ -n "${health_target:-}" ] && wa_build_hold_clear "$health_target" 2>/dev/null
   if [ "$keep" = 1 ]; then echo "main-health: kept $tree"; return; fi
   git -C "$tree" clean -qfd >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+
+# A RUN THAT CANNOT FINISH SAYS SO IN THE SAME RECORD (mission health-verdict-has-one-owner, 02/12). The guard
+# and the status line read one file, so the one answer they cannot survive is silence: a stopped run leaves a
+# record that names ITS tip and says `not judged` with a reason, never the previous run's verdict pretending to
+# be about this tip.
+not_judged() { # <kind> <reason...>
+  local kind=$1; shift
+  jq -n --arg sha "$sha" --arg at "$(date -u +%FT%TZ)" --argjson seconds "${seconds:-0}" \
+    --argjson rc "${rc:-0}" --arg log "$root/fast-$short.log" --arg kind "$kind" --arg reason "$*" \
+    '{schema:1, sha:$sha, at:$at, seconds:$seconds, log:$log, ok:false, verdict:"not judged",
+      not_judged_because:$kind, reason:$reason, counts:{checks:null,passed:null,failed:null,skipped:null}, failed:[]}' \
+    > "$out.tmp" 2>/dev/null && mv "$out.tmp" "$out" \
+    || printf '{"schema":1,"sha":"%s","ok":false,"verdict":"not judged","not_judged_because":"%s","reason":"%s","failed":[]}\n' \
+         "$sha" "$kind" "$(printf '%s' "$*" | tr -d '"\')" > "$out"
+  echo "main-health: NOT JUDGED (${kind}): $*" >&2
+}
+stopped() { # <signal>
+  trap - TERM INT
+  not_judged stopped "the run was stopped (${1:-TERM}) before it judged $short - no verdict was reached"
+  exit 2
+}
+trap 'stopped TERM' TERM
+trap 'stopped INT' INT
 if git -C "$tree" rev-parse --git-dir >/dev/null 2>&1; then
   git -C "$tree" checkout --quiet --detach --force "$sha" >/dev/null 2>&1 && git -C "$tree" clean -qfd >/dev/null 2>&1 || {
     echo "main-health: refused(worktree_failed): cannot move $tree to $sha" >&2; exit 2; }
@@ -120,6 +229,21 @@ else
 fi
 result=$root/fast-result-$short.json
 rm -f "$result"
+# PIN THE BINARY AND ITS BUILD DIR FOR THE WHOLE RUN (mission health-verdict-has-one-owner, 02/12).
+# MEASURED 02/12: the suite started with `tree-9ca72adbbaff/release/wa` in hand, another landing's build went
+# over the build cap 6 minutes later and deleted that directory as "the oldest build output", and 511 of 659
+# rows failed with "No such file or directory". The tree's build LOCK was free throughout - fast.sh compiles at
+# the start and then runs rows for twenty minutes - so the lock alone could never have saved it. The hold file
+# below (scripts/lib/build-target.sh, wa_build_held) is what every deleter asks before it deletes.
+health_target=''
+if [ -f "$here_mh/scripts/lib/build-target.sh" ]; then
+  . "$here_mh/scripts/lib/build-target.sh"
+  health_target=$(wa_build_prepare "$tree" --quiet 2>>"$root/hold-$short.log") || health_target=''
+  if [ -n "$health_target" ]; then
+    wa_build_hold_write "$health_target" "health run $short (pid $$)" >/dev/null 2>&1 || health_target=''
+    [ -n "$health_target" ] && echo "main-health: holding $health_target for this run (a deleter skips a held dir)" >&2
+  fi
+fi
 started=$(date +%s)
 # THE QUEUE IS A FACT, NOT A SILENCE (item 1, 23/11): a run that waits behind another suite names the holder
 # in its own log before the wait, then waits as it always did.
@@ -136,11 +260,7 @@ seconds=$(( $(date +%s) - started ))
 # result file judged nothing, and that is `ok: false` with a named why (unknown is not yes).
 now=$(date -u +%FT%TZ)
 if [ ! -f "$result" ]; then
-  jq -n --arg sha "$sha" --arg at "$now" --argjson seconds "$seconds" --argjson rc "$rc" \
-    --arg log "$root/fast-$short.log" \
-    '{schema:1, sha:$sha, ok:false, failed:[{row:"main-health", first_lines:["the fast path wrote no result file (exit " + ($rc|tostring) + ")"]}], seconds:$seconds, at:$at, log:$log, why:"no result file: nothing was judged"}' \
-    > "$out" 2>/dev/null || printf '{"schema":1,"sha":"%s","ok":false,"failed":[],"seconds":%s,"why":"no result file and jq could not write the verdict"}\n' "$sha" "$seconds" > "$out"
-  echo "main-health: REFUSED(no_result): the fast path wrote no result file (exit $rc); log $root/fast-$short.log" >&2
+  not_judged no_result "the fast path wrote no result file (exit $rc), so nothing was judged; log $root/fast-$short.log"
   exit 2
 fi
 
@@ -148,10 +268,93 @@ jq --arg sha "$sha" --arg at "$now" --argjson seconds "$seconds" \
    --arg log "$root/fast-$short.log" --arg result "$result" '
   {schema: 1, sha: $sha, at: $at, seconds: $seconds, log: $log, result: $result,
    ok: ((.summary.ok == true) and ((.summary.failed // 1) == 0)),
+   verdict: (if ((.summary.ok == true) and ((.summary.failed // 1) == 0)) then "green" else "red" end),
    counts: {checks: (.summary.checks // null), passed: (.summary.passed // null), failed: (.summary.failed // null), skipped: (.summary.skipped // null)},
-   failed: [ (.checks // [])[] | select(.status == "fail") | {row: .name, first_lines: [ (if (.first_error // "") == "" then "(the row printed no first line)" else .first_error end) ]} ] }
+   failed: [ (.checks // [])[] | select(.status == "fail") | {row: .name, section: (.section // ""), first_lines: [ (if (.first_error // "") == "" then "(the row printed no first line)" else .first_error end) ]} ] }
 ' "$result" > "$out.tmp" && mv "$out.tmp" "$out" || {
   echo "main-health: refused(write_failed): cannot write $out" >&2; exit 2; }
+
+# MORE REDS THAN A LANDING CAN MAKE IS NOT A VERDICT ABOUT MAIN (mission health-verdict-has-one-owner, 02/12).
+# MEASURED 02/12: 511 of 659 rows failed because this run's own binary had been deleted under it, and health then
+# "confirmed" all 511 one at a time - about two hours - excusing every one as flaky. A red count above
+# env_max_reds (default 25) is an answer about the MACHINE, so it is written down as one, with the first lines
+# grouped, and nothing is confirmed row by row. The same is true when the binary this run measured is simply not
+# there any more: whatever the rows said, they did not say it about this tip.
+fast_bin=$(jq -r '.env.bin // empty' "$result" 2>/dev/null)
+reds=$(jq -r '(.failed // []) | length' "$out" 2>/dev/null || echo 0)
+case "$reds" in ''|*[!0-9]*) reds=0 ;; esac
+if [ -n "$fast_bin" ] && [ ! -e "$fast_bin" ] && [ "$reds" -gt 0 ]; then
+  groups=$(jq -r '[ (.failed // [])[] | (.first_lines[0] // "(no first line)") ] | group_by(.) | map({first_line: .[0], count: length}) | sort_by(-.count) | .[0:5] | .[] | "  \(.count)x \(.first_line)"' "$out" 2>/dev/null)
+  jq --arg bin "$fast_bin" '
+    . + {verdict: "not judged", not_judged_because: "environment",
+         reason: ("environment: the binary this run measured (" + $bin + ") went away while it ran, so its " + ((.failed // []) | length | tostring) + " red row(s) are not a judgement about main"),
+         groups: [ (.failed // [])[] | (.first_lines[0] // "(no first line)") ] | group_by(.) | map({first_line: .[0], count: length}) | sort_by(-.count) | .[0:5]}' \
+    "$out" > "$out.tmp" 2>/dev/null && mv "$out.tmp" "$out"
+  echo "main-health: NOT JUDGED (environment): the binary this run measured ($fast_bin) went away while it ran; top first lines:" >&2
+  [ -n "$groups" ] && printf '%s\n' "$groups" >&2
+  exit 2
+fi
+if [ "$reds" -gt "$env_max_reds" ]; then
+  # A REAL MASS BREAK IS NOT THE ENVIRONMENT (amendment 02/12 12:46Z). A landing that breaks the kernel or the
+  # runner reddens hundreds of rows WITH the binary in hand; calling that "environment" would leave main red and
+  # nobody saying so, with no row rerun and no revert. So before the environment verdict the machine is asked
+  # twice: is the binary this run measured still there and does it answer, and do THREE of the red rows (the
+  # first, the middle and the last) still fail ALONE on this tree? Three rows that ran and are red (rc 1) are a
+  # verdict about main; anything that did not run (rc 4/2) or a binary that is gone is the machine.
+  binary_ok=0
+  if [ -n "$fast_bin" ] && [ -x "$fast_bin" ]; then
+    if command -v timeout >/dev/null 2>&1; then
+      timeout 30 "$fast_bin" --version >/dev/null 2>&1 && binary_ok=1
+    else
+      "$fast_bin" --version >/dev/null 2>&1 && binary_ok=1
+    fi
+  fi
+  sample_why=''; sample_n=0; sample_red=0; confirmed_json='[]'
+  if [ "$binary_ok" = 1 ]; then
+    . "$here_mh/scripts/lib/health-row.sh"
+    alone_work=$root/alone-$short; mkdir -p "$alone_work"
+    while IFS="$(printf '\t')" read -r s_section s_name; do
+      [ -n "$s_name" ] || continue
+      sample_n=$((sample_n + 1))
+      health_row_at "$repo" "$tree" "$alone_work" "$root/fast-$short.log" "$sha" "$s_section" "$s_name"; s_rc=$?
+      # EVERY SAMPLE IS RUN, even after a green one (amendment 02/12 13:03Z): ONE sampled row that happens to be green
+      # alone is a load flake among hundreds of real reds, and stopping there would turn a broken main into
+      # "environment". The count is what decides, not the first surprising answer.
+      case "$s_rc" in
+        1) sample_red=$((sample_red + 1)); confirmed_json=$(printf '%s' "$confirmed_json" | jq --arg n "$s_name" '. + [$n]') ;;
+        0) sample_why="${sample_why:+$sample_why; }$s_name is GREEN alone" ;;
+        4) sample_why="${sample_why:+$sample_why; }$s_name did not run alone (0 rows selected)" ;;
+        3) sample_why="${sample_why:+$sample_why; }$s_name does not exist at this commit" ;;
+        *) sample_why="${sample_why:+$sample_why; }could not run $s_name alone (rc $s_rc)" ;;
+      esac
+    done < <(jq -r '(.failed // []) as $f | ($f | length) as $n | [ $f[0], $f[($n / 2 | floor)], $f[$n - 1] ] | .[] | "\(.section // "")\t\(.row)"' "$out" 2>/dev/null)
+  else
+    sample_why="the binary this run measured (${fast_bin:-none}) is gone or does not answer --version"
+  fi
+  # TWO OF THREE IS ENOUGH (amendment 02/12 13:03Z). Above a mass red, a landing broke the kernel or the runner; two of
+  # the three sampled rows red ALONE is already a verdict about main, and the third being green alone is a flake. 0 or 1
+  # of 3 confirms nothing, and that is the machine's answer, not main's.
+  if [ "$binary_ok" = 1 ] && [ "$sample_n" -ge 2 ] && [ "$sample_red" -ge 2 ]; then
+    # The culprit is bisected on ONE of them (the first confirmed), never on all of them - a mass break is one
+    # landing, and one row answers it.
+    jq --argjson rows "$reds" --argjson confirmed "$confirmed_json" --argjson tried "$sample_n" '
+      . + {verdict: "red", mass_red: {rows: $rows, confirmed_alone: $confirmed, sampled: $tried},
+           reason: ("mass red: " + ($rows | tostring) + " rows, " + (($confirmed | length) | tostring) + " of " + ($tried | tostring) + " confirmed alone")}' \
+      "$out" > "$out.tmp" 2>/dev/null && mv "$out.tmp" "$out"
+    echo "main-health: MASS RED at $short: $reds rows, $sample_red of $sample_n confirmed alone ($(printf '%s' "$confirmed_json" | jq -r 'join(" ")')) - one of them is bisected, not all" >&2
+    rows=$(jq -r '(.failed // []) | map(.row) | join(" ")' "$out" 2>/dev/null | cut -c1-300)
+    echo "main-health: MAIN RED at $short: $rows ($seconds s, mass red) -> $out"
+    exit 1
+  fi
+  jq --argjson max "$env_max_reds" --arg why "$([ -n "$sample_why" ] && printf '%s' "$sample_why" || printf '%s of %s red alone, so nothing about main was confirmed' "$sample_red" "$sample_n")" '
+    . + {verdict: "not judged", not_judged_because: "environment",
+         reason: ("environment: " + ((.failed // []) | length | tostring) + " of " + ((.counts.checks // 0) | tostring) + " rows failed, more than " + ($max | tostring) + ", and no mass break could be shown about main (" + $why + ") - nothing was confirmed or judged"),
+         groups: [ (.failed // [])[] | (.first_lines[0] // "(no first line)") ] | group_by(.) | map({first_line: .[0], count: length}) | sort_by(-.count) | .[0:5]}' \
+    "$out" > "$out.tmp" 2>/dev/null && mv "$out.tmp" "$out"
+  echo "main-health: NOT JUDGED (environment): $reds rows failed, more than $env_max_reds, and ${sample_why:-nothing could be run alone}; top first lines:" >&2
+  jq -r '.groups[]? | "  \(.count)x \(.first_line)"' "$out" 2>/dev/null >&2
+  exit 2
+fi
 
 # THE SPEED LINE FOR THIS COMMIT (change/speed-board, 22/11; the binary comes from the fast run on
 # 23/11). One JSON line per commit on main, kept as history under the missions root and judged against
