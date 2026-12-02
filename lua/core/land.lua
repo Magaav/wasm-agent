@@ -3117,7 +3117,7 @@ impl.gate = function(run, options)
           end
         elseif failed then
           retry_note = "no Lua row failed (only contract checks did): the retry is the whole check, because " ..
-            "this runner runs every contract check by name and none of them can be narrowed"
+            "this runner runs a check BY NAME, and a narrowed run may not have reached it at all"
         else
           retry_note = "the failed rows could not be read (" .. tostring(failed_why) ..
             "): the retry is the whole check"
