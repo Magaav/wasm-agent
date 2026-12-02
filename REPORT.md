@@ -97,7 +97,10 @@ after a later run reached one row fewer.
   `lua/core/font_setup.lua`; the account lookup against a scratch passwd (and a name the passwd does not carry →
   exit 1, never a guessed home); no suite → `refused`/`no_suite`.
 * The same row against the **base** wrapper (`git show origin/main:factory/nightly-suite.sh`, run in a scratch copy —
-  no stash): **BASE_RESULT**
+  no stash): **60 checks, 42 failed** (wrapper sha `1398fe4043deda52`, this branch `7eb8c176…` at the time
+  of the run). On main the wrapper reports `ok` over a fixture home that was rewritten, names no file, writes neither
+  snapshot, calls no `systemctl`, has no `rows`, no `stop`, no `log_tail`, and runs its fixture rows to their end
+  instead of yielding or stopping — every one of those is a check that fails there and passes here.
 * `node scripts/test-factory-locks.mjs` — 13 checks, 0 failed (38 rows). Run because I changed the shape of the
   `flock` line in a factory script this row polices: the line now carries the `"$lock"` token its row needs.
 * Nothing else: no suite, no prove, no full gate (WRITE-ONLY brief).
