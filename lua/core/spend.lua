@@ -295,10 +295,14 @@ function M.record(provider_id, model, usage, opts)
     return nil, "spend_book_unwritable: " .. tostring(M.path_for(day)) .. " did not take the record"
   end
   -- The window advances one day at a time without listing the directory: the day that falls out of it is a name
-  -- this process can compute.
-  if type(host.delete_file) == "function" then
+  -- this process can compute. THE CAPABILITY IS `host.remove_file`: `host.delete_file` is nil at run time and a
+  -- nil capability does not fail loudly - it skips its work, which is exactly how a sweep once deleted nothing
+  -- with a green test (scripts/lib/host-capability-names.lua:4-7, and the row that refused this file at
+  -- lua/core/spend.lua). The name is checked before the call for the same reason: a host without it keeps the day
+  -- files and says so nowhere, so the probe is the truth and not an assumption.
+  if type(host.remove_file) == "function" then
     local dropped = day_key(os.time() - M.DAYS_KEPT * 86400)
-    if dropped ~= day then pcall(host.delete_file, M.path_for(dropped)) end
+    if dropped ~= day then pcall(host.remove_file, M.path_for(dropped)) end
   end
   return dollars, detail
 end
