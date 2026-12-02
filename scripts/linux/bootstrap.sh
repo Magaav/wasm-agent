@@ -254,7 +254,12 @@ if [ -n "$missing" ]; then
   elif command -v dnf >/dev/null 2>&1; then fail "prerequisites_missing:$missing - on Fedora/RHEL: sudo dnf install -y curl ca-certificates tar coreutils python3"
   else fail "prerequisites_missing:$missing - on Ubuntu/Debian: sudo apt-get install -y curl ca-certificates tar coreutils python3"; fi
 fi
-work="${XDG_CACHE_HOME:-$HOME/.cache}/wasm-agent-bootstrap"
+# THE DOWNLOAD SCRATCH IS THE JUDGED HOME'S TOO (amendment 02/12 09:52:22Z). It is not one of the four
+# writers, but with WA_INSTALL_HOME=/scratchA and HOME=/scratchB ``${HOME}/.cache`` put the bundle, the Node
+# tarball and the extracted tree under a home this run does not belong to. A run that can name neither a cache
+# nor a home cannot download, and says so by name instead of inventing a directory.
+[ -n "${XDG_CACHE_HOME:-$install_home}" ] || fail 'home_unknown: cache: this run cannot name a cache directory or the home it belongs to (HOME, WA_INSTALL_HOME and XDG_CACHE_HOME are all empty), so nothing was downloaded'
+work="${XDG_CACHE_HOME:-$install_home/.cache}/wasm-agent-bootstrap"
 mkdir -p "$work"
 tmp=$(mktemp -d "$work/run.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
@@ -604,7 +609,13 @@ fi
 
 # ---- 6. Node for the MCP runtime (web search/read, mail, WhatsApp bridges) ---------------------------
 node_dir="$prefix/node"
-[ -e "$node_dir" ] && [ ! -d "$node_dir" ] && node_dir="$HOME/.wasm-agent/node"
+# THE NODE RUNTIME IS THE JUDGED HOME'S, NOT $HOME'S (amendment 02/12 09:52:22Z): with
+# WA_INSTALL_HOME=/scratchA and HOME=/scratchB a fallback to ``$HOME/.wasm-agent/node`` would put 30 MB of Node
+# into the home this run does not belong to - the same door the four writers just closed.
+if [ -e "$node_dir" ] && [ ! -d "$node_dir" ]; then
+  [ -n "$data_home" ] || fail "home_unknown: node: $node_dir is not a directory and this run cannot name the home it belongs to (HOME and WA_INSTALL_HOME are both empty), so the Node runtime was not installed there"
+  node_dir="$data_home/.wasm-agent/node"
+fi
 if [ "$node_flavor" = musl ] && [ "$("$node_dir/bin/node" --version 2>/dev/null)" != "v$node_version" ] \
    && ! for f in /usr/lib/libstdc++.so.6* /lib/libstdc++.so.6* /usr/local/lib/libstdc++.so.6*; do [ -e "$f" ] && break; done; then
   node_flavor=none; node_why='the musl Node build needs libstdc++ (Alpine: apk add libstdc++), then re-run'
@@ -625,7 +636,10 @@ elif [ "$("$node_dir/bin/node" --version 2>/dev/null)" != "v$node_version" ]; th
 fi
 
 # ---- 7. configuration keys this script owns (written only when absent; nothing secret) ---------------
-config="${WASM_AGENT_HOME:-$HOME}/.wasm-agent"
+# BUILT FROM THE VARIABLE THE GUARD JUDGED (amendment 02/12 09:52:22Z): env_writes was decided against
+# $data_home, so this path is $data_home's. ``${WASM_AGENT_HOME:-$HOME}`` let WA_INSTALL_HOME=/scratchA with
+# HOME=/scratchB pass the guard and write the env file into the home the run does not belong to.
+config="$data_home/.wasm-agent"
 env_file="$config/env"
 if [ "$env_writes" = 1 ]; then
   mkdir -p "$config" && chmod 700 "$config"
@@ -657,7 +671,9 @@ elif [ "$service" = 1 ]; then
   fi
 fi
 if [ "$service" = 1 ] && [ "$unit_writes" = 1 ]; then
-  unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  # THE DIRECTORY THE GUARD JUDGED ($config_home), not $HOME's: unit_writes already required this path to be
+  # under $install_home, so this is the one directory this run may write (amendment 02/12 09:52:22Z).
+  unit_dir="${config_home%/}/systemd/user"
   mkdir -p "$unit_dir"
   cat > "$unit_dir/wa-sentinel.service.new" <<UNIT
 # Written by wasm-agent (scripts/lib/sentinel-unit.sh and scripts/linux/bootstrap.sh write the same text).
@@ -786,11 +802,13 @@ if [ "$on_path" = 0 ] && [ "$home_writes" != 1 ]; then
     foreign_prefix dotfiles 'the shell startup files (~/.profile, ~/.bashrc, ~/.zshrc)'
   fi
 elif [ "$on_path" = 0 ]; then
+  # THE FILES THE GUARD JUDGED ($install_home), not $HOME's (amendment 02/12 09:52:22Z): home_writes=1 here,
+  # so $install_home is non-empty and is the home this run belongs to - $HOME may be another one entirely.
   path_added=
-  [ -f "$HOME/.profile" ] || : > "$HOME/.profile" 2>/dev/null || true
-  for f in "$HOME/.profile" "$HOME/.bashrc" "$HOME/.zshrc"; do
+  [ -f "$install_home/.profile" ] || : > "$install_home/.profile" 2>/dev/null || true
+  for f in "$install_home/.profile" "$install_home/.bashrc" "$install_home/.zshrc"; do
     [ -f "$f" ] || continue
-    if add_path_block "$f"; then path_added="$path_added ${f/#$HOME/~}"; fi
+    if add_path_block "$f"; then path_added="$path_added ${f/#$install_home/~}"; fi
   done
   if [ -n "$path_added" ]; then say "PATH: added $prefix to$path_added - new shells run wa"; fi
   say "note: this shell started before the install - for now: export PATH=\"$prefix:\$PATH\""

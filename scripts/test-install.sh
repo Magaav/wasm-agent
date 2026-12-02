@@ -128,6 +128,20 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (argc > 1 && strcmp(argv[1], "--contains") == 0) return 0;
+  /* The font writer cannot be observed in files by a fixture that has no fonts: it records the HOME it was
+     handed instead, and only when the row asks for it (WA_STUB_RECORD), so every other row is unchanged. */
+  if (argc > 2 && strcmp(argv[1], "setup") == 0 && strcmp(argv[2], "fonts") == 0) {
+    const char *rec = getenv("WA_STUB_RECORD");
+    if (rec && rec[0]) {
+      FILE *f = fopen(rec, "a");
+      if (f) {
+        const char *h = getenv("HOME"), *o = getenv("WA_HOME_BEFORE_OVERRIDE");
+        fprintf(f, "setup-fonts HOME=%s OVERRIDE=%s\n", h ? h : "", o ? o : "");
+        fclose(f);
+      }
+    }
+    return 0;
+  }
   printf("wasm-agent %s\n", STUB_VERSION);
   return 0;
 }
@@ -719,6 +733,46 @@ case "$out" in *'home_unknown: HOME is empty'*) ok 'and names it home_unknown' ;
 case "$out" in *'--prefix DIR'*) ok 'it says what to pass instead' ;; *) bad 'the remedy sentence' "$out" ;; esac
 if printf '%s\n' "$out" | grep -q 'unbound variable'; then bad 'and the refusal is a raw shell error, not a name' "$out"; else ok 'and it is not the raw shell error the base printed'; fi
 if [ -e /.local/bin/wa ]; then bad 'a run with no home installed into the root-relative prefix /.local/bin'; else ok 'and nothing was installed into a root-relative prefix'; fi
+
+# 4i. THE GUARD AND THE WRITER NAME THE SAME HOME (amendment 02/12 09:52:22Z). Every guard judges
+# WA_INSTALL_HOME (and the data/config homes derived from it); the writers used $HOME. With
+# WA_INSTALL_HOME=/scratchA and HOME=/scratchB the guard passed and every write landed in the home the run does
+# not belong to - the 01/12 bug through a new door. Both scratch homes live under $T; the prefix is under A and
+# HOME is B, and B must stay empty while the four writers land in A.
+H12A="$T/home12A"; H12B="$T/home12B"; P12="$H12A/.local/bin"; PORT12=$(freeport); REC12="$T/fonts12.rec"
+mkdir -p "$H12A" "$H12B"; fakenode "$P12"   # the pinned Node stand-in: this row is not about the download
+# The four writers, named exactly as job 1 names them, plus the three fonts the installer knows.
+owner_snapshot() { # HOME -> one line per writer path: absent, or its hash
+  local home=$1 f
+  for f in .profile .bashrc .zshrc .config/systemd/user/wa-sentinel.service .wasm-agent/env \
+           .local/share/fonts/waIcons-Regular.ttf .local/share/fonts/JetBrainsMono-Regular.ttf \
+           .local/share/fonts/JetBrainsMono-Bold.ttf; do
+    if [ -f "$home/$f" ]; then printf '%s  %s\n' "$(sha256sum "$home/$f" | cut -d' ' -f1)" "$f"
+    else printf 'absent  %s\n' "$f"; fi
+  done
+}
+before12=$(owner_snapshot "$H12B")
+# First the bytes and the three non-service writers (--no-service keeps the row off the 60 s health wait).
+home_run "$H12B" "$P12" "$PORT12" WA_INSTALL_HOME="$H12A" WA_STUB_RECORD="$REC12" -- --no-service >/dev/null 2>&1
+[ "$rc" = 0 ] && ok 'a run whose WA_INSTALL_HOME is not its HOME completes (exit 0)' || bad 'the one-owner install' "$out"
+[ -x "$P12/wa" ] && ok 'and the bytes are in the prefix under the judged home' || bad 'the one-owner install landed nothing' "$out"
+if [ -f "$H12A/.profile" ] && grep -qF "$P12" "$H12A/.profile"; then ok 'the dotfiles went into the judged home'; else bad 'the PATH block is not in the judged home .profile' "$(ls -a "$H12A" 2>&1)"; fi
+if [ -f "$H12A/.wasm-agent/env" ] && grep -q '^WA_NODE=' "$H12A/.wasm-agent/env"; then ok 'the env file went into the judged home'; else bad 'the env file is not in the judged home' "$(ls -a "$H12A" 2>&1)"; fi
+if [ -f "$REC12" ] && grep -qxF "setup-fonts HOME=$H12A OVERRIDE=" "$REC12"; then ok 'wa setup fonts ran with HOME set to the judged home, so the font writer reads the home its guard judged'
+elif [ -f "$REC12" ]; then bad 'wa setup fonts ran with another home than the judged one' "$(cat "$REC12")"
+else bad 'wa setup fonts did not run at all, so the font side is unproven' "$out"; fi
+# Then the unit writer, with the manager stubbed and a node already answering so the wait is immediate.
+"$P12/wa" serve --port "$PORT12" --client-port "$((PORT12 + 1))" >/dev/null 2>&1 &
+NODE12=$!
+for _ in $(seq 1 100); do curl -fsS -m 1 "http://127.0.0.1:$PORT12/health" >/dev/null 2>&1 && break; sleep 0.1; done
+home_run "$H12B" "$P12" "$PORT12" WA_INSTALL_HOME="$H12A" WA_STUB_RECORD="$REC12" -- >/dev/null 2>&1
+if [ -f "$H12A/.config/systemd/user/wa-sentinel.service" ] && grep -qF "$P12" "$H12A/.config/systemd/user/wa-sentinel.service"; then ok 'the unit went into the judged config home'; else bad 'the unit is not in the judged config home' "$(ls -a "$H12A/.config/systemd/user" 2>&1)"; fi
+# unit_configured is the READER of that directory: it must look where the writer wrote.
+case "$out" in *'NOT configured'*) bad 'the front door says the service is not configured although the unit is in the judged home (unit_configured asked the other home)' "$out" ;; *) ok 'and the front door sees the unit it wrote, in the judged config home (unit_configured asks the same home)' ;; esac
+kill "$NODE12" 2>/dev/null; wait "$NODE12" 2>/dev/null
+after12=$(owner_snapshot "$H12B")
+if [ "$after12" = "$before12" ]; then ok 'and the home the run does not belong to was not written (dotfiles, env, unit, fonts)'; else bad 'a writer wrote the home the guard never judged' "$(printf '%s\n' "$before12" | diff - <(printf '%s\n' "$after12") 2>&1 | tail -6)"; fi
+if [ -z "$(ls -A "$H12B")" ]; then ok 'and nothing at all was created under that home (not even a download cache)'; else bad 'the run created something under the home it does not belong to' "$(ls -A "$H12B" 2>&1)"; fi
 
 # ====================================================================================================
 if [ "$failed" -gt 0 ]; then

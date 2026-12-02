@@ -191,6 +191,12 @@ export WA_INSTALL_HOME="$install_home"
 # that is the only comparison that can be true. Fonts are the one writer here, so home_writes is the only flag.
 font_home="${WA_HOME_BEFORE_OVERRIDE:-$install_home}"
 font_home="${font_home%/}"
+# AND THE UNIT THIS SCRIPT ASKS ABOUT IS THE JUDGED HOME'S (amendment 02/12 09:52:22Z): bootstrap decided
+# whether to write a unit against ``${XDG_CONFIG_HOME:-$install_home/.config}``, so unit_configured must ask the
+# same directory. It asked $HOME's, and with WA_INSTALL_HOME=/scratchA and HOME=/scratchB it reported "the
+# service is NOT configured" about a unit sitting in /scratchA - or the reverse.
+unit_config_home="${XDG_CONFIG_HOME:-$install_home/.config}"
+unit_config_home="${unit_config_home%/}"
 home_writes=0
 if [ -n "$font_home" ]; then
   case "$PREFIX_DIR/" in
@@ -205,7 +211,7 @@ fi
 # and the pair --rollback restores - and it is printed on the way out, every way out.
 prefix_record() { sed -n "s/^$1=//p" "$PREFIX_DIR/installed.txt" 2>/dev/null | head -1; }
 prefix_backup() { ls -d "$PREFIX_DIR".pre-bootstrap-* 2>/dev/null | tail -1; }
-unit_configured() { [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/wa-sentinel.service" ]; }
+unit_configured() { [ -f "$unit_config_home/systemd/user/wa-sentinel.service" ]; }
 prefix_state() { # stdout: one paragraph, always true
   local release via backup
   if [ -f "$PREFIX_DIR/installed.txt" ]; then
@@ -475,7 +481,10 @@ if [ "$ACTION" != check ] && [ "${WA_NO_FONT_SETUP:-}" != 1 ] && [ "${WA_INSTALL
   elif [ "$home_writes" != 1 ]; then
     say "foreign_prefix: fonts: the install prefix $PREFIX_DIR is not under the home $font_home that wa setup fonts writes, so it was not run and nothing was written there"
   elif [ -x "$PREFIX_DIR/wa" ]; then
-    "$PREFIX_DIR/wa" setup fonts 2>&1 | sed 's/^/  /' || say "fonts: the font setup reported a problem (run: wa setup fonts --verbose)"
+    # WITH THE HOME THE GUARD JUDGED IN ITS ENVIRONMENT (amendment 02/12 09:52:22Z): font_setup.user_home()
+    # reads HOME (and WA_HOME_BEFORE_OVERRIDE, which wa-host derives from it), so the guard above compared the
+    # prefix with a home this process must then hand to the writer. HOME=$font_home is that hand-off.
+    HOME="$font_home" "$PREFIX_DIR/wa" setup fonts 2>&1 | sed 's/^/  /' || say "fonts: the font setup reported a problem (run: wa setup fonts --verbose)"
   fi
 fi
 
@@ -494,7 +503,7 @@ if ! unit_configured; then
   if [ "$NO_SERVICE" = 1 ]; then
     say "the service is NOT configured (--no-service): the binaries are in place and this node is not supervised yet."
   else
-    say "the service is NOT configured (no wa-sentinel.service in ${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user): the binaries are in place and this node is not supervised yet."
+    say "the service is NOT configured (no wa-sentinel.service in $unit_config_home/systemd/user): the binaries are in place and this node is not supervised yet."
   fi
   say "finish it:   ⧉ WA_SENTINEL_AUTOSTART=1 WA_INSTALL_DIR=$PREFIX_DIR WASM_AGENT_PORT=$PORT WASM_AGENT_CLIENT_PORT=$CLIENT_PORT $PREFIX_DIR/wa-sentinel start"
   say "roll it back: ⧉ $PREFIX_DIR/scripts/install.sh --rollback"
