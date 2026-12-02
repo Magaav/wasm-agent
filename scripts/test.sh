@@ -1267,6 +1267,8 @@ gate_run bash scripts/test-row-at-sha.sh | grep 'test-row-at-sha: ok'
 # A green row that printed SKIP is a SKIP, not a pass (item 10 of the node-ops round): the shipped
 # check() is read out of fast.sh and run, so a drift between the two fails here.
 gate_run bash scripts/test-fast-skip-count.sh | grep 'test-fast-skip-count: ok'
+# A stray line of prose is a RED row, not a warning (Fable 02/12 16:42Z): the guard is read out of fast.sh.
+gate_run bash scripts/test-fast-stray-command.sh | grep 'test-fast-stray-command: ok'
 # Peers probe at once, through supervised children (item 10 of the node-ops round).
 gate_run bash scripts/test-nodes-probe-parallel.sh | grep 'nodes probe parallel ok'
 # A probe mark is process-wide: two real instances, the unmarked one fans out and the marked one

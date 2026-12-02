@@ -121,6 +121,142 @@ wa_build_cap_bytes() {
   awk -v gb="${WASM_AGENT_BUILD_CAP_GB:-30}" 'BEGIN{ printf "%d", (gb+0)*1000000000 }'
 }
 
+# ---- the hold: a dir a live process is USING is never a candidate --------------------------------------
+#
+# MEASURED 02/12 (mission health-verdict-has-one-owner). A health run lost its own binary halfway through
+# its suite: every row after that printed
+#   env: '/home/victor/.wasm-agent/build/target/tree-9ca72adbbaff/release/wa': No such file or directory
+# and 511 of 659 checks failed. The directory had not been swept as garbage - it was deleted as the
+# OLDEST BUILD OUTPUT by the cap, inside another landing's build:
+#   <checkout>/.git/wa-landing-queue/prove-change-installer-writes-only-its-own-home-c9757cc0910d.log:9
+#   onebuild: over the 27.9G build cap: deleted tree-9ca72adbbaff (3.1G, oldest build output)
+# Nothing lied: the tree's build LOCK was free, because scripts/fast.sh builds the binary at the start and
+# then runs rows for twenty minutes. "No build in flight" was true and was not the question - the question
+# is "is a live process USING this directory", and only the run itself can answer it.
+#
+# So a RUN declares its directory held, for as long as it runs (scripts/fast.sh does it for every suite run, not
+# only health - a prove's own suite has the same shape and would be the next victim):
+#   wa_build_hold_write <target> [what]   -> <target>/.wa-build.hold.d/<pid>
+#   wa_build_hold_clear <target>          -> removes THIS process's entry, and only its own
+#   wa_build_held <target>                -> 0 when any live process holds it
+# and wa_build_held is the ONE question every deleter asks: the sweep, the cap, wa_build_forget and the
+# hand's own verb (--path).
+#
+# ONE FILE PER HOLDER (amendment 02/12 12:46Z, and it had to be): two runs on the same tree digest share one
+# target dir (health and a prove on the same tip - today's health reuses tree-9ca72adbbaff), so a single file
+# was overwritten by the second holder, and the first to END cleared it - leaving the other one unprotected in
+# the middle of its own run. Each holder writes its own entry and clears only that.
+#
+# A RECYCLED PID IS NOT A HOLDER: each entry records the holder's START TIME from /proc/<pid>/stat (field 22),
+# and an entry counts only while the pid is alive AND still has that start time. A crashed run therefore pins
+# nothing for more than a pid's second life, and no entry is ever the reason a directory cannot be reclaimed
+# for as long as its writer forgot to clear it.
+wa_build_hold_dir() { printf '%s/.wa-build.hold.d' "$1"; }
+
+# The 22nd field of /proc/<pid>/stat, or nothing where /proc cannot answer (a non-Linux host).
+wa_build_proc_start() { # <pid>
+  local stat
+  stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+  # `comm` (field 2) may contain spaces and parentheses, so the line is cut after the LAST ')' and then
+  # counted from `state`: starttime is field 22 overall, 20th from there.
+  printf '%s' "$stat" | sed 's/.*) //' | awk '{print $20}'
+}
+
+# Is this pid alive, and is it still the process that wrote the entry? A missing start time (a host without
+# /proc) falls back to "alive", which is the old rule; a start time that differs is a recycled pid: not a holder.
+wa_build_pid_holds() { # <pid> [start]
+  local pid=$1 start=${2:-} now
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  kill -0 "$pid" 2>/dev/null || return 1
+  [ -n "$start" ] || return 0
+  now=$(wa_build_proc_start "$pid" 2>/dev/null) || return 0
+  [ -z "$now" ] && return 0
+  [ "$now" = "$start" ]
+}
+
+# THE HOLDER IS THE PROCESS THAT WROTE THE ENTRY: $BASHPID, not $$. A subshell that takes the hold and then
+# does the work is the holder, and `$$` would name its parent - an entry that reads "alive" after the holder
+# is gone. (In the two real writers - fast.sh and main-health.sh - the two are the same pid.)
+# (Read inline, never through `$(wa ...)`: a command substitution runs in a subshell, whose BASHPID is a pid
+# that is already gone when the entry is written - the hold would name a corpse.)
+
+wa_build_hold_write() { # <target> [what] -> prints the pid it recorded
+  local target=$1 what=${2:-build} dirh entry other pid start mine
+  mine=${BASHPID:-$$}
+  [ -d "$target" ] || return 1
+  dirh=$(wa_build_hold_dir "$target")
+  mkdir -p "$dirh" 2>/dev/null || return 1
+  entry=$dirh/$mine
+  printf 'pid=%s
+at=%s
+what=%s
+start=%s
+' "$mine" "$(date -u +%FT%TZ)" "$what" "$(wa_build_proc_start "$mine" 2>/dev/null)" \
+    > "$entry" 2>/dev/null || return 1
+  # Stale entries go quietly when a new holder arrives (this is the one writer that may tidy up; the readers
+  # - wa_build_held, the cap - must stay non-mutating).
+  for other in "$dirh"/*; do
+    [ -f "$other" ] || continue
+    [ "$other" = "$entry" ] && continue
+    pid=$(sed -n 's/^pid=//p' "$other" 2>/dev/null | head -1)
+    start=$(sed -n 's/^start=//p' "$other" 2>/dev/null | head -1)
+    wa_build_pid_holds "$pid" "$start" && continue
+    rm -f -- "$other" 2>/dev/null || true
+  done
+  printf '%s' "$mine"
+}
+
+# Clear THIS process's hold, and only its own. The directory goes when it is empty, so a tree that is no
+# longer held carries no trace of one.
+wa_build_hold_clear() { # <target> [pid]
+  local target=$1 pid=${2:-} dirh
+  [ -n "$pid" ] || pid=${BASHPID:-$$}
+  dirh=$(wa_build_hold_dir "$target")
+  rm -f -- "$dirh/$pid" 2>/dev/null || true
+  rmdir "$dirh" 2>/dev/null || true
+}
+
+# Who holds it, in one line for a log. Empty when nothing does.
+wa_build_hold_note() { # <dir>
+  local dir=$1 dirh entry pid start what at n=0 first=''
+  dirh=$(wa_build_hold_dir "$dir")
+  [ -d "$dirh" ] || return 0
+  for entry in "$dirh"/*; do
+    [ -f "$entry" ] || continue
+    pid=$(sed -n 's/^pid=//p' "$entry" 2>/dev/null | head -1)
+    start=$(sed -n 's/^start=//p' "$entry" 2>/dev/null | head -1)
+    what=$(sed -n 's/^what=//p' "$entry" 2>/dev/null | head -1)
+    at=$(sed -n 's/^at=//p' "$entry" 2>/dev/null | head -1)
+    wa_build_pid_holds "$pid" "$start" || continue
+    n=$((n + 1))
+    [ -n "$first" ] || first="pid $pid (${what:-a live process}${at:+, since $at})"
+  done
+  [ "$n" -gt 0 ] || return 0
+  if [ "$n" = 1 ]; then printf 'held by %s' "$first"; else printf 'held by %d live processes: %s' "$n" "$first"; fi
+}
+
+# The one question every deleter asks. Two facts, either is enough:
+#   * the tree's build lock is locked right now (a cargo build is in flight in it);
+#   * one hold entry names a pid that is still alive and still the same process (a run is USING what is there).
+# Non-mutating on purpose: it writes nothing into the directory it is judging (the cap's own note below is
+# why - a lock file created here made two fresh fixtures look newest).
+wa_build_held() { # <dir>
+  local dir=$1 dirh entry pid start
+  [ -d "$dir" ] || return 1
+  if command -v flock >/dev/null 2>&1 && [ -f "$dir/.wa-build.lock" ]; then
+    flock -n "$dir/.wa-build.lock" true 2>/dev/null || return 0
+  fi
+  dirh=$(wa_build_hold_dir "$dir")
+  [ -d "$dirh" ] || return 1
+  for entry in "$dirh"/*; do
+    [ -f "$entry" ] || continue
+    pid=$(sed -n 's/^pid=//p' "$entry" 2>/dev/null | head -1)
+    start=$(sed -n 's/^start=//p' "$entry" 2>/dev/null | head -1)
+    wa_build_pid_holds "$pid" "$start" && return 0
+  done
+  return 1
+}
+
 # ---- the guard on deletions ------------------------------------------------------------------------
 
 # Only cargo output is ever a candidate, and only where this file expects it:
@@ -163,6 +299,15 @@ wa_build_deletable() { # <path> <kind: island|buildcache|tree-target|child>
       parent=$(cd "$(dirname "$path")" 2>/dev/null && pwd -P) || return 1
       [ "$parent" = "$(cd "$(wa_build_target_root)" 2>/dev/null && pwd -P)" ] || return 1
       ;;
+    checkout-child)
+      # The OLDER layout's build space: <checkout>/target/<child> (this node has ~/wasm-agent/target, one dir per
+      # mission). ONE OWNER OF DELETION COVERS IT (Fable 02/12): nothing sweeps it - a live mission may be building
+      # in one of those dirs right now - but a HAND that names one goes through this file and the same hold, so a
+      # held dir is refused here too.
+      parent=$(cd "$(dirname "$path")" 2>/dev/null && pwd -P) || return 1
+      [ "$(basename "$parent")" = target ] || return 1
+      [ -f "$(dirname "$parent")/rust/wa-host-support/Cargo.toml" ] || return 1
+      ;;
     *) return 1 ;;
   esac
   return 0
@@ -180,6 +325,12 @@ wa_build_deletable() { # <path> <kind: island|buildcache|tree-target|child>
 wa_build_delete() { # <path> <kind>
   local path=$1 kind=$2 bytes age
   wa_build_deletable "$path" "$kind" || return 1
+  # A DIR A LIVE PROCESS HOLDS IS NOT A CANDIDATE (02/12, see the hold section above): the lock, the hold
+  # file or both, asked in one place.
+  if wa_build_held "$path"; then
+    printf 'onebuild: leaving %s alone: %s\n' "$path" "$(wa_build_hold_note "$path")" >&2
+    return 1
+  fi
   case "$kind" in
     island|buildcache|tree-target|fast-components)
       # The NEWEST write under the dir's build outputs, not the dir's own mtime: cargo writes into
@@ -352,14 +503,11 @@ wa_build_cap_enforce() { # <keep path|->
         [ -d "$candidate" ] && [ ! -L "$candidate" ] || continue
         [ "$candidate" = "$keep" ] && continue
         case "$skipped" in *$'\n'"$candidate"$'\n'*) continue ;; esac
-        # A build output another process is writing to RIGHT NOW is not old, whatever its mtime says: a
-        # successful `flock -n` means nobody holds this dir's build lock, and only then is it a candidate.
-        # The check is non-mutating on purpose - creating the lock file here would write into the very
-        # directory whose mtime and size decide the eviction (measured: it made two fresh fixtures look
-        # like the newest build in the root, and the cap then evicted the wrong one).
-        if command -v flock >/dev/null 2>&1 && [ -f "$candidate/.wa-build.lock" ]; then
-          flock -n "$candidate/.wa-build.lock" true 2>/dev/null || continue
-        fi
+        # A build output another process is USING RIGHT NOW is not old, whatever its mtime says: the one
+        # question is wa_build_held (the tree's build lock, and the hold a running suite writes), asked in
+        # one place so the sweep and the cap cannot disagree. MEASURED 02/12: the cap evicted the health
+        # tree's dir as "the oldest build output" while a suite was running its binary from there.
+        wa_build_held "$candidate" && continue
         printf '%s\t%s\n' "$(stat -c %Y "$candidate" 2>/dev/null || stat -f %m "$candidate" 2>/dev/null || echo 0)" "$candidate"
       done | sort -n | head -1 | cut -f2-
     )
@@ -381,9 +529,21 @@ wa_build_cap_enforce() { # <keep path|->
       "$removed" "$(wa_build_human "$freed")" "$(wa_build_human "$(wa_build_bytes "$(wa_build_target_root)")")" \
       "$(wa_build_human "$cap")" >&2
   fi
+  # WHEN THE CAP CANNOT EVICT IT SAYS SO AND THE BUILD GOES ON (amendment 02/12 12:46Z). With holds, every oldest
+  # candidate can be a directory a live run is using; the cap then deletes nothing, names what it could not take
+  # and how many, and returns 0 - a build is never failed by the housekeeping, and this loop never spins (each
+  # candidate it refuses is remembered in $skipped).
   if [ "$total" -gt "$cap" ]; then
-    printf 'onebuild: still %s over the %s cap with nothing left to delete but the build this call is about to run; going ahead (raise WASM_AGENT_BUILD_CAP_GB to keep more than one)\n' \
-      "$(wa_build_human "$total")" "$(wa_build_human "$cap")" >&2
+    local held_n=0 held_who='' held_dir
+    for held_dir in "$(wa_build_target_root)"/*; do
+      [ -d "$held_dir" ] && [ ! -L "$held_dir" ] || continue
+      [ "$held_dir" = "$keep" ] && continue
+      wa_build_held "$held_dir" || continue
+      held_n=$((held_n + 1))
+      [ -n "$held_who" ] || held_who=$(wa_build_hold_note "$held_dir")
+    done
+    printf 'onebuild: over the %s cap by %s, %d build dir(s) held: %s; nothing is deleted while a live run holds it, and this build goes on\n' \
+      "$(wa_build_human "$cap")" "$(wa_build_human "$((total - cap))")" "$held_n" "${held_who:-no holder named}" >&2
   fi
   printf '%s' "$freed"
 }
@@ -492,9 +652,7 @@ wa_build_seed_candidate() { # <target>  (reads WA_BUILD_SEED_IDENTITY)
     [ -f "$candidate/identity" ] || continue
     [ "$(cat "$candidate/identity" 2>/dev/null)" = "$ident" ] || continue
     if [ ! -d "$candidate/release" ] && [ ! -d "$candidate/debug" ]; then continue; fi
-    if command -v flock >/dev/null 2>&1 && [ -f "$candidate/.wa-build.lock" ]; then
-      flock -n "$candidate/.wa-build.lock" true 2>/dev/null || continue
-    fi
+    wa_build_held "$candidate" && continue
     used=$(wa_build_used_at "$candidate")
     if [ "$used" -gt "$best_used" ]; then best=$candidate; best_used=$used; fi
   done
@@ -574,6 +732,9 @@ wa_build_seed() { # <target> [--quiet]
   fi
   # The copy carries the origin's markers, and they are the origin's facts, not this child's.
   rm -f -- "$stage/tree" "$stage/toolchain" "$stage/identity" "$stage/.wa-build.lock" 2>/dev/null || true
+  # ... and the HOLDS of the tree it was copied from: a hold names a pid that is USING that other directory, and
+  # copying it here would pin this new one to a process that never asked for it (amendment 02/12 12:46Z).
+  rm -rf -- "$stage/.wa-build.hold.d" 2>/dev/null || true
   if [ -e "$target" ]; then rm -rf -- "$stage" 2>/dev/null || true; return 0; fi
   if ! mv -- "$stage" "$target" 2>/dev/null; then
     rm -rf -- "$stage" 2>/dev/null || true
@@ -778,6 +939,43 @@ wa_build_report() {
   done
 }
 
+# ---- the hand's way in: ONE verb deletes build output ------------------------------------------------
+#
+# ONE OWNER OF DELETION (Fable 02/12). Everything under <root>/build/target and a checkout's own target is
+# deleted by this file or by nothing: a hand that deletes a build dir gets the same answer a sweep gets,
+# including the refusal for a directory a live process holds.
+#   bash scripts/lib/build-target.sh --path <dir>     delete it, or refuse and say why
+# Exit: 0 deleted, 2 refused (not build output this owner keeps / nothing there), 3 refused (held, or the
+# delete itself failed).
+wa_build_delete_path() { # <dir>
+  local path=$1 kind bytes parent base root
+  [ -n "$path" ] || { printf 'onebuild: refused(missing): --path needs a directory\n' >&2; return 2; }
+  [ -e "$path" ] || { printf 'onebuild: refused(no_such_dir): %s\n' "$path" >&2; return 2; }
+  [ -L "$path" ] && { printf 'onebuild: refused(symlink_not_followed): %s\n' "$path" >&2; return 2; }
+  base=$(basename "$path")
+  root=$(wa_build_target_root)
+  parent=$(cd "$(dirname "$path")" 2>/dev/null && pwd -P) || parent=''
+  kind=''
+  if [ -n "$parent" ] && [ "$parent" = "$(cd "$root" 2>/dev/null && pwd -P)" ]; then
+    kind=child
+  elif [ -n "$parent" ] && [ "$(basename "$parent")" = rust ]; then
+    case "$base" in target|target-*) kind=tree-target ;; esac
+  elif [ -n "$parent" ] && [ "$(basename "$parent")" = target ] && [ -f "$(dirname "$parent")/rust/wa-host-support/Cargo.toml" ]; then
+    kind=checkout-child
+  elif [ -n "$parent" ] && [ "$parent" = "$(cd "$(wa_build_root)" 2>/dev/null && pwd -P)" ] && [ "$base" != target ]; then
+    kind=island
+  fi
+  [ -n "$kind" ] || {
+    printf 'onebuild: refused(not_build_output): %s is not a build dir this owner keeps (the one build root is %s)\n' "$path" "$root" >&2
+    return 2; }
+  if wa_build_held "$path"; then
+    printf 'onebuild: refused(held): %s is %s, so it is not deleted here\n' "$path" "$(wa_build_hold_note "$path")" >&2
+    return 3
+  fi
+  bytes=$(wa_build_delete "$path" "$kind") || return 3
+  printf 'onebuild: deleted %s (%s)\n' "$path" "$(wa_build_human "$bytes")"
+}
+
 # A script may run this file instead of sourcing it, which keeps every rule in one place and lets a
 # test drive the exact code a build runs.
 if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
@@ -790,6 +988,11 @@ if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
     sweep) shift; wa_build_sweep "$@" >/dev/null ;;
     forget) shift; wa_build_forget "$@" >/dev/null ;;
     report) wa_build_report ;;
-    *) printf 'build-target: target <tree>|target-root|root|cap|prepare <tree>|sweep|forget <tree>|report\n' >&2; exit 2 ;;
+    held) shift; if wa_build_held "$1"; then printf 'held\n'; else printf 'free\n'; exit 1; fi ;;
+    hold) shift; wa_build_hold_write "$@" ;;
+    unhold) shift; wa_build_hold_clear "$1" ;;
+    --path|path|delete) shift; wa_build_delete_path "$@" || exit $? ;;
+    capenforce) shift; wa_build_cap_enforce "${1:--}" >/dev/null ;;
+    *) printf 'build-target: target <tree>|target-root|root|cap|prepare <tree>|sweep|forget <tree>|report|held <dir>|hold <dir> [what]|unhold <dir>|--path <dir>|capenforce <keep>\n' >&2; exit 2 ;;
   esac
 fi

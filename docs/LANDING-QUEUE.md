@@ -373,6 +373,14 @@ landing-queue: prove change/x@9f8e7d6c5b4a: green in 74s on origin/main 0a1b2c3d
                pushes only (round 1 of 3)
 ```
 
+- **Every file the branch changes is PARSED first, in seconds** (`scripts/parse-check.mjs`, the one owner of
+  that list): the added and modified files of `origin/main...<branch>`, read from the branch's commit and never from
+  the worktree, each handed to the parser the tree trusts - `luac -p` of Lua 5.4 (the version the host vendors, not
+  whichever `luac` is first on PATH), `bash -n`, `node --check`, and `JSON.parse` for `.json`. It runs before a
+  prove slot is taken, before the merge and before any ship check, and a file that does not parse is answered
+  `refused(does_not_parse: <file>:<line>)` with nothing merged, proven, enqueued or pushed - so a branch whose own
+  code cannot load never reaches the 15-minute proof that would have graded it (02/12: a `\n` escape that became a
+  real newline in `lua/core/services_cli.lua:282`).
 - **a. The main it would land on is merged INTO THE BRANCH** - in the worker's own worktree - so the tree
   that is proven is the tree the queue will push. A conflict is aborted and comes back to the same worker
   with its paths (`prove_conflict`), a round counted.

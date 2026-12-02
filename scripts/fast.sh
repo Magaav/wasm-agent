@@ -226,6 +226,13 @@ if [ -n "$fast_build_target" ]; then
     *) [ "$(command -v cygpath 2>/dev/null)" ] && fast_build_target=$(cygpath -w "$fast_build_target") ;;
   esac
   echo "fast: build root $fast_build_target ($(du -sh "$fast_build_target" 2>/dev/null | cut -f1 || echo unmeasured) of a $(wa_build_human "$(wa_build_cap_bytes)") cap)"
+  # A SUITE RUN HOLDS ITS BUILD DIR FOR AS LONG AS IT RUNS (amendment 02/12 12:46Z). This is the same shape as a
+  # health run - build at the start, then rows for ten to twenty minutes out of that directory - and another
+  # prove's cap evicts it the same way it evicted health's (02/12: 511 of 659 rows, and the next victim would have
+  # been a door proof, read as 500 reds of a branch). So every run writes its own hold entry (per pid, with its
+  # start time) and clears it on exit; the deleters ask wa_build_held before anything goes.
+  fast_build_hold=$(wa_build_hold_write "$fast_build_target" "fast run in $ROOT (pid $$)" 2>/dev/null) || fast_build_hold=''
+  [ -n "$fast_build_hold" ] && echo "fast: holding $fast_build_target for this run (a deleter skips a held dir)"
   # NOT exported: a row inherits what it is given, and `CARGO_TARGET_DIR` in a row's environment means
   # "the caller named this directory" to `scripts/lib/fast-binary.sh` - the row would then resolve the
   # fast path against this run's build dir instead of its own fixture (measured on this branch: the
@@ -482,7 +489,7 @@ wa_fast_row_failure_lines() { # <log> [max]
     | tr '\t' ' ' | awk '!seen[$0]++' | head -n "$max" | cut -c1-300
 }
 export -f wa_fast_row_failure_line wa_fast_row_failure_lines wa_fast_row_logs 2>/dev/null || true
-trap 'wa_fast_keep_failed_logs; rm -rf "$work"' EXIT
+trap '[ -n "${fast_build_hold:-}" ] && [ -n "${fast_build_target:-}" ] && wa_build_hold_clear "$fast_build_target" 2>/dev/null; wa_fast_keep_failed_logs; rm -rf "$work"' EXIT
 # THE LIVE HOME GUARD (wa-always-opens item 5, 30/11): beside the whole run, a watch that names any row process
 # opening the operator's live stores; after it, the report fails the run by name for one and reaps what outlived its
 # row. Measured 30/11: Victor could not open wa during a suite, and 12 test workers outlived their runs by hours.
@@ -1226,6 +1233,32 @@ check_drain() { # wait for the pool, then print each row's lines and add its cou
   check_pending=""
 }
 check_alone() { check_drain; check_now "$@"; }
+# A STRAY LINE OF PROSE IS A RED ROW, NOT A WARNING (Fable 02/12 16:42Z). MEASURED: two comment lines of
+# scripts/ship-check.sh lost their "# " and bash ran them as commands on every proof; the row exited 0, so its log
+# carried "scripts/ship-check.sh: line 39: is: command not found" and nothing went red. bash -n cannot see it (it is
+# valid syntax) and the exit code hides it, so a script of ours that ran a command it does not have is recorded RED
+# when its output carries one of these lines naming a file under THIS repository's scripts/ tree:
+#   <file>: line <N>: <word>: command not found
+# The file must be ours AND exist: a row that provokes a missing command inside a captured sub-shell prints its own
+# /tmp path (and that output never reaches the row's stream), and a Lua row's message is not this shape. The pattern
+# is anchored - do not widen it.
+wa_fast_stray_command_line() { # <log> [root] -> file:line for each stray line of ours, nothing when clean
+  local log=${1:-} root=${2:-${ROOT:-$(pwd)}} hit f line_no out=''
+  [ -r "$log" ] || return 0
+  root=$(realpath -m -- "$root" 2>/dev/null || printf '%s' "$root")
+  while IFS= read -r hit; do
+    [ -n "$hit" ] || continue
+    f=${hit%: line *}
+    line_no=${hit#*: line }; line_no=${line_no%%:*}
+    case "$f" in /*) ;; *) f="$root/$f" ;; esac
+    f=$(realpath -m -- "$f" 2>/dev/null || printf '%s' "$f")
+    case "$f" in
+      "$root"/scripts/*) [ -f "$f" ] && out="${out}${out:+, }${f#"$root"/}:$line_no" ;;
+    esac
+  done < <(grep -E '^.*: line [0-9]+: .*: command not found$' "$log" 2>/dev/null)
+  printf '%s' "$out"
+}
+
 check_now() { name=$1; shift
   # A SHIP RUNS THE CHECKS ITS DIFF REACHES (five-lanes step 1, 30/11): WA_FAST_CHECKS names them, one per line
   # (scripts/lib/ship-select.mjs derives the list; scripts/ship-check.sh passes it). A check it does not name is
@@ -1300,6 +1333,19 @@ check_now() { name=$1; shift
   for v in ${row_env_saved[@]+"${row_env_saved[@]}"}; do export "${v?}"; done
   ran=$((ran + 1)); ms=$(( $(fast_now_ms) - s ))
   if [ "$c" = 0 ]; then
+    # A STRAY LINE OF PROSE IS A RED ROW, NOT A WARNING (Fable 02/12 16:42Z). Two comment lines of scripts/ship-check.sh
+    # lost their "# " and every proof printed "line 39: is: command not found"; the row exited 0, so nothing was red. A
+    # script of ours that ran a command it does not have has a defect even when its exit code is 0, so this row is RED
+    # and its first error names the file and the line (wa_fast_stray_command_line above, anchored, ours only).
+    local stray
+    stray="$(wa_fast_stray_command_line "$work/check-$name.log" "$ROOT")"
+    if [ -n "$stray" ]; then
+      fails=$((fails + 1)); failed_rows="$failed_rows $name"
+      echo "FAIL $name (exit 0, a stray command): $stray: command not found"
+      echo "fast:   $name ran a line it cannot execute, so it is red; its whole log: $work/check-$name.log"
+      record_row fail checks "$name" 0 "$ms" 0 "$stray: command not found (exit 0: a line of this row's own script ran a command it does not have)"
+      return 0
+    fi
     # THE CHECK'S OWN ROOT IS REMOVED WHEN THE ROW ENDS (planner amendment 2026-12-02T14:55:12Z): it was this row's
     # alone, and it has no reason to wait for the run's cleanup. A FAILING row's root is kept as evidence instead -
     # named in its log where the keeper below reads it, which is how this runner already keeps a row's
@@ -1428,6 +1474,16 @@ if command -v node >/dev/null 2>&1; then
   # prove merges the main a branch would land on into the branch, runs the ship check in the WORKER tree, records
   # the proof for that tree or hands a red back with its rounds; the landing then merges and pushes only.
   check landing-queue-prove node scripts/test-landing-queue-prove.mjs
+  # EVERY PROOF LEAVES A RECORD (mission every-proof-leaves-a-record, 02/12): the one line a prove writes when it ends -
+  # green, red, or died (written by the next reader that finds the started record with no end) - the unwritable record
+  # path that changes no verdict, Fable's rule that a row this branch's own diff touches is never "already red on main",
+  # and the status line's two windows. A real repository, real processes and a stub ship-check.
+  check proof-records node scripts/test-proof-records.mjs
+  # WHO ANSWERS "IS THIS ROW RED ON THE BASE" (mission every-proof-leaves-a-record, amendment 02/12 15:31Z): health
+  # answers once when it has a verdict for the base sha and nothing is re-run (scripts/lib/base-verdict.sh); a row it
+  # called green there and that is red here is the BRANCH's, never main's. The row that a probe of a RED branch was
+  # PROVEN GREEN for. Real ship-check.sh, a fixture repo whose check trips over a file the branch adds.
+  check base-verdict bash scripts/test-base-verdict.sh
   # The lease a lander takes waits out another process's probe (01/12: #237's lander died on "database is locked").
   check sqlite-lease node scripts/test-sqlite-lease.mjs
 check ship-check node scripts/test-ship-check.mjs
@@ -1435,6 +1491,16 @@ check live-home-guard-test bash scripts/test-live-home-guard.sh
 check release-lane bash scripts/test-release-lane.sh
 check factory-health bash scripts/test-factory-health.sh
 check health-end-to-end bash scripts/test-health-end-to-end.sh
+# ONE RECORD, ONE WRITER, AND A VERDICT THAT CANNOT BE SILENT (mission health-verdict-has-one-owner, 02/12):
+# the run beside a landing writes the shared main-health.json; a confirmation whose alone run selected 0 rows is
+# "not judged" and never flaky; more reds than a landing can make is "not judged: environment" with no per-row
+# loop; a stopped run says so in the same record; and the status line says how old the last real verdict is.
+check health-shares-its-record bash scripts/test-health-shares-its-record.sh
+check health-alone-row bash scripts/test-health-alone-row.sh
+check health-environment-broken bash scripts/test-health-environment-broken.sh
+check health-mass-red bash scripts/test-health-mass-red.sh
+check health-stopped-says-so bash scripts/test-health-stopped-says-so.sh
+check health-line bash scripts/test-health-line.sh
 check store-lock-watch bash scripts/test-store-lock-watch.sh
 WA_BIN="$bin" check memory-setup-once bash scripts/test-memory-setup-once.sh
 check factory-artifact bash scripts/test-factory-artifact.sh
@@ -1450,6 +1516,8 @@ check no-progress-watchdog bash scripts/test-no-progress-watchdog.sh
   # kind resolves through, one child per tree inside it, a sweep that deletes what older layouts left,
   # the build cap that evicts the oldest, and the measurement that keeps the per-tree child honest.
   check onebuild node scripts/test-onebuild.mjs
+  # ONE OWNER OF DELETION: the sweep, the cap and the hand`s --path all skip a dir a live process holds.
+  check onebuild-hold bash scripts/test-onebuild-hold.sh
   # Every queue/factory sqlite handle opens through one helper with a busy timeout (Fable 01/12, two lander deaths).
   check sqlite-open node scripts/test-sqlite-open.mjs
   # A build is not a stall: the build lock and the compile say so while they run (01/12, a door proof refused as stalled).
@@ -1913,6 +1981,10 @@ check nodes-probe-not-attached bash scripts/test-nodes-probe-not-attached.sh
 check fast-row-cleared bash scripts/test-fast-row-cleared.sh
 # Only scripts/test.sh ran it, so it read the pool wrapper for a week after 4523d264b and nobody saw (30/11).
 check fast-skip-count bash scripts/test-fast-skip-count.sh
+# A STRAY LINE OF PROSE IS A RED ROW (Fable 02/12 16:42Z): two comment lines in scripts/ship-check.sh lost their "# "
+# and every proof printed "line 39: is: command not found" while nothing went red. The guard is read out of fast.sh and
+# run here, so a drift between the shipped runner and this row fails here.
+check fast-stray-command bash scripts/test-fast-stray-command.sh
 check fast-failed-evidence bash scripts/test-fast-failed-evidence.sh
 # ROWS THIS BRANCH CANNOT RUN ARE NOT WIRED HERE (review r2, A1). Eleven `check` lines named scripts that
 # only exist on change/node-ops (the probe rows, the build-record rows, the rollback row, the restore row,
