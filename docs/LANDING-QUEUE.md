@@ -4,8 +4,10 @@ One lander at a time on the canonical checkout, FIFO, with a lease, a refusal fo
 and a retest decided by what the upstream move actually changed.
 
 `scripts/landing-queue.mjs` (CLI) over `scripts/lib/landing-queue.mjs`. Durable state, no watcher, no
-scheduler, no recurring wake. Wired into `scripts/fast.sh` and `scripts/test.sh` by
-`scripts/test-landing-queue.mjs` (43 checks, ~13 s, self-contained).
+scheduler, no recurring wake. Wired into `scripts/fast.sh` and `scripts/test.sh` by seven rows by subject
+(`scripts/test-landing-queue.mjs`, `-delta`, `-recovery`, `-deploy`, `-ship`, `-train`, `-lane`: 202 checks,
+self-contained, the slowest row 18 s and all seven ~25 s of wall clock because they run in the fast path's pool -
+it was one row of 535 s, measured 01/12 - over the fixture they share, `scripts/lib/landing-queue-fixture.mjs`).
 
 The queue lands ONE branch through canonical main. The pipeline around it - every READY branch, the
 gate, the incoming push, main, the release artifacts, the publish and the node ring - is `wa land`
@@ -135,7 +137,7 @@ What counts as "can change a check result" is data, not a guess: `testRelevant()
 `skills/`, markdown and review/vault paths as documentation, **except** the documents the fast path's
 checks actually read (`CHECK_INPUTS`: the three prompt docs `scripts/sync-prompt-docs.lua` writes and
 compares, and the instruction documents `scripts/check-instructions.mjs` reads). That list is guarded:
-`scripts/test-landing-queue.mjs` parses both scripts and **fails** when either starts reading a
+`scripts/test-landing-queue-delta.mjs` parses both scripts and **fails** when either starts reading a
 document that is not listed, so adding a checked doc cannot silently weaken the skip.
 
 The compiled-inputs classifier is a second implementation of the shell one, pinned by a parity test
@@ -476,7 +478,7 @@ landing-queue: #7 release covered (aarch64-unknown-linux-gnu): covered: node-414
 - the publisher finds its own toolchain (`zig`, one `CARGO_TARGET_DIR` for both Cargo workspaces), so
   a landing needs no caller environment — see `scripts/publish-node-binaries.sh`'s header.
 
-`scripts/test-landing-queue.mjs` proves the call (its fixture's publisher records its arguments and
+`scripts/test-landing-queue-delta.mjs` proves the call (its fixture's publisher records its arguments and
 the row's line) and the failure path, and `scripts/test-node-binaries.sh` proves the toolchain is the
 script's own.
 
