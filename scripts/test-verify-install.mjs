@@ -185,7 +185,7 @@ try {
     check(probes.status!==0&&probes.stdout.trim()==='',`the fixture PATH carries none of the listener probes: ${probes.stdout}`);
 
     const noSs=verify({PATH:noProbePath});
-    const noSsRows=noSs.result.results.filter(item=>item.name==='the listener is the recorded pid');
+    const noSsRows=noSs.result.results.filter(item=>item.name.startsWith('the pid on :') && item.name.endsWith(' is the node'));
     check(noSs.status===0&&noSs.result.failed===0&&noSs.result.skipped===0,
       `a PATH without ss leaves the verdict unchanged: ${JSON.stringify(noSs.result.results.filter(item=>item.status!=='ok'))}`);
     check(noSsRows.length===1&&noSsRows[0].status==='ok'&&/asked via proc/.test(noSsRows[0].detail),
@@ -194,7 +194,7 @@ try {
     // A machine with none of the three cannot be asked at all, and that is not the install's failure.
     const noProbeRoot=path.join(root,'proc-no-probe');fs.mkdirSync(noProbeRoot,{recursive:true});
     const unasked=verify({PATH:noProbePath,WA_PROC_ROOT:noProbeRoot});
-    const unaskedRows=unasked.result.results.filter(item=>item.name==='the listener is the recorded pid');
+    const unaskedRows=unasked.result.results.filter(item=>item.name.startsWith('the pid on :') && item.name.endsWith(' is the node'));
     check(unasked.status===0&&unasked.result.failed===0,
       `a machine that cannot be asked is not a failed install: ${JSON.stringify(unasked.result.results.filter(item=>item.status==='fail'))}`);
     check(unaskedRows.length===1&&unaskedRows[0].status==='skip'&&/not checked/.test(unaskedRows[0].detail),

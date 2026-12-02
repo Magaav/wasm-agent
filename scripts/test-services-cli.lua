@@ -29,16 +29,27 @@ end
 
 assert(json.decode(host.sql_exec('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)', '[]')).ok)
 local master = { role = 'master' }
+-- THIS MACHINE HAS NO UNIT for these checks (02/12): the one answer asks the unit first, and a test that stayed
+-- silent would read the host's own wa-serve.service into the fixture (measured: the run was gated with "served
+-- by pid 1133 (the unit wa-serve.service)" and every lifecycle check after it failed).
+local function run(argv)
+  return cli.run(argv, {
+    exec = function() return '{"code":1,"stdout":"","stderr":"no such unit"}' end,
+    read_file = function(path) error('no such file: ' .. tostring(path)) end,
+    paths = {},
+  })
+end
+
 
 -- Refusals: each one is a code AND a reason, because a script that stops a service must not read
 -- "it refused" as "it stopped".
-check(cli.run({}) == 2, 'no verb is a usage refusal')
-check(cli.run({ 'help' }) == 0, 'help is a request, never a change')
-check(cli.run({ 'frobnicate' }) == 2, 'an unknown verb is refused')
-check(cli.run({ 'start' }) == 2, 'start without a name is refused')
-check(cli.run({ 'status', 'no-such-service' }) == 1, 'status of a service this node does not store is refused')
-check(cli.run({ 'stop', 'no-such-service' }) == 1, 'stop of a service this node does not store is refused')
-check(cli.run({ 'enable', 'no-such-service' }) == 1, 'enable of a service this node does not store is refused')
+check(run({}) == 2, 'no verb is a usage refusal')
+check(run({ 'help' }) == 0, 'help is a request, never a change')
+check(run({ 'frobnicate' }) == 2, 'an unknown verb is refused')
+check(run({ 'start' }) == 2, 'start without a name is refused')
+check(run({ 'status', 'no-such-service' }) == 1, 'status of a service this node does not store is refused')
+check(run({ 'stop', 'no-such-service' }) == 1, 'stop of a service this node does not store is refused')
+check(run({ 'enable', 'no-such-service' }) == 1, 'enable of a service this node does not store is refused')
 
 -- The verb exists in the CLI an operator runs: `lua/core/init.lua` is the dispatch table `wa` falls
 -- through to ("unknown command" came from there), and it must route `services` to this module.
@@ -81,27 +92,27 @@ local name = installed[1]
 local put = services.control({ action = 'put', definition = { name = name }, expected_revision = services.inventory().revision }, master)
 check(put.ok and put.enabled == false, 'the fixture is stored disabled')
 
-check(cli.run({ 'list' }) == 0, 'list prints')
-check(cli.run({ 'list', '--json' }) == 0, 'list --json prints the registry answer')
-check(cli.run({ 'start', name }) == 0, 'start runs it')
+check(run({ 'list' }) == 0, 'list prints')
+check(run({ 'list', '--json' }) == 0, 'list --json prints the registry answer')
+check(run({ 'start', name }) == 0, 'start runs it')
 sleep_ms(1500)
 local row = services.inventory().services[1]
 check(row.live.state == 'running', 'running after `wa services start`: ' .. tostring(row.live.state))
 check(row.enabled == false, 'start does not decide the boot question')
-check(cli.run({ 'status', name }) == 0, 'status prints')
-check(cli.run({ 'status', name, '--json' }) == 0, 'status --json prints the host answer')
-check(cli.run({ 'stop', name }) == 0, 'stop stops it')
+check(run({ 'status', name }) == 0, 'status prints')
+check(run({ 'status', name, '--json' }) == 0, 'status --json prints the host answer')
+check(run({ 'stop', name }) == 0, 'stop stops it')
 sleep_ms(200)
 row = services.inventory().services[1]
 check(row.live.state == 'not_running', 'stopped after `wa services stop`: ' .. tostring(row.live.state))
 check(row.enabled == false, 'stop does not decide the boot question either')
 
-check(cli.run({ 'enable', name }) == 0, 'enable')
+check(run({ 'enable', name }) == 0, 'enable')
 sleep_ms(1500)
 row = services.inventory().services[1]
 check(row.enabled == true and row.live.state == 'running', 'enable starts it and remembers the boot decision')
 check(services.autostart().started[name] ~= nil, 'and autostart finds it already running')
-check(cli.run({ 'disable', name }) == 0, 'disable')
+check(run({ 'disable', name }) == 0, 'disable')
 row = services.inventory().services[1]
 check(row.enabled == false and row.live.state == 'not_running', 'disable stops it and forgets the boot decision')
 check(services.control({ action = 'remove', name = name, expected_revision = services.inventory().revision }, master).ok, 'the fixture is removed again')

@@ -1000,6 +1000,7 @@ fi
 # then waits on never frees; starting a second node beside it collides. So the swap comes first and the
 # old process is then ended - systemd starts the new binary. Read from the process's own cgroup.
 MANAGED_UNIT=""
+MANAGED_RESTART=exit   # the cgroup path proves Restart=always, so ending the pid IS the unit restart
 if [ "$WATCHDOG" = "0" ] && [ "$SUPERVISED" = "0" ] && [ "$WINDOWS" != "1" ] && [ -n "$OLD_PID" ] && [ -r "/proc/$OLD_PID/cgroup" ]; then
   unit="$(sed -n 's#^0::.*/\([^/]*\.service\)$#\1#p' "/proc/$OLD_PID/cgroup" | head -1)"
   case "$(sed -n 's#^0::/\(user\)\.slice/.*#\1#p' "/proc/$OLD_PID/cgroup")" in user) scope="--user" ;; *) scope="" ;; esac
@@ -1007,6 +1008,38 @@ if [ "$WATCHDOG" = "0" ] && [ "$SUPERVISED" = "0" ] && [ "$WINDOWS" != "1" ] && 
     MANAGED_UNIT="$unit"
     say "the node is $unit (Restart=always): swap first, then end pid $OLD_PID and let systemd start the new binary"
   fi
+fi
+# THE SAME QUESTION, ASKED THE ONE WAY (02/12): the shared answer (scripts/lib/service-target.sh) asks the
+# unit in the scope the unit lives in. When it says a unit owns this node's pid, this node is managed even
+# where the cgroup read above cannot see it (a container, a fixture, a supervisor that is not systemd) - one
+# answer, and the cgroup is only how it is spelled when /proc is there.
+if [ -z "$MANAGED_UNIT" ] && [ "$WATCHDOG" = "0" ] && [ "$SUPERVISED" = "0" ] && [ "$WINDOWS" != "1" ]; then
+  if command -v wa_read_node_pid >/dev/null 2>&1; then
+    WA_NODE_PID=""; WA_NODE_PID_SOURCE=none; WA_NODE_PID_CLAIM=""; WA_NODE_UNIT=""
+    wa_read_node_pid
+    if [ "$WA_NODE_PID_SOURCE" = "unit" ]; then
+      MANAGED_UNIT="$WA_NODE_UNIT"
+      MANAGED_RESTART=systemctl
+      say "the node is $MANAGED_UNIT: swap first, then ask systemd to restart it and read its MainPID back"
+    fi
+  fi
+fi
+# UNDER A UNIT NOBODY WRITES serve.pid (02/12). systemd's MainPID is the node; a copy beside the install is a
+# second answer, and it goes stale the moment systemd restarts the node on its own (measured on avell: the file
+# named 2335382 from the upgrade that had restarted the unit, while the unit's MainPID was 1133 after the next
+# boot, with nothing to rewrite it). So the upgrade REMOVES the copy it finds instead of updating it: rewriting
+# it on start would keep a second answer alive for every reader that has not learned to ask systemd.
+record_node_pid() { # <pid> - the one writer, and a no-op while a unit owns the node
+  if [ -n "$MANAGED_UNIT" ]; then
+    if [ -e "$INSTALL_DIR/serve.pid" ]; then
+      rm -f "$INSTALL_DIR/serve.pid" && say "not writing serve.pid: $MANAGED_UNIT owns this node's pid, so the file is removed rather than kept as a second answer"
+    fi
+    return 0
+  fi
+  printf '%s\n' "$1" > "$INSTALL_DIR/serve.pid"
+}
+if [ -n "$MANAGED_UNIT" ] && [ -e "$INSTALL_DIR/serve.pid" ]; then
+  rm -f "$INSTALL_DIR/serve.pid" && say "removed serve.pid: $MANAGED_UNIT owns this node's pid, so a copy of it would be a second answer"
 fi
 # Wait for a listener that is not $1 and answers /health; prints its pid.
 wait_new_listener() {
@@ -1021,6 +1054,36 @@ wait_new_listener() {
   done
   return 1
 }
+# Ask systemd to restart the unit that owns the node, then read back the MainPID it reports: that pid, and only
+# that pid, counts once /health answers from it. WHY THIS EXISTS (Fable 02/12 14:40Z): a unit discovered by the
+# shared answer has NOT been proved to restart the node on exit - only the /proc cgroup path checked
+# Restart=always - so "end the pid and let systemd start the new binary" was a guess there. Killing a pid a
+# unit does not restart leaves the node down; asking the unit is the supported path either way, and the policy
+# is said out loud, because an empty Restart= is exactly the case where the guess was wrong.
+unit_restart_and_pid() {
+  local scope policy pid
+  scope="$(wa_service_scope "$MANAGED_UNIT" 2>/dev/null || true)"
+  if [ -n "$scope" ]; then
+    policy="$(systemctl --user show -p Restart --value "$MANAGED_UNIT" 2>/dev/null | tr -d '\r')"
+  else
+    policy="$(systemctl show -p Restart --value "$MANAGED_UNIT" 2>/dev/null | tr -d '\r')"
+  fi
+  case "$policy" in
+    always) say "$MANAGED_UNIT has Restart=$policy and would come back by itself; asking systemd to restart it anyway, so the pid that answers is its own" ;;
+    *)      say "$MANAGED_UNIT has Restart=${policy:-none}, so ending the pid would leave the node down: restarting the unit with systemctl" ;;
+  esac
+  if [ -n "$scope" ]; then systemctl --user restart "$MANAGED_UNIT" 2>&1 | sed 's/^/    /'
+  else systemctl restart "$MANAGED_UNIT" 2>&1 | sed 's/^/    /'; fi
+  for _ in $(seq 1 900); do
+    pid="$(wa_service_pid "$MANAGED_UNIT")"
+    case "$pid" in ''|*[!0-9]*) sleep 0.1; continue ;; esac
+    [ "$pid" = "${OLD_PID:-}" ] && { sleep 0.1; continue; }
+    case "$(health)" in *'"ok":true'*) printf '%s' "$pid"; return 0 ;; esac
+    sleep 0.1
+  done
+  return 1
+}
+
 phase upgrading stopping
 if [ "$WATCHDOG" = "1" ]; then say "the watchdog stops pid $OLD_PID only after the new kernel has answered /health (and puts it back if it does not)"
 elif [ "$SUPERVISED" = "1" ]; then [ -n "$OLD_PID" ] && say "the sentinel will stop the node (pid $OLD_PID) once the files are swapped"
@@ -1122,11 +1185,15 @@ start_node() {
     # Converted here, at the boundary, because this is where a shell path becomes a Windows argument.
     ui_argument="$UI_DIR"
     if command -v cygpath >/dev/null 2>&1; then ui_argument="$(cygpath -w "$UI_DIR")"; fi
-    local win_pid
+    # A UNIT THAT OWNS THE NODE WRITES NO PID FILE (02/12): systemd records the pid itself, and a copy goes
+    # stale on the next boot. Without a unit, the launcher records the pid it just started - that is the record.
+    local win_pid win_record
     win_pid="$(cygpath -w "$INSTALL_DIR/serve.pid")"
-    powershell.exe -NoProfile -Command "\$deployChild = Start-Process -FilePath '$win_binary' -ArgumentList @('serve','--port','$PORT','--client-port','$CLIENT_PORT','--ui','$ui_argument') -WorkingDirectory '$work' -WindowStyle Hidden -PassThru; [IO.File]::WriteAllText('$win_pid', [string]\$deployChild.Id)" 2>/dev/null
+    win_record=""
+    [ -z "$MANAGED_UNIT" ] && win_record="; [IO.File]::WriteAllText('$win_pid', [string]\$deployChild.Id)"
+    powershell.exe -NoProfile -Command "\$deployChild = Start-Process -FilePath '$win_binary' -ArgumentList @('serve','--port','$PORT','--client-port','$CLIENT_PORT','--ui','$ui_argument') -WorkingDirectory '$work' -WindowStyle Hidden -PassThru$win_record" 2>/dev/null
   else
-    (cd "$RUNTIME_ROOT" && { nohup "$binary" serve --port "$PORT" --client-port "$CLIENT_PORT" --ui "$UI_DIR" >>"$HOME_DIR/node.log" 2>&1 & echo $! > "$INSTALL_DIR/serve.pid"; })
+    (cd "$RUNTIME_ROOT" && { nohup "$binary" serve --port "$PORT" --client-port "$CLIENT_PORT" --ui "$UI_DIR" >>"$HOME_DIR/node.log" 2>&1 & if [ -z "$MANAGED_UNIT" ]; then echo $! > "$INSTALL_DIR/serve.pid"; fi; })
   fi
 }
 
@@ -1265,7 +1332,7 @@ if [ "$WATCHDOG" = "1" ]; then
       # The pid that is listening, from the only process that knows it. `serve.pid` is the install tooling's
       # record of that pid, so the listener check below asks the same question it always did.
       if [ -f "$WATCHDOG_HOME/kernel.pid" ]; then
-        tr -d '[:space:]' < "$WATCHDOG_HOME/kernel.pid" > "$INSTALL_DIR/serve.pid"
+        record_node_pid "$(tr -d '[:space:]' < "$WATCHDOG_HOME/kernel.pid")"
       fi
     else
       say "the watchdog refused or rolled back; its own words are the last lines of $WATCHDOG_OUT"
@@ -1279,8 +1346,12 @@ elif [ "$SUPERVISED" = "1" ]; then
   [ "$UI_OK" = "1" ] && sentinel_restart "upgrade: $(basename "$NEW")" && STARTED=1
 elif [ -n "$MANAGED_UNIT" ]; then
   STARTED=0
-  if [ "$UI_OK" = "1" ] && kill "$OLD_PID" 2>/dev/null; then
-    NEW_LISTENER="$(wait_new_listener "$OLD_PID")" && { printf '%s\n' "$NEW_LISTENER" > "$INSTALL_DIR/serve.pid"; STARTED=1; }
+  if [ "$UI_OK" = "1" ]; then
+    if [ "$MANAGED_RESTART" = "systemctl" ]; then
+      NEW_LISTENER="$(unit_restart_and_pid)" && { record_node_pid "$NEW_LISTENER"; STARTED=1; }
+    elif kill "$OLD_PID" 2>/dev/null; then
+      NEW_LISTENER="$(wait_new_listener "$OLD_PID")" && { record_node_pid "$NEW_LISTENER"; STARTED=1; }
+    fi
   fi
 else
   start_node "$INSTALLED"; STARTED=1
@@ -1288,7 +1359,13 @@ fi
 if [ "$STARTED" = "1" ] && [ "$UI_OK" = "1" ] && wait_health; then
   LISTENER="$(pid_on_port)"
   if [ "$SUPERVISED" = "1" ]; then RECORDED="$(sentinel_node_pid)"
-  else RECORDED="$(tr -d '[:space:]' < "$INSTALL_DIR/serve.pid" 2>/dev/null)"; fi
+  else
+    # WHICH PID IS THE NODE, the one answer (02/12): the unit MainPID under a unit, else the file that names
+    # the port holder. serve.pid alone is wrong exactly where a unit runs the node.
+    WA_NODE_PID=""; WA_NODE_PID_SOURCE=none; WA_NODE_PID_CLAIM=""; WA_NODE_UNIT=""
+    wa_read_node_pid
+    RECORDED="$WA_NODE_PID"
+  fi
   if [ -n "$LISTENER" ] && [ "$LISTENER" = "$RECORDED" ]; then
     # Record the new binary before shipping companion files. If a companion
     # copy fails, installed.txt must still name the binary actually serving.
@@ -1356,7 +1433,7 @@ if [ -n "$MANAGED_UNIT" ]; then
     done
     FAILED_PID="$(pid_on_port)"
     [ -n "$FAILED_PID" ] && kill "$FAILED_PID" 2>/dev/null
-    if BACK="$(wait_new_listener "${FAILED_PID:-none}")"; then printf '%s\n' "$BACK" > "$INSTALL_DIR/serve.pid"; say "rolled back: $(health)"
+    if BACK="$(wait_new_listener "${FAILED_PID:-none}")"; then record_node_pid "$BACK"; say "rolled back: $(health)"
     else say "the previous binary did not come up either - see systemctl status $MANAGED_UNIT"; fi
   else
     say "no backup to roll back to"
