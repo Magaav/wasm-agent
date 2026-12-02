@@ -89,7 +89,11 @@ BASE="${WA_INSTALL_BASE:-https://raw.githubusercontent.com/$REPO_SLUG}"
 # WA_INSTALL_INDEX names one explicitly, and the linux channel below fills it in with the index it just read.
 INSTALL_INDEX="${WA_INSTALL_INDEX:-}"
 REF="${WA_INSTALL_REF:-main}"
-PREFIX_DIR="${WA_INSTALL_DIR:-$HOME/.local/bin}"
+# THE PREFIX IS RESOLVED AFTER THE ARGUMENTS, NOT HERE: --prefix and an empty HOME both decide it, and under
+# `set -eu` the old `${WA_INSTALL_DIR:-$HOME/.local/bin}` turned an unset HOME into the shell error
+# "HOME: unbound variable" - a refusal nobody can act on, from a line that had not decided anything yet.
+PREFIX_DIR="${WA_INSTALL_DIR:-}"
+PORT=8799; CLIENT_PORT=8800; NO_SERVICE=0
 REPO_DIR="${WA_INSTALL_REPO:-}"
 ACTION=install
 JOIN=
@@ -143,8 +147,11 @@ while [ "$#" -gt 0 ]; do
     --rendezvous) need_value --rendezvous "$@"; JOIN="$2"; JOIN_GIVEN=1; shift 2 ;;
     --prefix) need_value --prefix "$@"; PREFIX_DIR="$2"; shift 2 ;;
     --prefix=*) PREFIX_DIR="${1#--prefix=}"; shift ;;
-    --port|--client-port|--trusted-masters) need_value "$1" "$@"; push "$1"; push "$2"; shift 2 ;;
-    --no-service|--adopt|--force) push "$1"; shift ;;
+    --port) need_value --port "$@"; PORT="$2"; push "$1"; push "$2"; shift 2 ;;
+    --client-port) need_value --client-port "$@"; CLIENT_PORT="$2"; push "$1"; push "$2"; shift 2 ;;
+    --trusted-masters) need_value "$1" "$@"; push "$1"; push "$2"; shift 2 ;;
+    --no-service) NO_SERVICE=1; push "$1"; shift ;;
+    --adopt|--force) push "$1"; shift ;;
     --ref) need_value --ref "$@"; REF="$2"; shift 2 ;;
     --base) need_value --base "$@"; BASE="${2%/}"; shift 2 ;;
     --base=*) BASE="${1#--base=}"; BASE="${BASE%/}"; shift ;;
@@ -154,7 +161,72 @@ while [ "$#" -gt 0 ]; do
     *) die "unknown_option: $1 (see --help)" ;;
   esac
 done
+# A RUN THAT CANNOT NAME ITS HOME DOES NOT GUESS A PREFIX (mission installer-writes-only-its-own-home, 02/12).
+# With no --prefix the home is the only place wa can go, and an empty home would name /.local/bin - a path in the
+# root directory - so this refuses by name, before the download and before any write.
+if [ -z "$PREFIX_DIR" ]; then
+  [ -n "${HOME:-}" ] || die 'home_unknown: HOME is empty, so this run cannot say which home it belongs to or where wa goes; set HOME, or pass --prefix DIR (with WA_INSTALL_HOME=<the home it belongs to>)'
+  PREFIX_DIR="$HOME/.local/bin"
+fi
 case "$PREFIX_DIR" in /*) ;; *) die "prefix_not_absolute: $PREFIX_DIR" ;; esac
+
+# ONE HOME FOR THE ONE WRITER THIS SCRIPT OWNS (mission installer-writes-only-its-own-home, 02/12). The core
+# writes the sentinel unit, the env file and the shell startup files; THIS script writes the user's FONTS
+# (`wa setup fonts`, below). All four belong to the home the install lives in - so the rule is stated here in
+# the same words as in scripts/linux/bootstrap.sh, and a prefix outside this home gets no font written into it.
+# In the 01/12 incident the fonts went into the operator's real ~/.local/share/fonts, from a scratch install
+# started in a transient user unit whose HOME was the passwd home.
+install_home="${WA_INSTALL_HOME:-${HOME:-}}"
+install_home="${install_home%/}"
+# AND THE CORE IS HANDED THAT ONE HOME, NOT ASKED TO GUESS IT AGAIN (job 1: resolved once, then carried). The core
+# reads WA_INSTALL_HOME first (scripts/linux/bootstrap.sh), so the home this front door judged the prefix against
+# and the home the core writes cannot drift apart - which is how a shell run and the unit it started could each be
+# sure of a different home on 01/12.
+export WA_INSTALL_HOME="$install_home"
+# THE FONTS ARE NOT WRITTEN BY THIS SHELL, AND THEIR HOME IS NOT ALWAYS THIS SHELL'S HOME: 'wa setup fonts'
+# resolves the USER font directory from WA_HOME_BEFORE_OVERRIDE first (lua/core/font_setup.lua user_home(), set by
+# rust/wa-host when it rewrites HOME to WASM_AGENT_HOME), so a run started from a node-spawned shell - HOME a
+# scratch dir, the override the operator's real home - passes a guard that compares the prefix with $HOME and
+# still writes the real ~/.local/share/fonts. The guard compares the prefix with the home the WRITER will use;
+# that is the only comparison that can be true. Fonts are the one writer here, so home_writes is the only flag.
+font_home="${WA_HOME_BEFORE_OVERRIDE:-$install_home}"
+font_home="${font_home%/}"
+# AND THE UNIT THIS SCRIPT ASKS ABOUT IS THE JUDGED HOME'S (amendment 02/12 09:52:22Z): bootstrap decided
+# whether to write a unit against ``${XDG_CONFIG_HOME:-$install_home/.config}``, so unit_configured must ask the
+# same directory. It asked $HOME's, and with WA_INSTALL_HOME=/scratchA and HOME=/scratchB it reported "the
+# service is NOT configured" about a unit sitting in /scratchA - or the reverse.
+unit_config_home="${XDG_CONFIG_HOME:-$install_home/.config}"
+unit_config_home="${unit_config_home%/}"
+home_writes=0
+if [ -n "$font_home" ]; then
+  case "$PREFIX_DIR/" in
+    "$font_home"/*|"$font_home/") home_writes=1 ;;
+  esac
+fi
+
+# WHAT THE PREFIX HOLDS NOW (amendment 02/12 00:00:31Z, job 9). THIS SCRIPT MAY NOT SAY "nothing was installed"
+# after the core has written: on 01/12 a container run replaced the whole install and then failed on
+# systemd_user_unavailable, and the last line said "nothing was installed" about a prefix that had just been
+# rewritten. The state is read from the files this channel itself writes - the record, the backup --adopt makes,
+# and the pair --rollback restores - and it is printed on the way out, every way out.
+prefix_record() { sed -n "s/^$1=//p" "$PREFIX_DIR/installed.txt" 2>/dev/null | head -1; }
+prefix_backup() { ls -d "$PREFIX_DIR".pre-bootstrap-* 2>/dev/null | tail -1; }
+unit_configured() { [ -f "$unit_config_home/systemd/user/wa-sentinel.service" ]; }
+prefix_state() { # stdout: one paragraph, always true
+  local release via backup
+  if [ -f "$PREFIX_DIR/installed.txt" ]; then
+    release="$(prefix_record release)"; via="$(prefix_record via)"
+    say "prefix: $PREFIX_DIR holds ${release:-a release its record does not name} (via ${via:-no via=}) - the core wrote it"
+  elif [ -e "$PREFIX_DIR/wa" ]; then
+    say "prefix: $PREFIX_DIR holds a wa with no install record"
+  else
+    say "prefix: $PREFIX_DIR is empty - nothing was written there"
+  fi
+  backup="$(prefix_backup)"
+  [ -n "$backup" ] && say "backup: $backup (the install --adopt replaced, whole)"
+  [ -d "$PREFIX_DIR/.prev" ] && say "the pair this install replaced is in $PREFIX_DIR/.prev (--rollback puts it back)"
+  return 0
+}
 
 # ---- 1. what is this machine ---------------------------------------------------------------------
 # `uname` is taken from PATH (not a hardcoded command) because the platform matrix is tested by putting
@@ -220,6 +292,18 @@ fetch() { # URL DEST
   esac
 }
 
+# HOW THIS FRONT DOOR WAS ENTERED, IN ONE PASTE-ABLE LINE (amendment 01/12 23:45:36Z, job 5). The core refuses an
+# install it did not make, and that refusal has to hand back the command that continues it - the same door, the
+# same channel, plus --adopt. A script piped into sh cannot recover its own URL, so this is where it is known.
+if [ -n "$REPO_DIR" ]; then
+  WA_INSTALL_INVOCATION="bash $REPO_DIR/scripts/install.sh"
+else
+  case "$BASE" in
+    file://*) WA_INSTALL_INVOCATION="WA_INSTALL_ALLOW_LOCAL=1 WA_LINUX_RELEASE_ALLOW_LOCAL=1 curl -fsSL $BASE/$REF/scripts/install.sh | sh -s --" ;;
+    *) WA_INSTALL_INVOCATION="curl -fsSL $BASE/$REF/scripts/install.sh | sh -s --" ;;
+  esac
+fi
+export WA_INSTALL_INVOCATION
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/wa-install.XXXXXX") || die 'scratch_unwritable'
 trap 'rm -rf "$tmp"' EXIT
 
@@ -351,7 +435,13 @@ say "running: $CORE_PATH ($CORE_ORIGIN)$( [ "$#" -gt 0 ] && printf ' %s' "$@" )"
 rc=0
 bash "$CORE" "$@" || rc=$?
 if [ "$rc" != 0 ]; then
-  printf 'install: the %s core refused (exit %s); nothing was installed\n' "$CORE_PATH" "$rc" >&2
+  printf 'install: the %s core refused (exit %s).\n' "$CORE_PATH" "$rc" >&2
+  # NOT "nothing was installed": WHAT is installed is a question about the prefix, and the answer is on disk.
+  prefix_state >&2 || true
+  if [ -x "$PREFIX_DIR/scripts/install.sh" ]; then
+    say "to finish an interrupted install: ⧉ $PREFIX_DIR/scripts/install.sh --update" >&2
+    say "to put the replaced pair back:      ⧉ $PREFIX_DIR/scripts/install.sh --rollback" >&2
+  fi
   exit "$rc"
 fi
 
@@ -386,8 +476,15 @@ fi
 # NOT run by a check, and WA_NO_FONT_SETUP=1 (or WA_INSTALL_TEST=1, a fixture) turns it off.
 # A failure is the setup's to report: the node is installed either way, so this never fails the install.
 if [ "$ACTION" != check ] && [ "${WA_NO_FONT_SETUP:-}" != 1 ] && [ "${WA_INSTALL_TEST:-0}" != 1 ]; then
-  if [ -x "$PREFIX_DIR/wa" ]; then
-    "$PREFIX_DIR/wa" setup fonts 2>&1 | sed 's/^/  /' || say "fonts: the font setup reported a problem (run: wa setup fonts --verbose)"
+  if [ "$home_writes" != 1 ] && [ -z "$font_home" ]; then
+    say "home_unknown: fonts: this run cannot say which home wa setup fonts would write (HOME and WA_HOME_BEFORE_OVERRIDE are both empty), so it was not run"
+  elif [ "$home_writes" != 1 ]; then
+    say "foreign_prefix: fonts: the install prefix $PREFIX_DIR is not under the home $font_home that wa setup fonts writes, so it was not run and nothing was written there"
+  elif [ -x "$PREFIX_DIR/wa" ]; then
+    # WITH THE HOME THE GUARD JUDGED IN ITS ENVIRONMENT (amendment 02/12 09:52:22Z): font_setup.user_home()
+    # reads HOME (and WA_HOME_BEFORE_OVERRIDE, which wa-host derives from it), so the guard above compared the
+    # prefix with a home this process must then hand to the writer. HOME=$font_home is that hand-off.
+    HOME="$font_home" "$PREFIX_DIR/wa" setup fonts 2>&1 | sed 's/^/  /' || say "fonts: the font setup reported a problem (run: wa setup fonts --verbose)"
   fi
 fi
 
@@ -399,6 +496,18 @@ if [ "$ACTION" = check ]; then
 fi
 say "done. This node updates with the same command that installed it:"
 say "  $PREFIX_DIR/scripts/install.sh --update"
+# WHAT THIS RUN LEFT BEHIND, in full (job 9): the record, the backup an adoption made, the pair a rollback
+# restores - and, when no unit was written, the state that matters most: installed, not supervised.
+prefix_state
+if ! unit_configured; then
+  if [ "$NO_SERVICE" = 1 ]; then
+    say "the service is NOT configured (--no-service): the binaries are in place and this node is not supervised yet."
+  else
+    say "the service is NOT configured (no wa-sentinel.service in $unit_config_home/systemd/user): the binaries are in place and this node is not supervised yet."
+  fi
+  say "finish it:   ⧉ WA_SENTINEL_AUTOSTART=1 WA_INSTALL_DIR=$PREFIX_DIR WASM_AGENT_PORT=$PORT WASM_AGENT_CLIENT_PORT=$CLIENT_PORT $PREFIX_DIR/wa-sentinel start"
+  say "roll it back: ⧉ $PREFIX_DIR/scripts/install.sh --rollback"
+fi
 case ":$PATH:" in
   *":$PREFIX_DIR:"*) ;;
   *) say "  export PATH=\"$PREFIX_DIR:\$PATH\"   (or open a new shell)" ;;

@@ -635,6 +635,34 @@ function M.installed_updater(install)
   return nil
 end
 
+-- ONE HOME, RESOLVED ONCE, AND CARRIED INTO THE UPDATE UNIT (mission installer-writes-only-its-own-home, 02/12).
+--
+-- WHAT WENT WRONG (01/12, avell): `wa update` starts the installer in a transient `systemd-run --user` unit so
+-- the node can replace its own image. A transient USER unit does NOT inherit the caller environment: it runs
+-- with the USER MANAGER one, whose HOME is the PASSWD home. So a run started with HOME=/scratch and
+-- --prefix /scratch/.local/bin installed into /scratch and then wrote its dotfiles, its sentinel unit and its
+-- env file into the operator REAL home (the unit it installed crash-looped 3226 times on
+-- refused(foreign_home) - the sentinel guard held, the installer writers had none).
+--
+-- The fix is not to ask the manager where the home is: it is to SAY it. paths.home() is the home this process
+-- resolved once at startup (wa-host names it from $HOME or WASM_AGENT_HOME and rewrites HOME to it), so it is
+-- also the home every writer in the caller would write - and it travels to the unit as --setenv=HOME=...,
+-- beside the XDG directories that name the same home when the caller set them. A caller whose home cannot be
+-- read does not start a unit that would guess: unknown is not the passwd home.
+local function carried_environment()
+  local home = slashes(tostring(paths.home() or ""))
+  if home == "" or home == "." then return nil end
+  local args = { "--setenv=" .. quote("HOME=" .. home) }
+  for _, name in ipairs({ "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "WASM_AGENT_HOME" }) do
+    local value = host.getenv(name)
+    if value and value ~= "" then args[#args + 1] = "--setenv=" .. quote(name .. "=" .. slashes(value)) end
+  end
+  return table.concat(args, " ")
+end
+-- Exported for the row that pins the argv (scripts/test-update-release-updater.lua): the unit command is a
+-- string, so the only honest test of it is the string.
+M.carried_environment = carried_environment
+
 local function bootstrap_launcher(dir)
   -- The launcher line from scripts/linux/bootstrap.sh's header: fetch main into the clone first, so the
   -- script that runs is today's, not the copy from the day the clone was made.
@@ -708,8 +736,15 @@ function M.run_release_updater(options, facts, record, updater)
   end
   local unit = "wa-release-update-" .. tostring(math.floor(host.now()))
   local log = slashes(paths.config()) .. "/release-update.log"
+  -- THE UNIT HOME IS THE CALLER HOME, NOT THE MANAGER ONE (01/12: a scratch install wrote the real home).
+  local carried = carried_environment()
+  if not carried then
+    return with({ ok = false, status = "home_unknown", error = "home_unknown",
+      message = "this process could not resolve the home it belongs to, so the update was not started: a unit started without it would install into the passwd home instead of the caller home. Nothing was changed.",
+      next = "run the installer from a shell, where HOME is the one you are in" })
+  end
   local bus = "export XDG_RUNTIME_DIR=\"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}\"; "
-  local started = shell(bus .. "systemd-run --user --collect --quiet --unit " .. quote(unit) ..
+  local started = shell(bus .. "systemd-run --user --collect --quiet " .. carried .. " --unit " .. quote(unit) ..
     " --property=StandardOutput=append:" .. quote(log) .. " --property=StandardError=append:" .. quote(log) ..
     " " .. cmd .. " --update --prefix " .. quote(facts.install) .. " 2>&1")
   if not started or started.code ~= 0 then
@@ -770,8 +805,15 @@ function M.run_release(options, facts, record)
   -- A node started by its sentinel service has no XDG_RUNTIME_DIR, and without it `systemd-run --user`
   -- cannot reach the user manager ("Failed to connect to bus", 04/11 on openclaw). The user's runtime
   -- directory is fixed, so name it when the environment does not.
+  -- THE UNIT HOME IS THE CALLER HOME, NOT THE MANAGER ONE (01/12: a scratch install wrote the real home).
+  local carried = carried_environment()
+  if not carried then
+    return with({ ok = false, status = "home_unknown", error = "home_unknown",
+      message = "this process could not resolve the home it belongs to, so the update was not started: a unit started without it would install into the passwd home instead of the caller home. Nothing was changed.",
+      next = "run the installer from a shell, where HOME is the one you are in" })
+  end
   local bus = "export XDG_RUNTIME_DIR=\"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}\"; "
-  local started = shell(bus .. "systemd-run --user --collect --quiet --unit " .. quote(unit) ..
+  local started = shell(bus .. "systemd-run --user --collect --quiet " .. carried .. " --unit " .. quote(unit) ..
     " --property=StandardOutput=append:" .. quote(log) .. " --property=StandardError=append:" .. quote(log) ..
     " bash " .. quote(script) .. " --prefix " .. quote(facts.install) .. " 2>&1")
   if not started or started.code ~= 0 then

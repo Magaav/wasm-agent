@@ -2,7 +2,7 @@
 # A RELEASE PROVES ITSELF BY INSTALLING ITS OWN PUBLIC BUNDLE (Fable 22/11).
 #
 #   bash scripts/verify-fresh-install.sh --commit <sha40> [--base URL|file://DIR] [--ref REF] [--index URL]
-#        [--root DIR] [--keep] [--with-node] [--no-aarch64] [--no-upgrade] [--timeout SECONDS]
+#        [--root DIR] [--keep] [--with-node] [--no-aarch64] [--no-upgrade] [--no-deploy] [--timeout SECONDS]
 #
 # WHAT IT PROVES, and why it is a program and not a paragraph in a report: a release is done when a machine that
 # has NOTHING can install it. Every 22/11 cut published a bundle nobody had tried on a fresh machine, and the one
@@ -42,12 +42,22 @@
 # release-step failure and the evidence has to outlive the run that made it.
 set -uo pipefail
 
+# A SCRATCH NODE NEVER ANNOUNCES ITSELF (amendment 01/12 23:45:36Z, job 7). The proofs start real nodes in
+# scratch HOMEs (probe_health, the plain verbs, the operation). Each child inherited the CALLER environment, and
+# when that caller is the operator, it carries WASM_AGENT_RENDEZVOUS - the operator LIVE registry. So every scratch
+# node registered itself there under its proof-home name, and six `wa-fresh-proof.*` peers were left in
+# `wa update --all` on the operator machine, offline and unremovable by the proof that made them. A proof of a
+# release is not a fleet member: this script says so once, for every child it starts, and the empty value is what
+# nothing-here (rust/wa-host reads it non-empty, lua/core/nodes.lua reads it as no registry).
+# Fable decides whether the six already registered are forgotten; this script does not touch them.
+WASM_AGENT_RENDEZVOUS=; WASM_AGENT_RELAY=; export WASM_AGENT_RENDEZVOUS WASM_AGENT_RELAY
+
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)" || exit 2
 REPO_SLUG="Magaav/wasm-agent"
 DEFAULT_BASE="https://raw.githubusercontent.com/$REPO_SLUG"
 
 commit=""; base="$DEFAULT_BASE"; ref="main"; index_url=""; root=""
-keep=0; with_node=0; want_aarch64=1; want_upgrade=1; install_timeout=900
+keep=0; with_node=0; want_aarch64=1; want_upgrade=1; want_deploy=1; install_timeout=900
 work=""; node_version=""; EXTRA_KEYS=""
 
 say() { printf 'fresh-install: %s\n' "$*"; }
@@ -77,6 +87,7 @@ while [ "$#" -gt 0 ]; do
     --with-node) with_node=1; shift ;;
     --no-aarch64) want_aarch64=0; shift ;;
     --no-upgrade) want_upgrade=0; shift ;;
+    --no-deploy) want_deploy=0; shift ;;
     -h|--help) usage; exit 0 ;;
     *) printf 'fresh-install: usage: unknown option %s (see --help)\n' "$1" >&2; exit 2 ;;
   esac
@@ -175,6 +186,40 @@ elif [ -z "$new_entry" ]; then
   refuse not_published "the channel publishes no $host_target bundle for $short: a fresh machine on this arch would install SOME OTHER commit, so this release is not installable from its own channel" 1
 fi
 
+# THE REAL HOME IS NOT THIS PROOF OWN (job 3 of mission installer-writes-only-its-own-home, 02/12). On 01/12 a
+# scratch install ran in a transient user unit whose HOME was the passwd home and wrote the operator dotfiles, its
+# sentinel unit, its env file and its fonts - and the fresh prover, which had the whole transaction in front of it,
+# said proved. So the prover now SNAPSHOTS the real home before the first install and asserts it is byte-identical
+# after every leg. The home is read from the PASSWD entry, not from $HOME: the proof itself rewrites HOME for its
+# children, and the one home that must not move is the one the login names. WA_FRESH_REAL_HOME exists for a row
+# that cannot own the operator home; it does not change what the assertion is.
+REAL_HOME="${WA_FRESH_REAL_HOME:-}"
+[ -n "$REAL_HOME" ] || REAL_HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
+[ -n "$REAL_HOME" ] || REAL_HOME="$(cd ~ 2>/dev/null && pwd)"
+real_home_snapshot() { # -> <sha256|absent>  <path>, one line per writer the installers own
+  local f
+  for f in "$REAL_HOME/.config/systemd/user/wa-sentinel.service" "$REAL_HOME/.wasm-agent/env" \
+           "$REAL_HOME/.profile" "$REAL_HOME/.bashrc" "$REAL_HOME/.zshrc" \
+           "$REAL_HOME/.local/share/fonts/waIcons-Regular.ttf" \
+           "$REAL_HOME/.local/share/fonts/JetBrainsMono-Regular.ttf" \
+           "$REAL_HOME/.local/share/fonts/JetBrainsMono-Bold.ttf"; do
+    if [ -f "$f" ]; then printf '%s  %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$f"
+    else printf 'absent  %s\n' "$f"; fi
+  done
+}
+assert_real_home_untouched() { # LEG
+  local leg="$1" now
+  now="$(real_home_snapshot)"
+  [ "$now" = "$REAL_HOME_BEFORE" ] && {
+    say "$leg: the real home $REAL_HOME is byte-identical - its sentinel unit, env file, dotfiles and fonts were not written by this proof"
+    return 0
+  }
+  printf '%s\n' "$REAL_HOME_BEFORE" > "$work/real-home.before"
+  printf '%s\n' "$now" > "$work/real-home.after"
+  refuse real_home_written "$leg: this proof WROTE the real home $REAL_HOME ($(diff "$work/real-home.before" "$work/real-home.after" | sed -n 's/^[<>] //p' | tr '\n' ' ')); a scratch install belongs to its own home, and a proof that writes the operator home is not a proof of an install - the before/after pair is $work/real-home.before and $work/real-home.after" 1
+}
+REAL_HOME_BEFORE="$(real_home_snapshot)"
+
 # ---------------------------------------------------------------- the machinery every proof shares
 free_port() { python3 -c 'import socket
 s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'; }
@@ -203,6 +248,23 @@ with_path() { if [ -n "${1:-}" ]; then RUN_PATH="$1:$PATH"; else RUN_PATH="$PATH
 # against the INSTALLED bytes drops the developer root: it is a statement about the caller's checkout, never
 # about the release. scripts/test-fresh-install.sh proves the drop with its own case, and it fails on the base.
 drop_developer_lua_root() { unset WASM_AGENT_LUA_ROOT; }
+
+# THE PREVIOUS RELEASE, AS AN INDEX OF ITS OWN: the channel's newest entry is THIS release, so the front door
+# would (rightly) install this one; a machine that installed the previous release then ran it. Two legs start
+# from that release (the upgrade, and the deploy-era adoption), so the index is written once.
+prev_index_ready=""
+write_prev_index() { # -> $work/prev-index.json; 0 when there is a previous entry to write
+  [ -n "$prev_entry" ] || return 1
+  [ -n "$prev_index_ready" ] && return 0
+  python3 - "$work/index.json" "$prev_entry" "$work/prev-index.json" <<'PY'
+import json,sys
+doc=json.load(open(sys.argv[1]))
+fields=sys.argv[2].split("\t")
+doc["releases"]=[{"tag":fields[2],"commit":fields[3],"target":fields[1],"manifest_sha256":fields[4],"url":fields[5],"size":int(fields[6]),"node_version":fields[7]}]
+json.dump(doc,open(sys.argv[3],"w"),indent=1)
+PY
+  prev_index_ready=1
+}
 
 # One install, in its own HOME, with the channel this script read and the prefix under that HOME. '$@' is the
 # command and its own arguments (the front door takes --join none, the core --rendezvous none); the common tail
@@ -361,9 +423,11 @@ if [ -n "$host_target" ]; then
   if ! run_in_scratch "$home" "$prefix" "" "$index_url" "$log" -- \
         sh "$ROOT/scripts/install.sh" --base "$base" --ref "$ref" --join none; then
     sed 's/^/  | /' "$log" 2>/dev/null
+    assert_real_home_untouched fresh
     refuse install_failed "fresh: the public one-liner refused ($(tail -2 "$log" 2>/dev/null | tr '\n' ' '))" 1
   fi
   sed 's/^/  | /' "$log" 2>/dev/null
+  assert_real_home_untouched fresh
   verify_installed fresh "$prefix" "$home" "$new_tag" "$log" ""
   proof fresh "$host_target" proved "$new_tag from the public one-liner into a scratch HOME: the core was pinned by the index entry and the release's signature verified, wa --build-info names $short, /health answered ok:true with build $new_tag, wa update --check says current$(node_note)"
 fi
@@ -393,9 +457,11 @@ else
     if ! run_in_scratch "$home" "$prefix" "$work/fakebin-aarch64" "$index_url" "$log" -- \
           sh "$ROOT/scripts/install.sh" --base "$base" --ref "$ref" --join none; then
       sed 's/^/  | /' "$log" 2>/dev/null
+      assert_real_home_untouched aarch64
       refuse install_failed "aarch64: the public one-liner refused the arm64 bundle ($(tail -2 "$log" 2>/dev/null | tr '\n' ' '))" 1
     fi
     sed 's/^/  | /' "$log" 2>/dev/null
+    assert_real_home_untouched aarch64
     verify_installed aarch64 "$prefix" "$home" "$arm_tag" "$log" "$work/fakebin-aarch64"
     proof aarch64 "$arm_target" proved "$arm_tag installed and run under qemu-user ($(basename "$qemu"), binfmt handler enabled): the arch this machine reported came from a fixture uname on PATH, and every bundle byte that executed went through qemu, so this proves the bytes and the installer path for arm64 - not real arm64 hardware$(node_note)"
   fi
@@ -408,13 +474,7 @@ elif [ -z "$prev_entry" ]; then
   proof upgrade "$host_target" not_proved "the channel publishes no earlier $host_target entry, so no machine can be running an older bundle of this channel"
 else
   prev_tag="$(field "$prev_entry" 3)"; prev_commit="$(field "$prev_entry" 4)"
-  python3 - "$work/index.json" "$prev_entry" "$work/prev-index.json" <<'PY'
-import json,sys
-doc=json.load(open(sys.argv[1]))
-fields=sys.argv[2].split("\t")
-doc["releases"]=[{"tag":fields[2],"commit":fields[3],"target":fields[1],"manifest_sha256":fields[4],"url":fields[5],"size":int(fields[6]),"node_version":fields[7]}]
-json.dump(doc,open(sys.argv[3],"w"),indent=1)
-PY
+  write_prev_index || refuse index_invalid "the previous entry could not be written as an index of its own" 2
   home="$work/home-upgrade"; prefix="$home/.local/bin"
   log="$work/install-upgrade.log"; log2="$work/update-upgrade.log"
   say "== upgrade: $prev_tag ($(printf '%.12s' "$prev_commit")) first, then that install's own updater to $new_tag"
@@ -437,9 +497,11 @@ PY
   if ! run_in_scratch "$home" "$prefix" "" "file://$work/prev-index.json" "$log" -- \
         bash "$ROOT/scripts/linux/bootstrap.sh" --index "file://$work/prev-index.json" --rendezvous none; then
     sed 's/^/  | /' "$log" 2>/dev/null
+    assert_real_home_untouched upgrade-previous
     refuse install_failed "upgrade: the previous bundle $prev_tag refused to install ($(tail -2 "$log" 2>/dev/null | tr '\n' ' '))" 1
   fi
   sed 's/^/  | /' "$log" 2>/dev/null
+  assert_real_home_untouched upgrade-previous
   seen="$(build_field "$prefix" "$home" commit)"
   [ "$seen" = "$prev_commit" ] \
     || refuse previous_wrong_commit "upgrade: $prefix/wa reports commit '${seen:-nothing}' and $prev_tag is $prev_commit, so the upgrade would not start from the previous release" 1
@@ -450,12 +512,87 @@ PY
     if ! run_in_scratch "$home" "$prefix" "" "$index_url" "$log2" -- \
           sh "$prefix/scripts/install.sh" --update --base "$base" --ref "$ref" --join none; then
       sed 's/^/  | /' "$log2" 2>/dev/null
+      assert_real_home_untouched upgrade
       refuse update_failed "upgrade: $prev_tag's own updater refused to install $new_tag ($(tail -2 "$log2" 2>/dev/null | tr '\n' ' '))" 1
     fi
     sed 's/^/  | /' "$log2" 2>/dev/null
+    assert_real_home_untouched upgrade
     verify_installed upgrade "$prefix" "$home" "$new_tag" "$log2" ""
     proof upgrade "$host_target" proved "$prev_tag ($(printf '%.12s' "$prev_commit")) installed from the channel, then its own updater --update installed $new_tag: the record, the binary's own build and /health all name $short, and wa update --check says current$(node_note)"
   fi
+fi
+
+# ---------------------------------------------------------------- 4. a deploy.sh-era install, taken over
+# A NODE INSTALLED BY deploy.sh HAS A DEAD END IN IT (amendment 01/12 23:45:36Z, job 6). It is a TREE install: its
+# own update path is its tree deploy (`wa update` -> the sentinel -> scripts/deploy.sh, which builds the checkout
+# and runs the gate). The public front door installs PUBLISHED BUNDLES and refuses a prefix it did not make - and
+# on 01/12 that refusal told the operator to "Re-run with --adopt" without giving a command a person who arrived
+# through `curl ... | sh` could run. So this leg proves the way OFF a tree install, end to end, from the record a
+# deploy.sh/upgrade.sh install actually carries at v0.1.2 (commit 82f5785944d6, the v0.1.2 tag): the front door
+# refuses it by name, hands back the paste-able --adopt command and says the tree deploy is that node's own path,
+# and --adopt then installs this release over it (backing the whole prefix up first) with plain verbs clean.
+#
+# WHAT IT DOES NOT PROVE, and says so in its own line: the tree deploy itself. A prover has no checkout of that
+# node, no build toolchain and no sentinel, so running it here would prove something about this machine instead.
+DEPLOY_COMMIT=82f5785944d6069e0697fd055772b6119a130ff1
+if [ "$want_deploy" != 1 ]; then
+  proof deploy "$host_target" not_proved "--no-deploy was given: this release did not prove that a tree (deploy.sh) install can be taken over onto the published channel"
+elif [ -z "$prev_entry" ]; then
+  proof deploy "$host_target" not_proved "the channel publishes no earlier $host_target entry, so there is no bundle to stand in for a v0.1.2-era tree install"
+else
+  write_prev_index || refuse index_invalid "the previous entry could not be written as an index of its own" 2
+  home="$work/home-deploy"; prefix="$home/.local/bin"
+  log="$work/install-deploy.log"; log2="$work/refuse-deploy.log"; log3="$work/adopt-deploy.log"
+  say "== deploy: a tree install record (via=upgrade.sh, commit $(printf '%.12s' "$DEPLOY_COMMIT")) first, then the front door"
+  [ "$with_node" = 1 ] || seed_node "$prefix"
+  CHANNEL_KEYS="$work/channel-release-keys.txt"
+  if fetch "$base/$ref/config/release-keys.txt" "$CHANNEL_KEYS"; then EXTRA_KEYS="$CHANNEL_KEYS"; fi
+  # THE BYTES a v0.1.2-era tree install has: the previous published bundle (a real signed wa the core verifies).
+  if ! run_in_scratch "$home" "$prefix" "" "file://$work/prev-index.json" "$log" -- \
+        bash "$ROOT/scripts/linux/bootstrap.sh" --index "file://$work/prev-index.json" --rendezvous none; then
+    sed 's/^/  | /' "$log" 2>/dev/null
+    assert_real_home_untouched deploy
+    refuse install_failed "deploy: the previous bundle $prev_tag refused to install ($(tail -2 "$log" 2>/dev/null | tr '\n' ' ')), so there is no tree install to take over" 1
+  fi
+  # THE RECORD scripts/deploy.sh and scripts/upgrade.sh leave: via, its own provenance, and the runtime worktree
+  # the node deploys from. The commit is v0.1.2's - the shape the 01/12 node had.
+  { printf 'commit=%s\n' "$DEPLOY_COMMIT"
+    printf 'branch=main\nvia=upgrade.sh\nsource_provenance=unverified-binary\n'
+    printf 'sha256=%s\n' "$(sha256sum "$prefix/wa" | cut -d' ' -f1)"
+    printf 'at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"; } > "$prefix/installed.txt"
+  printf '%s\n' "$work/no-tree-for-this-leg" > "$prefix/runtime-worktree.txt"
+  # 1. THE REFUSAL: by name, with the tree path it uses and the command that continues.
+  if run_in_scratch "$home" "$prefix" "" "$index_url" "$log2" -- \
+        sh "$ROOT/scripts/install.sh" --base "$base" --ref "$ref" --join none; then
+    assert_real_home_untouched deploy
+    refuse deploy_taken_over_unasked "deploy: the front door INSTALLED over a tree install it did not make (installed.txt says via=$(sed -n 's/^via=//p' "$prefix/installed.txt" | head -1)); an install that does not belong to this channel is taken over only when the operator says --adopt" 1
+  fi
+  assert_real_home_untouched deploy
+  sed 's/^/  | /' "$log2" 2>/dev/null
+  grep -q 'existing_install_not_ours' "$log2" \
+    || refuse deploy_refusal_unnamed "deploy: the front door refused a tree install without naming existing_install_not_ours" 1
+  grep -q 'its own update path is its tree deploy' "$log2" \
+    || refuse deploy_own_path_unnamed "deploy: the refusal does not say that a tree install updates through its own tree deploy, so an operator cannot tell which of the two update paths that node has" 1
+  grep -qF -- "--adopt" "$log2" \
+    || refuse deploy_adopt_unnamed "deploy: the refusal names no --adopt command, so a node installed by deploy.sh has no way on from the same door" 1
+  say "deploy: the front door refused the tree install by name, named the tree deploy as that node's own path, and handed back the --adopt command"
+  # 2. THE WAY ACROSS: --adopt backs the prefix up and installs THIS release over it.
+  if ! run_in_scratch "$home" "$prefix" "" "$index_url" "$log3" -- \
+        sh "$ROOT/scripts/install.sh" --base "$base" --ref "$ref" --join none --adopt; then
+    sed 's/^/  | /' "$log3" 2>/dev/null
+    assert_real_home_untouched deploy
+    refuse update_failed "deploy: --adopt did not install $new_tag over the tree install ($(tail -2 "$log3" 2>/dev/null | tr '\n' ' '))" 1
+  fi
+  assert_real_home_untouched deploy
+  sed 's/^/  | /' "$log3" 2>/dev/null
+  [ ! -e "$prefix/runtime-worktree.txt" ] \
+    || refuse deploy_tree_marker_left "deploy: --adopt installed this release but left $prefix/runtime-worktree.txt, the tree marker wa-host reads at startup: the adopted node would refuse to serve (runtime_worktree_unavailable)" 1
+  say "deploy: the tree marker is gone - the adopted node is a bundle install"
+  backup="$(ls -d "$prefix".pre-bootstrap-* 2>/dev/null | head -1)"
+  [ -n "$backup" ] \
+    || refuse deploy_backup_missing "deploy: --adopt installed over the tree install but left no $prefix.pre-bootstrap-<UTC> copy, so the promise of a way back is not kept" 1
+  verify_installed deploy "$prefix" "$home" "$new_tag" "$log3" ""
+  proof deploy "$host_target" proved "a tree-install record (via=upgrade.sh at $(printf '%.12s' "$DEPLOY_COMMIT"), the v0.1.2 tag) was refused by this release's front door BY NAME with the tree deploy named as that node's own update path and the --adopt command to leave it; --adopt then backed the whole prefix up to $(basename "$backup") and installed $new_tag: the record, the binary's own build, /health and wa status/paths all name $short. The tree deploy itself is NOT run here - a prover has no checkout, no build and no sentinel of that node - and the refusal names it as the path that node already has."
 fi
 
 # ---------------------------------------------------------------- the platforms this channel does not cover
