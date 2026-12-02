@@ -1036,24 +1036,24 @@ function captureCommand({cwd, command, log, env = process.env, echo = true, time
   });
 }
 
-// The same host binary the rest of this machine uses, handed to a pristine tree as WA_BIN only when it
-// cannot be found on PATH: a fresh `git worktree` has no `rust/target`, so a baseline run there would
-// otherwise answer "no wa binary" and be recorded as a tree with no checks at all. PATH wins when it
-// has one, because that is the binary `scripts/fast.sh` itself would pick, and a baseline measured with
-// a different build than the candidate is not a comparison.
+// THE BINARY IS THE RUNNER'S TO RESOLVE, AND IT IS NEVER HANDED ONE FROM ANOTHER COMMIT (mission
+// prove-environment-sees-what-health-sees, 02/12). This used to pick a WA_BIN for a tree whose PATH had no
+// `wa`: the canonical checkout's release binary, else ~/.local/bin/wa. MEASURED on 73f94e74, the release-cuts
+// prove: the queue's own process runs from an orchestrator turn (PATH=/usr/local/bin:/usr/bin, no `wa`), so
+// this function set WA_BIN=/home/victor/.local/bin/wa - a build of 81611d2a, an OLDER commit whose version line
+// says v0.1.3 while the tree says v0.1.4 - and every row of that prove was graded by it. scripts/fast.sh
+// honours an explicit WA_BIN as the caller's choice (scripts/lib/fast-binary.sh), so the whole run was about
+// bytes main did not have: pin-label and build-info were red "on main" in the prove and green in main-health,
+// which grades with a binary of the tip's own compiled inputs.
+//
+// So the environment here is the caller's and nothing more: scripts/fast.sh resolves (and, when it must,
+// builds) the tree's own binary exactly as main-health does, and it refuses BY NAME when it cannot - which is
+// an honest "could not run" (the queue's environment verdict), never a verdict taken with another commit's
+// node. The parameter stays because every call site passes the tree it is about, and a reader of those lines
+// should be able to see which tree a run is for.
 function checksEnvironment(canonical, extra = {}) {
-  const env = {...process.env, ...extra};
-  if (env.WA_BIN) return env;
-  const dirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
-  const onPath = dirs.flatMap(dir => [path.join(dir, 'wa.exe'), path.join(dir, 'wa')])
-    .find(candidate => { try { return fs.statSync(candidate).isFile(); } catch { return false; } });
-  if (onPath) return env;
-  for (const candidate of [path.join(canonical, 'rust', 'target', 'release', 'wa.exe'),
-    path.join(canonical, 'rust', 'target', 'release', 'wa'),
-    path.join(os.homedir(), '.local', 'bin', 'wa')]) {
-    if (fs.existsSync(candidate)) { env.WA_BIN = candidate; break; }
-  }
-  return env;
+  void canonical;
+  return {...process.env, ...extra};
 }
 
 function judgedRun(captured, what) {

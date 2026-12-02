@@ -53,6 +53,25 @@ wa_fast_row_exec() { # <seconds> <label> <binary> <db> [-- <env-argument>...]
   wa_fast_watchdog "$seconds" "$label" -- env "$@" "$bin" --db "$db"
 }
 
+# WHAT A ROW MUST NOT INHERIT: ONE LIST, FOR EVERY KIND OF ROW (mission prove-environment-sees-what-health-sees,
+# 02/12). This is the allow-list the Lua rows have had since the node-ops round, moved out of lua_run so the
+# contract-check rows can have the same one - they had nothing, and inherited the CALLER's session whole.
+#
+# MEASURED on 73f94e74 (the release-cuts prove, .git/wa-landing-queue/prove-...-9d7227a8ad9a.log against
+# ~/.wasm-agent/main-health/fast-73f94e74ea7d.log): a prove is run by scripts/landing-queue.mjs from an
+# orchestrator turn, so its process carries WASM_AGENT_IN_TURN=1, WASM_AGENT_PROVENANCE=orchestrator, the TURN's
+# WASM_AGENT_DB and WA_MESH=1; main-health is run by factory/health-loop.sh from a supervisor and carries none of
+# them. Fourteen rows were red in the prove and green in health on the same commit for that reason alone
+# (measured again by hand: the same four rows, same tree, same binary, only the environment changed -
+# mission-verb and wct-query flipped; see scripts/test-prove-environment.sh).
+#
+# A row that tests one of these variables sets it itself, which is the whole point of an allow-list: the runner
+# hands over what the runner owns (its Lua root, its home, its scratch roots) and nothing else.
+wa_row_unset_flags() { # -> "-u NAME" per line: every WASM_AGENT_*/WA_MESH* this process carries, except the runner's
+  env | sed -n 's/^\(WASM_AGENT_[A-Za-z0-9_]*\)=.*/\1/p; s/^\(WA_MESH[A-Za-z0-9_]*\)=.*/\1/p' |
+    grep -vx -e WASM_AGENT_LUA_ROOT -e WASM_AGENT_HOME -e WASM_AGENT_RENDEZVOUS -e WASM_AGENT_RELAY -e WASM_AGENT_MANAGED
+}
+
 # One definition of "run this test hermetically", used by the parallel batch AND by the serial retry,
 # so the retry measures exactly what the first attempt measured. WA_COMPONENTS_DIR is inside the row's own
 # home (see "the components the Lua rows need" above): a component the test installs lands there, and a
@@ -108,9 +127,7 @@ lua_run() { # <script> <home>
   # goes, except the five the runner itself sets for the row - a short list a reader can check against
   # what the row needs, instead of a list of the leaks somebody happened to notice.
   cleared_flags=()
-  while IFS= read -r entry; do cleared_flags+=(-u "$entry"); done < <(
-    env | sed -n 's/^\(WASM_AGENT_[A-Za-z0-9_]*\)=.*/\1/p; s/^\(WA_MESH[A-Za-z0-9_]*\)=.*/\1/p' |
-      grep -vx -e WASM_AGENT_LUA_ROOT -e WASM_AGENT_HOME -e WASM_AGENT_RENDEZVOUS -e WASM_AGENT_RELAY -e WASM_AGENT_MANAGED)
+  while IFS= read -r entry; do [ -n "$entry" ] && cleared_flags+=(-u "$entry"); done < <(wa_row_unset_flags)
   # The names removed travel to the row as WA_FAST_CLEARED, so the contract is checked from inside the
   # node (scripts/test-fast-row-environment.lua) rather than trusted here.
   # An EMPTY array is empty, never one empty word: '${arr[@]:-}' expands its default when the array is
