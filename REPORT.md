@@ -225,3 +225,36 @@ unless `WASM_AGENT_LUA_ROOT` names a tree, so the row (which runs this tree's Lu
 - `cargo check` of `rust/wa-sentinel` passes; I did not run its full test suite, and no row covers the Rust
   half (the sentinel's own unit path is exercised by the existing `test-node-instances.sh` suite, which needs a
   real user manager and skips here).
+
+## Amendments acted on after the rows
+
+- `[amendment 2026-12-02T13:37:42Z from the planner]` ("ready means the branch's own narrow selection ran
+  green") and `[amendment 2026-12-02T14:06:33Z from the planner]` ("the selection run and the proof are one
+  run") — the second replaces the first. Acted on as the second: the selection is not run here. It is
+  `scripts/required-rows.sh origin/main` = **38 rows**, sorted list sha256
+  `cb7119f5e76d642a3b6f10d91e6084163d59957b3a1e307373b442a7b6fdb288`; the prove the orchestrator queues on
+  the merged tree is the run that judges it, and a second run of those rows in this worktree would not be
+  ready. A `WA_FAST_ROWS` narrow run was started in this tree at load 22 and **cancelled**; the only thing it
+  left behind is a built binary (`/home/victor/wasm-agent/target/m-node-pid-has-one-owner/release/wa`,
+  sha256 `45cca73527836caf1e937ba54ac7f2cd61b5a6b24d8bdaafe989c0f98d931db3`), not a run.
+- `[amendment 2026-12-02T14:08:13Z from the planner]` ("every worker-side row or build run PAUSES until
+  stack 1b's proof has answered") — no row, `fast.sh` or `cargo` run of mine is running or waiting; nothing was
+  started after that stamp.
+
+## Pre-check (the rows this branch wrote or touched), run before the pause order
+
+Each row run ALONE in this worktree, load measured at the start of the batch: **11.92 / 11.82** (unit rows) —
+all green:
+
+| row | result | load |
+|---|---|---|
+| `scripts/test-node-pid-has-one-owner.sh --row unit-verify` | ok (4 checks) | 11.92 |
+| `scripts/test-node-pid-has-one-owner.sh --row unit-upgrade` | ok (4 checks) | 11.92 |
+| `scripts/test-node-pid-has-one-owner.sh --row no-unit-mismatch` | ok (7 checks) | 11.82 |
+| `scripts/test-services-cli-served.lua` (the two new sections) | ok (33 checks) | 11.82 |
+
+Also, before the pause order, and unchanged by this patch: `node scripts/test-verify-install.mjs` green (22
+checks), `scripts/test-services-cli.lua` green (17 checks, lifecycle half skipped: no service fixture). The
+selection's other 34 rows were not run here, by the 14:06 decision.
+
+Status: **written, pre-check pending** (the orchestrator queues the prove).
