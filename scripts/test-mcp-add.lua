@@ -315,5 +315,18 @@ local dead = model_add({ name = 'dead', command = { node, '-e', 'process.exit(3)
 check(dead.ok == false and dead.state == 'not_connected' and has(dead.note, 'dead: not connected') and has(dead.note, 'Next:'), 'a server that exits says why and what next: ' .. short(dead))
 check(row('dead') ~= nil and row('dead').enabled == false, 'and is kept disabled for /mcp to show')
 
+-- A SLOW START SETTLES (mission mcp-add-row-settles, 03/12): add waits for the probe within the connector's own budget
+-- (timeout_seconds, 30 by default), not the one-second default of a single operation await. Main's red under the full
+-- suite was this: a cold node start past 1 s was cancelled and reported "did not finish the probe in 30 s". A server
+-- that answers after 2.5 s is added and turned on, and the wait is the server's, not a timeout.
+local slow = home .. '/row-add-slow.mjs'
+assert(host.write_file(slow, 'await new Promise(r=>setTimeout(r,2500));\n' .. host.read_file(stub)))
+local slow_started = host.monotonic_ms()
+local slow_add = model_add({ name = 'slow', command = { node, slow } })
+local slow_ms = host.monotonic_ms() - slow_started
+check(slow_add.ok == true and slow_add.state == 'on', 'a server that starts in 2.5 s is added and on: ' .. short(slow_add))
+check(slow_ms >= 2500 and slow_ms < 30000, 'within the connector\'s budget: ' .. string.format('%.0f ms', slow_ms))
+drop('slow')
+
 if failed > 0 then print(string.format('mcp-add FAILED %d of %d checks', failed, checks)); os.exit(1) end
 print(string.format('mcp-add ok (%d checks)', checks))
