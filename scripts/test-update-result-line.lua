@@ -138,6 +138,19 @@ deploy("1800000008-hh", { shared = true, healthy = NOW - 100 + 83, idle = 0 })
 ok(follow("1800000099-zz") == nil, "8: another request id does not take the shared result")
 ok(follow("1800000008-hh") == "updated from v0.1.3 (" .. short_a .. ") to v0.1.4 (" .. short_b .. ") in 1:23", "8: its own id does")
 
+-- 8b. a result from an older deploy.sh (no at_epoch, no healthy_epoch) counts to its ISO `at`
+local at_iso = os.date("!%Y-%m-%dT%H:%M:%SZ", NOW - 100 + 75)
+write(config .. "/sentinel/deploy-protocol/1800000010-ii/result.json", json.encode({ ok = true, request_id = "1800000010-ii", at = at_iso }))
+assert(result.record({ request = "1800000010-ii", started_at = NOW - 100, session_id = "", paths = P }))
+local line10 = follow("1800000010-ii")
+ok(line10 and line10:find(" in 1:15$"), "8b: an older result counts to its ISO at: " .. tostring(line10))
+-- 8c. from == to is not printed as a move
+assert(result.record({ request = "1800000011-jj", started_at = NOW - 100, session_id = "", from_commit = B, paths = P }))
+write(install .. "/rollback/kept.txt", "kept_utc=x\nreplaced_by=0000000000000000000000000000000000000000\n")
+write(config .. "/sentinel/deploy-protocol/1800000011-jj/result.json", json.encode({ verdict = "installed", request_id = "1800000011-jj", healthy_epoch = NOW - 90 }))
+local line11 = follow("1800000011-jj")
+ok(line11 == "updated to v0.1.4 (" .. short_b .. ") in 0:10", "8c: no 'from X to X': " .. tostring(line11))
+
 -- 9. the wiring
 local function src(path) return tostring(host.read_file(path) or "") end
 local init, chat_src, slash = src("lua/core/init.lua"), src("lua/core/chat.lua"), src("lua/core/update_slash.lua")

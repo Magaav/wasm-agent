@@ -59,6 +59,20 @@ local function same_commit(a, b)
   local n = math.min(#a, #b)
   return a:sub(1, n) == b:sub(1, n)
 end
+-- "2026-12-03T13:44:41Z" -> epoch seconds (UTC), nil for anything else: deploy.sh's `at`, for a result an older
+-- deploy.sh wrote without at_epoch.
+local function iso_epoch(text)
+  local y, mo, d, h, mi, s = tostring(text or ""):match("^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)Z$")
+  if not y then return nil end
+  y, mo, d = tonumber(y), tonumber(mo), tonumber(d)
+  y = mo <= 2 and y - 1 or y
+  local era = (y >= 0 and y or y - 399) // 400
+  local yoe = y - era * 400
+  local doy = (153 * (mo + (mo > 2 and -3 or 9)) + 2) // 5 + d - 1
+  local doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+  local days = era * 146097 + doe - 719468
+  return days * 86400 + tonumber(h) * 3600 + tonumber(mi) * 60 + tonumber(s)
+end
 local function now() return math.floor(tonumber(host.now and host.now() or os.time()) or 0) end
 
 -- Every path, named once; `options` may point any of them at a fixture.
@@ -167,6 +181,10 @@ function M.facts(options)
     out.from_commit = trim(asked.from_commit)
     out.from_version = trim(asked.from_version) ~= "" and trim(asked.from_version) or nil
   end
+  -- "from X to X" says nothing: a from that IS what runs now is dropped (a failure names it as what was put back)
+  if verdict ~= "failed" and out.from_commit and same_commit(out.from_commit, installed_commit) then
+    out.from_commit, out.from_version = nil, nil
+  end
   -- did the swap happen? the idle wait is recorded only by upgrade.sh, and the installing phase only once it starts
   local swapped = number(result.idle_wait_s) ~= nil or number(result.healthy_epoch) ~= nil
   for _, phase in ipairs(type(result.phases) == "table" and result.phases or {}) do
@@ -175,7 +193,7 @@ function M.facts(options)
   out.swapped = swapped
   -- seconds: from the command's start to the node answering (a failure: to the result). No sidecar, no number.
   local started = asked and number(asked.started_at) or nil
-  local ended = (verdict ~= "failed" and number(result.healthy_epoch)) or number(result.at_epoch)
+  local ended = (verdict ~= "failed" and number(result.healthy_epoch)) or number(result.at_epoch) or iso_epoch(result.at)
   if started and ended and ended >= started then
     out.seconds = ended - started
     local idle = number(result.idle_wait_s)
