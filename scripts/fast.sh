@@ -243,6 +243,14 @@ case "${FAST_BIN_CODEMODE:-unknown}" in
   unknown) echo "fast: this binary does not report code-mode assets; a row that needs them says so by name" ;;
 esac
 bin="$FAST_BIN"
+# THE BINARY THIS RUN RESOLVED, KEPT APART FROM THE COPY IT PINS (2026-12-03). `bin` is reassigned below to
+# the pinned copy inside this run's own scratch ($work/bin/wa, scripts/lib/fast-pin.sh) so no row can execute
+# anything else - and that scratch is deleted on exit (the trap at the end of this file). Recording THAT path
+# as the run's binary made the reader of the record judge a file that is always gone by then: MEASURED 02/12
+# and 03/12, main-health wrote "not judged: the binary this run measured (...) went away while it ran" for a
+# run with a red row, twice, while nothing had touched the run. `bin_resolved` outlives the run, and it is
+# what the record names.
+bin_resolved="$bin"
 # THE TERMINAL PROGRAM (mission wa-term-own-program, the last slice). The node DRAWS THROUGH IT: since
 # the in-process transcript was deleted, every `wa chat` in every row below attaches to `wa-term`, and a
 # row that cannot find it refuses by name instead of drawing. So it is built here, unconditionally,
@@ -296,11 +304,15 @@ fi
 for stale in "$scratch_root"/wa-fast-*; do
   [ -d "$stale" ] || continue
   [ -f "$stale/pid" ] || continue
-  # -n: do not wait. Success means NOBODY holds it, and the fd stays open only for this test.
-  if ( exec 9>>"$stale/lock" 2>/dev/null && flock -n 9 ) 2>/dev/null; then
-    stale_pid=$(cat "$stale/pid" 2>/dev/null)
-    rm -rf "$stale" 2>/dev/null && echo "fast: reclaimed $stale (pid ${stale_pid:-unknown} released its lock: an interrupted run)"
+  # ONE QUESTION, ONE FUNCTION (2026-12-03): scripts/lib/scratch-home.sh, wa_scratch_live - the SAME held-flock
+  # test this loop used to spell inline, -n and never a wait. Every sweeper asks it, so a directory a live run
+  # measures from cannot be deleted by a sweeper that answered the question its own way.
+  if wa_scratch_live "$stale"; then
+    echo "fast: left $stale alone (a live run holds its lock)"
+    continue
   fi
+  stale_pid=$(cat "$stale/pid" 2>/dev/null)
+  rm -rf "$stale" 2>/dev/null && echo "fast: reclaimed $stale (pid ${stale_pid:-unknown} released its lock: an interrupted run)"
 done
 work=$(mktemp -d "$scratch_root/wa-fast-XXXXXX")
 # THE OWNER'S LOCK COMES BEFORE THE PID (review r2, A3 - a real race in the shape I wrote first).
@@ -558,8 +570,8 @@ echo "fast: env contract: every row gets its own scratch WASM_AGENT_HOME, WA_COM
 result_rows="$work/result"; mkdir -p "$result_rows" 2>/dev/null || true
 export RESULT_ROWS="$result_rows"
 named_skips="$work/named-skips.tsv"; : > "$named_skips" 2>/dev/null || true
-printf 'node\t%s\nnode_sqlite\t%s\ncargo\t%s\nwasi_sdk\t%s\nlua\t%s\nroot\t%s\ncommit\t%s\nbranch\t%s\nbin\t%s\nbin_sha256\t%s\n' \
-  "$node_version" "$node_sqlite" "$cargo_version" "$wasi_sdk" "$lua_version" "$ROOT" "$commit" "$branch" "$bin" "${bin_sha:-unknown}" \
+printf 'node\t%s\nnode_sqlite\t%s\ncargo\t%s\nwasi_sdk\t%s\nlua\t%s\nroot\t%s\ncommit\t%s\nbranch\t%s\nbin\t%s\nbin_pinned\t%s\nbin_sha256\t%s\n' \
+  "$node_version" "$node_sqlite" "$cargo_version" "$wasi_sdk" "$lua_version" "$ROOT" "$commit" "$branch" "${bin_resolved:-$bin}" "$bin" "${bin_sha:-unknown}" \
   > "$work/env.tsv" 2>/dev/null || true
 record_row() { # <status: pass|fail|skip> <section> <name> <exit> <ms> <environment 0|1> <first error or reason>
   local file
@@ -1412,6 +1424,11 @@ WA_BIN="$bin" check features-canary-installed bash scripts/test-features-canary-
 # route refused every request before the model on every binary install - and no row noticed, because every row
 # ran from a checkout.
 WA_BIN="$bin" check binary-data-files bash scripts/test-binary-data-files.sh
+
+# A LIVE RUN HOLDS ITS SCRATCH (mission a-live-run-holds-its-scratch): the one "is this scratch live"
+# question, the sweeper asking it, and the record naming a binary that outlives the run.
+check scratch-live bash scripts/test-fast-scratch-live.sh
+check health-judges bash scripts/test-health-judges-a-finished-run.sh
 # ONE KEY DECIDES COVER, SKIP AND INSTALL (mission embedded-key-is-one-set).
 check embedded-key bash scripts/test-embedded-key-is-one-set.sh
 WA_BIN="$bin" check tz-component bash scripts/test-tz-component.sh
