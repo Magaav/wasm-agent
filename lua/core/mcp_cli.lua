@@ -12,6 +12,75 @@ local M = {}
 
 local balloon = dofile('lua/core/balloon.lua')
 
+-- `add <name> <url | program [args...]> [--tools a,b] [--read a,b]`: the words of `/mcp add` and `wa mcp add`,
+-- read into the one owner's arguments (`mcp.add`). --tools narrows the approved set (each 'write'); --read marks
+-- names 'read', which only a person's door may do. Words are split on spaces: a program or url with a space in
+-- it is not expressible here (the model's door takes a list).
+M.ADD_USAGE = 'usage: add <name> <url | program [args...]> [--tools a,b] [--read a,b]'
+function M.parse_add(words)
+  local args, positional = {}, {}
+  local index = 1
+  while index <= #words do
+    local word = words[index]
+    if word == '--tools' or word == '--read' then
+      local list = words[index + 1]
+      if not list or list == '' then return nil, word .. ' takes a comma-separated list of tool names' end
+      local names = {}
+      for name in list:gmatch('[^,]+') do names[#names + 1] = name end
+      if word == '--tools' then
+        args.tools = args.tools or {}
+        for _, name in ipairs(names) do args.tools[name] = args.tools[name] or 'write' end
+      else
+        args.read = args.read or {}
+        for _, name in ipairs(names) do args.read[#args.read + 1] = name end
+      end
+      index = index + 2
+    elseif word:sub(1, 2) == '--' then
+      return nil, 'add does not take ' .. word
+    else
+      positional[#positional + 1] = word
+      index = index + 1
+    end
+  end
+  if #positional < 2 then return nil, M.ADD_USAGE end
+  args.name = positional[1]
+  if positional[2]:match('^https?://') then
+    if #positional > 2 then return nil, 'a url takes no arguments after it' end
+    args.url = positional[2]
+  else
+    args.command = {}
+    for position = 2, #positional do args.command[#args.command + 1] = positional[position] end
+  end
+  return args
+end
+
+-- What a person reads after an add: the owner's own sentence, then the reason and the next step when it has one.
+local function add_lines(answer)
+  local lines = { '  ' .. tostring(answer.note or answer.error or 'not added') }
+  if answer.ok ~= true and answer.next and not tostring(answer.note or ''):find('Next:', 1, true) then
+    lines[#lines + 1] = '  next: ' .. tostring(answer.next)
+  end
+  if answer.ok == true and type(answer.tools) == 'table' and #answer.tools > 0 then
+    lines[#lines + 1] = '  tools: ' .. table.concat(answer.tools, ', ')
+  end
+  return lines
+end
+function M.add(words, ctx, emit)
+  local args, problem = M.parse_add(words)
+  if not args then
+    emit('  ' .. problem)
+    return { ok = false, error = 'mcp_add_usage', note = problem }
+  end
+  local answer = dofile('lua/core/mcp_command.lua').add(ctx, args)
+  for _, line in ipairs(add_lines(answer)) do emit(line) end
+  return answer
+end
+local function words_of(text)
+  local words = {}
+  for word in tostring(text or ''):gmatch('%S+') do words[#words + 1] = word end
+  return words
+end
+
 -- Why a change was refused, in the words of the rule that refused it. The registry's error codes are
 -- precise but terse; a reader at a prompt needs the next action, not only the code.
 local function refusal(answer)
@@ -105,6 +174,14 @@ function M.run(argument, opts)
     local answer = command.refresh_peers()
     emit('  ' .. command.refresh_text(answer))
     return answer
+  end
+
+  -- `/mcp add <name> <url | program ...>`: put, probe, approve and turn on, through the one owner (`mcp.add`). Three
+  -- words at least, so `/mcp add on` still reaches a connector whose key is `add`.
+  if rest:match('^add%s+%S+%s+%S+') then
+    local words = words_of(rest)
+    table.remove(words, 1)
+    return M.add(words, ctx, emit)
   end
 
   -- `/mcp <key> share <node> [replace]`: copy this node's connector to a peer, disabled there (operator 17/11).
@@ -271,7 +348,7 @@ function M.run(argument, opts)
     return answer
   end
 
-  emit('  usage: /mcp [<key>] [on|off|probe|login]')
+  emit('  usage: /mcp [<key>] [on|off|probe|login], or /mcp add <name> <url | program [args...]>')
   return { ok = false, error = 'usage' }
 end
 
@@ -292,6 +369,7 @@ function M.run_cli(argv, opts)
   local verb = tostring(argv[1] or '')
   local function usage()
     emit('usage: wa mcp list [--all] [--refresh] [--width <columns>]   the MCP connectors this node can use')
+    emit('       wa mcp add <name> <url | program [args...]> [--tools a,b] [--read a,b]   add one and turn it on')
     emit('  --all      also print the rows the list folds away (other nodes, retired) and each connector')
     emit('  --refresh  ask the other nodes for their connectors now, then print (the list itself never waits)')
     emit('  --width    the column count to lay the rows out for (80 by default)')
@@ -301,6 +379,14 @@ function M.run_cli(argv, opts)
   if verb == '--help' or verb == '-h' then
     usage()
     return { ok = true, usage = true }
+  end
+  -- `wa mcp add`: the operator's own terminal, through the same owner as /mcp add and the model's tool.
+  if verb == 'add' then
+    local words = {}
+    for index = 2, #argv do words[#words + 1] = tostring(argv[index]) end
+    local answer = M.add(words, opts.ctx or { role = 'master', user_id = 'cli' }, emit)
+    if answer.ok ~= true then answer.exit = answer.error == 'mcp_add_usage' and 2 or 1 end
+    return answer
   end
   if verb ~= 'list' then
     usage()

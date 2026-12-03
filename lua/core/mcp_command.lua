@@ -960,6 +960,19 @@ function M.detail_text(entry, width)
   return balloon.text(set.views, width or balloon.WIDTH)
 end
 
+-- ---------------------------------------------------------------- add
+--
+-- `/mcp add` and `wa mcp add`: a person's add, through the one owner (`mcp.add`). The ctx is the person's (no
+-- `model` flag), so it may grant 'read'; everything else - the default approval, the refusals, the sentence - is
+-- the owner's and the same as the model's door.
+function M.add(ctx, args)
+  local answer = mcp_module().add(args, ctx)
+  audit(ctx, 'add', { connector = type(args) == 'table' and (args.name or args.id) or nil, where = 'this node',
+    ok = answer.ok == true, error = answer.error, state = answer.state,
+    tools = type(answer.tools) == 'table' and #answer.tools or nil, by = type(ctx) == 'table' and ctx.user_id or nil })
+  return answer
+end
+
 -- ---------------------------------------------------------------- reconnect
 --
 -- "Reconnect" is the registry's own `probe`: read the tool list again and cache it. A stale connector
