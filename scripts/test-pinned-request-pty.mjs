@@ -211,8 +211,20 @@ try {
   } catch { sawAt = -2; }
   check('the copy is announced in the balloon over the top rows (its words on row 2)', sawAt === 2,
     'the message is on row ' + sawAt + ' (0-based), not 2:\n' + rows().slice(0, 4).join('\n'));
-  check('and the balloon is framed: a divider on row 0 and under the words',
-    /^─+│?$/.test((rows()[0] || '').trim()) && /^─+│?$/.test((rows()[3] || '').trim()), rows().slice(0, 4).join('\n'));
+  // Victor, 03/12: the divider REACHES the bar's column and nothing of the scrollbar stands beside
+  // it. It used to stop one cell short with the track's glyph after it (the row regex above tolerated
+  // that `│`), and on the pin's row - which the box's first divider lands on - it ran over the column
+  // to the window's edge. The box's rows are the frame's whole width, so each divider is exactly COLS
+  // cells of `─`, and the bar's column is the last of them.
+  const cellsOf = row => [...(row || '')].length;
+  const lastCell = row => [...(row || '')].slice(-1)[0] ?? ' ';
+  const boxFramed = () => {
+    const frame = rows();
+    return /^\u2500+$/.test((frame[0] || '').trim()) && /^\u2500+$/.test((frame[3] || '').trim())
+      && cellsOf(frame[0]) === COLS && cellsOf(frame[3]) === COLS;
+  };
+  check('and the balloon is framed: a divider on row 0 and under the words, each reaching the bar\u2019s column',
+    boxFramed(), rows().slice(0, 4).join('\n') + '\nrow 0: ' + cellsOf(rows()[0]) + ' cells, row 3: ' + cellsOf(rows()[3]) + ' cells, COLS is ' + COLS);
   const withNotice = rows();
   // Centred: the message's first cell is (width - len) / 2, within one.
   {
@@ -269,6 +281,36 @@ try {
   check('and it goes back to exactly the frame it had before it',
     after.join('\n') === settled.join('\n'),
     'before:\n' + settled.slice(0, 4).join('\n') + '\nafter:\n' + after.slice(0, 4).join('\n'));
+
+  // ---- THE BOX OVER THE PIN'S ROW (Victor, 03/12) ------------------------------------------------
+  // Scrolled, the pin holds row 0 and the box COVERS it: the first divider stands where the pin was,
+  // not under it, and the column of the scrollbar is the box's on every one of its four rows. When
+  // the box goes the pin's row comes back byte for byte, the track's cell in its last column - which
+  // is the other half of the same rule: the pin's content ends at the last CONTENT column
+  // (`text_width`), and the cell after it belongs to the scrollbar, not to the pin.
+  // THE DRAFT STILL HOLDS THE 11 CHARACTERS the copy above selected, so this is a real copy of the
+  // same text (a second `C-a`/`C-c` on it) - the same gesture, the same words, at the same scroll
+  // position.
+  const pinFrame = rows();
+  check('the pin holds the top row before the box, with the track in the scrollbar\u2019s column',
+    veryTop().startsWith('\u276f') && cellsOf(pinFrame[0]) === COLS && lastCell(pinFrame[0]) === '\u2502',
+    JSON.stringify(pinFrame[0]) + ' (' + cellsOf(pinFrame[0]) + ' cells, last ' + JSON.stringify(lastCell(pinFrame[0])) + ')');
+  key(['C-c']);
+  await waitFor(() => (rows().some(row => row.includes('Copied 11 characters')) ? true : null), 'the box over the pin', 6000);
+  const boxed = rows();
+  check('the box replaces the pin\u2019s row instead of sitting under it',
+    /^\u2500+$/.test((boxed[0] || '').trim()) && !(boxed[0] || '').includes('\u276f') && !(boxed[1] || '').includes('\u276f'),
+    boxed.slice(0, 4).join('\n'));
+  check('and not one of its four rows leaves the scrollbar\u2019s column to the bar',
+    [0, 1, 2, 3].every(at => !['\u2502', '\u2503', '\u2588'].includes(lastCell(boxed[at]))),
+    [0, 1, 2, 3].map(at => at + ' ends ' + JSON.stringify(lastCell(boxed[at]))).join(', ') + '\n' + boxed.slice(0, 4).join('\n'));
+  await waitFor(() => (!screen().includes('Copied 11 characters') ? true : null), 'the box to go', 8000);
+  const pinBack = rows();
+  check('and the pin\u2019s row comes back byte for byte, the track\u2019s cell in its last column',
+    pinBack[0] === pinFrame[0] && lastCell(pinBack[0]) === '\u2502', JSON.stringify(pinBack[0]));
+  check('and the rows under the box are the frame from before it',
+    pinBack.slice(BALLOON, ROWS - 5).join('\n') === pinFrame.slice(BALLOON, ROWS - 5).join('\n'),
+    'before:\n' + pinFrame.slice(0, 4).join('\n') + '\nafter:\n' + pinBack.slice(0, 4).join('\n'));
 
   // ---- an ERROR stays until the next key ---------------------------------------------------------
   key(['C-v']);  // no WAYLAND_DISPLAY/DISPLAY in this scratch env: the clipboard refuses
