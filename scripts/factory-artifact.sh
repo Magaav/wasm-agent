@@ -116,14 +116,21 @@ tag=$(sed -n 's/.*publish-node-binaries ok: \([^ ]*\).*/\1/p' "$log" | tail -1)
 # INSTALLABLE BY DOWNLOAD, from the publisher's own completeness line (scripts/lib/release-completeness.sh via
 # landing-components-publish.sh: "installable-by-download: <sha12> is NOT installable by download: <asset> missing").
 # Anything but a plain yes is a no with its why, and done_for builds it again (Fable 30/11).
+crc() { # <commit> -> runs the completeness CHECK: the seam first, then the tree, then the repo
+  local script="${WA_ARTIFACT_COMPLETENESS:-$tree/scripts/check-release-complete.sh}"
+  [ -f "$script" ] || script="${repo:+$repo/scripts/check-release-complete.sh}"
+  [ -f "$script" ] || return 3
+  bash "$script" "$@"
+}
+
 verdict() {
   # ONE SOURCE (2026-12-03): the completeness CHECK answers this, never the publisher log text - measured,
   # artifacts.tsv said "installable by download: yes" for node-7507789279a6 while the check said the
   # manifest was missing. The log line stays where it was: what the publisher CLAIMED, not what is true.
   inst="$(completeness_of "$tree" "$newest" "$repo" | sed 's/^no (/NOT installable by download: /; s/)$//; s/^yes$/complete/')"
   # On a re-ask the publisher's line is the old answer: ask the release itself.
-  if [ "$tries" -gt 0 ] && [ -f "$tree/scripts/check-release-complete.sh" ]; then
-    inst_out=$(bash "$tree/scripts/check-release-complete.sh" "$newest" 2>&1) && inst="complete node-${newest:0:12}" \
+  if [ "$tries" -gt 0 ] && { [ -n "${WA_ARTIFACT_COMPLETENESS:-}" ] || [ -f "$tree/scripts/check-release-complete.sh" ]; }; then
+    inst_out=$(crc "$newest" 2>&1) && inst="complete node-${newest:0:12}" \
       || { inst=$(printf '%s\n' "$inst_out" | grep 'NOT installable' | tail -1); [ -n "$inst" ] || inst=$(printf '%s\n' "$inst_out" | tail -1); }
   fi
   # A COVERED COMMIT INSTALLS FROM ITS COVERING RELEASE (deploy.sh takes it): the publisher's completeness line asks for
@@ -131,16 +138,16 @@ verdict() {
   # missing" while node-8dd2e0b44950 covered it). So ask the covering release's completeness, and - when components.lock
   # moved since that commit - whether THIS commit's bundle is published.
   covering=$(sed -n 's/.*publish-node-binaries: covered: .*(source_commit \([0-9a-f]\{40\}\).*/\1/p' "$log" | tail -1)
-  if [ "$rc" = 0 ] && [ -n "$covering" ] && [ -f "$tree/scripts/check-release-complete.sh" ]; then
+  if [ "$rc" = 0 ] && [ -n "$covering" ] && { [ -n "${WA_ARTIFACT_COMPLETENESS:-}" ] || [ -f "$tree/scripts/check-release-complete.sh" ]; }; then
     # BY ITS EXIT STATUS (30/11): a complete release's LAST line is "check-release-complete: installable by download:
     # <sha12>", so reading `tail -1` for "complete" called every covered commit not installable.
-    inst_out=$(bash "$tree/scripts/check-release-complete.sh" "$covering" 2>&1); crc=$?
+    inst_out=$(crc "$covering" 2>&1); crc=$?
     if [ "$crc" = 0 ]; then inst="complete (covering release of ${covering:0:12})"
     else inst=$(printf '%s\n' "$inst_out" | grep 'NOT installable' | tail -1); [ -n "$inst" ] || inst=$(printf '%s\n' "$inst_out" | tail -1); fi
     case "$inst" in
       "complete "*)
         if ! git -C "$tree" diff --quiet "$covering" "$newest" -- components.lock 2>/dev/null; then
-          comp=$(bash "$tree/scripts/check-release-complete.sh" "$newest" --components 2>&1 | tail -1)
+          comp=$(crc "$newest" --components 2>&1 | tail -1)
           case "$comp" in components=published*) ;; *) inst="${newest:0:12} is NOT installable by download: its components bundle (${comp#*note=})" ;; esac
         fi ;;
     esac
