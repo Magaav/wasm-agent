@@ -1941,6 +1941,12 @@ check status-resets env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-
   # cache tokens and dollars and a daily ceiling that refuses the next turn while the running one finished.
   # Scratch homes and a local stub: nothing leaves the machine and no key is real.
   WA_BIN="$bin" check anthropic-api-key python3 scripts/test-anthropic-api-key.py
+  # THE VAULT'S MCP ENTRIES (C2a, mission mcp-creation-is-boring): the real vault/wa_vault.py against stub
+  # upstreams on 127.0.0.1, a random canary token never printed. The door refuses a browser's shape, the
+  # route needs the generation, sets the header toward the bound upstream only, asks identity and redacts an
+  # echo; a failed store write leaves the old token serving; the token is in no answer, log or vault.json.
+  # No binary, no node; ~1.5 s.
+  check vault-mcp-route python3 scripts/test-vault-mcp-route.py
   # THE RUN BLOCK AS THE OPERATOR READS IT (change/tui-run-block): the script streams while the
   # fixture sends the code argument in paced deltas, the output is shown once (one compact result
   # row that a click opens and folds, one row per call), and the scrollbar is one bar while a call

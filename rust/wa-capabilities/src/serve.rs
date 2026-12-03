@@ -4414,7 +4414,7 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
                 } else if lower.starts_with("accept:") && lower.contains("text/event-stream") {
                     accept_sse = true;
                 } else if let Some((key, value)) = lower.split_once(':') {
-                    if key.trim().starts_with("x-wa-") || matches!(key.trim(), "host" | "origin" | "sec-fetch-site") {
+                    if key.trim().starts_with("x-wa-") || matches!(key.trim(), "host" | "origin" | "sec-fetch-site" | "content-type") {
                         node_headers.push((key.trim().to_string(), value.trim().to_string()));
                     }
                 }
@@ -4614,6 +4614,33 @@ fn handle(lua: &Core, ui: &std::path::Path, stream: &mut TcpStream, request: &Re
     }
 }
 
+/// `POST /mcp` takes JSON and nothing else (security read of C3, 03/12): a form or a text/plain POST is what a page
+/// on another origin can send without a preflight, and the registry's writes are not for it. `None` admits.
+fn mcp_post_refusal(content_type: &str) -> Option<Reply> {
+    let kind = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if kind == "application/json" {
+        return None;
+    }
+    Some((415, "application/json",
+        b"{\"ok\":false,\"error\":\"mcp_requires_json\",\"note\":\"POST /mcp takes Content-Type: application/json\"}".to_vec()))
+}
+
+#[cfg(test)]
+mod mcp_post_tests {
+    use super::mcp_post_refusal;
+
+    #[test]
+    fn json_is_admitted_and_anything_else_is_refused() {
+        assert!(mcp_post_refusal("application/json").is_none());
+        assert!(mcp_post_refusal("application/json; charset=utf-8").is_none());
+        for refused in ["", "text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x"] {
+            let (status, _, body) = mcp_post_refusal(refused).expect("refused");
+            assert_eq!(status, 415, "{refused}");
+            assert!(String::from_utf8_lossy(&body).contains("mcp_requires_json"));
+        }
+    }
+}
+
 /// Every request/response endpoint. Streaming routes return `None` and are
 /// handled by the caller (socket or relay capture).
 fn dispatch(
@@ -4713,7 +4740,10 @@ fn dispatch(
         "/envelope" => (200, "application/json", call("wa_envelope", &[session]).into_bytes()), // legacy alias
         "/tools" => (200, "application/json", call("wa_tools", &[session]).into_bytes()),
         "/mcp" if method == "GET" => (200,"application/json",call("wa_mcp", &["{}",session]).into_bytes()),
-        "/mcp" if method == "POST" => (200,"application/json",call("wa_mcp", &[body,session]).into_bytes()),
+        "/mcp" if method == "POST" => match mcp_post_refusal(header_of(node_headers, "content-type").as_str()) {
+            Some(refused) => refused,
+            None => (200,"application/json",call("wa_mcp", &[body,session]).into_bytes()),
+        },
         // A narrow operator control: read the connector's posting policy or toggle it through the
         // separate approval credential. It never sends text; the Lua handler holds both token files.
         "/whatsapp/posting" if method == "POST" => (200,"application/json",call("wa_whatsapp_posting", &[body,session]).into_bytes()),
