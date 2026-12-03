@@ -1970,6 +1970,11 @@ fi
 # 2026-11-11: the removed Node WhatsApp bridge stayed installed beside the new set).
 check deploy-prune bash scripts/test-deploy-prune.sh
 check prune-kept-binaries bash scripts/test-prune-kept-binaries.sh
+# THE COVER: a docs-only tip past a published release is installed from that release, not built (03/12). The row
+# was full-gate only, and it sat red on main from 868e698f5 to ff3251519 ("a docs-only commit with only an older
+# commit's release published: expected status 0, got 8") with nobody's fast path seeing it - the avell case for
+# its first update. Stub channel, fixture repository, no network, no cargo: 217 checks, ~10 s measured (03/12).
+check deploy-node-binaries bash scripts/test-deploy-node-binaries.sh
 # The per-row watchdog (item 6 of the node-ops round): a hung row is NAMED and its whole process group
 # dies with it. Measured 18/11 on avell: a row whose fixture forked a long sleep child outlived the row
 # every time, because the bare timeout ends only the process it was given. Seconds, scratch home, no node.

@@ -1023,9 +1023,9 @@ wa_node_binary_download() {
 #
 # The digest fallback (job relmatch). A commit that changes no compiled input does not need a new binary,
 # so a deploy of a docs-only descendant of a published commit must not fall back to compiling (openclaw
-# cannot). This searches the newest `node-<sha12>` releases for the first manifest whose
-# `compiled_inputs=` equals the digest of <commit> and returns that release's verified directory, cached
-# under the RELEASE's source commit - the bytes' own identity, not this tree's.
+# cannot). This searches the newest `node-<sha12>` releases for the first manifest that COVERS <commit>
+# (wa_node_release_cover_find: its binary_inputs= and lua_inputs= rows are <commit>'s) and returns that
+# release's verified directory, cached under the RELEASE's source commit - the bytes' own identity, not this tree's.
 #
 # On 0, stdout is three lines: the directory, then `release_tag=` and `release_commit=` - the two facts a
 # deploy must record (`installed.txt`'s binary_release=/binary_source_commit=) and cannot derive from the
@@ -1033,52 +1033,84 @@ wa_node_binary_download() {
 # commit", so the caller's build-or-refuse rule is unchanged); 2/5/6/7 is a refusal about a release whose
 # manifest MATCHED the digest - a broken release - and the caller must stop rather than shop around.
 #
-# A candidate is skipped, not refused, when it has no manifest, no compiled_inputs row (an artifact from a
-# publisher older than this digest), a different digest, or no row for this triple: none of those is a
+# A candidate is skipped, not refused, when it has no manifest, no binary_inputs/lua_inputs row (an artifact
+# from a publisher older than the key), different inputs, or no row for this triple: none of those is a
 # statement about this commit. Once the digest matches, everything the manifest says is a statement about
 # the bytes this deploy would install.
-# <cache_root> <triple> <digest> -> the cached entries whose manifest's `compiled_inputs=` is that digest
-# and which pin that triple, newest first (by the entry's own mtime). This is what lets a repeated deploy of
-# the same docs-only commit answer from the cache even when the release it came from is gone (an offline
-# node, a deleted release): the entry's manifest is that release's identity, and it is re-verified before it
-# is used. A directory without `.complete` is an interrupted fetch and is not an entry.
-wa_node_cached_digest_entries() {
-  local cache_root="$1" triple="$2" want="$3" dir manifest
-  for dir in $(ls -1dt "$cache_root"/*/"$triple" 2>/dev/null); do
-    [ -f "$dir/.complete" ] || continue
-    manifest="$(ls -1 "$dir"/node-*.manifest 2>/dev/null | head -1)"
-    [ -n "$manifest" ] || continue
-    [ "$(wa_node_manifest_value "$manifest" compiled_inputs)" = "$want" ] || continue
-    wa_node_manifest_pin "$manifest" "$triple" >/dev/null 2>&1 || continue
-    printf '%s\n' "$dir"
-  done
+# ---- THE ONE OWNER OF "IS THIS TIP COVERED BY THAT RELEASE" (03/12) -------------------------------------
+#
+# A release covers a commit when the inputs the release RECORDS are the commit's: `binary_inputs=` (compiled AND
+# embedded inputs, wa_binary_inputs_digest) and `lua_inputs=` (the Lua tree the binary embeds, wa_lua_tree_digest).
+# A docs-only tip changes neither, so the newest release of the same inputs covers it; a Lua-only or a rust tip
+# changes one of them, so it does not. A manifest without either row (a publisher older than the rule) covers
+# nothing - fail closed, skipped, never guessed at.
+#
+# Every place that asks the question calls these and nothing else:
+#   * the deploy lookup: scripts/deploy.sh -> wa_node_binaries_prepare -> wa_node_binary_source_resolve ->
+#     wa_node_release_digest_search -> wa_node_release_cover_find / wa_node_cached_digest_entries;
+#   * scripts/publish-node-binaries.sh --ensure: the same wa_node_release_digest_search;
+#   * scripts/check-release-complete.sh (scripts/lib/release-completeness.sh): wa_node_release_cover_find, manifest
+#     only, when the commit has no release of its own.
+# Before this the rows were compared in two branches of the search, the offline cache compared compiled_inputs= with
+# the binary_inputs key (never equal), and check-release-complete never asked at all (a covered commit read "NOT
+# installable: node-<its sha12>.manifest missing").
+
+# <repo> <commit> -> "<binary_inputs> <lua_inputs>" on stdout, or 8 with the named reason on stdout when either half
+# cannot be computed for that commit (unknown is never "covered"), or 2 when lua-tree.sh itself is missing.
+wa_node_cover_key() {
+  local repo="${1:-}" commit="${2:-}" binary lua
+  binary="$(wa_binary_inputs_digest "$repo" "$commit" 2>/dev/null)" || {
+    printf 'node_binary_inputs_unavailable: %s has no readable binary-inputs digest, so no published release can be matched to it\n' "${commit:-?}"
+    return 8
+  }
+  [ -n "$binary" ] || { printf 'node_binary_inputs_unavailable: no sha256 tool for the binary-inputs digest\n'; return 8; }
+  # THE KEY'S LUA HALF LIVES IN lua-tree.sh, SO THE KEY LOADS IT (03/12). scripts/deploy.sh sources lua-tree.sh only
+  # at its Lua staging step, long after the release lookup, so every deploy of a covered tip read "no Lua digest"
+  # as "nothing is published" and built (the avell case; change/deploy-loads-lua-tree fixes the same load at the
+  # bottom of this file - with both, this line finds the function already there and does nothing).
+  if ! command -v wa_lua_tree_digest >/dev/null 2>&1 && [ -f "$(dirname -- "${BASH_SOURCE[0]}")/lua-tree.sh" ]; then
+    . "$(dirname -- "${BASH_SOURCE[0]}")/lua-tree.sh"
+  fi
+  # THE LIB MISSING IS A REFUSAL, NOT "NOTHING IS PUBLISHED" (Fable 03/12, change/deploy-loads-lua-tree). rc 8 is the
+  # one answer a deploy builds after, so an absent lua-tree.sh is rc 2 by name: deploy.sh refuses
+  # (prebuilt_binary_refused) and publish --ensure refuses (ensure_refused) - no build, no cargo.
+  if ! command -v wa_lua_tree_digest >/dev/null 2>&1; then
+    printf 'node_lua_tree_lib_missing: lua-tree.sh is not beside node-binaries.sh, so a release cannot be matched (%s has no wa_lua_tree_digest to show which Lua a release embeds); put scripts/lib/lua-tree.sh back beside it\n' \
+      "$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)/node-binaries.sh"
+    return 2
+  fi
+  lua="$(wa_lua_tree_digest "$repo" "$commit" 2>/dev/null)" || {
+    printf 'node_lua_inputs_unavailable: %s has no readable Lua-tree digest, so no published release can be shown to embed its Lua\n' "${commit:-?}"
+    return 8
+  }
+  [ -n "$lua" ] || { printf 'node_lua_inputs_unavailable: no sha256 tool for the Lua-tree digest\n'; return 8; }
+  printf '%s %s\n' "$binary" "$lua"
 }
 
-wa_node_release_digest_search() {
-  local repo="$1" commit="$2" triple="$3" cache_root="$4"
-  local want want_lua tag short tmp entry source digest lua_row pin out rc seen file published
-  local started stopped=""
-  started=$SECONDS
-  # THE ONE KEY (2026-12-03). "Covered" by the compiled inputs alone is how node-ae0cd0bcf51e was
-  # declared to cover 7507789279a6, a commit that changes four EMBEDDED lua files: the release would
-  # have shipped the older program under the newer name. Compiled AND embedded, one digest.
-  want="$(wa_binary_inputs_digest "$repo" "$commit" 2>/dev/null)" || {
-    printf 'node_binary_inputs_unavailable: %s has no readable binary-inputs digest, so no published release can be matched to it\n' "${commit:-?}" >&2
-    return 8
-  }
-  # ...AND THE LUA ITSELF (2026-12-03). "Covered" used to mean "the compiled inputs are equal", and a
-  # Lua-only commit has the same compiled inputs as its parent - so --ensure could declare it covered by the
-  # parent's binary, which EMBEDS THE PARENT'S LUA. On a node with no lua-core stage that is a node running
-  # another commit's code under this commit's name (the same failure the tree-less door refuses, and the one
-  # scripts/test-cover-lua.sh part 3 measures there). The release already records the fact (`lua_inputs=`,
-  # written by scripts/publish-node-binaries.sh:482 and checked by `--from` at :549), so the cover reads it
-  # instead of inventing a second one; a manifest without the row cannot serve a cover (fail closed).
-  want_lua="$(wa_lua_tree_digest "$repo" "$commit" 2>/dev/null)" || {
-    printf 'node_lua_inputs_unavailable: %s has no readable Lua-tree digest, so no published release can be shown to embed its Lua\n' "${commit:-?}" >&2
-    return 8
-  }
-  [ -n "$want" ] || { printf 'node_binary_inputs_unavailable: no sha256 tool for the binary-inputs digest\n' >&2; return 8; }
-  seen=0
+# <manifest> <key> -> 0 when that release's recorded binary_inputs= and lua_inputs= rows ARE the key.
+wa_node_manifest_covers() {
+  local manifest="${1:-}" key="${2:-}" binary lua
+  binary="${key%% *}"; lua="${key#* }"
+  [ -f "$manifest" ] && [ -n "$binary" ] && [ -n "$lua" ] && [ "$binary" != "$key" ] || return 1
+  [ "$(wa_node_manifest_value "$manifest" binary_inputs)" = "$binary" ] || return 1
+  [ "$(wa_node_manifest_value "$manifest" lua_inputs)" = "$lua" ]
+}
+
+# <repo> <commit> <workdir> [<cache_root> <triple>] [<key>]
+#   -> 0 and one line "<tag> <source_commit or -> <manifest path>": the NEWEST listed release that covers <commit>.
+#      With a cache root and a triple, a release this node already cached is read from its entry (no network) when
+#      that entry covers and pins the triple; otherwise its manifest is fetched into <workdir>, which is emptied
+#      first and holds that one manifest on return.
+#   -> 8 and one reason line on stdout when nothing listed covers it, or the key cannot be computed.
+# A candidate that cannot be fetched, has no manifest, or records other inputs is skipped, not refused: none of
+# those is a statement about this commit.
+wa_node_release_cover_find() {
+  local repo="${1:-}" commit="${2:-}" work="${3:-}" cache_root="${4:-}" triple="${5:-}" key="${6:-}"
+  local started=$SECONDS stopped="" seen=0 tag short entry manifest source rc
+  [ -n "$work" ] || { printf 'node_cover_workdir_missing: no directory to read candidate manifests into\n'; return 8; }
+  if [ -z "$key" ]; then
+    key="$(wa_node_cover_key "$repo" "$commit")" || { rc=$?; printf '%s\n' "$key"; return "$rc"; }
+  fi
   for tag in $(wa_node_release_list "$repo" "${WA_NODE_RELEASE_SEARCH:-200}"); do
     # THE SCAN IS BOUNDED IN SECONDS, not only in tags (24/11). Reading one manifest costs one network
     # round trip (measured: 96 releases in 112.2 s, about 1.1 s each), so an unbounded walk of every
@@ -1092,37 +1124,80 @@ wa_node_release_digest_search() {
     fi
     seen=$((seen + 1))
     short="${tag#node-}"
-    entry="$cache_root/$short/$triple"
     # A previous deploy of this release cached its bytes: the manifest inside the entry is that release's
     # identity, so it answers "does this match" without touching the network, and the entry is re-verified
     # (the cache is a directory on disk like any other, not a promise).
-    if [ -f "$entry/.complete" ] && [ -f "$entry/node-$short.manifest" ]; then
-      source="$(wa_node_manifest_value "$entry/node-$short.manifest" source_commit)"
-      digest="$(wa_node_manifest_value "$entry/node-$short.manifest" binary_inputs)"
-      lua_row="$(wa_node_manifest_value "$entry/node-$short.manifest" lua_inputs)"
-      # A manifest with no binary_inputs= row CANNOT serve a cover (fail closed): it was published by a
-      # rule that could not see the Lua it carries.
-      if [ -n "$digest" ] && [ "$digest" = "$want" ] && [ -n "$want_lua" ] && [ "$lua_row" = "$want_lua" ] \
-         && wa_node_manifest_pin "$entry/node-$short.manifest" "$triple" >/dev/null 2>&1; then
-        out="$(wa_node_verify_dir "$entry" "$source" "$triple" 2>&1)"; rc=$?
-        if [ "$rc" != 0 ]; then printf '%s\n' "$out" >&2; return "$rc"; fi
-        printf '%s\nrelease_tag=%s\nrelease_commit=%s\n' "$entry" "$tag" "$source"
+    if [ -n "$cache_root" ] && [ -n "$triple" ]; then
+      entry="$cache_root/$short/$triple"
+      manifest="$entry/node-$short.manifest"
+      if [ -f "$entry/.complete" ] && wa_node_manifest_covers "$manifest" "$key" \
+         && wa_node_manifest_pin "$manifest" "$triple" >/dev/null 2>&1; then
+        source="$(wa_node_manifest_value "$manifest" source_commit)"
+        printf '%s %s %s\n' "$tag" "${source:--}" "$manifest"
         return 0
       fi
     fi
-    tmp="$cache_root/.candidate.$$.$triple"
-    rm -rf "$tmp"
-    mkdir -p "$tmp" || { printf 'node_cache_unwritable: %s\n' "$cache_root" >&2; return 8; }
-    if ! out="$(wa_node_fetch_asset "$repo" "$tag" "node-$short.manifest" "$tmp" "$(wa_node_tag_base "$tag")" 2>&1)"; then
-      rm -rf "$tmp"
-      continue
-    fi
-    source="$(wa_node_manifest_value "$tmp/node-$short.manifest" source_commit)"
-    digest="$(wa_node_manifest_value "$tmp/node-$short.manifest" binary_inputs)"
-    if [ -z "$digest" ] || [ "$digest" != "$want" ]; then rm -rf "$tmp"; continue; fi
-    if [ "$(wa_node_manifest_value "$tmp/node-$short.manifest" lua_inputs)" != "$want_lua" ]; then
-      # same compiled inputs, different embedded Lua: the cover would install another commit's code
-      rm -rf "$tmp"; continue
+    rm -rf "$work"
+    mkdir -p "$work" || { printf 'node_cache_unwritable: %s\n' "$work"; return 8; }
+    wa_node_fetch_asset "$repo" "$tag" "node-$short.manifest" "$work" "$(wa_node_tag_base "$tag")" >/dev/null 2>&1 || continue
+    manifest="$work/node-$short.manifest"
+    wa_node_manifest_covers "$manifest" "$key" || continue
+    source="$(wa_node_manifest_value "$manifest" source_commit)"
+    printf '%s %s %s\n' "$tag" "${source:--}" "$manifest"
+    return 0
+  done
+  rm -rf "$work"
+  printf 'node_release_unavailable: none of the newest %s published releases scanned was built from the binary inputs of %s (binary_inputs=%s, lua_inputs=%s)%s (paged list, %s; WA_NODE_RELEASE_SEARCH=%s, WA_NODE_RELEASE_DIGEST_SECONDS=%s)\n' \
+    "$seen" "${commit:0:12}" "${key%% *}" "${key#* }" "${triple:+ for $triple}" "${stopped:-the whole list}" "${WA_NODE_RELEASE_SEARCH:-200}" "${WA_NODE_RELEASE_DIGEST_SECONDS:-20}"
+  return 8
+}
+
+# <cache_root> <triple> <key> -> the cached entries whose manifest COVERS that key (wa_node_manifest_covers)
+# and which pin that triple, newest first (by the entry's own mtime). This is what lets a repeated deploy of
+# the same docs-only commit answer from the cache even when the release it came from is gone (an offline
+# node, a deleted release): the entry's manifest is that release's identity, and it is re-verified before it
+# is used. A directory without `.complete` is an interrupted fetch and is not an entry.
+wa_node_cached_digest_entries() {
+  local cache_root="$1" triple="$2" want="$3" dir manifest
+  for dir in $(ls -1dt "$cache_root"/*/"$triple" 2>/dev/null); do
+    [ -f "$dir/.complete" ] || continue
+    manifest="$(ls -1 "$dir"/node-*.manifest 2>/dev/null | head -1)"
+    [ -n "$manifest" ] || continue
+    # THE OWNER DECIDES HERE TOO (03/12). This line compared compiled_inputs= with the search's key, which is the
+    # binary_inputs digest since 131951fb9: two different numbers that never match, so a cached cover was dead.
+    wa_node_manifest_covers "$manifest" "$want" || continue
+    wa_node_manifest_pin "$manifest" "$triple" >/dev/null 2>&1 || continue
+    printf '%s\n' "$dir"
+  done
+}
+
+wa_node_release_digest_search() {
+  local repo="$1" commit="$2" triple="$3" cache_root="$4"
+  local key found reason tag short tmp entry manifest source pin out rc file published
+  # THE ONE KEY (2026-12-03). "Covered" by the compiled inputs alone is how node-ae0cd0bcf51e was
+  # declared to cover 7507789279a6, a commit that changes four EMBEDDED lua files: the release would
+  # have shipped the older program under the newer name. Compiled AND embedded, one digest.
+  # ...AND THE LUA ITSELF (2026-12-03). "Covered" used to mean "the compiled inputs are equal", and a
+  # Lua-only commit has the same compiled inputs as its parent - so --ensure could declare it covered by the
+  # parent's binary, which EMBEDS THE PARENT'S LUA. On a node with no lua-core stage that is a node running
+  # another commit's code under this commit's name (the same failure the tree-less door refuses, and the one
+  # scripts/test-cover-lua.sh part 3 measures there). The release already records the fact (`lua_inputs=`,
+  # written by scripts/publish-node-binaries.sh:482 and checked by `--from` at :549), so the cover reads it
+  # instead of inventing a second one; a manifest without the row cannot serve a cover (fail closed).
+  # BOTH ARE ONE KEY NOW, AND ONE OWNER COMPARES IT (03/12): wa_node_cover_key / wa_node_manifest_covers above.
+  key="$(wa_node_cover_key "$repo" "$commit")" || { rc=$?; printf '%s\n' "$key" >&2; return "$rc"; }
+  tmp="$cache_root/.candidate.$$.$triple"
+  if found="$(wa_node_release_cover_find "$repo" "$commit" "$tmp" "$cache_root" "$triple" "$key")"; then
+    read -r tag source manifest <<<"$found"
+    [ "$source" = - ] && source=""
+    short="${tag#node-}"
+    entry="$cache_root/$short/$triple"
+    if [ "$manifest" = "$entry/node-$short.manifest" ]; then
+      # this node's own cache entry covers: re-verified, never trusted as it lies on disk
+      out="$(wa_node_verify_dir "$entry" "$source" "$triple" 2>&1)"; rc=$?
+      if [ "$rc" != 0 ]; then printf '%s\n' "$out" >&2; return "$rc"; fi
+      printf '%s\nrelease_tag=%s\nrelease_commit=%s\n' "$entry" "$tag" "$source"
+      return 0
     fi
     # The digest matches: from here on the manifest's claims are about the bytes this deploy would install.
     case "$source" in
@@ -1180,10 +1255,11 @@ wa_node_release_digest_search() {
       || { printf 'node_cache_unwritable: %s\n' "$entry" >&2; return 8; }
     printf '%s\nrelease_tag=%s\nrelease_commit=%s\n' "$entry" "$tag" "$source"
     return 0
-  done
+  fi
+  reason="$found"
   # Nothing listed matched - but an earlier deploy of this same commit may already have cached the answer,
   # and a node that cannot reach the release (or a release that was deleted) must still be able to use it.
-  for entry in $(wa_node_cached_digest_entries "$cache_root" "$triple" "$want"); do
+  for entry in $(wa_node_cached_digest_entries "$cache_root" "$triple" "$key"); do
     short="$(basename "$(dirname "$entry")")"
     source="$(wa_node_manifest_value "$entry/node-$short.manifest" source_commit)"
     out="$(wa_node_verify_dir "$entry" "$source" "$triple" 2>&1)"; rc=$?
@@ -1191,8 +1267,7 @@ wa_node_release_digest_search() {
     printf '%s\nrelease_tag=%s\nrelease_commit=%s\n' "$entry" "node-$short" "$source"
     return 0
   done
-  printf 'node_release_unavailable: none of the newest %s published releases scanned was built from the binary inputs of %s (compiled_inputs=%s) for %s (paged list, %s; WA_NODE_RELEASE_SEARCH=%s, WA_NODE_RELEASE_DIGEST_SECONDS=%s)\n' \
-    "$seen" "${commit:0:12}" "$want" "$triple" "${stopped:-the whole list}" "${WA_NODE_RELEASE_SEARCH:-200}" "${WA_NODE_RELEASE_DIGEST_SECONDS:-20}" >&2
+  printf '%s\n' "$reason" >&2
   return 8
 }
 
