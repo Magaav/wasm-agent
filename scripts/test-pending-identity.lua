@@ -98,6 +98,9 @@ print("PASS F the handle, the pending note and the later settled note show the m
 
 -- G. a STOPPED handle's note (the cancel receipt and its record) shows the redactor's mark and never the token
 -- (remote-waiting-costs-no-turns, stop-notes delta). The token is assembled at run time, so the script source does not carry it.
+-- GUARDS THE RULE, IT DOES NOT SHOW A BASE LEAK (stop-notes delta, Fable 20:40Z): this block also passes on 32469e903,
+-- the base of that delta, because the redactor's NAME=value rule (lua/core/redact.lua:22-35) masks the value on that path too.
+-- It fails only if a stopped handle's note stops masking the token.
 local stop_mark = redact_mod.text(": 'Authorization: Bearer TOKEN-STOP-1313'; sleep 30")
 local r7 = run([==[const T = ['TOKEN','STOP','1313'].join('-');
  const h = await tools.bash({command: ": 'Authorization: Bearer " + T + "'; sleep 30", wait_s: 5});
