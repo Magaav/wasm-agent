@@ -6,8 +6,9 @@
 -- ended runtime_branch_mismatch with nothing queued. Real git, a scratch remote, nothing of the node's:
 --   T1  a tree in a folder named `checkout`, on main tracking origin/main, behind by one: tracked_branch says main
 --       and sync_source fast-forwards it (ok, synchronized);
---   T2  a tree in a folder named `checkout` on branch `side`, which TRACKS origin/main while main is held by another
---       worktree: it still refuses runtime_branch_mismatch;
+--   T2  a tree in a folder named `checkout` on branch `side-local`, which TRACKS origin/main, with no local main: it
+--       refuses runtime_branch_mismatch BY NAME and is never moved (no `git switch` guess creates main; HEAD and
+--       branch unchanged - Fable 03/12: refuse, never move);
 --   T3  the folder name no longer decides: a tree in a folder named `wasm-agent` on `side` tracking origin/side
 --       is held to side, and a tree with no upstream is held to main.
 --
@@ -63,16 +64,25 @@ local ok, err = pcall(function()
   check(synced.ok == true and synced.branch == 'main' and synced.synchronized == true,
     'T1 the checkout tree syncs: ' .. json.encode(synced))
 
-  -- T2: folder "checkout" on branch side that tracks origin/main, main held by another worktree
-  local holder = W .. '/two/holder'
+  -- T2: folder "checkout" on branch side-local that tracks origin/main, and NO local main. Before --no-guess, git
+  -- switch created main from origin/main and moved the tree onto it; now it refuses by name and moves nothing.
   local t2 = W .. '/two/checkout'
-  must(G .. 'clone -q ' .. q(W .. '/remote.git') .. ' ' .. q(holder))
-  must(G .. '-C ' .. q(holder) .. ' worktree add -q -b side-local ' .. q(t2) .. ' origin/main')
-  must(G .. '-C ' .. q(t2) .. ' branch -q --set-upstream-to=origin/main side-local')
+  must(G .. 'clone -q ' .. q(W .. '/remote.git') .. ' ' .. q(t2))
+  must(G .. '-C ' .. q(t2) .. ' switch -q -c side-local --track origin/main')
+  must(G .. '-C ' .. q(t2) .. ' branch -q -D main')
+  local head_before = must(G .. '-C ' .. q(t2) .. ' rev-parse HEAD')
   check(update.tracked_branch(t2) == 'main', 'T2 the tree tracks main, got ' .. tostring(update.tracked_branch(t2)))
   local refused = update.sync_source(t2, update.tracked_branch(t2))
   check(refused.ok == false and refused.error == 'runtime_branch_mismatch',
-    'T2 a tree on another branch than the one it tracks still refuses runtime_branch_mismatch: ' .. json.encode(refused))
+    'T2 a tree on another branch than the one it tracks refuses runtime_branch_mismatch: ' .. json.encode(refused))
+  local want = 'this tree is on side-local, which tracks origin/main; wa update installs main and will not move your '
+    .. 'branch: git switch main (or point the node at a tree on main)'
+  check(refused.observed == want, 'T2 the refusal names the branch, what it tracks and the fix: ' .. tostring(refused.observed))
+  check(must(G .. '-C ' .. q(t2) .. ' rev-parse HEAD') == head_before
+    and must(G .. '-C ' .. q(t2) .. ' branch --show-current'):gsub('%s+$', '') == 'side-local',
+    'T2 the tree was not moved: HEAD and branch are unchanged')
+  local _, mainref = sh(G .. '-C ' .. q(t2) .. ' rev-parse --verify --quiet refs/heads/main')
+  check(mainref:gsub('%s+$', '') == '', 'T2 and no local main was guessed into existence: ' .. mainref)
 
   -- T3: the folder name decides nothing
   local t3 = W .. '/three/wasm-agent'

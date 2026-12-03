@@ -287,10 +287,18 @@ function M.sync_source(tree, expected_branch)
   local branch = trim(git(tree, "branch --show-current") or "")
   if branch == "" then return { ok=false, error="detached_runtime_tree", observed="the runtime worktree has no checked-out branch" } end
   if expected_branch and branch ~= expected_branch then
-    local switched = shell("git -C " .. quote(tree) .. " switch --quiet " .. quote(expected_branch) .. " 2>&1")
+    -- REFUSE, NEVER GUESS (Fable 03/12): `--no-guess` so an update never CREATES a local branch out of a remote one
+    -- and moves the tree onto it. Only a local lane that already exists is switched to; anything else is refused by
+    -- name, with the tree's HEAD and branch exactly as they were.
+    local switched = shell("git -C " .. quote(tree) .. " switch --quiet --no-guess " .. quote(expected_branch) .. " 2>&1")
     if not switched or switched.code ~= 0 then
-      return { ok=false, error="runtime_branch_mismatch", observed="expected branch " .. expected_branch .. "; current branch " .. branch ..
-        (switched and trim(switched.stdout .. " " .. switched.stderr) or "") }
+      local upstream = trim(git(tree, "rev-parse --abbrev-ref " .. quote("@{upstream}")) or "")
+      return { ok=false, error="runtime_branch_mismatch", branch=branch, expected=expected_branch,
+        observed="this tree is on " .. branch .. ", which " ..
+          (upstream ~= "" and ("tracks " .. upstream) or "tracks no remote branch") ..
+          "; wa update installs " .. expected_branch .. " and will not move your branch: git switch " .. expected_branch ..
+          " (or point the node at a tree on " .. expected_branch .. ")",
+        git=switched and trim(tostring(switched.stdout or "") .. " " .. tostring(switched.stderr or "")) or nil }
     end
     branch = expected_branch
   end
@@ -1056,6 +1064,8 @@ function M.run(options)
     if not synced.ok then
       local reason = synced.error == "runtime_branch_not_integrated"
         and "integrate this worktree's commits into main, then ask again"
+        or synced.error == "runtime_branch_mismatch" and synced.expected
+        and ("git switch " .. synced.expected .. " in " .. facts.tree .. " (or point the node at a tree on " .. synced.expected .. "), then ask again")
         or "repair the runtime worktree or its origin/main connection, then ask again"
       return {
         ok=false, status="source_sync_failed", error=synced.error,
