@@ -292,7 +292,8 @@ function M.project(name, output)
     local full = json.encode(output)
     local lean = {}
     for key, value in pairs(output) do
-      if key~='attempts' and key~='backend' and key~='context_policy'
+      -- call_shapes is DATA for the empty answer's one `fields:` line (run_answer.attach_shapes), never a field of the view.
+      if key~='attempts' and key~='backend' and key~='context_policy' and key~='call_shapes'
           and not (key=='unexecuted' and type(value)=='table' and next(value)==nil)
           and not (key=='items' and type(value)=='table' and next(value)==nil) then lean[key]=value end
     end

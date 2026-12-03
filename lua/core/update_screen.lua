@@ -66,17 +66,81 @@ function M.identity(version, commit)
   return tag .. " · " .. sha
 end
 
--- "updated to v0.1.2 · 82f57859 in 0:48". The install FINISHED: the one line that says so exists.
-function M.updated(version, commit, seconds)
+-- "v0.1.4 (75077892)": a build as the update lines name it - the version it declares, then eight characters of
+-- its commit (a release's `node-` and a compiled build's `va` prefix stripped). The ONE spelling of "which build"
+-- in every line below, so the before line, the queued line and the last line cannot name one build two ways.
+-- nil when neither is known: the caller says what it does know instead.
+function M.who(version, commit)
   local sha = trim(commit):gsub("^node%-", ""):gsub("^va", ""):sub(1, 8)
   local tag = trim(version)
   if tag ~= "" and tag:sub(1, 1) ~= "v" then tag = "v" .. tag end
-  local who
-  if tag ~= "" and sha ~= "" then who = tag .. " (" .. sha .. ")"
-  elseif tag ~= "" then who = tag
-  elseif sha ~= "" then who = sha
-  else who = "the new build" end
-  return "updated to " .. who .. " in " .. M.clock(seconds)
+  if tag ~= "" and sha ~= "" then return tag .. " (" .. sha .. ")" end
+  if tag ~= "" then return tag end
+  if sha ~= "" then return sha end
+  return nil
+end
+
+-- "updated to v0.1.2 (82f57859) in 0:48". The install FINISHED: the one line that says so exists.
+function M.updated(version, commit, seconds)
+  return "updated to " .. (M.who(version, commit) or "the new build") .. " in " .. M.clock(seconds)
+end
+
+-- THE LINE BEFORE ANYTHING IS DONE (mission wa-update-is-as-plain-as-mise-upgrade, C2 a): what this node runs and
+-- what the update would install, the way `mise upgrade` says it before it works:
+--   "from v0.1.3 (81611d2a) -> v0.1.4 (75077892)"
+-- `ft` is lua/core/update.lua M.from_to's answer. A target that cannot be known before the work is not invented:
+-- the line names what IS known and why the rest is not (`to_note`):
+--   "from v0.1.3 (81611d2a) -> 75077892 (its version is read once the fetch brings that commit here)"
+--   "from v0.1.3 (81611d2a) -> the newest published bundle (the installer names it after its own check)"
+function M.from_to(ft)
+  local f = type(ft) == "table" and ft or {}
+  local from = M.who(f.from_version, f.from_commit) or "an install whose record names no commit"
+  local to = M.who(f.to_version, f.to_commit)
+  local note = trim(f.to_note)
+  local target
+  if to and note ~= "" then target = to .. " (" .. note .. ")"
+  elseif to then target = to
+  else target = note ~= "" and note or "a target this node cannot name before the work" end
+  return "from " .. from .. " -> " .. target
+end
+
+-- "queued: v0.1.4 (75077892) installs when this node is idle. This is not done yet." A request the sentinel
+-- has and has not performed: `/update` in a chat ends here, because the install replaces the process that
+-- would print the last line (the sentinel wakes the session with the result instead).
+function M.queued(ft)
+  local f = type(ft) == "table" and ft or {}
+  local to = M.who(f.to_version, f.to_commit) or "the update"
+  return "queued: " .. to .. " installs when this node is idle. This is not done yet."
+end
+
+-- ---- the banner's phrase -----------------------------------------------------------
+-- THE BANNER TAKES A SHORT PHRASE; THE SENTENCE BELONGS TO THE CHAT (Fable 03/12). /update writes build-status.json,
+-- which the TUI draws as "⟳ updating wasm-agent · <phase> · m:ss": with a whole sentence in <phase> the row was
+-- clipped at 80 columns and the clock - the one moving part - fell off the end. The phase is at most BANNER_MAX
+-- characters, so 24 + 3 + 40 + the clock fit in 80 (scripts/test-update-banner-width.lua).
+M.BANNER_MAX = 40
+function M.banner(text)
+  local s = trim(text):gsub("%s+", " ")
+  local n = utf8.len(s) or #s
+  if n <= M.BANNER_MAX then return s end
+  local cut = utf8.offset(s, M.BANNER_MAX) or (M.BANNER_MAX + 1)
+  return trim(s:sub(1, cut - 1)) .. "\226\128\166"
+end
+-- queued: "queued v0.1.4 (75077892); waits for idle" - the version only when it fits.
+function M.banner_queued(ft)
+  local f = type(ft) == "table" and ft or {}
+  local to = M.who(f.to_version, f.to_commit)
+  local phrase = to and ("queued " .. to .. "; waits for idle") or ""
+  if phrase == "" or (utf8.len(phrase) or #phrase) > M.BANNER_MAX then phrase = "queued; waits for idle" end
+  return phrase
+end
+-- failed: the reason's first sentence, cut to BANNER_MAX (the TUI already says "build failed" around it).
+function M.banner_failed(reason)
+  local why = trim(reason)
+  local stop = why:find("%. ", 1, true)
+  if stop then why = why:sub(1, stop - 1) end
+  why = trim(why):gsub("%.$", "")
+  return M.banner(why ~= "" and why or "not updated")
 end
 
 -- "already up to date (82f57859)": an answer, not a step. The commit is what this node RUNS.
@@ -110,6 +174,8 @@ function M.not_updated(reason)
   -- the end of anything, and the first version cut the reason in half inside one.
   local stop = why:find("%. ", 1, true)
   if stop then why = trim(why:sub(1, stop - 1)) end
+  -- a reason that already says so (the bounded fetch's "...; nothing was changed") is not said twice
+  if why:lower():match("nothing was changed$") then return "not updated: " .. why .. "." end
   return "not updated: " .. why .. ". Nothing was changed."
 end
 

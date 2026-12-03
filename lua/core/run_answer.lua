@@ -93,13 +93,12 @@ M.SHAPE_KEYS = 24
 M.SHAPE_CAP = 260
 
 --- WHAT EACH RESULT HAD, once per different tool: `bash \226\134\146 {code,node,ok,stderr,stdout,...}`.
---- Read off the call records the loop writes (lua/core/codemode.lua records `shape` where the value is in
---- hand), so this is the shape the SCRIPT saw - after the allow-list that slims a command's envelope
+--- Read from the result's own `call_shapes` (attach_shapes), so this is the shape the SCRIPT saw - after the allow-list that slims a command's envelope
 --- (lua/core/bash_result.lua) and after a connector's own data unwrap. nil when no call answered a table.
 function M.shape_line(result)
-  local calls = type(result) == 'table' and result.calls or nil
+  local entries = type(result) == 'table' and result.call_shapes or nil
   local order, seen = {}, {}
-  for _, call in ipairs(type(calls) == 'table' and calls or {}) do
+  for _, call in ipairs(type(entries) == 'table' and entries or {}) do
     if type(call) == 'table' then
       local name, shape = call.name, call.shape
       if type(name) == 'string' and type(shape) == 'string' and shape ~= '' and not seen[name] then
@@ -113,7 +112,7 @@ function M.shape_line(result)
   return 'fields: ' .. table.concat(order, ' \194\183 ')
 end
 
---- The shape of ONE settled value, as the call record keeps it (lua/core/codemode.lua).
+--- The shape of ONE settled value (lua/core/codemode.lua keeps it in the loop's state).
 function M.shape_of(value)
   if type(value) ~= 'table' then return nil end
   local ok, text = pcall(shapes.render, shapes.tree(value, M.SHAPE_KEYS), M.SHAPE_CAP)
@@ -125,6 +124,35 @@ end
 --- sentence plus - if it made calls - the fields those results carried. That last line is the rule that a
 --- guessed field is not silent: a script that read `r.output` off an answer that keeps its text in
 --- `stdout` printed nothing, so the only thing that can name the way out is the result's own shape.
+--- The shapes, kept BESIDE the call records, keyed by the result's own content hash (the record's
+--- `evidence.sha256`). Beside the record, not in it: a field on the record would be serialised into every
+--- run's `calls` - model-read bytes that only the empty answer's `fields:` line may spend (Fable 03/12,
+--- scripts/test-codemode-seam-bytes.lua). Keyed by content, not by the table: the readers (the model
+--- view, the stored view) see the record after it has been copied or re-read, and the same bytes have the
+--- same shape. Bounded: past SHAPE_MEMO entries the memo starts again (a miss costs only the hint).
+--- THE EMPTY ANSWER CARRIES ITS FIELDS AS DATA (Fable 03/12). When a script printed nothing and returned
+--- nothing, the result it is built into gets `call_shapes` - one entry per different tool, at most SHAPE_TOOLS -
+--- and `shape_line` reads it from there. Stored with the result (the full_result file), so the same
+--- `fields:` line comes back from a fresh process, a peer, or tool_output.context_view's re-projection; never
+--- in calls[]/attempts[]; and never on a result that said something, whose bytes therefore stay what they
+--- were. lua/core/tool_output.lua keeps `call_shapes` out of the projected view (beside `attempts`).
+--- `shapes` is the loop's own list, by call index (lua/core/codemode.lua settle_call).
+function M.attach_shapes(result, shapes)
+  if type(result) ~= 'table' or type(shapes) ~= 'table' or type(result.calls) ~= 'table' then return end
+  if M.printed(result) ~= nil or M.returned(result) ~= nil then return end
+  local list, seen = {}, {}
+  for index, call in ipairs(result.calls) do
+    local shape = shapes[index]
+    local name = type(call) == 'table' and call.name or nil
+    if type(name) == 'string' and type(shape) == 'string' and shape ~= '' and not seen[name] then
+      seen[name] = true
+      list[#list + 1] = { call = index, name = name, shape = shape }
+      if #list >= M.SHAPE_TOOLS then break end
+    end
+  end
+  if #list > 0 then result.call_shapes = list end
+end
+
 function M.answer(result, limit, pointer)
   local printed = M.printed(result)
   local value = M.value_text(M.returned(result))

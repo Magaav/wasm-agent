@@ -142,15 +142,9 @@ wa_serving_pid() {
   wa_node_units 2>/dev/null | head -1 | cut -f2
 }
 
-# The Lua tree a DIRECTORY holds, as the identity a deploy writes into it: source_commit and the
-# lua_inputs digest (scripts/lib/lua-tree.sh writes <install>/lua-core/manifest.txt). Prints
-# 'source_commit|lua_inputs', or nothing when the tree carries no manifest.
-wa_lua_tree_identity() { # <tree dir> (a directory that holds manifest.txt)
-  local manifest="${1%/}/manifest.txt"
-  [ -f "$manifest" ] || return 0
-  local commit inputs
-  commit="$(sed -n 's/^source_commit=//p' "$manifest" 2>/dev/null | head -1 | tr -d '[:space:]')"
-  inputs="$(sed -n 's/^lua_inputs=//p' "$manifest" 2>/dev/null | head -1 | tr -d '[:space:]')"
-  printf '%s|%s' "$commit" "$inputs"
-}
+# THE LUA TREE'S IDENTITY LIVES IN ONE PLACE NOW (03/12): scripts/lib/lua-tree.sh writes the manifest a
+# deploy stages AND reads it back (wa_lua_tree_identity). It used to be read here and written by
+# scripts/deploy.sh in another spelling, so every tree rollback ended rollback_lua_unverified (exit 5) with
+# the tree correctly restored - measured in the avell update rehearsal, _queue/rehearsal-7507789.md RED 2.
+# A reader kept here as well would be a second owner of the same format, so there is none.
 

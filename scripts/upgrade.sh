@@ -1423,6 +1423,48 @@ at=%s
   exit 0
 fi
 
+# wa-upgrade-keep-pair: begin
+# 3e. KEEP THE PAIR THIS INSTALL REPLACES (item 4 of the rollback brief, 03/12).
+#
+# MEASURED 03/12 in the avell update rehearsal: ~/.local/bin/rollback/ still held the pair from 01/12
+# (5d7a2ec19) although 81611d2a was installed since, because THIS script - the path `wa update` runs -
+# never refreshed it. scripts/deploy.sh kept it inline; the writer is one library now
+# (scripts/lib/rollback-pair.sh) and both installers call it immediately before they replace anything, so a
+# rollback restores the pair the LAST install replaced and not one two installs old.
+#
+# A staging run (WA_VERSION_STAGING, sealed by the deploy) keeps nothing here: the tree it writes is not an
+# install yet, and its rollback is the pointer move the deploy owns.
+#
+# ONE KEEPER (C1 read fix 2, Fable 03/12): this is the ONLY keep on every path that swaps through this script -
+# scripts/deploy.sh no longer keeps before handing over. The deploy names the commit it installs
+# (WA_UPGRADE_INSTALL_COMMIT), so replaced_by= is that commit and not the candidate binary's own (they differ on a
+# Lua-only deploy, which reuses the binary); a hand run of this script falls back to the candidate's commit. The
+# version-folder deploy keeps the pair itself before ITS swap (the pointer move) and says so with
+# WA_UPGRADE_PAIR_KEPT - this run then only restarts, and keeping here would keep the NEW pair over the old one.
+if [ "$TARGET_DIR" = "$INSTALL_DIR" ] && [ -z "${WA_UPGRADE_PAIR_KEPT:-}" ]; then
+  if [ -z "${WA_ROLLBACK_PAIR_LIB:-}" ]; then
+    for candidate in "$ROOT/scripts/lib/rollback-pair.sh" "$(dirname "$0")/lib/rollback-pair.sh"; do
+      [ -f "$candidate" ] && WA_ROLLBACK_PAIR_LIB="$candidate" && break
+    done
+  fi
+  if [ -n "${WA_ROLLBACK_PAIR_LIB:-}" ] && . "$WA_ROLLBACK_PAIR_LIB"; then :; fi
+  if command -v wa_rollback_pair_keep >/dev/null 2>&1; then
+    kept_by="${WA_UPGRADE_INSTALL_COMMIT:-${SOURCE_COMMIT:-unknown}}"
+    # The tree of the install being replaced: a deploy has already moved it to lua-core.prev and names it
+    # (WA_UPGRADE_REPLACED_LUA_TREE; "none" when that install had no tree); a hand run replaces no tree, so the
+    # keeper's default - the tree beside the binary - is that install's tree.
+    wa_rollback_pair_keep "$INSTALL_DIR" "$kept_by" "${WA_UPGRADE_REPLACED_LUA_TREE:-}"; kept_rc=$?
+    case "$kept_rc" in
+      0) say "kept the pair this install replaces in $INSTALL_DIR/rollback (replaced_by=$kept_by)" ;;
+      3) : ;;  # a first install: nothing to keep, and that is not a failure
+      *) say "could not keep the pair this install replaces (rc=$kept_rc); the install continues and a rollback will say rollback_incomplete" ;;
+    esac
+  else
+    say "warning: scripts/lib/rollback-pair.sh is not beside this upgrade, so the pair this install replaces was not kept; a rollback of it will say rollback_unavailable"
+  fi
+fi
+# wa-upgrade-keep-pair: end
+
 # Copy rather than move: the caller's build tree keeps its binary, and a failed swap has something to
 # roll back to. If they are already the same file - a hard link, which is how an installed binary and
 # its build output often relate - there is nothing to copy and `cp` says so as an error.
