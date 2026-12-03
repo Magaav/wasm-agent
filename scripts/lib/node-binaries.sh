@@ -1430,3 +1430,18 @@ wa_node_shelf_note() { # <tag-or-empty> <head-sha>
   fi
   printf 'the newest published build is %s (its commit is not in this tree, so how far behind it is cannot be measured here)' "$tag"
 }
+
+# THE LUA-TREE DIGEST IS THIS FILE'S DEPENDENCY, SO THIS FILE LOADS IT (03/12). wa_node_release_digest_search asks
+# wa_lua_tree_digest (scripts/lib/lua-tree.sh) whether a covering release embeds this commit's Lua (868e698f5).
+# Leaving that load to each caller is how it broke: scripts/deploy.sh sourced lua-tree.sh only at its Lua staging
+# step, ~1700 lines AFTER the release lookup, so every deploy read node_lua_inputs_unavailable as "nothing is
+# published" and built from source - measured in the avell rehearsal, where a node with no cargo then refused
+# cargo_unavailable (scripts/test-deploy-finds-release-without-cargo.sh). lua-tree.sh guards the other direction
+# (it sources this file when wa_node_sha256 is missing); when THAT is how this file is being loaded, lua-tree.sh is
+# already on the source stack and defines its own functions next, so it is not loaded twice.
+if ! command -v wa_lua_tree_digest >/dev/null 2>&1; then
+  case " ${BASH_SOURCE[*]} " in
+    *"/lua-tree.sh "*) ;;
+    *) . "$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lua-tree.sh" ;;
+  esac
+fi
