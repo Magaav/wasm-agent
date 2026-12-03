@@ -721,41 +721,36 @@ end
 
 -- THE ONE SENTENCE FOR A SESSION'S WAKES (R4): the footer, /wakes, `wa session status` and wake_list all say the
 -- count with these words, from one `summary`, so two of them can never disagree about the same instant.
--- `opts.empty` is the words for "nothing pending" (the footer has none: it shows no row then).
+-- `opts.empty` is the words for "nothing pending" (the footer has none: it shows no row then); `opts.state` follows
+-- the wake noun for a held schedule ("held (session parked)", "paused").
 function M.count_text(summary, opts)
-  summary = type(summary) == "table" and summary or {}
+  summary, opts = type(summary) == "table" and summary or {}, opts or {}
   local total, fired = tonumber(summary.total) or 0, tonumber(summary.fired) or 0
   local parts = {}
   if total > 0 then
     parts[#parts + 1] = tostring(total) .. (total == 1 and " wake" or " wakes")
-  elseif opts and opts.empty then
+      .. (opts.state and (" " .. opts.state) or "")
+  elseif opts.empty then
     parts[#parts + 1] = opts.empty
   end
   if fired > 0 then parts[#parts + 1] = tostring(fired) .. " delivered" end
   return table.concat(parts, " \194\183 ")
 end
 
--- One short footer fact: `⏰ 2 wakes · 3 delivered · next 14:05`, or "" when nothing is pending and nothing was
--- ever delivered. A held session says so instead of a next time: its schedule is paused, and the count is what
--- it is holding.
+-- One short footer fact: `⏰ 2 wakes · 3 delivered · next 14:05`, or "" when nothing is pending: the footer is a row
+-- about what is still to come, so the delivered count rides it only beside a pending wake (Fable 03/12); /wakes,
+-- wake_list and `wa session status` keep it always. A held session says so instead of a next time: its schedule is
+-- paused, and the count is what it is holding. Every branch is `count_text`.
 function M.footer_text(session_id, opts)
   local ok, summary = pcall(M.summary, session_id, opts)
-  if not ok or not summary then return "" end
-  local total, fired = summary.total or 0, tonumber(summary.fired) or 0
-  if total == 0 and fired == 0 then return "" end
-  local delivered = fired > 0 and (" \194\183 " .. tostring(fired) .. " delivered") or ""
+  if not ok or not summary or (summary.total or 0) == 0 then return "" end
   -- A park is not an interruption: it is the operator stopping the session, and the footer names it so
   -- a reader does not go looking for the interrupt that paused it.
-  if total > 0 and summary.parked then
-    return "\226\143\176 " .. tostring(total)
-      .. (total == 1 and " wake held (session parked)" or " wakes held (session parked)") .. delivered
-  end
-  if total > 0 and summary.paused then
-    return "\226\143\176 " .. tostring(total) .. (total == 1 and " wake paused" or " wakes paused") .. delivered
-  end
-  local parts = { M.count_text(summary) }
-  if total > 0 and summary.next_at then parts[#parts + 1] = "next " .. os.date("%H:%M", math.floor(summary.next_at)) end
-  return "\226\143\176 " .. table.concat(parts, " \194\183 ")
+  if summary.parked then return "\226\143\176 " .. M.count_text(summary, { state = "held (session parked)" }) end
+  if summary.paused then return "\226\143\176 " .. M.count_text(summary, { state = "paused" }) end
+  local text = M.count_text(summary)
+  if summary.next_at then text = text .. " \194\183 next " .. os.date("%H:%M", math.floor(summary.next_at)) end
+  return "\226\143\176 " .. text
 end
 
 function M.list(args, ctx)
@@ -1007,20 +1002,22 @@ end
 
 -- ---- a wake never outlives its session (R3, Victor 03/12) ----------------------------------------
 --
--- MEASURED on avell 03/12 (read-only): session 7a5d6ea2 closed at 19:52:50Z on 02/12 with a repeating wake
--- (every 900 s) armed 28 s before; the node fired it 56 times in the next 22 hours, each a paid model turn. Of the
--- 815 wake turns of the last 7 days, 802 ran in a session whose `ended_at` was already set. Nothing tied a wake to
--- the life of its session: closing a session touched `sessions` only, and the tick never asked.
+-- MEASURED on avell 03/12 (read-only): session 7a5d6ea2 closed at 19:52:50Z on 02/12 with a repeating wake armed 28 s
+-- before; with no process in it, the node fired that wake 56 times in the next 22 hours, each a paid model turn.
+-- Nothing tied a wake to the life of its session.
 --
--- One owner, `M.end_session`, and three doors to it:
---   * a process closing its session (lua/core/memory.lua finish_session) ends the session's REPEATING wakes in the
---     same act. A one-shot wake is kept: it is the node finishing what that turn started (a settled call, a deploy
---     resume, a kept message) and it fires once, which is the documented promise to an exited `wa chat --once`;
---   * `wa session end <id>` (and `--mission <name>`) ends ALL of them and leaves an 'end' hold, so a wake written
---     afterwards (a call that settles later) is never dispatched either; a user who comes back lifts it;
---   * `M.retire_ended`, run by the tick before it plans and by the CLI's claim: a repeating wake never fires for a
---     session that has ended, a wake of a session ended by name never fires, and a one-shot wake of an ended session
---     that is more than a day overdue is retired - the rule that retires the 24/11-01/12 stale rows on the first tick.
+-- A session is hosted by the NODE, so a process closing it is not its end: a `wa chat --once` worker that schedules
+-- "check every 15 min until it lands" and exits is the designed use (Fable 03/12). One owner, `M.end_session`, and
+-- one bound:
+--   * `wa session end <id>` (and `--mission <name>`, which scripts/mission.sh clean runs for every session of the
+--     mission it retires) cancels ALL of the session's pending wakes in the same act and leaves an 'end' hold, so a
+--     wake written afterwards (a call that settles later) is never dispatched; `wa session release` opens it again;
+--   * THE BOUND: a wake of a session that has had no live process for a day (`sessions.ended_at` older than
+--     M.ENDED_OVERDUE_SECONDS) is retired with the reason, repeating or not. A session a process opens again is not
+--     bounded: the open clears `ended_at` (lua/core/memory.lua reopen_session, called by lua/core/agent.lua M.new
+--     for every opener except a wake's own turn - a session's wakes must not keep it alive on their own);
+--   * `M.retire_ended` applies both, run by the tick before it plans and by the CLI's claim; run_wake refuses a turn
+--     whose session crossed either line between the claim and the turn.
 M.ENDED_OVERDUE_SECONDS = 86400
 
 local function retire(where, params, why, now)
@@ -1031,6 +1028,9 @@ local function retire(where, params, why, now)
   return called and tonumber(type(changed) == "table" and changed.changes) or 0
 end
 
+M.ENDED_BY_NAME = "ended by name"
+M.ENDED_BOUND = "no live process in the session for a day"
+
 function M.end_session(session_id, opts)
   M.setup()
   opts = opts or {}
@@ -1038,11 +1038,7 @@ function M.end_session(session_id, opts)
   if session_id == "" then return { error = "selfloop_requires_session", effect = "none" } end
   local now = clock(opts)
   local why = trim(opts.why)
-  if why == "" then why = opts.repeating_only and "its process closed it" or "ended by name" end
-  if opts.repeating_only then
-    local cancelled = retire("session_id=? AND every_seconds>0", { session_id }, why, now)
-    return { ok = true, session_id = session_id, cancelled = cancelled, ended = false }
-  end
+  if why == "" then why = M.ENDED_BY_NAME end
   local cancelled = retire("session_id=?", { session_id }, why, now)
   -- The hold is the guard for what comes after: the tick's plan and the CLI's claim already skip a held session, on
   -- both paths, so an 'end' row needs no new rule in either. A park already there becomes the end.
@@ -1052,6 +1048,15 @@ function M.end_session(session_id, opts)
   return { ok = true, session_id = session_id, cancelled = cancelled, ended = true }
 end
 
+-- Why this session's wakes may not fire, or nil: ended by name, or past the bound. One answer for the tick's rule,
+-- the claim and run_wake, so the three cannot disagree about which session is over.
+function M.session_over(session, hold, now)
+  if hold and hold.kind == "end" then return M.ENDED_BY_NAME end
+  local ended = type(session) == "table" and tonumber(session.ended_at) or nil
+  if ended and ended < (tonumber(now) or 0) - M.ENDED_OVERDUE_SECONDS then return M.ENDED_BOUND end
+  return nil
+end
+
 -- The rule, for the whole ledger (`session_id` nil) or one session. Answers how many rows it retired.
 function M.retire_ended(opts)
   M.setup()
@@ -1059,15 +1064,12 @@ function M.retire_ended(opts)
   local now = clock(opts)
   local scope, params = "", {}
   if opts.session_id then scope, params = " AND session_id=?", { tostring(opts.session_id) } end
-  local ended = "session_id IN (SELECT id FROM sessions WHERE ended_at IS NOT NULL)"
-  local n = retire("every_seconds>0 AND " .. ended .. scope, params,
-    "a repeating wake never fires for an ended session", now)
-  n = n + retire("session_id IN (SELECT session_id FROM self_wake_pauses WHERE kind='end')" .. scope, params,
-    "ended by name", now)
-  local late = { now - M.ENDED_OVERDUE_SECONDS }
-  for _, value in ipairs(params) do late[#late + 1] = value end
-  n = n + retire("COALESCE(every_seconds,0)<=0 AND due_at IS NOT NULL AND due_at<? AND " .. ended .. scope, late,
-    "a wake more than a day overdue in an ended session", now)
+  local n = retire("session_id IN (SELECT session_id FROM self_wake_pauses WHERE kind='end')" .. scope, params,
+    M.ENDED_BY_NAME, now)
+  local bound = { now - M.ENDED_OVERDUE_SECONDS }
+  for _, value in ipairs(params) do bound[#bound + 1] = value end
+  n = n + retire("session_id IN (SELECT id FROM sessions WHERE ended_at IS NOT NULL AND ended_at<?)" .. scope, bound,
+    M.ENDED_BOUND, now)
   return n
 end
 
@@ -1697,12 +1699,9 @@ function M.run_wake(args)
     M.finish(row, false, "authority or session changed before the wake", { now = now })
     return { error = "self_wake_forbidden" }
   end
-  -- THE SESSION ENDED BETWEEN THE CLAIM AND THIS CALLBACK (R3): a repeating wake of an ended session, or any wake of a
-  -- session ended by name, is retired here with the reason and spends no turn.
-  local ended_hold = M.hold(row.session_id)
-  local ended_why = (ended_hold and ended_hold.kind == "end") and "ended by name"
-    or ((tonumber(row.every_seconds) or 0) > 0 and session.ended_at ~= nil
-      and "a repeating wake never fires for an ended session") or nil
+  -- THE SESSION ENDED BETWEEN THE CLAIM AND THIS CALLBACK (R3): ended by name, or past the bound, the wake is retired
+  -- here with the reason and spends no turn.
+  local ended_why = M.session_over(session, M.hold(row.session_id), now)
   if ended_why then
     exec([[UPDATE self_wakes SET status='cancelled', due_at=NULL, updated_at=?, last_error=?
       WHERE id=? AND status='dispatching']], { now, "session ended: " .. ended_why, row.id })
@@ -1797,8 +1796,10 @@ function M.run_wake(args)
     return M.defer_refused(row, waiting_now, { now = now })
   end
   local agentlib = dep("agent")
+  -- `self_wake`: a wake's own turn does not open the session again (R3) - only a process a person or a mission
+  -- started does - so a session whose only life is its own wakes still reaches the bound.
   local bot = agentlib.new(row.session_id, function(event) host.stream(json.encode(event)) end,
-    user.role, row.owner, "")
+    user.role, row.owner, "", { self_wake = true })
   bot.self_wake = trace
   local ok, result = pcall(bot.run, bot, content)
   bot.self_wake = nil

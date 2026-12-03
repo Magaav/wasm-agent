@@ -1226,6 +1226,17 @@ function M.presence_live(session_id, max_age)
   return row
 end
 
+-- A SESSION A PROCESS OPENS AGAIN IS LIVE AGAIN (R3, Fable 03/12). `ended_at` is written by finish_session and
+-- cleared HERE and nowhere else: a resumed chat or a mission amend that reopens a closed session is live, and a wake it
+-- schedules must not be retired by the bound on a close that happened before it (lua/core/selfloop.lua retire_ended).
+-- The one caller is lua/core/agent.lua M.new, for every opener except a subagent and a wake's own turn.
+function M.reopen_session(session_id)
+  if type(session_id) ~= "string" or session_id == "" then return false end
+  local changed = exec("UPDATE sessions SET ended_at=NULL, updated_at=? WHERE id=? AND ended_at IS NOT NULL",
+    {host.now(), session_id})
+  return (tonumber(type(changed) == "table" and changed.changes) or 0) == 1
+end
+
 function M.finish_session(session_id)
   -- A row is closed by the conversation, not by a process saying goodbye. Another live process
   -- serving this session is the one fact that must win: its presence row and its run claim are
@@ -1240,12 +1251,6 @@ function M.finish_session(session_id)
   exec("UPDATE sessions SET ended_at=?, updated_at=? WHERE id=? AND ended_at IS NULL",
        {host.now(), host.now(), session_id})
   M.journal("session", session_id, M.session(session_id))
-  -- A WAKE NEVER OUTLIVES ITS SESSION (R3, lua/core/selfloop.lua end_session): the session's repeating wakes end in
-  -- this same act - every close, not only the first, because a resumed session closes again. Never fatal: a ledger
-  -- that cannot be reached here is retired by the tick's own rule.
-  pcall(function()
-    return dofile("lua/core/selfloop.lua").end_session(session_id, { repeating_only = true })
-  end)
   return true
 end
 

@@ -433,7 +433,7 @@ dir_workers() { # <mission dir> <worktree> -> lines "<pid><TAB><command>"
 #             no lease file), or a lease cannot be probed: "cannot tell" is never free
 # MR_SESSION, MR_RUN, MR_AGE, MR_BOOT, MR_WHY, MR_CLEAR
 mission_run() { # <mission dir>
-  MR_VERDICT=unknown; MR_SESSION='-'; MR_RUN='-'; MR_AGE='-'; MR_BOOT='-'
+  MR_VERDICT=unknown; MR_SESSION='-'; MR_RUN='-'; MR_AGE='-'; MR_BOOT='-'; MR_IDS=''
   MR_WHY='the node could not be asked: "wa sessions" printed nothing (no wa on PATH, or no answer)'
   MR_CLEAR="make the node answer ('wa sessions 100' on $NODE_NAME), then 'scripts/mission.sh status $name' once; a launch is allowed when it answers and every session of this mission is settled"
   local M=$1 name wt marker sid id rowstate rowtitle rowage lease state upd run boot ids=() i nodehome
@@ -542,6 +542,7 @@ mission_run() { # <mission dir>
     return 0
   done
   MR_VERDICT=released
+  MR_IDS="${ids[*]}"   # every session of this mission, for the one verb that ends them (cmd_clean)
   MR_WHY="the node says every session of this mission is settled (${ids[*]}) and no process the node records is working in $M"
   return 0
 }
@@ -1731,6 +1732,21 @@ cmd_clean() {
     say "no worktree at ${wt:-$M/wt} (already clean)"
   fi
   release_lock "$M" clean "$MR_WHY"
+  # A MISSION THAT ENDS LEAVES NOTHING BEHIND (R3, Fable 03/12). Measured on avell 03/12: the session of an ended
+  # mission (7a5d6ea2) kept a repeating wake the node fired 56 times in 22 hours. Clean is the one verb that retires a
+  # mission, so it ends EVERY session the node lists for it (the recorded one and the title matches mission_run read)
+  # by name: their pending wakes are cancelled in this act, and none written later fires (lua/core/selfloop.lua
+  # end_session). A session the node will not end is said, not hidden; the clean itself has already happened.
+  local wa sid
+  wa=$(wa_bin)
+  for sid in $MR_IDS; do
+    session_id_ok "$sid" || continue
+    if [ -n "$wa" ] && "$wa" session end "$sid" --reason "mission $name cleaned"; then
+      :
+    else
+      say "the node did not end session $sid: end it by hand (wa session end $sid) or its wakes keep firing until the node's one-day bound"
+    fi
+  done
   rm -f "$M/run.sh" "$M/run.pid" "$M/launch.pid" "$M/amend-run.sh"
   # start.flock is NOT removed: this clean HOLDS that lock (fd 9 above), and deleting the file it holds leaves
   # the next start locking a different inode - no exclusion at all. The file may stay; the lock is the kernel's,

@@ -9,7 +9,8 @@
 --     wake_list say, and the count of wakes DELIVERED is in it, from the ledger (a repeating row counts each firing;
 --     a row a build before the `fired` column settled 'delivered' counts once), so it survives a restart;
 --   * a wake that is settled is no longer counted, and the footer redrawn after the settle says so;
---   * nothing pending and nothing ever delivered is no footer at all.
+--   * nothing pending is no footer row: the delivered count rides the footer only beside a pending wake, and
+--     /wakes, wake_list and `wa session status` keep it always; the parked footer is the same sentence.
 local json = dofile("lua/vendor/json.lua")
 local memory = dofile("lua/core/memory.lua")
 memory.setup()
@@ -85,10 +86,15 @@ exec([[INSERT INTO self_wakes(id, owner, session_id, status, reason, created_at,
   { "legacy-delivered", "master", sid, "delivered", "old", T0, T0 })
 eq(selfloop.summary(sid).fired, 4, "a legacy delivered row counts once")
 
--- Nothing pending any more: the footer keeps the delivered count, /wakes says the same words with its own empty.
+-- A parked session: the footer's held branch is the same sentence.
+selfloop.park(sid, "master", "test", { now = T0 + 103 })
+eq(selfloop.footer_text(sid), "\226\143\176 1 wake held (session parked) \194\183 4 delivered", "the parked footer is count_text too")
+selfloop.release(sid)
+
+-- Nothing pending any more: no footer row (it is about what is still to come); /wakes keeps the delivered count.
 selfloop.cancel({ id = rep.id }, ctx)
 local idle = selfloop.summary(sid)
-eq(selfloop.footer_text(sid), "\226\143\176 4 delivered", "nothing pending: the footer keeps what was delivered")
+eq(selfloop.footer_text(sid), "", "nothing pending: no footer row")
 eq(selfloop.count_text(idle, { empty = "no pending wakes" }), "no pending wakes \194\183 4 delivered",
   "/wakes' words for the same instant")
 

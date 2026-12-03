@@ -1,17 +1,18 @@
--- BAR: RELIABILITY (no wake fires for an ended session) and TOKEN (the 59-turns-a-day leak class = 0).
+-- BAR: RELIABILITY (no wake fires for an ended session), TOKEN (the 59-turns-a-day leak class = 0) and
+-- USEFULNESS 2 ("check every 15 min until it lands" survives its worker's exit).
 -- A wake never outlives its session (R3, Victor 03/12; brief _queue/wake-behaves-like-claude-code.md, design 3).
 --
 -- MEASURED on avell 03/12 (read-only): session 7a5d6ea2 closed at 19:52:50Z with a repeating wake armed 28 s before,
--- and the node fired it 56 times in 22 hours, each a paid model turn; 802 of the 815 wake turns of 7 days ran in a
--- session whose `ended_at` was set. The promises pinned here, with no model, provider or node (the scheduler is a
--- counted stub and the clock is the test's):
---   * a process closing its session ends that session's REPEATING wakes in the same act, with the reason; a one-shot
---     wake (the node finishing what the turn started) is kept and still fires once;
---   * the tick retires a repeating wake of an ended session before it can plan it, and a one-shot wake of an ended
---     session more than a day overdue (the 24/11-01/12 stale rows), never by hand;
+-- and with no process in it the node fired that wake 56 times in 22 hours, each a paid model turn. A session is hosted
+-- by the NODE, so a process closing it is not its end (Fable 03/12). The promises pinned here, with no model, provider
+-- or node (the scheduler is a counted stub, the clock is the test's):
+--   * a `wa chat --once` exit keeps its repeating wake, and the wake fires;
+--   * a session that has had no live process for a day has every wake retired, with the reason (the bound);
+--   * a session a process opens again is live again (agent.new clears ended_at), so its new cadence is kept - but a
+--     wake's own turn does not reopen it;
 --   * `wa session end <id>` cancels every pending wake by name, and a wake written after it never fires; a release
 --     opens the session again;
---   * a repeating wake whose session ended between its claim and its turn spends no turn.
+--   * a wake whose session crossed the line between its claim and its turn spends no turn.
 local json = dofile("lua/vendor/json.lua")
 local memory = dofile("lua/core/memory.lua")
 memory.setup()
@@ -50,42 +51,48 @@ local function new_session(id)
   return sid, { user_id = "master", role = "master", session_id = sid }
 end
 
--- ---- 1. the close ends the cadence, keeps the one-shot ------------------------------------------------
-local closing, ctx = new_session("wake-end-close")
-local cadence = selfloop.schedule({ in_seconds = 60, every_seconds = 900, reason = "poll the landing" }, ctx).wake
-local once = selfloop.schedule({ in_seconds = 60, reason = "read the verdict once" }, ctx).wake
-check(cadence.id and once.id, "both wakes are scheduled: " .. json.encode({ cadence, once }))
-eq(memory.finish_session(closing), true, "the process closes its session")
-eq(row(cadence.id).status, "cancelled", "the close cancelled the repeating wake in the same act")
-contains(row(cadence.id).last_error, "session ended: its process closed it", "and it says why")
-eq(row(once.id).status, "pending", "the one-shot wake is kept: the node finishes what the turn started")
-local first = selfloop.tick({ now = T0 + 61, dispatch = fake_dispatch })
-eq(first.dispatched, 1, "the one-shot fires once")
-eq(dispatched[#dispatched], once.id, "and it is the one-shot, not the cadence")
+local DAY = selfloop.ENDED_OVERDUE_SECONDS
 
--- ---- 2. the tick retires a repeating wake of an ended session (a row from a build before this rule) ---------------
-local stale, stale_ctx = new_session("wake-end-stale")
+-- ---- 1. a --once exit keeps its cadence, and it fires -----------------------------------------------------
+local worker, ctx = new_session("wake-end-once")
+local cadence = selfloop.schedule({ in_seconds = 60, every_seconds = 900, reason = "check the landing until it lands" }, ctx).wake
+check(cadence and cadence.id, "the cadence is scheduled")
+eq(memory.finish_session(worker), true, "the worker exits and closes its session")
+eq(row(cadence.id).status, "pending", "the close keeps the repeating wake: the node hosts the session")
+exec("UPDATE sessions SET ended_at=? WHERE id=?", { T0 - 60, worker })   -- closed a minute ago on the test clock
+local fired = selfloop.tick({ now = T0 + 61, dispatch = fake_dispatch })
+eq(fired.dispatched, 1, "the cadence fires after the worker's exit")
+eq(dispatched[#dispatched], cadence.id, "and it is that cadence")
+
+-- ---- 2. the bound: a day with no live process retires every wake, with the reason -----------------------------
+local stale, stale_ctx = new_session("wake-end-bound")
 local loop = selfloop.schedule({ in_seconds = 10, every_seconds = 420, reason = "medium-slot runs finished?" }, stale_ctx).wake
-exec("UPDATE sessions SET ended_at=? WHERE id=?", { T0 - 5, stale })   -- ended without this build's close
+local once = selfloop.schedule({ in_seconds = 10, reason = "read the verdict" }, stale_ctx).wake
+local young, young_ctx = new_session("wake-end-young")
+local kept = selfloop.schedule({ in_seconds = 10, every_seconds = 300, reason = "closed an hour ago" }, young_ctx).wake
+exec("UPDATE sessions SET ended_at=? WHERE id=?", { T0 - DAY - 1, stale })
+exec("UPDATE sessions SET ended_at=? WHERE id=?", { T0 - 3600, young })
 local before = #dispatched
 local ticked = selfloop.tick({ now = T0 + 20, dispatch = fake_dispatch })
-eq(#dispatched, before, "no turn for a repeating wake of an ended session")
-eq(ticked.retired_ended, 1, "the tick names what it retired")
-eq(row(loop.id).status, "cancelled", "the row is retired, not left pending")
-contains(row(loop.id).last_error, "a repeating wake never fires for an ended session", "with the rule's own words")
+eq(ticked.retired_ended, 2, "the tick retires both wakes of the session past the bound, and names the count")
+eq(row(loop.id).status, "cancelled", "the repeating wake is retired")
+eq(row(once.id).status, "cancelled", "and the one-shot")
+eq(row(loop.id).last_error, "session ended: no live process in the session for a day", "with the bound's own words")
+check(row(kept.id).status ~= "cancelled", "a session closed an hour ago keeps its cadence")
+eq(#dispatched, before + 1, "only the young session's wake fired")
 
--- ---- 3. the stale one-shots of an ended session, by the rule ---------------------------------------------------
-local old, old_ctx = new_session("wake-end-overdue")
-local overdue = selfloop.schedule({ in_seconds = 60, reason = "kept message from last week" }, old_ctx).wake
-local recent = selfloop.schedule({ in_seconds = 60, reason = "a settle from an hour ago" }, old_ctx).wake
-exec("UPDATE self_wakes SET due_at=? WHERE id=?", { T0 - 2 * 86400, overdue.id })
-exec("UPDATE self_wakes SET due_at=? WHERE id=?", { T0 - 3600, recent.id })
-exec("INSERT INTO self_wake_pauses(session_id, owner, reason, paused_at, kind) VALUES(?,?,?,?,'park')", { old, "master", "parked", T0 - 86400 })
-exec("UPDATE sessions SET ended_at=? WHERE id=?", { T0 - 3 * 86400, old })
-eq(selfloop.retire_ended({ now = T0 }), 1, "one row is more than a day overdue in an ended session")
-eq(row(overdue.id).status, "cancelled", "the stale row is retired by the rule, held or not")
-contains(row(overdue.id).last_error, "more than a day overdue", "with its reason")
-eq(row(recent.id).status, "pending", "an hour-old one-shot is still the node's to finish")
+-- ---- 3. reopened is live: resume -> schedule repeating -> tick -> still pending ---------------------------------
+local resumed, resumed_ctx = new_session("wake-end-resumed")
+exec("UPDATE sessions SET ended_at=? WHERE id=?", { T0 - 2 * DAY, resumed })
+local agentlib = dofile("lua/core/agent.lua")
+agentlib.new(resumed, function() end, "master", "master", "", { self_wake = true })
+check(memory.session(resumed).ended_at ~= nil, "a wake's own turn does not reopen the session")
+agentlib.new(resumed, function() end, "master", "master", "")
+eq(memory.session(resumed).ended_at, nil, "a process opening the session clears ended_at")
+local renewed = selfloop.schedule({ in_seconds = 600, every_seconds = 900, reason = "loop in a resumed chat" }, resumed_ctx).wake
+selfloop.tick({ now = T0 + 30, dispatch = fake_dispatch })
+eq(row(renewed.id).status, "pending", "the resumed session's cadence is still pending after a tick")
+eq(selfloop.retire_ended({ now = T0 + 30, session_id = resumed }), 0, "the bound does not touch a reopened session")
 
 -- ---- 4. ending a session by name -----------------------------------------------------------------------------
 local named, named_ctx = new_session("wake-end-named")
@@ -103,24 +110,23 @@ eq(row(a.id).status, "cancelled", "the one-shot is cancelled by name")
 eq(row(b.id).status, "cancelled", "the repeating one too")
 contains(row(a.id).last_error, "session ended: mission landed", "with the operator's reason")
 eq(selfloop.hold(named).kind, "end", "an end hold stays")
--- A call that settles after the end writes its wake (the node's sweep does not know the session ended).
 local late = selfloop.schedule_settled("op-late", "master", named, "a pending call settled", "it settled")
-check(late.ok, "the late settle is written")
+check(late.ok, "a call that settles after the end writes its wake")
 eq(selfloop.claim_due(named, "master", { now = T0 + 100 }), nil, "the CLI claims nothing in an ended session")
 local named_before = #dispatched
 selfloop.tick({ now = T0 + 100, dispatch = fake_dispatch })
 eq(#dispatched, named_before, "and the node dispatches nothing")
 eq(row("handle:op-late").status, "cancelled", "the late wake is retired")
-contains(row("handle:op-late").last_error, "ended by name", "named as ended by name")
+eq(row("handle:op-late").last_error, "session ended: ended by name", "named as ended by name")
 eq(selfloop.release(named).released, true, "a release opens the session again")
 eq(selfloop.hold(named), nil, "with no hold left")
 
--- ---- 5. the session ended between the claim and the turn ------------------------------------------------------
+-- ---- 5. the session crossed the bound between the claim and the turn -----------------------------------------
 local racing, racing_ctx = new_session("wake-end-race")
 local rep = selfloop.schedule({ in_seconds = 5, every_seconds = 300, reason = "race" }, racing_ctx).wake
 local claimed = selfloop.claim_due(racing, "master", { now = T0 + 10, boot = "b1" })
 eq(claimed and claimed.id, rep.id, "the cadence is claimed")
-exec("UPDATE sessions SET ended_at=? WHERE id=?", { T0 + 11, racing })
+exec("UPDATE sessions SET ended_at=? WHERE id=?", { T0 - DAY - 1, racing })
 local ran = selfloop.run_wake({ id = rep.id, owner = "master", session_id = racing })
 eq(ran.error, "self_wake_session_ended", "the turn is refused by name")
 eq(row(rep.id).status, "cancelled", "and the row is retired, not re-armed")
