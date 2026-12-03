@@ -63,6 +63,18 @@ function fixture({ treeCommit = "a".repeat(40), staleTreeBinary = null, treeBina
   writeFileSync(join(repo, "lua.txt"), "x\n");
   mkdirSync(join(repo, "lua", "core"), { recursive: true });
   writeFileSync(join(repo, "lua", "core", "agent.lua"), "-- fixture\n");
+  // THE BUILD SCRIPT THAT DECIDES WHAT IS EMBEDDED. The reuse key derives the embedded roots from this file
+  // (scripts/lib/node-binaries.sh, wa_embedded_roots), so a fixture without it fails closed - every path an
+  // input - and a fixture WITH it is what lets a scenario name the embedded path that changed.
+  mkdirSync(join(repo, "rust", "wa-host"), { recursive: true });
+  writeFileSync(join(repo, "rust", "wa-host", "build.rs"),
+    "fn generate_embedded() {\n" +
+    '    let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());\n' +
+    '    let _a = root.join("lua/core");\n' +
+    '    let _b = root.join("lua/vendor");\n' +
+    '}\n');
+  // ...and the one library that owns the digest both the fast path and the release path compare.
+  writeFileSync(join(repo, "scripts", "lib", "node-binaries.sh"), readFileSync(join(dirname(LIB), "node-binaries.sh")));
   run("git", ["init", "-q", repo]);
   run("git", ["-C", repo, "config", "user.email", "fixture@example.invalid"]);
   run("git", ["-C", repo, "config", "user.name", "fixture"]);
@@ -169,27 +181,45 @@ try {
     check(result.stderr.includes("WA_BIN="), "the refusal names WA_BIN as the way to choose a binary on purpose");
   }
 
-  // 2b. A binary from an EARLIER commit of this tree whose compiled inputs are this tree's (only lua/ moved since):
-  //     fresh, and it says whose embedded Lua it carries. A Rust change since makes it stale again, and so does
-  //     WA_FAST_REBUILD_ON_LUA=1. (30/11: a one-line Lua ship spent 183 s rebuilding a binary no row needed.)
+  // 2b. A binary from an EARLIER commit whose inputs are NOT the tree's is not reused - and the reason names
+  //     the input that decided it. (30/11 excluded lua/ from the key: a one-line Lua ship spent 183 s
+  //     rebuilding a binary "no row needed". 03/12 on main bffc94ff the other half of that trade showed up:
+  //     health reused the b99133fb binary for a Lua-only landing and the first row that reads the EMBEDDED
+  //     Lua graded the previous commit. The rebuild costs seconds now - measured on avell, warm target, Lua
+  //     content changed in place: 3 s - so the embedded tree is an input, full stop.)
   {
     const { repo } = fixture({ treeBinary: false });
-    writeFileSync(join(repo, "scripts", "lib", "node-binaries.sh"), readFileSync(join(dirname(LIB), "node-binaries.sh")));
-    run("git", ["-C", repo, "add", "-A"]); run("git", ["-C", repo, "commit", "-qm", "libs"]);
     const built = run("git", ["-C", repo, "rev-parse", "HEAD"]).stdout.trim();
     stubBinary(join(repo, "rust", "target", "release", "wa"), { commit: built, sha: "b" });
     writeFileSync(join(repo, "lua", "core", "agent.lua"), "-- a Lua change\n");
     run("git", ["-C", repo, "commit", "-qam", "lua only"]);
+    // The binary is at HEAD now only in stamp; HEAD moved, so rebuild the stub against the old commit.
+    stubBinary(join(repo, "rust", "target", "release", "wa"), { commit: built, sha: "b" });
     const lua = plan(repo);
-    check(lua.verdict === "fresh" && lua.action === "use", `a Lua-only change since the build reuses it, got ${lua.verdict}/${lua.action} (${lua.why})`);
-    check(/has this tree's compiled inputs: only 1 non-compiled path/.test(lua.why) && lua.why.includes(built.slice(0, 12)),
-      `and says whose embedded Lua it carries: ${lua.why}`);
-    check(plan(repo, { WA_FAST_REBUILD_ON_LUA: "1" }).verdict === "stale", "WA_FAST_REBUILD_ON_LUA=1 rebuilds anyway");
-    mkdirSync(join(repo, "rust", "wa-x", "src"), { recursive: true });
-    writeFileSync(join(repo, "rust", "wa-x", "src", "lib.rs"), "pub fn x() {}\n");
-    run("git", ["-C", repo, "add", "rust/wa-x"]); run("git", ["-C", repo, "commit", "-qm", "rust"]);
-    const rust = plan(repo);
-    check(rust.verdict === "stale", `a compiled input changed since the build: stale, got ${rust.verdict} (${rust.why})`);
+    check(lua.verdict === "stale" && lua.action === "refuse",
+      `a Lua-only change since the build is NOT reused, got ${lua.verdict}/${lua.action} (${lua.why})`);
+    check(lua.why.includes("lua/core/agent.lua") && /embedded/.test(lua.why),
+      `and the reason names the embedded input that changed: ${lua.why}`);
+    // A change the binary neither compiles nor embeds is still reusable, and the banner says so.
+    writeFileSync(join(repo, "docs-only.md"), "notes\n");
+    run("git", ["-C", repo, "add", "docs-only.md"]); run("git", ["-C", repo, "commit", "-qm", "docs"]);
+    const docs = plan(repo, { WA_FAST_SKIP_BUILD: "1" });
+    check(docs.verdict === "stale",
+      `a docs-only change still leaves the Lua change in the diff, so it stays stale: ${docs.verdict}`);
+  }
+
+  // 2c. The control: a build whose inputs ARE the tree's is reused, across commits.
+  {
+    const { repo } = fixture({ treeBinary: false });
+    const built = run("git", ["-C", repo, "rev-parse", "HEAD"]).stdout.trim();
+    stubBinary(join(repo, "rust", "target", "release", "wa"), { commit: built, sha: "b" });
+    writeFileSync(join(repo, "scripts", "unrelated.sh"), "echo x\n");
+    run("git", ["-C", repo, "add", "scripts/unrelated.sh"]); run("git", ["-C", repo, "commit", "-qm", "scripts"]);
+    const same = plan(repo);
+    check(same.verdict === "fresh" && same.action === "use",
+      `a build of the same inputs is reused, got ${same.verdict}/${same.action} (${same.why})`);
+    check(/COMPILED AND EMBEDDED inputs/.test(same.why),
+      `and the banner says the key covers both halves: ${same.why}`);
   }
 
   // 3. No tree binary at all: the installed one is not silently used; it is refused, not chosen.
@@ -202,14 +232,56 @@ try {
     check(result.bin.includes("installed"), `the refusal names the binary it refused: ${result.bin}`);
   }
 
-  // 4. An explicit WA_BIN is authoritative - a human chose it - and is still described honestly.
+  // 4. An explicit WA_BIN is honoured, and SAID, when the binary is this tree's build.
+  {
+    const { dir, repo, head } = fixture({ treeBinary: false });
+    const chosen = join(dir, "installed", "wa");
+    stubBinary(chosen, { commit: head, sha: "c" });
+    const result = plan(repo, { WA_BIN: chosen, PATH: `${join(dir, "installed")}:${process.env.PATH}` });
+    check(result.action === "use", `WA_BIN of this tree is used, got action=${result.action} (${result.why})`);
+    check(result.source === "explicit", `the source says it was named, got ${result.source}`);
+    check(result.banner.includes("named by WA_BIN"), `the first line says a human named it: ${result.banner}`);
+  }
+
+  // 4b. An explicit WA_BIN that is NOT this tree's is refused BY NAME before a row runs - never measured.
+  //     (MEASURED 03/12: `WA_BIN` short-circuited every verdict, so a run that believed it was grading a tree
+  //     could measure a binary built from another commit, embedded Lua included.)
+  {
+    const { dir, repo } = fixture({ treeBinary: false });
+    const old = run("git", ["-C", repo, "rev-parse", "HEAD"]).stdout.trim();
+    writeFileSync(join(repo, "lua", "core", "agent.lua"), "-- a Lua change\n");
+    run("git", ["-C", repo, "commit", "-qam", "lua only"]);
+    const chosen = join(dir, "installed", "wa");
+    stubBinary(chosen, { commit: old, sha: "c" });
+    const result = plan(repo, { WA_BIN: chosen });
+    check(result.verdict === "not_this_tree", `an alien WA_BIN is not_this_tree, got ${result.verdict}`);
+    check(result.action === "refuse", `and it is refused, got action=${result.action}`);
+    check(result.code === 2, `with exit 2 (a tree verdict), got ${result.code}`);
+    check(result.stderr.includes("binary_not_this_tree"),
+      `and the refusal has its own name: ${result.stderr.slice(0, 200)}`);
+    check(result.stderr.includes("lua/core/agent.lua") || /inputs are not this tree's/.test(result.why),
+      `and names what makes it another tree: ${result.why}`);
+  }
+
+  // 4c. A WA_BIN whose build commit this repository cannot place cannot be shown to be this tree's either.
   {
     const { dir, repo } = fixture({ treeBinary: false });
     const chosen = join(dir, "installed", "wa");
-    const result = plan(repo, { WA_BIN: chosen, PATH: `${join(dir, "installed")}:${process.env.PATH}` });
-    check(result.action === "use", `WA_BIN is used, got action=${result.action}`);
-    check(result.source === "explicit", `the source says it was named, got ${result.source}`);
-    check(result.banner.includes("named by WA_BIN"), `the first line says a human named it: ${result.banner}`);
+    stubBinary(chosen, { commit: "f".repeat(40), sha: "c" });
+    const result = plan(repo, { WA_BIN: chosen });
+    check(result.verdict === "not_this_tree" && result.action === "refuse",
+      `an unplaceable build is refused by name, got ${result.verdict}/${result.action}`);
+    check(/cannot place/.test(result.why), `and says why: ${result.why}`);
+  }
+
+  // 4d. The documented human escape still exists: it is printed, not silent.
+  {
+    const { dir, repo } = fixture({ treeBinary: false });
+    const chosen = join(dir, "installed", "wa");
+    stubBinary(chosen, { commit: "e".repeat(40), sha: "c" });
+    const result = plan(repo, { WA_BIN: chosen, WA_FAST_ALLOW_STALE_BINARY: "1" });
+    check(result.action === "use" && result.banner.includes("WA_FAST_ALLOW_STALE_BINARY=1"),
+      `WA_FAST_ALLOW_STALE_BINARY=1 still uses it, said out loud: ${result.banner}`);
   }
 
   // 5. An explicit override for a machine that cannot build: used, and said out loud as stale.
