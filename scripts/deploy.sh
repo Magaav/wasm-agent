@@ -2097,8 +2097,11 @@ case "${WA_VERSION_FOLDERS:-0}" in
     cp -a "$LUA_STAGE" "$VF_STAGE/lua-core" \
       || fail "version_folders_member_failed: lua-core ($LUA_STAGE -> $VF_STAGE/lua-core)"
     [ -d "$ROOT/scripts" ] || fail "version_folders_member_missing: scripts ($ROOT/scripts is not there)"
-    mkdir -p "$VF_STAGE/scripts" && cp -a "$ROOT/scripts/." "$VF_STAGE/scripts/" \
-      || fail "version_folders_member_failed: scripts ($ROOT/scripts -> $VF_STAGE/scripts)"
+    #    The scripts member is the commit's DECLARED PARTS (wa_shipped_copy_scripts, scripts/lib/shipped-manifest.sh):
+    #    the list upgrade.sh installs and a release carries, not every test and bench under scripts/.
+    . "$ROOT/scripts/lib/shipped-manifest.sh"
+    wa_shipped_copy_scripts "$ROOT" "$VF_STAGE" "$NODE_BIN" \
+      || fail "version_folders_member_failed: scripts (the declared parts of $ROOT -> $VF_STAGE/scripts)"
     [ -d "$ROOT/ui" ] || fail "version_folders_member_missing: ui ($ROOT/ui is not there)"
     cp -a "$ROOT/ui" "$VF_STAGE/ui" \
       || fail "version_folders_member_failed: ui ($ROOT/ui -> $VF_STAGE/ui)"

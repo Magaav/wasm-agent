@@ -1482,6 +1482,10 @@ if command -v node >/dev/null 2>&1; then
   # prove merges the main a branch would land on into the branch, runs the ship check in the WORKER tree, records
   # the proof for that tree or hands a red back with its rounds; the landing then merges and pushes only.
   check landing-queue-prove node scripts/test-landing-queue-prove.mjs
+  # A MODEL-FREE OWNER SEAT (mission model-free-seat, 03/12): `landing-queue.mjs seat --owner orchestrator:<uuid>` holds
+  # the seat as a plain process; land and prove accept it while it lives, and refuse it by name once it is killed,
+  # stale, or claimed twice.
+  check landing-queue-seat node scripts/test-landing-queue-seat.mjs
   # EVERY PROOF LEAVES A RECORD (mission every-proof-leaves-a-record, 02/12): the one line a prove writes when it ends -
   # green, red, or died (written by the next reader that finds the started record with no end) - the unwritable record
   # path that changes no verdict, Fable's rule that a row this branch's own diff touches is never "already red on main",
@@ -1495,6 +1499,11 @@ if command -v node >/dev/null 2>&1; then
   # The lease a lander takes waits out another process's probe (01/12: #237's lander died on "database is locked").
   check sqlite-lease node scripts/test-sqlite-lease.mjs
 check ship-check node scripts/test-ship-check.mjs
+# WHAT A DEPLOY SHIPS, against the installers (~1.2 s, no build): fails when deploy.sh or upgrade.sh copies something
+# scripts/deploy-shipped.json does not declare, when a file they copy beside the binary is not a declared part, when
+# a part loads a lib from beside itself (rollback-node.sh -> lib/rollback-verify.sh) that is not a part - the install
+# that exited 4 on a rollback - or when Lua, Rust or an installed job names <install>/scripts/<x> that is not a part. Here, not in test.sh, so a branch adding a scripts/lib file meets it before a prove.
+check deploy-shipped node scripts/check-deploy-shipped.mjs
 check live-home-guard-test bash scripts/test-live-home-guard.sh
 check release-lane bash scripts/test-release-lane.sh
 check factory-health bash scripts/test-factory-health.sh
