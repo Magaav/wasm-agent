@@ -1174,7 +1174,17 @@ function M.invoke(input,ctx)
  -- thread's runtime owner instead - so observing with `op_owner` answered `operation_not_yours` and the
  -- one-shot client path failed the same way the read session did. The start receipt answers which name won.
  local recorded_owner=start.owner or op_owner
- local settled=decode(host.operation('await',json.encode({id=id,wait_for='settled',owner=recorded_owner})))
+ -- THE WAIT IS THE CONNECTOR'S BUDGET, NOT THE AWAIT'S DEFAULT (mission mcp-add-row-settles, 03/12). Since 19/11
+ -- (bfdd1ea9b) one operation await answers after its wait_ms - 1 s when none is given, 10 s at most - and returns
+ -- the state as it stands. This call gave none, so every one-shot probe and call had a ONE-second budget while its
+ -- sentence said 30: a server whose start took over a second (a cold node under load, any npx server) was cancelled
+ -- and reported unsettled. It now awaits in bounded 10 s steps until the operation settles or the operation's own
+ -- deadline (timeout + 3 s, which the node enforces by killing it) has passed, plus 2 s for that kill to be recorded.
+ local deadline=host.monotonic_ms()+(timeout+5)*1000
+ local settled
+ repeat
+  settled=decode(host.operation('await',json.encode({id=id,wait_for='settled',owner=recorded_owner,wait_ms=10000})))
+ until not settled or settled.error or settled.settled or host.monotonic_ms()>=deadline
  if not settled or settled.error or not settled.settled then
   pcall(host.operation,'cancel',json.encode({id=id,owner=recorded_owner}));return fail('mcp_operation_unsettled',{operation_id=id,request=request,tool_call_issued=input.action=='call',outcome=input.action=='call' and 'unknown' or 'not_submitted'})
  end
