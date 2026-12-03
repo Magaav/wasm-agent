@@ -68,3 +68,68 @@ wa_lua_tree_manifest_value() { # <manifest> <field>
   [ -f "${1:-}" ] || return 1
   sed -n "s/^${2}=//p" "$1" 2>/dev/null | head -1 | tr -d '[:space:]'
 }
+
+# ---- THE MANIFEST A NODE LOADS FROM: ONE OWNER OF ITS FORMAT (03/12) --------------------------------
+#
+# `<install>/lua-core/manifest.txt` is read by THREE callers, and each one used to believe its own
+# spelling:
+#   * the binary (`wa --lua-tree`, rust/wa-host/src/main.rs `load_lua_tree`) reads the two header lines
+#     `capabilities <digest>` and `commit <sha>`, then one `<sha256>  <path>` line per file;
+#   * `scripts/rollback-node.sh` proves the tree it restored by `source_commit=` and `lua_inputs=`;
+#   * scripts/deploy.sh writes it and scripts/lib/lua-tree.sh names the same set.
+#
+# MEASURED 03/12 (the avell update rehearsal, _queue/rehearsal-7507789.md RED 2): deploy.sh wrote only the
+# first pair and the rollback read only the second, so EVERY tree rollback ended `rollback_lua_unverified`
+# (exit 5) although the tree had been restored correctly. The writer and the reader below are this file's,
+# so the two spellings cannot drift again: one function writes them, one reads them.
+
+# <commit> <capability digest> -> the two header lines the BINARY parses. Prints nothing when the digest is
+# not a sha256: a tree without one is refused by the binary, so a writer must not invent it.
+wa_lua_tree_manifest_header() { # <commit> <capabilities>
+  local commit="${1:-}" capabilities="${2:-}"
+  case "$capabilities" in ''|*[!0-9a-f]*) return 2 ;; esac
+  [ ${#capabilities} -eq 64 ] || return 2
+  printf 'capabilities %s
+commit %s
+' "$capabilities" "${commit:-unknown}"
+}
+
+# <manifest> -> the lua_inputs digest of the tree it describes, from the `<sha256>  <path>` rows already in
+# it. The SAME pipeline as wa_lua_tree_digest (same schema tag, same hasher, paths and content), so the two
+# answers are one fact: a deploy that staged the tree and a record over the tree agree, and no second pass
+# over 234 files is paid (measured 1.2 s; this is the answer from bytes already in hand).
+wa_lua_tree_digest_from_manifest() { # <manifest>
+  local manifest="${1:-}"
+  [ -f "$manifest" ] || return 2
+  {
+    printf '%s
+' "$WA_LUA_TREE_SCHEMA"
+    awk '$1 ~ /^[0-9a-f]+$/ && length($1) == 64 && NF >= 2 { path = $0; sub(/^[0-9a-f]+[ \t]+/, "", path); print path " " $1 }' "$manifest"
+  } | wa_node_sha256_stdin
+}
+
+# <manifest> <commit> <lua_inputs> -> append the identity rows the ROLLBACK reads. Kept beside the header,
+# in the same file, written by the same call that staged the tree; an empty digest is refused rather than
+# written (a rollback that cannot prove which tree it put back must refuse, and it can only refuse if the
+# file says nothing instead of saying something false).
+wa_lua_tree_manifest_identity() { # <manifest> <commit> <lua_inputs>
+  local manifest="${1:-}" commit="${2:-}" inputs="${3:-}"
+  [ -f "$manifest" ] || return 2
+  case "$inputs" in ''|*[!0-9a-f]*) return 2 ;; esac
+  [ ${#inputs} -eq 64 ] || return 2
+  printf 'source_commit=%s
+lua_inputs=%s
+' "${commit:-unknown}" "$inputs" >> "$manifest"
+}
+
+# <tree dir> -> the identity a deploy writes into it, 'source_commit|lua_inputs', or nothing when the tree
+# carries no manifest (or a manifest older than the rows). The ONE reader: scripts/rollback-node.sh asks
+# this, and so does any row that wants to know which tree a directory holds.
+wa_lua_tree_identity() { # <tree dir> (a directory that holds manifest.txt)
+  local manifest="${1%/}/manifest.txt"
+  [ -f "$manifest" ] || return 0
+  local commit inputs
+  commit="$(wa_lua_tree_manifest_value "$manifest" source_commit)"
+  inputs="$(wa_lua_tree_manifest_value "$manifest" lua_inputs)"
+  printf '%s|%s' "$commit" "$inputs"
+}

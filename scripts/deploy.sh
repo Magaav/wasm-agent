@@ -1804,13 +1804,24 @@ stage_lua_tree() {
   head_before="$(git rev-parse HEAD 2>/dev/null)"; dirty_before="$(git status --porcelain 2>/dev/null)"
   rm -rf "$LUA_STAGE" && mkdir -p "$LUA_STAGE" || return 1
   {
-    echo "capabilities $NEW_DIGEST"
-    echo "commit $COMMIT"
+    wa_lua_tree_manifest_header "$COMMIT" "$NEW_DIGEST"
     wa_lua_tree_files "$ROOT" | while read -r f; do
       mkdir -p "$LUA_STAGE/$(dirname "$f")" && cp "$ROOT/$f" "$LUA_STAGE/$f" || exit 1
       printf '%s  %s\n' "$(sha256sum < "$ROOT/$f" | awk '{print $1}')" "$f"
     done
   } > "$LUA_STAGE/manifest.txt" || return 1
+  # THE IDENTITY THE ROLLBACK READS, FROM THE BYTES JUST WRITTEN (03/12, one owner: scripts/lib/lua-tree.sh).
+  # Without these two rows scripts/rollback-node.sh restored the tree and then refused it as unverifiable
+  # (exit 5) on every tree deploy - measured in the avell update rehearsal, RED 2. The digest is the same
+  # schema-tagged digest wa_lua_tree_digest answers for this tree, computed from the hashes already written
+  # rather than paid for a second time.
+  local lua_inputs=""
+  lua_inputs="$(wa_lua_tree_digest_from_manifest "$LUA_STAGE/manifest.txt" 2>/dev/null)" || lua_inputs=""
+  if [ -z "$lua_inputs" ]; then
+    echo "deploy: the staged Lua tree cannot say what it is (no digest from $LUA_STAGE/manifest.txt), so a rollback could not prove it - staging failed" >&2
+    return 1
+  fi
+  wa_lua_tree_manifest_identity "$LUA_STAGE/manifest.txt" "$COMMIT" "$lua_inputs" || return 1
   head_after="$(git rev-parse HEAD 2>/dev/null)"; dirty_after="$(git status --porcelain 2>/dev/null)"
   [ "$head_before" = "$head_after" ] && [ "$dirty_before" = "$dirty_after" ] || return 2
   return 0

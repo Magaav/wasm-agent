@@ -56,6 +56,15 @@ for rollback_verify in "${WA_ROLLBACK_VERIFY_LIB:-}" "$(dirname "$0")/lib/rollba
 done
 command -v wa_running_binary_verdict >/dev/null 2>&1 \
   || fail "refused(rollback_verify_lib_missing): scripts/lib/rollback-verify.sh is not beside this script, and it is what proves which binary the node is running; nothing was restored" 4
+# THE LUA TREE'S MANIFEST IS ONE LIBRARY'S (scripts/lib/lua-tree.sh, 03/12). The deploy writes it and this
+# script reads it back; the writer and the reader used to be two spellings - `capabilities`/`commit` written,
+# `source_commit=`/`lua_inputs=` read - so every tree rollback failed exit 5 with the tree correctly
+# restored. It ships beside this script like every other lib (<install>/scripts/lib/).
+for rollback_lua_lib in "${WA_LUA_TREE_LIB:-}" "$(dirname "$0")/lib/lua-tree.sh" "$(dirname "$0")/../scripts/lib/lua-tree.sh"; do
+  [ -n "$rollback_lua_lib" ] && [ -f "$rollback_lua_lib" ] && . "$rollback_lua_lib" && break
+done
+command -v wa_lua_tree_identity >/dev/null 2>&1 \
+  || fail "refused(lua_tree_lib_missing): scripts/lib/lua-tree.sh is not beside this script, and it is what says which Lua tree a directory holds; nothing was restored" 4
 
 FROM=""
 REASON=""
