@@ -100,16 +100,25 @@ case "$BASE_DIGEST$LUA_DIGEST$RUST_DIGEST" in *[!0-9a-f]*|"")
 [ "$BASE_DIGEST" != "$RUST_DIGEST" ] || fail "a Rust change must change the compiled-inputs digest"
 ok
 
-record() { # <install> <commit> [digest]
+# THE RECORD A DEPLOY WRITES CARRIES BOTH ROWS (2026-12-03): compiled_inputs= (does a later commit need a
+# build?) and binary_inputs= (is this the same program?). A record with one digest under both names made a
+# staged node compare a compiled digest with a full one, and every Lua-only update answered "needed".
+record() { # <install> <commit> [compiled digest]
   mkdir -p "$1"
   { printf 'commit=%s\n' "$2"
-    [ -z "${3:-}" ] || printf 'binary_inputs=%s\n' "$3"
+    [ -z "${3:-}" ] || printf 'compiled_inputs=%s\n' "$3"
+    _bi="$(wa_binary_inputs_digest "$REPO" "$2" 2>/dev/null)"
+    [ -z "$_bi" ] || printf 'binary_inputs=%s\n' "$_bi"
   } > "$1/installed.txt"
 }
 
 # ---- 1. the decision ------------------------------------------------------------------------
 inst="$WORK/inst-digest"
 record "$inst" "$BASE" "$BASE_DIGEST"
+# THE NODE KIND IS STAGED HERE ON PURPOSE: a tree node keeps <install>/lua-core beside its
+# binary (this node does: ~/.local/bin/lua-core) and reads the Lua - and the AGENTS notes - from it, so a
+# Lua-only commit is the same program for it and rule 1 must say "unchanged" (2026-12-03).
+mkdir -p "$inst/lua-core/lua/core"
 out="$(wa_node_binary_reuse "$REPO" "$LUA_ONLY" "$inst")"; rc=$?
 [ "$rc" = 0 ] || fail "a Lua-only commit on a recorded digest must reuse the binary (rc=$rc): $out"
 contains "$out" "binary: unchanged (compiled_inputs=$LUA_DIGEST" "the digest route says unchanged, and names the digest"
@@ -276,6 +285,10 @@ STUB
 chmod +x "$inst_record/wa"
 out="$(
   cd "$REPO" || exit 1
+  # A STAGED INSTALL (a tree node, like this node: <install>/lua-core beside wa). Without it the decision
+  # takes the EMBEDDED kind, which needs binary_inputs= - a row a fixture with no rust/wa-host/build.rs
+  # cannot produce - and rule 1 is skipped for rule 2 (measured 2026-12-03 by the orchestrator).
+  mkdir -p "$inst_record/lua-core/lua/core"
   ROOT="$REPO" SOURCE_ROOT="$REPO" INSTALL_DIR="$inst_record" COMMIT="$LUA_ONLY" BINARY_PROVENANCE="" \
     BRANCH=main DIRTY=0 HASH=aa SENTINEL_HASH=bb UPGRADE_HASH=cc WA_SERVICE_DIR=unverified BUILD_PIN=unpinned \
     REASON="record test" RELEASE="" LUA_FAST=1 COMPONENT_NAMES="" \
@@ -283,16 +296,17 @@ out="$(
     bash -c '
       . "'"$ROOT_DIR"'/scripts/lib/node-binaries.sh"
       . "'"$ROOT_DIR"'/scripts/lib/install-record.sh"
+      . "'"$ROOT_DIR"'/scripts/lib/commit-id.sh"
       . "'"$WORK"'/record.sh"
       fail() { echo "FAILED: $*" >&2; exit 1; }
-      note() { :; }
+      note() { echo "NOTE: $*" >&2; }
       wa_components_record_names() { :; }
       record_installed
     ' 2>&1
 )"
 [ -f "$inst_record/installed.txt" ] || fail "the record step wrote no installed.txt: $out"
-recorded="$(sed -n 's/^binary_inputs=//p' "$inst_record/installed.txt" | head -1)"
-[ "$recorded" = "$LUA_DIGEST" ] || fail "installed.txt binary_inputs=$recorded, wanted $LUA_DIGEST"
+recorded="$(sed -n 's/^compiled_inputs=//p' "$inst_record/installed.txt" | head -1)"
+[ "$recorded" = "$LUA_DIGEST" ] || fail "installed.txt compiled_inputs=$recorded, wanted $LUA_DIGEST"
 ok
 # ...and the record it wrote is one the next deploy can decide from: the loop closes.
 out="$(wa_node_binary_reuse "$REPO" "$LUA_ONLY" "$inst_record")"; rc=$?
@@ -300,5 +314,15 @@ out="$(wa_node_binary_reuse "$REPO" "$LUA_ONLY" "$inst_record")"; rc=$?
 contains "$out" "binary: unchanged (compiled_inputs=$LUA_DIGEST" "a written record answers the next deploy by digest"
 out="$(wa_node_binary_reuse "$REPO" "$RUST_CHANGE" "$inst_record")"; rc=$?
 [ "$rc" = 1 ] || fail "the same record must still need a binary for a compiled change (rc=$rc): $out"
+
+# THE TREE-LESS TWIN (2026-12-03): the same record on an install WITHOUT lua-core. There rule 1 needs
+# binary_inputs=, which this fixture cannot produce (no rust/wa-host/build.rs, so the embedded roots are
+# unknown and the row is honestly absent) - so rule 1 is UNAVAILABLE and the decision falls to rule 2,
+# whose answer for a commit nothing compiled changed is "unchanged". That is the honest answer to name.
+inst_notree="$WORK/inst-notree"
+rm -rf "$inst_notree"; cp -a "$inst_record" "$inst_notree"; rm -rf "$inst_notree/lua-core"
+out="$(wa_node_binary_reuse "$REPO" "$LUA_ONLY" "$inst_notree")"; rc=$?
+[ "$rc" = 0 ] && contains "$out" "no path differs" && ok "a tree-less node with no embedded row falls to rule 2, and says so: $out" \
+  || fail "the tree-less twin must answer by rule 2 (rc=$rc): $out"
 
 echo "update ring ok: $checks checks"

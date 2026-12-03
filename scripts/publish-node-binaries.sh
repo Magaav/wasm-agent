@@ -394,7 +394,7 @@ if [ "$ENSURE" = 1 ]; then
     esac
   done
   if [ -z "$ensure_missing" ]; then
-    say "covered: $ensure_tag covers the compiled inputs of $COMMIT for $MANIFEST_TRIPLES (source_commit $ensure_commit); nothing to build or publish"
+    say "covered: $ensure_tag covers the binary inputs of $COMMIT for $MANIFEST_TRIPLES (source_commit $ensure_commit); nothing to build or publish"
     # ...except the components bundle, which no release of any commit covers: it is keyed by the sha256 of
     # THIS commit's components.lock. A landing that only moves the lock lands here, and it is exactly the
     # landing whose nodes could not update at all (24/11).
@@ -466,6 +466,8 @@ emit_manifest() { # <out dir> -> manifest path, after every member is checked
   [ -n "$digest" ] || fail "compiled_inputs_unavailable: no sha256 tool for the compiled-inputs digest" 7
   # A release with no lua_inputs row cannot serve a cover on a tree-less node, so it is refused HERE rather
   # than discovered there: the row is a fact about $COMMIT that its tree answers, exactly like the digest above.
+  binary_digest="$(wa_binary_inputs_digest "$ROOT" "$COMMIT")" || fail "binary_inputs_unavailable: cannot digest what the binary of $COMMIT would consume" 2
+  [ -n "$binary_digest" ] || fail "binary_inputs_unavailable: no sha256 tool for the binary-inputs digest" 7
   lua_digest="$(wa_lua_tree_digest "$ROOT" "$COMMIT")" || fail "lua_inputs_unavailable: cannot digest the Lua tree the binary of $COMMIT embeds" 2
   [ -n "$lua_digest" ] || fail "lua_inputs_unavailable: no sha256 tool for the Lua-tree digest" 7
   {
@@ -480,6 +482,10 @@ emit_manifest() { # <out dir> -> manifest path, after every member is checked
     [ -n "${ALLOW_UNPUSHED_REASON:-}" ] && echo "unpushed_reason=${ALLOW_UNPUSHED_REASON}"
     echo "compiled_inputs=$digest"
     echo "lua_inputs=$lua_digest"
+    # THE ONE KEY THIS RELEASE IS JUDGED BY (2026-12-03): the compiled inputs AND the files the binary
+    # EMBEDS (lua/ and the AGENTS notes). A cover, a skip and an update compare THIS row; the two above
+    # stay because they name the halves (a tree-less door and lua/core/land.lua read lua_inputs=).
+    echo "binary_inputs=$binary_digest"
     echo "rustc_version=$(rustc --version 2>/dev/null | sed 's/^rustc //')"
     echo "zig_version=$(zig version 2>/dev/null || echo unknown)"
     [ -n "${BUILD_SECONDS:-}" ] && echo "build_seconds=$BUILD_SECONDS"
