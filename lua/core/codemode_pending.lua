@@ -1400,6 +1400,25 @@ end
 -- on the PEER and spent two round-trips - remote operation list, then await - on a call that
 -- `wait(op)` answers in one. So every pending answer - bash, operation, remote, outbox, one shape -
 -- carries ONE plain field naming the next step, with its own id in it.
+-- ONE OWNER OF A HANDLE'S IDENTITY (mission remote-waiting-costs-no-turns, items 2+3). A handle read later says
+-- WHICH command it is (its first line, cut at 80 bytes), WHEN it started (UTC) and WHERE it runs (the node).
+-- The record holds all three; nothing else builds them.
+local IDENTITY_LINE_BYTES = 80
+local function identity_command(text)
+  if type(text) ~= "string" or text == "" then return nil end
+  local line = text:match("([^\n]*)") or ""
+  if #line > IDENTITY_LINE_BYTES then line = line:sub(1, IDENTITY_LINE_BYTES) .. "..." end
+  return line
+end
+local function identity_started(epoch)
+  local seconds = tonumber(epoch)
+  if not seconds or seconds <= 0 then return nil end
+  return os.date("!%Y-%m-%dT%H:%M:%SZ", math.floor(seconds))
+end
+function M.identity(record)
+  return { command = identity_command(record.command), started_at = identity_started(record.started_at), node = record.node }
+end
+
 local function next_step(record)
   local op = tostring(record.op)
   if stoppable(record) then
@@ -1414,6 +1433,11 @@ local function handle(record, waited_s, state)
   -- A remote op names the node it lives on: wait(op) and cancel(op) route there, and a caller that
   -- holds only the handle can always tell WHICH machine is still running its work (item 1).
   if record.node ~= nil then out.node = record.node end
+  -- Items 2+3: the handle says WHICH command it runs and WHEN it started, so a result read later is never an
+  -- unlabelled answer. M.identity is the one builder of these fields.
+  local identity = M.identity(record)
+  out.command = identity.command
+  out.started_at = identity.started_at
   -- The query family reports milliseconds BESIDE seconds (whatsapp-read-slow-is-not-an-error, item 4a): a
   -- call that waited 2.4 s and one that waited 59 s are the same shape, and the caller deciding whether to
   -- wait again needs the finer number. Other kinds keep the shape they always had.
@@ -1558,12 +1582,11 @@ function M.invoke(dispatch, opts, name, params, raw, wait_s)
     -- command it can name, and whether this call was left running on purpose. A call left with
     -- wait_s:0, and anything the `operation` tool started or attached to, is work no turn owns any
     -- more - a background server the person asked for - and a stop must not kill it.
-    command = (name == "bash" or name == "remote") and type(params) == "table"
-      and type(params.command) == "string" and params.command ~= "" and params.command or nil,
     detached = (type(wait_s) == "number" and wait_s <= 0) or name == "operation" or nil,
     session = tostring(opts.session or ""), args = tostring(host.sha256(raw or "{}")),
     node = started.node,
-    -- The command this handle is running, for the settled answer's own note (script_result).
+    -- ONE WRITER OF THE COMMAND (items 2+3): the executor names the command it started (bash and remote both
+    -- do, from the call's own text). This constructor sets it here and nowhere else; it used to be set twice.
     command = started.command,
     -- An outbox handle can be a DRAFT, and a draft is the one outbox handle a cancel can stop
     -- (`stoppable`): the executor answers it in `started.draft`, so the record keeps it.
@@ -2108,6 +2131,40 @@ function M.withdraw_wake(op)
   return called and done == true
 end
 
+-- THE HANDLE A SCRIPT RECEIVED, KEPT FOR THE RUN'S ANSWER (items 2+1). A call answered pending carries its op,
+-- node, command, start and the ONE call that waits for the end. codemode.lua keeps this view on the call.
+function M.open_view(value)
+  if type(value) ~= "table" or value.state ~= "pending" or type(value.op) ~= "string" then return nil end
+  return { op = value.op, tool = value.tool, node = value.node, command = value.command,
+    started_at = value.started_at, waited_s = value.waited_s, next = value.next }
+end
+
+-- Is this handle still open at the end of the script? A handle the script waited to the end is answered by its
+-- result, not by a pending note.
+function M.still_running(scope, op)
+  local index = M.open(scope)
+  local record = type(index) == "table" and type(index.ops) == "table" and index.ops[op] or nil
+  return type(record) == "table" and (record.state == "running" or record.state == "unknown")
+end
+
+-- The pending handles this script returned and did NOT show: nothing in its printed output or its returned value
+-- names the op. The measured failure was "remote 202" beside an empty console (42 of 54 pending answers in 7 days,
+-- STEP 0 of this mission). Returns nil when every open handle is already visible.
+function M.open_unseen(calls, result, scope)
+  if type(calls) ~= "table" then return nil end
+  local okj, shown = pcall(json.encode, { items = result.items, returned = result.returned, value = result.value })
+  if not okj or type(shown) ~= "string" then shown = "" end
+  local out = {}
+  for _, call in ipairs(calls) do
+    local open = call.pending
+    if type(open) == "table" and not shown:find(open.op, 1, true) and M.still_running(scope, open.op) then
+      out[#out + 1] = open
+    end
+  end
+  if #out == 0 then return nil end
+  return out
+end
+
 function M.announce(scope)
   local index = M.open(scope)
   if index.count == 0 then return nil end
@@ -2134,6 +2191,13 @@ function M.announce(scope)
         local value, why = M.retained(record.op, scope)
         local entry = M.flat_entry(record.op, record.tool, record.state, script_result(record, value),
           record.state ~= "done" and record.error or nil, record.result)
+        -- Items 2+3: a settled result read in a LATER script names its own command and start, and says it is an
+        -- EARLIER command's result. It is never an unlabelled answer to the script that happens to run next.
+        local identity = M.identity(record)
+        entry.command = identity.command
+        entry.started_at = identity.started_at
+        entry.node = identity.node
+        entry.earlier_command = true
         if value == nil and why then entry.result_error = tostring(why) end
         out[#out + 1] = entry
         record.reported = true
