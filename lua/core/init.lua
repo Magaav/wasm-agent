@@ -184,6 +184,26 @@ if command == "update" or command == "--update" then
     print(tostring(answered and (answered.detail or answered.error) or "the accepted request produced no answer"))
     os.exit((answered and answered.ok == true) and 0 or 1)
   end
+  -- `wa update --rollback`: put back the pair the last install replaced (gap 11, Fable 03/12 13:28Z).
+  --
+  -- One line before, one line after, and the work is scripts/rollback-node.sh's: this branch decides nothing
+  -- about how to restore a pair, it hands that script to the Sentinel (lua/core/update.lua M.rollback) and
+  -- prints what was queued and where the record will land. No screen line here: a rollback is not a search for
+  -- updates, and "checking for updates" would be a false start for an undo.
+  if parsed.rollback then
+    local answer = dofile("lua/core/update.lua").rollback({ reason = parsed.values["--reason"] })
+    if answer.ok ~= true then
+      print("not rolled back: " .. tostring(answer.message or answer.error or "the rollback did not run"))
+      if answer.observed and tostring(answer.observed) ~= "" then print("  observed: " .. tostring(answer.observed)) end
+      if answer.manual then print("  by hand, now: " .. tostring(answer.manual)) end
+      if answer.next then print("  next: " .. tostring(answer.next)) end
+      os.exit(1)
+    end
+    print(tostring(answer.message))
+    if answer.next then print(tostring(answer.next)) end
+    return
+  end
+
   -- THE SCREEN FIRST, THE MODULES AFTER (bug 4, Victor 27/11: "wa update took a really long time to output the
   -- first line. We need instantaneous"). MEASURED before this reorder on this node: `wa update --follow` put its
   -- first byte on a pipe at 585 ms, while `wa --version` answered in 6 ms - so the cost was this branch loading

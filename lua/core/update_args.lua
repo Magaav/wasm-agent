@@ -22,13 +22,20 @@ M.LOCAL = {
   ["--follow"] = "follow",
   ["--detach"] = "detach",
   ["--verbose"] = "verbose",
+  -- `wa update --rollback` on THIS node (Fable 03/12 13:28Z). Before it was a flag this command knew, it was
+  -- read as a plain `wa update` and queued a deploy - the one command an operator reaches for after a bad
+  -- install did the thing it was meant to undo. What performs it is scripts/rollback-node.sh, handed to the
+  -- sentinel by lua/core/update.lua M.rollback: one owner for putting a pair back.
+  ["--rollback"] = "rollback",
 }
 
--- A flag that takes the next word as its value (its own branch owns the value and says so when it is
--- missing). It is not refused here: `--accept <id>` is the detached side of a request this node already
--- took, and it is parsed a few lines further down.
+-- A flag that takes the next word as its value. It is not refused here; the value is captured into
+-- `values[flag]` so the branch that owns it cannot disagree with the parse about which word it was.
+-- `--accept <id>` is the detached side of a request this node already took; `--reason <text>` is recorded
+-- with a rollback (and with a deploy request) instead of being invented for the operator.
 M.TAKES_VALUE = {
   ["--accept"] = true,
+  ["--reason"] = true,
 }
 
 -- Flags that are real, but belong to ANOTHER form of the same verb. "Unknown" would send an operator
@@ -46,13 +53,13 @@ M.ELSEWHERE = {
   ["--force"] = "`wa update <node> --force --reason <text>` overrides a refusal on another node",
   ["--reason"] = "`--reason <text>` explains a remote request (`wa update <node> --reason ...`)",
   ["--json"] = "`--json` is the remote form's output shape (`wa update <node> --json`)",
-  ["--rollback"] = "this node's rollback is a script today: bash <install>/scripts/rollback-node.sh --install <install> --reason <text>",
 }
 
 -- The line an operator can act on, in one place so `--help` and a refusal cannot drift.
 function M.usage()
   return {
     "usage: wa update [--check] [--follow|--detach] [--verbose]   update THIS node",
+    "       wa update --rollback [--reason <text>]                 put back the pair the last install replaced",
     "       wa update <node> [--commit <sha>] [--binary|--tree|--release] [--rollback] [--status]   another node",
   }
 end
@@ -73,14 +80,16 @@ end
 
 -- <argv> (argv[1] == "update") -> the flags, or a refusal that names the word.
 function M.parse(argv)
-  local out = { ok = true, check = false, follow = false, detach = false, verbose = false }
+  local out = { ok = true, check = false, follow = false, detach = false, verbose = false,
+                rollback = false, values = {} }
   local i = 2
   while argv and argv[i] ~= nil do
     local word = tostring(argv[i])
     if M.LOCAL[word] then
       out[M.LOCAL[word]] = true
     elseif M.TAKES_VALUE[word] then
-      i = i + 1   -- its value is the next word; that flag's own branch reads it and refuses when absent
+      out.values[word] = argv[i + 1]   -- captured, not consumed silently: the owning branch reads it here
+      i = i + 1
     elseif word:sub(1, 1) == "-" then
       return refusal(word, M.ELSEWHERE[word])
     else

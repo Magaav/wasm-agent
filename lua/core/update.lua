@@ -571,6 +571,127 @@ function M.request_command(facts, reason, continuation, force)
   return table.concat(command, " ")
 end
 
+-- ---- undoing an install: ONE OWNER, THE SCRIPT THAT ALREADY DOES IT ------------------------------
+
+-- `wa update --rollback` on THIS node (gap 11 + the rollback brief, Fable 03/12 13:28Z).
+--
+-- BEFORE THIS THE FLAG DID NOT EXIST LOCALLY. The remote form owns `wa update <node> --rollback`
+-- (lua/core/remote_update.lua, request_rollback), and a local `wa update --rollback` was silently read as a
+-- plain update and queued a deploy - measured 03/12, STEP 0 of this mission. lua/core/update_args.lua now
+-- refuses a flag it does not know; this is the flag that stops being refused by BECOMING real.
+--
+-- WHAT IT IS NOT: a second implementation of a rollback. scripts/rollback-node.sh owns "put back the pair
+-- the last install replaced" - it reads <install>/rollback (or <install>/.prev), swaps the binary and the
+-- sentinel, swaps the matching Lua tree, restarts the unit that serves and proves the serving pid executes
+-- the restored file. This function decides only whether the request can be honoured here, and hands THAT
+-- script to the Sentinel, which performs it outside the node's own control group: a node cannot replace
+-- itself, and a rollback that ran inside one would be killed by the restart it performs.
+M.ROLLBACK_SCRIPT = "scripts/rollback-node.sh"
+
+-- The pair the last install kept, and the record beside it. Two shapes and both are real: a tree install
+-- keeps <install>/rollback/, a release install keeps <install>/.prev/ (scripts/linux/bootstrap.sh).
+function M.rollback_pair(install)
+  for _, name in ipairs({ "rollback", ".prev" }) do
+    local dir = slashes(install) .. "/" .. name
+    if exists(dir .. "/wa") and exists(dir .. "/wa-sentinel") then
+      local record = {}
+      for line in tostring(read(dir .. "/installed.txt") or ""):gmatch("[^\r\n]+") do
+        local key, value = line:match("^([^=]+)=(.*)$")
+        if key then record[trim(key)] = trim(value) end
+      end
+      return dir, record
+    end
+  end
+  return nil
+end
+
+function M.rollback(options)
+  local o = options or {}
+  local facts = M.facts(o)
+  local install = slashes(facts.install)
+  local script = install .. "/" .. M.ROLLBACK_SCRIPT
+  local out = { install = install, script = script, sentinel = facts.sentinel, sentinel_dir = facts.sentinel_dir }
+  local pair, record = M.rollback_pair(install)
+  if not pair then
+    out.ok, out.status, out.error = false, "rollback_unavailable", "rollback_unavailable"
+    out.observed = "neither " .. install .. "/rollback/wa nor " .. install .. "/.prev/wa is there"
+    out.message = "this install kept no previous pair, so there is nothing to put back."
+    out.next = "a fresh install is the only way forward from here: the copy is written by the install that " ..
+      "replaces a pair (scripts/deploy.sh keeps <install>/rollback/, a release install keeps <install>/.prev/)"
+    return out
+  end
+  out.pair = pair
+  out.restores_commit = record.commit or record.source_commit_hint
+  out.replaces_commit = facts.installed_commit
+  -- The copy that ACTS is the INSTALL's own: a rollback may be needed precisely because the checkout is gone
+  -- or behind, and running another tree's script against this install is how two owners appear.
+  if not exists(script) then
+    out.ok, out.status, out.error = false, "rollback_script_missing", "rollback_script_missing"
+    out.observed = script .. " is not there (the install holds the pair, but not the script that restores it)"
+    out.message = "this install has no " .. M.ROLLBACK_SCRIPT .. " beside its binary, so there is nothing here to hand the Sentinel."
+    out.next = "run the checkout's copy against this install by hand: bash <checkout>/" .. M.ROLLBACK_SCRIPT ..
+      " --install " .. install .. " --reason '<why>' (and install a build whose scripts ship beside the binary)"
+    return out
+  end
+  local blocked = M.preconditions(facts)
+  if blocked then
+    -- The pair IS on disk, so the command that performs it by hand is the truth the operator needs most:
+    -- after a botched update, the restore matters more than the supervision.
+    blocked.install, blocked.script, blocked.pair = install, script, pair
+    blocked.manual = "bash " .. script .. " --install " .. install .. " --reason '<why>'"
+    return blocked
+  end
+  local reason = trim(o.reason or "")
+  if reason == "" then reason = "operator rollback from `wa update --rollback`" end
+  local command = table.concat({
+    quote(facts.sentinel), "request", "run", "--script", quote(script), "--reason", quote("/update: " .. reason),
+  }, " ")
+  out.command = command
+  local box_before = M.request_box(facts)
+  local result = shell(command)
+  if not result then
+    out.ok, out.status, out.error = false, "sentinel_unreachable", "sentinel_unreachable"
+    out.observed = "calling " .. tostring(facts.sentinel) .. " produced no answer"
+    out.message = "the Sentinel did not answer, so no rollback was queued."
+    out.manual = "bash " .. script .. " --install " .. install .. " --reason '<why>'"
+    return out
+  end
+  if (result.code or 0) ~= 0 then
+    out.ok, out.status, out.error = false, "sentinel_refused", "sentinel_refused"
+    out.observed = "the Sentinel exited " .. tostring(result.code) .. ": " .. trim(result.stderr ~= "" and result.stderr or result.stdout)
+    out.message = "the Sentinel refused the rollback request, so nothing was queued."
+    out.next = "read its log (" .. tostring(facts.sentinel_dir) .. "/sentinel.log); the restore can also be done by hand: bash " .. script .. " --install " .. install
+    return out
+  end
+  local output = tostring(result.stdout or "")
+  out.request = output:match("requested run:%s*([^\r\n]+)")
+  if out.request then out.request = trim(out.request) end
+  if not out.request then
+    -- No line printed: the durable question is whether a request appeared, and the box can answer it.
+    local fresh = M.new_requests(box_before)
+    if #fresh == 1 then
+      local ok, request = pcall(json.decode, tostring(read(fresh[1]) or ""))
+      if ok and type(request) == "table" and request.verb == "run" then out.request = fresh[1] end
+    end
+  end
+  if not out.request then
+    out.ok, out.status, out.error = false, "sentinel_unverifiable", "sentinel_unverifiable"
+    out.observed = "the Sentinel exited " .. tostring(result.code) .. " naming no run request"
+    out.message = "the Sentinel named no durable request, so it is unknown whether a rollback was queued."
+    out.next = "inspect " .. tostring(facts.sentinel_dir) .. "/requests and " .. tostring(facts.sentinel_dir) ..
+      "/sentinel.log on this node; the restore can also be done by hand: bash " .. script .. " --install " .. install
+    return out
+  end
+  out.ok, out.queued, out.status = true, true, "queue"
+  local from = trim(tostring(out.replaces_commit or ""))
+  local to = trim(tostring(out.restores_commit or ""))
+  out.message = "queued: the Sentinel will put back " .. (#to > 0 and (to:sub(1, 12) .. " (" .. pair .. ")") or ("the kept pair " .. pair)) ..
+    " over " .. (#from > 0 and from:sub(1, 12) or "the installed build") .. " once this node is idle - " ..
+    M.ROLLBACK_SCRIPT .. " restores the binary, the Sentinel and their Lua tree, restarts the node and proves the serving pid executes the restored file."
+  out.next = "the record lands in " .. tostring(facts.sentinel_dir) .. "/done/ or failed/, and installed.txt names the restored build once it is done."
+  return out
+end
+
 -- Gather, decide, and - only in the queueing case - write one request for the sentinel.
 local function decorate(verdict, facts)
   verdict.tree = verdict.tree or facts.tree
