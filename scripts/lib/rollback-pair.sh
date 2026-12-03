@@ -11,7 +11,9 @@
 # the path `wa update` runs - never refreshed it. A rollback then had to be given the checkout's copy, and a
 # `wa update --rollback` honestly taken would have restored a pair TWO installs old while calling it "the
 # pair the last install replaced". scripts/deploy.sh kept it inline and the other installer did not; now one
-# function keeps it and both call it immediately before they replace anything.
+# function keeps it, and ONE CALLER per path calls it immediately before the swap (C1 read fix 2): scripts/upgrade.sh
+# on every path that swaps through it, and scripts/deploy.sh only on the version-folder path, whose swap is a
+# pointer move upgrade.sh does not make. Pinned by scripts/test-rollback-pair-kept.sh.
 #
 # Costs two file copies per install and one `cmp` when the copy is already there. A first install keeps
 # nothing, because there is nothing to keep, and says so with its own return code (3) instead of failing.

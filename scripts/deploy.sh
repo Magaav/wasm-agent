@@ -2025,32 +2025,16 @@ WA_UPGRADE_SUPERVISOR="$CANDIDATE_PROGRAMS/$(basename "$NEW_SUPERVISOR")"; expor
 # The staged published binary has been copied to the hash-named candidate: the stage is not install state.
 [ "${PREBUILT_BINARIES:-0}" = 1 ] && rm -rf "$BINARY_STAGE"
 
-# 5e. Keep the pair this install replaces.
+# 5e. The pair this install replaces is kept by THE SWAP'S OWNER, scripts/upgrade.sh (C1 read fix 2, Fable 03/12).
 #
-# `wa update <node> --rollback` has to be a fact on disk, not a release feed to be re-read: the node it
-# is about may be the reason it is needed. So the two binaries and the record that names them are copied
-# into <install>/rollback/ immediately before the install that replaces them, and
-# scripts/rollback-node.sh puts them back. Costs two file copies per install and one `cmp` when the copy
-# is already there; a first install keeps nothing, because there is nothing to keep.
-# The writer is scripts/lib/rollback-pair.sh: scripts/upgrade.sh (the path `wa update` runs) must keep the
-# same pair the same way, and two spellings of "what a rollback restores" is how the kept pair went stale
-# (measured 03/12: rollback/ still held the 01/12 pair after an upgrade.sh install).
-if [ -z "${WA_ROLLBACK_PAIR_LIB:-}" ]; then
-  for candidate in "$(dirname "$0")/lib/rollback-pair.sh" "$ROOT/scripts/lib/rollback-pair.sh"; do
-    [ -f "$candidate" ] && WA_ROLLBACK_PAIR_LIB="$candidate" && break
-  done
-fi
-if [ -n "${WA_ROLLBACK_PAIR_LIB:-}" ] && . "$WA_ROLLBACK_PAIR_LIB"; then :; fi
-if command -v wa_rollback_pair_keep >/dev/null 2>&1; then
-  wa_rollback_pair_keep "$INSTALL_DIR" "$COMMIT"; KEPT_RC=$?
-  case "$KEPT_RC" in
-    0) echo "deploy: kept the current pair for a rollback in $INSTALL_DIR/rollback" ;;
-    3) : ;;  # a first install: nothing to keep
-    *) note "could not keep the pair the install replaces (rc=$KEPT_RC, the install continues; --rollback will say rollback_incomplete)" ;;
-  esac
-else
-  note "scripts/lib/rollback-pair.sh is not beside this deploy, so the pair this install replaces was not kept (--rollback will say rollback_unavailable after it)"
-fi
+# `wa update --rollback` restores <install>/rollback/ (scripts/lib/rollback-pair.sh writes it). This deploy used
+# to keep it here AND hand the install to upgrade.sh, which kept it again (TARGET_DIR = INSTALL_DIR) and rewrote
+# kept.txt with the candidate's own commit - two callers of one fact. upgrade.sh is the one that swaps the pair on
+# every path that swaps through it, so it keeps it; this deploy tells it which commit is being installed
+# (WA_UPGRADE_INSTALL_COMMIT on the invocation below), so kept.txt's replaced_by= is the deploy's commit, written
+# once. The ONE path that swaps without upgrade.sh is the version-folder install (WA_VERSION_FOLDERS=1): there the
+# pointer move in scripts/version-install.sh replaces the pair (step 3 below) and upgrade.sh only restarts, so the
+# keep call lives in that branch, immediately before the pointer moves, and upgrade.sh is told it was done.
 
 # 6. Install and restart, through the script that owns that job.
 UPGRADE="$ROOT/scripts/upgrade.sh"
@@ -2119,6 +2103,24 @@ case "${WA_VERSION_FOLDERS:-0}" in
     cp -a "$ROOT/ui" "$VF_STAGE/ui" \
       || fail "version_folders_member_failed: ui ($ROOT/ui -> $VF_STAGE/ui)"
 
+    # 2b. KEEP THE PAIR THE POINTER IS ABOUT TO REPLACE. This is the one deploy path that swaps without upgrade.sh
+    #     (scripts/version-install.sh moves the pointer in step 3; upgrade.sh in step 4 finds the new bytes already
+    #     installed), so the keep is here, and step 4 tells upgrade.sh (WA_UPGRADE_PAIR_KEPT) not to keep the NEW pair
+    #     over it. Same writer as every other path: scripts/lib/rollback-pair.sh.
+    for candidate in "$(dirname "$0")/lib/rollback-pair.sh" "$ROOT/scripts/lib/rollback-pair.sh"; do
+      [ -f "$candidate" ] && . "$candidate" && break
+    done
+    if command -v wa_rollback_pair_keep >/dev/null 2>&1; then
+      wa_rollback_pair_keep "$INSTALL_DIR" "$COMMIT"; KEPT_RC=$?
+      case "$KEPT_RC" in
+        0) echo "deploy: kept the current pair for a rollback in $INSTALL_DIR/rollback (replaced_by=$COMMIT)" ;;
+        3) : ;;
+        *) note "could not keep the pair the pointer replaces (rc=$KEPT_RC; --rollback will say rollback_incomplete)" ;;
+      esac
+    else
+      note "scripts/lib/rollback-pair.sh is not beside this deploy, so the pair the pointer replaces was not kept"
+    fi
+
     # 3. SEAL it and MOVE THE POINTER - before any restart, so the restart runs a complete, immutable version.
     bash "$ROOT/scripts/version-install.sh" --staging "$VF_STAGE" --commit "$EXPECTED_SHA" --install "$INSTALL_DIR" \
       || fail "version_folders_seal_failed: the staged version could not be sealed or pointed at"
@@ -2129,6 +2131,7 @@ case "${WA_VERSION_FOLDERS:-0}" in
     WA_UPGRADE_FORCE_REASON="$([ "${FORCE:-0}" = 1 ] && printf '%s' "${REASON:-}")" \
       WA_INSTALL_DIR="$INSTALL_DIR" WA_PORT="$PORT" WA_CLIENT_PORT="$CLIENT_PORT" \
       WA_UPGRADE_REASON="$REASON" WA_UPGRADE_VIA=deploy.sh WA_UPGRADE_EMBEDDED_PROVEN="$EMBEDDED_PROVEN" \
+      WA_UPGRADE_PAIR_KEPT=version-folders WA_UPGRADE_INSTALL_COMMIT="$COMMIT" \
       bash "$UPGRADE" "$CANDIDATE" >> "$INSTALL_DIR/deploy-upgrade.log" 2>&1 \
       || {
         # THE ROLLBACK IS THE POINTER (Fable 25/11: rollback = a pointer move + a restart, zero operator steps).
@@ -2286,6 +2289,7 @@ fi
 WA_UPGRADE_FORCE_REASON="$([ "${FORCE:-0}" = 1 ] && printf '%s' "${REASON:-}")" \
   WA_INSTALL_DIR="$INSTALL_DIR" WA_PORT="$PORT" WA_CLIENT_PORT="$CLIENT_PORT" \
   WA_UPGRADE_REASON="$REASON" WA_UPGRADE_VIA=deploy.sh WA_UPGRADE_EMBEDDED_PROVEN="$EMBEDDED_PROVEN" \
+  WA_UPGRADE_INSTALL_COMMIT="$COMMIT" \
   bash "$UPGRADE" "$CANDIDATE" > "$INSTALL_DIR/deploy-upgrade.log" 2>&1
 # wa-deploy-upgrade-invocation: end
 UPGRADE_STATUS=$?
