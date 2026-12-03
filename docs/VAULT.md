@@ -216,8 +216,9 @@ button for it yet.)
 - The redaction matches the token's exact bytes. An upstream that echoes it ENCODED (JSON `\/`,
   base64, percent-encoding, HTML entities) or only PART of it (`sk-abc...xyz`) is not redacted.
 - The token lives in the vault's Python heap while it is used; a string cannot be wiped.
-- The route itself (not the door) has no browser or Host check: a page that can read `/status` by DNS
-  rebinding can make the vault USE a token toward its bound upstream, never read it.
+- The route has the door's Host check and refuses any `Origin` (403), so a DNS-rebound page cannot name
+  the public generation and read an upstream answer. It does not refuse `Sec-Fetch-*`: Node's fetch,
+  the real client, sends `Sec-Fetch-Mode: cors` (and no Origin, no Sec-Fetch-Site).
 
 ## Production prerequisites (coordinator/operator only)
 

@@ -309,7 +309,7 @@ try:
     status, rheaders, payload = mcp("POST", "/mcp/demo", {"jsonrpc": "2.0", "method": "tools/list", "id": 1}, headers={
         "Authorization": "Bearer " + PLACEHOLDER, "X-Api-Key": PLACEHOLDER, "X-Other": PLACEHOLDER,
         "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-        "Host": "evil.example", "X-Forwarded-Host": "evil.example", "Cookie": "c=1"})
+        "X-Forwarded-Host": "evil.example", "Cookie": "c=1"})
     ok(status == 200 and json.loads(payload).get("result") == {"tools": []}, "a POST reaches the upstream through the vault")
     ok(header_values(rheaders, "Mcp-Session-Id") == ["sess-1"], "the upstream's session header comes back")
     ok(len(seen) == 1 and seen[0][0] == "POST" and seen[0][1] == "/mcp", "the upstream got one POST on the bound path")
@@ -374,6 +374,24 @@ try:
         status, _, _ = mcp("GET", path, generation="1")
         ok(status == 404, "a path with an escape is refused")
     ok(not seen, "and none of them reached the upstream")
+
+    # --- the route is not a browser's: a rebound Host or an Origin is refused, nothing sent
+    seen.clear()
+    status, _, payload = mcp("POST", "/mcp/demo", {"x": 1}, headers={"Host": "rebound.evil.example:%d" % PROXY})
+    ok(status == 403 and error_of(payload).get("code") == "vault_door_host" and not seen,
+       "a request whose Host is a rebound name is refused, nothing sent")
+    status, _, payload = mcp("GET", "/mcp/demo/echo", headers={"Host": "127.0.0.1:%d" % free_port()})
+    ok(status == 403 and not seen, "a request whose Host names another port is refused, nothing sent")
+    seen.clear()
+    status, _, payload = mcp("POST", "/mcp/demo", {"x": 1}, headers={"Origin": "http://127.0.0.1:%d" % PROXY})
+    ok(status == 403 and error_of(payload).get("code") == "vault_door_browser" and not seen,
+       "a request carrying Origin is refused, nothing sent")
+    seen.clear()
+    status, _, payload = mcp("DELETE", "/mcp/demo", headers={"Origin": "null"})
+    ok(status == 403 and not seen, "a DELETE carrying Origin is refused too")
+    seen.clear()
+    status, _, _ = mcp("POST", "/mcp/demo", {"x": 1}, headers={"Host": "localhost:%d" % PROXY, "Sec-Fetch-Mode": "cors"})
+    ok(status == 200 and seen, "localhost:<port> with Node fetch's Sec-Fetch-Mode passes")
 
     # --- the generation is required, and a stale one is refused, both before sending
     seen.clear()
@@ -459,8 +477,13 @@ try:
     ok(status == 404 and generation_of("custom") == 1, "the proxy listener has no delete")
     status, _, payload = admin("DELETE", "/api/mcp/custom", {"expected_generation": 7})
     ok(status == 409 and generation_of("custom") == 1, "a delete naming a stale generation is refused")
+    decoy = os.path.join(data_dir, "keys", "mcp-customX1Xkey")   # matches only if the pattern's dots are wildcards
+    with open(decoy, "w") as handle:
+        handle.write("not a key\n")
     status, _, payload = admin("DELETE", "/api/mcp/custom", {"expected_generation": 1})
     ok(status == 200 and "custom" not in json.loads(payload).get("mcp", {}), "the admin page deletes the entry")
+    ok(os.path.exists(decoy), "the delete removes the entry's generation files only (escaped dots)")
+    os.unlink(decoy)
     ok(generation_of("custom") is None and not key_files("custom"), "its store entry and key files are gone")
     status, _, payload = mcp("POST", "/mcp/custom", {"x": 1}, generation="1")
     ok(status == 401 and error_of(payload).get("code") == "vault_credential_absent", "and the route answers absent")

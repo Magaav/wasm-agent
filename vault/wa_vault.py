@@ -716,7 +716,7 @@ def mcp_key_path(name, generation):
 
 def mcp_key_files(name):
     """Every key file of an entry, whatever its generation (for the admin delete)."""
-    pattern = re.compile(r"^mcp-" + re.escape(mcp_name(name)) + r".[0-9]+.key$")
+    pattern = re.compile(r"^mcp-" + re.escape(mcp_name(name)) + r"\.[0-9]+\.key$")
     try:
         return [os.path.join(KEYS_DIR, entry) for entry in os.listdir(KEYS_DIR) if pattern.match(entry)]
     except FileNotFoundError:
@@ -1225,10 +1225,15 @@ class ProxyHandler(Handler):
             raise VaultError(415, "vault_door_json_only", "the mcp door takes Content-Type: application/json only")
         if self.headers.get("Origin") is not None or self.headers.get("Sec-Fetch-Site") is not None:
             raise VaultError(403, "vault_door_browser", "the mcp door is not reachable from a browser")
+        self.mcp_loopback_host("door")
+
+    def mcp_loopback_host(self, what):
+        """DNS rebinding shows in Host: a page whose name now resolves to 127.0.0.1 sends ITS name. Only this
+        loopback listener's own Host is answered, on the mcp door and on the mcp route alike."""
         hosts = self.headers.get_all("Host") or []
         allowed = {"%s:%d" % (host, PROXY_PORT) for host in ("127.0.0.1", "localhost", "[::1]")}
         if len(hosts) != 1 or hosts[0].strip().lower() not in allowed:
-            raise VaultError(403, "vault_door_host", "the mcp door answers only to its loopback listener's Host")
+            raise VaultError(403, "vault_door_host", "the mcp %s answers only to its loopback listener's Host" % what)
 
     def login(self):
         """The CLI's door: store a key. Never answers with a value."""
@@ -1396,6 +1401,17 @@ class ProxyHandler(Handler):
             self.close_connection = True  # refused bodies are never forwarded or retained
             return self.send_error_json(404, "vault_no_route", "wa-vault has no route for " + self.path.split("?")[0])
         name, rest = target
+        # THE ROUTE IS NOT A BROWSER'S EITHER. The generation is small and public in /status, so a DNS-rebound page
+        # could name it, have the vault call the upstream with the user's token, and READ the answer - the user's
+        # data. So the Host must be this loopback listener's, and a request carrying Origin is refused. (Node's
+        # fetch, the real client, sends Sec-Fetch-Mode but no Origin and no Sec-Fetch-Site: Origin alone is refused.)
+        try:
+            if self.headers.get("Origin") is not None:
+                raise VaultError(403, "vault_door_browser", "the mcp route is not reachable from a browser")
+            self.mcp_loopback_host("route")
+        except VaultError as error:
+            self.close_connection = True  # refused bodies are never forwarded or retained
+            return self.send_error_json(error.status, error.code, error.message)
         try:
             body = self.read_body()
         except VaultError as error:
