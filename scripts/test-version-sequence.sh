@@ -99,6 +99,10 @@ HOST_INT=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 OTHER_INT=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 mkdir -p "$W/root/scripts" "$W/root/ui" "$W/lua-stage/lua/core"
 printf 'deploy' > "$W/root/scripts/deploy.sh"; printf 'ui' > "$W/root/ui/index.html"
+# The scripts member is the DECLARED parts (wa_shipped_copy_scripts): a script the declaration does not name - a test,
+# a bench - is not part of a version, and the happy case below proves it is not copied.
+printf 'test' > "$W/root/scripts/test-not-shipped.sh"
+printf '{"schema":1,"directories":[],"files":["scripts/deploy.sh"],"globs":[]}\n' > "$W/root/scripts/deploy-shipped.json"
 printf 'init' > "$W/lua-stage/lua/core/init.lua"
 
 seed_prev() { # <share> <install>
@@ -138,6 +142,9 @@ ok
 happy_now="$(WA_SHARE_ROOT="$W/share" bash -c '. scripts/lib/versions.sh; wa_version_current' 2>/dev/null)"
 [ "$happy_now" = "$ID" ] || fail "happy: current is '$happy_now', not the new version"
 [ -f "$W/share/versions/$ID/version.txt" ] || fail "happy: no version folder"
+ok
+[ -f "$W/share/versions/$ID/scripts/deploy.sh" ] || fail "happy: the declared script scripts/deploy.sh is not in the version"
+[ ! -e "$W/share/versions/$ID/scripts/test-not-shipped.sh" ] || fail "happy: an undeclared script was copied into the version (the scripts member is the declared parts)"
 ok
 for name in wa lua-core scripts; do
   [ -L "$I/$name" ] || fail "happy: $name is not a link through the pointer"

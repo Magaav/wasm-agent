@@ -7,7 +7,8 @@
     "lua/",
     "skills/",
     "jobs/",
-    "deploy/"
+    "deploy/",
+    "config/features/"
   ],
   "files": [
     "scripts/deploy.sh",
@@ -33,7 +34,36 @@
     "config/model-prices.json",
     "scripts/check-graph-component.lua",
     "scripts/lib/shipped-manifest.sh",
-    "scripts/lib/shipped-set.mjs"
+    "scripts/lib/shipped-set.mjs",
+    "scripts/check-component-proof.lua",
+    "scripts/lib/build-requirements.sh",
+    "scripts/lib/build-status.sh",
+    "scripts/lib/deploy-alive.sh",
+    "scripts/lib/deploy-components.sh",
+    "scripts/lib/deploy-lock.sh",
+    "scripts/lib/deploy-signal.sh",
+    "scripts/lib/deploy-target.sh",
+    "scripts/lib/download-asset.sh",
+    "scripts/lib/git-env.sh",
+    "scripts/lib/glibc-floor.sh",
+    "scripts/lib/health-wakes.sh",
+    "scripts/lib/install-default-policy.sh",
+    "scripts/lib/install-record.sh",
+    "scripts/lib/lua-tree.sh",
+    "scripts/lib/node-binaries.sh",
+    "scripts/lib/node-pins.sh",
+    "scripts/lib/node-runtime.sh",
+    "scripts/lib/release-completeness.sh",
+    "scripts/lib/release-signing.sh",
+    "scripts/lib/release_verify.py",
+    "scripts/lib/retire-unshipped.sh",
+    "scripts/lib/runtime-binding.sh",
+    "scripts/lib/sentinel-unit.sh",
+    "scripts/lib/turn-guard.sh",
+    "scripts/lib/versions.sh",
+    "scripts/release-install.sh",
+    "scripts/rollback-node.sh",
+    "scripts/lib/rollback-verify.sh"
   ],
   "globs": [
     "scripts/mcp-*",
@@ -55,12 +85,14 @@
   "over_included": {
     "jobs/": "deploy.sh installs the job definitions it names (jobs/whatsapp-*.json, jobs/on-subagent-return.json, jobs/subagent-return-observe.json) into the sentinel's job store, and every definition in jobs/ changes what the node runs. The whole directory is therefore treated as shipped: over-inclusion costs a needless deploy decision, under-inclusion is a node running a job nobody decided about.",
     "scripts/lib/*": "deploy.sh ships the scripts/lib modules the shipped scripts import, found by grepping `./lib/<name>` out of each shipped script. The whole flat directory is treated as shipped for the same reason (the glob is flat, matching that grep: scripts/lib/nested/x is NOT covered).",
-    "deploy/": "install.sh installs deploy/*.service, deploy/caddy and deploy/env.example on a fresh install. Neither deploy.sh nor upgrade.sh copies them, so this entry is deliberately conservative rather than derived: a child editing the install path is not reported as having no install impact."
+    "deploy/": "install.sh installs deploy/*.service, deploy/caddy and deploy/env.example on a fresh install. Neither deploy.sh nor upgrade.sh copies them, so this entry is deliberately conservative rather than derived: a child editing the install path is not reported as having no install impact.",
+    "config/features/": "deploy.sh installs config/features/features.json into the sentinel's config directory (the feature registry `wa features` reads live), not beside the binary, so it is a declared directory and not a part."
   },
   "notes": [
     "ui/** and skills/** are installed by scripts/upgrade.sh ($SOURCE_UI assets and $SOURCE_ROOT/skills/*).",
     "rust/** is what the installed binaries are built from (wa.exe, wa-sentinel.exe, wa-window.exe; the legacy pure WhatsApp formatter is no longer shipped) and lua/** is what the host loads as its Lua core, so a change to either needs a rebuilt, redeployed binary.",
     "scripts/upgrade.sh installs itself (upgrade.sh:386-389) and scripts/deploy.sh installs its own copy and scripts/lib/service-target.sh (deploy.sh:569-582) - the two entries that were missing from the hand-written predicate this manifest replaces.",
-    "scripts/ship-wave.mjs is run by deploy.sh but is not copied into the install: it ships the scripts/wave-* closure, not itself. scripts/check-deploy-shipped.mjs runs it and checks every file it writes is covered here - that is how wave_closure_files was found (the closure of lib/wave-guard.mjs and lib/full-gate-proof.mjs reaches four scripts that are not named wave-*)."
+    "scripts/ship-wave.mjs is run by deploy.sh but is not copied into the install: it ships the scripts/wave-* closure, not itself. scripts/check-deploy-shipped.mjs runs it and checks every file it writes is covered here - that is how wave_closure_files was found (the closure of lib/wave-guard.mjs and lib/full-gate-proof.mjs reaches four scripts that are not named wave-*).",
+    "A file deploy.sh or upgrade.sh copies beside the binary is a declared PART (files[], expanded by scripts/lib/shipped-set.mjs), and so is every lib a part loads from beside itself (`$(dirname \"$0\")/lib/x`, a lib's `${BASH_SOURCE[0]}` sibling): the scripts/lib/* glob makes the predicate say \"shipped\" for every lib, but shipped-set.mjs does not install that glob, so a lib named only by it reached a tree deploy and never a release install or a version folder. scripts/check-deploy-shipped.mjs asserts both (03/12; the defect: an installed rollback-node.sh without scripts/lib/rollback-verify.sh exited 4)."
   ]
 }

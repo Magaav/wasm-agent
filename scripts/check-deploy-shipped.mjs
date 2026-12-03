@@ -23,7 +23,12 @@
 //   4. runs scripts/ship-wave.mjs and checks every file it writes;
 //   5. asserts the predicate (imported from scripts/subagent-return-hook.mjs, not re-implemented) says
 //      "shipped" for every derived rule and "not shipped" for a control set - so it fails both when a
-//      copied path is missing and when the predicate has become "everything".
+//      copied path is missing and when the predicate has become "everything";
+//   6. asserts every file the installers copy beside the binary is a declared PART (scripts/lib/shipped-set.mjs
+//      --parts, the list upgrade.sh, a release bundle and a version folder carry), and that every lib a part
+//      loads from beside itself is a part too - then drops one such lib from the declaration and asserts the
+//      same reader names it, so the closure cannot go quiet (03/12: an installed rollback-node.sh without
+//      lib/rollback-verify.sh exited 4 on Victor's node while this check could not see it).
 //
 // Usage: node scripts/check-deploy-shipped.mjs [manifest.json] [--installers <dir>]
 // Exit codes: 0 ok; 1 a copied path the manifest does not cover, a rule the predicate denies, an
@@ -101,16 +106,50 @@ function loopItems(text, variable) {
   return items.length ? items : null;
 }
 
+/// A double-quoted string with a space in it is prose (`say "... looked at $ROOT/scripts/lib and ..."`), never a
+/// path an installer copies: every copy in the installers quotes its paths without spaces. Read as a copy, the
+/// refusal at upgrade.sh:805 ("an install of two commits ... $ROOT/scripts/lib") was a rule `scripts/lib` (03/12).
+function normalizeDir(directory) {
+  return String(directory).replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+function stripProse(line) {
+  return line.replace(/"[^"]*"/g, (quoted) => (/\s/.test(quoted) ? '""' : quoted));
+}
+
+/// The tree path a variable is assigned from (`ROLLBACK_SRC="$ROOT/scripts/rollback-node.sh"`), or null when its
+/// value is not one. A `ship_file "$ROLLBACK_SRC" ...` names no tree path on its own line, so without this every
+/// file an installer ships through a variable was invisible: rollback-node.sh and release-install.sh were shipped
+/// beside the binary by deploy.sh and declared nowhere (03/12).
+function treeAssignment(text, name) {
+  const match = text.match(new RegExp(`(?:^|\\n)\\s*(?:export\\s+)?${name}="?\\$(?:ROOT|SOURCE_ROOT)\\/([A-Za-z0-9._/-]+)"?\\s*(?:\\n|$)`));
+  return match ? match[1] : null;
+}
+
+/// A rule that names a directory is that directory's files, whatever the spelling: `cp -a "$ROOT/ui" ...` and
+/// `cp -a "$ROOT/scripts/." ...` copy every file under ui/ and scripts/. Read as the literal paths `ui` and
+/// `scripts/.` they were asked about as files nobody declares, so the check failed on a spelling (25/11 on).
+function directoryRule(rule) {
+  if (rule.endsWith('/.')) return rule.slice(0, -1);
+  if (!rule.endsWith('/') && !rule.includes('*')) {
+    try {
+      if (fs.statSync(path.join(root, rule)).isDirectory()) return `${rule}/`;
+    } catch {}
+  }
+  return rule;
+}
+
 function installerSources(file) {
   const text = fs.readFileSync(file, 'utf8');
   const name = path.basename(file);
   const rules = new Map();
   const add = (rule, why) => {
     if (!rule || rule.includes('$')) return;
+    rule = directoryRule(rule);
     if (!rules.has(rule)) rules.set(rule, why);
   };
   for (const raw of text.split(/\r?\n/)) {
-    const line = stripComment(raw);
+    const line = stripProse(stripComment(raw));
     if (line === '' || !(COPY_LINE.test(line) || LOOP_LINE.test(line))) continue;
     for (const match of line.matchAll(TREE_PATH)) {
       // A path that ends at a loop variable (`"$ROOT/scripts/$MCP_FILE"`, 28/10) is not the directory it
@@ -124,6 +163,13 @@ function installerSources(file) {
         continue;
       }
       add(match[1], `copied by ${name}`);
+    }
+    if (COPY_LINE.test(line)) {
+      for (const match of line.matchAll(/"\$\{?([A-Z_][A-Z0-9_]*)\}?"/g)) {
+        if (['ROOT', 'SOURCE_ROOT', 'SOURCE_UI'].includes(match[1])) continue;
+        const tree = treeAssignment(text, match[1]);
+        if (tree) add(tree, `copied by ${name} as $${match[1]}`);
+      }
     }
   }
   const variables = file.endsWith('upgrade.sh') ? INSTALLER_VARIABLES.upgrade : INSTALLER_VARIABLES.deploy;
@@ -210,6 +256,87 @@ function exampleFor(rule, crates) {
   return {absent: true};
 }
 
+/// THE PARTS A COMMIT SHIPS, as the one expander reads the declaration (scripts/lib/shipped-set.mjs --parts): what
+/// upgrade.sh installs beside the binary, what a release bundle carries to a tree-less node, and what a version
+/// folder holds. Read here, never re-derived, so this check and the installers cannot disagree about the set.
+function declaredParts(manifestFile) {
+  const result = spawnSync(process.execPath, [path.join(here, 'lib', 'shipped-set.mjs'), '--parts', root, '--declaration', manifestFile],
+    {encoding: 'utf8', windowsHide: true, timeout: 120000});
+  check(result.status === 0, `shipped-set.mjs --parts lists the declared parts (${(result.stderr || result.error?.message || '').trim()})`);
+  return new Set(result.stdout.split(/\r?\n/).filter(Boolean).map((line) => line.split('\t')[0]));
+}
+
+/// THE LIBS A SHIPPED SCRIPT LOADS FROM BESIDE ITSELF. An installed copy looks for them next to itself - the node it
+/// runs on may have no checkout - so each one has to be a part too. Measured on Victor's node: an installed
+/// rollback-node.sh whose scripts/lib/rollback-verify.sh was never shipped exited 4 (rollback_verify_lib_missing)
+/// on the one day a rollback was needed, while every check said the deploy was complete.
+///
+/// "Beside" is spelled four ways in the installers, and all four are read:
+///   `$(dirname "$0")/lib/x`, `$(dirname "$0")/../scripts/lib/x`, `$(cd "$(dirname "$0")/.." && pwd)/scripts/lib/x`,
+///   `$(dirname "${BASH_SOURCE[0]}")/x` (a lib loading its sibling), and `$ROOT/scripts/lib/x` in a script whose
+///   ROOT is assigned, unconditionally, from its own location (`ROOT="$(cd "$(dirname "$0")/.." && pwd)"`).
+/// A name that ends at a variable is expanded from the literal `for VAR in a b c` list it is iterating; a reference
+/// that resolves to no file under scripts/ in this tree is not a lib this check can ask about and is skipped.
+const SELF = String.raw`dirname(?: --)? "(?:\$0|\$\{BASH_SOURCE\[0\]\}|\$\{BASH_SOURCE\[0\]:-\$0\})"\)`;
+const BESIDE = new RegExp(`${SELF}((?:\\/[A-Za-z0-9._$/{}-]+)?)"?(?:[^)]*?pwd(?: -P)?\\))?((?:\\/[A-Za-z0-9._$/{}-]+)?)`, 'g');
+const SELF_ROOT = /^ROOT="\$\(cd "\$\(dirname "\$0"\)\/\.\." && pwd\)"/m;
+
+function inlineLoopItems(lines, index, variable) {
+  for (let back = index; back >= Math.max(0, index - 8); back -= 1) {
+    const loop = lines[back].match(new RegExp(`for\\s+${variable}\\s+in\\s+([^;]*);`));
+    if (loop) {
+      const items = loop[1].split(/\s+/).filter(Boolean);
+      return items.every((item) => /^[A-Za-z0-9._-]+$/.test(item)) ? items : null;
+    }
+  }
+  return null;
+}
+
+function besideLoads(rel) {
+  let text;
+  try { text = fs.readFileSync(path.join(root, rel), 'utf8'); } catch { return []; }
+  const dir = path.posix.dirname(rel);
+  const selfRoot = SELF_ROOT.test(text);
+  const lines = text.split(/\r?\n/);
+  const out = [];
+  lines.forEach((raw, index) => {
+    const line = stripComment(raw);
+    if (line === '') return;
+    const tails = [];
+    for (const match of line.matchAll(BESIDE)) tails.push(`${match[1]}${match[2]}`);
+    if (selfRoot) for (const match of line.matchAll(/\$\{?ROOT\}?"?((?:\/[A-Za-z0-9._$/{}-]+))/g)) tails.push(`/..${match[1]}`);
+    for (const tail of tails) {
+      if (tail === '') continue;
+      let candidates = [tail];
+      const variable = tail.match(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/);
+      if (variable) {
+        const items = inlineLoopItems(lines, index, variable[1]);
+        if (!items) continue;
+        candidates = items.map((item) => tail.replace(variable[0], item));
+      }
+      for (const candidate of candidates) {
+        const lib = path.posix.normalize(path.posix.join(dir, candidate));
+        if (!lib.startsWith('scripts/')) continue;
+        try { if (!fs.statSync(path.join(root, lib)).isFile()) continue; } catch { continue; }
+        out.push({lib, line: index + 1});
+      }
+    }
+  });
+  return out;
+}
+
+/// Every beside-load of every shell part, against the parts. Returns the misses; the caller decides.
+function besideMisses(parts) {
+  const misses = [];
+  for (const rel of [...parts].sort()) {
+    if (!rel.startsWith('scripts/') || !/\.(sh|bash)$/.test(rel)) continue;
+    for (const {lib, line} of besideLoads(rel)) {
+      if (!parts.has(lib)) misses.push({script: rel, line, lib});
+    }
+  }
+  return misses;
+}
+
 function shipWaveFiles() {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-ship-check-'));
   try {
@@ -260,6 +387,42 @@ function main() {
     check(shipsToDeploy(resolved.example, manifest),
       `the predicate covers ${resolved.example} (rule ${rule}, ${why}, ${resolved.how})`);
     if (resolved.how !== 'from the tree') note(`rule ${rule}: checked as ${resolved.example} (${resolved.how})`);
+  }
+
+  // ONE SET. Every file the installers copy beside the binary is a declared part: what a deploy ships from a tree
+  // and what a release bundle carries to a tree-less node are then the same list, and so is a version folder.
+  const parts = declaredParts(shipped.file);
+  check(parts.size > 0, 'the declaration expands to at least one part');
+  for (const [rule, why] of rules) {
+    if (!(rule.startsWith('scripts/') || rule.startsWith('config/') || rule === 'components.lock')) continue;
+    if (rule.endsWith('/') || rule.includes('*')) continue;
+    if (!fs.existsSync(path.join(root, rule))) continue;
+    // A declared directory (ui/, lua/, jobs/, config/features/) is installed whole by its own step, not as a part.
+    if ((manifest.directories || []).some((directory) => rule.startsWith(normalizeDir(directory)))) continue;
+    check(parts.has(rule), `${rule} (${why}) is a declared part (scripts/lib/shipped-set.mjs --parts)`);
+  }
+  // THE LIBS THE PARTS LOAD FROM BESIDE THEMSELVES are parts too.
+  const misses = besideMisses(parts);
+  for (const miss of misses) {
+    check(false, `${miss.script}:${miss.line} loads ${miss.lib} from beside itself, and it is not a declared part - an installed copy would run without it`);
+  }
+  // ...and that rule can still fail: take one lib a part loads from beside itself out of the parts and the same
+  // reader must name it. scripts/lib/rollback-verify.sh is the one that went missing on a real node.
+  const loads = [...parts].filter((rel) => /\.(sh|bash)$/.test(rel)).flatMap((rel) => besideLoads(rel).map((load) => ({...load, script: rel})));
+  check(loads.length > 0, 'the parts load at least one lib from beside themselves');
+  const probe = loads.find((load) => load.lib === 'scripts/lib/rollback-verify.sh') || loads[0];
+  // Asked the way an omission would arrive: the same declaration without that one file, expanded by the same
+  // expander, read by the same reader.
+  const scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-shipped-omission-'));
+  try {
+    const omitted = path.join(scratchDir, 'deploy-shipped.json');
+    fs.writeFileSync(omitted, JSON.stringify({...manifest, files: (manifest.files || []).filter((entry) => entry !== probe.lib)}));
+    const without = declaredParts(omitted);
+    check(!without.has(probe.lib), `${probe.lib} is a part only because the declaration names it`);
+    check(besideMisses(without).some((miss) => miss.lib === probe.lib && miss.script === probe.script),
+      `the closure fails when ${probe.lib} (loaded by ${probe.script}:${probe.line}) is not shipped`);
+  } finally {
+    fs.rmSync(scratchDir, {recursive: true, force: true});
   }
 
   const fromShipWave = shipWaveFiles();
