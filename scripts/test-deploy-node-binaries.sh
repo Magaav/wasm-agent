@@ -664,6 +664,57 @@ out="$(run_branch_in "$digrepo" "$WORK/br-digest-nodisk" WA_NODE_BINARIES_URL="$
 expect_status 3 "$?" "the same rust HEAD with no disk for the build"
 contains "$out" "refused(no_prebuilt_binary_and_disk_floor)" "the neither-path refusal is unchanged"
 ( cd "$digrepo" && git checkout -q "$C_RUST" ) >/dev/null 2>&1 || true
+
+# 8. THE NODE KIND DECIDES WHICH ROWS COVER (03/12, Fable 22:08Z). A STAGED-TREE node (<install>/lua-core/lua/core)
+#    reads its Lua and notes from the tree it stages, so a release of the same COMPILED inputs is its binary - the
+#    keep rule's answer (wa_node_kind, wa_binary_keep_digest). A tree-less node runs what the binary embeds and
+#    keeps the full key. Main lands Lua-only commits every ~20 min and the release lane runs ~35 min behind, so
+#    with the full key alone a staged node built from source outside the short windows the lane had caught up.
+staged_install() { # <name> -> a fresh install dir that carries a staged Lua tree
+  local d; d="$(fresh "$1")"; mkdir -p "$d/lua-core/lua/core"; printf 'module\n' > "$d/lua-core/lua/core/x.lua"; printf '%s\n' "$d"
+}
+[ "$(wa_node_kind "$(staged_install kind-probe)")" = staged-tree ] || fail "an install with lua-core/lua/core is not a staged-tree node"
+[ "$(wa_node_kind "$(fresh kind-probe-bare)")" = embedded ] || fail "an install without a staged tree is not an embedded node"
+ok
+
+# (1) staged-tree node, tip = the release + docs + ONE LUA-ONLY commit: the release is downloaded, nothing builds,
+#     and the branch carries both facts the record writes (scripts/deploy.sh record_installed: commit=/lua_tree= are
+#     this tree's HEAD, binary_release=/binary_commit=/binary_source_commit= the release's).
+i="$(staged_install kind-staged-lua)"
+out="$(WA_NODE_BINARIES_URL="$stub_docs" wa_node_binary_source_resolve "$digrepo" "$C_LUA" "$X64" "$i" 2>&1)"
+expect_status 0 "$?" "(1) a staged-tree node on a Lua-only tip past the release"
+contains "$out" "release_tag=node-${C_BASE:0:12}" "(1) the release of the same compiled inputs is the one used"
+contains "$out" "cover_kind=staged-tree" "(1) the resolver says the cover is the staged-tree one"
+( cd "$digrepo" && git checkout -q "$C_LUA" ) || fail "could not check the Lua-only commit out of the fixture"
+bstaged="$(staged_install br-staged-lua)"
+out="$(run_branch_in "$digrepo" "$bstaged" WA_NODE_BINARIES_URL="$stub_docs" WA_NODE_DISK_FLOOR_BYTES=1099511627776)"
+expect_status 0 "$?" "(1) the deploy branch on a staged-tree node with no disk for a build (no cargo is asked)"
+contains "$out" "PREBUILT=1" "(1) the staged node installs the published binary"
+contains "$out" "RELEASE=node-${C_BASE:0:12}" "(1) the record's binary_release= is the release"
+contains "$out" "BINARY_SOURCE_COMMIT=$C_BASE" "(1) the record's binary_commit= is the release's source commit"
+contains "$out" "binary_source: binary from node-${C_BASE:0:12} (same compiled inputs); Lua and notes from this tree at ${C_LUA:0:12}" \
+  "(1) the deploy says it in one line: binary from the release, Lua and notes from this tree"
+absent "$out" "building this tree" "(1) nothing is built"
+[ "$(git -C "$digrepo" rev-parse HEAD)" = "$C_LUA" ] || fail "(1) the tree the record names as commit=/lua_tree= is not the Lua-only tip"
+ok
+
+# (2) the SAME tip on a tree-less install: not covered, and the refusal names the full key's rows.
+i="$(fresh kind-bare-lua)"
+out="$(WA_NODE_BINARIES_URL="$stub_docs" wa_node_binary_source_resolve "$digrepo" "$C_LUA" "$X64" "$i" 2>&1)"
+expect_status 8 "$?" "(2) the same Lua-only tip on a tree-less install"
+contains "$out" "binary_inputs=" "(2) the refusal names the full key (binary_inputs=)"
+contains "$out" "lua_inputs=" "(2) ...and its Lua half"
+absent "$out" "release_tag=" "(2) no release is taken"
+
+# (3) a COMPILED change past the release: not covered, for either kind.
+i="$(staged_install kind-staged-rust)"
+out="$(WA_NODE_BINARIES_URL="$stub_docs" wa_node_binary_source_resolve "$digrepo" "$C_RUST" "$X64" "$i" 2>&1)"
+expect_status 8 "$?" "(3) a compiled change on a staged-tree node"
+contains "$out" "compiled_inputs=" "(3) the staged-tree refusal names the compiled inputs"
+i="$(fresh kind-bare-rust)"
+out="$(WA_NODE_BINARIES_URL="$stub_docs" wa_node_binary_source_resolve "$digrepo" "$C_RUST" "$X64" "$i" 2>&1)"
+expect_status 8 "$?" "(3) a compiled change on a tree-less node"
+( cd "$digrepo" && git checkout -q "$C_RUST" ) >/dev/null 2>&1 || true
 [ ! -f "$WORK/gh-called" ] || fail "gh was run during the digest fallback: $(cat "$WORK/gh-called")"
 ok
 

@@ -833,11 +833,15 @@ function M.covering(commit, options)
   if triple == "" then answer.reason = "no_target"; return answer end
   if cache == "" then answer.reason = "no_cache_root"; return answer end
   local repo = o.repo or M.repo(tree)
+  -- THE INSTALL, SO THE LOOKUP KNOWS THE NODE KIND (03/12): a staged-tree node is covered by the same compiled
+  -- inputs, a tree-less one only by the full key (wa_node_kind / wa_node_cover_key). The cache root is
+  -- `<install>/node-binaries`, so the install is its parent unless the caller names it.
+  local install = trim(o.install or (cache:gsub("[/\\]node%-binaries[/\\]?$", "")))
   local seconds = math.max(1, math.floor(tonumber(o.seconds) or M.REFRESH_SECONDS))
   local lib = slashes(tree) .. "/scripts/lib/node-binaries.sh"
   local inner = ". " .. quote(lib) .. " >/dev/null 2>&1 || exit 8; WA_NODE_RELEASE_DIGEST_SECONDS=" ..
     tostring(seconds) .. " wa_node_release_digest_search " .. quote(repo) .. " " .. quote(shorthand) ..
-    " " .. quote(triple) .. " " .. quote(cache)
+    " " .. quote(triple) .. " " .. quote(cache) .. " " .. quote(install)
   -- `timeout` keeps the BOUND even if the library's own clock is not reached (a hung transport); without
   -- it the library's bound still applies, and the reason says which guard was used.
   local guard = available("timeout") and ("timeout " .. tostring(seconds + 5) .. " ") or ""
