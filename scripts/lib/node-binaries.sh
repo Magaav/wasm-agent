@@ -84,11 +84,26 @@ wa_node_sha256_stdin() {
 # the disagreement would be invisible until a node installed a binary that is not its commit's build. So
 # the classification lives here, and both halves call it.
 #
-# <path> -> 0 when a change to this path changes the compiled binary (rust/, wit/, Cargo files, code-mode
-# build inputs, config, the lock files ...), 1 when it does not (the Lua tree the binary loads from disk
-# and pins by capability digest, docs, tests, UI, modules, skills, jobs, reviews, fixtures, the vault, and
-# every script except the ones that build the binary). A top-level `<name>.md` is documentation; any other
-# top-level file (Cargo.lock, components.lock, .gitignore) is an input.
+# <path> -> 0 when a change to this path changes the BYTES OF THE BINARY (rust/, wit/, Cargo files,
+# code-mode build inputs, config, the lock files ...), 1 when it does not (docs, tests, UI, modules,
+# skills, jobs, reviews, fixtures, the vault, and every script except the ones that build the binary). A
+# top-level `<name>.md` is documentation; any other top-level file (Cargo.lock, components.lock,
+# .gitignore) is an input.
+#
+# THE EMBEDDED TREE IS AN INPUT TOO, AND IT IS NOT LISTED HERE (2026-12-03, main bffc94ff). `lua/**` was
+# classified "not compiled" on 30/11, because the rows set WASM_AGENT_LUA_ROOT and read the tree's Lua
+# rather than the copy the binary carries - true of the rows, FALSE of the artifact. The binary embeds
+# `lua/core`, `lua/vendor` and the four `AGENTS.*.md` notes (rust/wa-host/build.rs, `generate_embedded`),
+# so a Lua-only commit is a different binary, and every reuse key that ignored it measured or shipped the
+# previous commit's embedded Lua under the new commit's name. MEASURED on main bffc94ff: health reused the
+# b99133fb binary for a landing that changed lua/core only, and the first row that reads the embedded copy
+# (scripts/test-binary-data-files.sh) went red twice against a binary that predates the code under test.
+#
+# So the list is DERIVED FROM THE BUILD, not written here: `wa_embedded_roots` reads the roots out of
+# `rust/wa-host/build.rs` at the commit being judged, and `wa_embedded_input` classifies a path against
+# them. A build script that cannot be read or understood is NOT "no roots" - the classification then fails
+# closed (every path is an input), because a rebuild costs an incremental link and a wrong reuse costs a
+# measurement of the wrong commit.
 wa_compiled_input() {
   local path="${1:-}"
   [ -n "$path" ] || return 1
@@ -112,6 +127,68 @@ wa_compiled_input() {
 # reclassified) MUST invalidate every old manifest's digest rather than silently re-match, and bumping this
 # string is how it does that.
 WA_COMPILED_INPUTS_SCHEMA='wasm-agent-compiled-inputs/1'
+
+# THE INPUTS THE BINARY EMBEDS, READ OUT OF THE BUILD THAT EMBEDS THEM.
+#
+# `rust/wa-host/build.rs` (`generate_embedded`) is the one walk that decides which files end up inside the
+# binary: it collects a set of directories and a set of single files, and `include_str!`s what it found.
+# This reads THAT function out of the build script at the commit being judged (git show, never the working
+# tree, so the answer is about the commit and not about whoever is standing in the checkout) and prints the
+# roots it names. A path in the list is kept only when the commit actually carries it, which is what drops
+# the build's own bookkeeping paths (`../..`, `embedded.rs` in OUT_DIR) without a second rule.
+#
+# Exit 2 when the commit has no build script; exit 3 when the walk cannot be understood (no root names
+# found). Both are "unknown", and the caller MUST treat unknown as "everything is an input": a guess that
+# reuses the wrong binary is the failure this file exists to prevent.
+WA_EMBEDDED_ROOTS_SCHEMA='wasm-agent-embedded-roots/1'
+wa_embedded_roots() { # <repo> [commit] -> one root per line, sorted
+  local repo="${1:-}" commit="${2:-HEAD}" text candidate
+  [ -n "$repo" ] || return 2
+  text="$(git -C "$repo" show "${commit}:rust/wa-host/build.rs" 2>/dev/null)" || return 2
+  [ -n "$text" ] || return 2
+  printf '%s\n' "$text" \
+    | sed -n '/fn generate_embedded/,/^}/p' \
+    | sed -n 's/.*\.join("\([^"]\{1,\}\)").*/\1/p' \
+    | sed 's:^\./::; s:/\+$::' \
+    | LC_ALL=C sort -u \
+    | while IFS= read -r candidate; do
+        [ -n "$candidate" ] || continue
+        case "$candidate" in ../*|*/../*|*/..) continue ;; esac
+        git -C "$repo" cat-file -e "${commit}:${candidate}" 2>/dev/null || continue
+        printf '%s\n' "$candidate"
+      done
+}
+
+# <repo> [commit] -> 0 and the roots in WA_EMBEDDED_ROOTS; 1 when the walk is unknown (fail closed).
+wa_embedded_roots_load() {
+  local repo="${1:-}" commit="${2:-HEAD}" roots
+  WA_EMBEDDED_ROOTS=''; WA_EMBEDDED_ROOTS_KNOWN=0
+  [ -n "$repo" ] || return 1
+  roots="$(wa_embedded_roots "$repo" "$commit" 2>/dev/null)" || return 1
+  [ -n "$roots" ] || return 1
+  WA_EMBEDDED_ROOTS="$(printf '%s\n' "$roots" | tr '\n' ' ')"
+  WA_EMBEDDED_ROOTS_KNOWN=1
+  return 0
+}
+
+# <path> -> 0 when this path is one the binary embeds, 1 when it is not - and 0 (fail closed) when the walk
+# is unknown, so an unreadable build script widens the key instead of narrowing it.
+wa_embedded_input() {
+  # IFS IS THE CALLER'S, AND THE CALLER MAY BE A `while IFS=$'\t' read` LOOP (wa_compiled_inputs_digest is
+  # one): with a tab IFS the unquoted expansion below is ONE word, no root matches, and every embedded path
+  # silently falls out of the digest - measured here, the lua/ lines vanished from it while the roots line
+  # named them. IFS is a local, so the caller's is untouched on return.
+  local IFS=$' \t\n'
+  local path="${1:-}" root
+  [ -n "$path" ] || return 1
+  [ "${WA_EMBEDDED_ROOTS_KNOWN:-0}" = 1 ] || return 0
+  for root in $WA_EMBEDDED_ROOTS; do
+    case "$path" in
+      "$root"|"$root"/*) return 0 ;;
+    esac
+  done
+  return 1
+}
 
 # <repo> <commit> -> sha256 over the sorted `<path> <blob sha>` lines of every compiled-input path in that
 # commit's tree, on stdout. 2 when the commit is not in this tree, 7 when no sha tool exists.
@@ -139,6 +216,53 @@ wa_compiled_inputs_digest() {
           done; } \
       | LC_ALL=C sort
   } | wa_node_sha256_stdin
+}
+
+# <repo> <commit> -> sha256 over the files the BINARY EMBEDS at that commit, or nothing when the build's walk
+# cannot be read (which the caller must treat as "unknown": see wa_binary_inputs_digest).
+#
+# The list is the build's own (rust/wa-host/build.rs, via wa_embedded_roots); the digest is over
+# `<path> <blob sha>` lines, sorted, with the roots line first, so two commits that embed the same Lua answer
+# the same bytes here whatever order git lists them in. Files ADDED under a root are inside the walk, so a new
+# module cannot slip past it.
+WA_EMBEDDED_INPUTS_SCHEMA='wasm-agent-embedded-inputs/1'
+wa_embedded_inputs_digest() { # <repo> <commit>
+  local repo="${1:-}" commit="${2:-HEAD}" meta path
+  [ -n "$repo" ] || return 2
+  git -C "$repo" rev-parse --verify -q "$commit^{commit}" >/dev/null 2>&1 || return 2
+  wa_embedded_roots_load "$repo" "$commit" || return 2
+  {
+    printf '%s\n' "$WA_EMBEDDED_INPUTS_SCHEMA"
+    printf 'roots %s\n' "$WA_EMBEDDED_ROOTS"
+    git -C "$repo" ls-tree -r --full-tree "$commit" 2>/dev/null \
+      | { IFS=$'\t'; while read -r meta path; do
+            [ -n "$path" ] || continue
+            wa_embedded_input "$path" || continue
+            printf '%s %s\n' "$path" "${meta##* }"
+          done; } \
+      | LC_ALL=C sort
+  } | wa_node_sha256_stdin
+}
+
+# <repo> <commit> -> THE KEY THAT SAYS "THIS IS THE SAME BINARY": compiled inputs AND embedded inputs, in one
+# digest. This is the one a deploy, a release and the fast path compare; wa_compiled_inputs_digest alone
+# answers the narrower "does this change need a build?" and is kept for that, because a node WITH a tree
+# stages its own lua-core and does not read the embedded copy (scripts/test-cover-lua.sh part 1 holds that
+# split).
+#
+# WHY THE TWO ARE NOT ONE FUNCTION (2026-12-03): folding the Lua into wa_compiled_inputs_digest would move a
+# number that rows and every release manifest already read, and would answer two questions with one value.
+# The reuse question is the one that was wrong: MEASURED on main bffc94ff, health reused the b99133fb binary
+# for a Lua-only landing, and the first row that reads the embedded copy graded the previous commit.
+#
+# Nothing when either half cannot be hashed: a binary nobody can place must never be called this tree's.
+WA_BINARY_INPUTS_SCHEMA='wasm-agent-binary-inputs/1'
+wa_binary_inputs_digest() { # <repo> <commit>
+  local repo="${1:-}" commit="${2:-HEAD}" compiled embedded
+  compiled="$(wa_compiled_inputs_digest "$repo" "$commit" 2>/dev/null)" || return 2
+  embedded="$(wa_embedded_inputs_digest "$repo" "$commit" 2>/dev/null)" || return 2
+  [ -n "$compiled" ] && [ -n "$embedded" ] || return 2
+  printf '%s\ncompiled=%s\nembedded=%s\n' "$WA_BINARY_INPUTS_SCHEMA" "$compiled" "$embedded" | wa_node_sha256_stdin
 }
 
 # <install> -> the digest of the compiled inputs the INSTALLED binary was built from, or nothing.
@@ -869,11 +993,22 @@ wa_node_cached_digest_entries() {
 
 wa_node_release_digest_search() {
   local repo="$1" commit="$2" triple="$3" cache_root="$4"
-  local want tag short tmp entry source digest pin out rc seen file published
+  local want want_lua tag short tmp entry source digest lua_row pin out rc seen file published
   local started stopped=""
   started=$SECONDS
   want="$(wa_compiled_inputs_digest "$repo" "$commit" 2>/dev/null)" || {
     printf 'node_compiled_inputs_unavailable: %s has no readable compiled-input digest, so no published release can be matched to it\n' "${commit:-?}" >&2
+    return 8
+  }
+  # ...AND THE LUA ITSELF (2026-12-03). "Covered" used to mean "the compiled inputs are equal", and a
+  # Lua-only commit has the same compiled inputs as its parent - so --ensure could declare it covered by the
+  # parent's binary, which EMBEDS THE PARENT'S LUA. On a node with no lua-core stage that is a node running
+  # another commit's code under this commit's name (the same failure the tree-less door refuses, and the one
+  # scripts/test-cover-lua.sh part 3 measures there). The release already records the fact (`lua_inputs=`,
+  # written by scripts/publish-node-binaries.sh:482 and checked by `--from` at :549), so the cover reads it
+  # instead of inventing a second one; a manifest without the row cannot serve a cover (fail closed).
+  want_lua="$(wa_lua_tree_digest "$repo" "$commit" 2>/dev/null)" || {
+    printf 'node_lua_inputs_unavailable: %s has no readable Lua-tree digest, so no published release can be shown to embed its Lua\n' "${commit:-?}" >&2
     return 8
   }
   [ -n "$want" ] || { printf 'node_compiled_inputs_unavailable: no sha256 tool for the compiled-input digest\n' >&2; return 8; }
@@ -898,7 +1033,9 @@ wa_node_release_digest_search() {
     if [ -f "$entry/.complete" ] && [ -f "$entry/node-$short.manifest" ]; then
       source="$(wa_node_manifest_value "$entry/node-$short.manifest" source_commit)"
       digest="$(wa_node_manifest_value "$entry/node-$short.manifest" compiled_inputs)"
-      if [ "$digest" = "$want" ] && wa_node_manifest_pin "$entry/node-$short.manifest" "$triple" >/dev/null 2>&1; then
+      lua_row="$(wa_node_manifest_value "$entry/node-$short.manifest" lua_inputs)"
+      if [ "$digest" = "$want" ] && [ -n "$want_lua" ] && [ "$lua_row" = "$want_lua" ] \
+         && wa_node_manifest_pin "$entry/node-$short.manifest" "$triple" >/dev/null 2>&1; then
         out="$(wa_node_verify_dir "$entry" "$source" "$triple" 2>&1)"; rc=$?
         if [ "$rc" != 0 ]; then printf '%s\n' "$out" >&2; return "$rc"; fi
         printf '%s\nrelease_tag=%s\nrelease_commit=%s\n' "$entry" "$tag" "$source"
@@ -915,6 +1052,10 @@ wa_node_release_digest_search() {
     source="$(wa_node_manifest_value "$tmp/node-$short.manifest" source_commit)"
     digest="$(wa_node_manifest_value "$tmp/node-$short.manifest" compiled_inputs)"
     if [ -z "$digest" ] || [ "$digest" != "$want" ]; then rm -rf "$tmp"; continue; fi
+    if [ "$(wa_node_manifest_value "$tmp/node-$short.manifest" lua_inputs)" != "$want_lua" ]; then
+      # same compiled inputs, different embedded Lua: the cover would install another commit's code
+      rm -rf "$tmp"; continue
+    fi
     # The digest matches: from here on the manifest's claims are about the bytes this deploy would install.
     case "$source" in
       ''|*[!0-9a-f]*) source="" ;; esac
