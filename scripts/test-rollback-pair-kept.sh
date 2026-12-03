@@ -139,4 +139,26 @@ ok
 grep -q 'scripts/lib/\*' scripts/deploy-shipped.json || fail "scripts/deploy-shipped.json no longer declares scripts/lib/* as shipped"
 ok
 
+# ---- C3: a release install's .prev carries the SAME kept.txt, from the same writer ---------------------------
+PREV="$WORK/prefix/.prev"; mkdir -p "$PREV"
+wa_rollback_kept_record "$PREV" "cccccccccccc"; RC=$?
+[ "$RC" = 0 ] || fail "wa_rollback_kept_record on .prev answered rc=$RC"
+ok
+grep -qx 'replaced_by=cccccccccccc' "$PREV/kept.txt" && grep -q '^kept_utc=20' "$PREV/kept.txt" || fail ".prev/kept.txt: $(cat "$PREV/kept.txt")"
+ok
+wa_rollback_kept_record "$WORK/no-such-dir" "x"; RC=$?
+[ "$RC" = 2 ] || fail "kept.txt for a missing dir answered rc=$RC, wanted 2"
+ok
+# the keeper of rollback/ writes it through the same function, and bootstrap's .prev step calls it (one writer)
+[ "$(grep -c 'kept.txt' scripts/lib/rollback-pair.sh)" -ge 1 ] && [ "$(grep -c "printf 'kept_utc" scripts/lib/rollback-pair.sh)" = 1 ] \
+  || fail "rollback-pair.sh has more than one kept.txt writer"
+ok
+BOOT_KEEP="$(sed -n '/rm -rf "\$prefix\/.prev" && mkdir -p/,/for f in \$members; do install/p' scripts/linux/bootstrap.sh)"
+printf '%s' "$BOOT_KEEP" | grep -q 'wa_rollback_kept_record "\$prefix/.prev" "\$candidate_commit"' \
+  || fail "bootstrap.sh does not record kept.txt for .prev before it installs the new members"
+ok
+! grep -rnE '>+ *"?[^ ]*kept\.txt' scripts/linux/bootstrap.sh scripts/upgrade.sh scripts/deploy.sh >/dev/null || fail "a second kept.txt writer outside scripts/lib/rollback-pair.sh"
+ok
+grep -q 'install-record.sh node-pins.sh rollback-pair.sh' scripts/install.sh || fail "install.sh does not fetch rollback-pair.sh beside the core"
+ok
 echo "rollback pair kept ok: $checks checks"

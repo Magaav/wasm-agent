@@ -18,6 +18,15 @@
 # Costs two file copies per install and one `cmp` when the copy is already there. A first install keeps
 # nothing, because there is nothing to keep, and says so with its own return code (3) instead of failing.
 
+# THE RECORD BESIDE A KEPT PAIR (C3, Fable 03/12): kept.txt names WHEN the pair was kept and WHICH install replaced it,
+# so a reader proves the pair belongs to THIS install (replaced_by == installed.txt's commit) before it says "from".
+# One writer for both shapes: <install>/rollback/ (this file's keeper) and <prefix>/.prev/ (scripts/linux/bootstrap.sh,
+# a release install), so both kinds read the same file.
+wa_rollback_kept_record() { # <kept dir> <commit being installed>
+  [ -d "${1:-}" ] || return 2
+  printf 'kept_utc=%s\nreplaced_by=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${2:-unknown}" > "$1/kept.txt" 2>/dev/null
+}
+
 wa_rollback_pair_keep() { # <install dir> <commit being installed> -> 0 kept; 2 no dir; 3 nothing to keep; 4/5 could not
   local install="${1:-}" commit="${2:-}" dir keep
   [ -n "$install" ] || return 2
@@ -31,6 +40,6 @@ wa_rollback_pair_keep() { # <install dir> <commit being installed> -> 0 kept; 2 
     cmp -s "$install/$keep" "$dir/$keep" || cp -p "$install/$keep" "$dir/$keep" || return 5
   done
   [ ! -f "$install/installed.txt" ] || cp -p "$install/installed.txt" "$dir/installed.txt" 2>/dev/null || true
-  printf 'kept_utc=%s\nreplaced_by=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${commit:-unknown}" > "$dir/kept.txt" 2>/dev/null || true
+  wa_rollback_kept_record "$dir" "$commit" || true
   return 0
 }
