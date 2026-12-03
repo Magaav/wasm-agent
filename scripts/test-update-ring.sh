@@ -110,6 +110,10 @@ record() { # <install> <commit> [digest]
 # ---- 1. the decision ------------------------------------------------------------------------
 inst="$WORK/inst-digest"
 record "$inst" "$BASE" "$BASE_DIGEST"
+# THE NODE KIND IS STAGED HERE ON PURPOSE: a tree node keeps <install>/lua-core beside its
+# binary (this node does: ~/.local/bin/lua-core) and reads the Lua - and the AGENTS notes - from it, so a
+# Lua-only commit is the same program for it and rule 1 must say "unchanged" (2026-12-03).
+mkdir -p "$inst/lua-core/lua/core"
 out="$(wa_node_binary_reuse "$REPO" "$LUA_ONLY" "$inst")"; rc=$?
 [ "$rc" = 0 ] || fail "a Lua-only commit on a recorded digest must reuse the binary (rc=$rc): $out"
 contains "$out" "binary: unchanged (compiled_inputs=$LUA_DIGEST" "the digest route says unchanged, and names the digest"

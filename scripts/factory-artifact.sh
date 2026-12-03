@@ -120,7 +120,7 @@ verdict() {
   # ONE SOURCE (2026-12-03): the completeness CHECK answers this, never the publisher log text - measured,
   # artifacts.tsv said "installable by download: yes" for node-7507789279a6 while the check said the
   # manifest was missing. The log line stays where it was: what the publisher CLAIMED, not what is true.
-  inst="$(completeness_of "$tree" "$newest" | sed 's/^no (/NOT installable by download: /; s/)$//; s/^yes$/complete/')"
+  inst="$(completeness_of "$tree" "$newest" "$repo" | sed 's/^no (/NOT installable by download: /; s/)$//; s/^yes$/complete/')"
   # On a re-ask the publisher's line is the old answer: ask the release itself.
   if [ "$tries" -gt 0 ] && [ -f "$tree/scripts/check-release-complete.sh" ]; then
     inst_out=$(bash "$tree/scripts/check-release-complete.sh" "$newest" 2>&1) && inst="complete node-${newest:0:12}" \

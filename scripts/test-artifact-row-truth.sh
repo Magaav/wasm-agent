@@ -32,7 +32,7 @@ exit 0
 SH
 chmod +x "$missing" "$complete"
 
-text=$(WA_ARTIFACT_COMPLETENESS="$missing" installable_text "$tree" 7507789279a6)
+text=$(WA_ARTIFACT_COMPLETENESS="$missing" installable_text "$tree" 7507789279a6 "$W")
 case "$text" in
   "installable by download: no (node-7507789279a6.manifest missing)") ok 1 "a missing manifest makes the ROW say no, with the check's own why: $text" ;;
   *) ok 0 "a missing manifest makes the row say no, with the check's own why" "got: $text" ;;
@@ -41,13 +41,16 @@ case "$text" in
   *": yes"*) ok 0 "and it does not copy a yes from anywhere" "got: $text" ;;
   *) ok 1 "and it does not copy a yes from anywhere" ;;
 esac
-text=$(WA_ARTIFACT_COMPLETENESS="$complete" installable_text "$tree" 7507789279a6)
+text=$(WA_ARTIFACT_COMPLETENESS="$complete" installable_text "$tree" 7507789279a6 "$W")
 [ "$text" = "installable by download: yes" ] && ok 1 "a complete release makes the row say yes: $text" \
   || ok 0 "a complete release makes the row say yes" "got: $text"
-text=$(installable_text "$W/no-such-tree" 7507789279a6)
+# A TREE WITH NO CHECK STILL GETS A CHECK ANSWERE (2026-12-03): the library falls back to the repository the
+# lane runs from, whose scripts/check-release-complete.sh always ships - so the answer is still a named NO
+# from a check, never a yes read out of a log.
+text=$(installable_text "$W/no-such-tree" 7507789279a6 "$W")
 case "$text" in
-  *"no (no completeness check in"*) ok 1 "a tree with no check says so instead of guessing: $text" ;;
-  *) ok 0 "a tree with no check says so" "got: $text" ;;
+  "installable by download: no"*) ok 1 "with no check in the tree, the repository check answers (a named no): $text" ;;
+  *) ok 0 "with no check in the tree, the repository check answers a named no" "got: $text" ;;
 esac
 if grep -q 'artifact-completeness.sh' "$ROOT/scripts/factory-artifact.sh"; then
   ok 1 "and the row writer uses this one function (factory-artifact.sh sources it)"
