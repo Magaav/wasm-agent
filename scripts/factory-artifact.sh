@@ -23,6 +23,7 @@ verb=${1:-}
 items="$(cd "$repo" 2>/dev/null && git rev-parse --path-format=absolute --git-common-dir)/wa-factory" \
   || { echo "factory-artifact: refused(no_repo): $repo" >&2; exit 2; }
 mkdir -p "$items"; rows="$items/artifacts.tsv"; touch "$rows"
+. "$(dirname -- "${BASH_SOURCE[0]}")/lib/artifact-completeness.sh" || { echo "factory-artifact: refused(no_completeness_lib)" >&2; exit 2; }
 row() { printf '%s\t%s\t%s\t%s\n' "$(date -u +%s)" "$1" "$2" "${3:-}" >> "$rows"; }
 # Done means INSTALLABLE BY DOWNLOAD (Fable 30/11): a built/covered row whose detail does not say "installable by
 # download: yes" (a node binary without its components bundle; rows written before 30/11) is built again.
@@ -31,16 +32,6 @@ row() { printf '%s\t%s\t%s\t%s\n' "$(date -u +%s)" "$1" "$2" "${3:-}" >> "$rows"
 # commit - measured: artifacts.tsv said "installable by download: yes" for node-7507789279a6 while the check
 # said "NOT installable by download: node-7507789279a6.manifest missing". The CHECK answers now.
 # WA_ARTIFACT_COMPLETENESS names the check itself, so a row can drive this without a release lane.
-completeness_of() { # <tree> <commit> -> "yes", or "no (<the check's own why>)"
-  local tree="${1:-}" commit="${2:-}" script out rc why
-  script="${WA_ARTIFACT_COMPLETENESS:-$tree/scripts/check-release-complete.sh}"
-  if [ ! -f "$script" ]; then printf 'no (no completeness check in %s)' "$tree"; return 0; fi
-  out="$(bash "$script" "$commit" 2>&1)"; rc=$?
-  if [ "$rc" = 0 ]; then printf 'yes'; return 0; fi
-  why="$(printf '%s\n' "$out" | grep 'NOT installable' | tail -1)"
-  [ -n "$why" ] || why="$(printf '%s\n' "$out" | tail -1)"
-  printf 'no (%s)' "${why##*by download: }"
-}
 
 done_for() { awk -F'\t' -v s="$1" '$3 == s && ($2 == "built" || $2 == "covered") && index($4, "installable by download: yes") { f = 1 } END { exit !f }' "$rows"; }
 

@@ -297,6 +297,32 @@ wa_node_installed_inputs() {
 # diff would list. This is what makes a Lua-only release skip the binary instead of fetching a build of it.
 # Rule 2, the fallback for an install that records no digest: classify every path changed since the
 # installed commit (needs that commit as an ancestor of this tree, which is why it is asked first).
+# MAY THIS INSTALL KEEP ITS BINARY FOR THIS COMMIT? One function, one owner (2026-12-03).
+#
+# TWO NODE KINDS, and they consume different bytes:
+#   (i)  a TREE node: <install>/lua-core exists, and the host loads it as the EMBEDDED tree
+#        (rust/wa-host/src/main.rs, installed_tree()/load_lua_tree: the verified tree REPLACES the
+#        compiled-in copy, so every embedded file - lua/core, lua/vendor AND the four AGENTS notes, which
+#        scripts/lib/lua-tree.sh:29-30 stages alongside them - is read from disk). For it, a Lua-only or
+#        notes-only commit is NOT a different program: the compiled inputs are the whole question, and
+#        rebuilt-swapped-restarted for every Lua-only landing is pure cost.
+#   (ii) a TREE-LESS node (download-installed, no lua-core): EMBEDDED is the compiled-in copy, so the full
+#        binary key is the question - lua/ and the notes included.
+# The release COVER stays on the full key: it decides what is PUBLISHED, and an artifact must be right for
+# both kinds.
+wa_binary_keep_digest() { # <repo> <commit> <install> -> 0 when the installed binary may stay, prints the key it used
+  local repo="${1:-}" commit="${2:-}" install="${3:-}" digest
+  [ -n "$repo" ] && [ -n "$commit" ] && [ -n "$install" ] || return 1
+  if [ -d "$install/lua-core/lua/core" ]; then
+    digest="$(wa_compiled_inputs_digest "$repo" "$commit" 2>/dev/null)" || return 1
+    printf '%s %s\n' "$digest" staged-tree
+  else
+    digest="$(wa_binary_inputs_digest "$repo" "$commit" 2>/dev/null)" || return 1
+    printf '%s %s\n' "$digest" embedded
+  fi
+  return 0
+}
+
 wa_node_binary_reuse() {
   local repo="${1:-}" commit="${2:-}" install="${3:-}" installed_commit installed_inputs digest changed compiled path
   [ -n "$repo" ] && [ -n "$commit" ] && [ -n "$install" ] || {
@@ -306,7 +332,14 @@ wa_node_binary_reuse() {
   installed_commit="$(sed -n 's/^commit=//p' "$install/installed.txt" 2>/dev/null | head -1 | tr -d '[:space:]')"
   # Rule 1.
   if installed_inputs="$(wa_node_installed_inputs "$install")"; then
-    digest="$(wa_binary_inputs_digest "$repo" "$commit" 2>/dev/null)"
+    # THE KIND DECIDES THE KEY (2026-12-03): a tree node stages lua-core (and the AGENTS notes beside it)
+    # and reads them from disk, so the compiled inputs ARE the question for it; a tree-less node runs the
+    # embedded copy, so the full binary key is. One function answers which, for this install.
+    keep="$(wa_binary_keep_digest "$repo" "$commit" "$install")" || {
+      printf 'binary: needed (this commit has no readable key for this node kind)\n'; return 1
+    }
+    digest="${keep%% *}"
+    kind="${keep#* }"
     case "$digest" in
       *[!0-9a-f]*|"") printf 'binary: needed (this commit binary inputs cannot be digested, so it is not read as unchanged)\n'; return 1 ;;
     esac
