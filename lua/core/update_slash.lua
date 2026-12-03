@@ -43,6 +43,12 @@ function M.run(options)
     session_id = o.session_id,
     quick = quick,   -- origin is asked ONCE: run refuses rather than fetch from an origin that just did not answer
   })
+  -- THE SIDECAR (C3): the moment this /update STARTED, keyed by the request it wrote, so the one result line counts
+  -- from the person's command - and the session that asked, so its restarted chat says the line (update_result).
+  if report.request then
+    pcall(dofile("lua/core/update_result.lua").record, { request = report.request, started_at = started,
+      session_id = o.session_id, from_commit = from.from_commit, from_version = from.from_version, surface = "/update" })
+  end
   local failed = report.ok ~= true
   local verdict, state, phrase
   if failed then

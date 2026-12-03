@@ -69,7 +69,8 @@
     "scripts/lib/wave-recovery-custody.mjs",
     "scripts/lib/policy-merge.mjs",
     "scripts/lib/whatsapp-acceptance-call.lua",
-    "scripts/lib/rollback-pair.sh"
+    "scripts/lib/rollback-pair.sh",
+    "scripts/lib/update-times.sh"
   ],
   "globs": [
     "scripts/mcp-*",
