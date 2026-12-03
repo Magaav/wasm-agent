@@ -1367,6 +1367,23 @@ local function refused(error,sentence,extra)local out=extra or {};out.state=out.
 local function read_refusal(id,names)
  return refused('mcp_read_needs_user_door',('a model cannot approve a tool as read (read skips the write gate): %s stays write-gated. Ask the operator to grant read with /mcp add or wa mcp add --read.'):format(table.concat(names,', ')),{id=id,tools=names})
 end
+-- One connector for a reader about to call it (tools.mcp.describe, C3.2): its summary row and, per approved tool, the
+-- plain name it is called by, its tier and the schema its server declared - what searchTools("select:...") would
+-- answer for each, without first knowing the names.
+function M.describe(id)
+ local listed=M.summary()
+ local compact;for _,server in ipairs(listed.servers or {})do if server.id==id then compact=server end end
+ if not compact then return fail('unknown_mcp_connector',{id=id}) end
+ local row=load_store().servers[id]
+ local approved=type(row.definition.tools)=='table' and row.definition.tools or {}
+ local tools={}
+ for _,tool in ipairs(type(row.probe)=='table' and row.probe.tools or {})do if approved[tool.name] then
+  local ok,parameters=pcall(json.raw,tool.input_schema_json)
+  tools[#tools+1]={name=M.stem(id,tool.name),tool=tool.name,effect=approved[tool.name],description=tool.description,parameters=ok and type(parameters)=='table' and parameters or nil}
+ end end
+ table.sort(tools,function(a,b)return a.name<b.name end)
+ return {ok=true,revision=listed.revision,server=compact,tools=tools}
+end
 function M.control(args,ctx)
  args=args or {};ctx=ctx or {};if ctx.role~='master' and ctx.role~='admin' then return fail('forbidden') end
  if ctx.subagent then return fail('mcp_management_forbidden_for_subagent') end

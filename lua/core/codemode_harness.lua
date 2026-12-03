@@ -145,13 +145,27 @@ function withReuse(label,raw,args,reuse,name){
   return await raw(args);
  })();
 }
+/* tools.mcp's member verbs (mission mcp-in-run, C3.2): sugar over its action forms, the same in both loops because this harness is prepended to the script text either loop runs. Each verb answers what its action form answers; the ones that change a connector read the registry revision first and fill expected_revision, and retry once when the registry moved under them. remove turns the connector off first. */
+var REVISION_MOVED=/mcp_store_revision_changed|mcp_store_changed/;
+function idOf(value){ return (value!==null&&typeof value==='object')?(value.id!==undefined?value.id:value.name):value; }
+function mcpVerbs(fn,raw){
+ var revised=async function(args){ var listed=await raw({ action:'list' }); args.expected_revision=listed&&listed.revision; try{ return await raw(args); }catch(error){ if(!REVISION_MOVED.test(String(error&&error.message||error))){ throw error; } listed=await raw({ action:'list' }); args.expected_revision=listed&&listed.revision; return await raw(args); } };
+ var verb=function(word,run){ return function(value){ return track('tools.mcp.'+word+'('+preview(value)+')',run(value)); }; };
+ fn.add=verb('add',function(spec){ return raw({ action:'add', definition:spec }); });
+ fn.list=verb('list',function(value){ var id=idOf(value); return raw(id===undefined||id===null?{ action:'list' }:{ action:'list', id:id }); });
+ fn.describe=verb('describe',function(value){ return raw({ action:'describe', id:idOf(value) }); });
+ fn.probe=verb('probe',function(value){ return revised({ action:'probe', id:idOf(value) }); });
+ fn.remove=verb('remove',function(value){ var id=idOf(value); return (async function(){ var listed=await raw({ action:'list', id:id }); if(listed&&listed.server&&listed.server.enabled){ await revised({ action:'disable', id:id }); } return await revised({ action:'remove', id:id }); })(); });
+ return fn;
+}
 function makeTool(name,raw){
- return function(args,options){
+ var fn=function(args,options){
   var label=callLabel('tools',name,args);
   var reuse=options&&options.reuse;
   if(reuse!==undefined&&reuse!==null&&reuse!==false){ return track(label,withReuse(label,raw,args,reuse,name)); }
   return track(label,raw(args));
  };
+ return name==='mcp'?mcpVerbs(fn,raw):fn;
 }
 function makeGlobal(name,raw){ return function(){ var args=[].slice.call(arguments); return track(name+'('+preview(args[0])+')',raw.apply(null,args)); }; }
 /* A name that is not a tool answers with the names closest to it instead of "not a function" (14/11). Only string names are checked; symbols and the names a runtime probes (then, toJSON...) stay undefined. */
