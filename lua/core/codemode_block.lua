@@ -35,6 +35,11 @@ local M = {}
 -- global-free like the rest of this module - the caller's encoder stays injectable (`opts.encode`),
 -- this is only how a string that IS an object is READ back.
 local json = dofile('lua/vendor/json.lua')
+-- WHAT THE SCRIPT ANSWERED, in one place shared with the model's view (lua/core/run_answer.lua): the
+-- text it printed, in order, then the value it returned - or one sentence when it did neither. The block
+-- used to draw the VALUE only, so a script that console.logged its finding drew `undefined` and the row
+-- the operator was looking at (03/12) held the guest's word for "no value" instead of the output.
+local run_answer = dofile('lua/core/run_answer.lua')
 
 -- The script's rows under the heading, before the fold names the rest (`… +N lines`).
 M.CODE_ROWS = 6
@@ -115,7 +120,10 @@ function M.finish(model, result, seconds)
   local r = (type(result) == "table") and result or {}
   model.seconds = tonumber(seconds) or model.seconds
   model.ok = r.ok
-  model.value = r.value
+  -- "no return" arrives as the literal word `undefined` (lua/core/run_answer.lua): absence, not a value.
+  model.value = run_answer.returned(r)
+  -- What the script printed: the answer's first part on screen, drawn by result_rows below.
+  model.items = type(r.items) == 'table' and r.items or nil
   model.error = r.error
   model.evidence = r.evidence
   model.raw = r
@@ -400,7 +408,10 @@ end
 function M.call_entries(model, width, o)
   o = M.opts(o)
   local entries = {}
-  local result_text = M.result_text(model)
+  -- A call's own output is not said TWICE: once under its row and once as the answer. The answer is
+  -- now what the script printed (lua/core/run_answer.lua) as well as a text value, so both are
+  -- compared - the operator's screenshot script prints exactly the stdout of its one call.
+  local result_text = M.result_text(model) or run_answer.printed(model)
   local function add_call(call)
     local entry = { kind = "call", text = M.call_text(call, o, width) }
     entries[#entries + 1] = entry
@@ -700,36 +711,58 @@ function M.result_rows(model, width, o)
   o = o or M.opts()
   local rows, hidden = {}, 0
   local lines
+  -- WHAT THE SCRIPT PRINTED COMES FIRST (lua/core/run_answer.lua, the one owner): its console.log/text()
+  -- lines, in the order it said them. The block drew only the VALUE before this, so the operator's
+  -- screenshot showed `undefined` where the script's own output belonged (03/12).
+  local printed = run_answer.printed(model)
+  if printed ~= nil then
+    lines = {}
+    for line in (printed:gsub("\r\n", "\n") .. "\n"):gmatch("([^\n]*)\n") do
+      lines[#lines + 1] = line
+    end
+  end
   if model.value ~= nil then
     local value = M.decoded(model.value)
     local text = M.result_text(model)
     if text ~= nil then value = text end
+    local value_rows
     if type(value) == "table" then
       -- Readable first (an operation becomes its output), then the evidence pointers hidden.
-      lines = M.pretty(M.hide_evidence(M.readable(value, o)), o)
+      value_rows = M.pretty(M.hide_evidence(M.readable(value, o)), o)
     else
-      lines = {}
+      value_rows = {}
       for line in (tostring(value):gsub("\r\n", "\n") .. "\n"):gmatch("([^\n]*)\n") do
-        lines[#lines + 1] = line
+        value_rows[#value_rows + 1] = line
       end
     end
+    lines = lines or {}
+    for _, line in ipairs(value_rows) do lines[#lines + 1] = line end
   elseif model.error then
-    lines = { tostring(model.error) }
+    lines = lines or {}
+    lines[#lines + 1] = tostring(model.error)
   end
-  if lines == nil then return rows, 0 end
+  if lines == nil then
+    -- NEITHER PRINTED NOR RETURNED: the one owner's sentence - and when the script made calls, the fields
+    -- those results carried, so a guessed field is named in the same round (lua/core/run_answer.lua).
+    -- `model.raw` is the journal result; the block's own `calls` are rows, not call records.
+    lines = {}
+    for line in (run_answer.answer(model.raw or model).text .. "\n"):gmatch("([^\n]*)\n") do lines[#lines + 1] = line end
+  end
   local whole = {}
   for _, line in ipairs(lines) do
     if line:gsub("%s", "") ~= "" then whole[#whole + 1] = line end
   end
   if #whole == 0 then return rows, 0 end
-  -- A TEXT value where nothing can be clicked (a pipe) is printed whole: it is the one copy of the
-  -- output the reader gets (Victor 21/11), and a pipe cannot ask for the rest.
-  local cap = (M.result_text(model) ~= nil and not o.expandable) and math.huge or M.RESULT_ROWS
+  -- A TEXT answer - what the script PRINTED, or a value that is text - where nothing can be clicked
+  -- (a pipe) is printed whole: it is the one copy of the output the reader gets (Victor 21/11), and a
+  -- pipe cannot ask for the rest.
+  local answer_is_text = printed ~= nil or M.result_text(model) ~= nil
+  local cap = (answer_is_text and not o.expandable) and math.huge or M.RESULT_ROWS
   for index, line in ipairs(whole) do
     if index <= cap then rows[#rows + 1] = line else hidden = hidden + 1 end
   end
   if hidden > 0 then rows.whole = table.concat(whole, "\n") end
-  if M.result_text(model) ~= nil then rows.text_lines = #whole; rows.whole = table.concat(whole, "\n") end
+  if answer_is_text then rows.text_lines = #whole; rows.whole = table.concat(whole, "\n") end
   return rows, hidden
 end
 
@@ -1122,6 +1155,10 @@ end
 function M.result_text_of(model, o)
   o = M.opts(o)
   if type(model) ~= "table" then return "" end
+  -- What the script PRINTED comes first, then the value: the same composition result_rows draws and
+  -- the model's view carries (lua/core/run_answer.lua).
+  local printed = run_answer.printed(model)
+  local value_text = ""
   if model.value ~= nil then
     local operation = M.operation_of(model.value)
     if operation then
@@ -1129,20 +1166,20 @@ function M.result_text_of(model, o)
       -- anything there too. The count says "chars", so it counts every character the click shows.
       local out = tostring(operation.stdout or "")
       local errors = tostring(operation.stderr or "")
-      if out:gsub("%s", "") == "" then return errors end
-      if errors:gsub("%s", "") == "" then return out end
-      return out:gsub("\n$", "") .. "\n" .. errors
+      if out:gsub("%s", "") == "" then value_text = errors
+      elseif errors:gsub("%s", "") == "" then value_text = out
+      else value_text = out:gsub("\n$", "") .. "\n" .. errors end
+    else
+      local value = M.decoded(model.value)
+      local text = M.result_text(model)
+      if text ~= nil then value_text = tostring(text)
+      elseif type(value) == "table" then value_text = table.concat(M.pretty(M.hide_evidence(M.readable(value, o)), o), "\n")
+      else value_text = tostring(value) end
     end
-    local value = M.decoded(model.value)
-    local text = M.result_text(model)
-    if text ~= nil then return tostring(text) end
-    if type(value) == "table" then
-      return table.concat(M.pretty(M.hide_evidence(M.readable(value, o)), o), "\n")
-    end
-    return tostring(value)
+  elseif model.error ~= nil then
+    value_text = tostring(model.error)
   end
-  if model.error ~= nil then return tostring(model.error) end
-  return ""
+  return run_answer.join(printed, value_text)
 end
 
 -- THE RESULT, AS ONE ROW THE READER OPENS (Victor 23/11: "script output should show

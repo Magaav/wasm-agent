@@ -1,0 +1,160 @@
+-- WHAT A RUN SCRIPT ANSWERS (mission run-never-answers-undefined, Victor 03/12).
+--
+-- The operator's screenshot: a script that ended in `console.log((r.stdout||r.output||"")+...)` with no
+-- `return` drew `✓ remote · 3.8s` and then ONE row, `undefined`. Two things were true at once and each
+-- has its own rows here:
+--   * the block drew the script's VALUE and never what it PRINTED (row 1);
+--   * the guest reports a script with no `return` as the literal word `undefined`, which reached both the
+--     model's view and the screen as if it were an answer (rows 2, 3, 4);
+--   * and a field the script guessed off a result that does not have it was silent, so the model spent
+--     the next round guessing (rows 6, 7 - the recorded shape, on the answer, in the same round).
+--
+-- Rows 1-5, 8 and 9 are pure: they build the result object the loop produces and ask the two readers
+-- (the model's view and the block) the same question. Row 6 and 7 use the node's own sandbox, because
+-- "what the script SAW" is the guest's answer and cannot be fabricated; they skip by name on a build
+-- without one, exactly as the other code-mode rows do.
+local json=dofile('lua/vendor/json.lua')
+local getenv=host.getenv
+host.getenv=function(k) if k=='WASM_AGENT_CODEMODE' then return 'native' end return getenv(k) end
+local memory=dofile('lua/core/memory.lua');memory.setup()
+local tools=dofile('lua/core/tools.lua')
+local output=dofile('lua/core/tool_output.lua')
+local block=dofile('lua/core/codemode_block.lua')
+local run_answer=dofile('lua/core/run_answer.lua')
+local checks, skips = 0, 0
+local function check(value,label)assert(value,label);checks=checks+1 end
+
+-- One result as lua/core/codemode.lua builds it (the fields both readers use).
+local function result(fields)
+  local r={ok=true,backend='rust-wasmtime-quickjs-wasi',context_policy='only script output is model-facing; complete nested originals are retained by hash',items={},calls={},attempts={},unexecuted={}}
+  for key,value in pairs(fields or {}) do r[key]=value end
+  return r
+end
+local function model_view(r) return output.project('run',r) end
+local function screen_rows(r)
+  local model=block.new({code='...'},0)
+  block.finish(model,r,1)
+  local opts={encode=json.encode,clip=function(text) return text end,elapsed=function() return '' end}
+  local rows=block.result_rows(model,80,opts)
+  local texts={}
+  for index=1,#rows do texts[index]=tostring(rows[index]) end
+  return texts, model
+end
+local function has(text,needle) return type(text)=='string' and text:find(needle,1,true)~=nil end
+
+-- 1. A SCRIPT THAT ONLY PRINTS ANSWERS WHAT IT PRINTED - on the model's view and on the screen.
+local printed=result{items={{type='text',console=true,text='REMOTE-STDOUT\n[tail]'}},value='undefined'}
+local view=model_view(printed)
+check(has(view,'REMOTE-STDOUT') and has(view,'[tail]'),'the model reads what the script printed: '..tostring(view))
+check(not has(view,'undefined'),'the model view never carries the guest\'s word: '..tostring(view))
+local rows, model = screen_rows(printed)
+check(#rows>=2 and rows[1]=='REMOTE-STDOUT' and rows[2]=='[tail]','the block draws the printed lines in order: '..table.concat(rows,'|'))
+check(not has(table.concat(rows,'\n'),'undefined'),'the block never draws the guest\'s word: '..table.concat(rows,'|'))
+check(block.result_text_of(model)=='REMOTE-STDOUT\n[tail]','the press/char count is the same text: '..tostring(block.result_text_of(model)))
+
+-- 2. RETURNED AND LOGGED: BOTH, PRINTED FIRST (the order the script said them in).
+local both=result{items={{type='text',console=true,text='printed'}},value='7'}
+view=model_view(both)
+check(view:match('\n\nprinted\n7$')~=nil,'the model reads the print then the value: '..tostring(view))
+rows=screen_rows(both)
+check(#rows==2 and rows[1]=='printed' and rows[2]=='7','the block draws the print then the value: '..table.concat(rows,'|'))
+
+-- 3. NEITHER: ONE SENTENCE, never the word, and the same sentence on the screen and in the model view.
+local silent=result{value='undefined'}
+view=model_view(silent)
+check(view:match('\n\n'..run_answer.NOTHING:gsub('(%p)','%%%1')..'$')~=nil,'the model reads the sentence: '..tostring(view))
+rows=screen_rows(silent)
+check(#rows==1 and rows[1]==run_answer.NOTHING,'the block reads the sentence: '..table.concat(rows,'|'))
+check(not has(view,'undefined') and not has(table.concat(rows,'\n'),'undefined'),'no reader is told the word')
+
+-- 4. A RETURNED VALUE ALONE IS STILL ITSELF (the shape the lean view has always carried), and an
+--    OBJECT answers compact JSON, exactly as before this mission.
+local returned=result{value='"x"'}
+check(model_view(returned):match('\n\nx$')~=nil,'a text value is its own text: '..tostring(model_view(returned)))
+rows=screen_rows(returned)
+check(#rows==1 and rows[1]=='x','the block draws it as its own text')
+local object=result{value='{"count":2,"first":"chat.lua"}'}
+local object_view=model_view(object)
+check(has(object_view,'"count":2') and has(object_view,'"first":"chat.lua"'),'an object value is compact JSON: '..tostring(object_view))
+check(#screen_rows(object)>0 and has(table.concat(screen_rows(object),'\n'),'count'),'the block draws the object')
+
+-- 5. A FAILED SCRIPT KEEPS ITS STRUCTURED ERROR (the plain form is for a healthy answer), and the
+--    printed text of a failed script is still in its view - it may be the only clue.
+local failed=result{ok=false,error='boom',items={{type='text',console=true,text='before the throw'}},value='undefined'}
+view=model_view(failed)
+check(has(view,'boom'),'a failure still says why: '..tostring(view))
+check(not has(view,'"undefined"'),'the failed view does not carry the word as a value: '..tostring(view))
+check(has(view,'before the throw'),'what it printed before failing is kept: '..tostring(view))
+
+-- 6. A SILENT SCRIPT THAT MADE CALLS NAMES THE FIELDS ITS RESULTS HAD, in the same round - the rule that
+--    a guessed field is not silent. The loop records the shape (lua/core/codemode.lua) and the answer
+--    names it once per tool (lua/core/run_answer.lua).
+local shaped=result{value='undefined'}
+shaped.calls={{id=1,name='bash',ok=true,shape='{code,ok,operation_id,stderr,stdout}',evidence={sha256=('a'):rep(64),bytes=10}},
+  {id=2,name='bash',ok=true,shape='{code,ok,operation_id,stderr,stdout}',evidence={sha256=('b'):rep(64),bytes=11}},
+  {id=3,name='remote',ok=true,shape='{code,node,ok,stderr,stdout}',evidence={sha256=('c'):rep(64),bytes=12}}}
+shaped.summary='bash 200 and remote 200'
+local shaped_view=model_view(shaped)
+check(has(shaped_view,'calls: ') and has(shaped_view,'bash 200'),'a script with calls keeps its header: '..tostring(shaped_view))
+check(has(shaped_view,run_answer.NOTHING) and has(shaped_view,'fields: bash '),'a silent script with calls names the fields: '..tostring(shaped_view))
+check(has(shaped_view,'stdout') and select(2,shaped_view:gsub('fields: bash',''))==1,'the field it needed is named, once per tool: '..tostring(shaped_view))
+check(not has(shaped_view,'undefined'),'and no reader is told the word: '..tostring(shaped_view))
+local parsed=output.parse_view(shaped_view)
+check(type(parsed)=='table' and type(parsed.returned)=='string' and parsed.returned:find(run_answer.NOTHING,1,true)~=nil,'the stored view reads back the sentence: '..tostring(shaped_view))
+check(type(parsed.calls)=='table' and #parsed.calls==3,'and its three call references read back')
+-- 7. ONE OWNER: the sentence, the printed part and the value are asked of lua/core/run_answer.lua by
+--    both readers, so neither can drift. A second copy of the wording anywhere is the bug.
+check(run_answer.printed(printed)=='REMOTE-STDOUT\n[tail]','printed() answers the items in order')
+check(run_answer.returned(silent)==nil,'the guest\'s word for no value is absence')
+check(run_answer.answer(both).text=='printed\n7','answer() composes print then value')
+check(run_answer.answer(silent).empty==true and run_answer.answer(silent).text==run_answer.NOTHING,'answer() answers the sentence')
+check(run_answer.answer(shaped).text==run_answer.NOTHING..'\nfields: bash \226\134\146 {code,ok,operation_id,stderr,stdout} \194\183 remote \226\134\146 {code,node,ok,stderr,stdout}','answer() names the fields a silent script calls carried: '..tostring(run_answer.answer(shaped).text))
+check(run_answer.shape_of({a=1})=='{a}','shape_of renders keys only: '..tostring(run_answer.shape_of({a=1})))
+check(run_answer.shape_of('string')==nil,'a scalar answer has no fields to name')
+local wide={stdout='x',stderr='',code=0,ok=true,node='n',operation_id='o',timeout_ms=1,stdout_bytes=1,stderr_bytes=0,a=1,b=2,c=3,d=4,e=5,f=6,g=7,h=8,i=9,j=10,k=11,l=12,m=13,n=14}
+check(run_answer.shape_of(wide):find('stdout',1,true)~=nil,'a wide envelope still names its fields: '..tostring(run_answer.shape_of(wide)))
+check(run_answer.answer(printed).text=='REMOTE-STDOUT\n[tail]','answer() is the printed text when nothing is returned')
+check(run_answer.answer(failed).text=='before the throw','a failed script answers what it printed')
+
+-- 8. OLDER TRANSCRIPTS: a result with no `value` key at all (a script that returned nothing on a build
+--    that never sent the word) answers the sentence too, never an empty body.
+local bare=result{items={}}
+check(model_view(bare):match('\n\n'..run_answer.NOTHING:gsub('(%p)','%%%1')..'$')~=nil,'a missing value is the sentence: '..tostring(model_view(bare)))
+
+-- 9. THE SCREENSHOT ITSELF, end to end on the node's own sandbox: a script that prints a command's
+--    stdout and returns nothing answers that stdout, and the answer names the fields the call HAD
+--    (the row the mission asks for: tools.remote bash's documented fields carry the command's stdout).
+if type(host.quickjs)=='function' and tools.dispatch(memory,'run',{code='return 1;'},'master',{session_id=memory.start_session('','run-answer',{user_id='master'}),user_id='master',role='master'}).ok then
+  local sid=memory.start_session('','run-answer',{user_id='master'})
+  local ctx={session_id=sid,user_id='master',role='master'}
+  local live=tools.dispatch(memory,'run',{code='const r=await tools.bash({command:"echo REMOTE-STDOUT"}); console.log((r.stdout||r.output||"")+"[tail]");'},'master',ctx)
+  check(live.ok==true,'the live script ran: '..tostring(live.error))
+  view=model_view(live)
+  check(has(view,'REMOTE-STDOUT') and has(view,'[tail]'),'the live script\'s answer is what it printed: '..tostring(view))
+  check(not has(view,'undefined'),'the live answer never carries the word: '..tostring(view))
+  -- AND A FIELD THE RESULT DOES NOT CARRY IS NOT SILENT (the row the mission asks for): a script that
+  -- reads a field the answer does not have, and says nothing else, answers the fields the result DOES
+  -- carry - in the same round, never a bare word. `r.output` and `r.content` are not fields of a
+  -- command's answer; `r.stdout` is, and it is what the guess had to reach.
+  local guessed=tools.dispatch(memory,'run',{code='const r=await tools.bash({command:"echo REMOTE-STDOUT"}); console.log(r.output||r.content||"");'},'master',ctx)
+  check(guessed.ok==true,'the guessing script ran: '..tostring(guessed.error))
+  view=model_view(guessed)
+  check(has(view,run_answer.NOTHING) and has(view,'fields: bash ') and has(view,'stdout'),'a guessed field is named with the fields the result has: '..tostring(view))
+  check(has(view,'operation_id') and has(view,'code'),'the fields a command answers are all named: '..tostring(view))
+  check(not has(view,'undefined'),'and the answer is not the word: '..tostring(view))
+  rows=screen_rows(guessed)
+  check(has(table.concat(rows,'\n'),'fields: bash '),'the block draws that answer too: '..table.concat(rows,'|'))
+  rows=screen_rows(live)
+  check(rows[1]=='REMOTE-STDOUT' and rows[2]=='[tail]','the block draws the live answer: '..table.concat(rows,'|'))
+  -- and a script that returns nothing at all, on the same node, answers the sentence rather than a word
+  local nothing=tools.dispatch(memory,'run',{code='const x=1;'},'master',ctx)
+  view=model_view(nothing)
+  check(view:match('\n\n'..run_answer.NOTHING:gsub('(%p)','%%%1')..'$')~=nil,'a live script that says nothing answers the sentence: '..tostring(view))
+  rows=screen_rows(nothing)
+  check(#rows==1 and rows[1]==run_answer.NOTHING,'and the block draws it as one row')
+else
+  skips=skips+1
+  print('skip: this build has no code-mode sandbox; rows 9 skipped by name')
+end
+
+print(json.encode({ok=true,checks=checks,skipped=skips}))
