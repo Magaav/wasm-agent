@@ -1272,7 +1272,15 @@ end
 
 local function adopted_index_write(caller, ops, commands)
   local path = adopted_index_path(caller)
-  return host.write_file(path, json.encode({ ops = ops or {}, commands = commands or {} })) and true or false
+  local written = host.write_file(path, json.encode({ ops = ops or {}, commands = commands or {} })) and true or false
+  -- THE INDEX IS PRIVATE (remote-waiting-costs-no-turns, item 1). It persists each adopted command's first line, which can
+  -- carry a secret. host.write_file keeps the prior mode or the default one: host.rs secret_file() (rust/wa-capabilities/
+  -- src/host.rs:1410) marks only credentials.json, auth.json, env, vault.env and *.key private. So the mode is set here.
+  if written then
+    local quoted = (path:gsub("'", "'\\''"))
+    pcall(host.exec, "chmod 600 '" .. quoted .. "'", "", 10)
+  end
+  return written
 end
 
 -- The operations this caller already has running on that node, counted where they really are: the peer's
@@ -1373,13 +1381,21 @@ end
 -- so its effect is unknown: the refusal says so, names the adopted commands still running (op, command, age) and gives
 -- the exact calls that wait for one or stop one. The output it printed before the stop travels too, bounded to its
 -- last bytes: that is the evidence of what partly ran.
+-- The first line of a command as it is kept or shown (remote-waiting-costs-no-turns, item 1): the redactor runs on the
+-- whole first line BEFORE the cut, so a token is never half-kept, and the same function feeds the index and every emit.
+local function persisted_command(text)
+  local line = redact.text(tostring(text or ""):match("([^\n]*)") or "")
+  if #line > 80 then line = line:sub(1, 80) .. "..." end
+  return line
+end
+
 local REFUSAL_OUTPUT_BYTES = 1200
 local function refusal_tail(text)
   if type(text) ~= "string" or #text <= REFUSAL_OUTPUT_BYTES then return text end
   return text:sub(-REFUSAL_OUTPUT_BYTES)
 end
 local function running_label(item, now)
-  local command = type(item.command) == "string" and item.command ~= "" and item.command or "command not recorded"
+  local command = type(item.command) == "string" and item.command ~= "" and persisted_command(item.command) or "command not recorded"
   local line = command:match("([^\n]*)") or command
   if #line > 80 then line = line:sub(1, 80) .. "..." end
   local age = math.max(0, math.floor(now - (tonumber(item.started) or now)))
@@ -1605,14 +1621,17 @@ local function adopt_bash(args, caller, author, request)
     why.stdout = refusal_tail(output.stdout)
     why.stderr = refusal_tail(output.stderr)
     why.ran_s = math.floor(waited / 1000)
-    why.note = limit_note(why, running_now, why.ran_s)
-    why.fix = why.note
+    -- ONE FIELD (remote-waiting-costs-no-turns, item 2): `fix` is the field the refusal contract renders (refusal.lua
+    -- M.finalize keeps it, and the fix chain reads fields.fix before anything else). `note` was the same sentence again,
+    -- beside the output, so it is dropped here, with the stop sentence stop_started may have left in it.
+    why.note = nil
+    why.fix = limit_note(why, running_now, why.ran_s)
     return why
   end
   local adoption_index = adopted_index_read(caller) or {}
   adoption_index[id] = tonumber(host.now and host.now() or 0) or 0
   local adoption_commands = adopted_commands_read(caller)
-  adoption_commands[id] = command
+  adoption_commands[id] = persisted_command(command)
   adopted_index_write(caller, adoption_index, adoption_commands)
   local answer = { state = "pending", op = id, operation_id = id, node = nodeslib.node_name(), tool = "bash",
     waited_s = math.floor(waited / 1000), adopted = true, timeout_seconds = seconds,

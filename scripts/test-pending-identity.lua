@@ -76,4 +76,24 @@ print('PASS D a settled result in a later script names its command and start, an
 
 -- E. the one handle of the second script that was not shown in its result is settled too: no orphan
 finish(two.op)
+-- F. a first line that carries a bearer token: the handle, the pending note and the later settled note show the
+-- redactor's mark and never the token (remote-waiting-costs-no-turns, item 1)
+local redact_mod = dofile("lua/core/redact.lua")
+local tok_line = ": 'Authorization: Bearer TOKEN-LOCAL-4242'; sleep 2"
+local tok_mark = redact_mod.text(tok_line)
+assert(tok_mark ~= tok_line and not tok_mark:find("TOKEN-LOCAL-4242", 1, true), "the redactor does not mask the bearer token: " .. tok_mark)
+local r5 = run("const h = await tools.bash({command: \": 'Authorization: Bearer TOKEN-LOCAL-4242'; sleep 2\", wait_s: 0});"
+ .. " return {command: h.command};")
+local shown5 = returned(r5)
+assert(type(shown5) == "table" and shown5.command == tok_mark, "the handle the script holds does not carry the mark: " .. tostring(shown5 and shown5.command))
+assert(type(r5.pending_open) == "table" and r5.pending_open[1].command == tok_mark, "the pending note does not carry the mark")
+assert(not json.encode(r5):find("TOKEN-LOCAL-4242", 1, true), "the token reached the script's result")
+finish(r5.pending_open[1].op)
+local r6 = run("return 'later';")
+local tok_settled = nil
+for _, entry in ipairs(r6.pending_settled or {}) do if entry.op == r5.pending_open[1].op then tok_settled = entry end end
+assert(tok_settled ~= nil and tok_settled.command == tok_mark, "the later settled note does not carry the mark")
+assert(not json.encode(r6):find("TOKEN-LOCAL-4242", 1, true), "the token reached the later settled note")
+print("PASS F the handle, the pending note and the later settled note show the mark, never the token: " .. tok_mark)
+
 print('PASS E every row handle was settled by its own await; none left running')

@@ -46,6 +46,8 @@
 -- (named in docs/CODEMODE.md).
 local json = dofile("lua/vendor/json.lua")
 local paths = dofile("lua/core/paths.lua")
+-- The one redactor the transcript uses (remote-waiting-costs-no-turns, item 1): every emit of a handle's command goes through it.
+local redact = dofile("lua/core/redact.lua")
 local output = dofile("lua/core/pure.lua")("lua/core/tool_output.lua")
 -- ONE instance, so the pause budget below can be moved in a fixture and every reader sees it: dofile
 -- re-evaluates a file, which would give each caller its own numbers and make the shared budget
@@ -1406,7 +1408,7 @@ end
 local IDENTITY_LINE_BYTES = 80
 local function identity_command(text)
   if type(text) ~= "string" or text == "" then return nil end
-  local line = text:match("([^\n]*)") or ""
+  local line = redact.text(text:match("([^\n]*)") or "")
   if #line > IDENTITY_LINE_BYTES then line = line:sub(1, IDENTITY_LINE_BYTES) .. "..." end
   return line
 end

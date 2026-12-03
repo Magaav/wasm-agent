@@ -354,7 +354,7 @@ check(bogus.cancelled == false or bogus.error == "unknown_op",
 check(drain_peer(), "the peer session is empty before the limit is measured")
 local held = {}
 for index = 1, 2 do
-  local one = peer_bash("sleep 30", 800)
+  local one = peer_bash(index == 1 and ": 'Authorization: Bearer TOKEN-PEER-7788'; sleep 30" or "sleep 30", 800)
   check(one.state == "pending", "adopted op " .. index .. " is running")
   held[#held + 1] = one
 end
@@ -364,7 +364,7 @@ local short = peer_bash("echo short-ok", 9000)
 check(short.error == nil and short.state ~= "pending", "a short command is never refused by the limit: "
   .. json.encode(short):sub(1, 160))
 check(type(short.stdout) == "string" and short.stdout:find("short-ok", 1, true) ~= nil, "and its own output answers it")
-local over = peer_bash("echo OVER-RAN; sleep 30", 800)
+local over = peer_bash("head -c 3000 /dev/zero | tr '\\0' x; echo; echo OVER-RAN; sleep 30", 800)
 check(over.error == "remote_adopted_limit", "the third long adopted command is refused by name: "
   .. json.encode(over):sub(1, 200))
 check(over.open == 2 and over.limit == 2, "the refusal names what is open and the limit")
@@ -372,16 +372,48 @@ check(over.effect == "unknown", "the refused command ran for the hold, so its ef
   .. tostring(over.effect))
 check(type(over.stdout) == "string" and over.stdout:find("OVER-RAN", 1, true) ~= nil,
   "the output it printed before the stop is shown")
-check(type(over.note) == "string" and over.note:find("was STOPPED", 1, true) ~= nil, "the note says it was stopped")
+check(type(over.fix) == "string" and over.fix:find("was STOPPED", 1, true) ~= nil, "the note says it was stopped")
 for _, one in ipairs(held) do
-  check(over.note:find(one.op, 1, true) ~= nil, "the note names the running op " .. tostring(one.op))
+  check(over.fix:find(one.op, 1, true) ~= nil, "the note names the running op " .. tostring(one.op))
 end
-check(over.note:find("sleep 30", 1, true) ~= nil, "and the running command")
-check(over.note:find('wait("' .. held[1].op .. '")', 1, true) ~= nil
-  and over.note:find('cancel("' .. held[1].op .. '")', 1, true) ~= nil,
+check(over.fix:find("sleep 30", 1, true) ~= nil, "and the running command")
+-- Item 1 (remote-waiting-costs-no-turns): the first line of an adopted command can carry a secret. The handle, the
+-- refusal's running list and the peer's index file show the redactor's mark, never the token.
+local redact_mod = dofile("lua/core/redact.lua")
+local token_line = ": 'Authorization: Bearer TOKEN-PEER-7788'; sleep 30"
+local token_mark = redact_mod.text(token_line)
+check(token_mark ~= token_line and token_mark:find("TOKEN-PEER-7788", 1, true) == nil, "the redactor masks the bearer token")
+check(over.fix:find(token_mark, 1, true) ~= nil, "the refusal shows the mark")
+check(over.fix:find("TOKEN-PEER-7788", 1, true) == nil and over.fix:find("TOKEN-PEER-7788", 1, true) == nil,
+  "the refusal never shows the token")
+local token_index = dofile("lua/core/paths.lua").data() .. "/remote-adopted/peer_rp-scratch-peer.json"
+local token_raw = host.read_file(token_index) or ""
+check(token_raw:find(token_mark, 1, true) ~= nil and token_raw:find("TOKEN-PEER-7788", 1, true) == nil,
+  "the index file carries the mark, never the token")
+local mode_raw = tostring(host.exec("stat -c %a '" .. token_index .. "'", "", 10))
+check(mode_raw:find("600", 1, true) ~= nil, "the index file is mode 0600: " .. mode_raw:sub(1, 160))
+-- Item 2: one refusal field, and its bytes with the full output (3000 bytes printed; the cut keeps the last 1200)
+check(over.note == nil, "the refusal carries one sentence field, fix, not note too")
+local over_json = json.encode(over)
+local over_view = dofile("lua/core/tool_output.lua").project("run", { ok = true, status = 200, items = {}, calls = {}, attempts = {}, value = over_json })
+print("limit refusal bytes with full output: " .. #over_json .. " json, " .. #over_view .. " model view; stdout kept " .. #tostring(over.stdout) .. " B; fix " .. #tostring(over.fix) .. " B")
+check(over.fix:find('wait("' .. held[1].op .. '")', 1, true) ~= nil
+  and over.fix:find('cancel("' .. held[1].op .. '")', 1, true) ~= nil,
   "the note carries the exact wait and cancel calls")
 for _, one in ipairs(held) do
   tools.dispatch(memory, "operation", { action = "cancel", id = one.op }, "master", peer_ctx)
+end
+-- The CALLER's handle (not the peer's answer) names its command with the mark. Taken after the cancels above, so the
+-- adoption limit has room for it.
+drain_peer()
+do
+  local tok_raw = json.encode({ node = "rp-scratch-peer", capability = "bash", command = token_line })
+  local tok_handle = pending.invoke(relay, { scope = scope }, "remote",
+    { node = "rp-scratch-peer", capability = "bash", command = token_line }, tok_raw, 0)
+  check(tok_handle.state == "pending" and tok_handle.command == token_mark,
+    "the caller's handle names its command with the mark, not the token: " .. json.encode(tok_handle):sub(1, 200))
+  check(not json.encode(tok_handle):find("TOKEN-PEER-7788", 1, true), "and the handle never carries the token")
+  pending.cancel(relay, { scope = scope }, tok_handle.op)
 end
 -- The index written BEFORE this change has no command map: its refusal says "not recorded", never a guess.
 drain_peer()
@@ -398,8 +430,8 @@ old_decoded.commands = nil
 check(host.write_file(old_index, json.encode(old_decoded)), "the index is rewritten in the old shape")
 local over2 = peer_bash("sleep 30", 800)
 check(over2.error == "remote_adopted_limit", "old-index check: the third command is refused")
-check(over2.note:find("command not recorded", 1, true) ~= nil,
-  "an index without a command map says the command is not recorded: " .. tostring(over2.note))
+check(over2.fix:find("command not recorded", 1, true) ~= nil,
+  "an index without a command map says the command is not recorded: " .. tostring(over2.fix))
 for _, one in ipairs(held2) do
   tools.dispatch(memory, "operation", { action = "cancel", id = one.op }, "master", peer_ctx)
 end
