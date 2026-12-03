@@ -597,7 +597,8 @@ end
 function wa_mcp(body, session)
   local user=require_master(session);if not user then return json.encode({error='forbidden'}) end
   local ok,args=pcall(json.decode,body or '{}');if not ok or type(args)~='table' then return json.encode({error='invalid_mcp_request'}) end
-  local ctx={role=effective_role(user),session_id='mcp-control:'..tostring(user.id),user_id=user.id}
+  -- person=true: the master at the /mcp page is a person (mcp.is_person); a ctx without the mark is refused 'read'.
+  local ctx={role=effective_role(user),session_id='mcp-control:'..tostring(user.id),user_id=user.id,person=true}
   local action=tostring(args.action or 'list')
   if action=='overview' or action=='inspect' or action=='toggle' then
     local command=dofile('lua/core/mcp_command.lua')

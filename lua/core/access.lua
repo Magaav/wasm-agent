@@ -56,9 +56,14 @@ function M.apply(package, ctx)
   if type(package) ~= 'table' or package.schema ~= M.SCHEMA or type(package.connectors) ~= 'table' then
     return { ok = false, error = 'access_package_invalid' }
   end
-  local applied, refused = {}, {}
+  local applied, refused, write_gated = {}, {}, {}
   for _, candidate in ipairs(package.connectors) do
     local definition = connector_of(candidate)
+    -- A PEER'S PACKAGE NEVER DELIVERS 'read' (Fable's ruling 3, 03/12): this path puts, probes AND enables with no
+    -- person on this node, so a read tier in it would be an ungated tool nobody here granted. Each one arrives
+    -- write-gated, and the answer names them.
+    local gated = mcp.write_gated(definition)
+    if gated then write_gated[#write_gated + 1] = { id = definition.id, tools = gated } end
     local problem = mcp.validate(definition)
     if problem then
       refused[#refused + 1] = { id = candidate.id, error = problem }
@@ -86,8 +91,14 @@ function M.apply(package, ctx)
       end
     end
   end
-  return { ok = #refused == 0, applied = applied, refused = refused,
-           credentials = 'not transferred: each node resolves its own vault references' }
+  local gated_note = nil
+  if #write_gated > 0 then
+    local parts = {}
+    for _, entry in ipairs(write_gated) do parts[#parts + 1] = tostring(entry.id) .. ' (' .. table.concat(entry.tools, ', ') .. ')' end
+    gated_note = 'arrived write-gated, because a peer never delivers read: ' .. table.concat(parts, '; ')
+  end
+  return { ok = #refused == 0, applied = applied, refused = refused, write_gated = #write_gated > 0 and write_gated or nil,
+           note = gated_note, credentials = 'not transferred: each node resolves its own vault references' }
 end
 
 -- Peer-facing entry point. `package` hands out this node's access; `apply` takes the caller's.

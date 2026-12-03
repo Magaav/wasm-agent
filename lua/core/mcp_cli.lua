@@ -65,13 +65,44 @@ local function add_lines(answer)
   end
   return lines
 end
-function M.add(words, ctx, emit)
+-- A 'read' grant is a person's, typed (Fable's ruling 2, 03/12): `confirm(prompt, expected)` is the door's own way of
+-- asking the person in front of it - the terminal's stdin when it IS a terminal, the chat's own input page - and the
+-- answer must be exactly "<name> read <tools>". No confirm (a pipe, a script, a call with no chat input), or any other
+-- answer, is the owner's refusal, word for word: mcp_read_needs_user_door, and nothing is written.
+local function confirmed_read(args, confirm)
+  local reads = {}
+  for _, name in ipairs(args.read or {}) do reads[#reads + 1] = name end
+  for name, effect in pairs(args.tools or {}) do if effect == 'read' then reads[#reads + 1] = name end end
+  if #reads == 0 then return 'none' end
+  table.sort(reads)
+  local seen, unique = {}, {}
+  for _, name in ipairs(reads) do if not seen[name] then seen[name] = true; unique[#unique + 1] = name end end
+  local expected = tostring(args.name) .. ' read ' .. table.concat(unique, ',')
+  local prompt = 'read skips the write gate for ' .. table.concat(unique, ', ') .. ' on ' .. tostring(args.name)
+    .. '. Type "' .. expected .. '" to grant it:'
+  local typed = type(confirm) == 'function' and confirm(prompt, expected) or nil
+  typed = type(typed) == 'string' and typed:gsub('^%s+', ''):gsub('%s+$', '') or nil
+  if typed == expected then return 'typed' end
+  return false, dofile('lua/core/mcp.lua').read_refusal(args.name, unique)
+end
+function M.add(words, ctx, emit, confirm)
   local args, problem = M.parse_add(words)
   if not args then
     emit('  ' .. problem)
     return { ok = false, error = 'mcp_add_usage', note = problem }
   end
-  local answer = dofile('lua/core/mcp_command.lua').add(ctx, args)
+  local granted, refusal = confirmed_read(args, confirm)
+  if not granted then
+    emit('  ' .. tostring(refusal.note))
+    return refusal
+  end
+  local door = {}
+  for key, value in pairs(ctx or {}) do door[key] = value end
+  door.model = nil
+  -- The person mark (mcp.is_person) is given HERE and only after a confirmation the person typed: a terminal add
+  -- with no read needs none, and a pipe never gets one. The chat's ctx already carries operator=true.
+  if granted == 'typed' then door.person = true; door.read_confirmed = true end
+  local answer = dofile('lua/core/mcp_command.lua').add(door, args)
   for _, line in ipairs(add_lines(answer)) do emit(line) end
   return answer
 end
@@ -181,7 +212,13 @@ function M.run(argument, opts)
   if rest:match('^add%s+%S+%s+%S+') then
     local words = words_of(rest)
     table.remove(words, 1)
-    return M.add(words, ctx, emit)
+    -- A read grant is confirmed on the chat's OWN input page (io.ask), which only the person at this terminal
+    -- answers; a caller with no such input (a queued line, a test, any other surface) cannot grant read.
+    local confirm = io and io.ask and function(prompt, expected)
+      return io.ask(balloon.page({ title = 'Grant read on ' .. tostring(words[1]), lines = { prompt },
+        input = 'text', placeholder = expected }))
+    end or nil
+    return M.add(words, ctx, emit, confirm)
   end
 
   -- `/mcp <key> share <node> [replace]`: copy this node's connector to a peer, disabled there (operator 17/11).
@@ -384,7 +421,18 @@ function M.run_cli(argv, opts)
   if verb == 'add' then
     local words = {}
     for index = 2, #argv do words[#words + 1] = tostring(argv[index]) end
-    local answer = M.add(words, opts.ctx or { role = 'master', user_id = 'cli' }, emit)
+    -- The terminal answers a read grant only when stdin IS a terminal (host.isatty): a pipe, a heredoc or a
+    -- model's shell gets the owner's refusal. `opts.tty`/`opts.read_line` are the test seam for the same door.
+    local tty = opts.tty
+    if tty == nil then tty = type(host) == 'table' and type(host.isatty) == 'function' and host.isatty('stdin') == true end
+    -- A wa started by a node's own child process (an agent's shell) is never the person, terminal or not.
+    if type(host) == 'table' and type(host.getenv) == 'function' and host.getenv('WASM_AGENT_PROVENANCE') == 'child' then tty = false end
+    local read_line = opts.read_line or function() return io.read('l') end
+    local confirm = tty and function(prompt)
+      emit('  ' .. prompt)
+      return read_line()
+    end or nil
+    local answer = M.add(words, opts.ctx or { role = 'master', user_id = 'cli' }, emit, confirm)
     if answer.ok ~= true then answer.exit = answer.error == 'mcp_add_usage' and 2 or 1 end
     return answer
   end

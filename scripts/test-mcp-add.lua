@@ -50,7 +50,13 @@ local lines = {}
 local function collect(line) lines[#lines + 1] = tostring(line) end
 local operator = { role = 'master', user_id = 'row', session_id = 'row-mcp-add-chat', operator = true }
 local function chat(line) lines = {}; return cli.run(line, { ctx = operator, print = collect }) end
-local function terminal(argv) lines = {}; return cli.run_cli(argv, { print = collect }) end
+local function terminal(argv, opts)
+  lines = {}
+  local given = { print = collect }
+  for key, value in pairs(opts or {}) do given[key] = value end
+  return cli.run_cli(argv, given)
+end
+local function typed(text) return { tty = true, read_line = function() return text end } end
 local function row(id) return mcp.inventory and (function() for _, s in ipairs(mcp.inventory().servers) do if s.id == id then return s end end end)() end
 local function shape(server)
   if not server then return nil end
@@ -107,10 +113,79 @@ drop('stub')
 local missing = model_add({ name = 'stub', command = { node, stub }, tools = { nope = 'write' } })
 check(missing.ok == false and missing.error == 'mcp_approved_tool_missing:nope' and row('stub') == nil, 'a tool the server lacks is refused, nothing kept: ' .. short(missing))
 
-local person = terminal({ 'add', 'stub', node, stub, '--read', 'echo' })
-check(person.ok == true and has(person.note, 'stub: on, 2 tools (1 read, 1 write-gated)'), 'a person\'s door may grant read: ' .. short(person))
+-- A person's read is TYPED (Fable's ruling 2): an interactive terminal and the confirmation "<name> read <tools>".
+local before_read = mcp.inventory().revision
+local piped = terminal({ 'add', 'stub', node, stub, '--read', 'echo' }, { tty = false })
+check(piped.ok == false and piped.error == 'mcp_read_needs_user_door' and has(piped.note, 'echo stays write-gated'), 'wa mcp add --read without a terminal is refused: ' .. short(piped))
+check(row('stub') == nil and mcp.inventory().revision == before_read, 'and the registry is unchanged')
+local mistyped = terminal({ 'add', 'stub', node, stub, '--read', 'echo' }, typed('stub read shout'))
+check(mistyped.error == 'mcp_read_needs_user_door' and row('stub') == nil, 'a confirmation that names other tools is refused: ' .. short(mistyped))
+local real_getenv = host.getenv
+host.getenv = function(key) if key == 'WASM_AGENT_PROVENANCE' then return 'child' end return real_getenv(key) end
+local child = terminal({ 'add', 'stub', node, stub, '--read', 'echo' }, typed('stub read echo'))
+host.getenv = real_getenv
+check(child.error == 'mcp_read_needs_user_door' and row('stub') == nil, 'a wa started by a node\'s child (WASM_AGENT_PROVENANCE=child) never grants read: ' .. short(child))
+local person = terminal({ 'add', 'stub', node, stub, '--read', 'echo' }, typed('stub read echo'))
+check(person.ok == true and has(person.note, 'stub: on, 2 tools (1 read, 1 write-gated)'), 'a person who typed the confirmation grants read: ' .. short(person))
+check(has(table.concat(lines, ' | '), 'Type "stub read echo" to grant it'), 'the prompt names the connector and the tools: ' .. table.concat(lines, ' | '))
 check(mcp.is_read(mcp.namespace('stub', 'echo')) and not mcp.is_read(mcp.namespace('stub', 'shout')), 'echo is read, shout stays write')
 drop('stub')
+
+-- /mcp add --read: confirmed on the chat's OWN input page (io.ask), never without it.
+local function chat_with(line, ask)
+  lines = {}
+  return cli.run(line, { ctx = operator, print = collect, io = ask and { ask = ask, say = collect } or nil })
+end
+local asked
+local chat_read = chat_with('add stub ' .. node .. ' ' .. stub .. ' --read echo', function(page) asked = page; return 'stub read echo' end)
+check(chat_read.ok == true and has(chat_read.note, '(1 read, 1 write-gated)'), '/mcp add --read answered on the chat input grants read: ' .. short(chat_read))
+check(asked ~= nil and has(json.encode(asked), 'stub read echo'), 'the chat asked on its own input page, naming the connector and the tools')
+drop('stub')
+local chat_blind = chat_with('add stub ' .. node .. ' ' .. stub .. ' --read echo', nil)
+check(chat_blind.error == 'mcp_read_needs_user_door' and row('stub') == nil, '/mcp add --read with no chat input is refused: ' .. short(chat_blind))
+local chat_esc = chat_with('add stub ' .. node .. ' ' .. stub .. ' --read echo', function() return nil end)
+check(chat_esc.error == 'mcp_read_needs_user_door' and row('stub') == nil, 'and so is an Esc on the page: ' .. short(chat_esc))
+
+-- A ctx with NO mark is not a person on any door that grants read (security-lane read: the model mark failed open).
+local unmarked = { role = 'master', session_id = 'row-unmarked' }
+local before_unmarked = mcp.inventory().revision
+local bare_put = mcp.control({ action = 'put', expected_revision = mcp.inventory().revision,
+  definition = { id = 'stub', transport = 'stdio', program = node, args = { stub }, tools = { echo = 'read' } } }, unmarked)
+check(bare_put.error == 'mcp_read_needs_user_door', 'an unmarked put granting read is refused: ' .. short(bare_put))
+local bare_add = mcp.add({ name = 'stub', command = { node, stub }, tools = { echo = 'read' } }, { role = 'master', read_confirmed = true })
+check(bare_add.error == 'mcp_read_needs_user_door', 'an unmarked add is refused even when it claims a confirmation: ' .. short(bare_add))
+check(row('stub') == nil and mcp.inventory().revision == before_unmarked, 'nothing was written by either')
+
+-- A peer never delivers read (Fable's ruling 3): a package applied here, and a share imported here, arrive write-gated.
+local access = dofile('lua/core/access.lua')
+local applied = access.apply({ schema = access.SCHEMA, connectors = { { id = 'peerc', transport = 'stdio', program = node, args = { stub }, tools = { echo = 'read' } } } }, {})
+check(applied.ok == true and has(applied.note, 'arrived write-gated') and has(applied.note, 'peerc (echo)'), 'a peer package\'s read arrives write-gated, and the answer says so: ' .. short(applied))
+check(row('peerc') ~= nil and row('peerc').enabled == true and row('peerc').definition.tools.echo == 'write' and not mcp.is_read(mcp.namespace('peerc', 'echo')), 'the applied connector is on and its tool is write-gated')
+drop('peerc')
+local federation = dofile('lua/core/federation.lua')
+local imported = federation.import_here({ definition = { id = 'peeri', name = 'I', transport = 'stdio', program = node, args = { stub }, tools = { echo = 'read', shout = 'write' } }, files = {} }, { node_id = 'peer-row' })
+check(imported.ok == true and json.encode(imported.write_gated) == '["echo"]' and has(imported.note, 'arrived write-gated: echo'), 'a peer share\'s read arrives write-gated, and the answer says so: ' .. short(imported))
+check(row('peeri') ~= nil and row('peeri').definition.tools.echo == 'write', 'the imported row holds write')
+drop('peeri')
+
+-- The real process: wa mcp add --read with stdin that is not a terminal (the row spawns the binary).
+local bin = host.getenv('WA_FAST_BIN')
+check(type(bin) == 'string' and bin ~= '', 'the runner names the binary (WA_FAST_BIN), so the real process can be spawned')
+local function q(text) return "'" .. tostring(text):gsub("'", "'\\''") .. "'" end
+local function wa(args)
+  local command = 'cd / && env -i PATH=' .. q(real_getenv('PATH') or '/usr/bin:/bin') .. ' HOME=' .. q(home) .. ' WASM_AGENT_HOME=' .. q(home)
+    .. ' WASM_AGENT_LUA_ROOT=' .. q(real_getenv('WASM_AGENT_LUA_ROOT') or '.') .. ' WASM_AGENT_RENDEZVOUS= WASM_AGENT_RELAY= WASM_AGENT_MANAGED=0 '
+    .. q(bin) .. ' --db ' .. q(home .. '/cli.db') .. ' mcp ' .. args .. ' </dev/null 2>&1; echo "exit=$?"'
+  local handle = assert(io.popen(command))
+  local text = handle:read('a'); handle:close()
+  return text
+end
+if type(bin) == 'string' and bin ~= '' then
+  local refused_out = wa('add stubp ' .. q(node) .. ' ' .. q(stub) .. ' --read echo')
+  check(has(refused_out, 'echo stays write-gated') and has(refused_out, 'exit=1'), 'a real wa mcp add --read with stdin not a terminal is refused: ' .. refused_out)
+  local listed = wa('list')
+  check(has(listed, 'exit=0') and not has(listed, 'stubp'), 'and the real registry is unchanged: ' .. listed)
+end
 
 -- ---------------------------------------------------------------- 3. a stem collision is refused at add
 local a = model_add({ name = 'a', command = { node, stub, 'b_c' } })

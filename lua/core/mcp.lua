@@ -1364,8 +1364,27 @@ function M.summary(id)
 end
 -- A refusal with the one sentence a reader acts on (M.add and the model's put).
 local function refused(error,sentence,extra)local out=extra or {};out.state=out.state or 'refused';out.note=sentence;return fail(error,out) end
+-- ONE refusal for every 'read' that is not a person's confirmed grant (Fable's rulings 1 and 2, 03/12): a model's put
+-- or add, and a terminal or chat add whose person did not type the confirmation (no tty, no chat input, a mismatch).
 local function read_refusal(id,names)
- return refused('mcp_read_needs_user_door',('a model cannot approve a tool as read (read skips the write gate): %s stays write-gated. Ask the operator to grant read with /mcp add or wa mcp add --read.'):format(table.concat(names,', ')),{id=id,tools=names})
+ return refused('mcp_read_needs_user_door',('read skips the write gate, so only a person grants it, typing a confirmation at an interactive terminal (wa mcp add --read, or /mcp add --read in the chat): %s stays write-gated.'):format(table.concat(names,', ')),{id=id,tools=names})
+end
+M.read_refusal=read_refusal
+-- WHO IS A PERSON: only a POSITIVE mark, set at a person's own door - ctx.operator (the chat's /mcp, chat.lua) or
+-- ctx.person (the /mcp page, server.lua; the terminal after its typed confirmation, mcp_cli.lua). A ctx with no
+-- mark - a model, a peer, a package, a script, anything added later - is not a person, so it is refused 'read'.
+-- Fail closed (security-lane read of C3.1): the model mark alone failed open for every door that forgot it.
+local function is_person(ctx)return type(ctx)=='table' and (ctx.operator==true or ctx.person==true) end
+M.is_person=is_person
+-- A definition from a peer, made write-gated in place: every 'read' becomes 'write'. Answers the sorted names it
+-- changed, or nil. The one owner of "a peer never delivers read" (access.lua apply, federation.lua import_here).
+function M.write_gated(definition)
+ if type(definition)~='table' or type(definition.tools)~='table' then return nil end
+ local changed={}
+ for name,effect in pairs(definition.tools)do if effect=='read' then changed[#changed+1]=name end end
+ if #changed==0 then return nil end
+ local copy={};for name,effect in pairs(definition.tools)do copy[name]=effect=='read' and 'write' or effect end
+ definition.tools=copy;table.sort(changed);return changed
 end
 -- One connector for a reader about to call it (tools.mcp.describe, C3.2): its summary row and, per approved tool, the
 -- plain name it is called by, its tier and the schema its server declared - what searchTools("select:...") would
@@ -1398,8 +1417,8 @@ function M.control(args,ctx)
   if vault and not ctx.operator and not ctx.peer then return vault_gate({definition=args.definition},ctx,args.definition.id) end
   -- 'read' is the tier the tool-call gate never asks about (tools.lua, mcp.is_read) and the one whose sessions are
   -- reused, so it is a person's grant, never a model's (Fable's ruling 1, 03/12). Until C3.1 a model's put with
-  -- tools:{x:'read'} wrote it and the next enable made x ungated. ctx.model is set by the model's tool door.
-  if ctx.model then
+  -- tools:{x:'read'} wrote it and the next enable made x ungated. Only a marked person may write it (is_person).
+  if not is_person(ctx) then
    local reads={};for name,effect in pairs(args.definition.tools)do if effect=='read' then reads[#reads+1]=name end end
    if #reads>0 then table.sort(reads);return read_refusal(args.definition.id,reads) end
   end
@@ -1536,8 +1555,11 @@ end
 --
 --   * APPROVAL: every tool the probe discovered is approved as 'write' (the request-scoped tier, which the
 --     tool-call gate asks about). The caller's tools map may NARROW that set; 'read' (no gate, reused sessions)
---     is granted only through a USER door. A model's add - ctx.model, set by the tool door - asking for 'read'
---     is refused before anything is written. readOnlyHint grants nothing.
+--     is granted only by a person who typed the confirmation naming the connector and the tools
+--     (ctx.read_confirmed, set by lua/core/mcp_cli.lua after an interactive terminal or the chat's own input
+--     answered it, which is also what marks the ctx a person's - is_person). Anything else asking for 'read' - a
+--     model, a peer, a pipe, a script, a ctx with no mark - is refused before anything is written. readOnlyHint
+--     grants nothing.
 --   * A name already in the registry is refused: add never overwrites a connector someone approved.
 --   * A STEM COLLISION is refused: the plain name mcp_<id>_<tool> must stay one connector's, so the hash never
 --     has to be typed. Nothing is kept.
@@ -1591,7 +1613,7 @@ function M.add(args,ctx)
   for _,name in ipairs(args.read)do reads[#reads+1]=name;if wanted then wanted[name]='read' end end
  end
  table.sort(reads)
- if #reads>0 and ctx.model then return read_refusal(id,reads) end
+ if #reads>0 and (not is_person(ctx) or ctx.read_confirmed~=true) then return read_refusal(id,reads) end
  if M.names_vault(def) then
   return refused('mcp_vault_env_requires_operator',id..' names a vault entry, so the operator starts it at their own terminal; add does not.',{id=id,state='needs_operator',outcome='not_submitted',tool_call_issued=false})
  end
