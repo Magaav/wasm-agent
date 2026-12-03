@@ -169,7 +169,12 @@ else
   say "warning: no previous Lua tree was kept ($INSTALL/lua-core.prev and $FROM/lua-core are both absent), so the tree beside this binary is whatever the last install put there - a binary older than its tree is not a rollback, and a fresh install is the only way to make the pair match"
 fi
 [ -x "$INSTALL/wa" ] || fail "rollback_does_not_run: $INSTALL/wa is not executable after the restore; the copy is still in $FROM" 5
-VERSION="$("$INSTALL/wa" --version 2>&1 | head -1)"
+# ASKED ABOUT *THIS* INSTALL, ALWAYS (03/12). `wa --version` composes its label from the record in
+# $WA_INSTALL_DIR (else $HOME/.local/bin, rust/wa-host/src/main.rs:492) - NOT from the binary's own
+# directory - so a rollback of another install (--install DIR, a snapshot, a second node on the same
+# machine) printed the DEFAULT install's pair. The question this line asks is "do these bytes run", so it
+# is asked with the environment that makes the answer about them.
+VERSION="$(WA_INSTALL_DIR="$INSTALL" "$INSTALL/wa" --version 2>&1 | head -1)"
 [ -n "$VERSION" ] || fail "rollback_does_not_run: $INSTALL/wa --version answered nothing; the copy is still in $FROM" 5
 
 # THE RECORD IS THE RESTORED BINARY'S OWN ANSWER. A rollback writes installed.txt by copying the older
@@ -204,6 +209,18 @@ if [ -f "$FROM/installed.txt" ]; then
 fi
 restored_commit="$(sed -n 's/^commit=//p' "$INSTALL/installed.txt" 2>/dev/null | head -1 | tr -d '[:space:]')"
 say "record: installed.txt now names the restored binary's own build (${restored_commit:-unknown})"
+# THE LABEL THE OPERATOR READS IS THE RESTORED BINARY'S, READ WHEN IT IS TRUE (03/12).
+#
+# MEASURED in the avell update rehearsal: `restored:` printed
+#   wasm-agent v0.1.3 . node-ae0cd0bcf51e . tree 7507789
+# for a binary that was 81611d2a - the names of the pair this rollback rolled AWAY from. `wa --version`
+# composes that line from the binary's build identity AND from the record beside it (installed.txt's
+# binary_release=/lua_tree=), and $VERSION was captured BEFORE the record was rewritten, so it named the
+# install being replaced. The liveness read above stays where it is (a binary that answers nothing at all is
+# a failure before the record is touched); the word reported here is taken again, after the record is the
+# restored pair's own.
+VERSION="$(WA_INSTALL_DIR="$INSTALL" "$INSTALL/wa" --version 2>&1 | head -1)"
+[ -n "$VERSION" ] || VERSION="an unlabelled build at $INSTALL/wa"
 case "$restored_commit" in
   ''|unknown)
     # A ROLLBACK CAN LEAVE A NODE NOTHING CAN IDENTIFY, AND THE NEXT INSTALL WILL REFUSE IT.

@@ -75,8 +75,19 @@ make_install() {
   ln "$SENTINEL_BIN" "$ins/rollback/wa-sentinel" 2>/dev/null || cp "$SENTINEL_BIN" "$ins/rollback/wa-sentinel" || return 1
   OLD_INPUTS="$(stage_tree "$WORK/old" "$ins/rollback/lua-core" "$OLD_COMMIT")" || return 1
   stage_tree "$WORK/new" "$ins/lua-core" "$NEW_COMMIT" >/dev/null || return 1
-  printf 'commit=%s\nvia=deploy.sh\n' "$OLD_COMMIT" > "$ins/rollback/installed.txt"
-  printf 'commit=%s\nvia=deploy.sh\n' "$NEW_COMMIT" > "$ins/installed.txt"
+  # The record a DEPLOY writes also names the release and the Lua tree, and `wa --version` prints them. That
+  # is what made the old `restored:` line name the pair the rollback rolled away from (03/12 rehearsal), so
+  # the fixture carries them.
+  {
+    printf 'commit=%s\n' "$OLD_COMMIT"
+    printf 'via=deploy.sh\nbinary_release=node-oldoldoldold
+lua_tree=%s\n' "${OLD_COMMIT:0:12}"
+  } > "$ins/rollback/installed.txt"
+  {
+    printf 'commit=%s\n' "$NEW_COMMIT"
+    printf 'via=deploy.sh\nbinary_release=node-newnewnewnew
+lua_tree=%s\n' "${NEW_COMMIT:0:12}"
+  } > "$ins/installed.txt"
 }
 
 INS="$WORK/install"
@@ -97,6 +108,22 @@ ok
 ok
 ls -d "$INS"/lua-core.rolled-back-* >/dev/null 2>&1 \
   || fail "the tree that was replaced was not kept aside (an operator could not roll forward)"
+ok
+
+# THE LINE THE OPERATOR READS NAMES THE RESTORED BUILD, NOT THE ONE THAT WAS ROLLED AWAY (03/12).
+# `restored:` is composed by `wa --version` from the binary and the record beside it, so a line captured
+# before the record was rewritten printed the replaced install's release and tree.
+RESTORED_LINE="$(echo "$OUT" | grep '^rollback-node: restored:' || true)"
+[ -n "$RESTORED_LINE" ] || fail "the rollback printed no 'restored:' line"
+ok
+echo "$RESTORED_LINE" | grep -q 'newnewnewnew' \
+  && fail "restored: names the release of the pair that was REPLACED: $RESTORED_LINE"
+ok
+echo "$RESTORED_LINE" | grep -q "tree ${NEW_COMMIT:0:12}" \
+  && fail "restored: names the Lua tree of the pair that was REPLACED: $RESTORED_LINE"
+ok
+echo "$RESTORED_LINE" | grep -q 'oldoldoldold' \
+  || fail "restored: does not name the restored pair's own release: $RESTORED_LINE"
 ok
 
 # The record is the RESTORED BINARY'S own answer, not a copy of the older claim.
