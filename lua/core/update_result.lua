@@ -104,6 +104,45 @@ function M.id_of(request)
   return id
 end
 
+-- ---- pruning: the directory does not grow forever (Fable 03/12) -------------------------------------------------
+-- A sidecar and its said-marker are evidence for a week, like the sentinel's settled records; then they go. Run by
+-- record(), so the only writer is also the only pruner, with bounded work: at most PRUNE_SCAN entries are read and
+-- PRUNE_MAX pairs removed per call. Age is the sidecar's started_at, else the marker's `at`; an entry that says
+-- neither is left alone (never a guess).
+M.KEEP_SECONDS = 7 * 86400
+M.PRUNE_SCAN = 128
+M.PRUNE_MAX = 32
+function M.prune(options)
+  local o = options or {}
+  local p = o.paths or M.paths(o)
+  if not host.list_dir or not host.remove_file then return 0 end
+  local listing = host.list_dir(p.asked)
+  if type(listing) == "string" then
+    local ok, decoded = pcall(json.decode, listing)
+    listing = ok and decoded or nil
+  end
+  local cutoff = (tonumber(o.now) or now()) - M.KEEP_SECONDS
+  local scanned, removed, seen = 0, 0, {}
+  for _, item in ipairs(type(listing) == "table" and (listing.entries or {}) or {}) do
+    if scanned >= M.PRUNE_SCAN or removed >= M.PRUNE_MAX then break end
+    local name = tostring(type(item) == "table" and item.name or item or "")
+    local id = name:match("^([%w%-]+)%.json$") or name:match("^([%w%-]+)%.said$")
+    if id and not seen[id] then
+      seen[id] = true
+      scanned = scanned + 1
+      local asked = decode(p.asked .. "/" .. id .. ".json")
+      local said = decode(p.asked .. "/" .. id .. ".said")
+      local at = (asked and number(asked.started_at)) or (said and number(said.at))
+      if at and at < cutoff then
+        pcall(host.remove_file, p.asked .. "/" .. id .. ".json")
+        pcall(host.remove_file, p.asked .. "/" .. id .. ".said")
+        removed = removed + 1
+      end
+    end
+  end
+  return removed
+end
+
 -- ---- the sidecar: written by the asking command ----------------------------------------------------------------
 -- `started_at` is the moment the command STARTED, which the caller took before anything else; `session` is the chat
 -- session that asked (/update), "" for a shell's `wa update`.
@@ -117,6 +156,7 @@ function M.record(options)
     from_commit = trim(o.from_commit), from_version = trim(o.from_version), surface = trim(o.surface),
   }
   local ok = host.write_file(p.asked .. "/" .. id .. ".json", json.encode(body))
+  pcall(M.prune, { paths = p })
   return ok == true and (p.asked .. "/" .. id .. ".json") or nil
 end
 

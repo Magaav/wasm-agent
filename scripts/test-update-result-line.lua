@@ -151,6 +151,19 @@ write(config .. "/sentinel/deploy-protocol/1800000011-jj/result.json", json.enco
 local line11 = follow("1800000011-jj")
 ok(line11 == "updated to v0.1.4 (" .. short_b .. ") in 0:10", "8c: no 'from X to X': " .. tostring(line11))
 
+-- 8d. update-asked/ does not grow forever: record() prunes pairs older than 7 days, keeps the rest
+local old = NOW - 8 * 86400
+write(data .. "/update-asked/1700000000-old.json", json.encode({ id = "1700000000-old", started_at = old }))
+write(data .. "/update-asked/1700000000-old.said", json.encode({ at = old + 60 }))
+write(data .. "/update-asked/1700000001-oldsaid.said", json.encode({ at = old }))
+write(data .. "/update-asked/1700000002-noage.json", json.encode({ id = "1700000002-noage" }))
+assert(result.record({ request = "1800000012-kk", started_at = NOW, session_id = "", paths = P }))
+local function present(name) return host.read_file(data .. "/update-asked/" .. name) ~= nil end
+ok(not present("1700000000-old.json") and not present("1700000000-old.said"), "8d: a pair older than 7 days is pruned on record()")
+ok(not present("1700000001-oldsaid.said"), "8d: an old said-marker with no sidecar is pruned")
+ok(present("1700000002-noage.json"), "8d: an entry with no age is left alone")
+ok(present("1800000012-kk.json") and present("1800000001-aa.said"), "8d: fresh sidecars and markers are kept")
+
 -- 9. the wiring
 local function src(path) return tostring(host.read_file(path) or "") end
 local init, chat_src, slash = src("lua/core/init.lua"), src("lua/core/chat.lua"), src("lua/core/update_slash.lua")
