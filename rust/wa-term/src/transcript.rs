@@ -3631,6 +3631,36 @@ mod tests {
             "and nothing drawn in the bar's name: {hidden:?}");
     }
 
+    /// A NARROW FRAME: the pin takes the content width and the bar its own column at every width
+    /// down to the last, so no row of the frame is wider than the frame - a row that overflows
+    /// wraps in the terminal and carries the track's glyph with it (the break the bar's absolute
+    /// write exists to prevent). The pin's own cut - the mark alone when there is no room for it and
+    /// a word - still happens first, and it is still inside the columns it was given.
+    #[test]
+    fn a_narrow_frame_keeps_the_pin_and_the_bar_inside_its_columns() {
+        for width in [2usize, 3, 5, 8, 12, 20] {
+            let mut t = two_turns();
+            t.scrollbar = Scrollbar::Auto;
+            let view = settled(&mut t, width, 10);
+            assert_eq!(view.len(), 10, "{width}: the region keeps its rows: {view:?}");
+            assert_eq!(t.text_width(width), width - 1, "{width}: the bar costs one column");
+            for (at, row) in view.iter().enumerate() {
+                assert_eq!(visible(row), width,
+                    "{width}: row {at} is exactly the frame's width, never a cell wider: {row:?}");
+            }
+            let pin = crate::selection::plain(&view[0]);
+            assert!(is_pin(&view[0]), "{width}: the request above the viewport is pinned: {view:?}");
+            let cells: Vec<char> = pin.chars().collect();
+            assert_eq!(cells.len(), width, "{width}: the pin's row too: {view:?}");
+            assert!(matches!(cells[width - 1], '\u{2502}' | '\u{2503}' | '\u{2588}'),
+                "{width}: the bar keeps the last column on the pin's row: {view:?}");
+            // What is left of the pin is inside the columns the bar left it: the band, cut words,
+            // or - when the frame is narrower than the mark - the mark alone.
+            let own = view[0].split(TRACK_COLOUR).next().expect("the pin's cells before the bar's");
+            assert_eq!(visible(own), width - 1, "{width}: not one cell of the pin past the content: {view:?}");
+        }
+    }
+
     #[test]
     fn the_notice_is_centred_on_its_row() {
         let mut t = plain(Transcript::default());
