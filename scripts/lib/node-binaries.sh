@@ -1362,3 +1362,21 @@ wa_node_shelf_note() { # <tag-or-empty> <head-sha>
   fi
   printf 'the newest published build is %s (its commit is not in this tree, so how far behind it is cannot be measured here)' "$tag"
 }
+
+# WHAT A LOCAL BINARY SOURCE IS CALLED IN THE RECORD (item 6, Fable 03/12 12:32Z).
+#
+# MEASURED in the avell update rehearsal: after an install from WA_DEPLOY_BINARY_SOURCE=<dir>, `wa --version`
+# and /health printed the DIRECTORY as the release - "wasm-agent v0.1.4 . v/var/tmp/node-7507789-rehearsed" -
+# because deploy.sh wrote binary_release=<the path>. A label is read by a person; a path is an address, and
+# one that stops existing as soon as the scratch directory is cleaned.
+#
+# The bytes' OWN build commit is the honest label, spelled the way every release tag is spelled
+# (`node-<sha12>`), so a local build and a published one read the same way and `display_label`
+# (rust/wa-host/src/build_info.rs) prints both as they are. The directory is not dropped: deploy.sh records
+# it as `binary_source_dir=`, which is the fact it actually is.
+wa_binary_release_label() { # <the staged binary's own build commit> -> a label, never a path
+  local commit="${1:-}"
+  case "$commit" in ''|unknown|*[!0-9a-f]*) printf 'unknown'; return 0 ;; esac
+  [ ${#commit} -ge 7 ] || { printf 'unknown'; return 0; }
+  printf 'node-%s' "${commit:0:12}"
+}

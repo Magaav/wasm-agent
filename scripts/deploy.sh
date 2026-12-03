@@ -1375,7 +1375,13 @@ BINARY_LINES
       if [ -n "${WA_DEPLOY_BINARY_SOURCE:-}" ]; then
         BINARY_PROVENANCE="prebuilt-source"
         BINARY_COMMIT="$(git rev-parse HEAD)"
-        BINARY_RELEASE="$WA_DEPLOY_BINARY_SOURCE"
+        # A LOCAL DIRECTORY IS WHERE THE BYTES CAME FROM, NOT WHAT THEY ARE CALLED (item 6, Fable 03/12 12:32Z).
+        # This used to write binary_release=<the path>, so `wa --version` and /health printed
+        # "wasm-agent v0.1.4 . v/var/tmp/node-7507789-rehearsed" - a scratch directory read as a release name,
+        # on a label a person reads. The label is set from the STAGED BINARY'S OWN COMMIT a few lines below
+        # (it is read there), and the directory is recorded as binary_source_dir=.
+        BINARY_RELEASE=""
+        BINARY_SOURCE_DIR="$WA_DEPLOY_BINARY_SOURCE"
         BINARY_SOURCE_COMMIT=""
       else
         BINARY_PROVENANCE="prebuilt-release"
@@ -1405,6 +1411,13 @@ BINARY_LINES
           fail "refused(build_commit_mismatch): the staged binary at $NEW reports commit ${STAGED_COMMIT:0:12} but this deploy took it for ${BINARY_EXPECT_COMMIT:0:12} (release ${BINARY_RELEASE:-unknown}) - the bytes are not the commit they were taken for (a stale cache entry, a mislabelled release, or a manifest whose source_commit is not the build's). Nothing has been replaced and nothing was recorded."
         fi
         [ "$STAGED_COMMIT" = unknown ] && note "the staged binary cannot report its own build; the record below will say binary_commit=unknown and why"
+        # WHAT A LOCAL SOURCE IS CALLED (item 6): the bytes' own build commit, never the directory. A staged
+        # binary that cannot name itself answers `unknown`, which is honest and is also what binary_commit=
+        # says beside it - a path is neither.
+        if [ -n "${BINARY_SOURCE_DIR:-}" ]; then
+          BINARY_RELEASE="$(wa_binary_release_label "${STAGED_COMMIT:-}")"
+          [ "$BINARY_RELEASE" = unknown ] || note "the bytes came from ${BINARY_SOURCE_DIR} and are a build of ${STAGED_COMMIT:0:12}: the record names that commit as the release and the directory as binary_source_dir"
+        fi
       fi
       # The supervisor comes from the SAME verified directory, and it must still be the bytes the manifest
       # pins. WHY (openclaw, 06/11, the first prebuilt deploy of 75ac2964): the node installed and the
@@ -2567,6 +2580,9 @@ record_installed() {
         "${BINARY_PROVENANCE:-prebuilt-release}" "$BINARY_RELEASE" "$binary_commit_said"
       [ -z "${BINARY_ID_WHY:-}" ] || printf 'binary_id_why=%s\n' "$BINARY_ID_WHY"
       printf 'binary_source_commit=%s\n' "$binary_commit_said"
+      # WHERE a local build came from, as what it is. Kept OUT of binary_release=, which a person reads as a
+      # version (`wa --version`, /health) and which a rollout compares between nodes.
+      [ -z "${BINARY_SOURCE_DIR:-}" ] || printf 'binary_source_dir=%s\n' "$BINARY_SOURCE_DIR"
       printf 'record_expected=%s\n' "$record_expected"
       [ -z "${record_id_why:-}" ] || printf 'record_id_why=%s\n' "$record_id_why"
     } >> "$record_tmp" || fail "node installed, but the binary source lines could not be written"
