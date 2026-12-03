@@ -1486,7 +1486,7 @@ if [ "$TARGET_DIR" = "$INSTALL_DIR" ] && [ -z "${WA_UPGRADE_PAIR_KEPT:-}" ]; the
     # back every part verify-install judges, and the skills are judged there.
     WA_ROLLBACK_CONFIG_DIR="${HOME_DIR:-}" wa_rollback_pair_keep "$INSTALL_DIR" "$kept_by" "${WA_UPGRADE_REPLACED_LUA_TREE:-}"; kept_rc=$?
     case "$kept_rc" in
-      0) say "kept the pair this install replaces in $INSTALL_DIR/rollback (replaced_by=$kept_by)" ;;
+      0) say "kept the pair this install replaces in $INSTALL_DIR/rollback (replaced_by=$kept_by)${WA_ROLLBACK_PAIR_UNVERIFIED:+ - kept UNVERIFIED, there was no pair to protect: $WA_ROLLBACK_PAIR_UNVERIFIED}" ;;
       3) : ;;  # a first install: nothing to keep, and that is not a failure
       # R7 ruling 2 (Fable 03/12): the kept pair is replaced only by a DIFFERENT, verified, previous install.
       6|7) say "kept pair untouched: ${WA_ROLLBACK_PAIR_WHY:-rc=$kept_rc}" ;;

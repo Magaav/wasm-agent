@@ -113,6 +113,7 @@ check '[ "$RC" = 0 ]' "the rollback after the redeploy ended rc=$RC"
 check 'grep -q "^commit=$OLD" "$INS/installed.txt"' "the rollback did not return to v0.1.3: $(head -1 "$INS/installed.txt")"
 check '[ "$(sha256sum < "$INS/wa" | awk "{print \$1}")" = "$OLD_WA" ]' "the rolled-back wa is not v0.1.3's bytes"
 check '[ "$(wa_lua_tree_digest_from_manifest "$INS/lua-core/manifest.txt" 2>/dev/null)" = "$OLD_TREE" ]' "the rolled-back tree is not v0.1.3's"
+check 'printf "%s\n" "$OUT" | grep -q "limit: .*scripts/ and the skills stay the newer commit"' "a rollback to an install with no parts record does not say its limit in its own output"
 # ROW-A-END
 
 # ---- R8: the rollback restored everything verify-install judges --------------------------------------------
@@ -169,6 +170,7 @@ check '[ -f "$INS/rollback/parts/install/scripts/deploy.sh" ] && [ -f "$INS/roll
 OUT="$(WA_INSTALL_DIR="$INS" WASM_AGENT_HOME="$WORK/home" bash scripts/rollback-node.sh --install "$INS" --no-restart 2>&1)"; RC=$?
 printf '%s\n' "$OUT" | sed 's/^/  rollback | /'
 check '[ "$RC" = 0 ]' "the rollback of $NEXT ended rc=$RC"
+check '! printf "%s\n" "$OUT" | grep -q "^rollback-node: limit:"' "a rollback whose pair kept its parts record claimed the pre-shipped.txt limit"
 check '[ "$(sha256sum < "$INS/scripts/deploy.sh" | awk "{print \$1}")" = "$NEW_DEPLOY" ]' "R8: scripts/deploy.sh is not the kept install's after the rollback"
 check '[ "$(sha256sum < "$CONFIG/skills/self-update/SKILL.md" | awk "{print \$1}")" = "$NEW_SKILL" ]' "R8: the skill is not the kept install's after the rollback"
 verify after-rollback2; RC=$?
@@ -195,6 +197,23 @@ rm -f "$WORK/systemd-run.log"; kill "$WATCH" 2>/dev/null
 deploy "$INS" "$NEXT" > "$WORK/update5.out" 2>&1
 OUT="$(WA_TEST_WATCH_PID=0 WA_INSTALL_DIR="$INS" bash scripts/rollback-node.sh --install "$INS" 2>&1)"
 check '[ ! -s "$WORK/systemd-run.log" ] && printf "%s" "$OUT" | grep -q "no sentinel is watching"' "R8: with no watcher, the rollback started or restarted one, or did not say so: $(cat "$WORK/systemd-run.log" 2>/dev/null) $OUT $(cat "$WORK/update5.out")"
+
+# ---- rc 7 NEVER LEAVES A NODE WITH NO PAIR (Fable 03/12): a first update from an install it cannot verify -------
+INS2="$WORK/install-unverified"; mkdir -p "$INS2"
+for p in $PROGRAMS; do program "$INS2/$p" "$p" "$OLD"; done
+printf 'via=upgrade.sh\n' > "$INS2/installed.txt"; tree_of "$INS2/lua-core" 42cf4aa92
+deploy "$INS2" "$NEW" > "$WORK/unverified.out" 2>&1
+sed 's/^/  unverified | /' "$WORK/unverified.out"
+check '[ -f "$INS2/rollback/wa" ] && grep -q "^unverified=" "$INS2/rollback/kept.txt"' "an unverified install with no pair yet was not kept (or not marked unverified): $(cat "$INS2/rollback/kept.txt" 2>/dev/null)"
+check 'grep -q "kept UNVERIFIED" "$WORK/unverified.out"' "upgrade.sh did not say the pair was kept unverified"
+OUT="$(WA_INSTALL_DIR="$INS2" bash scripts/rollback-node.sh --install "$INS2" --no-restart 2>&1)"; RC=$?
+printf '%s\n' "$OUT" | grep UNVERIFIED | sed 's/^/  unverified | /'
+check '[ "$RC" = 0 ] && printf "%s" "$OUT" | grep -q "kept UNVERIFIED.*this rollback returns to"' "--rollback of an unverified pair did not say what it returns to (rc=$RC): $OUT"
+# ...and once a pair exists, the next unverified install protects it (rc 7) instead of replacing it.
+PAIR2="$(pair_digest "$INS2")"
+printf 'via=upgrade.sh\n' > "$INS2/installed.txt"
+deploy "$INS2" "$NEXT" > "$WORK/unverified2.out" 2>&1
+check 'grep -q "kept pair untouched" "$WORK/unverified2.out" && [ "$(pair_digest "$INS2")" = "$PAIR2" ]' "an unverified install replaced an existing pair: $(cat "$WORK/unverified2.out")"
 
 [ "$failed" = 0 ] || { echo "FAIL test-rollback-keeps-its-pair: $failed of $((checks + failed)) checks failed" >&2; exit 1; }
 echo "rollback keeps its pair ok: $checks checks"

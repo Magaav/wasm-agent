@@ -134,6 +134,11 @@ else
   done
 fi
 say "restoring ${to:-the previous pair} from $FROM (replacing ${was:-the installed one}); reason: $REASON"
+# A PAIR KEPT UNVERIFIED IS SAID BEFORE IT IS RESTORED (Fable 03/12): the keeper keeps an install it could not verify
+# only when there was no pair at all to protect (scripts/lib/rollback-pair.sh, unverified=<why> in kept.txt), so the
+# operator reads what this rollback returns to, by its bytes, before the swap.
+KEPT_UNVERIFIED="$(sed -n 's/^unverified=//p' "$FROM/kept.txt" 2>/dev/null | head -1)"
+[ -z "$KEPT_UNVERIFIED" ] || say "warning: the kept pair was kept UNVERIFIED ($KEPT_UNVERIFIED): this rollback returns to ${to:-an install whose record named no commit}, wa sha256 $(sha256sum < "$FROM/wa" 2>/dev/null | cut -c1-12), whatever that build is"
 
 # WHICH UNIT RUNS THE NODE - DETECTED BEFORE ANYTHING IS STOPPED (item 1 of the node-ops round).
 #
@@ -225,6 +230,7 @@ done
 command -v wa_config_dir >/dev/null 2>&1 && CONFIG_DIR="$(wa_config_dir 2>/dev/null)"
 [ -n "$CONFIG_DIR" ] || CONFIG_DIR="${WASM_AGENT_HOME:-$HOME}/.wasm-agent"
 PARTS_RESTORED=0
+PARTS_LIMIT=""
 if [ -f "$FROM/shipped.txt" ]; then
   while read -r part_sha part_scope part_rel part_extra; do
     case "$part_sha" in commit|programs_commit|parts_from|note|absent|other|'') continue ;; esac
@@ -244,6 +250,12 @@ if [ -f "$FROM/shipped.txt" ]; then
   cp -p "$FROM/shipped.txt" "$INSTALL/.shipped.txt.rollback" && mv -f "$INSTALL/.shipped.txt.rollback" "$INSTALL/shipped.txt" \
     || fail "rollback_parts_failed: could not put the kept parts record $FROM/shipped.txt in place; the programs and the tree are restored" 4
   say "restored the parts record of the kept install (shipped.txt names $(sed -n 's/^commit //p' "$INSTALL/shipped.txt" | head -1 | cut -c1-12)) and $PARTS_RESTORED kept part(s) it lists"
+  # THE LIMIT OF A PAIR KEPT FROM AN INSTALL WITH NO PARTS RECORD (Fable 03/12): the keeper wrote a record of only
+  # what the pair holds (parts_from kept:<commit>), so this rollback could not put back scripts/ or the skills.
+  if grep -q '^parts_from kept:' "$FROM/shipped.txt" 2>/dev/null; then
+    PARTS_LIMIT="limit: the install this pair was kept from had no parts record (shipped.txt) of its own, so only the programs and the Lua tree went back; scripts/ and the skills stay the newer commit's (${was:-the install rolled away from}) until the next install"
+    say "$PARTS_LIMIT"
+  fi
 elif [ -f "$INSTALL/shipped.txt" ]; then
   shipped_aside="$INSTALL/shipped.txt.rolled-back-$(date -u +%Y%m%dT%H%M%SZ)"
   [ ! -e "$shipped_aside" ] || shipped_aside="$shipped_aside-$$"
@@ -442,6 +454,7 @@ fi
 # the last line says exactly what was proven: 'rollback ok' only when the serving process executes the
 # restored binary AND the tree beside it is the restored tree, both by identity; otherwise
 # 'rollback_unverified' with every unproven half named.
+[ -z "$PARTS_LIMIT" ] || say "$PARTS_LIMIT"
 if [ -n "$BINARY_VERIFIED" ] && [ -n "$LUA_VERIFIED" ]; then
   say "rollback ok (binary and Lua tree both verified: serving pid $BINARY_VERIFIED executes $INSTALL/wa, and lua-core is $LUA_VERIFIED)"
 else

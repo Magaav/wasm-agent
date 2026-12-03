@@ -47,6 +47,7 @@ WA_ROLLBACK_PAIR_LIB_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &&
 #   * an install it cannot verify (rc 7): installed.txt names no commit, or names a sha256 that is not the bytes of wa.
 # Either way the kept pair is left exactly as it is, and WA_ROLLBACK_PAIR_WHY says why, for the caller to print.
 WA_ROLLBACK_PAIR_WHY=""
+WA_ROLLBACK_PAIR_UNVERIFIED=""
 _wa_rollback_same_commit() { # <a> <b> -> 0 when both are hex commits of 7+ and one is a prefix of the other
   local a="${1:-}" b="${2:-}"
   case "$a" in ''|*[!0-9a-fA-F]*) return 1 ;; esac
@@ -56,25 +57,36 @@ _wa_rollback_same_commit() { # <a> <b> -> 0 when both are hex commits of 7+ and 
   case "$b" in "$a"*) return 0 ;; esac
   return 1
 }
+# AN UNVERIFIED INSTALL NEVER LEAVES A NODE WITH NO PAIR (Fable 03/12, review of R7 ruling 2). rc 7 means "an EXISTING
+# pair was protected from an install the keeper cannot verify". When rollback/ holds no pair at all (a node's first
+# update), refusing would leave nothing to roll back to, so the install is kept anyway and the record says so:
+# WA_ROLLBACK_PAIR_UNVERIFIED carries the reason into kept.txt (unverified=<why>), and scripts/rollback-node.sh says
+# what it is returning to before it does.
+_wa_rollback_unverified() { # <install> <why> -> 7 an existing pair is protected; 0 no pair yet: keep, marked unverified
+  if [ -f "$1/rollback/wa" ]; then
+    WA_ROLLBACK_PAIR_WHY="the install being replaced is not verified: $2, so the kept pair is left as it is"
+    return 7
+  fi
+  WA_ROLLBACK_PAIR_UNVERIFIED="$2"
+  WA_ROLLBACK_PAIR_WHY="the install being replaced is not verified ($2), and no pair is kept yet: it is kept anyway, marked unverified in rollback/kept.txt"
+  return 0
+}
 wa_rollback_pair_replaceable() { # <install dir> <commit being installed> -> 0 replaceable; 6 same commit; 7 not verified
   local install="${1:?install}" commit="${2:-}" have have_sha got_sha
-  WA_ROLLBACK_PAIR_WHY=""
+  WA_ROLLBACK_PAIR_WHY=""; WA_ROLLBACK_PAIR_UNVERIFIED=""
   have="$(sed -n 's/^commit=//p' "$install/installed.txt" 2>/dev/null | head -1 | tr -d '[:space:]')"
   case "$have" in
     ''|unknown|*[!0-9a-fA-F]*)
-      WA_ROLLBACK_PAIR_WHY="the install being replaced is not verified: $install/installed.txt names no commit (${have:-no record}), so the kept pair is left as it is"
-      return 7 ;;
+      _wa_rollback_unverified "$install" "$install/installed.txt names no commit (${have:-no record})"; return $? ;;
   esac
   if [ ${#have} -lt 7 ]; then
-    WA_ROLLBACK_PAIR_WHY="the install being replaced is not verified: installed.txt names '$have', not a commit, so the kept pair is left as it is"
-    return 7
+    _wa_rollback_unverified "$install" "installed.txt names '$have', not a commit"; return $?
   fi
   have_sha="$(sed -n 's/^sha256=//p' "$install/installed.txt" 2>/dev/null | head -1 | tr -d '[:space:]')"
   if [ -n "$have_sha" ]; then
     got_sha="$(sha256sum < "$install/wa" 2>/dev/null | awk '{print $1}')"
     if [ "$got_sha" != "$have_sha" ]; then
-      WA_ROLLBACK_PAIR_WHY="the install being replaced is not verified: installed.txt names wa sha256 ${have_sha:0:12} but $install/wa is ${got_sha:0:12}, so the kept pair is left as it is"
-      return 7
+      _wa_rollback_unverified "$install" "installed.txt names wa sha256 ${have_sha:0:12} but $install/wa is ${got_sha:0:12}"; return $?
     fi
   fi
   if _wa_rollback_same_commit "$have" "$commit"; then
@@ -201,6 +213,7 @@ wa_rollback_pair_keep() { # <install dir> <commit being installed> [<tree being 
     wa_rollback_kept_lines "$commit"
     printf 'programs=%s\n' "$(for keep in $WA_SHIPPED_PROGRAMS; do [ -f "$dir/$keep" ] && printf '%s ' "$keep"; done | sed 's/ $//')"
     [ -z "$inputs" ] || printf 'lua_tree=%s\nlua_inputs=%s\n' "$(basename "$tree")" "$inputs"
+    [ -z "${WA_ROLLBACK_PAIR_UNVERIFIED:-}" ] || printf 'unverified=%s\n' "$(printf '%s' "$WA_ROLLBACK_PAIR_UNVERIFIED" | tr '\n' ' ')"
   } > "$dir/kept.txt" 2>/dev/null || return 5  # a pair with no record of what it is was not kept (Fable 20:10Z)
   return 0
 }
