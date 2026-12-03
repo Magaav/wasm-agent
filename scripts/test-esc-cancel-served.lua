@@ -4,7 +4,7 @@
 -- the wire and what the node really answers are only as true as the stub (its first stub answered {ok=true}
 -- bare, the real host.http answers {status, body}, and every real stop was reported to the reader as a
 -- failure). This row closes that seam with a REAL node on a NON-default port: a scratch 'wa serve' (its own
--- WASM_AGENT_HOME under the tree's .wa-scratch, free ports, a provider fixture that never answers), a served
+-- WASM_AGENT_HOME under the row's own scratch, free ports, a provider fixture that never answers), a served
 -- run that stays running, and then the very call the CLI's Esc makes (lua/core/chat.lua attach ->
 -- turn_tail.cancel_on_interrupt -> turn_tail.cancel), with the real host.http and the port picked the way
 -- chat.lua picks it (WASM_AGENT_PORT). Verdicts: the reader is told "asked the node to stop this turn", and
@@ -52,8 +52,16 @@ if not (node_port and client_port and mock_port) then
   return
 end
 
--- The scratch tree: under THIS tree's .wa-scratch (gitignored), never ~/.wasm-agent.
-local root = lua_root .. "/.wa-scratch/esc-cancel-served-" .. tostring(os.time()) .. "-" .. tostring(math.random(100000, 999999))
+-- The scratch tree: under the scratch the RUNNER gave this row (its own WASM_AGENT_HOME - fast.sh's env contract,
+-- "every row gets its own scratch WASM_AGENT_HOME" - else TMPDIR), never derived from the Lua root: under main
+-- health the tree itself is ~/.wasm-agent/main-health/tree, so a root built from it sat inside the operator store.
+local scratch_base = host.getenv("WASM_AGENT_HOME") or ""
+if scratch_base == "" then scratch_base = host.getenv("TMPDIR") or "" end
+if scratch_base == "" then
+  print("SKIP esc-cancel-served: the runner gave this row no scratch (WASM_AGENT_HOME, TMPDIR)")
+  return
+end
+local root = scratch_base:gsub("/+$", "") .. "/esc-cancel-served-" .. tostring(os.time()) .. "-" .. tostring(math.random(100000, 999999))
 local home = root .. "/home"
 ok(sh("mkdir -p " .. q(home)) == 0, "the scratch home exists: " .. home)
 ok(home:find("/.wasm-agent", 1, true) == nil, "and it is not inside an operator store")
