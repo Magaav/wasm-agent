@@ -1482,6 +1482,10 @@ if command -v node >/dev/null 2>&1; then
   # prove merges the main a branch would land on into the branch, runs the ship check in the WORKER tree, records
   # the proof for that tree or hands a red back with its rounds; the landing then merges and pushes only.
   check landing-queue-prove node scripts/test-landing-queue-prove.mjs
+  # A MODEL-FREE OWNER SEAT (mission model-free-seat, 03/12): `landing-queue.mjs seat --owner orchestrator:<uuid>` holds
+  # the seat as a plain process; land and prove accept it while it lives, and refuse it by name once it is killed,
+  # stale, or claimed twice.
+  check landing-queue-seat node scripts/test-landing-queue-seat.mjs
   # EVERY PROOF LEAVES A RECORD (mission every-proof-leaves-a-record, 02/12): the one line a prove writes when it ends -
   # green, red, or died (written by the next reader that finds the started record with no end) - the unwritable record
   # path that changes no verdict, Fable's rule that a row this branch's own diff touches is never "already red on main",
