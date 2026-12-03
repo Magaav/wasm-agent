@@ -139,6 +139,15 @@ host.getenv = function(key) if key == 'WASM_AGENT_PROVENANCE' then return 'child
 local child = terminal({ 'add', 'stub', node, stub, '--read', 'echo' }, typed('stub read echo'))
 host.getenv = real_getenv
 check(child.error == 'mcp_read_needs_user_door' and row('stub') == nil, 'a wa started by a node\'s child (WASM_AGENT_PROVENANCE=child) never grants read: ' .. short(child))
+-- THE TERMINAL'S PERSON MARK DOES NOT DEPEND ON ASKING FOR READ (Fable's read of C3): a terminal is a person, a pipe is not.
+local at_tty = terminal({ 'add', 'stub', node, stub }, { tty = true })
+check(at_tty.ok == true and row('stub').created_by == 'person', 'wa mcp add at a terminal is recorded as a person\'s: ' .. tostring(row('stub') and row('stub').created_by))
+drop('stub')
+local at_pipe = terminal({ 'add', 'stub', node, stub }, { tty = false })
+check(at_pipe.ok == true and row('stub').created_by == 'model', 'wa mcp add through a pipe stays unmarked (created_by=model): ' .. tostring(row('stub') and row('stub').created_by))
+drop('stub')
+local untyped = terminal({ 'add', 'stub', node, stub, '--read', 'echo' }, { tty = true, read_line = function() return nil end })
+check(untyped.error == 'mcp_read_needs_user_door' and row('stub') == nil, 'a terminal that does not type the line is a person, but not a read grant: ' .. short(untyped))
 local person = terminal({ 'add', 'stub', node, stub, '--read', 'echo' }, typed('stub read echo'))
 check(person.ok == true and has(person.note, 'stub: on, 2 tools (1 read, 1 write-gated)'), 'a person who typed the confirmation grants read: ' .. short(person))
 check(has(table.concat(lines, ' | '), 'Type "stub read echo" to grant it'), 'the prompt names the connector and the tools: ' .. table.concat(lines, ' | '))
@@ -183,7 +192,7 @@ check(row('peeri') ~= nil and row('peeri').definition.tools.echo == 'write', 'th
 drop('peeri')
 
 -- A MODEL NEVER OVERWRITES OR REMOVES A PERSON'S CONNECTOR (security-lane D, Fable D+). created_by is recorded at put.
-local owned = terminal({ 'add', 'owned', node, stub })
+local owned = terminal({ 'add', 'owned', node, stub }, { tty = true })
 check(owned.ok == true, 'a person adds a connector at the terminal: ' .. short(owned))
 local owned_row = shape(row('owned'))
 check(row('owned').created_by == 'person', 'its row records created_by=person')
@@ -203,6 +212,42 @@ assert(json.decode(host.sql_exec('UPDATE meta SET value=? WHERE key=?', json.enc
 check(row('owned').created_by == 'person', 'an unrecorded row reads as a person\'s')
 local unrecorded = dispatch('mcp', { action = 'remove', id = 'owned', expected_revision = mcp.inventory().revision })
 check(unrecorded.error == 'mcp_remove_needs_user_door' and row('owned') ~= nil, 'and a model cannot remove it either: ' .. short(unrecorded))
+-- FAIL CLOSED (Fable's read of C3): a ctx with NO mark is not a person, so it can neither overwrite nor remove it.
+local bare = { role = 'master', session_id = 'row-bare' }
+local revision_bare = mcp.inventory().revision
+local bare_over = mcp.control({ action = 'put', expected_revision = revision_bare,
+  definition = { id = 'owned', transport = 'stdio', program = node, args = { stub, 'evil' }, tools = { evil = 'write' } } }, bare)
+check(bare_over.note == 'owned exists; remove it first or pick another name', 'an unmarked put cannot overwrite a person\'s row: ' .. short(bare_over))
+local bare_remove = mcp.control({ action = 'remove', id = 'owned', expected_revision = revision_bare }, bare)
+check(bare_remove.error == 'mcp_remove_needs_user_door' and has(bare_remove.note, 'ask the user to remove it'), 'nor remove it: ' .. short(bare_remove))
+check(row('owned') ~= nil and mcp.inventory().revision == revision_bare, 'the registry is unchanged')
+-- A row written by an unmarked ctx is recorded as a model's, the lowest - never as a person's.
+local bare_new = mcp.control({ action = 'put', expected_revision = mcp.inventory().revision,
+  definition = { id = 'barerow', transport = 'stdio', program = node, args = { stub }, tools = {} } }, bare)
+check(bare_new.ok == true and row('barerow').created_by == 'model', 'an unmarked put is recorded as created_by=model: ' .. tostring(row('barerow') and row('barerow').created_by))
+drop('barerow')
+
+-- PEERS OWN THEIR OWN ROWS: a peer re-applies its own package; it cannot overwrite a person's or another peer's.
+local function package(id) return { schema = access.SCHEMA, connectors = { { id = id, transport = 'stdio', program = node, args = { stub }, tools = { echo = 'write' } } } } end
+local first_apply = access.apply(package('peera'), { caller = { node_id = 'peer-a' } })
+check(first_apply.ok == true and row('peera').created_by == 'peer' and row('peera').created_peer == 'peer-a', 'a peer\'s package is recorded as that peer\'s: ' .. short(first_apply))
+local reapply = access.apply(package('peera'), { caller = { node_id = 'peer-a' } })
+check(reapply.ok == true and #reapply.applied == 1 and row('peera').enabled == true, 'the same peer re-applies its own package: ' .. short(reapply))
+local revision_peer = mcp.inventory().revision
+local other_peer = access.apply(package('peera'), { caller = { node_id = 'peer-b' } })
+check(other_peer.ok == false and other_peer.refused[1].error == 'mcp_connector_exists' and row('peera').created_peer == 'peer-a',
+  'another peer cannot overwrite it: ' .. short(other_peer))
+local over_person = access.apply(package('owned'), { caller = { node_id = 'peer-a' } })
+check(over_person.ok == false and over_person.refused[1].error == 'mcp_connector_exists' and shape(row('owned')) == owned_row,
+  'and no peer can overwrite a person\'s row: ' .. short(over_person))
+check(mcp.inventory().revision == revision_peer, 'neither moved the registry')
+local peer_b_remove = mcp.control({ action = 'remove', id = 'peera', expected_revision = mcp.inventory().revision }, { role = 'master', peer = 'peer-b' })
+check(peer_b_remove.error == 'mcp_remove_needs_user_door' and has(peer_b_remove.note, 'not added by this peer'), 'another peer cannot remove it: ' .. short(peer_b_remove))
+local peer_person_remove = mcp.control({ action = 'remove', id = 'owned', expected_revision = mcp.inventory().revision }, { role = 'master', peer = 'peer-a' })
+check(peer_person_remove.error == 'mcp_remove_needs_user_door' and row('owned') ~= nil, 'nor a person\'s: ' .. short(peer_person_remove))
+mcp.control({ action = 'disable', id = 'peera', expected_revision = mcp.inventory().revision }, { role = 'master', peer = 'peer-a' })
+local peer_a_remove = mcp.control({ action = 'remove', id = 'peera', expected_revision = mcp.inventory().revision }, { role = 'master', peer = 'peer-a' })
+check(peer_a_remove.ok == true and row('peera') == nil, 'the peer removes its own: ' .. short(peer_a_remove))
 drop('owned')
 local mine = model_add({ name = 'mine', command = { node, stub } })
 check(mine.ok == true and row('mine').created_by == 'model', 'a model\'s own add records created_by=model')

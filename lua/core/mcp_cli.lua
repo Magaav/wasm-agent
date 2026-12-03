@@ -99,9 +99,9 @@ function M.add(words, ctx, emit, confirm)
   local door = {}
   for key, value in pairs(ctx or {}) do door[key] = value end
   door.model = nil
-  -- The person mark (mcp.is_person) is given HERE and only after a confirmation the person typed: a terminal add
-  -- with no read needs none, and a pipe never gets one. The chat's ctx already carries operator=true.
-  if granted == 'typed' then door.person = true; door.read_confirmed = true end
+  -- The person mark comes with the ctx (the chat's operator=true; the terminal's person=true when stdin is a terminal,
+  -- run_cli). read_confirmed is given HERE and only after the line the person typed.
+  if granted == 'typed' then door.read_confirmed = true end
   local answer = dofile('lua/core/mcp_command.lua').add(door, args)
   for _, line in ipairs(add_lines(answer)) do emit(line) end
   return answer
@@ -421,8 +421,10 @@ function M.run_cli(argv, opts)
   if verb == 'add' then
     local words = {}
     for index = 2, #argv do words[#words + 1] = tostring(argv[index]) end
-    -- The terminal answers a read grant only when stdin IS a terminal (host.isatty): a pipe, a heredoc or a
-    -- model's shell gets the owner's refusal. `opts.tty`/`opts.read_line` are the test seam for the same door.
+    -- THE TERMINAL IS A PERSON when stdin IS a terminal (host.isatty) and this wa was not started by a node's child:
+    -- that is the person mark (mcp.is_person, so the row is recorded as a person's), and the only place a read grant
+    -- can be typed. A pipe, a heredoc or a model's shell stays unmarked: its rows are recorded as a model's and it
+    -- is refused read. `opts.tty`/`opts.read_line` are the test seam for the same door.
     local tty = opts.tty
     if tty == nil then tty = type(host) == 'table' and type(host.isatty) == 'function' and host.isatty('stdin') == true end
     -- A wa started by a node's own child process (an agent's shell) is never the person, terminal or not.
@@ -432,7 +434,8 @@ function M.run_cli(argv, opts)
       emit('  ' .. prompt)
       return read_line()
     end or nil
-    local answer = M.add(words, opts.ctx or { role = 'master', user_id = 'cli' }, emit, confirm)
+    local ctx = opts.ctx or { role = 'master', user_id = 'cli', person = tty or nil }
+    local answer = M.add(words, ctx, emit, confirm)
     if answer.ok ~= true then answer.exit = answer.error == 'mcp_add_usage' and 2 or 1 end
     return answer
   end

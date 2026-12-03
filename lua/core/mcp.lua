@@ -1335,7 +1335,7 @@ function M.inventory()
    probe=probe,probe_stale=row.probe_stale,last_call=last_call,session_mode='read-reuse/write-request',observed_status=observed,
    vault_approved=(M.names_vault(row.definition) and (row.vault_approved==true or nil)) or nil,
    -- Who created it ('model' or 'person'; no record is a person's): what a model's remove is decided on.
-   created_by=row.created_by=='model' and 'model' or 'person',
+   created_by=M.creator(row),created_peer=M.creator(row)=='peer' and row.created_peer or nil,
    -- The reason a connector is not connected and the next step (M.reason), and when the last probe ran.
    reason=(not M.whatsapp_family(id)) and M.reason(row) or nil,probe_at=row.probe_at}
  end
@@ -1380,6 +1380,29 @@ local function is_person(ctx)return type(ctx)=='table' and (ctx.operator==true o
 M.is_person=is_person
 -- The one sentence for a name that is taken, at add and at a model's put (Fable's ruling 4, exact words).
 local function exists_refusal(id)return refused('mcp_connector_exists',tostring(id)..' exists; remove it first or pick another name',{id=id}) end
+-- WHO CREATED A ROW, from POSITIVE marks only (Fable's read of C3, same inversion as is_person): 'person' when
+-- is_person(ctx), 'peer' when ctx.peer names one (its id kept in created_peer), else 'model' - the lowest, so a door
+-- that forgets its mark is recorded as a model, never as a person. A row with no record predates this and is a
+-- person's.
+local function creator_of(ctx)
+ if is_person(ctx) then return 'person',nil end
+ if type(ctx)=='table' and ctx.peer~=nil and ctx.peer~=false and tostring(ctx.peer)~='' then return 'peer',tostring(ctx.peer) end
+ return 'model',nil
+end
+function M.creator(row)
+ if type(row)~='table' or row.created_by==nil then return 'person' end
+ if row.created_by=='peer' or row.created_by=='model' then return row.created_by end
+ return 'person'
+end
+-- May this ctx overwrite or remove this row? A person any row; a peer only a row that same peer created; anything
+-- else only a row a model created. Overwrite and remove share it: remove + add is the overwrite by another road.
+local function may_replace(ctx,row)
+ local who,peer=creator_of(ctx)
+ local owner=M.creator(row)
+ if who=='person' then return true end
+ if who=='peer' then return owner=='peer' and row.created_peer==peer end
+ return owner=='model'
+end
 -- A definition from a peer, made write-gated in place: every 'read' becomes 'write'. Answers the sorted names it
 -- changed, or nil. The one owner of "a peer never delivers read" (access.lua apply, federation.lua import_here).
 function M.write_gated(definition)
@@ -1426,28 +1449,31 @@ function M.control(args,ctx)
    local reads={};for name,effect in pairs(args.definition.tools)do if effect=='read' then reads[#reads+1]=name end end
    if #reads>0 then table.sort(reads);return read_refusal(args.definition.id,reads) end
   end
-  -- A MODEL NEVER OVERWRITES A CONNECTOR (security-lane read, D): a put on an existing id replaced the whole row, so
-  -- a person's approvals and probe were one put away from a model's definition. It is refused with add's sentence.
-  if ctx.model and store.servers[args.definition.id] then return exists_refusal(args.definition.id) end
+  -- NOBODY OVERWRITES A ROW IT MAY NOT REPLACE (security-lane read D; Fable: fail closed): a put on an existing id
+  -- replaces the whole row. A person may; a peer only its own row; anything else only a model's row. Otherwise it
+  -- is refused with add's sentence.
+  local existing=store.servers[args.definition.id]
+  if existing and not may_replace(ctx,existing) then return exists_refusal(args.definition.id) end
   return mutate(raw,function(current)
    local old=current.servers[args.definition.id]
    -- Inert either way: even the operator's own definition carries no approval until the operator starts it
    -- (/mcp <id> probe, then on), so a registry written by an older binary - or by a peer's import - cannot
    -- become a launch path by itself.
-   -- created_by: who wrote this row - 'model' through the model's tool door, 'person' otherwise. A row with no
-   -- record is a person's. remove reads it: a model removes only what a model created (Fable, D+).
+   -- created_by: who wrote this row (creator_of: person, peer with created_peer, else model). put and remove read it.
+   local who,peer=creator_of(ctx)
    current.servers[args.definition.id]={definition=args.definition,enabled=false,vault_approved=false,revision=(old and old.revision or 0)+1,
-    created_by=ctx.model and 'model' or 'person'}
+    created_by=who,created_peer=peer}
    return {ok=true,id=args.definition.id,enabled=false,vault_env=vault or nil,
     note=(vault and ('names a vault entry: inert until the operator approves it (/mcp '..args.definition.id..' probe, then on)') or nil)}
   end)
  end
  local row=store.servers[args.id];if not row then return fail('unknown_mcp_server') end
  if action=='remove' then
-  -- A MODEL REMOVES ONLY WHAT A MODEL CREATED (Fable, D+): otherwise remove + add is the overwrite by another road.
-  -- Checked first, so the model reads why and nothing about the row moves.
-  if ctx.model and row.created_by~='model' then
-   return refused('mcp_remove_needs_user_door',tostring(args.id)..' was not added by a model, so a model cannot remove it: ask the user to remove it (/mcp or wa mcp).',{id=args.id})
+  -- REMOVE FOLLOWS THE SAME OWNERSHIP AS OVERWRITE (Fable D+, fail closed): a person any row, a peer its own, anything
+  -- else only a model's. Checked first, so the caller reads why and nothing about the row moves.
+  if not may_replace(ctx,row) then
+   local by=creator_of(ctx)=='peer' and 'was not added by this peer, so it cannot remove it' or 'was not added by a model, so a model cannot remove it'
+   return refused('mcp_remove_needs_user_door',tostring(args.id)..' '..by..': ask the user to remove it (/mcp or wa mcp).',{id=args.id})
   end
   -- Removal is the one action that leaves nothing to inspect, so it refuses an enabled connector:
   -- turn it off first, which is already durable and visible, and then drop the dead definition.
