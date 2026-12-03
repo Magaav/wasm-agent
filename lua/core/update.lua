@@ -266,6 +266,17 @@ function M.up_to_date(options)
 end
 
 
+-- WHICH BRANCH THE RUNTIME TREE IS ON PURPOSE: the one it TRACKS (its upstream, `main` for origin/main), never
+-- its folder name. The folder rule ("wasm-agent" means main, any other folder names its own branch) refused avell
+-- as installed (03/12 rehearsal): its runtime tree is /home/victor/wasm-agent/checkout, on main, so every
+-- `wa update` asked for a branch called `checkout` and stopped at runtime_branch_mismatch. A tree with no
+-- upstream is held to `main`, the only branch a deploy installs.
+function M.tracked_branch(tree)
+  local upstream = trim(git(slashes(tree), "rev-parse --symbolic-full-name " .. quote("@{upstream}")) or "")
+  local name = upstream:match("^refs/remotes/[^/]+/(.+)$") or upstream:match("^refs/heads/(.+)$")
+  return (name and name ~= "") and name or "main"
+end
+
 -- Bring the node-owned worktree to the source the deploy gate will build. `/update` used to queue
 -- a deploy from whichever branch happened to be checked out; the gate then refused it after the
 -- user had already been told it was queued. Only an explicit `/update` runs this, and only on a
@@ -1041,9 +1052,7 @@ function M.run(options)
   local blocked = M.preconditions(facts)
   if blocked then return decorate(blocked, facts) end
   if facts.tree and (facts.dirty or 0) == 0 and not options.skip_source_sync then
-    local name = facts.tree:match("([^/]+)$") or ""
-    local expected = name == "wasm-agent" and "main" or name
-    local synced = M.sync_source(facts.tree, expected)
+    local synced = M.sync_source(facts.tree, M.tracked_branch(facts.tree))
     if not synced.ok then
       local reason = synced.error == "runtime_branch_not_integrated"
         and "integrate this worktree's commits into main, then ask again"
