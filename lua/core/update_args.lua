@@ -97,7 +97,43 @@ function M.parse(argv)
     end
     i = i + 1
   end
+  -- FLAGS THAT CANNOT GO TOGETHER REFUSE BY NAME, the same law as an unknown flag (C1 read fix 3, Fable 03/12):
+  -- a word the command would otherwise drop is a decision taken for the operator. `--reason` is read only by
+  -- the rollback branch (lua/core/init.lua), so on any other local form it was silently thrown away; and a
+  -- rollback is not a check, a follow or a detach - `--rollback --check` used to run the rollback and ignore
+  -- the check, the opposite of what a person adding --check means.
+  if M.has(argv, "--reason") then
+    if not out.rollback then
+      return M.conflict("--reason", "--reason is recorded with a rollback only (`wa update --rollback --reason <text>`); this node's update writes its own reason")
+    end
+    local value = out.values["--reason"]
+    if type(value) ~= "string" or value == "" or value:sub(1, 2) == "--" then
+      return M.conflict("--reason", "--reason needs the text after it (`wa update --rollback --reason <text>`)")
+    end
+  end
+  if out.rollback then
+    for _, other in ipairs({ "--check", "--follow", "--detach" }) do
+      if out[M.LOCAL[other]] then
+        return M.conflict("--rollback " .. other, "--rollback puts back the kept pair and cannot be combined with " .. other ..
+          "; run `wa update " .. other .. "` on its own")
+      end
+    end
+  end
   return out
+end
+
+-- <argv> <word> -> true when the word is in argv after `update`.
+function M.has(argv, word)
+  for i = 2, #(argv or {}) do if argv[i] == word then return true end end
+  return false
+end
+
+-- A combination this command refuses: the same shape as an unknown flag (exit 2, the usage, the words named).
+function M.conflict(words, why)
+  local lines = { "wa update: " .. words .. " cannot be used that way, so nothing was read, written or queued." }
+  for _, line in ipairs(M.usage()) do lines[#lines + 1] = "  " .. line end
+  lines[#lines + 1] = "  " .. why
+  return { ok = false, status = "flag_conflict", error = "flag_conflict", flag = words, lines = lines }
 end
 
 return M

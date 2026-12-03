@@ -44,6 +44,26 @@ ok(args_mod.ELSEWHERE["--rollback"] == nil, "--rollback is not also listed as so
 local accepted = args_mod.parse({ "update", "--accept", "abc" })
 ok(accepted.ok == true and accepted.flag == nil, "--accept (a real flag with a value) is not refused")
 ok(args_mod.parse({ "update", "nonsense" }).ok == false, "a bare word on the local form is refused")
+-- FLAG COMBINATIONS REFUSE BY NAME (C1 read fix 3, Fable 03/12): the same law as an unknown flag.
+local reasoned = args_mod.parse({ "update", "--rollback", "--reason", "bad install" })
+ok(reasoned.ok == true and reasoned.values["--reason"] == "bad install", "--rollback --reason <text> is accepted and carries the text")
+local combos = {
+  { { "update", "--reason", "why" }, "--reason" },
+  { { "update", "--check", "--reason", "why" }, "--reason" },
+  { { "update", "--rollback", "--reason" }, "--reason" },
+  { { "update", "--rollback", "--reason", "--check" }, "--reason" },
+  { { "update", "--rollback", "--check" }, "--rollback --check" },
+  { { "update", "--check", "--rollback" }, "--rollback --check" },
+  { { "update", "--rollback", "--follow" }, "--rollback --follow" },
+  { { "update", "--rollback", "--detach" }, "--rollback --detach" },
+}
+for _, case in ipairs(combos) do
+  local label = table.concat(case[1], " ", 2)
+  parsed = args_mod.parse(case[1])
+  ok(parsed.ok == false and parsed.status == "flag_conflict", "`wa update " .. label .. "` is refused, not run")
+  ok(parsed.flag == case[2], "`wa update " .. label .. "` names " .. case[2] .. " (got " .. tostring(parsed.flag) .. ")")
+  ok(table.concat(parsed.lines or {}, "\n"):find("nothing was read, written or queued", 1, true) ~= nil, "`wa update " .. label .. "` says nothing was done")
+end
 
 -- ---- the process ----------------------------------------------------------------------------------
 local home = host.getenv("WASM_AGENT_HOME")
@@ -79,10 +99,13 @@ else
   -- Only words this command must REFUSE here. `--rollback` is a real flag now and the process answers it with a
   -- rollback (scripts/test-update-rollback.lua proves what it does); what this row still checks about it is the
   -- parse above: accepted, marked, and never treated as a deploy.
-  for _, word in ipairs({ "--bogus", "--tree" }) do
+  -- { the words typed, the words the refusal must name }
+  for _, case in ipairs({ { "--bogus", "--bogus" }, { "--tree", "--tree" }, { "--reason why", "--reason" },
+                          { "--rollback --check", "--rollback --check" }, { "--rollback --detach", "--rollback --detach" } }) do
+    local word, named = case[1], case[2]
     local result, text = run("update " .. word)
     ok(tonumber(result.code) == 2, "`wa update " .. word .. "` exits 2 (got " .. tostring(result.code) .. ")")
-    ok(text:find(word, 1, true) ~= nil, "`wa update " .. word .. "` names the flag in its refusal")
+    ok(text:find(named, 1, true) ~= nil, "`wa update " .. word .. "` names " .. named .. " in its refusal")
     ok(text:find("nothing was read, written or queued", 1, true) ~= nil, "`wa update " .. word .. "` says nothing was done")
   end
   ok(requests() == before, "no deploy request was written by a refused flag (" .. before .. " before, " .. requests() .. " after)")
