@@ -126,5 +126,14 @@ local again = command.probe({ role = 'master' }, 'exits', {})
 check(again.error ~= 'mcp_store_revision_changed', '/mcp <key> probe is not refused by the registry\'s revision check: ' .. json.encode(again):sub(1, 300))
 check(has(again.note, 'row: config missing') and has(again.note, 'next:'), 'and its refusal is the same sentence the list shows: ' .. tostring(again.note))
 
+-- ---------------------------------------------------------------- 5. a put meets the probe's workspace gate
+-- A put PROBES at creation, so in a session whose workspace is required it is refused exactly as a probe is
+-- (security-lane read 03/12: on main a probe was refused there and a put was not; creation would have launched one).
+local bound = { session_workspace = function() return { required = true, state = 'allocated', worktree = '/nonexistent' } end }
+local probe_bound = tools.dispatch(bound, 'mcp', { action = 'probe', id = 'exits' }, 'master', ctx) or {}
+local put_bound = tools.dispatch(bound, 'mcp', { action = 'put', definition = { id = 'bound-put', transport = 'stdio', program = node, args = { stub }, tools = { echo = 'read' } }, expected_revision = mcp.inventory().revision }, 'master', ctx) or {}
+check(probe_bound.error == 'workspace_execution_context_unsupported', 'a probe in a required-workspace session is refused: ' .. tostring(probe_bound.error))
+check(put_bound.error == probe_bound.error, 'and a put there is refused the same way, before it creates or probes: ' .. tostring(put_bound.error))
+
 if failed > 0 then print(string.format('mcp-creation-reason FAILED %d of %d checks', failed, checks)); os.exit(1) end
 print(string.format('mcp-creation-reason ok (%d checks)', checks))
