@@ -1401,17 +1401,7 @@ BINARY_LINES
       if command -v wa_build_info >/dev/null 2>&1; then
         STAGED_INFO="$(wa_build_info "$NEW")" || STAGED_INFO=""
         STAGED_COMMIT="$(wa_build_field "$STAGED_INFO" commit 2>/dev/null)"
-      # TWO IDS ARE THE SAME COMMIT WHEN ONE IS A PREFIX OF THE OTHER, and the comparison must not
-      # depend on a helper this context may not have loaded (2026-12-03: the row that drives this block
-      # sourced deploy.sh without that library, `wa_same_commit` was not found, `! missing` is TRUE, and
-      # the deploy refused two identical ids as different - the refusal said so with the same 12 chars
-      # twice). The test below answers the question itself, in one line, with no dependency.
-      deploy_same_commit() {
-        [ "${1:-}" = "${2:-}" ] && return 0
-        [ -n "${1:-}" ] && [ -n "${2:-}" ] || return 1
-        [ "${2:0:${#1}}" = "$1" ] || [ "${1:0:${#2}}" = "$2" ]
-      }
-        if [ -n "$STAGED_COMMIT" ] && [ "$STAGED_COMMIT" != unknown ] && ! deploy_same_commit "$STAGED_COMMIT" "$BINARY_EXPECT_COMMIT"; then
+        if [ -n "$STAGED_COMMIT" ] && [ "$STAGED_COMMIT" != unknown ] && ! wa_same_commit "$STAGED_COMMIT" "$BINARY_EXPECT_COMMIT"; then
           fail "refused(build_commit_mismatch): the staged binary at $NEW reports commit ${STAGED_COMMIT:0:12} but this deploy took it for ${BINARY_EXPECT_COMMIT:0:12} (release ${BINARY_RELEASE:-unknown}) - the bytes are not the commit they were taken for (a stale cache entry, a mislabelled release, or a manifest whose source_commit is not the build's). Nothing has been replaced and nothing was recorded."
         fi
         [ "$STAGED_COMMIT" = unknown ] && note "the staged binary cannot report its own build; the record below will say binary_commit=unknown and why"
