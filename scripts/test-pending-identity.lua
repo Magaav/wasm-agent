@@ -96,4 +96,16 @@ assert(tok_settled ~= nil and tok_settled.command == tok_mark, "the later settle
 assert(not json.encode(r6):find("TOKEN-LOCAL-4242", 1, true), "the token reached the later settled note")
 print("PASS F the handle, the pending note and the later settled note show the mark, never the token: " .. tok_mark)
 
+-- G. a STOPPED handle's note (the cancel receipt and its record) shows the redactor's mark and never the token
+-- (remote-waiting-costs-no-turns, stop-notes delta). The token is assembled at run time, so the script source does not carry it.
+local stop_mark = redact_mod.text(": 'Authorization: Bearer TOKEN-STOP-1313'; sleep 30")
+local r7 = run([==[const T = ['TOKEN','STOP','1313'].join('-');
+ const h = await tools.bash({command: ": 'Authorization: Bearer " + T + "'; sleep 30", wait_s: 5});
+ const c = cancel(h.op);
+ return {state: h.state, cancel: c};]==])
+local text7 = json.encode(r7)
+assert(not text7:find("TOKEN-STOP-1313", 1, true), "the token reached a stopped handle's note: " .. text7:sub(1, 300))
+assert(text7:find(stop_mark, 1, true) ~= nil, "the stopped handle's note does not carry the mark: " .. text7:sub(1, 300))
+print("PASS G a stopped handle's note carries the mark, never the token: " .. stop_mark)
+
 print('PASS E every row handle was settled by its own await; none left running')

@@ -1157,8 +1157,8 @@ local function stop_clock()
   return tonumber(host.monotonic_ms and host.monotonic_ms() or 0) or 0
 end
 local function stop_command(record)
-  local text = type(record.command) == "string" and record.command or nil
-  if text == nil and type(record.watch) == "table" then text = record.watch.command end
+  local text = M.identity_command(record.command)
+  if text == nil and type(record.watch) == "table" then text = M.identity_command(record.watch.command) end
   if type(text) ~= "string" or text == "" then return nil end
   text = text:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
   if #text > M.STOP_COMMAND_MAX then text = text:sub(1, M.STOP_COMMAND_MAX - 1) .. "…" end
@@ -1215,7 +1215,7 @@ stop_work = function(dispatch, opts, record, state)
     -- never a sentence that says `op` twice (`still running: op op-...`), which is what the reader got.
     -- THE RECORD'S OWN COMMAND, never the watch's (28/11): `watch.command` is a display string, and using it here
     -- produced `still running: op op-<id>`. When the record has none, its op id names it once.
-    local named = type(record.command) == "string" and record.command ~= "" and record.command or nil
+    local named = M.identity_command(record.command)
     note = "still running: " .. tostring(named or record.op) .. span
       .. " (op " .. tostring(record.op) .. where
       .. "), left alone because it was started detached (wait_s:0, or the operation tool)"
@@ -1406,7 +1406,7 @@ end
 -- WHICH command it is (its first line, cut at 80 bytes), WHEN it started (UTC) and WHERE it runs (the node).
 -- The record holds all three; nothing else builds them.
 local IDENTITY_LINE_BYTES = 80
-local function identity_command(text)
+function M.identity_command(text)
   if type(text) ~= "string" or text == "" then return nil end
   local line = redact.text(text:match("([^\n]*)") or "")
   if #line > IDENTITY_LINE_BYTES then line = line:sub(1, IDENTITY_LINE_BYTES) .. "..." end
@@ -1418,7 +1418,7 @@ local function identity_started(epoch)
   return os.date("!%Y-%m-%dT%H:%M:%SZ", math.floor(seconds))
 end
 function M.identity(record)
-  return { command = identity_command(record.command), started_at = identity_started(record.started_at), node = record.node }
+  return { command = M.identity_command(record.command), started_at = identity_started(record.started_at), node = record.node }
 end
 
 local function next_step(record)
@@ -1909,7 +1909,7 @@ function M.native_open(scope, tool, params, detached)
   index.ops[id] = record
   index.count = open_count(index)
   M.save(scope, index)
-  return { scope = scope, id = id, started = record.started, command = record.command, detached = record.detached }
+  return { scope = scope, id = id, started = record.started, command = M.identity_command(record.command), detached = record.detached }
 end
 
 -- CLOSED FROM THE UNWIND, not from the tool call (measured 27/11: a stop tears the tool call down and neither the
@@ -1937,14 +1937,14 @@ function M.close_open_native(scope, dispatch, note, tool)
       -- this call actually runs, so the sentence can name the work (`still running: sleep 30 (op ...)`) even
       -- when the record was registered without one. A failed read changes nothing: the op id still names it.
       local named = nil
-      if type(record.command) == "string" and record.command ~= "" then named = record.command
+      if type(record.command) == "string" and record.command ~= "" then named = M.identity_command(record.command)
       elseif dispatch ~= nil and type(record.op) == "string" then
         local ok_read, observed = pcall(snapshot, dispatch, record.op)
         if ok_read and type(observed) == "table" and type(observed.command) == "string"
-            and observed.command ~= "" then named = observed.command end
+            and observed.command ~= "" then named = M.identity_command(observed.command) end
       end
       local name = named or tostring(record.op)
-      record.stop = { command = record.command, after_s = now_seconds() - (record.started or now_seconds()),
+      record.stop = { command = M.identity_command(record.command), after_s = now_seconds() - (record.started or now_seconds()),
         detached = true, confirmed = nil, signal = nil, survivors = nil,
         note = "still running: " .. tostring(name) .. " (op " .. tostring(record.op)
           .. "), left alone because it was started detached" }
@@ -1960,7 +1960,7 @@ function M.close_open_native(scope, dispatch, note, tool)
       -- the record at the kill (spec.stop_record), and a reader merges them on demand. The stop line needs the
       -- count and the id, and nothing else here may cost the reader a millisecond.
       local signal, facts = nil, nil
-      record.stop = { command = record.command, after_s = now_seconds() - (record.started or now_seconds()),
+      record.stop = { command = M.identity_command(record.command), after_s = now_seconds() - (record.started or now_seconds()),
         detached = record.detached == true, note = note,
         confirmed = (record.detached == true) and nil or true,
         signal = (record.detached == true) and nil or signal,
@@ -1971,9 +1971,9 @@ function M.close_open_native(scope, dispatch, note, tool)
       -- wrong work twice: a settled-looking `echo warm` record carried the `sleep 30` sentence, and the count said
       -- "stopped 2" for one command. Each closed record now says its own tool and its own id.
       if record.detached == true then
-        record.stop.note = 'still running: ' .. tostring(record.command) .. ' (op ' .. tostring(record.op) .. ')'
+        record.stop.note = 'still running: ' .. tostring(M.identity_command(record.command)) .. ' (op ' .. tostring(record.op) .. ')'
       else
-        record.stop.note = 'stopped: ' .. tostring(record.command)
+        record.stop.note = 'stopped: ' .. tostring(M.identity_command(record.command))
       end
       closed = closed + 1
       last_note = record.stop.note
@@ -2025,7 +2025,7 @@ function M.native_settle(handle, dispatch, outcome)
     -- survived) are read from the store by whoever wants them.
     local head
     if record.detached then
-      head = "still running: " .. tostring(record.command) .. " (op " .. tostring(record.op)
+      head = "still running: " .. tostring(M.identity_command(record.command)) .. " (op " .. tostring(record.op)
         .. "), left alone because it was started detached"
       signal = nil   -- nothing was signalled for it; saying otherwise is the lie the row checks for
     else
@@ -2038,7 +2038,7 @@ function M.native_settle(handle, dispatch, outcome)
       note = head .. " (it did not end on the stop, so its group was killed after the "
         .. tostring(grace or M.STOP_CONFIRM_MS) .. " ms grace)"
     end
-    record.stop = { command = record.command, after_s = after, detached = record.detached == true,
+    record.stop = { command = M.identity_command(record.command), after_s = after, detached = record.detached == true,
       note = note, confirmed = (record.detached and nil) or true, signal = signal, survivors = survivors }
     record.state = record.detached and "running" or "cancelled"
     M.save(handle.scope, index)
