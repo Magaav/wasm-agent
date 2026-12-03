@@ -584,6 +584,12 @@ record_install() {
     if [ -n "$COVER_COMMIT" ]; then
       printf 'binary_source_commit=%s\n' "$COVER_COMMIT"
     fi
+    # THE BYTES' OWN COMMIT, when the record names another one (GATE 1, 03/12): a reused build is restamped above, and
+    # the commit its bytes were built from is the second truth - the field deploy.sh's record already uses for it
+    # (binary_commit=), which verify-install holds against the parts manifest's programs_commit.
+    if [ -n "${REUSED_BUILD_STAMP:-}" ] && [ "$REUSED_BUILD_STAMP" != "$commit" ]; then
+      printf 'binary_commit=%s\n' "$REUSED_BUILD_STAMP"
+    fi
     if [ -n "${UPGRADE_ANCESTRY_OVERRIDE:-}" ]; then
       printf 'ancestry_override=%s\nancestry_override_by=%s\nancestry_override_at=%s\n' \
         "$(printf '%s' "$UPGRADE_ANCESTRY_OVERRIDE" | tr '\r\n' '  ')" "$(id -un 2>/dev/null || echo unknown)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -902,10 +908,19 @@ install_parts() {
   # owner of what this commit's install contains (amend A, 15:46Z: a keep-list built from the declared set alone
   # deleted the programs, the UI and the Lua tree on the second upgrade). A rename that still fails writes the
   # TRUTH: the program's commit, and every part whose bytes are another commit's, named.
-  local _parts_out="" _commit="${COMMIT:-}" _prev_rels=""
+  local _parts_out="" _commit="${COMMIT:-}" _prev_rels="" _programs=""
   [ -n "$SHIPPED_LIB" ] || return 0
   [ -n "$UPGRADE_PARTS_DIR" ] || return 0
-  [ -n "$_commit" ] || _commit="$(wa_build_info "$INSTALL_DIR/${EXE:-wa}" 2>/dev/null | sed -n 's/^commit=//p' | head -1 | tr -d '[:space:]')"
+  # THE PARTS ARE NAMED AFTER THE PARTS (GATE 1, Fable 03/12). This took the PROGRAM's build stamp, so a staged-tree
+  # node given a release binary of an earlier commit (same compiled inputs, a reused build restamped above) had its
+  # tree-at-e449e58a parts recorded as 896df's, and verify-install read installed.txt (commit=e449e58a) against a
+  # manifest naming 896df: "the parts and the record name one commit" FAIL on a clean update (avell rehearsal 2, G2).
+  # The commit of the parts is the one the check above PROVED (UPGRADE_PARTS_COMMIT, equal to the restamped
+  # binary commit); the program's own stamp is the second truth and is written beside it as programs_commit.
+  _programs="$(wa_build_info "$INSTALL_DIR/${EXE:-wa}" 2>/dev/null | sed -n 's/^commit=//p' | head -1 | tr -d '[:space:]')"
+  case "$_programs" in unknown) _programs="" ;; esac
+  [ -n "$_commit" ] || _commit="${UPGRADE_PARTS_COMMIT:-}"
+  [ -n "$_commit" ] || _commit="$_programs"
   [ -n "$_commit" ] || _commit="${SOURCE_COMMIT:-unknown}"
   # WHAT THE INSTALL HELD BEFORE THIS RUN, captured before a single rename: the removal set is this minus the new
   # manifest, and it is read from the manifest, never from a list of declared files.
@@ -917,13 +932,13 @@ install_parts() {
     else
       printf '%s\n' "$_parts_out" | sed 's/^/deploy: /'
       say "node upgraded, but a part could not be renamed into place, so this install is NOT one commit"
-      WA_SHIPPED_TRUTH=1 wa_shipped_manifest_write "$UPGRADE_PARTS_DIR" "$INSTALL_DIR" "$HOME_DIR" "$_commit" "$SHIPPED_NODE" "$UPGRADE_PARTS_UI" >/dev/null 2>&1 || true
+      WA_SHIPPED_TRUTH=1 wa_shipped_manifest_write "$UPGRADE_PARTS_DIR" "$INSTALL_DIR" "$HOME_DIR" "$_commit" "$SHIPPED_NODE" "$UPGRADE_PARTS_UI" "$UPGRADE_PARTS_DIR" "$_programs" >/dev/null 2>&1 || true
       cleanup_stage
       rm -f "$_prev_rels"
       return 1
     fi
   fi
-  if ! _parts_out="$(wa_shipped_manifest_write "$UPGRADE_PARTS_DIR" "$INSTALL_DIR" "$HOME_DIR" "$_commit" "$SHIPPED_NODE" "$UPGRADE_PARTS_UI" 2>&1)"; then
+  if ! _parts_out="$(wa_shipped_manifest_write "$UPGRADE_PARTS_DIR" "$INSTALL_DIR" "$HOME_DIR" "$_commit" "$SHIPPED_NODE" "$UPGRADE_PARTS_UI" "$UPGRADE_PARTS_DIR" "$_programs" 2>&1)"; then
     say "node upgraded, but the parts recorded are not the ones $_commit declares, so the install is NOT one commit: $_parts_out"
     cleanup_stage
     rm -f "$_prev_rels"

@@ -693,7 +693,7 @@ elseif command == "watch" then
   -- is the dispatch only, and it is next to `call` because it is the same signed peer path.
   local code = dofile("lua/core/session_watch.lua").cli(args)
   if code then os.exit(code) end
-elseif command == "session" and (args[2] == "park" or args[2] == "release" or args[2] == "status") then
+elseif command == "session" and (args[2] == "park" or args[2] == "release" or args[2] == "status" or args[2] == "end") then
   -- Park a session's schedule, release it, or read which sessions are parked (22/11: a session whose
   -- mission was stopped kept working, because nothing in this program knew the session was parked).
   -- The body is the module's; this is the dispatch only, beside `session start` because it is the same

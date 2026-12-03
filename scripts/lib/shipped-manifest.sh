@@ -50,6 +50,15 @@ wa_shipped_commit() {
   sed -n 's/^commit //p' "$(wa_shipped_manifest_path "${1:?install}")" 2>/dev/null | head -1 | tr -d '[:space:]'
 }
 
+# <install> -> the commit the PROGRAMS were built from, when it is not the commit of the parts, or nothing (GATE 1,
+# Fable 03/12). A staged-tree node can take a release binary built from an earlier commit with the same compiled
+# inputs (scripts/lib/node-binaries.sh wa_node_cover_key) while its scripts and Lua are this tree's: the manifest then
+# tells both truths, the way `wa --version` does ("node-896df3244557 · tree e449e58a") - `commit` is the parts', and
+# `programs_commit` is the programs'. Absent when the two are one commit.
+wa_shipped_programs_commit() {
+  sed -n 's/^programs_commit //p' "$(wa_shipped_manifest_path "${1:?install}")" 2>/dev/null | head -1 | tr -d '[:space:]'
+}
+
 # <install> -> how the parts got there: a directory, `kept:<commit>`, or nothing when there is no manifest.
 wa_shipped_parts_from() {
   sed -n 's/^parts_from //p' "$(wa_shipped_manifest_path "${1:?install}")" 2>/dev/null | head -1
@@ -272,19 +281,22 @@ wa_shipped_retire_parts() { # <install> <previous-rels-file>
   return 0
 }
 
-# <parts-tree> <install> <config> <commit> <node-bin> [ui-files] [<parts_from override>]
+# <parts-tree> <install> <config> <commit> <node-bin> [ui-files] [<parts_from override>] [<programs commit>]
+# <commit> is the commit OF THE PARTS (what installed.txt commit= names); <programs commit>, when given and different,
+# is written as `programs_commit` - the second truth of a staged-tree node running a release binary.
 # Writes <install>/shipped.txt from what the INSTALL holds now. Digests are read back from the install, never from
 # the source: a manifest recording the source's bytes would certify the drift it exists to catch. A declared part
 # that is not there refuses (rc 1) UNLESS WA_SHIPPED_TRUTH=1, when it is recorded as `other` with the digest that
 # is actually installed - the truth after a rename failed (amend 2), which verify-install then names.
 wa_shipped_manifest_write() {
   local parts="${1:?parts tree}" install="${2:?install}" config="${3:?config}" commit="${4:?commit}"
-  local nodebin="${5:-node}" ui_files="${6:-}" from="${7:-$parts}"
+  local nodebin="${5:-node}" ui_files="${6:-}" from="${7:-$parts}" programs="${8:-}"
   local tmp manifest rel scope sha missing=0 ui truth="${WA_SHIPPED_TRUTH:-0}"
   manifest="$(wa_shipped_manifest_path "$install")"
   tmp="$manifest.new.$$"
   {
     printf 'commit %s\n' "$commit"
+    [ -n "$programs" ] && [ "$programs" != "$commit" ] && printf 'programs_commit %s\n' "$programs"
     printf 'parts_from %s\n' "$from"
     while IFS=$'\t' read -r rel scope; do
       [ -n "$rel" ] || continue
@@ -331,7 +343,7 @@ wa_shipped_manifest_verify() { # <install> <config>
     return 1
   fi
   while read -r sha scope rel extra; do
-    case "$sha" in commit|parts_from|note|'') continue ;; esac
+    case "$sha" in commit|programs_commit|parts_from|note|'') continue ;; esac
     case "$scope" in install|config) ;; *) continue ;; esac
     [ -n "$rel" ] || continue
     case "$sha" in
@@ -359,6 +371,25 @@ wa_shipped_manifest_verify() { # <install> <config>
   [ "$bad" -eq 0 ] || return 1
   printf 'ok %s\n' "$(grep -cE '^([0-9a-f]{64}|absent|other) ' "$manifest")"
   return 0
+}
+
+# <install> <config> <scope> <rel> -> THE ONE PART AN INSTALLER JUST REPLACED, re-read into the manifest (GATE 1, 03/12).
+# scripts/deploy.sh installs the supervisor (wa-sentinel) AFTER upgrade.sh wrote this manifest - on purpose: a sentinel
+# rebuilt ahead of a node that rolled back would supervise the wrong node - so the manifest named the PREVIOUS
+# sentinel's digest and verify-install read the new bytes as "changed" (avell rehearsal 2, run C). The installer that
+# placed the bytes says so here, through the same reader the writer uses: the line for <scope> <rel> is replaced by the
+# digest of what the install holds now (appended when the manifest did not list it - a first sentinel). Exit 1 when
+# there is no manifest or the part is not on disk; nothing else in the manifest is touched.
+wa_shipped_part_reread() { # <install> <config> <scope> <rel>
+  local install="${1:?install}" config="${2:?config}" scope="${3:?scope}" rel="${4:?rel}" manifest sha tmp
+  manifest="$(wa_shipped_manifest_path "$install")"
+  [ -f "$manifest" ] || return 1
+  case "$scope" in config) sha="$(_wa_shipped_digest "$config/$rel")" ;; *) sha="$(_wa_shipped_digest "$install/$rel")" ;; esac
+  [ -n "$sha" ] || return 1
+  tmp="$manifest.reread.$$"
+  { awk -v s="$scope" -v r="$rel" '!(NF >= 3 && $2 == s && $3 == r && ((length($1) == 64 && $1 !~ /[^0-9a-f]/) || $1 == "absent" || $1 == "other"))' "$manifest" \
+      && printf '%s %s %s\n' "$sha" "$scope" "$rel"; } > "$tmp" 2>/dev/null \
+    && mv -f "$tmp" "$manifest" || { rm -f "$tmp"; return 1; }
 }
 
 _wa_shipped_digest() { [ -f "${1:-}" ] && sha256sum < "$1" 2>/dev/null | awk '{print $1}' || true; }

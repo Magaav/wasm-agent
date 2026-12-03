@@ -11,7 +11,7 @@ export function canonical(value){if(Array.isArray(value))return '['+value.map(ca
 export const schemaHash=tools=>createHash('sha256').update(canonical(tools.map(t=>({name:t.name,inputSchema:t.inputSchema})).sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0))).digest('hex');
 function fail(message){throw Error(message);}
 function object(v){return !!v&&typeof v==='object'&&!Array.isArray(v);}
-function references(refs){const result=Object.create(null);for(const [key,name]of Object.entries(refs||{})){if(typeof name!=='string'||!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name))fail('invalid_environment_reference');if(process.env[name]===undefined)fail('missing_environment_reference');result[key]=process.env[name];}return result;}
+function references(refs){const result=Object.create(null);for(const [key,name]of Object.entries(refs||{})){if(typeof name!=='string'||!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name))fail('invalid_environment_reference');if(process.env[name]===undefined)throw Object.assign(Error('missing_environment_reference'),{cause_text:'missing:'+name});result[key]=process.env[name];}return result;}
 function environment(refs){const env={};for(const [k,v]of Object.entries(process.env))if(/^(PATH|PATHEXT|SYSTEMROOT|WINDIR|SYSTEMDRIVE|COMSPEC|TEMP|TMP|LANG|LC_ALL|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|XDG_DATA_HOME|WASM_AGENT_PROVENANCE|WASM_AGENT_RUN_ID|WASM_AGENT_SESSION_ID|WA_RUN_ID|WA_SESSION_ID)$/i.test(k))env[k]=v;return {...env,...references(refs)};}
 function secretPolicy(server){
  const refs={...references(server.env),...references(server.headers)},names=new Set(server.secret_env||[]),values=[];
@@ -87,7 +87,11 @@ async function http(server,signal,stats){
  const consume=chunk=>{received+=chunk.length;if(received>MAX_BYTES)fail('mcp_exchange_too_large');};
  async function post(message){
   const headers={...credentials,'Content-Type':'application/json',Accept:'application/json, text/event-stream',...(session?{'Mcp-Session-Id':session}:{}),...(version?{'MCP-Protocol-Version':version}:{})};
-  const response=await fetch(server.url,{method:'POST',redirect:'error',headers,body:JSON.stringify(message),signal});
+  // WHY a connection failed, kept (03/12): undici answers every refused, unresolved or TLS-broken connection with
+  // the same 'fetch failed' and puts the reason in error.cause, so the row could only say "not reachable". The
+  // code stays the same; `cause_text` carries the system's own words (ECONNREFUSED 127.0.0.1:8080, ENOTFOUND host).
+  let response;try{response=await fetch(server.url,{method:'POST',redirect:'error',headers,body:JSON.stringify(message),signal});}
+  catch(error){if(signal.aborted)throw error;const c=error?.cause;throw Object.assign(Error(String(error?.message||error)),{cause_text:c?[c.code,c.address&&c.port?c.address+':'+c.port:(c.hostname||''),c.code?'':String(c.message||c)].filter(Boolean).join(' '):undefined});}
   if(!response.ok)fail('mcp_http_'+response.status);
   const supplied=response.headers.get('mcp-session-id');if(supplied!==null){if(!supplied||! /^[\x21-\x7e]+$/.test(supplied))fail('invalid_mcp_session_id');if(session&&supplied!==session)fail('mcp_session_changed');session=supplied;}
   if(!('id'in message)){if(response.status!==202)fail('mcp_notification_not_accepted');return;}
@@ -154,7 +158,7 @@ export async function openMCP(server){
    // ANY JSON-RPC error reply is the server answering (it parsed the call and refused it), so nothing is in
    // doubt and the session stays usable; only a lost reply (timeout, transport) is uncertain (14/11 replay:
    // -32002 'IMAP account default is not configured' wedged the mailbox for two minutes).
-   }catch(error){const rejected=rpc_rejection(error.rpc_error)||!!error.rpc_error;if((issued&&!rejected)||controller.signal.aborted)poisoned=true;return credentials.redact({ok:false,error:String(error.message||error),rpc_error:error.rpc_error,phase,tool_call_issued:issued&&!rejected,outcome:(issued&&!rejected)?'unknown':'not_submitted'});}
+   }catch(error){const rejected=rpc_rejection(error.rpc_error)||!!error.rpc_error;if((issued&&!rejected)||controller.signal.aborted)poisoned=true;return credentials.redact({ok:false,error:String(error.message||error),cause:error.cause_text,rpc_error:error.rpc_error,phase,tool_call_issued:issued&&!rejected,outcome:(issued&&!rejected)?'unknown':'not_submitted'});}
    finally{clearTimeout(timer);busy=false;}
   },
   async close(){poisoned=true;timer=setTimeout(()=>controller.abort(),3000);try{await transport.close();}finally{clearTimeout(timer);}},
@@ -200,7 +204,7 @@ export async function requestMCP(input){
   const unsupported_content_types=[...new Set(result.content.filter(item=>!object(item)||item.type!=='text').map(item=>item?.type||'invalid'))];
   answer={ok:result.isError!==true,result,...metadata,tool_call_issued:true,...(unsupported_content_types.length?{unsupported_content_types,content_delivery:'raw evidence only; no image/resource materialization'}:{})};
   }
- }catch(error){const rejected=rpc_rejection(error.rpc_error);answer={ok:false,error:String(error.message||error),rpc_error:error.rpc_error,phase,tool_call_issued:issued&&!rejected,outcome:(issued&&!rejected)?'unknown':'not_submitted'};}
+ }catch(error){const rejected=rpc_rejection(error.rpc_error);answer={ok:false,error:String(error.message||error),cause:error.cause_text,rpc_error:error.rpc_error,phase,tool_call_issued:issued&&!rejected,outcome:(issued&&!rejected)?'unknown':'not_submitted'};}
  finally{if(transport)try{await transport.close();}catch(error){answer={...answer,ok:false,error:'mcp_cleanup_failed:'+String(error.message||error),tool_call_issued:issued,outcome:issued?'unknown':'not_submitted'};}clearTimeout(timer);}
  if(answer.ok===false&&stats.stderr)answer.server_stderr_tail=stats.stderr;
  if(stats.server_exit_code!==undefined)answer.server_exit_code=stats.server_exit_code;

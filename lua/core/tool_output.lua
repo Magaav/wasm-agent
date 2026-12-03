@@ -189,9 +189,9 @@ function M.is_script(name) return SCRIPT_NAMES[name] == true end
 -- note, `pending: <what> <the key's own JSON>`, so M.parse_view reads the value back exactly as the key held
 -- it. Measured note sizes: pending_backgrounded median 56 B (max 161), pending_settled median 171 B
 -- (p90 335, max 3,601) - so a note set over NOTE_BYTES keeps the JSON form rather than dropping a field.
-local PENDING_NOTES = { 'pending_settled', 'pending_backgrounded' }
-local NOTE_LABEL = { pending_settled = 'settled', pending_backgrounded = 'backgrounded' }
-local NOTE_WORD = { settled = 'pending_settled', backgrounded = 'pending_backgrounded' }
+local PENDING_NOTES = { 'pending_settled', 'pending_backgrounded', 'pending_open' }
+local NOTE_LABEL = { pending_settled = 'settled', pending_backgrounded = 'backgrounded', pending_open = 'open' }
+local NOTE_WORD = { settled = 'pending_settled', backgrounded = 'pending_backgrounded', open = 'pending_open' }
 local NOTE_BYTES = 4096
 -- The header lines for a result's notes, or nil when one does not fit (the caller keeps the JSON form).
 local function pending_lines(source)
@@ -221,7 +221,7 @@ end
 -- {state:"pending", op} shape from the operation tool is left exactly as it was. A path on a PEER is not
 -- a local file - it is what sent the model to a two-round-trip read - so a handle that names a node
 -- shows the node and keeps the path fields out; the exact handle stays in full_result, by hash.
-local HANDLE_FIELDS = { 'state', 'op', 'tool', 'node', 'waited_s', 'next', 'output_bytes', 'reason', 'error' }
+local HANDLE_FIELDS = { 'state', 'op', 'tool', 'node', 'command', 'started_at', 'waited_s', 'next', 'output_bytes', 'reason', 'error' }
 local PROGRESS_FIELDS = { 'state', 'reason', 'elapsed_ms', 'remaining_ms', 'shell_exited', 'output_idle_ms', 'promoted', 'tail' }
 local function handle_view(value)
   local out = {}
@@ -345,7 +345,7 @@ function M.project(name, output)
     -- output, and it rides in the body below (`run_answer`), so a script that only console.logs takes
     -- this plain form instead of the whole JSON envelope it used to be sent in.
     local plain = { ok = true, status = true, summary = true, returned = true, calls = true, full_result = true, sandbox_calls = true, vars = true,
-      items = true, pending_settled = true, pending_backgrounded = true }
+      items = true, pending_settled = true, pending_backgrounded = true, pending_open = true }
     local simple = lean.ok ~= false and lean.error == nil
     for key in pairs(lean) do if not plain[key] then simple = false end end
     -- A note that does not fit the header is not silently dropped: the result keeps the JSON form.
@@ -533,7 +533,7 @@ function M.parse_view(content)
   local decoded_ok, decoded = pcall(json.decode, text)
   local returned = (decoded_ok and decoded ~= nil) and decoded or text
   return { ok = true, status = status, summary = summary, full_result = sha and { sha256 = sha } or nil, calls = calls, returned = returned, vars = vars, vars_more = vars_more,
-    pending_settled = pending.pending_settled, pending_backgrounded = pending.pending_backgrounded }
+    pending_settled = pending.pending_settled, pending_backgrounded = pending.pending_backgrounded, pending_open = pending.pending_open }
 end
 
 function M.context_view(name, content)

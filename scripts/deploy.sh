@@ -2449,6 +2449,21 @@ if [ -f "$INSTALL_DIR/$SENTINEL_NAME" ] && command -v chmod >/dev/null 2>&1; the
   chmod 0755 "$INSTALL_DIR/$SENTINEL_NAME" 2>/dev/null || true
 fi
 # wa-deploy-sentinel-install: end
+# wa-deploy-sentinel-parts: begin
+# THE PARTS LIST NAMES THE SUPERVISOR IT NOW HOLDS (GATE 1, Fable 03/12). upgrade.sh wrote <install>/shipped.txt
+# (install_parts) BEFORE the block above replaced wa-sentinel, so the manifest kept the previous sentinel's digest and
+# verify-install failed a clean update: "changed: install wa-sentinel (94bbdc6aba33 is not 4a527f9f0d7c)" (avell
+# rehearsal 2, run C). The bytes are the ones this deploy meant (cmp against SENTINEL_SOURCE above), so the one owner
+# of the parts list re-reads that one part; a manifest it cannot update is recorded, not hidden.
+if [ -f "$INSTALL_DIR/shipped.txt" ] && [ -f "$ROOT/scripts/lib/shipped-manifest.sh" ]; then
+  command -v wa_shipped_part_reread >/dev/null 2>&1 || . "$ROOT/scripts/lib/shipped-manifest.sh"
+  if wa_shipped_part_reread "$INSTALL_DIR" "$(wa_config_dir)" install "$SENTINEL_NAME"; then
+    echo "deploy: the parts list names the installed $SENTINEL_NAME (${SENTINEL_HASH:0:12})"
+  else
+    post_swap_problem "recording: $INSTALL_DIR/shipped.txt could not be updated with the installed $SENTINEL_NAME, so it still names the previous supervisor's digest"
+  fi
+fi
+# wa-deploy-sentinel-parts: end
 
 # The install's facts are true HERE - the node's bytes, the sentinel's bytes, the shipped upgrade.sh - so the
 # record is written here, before the sentinel proof below, which can refuse entirely on its own. Measured
