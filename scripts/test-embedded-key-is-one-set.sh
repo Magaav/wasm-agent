@@ -98,8 +98,10 @@ else
 fi
 grep -q 'echo "binary_inputs=' "$ROOT/scripts/publish-node-binaries.sh" \
   && ok 1 "and the publisher writes that row" || ok 0 "the publisher writes that row"
-grep -q 'wa_node_manifest_value "$entry/node-$short.manifest" binary_inputs' "$ROOT/scripts/lib/node-binaries.sh" \
-  && ok 1 "the cover compares that row (not compiled_inputs alone)" || ok 0 "the cover compares that row"
+# The cover has ONE owner since 03/12 (wa_node_manifest_covers): an embedded node compares binary_inputs= (and
+# lua_inputs=); a staged-tree node compares compiled_inputs= alone on purpose (its Lua comes from the staged tree).
+grep -q 'wa_node_manifest_value "$manifest" binary_inputs' "$ROOT/scripts/lib/node-binaries.sh" \
+  && ok 1 "the cover compares that row for an embedded node (not compiled_inputs alone)" || ok 0 "the cover compares that row"
 # THE RECORD CARRIES BOTH ROWS, EACH FROM ITS OWN FUNCTION (2026-12-03), and rule 1 reads the one its node
 # kind means. Asserting only that some full digest is written was the weaker claim that let the two names
 # drift apart in the first place, so this checks both rows and the reader that picks between them.

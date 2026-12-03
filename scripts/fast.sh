@@ -1607,6 +1607,10 @@ check deploy-proven-target bash scripts/test-deploy-proven-target.sh
 # A deploy installs main commits only - origin/main or a wa.deployRemote main - and a detached tree off every main is
 # refused by name before anything is built (30/11: red since 62c3c064b/06499e5f6 moved what the control stops at).
 check deploy-on-main bash scripts/test-deploy-on-main.sh
+# A DEPLOY WITH NO CARGO DOWNLOADS ITS TIP'S COVERING RELEASE (avell rehearsal 03/12, regression from 868e698f5):
+# the real deploy.sh, a local signed stub channel, no cargo on PATH; red when the release lookup cannot read the
+# Lua-tree digest and falls back to a build. ~12 s.
+check deploy-finds-release bash scripts/test-deploy-finds-release-without-cargo.sh
 # THE UPGRADE FROM THE LAST RELEASE (Fable 24/11): a ledger created by v0.1.1's own setup, upgraded by THIS
 # tree, must have a fresh ledger's columns and must dispatch a wake. RED on main: self_wakes missing run_id.
 WA_BIN="$bin" check ledger-upgrade bash scripts/test-ledger-upgrade.sh
@@ -1984,6 +1988,11 @@ check update-header-truth bash scripts/test-update-header-truth.sh
 WA_BIN="$bin" check update-from-to bash scripts/test-update-from-to.sh
 WA_BIN="$bin" check update-check-reaps bash scripts/test-update-check-reaps.sh
 check prune-kept-binaries bash scripts/test-prune-kept-binaries.sh
+# THE COVER: a docs-only tip past a published release is installed from that release, not built (03/12). The row
+# was full-gate only, and it sat red on main from 868e698f5 to ff3251519 ("a docs-only commit with only an older
+# commit's release published: expected status 0, got 8") with nobody's fast path seeing it - the avell case for
+# its first update. Stub channel, fixture repository, no network, no cargo: 235 checks, ~10 s measured (03/12).
+check deploy-node-binaries bash scripts/test-deploy-node-binaries.sh
 # The per-row watchdog (item 6 of the node-ops round): a hung row is NAMED and its whole process group
 # dies with it. Measured 18/11 on avell: a row whose fixture forked a long sleep child outlived the row
 # every time, because the bare timeout ends only the process it was given. Seconds, scratch home, no node.
