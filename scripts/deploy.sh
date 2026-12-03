@@ -2019,20 +2019,24 @@ WA_UPGRADE_SUPERVISOR="$CANDIDATE_PROGRAMS/$(basename "$NEW_SUPERVISOR")"; expor
 # into <install>/rollback/ immediately before the install that replaces them, and
 # scripts/rollback-node.sh puts them back. Costs two file copies per install and one `cmp` when the copy
 # is already there; a first install keeps nothing, because there is nothing to keep.
-if [ -f "$INSTALL_DIR/wa" ]; then
-  WA_ROLLBACK_DIR="$INSTALL_DIR/rollback"
-  if mkdir -p "$WA_ROLLBACK_DIR" 2>/dev/null; then
-    for keep in wa wa-sentinel; do
-      [ -f "$INSTALL_DIR/$keep" ] || continue
-      cmp -s "$INSTALL_DIR/$keep" "$WA_ROLLBACK_DIR/$keep" || cp -p "$INSTALL_DIR/$keep" "$WA_ROLLBACK_DIR/$keep" \
-        || note "could not keep $keep for a rollback in $WA_ROLLBACK_DIR (the install continues; --rollback will say rollback_incomplete)"
-    done
-    [ ! -f "$INSTALL_DIR/installed.txt" ] || cp -p "$INSTALL_DIR/installed.txt" "$WA_ROLLBACK_DIR/installed.txt" 2>/dev/null || true
-    printf 'kept_utc=%s\nreplaced_by=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$COMMIT" > "$WA_ROLLBACK_DIR/kept.txt" 2>/dev/null || true
-    echo "deploy: kept the current pair for a rollback in $WA_ROLLBACK_DIR"
-  else
-    note "could not create $WA_ROLLBACK_DIR; this install keeps no rollback copy"
-  fi
+# The writer is scripts/lib/rollback-pair.sh: scripts/upgrade.sh (the path `wa update` runs) must keep the
+# same pair the same way, and two spellings of "what a rollback restores" is how the kept pair went stale
+# (measured 03/12: rollback/ still held the 01/12 pair after an upgrade.sh install).
+if [ -z "${WA_ROLLBACK_PAIR_LIB:-}" ]; then
+  for candidate in "$(dirname "$0")/lib/rollback-pair.sh" "$ROOT/scripts/lib/rollback-pair.sh"; do
+    [ -f "$candidate" ] && WA_ROLLBACK_PAIR_LIB="$candidate" && break
+  done
+fi
+if [ -n "${WA_ROLLBACK_PAIR_LIB:-}" ] && . "$WA_ROLLBACK_PAIR_LIB"; then :; fi
+if command -v wa_rollback_pair_keep >/dev/null 2>&1; then
+  wa_rollback_pair_keep "$INSTALL_DIR" "$COMMIT"; KEPT_RC=$?
+  case "$KEPT_RC" in
+    0) echo "deploy: kept the current pair for a rollback in $INSTALL_DIR/rollback" ;;
+    3) : ;;  # a first install: nothing to keep
+    *) note "could not keep the pair the install replaces (rc=$KEPT_RC, the install continues; --rollback will say rollback_incomplete)" ;;
+  esac
+else
+  note "scripts/lib/rollback-pair.sh is not beside this deploy, so the pair this install replaces was not kept (--rollback will say rollback_unavailable after it)"
 fi
 
 # 6. Install and restart, through the script that owns that job.
