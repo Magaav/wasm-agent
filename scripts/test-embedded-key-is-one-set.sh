@@ -19,7 +19,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/lua-tree.sh"
 . "$ROOT/scripts/lib/git-env.sh" >/dev/null 2>&1 || true
 checks=0; failed=0
-ok() { checks=$((checks + 1)); if [ "$1" = 1 ]; then printf '  ok   %s\n' "$2"; else failed=$((failed + 1)); printf '  FAIL %s%s\n' "$2" "$3"; fi; }
+ok() { checks=$((checks + 1)); if [ "$1" = 1 ]; then printf '  ok   %s\n' "$2"; else failed=$((failed + 1)); printf '  FAIL %s%s\n' "$2" "${3:-}"; fi; }
 
 W="$(mktemp -d "${TMPDIR:-/tmp}/embedded-key-XXXXXX")" || exit 2
 trap 'rm -rf "$W"' EXIT INT TERM
@@ -100,9 +100,18 @@ grep -q 'echo "binary_inputs=' "$ROOT/scripts/publish-node-binaries.sh" \
   && ok 1 "and the publisher writes that row" || ok 0 "the publisher writes that row"
 grep -q 'wa_node_manifest_value "$entry/node-$short.manifest" binary_inputs' "$ROOT/scripts/lib/node-binaries.sh" \
   && ok 1 "the cover compares that row (not compiled_inputs alone)" || ok 0 "the cover compares that row"
-grep -q 'BINARY_INPUTS="$(wa_binary_inputs_digest' "$ROOT/scripts/deploy.sh" \
-  && ok 1 "and the install record names the one key, so an update cannot answer 'same binary, nothing to install'" \
-  || ok 0 "the install record names the one key"
+# THE RECORD CARRIES BOTH ROWS, EACH FROM ITS OWN FUNCTION (2026-12-03), and rule 1 reads the one its node
+# kind means. Asserting only that some full digest is written was the weaker claim that let the two names
+# drift apart in the first place, so this checks both rows and the reader that picks between them.
+_deploy="$ROOT/scripts/deploy.sh"
+_rows=0
+grep -q 'compiled_inputs) _want="$(wa_compiled_inputs_digest' "$_deploy" && _rows=$((_rows + 1))
+grep -q 'binary_inputs) _want="$(wa_binary_inputs_digest' "$_deploy" && _rows=$((_rows + 1))
+if [ "$_rows" = 2 ] && grep -q 'wa_node_installed_row "$install" "$row"' "$ROOT/scripts/lib/node-binaries.sh"; then
+  ok 1 "the install record writes compiled_inputs= and binary_inputs=, each from its own function, and rule 1 reads the row its kind means"
+else
+  ok 0 "the install record writes both rows from their own functions" "rows found: $_rows"
+fi
 
 printf 'embedded key is one set: %d checks, %d failed\n' "$checks" "$failed"
 [ "$failed" = 0 ] || exit 1
