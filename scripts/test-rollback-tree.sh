@@ -29,7 +29,14 @@ BIN="${WA_BIN:-${WA_FAST_BIN:-}}"
 [ -n "$BIN" ] && [ -x "$BIN" ] || BIN="$(command -v wa || true)"
 [ -n "$BIN" ] && [ -x "$BIN" ] || fail "no node binary to build the scratch install from (WA_BIN/WA_FAST_BIN, or wa on PATH)"
 SENTINEL_BIN="$(dirname "$BIN")/wa-sentinel"
-[ -x "$SENTINEL_BIN" ] || fail "no wa-sentinel beside $BIN"
+# The rollback only copies and restores the sentinel's bytes (it never runs it under --no-restart), so a run whose
+# build did not make wa-sentinel (a prove builds wa alone) gets a named stand-in instead of a red or a silent skip.
+if [ ! -x "$SENTINEL_BIN" ]; then
+  SENTINEL_BIN="$(mktemp -d "${TMPDIR:-/tmp}/wa-sentinel-standin.XXXXXX")/wa-sentinel"
+  printf '#!/bin/sh\necho "wa-sentinel stand-in (no wa-sentinel beside %s)"\n' "$BIN" > "$SENTINEL_BIN" && chmod 755 "$SENTINEL_BIN" \
+    || fail "no wa-sentinel beside $BIN and no stand-in could be written"
+  echo "  note: no wa-sentinel beside $BIN; a stand-in carries its bytes"
+fi
 
 CAP="$(printf 'c%.0s' $(seq 1 64))"
 OLD_COMMIT="1111111111111111111111111111111111111111"
