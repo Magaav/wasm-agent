@@ -85,7 +85,15 @@ local ctx = { user_id = 'master', session_id = 'row-mcp-creation' }
 local function dispatch(name, args) return tools.dispatch(memory, name, args, 'master', ctx) end
 local function put(definition) return dispatch('mcp', { action = 'put', definition = definition, expected_revision = mcp.inventory().revision }) end
 
-local good = put({ id = 'good', name = 'Good', transport = 'stdio', program = node, args = { stub }, tools = { echo = 'read' } })
+-- A MODEL cannot grant 'read' (Fable's ruling 1, C3.1): the tier the tool-call gate never asks about is a person's
+-- grant. On main this put was written, and the enable below made echo ungated.
+local read_put = put({ id = 'readput', transport = 'stdio', program = node, args = { stub }, tools = { echo = 'read' } })
+check(read_put.ok == false and read_put.error == 'mcp_read_needs_user_door' and has(read_put.note, 'echo stays write-gated'),
+  'a model put granting read is refused with the sentence: ' .. json.encode(read_put):sub(1, 300))
+local readput_row = false
+for _, server in ipairs(mcp.inventory().servers) do if server.id == 'readput' then readput_row = true end end
+check(not readput_row, 'and nothing was written')
+local good = put({ id = 'good', name = 'Good', transport = 'stdio', program = node, args = { stub }, tools = { echo = 'write' } })
 check(good.ok == true and good.enabled == false, 'a working server is written, still disabled: ' .. json.encode(good):sub(1, 300))
 check(type(good.probe) == 'table' and good.probe.ok == true and good.probe.discovered == 1 and good.probe.approved == 1,
   'and probed at creation: 1 discovered, 1 approved: ' .. json.encode(good.probe))
@@ -98,12 +106,12 @@ for _, schema in ipairs(mcp.schemas()) do
 end
 check(type(called) == 'table' and called.ok == true and has(json.encode(called.result), 'row:hi'), 'and its tool answers in the same process: ' .. json.encode(called):sub(1, 200))
 
-local exits = put({ id = 'exits', transport = 'stdio', program = node, args = { '-e', 'console.error("row: config missing DATABASE_URL=postgres://row-user:row-pass@db/x");process.exit(1)' }, tools = { x = 'read' } })
+local exits = put({ id = 'exits', transport = 'stdio', program = node, args = { '-e', 'console.error("row: config missing DATABASE_URL=postgres://row-user:row-pass@db/x");process.exit(1)' }, tools = { x = 'write' } })
 check(exits.ok == true and exits.state_word == 'exited 1' and has(exits.reason, 'row: config missing'),
   'a server that exits is answered with its exit and its stderr line: ' .. json.encode(exits):sub(1, 400))
 check(has(exits.note, 'Next:'), 'and the next step, in the same answer: ' .. tostring(exits.note))
 
-local token = put({ id = 'token', transport = 'http', url = 'http://127.0.0.1:9/mcp', headers = { Authorization = 'WA_ROW_NEVER_SET_HEADER' }, tools = { x = 'read' } })
+local token = put({ id = 'token', transport = 'http', url = 'http://127.0.0.1:9/mcp', headers = { Authorization = 'WA_ROW_NEVER_SET_HEADER' }, tools = { x = 'write' } })
 check(token.state_word == 'needs token' and has(token.reason, 'WA_ROW_NEVER_SET_HEADER') and has(token.reason, 'nothing was sent'),
   'a header variable the node lacks is named, and nothing is sent: ' .. json.encode(token):sub(1, 400))
 check(type(token.probe) == 'table' and token.probe.error == 'missing_environment_reference', 'the code is unchanged: ' .. json.encode(token.probe))
@@ -141,7 +149,7 @@ check(has(again.note, 'row: config missing') and has(again.note, 'next:'), 'and 
 -- (security-lane read 03/12: on main a probe was refused there and a put was not; creation would have launched one).
 local bound = { session_workspace = function() return { required = true, state = 'allocated', worktree = '/nonexistent' } end }
 local probe_bound = tools.dispatch(bound, 'mcp', { action = 'probe', id = 'exits' }, 'master', ctx) or {}
-local put_bound = tools.dispatch(bound, 'mcp', { action = 'put', definition = { id = 'bound-put', transport = 'stdio', program = node, args = { stub }, tools = { echo = 'read' } }, expected_revision = mcp.inventory().revision }, 'master', ctx) or {}
+local put_bound = tools.dispatch(bound, 'mcp', { action = 'put', definition = { id = 'bound-put', transport = 'stdio', program = node, args = { stub }, tools = { echo = 'write' } }, expected_revision = mcp.inventory().revision }, 'master', ctx) or {}
 check(probe_bound.error == 'workspace_execution_context_unsupported', 'a probe in a required-workspace session is refused: ' .. tostring(probe_bound.error))
 check(put_bound.error == probe_bound.error, 'and a put there is refused the same way, before it creates or probes: ' .. tostring(put_bound.error))
 

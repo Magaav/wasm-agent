@@ -343,6 +343,9 @@ function M.import_here(args, caller)
   for _, w in ipairs(written) do
     if not host.write_file(w.target, w.content) then return { ok = false, error = 'share_file_not_written', name = w.name } end
   end
+  -- A PEER NEVER DELIVERS 'read' (Fable's ruling 3, 03/12): read skips the write gate, and only a person on THIS
+  -- node grants it (mcp.is_person). Each tool the sender marked read arrives write-gated, and the answer says so.
+  local write_gated = mcp.write_gated(def)
   local ctx = { role = 'master', session_id = 'federation-share:' .. tostring(caller.node_id), peer = caller.node_id }
   local answer = mcp.control({ action = 'put', definition = def, expected_revision = inventory.revision }, ctx)
   pcall(function()
@@ -355,7 +358,9 @@ function M.import_here(args, caller)
   table.sort(entries)
   local identity = dofile('lua/core/nodes.lua').identity() or {}
   return { ok = true, id = def.id, files = #written, disabled = true, vault_entries = entries, node_id = identity.node_id,
-    note = 'registered disabled. On that node: ' .. (#entries > 0 and ('wa vault set ' .. table.concat(entries, ' / ') .. ' --stdin, then ') or '')
+    write_gated = write_gated,
+    note = (write_gated and ('arrived write-gated: ' .. table.concat(write_gated, ', ') .. ' (a peer never delivers read). ') or '')
+      .. 'registered disabled. On that node: ' .. (#entries > 0 and ('wa vault set ' .. table.concat(entries, ' / ') .. ' --stdin, then ') or '')
       .. '/mcp ' .. def.id .. ' probe, then /mcp ' .. def.id .. ' on.' }
 end
 

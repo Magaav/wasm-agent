@@ -172,6 +172,7 @@ wa_fast_core_checks() {
 wa_fast_check_map() {
   cat <<'MAP'
 landing-queue queue-journal queue-submit queue-policy queue-approval queue-resume queue-order queue-door queue-rework queue-pin sqlite-lease lander-fast-forwards-behind|@landing-paths|The landing door and the queue behind it: the journal a submit writes, the policy that decides, the approval bound to (branch, sha, policy), the resume and the order of a crashed run, the door every caller knows, the rework a rejection carries, the sha the queue pins, the lease a lander takes, and the canonical checkout that is carried forward instead of called diverged. THE PATHS ARE THE QUEUE'S OWN (@landing-paths, `scripts/landing-queue.mjs landing-paths`: QUEUE_CODE, QUEUE_CODE_EXTRA and every file TRAIN_ALONE covers), plus what those import and what they and these checks SPAWN - one owner, so a path the queue starts to own reaches these checks without an edit here, and a why line names no path (a listed path drifts, and a mention of one reads as a use of it)
+vault-mcp-route|vault/wa_vault.py|The vault's mcp entries: the door, the /mcp route and the admin delete all live in the vault's one file, and a change anywhere in it can move a token, so the row answers to the whole file (and to its own script)
 MAP
 }
 
