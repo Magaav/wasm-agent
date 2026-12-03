@@ -139,7 +139,8 @@ data_dir = tempfile.mkdtemp(prefix="wa-vault-test-")
 clean_env={k:v for k,v in os.environ.items() if not k.startswith(('WA_','WASM_AGENT_','OPENAI_','OPENCODE_','PI_'))}
 env = dict(clean_env, WA_VAULT_ADMIN_TOKEN=ADMIN_TOKEN, WA_VAULT_DATA=data_dir,
            WA_VAULT_PROXY_PORT=str(PROXY), WA_VAULT_ADMIN_PORT=str(ADMIN), WA_VAULT_BIND="127.0.0.1",
-           WA_VAULT_OPENCODE_BASE=base + "/go/v1", PYTHONDONTWRITEBYTECODE="1")
+           WA_VAULT_OPENCODE_BASE=base + "/go/v1", PYTHONDONTWRITEBYTECODE="1",
+           WA_VAULT_PROXY_HOSTS=" Wa-Vault.Test:%d ," % PROXY)
 log_file = tempfile.TemporaryFile()
 child = subprocess.Popen([sys.executable, os.path.join(ROOT, "vault", "wa_vault.py")], env=env,
                          stdout=log_file, stderr=subprocess.STDOUT)
@@ -193,7 +194,7 @@ try:
     seen.clear()
     status, payload = request(PROXY, "POST", "/opencode-go/v1/chat/completions", {"model": "m1"}, {
         "Authorization": "Bearer wa-vault-brokered", "Content-Type": "application/json",
-        "x-opencode-session": "sess-1", "Host": "evil.example", "X-Forwarded-Host": "evil.example",
+        "x-opencode-session": "sess-1", "Host": "localhost:%d" % PROXY, "X-Forwarded-Host": "evil.example",
         "Cookie": "c=1"})
     ok(status == 200 and json.loads(payload)["echo"]["model"] == "m1", "a request reaches opencode through the vault")
     path, headers = seen[-1]
@@ -325,13 +326,79 @@ try:
     barrier=threading.Barrier(2)
     def first_login():
         barrier.wait()
-        first_results.append(request(PROXY,"POST","/login/opencode-go",{"key":OPENCODE_KEY})[0])
+        first_results.append(request(PROXY,"POST","/login/opencode-go",{"key":OPENCODE_KEY},{"Content-Type":"application/json"})[0])
     first_threads=[threading.Thread(target=first_login) for _ in range(2)]
     for t in first_threads: t.start()
     for t in first_threads: t.join()
     ok(sorted(first_results)==[200,200],"concurrent pastes both land, one after the other under the store lock")
     with open(os.path.join(data_dir, "keys", "opencode-go.key")) as handle:
         ok(handle.read().strip()==OPENCODE_KEY,"and the key file holds one whole key")
+
+    # --- every /login door is not a browser's, and the whole proxy listener answers only its own Host ------
+    # A web page can POST text/plain to loopback with no preflight, always sends Origin or Sec-Fetch-Site,
+    # and a DNS-rebound page sends its own name as Host. Each of the four is refused on each door, and after
+    # each refusal the stored generations, the store and every key file are exactly what they were.
+    import hashlib
+
+    def door_state():
+        status = json.loads(request(PROXY, "GET", "/status")[1])
+        generations = {name: entry.get("generation") for name, entry in status["providers"].items()}
+        generations.update({"mcp/" + name: (entry or {}).get("generation") for name, entry in (status.get("mcp") or {}).items()})
+        files = {}
+        for directory, _, names in os.walk(data_dir):
+            for name in names:
+                if name.endswith(".backup") or name.startswith("not-a-"):
+                    continue
+                path = os.path.join(directory, name)
+                with open(path, "rb") as handle:
+                    files[os.path.relpath(path, data_dir)] = hashlib.sha256(handle.read()).hexdigest()
+        return generations, files
+
+    DOOR_KEY = "sk-door-SECRET-7777777777"
+    SECRETS.append(DOOR_KEY)
+    doors = (("opencode-go", "/login/opencode-go", {"key": DOOR_KEY}),
+             ("anthropic-api", "/login/anthropic-api", {"key": DOOR_KEY}),
+             ("anthropic/start", "/login/anthropic/start", {}),
+             ("anthropic/finish", "/login/anthropic/finish", {"code": "door-code#door-state"}),
+             ("anthropic/use", "/login/anthropic/use", {"account": "door-account"}),
+             ("mcp", "/login/mcp/door", {"value": DOOR_KEY, "upstream": base + "/mcp"}))
+    refusals = (("text/plain", {"Content-Type": "text/plain;charset=UTF-8"}, 415, "vault_door_json_only"),
+                ("Origin", {"Content-Type": "application/json", "Origin": "https://evil.example"}, 403, "vault_door_browser"),
+                ("Sec-Fetch-Site", {"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"}, 403, "vault_door_browser"),
+                ("foreign Host", {"Content-Type": "application/json", "Host": "rebound.evil.example:%d" % PROXY}, 403, "vault_door_host"))
+    for door, path, body in doors:
+        for what, headers, want, code in refusals:
+            before = door_state()
+            seen.clear()
+            status, payload = request(PROXY, "POST", path, body, headers)
+            ok(status == want and json.loads(payload).get("error", {}).get("code") == code,
+               "door %s refuses %s with %d %s (answered %d)" % (door, what, want, code, status))
+            ok(door_state() == before and not seen, "door %s: after the %s refusal no generation or key file changed" % (door, what))
+            no_secret(payload, "door %s %s refusal" % (door, what))
+        # The control: the same request with the CLI's headers reaches the door (it is the check that refused).
+        status, payload = request(PROXY, "POST", path, body, {"Content-Type": "application/json; charset=utf-8"})
+        ok(status not in (403, 415), "door %s answers the CLI's request (answered %d)" % (door, status))
+        no_secret(payload, "door %s control answer" % door)
+    status, payload = request(PROXY, "POST", "/login/opencode-go", {"key": OPENCODE_KEY}, {"Content-Type": "application/json"})
+    ok(status == 200, "the opencode key is put back after the door rows")
+
+    # The Host rule covers every route of the proxy listener, not only /login, and runs before the 404.
+    for method, path, body in (("GET", "/status", None), ("GET", "/opencode-go/v1/models", None),
+                               ("POST", "/opencode-go/v1/chat/completions", {"model": "m1"}),
+                               ("DELETE", "/mcp/door", None), ("GET", "/no-such-route", None)):
+        seen.clear()
+        status, payload = request(PROXY, method, path, body, {"Content-Type": "application/json",
+                                                               "Host": "rebound.evil.example:%d" % PROXY})
+        ok(status == 403 and json.loads(payload).get("error", {}).get("code") == "vault_door_host" and not seen,
+           "%s %s with a rebound Host is refused, nothing sent upstream" % (method, path))
+        status, _ = request(PROXY, method, path, body, {"Content-Type": "application/json", "Host": "127.0.0.1:%d" % free_port()})
+        ok(status == 403 and not seen, "%s %s with the loopback name on another port is refused" % (method, path))
+    status, _ = request(PROXY, "GET", "/opencode-go/v1/models", None, {"Host": "[::1]:%d" % PROXY})
+    ok(status == 200, "the [::1] spelling of the listener's Host is answered")
+    status, _ = request(PROXY, "GET", "/opencode-go/v1/models", None, {"Host": "wa-vault.test:%d" % PROXY})
+    ok(status == 200, "a Host named in WA_VAULT_PROXY_HOSTS is answered (case and spaces ignored)")
+    status, _ = request(PROXY, "GET", "/status", None, {"Host": "wa-vault.test:%d" % free_port()})
+    ok(status == 403, "WA_VAULT_PROXY_HOSTS names exact Host values: another port is still refused")
 
     # --- migration runs only with private synthetic files and real fixture HTTP
     spec=importlib.util.spec_from_file_location('migration',os.path.join(ROOT,'scripts','migrate-go-vault.py'))
