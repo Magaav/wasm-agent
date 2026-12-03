@@ -2852,6 +2852,13 @@ fi
 # rollback-node.sh: a rollback runs on a node with no checkout, no network and possibly no healthy node, and it
 # still has to write a record that is the restored binary's own answer.
 ship_file "$ROOT/scripts/lib/install-record.sh" "$INSTALL_DIR/scripts/lib/install-record.sh" "scripts/lib/install-record.sh beside deploy.sh and rollback-node.sh (the record written from the binary, and the ancestry verdict)"
+# ...and the TWO libs rollback-node.sh cannot run without (item 5 of the rollback brief, 03/12). MEASURED in
+# the avell update rehearsal: rollback-node.sh was shipped and scripts/lib/rollback-verify.sh was not, so the
+# installed copy refused `rollback_verify_lib_missing` (exit 4) on exactly the node class it exists for - one
+# with no checkout, no network and possibly no healthy node. scripts/lib/lua-tree.sh (which says which Lua
+# tree a directory holds) is shipped above, beside deploy.sh; it is the same file the rollback reads.
+ship_file "$ROOT/scripts/lib/rollback-verify.sh" "$INSTALL_DIR/scripts/lib/rollback-verify.sh" "scripts/lib/rollback-verify.sh beside rollback-node.sh (which bytes the serving node executes, read from /proc)"
+ship_file "$ROOT/scripts/lib/rollback-pair.sh" "$INSTALL_DIR/scripts/lib/rollback-pair.sh" "scripts/lib/rollback-pair.sh beside upgrade.sh (the pair an install replaces is kept by the install that replaces it)"
 # THE PARTS OF ONE COMMIT (mission an-install-is-one-commit): the one list of what a commit ships
 # (scripts/lib/shipped-set.mjs) and the manifest that makes installed.txt true of every part
 # (scripts/lib/shipped-manifest.sh). upgrade.sh sources the lib from beside itself, so an upgrade without these two
