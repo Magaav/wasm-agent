@@ -995,8 +995,27 @@ ok(boxed.bottom == 5 and boxed.status == 5 and boxed.input_top == 6 and boxed.in
   and boxed.footer == 12 and boxed.session == 11 and boxed.region == 4,
   "a live editor, bottom up: footer, the session-status-content line, the box (two borders, three rows),"
     .. " the run-status line above it, and the output")
-ok(view_lib.screen_rows(9, true) == nil, "a short console cannot host the boxed editor")
-ok(view_lib.screen_rows(3) == nil, "a 3-row console gives it none")
+-- THE SHORT FRAME (Fable, 03/12): a console that cannot hold the box still gets a frame, laid out for
+-- the rows it HAS - the session status bar on the last row and the transcript (the pinned request on its
+-- first row) above it. It used to be nil, and then every later frame was written at the rows and the
+-- width of the window before the shrink (measured idle on this node: the bar rewritten at row 40 and
+-- column 77 of a 60x3 window every two seconds, which the terminal wrapped onto the row under it).
+-- (a `do` block: this file is at Lua's 200-local limit, and a frame read four times is cheaper than
+-- two more top-level names)
+do
+  local nine = view_lib.screen_rows(9, true)
+  ok(type(nine) == "table" and nine.short == true and nine.footer == 9 and nine.region == 8
+    and nine.status == nil, "9 rows: the bar owns the last row, every row above it is the transcript's,"
+      .. " and there is no row for the run's status line")
+  local three = view_lib.screen_rows(3, true)
+  ok(type(three) == "table" and three.short == true and three.footer == 3 and three.region == 2
+    and three.input == 3 and three.status == nil and three.session == nil,
+    "3 rows: the pinned request and the chat get rows 1-2, the status bar row 3")
+  local four = view_lib.screen_rows(4, true)
+  ok(four.region == 3 and four.footer == 4, "4 rows: the region moves with the height, one row above the bar")
+end
+ok(view_lib.screen_rows(1, true) == nil, "one row cannot hold a frame at all")
+ok(view_lib.screen_rows(3) == nil, "a 3-row console with no editor still gives it none")
 ok(view_lib.screen_rows(nil) == nil, "an unknown height gives it none")
 
 -- ---- no blink: the status row is never erased for a transcript write -----------------

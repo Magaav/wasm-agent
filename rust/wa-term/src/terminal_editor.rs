@@ -878,7 +878,21 @@ impl Editor {
     /// draft wrapped inside it. Only the reserved rows are erased; the output scroll region never
     /// moves when Enter is pressed.
     pub fn render(&self) -> String {
-        if !self.drawable() { return String::new(); }
+        if !self.drawable() {
+            // A CONSOLE TOO SHORT FOR THE BOX STILL HAS ITS STATUS BAR (Fable, 03/12). Below the rows
+            // the frame needs, this used to return nothing at all: the node wrote a 40-row frame into
+            // a 3-row terminal, the terminal clamped every row past the last onto the last, and
+            // whichever writer went last owned the session status bar - measured idle, no key sent,
+            // the bar rewritten at row 40 / column 77 of a 60x3 window every two seconds.
+            //
+            // The frame is laid out for the rows the console HAS now, so the ONE row that must
+            // survive is drawn here at every height: the bar, at the last row and the console's
+            // width. Nothing else of the box is: the rows above it are the transcript's (the pinned
+            // request on the first of them), the session-status line and the self-wake row have no
+            // row of their own down there, and the run's status line gives way (the host's ticker is
+            // gated on the same floor, `wa-capabilities`'s `status_line_has_a_row`).
+            return format!("\x1b[?25l{}", self.footer_frame());
+        }
         let (lines, cursor) = self.layout();
         let starts = self.line_starts();
         let (first, shown, top) = self.frame_geometry(lines.len(), cursor.0);
@@ -948,25 +962,8 @@ impl Editor {
             }
         }
         frame.push_str(&format!("\x1b[{};1H\x1b[2K{border}{}{RESET}", bottom, "\u{2500}".repeat(self.width)));
-        // The footer under the box - hints or the last run's numbers on the left, the model on the
-        // right - and the slash menu above the input, opening upward toward the chat.
-        // By CELLS, never by characters: this row carries Nerd Font icons and the footer's own
-        // number runs, and a row one cell too wide WRAPS - which moves the box and the chat above it
-        // (Victor, 19/11: the bounce is the row under the box changing height).
-        let right: String = clip_cells(&self.footer_right, self.width / 2);
-        let right_width: usize = visible_cells(&right);
-        let room = self.width.saturating_sub(right_width + if right.is_empty() { 0 } else { 1 });
-        let bash_hint = BASH_FOOTER.to_string();
-        // The footer is the SESSION STATUS BAR and nothing else: a transient message has the
-        // transcript's own row at the top of the window (`wa_term::transcript`'s notice row), so the
-        // row a reader watches for the run's numbers is never taken by a message (Victor, 23/11
-        // 11:20Z). The note this editor composes is drawn there, by the host, on the next frame.
-        let (color, text) = if self.bash { (BASH, &bash_hint) } else { (HINT, &self.footer) };
-        let footer: String = clip_cells(text, room);
-        frame.push_str(&format!("\x1b[{};1H\x1b[2K{color}{footer}{RESET}", self.footer_row()));
-        if !right.is_empty() {
-            frame.push_str(&format!("\x1b[{};{}H{MODEL}{right}{RESET}", self.footer_row(), self.width - right_width + 1));
-        }
+        // The footer under the box, and the slash menu above the input, opening upward toward the chat.
+        frame.push_str(&self.footer_frame());
         if menu > 0 {
             let selected = self.menu_at.min(items.len() - 1);
             let first = selected.saturating_sub(MENU_MAX - 1).min(items.len().saturating_sub(MENU_MAX));
@@ -983,6 +980,33 @@ impl Editor {
         if cursor.0 >= first && cursor.0 < first + shown {
             frame.push_str(&format!("\x1b[{};{}H", top + 1 + cursor.0 - first, self.left(cursor.0) + 1 + cursor.1));
             frame.push_str("\x1b[?25h");
+        }
+        frame
+    }
+
+    /// The footer under the box: hints or the last run's numbers on the left, the model on the
+    /// right. ONE composer, so the row the full frame draws and the row a console too short for the
+    /// box draws cannot disagree about the bar.
+    ///
+    /// By CELLS, never by characters: this row carries Nerd Font icons and the footer's own number
+    /// runs, and a row one cell too wide WRAPS - which moves the box and the chat above it (Victor,
+    /// 19/11: the bounce is the row under the box changing height). The right part is placed at
+    /// `width - its own width + 1`, which is only inside the terminal because the editor's width is
+    /// the console's at every height (`wa-capabilities`'s `editor_geometry`).
+    ///
+    /// The footer is the SESSION STATUS BAR and nothing else: a transient message has the transcript's
+    /// own row at the top of the window (`wa_term::transcript`'s notice row), so the row a reader
+    /// watches for the run's numbers is never taken by a message (Victor, 23/11 11:20Z).
+    fn footer_frame(&self) -> String {
+        let right: String = clip_cells(&self.footer_right, self.width / 2);
+        let right_width: usize = visible_cells(&right);
+        let room = self.width.saturating_sub(right_width + if right.is_empty() { 0 } else { 1 });
+        let bash_hint = BASH_FOOTER.to_string();
+        let (color, text) = if self.bash { (BASH, &bash_hint) } else { (HINT, &self.footer) };
+        let footer: String = clip_cells(text, room);
+        let mut frame = format!("\x1b[{};1H\x1b[2K{color}{footer}{RESET}", self.footer_row());
+        if !right.is_empty() {
+            frame.push_str(&format!("\x1b[{};{}H{MODEL}{right}{RESET}", self.footer_row(), self.width - right_width + 1));
         }
         frame
     }
@@ -2547,6 +2571,25 @@ mod tests {
         let frame = e.render();
         assert!(frame.contains("\x1b[21;1H\x1b[2K\x1b[38;2;119;119;119m/ for commands"), "hints at the left edge");
         assert!(frame.contains("\x1b[21;31H\x1b[38;2;153;153;153mgpt-6-luna"), "the model ends at the right edge");
+    }
+
+    /// A CONSOLE TOO SHORT FOR THE BOX STILL DRAWS ITS STATUS BAR (Fable, 03/12). The pinned-request-pty
+    /// row shrinks to 60x3, where 3 rows is below the box's floor: the bar is drawn on the last row at the
+    /// console's width and nothing else of the box is. Before this, `render` returned NOTHING below the
+    /// floor and the node kept drawing a 100-column, 40-row frame into the 3-row window: the bar's model
+    /// was placed at column 77, the terminal clamped the cursor and wrapped it, and the row's assertion
+    /// failed on a frame laid out for a window that no longer existed.
+    #[test]
+    fn a_short_console_draws_the_status_bar_and_nothing_else() {
+        let mut e = Editor::default(); e.row = 2; e.width = 60; e.height = 3;
+        e.footer = "/ for commands".into(); e.footer_right = "deepseek-v4.1-flash\u{b7}high".into();
+        let frame = e.render();
+        assert!(frame.contains("\x1b[3;1H\x1b[2K"), "the bar is on the last of the three rows: {frame:?}");
+        // 24 cells of model in 60 columns: it starts at 60 - 24 + 1 and ends on the last column.
+        assert!(frame.contains("\x1b[3;37H"), "the model is placed inside the console, not past it: {frame:?}");
+        assert!(frame.contains("deepseek-v4.1-flash\u{b7}high"), "and is whole: {frame:?}");
+        assert!(!frame.contains("\u{2500}"), "no box border at a console too short for the box: {frame:?}");
+        assert!(!frame.contains("\u{276f}"), "and no draft row either: {frame:?}");
     }
 
     // ---- the twin-render contract -----------------------------------------------------------------

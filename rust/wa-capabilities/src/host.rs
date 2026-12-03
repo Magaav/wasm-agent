@@ -2628,7 +2628,11 @@ fn start_ticker(spec: TickerSpec) -> bool {
                 let spec_row = refresh_editor_size().map(|rows| rows as u16).or(spec_row);
                 let (frame, cols) = ticker_frame(&text, drawn, spec_row);
                 drawn = cols;
-                if panel_open() || !status_visible() { ticks = ticks.wrapping_add(1); std::thread::sleep(std::time::Duration::from_millis(TICKER_INTERVAL_MS)); continue; }
+                // THE LIVE TICKER GIVES WAY AT A SHORT CONSOLE (Fable, 03/12): with the box below its floor
+                // there is no row of its own - the pinned request has the first rows and the status bar the
+                // last - and a frame written here would take one of theirs. The clock still ticks; only the
+                // drawing waits for a console that has room for it.
+                if panel_open() || !status_visible() || !status_line_has_a_row() { ticks = ticks.wrapping_add(1); std::thread::sleep(std::time::Duration::from_millis(TICKER_INTERVAL_MS)); continue; }
                 // Never erase to the end of the row: the reader's own typing starts one column
                 // after this line ends, and erasing from the cursor to the right takes it with it.
                 // Flushed every time: this text has no newline to flush it.
@@ -4245,12 +4249,6 @@ struct ConsoleInput {
     panel: Option<crate::screen::PanelState>,
     /// The output region's last row as this process last set it; 0 = the view's own layout.
     region: usize,
-    /// The height the frame was last LAID OUT FOR - written by `resize_console`, the one function that
-    /// lays the frame out for a height - and therefore "the rows it has" for a console too short to lay
-    /// it out again. Carried here rather than read back from `editor.row + 1`: the editor's row is the
-    /// layout's own ANSWER, and a rule that feeds on its own answer is only safe while it is a fixed
-    /// point (Fable, 03/12 11:13Z); this field is the input, so the tick cannot walk the box up.
-    layout_rows: usize,
     /// The chat as blocks (the program's transcript), drawn into the output region by this process - or,
     /// by the terminal program across `crate::screen`'s wire - the only path since the last slice.
     transcript: crate::screen::Screen,
@@ -4710,8 +4708,14 @@ fn current_region(state: &ConsoleInput, editor: &crate::screen::EditorState) -> 
 /// The rows the chat occupies on screen now (`1..=` this): the terminal minus the bottom - the
 /// input box with its status, menu and footer rows, or an open panel.
 fn output_rows(panel: Option<&crate::screen::PanelState>, editor: &crate::screen::EditorState) -> usize {
+    let rows = editor.row + 1;
     match panel {
-        Some(panel) => (editor.row + 1).saturating_sub(panel.height.max(7)),
+        Some(panel) => rows.saturating_sub(panel.height.max(7)),
+        // THE ROWS A SHORT CONSOLE HAS (Fable, 03/12). Below the box's floor the editor answers
+        // `out_bottom == 0` - there is no status line and no box to reserve anything above - and the frame
+        // is the status bar on the last row plus the transcript above it. The transcript is given every
+        // one of those rows rather than none: its own first row is where the pinned request is drawn.
+        None if editor.out_bottom() == 0 => short_region_rows(rows),
         None => editor.out_bottom(),
     }
 }
@@ -4837,6 +4841,12 @@ fn expire_notice() {
     let _ = crate::tty::write(&frame);
 }
 
+/// Whether the run's status line has a row of its own: only on a console tall enough to hold the framed
+/// editor. Below `EDITOR_MIN_ROWS` the frame is the status bar and the chat, and the line gives way.
+fn status_line_has_a_row() -> bool {
+    console_size().is_some_and(|(_, rows)| rows >= EDITOR_MIN_ROWS)
+}
+
 fn status_visible() -> bool {
     console_input().0.lock().map(|state| state.editor.as_ref().map(|e| e.row == 0 || e.status).unwrap_or(true)).unwrap_or(true)
 }
@@ -4857,18 +4867,22 @@ fn panel_open() -> bool {
 /// line) erased them. Measured on this node, idle, no key sent: the frame was rewritten every ~2 s at
 /// the pre-resize geometry and never at the console's, so waiting cannot fix it.
 ///
-/// Pure, so the rule is a decision a test makes without a terminal. `laid_out_rows` is the height the
-/// frame was last laid out for (`ConsoleInput::layout_rows`, or `editor.row + 1` before the first
-/// resize), never a number read back out of the editor's own row.
-fn editor_geometry(columns: i32, rows: i32, laid_out_rows: usize) -> (usize, usize) {
-    if rows < EDITOR_MIN_ROWS { (columns as usize, laid_out_rows.max(1)) } else { (columns as usize, rows as usize) }
+/// `EDITOR_MIN_ROWS` is the floor for the BOX, not for the frame: below it the frame is still laid out
+/// for the console's own rows, and what it holds is the status bar on the last row and the chat
+/// (the pinned request first) above it (`short_region_rows`, `wa_term`'s `footer_frame`).
+///
+/// Pure, so the rule is a decision a test makes without a terminal. The height is the CONSOLE's at
+/// every height: that is what makes the tick a fixed point - there is no number carried from the last
+/// layout (`editor.row + 1`) to feed back, so a shrink cannot walk the box up a row per tick.
+fn editor_geometry(columns: i32, rows: i32) -> (usize, usize) {
+    (columns.max(1) as usize, rows.max(1) as usize)
 }
 
-/// The height the frame was last laid out for, from the state's own record; before the first resize
-/// that is the rows the editor is already on (the same number: `row + 1`).
-fn laid_out_rows(state: &ConsoleInput) -> usize {
-    if state.layout_rows > 0 { return state.layout_rows }
-    state.editor.as_ref().map(|editor| editor.row + 1).unwrap_or(1)
+/// The rows the transcript gets at a console too short for the box: everything above the session
+/// status bar, the bar keeping the last row. At 3 rows that is 2 - the pinned request on the first and
+/// the chat's own last row under it - and it is never 0, because a frame with no row is no frame.
+fn short_region_rows(rows: usize) -> usize {
+    rows.saturating_sub(1).max(1)
 }
 
 /// Keep the raw editor's rows attached to the current viewport while Lua is
@@ -4878,8 +4892,7 @@ fn refresh_editor_size() -> Option<usize> {
     let (lock, _) = console_input();
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
     if state.editor.as_ref()?.row == 0 { return None; }
-    let laid_out = laid_out_rows(&state);
-    let (columns, rows) = editor_geometry(columns, rows, laid_out);
+    let (columns, rows) = editor_geometry(columns, rows);
     resize_console(&mut state, columns, rows);
     refresh_build(&mut state);
     refresh_tool_progress(&mut state);
@@ -4890,49 +4903,53 @@ fn refresh_editor_size() -> Option<usize> {
 mod editor_geometry_tests {
     use super::*;
 
-    /// The pinned-request-pty row's shrink (60x3) and the rule that fixes it: the WIDTH is the
-    /// console's at every height, and the height is the console's only when it can hold the frame -
-    /// below `EDITOR_MIN_ROWS` the box keeps the rows it has instead of being thrown away with the
-    /// width, which is what wrapped the status bar.
+    /// The frame is laid out for the console it is ON, at every height: the pinned-request-pty row's
+    /// shrink (60x3) must not leave the editor believing it has 100 columns and 40 rows, which is what
+    /// wrote the model past the terminal and wrapped the status bar.
     #[test]
-    fn a_short_console_keeps_its_rows_and_takes_the_width() {
-        assert_eq!(editor_geometry(60, 3, 40), (60, 40), "60x3 over a 40-row box: the width moves, the rows stay");
-        assert_eq!(editor_geometry(100, 40, 40), (100, 40), "a console that holds the frame is used whole");
-        assert_eq!(editor_geometry(70, 9, 30), (70, 30), "9 rows is still below the floor");
-        assert_eq!(editor_geometry(70, 10, 30), (70, 10), "10 rows is the floor: the console's own height");
+    fn the_frame_is_laid_out_for_the_console_at_every_height() {
+        assert_eq!(editor_geometry(60, 3), (60, 3), "60x3: both numbers are the console's");
+        assert_eq!(editor_geometry(100, 40), (100, 40), "a console that holds the box is used whole");
+        assert_eq!(editor_geometry(70, 9), (70, 9), "9 rows is below the box's floor and still laid out");
+        assert_eq!(editor_geometry(0, 0), (1, 1), "a console that answers nothing is one row, never zero");
     }
 
-    /// The width is never the stale one, which is the whole point: a frame laid out for the old width
-    /// writes the model past a narrower terminal and the terminal wraps it.
-    #[test]
-    fn the_width_is_never_the_old_one() {
-        for rows in [1, 3, 9] {
-            assert_eq!(editor_geometry(60, rows, 40).0, 60, "rows {rows}: the columns are the console's");
-        }
-    }
-
-    /// A TICK IS A FIXED POINT (Fable, 03/12 11:13Z). `refresh_editor_size` runs on every tick of the
-    /// reader thread and the key path runs it again on every key, so the height it feeds back has to be
-    /// the height the frame was laid out FOR, not a number read out of the editor's own row: a rule that
-    /// reads its own answer walks the box up one row per tick while the window stays short.
-    ///
-    /// Three ticks at 60x3 over a 40-row frame, carrying `layout_rows` exactly as `resize_console`
-    /// records it: the height, the editor row it puts the box on (`rows - 1`), and therefore the status
-    /// row - which is a function of that same height and nothing else - are identical after the first
-    /// and the third.
+    /// A TICK IS A FIXED POINT, STRUCTURALLY (Fable, 03/12 11:13Z). `refresh_editor_size` runs on every
+    /// tick of the reader thread and the key path runs it again on every key. It used to feed back a
+    /// height derived from the LAST layout (`editor.row + 1`), so the ruling had to be a fixed point; the
+    /// height now comes from the console on every tick, so a short window can never walk the box up.
+    /// Three ticks at 60x3: the geometry, and the editor row it puts the box on, are the same each time.
     #[test]
     fn three_ticks_at_a_short_console_do_not_move_the_box() {
-        let mut laid_out = 40usize;   // a 40-row frame, laid out before the window shrank
         let mut after = Vec::new();
         for tick in 1..=3 {
-            let (columns, rows) = editor_geometry(60, 3, laid_out);
-            assert_eq!(columns, 60, "tick {tick}: the width follows the console");
-            assert_eq!(rows, 40, "tick {tick}: the short console keeps the rows the frame was laid out for");
-            laid_out = rows;                     // what `resize_console` writes back
-            after.push((laid_out, laid_out - 1)); // (the laid-out height, the editor row)
+            let (columns, rows) = editor_geometry(60, 3);
+            assert_eq!((columns, rows), (60, 3), "tick {tick}: the console's own geometry, every time");
+            after.push((rows, rows - 1));   // (the height the frame is laid out for, the editor row)
         }
         assert_eq!(after[0], after[2], "the box creeps up the screen: {after:?}");
-        assert_eq!(after[0].1, 39, "the editor row the box had before the shrink");
+        assert_eq!(after[0].1, 2, "three rows put the editor's last row on row index 2");
+    }
+
+    /// THE ROWS A SHORT CONSOLE HAS (Fable, 03/12): everything above the status bar, the bar keeping the
+    /// last row. At 3 rows the transcript gets 2 - the pinned request on the first and the chat's own
+    /// last row under it - and a frame never gets zero rows.
+    #[test]
+    fn a_short_console_gives_the_transcript_the_rows_above_the_bar() {
+        assert_eq!(short_region_rows(3), 2, "3 rows: the pinned request and the chat, the bar under them");
+        assert_eq!(short_region_rows(2), 1);
+        assert_eq!(short_region_rows(4), 3);
+    }
+
+    /// The run's line has a row of its own only on a console that can hold the box: on a shorter one the
+    /// ticker gives way instead of writing over the pinned request. (`status_line_has_a_row` asks the
+    /// console; here the boundary is the one the constant names.)
+    #[test]
+    fn the_box_floor_is_the_status_lines_floor() {
+        assert_eq!(EDITOR_MIN_ROWS, 10);
+        for (rows, has_a_row) in [(3, false), (9, false), (10, true), (40, true)] {
+            assert_eq!(rows >= EDITOR_MIN_ROWS, has_a_row, "rows {rows}");
+        }
     }
 }
 
@@ -5001,6 +5018,11 @@ fn refresh_tool_progress(state: &mut ConsoleInput) {
 /// The framed layout, bottom up (the twin of `cli_view.screen_rows` with an editor):
 /// footer on the last row, the input box's bottom border above it, `height` draft rows and the
 /// top border above that, then the status line, and the output region above everything.
+///
+/// THE FLOOR IS THE BOX's, NOT THE FRAME's (Fable, 03/12): below `EDITOR_MIN_ROWS` a console still gets a
+/// frame - the session status bar on its last row and the transcript (the pinned request first) above
+/// it - and what it loses is the box and the run's status line. `short_region_rows` is the region and
+/// `wa_term`'s `footer_frame` is the bar; `status_line_has_a_row` is what the ticker asks.
 const EDITOR_MIN_ROWS: i32 = 10;
 
 fn resize_console(state: &mut ConsoleInput, columns: usize, rows: usize) {
@@ -5014,10 +5036,6 @@ fn resize_console(state: &mut ConsoleInput, columns: usize, rows: usize) {
     let mut frame = String::from("\x1b[?25l");
     for row in (state.region + 1).max(1)..=old_rows.min(rows) { frame.push_str(&format!("\x1b[{row};1H\x1b[2K")); }
     set_editor(state, crate::screen::EditorSetup { row: Some(rows - 1), width: Some(columns), ..Default::default() });
-    // THE ONE WRITER of "the height this frame was laid out for": whatever the caller's height came
-    // from - the console, or the carried one on a console too short to hold the frame - the frame now
-    // IS laid out for it, and the next tick asks this field instead of the editor's own row.
-    state.layout_rows = rows.max(1);
     if state.panel.is_some() {
         let sized = state.transcript.panel_size(columns, rows);
         state.panel = Some(sized);
@@ -5173,8 +5191,7 @@ fn console_reader() {
                         // The same rule as `refresh_editor_size`: the columns at every height, the rows
                         // only when the console can hold the frame (`editor_geometry`).
                         if let Some((columns, rows)) = console_size() {
-                            let laid_out = laid_out_rows(&state);
-                            let (columns, rows) = editor_geometry(columns, rows, laid_out);
+                            let (columns, rows) = editor_geometry(columns, rows);
                             resize_console(&mut state, columns, rows);
                         }
                     }
