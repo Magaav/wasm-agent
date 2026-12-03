@@ -285,6 +285,11 @@ if command == "update" or command == "--update" then
       ui:finish(screen.current(quick.commit))
       return
     end
+    -- FROM -> TO, BEFORE ANYTHING IS DONE (C2 a, 03/12; the bar is `mise upgrade`, which names both versions
+    -- before it works). STEP 0 measured the old screen: `checking for updates`, then nothing about a version
+    -- until the last line, and the "from" printed nowhere at all. Reads only (installed.txt, objects on disk, and
+    -- the ls-remote the fast path above already made); the words are update_screen's, the same /update says.
+    ui:line(redact.text(screen.from_to(updater.from_to({ quick = quick }))))
     report = updater.run({ reason = "requested with `wa update`" })
     -- THE PLAN SAID WHAT THIS INSTALL IS: a download or a build (follow.plan). It is a note now: on the
     -- screen the phase itself says `downloading` or `compiling`, from the installer's own words.

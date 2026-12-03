@@ -755,6 +755,60 @@ function M.version_at(tree, commit)
   return version ~= "" and version or nil
 end
 
+-- WHAT THIS NODE RUNS AND WHAT AN UPDATE WOULD INSTALL, BEFORE ANYTHING IS DONE (C2 a, 03/12): the facts behind
+-- the line `from v0.1.3 (81611d2a) -> v0.1.4 (75077892)` (lua/core/update_screen.lua M.from_to draws it, for
+-- `wa update` and `/update` alike). Reads only: installed.txt, `git show` from objects already on disk, and the
+-- ONE `git ls-remote` the fast path already made (`options.quick`, M.up_to_date's answer) - asked again only when
+-- that answer did not reach origin. Nothing is fetched, merged, backed up or written.
+--
+-- What is NOT knowable before the work is said, never guessed (`to_note`):
+--   * a release node (no tree): the target is the bundle the installer's own check names, and that check is the
+--     install's first step (published_bundle / run_release), so the line says so;
+--   * a tree node whose origin moved to a commit this tree has not fetched: the commit is known (ls-remote) but
+--     its version is a file inside it, which only the fetch brings here;
+--   * origin did not answer, or the node is offline: the target is named after the fetch.
+function M.from_to(options)
+  local o = options or {}
+  local install = o.install or M.install_dir()
+  local record = installed_record(install)
+  local tree = o.tree or M.runtime_tree(install)
+  local answer = { from_commit = trim(record.source_commit_hint or record.commit or "") }
+  if type(tree) == "string" and tree ~= "" and answer.from_commit ~= "" then
+    answer.from_version = M.version_at(tree, answer.from_commit)
+  end
+  if not answer.from_version then
+    local stated = trim(record.version or record.release or "")
+    if stated:match("^v?%d+%.%d+") then answer.from_version = stated end
+  end
+  if type(tree) ~= "string" or tree == "" then
+    answer.to_note = "the newest published bundle; the installer names it after its own check"
+    return answer
+  end
+  local quick = type(o.quick) == "table" and o.quick or {}
+  if quick.known == true and quick.current == true then
+    answer.to_commit, answer.to_version = answer.from_commit, answer.from_version
+    return answer
+  end
+  local origin = trim(quick.origin or "")
+  if origin == "" then
+    local offline = o.offline == true or (o.offline == nil and host.getenv and (host.getenv("WA_OFFLINE") or "") ~= "")
+    if offline then
+      answer.to_note = "origin/main, not asked: this node is offline"
+      return answer
+    end
+    local asked = shell("timeout 5 git -C " .. quote(slashes(tree)) .. " ls-remote --heads origin main 2>/dev/null")
+    origin = trim(asked and (asked.code or 1) == 0 and tostring(asked.stdout or ""):match("^(%x+)") or "")
+  end
+  if origin == "" then
+    answer.to_note = "origin/main did not answer, so the target is named after the fetch"
+    return answer
+  end
+  answer.to_commit = origin
+  answer.to_version = M.version_at(tree, origin)
+  if not answer.to_version then answer.to_note = "its version is read once the fetch brings that commit here" end
+  return answer
+end
+
 function M.installed_updater(install)
   if type(install) ~= "string" or install == "" then return nil end
   local path = slashes(install) .. "/scripts/install.sh"

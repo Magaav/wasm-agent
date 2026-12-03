@@ -1685,6 +1685,10 @@ function M.run(argv)
         pcall(host.write_file, banner.build_path(), json.encode({ state = state, phase = phase, started_at = started, at = now }))
       end
       status("updating", "checking for updates")
+      -- FROM -> TO FIRST, in the words `wa update` prints (lua/core/update_screen.lua M.from_to, C2 a 03/12).
+      local screen = dofile("lua/core/update_screen.lua")
+      local from_to = updater.from_to({})
+      ui.say(redact.text(screen.from_to(from_to)))
       local report = updater.run({
         reason = "requested from the interactive chat",
         session_id = agent.session_id,
@@ -1698,16 +1702,28 @@ function M.run(argv)
       -- the update's own outcome never reached the session that asked for it). The verdict sentence is built by
       -- update_screen - the module the shell path uses - so the two surfaces cannot drift into saying different
       -- things about the same deploy, and a FAILED update is said out loud rather than left in a status file.
-      local screen = dofile("lua/core/update_screen.lua")
-      local seconds = math.max(0, math.floor((host.now and host.now() or os.time()) - started))
+      --
+      -- WHAT IS TRUE WHEN THIS CALL RETURNS (C2 a, 03/12). It used to print `screen.updated(...)` for every answer
+      -- that was not a failure - "updated to 75077892 in 0:01" for a request the sentinel had only QUEUED, and for
+      -- "already current" too. The install replaces this very process, so the last line `wa update` prints ("updated
+      -- to v0.1.4 (75077892) in N") cannot be printed here: the sentinel wakes this session with the result instead.
+      -- Here the line is the owner's, for what has happened: current, queued, or not updated.
       local failed = report.ok ~= true
-      local verdict
+      local verdict, state
       if failed then
-        verdict = screen.not_updated(tostring(report.message or report.error or "the update did not happen"))
+        verdict, state = screen.not_updated(tostring(report.message or report.error or "the update did not happen")), "failed"
+      elseif report.status == "current" then
+        verdict, state = screen.current(tostring(report.installed_commit or report.commit or from_to.from_commit or "")), "current"
       else
-        verdict = screen.updated(report.version, tostring(report.commit or report.installed_commit or ""), seconds)
+        -- After the request the tree IS at the target (sync_source fetched it), so the commit the request names is
+        -- the truth, and its version is readable now even when it was not before the fetch.
+        if report.commit and tostring(report.commit) ~= "" then
+          from_to.to_commit = tostring(report.commit)
+          from_to.to_version = updater.version_at(report.tree, from_to.to_commit) or from_to.to_version
+        end
+        verdict, state = screen.queued(from_to), "updating"
       end
-      status(failed and "failed" or "installed", verdict)
+      status(state, verdict)
       ui.say(redact.text(verdict))
       if failed then
         -- A FAILED UPDATE BELONGS IN THE THREAD, not only in build-status.json: the person asked here, and this

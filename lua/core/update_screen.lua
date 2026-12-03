@@ -66,17 +66,51 @@ function M.identity(version, commit)
   return tag .. " · " .. sha
 end
 
--- "updated to v0.1.2 · 82f57859 in 0:48". The install FINISHED: the one line that says so exists.
-function M.updated(version, commit, seconds)
+-- "v0.1.4 (75077892)": a build as the update lines name it - the version it declares, then eight characters of
+-- its commit (a release's `node-` and a compiled build's `va` prefix stripped). The ONE spelling of "which build"
+-- in every line below, so the before line, the queued line and the last line cannot name one build two ways.
+-- nil when neither is known: the caller says what it does know instead.
+function M.who(version, commit)
   local sha = trim(commit):gsub("^node%-", ""):gsub("^va", ""):sub(1, 8)
   local tag = trim(version)
   if tag ~= "" and tag:sub(1, 1) ~= "v" then tag = "v" .. tag end
-  local who
-  if tag ~= "" and sha ~= "" then who = tag .. " (" .. sha .. ")"
-  elseif tag ~= "" then who = tag
-  elseif sha ~= "" then who = sha
-  else who = "the new build" end
-  return "updated to " .. who .. " in " .. M.clock(seconds)
+  if tag ~= "" and sha ~= "" then return tag .. " (" .. sha .. ")" end
+  if tag ~= "" then return tag end
+  if sha ~= "" then return sha end
+  return nil
+end
+
+-- "updated to v0.1.2 (82f57859) in 0:48". The install FINISHED: the one line that says so exists.
+function M.updated(version, commit, seconds)
+  return "updated to " .. (M.who(version, commit) or "the new build") .. " in " .. M.clock(seconds)
+end
+
+-- THE LINE BEFORE ANYTHING IS DONE (mission wa-update-is-as-plain-as-mise-upgrade, C2 a): what this node runs and
+-- what the update would install, the way `mise upgrade` says it before it works:
+--   "from v0.1.3 (81611d2a) -> v0.1.4 (75077892)"
+-- `ft` is lua/core/update.lua M.from_to's answer. A target that cannot be known before the work is not invented:
+-- the line names what IS known and why the rest is not (`to_note`):
+--   "from v0.1.3 (81611d2a) -> 75077892 (its version is read once the fetch brings that commit here)"
+--   "from v0.1.3 (81611d2a) -> the newest published bundle (the installer names it after its own check)"
+function M.from_to(ft)
+  local f = type(ft) == "table" and ft or {}
+  local from = M.who(f.from_version, f.from_commit) or "an install whose record names no commit"
+  local to = M.who(f.to_version, f.to_commit)
+  local note = trim(f.to_note)
+  local target
+  if to and note ~= "" then target = to .. " (" .. note .. ")"
+  elseif to then target = to
+  else target = note ~= "" and note or "a target this node cannot name before the work" end
+  return "from " .. from .. " -> " .. target
+end
+
+-- "queued: v0.1.4 (75077892) installs when this node is idle. This is not done yet." A request the sentinel
+-- has and has not performed: `/update` in a chat ends here, because the install replaces the process that
+-- would print the last line (the sentinel wakes the session with the result instead).
+function M.queued(ft)
+  local f = type(ft) == "table" and ft or {}
+  local to = M.who(f.to_version, f.to_commit) or "the update"
+  return "queued: " .. to .. " installs when this node is idle. This is not done yet."
 end
 
 -- "already up to date (82f57859)": an answer, not a step. The commit is what this node RUNS.

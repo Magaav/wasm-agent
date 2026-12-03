@@ -306,6 +306,13 @@ case "$FIRST" in
   "checking for updates  0:00") : ;;
   *) fail "the FIRST line must be the work starting, before anything is fetched or asked, got: $FIRST" ;;
 esac
+# BEFORE ANYTHING IS DONE, FROM -> TO (C2 a, 03/12): the second line names the commit this node runs and the one
+# the update installs - the words are lua/core/update_screen.lua M.from_to's, the same /update prints.
+SECOND="$(sed -n 2p "$W/out.txt")"
+case "$SECOND" in
+  "from "*" -> "*) : ;;
+  *) fail "the second line must be the from/to line, before the work, got: $SECOND" ;;
+esac
 LAST_NEWEST="$(tail -1 "$W/out.txt")"
 case "$LAST_NEWEST" in
   "log: "*) : ;;
@@ -348,14 +355,16 @@ if command -v script >/dev/null 2>&1; then
   PTY_CODE=$?
   [ "$PTY_CODE" = 0 ] || fail "the pty run must exit 0 (it exited $PTY_CODE)"
   # A terminal: the phase line is erased and rewritten, so the raw bytes carry a carriage return and an
-  # erase-to-end-of-line, and the run leaves TWO lines behind (what happened, and the log).
+  # erase-to-end-of-line, and the run leaves THREE lines behind: the from/to line printed before the work (C2 a,
+  # 03/12: the "from" was printed nowhere), what happened, and the log.
   tr -cd '\r' < "$W/pty.txt" | grep -q . || fail 'a terminal must get the phase rewritten in place (no carriage return was written)'
   tr -cd '\033' < "$W/pty.txt" | grep -q . || fail 'a terminal must get the erase-to-end-of-line sequence when the line is redrawn'
   PTY_LINES=$(awk 'END{print NR}' "$W/pty.txt")
-  [ "$PTY_LINES" = 2 ] || fail "a terminal must be left with TWO lines after the run (what happened, and the log), got $PTY_LINES"
+  [ "$PTY_LINES" = 3 ] || fail "a terminal must be left with THREE lines after the run (from/to, what happened, and the log), got $PTY_LINES"
+  grep -q '^from ' "$W/pty.txt" || fail 'a terminal must keep the from/to line printed before the work'
   # a pipe never rewrites: no carriage return and no escape byte in the captured output
   tr -cd '\r' < "$W/out.txt" | grep -q . && fail 'a pipe got a carriage return: the line was rewritten into a captured log'
-  echo '  ok: a terminal got one line rewritten in place (\r + erase) and was left with 2 lines; a pipe got none'
+  echo '  ok: a terminal got one line rewritten in place (\r + erase) and was left with 3 lines; a pipe got none'
 else
   echo '  skip: no script(1) to drive a pty'
 fi
