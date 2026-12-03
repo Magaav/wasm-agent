@@ -370,6 +370,7 @@ end
 -- with the time it last worked - which is Victor's own test of this feature ('wa health lists every
 -- feature with last worked: <time>').
 function M.lines(now)
+  now = now_seconds(now)
   local rows, why = M.report(now)
   if not rows then return { 'features: unreadable (' .. tostring(why) .. ')' } end
   local counts = { working = 0, stale = 0, failing = 0, never = 0, ['off-node'] = 0, dormant = 0 }

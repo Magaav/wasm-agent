@@ -102,6 +102,11 @@ BIND = os.environ.get("WA_VAULT_BIND", "0.0.0.0")
 # The admin listener can be bound apart from the proxy, so a deployment can keep the token-gated page off
 # the network the agent shares with the vault (the proxy must stay reachable from the agent; the page need not).
 ADMIN_BIND = os.environ.get("WA_VAULT_ADMIN_BIND", BIND)
+# The proxy answers only to its own loopback Host (127.0.0.1, localhost or [::1] with PROXY_PORT). A
+# deployment that reaches it by another name - a container's DNS name, a published port, a LAN address -
+# names each exact Host value it uses here, comma-separated (`wa-vault:8810,192.168.1.27:8765`).
+PROXY_HOSTS = frozenset(host.strip().lower() for host in os.environ.get("WA_VAULT_PROXY_HOSTS", "").split(",")
+                        if host.strip())
 UPSTREAM_TIMEOUT = float(os.environ.get("WA_VAULT_UPSTREAM_TIMEOUT", "3600"))
 
 PROVIDERS = ("opencode-go", "anthropic", "anthropic-api")
@@ -1199,48 +1204,72 @@ class Handler(BaseHTTPRequestHandler):
 
 class ProxyHandler(Handler):
     def do_GET(self):
+        if self.foreign_host() or self.browser_request():
+            return
         if self.path == "/status":
             store = read_store()
             return self.send_json(200, {"providers": public_status(store), "mcp": mcp_status(store)})
         self.proxy()
 
     def do_POST(self):
+        if self.foreign_host() or self.browser_request():
+            return
         if self.path.startswith("/login/"):
             return self.login()
         self.proxy()
 
     def do_DELETE(self):
+        if self.foreign_host() or self.browser_request():
+            return
         if self.path.startswith("/mcp/"):
             return self.mcp_proxy()  # an MCP client closes its session with DELETE
         self.read_body()
         self.send_error_json(404, "vault_no_route", "wa-vault has no route for " + self.path.split("?")[0])
 
-    def mcp_door_check(self):
-        """A browser must not reach /login/mcp. A web page can POST to loopback with no preflight when the body
-        is text/plain, and the older doors parse any body as JSON; a page also never sends a request without
-        Origin or Sec-Fetch-Site, and DNS rebinding shows in Host. So: JSON by its media type, no browser
-        header, and the Host of this loopback listener - each refused by name, before the body is read as JSON."""
+    def foreign_host(self):
+        """THE WHOLE PROXY LISTENER answers only to its own Host. DNS rebinding shows in Host: a page whose name
+        now resolves to 127.0.0.1 sends ITS name, and could then have the vault USE a credential on a route or
+        write a /login door and read the answer. So every request, on every route, carries one Host that is
+        this loopback listener's (or one named in WA_VAULT_PROXY_HOSTS); any other is refused before its body
+        is read. Answers True when it refused."""
+        hosts = self.headers.get_all("Host") or []
+        port = self.server.server_address[1]  # the port this listener is bound to (PROXY_PORT when served by main)
+        allowed = {"%s:%d" % (host, port) for host in ("127.0.0.1", "localhost", "[::1]")} | PROXY_HOSTS
+        if len(hosts) == 1 and hosts[0].strip().lower() in allowed:
+            return False
+        self.close_connection = True  # refused bodies are never read, forwarded or retained
+        self.send_error_json(403, "vault_door_host", "wa-vault's proxy answers only to its own listener's Host")
+        return True
+
+    def browser_request(self):
+        """foreign_host's sibling: NO REAL CLIENT OF THE PROXY IS A BROWSER (wa's host.http, node fetch for the
+        mcp route: neither sends Origin or Sec-Fetch-Site), and a page needs no preflight to make the vault
+        spend a credential on a request the page wrote (a text/plain POST to a route). So any request carrying
+        Origin or Sec-Fetch-Site is refused on every route of this listener, before its body is read.
+        Answers True when it refused."""
+        if self.headers.get("Origin") is None and self.headers.get("Sec-Fetch-Site") is None:
+            return False
+        self.close_connection = True  # refused bodies are never read, forwarded or retained
+        self.send_error_json(403, "vault_door_browser", "wa-vault's proxy is not reachable from a browser")
+        return True
+
+    def door_check(self):
+        """EVERY /login DOOR TAKES JSON ONLY. A web page can POST to loopback with no preflight when the body is
+        text/plain; requiring application/json forces a preflight the vault never answers. So, before a door
+        reads its body, JSON by its media type (415). The Host (foreign_host) and the browser headers
+        (browser_request) were refused for the whole listener before this. The CLI (lua/core/vault.lua over
+        host.http) sends application/json and neither browser header."""
         media = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if media != "application/json":
-            raise VaultError(415, "vault_door_json_only", "the mcp door takes Content-Type: application/json only")
-        if self.headers.get("Origin") is not None or self.headers.get("Sec-Fetch-Site") is not None:
-            raise VaultError(403, "vault_door_browser", "the mcp door is not reachable from a browser")
-        self.mcp_loopback_host("door")
-
-    def mcp_loopback_host(self, what):
-        """DNS rebinding shows in Host: a page whose name now resolves to 127.0.0.1 sends ITS name. Only this
-        loopback listener's own Host is answered, on the mcp door and on the mcp route alike."""
-        hosts = self.headers.get_all("Host") or []
-        allowed = {"%s:%d" % (host, PROXY_PORT) for host in ("127.0.0.1", "localhost", "[::1]")}
-        if len(hosts) != 1 or hosts[0].strip().lower() not in allowed:
-            raise VaultError(403, "vault_door_host", "the mcp %s answers only to its loopback listener's Host" % what)
+            self.close_connection = True
+            raise VaultError(415, "vault_door_json_only", "a /login door takes Content-Type: application/json only")
 
     def login(self):
         """The CLI's door: store a key. Never answers with a value."""
         try:
+            self.door_check()  # one rule, before every door below
             body = self.read_body()
             if self.path.startswith("/login/mcp/"):
-                self.mcp_door_check()
                 try:
                     payload = json.loads(body) if body else {}
                 except ValueError:
@@ -1403,15 +1432,8 @@ class ProxyHandler(Handler):
         name, rest = target
         # THE ROUTE IS NOT A BROWSER'S EITHER. The generation is small and public in /status, so a DNS-rebound page
         # could name it, have the vault call the upstream with the user's token, and READ the answer - the user's
-        # data. So the Host must be this loopback listener's, and a request carrying Origin is refused. (Node's
-        # fetch, the real client, sends Sec-Fetch-Mode but no Origin and no Sec-Fetch-Site: Origin alone is refused.)
-        try:
-            if self.headers.get("Origin") is not None:
-                raise VaultError(403, "vault_door_browser", "the mcp route is not reachable from a browser")
-            self.mcp_loopback_host("route")
-        except VaultError as error:
-            self.close_connection = True  # refused bodies are never forwarded or retained
-            return self.send_error_json(error.status, error.code, error.message)
+        # data. A foreign Host and a request carrying Origin or Sec-Fetch-Site were refused for the whole listener
+        # (foreign_host, browser_request). Node's fetch, the real client, sends Sec-Fetch-Mode but neither of those.
         try:
             body = self.read_body()
         except VaultError as error:
