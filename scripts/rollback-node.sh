@@ -380,7 +380,10 @@ fi
 # watcher kept executing the image this rollback replaced (avell rehearsal 2 and 3: its /proc/<pid>/exe "(deleted)").
 # This script runs INSIDE that watcher (`wa update --rollback` is a sentinel `request run`), so restarting it from
 # here would end this script mid-answer (rehearsal 2, R3). The restart is handed to a transient user unit, outside
-# the watcher's control group, a moment after this script has answered: the restored wa-sentinel asks its own
+# the watcher's control group, that WAITS FOR THIS SCRIPT'S PID TO BE GONE (Fable 03/12: a fixed "sleep 2" landed while
+# the node restart and its verification were still running - the node alone answers at 2.7 s), bounded by
+# WA_ROLLBACK_SENTINEL_WAIT (120 s; past it the unit restarts anyway and says so in its journal), then gives the
+# watcher WA_ROLLBACK_SENTINEL_GRACE (3 s) to record this answer, and only then the restored wa-sentinel asks its own
 # supervisor (`wa-sentinel restart`). The same rule as scripts/deploy.sh: only a watcher that is not already
 # running the installed bytes is restarted, and a watcher intentionally stopped is left stopped.
 SENTINEL_HANDOFF=""
@@ -395,9 +398,16 @@ if [ "$RESTART" = 1 ] && [ -x "$INSTALL/wa-sentinel" ]; then
     handoff_unit="wa-rollback-sentinel-$(date -u +%Y%m%d%H%M%S)-$$"
     if systemd-run --user --collect --quiet --no-block --unit "$handoff_unit" \
         ${WASM_AGENT_HOME:+--setenv=WASM_AGENT_HOME="$WASM_AGENT_HOME"} ${WA_SENTINEL_SUPERVISOR:+--setenv=WA_SENTINEL_SUPERVISOR="$WA_SENTINEL_SUPERVISOR"} \
-        /bin/sh -c 'sleep 2; exec env WA_INSTALL_DIR="$1" "$1/wa-sentinel" restart' rollback-sentinel-restart "$INSTALL" >/dev/null 2>&1; then
+        /bin/sh -c 'install=$1 pid=$2 bound=$3 grace=$4 waited=0
+          while kill -0 "$pid" 2>/dev/null; do
+            if [ "$waited" -ge "$bound" ]; then echo "rollback-node (pid $pid) is still running after ${bound}s: restarting the sentinel anyway"; break; fi
+            sleep 1; waited=$((waited + 1))
+          done
+          [ "$waited" -ge "$bound" ] || { echo "rollback-node (pid $pid) ended after ${waited}s; restarting the sentinel in ${grace}s"; sleep "$grace"; }
+          exec env WA_INSTALL_DIR="$install" "$install/wa-sentinel" restart' rollback-sentinel-restart \
+        "$INSTALL" "$$" "${WA_ROLLBACK_SENTINEL_WAIT:-120}" "${WA_ROLLBACK_SENTINEL_GRACE:-3}" >/dev/null 2>&1; then
       SENTINEL_HANDOFF="$handoff_unit"
-      say "the watching sentinel (pid $watch_pid) runs the image this rollback replaced; its restart onto the restored wa-sentinel is handed to the transient unit $handoff_unit (outside the watcher, so this answer is not cut short; read it with: journalctl --user -u $handoff_unit)"
+      say "the watching sentinel (pid $watch_pid) runs the image this rollback replaced; its restart onto the restored wa-sentinel is handed to the transient unit $handoff_unit, which waits for this script (pid $$) to end first, so this answer is not cut short; read it with: journalctl --user -u $handoff_unit"
     else
       say "warning: the watching sentinel (pid $watch_pid) still runs the image this rollback replaced, and systemd-run refused the hand-off; restart it yourself: $INSTALL/wa-sentinel restart"
     fi

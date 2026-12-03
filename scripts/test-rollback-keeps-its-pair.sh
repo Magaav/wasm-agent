@@ -215,5 +215,84 @@ printf 'via=upgrade.sh\n' > "$INS2/installed.txt"
 deploy "$INS2" "$NEXT" > "$WORK/unverified2.out" 2>&1
 check 'grep -q "kept pair untouched" "$WORK/unverified2.out" && [ "$(pair_digest "$INS2")" = "$PAIR2" ]' "an unverified install replaced an existing pair: $(cat "$WORK/unverified2.out")"
 
+# ---- THE HAND-OFF WAITS FOR THIS SCRIPT (Fable 03/12, review of R8 item 1) ----------------------------------
+# rollback-node.sh runs INSIDE the watcher (a sentinel 'request run'), and the watcher's restart ends its whole
+# group - here as systemd ends a unit's cgroup. The node's restart takes 5 s (the rehearsal's node answered at 2.7 s,
+# then verify ran), so a hand-off that fires on a fixed timer cuts the rollback short. Stand-ins: the watcher and the
+# programs are real processes (the sentinel a copy of bash running scripts found on PATH, the node a copy of sleep), so
+# /proc/<pid>/exe answers "which bytes run"; systemctl and systemd-run are shims (systemd-run = setsid, outside the
+# watcher's group). Nothing of the machine's own systemd is asked anything.
+R1="$WORK/r1"; INS1="$R1/bin"; SCR="$R1/scr"
+mkdir -p "$INS1/rollback" "$SCR" "$R1/shim" "$R1/empty"
+BASE_PATH="${PATH#"$WORK/shim:"}"
+cp "$(command -v sleep)" "$INS1/rollback/wa"; cp "$(command -v sleep)" "$INS1/wa"; printf 'newer' >> "$INS1/wa"
+cp "$(command -v bash)" "$INS1/rollback/wa-sentinel"; cp "$(command -v bash)" "$INS1/wa-sentinel"; printf 'newer' >> "$INS1/wa-sentinel"
+chmod 755 "$INS1/wa" "$INS1/wa-sentinel" "$INS1/rollback/wa" "$INS1/rollback/wa-sentinel"
+printf 'commit=%s\n' "$OLD" > "$INS1/rollback/installed.txt"; printf 'commit=%s\n' "$NEW" > "$INS1/installed.txt"
+cat > "$SCR/status" <<EOF
+echo "sentinel:  up    watching (pid \$(cat "$R1/watcher.pid" 2>/dev/null || echo 0))"
+EOF
+cat > "$SCR/restart" <<EOF
+old="\$(cat "$R1/watcher.pid" 2>/dev/null)"
+group="\$(ps -o pgid= -p "\$old" 2>/dev/null | tr -d ' ')"
+echo "restart: ending watcher group \$group" >> "$R1/journal"
+[ -z "\$group" ] || kill -TERM -- "-\$group" 2>/dev/null
+sleep 0.3
+setsid -f "\$WA_INSTALL_DIR/wa-sentinel" watch-loop >/dev/null 2>&1 < /dev/null
+EOF
+cat > "$SCR/watch-loop" <<EOF
+echo \$\$ > "$R1/watcher.pid"
+if [ ! -f "$R1/ran" ]; then
+  touch "$R1/ran"
+  ( cd "$R1/empty" && WA_INSTALL_DIR="$INS1" WA_ROLLBACK_SENTINEL_GRACE=0 bash "$ROOT_DIR/scripts/rollback-node.sh" --install "$INS1" > "$R1/rollback.out" 2>&1; echo \$? > "$R1/rollback.rc" )
+fi
+while :; do sleep 1; done
+EOF
+cat > "$R1/shim/systemctl" <<EOF
+#!/bin/bash
+[ "\$1" = --user ] && shift
+case "\$1" in
+  show-environment|is-active) exit 0 ;;
+  list-units) echo "wa-r1.service loaded active running fake node"; exit 0 ;;
+  show) if [ "\$2" = wa-r1.service ]; then cat "$R1/serve.pid" 2>/dev/null || echo 0; else echo 0; fi; exit 0 ;;
+  stop) p="\$(cat "$R1/serve.pid" 2>/dev/null)"; [ "\${p:-0}" -gt 0 ] && kill "\$p" 2>/dev/null; echo 0 > "$R1/serve.pid"; exit 0 ;;
+  restart)
+    p="\$(cat "$R1/serve.pid" 2>/dev/null)"; [ "\${p:-0}" -gt 0 ] && kill "\$p" 2>/dev/null   # never 'kill 0': that is this whole group
+    sleep 5   # the slow node: the rollback is still verifying long after a fixed 2 s timer would have fired
+    setsid -f bash -c 'echo \$\$ > "\$1/serve.pid"; exec -a "wa serve" "\$2" 600' _ "$R1" "$INS1/wa" >/dev/null 2>&1 < /dev/null
+    sleep 0.3; exit 0 ;;
+esac
+echo "fake systemctl: unsupported: \$*" >&2; exit 1
+EOF
+cat > "$R1/shim/systemd-run" <<EOF
+#!/bin/bash
+while [ "\$#" -gt 0 ]; do case "\$1" in --unit|--setenv|-E|-p) shift 2 ;; --*) shift ;; *) break ;; esac; done
+echo "systemd-run: unit started" >> "$R1/journal"
+setsid -f "\$@" >> "$R1/journal" 2>&1 < /dev/null
+EOF
+chmod 755 "$R1/shim/systemctl" "$R1/shim/systemd-run"
+# The node serves from the newer wa; the watcher runs the newer wa-sentinel, in a group of its own.
+setsid -f bash -c 'echo $$ > "$1/serve.pid"; exec -a "wa serve" "$2" 600' _ "$R1" "$INS1/wa" >/dev/null 2>&1 < /dev/null
+( cd "$R1/empty" && PATH="$R1/shim:$BASE_PATH:$SCR" WA_INSTALL_DIR="$INS1" setsid -f "$INS1/wa-sentinel" watch-loop >/dev/null 2>&1 < /dev/null )
+sleep 0.5
+FIRST_WATCHER="$(cat "$R1/watcher.pid" 2>/dev/null)"
+for _ in $(seq 1 60); do
+  [ -f "$R1/rollback.rc" ] && [ -n "$(cat "$R1/watcher.pid" 2>/dev/null)" ] && [ "$(cat "$R1/watcher.pid")" != "$FIRST_WATCHER" ] && break
+  sleep 0.5
+done
+sleep 0.5
+NEW_WATCHER="$(cat "$R1/watcher.pid" 2>/dev/null)"
+sed 's/^/  hand-off | /' "$R1/rollback.out" 2>/dev/null; sed 's/^/  journal | /' "$R1/journal" 2>/dev/null
+check '[ "$(cat "$R1/rollback.rc" 2>/dev/null)" = 0 ]' "R8 hand-off: the rollback inside the watcher did not exit 0 (rc=$(cat "$R1/rollback.rc" 2>/dev/null || echo 'none: the restart it handed off killed it'))"
+check 'tail -1 "$R1/rollback.out" 2>/dev/null | grep -q "^rollback-node: rollback\(_unverified\| ok\)"' "R8 hand-off: the rollback did not print its last line: $(tail -1 "$R1/rollback.out" 2>/dev/null)"
+check 'grep -q "runs the restored binary" "$R1/rollback.out" 2>/dev/null' "R8 hand-off: the 5 s node restart was not verified"
+check '[ -n "$NEW_WATCHER" ] && [ "$NEW_WATCHER" != "$FIRST_WATCHER" ] && cmp -s "/proc/$NEW_WATCHER/exe" "$INS1/wa-sentinel"' \
+  "R8 hand-off: afterwards the watcher (pid ${NEW_WATCHER:-none}, was $FIRST_WATCHER) does not execute the restored wa-sentinel"
+check 'grep -q "ended after" "$R1/journal"' "R8 hand-off: the unit did not wait for the rollback's pid: $(cat "$R1/journal" 2>/dev/null)"
+for pidfile in serve.pid watcher.pid; do
+  p="$(cat "$R1/$pidfile" 2>/dev/null)"; g="$(ps -o pgid= -p "$p" 2>/dev/null | tr -d ' ')"
+  [ -n "$g" ] && [ "$g" != 0 ] && kill -TERM -- "-$g" 2>/dev/null
+done
+
 [ "$failed" = 0 ] || { echo "FAIL test-rollback-keeps-its-pair: $failed of $((checks + failed)) checks failed" >&2; exit 1; }
 echo "rollback keeps its pair ok: $checks checks"
