@@ -63,6 +63,10 @@ TOOLCHAIN=${MISSIONS_TOOLCHAIN:-$HOME/wasm-agent/toolchain}
 TARGET_ROOT=${MISSIONS_TARGET_ROOT:-$HOME/wasm-agent/target}
 WA_BIN=${WA_BIN:-}
 WA_BIN0=$WA_BIN     # as given: use_host_wa sets WA_BIN to one mission's hosting wa, and starts from this each time
+# The node home every presence and claim read opens. mission_host owns it and sets it per mission (the hosting
+# wa's own home); this is only the answer for a read that names no mission.
+HOST_HOME=${MISSION_NODE_HOME:-$HOME/.wasm-agent}
+HOST_HOME_WHY=''
 NODE_NAME=$(hostname -s 2>/dev/null || uname -n)
 
 say() { printf '%s\n' "$*"; }
@@ -223,7 +227,8 @@ steer_row() { # <session id>
 node_boot_lease() { # <session id>
   local home store boot file
   session_id_ok "${1-}" || { printf 'unknown not a session id, so no claim can be looked up for it: [%s]' "${1-}"; return 0; }
-  home=${MISSION_NODE_HOME:-$HOME/.wasm-agent}
+  home=$HOST_HOME     # the hosting node's home (mission_host), never this node's by default
+  [ -n "$home" ] || { printf 'unknown %s' "$HOST_HOME_WHY"; return 0; }
   store=$home/resources/claims.sqlite
   command -v sqlite3 >/dev/null 2>&1 || { printf 'unknown no sqlite3 on PATH'; return 0; }
   [ -r "$store" ] || { printf 'unknown no readable %s' "$store"; return 0; }
@@ -275,7 +280,8 @@ cannot_tell() { printf '! cannot-tell %s\n' "$1"; }
 # reaches it (round 5).
 presence_rows() { # -> the session_presence rows, or '! cannot-tell <why>' and rc 2
   local home db tries attempt out err=''
-  home=${MISSION_NODE_HOME:-$HOME/.wasm-agent}
+  home=$HOST_HOME     # the hosting node's home (mission_host), never this node's by default
+  [ -n "$home" ] || { cannot_tell "$HOST_HOME_WHY, so its session_presence rows cannot be read"; return 2; }
   db=$home/memory.db
   command -v sqlite3 >/dev/null 2>&1 || {
     cannot_tell "no sqlite3 on PATH, so $db and its session_presence rows cannot be read"; return 2; }
@@ -467,13 +473,23 @@ mission_ids() { # <mission dir>
 # the env's NODE) and the env's WA= (the wa the mission ran with; else WA_BIN, else wa on PATH). Sets HOST_NODE,
 # HOST_WA, and HOST_REACH: '' when that wa can be run from here, else why it cannot. Nothing here reaches another
 # node: a host that is not this node is named, with the command, and left as it is.
+# HOST_HOME is that node's home - the memory.db and resources/ every live and claim read opens - so the run is
+# judged from the records of the node that ran it. This node's default wa has this node's home
+# (MISSION_NODE_HOME, else ~/.wasm-agent); any other wa is asked for its own ('wa paths': its 'data' line, the
+# state root WASM_AGENT_HOME resolves to), and a wa that does not answer leaves HOST_HOME empty, with
+# HOST_HOME_WHY - a read that cannot be made is 'cannot tell', never this node's records in its place.
+# THE ONE OWNER of which node, wa and home host a mission: mission_run (the live check) and end_mission_sessions
+# (the end) both read what this sets, through use_host_wa.
 mission_host() { # <mission dir>
-  local M=$1 envwa=''
+  local M=$1 envwa='' default_wa
   HOST_NODE=$(lock_field "$M" NODE)
   [ -n "$HOST_NODE" ] || HOST_NODE=$(sed -n "s/^NODE='\(.*\)'$/\1/p" "$M/env" 2>/dev/null | tail -1)
   [ -n "$HOST_NODE" ] || HOST_NODE=$NODE_NAME
   envwa=$(sed -n "s/^WA='\(.*\)'$/\1/p" "$M/env" 2>/dev/null | tail -1)
   HOST_WA=${envwa:-$(wa_bin)}
+  # A bare name (a stage with WA='wa') is the one PATH finds here.
+  case $HOST_WA in ''|*/*) ;; *) HOST_WA=$(command -v "$HOST_WA" 2>/dev/null || printf '%s' "$HOST_WA") ;; esac
+  case $envwa in ''|*/*) ;; *) envwa=$HOST_WA ;; esac
   HOST_REACH=''
   if [ "$HOST_NODE" != "$NODE_NAME" ]; then
     HOST_REACH="that node is not this one ($NODE_NAME), and this script reaches no other node"
@@ -481,6 +497,17 @@ mission_host() { # <mission dir>
     HOST_REACH="no wa is named (no WA= in $M/env, no WA_BIN, no wa on PATH)"
   elif [ ! -x "$HOST_WA" ]; then
     HOST_REACH="$HOST_WA is not an executable on this node"
+  fi
+  HOST_HOME_WHY=''
+  default_wa=${WA_BIN0:-$(command -v wa 2>/dev/null || true)}
+  if [ -n "$HOST_REACH" ]; then
+    HOST_HOME=''
+    HOST_HOME_WHY="the home of node $HOST_NODE's wa ($HOST_WA) cannot be read from here: $HOST_REACH"
+  elif [ -z "$envwa" ] || [ "$envwa" = "$default_wa" ]; then
+    HOST_HOME=${MISSION_NODE_HOME:-$HOME/.wasm-agent}
+  else
+    HOST_HOME=$("$HOST_WA" paths 2>/dev/null </dev/null | sed -n 's/^data  *//p' | head -1)
+    [ -n "$HOST_HOME" ] || HOST_HOME_WHY="the wa this mission ran with ($HOST_WA) named no home ('$HOST_WA paths' printed no 'data' line)"
   fi
   return 0
 }
@@ -515,7 +542,8 @@ mission_run() { # <mission dir>
   MR_WHY='the node could not be asked: "wa sessions" printed nothing (no wa on PATH, or no answer)'
   MR_CLEAR="make the node answer ('wa sessions 100' on $NODE_NAME), then 'scripts/mission.sh status $name' once; a launch is allowed when it answers and every session of this mission is settled"
   local M=$1 name wt marker sid id rowstate rowtitle rowage lease state upd run boot ids=() i nodehome
-  nodehome=${MISSION_NODE_HOME:-$HOME/.wasm-agent}
+  use_host_wa "$M"             # the node, wa and home that hosted this mission: every read below is theirs
+  nodehome=${HOST_HOME:-<the home of $HOST_WA>}
   name=$(basename "$M"); wt=$(wt_of "$M"); marker=$(marker_of "$name" "$wt")
   sid=$(lock_field "$M" SESSION)
   [ -n "$sid" ] || sid=$(recorded_session "$M")
@@ -1141,6 +1169,7 @@ amend_done_rc() { # <mission dir> <the UTC stamp this resume started at> -> its 
 AMEND_WHY=''
 amend_session() { # <mission dir> -> one session id, then any '! cannot-tell <why>' line, or nothing
   local M=$1 marker id state title _ row rc found='' first='' lock recorded pout prc pid age cwd why=''
+  use_host_wa "$M"             # the node, wa and home that hosted this mission
   lock=$(lock_field "$M" SESSION)
   session_id_ok "${lock:-}" || lock=''
   recorded=$(recorded_session "$M")
@@ -1756,6 +1785,7 @@ cmd_prove() {
   # The lock is bound to the session by the runner, and the runner may not have bound it yet; the node's own presence
   # row for this worktree is the next best answer, and it is the node's word rather than a guess.
   if [ -z "$owner" ]; then
+    use_host_wa "$M"           # the presence rows of the node that hosted this mission
     owner=$(node_presence "$M" "$wt" 2>/dev/null | awk -F'\t' '$1 ~ /^[0-9a-f]{8}-[0-9a-f-]{27}$/ {print $1; exit}')
   fi
   repo=${MISSION_REPO:-$REPO}
@@ -1804,6 +1834,13 @@ end_mission_sessions() { # <name> [<why>]
       done
       return 0 ;;
   esac
+  # ENDING DOES NOT STOP A RUN IN FLIGHT (Fable 03/12): the end cancels the pending wakes and holds every later one;
+  # a run the hosting node shows in flight finishes on its own, and nothing fires after it. Counted before the end.
+  local inflight=0
+  for sid in $ids; do
+    session_id_ok "$sid" || continue
+    [ "$(steer_row "$sid" 2>/dev/null | cut -d' ' -f1)" = active ] && inflight=$((inflight + 1))
+  done
   for sid in $ids; do
     session_id_ok "$sid" || continue
     if "$wa" session end "$sid" --reason "mission $1 $why" >/dev/null; then
@@ -1812,6 +1849,12 @@ end_mission_sessions() { # <name> [<why>]
       say "the node did not end session $sid: end it by hand on $HOST_NODE ($wa session end $sid --reason 'mission $1 $why') or its wakes keep firing until the node's one-day bound"
     fi
   done
+  if [ "$inflight" -eq 1 ]; then
+    say "1 run in flight finishes; no wake fires after it"
+  elif [ "$inflight" -gt 1 ]; then
+    say "$inflight runs in flight finish; no wake fires after them"
+  fi
+  return 0
 }
 
 # The hosting node's wa is the one every read of this mission asks (mission_run, load_node), so its verdict is
@@ -1878,8 +1921,7 @@ cmd_clean() {
   local LOCK=$M/start.flock
   exec 9>>"$LOCK" || die "cannot open $LOCK"
   flock -n 9 || die "refusing: another 'start' or 'clean' of $name is inside its check-and-launch right now (flock -n on $LOCK). Wait for it: 'scripts/mission.sh status $name' shows what that run did, and the kernel releases that lock when that start exits. There is nothing to clear."
-  use_host_wa "$M"
-  mission_run "$M"
+  mission_run "$M"              # reads through use_host_wa: the hosting node's wa and home, as the end below
   # ONE answer permits a clean - released - and every other one refuses by name (round 5). 'active' was the
   # only refusal, so a 'stale' row (a leftover record) and 'unknown' (a read that could not be made) went
   # straight to 'git worktree remove': a clean retired a mission that might still have had a writer, which is
