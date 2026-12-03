@@ -11,7 +11,8 @@ local tools=dofile('lua/core/tools.lua')
 local codemode=dofile('lua/core/codemode_policy.lua')
 local checks=0
 local function check(value,label)checks=checks+1;if not value then error('COMPONENT CHECK FAILED: '..label)end end
-local ctx={role='master',session_id='component-fixture'}
+-- person=true: this fixture is the operator setting up its own connector (mcp.is_person grants 'read' only to a mark).
+local ctx={role='master',session_id='component-fixture',person=true}
 local function control(action,extra)local args=extra or {};args.action=action;args.expected_revision=mcp.inventory().revision;return mcp.control(args,ctx)end
 
 -- Definitions: a component takes no command; its grants are references; send stays on the operator route.

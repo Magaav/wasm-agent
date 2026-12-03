@@ -16,7 +16,7 @@ local sid=memory.start_session('','web-shadow',{user_id='master',node_id='',titl
 local search_name,read_name,log_dir
 if arm=='current' then
  local definition={id='fixture',transport='stdio',program=assert(host.getenv('WA_NODE')),args={source..'/scripts/fixtures/web-shadow-peer.mjs','--binding-json',json.encode({cache_dir=out..'/backend'})},timeout_seconds=10,tools={search='read',read='read'}}
- local ctx={role='master',session_id=sid,user_id='master'}
+ local ctx={role='master',session_id=sid,user_id='master',person=true} -- the operator's own fixture: 'read' needs a person mark
  assert(mcp.control({action='put',definition=definition,expected_revision=mcp.inventory().revision},ctx).ok)
  assert(mcp.control({action='probe',id='fixture',expected_revision=mcp.inventory().revision},ctx).ok)
  assert(mcp.control({action='enable',id='fixture',expected_revision=mcp.inventory().revision},ctx).ok)
