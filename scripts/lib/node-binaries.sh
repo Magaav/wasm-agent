@@ -297,6 +297,60 @@ wa_node_installed_inputs() {
 # diff would list. This is what makes a Lua-only release skip the binary instead of fetching a build of it.
 # Rule 2, the fallback for an install that records no digest: classify every path changed since the
 # installed commit (needs that commit as an ancestor of this tree, which is why it is asked first).
+# MAY THIS INSTALL KEEP ITS BINARY FOR THIS COMMIT? One function, one owner (2026-12-03).
+#
+# TWO NODE KINDS, and they consume different bytes:
+#   (i)  a TREE node: <install>/lua-core exists, and the host loads it as the EMBEDDED tree
+#        (rust/wa-host/src/main.rs, installed_tree()/load_lua_tree: the verified tree REPLACES the
+#        compiled-in copy, so every embedded file - lua/core, lua/vendor AND the four AGENTS notes, which
+#        scripts/lib/lua-tree.sh:29-30 stages alongside them - is read from disk). For it, a Lua-only or
+#        notes-only commit is NOT a different program: the compiled inputs are the whole question, and
+#        rebuilt-swapped-restarted for every Lua-only landing is pure cost.
+#   (ii) a TREE-LESS node (download-installed, no lua-core): EMBEDDED is the compiled-in copy, so the full
+#        binary key is the question - lua/ and the notes included.
+# The release COVER stays on the full key: it decides what is PUBLISHED, and an artifact must be right for
+# both kinds.
+# MAY THIS INSTALL KEEP ITS BINARY FOR THIS COMMIT? One function, one owner (2026-12-03).
+#
+# TWO NODE KINDS, and they consume different bytes:
+#   (i)  a TREE node: <install>/lua-core exists, and the host loads it as the EMBEDDED tree
+#        (rust/wa-host/src/main.rs, installed_tree/load_lua_tree: the verified tree REPLACES the compiled-in
+#        copy, so every embedded file - lua/core, lua/vendor AND the four AGENTS notes, which
+#        scripts/lib/lua-tree.sh:29-30 stages beside them - is read from disk). For it a Lua-only or
+#        notes-only commit is NOT a different program, and the row to compare is compiled_inputs=.
+#   (ii) a TREE-LESS node (download-installed, no lua-core): EMBEDDED is the compiled-in copy, so the row
+#        to compare is binary_inputs= - the full key, lua/ and the notes included.
+#
+# IT PRINTS THE DIGEST AND THE NAME OF THE ROW IT BELONGS TO, because the two rows mean two things and a
+# caller that compares one against the other is comparing a compiled digest with a full one: they never
+# match, and every Lua-only update would answer "needed" (the slowdown of 2026-12-03 11:30Z, which came back
+# in through the record). A record written by a deploy older than this carries the COMPILED digest under
+# binary_inputs=; on a staged node that row is not read any more, so an old record is simply "no row for this
+# kind" and the caller falls to rule 2 - never a false "unchanged".
+wa_binary_keep_digest() { # <repo> <commit> <install> -> 0 + "<digest> <row> <kind>"
+  local repo="${1:-}" commit="${2:-}" install="${3:-}" digest
+  [ -n "$repo" ] && [ -n "$commit" ] && [ -n "$install" ] || return 1
+  if [ -d "$install/lua-core/lua/core" ]; then
+    digest="$(wa_compiled_inputs_digest "$repo" "$commit" 2>/dev/null)" || return 1
+    printf '%s %s %s\n' "$digest" compiled_inputs staged-tree
+  else
+    digest="$(wa_binary_inputs_digest "$repo" "$commit" 2>/dev/null)" || return 1
+    printf '%s %s %s\n' "$digest" binary_inputs embedded
+  fi
+  return 0
+}
+
+# <install> <row> -> the digest recorded under that row, or nothing. One reader, so a caller cannot pick the
+# wrong row by accident (they have different meanings: compiled_inputs= is the build question,
+# binary_inputs= is the whole-binary question).
+wa_node_installed_row() {
+  local install="${1:-}" row="${2:-}" digest
+  [ -n "$install" ] && [ -n "$row" ] || return 1
+  digest="$(sed -n "s/^$row=//p" "$install/installed.txt" 2>/dev/null | head -1 | tr -d '[:space:]')"
+  [ -n "$digest" ] || return 1
+  printf '%s\n' "$digest"
+}
+
 wa_node_binary_reuse() {
   local repo="${1:-}" commit="${2:-}" install="${3:-}" installed_commit installed_inputs digest changed compiled path
   [ -n "$repo" ] && [ -n "$commit" ] && [ -n "$install" ] || {
@@ -304,17 +358,26 @@ wa_node_binary_reuse() {
     return 1
   }
   installed_commit="$(sed -n 's/^commit=//p' "$install/installed.txt" 2>/dev/null | head -1 | tr -d '[:space:]')"
-  # Rule 1.
-  if installed_inputs="$(wa_node_installed_inputs "$install")"; then
-    digest="$(wa_compiled_inputs_digest "$repo" "$commit" 2>/dev/null)"
+  # Rule 1. THE KIND DECIDES THE ROW (2026-12-03): wa_binary_keep_digest says which digest answers for this
+  # install and which row of the record names it - compiled_inputs= for a staged (tree) node, binary_inputs=
+  # for a tree-less one. Comparing one row against the other never matches, which is how a Lua-only update on
+  # a staged node started answering "needed" the moment the record and the rule used different keys.
+  if keep="$(wa_binary_keep_digest "$repo" "$commit" "$install")"; then
+    digest="${keep%% *}"; rest="${keep#* }"; row="${rest%% *}"; kind="${rest#* }"
     case "$digest" in
-      *[!0-9a-f]*|"") printf 'binary: needed (this commit compiled inputs cannot be digested, so it is not read as unchanged)\n'; return 1 ;;
+      *[!0-9a-f]*|"") printf 'binary: needed (this commit cannot be digested for a %s node, so it is not read as unchanged)\n' "$kind"; return 1 ;;
     esac
-    if [ "$digest" = "$installed_inputs" ]; then
-      printf 'binary: unchanged (compiled_inputs=%s, the installed binary is this build)\n' "$digest"
-      return 0
+    if installed_inputs="$(wa_node_installed_row "$install" "$row")"; then
+      if [ "$digest" = "$installed_inputs" ]; then
+        printf 'binary: unchanged (%s=%s, %s)\n' "$row" "$digest" "$kind"
+        return 0
+      fi
+      printf 'binary: needed (%s=%s, %s; the installed binary was built from %s)\n' "$row" "$digest" "$kind" "$installed_inputs"
+      return 1
     fi
-    printf 'binary: needed (compiled_inputs=%s, the installed binary was built from %s)\n' "$digest" "$installed_inputs"
+    # NO ROW FOR THIS KIND: an install recorded by an older deploy (which wrote the compiled digest under
+    # binary_inputs=) cannot answer a staged node's question, and a missing row is never read as unchanged.
+    printf 'binary: needed (%s is not recorded for this %s node)\n' "$row" "$kind"
     return 1
   fi
   # Rule 2.
@@ -996,8 +1059,11 @@ wa_node_release_digest_search() {
   local want want_lua tag short tmp entry source digest lua_row pin out rc seen file published
   local started stopped=""
   started=$SECONDS
-  want="$(wa_compiled_inputs_digest "$repo" "$commit" 2>/dev/null)" || {
-    printf 'node_compiled_inputs_unavailable: %s has no readable compiled-input digest, so no published release can be matched to it\n' "${commit:-?}" >&2
+  # THE ONE KEY (2026-12-03). "Covered" by the compiled inputs alone is how node-ae0cd0bcf51e was
+  # declared to cover 7507789279a6, a commit that changes four EMBEDDED lua files: the release would
+  # have shipped the older program under the newer name. Compiled AND embedded, one digest.
+  want="$(wa_binary_inputs_digest "$repo" "$commit" 2>/dev/null)" || {
+    printf 'node_binary_inputs_unavailable: %s has no readable binary-inputs digest, so no published release can be matched to it\n' "${commit:-?}" >&2
     return 8
   }
   # ...AND THE LUA ITSELF (2026-12-03). "Covered" used to mean "the compiled inputs are equal", and a
@@ -1011,7 +1077,7 @@ wa_node_release_digest_search() {
     printf 'node_lua_inputs_unavailable: %s has no readable Lua-tree digest, so no published release can be shown to embed its Lua\n' "${commit:-?}" >&2
     return 8
   }
-  [ -n "$want" ] || { printf 'node_compiled_inputs_unavailable: no sha256 tool for the compiled-input digest\n' >&2; return 8; }
+  [ -n "$want" ] || { printf 'node_binary_inputs_unavailable: no sha256 tool for the binary-inputs digest\n' >&2; return 8; }
   seen=0
   for tag in $(wa_node_release_list "$repo" "${WA_NODE_RELEASE_SEARCH:-200}"); do
     # THE SCAN IS BOUNDED IN SECONDS, not only in tags (24/11). Reading one manifest costs one network
@@ -1032,9 +1098,11 @@ wa_node_release_digest_search() {
     # (the cache is a directory on disk like any other, not a promise).
     if [ -f "$entry/.complete" ] && [ -f "$entry/node-$short.manifest" ]; then
       source="$(wa_node_manifest_value "$entry/node-$short.manifest" source_commit)"
-      digest="$(wa_node_manifest_value "$entry/node-$short.manifest" compiled_inputs)"
+      digest="$(wa_node_manifest_value "$entry/node-$short.manifest" binary_inputs)"
       lua_row="$(wa_node_manifest_value "$entry/node-$short.manifest" lua_inputs)"
-      if [ "$digest" = "$want" ] && [ -n "$want_lua" ] && [ "$lua_row" = "$want_lua" ] \
+      # A manifest with no binary_inputs= row CANNOT serve a cover (fail closed): it was published by a
+      # rule that could not see the Lua it carries.
+      if [ -n "$digest" ] && [ "$digest" = "$want" ] && [ -n "$want_lua" ] && [ "$lua_row" = "$want_lua" ] \
          && wa_node_manifest_pin "$entry/node-$short.manifest" "$triple" >/dev/null 2>&1; then
         out="$(wa_node_verify_dir "$entry" "$source" "$triple" 2>&1)"; rc=$?
         if [ "$rc" != 0 ]; then printf '%s\n' "$out" >&2; return "$rc"; fi
@@ -1050,7 +1118,7 @@ wa_node_release_digest_search() {
       continue
     fi
     source="$(wa_node_manifest_value "$tmp/node-$short.manifest" source_commit)"
-    digest="$(wa_node_manifest_value "$tmp/node-$short.manifest" compiled_inputs)"
+    digest="$(wa_node_manifest_value "$tmp/node-$short.manifest" binary_inputs)"
     if [ -z "$digest" ] || [ "$digest" != "$want" ]; then rm -rf "$tmp"; continue; fi
     if [ "$(wa_node_manifest_value "$tmp/node-$short.manifest" lua_inputs)" != "$want_lua" ]; then
       # same compiled inputs, different embedded Lua: the cover would install another commit's code
@@ -1123,7 +1191,7 @@ wa_node_release_digest_search() {
     printf '%s\nrelease_tag=%s\nrelease_commit=%s\n' "$entry" "node-$short" "$source"
     return 0
   done
-  printf 'node_release_unavailable: none of the newest %s published releases scanned was built from the compiled inputs of %s (compiled_inputs=%s) for %s (paged list, %s; WA_NODE_RELEASE_SEARCH=%s, WA_NODE_RELEASE_DIGEST_SECONDS=%s)\n' \
+  printf 'node_release_unavailable: none of the newest %s published releases scanned was built from the binary inputs of %s (compiled_inputs=%s) for %s (paged list, %s; WA_NODE_RELEASE_SEARCH=%s, WA_NODE_RELEASE_DIGEST_SECONDS=%s)\n' \
     "$seen" "${commit:0:12}" "$want" "$triple" "${stopped:-the whole list}" "${WA_NODE_RELEASE_SEARCH:-200}" "${WA_NODE_RELEASE_DIGEST_SECONDS:-20}" >&2
   return 8
 }

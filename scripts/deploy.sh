@@ -2608,13 +2608,28 @@ record_installed() {
   # instead of re-deriving a diff. A tree that cannot digest it writes no line: an absent record is a known
   # gap the caller falls back from, never a wrong digest.
   if command -v wa_compiled_inputs_digest >/dev/null 2>&1; then
-    BINARY_INPUTS="$(wa_compiled_inputs_digest "${SOURCE_ROOT:-${ROOT:-}}" "$record_commit" 2>/dev/null | tr -d '[:space:]')"
-    case "$BINARY_INPUTS" in
-      *[!0-9a-f]*|"") BINARY_INPUTS="" ;;
-    esac
-    if [ "${#BINARY_INPUTS}" = 64 ]; then
-      printf 'binary_inputs=%s\n' "$BINARY_INPUTS" >> "$record_tmp" || fail "node installed, but the binary inputs line could not be written"
-    fi
+    # BOTH ROWS, EACH FROM ITS OWN FUNCTION, ONE MEANING PER NAME (2026-12-03): compiled_inputs= answers
+    # "does a later commit need a build?" and binary_inputs= answers "is this the same program?" (compiled
+    # inputs AND the files the binary embeds: lua/ and the AGENTS notes). wa_node_binary_reuse reads the row
+    # its node kind needs; a record that carried one digest under both names made a staged node compare a
+    # compiled digest with a full one - never equal - and answer "needed" for every Lua-only landing.
+    # WHICH COMMIT THE DIGEST ROWS DESCRIBE (2026-12-03): the binary's own report when it can give one, else
+    # this deploy's tree - a Lua-fast install records the tree it installs, and record_commit is EMPTY on that
+    # path by design (there the binary is the kept one and commit= is the Lua tree). Without this the rows
+    # were simply not written, and a reader saw a record with no digest at all.
+    _digest_commit="${record_commit:-${COMMIT:-}}"
+    for _row in compiled_inputs binary_inputs; do
+      case "$_row" in
+        compiled_inputs) _want="$(wa_compiled_inputs_digest "${SOURCE_ROOT:-${ROOT:-}}" "$_digest_commit" 2>/dev/null | tr -d '[:space:]')" ;;
+        binary_inputs) _want="$(wa_binary_inputs_digest "${SOURCE_ROOT:-${ROOT:-}}" "$_digest_commit" 2>/dev/null | tr -d '[:space:]')" ;;
+      esac
+      case "$_want" in
+        *[!0-9a-f]*|"") _want="" ;;
+      esac
+      if [ "${#_want}" = 64 ]; then
+        printf '%s=%s\n' "$_row" "$_want" >> "$record_tmp" || fail "node installed, but the $_row line could not be written"
+      fi
+    done
   fi
 
   # Which component bytes this install placed, and where: the core answers every `host.graph_*` call

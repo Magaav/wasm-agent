@@ -1412,6 +1412,8 @@ WA_BIN="$bin" check features-canary-installed bash scripts/test-features-canary-
 # route refused every request before the model on every binary install - and no row noticed, because every row
 # ran from a checkout.
 WA_BIN="$bin" check binary-data-files bash scripts/test-binary-data-files.sh
+# ONE KEY DECIDES COVER, SKIP AND INSTALL (mission embedded-key-is-one-set).
+check embedded-key bash scripts/test-embedded-key-is-one-set.sh
 WA_BIN="$bin" check tz-component bash scripts/test-tz-component.sh
 WA_BIN="$bin" check outbox-component bash scripts/test-outbox-component.sh
 if command -v node >/dev/null 2>&1; then
@@ -1510,6 +1512,7 @@ check health-line bash scripts/test-health-line.sh
 check store-lock-watch bash scripts/test-store-lock-watch.sh
 WA_BIN="$bin" check memory-setup-once bash scripts/test-memory-setup-once.sh
 check factory-artifact bash scripts/test-factory-artifact.sh
+check artifact-row-truth bash scripts/test-artifact-row-truth.sh
 check no-progress-watchdog bash scripts/test-no-progress-watchdog.sh
   # The deploy's pin directory (22/11): a pinned worktree is a whole checkout (128 MB measured) and nothing
   # removed one, so 19 of them filled the 16 G /tmp and the next install refused with `deploy_pin_failed ...
