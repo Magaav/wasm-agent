@@ -22,8 +22,9 @@
 # not merely the same name. Anything else - no process, a different binary, a read this script cannot
 # make - is a named failure with the one command that finishes the job by hand.
 #
-# It still does not restore ui/, components or the tree - those are the tree's own concern and a mixed
-# pair is a worse answer than an honest, narrow one (the same rule `bootstrap.sh --rollback` states).
+# It restores what verify-install judges (R8, 03/12): the programs, the Lua tree, the parts record (shipped.txt) and
+# every part it lists that the pair kept - and it hands the watching sentinel's restart onto the restored
+# wa-sentinel to a transient unit. Components stay the deploy's own concern (their .prev triples).
 #
 #   bash scripts/rollback-node.sh                      # this node's install, the newest kept pair, restarted
 #   bash scripts/rollback-node.sh --no-restart         # restore only (a test, or an operator's own restart)
@@ -193,6 +194,9 @@ elif [ -n "$LUA_PREV" ]; then
   # (its bytes ARE the live tree), and an identity read from a moved-away path is a fact about nothing.
   LUA_WANT="$(wa_lua_tree_identity "$LUA_PREV")"
   LUA_ASIDE="$INSTALL/lua-core.rolled-back-$(date -u +%Y%m%dT%H%M%SZ)"
+  # Two rollbacks inside one second share the stamp, and `mv dir existing-dir` moves INTO it (measured by
+  # scripts/test-rollback-keeps-its-pair.sh: "cannot overwrite .../lua-core.rolled-back-<stamp>/lua-core").
+  [ ! -e "$LUA_ASIDE" ] || LUA_ASIDE="$LUA_ASIDE-$$"
   if [ -d "$INSTALL/lua-core" ]; then
     mv "$INSTALL/lua-core" "$LUA_ASIDE" || fail "rollback_lua_failed: the Lua tree now at $INSTALL/lua-core could not be moved aside to $LUA_ASIDE; the binaries are restored and the tree is untouched" 4
   fi
@@ -206,6 +210,45 @@ else
   # Named, never silent: an install from before the tree pair existed kept no previous tree, and a node
   # running an old binary under a new tree is the exact state this item exists to end.
   say "warning: no previous Lua tree was kept ($INSTALL/lua-core.prev and $FROM/lua-core are both absent), so the tree beside this binary is whatever the last install put there - a binary older than its tree is not a rollback, and a fresh install is the only way to make the pair match"
+fi
+# THE PARTS RECORD AND THE PARTS IT LISTS (Fable 03/12, R8). verify-install judges an install against
+# <install>/shipped.txt; after the programs and the tree went back, the NEWER install's shipped.txt still named the
+# commit rolled away from, so every rollback failed verify-install ("the install is one commit - changed: install wa
+# ...", avell rehearsal 3 run C2). The keeper (scripts/lib/rollback-pair.sh) keeps the record of the install it took
+# the pair from, and the bytes of every part it lists, so everything verify-install judges goes back here: each kept
+# part, renamed into place, then the record itself. A pair kept before the keeper did this carries no record: the
+# newer install's record is then moved aside, named, because a record that names another commit is a false claim.
+CONFIG_DIR=""
+for rollback_service_lib in "$(dirname "$0")/lib/service-target.sh" "$(dirname "$0")/../scripts/lib/service-target.sh"; do
+  [ -f "$rollback_service_lib" ] && . "$rollback_service_lib" >/dev/null 2>&1 && break
+done
+command -v wa_config_dir >/dev/null 2>&1 && CONFIG_DIR="$(wa_config_dir 2>/dev/null)"
+[ -n "$CONFIG_DIR" ] || CONFIG_DIR="${WASM_AGENT_HOME:-$HOME}/.wasm-agent"
+PARTS_RESTORED=0
+if [ -f "$FROM/shipped.txt" ]; then
+  while read -r part_sha part_scope part_rel part_extra; do
+    case "$part_sha" in commit|programs_commit|parts_from|note|absent|other|'') continue ;; esac
+    [ -n "$part_rel" ] || continue
+    case "$part_scope" in
+      install) part_src="$FROM/parts/install/$part_rel"; part_dest="$INSTALL/$part_rel" ;;
+      config) part_src="$FROM/parts/config/$part_rel"; part_dest="$CONFIG_DIR/$part_rel" ;;
+      *) continue ;;
+    esac
+    [ -f "$part_src" ] || continue  # the programs and lua-core went back above; they are not under parts/
+    mkdir -p "$(dirname "$part_dest")" \
+      && cp -p "$part_src" "$(dirname "$part_dest")/.$(basename "$part_dest").rollback" \
+      && mv -f "$(dirname "$part_dest")/.$(basename "$part_dest").rollback" "$part_dest" \
+      || fail "rollback_parts_failed: could not put the kept part $part_scope $part_rel back from $FROM/parts; the programs and the tree are restored" 4
+    PARTS_RESTORED=$((PARTS_RESTORED + 1))
+  done < "$FROM/shipped.txt"
+  cp -p "$FROM/shipped.txt" "$INSTALL/.shipped.txt.rollback" && mv -f "$INSTALL/.shipped.txt.rollback" "$INSTALL/shipped.txt" \
+    || fail "rollback_parts_failed: could not put the kept parts record $FROM/shipped.txt in place; the programs and the tree are restored" 4
+  say "restored the parts record of the kept install (shipped.txt names $(sed -n 's/^commit //p' "$INSTALL/shipped.txt" | head -1 | cut -c1-12)) and $PARTS_RESTORED kept part(s) it lists"
+elif [ -f "$INSTALL/shipped.txt" ]; then
+  shipped_aside="$INSTALL/shipped.txt.rolled-back-$(date -u +%Y%m%dT%H%M%SZ)"
+  [ ! -e "$shipped_aside" ] || shipped_aside="$shipped_aside-$$"
+  mv -f "$INSTALL/shipped.txt" "$shipped_aside" 2>/dev/null || true
+  say "warning: the kept pair carries no parts record, so the install's shipped.txt (it names $(sed -n 's/^commit //p' "$shipped_aside" 2>/dev/null | head -1 | cut -c1-12), the install rolled away from) was moved aside to $shipped_aside; verify-install will say this install names no parts until the next install"
 fi
 [ -x "$INSTALL/wa" ] || fail "rollback_does_not_run: $INSTALL/wa is not executable after the restore; the copy is still in $FROM" 5
 # ASKED ABOUT *THIS* INSTALL, ALWAYS (03/12). `wa --version` composes its label from the record in
@@ -321,6 +364,36 @@ fi
 # So: the unit is DETECTED (wa_node_unit), the verb is RESTART, the pid read is the one that SERVES
 # (wa_serving_pid: the child, when a sentinel supervises), and BOTH the binary and the Lua tree must match
 # before this script says ok. Everything it cannot prove it refuses by name.
+# THE SENTINEL IT ROLLED BACK TO IS THE ONE THAT RUNS (Fable 03/12, R8). The pair holds wa-sentinel too, and the
+# watcher kept executing the image this rollback replaced (avell rehearsal 2 and 3: its /proc/<pid>/exe "(deleted)").
+# This script runs INSIDE that watcher (`wa update --rollback` is a sentinel `request run`), so restarting it from
+# here would end this script mid-answer (rehearsal 2, R3). The restart is handed to a transient user unit, outside
+# the watcher's control group, a moment after this script has answered: the restored wa-sentinel asks its own
+# supervisor (`wa-sentinel restart`). The same rule as scripts/deploy.sh: only a watcher that is not already
+# running the installed bytes is restarted, and a watcher intentionally stopped is left stopped.
+SENTINEL_HANDOFF=""
+if [ "$RESTART" = 1 ] && [ -x "$INSTALL/wa-sentinel" ]; then
+  watch_pid="$(WA_INSTALL_DIR="$INSTALL" "$INSTALL/wa-sentinel" status 2>/dev/null \
+    | awk '/^[ 	]*sentinel:/ && /watching/ && match($0, /pid[ 	]+[0-9]+/) { s = substr($0, RSTART, RLENGTH); gsub(/[^0-9]/, "", s); print s; exit }')"
+  if [ -z "$watch_pid" ] || [ "$watch_pid" = 0 ]; then
+    say "no sentinel is watching this node, so none was restarted (start it when you mean to: $INSTALL/wa-sentinel start)"
+  elif [ -r "/proc/$watch_pid/exe" ] && cmp -s "/proc/$watch_pid/exe" "$INSTALL/wa-sentinel"; then
+    say "the watching sentinel (pid $watch_pid) already runs the restored wa-sentinel"
+  elif command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+    handoff_unit="wa-rollback-sentinel-$(date -u +%Y%m%d%H%M%S)-$$"
+    if systemd-run --user --collect --quiet --no-block --unit "$handoff_unit" \
+        ${WASM_AGENT_HOME:+--setenv=WASM_AGENT_HOME="$WASM_AGENT_HOME"} ${WA_SENTINEL_SUPERVISOR:+--setenv=WA_SENTINEL_SUPERVISOR="$WA_SENTINEL_SUPERVISOR"} \
+        /bin/sh -c 'sleep 2; exec env WA_INSTALL_DIR="$1" "$1/wa-sentinel" restart' rollback-sentinel-restart "$INSTALL" >/dev/null 2>&1; then
+      SENTINEL_HANDOFF="$handoff_unit"
+      say "the watching sentinel (pid $watch_pid) runs the image this rollback replaced; its restart onto the restored wa-sentinel is handed to the transient unit $handoff_unit (outside the watcher, so this answer is not cut short; read it with: journalctl --user -u $handoff_unit)"
+    else
+      say "warning: the watching sentinel (pid $watch_pid) still runs the image this rollback replaced, and systemd-run refused the hand-off; restart it yourself: $INSTALL/wa-sentinel restart"
+    fi
+  else
+    say "warning: the watching sentinel (pid $watch_pid) still runs the image this rollback replaced, and there is no systemd user session to hand its restart to; restart it yourself: $INSTALL/wa-sentinel restart"
+  fi
+fi
+
 REASON_TAIL=""
 if [ "$RESTART" = 1 ]; then
   if ! command -v systemctl >/dev/null 2>&1 || ! systemctl --user show-environment >/dev/null 2>&1; then

@@ -142,6 +142,66 @@ wa_rollback_pair_keep() { # <install dir> <commit being installed> [<tree being 
         || { rm -rf "$dir/.lua-core.keep.$$"; return 5; }
     fi
   fi
+  # THE PARTS RECORD OF THE SAME INSTALL (Fable 03/12, R8). verify-install judges an install against
+  # <install>/shipped.txt - every part's digest under the commit installed.txt names - so a rollback that puts the
+  # programs and the tree back but leaves the NEWER install's shipped.txt fails it on every rollback (avell rehearsal 3,
+  # run C2: "the install is one commit - changed: install wa ...; the parts 4ae76504, installed.txt 81611d2a"). The
+  # pair therefore carries the record of the install it was taken from, and the bytes of every part that record
+  # lists, so scripts/rollback-node.sh can put back everything verify-install judges:
+  #   * the install has a shipped.txt that names its own commit and whose listed parts are on disk as listed: it is
+  #     kept as it is, with a copy of each listed part (rollback/parts/install/<rel>, rollback/parts/config/<rel> when
+  #     the caller names the config directory in WA_ROLLBACK_CONFIG_DIR; the programs and lua-core are kept above);
+  #   * otherwise (an install from before shipped.txt existed - avell's v0.1.3 - or one whose record no longer
+  #     matches it), a record is WRITTEN from what is kept: the programs' and the kept tree manifest's digests under
+  #     the commit installed.txt names, parts_from kept:<commit>. It claims only bytes the pair holds.
+  rm -rf "$dir/parts" "$dir/shipped.txt" 2>/dev/null || return 5
+  local have_commit shipped_commit sha scope rel extra part_ok=1 config="${WA_ROLLBACK_CONFIG_DIR:-}"
+  have_commit="$(sed -n 's/^commit=//p' "$install/installed.txt" 2>/dev/null | head -1 | tr -d '[:space:]')"
+  shipped_commit="$(sed -n 's/^commit //p' "$install/shipped.txt" 2>/dev/null | head -1 | tr -d '[:space:]')"
+  if [ -f "$install/shipped.txt" ] && _wa_rollback_same_commit "$shipped_commit" "$have_commit"; then
+    while read -r sha scope rel extra; do
+      case "$sha" in commit|programs_commit|parts_from|note|absent|other|'') continue ;; esac
+      [ -n "$rel" ] || continue
+      case "$scope" in
+        install)
+          case " $WA_SHIPPED_PROGRAMS " in *" $rel "*) continue ;; esac
+          case "$rel" in lua-core/*) continue ;; esac
+          [ "$(sha256sum < "$install/$rel" 2>/dev/null | awk '{print $1}')" = "$sha" ] || { part_ok=0; break; }
+          mkdir -p "$dir/parts/install/$(dirname "$rel")" && cp -p "$install/$rel" "$dir/parts/install/$rel" || return 5 ;;
+        config)
+          [ -n "$config" ] || continue
+          [ "$(sha256sum < "$config/$rel" 2>/dev/null | awk '{print $1}')" = "$sha" ] || { part_ok=0; break; }
+          mkdir -p "$dir/parts/config/$(dirname "$rel")" && cp -p "$config/$rel" "$dir/parts/config/$rel" || return 5 ;;
+      esac
+    done < "$install/shipped.txt"
+  else
+    part_ok=0
+  fi
+  if [ "$part_ok" = 1 ]; then
+    if [ -n "$config" ]; then
+      cp -p "$install/shipped.txt" "$dir/shipped.txt" || return 5
+    else
+      # No config directory named: the config parts were not kept, so the kept record does not claim them.
+      awk '$2 != "config"' "$install/shipped.txt" > "$dir/shipped.txt" 2>/dev/null || return 5
+    fi
+  else
+    rm -rf "$dir/parts" 2>/dev/null
+    {
+      printf 'commit %s
+' "${have_commit:-unknown}"
+      printf 'parts_from kept:%s
+' "${have_commit:-unknown}"
+      printf 'note the install this pair was kept from had no parts record of its own commit; this one lists only what the pair holds
+'
+      for keep in $WA_SHIPPED_PROGRAMS; do
+        [ -f "$dir/$keep" ] && printf '%s install %s
+' "$(sha256sum < "$dir/$keep" | awk '{print $1}')" "$keep"
+      done
+      [ -z "$inputs" ] || [ ! -f "$dir/lua-core/manifest.txt" ] \
+        || printf '%s install lua-core/manifest.txt
+' "$(sha256sum < "$dir/lua-core/manifest.txt" | awk '{print $1}')"
+    } > "$dir/shipped.txt" 2>/dev/null || return 5
+  fi
   {
     wa_rollback_kept_lines "$commit"
     printf 'programs=%s\n' "$(for keep in $WA_SHIPPED_PROGRAMS; do [ -f "$dir/$keep" ] && printf '%s ' "$keep"; done | sed 's/ $//')"
