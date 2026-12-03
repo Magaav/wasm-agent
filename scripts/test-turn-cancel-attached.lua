@@ -40,9 +40,11 @@ local function fake_input(at)
 end
 local calls = {}
 local native_http = host.http
+-- The SAME shape the real host.http answers: an envelope {status, body}, the node's reply in body (the
+-- stub that answered the reply bare is how the reader came to be told every stop had failed).
 host.http = function(method, url, headers, body)
-  calls[#calls + 1] = { url = url, body = body }
-  return json.encode({ ok = true, cancel_requested = true })
+  calls[#calls + 1] = { url = url, headers = headers, body = body }
+  return json.encode({ status = 200, body = json.encode({ ok = true, cancel_requested = true, run_id = 42, state = 'running' }) })
 end
 
 local input, _ = fake_input(1000)
@@ -64,6 +66,17 @@ check(drawn[1] == '  asked the node to stop this turn', 'and the reader is told 
 -- one key, one stop: the same interrupt is not consumed twice
 local again = turn_tail.cancel_on_interrupt(view, session, state, input)
 check(again == false and #calls == 1, 'the same key does not stop a second thing: ' .. tostring(#calls))
+
+check(type(calls[1].headers) == 'string' and not calls[1].headers:lower():find('x-wa-session', 1, true),
+  'headers go as host.http reads them (a string), with no credential: ' .. tostring(calls[1].headers))
+
+-- ---- a node that refuses is said so, in the node's own words ----------------------------
+host.http = function() return json.encode({ status = 404, body = json.encode({ error = 'run_not_found' }) }) end
+input = fake_input(2500)
+drawn = {}
+check(turn_tail.cancel_on_interrupt(view, session, { cursor = 9, run_id = 8 }, input) == true, 'a refused stop is still reported')
+check(drawn[1] == '  the node did not answer the stop request (run_not_found)',
+  'and names the node\'s own error: ' .. tostring(drawn[1]))
 
 -- ---- a node that did not answer is said so by name --------------------------------------
 host.http = function() error('connection refused') end

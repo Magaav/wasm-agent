@@ -1022,7 +1022,9 @@ function M.run(argv)
     -- Esc while attached (mission turn-survives-a-provider-stall, item 3 / C2b): the turn is not ours,
     -- so the flag this process reads cannot stop it - the node's own POST /runs can. One key, one line,
     -- and a local turn's Esc is untouched because this needs a run id the tail drew.
-    pcall(turn_tail.cancel_on_interrupt, view, agent.session_id, tail_state, input)
+    -- The node this run is on: WASM_AGENT_PORT, the sentinel's own rule (8799 when unset).
+    pcall(turn_tail.cancel_on_interrupt, view, agent.session_id, tail_state, input,
+      { port = tonumber(host.getenv("WASM_AGENT_PORT")) })
     if hold then pcall(hold, false) end
   end
 
