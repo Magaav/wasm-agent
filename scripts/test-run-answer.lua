@@ -87,12 +87,19 @@ check(not has(view,'"undefined"'),'the failed view does not carry the word as a 
 check(has(view,'before the throw'),'what it printed before failing is kept: '..tostring(view))
 
 -- 6. A SILENT SCRIPT THAT MADE CALLS NAMES THE FIELDS ITS RESULTS HAD, in the same round - the rule that
---    a guessed field is not silent. The loop records the shape (lua/core/codemode.lua) and the answer
---    names it once per tool (lua/core/run_answer.lua).
+--    a guessed field is not silent. The loop remembers the shape BESIDE its call record (lua/core/codemode.lua
+--    calls run_answer.remember) and the answer names it once per tool (lua/core/run_answer.lua).
 local shaped=result{value='undefined'}
-shaped.calls={{id=1,name='bash',ok=true,shape='{code,ok,operation_id,stderr,stdout}',evidence={sha256=('a'):rep(64),bytes=10}},
-  {id=2,name='bash',ok=true,shape='{code,ok,operation_id,stderr,stdout}',evidence={sha256=('b'):rep(64),bytes=11}},
-  {id=3,name='remote',ok=true,shape='{code,node,ok,stderr,stdout}',evidence={sha256=('c'):rep(64),bytes=12}}}
+shaped.calls={{id=1,name='bash',ok=true,evidence={sha256=('a'):rep(64),bytes=10}},
+  {id=2,name='bash',ok=true,evidence={sha256=('b'):rep(64),bytes=11}},
+  {id=3,name='remote',ok=true,evidence={sha256=('c'):rep(64),bytes=12}}}
+local calls_bytes=json.encode(shaped.calls)
+run_answer.remember(shaped.calls[1],{code=0,ok=true,operation_id='o1',stderr='',stdout='a'})
+run_answer.remember(shaped.calls[2],{code=0,ok=true,operation_id='o2',stderr='',stdout='b'})
+run_answer.remember(shaped.calls[3],{code=0,node='n',ok=true,stderr='',stdout='c'})
+-- THE RECORD IS NOT WIDENED (Fable 03/12): the call records are model-read on every run, so the shape is
+-- never a field of one - the calls encode to the same bytes before and after the loop remembers a shape.
+check(json.encode(shaped.calls)==calls_bytes and shaped.calls[1].shape==nil and run_answer.shape_for(json.decode(calls_bytes)[1])~=nil,'a remembered shape is not a field of the call record: '..json.encode(shaped.calls))
 shaped.summary='bash 200 and remote 200'
 local shaped_view=model_view(shaped)
 check(has(shaped_view,'calls: ') and has(shaped_view,'bash 200'),'a script with calls keeps its header: '..tostring(shaped_view))

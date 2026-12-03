@@ -93,15 +93,15 @@ M.SHAPE_KEYS = 24
 M.SHAPE_CAP = 260
 
 --- WHAT EACH RESULT HAD, once per different tool: `bash \226\134\146 {code,node,ok,stderr,stdout,...}`.
---- Read off the call records the loop writes (lua/core/codemode.lua records `shape` where the value is in
---- hand), so this is the shape the SCRIPT saw - after the allow-list that slims a command's envelope
+--- Read from the shapes the loop remembers BESIDE its call records (lua/core/codemode.lua calls `remember`
+--- where the value is in hand; never a field of the record, which is model-read on every run), so this is the shape the SCRIPT saw - after the allow-list that slims a command's envelope
 --- (lua/core/bash_result.lua) and after a connector's own data unwrap. nil when no call answered a table.
 function M.shape_line(result)
   local calls = type(result) == 'table' and result.calls or nil
   local order, seen = {}, {}
   for _, call in ipairs(type(calls) == 'table' and calls or {}) do
     if type(call) == 'table' then
-      local name, shape = call.name, call.shape
+      local name, shape = call.name, M.shape_for(call)
       if type(name) == 'string' and type(shape) == 'string' and shape ~= '' and not seen[name] then
         seen[name] = true
         order[#order + 1] = name .. ' \226\134\146 ' .. shape
@@ -113,7 +113,7 @@ function M.shape_line(result)
   return 'fields: ' .. table.concat(order, ' \194\183 ')
 end
 
---- The shape of ONE settled value, as the call record keeps it (lua/core/codemode.lua).
+--- The shape of ONE settled value (lua/core/codemode.lua remembers it beside the call record).
 function M.shape_of(value)
   if type(value) ~= 'table' then return nil end
   local ok, text = pcall(shapes.render, shapes.tree(value, M.SHAPE_KEYS), M.SHAPE_CAP)
@@ -125,6 +125,44 @@ end
 --- sentence plus - if it made calls - the fields those results carried. That last line is the rule that a
 --- guessed field is not silent: a script that read `r.output` off an answer that keeps its text in
 --- `stdout` printed nothing, so the only thing that can name the way out is the result's own shape.
+--- The shapes, kept BESIDE the call records, keyed by the result's own content hash (the record's
+--- `evidence.sha256`). Beside the record, not in it: a field on the record would be serialised into every
+--- run's `calls` - model-read bytes that only the empty answer's `fields:` line may spend (Fable 03/12,
+--- scripts/test-codemode-seam-bytes.lua). Keyed by content, not by the table: the readers (the model
+--- view, the stored view) see the record after it has been copied or re-read, and the same bytes have the
+--- same shape. Bounded: past SHAPE_MEMO entries the memo starts again (a miss costs only the hint).
+-- ONE memo per process, not per load: this file is loaded by more than one reader (lua/core/codemode.lua
+-- with dofile, lua/core/tool_output.lua through lua/core/pure.lua), and each load is its own table, so the
+-- memo lives where every load finds it (the same pattern as lua/core/hooks.lua's __wa_hooks_state).
+M.SHAPE_MEMO = 512
+local SHAPES = '__wa_run_answer_shapes'
+local function memo()
+  local m = rawget(_G, SHAPES)
+  if type(m) ~= 'table' then m = { by = {}, count = 0 }; rawset(_G, SHAPES, m) end
+  return m
+end
+local function evidence_key(record)
+  local evidence = type(record) == 'table' and record.evidence or nil
+  local key = type(evidence) == 'table' and evidence.sha256 or nil
+  return type(key) == 'string' and key ~= '' and key or nil
+end
+function M.remember(record, value)
+  local key = evidence_key(record)
+  if not key then return end
+  local shape = M.shape_of(value)
+  if shape == nil then return end
+  local m = memo()
+  if m.by[key] == nil then
+    if m.count >= M.SHAPE_MEMO then m.by, m.count = {}, 0 end
+    m.count = m.count + 1
+  end
+  m.by[key] = shape
+end
+function M.shape_for(record)
+  local key = evidence_key(record)
+  return key and memo().by[key] or nil
+end
+
 function M.answer(result, limit, pointer)
   local printed = M.printed(result)
   local value = M.value_text(M.returned(result))

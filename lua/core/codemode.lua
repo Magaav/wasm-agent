@@ -889,10 +889,6 @@ local function settle_call(s,call)
      value=bash_result.slim_for(call.tool,params,value)
      -- The shape the SCRIPT saw, recorded once per change (lua/core/return_shapes.lua never raises).
      if success and connector_name(call.tool) then return_shapes.learn(call.tool,current['function'].parameters,value) end
-     -- AND THE SHAPE THIS RESULT HAD (keys only, never a value): a script that read a field the answer
-     -- does not carry got nothing, silently, and the cost of that silence was the next round's guess. The
-     -- answer names it (lua/core/run_answer.lua, `fields:`), so the shape is recorded where the value is.
-     local shape=run_answer.shape_of(value)
      -- Item 4 (round 3): a bash/shell call the DIRECT path would call a read (git status, rg, ls) is
      -- marked here by the same function agent.lua uses for a direct bash call, so the done gate does not
      -- count an explanation as an effect just because it ran inside a script. Only the one bit is
@@ -909,9 +905,16 @@ local function settle_call(s,call)
        if #line>160 then line=line:sub(1,160)..'...' end
        stderr_first=line
      end
-     s.calls[#s.calls+1]={id=call.id,name=call.tool,ok=success,evidence=reference,status=call_status(value),why=call_why(value),read_only=read_only,shape=shape,
+     local record={id=call.id,name=call.tool,ok=success,evidence=reference,status=call_status(value),why=call_why(value),read_only=read_only,
        exit=(exit_code~=nil and exit_code~=0) and exit_code or nil,
        stderr_bytes=(stderr_text and #stderr_text>0) and #stderr_text or nil,stderr_first=stderr_first}
+     s.calls[#s.calls+1]=record
+     -- AND THE SHAPE THIS RESULT HAD (keys only, never a value): a script that read a field the answer
+     -- does not carry got nothing, silently, and the cost of that silence was the next round's guess. The
+     -- answer names it (lua/core/run_answer.lua, `fields:`). It is kept BESIDE the record, never in it
+     -- (Fable 03/12): the call records are model-read bytes on every run, and only the empty answer's
+     -- one `fields:` line may spend the wider 24-key budget (scripts/test-codemode-seam-bytes.lua).
+     run_answer.remember(record,value)
      if span then
        telemetry.finish(span,{ok=success,name=call.tool,nested=true,codemode_call=call.id,result_bytes=#encoded,result_hash=host.sha256(encoded)})
      end
