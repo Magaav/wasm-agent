@@ -312,9 +312,10 @@ fn the_retry_hint_never_offers_a_commit_deploy_sh_would_refuse() {
 
 
 /// 6. `fail_unobserved` ends the request where the operator and the landing both read it: `failed/` with the
-/// reason, one queue record, and ONE re-queue - and it does that once, not on every tick.
+/// reason and one queue record - once, not on every tick - and NOTHING is parked: a spawned installer answered
+/// (Fable 03/12, R7 ruling 1), and an answered request is asked again only by the operator.
 #[test]
-fn a_spawned_installer_that_ended_without_a_verdict_fails_and_requeues_once() {
+fn a_spawned_installer_that_ended_without_a_verdict_fails_once_and_is_never_requeued() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let home = std::env::temp_dir().join(format!("wa-installer-outcome-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
@@ -336,9 +337,10 @@ fn a_spawned_installer_that_ended_without_a_verdict_fails_and_requeues_once() {
     assert_eq!(failed["phase"], json!("unobserved"), "the record says which phase ended it: {failed}");
     let detail = failed["detail"].as_str().unwrap_or("");
     assert!(detail.contains("nothing was installed"), "{detail}");
-    assert!(detail.contains("re-queued automatically once"), "the promise, as everywhere else: {detail}");
-    assert!(sentinel_dir().join("requeue").join(format!("{id}.json")).exists(),
-        "and the request is parked for the next quiet moment");
+    assert!(detail.contains("not re-queued"), "the answer is said plainly: {detail}");
+    assert!(detail.contains("run wa update again") || detail.contains("re-request with:"), "with the command that asks again: {detail}");
+    assert!(!sentinel_dir().join("requeue").join(format!("{id}.json")).exists(),
+        "and nothing is parked: an answered request is never re-queued by a sentinel");
     assert!(!installer_outcome::fail_unobserved(id, why).unwrap(),
         "a second pass does nothing: the record is the fact, and it is written once");
 
@@ -381,7 +383,8 @@ fn a_not_proven_answer_is_recognised_by_its_code_and_never_requeued() {
     let (detail, requeued) = case(71, &[("process-exit.json", json!({"exit": {"wait_ok": true, "success": false, "code": 75}}))]);
     assert!(!requeued, "exit 75 alone is the same answer ({detail})");
     let (detail, requeued) = case(72, &[("result.json", json!({"verdict": "failed", "ok": false}))]);
-    assert!(requeued, "the sentence alone, with no field and no 75, is an ordinary refusal and keeps its one re-queue ({detail})");
+    assert!(!requeued, "the sentence alone, with no field and no 75, is an ordinary refusal - answered too, so not re-queued either (R7 ruling 1) ({detail})");
+    assert!(!detail.contains("artifact row"), "but it is not called a not-proven answer: {detail}");
     match previous {
         Some(value) => std::env::set_var("WASM_AGENT_HOME", value),
         None => std::env::remove_var("WASM_AGENT_HOME"),
@@ -500,4 +503,59 @@ fn the_sentinel_runs_the_proven_shas_script_never_the_tips() {
         None => std::env::remove_var("WA_INSTALL_DIR"),
     }
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// 9. THE runC/C1 SEQUENCE, SENTINEL SIDE (avell update rehearsal 3, R7; Fable 03/12 ruling 1). A deploy request is
+/// spawned and REFUSED in preflight (no installer verdict line, no protocol files); a new sentinel starts and finds it.
+/// Whatever wrote the park - this sentinel's own unobserved path, or an OLDER sentinel that parked it before this rule
+/// existed (v0.1.3 does) - nothing goes back into the box: no `requests/<id>.json`, no `requeue/<id>.json`, so no
+/// unasked redeploy can follow and overwrite the kept rollback pair. A park whose request was never spawned (it failed
+/// at its hold bound: no `done/` record) is not touched by this rule.
+#[test]
+fn the_c1_sequence_never_requeues_an_answered_request() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let home = std::env::temp_dir().join(format!("wa-installer-outcome-c1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let previous = std::env::var_os("WASM_AGENT_HOME");
+    std::env::set_var("WASM_AGENT_HOME", &home);
+    for sub in ["done", "requeue", "requests"] { std::fs::create_dir_all(sentinel_dir().join(sub)).unwrap(); }
+
+    // The refused request, as run C1 left it: spawned (done/, phase spawned), and refused before any verdict.
+    let id = "1796331353904341996-2769132-00000000000000000000";
+    let reason = "/update: deploy /home/victor/wasm-agent-rt/wasm-agent through the gate";
+    let request = json!({"verb": "deploy", "id": id, "queued_at": 1796331353u64,
+        "target_commit": "3ac96c01ac3b3094b157032d093b7a7fccde99e4", "reason": reason});
+    wa_operation::atomic_json(&sentinel_dir().join("done").join(format!("{id}.json")),
+        &json!({"at": 1796331423u64, "ok": true, "phase": "spawned", "detail": "deploy started detached", "request": request})).unwrap();
+
+    // (a) the starting sentinel's own path: the installer is unobserved, so the request fails - and is not parked.
+    let why = "no installer block for this request in sentinel.log: the install record names 4ae76504a1b8";
+    assert!(installer_outcome::fail_unobserved(id, why).unwrap(), "the refused request ends in failed/");
+    assert!(!sentinel_dir().join("requeue").join(format!("{id}.json")).exists(), "the starting sentinel parks nothing");
+    assert_eq!(super::replay_requeues(), 0, "and nothing goes back into the box");
+    assert!(!sentinel_dir().join("requests").join(format!("{id}.json")).exists(), "no request: no unasked redeploy");
+
+    // (b) the park an OLDER sentinel wrote before this rule (the v0.1.3 sentinel on avell still does): dropped by name.
+    wa_operation::atomic_json(&sentinel_dir().join("requeue").join(format!("{id}.json")),
+        &json!({"request": request, "detail": "parked by an older sentinel", "at": 1796331724u64})).unwrap();
+    assert_eq!(super::replay_requeues(), 0, "an answered request parked by an older sentinel is not replayed");
+    assert!(!sentinel_dir().join("requeue").join(format!("{id}.json")).exists(), "its parked copy is dropped");
+    assert!(!sentinel_dir().join("requests").join(format!("{id}.json")).exists(), "and the box stays empty");
+    let log = std::fs::read_to_string(log_path()).unwrap_or_default();
+    assert!(log.contains("requeue-dropped-answered"), "the drop is said, never silent: {log}");
+
+    // (c) a request that never reached an installer (failed at its bound: no done/ record) is not this rule's.
+    let held = "1796331999000000000-1-00000000000000000000";
+    wa_operation::atomic_json(&sentinel_dir().join("requeue").join(format!("{held}.json")),
+        &json!({"request": {"verb": "deploy", "id": held, "reason": reason}, "detail": "failed at its bound", "at": 1796331999u64})).unwrap();
+    let _ = super::replay_requeues();
+    assert!(sentinel_dir().join("requeue").join(format!("{held}.json")).exists()
+        || sentinel_dir().join("requests").join(format!("{held}.json")).exists(),
+        "a held-bound park is kept or replayed, never dropped as answered");
+
+    match previous {
+        Some(value) => std::env::set_var("WASM_AGENT_HOME", value),
+        None => std::env::remove_var("WASM_AGENT_HOME"),
+    }
+    let _ = std::fs::remove_dir_all(&home);
 }

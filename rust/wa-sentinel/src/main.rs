@@ -3036,6 +3036,11 @@ pub(crate) fn schedule_requeue(request: &Value, key: &str, detail: &str) -> Resu
     Ok(())
 }
 
+/// Was an installer spawned for this request (`done/<key>`)? Then it was answered, and nothing re-queues it.
+pub(crate) fn answered_request(key: &str) -> bool {
+    !key.is_empty() && sentinel_dir().join("done").join(key).is_file()
+}
+
 /// How many requests that failed at their bound are waiting for the next quiet moment.
 pub(crate) fn requeue_pending() -> usize {
     std::fs::read_dir(requeue_dir()).map(|entries| entries.flatten().count()).unwrap_or(0)
@@ -3068,6 +3073,20 @@ pub(crate) fn replay_requeues() -> u32 {
         };
         let request = stored.get("request").cloned().unwrap_or(Value::Null);
         let verb = request.get("verb").and_then(Value::as_str).unwrap_or("").to_string();
+        // AN ANSWERED REQUEST IS NEVER RE-QUEUED, WHOEVER PARKED IT (Fable 03/12, R7 ruling 1). `done/<name>` is the
+        // record of an installer spawned for this request: it answered (refused, or installed). A parked copy of
+        // it can only come from an older sentinel (one that parked an unobserved installer's request, as every
+        // sentinel before this rule did) - and the sentinel that starts after an install is exactly the one that
+        // inherits it. MEASURED in the avell update rehearsal 3 (run C1): that replay was an unasked redeploy of the
+        // running commit, and it overwrote the kept rollback pair. So the parked copy is dropped, by name, before
+        // anything asks whether the node is quiet.
+        if answered_request(&name) {
+            let _ = std::fs::remove_file(&source);
+            let detail = "the request was answered (an installer was spawned for it, see done/), so the parked copy is dropped: an answered request is asked again only by the operator";
+            audit("requeue-dropped-answered", &format!("{verb} {name}"), detail);
+            say(&format!("{verb} {name} not re-queued: {detail}"));
+            continue;
+        }
         let up = node_is_up();
         if hold_for(&verb, node_activity(), || up).is_some() {
             continue; // still busy: the sidecar stays, and the next tick asks again
