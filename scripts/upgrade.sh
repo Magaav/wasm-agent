@@ -1450,7 +1450,10 @@ if [ "$TARGET_DIR" = "$INSTALL_DIR" ] && [ -z "${WA_UPGRADE_PAIR_KEPT:-}" ]; the
   if [ -n "${WA_ROLLBACK_PAIR_LIB:-}" ] && . "$WA_ROLLBACK_PAIR_LIB"; then :; fi
   if command -v wa_rollback_pair_keep >/dev/null 2>&1; then
     kept_by="${WA_UPGRADE_INSTALL_COMMIT:-${SOURCE_COMMIT:-unknown}}"
-    wa_rollback_pair_keep "$INSTALL_DIR" "$kept_by"; kept_rc=$?
+    # The tree of the install being replaced: a deploy has already moved it to lua-core.prev and names it
+    # (WA_UPGRADE_REPLACED_LUA_TREE; "none" when that install had no tree); a hand run replaces no tree, so the
+    # keeper's default - the tree beside the binary - is that install's tree.
+    wa_rollback_pair_keep "$INSTALL_DIR" "$kept_by" "${WA_UPGRADE_REPLACED_LUA_TREE:-}"; kept_rc=$?
     case "$kept_rc" in
       0) say "kept the pair this install replaces in $INSTALL_DIR/rollback (replaced_by=$kept_by)" ;;
       3) : ;;  # a first install: nothing to keep, and that is not a failure

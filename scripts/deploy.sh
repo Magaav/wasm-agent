@@ -2190,6 +2190,10 @@ export WA_RUNTIME_WORKTREE="$RUNTIME_PATH"
 # The verified Lua tree replaces the previous one right before the restart. The running node read its
 # Lua once at start, so the swap is invisible to it; a failed upgrade puts the previous tree back.
 rm -rf "$INSTALL_DIR/lua-core.prev"
+# The tree this swap replaces is the tree of the install upgrade.sh keeps a pair of (scripts/lib/rollback-pair.sh
+# stamps its digest into rollback/kept.txt), so it is named to upgrade.sh: "none" when the replaced install had none.
+REPLACED_LUA_TREE=none
+[ ! -d "$INSTALL_DIR/lua-core" ] || REPLACED_LUA_TREE="$INSTALL_DIR/lua-core.prev"
 { [ ! -d "$INSTALL_DIR/lua-core" ] || mv "$INSTALL_DIR/lua-core" "$INSTALL_DIR/lua-core.prev"; } && mv "$LUA_STAGE" "$INSTALL_DIR/lua-core" \
   || fail "cannot swap the Lua tree into $INSTALL_DIR/lua-core"
 restore_lua_tree() {
@@ -2289,7 +2293,7 @@ fi
 WA_UPGRADE_FORCE_REASON="$([ "${FORCE:-0}" = 1 ] && printf '%s' "${REASON:-}")" \
   WA_INSTALL_DIR="$INSTALL_DIR" WA_PORT="$PORT" WA_CLIENT_PORT="$CLIENT_PORT" \
   WA_UPGRADE_REASON="$REASON" WA_UPGRADE_VIA=deploy.sh WA_UPGRADE_EMBEDDED_PROVEN="$EMBEDDED_PROVEN" \
-  WA_UPGRADE_INSTALL_COMMIT="$COMMIT" \
+  WA_UPGRADE_INSTALL_COMMIT="$COMMIT" WA_UPGRADE_REPLACED_LUA_TREE="${REPLACED_LUA_TREE:-}" \
   bash "$UPGRADE" "$CANDIDATE" > "$INSTALL_DIR/deploy-upgrade.log" 2>&1
 # wa-deploy-upgrade-invocation: end
 UPGRADE_STATUS=$?

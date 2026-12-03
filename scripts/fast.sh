@@ -1966,6 +1966,9 @@ WA_BIN="$bin" check deploy-label bash scripts/test-deploy-label.sh
 check lua-tree-manifest bash scripts/test-lua-tree-manifest.sh
 WA_BIN="$bin" check rollback-installed bash scripts/test-rollback-installed.sh
 WA_BIN="$bin" check rollback-tree bash scripts/test-rollback-tree.sh
+# The rollback reaches the install it kept (03/12, Fable 19:42Z): an old-format kept tree proven by the keeper's
+# stamp, a stale pair replaced by the install, and every program of WA_SHIPPED_PROGRAMS in the pair. Stand-ins only.
+check rollback-kept-tree bash scripts/test-rollback-kept-tree.sh
 check update-header-truth bash scripts/test-update-header-truth.sh
 # C2 a/c (03/12): both drive the built wa itself (`wa update`, `wa update --check`) against a scratch node and a local bare
 # origin; measured 2.1 s and 0.6 s alone, so they run here, not only in the full suite (Fable 17:20Z: no "exists, never run").

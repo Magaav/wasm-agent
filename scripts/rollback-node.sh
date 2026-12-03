@@ -65,6 +65,14 @@ for rollback_lua_lib in "${WA_LUA_TREE_LIB:-}" "$(dirname "$0")/lib/lua-tree.sh"
 done
 command -v wa_lua_tree_identity >/dev/null 2>&1 \
   || fail "refused(lua_tree_lib_missing): scripts/lib/lua-tree.sh is not beside this script, and it is what says which Lua tree a directory holds; nothing was restored" 4
+# THE PROGRAMS OF AN INSTALL ARE ONE LIST (03/12): WA_SHIPPED_PROGRAMS, owned by scripts/lib/shipped-manifest.sh and
+# kept by scripts/lib/rollback-pair.sh from the same list. MEASURED in the avell rehearsal: this script restored wa and
+# wa-sentinel only, and left the NEWER wa-term and wa-operations-supervisor beside the restored wa.
+for rollback_shipped_lib in "${WA_SHIPPED_MANIFEST_LIB:-}" "$(dirname "$0")/lib/shipped-manifest.sh" "$(dirname "$0")/../scripts/lib/shipped-manifest.sh"; do
+  [ -n "$rollback_shipped_lib" ] && [ -f "$rollback_shipped_lib" ] && . "$rollback_shipped_lib" && break
+done
+[ -n "${WA_SHIPPED_PROGRAMS:-}" ] \
+  || fail "refused(shipped_lib_missing): scripts/lib/shipped-manifest.sh is not beside this script, and it is what names the programs of an install; nothing was restored" 4
 
 FROM=""
 REASON=""
@@ -98,6 +106,32 @@ done
 was=$(sed -n 's/^commit=//p' "$INSTALL/installed.txt" 2>/dev/null | head -1 | tr -d '[:space:]')
 to=$(sed -n 's/^commit=//p' "$FROM/installed.txt" 2>/dev/null | head -1 | tr -d '[:space:]')
 [ -n "$REASON" ] || REASON="operator rollback"
+
+# THE TREE TO PUT BACK IS CHOSEN BEFORE ANYTHING IS TOUCHED (03/12, rollback reaches v0.1.3 gap i). The keeper
+# (scripts/lib/rollback-pair.sh) stamps the tree of the install it kept into kept.txt as lua_inputs=, computed from
+# that tree's own manifest rows - so a tree staged before source_commit=/lua_inputs= existed (every node's first
+# update: avell's lua-core.prev) is still named. The tree whose manifest gives that digest is the one restored; the
+# tree in place already IS it when the install that was kept did not replace the tree (a hand upgrade.sh run). A
+# stamp no tree here matches is refused with nothing changed: a binary put back over the wrong tree is not a rollback.
+KEPT_INPUTS="$(sed -n 's/^lua_inputs=//p' "$FROM/kept.txt" 2>/dev/null | head -1 | tr -d '[:space:]')"
+LUA_PREV=""
+LUA_IN_PLACE=""
+if [ -n "$KEPT_INPUTS" ]; then
+  if [ "$(wa_lua_tree_digest_from_manifest "$INSTALL/lua-core/manifest.txt" 2>/dev/null)" = "$KEPT_INPUTS" ]; then
+    LUA_IN_PLACE="$INSTALL/lua-core"
+  else
+    for candidate in "$FROM/lua-core" "$INSTALL/lua-core.prev" "$FROM/lua-core.prev"; do
+      [ -f "$candidate/manifest.txt" ] || continue
+      [ "$(wa_lua_tree_digest_from_manifest "$candidate/manifest.txt" 2>/dev/null)" = "$KEPT_INPUTS" ] && { LUA_PREV="$candidate"; break; }
+    done
+  fi
+  [ -n "$LUA_PREV$LUA_IN_PLACE" ] \
+    || fail "rollback_lua_tree_missing: $FROM/kept.txt names the kept Lua tree lua_inputs=$KEPT_INPUTS, and none of $INSTALL/lua-core, $FROM/lua-core, $INSTALL/lua-core.prev holds it; nothing was restored (the binaries without their tree would run code they never shipped)" 3
+else
+  for candidate in "$FROM/lua-core" "$INSTALL/lua-core.prev" "$FROM/lua-core.prev"; do
+    [ -d "$candidate" ] && { LUA_PREV="$candidate"; break; }
+  done
+fi
 say "restoring ${to:-the previous pair} from $FROM (replacing ${was:-the installed one}); reason: $REASON"
 
 # WHICH UNIT RUNS THE NODE - DETECTED BEFORE ANYTHING IS STOPPED (item 1 of the node-ops round).
@@ -128,8 +162,14 @@ if [ "$RESTART" = 1 ] && command -v systemctl >/dev/null 2>&1; then
   fi
 fi
 
-# Rename, never overwrite in place: the replacement is complete before it is the file the path names.
-for f in wa wa-sentinel; do
+# Rename, never overwrite in place: the replacement is complete before it is the file the path names. Every program
+# of the install that the pair holds goes back; one it does not hold (a pair kept before the keeper used the list)
+# is named, so a mixed install is said, never silent.
+for f in $WA_SHIPPED_PROGRAMS; do
+  if [ ! -f "$FROM/$f" ]; then
+    [ ! -f "$INSTALL/$f" ] || say "warning: the kept pair holds no $f, so the installed $f (newer) stays beside the restored wa"
+    continue
+  fi
   cp -p "$FROM/$f" "$INSTALL/.$f.rollback" || fail "rollback_failed: could not copy $FROM/$f; nothing was changed" 4
   mv -f "$INSTALL/.$f.rollback" "$INSTALL/$f" || fail "rollback_failed: could not put $FROM/$f in place" 4
   chmod 755 "$INSTALL/$f" 2>/dev/null || true
@@ -141,12 +181,11 @@ LUA_RESTORED=""
 LUA_VERIFIED=""
 BINARY_VERIFIED=""
 LUA_WANT=""
-LUA_PREV=""
-for candidate in "$FROM/lua-core" "$INSTALL/lua-core.prev" "$FROM/lua-core.prev"; do
-  [ -d "$candidate" ] && { LUA_PREV="$candidate"; break; }
-done
 LUA_ASIDE=""
-if [ -n "$LUA_PREV" ]; then
+if [ -n "$LUA_IN_PLACE" ]; then
+  LUA_RESTORED="$LUA_IN_PLACE"
+  say "the Lua tree in place is already the kept one (lua_inputs $KEPT_INPUTS): the install that was kept did not replace it"
+elif [ -n "$LUA_PREV" ]; then
   # The tree being replaced is KEPT ASIDE, never deleted (item 5 of the node-ops round): a rollback that
   # removed it left an operator who rolled back to a broken pair with nothing to roll FORWARD to. The
   # aside directory is named with the stamp, so two rollbacks in a row cannot overwrite each other.
@@ -239,7 +278,16 @@ say "restored: $VERSION"
 # installed" is a question with an answer. It is asked HERE and not inside the restart branch: a
 # --no-restart rollback swaps the tree too, and a tree that cannot name itself is a refusal, never a
 # silence - unknown is not yes.
-if [ -n "$LUA_RESTORED" ]; then
+if [ -n "$LUA_RESTORED" ] && [ -n "$KEPT_INPUTS" ]; then
+  # Read from the FILES now in place, not from a manifest: the stamp was taken when the tree was kept, and the
+  # digest of the bytes on disk is the same pipeline (scripts/lib/lua-tree.sh), so equal means this is that tree.
+  have_inputs="$(wa_lua_tree_digest "$INSTALL/lua-core" 2>/dev/null)"
+  if [ "$have_inputs" != "$KEPT_INPUTS" ]; then
+    fail "rollback_lua_not_effective: the files in $INSTALL/lua-core digest to ${have_inputs:-nothing}, not the kept tree's lua_inputs $KEPT_INPUTS. The binary is the restored one and the tree beside it is NOT, so this is not a rollback." 5
+  fi
+  say "the Lua tree is the kept one (lua_inputs $KEPT_INPUTS, stamped when it was kept and read back from the files)"
+  LUA_VERIFIED="lua_inputs $KEPT_INPUTS"
+elif [ -n "$LUA_RESTORED" ]; then
   want="${LUA_WANT:-}"
   want_commit="${want%%|*}"; want_inputs="${want#*|}"
   [ "$want_inputs" = "$want" ] && want_inputs=""
