@@ -92,6 +92,20 @@ local by_cli = terminal({ 'add', 'stub', node, stub })
 check(by_cli.ok == true and by_cli.state == 'on' and json.encode(by_cli.tools) == json.encode(by_tool.tools), 'wa mcp add answers the same: ' .. short(by_cli))
 check(shape(row('stub')) == tool_row, 'wa mcp add writes the same row: ' .. tostring(shape(row('stub'))))
 
+-- add's inputs at the top level (the schema's own properties, Fable's ruling 1), token as a state, never both forms.
+drop('stub')
+local top = dispatch('mcp', { action = 'add', name = 'stub', command = { node, stub }, tools = { echo = 'write' } })
+check(top.ok == true and top.note == 'stub: on, 1 tool (write-gated)', 'the action form takes add\'s inputs at the top level: ' .. short(top))
+drop('stub')
+local before_token = mcp.inventory().revision
+local token = dispatch('mcp', { action = 'add', name = 'cloud', url = 'https://127.0.0.1:9/mcp', token = 'cloud-token' })
+check(token.ok == false and token.state == 'needs_token' and has(token.note, 'cloud needs token cloud-token') and row('cloud') == nil and mcp.inventory().revision == before_token,
+  'a token is answered as needs_token, and nothing is written: ' .. short(token))
+local twice = dispatch('mcp', { action = 'add', name = 'stub', definition = { name = 'stub', command = { node, stub } } })
+check(twice.error == 'mcp_add_fields_twice' and row('stub') == nil, 'top-level fields and definition together are refused, not merged: ' .. short(twice))
+by_cli = terminal({ 'add', 'stub', node, stub })
+check(by_cli.ok == true, 'stub is back for the next check')
+
 -- ---------------------------------------------------------------- 4a. an existing name is refused
 local again = model_add({ name = 'stub', command = { node, stub } })
 check(again.ok == false and again.error == 'mcp_connector_exists' and again.note == 'stub exists; remove it first or pick another name', 'an existing name is refused, in the exact words: ' .. short(again))

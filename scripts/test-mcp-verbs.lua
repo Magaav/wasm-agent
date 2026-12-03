@@ -7,6 +7,8 @@
 --     whichever form it was); add's registry revision, which moves with every write; a probe's run evidence.
 --   * probe and remove fill expected_revision themselves; remove turns an enabled connector off first when a model
 --     created it, and leaves a person's connector untouched (remove refuses it, Fable D+);
+--   * searchTools('select:mcp') shows the action add and add's inputs (name, url, command, token, tools), each with
+--     its own one-line description (Fable's ruling 1: the select answer is the contract);
 --   * a stale revision is refused with the code the verbs retry on (mcp_store_revision_changed in the message).
 -- The component half needs the codemode component (WA_CODEMODE_COMPONENT_WASM, installed by scripts/fast.sh);
 -- a component that does not answer is a FAIL here, never a skip: one behaviour, two loops.
@@ -78,6 +80,10 @@ pair('remove', removeVerb, removeAction);
 await tools.mcp.add({ name: 'stubw', command: [NODE, STUB] });
 const removedOn = await tools.mcp.remove('stubw');
 out.removedOn = removedOn.removed === true;
+const selected = (await searchTools('select:mcp'))[0] || {};
+const props = (selected.parameters && selected.parameters.properties) || {};
+out.selectAdd = ((props.action && props.action.enum) || []).includes('add');
+out.selectInputs = ['name', 'url', 'command', 'token', 'tools'].filter(k => props[k] && typeof props[k].description === 'string' && props[k].description.indexOf('add: ') === 0);
 try { await tools.mcp.remove('stubp'); out.personRemove = 'answered'; } catch (e) { out.personRemove = String(e && e.message || e); }
 out.personAfter = (await tools.mcp.list('stubp')).server.enabled;
 try { await tools.mcp({ action: 'probe', id: 'stubv', expected_revision: 987654 }); out.stale = 'answered'; }
@@ -122,6 +128,8 @@ for _, loop in ipairs({ { 'native', false }, { 'component', true } }) do
   if value.diffs and #value.diffs > 0 then print(label .. ' diffs: ' .. json.encode(value.diffs):sub(-2500)) end
   check(json.encode(value.describedTools) == '["mcp_stubv_echo:write:object"]', label .. ': describe names the plain name, tier and schema: ' .. json.encode(value.describedTools))
   check(value.removedOn == true, label .. ': remove turns an enabled connector off first')
+  check(value.selectAdd == true and json.encode(value.selectInputs) == '["name","url","command","token","tools"]',
+    label .. ': select:mcp shows add and its inputs, each with its line: ' .. json.encode(value.selectInputs))
   check(tostring(value.personRemove):find('ask the user to remove it', 1, true) ~= nil and value.personAfter == true,
     label .. ': remove of a person\'s connector is refused and leaves it on (not disabled first): ' .. tostring(value.personRemove) .. ' / ' .. tostring(value.personAfter))
   check(tostring(value.stale):find('mcp_store_revision_changed', 1, true) ~= nil, label .. ': a stale revision is refused with the code the verbs retry on: ' .. tostring(value.stale))

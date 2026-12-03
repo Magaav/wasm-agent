@@ -1575,6 +1575,8 @@ end
 --     answered it, which is also what marks the ctx a person's - is_person). Anything else asking for 'read' - a
 --     model, a peer, a pipe, a script, a ctx with no mark - is refused before anything is written. readOnlyHint
 --     grants nothing.
+--   * token: the vault entry an http connector's token lives under. Storing one is C2's flow, so an add that
+--     names one answers state needs_token and writes nothing.
 --   * A name already in the registry is refused ("<name> exists; remove it first or pick another name"): add
 --     never overwrites a connector someone approved.
 --   * A STEM COLLISION is refused: the plain name mcp_<id>_<tool> must stay one connector's, so the hash never
@@ -1584,7 +1586,7 @@ end
 --   * A server that does not answer is kept DISABLED with M.reason's sentence (exactly as a put), so /mcp shows
 --     why and the next step is a probe.
 -- The answer is one sentence a model reads: "<id>: on, N tools (write-gated)".
-local ADD_FIELDS={id=true,name=true,url=true,command=true,cwd=true,env=true,headers=true,vault_env=true,timeout_seconds=true,tools=true,read=true}
+local ADD_FIELDS={id=true,name=true,url=true,command=true,token=true,cwd=true,env=true,headers=true,vault_env=true,timeout_seconds=true,tools=true,read=true}
 local function sorted_names(map)local list={};for key in pairs(map)do list[#list+1]=key end;table.sort(list);return list end
 local function stem_owner(store,id,approved)
  local mine={}
@@ -1602,7 +1604,7 @@ function M.add(args,ctx)
  args=type(args)=='table' and args or {};ctx=ctx or {}
  if ctx.role~='master' and ctx.role~='admin' then return fail('forbidden') end
  if ctx.subagent then return fail('mcp_management_forbidden_for_subagent') end
- for key in pairs(args)do if not ADD_FIELDS[key] then return refused('unsupported_mcp_add_field:'..tostring(key),'add takes name, url or command, and optionally tools, cwd, env, headers, timeout_seconds; '..tostring(key)..' is not one of them.') end end
+ for key in pairs(args)do if not ADD_FIELDS[key] then return refused('unsupported_mcp_add_field:'..tostring(key),'add takes name, url or command, and optionally token, tools, cwd, env, headers, timeout_seconds; '..tostring(key)..' is not one of them.') end end
  local id=args.name or args.id
  if args.name~=nil and args.id~=nil and args.name~=args.id then return refused('invalid_mcp_id','name and id differ: give one.') end
  local def={id=id,cwd=args.cwd,env=args.env,headers=args.headers,vault_env=args.vault_env,timeout_seconds=args.timeout_seconds,tools={}}
@@ -1630,6 +1632,10 @@ function M.add(args,ctx)
  end
  table.sort(reads)
  if #reads>0 and (not is_person(ctx) or ctx.read_confirmed~=true) then return read_refusal(id,reads) end
+ if args.token~=nil then
+  if type(args.token)~='string' or not args.token:match('^[%w._-]+$') or #args.token>128 then return refused('invalid_mcp_token_name','token names the vault entry the token is kept under (letters, digits, . _ -), never the value.',{id=id}) end
+  return refused('mcp_needs_token',id..' needs token '..args.token..': storing a connector token is not available on this node yet, so nothing was added.',{id=id,state='needs_token',token={name=args.token}})
+ end
  if M.names_vault(def) then
   return refused('mcp_vault_env_requires_operator',id..' names a vault entry, so the operator starts it at their own terminal; add does not.',{id=id,state='needs_operator',outcome='not_submitted',tool_call_issued=false})
  end

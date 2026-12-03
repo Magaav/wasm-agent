@@ -223,6 +223,7 @@ return {
   ['lesson_object_required']='lessons.lua',
   ['lesson_rule_required']='lessons.lua',
   ['lesson_symptom_required']='lessons.lua',
+  ['mcp_add_fields_twice']='tools.lua',
   ['mcp_cached_schema_invalid']='mcp.lua',
   ['mcp_management_forbidden_for_subagent']='tools.lua',
   ['mcp_result_settlement_unverified']='mcp_session.lua',
