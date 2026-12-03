@@ -1401,7 +1401,17 @@ BINARY_LINES
       if command -v wa_build_info >/dev/null 2>&1; then
         STAGED_INFO="$(wa_build_info "$NEW")" || STAGED_INFO=""
         STAGED_COMMIT="$(wa_build_field "$STAGED_INFO" commit 2>/dev/null)"
-        if [ -n "$STAGED_COMMIT" ] && [ "$STAGED_COMMIT" != unknown ] && ! wa_same_commit "$STAGED_COMMIT" "$BINARY_EXPECT_COMMIT"; then
+      # TWO IDS ARE THE SAME COMMIT WHEN ONE IS A PREFIX OF THE OTHER, and the comparison must not
+      # depend on a helper this context may not have loaded (2026-12-03: the row that drives this block
+      # sourced deploy.sh without that library, `wa_same_commit` was not found, `! missing` is TRUE, and
+      # the deploy refused two identical ids as different - the refusal said so with the same 12 chars
+      # twice). The test below answers the question itself, in one line, with no dependency.
+      deploy_same_commit() {
+        [ "${1:-}" = "${2:-}" ] && return 0
+        [ -n "${1:-}" ] && [ -n "${2:-}" ] || return 1
+        [ "${2:0:${#1}}" = "$1" ] || [ "${1:0:${#2}}" = "$2" ]
+      }
+        if [ -n "$STAGED_COMMIT" ] && [ "$STAGED_COMMIT" != unknown ] && ! deploy_same_commit "$STAGED_COMMIT" "$BINARY_EXPECT_COMMIT"; then
           fail "refused(build_commit_mismatch): the staged binary at $NEW reports commit ${STAGED_COMMIT:0:12} but this deploy took it for ${BINARY_EXPECT_COMMIT:0:12} (release ${BINARY_RELEASE:-unknown}) - the bytes are not the commit they were taken for (a stale cache entry, a mislabelled release, or a manifest whose source_commit is not the build's). Nothing has been replaced and nothing was recorded."
         fi
         [ "$STAGED_COMMIT" = unknown ] && note "the staged binary cannot report its own build; the record below will say binary_commit=unknown and why"
@@ -2573,16 +2583,23 @@ record_installed() {
   # instead of re-deriving a diff. A tree that cannot digest it writes no line: an absent record is a known
   # gap the caller falls back from, never a wrong digest.
   if command -v wa_compiled_inputs_digest >/dev/null 2>&1; then
-    # THE ONE KEY (2026-12-03): what this binary consumed - compiled inputs AND the files it embeds. A
-    # record carrying the compiled digest alone cannot tell a Lua-only successor apart, and an update
-    # then answers "same binary, nothing to install" for a commit that changes the embedded program.
-    BINARY_INPUTS="$(wa_binary_inputs_digest "${SOURCE_ROOT:-${ROOT:-}}" "$record_commit" 2>/dev/null | tr -d '[:space:]')"
-    case "$BINARY_INPUTS" in
-      *[!0-9a-f]*|"") BINARY_INPUTS="" ;;
-    esac
-    if [ "${#BINARY_INPUTS}" = 64 ]; then
-      printf 'binary_inputs=%s\n' "$BINARY_INPUTS" >> "$record_tmp" || fail "node installed, but the binary inputs line could not be written"
-    fi
+    # BOTH ROWS, EACH FROM ITS OWN FUNCTION, ONE MEANING PER NAME (2026-12-03): compiled_inputs= answers
+    # "does a later commit need a build?" and binary_inputs= answers "is this the same program?" (compiled
+    # inputs AND the files the binary embeds: lua/ and the AGENTS notes). wa_node_binary_reuse reads the row
+    # its node kind needs; a record that carried one digest under both names made a staged node compare a
+    # compiled digest with a full one - never equal - and answer "needed" for every Lua-only landing.
+    for _row in compiled_inputs binary_inputs; do
+      case "$_row" in
+        compiled_inputs) _want="$(wa_compiled_inputs_digest "${SOURCE_ROOT:-${ROOT:-}}" "$record_commit" 2>/dev/null | tr -d '[:space:]')" ;;
+        binary_inputs) _want="$(wa_binary_inputs_digest "${SOURCE_ROOT:-${ROOT:-}}" "$record_commit" 2>/dev/null | tr -d '[:space:]')" ;;
+      esac
+      case "$_want" in
+        *[!0-9a-f]*|"") _want="" ;;
+      esac
+      if [ "${#_want}" = 64 ]; then
+        printf '%s=%s\n' "$_row" "$_want" >> "$record_tmp" || fail "node installed, but the $_row line could not be written"
+      fi
+    done
   fi
 
   # Which component bytes this install placed, and where: the core answers every `host.graph_*` call

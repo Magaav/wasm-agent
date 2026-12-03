@@ -100,10 +100,15 @@ case "$BASE_DIGEST$LUA_DIGEST$RUST_DIGEST" in *[!0-9a-f]*|"")
 [ "$BASE_DIGEST" != "$RUST_DIGEST" ] || fail "a Rust change must change the compiled-inputs digest"
 ok
 
-record() { # <install> <commit> [digest]
+# THE RECORD A DEPLOY WRITES CARRIES BOTH ROWS (2026-12-03): compiled_inputs= (does a later commit need a
+# build?) and binary_inputs= (is this the same program?). A record with one digest under both names made a
+# staged node compare a compiled digest with a full one, and every Lua-only update answered "needed".
+record() { # <install> <commit> [compiled digest]
   mkdir -p "$1"
   { printf 'commit=%s\n' "$2"
-    [ -z "${3:-}" ] || printf 'binary_inputs=%s\n' "$3"
+    [ -z "${3:-}" ] || printf 'compiled_inputs=%s\n' "$3"
+    _bi="$(wa_binary_inputs_digest "$REPO" "$2" 2>/dev/null)"
+    [ -z "$_bi" ] || printf 'binary_inputs=%s\n' "$_bi"
   } > "$1/installed.txt"
 }
 
@@ -116,7 +121,7 @@ record "$inst" "$BASE" "$BASE_DIGEST"
 mkdir -p "$inst/lua-core/lua/core"
 out="$(wa_node_binary_reuse "$REPO" "$LUA_ONLY" "$inst")"; rc=$?
 [ "$rc" = 0 ] || fail "a Lua-only commit on a recorded digest must reuse the binary (rc=$rc): $out"
-contains "$out" "binary: unchanged (binary_inputs=$LUA_DIGEST" "the digest route says unchanged, and names the digest"
+contains "$out" "binary: unchanged (compiled_inputs=$LUA_DIGEST, staged-tree" "the digest route says unchanged, and names the digest"
 
 out="$(wa_node_binary_reuse "$REPO" "$RUST_CHANGE" "$inst")"; rc=$?
 [ "$rc" = 1 ] || fail "a compiled change must need a binary (rc=$rc): $out"
@@ -301,7 +306,7 @@ ok
 # ...and the record it wrote is one the next deploy can decide from: the loop closes.
 out="$(wa_node_binary_reuse "$REPO" "$LUA_ONLY" "$inst_record")"; rc=$?
 [ "$rc" = 0 ] || fail "the record this deploy wrote is not one the next deploy can reuse (rc=$rc): $out"
-contains "$out" "binary: unchanged (binary_inputs=$LUA_DIGEST" "a written record answers the next deploy by digest"
+contains "$out" "binary: unchanged (compiled_inputs=$LUA_DIGEST, staged-tree" "a written record answers the next deploy by digest"
 out="$(wa_node_binary_reuse "$REPO" "$RUST_CHANGE" "$inst_record")"; rc=$?
 [ "$rc" = 1 ] || fail "the same record must still need a binary for a compiled change (rc=$rc): $out"
 

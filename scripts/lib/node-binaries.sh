@@ -310,17 +310,45 @@ wa_node_installed_inputs() {
 #        binary key is the question - lua/ and the notes included.
 # The release COVER stays on the full key: it decides what is PUBLISHED, and an artifact must be right for
 # both kinds.
-wa_binary_keep_digest() { # <repo> <commit> <install> -> 0 when the installed binary may stay, prints the key it used
+# MAY THIS INSTALL KEEP ITS BINARY FOR THIS COMMIT? One function, one owner (2026-12-03).
+#
+# TWO NODE KINDS, and they consume different bytes:
+#   (i)  a TREE node: <install>/lua-core exists, and the host loads it as the EMBEDDED tree
+#        (rust/wa-host/src/main.rs, installed_tree/load_lua_tree: the verified tree REPLACES the compiled-in
+#        copy, so every embedded file - lua/core, lua/vendor AND the four AGENTS notes, which
+#        scripts/lib/lua-tree.sh:29-30 stages beside them - is read from disk). For it a Lua-only or
+#        notes-only commit is NOT a different program, and the row to compare is compiled_inputs=.
+#   (ii) a TREE-LESS node (download-installed, no lua-core): EMBEDDED is the compiled-in copy, so the row
+#        to compare is binary_inputs= - the full key, lua/ and the notes included.
+#
+# IT PRINTS THE DIGEST AND THE NAME OF THE ROW IT BELONGS TO, because the two rows mean two things and a
+# caller that compares one against the other is comparing a compiled digest with a full one: they never
+# match, and every Lua-only update would answer "needed" (the slowdown of 2026-12-03 11:30Z, which came back
+# in through the record). A record written by a deploy older than this carries the COMPILED digest under
+# binary_inputs=; on a staged node that row is not read any more, so an old record is simply "no row for this
+# kind" and the caller falls to rule 2 - never a false "unchanged".
+wa_binary_keep_digest() { # <repo> <commit> <install> -> 0 + "<digest> <row> <kind>"
   local repo="${1:-}" commit="${2:-}" install="${3:-}" digest
   [ -n "$repo" ] && [ -n "$commit" ] && [ -n "$install" ] || return 1
   if [ -d "$install/lua-core/lua/core" ]; then
     digest="$(wa_compiled_inputs_digest "$repo" "$commit" 2>/dev/null)" || return 1
-    printf '%s %s\n' "$digest" staged-tree
+    printf '%s %s %s\n' "$digest" compiled_inputs staged-tree
   else
     digest="$(wa_binary_inputs_digest "$repo" "$commit" 2>/dev/null)" || return 1
-    printf '%s %s\n' "$digest" embedded
+    printf '%s %s %s\n' "$digest" binary_inputs embedded
   fi
   return 0
+}
+
+# <install> <row> -> the digest recorded under that row, or nothing. One reader, so a caller cannot pick the
+# wrong row by accident (they have different meanings: compiled_inputs= is the build question,
+# binary_inputs= is the whole-binary question).
+wa_node_installed_row() {
+  local install="${1:-}" row="${2:-}" digest
+  [ -n "$install" ] && [ -n "$row" ] || return 1
+  digest="$(sed -n "s/^$row=//p" "$install/installed.txt" 2>/dev/null | head -1 | tr -d '[:space:]')"
+  [ -n "$digest" ] || return 1
+  printf '%s\n' "$digest"
 }
 
 wa_node_binary_reuse() {
@@ -330,24 +358,26 @@ wa_node_binary_reuse() {
     return 1
   }
   installed_commit="$(sed -n 's/^commit=//p' "$install/installed.txt" 2>/dev/null | head -1 | tr -d '[:space:]')"
-  # Rule 1.
-  if installed_inputs="$(wa_node_installed_inputs "$install")"; then
-    # THE KIND DECIDES THE KEY (2026-12-03): a tree node stages lua-core (and the AGENTS notes beside it)
-    # and reads them from disk, so the compiled inputs ARE the question for it; a tree-less node runs the
-    # embedded copy, so the full binary key is. One function answers which, for this install.
-    keep="$(wa_binary_keep_digest "$repo" "$commit" "$install")" || {
-      printf 'binary: needed (this commit has no readable key for this node kind)\n'; return 1
-    }
-    digest="${keep%% *}"
-    kind="${keep#* }"
+  # Rule 1. THE KIND DECIDES THE ROW (2026-12-03): wa_binary_keep_digest says which digest answers for this
+  # install and which row of the record names it - compiled_inputs= for a staged (tree) node, binary_inputs=
+  # for a tree-less one. Comparing one row against the other never matches, which is how a Lua-only update on
+  # a staged node started answering "needed" the moment the record and the rule used different keys.
+  if keep="$(wa_binary_keep_digest "$repo" "$commit" "$install")"; then
+    digest="${keep%% *}"; rest="${keep#* }"; row="${rest%% *}"; kind="${rest#* }"
     case "$digest" in
-      *[!0-9a-f]*|"") printf 'binary: needed (this commit binary inputs cannot be digested, so it is not read as unchanged)\n'; return 1 ;;
+      *[!0-9a-f]*|"") printf 'binary: needed (this commit cannot be digested for a %s node, so it is not read as unchanged)\n' "$kind"; return 1 ;;
     esac
-    if [ "$digest" = "$installed_inputs" ]; then
-      printf 'binary: unchanged (binary_inputs=%s, the installed binary is this build)\n' "$digest"
-      return 0
+    if installed_inputs="$(wa_node_installed_row "$install" "$row")"; then
+      if [ "$digest" = "$installed_inputs" ]; then
+        printf 'binary: unchanged (%s=%s, %s)\n' "$row" "$digest" "$kind"
+        return 0
+      fi
+      printf 'binary: needed (%s=%s, %s; the installed binary was built from %s)\n' "$row" "$digest" "$kind" "$installed_inputs"
+      return 1
     fi
-    printf 'binary: needed (binary_inputs=%s, the installed binary was built from %s)\n' "$digest" "$installed_inputs"
+    # NO ROW FOR THIS KIND: an install recorded by an older deploy (which wrote the compiled digest under
+    # binary_inputs=) cannot answer a staged node's question, and a missing row is never read as unchanged.
+    printf 'binary: needed (%s is not recorded for this %s node)\n' "$row" "$kind"
     return 1
   fi
   # Rule 2.
