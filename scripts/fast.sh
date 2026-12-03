@@ -1412,6 +1412,8 @@ WA_BIN="$bin" check features-canary-installed bash scripts/test-features-canary-
 # route refused every request before the model on every binary install - and no row noticed, because every row
 # ran from a checkout.
 WA_BIN="$bin" check binary-data-files bash scripts/test-binary-data-files.sh
+# ONE KEY DECIDES COVER, SKIP AND INSTALL (mission embedded-key-is-one-set).
+check embedded-key bash scripts/test-embedded-key-is-one-set.sh
 WA_BIN="$bin" check tz-component bash scripts/test-tz-component.sh
 WA_BIN="$bin" check outbox-component bash scripts/test-outbox-component.sh
 if command -v node >/dev/null 2>&1; then

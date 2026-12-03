@@ -434,13 +434,14 @@ wa_ancestry_verdict() {
          && git -C "$repository" merge-base --is-ancestor "$running" "$installing" 2>/dev/null; then
         # the digest functions live in scripts/lib/node-binaries.sh; source it lazily so a guard called from a script
         # that does not carry them still asks the same question instead of guessing a different one.
-        if ! command -v wa_compiled_inputs_digest >/dev/null 2>&1; then
+        if ! command -v wa_binary_inputs_digest >/dev/null 2>&1; then
           _wa_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)/node-binaries.sh"
           [ -f "$_wa_lib" ] && . "$_wa_lib"
         fi
-        if command -v wa_compiled_inputs_digest >/dev/null 2>&1; then
-          reused_digest="$(wa_compiled_inputs_digest "$repository" "$target" 2>/dev/null | tr -d '[:space:]')"
-          installing_digest="$(wa_compiled_inputs_digest "$repository" "$installing" 2>/dev/null | tr -d '[:space:]')"
+        if command -v wa_binary_inputs_digest >/dev/null 2>&1; then
+          # the ONE key: a reused build of a Lua-only descendant is not this commit program (2026-12-03).
+          reused_digest="$(wa_binary_inputs_digest "$repository" "$target" 2>/dev/null | tr -d '[:space:]')"
+          installing_digest="$(wa_binary_inputs_digest "$repository" "$installing" 2>/dev/null | tr -d '[:space:]')"
           if [ -n "$reused_digest" ] && [ "$reused_digest" = "$installing_digest" ]; then
             WA_ANCESTRY_REUSED="$installing"
             WA_ANCESTRY_WHY="the candidate is a build of ${target:0:12} and its compiled inputs are this commit's (${installing:0:12}, digest ${reused_digest:0:12}), which contains the running commit ${running:0:12} - a reused build, nothing compiled changed"

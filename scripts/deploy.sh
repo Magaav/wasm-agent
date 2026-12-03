@@ -2573,7 +2573,10 @@ record_installed() {
   # instead of re-deriving a diff. A tree that cannot digest it writes no line: an absent record is a known
   # gap the caller falls back from, never a wrong digest.
   if command -v wa_compiled_inputs_digest >/dev/null 2>&1; then
-    BINARY_INPUTS="$(wa_compiled_inputs_digest "${SOURCE_ROOT:-${ROOT:-}}" "$record_commit" 2>/dev/null | tr -d '[:space:]')"
+    # THE ONE KEY (2026-12-03): what this binary consumed - compiled inputs AND the files it embeds. A
+    # record carrying the compiled digest alone cannot tell a Lua-only successor apart, and an update
+    # then answers "same binary, nothing to install" for a commit that changes the embedded program.
+    BINARY_INPUTS="$(wa_binary_inputs_digest "${SOURCE_ROOT:-${ROOT:-}}" "$record_commit" 2>/dev/null | tr -d '[:space:]')"
     case "$BINARY_INPUTS" in
       *[!0-9a-f]*|"") BINARY_INPUTS="" ;;
     esac

@@ -306,15 +306,15 @@ wa_node_binary_reuse() {
   installed_commit="$(sed -n 's/^commit=//p' "$install/installed.txt" 2>/dev/null | head -1 | tr -d '[:space:]')"
   # Rule 1.
   if installed_inputs="$(wa_node_installed_inputs "$install")"; then
-    digest="$(wa_compiled_inputs_digest "$repo" "$commit" 2>/dev/null)"
+    digest="$(wa_binary_inputs_digest "$repo" "$commit" 2>/dev/null)"
     case "$digest" in
-      *[!0-9a-f]*|"") printf 'binary: needed (this commit compiled inputs cannot be digested, so it is not read as unchanged)\n'; return 1 ;;
+      *[!0-9a-f]*|"") printf 'binary: needed (this commit binary inputs cannot be digested, so it is not read as unchanged)\n'; return 1 ;;
     esac
     if [ "$digest" = "$installed_inputs" ]; then
-      printf 'binary: unchanged (compiled_inputs=%s, the installed binary is this build)\n' "$digest"
+      printf 'binary: unchanged (binary_inputs=%s, the installed binary is this build)\n' "$digest"
       return 0
     fi
-    printf 'binary: needed (compiled_inputs=%s, the installed binary was built from %s)\n' "$digest" "$installed_inputs"
+    printf 'binary: needed (binary_inputs=%s, the installed binary was built from %s)\n' "$digest" "$installed_inputs"
     return 1
   fi
   # Rule 2.
@@ -996,7 +996,10 @@ wa_node_release_digest_search() {
   local want want_lua tag short tmp entry source digest lua_row pin out rc seen file published
   local started stopped=""
   started=$SECONDS
-  want="$(wa_compiled_inputs_digest "$repo" "$commit" 2>/dev/null)" || {
+  # THE ONE KEY (2026-12-03). "Covered" by the compiled inputs alone is how node-ae0cd0bcf51e was
+  # declared to cover 7507789279a6, a commit that changes four EMBEDDED lua files: the release would
+  # have shipped the older program under the newer name. Compiled AND embedded, one digest.
+  want="$(wa_binary_inputs_digest "$repo" "$commit" 2>/dev/null)" || {
     printf 'node_compiled_inputs_unavailable: %s has no readable compiled-input digest, so no published release can be matched to it\n' "${commit:-?}" >&2
     return 8
   }
@@ -1032,9 +1035,11 @@ wa_node_release_digest_search() {
     # (the cache is a directory on disk like any other, not a promise).
     if [ -f "$entry/.complete" ] && [ -f "$entry/node-$short.manifest" ]; then
       source="$(wa_node_manifest_value "$entry/node-$short.manifest" source_commit)"
-      digest="$(wa_node_manifest_value "$entry/node-$short.manifest" compiled_inputs)"
+      digest="$(wa_node_manifest_value "$entry/node-$short.manifest" binary_inputs)"
       lua_row="$(wa_node_manifest_value "$entry/node-$short.manifest" lua_inputs)"
-      if [ "$digest" = "$want" ] && [ -n "$want_lua" ] && [ "$lua_row" = "$want_lua" ] \
+      # A manifest with no binary_inputs= row CANNOT serve a cover (fail closed): it was published by a
+      # rule that could not see the Lua it carries.
+      if [ -n "$digest" ] && [ "$digest" = "$want" ] && [ -n "$want_lua" ] && [ "$lua_row" = "$want_lua" ] \
          && wa_node_manifest_pin "$entry/node-$short.manifest" "$triple" >/dev/null 2>&1; then
         out="$(wa_node_verify_dir "$entry" "$source" "$triple" 2>&1)"; rc=$?
         if [ "$rc" != 0 ]; then printf '%s\n' "$out" >&2; return "$rc"; fi
@@ -1050,7 +1055,7 @@ wa_node_release_digest_search() {
       continue
     fi
     source="$(wa_node_manifest_value "$tmp/node-$short.manifest" source_commit)"
-    digest="$(wa_node_manifest_value "$tmp/node-$short.manifest" compiled_inputs)"
+    digest="$(wa_node_manifest_value "$tmp/node-$short.manifest" binary_inputs)"
     if [ -z "$digest" ] || [ "$digest" != "$want" ]; then rm -rf "$tmp"; continue; fi
     if [ "$(wa_node_manifest_value "$tmp/node-$short.manifest" lua_inputs)" != "$want_lua" ]; then
       # same compiled inputs, different embedded Lua: the cover would install another commit's code
