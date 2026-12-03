@@ -2069,6 +2069,11 @@ check manifest-header bash scripts/test-manifest-header.sh
 # docs/missions/reports/deploy-ancestry.md.
 WA_BIN="$bin" check install-record bash scripts/test-install-record.sh
 check install-guards bash scripts/test-install-guards.sh
+# AN UPDATE TELLS BOTH TRUTHS (GATE 1, Fable 03/12): a staged-tree install given a release binary of an earlier commit
+# (same compiled inputs) is verify-install green - the parts list names the tree (commit) and the programs
+# (programs_commit), the record names commit= and binary_commit=, and the sentinel deploy.sh swaps in after upgrade.sh is
+# re-read into the parts list. A flipped program is red by name; a split the record does not name is red. ~5 s.
+check update-two-truths bash scripts/test-update-two-truths.sh
 WA_BIN="$bin" check node-pins bash scripts/test-node-pins.sh
 # One composer for the build name (rust/wa-host/src/build_info.rs): a fleet-wide pin ledger marks
 # the node a record NAMES, and a cleared record releases it in either line order. Driven through
