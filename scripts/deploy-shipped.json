@@ -63,7 +63,12 @@
     "scripts/lib/versions.sh",
     "scripts/release-install.sh",
     "scripts/rollback-node.sh",
-    "scripts/lib/rollback-verify.sh"
+    "scripts/lib/rollback-verify.sh",
+    "scripts/install.sh",
+    "scripts/lib/temp-roots.mjs",
+    "scripts/lib/wave-recovery-custody.mjs",
+    "scripts/lib/policy-merge.mjs",
+    "scripts/lib/whatsapp-acceptance-call.lua"
   ],
   "globs": [
     "scripts/mcp-*",

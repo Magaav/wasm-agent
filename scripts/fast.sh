@@ -1495,10 +1495,10 @@ if command -v node >/dev/null 2>&1; then
   # The lease a lander takes waits out another process's probe (01/12: #237's lander died on "database is locked").
   check sqlite-lease node scripts/test-sqlite-lease.mjs
 check ship-check node scripts/test-ship-check.mjs
-# WHAT A DEPLOY SHIPS, against the installers (~0.6 s, no build): fails when deploy.sh or upgrade.sh copies something
-# scripts/deploy-shipped.json does not declare, when a file they copy beside the binary is not a declared part, or when
+# WHAT A DEPLOY SHIPS, against the installers (~1.2 s, no build): fails when deploy.sh or upgrade.sh copies something
+# scripts/deploy-shipped.json does not declare, when a file they copy beside the binary is not a declared part, when
 # a part loads a lib from beside itself (rollback-node.sh -> lib/rollback-verify.sh) that is not a part - the install
-# that exited 4 on a rollback. Here, not in test.sh, so a branch adding a scripts/lib file meets it before a prove.
+# that exited 4 on a rollback - or when Lua, Rust or an installed job names <install>/scripts/<x> that is not a part. Here, not in test.sh, so a branch adding a scripts/lib file meets it before a prove.
 check deploy-shipped node scripts/check-deploy-shipped.mjs
 check live-home-guard-test bash scripts/test-live-home-guard.sh
 check release-lane bash scripts/test-release-lane.sh

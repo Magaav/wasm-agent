@@ -298,13 +298,23 @@ function besideLoads(rel) {
   const dir = path.posix.dirname(rel);
   const selfRoot = SELF_ROOT.test(text);
   const lines = text.split(/\r?\n/);
+  const selfDirs = new Map();
   const out = [];
   lines.forEach((raw, index) => {
     const line = stripComment(raw);
     if (line === '') return;
+    // A self-directory variable lives from its assignment to the next function or the next other assignment of it.
+    if (/^\s*(?:function\s+)?[A-Za-z_][A-Za-z0-9_]*\s*\(\)\s*\{?/.test(line)) selfDirs.clear();
+    for (const name of [...selfDirs.keys()]) {
+      if (new RegExp(`(^|[^A-Za-z0-9_$])${name}=`).test(line)) selfDirs.delete(name);
+    }
+    for (const [name, suffix] of shellSelfDirs(line)) selfDirs.set(name, suffix);
     const tails = [];
     for (const match of line.matchAll(BESIDE)) tails.push(`${match[1]}${match[2]}`);
     if (selfRoot) for (const match of line.matchAll(/\$\{?ROOT\}?"?((?:\/[A-Za-z0-9._$/{}-]+))/g)) tails.push(`/..${match[1]}`);
+    for (const [variable, suffix] of selfDirs) {
+      for (const match of line.matchAll(new RegExp(`\\$\\{?${variable}\\}?"?((?:\\/[A-Za-z0-9._$/{}-]+))`, 'g'))) tails.push(`${suffix}${match[1]}`);
+    }
     for (const tail of tails) {
       if (tail === '') continue;
       let candidates = [tail];
@@ -326,15 +336,161 @@ function besideLoads(rel) {
 }
 
 /// Every beside-load of every shell part, against the parts. Returns the misses; the caller decides.
+/// The same question for a script whose loader is not the shell: a JS part's relative imports (`from './x.mjs'`,
+/// `import('./x')`, `require('./x')`) and the files it joins onto its own location (`path.join(ROOT,
+/// "scripts/lib/x")` where ROOT comes from import.meta.url / __dirname). A lib importing a sibling is the case the
+/// declaration's `./lib/<name>` grep never followed: lib/wave-current-source.mjs imports ./temp-roots.mjs.
+function jsBesideLoads(rel, text) {
+  const dir = path.posix.dirname(rel);
+  const out = [];
+  const anchors = new Map();
+  const lines = text.split(/\r?\n/);
+  for (const line of lines) {
+    const anchor = line.match(/(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(.*(?:import\.meta\.url|__dirname).*)$/);
+    if (anchor) anchors.set(anchor[1], /['"]\.\.['"]/.test(anchor[2]) ? path.posix.dirname(dir) : dir);
+  }
+  lines.forEach((raw, index) => {
+    const line = raw.replace(/^\s*\/\/.*$/, '');
+    for (const match of line.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*)['"](\.{1,2}\/[^'"]+)['"]/g)) {
+      out.push({lib: path.posix.normalize(path.posix.join(dir, match[1])), line: index + 1});
+    }
+    for (const match of line.matchAll(/path\.(?:join|resolve)\(\s*([A-Za-z_$][\w$]*)\s*,\s*((?:['"][^'"]+['"]\s*,?\s*)+)\)/g)) {
+      if (!anchors.has(match[1])) continue;
+      const pieces = [...match[2].matchAll(/['"]([^'"]+)['"]/g)].map((piece) => piece[1]);
+      out.push({lib: path.posix.normalize(path.posix.join(anchors.get(match[1]), ...pieces)), line: index + 1});
+    }
+  });
+  return out.filter(({lib}) => {
+    if (!lib.startsWith('scripts/')) return false;
+    try { return fs.statSync(path.join(root, lib)).isFile(); } catch { return false; }
+  });
+}
+
+/// Shell variables that hold the script's own directory (`dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"`),
+/// so `"$dir/policy-merge.mjs"` two lines later is a beside-load too (scripts/lib/install-default-policy.sh:50-52).
+function shellSelfDirs(text) {
+  const out = new Map();
+  for (const match of text.matchAll(new RegExp(`([A-Za-z_][A-Za-z0-9_]*)="\\$\\((?:CDPATH= )?cd (?:-- )?"\\$\\(${SELF}((?:\\/[A-Za-z0-9._/-]+)?)"[^)]*?pwd(?: -P)?\\)"`, 'g'))) {
+    out.set(match[1], match[2] || '');
+  }
+  return out;
+}
+
 function besideMisses(parts) {
   const misses = [];
   for (const rel of [...parts].sort()) {
+    if (rel.startsWith('scripts/') && /\.(mjs|cjs|js)$/.test(rel)) {
+      let text = '';
+      try { text = fs.readFileSync(path.join(root, rel), 'utf8'); } catch {}
+      for (const {lib, line} of jsBesideLoads(rel, text)) if (!parts.has(lib)) misses.push({script: rel, line, lib});
+      continue;
+    }
     if (!rel.startsWith('scripts/') || !/\.(sh|bash)$/.test(rel)) continue;
     for (const {lib, line} of besideLoads(rel)) {
       if (!parts.has(lib)) misses.push({script: rel, line, lib});
     }
   }
   return misses;
+}
+
+/// THE SCRIPTS THE NODE ITSELF REACHES IN ITS INSTALL. The installers are not the only readers of <install>/scripts:
+/// the Lua core and the binaries build those paths too - `wa update <node> --rollback` runs
+/// `<install>/scripts/rollback-node.sh` (lua/core/remote_update.lua), the release mode runs release-install.sh, the
+/// sentinel resolves deploy.sh beside its own binary (rust/wa-sentinel resolve_script). A script named that way and
+/// not declared is a verb that works from a checkout and refuses on every installed node, so each is asked here.
+///
+/// Read forms (comments stripped; Rust test files skipped - a fixture path is not the install):
+///   Lua  `<install…> .. '/scripts/x'`             (install, install_dir(), slashes(install), INSTALL_DIR)
+///   Lua  `NAME = "scripts/x"` used as `<install…> .. "/" .. NAME` in the same file (update.lua ROLLBACK_SCRIPT)
+///   Rust `resolve_script("x", …)`                  (beside the installed binary)
+///   Rust `install….join("scripts/x")`, `install….join("scripts").join("x")`
+const INSTALL_OPERAND = String.raw`(?:\b(?:install[A-Za-z_]*|INSTALL[A-Z_]*)(?:\(\))?\)?)`;
+function luaInstallScripts(text) {
+  const lines = text.split(/\r?\n/);
+  const out = [];
+  const constants = new Map();
+  lines.forEach((raw, index) => {
+    const constant = raw.match(/^\s*(?:local\s+)?(?:M\.)?([A-Z][A-Z0-9_]*)\s*=\s*["'](scripts\/[A-Za-z0-9._/-]+)["']/);
+    if (constant) constants.set(constant[1], {path: constant[2], line: index + 1});
+  });
+  lines.forEach((raw, index) => {
+    const line = raw.replace(/--.*$/, '');
+    for (const match of line.matchAll(new RegExp(`${INSTALL_OPERAND}\\s*\\.\\.\\s*["']/(scripts/[A-Za-z0-9._/-]+)["']`, 'g'))) {
+      out.push({path: match[1], line: index + 1});
+    }
+    for (const [name, constant] of constants) {
+      if (new RegExp(`${INSTALL_OPERAND}\\s*\\.\\.\\s*["']/["']\\s*\\.\\.\\s*(?:M\\.)?${name}\\b`).test(line)) {
+        out.push({path: constant.path, line: constant.line, via: `${name}, used at line ${index + 1}`});
+      }
+    }
+  });
+  return out;
+}
+function rustInstallScripts(text) {
+  const out = [];
+  text.split(/\r?\n/).forEach((raw, index) => {
+    const line = raw.replace(/\/\/.*$/, '');
+    for (const match of line.matchAll(/\bresolve_script\("([A-Za-z0-9._/-]+)"/g)) out.push({path: `scripts/${match[1]}`, line: index + 1});
+    for (const match of line.matchAll(/\binstall\w*\.join\("scripts(?:\/([A-Za-z0-9._/-]+))?"\)((?:\.join\("[A-Za-z0-9._-]+"\))*)/g)) {
+      const tail = [...match[2].matchAll(/"([^"]+)"/g)].map((part) => part[1]);
+      const rest = [match[1], ...tail].filter(Boolean).join('/');
+      if (rest) out.push({path: `scripts/${rest}`, line: index + 1});
+    }
+  });
+  return out;
+}
+/// Source files under a directory, never descending into build output (rust/target holds millions of files).
+function sourceFiles(directory, extension) {
+  const out = [];
+  const stack = [directory];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let entries = [];
+    try { entries = fs.readdirSync(path.join(root, current), {withFileTypes: true}); } catch { continue; }
+    for (const entry of entries) {
+      const rel = `${current}/${entry.name}`;
+      if (entry.isDirectory()) {
+        if (!['target', 'node_modules', '.git', 'tests'].includes(entry.name)) stack.push(rel);
+      } else if (rel.endsWith(extension) && !/(^|_)tests?\.rs$/.test(entry.name)) {
+        out.push(rel);
+      }
+    }
+  }
+  return out.sort();
+}
+function nodeNamedScripts() {
+  const out = [];
+  for (const rel of sourceFiles('lua/core', '.lua')) {
+    for (const hit of luaInstallScripts(fs.readFileSync(path.join(root, rel), 'utf8'))) out.push({...hit, file: rel});
+  }
+  for (const rel of sourceFiles('rust', '.rs')) {
+    for (const hit of rustInstallScripts(fs.readFileSync(path.join(root, rel), 'utf8'))) out.push({...hit, file: rel});
+  }
+  return out;
+}
+
+/// The scripts the jobs deploy.sh installs run from the install (PREPARED_BY_INSTALL/scripts/<x>).
+function jobScripts(rules) {
+  const out = [];
+  for (const [rule] of rules) {
+    if (!rule.startsWith('jobs/')) continue;
+    let jobFiles = [rule];
+    if (rule.includes('*')) {
+      const [prefix, suffix = ''] = path.basename(rule).split('*');
+      try {
+        jobFiles = fs.readdirSync(path.join(root, path.dirname(rule)))
+          .filter((name) => name.startsWith(prefix) && name.endsWith(suffix)).map((name) => `${path.dirname(rule)}/${name}`);
+      } catch { jobFiles = []; }
+    }
+    for (const job of jobFiles) {
+      let lines = [];
+      try { lines = fs.readFileSync(path.join(root, job), 'utf8').split(/\r?\n/); } catch { continue; }
+      lines.forEach((line, index) => {
+        for (const match of line.matchAll(/PREPARED_BY_INSTALL\/(scripts\/[A-Za-z0-9._/-]+)/g)) out.push({path: match[1], file: job, line: index + 1});
+      });
+    }
+  }
+  return out;
 }
 
 function shipWaveFiles() {
@@ -353,9 +509,11 @@ function main() {
   let manifestArg = null;
   let installersDir = here;
   let listRules = false;
+  let listNamed = false;
   for (let index = 0; index < argv.length; index += 1) {
     if (argv[index] === '--installers') installersDir = path.resolve(argv[++index]);
     else if (argv[index] === '--list') listRules = true;
+    else if (argv[index] === '--named') listNamed = true;
     else if (manifestArg === null) manifestArg = argv[index];
     else throw Object.assign(new Error(`unexpected argument ${argv[index]}`), {code: 4});
   }
@@ -368,6 +526,13 @@ function main() {
   check(fs.existsSync(deploy) && fs.existsSync(upgrade), `the installers are readable in ${installersDir}`);
   const crates = [...new Set([...builtCrates(deploy), ...builtCrates(upgrade)])];
   const rules = new Map([...installerSources(deploy), ...installerSources(upgrade)]);
+
+  // `--named`: every script the node itself reaches in its install (Lua, Rust, the jobs a deploy installs), one
+  // `<path>\t<file>:<line>` per line - what scripts/test-version-sequence.sh asks a version folder to hold.
+  if (listNamed) {
+    for (const hit of [...nodeNamedScripts(), ...jobScripts(rules)]) process.stdout.write(`${hit.path}\t${hit.file}:${hit.line}\n`);
+    return;
+  }
 
   // `--list` is how a reviewer reads the derivation without reading this file: every rule, why it is a
   // rule, and the concrete path the predicate is asked about.
@@ -424,6 +589,26 @@ function main() {
   } finally {
     fs.rmSync(scratchDir, {recursive: true, force: true});
   }
+
+  // THE SCRIPTS LUA AND RUST NAME IN THE INSTALL are parts too, and so are the libs they load (the closure above
+  // already covers a part's own beside-loads once the part is declared).
+  const named = nodeNamedScripts();
+  check(named.length > 0, 'lua/core and rust name at least one script in the install directory');
+  for (const hit of named) {
+    check(parts.has(hit.path), `${hit.file}:${hit.line} names <install>/${hit.path}${hit.via ? ` (${hit.via})` : ''}, and it is not a declared part - the node would reach for it and an install would not have it`);
+  }
+  // THE JOBS A DEPLOY PUTS INTO THE SENTINEL run <install>/scripts/<x> (deploy.sh rewrites PREPARED_BY_INSTALL to the
+  // install directory): each such script is a part, or the job is on and never works.
+  for (const hit of jobScripts(rules)) {
+    check(parts.has(hit.path), `${hit.file}:${hit.line} runs <install>/${hit.path} (deploy.sh installs this job), and it is not a declared part`);
+  }
+  // ...and that reader can still fail by name: a Lua line naming an undeclared script in the install.
+  const probeLua = "local function probe(install)\n  return install .. '/scripts/undeclared-probe.sh'\nend\nM.PROBE_SCRIPT = \"scripts/undeclared-const-probe.sh\"\nlocal p = install_dir() .. \"/\" .. M.PROBE_SCRIPT\n";
+  const probeHits = luaInstallScripts(probeLua);
+  check(probeHits.some((hit) => hit.path === 'scripts/undeclared-probe.sh' && hit.line === 2) && !parts.has('scripts/undeclared-probe.sh'),
+    'an undeclared script named from Lua (<install> .. "/scripts/undeclared-probe.sh", line 2) is read, and fails as not a declared part');
+  check(probeHits.some((hit) => hit.path === 'scripts/undeclared-const-probe.sh' && hit.line === 4) && !parts.has('scripts/undeclared-const-probe.sh'),
+    'an undeclared script named from Lua through a constant (M.PROBE_SCRIPT, line 4) is read, and fails as not a declared part');
 
   const fromShipWave = shipWaveFiles();
   check(fromShipWave.length > 0, 'ship-wave.mjs wrote at least one file');

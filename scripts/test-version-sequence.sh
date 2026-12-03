@@ -202,6 +202,61 @@ bash scripts/version-sequence.sh --install "$I5" --candidate "$I5/wa" --commit "
 grep -q 'version_folders_member_missing: lua-core' "$W/seq5.log" || { sed -n '1,8p' "$W/seq5.log" >&2; fail "member required: the failure is not named"; }
 ok
 
+# --- 4b. THE SLIM MEMBER: a version holding only the DECLARED scripts starts, updates and rolls back ------------
+# The scripts member is the commit's declared parts (wa_shipped_copy_scripts), not every file under scripts/. It is
+# built here from THIS tree, so the member is the real one; the program, the sentinel and the upgrade it is staged
+# with stay the stand-ins every case above uses. Before case 5, which may SKIP the rest of the row.
+COMMIT_S=ffffffffffffffffffffffffffffffffffffffff; ID_S=ffffffffffff
+I8="$W/i8"; in_place "$I8" "$PREV_COMMIT"; echo ok > "$SEQ_MODE"
+bash scripts/version-sequence.sh --install "$I8" --candidate "$I8/wa" --commit "$COMMIT_S" --root "$PWD" \
+  --upgrade "$W/upgrade-stub.sh" --lua-stage "$W/lua-stage" --share "$W/share8" > "$W/seq8.log" 2>&1 \
+  || { sed -n '1,12p' "$W/seq8.log" >&2; fail "slim member: the sequence must succeed with this tree's declared scripts"; }
+SLIM="$W/share8/versions/$ID_S/scripts"
+[ -L "$I8/scripts" ] && [ -f "$SLIM/rollback-node.sh" ] || fail "slim member: the version's scripts are not reached through the pointer"
+[ ! -e "$SLIM/fast.sh" ] && [ ! -e "$SLIM/test-version-sequence.sh" ] || fail "slim member: an undeclared script (the gate, a test) was copied into the version"
+ok
+# STARTS: the program runs through the pointer, and every script the node and the sentinel reach in their install -
+# Lua (update.lua, remote_update.lua, workspaces.lua), Rust (the sentinel's resolve_script) and the jobs a deploy
+# installs, as scripts/check-deploy-shipped.mjs --named reads them - is in the version and parses.
+"$I8/wa" | grep -q wa-stub || fail "slim member: the program does not start through the pointer"
+named="$(node scripts/check-deploy-shipped.mjs --named)" && [ -n "$named" ] || fail "slim member: the scripts the node names could not be listed"
+while IFS="$(printf '\t')" read -r rel from; do
+  [ -n "$rel" ] || continue
+  [ -f "$I8/$rel" ] || fail "slim member: $rel (named at $from) is not in the version"
+  case "$rel" in
+    *.sh) bash -n "$I8/$rel" || fail "slim member: $rel does not parse" ;;
+    *.mjs|*.cjs|*.js) node --check "$I8/$rel" || fail "slim member: $rel does not parse" ;;
+  esac
+done <<NAMED
+$named
+NAMED
+ok
+# UPDATES: the version's own upgrade.sh loads every lib it sources at start from beside itself and reaches its
+# first question about the candidate (a stand-in with no wa-term beside it: refused by name, nothing installed).
+# The same run from a copy without lib/node-pins.sh stops at the lib - so the line below is not a vacuous pass.
+mkdir -p "$W/cand8" "$W/target8"; printf '#!/bin/sh\necho wa-stub\n' > "$W/cand8/wa"; chmod +x "$W/cand8/wa"
+up="$(env -u WA_RUNTIME_WORKTREE WA_INSTALL_DIR="$W/target8" WA_PORT=1 WA_CLIENT_PORT=1 bash "$I8/scripts/upgrade.sh" "$W/cand8/wa" 2>&1)"; rc=$?
+[ "$rc" = 2 ] && printf '%s' "$up" | grep -q 'term_program_missing' && ! printf '%s' "$up" | grep -q 'lib_missing' \
+  || { printf '%s\n' "$up" | sed -n '1,8p' >&2; fail "slim member: the version's upgrade.sh did not load its libs (rc $rc)"; }
+mkdir -p "$W/nolib8"; cp -R "$SLIM" "$W/nolib8/scripts"; chmod -R u+w "$W/nolib8"; rm -f "$W/nolib8/scripts/lib/node-pins.sh"
+up="$(env -u WA_RUNTIME_WORKTREE WA_INSTALL_DIR="$W/target8" WA_PORT=1 WA_CLIENT_PORT=1 bash "$W/nolib8/scripts/upgrade.sh" "$W/cand8/wa" 2>&1)"
+printf '%s' "$up" | grep -q 'node_pins_lib_missing' || fail "slim member: an upgrade without lib/node-pins.sh was not refused by name"
+ok
+# ROLLS BACK: the version's own rollback-node.sh restores a stand-in pair (--no-restart: no unit is touched) and
+# says so; without lib/rollback-verify.sh beside it the same run exits 4 by name - the defect this member must not have.
+R8="$W/r8"; mkdir -p "$R8/rollback"
+for d in "$R8" "$R8/rollback"; do printf '#!/bin/sh\nexit 0\n' > "$d/wa-sentinel"; chmod +x "$d/wa-sentinel"; done
+printf '#!/bin/sh\necho wa-current\n' > "$R8/wa"; printf '#!/bin/sh\necho wa-previous\n' > "$R8/rollback/wa"; chmod +x "$R8/wa" "$R8/rollback/wa"
+printf 'commit=%s\n' "$COMMIT_S" > "$R8/installed.txt"; printf 'commit=%s\n' "$PREV_COMMIT" > "$R8/rollback/installed.txt"
+back="$(bash "$I8/scripts/rollback-node.sh" --install "$R8" --no-restart 2>&1)"; rc=$?
+[ "$rc" = 0 ] && "$R8/wa" | grep -q wa-previous \
+  || { printf '%s\n' "$back" | sed -n '1,8p' >&2; fail "slim member: the version's rollback-node.sh did not restore the previous pair (rc $rc)"; }
+mkdir -p "$W/nolib8b"; cp -R "$SLIM" "$W/nolib8b/scripts"; chmod -R u+w "$W/nolib8b"; rm -f "$W/nolib8b/scripts/lib/rollback-verify.sh"
+printf '#!/bin/sh\necho wa-current\n' > "$R8/wa"
+back="$(bash "$W/nolib8b/scripts/rollback-node.sh" --install "$R8" --no-restart 2>&1)"; rc=$?
+[ "$rc" = 4 ] && printf '%s' "$back" | grep -q 'rollback_verify_lib_missing' || fail "slim member: a rollback without lib/rollback-verify.sh was not refused by name (rc $rc)"
+ok
+
 # --- 5. the lua-core member COMES FROM A PART ---------------------------------------------------------------
 # ITS OWN COMMIT: reusing the earlier one means the version is already assembled, version-install skips to step 5
 # and the part is never filled - the row would then be testing nothing (rows/20261126T023132Z-13126). A Lua-only
