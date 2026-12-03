@@ -28,6 +28,12 @@ shown - and the decision is kept between frames, because re-deciding it per fram
 whole chat twice on every keystroke. The total the thumb is sized from is cached per block: a write
 dirties one block's count, never the chat's.
 
+`Transcript::text_width` is the ONE answer to "how many columns does a row's content get, given the
+scrollbar": the region's width while no bar is drawn, one less while one is. The chat's wrap, the
+bar's own `fit`, the copy selection and the pinned request's row all ask it. A row that works the
+number out for itself is a row that can paint over the bar's column - which is what the pinned
+request did until 03/12, and every chat row had not.
+
 A fenced block in the transcript carries a copy icon in front of its title row, `⧉` (#114).
 `lua/core/markdown.lua` returns where each fence's title landed and what the block holds;
 `cli_view`'s `markdown` hands those markers to `host.transcript_copy` immediately before the write
@@ -49,9 +55,13 @@ bottom the whole conversation moved down a row when it appeared and back up when
 copy. Now the chat's rows, the scroll position, the pinned request and the copy icons' click targets
 are the bytes they were before the message and after it; only the cells the message covers change.
 
-Its row is the region's top row, or - while the pinned request holds that row - the row just under
-it. Only the message moves for the request; the request never moves for the message. A press on the
-row takes it away (`on_notice`), the same way a key does.
+It is a BALLOON - a divider, its title (`Copied`), the words centred under it, a divider - and
+EVERY one of its rows is the region's whole width, the scrollbar's column included: it covers
+everything on the rows it takes, at every scroll position - the top of the chat, the middle, the
+bottom - and nothing of the frame under it is written there. `Transcript::balloon_covers` is the one
+owner of "this row is the balloon's", asked by every writer that draws into the region after the chat
+does (`render`, `bar_frame`). A press on a row it covers takes it away (`on_notice`), the same way a
+key does.
 
 ## Layout
 
