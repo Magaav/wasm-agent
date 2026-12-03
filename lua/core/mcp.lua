@@ -1191,6 +1191,114 @@ function M.invoke(input,ctx)
  return answer
 end
 function M.close_read_sessions()return read_sessions.close() end
+-- WHY A CONNECTOR IS NOT CONNECTED, AND WHAT TO DO (Victor 03/12: "creating a mcp should be boring ... a reliable
+-- /mcp creation"; avell's Colmeio Cloud sat as "not reachable" for a day while its real fault was a missing
+-- header variable). ONE owner of the sentence: the model's put/probe answer, /mcp's row, its page and
+-- `wa mcp list` all read this, so the chat and the list cannot say two different things. Built from what the
+-- registry row already holds - the last probe (or call) answer and the definition - never from a new request.
+--   word  the row's two words (`needs token`, `not reachable`, `exited 1`, `no program`, `not MCP`, ...)
+--   why   one sentence: what was tried and what answered, in the system's own words where it gave some
+--   next  the one next step, a command where there is one
+-- nil for a connector that is on and whose last probe passed.
+local function first_line(text)
+ local line=tostring(text or ''):match('[^\r\n]*[^\r\n%s][^\r\n]*') or ''
+ return #line>160 and (line:sub(1,157)..'...') or line
+end
+local function endpoint(definition)
+ local url=tostring(definition.url or '')
+ local scheme,rest=url:match('^(https?)://([^/?#]+)')
+ if not rest then return url end
+ rest=rest:gsub('^.*@','')
+ if not rest:find(':%d+$') and not rest:match('^%[.*%]$') then rest=rest..(scheme=='https' and ':443' or ':80') end
+ return rest
+end
+-- The variables a definition reads that this node's process does not hold, by NAME: a header or an env entry
+-- whose variable is absent is the one failure that is a credential, not a connection.
+local function missing_references(definition)
+ local missing={}
+ for _,field in ipairs({'headers','env'})do
+  local refs=type(definition[field])=='table' and definition[field] or {}
+  local keys={};for key in pairs(refs)do keys[#keys+1]=key end;table.sort(keys)
+  for _,key in ipairs(keys)do
+   local variable=refs[key]
+   if type(variable)=='string' and (host.getenv(variable)==nil or host.getenv(variable)=='') then
+    missing[#missing+1]={field=field=='headers' and 'header' or 'variable',key=key,variable=variable}
+   end
+  end
+ end
+ return missing
+end
+M.missing_references=missing_references
+function M.reason(row)
+ if type(row)~='table' then return nil end
+ local definition=type(row.definition)=='table' and row.definition or {}
+ local id=tostring(definition.id or row.id or '?')
+ local probe_cmd='/mcp '..id..' probe'
+ local probe=row.probe
+ if row.enabled==true and type(row.probe_stale)=='table' then
+  return {word='server changed',why='its tool list changed since the last probe ('..tostring(row.probe_stale.error or 'schema_changed')..'); a call refuses until it is probed again',next=probe_cmd}
+ end
+ if row.enabled==true and type(probe)=='table' and probe.ok==true then
+  local call=row.last_call
+  if type(call)=='table' and call.ok==false and call.error then
+   return {word='call failed',why='its last call answered '..tostring(call.error),next=probe_cmd}
+  end
+  return nil
+ end
+ if type(probe)~='table' then
+  return {word='not probed',why='it was added but never probed, so nothing is known about it yet',next=probe_cmd}
+ end
+ if probe.ok==true then
+  local discovered=type(probe.tools)=='table' and #probe.tools or 0
+  local approved=0;for _ in pairs(type(definition.tools)=='table' and definition.tools or {})do approved=approved+1 end
+  return {word='disabled',why=('its last probe passed (%d tool%s discovered, %d approved), and it is turned off'):format(discovered,discovered==1 and '' or 's',approved),next='/mcp '..id..' on'}
+ end
+ local code=tostring(probe.error or 'probe_failed')
+ local cause=probe.cause and tostring(probe.cause) or nil
+ local where=definition.transport=='http' and endpoint(definition) or tostring(definition.program or '?')
+ if code=='missing_environment_reference' then
+  local missing=missing_references(definition)
+  local named=(cause and cause:match('^missing:(.+)$')) or (missing[1] and missing[1].variable)
+  local what
+  for _,item in ipairs(missing)do if item.variable==named then what=item.field..' '..item.key..' reads '..item.variable..', which this node\'s process does not have' end end
+  what=what or ((named and (named..' is not in this node\'s process environment')) or 'a variable it reads is not in this node\'s process environment')
+  return {word='needs token',why=what..'; nothing was sent to '..where,
+   next='store the credential under that name in the environment wa-serve starts with, restart it, then '..probe_cmd}
+ end
+ -- The far end refused a credential: the same words `mcp_command.credential_refused` reads (401, 403,
+ -- unauthorized, login, credential, token expired), so the row's word and its reason cannot disagree.
+ local lower=code:lower()
+ if lower:find('401',1,true) or lower:find('403',1,true) or lower:find('unauthor',1,true) or lower:find('not logged in',1,true)
+  or lower:find('login',1,true) or lower:find('credential',1,true) or lower:find('token expired',1,true) then
+  local status_code=lower:match('mcp_http_(%d+)') or lower:match('(40[13])')
+  return {word='needs token',why=where..(status_code and (' answered '..status_code) or ' refused the request')..': the credential was missing or refused ('..code..')',
+   next='check the token the definition names, then '..probe_cmd}
+ end
+ if code=='fetch failed' or code:find('ECONNREFUSED',1,true) or code:find('ENOTFOUND',1,true) then
+  return {word='not reachable',why='could not connect to '..where..' ('..(cause or 'no cause recorded')..')',next='start the server or fix the url, then '..probe_cmd}
+ end
+ if code:find('ENOENT',1,true) or tonumber(probe.server_exit_code)==-2 then
+  return {word='no program',why=tostring(definition.program or '?')..' was not found on this node',next='fix the program path (an absolute path), then '..probe_cmd}
+ end
+ if probe.server_exit_code~=nil and tonumber(probe.server_exit_code)~=0 then
+  local tail=first_line(probe.server_stderr_tail)
+  -- THE STDERR LINE STAYS OFF THE LIST (Fable 03/12): /mcp and `wa mcp list` are the screens that get shared and
+  -- pasted, and redaction only knows the secrets it was told about (a DATABASE_URL a program prints is not one).
+  -- `why` - what every list surface reads - says where the line is; `detail` carries it, for the connector's page
+  -- and the probe answer, redacted as before.
+  local head=tostring(definition.program or '?')..' exited '..tostring(probe.server_exit_code)..' before answering '..tostring(probe.phase or 'initialize')
+  return {word='exited '..tostring(probe.server_exit_code),why=head..(tail~='' and '; its stderr is on the connector\'s page' or ' (no stderr)'),detail=head..(tail~='' and (': '..tail) or ' (no stderr)'),next='run the command by hand to see it fail, fix it, then '..probe_cmd}
+ end
+ if code=='unsupported_mcp_content_type' or code=='unsupported_mcp_initialize' or code:find('^mcp_json') or code=='invalid_mcp_json' then
+  return {word='not MCP',why=where..' answered, but not as an MCP server ('..code..')',next='check the url points at the MCP endpoint (often /mcp), then '..probe_cmd}
+ end
+ local status=code:match('^mcp_http_(%d+)$')
+ if status then return {word='http '..status,why=where..' answered HTTP '..status,next=probe_cmd} end
+ if code=='mcp_operation_unsettled' or code:find('timeout',1,true) or code:find('abort',1,true) then
+  return {word='timed out',why=where..' did not finish '..tostring(probe.phase or 'the probe')..' in '..tostring(definition.timeout_seconds or 30)..' s',next=probe_cmd}
+ end
+ return {word='failed',why='its probe answered '..code..(cause and (' ('..cause..')') or '')..(probe.phase and (' during '..tostring(probe.phase)) or ''),next=probe_cmd}
+end
 function M.inventory()
  local store=load_store();local servers={}
  for id,row in pairs(store.servers)do
@@ -1220,7 +1328,9 @@ function M.inventory()
   -- that names vault entries is in; absent for every definition that names none.
   servers[#servers+1]={id=id,name=row.definition.name or id,definition=definition,enabled=row.enabled==true,revision=row.revision,
    probe=probe,probe_stale=row.probe_stale,last_call=last_call,session_mode='read-reuse/write-request',observed_status=observed,
-   vault_approved=(M.names_vault(row.definition) and (row.vault_approved==true or nil)) or nil}
+   vault_approved=(M.names_vault(row.definition) and (row.vault_approved==true or nil)) or nil,
+   -- The reason a connector is not connected and the next step (M.reason), and when the last probe ran.
+   reason=(not M.whatsapp_family(id)) and M.reason(row) or nil,probe_at=row.probe_at}
  end
  table.sort(servers,function(a,b)return a.id<b.id end)
  return {ok=true,revision=store.revision,servers=servers,templates={},can_manage=true,schema_faults=M.SCHEMA_FAULTS,
@@ -1328,6 +1438,7 @@ function M.control(args,ctx)
   -- staleness note: the next call is measured against the list this probe just read.
   local saved=mutate(raw,function(current)
    current.servers[args.id].probe=answer;current.servers[args.id].probe_stale=nil;current.servers[args.id].enabled=false
+   current.servers[args.id].probe_at=host.now()
    if approval then
     current.servers[args.id].vault_approved=true
     current.servers[args.id].vault_approval=approval
@@ -1335,6 +1446,12 @@ function M.control(args,ctx)
    return {ok=true}
   end)
   if not saved.ok then answer.registry_observation_error=saved.error end
+  -- The sentence the list will show, in the answer that produced it: the chat and /mcp say the same thing.
+  if answer.ok~=true then
+   local okr,after=pcall(load_store)
+   local reason=M.reason(okr and after.servers[args.id] or {definition=row.definition,probe=answer})
+   if reason then answer.reason=reason.detail or reason.why;answer.next=reason.next;answer.state_word=reason.word end
+  end
   return answer
  end
  return fail('unknown_mcp_action')
@@ -1350,6 +1467,33 @@ end
 -- probed and its rows can still be disabled by the operator, but its tools are not offered to the model
 -- and a call to one is refused with the name to use instead. The half that `mcp_command.lua` shows is
 -- the `/mcp` view, which says `superseded_by_mcp_whatsapp` rather than pretending they are callable.
+-- CREATION PROBES BEFORE IT LISTS (mission mcp-creation-is-boring, item 2): the door a model or a person uses
+-- to add a connector writes the definition (still disabled, exactly as `put`) and probes it at once, so the
+-- answer already says one of two plain things - "probed: N tools discovered, M approved, turn it on with ..." or
+-- the reason and the next step (M.reason) - and the row /mcp lists carries what the probe found, never a bare
+-- "not probed". A definition that names a vault entry is not probed here: that probe is the operator's own act
+-- (vault_gate), and the put's own note already says so. `control('put')` stays the bare registry write.
+function M.create(args,ctx)
+ local put=M.control(args,ctx)
+ if type(put)~='table' or put.ok~=true or put.vault_env or type(args)~='table' or type(args.definition)~='table' then return put end
+ local id=args.definition.id
+ local okr,store=pcall(load_store)
+ if not okr then return put end
+ local probe=M.control({action='probe',id=id,expected_revision=store.revision},ctx)
+ local ok2,after=pcall(load_store)
+ local row=ok2 and after.servers[id] or nil
+ local approved=0;for _ in pairs(type(args.definition.tools)=='table' and args.definition.tools or {})do approved=approved+1 end
+ local discovered=type(probe)=='table' and type(probe.tools)=='table' and #probe.tools or 0
+ put.revision=ok2 and after.revision or put.revision
+ put.probe={ok=type(probe)=='table' and probe.ok==true,error=type(probe)=='table' and probe.error or nil,cause=type(probe)=='table' and probe.cause or nil,
+  discovered=discovered,approved=approved,callable_now=0}
+ local reason=M.reason(row)
+ if reason then put.state_word=reason.word;put.reason=reason.detail or reason.why;put.next=reason.next end
+ put.note=(put.probe.ok and ('probed: %d tool%s discovered, %d approved; nothing is callable until it is turned on (%s)'):format(
+   discovered,discovered==1 and '' or 's',approved,reason and reason.next or ('/mcp '..id..' on')))
+  or ('not connected: '..tostring(reason and (reason.detail or reason.why) or put.probe.error)..'. Next: '..tostring(reason and reason.next or ('/mcp '..id..' probe')))
+ return put
+end
 function M.whatsapp_family(id)
  return type(id)=='string' and (id=='whatsapp' or id:sub(1,9)=='whatsapp_')
 end

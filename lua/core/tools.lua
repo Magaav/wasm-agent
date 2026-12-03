@@ -1364,7 +1364,9 @@ local WORKSPACE_UNSUPPORTED={shell=true,client=true,remote=true,spell_run=true}
 local WORKSPACE_FIXED={write=true,edit=true,bash=true,codemode=true}
 local function workspace_effectful(name,args)
   return WORKSPACE_FIXED[name] or WORKSPACE_UNSUPPORTED[name]
-    or name=='mcp' and args.action=='probe'
+    -- A put PROBES at creation (mission mcp-creation-is-boring), so it starts the connector's process exactly as a probe
+    -- does and answers to the same workspace gate (security-lane read 03/12: put passed where probe was refused).
+    or name=='mcp' and (args.action=='probe' or args.action=='put')
     or name:sub(1,4)=='mcp_' and not mcp.is_read(name)
     or name:sub(1,5)=='peer_' and not dofile('lua/core/federation.lua').is_read(name)
     or name=='operation' and (args.action or '')=='start'
@@ -1995,6 +1997,8 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     if (args.action==nil or args.action=='list') and (role=='master' or role=='admin') and not ctx.subagent then
       return mcp.summary(args.id)
     end
+    -- Creation is put + probe in one act (mcp.create): the answer says what the probe found or why not.
+    if args.action=='put' then return mcp.create(args,control) end
     return mcp.control(args,control)
   end
   if name=='services' then

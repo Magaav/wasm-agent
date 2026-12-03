@@ -1226,6 +1226,23 @@ function M.presence_live(session_id, max_age)
   return row
 end
 
+-- A SESSION A PROCESS OPENS AGAIN IS LIVE AGAIN (R3, Fable 03/12). `ended_at` is written by finish_session and
+-- cleared HERE and nowhere else: a resumed chat or a mission amend that reopens a closed session is live, and a wake it
+-- schedules must not be retired by the bound on a close that happened before it (lua/core/selfloop.lua retire_ended),
+-- nor held by an end by name that came before it.
+-- The one caller is lua/core/agent.lua M.new, for every opener except a subagent and a wake's own turn.
+function M.reopen_session(session_id)
+  if type(session_id) ~= "string" or session_id == "" then return false end
+  local changed = exec("UPDATE sessions SET ended_at=NULL, updated_at=? WHERE id=? AND ended_at IS NOT NULL",
+    {host.now(), session_id})
+  -- AN END BY NAME DOES NOT OUTLIVE A PERSON COMING BACK (Fable 03/12): the 'end' hold `wa session end` leaves
+  -- (lua/core/selfloop.lua end_session) goes with the reopen, so what the returning session schedules fires. A PARK
+  -- is the operator's word and is not touched here; only `wa session release` lifts it. The table may not exist yet
+  -- on a ledger that never held a wake, so the delete is never fatal.
+  pcall(exec, "DELETE FROM self_wake_pauses WHERE session_id=? AND kind='end'", {session_id})
+  return (tonumber(type(changed) == "table" and changed.changes) or 0) == 1
+end
+
 function M.finish_session(session_id)
   -- A row is closed by the conversation, not by a process saying goodbye. Another live process
   -- serving this session is the one fact that must win: its presence row and its run claim are

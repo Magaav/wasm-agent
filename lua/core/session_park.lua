@@ -27,7 +27,7 @@ local json = dofile("lua/vendor/json.lua")
 
 local M = {}
 
-M.USAGE = "usage: wa session park <id> [--reason <text>] | wa session release <id> | wa session status [<id>]"
+M.USAGE = "usage: wa session park <id> [--reason <text>] | wa session release <id> | wa session status [<id>] | wa session end <id> [--reason <text>]"
 
 local function short(id)
   return tostring(id or ""):sub(1, 8)
@@ -67,9 +67,44 @@ local function resolve(memory, wanted)
   return nil, "no_such_session"
 end
 
-local function count_line(wakes, parked)
+local function count_line(wakes, parked, fired)
   local total = tonumber(wakes) or 0
-  return tostring(total) .. (total == 1 and " wake " or " wakes ") .. (parked and "held" or "pending")
+  local line = tostring(total) .. (total == 1 and " wake " or " wakes ") .. (parked and "held" or "pending")
+  -- The delivered count is the one `selfloop.summary` reads for the footer and /wakes (R4): said only when there is one.
+  if (tonumber(fired) or 0) > 0 then line = line .. " \194\183 " .. tostring(fired) .. " delivered" end
+  return line
+end
+
+-- End a session by name (R3, Victor 03/12: "a wake never outlives its session"): every pending wake of it is
+-- cancelled in this same act, with the reason, and an 'end' hold keeps a wake written later from firing. The
+-- decision is `selfloop.end_session`'s; this is the words and the exit code. `wa session release <id>` opens it again.
+function M.finish(opts)
+  opts = opts or {}
+  local memory, selfloop = dofile("lua/core/memory.lua"), dofile("lua/core/selfloop.lua")
+  local id, why, ids = opts.session_id, nil, nil
+  if not id or id == "" then id, why, ids = resolve(memory, opts.wanted) end
+  if not id then
+    if why == "ambiguous_session" then
+      return { ok = false, code = 2, error = why, matches = ids, lines = {
+        "that is not one session: " .. table.concat(ids or {}, ", "), "name it in full: wa session end <id>" } }
+    end
+    return { ok = false, code = 2, error = why or "no_such_session", lines = {
+      "no such session: " .. tostring(opts.wanted or ""), "list them with: wa sessions" } }
+  end
+  local session_id = tostring(id.id or id)
+  local reason = tostring(opts.reason or "")
+  local answer = selfloop.end_session(session_id, { owner = opts.user_id, why = reason ~= "" and reason or nil })
+  if type(answer) ~= "table" or answer.error then
+    return { ok = false, code = 1, error = tostring(type(answer) == "table" and answer.error or answer),
+      lines = { "could not end " .. session_id .. ": " .. tostring(type(answer) == "table" and answer.error or answer) } }
+  end
+  pcall(memory.finish_session, session_id)
+  local n = tonumber(answer.cancelled) or 0
+  return { ok = true, code = 0, ended = true, session_id = session_id, cancelled = n, lines = {
+    "ended " .. session_id,
+    "  " .. tostring(n) .. (n == 1 and " pending wake cancelled" or " pending wakes cancelled")
+      .. "; no wake fires for this session until: wa session release " .. session_id,
+  } }
 end
 
 -- Park. Answers `{ ok, code, lines }` plus the facts, so a caller (the CLI, or a test) prints nothing
@@ -177,11 +212,12 @@ function M.status(opts)
   local function one(session_id)
     local hold = selfloop.hold(session_id)
     local summary = selfloop.summary(session_id, opts) or {}
+    local fired = tonumber(summary.fired) or 0
     -- What a hold is keeping, from the wake rows themselves: `summary` counts them the same way the
     -- tick does, so a reader here and a reader there cannot disagree.
     return { session_id = session_id, parked = (hold ~= nil and hold.kind == "park") or false,
       held = hold ~= nil, kind = hold and hold.kind or nil, since = hold and hold.since or nil,
-      reason = hold and hold.reason or nil, pending = tonumber(summary.pending) or 0 }
+      reason = hold and hold.reason or nil, pending = tonumber(summary.pending) or 0, fired = fired }
   end
   if wanted ~= "" then
     local session, why, ids = resolve(memory, wanted)
@@ -203,11 +239,13 @@ function M.status(opts)
       line = id .. "  parked since " .. at(fact.since)
         .. "  " .. count_line(fact.pending, true)
         .. "  reason: " .. (tostring(fact.reason or "") ~= "" and tostring(fact.reason) or "no reason given")
+    elseif fact.kind == "end" then
+      line = id .. "  ended since " .. at(fact.since) .. "  " .. count_line(fact.pending, true, fact.fired)
     elseif fact.held then
       line = id .. "  held by an interrupted run since " .. at(fact.since)
-        .. "  " .. count_line(fact.pending, true)
+        .. "  " .. count_line(fact.pending, true, fact.fired)
     else
-      line = id .. "  not parked  " .. count_line(fact.pending, false)
+      line = id .. "  not parked  " .. count_line(fact.pending, false, fact.fired)
     end
     return { ok = true, code = 0, sessions = { fact }, lines = { line },
       parked = fact.parked, session_id = id, pending = fact.pending, since = fact.since }
@@ -297,6 +335,7 @@ function M.cli(verb, argv, ctx)
   if verb == "park" then answer = M.park(opts)
   elseif verb == "release" then answer = M.release(opts)
   elseif verb == "status" then answer = M.status(opts)
+  elseif verb == "end" then answer = M.finish(opts)
   else
     print(M.USAGE)
     return 2
