@@ -22,7 +22,10 @@ parsed = args_mod.parse({ "update", "--check", "--verbose" })
 ok(parsed.ok == true and parsed.check == true and parsed.verbose == true, "the flags the command has are read")
 parsed = args_mod.parse({ "update", "--detach" })
 ok(parsed.ok == true and parsed.detach == true, "--detach parses")
-local refusals = { "--rollback", "--tree", "--binary", "--bogus", "-x" }
+-- `--rollback` is NOT in this list since it became a real flag of this node's update (its own row,
+-- scripts/test-update-rollback.lua, proves what it does); the words here are the ones that belong to another
+-- form of the verb, or to nothing at all.
+local refusals = { "--tree", "--binary", "--commit", "--bogus", "-x" }
 for _, word in ipairs(refusals) do
   parsed = args_mod.parse({ "update", word })
   ok(parsed.ok == false and parsed.status == "unknown_flag", word .. " is refused, not ignored")
@@ -31,8 +34,11 @@ for _, word in ipairs(refusals) do
   ok(text:find("usage: wa update", 1, true) ~= nil, word .. " refusal carries the usage")
   ok(text:find("nothing was read, written or queued", 1, true) ~= nil, word .. " refusal says nothing was done")
 end
-ok(table.concat(args_mod.parse({ "update", "--rollback" }).lines, "\n"):find("rollback-node.sh", 1, true) ~= nil,
-  "--rollback points at the command that does roll this node back")
+-- THE FLAG BECAME REAL, AND THIS ROW FOLLOWS IT (03/12): `--rollback` is parsed as a local flag now, so what
+-- has to be true here is that it is accepted and marked - never silently dropped into a deploy.
+local rollback_flag = args_mod.parse({ "update", "--rollback" })
+ok(rollback_flag.ok == true and rollback_flag.rollback == true, "--rollback is a flag of this node's update")
+ok(args_mod.ELSEWHERE["--rollback"] == nil, "--rollback is not also listed as some other form's flag")
 -- `--accept <id>` is a real flag (the detached side of a request this node already took); its own branch
 -- further down owns the value, so the parse must let it through untouched.
 local accepted = args_mod.parse({ "update", "--accept", "abc" })
@@ -70,7 +76,10 @@ else
     local result = decode(host.exec(command, ""))
     return result, tostring(result.stdout or "") .. tostring(result.stderr or "")
   end
-  for _, word in ipairs({ "--rollback", "--bogus" }) do
+  -- Only words this command must REFUSE here. `--rollback` is a real flag now and the process answers it with a
+  -- rollback (scripts/test-update-rollback.lua proves what it does); what this row still checks about it is the
+  -- parse above: accepted, marked, and never treated as a deploy.
+  for _, word in ipairs({ "--bogus", "--tree" }) do
     local result, text = run("update " .. word)
     ok(tonumber(result.code) == 2, "`wa update " .. word .. "` exits 2 (got " .. tostring(result.code) .. ")")
     ok(text:find(word, 1, true) ~= nil, "`wa update " .. word .. "` names the flag in its refusal")
