@@ -4245,6 +4245,12 @@ struct ConsoleInput {
     panel: Option<crate::screen::PanelState>,
     /// The output region's last row as this process last set it; 0 = the view's own layout.
     region: usize,
+    /// The height the frame was last LAID OUT FOR - written by `resize_console`, the one function that
+    /// lays the frame out for a height - and therefore "the rows it has" for a console too short to lay
+    /// it out again. Carried here rather than read back from `editor.row + 1`: the editor's row is the
+    /// layout's own ANSWER, and a rule that feeds on its own answer is only safe while it is a fixed
+    /// point (Fable, 03/12 11:13Z); this field is the input, so the tick cannot walk the box up.
+    layout_rows: usize,
     /// The chat as blocks (the program's transcript), drawn into the output region by this process - or,
     /// by the terminal program across `crate::screen`'s wire - the only path since the last slice.
     transcript: crate::screen::Screen,
@@ -4851,9 +4857,18 @@ fn panel_open() -> bool {
 /// line) erased them. Measured on this node, idle, no key sent: the frame was rewritten every ~2 s at
 /// the pre-resize geometry and never at the console's, so waiting cannot fix it.
 ///
-/// Pure, so the rule is a decision a test makes without a terminal.
-fn editor_geometry(columns: i32, rows: i32, editor_rows: usize) -> (usize, usize) {
-    if rows < EDITOR_MIN_ROWS { (columns as usize, editor_rows) } else { (columns as usize, rows as usize) }
+/// Pure, so the rule is a decision a test makes without a terminal. `laid_out_rows` is the height the
+/// frame was last laid out for (`ConsoleInput::layout_rows`, or `editor.row + 1` before the first
+/// resize), never a number read back out of the editor's own row.
+fn editor_geometry(columns: i32, rows: i32, laid_out_rows: usize) -> (usize, usize) {
+    if rows < EDITOR_MIN_ROWS { (columns as usize, laid_out_rows.max(1)) } else { (columns as usize, rows as usize) }
+}
+
+/// The height the frame was last laid out for, from the state's own record; before the first resize
+/// that is the rows the editor is already on (the same number: `row + 1`).
+fn laid_out_rows(state: &ConsoleInput) -> usize {
+    if state.layout_rows > 0 { return state.layout_rows }
+    state.editor.as_ref().map(|editor| editor.row + 1).unwrap_or(1)
 }
 
 /// Keep the raw editor's rows attached to the current viewport while Lua is
@@ -4863,8 +4878,8 @@ fn refresh_editor_size() -> Option<usize> {
     let (lock, _) = console_input();
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
     if state.editor.as_ref()?.row == 0 { return None; }
-    let editor_rows = state.editor.as_ref()?.row + 1;
-    let (columns, rows) = editor_geometry(columns, rows, editor_rows);
+    let laid_out = laid_out_rows(&state);
+    let (columns, rows) = editor_geometry(columns, rows, laid_out);
     resize_console(&mut state, columns, rows);
     refresh_build(&mut state);
     refresh_tool_progress(&mut state);
@@ -4894,6 +4909,30 @@ mod editor_geometry_tests {
         for rows in [1, 3, 9] {
             assert_eq!(editor_geometry(60, rows, 40).0, 60, "rows {rows}: the columns are the console's");
         }
+    }
+
+    /// A TICK IS A FIXED POINT (Fable, 03/12 11:13Z). `refresh_editor_size` runs on every tick of the
+    /// reader thread and the key path runs it again on every key, so the height it feeds back has to be
+    /// the height the frame was laid out FOR, not a number read out of the editor's own row: a rule that
+    /// reads its own answer walks the box up one row per tick while the window stays short.
+    ///
+    /// Three ticks at 60x3 over a 40-row frame, carrying `layout_rows` exactly as `resize_console`
+    /// records it: the height, the editor row it puts the box on (`rows - 1`), and therefore the status
+    /// row - which is a function of that same height and nothing else - are identical after the first
+    /// and the third.
+    #[test]
+    fn three_ticks_at_a_short_console_do_not_move_the_box() {
+        let mut laid_out = 40usize;   // a 40-row frame, laid out before the window shrank
+        let mut after = Vec::new();
+        for tick in 1..=3 {
+            let (columns, rows) = editor_geometry(60, 3, laid_out);
+            assert_eq!(columns, 60, "tick {tick}: the width follows the console");
+            assert_eq!(rows, 40, "tick {tick}: the short console keeps the rows the frame was laid out for");
+            laid_out = rows;                     // what `resize_console` writes back
+            after.push((laid_out, laid_out - 1)); // (the laid-out height, the editor row)
+        }
+        assert_eq!(after[0], after[2], "the box creeps up the screen: {after:?}");
+        assert_eq!(after[0].1, 39, "the editor row the box had before the shrink");
     }
 }
 
@@ -4975,6 +5014,10 @@ fn resize_console(state: &mut ConsoleInput, columns: usize, rows: usize) {
     let mut frame = String::from("\x1b[?25l");
     for row in (state.region + 1).max(1)..=old_rows.min(rows) { frame.push_str(&format!("\x1b[{row};1H\x1b[2K")); }
     set_editor(state, crate::screen::EditorSetup { row: Some(rows - 1), width: Some(columns), ..Default::default() });
+    // THE ONE WRITER of "the height this frame was laid out for": whatever the caller's height came
+    // from - the console, or the carried one on a console too short to hold the frame - the frame now
+    // IS laid out for it, and the next tick asks this field instead of the editor's own row.
+    state.layout_rows = rows.max(1);
     if state.panel.is_some() {
         let sized = state.transcript.panel_size(columns, rows);
         state.panel = Some(sized);
@@ -5130,8 +5173,8 @@ fn console_reader() {
                         // The same rule as `refresh_editor_size`: the columns at every height, the rows
                         // only when the console can hold the frame (`editor_geometry`).
                         if let Some((columns, rows)) = console_size() {
-                            let editor_rows = state.editor.as_ref().map(|input| input.row + 1).unwrap_or(1);
-                            let (columns, rows) = editor_geometry(columns, rows, editor_rows);
+                            let laid_out = laid_out_rows(&state);
+                            let (columns, rows) = editor_geometry(columns, rows, laid_out);
                             resize_console(&mut state, columns, rows);
                         }
                     }
