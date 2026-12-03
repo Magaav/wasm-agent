@@ -40,8 +40,10 @@
 -- What a handle does NOT do, named rather than hidden: work that runs *inside* this interpreter
 -- cannot be moved off it, so a call becomes pending only where the node has a detached executor
 -- (`M.EXECUTORS`). A tool with no executor answers exactly as it did before this file existed; it is
--- never turned into a handle that cannot settle. A `remote`/peer call has no executor yet: the call
--- is answered synchronously and cannot be resumed (named in docs/CODEMODE.md).
+-- never turned into a handle that cannot settle. A `remote`/peer call has an executor for a bash
+-- command (M.EXECUTORS["remote"], below): a command that outlives its peer's budget is adopted there and
+-- resumed with wait(op). Any other remote capability is answered synchronously and cannot be resumed
+-- (named in docs/CODEMODE.md).
 local json = dofile("lua/vendor/json.lua")
 local paths = dofile("lua/core/paths.lua")
 local output = dofile("lua/core/pure.lua")("lua/core/tool_output.lua")
