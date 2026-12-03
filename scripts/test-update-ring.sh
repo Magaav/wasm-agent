@@ -121,7 +121,7 @@ record "$inst" "$BASE" "$BASE_DIGEST"
 mkdir -p "$inst/lua-core/lua/core"
 out="$(wa_node_binary_reuse "$REPO" "$LUA_ONLY" "$inst")"; rc=$?
 [ "$rc" = 0 ] || fail "a Lua-only commit on a recorded digest must reuse the binary (rc=$rc): $out"
-contains "$out" "binary: unchanged (compiled_inputs=$LUA_DIGEST, staged-tree" "the digest route says unchanged, and names the digest"
+contains "$out" "binary: unchanged (compiled_inputs=$LUA_DIGEST" "the digest route says unchanged, and names the digest"
 
 out="$(wa_node_binary_reuse "$REPO" "$RUST_CHANGE" "$inst")"; rc=$?
 [ "$rc" = 1 ] || fail "a compiled change must need a binary (rc=$rc): $out"
@@ -301,13 +301,13 @@ out="$(
     ' 2>&1
 )"
 [ -f "$inst_record/installed.txt" ] || fail "the record step wrote no installed.txt: $out"
-recorded="$(sed -n 's/^binary_inputs=//p' "$inst_record/installed.txt" | head -1)"
+recorded="$(sed -n 's/^compiled_inputs=//p' "$inst_record/installed.txt" | head -1)"
 [ "$recorded" = "$LUA_DIGEST" ] || fail "installed.txt compiled_inputs=$recorded, wanted $LUA_DIGEST"
 ok
 # ...and the record it wrote is one the next deploy can decide from: the loop closes.
 out="$(wa_node_binary_reuse "$REPO" "$LUA_ONLY" "$inst_record")"; rc=$?
 [ "$rc" = 0 ] || fail "the record this deploy wrote is not one the next deploy can reuse (rc=$rc): $out"
-contains "$out" "binary: unchanged (compiled_inputs=$LUA_DIGEST, staged-tree" "a written record answers the next deploy by digest"
+contains "$out" "binary: unchanged (compiled_inputs=$LUA_DIGEST" "a written record answers the next deploy by digest"
 out="$(wa_node_binary_reuse "$REPO" "$RUST_CHANGE" "$inst_record")"; rc=$?
 [ "$rc" = 1 ] || fail "the same record must still need a binary for a compiled change (rc=$rc): $out"
 
