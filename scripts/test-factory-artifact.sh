@@ -24,9 +24,11 @@ chmod +x "$T/publish"; export T WA_ARTIFACT_PUBLISH="$T/publish" WA_BG_LANE=0
 # build case in this row answers through this file; creating it later made the first case read "no check".
 mkdir -p "$R/scripts"
 if [ ! -f "$R/scripts/check-release-complete.sh" ]; then
-  # a placeholder until a case names its covering commit ($D is set further down): it answers NOT installable,
-  # which is the truthful default for a release nobody has published.
-  printf '#!/usr/bin/env bash\necho "check-release-complete: NOT installable by download: node-${1:0:12}.manifest missing\necho "$*" >> "%s/crc-calls"\nexit 1\n' "$T" > "$R/scripts/check-release-complete.sh"
+  # THE DEFAULT ANSWER IS "COMPLETE" (2026-12-03): the first cases publish a release that is there, and the
+# check is the one source now, so the stub must say so; every case that needs a NO (a missing manifest, an
+# uploaded-but-not-yet-visible bundle) writes its own stub BEFORE its call, which is where that answer
+# belongs.
+  printf '#!/usr/bin/env bash\necho "$*" >> "%s/crc-calls"\necho "complete node-${1:0:12} and components-x answer 200 for every asset"\necho "check-release-complete: installable by download: ${1:0:12}" >&2\nexit 0\n' "$T" > "$R/scripts/check-release-complete.sh"
   chmod +x "$R/scripts/check-release-complete.sh"
 fi
 A_() { WA_ARTIFACT_COMPLETENESS="$R/scripts/check-release-complete.sh" bash "$ROOT/scripts/factory-artifact.sh" --repo "$R" "$@"; }
@@ -62,8 +64,13 @@ ok '[ "$(cat "$T/cargo-seen" 2>/dev/null)" = "$T/h/.cargo/bin/cargo" ] && grep -
 ok '[ "$(cat "$T/components-flag")" = 1 ]' 'the publisher is asked for the commit components bundle too (WA_PUBLISH_COMPONENTS=1)'
 # A node published WITHOUT its bundle is not published (Fable 30/11): recorded "no (why)", and built again.
 echo e > "$R/e"; g add -A; g commit -qm e; E=$(g rev-parse HEAD); A_ request "$E" >/dev/null
+# THE CHECK ANSWERS THIS CASE, AND ITS ANSWER IS THE BUNDLE (2026-12-03): the completeness is the one
+# source now, so the case that publishes a node WITHOUT its bundle hands the check a stub that says exactly
+# that - the publisher's own line is no longer what the row reads.
+mkdir -p "$R/scripts"; printf '#!/usr/bin/env bash\necho "check-release-complete: NOT installable by download: components-aaaa/agent-core.wasm missing"\nexit 1\n' > "$R/scripts/check-release-complete.sh"; chmod +x "$R/scripts/check-release-complete.sh"
 ARTIFACT_NO_BUNDLE=1 A_ build > "$T/out"
 ok 'grep -qP "\tbuilt\t$E\tnode-${E:0:12} in \d+s; installable by download: no \(components-aaaa/agent-core.wasm missing\)" "$ROWS"' 'a node without its bundle is recorded NOT installable, with why'
+mkdir -p "$R/scripts"; printf '#!/usr/bin/env bash\necho "complete node-${1:0:12}"\necho "check-release-complete: installable by download: ${1:0:12}" >&2\nexit 0\n' > "$R/scripts/check-release-complete.sh"; chmod +x "$R/scripts/check-release-complete.sh"
 sleep 1; A_ request "$E" >/dev/null; A_ build > "$T/out"
 ok '[ "$(grep -c "^$E " "$T/published")" = 2 ] && [ "$(grep -P "\tbuilt\t$E\t" "$ROWS" | tail -1 | grep -c "installable by download: yes")" = 1 ]' 'and is built again, on a new request, until it is installable'
 # A COVERED commit is installable when its COVERING release is (30/11, 5ef85bb covered by node-8dd2e0b44950): the

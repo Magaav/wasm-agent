@@ -154,7 +154,7 @@ verdict() {
   fi
     case "$inst" in
     *"NOT installable"*) installable="installable by download: no (${inst##*by download: })" ;;
-    "complete "*) installable="installable by download: yes" ;;   # "complete node-<sha12> and <bundle> answer 200 for every asset"
+    complete*) installable="installable by download: yes" ;;   # "complete node-<sha12> and <bundle> answer 200 for every asset"
     *) installable="installable by download: no (${inst:-the publisher did not answer})" ;;
   esac
 }
