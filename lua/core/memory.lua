@@ -1240,6 +1240,12 @@ function M.finish_session(session_id)
   exec("UPDATE sessions SET ended_at=?, updated_at=? WHERE id=? AND ended_at IS NULL",
        {host.now(), host.now(), session_id})
   M.journal("session", session_id, M.session(session_id))
+  -- A WAKE NEVER OUTLIVES ITS SESSION (R3, lua/core/selfloop.lua end_session): the session's repeating wakes end in
+  -- this same act - every close, not only the first, because a resumed session closes again. Never fatal: a ledger
+  -- that cannot be reached here is retired by the tick's own rule.
+  pcall(function()
+    return dofile("lua/core/selfloop.lua").end_session(session_id, { repeating_only = true })
+  end)
   return true
 end
 
