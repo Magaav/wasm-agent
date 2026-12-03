@@ -260,11 +260,11 @@ function M.up_to_date(options)
   end
   local answered = shell("timeout 5 git -C " .. quote(slashes(tree)) .. " ls-remote --heads origin main 2>/dev/null")
   if not answered or (answered.code or 1) ~= 0 then
-    return { known = false, reason = "origin did not answer, so the newest main is unknown", commit = head }
+    return { known = false, reason = "origin did not answer, so the newest main is unknown", commit = head, asked_origin = true }
   end
   local newest = trim(tostring(answered.stdout or ""):match("^(%x+)") or "")
   if newest == "" then
-    return { known = false, reason = "origin named no main branch", commit = head }
+    return { known = false, reason = "origin named no main branch", commit = head, asked_origin = true }
   end
   if not same_commit(newest, head) then
     return { known = false, reason = "main has moved on origin", commit = head, origin = newest }
@@ -767,12 +767,17 @@ end
 --   * a tree node whose origin moved to a commit this tree has not fetched: the commit is known (ls-remote) but
 --     its version is a file inside it, which only the fetch brings here;
 --   * origin did not answer, or the node is offline: the target is named after the fetch.
-function M.from_to(options)
+-- THE FROM HALF, AND NOTHING THAT CAN WAIT ON A NETWORK (Victor 27/11: the first line is "instantaneous"; Fable 03/12:
+-- /update ran an ls-remote before its first line). installed.txt, the runtime tree's record and `git show` from objects
+-- on disk: MEASURED 03/12 on a scratch node, 6 ms to load this module and 68 ms for the first `git show` (which starts the
+-- operations supervisor), so the first line of `wa update` and of /update lands ~160 ms after the process starts,
+-- with origin unreachable. M.from_to adds the target to it.
+function M.from_facts(options)
   local o = options or {}
   local install = o.install or M.install_dir()
   local record = installed_record(install)
   local tree = o.tree or M.runtime_tree(install)
-  local answer = { from_commit = trim(record.source_commit_hint or record.commit or "") }
+  local answer = { from_commit = trim(record.source_commit_hint or record.commit or ""), tree = tree }
   if type(tree) == "string" and tree ~= "" and answer.from_commit ~= "" then
     answer.from_version = M.version_at(tree, answer.from_commit)
   end
@@ -780,6 +785,13 @@ function M.from_to(options)
     local stated = trim(record.version or record.release or "")
     if stated:match("^v?%d+%.%d+") then answer.from_version = stated end
   end
+  return answer
+end
+
+function M.from_to(options)
+  local o = options or {}
+  local answer = o.from or M.from_facts(o)
+  local tree = answer.tree
   if type(tree) ~= "string" or tree == "" then
     answer.to_note = "the newest published bundle; the installer names it after its own check"
     return answer
@@ -790,6 +802,12 @@ function M.from_to(options)
     return answer
   end
   local origin = trim(quick.origin or "")
+  -- ORIGIN IS ASKED ONCE. When the fast path already asked and got no answer, asking again doubled the wait on a dead
+  -- network (measured 03/12: 3 s + 3 s with a hanging transport before the line appeared).
+  if origin == "" and quick.asked_origin == true then
+    answer.to_note = "origin/main did not answer, so the target is named after the fetch"
+    return answer
+  end
   if origin == "" then
     local offline = o.offline == true or (o.offline == nil and host.getenv and (host.getenv("WA_OFFLINE") or "") ~= "")
     if offline then

@@ -303,7 +303,7 @@ ELAPSED=$(( $(date +%s) - START ))
 [ "$CODE" = 0 ] || fail "a deploy that installed must exit 0 (it exited $CODE)"
 FIRST="$(head -1 "$W/out.txt")"
 case "$FIRST" in
-  "checking for updates  0:00") : ;;
+  "from "*" -> checking for updates  0:00") : ;;   # it names what this node runs, before the network (C2, 03/12)
   *) fail "the FIRST line must be the work starting, before anything is fetched or asked, got: $FIRST" ;;
 esac
 # BEFORE ANYTHING IS DONE, FROM -> TO (C2 a, 03/12): the second line names the commit this node runs and the one

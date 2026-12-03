@@ -210,13 +210,20 @@ if command == "update" or command == "--update" then
   -- update.lua, redact.lua and update_follow.lua (three dofiles) BEFORE the screen existed. The line is drawn
   -- now, then the modules are read, because nothing on the first line depends on them.
   -- the ONE line and the ONE last line (mission update-is-one-line); it decides nothing, it draws
+  --
+  -- AND THE FIRST LINE NAMES WHAT THIS NODE RUNS, WITHOUT WAITING FOR THE NETWORK (C2, Fable 03/12): "from v0.1.3
+  -- (81611d2a) -> checking for updates". update.lua is loaded first for that (its from half reads installed.txt and
+  -- objects on disk only: MEASURED 03/12, 6 ms to load, 68 ms for the first git show, first line ~160 ms after the
+  -- process starts with origin unreachable - scripts/test-update-first-line.sh). redact and update_follow still
+  -- load after the line is drawn.
   local screen = dofile("lua/core/update_screen.lua")
-  local early_ui = nil
+  local updater = dofile("lua/core/update.lua")
+  local early_ui, from = nil, nil
   if not check then
     early_ui = screen.new({ verbose = verbose })
-    early_ui:phase(screen.START)
+    from = updater.from_facts({})
+    early_ui:phase(screen.from_to({ from_version = from.from_version, from_commit = from.from_commit, to_note = screen.START }))
   end
-  local updater = dofile("lua/core/update.lua")
   local redact = dofile("lua/core/redact.lua")
   local follow = dofile("lua/core/update_follow.lua")
   if check then
@@ -289,7 +296,7 @@ if command == "update" or command == "--update" then
     -- before it works). STEP 0 measured the old screen: `checking for updates`, then nothing about a version
     -- until the last line, and the "from" printed nowhere at all. Reads only (installed.txt, objects on disk, and
     -- the ls-remote the fast path above already made); the words are update_screen's, the same /update says.
-    ui:line(redact.text(screen.from_to(updater.from_to({ quick = quick }))))
+    ui:line(redact.text(screen.from_to(updater.from_to({ quick = quick, from = from }))))
     report = updater.run({ reason = "requested with `wa update`" })
     -- THE PLAN SAID WHAT THIS INSTALL IS: a download or a build (follow.plan). It is a note now: on the
     -- screen the phase itself says `downloading` or `compiling`, from the installer's own words.

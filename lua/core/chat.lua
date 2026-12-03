@@ -1673,68 +1673,11 @@ function M.run(argv)
       local result=mode.control({mode_action='toggle',revision=current.revision},{role='master',user_id=USER,session_id=agent.session_id})
       ui.say(result.ok and ('orchestration '..(result.orchestration.enabled and 'on' or 'off')) or json.encode(result))
     elseif line == "/update" then
-      -- The same report the window gets from POST /update, and the same sentence: this node cannot
-      -- replace itself, so the answer is what it decided and what it queued for the sentinel.
-      -- One continuous line from here to the end (operator 14/11): the editor draws build-status.json on
-      -- its own ticker, so writing it BEFORE the check shows the loader at once, even while this call
-      -- blocks; the deploy's own phases overwrite it, and a final state (installed/current/failed) ends it.
-      local banner = dofile("lua/core/update_banner.lua")
-      local started = math.floor(host.now and host.now() or os.time())
-      local function status(state, phase)
-        local now = math.floor(host.now and host.now() or os.time())
-        pcall(host.write_file, banner.build_path(), json.encode({ state = state, phase = phase, started_at = started, at = now }))
-      end
-      status("updating", "checking for updates")
-      -- FROM -> TO FIRST, in the words `wa update` prints (lua/core/update_screen.lua M.from_to, C2 a 03/12).
-      local screen = dofile("lua/core/update_screen.lua")
-      local from_to = updater.from_to({})
-      ui.say(redact.text(screen.from_to(from_to)))
-      local report = updater.run({
-        reason = "requested from the interactive chat",
-        session_id = agent.session_id,
-      })
-      if report.status == "current" then status("current", "")
-      elseif report.queued or report.status == "queue" or report.status == "already_pending" then
-        status("updating", "queued \194\183 waiting for this node to be idle")
-      elseif report.ok == false then status("failed", tostring(report.error or report.status or "refused"):sub(1, 60))
-      end
-      -- THE SAME LAST LINE `wa update` PRINTS (Victor, 27/11: the TUI went quiet after "checking for updates" and
-      -- the update's own outcome never reached the session that asked for it). The verdict sentence is built by
-      -- update_screen - the module the shell path uses - so the two surfaces cannot drift into saying different
-      -- things about the same deploy, and a FAILED update is said out loud rather than left in a status file.
-      --
-      -- WHAT IS TRUE WHEN THIS CALL RETURNS (C2 a, 03/12). It used to print `screen.updated(...)` for every answer
-      -- that was not a failure - "updated to 75077892 in 0:01" for a request the sentinel had only QUEUED, and for
-      -- "already current" too. The install replaces this very process, so the last line `wa update` prints ("updated
-      -- to v0.1.4 (75077892) in N") cannot be printed here: the sentinel wakes this session with the result instead.
-      -- Here the line is the owner's, for what has happened: current, queued, or not updated.
-      local failed = report.ok ~= true
-      local verdict, state
-      if failed then
-        verdict, state = screen.not_updated(tostring(report.message or report.error or "the update did not happen")), "failed"
-      elseif report.status == "current" then
-        verdict, state = screen.current(tostring(report.installed_commit or report.commit or from_to.from_commit or "")), "current"
-      else
-        -- After the request the tree IS at the target (sync_source fetched it), so the commit the request names is
-        -- the truth, and its version is readable now even when it was not before the fetch.
-        if report.commit and tostring(report.commit) ~= "" then
-          from_to.to_commit = tostring(report.commit)
-          from_to.to_version = updater.version_at(report.tree, from_to.to_commit) or from_to.to_version
-        end
-        verdict, state = screen.queued(from_to), "updating"
-      end
-      status(state, verdict)
-      ui.say(redact.text(verdict))
-      if failed then
-        -- A FAILED UPDATE BELONGS IN THE THREAD, not only in build-status.json: the person asked here, and this
-        -- is the surface they are reading.
-        local detail = tostring(report.message or "")
-        if detail ~= "" and not verdict:find(detail, 1, true) then ui.say(redact.text("  " .. detail)) end
-      end
-      if report.release and report.release.state == "behind" then
-        ui.say(redact.text("release: " .. report.release.message))
-      end
-      if report.next then ui.say(redact.text("next: " .. report.next)) end
+      -- What /update says and in which order is lua/core/update_slash.lua's (C2, 03/12): the first line names what
+      -- this node runs before anything waits on the network, then the target, then what is true when the request
+      -- returns - every sentence from lua/core/update_screen.lua, the owner `wa update` uses.
+      dofile("lua/core/update_slash.lua").run({ ui = ui, session_id = agent.session_id, updater = updater,
+        redact = redact, json = json })
     elseif line == "/merge" then
       -- Not a node operation: the merge runs outside this process, in the worktrees. The command
       -- is the agent's brief, and it names the skill that holds the procedure.

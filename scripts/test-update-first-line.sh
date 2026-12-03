@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# THE FIRST LINE NEVER WAITS FOR THE NETWORK, AND IT NAMES WHAT THIS NODE RUNS (C2, Fable 03/12; Victor 27/11:
+# "instantaneous").
+#
+#   bash scripts/test-update-first-line.sh     # WA_BIN defaults to ~/.local/bin/wa (run read-only, this tree's Lua)
+#
+# WHAT WAS WRONG. /update asked updater.from_to({}) for its first line, and that runs a 5 s-bounded `git ls-remote`
+# first: up to 5 s of nothing on a slow or dead network. `wa update` drew "checking for updates" at once but named no
+# build, and its from/to line asked origin a SECOND time after the fast path had already been refused (3 s + 3 s
+# measured with a hanging transport).
+#
+# THE FIXTURE: a scratch node whose origin is `ssh://blackhole.invalid/x.git` and whose ssh is GIT_SSH_COMMAND='sleep
+# 3;:' - every connection hangs 3 s and fails, and nothing touches a real network. Lines are stamped in ms from just
+# before the process starts (a pipe; no pty - script(1) is never used). Claims:
+#   1. `wa update`: the FIRST line is on the pipe in < 300 ms (median of three starts) and is "from v0.1.3 (<installed>) -> checking for updates";
+#   2. its from/to line follows after ONE bounded ask of origin (< 6.5 s; two asks were ~10 s), never two;
+#   3. /update (lua/core/update_slash.lua, the code chat.lua runs, driven with a ui that stamps each line): the FIRST
+#      line is the same text, in < 300 ms;
+#   4. and its second line says origin did not answer, after one wait.
+set -uo pipefail
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+WA_BIN="${WA_BIN:-$HOME/.local/bin/wa}"
+BUDGET_MS="${BUDGET_MS:-300}"
+HANG_S=3
+# ONE ask of origin is bounded by the `timeout 5` in update.lua (the fake ssh sleeps, then says nothing, so git waits for the
+# bound): one ask ends by ~5 s, two would end by ~10 s.
+ONE_ASK_MS=6500
+checks=0
+fail() { echo "FAIL test-update-first-line: $*" >&2; exit 1; }
+ok() { checks=$((checks + 1)); }
+[ -x "$WA_BIN" ] || fail "no node binary at $WA_BIN"
+BASE="$HOME/.wasm-agent/tmp"; mkdir -p "$BASE" || fail "cannot create $BASE"
+S="$(mktemp -d "$BASE/update-first-line-XXXXXX")" || fail "no scratch directory"
+TOKEN="wa-first-line-$$-$RANDOM"
+cleanup() {
+  # the hanging "ssh" is a sleep; wait it out rather than leave it behind
+  for _ in $(seq 1 100); do
+    grep -lsa "WA_ROW_TOKEN=$TOKEN" /proc/[0-9]*/environ >/dev/null 2>&1 || break
+    sleep 0.1
+  done
+  rm -rf "$S"
+}
+trap cleanup EXIT
+
+mkdir -p "$S/home" "$S/install"
+git init -q "$S/wasm-agent"
+( cd "$S/wasm-agent" && mkdir -p lua/core && printf 'local M = {}\nM.PRODUCT_VERSION = "0.1.3"\nreturn M\n' > lua/core/build_identity.lua \
+  && git add -A && git -c user.name=t -c user.email=t@t commit -q -m one && git branch -q -M main \
+  && git remote add origin ssh://blackhole.invalid/x.git ) || fail "fixture"
+printf '%s\n' "$S/wasm-agent" > "$S/install/runtime-worktree.txt"
+printf 'commit=%s\n' "$(git -C "$S/wasm-agent" rev-parse HEAD)" > "$S/install/installed.txt"
+SHORT="$(git -C "$S/wasm-agent" rev-parse HEAD | cut -c1-8)"
+WANT="from v0.1.3 ($SHORT) -> checking for updates"
+
+stamp() { while IFS= read -r line; do printf '%s %s\n' "$(( ($(date +%s%N) - T0) / 1000000 ))" "$line"; done; }
+run_stamped() { # <out file> <args...>
+  local out="$1"; shift
+  T0=$(date +%s%N)
+  ( cd / && env HOME="$S/home" WASM_AGENT_HOME="$S/home" WA_INSTALL_DIR="$S/install" WASM_AGENT_LUA_ROOT="$ROOT_DIR" \
+      GIT_SSH_COMMAND="sleep $HANG_S;:" WA_RELEASE_FEED=off WA_UPDATE_CHECK_TRANSPORT=none WA_ROW_TOKEN="$TOKEN" ${EXTRA_ENV:-} \
+      timeout 20 "$WA_BIN" "$@" 2>&1 ) | stamp > "$out"
+}
+# <args...> -> "<ms> <first line>" of a run cut at 1 s: a SAMPLE of the first line only (three are taken and the median
+# is judged, so one cold start on a busy box is reported, not mistaken for the product; every sample is printed).
+sample_first() {
+  T0=$(date +%s%N)
+  ( cd / && env HOME="$S/home" WASM_AGENT_HOME="$S/home" WA_INSTALL_DIR="$S/install" WASM_AGENT_LUA_ROOT="$ROOT_DIR" \
+      GIT_SSH_COMMAND="sleep $HANG_S;:" WA_RELEASE_FEED=off WA_UPDATE_CHECK_TRANSPORT=none WA_ROW_TOKEN="$TOKEN" ${EXTRA_ENV:-} \
+      timeout 1 "$WA_BIN" "$@" 2>&1 ) | { IFS= read -r line; printf '%s %s\n' "$(( ($(date +%s%N) - T0) / 1000000 ))" "$line"; cat > /dev/null; }
+}
+median3() { printf '%s\n' "$@" | sort -n | sed -n 2p; }
+ms_of() { sed -n "${2}p" "$1" | cut -d' ' -f1; }
+text_of() { sed -n "${2}p" "$1" | cut -d' ' -f2-; }
+
+# ---- 1+2. wa update -----------------------------------------------------------------------------------------
+run_stamped "$S/cli.txt" update --detach
+FIRST_MS="$(ms_of "$S/cli.txt" 1)"; FIRST="$(text_of "$S/cli.txt" 1)"
+[ -n "$FIRST_MS" ] || fail "wa update printed nothing: $(cat "$S/cli.txt")"
+[ "$FIRST" = "$WANT  0:00" ] || fail "wa update's first line does not name the installed build:
+  got:  $FIRST
+  want: $WANT  0:00"
+ok
+A="$(sample_first update --detach | cut -d' ' -f1)"; B="$(sample_first update --detach | cut -d' ' -f1)"
+CLI_MED="$(median3 "$FIRST_MS" "$A" "$B")"
+[ "$CLI_MED" -lt "$BUDGET_MS" ] || fail "wa update's first line: median $CLI_MED ms of $FIRST_MS/$A/$B (budget $BUDGET_MS)"
+ok
+FT_LINE="$(grep -n ' from v0.1.3 .* -> origin/main did not answer' "$S/cli.txt" | head -1 | cut -d: -f1)"
+[ -n "$FT_LINE" ] || fail "wa update's from/to line did not say origin did not answer: $(cat "$S/cli.txt")"
+ok
+FT_MS="$(ms_of "$S/cli.txt" "$FT_LINE")"
+[ "$FT_MS" -lt $ONE_ASK_MS ] || fail "the from/to line came at $FT_MS ms: origin was asked more than once"
+ok
+echo "  wa update: line 1 at $FIRST_MS / $A / $B ms (median $CLI_MED): $FIRST"
+echo "  wa update: from/to at ${FT_MS} ms (one bounded ask of origin): $(text_of "$S/cli.txt" "$FT_LINE")"
+
+# ---- 3+4. /update ---------------------------------------------------------------------------------------------
+cat > "$S/slash.lua" <<'EOF'
+-- /update as chat.lua runs it, with a ui that writes each line at once (the row stamps them) and no status file.
+local ui = { say = function(text) io.write(tostring(text) .. "\n"); io.flush() end }
+dofile("lua/core/update_slash.lua").run({ ui = ui, session_id = "", status = function() end })
+EOF
+EXTRA_ENV="WA_SCRIPT=$S/slash.lua" run_stamped "$S/slash.txt" --db "$S/slash.db"
+S_MS="$(ms_of "$S/slash.txt" 1)"; S_FIRST="$(text_of "$S/slash.txt" 1)"
+[ "$S_FIRST" = "$WANT" ] || fail "/update's first line does not name the installed build:
+  got:  $S_FIRST
+  want: $WANT
+  all:  $(cat "$S/slash.txt")"
+ok
+SA="$(EXTRA_ENV="WA_SCRIPT=$S/slash.lua" sample_first --db "$S/slash.db" | cut -d' ' -f1)"
+SB="$(EXTRA_ENV="WA_SCRIPT=$S/slash.lua" sample_first --db "$S/slash.db" | cut -d' ' -f1)"
+SLASH_MED="$(median3 "$S_MS" "$SA" "$SB")"
+[ "$SLASH_MED" -lt "$BUDGET_MS" ] || fail "/update's first line: median $SLASH_MED ms of $S_MS/$SA/$SB (budget $BUDGET_MS)"
+ok
+S2_MS="$(ms_of "$S/slash.txt" 2)"; S2="$(text_of "$S/slash.txt" 2)"
+case "$S2" in "from v0.1.3 ($SHORT) -> origin/main did not answer"*) ;; *) fail "/update's second line: $S2" ;; esac
+ok
+[ "$S2_MS" -lt $ONE_ASK_MS ] || fail "/update's target line came at $S2_MS ms: origin was asked more than once"
+ok
+echo "  /update:   line 1 at $S_MS / $SA / $SB ms (median $SLASH_MED): $S_FIRST"
+echo "  /update:   line 2 at ${S2_MS} ms: $S2"
+grep -q 'update_slash.lua' "$ROOT_DIR/lua/core/chat.lua" || fail "chat.lua does not run lua/core/update_slash.lua for /update"
+ok
+echo "update first line ok: $checks checks (budget ${BUDGET_MS} ms, origin hanging ${HANG_S} s)"

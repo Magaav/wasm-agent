@@ -64,7 +64,8 @@ out="$(run_wa "$S/a" update --detach; printf 'rc=%s' $?)"
 printf '%s\n' "$out" | tail -1 | grep -qx 'rc=0' || fail "wa update --detach did not end 0: $out"
 ok
 first="$(printf '%s\n' "$out" | sed -n 1p)"; second="$(printf '%s\n' "$out" | sed -n 2p)"
-case "$first" in "checking for updates"*) ;; *) fail "the first line is not the instant one: $first" ;; esac
+# the instant line names what this node runs before anything waits on origin (scripts/test-update-first-line.sh times it)
+case "$first" in "from v0.1.3 ($OLD) -> checking for updates"*) ;; *) fail "the first line is not the instant one: $first" ;; esac
 ok
 want="from v0.1.3 ($OLD) -> $NEW (its version is read once the fetch brings that commit here)"
 [ "$second" = "$want" ] || fail "the line before the work is not the from/to line:
@@ -74,7 +75,7 @@ ok
 [ -f "$S/a/asked-at" ] || fail "no request reached the stand-in sentinel, so 'before the request' proves nothing"
 ok
 # the from/to line is line 2 and the request answer (detached) comes after it: the order IS the claim
-n_ft=$(printf '%s\n' "$out" | grep -n '^from v0.1.3' | cut -d: -f1); n_det=$(printf '%s\n' "$out" | grep -n '^detached' | cut -d: -f1)
+n_ft=$(printf '%s\n' "$out" | grep -n "^from v0.1.3 ($OLD) -> $NEW" | head -1 | cut -d: -f1); n_det=$(printf '%s\n' "$out" | grep -n '^detached' | cut -d: -f1)
 [ -n "$n_ft" ] && [ -n "$n_det" ] && [ "$n_ft" -lt "$n_det" ] || fail "the from/to line is not before the request's answer: $out"
 ok
 echo "  $second"
@@ -96,7 +97,8 @@ printf 'commit=%s\n' "$(git -C "$S/c/wasm-agent" rev-parse HEAD)" > "$S/c/instal
 out="$(run_wa "$S/c" update)"
 printf '%s\n' "$out" | grep -q '^already up to date (' || fail "a current node did not say so: $out"
 ok
-printf '%s\n' "$out" | grep -q '^from ' && fail "a current node printed a from/to plan: $out"
+# the instant first line names what runs; a PLAN (a from line with a target) is not printed for nothing to do
+printf '%s\n' "$out" | grep '^from ' | grep -vq -- '-> checking for updates  0:00$' && fail "a current node printed a from/to plan: $out"
 ok
 
 # ---- 5. the unknowable targets, in the owner's words (a Lua probe through this tree's modules) -------------------
@@ -120,16 +122,17 @@ printf '%s\n' "$out" | grep -q -- '-> origin/main, not asked: this node is offli
 ok
 
 # ---- 6. /update: the same calls, and no "updated to" for a queued request ----------------------------------------
-CHAT="$ROOT_DIR/lua/core/chat.lua"
-BLOCK="$(awk '/elseif line == "\/update" then/{on=1} on{print} on && /elseif line == "\/merge" then/{exit}' "$CHAT")"
-[ -n "$BLOCK" ] || fail "cannot find /update in lua/core/chat.lua"
-printf '%s\n' "$BLOCK" | grep -q 'screen.from_to(from_to)' && printf '%s\n' "$BLOCK" | grep -q 'updater.from_to(' \
+# /update's lines are lua/core/update_slash.lua's (chat.lua runs it; moved there 03/12 so a row can drive it).
+SLASH="$ROOT_DIR/lua/core/update_slash.lua"
+grep -q 'update_slash.lua' "$ROOT_DIR/lua/core/chat.lua" || fail "chat.lua does not run lua/core/update_slash.lua for /update"
+ok
+grep -q 'screen.from_to(from_to)' "$SLASH" && grep -q 'updater.from_to(' "$SLASH" \
   || fail "/update does not draw the from/to line through the owner"
 ok
-printf '%s\n' "$BLOCK" | grep -q 'screen.queued(' || fail "/update does not say 'queued' for a queued request"
+grep -q 'screen.queued(' "$SLASH" || fail "/update does not say 'queued' for a queued request"
 ok
-printf '%s\n' "$BLOCK" | grep -vE '^[[:space:]]*--' | grep -q 'screen.updated(' && fail "/update still prints 'updated to' when the request was only queued"
+grep -vE '^[[:space:]]*--' "$SLASH" | grep -q 'screen.updated(' && fail "/update still prints 'updated to' when the request was only queued"
 ok
-grep -q 'screen.from_to(updater.from_to({ quick = quick }))' "$ROOT_DIR/lua/core/init.lua" || fail "wa update does not draw the from/to line through the owner"
+grep -q 'screen.from_to(updater.from_to({ quick = quick, from = from }))' "$ROOT_DIR/lua/core/init.lua" || fail "wa update does not draw the from/to line through the owner"
 ok
 echo "update from-to ok: $checks checks"
