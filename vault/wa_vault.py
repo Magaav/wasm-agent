@@ -706,8 +706,21 @@ def mcp_name(name):
     return name
 
 
-def mcp_key_path(name):
-    return os.path.join(KEYS_DIR, "mcp-" + mcp_name(name) + ".key")
+def mcp_key_path(name, generation):
+    # One file per generation: a replace writes the NEW file, commits the store naming it, then deletes the old
+    # one, so the store is the commit point and a failed store write leaves the old token serving.
+    if not isinstance(generation, int) or isinstance(generation, bool) or generation < 1:
+        raise VaultError(500, "vault_store_corrupt", "mcp entry " + mcp_name(name) + " has no generation")
+    return os.path.join(KEYS_DIR, "mcp-%s.%d.key" % (mcp_name(name), generation))
+
+
+def mcp_key_files(name):
+    """Every key file of an entry, whatever its generation (for the admin delete)."""
+    pattern = re.compile(r"^mcp-" + re.escape(mcp_name(name)) + r".[0-9]+.key$")
+    try:
+        return [os.path.join(KEYS_DIR, entry) for entry in os.listdir(KEYS_DIR) if pattern.match(entry)]
+    except FileNotFoundError:
+        return []
 
 
 def mcp_entries(store):
@@ -715,10 +728,10 @@ def mcp_entries(store):
     return value if isinstance(value, dict) else {}
 
 
-def mcp_read_value(name):
-    """The token, for the one header that carries it upstream. Never logged, never returned."""
+def mcp_read_value(name, generation):
+    """The token of the store's generation, for the one header that carries it upstream. Never logged, never returned."""
     try:
-        with open(mcp_key_path(name), "r", encoding="utf-8") as handle:
+        with open(mcp_key_path(name, generation), "r", encoding="utf-8") as handle:
             value = handle.read().strip()
         return value or None
     except FileNotFoundError:
@@ -771,7 +784,8 @@ def mcp_store(name, payload):
     if not isinstance(prefix, str) or len(prefix) > 64 or any(ord(c) < 0x20 or ord(c) >= 0x7f for c in prefix):
         raise VaultError(400, "bad_prefix", "the prefix is printable ASCII, at most 64 characters")
 
-    def put(store):
+    with _store_lock:
+        store = read_store()
         entries = mcp_entries(store)
         previous = entries.get(name) if isinstance(entries.get(name), dict) else {}
         token = trim_key(value) if isinstance(value, str) else None
@@ -785,15 +799,51 @@ def mcp_store(name, payload):
             token = trim_key(token[len(prefix):])
         if not token or len(token) > 8192 or any(ord(c) <= 0x20 or ord(c) >= 0x7f for c in token):
             raise VaultError(400, "bad_value", "paste the token on its own, one line, no spaces")
-        generation = previous.get("generation") if isinstance(previous.get("generation"), int) else 0
-        write_key_file(mcp_key_path(name), token)
+        old = previous.get("generation") if isinstance(previous.get("generation"), int) else 0
+        fresh = mcp_key_path(name, old + 1)
+        # 1. the new generation's file; 2. the store naming it (THE COMMIT); 3. the old file, only after it.
+        try:
+            write_key_file(fresh, token)
+        except OSError as error:
+            raise VaultError(500, "vault_store_failed", "the key file could not be written (%s); nothing changed" % type(error).__name__)
         entries[name] = {"upstream": upstream, "header": header, "prefix": prefix,
-                         "set_at": now_ms(), "generation": generation + 1}
+                         "set_at": now_ms(), "generation": old + 1}
         store[MCP_STORE] = entries
-
-    store = update_store(put)
+        try:
+            write_store(store)
+        except OSError as error:
+            try:
+                os.unlink(fresh)
+            except OSError:
+                pass
+            raise VaultError(500, "vault_store_failed",
+                             "the store could not be written (%s); the previous token still serves" % type(error).__name__)
+        if old:
+            try:
+                os.unlink(mcp_key_path(name, old))
+            except OSError:
+                pass  # a leftover old file is never read: the store names the generation that is
     log("mcp " + name + " stored in its key file")
     return mcp_status(store)[name]
+
+
+def mcp_delete(name, expected):
+    """The admin page's delete: the entry and every key file it has, under the store lock."""
+    name = mcp_name(name)
+    with _store_lock:
+        store = read_store()
+        entries = mcp_entries(store)
+        item = entries.get(name)
+        if not isinstance(item, dict):
+            raise VaultError(404, "not_found", "no mcp entry " + name)
+        if expected != item.get("generation"):
+            raise VaultError(409, "vault_stale_generation", "the entry changed; read status")
+        del entries[name]
+        store[MCP_STORE] = entries
+        write_store(store)
+        for path in mcp_key_files(name):
+            os.unlink(path)
+    log("mcp " + name + " removed")
 
 
 def mcp_route(path):
@@ -1165,11 +1215,27 @@ class ProxyHandler(Handler):
         self.read_body()
         self.send_error_json(404, "vault_no_route", "wa-vault has no route for " + self.path.split("?")[0])
 
+    def mcp_door_check(self):
+        """A browser must not reach /login/mcp. A web page can POST to loopback with no preflight when the body
+        is text/plain, and the older doors parse any body as JSON; a page also never sends a request without
+        Origin or Sec-Fetch-Site, and DNS rebinding shows in Host. So: JSON by its media type, no browser
+        header, and the Host of this loopback listener - each refused by name, before the body is read as JSON."""
+        media = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if media != "application/json":
+            raise VaultError(415, "vault_door_json_only", "the mcp door takes Content-Type: application/json only")
+        if self.headers.get("Origin") is not None or self.headers.get("Sec-Fetch-Site") is not None:
+            raise VaultError(403, "vault_door_browser", "the mcp door is not reachable from a browser")
+        hosts = self.headers.get_all("Host") or []
+        allowed = {"%s:%d" % (host, PROXY_PORT) for host in ("127.0.0.1", "localhost", "[::1]")}
+        if len(hosts) != 1 or hosts[0].strip().lower() not in allowed:
+            raise VaultError(403, "vault_door_host", "the mcp door answers only to its loopback listener's Host")
+
     def login(self):
         """The CLI's door: store a key. Never answers with a value."""
         try:
             body = self.read_body()
             if self.path.startswith("/login/mcp/"):
+                self.mcp_door_check()
                 try:
                     payload = json.loads(body) if body else {}
                 except ValueError:
@@ -1336,20 +1402,34 @@ class ProxyHandler(Handler):
             return self.send_error_json(error.status, error.code, error.message)
         # The entry and its value are read under the store lock: a replace that rebinds the upstream writes the
         # key file and then the store under that lock, so a request can never pair a new value with an old host.
-        with _store_lock:
-            item = mcp_entries(read_store()).get(name)
-            value = mcp_read_value(name) if isinstance(item, dict) else None
+        try:
+            with _store_lock:
+                item = mcp_entries(read_store()).get(name)
+                value = mcp_read_value(name, item.get("generation")) if isinstance(item, dict) else None
+        except VaultError as error:
+            return self.send_error_json(error.status, error.code, error.message)
         if not value:
             return self.send_error_json(401, "vault_credential_absent",
                                         "wa-vault holds no mcp entry " + name + " - store its token with /mcp login")
+        # THE GENERATION IS REQUIRED: the node names the token it was given to use. Anything that reaches the store
+        # door may legally rebind an entry (a new token and a new upstream together); a node that did not ask for
+        # that generation must not follow it there.
         expected = self.headers.get("X-Wa-Vault-Generation")
-        if expected is not None and expected != str(item.get("generation")):
+        if expected is None:
+            return self.send_error_json(428, "vault_generation_required",
+                                        "name the entry's generation in X-Wa-Vault-Generation; request not sent")
+        if expected != str(item.get("generation")):
             return self.send_error_json(409, "vault_stale_generation", "the token changed since this was planned; request not sent")
         bound = item["header"].lower()
         # The node's credential headers (DROP_REQUEST), its own copy of the bound header, and any header that
         # carries the placeholder are dropped; the one credential on the request is the vault's.
+        # X-Wa-Vault-Generation is in DROP_REQUEST too: it is the vault's, never the upstream's.
         headers = {key: text for key, text in self.headers.items()
-                   if key.lower() not in DROP_REQUEST and key.lower() != bound and MCP_PLACEHOLDER not in text}
+                   if key.lower() not in DROP_REQUEST and key.lower() != bound and key.lower() != "accept-encoding"
+                   and MCP_PLACEHOLDER not in text}
+        # Identity only: a compressed echo of the token would pass the Redactor unseen (and an answer that comes
+        # back encoded anyway is refused below).
+        headers["Accept-Encoding"] = "identity"
         headers[item["header"]] = item.get("prefix", "") + value
         parsed = urllib.parse.urlsplit(item["upstream"] + rest)
         if parsed.scheme == "https":
@@ -1360,7 +1440,7 @@ class ProxyHandler(Handler):
         connection_class = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
         connection = connection_class(parsed.netloc, timeout=UPSTREAM_TIMEOUT)
         try:
-            connection.request(self.command, parsed.path + (("?" + parsed.query) if parsed.query else ""),
+            connection.request(self.command, (parsed.path or "/") + (("?" + parsed.query) if parsed.query else ""),
                                body=body if body else None, headers=headers)
             response = connection.getresponse()
         except (OSError, ValueError, http.client.HTTPException) as error:
@@ -1368,6 +1448,10 @@ class ProxyHandler(Handler):
             connection.close()
             return self.send_error_json(502, "vault_upstream_unreachable",
                                         "wa-vault could not reach the upstream of mcp entry %s (%s)" % (name, type(error).__name__))
+        if (response.getheader("Content-Encoding") or "identity").strip().lower() != "identity":
+            connection.close()
+            return self.send_error_json(502, "vault_upstream_encoded",
+                                        "the upstream of mcp entry %s answered compressed after identity was asked; not relayed" % name)
         self.relay(response, connection, scrub=value)
 
 
@@ -1527,6 +1611,7 @@ class AdminHandler(Handler):
             return self.send_error_json(401, "vault_admin_token", "the admin token is missing or wrong")
         if path == "/api/status":
             return self.send_json(200, {"providers": public_status(read_store(), operator=True),
+                                        "mcp": mcp_status(read_store()),
                                         "release_signing": release_status(read_store())})
         # The signing key's own view: id and public half. Admin listener only - the proxy has no route
         # for it (`ProxyHandler` answers 404), which is what keeps a signature the operator's to make.
@@ -1591,6 +1676,11 @@ class AdminHandler(Handler):
                     store["anthropic-api"] = {"generation": str(uuid.uuid4()), "enabled": False}
                 update_store(remove_anthropic_api)
                 log("anthropic-api key removed")
+            elif path.startswith("/api/mcp/") and method == "DELETE":
+                # Removing a connector token is the operator's, here only (C2 ruling 5): the entry and its key files.
+                mcp_delete(path[len("/api/mcp/"):], payload.get("expected_generation"))
+                return self.send_json(200, {"providers": public_status(read_store(), operator=True),
+                                            "mcp": mcp_status(read_store())})
             elif path == "/api/opencode-go/key" and method == "DELETE":
                 def remove_go(store):
                     current = public_status(store)["opencode-go"]["generation"]
