@@ -361,7 +361,11 @@ if command -v script >/dev/null 2>&1; then
   tr -cd '\033' < "$W/pty.txt" | grep -q . || fail 'a terminal must get the erase-to-end-of-line sequence when the line is redrawn'
   PTY_LINES=$(awk 'END{print NR}' "$W/pty.txt")
   [ "$PTY_LINES" = 3 ] || fail "a terminal must be left with THREE lines after the run (from/to, what happened, and the log), got $PTY_LINES"
-  grep -q '^from ' "$W/pty.txt" || fail 'a terminal must keep the from/to line printed before the work'
+  # What the terminal SHOWS, not the raw bytes: every line a tty gets starts with the redraw (\r + erase), so a
+  # raw '^from ' never matches. Each line is what is left after its last carriage return, with the erase removed.
+  awk '{ sub(/\r$/, ""); n = split($0, seg, "\r"); s = seg[n]; gsub(/\033\[K/, "", s); print s }' "$W/pty.txt" > "$W/pty-shown.txt"
+  sed 's/^/  tty | /' "$W/pty-shown.txt"
+  head -1 "$W/pty-shown.txt" | grep -q '^from ' || fail 'a terminal must keep the from/to line printed before the work'
   # a pipe never rewrites: no carriage return and no escape byte in the captured output
   tr -cd '\r' < "$W/out.txt" | grep -q . && fail 'a pipe got a carriage return: the line was rewritten into a captured log'
   echo '  ok: a terminal got one line rewritten in place (\r + erase) and was left with 3 lines; a pipe got none'
