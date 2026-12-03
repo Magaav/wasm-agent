@@ -1439,9 +1439,22 @@ wa_node_shelf_note() { # <tag-or-empty> <head-sha>
 # cargo_unavailable (scripts/test-deploy-finds-release-without-cargo.sh). lua-tree.sh guards the other direction
 # (it sources this file when wa_node_sha256 is missing); when THAT is how this file is being loaded, lua-tree.sh is
 # already on the source stack and defines its own functions next, so it is not loaded twice.
+#
+# LOADING THIS FILE MUST STILL SUCCEED WITHOUT lua-tree.sh BESIDE IT (03/12, prove of 6503f36c). Callers test the
+# source itself - `. node-binaries.sh || return 1` (scripts/lib/fast-binary.sh:80, :95, :126), `|| fail
+# node_binaries_lib_unloadable` (scripts/release-linux.sh:57) - and a plain `. missing/lua-tree.sh` as this file's
+# LAST command made the whole load return 1: scripts/test-fast-binary.mjs's fixture carries node-binaries.sh alone,
+# so fast_binary_inputs_match answered "not this tree" for a build of the same inputs. A missing lua-tree.sh is
+# not a reason to refuse every other function here; the one caller that needs the digest fails closed by name
+# (node_lua_inputs_unavailable, wa_node_release_digest_search). So: load it when it is there, and end on 0.
 if ! command -v wa_lua_tree_digest >/dev/null 2>&1; then
   case " ${BASH_SOURCE[*]} " in
     *"/lua-tree.sh "*) ;;
-    *) . "$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lua-tree.sh" ;;
+    *)
+      wa_node_lua_tree_lib="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lua-tree.sh"
+      if [ -f "$wa_node_lua_tree_lib" ]; then . "$wa_node_lua_tree_lib"; fi
+      unset wa_node_lua_tree_lib
+      ;;
   esac
 fi
+true
