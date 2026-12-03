@@ -285,6 +285,10 @@ STUB
 chmod +x "$inst_record/wa"
 out="$(
   cd "$REPO" || exit 1
+  # A STAGED INSTALL (a tree node, like this node: <install>/lua-core beside wa). Without it the decision
+  # takes the EMBEDDED kind, which needs binary_inputs= - a row a fixture with no rust/wa-host/build.rs
+  # cannot produce - and rule 1 is skipped for rule 2 (measured 2026-12-03 by the orchestrator).
+  mkdir -p "$inst_record/lua-core/lua/core"
   ROOT="$REPO" SOURCE_ROOT="$REPO" INSTALL_DIR="$inst_record" COMMIT="$LUA_ONLY" BINARY_PROVENANCE="" \
     BRANCH=main DIRTY=0 HASH=aa SENTINEL_HASH=bb UPGRADE_HASH=cc WA_SERVICE_DIR=unverified BUILD_PIN=unpinned \
     REASON="record test" RELEASE="" LUA_FAST=1 COMPONENT_NAMES="" \
@@ -310,5 +314,15 @@ out="$(wa_node_binary_reuse "$REPO" "$LUA_ONLY" "$inst_record")"; rc=$?
 contains "$out" "binary: unchanged (compiled_inputs=$LUA_DIGEST" "a written record answers the next deploy by digest"
 out="$(wa_node_binary_reuse "$REPO" "$RUST_CHANGE" "$inst_record")"; rc=$?
 [ "$rc" = 1 ] || fail "the same record must still need a binary for a compiled change (rc=$rc): $out"
+
+# THE TREE-LESS TWIN (2026-12-03): the same record on an install WITHOUT lua-core. There rule 1 needs
+# binary_inputs=, which this fixture cannot produce (no rust/wa-host/build.rs, so the embedded roots are
+# unknown and the row is honestly absent) - so rule 1 is UNAVAILABLE and the decision falls to rule 2,
+# whose answer for a commit nothing compiled changed is "unchanged". That is the honest answer to name.
+inst_notree="$WORK/inst-notree"
+rm -rf "$inst_notree"; cp -a "$inst_record" "$inst_notree"; rm -rf "$inst_notree/lua-core"
+out="$(wa_node_binary_reuse "$REPO" "$LUA_ONLY" "$inst_notree")"; rc=$?
+[ "$rc" = 0 ] && contains "$out" "no path differs" && ok "a tree-less node with no embedded row falls to rule 2, and says so: $out" \
+  || fail "the tree-less twin must answer by rule 2 (rc=$rc): $out"
 
 echo "update ring ok: $checks checks"
