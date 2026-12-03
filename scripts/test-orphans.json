@@ -265,6 +265,10 @@
     {
       "file": "scripts/test-row-runner-env.sh",
       "reason": "needs a versions/adopt state that has already upgraded once: measured 27/11 it stops at \"the second upgrade never reached the restart: versions-adopt: adopt_already_adopted current...\", which is a state a landing gate cannot arrange for itself. Declared rather than deleted - it proves the row runner carries the runner environment through an upgrade, which no wired row does."
+    },
+    {
+      "file": "scripts/test-sentinel-settles-update-times.sh",
+      "reason": "box-bound proof (C3, 03/12): it reads the RELEASED sentinel node-058588afa171 from the factory artifact tree and the sentinel INSTALLED in ~/.local/bin, two binaries a prove tree or another fabric node need not hold; run by hand before a release whose write_result rows change (9 checks, under 1 s on avell)."
     }
   ]
 }
