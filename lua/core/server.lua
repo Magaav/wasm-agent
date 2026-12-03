@@ -1260,9 +1260,19 @@ local function adopted_index_read(caller)
   return decoded.ops, nil
 end
 
-local function adopted_index_write(caller, ops)
+-- The command each adopted id ran, kept beside its start (remote-waiting-costs-no-turns, item 4-C) so a refusal can name
+-- it. An index written before this map existed has none: its commands read as "not recorded", never as a guess.
+local function adopted_commands_read(caller)
+  local raw = host.read_file(adopted_index_path(caller))
+  if type(raw) ~= "string" or raw == "" then return {} end
+  local ok, decoded = pcall(json.decode, raw)
+  if ok and type(decoded) == "table" and type(decoded.commands) == "table" then return decoded.commands end
+  return {}
+end
+
+local function adopted_index_write(caller, ops, commands)
   local path = adopted_index_path(caller)
-  return host.write_file(path, json.encode({ ops = ops or {} })) and true or false
+  return host.write_file(path, json.encode({ ops = ops or {}, commands = commands or {} })) and true or false
 end
 
 -- The operations this caller already has running on that node, counted where they really are: the peer's
@@ -1278,7 +1288,9 @@ local function adopted_open(caller, author)
   -- that here is the same answer without paying a whole `operation list` dispatch - which is ~35 ms of
   -- guards and schema catalogue on every peer bash call (measured on the remote row). The old-work
   -- housekeeping this function exists for still runs, unchanged, the moment one id HAS been adopted.
-  if next(index) == nil then return 0, nil, {} end
+  local commands = adopted_commands_read(caller)
+  local running_now = {}
+  if next(index) == nil then return 0, nil, {}, running_now end
   local page = toolslib.dispatch(memory, "operation", { action = "list", limit = 50 }, "master", ctx)
   local rows = type(page) == "table" and (page.operations or page.items) or nil
   if type(rows) ~= "table" then return nil, "list_unreadable" end
@@ -1329,8 +1341,13 @@ local function adopted_open(caller, author)
       end
     end
   end
-  adopted_index_write(caller, kept)
-  return open, nil, reaped
+  local kept_commands = {}
+  for id, started in pairs(kept) do
+    kept_commands[id] = commands[id]
+    running_now[#running_now + 1] = { op = id, started = started, command = commands[id] }
+  end
+  adopted_index_write(caller, kept, kept_commands)
+  return open, nil, reaped, running_now
 end
 
 -- The list a caller that draws rows receives: path, line counts, and whether the file was created or
@@ -1350,6 +1367,43 @@ local function adopted_changes(watched, answer)
   end
   answer.changes = summary
   return summary
+end
+
+-- THE LIMIT'S OWN WORDS (remote-waiting-costs-no-turns, item 4-C). The command ran for the hold and was then STOPPED,
+-- so its effect is unknown: the refusal says so, names the adopted commands still running (op, command, age) and gives
+-- the exact calls that wait for one or stop one. The output it printed before the stop travels too, bounded to its
+-- last bytes: that is the evidence of what partly ran.
+local REFUSAL_OUTPUT_BYTES = 1200
+local function refusal_tail(text)
+  if type(text) ~= "string" or #text <= REFUSAL_OUTPUT_BYTES then return text end
+  return text:sub(-REFUSAL_OUTPUT_BYTES)
+end
+local function running_label(item, now)
+  local command = type(item.command) == "string" and item.command ~= "" and item.command or "command not recorded"
+  local line = command:match("([^\n]*)") or command
+  if #line > 80 then line = line:sub(1, 80) .. "..." end
+  local age = math.max(0, math.floor(now - (tonumber(item.started) or now)))
+  return tostring(item.op) .. " '" .. line .. "' (" .. tostring(age) .. " s)"
+end
+local function limit_note(why, running, ran_s)
+  local now = tonumber(host.now and host.now() or 0) or 0
+  table.sort(running, function(a, b) return (tonumber(a.started) or 0) < (tonumber(b.started) or 0) end)
+  local labels, waits, cancels = {}, {}, {}
+  for _, item in ipairs(running) do
+    labels[#labels + 1] = running_label(item, now)
+    waits[#waits + 1] = 'wait("' .. tostring(item.op) .. '")'
+    cancels[#cancels + 1] = 'cancel("' .. tostring(item.op) .. '")'
+  end
+  local text = "this command ran " .. tostring(ran_s) .. " s on " .. nodeslib.node_name()
+    .. " and was STOPPED at the long-command limit (" .. tostring(why.open) .. " of " .. tostring(why.limit)
+    .. " running: " .. table.concat(labels, ", ") .. "); it may have had partial effects."
+  if why.stopped == false then
+    text = text .. " The stop was requested but not confirmed: check " .. tostring(why.operation_id) .. " by id first."
+  end
+  if #waits > 0 then
+    text = text .. " Wait: " .. table.concat(waits, " or ") .. " / stop one: " .. table.concat(cancels, " or ")
+  end
+  return text .. ", then run it again."
 end
 
 local function adopt_bash(args, caller, author, request)
@@ -1503,7 +1557,7 @@ local function adopt_bash(args, caller, author, request)
   -- ADOPTION HAPPENS HERE, AND ONLY HERE (review r2, MUST 1): a command that answered its own result above
   -- never reaches this line, so a short call is never adopted, holds no adopted slot and can never be
   -- refused by the adopted limit. The limit and the record apply to the call that OUTLIVED the hold.
-  local open, list_problem = adopted_open(caller, author)
+  local open, list_problem, _, running_now = adopted_open(caller, author)
   -- A REFUSAL MUST NOT LEAVE WORK RUNNING (verification r2, MUST 1). The command has already started by
   -- the time these two refusals can fire, so each of them STOPS what it refuses - otherwise a refused
   -- call silently kept a slot and made the next short command fail with the same refusal (measured: one
@@ -1544,16 +1598,22 @@ local function adopt_bash(args, caller, author, request)
         .. ") rather than left running unsupervised. Nothing is re-run by this answer." })
   end
   if open >= MAX_ADOPTED_OPEN then
-    return stop_started({ error = "remote_adopted_limit", effect = "none", open = open,
-      limit = MAX_ADOPTED_OPEN, operation_id = id,
-      note = "the command outlived the hold and this node already runs " .. tostring(open) .. " of your "
-        .. "adopted commands (the limit is " .. tostring(MAX_ADOPTED_OPEN) .. "). The new command was "
-        .. "STOPPED, not left running: collect or cancel one of your handles, then send it again. A short "
-        .. "command is never adopted and is never refused by this limit." })
+    -- The command ran for the hold and is stopped here. Its effect is UNKNOWN, never "none": it ran.
+    local why = stop_started({ error = "remote_adopted_limit", effect = "unknown", open = open,
+      limit = MAX_ADOPTED_OPEN, operation_id = id, node = nodeslib.node_name() })
+    local output = adopted_result(id, author, caller, nil)
+    why.stdout = refusal_tail(output.stdout)
+    why.stderr = refusal_tail(output.stderr)
+    why.ran_s = math.floor(waited / 1000)
+    why.note = limit_note(why, running_now, why.ran_s)
+    why.fix = why.note
+    return why
   end
   local adoption_index = adopted_index_read(caller) or {}
   adoption_index[id] = tonumber(host.now and host.now() or 0) or 0
-  adopted_index_write(caller, adoption_index)
+  local adoption_commands = adopted_commands_read(caller)
+  adoption_commands[id] = command
+  adopted_index_write(caller, adoption_index, adoption_commands)
   local answer = { state = "pending", op = id, operation_id = id, node = nodeslib.node_name(), tool = "bash",
     waited_s = math.floor(waited / 1000), adopted = true, timeout_seconds = seconds,
     -- Inside a script this handle is resumed with wait(op); a model that called `remote` directly has no

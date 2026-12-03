@@ -358,12 +358,49 @@ for index = 1, 2 do
   check(one.state == "pending", "adopted op " .. index .. " is running")
   held[#held + 1] = one
 end
-local over = peer_bash("sleep 30", 800)
+-- Item 4-C (remote-waiting-costs-no-turns): a SHORT command is never refused by the limit, even with two long
+-- ones open. The third LONG command ran for the hold, was STOPPED, and the refusal says so truthfully.
+local short = peer_bash("echo short-ok", 9000)
+check(short.error == nil and short.state ~= "pending", "a short command is never refused by the limit: "
+  .. json.encode(short):sub(1, 160))
+check(type(short.stdout) == "string" and short.stdout:find("short-ok", 1, true) ~= nil, "and its own output answers it")
+local over = peer_bash("echo OVER-RAN; sleep 30", 800)
 check(over.error == "remote_adopted_limit", "the third long adopted command is refused by name: "
   .. json.encode(over):sub(1, 200))
 check(over.open == 2 and over.limit == 2, "the refusal names what is open and the limit")
-check(over.effect == "none", "and nothing was started")
+check(over.effect == "unknown", "the refused command ran for the hold, so its effect is unknown, never none: "
+  .. tostring(over.effect))
+check(type(over.stdout) == "string" and over.stdout:find("OVER-RAN", 1, true) ~= nil,
+  "the output it printed before the stop is shown")
+check(type(over.note) == "string" and over.note:find("was STOPPED", 1, true) ~= nil, "the note says it was stopped")
 for _, one in ipairs(held) do
+  check(over.note:find(one.op, 1, true) ~= nil, "the note names the running op " .. tostring(one.op))
+end
+check(over.note:find("sleep 30", 1, true) ~= nil, "and the running command")
+check(over.note:find('wait("' .. held[1].op .. '")', 1, true) ~= nil
+  and over.note:find('cancel("' .. held[1].op .. '")', 1, true) ~= nil,
+  "the note carries the exact wait and cancel calls")
+for _, one in ipairs(held) do
+  tools.dispatch(memory, "operation", { action = "cancel", id = one.op }, "master", peer_ctx)
+end
+-- The index written BEFORE this change has no command map: its refusal says "not recorded", never a guess.
+drain_peer()
+local held2 = {}
+for index = 1, 2 do
+  local one = peer_bash("sleep 30", 800)
+  check(one.state == "pending", "old-index check: adopted op " .. index .. " is running")
+  held2[#held2 + 1] = one
+end
+local old_index = dofile("lua/core/paths.lua").data() .. "/remote-adopted/peer_rp-scratch-peer.json"
+local old_raw = host.read_file(old_index)
+local old_decoded = old_raw and json.decode(old_raw) or { ops = {} }
+old_decoded.commands = nil
+check(host.write_file(old_index, json.encode(old_decoded)), "the index is rewritten in the old shape")
+local over2 = peer_bash("sleep 30", 800)
+check(over2.error == "remote_adopted_limit", "old-index check: the third command is refused")
+check(over2.note:find("command not recorded", 1, true) ~= nil,
+  "an index without a command map says the command is not recorded: " .. tostring(over2.note))
+for _, one in ipairs(held2) do
   tools.dispatch(memory, "operation", { action = "cancel", id = one.op }, "master", peer_ctx)
 end
 
