@@ -135,10 +135,15 @@ mkdir -p "$INS4/rollback"
 program "$INS4/wa" wa "$INSTALLED"; program "$INS4/wa-sentinel" wa-sentinel "$INSTALLED"
 program "$INS4/rollback/wa" wa "$STALE"; program "$INS4/rollback/wa-term" wa-term "$STALE"
 printf 'commit=%s\n' "$STALE_RECORD" > "$INS4/rollback/installed.txt"
+# R7 ruling 2 (Fable 03/12): an install with NO record is not a verified install, so it replaces nothing (rc 7) ...
+( . "$ROOT_DIR/scripts/lib/rollback-pair.sh" && wa_rollback_pair_keep "$INS4" "$NEWER" ) >/dev/null 2>&1; RC4=$?
+check '[ "$RC4" = 7 ] && [ -e "$INS4/rollback/wa-term" ] && grep -qx "commit=$STALE_RECORD" "$INS4/rollback/installed.txt"' "(R7) an install with no record replaced the kept pair (rc=$RC4, wanted 7 and the pair untouched)"
+# ... and once its record names it, the stale pair becomes exactly that install.
+printf 'commit=%s\n' "$INSTALLED" > "$INS4/installed.txt"
 ( . "$ROOT_DIR/scripts/lib/rollback-pair.sh" && wa_rollback_pair_keep "$INS4" "$NEWER" ) >/dev/null 2>&1
 check 'cmp -s "$INS4/rollback/wa" "$INS4/wa" && cmp -s "$INS4/rollback/wa-sentinel" "$INS4/wa-sentinel"' "(ii) the stale pair's wa/wa-sentinel were not replaced by the installed ones"
 check '[ ! -e "$INS4/rollback/wa-term" ]' "(ii) a stale rollback/wa-term stayed in a pair taken from an install that holds none"
-check '[ ! -e "$INS4/rollback/installed.txt" ]' "(ii) a stale rollback/installed.txt (commit $STALE_RECORD) stayed beside a pair taken from an install with no record"
+check 'cmp -s "$INS4/rollback/installed.txt" "$INS4/installed.txt"' "(ii) a stale rollback/installed.txt (commit $STALE_RECORD) stayed beside a pair taken from an install with its own record"
 
 # ---- a hand upgrade.sh run replaces no tree: the tree in place IS the kept one ----------------------------
 INS2="$WORK/install2"

@@ -2006,6 +2006,12 @@ WA_BIN="$bin" check rollback-tree bash scripts/test-rollback-tree.sh
 # The rollback reaches the install it kept (03/12, Fable 19:42Z): an old-format kept tree proven by the keeper's
 # stamp, a stale pair replaced by the install, and every program of WA_SHIPPED_PROGRAMS in the pair. Stand-ins only.
 check rollback-kept-tree bash scripts/test-rollback-kept-tree.sh
+# The kept pair survives a redeploy of the running commit (R7 ruling 2, avell rehearsal 3 run C1), and a rollback puts
+# back everything verify-install judges (R8). Stand-ins only.
+check rollback-keeps-its-pair bash scripts/test-rollback-keeps-its-pair.sh
+# The first update from an install older than these fixes: its pre-flight refuses a box the installed sentinel could
+# turn into a redeploy, and catches a kept pair that is not the install the update replaced (R7, 03/12).
+check first-update-preflight bash scripts/test-first-update-preflight.sh
 check update-header-truth bash scripts/test-update-header-truth.sh
 # C2 a/c (03/12): both drive the built wa itself (`wa update`, `wa update --check`) against a scratch node and a local bare
 # origin; measured 2.1 s and 0.6 s alone, so they run here, not only in the full suite (Fable 17:20Z: no "exists, never run").
