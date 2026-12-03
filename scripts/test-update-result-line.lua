@@ -161,6 +161,11 @@ ok(init:find('update_result.lua").record', 1, true) and init:find('started_at = 
 ok(init:find('module.once({ request = report.request, surface = "wa update" })', 1, true), "9: wa update / --follow say the line through once()")
 ok(slash:find('update_result.lua").record', 1, true) and slash:find("session_id = o.session_id", 1, true), "9: /update records the sidecar with its session")
 ok(chat_src:find("update_owed.module.say_owed, agent.session_id", 1, true) and chat_src:find("update_owed.due()", 1, true), "9: the chat says owed lines at start and at the idle prompt")
+-- the owed line goes through the transcript writer (view:line, then ui.say), never a bare print/io.write
+local owed_block = chat_src:match("local update_owed = %b{}.-function update_owed%.due%(%).-\n  end\n") or ""
+ok(owed_block ~= "" and owed_block:find("view:line(redact.text(text))", 1, true) and owed_block:find("update_owed.write(", 1, true), "9: the owed line is written by view:line/update_owed.write")
+ok(owed_block ~= "" and not owed_block:find("[^%w_:.]print%(") and not owed_block:find("io%.write"), "9: no bare print or io.write in the owed-line block")
+ok(chat_src:find("update_owed.write = ui.say", 1, true) ~= nil, "9: once the overlay exists the owed line goes through ui.say")
 
 sh("rm -rf " .. q(S))
 if failed > 0 then print("FAIL test-update-result-line: " .. failed .. " of " .. checks .. " checks failed"); os.exit(1) end
