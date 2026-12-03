@@ -703,6 +703,27 @@ function M.run(argv)
   if restarted and restarted ~= "" then
     print(cli_view.paint("  \226\134\187 restarted: " .. redact.text(restarted), "dim", view.live))
   end
+  -- THE UPDATE THIS SESSION ASKED FOR ENDS ON ONE LINE, SAID ONCE (C3, Fable 03/12): /update's install restarts
+  -- this chat, and the restarted chat says "updated from .. to .. in m:ss" (or "not updated: ..") - unless
+  -- `wa update --follow` said it first (lua/core/update_result.lua keeps the said-marker). While a line is owed and
+  -- the deploy has not written its result yet, the idle prompt asks again every few seconds (update_owed.due).
+  -- Drawn through the transcript writer, like every chat line: view:line (the same writer `print` is in this
+  -- function, :387) until the command overlay exists, then ui.say (balloon.for_view(view), set below with `ui`) - so
+  -- the line is inside the frame, redrawn on resize and kept in the scrollback, never a bare write to stdout.
+  local update_owed = { at = nil, module = dofile("lua/core/update_result.lua"),
+    write = function(text) view:line(redact.text(text)) end }
+  function update_owed.say()
+    local ok, lines = pcall(update_owed.module.say_owed, agent.session_id)
+    lines = ok and type(lines) == "table" and lines or {}
+    for _, line in ipairs(lines) do update_owed.write("  " .. line) end
+    local owed_ok, owed = pcall(update_owed.module.owed, agent.session_id)
+    update_owed.at = (owed_ok and type(owed) == "table" and #owed > 0) and (host.now() + 5) or nil
+    return #lines
+  end
+  function update_owed.due()
+    if update_owed.at and host.now() >= update_owed.at and update_owed.say() > 0 then view:prompt() end
+  end
+  update_owed.say()
 
   -- `/status` as a panel spec. One module instance for the chat, so the limits it read are reused.
   local function status_panel(opts)
@@ -1090,6 +1111,7 @@ function M.run(argv)
     while true do
       record_interrupt()
       restart_if_due()
+      update_owed.due()
       attach()
       catch_up()
       idle_refresh()
@@ -1274,6 +1296,7 @@ function M.run(argv)
   end
 
   local ui = balloon.for_view(view, { print = print, redact = redact })
+  update_owed.write = ui.say   -- the owed update line now goes through the overlay's writer too (C3)
 
   -- The id on the clipboard: OSC 52, which every terminal this CLI runs in understands and which needs no
   -- `wl-copy` beside it (the link click already copies this way). The base64 is the session's own id, so
@@ -1693,6 +1716,7 @@ function M.run(argv)
       -- returns - every sentence from lua/core/update_screen.lua, the owner `wa update` uses.
       dofile("lua/core/update_slash.lua").run({ ui = ui, session_id = agent.session_id, updater = updater,
         redact = redact, json = json })
+      update_owed.at = host.now() + 5   -- its one result line is owed to this session now
     elseif line == "/merge" then
       -- Not a node operation: the merge runs outside this process, in the worktrees. The command
       -- is the agent's brief, and it names the skill that holds the procedure.

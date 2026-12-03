@@ -216,6 +216,9 @@ if command == "update" or command == "--update" then
   -- objects on disk only: MEASURED 03/12, 6 ms to load, 68 ms for the first git show, first line ~160 ms after the
   -- process starts with origin unreachable - scripts/test-update-first-line.sh). redact and update_follow still
   -- load after the line is drawn.
+  -- THE MOMENT THE PERSON ASKED (C3): taken before anything is read, backed up or requested, and written beside the
+  -- request it leads to (lua/core/update_result.lua), so the one result line counts from here.
+  local command_started = math.floor(tonumber(host.now and host.now() or os.time()) or 0)
   local screen = dofile("lua/core/update_screen.lua")
   local updater = dofile("lua/core/update.lua")
   local early_ui, from = nil, nil
@@ -298,6 +301,10 @@ if command == "update" or command == "--update" then
     -- the ls-remote the fast path above already made); the words are update_screen's, the same /update says.
     ui:line(redact.text(screen.from_to(updater.from_to({ quick = quick, from = from }))))
     report = updater.run({ reason = "requested with `wa update`", quick = quick })
+    if report.request then
+      pcall(dofile("lua/core/update_result.lua").record, { request = report.request, started_at = command_started,
+        session_id = "", from_commit = from and from.from_commit, from_version = from and from.from_version, surface = "wa update" })
+    end
     -- THE PLAN SAID WHAT THIS INSTALL IS: a download or a build (follow.plan). It is a note now: on the
     -- screen the phase itself says `downloading` or `compiling`, from the installer's own words.
     if report.ok == true then
@@ -349,6 +356,26 @@ if command == "update" or command == "--update" then
   local log = follow.request_log({ request = report.request }) or p.deploy_out
   local taken = math.max(0, now_s() - asking_since)
   local commit = result.commit or report.commit or ""
+  -- THE ONE RESULT LINE, SAID ONCE (C3, Fable 03/12): from the person's command to the node answering on the new
+  -- build, with the share spent waiting for a running turn; a failure says what was put back. Said here OR in the
+  -- restarted chat of the session that asked - and nothing the second time. When the deploy wrote no result this
+  -- command can read, the follower's own verdict below answers, as it did before.
+  local said_line, said_why, said = nil, nil, nil
+  if not (result.unperformed or result.timed_out or result.unknown) then
+    local result_ok, module = pcall(dofile, "lua/core/update_result.lua")
+    if result_ok then said_line, said = module.once({ request = report.request, surface = "wa update" }) end
+    if result_ok and not said_line then said_why = said end
+  end
+  if said_why == "said" then
+    ui:finish("")
+    if result.state ~= "installed" then os.exit(1) end
+    return
+  end
+  if said_line then
+    ui:finish(redact.text(said_line), log)
+    if type(said) == "table" and said.verdict ~= "installed" then os.exit(1) end
+    return
+  end
   if result.state == "installed" then
     ui:finish(screen.updated(updater.version_at(report.tree, commit), commit, taken), log)
     return

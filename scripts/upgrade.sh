@@ -54,6 +54,12 @@ if [ -f "$ROOT/scripts/lib/glibc-floor.sh" ]; then
 elif [ -f "$(dirname "$0")/lib/glibc-floor.sh" ]; then
   . "$(dirname "$0")/lib/glibc-floor.sh"
 fi
+# Where this update's seconds went (scripts/lib/update-times.sh, C3): the idle wait and the moment the new build
+# answered, read back by deploy.sh into its result. Absent, nothing is recorded and the result says null.
+for update_times_lib in "$ROOT/scripts/lib/update-times.sh" "$(dirname "$0")/lib/update-times.sh"; do
+  [ -f "$update_times_lib" ] && { . "$update_times_lib"; break; }
+done
+command -v wa_update_times_idle >/dev/null 2>&1 || { wa_update_times_idle() { :; }; wa_update_times_healthy() { :; }; }
 TURN_OWNER="$(turn_owner)"
 case "$TURN_OWNER" in
   node|unknown)
@@ -997,6 +1003,13 @@ say "deploy pending: asked every running turn to pause after its current step (b
 waited=0
 FINE_TICKS=0
 IDLE_BOUND_REPORTED=0
+IDLE_WAIT_STARTED="$(date +%s)"
+# however the wait ends - idle, a refusal, the bound - its wall-clock seconds are recorded once
+record_idle_wait() {
+  [ -n "${IDLE_WAIT_STARTED:-}" ] || return 0
+  wa_update_times_idle "$INSTALL_DIR" "$(( $(date +%s) - IDLE_WAIT_STARTED ))"
+  IDLE_WAIT_STARTED=""
+}
 
 # ONE predicate from ONE snapshot. /health publishes `node_state`, derived from a single read of runs,
 # queue, subagents and workers. The four independent greps this replaces could each pass while a different
@@ -1042,7 +1055,7 @@ while :; do
     >> "${WAIT_LOG:-$INSTALL_DIR/upgrade-wait.log}" 2>/dev/null
   if [ "$polls" -gt "${WA_IDLE_MAX_POLLS:-1440}" ]; then
     say "gave up after $polls polls (WA_IDLE_MAX_POLLS); not upgrading. Trail: ${WAIT_LOG:-$INSTALL_DIR/upgrade-wait.log}"
-    exit 1
+    record_idle_wait; exit 1
   fi
   if [ -z "$state" ]; then say "the node is not answering - nothing to wait for"; break; fi
   if node_is_idle "$state"; then
@@ -1062,11 +1075,11 @@ while :; do
   esac
   if [ "$((waited - progress_at))" -ge "$IDLE_TIMEOUT" ]; then
     say "the worker has not reported progress for ${IDLE_TIMEOUT}s; not upgrading under a stalled turn"
-    exit 1
+    record_idle_wait; exit 1
   fi
   if [ "$IDLE_MAX" -gt 0 ] && [ "$waited" -ge "$IDLE_MAX" ]; then
     say "still busy after ${IDLE_MAX}s (WA_IDLE_MAX_SECONDS); not upgrading"
-    exit 1
+    record_idle_wait; exit 1
   fi
   # The waiting state's own bound. A session from this build pauses at its next step boundary and the
   # node goes idle in seconds; a session from an older binary cannot see the marker and would make this
@@ -1079,7 +1092,7 @@ while :; do
     say "no session reached a step boundary within ${DEPLOY_IDLE_BOUND}s (WA_DEPLOY_IDLE_BOUND); the deploy-pending signal is ${DEPLOY_SIGNAL}"
     if [ "${WA_DEPLOY_IDLE_BOUND_STRICT:-1}" = "1" ]; then
       say "not installing: the node, its turns and its files are untouched. A session on a binary older than lua/core/deploy_pause.lua cannot pause; finish or stop it, or raise WA_DEPLOY_IDLE_BOUND (and set WA_DEPLOY_IDLE_BOUND_STRICT=0 to wait without a bound)."
-      exit 1
+      record_idle_wait; exit 1
     fi
     say "continuing to wait without a bound (WA_DEPLOY_IDLE_BOUND_STRICT=0)"
   fi
@@ -1102,6 +1115,7 @@ while :; do
     waited=$((waited + IDLE_POLL))
   fi
 done
+record_idle_wait
 
 # --- 3. swap, restart, verify, roll back if the new one does not come up -------------------------
 # One supervisor. When a sentinel watches this node it is the one that stops and starts it: it holds the
@@ -1584,6 +1598,8 @@ if [ "$STARTED" = "1" ] && [ "$UI_OK" = "1" ] && wait_health; then
     RECORDED="$WA_NODE_PID"
   fi
   if [ -n "$LISTENER" ] && [ "$LISTENER" = "$RECORDED" ]; then
+    # THE NEW BUILD ANSWERED: the end of the seconds the result line counts (scripts/lib/update-times.sh).
+    wa_update_times_healthy "$INSTALL_DIR"
     # Record the new binary before shipping companion files. If a companion
     # copy fails, installed.txt must still name the binary actually serving.
     record_install || { say "node upgraded, but installed.txt could not be recorded"; exit 3; }
