@@ -2762,6 +2762,12 @@ pub fn run(first: Core, factory: Box<dyn Fn() -> Lua + Send + Sync>, port: u16, 
             std::process::exit(3);
         }
     };
+    // THE LOCAL TOKEN (crate::local_token): written once the port is ours and before any service or child
+    // starts, so nothing started after this point is handed it in an environment. The log names the path only.
+    match crate::local_token::install(port) {
+        Ok(path) => eprintln!("[serve] local token written to {}", path.display()),
+        Err(error) => eprintln!("[serve] local token NOT written ({error}); a client that reads it will find none"),
+    }
     // ONE execution path (operator 21/11, review r1 item 4): say it ONCE, at start, in the log - `/health`
     // repeats it on every poll - because a node that still carries the removed switch refuses every turn,
     // child, self-wake and compaction by name. The first version of this check was raised per turn only,
@@ -4425,7 +4431,8 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
                 return Ok(Some(Request {
                     method,
                     path,
-                    session,
+                    // This boot's local token is the master: Lua sees it as "" (crate::local_token).
+                    session: crate::local_token::credential_for_lua(session),
                     // Filled in by admission, from the Lua resolver: the conversation is the body's
                     // `thread` (or the session an unnamed run resumes), never the credential.
                     routing_session: String::new(),
@@ -4687,7 +4694,6 @@ fn dispatch(
             &header_of(node_headers, "x-wa-ts"),
             &header_of(node_headers, "x-wa-sig"),
         ]).into_bytes()),
-        "/sync/tick" if method == "POST" => (200, "application/json", call("wa_sync_tick", &[]).into_bytes()),
         "/sync" => (200, "application/json", call("wa_sync_status", &[]).into_bytes()),
         "/node/call" if method == "POST" => {
             // `WA_MESH=1`, or this node's own `mesh.enabled`: a call that carries a mesh envelope is

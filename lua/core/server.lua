@@ -2885,6 +2885,7 @@ end
 -- Rename this node. The name is announced on the event stream as well as returned, because
 -- every open window shows it: a rename that only the caller can see is not a rename.
 function wa_set_node_name(body, session)
+  if not require_master(session) then return json.encode({ error = "forbidden" }) end
   local decoded = {}
   pcall(function() decoded = json.decode(body) end)
   local wanted = (type(decoded) == "table" and decoded.name) or body
