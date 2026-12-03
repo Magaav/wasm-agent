@@ -1995,6 +1995,8 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     if (args.action==nil or args.action=='list') and (role=='master' or role=='admin') and not ctx.subagent then
       return mcp.summary(args.id)
     end
+    -- Creation is put + probe in one act (mcp.create): the answer says what the probe found or why not.
+    if args.action=='put' then return mcp.create(args,control) end
     return mcp.control(args,control)
   end
   if name=='services' then
