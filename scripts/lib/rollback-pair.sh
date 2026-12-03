@@ -187,19 +187,14 @@ wa_rollback_pair_keep() { # <install dir> <commit being installed> [<tree being 
   else
     rm -rf "$dir/parts" 2>/dev/null
     {
-      printf 'commit %s
-' "${have_commit:-unknown}"
-      printf 'parts_from kept:%s
-' "${have_commit:-unknown}"
-      printf 'note the install this pair was kept from had no parts record of its own commit; this one lists only what the pair holds
-'
+      printf 'commit %s\n' "${have_commit:-unknown}"
+      printf 'parts_from kept:%s\n' "${have_commit:-unknown}"
+      printf 'note the install this pair was kept from had no parts record of its own commit; this one lists only what the pair holds\n'
       for keep in $WA_SHIPPED_PROGRAMS; do
-        [ -f "$dir/$keep" ] && printf '%s install %s
-' "$(sha256sum < "$dir/$keep" | awk '{print $1}')" "$keep"
+        [ -f "$dir/$keep" ] && printf '%s install %s\n' "$(sha256sum < "$dir/$keep" | awk '{print $1}')" "$keep"
       done
       [ -z "$inputs" ] || [ ! -f "$dir/lua-core/manifest.txt" ] \
-        || printf '%s install lua-core/manifest.txt
-' "$(sha256sum < "$dir/lua-core/manifest.txt" | awk '{print $1}')"
+        || printf '%s install lua-core/manifest.txt\n' "$(sha256sum < "$dir/lua-core/manifest.txt" | awk '{print $1}')"
     } > "$dir/shipped.txt" 2>/dev/null || return 5
   fi
   {
