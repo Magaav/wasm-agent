@@ -21,6 +21,11 @@ check() { if eval "$1"; then :; else echo "FAIL $2"; fail=1; fi; }
 ID1=11111111-1111-4111-8111-111111111111
 ID2=22222222-2222-4222-8222-222222222222
 ID3=33333333-3333-4333-8333-333333333333
+ID4=44444444-4444-4444-8444-444444444444
+ID5=55555555-5555-4555-8555-555555555555
+ID6=66666666-6666-4666-8666-666666666666
+ID7=77777777-7777-4777-8777-777777777777
+HOST=$(hostname -s 2>/dev/null || uname -n)
 MISSIONS=$WORK/missions; M=$MISSIONS/m1; WT=$M/wt
 mkdir -p "$M" "$WORK/node" "$WORK/repo"
 git -C "$WORK/repo" init -q
@@ -33,8 +38,10 @@ case "\$1" in
   sessions)
     printf '%s  messages=3  settled  some other work\n' "$ID3"
     printf '%s  messages=9  settled  mission m1 in %s\n' "$ID2" "$WT" ;;
-  steer) printf '{"target":{"state":"settled","updated_at":1700000000,"run_id":"r1"}}\n' ;;
-  session) printf '%s\n' "\$*" >> "$WORK/calls"; echo "ended \$3" ;;
+  steer) [ "\$2" = "$ID4" ] && exit 3   # a session this node never ran: the measured '' lease answer
+         printf '{"target":{"state":"settled","updated_at":1700000000,"run_id":"r1"}}\n' ;;
+  session) [ \$# -ge 3 ] || { echo "usage: wa session end <id> [--reason <text>]"; exit 2; }
+           printf '%s\n' "\$*" >> "$WORK/calls"; echo "ended \$3" ;;
 esac
 EOF
 chmod +x "$WORK/wa"
@@ -79,5 +86,82 @@ out=$(MISSIONS_DIR=$MISSIONS MISSION_NODE_HOME=$WORK/node MISSION_REPO=$WORK/rep
   bash "$(dirname "$0")/mission.sh" landed change/m1 2>&1)
 check '[ ! -s "$WORK/calls" ]' "a live run's session is not ended at landing: [$(cat "$WORK/calls")]"
 check 'printf "%s" "$out" | grep -q "its sessions are not ended now"' "and the line says clean will: $out"
+
+# A FINISHED MISSION IS SETTLED, AND ITS SESSIONS END ON THE NODE THAT HOSTED THEM (Fable 03/12). Measured 03/12 in
+# mission-end.log: "mission remote-waiting-costs-no-turns landed but its run is unknown (session 6f50f9f7...: the run
+# lease answered '' ...)" - it had its done file, run.lock SESSION='' NODE='omarchy', and it ran on
+# WA=/var/tmp/wa-haiku/wa-h.sh. Each row below is a mission with a done file; only the launcher and the wa differ.
+sed -i 's/"state":"active"/"state":"settled"/' "$WORK/wa"
+dead=$(sh -c 'echo $'); while kill -0 "$dead" 2>/dev/null; do sleep 0.1; done   # a pid that has exited
+landed_row() { # <mission> <branch> -> out, rc
+  out=$(MISSIONS_DIR=$MISSIONS MISSION_NODE_HOME=$WORK/node MISSION_REPO=$WORK/repo WA_BIN=$WORK/wa \
+    bash "$(dirname "$0")/mission.sh" landed "$2" 2>&1); rc=$?
+}
+finished() { # <dir> <branch> <session> <node> [<WA=>]: done, SESSION='' with the id in err.log, a dead LAUNCHER
+  mkdir -p "$1"
+  printf "WT='%s'\nBRANCH='%s'\nNODE='%s'\n" "$1/wt" "$2" "$4" > "$1/env"
+  [ -n "${5-}" ] && printf "WA='%s'\n" "$5" >> "$1/env"
+  printf "SESSION=''\nNODE='%s'\nLAUNCHER='%s'\n" "$4" "$dead" > "$1/run.lock"
+  printf 'wa: session %s ok\n' "$3" > "$1/err.log"
+  echo 0 > "$1/done"
+}
+
+# done + dead launcher + this node's wa: ended, with the reason.
+finished "$MISSIONS/m2" change/m2 "$ID4" "$HOST"
+: > "$WORK/calls"; landed_row m2 change/m2
+calls=$(cat "$WORK/calls" 2>/dev/null)
+check '[ "$rc" -eq 0 ]' "landed m2 exits 0 (rc=$rc): $out"
+check 'printf "%s" "$calls" | grep -qx "session end $ID4 --reason mission m2 landed"' "a finished mission's session is ended with the reason although its lease answered '': [$calls] $out"
+check 'printf "%s" "$out" | grep -q "is finished"' "and the line says it was finished: $out"
+
+# done + the env's WA= (another node's wa wrapper): ended THERE, not by this node's wa.
+cat > "$WORK/wa-other" <<EOF
+#!/usr/bin/env bash
+case "\$1" in
+  sessions) printf '%s  messages=2  settled  mission m3 in %s\n' "$ID3" "$MISSIONS/m3/wt" ;;
+  steer) printf '{}\n' ;;
+  session) [ \$# -ge 3 ] || { echo "usage: wa session end <id> [--reason <text>]"; exit 2; }
+           printf '%s\n' "\$*" >> "$WORK/calls-other"; echo "ended \$3" ;;
+esac
+EOF
+chmod +x "$WORK/wa-other"
+finished "$MISSIONS/m3" change/m3 "$ID5" "$HOST" "$WORK/wa-other"
+: > "$WORK/calls"; landed_row m3 change/m3
+other=$(cat "$WORK/calls-other" 2>/dev/null)
+check 'printf "%s" "$other" | grep -qx "session end $ID5 --reason mission m3 landed"' "the session is ended by the wa it ran with: [$other] $out"
+check 'printf "%s" "$other" | grep -qx "session end $ID3 --reason mission m3 landed"' "and that node's title-matched session too: [$other]"
+check '! grep -q "$ID5" "$WORK/calls"' "this node's wa is not asked to end it: [$(cat "$WORK/calls")]"
+
+# a wa without 'session end' (an older build): nothing changed, and the line names the node and the command.
+cat > "$WORK/wa-old" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$WORK/calls-old"
+case "\$1" in
+  sessions) printf '%s  messages=2  settled  other\n' "$ID3" ;;
+  steer) printf '{}\n' ;;
+  *) echo "unknown command: \$1"; exit 2 ;;
+esac
+EOF
+chmod +x "$WORK/wa-old"
+finished "$MISSIONS/m4" change/m4 "$ID6" "$HOST" "$WORK/wa-old"
+landed_row m4 change/m4
+check '[ "$rc" -eq 0 ]' "landed m4 exits 0 (rc=$rc): $out"
+check '! grep -q "session end $ID6" "$WORK/calls-old"' "no end is sent to a wa without the verb: [$(cat "$WORK/calls-old")]"
+check 'printf "%s" "$out" | grep -q "node $HOST.s wa ($WORK/wa-old) has no .session end. verb"' "the line names the node and the wa: $out"
+check 'printf "%s" "$out" | grep -qF "run: $WORK/wa-old session end $ID6 --reason '"'"'mission m4 landed'"'"'"' "and the exact command: $out"
+# ...and a host this script cannot reach: the same, naming that node.
+finished "$MISSIONS/m6" change/m6 "$ID6" elsewhere "$WORK/wa-other"
+: > "$WORK/calls-other"; landed_row m6 change/m6
+check '[ ! -s "$WORK/calls-other" ]' "nothing is ended for a node that cannot be reached: [$(cat "$WORK/calls-other")]"
+check 'printf "%s" "$out" | grep -qF "On elsewhere run: $WORK/wa-other session end $ID6 --reason '"'"'mission m6 landed'"'"'"' "the line names that node and the command: $out"
+
+# done + a live launcher (run.pid's CLI still standing in the mission dir): left alone, and said.
+finished "$MISSIONS/m5" change/m5 "$ID7" "$HOST"
+( cd "$MISSIONS/m5" && exec sleep 30 ) & live=$!
+echo "$live" > "$MISSIONS/m5/run.pid"
+: > "$WORK/calls"; landed_row m5 change/m5
+kill "$live" 2>/dev/null; wait "$live" 2>/dev/null
+check '! grep -q "$ID7" "$WORK/calls"' "a live launcher's session is not ended: [$(cat "$WORK/calls")]"
+check 'printf "%s" "$out" | grep -q "its launcher is alive (pid $live"' "and the line says so: $out"
 
 [ "$fail" -eq 0 ] && echo "ok test-mission-clean-ends-sessions" || exit 1
