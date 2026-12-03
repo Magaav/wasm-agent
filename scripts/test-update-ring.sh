@@ -292,6 +292,7 @@ out="$(
     bash -c '
       . "'"$ROOT_DIR"'/scripts/lib/node-binaries.sh"
       . "'"$ROOT_DIR"'/scripts/lib/install-record.sh"
+      . "'"$ROOT_DIR"'/scripts/lib/commit-id.sh"
       . "'"$WORK"'/record.sh"
       fail() { echo "FAILED: $*" >&2; exit 1; }
       note() { :; }
@@ -301,7 +302,7 @@ out="$(
 )"
 [ -f "$inst_record/installed.txt" ] || fail "the record step wrote no installed.txt: $out"
 recorded="$(sed -n 's/^binary_inputs=//p' "$inst_record/installed.txt" | head -1)"
-[ "$recorded" = "$LUA_DIGEST" ] || fail "installed.txt binary_inputs=$recorded, wanted $LUA_DIGEST"
+[ "$recorded" = "$LUA_DIGEST" ] || fail "installed.txt compiled_inputs=$recorded, wanted $LUA_DIGEST"
 ok
 # ...and the record it wrote is one the next deploy can decide from: the loop closes.
 out="$(wa_node_binary_reuse "$REPO" "$LUA_ONLY" "$inst_record")"; rc=$?
