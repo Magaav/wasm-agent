@@ -29,6 +29,8 @@ if [ -z "$start" ]; then echo "FAIL health-judges: the decision block is not whe
 sed -n "${start},$((start + 40))p" "$ROOT/scripts/main-health.sh" | sed -n '1,/^fi$/p' > "$W/decide.sh"
 if ! grep -q 'went away while it ran' "$W/decide.sh"; then echo "FAIL health-judges: the extracted block is not the judgement"; exit 1; fi
 
+# The block counts reds from the verdict file's own `failed` list (main-health.sh: reds=$(jq '(.failed // []) | length' "$out")),
+# so the fixture carries that list - without it every case reads 0 reds and nothing is judged at all.
 judge() { # <result json> <out json>
   ( export result="$1" out="$2"; set -uo pipefail; . "$W/decide.sh" ) >/dev/null 2>&1
 }
@@ -36,7 +38,8 @@ make_result() { # <path> <bin>
   cat > "$1" <<JSON
 {"env":{"bin":"$2","bin_pinned":"/nonexistent/wa-fast-XXXX/bin/wa"},
  "summary":{"checks":2,"passed":1,"failed":1},
- "checks":[{"name":"row-a","status":"pass","exit":0},{"name":"row-b","status":"fail","exit":1,"first_error":"FAIL a row"}]}
+ "checks":[{"name":"row-a","status":"pass","exit":0},{"name":"row-b","status":"fail","exit":1,"first_error":"FAIL a row"}],
+ "failed":[{"row":"row-b","first_lines":["FAIL a row"]}]}
 JSON
 }
 
