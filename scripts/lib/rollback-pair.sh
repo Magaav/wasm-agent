@@ -36,12 +36,62 @@ wa_rollback_kept_record() { # <kept dir> <commit being installed>
 # what the keeper reads, and a function's own BASH_SOURCE is not this file once a caller re-wraps it.
 WA_ROLLBACK_PAIR_LIB_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
-wa_rollback_pair_keep() { # <install dir> <commit being installed> [<tree being replaced>] -> 0 kept; 2 no dir; 3 nothing to keep; 4/5 could not
-  local install="${1:-}" commit="${2:-}" tree="${3:-}" dir keep lib_dir inputs=""
+# THE PAIR IS REPLACED ONLY BY A DIFFERENT, VERIFIED, PREVIOUS INSTALL (Fable 03/12, R7 ruling 2).
+#
+# MEASURED in the avell update rehearsal 3 (run C1): an install of 4ae76504 kept the v0.1.3 pair correctly; an unasked
+# redeploy of the SAME commit then ran the keeper again, which "kept the pair this install replaces" - the install
+# itself - over the v0.1.3 pair. `wa update --rollback` then put 4ae76504 back over 4ae76504, and v0.1.3 was kept
+# nowhere in the install. Whatever asks for a redeploy (a requeue, an operator, a landing), the kept pair is the one
+# fact a rollback has, so the keeper itself refuses to replace it with:
+#   * the commit being installed (rc 6): a redeploy of the running commit replaces no previous install;
+#   * an install it cannot verify (rc 7): installed.txt names no commit, or names a sha256 that is not the bytes of wa.
+# Either way the kept pair is left exactly as it is, and WA_ROLLBACK_PAIR_WHY says why, for the caller to print.
+WA_ROLLBACK_PAIR_WHY=""
+_wa_rollback_same_commit() { # <a> <b> -> 0 when both are hex commits of 7+ and one is a prefix of the other
+  local a="${1:-}" b="${2:-}"
+  case "$a" in ''|*[!0-9a-fA-F]*) return 1 ;; esac
+  case "$b" in ''|*[!0-9a-fA-F]*) return 1 ;; esac
+  [ ${#a} -ge 7 ] && [ ${#b} -ge 7 ] || return 1
+  case "$a" in "$b"*) return 0 ;; esac
+  case "$b" in "$a"*) return 0 ;; esac
+  return 1
+}
+wa_rollback_pair_replaceable() { # <install dir> <commit being installed> -> 0 replaceable; 6 same commit; 7 not verified
+  local install="${1:?install}" commit="${2:-}" have have_sha got_sha
+  WA_ROLLBACK_PAIR_WHY=""
+  have="$(sed -n 's/^commit=//p' "$install/installed.txt" 2>/dev/null | head -1 | tr -d '[:space:]')"
+  case "$have" in
+    ''|unknown|*[!0-9a-fA-F]*)
+      WA_ROLLBACK_PAIR_WHY="the install being replaced is not verified: $install/installed.txt names no commit (${have:-no record}), so the kept pair is left as it is"
+      return 7 ;;
+  esac
+  if [ ${#have} -lt 7 ]; then
+    WA_ROLLBACK_PAIR_WHY="the install being replaced is not verified: installed.txt names '$have', not a commit, so the kept pair is left as it is"
+    return 7
+  fi
+  have_sha="$(sed -n 's/^sha256=//p' "$install/installed.txt" 2>/dev/null | head -1 | tr -d '[:space:]')"
+  if [ -n "$have_sha" ]; then
+    got_sha="$(sha256sum < "$install/wa" 2>/dev/null | awk '{print $1}')"
+    if [ "$got_sha" != "$have_sha" ]; then
+      WA_ROLLBACK_PAIR_WHY="the install being replaced is not verified: installed.txt names wa sha256 ${have_sha:0:12} but $install/wa is ${got_sha:0:12}, so the kept pair is left as it is"
+      return 7
+    fi
+  fi
+  if _wa_rollback_same_commit "$have" "$commit"; then
+    WA_ROLLBACK_PAIR_WHY="the install in place is already ${have:0:12}, the commit being installed: a redeploy of the running commit replaces no previous install, so the kept pair ($(sed -n 's/^commit=//p' "$install/rollback/installed.txt" 2>/dev/null | head -1 | cut -c1-12 | sed 's/^$/none/')) is left as it is"
+    return 6
+  fi
+  return 0
+}
+
+wa_rollback_pair_keep() { # <install dir> <commit being installed> [<tree being replaced>] -> 0 kept; 2 no dir; 3 nothing to keep; 4/5 could not; 6 same commit; 7 not verified
+  local install="${1:-}" commit="${2:-}" tree="${3:-}" dir keep lib_dir inputs="" replaceable
   [ -n "$install" ] || return 2
   [ -d "$install" ] || return 2
   # A first install has nothing to keep, and that is not an error.
   [ -f "$install/wa" ] || return 3
+  wa_rollback_pair_replaceable "$install" "$commit"; replaceable=$?
+  [ "$replaceable" = 0 ] || return "$replaceable"
   dir="$install/rollback"
   # THE BINARIES OF AN INSTALL ARE ONE LIST (03/12, rollback reaches v0.1.3 gap iii): WA_SHIPPED_PROGRAMS, owned by
   # scripts/lib/shipped-manifest.sh. MEASURED in the avell rehearsal: the pair held wa and wa-sentinel only, so a
@@ -78,6 +128,19 @@ wa_rollback_pair_keep() { # <install dir> <commit being installed> [<tree being 
       && wa_lua_tree_digest_from_manifest "$tree/manifest.txt" 2>/dev/null)" || inputs=""
     case "$inputs" in *[!0-9a-f]*) inputs="" ;; esac
     [ ${#inputs} -eq 64 ] || inputs=""
+  fi
+  # THE KEPT TREE TRAVELS WITH THE PAIR (R7, run C1). The tree being replaced lives in lua-core.prev, and the next
+  # deploy removes lua-core.prev before it swaps (scripts/deploy.sh) - so a pair whose tree is only "the one in
+  # lua-core.prev" loses it to the very next install, kept or not. A copy beside the binaries (rollback/lua-core,
+  # the first place scripts/rollback-node.sh looks) makes the pair whole on its own. Copied only when it differs.
+  if [ -n "$inputs" ] && [ "$tree" != "$dir/lua-core" ]; then
+    if [ "$( { command -v wa_lua_tree_digest_from_manifest >/dev/null 2>&1 || . "$lib_dir/lua-tree.sh"; } >/dev/null 2>&1 \
+           && wa_lua_tree_digest_from_manifest "$dir/lua-core/manifest.txt" 2>/dev/null)" != "$inputs" ]; then
+      rm -rf "$dir/.lua-core.keep.$$" 2>/dev/null
+      cp -a "$tree" "$dir/.lua-core.keep.$$" 2>/dev/null \
+        && rm -rf "$dir/lua-core" && mv "$dir/.lua-core.keep.$$" "$dir/lua-core" \
+        || { rm -rf "$dir/.lua-core.keep.$$"; return 5; }
+    fi
   fi
   {
     wa_rollback_kept_lines "$commit"

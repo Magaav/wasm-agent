@@ -2130,6 +2130,7 @@ case "${WA_VERSION_FOLDERS:-0}" in
       case "$KEPT_RC" in
         0) echo "deploy: kept the current pair for a rollback in $INSTALL_DIR/rollback (replaced_by=$COMMIT)" ;;
         3) : ;;
+        6|7) echo "deploy: kept pair untouched: ${WA_ROLLBACK_PAIR_WHY:-rc=$KEPT_RC}" ;;
         *) note "could not keep the pair the pointer replaces (rc=$KEPT_RC; --rollback will say rollback_incomplete)" ;;
       esac
     else
