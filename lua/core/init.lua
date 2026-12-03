@@ -151,16 +151,21 @@ if command == "update" or command == "--update" then
   -- MEASURED on `work`, 24/11: `wa update` printed nothing for minutes while a build ran, and 361 s into
   -- a build that died it printed nothing at all. Nobody should have to know a file path, or a second
   -- command, to learn what the install they started is doing or how it ended.
-  local check, follow_only, detach, verbose = false, false, false, false
-  for i = 2, #args do
-    local flag = tostring(args[i])
-    if flag == "--check" then check = true
-    elseif flag == "--follow" then follow_only = true
-    elseif flag == "--detach" then detach = true
-    elseif flag == "--verbose" then verbose = true end
-  end
   local remote = dofile("lua/core/remote_update.lua").cli(args)
   if remote ~= nil then os.exit(remote) end
+  -- A FLAG THIS NODE'S OWN UPDATE DOES NOT KNOW IS A REFUSAL, NOT AN UPDATE (gap 11, Fable 03/12 13:28Z).
+  --
+  -- MEASURED 03/12 on avell: the loop that read the four flags this command has ended in a bare `end`, so
+  -- every other word was dropped and the update ran anyway - `wa update --rollback` queued a deploy and
+  -- followed it to the end. The parse lives in lua/core/update_args.lua (pure, and the row that tests it is
+  -- scripts/test-update-args.lua), and it is asked here: before the screen, before any module is loaded and
+  -- before anything is read, fetched, backed up or written. A refusal costs nothing and leaves nothing.
+  local parsed = dofile("lua/core/update_args.lua").parse(args)
+  if not parsed.ok then
+    for _, line in ipairs(parsed.lines) do io.stderr:write(line .. "\n") end
+    os.exit(2)
+  end
+  local check, follow_only, detach, verbose = parsed.check, parsed.follow, parsed.detach, parsed.verbose
   -- `wa update --accept <id>`: THE DETACHED SIDE of a request this node already accepted
   -- (lua/core/remote_update.lua, M.spawn_accepted). It is the child the accepting peer call starts, so
   -- the expensive tail of a remote request - the pre-update backup (101 s measured on `work` 24/11), then
@@ -179,19 +184,46 @@ if command == "update" or command == "--update" then
     print(tostring(answered and (answered.detail or answered.error) or "the accepted request produced no answer"))
     os.exit((answered and answered.ok == true) and 0 or 1)
   end
+  -- `wa update --rollback`: put back the pair the last install replaced (gap 11, Fable 03/12 13:28Z).
+  --
+  -- One line before, one line after, and the work is scripts/rollback-node.sh's: this branch decides nothing
+  -- about how to restore a pair, it hands that script to the Sentinel (lua/core/update.lua M.rollback) and
+  -- prints what was queued and where the record will land. No screen line here: a rollback is not a search for
+  -- updates, and "checking for updates" would be a false start for an undo.
+  if parsed.rollback then
+    local answer = dofile("lua/core/update.lua").rollback({ reason = parsed.values["--reason"] })
+    if answer.ok ~= true then
+      print("not rolled back: " .. tostring(answer.message or answer.error or "the rollback did not run"))
+      if answer.observed and tostring(answer.observed) ~= "" then print("  observed: " .. tostring(answer.observed)) end
+      if answer.manual then print("  by hand, now: " .. tostring(answer.manual)) end
+      if answer.next then print("  next: " .. tostring(answer.next)) end
+      os.exit(1)
+    end
+    print(tostring(answer.message))
+    if answer.next then print(tostring(answer.next)) end
+    return
+  end
+
   -- THE SCREEN FIRST, THE MODULES AFTER (bug 4, Victor 27/11: "wa update took a really long time to output the
   -- first line. We need instantaneous"). MEASURED before this reorder on this node: `wa update --follow` put its
   -- first byte on a pipe at 585 ms, while `wa --version` answered in 6 ms - so the cost was this branch loading
   -- update.lua, redact.lua and update_follow.lua (three dofiles) BEFORE the screen existed. The line is drawn
   -- now, then the modules are read, because nothing on the first line depends on them.
   -- the ONE line and the ONE last line (mission update-is-one-line); it decides nothing, it draws
+  --
+  -- AND THE FIRST LINE NAMES WHAT THIS NODE RUNS, WITHOUT WAITING FOR THE NETWORK (C2, Fable 03/12): "from v0.1.3
+  -- (81611d2a) -> checking for updates". update.lua is loaded first for that (its from half reads installed.txt and
+  -- objects on disk only: MEASURED 03/12, 6 ms to load, 68 ms for the first git show, first line ~160 ms after the
+  -- process starts with origin unreachable - scripts/test-update-first-line.sh). redact and update_follow still
+  -- load after the line is drawn.
   local screen = dofile("lua/core/update_screen.lua")
-  local early_ui = nil
+  local updater = dofile("lua/core/update.lua")
+  local early_ui, from = nil, nil
   if not check then
     early_ui = screen.new({ verbose = verbose })
-    early_ui:phase(screen.START)
+    from = updater.from_facts({})
+    early_ui:phase(screen.from_to({ from_version = from.from_version, from_commit = from.from_commit, to_note = screen.START }))
   end
-  local updater = dofile("lua/core/update.lua")
   local redact = dofile("lua/core/redact.lua")
   local follow = dofile("lua/core/update_follow.lua")
   if check then
@@ -260,7 +292,12 @@ if command == "update" or command == "--update" then
       ui:finish(screen.current(quick.commit))
       return
     end
-    report = updater.run({ reason = "requested with `wa update`" })
+    -- FROM -> TO, BEFORE ANYTHING IS DONE (C2 a, 03/12; the bar is `mise upgrade`, which names both versions
+    -- before it works). STEP 0 measured the old screen: `checking for updates`, then nothing about a version
+    -- until the last line, and the "from" printed nowhere at all. Reads only (installed.txt, objects on disk, and
+    -- the ls-remote the fast path above already made); the words are update_screen's, the same /update says.
+    ui:line(redact.text(screen.from_to(updater.from_to({ quick = quick, from = from }))))
+    report = updater.run({ reason = "requested with `wa update`", quick = quick })
     -- THE PLAN SAID WHAT THIS INSTALL IS: a download or a build (follow.plan). It is a note now: on the
     -- screen the phase itself says `downloading` or `compiling`, from the installer's own words.
     if report.ok == true then

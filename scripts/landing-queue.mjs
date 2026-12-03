@@ -33,6 +33,10 @@
 //   node scripts/landing-queue.mjs history [--limit <n>] [--json] [--repo <dir>]
 //   node scripts/landing-queue.mjs history --proves [--limit <n>] [--json] [--repo <dir>]
 //                                       (the proof records: one line per proof, newest first)
+//   node scripts/landing-queue.mjs seat --owner orchestrator:<uuid> --hold <s> [--heartbeat <s>] [--repo <dir>]
+//                                       (HOLD a model-free owner seat while this process runs, for --hold seconds -
+//                                        required, at most 7200: land and prove accept --owner orchestrator:<uuid> as
+//                                        `seat-process` until it ends; RENEW it by starting another before then)
 //
 // Exit codes: 0 the command's own success; 75 refused (named, terminal - a refusal is never retried
 // by itself); 76 the queue or the repository could not answer.
@@ -49,6 +53,7 @@ import {
   mainWorktree, openQueue, queueDir, logRow, resolveOwner, holderOf, reclaimPass, grantNext,
   queuePosition, waitingRows, classOf, heartbeat, resolveCommit, bootId, hostName, proofOf, recordProof,
   baselineOf, recordBaseline, checkCommandKey, recoverUnpushed, writeHolder, clearHolder, gitCommonDir,
+  ORCHESTRATOR_SEAT, SEAT_BEAT_SECONDS, SEAT_HOLD_MAX, seatMalformed, claimSeat, beatSeat, endSeat,
 } from './lib/landing-queue.mjs';
 import {parseCheckLog, baselineRecord, judgeRun, describeRun} from './lib/landing-baseline.mjs';
 import {deployGate} from './lib/deploy-gate.mjs';
@@ -3223,6 +3228,52 @@ function commandLandingPaths(options) {
   process.stdout.write(list.join('\n') + '\n');
   return {exit: 0};
 }
+// `seat`: HOLD a model-free owner seat (mission model-free-seat, 03/12). The orchestrator is a Claude Code session,
+// not a wa session, and it owned landings by keeping a wa session's model turn asleep - a provider spent to say
+// "I am here", and no owner at all once the provider is out of quota. This process IS the presence: it claims
+// `orchestrator:<uuid>` in the queue's own sqlite (refused while another live process holds it), refreshes the
+// heartbeat every --heartbeat seconds (default 30), and deletes its row when it ends - on SIGINT, SIGTERM,
+// SIGHUP or after --hold seconds. --hold is REQUIRED and at most 7200 s: the process proves only that IT lives, not its
+// orchestrator, so a seat ends by itself and the orchestrator renews it by starting another. A SIGKILL leaves the row, which the owner check then reads as ended (dead pid) or
+// stale (no heartbeat), by name. It never calls a model, never reads or writes wa's memory.db.
+async function commandSeat(options) {
+  const seat = String(options.owner || '');
+  if (!seat) throw new QueueError('seat needs --owner orchestrator:<uuid> (the seat to hold)', 75, 'usage');
+  if (!ORCHESTRATOR_SEAT.test(seat)) throw seatMalformed(seat);
+  const beat = options.heartbeat === undefined ? SEAT_BEAT_SECONDS : Number(options.heartbeat);
+  if (!Number.isFinite(beat) || beat < 1) throw new QueueError(`seat: --heartbeat must be a number of seconds >= 1, not '${options.heartbeat}'`, 75, 'usage');
+  const RENEW = `a seat proves only that its own process lives, so it ends by itself: hold it for at most ${SEAT_HOLD_MAX}s and renew it by starting another seat before then`;
+  if (options.hold === undefined) throw new QueueError(`seat needs --hold <s> (1..${SEAT_HOLD_MAX}): ${RENEW}`, 75, 'usage');
+  const hold = Number(options.hold);
+  if (!Number.isFinite(hold) || hold < 1) throw new QueueError(`seat: --hold must be a number of seconds from 1 to ${SEAT_HOLD_MAX}, not '${options.hold}'; ${RENEW}`, 75, 'usage');
+  if (hold > SEAT_HOLD_MAX) throw new QueueError(`seat_hold_too_long: --hold ${hold}s is past the maximum of ${SEAT_HOLD_MAX}s; ${RENEW}. Nothing was written.`, 75, 'seat_hold_too_long');
+  const {dir, db} = open(options);
+  const holdUntil = now() + hold;
+  const claim = claimSeat(db, {seat, beat, holdUntil});
+  say(`seat ${seat} HELD by pid ${claim.pid} on ${claim.host} (boot ${claim.boot}); heartbeat every ${beat}s in ${path.join(dir, 'queue.sqlite')}; `
+    + `for ${hold}s, until ${new Date(holdUntil * 1000).toISOString()} (renew before then by starting another seat)${claim.took_over ? ` (took over a row that was ${claim.took_over})` : ''}. `
+    + `land and prove accept --owner ${seat} while it runs`);
+  return await new Promise(resolve => {
+    let ended = false;
+    const timers = [];
+    const end = (why, exit = 0) => {
+      if (ended) return;
+      ended = true;
+      timers.forEach(clearTimeout);
+      let removed = false;
+      try { removed = endSeat(db, seat, why); } catch (error) { say(`seat ${seat}: the row could not be removed (${error.message}); it reads as ended once this pid is gone`); }
+      say(`seat ${seat} ended: ${why}${removed ? '' : ' (its row was no longer this process\'s)'}`);
+      resolve({exit, seat, ended: why});
+    };
+    timers.push(setInterval(() => {
+      try { if (!beatSeat(db, seat)) end('the seat row is no longer this process\'s (taken over or removed)', 75); }
+      catch (error) { say(`seat ${seat}: a heartbeat was skipped (${error.message}); the next one retries`); }
+    }, beat * 1000));
+    timers.push(setTimeout(() => end(`its hold of ${hold}s is over`), hold * 1000));
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, () => end(`signal ${signal}`));
+  });
+}
+
 // ---- main ---------------------------------------------------------------------------------------
 async function main() {
   const [command, ...argv] = process.argv.slice(2);
@@ -3262,7 +3313,8 @@ async function main() {
   else if (command === 'baseline') result = commandBaseline(options);
   else if (command === 'history') result = commandHistory(options);
   else if (command === 'landing-paths') result = commandLandingPaths(options);
-  else throw new QueueError('usage: landing-queue.mjs status|acquire|pin|prune-pins|record|prove|submit|land|preflight|release|reconcile|withdraw|classify|baseline|history|landing-paths [options]', 75, 'usage');
+  else if (command === 'seat') result = await commandSeat(options);
+  else throw new QueueError('usage: landing-queue.mjs status|acquire|pin|prune-pins|record|prove|submit|land|preflight|release|reconcile|withdraw|classify|baseline|history|landing-paths|seat [options]', 75, 'usage');
   if (result && result.exit) process.exitCode = result.exit;
   // A preflight that ran the checks and found them red is the check's own result, not a refusal: exit 1
   // so a caller can tell it from `0 recorded` and from the named refusals (75) and lane errors (76).

@@ -239,15 +239,32 @@ for r in doc.get("releases") or []:
 
 wa_release_completeness() { # <repo> <commit> <workdir>
   local repo="$1" commit="$2" work="$3" short slug lock_tag names name asset url status rc=0 missing="" unknown=""
+  local node_tag cover="" cover_tag cover_source cover_manifest cover_note=""
   short="${commit:0:12}"
+  node_tag="node-$short"
   slug="$(wa_release_repo_slug "$repo")" || { printf 'unknown\n'; return 2; }
   if ! names="$(wa_release_node_assets "$repo" "$commit" "$work")"; then
-    printf 'unknown node-%s.manifest could not be read from %s\n' "$short" "$slug"
-    printf '%s is NOT installable by download: node-%s.manifest missing (or unreadable)\n' "$short" "$short"
-    return 1
+    # NO RELEASE OF ITS OWN IS NOT "NOT INSTALLABLE" WHEN A PUBLISHED RELEASE COVERS IT (03/12). A docs-only commit
+    # never gets node-<its sha12>: publish --ensure answers "covered" and the deploy installs the covering release.
+    # Whether one covers it is ONE question with ONE owner (scripts/lib/node-binaries.sh, wa_node_release_cover_find:
+    # the release's binary_inputs= and lua_inputs= are this commit's), asked here only when that lib is loaded
+    # (scripts/check-release-complete.sh loads it); then the COVERING release's assets are the ones a node fetches.
+    if command -v wa_node_release_cover_find >/dev/null 2>&1 && [ -n "$work" ] \
+       && cover="$(wa_node_release_cover_find "$repo" "$commit" "$work/cover" 2>/dev/null)"; then
+      read -r cover_tag cover_source cover_manifest <<<"$cover"
+      names="$(wa_release_manifest_assets "$cover_manifest")"
+      node_tag="$cover_tag"
+      cover_note=" ($cover_tag covers $short: same binary_inputs= and lua_inputs=, source_commit $cover_source)"
+      printf 'cover %s %s\n' "$cover_tag" "$cover_source"
+    else
+      [ -z "$cover" ] || printf 'nocover %s\n' "$cover"
+      printf 'unknown node-%s.manifest could not be read from %s\n' "$short" "$slug"
+      printf '%s is NOT installable by download: node-%s.manifest missing (or unreadable)\n' "$short" "$short"
+      return 1
+    fi
   fi
   for asset in $names; do
-    url="$(wa_release_asset_url "$slug" "node-$short" "$asset")"
+    url="$(wa_release_asset_url "$slug" "$node_tag" "$asset")"
     status="$(wa_release_http_status "$url")" || true
     case "$status" in
       200) printf '200 %s %s\n' "$asset" "$url" ;;
@@ -313,7 +330,7 @@ wa_release_completeness() { # <repo> <commit> <workdir>
     done <<< "$doors_lines"
   fi
   case "$rc" in
-    0) printf 'complete node-%s and %s answer 200 for every asset\n' "$short" "${lock_tag:-the components bundle}" ;;
+    0) printf 'complete %s and %s answer 200 for every asset%s\n' "$node_tag" "${lock_tag:-the components bundle}" "$cover_note" ;;
     1) printf '%s is NOT installable by download: %s missing\n' "$short" "$missing" ;;
     *) printf '%s: what this commit needs could not be asked (%s); that is not the same as installable\n' "$short" "${unknown:-an unanswerable question}" ;;
   esac
