@@ -382,6 +382,20 @@ try:
     status, payload = request(PROXY, "POST", "/login/opencode-go", {"key": OPENCODE_KEY}, {"Content-Type": "application/json"})
     ok(status == 200, "the opencode key is put back after the door rows")
 
+    # The browser rule covers every route of the proxy listener too: Origin or Sec-Fetch-Site, refused before
+    # the body is read and before any credential is used (the /anthropic* routes are in the anthropic rows).
+    for method, path, body in (("GET", "/status", None), ("GET", "/opencode-go/v1/models", None),
+                               ("POST", "/opencode-go/v1/chat/completions", {"model": "m1"}),
+                               ("DELETE", "/mcp/door", None), ("GET", "/no-such-route", None)):
+        for header, value in (("Origin", "https://evil.example"), ("Sec-Fetch-Site", "cross-site")):
+            seen.clear()
+            status, payload = request(PROXY, method, path, body, {"Content-Type": "text/plain;charset=UTF-8", header: value})
+            ok(status == 403 and json.loads(payload).get("error", {}).get("code") == "vault_door_browser" and not seen,
+               "%s %s carrying %s is refused 403 vault_door_browser, nothing sent upstream (answered %d)" % (method, path, header, status))
+    seen.clear()
+    status, _ = request(PROXY, "GET", "/opencode-go/v1/models", None, {"Sec-Fetch-Mode": "cors"})
+    ok(status == 200 and seen, "Sec-Fetch-Mode alone (node fetch sends it) is not a browser header: the route answers")
+
     # The Host rule covers every route of the proxy listener, not only /login, and runs before the 404.
     for method, path, body in (("GET", "/status", None), ("GET", "/opencode-go/v1/models", None),
                                ("POST", "/opencode-go/v1/chat/completions", {"model": "m1"}),

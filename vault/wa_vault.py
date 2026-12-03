@@ -1204,7 +1204,7 @@ class Handler(BaseHTTPRequestHandler):
 
 class ProxyHandler(Handler):
     def do_GET(self):
-        if self.foreign_host():
+        if self.foreign_host() or self.browser_request():
             return
         if self.path == "/status":
             store = read_store()
@@ -1212,14 +1212,14 @@ class ProxyHandler(Handler):
         self.proxy()
 
     def do_POST(self):
-        if self.foreign_host():
+        if self.foreign_host() or self.browser_request():
             return
         if self.path.startswith("/login/"):
             return self.login()
         self.proxy()
 
     def do_DELETE(self):
-        if self.foreign_host():
+        if self.foreign_host() or self.browser_request():
             return
         if self.path.startswith("/mcp/"):
             return self.mcp_proxy()  # an MCP client closes its session with DELETE
@@ -1241,19 +1241,28 @@ class ProxyHandler(Handler):
         self.send_error_json(403, "vault_door_host", "wa-vault's proxy answers only to its own listener's Host")
         return True
 
+    def browser_request(self):
+        """foreign_host's sibling: NO REAL CLIENT OF THE PROXY IS A BROWSER (wa's host.http, node fetch for the
+        mcp route: neither sends Origin or Sec-Fetch-Site), and a page needs no preflight to make the vault
+        spend a credential on a request the page wrote (a text/plain POST to a route). So any request carrying
+        Origin or Sec-Fetch-Site is refused on every route of this listener, before its body is read.
+        Answers True when it refused."""
+        if self.headers.get("Origin") is None and self.headers.get("Sec-Fetch-Site") is None:
+            return False
+        self.close_connection = True  # refused bodies are never read, forwarded or retained
+        self.send_error_json(403, "vault_door_browser", "wa-vault's proxy is not reachable from a browser")
+        return True
+
     def door_check(self):
-        """EVERY /login DOOR IS NOT A BROWSER'S. A web page can POST to loopback with no preflight when the body
-        is text/plain, and never sends a request without Origin or Sec-Fetch-Site. So, before a door reads
-        its body: JSON by its media type (415), and no browser header (403). The Host was checked for the
-        whole listener (foreign_host) before this. The CLI (lua/core/vault.lua over host.http) sends
-        application/json and neither browser header."""
+        """EVERY /login DOOR TAKES JSON ONLY. A web page can POST to loopback with no preflight when the body is
+        text/plain; requiring application/json forces a preflight the vault never answers. So, before a door
+        reads its body, JSON by its media type (415). The Host (foreign_host) and the browser headers
+        (browser_request) were refused for the whole listener before this. The CLI (lua/core/vault.lua over
+        host.http) sends application/json and neither browser header."""
         media = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if media != "application/json":
             self.close_connection = True
             raise VaultError(415, "vault_door_json_only", "a /login door takes Content-Type: application/json only")
-        if self.headers.get("Origin") is not None or self.headers.get("Sec-Fetch-Site") is not None:
-            self.close_connection = True
-            raise VaultError(403, "vault_door_browser", "a /login door is not reachable from a browser")
 
     def login(self):
         """The CLI's door: store a key. Never answers with a value."""
@@ -1423,12 +1432,8 @@ class ProxyHandler(Handler):
         name, rest = target
         # THE ROUTE IS NOT A BROWSER'S EITHER. The generation is small and public in /status, so a DNS-rebound page
         # could name it, have the vault call the upstream with the user's token, and READ the answer - the user's
-        # data. The Host was refused for the whole listener (foreign_host); here a request carrying Origin is
-        # refused too. (Node's fetch, the real client, sends Sec-Fetch-Mode but no Origin and no Sec-Fetch-Site:
-        # Origin alone is refused.)
-        if self.headers.get("Origin") is not None:
-            self.close_connection = True  # refused bodies are never forwarded or retained
-            return self.send_error_json(403, "vault_door_browser", "the mcp route is not reachable from a browser")
+        # data. A foreign Host and a request carrying Origin or Sec-Fetch-Site were refused for the whole listener
+        # (foreign_host, browser_request). Node's fetch, the real client, sends Sec-Fetch-Mode but neither of those.
         try:
             body = self.read_body()
         except VaultError as error:

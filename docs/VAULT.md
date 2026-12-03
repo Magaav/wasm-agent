@@ -124,14 +124,16 @@ a key. A stale/wrong instance refuses rather than becoming a different account/s
 The ordinary node door (`POST /login/opencode-go`) can place or replace the Go key and can
 never read one; removing a key stays on the operator page.
 
-**The proxy listener answers only its own Host, and a `/login` door only the CLI.** Every request on
-the proxy, on every route, must carry one `Host` equal to `127.0.0.1`, `localhost` or `[::1]` with the
+**The proxy listener answers only its own Host and never a browser, and a `/login` door only JSON.**
+Every request on the proxy, on every route, must carry one `Host` equal to `127.0.0.1`, `localhost` or `[::1]` with the
 proxy port; any other is refused `403 vault_door_host` before its body is read. A deployment that reaches
 the proxy by another name (a container's DNS name, a published port, a LAN address) lists each exact
-`host:port` in `WA_VAULT_PROXY_HOSTS` (comma-separated). Then, before any `/login/*` door reads its
-body (`opencode-go`, `anthropic-api`, `anthropic/start|finish|use`, `mcp/<name>`), `ProxyHandler.door_check`
-requires `Content-Type: application/json` (else `415 vault_door_json_only`) and refuses any request
-carrying `Origin` or `Sec-Fetch-Site` (`403 vault_door_browser`). The CLI sends JSON and neither header.
+`host:port` in `WA_VAULT_PROXY_HOSTS` (comma-separated). A request carrying `Origin` or `Sec-Fetch-Site`,
+on every route, is refused `403 vault_door_browser` before its body is read or a credential is used. Then,
+before any `/login/*` door reads its body (`opencode-go`, `anthropic-api`, `anthropic/start|finish|use`,
+`mcp/<name>`), `ProxyHandler.door_check` requires `Content-Type: application/json` (else
+`415 vault_door_json_only`). The proxy's clients (wa's `host.http`, node's fetch for `/mcp/`) send JSON
+and neither browser header.
 
 The embedded form additionally uses `/api/embed/go/{prepare,save,state,cancel}` on the
 vault admin origin. All require operator authorization, exact vault identity and a typed

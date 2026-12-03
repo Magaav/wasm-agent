@@ -207,6 +207,14 @@ def run(scratch):
        "the pasted key was stored trimmed: %r" % stored)
     ok(not carries_secret(raw.decode()), "the /login answer never carries the key")
     ok(not any(KEY in line for line in logged), "and no vault log line carries it")
+    # THE WHOLE PROXY IS NOT A BROWSER'S: a page's no-preflight text/plain POST carries Origin (and
+    # Sec-Fetch-Site), and the vault must not spend the credential on a request the page wrote.
+    for header, value in (("Origin", "https://evil.example"), ("Sec-Fetch-Site", "cross-site")):
+        before = len(messages_calls)
+        status, raw = call(vport, "POST", "/anthropic-api/v1/messages", {"model": "m", "max_tokens": 1, "messages": []},
+                           {"Content-Type": "text/plain;charset=UTF-8", header: value})
+        ok(status == 403 and json.loads(raw)["error"]["code"] == "vault_door_browser" and len(messages_calls) == before,
+           "/anthropic-api/v1/messages carrying %s is refused 403 vault_door_browser, nothing sent upstream (answered %d)" % (header, status))
 
     # ---- 3. the forward route: the key, the version, and nothing the caller sent --------------------
     before = len(messages_calls)
