@@ -295,7 +295,7 @@ out="$(
       . "'"$ROOT_DIR"'/scripts/lib/commit-id.sh"
       . "'"$WORK"'/record.sh"
       fail() { echo "FAILED: $*" >&2; exit 1; }
-      note() { :; }
+      note() { echo "NOTE: $*" >&2; }
       wa_components_record_names() { :; }
       record_installed
     ' 2>&1
