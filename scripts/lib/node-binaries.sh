@@ -1073,6 +1073,15 @@ wa_node_release_digest_search() {
   # scripts/test-cover-lua.sh part 3 measures there). The release already records the fact (`lua_inputs=`,
   # written by scripts/publish-node-binaries.sh:482 and checked by `--from` at :549), so the cover reads it
   # instead of inventing a second one; a manifest without the row cannot serve a cover (fail closed).
+  # THE LIB MISSING IS A REFUSAL, NOT "NOTHING IS PUBLISHED" (Fable 03/12). rc 8 is the one answer a deploy builds
+  # after, and reading an unloadable lua-tree.sh as rc 8 is exactly B2's silent downgrade to a source build. So an
+  # absent wa_lua_tree_digest stops the search by name with rc 2, which deploy.sh refuses (prebuilt_binary_refused)
+  # and publish-node-binaries.sh --ensure refuses (ensure_refused) - no build, no cargo.
+  if ! command -v wa_lua_tree_digest >/dev/null 2>&1; then
+    printf 'node_lua_tree_lib_missing: lua-tree.sh is not beside node-binaries.sh, so a release cannot be matched (%s has no wa_lua_tree_digest to show which Lua a release embeds); put scripts/lib/lua-tree.sh back beside it\n' \
+      "$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)/node-binaries.sh" >&2
+    return 2
+  fi
   want_lua="$(wa_lua_tree_digest "$repo" "$commit" 2>/dev/null)" || {
     printf 'node_lua_inputs_unavailable: %s has no readable Lua-tree digest, so no published release can be shown to embed its Lua\n' "${commit:-?}" >&2
     return 8
@@ -1430,3 +1439,31 @@ wa_node_shelf_note() { # <tag-or-empty> <head-sha>
   fi
   printf 'the newest published build is %s (its commit is not in this tree, so how far behind it is cannot be measured here)' "$tag"
 }
+
+# THE LUA-TREE DIGEST IS THIS FILE'S DEPENDENCY, SO THIS FILE LOADS IT (03/12). wa_node_release_digest_search asks
+# wa_lua_tree_digest (scripts/lib/lua-tree.sh) whether a covering release embeds this commit's Lua (868e698f5).
+# Leaving that load to each caller is how it broke: scripts/deploy.sh sourced lua-tree.sh only at its Lua staging
+# step, ~1700 lines AFTER the release lookup, so every deploy read node_lua_inputs_unavailable as "nothing is
+# published" and built from source - measured in the avell rehearsal, where a node with no cargo then refused
+# cargo_unavailable (scripts/test-deploy-finds-release-without-cargo.sh). lua-tree.sh guards the other direction
+# (it sources this file when wa_node_sha256 is missing); when THAT is how this file is being loaded, lua-tree.sh is
+# already on the source stack and defines its own functions next, so it is not loaded twice.
+#
+# LOADING THIS FILE MUST STILL SUCCEED WITHOUT lua-tree.sh BESIDE IT (03/12, prove of 6503f36c). Callers test the
+# source itself - `. node-binaries.sh || return 1` (scripts/lib/fast-binary.sh:80, :95, :126), `|| fail
+# node_binaries_lib_unloadable` (scripts/release-linux.sh:57) - and a plain `. missing/lua-tree.sh` as this file's
+# LAST command made the whole load return 1: scripts/test-fast-binary.mjs's fixture carries node-binaries.sh alone,
+# so fast_binary_inputs_match answered "not this tree" for a build of the same inputs. A missing lua-tree.sh is
+# not a reason to refuse every other function here; the one caller that needs the digest fails closed by name
+# (node_lua_inputs_unavailable, wa_node_release_digest_search). So: load it when it is there, and end on 0.
+if ! command -v wa_lua_tree_digest >/dev/null 2>&1; then
+  case " ${BASH_SOURCE[*]} " in
+    *"/lua-tree.sh "*) ;;
+    *)
+      wa_node_lua_tree_lib="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lua-tree.sh"
+      if [ -f "$wa_node_lua_tree_lib" ]; then . "$wa_node_lua_tree_lib"; fi
+      unset wa_node_lua_tree_lib
+      ;;
+  esac
+fi
+true

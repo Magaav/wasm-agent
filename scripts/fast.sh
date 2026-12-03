@@ -1607,6 +1607,10 @@ check deploy-proven-target bash scripts/test-deploy-proven-target.sh
 # A deploy installs main commits only - origin/main or a wa.deployRemote main - and a detached tree off every main is
 # refused by name before anything is built (30/11: red since 62c3c064b/06499e5f6 moved what the control stops at).
 check deploy-on-main bash scripts/test-deploy-on-main.sh
+# A DEPLOY WITH NO CARGO DOWNLOADS ITS TIP'S COVERING RELEASE (avell rehearsal 03/12, regression from 868e698f5):
+# the real deploy.sh, a local signed stub channel, no cargo on PATH; red when the release lookup cannot read the
+# Lua-tree digest and falls back to a build. ~12 s.
+check deploy-finds-release bash scripts/test-deploy-finds-release-without-cargo.sh
 # THE UPGRADE FROM THE LAST RELEASE (Fable 24/11): a ledger created by v0.1.1's own setup, upgraded by THIS
 # tree, must have a fresh ledger's columns and must dispatch a wake. RED on main: self_wakes missing run_id.
 WA_BIN="$bin" check ledger-upgrade bash scripts/test-ledger-upgrade.sh
