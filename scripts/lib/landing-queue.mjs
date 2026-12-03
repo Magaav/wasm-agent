@@ -399,9 +399,12 @@ const REFUSED_OWNER = [
 // heartbeat is fresh; every other case refuses BY NAME. No model, no turn, no ledger row.
 export const ORCHESTRATOR_SEAT = /^orchestrator:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 export const SEAT_BEAT_SECONDS = 30;
+// A SEAT PROCESS PROVES ONLY THAT IT LIVES, not that its orchestrator does (Fable's read of 50660fb19): an abandoned
+// seat would own landings forever. So every seat has a hold, at most two hours, and is renewed by starting another.
+export const SEAT_HOLD_MAX = 7200;
 // Four missed beats, and never under a minute: a loaded node may skip one, a stopped seat skips them all.
 export const seatStaleAfter = beat => Math.max(60, 4 * Math.max(1, Number(beat) || SEAT_BEAT_SECONDS));
-const START_SEAT = 'start one: node scripts/landing-queue.mjs seat --owner <seat> --repo <canonical> (it holds the seat while it runs)';
+const START_SEAT = 'start one: node scripts/landing-queue.mjs seat --owner <seat> --hold <s, at most 7200> --repo <canonical> (it holds the seat while it runs, until its hold ends; renew it by starting another)';
 export function seatMalformed(owner) {
   return new QueueError(`owner_orchestrator_seat_malformed: '${owner}' is not a named orchestrator seat; the shape is orchestrator:<uuid>`, 75, 'owner_orchestrator_seat_malformed');
 }
@@ -422,6 +425,12 @@ export function seatVerdict(row) {
   const cmdline = cmdlineOf(pid);
   if (cmdline !== null && !cmdline.includes(row.seat)) {
     return {live: false, age, code: 'owner_seat_ended', why: `pid ${pid} is alive but is no longer its seat process (it runs: ${cmdline.trim().slice(0, 120)})`};
+  }
+  const holdUntil = Number(row.hold_until || 0);
+  if (!holdUntil || now() > holdUntil) {
+    return {live: false, age, code: 'owner_seat_ended', why: holdUntil
+      ? `its hold ended at ${new Date(holdUntil * 1000).toISOString()} (pid ${pid} is still there; a seat is renewed by starting another)`
+      : `its row has no hold (pid ${pid}); a seat is held for --hold seconds and renewed by starting another`};
   }
   const limit = seatStaleAfter(row.beat_seconds);
   if (age > limit) return {live: false, age, code: 'owner_seat_stale', why: `its seat pid ${pid} is alive but its heartbeat is ${age}s old (limit ${limit}s)`};

@@ -27,7 +27,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const said = r => r.stdout + r.stderr;
 const children = [];
 const startSeat = async (seat, extra = []) => {
-  const child = lander(['seat', '--owner', seat, ...extra]);
+  const child = lander(['seat', '--owner', seat, '--hold', '600', ...extra]);
   children.push(child);
   await waitFor(child, /seat \S+ HELD by pid \d+/, `the seat ${seat} to be held`);
   return child;
@@ -43,8 +43,17 @@ async function seatCases() {
   const malformedSeat = q(['seat', '--owner', 'orchestrator:not-a-uuid']);
   check('...and the seat command refuses to hold it', malformedSeat.status === 75 && /owner_orchestrator_seat_malformed/.test(malformedSeat.stderr), said(malformedSeat));
 
+  // A SEAT ALWAYS ENDS BY ITSELF: --hold is required and bounded, because the process proves only that IT lives.
+  const noHold = q(['seat', '--owner', SEAT]);
+  check('a seat without --hold is refused as usage, and the refusal says to renew',
+    noHold.status === 75 && /usage: seat needs --hold/.test(noHold.stderr) && /renew/.test(noHold.stderr) && seatRows(SEAT).length === 0, said(noHold));
+  const tooLong = q(['seat', '--owner', SEAT, '--hold', '7201']);
+  check('a hold past 7200s is refused seat_hold_too_long, and nothing is written',
+    tooLong.status === 75 && /seat_hold_too_long/.test(tooLong.stderr) && /renew/.test(tooLong.stderr) && seatRows(SEAT).length === 0, said(tooLong));
+
   // A LIVE SEAT IS ACCEPTED, with its pid, boot and heartbeat as the evidence.
   const seat = await startSeat(SEAT, ['--heartbeat', '1']);
+  check('the seat line names when it ends, in UTC', /for 600s, until \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z \(renew/.test(seat.out), seat.out);
   const rows = seatRows(SEAT);
   check('the seat process wrote one row with its own pid and boot',
     rows.length === 1 && rows[0].pid === seat.pid && rows[0].boot.length > 0, JSON.stringify(rows));
@@ -116,6 +125,19 @@ async function seatCases() {
   check('...while the other seat is still accepted', /\(seat-process\)/.test(q(['acquire', '--branch', 'change/seat-two', '--owner', SEAT2, '--no-wait']).stdout));
   other.kill('SIGINT');
   await other.ended;
+
+  // A SEAT PAST ITS HOLD IS ENDED even while its process is still there (it would end on its own timer; here the row
+  // says the hold is over before the timer fires).
+  const overdue = await startSeat(SEAT);
+  const odb = new DatabaseSync(QUEUE_DB());
+  odb.prepare('UPDATE seats SET hold_until=? WHERE seat=?').run(Math.floor(Date.now() / 1000) - 1, SEAT);
+  odb.close();
+  const past = q(['acquire', '--branch', 'change/seat-past-hold', '--owner', SEAT, '--no-wait']);
+  check('a seat past its hold_until with the process alive is refused owner_seat_ended, naming the hold',
+    overdue.exitCode === null && past.status === 75 && /owner_seat_ended/.test(past.stderr) && /its hold ended at .*Z/.test(past.stderr)
+      && past.stderr.includes(`pid ${overdue.pid} is still there`), said(past));
+  overdue.kill('SIGTERM');
+  await overdue.ended;
 
   // --hold ENDS THE SEAT BY ITSELF.
   const held = lander(['seat', '--owner', SEAT, '--hold', '1']);

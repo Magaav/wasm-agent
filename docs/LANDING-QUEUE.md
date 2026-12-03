@@ -241,12 +241,15 @@ asker never learned it. The queue therefore accepts three provenances and refuse
 - `ledger-live-session`: a uuid passed as `--owner`, checked against the node's own ledger
   (`WASM_AGENT_DB`): the session must exist, must not be ended, and must have been active within 900 s.
 - `seat-process`: `--owner orchestrator:<uuid>`, held by a running
-  `node scripts/landing-queue.mjs seat --owner orchestrator:<uuid> [--hold <s>] [--heartbeat <s>]`. That process
+  `node scripts/landing-queue.mjs seat --owner orchestrator:<uuid> --hold <s> [--heartbeat <s>]`. That process
   writes its pid, boot and host into the queue's own `seats` table (`queue.sqlite`, never wa's memory.db),
-  refreshes a heartbeat every 30 s, and deletes its row on SIGINT/SIGTERM/SIGHUP or when `--hold` runs out. The
-  owner is accepted while the pid is alive on this boot, still runs the seat, and its heartbeat is at most
+  refreshes a heartbeat every 30 s, and deletes its row on SIGINT/SIGTERM/SIGHUP or when `--hold` runs out. `--hold`
+  is required and at most 7200 s (`seat_hold_too_long` past it): the process proves only that IT lives, not its
+  orchestrator, so a seat ends by itself and is renewed by starting another; the seat line names its end in UTC. The
+  owner is accepted while the pid is alive on this boot, still runs the seat, its hold has not ended, and its heartbeat is at most
   max(60, 4 x beat) s old; the evidence is `{pid, boot, host, heartbeat_seconds_ago}`. Otherwise it refuses by
-  name: `owner_seat_none` (no seat process), `owner_seat_ended` (dead pid, another boot, or a reused pid),
+  name: `owner_seat_none` (no seat process), `owner_seat_ended` (dead pid, another boot, a reused pid, or its hold
+  is over even with the process still there),
   `owner_seat_stale` (alive, not beating), `owner_orchestrator_seat_malformed`. A second `seat` for a uuid a live
   seat holds is refused `seat_held`; a row left by a killed seat is taken over, and the log says so. This is the
   orchestrator's owner without a model turn: before it, it held the wa session 41854e66 with a `sleep 3600` model
