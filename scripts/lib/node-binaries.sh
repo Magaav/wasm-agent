@@ -1073,6 +1073,15 @@ wa_node_release_digest_search() {
   # scripts/test-cover-lua.sh part 3 measures there). The release already records the fact (`lua_inputs=`,
   # written by scripts/publish-node-binaries.sh:482 and checked by `--from` at :549), so the cover reads it
   # instead of inventing a second one; a manifest without the row cannot serve a cover (fail closed).
+  # THE LIB MISSING IS A REFUSAL, NOT "NOTHING IS PUBLISHED" (Fable 03/12). rc 8 is the one answer a deploy builds
+  # after, and reading an unloadable lua-tree.sh as rc 8 is exactly B2's silent downgrade to a source build. So an
+  # absent wa_lua_tree_digest stops the search by name with rc 2, which deploy.sh refuses (prebuilt_binary_refused)
+  # and publish-node-binaries.sh --ensure refuses (ensure_refused) - no build, no cargo.
+  if ! command -v wa_lua_tree_digest >/dev/null 2>&1; then
+    printf 'node_lua_tree_lib_missing: lua-tree.sh is not beside node-binaries.sh, so a release cannot be matched (%s has no wa_lua_tree_digest to show which Lua a release embeds); put scripts/lib/lua-tree.sh back beside it\n' \
+      "$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)/node-binaries.sh" >&2
+    return 2
+  fi
   want_lua="$(wa_lua_tree_digest "$repo" "$commit" 2>/dev/null)" || {
     printf 'node_lua_inputs_unavailable: %s has no readable Lua-tree digest, so no published release can be shown to embed its Lua\n' "${commit:-?}" >&2
     return 8
