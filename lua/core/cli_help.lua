@@ -85,6 +85,9 @@ M.ACTING = {
   { verb = "call", lines = { "usage: wa call <node> <capability> [args-json]   run work on another node" } },
   { verb = "whatsapp", lines = {
     "usage: wa whatsapp archive list|cut|restore|unload|push|expire [YYYY-MM]   the index's monthly archives" } },
+  { verb = "mcp", lines = {
+    "usage: wa mcp list [--all] [--refresh] [--width <columns>]   the MCP connectors this node can use",
+    "       wa mcp add <name> <url | program [args...]> [--tools a,b] [--read a,b]   add one, probe it and turn it on" } },
   { verb = "services", lines = {
     "usage: wa services list|status|start|stop|enable|disable <name>   service components, no turn required" } },
   { verb = "eval", lines = {
