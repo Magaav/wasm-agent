@@ -29,8 +29,8 @@
 # NO TREE, NO GIT AT VERIFY TIME. `wa_shipped_manifest_verify` reads the manifest and the install only, so a node
 # with no checkout answers the same question. "Behind main" is a SEPARATE row in verify-install, and a note.
 #
-# Sourced by scripts/deploy.sh, scripts/upgrade.sh and scripts/verify-install.sh; it ships beside deploy.sh like
-# every other lib (scripts/deploy-shipped.json names scripts/lib/* as shipped).
+# Sourced by scripts/deploy.sh, scripts/upgrade.sh and scripts/verify-install.sh; it ships beside them as a declared
+# part (scripts/deploy-shipped.json files[] - the scripts/lib/* glob alone is the predicate's, and installs nothing).
 
 # The parts that live in the config directory (the runtime home), not under the install. NEVER removed by a
 # removal pass: a home is the operator's, and a skill is not a file this deploy may delete (amend 3).
@@ -94,6 +94,24 @@ wa_shipped_declared() { # <parts-tree> <node-bin>
   local parts="${1:?parts tree}" nodebin="${2:-node}"
   [ -f "$parts/scripts/deploy-shipped.json" ] || return 3
   "$nodebin" "$(dirname "${BASH_SOURCE[0]}")/shipped-set.mjs" --parts "$parts"
+}
+
+# <parts-tree> <dest> <node-bin> -> the declared parts under scripts/ copied into <dest>/scripts: a version folder's
+# scripts member. The SAME list upgrade.sh installs and a release bundle carries, never the whole scripts/ tree - that
+# held every test and bench, so a version folder was not what an install is and scripts/check-deploy-shipped.mjs
+# could not be green while deploy.sh copied it (`cp -a "$ROOT/scripts/."`, 25/11 to 03/12). Used by deploy.sh and
+# scripts/version-sequence.sh, so the two spellings of the sequence cannot copy two different sets.
+wa_shipped_copy_scripts() { # <parts-tree> <dest> <node-bin>
+  local parts="${1:?parts tree}" dest="${2:?destination}" nodebin="${3:-node}" list rel scope copied=0
+  list="$(wa_shipped_declared "$parts" "$nodebin")" \
+    || { printf 'the declared parts of %s could not be listed (scripts/deploy-shipped.json)\n' "$parts" >&2; return 1; }
+  while IFS=$'\t' read -r rel scope; do
+    case "$rel" in scripts/*) ;; *) continue ;; esac
+    mkdir -p "$dest/$(dirname "$rel")" && cp -a "$parts/$rel" "$dest/$rel" \
+      || { printf 'cannot copy %s into %s\n' "$rel" "$dest" >&2; return 1; }
+    copied=$((copied + 1))
+  done <<<"$list"
+  [ "$copied" -gt 0 ] || { printf '%s declares no scripts\n' "$parts" >&2; return 1; }
 }
 
 # <parts-tree> <node-bin> -> the declared paths that tree does not carry, one per line; exit 2 when any.
