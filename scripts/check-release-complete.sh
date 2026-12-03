@@ -22,6 +22,12 @@ set -uo pipefail
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$ROOT" || exit 2
 . "$ROOT/scripts/lib/release-completeness.sh"
+# THE COVER OWNER (03/12): a commit with no release of its own is installable when a published release covers it,
+# and "covers" is decided in one place - scripts/lib/node-binaries.sh (wa_node_release_cover_find), the same function
+# the deploy lookup and publish --ensure use. Loaded from beside this script; without it the old answer stands.
+if [ -f "$ROOT/scripts/lib/node-binaries.sh" ]; then
+  . "$ROOT/scripts/lib/node-binaries.sh" 2>/dev/null || true
+fi
 
 COMMIT=""
 JSON=0

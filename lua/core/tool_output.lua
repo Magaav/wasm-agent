@@ -14,6 +14,10 @@
 -- hardcoded its own 50,000 or 20,000 and silently disagreed with the projector.
 local json = dofile("lua/vendor/json.lua")
 local paths = dofile("lua/core/paths.lua")
+-- WHAT A RUN SCRIPT ANSWERS has one owner (mission run-never-answers-undefined): the text it printed,
+-- then its returned value, or one sentence when it did neither - never the guest's word "undefined".
+-- The run block on screen asks the same module, so the model and the reader cannot be told two things.
+local run_answer = dofile("lua/core/pure.lua")("lua/core/run_answer.lua")
 local M = {MAX_BYTES=50*1024, MAX_LINES=2000}
 -- An operator may tighten the per-result budget. The complete output is kept as an artifact
 -- either way, so a smaller view costs bytes and never data - but it can cost a *round*, and in
@@ -274,11 +278,22 @@ function M.project(name, output)
   -- `summary` is nil when the script made no tool call (only helpers such as searchTools): that script's
   -- view is lean too (17/11, session b01db30e: a searchTools-only script answered with the whole 8 KB
   -- envelope - attempts, backend, result-file paths - instead of the schema it returned).
+  -- THE GUEST'S WORD FOR "NO VALUE" IS ABSENCE IN EVERY FORM OF THIS VIEW (mission
+  -- run-never-answers-undefined), the JSON form a failed script keeps included: a result that says
+  -- `"value":"undefined"` reads as if the script had returned that word. lua/core/run_answer.lua owns
+  -- the rule; this is the one place the script's value is read, before either form is built.
+  if M.is_script(name) and type(output.value) == 'string' and output.value == run_answer.ABSENT then
+    local copy = {}
+    for key, value in pairs(output) do copy[key] = value end
+    copy.value = nil
+    output = copy
+  end
   if M.is_script(name) and output.attempts~=nil and (output.summary~=nil or output.ok~=false) then
     local full = json.encode(output)
     local lean = {}
     for key, value in pairs(output) do
-      if key~='attempts' and key~='backend' and key~='context_policy'
+      -- call_shapes is DATA for the empty answer's one `fields:` line (run_answer.attach_shapes), never a field of the view.
+      if key~='attempts' and key~='backend' and key~='context_policy' and key~='call_shapes'
           and not (key=='unexecuted' and type(value)=='table' and next(value)==nil)
           and not (key=='items' and type(value)=='table' and next(value)==nil) then lean[key]=value end
     end
@@ -286,6 +301,10 @@ function M.project(name, output)
     -- What the script returned, as what it is: an object, named `returned` (14/11: a script that did
     -- `return r` saw `value: "{\"candidates\":...}"`, a JSON string, and the next scripts read r.value from
     -- the TOOL as if every tool answered {value}).
+    -- A SCRIPT THAT RETURNED NOTHING HAS NO VALUE (mission run-never-answers-undefined): the guest sends
+    -- the completion value stringified, so "no return" arrives as the literal word `undefined`, which
+    -- lua/core/run_answer.lua reads as absence. Without this the answer's body was that word.
+    lean.value = run_answer.returned(output)
     if type(lean.value) == 'string' then
       local parsed_ok, parsed = pcall(json.decode, lean.value)
       lean.returned = parsed_ok and parsed ~= nil and parsed or lean.value
@@ -322,8 +341,11 @@ function M.project(name, output)
     -- Line 1: status, the per-call summary, where the whole result is; line 2: each call's evidence
     -- (sha256:bytes, the order of the summary). Failures keep their structured error; a result carrying
     -- anything else (printed output, a partial presentation) keeps the JSON form.
+    -- `items` IS PART OF THE ANSWER (mission run-never-answers-undefined): what the script printed is
+    -- output, and it rides in the body below (`run_answer`), so a script that only console.logs takes
+    -- this plain form instead of the whole JSON envelope it used to be sent in.
     local plain = { ok = true, status = true, summary = true, returned = true, calls = true, full_result = true, sandbox_calls = true, vars = true,
-      pending_settled = true, pending_backgrounded = true }
+      items = true, pending_settled = true, pending_backgrounded = true }
     local simple = lean.ok ~= false and lean.error == nil
     for key in pairs(lean) do if not plain[key] then simple = false end end
     -- A note that does not fit the header is not silently dropped: the result keeps the JSON form.
@@ -356,14 +378,25 @@ function M.project(name, output)
       -- After calls: and vars: - WHAT BECAME OF A HANDLE while the model was not waiting, and what this
       -- script left running (22/11). Each line is the key's own JSON, so nothing is paraphrased.
       for _, note in ipairs(notes) do header = header .. '\n' .. note end
-      local body
-      if lean.returned == nil then body = '(the script returned nothing)'
-      elseif type(lean.returned) == 'string' then body = lean.returned
-      else body = json.encode(lean.returned) end
-      local room = M.MAX_BYTES - #header - 160
-      if #body > room then
-        body = body:sub(1, room) .. '\n[cut at ' .. room .. ' of ' .. #body .. ' bytes: the whole result is tool_result({sha256:"' .. ref.sha256 .. '"})]'
+      -- THE ANSWER IS WHAT THE SCRIPT SAID (lua/core/run_answer.lua): what it printed, in the order it
+      -- printed it, then the value it returned; the sentence when it did neither. The block on screen
+      -- draws the same composition, and neither of them can answer the word "undefined".
+      local value_text
+      if lean.returned ~= nil then
+        value_text = type(lean.returned) == 'string' and lean.returned or json.encode(lean.returned)
       end
+      -- A script that said NOTHING AT ALL answers the one sentence, and when it made calls, the fields
+      -- those results carried (run_answer.shape_line) - the guess it printed nothing for is named here,
+      -- in this round. A script that said something answers what it said, in order.
+      -- THE ANSWER'S ONE BOUND, AT ITS OWNER (lua/core/run_answer.lua M.fit): what the script printed and
+      -- the value it returned are one text, cut once, printed first, with the marker and the byte count it
+      -- was. This reader only names the budget it has left after its own header lines.
+      local room = M.MAX_BYTES - #header - 160
+      local pointer = 'tool_result({sha256:"' .. ref.sha256 .. '"})'
+      local answers = run_answer.answer(output, room, pointer)
+      local body
+      if answers.printed == nil and value_text == nil then body = answers.text
+      else body = run_answer.join(answers.printed, value_text, room, pointer) end
       return header .. '\n\n' .. body
     end
     output = lean

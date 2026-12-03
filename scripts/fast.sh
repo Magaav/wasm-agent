@@ -1429,6 +1429,8 @@ WA_BIN="$bin" check binary-data-files bash scripts/test-binary-data-files.sh
 # question, the sweeper asking it, and the record naming a binary that outlives the run.
 check scratch-live bash scripts/test-fast-scratch-live.sh
 check health-judges bash scripts/test-health-judges-a-finished-run.sh
+# ONE KEY DECIDES COVER, SKIP AND INSTALL (mission embedded-key-is-one-set).
+check embedded-key bash scripts/test-embedded-key-is-one-set.sh
 WA_BIN="$bin" check tz-component bash scripts/test-tz-component.sh
 WA_BIN="$bin" check outbox-component bash scripts/test-outbox-component.sh
 if command -v node >/dev/null 2>&1; then
@@ -1497,6 +1499,10 @@ if command -v node >/dev/null 2>&1; then
   # prove merges the main a branch would land on into the branch, runs the ship check in the WORKER tree, records
   # the proof for that tree or hands a red back with its rounds; the landing then merges and pushes only.
   check landing-queue-prove node scripts/test-landing-queue-prove.mjs
+  # A MODEL-FREE OWNER SEAT (mission model-free-seat, 03/12): `landing-queue.mjs seat --owner orchestrator:<uuid>` holds
+  # the seat as a plain process; land and prove accept it while it lives, and refuse it by name once it is killed,
+  # stale, or claimed twice.
+  check landing-queue-seat node scripts/test-landing-queue-seat.mjs
   # EVERY PROOF LEAVES A RECORD (mission every-proof-leaves-a-record, 02/12): the one line a prove writes when it ends -
   # green, red, or died (written by the next reader that finds the started record with no end) - the unwritable record
   # path that changes no verdict, Fable's rule that a row this branch's own diff touches is never "already red on main",
@@ -1510,6 +1516,11 @@ if command -v node >/dev/null 2>&1; then
   # The lease a lander takes waits out another process's probe (01/12: #237's lander died on "database is locked").
   check sqlite-lease node scripts/test-sqlite-lease.mjs
 check ship-check node scripts/test-ship-check.mjs
+# WHAT A DEPLOY SHIPS, against the installers (~1.2 s, no build): fails when deploy.sh or upgrade.sh copies something
+# scripts/deploy-shipped.json does not declare, when a file they copy beside the binary is not a declared part, when
+# a part loads a lib from beside itself (rollback-node.sh -> lib/rollback-verify.sh) that is not a part - the install
+# that exited 4 on a rollback - or when Lua, Rust or an installed job names <install>/scripts/<x> that is not a part. Here, not in test.sh, so a branch adding a scripts/lib file meets it before a prove.
+check deploy-shipped node scripts/check-deploy-shipped.mjs
 check live-home-guard-test bash scripts/test-live-home-guard.sh
 check release-lane bash scripts/test-release-lane.sh
 check factory-health bash scripts/test-factory-health.sh
@@ -1527,6 +1538,7 @@ check health-line bash scripts/test-health-line.sh
 check store-lock-watch bash scripts/test-store-lock-watch.sh
 WA_BIN="$bin" check memory-setup-once bash scripts/test-memory-setup-once.sh
 check factory-artifact bash scripts/test-factory-artifact.sh
+check artifact-row-truth bash scripts/test-artifact-row-truth.sh
 check no-progress-watchdog bash scripts/test-no-progress-watchdog.sh
   # The deploy's pin directory (22/11): a pinned worktree is a whole checkout (128 MB measured) and nothing
   # removed one, so 19 of them filled the 16 G /tmp and the next install refused with `deploy_pin_failed ...
@@ -1612,6 +1624,10 @@ check deploy-proven-target bash scripts/test-deploy-proven-target.sh
 # A deploy installs main commits only - origin/main or a wa.deployRemote main - and a detached tree off every main is
 # refused by name before anything is built (30/11: red since 62c3c064b/06499e5f6 moved what the control stops at).
 check deploy-on-main bash scripts/test-deploy-on-main.sh
+# A DEPLOY WITH NO CARGO DOWNLOADS ITS TIP'S COVERING RELEASE (avell rehearsal 03/12, regression from 868e698f5):
+# the real deploy.sh, a local signed stub channel, no cargo on PATH; red when the release lookup cannot read the
+# Lua-tree digest and falls back to a build. ~12 s.
+check deploy-finds-release bash scripts/test-deploy-finds-release-without-cargo.sh
 # THE UPGRADE FROM THE LAST RELEASE (Fable 24/11): a ledger created by v0.1.1's own setup, upgraded by THIS
 # tree, must have a fresh ledger's columns and must dispatch a wake. RED on main: self_wakes missing run_id.
 WA_BIN="$bin" check ledger-upgrade bash scripts/test-ledger-upgrade.sh
@@ -1974,7 +1990,26 @@ fi
 # The deploy's retirement rule: a shipped script main deleted must not survive in the install (measured
 # 2026-11-11: the removed Node WhatsApp bridge stayed installed beside the new set).
 check deploy-prune bash scripts/test-deploy-prune.sh
+# The update-is-as-plain-as-mise-upgrade rows (03/12): the label a local source is called, one owner of the Lua tree
+# manifest, the installed rollback copy with no checkout, a tree deploy's rollback, and the header's claim.
+WA_BIN="$bin" check deploy-label bash scripts/test-deploy-label.sh
+check lua-tree-manifest bash scripts/test-lua-tree-manifest.sh
+WA_BIN="$bin" check rollback-installed bash scripts/test-rollback-installed.sh
+WA_BIN="$bin" check rollback-tree bash scripts/test-rollback-tree.sh
+# The rollback reaches the install it kept (03/12, Fable 19:42Z): an old-format kept tree proven by the keeper's
+# stamp, a stale pair replaced by the install, and every program of WA_SHIPPED_PROGRAMS in the pair. Stand-ins only.
+check rollback-kept-tree bash scripts/test-rollback-kept-tree.sh
+check update-header-truth bash scripts/test-update-header-truth.sh
+# C2 a/c (03/12): both drive the built wa itself (`wa update`, `wa update --check`) against a scratch node and a local bare
+# origin; measured 2.1 s and 0.6 s alone, so they run here, not only in the full suite (Fable 17:20Z: no "exists, never run").
+WA_BIN="$bin" check update-from-to bash scripts/test-update-from-to.sh
+WA_BIN="$bin" check update-check-reaps bash scripts/test-update-check-reaps.sh
 check prune-kept-binaries bash scripts/test-prune-kept-binaries.sh
+# THE COVER: a docs-only tip past a published release is installed from that release, not built (03/12). The row
+# was full-gate only, and it sat red on main from 868e698f5 to ff3251519 ("a docs-only commit with only an older
+# commit's release published: expected status 0, got 8") with nobody's fast path seeing it - the avell case for
+# its first update. Stub channel, fixture repository, no network, no cargo: 235 checks, ~10 s measured (03/12).
+check deploy-node-binaries bash scripts/test-deploy-node-binaries.sh
 # The per-row watchdog (item 6 of the node-ops round): a hung row is NAMED and its whole process group
 # dies with it. Measured 18/11 on avell: a row whose fixture forked a long sleep child outlived the row
 # every time, because the bare timeout ends only the process it was given. Seconds, scratch home, no node.
