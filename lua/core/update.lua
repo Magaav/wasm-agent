@@ -8,8 +8,15 @@
 -- performs it when the node is idle.
 --
 -- The request is a *deploy*, not an `upgrade --binary`, and that distinction is the whole of it: an
--- upgrade installs the node and the UI, while a deploy builds, runs the full test suite, and installs
--- the node, the UI, the sentinel, the scripts and the job templates, recording a commit it verified.
+-- upgrade installs the node and the UI, while a deploy installs the node, the UI, the sentinel, the scripts
+-- and the job templates as ONE commit, and records that commit. What a deploy does to the bytes (read from
+-- scripts/deploy.sh, 03/12): it takes a published build of this commit when one is accepted, or compiles it
+-- (`cargo build --release --offline`); it stages the Lua tree and the pinned components; and before it goes
+-- near the running node it PROVES THE CANDIDATE ALIVE, which is not a test suite - the embedded-runtime check
+-- (scripts/check-embedded-runtime.lua, skipped when the shipping build's receipt already proved these bytes),
+-- the staged-component proof, and `wa serve` on a scratch port and scratch home that must answer `/health`
+-- and `/` within ~10 s (`wa_phase proving`). deploy.sh and upgrade.sh run no scripts/test*, no fast.sh and no
+-- gate: the factory proves a commit before it lands, the node only proves the bytes start and answer.
 -- `/update` used to write the upgrade form, and that left a mixed install behind - measured: a new
 -- binary with the scripts of an older install, one of them (`deploy.sh`) ten lines behind the tree,
 -- and a record whose commit was only a hint (`source_provenance=unverified-binary`).
@@ -219,8 +226,8 @@ M.same_commit = same_commit
 -- IS THIS NODE ALREADY WHAT AN UPDATE WOULD INSTALL? (the mission's budget 8: "already up to date", the
 -- whole command under 1 s and ONE request - no git fetch, no sentinel round trip).
 --
--- MEASURED 25/11 with the old path: `wa update` on a tree node queued a full deploy - build, the whole test
--- suite, the swap - even when the tree WAS the installed commit, and it paid a git fetch and a sentinel
+-- MEASURED 25/11 with the old path: `wa update` on a tree node queued a full deploy - build, the scratch-port
+-- liveness proof, the swap - even when the tree WAS the installed commit, and it paid a git fetch and a sentinel
 -- `preflight` before it could say anything (1.2-1.6 s to the first line on a fixture with no network).
 --
 -- THREE FACTS HAVE TO AGREE, and anything less is UNKNOWN - never "already up to date":
@@ -481,7 +488,7 @@ function M.verdict(facts, options)
     commit = facts.tree_commit or facts.installed_commit,
     dirty = 0,
     message = "queued: the sentinel will deploy this tree through the gate once the node is idle - " ..
-              "build, the full test suite, then the node, UI, sentinel and scripts. This is not done yet.",
+              "fetch or build, a liveness proof on a scratch port, then the node, UI, sentinel and scripts. This is not done yet.",
     observed = "the tree is at " .. tostring(facts.tree_commit) .. " with nothing uncommitted; " ..
                "the install records " .. tostring(facts.installed_commit) .. "; " ..
                (facts.sentinel_pid
