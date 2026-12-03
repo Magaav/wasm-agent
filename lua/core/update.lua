@@ -266,6 +266,17 @@ function M.up_to_date(options)
 end
 
 
+-- WHICH BRANCH THE RUNTIME TREE IS ON PURPOSE: the one it TRACKS (its upstream, `main` for origin/main), never
+-- its folder name. The folder rule ("wasm-agent" means main, any other folder names its own branch) refused avell
+-- as installed (03/12 rehearsal): its runtime tree is /home/victor/wasm-agent/checkout, on main, so every
+-- `wa update` asked for a branch called `checkout` and stopped at runtime_branch_mismatch. A tree with no
+-- upstream is held to `main`, the only branch a deploy installs.
+function M.tracked_branch(tree)
+  local upstream = trim(git(slashes(tree), "rev-parse --symbolic-full-name " .. quote("@{upstream}")) or "")
+  local name = upstream:match("^refs/remotes/[^/]+/(.+)$") or upstream:match("^refs/heads/(.+)$")
+  return (name and name ~= "") and name or "main"
+end
+
 -- Bring the node-owned worktree to the source the deploy gate will build. `/update` used to queue
 -- a deploy from whichever branch happened to be checked out; the gate then refused it after the
 -- user had already been told it was queued. Only an explicit `/update` runs this, and only on a
@@ -276,10 +287,18 @@ function M.sync_source(tree, expected_branch)
   local branch = trim(git(tree, "branch --show-current") or "")
   if branch == "" then return { ok=false, error="detached_runtime_tree", observed="the runtime worktree has no checked-out branch" } end
   if expected_branch and branch ~= expected_branch then
-    local switched = shell("git -C " .. quote(tree) .. " switch --quiet " .. quote(expected_branch) .. " 2>&1")
+    -- REFUSE, NEVER GUESS (Fable 03/12): `--no-guess` so an update never CREATES a local branch out of a remote one
+    -- and moves the tree onto it. Only a local lane that already exists is switched to; anything else is refused by
+    -- name, with the tree's HEAD and branch exactly as they were.
+    local switched = shell("git -C " .. quote(tree) .. " switch --quiet --no-guess " .. quote(expected_branch) .. " 2>&1")
     if not switched or switched.code ~= 0 then
-      return { ok=false, error="runtime_branch_mismatch", observed="expected branch " .. expected_branch .. "; current branch " .. branch ..
-        (switched and trim(switched.stdout .. " " .. switched.stderr) or "") }
+      local upstream = trim(git(tree, "rev-parse --abbrev-ref " .. quote("@{upstream}")) or "")
+      return { ok=false, error="runtime_branch_mismatch", branch=branch, expected=expected_branch,
+        observed="this tree is on " .. branch .. ", which " ..
+          (upstream ~= "" and ("tracks " .. upstream) or "tracks no remote branch") ..
+          "; wa update installs " .. expected_branch .. " and will not move your branch: git switch " .. expected_branch ..
+          " (or point the node at a tree on " .. expected_branch .. ")",
+        git=switched and trim(tostring(switched.stdout or "") .. " " .. tostring(switched.stderr or "")) or nil }
     end
     branch = expected_branch
   end
@@ -1041,12 +1060,12 @@ function M.run(options)
   local blocked = M.preconditions(facts)
   if blocked then return decorate(blocked, facts) end
   if facts.tree and (facts.dirty or 0) == 0 and not options.skip_source_sync then
-    local name = facts.tree:match("([^/]+)$") or ""
-    local expected = name == "wasm-agent" and "main" or name
-    local synced = M.sync_source(facts.tree, expected)
+    local synced = M.sync_source(facts.tree, M.tracked_branch(facts.tree))
     if not synced.ok then
       local reason = synced.error == "runtime_branch_not_integrated"
         and "integrate this worktree's commits into main, then ask again"
+        or synced.error == "runtime_branch_mismatch" and synced.expected
+        and ("git switch " .. synced.expected .. " in " .. facts.tree .. " (or point the node at a tree on " .. synced.expected .. "), then ask again")
         or "repair the runtime worktree or its origin/main connection, then ask again"
       return {
         ok=false, status="source_sync_failed", error=synced.error,
