@@ -151,16 +151,21 @@ if command == "update" or command == "--update" then
   -- MEASURED on `work`, 24/11: `wa update` printed nothing for minutes while a build ran, and 361 s into
   -- a build that died it printed nothing at all. Nobody should have to know a file path, or a second
   -- command, to learn what the install they started is doing or how it ended.
-  local check, follow_only, detach, verbose = false, false, false, false
-  for i = 2, #args do
-    local flag = tostring(args[i])
-    if flag == "--check" then check = true
-    elseif flag == "--follow" then follow_only = true
-    elseif flag == "--detach" then detach = true
-    elseif flag == "--verbose" then verbose = true end
-  end
   local remote = dofile("lua/core/remote_update.lua").cli(args)
   if remote ~= nil then os.exit(remote) end
+  -- A FLAG THIS NODE'S OWN UPDATE DOES NOT KNOW IS A REFUSAL, NOT AN UPDATE (gap 11, Fable 03/12 13:28Z).
+  --
+  -- MEASURED 03/12 on avell: the loop that read the four flags this command has ended in a bare `end`, so
+  -- every other word was dropped and the update ran anyway - `wa update --rollback` queued a deploy and
+  -- followed it to the end. The parse lives in lua/core/update_args.lua (pure, and the row that tests it is
+  -- scripts/test-update-args.lua), and it is asked here: before the screen, before any module is loaded and
+  -- before anything is read, fetched, backed up or written. A refusal costs nothing and leaves nothing.
+  local parsed = dofile("lua/core/update_args.lua").parse(args)
+  if not parsed.ok then
+    for _, line in ipairs(parsed.lines) do io.stderr:write(line .. "\n") end
+    os.exit(2)
+  end
+  local check, follow_only, detach, verbose = parsed.check, parsed.follow, parsed.detach, parsed.verbose
   -- `wa update --accept <id>`: THE DETACHED SIDE of a request this node already accepted
   -- (lua/core/remote_update.lua, M.spawn_accepted). It is the child the accepting peer call starts, so
   -- the expensive tail of a remote request - the pre-update backup (101 s measured on `work` 24/11), then
