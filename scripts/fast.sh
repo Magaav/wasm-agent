@@ -1973,6 +1973,20 @@ fi
 # The deploy's retirement rule: a shipped script main deleted must not survive in the install (measured
 # 2026-11-11: the removed Node WhatsApp bridge stayed installed beside the new set).
 check deploy-prune bash scripts/test-deploy-prune.sh
+# The update-is-as-plain-as-mise-upgrade rows (03/12): the label a local source is called, one owner of the Lua tree
+# manifest, the installed rollback copy with no checkout, a tree deploy's rollback, and the header's claim.
+WA_BIN="$bin" check deploy-label bash scripts/test-deploy-label.sh
+check lua-tree-manifest bash scripts/test-lua-tree-manifest.sh
+WA_BIN="$bin" check rollback-installed bash scripts/test-rollback-installed.sh
+WA_BIN="$bin" check rollback-tree bash scripts/test-rollback-tree.sh
+# The rollback reaches the install it kept (03/12, Fable 19:42Z): an old-format kept tree proven by the keeper's
+# stamp, a stale pair replaced by the install, and every program of WA_SHIPPED_PROGRAMS in the pair. Stand-ins only.
+check rollback-kept-tree bash scripts/test-rollback-kept-tree.sh
+check update-header-truth bash scripts/test-update-header-truth.sh
+# C2 a/c (03/12): both drive the built wa itself (`wa update`, `wa update --check`) against a scratch node and a local bare
+# origin; measured 2.1 s and 0.6 s alone, so they run here, not only in the full suite (Fable 17:20Z: no "exists, never run").
+WA_BIN="$bin" check update-from-to bash scripts/test-update-from-to.sh
+WA_BIN="$bin" check update-check-reaps bash scripts/test-update-check-reaps.sh
 check prune-kept-binaries bash scripts/test-prune-kept-binaries.sh
 # THE COVER: a docs-only tip past a published release is installed from that release, not built (03/12). The row
 # was full-gate only, and it sat red on main from 868e698f5 to ff3251519 ("a docs-only commit with only an older
