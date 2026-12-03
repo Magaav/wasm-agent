@@ -128,6 +128,27 @@ function startHealth({canonical, say}) {
   } catch (error) { say(`health not started: ${error.message}`); }
 }
 
+// A MISSION THAT LANDS LEAVES NOTHING BEHIND (R3, Fable 03/12). Measured on avell 03/12: the session of a mission
+// that had landed (7a5d6ea2) kept a repeating wake the node fired 56 times in 22 hours - a landing never reached
+// `mission.sh clean`, the one verb that ended its sessions. Beside the train like the health run, never on it: after the
+// push and the readback, `mission.sh landed <branch>` ends the sessions of the mission whose env names this branch,
+// once the node says they are settled. Detached, so nothing here waits on it or can turn a landing into a refusal; the
+// fixtures and WA_LANDING_MISSION_END=0 skip it (a fixture's branches must never reach a real mission directory).
+function startMissionEnd({canonical, branch, say}) {
+  if (process.env.WA_LANDING_FIXTURE === '1' || process.env.WA_LANDING_MISSION_END === '0') return;
+  const script = path.join(canonical, 'scripts', 'mission.sh');
+  if (!fs.existsSync(script)) return;
+  try {
+    const dir = path.join(gitOk(canonical, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim(), 'wa-factory');
+    fs.mkdirSync(dir, {recursive: true});
+    const log = fs.openSync(path.join(dir, 'mission-end.log'), 'a');
+    const child = spawn('nice', ['-n', '19', 'bash', script, 'landed', branch], {cwd: canonical, detached: true, stdio: ['ignore', log, log]});
+    child.unref();
+    fs.closeSync(log);
+    say(`mission sessions of ${branch} are ended beside the train once settled (pid ${child.pid}; <git dir>/wa-factory/mission-end.log)`);
+  } catch (error) { say(`mission sessions of ${branch} not ended: ${error.message}`); }
+}
+
 // One line an operator reads: every target's own verdict, never an aggregate that hides one of them.
 const describeRelease = release => `${release.state} (${
   RELEASE_TARGETS.map(target => `${target}=${(release.targets && release.targets[target] || {}).state || 'unknown'}`).join(', ')
@@ -2866,6 +2887,9 @@ async function commandLand(options) {
     finish('landed', `${options.branch} landed at ${merged.slice(0, 12)} in ${now() - acquired.row.created_at}s (${rerun ? 'retested' : 'no retest'}; upstream ${delta.retest.why})`,
       {result: JSON.stringify({merged, upstream, rerun, delta: delta.counts})});
     startHealth({canonical, say: line => say(`#${id} ${line}`)});
+    for (const landed of [options.branch, ...train.map(t => t.branch)]) {
+      startMissionEnd({canonical, branch: landed, say: line => say(`#${id} ${line}`)});
+    }
     return {id, granted: true, merged, pushed: true, rerun};
   } catch (error) {
     // An error that is not already a terminal state leaves the claim abandoned, never silently held.

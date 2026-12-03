@@ -9,7 +9,9 @@
 #   scripts/mission.sh prove  <name>                 # THE WORKER IS THE PROVER: merge origin/main into the mission's
 #                                                    # branch, run its ship check in its own tree at low priority,
 #                                                    # and record the proof (green) or hand back the rows (red)
-#   scripts/mission.sh clean  <name> [--force]       # drop the worktree, keep the evidence
+#   scripts/mission.sh clean  <name> [--force]       # drop the worktree, keep the evidence, end its sessions
+#   scripts/mission.sh landed <branch>               # the landing queue's door: end the sessions of the mission
+#                                                    # whose branch landed, once the node says they are settled
 #   scripts/mission.sh amend  <name> <file|->        # append a change to brief.md AND deliver it to the worker
 #                                                    # running now, at its next context boundary
 #
@@ -1692,6 +1694,49 @@ cmd_prove() {
 
 
 # ---------------------------------------------------------------- clean
+# A MISSION THAT ENDS LEAVES NOTHING BEHIND (R3, Fable 03/12). Measured on avell 03/12: the session of a mission that
+# had LANDED (7a5d6ea2) kept a repeating wake the node fired 56 times in 22 hours - landing does not reach clean, so
+# nothing ended it. One function ends EVERY session the node lists for a mission (MR_IDS from mission_run: run.lock's
+# and the title matches) by name, `wa session end <id> --reason "mission <name> <why>"`: their pending wakes are
+# cancelled in that act and none written later fires (lua/core/selfloop.lua end_session). Callers: clean (after its
+# own released check) and `landed` (the landing queue, beside the train). A session the node will not end is said,
+# not hidden. Reads MR_IDS as mission_run left it.
+end_mission_sessions() { # <name> [<why>]
+  local wa sid why=${2:-cleaned}
+  wa=$(wa_bin)
+  for sid in $MR_IDS; do
+    session_id_ok "$sid" || continue
+    if [ -n "$wa" ] && "$wa" session end "$sid" --reason "mission $1 $why" >/dev/null; then
+      say "ended session $sid (mission $1 $why): its wakes are cancelled"
+    else
+      say "the node did not end session $sid: end it by hand (wa session end $sid) or its wakes keep firing until the node's one-day bound"
+    fi
+  done
+}
+
+# `landed <branch>`: the landing queue's door (scripts/landing-queue.mjs, after the push and its readback). A landing
+# does not clean a mission, so the mission whose env names this branch has its sessions ended here - only when the node
+# says every one of them is settled (the same released verdict clean asks for): a worker still running is never ended
+# under its own turn, and its clean ends it later.
+cmd_landed() {
+  local branch=${1-} M name found=0
+  [ -n "$branch" ] || die "usage: mission.sh landed <branch>"
+  for M in "$MISSIONS"/*/; do
+    M=${M%/}
+    [ -f "$M/env" ] || continue
+    [ "$(sed -n "s/^BRANCH='\(.*\)'$/\1/p" "$M/env")" = "$branch" ] || continue
+    found=1; name=$(basename "$M")
+    mission_run "$M"
+    if [ "$MR_VERDICT" = released ]; then
+      end_mission_sessions "$name" "landed"
+    else
+      say "mission $name landed but its run is $MR_VERDICT ($MR_WHY): its sessions are not ended now; 'mission.sh clean $name' ends them"
+    fi
+  done
+  [ "$found" -eq 1 ] || say "no mission records branch $branch: no session to end"
+  return 0
+}
+
 cmd_clean() {
   local name=${1-} force=no
   [ -n "$name" ] || die "usage: mission.sh clean <name> [--force]"
@@ -1732,21 +1777,8 @@ cmd_clean() {
     say "no worktree at ${wt:-$M/wt} (already clean)"
   fi
   release_lock "$M" clean "$MR_WHY"
-  # A MISSION THAT ENDS LEAVES NOTHING BEHIND (R3, Fable 03/12). Measured on avell 03/12: the session of an ended
-  # mission (7a5d6ea2) kept a repeating wake the node fired 56 times in 22 hours. Clean is the one verb that retires a
-  # mission, so it ends EVERY session the node lists for it (the recorded one and the title matches mission_run read)
-  # by name: their pending wakes are cancelled in this act, and none written later fires (lua/core/selfloop.lua
-  # end_session). A session the node will not end is said, not hidden; the clean itself has already happened.
-  local wa sid
-  wa=$(wa_bin)
-  for sid in $MR_IDS; do
-    session_id_ok "$sid" || continue
-    if [ -n "$wa" ] && "$wa" session end "$sid" --reason "mission $name cleaned"; then
-      :
-    else
-      say "the node did not end session $sid: end it by hand (wa session end $sid) or its wakes keep firing until the node's one-day bound"
-    fi
-  done
+  # A MISSION THAT ENDS LEAVES NOTHING BEHIND (R3, Fable 03/12): clean ends every session of the mission by name.
+  end_mission_sessions "$name"
   rm -f "$M/run.sh" "$M/run.pid" "$M/launch.pid" "$M/amend-run.sh"
   # start.flock is NOT removed: this clean HOLDS that lock (fd 9 above), and deleting the file it holds leaves
   # the next start locking a different inode - no exclusion at all. The file may stay; the lock is the kernel's,
@@ -1763,6 +1795,7 @@ case ${1-} in
   verify) shift; cmd_verify "$@" ;;
   prove) shift; cmd_prove "$@" ;;
   clean) shift; cmd_clean "$@" ;;
+  landed) shift; cmd_landed "$@" ;;
   amend) shift; cmd_amend "$@" ;;
   ''|-h|--help|help) usage ;;
   *) usage >&2; die "unknown command: $1" ;;

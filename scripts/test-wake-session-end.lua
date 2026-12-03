@@ -121,6 +121,27 @@ eq(row("handle:op-late").last_error, "session ended: ended by name", "named as e
 eq(selfloop.release(named).released, true, "a release opens the session again")
 eq(selfloop.hold(named), nil, "with no hold left")
 
+-- ---- 4b. an end by name does not outlive a person coming back; a park does ---------------------------------------
+local back, back_ctx = new_session("wake-end-back")
+selfloop.end_session(back, { why = "mission landed" })
+-- A late settled call with no opener: still never fires.
+selfloop.schedule_settled("op-nobody", "master", back, "a pending call settled", "nobody came back")
+local back_before = #dispatched
+selfloop.tick({ now = T0 + 200, dispatch = fake_dispatch })
+eq(#dispatched, back_before, "end by name, late settled call, no opener: nothing fires")
+eq(row("handle:op-nobody").status, "cancelled", "and the late wake is retired")
+-- A person comes back: the open lifts the end hold, and what the session schedules fires.
+dofile("lua/core/agent.lua").new(back, function() end, "master", "master", "")
+eq(selfloop.hold(back), nil, "the reopen lifts the end hold")
+local again = selfloop.schedule({ in_seconds = 10, reason = "back at work" }, back_ctx).wake
+selfloop.tick({ now = T0 + 300, dispatch = fake_dispatch })
+eq(dispatched[#dispatched], again.id, "end by name, reopen, schedule: it fires")
+-- A park is the operator's word: a reopen does not lift it.
+local parked, parked_ctx = new_session("wake-end-parked")
+selfloop.park(parked, "master", "operator stop", { now = T0 })
+dofile("lua/core/agent.lua").new(parked, function() end, "master", "master", "")
+eq(selfloop.hold(parked).kind, "park", "a reopen does not lift a park")
+
 -- ---- 5. the session crossed the bound between the claim and the turn -----------------------------------------
 local racing, racing_ctx = new_session("wake-end-race")
 local rep = selfloop.schedule({ in_seconds = 5, every_seconds = 300, reason = "race" }, racing_ctx).wake
