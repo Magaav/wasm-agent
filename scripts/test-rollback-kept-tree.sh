@@ -165,6 +165,25 @@ OUT3="$(bash "$INS3/scripts/rollback-node.sh" --install "$INS3" --no-restart 2>&
 check '[ "$RC3" = 3 ] && printf "%s" "$OUT3" | grep -q rollback_lua_tree_missing' "(i) a kept stamp no tree matches answered rc=$RC3, not rollback_lua_tree_missing"
 check 'grep -q "$NEWER" "$INS3/wa"' "(i) the refused rollback replaced the binary anyway"
 
+# ---- a kept.txt that cannot be written is NOT a kept pair (Fable 20:10Z) --------------------------------
+# The pair is already the install (every cmp matches, nothing to copy); only the record cannot be written. The
+# keeper must say rc 5, and upgrade.sh's block must name it, never "kept the pair".
+INS5="$WORK/install5"
+mkdir -p "$INS5"
+for p in $PROGRAMS; do program "$INS5/$p" "$p" "$INSTALLED"; done
+printf 'commit=%s\n' "$INSTALLED" > "$INS5/installed.txt"
+old_format_tree "$INS5/lua-core" ro
+( . "$ROOT_DIR/scripts/lib/rollback-pair.sh" && wa_rollback_pair_keep "$INS5" "$NEWER" ) >/dev/null 2>&1
+chmod 444 "$INS5/rollback/kept.txt"; chmod 555 "$INS5/rollback"
+( . "$ROOT_DIR/scripts/lib/rollback-pair.sh" && wa_rollback_pair_keep "$INS5" "$NEWER" ) >/dev/null 2>&1; RC5=$?
+OUT5="$(env INSTALL_DIR="$INS5" ROOT="$WORK/none" WA_ROLLBACK_PAIR_LIB="$ROOT_DIR/scripts/lib/rollback-pair.sh" SOURCE_COMMIT="$NEWER" \
+  bash -c 'say() { echo "upgrade: $*"; }; TARGET_DIR="$INSTALL_DIR"; . "$1"' _ "$BLOCK" 2>&1)"
+chmod 755 "$INS5/rollback"; chmod 644 "$INS5/rollback/kept.txt"
+printf '%s\n' "$OUT5" | sed 's/^/  read-only keep | /'
+check '[ "$RC5" = 5 ]' "a read-only rollback dir (kept.txt unwritable) answered rc=$RC5, wanted 5"
+check 'printf "%s" "$OUT5" | grep -q "could not keep the pair this install replaces (rc=5)"' "upgrade.sh did not name the unkept pair: $OUT5"
+check '! printf "%s" "$OUT5" | grep -q "kept the pair this install replaces in"' "upgrade.sh said the pair was kept when kept.txt could not be written"
+
 if [ "$failed" -gt 0 ]; then
   echo "FAIL test-rollback-kept-tree: $failed of $((checks + failed)) checks failed" >&2
   exit 1

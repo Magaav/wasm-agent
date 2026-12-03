@@ -70,6 +70,6 @@ wa_rollback_pair_keep() { # <install dir> <commit being installed> [<tree being 
     printf 'kept_utc=%s\nreplaced_by=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${commit:-unknown}"
     printf 'programs=%s\n' "$(for keep in $WA_SHIPPED_PROGRAMS; do [ -f "$dir/$keep" ] && printf '%s ' "$keep"; done | sed 's/ $//')"
     [ -z "$inputs" ] || printf 'lua_tree=%s\nlua_inputs=%s\n' "$(basename "$tree")" "$inputs"
-  } > "$dir/kept.txt" 2>/dev/null || true
+  } > "$dir/kept.txt" 2>/dev/null || return 5  # a pair with no record of what it is was not kept (Fable 20:10Z)
   return 0
 }
