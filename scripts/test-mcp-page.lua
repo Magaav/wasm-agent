@@ -1,15 +1,15 @@
--- The /mcp page grants 'read' only with a signed-in session (security read of C3, 03/12).
+-- The /mcp page cannot grant 'read', with any session (Fable's read of C3, 03/12).
 --
--- An empty X-WA-Session resolves to the local default master (lua/core/users.lua M.resolve) for ANY local process,
--- curl included, and the local web window runs on that default (ui/app.js reads "wa-session" and nothing stores one).
--- So server.lua's wa_mcp marks its ctx a person (mcp.is_person) only for a non-empty session that resolved to a real
--- user session. What this row pins:
---   1. an empty session cannot grant read: refused with mcp_read_needs_user_door, and the page's sentence names why and
---      the two doors that can (the chat and the terminal); the registry is unchanged;
---   2. a real signed-in session can, and its row is recorded as a person's;
---   3. an empty-session put without read is accepted and recorded unmarked (created_by=model, the lowest).
+-- A session proves no person yet: an empty X-WA-Session resolves to the local default master (lua/core/users.lua
+-- M.resolve) for ANY local process, and POST /login mints a master session from a bare user id. So server.lua's
+-- wa_mcp gives its ctx no person mark (mcp.is_person). What this row pins:
+--   1. an empty session cannot grant read: refused with mcp_read_needs_user_door, the page's sentence names the two
+--      doors that can (the chat and the terminal), and the registry is unchanged;
+--   2. a real user session (users.login) cannot either: the same sentence, the registry unchanged;
+--   3. a put without read is accepted and recorded unmarked (created_by=model, the lowest).
 -- The content type (POST /mcp takes application/json only) is decided before Lua, in
--- rust/wa-capabilities/src/serve.rs (mcp_post_refusal), and pinned by that file's mcp_post_tests.
+-- rust/wa-capabilities/src/serve.rs (mcp_post_refusal): mcp_post_tests there, and the real request row
+-- scripts/test-mcp-page-http.sh against a scratch node.
 -- Run it with the tree's binary and a scratch home:
 --   WASM_AGENT_HOME=<scratch> WASM_AGENT_LUA_ROOT=$PWD WA_SCRIPT=scripts/test-mcp-page.lua wa --db <scratch>/t.db
 local guard = dofile('scripts/lib/test-home-guard.lua')
@@ -35,19 +35,21 @@ end
 local before = mcp.inventory().revision
 local empty = put('pagex', { echo = 'read' }, '')
 check(empty.ok == false and empty.error == 'mcp_read_needs_user_door', 'an empty session cannot grant read: ' .. json.encode(empty))
-check(has(empty.note, 'this page has no signed-in session, so it cannot grant read on this node')
-  and has(empty.note, 'the chat (/mcp add --read)') and has(empty.note, 'the terminal (wa mcp add --read)'),
-  'and the page says why, naming the chat and the terminal: ' .. tostring(empty.note))
+local SENTENCE = 'this page cannot grant read on this node; the chat (/mcp add --read) and the terminal (wa mcp add --read) can.'
+check(has(empty.note, SENTENCE), 'and the page says so, naming the chat and the terminal: ' .. tostring(empty.note))
 check(row('pagex') == nil and mcp.inventory().revision == before, 'the registry is unchanged')
 
 local token = users.login(users.default_user().id)
 check(type(token) == 'string' and token ~= '', 'a real user session exists for the next check')
 local signed = put('pagex', { echo = 'read' }, token)
-check(signed.ok == true and row('pagex') ~= nil and row('pagex').definition.tools.echo == 'read' and row('pagex').created_by == 'person',
-  'a signed-in session grants read, and the row is a person\'s: ' .. json.encode(signed))
+check(signed.ok == false and signed.error == 'mcp_read_needs_user_door', 'a real user session cannot grant read either: ' .. json.encode(signed))
+check(has(signed.note, SENTENCE), 'with the same sentence: ' .. tostring(signed.note))
+check(row('pagex') == nil and mcp.inventory().revision == before, 'and the registry is unchanged')
 
 local bare = put('pagey', { echo = 'write' }, '')
 check(bare.ok == true and row('pagey').created_by == 'model', 'an empty-session put without read is accepted and recorded unmarked: ' .. json.encode(bare))
+local signed_bare = put('pagez', { echo = 'write' }, token)
+check(signed_bare.ok == true and row('pagez').created_by == 'model', 'so is a signed-in one: ' .. json.encode(signed_bare))
 
 local invalid_ok = pcall(wa_mcp, json.encode({ action = 'list' }), 'not-a-session')
 check(not invalid_ok, 'a session that does not resolve is refused, never read as the default')

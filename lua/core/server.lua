@@ -597,12 +597,11 @@ end
 function wa_mcp(body, session)
   local user=require_master(session);if not user then return json.encode({error='forbidden'}) end
   local ok,args=pcall(json.decode,body or '{}');if not ok or type(args)~='table' then return json.encode({error='invalid_mcp_request'}) end
-  -- THE PAGE IS A PERSON ONLY WITH A SIGNED-IN SESSION (security read of C3, 03/12). An empty X-WA-Session resolves to
-  -- the local default master (users.lua M.resolve) for ANY local process - curl included - so it carries no person
-  -- mark (mcp.is_person) and is refused 'read'. A non-empty session reached here only because it resolved to a real
-  -- user session (require_master -> users.current raises on any other).
-  local signed_in=type(session)=='string' and session~=''
-  local ctx={role=effective_role(user),session_id='mcp-control:'..tostring(user.id),user_id=user.id,person=signed_in or nil}
+  -- THIS PAGE CARRIES NO PERSON MARK, for any session (Fable's read of C3, 03/12). A session here proves no person:
+  -- an empty X-WA-Session resolves to the local default master (users.lua M.resolve) for any local process, and
+  -- POST /login mints a master session from a bare user id. So the ctx has no mark (mcp.is_person), a read grant is
+  -- refused, and its rows are recorded as the lowest creator. A page grant comes back with the empty-session work.
+  local ctx={role=effective_role(user),session_id='mcp-control:'..tostring(user.id),user_id=user.id}
   local action=tostring(args.action or 'list')
   if action=='overview' or action=='inspect' or action=='toggle' then
     local command=dofile('lua/core/mcp_command.lua')
@@ -620,10 +619,9 @@ function wa_mcp(body, session)
   end
   local done,result=pcall(dofile('lua/core/mcp.lua').control,args,ctx)
   if not done then return json.encode({ok=false,error=tostring(result)}) end
-  -- What a local window (which runs on the empty-session default: ui/app.js never stores a session) reads when it
-  -- asks for read: why this page cannot, and the two doors that can - instead of a bare refusal code.
-  if type(result)=='table' and result.error=='mcp_read_needs_user_door' and not signed_in then
-    result.note='this page has no signed-in session, so it cannot grant read on this node; the chat (/mcp add --read) and the terminal (wa mcp add --read) can. '..tostring(result.note or '')
+  -- What the page reads when it asks for read: that it cannot, and the two doors that can - not a bare refusal code.
+  if type(result)=='table' and result.error=='mcp_read_needs_user_door' then
+    result.note='this page cannot grant read on this node; the chat (/mcp add --read) and the terminal (wa mcp add --read) can. '..tostring(result.note or '')
   end
   if action=='list' then
     local composed,overview=pcall(dofile('lua/core/mcp_command.lua').list,ctx,{cache_only=true})
