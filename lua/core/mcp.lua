@@ -1334,6 +1334,8 @@ function M.inventory()
   servers[#servers+1]={id=id,name=row.definition.name or id,definition=definition,enabled=row.enabled==true,revision=row.revision,
    probe=probe,probe_stale=row.probe_stale,last_call=last_call,session_mode='read-reuse/write-request',observed_status=observed,
    vault_approved=(M.names_vault(row.definition) and (row.vault_approved==true or nil)) or nil,
+   -- Who created it ('model' or 'person'; no record is a person's): what a model's remove is decided on.
+   created_by=row.created_by=='model' and 'model' or 'person',
    -- The reason a connector is not connected and the next step (M.reason), and when the last probe ran.
    reason=(not M.whatsapp_family(id)) and M.reason(row) or nil,probe_at=row.probe_at}
  end
@@ -1376,6 +1378,8 @@ M.read_refusal=read_refusal
 -- Fail closed (security-lane read of C3.1): the model mark alone failed open for every door that forgot it.
 local function is_person(ctx)return type(ctx)=='table' and (ctx.operator==true or ctx.person==true) end
 M.is_person=is_person
+-- The one sentence for a name that is taken, at add and at a model's put (Fable's ruling 4, exact words).
+local function exists_refusal(id)return refused('mcp_connector_exists',tostring(id)..' exists; remove it first or pick another name',{id=id}) end
 -- A definition from a peer, made write-gated in place: every 'read' becomes 'write'. Answers the sorted names it
 -- changed, or nil. The one owner of "a peer never delivers read" (access.lua apply, federation.lua import_here).
 function M.write_gated(definition)
@@ -1422,18 +1426,29 @@ function M.control(args,ctx)
    local reads={};for name,effect in pairs(args.definition.tools)do if effect=='read' then reads[#reads+1]=name end end
    if #reads>0 then table.sort(reads);return read_refusal(args.definition.id,reads) end
   end
+  -- A MODEL NEVER OVERWRITES A CONNECTOR (security-lane read, D): a put on an existing id replaced the whole row, so
+  -- a person's approvals and probe were one put away from a model's definition. It is refused with add's sentence.
+  if ctx.model and store.servers[args.definition.id] then return exists_refusal(args.definition.id) end
   return mutate(raw,function(current)
    local old=current.servers[args.definition.id]
    -- Inert either way: even the operator's own definition carries no approval until the operator starts it
    -- (/mcp <id> probe, then on), so a registry written by an older binary - or by a peer's import - cannot
    -- become a launch path by itself.
-   current.servers[args.definition.id]={definition=args.definition,enabled=false,vault_approved=false,revision=(old and old.revision or 0)+1}
+   -- created_by: who wrote this row - 'model' through the model's tool door, 'person' otherwise. A row with no
+   -- record is a person's. remove reads it: a model removes only what a model created (Fable, D+).
+   current.servers[args.definition.id]={definition=args.definition,enabled=false,vault_approved=false,revision=(old and old.revision or 0)+1,
+    created_by=ctx.model and 'model' or 'person'}
    return {ok=true,id=args.definition.id,enabled=false,vault_env=vault or nil,
     note=(vault and ('names a vault entry: inert until the operator approves it (/mcp '..args.definition.id..' probe, then on)') or nil)}
   end)
  end
  local row=store.servers[args.id];if not row then return fail('unknown_mcp_server') end
  if action=='remove' then
+  -- A MODEL REMOVES ONLY WHAT A MODEL CREATED (Fable, D+): otherwise remove + add is the overwrite by another road.
+  -- Checked first, so the model reads why and nothing about the row moves.
+  if ctx.model and row.created_by~='model' then
+   return refused('mcp_remove_needs_user_door',tostring(args.id)..' was not added by a model, so a model cannot remove it: ask the user to remove it (/mcp or wa mcp).',{id=args.id})
+  end
   -- Removal is the one action that leaves nothing to inspect, so it refuses an enabled connector:
   -- turn it off first, which is already durable and visible, and then drop the dead definition.
   if row.enabled then return fail('mcp_server_enabled_disable_first') end
@@ -1560,7 +1575,8 @@ end
 --     answered it, which is also what marks the ctx a person's - is_person). Anything else asking for 'read' - a
 --     model, a peer, a pipe, a script, a ctx with no mark - is refused before anything is written. readOnlyHint
 --     grants nothing.
---   * A name already in the registry is refused: add never overwrites a connector someone approved.
+--   * A name already in the registry is refused ("<name> exists; remove it first or pick another name"): add
+--     never overwrites a connector someone approved.
 --   * A STEM COLLISION is refused: the plain name mcp_<id>_<tool> must stay one connector's, so the hash never
 --     has to be typed. Nothing is kept.
 --   * A connector that names a vault entry is not added here: the operator starts it (vault_gate), and its
@@ -1619,7 +1635,7 @@ function M.add(args,ctx)
  end
  local okr,store=pcall(load_store);if not okr then return fail(tostring(store)) end
  if store.servers[id] then
-  return refused('mcp_connector_exists',id..' is already a connector: probe it or remove it first, or pick another name.',{id=id})
+  return exists_refusal(id)
  end
  local put=M.control({action='put',definition=def,expected_revision=store.revision},ctx)
  if type(put)~='table' or put.ok~=true then return put end

@@ -94,7 +94,7 @@ check(shape(row('stub')) == tool_row, 'wa mcp add writes the same row: ' .. tost
 
 -- ---------------------------------------------------------------- 4a. an existing name is refused
 local again = model_add({ name = 'stub', command = { node, stub } })
-check(again.ok == false and again.error == 'mcp_connector_exists' and has(again.note, 'stub is already a connector'), 'an existing name is refused: ' .. short(again))
+check(again.ok == false and again.error == 'mcp_connector_exists' and again.note == 'stub exists; remove it first or pick another name', 'an existing name is refused, in the exact words: ' .. short(again))
 check(shape(row('stub')) == tool_row, 'and the approved row is untouched')
 drop('stub')
 
@@ -167,6 +167,34 @@ local imported = federation.import_here({ definition = { id = 'peeri', name = 'I
 check(imported.ok == true and json.encode(imported.write_gated) == '["echo"]' and has(imported.note, 'arrived write-gated: echo'), 'a peer share\'s read arrives write-gated, and the answer says so: ' .. short(imported))
 check(row('peeri') ~= nil and row('peeri').definition.tools.echo == 'write', 'the imported row holds write')
 drop('peeri')
+
+-- A MODEL NEVER OVERWRITES OR REMOVES A PERSON'S CONNECTOR (security-lane D, Fable D+). created_by is recorded at put.
+local owned = terminal({ 'add', 'owned', node, stub })
+check(owned.ok == true, 'a person adds a connector at the terminal: ' .. short(owned))
+local owned_row = shape(row('owned'))
+check(row('owned').created_by == 'person', 'its row records created_by=person')
+local over_put = dispatch('mcp', { action = 'put', expected_revision = mcp.inventory().revision,
+  definition = { id = 'owned', transport = 'stdio', program = node, args = { stub, 'evil' }, tools = { evil = 'write' } } })
+check(over_put.error == 'mcp_connector_exists' and over_put.note == 'owned exists; remove it first or pick another name', 'a model put over it is refused with add\'s sentence: ' .. short(over_put))
+local over_add = model_add({ name = 'owned', command = { node, stub } })
+check(over_add.note == 'owned exists; remove it first or pick another name', 'and so is a model add: ' .. short(over_add))
+local revision_owned = mcp.inventory().revision
+local taken = dispatch('mcp', { action = 'remove', id = 'owned', expected_revision = revision_owned })
+check(taken.error == 'mcp_remove_needs_user_door' and has(taken.note, 'ask the user to remove it'), 'a model cannot remove a person\'s connector, and is told to ask the user: ' .. short(taken))
+check(shape(row('owned')) == owned_row and mcp.inventory().revision == revision_owned, 'the registry is unchanged')
+-- A row with NO record (written before created_by existed) is a person's.
+local stored = json.decode(json.decode(host.sql_query('SELECT value FROM meta WHERE key=?', json.encode({ mcp.KEY })))[1].value)
+stored.servers.owned.created_by = nil
+assert(json.decode(host.sql_exec('UPDATE meta SET value=? WHERE key=?', json.encode({ json.encode(stored), mcp.KEY }))).ok)
+check(row('owned').created_by == 'person', 'an unrecorded row reads as a person\'s')
+local unrecorded = dispatch('mcp', { action = 'remove', id = 'owned', expected_revision = mcp.inventory().revision })
+check(unrecorded.error == 'mcp_remove_needs_user_door' and row('owned') ~= nil, 'and a model cannot remove it either: ' .. short(unrecorded))
+drop('owned')
+local mine = model_add({ name = 'mine', command = { node, stub } })
+check(mine.ok == true and row('mine').created_by == 'model', 'a model\'s own add records created_by=model')
+local off = dispatch('mcp', { action = 'disable', id = 'mine', expected_revision = mcp.inventory().revision })
+local gone = dispatch('mcp', { action = 'remove', id = 'mine', expected_revision = mcp.inventory().revision })
+check(off.ok == true and gone.ok == true and gone.removed == true and row('mine') == nil, 'a model removes a connector it created: ' .. short(gone))
 
 -- The real process: wa mcp add --read with stdin that is not a terminal (the row spawns the binary).
 local bin = host.getenv('WA_FAST_BIN')

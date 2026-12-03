@@ -5,7 +5,8 @@
 --   * add, list, list(id), describe, probe and remove each answer the same bytes as the action form. Set aside:
 --     `prior`, the script journal's note on a repeated identical call (the second of two equal reads carries it,
 --     whichever form it was); add's registry revision, which moves with every write; a probe's run evidence.
---   * probe and remove fill expected_revision themselves; remove turns an enabled connector off first;
+--   * probe and remove fill expected_revision themselves; remove turns an enabled connector off first when a model
+--     created it, and leaves a person's connector untouched (remove refuses it, Fable D+);
 --   * a stale revision is refused with the code the verbs retry on (mcp_store_revision_changed in the message).
 -- The component half needs the codemode component (WA_CODEMODE_COMPONENT_WASM, installed by scripts/fast.sh);
 -- a component that does not answer is a FAIL here, never a skip: one behaviour, two loops.
@@ -77,6 +78,8 @@ pair('remove', removeVerb, removeAction);
 await tools.mcp.add({ name: 'stubw', command: [NODE, STUB] });
 const removedOn = await tools.mcp.remove('stubw');
 out.removedOn = removedOn.removed === true;
+try { await tools.mcp.remove('stubp'); out.personRemove = 'answered'; } catch (e) { out.personRemove = String(e && e.message || e); }
+out.personAfter = (await tools.mcp.list('stubp')).server.enabled;
 try { await tools.mcp({ action: 'probe', id: 'stubv', expected_revision: 987654 }); out.stale = 'answered'; }
 catch (e) { out.stale = String(e && e.message || e); }
 return out;
@@ -87,6 +90,8 @@ local function run_in(label, module)
   local session = memory.start_session('local', 'chat', { id = 'mcp-verbs-' .. label, user_id = 'master', title = 'mcp verbs ' .. label })
   local ctx = { session_id = session, user_id = 'master' }
   policy.pin(memory, 'master', ctx)
+  -- A person's connector, which the script's remove must leave exactly as it is (Fable D+).
+  assert(mcp.add({ name = 'stubp', command = { node, stub } }, { role = 'master', person = true, session_id = 'verbs-person' }).ok, 'the person adds stubp')
   local catalog = tools.all('master', ctx, memory)
   local execution = tools.discovery_execution(memory, ctx)
   local function dispatch(name, params, raw) return tools.dispatch(memory, name, params, 'master', ctx, raw) end
@@ -117,6 +122,8 @@ for _, loop in ipairs({ { 'native', false }, { 'component', true } }) do
   if value.diffs and #value.diffs > 0 then print(label .. ' diffs: ' .. json.encode(value.diffs):sub(-2500)) end
   check(json.encode(value.describedTools) == '["mcp_stubv_echo:write:object"]', label .. ': describe names the plain name, tier and schema: ' .. json.encode(value.describedTools))
   check(value.removedOn == true, label .. ': remove turns an enabled connector off first')
+  check(tostring(value.personRemove):find('ask the user to remove it', 1, true) ~= nil and value.personAfter == true,
+    label .. ': remove of a person\'s connector is refused and leaves it on (not disabled first): ' .. tostring(value.personRemove) .. ' / ' .. tostring(value.personAfter))
   check(tostring(value.stale):find('mcp_store_revision_changed', 1, true) ~= nil, label .. ': a stale revision is refused with the code the verbs retry on: ' .. tostring(value.stale))
   for _, server in ipairs(mcp.inventory().servers) do
     mcp.control({ action = 'disable', id = server.id, expected_revision = mcp.inventory().revision }, { role = 'master', operator = true })

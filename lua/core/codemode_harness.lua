@@ -145,7 +145,7 @@ function withReuse(label,raw,args,reuse,name){
   return await raw(args);
  })();
 }
-/* tools.mcp's member verbs (mission mcp-in-run, C3.2): sugar over its action forms, the same in both loops because this harness is prepended to the script text either loop runs. Each verb answers what its action form answers; the ones that change a connector read the registry revision first and fill expected_revision, and retry once when the registry moved under them. remove turns the connector off first. */
+/* tools.mcp's member verbs (mission mcp-in-run, C3.2): sugar over its action forms, the same in both loops because this harness is prepended to the script text either loop runs. Each verb answers what its action form answers; the ones that change a connector read the registry revision first and fill expected_revision, and retry once when the registry moved under them. remove turns the connector off first, but only one a model created: any other is left as it is, and remove answers why. */
 var REVISION_MOVED=/mcp_store_revision_changed|mcp_store_changed/;
 function idOf(value){ return (value!==null&&typeof value==='object')?(value.id!==undefined?value.id:value.name):value; }
 function mcpVerbs(fn,raw){
@@ -155,7 +155,7 @@ function mcpVerbs(fn,raw){
  fn.list=verb('list',function(value){ var id=idOf(value); return raw(id===undefined||id===null?{ action:'list' }:{ action:'list', id:id }); });
  fn.describe=verb('describe',function(value){ return raw({ action:'describe', id:idOf(value) }); });
  fn.probe=verb('probe',function(value){ return revised({ action:'probe', id:idOf(value) }); });
- fn.remove=verb('remove',function(value){ var id=idOf(value); return (async function(){ var listed=await raw({ action:'list', id:id }); if(listed&&listed.server&&listed.server.enabled){ await revised({ action:'disable', id:id }); } return await revised({ action:'remove', id:id }); })(); });
+ fn.remove=verb('remove',function(value){ var id=idOf(value); return (async function(){ var listed=await raw({ action:'list', id:id }); if(listed&&listed.server&&listed.server.enabled&&listed.server.created_by==='model'){ await revised({ action:'disable', id:id }); } return await revised({ action:'remove', id:id }); })(); });
  return fn;
 }
 function makeTool(name,raw){
