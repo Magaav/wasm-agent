@@ -33,7 +33,9 @@
     "config/model-prices.json",
     "scripts/check-graph-component.lua",
     "scripts/lib/shipped-manifest.sh",
-    "scripts/lib/shipped-set.mjs"
+    "scripts/lib/shipped-set.mjs",
+    "scripts/lib/rollback-pair.sh",
+    "scripts/lib/update-times.sh"
   ],
   "globs": [
     "scripts/mcp-*",
