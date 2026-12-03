@@ -387,14 +387,15 @@ function M.project(name, output)
       -- A script that said NOTHING AT ALL answers the one sentence, and when it made calls, the fields
       -- those results carried (run_answer.shape_line) - the guess it printed nothing for is named here,
       -- in this round. A script that said something answers what it said, in order.
-      local answers = run_answer.answer(output)
+      -- THE ANSWER'S ONE BOUND, AT ITS OWNER (lua/core/run_answer.lua M.fit): what the script printed and
+      -- the value it returned are one text, cut once, printed first, with the marker and the byte count it
+      -- was. This reader only names the budget it has left after its own header lines.
+      local room = M.MAX_BYTES - #header - 160
+      local pointer = 'tool_result({sha256:"' .. ref.sha256 .. '"})'
+      local answers = run_answer.answer(output, room, pointer)
       local body
       if answers.printed == nil and value_text == nil then body = answers.text
-      else body = run_answer.join(answers.printed, value_text) end
-      local room = M.MAX_BYTES - #header - 160
-      if #body > room then
-        body = body:sub(1, room) .. '\n[cut at ' .. room .. ' of ' .. #body .. ' bytes: the whole result is tool_result({sha256:"' .. ref.sha256 .. '"})]'
-      end
+      else body = run_answer.join(answers.printed, value_text, room, pointer) end
       return header .. '\n\n' .. body
     end
     output = lean

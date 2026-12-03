@@ -125,28 +125,51 @@ end
 --- sentence plus - if it made calls - the fields those results carried. That last line is the rule that a
 --- guessed field is not silent: a script that read `r.output` off an answer that keeps its text in
 --- `stdout` printed nothing, so the only thing that can name the way out is the result's own shape.
-function M.answer(result)
+function M.answer(result, limit, pointer)
   local printed = M.printed(result)
   local value = M.value_text(M.returned(result))
   local parts = {}
   if printed then parts[#parts + 1] = printed end
   if value then parts[#parts + 1] = value end
   if #parts > 0 then
-    return { text = table.concat(parts, '\n'), printed = printed, value = value, empty = false, shapes = nil }
+    local text, cut = M.fit(table.concat(parts, '\n'), limit, pointer)
+    return { text = text, printed = printed, value = value, empty = false, shapes = nil, cut = cut }
   end
   local line = M.shape_line(result)
   return { text = line and (M.NOTHING .. '\n' .. line) or M.NOTHING, printed = nil, value = nil, empty = true, shapes = line }
 end
 
+-- ONE BOUND FOR THE ANSWER, IN THE OWNER (amendment 03/12: printed text is NEW bytes in the model's
+-- view, so it passes the same budget a returned value always did - and printed and returned are ONE
+-- text, cut once, printed first). 50 KiB is the model view's own budget (lua/core/tool_output.lua,
+-- MAX_BYTES, the number an operator may tighten); a reader with a tighter budget passes it in. A
+-- reader that cut its own copy would be a second answer to how much of this fits.
+M.MAX_BYTES = 50 * 1024
+M.CUT = '\n[cut at %d of %d bytes%s]'
+
+--- `text` within `limit` bytes, cut at a UTF-8 boundary with the marker and the byte count it was - the
+--- same elision the view has always printed, with `pointer` naming where the whole result is, when the
+--- reader can name it. Returns the text and whether it was cut.
+function M.fit(text, limit, pointer)
+  text = tostring(text or '')
+  limit = math.max(1, math.floor(tonumber(limit) or M.MAX_BYTES))
+  if #text <= limit then return text, false end
+  local cut = text:sub(1, limit)
+  while #cut > 0 and (cut:byte(#cut) or 0) >= 128 and (cut:byte(#cut) or 0) < 192 do cut = cut:sub(1, #cut - 1) end
+  return cut .. string.format(M.CUT, #cut, #text, pointer and (': the whole result is ' .. pointer) or ''), true
+end
+
 --- The text a reader is shown, with a returned value already transformed by the caller (the model view
 --- reads a pending handle back as its advice, `tool_output.handle_views`). `printed` comes first, in
---- the order the script said it. One sentence when neither part exists.
-function M.join(printed, value_text)
+--- the order the script said it. One sentence when neither part exists. The two parts are ONE text and
+--- pass ONE bound (`limit`, M.MAX_BYTES when the reader names none) - see M.fit.
+function M.join(printed, value_text, limit, pointer)
   local parts = {}
   if type(printed) == 'string' and printed ~= '' then parts[#parts + 1] = printed end
   if type(value_text) == 'string' and value_text ~= '' then parts[#parts + 1] = value_text end
   if #parts == 0 then return M.NOTHING end
-  return table.concat(parts, '\n')
+  local text = M.fit(table.concat(parts, '\n'), limit, pointer)
+  return text
 end
 
 return M

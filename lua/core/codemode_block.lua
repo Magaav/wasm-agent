@@ -714,6 +714,7 @@ function M.result_rows(model, width, o)
   -- WHAT THE SCRIPT PRINTED COMES FIRST (lua/core/run_answer.lua, the one owner): its console.log/text()
   -- lines, in the order it said them. The block drew only the VALUE before this, so the operator's
   -- screenshot showed `undefined` where the script's own output belonged (03/12).
+  -- The whole composition (printed, then value) passes the answer's ONE bound below (run_answer.fit).
   local printed = run_answer.printed(model)
   if printed ~= nil then
     lines = {}
@@ -753,6 +754,19 @@ function M.result_rows(model, width, o)
     if line:gsub("%s", "") ~= "" then whole[#whole + 1] = line end
   end
   if #whole == 0 then return rows, 0 end
+  -- ONE BOUND, AT THE OWNER (lua/core/run_answer.lua M.fit, 50 KiB): printed text is new bytes on this
+  -- screen too, and printed + returned are one text cut once, printed first, with the marker and count
+  -- the model's view prints. A script that logs megabytes is never a wall of rows.
+  if printed ~= nil or M.result_text(model) ~= nil then
+    local joined = table.concat(whole, "\n")
+    local fitted, was_cut = run_answer.fit(joined)
+    if was_cut then
+      whole = {}
+      for line in (fitted .. "\n"):gmatch("([^\n]*)\n") do
+        if line:gsub("%s", "") ~= "" then whole[#whole + 1] = line end
+      end
+    end
+  end
   -- A TEXT answer - what the script PRINTED, or a value that is text - where nothing can be clicked
   -- (a pipe) is printed whole: it is the one copy of the output the reader gets (Victor 21/11), and a
   -- pipe cannot ask for the rest.

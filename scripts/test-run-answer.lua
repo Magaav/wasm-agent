@@ -157,4 +157,30 @@ else
   print('skip: this build has no code-mode sandbox; rows 9 skipped by name')
 end
 
+-- 10. ONE BOUND FOR WHAT A SCRIPT SAYS (amendment 03/12): printed text is new bytes in the model's view
+--     and on the screen, so ~2 MB of console.log answers within the cap, with the marker and byte count;
+--     printed + returned share ONE bound, printed first. The owner holds it (run_answer.fit).
+local big=string.rep('0123456789abcdef\n',2*1024*1024//17):sub(1,-2)
+local limit=output.MAX_BYTES
+local huge=result{items={{type='text',console=true,text=big}},value='undefined'}
+view=model_view(huge)
+check(#view<=limit,'the model view of 2 MB printed is within the cap: '..#view)
+check(has(view,'[cut at ')and has(view,' of '..#big..' bytes'),'the model view names the cut and the byte count: '..view:sub(-160))
+rows,model=screen_rows(huge)
+local screen_text=table.concat(rows,'\n')
+check(#screen_text<=limit+256,'the screen rows of 2 MB printed are within the cap: '..#screen_text)
+check(has(screen_text,'[cut at ')and has(screen_text,' of '..#big..' bytes'),'the screen names the cut and the byte count')
+check(#block.result_text_of(model)<=limit+256 and has(block.result_text_of(model),'[cut at '),'the press/char count is bounded too')
+-- printed + returned: ONE text, cut once, printed first; the value is what the cut takes, never the print
+local mixed=result{items={{type='text',console=true,text=big}},value=json.encode('RETURNED-TAIL')}
+view=model_view(mixed)
+check(#view<=limit and has(view,'[cut at ') and has(view,' of '..(#big+1+#'RETURNED-TAIL')..' bytes'),'printed + returned count as one text: '..view:sub(-160))
+check(view:find('0123456789abcdef',1,true)~=nil and not has(view,'RETURNED-TAIL'),'printed comes first, the returned tail is what the cut takes')
+rows=screen_rows(mixed)
+screen_text=table.concat(rows,'\n')
+check(has(screen_text,' of '..(#big+1+#'RETURNED-TAIL')..' bytes') and not has(screen_text,'RETURNED-TAIL'),'the screen shares the same bound, printed first')
+-- the owner, asked directly, with the same helper and limit
+local fitted,was_cut=run_answer.fit(big)
+check(was_cut and #fitted<=run_answer.MAX_BYTES+96 and run_answer.MAX_BYTES==limit,'the owner bound is the view\'s own budget')
+
 print(json.encode({ok=true,checks=checks,skipped=skips}))
