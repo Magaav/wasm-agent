@@ -44,11 +44,12 @@ function M.run(options)
     quick = quick,   -- origin is asked ONCE: run refuses rather than fetch from an origin that just did not answer
   })
   local failed = report.ok ~= true
-  local verdict, state
+  local verdict, state, phrase
   if failed then
-    verdict, state = screen.not_updated(tostring(report.message or report.error or "the update did not happen")), "failed"
+    local why = tostring(report.message or report.error or "the update did not happen")
+    verdict, state, phrase = screen.not_updated(why), "failed", screen.banner_failed(why)
   elseif report.status == "current" then
-    verdict, state = screen.current(tostring(report.installed_commit or report.commit or from_to.from_commit or "")), "current"
+    verdict, state, phrase = screen.current(tostring(report.installed_commit or report.commit or from_to.from_commit or "")), "current", ""
   else
     -- After the request the tree IS at the target (sync_source fetched it), so the commit the request names is the
     -- truth, and its version is readable now even when it was not before the fetch.
@@ -56,9 +57,10 @@ function M.run(options)
       from_to.to_commit = tostring(report.commit)
       from_to.to_version = updater.version_at(report.tree, from_to.to_commit) or from_to.to_version
     end
-    verdict, state = screen.queued(from_to), "updating"
+    verdict, state, phrase = screen.queued(from_to), "updating", screen.banner_queued(from_to)
   end
-  status(state, verdict)
+  -- the banner gets the short phrase (<= 40 chars, so its clock stays on the row); the sentence is said below
+  status(state, phrase)
   ui.say(redact.text(verdict))
   if failed then
     -- A FAILED UPDATE BELONGS IN THE THREAD, not only in build-status.json: the person asked here.

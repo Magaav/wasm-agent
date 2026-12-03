@@ -113,6 +113,36 @@ function M.queued(ft)
   return "queued: " .. to .. " installs when this node is idle. This is not done yet."
 end
 
+-- ---- the banner's phrase -----------------------------------------------------------
+-- THE BANNER TAKES A SHORT PHRASE; THE SENTENCE BELONGS TO THE CHAT (Fable 03/12). /update writes build-status.json,
+-- which the TUI draws as "⟳ updating wasm-agent · <phase> · m:ss": with a whole sentence in <phase> the row was
+-- clipped at 80 columns and the clock - the one moving part - fell off the end. The phase is at most BANNER_MAX
+-- characters, so 24 + 3 + 40 + the clock fit in 80 (scripts/test-update-banner-width.lua).
+M.BANNER_MAX = 40
+function M.banner(text)
+  local s = trim(text):gsub("%s+", " ")
+  local n = utf8.len(s) or #s
+  if n <= M.BANNER_MAX then return s end
+  local cut = utf8.offset(s, M.BANNER_MAX) or (M.BANNER_MAX + 1)
+  return trim(s:sub(1, cut - 1)) .. "\226\128\166"
+end
+-- queued: "queued v0.1.4 (75077892); waits for idle" - the version only when it fits.
+function M.banner_queued(ft)
+  local f = type(ft) == "table" and ft or {}
+  local to = M.who(f.to_version, f.to_commit)
+  local phrase = to and ("queued " .. to .. "; waits for idle") or ""
+  if phrase == "" or (utf8.len(phrase) or #phrase) > M.BANNER_MAX then phrase = "queued; waits for idle" end
+  return phrase
+end
+-- failed: the reason's first sentence, cut to BANNER_MAX (the TUI already says "build failed" around it).
+function M.banner_failed(reason)
+  local why = trim(reason)
+  local stop = why:find("%. ", 1, true)
+  if stop then why = why:sub(1, stop - 1) end
+  why = trim(why):gsub("%.$", "")
+  return M.banner(why ~= "" and why or "not updated")
+end
+
 -- "already up to date (82f57859)": an answer, not a step. The commit is what this node RUNS.
 function M.current(commit)
   local sha = trim(commit):gsub("^node%-", ""):gsub("^va", "")
