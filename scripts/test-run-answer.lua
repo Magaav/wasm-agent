@@ -87,25 +87,49 @@ check(not has(view,'"undefined"'),'the failed view does not carry the word as a 
 check(has(view,'before the throw'),'what it printed before failing is kept: '..tostring(view))
 
 -- 6. A SILENT SCRIPT THAT MADE CALLS NAMES THE FIELDS ITS RESULTS HAD, in the same round - the rule that
---    a guessed field is not silent. The loop remembers the shape BESIDE its call record (lua/core/codemode.lua
---    calls run_answer.remember) and the answer names it once per tool (lua/core/run_answer.lua).
+--    a guessed field is not silent. The loop keeps each call's shape in its own state (lua/core/codemode.lua)
+--    and the result carries them as DATA only when its answer is empty (run_answer.attach_shapes, Fable 03/12).
+local shapes={'{code,ok,operation_id,stderr,stdout}','{code,ok,operation_id,stderr,stdout}','{code,node,ok,stderr,stdout}'}
+local function three_calls()
+  return {{id=1,name='bash',ok=true,evidence={sha256=('a'):rep(64),bytes=10}},
+    {id=2,name='bash',ok=true,evidence={sha256=('b'):rep(64),bytes=11}},
+    {id=3,name='remote',ok=true,evidence={sha256=('c'):rep(64),bytes=12}}}
+end
+-- A SCRIPT THAT SAID SOMETHING IS NOT TOUCHED: its whole result encodes to the same bytes with or without shapes.
+local spoke=result{value='7'}; spoke.calls=three_calls()
+local spoke_bytes=json.encode(spoke)
+run_answer.attach_shapes(spoke,shapes)
+check(spoke.call_shapes==nil and json.encode(spoke)==spoke_bytes,'a script that returned a value carries no call_shapes: '..json.encode(spoke))
+local said=result{value='undefined',items={{type='text',text='hi'}}}; said.calls=three_calls()
+local said_bytes=json.encode(said)
+run_answer.attach_shapes(said,shapes)
+check(said.call_shapes==nil and json.encode(said)==said_bytes,'a script that printed carries no call_shapes either')
+-- THE EMPTY ANSWER CARRIES THEM, beside calls[] and never inside: calls[] encode to the same bytes.
 local shaped=result{value='undefined'}
-shaped.calls={{id=1,name='bash',ok=true,evidence={sha256=('a'):rep(64),bytes=10}},
-  {id=2,name='bash',ok=true,evidence={sha256=('b'):rep(64),bytes=11}},
-  {id=3,name='remote',ok=true,evidence={sha256=('c'):rep(64),bytes=12}}}
+shaped.calls=three_calls()
 local calls_bytes=json.encode(shaped.calls)
-run_answer.remember(shaped.calls[1],{code=0,ok=true,operation_id='o1',stderr='',stdout='a'})
-run_answer.remember(shaped.calls[2],{code=0,ok=true,operation_id='o2',stderr='',stdout='b'})
-run_answer.remember(shaped.calls[3],{code=0,node='n',ok=true,stderr='',stdout='c'})
--- THE RECORD IS NOT WIDENED (Fable 03/12): the call records are model-read on every run, so the shape is
--- never a field of one - the calls encode to the same bytes before and after the loop remembers a shape.
-check(json.encode(shaped.calls)==calls_bytes and shaped.calls[1].shape==nil and run_answer.shape_for(json.decode(calls_bytes)[1])~=nil,'a remembered shape is not a field of the call record: '..json.encode(shaped.calls))
+run_answer.attach_shapes(shaped,shapes)
+check(type(shaped.call_shapes)=='table' and #shaped.call_shapes==2,'an empty answer carries one shape per different tool: '..json.encode(shaped.call_shapes or {}))
+check(json.encode(shaped.calls)==calls_bytes and shaped.calls[1].shape==nil,'calls[] bytes are unchanged by the shapes: '..json.encode(shaped.calls))
 shaped.summary='bash 200 and remote 200'
 local shaped_view=model_view(shaped)
 check(has(shaped_view,'calls: ') and has(shaped_view,'bash 200'),'a script with calls keeps its header: '..tostring(shaped_view))
 check(has(shaped_view,run_answer.NOTHING) and has(shaped_view,'fields: bash '),'a silent script with calls names the fields: '..tostring(shaped_view))
 check(has(shaped_view,'stdout') and select(2,shaped_view:gsub('fields: bash',''))==1,'the field it needed is named, once per tool: '..tostring(shaped_view))
 check(not has(shaped_view,'undefined'),'and no reader is told the word: '..tostring(shaped_view))
+check(not has(shaped_view,'call_shapes'),'call_shapes is never a field of the view: '..tostring(shaped_view))
+-- THE SAME LINE FROM A FRESH PROCESS: the stored result read back (encode -> decode, no state carried) and
+-- projected by a fresh load of both readers answers the same fields line.
+local fresh_output=dofile('lua/core/tool_output.lua')
+local fresh_view=fresh_output.project('run',json.decode(json.encode(shaped)))
+local function fields_of(view) return view:match('fields: [^\n]*') end
+check(fields_of(fresh_view)~=nil and fields_of(fresh_view)==fields_of(shaped_view),'a fresh process projects the same fields line: '..tostring(fresh_view))
+-- AND THROUGH context_view's RE-PROJECTION (lua/core/tool_output.lua context_view): a stored row over
+-- MAX_BYTES is re-projected from its full_result file, and the line comes back from that file.
+local full_ref=output.store(json.encode(shaped))
+local stored_row=json.encode({full_result={sha256=full_ref.sha256},pad=('x'):rep(output.MAX_BYTES+1)})
+local reprojected=fresh_output.context_view('run',stored_row)
+check(fields_of(reprojected)~=nil and fields_of(reprojected)==fields_of(shaped_view),'context_view re-projection names the same fields: '..tostring(reprojected):sub(1,400))
 local parsed=output.parse_view(shaped_view)
 check(type(parsed)=='table' and type(parsed.returned)=='string' and parsed.returned:find(run_answer.NOTHING,1,true)~=nil,'the stored view reads back the sentence: '..tostring(shaped_view))
 check(type(parsed.calls)=='table' and #parsed.calls==3,'and its three call references read back')
