@@ -4839,18 +4839,62 @@ fn panel_open() -> bool {
     console_input().0.lock().map(|state| state.panel.is_some()).unwrap_or(false)
 }
 
+/// The geometry a frame is laid out for, from the console's and the rows the editor already has.
+///
+/// THE WIDTH IS THE CONSOLE'S AT EVERY HEIGHT (found 03/12 by the pinned-request-pty row). Below
+/// `EDITOR_MIN_ROWS` nothing is laid out again - the box and its rows stay where they were - but the
+/// WIDTH is not the height's business: this used to throw the columns away with the rows (`return None`),
+/// so a 100-column window shrunk to 60x3 kept drawing a 100-column frame. The footer's own write puts
+/// the model at `width - right_width + 1` (`rust/wa-term/src/terminal_editor.rs`, the session status
+/// bar), which on a 60-column terminal is column 77: the terminal clamps the cursor and WRAPS, so the
+/// bar's numbers landed on the row under it - and the next write on a clamped row (the run's status
+/// line) erased them. Measured on this node, idle, no key sent: the frame was rewritten every ~2 s at
+/// the pre-resize geometry and never at the console's, so waiting cannot fix it.
+///
+/// Pure, so the rule is a decision a test makes without a terminal.
+fn editor_geometry(columns: i32, rows: i32, editor_rows: usize) -> (usize, usize) {
+    if rows < EDITOR_MIN_ROWS { (columns as usize, editor_rows) } else { (columns as usize, rows as usize) }
+}
+
 /// Keep the raw editor's rows attached to the current viewport while Lua is
 /// blocked. All redraws take the input lock before the shared output lock.
 fn refresh_editor_size() -> Option<usize> {
     let (columns, rows) = console_size()?;
-    if rows < EDITOR_MIN_ROWS { return None; }
     let (lock, _) = console_input();
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
     if state.editor.as_ref()?.row == 0 { return None; }
-    resize_console(&mut state, columns as usize, rows as usize);
+    let editor_rows = state.editor.as_ref()?.row + 1;
+    let (columns, rows) = editor_geometry(columns, rows, editor_rows);
+    resize_console(&mut state, columns, rows);
     refresh_build(&mut state);
     refresh_tool_progress(&mut state);
     Some(state.editor.as_ref()?.status_row())
+}
+
+#[cfg(test)]
+mod editor_geometry_tests {
+    use super::*;
+
+    /// The pinned-request-pty row's shrink (60x3) and the rule that fixes it: the WIDTH is the
+    /// console's at every height, and the height is the console's only when it can hold the frame -
+    /// below `EDITOR_MIN_ROWS` the box keeps the rows it has instead of being thrown away with the
+    /// width, which is what wrapped the status bar.
+    #[test]
+    fn a_short_console_keeps_its_rows_and_takes_the_width() {
+        assert_eq!(editor_geometry(60, 3, 40), (60, 40), "60x3 over a 40-row box: the width moves, the rows stay");
+        assert_eq!(editor_geometry(100, 40, 40), (100, 40), "a console that holds the frame is used whole");
+        assert_eq!(editor_geometry(70, 9, 30), (70, 30), "9 rows is still below the floor");
+        assert_eq!(editor_geometry(70, 10, 30), (70, 10), "10 rows is the floor: the console's own height");
+    }
+
+    /// The width is never the stale one, which is the whole point: a frame laid out for the old width
+    /// writes the model past a narrower terminal and the terminal wraps it.
+    #[test]
+    fn the_width_is_never_the_old_one() {
+        for rows in [1, 3, 9] {
+            assert_eq!(editor_geometry(60, rows, 40).0, 60, "rows {rows}: the columns are the console's");
+        }
+    }
 }
 
 /// After a call that can move the box (a key, a resize, a session line): the editor's own numbers,
@@ -5083,8 +5127,12 @@ fn console_reader() {
                     // is what "the animation stops and your key is in the input" means.
                     if state.opening.is_some() { finish_opening(&mut state); }
                     if state.editor.as_ref().is_some_and(|input| input.row > 0) {
-                        if let Some((columns, rows)) = console_size().filter(|(_, rows)| *rows >= EDITOR_MIN_ROWS) {
-                            resize_console(&mut state, columns as usize, rows as usize);
+                        // The same rule as `refresh_editor_size`: the columns at every height, the rows
+                        // only when the console can hold the frame (`editor_geometry`).
+                        if let Some((columns, rows)) = console_size() {
+                            let editor_rows = state.editor.as_ref().map(|input| input.row + 1).unwrap_or(1);
+                            let (columns, rows) = editor_geometry(columns, rows, editor_rows);
+                            resize_console(&mut state, columns, rows);
                         }
                     }
                     // Mouse reports (crate::selection) are taken out first; the rest is keys, as before.
