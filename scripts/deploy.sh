@@ -106,6 +106,15 @@ command -v wa_status >/dev/null 2>&1 || { wa_status() { :; }; wa_status_follow()
 # A deploy without the lib still writes a usable record: no phases is `[]`, never an absent field a reader
 # has to distinguish from an old record's.
 command -v wa_phases_json >/dev/null 2>&1 || wa_phases_json() { printf '[]'; }
+# Where an update's seconds went (scripts/lib/update-times.sh, C3): upgrade.sh records the idle wait and the moment the
+# new build answered; write_result folds them in. Without the lib the members are null, never invented.
+for update_times_lib in "$(dirname "$0")/lib/update-times.sh" "$(cd "$(dirname "$0")/.." && pwd)/scripts/lib/update-times.sh"; do
+  [ -f "$update_times_lib" ] && { . "$update_times_lib"; break; }
+done
+command -v wa_update_times_json >/dev/null 2>&1 || {
+  wa_update_times_json() { printf '"at_epoch":%s,"idle_wait_s":null,"healthy_epoch":null' "$(date +%s)"; }
+  wa_update_times_reset() { :; }
+}
 # WHICH node, and a named refusal when there is none (scripts/lib/node-runtime.sh, 21/11). A deploy run from
 # a node's own serve operation inherits that service's PATH, which does not carry the user's Node install: step
 # 0c then died with "line 436: node: command not found" and the operator's only fix was to hand-install node
@@ -209,6 +218,7 @@ write_result() { # ok detail [verdict] [problems]
     "${SENTINEL_NEW_PID:-${SENTINEL_WATCH_PID:-}}" "$(_esc "$2")" "$(_esc "$REASON")" \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(_esc "$REQUEST_ID")" "$(_esc "$EXPECTED_SHA")" "$(wa_phases_json)" \
     "$(_esc "${DEPLOY_OUTCOME:-}")" "$(_esc "${NEWEST_PROVEN:-}")")"
+  record="${record%\}},$(wa_update_times_json "$INSTALL_DIR")}"
   if [ "${HOLDS_ALIVE:-1}" = 1 ]; then
     printf '%s\n' "$record" > "$INSTALL_DIR/deploy-result.json" 2>/dev/null || true
   fi
@@ -2038,6 +2048,8 @@ WA_UPGRADE_SUPERVISOR="$CANDIDATE_PROGRAMS/$(basename "$NEW_SUPERVISOR")"; expor
 
 # 6. Install and restart, through the script that owns that job.
 UPGRADE="$ROOT/scripts/upgrade.sh"
+# every upgrade.sh call below (the version-folder stage and restart, the live install) writes its seconds afresh
+wa_update_times_reset "$INSTALL_DIR"
 [ -f "$UPGRADE" ] || fail "no scripts/upgrade.sh to perform the install"
 if [ -n "$EXPECTED_SHA" ]; then
   [ "$(git rev-parse HEAD)" = "$EXPECTED_SHA" ] && [ -z "$(git status --porcelain)" ] || fail "source changed from expected SHA before install"
@@ -2904,6 +2916,7 @@ ship_file "$ROOT/scripts/lib/node-pins.sh" "$INSTALL_DIR/scripts/lib/node-pins.s
 ship_file "$ROOT/scripts/lib/turn-guard.sh" "$INSTALL_DIR/scripts/lib/turn-guard.sh" "scripts/lib/turn-guard.sh beside deploy.sh"
 # ...and the build's progress file and requirement check, which it sources too (29/10).
 ship_file "$ROOT/scripts/lib/build-status.sh" "$INSTALL_DIR/scripts/lib/build-status.sh" "scripts/lib/build-status.sh beside deploy.sh"
+ship_file "$ROOT/scripts/lib/update-times.sh" "$INSTALL_DIR/scripts/lib/update-times.sh" "scripts/lib/update-times.sh beside deploy.sh and upgrade.sh (where an update's seconds went)"
 ship_file "$ROOT/scripts/lib/deploy-lock.sh" "$INSTALL_DIR/scripts/lib/deploy-lock.sh" "scripts/lib/deploy-lock.sh beside deploy.sh (the build lock a dead holder cannot block)"
 ship_file "$ROOT/scripts/lib/deploy-signal.sh" "$INSTALL_DIR/scripts/lib/deploy-signal.sh" "scripts/lib/deploy-signal.sh beside deploy.sh (the deploy-pending signal)"
 ship_file "$ROOT/scripts/lib/deploy-alive.sh" "$INSTALL_DIR/scripts/lib/deploy-alive.sh" "scripts/lib/deploy-alive.sh beside deploy.sh (the deploy runs for minutes before it writes the deploy-pending signal)"
