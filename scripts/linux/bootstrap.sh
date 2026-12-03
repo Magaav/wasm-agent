@@ -552,6 +552,18 @@ if [ "$state" != current ]; then
   for f in $members installed.txt; do
     [ -f "$prefix/$f" ] && cp -p "$prefix/$f" "$prefix/.prev/$f" 2>/dev/null || true
   done
+  # kept.txt beside the pair, by the ONE keeper (scripts/lib/rollback-pair.sh): which install replaced it, so a
+  # reader proves .prev belongs to THIS install, the same file a tree install's rollback/ carries (C3, Fable 03/12).
+  # An older core fetched without the lib keeps the pair and no kept.txt, and the reader then names no "from".
+  for kept_lib in "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)/lib/rollback-pair.sh" \
+                  "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/lib/rollback-pair.sh"; do
+    [ -f "$kept_lib" ] && { . "$kept_lib"; break; }
+  done
+  if command -v wa_rollback_kept_record >/dev/null 2>&1; then
+    [ -f "$prefix/.prev/wa" ] && wa_rollback_kept_record "$prefix/.prev" "$candidate_commit" || true
+  else
+    say "note: scripts/lib/rollback-pair.sh is not beside this core, so .prev carries no kept.txt"
+  fi
   for f in $members; do install -m755 "$bundle/$f" "$prefix/$f.new" && mv -f "$prefix/$f.new" "$prefix/$f"; done
   for d in ui scripts; do
     rm -rf "$prefix/$d.new" "$prefix/$d.old"
