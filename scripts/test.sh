@@ -801,10 +801,6 @@ gate_run bash scripts/test-glibc-floor.sh
 # carries, and the structure that keeps the reuse path free of a download. Shell, so it runs here and
 # not in the fast path's Lua rows; it is hermetic and takes about 2 seconds.
 gate_run bash scripts/test-update-ring.sh
-# C2 a/c (03/12): both drive the built wa binary itself (`wa update`, `wa update --check`) against a scratch node and a
-# local bare origin, so they need a real binary and not the fast path's stand-in.
-WA_BIN="$BIN" gate_run bash scripts/test-update-from-to.sh
-WA_BIN="$BIN" gate_run bash scripts/test-update-check-reaps.sh
 gate_phase_begin cli
 DB="$(mktemp -u /tmp/wa-smoke-XXXXXX.db)"
 # `wa status` reports *the current thread*, so it gets its own database: with the

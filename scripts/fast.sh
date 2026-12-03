@@ -1967,6 +1967,10 @@ check lua-tree-manifest bash scripts/test-lua-tree-manifest.sh
 WA_BIN="$bin" check rollback-installed bash scripts/test-rollback-installed.sh
 WA_BIN="$bin" check rollback-tree bash scripts/test-rollback-tree.sh
 check update-header-truth bash scripts/test-update-header-truth.sh
+# C2 a/c (03/12): both drive the built wa itself (`wa update`, `wa update --check`) against a scratch node and a local bare
+# origin; measured 2.1 s and 0.6 s alone, so they run here, not only in the full suite (Fable 17:20Z: no "exists, never run").
+WA_BIN="$bin" check update-from-to bash scripts/test-update-from-to.sh
+WA_BIN="$bin" check update-check-reaps bash scripts/test-update-check-reaps.sh
 check prune-kept-binaries bash scripts/test-prune-kept-binaries.sh
 # The per-row watchdog (item 6 of the node-ops round): a hung row is NAMED and its whole process group
 # dies with it. Measured 18/11 on avell: a row whose fixture forked a long sleep child outlived the row
