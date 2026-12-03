@@ -16,7 +16,10 @@
 #   2. its from/to line follows after ONE bounded ask of origin (< 6.5 s; two asks were ~10 s), never two;
 #   3. /update (lua/core/update_slash.lua, the code chat.lua runs, driven with a ui that stamps each line): the FIRST
 #      line is the same text, in < 300 ms;
-#   4. and its second line says origin did not answer, after one wait.
+#   4. and its second line says origin did not answer, after one wait;
+#   5. the WHOLE command - wa update and /update alike - costs that one bounded ask: the update itself does not ask
+#      origin again (its source sync used to run an unbounded `git fetch`), it ends "not updated: origin did not
+#      answer ..." (C2, Fable 03/12: one bounded ask for all of /update).
 set -uo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 WA_BIN="${WA_BIN:-$HOME/.local/bin/wa}"
@@ -48,6 +51,16 @@ git init -q "$S/wasm-agent"
   && git add -A && git -c user.name=t -c user.email=t@t commit -q -m one && git branch -q -M main \
   && git remote add origin ssh://blackhole.invalid/x.git ) || fail "fixture"
 printf '%s\n' "$S/wasm-agent" > "$S/install/runtime-worktree.txt"
+# a sentinel that answers preflight, so the update gets PAST its preconditions to where it would fetch: the whole
+# command, not only its first lines, is what has to cost one bounded ask of origin
+cat > "$S/install/wa-sentinel" <<'EOF'
+#!/bin/sh
+case "$1" in
+  preflight) echo '{"schema":1,"ownership":"watcher_lifetime_lock","watcher":"running","watcher_pid":1,"capabilities":{"health_free":true,"atomic_deploy_dedupe":true},"pending_deploys":[],"inventory_verified":true}' ;;
+  *) echo "stand-in sentinel: $*" >&2; exit 3 ;;
+esac
+EOF
+chmod +x "$S/install/wa-sentinel"
 printf 'commit=%s\n' "$(git -C "$S/wasm-agent" rev-parse HEAD)" > "$S/install/installed.txt"
 SHORT="$(git -C "$S/wasm-agent" rev-parse HEAD | cut -c1-8)"
 WANT="from v0.1.3 ($SHORT) -> checking for updates"
@@ -58,7 +71,7 @@ run_stamped() { # <out file> <args...>
   T0=$(date +%s%N)
   ( cd / && env HOME="$S/home" WASM_AGENT_HOME="$S/home" WA_INSTALL_DIR="$S/install" WASM_AGENT_LUA_ROOT="$ROOT_DIR" \
       GIT_SSH_COMMAND="sleep $HANG_S;:" WA_RELEASE_FEED=off WA_UPDATE_CHECK_TRANSPORT=none WA_ROW_TOKEN="$TOKEN" ${EXTRA_ENV:-} \
-      timeout 20 "$WA_BIN" "$@" 2>&1 ) | stamp > "$out"
+      timeout 20 "$WA_BIN" "$@" 2>&1; echo "__end__ rc=$?" ) | stamp > "$out"
 }
 # <args...> -> "<ms> <first line>" of a run cut at 1 s: a SAMPLE of the first line only (three are taken and the median
 # is judged, so one cold start on a busy box is reported, not mistaken for the product; every sample is printed).
@@ -90,7 +103,14 @@ ok
 FT_MS="$(ms_of "$S/cli.txt" "$FT_LINE")"
 [ "$FT_MS" -lt $ONE_ASK_MS ] || fail "the from/to line came at $FT_MS ms: origin was asked more than once"
 ok
+END_LINE="$(grep -n ' __end__ ' "$S/cli.txt" | cut -d: -f1)"; END_MS="$(ms_of "$S/cli.txt" "$END_LINE")"
+VERDICT="$(text_of "$S/cli.txt" $((END_LINE - 1)))"
+[ "$END_MS" -lt "$ONE_ASK_MS" ] || fail "the whole wa update took $END_MS ms on a dead origin: it asked origin again after the bounded ask (last line: $VERDICT)"
+ok
+case "$VERDICT" in "not updated: origin did not answer"*) ;; *) fail "wa update's last line does not say origin did not answer: $VERDICT" ;; esac
+ok
 echo "  wa update: line 1 at $FIRST_MS / $A / $B ms (median $CLI_MED): $FIRST"
+echo "  wa update: ended at ${END_MS} ms: $VERDICT"
 echo "  wa update: from/to at ${FT_MS} ms (one bounded ask of origin): $(text_of "$S/cli.txt" "$FT_LINE")"
 
 # ---- 3+4. /update ---------------------------------------------------------------------------------------------
@@ -117,6 +137,13 @@ ok
 [ "$S2_MS" -lt $ONE_ASK_MS ] || fail "/update's target line came at $S2_MS ms: origin was asked more than once"
 ok
 echo "  /update:   line 1 at $S_MS / $SA / $SB ms (median $SLASH_MED): $S_FIRST"
+S_END_LINE="$(grep -n ' __end__ ' "$S/slash.txt" | cut -d: -f1)"; S_END_MS="$(ms_of "$S/slash.txt" "$S_END_LINE")"
+S_VERDICT="$(text_of "$S/slash.txt" 3)"
+[ "$S_END_MS" -lt "$ONE_ASK_MS" ] || fail "the whole /update took $S_END_MS ms on a dead origin: it asked origin again (line 3: $S_VERDICT)"
+ok
+case "$S_VERDICT" in "not updated: origin did not answer"*) ;; *) fail "/update's verdict does not say origin did not answer: $S_VERDICT" ;; esac
+ok
+echo "  /update:   ended at ${S_END_MS} ms: $S_VERDICT"
 echo "  /update:   line 2 at ${S2_MS} ms: $S2"
 grep -q 'update_slash.lua' "$ROOT_DIR/lua/core/chat.lua" || fail "chat.lua does not run lua/core/update_slash.lua for /update"
 ok

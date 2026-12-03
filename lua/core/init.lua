@@ -297,7 +297,7 @@ if command == "update" or command == "--update" then
     -- until the last line, and the "from" printed nowhere at all. Reads only (installed.txt, objects on disk, and
     -- the ls-remote the fast path above already made); the words are update_screen's, the same /update says.
     ui:line(redact.text(screen.from_to(updater.from_to({ quick = quick, from = from }))))
-    report = updater.run({ reason = "requested with `wa update`" })
+    report = updater.run({ reason = "requested with `wa update`", quick = quick })
     -- THE PLAN SAID WHAT THIS INSTALL IS: a download or a build (follow.plan). It is a note now: on the
     -- screen the phase itself says `downloading` or `compiling`, from the installer's own words.
     if report.ok == true then

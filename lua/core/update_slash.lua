@@ -41,6 +41,7 @@ function M.run(options)
   local report = updater.run({
     reason = "requested from the interactive chat",
     session_id = o.session_id,
+    quick = quick,   -- origin is asked ONCE: run refuses rather than fetch from an origin that just did not answer
   })
   local failed = report.ok ~= true
   local verdict, state

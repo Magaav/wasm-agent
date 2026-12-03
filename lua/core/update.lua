@@ -1240,6 +1240,21 @@ function M.run(options)
   end
   local blocked = M.preconditions(facts)
   if blocked then return decorate(blocked, facts) end
+  -- ORIGIN IS ASKED ONCE PER UPDATE (Fable 03/12). The caller's fast path (`options.quick`, M.up_to_date) already
+  -- asked origin, bounded at 5 s; when that got no answer, the source sync below would ask again with an UNBOUNDED
+  -- `git fetch` - MEASURED on a scratch node with a hanging transport: 5 s for the ask, then 6 s more before the
+  -- fetch gave up (11.4 s for `wa update`, the same for /update). An origin that did not answer a moment ago is the
+  -- answer: nothing is fetched, backed up or queued, and the line says so (scripts/test-update-first-line.sh).
+  local quick = type(options.quick) == "table" and options.quick or nil
+  if quick and quick.asked_origin == true and facts.tree and not options.skip_source_sync then
+    return {
+      ok = false, status = "origin_unreachable", error = "origin_unreachable", tree = facts.tree,
+      observed = tostring(quick.reason or "origin did not answer"),
+      message = "origin did not answer when it was asked (one ask, bounded at 5 s), so nothing was fetched, backed up or queued.",
+      next = "ask again when the network answers: `wa update`",
+      installed_commit = facts.installed_commit,
+    }
+  end
   if facts.tree and (facts.dirty or 0) == 0 and not options.skip_source_sync then
     local name = facts.tree:match("([^/]+)$") or ""
     local expected = name == "wasm-agent" and "main" or name
