@@ -461,6 +461,7 @@ return {
   ['self_wake_forbidden']='selfloop.lua',
   ['self_wake_not_admitted']='selfloop.lua',
   ['self_wake_not_dispatching']='selfloop.lua',
+  ['self_wake_session_ended']='selfloop.lua',
   ['self_wake_vetoed']='selfloop.lua',
   ['selfloop_forbidden_session']='selfloop.lua',
   ['selfloop_requires_session']='selfloop.lua',

@@ -34,6 +34,6 @@ main-binary	factory/lib/main-binary.sh	flock -n 8	<target>/.build.lock	health bu
 main-binary	factory/lib/main-binary.sh	flock -n 9	<dir>/.build.lock	health supervisor build	1800	single-run: -n
 mission-start	scripts/mission.sh	flock -n 9	<mission>/start.flock	one mission start/amend/clean	30	per-mission: -n
 mission-start	scripts/mission.sh	(flock -n on $LOCK)	<mission>/start.flock	one mission start/amend/clean (its refusal message)	30	per-mission: -n
-fast-run	scripts/fast.sh	"$stale/lock"	<scratch>/wa-fast-*/lock	one fast.sh run (reclaim probe)	-	per-run: -n
+fast-run	scripts/lib/scratch-home.sh	"$dir/lock"	<scratch>/wa-fast-*/lock	one fast.sh run (reclaim probe: wa_scratch_live, asked by the fast.sh reclaim loop)	-	per-run: -n
 fast-run	scripts/fast.sh	"$work/lock"	<scratch>/wa-fast-*/lock	one fast.sh run	-	per-run: -n
 fast-run	scripts/fast.sh	flock -n 8	<scratch>/wa-fast-*/lock	one fast.sh run	-	per-run: -n

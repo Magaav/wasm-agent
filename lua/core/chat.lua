@@ -1042,7 +1042,20 @@ function M.run(argv)
     if not ok then view:failed(redact.text(tostring(reply)), { self_wake = true }) else view:answered(reply) end
     if not ok and selfloop.cancelled_stop(reply) then selfloop.settle_interrupted(row)
     else selfloop.finish(row, ok, reply) end
+    -- THE FOOTER IS REDRAWN ONCE THE ROW IS SETTLED (R4). The run's own end drew it while this wake was still
+    -- 'dispatching', so it said "1 wake" beside a /wakes that, a moment later, read "no pending wakes" (Victor,
+    -- v0.1.3, twice). Same reader, same instant: the row is drawn again from the settled ledger.
+    pcall(view.wake_row, view)
     mark_seen()
+  end
+  -- A wake the NODE settles, a call that settles, a /wake cancel elsewhere: the count changes with no turn here, so
+  -- an idle prompt re-reads the one fact on its slow tick and redraws the row only when the words changed (R4).
+  local wake_text_seen = 0
+  local function refresh_wake_row()
+    local now = host.now()
+    if now - wake_text_seen < cli_restart.CHECK_SECONDS then return end
+    wake_text_seen = now
+    if cli_view.wake_text(agent.session_id) ~= (view.wakes or "") then pcall(view.wake_row, view) end
   end
   wake_if_due = function()
     local row = selfloop.claim_due(agent.session_id, agent.user or USER)
@@ -1081,6 +1094,7 @@ function M.run(argv)
       catch_up()
       idle_refresh()
       sweep_handles_if_due()
+      refresh_wake_row()
       -- A due self-wake is a turn this session promised itself; run it now rather than at the next
       -- line the reader types. A wake that brings no line redraws the prompt after its own turn.
       if wake_if_due() then view:prompt() end
@@ -1437,9 +1451,10 @@ function M.run(argv)
         if listed.error then
           ui.say("  " .. tostring(listed.error))
         elseif listed.count == 0 then
-          ui.say("  no pending wakes")
+          -- The same words the footer draws (selfloop.count_text, R4), from the same summary.
+          ui.say("  " .. selfloop.count_text(selfloop.summary(agent.session_id), { empty = "no pending wakes" }))
         else
-          local rows = {}
+          local rows = { selfloop.count_text(selfloop.summary(agent.session_id)) }
           for _, wake in ipairs(listed.wakes) do
             local when = wake.due_at and os.date("%Y-%m-%d %H:%M", math.floor(wake.due_at))
               or ("on " .. table.concat(wake.on, ", "))
