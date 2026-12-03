@@ -82,6 +82,12 @@ wa_lua_tree_manifest_value() { # <manifest> <field>
 # first pair and the rollback read only the second, so EVERY tree rollback ended `rollback_lua_unverified`
 # (exit 5) although the tree had been restored correctly. The writer and the reader below are this file's,
 # so the two spellings cannot drift again: one function writes them, one reads them.
+#
+# THE ROWS ARE APPENDED, AND OLDER READERS SKIP THEM (C1 read fix 1, 03/12). A staged node keeps its binary across
+# Lua-only updates, so the next manifest is read by an OLDER binary and older installed scripts. Every reader
+# (named with file:line in scripts/test-lua-manifest-old-binary.sh) keys on `capabilities `, `commit ` or a
+# two-space `<sha256>  <path>` row and skips anything else; `source_commit=`/`lua_inputs=` contain no two spaces.
+# That row runs the PREVIOUS release's own wa (node-ae0cd0bcf51e) and its lua-part.sh against this manifest.
 
 # <commit> <capability digest> -> the two header lines the BINARY parses. Prints nothing when the digest is
 # not a sha256: a tree without one is refused by the binary, so a writer must not invent it.
