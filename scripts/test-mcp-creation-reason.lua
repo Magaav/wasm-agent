@@ -49,7 +49,7 @@ local cases = {
     'not reachable', { 'could not connect to 127.0.0.1:9 (ECONNREFUSED 127.0.0.1:9)', '/mcp h probe' } },
   { 'a 401', reason(http, { ok = false, error = 'mcp_http_401' }), 'needs token', { 'answered 401' } },
   { 'a server that exits', reason(stdio, { ok = false, error = 'mcp_stdio_eof', phase = 'initialize', server_exit_code = 1,
-      server_stderr_tail = 'boom: config missing\nmore' }), 'exited 1', { 'exited 1 before answering initialize: boom: config missing' } },
+      server_stderr_tail = 'boom: config missing\nmore' }), 'exited 1', { 'exited 1 before answering initialize; its stderr is on the connector\'s page' } },
   { 'a program that is not there', reason(stdio, { ok = false, error = 'mcp_cleanup_failed:spawn /srv/x ENOENT', server_exit_code = -2 }),
     'no program', { 'was not found on this node' } },
   { 'a page that is not MCP', reason(http, { ok = false, error = 'unsupported_mcp_content_type' }), 'not MCP', { 'not as an MCP server' } },
@@ -98,7 +98,7 @@ for _, schema in ipairs(mcp.schemas()) do
 end
 check(type(called) == 'table' and called.ok == true and has(json.encode(called.result), 'row:hi'), 'and its tool answers in the same process: ' .. json.encode(called):sub(1, 200))
 
-local exits = put({ id = 'exits', transport = 'stdio', program = node, args = { '-e', 'console.error("row: config missing");process.exit(1)' }, tools = { x = 'read' } })
+local exits = put({ id = 'exits', transport = 'stdio', program = node, args = { '-e', 'console.error("row: config missing DATABASE_URL=postgres://row-user:row-pass@db/x");process.exit(1)' }, tools = { x = 'read' } })
 check(exits.ok == true and exits.state_word == 'exited 1' and has(exits.reason, 'row: config missing'),
   'a server that exits is answered with its exit and its stderr line: ' .. json.encode(exits):sub(1, 400))
 check(has(exits.note, 'Next:'), 'and the next step, in the same answer: ' .. tostring(exits.note))
@@ -117,8 +117,18 @@ for _, option in ipairs(set.views[1].options) do hints[#hints + 1] = tostring(op
 local hint_text = table.concat(hints, '\n')
 check(has(hint_text, 'exits = exited 1') and has(hint_text, 'token = needs token'), 'each row carries the reason\'s two words: ' .. hint_text)
 check(not has(hint_text, 'not reachable'), 'and no row says "not reachable" for a fault that is not a connection: ' .. hint_text)
-check(has(text, 'exits: ') and has(text, 'row: config missing') and has(text, 'token: ') and has(text, 'WA_ROW_NEVER_SET_HEADER'),
+check(has(text, 'exits: ') and has(text, 'its stderr is on the') and has(text, 'token: ') and has(text, 'WA_ROW_NEVER_SET_HEADER'),
   'the list says why for every row that is not connected: ' .. text)
+-- THE STDERR LINE STAYS OFF THE LIST (Fable 03/12): the list is the screen that gets shared, and redaction only knows
+-- the secrets it was told about. A program printing its DATABASE_URL shows it on its page, never on a list.
+check(not has(text, 'DATABASE_URL') and not has(text, 'row: config missing') and not has(hint_text, 'DATABASE_URL'),
+  'and a failed program\'s stderr line is not on the list: ' .. text)
+local page_text = ''
+for _, page in ipairs(command.views(view, {}).views or {}) do
+  local body = table.concat(page.lines or {}, '\n')
+  if has(body, 'why: ') and has(body, 'exited 1') then page_text = body end
+end
+check(has(page_text, 'row: config missing DATABASE_URL='), 'and it is on the connector\'s own page: ' .. page_text:sub(1, 400))
 check(not has(text, 'Good: '), 'and nothing for the one that is: ' .. text)
 
 -- ---------------------------------------------------------------- 4. /mcp <key> probe runs

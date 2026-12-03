@@ -754,7 +754,7 @@ function M.detail_page(entry, links, opts)
   if entry.note then push(lines, 'note: ' .. tostring(entry.note)) end
   if entry.observed then push(lines, 'last observation: ' .. tostring(entry.observed)) end
   if type(entry.reason) == 'table' then
-    push(lines, 'why: ' .. tostring(entry.reason.why)
+    push(lines, 'why: ' .. tostring(entry.reason.detail or entry.reason.why)
       .. (tonumber(entry.since) and (' (probed ' .. M.age_phrase(entry.since) .. ' ago)') or ''))
     push(lines, 'next: ' .. tostring(entry.reason.next))
   end

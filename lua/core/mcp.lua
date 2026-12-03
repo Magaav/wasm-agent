@@ -1282,7 +1282,12 @@ function M.reason(row)
  end
  if probe.server_exit_code~=nil and tonumber(probe.server_exit_code)~=0 then
   local tail=first_line(probe.server_stderr_tail)
-  return {word='exited '..tostring(probe.server_exit_code),why=tostring(definition.program or '?')..' exited '..tostring(probe.server_exit_code)..' before answering '..tostring(probe.phase or 'initialize')..(tail~='' and (': '..tail) or ' (no stderr)'),next='run the command by hand to see it fail, fix it, then '..probe_cmd}
+  -- THE STDERR LINE STAYS OFF THE LIST (Fable 03/12): /mcp and `wa mcp list` are the screens that get shared and
+  -- pasted, and redaction only knows the secrets it was told about (a DATABASE_URL a program prints is not one).
+  -- `why` - what every list surface reads - says where the line is; `detail` carries it, for the connector's page
+  -- and the probe answer, redacted as before.
+  local head=tostring(definition.program or '?')..' exited '..tostring(probe.server_exit_code)..' before answering '..tostring(probe.phase or 'initialize')
+  return {word='exited '..tostring(probe.server_exit_code),why=head..(tail~='' and '; its stderr is on the connector\'s page' or ' (no stderr)'),detail=head..(tail~='' and (': '..tail) or ' (no stderr)'),next='run the command by hand to see it fail, fix it, then '..probe_cmd}
  end
  if code=='unsupported_mcp_content_type' or code=='unsupported_mcp_initialize' or code:find('^mcp_json') or code=='invalid_mcp_json' then
   return {word='not MCP',why=where..' answered, but not as an MCP server ('..code..')',next='check the url points at the MCP endpoint (often /mcp), then '..probe_cmd}
@@ -1445,7 +1450,7 @@ function M.control(args,ctx)
   if answer.ok~=true then
    local okr,after=pcall(load_store)
    local reason=M.reason(okr and after.servers[args.id] or {definition=row.definition,probe=answer})
-   if reason then answer.reason=reason.why;answer.next=reason.next;answer.state_word=reason.word end
+   if reason then answer.reason=reason.detail or reason.why;answer.next=reason.next;answer.state_word=reason.word end
   end
   return answer
  end
@@ -1483,10 +1488,10 @@ function M.create(args,ctx)
  put.probe={ok=type(probe)=='table' and probe.ok==true,error=type(probe)=='table' and probe.error or nil,cause=type(probe)=='table' and probe.cause or nil,
   discovered=discovered,approved=approved,callable_now=0}
  local reason=M.reason(row)
- if reason then put.state_word=reason.word;put.reason=reason.why;put.next=reason.next end
+ if reason then put.state_word=reason.word;put.reason=reason.detail or reason.why;put.next=reason.next end
  put.note=(put.probe.ok and ('probed: %d tool%s discovered, %d approved; nothing is callable until it is turned on (%s)'):format(
    discovered,discovered==1 and '' or 's',approved,reason and reason.next or ('/mcp '..id..' on')))
-  or ('not connected: '..tostring(reason and reason.why or put.probe.error)..'. Next: '..tostring(reason and reason.next or ('/mcp '..id..' probe')))
+  or ('not connected: '..tostring(reason and (reason.detail or reason.why) or put.probe.error)..'. Next: '..tostring(reason and reason.next or ('/mcp '..id..' probe')))
  return put
 end
 function M.whatsapp_family(id)
