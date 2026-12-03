@@ -387,7 +387,7 @@ wa_shipped_part_reread() { # <install> <config> <scope> <rel>
   case "$scope" in config) sha="$(_wa_shipped_digest "$config/$rel")" ;; *) sha="$(_wa_shipped_digest "$install/$rel")" ;; esac
   [ -n "$sha" ] || return 1
   tmp="$manifest.reread.$$"
-  { awk -v s="$scope" -v r="$rel" '!(NF >= 3 && $2 == s && $3 == r && ($1 ~ /^[0-9a-f]{64}$/ || $1 == "absent" || $1 == "other"))' "$manifest" \
+  { awk -v s="$scope" -v r="$rel" '!(NF >= 3 && $2 == s && $3 == r && ((length($1) == 64 && $1 !~ /[^0-9a-f]/) || $1 == "absent" || $1 == "other"))' "$manifest" \
       && printf '%s %s %s\n' "$sha" "$scope" "$rel"; } > "$tmp" 2>/dev/null \
     && mv -f "$tmp" "$manifest" || { rm -f "$tmp"; return 1; }
 }

@@ -201,6 +201,10 @@ R_BIN="$(sed -n 's/^binary_commit=//p' "$INST/installed.txt" | head -1)"
 [ "$M_PROG" = "$A" ] && ok "and programs_commit A (${A:0:12}), the release binary's" || bad "programs_commit is '${M_PROG:-absent}', the binary is A ${A:0:12}"
 [ "$R_COMMIT" = "$B" ] && [ "$R_BIN" = "$A" ] && ok "installed.txt says commit=B and binary_commit=A" || bad "installed.txt says commit=${R_COMMIT:-?} binary_commit=${R_BIN:-absent}"
 [ "$M_SENT" = "$NEW_SENT" ] && ok "the parts list carries the NEW wa-sentinel digest" || bad "the parts list names wa-sentinel ${M_SENT:0:12}, the install holds ${NEW_SENT:0:12}"
+# EXACTLY ONE line for the part (Fable 03/12): an awk that does not drop the old line (an interval regex read literally
+# by an older mawk) appends a second one, and the reader then takes the stale first - the failure this fixes, silently.
+N_SENT="$(awk '$2 == "install" && $3 == "wa-sentinel"' "$INST/shipped.txt" 2>/dev/null | wc -l | tr -d ' ')"
+[ "$N_SENT" = 1 ] && ok "the parts list holds exactly one wa-sentinel line after the re-read" || bad "the parts list holds ${N_SENT} wa-sentinel lines after the re-read"
 
 verify() { # -> the verifier's text output in VOUT, its rc in VRC
   # THE MACHINE'S ANSWER, through the seam service-target.sh gives a fixture: a unit file that runs this install's wa,
