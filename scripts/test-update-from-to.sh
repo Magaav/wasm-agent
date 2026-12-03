@@ -35,7 +35,8 @@ node() {
   mkdir -p "$n/home" "$n/install"
   git init -q --bare "$n/origin.git"
   git clone -q "$n/origin.git" "$n/wasm-agent" 2>/dev/null; git clone -q "$n/origin.git" "$n/other" 2>/dev/null
-  ( cd "$n/wasm-agent" && mkdir -p lua/core && ident 0.1.3 > lua/core/build_identity.lua && git add -A && commit -m one && git push -q origin HEAD:main ) || return 1
+  ( cd "$n/wasm-agent" && mkdir -p lua/core && ident 0.1.3 > lua/core/build_identity.lua && git add -A && commit -m one && git push -q origin HEAD:main \
+      && git checkout -q -B main --track origin/main ) || return 1   # a runtime tree is ON main and tracks origin/main (wa update refuses, never guesses, a branch: update.lua sync_source --no-guess)
   ( cd "$n/other" && git pull -q origin main 2>/dev/null && ident 0.1.4 > lua/core/build_identity.lua && commit -am two && git push -q origin HEAD:main ) || return 1
   printf '%s\n' "$n/wasm-agent" > "$n/install/runtime-worktree.txt"
   printf 'commit=%s\n' "$(git -C "$n/wasm-agent" rev-parse HEAD)" > "$n/install/installed.txt"
