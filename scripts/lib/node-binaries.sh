@@ -1128,7 +1128,7 @@ wa_node_release_digest_search() {
     printf '%s\nrelease_tag=%s\nrelease_commit=%s\n' "$entry" "node-$short" "$source"
     return 0
   done
-  printf 'node_release_unavailable: none of the newest %s published releases scanned was built from the compiled inputs of %s (compiled_inputs=%s) for %s (paged list, %s; WA_NODE_RELEASE_SEARCH=%s, WA_NODE_RELEASE_DIGEST_SECONDS=%s)\n' \
+  printf 'node_release_unavailable: none of the newest %s published releases scanned was built from the binary inputs of %s (compiled_inputs=%s) for %s (paged list, %s; WA_NODE_RELEASE_SEARCH=%s, WA_NODE_RELEASE_DIGEST_SECONDS=%s)\n' \
     "$seen" "${commit:0:12}" "$want" "$triple" "${stopped:-the whole list}" "${WA_NODE_RELEASE_SEARCH:-200}" "${WA_NODE_RELEASE_DIGEST_SECONDS:-20}" >&2
   return 8
 }
