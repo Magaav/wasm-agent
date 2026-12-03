@@ -298,6 +298,7 @@ return {
   ['orchestration_operator_only']='orchestration_mode.lua',
   ['orchestration_route_required']='orchestration_mode.lua',
   ['origin_main_unavailable']='remote_update.lua, update.lua',
+  ['origin_unreachable']='update.lua',
   ['original_own_tip_integration_comparison_unmeasured']='wave_autoflush.lua',
   ['output_hash_mismatch']='tool_output.lua',
   ['output_not_found']='tool_output.lua',

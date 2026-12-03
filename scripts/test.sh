@@ -295,6 +295,7 @@ gate_run node scripts/test-landing-queue-ship.mjs
 gate_run node scripts/test-landing-queue-train.mjs
 gate_run node scripts/test-landing-queue-lane.mjs
 gate_run node scripts/test-landing-queue-prove.mjs
+gate_run node scripts/test-landing-queue-seat.mjs
 # THE INVENTORY STAYS AN INVENTORY (Fable 27/11): every private wait below the shared 60 s and every crate that crosses a
 # queue or a socket must be named in docs/missions/reports/seam-inventory.md, and the inventory must carry at least one
 # KEEP with its reason. It derives the facts from the tree, so a new private wait cannot appear unlisted.
@@ -3226,12 +3227,8 @@ run_proof_fixture jobs 36 node scripts/test-job-subagents.cjs
 # The `onSubagentReturn` hook: every settled child, in every state, woken with a deterministically
 # measured deploy verdict and its operating instruction. A real sentinel, real git checkouts, no model.
 run_proof_fixture subagentReturn 206 node scripts/test-subagent-return-hook.cjs
-# The shipped set the hook's verdict is read from, re-derived from the installers themselves: this fails
-# when deploy.sh or upgrade.sh installs something scripts/deploy-shipped.json does not cover, when a copy
-# names a path that is neither in the tree nor built by that installer, or when the derivation itself
-# stops seeing a copy form it used to see. A proof fixture rather than a bare gate_run, so its 76 checks
-# have a floor: a guard nobody counts is a guard that can lose checks silently.
-run_proof_fixture deployShipped 92 node scripts/check-deploy-shipped.mjs
+# The shipped-set check (scripts/check-deploy-shipped.mjs) runs in scripts/fast.sh (row deploy-shipped), before
+# any prove: one place, and a branch that adds a scripts/lib file meets it there.
 node scripts/test-sentinel-quarantine.mjs || exit 1
 node scripts/test-sentinel-install-proof.mjs || exit 1
 node scripts/test-install-speed.mjs || exit 1

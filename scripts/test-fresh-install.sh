@@ -125,8 +125,11 @@ mkbase() {
   for ref in main "$COMMIT"; do
     mkdir -p "$root/$ref/releases" "$root/$ref/scripts/linux" "$root/$ref/scripts/lib" "$root/$ref/config" || return 1
     cp "$ROOT/scripts/linux/bootstrap.sh" "$root/$ref/scripts/linux/bootstrap.sh" || return 1
-    cp "$ROOT/scripts/lib/release-signing.sh" "$ROOT/scripts/lib/release_verify.py" \
-       "$ROOT/scripts/lib/install-record.sh" "$ROOT/scripts/lib/node-pins.sh" "$root/$ref/scripts/lib/" || return 1
+    # The libs install.sh fetches are read from install.sh's own list (one owner): a lib added there (rollback-pair.sh,
+    # 03/12) is in the fixture without a second spelling here.
+    local libs; libs=$(sed -n 's/^[[:space:]]*for libfile in \(.*\); do$/\1/p' "$ROOT/scripts/install.sh" | head -1)
+    [ -n "$libs" ] || { echo "fresh-install: cannot read install.sh's lib list" >&2; return 1; }
+    local lib; for lib in $libs; do cp "$ROOT/scripts/lib/$lib" "$root/$ref/scripts/lib/" || return 1; done
     # THE KEYS TRAVEL WITH THE CORE, which is exactly what v0.1.0-alpha.16 forgot: without this file a fresh
     # machine has no trusted key and every install is refused.
     cp "$ROOT/tests/fixtures/release-sign/keys.txt" "$root/$ref/config/release-keys.txt" || return 1
