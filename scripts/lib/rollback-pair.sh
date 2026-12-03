@@ -19,6 +19,19 @@
 # and one read of the replaced tree's manifest. A first install keeps
 # nothing, because there is nothing to keep, and says so with its own return code (3) instead of failing.
 
+# THE RECORD BESIDE A KEPT PAIR (C3, Fable 03/12): kept.txt names WHEN the pair was kept and WHICH install replaced it,
+# so a reader proves the pair belongs to THIS install (replaced_by == installed.txt's commit) before it says "from".
+# One spelling of those two rows (wa_rollback_kept_lines) for both shapes: <install>/rollback/ (this file's keeper,
+# which adds its programs= and lua_inputs= rows) and <prefix>/.prev/ (scripts/linux/bootstrap.sh, a release install,
+# through wa_rollback_kept_record), so both kinds read the same file.
+wa_rollback_kept_lines() { # <commit being installed> -> the kept_utc= and replaced_by= rows
+  printf 'kept_utc=%s\nreplaced_by=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${1:-unknown}"
+}
+wa_rollback_kept_record() { # <kept dir> <commit being installed>
+  [ -d "${1:-}" ] || return 2
+  wa_rollback_kept_lines "${2:-}" > "$1/kept.txt" 2>/dev/null
+}
+
 # The directory this lib was sourced from, taken at source time: its siblings (shipped-manifest.sh, lua-tree.sh) are
 # what the keeper reads, and a function's own BASH_SOURCE is not this file once a caller re-wraps it.
 WA_ROLLBACK_PAIR_LIB_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -67,7 +80,7 @@ wa_rollback_pair_keep() { # <install dir> <commit being installed> [<tree being 
     [ ${#inputs} -eq 64 ] || inputs=""
   fi
   {
-    printf 'kept_utc=%s\nreplaced_by=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${commit:-unknown}"
+    wa_rollback_kept_lines "$commit"
     printf 'programs=%s\n' "$(for keep in $WA_SHIPPED_PROGRAMS; do [ -f "$dir/$keep" ] && printf '%s ' "$keep"; done | sed 's/ $//')"
     [ -z "$inputs" ] || printf 'lua_tree=%s\nlua_inputs=%s\n' "$(basename "$tree")" "$inputs"
   } > "$dir/kept.txt" 2>/dev/null || return 5  # a pair with no record of what it is was not kept (Fable 20:10Z)

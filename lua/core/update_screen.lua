@@ -113,6 +113,45 @@ function M.queued(ft)
   return "queued: " .. to .. " installs when this node is idle. This is not done yet."
 end
 
+-- ---- the result line (C3, Fable 03/12) -------------------------------------------------------------------
+-- ONE line for a finished update, said once (lua/core/update_result.lua gathers, this says). `r`:
+--   verdict  "installed" | "installed_with_problems" | "failed";  detail  the installer's sentence
+--   from_version/from_commit, now_version/now_commit  (the kept pair, and installed.txt)
+--   seconds  command start -> the node answering (nil: no sidecar, so NO number is printed)
+--   idle_seconds  the part spent waiting for a running turn, said when it was most of it
+--   swapped  a failure after upgrade.sh started: what runs now was PUT BACK, not merely kept
+local function took(r)
+  local seconds = tonumber(r.seconds)
+  if not seconds then return "" end
+  local text = M.clock(seconds)
+  local idle = tonumber(r.idle_seconds)
+  if idle and idle > 0 and idle * 2 >= seconds then text = text .. ", of which " .. M.clock(idle) .. " waiting for a running turn" end
+  return text
+end
+function M.result(r)
+  local f = type(r) == "table" and r or {}
+  local from = M.who(f.from_version, f.from_commit)
+  local now = M.who(f.now_version, f.now_commit)
+  local spent = took(f)
+  if f.verdict == "failed" then
+    local why = trim(f.detail)
+    local stop = why:find(". ", 1, true)
+    if stop then why = why:sub(1, stop - 1) end
+    why = trim(why):gsub("%.$", "")
+    if why == "" then why = "the installer did not say why" end
+    local back = now or from or "the previous build"
+    local what = f.swapped and ("put back " .. back) or (back .. " still runs")
+    return "not updated: " .. why .. "; " .. what .. (spent ~= "" and (" after " .. spent) or "") .. "."
+  end
+  local line = "updated " .. (from and ("from " .. from .. " ") or "") .. "to " .. (now or "the new build")
+  if spent ~= "" then line = line .. " in " .. spent end
+  if f.verdict == "installed_with_problems" then
+    local what = trim(f.detail)
+    line = line .. ", with problems" .. (what ~= "" and (": " .. what) or "")
+  end
+  return line
+end
+
 -- ---- the banner's phrase -----------------------------------------------------------
 -- THE BANNER TAKES A SHORT PHRASE; THE SENTENCE BELONGS TO THE CHAT (Fable 03/12). /update writes build-status.json,
 -- which the TUI draws as "⟳ updating wasm-agent · <phase> · m:ss": with a whole sentence in <phase> the row was
@@ -137,7 +176,7 @@ end
 -- failed: the reason's first sentence, cut to BANNER_MAX (the TUI already says "build failed" around it).
 function M.banner_failed(reason)
   local why = trim(reason)
-  local stop = why:find("%. ", 1, true)
+  local stop = why:find(". ", 1, true)
   if stop then why = why:sub(1, stop - 1) end
   why = trim(why):gsub("%.$", "")
   return M.banner(why ~= "" and why or "not updated")
@@ -172,7 +211,7 @@ function M.not_updated(reason)
   -- is ONE line, so anything past the first sentence is dropped rather than wrapped. A sentence ends at a
   -- full stop followed by SPACE (or at the end): a path like `/.wasm-agent/build` carries dots that are not
   -- the end of anything, and the first version cut the reason in half inside one.
-  local stop = why:find("%. ", 1, true)
+  local stop = why:find(". ", 1, true)
   if stop then why = trim(why:sub(1, stop - 1)) end
   -- a reason that already says so (the bounded fetch's "...; nothing was changed") is not said twice
   if why:lower():match("nothing was changed$") then return "not updated: " .. why .. "." end

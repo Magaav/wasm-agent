@@ -13,7 +13,8 @@
 # 3;:' - every connection hangs 3 s and fails, and nothing touches a real network. Lines are stamped in ms from just
 # before the process starts (a pipe; no pty - script(1) is never used). Claims:
 #   1. `wa update`: the FIRST line is on the pipe in < 300 ms (median of three starts) and is "from v0.1.3 (<installed>) -> checking for updates";
-#   2. its from/to line follows after ONE bounded ask of origin (< 6.5 s; two asks were ~10 s), never two;
+#   2. its from/to line follows after ONE bounded ask of origin, never two: the bound is the ask's own 5 s plus this box's
+#      overhead for the same command (median of three runs against an origin that refuses at once) plus half an ask;
 #   3. /update (lua/core/update_slash.lua, the code chat.lua runs, driven with a ui that stamps each line): the FIRST
 #      line is the same text, in < 300 ms;
 #   4. and its second line says origin did not answer, after one wait;
@@ -28,8 +29,11 @@ WA_BIN="${WA_BIN:-$HOME/.local/bin/wa}"
 BUDGET_MS="${BUDGET_MS:-300}"
 HANG_S=3
 # ONE ask of origin is bounded by the `timeout 5` in update.lua (the fake ssh sleeps, then says nothing, so git waits for the
-# bound): one ask ends by ~5 s, two would end by ~10 s.
-ONE_ASK_MS=6500
+# bound). The bounds below are RELATIVE (Fable 03/12): that 5 s, plus this box's own overhead for the same command -
+# measured now, as the median of three runs against an origin that refuses AT ONCE (everything but the wait) - plus
+# half an ask of slack. A second ask would cost a whole one more, so one and two stay apart on a loaded box too.
+ASK_BOUND_MS=5000
+SLACK_MS=$((ASK_BOUND_MS / 2))
 checks=0
 fail() { echo "FAIL test-update-first-line: $*" >&2; exit 1; }
 ok() { checks=$((checks + 1)); }
@@ -84,10 +88,23 @@ sample_first() {
       timeout 1 "$WA_BIN" "$@" 2>&1 ) | { IFS= read -r line; printf '%s %s\n' "$(( ($(date +%s%N) - T0) / 1000000 ))" "$line"; cat > /dev/null; }
 }
 median3() { printf '%s\n' "$@" | sort -n | sed -n 2p; }
+end_ms_of() { local l; l="$(grep -n ' __end__ ' "$1" | cut -d: -f1)"; [ -n "$l" ] && sed -n "${l}p" "$1" | cut -d' ' -f1; }
+# <args...> -> the median ms of three whole runs against an origin that refuses at once (HANG_S=0): the overhead
+overhead_ms() {
+  local a b c
+  HANG_S=0 run_stamped "$S/oh.txt" "$@"; a="$(end_ms_of "$S/oh.txt")"
+  grep -q 'origin did not answer' "$S/oh.txt" || fail "the overhead run did not take the same path: $(cat "$S/oh.txt")"
+  HANG_S=0 run_stamped "$S/oh.txt" "$@"; b="$(end_ms_of "$S/oh.txt")"
+  HANG_S=0 run_stamped "$S/oh.txt" "$@"; c="$(end_ms_of "$S/oh.txt")"
+  [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] || fail "an overhead run did not end: $(cat "$S/oh.txt")"
+  echo "$(median3 "$a" "$b" "$c") $a/$b/$c"
+}
 ms_of() { sed -n "${2}p" "$1" | cut -d' ' -f1; }
 text_of() { sed -n "${2}p" "$1" | cut -d' ' -f2-; }
 
 # ---- 1+2. wa update -----------------------------------------------------------------------------------------
+read -r CLI_OH CLI_OH_ALL <<< "$(overhead_ms update --detach)"
+ONE_ASK_MS=$((ASK_BOUND_MS + CLI_OH + SLACK_MS))
 run_stamped "$S/cli.txt" update --detach
 FIRST_MS="$(ms_of "$S/cli.txt" 1)"; FIRST="$(text_of "$S/cli.txt" 1)"
 [ -n "$FIRST_MS" ] || fail "wa update printed nothing: $(cat "$S/cli.txt")"
@@ -114,6 +131,7 @@ ok
 echo "  wa update: line 1 at $FIRST_MS / $A / $B ms (median $CLI_MED): $FIRST"
 echo "  wa update: ended at ${END_MS} ms: $VERDICT"
 echo "  wa update: from/to at ${FT_MS} ms (one bounded ask of origin): $(text_of "$S/cli.txt" "$FT_LINE")"
+echo "  wa update: bound ${ONE_ASK_MS} ms = ask ${ASK_BOUND_MS} + overhead ${CLI_OH} (median of ${CLI_OH_ALL}) + slack ${SLACK_MS}"
 
 # ---- 3+4. /update ---------------------------------------------------------------------------------------------
 cat > "$S/slash.lua" <<'EOF'
@@ -121,6 +139,8 @@ cat > "$S/slash.lua" <<'EOF'
 local ui = { say = function(text) io.write(tostring(text) .. "\n"); io.flush() end }
 dofile("lua/core/update_slash.lua").run({ ui = ui, session_id = "", status = function() end })
 EOF
+read -r SLASH_OH SLASH_OH_ALL <<< "$(EXTRA_ENV="WA_SCRIPT=$S/slash.lua" overhead_ms --db "$S/slash-oh.db")"
+SLASH_ONE_ASK_MS=$((ASK_BOUND_MS + SLASH_OH + SLACK_MS))
 EXTRA_ENV="WA_SCRIPT=$S/slash.lua" run_stamped "$S/slash.txt" --db "$S/slash.db"
 S_MS="$(ms_of "$S/slash.txt" 1)"; S_FIRST="$(text_of "$S/slash.txt" 1)"
 [ "$S_FIRST" = "$WANT" ] || fail "/update's first line does not name the installed build:
@@ -136,22 +156,23 @@ ok
 S2_MS="$(ms_of "$S/slash.txt" 2)"; S2="$(text_of "$S/slash.txt" 2)"
 case "$S2" in "from v0.1.3 ($SHORT) -> origin/main did not answer"*) ;; *) fail "/update's second line: $S2" ;; esac
 ok
-[ "$S2_MS" -lt $ONE_ASK_MS ] || fail "/update's target line came at $S2_MS ms: origin was asked more than once"
+[ "$S2_MS" -lt $SLASH_ONE_ASK_MS ] || fail "/update's target line came at $S2_MS ms: origin was asked more than once"
 ok
 echo "  /update:   line 1 at $S_MS / $SA / $SB ms (median $SLASH_MED): $S_FIRST"
 S_END_LINE="$(grep -n ' __end__ ' "$S/slash.txt" | cut -d: -f1)"; S_END_MS="$(ms_of "$S/slash.txt" "$S_END_LINE")"
 S_VERDICT="$(text_of "$S/slash.txt" 3)"
-[ "$S_END_MS" -lt "$ONE_ASK_MS" ] || fail "the whole /update took $S_END_MS ms on a dead origin: it asked origin again (line 3: $S_VERDICT)"
+[ "$S_END_MS" -lt "$SLASH_ONE_ASK_MS" ] || fail "the whole /update took $S_END_MS ms on a dead origin: it asked origin again (line 3: $S_VERDICT)"
 ok
 case "$S_VERDICT" in "not updated: origin did not answer"*) ;; *) fail "/update's verdict does not say origin did not answer: $S_VERDICT" ;; esac
 ok
 echo "  /update:   ended at ${S_END_MS} ms: $S_VERDICT"
 echo "  /update:   line 2 at ${S2_MS} ms: $S2"
+echo "  /update:   bound ${SLASH_ONE_ASK_MS} ms = ask ${ASK_BOUND_MS} + overhead ${SLASH_OH} (median of ${SLASH_OH_ALL}) + slack ${SLACK_MS}"
 grep -q 'update_slash.lua' "$ROOT_DIR/lua/core/chat.lua" || fail "chat.lua does not run lua/core/update_slash.lua for /update"
 ok
 # ---- 6. origin answers the ask, then stalls on the fetch ----------------------------------------------------------
 # THE FIXTURE: a second scratch node whose origin is a local bare repository one commit ahead, reached through
-# remote.origin.uploadpack = git -c uploadpack.packObjectsHook='sleep 6;:' upload-pack: `git ls-remote` is answered at
+# remote.origin.uploadpack = git -c uploadpack.packObjectsHook='sleep 12;:' upload-pack: `git ls-remote` is answered at
 # once (it packs nothing), and the fetch hangs in pack-objects. WA_UPDATE_FETCH_SECONDS=2 keeps the row short (the
 # product bound is 120 s). Claims: the whole command ends after the bound, its last line names it - "the fetch stopped
 # after 2 s; nothing was changed" - and origin/main in the tree did not move.
@@ -163,7 +184,7 @@ F="$S/stall"; mkdir -p "$F/home" "$F/install"
   git remote add origin "$F/origin.git"; git push -q origin main; git fetch -q origin
   git clone -q -b main "$F/origin.git" "$F/ahead"; cd "$F/ahead"; echo two > two
   git add two; git -c user.name=t -c user.email=t@t commit -q -m two; git push -q origin main
-  git -C "$F/wasm-agent" config remote.origin.uploadpack "git -c uploadpack.packObjectsHook='sleep 6;:' upload-pack" ) \
+  git -C "$F/wasm-agent" config remote.origin.uploadpack "git -c uploadpack.packObjectsHook='sleep 12;:' upload-pack" ) \
   || fail "stalling-origin fixture"
 printf '%s\n' "$F/wasm-agent" > "$F/install/runtime-worktree.txt"
 cp "$S/install/wa-sentinel" "$F/install/wa-sentinel"
@@ -179,11 +200,14 @@ ST_VERDICT="$(text_of "$S/stall.txt" $((ST_END_LINE - 1)))"
   || fail "a stalled fetch did not end with its named answer: $ST_VERDICT
   all: $(cat "$S/stall.txt")"
 ok
-[ "$ST_END_MS" -ge 2000 ] && [ "$ST_END_MS" -lt 6000 ] || fail "a stalled fetch ended at $ST_END_MS ms (bound 2 s; the hang is 6 s)"
+# relative too: the 2 s bound plus this box's overhead for wa update (measured above) plus the slack, and below the hang
+ST_MAX_MS=$((2000 + CLI_OH + SLACK_MS))
+[ "$ST_MAX_MS" -lt 12000 ] || fail "this box's overhead (${CLI_OH} ms) is too large to tell the 2 s bound from the 12 s hang"
+[ "$ST_END_MS" -ge 2000 ] && [ "$ST_END_MS" -lt "$ST_MAX_MS" ] || fail "a stalled fetch ended at $ST_END_MS ms (bound 2 s + overhead ${CLI_OH} + slack: < ${ST_MAX_MS}; the hang is 12 s)"
 ok
 [ "$(git -C "$F/wasm-agent" rev-parse origin/main)" = "$BEFORE" ] || fail "origin/main moved after a stopped fetch"
 ok
 grep -q 'fetch_origin(facts.tree)' "$ROOT_DIR/lua/core/update.lua" || fail "wa update --check does not use the bounded fetch"
 ok
-echo "  stalled fetch: ended at ${ST_END_MS} ms: $ST_VERDICT"
+echo "  stalled fetch: ended at ${ST_END_MS} ms (< ${ST_MAX_MS}): $ST_VERDICT"
 echo "update first line ok: $checks checks (budget ${BUDGET_MS} ms, origin hanging ${HANG_S} s)"
