@@ -55,6 +55,7 @@ check(not json.encode(result):find('"tools":',1,true),'catalogue not repeated in
 check(mcp.inventory().servers[1].last_call.ok==true,'durable last call')
 local bound={session_workspace=function()return {required=true,state='allocated',worktree=root}end}
 check(tools.dispatch(bound,'mcp',{action='probe',id='fixture'},'master',{session_id='bound'}).error=='workspace_execution_context_unsupported','generic probe required-workspace boundary')
+check(tools.dispatch(bound,'mcp',{action='put',id='fixture-put',transport='stdio',command='node'},'master',{session_id='bound'}).error=='workspace_execution_context_unsupported','a put probes at creation, so it meets the same required-workspace boundary')
 check(control('disable',{id='fixture'}).ok,'disable persisted')
 check(mcp.call(name,{},ctx).error=='mcp_tool_not_approved','disabled tool cannot dispatch')
 check(#mcp.schemas()==0,'disabled tool removed')
