@@ -1960,6 +1960,13 @@ fi
 # The deploy's retirement rule: a shipped script main deleted must not survive in the install (measured
 # 2026-11-11: the removed Node WhatsApp bridge stayed installed beside the new set).
 check deploy-prune bash scripts/test-deploy-prune.sh
+# The update-is-as-plain-as-mise-upgrade rows (03/12): the label a local source is called, one owner of the Lua tree
+# manifest, the installed rollback copy with no checkout, a tree deploy's rollback, and the header's claim.
+WA_BIN="$bin" check deploy-label bash scripts/test-deploy-label.sh
+check lua-tree-manifest bash scripts/test-lua-tree-manifest.sh
+WA_BIN="$bin" check rollback-installed bash scripts/test-rollback-installed.sh
+WA_BIN="$bin" check rollback-tree bash scripts/test-rollback-tree.sh
+check update-header-truth bash scripts/test-update-header-truth.sh
 check prune-kept-binaries bash scripts/test-prune-kept-binaries.sh
 # The per-row watchdog (item 6 of the node-ops round): a hung row is NAMED and its whole process group
 # dies with it. Measured 18/11 on avell: a row whose fixture forked a long sleep child outlived the row
