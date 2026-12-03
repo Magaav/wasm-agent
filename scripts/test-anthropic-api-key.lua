@@ -331,13 +331,87 @@ spend.WRITE_FAILURE = nil
 -- cache (cache_control = {type = 'ephemeral'}, no ttl field); if that ever becomes ttl: '1h', the price must
 -- change with it - so the row reads the adapter's own source.
 ok(spend.CACHE_TTL == '5m', 'the ledger prices cache writes at the 5-minute rate')
-local handle = io.open('lua/core/adapters/anthropic_messages.lua', 'rb')
-local adapter_source = handle and handle:read('a') or ''
-if handle then handle:close() end
-ok(adapter_source ~= '', 'the adapter source is readable')
+-- THE SOURCE THE NODE ACTUALLY RUNS. A checkout keeps it in the tree; an installed node has no tree at all
+-- and runs the copy the binary carries (`dofile`'s own rule: EMBEDDED when no lua root is set). Reading only
+-- the file made this section unmeasurable on the very install it is about, and this row now also runs FROM THE
+-- BUILT BINARY with cwd=/ (scripts/test-binary-data-files.sh).
+local function source_of(rel)
+  if type(EMBEDDED) == 'table' and type(EMBEDDED[rel]) == 'string' and EMBEDDED[rel] ~= '' then
+    return EMBEDDED[rel], 'embedded'
+  end
+  local handle = io.open(rel, 'rb')
+  local text = handle and handle:read('a') or ''
+  if handle then handle:close() end
+  return text, 'file '
+end
+local adapter_source, adapter_where = source_of('lua/core/adapters/anthropic_messages.lua')
+ok(adapter_source ~= '', 'the adapter source is readable (' .. tostring(adapter_where) .. ')')
 ok(adapter_source:find('cache_control', 1, true) ~= nil, 'the adapter places cache_control breakpoints')
 ok(adapter_source:find('ttl', 1, true) == nil,
   'and asks for NO ttl, so every breakpoint is the 5-minute cache the ledger prices')
+
+-- ---- 7e. THE BOOK'S DAY IS THE NODE'S DAY, ON THE REAL CLOCK ----------------------------------
+-- MEASURED 02/12 from a published binary: every line carried `at = 1796250` and the book wrote
+-- `spend/1970-01-21.jsonl`, because both readers divided the epoch by 1000 (lua/core/spend.lua). The
+-- sections above ran on the REAL host clock the whole time and still missed it, and the reason is the one
+-- this section is written against: every path they built came from `spend.today()` itself, so a wrong clock
+-- agreed with itself. A row that asks a clock what day it is always passes. So this section compares the
+-- book against facts it does not own - `host.now()` and `os.date` - and against the file the gate goes on to
+-- read.
+local now = host.now()
+ok(type(now) == 'number', 'host.now() answers a number')
+ok(type(now) == 'number' and now >= 1e9 and now < (spend.MILLISECOND_FLOOR or 1e11),
+  'host.now() is EPOCH SECONDS: ' .. tostring(now))
+ok(type(spend.now_seconds) == 'function', 'spend.now_seconds() exists: the ONE reader of the clock')
+if type(spend.now_seconds) == 'function' then
+  ok(math.abs(spend.now_seconds() - now) < 60,
+    'it reads the host clock, in the same unit: ' .. tostring(spend.now_seconds()))
+  -- A MILLISECOND host is divided exactly once. The floor is what makes that a fact and not a guess.
+  local real_now = host.now
+  host.now = function() return now * 1000 end
+  ok(math.abs(spend.now_seconds() - now) < 60, 'a millisecond host.now() is read as the same seconds')
+  host.now = real_now
+end
+local real_day = os.date('%Y-%m-%d', math.floor(now))
+ok(spend.today() == real_day, 'the book\'s day is the REAL day: ' .. spend.today() .. ', expected ' .. real_day)
+ok(spend.today() ~= '1970-01-21', 'and not the 1970 day a clock divided by 1000 produces')
+
+-- ONE DAY, ONE FILE, ONE CLOCK. The line `record` appends is in today's file with the real time on it, and
+-- the gate that decides the ceiling reads THAT file - not another day's.
+host.getenv = fixture.getenv({ ANTHROPIC_API_KEY = 'sk-ant-fixture-0001\n', WASM_AGENT_SPEND_DAILY_USD = 'off' }, real_getenv)
+local day_path = spend.path_for(spend.today())
+ok(day_path:find(spend.today(), 1, true) ~= nil, 'the day file is named for the day: ' .. day_path)
+ok(day_path:find('1970-', 1, true) == nil, 'and never 1970')
+local before_lines = 0
+for _ in (host.read_file(day_path) or ''):gmatch('[^\n]+') do before_lines = before_lines + 1 end
+spend.record('anthropic-api', 'claude-haiku-5-5', { input_tokens = 1000, output_tokens = 10 }, { session = 'clock-row' })
+local after_lines = 0
+local last_line = nil
+for line in (host.read_file(day_path) or ''):gmatch('[^\n]+') do
+  after_lines = after_lines + 1
+  last_line = line
+end
+ok(after_lines == before_lines + 1, 'the record landed in TODAY\'S file (' .. tostring(before_lines) .. ' -> ' .. tostring(after_lines) .. ')')
+local last_row = last_line and json.decode(last_line) or nil
+ok(type(last_row) == 'table', 'and its line decodes')
+ok(type(last_row) == 'table' and tonumber(last_row.at) ~= nil
+  and math.abs(tonumber(last_row.at) - now) < 60,
+  'the line carries the REAL time it was made: at=' .. tostring(last_row and last_row.at) .. ' vs host.now()=' .. tostring(now))
+ok(type(last_row) == 'table' and tonumber(last_row.at) < 1e11,
+  'in seconds, the unit the file name is made from')
+
+-- THE GATE READS WHAT THE RECORD WROTE. A ceiling under today's spend refuses a new turn AND names the day
+-- it measured: a gate on another day's file would answer "nothing spent" and let the turn through.
+local spent_now = spend.today_spend('anthropic-api')
+ok(spent_now ~= nil and tonumber(spent_now.usd) > 0, 'the bucket for the day sums the line just written: ' .. tostring(spent_now and spent_now.usd))
+host.getenv = fixture.getenv({ ANTHROPIC_API_KEY = 'sk-ant-fixture-0001\n', WASM_AGENT_SPEND_DAILY_USD = '0.000001' }, real_getenv)
+local clock_refusal = spend.gate('anthropic-api', { round = 1 })
+ok(tostring(clock_refusal):find('anthropic_api_daily_ceiling', 1, true) ~= nil,
+  'the ceiling refuses on the file the record wrote: ' .. tostring(clock_refusal))
+ok(tostring(clock_refusal):find(real_day, 1, true) ~= nil,
+  'and the refusal names the REAL day: ' .. tostring(clock_refusal))
+host.getenv = fixture.getenv({ ANTHROPIC_API_KEY = 'sk-ant-fixture-0001\n' }, real_getenv)
+spend.WRITE_FAILURE = nil
 
 -- ---- 8. the body: the API's own shape, and none of the subscription's --------------------------
 local messages = { { role = 'system', content = 'wa system prompt' }, { role = 'user', content = 'hello' } }

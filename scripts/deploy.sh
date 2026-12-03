@@ -2899,6 +2899,13 @@ ship_file "$ROOT/scripts/lib/release_verify.py" "$INSTALL_DIR/scripts/lib/releas
 # is configured"). Fail-closed, but a binary-only node that can never verify installs nothing - and the
 # binary's own embedded list only answers once that binary has the `wa release verify` verb.
 ship_file "$ROOT/config/release-keys.txt" "$INSTALL_DIR/config/release-keys.txt" "config/release-keys.txt beside deploy.sh (the release keys this node trusts)"
+# ...and the PRICES the paid route is metered and gated by (lua/core/spend.lua). The binary carries the Lua
+# and not config/, so a binary node had no price file at all and refused every request on that route BEFORE
+# the model (measured 02/12: model_prices_unreadable: no price file at config/model-prices.json, 0/10 on a
+# published binary). It ships beside the release keys, at the path the tree carries, because the file is the
+# operator own: a reprice is one dated edit of a data file, never a rebuild of the binary. Declared in
+# scripts/deploy-shipped.json, so the one-commit manifest of an upgrade covers it too.
+ship_file "$ROOT/config/model-prices.json" "$INSTALL_DIR/config/model-prices.json" "config/model-prices.json beside deploy.sh (the prices the paid route is gated by)"
 # The command that SIGNS a release, for the node whose vault listener is reachable: `wa land` asks that node
 # to sign the sums of a release built elsewhere and brings the signature back (`lua/core/land.lua`, the `sign`
 # step). A signing host without this file refuses by name (`signer_script_missing`), which is a deployment
