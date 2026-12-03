@@ -1000,7 +1000,7 @@ wa_node_release_digest_search() {
   # declared to cover 7507789279a6, a commit that changes four EMBEDDED lua files: the release would
   # have shipped the older program under the newer name. Compiled AND embedded, one digest.
   want="$(wa_binary_inputs_digest "$repo" "$commit" 2>/dev/null)" || {
-    printf 'node_compiled_inputs_unavailable: %s has no readable compiled-input digest, so no published release can be matched to it\n' "${commit:-?}" >&2
+    printf 'node_binary_inputs_unavailable: %s has no readable binary-inputs digest, so no published release can be matched to it\n' "${commit:-?}" >&2
     return 8
   }
   # ...AND THE LUA ITSELF (2026-12-03). "Covered" used to mean "the compiled inputs are equal", and a
@@ -1014,7 +1014,7 @@ wa_node_release_digest_search() {
     printf 'node_lua_inputs_unavailable: %s has no readable Lua-tree digest, so no published release can be shown to embed its Lua\n' "${commit:-?}" >&2
     return 8
   }
-  [ -n "$want" ] || { printf 'node_compiled_inputs_unavailable: no sha256 tool for the compiled-input digest\n' >&2; return 8; }
+  [ -n "$want" ] || { printf 'node_binary_inputs_unavailable: no sha256 tool for the binary-inputs digest\n' >&2; return 8; }
   seen=0
   for tag in $(wa_node_release_list "$repo" "${WA_NODE_RELEASE_SEARCH:-200}"); do
     # THE SCAN IS BOUNDED IN SECONDS, not only in tags (24/11). Reading one manifest costs one network
