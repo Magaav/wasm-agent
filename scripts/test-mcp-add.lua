@@ -214,19 +214,37 @@ check(off.ok == true and gone.ok == true and gone.removed == true and row('mine'
 local bin = host.getenv('WA_FAST_BIN')
 check(type(bin) == 'string' and bin ~= '', 'the runner names the binary (WA_FAST_BIN), so the real process can be spawned')
 local function q(text) return "'" .. tostring(text):gsub("'", "'\\''") .. "'" end
-local function wa(args)
+local function wa(args, stdin)
   local command = 'cd / && env -i PATH=' .. q(real_getenv('PATH') or '/usr/bin:/bin') .. ' HOME=' .. q(home) .. ' WASM_AGENT_HOME=' .. q(home)
     .. ' WASM_AGENT_LUA_ROOT=' .. q(real_getenv('WASM_AGENT_LUA_ROOT') or '.') .. ' WASM_AGENT_RENDEZVOUS= WASM_AGENT_RELAY= WASM_AGENT_MANAGED=0 '
-    .. q(bin) .. ' --db ' .. q(home .. '/cli.db') .. ' mcp ' .. args .. ' </dev/null 2>&1; echo "exit=$?"'
+    .. q(bin) .. ' --db ' .. q(home .. '/cli.db') .. ' mcp ' .. args .. (stdin or ' </dev/null') .. ' 2>&1; echo "exit=$?"'
   local handle = assert(io.popen(command))
   local text = handle:read('a'); handle:close()
   return text
 end
 if type(bin) == 'string' and bin ~= '' then
+  -- The real wa mcp add (not run_cli in this process): it adds, says the sentence, and a second one meets the name.
+  local added_out = wa('add stubr ' .. q(node) .. ' ' .. q(stub))
+  check(has(added_out, 'stubr: on, 2 tools (write-gated)') and has(added_out, 'mcp_stubr_echo, mcp_stubr_shout') and has(added_out, 'exit=0'), 'a real wa mcp add process adds and turns on: ' .. added_out)
+  local again_out = wa('add stubr ' .. q(node) .. ' ' .. q(stub))
+  check(has(again_out, 'stubr exists; remove it first or pick another name') and has(again_out, 'exit=1'), 'a second real add meets the name: ' .. again_out)
+  check(has(wa('list'), 'stubr'), 'and the real list shows it')
   local refused_out = wa('add stubp ' .. q(node) .. ' ' .. q(stub) .. ' --read echo')
   check(has(refused_out, 'echo stays write-gated') and has(refused_out, 'exit=1'), 'a real wa mcp add --read with stdin not a terminal is refused: ' .. refused_out)
   local listed = wa('list')
   check(has(listed, 'exit=0') and not has(listed, 'stubp'), 'and the real registry is unchanged: ' .. listed)
+  -- On a REAL terminal (a pty from util-linux script) the person types the confirmation, and read is granted.
+  if os.execute('command -v script >/dev/null 2>&1') then
+    local inner = 'cd / && env -i PATH=' .. q(real_getenv('PATH') or '/usr/bin:/bin') .. ' HOME=' .. q(home) .. ' WASM_AGENT_HOME=' .. q(home)
+      .. ' WASM_AGENT_LUA_ROOT=' .. q(real_getenv('WASM_AGENT_LUA_ROOT') or '.') .. ' WASM_AGENT_RENDEZVOUS= WASM_AGENT_RELAY= WASM_AGENT_MANAGED=0 '
+      .. q(bin) .. ' --db ' .. q(home .. '/cli.db') .. ' mcp add stubt ' .. q(node) .. ' ' .. q(stub) .. ' --read echo'
+    local handle = assert(io.popen("printf 'stubt read echo\\n' | script -qec " .. q(inner) .. ' /dev/null 2>&1; echo "exit=$?"'))
+    local pty_out = handle:read('a'); handle:close()
+    check(has(pty_out, 'Type "stubt read echo" to grant it') and has(pty_out, 'stubt: on, 2 tools (1 read, 1 write-gated)') and has(pty_out, 'exit=0'),
+      'on a real terminal the typed confirmation grants read: ' .. pty_out)
+  else
+    print('SKIP mcp-add: no util-linux script here, so the pty half of the real terminal was not driven')
+  end
 end
 
 -- ---------------------------------------------------------------- 3. a stem collision is refused at add

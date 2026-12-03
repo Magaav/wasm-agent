@@ -9,7 +9,9 @@
 --     created it, and leaves a person's connector untouched (remove refuses it, Fable D+);
 --   * searchTools('select:mcp') shows the action add and add's inputs (name, url, command, token, tools), each with
 --     its own one-line description (Fable's ruling 1: the select answer is the contract);
---   * a stale revision is refused with the code the verbs retry on (mcp_store_revision_changed in the message).
+--   * a stale revision is refused with the code the verbs retry on (mcp_store_revision_changed in the message), and
+--     with a REAL concurrent writer between a verb's read and its write (another session's put), probe and remove
+--     are refused once and retried once, and answer.
 -- The component half needs the codemode component (WA_CODEMODE_COMPONENT_WASM, installed by scripts/fast.sh);
 -- a component that does not answer is a FAIL here, never a skip: one behaviour, two loops.
 -- Run it with the tree's binary and a scratch home:
@@ -92,16 +94,43 @@ return out;
 ]==]
 SCRIPT = SCRIPT:gsub('__NODE__', function() return json.encode(node) end):gsub('__STUB__', function() return json.encode(stub) end)
 
-local function run_in(label, module)
+-- A CONCURRENT WRITER: when an action is armed here, the first call of it waits for another session's put to move the
+-- registry between the verb's own read of the revision and its write - so the verb's CAS is refused and must retry.
+local armed, seen = {}, {}
+local writes = 0
+local function concurrent(name, params)
+  if name ~= 'mcp' or type(params) ~= 'table' then return end
+  seen[params.action] = (seen[params.action] or 0) + 1
+  if armed[params.action] then
+    armed[params.action] = nil
+    writes = writes + 1
+    assert(mcp.control({ action = 'put', expected_revision = mcp.inventory().revision,
+      definition = { id = 'writer' .. writes, transport = 'stdio', program = node, args = { stub }, tools = {} } },
+      { role = 'master', person = true, session_id = 'other-session' }).ok, 'the concurrent writer wrote')
+  end
+end
+local RETRY = [==[
+const NODE = __NODE__, STUB = __STUB__;
+await tools.mcp.add({ name: 'stubq', command: [NODE, STUB] });
+const probed = await tools.mcp.probe('stubq');
+const removed = await tools.mcp.remove('stubq');
+return { probed: probed.ok === true, removed: removed.removed === true };
+]==]
+RETRY = RETRY:gsub('__NODE__', function() return json.encode(node) end):gsub('__STUB__', function() return json.encode(stub) end)
+
+local function run_in(label, module, script, arm)
   local session = memory.start_session('local', 'chat', { id = 'mcp-verbs-' .. label, user_id = 'master', title = 'mcp verbs ' .. label })
   local ctx = { session_id = session, user_id = 'master' }
   policy.pin(memory, 'master', ctx)
   -- A person's connector, which the script's remove must leave exactly as it is (Fable D+).
-  assert(mcp.add({ name = 'stubp', command = { node, stub } }, { role = 'master', person = true, session_id = 'verbs-person' }).ok, 'the person adds stubp')
+  if not arm then assert(mcp.add({ name = 'stubp', command = { node, stub } }, { role = 'master', person = true, session_id = 'verbs-person' }).ok, 'the person adds stubp') end
   local catalog = tools.all('master', ctx, memory)
   local execution = tools.discovery_execution(memory, ctx)
-  local function dispatch(name, params, raw) return tools.dispatch(memory, name, params, 'master', ctx, raw) end
-  local result = module.run(memory, { code = SCRIPT, timeout_ms = 120000 }, 'master', ctx, catalog,
+  local function dispatch(name, params, raw)
+    if arm then concurrent(name, params) end
+    return tools.dispatch(memory, name, params, 'master', ctx, raw)
+  end
+  local result = module.run(memory, { code = script or SCRIPT, timeout_ms = 120000 }, 'master', ctx, catalog,
     function() return tools.all('master', ctx, memory) end, dispatch, execution)
   local value
   if type(result) == 'table' and type(result.value) == 'string' then
@@ -133,6 +162,16 @@ for _, loop in ipairs({ { 'native', false }, { 'component', true } }) do
   check(tostring(value.personRemove):find('ask the user to remove it', 1, true) ~= nil and value.personAfter == true,
     label .. ': remove of a person\'s connector is refused and leaves it on (not disabled first): ' .. tostring(value.personRemove) .. ' / ' .. tostring(value.personAfter))
   check(tostring(value.stale):find('mcp_store_revision_changed', 1, true) ~= nil, label .. ': a stale revision is refused with the code the verbs retry on: ' .. tostring(value.stale))
+  for _, server in ipairs(mcp.inventory().servers) do
+    mcp.control({ action = 'disable', id = server.id, expected_revision = mcp.inventory().revision }, { role = 'master', operator = true })
+    mcp.control({ action = 'remove', id = server.id, expected_revision = mcp.inventory().revision }, { role = 'master', operator = true })
+  end
+  -- The CAS retry: probe and remove each meet a writer between their read and their write, and still answer.
+  armed, seen = { probe = true, remove = true }, {}
+  local retried_result, retried = run_in(label .. '-retry', loop[2] and instance(true) or instance(false), RETRY, true)
+  retried = type(retried) == 'table' and retried or {}
+  check(retried.probed == true and retried.removed == true, label .. ': probe and remove answer despite a concurrent writer: ' .. json.encode(retried_result):sub(1, 400))
+  check(seen.probe == 2 and seen.remove == 2, label .. ': each was refused once and retried once (probe ' .. tostring(seen.probe) .. ', remove ' .. tostring(seen.remove) .. ')')
   for _, server in ipairs(mcp.inventory().servers) do
     mcp.control({ action = 'disable', id = server.id, expected_revision = mcp.inventory().revision }, { role = 'master', operator = true })
     mcp.control({ action = 'remove', id = server.id, expected_revision = mcp.inventory().revision }, { role = 'master', operator = true })
