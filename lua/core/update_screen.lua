@@ -144,6 +144,8 @@ function M.not_updated(reason)
   -- the end of anything, and the first version cut the reason in half inside one.
   local stop = why:find("%. ", 1, true)
   if stop then why = trim(why:sub(1, stop - 1)) end
+  -- a reason that already says so (the bounded fetch's "...; nothing was changed") is not said twice
+  if why:lower():match("nothing was changed$") then return "not updated: " .. why .. "." end
   return "not updated: " .. why .. ". Nothing was changed."
 end
 

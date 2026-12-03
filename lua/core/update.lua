@@ -278,6 +278,24 @@ end
 -- user had already been told it was queued. Only an explicit `/update` runs this, and only on a
 -- clean tree. Switch to the worktree's own lane, fetch, and fast-forward when that is provably safe.
 -- A diverged lane is reported for integration; it is never reset or force-moved.
+-- ONE BOUNDED FETCH (Fable 03/12). An origin that answers `git ls-remote` and then stalls on the fetch held
+-- `wa update` with no end: the fetch had no bound. It is bounded at 120 s - a slow link still finishes, a stalled one
+-- is named - and WA_UPDATE_FETCH_SECONDS overrides it (scripts/test-update-first-line.sh uses 2 s). A killed fetch
+-- moves no ref, so the answer is exact: nothing was changed. Returns the shell result, or nil plus the sentence.
+function M.fetch_seconds()
+  local n = tonumber(host.getenv and host.getenv("WA_UPDATE_FETCH_SECONDS") or "")
+  if n and n >= 1 then return math.floor(n) end
+  return 120
+end
+function M.fetch_origin(tree)
+  local seconds = M.fetch_seconds()
+  local fetched = shell("timeout " .. seconds .. " git -C " .. quote(tree) .. " fetch --quiet origin 2>&1")
+  if fetched and (fetched.code == 124 or fetched.code == 137) then
+    return nil, "the fetch stopped after " .. seconds .. " s; nothing was changed"
+  end
+  return fetched
+end
+
 function M.sync_source(tree, expected_branch)
   tree = slashes(tree)
   local branch = trim(git(tree, "branch --show-current") or "")
@@ -291,7 +309,8 @@ function M.sync_source(tree, expected_branch)
     branch = expected_branch
   end
 
-  local fetched = shell("git -C " .. quote(tree) .. " fetch --quiet origin 2>&1")
+  local fetched, stopped = M.fetch_origin(tree)
+  if stopped then return { ok=false, error="source_fetch_failed", timed_out=true, observed=stopped } end
   if not fetched or fetched.code ~= 0 then
     return { ok=false, error="source_fetch_failed", observed=trim(fetched and (fetched.stderr ~= "" and fetched.stderr or fetched.stdout) or "git fetch returned no result") }
   end
@@ -1128,7 +1147,11 @@ function M.check(options)
       next = "move it with the release path, which needs no tree: `wa update --release <commit>` on this node or `wa update <this-node> --release` from a master. That fetches the published release, verifies its signature against this node's keys and installs it as a neighbour process.",
     }
   end
-  local fetched = shell("git -C " .. quote(facts.tree) .. " fetch --quiet origin 2>&1")
+  local fetched, stopped = M.fetch_origin(facts.tree)
+  if stopped then
+    return { ok = false, status = "source_fetch_failed", error = "source_fetch_failed", timed_out = true, observed = stopped,
+      message = stopped .. "; it is unknown whether this node is behind." }
+  end
   if not fetched or fetched.code ~= 0 then
     return { ok = false, status = "source_fetch_failed", error = "source_fetch_failed", observed = trim(fetched and fetched.stdout or ""),
       message = "origin could not be fetched, so it is unknown whether this node is behind." }
@@ -1259,6 +1282,13 @@ function M.run(options)
     local name = facts.tree:match("([^/]+)$") or ""
     local expected = name == "wasm-agent" and "main" or name
     local synced = M.sync_source(facts.tree, expected)
+    if not synced.ok and synced.timed_out then
+      return {
+        ok = false, status = "source_sync_failed", error = synced.error, timed_out = true, tree = facts.tree,
+        observed = synced.observed, message = synced.observed .. ".",
+        next = "ask again when origin answers: `wa update`", installed_commit = facts.installed_commit,
+      }
+    end
     if not synced.ok then
       local reason = synced.error == "runtime_branch_not_integrated"
         and "integrate this worktree's commits into main, then ask again"

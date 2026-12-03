@@ -19,7 +19,9 @@
 #   4. and its second line says origin did not answer, after one wait;
 #   5. the WHOLE command - wa update and /update alike - costs that one bounded ask: the update itself does not ask
 #      origin again (its source sync used to run an unbounded `git fetch`), it ends "not updated: origin did not
-#      answer ..." (C2, Fable 03/12: one bounded ask for all of /update).
+#      answer ..." (C2, Fable 03/12: one bounded ask for all of /update);
+#   6. an origin that ANSWERS the ask and then stalls on the fetch is bounded too (120 s, WA_UPDATE_FETCH_SECONDS for the
+#      row): "not updated: the fetch stopped after N s; nothing was changed." (Fable 03/12).
 set -uo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 WA_BIN="${WA_BIN:-$HOME/.local/bin/wa}"
@@ -147,4 +149,41 @@ echo "  /update:   ended at ${S_END_MS} ms: $S_VERDICT"
 echo "  /update:   line 2 at ${S2_MS} ms: $S2"
 grep -q 'update_slash.lua' "$ROOT_DIR/lua/core/chat.lua" || fail "chat.lua does not run lua/core/update_slash.lua for /update"
 ok
+# ---- 6. origin answers the ask, then stalls on the fetch ----------------------------------------------------------
+# THE FIXTURE: a second scratch node whose origin is a local bare repository one commit ahead, reached through
+# remote.origin.uploadpack = git -c uploadpack.packObjectsHook='sleep 6;:' upload-pack: `git ls-remote` is answered at
+# once (it packs nothing), and the fetch hangs in pack-objects. WA_UPDATE_FETCH_SECONDS=2 keeps the row short (the
+# product bound is 120 s). Claims: the whole command ends after the bound, its last line names it - "the fetch stopped
+# after 2 s; nothing was changed" - and origin/main in the tree did not move.
+F="$S/stall"; mkdir -p "$F/home" "$F/install"
+( set -e; git init -q --bare "$F/origin.git"
+  git init -q "$F/wasm-agent"; cd "$F/wasm-agent"; mkdir -p lua/core
+  printf 'local M = {}\nM.PRODUCT_VERSION = "0.1.3"\nreturn M\n' > lua/core/build_identity.lua
+  git add -A; git -c user.name=t -c user.email=t@t commit -q -m one; git branch -q -M main
+  git remote add origin "$F/origin.git"; git push -q origin main; git fetch -q origin
+  git clone -q -b main "$F/origin.git" "$F/ahead"; cd "$F/ahead"; echo two > two
+  git add two; git -c user.name=t -c user.email=t@t commit -q -m two; git push -q origin main
+  git -C "$F/wasm-agent" config remote.origin.uploadpack "git -c uploadpack.packObjectsHook='sleep 6;:' upload-pack" ) \
+  || fail "stalling-origin fixture"
+printf '%s\n' "$F/wasm-agent" > "$F/install/runtime-worktree.txt"
+cp "$S/install/wa-sentinel" "$F/install/wa-sentinel"
+printf 'commit=%s\n' "$(git -C "$F/wasm-agent" rev-parse HEAD)" > "$F/install/installed.txt"
+BEFORE="$(git -C "$F/wasm-agent" rev-parse origin/main)"
+T0=$(date +%s%N)
+( cd / && env HOME="$F/home" WASM_AGENT_HOME="$F/home" WA_INSTALL_DIR="$F/install" WASM_AGENT_LUA_ROOT="$ROOT_DIR" \
+    WA_UPDATE_FETCH_SECONDS=2 WA_RELEASE_FEED=off WA_UPDATE_CHECK_TRANSPORT=none WA_ROW_TOKEN="$TOKEN" \
+    timeout 20 "$WA_BIN" update --detach 2>&1; echo "__end__ rc=$?" ) | stamp > "$S/stall.txt"
+ST_END_LINE="$(grep -n ' __end__ ' "$S/stall.txt" | cut -d: -f1)"; ST_END_MS="$(ms_of "$S/stall.txt" "$ST_END_LINE")"
+ST_VERDICT="$(text_of "$S/stall.txt" $((ST_END_LINE - 1)))"
+[ "$ST_VERDICT" = "not updated: the fetch stopped after 2 s; nothing was changed." ] \
+  || fail "a stalled fetch did not end with its named answer: $ST_VERDICT
+  all: $(cat "$S/stall.txt")"
+ok
+[ "$ST_END_MS" -ge 2000 ] && [ "$ST_END_MS" -lt 6000 ] || fail "a stalled fetch ended at $ST_END_MS ms (bound 2 s; the hang is 6 s)"
+ok
+[ "$(git -C "$F/wasm-agent" rev-parse origin/main)" = "$BEFORE" ] || fail "origin/main moved after a stopped fetch"
+ok
+grep -q 'fetch_origin(facts.tree)' "$ROOT_DIR/lua/core/update.lua" || fail "wa update --check does not use the bounded fetch"
+ok
+echo "  stalled fetch: ended at ${ST_END_MS} ms: $ST_VERDICT"
 echo "update first line ok: $checks checks (budget ${BUDGET_MS} ms, origin hanging ${HANG_S} s)"
