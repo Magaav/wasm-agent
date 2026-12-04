@@ -49,7 +49,7 @@
 set -uo pipefail
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 REPO="Magaav/wasm-agent"
-commit=; tree="$ROOT"; tag=; targets=; out=; index=; reason=; check=0; publish=1; build_only=0; upload_only=0
+commit=; tree="$ROOT"; tag=; targets=; out=; index=; reason=; check=0; publish=1; build_only=0; upload_only=0; binaries=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --commit)  [ "$#" -ge 2 ] || { echo 'linux-channel: commit_value_required' >&2; exit 1; }; commit=$2; shift 2 ;;
@@ -60,6 +60,7 @@ while [ "$#" -gt 0 ]; do
     --index)   [ "$#" -ge 2 ] || { echo 'linux-channel: index_value_required' >&2; exit 1; }; index=$2; shift 2 ;;
     --reason)  [ "$#" -ge 2 ] || { echo 'linux-channel: reason_value_required' >&2; exit 1; }; reason=$2; shift 2 ;;
     --check)   check=1; shift ;;
+    --binaries) [ "$#" -ge 2 ] || { echo 'linux-channel: binaries_value_required' >&2; exit 1; }; binaries=$2; shift 2 ;;
     --no-publish) publish=0; shift ;;
     --build-only) build_only=1; shift ;;
     --upload-only) upload_only=1; shift ;;
@@ -181,7 +182,8 @@ build_channel() {
     case "$triple" in x86_64-*) arch=x64 ;; *) arch=arm64 ;; esac
     log="$out/build-$arch.log"
     say "building $triple -> wa-linux-$arch-musl-$short.tar.gz"
-    if ! bash "$tree/scripts/release-linux.sh" --commit "$commit" --out "$out" --target "$triple" > "$log" 2>&1; then
+    # --binaries: the node release already built these bytes (one build per architecture, 04/12); package them.
+    if ! bash "$tree/scripts/release-linux.sh" --commit "$commit" --out "$out" --target "$triple" ${binaries:+--binaries "$binaries"} > "$log" 2>&1; then
       tail -20 "$log" >&2
       fail "build_failed: scripts/release-linux.sh --target $triple (log $log)"
     fi
