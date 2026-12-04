@@ -123,18 +123,24 @@ export function landQuick({missionsDir, repo, landerRepo = null, dryRun = false}
 /// rejection, never a landing of bytes nobody proved.
 export function landingQueueLand({canonical}) {
   return async ({request}) => {
+    const owner = (/(?:^|\s)owner:([A-Za-z0-9._:-]+)/.exec(String(request.note || '')) || [])[1] || '';
+    if (!owner) return {ok: false, cause: 'policy_refused', detail: 'the request names no owner: the lane lands only for a leased owner', files: [], rows: ''};
     const tip = await run('git', ['-C', canonical, 'rev-parse', `refs/heads/${request.branch}^{commit}`], {timeoutMs: CAPS.merge});
     const got = (tip.stdout || '').trim();
     if (got !== request.sha) return {ok: false, cause: 'stale_sha', detail: `the branch tip is ${got.slice(0, 12) || '(none)'}, the request read ${request.sha.slice(0, 12)}`};
     const started = Date.now();
-    const out = await run(process.execPath, [path.join(canonical, 'scripts', 'landing-queue.mjs'), 'land', '--branch', request.branch, '--repo', canonical],
+    // THE LANE LANDS ON BEHALF OF THE OWNER (04/12): the request note names the leased session (owner:<id>). landing-queue
+    // refuses a land with no owner (owner_required), and the lane unit has no session in its environment, so the owner is
+    // passed explicitly. The queue still checks that the owner is a live session before it lands anything.
+    const out = await run(process.execPath, [path.join(canonical, 'scripts', 'landing-queue.mjs'), 'land', '--branch', request.branch, '--repo', canonical, '--owner', owner],
       {timeoutMs: CAPS.rows, cwd: canonical});
     const text = `${out.stdout}${out.stderr}`;
     const base = {seconds: Math.round((Date.now() - started) / 1000), tail: text.trim().split('\n').slice(-6).join('\n')};
     if (out.timedOut) return {ok: false, cause: 'other', detail: `landing-queue land hit its ${CAPS.rows / 60000} min cap`, ...base};
     const landed = await mainContains(canonical, request.sha);
     if (landed) return {ok: true, cause: null, detail: 'landed', installPending: false, ...base};
-    const cause = /conflict/i.test(text) ? 'conflict'
+    const cause = /owner_required|owner_stale|owner_ended|owner_unknown|owner_unverifiable|owner_not_a_session_id/.test(text) ? 'policy_refused'
+      : /conflict/i.test(text) ? 'conflict'
       : /checks_failed|red/i.test(text) ? 'own_rows_red'
       : /refused/i.test(text) ? 'policy_refused'
       : 'other';

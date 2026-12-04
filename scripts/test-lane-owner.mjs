@@ -123,4 +123,13 @@ for (const file of ['scripts/landing-queue.mjs', 'scripts/lane-owner.mjs', 'scri
 }
 eq(evaluate(policy, ['lua/core/chat.lua']).needsReview, false, 'an ordinary file does not');
 
+// ---- 7. the lander lands on behalf of the owner, and says an owner refusal as one (04/12) ----------------
+const stepsSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'lib', 'queue', 'steps.mjs'), 'utf8');
+ok(/'--owner', owner]/.test(stepsSrc), 'the lander passes --owner to landing-queue land');
+ok(/owner_required|owner_stale/.test(stepsSrc), 'an owner refusal is policy_refused, not own_rows_red');
+const {landingQueueLand} = await import('./lib/queue/steps.mjs');
+const noOwner = await landingQueueLand({canonical: home})({request: {id: 9, branch: 'change/x', sha: SHA, note: ''}});
+eq(noOwner.ok, false, 'a request with no owner is refused');
+eq(noOwner.cause, 'policy_refused', 'and named as policy_refused');
+
 console.log(`lane-owner: ${checks} checks ok`);
