@@ -547,3 +547,31 @@ Two residues from the 2026-11-10 night wave, both recorded rather than remembere
   for `lua/core/canonical_guard.lua`, never the authority: a write/edit into the canonical checkout, or a
   bash/`operation start` command that would write there, is refused at the tool layer with the rule and the
   worktree to use — unless the caller's session id is the holder. Reads stay allowed.
+
+## The owned land lane: a wa session owns it, the lane's unit executes it (04/12)
+
+Landing needed a Claude seat or the operator's hand, because `land` refuses every session (the 26/11 rule above).
+The lane can now be OWNED by a wa session without moving the merge into it:
+
+```
+node scripts/lane-owner.mjs grant --session <id> [--hours 24]   # OPERATOR, in a plain terminal (refused in a session)
+node scripts/lane-owner.mjs install-unit                        # OPERATOR, once: wa-land-lane.service + ~/wasm-agent/q-clone
+node scripts/lane-owner.mjs request --session <id> --branch change/x   # the OWNER session: queue a PROVEN branch
+node scripts/lane-owner.mjs status | revoke | clear             # clear (operator) lifts STOPPED after a red landing
+```
+
+- **Ownership** is `~/.wasm-agent/lane/land.lease` (0600, one session, at most 72 h). Only the operator grants it; the
+  guard is the same function `land` refuses with (`scripts/lib/lane-guard.mjs`, one copy).
+- **Execution** is `scripts/q-runner.mjs --lander landing-queue` in `wa-land-lane.service`, outside every wa process
+  tree: it holds land.token and runs `landing-queue land` in the canonical checkout. No session merges or pushes.
+- **Before the lander runs**, the runner re-checks (`lib/lane-lease.mjs admit`): the lease names the request's owner,
+  the lane is not STOPPED, the branch tip is the sha that was requested, and a GREEN proof of exactly that sha exists.
+  No owner or STOPPED: the request waits. Any other failure: rejected.
+- **Gates**: `policies/landing-policy.json` review paths (now including the lane's own files - a lane cannot land a
+  change to its own rules) and any diff over 400 lines wait at `needs_review` for the review lane's token.
+- **The stop**: the first rejected landing writes `land.STOPPED`; nothing lands until the operator clears it.
+- **Audit**: every grant, request, admission, refusal, landing and stop is a line in `~/.wasm-agent/lane/land-lane.log`.
+- Known limit: a session id is not a secret, so "the owner" is a name the operator chose, not an authentication of the
+  caller; what keeps a landing safe is the proof, the gates and the stop. Session end does not yet end the lease
+  (expiry and revoke do).
+

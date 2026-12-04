@@ -1,0 +1,152 @@
+// THE LAND LANE'S OWNER: a lease the operator grants to one wa session (Victor 04/12, change/wa-owns-the-lane).
+//
+// Ownership and execution are two different things, and only the first moves into a session:
+//   * OWNERSHIP - which session decides what lands and in what order - is this lease. Only the operator grants it
+//     (scripts/lane-owner.mjs grant refuses inside a session, by the same rule landing-queue uses), it names one
+//     session, and it ends at its expiry or on revoke. No model can grant itself the lane.
+//   * EXECUTION - the merge and the push - stays in the lane's own unit (scripts/q-runner.mjs --lander landing-queue,
+//     a systemd user unit outside every wa process tree), which holds land.token. The 26/11 guard is untouched: no
+//     session ever merges, pushes or reads the token.
+//
+// THE STOP: the first rejected landing writes STOPPED, and the runner takes nothing until the operator clears it.
+// A lane that keeps going after a red landing is how one bad change becomes three.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export const MAX_HOURS = 72;
+export const DEFAULT_HOURS = 24;
+
+export function laneDir(home = os.homedir()) { return path.join(home, '.wasm-agent', 'lane'); }
+export function leasePath(home = os.homedir()) { return path.join(laneDir(home), 'land.lease'); }
+export function stoppedPath(home = os.homedir()) { return path.join(laneDir(home), 'land.STOPPED'); }
+export function auditPath(home = os.homedir()) { return path.join(laneDir(home), 'land-lane.log'); }
+
+function writePrivate(file, body) {
+  fs.mkdirSync(path.dirname(file), {recursive: true, mode: 0o700});
+  const temp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(temp, body, {mode: 0o600});
+  fs.renameSync(temp, file);
+}
+
+/// One line per decision, append-only, so what the lane did can be read after the fact (who owned it, which
+/// proof, why it refused). Never a secret: the lease holds no token and the lines hold no file contents.
+export function audit(home, event) {
+  const line = JSON.stringify({at: new Date().toISOString().replace(/\.\d+Z$/, 'Z'), ...event});
+  fs.mkdirSync(laneDir(home), {recursive: true, mode: 0o700});
+  fs.appendFileSync(auditPath(home), `${line}\n`, {mode: 0o600});
+  return line;
+}
+
+export function readLease(home = os.homedir()) {
+  try { return JSON.parse(fs.readFileSync(leasePath(home), 'utf8')); } catch { return null; }
+}
+
+/// {ok, lease, why}. A lease file that is not 0600, unreadable, expired or malformed is NOT a lease.
+export function leaseActive({home = os.homedir(), now = Date.now() / 1000} = {}) {
+  let stat = null;
+  try { stat = fs.lstatSync(leasePath(home)); } catch { return {ok: false, lease: null, why: 'no lease: the operator has not granted the land lane to any session (lane-owner.mjs grant)'}; }
+  if (!stat.isFile()) return {ok: false, lease: null, why: `${leasePath(home)} is not a regular file`};
+  if ((stat.mode & 0o077) !== 0) return {ok: false, lease: null, why: `${leasePath(home)} is mode 0${(stat.mode & 0o777).toString(8)} - 0600 or stricter`};
+  const lease = readLease(home);
+  if (!lease || typeof lease.session !== 'string' || !lease.session || !Number.isFinite(lease.expires_at)) return {ok: false, lease, why: 'the lease file is malformed'};
+  if (now >= lease.expires_at) return {ok: false, lease, why: `the lease of session ${lease.session} expired at ${new Date(lease.expires_at * 1000).toISOString()}`};
+  return {ok: true, lease, why: null};
+}
+
+export function grant({home = os.homedir(), session, hours = DEFAULT_HOURS, now = Date.now() / 1000, by = os.userInfo().username}) {
+  if (!session || !/^[A-Za-z0-9._:-]{4,128}$/.test(session)) throw new Error('grant needs --session <id> (letters, digits, . _ : -)');
+  const h = Number(hours);
+  if (!Number.isFinite(h) || h <= 0 || h > MAX_HOURS) throw new Error(`--hours must be more than 0 and at most ${MAX_HOURS}`);
+  const lease = {v: 1, session, granted_by: by, granted_at: Math.floor(now), expires_at: Math.floor(now + h * 3600)};
+  writePrivate(leasePath(home), `${JSON.stringify(lease, null, 2)}\n`);
+  audit(home, {event: 'granted', session, hours: h, by});
+  return lease;
+}
+
+export function revoke({home = os.homedir(), why = 'revoked'} = {}) {
+  const lease = readLease(home);
+  try { fs.unlinkSync(leasePath(home)); } catch { /* nothing to revoke */ }
+  audit(home, {event: 'revoked', session: lease ? lease.session : null, why});
+  return lease;
+}
+
+export function stopped(home = os.homedir()) {
+  try { return JSON.parse(fs.readFileSync(stoppedPath(home), 'utf8')); } catch { return null; }
+}
+
+export function stop(home, {why, request = null}) {
+  const body = {at: new Date().toISOString().replace(/\.\d+Z$/, 'Z'), why, request};
+  writePrivate(stoppedPath(home), `${JSON.stringify(body)}\n`);
+  audit(home, {event: 'stopped', why, request});
+  return body;
+}
+
+export function clearStop(home = os.homedir()) {
+  const was = stopped(home);
+  try { fs.unlinkSync(stoppedPath(home)); } catch { /* not stopped */ }
+  audit(home, {event: 'cleared', was});
+  return was;
+}
+
+/// The owner a request was submitted for: the journal note carries `owner:<session>`.
+export function ownerOf(note) {
+  const m = /(?:^|\s)owner:([A-Za-z0-9._:-]+)/.exec(String(note || ''));
+  return m ? m[1] : null;
+}
+
+/// The newest GREEN proof of exactly this commit, or null. Records are landing-queue's proof records
+/// (history --proves --json): a red, a died or a proof of another commit never counts.
+export function greenProof(records, sha) {
+  for (const record of Array.isArray(records) ? records : []) {
+    if (!record || record.verdict !== 'green') continue;
+    if (typeof record.sha === 'string' && sha && record.sha === sha) return record;
+  }
+  return null;
+}
+
+/// The size gate: a diff this large waits for a person even with an owner and a green proof.
+export const REVIEW_LINES = 400;
+
+/// Everything the runner checks before it lets the lander touch a request. {ok, cause, why}.
+/// `proofs` is landing-queue's proof records; `tip` the branch's current commit in the lander's repo.
+export function admit({home = os.homedir(), request, proofs, tip, now = Date.now() / 1000}) {
+  const stop0 = stopped(home);
+  if (stop0) return {ok: false, wait: true, cause: 'lane_stopped', why: `the lane is STOPPED since ${stop0.at} (${stop0.why}); the operator clears it with lane-owner.mjs clear`};
+  const held = leaseActive({home, now});
+  if (!held.ok) return {ok: false, wait: true, cause: 'no_lease', why: held.why};
+  const owner = ownerOf(request.note);
+  if (owner !== held.lease.session) return {ok: false, cause: 'policy_refused', why: `the request names owner ${owner || '(none)'}, the lane is leased to ${held.lease.session}`};
+  if (tip && tip !== request.sha) return {ok: false, cause: 'stale_sha', why: `the branch moved: its tip is ${tip.slice(0, 12)}, the request read ${request.sha.slice(0, 12)}`};
+  const proof = greenProof(proofs, request.sha);
+  if (!proof) return {ok: false, cause: 'policy_refused', why: `no green proof of ${request.sha.slice(0, 12)} (landing-queue prove it first)`};
+  return {ok: true, cause: null, why: null, proof, lease: held.lease};
+}
+
+// THE REOPEN (04/12, change/lane-reopen): a request the LANE rejected because of a lane or owner bug (the old
+// `owner_required` landing, before aacefefd) can be put back in the queue. Only for those causes, and only by the
+// operator (lane-owner.mjs reopen, which refuses inside a session). Any other rejection stays closed: a reviewed
+// rejection is an answer, and reopening it would be a way to land it anyway.
+export const LANE_BUG_CAUSES = ['owner_required', 'owner_stale', 'owner_ended', 'owner_unknown', 'owner_unverifiable', 'owner_not_a_session_id'];
+
+/// {ok, why, id}. `db` is the queue's journal (lib/queue/journal.mjs openJournal).
+export function reopenRejected(db, id, {why, home = os.homedir(), at = new Date().toISOString().replace(/\.\d+Z$/, 'Z')} = {}) {
+  const n = Number(id);
+  if (!Number.isInteger(n) || n <= 0) return {ok: false, why: 'reopen needs a request id'};
+  if (!why || String(why).trim().length < 8) return {ok: false, why: 'reopen needs --why <reason> (at least 8 characters): the reason is the record'};
+  const row = db.prepare('SELECT verdict, cause, payload FROM verdicts WHERE req = ?').get(n);
+  if (!row) return {ok: false, why: `request ${n} has no verdict: it is not closed, so there is nothing to reopen`};
+  if (row.verdict !== 'rejected') return {ok: false, why: `request ${n} was ${row.verdict}, not rejected: only a rejection is reopened`};
+  const text = `${row.cause || ''} ${row.payload || ''}`;
+  const laneBug = LANE_BUG_CAUSES.find(c => text.includes(c));
+  if (!laneBug) return {ok: false, why: `request ${n} was rejected for ${row.cause || 'an unknown cause'}, not a lane bug (${LANE_BUG_CAUSES.join(', ')}): it stays closed`};
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('DELETE FROM verdicts WHERE req = ?').run(n);
+    db.prepare('INSERT INTO transitions(req, at, state, cause, evidence) VALUES(?, ?, ?, ?, ?)')
+      .run(n, new Date().toISOString(), 'queued', 'reopened by the operator', `lane bug ${laneBug}: ${String(why).slice(0, 300)}`);
+    db.exec('COMMIT');
+  } catch (error) { try { db.exec('ROLLBACK'); } catch {} throw error; }
+  audit(home, {event: 'reopened', id: n, cause: row.cause, lane_bug: laneBug, why: String(why).slice(0, 300)});
+  return {ok: true, why: null, id: n, lane_bug: laneBug};
+}

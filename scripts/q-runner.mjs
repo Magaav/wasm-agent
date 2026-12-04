@@ -21,7 +21,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {openJournal, nextRunnable, transition, verdict, lastState, isOpen} from './lib/queue/journal.mjs';
-import {mainContains, landQuick, noopStep, CAPS} from './lib/queue/steps.mjs';
+import {mainContains, landQuick, landingQueueLand, noopStep, CAPS} from './lib/queue/steps.mjs';
+import {admit, stop as stopLane, audit as laneAudit} from './lib/lane-lease.mjs';
+import {spawnSync} from 'node:child_process';
 import {writeRework, escalate, renderRework} from './lib/queue/rework.mjs';
 import {wakeSession} from './lib/queue/wake.mjs';
 
@@ -118,7 +120,23 @@ export async function runOnce(db, opts = {}) {
   const row = nextRunnable(db);
   if (!row) return null;
   if (!isOpen(db, row.id)) return null;
-  return {id: row.id, ...(await runRequest(db, row, {repo, steps, log, ...opts}))};
+  // THE OWNED LANE (change/wa-owns-the-lane): with a gate, nothing reaches the lander unless the lease names this
+  // request's owner, the lane is not STOPPED, the tip is the sha read and a green proof of that sha exists. A lane
+  // with no owner or a STOPPED lane WAITS (the request stays queued); a request that fails a rule is rejected.
+  if (opts.gate) {
+    const verdict0 = await opts.gate(row);
+    if (!verdict0.ok && verdict0.wait) return {id: row.id, outcome: 'waiting', cause: verdict0.cause, why: verdict0.why};
+    if (!verdict0.ok) {
+      const payload = {cause: verdict0.cause, branch: row.branch, sha: row.sha.slice(0, 12), detail: verdict0.why, files: [], rows: ''};
+      verdict(db, row.id, {verdict: 'rejected', cause: payload.cause, payload});
+      if (opts.onRejected) opts.onRejected(row, payload);
+      return {id: row.id, outcome: 'rejected', cause: payload.cause};
+    }
+  }
+  const done = await runRequest(db, row, {repo, steps, log, ...opts});
+  if (done.outcome === 'rejected' && opts.onRejected) opts.onRejected(row, {cause: done.cause});
+  if (done.outcome === 'landed' && opts.onLanded) opts.onLanded(row, done);
+  return {id: row.id, ...done};
 }
 
 /// Block until something is queued - on the journal's own write, not on a clock. The fallback poll exists for
@@ -170,7 +188,25 @@ if (invokedDirectly) {
   }
   const db = openJournal(dbFile);
   // The lander's tree is where the pin must live (see steps.mjs): its own default unless --lander-repo names it.
-  const step = landQuick({missionsDir: missions, repo, landerRepo: flags['lander-repo'] || null, dryRun: Boolean(flags['dry-run'])});
+  // --lander landing-queue: the OWNED lane (change/wa-owns-the-lane). It lands only proven requests of the leased
+  // owner, through landing-queue land in the canonical checkout, and stops at the first rejection.
+  const owned = flags.lander === 'landing-queue';
+  const step = owned ? landingQueueLand({canonical})
+    : landQuick({missionsDir: missions, repo, landerRepo: flags['lander-repo'] || null, dryRun: Boolean(flags['dry-run'])});
+  const home = os.homedir();
+  const gate = owned ? async (row) => {
+    const tip = spawnSync('git', ['-C', canonical, 'rev-parse', `refs/heads/${row.branch}^{commit}`], {encoding: 'utf8'});
+    const proofsOut = spawnSync(process.execPath, [path.join(canonical, 'scripts', 'landing-queue.mjs'), 'history', '--proves', '--json', '--limit', '400'],
+      {cwd: canonical, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024});
+    let proofs = [];
+    try { proofs = JSON.parse(proofsOut.stdout || '[]'); } catch { proofs = []; }
+    const answer = admit({home, request: row, proofs, tip: (tip.stdout || '').trim()});
+    laneAudit(home, {event: answer.ok ? 'admitted' : (answer.wait ? 'waiting' : 'refused'), id: row.id, branch: row.branch, sha: row.sha, cause: answer.cause, why: answer.why,
+      owner: answer.lease ? answer.lease.session : undefined, proof_seconds: answer.proof ? answer.proof.seconds : undefined});
+    return answer;
+  } : null;
+  const onRejected = owned ? (row, payload) => { stopLane(home, {why: `#${row.id} ${row.branch} rejected (${payload.cause})`, request: row.id}); } : null;
+  const onLanded = owned ? (row, done) => { laneAudit(home, {event: 'landed', id: row.id, branch: row.branch, sha: row.sha, main: done.mainSha || null}); } : null;
   // The lander is one program: it merges, regenerates, runs the branch's own rows and pushes last. The queue's
   // three transitions still bracket it, because the phases it reports are what a reader wants to see, and the
   // caps belong to the rows above.
@@ -179,7 +215,9 @@ if (invokedDirectly) {
   const loop = async () => {
     await resume();
     for (;;) {
-      const done = await runOnce(db, {repo, steps, log});
+      const done = await runOnce(db, {repo, steps, log, gate, onRejected, onLanded});
+      // A WAITING LANE (no owner, or STOPPED) is not work: it re-asks once a minute, never a spin.
+      if (done && done.outcome === 'waiting') { log(`#${done.id} waiting: ${done.why}`); if (flags.once) return; await new Promise((r) => setTimeout(r, 60_000)); continue; }
       if (done) { log(`#${done.id} ${done.outcome}${done.cause ? ` (${done.cause})` : ''}`); if (flags.once) return; continue; }
       if (flags.once) return;
       await waitForWork(db, {dbFile});

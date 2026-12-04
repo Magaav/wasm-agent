@@ -89,6 +89,8 @@ return {
   ['contains_requires_read']='diagnose.lua',
   ['content_required']='file_tools.lua, tools.lua',
   ['cost_budget_requires_rates']='subagents.lua',
+  ['cwd_missing']='tools.lua',
+  ['cwd_not_a_directory']='tools.lua',
   ['deploy_refused_by_hook']='update.lua',
   ['deploy_waiting']='nodes.lua',
   ['detached_runtime_tree']='update.lua',
