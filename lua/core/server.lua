@@ -1182,23 +1182,10 @@ local function adopted_result(id, author, caller, settled_state)
   -- below, so those marks would be a FALSE hint on an answer that carries the text: measured 23/11, the
   -- peer's answer said output_omitted=true with stdout="ok" beside it. Cleared for the streams that were
   -- really read, and the call-wide marks cleared only when both were.
-  local read_both = true
-  for _, stream in ipairs({ "stdout", "stderr" }) do
-    local page = toolslib.dispatch(memory, "operation",
-      { action = "read", id = id, stream = stream, offset = 0, limit = stream == "stdout" and 24576 or 8192 },
-      "master", ctx)
-    if type(page) == "table" and type(page.content) == "string" then
-      out[stream] = page.content
-      out[stream .. "_bytes"] = tonumber(page.available_bytes) or #page.content
-      out[stream .. "_omitted"] = nil
-    else
-      read_both = false
-    end
-  end
-  if read_both then
-    out.output_omitted = nil
-    out.output_hint = nil
-  end
+  dofile("lua/core/bash_result.lua").attach_streams(out, id, function(stream, offset, limit)
+    return toolslib.dispatch(memory, "operation",
+      { action = "read", id = id, stream = stream, offset = offset, limit = limit }, "master", ctx)
+  end)
   out.operation_id = id
   out.adopted = true
   if out.code == nil then out.code = tonumber(out.process_exit_code) or tonumber(out.command_code) or -1 end

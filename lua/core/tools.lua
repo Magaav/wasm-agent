@@ -3456,11 +3456,6 @@ function M.await_parallel_bash(operation_id, role, ctx)
   end
   -- The same page the pending module reads at, from one pair of constants (item 4): a direct bash
   -- answer and a handle over the same operation must clip at the same byte.
-  local pages = dofile("lua/core/codemode_pending.lua")
-  local stdout = M.dispatch(nil, "operation", { action = "read", id = operation_id,
-    stream = "stdout", offset = 0, limit = pages.STDOUT_PAGE_BYTES }, role, ctx, nil, true)
-  local stderr = M.dispatch(nil, "operation", { action = "read", id = operation_id,
-    stream = "stderr", offset = 0, limit = pages.STDERR_PAGE_BYTES }, role, ctx, nil, true)
   local code = tonumber(state.process_exit_code) or -1
   -- The phase breakdown of a PARALLEL command is aggregate evidence like a direct one's: the answer a
   -- caller receives no longer carries it (mission slim-tool-results, lua/core/bash_result.lua), so it
@@ -3468,18 +3463,16 @@ function M.await_parallel_bash(operation_id, role, ctx)
   if type(state.timing) == "table" and type(ctx) == "table" then
     ctx.execution_timing = { operation_id = operation_id, timing = state.timing }
   end
-  return { operation_id = operation_id, code = code, ok = code == 0,
-    stdout = type(stdout) == "table" and stdout.content or "",
-    stderr = type(stderr) == "table" and stderr.content or "",
+  local answer = { operation_id = operation_id, code = code, ok = code == 0, stdout = "", stderr = "",
     output_complete = state.output_complete == true,
-    stdout_bytes = type(stdout) == "table" and stdout.available_bytes or nil,
-    stderr_bytes = type(stderr) == "table" and stderr.available_bytes or nil,
     stdout_path = state.stdout_path, stderr_path = state.stderr_path,
-    stderr_truncated = type(stderr) == "table" and
-      (tonumber(stderr.available_bytes) or 0) > pages.STDERR_PAGE_BYTES or false,
-    stdout_truncated = type(stdout) == "table" and
-      (tonumber(stdout.available_bytes) or 0) > pages.STDOUT_PAGE_BYTES or false,
+    stdout_truncated = false, stderr_truncated = false,
     error = state.error, timing = state.timing, parallel = true }
+  -- Both streams through the one view (lua/core/bash_result.lua attach_streams): beginning, marker, END.
+  return dofile("lua/core/bash_result.lua").attach_streams(answer, operation_id, function(stream, offset, limit)
+    return M.dispatch(nil, "operation", { action = "read", id = operation_id,
+      stream = stream, offset = offset, limit = limit }, role, ctx, nil, true)
+  end)
 end
 
 -- The schema of the tool a refusal is about, read only when a refusal is rendered: it is what turns
