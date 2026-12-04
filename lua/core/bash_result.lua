@@ -122,6 +122,10 @@ function M.slim(value, args)
   -- exit was dropped while the same command run here kept it, and a command that exited 1 reached the
   -- caller as a success. The fact is kept under the one name KEEP declares for it.
   if out.code == nil and type(value.process_exit_code) == 'number' then out.code = value.process_exit_code end
+  -- THE HINT FOLLOWS THE TEXT (mission bash-is-true, 04/12): with both streams on the answer, the hint is what
+  -- the facts say - a call that reads the part left out, or nothing. An answer whose body another layer OMITTED
+  -- (a stream absent) keeps that layer's own hint untouched.
+  if type(out.stdout) == 'string' and type(out.stderr) == 'string' then out.output_hint = M.hint_for(out) end
   local said = type(args) == 'table' and M.rg_replace(args.command) or nil
   if said then out.note = out.note and (out.note .. ' ' .. said) or said end
   return out
@@ -189,6 +193,116 @@ function M.slim_for(name, args, value)
     if changed then return out end
   end
   return value
+end
+
+-- THE VIEW OF A LONG STREAM, ON EVERY PATH THAT RE-READS IT (mission bash-is-true, 04/12).
+--
+-- The host's own view of a stream that passed its budget is the beginning, a marker line and the END
+-- (rust/wa-operation View::text, docs/HOST.md "Exec output is bounded, and the clipping is visible"): the
+-- end of a build log is where the error is. Three Lua paths threw that view away and read the stream again
+-- as ONE page from offset 0 - a script's call (codemode_pending operation_result), a parallel batch
+-- (tools.await_parallel_bash) and a peer's adopted command (server adopted_result). MEASURED on v0.1.4,
+-- one run block: `seq 1 200000; echo THE-LAST-LINE` answered the first 24,576 bytes, no last line and no
+-- marker in the text; `seq 1 200000 >&2; echo FINAL-ERROR >&2; exit 2` answered the first 8,192 bytes of
+-- stderr - the final error of a failing command was the part dropped.
+-- The same three paths left `output_hint` on the answer ("add output=true ... to this call") beside the
+-- full text: the mark `operation await` puts on a body it OMITTED, never cleared when the body was read
+-- back. bash declares no `output` argument, and the hint appeared on every command that printed anything.
+--
+-- ONE OWNER NOW: the budget per stream, the split, the marker's words and the hint. A stream that fits its
+-- page is answered exactly as before, from one read. The budgets do not grow: stdout 24 KiB as the host
+-- splits it (8 + 16), stderr 8 KiB split 2 + 6.
+M.VIEW = { stdout = { page = 24 * 1024, head = 8 * 1024 }, stderr = { page = 8 * 1024, head = 2 * 1024 } }
+
+-- The longest prefix of at most `limit` bytes that does not end inside a UTF-8 character.
+local function whole_chars(text, limit)
+  if #text <= limit then return text end
+  local cut = limit
+  while cut > 0 do
+    local byte = text:byte(cut + 1)
+    if not byte or byte < 0x80 or byte >= 0xC0 then break end
+    cut = cut - 1
+  end
+  return text:sub(1, cut)
+end
+
+-- The marker line, in the host's own words (rust/wa-operation/src/lib.rs View::text). One sentence for
+-- one fact: scripts/test-bash-output-view.lua reads the Rust source and fails when the two drift.
+function M.elision_line(elided, head, tail, total)
+  return string.format("[%d bytes elided by the host: this view keeps the first %d and last %d of %d bytes, "
+    .. "and the whole stream is in the operation's output file]", elided, head, tail, total)
+end
+
+-- `read(offset, limit)` answers one `operation read` page (content, available_bytes, offset, next_offset)
+-- or nil. Answers nil when the stream could not be read at all - the caller keeps what it had.
+function M.stream_view(stream, read)
+  local spec = M.VIEW[stream]
+  local first = read(0, spec.page)
+  if type(first) ~= 'table' or type(first.content) ~= 'string' then return nil end
+  local total = math.floor(tonumber(first.available_bytes) or #first.content)
+  if total <= spec.page then
+    return { text = first.content, bytes = total, elided = 0, truncated = false }
+  end
+  local want = spec.page - spec.head
+  local last = read(total - want, want)
+  if type(last) ~= 'table' or type(last.content) ~= 'string' or last.content == '' then
+    -- The end could not be read: the first page, and the truth about how much is missing after it.
+    return { text = first.content, bytes = total, elided = math.max(0, total - spec.page), truncated = true,
+      cut_at = spec.page }
+  end
+  local head = whole_chars(first.content, spec.head)
+  local kept = math.floor((tonumber(last.next_offset) or 0) - (tonumber(last.offset) or 0))
+  if kept <= 0 then kept = #last.content end
+  local elided = math.max(0, total - #head - kept)
+  return { text = head .. "\n" .. M.elision_line(elided, #head, kept, total) .. "\n" .. last.content,
+    bytes = total, elided = elided, truncated = true, cut_at = #head }
+end
+
+-- THE HINT, FROM THE FACTS ON THE ANSWER. It exists only when bytes of a stream were left out, and it names
+-- a call that exists and works: the command's own operation id, the stream, and the byte where the beginning
+-- stops (read back from the marker line this module writes; the first page's length when there is no marker).
+-- Answers nil when nothing was left out, or when there is no id to read with.
+function M.hint_for(out)
+  if type(out) ~= 'table' or type(out.operation_id) ~= 'string' or out.operation_id == '' then return nil end
+  for _, stream in ipairs({ 'stdout', 'stderr' }) do
+    local text = out[stream]
+    if type(text) == 'string' and (out[stream .. '_truncated'] == true or (tonumber(out[stream .. '_elided_bytes']) or 0) > 0) then
+      local elided, head = text:match('%[(%d+) bytes elided by the host: this view keeps the first (%d+) and last')
+      local offset = tonumber(head) or #text
+      local missing = tonumber(out[stream .. '_elided_bytes']) or tonumber(elided) or 0
+      return string.format(
+        '%d bytes of %s are not shown: operation {action="read", id="%s", stream="%s", offset=%d} reads on from the cut',
+        missing, stream, out.operation_id, stream, offset)
+    end
+  end
+  return nil
+end
+
+-- Put both streams on a command's answer and make the call-wide marks say what is on it.
+-- `read(stream, offset, limit)` is the caller's own way to `operation read`; `op` is the id the hint names.
+-- The hint exists ONLY when bytes were left out, and it is a call that exists and works, with the real id
+-- and the offset of the cut. When a stream could not be read the call-wide marks are left as they were.
+function M.attach_streams(out, op, read)
+  local both = true
+  for _, stream in ipairs({ 'stdout', 'stderr' }) do
+    local view = M.stream_view(stream, function(offset, limit) return read(stream, offset, limit) end)
+    if view then
+      out[stream] = view.text
+      out[stream .. '_bytes'] = view.bytes
+      out[stream .. '_truncated'] = view.truncated
+      out[stream .. '_elided_bytes'] = view.elided
+      out[stream .. '_omitted'] = nil
+    else
+      both = false
+    end
+  end
+  if both then
+    out.output_omitted = nil
+    out.output_truncated = out.stdout_truncated == true or out.stderr_truncated == true
+    if out.operation_id == nil and op ~= nil then out.operation_id = tostring(op) end
+    out.output_hint = M.hint_for(out)
+  end
+  return out
 end
 
 return M
