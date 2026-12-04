@@ -230,6 +230,8 @@ grep -q '^# required rows for 1 named path(s)' <<< "$out" || fail "the command's
 ok
 out="$(bash scripts/required-rows.sh --paths "$unaccounted" 2>/dev/null)"; status=$?
 [ "$status" = 3 ] || fail "--paths on an unaccounted file exited $status, not 3"
+[ "$(grep -v '^#' <<< "$out")" = '*' ] || fail "the whole suite was not the single answer: $out"
+ok
 # A FACTORY TEST IS A TEST (04/12): factory/test-<x>.sh is the test of factory/<x>.sh, run as a check by
 # scripts/fast.sh. Before this, the carrier walk counted scripts/fast.sh as USING it - and the runner every row
 # goes through means the whole suite, so a one-script factory change ran 727 checks (release-tree-ready, 976 s).
@@ -238,7 +240,6 @@ out="$(bash scripts/required-rows.sh --paths factory/test-release-tree.sh 2>/dev
 grep -qx '[*]' <<< "$out" && fail "a factory test asked for the whole suite"
 out="$(bash scripts/required-rows.sh --paths factory/release-tree.sh 2>/dev/null)"; status=$?
 [ "$status" = 0 ] || fail "--paths on a factory script whose test is a check exited $status, not 0"
-[ "$(grep -v '^#' <<< "$out")" = '*' ] || fail "the whole suite was not the single answer: $out"
 ok
 # THE BASE THAT CANNOT BE RESOLVED IS NAMED, NOT GUESSED: nothing is read, so nothing is proved.
 bash scripts/required-rows.sh deadbeefdeadbeefdeadbeefdeadbeefdeadbeef > /dev/null 2> "$WORK/base.err"; status=$?
