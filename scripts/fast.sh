@@ -1603,6 +1603,10 @@ WA_BIN="$bin" check session-isolation bash scripts/test-session-isolation.sh
 # worker's commit landed in another live session's worktree). Seconds to a minute, no ports, no provider.
 WA_BIN="$bin" check git-env-isolation bash scripts/test-git-env-isolation.sh
 WA_BIN="$bin" check tool-env-allow bash scripts/test-tool-env-allow.sh
+# The node's local token (rust/wa-capabilities/src/local_token.rs), on a real scratch node: the file's mode, shape
+# and rotation, the token resolving as the master and a wrong one not, /node/name refusing a guest and an invalid
+# session, /sync/tick gone from HTTP, and the token absent from the node's and a tool child's environment.
+check local-token node scripts/test-local-token.cjs "$bin"
 # A session whose mission was stopped must STAY stopped (22/11): the verb a stop recipe runs parks it,
 # its due wake is held rather than dropped or dispatched, `wa chat --resume`/`--continue` refuse it by name,
 # and the release runs that same wake exactly once. Cross-process by construction - the park is written by
