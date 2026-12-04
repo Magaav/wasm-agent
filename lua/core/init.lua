@@ -971,6 +971,10 @@ elseif command == "counters" then
   -- operator deciding whether durable scripts are worth building had no one command to run. Read-only,
   -- and it prints a per-day window because "high" is a rate (lua/core/counters.lua).
   os.exit(dofile("lua/core/counters.lua").cli(args) or 0)
+elseif command == "spend" then
+  -- `wa spend [--day YYYY-MM-DD] [--json]`: what the paid routes' replies cost, by provider and model, against the
+  -- daily ceiling (lua/core/spend.lua). READ-ONLY; the one reader of the day book on the command line.
+  os.exit(dofile("lua/core/spend.lua").cli(args) or 0)
 
 elseif command == "turns" then
   -- The turn feed (lua/core/turnfeed_cli.lua, docs/TURNS.md): the model's own `<turn>` notes, read out
