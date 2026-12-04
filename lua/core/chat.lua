@@ -802,6 +802,20 @@ function M.run(argv)
     -- pty: 20.6 s of silence after Enter with one peer, `work`, offline). Both now take what this process
     -- already has (`cached`), and the fresh reads happen at the idle prompt (`idle_refresh`, below), when
     -- nobody is waiting for an answer.
+    -- THE NODE IS RUNNING THIS SESSION'S TURN: THE LINE IS A NOTE FOR THAT TURN, NOT A SECOND RUN (Victor 04/12:
+    -- "TUI broke suddenly"). A wake's turn runs on the node and holds the session's one run claim, so a line typed
+    -- at this prompt used to start a local run that could only be refused (`run_resource_refused ... resource_busy`,
+    -- twice in one minute on session ebc21add) - the reader was locked out of a session that was plainly working.
+    -- The durable inbox the run reads at its next round already existed (`wa steer`); this is the prompt using it.
+    -- Only for a reader: a scripted caller keeps its exit-code contract (docs/SCRIPTED-RUNS.md).
+    if not scripted then
+      local steered = M.steer_live_run(agent.session_id, USER, line, M.pasted_images(line))
+      if steered then
+        view:line(cli_view.paint("  \226\134\170 sent to the turn the node is running (run "
+          .. tostring(steered.run_id or "?"):sub(1, 8) .. "): it reads this at its next round", "dim", view.live))
+        return true
+      end
+    end
     snapshot_status({ color = view.live, cached = true })
     publish_views({ max_age = local_views.MAX_AGE, cached = true, session_id = agent.session_id, ctx = { user_id = USER, role = "master", session_id = agent.session_id } })
     view:run_started()
@@ -834,6 +848,15 @@ function M.run(argv)
       -- The failure, not the three paths Lua prefixed it with (item 2): `human_line` is the same
       -- classification the row carries, with its leading locations stripped.
       view:failed(redact.text(run_failure.human_line(tostring(reply))))
+      -- THE CLAIM WAS TAKEN BETWEEN THE CHECK ABOVE AND THE START (a wake that fired in that instant): the words
+      -- are not dropped. They become the session's next turn, the rule a scripted caller already had (r8a/12).
+      if not scripted and M.claim_refused(reply) then
+        local kept = M.keep_refused_message(agent.session_id, line, agent.user, tostring(reply))
+        if kept then
+          view:line(cli_view.paint("  kept: another run holds this session, so this message is its next turn (wake "
+            .. kept .. ")", "dim", view.live))
+        end
+      end
     else
       -- The view prints the reply when nothing streamed (an error before the first
       -- token, or a provider without streaming), so the turn is never silent.
@@ -1864,6 +1887,59 @@ function M.keep_refused_message(session_id, message, owner, refusal)
     "kept: the start was refused, so this message is the session's next turn", { in_seconds = 60 })
   if type(armed) == "table" and armed.id then return tostring(armed.id) end
   return nil
+end
+
+-- THE RUN ANOTHER PROCESS IS SERVING FOR THIS SESSION, or nil. "Another process" is the whole point: this CLI's
+-- own turn takes typed lines through `agent.steer` at its round boundary, so the only run this prompt may steer
+-- from OUTSIDE is one whose steering row carries a different boot - the node's (a wake, a completion), the
+-- window's. `steering.live_target` applies the ledger's liveness rule (the serving process's presence heartbeat)
+-- WITHOUT writing its verdict, so a run whose process died is never handed a note, and looking changes nothing.
+function M.live_foreign_run(session_id, owner)
+  if type(session_id) ~= "string" or session_id == "" then return nil end
+  local loaded, steering = pcall(dofile, "lua/core/steering.lua")
+  if not loaded or type(steering) ~= "table" or type(steering.live_target) ~= "function" then return nil end
+  local ctx = { user_id = owner or "master", role = "master", session_id = session_id }
+  local ok, target = pcall(steering.live_target, ctx.user_id, session_id)
+  if not ok or type(target) ~= "table" or not target.run_id then return nil end
+  local known, info = pcall(function() return json.decode(host.runtime_info()) end)
+  local mine = known and type(info) == "table" and info.boot_id or nil
+  -- Unknown is not foreign: a process that cannot name its own boot cannot tell its run from another's.
+  if mine == nil or tostring(target.boot or "") == "" or tostring(target.boot) == tostring(mine) then return nil end
+  return target, steering, ctx
+end
+
+-- Queue `line` for that run. Answers the inbox row ({id, run_id, ...}) when the note was accepted, nil when there
+-- is no such run (the caller starts a turn, as before) or the ledger refused it - a refusal is never "sent".
+-- `run_id` is pinned in the request, so a run that settled between the two reads refuses
+-- (`no_active_steering_target` / `steering_target_changed`) instead of taking a note for a turn that ended.
+function M.steer_live_run(session_id, owner, line, images)
+  if type(line) ~= "string" or line:match("^%s*$") then return nil end
+  local target, steering, ctx = M.live_foreign_run(session_id, owner)
+  if not target then return nil end
+  local ok, row = pcall(steering.control, { action = "steer_session", session_id = session_id, text = line,
+    run_id = target.run_id, images = (type(images) == "table" and #images > 0) and images or nil,
+    idempotency_key = "tui:" .. tostring(host.uuid()) }, ctx)
+  if not ok or type(row) ~= "table" or row.error or not row.id then
+    return nil, ok and type(row) == "table" and row.error or tostring(row)
+  end
+  return row
+end
+
+-- The pictures a line names (`[Image #n]`), as the entries the host kept - what a steering note stores itself.
+function M.pasted_images(line)
+  local entries = {}
+  if not host.input_image then return entries end
+  for n in tostring(line):gmatch("%[Image #(%d+)%]") do
+    local decoded_ok, entry = pcall(json.decode, host.input_image(tonumber(n)) or "")
+    if decoded_ok and type(entry) == "table" then entries[#entries + 1] = entry end
+  end
+  return entries
+end
+
+-- Whether a failed start was THE CLAIM being held by another run (and not any other failure).
+function M.claim_refused(reply)
+  local text = tostring(reply)
+  return text:find("run_resource_refused", 1, true) ~= nil or text:find("resource_busy", 1, true) ~= nil
 end
 
 function M.exit_code(ok, agent)
