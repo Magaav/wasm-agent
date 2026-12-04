@@ -90,9 +90,21 @@ local dead = new_session('tui-steer-dead')
 served_elsewhere(dead, 'run-dead', 'boot-that-died', nil)
 check(chat.steer_live_run(dead, 'master', 'anyone?') == nil, 'no presence for that boot: nothing is steered')
 check(#inbox(dead) == 0, 'and no note waits for a run nobody is serving')
+-- LOOKING WRITES NOTHING: the ledger's own door (control -> recover) settles a run it judges dead; a reader
+-- pressing Enter must not be able to do that to another process's run.
+local function run_state(sid) return (rows('SELECT state FROM steering_runs WHERE session_id=?', { sid })[1] or {}).state end
+check(run_state(dead) == 'active', 'asking did not settle that run (state ' .. tostring(run_state(dead)) .. ')')
 local stale = new_session('tui-steer-stale')
 served_elsewhere(stale, 'run-stale', 'boot-that-stalled', 100000)
 check(chat.steer_live_run(stale, 'master', 'anyone?') == nil, 'a heartbeat far past the tolerance: nothing is steered')
+check(run_state(stale) == 'active', 'and asking did not settle it either')
+-- The presence row belongs to ANOTHER process than the one serving the run (a second terminal opened the session
+-- after the run began, and agent.new overwrote the row): the run cannot be shown live, so it is not steered.
+local taken = new_session('tui-steer-presence-taken')
+served_elsewhere(taken, 'run-taken', 'boot-of-the-node', 5)
+host.sql_exec('UPDATE session_presence SET boot=? WHERE session_id=?', json.encode({ 'boot-of-a-second-terminal', taken }))
+check(chat.steer_live_run(taken, 'master', 'anyone?') == nil, 'presence of another boot than the run: nothing is steered')
+check(run_state(taken) == 'active' and #inbox(taken) == 0, 'and nothing was written')
 
 -- ---- a settled run: the line is a turn again -------------------------------------------------------
 local done = new_session('tui-steer-done')

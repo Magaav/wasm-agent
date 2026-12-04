@@ -1892,16 +1892,15 @@ end
 -- THE RUN ANOTHER PROCESS IS SERVING FOR THIS SESSION, or nil. "Another process" is the whole point: this CLI's
 -- own turn takes typed lines through `agent.steer` at its round boundary, so the only run this prompt may steer
 -- from OUTSIDE is one whose steering row carries a different boot - the node's (a wake, a completion), the
--- window's. `steering_status` runs the ledger's own liveness rule first (`recover`: the serving process's
--- presence heartbeat), so a run whose process died reads `unknown` here and is never handed a note.
+-- window's. `steering.live_target` applies the ledger's liveness rule (the serving process's presence heartbeat)
+-- WITHOUT writing its verdict, so a run whose process died is never handed a note, and looking changes nothing.
 function M.live_foreign_run(session_id, owner)
   if type(session_id) ~= "string" or session_id == "" then return nil end
   local loaded, steering = pcall(dofile, "lua/core/steering.lua")
-  if not loaded or type(steering) ~= "table" or type(steering.control) ~= "function" then return nil end
+  if not loaded or type(steering) ~= "table" or type(steering.live_target) ~= "function" then return nil end
   local ctx = { user_id = owner or "master", role = "master", session_id = session_id }
-  local ok, status = pcall(steering.control, { action = "steering_status", session_id = session_id }, ctx)
-  local target = ok and type(status) == "table" and status.target or nil
-  if type(target) ~= "table" or target.state ~= "active" or not target.run_id then return nil end
+  local ok, target = pcall(steering.live_target, ctx.user_id, session_id)
+  if not ok or type(target) ~= "table" or not target.run_id then return nil end
   local known, info = pcall(function() return json.decode(host.runtime_info()) end)
   local mine = known and type(info) == "table" and info.boot_id or nil
   -- Unknown is not foreign: a process that cannot name its own boot cannot tell its run from another's.

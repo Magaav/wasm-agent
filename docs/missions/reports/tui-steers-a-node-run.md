@@ -21,14 +21,24 @@ durable inbox already existed (`lua/core/steering.lua`, the door `wa steer`), an
 
 ## Change
 
-- `chat.live_foreign_run(session, owner)`: the active steering run of this session whose boot is not this
-  process's, after the ledger's own liveness rule (the serving process's presence heartbeat).
+- `steering.live_target(owner, session)`: the run in flight, by the ledger's liveness rule (the serving
+  process's presence heartbeat), read without writing a verdict. `control` settles a run it judges dead
+  (`unknown`, notes `deferred`); a reader pressing Enter must not be able to do that to another process's run.
+- `chat.live_foreign_run(session, owner)`: that run, when its boot is not this process's.
 - `chat.steer_live_run(session, owner, line, images)`: queues the line for that run, pinned to its run id.
 - `turn()` asks first, for a reader only. When the note is accepted it draws one line and starts no run:
   `sent to the turn the node is running (run 516145b8): it reads this at its next round`.
 - A start that is still refused for a held claim (the wake fired between the check and the start) keeps the
   line as the session's next turn, the rule a scripted caller already had (`keep_refused_message`).
 - A scripted run (`--once`, piped stdin) is unchanged: same refusal, same exit codes.
+
+## Known limit
+
+`session_presence` holds one row per session and `agent.new` overwrites it. A second terminal opened on the
+session AFTER the node's run began takes the row, and the node's run can then no longer be shown live: the line
+is not steered, the start is refused as before, and the line is kept as the session's next turn. Measured on the
+live ledger 04/12 08:05 (-03): run `959fcd31` active with one boot, presence row carrying another. The same
+row is why `wa steer --status` from a shell can mark a live run `unknown`. Not fixed here.
 
 ## Not in this change
 
@@ -38,7 +48,7 @@ durable inbox already existed (`lua/core/steering.lua`, the door `wa steer`), an
 
 ## Row
 
-`scripts/test-tui-steers-a-node-run.lua` (25 checks, hermetic). It fails on the base at its first check
+`scripts/test-tui-steers-a-node-run.lua` (29 checks, hermetic). It fails on the base at its first check
 (`chat.lua has the door`).
 
 ## How to test it by hand
