@@ -1247,6 +1247,35 @@ local function session_cwd_refusal(path)
       .. "cwd explicitly." }
 end
 
+-- A DIRECTORY THE CALL ITSELF NAMED THAT IS NOT THERE IS REFUSED TOO (mission bash-is-true, Victor's ruling 04/12).
+-- The session rule above refuses a recorded directory that is gone; a directory the caller typed was handed to
+-- the host, which substituted the node's home and ran the command there with exit 0 and a cwd_note. MEASURED on
+-- v0.1.4: `pwd` with cwd "/nope/none" answered /home/victor, ok true, and a relative `touch` under that cwd
+-- created its file in the operator's home. A wrong directory is a typo the caller can fix; a command that ran
+-- somewhere else cannot be taken back. So: an ABSOLUTE directory the call named that is missing, or is not a
+-- directory, starts nothing. Not judged here, and unchanged: a relative path (the host resolves it), a
+-- directory a PEER resolved for itself (its own cwd_note rule, mission remote-bash-runs-in-the-project), and a
+-- host that cannot tell (an answer this code cannot read is not "missing").
+local function named_cwd_refusal(path)
+  if type(path) ~= "string" or path == "" then return nil end
+  if path:sub(1, 1) ~= "/" and not path:match("^%a:[/\\]") then return nil end
+  if not host.path_kind then return nil end
+  local ok, kind = pcall(host.path_kind, path)
+  if not ok or type(kind) ~= "string" then return nil end
+  if kind == "dir" then return nil end
+  if kind == "missing" then
+    return { error = "cwd_missing", cwd = path, cwd_source = "explicit", effect = "none",
+      note = "the directory this call named (" .. path .. ") does not exist, so nothing was started. "
+        .. "Name a directory that exists, or leave cwd out to run in the session's own directory." }
+  end
+  if kind == "file" then
+    return { error = "cwd_not_a_directory", cwd = path, cwd_source = "explicit", effect = "none",
+      note = "the path this call named as its directory (" .. path .. ") is a file, so nothing was started. "
+        .. "Name the directory that holds it, or leave cwd out to run in the session's own directory." }
+  end
+  return nil
+end
+
 -- Resolve a tool path against the session's directory. An absolute path is left alone; a relative
 -- path joins the session's worktree, so `read foo.lua` reads the session's copy, not the node's.
 -- With no session worktree the path is unchanged and the host resolves it against the node cwd.
@@ -2164,6 +2193,10 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
         local gone = session_cwd_refusal(from_session)
         if gone then return gone end
         args.cwd = from_session
+      elseif type(args._launch_cwd) == "table" and args._launch_cwd.source == "explicit" then
+        -- Same rule as `bash`: a directory the call named that is not there starts nothing.
+        local bad = named_cwd_refusal(args.cwd)
+        if bad then return bad end
       end
       -- The same two walls `bash` has had since the 11/11 home wipe: the text is refused before
       -- anything is launched, and the shell runs a command whose resolved targets refuse too. This
@@ -2500,6 +2533,10 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     if cwd_from_session then
       local gone = session_cwd_refusal(cwd)
       if gone then return gone end
+    elseif not ASKED_CWD_SOURCE[tostring(args.cwd_source or "")] then
+      -- A directory the CALL named: the same answer before anything runs (named_cwd_refusal above).
+      local bad = named_cwd_refusal(cwd)
+      if bad then return bad end
     end
     -- A common `git commit` path gets a bounded, opt-in pre-commit review. The first
     -- attempt with unread leads returns them without executing the command. A repeated
