@@ -2612,47 +2612,64 @@ fn start_ticker(spec: TickerSpec) -> bool {
     let thread = {
         let spec = std::sync::Arc::clone(&spec);
         let stop = std::sync::Arc::clone(&stop);
-        std::thread::spawn(move || {
-            let (flag, signal) = &*stop;
-            let mut ticks = 0usize;
-            // How many columns the last frame drew. A frame may rewrite those and no others, so
-            // this is the only state the motion needs - see `ticker_frame`.
-            let mut drawn = 0usize;
-            loop {
-                let (text, spec_row) = {
-                    let guard = spec.lock().unwrap_or_else(|error| error.into_inner());
-                    (ticker_render(&guard, ticks), guard.row)
-                };
-                // Resizing a ConPTY resets its margins. Reclaim the editor and
-                // footer while Lua is blocked, before drawing on the new last row.
-                let spec_row = refresh_editor_size().map(|rows| rows as u16).or(spec_row);
-                let (frame, cols) = ticker_frame(&text, drawn, spec_row);
-                drawn = cols;
-                // THE LIVE TICKER GIVES WAY AT A SHORT CONSOLE (Fable, 03/12): with the box below its floor
-                // there is no row of its own - the pinned request has the first rows and the status bar the
-                // last - and a frame written here would take one of theirs. The clock still ticks; only the
-                // drawing waits for a console that has room for it.
-                if panel_open() || !status_visible() || !status_line_has_a_row() { ticks = ticks.wrapping_add(1); std::thread::sleep(std::time::Duration::from_millis(TICKER_INTERVAL_MS)); continue; }
-                // Never erase to the end of the row: the reader's own typing starts one column
-                // after this line ends, and erasing from the cursor to the right takes it with it.
-                // Flushed every time: this text has no newline to flush it.
-                let _ = write_at_editor(&frame);
-                ticks = ticks.wrapping_add(1);
-                let guard = flag.lock().unwrap_or_else(|error| error.into_inner());
-                if *guard {
-                    break;
-                }
-                let (guard, _) = signal
-                    .wait_timeout(guard, std::time::Duration::from_millis(TICKER_INTERVAL_MS))
-                    .unwrap_or_else(|error| error.into_inner());
-                if *guard {
-                    break;
-                }
-            }
-        })
+        std::thread::spawn(move || ticker_thread(&spec, &stop, ticker_gives_way))
     };
     *slot = Some(Ticker { spec, stop, thread });
     true
+}
+
+/// Whether the live line gives way on this tick: an open panel or a hidden status has its row, and a
+/// short console has no row for it at all.
+///
+/// THE LIVE TICKER GIVES WAY AT A SHORT CONSOLE (Fable, 03/12): with the box below its floor there is no
+/// row of its own - the pinned request has the first rows and the status bar the last - and a frame
+/// written here would take one of theirs. The clock still ticks; only the drawing waits for a console
+/// that has room for it.
+fn ticker_gives_way() -> bool {
+    panel_open() || !status_visible() || !status_line_has_a_row()
+}
+
+/// The ticker thread's whole life: one frame per interval until `stop` is raised.
+///
+/// GIVING WAY IS NOT A WAY PAST THE STOP (04/12, found by `scripts/test-cli-ticker.lua` hanging). A tick
+/// that gave way used to `continue` before the stop check, so a ticker that gave way on EVERY tick - a
+/// console under the box's floor - never read the flag again and `stop_ticker`'s join never returned:
+/// the end of the run hung. Every tick now ends at the same wait, drawn or not, and `gives_way` decides
+/// the drawing only. It is a parameter so a test can hold it true without a console.
+fn ticker_thread(spec: &Mutex<TickerSpec>, stop: &(Mutex<bool>, std::sync::Condvar), gives_way: fn() -> bool) {
+    let (flag, signal) = stop;
+    let mut ticks = 0usize;
+    // How many columns the last frame drew. A frame may rewrite those and no others, so
+    // this is the only state the motion needs - see `ticker_frame`.
+    let mut drawn = 0usize;
+    loop {
+        let (text, spec_row) = {
+            let guard = spec.lock().unwrap_or_else(|error| error.into_inner());
+            (ticker_render(&guard, ticks), guard.row)
+        };
+        // Resizing a ConPTY resets its margins. Reclaim the editor and
+        // footer while Lua is blocked, before drawing on the new last row.
+        let spec_row = refresh_editor_size().map(|rows| rows as u16).or(spec_row);
+        let (frame, cols) = ticker_frame(&text, drawn, spec_row);
+        drawn = cols;
+        if !gives_way() {
+            // Never erase to the end of the row: the reader's own typing starts one column
+            // after this line ends, and erasing from the cursor to the right takes it with it.
+            // Flushed every time: this text has no newline to flush it.
+            let _ = write_at_editor(&frame);
+        }
+        ticks = ticks.wrapping_add(1);
+        let guard = flag.lock().unwrap_or_else(|error| error.into_inner());
+        if *guard {
+            break;
+        }
+        let (guard, _) = signal
+            .wait_timeout(guard, std::time::Duration::from_millis(TICKER_INTERVAL_MS))
+            .unwrap_or_else(|error| error.into_inner());
+        if *guard {
+            break;
+        }
+    }
 }
 
 /// host.ticker(spec_json) -> true | nil
@@ -2749,6 +2766,35 @@ mod ticker_tests {
         // A clock is not allowed to read backwards, whatever it is handed.
         assert_eq!(ticker_duration(-4.0), "0.0s");
         assert_eq!(ticker_duration(f64::NAN), "0.0s");
+    }
+
+    /// GIVING WAY IS NOT A WAY PAST THE STOP (04/12). The real loop, with a `gives_way` that is true on
+    /// every tick - what a console under the box's floor is: raising the stop must end the thread. Before,
+    /// the tick that gave way never reached the stop check and the join in `stop_ticker` never returned.
+    #[test]
+    fn a_ticker_that_gives_way_on_every_tick_still_stops() {
+        let line = std::sync::Arc::new(Mutex::new(spec("  {m}short {t}", 0)));
+        let stop = std::sync::Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (done, finished) = std::sync::mpsc::channel();
+        let thread = {
+            let (line, stop) = (std::sync::Arc::clone(&line), std::sync::Arc::clone(&stop));
+            std::thread::spawn(move || {
+                ticker_thread(&line, &stop, || true);
+                let _ = done.send(());
+            })
+        };
+        // A few ticks first: the failure was a loop that had stopped reading the flag, not a slow start.
+        std::thread::sleep(std::time::Duration::from_millis(3 * TICKER_INTERVAL_MS));
+        {
+            let (flag, signal) = &*stop;
+            *flag.lock().unwrap_or_else(|error| error.into_inner()) = true;
+            signal.notify_all();
+        }
+        assert!(
+            finished.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
+            "a ticker that gives way on every tick never read its stop flag: the end of the run hangs on the join"
+        );
+        let _ = thread.join();
     }
 
     #[test]
@@ -4844,7 +4890,19 @@ fn expire_notice() {
 /// Whether the run's status line has a row of its own: only on a console tall enough to hold the framed
 /// editor. Below `EDITOR_MIN_ROWS` the frame is the status bar and the chat, and the line gives way.
 fn status_line_has_a_row() -> bool {
-    console_size().is_some_and(|(_, rows)| rows >= EDITOR_MIN_ROWS)
+    size_holds_the_status_line(console_size())
+}
+
+/// The rule `status_line_has_a_row` applies to what the console answered. Pure, so a test decides it
+/// without a terminal.
+///
+/// NO SIZE IS NOT A SHORT CONSOLE (04/12, found by `scripts/test-cli-ticker.lua`). `console_size` answers
+/// `None` when stdout is not a terminal - a capture, a pipe, a file - and that used to read as "too
+/// short": the line never drew, so a captured run showed one frame and a clock at 0.0s. A console that
+/// answers nothing has no pinned request and no status bar to protect, so the line draws there exactly
+/// as it did before the floor existed; only a console that ANSWERS fewer rows than the box needs gives way.
+fn size_holds_the_status_line(size: Option<(i32, i32)>) -> bool {
+    size.map_or(true, |(_, rows)| rows >= EDITOR_MIN_ROWS)
 }
 
 fn status_visible() -> bool {
@@ -4943,13 +5001,21 @@ mod editor_geometry_tests {
 
     /// The run's line has a row of its own only on a console that can hold the box: on a shorter one the
     /// ticker gives way instead of writing over the pinned request. (`status_line_has_a_row` asks the
-    /// console; here the boundary is the one the constant names.)
+    /// console; `size_holds_the_status_line` is the rule it applies, asked here.)
     #[test]
     fn the_box_floor_is_the_status_lines_floor() {
         assert_eq!(EDITOR_MIN_ROWS, 10);
         for (rows, has_a_row) in [(3, false), (9, false), (10, true), (40, true)] {
-            assert_eq!(rows >= EDITOR_MIN_ROWS, has_a_row, "rows {rows}");
+            assert_eq!(size_holds_the_status_line(Some((80, rows))), has_a_row, "rows {rows}");
         }
+    }
+
+    /// NO SIZE IS NOT A SHORT CONSOLE (04/12): stdout that is not a terminal answers no size, and the line
+    /// draws there as it always did. Reading `None` as "too short" is what left a captured run with one
+    /// frame and a clock at 0.0s (`scripts/test-cli-ticker.lua`).
+    #[test]
+    fn a_console_that_answers_no_size_keeps_its_status_line() {
+        assert!(size_holds_the_status_line(None), "no terminal is not a short terminal");
     }
 }
 
