@@ -463,6 +463,12 @@ local CODES={
  selection_version_mismatch={message='the selection receipt and the `version` argument name different versions of the file ({origin}).',fix='send one version: either the receipt\'s, or none - read the file again if unsure.'},
  native_search_unavailable={message='this build has no native grep, so the search was refused rather than faked ({origin}).',fix='use `bash` with `rg`, or `read_many` for known paths.'},
  timeout={message='the tool ran past its deadline and was stopped; what it changed is unknown ({origin}).',fix='read the effect report before retrying; a narrower command or a longer `timeout_seconds` finishes inside the deadline.'},
+ -- IT RAN, AND THEN IT WAS STOPPED (mission bash-is-true, 04/12). Both codes fell to the unknown-code sentence:
+ -- "this node refused bash: deadline exceeded" with the fix "clear the condition ... then send the call again" -
+ -- for a command that had run for its whole timeout and printed, and for one whose shell exited leaving a child.
+ -- A refusal means nothing happened; here something did, and the answer carries what it printed.
+ deadline_exceeded={message='{tool} RAN until its deadline and was then stopped; it was not refused, and anything it printed before the stop is on this answer ({origin}).',fix='what it changed before the stop stands, so read the output before running it again. For work that needs longer raise `timeout_seconds`, or in a script start it with `wait_s: 0` and collect it with `wait(op)`.'},
+ background_descendants={message='{tool} RAN, and its shell exited leaving a background process, which was stopped; it was not refused, and its output up to then is on this answer ({origin}).',fix='what the command did before that stands. A bash call made in a script does not keep background children: start the long-lived process as its own call with `wait_s: 0`, and keep its command in the foreground of that call.'},
  invalid_timeout_seconds={message='`timeout_seconds` is not a number of seconds this node accepts ({origin}).',fix='send `timeout_seconds` as a whole number between 1 and 3600.'},
  command_raised={message='the shell command ran and the host raised while reading its result, so the effect is unknown ({origin}).',fix='read the operation\'s stdout/stderr paths from the result before deciding whether to run it again.'},
  run_cancelled={message='the run was cancelled, so this call was not dispatched ({origin}).',fix='start a new run if the work is still wanted; a cancelled run does not resume.'},
