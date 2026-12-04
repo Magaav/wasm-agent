@@ -1472,6 +1472,7 @@ if command -v node >/dev/null 2>&1; then
   # THE RUNNER STATE MACHINE (hunk 3): a crash mid-landing resumes from main, and the order is priority then
   # the id. Neither row pushes anything - the steps are injected - so both are shelf rows.
   check queue-resume node scripts/test-queue-resume.mjs
+  check lane-owner node scripts/test-lane-owner.mjs
   check queue-order node scripts/test-queue-order.mjs
   # THE DOOR IN THE FILE EVERY CALLER ALREADY KNOWS (hunk 4): submit queues and lands nothing, the policy
   # applies at the door, and `land` is still there until hunk 5 retires it on purpose.

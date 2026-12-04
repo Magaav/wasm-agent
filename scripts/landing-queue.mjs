@@ -57,6 +57,7 @@ import {
 } from './lib/landing-queue.mjs';
 import {parseCheckLog, baselineRecord, judgeRun, describeRun} from './lib/landing-baseline.mjs';
 import {deployGate} from './lib/deploy-gate.mjs';
+import {sessionContext} from './lib/lane-guard.mjs';
 import {holdLease, releaseLease, tryLease} from './lib/sqlite-lease.mjs';
 import {takeDoorSlotSync, releaseDoorSlot} from './lib/door-slots.mjs';
 import {SHIP_CHECK, shipOutcome} from './lib/ship-select.mjs';
@@ -399,7 +400,11 @@ const QUEUE_CODE = ['scripts/landing-queue.mjs', 'scripts/parse-check.mjs', 'scr
   // proof-records.mjs is IMPORTED by this file (the queue judges the proof record's windows and rows), so a snapshot
   // without it cannot start: measured 02/12 in stack-3b, the re-exec case of the lane row died with MODULE_NOT_FOUND
   // proof-records.mjs. A change to it is a change to the queue's rules, exactly as door-slots.mjs and parse-check.mjs.
-  'scripts/lib/proof-records.mjs'];
+  'scripts/lib/proof-records.mjs',
+  // lane-guard.mjs is IMPORTED by this file (the session guard land/reconcile refuse with, moved here 04/12 so
+  // scripts/lane-owner.mjs shares it): a snapshot without it could not start, and a change to it is a change to the
+  // queue's rules (test-landing-queue-lane's re-exec row, 04/12).
+  'scripts/lib/lane-guard.mjs'];
 // sqlite-open.mjs is imported by the queue's code: a snapshot without it could not start (re-exec would die).
 const QUEUE_CODE_EXTRA = ['scripts/gate-lane.mjs', 'scripts/queue.mjs', 'scripts/lib/sqlite-open.mjs', 'scripts/no-progress-watchdog.sh'];
 const SELF_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -1317,47 +1322,9 @@ async function recheckNewFailures({id, canonical, upstream, baseDigest, command,
 // And the lane must HOLD ITS TOKEN: `<home>/.wasm-agent/lane/land.token`, a regular file, mode 0600 or stricter, 32
 // characters or more. The path is NOT readable from an environment variable (an override is a bypass) and no flag or
 // variable skips any of this. `--dry-run` stays open to everyone: it merges and pushes nothing.
-const LANE_MARKERS = ['WASM_AGENT_SESSION_ID', 'WA_SESSION_ID', 'WA_SESSION', 'WA_MISSION'];
-
 function laneTokenPath() {
   const home = process.env.WASM_AGENT_HOME || process.env.HOME || '';
   return path.join(home, '.wasm-agent', 'lane', 'land.token');
-}
-
-/// The worker/session fact, named, or null. `opts.env`/`opts.ppidWalk` are the row's seam: a test cannot manufacture a
-/// `wa chat` ancestor, and refusing to test the rule because of that is how a guard rots.
-function sessionContext(opts = {}) {
-  const env = opts.env || process.env;
-  for (const marker of LANE_MARKERS) {
-    const value = env[marker];
-    if (typeof value === 'string' && value.trim() !== '') return `${marker} is set`;
-  }
-  if (String(env.WASM_AGENT_IN_TURN || '') === '1') return 'WASM_AGENT_IN_TURN=1';
-  const ancestor = (opts.ppidWalk || waAncestor)();
-  return ancestor ? `this process runs under ${ancestor}` : null;
-}
-
-/// Is an ancestor of this process a `wa` CLI? The rule is scripts/lib/turn-guard.sh's: the first token that is not an
-/// option is the subcommand, and `serve` is the node - everything else is a session (chat, run, call, ...).
-function waAncestor(startPid = process.pid) {
-  let pid = startPid;
-  for (let hops = 0; hops < 40 && pid > 1; hops++) {
-    let status;
-    try { status = fs.readFileSync(`/proc/${pid}/stat`, 'utf8'); } catch { return null; }
-    const rest = status.slice(status.lastIndexOf(')') + 2).split(' ');
-    const ppid = Number(rest[1]);
-    if (!Number.isFinite(ppid) || ppid <= 1) return null;
-    let cmdline = '';
-    try { cmdline = fs.readFileSync(`/proc/${ppid}/cmdline`, 'utf8').split('\0').filter(Boolean).join(' '); } catch { return null; }
-    const argv = cmdline.split(' ').filter(Boolean);
-    const base = path.basename(argv[0] || '');
-    if (base === 'wa' || base === 'wa.exe') {
-      const subcommand = argv.slice(1).find(arg => !arg.startsWith('-')) || '';
-      return subcommand === 'serve' ? null : `wa ${subcommand}`.trim();
-    }
-    pid = ppid;
-  }
-  return null;
 }
 
 /// Why `land`/`reconcile` may not run here, or null. `extra` is the row's seam (env, ppidWalk, token, canonical).
