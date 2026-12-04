@@ -1,0 +1,159 @@
+#!/usr/bin/env node
+// The land lane's owner, from the command line (Victor 04/12: "we should be able to subscribe to a lane and own it").
+//
+//   node scripts/lane-owner.mjs grant --session <id> [--hours 24]   OPERATOR: lease the land lane to one wa session
+//   node scripts/lane-owner.mjs revoke                              anyone: end the lease (it only removes power)
+//   node scripts/lane-owner.mjs status [--json]                     the lease, STOPPED, the unit, the queue
+//   node scripts/lane-owner.mjs request --session <id> --branch <b> [--mission <m>]
+//                                                                   the OWNER: queue a PROVEN branch for the lane
+//   node scripts/lane-owner.mjs clear                               OPERATOR: lift STOPPED after a red landing
+//   node scripts/lane-owner.mjs install-unit                        OPERATOR: the lane's own systemd user unit
+//
+// WHAT A SESSION CAN DO HERE: ask. `request` checks the lease, the exact tip and a green proof of it, then
+// submits through scripts/queue.mjs - the same door, so policies/landing-policy.json still stops a reviewed path at
+// needs_review. Nothing here merges, pushes or reads land.token; the runner (scripts/q-runner.mjs --lander
+// landing-queue, in its unit) does that, and re-checks everything before it lands (lib/lane-lease.mjs admit).
+// The operator verbs refuse inside a wa session by landing-queue's own rule (lib/lane-guard.mjs).
+//
+// Exit codes: 0 ok; 2 usage; 3 refused (said why, nothing written); 5 refused by policy.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {execFileSync, spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+import {sessionContext} from './lib/lane-guard.mjs';
+import {grant, revoke, leaseActive, readLease, stopped, clearStop, audit, greenProof, REVIEW_LINES, DEFAULT_HOURS} from './lib/lane-lease.mjs';
+import {openJournal, transition, lastState} from './lib/queue/journal.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO_OF_THIS_SCRIPT = path.resolve(HERE, '..');
+const UNIT = 'wa-land-lane.service';
+
+function parseArgs(argv) {
+  const out = {_: [], flags: {}};
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (!a.startsWith('--')) { out._.push(a); continue; }
+    const key = a.slice(2);
+    if (key === 'json') { out.flags.json = true; continue; }
+    out.flags[key] = argv[i + 1]; i += 1;
+  }
+  return out;
+}
+const say = (line) => process.stdout.write(`${line}\n`);
+function refuse(code, line) { process.stderr.write(`lane-owner: ${line}\n`); process.exit(code); }
+
+// THE OPERATOR'S VERBS ARE NOT A SESSION'S: the same rule landing-queue refuses `land` with. A model that could
+// grant itself the lane would make the lease decorative.
+function operatorOnly(verb) {
+  const inside = sessionContext();
+  if (inside) refuse(3, `${verb} is the operator's: refused inside a wa session (${inside}). Run it in your own terminal; nothing was written.`);
+}
+
+function canonicalRepo() {
+  // The lander's repo is the canonical checkout - the lane's shape. No environment override (an override is a bypass).
+  return path.join(os.homedir(), 'wasm-agent', 'checkout');
+}
+function git(repo, ...args) { return execFileSync('git', ['-C', repo, ...args], {encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']}).trim(); }
+
+function proofs(repo) {
+  const out = spawnSync(process.execPath, [path.join(repo, 'scripts', 'landing-queue.mjs'), 'history', '--proves', '--json', '--limit', '400'],
+    {cwd: repo, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024});
+  try { return JSON.parse(out.stdout || '[]'); } catch { return []; }
+}
+
+function unitText(node) {
+  return [
+    '[Unit]',
+    'Description=wa land lane: lands PROVEN requests of the leased owner session (scripts/q-runner.mjs --lander landing-queue)',
+    '',
+    '[Service]',
+    'WorkingDirectory=%h/wasm-agent/checkout',
+    `ExecStart=${node} %h/wasm-agent/checkout/scripts/q-runner.mjs --lander landing-queue --repo %h/wasm-agent/q-clone`,
+    'Restart=on-failure',
+    'RestartSec=30',
+    '',
+    '[Install]',
+    'WantedBy=default.target',
+    '',
+  ].join('\n');
+}
+
+const {_: [cmd], flags} = parseArgs(process.argv.slice(2));
+const home = os.homedir();
+
+if (cmd === 'grant') {
+  operatorOnly('grant');
+  try {
+    const lease = grant({home, session: flags.session, hours: flags.hours ?? DEFAULT_HOURS});
+    say(`granted: the land lane is leased to session ${lease.session} until ${new Date(lease.expires_at * 1000).toISOString()}`);
+  } catch (error) { refuse(2, error.message); }
+} else if (cmd === 'revoke') {
+  const was = revoke({home, why: flags.why || 'revoked'});
+  say(was ? `revoked: session ${was.session} no longer owns the land lane` : 'no lease to revoke');
+} else if (cmd === 'clear') {
+  operatorOnly('clear');
+  const was = clearStop(home);
+  say(was ? `cleared: the lane was STOPPED since ${was.at} (${was.why})` : 'the lane was not stopped');
+} else if (cmd === 'status') {
+  const held = leaseActive({home});
+  const stop = stopped(home);
+  let unit = 'not installed';
+  const active = spawnSync('systemctl', ['--user', 'is-active', UNIT], {encoding: 'utf8'});
+  if (fs.existsSync(path.join(home, '.config', 'systemd', 'user', UNIT))) unit = (active.stdout || '').trim() || 'unknown';
+  const out = {lease: held.ok ? held.lease : null, lease_problem: held.ok ? null : held.why, stopped: stop, unit: {name: UNIT, state: unit}};
+  if (flags.json) say(JSON.stringify(out));
+  else {
+    say(held.ok ? `owner: session ${held.lease.session} until ${new Date(held.lease.expires_at * 1000).toISOString()} (granted by ${held.lease.granted_by})` : `owner: none - ${held.why}`);
+    say(stop ? `STOPPED since ${stop.at}: ${stop.why}` : 'running: not stopped');
+    say(`unit: ${UNIT} ${unit}`);
+  }
+} else if (cmd === 'request') {
+  const session = flags.session; const branch = flags.branch;
+  if (!session || !branch) refuse(2, 'usage: request --session <id> --branch <change/x> [--mission <m>]');
+  const held = leaseActive({home});
+  if (!held.ok) refuse(3, `refused: ${held.why}. Nothing was queued.`);
+  if (held.lease.session !== session) refuse(3, `refused: the land lane is leased to ${held.lease.session}, not ${session}. Nothing was queued.`);
+  const repo = canonicalRepo();
+  let sha;
+  try { sha = git(repo, 'rev-parse', `refs/heads/${branch}^{commit}`); } catch { refuse(3, `refused: no branch ${branch} in ${repo}`); }
+  const proof = greenProof(proofs(repo), sha);
+  if (!proof) { audit(home, {event: 'request_refused', session, branch, sha, why: 'no_green_proof'}); refuse(3, `refused: no green proof of ${branch}@${sha.slice(0, 12)} - run landing-queue prove first. Nothing was queued.`); }
+  let lines = 0;
+  try {
+    const stat = git(repo, 'diff', '--shortstat', `origin/main...${sha}`);
+    lines = [...stat.matchAll(/(\d+) (?:insertion|deletion)/g)].reduce((n, m) => n + Number(m[1]), 0);
+  } catch { lines = 0; }
+  const mission = flags.mission || branch.replace(/^change\//, '');
+  const sub = spawnSync(process.execPath, [path.join(REPO_OF_THIS_SCRIPT, 'scripts', 'queue.mjs'), 'submit', branch, sha, mission, '--note', `owner:${session}`, '--json', '--repo', repo],
+    {encoding: 'utf8'});
+  if (sub.status === 5) { audit(home, {event: 'request_refused', session, branch, sha, why: 'policy_never'}); refuse(5, (sub.stderr || '').trim()); }
+  if (sub.status !== 0) refuse(3, `queue.mjs submit failed: ${(sub.stderr || sub.stdout || '').trim()}`);
+  const queued = JSON.parse(sub.stdout.trim().split('\n').pop());
+  let review = null;
+  if (lines > REVIEW_LINES) {
+    const db = openJournal(path.join(home, '.wasm-agent', 'lane', 'landing-queue.db'));
+    if (lastState(db, queued.id) !== 'needs_review') transition(db, queued.id, 'needs_review', 'policy_refused', `${lines} changed lines > ${REVIEW_LINES}: a person reads a diff this size`);
+    db.close();
+    review = `${lines} lines`;
+  }
+  audit(home, {event: 'requested', session, branch, sha, id: queued.id, proof_seconds: proof.seconds, lines, review});
+  say(`queued #${queued.id}: ${branch}@${sha.slice(0, 12)} for owner ${session} (green proof ${proof.seconds}s, ${lines} lines)${review ? ` - waits for review (${review})` : ''}`);
+} else if (cmd === 'install-unit') {
+  operatorOnly('install-unit');
+  const clone = path.join(home, 'wasm-agent', 'q-clone');
+  if (!fs.existsSync(clone)) {
+    const origin = git(canonicalRepo(), 'remote', 'get-url', 'origin');
+    execFileSync('git', ['clone', '--quiet', origin, clone], {stdio: 'inherit'});
+    say(`cloned the runner's own repository at ${clone}`);
+  }
+  const file = path.join(home, '.config', 'systemd', 'user', UNIT);
+  fs.mkdirSync(path.dirname(file), {recursive: true});
+  fs.writeFileSync(file, unitText(process.execPath));
+  execFileSync('systemctl', ['--user', 'daemon-reload']);
+  execFileSync('systemctl', ['--user', 'enable', '--now', UNIT]);
+  audit(home, {event: 'unit_installed', unit: UNIT});
+  say(`installed and started ${UNIT} (${file})`);
+} else {
+  refuse(2, 'usage: lane-owner.mjs grant|revoke|status|request|clear|install-unit (see the header)');
+}

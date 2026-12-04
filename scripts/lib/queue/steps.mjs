@@ -29,9 +29,9 @@ function cleanGitEnv() {
   return env;
 }
 
-function run(cmd, args, {timeoutMs, env = {}} = {}) {
+function run(cmd, args, {timeoutMs, env = {}, cwd = undefined} = {}) {
   return new Promise((resolve) => {
-    const child = execFile(cmd, args, {timeout: timeoutMs, env: {...cleanGitEnv(), ...env}, maxBuffer: 8 * 1024 * 1024},
+    const child = execFile(cmd, args, {timeout: timeoutMs, cwd, env: {...cleanGitEnv(), ...env}, maxBuffer: 8 * 1024 * 1024},
       (error, stdout, stderr) => {
         const timedOut = Boolean(error && error.killed);
         resolve({code: error ? (error.code ?? 1) : 0, stdout: stdout ?? '', stderr: stderr ?? '', timedOut});
@@ -111,6 +111,34 @@ export function landQuick({missionsDir, repo, landerRepo = null, dryRun = false}
     const files = (text.match(/CONFLICT \([^)]*\): [^\n]* in (\S+)/g) || []).map((m) => m.split(' in ').pop());
     const rows = (text.match(/own tests are red:\s*([^\n]+)/) || [])[1] || '';
     return {ok: false, cause, detail: text.trim().split('\n').slice(-8).join('\n'), files, rows, ...base};
+  };
+}
+
+/// THE PROVEN LANDER (change/wa-owns-the-lane, 04/12): the request lands through `landing-queue.mjs land` in the
+/// canonical checkout - the proof-based landing (the worker proved this tree; the landing merges and pushes, and
+/// retests only what moved since the proof). It runs ONLY inside the lane's own unit: landing-queue refuses `land`
+/// to any session and needs land.token, and this step adds nothing that could get round either.
+/// The branch NAME is landed (the proof is keyed by branch and tip), so the tip is checked against the request sha
+/// right before, and main is asked afterwards whether THIS sha arrived - a branch that moved in between is a
+/// rejection, never a landing of bytes nobody proved.
+export function landingQueueLand({canonical}) {
+  return async ({request}) => {
+    const tip = await run('git', ['-C', canonical, 'rev-parse', `refs/heads/${request.branch}^{commit}`], {timeoutMs: CAPS.merge});
+    const got = (tip.stdout || '').trim();
+    if (got !== request.sha) return {ok: false, cause: 'stale_sha', detail: `the branch tip is ${got.slice(0, 12) || '(none)'}, the request read ${request.sha.slice(0, 12)}`};
+    const started = Date.now();
+    const out = await run(process.execPath, [path.join(canonical, 'scripts', 'landing-queue.mjs'), 'land', '--branch', request.branch, '--repo', canonical],
+      {timeoutMs: CAPS.rows, cwd: canonical});
+    const text = `${out.stdout}${out.stderr}`;
+    const base = {seconds: Math.round((Date.now() - started) / 1000), tail: text.trim().split('\n').slice(-6).join('\n')};
+    if (out.timedOut) return {ok: false, cause: 'other', detail: `landing-queue land hit its ${CAPS.rows / 60000} min cap`, ...base};
+    const landed = await mainContains(canonical, request.sha);
+    if (landed) return {ok: true, cause: null, detail: 'landed', installPending: false, ...base};
+    const cause = /conflict/i.test(text) ? 'conflict'
+      : /checks_failed|red/i.test(text) ? 'own_rows_red'
+      : /refused/i.test(text) ? 'policy_refused'
+      : 'other';
+    return {ok: false, cause, detail: text.trim().split('\n').slice(-8).join('\n'), files: [], rows: '', ...base};
   };
 }
 
