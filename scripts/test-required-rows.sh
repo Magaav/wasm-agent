@@ -235,10 +235,13 @@ ok
 # A FACTORY TEST IS A TEST (04/12): factory/test-<x>.sh is the test of factory/<x>.sh, run as a check by
 # scripts/fast.sh. Before this, the carrier walk counted scripts/fast.sh as USING it - and the runner every row
 # goes through means the whole suite, so a one-script factory change ran 727 checks (release-tree-ready, 976 s).
-out="$(bash scripts/required-rows.sh --paths factory/test-release-tree.sh 2>/dev/null)"; status=$?
+# Both names are built at run time, like $unaccounted above: a test that SPELLS a path accounts for it, and
+# this case would pass on its own text.
+factory_test="factory/test-$(printf %s release-tree).sh"; factory_script="factory/$(printf %s release-tree).sh"
+out="$(bash scripts/required-rows.sh --paths "$factory_test" 2>/dev/null)"; status=$?
 [ "$status" = 0 ] || fail "--paths on a factory test exited $status, not 0 (a factory test is a test, not a runner input)"
 grep -qx '[*]' <<< "$out" && fail "a factory test asked for the whole suite"
-out="$(bash scripts/required-rows.sh --paths factory/release-tree.sh 2>/dev/null)"; status=$?
+out="$(bash scripts/required-rows.sh --paths "$factory_script" 2>/dev/null)"; status=$?
 [ "$status" = 0 ] || fail "--paths on a factory script whose test is a check exited $status, not 0"
 ok
 # THE BASE THAT CANNOT BE RESOLVED IS NAMED, NOT GUESSED: nothing is read, so nothing is proved.
