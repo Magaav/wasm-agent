@@ -120,6 +120,9 @@ end
 local bash_result=dofile('lua/core/bash_result.lua')
 -- What a connector answers, learned from its settled answers for the connector index (keys only).
 local return_shapes=dofile('lua/core/return_shapes.lua')
+-- The one owner of what a run ANSWERS (mission run-never-answers-undefined): its `shape_of` is recorded
+-- per settled call below, so an answer that came back empty can name the fields its results DID carry.
+local run_answer=dofile('lua/core/run_answer.lua')
 local connector_name=dofile('lua/core/codemode_policy.lua').connector
 -- Discovery spellings are parsed in one place: searchTools({names={...}}) and searchTools("select:a,b") are
 -- the same request as tool_search, so the guest cannot drift from the outer facade (07/11).
@@ -765,7 +768,7 @@ end
 local OPERATION_READ_ACTIONS = { status = true, read = true, await = true, wait = true, list = true }
 
 local function settle_call(s,call)
- local value,success,admitted
+ local value,success,admitted,pending_now
  local ctx=s.ctx
  if call.global then
   value,success=host_global(call.name,call.params,s.calls,s.selected,s.lookup,ctx,s.journal,s.popts)
@@ -805,6 +808,7 @@ local function settle_call(s,call)
      local live_started=tonumber(host.now()) or 0
      local called,result=pcall(pending_calls.invoke,s.dispatch,s.popts,call.tool,params,stripped,wait_s);admitted=true
      live_settled(ctx,call.id,call.tool,result,called,live_started)
+     if called then pending_now=pending_calls.open_view(result) end
      -- The stop's sentence, kept on this run's ctx for the cancel error below (see cancel_error).
      if called and type(result)=='table' and type(result.stop_note)=='string' and type(ctx)=='table' then
        ctx.stop_notice=result.stop_note
@@ -902,9 +906,16 @@ local function settle_call(s,call)
        if #line>160 then line=line:sub(1,160)..'...' end
        stderr_first=line
      end
-     s.calls[#s.calls+1]={id=call.id,name=call.tool,ok=success,evidence=reference,status=call_status(value),why=call_why(value),read_only=read_only,
+     local record={id=call.id,name=call.tool,ok=success,evidence=reference,status=call_status(value),why=call_why(value),read_only=read_only,
        exit=(exit_code~=nil and exit_code~=0) and exit_code or nil,
-       stderr_bytes=(stderr_text and #stderr_text>0) and #stderr_text or nil,stderr_first=stderr_first}
+       stderr_bytes=(stderr_text and #stderr_text>0) and #stderr_text or nil,stderr_first=stderr_first,pending=pending_now}
+     s.calls[#s.calls+1]=record
+     -- AND THE SHAPE THIS RESULT HAD (keys only, never a value): a script that read a field the answer
+     -- does not carry got nothing, silently, and the cost of that silence was the next round's guess. Held
+     -- in the loop's state, never in the record (the records are model-read on every run); the result
+     -- carries it only when its answer is empty (run_answer.attach_shapes, Fable 03/12).
+     s.shapes=s.shapes or {}
+     s.shapes[#s.calls]=run_answer.shape_of(value)
      if span then
        telemetry.finish(span,{ok=success,name=call.tool,nested=true,codemode_call=call.id,result_bytes=#encoded,result_hash=host.sha256(encoded)})
      end
@@ -1045,6 +1056,9 @@ local function native_run(policy,memory,args,role,ctx,catalog,current_catalog,di
  local result={ok=ok and done and done.ok==true or false,error=not ok and tostring(problem) or done and not done.ok and done.error or nil,
   items=items,value=done and done.value,calls=calls,attempts=attempts,unexecuted=skipped,backend=response.backend or 'rust-wasmtime-quickjs-wasi',context_policy='only script output is model-facing; complete nested originals are retained by hash'}
  attach_result_images(result,state.images)
+ -- THE EMPTY ANSWER'S FIELDS, STORED WITH IT (lua/core/run_answer.lua attach_shapes): only a script that printed
+ -- and returned nothing gets `call_shapes`, so every other result's bytes are main's (scripts/test-codemode-seam-bytes.lua).
+ run_answer.attach_shapes(result,state.shapes)
  local presented,view=pcall(presentation.finish,result,selected)
  if presented then return view end
  result.ok=false;result.presentation_partial=true;result.presentation_error=tostring(view)
@@ -1186,6 +1200,9 @@ local function component_run(policy,memory,args,role,ctx,catalog,current_catalog
   sandbox_calls=report.sandbox_calls,
   context_policy='only script output is model-facing; complete nested originals are retained by hash'}
  attach_result_images(result,state.images)
+ -- THE EMPTY ANSWER'S FIELDS, STORED WITH IT (lua/core/run_answer.lua attach_shapes): only a script that printed
+ -- and returned nothing gets `call_shapes`, so every other result's bytes are main's (scripts/test-codemode-seam-bytes.lua).
+ run_answer.attach_shapes(result,state.shapes)
  session_results.save(memory,scope,journal)
  local presented,view=pcall(presentation.finish,result,selected)
  if presented then return view end
@@ -1563,6 +1580,10 @@ local function run_script(memory,args,role,ctx,catalog,current_catalog,dispatch,
   if type(result)=='table' and result.summary==nil then result.summary=summary_of(result.calls) end
   local settled=pending_calls.announce(scope)
   if settled then result.pending_settled=settled end
+  -- A handle this script returned and did not show (its console and value never name the op) is answered by name here, so
+  -- a "remote 202" beside an empty console never stands alone (mission remote-waiting-costs-no-turns, item 2).
+  local open_now=pending_calls.open_unseen(result.calls,result,scope)
+  if open_now then result.pending_open=open_now end
   -- Every handle this script stops waiting for is work nobody is waiting for any more: its CPU
   -- priority is lowered HERE, once, at the boundary where the harness stops waiting (18/11 round 3,
   -- item 5). Never at the spawn (the wait_s a caller named is a guess about the future) and never on

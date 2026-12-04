@@ -188,7 +188,7 @@ runs on the client too, while `bash` runs on this node.
 | `email_search` | `from?` `has_attachment?` `limit?` `mailbox?` `q?` `since?` `subject?` `until?` | Search every indexed email by text, sender, subject, mailbox or time window |
 | `email_read` | `before?` `limit?` `mailbox?` `uid?` | Read one mailbox newest first, or one message by uid, with its attachments listed |
 | `email_media` | `uid` `mailbox?` | The attachment metadata of one email, with the handle a download names |
-| `mcp` | `action?` `definition?` `expected_revision?` `id?` | List and manage MCP connectors; new or edited ones stay disabled until enabled |
+| `mcp` | `action?` `command?` `definition?` `expected_revision?` `id?` `name?` `token?` `tools?` `url?` | List and manage MCP connectors; new or edited ones stay disabled until enabled |
 | `services` | `action?` `bytes?` `definition?` `expected_revision?` `name?` `producer?` `ready_ms?` `set_role?` `source?` | List and manage long-lived WASI service components: start, stop, logs |
 | `capture_inspect` | `path` `item_index?` `limit?` `offset?` `request_index?` `snapshot?` `view?` | Inspect retained model-request captures as bounded metadata before reading raw dumps |
 | `web_search` | `query` `limit?` `refresh?` | Search public web sources with retained evidence |

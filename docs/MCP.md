@@ -42,6 +42,10 @@ credentials, recognizable credential env names and explicit `secret_env` tags
 are redacted before results are stored/exposed. Metadata containing those values
 refuses before a tool call. Nonstandard credential env keys must be tagged.
 
+**Residual of the `read` grant, stated:** an agent's unrestricted shell running as the same user can fake a terminal (`script(1)`,
+unsetting `WASM_AGENT_PROVENANCE`) or write the registry in `memory.db` directly; the terminal check and the
+typed line stop the plain paths, and the real boundary is the shell's sandbox.
+
 ## Registry and Engine
 
 `lua/core/mcp.lua` stores `mcp.extensions.v1` in SQLite meta. Updates use a single

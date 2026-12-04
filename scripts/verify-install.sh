@@ -244,11 +244,44 @@ else
   fi
   # THE RECORD AND THE MANIFEST ARE ONE CLAIM, so they must be the same claim: installed.txt names the commit, the
   # manifest names the commit of every part. (installed.txt may name it short, so either may be the prefix.)
-  if [ -n "${RECORD_COMMIT:-}" ] && [ -n "$SHIPPED_COMMIT" ]; then
-    case "$SHIPPED_COMMIT" in "$RECORD_COMMIT"*) RECORD_AGREES=1 ;; *) RECORD_AGREES=0 ;; esac
-    case "$RECORD_COMMIT" in "$SHIPPED_COMMIT"*) RECORD_AGREES=1 ;; esac
-    record "$([ "$RECORD_AGREES" = "1" ] && printf 'ok' || printf 'fail')" \
+  #
+  # TWO TRUTHS, ONE SHAPE (GATE 1, Fable 03/12). A staged-tree node (scripts/lib/node-binaries.sh wa_node_kind) can run
+  # a release binary built from an earlier commit with the same compiled inputs, while its scripts and Lua are the
+  # tree's: `wa --version` says "node-896df3244557 · tree e449e58a". The manifest then names the parts' commit as
+  # `commit` and the programs' as `programs_commit` (scripts/lib/shipped-manifest.sh), and the record names the same
+  # two (commit= and binary_commit=). That shape is accepted when BOTH halves agree and the node really reads its own
+  # tree; anything else is a real mismatch and fails, naming the half that disagrees. An embedded node runs the Lua
+  # its binary carries, so a split there is accepted only where the install proved the two Lua trees equal
+  # (cover_lua_verified=yes, scripts/upgrade.sh).
+  one_commit() { case "$1" in "$2"*) return 0 ;; esac; case "$2" in "$1"*) return 0 ;; esac; return 1; }
+  SHIPPED_PROGRAMS=""
+  command -v wa_shipped_programs_commit >/dev/null 2>&1 && SHIPPED_PROGRAMS="$(wa_shipped_programs_commit "$INSTALL_DIR")"
+  if [ -n "${RECORD_COMMIT:-}" ] && [ -n "$SHIPPED_COMMIT" ] && [ -z "$SHIPPED_PROGRAMS" ]; then
+    record "$(one_commit "$SHIPPED_COMMIT" "$RECORD_COMMIT" && printf 'ok' || printf 'fail')" \
       "the parts and the record name one commit" "installed.txt ${RECORD_COMMIT:0:12}, the parts ${SHIPPED_COMMIT:0:12}"
+  elif [ -n "${RECORD_COMMIT:-}" ] && [ -n "$SHIPPED_COMMIT" ]; then
+    RECORD_BINARY="$(sed_field binary_commit)"
+    [ -n "$RECORD_BINARY" ] && [ "$RECORD_BINARY" != unknown ] || RECORD_BINARY="$(sed_field binary_source_commit)"
+    NODE_KIND=""
+    if ! command -v wa_node_kind >/dev/null 2>&1; then
+      for nb_lib in "$INSTALL_DIR/scripts/lib/node-binaries.sh" "$(dirname "$0")/lib/node-binaries.sh"; do
+        [ -f "$nb_lib" ] && { . "$nb_lib" >/dev/null 2>&1; break; }
+      done
+    fi
+    command -v wa_node_kind >/dev/null 2>&1 && NODE_KIND="$(wa_node_kind "$INSTALL_DIR")"
+    RELEASE_SAID="$(sed_field binary_release)"
+    TWO_TRUTHS="tree ${SHIPPED_COMMIT:0:12} (installed.txt commit=${RECORD_COMMIT:0:12}), programs ${SHIPPED_PROGRAMS:0:12} (installed.txt binary_commit=${RECORD_BINARY:-none}${RELEASE_SAID:+, $RELEASE_SAID})"
+    if ! one_commit "$SHIPPED_COMMIT" "$RECORD_COMMIT"; then
+      record fail "the parts and the record name one commit" "the tree half disagrees: installed.txt commit=${RECORD_COMMIT:0:12}, the parts ${SHIPPED_COMMIT:0:12} (programs ${SHIPPED_PROGRAMS:0:12})"
+    elif [ -z "$RECORD_BINARY" ] || [ "$RECORD_BINARY" = unknown ] || ! one_commit "$SHIPPED_PROGRAMS" "$RECORD_BINARY"; then
+      record fail "the parts and the record name one commit" "the programs half disagrees: the parts say programs ${SHIPPED_PROGRAMS:0:12}, installed.txt binary_commit=${RECORD_BINARY:-none}"
+    elif [ "$NODE_KIND" = staged-tree ]; then
+      record ok "the parts and the record name one commit" "$TWO_TRUTHS - a staged-tree node: binary and programs from ${SHIPPED_PROGRAMS:0:12}, scripts and Lua from ${SHIPPED_COMMIT:0:12}"
+    elif [ "$NODE_KIND" = embedded ] && [ "$(sed_field cover_lua_verified)" = yes ]; then
+      record ok "the parts and the record name one commit" "$TWO_TRUTHS - an embedded node whose release Lua was proven equal to the tree's (cover_lua_verified=yes)"
+    else
+      record fail "the parts and the record name one commit" "$TWO_TRUTHS, on a ${NODE_KIND:-node of unknown kind (scripts/lib/node-binaries.sh not found)} that runs the Lua its binary carries and never proved it equal to the tree's - the install is two commits"
+    fi
   else
     record skip "the parts and the record name one commit" "no commit in installed.txt or in the parts manifest"
   fi

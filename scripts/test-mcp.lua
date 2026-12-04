@@ -8,7 +8,8 @@ local mcp=dofile('lua/core/mcp.lua')
 local tools=dofile('lua/core/tools.lua')
 local checks=0
 local function check(value,label)checks=checks+1;if not value then error('MCP CHECK FAILED: '..label)end end
-local ctx={role='master',session_id='mcp-private-fixture'}
+-- person=true: this fixture is the operator setting up its own connector (mcp.is_person grants 'read' only to a mark).
+local ctx={role='master',session_id='mcp-private-fixture',person=true}
 local function control(action,extra)
  local args=extra or {};args.action=action;args.expected_revision=mcp.inventory().revision
  return mcp.control(args,ctx)
@@ -55,6 +56,7 @@ check(not json.encode(result):find('"tools":',1,true),'catalogue not repeated in
 check(mcp.inventory().servers[1].last_call.ok==true,'durable last call')
 local bound={session_workspace=function()return {required=true,state='allocated',worktree=root}end}
 check(tools.dispatch(bound,'mcp',{action='probe',id='fixture'},'master',{session_id='bound'}).error=='workspace_execution_context_unsupported','generic probe required-workspace boundary')
+check(tools.dispatch(bound,'mcp',{action='put',id='fixture-put',transport='stdio',command='node'},'master',{session_id='bound'}).error=='workspace_execution_context_unsupported','a put probes at creation, so it meets the same required-workspace boundary')
 check(control('disable',{id='fixture'}).ok,'disable persisted')
 check(mcp.call(name,{},ctx).error=='mcp_tool_not_approved','disabled tool cannot dispatch')
 check(#mcp.schemas()==0,'disabled tool removed')

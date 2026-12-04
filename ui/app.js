@@ -9517,7 +9517,8 @@ function mcpRefusalText(answer){
       unknown_connector:'no connector has that key',
       unknown_peer:'that peer is not in the federation catalog'},
     hint=hints[error];
-  return hint?`${error} - ${hint}`:error;
+  const note=answer&&typeof answer.note==='string'?answer.note:'';
+  return hint?`${error} - ${hint}`:(note?`${error} - ${note}`:error);
 }
 document.getElementById('mcp-box').addEventListener('mcp-action',async event=>{
   const {action,args}=event.detail;if(action==='list'){await refreshMcps();return;}

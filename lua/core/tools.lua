@@ -774,7 +774,11 @@ M.admin[#M.admin+1]=schema('email_media','The attachment metadata of one indexed
  uid={type='integer',minimum=1,description='The message uid (as email_read shows it).'},
  mailbox={type='string',maxLength=64,description='Optional mailbox (default INBOX).'}},{'uid'})
 M.admin[#M.admin+1]=schema('mcp','List/manage explicit MCP connectors. New/edited definitions remain disabled; probe never grants tool/send/job authority.',{
- action={type='string',enum={'list','put','probe','enable','disable','remove'}},id={type='string'},expected_revision={type='integer',minimum=0,description='Required for changes/probes: exact registry revision from list. Stale state refuses.'},definition={type='object',description='Reviewed connector: id/name, transport stdio or http, program/args or url, optional cwd, environment-reference env/headers, timeout_seconds; tools maps exact tool names to locally approved read/write.'}},nil)
+ action={type='string',enum={'list','add','describe','put','probe','enable','disable','remove'}},id={type='string'},expected_revision={type='integer',minimum=0,description='Required for changes/probes: exact registry revision from list. Stale state refuses.'},definition={type='object',description='Reviewed connector: id/name, transport stdio or http, program/args or url, optional cwd, environment-reference env/headers, timeout_seconds; tools maps exact tool names to locally approved read/write.'},
+  name={type='string',description='add: connector name.'},url={type='string',description='add: http(s) endpoint.'},
+  command={type='array',items={type='string'},description='add: stdio [program, ...args].'},
+  token={type='string',description='add: vault entry name of its token, never the value.'},
+  tools={type='object',description='add: narrow to these, each "write".'}},nil)
 M.admin[#M.admin+1]=schema('services','List/manage long-lived WASI service components (docs/SERVICE-COMPONENTS.md): put a definition (disabled), enable (start now and at boot), disable, restart, remove, status, logs, upgrade (transactional install of a new artifact: stage, verify pin, check imported interfaces are served, migrate state on a snapshot copy, retire the running instance, start the candidate, health, switch - one instance per service name at every step, and any failure puts the previous pin back), profile_dump (the effective configuration after base -> node -> user -> patch, rows by id), stt (the speech queue this node produces or works for: role, attached workers, their recent latency and the local/remote decode counts - ids and durations only, never a transcript; with set_role it becomes the durable role change a running node applies on its next tick, admin/master only and audited). Grants are references: env/file_env names or a file path, exact net addresses. A component whose manifest declares `state_version` is migrated on a snapshot copy of its kv before it starts, and the start answer reports it under `state` (`fresh`, `up-to-date` or `migrated` with the versions); a refused migration (`state_no_migration_path`, `state_owner_mismatch`) starts nothing and leaves the old state at its old version. Read a namespace, its journal and its snapshots with `host.state` (action status), not by asking the component.',{
  action={type='string',enum={'list','put','enable','disable','restart','remove','status','logs','upgrade','profile_dump','stt'}},name={type='string'},set_role={type='string',enum={'producer','worker','both','off'},description='stt: the speech role this node takes from now on, without a restart (admin/master only, audited). The environment, when set, still wins.'},producer={type='string',description='stt set_role on a worker: the producer node (name or id) to long-poll. Omit to keep the one already configured.'},expected_revision={type='integer',minimum=0,description='Required for changes: exact registry revision from list.'},bytes={type='integer',minimum=1,maximum=262144},ready_ms={type='integer',minimum=1,maximum=600000,description='upgrade: how long the new instance gets to report health before the old one is kept (default 10000).'},source={type='object',description='upgrade: the artifact to install - wasm (path to the built .wasm), manifest (object) or manifest_path (file), pin (sha256 or a .sha256 file). A component without a pin is refused; a candidate whose imports nobody serves, or that never becomes healthy, leaves the running instance untouched.'},definition={type='object',description='name (an installed kind:service component), env/file_env references, net addresses (host:port, *.suffix:port), config object.'}},nil)
 M.admin[#M.admin+1]=schema('capture_inspect','Inspect retained JSON model-request captures as bounded structural metadata before reading raw dumps. Exact request/tool/message views and complete hash-bound originals remain available. No inference or app calls.',{
@@ -1364,7 +1368,9 @@ local WORKSPACE_UNSUPPORTED={shell=true,client=true,remote=true,spell_run=true}
 local WORKSPACE_FIXED={write=true,edit=true,bash=true,codemode=true}
 local function workspace_effectful(name,args)
   return WORKSPACE_FIXED[name] or WORKSPACE_UNSUPPORTED[name]
-    or name=='mcp' and args.action=='probe'
+    -- A put PROBES at creation (mission mcp-creation-is-boring), so it starts the connector's process exactly as a probe
+    -- does and answers to the same workspace gate (security-lane read 03/12: put passed where probe was refused).
+    or name=='mcp' and (args.action=='probe' or args.action=='put' or args.action=='add')
     or name:sub(1,4)=='mcp_' and not mcp.is_read(name)
     or name:sub(1,5)=='peer_' and not dofile('lua/core/federation.lua').is_read(name)
     or name=='operation' and (args.action or '')=='start'
@@ -1991,9 +1997,29 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     return web.call(mcp,name=='web_search' and 'search' or 'read',args,ctx)
   end
   if name=='mcp' then
-    local control={role=role,subagent=ctx.subagent,session_id=ctx.session_id,cwd=session_cwd(memory,ctx)}
+    -- model=true: this is the model's door (a script's tools.mcp, a direct call, a peer's dispatch), so the registry
+    -- refuses it the grants only a person may make - 'read' (lua/core/mcp.lua, M.control put and M.add).
+    local control={role=role,subagent=ctx.subagent,session_id=ctx.session_id,cwd=session_cwd(memory,ctx),model=true}
     if (args.action==nil or args.action=='list') and (role=='master' or role=='admin') and not ctx.subagent then
       return mcp.summary(args.id)
+    end
+    if args.action=='describe' then
+      if (role~='master' and role~='admin') then return {error='forbidden'} end
+      if ctx.subagent then return {error='mcp_management_forbidden_for_subagent'} end
+      return mcp.describe(args.id)
+    end
+    -- Creation is put + probe in one act (mcp.create): the answer says what the probe found or why not.
+    if args.action=='put' then return mcp.create(args,control) end
+    -- Add is put, probe, approve and enable in one act (mcp.add, the one owner): its fields ride in `definition`.
+    -- add's inputs are the schema's own top-level properties (name, url|command, token, tools: Fable's ruling 1, so
+    -- select:mcp shows them); `definition` still carries the longer form. Both at once is refused, never merged.
+    if args.action=='add' then
+      local top={name=args.name,url=args.url,command=args.command,token=args.token,tools=args.tools}
+      if args.definition~=nil then
+        if next(top)~=nil then return {ok=false,error='mcp_add_fields_twice',note='give add\'s fields at the top level or in definition, not both.'} end
+        return mcp.add(args.definition,control)
+      end
+      return mcp.add(top,control)
     end
     return mcp.control(args,control)
   end

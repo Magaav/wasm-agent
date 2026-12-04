@@ -54,6 +54,12 @@ if [ -f "$ROOT/scripts/lib/glibc-floor.sh" ]; then
 elif [ -f "$(dirname "$0")/lib/glibc-floor.sh" ]; then
   . "$(dirname "$0")/lib/glibc-floor.sh"
 fi
+# Where this update's seconds went (scripts/lib/update-times.sh, C3): the idle wait and the moment the new build
+# answered, read back by deploy.sh into its result. Absent, nothing is recorded and the result says null.
+for update_times_lib in "$ROOT/scripts/lib/update-times.sh" "$(dirname "$0")/lib/update-times.sh"; do
+  [ -f "$update_times_lib" ] && { . "$update_times_lib"; break; }
+done
+command -v wa_update_times_idle >/dev/null 2>&1 || { wa_update_times_idle() { :; }; wa_update_times_healthy() { :; }; }
 TURN_OWNER="$(turn_owner)"
 case "$TURN_OWNER" in
   node|unknown)
@@ -578,6 +584,12 @@ record_install() {
     if [ -n "$COVER_COMMIT" ]; then
       printf 'binary_source_commit=%s\n' "$COVER_COMMIT"
     fi
+    # THE BYTES' OWN COMMIT, when the record names another one (GATE 1, 03/12): a reused build is restamped above, and
+    # the commit its bytes were built from is the second truth - the field deploy.sh's record already uses for it
+    # (binary_commit=), which verify-install holds against the parts manifest's programs_commit.
+    if [ -n "${REUSED_BUILD_STAMP:-}" ] && [ "$REUSED_BUILD_STAMP" != "$commit" ]; then
+      printf 'binary_commit=%s\n' "$REUSED_BUILD_STAMP"
+    fi
     if [ -n "${UPGRADE_ANCESTRY_OVERRIDE:-}" ]; then
       printf 'ancestry_override=%s\nancestry_override_by=%s\nancestry_override_at=%s\n' \
         "$(printf '%s' "$UPGRADE_ANCESTRY_OVERRIDE" | tr '\r\n' '  ')" "$(id -un 2>/dev/null || echo unknown)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -896,10 +908,19 @@ install_parts() {
   # owner of what this commit's install contains (amend A, 15:46Z: a keep-list built from the declared set alone
   # deleted the programs, the UI and the Lua tree on the second upgrade). A rename that still fails writes the
   # TRUTH: the program's commit, and every part whose bytes are another commit's, named.
-  local _parts_out="" _commit="${COMMIT:-}" _prev_rels=""
+  local _parts_out="" _commit="${COMMIT:-}" _prev_rels="" _programs=""
   [ -n "$SHIPPED_LIB" ] || return 0
   [ -n "$UPGRADE_PARTS_DIR" ] || return 0
-  [ -n "$_commit" ] || _commit="$(wa_build_info "$INSTALL_DIR/${EXE:-wa}" 2>/dev/null | sed -n 's/^commit=//p' | head -1 | tr -d '[:space:]')"
+  # THE PARTS ARE NAMED AFTER THE PARTS (GATE 1, Fable 03/12). This took the PROGRAM's build stamp, so a staged-tree
+  # node given a release binary of an earlier commit (same compiled inputs, a reused build restamped above) had its
+  # tree-at-e449e58a parts recorded as 896df's, and verify-install read installed.txt (commit=e449e58a) against a
+  # manifest naming 896df: "the parts and the record name one commit" FAIL on a clean update (avell rehearsal 2, G2).
+  # The commit of the parts is the one the check above PROVED (UPGRADE_PARTS_COMMIT, equal to the restamped
+  # binary commit); the program's own stamp is the second truth and is written beside it as programs_commit.
+  _programs="$(wa_build_info "$INSTALL_DIR/${EXE:-wa}" 2>/dev/null | sed -n 's/^commit=//p' | head -1 | tr -d '[:space:]')"
+  case "$_programs" in unknown) _programs="" ;; esac
+  [ -n "$_commit" ] || _commit="${UPGRADE_PARTS_COMMIT:-}"
+  [ -n "$_commit" ] || _commit="$_programs"
   [ -n "$_commit" ] || _commit="${SOURCE_COMMIT:-unknown}"
   # WHAT THE INSTALL HELD BEFORE THIS RUN, captured before a single rename: the removal set is this minus the new
   # manifest, and it is read from the manifest, never from a list of declared files.
@@ -911,13 +932,13 @@ install_parts() {
     else
       printf '%s\n' "$_parts_out" | sed 's/^/deploy: /'
       say "node upgraded, but a part could not be renamed into place, so this install is NOT one commit"
-      WA_SHIPPED_TRUTH=1 wa_shipped_manifest_write "$UPGRADE_PARTS_DIR" "$INSTALL_DIR" "$HOME_DIR" "$_commit" "$SHIPPED_NODE" "$UPGRADE_PARTS_UI" >/dev/null 2>&1 || true
+      WA_SHIPPED_TRUTH=1 wa_shipped_manifest_write "$UPGRADE_PARTS_DIR" "$INSTALL_DIR" "$HOME_DIR" "$_commit" "$SHIPPED_NODE" "$UPGRADE_PARTS_UI" "$UPGRADE_PARTS_DIR" "$_programs" >/dev/null 2>&1 || true
       cleanup_stage
       rm -f "$_prev_rels"
       return 1
     fi
   fi
-  if ! _parts_out="$(wa_shipped_manifest_write "$UPGRADE_PARTS_DIR" "$INSTALL_DIR" "$HOME_DIR" "$_commit" "$SHIPPED_NODE" "$UPGRADE_PARTS_UI" 2>&1)"; then
+  if ! _parts_out="$(wa_shipped_manifest_write "$UPGRADE_PARTS_DIR" "$INSTALL_DIR" "$HOME_DIR" "$_commit" "$SHIPPED_NODE" "$UPGRADE_PARTS_UI" "$UPGRADE_PARTS_DIR" "$_programs" 2>&1)"; then
     say "node upgraded, but the parts recorded are not the ones $_commit declares, so the install is NOT one commit: $_parts_out"
     cleanup_stage
     rm -f "$_prev_rels"
@@ -982,6 +1003,13 @@ say "deploy pending: asked every running turn to pause after its current step (b
 waited=0
 FINE_TICKS=0
 IDLE_BOUND_REPORTED=0
+IDLE_WAIT_STARTED="$(date +%s)"
+# however the wait ends - idle, a refusal, the bound - its wall-clock seconds are recorded once
+record_idle_wait() {
+  [ -n "${IDLE_WAIT_STARTED:-}" ] || return 0
+  wa_update_times_idle "$INSTALL_DIR" "$(( $(date +%s) - IDLE_WAIT_STARTED ))"
+  IDLE_WAIT_STARTED=""
+}
 
 # ONE predicate from ONE snapshot. /health publishes `node_state`, derived from a single read of runs,
 # queue, subagents and workers. The four independent greps this replaces could each pass while a different
@@ -1027,7 +1055,7 @@ while :; do
     >> "${WAIT_LOG:-$INSTALL_DIR/upgrade-wait.log}" 2>/dev/null
   if [ "$polls" -gt "${WA_IDLE_MAX_POLLS:-1440}" ]; then
     say "gave up after $polls polls (WA_IDLE_MAX_POLLS); not upgrading. Trail: ${WAIT_LOG:-$INSTALL_DIR/upgrade-wait.log}"
-    exit 1
+    record_idle_wait; exit 1
   fi
   if [ -z "$state" ]; then say "the node is not answering - nothing to wait for"; break; fi
   if node_is_idle "$state"; then
@@ -1047,11 +1075,11 @@ while :; do
   esac
   if [ "$((waited - progress_at))" -ge "$IDLE_TIMEOUT" ]; then
     say "the worker has not reported progress for ${IDLE_TIMEOUT}s; not upgrading under a stalled turn"
-    exit 1
+    record_idle_wait; exit 1
   fi
   if [ "$IDLE_MAX" -gt 0 ] && [ "$waited" -ge "$IDLE_MAX" ]; then
     say "still busy after ${IDLE_MAX}s (WA_IDLE_MAX_SECONDS); not upgrading"
-    exit 1
+    record_idle_wait; exit 1
   fi
   # The waiting state's own bound. A session from this build pauses at its next step boundary and the
   # node goes idle in seconds; a session from an older binary cannot see the marker and would make this
@@ -1064,7 +1092,7 @@ while :; do
     say "no session reached a step boundary within ${DEPLOY_IDLE_BOUND}s (WA_DEPLOY_IDLE_BOUND); the deploy-pending signal is ${DEPLOY_SIGNAL}"
     if [ "${WA_DEPLOY_IDLE_BOUND_STRICT:-1}" = "1" ]; then
       say "not installing: the node, its turns and its files are untouched. A session on a binary older than lua/core/deploy_pause.lua cannot pause; finish or stop it, or raise WA_DEPLOY_IDLE_BOUND (and set WA_DEPLOY_IDLE_BOUND_STRICT=0 to wait without a bound)."
-      exit 1
+      record_idle_wait; exit 1
     fi
     say "continuing to wait without a bound (WA_DEPLOY_IDLE_BOUND_STRICT=0)"
   fi
@@ -1087,6 +1115,7 @@ while :; do
     waited=$((waited + IDLE_POLL))
   fi
 done
+record_idle_wait
 
 # --- 3. swap, restart, verify, roll back if the new one does not come up -------------------------
 # One supervisor. When a sentinel watches this node it is the one that stops and starts it: it holds the
@@ -1423,6 +1452,52 @@ at=%s
   exit 0
 fi
 
+# wa-upgrade-keep-pair: begin
+# 3e. KEEP THE PAIR THIS INSTALL REPLACES (item 4 of the rollback brief, 03/12).
+#
+# MEASURED 03/12 in the avell update rehearsal: ~/.local/bin/rollback/ still held the pair from 01/12
+# (5d7a2ec19) although 81611d2a was installed since, because THIS script - the path `wa update` runs -
+# never refreshed it. scripts/deploy.sh kept it inline; the writer is one library now
+# (scripts/lib/rollback-pair.sh) and both installers call it immediately before they replace anything, so a
+# rollback restores the pair the LAST install replaced and not one two installs old.
+#
+# A staging run (WA_VERSION_STAGING, sealed by the deploy) keeps nothing here: the tree it writes is not an
+# install yet, and its rollback is the pointer move the deploy owns.
+#
+# ONE KEEPER (C1 read fix 2, Fable 03/12): this is the ONLY keep on every path that swaps through this script -
+# scripts/deploy.sh no longer keeps before handing over. The deploy names the commit it installs
+# (WA_UPGRADE_INSTALL_COMMIT), so replaced_by= is that commit and not the candidate binary's own (they differ on a
+# Lua-only deploy, which reuses the binary); a hand run of this script falls back to the candidate's commit. The
+# version-folder deploy keeps the pair itself before ITS swap (the pointer move) and says so with
+# WA_UPGRADE_PAIR_KEPT - this run then only restarts, and keeping here would keep the NEW pair over the old one.
+if [ "$TARGET_DIR" = "$INSTALL_DIR" ] && [ -z "${WA_UPGRADE_PAIR_KEPT:-}" ]; then
+  if [ -z "${WA_ROLLBACK_PAIR_LIB:-}" ]; then
+    for candidate in "$ROOT/scripts/lib/rollback-pair.sh" "$(dirname "$0")/lib/rollback-pair.sh"; do
+      [ -f "$candidate" ] && WA_ROLLBACK_PAIR_LIB="$candidate" && break
+    done
+  fi
+  if [ -n "${WA_ROLLBACK_PAIR_LIB:-}" ] && . "$WA_ROLLBACK_PAIR_LIB"; then :; fi
+  if command -v wa_rollback_pair_keep >/dev/null 2>&1; then
+    kept_by="${WA_UPGRADE_INSTALL_COMMIT:-${SOURCE_COMMIT:-unknown}}"
+    # The tree of the install being replaced: a deploy has already moved it to lua-core.prev and names it
+    # (WA_UPGRADE_REPLACED_LUA_TREE; "none" when that install had no tree); a hand run replaces no tree, so the
+    # keeper's default - the tree beside the binary - is that install's tree.
+    # The config directory is named so the skills the replaced install shipped are kept with it (R8): a rollback puts
+    # back every part verify-install judges, and the skills are judged there.
+    WA_ROLLBACK_CONFIG_DIR="${HOME_DIR:-}" wa_rollback_pair_keep "$INSTALL_DIR" "$kept_by" "${WA_UPGRADE_REPLACED_LUA_TREE:-}"; kept_rc=$?
+    case "$kept_rc" in
+      0) say "kept the pair this install replaces in $INSTALL_DIR/rollback (replaced_by=$kept_by)${WA_ROLLBACK_PAIR_UNVERIFIED:+ - kept UNVERIFIED, there was no pair to protect: $WA_ROLLBACK_PAIR_UNVERIFIED}" ;;
+      3) : ;;  # a first install: nothing to keep, and that is not a failure
+      # R7 ruling 2 (Fable 03/12): the kept pair is replaced only by a DIFFERENT, verified, previous install.
+      6|7) say "kept pair untouched: ${WA_ROLLBACK_PAIR_WHY:-rc=$kept_rc}" ;;
+      *) say "could not keep the pair this install replaces (rc=$kept_rc); the install continues and a rollback will say rollback_incomplete" ;;
+    esac
+  else
+    say "warning: scripts/lib/rollback-pair.sh is not beside this upgrade, so the pair this install replaces was not kept; a rollback of it will say rollback_unavailable"
+  fi
+fi
+# wa-upgrade-keep-pair: end
+
 # Copy rather than move: the caller's build tree keeps its binary, and a failed swap has something to
 # roll back to. If they are already the same file - a hard link, which is how an installed binary and
 # its build output often relate - there is nothing to copy and `cp` says so as an error.
@@ -1527,6 +1602,8 @@ if [ "$STARTED" = "1" ] && [ "$UI_OK" = "1" ] && wait_health; then
     RECORDED="$WA_NODE_PID"
   fi
   if [ -n "$LISTENER" ] && [ "$LISTENER" = "$RECORDED" ]; then
+    # THE NEW BUILD ANSWERED: the end of the seconds the result line counts (scripts/lib/update-times.sh).
+    wa_update_times_healthy "$INSTALL_DIR"
     # Record the new binary before shipping companion files. If a companion
     # copy fails, installed.txt must still name the binary actually serving.
     record_install || { say "node upgraded, but installed.txt could not be recorded"; exit 3; }

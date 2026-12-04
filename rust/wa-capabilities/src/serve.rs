@@ -2762,6 +2762,12 @@ pub fn run(first: Core, factory: Box<dyn Fn() -> Lua + Send + Sync>, port: u16, 
             std::process::exit(3);
         }
     };
+    // THE LOCAL TOKEN (crate::local_token): written once the port is ours and before any service or child
+    // starts, so nothing started after this point is handed it in an environment. The log names the path only.
+    match crate::local_token::install(port) {
+        Ok(path) => eprintln!("[serve] local token written to {}", path.display()),
+        Err(error) => eprintln!("[serve] local token NOT written ({error}); a client that reads it will find none"),
+    }
     // ONE execution path (operator 21/11, review r1 item 4): say it ONCE, at start, in the log - `/health`
     // repeats it on every poll - because a node that still carries the removed switch refuses every turn,
     // child, self-wake and compaction by name. The first version of this check was raised per turn only,
@@ -4414,7 +4420,7 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
                 } else if lower.starts_with("accept:") && lower.contains("text/event-stream") {
                     accept_sse = true;
                 } else if let Some((key, value)) = lower.split_once(':') {
-                    if key.trim().starts_with("x-wa-") || matches!(key.trim(), "host" | "origin" | "sec-fetch-site") {
+                    if key.trim().starts_with("x-wa-") || matches!(key.trim(), "host" | "origin" | "sec-fetch-site" | "content-type") {
                         node_headers.push((key.trim().to_string(), value.trim().to_string()));
                     }
                 }
@@ -4425,7 +4431,8 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
                 return Ok(Some(Request {
                     method,
                     path,
-                    session,
+                    // This boot's local token is the master: Lua sees it as "" (crate::local_token).
+                    session: crate::local_token::credential_for_lua(session),
                     // Filled in by admission, from the Lua resolver: the conversation is the body's
                     // `thread` (or the session an unnamed run resumes), never the credential.
                     routing_session: String::new(),
@@ -4614,6 +4621,33 @@ fn handle(lua: &Core, ui: &std::path::Path, stream: &mut TcpStream, request: &Re
     }
 }
 
+/// `POST /mcp` takes JSON and nothing else (security read of C3, 03/12): a form or a text/plain POST is what a page
+/// on another origin can send without a preflight, and the registry's writes are not for it. `None` admits.
+fn mcp_post_refusal(content_type: &str) -> Option<Reply> {
+    let kind = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if kind == "application/json" {
+        return None;
+    }
+    Some((415, "application/json",
+        b"{\"ok\":false,\"error\":\"mcp_requires_json\",\"note\":\"POST /mcp takes Content-Type: application/json\"}".to_vec()))
+}
+
+#[cfg(test)]
+mod mcp_post_tests {
+    use super::mcp_post_refusal;
+
+    #[test]
+    fn json_is_admitted_and_anything_else_is_refused() {
+        assert!(mcp_post_refusal("application/json").is_none());
+        assert!(mcp_post_refusal("application/json; charset=utf-8").is_none());
+        for refused in ["", "text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x"] {
+            let (status, _, body) = mcp_post_refusal(refused).expect("refused");
+            assert_eq!(status, 415, "{refused}");
+            assert!(String::from_utf8_lossy(&body).contains("mcp_requires_json"));
+        }
+    }
+}
+
 /// Every request/response endpoint. Streaming routes return `None` and are
 /// handled by the caller (socket or relay capture).
 fn dispatch(
@@ -4687,7 +4721,6 @@ fn dispatch(
             &header_of(node_headers, "x-wa-ts"),
             &header_of(node_headers, "x-wa-sig"),
         ]).into_bytes()),
-        "/sync/tick" if method == "POST" => (200, "application/json", call("wa_sync_tick", &[]).into_bytes()),
         "/sync" => (200, "application/json", call("wa_sync_status", &[]).into_bytes()),
         "/node/call" if method == "POST" => {
             // `WA_MESH=1`, or this node's own `mesh.enabled`: a call that carries a mesh envelope is
@@ -4713,7 +4746,10 @@ fn dispatch(
         "/envelope" => (200, "application/json", call("wa_envelope", &[session]).into_bytes()), // legacy alias
         "/tools" => (200, "application/json", call("wa_tools", &[session]).into_bytes()),
         "/mcp" if method == "GET" => (200,"application/json",call("wa_mcp", &["{}",session]).into_bytes()),
-        "/mcp" if method == "POST" => (200,"application/json",call("wa_mcp", &[body,session]).into_bytes()),
+        "/mcp" if method == "POST" => match mcp_post_refusal(header_of(node_headers, "content-type").as_str()) {
+            Some(refused) => refused,
+            None => (200,"application/json",call("wa_mcp", &[body,session]).into_bytes()),
+        },
         // A narrow operator control: read the connector's posting policy or toggle it through the
         // separate approval credential. It never sends text; the Lua handler holds both token files.
         "/whatsapp/posting" if method == "POST" => (200,"application/json",call("wa_whatsapp_posting", &[body,session]).into_bytes()),

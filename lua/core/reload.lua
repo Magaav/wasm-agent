@@ -133,6 +133,7 @@ local PURE = {
   "lua/core/raw_code.lua",         -- the run block, and a model's own call markup, turned into a call
   "lua/core/codemode_harness.lua", -- the JS prelude a script is wrapped in (vars, results, parallel)
   "lua/core/tool_output.lua",      -- a tool's result as the model reads it
+  "lua/core/run_answer.lua",       -- what one run script ANSWERS: its printed text, its value, or one sentence
   "lua/core/finish_contract.lua",  -- what ends a turn: the shapes that are not an answer (round 2)
 }
 

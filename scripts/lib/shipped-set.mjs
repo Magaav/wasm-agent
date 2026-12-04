@@ -37,6 +37,15 @@ function refuse(msg, code = 1) {
 }
 
 const argv = process.argv.slice(2);
+// `--declaration <file>`: expand THAT declaration against the tree instead of the tree's own - how
+// scripts/check-deploy-shipped.mjs asks about the manifest it was handed (an omission fixture, or the tree's file).
+let declarationFile = null;
+const declarationAt = argv.indexOf('--declaration');
+if (declarationAt !== -1) {
+  declarationFile = argv[declarationAt + 1];
+  if (!declarationFile) refuse('--declaration needs a file');
+  argv.splice(declarationAt, 2);
+}
 const mode = argv[0] && argv[0].startsWith('--') ? argv.shift() : '--parts';
 const tree = argv[0];
 if (!tree) refuse('no tree named (usage: shipped-set.mjs [--parts|--check|--missing] <tree>)');
@@ -54,9 +63,9 @@ export function isPartsTree(root) {
 
 function readDeclaration(root) {
   try {
-    return JSON.parse(fs.readFileSync(path.join(root, DECLARATION), 'utf8'));
+    return JSON.parse(fs.readFileSync(declarationFile ? path.resolve(declarationFile) : path.join(root, DECLARATION), 'utf8'));
   } catch (e) {
-    refuse(`${DECLARATION} is not readable as JSON in ${root} (${e.code || e.message}) - a parts tree carries the declaration that says what it installs`);
+    refuse(`${declarationFile || DECLARATION} is not readable as JSON in ${root} (${e.code || e.message}) - a parts tree carries the declaration that says what it installs`);
   }
 }
 

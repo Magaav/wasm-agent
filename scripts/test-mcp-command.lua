@@ -169,7 +169,10 @@ if tostring(command.state_label(seen_whatsapp)) == 'unknown' then
     'the built-in surface with no account node says what is missing: ' .. tostring(whatsapp_row and whatsapp_row.hint))
 end
 local broken_row = row_of('broken')
-check(broken_row ~= nil and broken_row.hint == 'not reachable',
+-- A failing connector says it in two words, and since mission mcp-creation-is-boring they are the REASON's
+-- (`mcp.reason`): this probe answered `mcp_operation_failed` with no exit and no connection fault, so the row
+-- says `failed` - "not reachable" is kept for a connection that really failed (scripts/test-mcp-creation-reason.lua).
+check(broken_row ~= nil and broken_row.hint == 'failed',
   'a failing connector says it in two words: ' .. tostring(broken_row and broken_row.hint))
 local native_row = row_of('native_reads')
 check(native_row ~= nil and native_row.hint == 'disabled',
