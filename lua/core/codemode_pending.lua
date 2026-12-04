@@ -124,8 +124,8 @@ M.MAX_LIST = 50
 -- direct bash answer must clip at the same byte and report the same `stdout_bytes`: two copies of
 -- "24 KB" drifting apart is how a result reads complete on one path and truncated on the other
 -- (item 4). tools.lua's operation schema and its adopted-tree result read these too.
-M.STDOUT_PAGE_BYTES = 24 * 1024
-M.STDERR_PAGE_BYTES = 8 * 1024
+M.STDOUT_PAGE_BYTES = bash_result.VIEW.stdout.page  -- one owner of the budget: lua/core/bash_result.lua M.VIEW
+M.STDERR_PAGE_BYTES = bash_result.VIEW.stderr.page
 -- Records kept per scope once they are closed: a settled handle is kept so `results.get(op)` can
 -- re-read it, but the index cannot grow without bound in a long session.
 M.KEEP_CLOSED = 256
@@ -480,21 +480,11 @@ local function operation_result(dispatch, op, state)
   local out = {}
   for key, value in pairs(type(state) == "table" and state or {}) do out[key] = value end
   out.operation_id = out.operation_id or op
-  local stdout = operation_call(dispatch, "read", { action = "read", id = op, stream = "stdout",
-    offset = 0, limit = M.STDOUT_PAGE_BYTES })
-  if type(stdout) == "table" and type(stdout.content) == "string" then
-    out.stdout = stdout.content
-    -- available_bytes is the stream's real size, so the count is the whole output's, not the page's.
-    out.stdout_bytes = tonumber(stdout.available_bytes) or #out.stdout
-    out.stdout_truncated = out.stdout_bytes > M.STDOUT_PAGE_BYTES
-  end
-  local stderr = operation_call(dispatch, "read", { action = "read", id = op, stream = "stderr",
-    offset = 0, limit = M.STDERR_PAGE_BYTES })
-  if type(stderr) == "table" and type(stderr.content) == "string" then
-    out.stderr = stderr.content
-    out.stderr_bytes = tonumber(stderr.available_bytes) or #out.stderr
-    out.stderr_truncated = out.stderr_bytes > M.STDERR_PAGE_BYTES
-  end
+  -- Both streams through the one view (lua/core/bash_result.lua attach_streams): the beginning AND the end of a
+  -- stream that passed its page, the marker between them, and a hint only when bytes were left out.
+  bash_result.attach_streams(out, op, function(stream, offset, limit)
+    return operation_call(dispatch, "read", { action = "read", id = op, stream = stream, offset = offset, limit = limit })
+  end)
   if out.code == nil then out.code = tonumber(out.process_exit_code) or tonumber(out.command_code) or -1 end
   if out.ok == nil then out.ok = out.code == 0 end
   if out.output_complete == nil then out.output_complete = out.output_streams_closed == true end
