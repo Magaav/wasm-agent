@@ -25,6 +25,7 @@ import {openJournal, submit, position, openRequests, show, events, migrateV0, tr
         recordApproval, approvalFor, awaitingReview} from './lib/queue/journal.mjs';
 import {loadPolicy, policyHash, evaluate, policyPath} from './lib/queue/policy.mjs';
 import {reviewLane} from './lib/queue/lane.mjs';
+import {operatorVerdict} from './lib/lane-guard.mjs';
 
 function defaultDb() {
   const home = process.env.WASM_AGENT_HOME || path.join(os.homedir(), '.wasm-agent');
@@ -180,6 +181,13 @@ try {
     if (!branch || !want) die(2, 'usage: queue.mjs approve <branch> <sha> [--repo <dir>]');
     const lane = reviewLane();
     if (!lane.ok) die(6, `approve refused: ${lane.why}`);
+    // WHO APPROVES (Victor, 04/12; lib/lane-guard.mjs operatorVerdict). The operator, or a wa he typed at his own
+    // prompt. A spawned session - a subagent, a worker, a wa under a wa - cannot: it would be approving its own work or
+    // its orchestrator's, and until now nothing here asked. A mark a session makes says so: it is that session's own
+    // review of work it may have written, never an independent one.
+    const asker = operatorVerdict();
+    if (!asker.allowed) die(6, `approve refused: a spawned session cannot approve (${asker.why})`);
+    const by = asker.who === 'operator' ? lane.by : `a ${asker.who}, self-review (${asker.why}), with the ${lane.by}`;
     let sha = want;
     try { sha = execFileSync('git', ['-C', repo, 'rev-parse', `${want}^{commit}`], {encoding: 'utf8'}).trim(); } catch { /* full sha */ }
     const row = db.prepare('SELECT * FROM requests WHERE branch = ? AND sha = ?').get(branch, sha);
@@ -193,10 +201,10 @@ try {
     // not, and touches no reviewed path, still cannot be approved "just in case".
     const waiting = lastState(db, row.id) === 'needs_review';
     if (!policy.needsReview && !waiting) die(3, `${branch}@${sha.slice(0, 12)} touches no reviewed path under this policy and is not waiting on review - nothing to approve`);
-    const approved = recordApproval(db, {branch, sha, policyHash: policy.hash, by: lane.by});
-    if (lastState(db, row.id) === 'needs_review') transition(db, row.id, 'queued', `approved by ${lane.by}`, policy.hash);
-    if (argv.flags.json) say(JSON.stringify({...approved, policyHash: policy.hash, by: lane.by}));
-    else say(`${approved.created ? 'approved' : 'already approved'} ${branch}@${sha.slice(0, 12)} policy=${policy.hash.slice(0, 12)} by ${lane.by}`);
+    const approved = recordApproval(db, {branch, sha, policyHash: policy.hash, by});
+    if (lastState(db, row.id) === 'needs_review') transition(db, row.id, 'queued', `approved by ${by}`, policy.hash);
+    if (argv.flags.json) say(JSON.stringify({...approved, policyHash: policy.hash, by}));
+    else say(`${approved.created ? 'approved' : 'already approved'} ${branch}@${sha.slice(0, 12)} policy=${policy.hash.slice(0, 12)} by ${by}`);
     process.exit(0);
   }
 

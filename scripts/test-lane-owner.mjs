@@ -15,7 +15,7 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {grant, revoke, leaseActive, stopped, stop, clearStop, admit, greenProof, ownerOf, leasePath, auditPath, MAX_HOURS} from './lib/lane-lease.mjs';
-import {sessionContext, LANE_MARKERS} from './lib/lane-guard.mjs';
+import {sessionContext, LANE_MARKERS, operatorVerdict} from './lib/lane-guard.mjs';
 import {openJournal, submit, lastState, show, verdict} from './lib/queue/journal.mjs';
 import {runOnce} from './q-runner.mjs';
 import {loadPolicy, evaluate} from './lib/queue/policy.mjs';
@@ -43,6 +43,46 @@ const lq = fs.readFileSync(path.join(ROOT, 'scripts', 'landing-queue.mjs'), 'utf
 ok(/import \{sessionContext\} from '\.\/lib\/lane-guard\.mjs'/.test(lq), 'landing-queue takes its session guard from lib/lane-guard.mjs');
 ok(/const worker = sessionContext\(extra\)/.test(lq), 'and still refuses land/reconcile with it');
 ok(!/function sessionContext|function waAncestor|const LANE_MARKERS/.test(lq), 'and holds no second copy of it (no zombies)');
+
+// ---- 1b. who may use an operator's verb (Victor, 04/12) -------------------------------------------------
+// A wa he typed at his own prompt may; anything spawned may not. The lineage is injected: a row cannot manufacture a
+// terminal, a second wa or a subagent, and a rule nobody can test is a rule that rots.
+{
+  const TTY = 34818;
+  const shell = (argv = ['/usr/bin/bash']) => ({pid: 10, base: 'bash', argv, tty: TTY});
+  const wa = (pid, argv = ['wa'], tty = TTY) => ({pid, base: 'wa', argv, tty});
+  const term = {pid: 5, base: 'foot', argv: ['foot'], tty: 0};
+  const tool = {pid: 30, base: 'bash', argv: ['/bin/bash', '-c', 'node scripts/lane-owner.mjs clear'], tty: TTY};
+  const sup = {pid: 25, base: 'wa-operations-supervisor', argv: ['wa-operations-supervisor', '--port', '0'], tty: TTY};
+  const top = () => [tool, sup, wa(20), shell(), term];
+  const verdictOf = (env, lineage) => operatorVerdict({env, lineage});
+
+  const plain = verdictOf({}, () => []);
+  ok(plain.allowed && plain.who === 'operator', 'a shell with no wa above it is the operator');
+  const typed = verdictOf({}, top);
+  ok(typed.allowed && typed.who === 'top-level session', `a wa typed at a prompt on a terminal may (${typed.why})`);
+  ok(verdictOf({}, () => [tool, sup, wa(20), shell(['-bash']), term]).allowed, 'a login shell is a prompt too');
+  ok(verdictOf({WASM_AGENT_PROVENANCE: 'orchestrator'}, top).allowed, 'provenance orchestrator alone does not make a session spawned');
+
+  for (const marker of LANE_MARKERS) ok(!verdictOf({[marker]: 'x'}, top).allowed, `${marker} makes it a spawned session, whatever is above it`);
+  ok(!verdictOf({WASM_AGENT_IN_TURN: '1'}, top).allowed, 'WASM_AGENT_IN_TURN=1 (a turn the node or a parent runs) is spawned');
+  const child = verdictOf({WASM_AGENT_PROVENANCE: 'child'}, top);
+  ok(!child.allowed && /subagent/.test(child.why), `WASM_AGENT_PROVENANCE=child - a subagent task - is spawned (${child.why})`);
+  const nested = verdictOf({}, () => [tool, sup, wa(40, ['wa', 'chat', '--once', 'do it']), tool, sup, wa(20), shell(), term]);
+  ok(!nested.allowed && /under another wa session/.test(nested.why), `a wa started under another wa is spawned (${nested.why})`);
+  ok(!verdictOf({}, () => [tool, sup, wa(20, ['wa'], 0), shell(), term]).allowed, 'a wa with no terminal is spawned');
+  ok(!verdictOf({}, () => [tool, sup, wa(20), shell(['/usr/bin/bash', 'factory/worker.sh']), term]).allowed, 'a wa started by a script is spawned');
+  ok(!verdictOf({}, () => [tool, sup, wa(20), shell(['bash', '-c', 'wa chat --once x']), term]).allowed, 'a wa started by bash -c is spawned');
+  ok(!verdictOf({}, () => [tool, sup, wa(20), {pid: 9, base: 'node', argv: ['node', 'runner.mjs'], tty: TTY}]).allowed, 'a wa started by a program is spawned');
+  ok(!verdictOf({}, () => [tool, sup, wa(20)]).allowed, 'a wa whose parent cannot be read is spawned: unknown is never top-level');
+  const node = verdictOf({}, () => [tool, {pid: 20, base: 'wa', argv: ['wa', 'serve', '--port', '8799'], tty: 0}]);
+  ok(node.allowed && node.who === 'operator', 'the node (wa serve) is not a session, as before: its turns carry WASM_AGENT_IN_TURN');
+
+  const owner = fs.readFileSync(path.join(ROOT, 'scripts', 'lane-owner.mjs'), 'utf8');
+  const queue = fs.readFileSync(path.join(ROOT, 'scripts', 'queue.mjs'), 'utf8');
+  ok(/const verdict = operatorVerdict\(\)/.test(owner), 'lane-owner decides its operator verbs with operatorVerdict');
+  ok(/const asker = operatorVerdict\(\)/.test(queue) && /a spawned session cannot approve/.test(queue), 'and queue.mjs approve refuses a spawned session with the same rule');
+}
 
 // ---- 2. the operator verbs refuse inside a session, by the CLI itself -----------------------------------
 const cli = path.join(ROOT, 'scripts', 'lane-owner.mjs');

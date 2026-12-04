@@ -21,7 +21,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {execFileSync, spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {sessionContext} from './lib/lane-guard.mjs';
+import {operatorVerdict} from './lib/lane-guard.mjs';
 import {grant, revoke, leaseActive, readLease, stopped, clearStop, audit, greenProof, reopenRejected, REVIEW_LINES, DEFAULT_HOURS} from './lib/lane-lease.mjs';
 import {openJournal, transition, lastState} from './lib/queue/journal.mjs';
 
@@ -43,11 +43,15 @@ function parseArgs(argv) {
 const say = (line) => process.stdout.write(`${line}\n`);
 function refuse(code, line) { process.stderr.write(`lane-owner: ${line}\n`); process.exit(code); }
 
-// THE OPERATOR'S VERBS ARE NOT A SESSION'S: the same rule landing-queue refuses `land` with. A model that could
-// grant itself the lane would make the lease decorative.
+// THE OPERATOR'S VERBS ARE NOT A SPAWNED SESSION'S (Victor, 04/12; scripts/lib/lane-guard.mjs operatorVerdict). The
+// operator may, and so may a wa he typed at his own prompt - that session is his surface, and making him leave it to
+// clear a lane it had stopped bought nothing. A subagent, a worker, a wa under a wa or a node-run turn may not: a
+// worker that could grant itself the lane would make the lease decorative. A verb a session takes is written to the
+// lane's log with who took it.
 function operatorOnly(verb) {
-  const inside = sessionContext();
-  if (inside) refuse(3, `${verb} is the operator's: refused inside a wa session (${inside}). Run it in your own terminal; nothing was written.`);
+  const verdict = operatorVerdict();
+  if (!verdict.allowed) refuse(3, `${verb} is the operator's: refused inside a wa session (${verdict.why}). Run it in your own terminal, or from a wa you started there yourself; nothing was written.`);
+  if (verdict.who !== 'operator') audit(home, {event: 'operator_verb_by_session', verb, who: verdict.who, why: verdict.why});
 }
 
 function canonicalRepo() {
