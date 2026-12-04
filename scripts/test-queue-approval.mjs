@@ -121,6 +121,16 @@ eq(needless.code, 3, 'approving a landing that touches no reviewed path is refus
 ok(/anything to approve|nothing to approve/.test(needless.out), `with a reason (${needless.out.trim()})`);
 eq(approvalFor(db, {branch: 'change/docs-only', sha: 'c'.repeat(40), policyHash: hash}), null, 'and writes no mark');
 
+// THE SIZE GATE HAS A WAY OUT (04/12). lane-owner.mjs parks a diff over its line limit at needs_review whatever paths
+// it touches. The same request, once it IS waiting on a person, can be approved - before, the refusal above was the
+// only answer and a proven 429-line branch (#8) waited on a review nobody had a command for.
+transition(db, plain.id, 'needs_review', 'policy_refused', '429 changed lines > 400: a person reads a diff this size');
+eq(nextRunnable(db) && nextRunnable(db).id === plain.id, false, 'a request parked for its size is not runnable');
+const sized = run(['approve', 'change/docs-only', 'c'.repeat(40), '--repo', repo]);
+eq(sized.code, 0, `a request parked for its size can be approved (${sized.out.trim()})`);
+eq(lastState(db, plain.id), 'queued', 'and it is queued again');
+ok(approvalFor(db, {branch: 'change/docs-only', sha: 'c'.repeat(40), policyHash: hash}) !== null, 'with its mark written');
+
 verdict(db, plain.id, {verdict: 'landed', mainSha: 'd'.repeat(40)});
 db.close();
 console.log(`queue approval ok (${checks} checks)`);

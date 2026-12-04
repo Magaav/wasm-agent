@@ -187,7 +187,12 @@ try {
     const facts = {files: row.files ? row.files.split(' ') : []};
     const policy = policyFor(repo, facts.files, branch, sha);
     if (!policy.present) die(3, `no ${policyPath(repo)} in this tree, so there is nothing to approve against`);
-    if (!policy.needsReview) die(3, `${branch}@${sha.slice(0, 12)} touches no reviewed path under this policy - nothing to approve`);
+    // THE SIZE GATE HAS A WAY OUT (04/12). lane-owner.mjs parks a diff over REVIEW_LINES at needs_review whatever paths
+    // it touches, and this line refused it as "nothing to approve": a proven request (#8, 429 lines, no reviewed path)
+    // waited on a person who had no command to run. A request that IS waiting on review can be approved; one that is
+    // not, and touches no reviewed path, still cannot be approved "just in case".
+    const waiting = lastState(db, row.id) === 'needs_review';
+    if (!policy.needsReview && !waiting) die(3, `${branch}@${sha.slice(0, 12)} touches no reviewed path under this policy and is not waiting on review - nothing to approve`);
     const approved = recordApproval(db, {branch, sha, policyHash: policy.hash, by: lane.by});
     if (lastState(db, row.id) === 'needs_review') transition(db, row.id, 'queued', `approved by ${lane.by}`, policy.hash);
     if (argv.flags.json) say(JSON.stringify({...approved, policyHash: policy.hash, by: lane.by}));
