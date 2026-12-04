@@ -174,11 +174,19 @@ pub(crate) fn answered_not_proven(id: &str) -> bool {
         || read("result.json").is_some_and(|record| record["outcome"] == json!("not_proven"))
 }
 
-/// THE REQUEST A SPAWNED INSTALLER NEVER FINISHED ENDS HERE: `failed/` with the installer's own reason, one queue
-/// record, and one re-queue for the next quiet moment - never a retirement and never a silence.
+/// THE REQUEST A SPAWNED INSTALLER NEVER FINISHED ENDS HERE: `failed/` with the installer's own reason and one queue
+/// record - never a retirement, never a silence, and NEVER A RE-QUEUE.
 ///
-/// Idempotent: a request that already has a `failed/` record is not touched again (the re-queue sidecar is the
-/// same `schedule_requeue` the bound uses, which is itself once-per-request).
+/// AN ANSWERED REQUEST IS NEVER ASKED AGAIN BY A SENTINEL (Fable 03/12, R7 ruling 1). MEASURED in the avell update
+/// rehearsal 3 (run C1): a deploy request was refused in preflight ("canonical runtime binding refused"), the operator
+/// then installed by hand, and the NEW sentinel that install started found the refused request's protocol directory,
+/// called it `deploy-unobserved-failed`, parked it and replayed it in the same tick - an unasked redeploy of the
+/// running commit, which overwrote the kept rollback pair with the install itself. A spawned installer ANSWERED its
+/// request (it refused, or it ended): asking again is the operator's decision, said in the hint below, never the
+/// sentinel's. Only a request that never reached an installer - one that failed at its hold bound
+/// (`fail_held_request`) - is parked for the next quiet moment.
+///
+/// Idempotent: a request that already has a `failed/` record is not touched again.
 pub(crate) fn fail_unobserved(id: &str, why: &str) -> Result<bool> {
     let done_path = sentinel_dir().join("done").join(format!("{id}.json"));
     let failed_path = sentinel_dir().join("failed").join(format!("{id}.json"));
@@ -195,21 +203,19 @@ pub(crate) fn fail_unobserved(id: &str, why: &str) -> Result<bool> {
     }
     // NOT PROVEN IS AN ANSWER, NOT A FAILURE TO RETRY (Fable 30/11, option D item 4): the installer refused a sha with
     // no published artifact and named the newest proven one. Asking again cannot change that answer; the artifact
-    // row is what triggers an install of a proven sha. So it is recorded and settled once, and never re-queued.
-    let answered = answered_not_proven(id);
+    // row is what triggers an install of a proven sha. Every other ending is an answer too (R7 ruling 1, above):
+    // neither is re-queued, and the ordinary one carries the command that asks again.
+    let not_proven = answered_not_proven(id);
     let retry = retry_hint(&request);
-    let detail = if answered {
+    let detail = if not_proven {
         format!("the installer answered and nothing was installed: {why}; not re-queued - a commit with no published artifact is installed when its artifact row triggers the deploy, not by asking again")
     } else {
-        format!("the installer ended and nothing was installed: {why}; it is re-queued automatically once, when this node is next quiet; {retry}")
+        format!("the installer ended and nothing was installed: {why}; not re-queued - the installer answered this request, and an answered request is asked again only by the operator: {retry}")
     };
     wa_operation::atomic_json(&failed_path, &json!({
         "request": request, "ok": false, "phase": "unobserved", "detail": detail, "at": now_epoch()
     }))?;
     queue::observe(&request, id, "failed", "unobserved", &detail);
-    if !answered && request.get("requeued").and_then(Value::as_bool) != Some(true) {
-        schedule_requeue(&request, &format!("{id}.json"), &detail)?;
-    }
     // ONE NOTICE, when the request named a session: the deploy-outcome record is the exactly-once path to it.
     if request.get("session").and_then(Value::as_str).map(|value| !value.is_empty()).unwrap_or(false) {
         let _ = deploy_outcome::open(id, &request);

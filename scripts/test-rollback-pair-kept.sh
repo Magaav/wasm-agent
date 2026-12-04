@@ -33,21 +33,22 @@ ok
 # ---- install A, then install B: rollback/ holds what B replaced, not something older -------------
 printf 'binary A\n' > "$INS/wa"; printf 'sentinel A\n' > "$INS/wa-sentinel"
 printf 'commit=aaaaaaaaaaaa\nvia=deploy.sh\n' > "$INS/installed.txt"
-wa_rollback_pair_keep "$INS" "aaaa"; RC=$?
+# The keeper's second argument is the commit BEING INSTALLED (B over A), never the one on disk (R7 ruling 2, below).
+wa_rollback_pair_keep "$INS" "bbbb"; RC=$?
 [ "$RC" = 0 ] || fail "keeping the pair of install A answered rc=$RC"
 ok
 [ "$(cat "$INS/rollback/wa")" = "binary A" ] || fail "rollback/wa is not the installed binary"
 ok
-grep -qx 'replaced_by=aaaa' "$INS/rollback/kept.txt" || fail "kept.txt does not name the commit the kept pair was replaced by"
+grep -qx 'replaced_by=bbbb' "$INS/rollback/kept.txt" || fail "kept.txt does not name the commit the kept pair was replaced by"
 ok
-grep -qx 'replaced_by=aaaa' "$INS/rollback/kept.txt" && grep -q '^kept_utc=' "$INS/rollback/kept.txt" \
+grep -qx 'replaced_by=bbbb' "$INS/rollback/kept.txt" && grep -q '^kept_utc=' "$INS/rollback/kept.txt" \
   || fail "kept.txt does not carry its own stamp"
 ok
 
 # The measured shape: an install replaces a pair that is OLDER than the install currently on disk.
 printf 'binary B\n' > "$INS/wa"; printf 'sentinel B\n' > "$INS/wa-sentinel"
 printf 'commit=bbbbbbbbbbbb\nvia=upgrade.sh\n' > "$INS/installed.txt"
-wa_rollback_pair_keep "$INS" "bbbb"; RC=$?
+wa_rollback_pair_keep "$INS" "cccc"; RC=$?
 [ "$RC" = 0 ] || fail "the second install did not refresh the pair (rc=$RC)"
 ok
 [ "$(cat "$INS/rollback/wa")" = "binary B" ] || fail "rollback/wa is stale: it holds '$(cat "$INS/rollback/wa")' after install B"
@@ -56,7 +57,38 @@ ok
 ok
 grep -q '^commit=bbbbbbbbbbbb' "$INS/rollback/installed.txt" || fail "rollback/installed.txt is not the record of the pair kept"
 ok
-grep -qx 'replaced_by=bbbb' "$INS/rollback/kept.txt" || fail "kept.txt still names the older install"
+grep -qx 'replaced_by=cccc' "$INS/rollback/kept.txt" || fail "kept.txt still names the older install"
+ok
+
+# ---- R7 ruling 2 (Fable 03/12): only a DIFFERENT, VERIFIED, previous install replaces the pair ------------------
+# A redeploy of the commit already installed (run C1: the unasked redeploy of 4ae76504 over 4ae76504) keeps nothing.
+BEFORE="$(cat "$INS/rollback/wa" "$INS/rollback/installed.txt" "$INS/rollback/kept.txt" | sha256sum)"
+printf 'binary B2\n' > "$INS/wa"
+wa_rollback_pair_keep "$INS" "bbbbbbbbbbbbbbbbbbbb"; RC=$?
+[ "$RC" = 6 ] || fail "a redeploy of the installed commit answered rc=$RC, wanted 6 (same commit: the pair is not replaced)"
+ok
+[ "$(cat "$INS/rollback/wa" "$INS/rollback/installed.txt" "$INS/rollback/kept.txt" | sha256sum)" = "$BEFORE" ] \
+  || fail "a redeploy of the installed commit changed the kept pair"
+ok
+case "$WA_ROLLBACK_PAIR_WHY" in *"redeploy of the running commit"*) ;; *) fail "rc 6 does not say why: '$WA_ROLLBACK_PAIR_WHY'" ;; esac
+ok
+# An install whose record does not name the bytes of wa is not verified: the pair stays.
+printf 'commit=dddddddddddd\nsha256=%s\n' "$(printf 'not these bytes' | sha256sum | awk '{print $1}')" > "$INS/installed.txt"
+wa_rollback_pair_keep "$INS" "eeee"; RC=$?
+[ "$RC" = 7 ] || fail "an install whose record names other bytes answered rc=$RC, wanted 7 (not verified)"
+ok
+[ "$(cat "$INS/rollback/wa" "$INS/rollback/installed.txt" "$INS/rollback/kept.txt" | sha256sum)" = "$BEFORE" ] \
+  || fail "an unverified install replaced the kept pair"
+ok
+# ...and so is one with no record of its commit at all.
+printf 'via=upgrade.sh\n' > "$INS/installed.txt"
+wa_rollback_pair_keep "$INS" "eeee"; RC=$?
+[ "$RC" = 7 ] || fail "an install with no commit in its record answered rc=$RC, wanted 7"
+ok
+# A verified record (its sha256 names wa's bytes) of a different commit is kept as before.
+printf 'commit=dddddddddddd\nsha256=%s\n' "$(sha256sum < "$INS/wa" | awk '{print $1}')" > "$INS/installed.txt"
+wa_rollback_pair_keep "$INS" "eeee"; RC=$?
+[ "$RC" = 0 ] && [ "$(cat "$INS/rollback/wa")" = "binary B2" ] || fail "a verified, different install did not replace the pair (rc=$RC)"
 ok
 
 # ---- ONE KEEPER (C1 read fix 2, Fable 03/12): upgrade.sh keeps, the deploy only names the commit ----------

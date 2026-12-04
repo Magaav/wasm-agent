@@ -1945,6 +1945,12 @@ check status-resets env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-
   # cache tokens and dollars and a daily ceiling that refuses the next turn while the running one finished.
   # Scratch homes and a local stub: nothing leaves the machine and no key is real.
   WA_BIN="$bin" check anthropic-api-key python3 scripts/test-anthropic-api-key.py
+  # THE VAULT'S MCP ENTRIES (C2a, mission mcp-creation-is-boring): the real vault/wa_vault.py against stub
+  # upstreams on 127.0.0.1, a random canary token never printed. The door refuses a browser's shape, the
+  # route needs the generation, sets the header toward the bound upstream only, asks identity and redacts an
+  # echo; a failed store write leaves the old token serving; the token is in no answer, log or vault.json.
+  # No binary, no node; ~1.5 s.
+  check vault-mcp-route python3 scripts/test-vault-mcp-route.py
   # THE RUN BLOCK AS THE OPERATOR READS IT (change/tui-run-block): the script streams while the
   # fixture sends the code argument in paced deltas, the output is shown once (one compact result
   # row that a click opens and folds, one row per call), and the scrollbar is one bar while a call
@@ -2004,6 +2010,12 @@ WA_BIN="$bin" check rollback-tree bash scripts/test-rollback-tree.sh
 # The rollback reaches the install it kept (03/12, Fable 19:42Z): an old-format kept tree proven by the keeper's
 # stamp, a stale pair replaced by the install, and every program of WA_SHIPPED_PROGRAMS in the pair. Stand-ins only.
 check rollback-kept-tree bash scripts/test-rollback-kept-tree.sh
+# The kept pair survives a redeploy of the running commit (R7 ruling 2, avell rehearsal 3 run C1), and a rollback puts
+# back everything verify-install judges (R8). Stand-ins only.
+check rollback-keeps-its-pair bash scripts/test-rollback-keeps-its-pair.sh
+# The first update from an install older than these fixes: its pre-flight refuses a box the installed sentinel could
+# turn into a redeploy, and catches a kept pair that is not the install the update replaced (R7, 03/12).
+check first-update-preflight bash scripts/test-first-update-preflight.sh
 check update-header-truth bash scripts/test-update-header-truth.sh
 # C2 a/c (03/12): both drive the built wa itself (`wa update`, `wa update --check`) against a scratch node and a local bare
 # origin; measured 2.1 s and 0.6 s alone, so they run here, not only in the full suite (Fable 17:20Z: no "exists, never run").

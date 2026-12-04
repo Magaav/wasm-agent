@@ -282,6 +282,14 @@ def run(scratch):
     call(vport, "POST", "/anthropic/v1/messages", {"model": "m", "max_tokens": 1, "messages": []})
     ok(messages_calls[-1][0].get("authorization") == "Bearer sk-ant-oat01-ACCESS-ONE-B", "the switched-to account's token is used")
     ok(json.load(open(vault.STORE_PATH))["anthropic"]["active"] == "account-1", "the choice persists in the vault store")
+    # THE WHOLE PROXY IS NOT A BROWSER'S: a page's no-preflight text/plain POST carries Origin (and
+    # Sec-Fetch-Site), and the vault must not spend the credential on a request the page wrote.
+    for header, value in (("Origin", "https://evil.example"), ("Sec-Fetch-Site", "cross-site")):
+        before = len(messages_calls)
+        status, raw = call(vport, "POST", "/anthropic/v1/messages", {"model": "m", "max_tokens": 1, "messages": []},
+                           {"Content-Type": "text/plain;charset=UTF-8", header: value})
+        ok(status == 403 and json.loads(raw)["error"]["code"] == "vault_door_browser" and len(messages_calls) == before,
+           "/anthropic/v1/messages carrying %s is refused 403 vault_door_browser, nothing sent upstream (answered %d)" % (header, status))
 
     # A refused refresh: shown on the account, answered 401, nothing sent upstream.
     REFRESH["sk-ant-ort01-REFRESH-ONE-B"] = None

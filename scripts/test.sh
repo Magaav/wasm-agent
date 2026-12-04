@@ -210,6 +210,7 @@ gate_run bash scripts/test-deploy-refusal-keeps-the-running-result.sh
 # /health NAMES ITS INSTALL AND ITS SUPERVISOR (installer-refuses-a-target, item 4): a runtime-worktree.txt naming a
 # path that no longer exists, and a supervisor record naming another home - the 24/11 shape - are both answered.
 WA_BIN="$BIN" gate_run bash scripts/test-health-names-its-install.sh
+WA_BIN="$BIN" gate_run bash scripts/test-mcp-page-http.sh
 # A ROW BUILDS ITS ENVIRONMENT ONCE (installer-refuses-a-target, item 10): a statement that runs an installer through a
 # line continuation lost its env prefix to one stray line on 25/11 and deployed to the LIVE install.
 gate_run bash scripts/test-rows-build-one-environment.sh
@@ -2419,6 +2420,11 @@ WASM_AGENT_KEYS_DIR="$DB.keys" WA_SCRIPT=scripts/test-vault-keys.lua "$BIN" --db
 # (vault_ca_unreadable / vault_ca_without_certificate) instead of a verify error dressed as an
 # unreachable upstream. No binary, no node, no network beyond loopback.
 gate_run python scripts/test-vault.py
+# The vault's mcp entries (C2a of mission mcp-creation-is-boring): a connector's token stored at
+# /login/mcp/<name>, bound to its upstream, and set by the vault on /mcp/<name>/... (GET, POST, DELETE).
+# A random canary token, never printed; it must reach the stub upstream and nothing else - no vault
+# answer, log or vault.json. Loopback only, random ports, its own temp WA_VAULT_DATA.
+gate_run python scripts/test-vault-mcp-route.py
 WASM_AGENT_KEYS_DIR="$DB.bash-keys" WA_SCRIPT=scripts/test-cli-bash-restart.lua "$BIN" --db "$DB.bash.db" | grep "cli bash restart ok"
 WA_SCRIPT=scripts/test-mcp-node-runtime.lua "$BIN" --db "$DB.mcp-node.db" | grep '"ok":true'
 WA_SCRIPT=scripts/test-federation.lua "$BIN" --db "$DB.federation.db" | grep '"ok":true'
