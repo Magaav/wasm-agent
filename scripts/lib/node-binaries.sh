@@ -438,15 +438,9 @@ wa_node_target_triple() {
     x86_64|amd64) arch=x86_64 ;;
     *) return 1 ;;
   esac
-  # Which C library decides which row of the manifest this node reads. A musl node cannot run a
-  # glibc-linked binary, so the two are different releases, not a preference.
-  if ls /lib/ld-musl-* >/dev/null 2>&1 || (ldd --version 2>&1 | grep -qi musl); then
-    libc=musl
-  elif getconf GNU_LIBC_VERSION >/dev/null 2>&1 || ldd --version 2>&1 | grep -qi 'glibc\|GNU C Library'; then
-    libc=gnu
-  else
-    libc=gnu
-  fi
+  # ONE ROW PER ARCHITECTURE (04/12): releases ship static musl binaries, which run on glibc and musl hosts
+  # alike, so the host's C library no longer picks a row (scripts/publish-node-binaries.sh DEFAULT_RELEASE_TARGETS).
+  libc=musl
   printf '%s-unknown-linux-%s\n' "$arch" "$libc"
 }
 

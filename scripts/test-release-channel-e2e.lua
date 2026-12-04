@@ -196,9 +196,35 @@ local function install_real_chain()
   must("git push -q origin main", "publish the chain", repo)
 end
 
-local function channel_run(id)
+-- THE NODE RELEASE THE CHANNEL PACKAGES (04/12, one build per architecture): the cut's artifacts step builds the
+-- static musl binaries once, and the channel step packages THOSE files (scripts/release-linux.sh --binaries), held
+-- to the node release's manifest. This is that release as the real publisher writes it: node-<sha12>.manifest
+-- pinning the four members for both triples the channel publishes. `says` makes the manifest name another commit.
+local MEMBERS = { "wa", "wa-sentinel", "wa-term", "wa-operations-supervisor" }
+local TRIPLES = { "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl" }
+local function node_release(dir, commit, says)
+  local short = commit:sub(1, 12)
+  must("mkdir -p '" .. dir .. "'", "the node release directory")
+  local lines = { "schema=wasm-agent-node-binaries/1", "source_commit=" .. (says or commit), "codemode=embedded",
+    "# target wa_sha256 wa_bytes wa-sentinel_sha256 wa-sentinel_bytes wa-term_sha256 wa-term_bytes " ..
+    "wa-operations-supervisor_sha256 wa-operations-supervisor_bytes" }
+  for _, triple in ipairs(TRIPLES) do
+    local row = { triple }
+    for _, member in ipairs(MEMBERS) do
+      local file = dir .. "/" .. member .. "-" .. triple .. "-" .. short
+      write_file(file, "#!/bin/sh\necho '" .. member .. " " .. triple .. " " .. short .. " (node release fixture)'\n")
+      row[#row + 1] = must("sha256sum '" .. file .. "' | cut -d' ' -f1")
+      row[#row + 1] = must("wc -c < '" .. file .. "' | tr -d ' '")
+    end
+    lines[#lines + 1] = table.concat(row, " ")
+  end
+  write_file(dir .. "/node-" .. short .. ".manifest", table.concat(lines, "\n") .. "\n")
+end
+
+local function channel_run(id, says)
   local dir = land.run_dir(id)
   must("mkdir -p " .. dir .. "/evidence", "the run's evidence directory")
+  node_release(dir .. "/release", head(), says)
   return { id = id, tree = repo, journal = { run = id, release = true, tree = repo, tree_commit = head(),
     release_dir = dir .. "/release", artifacts = { signed = true, dir = dir .. "/release" } } }
 end
@@ -223,18 +249,15 @@ eq((run.journal.linux or {}).state, "published", "the journal records the publis
 eq(#((run.journal.linux or {}).targets or {}), 2, "for both targets the channel publishes")
 
 local out = land.run_dir("e2eA") .. "/release/linux-channel/out"
-local receipt_text = read_file(out .. "/wa-host.receipt.json") or ""
-local receipt_ok, receipt = pcall(json.decode, receipt_text)
-ok(receipt_ok and type(receipt) == "table" and receipt.ok == true,
-  "the build wrote its own receipt (the file the bundle step now reads)")
--- THE DEFECT, IN ONE ASSERTION: the receipt's binary is OUTSIDE the checkout - the node's one build root - so a
--- bundle staged from `rust/target/<triple>/release/wa` cannot have come from these bytes at all.
-ok(type(receipt) == "table" and tostring(receipt.binary or ""):sub(1, #repo) ~= repo,
-  "the binary the receipt names is not inside the checkout (it is in the node's one build root): " .. tostring(receipt.binary))
+-- ONE BUILD PER ARCHITECTURE (04/12): the channel compiled nothing - no build receipt, no cargo artifacts - and the
+-- bytes it bundled are the node release's own.
+ok(not read_file(out .. "/wa-host.receipt.json"), "the channel step compiled no wa (no build receipt): it packages the node release")
+ok(not read_file(out .. "/members.artifacts.json") and not read_file(out .. "/wa-sentinel.artifacts.json"),
+  "and it compiled no other member either")
 local name = "wa-linux-x64-musl-" .. short
 local bundled = must("tar -xzOf '" .. out .. "/" .. name .. ".tar.gz' " .. name .. "/wa | sha256sum | cut -d' ' -f1")
-eq(bundled, tostring(receipt.binary_sha256),
-  "the bundle's wa IS the bytes the build's receipt named (23/11: it was not staged from them at all)")
+local released = must("sha256sum '" .. land.run_dir("e2eA") .. "/release/wa-x86_64-unknown-linux-musl-" .. short .. "' | cut -d' ' -f1")
+eq(bundled, released, "the bundle's wa IS the node release's bytes for that triple (one build per architecture)")
 local manifest = read_file(out .. "/" .. name .. "/bundle.manifest") or ""
 contains(manifest, "source_commit=" .. sha, "and the manifest names the commit being released")
 contains(manifest, "target_triple=x86_64-unknown-linux-musl", "and the triple it was built for")
@@ -258,18 +281,12 @@ setup_fixture()
 install_real_chain()
 local other = must("git -C " .. repo .. " rev-parse change/one")
 local before = origin_main()
-local saved_exec = land.exec
-land.exec = function(command, cwd, timeout)
-  if command:find("publish%-linux%-channel%.sh") then command = "WA_FAKE_BUILD_COMMIT=" .. other .. " " .. command end
-  return saved_exec(command, cwd, timeout)
-end
-local refused, why = land.impl.linux(channel_run("e2eB"), { signer = "local" })
-land.exec = saved_exec
-eq(refused, false, "a receipt that describes another commit stops the step")
+local refused, why = land.impl.linux(channel_run("e2eB", other), { signer = "local" })
+eq(refused, false, "a node release whose manifest names another commit stops the step")
 eq((why or {}).error, "linux_channel_build_failed", "named by the publisher's own word")
 contains(tostring((why or {}).observed), "build_failed", "and the observation is the publisher's refusal line")
-contains(read_file(land.evidence_path("e2eB", "linux")) or "", "receipt_commit_mismatch",
-  "the evidence names the receipt field that did not match (nothing was staged from those bytes)")
+contains(read_file(land.evidence_path("e2eB", "linux")) or "", "binaries_wrong_commit",
+  "the evidence names the manifest that did not match (nothing was staged from those bytes)")
 eq(origin_main(), before, "and main is untouched")
 
 R.stop_vault()
