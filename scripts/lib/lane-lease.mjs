@@ -122,3 +122,31 @@ export function admit({home = os.homedir(), request, proofs, tip, now = Date.now
   if (!proof) return {ok: false, cause: 'policy_refused', why: `no green proof of ${request.sha.slice(0, 12)} (landing-queue prove it first)`};
   return {ok: true, cause: null, why: null, proof, lease: held.lease};
 }
+
+// THE REOPEN (04/12, change/lane-reopen): a request the LANE rejected because of a lane or owner bug (the old
+// `owner_required` landing, before aacefefd) can be put back in the queue. Only for those causes, and only by the
+// operator (lane-owner.mjs reopen, which refuses inside a session). Any other rejection stays closed: a reviewed
+// rejection is an answer, and reopening it would be a way to land it anyway.
+export const LANE_BUG_CAUSES = ['owner_required', 'owner_stale', 'owner_ended', 'owner_unknown', 'owner_unverifiable', 'owner_not_a_session_id'];
+
+/// {ok, why, id}. `db` is the queue's journal (lib/queue/journal.mjs openJournal).
+export function reopenRejected(db, id, {why, home = os.homedir(), at = new Date().toISOString().replace(/\.\d+Z$/, 'Z')} = {}) {
+  const n = Number(id);
+  if (!Number.isInteger(n) || n <= 0) return {ok: false, why: 'reopen needs a request id'};
+  if (!why || String(why).trim().length < 8) return {ok: false, why: 'reopen needs --why <reason> (at least 8 characters): the reason is the record'};
+  const row = db.prepare('SELECT verdict, cause, payload FROM verdicts WHERE req = ?').get(n);
+  if (!row) return {ok: false, why: `request ${n} has no verdict: it is not closed, so there is nothing to reopen`};
+  if (row.verdict !== 'rejected') return {ok: false, why: `request ${n} was ${row.verdict}, not rejected: only a rejection is reopened`};
+  const text = `${row.cause || ''} ${row.payload || ''}`;
+  const laneBug = LANE_BUG_CAUSES.find(c => text.includes(c));
+  if (!laneBug) return {ok: false, why: `request ${n} was rejected for ${row.cause || 'an unknown cause'}, not a lane bug (${LANE_BUG_CAUSES.join(', ')}): it stays closed`};
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('DELETE FROM verdicts WHERE req = ?').run(n);
+    db.prepare('INSERT INTO transitions(req, at, state, cause, evidence) VALUES(?, ?, ?, ?, ?)')
+      .run(n, new Date().toISOString(), 'queued', 'reopened by the operator', `lane bug ${laneBug}: ${String(why).slice(0, 300)}`);
+    db.exec('COMMIT');
+  } catch (error) { try { db.exec('ROLLBACK'); } catch {} throw error; }
+  audit(home, {event: 'reopened', id: n, cause: row.cause, lane_bug: laneBug, why: String(why).slice(0, 300)});
+  return {ok: true, why: null, id: n, lane_bug: laneBug};
+}

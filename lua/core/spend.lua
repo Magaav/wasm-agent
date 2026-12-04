@@ -518,4 +518,95 @@ function M.report(provider_id, session)
   return rows
 end
 
+
+-- `wa spend [--day YYYY-MM-DD] [--json]`. READ-ONLY: it prints the day book the record path wrote (one line per
+-- reply, M.record) and changes nothing. /stats shows today's total for the route in use; this reads ANY day, every
+-- priced route in the book, and the ceiling each one is held to (mission spend-is-readable).
+function M.cli(args)
+  local day, as_json = nil, false
+  local index = 2
+  while index <= #args do
+    local word = tostring(args[index] or "")
+    local value = word:match("^%-%-day=(.+)$")
+    if value then
+      day = value
+    elseif word == "--day" then
+      day = args[index + 1]
+      index = index + 1
+    elseif word == "--json" then
+      as_json = true
+    elseif word == "--help" or word == "-h" then
+      print("wa spend [--day YYYY-MM-DD] [--json]   what the day's paid replies cost, by provider and model, against the daily ceiling")
+      return 0
+    else
+      print("spend: unknown argument " .. word .. " (wa spend [--day YYYY-MM-DD] [--json])")
+      return 2
+    end
+    index = index + 1
+  end
+  day = day or M.today()
+  local year, month, dom = nil, nil, nil
+  if type(day) == "string" then
+    local y, m, d = day:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
+    year, month, dom = tonumber(y), tonumber(m), tonumber(d)
+  end
+  if not (year and month and dom and month >= 1 and month <= 12 and dom >= 1 and dom <= 31) then
+    print("spend: --day must be YYYY-MM-DD, got " .. tostring(day))
+    return 2
+  end
+  local records, skipped = M.records(day)
+  local buckets, order = {}, {}
+  for _, row in ipairs(records) do
+    local id = tostring(row.provider or "?")
+    if not buckets[id] then buckets[id] = zero(); order[#order + 1] = id end
+    add(buckets[id], row, tonumber(row.usd))
+    if row.unpriced then buckets[id].unpriced = (buckets[id].unpriced or 0) + 1 end
+  end
+  table.sort(order)
+  local doc = { day = day, book = M.path_for(day), records = #records, skipped = skipped, providers = {}, ceiling = {} }
+  for _, id in ipairs(order) do
+    local bucket = buckets[id]
+    bucket.usd = round6(bucket.usd)
+    doc.providers[id] = { usd = bucket.usd, requests = bucket.requests, input = bucket.input, output = bucket.output,
+      cache_read = bucket.cache_read, cache_write = bucket.cache_write, unpriced = bucket.unpriced, models = bucket.models }
+    -- A ceiling is named only for a route the price file prices (the one the gate holds); "off" is said on purpose.
+    if M.priced(id) then doc.ceiling[id] = M.ceiling_usd(id) or "off" end
+  end
+  if as_json then print(json.encode(doc)); return 0 end
+  if #order == 0 then
+    print(string.format("spend %s: nothing recorded (book %s)", day, doc.book))
+    return 0
+  end
+  print(string.format("spend %s: %d record(s), book %s", day, #records, doc.book))
+  if skipped > 0 then print(string.format("  %d unreadable line(s) skipped", skipped)) end
+  for _, id in ipairs(order) do
+    local p = doc.providers[id]
+    local ceiling = doc.ceiling[id]
+    local held
+    if ceiling == nil then
+      held = "not a priced route, no ceiling"
+    elseif ceiling == "off" then
+      held = "no ceiling (off)"
+    elseif p.usd >= ceiling then
+      held = string.format("of $%.4f daily ceiling: AT OR OVER it, the next new turn is refused", ceiling)
+    else
+      held = string.format("of $%.4f daily ceiling", ceiling)
+    end
+    print(string.format("%-14s $%.4f %s  (%d request(s), in %d, out %d, cache read %d, cache write %d)",
+      id, p.usd, held, p.requests, p.input, p.output, p.cache_read, p.cache_write))
+    local names = {}
+    for name in pairs(p.models or {}) do names[#names + 1] = name end
+    table.sort(names)
+    for _, name in ipairs(names) do
+      local m = p.models[name]
+      print(string.format("  %-12s %s: $%.4f (%d request(s), in %d, out %d, cache read %d, cache write %d)",
+        "", name, round6(m.usd), m.requests, m.input, m.output, m.cache_read, m.cache_write))
+    end
+    if p.unpriced and p.unpriced > 0 then
+      print(string.format("  %-12s %d request(s) had no price: tokens counted, dollars unknown", "", p.unpriced))
+    end
+  end
+  return 0
+end
+
 return M

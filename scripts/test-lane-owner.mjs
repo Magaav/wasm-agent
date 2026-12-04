@@ -16,7 +16,7 @@ import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {grant, revoke, leaseActive, stopped, stop, clearStop, admit, greenProof, ownerOf, leasePath, auditPath, MAX_HOURS} from './lib/lane-lease.mjs';
 import {sessionContext, LANE_MARKERS} from './lib/lane-guard.mjs';
-import {openJournal, submit, lastState, show} from './lib/queue/journal.mjs';
+import {openJournal, submit, lastState, show, verdict} from './lib/queue/journal.mjs';
 import {runOnce} from './q-runner.mjs';
 import {loadPolicy, evaluate} from './lib/queue/policy.mjs';
 
@@ -131,5 +131,27 @@ const {landingQueueLand} = await import('./lib/queue/steps.mjs');
 const noOwner = await landingQueueLand({canonical: home})({request: {id: 9, branch: 'change/x', sha: SHA, note: ''}});
 eq(noOwner.ok, false, 'a request with no owner is refused');
 eq(noOwner.cause, 'policy_refused', 'and named as policy_refused');
+
+// ---- 8. a request the lane rejected for its own bug can be reopened; any other rejection stays closed (04/12) ----
+const {reopenRejected, LANE_BUG_CAUSES} = await import('./lib/lane-lease.mjs');
+const rdb = openJournal(path.join(home, 'reopen.db'));
+const bug = submit(rdb, {branch: 'change/bugged', sha: 'c'.repeat(40), mission: 'b', note: 'owner:sess-1'});
+verdict(rdb, bug.id, {verdict: 'rejected', cause: 'own_rows_red', payload: {cause: 'own_rows_red', detail: 'owner_required: no harness session id'}});
+const real = submit(rdb, {branch: 'change/real', sha: 'd'.repeat(40), mission: 'r', note: 'owner:sess-1'});
+verdict(rdb, real.id, {verdict: 'rejected', cause: 'own_rows_red', payload: {cause: 'own_rows_red', detail: 'scripts/test-x.lua failed an assertion'}});
+let why = null;
+why = reopenRejected(rdb, bug.id, {why: 'short', home}).why;
+ok(/at least 8/.test(why), 'a reopen needs a real reason');
+why = reopenRejected(rdb, real.id, {why: 'the reviewed rejection stands', home});
+ok(why.ok === false && /not a lane bug/.test(why.why), 'a rejection for a real failure is not reopened');
+ok(show(rdb, real.id).verdict !== null, 'and its verdict is still there');
+const ok1 = reopenRejected(rdb, bug.id, {why: 'lane passed no --owner (fixed in aacefefd6)', home});
+eq(ok1.ok, true, 'a lane-bug rejection reopens');
+eq(show(rdb, bug.id).verdict, null, 'its verdict is removed');
+eq(lastState(rdb, bug.id), 'queued', 'and it is queued again');
+ok(/"event":"reopened"/.test(fs.readFileSync(auditPath(home), 'utf8')), 'the reopen is in the audit log');
+eq(reopenRejected(rdb, bug.id, {why: 'again please', home}).ok, false, 'a second reopen of an open request is refused');
+rdb.close();
+ok(LANE_BUG_CAUSES.includes('owner_required'), 'owner_required is a lane-bug cause');
 
 console.log(`lane-owner: ${checks} checks ok`);

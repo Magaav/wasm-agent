@@ -22,7 +22,7 @@ import path from 'node:path';
 import {execFileSync, spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {sessionContext} from './lib/lane-guard.mjs';
-import {grant, revoke, leaseActive, readLease, stopped, clearStop, audit, greenProof, REVIEW_LINES, DEFAULT_HOURS} from './lib/lane-lease.mjs';
+import {grant, revoke, leaseActive, readLease, stopped, clearStop, audit, greenProof, reopenRejected, REVIEW_LINES, DEFAULT_HOURS} from './lib/lane-lease.mjs';
 import {openJournal, transition, lastState} from './lib/queue/journal.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -139,6 +139,14 @@ if (cmd === 'grant') {
   }
   audit(home, {event: 'requested', session, branch, sha, id: queued.id, proof_seconds: proof.seconds, lines, review});
   say(`queued #${queued.id}: ${branch}@${sha.slice(0, 12)} for owner ${session} (green proof ${proof.seconds}s, ${lines} lines)${review ? ` - waits for review (${review})` : ''}`);
+} else if (cmd === 'reopen') {
+  operatorOnly('reopen');
+  const id = flags.id;
+  const db = openJournal(path.join(home, '.wasm-agent', 'lane', 'landing-queue.db'));
+  let answer;
+  try { answer = reopenRejected(db, id, {why: flags.why, home}); } finally { db.close(); }
+  if (!answer.ok) refuse(3, `refused: ${answer.why}. Nothing was changed.`);
+  say(`reopened #${answer.id}: it is queued again (rejected for lane bug ${answer.lane_bug}); the lane will take it when it is not stopped`);
 } else if (cmd === 'install-unit') {
   operatorOnly('install-unit');
   const clone = path.join(home, 'wasm-agent', 'q-clone');
