@@ -265,6 +265,13 @@ function M.repo()
   return nil
 end
 
+-- The cargo target directory every release cut builds in: outside any tree, so it is warm from one cut to the next.
+function M.release_target_dir()
+  local explicit = trim(host.getenv and host.getenv("WA_RELEASE_TARGET_DIR") or "")
+  if explicit ~= "" then return slashes(explicit) end
+  return slashes(paths.config()) .. "/build/target/release-cut"
+end
+
 -- The two remotes. `oc-in` is the incoming bare repository every node can write (the drop box); `origin`
 -- is the source of truth whose `main` only the node holding the credential can fast-forward.
 function M.incoming()
@@ -3490,8 +3497,11 @@ impl.artifacts = function(run, options)
   -- Lua, so a release renamed from a cover gives it the cover Lua while its --build-info names the release
   -- commit (measured: node-3589b5ca9690 installed as commit=a1857d15, tree=a1857d15^{tree}). The cut therefore
   -- BUILDS node-<sha12> from the release commit, with its own embedded Lua and build info.
+  -- ONE WARM TARGET DIRECTORY FOR EVERY CUT (04/12): the cut's tree is new each run, and the build root is keyed by
+  -- tree, so every release compiled the whole workspace cold (measured v0.1.4: 327 s). Cargo's own fingerprints are
+  -- the per-crate reuse: in a directory that outlives the run, only the crates whose inputs changed are rebuilt.
   local command = "WA_RELEASE_SIGN_DEFER=1 bash scripts/publish-node-binaries.sh --commit " .. quote(sha) ..
-    " --out " .. quote(dir)
+    " --out " .. quote(dir) .. " --target-dir " .. quote(M.release_target_dir())
   evidence(command_line("build release", command))
   local result = M.exec(command, slashes(tree), 7200)
   evidence((result.stdout or "") .. (result.stderr or ""))
@@ -4329,7 +4339,10 @@ impl.linux = function(run, options)
   -- the release path are the same code (scripts/publish-linux-channel.sh).
   local command = "bash scripts/publish-linux-channel.sh --tree " .. quote(slashes(tree)) .. " --commit " .. quote(sha) ..
     " --tag " .. quote(tag) .. " --targets " .. quote(table.concat(targets, " ")) .. " --out " .. quote(dir .. "/out") ..
-    " --index " .. quote(index) .. " --reason " .. quote("wa release cut " .. tostring(run.id))
+    " --index " .. quote(index) .. " --reason " .. quote("wa release cut " .. tostring(run.id)) ..
+    -- ONE BUILD PER ARCHITECTURE (04/12): the channel packages the node release's own musl files (checked against its
+    -- manifest by scripts/release-linux.sh --binaries) instead of compiling every binary a second time.
+    " --binaries " .. quote(run.journal.release_dir or (M.run_dir(run.id) .. "/release"))
   local published
   if signer.kind == "local" then
     evidence(command_line("publish the channel", command))

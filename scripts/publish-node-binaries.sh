@@ -216,7 +216,11 @@ export CARGO_TARGET_DIR="$TARGET_DIR"
 # and compiles every update on 2 cores otherwise (measured 2026-11-11: ~100 s incremental, 19 min bootstrap).
 # `wa_node_target_triple` (scripts/lib/node-binaries.sh) maps a node's uname to exactly one of these, and a
 # deploy that finds no row for its triple falls back to building - the cost this pair exists to remove.
-DEFAULT_RELEASE_TARGETS=" aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu"
+# ONE BUILD PER ARCHITECTURE (04/12): the node release is the static musl build the public channel ships too
+# (scripts/release-linux.sh --binaries packages these files), so a release compiles each architecture once.
+# Measured 04/12 on the same rows: musl and glibc binaries within 1% (land-until 13.0 s both, codemode-pending
+# 23.3 s both). A static binary runs on glibc and musl hosts alike, so one row per architecture serves every node.
+DEFAULT_RELEASE_TARGETS=" aarch64-unknown-linux-musl x86_64-unknown-linux-musl"
 [ -n "$TARGETS" ] || TARGETS="$DEFAULT_RELEASE_TARGETS"
 TARGETS="${TARGETS# }"
 # The tag suffix carries the glibc floor: `<triple>.2.31` is cargo-zigbuild's spelling, and the plain
