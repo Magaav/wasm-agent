@@ -1553,6 +1553,9 @@ check no-progress-watchdog bash scripts/test-no-progress-watchdog.sh
   check onebuild node scripts/test-onebuild.mjs
   # ONE OWNER OF DELETION: the sweep, the cap and the hand`s --path all skip a dir a live process holds.
   check onebuild-hold bash scripts/test-onebuild-hold.sh
+  # The cap and the sweep never evict a PROTECTED build dir (03/12: main's tree and a live worktree's tree, both
+  # evicted as "the oldest"): held, health's tree, origin/main's build, a live worktree used recently.
+  check build-cap-protects bash scripts/test-build-cap-protects.sh
   # Every queue/factory sqlite handle opens through one helper with a busy timeout (Fable 01/12, two lander deaths).
   check sqlite-open node scripts/test-sqlite-open.mjs
   # A build is not a stall: the build lock and the compile say so while they run (01/12, a door proof refused as stalled).
