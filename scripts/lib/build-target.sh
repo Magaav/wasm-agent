@@ -139,8 +139,8 @@ wa_build_cap_bytes() {
 #   wa_build_hold_write <target> [what]   -> <target>/.wa-build.hold.d/<pid>
 #   wa_build_hold_clear <target>          -> removes THIS process's entry, and only its own
 #   wa_build_held <target>                -> 0 when any live process holds it
-# and wa_build_held is the ONE question every deleter asks: the sweep, the cap, wa_build_forget and the
-# hand's own verb (--path).
+# and wa_build_held is the question every deleter asks: wa_build_forget and the hand's own verb (--path) ask it
+# alone; the housekeeping (the sweep and the cap) asks it as the first of wa_build_protected's four (below).
 #
 # ONE FILE PER HOLDER (amendment 02/12 12:46Z, and it had to be): two runs on the same tree digest share one
 # target dir (health and a prove on the same tip - today's health reuses tree-9ca72adbbaff), so a single file
@@ -257,6 +257,100 @@ wa_build_held() { # <dir>
   return 1
 }
 
+# ---- which build dirs are PROTECTED: the one owner of that answer ------------------------------------
+#
+# MEASURED 03/12, twice. (1) A worker's scripts/fast.sh, on the default 30 GB cap, evicted
+# tree-9ca72adbbaff - main's tree, the one health and ship-check reuse - because between runs nothing held
+# it and, being least recently written, it was "the oldest build output"; the next health run rebuilt it
+# from cold. (2) A fast.sh in a NEW worktree deleted wt-8143287e432d (3.1G) - another worktree's build
+# output, a worktree that still existed and was in use - as the oldest. A hold only covers a run while it
+# runs; these two are trees the node is GOING TO build again soon, and evicting them buys one rebuild each.
+#
+# So "may the housekeeping delete this build dir" has FOUR no's, asked here and nowhere else. The cap and
+# the sweep (wa_build_delete, kind child) both ask this function; nothing else decides it:
+#   held        a live run holds it, or its build lock is taken (wa_build_held, above);
+#   health      it is the build dir of health's one stable tree, <health root>/tree (scripts/main-health.sh,
+#               wa_health_root in scripts/lib/base-verdict.sh) - by NAME, so it is protected even in the
+#               moment health removes and re-adds that worktree;
+#   main        its tree (the marker file `tree`) is checked out at the CURRENT origin/main. When main
+#               moves, the previous main tree is not this any more and is an ordinary candidate;
+#   recent      its worktree still exists AND was used recently: the build dir was written, or the
+#               worktree's git index or HEAD changed, within WASM_AGENT_BUILD_RECENT_HOURS (default 24).
+#               A worktree nobody touched for a day is an ordinary candidate; one whose tree is gone is too.
+# Prints the reason either way ("protected because" on 0, "why it may go" on 1), so the caller can say both
+# what it kept and why it deleted what it deleted. Reads only: it writes nothing into what it judges.
+#
+# The current origin/main commit is resolved ONCE PER PASS by the caller (wa_build_protect_pass sets
+# _wa_build_main_sha, a bash dynamic local), not once per directory.
+wa_build_main_sha_of() { # <tree>
+  git -C "$1" rev-parse --verify -q 'origin/main^{commit}' 2>/dev/null
+}
+wa_build_health_tree() {
+  local health_root
+  health_root=$(. "$(dirname "${BASH_SOURCE[0]}")/base-verdict.sh" >/dev/null 2>&1 && wa_health_root) || health_root=''
+  [ -n "$health_root" ] || health_root=${WA_MAIN_HEALTH_ROOT:-$HOME/.wasm-agent/main-health}
+  printf '%s/tree' "${health_root%/}"
+}
+# Sets the per-pass facts in the CALLER's scope (declare them local there first): the origin/main commit and
+# the name of the health tree's build dir.
+wa_build_protect_pass() {
+  _wa_build_main_sha=$(wa_build_main_sha_of "${WA_BUILD_THIS_TREE:-$PWD}") || _wa_build_main_sha=''
+  _wa_build_health_name=$(wa_build_tree_name "$(wa_build_health_tree)" 2>/dev/null) || _wa_build_health_name=''
+  _wa_build_pass=1
+}
+wa_build_protected() { # <dir>
+  local dir=$1 base note tree head main stamp newest=0 candidate hours age gitpath
+  if [ -z "${_wa_build_pass:-}" ]; then
+    local _wa_build_main_sha _wa_build_health_name _wa_build_pass
+    wa_build_protect_pass
+  fi
+  base=$(basename "$dir")
+  if wa_build_held "$dir"; then
+    note=$(wa_build_hold_note "$dir"); note=${note#held by }
+    printf 'held: %s' "${note:-its build lock is taken, a build is in flight}"
+    return 0
+  fi
+  # The rest is about the one build root's per-tree children only; a legacy layout's dir answers by the hold.
+  case "$(cd "$(dirname "$dir")" 2>/dev/null && pwd -P)" in
+    "$(cd "$(wa_build_target_root)" 2>/dev/null && pwd -P)") : ;;
+    *) printf 'not a child of the one build root'; return 1 ;;
+  esac
+  if [ -n "${_wa_build_health_name:-}" ] && [ "$base" = "$_wa_build_health_name" ]; then
+    printf "health's tree: %s" "$(wa_build_health_tree)"
+    return 0
+  fi
+  tree=''
+  [ -f "$dir/tree" ] && tree=$(cat "$dir/tree" 2>/dev/null)
+  if [ -z "$tree" ] || [ ! -d "$tree" ] || [ ! -e "$tree/.git" ]; then
+    printf 'its tree %s is gone' "${tree:-(unnamed)}"
+    return 1
+  fi
+  head=$(git -C "$tree" rev-parse --verify -q 'HEAD^{commit}' 2>/dev/null) || head=''
+  main=${_wa_build_main_sha:-}
+  [ -n "$main" ] || main=$(wa_build_main_sha_of "$tree") || main=''
+  if [ -n "$head" ] && [ "$head" = "$main" ]; then
+    printf "origin/main's build: %s at %s" "$tree" "${main:0:12}"
+    return 0
+  fi
+  for candidate in "$dir" "$dir/release" "$dir/debug"; do
+    stamp=$(stat -c %Y "$candidate" 2>/dev/null || stat -f %m "$candidate" 2>/dev/null || echo 0)
+    [ "$stamp" -gt "$newest" ] && newest=$stamp
+  done
+  for gitpath in index HEAD; do
+    candidate=$(git -C "$tree" rev-parse --path-format=absolute --git-path "$gitpath" 2>/dev/null) || continue
+    stamp=$(stat -c %Y "$candidate" 2>/dev/null || stat -f %m "$candidate" 2>/dev/null || echo 0)
+    [ "$stamp" -gt "$newest" ] && newest=$stamp
+  done
+  hours=${WASM_AGENT_BUILD_RECENT_HOURS:-24}
+  age=$(( $(date +%s) - newest ))
+  if [ "$age" -lt "$(awk -v h="$hours" 'BEGIN{ printf "%d", (h+0)*3600 }')" ]; then
+    printf 'live worktree %s, used %sh ago (within %sh, WASM_AGENT_BUILD_RECENT_HOURS)' "$tree" "$((age / 3600))" "$hours"
+    return 0
+  fi
+  printf 'its worktree %s was last used %sh ago (over %sh, WASM_AGENT_BUILD_RECENT_HOURS)' "$tree" "$((age / 3600))" "$hours"
+  return 1
+}
+
 # ---- the guard on deletions ------------------------------------------------------------------------
 
 # Only cargo output is ever a candidate, and only where this file expects it:
@@ -322,12 +416,21 @@ wa_build_deletable() { # <path> <kind: island|buildcache|tree-target|child>
 # owner's build has stopped writing there (after this change nothing new is ever written to one). The one
 # build root's own children are NOT delayed this way - the cap judges those, and a child with a held
 # build lock is skipped there.
-wa_build_delete() { # <path> <kind>
-  local path=$1 kind=$2 bytes age
+wa_build_delete() { # <path> <kind> [housekeeping]
+  local path=$1 kind=$2 bytes age housekeeping=${3:-}
   wa_build_deletable "$path" "$kind" || return 1
   # A DIR A LIVE PROCESS HOLDS IS NOT A CANDIDATE (02/12, see the hold section above): the lock, the hold
   # file or both, asked in one place.
-  if wa_build_held "$path"; then
+  if [ "$kind" = child ] && [ "$housekeeping" = housekeeping ]; then
+    # THE HOUSEKEEPING (the sweep and the cap) asks the whole question for a child of the one build root -
+    # held, health, main, recent (wa_build_protected). A HAND that names a dir (--path, forget) asks only the
+    # hold: an explicit delete of a tree's output is the operator's call, a live run's dir is still refused.
+    local why
+    if why=$(wa_build_protected "$path"); then
+      printf 'onebuild: leaving %s alone: protected (%s)\n' "$path" "$why" >&2
+      return 1
+    fi
+  elif wa_build_held "$path"; then
     printf 'onebuild: leaving %s alone: %s\n' "$path" "$(wa_build_hold_note "$path")" >&2
     return 1
   fi
@@ -431,7 +534,8 @@ EOF
   #    and the newest one" holds without trusting a marker file this layout may not have written. A
   #    renamed or removed worktree therefore takes its island with it, and an unmarked child from an
   #    older layout goes too.
-  local live=' ' tree
+  local live=' ' tree _wa_build_main_sha _wa_build_health_name _wa_build_pass
+  wa_build_protect_pass
   while IFS= read -r tree; do
     [ -n "$tree" ] || continue
     live="$live$(wa_build_tree_name "$tree" 2>/dev/null) "
@@ -456,7 +560,7 @@ EOF
       tree=$(cat "$legacy/tree" 2>/dev/null)
       [ -n "$tree" ] && [ -d "$tree" ] && continue
     fi
-    bytes=$(wa_build_delete "$legacy" child) || continue
+    bytes=$(wa_build_delete "$legacy" child housekeeping) || continue
     total=$((total + bytes)); count=$((count + 1))
   done
   # 5. the per-worktree component cache inside each worktree's git dir (`<git dir>/wa-fast-components/
@@ -480,10 +584,14 @@ EOF
 # ---- rule 3: the cap -------------------------------------------------------------------------------
 
 # Deletes the OLDEST build output under the one build root until the total fits the cap. The tree about
-# to build is never a candidate (it is the work), and nothing outside `<root>/build/target` is
-# considered at all. Prints the bytes freed on stdout; what it deleted, it says on stderr.
+# to build is never a candidate (it is the work), nothing outside `<root>/build/target` is considered at
+# all, and NO PROTECTED DIR IS EVER A CANDIDATE (wa_build_protected: held, health's tree, origin/main's
+# build, a live worktree used recently). Prints the bytes freed on stdout; on stderr it names every
+# protected dir it passed over and why, every dir it deleted and why that one could go, and - when only
+# protected dirs are left over the cap - one sentence refusing to evict them. A build is never failed by it.
 wa_build_cap_enforce() { # <keep path|->
-  local keep=${1:-} cap total oldest bytes freed=0 removed=0 name skipped=$'\n' link
+  local keep=${1:-} cap total oldest bytes freed=0 removed=0 name skipped=$'\n' link candidate why
+  local protected=$'\n' protected_n=0 protected_list=''
   cap=$(wa_build_cap_bytes)
   # A symlink in the build root is not build output: it is unlinked - the link, never what it names. One
   # left by an agent on 13/11 (`waarchive-<hash> -> /tmp/waarchive-target`, its target gone) read as the
@@ -495,6 +603,20 @@ wa_build_cap_enforce() { # <keep path|->
   done
   total=$(wa_build_bytes "$(wa_build_target_root)")
   [ "$total" -gt "$cap" ] || { printf '0'; return 0; }
+  # ONE PASS, ONE ANSWER PER DIR: origin/main and health's tree are resolved once (wa_build_protect_pass), and
+  # every child is asked wa_build_protected once. A protected dir is named with its reason and is never a
+  # candidate below (MEASURED 03/12: main's tree and a live worktree's tree, both evicted as "the oldest").
+  local _wa_build_main_sha _wa_build_health_name _wa_build_pass
+  wa_build_protect_pass
+  for candidate in "$(wa_build_target_root)"/*; do
+    [ -d "$candidate" ] && [ ! -L "$candidate" ] || continue
+    [ "$candidate" = "$keep" ] && continue
+    why=$(wa_build_protected "$candidate") || continue
+    protected="$protected$candidate"$'\n'
+    protected_n=$((protected_n + 1))
+    protected_list="${protected_list:+$protected_list; }$(basename "$candidate") ($why)"
+    printf 'onebuild: kept %s (%s)\n' "$(basename "$candidate")" "$why" >&2
+  done
   # Oldest first: "the directory written to longest ago" is the build output a node is least likely to
   # need again, and it is what the operator's rule names ("delete old").
   while [ "$total" -gt "$cap" ]; do
@@ -502,48 +624,38 @@ wa_build_cap_enforce() { # <keep path|->
       for candidate in "$(wa_build_target_root)"/*; do
         [ -d "$candidate" ] && [ ! -L "$candidate" ] || continue
         [ "$candidate" = "$keep" ] && continue
-        case "$skipped" in *$'\n'"$candidate"$'\n'*) continue ;; esac
-        # A build output another process is USING RIGHT NOW is not old, whatever its mtime says: the one
-        # question is wa_build_held (the tree's build lock, and the hold a running suite writes), asked in
-        # one place so the sweep and the cap cannot disagree. MEASURED 02/12: the cap evicted the health
-        # tree's dir as "the oldest build output" while a suite was running its binary from there.
-        wa_build_held "$candidate" && continue
+        case "$skipped$protected" in *$'\n'"$candidate"$'\n'*) continue ;; esac
         printf '%s\t%s\n' "$(stat -c %Y "$candidate" 2>/dev/null || stat -f %m "$candidate" 2>/dev/null || echo 0)" "$candidate"
       done | sort -n | head -1 | cut -f2-
     )
     [ -n "$oldest" ] || break
     name=$(basename "$oldest")
+    # Why this one may go, said BEFORE it goes (wa_build_delete asks wa_build_protected again, so a dir that
+    # became protected since the pass - a run took a hold - is still refused there).
+    why=$(wa_build_protected "$oldest") && why="protected since this pass: $why"
     # One candidate that cannot go (in use, refused by the guard) is named and passed over - the cap goes
     # on to the next oldest instead of giving up on all of them.
-    if ! bytes=$(wa_build_delete "$oldest" child); then
+    if ! bytes=$(wa_build_delete "$oldest" child housekeeping); then
       printf 'onebuild: kept %s (it could not be deleted); trying the next oldest\n' "$name" >&2
       skipped="$skipped$oldest"$'\n'
       continue
     fi
     total=$((total - bytes)); freed=$((freed + bytes)); removed=$((removed + 1))
-    printf 'onebuild: over the %s build cap: deleted %s (%s, oldest build output)\n' \
-      "$(wa_build_human "$cap")" "$name" "$(wa_build_human "$bytes")" >&2
+    printf 'onebuild: over the %s build cap: deleted %s (%s, oldest build output not protected: %s)\n' \
+      "$(wa_build_human "$cap")" "$name" "$(wa_build_human "$bytes")" "$why" >&2
   done
   if [ "$removed" -gt 0 ]; then
     printf 'onebuild: %d build output(s) went, %s freed; build space is now %s of a %s cap\n' \
       "$removed" "$(wa_build_human "$freed")" "$(wa_build_human "$(wa_build_bytes "$(wa_build_target_root)")")" \
       "$(wa_build_human "$cap")" >&2
   fi
-  # WHEN THE CAP CANNOT EVICT IT SAYS SO AND THE BUILD GOES ON (amendment 02/12 12:46Z). With holds, every oldest
-  # candidate can be a directory a live run is using; the cap then deletes nothing, names what it could not take
-  # and how many, and returns 0 - a build is never failed by the housekeeping, and this loop never spins (each
-  # candidate it refuses is remembered in $skipped).
+  # OVER THE CAP WITH ONLY PROTECTED DIRS LEFT: THE CAP REFUSES IN ONE SENTENCE AND THE BUILD GOES ON (amendment
+  # 02/12 12:46Z for holds; 03/12 for health, main and live worktrees). It deletes nothing protected, names
+  # what it would not take and why, and returns 0 - a build is never failed by the housekeeping, and this loop
+  # never spins (each refused candidate is remembered in $skipped).
   if [ "$total" -gt "$cap" ]; then
-    local held_n=0 held_who='' held_dir
-    for held_dir in "$(wa_build_target_root)"/*; do
-      [ -d "$held_dir" ] && [ ! -L "$held_dir" ] || continue
-      [ "$held_dir" = "$keep" ] && continue
-      wa_build_held "$held_dir" || continue
-      held_n=$((held_n + 1))
-      [ -n "$held_who" ] || held_who=$(wa_build_hold_note "$held_dir")
-    done
-    printf 'onebuild: over the %s cap by %s, %d build dir(s) held: %s; nothing is deleted while a live run holds it, and this build goes on\n' \
-      "$(wa_build_human "$cap")" "$(wa_build_human "$((total - cap))")" "$held_n" "${held_who:-no holder named}" >&2
+    printf 'onebuild: over the %s cap by %s, %d build dir(s) protected: %s; refused to evict a protected tree - nothing protected is deleted, and this build goes on\n' \
+      "$(wa_build_human "$cap")" "$(wa_build_human "$((total - cap))")" "$protected_n" "${protected_list:-none named}" >&2
   fi
   printf '%s' "$freed"
 }

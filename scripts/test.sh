@@ -210,6 +210,7 @@ gate_run bash scripts/test-deploy-refusal-keeps-the-running-result.sh
 # /health NAMES ITS INSTALL AND ITS SUPERVISOR (installer-refuses-a-target, item 4): a runtime-worktree.txt naming a
 # path that no longer exists, and a supervisor record naming another home - the 24/11 shape - are both answered.
 WA_BIN="$BIN" gate_run bash scripts/test-health-names-its-install.sh
+WA_BIN="$BIN" gate_run bash scripts/test-mcp-page-http.sh
 # A ROW BUILDS ITS ENVIRONMENT ONCE (installer-refuses-a-target, item 10): a statement that runs an installer through a
 # line continuation lost its env prefix to one stray line on 25/11 and deployed to the LIVE install.
 gate_run bash scripts/test-rows-build-one-environment.sh
@@ -295,6 +296,7 @@ gate_run node scripts/test-landing-queue-ship.mjs
 gate_run node scripts/test-landing-queue-train.mjs
 gate_run node scripts/test-landing-queue-lane.mjs
 gate_run node scripts/test-landing-queue-prove.mjs
+gate_run node scripts/test-landing-queue-seat.mjs
 # THE INVENTORY STAYS AN INVENTORY (Fable 27/11): every private wait below the shared 60 s and every crate that crosses a
 # queue or a socket must be named in docs/missions/reports/seam-inventory.md, and the inventory must carry at least one
 # KEEP with its reason. It derives the facts from the tree, so a new private wait cannot appear unlisted.
@@ -2418,6 +2420,11 @@ WASM_AGENT_KEYS_DIR="$DB.keys" WA_SCRIPT=scripts/test-vault-keys.lua "$BIN" --db
 # (vault_ca_unreadable / vault_ca_without_certificate) instead of a verify error dressed as an
 # unreachable upstream. No binary, no node, no network beyond loopback.
 gate_run python scripts/test-vault.py
+# The vault's mcp entries (C2a of mission mcp-creation-is-boring): a connector's token stored at
+# /login/mcp/<name>, bound to its upstream, and set by the vault on /mcp/<name>/... (GET, POST, DELETE).
+# A random canary token, never printed; it must reach the stub upstream and nothing else - no vault
+# answer, log or vault.json. Loopback only, random ports, its own temp WA_VAULT_DATA.
+gate_run python scripts/test-vault-mcp-route.py
 WASM_AGENT_KEYS_DIR="$DB.bash-keys" WA_SCRIPT=scripts/test-cli-bash-restart.lua "$BIN" --db "$DB.bash.db" | grep "cli bash restart ok"
 WA_SCRIPT=scripts/test-mcp-node-runtime.lua "$BIN" --db "$DB.mcp-node.db" | grep '"ok":true'
 WA_SCRIPT=scripts/test-federation.lua "$BIN" --db "$DB.federation.db" | grep '"ok":true'
@@ -3226,12 +3233,8 @@ run_proof_fixture jobs 36 node scripts/test-job-subagents.cjs
 # The `onSubagentReturn` hook: every settled child, in every state, woken with a deterministically
 # measured deploy verdict and its operating instruction. A real sentinel, real git checkouts, no model.
 run_proof_fixture subagentReturn 206 node scripts/test-subagent-return-hook.cjs
-# The shipped set the hook's verdict is read from, re-derived from the installers themselves: this fails
-# when deploy.sh or upgrade.sh installs something scripts/deploy-shipped.json does not cover, when a copy
-# names a path that is neither in the tree nor built by that installer, or when the derivation itself
-# stops seeing a copy form it used to see. A proof fixture rather than a bare gate_run, so its 76 checks
-# have a floor: a guard nobody counts is a guard that can lose checks silently.
-run_proof_fixture deployShipped 92 node scripts/check-deploy-shipped.mjs
+# The shipped-set check (scripts/check-deploy-shipped.mjs) runs in scripts/fast.sh (row deploy-shipped), before
+# any prove: one place, and a branch that adds a scripts/lib file meets it there.
 node scripts/test-sentinel-quarantine.mjs || exit 1
 node scripts/test-sentinel-install-proof.mjs || exit 1
 node scripts/test-install-speed.mjs || exit 1

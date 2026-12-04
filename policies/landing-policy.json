@@ -14,7 +14,17 @@
     {"glob": "vault/**", "why": "the keystore"},
     {"glob": "rust/wa-keystore/**", "why": "the keystore"},
     {"glob": "rust/wa-tls/**", "why": "the trust anchors"},
-    {"glob": "rust/wa-capabilities/src/host.rs", "why": "the host's tool boundary"}
+    {"glob": "rust/wa-capabilities/src/host.rs", "why": "the host's tool boundary"},
+    {"glob": "scripts/landing-queue.mjs", "why": "the land lane itself: a lane must not land a change to its own rules (change/wa-owns-the-lane)"},
+    {"glob": "scripts/lib/landing-queue.mjs", "why": "the land lane itself: a lane must not land a change to its own rules (change/wa-owns-the-lane)"},
+    {"glob": "scripts/lib/lane-guard.mjs", "why": "the land lane itself: a lane must not land a change to its own rules (change/wa-owns-the-lane)"},
+    {"glob": "scripts/lib/lane-lease.mjs", "why": "the land lane itself: a lane must not land a change to its own rules (change/wa-owns-the-lane)"},
+    {"glob": "scripts/lane-owner.mjs", "why": "the land lane itself: a lane must not land a change to its own rules (change/wa-owns-the-lane)"},
+    {"glob": "scripts/q-runner.mjs", "why": "the land lane itself: a lane must not land a change to its own rules (change/wa-owns-the-lane)"},
+    {"glob": "scripts/queue.mjs", "why": "the land lane itself: a lane must not land a change to its own rules (change/wa-owns-the-lane)"},
+    {"glob": "scripts/lib/queue/**", "why": "the land lane itself: a lane must not land a change to its own rules (change/wa-owns-the-lane)"},
+    {"glob": ".githooks/**", "why": "the land lane itself: a lane must not land a change to its own rules (change/wa-owns-the-lane)"},
+    {"glob": "lane-policy.json", "why": "the land lane itself: a lane must not land a change to its own rules (change/wa-owns-the-lane)"}
   ],
   "never": [
     {"glob": ".git/**", "why": "history is not a landing"},

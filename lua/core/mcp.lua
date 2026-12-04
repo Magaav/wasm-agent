@@ -1029,9 +1029,14 @@ function M.validate(def)
  if def.tools.send_message and def.transport=='component' and def.component=='mcp-whatsapp' then return 'whatsapp_send_uses_operator_route' end
  return nil
 end
+-- The plain name a tool is called by (the stem): mcp_<id>_<tool>, the tool part cleaned and cut at 24. M.add keeps
+-- it one connector's (a collision is refused there), so the 8-hex suffix below never has to be typed.
+function M.stem(id,name)
+ local clean=tostring(name):gsub('[^A-Za-z0-9_-]','_')
+ return 'mcp_'..id..'_'..clean:sub(1,24)
+end
 function M.namespace(id,name)
- local prefix='mcp_'..id..'_';local clean=tostring(name):gsub('[^A-Za-z0-9_-]','_'):sub(1,24)
- return prefix..clean..'_'..host.sha256(id..'\0'..name):sub(1,8)
+ return M.stem(id,name)..'_'..host.sha256(id..'\0'..name):sub(1,8)
 end
 local function native_data(answer)
  if type(answer)~='table' then return nil end
@@ -1169,7 +1174,17 @@ function M.invoke(input,ctx)
  -- thread's runtime owner instead - so observing with `op_owner` answered `operation_not_yours` and the
  -- one-shot client path failed the same way the read session did. The start receipt answers which name won.
  local recorded_owner=start.owner or op_owner
- local settled=decode(host.operation('await',json.encode({id=id,wait_for='settled',owner=recorded_owner})))
+ -- THE WAIT IS THE CONNECTOR'S BUDGET, NOT THE AWAIT'S DEFAULT (mission mcp-add-row-settles, 03/12). Since 19/11
+ -- (bfdd1ea9b) one operation await answers after its wait_ms - 1 s when none is given, 10 s at most - and returns
+ -- the state as it stands. This call gave none, so every one-shot probe and call had a ONE-second budget while its
+ -- sentence said 30: a server whose start took over a second (a cold node under load, any npx server) was cancelled
+ -- and reported unsettled. It now awaits in bounded 10 s steps until the operation settles or the operation's own
+ -- deadline (timeout + 3 s, which the node enforces by killing it) has passed, plus 2 s for that kill to be recorded.
+ local deadline=host.monotonic_ms()+(timeout+5)*1000
+ local settled
+ repeat
+  settled=decode(host.operation('await',json.encode({id=id,wait_for='settled',owner=recorded_owner,wait_ms=10000})))
+ until not settled or settled.error or settled.settled or host.monotonic_ms()>=deadline
  if not settled or settled.error or not settled.settled then
   pcall(host.operation,'cancel',json.encode({id=id,owner=recorded_owner}));return fail('mcp_operation_unsettled',{operation_id=id,request=request,tool_call_issued=input.action=='call',outcome=input.action=='call' and 'unknown' or 'not_submitted'})
  end
@@ -1191,6 +1206,114 @@ function M.invoke(input,ctx)
  return answer
 end
 function M.close_read_sessions()return read_sessions.close() end
+-- WHY A CONNECTOR IS NOT CONNECTED, AND WHAT TO DO (Victor 03/12: "creating a mcp should be boring ... a reliable
+-- /mcp creation"; avell's Colmeio Cloud sat as "not reachable" for a day while its real fault was a missing
+-- header variable). ONE owner of the sentence: the model's put/probe answer, /mcp's row, its page and
+-- `wa mcp list` all read this, so the chat and the list cannot say two different things. Built from what the
+-- registry row already holds - the last probe (or call) answer and the definition - never from a new request.
+--   word  the row's two words (`needs token`, `not reachable`, `exited 1`, `no program`, `not MCP`, ...)
+--   why   one sentence: what was tried and what answered, in the system's own words where it gave some
+--   next  the one next step, a command where there is one
+-- nil for a connector that is on and whose last probe passed.
+local function first_line(text)
+ local line=tostring(text or ''):match('[^\r\n]*[^\r\n%s][^\r\n]*') or ''
+ return #line>160 and (line:sub(1,157)..'...') or line
+end
+local function endpoint(definition)
+ local url=tostring(definition.url or '')
+ local scheme,rest=url:match('^(https?)://([^/?#]+)')
+ if not rest then return url end
+ rest=rest:gsub('^.*@','')
+ if not rest:find(':%d+$') and not rest:match('^%[.*%]$') then rest=rest..(scheme=='https' and ':443' or ':80') end
+ return rest
+end
+-- The variables a definition reads that this node's process does not hold, by NAME: a header or an env entry
+-- whose variable is absent is the one failure that is a credential, not a connection.
+local function missing_references(definition)
+ local missing={}
+ for _,field in ipairs({'headers','env'})do
+  local refs=type(definition[field])=='table' and definition[field] or {}
+  local keys={};for key in pairs(refs)do keys[#keys+1]=key end;table.sort(keys)
+  for _,key in ipairs(keys)do
+   local variable=refs[key]
+   if type(variable)=='string' and (host.getenv(variable)==nil or host.getenv(variable)=='') then
+    missing[#missing+1]={field=field=='headers' and 'header' or 'variable',key=key,variable=variable}
+   end
+  end
+ end
+ return missing
+end
+M.missing_references=missing_references
+function M.reason(row)
+ if type(row)~='table' then return nil end
+ local definition=type(row.definition)=='table' and row.definition or {}
+ local id=tostring(definition.id or row.id or '?')
+ local probe_cmd='/mcp '..id..' probe'
+ local probe=row.probe
+ if row.enabled==true and type(row.probe_stale)=='table' then
+  return {word='server changed',why='its tool list changed since the last probe ('..tostring(row.probe_stale.error or 'schema_changed')..'); a call refuses until it is probed again',next=probe_cmd}
+ end
+ if row.enabled==true and type(probe)=='table' and probe.ok==true then
+  local call=row.last_call
+  if type(call)=='table' and call.ok==false and call.error then
+   return {word='call failed',why='its last call answered '..tostring(call.error),next=probe_cmd}
+  end
+  return nil
+ end
+ if type(probe)~='table' then
+  return {word='not probed',why='it was added but never probed, so nothing is known about it yet',next=probe_cmd}
+ end
+ if probe.ok==true then
+  local discovered=type(probe.tools)=='table' and #probe.tools or 0
+  local approved=0;for _ in pairs(type(definition.tools)=='table' and definition.tools or {})do approved=approved+1 end
+  return {word='disabled',why=('its last probe passed (%d tool%s discovered, %d approved), and it is turned off'):format(discovered,discovered==1 and '' or 's',approved),next='/mcp '..id..' on'}
+ end
+ local code=tostring(probe.error or 'probe_failed')
+ local cause=probe.cause and tostring(probe.cause) or nil
+ local where=definition.transport=='http' and endpoint(definition) or tostring(definition.program or '?')
+ if code=='missing_environment_reference' then
+  local missing=missing_references(definition)
+  local named=(cause and cause:match('^missing:(.+)$')) or (missing[1] and missing[1].variable)
+  local what
+  for _,item in ipairs(missing)do if item.variable==named then what=item.field..' '..item.key..' reads '..item.variable..', which this node\'s process does not have' end end
+  what=what or ((named and (named..' is not in this node\'s process environment')) or 'a variable it reads is not in this node\'s process environment')
+  return {word='needs token',why=what..'; nothing was sent to '..where,
+   next='store the credential under that name in the environment wa-serve starts with, restart it, then '..probe_cmd}
+ end
+ -- The far end refused a credential: the same words `mcp_command.credential_refused` reads (401, 403,
+ -- unauthorized, login, credential, token expired), so the row's word and its reason cannot disagree.
+ local lower=code:lower()
+ if lower:find('401',1,true) or lower:find('403',1,true) or lower:find('unauthor',1,true) or lower:find('not logged in',1,true)
+  or lower:find('login',1,true) or lower:find('credential',1,true) or lower:find('token expired',1,true) then
+  local status_code=lower:match('mcp_http_(%d+)') or lower:match('(40[13])')
+  return {word='needs token',why=where..(status_code and (' answered '..status_code) or ' refused the request')..': the credential was missing or refused ('..code..')',
+   next='check the token the definition names, then '..probe_cmd}
+ end
+ if code=='fetch failed' or code:find('ECONNREFUSED',1,true) or code:find('ENOTFOUND',1,true) then
+  return {word='not reachable',why='could not connect to '..where..' ('..(cause or 'no cause recorded')..')',next='start the server or fix the url, then '..probe_cmd}
+ end
+ if code:find('ENOENT',1,true) or tonumber(probe.server_exit_code)==-2 then
+  return {word='no program',why=tostring(definition.program or '?')..' was not found on this node',next='fix the program path (an absolute path), then '..probe_cmd}
+ end
+ if probe.server_exit_code~=nil and tonumber(probe.server_exit_code)~=0 then
+  local tail=first_line(probe.server_stderr_tail)
+  -- THE STDERR LINE STAYS OFF THE LIST (Fable 03/12): /mcp and `wa mcp list` are the screens that get shared and
+  -- pasted, and redaction only knows the secrets it was told about (a DATABASE_URL a program prints is not one).
+  -- `why` - what every list surface reads - says where the line is; `detail` carries it, for the connector's page
+  -- and the probe answer, redacted as before.
+  local head=tostring(definition.program or '?')..' exited '..tostring(probe.server_exit_code)..' before answering '..tostring(probe.phase or 'initialize')
+  return {word='exited '..tostring(probe.server_exit_code),why=head..(tail~='' and '; its stderr is on the connector\'s page' or ' (no stderr)'),detail=head..(tail~='' and (': '..tail) or ' (no stderr)'),next='run the command by hand to see it fail, fix it, then '..probe_cmd}
+ end
+ if code=='unsupported_mcp_content_type' or code=='unsupported_mcp_initialize' or code:find('^mcp_json') or code=='invalid_mcp_json' then
+  return {word='not MCP',why=where..' answered, but not as an MCP server ('..code..')',next='check the url points at the MCP endpoint (often /mcp), then '..probe_cmd}
+ end
+ local status=code:match('^mcp_http_(%d+)$')
+ if status then return {word='http '..status,why=where..' answered HTTP '..status,next=probe_cmd} end
+ if code=='mcp_operation_unsettled' or code:find('timeout',1,true) or code:find('abort',1,true) then
+  return {word='timed out',why=where..' did not finish '..tostring(probe.phase or 'the probe')..' in '..tostring(definition.timeout_seconds or 30)..' s',next=probe_cmd}
+ end
+ return {word='failed',why='its probe answered '..code..(cause and (' ('..cause..')') or '')..(probe.phase and (' during '..tostring(probe.phase)) or ''),next=probe_cmd}
+end
 function M.inventory()
  local store=load_store();local servers={}
  for id,row in pairs(store.servers)do
@@ -1220,7 +1343,11 @@ function M.inventory()
   -- that names vault entries is in; absent for every definition that names none.
   servers[#servers+1]={id=id,name=row.definition.name or id,definition=definition,enabled=row.enabled==true,revision=row.revision,
    probe=probe,probe_stale=row.probe_stale,last_call=last_call,session_mode='read-reuse/write-request',observed_status=observed,
-   vault_approved=(M.names_vault(row.definition) and (row.vault_approved==true or nil)) or nil}
+   vault_approved=(M.names_vault(row.definition) and (row.vault_approved==true or nil)) or nil,
+   -- Who created it ('model' or 'person'; no record is a person's): what a model's remove is decided on.
+   created_by=M.creator(row),created_peer=M.creator(row)=='peer' and row.created_peer or nil,
+   -- The reason a connector is not connected and the next step (M.reason), and when the last probe ran.
+   reason=(not M.whatsapp_family(id)) and M.reason(row) or nil,probe_at=row.probe_at}
  end
  table.sort(servers,function(a,b)return a.id<b.id end)
  return {ok=true,revision=store.revision,servers=servers,templates={},can_manage=true,schema_faults=M.SCHEMA_FAULTS,
@@ -1247,6 +1374,72 @@ function M.summary(id)
  return {ok=true,revision=inventory.revision,servers=rows,
   note='One row per connector. Tool schemas: searchTools("select:<names>"); a connector\'s full row: mcp({action:"list",id}).'}
 end
+-- A refusal with the one sentence a reader acts on (M.add and the model's put).
+local function refused(error,sentence,extra)local out=extra or {};out.state=out.state or 'refused';out.note=sentence;return fail(error,out) end
+-- ONE refusal for every 'read' that is not a person's confirmed grant (Fable's rulings 1 and 2, 03/12): a model's put
+-- or add, and a terminal or chat add whose person did not type the confirmation (no tty, no chat input, a mismatch).
+local function read_refusal(id,names)
+ return refused('mcp_read_needs_user_door',('read skips the write gate, so only a person grants it, typing a confirmation at an interactive terminal (wa mcp add --read, or /mcp add --read in the chat): %s stays write-gated.'):format(table.concat(names,', ')),{id=id,tools=names})
+end
+M.read_refusal=read_refusal
+-- WHO IS A PERSON: only a POSITIVE mark, set at a person's own door - ctx.operator (the chat's /mcp, chat.lua) or
+-- ctx.person (the /mcp page, server.lua; the terminal after its typed confirmation, mcp_cli.lua). A ctx with no
+-- mark - a model, a peer, a package, a script, anything added later - is not a person, so it is refused 'read'.
+-- Fail closed (security-lane read of C3.1): the model mark alone failed open for every door that forgot it.
+local function is_person(ctx)return type(ctx)=='table' and (ctx.operator==true or ctx.person==true) end
+M.is_person=is_person
+-- The one sentence for a name that is taken, at add and at a model's put (Fable's ruling 4, exact words).
+local function exists_refusal(id)return refused('mcp_connector_exists',tostring(id)..' exists; remove it first or pick another name',{id=id}) end
+-- WHO CREATED A ROW, from POSITIVE marks only (Fable's read of C3, same inversion as is_person): 'person' when
+-- is_person(ctx), 'peer' when ctx.peer names one (its id kept in created_peer), else 'model' - the lowest, so a door
+-- that forgets its mark is recorded as a model, never as a person. A row with no record predates this and is a
+-- person's.
+local function creator_of(ctx)
+ if is_person(ctx) then return 'person',nil end
+ if type(ctx)=='table' and ctx.peer~=nil and ctx.peer~=false and tostring(ctx.peer)~='' then return 'peer',tostring(ctx.peer) end
+ return 'model',nil
+end
+function M.creator(row)
+ if type(row)~='table' or row.created_by==nil then return 'person' end
+ if row.created_by=='peer' or row.created_by=='model' then return row.created_by end
+ return 'person'
+end
+-- May this ctx overwrite or remove this row? A person any row; a peer only a row that same peer created; anything
+-- else only a row a model created. Overwrite and remove share it: remove + add is the overwrite by another road.
+local function may_replace(ctx,row)
+ local who,peer=creator_of(ctx)
+ local owner=M.creator(row)
+ if who=='person' then return true end
+ if who=='peer' then return owner=='peer' and row.created_peer==peer end
+ return owner=='model'
+end
+-- A definition from a peer, made write-gated in place: every 'read' becomes 'write'. Answers the sorted names it
+-- changed, or nil. The one owner of "a peer never delivers read" (access.lua apply, federation.lua import_here).
+function M.write_gated(definition)
+ if type(definition)~='table' or type(definition.tools)~='table' then return nil end
+ local changed={}
+ for name,effect in pairs(definition.tools)do if effect=='read' then changed[#changed+1]=name end end
+ if #changed==0 then return nil end
+ local copy={};for name,effect in pairs(definition.tools)do copy[name]=effect=='read' and 'write' or effect end
+ definition.tools=copy;table.sort(changed);return changed
+end
+-- One connector for a reader about to call it (tools.mcp.describe, C3.2): its summary row and, per approved tool, the
+-- plain name it is called by, its tier and the schema its server declared - what searchTools("select:...") would
+-- answer for each, without first knowing the names.
+function M.describe(id)
+ local listed=M.summary()
+ local compact;for _,server in ipairs(listed.servers or {})do if server.id==id then compact=server end end
+ if not compact then return fail('unknown_mcp_connector',{id=id}) end
+ local row=load_store().servers[id]
+ local approved=type(row.definition.tools)=='table' and row.definition.tools or {}
+ local tools={}
+ for _,tool in ipairs(type(row.probe)=='table' and row.probe.tools or {})do if approved[tool.name] then
+  local ok,parameters=pcall(json.raw,tool.input_schema_json)
+  tools[#tools+1]={name=M.stem(id,tool.name),tool=tool.name,effect=approved[tool.name],description=tool.description,parameters=ok and type(parameters)=='table' and parameters or nil}
+ end end
+ table.sort(tools,function(a,b)return a.name<b.name end)
+ return {ok=true,revision=listed.revision,server=compact,tools=tools}
+end
 function M.control(args,ctx)
  args=args or {};ctx=ctx or {};if ctx.role~='master' and ctx.role~='admin' then return fail('forbidden') end
  if ctx.subagent then return fail('mcp_management_forbidden_for_subagent') end
@@ -1259,18 +1452,39 @@ function M.control(args,ctx)
   -- Read it the other way round: no operator context and no peer means a MODEL asked. A definition that
   -- makes the kernel inject a vault value is never a model's to write.
   if vault and not ctx.operator and not ctx.peer then return vault_gate({definition=args.definition},ctx,args.definition.id) end
+  -- 'read' is the tier the tool-call gate never asks about (tools.lua, mcp.is_read) and the one whose sessions are
+  -- reused, so it is a person's grant, never a model's (Fable's ruling 1, 03/12). Until C3.1 a model's put with
+  -- tools:{x:'read'} wrote it and the next enable made x ungated. Only a marked person may write it (is_person).
+  if not is_person(ctx) then
+   local reads={};for name,effect in pairs(args.definition.tools)do if effect=='read' then reads[#reads+1]=name end end
+   if #reads>0 then table.sort(reads);return read_refusal(args.definition.id,reads) end
+  end
+  -- NOBODY OVERWRITES A ROW IT MAY NOT REPLACE (security-lane read D; Fable: fail closed): a put on an existing id
+  -- replaces the whole row. A person may; a peer only its own row; anything else only a model's row. Otherwise it
+  -- is refused with add's sentence.
+  local existing=store.servers[args.definition.id]
+  if existing and not may_replace(ctx,existing) then return exists_refusal(args.definition.id) end
   return mutate(raw,function(current)
    local old=current.servers[args.definition.id]
    -- Inert either way: even the operator's own definition carries no approval until the operator starts it
    -- (/mcp <id> probe, then on), so a registry written by an older binary - or by a peer's import - cannot
    -- become a launch path by itself.
-   current.servers[args.definition.id]={definition=args.definition,enabled=false,vault_approved=false,revision=(old and old.revision or 0)+1}
+   -- created_by: who wrote this row (creator_of: person, peer with created_peer, else model). put and remove read it.
+   local who,peer=creator_of(ctx)
+   current.servers[args.definition.id]={definition=args.definition,enabled=false,vault_approved=false,revision=(old and old.revision or 0)+1,
+    created_by=who,created_peer=peer}
    return {ok=true,id=args.definition.id,enabled=false,vault_env=vault or nil,
     note=(vault and ('names a vault entry: inert until the operator approves it (/mcp '..args.definition.id..' probe, then on)') or nil)}
   end)
  end
  local row=store.servers[args.id];if not row then return fail('unknown_mcp_server') end
  if action=='remove' then
+  -- REMOVE FOLLOWS THE SAME OWNERSHIP AS OVERWRITE (Fable D+, fail closed): a person any row, a peer its own, anything
+  -- else only a model's. Checked first, so the caller reads why and nothing about the row moves.
+  if not may_replace(ctx,row) then
+   local by=creator_of(ctx)=='peer' and 'was not added by this peer, so it cannot remove it' or 'was not added by a model, so a model cannot remove it'
+   return refused('mcp_remove_needs_user_door',tostring(args.id)..' '..by..': ask the user to remove it (/mcp or wa mcp).',{id=args.id})
+  end
   -- Removal is the one action that leaves nothing to inspect, so it refuses an enabled connector:
   -- turn it off first, which is already durable and visible, and then drop the dead definition.
   if row.enabled then return fail('mcp_server_enabled_disable_first') end
@@ -1328,6 +1542,7 @@ function M.control(args,ctx)
   -- staleness note: the next call is measured against the list this probe just read.
   local saved=mutate(raw,function(current)
    current.servers[args.id].probe=answer;current.servers[args.id].probe_stale=nil;current.servers[args.id].enabled=false
+   current.servers[args.id].probe_at=host.now()
    if approval then
     current.servers[args.id].vault_approved=true
     current.servers[args.id].vault_approval=approval
@@ -1335,6 +1550,12 @@ function M.control(args,ctx)
    return {ok=true}
   end)
   if not saved.ok then answer.registry_observation_error=saved.error end
+  -- The sentence the list will show, in the answer that produced it: the chat and /mcp say the same thing.
+  if answer.ok~=true then
+   local okr,after=pcall(load_store)
+   local reason=M.reason(okr and after.servers[args.id] or {definition=row.definition,probe=answer})
+   if reason then answer.reason=reason.detail or reason.why;answer.next=reason.next;answer.state_word=reason.word end
+  end
   return answer
  end
  return fail('unknown_mcp_action')
@@ -1350,6 +1571,165 @@ end
 -- probed and its rows can still be disabled by the operator, but its tools are not offered to the model
 -- and a call to one is refused with the name to use instead. The half that `mcp_command.lua` shows is
 -- the `/mcp` view, which says `superseded_by_mcp_whatsapp` rather than pretending they are callable.
+-- CREATION PROBES BEFORE IT LISTS (mission mcp-creation-is-boring, item 2): the door a model or a person uses
+-- to add a connector writes the definition (still disabled, exactly as `put`) and probes it at once, so the
+-- answer already says one of two plain things - "probed: N tools discovered, M approved, turn it on with ..." or
+-- the reason and the next step (M.reason) - and the row /mcp lists carries what the probe found, never a bare
+-- "not probed". A definition that names a vault entry is not probed here: that probe is the operator's own act
+-- (vault_gate), and the put's own note already says so. `control('put')` stays the bare registry write.
+function M.create(args,ctx)
+ local put=M.control(args,ctx)
+ if type(put)~='table' or put.ok~=true or put.vault_env or type(args)~='table' or type(args.definition)~='table' then return put end
+ local id=args.definition.id
+ local okr,store=pcall(load_store)
+ if not okr then return put end
+ local probe=M.control({action='probe',id=id,expected_revision=store.revision},ctx)
+ local ok2,after=pcall(load_store)
+ local row=ok2 and after.servers[id] or nil
+ local approved=0;for _ in pairs(type(args.definition.tools)=='table' and args.definition.tools or {})do approved=approved+1 end
+ local discovered=type(probe)=='table' and type(probe.tools)=='table' and #probe.tools or 0
+ put.revision=ok2 and after.revision or put.revision
+ put.probe={ok=type(probe)=='table' and probe.ok==true,error=type(probe)=='table' and probe.error or nil,cause=type(probe)=='table' and probe.cause or nil,
+  discovered=discovered,approved=approved,callable_now=0}
+ local reason=M.reason(row)
+ if reason then put.state_word=reason.word;put.reason=reason.detail or reason.why;put.next=reason.next end
+ put.note=(put.probe.ok and ('probed: %d tool%s discovered, %d approved; nothing is callable until it is turned on (%s)'):format(
+   discovered,discovered==1 and '' or 's',approved,reason and reason.next or ('/mcp '..id..' on')))
+  or ('not connected: '..tostring(reason and (reason.detail or reason.why) or put.probe.error)..'. Next: '..tostring(reason and reason.next or ('/mcp '..id..' probe')))
+ return put
+end
+-- ADD: THE ONE OWNER OF "MAKE THIS CONNECTOR CALLABLE" (mission mcp-in-run, C3.1; Fable's rulings 03/12). Every door
+-- calls it: the model's tools.mcp({action:'add'}) (lua/core/tools.lua), /mcp add in the chat and wa mcp add at the
+-- terminal (lua/core/mcp_cli.lua through lua/core/mcp_command.lua). It is put -> probe -> approve -> enable, each
+-- step through the registry's own path (M.control), so validation, the CAS and the probe-required enable are the
+-- ones every other write meets.
+--
+--   * APPROVAL: every tool the probe discovered is approved as 'write' (the request-scoped tier, which the
+--     tool-call gate asks about). The caller's tools map may NARROW that set; 'read' (no gate, reused sessions)
+--     is granted only by a person who typed the confirmation naming the connector and the tools
+--     (ctx.read_confirmed, set by lua/core/mcp_cli.lua after an interactive terminal or the chat's own input
+--     answered it, which is also what marks the ctx a person's - is_person). Anything else asking for 'read' - a
+--     model, a peer, a pipe, a script, a ctx with no mark - is refused before anything is written. readOnlyHint
+--     grants nothing.
+--   * token: the vault entry an http connector's token lives under. Storing one is C2's flow, so an add that
+--     names one answers state needs_token and writes nothing.
+--   * A name already in the registry is refused ("<name> exists; remove it first or pick another name"): add
+--     never overwrites a connector someone approved.
+--   * A STEM COLLISION is refused: the plain name mcp_<id>_<tool> must stay one connector's, so the hash never
+--     has to be typed. Nothing is kept.
+--   * A connector that names a vault entry is not added here: the operator starts it (vault_gate), and its
+--     token flow is C2's. The answer is that state, and nothing is written.
+--   * A server that does not answer is kept DISABLED with M.reason's sentence (exactly as a put), so /mcp shows
+--     why and the next step is a probe.
+-- The answer is one sentence a model reads: "<id>: on, N tools (write-gated)".
+local ADD_FIELDS={id=true,name=true,url=true,command=true,token=true,cwd=true,env=true,headers=true,vault_env=true,timeout_seconds=true,tools=true,read=true}
+local function sorted_names(map)local list={};for key in pairs(map)do list[#list+1]=key end;table.sort(list);return list end
+local function stem_owner(store,id,approved)
+ local mine={}
+ for _,name in ipairs(approved)do
+  local stem=M.stem(id,name)
+  if mine[stem] and mine[stem]~=name then return stem,'mcp_'..id..'_'..mine[stem] end
+  mine[stem]=name
+ end
+ for other,row in pairs(store.servers)do if other~=id then
+  local tools=type(row.definition)=='table' and type(row.definition.tools)=='table' and row.definition.tools or {}
+  for name in pairs(tools)do local stem=M.stem(other,name);if mine[stem] then return stem,M.namespace(other,name) end end
+ end end
+end
+function M.add(args,ctx)
+ args=type(args)=='table' and args or {};ctx=ctx or {}
+ if ctx.role~='master' and ctx.role~='admin' then return fail('forbidden') end
+ if ctx.subagent then return fail('mcp_management_forbidden_for_subagent') end
+ for key in pairs(args)do if not ADD_FIELDS[key] then return refused('unsupported_mcp_add_field:'..tostring(key),'add takes name, url or command, and optionally token, tools, cwd, env, headers, timeout_seconds; '..tostring(key)..' is not one of them.') end end
+ local id=args.name or args.id
+ if args.name~=nil and args.id~=nil and args.name~=args.id then return refused('invalid_mcp_id','name and id differ: give one.') end
+ local def={id=id,cwd=args.cwd,env=args.env,headers=args.headers,vault_env=args.vault_env,timeout_seconds=args.timeout_seconds,tools={}}
+ if args.url~=nil and args.command~=nil then return refused('mcp_add_needs_url_or_command','give a url or a command, not both.') end
+ if args.url~=nil then def.transport='http';def.url=args.url
+ elseif type(args.command)=='table' and type(args.command[1])=='string' then
+  def.transport='stdio';def.program=args.command[1];def.args={}
+  for index=2,#args.command do def.args[#def.args+1]=args.command[index] end
+ elseif type(args.command)=='string' and args.command~='' then def.transport='stdio';def.program=args.command;def.args={}
+ else return refused('mcp_add_needs_url_or_command','add needs a url (http) or a command ([program, ...args], stdio).') end
+ local problem=M.validate(def);if problem then return refused(problem,'the connector was not added: '..problem..'.',{id=id}) end
+ -- The caller's approvals, checked before anything is written. tools narrows; read (a list) marks names read.
+ local wanted,reads=nil,{}
+ if args.tools~=nil then
+  if type(args.tools)~='table' then return refused('invalid_mcp_tool_permission','tools maps a tool name to read or write.') end
+  wanted={}
+  for name,effect in pairs(args.tools)do
+   if type(name)~='string' or name=='' or (effect~='read' and effect~='write') then return refused('invalid_mcp_tool_permission','tools maps a tool name to read or write.') end
+   wanted[name]=effect;if effect=='read' then reads[#reads+1]=name end
+  end
+ end
+ if args.read~=nil then
+  if not dense(args.read,128) then return refused('invalid_mcp_tool_permission','read lists tool names.') end
+  for _,name in ipairs(args.read)do reads[#reads+1]=name;if wanted then wanted[name]='read' end end
+ end
+ table.sort(reads)
+ if #reads>0 and (not is_person(ctx) or ctx.read_confirmed~=true) then return read_refusal(id,reads) end
+ if args.token~=nil then
+  if type(args.token)~='string' or not args.token:match('^[%w._-]+$') or #args.token>128 then return refused('invalid_mcp_token_name','token names the vault entry the token is kept under (letters, digits, . _ -), never the value.',{id=id}) end
+  return refused('mcp_needs_token',id..' needs token '..args.token..': storing a connector token is not available on this node yet, so nothing was added.',{id=id,state='needs_token',token={name=args.token}})
+ end
+ if M.names_vault(def) then
+  return refused('mcp_vault_env_requires_operator',id..' names a vault entry, so the operator starts it at their own terminal; add does not.',{id=id,state='needs_operator',outcome='not_submitted',tool_call_issued=false})
+ end
+ local okr,store=pcall(load_store);if not okr then return fail(tostring(store)) end
+ if store.servers[id] then
+  return exists_refusal(id)
+ end
+ local put=M.control({action='put',definition=def,expected_revision=store.revision},ctx)
+ if type(put)~='table' or put.ok~=true then return put end
+ local function drop()
+  local ok,now=pcall(load_store);if not ok or not now.servers[id] then return end
+  M.control({action='remove',id=id,expected_revision=now.revision},ctx)
+ end
+ store=load_store()
+ local probe=M.control({action='probe',id=id,expected_revision=store.revision},ctx)
+ if type(probe)~='table' or probe.ok~=true then
+  local reason=M.reason(load_store().servers[id]) or {}
+  local state=reason.word=='needs token' and 'needs_token' or 'not_connected'
+  return fail(type(probe)=='table' and probe.error or 'mcp_probe_failed',{id=id,state=state,state_word=reason.word,why=reason.detail or reason.why,next=reason.next,
+   note=id..': not connected - '..tostring(reason.why or (type(probe)=='table' and probe.error) or 'the probe failed')..'. Next: '..tostring(reason.next or ('/mcp '..id..' probe'))})
+ end
+ local discovered={};for _,tool in ipairs(probe.tools or {})do if type(tool.name)=='string' then discovered[tool.name]=true end end
+ local approved={}
+ if wanted then
+  for name,effect in pairs(wanted)do
+   if not discovered[name] then drop();return refused('mcp_approved_tool_missing:'..name,id..' has no tool named '..name..'; it lists '..table.concat(sorted_names(discovered),', ')..'. Nothing was added.',{id=id}) end
+   approved[name]=effect
+  end
+ else
+  for name in pairs(discovered)do approved[name]='write' end
+  for _,name in ipairs(reads)do
+   if not discovered[name] then drop();return refused('mcp_approved_tool_missing:'..name,id..' has no tool named '..name..'; it lists '..table.concat(sorted_names(discovered),', ')..'. Nothing was added.',{id=id}) end
+   approved[name]='read'
+  end
+ end
+ local names=sorted_names(approved)
+ store=load_store()
+ local stem,owner=stem_owner(store,id,names)
+ if stem then drop();return refused('mcp_stem_collision','stem '..stem..' is already '..owner..'\'s; pick another name. Nothing was added.',{id=id,stem=stem,owner=owner}) end
+ local _,raw=load_store()
+ local saved=mutate(raw,function(current)
+  local row=current.servers[id];if not row then return fail('unknown_mcp_server') end
+  row.definition.tools=approved;row.revision=(row.revision or 0)+1;return {ok=true}
+ end)
+ if not saved.ok then return saved end
+ store=load_store()
+ local on=M.control({action='enable',id=id,expected_revision=store.revision},ctx)
+ local plain={};local read_count=0
+ for _,name in ipairs(names)do plain[#plain+1]=M.stem(id,name);if approved[name]=='read' then read_count=read_count+1 end end
+ local after=load_store()
+ if type(on)~='table' or on.ok~=true then
+  return fail(type(on)=='table' and on.error or 'mcp_enable_failed',{id=id,state='off',tools=plain,revision=after.revision,
+   note=id..': off - probed, '..#names..' tool'..(#names==1 and '' or 's')..' approved, but it was not turned on ('..tostring(type(on)=='table' and on.error)..').'})
+ end
+ local gate=read_count==0 and 'write-gated' or (read_count..' read, '..(#names-read_count)..' write-gated')
+ return {ok=true,id=id,state='on',tools=plain,revision=after.revision,
+  note=('%s: on, %d tool%s (%s)'):format(id,#names,#names==1 and '' or 's',gate)}
+end
 function M.whatsapp_family(id)
  return type(id)=='string' and (id=='whatsapp' or id:sub(1,9)=='whatsapp_')
 end

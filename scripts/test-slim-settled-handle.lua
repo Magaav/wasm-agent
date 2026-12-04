@@ -41,7 +41,11 @@ local function keys(value)
 end
 -- The handle's own facts, which a settled entry carries BESIDE the command's fields (M.flat_entry).
 local HANDLE = { op = true, tool = true, state = true, state_name = true, reason = true,
-  result_sha256 = true, result_error = true, value = true }
+  result_sha256 = true, result_error = true, value = true,
+  -- THE ANNOUNCED ROW NAMES ITS OWN COMMAND (mission remote-waiting-costs-no-turns, items 2+3, Fable 03/12): a result
+  -- read in a LATER script carries the command it answers, when that command started, and that it is an earlier
+  -- command's result (lua/core/codemode_pending.lua M.announce), so it is never an unlabelled answer to the next script.
+  command = true, started_at = true, earlier_command = true }
 local function outside(value) -- keys neither the command allow-list nor the handle names, sorted
   local list = {}
   for key in pairs(type(value) == 'table' and value or {}) do

@@ -113,7 +113,9 @@ case "$out" in *lock*) ;; *) fail "a lock-blocked run does not name the lock: [$
 # 5) rc=0 BUT NO READABLE JSON: that is a NO VERDICT, not a green.
 out=$(line 0 90 "$work/empty.out" "$work/missing.json")
 case "$out" in *"NO VERDICT"*) ;; *) fail "a run that wrote no verdict was reported as something else: [$out]" ;; esac
-case "$out" in *"green"*) fail "a run that wrote no verdict was reported as GREEN: [$out]" ;; esac
+# The verdict is the text before " (log: <path>)": a scratch path can hold the word itself (a branch named
+# deploy-shipped-green put "green" in every log path on 03/12 and turned this row red on a correct line).
+case "${out%% (log:*}" in *"green"*) fail "a run that wrote no verdict was reported as GREEN: [$out]" ;; esac
 
 # 6) NOTHING AT ALL: still a line, never empty.
 out=$(line 2 5 "$work/nonexistent.out" "$work/missing.json")

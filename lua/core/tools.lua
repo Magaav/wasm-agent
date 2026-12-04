@@ -774,7 +774,11 @@ M.admin[#M.admin+1]=schema('email_media','The attachment metadata of one indexed
  uid={type='integer',minimum=1,description='The message uid (as email_read shows it).'},
  mailbox={type='string',maxLength=64,description='Optional mailbox (default INBOX).'}},{'uid'})
 M.admin[#M.admin+1]=schema('mcp','List/manage explicit MCP connectors. New/edited definitions remain disabled; probe never grants tool/send/job authority.',{
- action={type='string',enum={'list','put','probe','enable','disable','remove'}},id={type='string'},expected_revision={type='integer',minimum=0,description='Required for changes/probes: exact registry revision from list. Stale state refuses.'},definition={type='object',description='Reviewed connector: id/name, transport stdio or http, program/args or url, optional cwd, environment-reference env/headers, timeout_seconds; tools maps exact tool names to locally approved read/write.'}},nil)
+ action={type='string',enum={'list','add','describe','put','probe','enable','disable','remove'}},id={type='string'},expected_revision={type='integer',minimum=0,description='Required for changes/probes: exact registry revision from list. Stale state refuses.'},definition={type='object',description='Reviewed connector: id/name, transport stdio or http, program/args or url, optional cwd, environment-reference env/headers, timeout_seconds; tools maps exact tool names to locally approved read/write.'},
+  name={type='string',description='add: connector name.'},url={type='string',description='add: http(s) endpoint.'},
+  command={type='array',items={type='string'},description='add: stdio [program, ...args].'},
+  token={type='string',description='add: vault entry name of its token, never the value.'},
+  tools={type='object',description='add: narrow to these, each "write".'}},nil)
 M.admin[#M.admin+1]=schema('services','List/manage long-lived WASI service components (docs/SERVICE-COMPONENTS.md): put a definition (disabled), enable (start now and at boot), disable, restart, remove, status, logs, upgrade (transactional install of a new artifact: stage, verify pin, check imported interfaces are served, migrate state on a snapshot copy, retire the running instance, start the candidate, health, switch - one instance per service name at every step, and any failure puts the previous pin back), profile_dump (the effective configuration after base -> node -> user -> patch, rows by id), stt (the speech queue this node produces or works for: role, attached workers, their recent latency and the local/remote decode counts - ids and durations only, never a transcript; with set_role it becomes the durable role change a running node applies on its next tick, admin/master only and audited). Grants are references: env/file_env names or a file path, exact net addresses. A component whose manifest declares `state_version` is migrated on a snapshot copy of its kv before it starts, and the start answer reports it under `state` (`fresh`, `up-to-date` or `migrated` with the versions); a refused migration (`state_no_migration_path`, `state_owner_mismatch`) starts nothing and leaves the old state at its old version. Read a namespace, its journal and its snapshots with `host.state` (action status), not by asking the component.',{
  action={type='string',enum={'list','put','enable','disable','restart','remove','status','logs','upgrade','profile_dump','stt'}},name={type='string'},set_role={type='string',enum={'producer','worker','both','off'},description='stt: the speech role this node takes from now on, without a restart (admin/master only, audited). The environment, when set, still wins.'},producer={type='string',description='stt set_role on a worker: the producer node (name or id) to long-poll. Omit to keep the one already configured.'},expected_revision={type='integer',minimum=0,description='Required for changes: exact registry revision from list.'},bytes={type='integer',minimum=1,maximum=262144},ready_ms={type='integer',minimum=1,maximum=600000,description='upgrade: how long the new instance gets to report health before the old one is kept (default 10000).'},source={type='object',description='upgrade: the artifact to install - wasm (path to the built .wasm), manifest (object) or manifest_path (file), pin (sha256 or a .sha256 file). A component without a pin is refused; a candidate whose imports nobody serves, or that never becomes healthy, leaves the running instance untouched.'},definition={type='object',description='name (an installed kind:service component), env/file_env references, net addresses (host:port, *.suffix:port), config object.'}},nil)
 M.admin[#M.admin+1]=schema('capture_inspect','Inspect retained JSON model-request captures as bounded structural metadata before reading raw dumps. Exact request/tool/message views and complete hash-bound originals remain available. No inference or app calls.',{
@@ -1243,6 +1247,35 @@ local function session_cwd_refusal(path)
       .. "cwd explicitly." }
 end
 
+-- A DIRECTORY THE CALL ITSELF NAMED THAT IS NOT THERE IS REFUSED TOO (mission bash-is-true, Victor's ruling 04/12).
+-- The session rule above refuses a recorded directory that is gone; a directory the caller typed was handed to
+-- the host, which substituted the node's home and ran the command there with exit 0 and a cwd_note. MEASURED on
+-- v0.1.4: `pwd` with cwd "/nope/none" answered /home/victor, ok true, and a relative `touch` under that cwd
+-- created its file in the operator's home. A wrong directory is a typo the caller can fix; a command that ran
+-- somewhere else cannot be taken back. So: an ABSOLUTE directory the call named that is missing, or is not a
+-- directory, starts nothing. Not judged here, and unchanged: a relative path (the host resolves it), a
+-- directory a PEER resolved for itself (its own cwd_note rule, mission remote-bash-runs-in-the-project), and a
+-- host that cannot tell (an answer this code cannot read is not "missing").
+local function named_cwd_refusal(path)
+  if type(path) ~= "string" or path == "" then return nil end
+  if path:sub(1, 1) ~= "/" and not path:match("^%a:[/\\]") then return nil end
+  if not host.path_kind then return nil end
+  local ok, kind = pcall(host.path_kind, path)
+  if not ok or type(kind) ~= "string" then return nil end
+  if kind == "dir" then return nil end
+  if kind == "missing" then
+    return { error = "cwd_missing", cwd = path, cwd_source = "explicit", effect = "none",
+      note = "the directory this call named (" .. path .. ") does not exist, so nothing was started. "
+        .. "Name a directory that exists, or leave cwd out to run in the session's own directory." }
+  end
+  if kind == "file" then
+    return { error = "cwd_not_a_directory", cwd = path, cwd_source = "explicit", effect = "none",
+      note = "the path this call named as its directory (" .. path .. ") is a file, so nothing was started. "
+        .. "Name the directory that holds it, or leave cwd out to run in the session's own directory." }
+  end
+  return nil
+end
+
 -- Resolve a tool path against the session's directory. An absolute path is left alone; a relative
 -- path joins the session's worktree, so `read foo.lua` reads the session's copy, not the node's.
 -- With no session worktree the path is unchanged and the host resolves it against the node cwd.
@@ -1364,7 +1397,9 @@ local WORKSPACE_UNSUPPORTED={shell=true,client=true,remote=true,spell_run=true}
 local WORKSPACE_FIXED={write=true,edit=true,bash=true,codemode=true}
 local function workspace_effectful(name,args)
   return WORKSPACE_FIXED[name] or WORKSPACE_UNSUPPORTED[name]
-    or name=='mcp' and args.action=='probe'
+    -- A put PROBES at creation (mission mcp-creation-is-boring), so it starts the connector's process exactly as a probe
+    -- does and answers to the same workspace gate (security-lane read 03/12: put passed where probe was refused).
+    or name=='mcp' and (args.action=='probe' or args.action=='put' or args.action=='add')
     or name:sub(1,4)=='mcp_' and not mcp.is_read(name)
     or name:sub(1,5)=='peer_' and not dofile('lua/core/federation.lua').is_read(name)
     or name=='operation' and (args.action or '')=='start'
@@ -1991,9 +2026,29 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     return web.call(mcp,name=='web_search' and 'search' or 'read',args,ctx)
   end
   if name=='mcp' then
-    local control={role=role,subagent=ctx.subagent,session_id=ctx.session_id,cwd=session_cwd(memory,ctx)}
+    -- model=true: this is the model's door (a script's tools.mcp, a direct call, a peer's dispatch), so the registry
+    -- refuses it the grants only a person may make - 'read' (lua/core/mcp.lua, M.control put and M.add).
+    local control={role=role,subagent=ctx.subagent,session_id=ctx.session_id,cwd=session_cwd(memory,ctx),model=true}
     if (args.action==nil or args.action=='list') and (role=='master' or role=='admin') and not ctx.subagent then
       return mcp.summary(args.id)
+    end
+    if args.action=='describe' then
+      if (role~='master' and role~='admin') then return {error='forbidden'} end
+      if ctx.subagent then return {error='mcp_management_forbidden_for_subagent'} end
+      return mcp.describe(args.id)
+    end
+    -- Creation is put + probe in one act (mcp.create): the answer says what the probe found or why not.
+    if args.action=='put' then return mcp.create(args,control) end
+    -- Add is put, probe, approve and enable in one act (mcp.add, the one owner): its fields ride in `definition`.
+    -- add's inputs are the schema's own top-level properties (name, url|command, token, tools: Fable's ruling 1, so
+    -- select:mcp shows them); `definition` still carries the longer form. Both at once is refused, never merged.
+    if args.action=='add' then
+      local top={name=args.name,url=args.url,command=args.command,token=args.token,tools=args.tools}
+      if args.definition~=nil then
+        if next(top)~=nil then return {ok=false,error='mcp_add_fields_twice',note='give add\'s fields at the top level or in definition, not both.'} end
+        return mcp.add(args.definition,control)
+      end
+      return mcp.add(top,control)
     end
     return mcp.control(args,control)
   end
@@ -2138,6 +2193,10 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
         local gone = session_cwd_refusal(from_session)
         if gone then return gone end
         args.cwd = from_session
+      elseif type(args._launch_cwd) == "table" and args._launch_cwd.source == "explicit" then
+        -- Same rule as `bash`: a directory the call named that is not there starts nothing.
+        local bad = named_cwd_refusal(args.cwd)
+        if bad then return bad end
       end
       -- The same two walls `bash` has had since the 11/11 home wipe: the text is refused before
       -- anything is launched, and the shell runs a command whose resolved targets refuse too. This
@@ -2474,6 +2533,10 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     if cwd_from_session then
       local gone = session_cwd_refusal(cwd)
       if gone then return gone end
+    elseif not ASKED_CWD_SOURCE[tostring(args.cwd_source or "")] then
+      -- A directory the CALL named: the same answer before anything runs (named_cwd_refusal above).
+      local bad = named_cwd_refusal(cwd)
+      if bad then return bad end
     end
     -- A common `git commit` path gets a bounded, opt-in pre-commit review. The first
     -- attempt with unread leads returns them without executing the command. A repeated
@@ -3430,11 +3493,6 @@ function M.await_parallel_bash(operation_id, role, ctx)
   end
   -- The same page the pending module reads at, from one pair of constants (item 4): a direct bash
   -- answer and a handle over the same operation must clip at the same byte.
-  local pages = dofile("lua/core/codemode_pending.lua")
-  local stdout = M.dispatch(nil, "operation", { action = "read", id = operation_id,
-    stream = "stdout", offset = 0, limit = pages.STDOUT_PAGE_BYTES }, role, ctx, nil, true)
-  local stderr = M.dispatch(nil, "operation", { action = "read", id = operation_id,
-    stream = "stderr", offset = 0, limit = pages.STDERR_PAGE_BYTES }, role, ctx, nil, true)
   local code = tonumber(state.process_exit_code) or -1
   -- The phase breakdown of a PARALLEL command is aggregate evidence like a direct one's: the answer a
   -- caller receives no longer carries it (mission slim-tool-results, lua/core/bash_result.lua), so it
@@ -3442,18 +3500,16 @@ function M.await_parallel_bash(operation_id, role, ctx)
   if type(state.timing) == "table" and type(ctx) == "table" then
     ctx.execution_timing = { operation_id = operation_id, timing = state.timing }
   end
-  return { operation_id = operation_id, code = code, ok = code == 0,
-    stdout = type(stdout) == "table" and stdout.content or "",
-    stderr = type(stderr) == "table" and stderr.content or "",
+  local answer = { operation_id = operation_id, code = code, ok = code == 0, stdout = "", stderr = "",
     output_complete = state.output_complete == true,
-    stdout_bytes = type(stdout) == "table" and stdout.available_bytes or nil,
-    stderr_bytes = type(stderr) == "table" and stderr.available_bytes or nil,
     stdout_path = state.stdout_path, stderr_path = state.stderr_path,
-    stderr_truncated = type(stderr) == "table" and
-      (tonumber(stderr.available_bytes) or 0) > pages.STDERR_PAGE_BYTES or false,
-    stdout_truncated = type(stdout) == "table" and
-      (tonumber(stdout.available_bytes) or 0) > pages.STDOUT_PAGE_BYTES or false,
+    stdout_truncated = false, stderr_truncated = false,
     error = state.error, timing = state.timing, parallel = true }
+  -- Both streams through the one view (lua/core/bash_result.lua attach_streams): beginning, marker, END.
+  return dofile("lua/core/bash_result.lua").attach_streams(answer, operation_id, function(stream, offset, limit)
+    return M.dispatch(nil, "operation", { action = "read", id = operation_id,
+      stream = stream, offset = offset, limit = limit }, role, ctx, nil, true)
+  end)
 end
 
 -- The schema of the tool a refusal is about, read only when a refusal is rendered: it is what turns

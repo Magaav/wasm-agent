@@ -234,12 +234,26 @@ row whose holder is gone is reclaimed on the next look, with evidence.
 
 Lesson `les-cf782de101c6`: an agent passed `--session <hex>` taken from the name of a session-scratch
 directory that belonged to an old session, so a deploy's outcome went to an unrelated session and the
-asker never learned it. The queue therefore accepts two provenances and refuses everything else:
+asker never learned it. The queue therefore accepts three provenances and refuses everything else:
 
 - `harness-env`: `WASM_AGENT_SESSION_ID` (or `WA_SESSION_ID`) in the environment - the marker the
   harness sets for a code-mode/MCP child;
 - `ledger-live-session`: a uuid passed as `--owner`, checked against the node's own ledger
   (`WASM_AGENT_DB`): the session must exist, must not be ended, and must have been active within 900 s.
+- `seat-process`: `--owner orchestrator:<uuid>`, held by a running
+  `node scripts/landing-queue.mjs seat --owner orchestrator:<uuid> --hold <s> [--heartbeat <s>]`. That process
+  writes its pid, boot and host into the queue's own `seats` table (`queue.sqlite`, never wa's memory.db),
+  refreshes a heartbeat every 30 s, and deletes its row on SIGINT/SIGTERM/SIGHUP or when `--hold` runs out. `--hold`
+  is required and at most 7200 s (`seat_hold_too_long` past it): the process proves only that IT lives, not its
+  orchestrator, so a seat ends by itself and is renewed by starting another; the seat line names its end in UTC. The
+  owner is accepted while the pid is alive on this boot, still runs the seat, its hold has not ended, and its heartbeat is at most
+  max(60, 4 x beat) s old; the evidence is `{pid, boot, host, heartbeat_seconds_ago}`. Otherwise it refuses by
+  name: `owner_seat_none` (no seat process), `owner_seat_ended` (dead pid, another boot, a reused pid, or its hold
+  is over even with the process still there),
+  `owner_seat_stale` (alive, not beating), `owner_orchestrator_seat_malformed`. A second `seat` for a uuid a live
+  seat holds is refused `seat_held`; a row left by a killed seat is taken over, and the log says so. This is the
+  orchestrator's owner without a model turn: before it, it held the wa session 41854e66 with a `sleep 3600` model
+  turn, which spent a provider and failed when the provider was out of quota.
 
 `--owner wt-queue` (a worktree name), `--owner deadbeef`, and a uuid the ledger has never seen each
 refuse by name (`owner_not_a_session_id`, `owner_unknown_to_harness`). Get the id from the harness:
@@ -533,3 +547,31 @@ Two residues from the 2026-11-10 night wave, both recorded rather than remembere
   for `lua/core/canonical_guard.lua`, never the authority: a write/edit into the canonical checkout, or a
   bash/`operation start` command that would write there, is refused at the tool layer with the rule and the
   worktree to use — unless the caller's session id is the holder. Reads stay allowed.
+
+## The owned land lane: a wa session owns it, the lane's unit executes it (04/12)
+
+Landing needed a Claude seat or the operator's hand, because `land` refuses every session (the 26/11 rule above).
+The lane can now be OWNED by a wa session without moving the merge into it:
+
+```
+node scripts/lane-owner.mjs grant --session <id> [--hours 24]   # OPERATOR, in a plain terminal (refused in a session)
+node scripts/lane-owner.mjs install-unit                        # OPERATOR, once: wa-land-lane.service + ~/wasm-agent/q-clone
+node scripts/lane-owner.mjs request --session <id> --branch change/x   # the OWNER session: queue a PROVEN branch
+node scripts/lane-owner.mjs status | revoke | clear             # clear (operator) lifts STOPPED after a red landing
+```
+
+- **Ownership** is `~/.wasm-agent/lane/land.lease` (0600, one session, at most 72 h). Only the operator grants it; the
+  guard is the same function `land` refuses with (`scripts/lib/lane-guard.mjs`, one copy).
+- **Execution** is `scripts/q-runner.mjs --lander landing-queue` in `wa-land-lane.service`, outside every wa process
+  tree: it holds land.token and runs `landing-queue land` in the canonical checkout. No session merges or pushes.
+- **Before the lander runs**, the runner re-checks (`lib/lane-lease.mjs admit`): the lease names the request's owner,
+  the lane is not STOPPED, the branch tip is the sha that was requested, and a GREEN proof of exactly that sha exists.
+  No owner or STOPPED: the request waits. Any other failure: rejected.
+- **Gates**: `policies/landing-policy.json` review paths (now including the lane's own files - a lane cannot land a
+  change to its own rules) and any diff over 400 lines wait at `needs_review` for the review lane's token.
+- **The stop**: the first rejected landing writes `land.STOPPED`; nothing lands until the operator clears it.
+- **Audit**: every grant, request, admission, refusal, landing and stop is a line in `~/.wasm-agent/lane/land-lane.log`.
+- Known limit: a session id is not a secret, so "the owner" is a name the operator chose, not an authentication of the
+  caller; what keeps a landing safe is the proof, the gates and the stop. Session end does not yet end the lease
+  (expiry and revoke do).
+

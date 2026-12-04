@@ -14,7 +14,12 @@ Two listeners, two audiences:
   proxy  (WA_VAULT_PROXY_PORT, default 8810) - the node's side. Fixed routes to fixed upstreams:
          /opencode-go/v1/<path>         -> https://opencode.ai/zen/go/v1/<path>   (API key)
          /anthropic-api/v1/<path>       -> https://api.anthropic.com/v1/<path>  (API key, x-api-key, raw)
-         /status                        -> which providers are configured/enabled; no values
+         /mcp/<name>/<path>             -> the upstream bound to mcp entry <name> when it was stored
+                                           (GET, POST, DELETE; header = prefix + value, set here only)
+         /status                        -> which providers are configured/enabled, the mcp entries'
+                                           names, hosts, set_at and generation; no values
+         /login/mcp/<name>              -> store/replace an mcp entry: a bare token, the upstream it is
+                                           bound to, its header and prefix (keys/mcp-<name>.key)
          /login/opencode-go             -> the CLI's `/login`: store/replace the opencode-go key
                                            (keys/opencode-go.key). Write-only, like the admin API: a
                                            key can be placed, and no answer carries a value.
@@ -97,6 +102,11 @@ BIND = os.environ.get("WA_VAULT_BIND", "0.0.0.0")
 # The admin listener can be bound apart from the proxy, so a deployment can keep the token-gated page off
 # the network the agent shares with the vault (the proxy must stay reachable from the agent; the page need not).
 ADMIN_BIND = os.environ.get("WA_VAULT_ADMIN_BIND", BIND)
+# The proxy answers only to its own loopback Host (127.0.0.1, localhost or [::1] with PROXY_PORT). A
+# deployment that reaches it by another name - a container's DNS name, a published port, a LAN address -
+# names each exact Host value it uses here, comma-separated (`wa-vault:8810,192.168.1.27:8765`).
+PROXY_HOSTS = frozenset(host.strip().lower() for host in os.environ.get("WA_VAULT_PROXY_HOSTS", "").split(",")
+                        if host.strip())
 UPSTREAM_TIMEOUT = float(os.environ.get("WA_VAULT_UPSTREAM_TIMEOUT", "3600"))
 
 PROVIDERS = ("opencode-go", "anthropic", "anthropic-api")
@@ -193,6 +203,10 @@ def read_key(provider):
 
 
 def write_key(provider, value):
+    write_key_file(key_path(provider), value)
+
+
+def write_key_file(path, value):
     # Same rule as the store: a private temp file in the same directory, fsync, then a rename.
     os.makedirs(KEYS_DIR, mode=0o700, exist_ok=True)
     fd, temp = tempfile.mkstemp(prefix=".key-", dir=KEYS_DIR)
@@ -202,7 +216,7 @@ def write_key(provider, value):
             handle.write(value.strip() + "\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp, key_path(provider))
+        os.replace(temp, path)
     except BaseException:
         try:
             os.close(fd)
@@ -664,6 +678,221 @@ def set_opencode_key(key, first_only=False, expected=None, operation=None, door=
                             operation=operation, door=door)
 
 
+# --- mcp entries: a connector's token, used here and never read back ------------------------------
+#
+# A remote MCP connector (C2 of mission mcp-creation-is-boring) needs a header on every request: usually
+# "Authorization: Bearer <token>". The node must not hold that token, so it is an ENTRY here, and the node's
+# client talks to `/mcp/<name>/...` with the placeholder; this process drops every inbound credential header and
+# sets the entry's own. What is stored, and where:
+#
+#   * the BARE token, in `keys/mcp-<name>.key` (0600, temp+rename, the write_key pattern);
+#   * in vault.json (`_mcp`), only what may be said: the upstream (origin+path), the header, the prefix,
+#     set_at and a generation that grows by one on every store.
+#
+# THE UPSTREAM IS BOUND AT STORE TIME, by the person who types the token, and it is the only place the token
+# is ever sent. A request that changes the upstream must carry a new value in the same body - so the agent's
+# shell, which can reach this door, can place a token of its own (substitution: the generation shows it), but
+# can never move a stored one to another host. Plain http is accepted only for a loopback upstream (tests).
+MCP_PLACEHOLDER = "wa-vault-brokered"   # what the node sends instead of a value; never forwarded
+MCP_STORE = "_mcp"
+MCP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+MCP_HEADER = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+# Headers an entry may not be bound to: framing, routing and identity (DROP_REQUEST, minus the three that ARE
+# credentials), and the ones an MCP client itself must send.
+MCP_HEADER_REFUSED = (DROP_REQUEST - {"authorization", "x-api-key", "cookie"}) | {
+    "content-type", "accept", "mcp-session-id", "mcp-protocol-version", "last-event-id"}
+MCP_LOOPBACK = ("127.0.0.1", "localhost", "::1")
+MCP_REDACTED = b"[wa-vault: redacted]"
+
+
+def mcp_name(name):
+    if not isinstance(name, str) or not MCP_NAME.match(name):
+        raise VaultError(400, "bad_name", "an mcp entry name is 1-64 of A-Z a-z 0-9 _ . - (starting with a letter or digit)")
+    return name
+
+
+def mcp_key_path(name, generation):
+    # One file per generation: a replace writes the NEW file, commits the store naming it, then deletes the old
+    # one, so the store is the commit point and a failed store write leaves the old token serving.
+    if not isinstance(generation, int) or isinstance(generation, bool) or generation < 1:
+        raise VaultError(500, "vault_store_corrupt", "mcp entry " + mcp_name(name) + " has no generation")
+    return os.path.join(KEYS_DIR, "mcp-%s.%d.key" % (mcp_name(name), generation))
+
+
+def mcp_key_files(name):
+    """Every key file of an entry, whatever its generation (for the admin delete)."""
+    pattern = re.compile(r"^mcp-" + re.escape(mcp_name(name)) + r"\.[0-9]+\.key$")
+    try:
+        return [os.path.join(KEYS_DIR, entry) for entry in os.listdir(KEYS_DIR) if pattern.match(entry)]
+    except FileNotFoundError:
+        return []
+
+
+def mcp_entries(store):
+    value = store.get(MCP_STORE)
+    return value if isinstance(value, dict) else {}
+
+
+def mcp_read_value(name, generation):
+    """The token of the store's generation, for the one header that carries it upstream. Never logged, never returned."""
+    try:
+        with open(mcp_key_path(name, generation), "r", encoding="utf-8") as handle:
+            value = handle.read().strip()
+        return value or None
+    except FileNotFoundError:
+        return None
+
+
+def mcp_upstream(text):
+    """The upstream as stored: scheme://host[:port]/path, no credentials, query, fragment or dot segments."""
+    if not isinstance(text, str) or not text or len(text) > 2048 or any(ord(c) <= 0x20 or ord(c) >= 0x7f for c in text):
+        raise VaultError(400, "bad_upstream", "the upstream is one absolute https URL")
+    parsed = urllib.parse.urlsplit(text)
+    try:
+        parsed.port
+    except ValueError:
+        raise VaultError(400, "bad_upstream", "the upstream's port is not a port")
+    path = parsed.path
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None
+            or parsed.password is not None or parsed.query or parsed.fragment or "%" in path or "\\" in path
+            or "//" in path or any(segment in ("..", ".") for segment in path.split("/"))):
+        raise VaultError(400, "bad_upstream", "the upstream is scheme://host[:port]/path - no user, query, fragment or dot segment")
+    if parsed.scheme == "http" and parsed.hostname not in MCP_LOOPBACK:
+        raise VaultError(400, "bad_upstream", "a token is sent only over https (plain http only to loopback)")
+    return parsed.scheme + "://" + parsed.netloc + path.rstrip("/")
+
+
+def mcp_status(store):
+    """What may be said about each entry: its name, upstream host, set_at and generation. Never a value."""
+    out = {}
+    for name, item in sorted(mcp_entries(store).items()):
+        if not isinstance(item, dict):
+            continue
+        out[name] = {"upstream_host": urllib.parse.urlsplit(item.get("upstream") or "").netloc,
+                     "set_at": item.get("set_at"), "generation": item.get("generation")}
+    return out
+
+
+def mcp_store(name, payload):
+    """POST /login/mcp/<name>: store or replace an entry. Answers its status, never the value."""
+    name = mcp_name(name)
+    if not isinstance(payload, dict):
+        raise VaultError(400, "bad_json", "the body must be a JSON object")
+    value = payload.get("value")
+    upstream = mcp_upstream(payload.get("upstream"))
+    header = payload.get("header", "Authorization")
+    if not isinstance(header, str) or not MCP_HEADER.match(header) or header.lower() in MCP_HEADER_REFUSED:
+        raise VaultError(400, "bad_header", "the header is one credential header name, such as Authorization")
+    prefix = payload.get("prefix")
+    if prefix is None:
+        prefix = "Bearer " if header.lower() == "authorization" else ""
+    if not isinstance(prefix, str) or len(prefix) > 64 or any(ord(c) < 0x20 or ord(c) >= 0x7f for c in prefix):
+        raise VaultError(400, "bad_prefix", "the prefix is printable ASCII, at most 64 characters")
+
+    with _store_lock:
+        store = read_store()
+        entries = mcp_entries(store)
+        previous = entries.get(name) if isinstance(entries.get(name), dict) else {}
+        token = trim_key(value) if isinstance(value, str) else None
+        if not token:
+            if previous and previous.get("upstream") != upstream:
+                raise VaultError(409, "vault_rebind_needs_value",
+                                 "the entry is bound to its upstream; a new upstream needs a new token in the same request")
+            raise VaultError(400, "bad_value", "the token is required")
+        # A pasted "Bearer xyz" for a "Bearer " prefix is the same token: the prefix is never doubled.
+        if prefix and token.lower().startswith(prefix.lower()):
+            token = trim_key(token[len(prefix):])
+        if not token or len(token) > 8192 or any(ord(c) <= 0x20 or ord(c) >= 0x7f for c in token):
+            raise VaultError(400, "bad_value", "paste the token on its own, one line, no spaces")
+        old = previous.get("generation") if isinstance(previous.get("generation"), int) else 0
+        fresh = mcp_key_path(name, old + 1)
+        # 1. the new generation's file; 2. the store naming it (THE COMMIT); 3. the old file, only after it.
+        try:
+            write_key_file(fresh, token)
+        except OSError as error:
+            raise VaultError(500, "vault_store_failed", "the key file could not be written (%s); nothing changed" % type(error).__name__)
+        entries[name] = {"upstream": upstream, "header": header, "prefix": prefix,
+                         "set_at": now_ms(), "generation": old + 1}
+        store[MCP_STORE] = entries
+        try:
+            write_store(store)
+        except OSError as error:
+            try:
+                os.unlink(fresh)
+            except OSError:
+                pass
+            raise VaultError(500, "vault_store_failed",
+                             "the store could not be written (%s); the previous token still serves" % type(error).__name__)
+        if old:
+            try:
+                os.unlink(mcp_key_path(name, old))
+            except OSError:
+                pass  # a leftover old file is never read: the store names the generation that is
+    log("mcp " + name + " stored in its key file")
+    return mcp_status(store)[name]
+
+
+def mcp_delete(name, expected):
+    """The admin page's delete: the entry and every key file it has, under the store lock."""
+    name = mcp_name(name)
+    with _store_lock:
+        store = read_store()
+        entries = mcp_entries(store)
+        item = entries.get(name)
+        if not isinstance(item, dict):
+            raise VaultError(404, "not_found", "no mcp entry " + name)
+        if expected != item.get("generation"):
+            raise VaultError(409, "vault_stale_generation", "the entry changed; read status")
+        del entries[name]
+        store[MCP_STORE] = entries
+        write_store(store)
+        for path in mcp_key_files(name):
+            os.unlink(path)
+    log("mcp " + name + " removed")
+
+
+def mcp_route(path):
+    """(name, rest) for /mcp/<name>[/<path>][?query], or None. Same path rules as `route`."""
+    parsed = urllib.parse.urlsplit(path)
+    if "%" in parsed.path or "\\" in parsed.path or "//" in parsed.path:
+        return None
+    if any(segment in ("..", ".") for segment in parsed.path.split("/")):
+        return None
+    if not parsed.path.startswith("/mcp/"):
+        return None
+    name, slash, rest = parsed.path[len("/mcp/"):].partition("/")
+    if not MCP_NAME.match(name):
+        return None
+    return name, slash + rest + (("?" + parsed.query) if parsed.query else "")
+
+
+class Redactor:
+    """Removes the value from a byte stream that is relayed as it arrives (SSE): an upstream that echoes the
+    header it got - an error page, a debug route - must not carry the token back to the node, and so into a
+    model's context. Only the longest tail that could START the value is held back, so an event ending in a
+    newline is never delayed."""
+
+    def __init__(self, value):
+        self.value = value
+        self.carry = b""
+
+    def feed(self, chunk):
+        data = (self.carry + chunk).replace(self.value, MCP_REDACTED)
+        hold = 0
+        index = data.find(self.value[:1], max(0, len(data) - len(self.value) + 1))
+        while index != -1:
+            if self.value.startswith(data[index:]):
+                hold = len(data) - index
+                break
+            index = data.find(self.value[:1], index + 1)
+        self.carry = data[len(data) - hold:] if hold else b""
+        return data[:len(data) - hold] if hold else data
+
+    def flush(self):
+        out, self.carry = self.carry, b""
+        return out
+
+
 # --- Anthropic subscription accounts --------------------------------------------------------------
 #
 # One file per signed-in account, `keys/anthropic-<account>.json` ({access, refresh, expires}), mode 600,
@@ -975,23 +1204,80 @@ class Handler(BaseHTTPRequestHandler):
 
 class ProxyHandler(Handler):
     def do_GET(self):
+        if self.foreign_host() or self.browser_request():
+            return
         if self.path == "/status":
-            return self.send_json(200, {"providers": public_status(read_store())})
+            store = read_store()
+            return self.send_json(200, {"providers": public_status(store), "mcp": mcp_status(store)})
         self.proxy()
 
     def do_POST(self):
+        if self.foreign_host() or self.browser_request():
+            return
         if self.path.startswith("/login/"):
             return self.login()
         self.proxy()
 
     def do_DELETE(self):
+        if self.foreign_host() or self.browser_request():
+            return
+        if self.path.startswith("/mcp/"):
+            return self.mcp_proxy()  # an MCP client closes its session with DELETE
         self.read_body()
         self.send_error_json(404, "vault_no_route", "wa-vault has no route for " + self.path.split("?")[0])
+
+    def foreign_host(self):
+        """THE WHOLE PROXY LISTENER answers only to its own Host. DNS rebinding shows in Host: a page whose name
+        now resolves to 127.0.0.1 sends ITS name, and could then have the vault USE a credential on a route or
+        write a /login door and read the answer. So every request, on every route, carries one Host that is
+        this loopback listener's (or one named in WA_VAULT_PROXY_HOSTS); any other is refused before its body
+        is read. Answers True when it refused."""
+        hosts = self.headers.get_all("Host") or []
+        port = self.server.server_address[1]  # the port this listener is bound to (PROXY_PORT when served by main)
+        allowed = {"%s:%d" % (host, port) for host in ("127.0.0.1", "localhost", "[::1]")} | PROXY_HOSTS
+        if len(hosts) == 1 and hosts[0].strip().lower() in allowed:
+            return False
+        self.close_connection = True  # refused bodies are never read, forwarded or retained
+        self.send_error_json(403, "vault_door_host", "wa-vault's proxy answers only to its own listener's Host")
+        return True
+
+    def browser_request(self):
+        """foreign_host's sibling: NO REAL CLIENT OF THE PROXY IS A BROWSER (wa's host.http, node fetch for the
+        mcp route: neither sends Origin or Sec-Fetch-Site), and a page needs no preflight to make the vault
+        spend a credential on a request the page wrote (a text/plain POST to a route). So any request carrying
+        Origin or Sec-Fetch-Site is refused on every route of this listener, before its body is read.
+        Answers True when it refused."""
+        if self.headers.get("Origin") is None and self.headers.get("Sec-Fetch-Site") is None:
+            return False
+        self.close_connection = True  # refused bodies are never read, forwarded or retained
+        self.send_error_json(403, "vault_door_browser", "wa-vault's proxy is not reachable from a browser")
+        return True
+
+    def door_check(self):
+        """EVERY /login DOOR TAKES JSON ONLY. A web page can POST to loopback with no preflight when the body is
+        text/plain; requiring application/json forces a preflight the vault never answers. So, before a door
+        reads its body, JSON by its media type (415). The Host (foreign_host) and the browser headers
+        (browser_request) were refused for the whole listener before this. The CLI (lua/core/vault.lua over
+        host.http) sends application/json and neither browser header."""
+        media = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if media != "application/json":
+            self.close_connection = True
+            raise VaultError(415, "vault_door_json_only", "a /login door takes Content-Type: application/json only")
 
     def login(self):
         """The CLI's door: store a key. Never answers with a value."""
         try:
+            self.door_check()  # one rule, before every door below
             body = self.read_body()
+            if self.path.startswith("/login/mcp/"):
+                try:
+                    payload = json.loads(body) if body else {}
+                except ValueError:
+                    raise VaultError(400, "bad_json", "the body is not JSON")
+                # Same door and same named risk as opencode-go's /login: the agent can reach it and place or
+                # replace a token, never read one or move a stored one to another upstream (mcp_store).
+                name = self.path[len("/login/mcp/"):]
+                return self.send_json(200, {"mcp": {name: mcp_store(name, payload)}})
             if self.path == "/login/opencode-go":
                 try:
                     payload = json.loads(body) if body else {}
@@ -1035,6 +1321,8 @@ class ProxyHandler(Handler):
         self.send_error_json(404, "vault_no_route", "wa-vault has no route for " + self.path.split("?")[0])
 
     def proxy(self):
+        if self.path.startswith("/mcp/"):
+            return self.mcp_proxy()
         target = route(self.path)
         if not target:
             self.close_connection = True  # refused bodies are never forwarded or retained
@@ -1104,27 +1392,105 @@ class ProxyHandler(Handler):
             anthropic_mark(account, "refused by the API (HTTP 401)")
         elif provider == "anthropic" and response.status == 200 and (anthropic_entry(store)["accounts"].get(account) or {}).get("refused"):
             anthropic_mark(account, None)
+        self.relay(response, connection)
+
+    def relay(self, response, connection, scrub=None):
+        """Stream the upstream's answer back. `scrub` (an mcp entry's value) is redacted from it."""
+        redactor = Redactor(scrub.encode()) if scrub else None
         try:
             # Streamed back as it arrives (SSE), re-framed as chunked: the upstream's own framing was
             # decoded by http.client, and the body bytes are passed through untouched.
             self.send_response(response.status)
             for name, value in response.getheaders():
                 if name.lower() not in DROP_RESPONSE:
-                    self.send_header(name, value)
+                    self.send_header(name, value.replace(scrub, MCP_REDACTED.decode()) if scrub else value)
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             while True:
                 chunk = response.read1(65536)
-                if not chunk:
+                ended = not chunk
+                if redactor:
+                    chunk = redactor.flush() if ended else redactor.feed(chunk)
+                if chunk:  # an empty chunk would end the chunked body early
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                    self.wfile.flush()
+                if ended:
                     break
-                self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
-                self.wfile.flush()
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True  # the node went away (a cancelled run); stop reading upstream
         finally:
             connection.close()
+
+    def mcp_proxy(self):
+        """/mcp/<name>/...: the entry's header, set here, toward the upstream bound when it was stored."""
+        target = mcp_route(self.path)
+        if not target:
+            self.close_connection = True  # refused bodies are never forwarded or retained
+            return self.send_error_json(404, "vault_no_route", "wa-vault has no route for " + self.path.split("?")[0])
+        name, rest = target
+        # THE ROUTE IS NOT A BROWSER'S EITHER. The generation is small and public in /status, so a DNS-rebound page
+        # could name it, have the vault call the upstream with the user's token, and READ the answer - the user's
+        # data. A foreign Host and a request carrying Origin or Sec-Fetch-Site were refused for the whole listener
+        # (foreign_host, browser_request). Node's fetch, the real client, sends Sec-Fetch-Mode but neither of those.
+        try:
+            body = self.read_body()
+        except VaultError as error:
+            return self.send_error_json(error.status, error.code, error.message)
+        # The entry and its value are read under the store lock: a replace that rebinds the upstream writes the
+        # key file and then the store under that lock, so a request can never pair a new value with an old host.
+        try:
+            with _store_lock:
+                item = mcp_entries(read_store()).get(name)
+                value = mcp_read_value(name, item.get("generation")) if isinstance(item, dict) else None
+        except VaultError as error:
+            return self.send_error_json(error.status, error.code, error.message)
+        if not value:
+            return self.send_error_json(401, "vault_credential_absent",
+                                        "wa-vault holds no mcp entry " + name + " - store its token with /mcp login")
+        # THE GENERATION IS REQUIRED: the node names the token it was given to use. Anything that reaches the store
+        # door may legally rebind an entry (a new token and a new upstream together); a node that did not ask for
+        # that generation must not follow it there.
+        expected = self.headers.get("X-Wa-Vault-Generation")
+        if expected is None:
+            return self.send_error_json(428, "vault_generation_required",
+                                        "name the entry's generation in X-Wa-Vault-Generation; request not sent")
+        if expected != str(item.get("generation")):
+            return self.send_error_json(409, "vault_stale_generation", "the token changed since this was planned; request not sent")
+        bound = item["header"].lower()
+        # The node's credential headers (DROP_REQUEST), its own copy of the bound header, and any header that
+        # carries the placeholder are dropped; the one credential on the request is the vault's.
+        # X-Wa-Vault-Generation is in DROP_REQUEST too: it is the vault's, never the upstream's.
+        headers = {key: text for key, text in self.headers.items()
+                   if key.lower() not in DROP_REQUEST and key.lower() != bound and key.lower() != "accept-encoding"
+                   and MCP_PLACEHOLDER not in text}
+        # Identity only: a compressed echo of the token would pass the Redactor unseen (and an answer that comes
+        # back encoded anyway is refused below).
+        headers["Accept-Encoding"] = "identity"
+        headers[item["header"]] = item.get("prefix", "") + value
+        parsed = urllib.parse.urlsplit(item["upstream"] + rest)
+        if parsed.scheme == "https":
+            try:
+                trust_anchors()
+            except VaultError as error:
+                return self.send_error_json(error.status, error.code, error.message)
+        connection_class = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        connection = connection_class(parsed.netloc, timeout=UPSTREAM_TIMEOUT)
+        try:
+            connection.request(self.command, (parsed.path or "/") + (("?" + parsed.query) if parsed.query else ""),
+                               body=body if body else None, headers=headers)
+            response = connection.getresponse()
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            # The type only: an exception's text can quote a header, and that header is the token.
+            connection.close()
+            return self.send_error_json(502, "vault_upstream_unreachable",
+                                        "wa-vault could not reach the upstream of mcp entry %s (%s)" % (name, type(error).__name__))
+        if (response.getheader("Content-Encoding") or "identity").strip().lower() != "identity":
+            connection.close()
+            return self.send_error_json(502, "vault_upstream_encoded",
+                                        "the upstream of mcp entry %s answered compressed after identity was asked; not relayed" % name)
+        self.relay(response, connection, scrub=value)
 
 
 # --- the admin side (the operator's page) ------------------------------------------------------
@@ -1283,6 +1649,7 @@ class AdminHandler(Handler):
             return self.send_error_json(401, "vault_admin_token", "the admin token is missing or wrong")
         if path == "/api/status":
             return self.send_json(200, {"providers": public_status(read_store(), operator=True),
+                                        "mcp": mcp_status(read_store()),
                                         "release_signing": release_status(read_store())})
         # The signing key's own view: id and public half. Admin listener only - the proxy has no route
         # for it (`ProxyHandler` answers 404), which is what keeps a signature the operator's to make.
@@ -1347,6 +1714,11 @@ class AdminHandler(Handler):
                     store["anthropic-api"] = {"generation": str(uuid.uuid4()), "enabled": False}
                 update_store(remove_anthropic_api)
                 log("anthropic-api key removed")
+            elif path.startswith("/api/mcp/") and method == "DELETE":
+                # Removing a connector token is the operator's, here only (C2 ruling 5): the entry and its key files.
+                mcp_delete(path[len("/api/mcp/"):], payload.get("expected_generation"))
+                return self.send_json(200, {"providers": public_status(read_store(), operator=True),
+                                            "mcp": mcp_status(read_store())})
             elif path == "/api/opencode-go/key" and method == "DELETE":
                 def remove_go(store):
                     current = public_status(store)["opencode-go"]["generation"]
