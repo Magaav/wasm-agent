@@ -1314,6 +1314,55 @@ end
 -- `wa land ready <branch> <sha>` and this step reads it back. A recorded sha that no longer matches the
 -- branch's tip is a REFUSAL, not a silent upgrade: the branch moved after somebody said it was ready, and
 -- that is a human's decision.
+-- THE LIVE TIP (mission release-reads-live-main): a release takes main's tip from the REMOTE, asked when the
+-- run starts, not from whatever refs/remotes/origin/main this checkout last happened to hold. Measured 05/12:
+-- a cut planned 3beda0e1 - yesterday's tip - while main was fb99e2d2, because collect read the cached ref.
+-- The refusal has a name (release_origin_stale) so a reader can tell "the remote could not be asked" from
+-- "the remote was asked and this checkout could not follow it".
+function M.live_main(repo, runner)
+  local out = (runner or M.exec)("git -C " .. quote(slashes(repo)) .. " ls-remote --heads origin refs/heads/main", "", 120) or {}
+  local text = tostring(out.stdout or "") .. tostring(out.stderr or "")
+  if (out.code or 1) ~= 0 then
+    return nil, "git ls-remote --heads origin refs/heads/main exited " .. tostring(out.code) .. ": " .. first_line(text)
+  end
+  local sha = text:match("^(%x+)[%s%t]+refs/heads/main")
+  if not sha then return nil, "origin answered no refs/heads/main (" .. first_line(text) .. ")" end
+  return tostring(sha):lower()
+end
+
+-- <run> <repo> -> live sha, the source sentence | nil, nil, refusal. It FETCHES when the checkout's ref lags
+-- the remote, so the steps after collect read the same tip this one named.
+function M.release_origin(run, repo)
+  local evidence = sink(run, "collect")
+  local held = rev(repo, "origin/main")
+  local sha, why = M.live_main(repo)
+  if not sha then
+    evidence("collect: origin/main could not be read live: " .. tostring(why) .. "\n")
+    return nil, nil, { error = "release_origin_stale",
+      observed = "a release takes main's tip from the remote and it could not be asked: " .. tostring(why) ..
+        (held and (" (this checkout holds " .. tostring(held):sub(1, 12) .. ")") or " (this checkout holds no origin/main)"),
+      next = "git -C " .. slashes(repo) .. " fetch origin main   (read the error it prints, then wa release cut --run " .. tostring(run.id) .. " --resume)" }
+  end
+  if held ~= sha then
+    evidence("collect: origin/main on the remote is " .. tostring(sha):sub(1, 12) .. "; this checkout holds " ..
+      (held and tostring(held):sub(1, 12) or "nothing") .. " - fetching the live tip\n")
+    local fetched = git(run, repo, "fetch --quiet origin main")
+    evidence(command_line("fetch", "git fetch origin main"))
+    evidence((fetched.stdout or "") .. (fetched.stderr or ""))
+    local after = rev(repo, "origin/main")
+    if after ~= sha then
+      evidence("collect: after the fetch origin/main is " .. tostring(after) .. ", the remote said " .. sha .. "\n")
+      return nil, nil, { error = "release_origin_stale",
+        observed = string.format("origin/main is %s on the remote and %s in this checkout after git fetch origin main",
+          tostring(sha):sub(1, 12), tostring(after and tostring(after):sub(1, 12) or "unresolved")),
+        next = "git -C " .. slashes(repo) .. " fetch origin main   (it moved while this run read, or the fetch was refused), then wa release cut --run " .. tostring(run.id) .. " --resume" }
+    end
+  end
+  local source = "origin/main read live from origin (ls-remote, asked by this run): " .. tostring(sha):sub(1, 12)
+  evidence("collect: " .. source .. "\n")
+  if run.journal then run.journal.release_origin = { sha = sha, source = source, held_before = held } end
+  return sha, source
+end
 impl.collect = function(run, options)
   local evidence = sink(run, "collect")
   local repo = M.repo()
@@ -1354,8 +1403,20 @@ impl.collect = function(run, options)
   -- because picking either would silently drop one side's work.
   local incoming_main = rev(repo, "refs/remotes/" .. tracked .. "/main")
   local origin_main = rev(repo, "origin/main")
+  -- A RELEASE READS MAIN'S TIP LIVE, AND REFUSES RATHER THAN RELEASING A STALE REF (mission
+  -- release-reads-live-main): the two mains below answer the LANDING question (where can this branch merge);
+  -- a release's question is "what is main now", and only the remote can answer it.
+  local live_origin, live_source = nil, nil
+  if options.release then
+    local sha, source, refusal = M.release_origin(run, repo)
+    if not sha then return false, refusal end
+    live_origin, live_source = sha, source
+    origin_main = sha
+  end
   local base, base_ref = nil, nil
-  if incoming_main and origin_main then
+  if live_origin then
+    base, base_ref = live_origin, live_source
+  elseif incoming_main and origin_main then
     if incoming_main == origin_main then
       base, base_ref = incoming_main, incoming .. "/main == origin/main"
     elseif is_ancestor(repo, incoming_main, origin_main) then

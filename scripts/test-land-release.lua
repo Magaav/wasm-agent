@@ -22,6 +22,37 @@ local SOLO_RING, standard_checks = R.SOLO_RING, R.standard_checks
 R.start_vault()
 
 local function release_cases()
+-- ---------------------------------------------------------------- case 40: a release reads main LIVE
+setup_fixture()
+-- Measured 05/12: a cut planned 3beda0e1 (yesterday's tip) while main was fb99e2d2, because collect read the
+-- cached refs/remotes/origin/main and nothing had fetched. The door has a name now (release_origin_stale), and
+-- these cases ask it: the live read, the stale ref it fetches past, and the refusal when the remote is silent.
+local true_main = must("git -C " .. repo .. " rev-parse origin/main", "main's tip", tree_root)
+eq(tostring(land.live_main(repo)):sub(1, 12), true_main:sub(1, 12),
+  "a release asks the remote for main's tip and gets it")
+local stale_tip = (must("git -C " .. repo .. " commit-tree " .. true_main .. "^{tree} -p " .. true_main .. " -m stale-ref-for-case-40", "a commit the remote does not have", tree_root):gsub("%s+", ""))
+must("git -C " .. repo .. " update-ref refs/remotes/origin/main " .. stale_tip, "a stale ref", tree_root)
+eq(must("git -C " .. repo .. " rev-parse origin/main", "the stale ref", tree_root) == true_main, false,
+  "the checkout's own ref now lags the remote - the 05/12 state, reproduced")
+eq(tostring(land.live_main(repo)):sub(1, 12), true_main:sub(1, 12),
+  "and the live read still answers the remote, not the stale ref")
+local run_live = { id = "case40", journal = { repo = repo } }
+local sha_live, source_live = land.release_origin(run_live, repo)
+eq(tostring(sha_live):sub(1, 12), true_main:sub(1, 12), "a release run names the LIVE tip")
+contains(tostring(source_live), "ls-remote", "and the source it names is the command that answered", tostring(source_live))
+eq(tostring(run_live.journal.release_origin and run_live.journal.release_origin.sha):sub(1, 12), true_main:sub(1, 12),
+  "the journal records which tip the run read")
+eq(must("git -C " .. repo .. " rev-parse origin/main", "the ref after the fetch", tree_root):sub(1, 12), true_main:sub(1, 12),
+  "a stale ref is FETCHED to the live tip, so the later steps read the same commit")
+local url = must("git -C " .. repo .. " remote get-url origin", "origin's url", tree_root)
+must("git -C " .. repo .. " remote set-url origin /nonexistent/wa-no-such-remote", "break origin", tree_root)
+local sha_refused, _, refusal = land.release_origin({ id = "case40b", journal = { repo = repo } }, repo)
+must("git -C " .. repo .. " remote set-url origin " .. url, "restore origin", tree_root)
+eq(sha_refused, nil, "a release whose remote cannot be asked releases nothing")
+eq(refusal and refusal.error, "release_origin_stale", "and it refuses with a name a reader can find")
+contains(tostring(refusal and refusal.observed), "ls-remote", "naming the command that failed", tostring(refusal and refusal.observed))
+contains(tostring(refusal and refusal.next), "fetch origin main", "and the one command that fixes it", tostring(refusal and refusal.next))
+
 -- ---------------------------------------------------------------- case 18: one row inventory
 -- The planner and scripts/fast.sh ask the SAME function for the rows a narrowed run may execute; a planner
 -- with its own idea of runnable asks for a row the runner refuses, which is a round gated on zero tests.
