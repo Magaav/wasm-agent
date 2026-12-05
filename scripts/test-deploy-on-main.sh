@@ -91,6 +91,15 @@ run_deploy() { # label head-sha -> status in RUN_STATUS, output in RUN_OUT
   RUN_STATUS=$?
   echo "  [$label] exit $RUN_STATUS"
   sed 's/^/      /' "$RUN_OUT" | head -8
+  # THE TURN GUARD ANSWERS FIRST INSIDE A TURN (04/12). deploy.sh asks "which turn am I in" before it asks whether
+  # HEAD is on origin/main, so started from a wa session (or a node turn) every case here is refused for THAT, and
+  # the row read it as "the refusal does not name the on-main rule". Measured: red in every proof a session started,
+  # `pass` in health's run of the same commit. A row that cannot reach its rule says so and is counted as a skip.
+  if grep -q 'deploying from a CLI turn needs a sentinel supervising the node' "$RUN_OUT" \
+     || grep -q 'cannot deploy from a turn running on the node' "$RUN_OUT"; then
+    echo "SKIP test-deploy-on-main: the deploy's turn guard refused first (this row is running inside a wa turn), so the on-main rule was never reached here"
+    exit 0
+  fi
 }
 
 # 1. The rule, with the variable that used to waive it set exactly as an operator would set it.
