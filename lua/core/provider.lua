@@ -1818,6 +1818,35 @@ local LINK_EVIDENCE = { "vault_upstream_unreachable", "gaierror", "temporary fai
   "timeout: connect", "tls handshake", "handshake failure", "connection aborted",
   "connection was aborted", "os error 10053", "peer disconnected", "unexpected eof" }
 
+-- ---- A LINK THAT REFUSES AT ONCE IS NOT AN OUTAGE (D4, measured 05/12) ------------------------------
+--
+-- MEASURED (session 23e10898, this node): six `io: Broken pipe (os error 32)` failures in 32 s, each
+-- answered in 7-16 ms, every one of them `connection_lost` - a class whose policy is "wait for the
+-- network until it returns". So the run sat in that wait while the session answered nothing, and the
+-- reader's only lever was Esc (three times, and then a fresh session). The wait was right in principle
+-- and wrong in this case: a link that closes in MILLISECONDS is not an outage that heals, it is the
+-- provider refusing THIS request - most often its size - and no wait turns a refusal into service.
+--
+-- A refusal is not a verdict about the request's content either: the same request may be served once the
+-- thread is smaller. So this does not claim the request is wrong; it stops pretending the run is waiting.
+M.INSTANT_REFUSAL_MS = 250
+M.INSTANT_REFUSALS_TO_A_WALL = 3
+
+-- <consecutive instant refusals> [, <context tokens>] -> the named wall, or nil while it is still a wait.
+function M.instant_refusal_wall(count, context_tokens)
+  local seen = tonumber(count) or 0
+  if seen < (tonumber(M.INSTANT_REFUSALS_TO_A_WALL) or 3) then return nil end
+  local size = "unknown"
+  if tonumber(context_tokens) then
+    size = string.format("%dk tokens", math.floor(tonumber(context_tokens) / 1000))
+  end
+  return string.format(
+    "provider_refuses_at_once: the provider closed the connection on %d attempts in a row, each answered in "
+    .. "under %d ms. That is a refusal, not an outage - waiting cannot fix it, so the run stops here instead "
+    .. "of looking like it is thinking. Context: %s. Start a fresh thread (or let the summary shrink this one) "
+    .. "and ask again.", seen, tonumber(M.INSTANT_REFUSAL_MS) or 250, size)
+end
+
 -- True when the failure text carries evidence that the LINK, not the provider's health, failed. Read
 -- by is_rate_limited (so the short refusal budget does not claim it) and by is_connection_lost (so
 -- the patient, operator-stoppable policy does).

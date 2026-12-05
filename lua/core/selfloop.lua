@@ -2059,6 +2059,98 @@ function M.wake_facts(opts)
   }
 end
 
+-- ---- A LOOP THAT STOPPED BECAUSE ITS LAST TURN ARMED NO NEXT WAKE (D1, measured 05/12) --------------
+--
+-- MEASURED (session 23e10898, this node): the turn at 16:56:48 recorded an ANSWER - role assistant, ok=1,
+-- the message ends with its turn block - and armed no wake at all. Every row in `self_wakes` is one-shot
+-- (`every_seconds` empty), so that loop existed only because each turn was about to arm the next one. It
+-- did not, and nothing noticed: for 3 h 04 m the session had no wake and no run, and /health read GREEN
+-- the whole time because `due` counted only the six rows of parked test fixtures, so `dispatchable=0`
+-- looked exactly like a node with nothing to do.
+--
+-- A loop kept alive by the model's own next call is a promise with no keeper. This is the keeper: a
+-- session that OWNS NOTES (the model's own open plan, the harness's definition of work in progress), that
+-- was driving a loop (one of its self-wakes was DELIVERED inside the window), and that now has no wake
+-- armed, gets one re-armed by the node - in words that name what happened, so the next turn starts from
+-- the fact instead of from silence. Bounded on purpose: at most REARM_LIMIT re-arms per session per
+-- window, so a loop that keeps dying ends up saying so instead of spending turns for ever, and the re-arm
+-- prompt lets the model close the loop it no longer needs.
+M.REARM_REASON = "the loop stopped after a turn that armed no next wake"
+M.REARM_WINDOW = 6 * 3600
+M.REARM_LIMIT = 3
+-- A turn in flight writes to the ledger; nothing may be re-armed under its feet.
+M.REARM_IDLE_SECONDS = 60
+M.REARM_DELAY_SECONDS = 30
+
+-- <now> [opts] -> {rearmed, held_back, sessions, reasons}. Pure reads plus INSERTs in this file's own table.
+function M.rearm_stopped_loops(now, opts)
+  M.setup()
+  opts = opts or {}
+  now = tonumber(now) or tonumber(host.now())
+  local window = tonumber(opts.window) or M.REARM_WINDOW
+  local limit = tonumber(opts.limit) or M.REARM_LIMIT
+  local idle = tonumber(opts.idle_seconds) or M.REARM_IDLE_SECONDS
+  local out = { rearmed = 0, held_back = 0, sessions = {}, reasons = {} }
+  local rows = query([[
+    SELECT n.session_id AS session_id, MAX(w.updated_at) AS fired_at
+      FROM self_notes n
+      JOIN self_wakes w ON w.session_id = n.session_id
+     WHERE length(trim(n.text)) > 0
+       AND w.status = 'delivered'
+       AND w.updated_at >= ?
+     GROUP BY n.session_id]], { now - window }) or {}
+  for _, row in ipairs(rows) do
+    local session_id = tostring(row.session_id or "")
+    local why = nil
+    if session_id == "" then
+      why = "no_session"
+    else
+      local armed = query([[SELECT COUNT(*) AS n FROM self_wakes
+        WHERE session_id=? AND status IN ('pending','dispatching')]], { session_id })[1]
+      local paused = query("SELECT COUNT(*) AS n FROM self_wake_pauses WHERE session_id=?", { session_id })[1]
+      local newest = query("SELECT MAX(created_at) AS at FROM messages WHERE session_id=?", { session_id })[1]
+      local session = query("SELECT ended_at, objective, parent_session_id, user_id FROM sessions WHERE id=?",
+        { session_id })[1]
+      local already = query([[SELECT COUNT(*) AS n FROM self_wakes
+        WHERE session_id=? AND reason=? AND created_at>=?]], { session_id, M.REARM_REASON, now - window })[1]
+      local quiet = now - (tonumber(newest and newest.at) or 0)
+      if (tonumber(armed and armed.n) or 0) > 0 then why = "a wake is armed"
+      elseif (tonumber(paused and paused.n) or 0) > 0 then why = "the session is held"
+      elseif not session then why = "no such session"
+      elseif session.ended_at ~= nil then why = "the session has ended"
+      elseif tostring(session.objective or "") == "subagent" or session.parent_session_id ~= nil then
+        why = "a subagent has no loop of its own"
+      elseif quiet < idle then why = "a turn is writing"
+      elseif (tonumber(already and already.n) or 0) >= limit then why = "re-armed " .. limit .. " times already"
+      end
+    end
+    if why then
+      out.held_back = out.held_back + 1
+      out.reasons[#out.reasons + 1] = session_id .. ": " .. why
+    else
+      local session = query("SELECT user_id FROM sessions WHERE id=?", { session_id })[1]
+      local gap = math.max(0, math.floor(now - (tonumber(row.fired_at) or now)))
+      local prompt = string.format(
+        "Your loop stopped: the last turn in this session ended WITHOUT arming a wake, so nothing ran for %ds."
+        .. " The node re-armed this one for you (%s). Read your notes (notes_read), do the ONE next step they name,"
+        .. " and arm the next wake yourself before this turn ends - an answer that arms none ends the loop for good."
+        .. " If the notes' goal is already done, cancel the loop (wake_list, wake_cancel) and say so instead.",
+        gap, M.REARM_REASON)
+      local id = host.uuid()
+      local due_at = now + M.REARM_DELAY_SECONDS
+      exec([[INSERT INTO self_wakes(id,owner,session_id,status,reason,prompt,on_topics,probe,probe_result,
+          event_json,fired_at,created_at,updated_at,attempts,last_error,boot)
+          VALUES(?,?,?,'pending',?,?,'[]','','','',0,?,?,0,'','')]], {
+        id, tostring(session and session.user_id or "master"), session_id, M.REARM_REASON, prompt, now, now,
+      })
+      exec("UPDATE self_wakes SET due_at=? WHERE id=?", { due_at, id })
+      out.rearmed = out.rearmed + 1
+      out.sessions[#out.sessions + 1] = session_id
+    end
+  end
+  return out
+end
+
 -- The scheduler's tick, called from the node's placement thread (`wa_orchestrator_tick`).
 --
 -- `opts.dispatch(row)` returns a receipt: `{accepted=true}` (the run scheduler will call back),
@@ -2075,6 +2167,14 @@ function M.tick(opts)
   -- A WAKE NEVER OUTLIVES ITS SESSION (R3): retired before anything below can plan, claim or count it, on both paths.
   local retired = M.retire_ended({ now = now })
   if retired > 0 then out.retired_ended = retired end
+  -- A LOOP THAT DIED BECAUSE ITS LAST TURN ARMED NO WAKE IS RE-ARMED HERE, BY THE NODE (D1, 05/12): the model's
+  -- own next call was the only thing keeping a loop alive, and one missed arm cost 3 h 04 m of silence on
+  -- session 23e10898 while /health stayed green. Bounded by M.REARM_LIMIT per M.REARM_WINDOW.
+  local loop_rearm = M.rearm_stopped_loops(now, opts)
+  if tonumber(loop_rearm.rearmed) and tonumber(loop_rearm.rearmed) > 0 then
+    out.loop_rearmed = tonumber(loop_rearm.rearmed)
+    out.loop_rearmed_sessions = loop_rearm.sessions
+  end
   -- A pause for a deploy is released when the deploy ENDS, not when its bound runs out (deploy_pause). This
   -- runs before the due-row query below, so a row released here is dispatched in the same tick - and it is the
   -- node doing it, which is what makes the promise keepable for a `wa chat --once` worker that has exited.
