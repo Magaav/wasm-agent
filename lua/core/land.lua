@@ -622,6 +622,14 @@ end
 
 -- <options> -> true when this round is told to stop at or before the gate, i.e. it is a PREFLIGHT: it
 -- merges and gates and pushes nothing, so it must not need another node to be awake to answer.
+-- THE DROP BOX IS OPTIONAL FOR A RELEASE (measured 05/12): a cut spent eight minutes in collect on
+-- `git fetch oc-in` while the plan needed nothing from it. One predicate, used where the fetch fails, so a
+-- reader can answer "may this round go on without the incoming remote?" from one place and a row can ask it.
+function M.incoming_optional(options)
+  options = options or {}
+  return M.stops_by_gate(options) or options.release == true
+end
+
 function M.stops_by_gate(options)
   local boundary = options and options.until_step
   if not boundary then return false end
@@ -1400,7 +1408,10 @@ impl.collect = function(run, options)
   end
   local incoming = M.incoming()
   local tracked = tracking(incoming)
-  local fetched = git(run, repo, "fetch --quiet --prune " .. quote(incoming) .. " " .. quote("+refs/heads/*:refs/remotes/" .. tracked .. "/*"))
+  -- BOUNDED (measured 05/12): a cut sat in collect for eight minutes on this fetch while openclaw was slow.
+  -- 120 s is the walk: a landing that cannot read its drop box in two minutes is a node that is down, and
+  -- the message it gets says which command and which remote.
+  local fetched = git(run, repo, "fetch --quiet --prune " .. quote(incoming) .. " " .. quote("+refs/heads/*:refs/remotes/" .. tracked .. "/*"), 120)
   evidence(command_line("fetch", "git fetch --prune " .. incoming))
   evidence((fetched.stdout or "") .. (fetched.stderr or ""))
   -- A FETCH THAT FAILED IS NOT AN EMPTY DROP BOX. It used to be ignored, so an unreachable incoming (or one
@@ -1413,7 +1424,10 @@ impl.collect = function(run, options)
     -- refs this checkout already has are enough to ask the gate question. A refused refspec or a PATH is a
     -- different failure - it is a fact about the repository, not about a machine being down - and stays a
     -- refusal. The warning is in the evidence, so nothing is silent.
-    if M.remote_is_named(incoming) and M.stops_by_gate(options) then
+    -- A RELEASE LANDS NOTHING, so the drop box is not on its path at all (measured 05/12: a rehearsal spent
+    -- the fetch budget and the plan then ran anyway). An unreachable incoming is a warning for a release
+    -- exactly as it is for a round that stops at the gate; a refused refspec or a PATH stays a refusal.
+    if M.remote_is_named(incoming) and M.incoming_optional(options) then
       evidence("fetch: WARN " .. incoming .. " could not be fetched (" ..
         first_line(tostring(fetched.stderr ~= "" and fetched.stderr or fetched.stdout)) ..
         "); this round stops at " .. tostring(options.until_step) .. " so it goes on with the refs this checkout has\n")
