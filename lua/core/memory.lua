@@ -1206,6 +1206,25 @@ function M.presence_end(session_id)
   return true
 end
 
+-- THE END AN OPERATOR ASKED FOR, AND THE ONE A DEATH LEFT (U2, measured 05/12): `wa session end` writes a
+-- self_wake_pauses row kind='end'; a host that stops writes ended_at and no such row. A wake that finds the
+-- session ended and no operator end is a session coming back after its host restarted - it is live, and a
+-- lease that refused it as owner_ended was reading a death that was only a restart.
+function M.ended_by_operator(session_id)
+  if type(session_id) ~= "string" or session_id == "" then return false end
+  local ok, rows = pcall(query, "SELECT 1 AS held FROM self_wake_pauses WHERE session_id=? AND kind='end'", { session_id })
+  if not ok or type(rows) ~= "table" then return false end
+  return rows[1] ~= nil
+end
+
+-- <session_id> <self_wake> -> bool: THE ONE PLACE A WAKE MAY REOPEN A SESSION (U2, measured 05/12). A wake
+-- reopens a session its host died under; it never reopens one an operator ended by name, because that end is
+-- a decision and a restart is not.
+function M.reopen_after_wake(session_id, self_wake)
+  if self_wake and M.ended_by_operator(session_id) then return false end
+  return M.reopen_session(session_id)
+end
+
 function M.presence(session_id)
   if not presence_table() then return nil end
   add_column("session_presence", "lease", "TEXT NOT NULL DEFAULT ''")
