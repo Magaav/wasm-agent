@@ -4095,6 +4095,10 @@ function M:run_body(text, images)
     end
 
     local dispatch_ctx = { session_id = self.session_id, user_id = self.user, node_id = self.node,
+      -- THE WAKE WHOSE OWN TURN THIS IS (mission 02/12): the request's trace, the same list the transcript
+      -- marks. `selfloop.cancel` accepts a cancel for THIS row while its turn runs and refuses every other
+      -- dispatching wake; nothing else reads it.
+      self_wake = self.self_wake or nil,
       run_id = self.run_id, subagent = self.subagent, run_origin=self.run_origin, changes = self.changes, codemode_policy=self.codemode_policy,
       change_queue = self.change_queue,
       -- Item 1 (change/done-gate-trial): the gate state this run's tool calls may mark, so a
