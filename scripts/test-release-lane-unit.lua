@@ -79,7 +79,15 @@ ok(plan.xdg_runtime_dir ~= "" and plan.xdg_runtime_dir:sub(1, 1) == "/",
 ok(plan.dbus_address == "unix:path=" .. plan.xdg_runtime_dir .. "/bus",
   "DBUS_SESSION_BUS_ADDRESS is an ADDRESS, never a secret", plan.dbus_address)
 ok(type(plan.path) == "string" and contains(plan.path, gh_dir), "the plan carries the discovered PATH")
-if not plan.do_run then
+-- INSIDE THE LANE'S OWN UNIT (measured 05/12). The release gate runs this row from inside the cut's unit, so
+-- `do_run` is false for a reason that is not a defect: this process IS the unit. The two states are different
+-- questions - "this node cannot run a unit" and "this process is the unit" - and a row that cannot tell them
+-- apart fails every cut it is part of.
+local inside_unit = (host.getenv("WA_RELEASE_LANE_UNIT") or "") ~= ""
+if inside_unit then
+  ok(contains(tostring(plan.why_not), "already the release lane's unit"),
+    "inside the lane's own unit, the plan says so, by name", plan.why_not)
+elseif not plan.do_run then
   ok(contains(plan.why_not, "systemd-run") or contains(plan.why_not, "environment file") or contains(plan.why_not, "binary"),
     "when this node cannot run a unit, the plan says WHY, by name", plan.why_not)
 end
@@ -143,6 +151,8 @@ if plan.do_run then
   ok(contains(lines, "DBUS_SESSION_BUS_ADDRESS=" .. plan.dbus_address), "and the keyring addresses", lines)
   ok(not contains(lines, "19999") and not contains(lines, fake_token),
     "and it prints no value from the environment file, only its path", lines)
+elseif inside_unit then
+  ok(contains(lines, "IS the release lane's unit"), "inside the lane's unit, the dry run says so, in words", lines)
 else
   ok(contains(lines, "NOT the release lane's unit"), "the dry run says the cut is NOT in a lane unit, in words", lines)
 end
@@ -164,14 +174,22 @@ end
 captured = nil
 local entered = land.release_lane_enter({ "release", "cut", "--dry-run" })
 land.exec = saved
-ok(entered == 0 and captured and contains(captured.command, "--wait --pipe"),
-  "--dry-run asks its questions inside the unit, in the foreground, and returns its exit code", tostring(entered))
-ok(captured and contains(captured.command, "--dry-run") and contains(captured.command, "--in-lane"),
-  "the unit runs the same dry run, marked so it cannot start another", captured and captured.command)
-if tostring(plan.db or "") ~= "" then
-  ok(captured and contains(captured.command, "--db") and contains(captured.command, plan.db),
-    "and the child opens the SAME ledger (--db is read before the verb, so a Lua argv cannot carry it)",
-    captured and captured.command)
+if inside_unit then
+  -- INSIDE THE LANE'S UNIT THERE IS NO CHILD TO START (measured 05/12): the dry run asks its questions in THIS
+  -- process, which is exactly what the release gate runs. Asserting the spawn path here failed every cut that
+  -- ran this row, so the two states are asked differently - and the spawn stays asserted where it can happen.
+  ok(entered == nil and captured == nil,
+    "inside the lane's unit, --dry-run asks here and starts no second unit", tostring(entered))
+else
+  ok(entered == 0 and captured and contains(captured.command, "--wait --pipe"),
+    "--dry-run asks its questions inside the unit, in the foreground, and returns its exit code", tostring(entered))
+  ok(captured and contains(captured.command, "--dry-run") and contains(captured.command, "--in-lane"),
+    "the unit runs the same dry run, marked so it cannot start another", captured and captured.command)
+  if tostring(plan.db or "") ~= "" then
+    ok(captured and contains(captured.command, "--db") and contains(captured.command, plan.db),
+      "and the child opens the SAME ledger (--db is read before the verb, so a Lua argv cannot carry it)",
+      captured and captured.command)
+  end
 end
 -- The forwarding itself, on a plan that names one: the child is `wa --db <ledger> release cut ...`.
 local db_plan = {}
