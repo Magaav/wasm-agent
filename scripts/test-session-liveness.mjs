@@ -31,7 +31,7 @@ function check(name, condition, detail = '') {
 
 // A ledger with the node's own shape. `presence` is [pid, heartbeat_seconds_ago]; `withTable=false`
 // is a ledger written by an older binary, which has no presence table at all.
-function ledger(name, {ended = null, updated = null, presence = null, withTable = true} = {}) {
+function ledger(name, {ended = null, updated = null, presence = null, withTable = true, operatorEnd = false} = {}) {
   const file = path.join(WORK, `${name}.db`);
   const db = new DatabaseSync(file);
   db.exec('CREATE TABLE sessions(id TEXT PRIMARY KEY, started_at REAL, ended_at REAL, updated_at REAL);');
@@ -42,6 +42,10 @@ function ledger(name, {ended = null, updated = null, presence = null, withTable 
   if (presence) {
     db.prepare('INSERT INTO session_presence VALUES(?,?,?,?,?,?)')
       .run(SESSION, presence[0], 'boot-fixture', 'master', now() - 600, now() - presence[1]);
+  }
+  if (operatorEnd) {
+    db.exec("CREATE TABLE IF NOT EXISTS self_wake_pauses(session_id TEXT, owner TEXT, reason TEXT, paused_at REAL, kind TEXT NOT NULL DEFAULT 'pause');");
+    db.prepare("INSERT INTO self_wake_pauses(session_id, kind) VALUES(?, 'end')").run(SESSION);
   }
   db.close();
   return file;
@@ -83,11 +87,19 @@ const deadPid = spawnSync(process.execPath, ['-e', '0']).pid;
   check('and the refusal reports the presence age', error && /heartbeat is 400[01]s old/.test(error.message), error && error.message);
 }
 
-// ---- 4. no presence at all: the row is all there is, and it says died ----------------------------
+// ---- 4. an ended row is a DEATH or a DECISION, and only the decision refuses (05/12) -------------
+// Measured on this node: the operator restarted at 14:21, the session kept serving turns, ended_at stayed, and
+// the lane refused every proved branch as owner_ended - the work of a session that was visibly running. A
+// restart leaves no self_wake_pauses row; 'wa session end' leaves one, and that end is still a refusal.
 {
-  const file = ledger('no-presence-ended', {ended: now() - 30});
-  const error = refusal(() => owner(file));
-  check('an ended row with no process is refused', error && error.code === 'owner_ended', JSON.stringify(error));
+  const restarted = ledger('no-presence-restarted', {ended: now() - 30});
+  const answer = owner(restarted);
+  check('an ended row with no operator end is a session whose host restarted, and it is accepted',
+    answer.source === 'ledger-live-session', JSON.stringify(answer));
+  check('and the answer says which end it was', /no operator end/.test(String(answer.evidence && answer.evidence.ended_by)), JSON.stringify(answer.evidence));
+  const byOperator = ledger('no-presence-operator-end', {ended: now() - 30, operatorEnd: true});
+  const error = refusal(() => owner(byOperator));
+  check('an operator end with no process is refused', error && error.code === 'owner_ended', JSON.stringify(error));
   check('the refusal names the missing evidence', error && /no session_presence row/.test(error.message), error && error.message);
 }
 
