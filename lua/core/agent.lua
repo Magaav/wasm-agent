@@ -3396,7 +3396,10 @@ function M:run_body(text, images)
       -- heals: it is the provider refusing THIS request (usually its size), and waiting cannot turn a refusal
       -- into service. Counted per attempt; `provider` owns the verdict and the words.
       if not ok and provider.is_connection_lost(tostring(result)) then
-        if attempt_ms <= (tonumber(provider.INSTANT_REFUSAL_MS) or 0) then
+        -- ...and only a CLOSED connection counts: an outage (unreachable, DNS, a 502 from the vault) keeps the
+        -- patient policy, which is what scripts/test-network-outage-recovery.lua measures. See
+        -- `provider.is_instant_refusal`.
+        if attempt_ms <= (tonumber(provider.INSTANT_REFUSAL_MS) or 0) and provider.is_instant_refusal(tostring(result)) then
           instant_refusals = instant_refusals + 1
           local wall = provider.instant_refusal_wall(instant_refusals, context_tokens)
           if wall then ok, result = false, wall break end

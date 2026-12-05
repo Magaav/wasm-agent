@@ -1832,6 +1832,26 @@ local LINK_EVIDENCE = { "vault_upstream_unreachable", "gaierror", "temporary fai
 M.INSTANT_REFUSAL_MS = 250
 M.INSTANT_REFUSALS_TO_A_WALL = 3
 
+-- WHICH MILLISECOND FAILURE IS A REFUSAL, AND WHICH IS AN OUTAGE (the distinction this whole change turns on).
+-- An OUTAGE is a link that never carried the request: "network is unreachable", a DNS failure, a dial that
+-- times out, a vault answering 502 vault_upstream_unreachable because IT could not reach the provider. Those
+-- repeats are the very thing the patient policy exists for and they must keep waiting - measured by
+-- scripts/test-network-outage-recovery.lua, which drives a two-minute outage and requires the run to survive
+-- it (a first cut of this change ended that run, and the proof rung named those two rows: the branch's own).
+-- A REFUSAL is a connection that WAS established and then closed on us at once: "broken pipe", "connection
+-- reset by peer", an unexpected end of stream. The request reached something that read it and hung up, so
+-- waiting cannot help - that is the 7-16 ms `io: Broken pipe (os error 32)` measured on session 23e10898.
+local CLOSED_BY_PEER = { "broken pipe", "connection reset", "reset by peer", "unexpected end of stream",
+  "unexpected eof", "stream closed" }
+
+function M.is_instant_refusal(problem)
+  local text = tostring(problem or ""):lower()
+  for _, pattern in ipairs(CLOSED_BY_PEER) do
+    if text:find(pattern, 1, true) then return true end
+  end
+  return false
+end
+
 -- <consecutive instant refusals> [, <context tokens>] -> the named wall, or nil while it is still a wait.
 function M.instant_refusal_wall(count, context_tokens)
   local seen = tonumber(count) or 0
