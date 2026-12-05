@@ -24,6 +24,8 @@ factory/
   clone.sh             create/refresh the clone that services run from (--refresh is the units' ExecStartPre)
   units.sh             write the user units from that clone (dry by default, --apply to install)
   units-baseline.txt   the units still on a hand copy today, one reason each
+  release-tree.sh      make a tree ready to cut a release in: incoming remote, code-mode assets, git identity
+                       (dry by default, --apply; the release preflight names it when one is missing - 04/12)
 ```
 
 ## How it works now, and what this directory is

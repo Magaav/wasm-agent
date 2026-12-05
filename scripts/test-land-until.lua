@@ -43,6 +43,9 @@ R.start_vault()
       publishing = function() asked.publishing = true return { ready = true, why = "stub: gh is signed in" } end,
       channel = function() asked.channel = true return { ready = true, why = "stub: the musl toolchain is here" } end,
       ancestry = function() asked.ancestry = true return { ready = true, why = "stub: full history" } end,
+      incoming = function() asked.incoming = true return { ready = true, why = "stub: the incoming remote answers" } end,
+      assets = function() asked.assets = true return { ready = true, why = "stub: code-mode assets prepared" } end,
+      identity = function() asked.identity = true return { ready = true, why = "stub: git knows who commits" } end,
     }
     return asked
   end
@@ -181,6 +184,54 @@ R.start_vault()
     eq(#asked_targets, 2, "and it asks for the std of each target the channel publishes")
     contains(asked_targets[1], "x86_64-unknown-linux-musl", "the first is this machine's")
     contains(asked_targets[2], "aarch64-unknown-linux-musl", "the second is the other one the channel publishes")
+  end
+  -- THE RELEASE TREE (04/12): the three facts one cut stopped on in the runtime tree, each asked of M.repo() in the
+  -- first second and each refused with the tree's name and the factory command that fixes it.
+  eq(rows[6].name, "incoming", "the sixth row is the incoming remote collect fetches")
+  eq(rows[6].ready, true, "the fixture's tree has oc-in and it answers")
+  contains(rows[6].why, repo, "and the row names the tree it asked, not the caller's directory")
+  eq(rows[7].name, "assets", "the seventh row is the code-mode assets the gate builds with")
+  eq(rows[8].name, "identity", "the eighth row is the git identity ship commits with")
+  eq(rows[8].ready, true, "the fixture's tree has an identity")
+  contains(rows[8].why, "Land Fixture", "and the row says whose")
+  must("git -C " .. repo .. " remote rename oc-in oc-in-away", "hide the incoming remote")
+  do
+    local row = land.release_checks.incoming({})
+    eq(row.ready, false, "a tree with no oc-in is not ready")
+    eq(row.error, "release_incoming_not_ready", "refused by name")
+    contains(row.why, repo, "naming the tree that lacks it")
+    contains(row.next, "factory/release-tree.sh --apply --repo " .. repo, "with the one command that fixes it")
+  end
+  must("git -C " .. repo .. " remote rename oc-in-away oc-in", "restore the incoming remote")
+  do
+    local saved_probe = land.exec
+    land.exec = function(command, cwd, timeout)
+      if command:find("fast_binary_assets", 1, true) then return { code = 0, stdout = "no\n", stderr = "" } end
+      if command:find("GIT_AUTHOR_IDENT", 1, true) then return { code = 128, stdout = "", stderr = "Author identity unknown" } end
+      return saved_probe(command, cwd, timeout)
+    end
+    local assets, identity = land.release_checks.assets({}), land.release_checks.identity({})
+    local preflight, all = land.release_preflight({ signer = "local" })
+    land.exec = saved_probe
+    eq(assets.ready, false, "no prepared assets: not ready")
+    eq(assets.error, "release_assets_not_ready", "refused by name")
+    contains(assets.next, "factory/release-tree.sh --apply", "with the factory command")
+    eq(identity.ready, false, "no identity: not ready")
+    eq(identity.error, "release_identity_not_ready", "refused by name")
+    contains(identity.why, repo, "naming the tree")
+    eq(all, false, "and the whole preflight is not ready, before any build")
+    eq(preflight[8].ready, false, "its identity row says so too")
+  end
+  do
+    local saved_probe = land.exec
+    land.exec = function(command, cwd, timeout)
+      if command:find("fast_binary_assets", 1, true) then return { code = 0, stdout = "yes /x/codemode-assets/pi\n", stderr = "" } end
+      return saved_probe(command, cwd, timeout)
+    end
+    local assets = land.release_checks.assets({})
+    land.exec = saved_probe
+    eq(assets.ready, true, "prepared assets with a receipt: ready")
+    contains(assets.why, "/x/codemode-assets/pi", "naming where")
   end
 
   -- ------------------------------------------ case 48: a failed release leaves main alone and resumes by id
