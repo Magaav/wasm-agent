@@ -75,9 +75,16 @@ function policyFor(repoDir, files, branch, sha) {
   return {...verdict, present: true, hash, approved};
 }
 
+// A SUMMARY THAT OMITS THE STATE MANUFACTURES THEORIES (05/12): two requests sat in needs_review for half an
+// hour while this line showed them as queued at position 0 and 1, and the runner was blamed for not taking
+// them. The state IS the answer to "why is this not moving", so it is printed, with the one command that ends
+// the wait when there is one.
 function fmtRequest(db, row) {
   const ahead = position(db, row.id);
-  return `${String(row.id).padStart(4)}  prio=${row.prio}  ${row.branch}@${row.sha.slice(0, 12)}  ${row.mission || '-'}  position=${ahead}`;
+  const state = lastState(db, row.id) || 'queued';
+  const waits = state === 'needs_review' ? ' WAITING ON REVIEW: node scripts/queue.mjs approve <branch> <sha>'
+    : state === 'queued' ? ' (the lane takes it)' : '';
+  return `${String(row.id).padStart(4)}  prio=${row.prio}  ${row.branch}@${row.sha.slice(0, 12)}  ${row.mission || '-'}  ${state}${waits}  position=${ahead}`;
 }
 
 // A WAIT IS A CAP. `--wait <s>` polls the journal's transitions by id, and when the seconds run out it says
