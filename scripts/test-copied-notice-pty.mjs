@@ -42,6 +42,12 @@ const ANSWER = [
   FENCE,
 ].join('\n');
 
+const FILLER = 90;
+// THE SECOND RUN'S ANSWER: long enough that the chat is taller than the 30-row region, so the
+// scrollbar is drawn in the last column and the reader's request pins on row 0 - the state Victor's
+// screenshots of 03/12 were of. The first run keeps the short answer the fence press above needs.
+const LONG_ANSWER = [ANSWER, '', ...Array.from({length: FILLER}, (_, n) => `filler ${n}`)].join('\n');
+
 let round = 0;
 const server = http.createServer((req, res) => {
   const chunks = [];
@@ -50,7 +56,8 @@ const server = http.createServer((req, res) => {
     if (String(req.url || '').includes('completions') && req.method === 'POST') {
       res.writeHead(200, {'content-type': 'text/event-stream', 'cache-control': 'no-cache'});
       round += 1;
-      res.write('data: ' + JSON.stringify({id: 'n', choices: [{index: 0, delta: {role: 'assistant', content: ANSWER}, finish_reason: null}]}) + '\n\n');
+      const content = round === 1 ? ANSWER : LONG_ANSWER;
+      res.write('data: ' + JSON.stringify({id: 'n', choices: [{index: 0, delta: {role: 'assistant', content}, finish_reason: null}]}) + '\n\n');
       res.write('data: ' + JSON.stringify({id: 'n', choices: [{index: 0, delta: {}, finish_reason: 'stop'}]}) + '\n\n');
       res.end();
       return;
@@ -134,6 +141,121 @@ try {
   const covered = [0, 1, 2, 3].filter(at => after[at] !== before[at]);
   check('and the rows it covered are drawn back exactly as they were', covered.length === 0,
     covered.map(at => at + ' ' + JSON.stringify(before[at]) + ' -> ' + JSON.stringify(after[at])).join('; '));
+  // ---- THE PIN STOPS AT THE SCROLLBAR, AND THE BOX COVERS IT (Victor, 03/12) --------------------
+  //
+  // Two rules, on a real terminal:
+  //   1. the pinned request is chat content: its last CONTENT cell is the last content column and the
+  //      cell after it is the scrollbar's (the track), so nothing of the pin is drawn on the bar;
+  //   2. the box covers EVERYTHING on its rows - the scrollbar's column included - on every one of
+  //      its lines and at every scroll position: the bottom the reader starts at, a middle page, and
+  //      the very top. and when it goes the frame under it is the bytes it was.
+  //
+  // A second run, long in the request and in the answer, puts the chat in the state the screenshots
+  // were of: taller than the region, so the bar is drawn, with the request's turn above the viewport.
+  const COLS = 100;
+  const LAST = COLS - 1;
+  // The chat's region ends where the input box begins (the box and the footer are the copy's own -
+  // the draft is selected for it - so a comparison of "the chat" stops here; the pinned row above
+  // uses the same ROWS - 5).
+  const REGION_END = 30 - 5;
+  const BAR = ['\u2502', '\u2503', '\u2588'];   // the track, the thumb, the thumb under the pointer
+  const RULE = '\u2500';
+  const cell = (row, col) => [...(row || '')][col] ?? ' ';
+  const isBar = (row, col) => BAR.includes(cell(row, col));
+  const wordsRow = frame => frame.findIndex(r => /Copied 11 characters/.test(r));
+  // The frame the reader is looking at once it has stopped changing (a stream's last row can land
+  // while the row is still reading it; the box and the checks below are about a settled picture).
+  const settle = async () => {
+    let frame = null;
+    for (let attempt = 0; attempt < 80; attempt += 1) {
+      const now = screen();
+      if (frame && frame.join('\n') === now.join('\n')) return now;
+      frame = now;
+      await sleep(150);
+    }
+    return frame;
+  };
+  const page = bytes => tmux(['send-keys', '-t', SESSION, '-l', bytes]);
+  // The box over the frame, the four rules of the box's own rows, and the frame back afterwards.
+  const boxOver = async (label, before) => {
+    // A copy from the DRAFT: the same 11 characters every time, and the one way to raise the box at
+    // any scroll position (a transcript copy needs the fence's icon on screen, which it is not at the
+    // bottom of a long chat).
+    tmux(['send-keys', '-t', SESSION, 'C-a']);
+    tmux(['send-keys', '-t', SESSION, 'C-c']);
+    await waitFor(rows => rows.some(r => /Copied 11 characters/.test(r)), label + ': the box');
+    const during = screen();
+    const at = wordsRow(during);
+    check(label + ": the box takes the region's first four rows", at === 2,
+      'its words are on row ' + at + ': ' + JSON.stringify(during.slice(0, 4)));
+    check(label + ": not one of its four rows leaves the scrollbar's column to the bar",
+      [0, 1, 2, 3].every(row => !isBar(during[row], LAST)),
+      [0, 1, 2, 3].map(row => row + ' ends ' + JSON.stringify(cell(during[row], LAST))).join(', '));
+    check(label + ": its dividers run through the column, to the frame's last cell",
+      cell(during[0], LAST) === RULE && cell(during[3], LAST) === RULE,
+      JSON.stringify((during[0] || '').slice(-3)) + ' / ' + JSON.stringify((during[3] || '').slice(-3)));
+    check(label + ': and the row under it still ends in the track', isBar(during[4], LAST),
+      'it ends ' + JSON.stringify(cell(during[4], LAST)) + ': ' + JSON.stringify(during[4]));
+    // Nothing of the chat moved for it (the input box and the footer below the region are the copy's
+    // own - the draft is selected - so they are not part of this comparison).
+    check(label + ': and no chat row under the box moved',
+      during.slice(4, REGION_END).join('\n') === before.slice(4, REGION_END).join('\n'),
+      'before:\n' + before.slice(4, 8).join('\n') + '\nduring:\n' + during.slice(4, 8).join('\n'));
+    await waitFor(rows => !rows.some(r => /Copied 11 characters/.test(r)), label + ': the box to go');
+    const after = await settle();
+    check(label + ': and the frame comes back byte for byte',
+      after.slice(0, REGION_END).join('\n') === before.slice(0, REGION_END).join('\n'),
+      'before:\n' + before.slice(0, 4).join('\n') + '\nafter:\n' + after.slice(0, 4).join('\n'));
+  };
+
+  const LONG_REQUEST = 'tell me a long story about ' + 'the scrollbar and the box '.repeat(5);
+  tmux(['send-keys', '-t', SESSION, '-l', LONG_REQUEST]);
+  tmux(['send-keys', '-t', SESSION, 'Enter']);
+  await waitFor(rows => rows.some(r => r.includes('filler ' + (FILLER - 1))), 'the long answer');
+  tmux(['send-keys', '-t', SESSION, '-l', 'hello world']);   // the draft the copies copy
+  const longChat = await settle();
+  check('a chat taller than the region draws the scrollbar in the last column',
+    isBar(longChat[6], LAST) && isBar(longChat[10], LAST),
+    'row 6 ends ' + JSON.stringify(cell(longChat[6], LAST)) + ', row 10 ' + JSON.stringify(cell(longChat[10], LAST)));
+  check("and the reader's last request is pinned on the top row",
+    (longChat[0] || '').trimStart().startsWith('\u276f'), JSON.stringify(longChat[0]));
+  // RULE 1: the pin's own content stops at the last content column, and the column after it is the
+  // track. The request is longer than the frame, so the pin is cut and ends in the three literal
+  // dots (`PIN_MARK`): they are its last content cells, and the bar's glyph is the cell after them.
+  check("the pin's last content cell is the last content column, and the bar's column on its row is the track",
+    [...(longChat[0] || '')].length === COLS && cell(longChat[0], LAST - 1) === '.' && cell(longChat[0], LAST) === '\u2502',
+    JSON.stringify(longChat[0]) + ' (' + [...(longChat[0] || '')].length + ' cells, ' + JSON.stringify(cell(longChat[0], LAST - 2))
+      + JSON.stringify(cell(longChat[0], LAST - 1)) + JSON.stringify(cell(longChat[0], LAST)) + ')');
+
+  // THE BOTTOM: following the newest line, the position the reader is at after a run.
+  await boxOver('the bottom of the chat', longChat);
+
+  // A MIDDLE PAGE (one page is a third of the region): frozen, with output below it and the request
+  // still above the viewport, so the pin is up as well.
+  for (let n = 0; n < 3; n += 1) { page('\x1b[5~'); await sleep(150); }
+  const middle = await settle();
+  check('a middle page still pins the request on the top row',
+    (middle[0] || '').trimStart().startsWith('\u276f'), JSON.stringify(middle[0]));
+  await boxOver('the middle of the chat', middle);
+
+  // THE VERY TOP: page back until the frame cannot move any further - the view clamps at the chat's
+  // first row - which is also the one position with nothing above the viewport, so nothing is pinned.
+  let previous = null;
+  let stopped = false;
+  for (let n = 0; n < 40 && !stopped; n += 1) {
+    const now = await settle();
+    stopped = !!previous && previous.join('\n') === now.join('\n');
+    previous = now;
+    if (!stopped) { page('\x1b[5~'); await sleep(150); }
+  }
+  const top = await settle();
+  check('the very top of a long chat is reached', stopped, JSON.stringify(top.slice(0, 3)));
+  check('and nothing is pinned there: the last request is not on the top row',
+    !(top[0] || '').includes('tell me a long story'), JSON.stringify(top[0]));
+  await boxOver('the very top of the chat', top);
+  // Back to the newest output for whoever reads the screen next.
+  page('\x1b[6;5~');
+
 } catch (error) {
   console.error('\nFAIL test-copied-notice-pty: ' + (error && error.message ? error.message : error));
   status = 1;
