@@ -71,6 +71,15 @@ must("git -C " .. repo .. " worktree remove --force " .. c41, "clean the tree", 
 local no_tag, no_tag_why = land.release_paths({ id = "case41c", journal = { repo = repo, base = base_main } }, repo)
 eq(no_tag, nil, "with no released tag reachable there is no derived change set")
 contains(tostring(no_tag_why), "no released tag", "and the fallback says why", tostring(no_tag_why))
+-- ---------------------------------------------------------------- case 42: the drop box is optional for a release
+-- Measured 05/12: a cut spent eight minutes in collect on `git fetch oc-in` and the plan then needed nothing
+-- from it. A release lands nothing, so an unreachable drop box is a warning on its path, not a refusal.
+eq(land.incoming_optional({ release = true }), true,
+  "a release goes on when the incoming remote cannot be fetched - it lands nothing")
+eq(land.incoming_optional({ until_step = "gate" }), true,
+  "and so does a round that stops at the gate")
+eq(land.incoming_optional({ branches = { "change/x" } }), false,
+  "a landing that must merge does not: its base comes from the drop box")
 
 -- ---------------------------------------------------------------- case 18: one row inventory
 -- The planner and scripts/fast.sh ask the SAME function for the rows a narrowed run may execute; a planner
