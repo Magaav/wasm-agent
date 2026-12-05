@@ -1015,10 +1015,12 @@ function M.run(argv)
   -- continue the same thread - are drawn here as they land, so what the sentinel reports back reaches
   -- the reader in this terminal too. Only at the idle prompt (the same 2 s wake as the restart check)
   -- and only beyond what this CLI has already shown; its own turns are marked seen as they end.
-  local seen_seq, last_caught = 0, nil
+  -- ONE CURSOR (U1, 05/12): the view owns it (cliv_view.last_seq, advanced by mark_drawn) - this file used to
+  -- keep its own seen_seq beside it, so a row could be drawn by one and skipped by the other.
+  local last_caught = nil
   local function mark_seen()
     local ok, bounds = pcall(memory.session_message_bounds, agent.session_id)
-    seen_seq = ok and tonumber(bounds and bounds.last_seq) or seen_seq
+    if ok and bounds and bounds.last_seq then pcall(view.mark_drawn, view, bounds.last_seq) end
   end
   mark_seen()
   -- The facts of a turn this process is NOT running (a node wake): the CLI attaches by cursor and draws
@@ -1055,10 +1057,7 @@ function M.run(argv)
     if not (view.editor and view.stdout) then return end
     local ok, bounds = pcall(memory.session_message_bounds, agent.session_id)
     local last = ok and tonumber(bounds and bounds.last_seq) or 0
-    if last <= seen_seq then return end
-    local fetched, rows = pcall(memory.session_messages, agent.session_id, { all = true, after_seq = seen_seq })
-    seen_seq = last
-    if not fetched or type(rows) ~= "table" or #rows == 0 then return end
+    if last <= (tonumber(view.last_seq) or 0) then return end
     -- One header per burst: a wake lands as its prompt, then its reply a few seconds later.
     if host.now() - (last_caught or 0) > 60 then
       view:line(cli_view.paint("  \226\134\187 added to this session elsewhere (the node, a sentinel wake):", "dim", view.live))
@@ -1066,9 +1065,9 @@ function M.run(argv)
     last_caught = host.now()
     local hold = host.transcript_hold
     if hold then pcall(hold, true) end
-    -- `answer = true`: this is a TURN, not history (mission turn-survives-a-provider-stall, item 3) - the
-    -- same blocks a typed turn shows, not the Commentary topic a replayed transcript uses.
-    pcall(view.replay, view, rows, { rule = false, answer = true })
+    -- The tail asks the ledger for what is after the view's own cursor and draws it through the one renderer;
+    -- `answer = true` because this is a TURN, not history (mission turn-survives-a-provider-stall, item 3).
+    pcall(view.tail, view, agent.session_id)
     if hold then pcall(hold, false) end
   end
 

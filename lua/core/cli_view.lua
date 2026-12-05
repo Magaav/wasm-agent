@@ -3824,6 +3824,40 @@ end
 -- `rows` are `memory.session_messages` rows in seq order. Tool results were redacted before they
 -- were stored; user text and reasoning go through `redact` here, as the live printer does.
 -- Nothing is sent anywhere and nothing is written: this only draws.
+-- THE ONE WAY A VIEW LEARNS WHAT HAPPENED (U1, measured 05/12): a view drew two things and kept no record of
+-- either - the live turn's own events, and a bounded replay at open. A row written by ANOTHER process (a
+-- wake, a restart, a second window) was in the ledger and in no view, so three windows of one session showed
+-- three different transcripts, and each looked correct to itself.
+--
+-- One cursor ends it: `last_seq` names the newest row this view has drawn, every draw goes through
+-- METHODS:replay (the one renderer), and METHODS:tail asks the ledger for rows after it. A live turn advances
+-- the same cursor when its message is persisted (mark_drawn), so nothing is drawn twice and nothing is skipped.
+function METHODS:mark_drawn(seq)
+  seq = tonumber(seq)
+  if seq and seq > (tonumber(self.last_seq) or 0) then self.last_seq = seq end
+  return self.last_seq
+end
+
+-- <session_id> [opts] -> how many rows this call drew. `opts.limit` bounds one call (default 200), so a view that
+-- has never drawn does not replay a day-long thread in one frame.
+function METHODS:tail(session_id, opts)
+  opts = opts or {}
+  if type(session_id) ~= "string" or session_id == "" then return 0, "tail_requires_session" end
+  local memory = dofile("lua/core/memory.lua")
+  local after = tonumber(self.last_seq) or 0
+  local rows = memory.session_messages(session_id, { after_seq = after, limit = tonumber(opts.limit) or 200 }) or {}
+  if #rows == 0 then return 0 end
+  local ok, problem = pcall(self.replay, self, rows, { rule = false, answer = true })
+  if not ok then return 0, tostring(problem) end
+  local newest = after
+  for _, row in ipairs(rows) do
+    local seq = tonumber(row.seq)
+    if seq and seq > newest then newest = seq end
+  end
+  self:mark_drawn(newest)
+  return #rows
+end
+
 function METHODS:replay(rows, opts)
   -- ONE RENDERER (Victor 27/11, restart-redraws-with-the-current-tui). A stored transcript is drawn by
   -- FEEDING THE SAME EVENTS a live turn emits - reasoning as thinking, commentary as commentary, a tool
@@ -3997,5 +4031,7 @@ for _, name in ipairs(FRAMED) do
     return table.unpack(results, 1, results.n)
   end
 end
+
+M.methods = METHODS
 
 return M
