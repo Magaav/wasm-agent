@@ -156,6 +156,13 @@ run_case() {
   if grep -q 'cannot deploy from a turn running on the node' "$OUT"; then
     skip_all "the deploy's turn guard refused first (this row is running in a node turn)"
   fi
+  # THE SAME GUARD, ITS OTHER ANSWER (04/12). Under a wa CLI session, with no sentinel supervising this scratch
+  # install, deploy.sh refuses as a CLI turn before it reaches the release lookup this row judges. Measured: red in
+  # every proof a session started, `pass` in health's run of the same commit (1eb447cea) - so a branch whose diff
+  # never reaches this row was charged for it. The row says it could not judge here; health is where it is judged.
+  if grep -q 'deploying from a CLI turn needs a sentinel supervising the node' "$OUT"; then
+    skip_all "the deploy's turn guard refused first (this row is running under a wa CLI session, and no sentinel supervises the scratch install)"
+  fi
   DEPLOY_RC=$rc
 }
 said() { grep -qF -- "$1" "$OUT" && echo 1 || echo 0; }
