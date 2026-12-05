@@ -557,7 +557,26 @@ export function resolveOwner({owner, ledger, ownerMaxAge = 900, env = process.en
       return {id: owner, source: 'live-process', evidence: {ledger: ledgerPath, pid: Number(presence.pid),
         boot: presence.boot || '', heartbeat_seconds_ago: heartbeat_age, role: presence.role || ''}};
     }
+    // A SESSION SERVING TURNS IS LIVE BETWEEN THEM (05/12). Presence beats once per turn, so a session whose
+    // turns are minutes apart looks dead to a check that lands in the gap - and the lane refused the work of a
+    // session that was visibly running: owner_ended, on an ended_at a RESTART had written. The comment above
+    // already says liveness is a process, never a row's ended_at; this is that sentence with the one exception
+    // that is a decision: 'wa session end' leaves a self_wake_pauses row (kind='end'), a restart leaves none.
     if (session.ended_at !== null && session.ended_at !== undefined) {
+      const operatorEnd = (() => {
+        try { return Boolean(db.prepare("SELECT 1 AS held FROM self_wake_pauses WHERE session_id=? AND kind='end'").get(owner)); }
+        catch { return false; }
+      })();
+      const quiet = Math.max(0, now() - Math.floor(Number(session.updated_at || session.started_at || 0)));
+      // ONLY WHEN NO PRESENCE ROW EXISTS DOES THE LEDGER SPEAK FOR A SESSION (measured 05/12, and case 2 of
+      // scripts/test-session-liveness.mjs holds the other half): a presence row naming a dead pid is evidence
+      // the serving process went away, and that stays a refusal. A session with NO row at all is one whose
+      // writer never ran - a turn served by a process that does not claim presence - and there the ledger's
+      // own activity is the only evidence left, which is what this asks.
+      if (!presence && !operatorEnd && quiet <= ownerMaxAge) {
+        return {id: owner, source: 'ledger-live-session', evidence: {ledger: ledgerPath, ended_at: session.ended_at,
+          ended_by: 'no operator end, so this is a restart', active_seconds_ago: quiet}};
+      }
       const why = presence
         ? `its last heartbeat was ${heartbeat_age}s ago from pid ${presence.pid}, which is not alive`
         : 'no session_presence row names a running process';
