@@ -45,7 +45,7 @@ M.ACTING = {
     "       wa factory health [--repo <checkout>]   the full suite on the newest main, beside the train;",
     "  a row a landing turned red is confirmed alone, bisected, and that landing reverted through the queue",
     "       wa factory measure [--repo <checkout>]   time a fresh install and an update from the public channel",
-    "       wa factory artifact [--repo <checkout>]  build and sign the newest health-green commit (release environment)" } },
+    "       wa release cut --commit <sha>            the one release path: cut a release of a commit health judged green" } },
   { verb = "release", lines = {
     "usage: wa release cut [--commit <sha>] [--dry-run] [--in-lane] [--run <id>] [--resume] [--until <step>] [--no-deploy] [--signer local|<node>]",
     "  it starts itself in the release lane's own unit (EnvironmentFile ~/.wasm-agent/lane/release.env, the lane's",

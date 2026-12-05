@@ -26,8 +26,6 @@ health	scripts/factory-health.sh	flock -n 9	<git dir>/wa-factory/health.lock	fac
 health	scripts/factory-health.sh	flock -w "${WA_HEALTH_WAIT	<git dir>/wa-factory/health.lock	the one waiting health run	7200	single-run: health only
 health-wait	scripts/factory-health.sh	flock -n 8	<git dir>/wa-factory/health.wait	the one waiting health run	-	single-run: -n
 health-wait	scripts/factory-health.sh	flock -u 8	<git dir>/wa-factory/health.wait	the one waiting health run	-	single-run: -n
-artifact	scripts/factory-artifact.sh	artifact.lock	<git dir>/wa-factory/artifact.lock	release artifact build	3600	single-run: -n
-release-lane	factory/release-lane.sh	release-lane.lock	<items>/release-lane.lock	release lane	3600	single-run: -n
 snapshot	factory/reboot-snapshot.sh	.snapshot.lock	<out>/.snapshot.lock	reboot snapshot	60	single-run: -n
 main-binary	factory/lib/main-binary.sh	.build.lock	<target>/.build.lock	health build of main	1800	single-run: -n
 main-binary	factory/lib/main-binary.sh	flock -n 8	<target>/.build.lock	health build of main	1800	single-run: -n

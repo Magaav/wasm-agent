@@ -156,8 +156,24 @@ async function leaseIdle() {
   check('a free lease with a ship waiting says how long it has idled', /lease idle \d+ s while [1-9]\d* wait \(lease or off-lease\)/.test(st), st);
 }
 
+// ---- a canonical checkout that is only BEHIND origin/main is not diverged (04/12) -------------------------------
+function behindIsNotDiverged() {
+  const base = git(CANONICAL, 'rev-parse', 'HEAD').trim();
+  fs.writeFileSync(path.join(CANONICAL, 'docs', 'moved-by-another-lander.md'), '# main moved\n');
+  git(CANONICAL, 'add', '-A');
+  git(CANONICAL, 'commit', '-q', '-m', 'another lander: main moves');
+  git(CANONICAL, 'push', '-q', 'origin', 'HEAD:refs/heads/main');
+  git(CANONICAL, 'reset', '-q', '--hard', base);
+  git(CANONICAL, 'fetch', '-q', 'origin');
+  const recovery = qJson(['status']).recovery;
+  check('a canonical checkout only BEHIND origin/main is not diverged: nothing to recover, the lander fast-forwards it',
+    !recovery || recovery.action === 'none', JSON.stringify(recovery));
+  git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+}
+
 await fx.run(async () => {
   fixture();
+  behindIsNotDiverged();
   deadMergeRecovery();
   await holderBound();
   await boundUnderLoad();

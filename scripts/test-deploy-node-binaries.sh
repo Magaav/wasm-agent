@@ -76,8 +76,8 @@ contains() { # <text> <needle> <what>
 COMMIT=1111111111111111111111111111111111111111
 OTHER=2222222222222222222222222222222222222222
 SHORT="${COMMIT:0:12}"
-X64=x86_64-unknown-linux-gnu
-ARM=aarch64-unknown-linux-gnu
+X64=x86_64-unknown-linux-musl   # one static row per architecture (04/12)
+ARM=aarch64-unknown-linux-musl
 
 # A 21-byte "ELF for <machine>": the four magic bytes, e_type, and the machine byte at offset 18. That is
 # what wa_node_binary_shape reads, and it is the whole of the machine check.

@@ -184,7 +184,7 @@ rm -f "$items/health.stuck"
 #                             "main red: <row> since <sha>", top of wa factory status, nothing else worked until it clears;
 #                             green at the previous tip: the landing that broke it is bisected and reverted;
 #   could not be run alone -> STUCK too: a verdict nobody could reach is never green, and never red.
-# GREEN = no red row left that is not flaky: then the release lane is asked for this tip's artifact.
+# GREEN = no red row left that is not flaky: then this tip is recorded as one a release may be cut from (wa release cut --commit).
 request_green() { # why
   [ -f "$here/scripts/factory-artifact.sh" ] || return 0
   phases

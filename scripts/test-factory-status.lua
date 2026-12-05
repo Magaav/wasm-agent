@@ -170,8 +170,9 @@ check(art3.published == nil and art3.uninstallable.sha == 'eeeeeeeeeeeeeeee', 'a
 report.artifacts = art
 local art_cmd
 factory.run = function(command) art_cmd = command; return { code = 0, stdout = 'started', stderr = '' } end
-check(factory.artifact('/repo') == 0 and art_cmd:find("setsid -f bash '/repo/scripts/factory-artifact.sh' --repo '/repo' build", 1, true),
-  'wa factory artifact starts the release lane build detached')
+-- ONE RELEASE PATH (04/12): the verb used to start a second builder; it starts nothing and refuses by name.
+check(factory.artifact == nil and factory.cli({ 'factory', 'artifact' }) == 2 and art_cmd == nil,
+  'wa factory artifact starts nothing: a release is cut on command, by wa release cut')
 
 -- The live store's longest write hold in 24 h (wa-always-opens): an old row is ignored, the longest wins.
 local longest = factory.store_locks(table.concat({

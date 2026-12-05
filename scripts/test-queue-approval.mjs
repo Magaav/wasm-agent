@@ -14,6 +14,21 @@ import {execFileSync} from 'node:child_process';
 import {openJournal, submit, transition, verdict, lastState, approvalFor, awaitingReview, nextRunnable} from './lib/queue/journal.mjs';
 import {reviewLane, reviewTokenPath} from './lib/queue/lane.mjs';
 import {policyHash, policyPath} from './lib/queue/policy.mjs';
+import {LANE_MARKERS} from './lib/lane-guard.mjs';
+import {detachUnderWaCli} from './lib/landing-queue-fixture.mjs';
+
+// THE ROW IS THE OPERATOR (04/12): approve refuses a spawned session, and this row drives the real CLI. Run from
+// inside a session it detaches once, the way the landing-queue rows do, and it hands the CLI an environment with no
+// worker marker - the cases that TEST a marker set it per call, which wins.
+await detachUnderWaCli(import.meta.url);
+// A detached run owes the process that started it a verdict (lib/landing-queue-fixture.mjs waits for this file): the
+// exit code, written on the way out. Without it a red run looked like a hang, and a green one waited its whole cap.
+process.on('exit', (code) => {
+  const status = process.env.WA_LANE_TEST_STATUS;
+  if (status) { try { fs.writeFileSync(status, String(code)); } catch { /* the waiting process names a missing verdict */ } }
+});
+const operatorEnv = {...process.env};
+for (const marker of [...LANE_MARKERS, 'WASM_AGENT_IN_TURN', 'WASM_AGENT_PROVENANCE']) delete operatorEnv[marker];
 
 let checks = 0;
 const fail = (message) => { console.error(`FAIL test-queue-approval: ${message}`); process.exit(1); };
@@ -85,7 +100,7 @@ eq(approvalFor(db, {branch: 'change/deploy-touch', sha: 'a'.repeat(40), policyHa
 const run = (args, extraEnv = {}) => {
   try {
     const out = execFileSync(process.execPath, [path.join(repo, 'scripts', 'queue.mjs'), ...args],
-      {encoding: 'utf8', env: {...process.env, HOME: home, WASM_AGENT_HOME: home, TMPDIR: work, ...extraEnv}});
+      {encoding: 'utf8', env: {...operatorEnv, HOME: home, WASM_AGENT_HOME: home, TMPDIR: work, ...extraEnv}});
     return {code: 0, out};
   } catch (error) {
     return {code: error.status ?? 1, out: `${error.stdout ?? ''}${error.stderr ?? ''}`};
@@ -114,12 +129,31 @@ const refused = run(['approve', 'change/deploy-touch', 'a'.repeat(40), '--repo',
 eq(refused.code, 6, 'approve without the token exits 6');
 ok(/no review token at/.test(refused.out), `and says where it looked (${refused.out.trim()})`);
 
+// A SPAWNED SESSION CANNOT APPROVE (Victor, 04/12): a subagent task and a turn somebody else runs are refused by
+// name before anything is read, even for a triple that already has its mark, and no new mark is written.
+for (const [name, marked] of [['a subagent task', {WASM_AGENT_PROVENANCE: 'child'}], ['a turn in flight', {WASM_AGENT_IN_TURN: '1'}], ['a factory worker', {WA_MISSION: 'm'}]]) {
+  const spawnedTry = run(['approve', 'change/deploy-touch', other, '--repo', repo], marked);
+  eq(spawnedTry.code, 6, `approve from ${name} exits 6`);
+  ok(/a spawned session cannot approve/.test(spawnedTry.out), `and says why (${spawnedTry.out.trim()})`);
+}
+eq(approvalFor(db, {branch: 'change/deploy-touch', sha: other, policyHash: hash}), null, 'and no spawned session wrote a mark');
+
 // A sha that needs no review cannot be approved "just in case".
 const plain = submit(db, {branch: 'change/docs-only', sha: 'c'.repeat(40), mission: 'm', files: ['docs/HOST.md']});
 const needless = run(['approve', 'change/docs-only', 'c'.repeat(40), '--repo', repo]);
 eq(needless.code, 3, 'approving a landing that touches no reviewed path is refused');
 ok(/anything to approve|nothing to approve/.test(needless.out), `with a reason (${needless.out.trim()})`);
 eq(approvalFor(db, {branch: 'change/docs-only', sha: 'c'.repeat(40), policyHash: hash}), null, 'and writes no mark');
+
+// THE SIZE GATE HAS A WAY OUT (04/12). lane-owner.mjs parks a diff over its line limit at needs_review whatever paths
+// it touches. The same request, once it IS waiting on a person, can be approved - before, the refusal above was the
+// only answer and a proven 429-line branch (#8) waited on a review nobody had a command for.
+transition(db, plain.id, 'needs_review', 'policy_refused', '429 changed lines > 400: a person reads a diff this size');
+eq(nextRunnable(db) && nextRunnable(db).id === plain.id, false, 'a request parked for its size is not runnable');
+const sized = run(['approve', 'change/docs-only', 'c'.repeat(40), '--repo', repo]);
+eq(sized.code, 0, `a request parked for its size can be approved (${sized.out.trim()})`);
+eq(lastState(db, plain.id), 'queued', 'and it is queued again');
+ok(approvalFor(db, {branch: 'change/docs-only', sha: 'c'.repeat(40), policyHash: hash}) !== null, 'with its mark written');
 
 verdict(db, plain.id, {verdict: 'landed', mainSha: 'd'.repeat(40)});
 db.close();

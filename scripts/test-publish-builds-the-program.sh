@@ -91,7 +91,21 @@ case "$out" in
   *) bad "the payload was written without wa-term: $(ls "$WORK/out" 2>/dev/null | tr '\n' ' ')" ;;
 esac
 
-# 4. THE ZIG THE NODE'S BUILD RECORD NAMES (29/11: a landing's publish refused zig_missing on a node whose
+# 5. THE MANIFEST CLAIMS THE FLOOR ITS BYTES HAVE (04/12, one build per architecture). The gnu build above keeps
+#    the pin it was linked for; a release of musl targets only says `none`, because a static binary needs no glibc
+#    and a manifest that says 2.31 for it names a requirement the bytes do not have.
+floor_of() { cat "$1"/*.manifest 2>/dev/null | grep '^glibc_floor=' | head -1; }
+[ "$(floor_of "$WORK/out")" = "glibc_floor=2.31" ] && pass "a gnu release's manifest keeps the glibc pin (2.31)" \
+  || bad "the gnu release's manifest says '$(floor_of "$WORK/out")', not glibc_floor=2.31"
+out="$(CARGO_LOG="$WORK/musl.log" STUB_TARGET_DIR="$WORK/target-musl" PATH="$WORK/bin:$PATH" \
+    ALLOW_UNPUSHED_COMMIT=1 ALLOW_UNPUSHED_REASON="test-publish-builds-the-program: stub tools and fixture bytes, installed nowhere" \
+    WA_CODEMODE_ALLOW_EMPTY=1 \
+    bash "$PUBLISH" --repo "$ROOT" --local --target aarch64-unknown-linux-musl \
+      --out "$WORK/out-musl" --target-dir "$WORK/target-musl" 2>&1)"
+[ "$(floor_of "$WORK/out-musl")" = "glibc_floor=none" ] && pass "a musl-only release's manifest says glibc_floor=none" \
+  || bad "the musl-only release's manifest says '$(floor_of "$WORK/out-musl")', not glibc_floor=none: $(printf '%s' "$out" | tail -2 | tr '\n' ' ')"
+
+# 6. THE ZIG THE NODE'S BUILD RECORD NAMES (29/11: a landing's publish refused zig_missing on a node whose
 #    <home>/.wasm-agent/build.env named WA_BUILD_ZIG). No zig on PATH, none in the caller's env: the record's.
 mkdir -p "$WORK/rec-home/.wasm-agent" "$WORK/rec-tool" "$WORK/nozig-bin"
 printf '#!/bin/sh\nexit 0\n' > "$WORK/rec-tool/zig"; chmod 0755 "$WORK/rec-tool/zig"
@@ -112,5 +126,5 @@ else
 fi
 
 rm -rf "$WORK"
-if [ "$fails" -eq 0 ]; then echo "PASS test-publish-builds-the-program (7 checks)"; exit 0; fi
+if [ "$fails" -eq 0 ]; then echo "PASS test-publish-builds-the-program (9 checks)"; exit 0; fi
 echo "FAIL test-publish-builds-the-program ($fails check(s) failed)"; exit 1

@@ -616,6 +616,11 @@ export function recoverUnpushed({canonical, db, apply = true, say = () => {}}) {
   const upstream = resolveCommit(canonical, 'origin/main');
   if (!head || !upstream || head === upstream) return {action: 'none'};
   if (git(canonical, ['merge-base', '--is-ancestor', upstream, head]).status !== 0) {
+    // ONLY BEHIND IS NOT DIVERGED (04/12): a checkout that origin/main already contains has nothing of its own to
+    // recover - another lander (or a release's channel commit) moved main, and the lander fast-forwards it under its
+    // lease. Measured 04/12: HEAD 15bb4b160acc, one commit behind origin/main 3beda0e140a1, was refused as diverged and
+    // the lane stopped on a proven request (#4).
+    if (git(canonical, ['merge-base', '--is-ancestor', head, upstream]).status === 0) return {action: 'none'};
     return {action: 'refused', code: 'diverged', head, upstream,
       reason: `HEAD ${head.slice(0, 12)} and origin/main ${upstream.slice(0, 12)} have diverged`};
   }

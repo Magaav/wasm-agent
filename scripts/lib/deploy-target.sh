@@ -2,7 +2,7 @@
 # DEPLOY DEPLOYS A PROVEN ARTIFACT (Fable 30/11, the deploy lane's first rule): a commit is deployable when it is on
 # origin/main and a release that installs it BY DOWNLOAD exists. Two places can say so:
 #   * the factory's own record, <git common dir>/wa-factory/artifacts.tsv: a built|covered row for that sha whose
-#     verdict reads "installable by download: yes" (the release lane writes it, factory-artifact.sh);
+#     verdict reads "installable by download: yes" (the release lane wrote it until 04/12; a cut does not write it yet, so a new release is found by the network check);
 #   * the network, for a node with no factory: scripts/check-release-complete.sh <sha>, exit 0 = every asset answers.
 # WA_DEPLOY_PROVEN_CHECK names another command for the second (a test's stub); it gets <repo> <sha> and answers by
 # exit status. Unknown is never proven.

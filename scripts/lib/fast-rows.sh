@@ -171,6 +171,7 @@ wa_fast_core_checks() {
 # typed. An answer the token cannot get makes the group RUN.
 wa_fast_check_map() {
   cat <<'MAP'
+release-tree|factory/release-tree.sh factory/test-release-tree.sh|The release tree's precondition command and its own test: a change to either runs that test and nothing else, the factory's x.sh -> test-x.sh rule.
 landing-queue queue-journal queue-submit queue-policy queue-approval queue-resume queue-order queue-door queue-rework queue-pin sqlite-lease lander-fast-forwards-behind|@landing-paths|The landing door and the queue behind it: the journal a submit writes, the policy that decides, the approval bound to (branch, sha, policy), the resume and the order of a crashed run, the door every caller knows, the rework a rejection carries, the sha the queue pins, the lease a lander takes, and the canonical checkout that is carried forward instead of called diverged. THE PATHS ARE THE QUEUE'S OWN (@landing-paths, `scripts/landing-queue.mjs landing-paths`: QUEUE_CODE, QUEUE_CODE_EXTRA and every file TRAIN_ALONE covers), plus what those import and what they and these checks SPAWN - one owner, so a path the queue starts to own reaches these checks without an edit here, and a why line names no path (a listed path drifts, and a mention of one reads as a use of it)
 vault-mcp-route|vault/wa_vault.py|The vault's mcp entries: the door, the /mcp route and the admin delete all live in the vault's one file, and a change anywhere in it can move a token, so the row answers to the whole file (and to its own script)
 MAP
@@ -576,7 +577,7 @@ wa_fast_reach_through_carriers() {
       # i.e. the whole suite for a path the tables had just mapped (measured: scripts/lib/deploy-gate.mjs, whose
       # only mention here is the check map, answered `*`).
       carriers=$(git grep -nF -- "$p" -- 'scripts/*' 'verify/*' 'factory/*' 2>/dev/null \
-        | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(#|--|//|\*)' | cut -d: -f1 | sort -u | grep -vE '^scripts/test-' \
+        | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(#|--|//|\*)' | cut -d: -f1 | sort -u | grep -vE '^(scripts|factory)/test-' \
         | grep -vxF -- "$path" | grep -vxF -- scripts/lib/fast-rows.sh || true)
       for c in $carriers; do
         case "$seen_c" in *" $c "*) continue ;; esac
@@ -610,7 +611,7 @@ wa_fast_required_rows() {
   # every test file this fast path does NOT run as a Lua row: a .sh or .mjs row, a row the ledger excludes, and
   # the reason a path can still be accounted for without a Lua row to request (see the branch below).
   other_tests=""
-  for f in scripts/test-*; do
+  for f in scripts/test-* factory/test-*; do
     [ -f "$f" ] || continue
     grep -qxF -- "$f" <<< "$candidates" || other_tests="$other_tests $f"
   done
@@ -671,7 +672,7 @@ wa_fast_required_rows() {
           printf 'skip\t%s\tno such row in this tree (%s)\n' "$one" "$why"
         fi
       done <<< "$rows_out"
-    elif case "$path" in scripts/test-*) true ;; *) false ;; esac; then
+    elif case "$path" in scripts/test-*|factory/test-*) true ;; *) false ;; esac; then
       # A TEST FILE THIS RUNNER DOES NOT RUN AS A LUA ROW: a changed .mjs or .sh row, or a .lua row in
       # scripts/fast-path.exclude. The whole suite would not run it either - a .sh row wired as a check in
       # scripts/fast.sh already runs here (every check that has no rule yet runs on every narrowed run, and a
