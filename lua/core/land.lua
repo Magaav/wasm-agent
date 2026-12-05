@@ -3655,6 +3655,47 @@ end
 -- artifacts: build the release set for the landed commit and verify it HERE - payloads, manifest and
 -- SHA256SUMS - with the signature DEFERRED (`WA_RELEASE_SIGN_DEFER=1`: the publisher is told that the signer
 -- is another host, and it will neither sign nor publish an unsigned set).
+-- WHO BUILT IT AND WHO SIGNED IT (F2, measured 05/12): a release recorded the artifact's hashes and
+-- nothing about the hands, so "which node cut this, which node signed it" could only be rebuilt by hand from
+-- four logs. One row per commit and kind, REPLACED on a resume, never appended twice.
+local FACT_COLUMNS = {
+  built = { "commit", "manifest", "manifest_sha256", "lua_inputs", "node", "user", "at" },
+  signed = { "commit", "signer", "key_id", "node", "user", "at" },
+}
+
+function M.record_fact(run, kind, fields)
+  local columns = FACT_COLUMNS[kind]
+  if not columns then return nil, "unknown_fact" end
+  local commit = tostring((fields or {}).commit or "")
+  if commit == "" then return nil, "fact_requires_commit" end
+  local path = M.run_dir(run.id) .. "/" .. kind .. ".tsv"
+  local rows, kept = {}, {}
+  for line in tostring(read(path) or ""):gmatch("[^\r\n]+") do
+    local first = tostring(line:match("^([^\t]*)"))
+    -- The row for THIS commit is dropped, not kept: a resumed run writes its own row again, and keeping the old
+    -- one beside it is exactly the duplicate this function exists to prevent (found by its own row, 05/12).
+    if first ~= "" and first ~= "commit" and first ~= commit and not kept[first] then
+      kept[first] = true
+      rows[#rows + 1] = line
+    end
+  end
+  local cells = {}
+  for i, name in ipairs(columns) do cells[i] = tostring(fields[name] or "") end
+  rows[#rows + 1] = table.concat(cells, "\t")
+  write(path, table.concat(columns, "\t") .. "\n" .. table.concat(rows, "\n") .. "\n")
+  local answer = { path = path }
+  for _, name in ipairs(columns) do answer[name] = fields[name] end
+  if run.journal then run.journal[kind] = answer end
+  return answer
+end
+
+-- <run> -> { node, user }: the hands, named. A node with no hostname says so rather than answering empty.
+function M.who()
+  local user = trim((host.getenv and host.getenv("USER")) or "")
+  local node = first_line(tostring((M.exec("hostname", "", 20) or {}).stdout or ""))
+  return { node = node ~= "" and node or "unknown", user = user ~= "" and user or "unknown" }
+end
+
 impl.artifacts = function(run, options)
   local evidence = sink(run, "artifacts")
   local tree, sha = run.tree, run.journal.tree_commit
@@ -3705,6 +3746,14 @@ impl.artifacts = function(run, options)
   if source ~= sha then
     return false, { error = "artifacts_wrong_commit",
       observed = "the manifest names source_commit " .. tostring(source) .. ", the landed tip is " .. sha }
+  end
+  do
+    local hands = M.who()
+    local sum = first_line(tostring((M.exec("sha256sum " .. quote(manifest), "", 60) or {}).stdout or "")):match("^(%x+)") or ""
+    M.record_fact(run, "built", { commit = sha, manifest = tostring(manifest):match("[^/]+$") or manifest,
+      manifest_sha256 = sum, lua_inputs = tostring(text):match("lua_inputs=(%x+)") or "",
+      node = hands.node, user = hands.user, at = now() })
+    evidence(string.format("built: %s cut on %s by %s (manifest %s)\n", sha:sub(1, 12), hands.node, hands.user, tostring(sum):sub(1, 12)))
   end
   -- A target row is `<triple> <sha> <bytes> <sha> <bytes>`; everything else in the manifest is `key=value` or a
   -- comment. The triple itself is not parsed by shape (a target triple is not a version number):
@@ -3870,6 +3919,11 @@ impl.sign = function(run, options)
   artifacts.signed = true
   artifacts.signer = signer.kind == "local" and "local" or tostring(signer.node)
   artifacts.key_id = key_id
+  do
+    local hands = M.who()
+    M.record_fact(run, "signed", { commit = sha, signer = signer.kind == "local" and "local" or tostring(signer.node),
+      key_id = tostring(key_id or ""), node = hands.node, user = hands.user, at = now() })
+  end
   return true, { detail = string.format("signed on %s (key %s)",
     signer.kind == "local" and "this node" or tostring(signer.node), tostring(key_id)) }
 end

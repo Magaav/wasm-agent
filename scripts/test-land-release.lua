@@ -22,6 +22,28 @@ local SOLO_RING, standard_checks = R.SOLO_RING, R.standard_checks
 R.start_vault()
 
 local function release_cases()
+-- ---------------------------------------------------------------- case 43: F2 - who made it is recorded
+-- Measured 05/12: the release run recorded hashes and nothing about the hands, so "which node cut this,
+-- which node signed it" was answered by reading four logs. The fact rows are written once per commit and
+-- REPLACED on a resume: a resumed cut must not grow a second row for the release it already built.
+local facts_run = { id = "case43", journal = {} }
+local facts_dir = land.run_dir(facts_run.id)
+must("mkdir -p " .. facts_dir, "the run own directory", tree_root)
+local first = land.record_fact(facts_run, "built", { commit = "abc123", manifest = "node-abc123.manifest", manifest_sha256 = "f00d", node = "avell", user = "victor", at = "2026-12-05T15:00:00Z" })
+eq(first and first.path, facts_dir .. "/built.tsv", "a cut records the build in its own run directory")
+contains(read_file(facts_dir .. "/built.tsv"), "manifest_sha256", "with a named header", "")
+contains(read_file(facts_dir .. "/built.tsv"), "abc123", "and the commit it built", "")
+eq(tostring(facts_run.journal.built and facts_run.journal.built.manifest_sha256), "f00d", "and the journal carries it")
+land.record_fact(facts_run, "built", { commit = "abc123", manifest = "node-abc123.manifest", manifest_sha256 = "beef", node = "avell", user = "victor", at = "2026-12-05T15:01:00Z" })
+local facts_text = read_file(facts_dir .. "/built.tsv")
+local rows_for_commit = 0
+for line in facts_text:gmatch("[^\r\n]+") do if line:match("^abc123\t") then rows_for_commit = rows_for_commit + 1 end end
+eq(rows_for_commit, 1, "a resume REPLACES its own row instead of adding a second")
+contains(facts_text, "beef", "leaving the newer hash in its place", "")
+land.record_fact(facts_run, "signed", { commit = "abc123", signer = "laptop", key_id = "k1", node = "avell", user = "victor", at = "2026-12-05T15:02:00Z" })
+contains(read_file(facts_dir .. "/signed.tsv"), "laptop", "and the sign step records who signed", "")
+eq(land.record_fact(facts_run, "built", {}), nil, "a row without a commit is refused")
+
 -- ---------------------------------------------------------------- case 40: a release reads main LIVE
 setup_fixture()
 -- Measured 05/12: a cut planned 3beda0e1 (yesterday's tip) while main was fb99e2d2, because collect read the
