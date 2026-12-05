@@ -1091,7 +1091,9 @@ function M.run(argv)
     -- 'dispatching', so it said "1 wake" beside a /wakes that, a moment later, read "no pending wakes" (Victor,
     -- v0.1.3, twice). Same reader, same instant: the row is drawn again from the settled ledger.
     pcall(view.wake_row, view)
-    mark_seen()
+    -- The wake's turn drew its own rows and checkpointed them; anything ANOTHER process wrote while it ran is
+    -- read here rather than skipped (D2). `mark_seen()` was the same blind jump as at the prompt.
+    catch_up()
   end
   -- A wake the NODE settles, a call that settles, a /wake cancel elsewhere: the count changes with no turn here, so
   -- an idle prompt re-reads the one fact on its slow tick and redraws the row only when the words changed (R4).
@@ -1379,8 +1381,12 @@ function M.run(argv)
   end)
 
   while true do
-    -- Whatever the last command wrote (a turn, a `!` line, /new) is this CLI's own: already shown.
-    mark_seen()
+    -- WHAT THIS VIEW HAS NOT DRAWN IS DRAWN, NOT SKIPPED (D2, 05/12). This used to be `mark_seen()`: one jump to
+    -- the newest row in the ledger, which swallowed every row ANOTHER process wrote while this one was in a turn
+    -- (a node wake, a second window, a deploy's host) - the three-TUIs-three-transcripts defect. Every row a turn
+    -- writes now arrives with a `checkpoint`, and a `!` line marks its own row, so the cursor already stands
+    -- where this window's drawing ended and this call only reads what it has not drawn.
+    catch_up()
     -- A save lands here as well as on the next frame: a reload source that only reaches the screen during
     -- a run would miss the idle prompt, which is exactly where a reader is when they edit a command.
     hot()
@@ -1528,7 +1534,15 @@ function M.run(argv)
       local command = bash_mode.command(line)
       if not command then ui.say("  ! needs a command, e.g. !git status")
       else
-        local done, problem = pcall(bash_mode.run, command, { session_id = agent.session_id, cwd = platform.cwd(), view = view })
+        -- The `!` line records a row without a turn, so no `checkpoint` will ever mark it: this process drew it,
+        -- so this process counts it (D2). Without this the cursor would stand behind the row and the prompt would
+        -- draw it a second time under an "added elsewhere" header - a lie about who wrote it.
+        local done, problem = pcall(bash_mode.run, command, { session_id = agent.session_id, cwd = platform.cwd(), view = view,
+          record = function(session_id, turn)
+            local seq = memory.append_turn(session_id, turn)
+            if seq then pcall(view.mark_drawn, view, seq) end
+            return seq
+          end })
         if not done then ui.say(redact.text("  ! failed: " .. tostring(problem))) end
       end
     elseif line == "/vault" or line:sub(1, 7) == "/vault " then
