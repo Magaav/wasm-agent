@@ -73,6 +73,11 @@ function unitText(node) {
     '',
     '[Service]',
     'WorkingDirectory=%h/wasm-agent/checkout',
+    // MEASURED 05/12: this unit inherited the systemd manager's PATH. After a reboot that PATH had no
+    // ~/.local/bin, so `wa` was not on it, the component pin gate could not read a closure and answered
+    // `unknown`, and EVERY landing was refused `component_gate_unknown`. A unit that states its own PATH
+    // cannot be broken by a reboot, and it records what the lander actually ran with.
+    'Environment="PATH=%h/.local/bin:%h/.local/share/mise/shims:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin"',
     `ExecStart=${node} %h/wasm-agent/checkout/scripts/q-runner.mjs --lander landing-queue --repo %h/wasm-agent/q-clone`,
     'Restart=on-failure',
     'RestartSec=30',

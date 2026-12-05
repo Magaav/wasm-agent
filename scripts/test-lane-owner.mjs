@@ -82,6 +82,11 @@ ok(!/function sessionContext|function waAncestor|const LANE_MARKERS/.test(lq), '
   const queue = fs.readFileSync(path.join(ROOT, 'scripts', 'queue.mjs'), 'utf8');
   ok(/const verdict = operatorVerdict\(\)/.test(owner), 'lane-owner decides its operator verbs with operatorVerdict');
   ok(/const asker = operatorVerdict\(\)/.test(queue) && /a spawned session cannot approve/.test(queue), 'and queue.mjs approve refuses a spawned session with the same rule');
+  // THE LANDER'S OWN PATH (measured 05/12): after a reboot the unit inherited a PATH with no ~/.local/bin,
+  // so `wa` was missing, the component gate answered `unknown` and every landing was refused. The unit now
+  // states the PATH it runs with; this row fails if it goes back to inheriting whatever started it.
+  ok(/Environment="PATH=%h\/\.local\/bin:/.test(owner), 'the lane unit names a PATH with the operator bin dir (wa) on it');
+  ok(!/Environment="?\$PATH/.test(owner), 'and not the caller PATH: a unit that inherits one cannot say what it ran with');
 }
 
 // ---- 2. the operator verbs refuse inside a session, by the CLI itself -----------------------------------
