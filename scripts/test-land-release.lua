@@ -52,6 +52,25 @@ eq(sha_refused, nil, "a release whose remote cannot be asked releases nothing")
 eq(refusal and refusal.error, "release_origin_stale", "and it refuses with a name a reader can find")
 contains(tostring(refusal and refusal.observed), "ls-remote", "naming the command that failed", tostring(refusal and refusal.observed))
 contains(tostring(refusal and refusal.next), "fetch origin main", "and the one command that fixes it", tostring(refusal and refusal.next))
+-- ---------------------------------------------------------------- case 41: the release gate reads the diff
+-- D3 on the release gate (05/12): a release changes nothing of its own, so it ran the whole suite. Its change
+-- set is everything since the last release, and that is exactly what it ships.
+local base_main = (must("git -C " .. repo .. " rev-parse origin/main", "main", tree_root):gsub("%s+", ""))
+must("git -C " .. repo .. " tag -f v0.0.1 " .. base_main, "a released tag", tree_root)
+local c41 = repo .. "-case41"
+must("git -C " .. repo .. " worktree add -q --detach " .. c41 .. " " .. base_main, "a tree after the tag", tree_root)
+must("bash -c " .. string.format("%q", "cd " .. c41 .. " && echo \"-- case41\" >> lua/core/build_identity.lua && git -c user.name=t -c user.email=t@t commit -qam case41"), "a commit after the tag", tree_root)
+local after41 = (must("git -C " .. c41 .. " rev-parse HEAD", "the tip", tree_root):gsub("%s+", ""))
+local derived, derived_why = land.release_paths({ id = "case41", journal = { repo = repo, base = after41 } }, repo)
+eq(derived and derived.tag, "v0.0.1", "a release names the tag its change set is derived from", tostring(derived_why))
+contains(table.concat(derived and derived.paths or {}, " "), "lua/core/build_identity.lua", "and the path that changed since it", tostring(derived_why))
+local rplan = land.build_plan({ id = "case41b", journal = { repo = repo, base = after41 } }, derived and derived.paths or {})
+eq(rplan.full, true, "a plan built with no tree cannot narrow - and it runs the whole suite rather than pretending")
+must("git -C " .. repo .. " tag -d v0.0.1", "clean the tag", tree_root)
+must("git -C " .. repo .. " worktree remove --force " .. c41, "clean the tree", tree_root)
+local no_tag, no_tag_why = land.release_paths({ id = "case41c", journal = { repo = repo, base = base_main } }, repo)
+eq(no_tag, nil, "with no released tag reachable there is no derived change set")
+contains(tostring(no_tag_why), "no released tag", "and the fallback says why", tostring(no_tag_why))
 
 -- ---------------------------------------------------------------- case 18: one row inventory
 -- The planner and scripts/fast.sh ask the SAME function for the rows a narrowed run may execute; a planner

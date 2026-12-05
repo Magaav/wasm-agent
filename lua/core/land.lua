@@ -1363,6 +1363,34 @@ function M.release_origin(run, repo)
   if run.journal then run.journal.release_origin = { sha = sha, source = source, held_before = held } end
   return sha, source
 end
+-- THE CHANGE SET OF A RELEASE (D3 on the release gate, 05/12): a release changes no path of its own, so it used
+-- to run the whole suite. But it does have a change set - everything since the last release - and that is
+-- exactly what it ships. The previous release is the newest v* tag reachable from the base: its green was
+-- judged on the content this release inherits unchanged, so the rows and checks the diff reaches run here and
+-- the rest stand on it, by name, in the plan.
+--
+-- <run> <repo> -> { paths, tag, commit } | nil, why. nil is not silent: impl.plan falls back to the whole
+-- suite and prints the reason, so an unreadable diff costs time and never coverage.
+function M.release_paths(run, repo)
+  local base = tostring((run.journal and run.journal.base) or "")
+  if base == "" then return nil, "this run has no base yet" end
+  local found = M.exec("git -C " .. quote(slashes(repo)) .. " describe --tags --abbrev=0 --match " .. quote("v*") .. " " .. quote(base), "", 120) or {}
+  local tag = ((found.code or 1) == 0) and first_line(tostring(found.stdout or "")) or ""
+  if tag == "" then
+    return nil, "no released tag (v*) is reachable from " .. base:sub(1, 12) .. ", so nothing says what this release inherits green"
+  end
+  local commit = rev(repo, tag .. "^{commit}")
+  if not commit then return nil, "the tag " .. tag .. " names no commit in this tree" end
+  local diff = M.exec("git -C " .. quote(slashes(repo)) .. " diff --name-only " .. quote(commit .. ".." .. base), "", 300) or {}
+  if (diff.code or 1) ~= 0 then
+    return nil, "git diff " .. tag .. ".." .. base:sub(1, 12) .. " exited " .. tostring(diff.code) .. ": " .. first_line(tostring(diff.stderr or ""))
+  end
+  local paths = {}
+  for line in tostring(diff.stdout or ""):gmatch("[^\r\n]+") do
+    if trim(line) ~= "" then paths[#paths + 1] = trim(line) end
+  end
+  return { paths = paths, tag = tag, commit = commit }
+end
 impl.collect = function(run, options)
   local evidence = sink(run, "collect")
   local repo = M.repo()
@@ -2124,12 +2152,26 @@ impl.plan = function(run, options)
   local report_problem = M.report_in_tree_refusal(run, evidence)
   if report_problem then return false, report_problem end
   if run.journal.release then
-    -- A RELEASE CHANGES NO PATH (its tree IS main) and still takes the full path: every check, the node
-    -- release, every step after the gate. The plan is built the way an unreadable diff is - nothing is
-    -- narrowed - and then says what it really is.
-    local plan = M.build_plan(run, {}, { "release of main's tip" }, M.ring(options))
-    plan.classifier, plan.unknown_paths, plan.rows_why = "release", nil, nil
-    plan.why = "a release is cut from main's tip: the whole gate (kept where this tree already passed it), then the node release"
+    -- A RELEASE CHANGES NO PATH OF ITS OWN AND STILL TAKES THE FULL STEP PATH: the node release and every step
+    -- after the gate. What it does NOT have to do is run the whole suite: M.release_paths gives it the change
+    -- set since the last released tag, and the gate runs the rows and checks that set reaches. The STEPS are
+    -- forced to the compiled set because a small diff must not skip the node release; only the gate narrows.
+    -- When the change set cannot be read, nothing is narrowed and the plan says why.
+    local derived, derived_why = M.release_paths(run, repo)
+    local plan
+    if derived and #derived.paths > 0 then
+      plan = M.build_plan(run, derived.paths, nil, M.ring(options))
+      plan.classifier, plan.unknown_paths, plan.rows_why = "release-since-" .. derived.tag, nil, nil
+      plan.release_base = { tag = derived.tag, commit = derived.commit, paths = #derived.paths }
+      plan.why = string.format("a release cut from main: the %d path(s) since %s (%s) are its change set, so the rows and checks they reach run here and the rest stand on the green of that release",
+        #derived.paths, derived.tag, tostring(derived.commit):sub(1, 12))
+    else
+      plan = M.build_plan(run, {}, { "release of the tip of main" }, M.ring(options))
+      plan.classifier, plan.unknown_paths, plan.rows_why = "release", nil, nil
+      plan.why = "a release cut from main: the whole gate (" .. tostring(derived_why) .. "), then the node release"
+    end
+    -- The release always publishes a version: its steps are the compiled set whatever the diff looks like.
+    plan.steps = M.plan_steps("compiled")
     for _, name in ipairs({ "review", "merge", "push", "main" }) do
       plan.steps[name] = { action = "skip", why = "nothing to land: a release is cut from main's tip" }
     end
