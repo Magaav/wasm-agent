@@ -80,7 +80,7 @@ ok 'grep -q "options.allowHealth = /^factory\\\\/revert-\[0-9a-f\]{12}\$/" "$ROO
 lane=$(WA_BG_LANE=1 WA_BG_LANE_DRY=1 WA_BG_SCOPE=0 bash "$ROOT/scripts/background-lane.sh" true)
 ok 'grep -q "chrt --idle 0 nice -n 19 ionice -c3 true" <<< "$lane" && { [ "$(nproc)" -lt 2 ] || grep -q "taskset -c $(( $(nproc) / 2 ))-" <<< "$lane"; }' "the background lane is the upper half of the cores, SCHED_IDLE, nice 19, idle IO: $lane"
 ok 'grep -q "WA_BUILD_HOST_LOCK_HELD=1 WA_COMPONENT_BUILD_ROOT=.*-background$" <<< "$lane"' "and takes no lock the train waits on (node build lock, component source lock): $lane"
-ok 'grep -q "background-lane.sh" "$ROOT/scripts/factory-health.sh" && grep -q "background-lane.sh" "$ROOT/scripts/factory-artifact.sh"' 'health and the artifact build both run in it'
+ok 'grep -q "background-lane.sh" "$ROOT/scripts/factory-health.sh"' 'health runs in it (nothing else builds: one release path, 04/12)'
 
 # A HEALTH RUN IS NEVER PREEMPTED (Fable 30/11 20:46Z): the tip moving twice during a run does not stop it; one run
 # waits, a third does not; the run after it measures the NEWEST tip.

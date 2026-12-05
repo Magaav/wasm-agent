@@ -78,3 +78,23 @@ The dead and superseded scripts (`row-runner9..14`, `land-one.sh`, `train.sh`, `
 twins) are **not copied**: they have no test, nobody starts them, and copying them would import the rot. The
 full list, with the counts, is in `ready-factory-inventory.md`; when a script is retired for real it moves to
 `factory/attic/` with a one-line reason.
+
+## One release path
+
+A release is cut by ONE entry, on command: `wa release cut [--commit <sha health judged green>]` (`lua/core/land.lua`;
+its steps are `M.STEPS` there). Nothing in the factory builds, signs or publishes by itself (Victor, 04/12: one path
+only, on command). An automatic release, if it comes back, is a trigger of this same entry and never a second builder.
+
+| What | Where | State |
+|---|---|---|
+| the entry | `wa release cut` | the only caller of the publishers: `scripts/publish-node-binaries.sh`, `publish-lua-tree.sh`, `publish-artifacts-branch.sh`, `publish-linux-channel.sh`, `release-linux.sh` |
+| the commits it may cut | health → `scripts/factory-artifact.sh request` → a `requested` row in `.git/wa-factory/artifacts.tsv`; the verdict the cut checks is `health.log` | recorded, never built |
+| the old second path | `orch-release.path` + `.timer` → `factory/release-lane.sh` → `factory-artifact.sh build` | removed 04/12; `build` refuses `one_release_path` |
+| the row that fails if a second path appears | `scripts/test-one-release-path.sh` (`check one-release-path`) | proves on a fixture that it can fail |
+
+Not done yet: a cut does not write the `built ... installable by download: yes` row the old path wrote, so
+`scripts/lib/deploy-target.sh` finds a new release by its network check and the sentinel's record-only lookup sees
+only rows written before 04/12.
+
+A node that still has the old units disables them once, by hand - `units.sh` writes unit files and never removes one:
+`systemctl --user disable --now orch-release.path orch-release.timer`.
