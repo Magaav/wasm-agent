@@ -1524,6 +1524,7 @@ check ship-check node scripts/test-ship-check.mjs
 check deploy-shipped node scripts/check-deploy-shipped.mjs
 check live-home-guard-test bash scripts/test-live-home-guard.sh
 check release-lane bash scripts/test-release-lane.sh
+check release-tree bash factory/test-release-tree.sh
 check factory-health bash scripts/test-factory-health.sh
 check health-end-to-end bash scripts/test-health-end-to-end.sh
 # ONE RECORD, ONE WRITER, AND A VERDICT THAT CANNOT BE SILENT (mission health-verdict-has-one-owner, 02/12):
