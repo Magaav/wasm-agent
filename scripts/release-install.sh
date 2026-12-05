@@ -150,12 +150,30 @@ for _asset in $(wa_node_bundle_members "$DIR" "$TRIPLE" "$SOURCE_SHORT"); do
 done
 unset _asset _runtime
 
+# THE PARTS OF THIS COMMIT ON A TREE-LESS NODE (mission an-install-is-one-commit, amend 1). A release directory
+# carries assets and, when the cut bundles them, the commit's declared parts under parts/ with a
+# parts-commit.txt stamp - the stamp is what tells upgrade.sh which commit the files are, since a bundle has no
+# .git. Without them an upgrade here can only install the PROGRAM and leave another commit's scripts beside it,
+# which is the split measured on avell 02/12, so it refuses by name instead of doing it quietly.
+# FOLLOW-UP before any other node updates: the cut (scripts/publish-node-binaries.sh) must write parts/ and
+# parts-commit.txt into the release directory. This script already reads them; nothing else has to change.
+PARTS_DIR=""
+for _parts in "$DIR/parts" "$DIR"; do
+  if [ -f "$_parts/scripts/deploy-shipped.json" ] && [ -f "$_parts/parts-commit.txt" ]; then PARTS_DIR="$_parts"; break; fi
+done
+if [ -z "$PARTS_DIR" ] && [ "${WA_UPGRADE_PARTS_KEPT:-0}" != "1" ]; then
+  fail "release_parts_missing: $DIR carries no parts/ (scripts/deploy-shipped.json + parts-commit.txt), so this upgrade could install the program and leave another commit's scripts beside it - the split this mission exists to stop, and one no verifier could see before this change. The cut must bundle the commit's declared parts (scripts/publish-node-binaries.sh: parts/ + parts-commit.txt) before a tree-less node updates. Say WA_UPGRADE_PARTS_KEPT=1 to accept a program-only install, and verify-install will name every part that is another commit's."
+fi
+[ -z "$PARTS_DIR" ] || say "parts of $SOURCE_COMMIT: $PARTS_DIR (bundled with this release)"
+PARTS_ENV=()
+[ -z "$PARTS_DIR" ] || PARTS_ENV=(WA_UPGRADE_PARTS_DIR="$PARTS_DIR")
+
 say "upgrading: bash scripts/upgrade.sh $CANDIDATE --release $DIR"
 # THE TWO FACTS THE INSTALLER CANNOT COMPUTE ON A TREE-LESS NODE, handed to the one place that judges a cover
 # (scripts/upgrade.sh: release_cover_lua_unknown / _unrecorded / _mismatch). WA_UPGRADE_REQUESTED_COMMIT is the
 # commit this node is being moved TO; WA_RELEASE_LUA_INPUTS is that commit's Lua-tree digest, from the caller
 # that has the tree.
-if ! WA_UPGRADE_REQUESTED_COMMIT="$COMMIT" WA_RELEASE_LUA_INPUTS="$LUA_INPUTS" \
+if ! env WA_UPGRADE_REQUESTED_COMMIT="$COMMIT" WA_RELEASE_LUA_INPUTS="$LUA_INPUTS" "${PARTS_ENV[@]+${PARTS_ENV[@]}}" \
      bash "$UPGRADE" "$CANDIDATE" --release "$DIR"; then
   fail "upgrade_refused: scripts/upgrade.sh did not install $SHORT; it puts the previous bytes back itself, so this node is where it was. Its own words are above."
 fi
@@ -164,11 +182,24 @@ fi
 # 1. THE RUNNING PROCESS IS THOSE BYTES. /proc/<pid>/exe is the kernel's answer, not the script's: a
 #    swap that left the old process running - the exact shape that leaves a node serving an old build
 #    while installed.txt claims the new one - fails here.
+# WHICH PID IS THE NODE (02/12): one answer, shared with deploy.sh, verify-install.sh and upgrade.sh. Under a
+# unit it is systemd's MainPID and serve.pid is NOT read - upgrade.sh removes that file rather than keeping a
+# copy of a fact systemd owns. Without a unit the file must name the process on the node's port.
+WA_LIB="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/lib/service-target.sh"
+[ -f "$WA_LIB" ] || WA_LIB="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)/scripts/lib/service-target.sh"
+[ -f "$WA_LIB" ] && . "$WA_LIB"
 PID_FILE="$INSTALL/serve.pid"
-PID="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
-[ -n "$PID" ] || fail "installed_but_unproven: $PID_FILE names no process, so the running binary could not be read back"
+WA_NODE_PID=""; WA_NODE_PID_SOURCE=none; WA_NODE_PID_CLAIM=""; WA_NODE_UNIT=""
+if command -v wa_read_node_pid >/dev/null 2>&1; then
+  wa_read_node_pid
+  PID="$WA_NODE_PID"
+  [ -n "$PID" ] || fail "installed_but_unproven: nothing names the node's pid: $WA_NODE_PID_CLAIM"
+else
+  PID="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
+  [ -n "$PID" ] || fail "installed_but_unproven: $PID_FILE names no process, so the running binary could not be read back"
+fi
 EXE="$(readlink -f "/proc/$PID/exe" 2>/dev/null || true)"
-[ -n "$EXE" ] || fail "installed_but_unproven: /proc/$PID/exe could not be read (pid $PID from $PID_FILE)"
+[ -n "$EXE" ] || fail "installed_but_unproven: /proc/$PID/exe could not be read (pid $PID from ${WA_NODE_PID_CLAIM:-$PID_FILE})"
 EXPECTED="$(readlink -f "$INSTALL/wa" 2>/dev/null || printf '%s' "$INSTALL/wa")"
 [ "$EXE" = "$EXPECTED" ] || fail "installed_but_unproven: pid $PID runs $EXE, and this install is $EXPECTED; the node is serving bytes this install does not hold"
 say "running binary: pid $PID is $EXE"

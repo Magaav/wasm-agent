@@ -67,9 +67,35 @@ fast_binary_probe() {
 # Is this binary's build older than the tree it would be used to test? An unstamped binary (a plain
 # `cargo build --release`, which fast.sh no longer produces but a developer may) is fresh only when it
 # is newer than every source that is embedded in it.
+# <build commit> <head> -> 0 when a binary built at the first has this tree's COMPILED AND EMBEDDED inputs,
+# 1 otherwise or when either cannot be hashed (fail closed: a binary nobody can place is not this tree's).
+#
+# This is the same digest a deploy and a release compare (scripts/lib/node-binaries.sh,
+# wa_compiled_inputs_digest), asked from the fast path's end - one definition, so a row, a prove and a
+# publish cannot disagree about whether two commits need the same bytes.
+fast_binary_inputs_match() {
+  local build="$1" head="$2" digest_build digest_head
+  [ -n "$build" ] && [ -n "$head" ] || return 1
+  git -C "$ROOT" cat-file -e "$build^{commit}" 2>/dev/null || return 1
+  . "$ROOT/scripts/lib/node-binaries.sh" 2>/dev/null || return 1
+  # THE SAME KEY A RELEASE AND A DEPLOY COMPARE: compiled inputs AND the files the binary embeds
+  # (scripts/lib/node-binaries.sh, wa_binary_inputs_digest). wa_compiled_inputs_digest alone is the
+  # narrower "does this change need a build?" and would call a Lua-only commit the same binary.
+  command -v wa_binary_inputs_digest >/dev/null 2>&1 || return 1
+  digest_build="$(wa_binary_inputs_digest "$ROOT" "$build" 2>/dev/null)" || return 1
+  digest_head="$(wa_binary_inputs_digest "$ROOT" "$head" 2>/dev/null)" || return 1
+  [ -n "$digest_build" ] && [ "$digest_build" = "$digest_head" ]
+}
+
 fast_binary_newer_than_tree() {
   local bin=$1 newer
-  newer=$(find "$ROOT/lua/core" "$ROOT/lua/vendor" "$ROOT/rust" \
+  # The embedded roots come from the build script (the same derivation the reuse key uses), so a note or a
+  # Lua module the binary carries cannot be newer than the unstamped binary that is called fresh.
+  local roots=""
+  if . "$ROOT/scripts/lib/node-binaries.sh" 2>/dev/null && command -v wa_embedded_roots >/dev/null 2>&1; then
+    roots="$(wa_embedded_roots "$ROOT" HEAD 2>/dev/null | sed "s:^:$ROOT/:" | tr '\n' ' ')"
+  fi
+  newer=$(find $roots "$ROOT/lua/core" "$ROOT/lua/vendor" "$ROOT/rust" \
     -path "$ROOT/rust/target" -prune -o -type f \
     \( -name '*.lua' -o -name '*.rs' -o -name '*.toml' \) -newer "$bin" -print 2>/dev/null | head -1)
   [ -z "$newer" ]
@@ -85,23 +111,45 @@ fast_binary_newer_than_tree() {
 # was green against code the branch did not contain, and it took a rebuild by hand to see it. A dirty
 # tree therefore cannot be `fresh`: the plan rebuilds (cargo is incremental in this tree's own build
 # directory, seconds) and the binary it builds is the tree, edits included.
-# <build commit> <head> -> 0 when no COMPILED INPUT differs between the two (scripts/lib/node-binaries.sh
-# wa_compiled_input: the one classification the releases and deploys already trust), so the binary built from the
-# first IS the second's binary for every row that runs this tree's Lua (rows set WASM_AGENT_LUA_ROOT to the tree;
-# lua/ is not a compiled input). Measured 30/11: a one-line Lua ship spent 183 s of its 467 s rebuilding the node
-# binary whose only change was the embedded copy of lua/core no row reads. Sets FAST_BIN_SAME_COUNT.
-# WA_FAST_REBUILD_ON_LUA=1 turns it off (a row about the embedded tree itself would want that).
+# <build commit> <head> -> 0 when no input the binary CONSUMES differs between the two: the compiled ones
+# (scripts/lib/node-binaries.sh, wa_compiled_input - the classification the releases and deploys already trust)
+# and the ones it EMBEDS (wa_embedded_input, over roots derived from rust/wa-host/build.rs). Only then is the
+# binary built from the first also the second's binary. Sets FAST_BIN_SAME_COUNT to the paths that changed and
+# are neither, and FAST_BIN_DIFF_FIRST to the input that decided a refusal.
+#
+# 2026-12-03: this used to accept a Lua-only difference, on the argument that rows set WASM_AGENT_LUA_ROOT and
+# read the tree's Lua rather than the binary's copy. That is true of a row and false of an artifact - a node
+# with no lua-core runs the embedded copy - and main judged the first row that reads it with the previous
+# commit's binary. The rebuild this avoids was measured at 3 s (warm target, Lua content changed in place).
 fast_binary_same_compiled() {
-  [ "${WA_FAST_REBUILD_ON_LUA:-}" = 1 ] && return 1
   git -C "$ROOT" cat-file -e "$1^{commit}" 2>/dev/null || return 1
   . "$ROOT/scripts/lib/node-binaries.sh" 2>/dev/null || return 1
   command -v wa_compiled_input >/dev/null 2>&1 || return 1
+  command -v wa_embedded_roots_load >/dev/null 2>&1 || return 1
+  # THE EMBEDDED INPUTS ARE INPUTS (2026-12-03). The roots come from the build script at the commit being
+  # graded ($2), and an unreadable walk leaves WA_EMBEDDED_ROOTS_KNOWN=0, which makes wa_embedded_input
+  # answer yes for EVERY path - the fail-closed direction: a needless incremental build costs seconds, a
+  # reuse of a binary that embeds another commit's Lua costs a measurement of the wrong code. Measured on
+  # main bffc94ff: this branch called the b99133fb binary fresh for a landing that changed lua/core only,
+  # and every row that reads the embedded copy graded the previous commit.
+  wa_embedded_roots_load "$ROOT" "$2" || true
   local changed path
   changed=$(git -C "$ROOT" diff --name-only "$1" "$2" 2>/dev/null) || return 1
   FAST_BIN_SAME_COUNT=0
+  FAST_BIN_DIFF_FIRST=''
   while IFS= read -r path; do
     [ -n "$path" ] || continue
-    if wa_compiled_input "$path"; then return 1; fi
+    if wa_compiled_input "$path"; then
+      FAST_BIN_DIFF_FIRST="$path (compiled)"
+      return 1
+    fi
+    if wa_embedded_input "$path"; then
+      # THE BINARY EMBEDS THIS PATH, so it is not "a path the binary does not read" - it is a different
+      # binary. Naming it here is what lets the banner say WHICH input decided the verdict instead of only
+      # "not this tree" (measured on main bffc94ff: the answer a reader needs is "lua/core/spend.lua").
+      FAST_BIN_DIFF_FIRST="$path (embedded in the binary)"
+      return 1
+    fi
     FAST_BIN_SAME_COUNT=$((FAST_BIN_SAME_COUNT + 1))
   done <<< "$changed"
   return 0
@@ -225,8 +273,23 @@ fast_binary_plan() {
 
   if fast_binary_probe "$candidate"; then
     case "$source" in
-      explicit) FAST_BIN_VERDICT='explicit'
-                FAST_BIN_WHY="named by WA_BIN (build ${FAST_BIN_COMMIT:0:12})" ;;
+      explicit)
+                # A CHOSEN BINARY IS AUTHORITATIVE ONLY WHEN IT IS THIS TREE'S (2026-12-03). WA_BIN used to
+                # short-circuit every verdict ("a caller who names a binary has chosen it"), which is how a
+                # binary built from another commit could be measured by a run that believed it was grading
+                # this tree. Now the name is honoured only when the binary's compiled AND embedded inputs are
+                # this tree's; otherwise the run stops by name (binary_not_this_tree) with the way out.
+                if fast_binary_inputs_match "$FAST_BIN_COMMIT" "$head"; then
+                  FAST_BIN_VERDICT='explicit'
+                  FAST_BIN_WHY="named by WA_BIN (build ${FAST_BIN_COMMIT:0:12}), and its compiled and embedded inputs are this tree's"
+                else
+                  FAST_BIN_VERDICT='not_this_tree'
+                  if [ -n "$FAST_BIN_COMMIT" ] && git -C "$ROOT" cat-file -e "$FAST_BIN_COMMIT^{commit}" 2>/dev/null; then
+                    FAST_BIN_WHY="the binary named by WA_BIN was built from ${FAST_BIN_COMMIT:0:12}, whose compiled or embedded inputs are not this tree's (${FAST_HEAD:-unknown}) - it would measure another commit"
+                  else
+                    FAST_BIN_WHY="the binary named by WA_BIN reports build ${FAST_BIN_COMMIT:0:12}, which this repository cannot place, so it cannot be shown to be this tree's (${FAST_HEAD:-unknown})"
+                  fi
+                fi ;;
       *) fast_binary_tree_dirty; dirty=$?
          if [ -n "$FAST_BIN_COMMIT" ] && [ -n "$head" ] && [ "$FAST_BIN_COMMIT" = "$head" ] && [ "$dirty" = 1 ]; then
            FAST_BIN_VERDICT='fresh'
@@ -237,13 +300,15 @@ fast_binary_plan() {
            FAST_BIN_WHY="build ${FAST_BIN_COMMIT:0:12} is this commit, but the tree has ${FAST_BIN_DIRTY_COUNT:-some} uncommitted change(s) under lua/ or rust/ (${FAST_BIN_DIRTY_FIRST:-?}) and the binary does not carry them"
          elif [ -n "$FAST_BIN_COMMIT" ] && [ -n "$head" ] && [ "$dirty" = 1 ] && fast_binary_same_compiled "$FAST_BIN_COMMIT" "$head"; then
            FAST_BIN_VERDICT='fresh'
-           FAST_BIN_WHY="build ${FAST_BIN_COMMIT:0:12} has this tree's compiled inputs: only ${FAST_BIN_SAME_COUNT} non-compiled path(s) changed since (lua/, scripts/, docs/ ...); the rows run this tree's Lua, and the binary's embedded copy is ${FAST_BIN_COMMIT:0:12}'s"
+           FAST_BIN_WHY="build ${FAST_BIN_COMMIT:0:12} has this tree's COMPILED AND EMBEDDED inputs: only ${FAST_BIN_SAME_COUNT} path(s) that the binary neither compiles nor embeds changed since (docs/, scripts/, ui/, skills/ ...), so its bytes are this tree's binary"
          elif [ -z "$FAST_BIN_COMMIT" ] && [ "$source" = tree ] && [ "$dirty" = 1 ] && fast_binary_newer_than_tree "$candidate"; then
            FAST_BIN_VERDICT='fresh'
            FAST_BIN_WHY="unstamped build, newer than every lua/ and rust/ source"
          else
            FAST_BIN_VERDICT='stale'
-           if [ -n "$FAST_BIN_COMMIT" ]; then
+           if [ -n "$FAST_BIN_COMMIT" ] && [ -n "${FAST_BIN_DIFF_FIRST:-}" ]; then
+             FAST_BIN_WHY="build ${FAST_BIN_COMMIT:0:12} is not this tree (${FAST_HEAD:-unknown}): ${FAST_BIN_DIFF_FIRST} changed since, and the binary carries that input inside it"
+           elif [ -n "$FAST_BIN_COMMIT" ]; then
              FAST_BIN_WHY="build ${FAST_BIN_COMMIT:0:12} is not this tree (${FAST_HEAD:-unknown})"
            elif [ "$dirty" = 0 ]; then
              FAST_BIN_WHY="unstamped build, and the tree has ${FAST_BIN_DIRTY_COUNT:-some} uncommitted change(s) under lua/ or rust/ (${FAST_BIN_DIRTY_FIRST:-?})"
@@ -257,6 +322,15 @@ fast_binary_plan() {
     FAST_BIN_WHY="the binary cannot report its identity (probe failed)"
   fi
 
+  if [ "$source" = explicit ] && [ "$FAST_BIN_VERDICT" = not_this_tree ]; then
+    if [ "${WA_FAST_ALLOW_STALE_BINARY:-}" = 1 ]; then
+      FAST_BIN_ACTION='use'
+      FAST_BIN_WHY="$FAST_BIN_WHY; used anyway because WA_FAST_ALLOW_STALE_BINARY=1 (said out loud, every row)"
+      return 0
+    fi
+    FAST_BIN_ACTION='refuse'
+    return 0
+  fi
   if [ "$source" = explicit ]; then FAST_BIN_ACTION='use'; return 0; fi
   if [ "$FAST_BIN_VERDICT" = fresh ]; then FAST_BIN_ACTION='use'; return 0; fi
   if [ "${WA_FAST_ALLOW_STALE_BINARY:-}" = 1 ]; then
@@ -378,7 +452,9 @@ fast_binary_rows_needing_assets() {
 
 # The refusal. A named error, with the two ways out, because the alternative is what this replaces.
 fast_binary_refuse() {
-  printf 'fast: stale_binary: %s\n' "$FAST_BIN_WHY" >&2
+  local name=stale_binary
+  [ "${FAST_BIN_VERDICT:-}" = not_this_tree ] && name=binary_not_this_tree
+  printf 'fast: %s: %s\n' "$name" "$FAST_BIN_WHY" >&2
   printf 'fast: the rows must run THIS tree, so the run stops here instead of grading another commit.\n' >&2
   printf 'fast: build it with: WA_BUILD_SOURCE_COMMIT=$(git -C %s rev-parse HEAD) WA_CODEMODE_BUILD_ASSETS=<prepared assets> cargo build --release --offline --manifest-path rust/Cargo.toml\n' "$ROOT" >&2
   printf 'fast: or name a binary you mean with WA_BIN=<path>, or run WA_FAST_ALLOW_STALE_BINARY=1 to use the stale one (said out loud, every row).\n' >&2

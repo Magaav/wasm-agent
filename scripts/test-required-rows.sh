@@ -232,6 +232,18 @@ out="$(bash scripts/required-rows.sh --paths "$unaccounted" 2>/dev/null)"; statu
 [ "$status" = 3 ] || fail "--paths on an unaccounted file exited $status, not 3"
 [ "$(grep -v '^#' <<< "$out")" = '*' ] || fail "the whole suite was not the single answer: $out"
 ok
+# A FACTORY TEST IS A TEST (04/12): factory/test-<x>.sh is the test of factory/<x>.sh, run as a check by
+# scripts/fast.sh. Before this, the carrier walk counted scripts/fast.sh as USING it - and the runner every row
+# goes through means the whole suite, so a one-script factory change ran 727 checks (release-tree-ready, 976 s).
+# Both names are built at run time, like $unaccounted above: a test that SPELLS a path accounts for it, and
+# this case would pass on its own text.
+factory_test="factory/test-$(printf %s release-tree).sh"; factory_script="factory/$(printf %s release-tree).sh"
+out="$(bash scripts/required-rows.sh --paths "$factory_test" 2>/dev/null)"; status=$?
+[ "$status" = 0 ] || fail "--paths on a factory test exited $status, not 0 (a factory test is a test, not a runner input)"
+grep -qx '[*]' <<< "$out" && fail "a factory test asked for the whole suite"
+out="$(bash scripts/required-rows.sh --paths "$factory_script" 2>/dev/null)"; status=$?
+[ "$status" = 0 ] || fail "--paths on a factory script whose test is a check exited $status, not 0"
+ok
 # THE BASE THAT CANNOT BE RESOLVED IS NAMED, NOT GUESSED: nothing is read, so nothing is proved.
 bash scripts/required-rows.sh deadbeefdeadbeefdeadbeefdeadbeefdeadbeef > /dev/null 2> "$WORK/base.err"; status=$?
 [ "$status" = 4 ] || fail "an unknown base exited $status, not 4"
@@ -299,4 +311,134 @@ out=$(bash scripts/required-rows.sh --paths "$helper" 2>&1); status=$?
 [ "$status" = 0 ] || fail "a helper a checked script uses still demanded the whole suite (exit $status): $out"
 grep -q "$helper: check scripts/test-.* runs scripts/landing-queue.mjs, which uses $helper" <<< "$out" || fail "the carrier answer did not name its chain: $out"
 ok
+# ---------------------------------------------------------------------------------------------------
+# THE RECORDED MAP AUDITS THE SELECTION (mission rows-record-their-inputs, item 1, Fable 02/12): the tree's own
+# measurement (records/rows.tsv) may ADD a row the rules do not name - and print it by name - and may never
+# remove one. Measured on main since #319: change/verify-install-needs-no-ss planned 0 rows while a row reads
+# one of its files, so a change could land without the row that reads it.
+#
+# The fixtures below carry a '# generator' line on purpose: a record without one is UNUSABLE by design (only
+# the recording run writes the file), and every row then reads everything.
+record="$WORK/record.tsv"
+head_sha=$(git rev-parse HEAD)
+gen='# generator recorder/make-records.mjs'
+# 1. A ROW THE RULES DO NOT NAME, WHOSE RECORD READS THE CHANGED FILE, IS ADDED AND NAMED.
+printf '%s\n# tree %s\n# schema 1\n' "$gen" "$head_sha" > "$record"
+printf 'scripts/test-product-version.lua\tdeadbeef\tdocs/README.md\t\n' >> "$record"
+out=$(WA_RECORDED_ROWS="$record" bash scripts/required-rows.sh --paths docs/README.md 2> "$WORK/rec.err")
+grep -qxF scripts/test-product-version.lua <<< "$out" || fail "a recorded reader of docs/README.md was not added to the selection"
+grep -qF 'recorded reader added: scripts/test-product-version.lua (its record reads docs/README.md)' "$WORK/rec.err" \
+  || fail "the added row was not named with what it reads: $(head -3 "$WORK/rec.err")"
+ok
+# 2. A DIRECTORY A ROW LISTED IS AN INPUT TOO: a changed path under it reaches that row (25 rows list skills/
+#    on this tree, and a new file there changes their listing).
+printf '%s\n# tree %s\n' "$gen" "$head_sha" > "$record"
+printf 'scripts/test-product-version.lua\tdeadbeef\t\tdocs\n' >> "$record"
+out=$(WA_RECORDED_ROWS="$record" bash scripts/required-rows.sh --paths docs/README.md 2> "$WORK/rec.err")
+grep -qxF scripts/test-product-version.lua <<< "$out" || fail "a row that LISTS docs/ was not added for a file under it"
+grep -qF 'its record lists docs/' "$WORK/rec.err" || fail "the directory hit did not say it was a listing: $(head -3 "$WORK/rec.err")"
+ok
+# 3. A STALE RECORD (measured on an ancestor, not on this HEAD) IS NAMED AND STILL WIDENS.
+printf '%s\n# tree %s\n' "$gen" "$(git rev-parse HEAD^1)" > "$record"
+printf 'scripts/test-product-version.lua\tdeadbeef\tdocs/README.md\t\n' >> "$record"
+out=$(WA_RECORDED_ROWS="$record" bash scripts/required-rows.sh --paths docs/README.md 2> "$WORK/rec.err")
+grep -qF 'record STALE' "$WORK/rec.err" || fail "a record measured on an ancestor was not named stale: $(head -3 "$WORK/rec.err")"
+grep -qxF scripts/test-product-version.lua <<< "$out" || fail "a stale record stopped widening"
+ok
+# 4. A RECORDED READER THE FAST PATH DOES NOT RUN IS NAMED, NOT SILENTLY DROPPED.
+printf '%s\n# tree %s\n' "$gen" "$head_sha" > "$record"
+printf 'scripts/test-auth-sessions.lua\tdeadbeef\tdocs/README.md\t\n' >> "$record"
+out=$(WA_RECORDED_ROWS="$record" bash scripts/required-rows.sh --paths docs/README.md 2> "$WORK/rec.err")
+grep -qxF scripts/test-auth-sessions.lua <<< "$out" && fail "an excluded row was added to the selection"
+grep -qF 'recorded reader NOT added: scripts/test-auth-sessions.lua' "$WORK/rec.err" \
+  || fail "an excluded recorded reader was dropped without a name: $(head -3 "$WORK/rec.err")"
+ok
+# 5. THE RECORD CANNOT NARROW: a record that does not mention the rows the rules named leaves every one of them
+#    in the answer.
+printf '%s\n# tree %s\n' "$gen" "$head_sha" > "$record"
+printf 'scripts/test-product-version.lua\tdeadbeef\tdocs/README.md\t\n' >> "$record"
+out=$(WA_RECORDED_ROWS="$record" bash scripts/required-rows.sh --paths rust/wa-sentinel/src/main.rs 2>/dev/null)
+grep -qxF scripts/test-seamless.lua <<< "$out" || fail "a record that does not mention test-seamless removed it from the selection"
+ok
+# 6. A ROW FILE THAT CHANGED SINCE THE RECORDING READS EVERYTHING: the record describes the old text of that
+#    row, so it says nothing about what the row reads now - it is named and selected whatever the diff is.
+# a RUNNABLE row (a scripts/test-*.lua this fast path runs) that changed between an ancestor and HEAD: this
+# check is about rows, so an older tree plus one of the row files that moved since is the fixture.
+row_prev=$(git rev-parse HEAD~40 2>/dev/null || true)
+[ -n "$row_prev" ] || fail "the fixture cannot be built: HEAD~40 is not a commit here"
+row_file=""
+while IFS= read -r candidate; do
+  grep -qxF "$candidate" <<< "$candidates" && { row_file=$candidate; break; }
+done < <(git diff --name-only "$row_prev" HEAD -- 'scripts/test-*.lua' 2>/dev/null)
+[ -n "$row_file" ] || fail "the fixture cannot be built: no runnable row changed between $row_prev and HEAD"
+printf '%s\n# tree %s\n' "$gen" "$row_prev" > "$record"
+printf '%s\tdeadbeef\tdocs/README.md\t\n' "$row_file" >> "$record"
+out=$(WA_RECORDED_ROWS="$record" bash scripts/required-rows.sh --paths docs/README.md 2> "$WORK/rec.err")
+grep -qF 'the record is older than this row file' "$WORK/rec.err" || fail "a row file changed since the recording was not named: $(head -3 "$WORK/rec.err")"
+grep -qxF "$row_file" <<< "$out" || fail "a row file changed since the recording was not selected: $row_file"
+ok
+# 7. A RUNNABLE ROW THE RECORD HAS NO LINE FOR (added since the recording) IS SELECTED ALWAYS, and named.
+printf '%s\n# tree %s\n' "$gen" "$head_sha" > "$record"
+printf 'scripts/test-required-rows.lua\tdeadbeef\tdocs/README.md\t\n' >> "$record"
+out=$(WA_RECORDED_ROWS="$record" bash scripts/required-rows.sh --paths docs/README.md 2> "$WORK/rec.err")
+grep -qF 'no record line for this row' "$WORK/rec.err" || fail "an unrecorded row was not named: $(head -3 "$WORK/rec.err")"
+grep -qxF scripts/test-product-version.lua <<< "$out" || fail "an unrecorded row was not selected always: test-product-version.lua"
+ok
+# 8. AN UNUSABLE RECORD MAKES EVERY ROW READ EVERYTHING, and says why: a tree this history does not contain, or
+#    a file with no '# generator' line (the hand-edit case - only the recording run writes it).
+printf '%s\n# tree 0000000000000000000000000000000000000000\n' "$gen" > "$record"
+printf 'scripts/test-required-rows.lua\tdeadbeef\tdocs/README.md\t\n' >> "$record"
+out=$(WA_RECORDED_ROWS="$record" bash scripts/required-rows.sh --paths docs/README.md 2> "$WORK/rec.err")
+grep -qF 'every row reads everything' "$WORK/rec.err" || fail "an unusable record did not make every row read everything: $(head -3 "$WORK/rec.err")"
+grep -qF 'is not a commit here' "$WORK/rec.err" || fail "an unusable record did not say why: $(head -3 "$WORK/rec.err")"
+grep -qxF scripts/test-product-version.lua <<< "$out" || fail "an unusable record did not select every row"
+printf '# tree %s\n' "$head_sha" > "$record"
+printf 'scripts/test-required-rows.lua\tdeadbeef\tdocs/README.md\t\n' >> "$record"
+out=$(WA_RECORDED_ROWS="$record" bash scripts/required-rows.sh --paths docs/README.md 2> "$WORK/rec.err")
+grep -qF 'no "# generator" line' "$WORK/rec.err" || fail "a hand-written record (no generator line) was not named as unusable: $(head -3 "$WORK/rec.err")"
+ok
+
+# 9. FAIL CLOSED ON A SCRATCH THAT CANNOT BE MADE (amend 1): a selection that cannot consult a record which
+#    exists is not a selection - the whole suite runs, named, not the rules' narrow answer.
+TMPDIR=/nonexistent-for-the-record bash scripts/required-rows.sh --paths docs/README.md > "$WORK/fc.out" 2> "$WORK/fc.err"; status=$?
+[ "$status" = 3 ] || fail "a failing mktemp did not answer the whole suite (exit $status)"
+[ "$(sed -n '$p' "$WORK/fc.out")" = '*' ] || fail "a failing mktemp did not print '*': $(cat "$WORK/fc.out")"
+grep -qF 'mktemp failed' "$WORK/fc.err" || fail "a failing mktemp did not say why: $(cat "$WORK/fc.err")"
+ok
+# 10. FAIL CLOSED WHEN THE RECORD IS ABSENT HERE BUT PRESENT ON MAIN (amend 1): print '# no record: rules only'
+#     and answer the whole suite - a tree that cannot see the map proves nothing by narrowing.
+WA_RECORDED_ROWS=/nonexistent/rows.tsv bash scripts/required-rows.sh --paths docs/README.md > "$WORK/fc2.out" 2> "$WORK/fc2.err"; status=$?
+[ "$status" = 3 ] || fail "an absent record on a tree whose HEAD has one did not answer the whole suite (exit $status)"
+[ "$(sed -n '$p' "$WORK/fc2.out")" = '*' ] || fail "an absent record did not print '*': $(cat "$WORK/fc2.out")"
+grep -qF '# no record: rules only' "$WORK/fc2.err" || fail "an absent record was not named: $(cat "$WORK/fc2.err")"
+ok
+# 11. THE RECORD IS AN INPUT OF EVERY SELECTION (amend 2): a diff that changes the record or its reader cannot be
+#     judged by that record, so the whole suite runs, by name - which is also what makes a hand edit of an input
+#     list impossible to land without proving everything.
+for owner in records/rows.tsv scripts/lib/recorded-readers.sh; do
+  bash scripts/required-rows.sh --paths "$owner" > "$WORK/own.out" 2> "$WORK/own.err"; status=$?
+  [ "$status" = 3 ] || fail "a diff touching $owner did not answer the whole suite (exit $status)"
+  [ "$(sed -n '$p' "$WORK/own.out")" = '*' ] || fail "a diff touching $owner did not print '*': $(cat "$WORK/own.out")"
+  grep -qF "$owner" "$WORK/own.err" || fail "a diff touching $owner did not name it: $(cat "$WORK/own.err")"
+done
+ok
+# 12. A STALE INPUT SET (amends 3 and 4): a file A that gained a require of a new file B is the case - the diff
+#     touches only B, the record cannot know B, and the row that reads A may now read B, so it is selected.
+#     Fixture: the record's tree is an ancestor, one row's recorded input is a file that changed since it.
+stale_base=$(git rev-parse HEAD~40 2>/dev/null || true)
+[ -n "$stale_base" ] || fail "the fixture cannot be built: HEAD~40 is not a commit here"
+row_with_input=""; moved_input=""
+while IFS= read -r f; do
+  r=$(awk -F'\t' -v p="$f" '/^#/{next} { m=split($3,a," "); for(i=1;i<=m;i++) if(a[i]==p){print $1; exit} }' records/rows.tsv)
+  [ -n "$r" ] && { row_with_input=$r; moved_input=$f; break; }
+done < <(git diff --name-only "$stale_base" HEAD 2>/dev/null)
+[ -n "$row_with_input" ] || fail "the fixture cannot be built: no recorded row reads a file changed since $stale_base"
+printf '%s\n# tree %s\n' "$gen" "$stale_base" > "$record"
+printf '%s\tdeadbeef\t%s\t\n' "$row_with_input" "$moved_input" >> "$record"
+out=$(WA_RECORDED_ROWS="$record" bash scripts/required-rows.sh --paths docs/README.md 2> "$WORK/rec.err")
+grep -qxF "$row_with_input" <<< "$out" || fail "a row whose recorded input ($moved_input) changed since the record was not selected for an unknown path: $row_with_input"
+grep -qF 'whose recorded inputs moved since the record' "$WORK/rec.err" || fail "the stale-input selection was not named with its reason: $(head -5 "$WORK/rec.err")"
+grep -qF 'docs/README.md' "$WORK/rec.err" || fail "the unknown path was not named: $(head -5 "$WORK/rec.err")"
+ok
+
 echo "required rows ok ($checks checks, $rules rules in the map)"

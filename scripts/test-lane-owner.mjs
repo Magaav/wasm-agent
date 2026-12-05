@@ -1,0 +1,202 @@
+#!/usr/bin/env node
+// The owned land lane (change/wa-owns-the-lane): a wa session may OWN the lane, never execute it.
+//
+// WHAT THIS CAN FAIL ON:
+//   * an operator verb (grant, clear, install-unit) that runs inside a wa session - a model granting itself the lane;
+//   * a lease that is expired, foreign, world-readable or malformed and still admits a landing;
+//   * a request admitted with no green proof, a red proof, a proof of another commit, or a moved tip;
+//   * a STOPPED lane, or a lane with no owner, that takes a request instead of waiting;
+//   * a rejection that does not stop the lane;
+//   * the lane's own files missing from the review list (a lane that could land a change to its own rules);
+//   * landing-queue losing its session guard in the move to lib/lane-guard.mjs.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+import {grant, revoke, leaseActive, stopped, stop, clearStop, admit, greenProof, ownerOf, leasePath, auditPath, MAX_HOURS} from './lib/lane-lease.mjs';
+import {sessionContext, LANE_MARKERS, operatorVerdict} from './lib/lane-guard.mjs';
+import {openJournal, submit, lastState, show, verdict} from './lib/queue/journal.mjs';
+import {runOnce} from './q-runner.mjs';
+import {loadPolicy, evaluate} from './lib/queue/policy.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(HERE, '..');
+let checks = 0;
+const fail = (message) => { console.error(`FAIL test-lane-owner: ${message}`); process.exit(1); };
+const ok = (condition, message) => { if (!condition) fail(message); checks += 1; };
+const eq = (actual, expected, message) => ok(Object.is(actual, expected), `${message} (got ${JSON.stringify(actual)}, wanted ${JSON.stringify(expected)})`);
+
+const home = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'wa-lane-owner-'));
+process.on('exit', () => { try { fs.rmSync(home, {recursive: true, force: true}); } catch { /* best effort */ } });
+const now = 1_800_000_000;
+const SHA = 'a'.repeat(40), OTHER = 'b'.repeat(40);
+const request = (extra = {}) => ({id: 1, branch: 'change/x', sha: SHA, note: 'owner:sess-1', ...extra});
+const greenOf = (sha) => [{verdict: 'green', sha, seconds: 300}];
+
+// ---- 1. the guard is one rule, and it still refuses a session ------------------------------------------
+for (const marker of LANE_MARKERS) ok(sessionContext({env: {[marker]: 'x'}, ppidWalk: () => null}) !== null, `${marker} marks a session`);
+ok(sessionContext({env: {WASM_AGENT_IN_TURN: '1'}, ppidWalk: () => null}) !== null, 'WASM_AGENT_IN_TURN=1 marks a session');
+ok(sessionContext({env: {}, ppidWalk: () => 'wa chat'}) !== null, 'a wa chat ancestor marks a session');
+eq(sessionContext({env: {}, ppidWalk: () => null}), null, 'a plain operator shell is not a session');
+const lq = fs.readFileSync(path.join(ROOT, 'scripts', 'landing-queue.mjs'), 'utf8');
+ok(/import \{sessionContext\} from '\.\/lib\/lane-guard\.mjs'/.test(lq), 'landing-queue takes its session guard from lib/lane-guard.mjs');
+ok(/const worker = sessionContext\(extra\)/.test(lq), 'and still refuses land/reconcile with it');
+ok(!/function sessionContext|function waAncestor|const LANE_MARKERS/.test(lq), 'and holds no second copy of it (no zombies)');
+
+// ---- 1b. who may use an operator's verb (Victor, 04/12) -------------------------------------------------
+// A wa he typed at his own prompt may; anything spawned may not. The lineage is injected: a row cannot manufacture a
+// terminal, a second wa or a subagent, and a rule nobody can test is a rule that rots.
+{
+  const TTY = 34818;
+  const shell = (argv = ['/usr/bin/bash']) => ({pid: 10, base: 'bash', argv, tty: TTY});
+  const wa = (pid, argv = ['wa'], tty = TTY) => ({pid, base: 'wa', argv, tty});
+  const term = {pid: 5, base: 'foot', argv: ['foot'], tty: 0};
+  const tool = {pid: 30, base: 'bash', argv: ['/bin/bash', '-c', 'node scripts/lane-owner.mjs clear'], tty: TTY};
+  const sup = {pid: 25, base: 'wa-operations-supervisor', argv: ['wa-operations-supervisor', '--port', '0'], tty: TTY};
+  const top = () => [tool, sup, wa(20), shell(), term];
+  const verdictOf = (env, lineage) => operatorVerdict({env, lineage});
+
+  const plain = verdictOf({}, () => []);
+  ok(plain.allowed && plain.who === 'operator', 'a shell with no wa above it is the operator');
+  const typed = verdictOf({}, top);
+  ok(typed.allowed && typed.who === 'top-level session', `a wa typed at a prompt on a terminal may (${typed.why})`);
+  ok(verdictOf({}, () => [tool, sup, wa(20), shell(['-bash']), term]).allowed, 'a login shell is a prompt too');
+  ok(verdictOf({WASM_AGENT_PROVENANCE: 'orchestrator'}, top).allowed, 'provenance orchestrator alone does not make a session spawned');
+
+  for (const marker of LANE_MARKERS) ok(!verdictOf({[marker]: 'x'}, top).allowed, `${marker} makes it a spawned session, whatever is above it`);
+  ok(!verdictOf({WASM_AGENT_IN_TURN: '1'}, top).allowed, 'WASM_AGENT_IN_TURN=1 (a turn the node or a parent runs) is spawned');
+  const child = verdictOf({WASM_AGENT_PROVENANCE: 'child'}, top);
+  ok(!child.allowed && /subagent/.test(child.why), `WASM_AGENT_PROVENANCE=child - a subagent task - is spawned (${child.why})`);
+  const nested = verdictOf({}, () => [tool, sup, wa(40, ['wa', 'chat', '--once', 'do it']), tool, sup, wa(20), shell(), term]);
+  ok(!nested.allowed && /under another wa session/.test(nested.why), `a wa started under another wa is spawned (${nested.why})`);
+  ok(!verdictOf({}, () => [tool, sup, wa(20, ['wa'], 0), shell(), term]).allowed, 'a wa with no terminal is spawned');
+  ok(!verdictOf({}, () => [tool, sup, wa(20), shell(['/usr/bin/bash', 'factory/worker.sh']), term]).allowed, 'a wa started by a script is spawned');
+  ok(!verdictOf({}, () => [tool, sup, wa(20), shell(['bash', '-c', 'wa chat --once x']), term]).allowed, 'a wa started by bash -c is spawned');
+  ok(!verdictOf({}, () => [tool, sup, wa(20), {pid: 9, base: 'node', argv: ['node', 'runner.mjs'], tty: TTY}]).allowed, 'a wa started by a program is spawned');
+  ok(!verdictOf({}, () => [tool, sup, wa(20)]).allowed, 'a wa whose parent cannot be read is spawned: unknown is never top-level');
+  const node = verdictOf({}, () => [tool, {pid: 20, base: 'wa', argv: ['wa', 'serve', '--port', '8799'], tty: 0}]);
+  ok(node.allowed && node.who === 'operator', 'the node (wa serve) is not a session, as before: its turns carry WASM_AGENT_IN_TURN');
+
+  const owner = fs.readFileSync(path.join(ROOT, 'scripts', 'lane-owner.mjs'), 'utf8');
+  const queue = fs.readFileSync(path.join(ROOT, 'scripts', 'queue.mjs'), 'utf8');
+  ok(/const verdict = operatorVerdict\(\)/.test(owner), 'lane-owner decides its operator verbs with operatorVerdict');
+  ok(/const asker = operatorVerdict\(\)/.test(queue) && /a spawned session cannot approve/.test(queue), 'and queue.mjs approve refuses a spawned session with the same rule');
+  // THE LANDER'S OWN PATH (measured 05/12): after a reboot the unit inherited a PATH with no ~/.local/bin,
+  // so `wa` was missing, the component gate answered `unknown` and every landing was refused. The unit now
+  // states the PATH it runs with; this row fails if it goes back to inheriting whatever started it.
+  ok(/Environment="PATH=%h\/\.local\/bin:/.test(owner), 'the lane unit names a PATH with the operator bin dir (wa) on it');
+  ok(!/Environment="?\$PATH/.test(owner), 'and not the caller PATH: a unit that inherits one cannot say what it ran with');
+}
+
+// ---- 2. the operator verbs refuse inside a session, by the CLI itself -----------------------------------
+const cli = path.join(ROOT, 'scripts', 'lane-owner.mjs');
+for (const verb of [['grant', '--session', 'sess-1'], ['clear'], ['install-unit']]) {
+  const out = spawnSync(process.execPath, [cli, ...verb], {encoding: 'utf8', env: {...process.env, HOME: home, WASM_AGENT_IN_TURN: '1'}});
+  eq(out.status, 3, `${verb[0]} inside a session exits 3`);
+  ok(/refused inside a wa session/.test(out.stderr), `${verb[0]} says why: ${out.stderr.trim()}`);
+}
+ok(!fs.existsSync(leasePath(home)), 'and no lease was written by the refused grant');
+
+// ---- 3. the lease ---------------------------------------------------------------------------------------
+eq(leaseActive({home, now}).ok, false, 'no lease, no owner');
+let threw = null;
+try { grant({home, session: 'sess-1', hours: MAX_HOURS + 1, now}); } catch (e) { threw = e.message; }
+ok(threw && /at most/.test(threw), 'a lease longer than the cap is refused');
+threw = null;
+try { grant({home, session: 'bad id!', now}); } catch (e) { threw = e.message; }
+ok(threw !== null, 'a malformed session id is refused');
+grant({home, session: 'sess-1', hours: 1, now, by: 'row'});
+eq((fs.statSync(leasePath(home)).mode & 0o777), 0o600, 'the lease is 0600');
+eq(leaseActive({home, now}).ok, true, 'a granted lease is active');
+eq(leaseActive({home, now: now + 3601}).ok, false, 'and expires on time');
+fs.chmodSync(leasePath(home), 0o644);
+eq(leaseActive({home, now}).ok, false, 'a world-readable lease is not a lease');
+fs.chmodSync(leasePath(home), 0o600);
+eq(ownerOf('owner:sess-1'), 'sess-1', 'the owner is read from the note');
+eq(ownerOf('needs_review'), null, 'a note with no owner has none');
+
+// ---- 4. admission ---------------------------------------------------------------------------------------
+eq(admit({home, request: request(), proofs: greenOf(SHA), tip: SHA, now}).ok, true, 'owner + tip + green proof is admitted');
+let a = admit({home, request: request({note: 'owner:sess-2'}), proofs: greenOf(SHA), tip: SHA, now});
+eq(a.ok, false, 'a foreign owner is refused'); eq(a.wait, undefined, 'and rejected, not left waiting');
+a = admit({home, request: request(), proofs: [], tip: SHA, now});
+eq(a.ok, false, 'no proof is refused');
+a = admit({home, request: request(), proofs: [{verdict: 'red', sha: SHA}], tip: SHA, now});
+eq(a.ok, false, 'a red proof is refused');
+a = admit({home, request: request(), proofs: greenOf(OTHER), tip: SHA, now});
+eq(a.ok, false, 'a green proof of another commit is refused');
+a = admit({home, request: request(), proofs: greenOf(SHA), tip: OTHER, now});
+eq(a.cause, 'stale_sha', 'a moved tip is stale_sha');
+a = admit({home, request: request(), proofs: greenOf(SHA), tip: SHA, now: now + 7200});
+eq(a.wait, true, 'an expired lease WAITS (the request stays queued)');
+eq(greenProof([{verdict: 'red', sha: SHA}, {verdict: 'green', sha: SHA, seconds: 9}], SHA).seconds, 9, 'the green proof is found past a red one');
+
+// ---- 5. the runner: waits, rejects, stops, lands --------------------------------------------------------
+const db = openJournal(path.join(home, 'journal.db'));
+const calls = [];
+const steps = {merge: async () => { calls.push('merge'); return {ok: true}; }, rows: async () => ({ok: true}), push: async () => ({ok: true, mainSha: 'c0ffee'})};
+const gateFor = (proofs, tip) => async (row) => admit({home, request: row, proofs, tip, now});
+const onRejected = (row, payload) => stop(home, {why: `#${row.id} rejected (${payload.cause})`, request: row.id});
+const one = submit(db, {branch: 'change/x', sha: SHA, mission: 'x', note: 'owner:sess-1'});
+revoke({home, why: 'row'});
+let done = await runOnce(db, {repo: home, steps, gate: gateFor(greenOf(SHA), SHA), onRejected});
+eq(done.outcome, 'waiting', 'no owner: the runner waits'); eq(calls.length, 0, 'and the lander never ran');
+eq(lastState(db, one.id), 'queued', 'and the request is still queued');
+grant({home, session: 'sess-1', hours: 1, now, by: 'row'});
+stop(home, {why: 'row'});
+done = await runOnce(db, {repo: home, steps, gate: gateFor(greenOf(SHA), SHA), onRejected});
+eq(done.outcome, 'waiting', 'STOPPED: the runner waits'); eq(calls.length, 0, 'and the lander never ran');
+clearStop(home);
+done = await runOnce(db, {repo: home, steps, gate: gateFor([], SHA), onRejected});
+eq(done.outcome, 'rejected', 'no proof: rejected'); eq(calls.length, 0, 'and the lander never ran');
+ok(stopped(home) !== null, 'a rejection STOPS the lane');
+clearStop(home);
+const two = submit(db, {branch: 'change/y', sha: OTHER, mission: 'y', note: 'owner:sess-1'});
+done = await runOnce(db, {repo: home, steps, gate: gateFor(greenOf(OTHER), OTHER), onRejected});
+eq(done.outcome, 'landed', 'owner + proof + tip: landed'); eq(calls.length, 1, 'the lander ran once');
+eq(show(db, two.id).verdict.verdict, 'landed', 'the journal says landed');
+const log = fs.readFileSync(auditPath(home), 'utf8');
+ok(/"event":"granted"/.test(log) && /"event":"stopped"/.test(log) && /"event":"cleared"/.test(log), 'every lease decision is in the audit log');
+db.close();
+
+// ---- 6. self-protection: the lane's own files wait for a person ------------------------------------------
+const policy = loadPolicy(path.join(ROOT, 'policies', 'landing-policy.json'));
+for (const file of ['scripts/landing-queue.mjs', 'scripts/lane-owner.mjs', 'scripts/lib/lane-lease.mjs', 'scripts/lib/lane-guard.mjs', 'scripts/q-runner.mjs', 'scripts/lib/queue/steps.mjs', 'policies/landing-policy.json', 'vault/wa_vault.py']) {
+  const answer = evaluate(policy, [file]);
+  ok(answer.needsReview === true, `${file} needs review: ${JSON.stringify(answer)}`);
+}
+eq(evaluate(policy, ['lua/core/chat.lua']).needsReview, false, 'an ordinary file does not');
+
+// ---- 7. the lander lands on behalf of the owner, and says an owner refusal as one (04/12) ----------------
+const stepsSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'lib', 'queue', 'steps.mjs'), 'utf8');
+ok(/'--owner', owner]/.test(stepsSrc), 'the lander passes --owner to landing-queue land');
+ok(/owner_required|owner_stale/.test(stepsSrc), 'an owner refusal is policy_refused, not own_rows_red');
+const {landingQueueLand} = await import('./lib/queue/steps.mjs');
+const noOwner = await landingQueueLand({canonical: home})({request: {id: 9, branch: 'change/x', sha: SHA, note: ''}});
+eq(noOwner.ok, false, 'a request with no owner is refused');
+eq(noOwner.cause, 'policy_refused', 'and named as policy_refused');
+
+// ---- 8. a request the lane rejected for its own bug can be reopened; any other rejection stays closed (04/12) ----
+const {reopenRejected, LANE_BUG_CAUSES} = await import('./lib/lane-lease.mjs');
+const rdb = openJournal(path.join(home, 'reopen.db'));
+const bug = submit(rdb, {branch: 'change/bugged', sha: 'c'.repeat(40), mission: 'b', note: 'owner:sess-1'});
+verdict(rdb, bug.id, {verdict: 'rejected', cause: 'own_rows_red', payload: {cause: 'own_rows_red', detail: 'owner_required: no harness session id'}});
+const real = submit(rdb, {branch: 'change/real', sha: 'd'.repeat(40), mission: 'r', note: 'owner:sess-1'});
+verdict(rdb, real.id, {verdict: 'rejected', cause: 'own_rows_red', payload: {cause: 'own_rows_red', detail: 'scripts/test-x.lua failed an assertion'}});
+let why = null;
+why = reopenRejected(rdb, bug.id, {why: 'short', home}).why;
+ok(/at least 8/.test(why), 'a reopen needs a real reason');
+why = reopenRejected(rdb, real.id, {why: 'the reviewed rejection stands', home});
+ok(why.ok === false && /not a lane bug/.test(why.why), 'a rejection for a real failure is not reopened');
+ok(show(rdb, real.id).verdict !== null, 'and its verdict is still there');
+const ok1 = reopenRejected(rdb, bug.id, {why: 'lane passed no --owner (fixed in aacefefd6)', home});
+eq(ok1.ok, true, 'a lane-bug rejection reopens');
+eq(show(rdb, bug.id).verdict, null, 'its verdict is removed');
+eq(lastState(rdb, bug.id), 'queued', 'and it is queued again');
+ok(/"event":"reopened"/.test(fs.readFileSync(auditPath(home), 'utf8')), 'the reopen is in the audit log');
+eq(reopenRejected(rdb, bug.id, {why: 'again please', home}).ok, false, 'a second reopen of an open request is refused');
+rdb.close();
+ok(LANE_BUG_CAUSES.includes('owner_required'), 'owner_required is a lane-bug cause');
+
+console.log(`lane-owner: ${checks} checks ok`);

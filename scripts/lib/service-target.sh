@@ -126,7 +126,7 @@ wa_service_exec_line() {
 }
 
 wa_service_exec_start() {
-  local unit value file
+  local unit value file scope
   if [ -n "${WA_SERVICE_UNIT_FILE:-}" ]; then wa_service_exec_line "${WA_SERVICE_UNIT_FILE}"; return 0; fi
   unit="$(wa_service_unit "${1:-}")"
   # THE SYSTEMCTL A ROW GAVE THIS RUN (25/11). `WA_SENTINEL_UNIT_SYSTEMCTL` is the variable every other
@@ -134,9 +134,15 @@ wa_service_exec_start() {
   # probe was the one door that ignored it - so a scratch deploy asked the LIVE systemctl about the LIVE unit
   # and read the operator's install as its own. A plain `systemctl` here is the operator's service.
   local systemctl_bin="${WA_SENTINEL_UNIT_SYSTEMCTL:-systemctl}"
-  if command -v "$systemctl_bin" >/dev/null 2>&1; then
+  # ...and in the scope the unit lives in (02/12): a bare `systemctl show` cannot see a `systemd --user` unit,
+  # which is what this laptop's node is, so the question went unanswered on the machine that needed it.
+  if command -v "$systemctl_bin" >/dev/null 2>&1 && scope="$(wa_service_scope "$unit")"; then
     # systemd's own answer, drop-ins and all: `{ path=/home/ubuntu/.local/bin/wa ; argv[]=... ; ... }`.
-    value="$("$systemctl_bin" show "$unit" -p ExecStart --value 2>/dev/null | tr -d '\r')"
+    if [ -n "$scope" ]; then
+      value="$("$systemctl_bin" --user show "$unit" -p ExecStart --value 2>/dev/null | tr -d '\r')"
+    else
+      value="$("$systemctl_bin" show "$unit" -p ExecStart --value 2>/dev/null | tr -d '\r')"
+    fi
     case "$value" in *path=*) printf '%s' "$value"; return 0 ;; esac
   fi
   file="$(wa_service_unit_file "$unit")"
@@ -163,19 +169,127 @@ wa_exec_binary() {
   printf '%s' "$bin"
 }
 
-# The pid systemd says the unit is running, empty when it is not (0 means "not running").
+# THE SCOPE A UNIT LIVES IN (02/12). `systemctl show` without a scope cannot see a `systemd --user` unit,
+# and this machine's node is one: on avell the system manager answered an empty FragmentPath, MainPID=0 and
+# no ExecStart for `wa-serve.service` while the user manager named pid 1133 and the binary. Asking only the
+# system manager is how "which pid is the node" answered "nothing" on the very node that had a node.
+#
+# Prints "--user" or "" (the system manager) and returns 0 when a manager knows the unit; returns 1 when
+# neither does. A fixture that has already answered the question with WA_SERVICE_UNIT_FILE or WA_SERVICE_PID
+# is never asked of the host's own managers - the verify-install fixture on this laptop asked the real user
+# unit for its MainPID before this seam existed.
+wa_service_scope() {
+  local unit="${1:-$(wa_service_unit)}" systemctl_bin scope
+  if [ -n "${WA_SERVICE_SCOPE:-}" ]; then printf '%s' "$WA_SERVICE_SCOPE"; return 0; fi
+  case "${WA_SERVICE_UNIT_FILE:-}${WA_SERVICE_PID:-}" in ?*) return 1 ;; esac
+  systemctl_bin="${WA_SENTINEL_UNIT_SYSTEMCTL:-systemctl}"
+  command -v "$systemctl_bin" >/dev/null 2>&1 || return 1
+  # The user manager first: a unit that a desktop session owns is the shape this rule was measured on.
+  for scope in --user ''; do
+    if [ -n "$scope" ] && ! "$systemctl_bin" --user show-environment >/dev/null 2>&1; then continue; fi
+    if [ -n "$scope" ]; then
+      [ "$("$systemctl_bin" --user show "$unit" -p LoadState --value 2>/dev/null | tr -d '\r')" = loaded ] || continue
+    else
+      [ "$("$systemctl_bin" show "$unit" -p LoadState --value 2>/dev/null | tr -d '\r')" = loaded ] || continue
+    fi
+    printf '%s' "$scope"
+    return 0
+  done
+  return 1
+}
+
+# The pid systemd says the unit is running, empty when it is not (0 means "not running"), asked in the scope
+# the unit lives in.
 wa_service_pid() {
-  local unit value
-  if [ -n "${WA_SERVICE_PID:-}" ]; then printf '%s' "$WA_SERVICE_PID"; return 0; fi
+  local unit value scope
+  if [ -n "${WA_SERVICE_PID:-}" ]; then case "$WA_SERVICE_PID" in 0) ;; *) printf '%s' "$WA_SERVICE_PID" ;; esac; return 0; fi
   # The same one variable as the ExecStart probe above: a row's systemctl answers both questions or neither.
   local systemctl_bin="${WA_SENTINEL_UNIT_SYSTEMCTL:-systemctl}"
   command -v "$systemctl_bin" >/dev/null 2>&1 || return 0
   unit="$(wa_service_unit "${1:-}")"
-  value="$("$systemctl_bin" show "$unit" -p MainPID --value 2>/dev/null | tr -d '\r')"
+  scope="$(wa_service_scope "$unit")" || return 0
+  if [ -n "$scope" ]; then
+    value="$("$systemctl_bin" --user show "$unit" -p MainPID --value 2>/dev/null | tr -d '\r')"
+  else
+    value="$("$systemctl_bin" show "$unit" -p MainPID --value 2>/dev/null | tr -d '\r')"
+  fi
   case "$value" in ''|0) printf '' ;; *) printf '%s' "$value" ;; esac
 }
 
+# --- which pid is the node: ONE ANSWER (02/12, Fable) -------------------------------------------
+#
+# When a systemd unit runs the node, systemd's MainPID *is* the node: the unit owns the process, and a
+# `serve.pid` beside a unit is a second copy of that fact, which goes stale the moment systemd restarts the
+# node without a script watching. MEASURED on avell (02/12): the file named 2335382 - the pid the upgrade of
+# 01/12 11:24 had restarted the unit onto - while the unit's MainPID was 1133, started by systemd at the next
+# boot with nothing to rewrite the file. The node was fine; the RECORD was stale.
+#
+# So the answer is asked in this order, and nothing else answers:
+#   1. the unit, in the scope the unit lives in (wa_service_scope: the user manager first, then the system
+#      manager - never a bare `systemctl`). A source of `unit` means the pid file was NOT read: no caller of
+#      this function reads it, and no caller may read it on its own.
+#   2. without a unit, the install's serve.pid counts only when it names the process holding the node's port.
+#      A file that names anything else is a stale copy, and it is SAID (WA_NODE_PID_CLAIM), never trusted:
+#      the port holder is the answer, with the disagreement in the sentence.
+#   3. with no unit and nothing listening, the file is all there is and the claim says so.
+#
+# Callers use wa_read_node_pid (fill WA_NODE_PID / WA_NODE_PID_SOURCE / WA_NODE_PID_CLAIM / WA_NODE_UNIT in
+# their own shell) or wa_node_pid for the pid alone.
+wa_read_node_pid() { # [unit] -> WA_NODE_PID, WA_NODE_PID_SOURCE (unit|file|port|none), WA_NODE_PID_CLAIM, WA_NODE_UNIT
+  local unit="${1:-}" pid holder install serve recorded port scope
+  WA_NODE_PID=""; WA_NODE_PID_SOURCE=none; WA_NODE_PID_CLAIM=""; WA_NODE_UNIT=""
+  port="$(wa_node_port)"
+  unit="$(wa_service_unit "$unit")"
+  # 1. A unit that runs the node owns its pid, and the file is not read. WA_SERVICE_PID is a fixture answer to
+  #    the same question, so a row states the machine without running a unit manager.
+  pid="$(wa_service_pid "$unit")"
+  if [ -n "$pid" ]; then
+    WA_NODE_PID="$pid"; WA_NODE_PID_SOURCE=unit; WA_NODE_UNIT="$unit"
+    WA_NODE_PID_CLAIM="the unit $unit runs the node: MainPID $pid, and no serve.pid is read while a unit owns it"
+    return 0
+  fi
+  # 2. No unit: the file counts only when it names the port holder.
+  install="$(wa_install_target)"
+  serve="$install/serve.pid"
+  recorded="$(tr -d '[:space:]' < "$serve" 2>/dev/null)"
+  holder="$(wa_port_pid "$port")"
+  if [ -n "$holder" ] && [ -n "$recorded" ] && [ "$recorded" = "$holder" ]; then
+    WA_NODE_PID="$recorded"; WA_NODE_PID_SOURCE=file
+    WA_NODE_PID_CLAIM="serve.pid $serve names $recorded, which is the process on :$port"
+    return 0
+  fi
+  if [ -n "$holder" ]; then
+    WA_NODE_PID="$holder"; WA_NODE_PID_SOURCE=port
+    WA_NODE_PID_CLAIM="no unit runs this node: :$port is held by pid $holder${recorded:+, and serve.pid $serve names $recorded, which is not that process - the file is stale and is not trusted}"
+    return 0
+  fi
+  # 3. Nothing is listening: the file is a record of a pid, said as such.
+  if [ -n "$recorded" ]; then
+    WA_NODE_PID="$recorded"; WA_NODE_PID_SOURCE=file
+    WA_NODE_PID_CLAIM="nothing listens on :$port; serve.pid $serve names $recorded, and that is said, not trusted"
+    return 0
+  fi
+  WA_NODE_PID_CLAIM="nothing names the node: no unit runs it, serve.pid $serve does not exist, and nothing listens on :$port"
+}
+
+# The pid alone, for a caller that wants no sentence.
+wa_node_pid() { wa_read_node_pid "${1:-}"; printf '%s' "$WA_NODE_PID"; }
+
 # --- the running node --------------------------------------------------------------------------
+# CAN THIS MACHINE BE ASKED WHO HOLDS A PORT AT ALL? `wa_port_pid` answers from `ss`, from `netstat`, or from
+# the kernel's /proc - and any of the three can be missing: a slim image ships no `ss`, a container no
+# `netstat`, a host without procfs no /proc. An empty pid is then ambiguous, because "nothing is listening" and
+# "nothing here can say" are the same empty string, and a caller that reads the second as the first reports a
+# healthy node as broken. That is lesson les-f74ed81fd1cd exactly: with `ss` off the PATH, verify-install called
+# a healthy install FAILED. This is that distinction as one function - the name of the probe that can answer,
+# or empty when none can.
+wa_port_probe() {
+  if command -v ss >/dev/null 2>&1; then printf 'ss'; return 0; fi
+  if command -v netstat >/dev/null 2>&1; then printf 'netstat'; return 0; fi
+  if [ -d "${WA_PROC_ROOT:-/proc}/net" ]; then printf 'proc'; return 0; fi
+  printf ''
+}
+
 # The pid listening on a TCP port, empty when nothing is or when this machine cannot be asked. `ss` first
 # because it names the pid directly; `netstat -ano` on Windows, matching the *local* address only; and
 # `/proc` last, because a container image often carries none of the tools and answered "nothing is

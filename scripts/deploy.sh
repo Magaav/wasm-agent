@@ -106,6 +106,15 @@ command -v wa_status >/dev/null 2>&1 || { wa_status() { :; }; wa_status_follow()
 # A deploy without the lib still writes a usable record: no phases is `[]`, never an absent field a reader
 # has to distinguish from an old record's.
 command -v wa_phases_json >/dev/null 2>&1 || wa_phases_json() { printf '[]'; }
+# Where an update's seconds went (scripts/lib/update-times.sh, C3): upgrade.sh records the idle wait and the moment the
+# new build answered; write_result folds them in. Without the lib the members are null, never invented.
+for update_times_lib in "$(dirname "$0")/lib/update-times.sh" "$(cd "$(dirname "$0")/.." && pwd)/scripts/lib/update-times.sh"; do
+  [ -f "$update_times_lib" ] && { . "$update_times_lib"; break; }
+done
+command -v wa_update_times_json >/dev/null 2>&1 || {
+  wa_update_times_json() { printf '"at_epoch":%s,"idle_wait_s":null,"healthy_epoch":null' "$(date +%s)"; }
+  wa_update_times_reset() { :; }
+}
 # WHICH node, and a named refusal when there is none (scripts/lib/node-runtime.sh, 21/11). A deploy run from
 # a node's own serve operation inherits that service's PATH, which does not carry the user's Node install: step
 # 0c then died with "line 436: node: command not found" and the operator's only fix was to hand-install node
@@ -209,6 +218,7 @@ write_result() { # ok detail [verdict] [problems]
     "${SENTINEL_NEW_PID:-${SENTINEL_WATCH_PID:-}}" "$(_esc "$2")" "$(_esc "$REASON")" \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(_esc "$REQUEST_ID")" "$(_esc "$EXPECTED_SHA")" "$(wa_phases_json)" \
     "$(_esc "${DEPLOY_OUTCOME:-}")" "$(_esc "${NEWEST_PROVEN:-}")")"
+  record="${record%\}},$(wa_update_times_json "$INSTALL_DIR")}"
   if [ "${HOLDS_ALIVE:-1}" = 1 ]; then
     printf '%s\n' "$record" > "$INSTALL_DIR/deploy-result.json" 2>/dev/null || true
   fi
@@ -866,27 +876,47 @@ fi
 # it. Waiting until after the swap is what made the earlier version read someone else's outcome.
 if command -v wa_port_pid >/dev/null 2>&1; then
   LISTENER_PID="$(wa_port_pid "$PORT")"
-  SERVICE_PID="$(wa_service_pid)"
-  RECORDED_PID="$( { tr -d '[:space:]' < "$INSTALL_DIR/serve.pid"; } 2>/dev/null)"
-  EXPECTED_PID="${SERVICE_PID:-$RECORDED_PID}"
+  # WHICH PID IS THE NODE: one answer (02/12), shared with verify-install.sh and upgrade.sh. Under a unit it
+  # is systemd's MainPID and the file beside the install is not read at all; without a unit the file counts
+  # only when it names the process holding the port, and a disagreement is SAID, not trusted.
+  WA_NODE_PID=""; WA_NODE_PID_SOURCE=none; WA_NODE_PID_CLAIM=""; WA_NODE_UNIT=""
+  if command -v wa_read_node_pid >/dev/null 2>&1; then
+    wa_read_node_pid
+  else
+    WA_NODE_PID="$( { tr -d '[:space:]' < "$INSTALL_DIR/serve.pid"; } 2>/dev/null)"
+    WA_NODE_PID_SOURCE="$( [ -n "$WA_NODE_PID" ] && echo file || echo none )"
+    WA_NODE_PID_CLAIM="serve.pid $INSTALL_DIR/serve.pid names ${WA_NODE_PID:-nothing}; no service-target helper beside this script, so nothing asked the machine which pid is the node"
+  fi
+  # THE PORT HOLDER IS NOT "NAMED" (Fable 02/12 14:40Z). wa_read_node_pid answers source=port with the pid of
+  # whoever holds the port, so an EXPECTED_PID taken from it would make "this is the node the deploy will
+  # restart" true for ANY process there - a foreign one included - and the refusal below could never fire.
+  # Only a unit, or a file that names the holder (the library guarantees it did), names the node; a bare port
+  # goes down the "whose install is it" path.
+  case "$WA_NODE_PID_SOURCE" in
+    unit|file) SERVICE_PID="$WA_NODE_PID"; RECORDED_PID="$WA_NODE_PID"; EXPECTED_PID="$WA_NODE_PID" ;;
+    *) SERVICE_PID=""; RECORDED_PID=""; EXPECTED_PID="" ;;
+  esac
   LISTENER_IMAGE=""
   [ -n "$LISTENER_PID" ] && LISTENER_IMAGE="$(wa_pid_image "$LISTENER_PID")"
   LISTENER_DIR=""
   [ -n "$LISTENER_IMAGE" ] && LISTENER_DIR="${LISTENER_IMAGE%/*}"
   [ "$LISTENER_DIR" = "$LISTENER_IMAGE" ] && LISTENER_DIR=""
+  # TWO INSTALLS, ONE PORT - kept from the 29/09 incident and moved to where it can fire: when the process on
+  # the port runs from a different install, no restart this deploy asks for can land on it.
+  if [ -n "$LISTENER_DIR" ] && ! wa_same_dir "$LISTENER_DIR" "$INSTALL_DIR"; then
+    fail "the node holding :$PORT runs $LISTENER_IMAGE, but this deploy would install into $INSTALL_DIR - two installs, one port; installing here would leave the running node untouched and the install that answers unrecorded"
+  fi
   if [ -z "$LISTENER_PID" ]; then
     echo "deploy: nothing is listening on :$PORT; the restart will be the only node on it"
   elif [ -n "$EXPECTED_PID" ] && [ "$EXPECTED_PID" = "$LISTENER_PID" ]; then
-    echo "deploy: :$PORT is held by $(wa_pid_label "$LISTENER_PID"), the node this deploy will restart"
+    echo "deploy: :$PORT is held by $(wa_pid_label "$LISTENER_PID"), the node this deploy will restart ($WA_NODE_PID_CLAIM)"
   elif [ -n "$LISTENER_DIR" ] && wa_same_dir "$LISTENER_DIR" "$INSTALL_DIR"; then
-    # The install is the right one, but nothing on this machine claims that pid: a service that is not running
-    # it, or a serve.pid that is stale. Say which, and carry on rather than refusing on a bookkeeping gap.
-    note ":$PORT is held by $(wa_pid_label "$LISTENER_PID"), whose install is this one, but neither the service (${SERVICE_PID:-none running}) nor serve.pid (${RECORDED_PID:-none recorded}) names it"
+    # The install is the right one, but nothing on this machine names that pid: a service that is not running
+    # it, a serve.pid that names a process that is gone, or a unit this probe could not ask. Say which, and
+    # carry on rather than refusing on a bookkeeping gap.
+    note ":$PORT is held by $(wa_pid_label "$LISTENER_PID"), whose install is this one, and nothing names it: $WA_NODE_PID_CLAIM"
   else
-    fail "cannot bind the port this node will be restarted onto: :$PORT is held by $(wa_pid_label "$LISTENER_PID")${LISTENER_IMAGE:+ (install ${LISTENER_DIR:-unknown})}, and this deploy installs into $INSTALL_DIR with the service (${SERVICE_PID:-none running}) and serve.pid (${RECORDED_PID:-none recorded}) naming neither. Stop that process, or deploy the install it belongs to"
-  fi
-  if [ -n "$LISTENER_DIR" ] && ! wa_same_dir "$LISTENER_DIR" "$INSTALL_DIR"; then
-    fail "the node holding :$PORT runs $LISTENER_IMAGE, but this deploy would install into $INSTALL_DIR - two installs, one port; installing here would leave the running node untouched and the install that answers unrecorded"
+    fail "cannot bind the port this node will be restarted onto: :$PORT is held by $(wa_pid_label "$LISTENER_PID")${LISTENER_IMAGE:+ (install ${LISTENER_DIR:-unknown})}, and this deploy installs into $INSTALL_DIR: $WA_NODE_PID_CLAIM. Stop that process, or deploy the install it belongs to"
   fi
 else
   note "no service-target helper beside this script, so nothing asked who holds :$PORT"
@@ -1355,7 +1385,13 @@ BINARY_LINES
       if [ -n "${WA_DEPLOY_BINARY_SOURCE:-}" ]; then
         BINARY_PROVENANCE="prebuilt-source"
         BINARY_COMMIT="$(git rev-parse HEAD)"
-        BINARY_RELEASE="$WA_DEPLOY_BINARY_SOURCE"
+        # A LOCAL DIRECTORY IS WHERE THE BYTES CAME FROM, NOT WHAT THEY ARE CALLED (item 6, Fable 03/12 12:32Z).
+        # This used to write binary_release=<the path>, so `wa --version` and /health printed
+        # "wasm-agent v0.1.4 . v/var/tmp/node-7507789-rehearsed" - a scratch directory read as a release name,
+        # on a label a person reads. The label is set from the STAGED BINARY'S OWN COMMIT a few lines below
+        # (it is read there), and the directory is recorded as binary_source_dir=.
+        BINARY_RELEASE=""
+        BINARY_SOURCE_DIR="$WA_DEPLOY_BINARY_SOURCE"
         BINARY_SOURCE_COMMIT=""
       else
         BINARY_PROVENANCE="prebuilt-release"
@@ -1385,6 +1421,13 @@ BINARY_LINES
           fail "refused(build_commit_mismatch): the staged binary at $NEW reports commit ${STAGED_COMMIT:0:12} but this deploy took it for ${BINARY_EXPECT_COMMIT:0:12} (release ${BINARY_RELEASE:-unknown}) - the bytes are not the commit they were taken for (a stale cache entry, a mislabelled release, or a manifest whose source_commit is not the build's). Nothing has been replaced and nothing was recorded."
         fi
         [ "$STAGED_COMMIT" = unknown ] && note "the staged binary cannot report its own build; the record below will say binary_commit=unknown and why"
+        # WHAT A LOCAL SOURCE IS CALLED (item 6): the bytes' own build commit, never the directory. A staged
+        # binary that cannot name itself answers `unknown`, which is honest and is also what binary_commit=
+        # says beside it - a path is neither.
+        if [ -n "${BINARY_SOURCE_DIR:-}" ]; then
+          BINARY_RELEASE="$(wa_binary_release_label "${STAGED_COMMIT:-}")"
+          [ "$BINARY_RELEASE" = unknown ] || note "the bytes came from ${BINARY_SOURCE_DIR} and are a build of ${STAGED_COMMIT:0:12}: the record names that commit as the release and the directory as binary_source_dir"
+        fi
       fi
       # The supervisor comes from the SAME verified directory, and it must still be the bytes the manifest
       # pins. WHY (openclaw, 06/11, the first prebuilt deploy of 75ac2964): the node installed and the
@@ -1784,13 +1827,24 @@ stage_lua_tree() {
   head_before="$(git rev-parse HEAD 2>/dev/null)"; dirty_before="$(git status --porcelain 2>/dev/null)"
   rm -rf "$LUA_STAGE" && mkdir -p "$LUA_STAGE" || return 1
   {
-    echo "capabilities $NEW_DIGEST"
-    echo "commit $COMMIT"
+    wa_lua_tree_manifest_header "$COMMIT" "$NEW_DIGEST"
     wa_lua_tree_files "$ROOT" | while read -r f; do
       mkdir -p "$LUA_STAGE/$(dirname "$f")" && cp "$ROOT/$f" "$LUA_STAGE/$f" || exit 1
       printf '%s  %s\n' "$(sha256sum < "$ROOT/$f" | awk '{print $1}')" "$f"
     done
   } > "$LUA_STAGE/manifest.txt" || return 1
+  # THE IDENTITY THE ROLLBACK READS, FROM THE BYTES JUST WRITTEN (03/12, one owner: scripts/lib/lua-tree.sh).
+  # Without these two rows scripts/rollback-node.sh restored the tree and then refused it as unverifiable
+  # (exit 5) on every tree deploy - measured in the avell update rehearsal, RED 2. The digest is the same
+  # schema-tagged digest wa_lua_tree_digest answers for this tree, computed from the hashes already written
+  # rather than paid for a second time.
+  local lua_inputs=""
+  lua_inputs="$(wa_lua_tree_digest_from_manifest "$LUA_STAGE/manifest.txt" 2>/dev/null)" || lua_inputs=""
+  if [ -z "$lua_inputs" ]; then
+    echo "deploy: the staged Lua tree cannot say what it is (no digest from $LUA_STAGE/manifest.txt), so a rollback could not prove it - staging failed" >&2
+    return 1
+  fi
+  wa_lua_tree_manifest_identity "$LUA_STAGE/manifest.txt" "$COMMIT" "$lua_inputs" || return 1
   head_after="$(git rev-parse HEAD 2>/dev/null)"; dirty_after="$(git status --porcelain 2>/dev/null)"
   [ "$head_before" = "$head_after" ] && [ "$dirty_before" = "$dirty_after" ] || return 2
   return 0
@@ -1981,31 +2035,21 @@ WA_UPGRADE_SUPERVISOR="$CANDIDATE_PROGRAMS/$(basename "$NEW_SUPERVISOR")"; expor
 # The staged published binary has been copied to the hash-named candidate: the stage is not install state.
 [ "${PREBUILT_BINARIES:-0}" = 1 ] && rm -rf "$BINARY_STAGE"
 
-# 5e. Keep the pair this install replaces.
+# 5e. The pair this install replaces is kept by THE SWAP'S OWNER, scripts/upgrade.sh (C1 read fix 2, Fable 03/12).
 #
-# `wa update <node> --rollback` has to be a fact on disk, not a release feed to be re-read: the node it
-# is about may be the reason it is needed. So the two binaries and the record that names them are copied
-# into <install>/rollback/ immediately before the install that replaces them, and
-# scripts/rollback-node.sh puts them back. Costs two file copies per install and one `cmp` when the copy
-# is already there; a first install keeps nothing, because there is nothing to keep.
-if [ -f "$INSTALL_DIR/wa" ]; then
-  WA_ROLLBACK_DIR="$INSTALL_DIR/rollback"
-  if mkdir -p "$WA_ROLLBACK_DIR" 2>/dev/null; then
-    for keep in wa wa-sentinel; do
-      [ -f "$INSTALL_DIR/$keep" ] || continue
-      cmp -s "$INSTALL_DIR/$keep" "$WA_ROLLBACK_DIR/$keep" || cp -p "$INSTALL_DIR/$keep" "$WA_ROLLBACK_DIR/$keep" \
-        || note "could not keep $keep for a rollback in $WA_ROLLBACK_DIR (the install continues; --rollback will say rollback_incomplete)"
-    done
-    [ ! -f "$INSTALL_DIR/installed.txt" ] || cp -p "$INSTALL_DIR/installed.txt" "$WA_ROLLBACK_DIR/installed.txt" 2>/dev/null || true
-    printf 'kept_utc=%s\nreplaced_by=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$COMMIT" > "$WA_ROLLBACK_DIR/kept.txt" 2>/dev/null || true
-    echo "deploy: kept the current pair for a rollback in $WA_ROLLBACK_DIR"
-  else
-    note "could not create $WA_ROLLBACK_DIR; this install keeps no rollback copy"
-  fi
-fi
+# `wa update --rollback` restores <install>/rollback/ (scripts/lib/rollback-pair.sh writes it). This deploy used
+# to keep it here AND hand the install to upgrade.sh, which kept it again (TARGET_DIR = INSTALL_DIR) and rewrote
+# kept.txt with the candidate's own commit - two callers of one fact. upgrade.sh is the one that swaps the pair on
+# every path that swaps through it, so it keeps it; this deploy tells it which commit is being installed
+# (WA_UPGRADE_INSTALL_COMMIT on the invocation below), so kept.txt's replaced_by= is the deploy's commit, written
+# once. The ONE path that swaps without upgrade.sh is the version-folder install (WA_VERSION_FOLDERS=1): there the
+# pointer move in scripts/version-install.sh replaces the pair (step 3 below) and upgrade.sh only restarts, so the
+# keep call lives in that branch, immediately before the pointer moves, and upgrade.sh is told it was done.
 
 # 6. Install and restart, through the script that owns that job.
 UPGRADE="$ROOT/scripts/upgrade.sh"
+# every upgrade.sh call below (the version-folder stage and restart, the live install) writes its seconds afresh
+wa_update_times_reset "$INSTALL_DIR"
 [ -f "$UPGRADE" ] || fail "no scripts/upgrade.sh to perform the install"
 if [ -n "$EXPECTED_SHA" ]; then
   [ "$(git rev-parse HEAD)" = "$EXPECTED_SHA" ] && [ -z "$(git status --porcelain)" ] || fail "source changed from expected SHA before install"
@@ -2065,11 +2109,33 @@ case "${WA_VERSION_FOLDERS:-0}" in
     cp -a "$LUA_STAGE" "$VF_STAGE/lua-core" \
       || fail "version_folders_member_failed: lua-core ($LUA_STAGE -> $VF_STAGE/lua-core)"
     [ -d "$ROOT/scripts" ] || fail "version_folders_member_missing: scripts ($ROOT/scripts is not there)"
-    mkdir -p "$VF_STAGE/scripts" && cp -a "$ROOT/scripts/." "$VF_STAGE/scripts/" \
-      || fail "version_folders_member_failed: scripts ($ROOT/scripts -> $VF_STAGE/scripts)"
+    #    The scripts member is the commit's DECLARED PARTS (wa_shipped_copy_scripts, scripts/lib/shipped-manifest.sh):
+    #    the list upgrade.sh installs and a release carries, not every test and bench under scripts/.
+    . "$ROOT/scripts/lib/shipped-manifest.sh"
+    wa_shipped_copy_scripts "$ROOT" "$VF_STAGE" "$NODE_BIN" \
+      || fail "version_folders_member_failed: scripts (the declared parts of $ROOT -> $VF_STAGE/scripts)"
     [ -d "$ROOT/ui" ] || fail "version_folders_member_missing: ui ($ROOT/ui is not there)"
     cp -a "$ROOT/ui" "$VF_STAGE/ui" \
       || fail "version_folders_member_failed: ui ($ROOT/ui -> $VF_STAGE/ui)"
+
+    # 2b. KEEP THE PAIR THE POINTER IS ABOUT TO REPLACE. This is the one deploy path that swaps without upgrade.sh
+    #     (scripts/version-install.sh moves the pointer in step 3; upgrade.sh in step 4 finds the new bytes already
+    #     installed), so the keep is here, and step 4 tells upgrade.sh (WA_UPGRADE_PAIR_KEPT) not to keep the NEW pair
+    #     over it. Same writer as every other path: scripts/lib/rollback-pair.sh.
+    for candidate in "$(dirname "$0")/lib/rollback-pair.sh" "$ROOT/scripts/lib/rollback-pair.sh"; do
+      [ -f "$candidate" ] && . "$candidate" && break
+    done
+    if command -v wa_rollback_pair_keep >/dev/null 2>&1; then
+      wa_rollback_pair_keep "$INSTALL_DIR" "$COMMIT"; KEPT_RC=$?
+      case "$KEPT_RC" in
+        0) echo "deploy: kept the current pair for a rollback in $INSTALL_DIR/rollback (replaced_by=$COMMIT)${WA_ROLLBACK_PAIR_UNVERIFIED:+ - kept UNVERIFIED, there was no pair to protect: $WA_ROLLBACK_PAIR_UNVERIFIED}" ;;
+        3) : ;;
+        6|7) echo "deploy: kept pair untouched: ${WA_ROLLBACK_PAIR_WHY:-rc=$KEPT_RC}" ;;
+        *) note "could not keep the pair the pointer replaces (rc=$KEPT_RC; --rollback will say rollback_incomplete)" ;;
+      esac
+    else
+      note "scripts/lib/rollback-pair.sh is not beside this deploy, so the pair the pointer replaces was not kept"
+    fi
 
     # 3. SEAL it and MOVE THE POINTER - before any restart, so the restart runs a complete, immutable version.
     bash "$ROOT/scripts/version-install.sh" --staging "$VF_STAGE" --commit "$EXPECTED_SHA" --install "$INSTALL_DIR" \
@@ -2081,6 +2147,7 @@ case "${WA_VERSION_FOLDERS:-0}" in
     WA_UPGRADE_FORCE_REASON="$([ "${FORCE:-0}" = 1 ] && printf '%s' "${REASON:-}")" \
       WA_INSTALL_DIR="$INSTALL_DIR" WA_PORT="$PORT" WA_CLIENT_PORT="$CLIENT_PORT" \
       WA_UPGRADE_REASON="$REASON" WA_UPGRADE_VIA=deploy.sh WA_UPGRADE_EMBEDDED_PROVEN="$EMBEDDED_PROVEN" \
+      WA_UPGRADE_PAIR_KEPT=version-folders WA_UPGRADE_INSTALL_COMMIT="$COMMIT" \
       bash "$UPGRADE" "$CANDIDATE" >> "$INSTALL_DIR/deploy-upgrade.log" 2>&1 \
       || {
         # THE ROLLBACK IS THE POINTER (Fable 25/11: rollback = a pointer move + a restart, zero operator steps).
@@ -2139,6 +2206,10 @@ export WA_RUNTIME_WORKTREE="$RUNTIME_PATH"
 # The verified Lua tree replaces the previous one right before the restart. The running node read its
 # Lua once at start, so the swap is invisible to it; a failed upgrade puts the previous tree back.
 rm -rf "$INSTALL_DIR/lua-core.prev"
+# The tree this swap replaces is the tree of the install upgrade.sh keeps a pair of (scripts/lib/rollback-pair.sh
+# stamps its digest into rollback/kept.txt), so it is named to upgrade.sh: "none" when the replaced install had none.
+REPLACED_LUA_TREE=none
+[ ! -d "$INSTALL_DIR/lua-core" ] || REPLACED_LUA_TREE="$INSTALL_DIR/lua-core.prev"
 { [ ! -d "$INSTALL_DIR/lua-core" ] || mv "$INSTALL_DIR/lua-core" "$INSTALL_DIR/lua-core.prev"; } && mv "$LUA_STAGE" "$INSTALL_DIR/lua-core" \
   || fail "cannot swap the Lua tree into $INSTALL_DIR/lua-core"
 restore_lua_tree() {
@@ -2238,6 +2309,7 @@ fi
 WA_UPGRADE_FORCE_REASON="$([ "${FORCE:-0}" = 1 ] && printf '%s' "${REASON:-}")" \
   WA_INSTALL_DIR="$INSTALL_DIR" WA_PORT="$PORT" WA_CLIENT_PORT="$CLIENT_PORT" \
   WA_UPGRADE_REASON="$REASON" WA_UPGRADE_VIA=deploy.sh WA_UPGRADE_EMBEDDED_PROVEN="$EMBEDDED_PROVEN" \
+  WA_UPGRADE_INSTALL_COMMIT="$COMMIT" WA_UPGRADE_REPLACED_LUA_TREE="${REPLACED_LUA_TREE:-}" \
   bash "$UPGRADE" "$CANDIDATE" > "$INSTALL_DIR/deploy-upgrade.log" 2>&1
 # wa-deploy-upgrade-invocation: end
 UPGRADE_STATUS=$?
@@ -2271,13 +2343,22 @@ esac
 # upgrade.sh's own serve.pid.
 # A watching sentinel is not always the node's owner (openclaw: wa-serve.service owns it and upgrade.sh
 # records the new pid in serve.pid), so the listener must match whichever record names it.
-RECORDED="$(tr -d '[:space:]' < "$INSTALL_DIR/serve.pid" 2>/dev/null)"
-if sentinel_supervises "$INSTALL_DIR"; then
+WA_NODE_PID=""; WA_NODE_PID_SOURCE=none; WA_NODE_PID_CLAIM=""; WA_NODE_UNIT=""
+wa_read_node_pid
+# AFTER A RESTART ONLY A UNIT, OR A FILE THAT NAMES THE LISTENER, NAMES THE NEW NODE (Fable 02/12 14:40Z):
+# with source=port the answer is whoever holds the port, so RECORDED=LISTENER would hold by construction and
+# the check below could never fail. Port alone means "nothing named the node that came up", which is exactly
+# the red this check exists for (a second node answering on the port for work this deploy did not do).
+case "$WA_NODE_PID_SOURCE" in
+  unit|file) RECORDED="$WA_NODE_PID" ;;
+  *) RECORDED="" ;;
+esac
+if [ "$WA_NODE_PID_SOURCE" != "unit" ] && sentinel_supervises "$INSTALL_DIR"; then
   SENTINEL_RECORDED="$(sed -n 's/.*"pid":\([0-9]*\).*/\1/p' "${WASM_AGENT_HOME:-$HOME}/.wasm-agent/sentinel/node.json" 2>/dev/null | head -1)"
   [ -n "$SENTINEL_RECORDED" ] && [ "$SENTINEL_RECORDED" = "$LISTENER" ] && RECORDED="$SENTINEL_RECORDED"
 fi
 if [ -z "$RECORDED" ] || [ -z "$LISTENER" ] || [ "$RECORDED" != "$LISTENER" ]; then
-  fail "the node answering on $PORT is pid $LISTENER, not the pid $RECORDED the install recorded - two nodes, one port"
+  fail "the node answering on $PORT is pid ${LISTENER:-none}, not pid ${RECORDED:-none} the install named - two nodes, one port ($WA_NODE_PID_CLAIM)"
 fi
 # An accumulated node.log can contain a bind error from a previous deployment.
 # The recorded child owning this listener is the current startup verdict; a
@@ -2369,6 +2450,21 @@ if [ -f "$INSTALL_DIR/$SENTINEL_NAME" ] && command -v chmod >/dev/null 2>&1; the
   chmod 0755 "$INSTALL_DIR/$SENTINEL_NAME" 2>/dev/null || true
 fi
 # wa-deploy-sentinel-install: end
+# wa-deploy-sentinel-parts: begin
+# THE PARTS LIST NAMES THE SUPERVISOR IT NOW HOLDS (GATE 1, Fable 03/12). upgrade.sh wrote <install>/shipped.txt
+# (install_parts) BEFORE the block above replaced wa-sentinel, so the manifest kept the previous sentinel's digest and
+# verify-install failed a clean update: "changed: install wa-sentinel (94bbdc6aba33 is not 4a527f9f0d7c)" (avell
+# rehearsal 2, run C). The bytes are the ones this deploy meant (cmp against SENTINEL_SOURCE above), so the one owner
+# of the parts list re-reads that one part; a manifest it cannot update is recorded, not hidden.
+if [ -f "$INSTALL_DIR/shipped.txt" ] && [ -f "$ROOT/scripts/lib/shipped-manifest.sh" ]; then
+  command -v wa_shipped_part_reread >/dev/null 2>&1 || . "$ROOT/scripts/lib/shipped-manifest.sh"
+  if wa_shipped_part_reread "$INSTALL_DIR" "$(wa_config_dir)" install "$SENTINEL_NAME"; then
+    echo "deploy: the parts list names the installed $SENTINEL_NAME (${SENTINEL_HASH:0:12})"
+  else
+    post_swap_problem "recording: $INSTALL_DIR/shipped.txt could not be updated with the installed $SENTINEL_NAME, so it still names the previous supervisor's digest"
+  fi
+fi
+# wa-deploy-sentinel-parts: end
 
 # The install's facts are true HERE - the node's bytes, the sentinel's bytes, the shipped upgrade.sh - so the
 # record is written here, before the sentinel proof below, which can refuse entirely on its own. Measured
@@ -2523,6 +2619,9 @@ record_installed() {
         "${BINARY_PROVENANCE:-prebuilt-release}" "$BINARY_RELEASE" "$binary_commit_said"
       [ -z "${BINARY_ID_WHY:-}" ] || printf 'binary_id_why=%s\n' "$BINARY_ID_WHY"
       printf 'binary_source_commit=%s\n' "$binary_commit_said"
+      # WHERE a local build came from, as what it is. Kept OUT of binary_release=, which a person reads as a
+      # version (`wa --version`, /health) and which a rollout compares between nodes.
+      [ -z "${BINARY_SOURCE_DIR:-}" ] || printf 'binary_source_dir=%s\n' "$BINARY_SOURCE_DIR"
       printf 'record_expected=%s\n' "$record_expected"
       [ -z "${record_id_why:-}" ] || printf 'record_id_why=%s\n' "$record_id_why"
     } >> "$record_tmp" || fail "node installed, but the binary source lines could not be written"
@@ -2544,13 +2643,28 @@ record_installed() {
   # instead of re-deriving a diff. A tree that cannot digest it writes no line: an absent record is a known
   # gap the caller falls back from, never a wrong digest.
   if command -v wa_compiled_inputs_digest >/dev/null 2>&1; then
-    BINARY_INPUTS="$(wa_compiled_inputs_digest "${SOURCE_ROOT:-${ROOT:-}}" "$record_commit" 2>/dev/null | tr -d '[:space:]')"
-    case "$BINARY_INPUTS" in
-      *[!0-9a-f]*|"") BINARY_INPUTS="" ;;
-    esac
-    if [ "${#BINARY_INPUTS}" = 64 ]; then
-      printf 'binary_inputs=%s\n' "$BINARY_INPUTS" >> "$record_tmp" || fail "node installed, but the binary inputs line could not be written"
-    fi
+    # BOTH ROWS, EACH FROM ITS OWN FUNCTION, ONE MEANING PER NAME (2026-12-03): compiled_inputs= answers
+    # "does a later commit need a build?" and binary_inputs= answers "is this the same program?" (compiled
+    # inputs AND the files the binary embeds: lua/ and the AGENTS notes). wa_node_binary_reuse reads the row
+    # its node kind needs; a record that carried one digest under both names made a staged node compare a
+    # compiled digest with a full one - never equal - and answer "needed" for every Lua-only landing.
+    # WHICH COMMIT THE DIGEST ROWS DESCRIBE (2026-12-03): the binary's own report when it can give one, else
+    # this deploy's tree - a Lua-fast install records the tree it installs, and record_commit is EMPTY on that
+    # path by design (there the binary is the kept one and commit= is the Lua tree). Without this the rows
+    # were simply not written, and a reader saw a record with no digest at all.
+    _digest_commit="${record_commit:-${COMMIT:-}}"
+    for _row in compiled_inputs binary_inputs; do
+      case "$_row" in
+        compiled_inputs) _want="$(wa_compiled_inputs_digest "${SOURCE_ROOT:-${ROOT:-}}" "$_digest_commit" 2>/dev/null | tr -d '[:space:]')" ;;
+        binary_inputs) _want="$(wa_binary_inputs_digest "${SOURCE_ROOT:-${ROOT:-}}" "$_digest_commit" 2>/dev/null | tr -d '[:space:]')" ;;
+      esac
+      case "$_want" in
+        *[!0-9a-f]*|"") _want="" ;;
+      esac
+      if [ "${#_want}" = 64 ]; then
+        printf '%s=%s\n' "$_row" "$_want" >> "$record_tmp" || fail "node installed, but the $_row line could not be written"
+      fi
+    done
   fi
 
   # Which component bytes this install placed, and where: the core answers every `host.graph_*` call
@@ -2635,10 +2749,21 @@ ship_file() { # source destination what
 # never arrive, because shipping it was the step the refusal skipped. Nine deploys, one afternoon. A deploy
 # that fails its proof still leaves the next one able to read the line.
 DEPLOY_SRC="$ROOT/scripts/deploy.sh"
-[ -f "$DEPLOY_SRC" ] || DEPLOY_SRC="$0"
-if [ -f "$DEPLOY_SRC" ]; then
-  ship_file "$DEPLOY_SRC" "$INSTALL_DIR/scripts/deploy.sh" "deploy.sh beside the binary"
+if [ ! -f "$DEPLOY_SRC" ]; then
+  # THE INSTALLED COPY IS NEVER ITS OWN SOURCE (mission an-install-is-one-commit, Fable 02/12). When the sentinel
+  # runs <install>/scripts/deploy.sh, `$0` IS the installed copy, and the old fallback `DEPLOY_SRC="$0"` then
+  # compared that copy with itself: `cmp -s` said equal, the ship returned 0, and the one script that decides what
+  # a deploy ships could never be refreshed by a deploy. Measured consequence on avell: the install kept 29/11's
+  # deploy.sh for three days while installed.txt named a later commit. A deploy that cannot name its own commit's
+  # deploy.sh REFUSES here; the tree being installed, or the release, is the only source.
+  DEPLOY_SELF_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+  DEPLOY_INSTALLED_DIR="$(cd "$INSTALL_DIR/scripts" 2>/dev/null && pwd)"
+  if [ -n "$DEPLOY_SELF_DIR" ] && [ "$DEPLOY_SELF_DIR" != "$DEPLOY_INSTALLED_DIR" ] && [ -f "$0" ]; then
+    DEPLOY_SRC="$0"
+  fi
 fi
+[ -f "$DEPLOY_SRC" ]   || fail "refused(deploy_source_missing): $ROOT/scripts/deploy.sh is not in the tree this deploy builds from (ROOT=$ROOT), and this deploy is running the INSTALLED copy ($0). The source of a deploy's scripts is the release being installed, never <install>/scripts - a deploy that shipped the installed copy would ship whatever drift it found. Nothing was built and nothing was installed."
+ship_file "$DEPLOY_SRC" "$INSTALL_DIR/scripts/deploy.sh" "deploy.sh beside the binary"
 # The rollback the install above makes possible, beside the install: `wa update <node> --rollback` runs
 # THIS copy through the node's own sentinel, so the verb still works on a node whose tree is behind or
 # broken - which is the state a rollback is for.
@@ -2797,10 +2922,24 @@ fi
 # rollback-node.sh: a rollback runs on a node with no checkout, no network and possibly no healthy node, and it
 # still has to write a record that is the restored binary's own answer.
 ship_file "$ROOT/scripts/lib/install-record.sh" "$INSTALL_DIR/scripts/lib/install-record.sh" "scripts/lib/install-record.sh beside deploy.sh and rollback-node.sh (the record written from the binary, and the ancestry verdict)"
+# ...and the TWO libs rollback-node.sh cannot run without (item 5 of the rollback brief, 03/12). MEASURED in
+# the avell update rehearsal: rollback-node.sh was shipped and scripts/lib/rollback-verify.sh was not, so the
+# installed copy refused `rollback_verify_lib_missing` (exit 4) on exactly the node class it exists for - one
+# with no checkout, no network and possibly no healthy node. scripts/lib/lua-tree.sh (which says which Lua
+# tree a directory holds) is shipped above, beside deploy.sh; it is the same file the rollback reads.
+ship_file "$ROOT/scripts/lib/rollback-verify.sh" "$INSTALL_DIR/scripts/lib/rollback-verify.sh" "scripts/lib/rollback-verify.sh beside rollback-node.sh (which bytes the serving node executes, read from /proc)"
+ship_file "$ROOT/scripts/lib/rollback-pair.sh" "$INSTALL_DIR/scripts/lib/rollback-pair.sh" "scripts/lib/rollback-pair.sh beside upgrade.sh (the pair an install replaces is kept by the install that replaces it)"
+# THE PARTS OF ONE COMMIT (mission an-install-is-one-commit): the one list of what a commit ships
+# (scripts/lib/shipped-set.mjs) and the manifest that makes installed.txt true of every part
+# (scripts/lib/shipped-manifest.sh). upgrade.sh sources the lib from beside itself, so an upgrade without these two
+# beside the binary is an upgrade that cannot ship or record the parts of its commit.
+ship_file "$ROOT/scripts/lib/shipped-manifest.sh" "$INSTALL_DIR/scripts/lib/shipped-manifest.sh" "scripts/lib/shipped-manifest.sh beside deploy.sh and upgrade.sh (the parts manifest)"
+ship_file "$ROOT/scripts/lib/shipped-set.mjs" "$INSTALL_DIR/scripts/lib/shipped-set.mjs" "scripts/lib/shipped-set.mjs beside deploy.sh and upgrade.sh (the declared parts of a commit, expanded)"
 ship_file "$ROOT/scripts/lib/node-pins.sh" "$INSTALL_DIR/scripts/lib/node-pins.sh" "scripts/lib/node-pins.sh beside deploy.sh (this node's own pin, read before anything is built)"
 ship_file "$ROOT/scripts/lib/turn-guard.sh" "$INSTALL_DIR/scripts/lib/turn-guard.sh" "scripts/lib/turn-guard.sh beside deploy.sh"
 # ...and the build's progress file and requirement check, which it sources too (29/10).
 ship_file "$ROOT/scripts/lib/build-status.sh" "$INSTALL_DIR/scripts/lib/build-status.sh" "scripts/lib/build-status.sh beside deploy.sh"
+ship_file "$ROOT/scripts/lib/update-times.sh" "$INSTALL_DIR/scripts/lib/update-times.sh" "scripts/lib/update-times.sh beside deploy.sh and upgrade.sh (where an update's seconds went)"
 ship_file "$ROOT/scripts/lib/deploy-lock.sh" "$INSTALL_DIR/scripts/lib/deploy-lock.sh" "scripts/lib/deploy-lock.sh beside deploy.sh (the build lock a dead holder cannot block)"
 ship_file "$ROOT/scripts/lib/deploy-signal.sh" "$INSTALL_DIR/scripts/lib/deploy-signal.sh" "scripts/lib/deploy-signal.sh beside deploy.sh (the deploy-pending signal)"
 ship_file "$ROOT/scripts/lib/deploy-alive.sh" "$INSTALL_DIR/scripts/lib/deploy-alive.sh" "scripts/lib/deploy-alive.sh beside deploy.sh (the deploy runs for minutes before it writes the deploy-pending signal)"
@@ -2853,6 +2992,13 @@ ship_file "$ROOT/scripts/lib/release_verify.py" "$INSTALL_DIR/scripts/lib/releas
 # is configured"). Fail-closed, but a binary-only node that can never verify installs nothing - and the
 # binary's own embedded list only answers once that binary has the `wa release verify` verb.
 ship_file "$ROOT/config/release-keys.txt" "$INSTALL_DIR/config/release-keys.txt" "config/release-keys.txt beside deploy.sh (the release keys this node trusts)"
+# ...and the PRICES the paid route is metered and gated by (lua/core/spend.lua). The binary carries the Lua
+# and not config/, so a binary node had no price file at all and refused every request on that route BEFORE
+# the model (measured 02/12: model_prices_unreadable: no price file at config/model-prices.json, 0/10 on a
+# published binary). It ships beside the release keys, at the path the tree carries, because the file is the
+# operator own: a reprice is one dated edit of a data file, never a rebuild of the binary. Declared in
+# scripts/deploy-shipped.json, so the one-commit manifest of an upgrade covers it too.
+ship_file "$ROOT/config/model-prices.json" "$INSTALL_DIR/config/model-prices.json" "config/model-prices.json beside deploy.sh (the prices the paid route is gated by)"
 # The command that SIGNS a release, for the node whose vault listener is reachable: `wa land` asks that node
 # to sign the sums of a release built elsewhere and brings the signature back (`lua/core/land.lua`, the `sign`
 # step). A signing host without this file refuses by name (`signer_script_missing`), which is a deployment

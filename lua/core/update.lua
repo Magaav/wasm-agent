@@ -8,8 +8,15 @@
 -- performs it when the node is idle.
 --
 -- The request is a *deploy*, not an `upgrade --binary`, and that distinction is the whole of it: an
--- upgrade installs the node and the UI, while a deploy builds, runs the full test suite, and installs
--- the node, the UI, the sentinel, the scripts and the job templates, recording a commit it verified.
+-- upgrade installs the node and the UI, while a deploy installs the node, the UI, the sentinel, the scripts
+-- and the job templates as ONE commit, and records that commit. What a deploy does to the bytes (read from
+-- scripts/deploy.sh, 03/12): it takes a published build of this commit when one is accepted, or compiles it
+-- (`cargo build --release --offline`); it stages the Lua tree and the pinned components; and before it goes
+-- near the running node it PROVES THE CANDIDATE ALIVE, which is not a test suite - the embedded-runtime check
+-- (scripts/check-embedded-runtime.lua, skipped when the shipping build's receipt already proved these bytes),
+-- the staged-component proof, and `wa serve` on a scratch port and scratch home that must answer `/health`
+-- and `/` within ~10 s (`wa_phase proving`). deploy.sh and upgrade.sh run no scripts/test*, no fast.sh and no
+-- gate: the factory proves a commit before it lands, the node only proves the bytes start and answer.
 -- `/update` used to write the upgrade form, and that left a mixed install behind - measured: a new
 -- binary with the scripts of an older install, one of them (`deploy.sh`) ten lines behind the tree,
 -- and a record whose commit was only a hint (`source_provenance=unverified-binary`).
@@ -219,8 +226,8 @@ M.same_commit = same_commit
 -- IS THIS NODE ALREADY WHAT AN UPDATE WOULD INSTALL? (the mission's budget 8: "already up to date", the
 -- whole command under 1 s and ONE request - no git fetch, no sentinel round trip).
 --
--- MEASURED 25/11 with the old path: `wa update` on a tree node queued a full deploy - build, the whole test
--- suite, the swap - even when the tree WAS the installed commit, and it paid a git fetch and a sentinel
+-- MEASURED 25/11 with the old path: `wa update` on a tree node queued a full deploy - build, the scratch-port
+-- liveness proof, the swap - even when the tree WAS the installed commit, and it paid a git fetch and a sentinel
 -- `preflight` before it could say anything (1.2-1.6 s to the first line on a fixture with no network).
 --
 -- THREE FACTS HAVE TO AGREE, and anything less is UNKNOWN - never "already up to date":
@@ -253,11 +260,11 @@ function M.up_to_date(options)
   end
   local answered = shell("timeout 5 git -C " .. quote(slashes(tree)) .. " ls-remote --heads origin main 2>/dev/null")
   if not answered or (answered.code or 1) ~= 0 then
-    return { known = false, reason = "origin did not answer, so the newest main is unknown", commit = head }
+    return { known = false, reason = "origin did not answer, so the newest main is unknown", commit = head, asked_origin = true }
   end
   local newest = trim(tostring(answered.stdout or ""):match("^(%x+)") or "")
   if newest == "" then
-    return { known = false, reason = "origin named no main branch", commit = head }
+    return { known = false, reason = "origin named no main branch", commit = head, asked_origin = true }
   end
   if not same_commit(newest, head) then
     return { known = false, reason = "main has moved on origin", commit = head, origin = newest }
@@ -266,25 +273,63 @@ function M.up_to_date(options)
 end
 
 
+-- WHICH BRANCH THE RUNTIME TREE IS ON PURPOSE: the one it TRACKS (its upstream, `main` for origin/main), never
+-- its folder name. The folder rule ("wasm-agent" means main, any other folder names its own branch) refused avell
+-- as installed (03/12 rehearsal): its runtime tree is /home/victor/wasm-agent/checkout, on main, so every
+-- `wa update` asked for a branch called `checkout` and stopped at runtime_branch_mismatch. A tree with no
+-- upstream is held to `main`, the only branch a deploy installs.
+function M.tracked_branch(tree)
+  local upstream = trim(git(slashes(tree), "rev-parse --symbolic-full-name " .. quote("@{upstream}")) or "")
+  local name = upstream:match("^refs/remotes/[^/]+/(.+)$") or upstream:match("^refs/heads/(.+)$")
+  return (name and name ~= "") and name or "main"
+end
+
 -- Bring the node-owned worktree to the source the deploy gate will build. `/update` used to queue
 -- a deploy from whichever branch happened to be checked out; the gate then refused it after the
 -- user had already been told it was queued. Only an explicit `/update` runs this, and only on a
 -- clean tree. Switch to the worktree's own lane, fetch, and fast-forward when that is provably safe.
 -- A diverged lane is reported for integration; it is never reset or force-moved.
+-- ONE BOUNDED FETCH (Fable 03/12). An origin that answers `git ls-remote` and then stalls on the fetch held
+-- `wa update` with no end: the fetch had no bound. It is bounded at 120 s - a slow link still finishes, a stalled one
+-- is named - and WA_UPDATE_FETCH_SECONDS overrides it (scripts/test-update-first-line.sh uses 2 s). A killed fetch
+-- moves no ref, so the answer is exact: nothing was changed. Returns the shell result, or nil plus the sentence.
+function M.fetch_seconds()
+  local n = tonumber(host.getenv and host.getenv("WA_UPDATE_FETCH_SECONDS") or "")
+  if n and n >= 1 then return math.floor(n) end
+  return 120
+end
+function M.fetch_origin(tree)
+  local seconds = M.fetch_seconds()
+  local fetched = shell("timeout " .. seconds .. " git -C " .. quote(tree) .. " fetch --quiet origin 2>&1")
+  if fetched and (fetched.code == 124 or fetched.code == 137) then
+    return nil, "the fetch stopped after " .. seconds .. " s; nothing was changed"
+  end
+  return fetched
+end
+
 function M.sync_source(tree, expected_branch)
   tree = slashes(tree)
   local branch = trim(git(tree, "branch --show-current") or "")
   if branch == "" then return { ok=false, error="detached_runtime_tree", observed="the runtime worktree has no checked-out branch" } end
   if expected_branch and branch ~= expected_branch then
-    local switched = shell("git -C " .. quote(tree) .. " switch --quiet " .. quote(expected_branch) .. " 2>&1")
+    -- REFUSE, NEVER GUESS (Fable 03/12): `--no-guess` so an update never CREATES a local branch out of a remote one
+    -- and moves the tree onto it. Only a local lane that already exists is switched to; anything else is refused by
+    -- name, with the tree's HEAD and branch exactly as they were.
+    local switched = shell("git -C " .. quote(tree) .. " switch --quiet --no-guess " .. quote(expected_branch) .. " 2>&1")
     if not switched or switched.code ~= 0 then
-      return { ok=false, error="runtime_branch_mismatch", observed="expected branch " .. expected_branch .. "; current branch " .. branch ..
-        (switched and trim(switched.stdout .. " " .. switched.stderr) or "") }
+      local upstream = trim(git(tree, "rev-parse --abbrev-ref " .. quote("@{upstream}")) or "")
+      return { ok=false, error="runtime_branch_mismatch", branch=branch, expected=expected_branch,
+        observed="this tree is on " .. branch .. ", which " ..
+          (upstream ~= "" and ("tracks " .. upstream) or "tracks no remote branch") ..
+          "; wa update installs " .. expected_branch .. " and will not move your branch: git switch " .. expected_branch ..
+          " (or point the node at a tree on " .. expected_branch .. ")",
+        git=switched and trim(tostring(switched.stdout or "") .. " " .. tostring(switched.stderr or "")) or nil }
     end
     branch = expected_branch
   end
 
-  local fetched = shell("git -C " .. quote(tree) .. " fetch --quiet origin 2>&1")
+  local fetched, stopped = M.fetch_origin(tree)
+  if stopped then return { ok=false, error="source_fetch_failed", timed_out=true, observed=stopped } end
   if not fetched or fetched.code ~= 0 then
     return { ok=false, error="source_fetch_failed", observed=trim(fetched and (fetched.stderr ~= "" and fetched.stderr or fetched.stdout) or "git fetch returned no result") }
   end
@@ -481,7 +526,7 @@ function M.verdict(facts, options)
     commit = facts.tree_commit or facts.installed_commit,
     dirty = 0,
     message = "queued: the sentinel will deploy this tree through the gate once the node is idle - " ..
-              "build, the full test suite, then the node, UI, sentinel and scripts. This is not done yet.",
+              "fetch or build, a liveness proof on a scratch port, then the node, UI, sentinel and scripts. This is not done yet.",
     observed = "the tree is at " .. tostring(facts.tree_commit) .. " with nothing uncommitted; " ..
                "the install records " .. tostring(facts.installed_commit) .. "; " ..
                (facts.sentinel_pid
@@ -571,6 +616,127 @@ function M.request_command(facts, reason, continuation, force)
   return table.concat(command, " ")
 end
 
+-- ---- undoing an install: ONE OWNER, THE SCRIPT THAT ALREADY DOES IT ------------------------------
+
+-- `wa update --rollback` on THIS node (gap 11 + the rollback brief, Fable 03/12 13:28Z).
+--
+-- BEFORE THIS THE FLAG DID NOT EXIST LOCALLY. The remote form owns `wa update <node> --rollback`
+-- (lua/core/remote_update.lua, request_rollback), and a local `wa update --rollback` was silently read as a
+-- plain update and queued a deploy - measured 03/12, STEP 0 of this mission. lua/core/update_args.lua now
+-- refuses a flag it does not know; this is the flag that stops being refused by BECOMING real.
+--
+-- WHAT IT IS NOT: a second implementation of a rollback. scripts/rollback-node.sh owns "put back the pair
+-- the last install replaced" - it reads <install>/rollback (or <install>/.prev), swaps the binary and the
+-- sentinel, swaps the matching Lua tree, restarts the unit that serves and proves the serving pid executes
+-- the restored file. This function decides only whether the request can be honoured here, and hands THAT
+-- script to the Sentinel, which performs it outside the node's own control group: a node cannot replace
+-- itself, and a rollback that ran inside one would be killed by the restart it performs.
+M.ROLLBACK_SCRIPT = "scripts/rollback-node.sh"
+
+-- The pair the last install kept, and the record beside it. Two shapes and both are real: a tree install
+-- keeps <install>/rollback/, a release install keeps <install>/.prev/ (scripts/linux/bootstrap.sh).
+function M.rollback_pair(install)
+  for _, name in ipairs({ "rollback", ".prev" }) do
+    local dir = slashes(install) .. "/" .. name
+    if exists(dir .. "/wa") and exists(dir .. "/wa-sentinel") then
+      local record = {}
+      for line in tostring(read(dir .. "/installed.txt") or ""):gmatch("[^\r\n]+") do
+        local key, value = line:match("^([^=]+)=(.*)$")
+        if key then record[trim(key)] = trim(value) end
+      end
+      return dir, record
+    end
+  end
+  return nil
+end
+
+function M.rollback(options)
+  local o = options or {}
+  local facts = M.facts(o)
+  local install = slashes(facts.install)
+  local script = install .. "/" .. M.ROLLBACK_SCRIPT
+  local out = { install = install, script = script, sentinel = facts.sentinel, sentinel_dir = facts.sentinel_dir }
+  local pair, record = M.rollback_pair(install)
+  if not pair then
+    out.ok, out.status, out.error = false, "rollback_unavailable", "rollback_unavailable"
+    out.observed = "neither " .. install .. "/rollback/wa nor " .. install .. "/.prev/wa is there"
+    out.message = "this install kept no previous pair, so there is nothing to put back."
+    out.next = "a fresh install is the only way forward from here: the copy is written by the install that " ..
+      "replaces a pair (scripts/deploy.sh keeps <install>/rollback/, a release install keeps <install>/.prev/)"
+    return out
+  end
+  out.pair = pair
+  out.restores_commit = record.commit or record.source_commit_hint
+  out.replaces_commit = facts.installed_commit
+  -- The copy that ACTS is the INSTALL's own: a rollback may be needed precisely because the checkout is gone
+  -- or behind, and running another tree's script against this install is how two owners appear.
+  if not exists(script) then
+    out.ok, out.status, out.error = false, "rollback_script_missing", "rollback_script_missing"
+    out.observed = script .. " is not there (the install holds the pair, but not the script that restores it)"
+    out.message = "this install has no " .. M.ROLLBACK_SCRIPT .. " beside its binary, so there is nothing here to hand the Sentinel."
+    out.next = "run the checkout's copy against this install by hand: bash <checkout>/" .. M.ROLLBACK_SCRIPT ..
+      " --install " .. install .. " --reason '<why>' (and install a build whose scripts ship beside the binary)"
+    return out
+  end
+  local blocked = M.preconditions(facts)
+  if blocked then
+    -- The pair IS on disk, so the command that performs it by hand is the truth the operator needs most:
+    -- after a botched update, the restore matters more than the supervision.
+    blocked.install, blocked.script, blocked.pair = install, script, pair
+    blocked.manual = "bash " .. script .. " --install " .. install .. " --reason '<why>'"
+    return blocked
+  end
+  local reason = trim(o.reason or "")
+  if reason == "" then reason = "operator rollback from `wa update --rollback`" end
+  local command = table.concat({
+    quote(facts.sentinel), "request", "run", "--script", quote(script), "--reason", quote("/update: " .. reason),
+  }, " ")
+  out.command = command
+  local box_before = M.request_box(facts)
+  local result = shell(command)
+  if not result then
+    out.ok, out.status, out.error = false, "sentinel_unreachable", "sentinel_unreachable"
+    out.observed = "calling " .. tostring(facts.sentinel) .. " produced no answer"
+    out.message = "the Sentinel did not answer, so no rollback was queued."
+    out.manual = "bash " .. script .. " --install " .. install .. " --reason '<why>'"
+    return out
+  end
+  if (result.code or 0) ~= 0 then
+    out.ok, out.status, out.error = false, "sentinel_refused", "sentinel_refused"
+    out.observed = "the Sentinel exited " .. tostring(result.code) .. ": " .. trim(result.stderr ~= "" and result.stderr or result.stdout)
+    out.message = "the Sentinel refused the rollback request, so nothing was queued."
+    out.next = "read its log (" .. tostring(facts.sentinel_dir) .. "/sentinel.log); the restore can also be done by hand: bash " .. script .. " --install " .. install
+    return out
+  end
+  local output = tostring(result.stdout or "")
+  out.request = output:match("requested run:%s*([^\r\n]+)")
+  if out.request then out.request = trim(out.request) end
+  if not out.request then
+    -- No line printed: the durable question is whether a request appeared, and the box can answer it.
+    local fresh = M.new_requests(box_before)
+    if #fresh == 1 then
+      local ok, request = pcall(json.decode, tostring(read(fresh[1]) or ""))
+      if ok and type(request) == "table" and request.verb == "run" then out.request = fresh[1] end
+    end
+  end
+  if not out.request then
+    out.ok, out.status, out.error = false, "sentinel_unverifiable", "sentinel_unverifiable"
+    out.observed = "the Sentinel exited " .. tostring(result.code) .. " naming no run request"
+    out.message = "the Sentinel named no durable request, so it is unknown whether a rollback was queued."
+    out.next = "inspect " .. tostring(facts.sentinel_dir) .. "/requests and " .. tostring(facts.sentinel_dir) ..
+      "/sentinel.log on this node; the restore can also be done by hand: bash " .. script .. " --install " .. install
+    return out
+  end
+  out.ok, out.queued, out.status = true, true, "queue"
+  local from = trim(tostring(out.replaces_commit or ""))
+  local to = trim(tostring(out.restores_commit or ""))
+  out.message = "queued: the Sentinel will put back " .. (#to > 0 and (to:sub(1, 12) .. " (" .. pair .. ")") or ("the kept pair " .. pair)) ..
+    " over " .. (#from > 0 and from:sub(1, 12) or "the installed build") .. " once this node is idle - " ..
+    M.ROLLBACK_SCRIPT .. " restores the binary, the Sentinel and their Lua tree, restarts the node and proves the serving pid executes the restored file."
+  out.next = "the record lands in " .. tostring(facts.sentinel_dir) .. "/done/ or failed/, and installed.txt names the restored build once it is done."
+  return out
+end
+
 -- Gather, decide, and - only in the queueing case - write one request for the sentinel.
 local function decorate(verdict, facts)
   verdict.tree = verdict.tree or facts.tree
@@ -625,6 +791,78 @@ function M.version_at(tree, commit)
   local version = tostring(result.stdout or ""):match('PRODUCT_VERSION%s*=%s*"([^"]+)"')
   version = trim(version or "")
   return version ~= "" and version or nil
+end
+
+-- WHAT THIS NODE RUNS AND WHAT AN UPDATE WOULD INSTALL, BEFORE ANYTHING IS DONE (C2 a, 03/12): the facts behind
+-- the line `from v0.1.3 (81611d2a) -> v0.1.4 (75077892)` (lua/core/update_screen.lua M.from_to draws it, for
+-- `wa update` and `/update` alike). Reads only: installed.txt, `git show` from objects already on disk, and the
+-- ONE `git ls-remote` the fast path already made (`options.quick`, M.up_to_date's answer) - asked again only when
+-- that answer did not reach origin. Nothing is fetched, merged, backed up or written.
+--
+-- What is NOT knowable before the work is said, never guessed (`to_note`):
+--   * a release node (no tree): the target is the bundle the installer's own check names, and that check is the
+--     install's first step (published_bundle / run_release), so the line says so;
+--   * a tree node whose origin moved to a commit this tree has not fetched: the commit is known (ls-remote) but
+--     its version is a file inside it, which only the fetch brings here;
+--   * origin did not answer, or the node is offline: the target is named after the fetch.
+-- THE FROM HALF, AND NOTHING THAT CAN WAIT ON A NETWORK (Victor 27/11: the first line is "instantaneous"; Fable 03/12:
+-- /update ran an ls-remote before its first line). installed.txt, the runtime tree's record and `git show` from objects
+-- on disk: MEASURED 03/12 on a scratch node, 6 ms to load this module and 68 ms for the first `git show` (which starts the
+-- operations supervisor), so the first line of `wa update` and of /update lands ~160 ms after the process starts,
+-- with origin unreachable. M.from_to adds the target to it.
+function M.from_facts(options)
+  local o = options or {}
+  local install = o.install or M.install_dir()
+  local record = installed_record(install)
+  local tree = o.tree or M.runtime_tree(install)
+  local answer = { from_commit = trim(record.source_commit_hint or record.commit or ""), tree = tree }
+  if type(tree) == "string" and tree ~= "" and answer.from_commit ~= "" then
+    answer.from_version = M.version_at(tree, answer.from_commit)
+  end
+  if not answer.from_version then
+    local stated = trim(record.version or record.release or "")
+    if stated:match("^v?%d+%.%d+") then answer.from_version = stated end
+  end
+  return answer
+end
+
+function M.from_to(options)
+  local o = options or {}
+  local answer = o.from or M.from_facts(o)
+  local tree = answer.tree
+  if type(tree) ~= "string" or tree == "" then
+    answer.to_note = "the newest published bundle; the installer names it after its own check"
+    return answer
+  end
+  local quick = type(o.quick) == "table" and o.quick or {}
+  if quick.known == true and quick.current == true then
+    answer.to_commit, answer.to_version = answer.from_commit, answer.from_version
+    return answer
+  end
+  local origin = trim(quick.origin or "")
+  -- ORIGIN IS ASKED ONCE. When the fast path already asked and got no answer, asking again doubled the wait on a dead
+  -- network (measured 03/12: 3 s + 3 s with a hanging transport before the line appeared).
+  if origin == "" and quick.asked_origin == true then
+    answer.to_note = "origin/main did not answer, so the target is named after the fetch"
+    return answer
+  end
+  if origin == "" then
+    local offline = o.offline == true or (o.offline == nil and host.getenv and (host.getenv("WA_OFFLINE") or "") ~= "")
+    if offline then
+      answer.to_note = "origin/main, not asked: this node is offline"
+      return answer
+    end
+    local asked = shell("timeout 5 git -C " .. quote(slashes(tree)) .. " ls-remote --heads origin main 2>/dev/null")
+    origin = trim(asked and (asked.code or 1) == 0 and tostring(asked.stdout or ""):match("^(%x+)") or "")
+  end
+  if origin == "" then
+    answer.to_note = "origin/main did not answer, so the target is named after the fetch"
+    return answer
+  end
+  answer.to_commit = origin
+  answer.to_version = M.version_at(tree, origin)
+  if not answer.to_version then answer.to_note = "its version is read once the fetch brings that commit here" end
+  return answer
 end
 
 function M.installed_updater(install)
@@ -928,7 +1166,11 @@ function M.check(options)
       next = "move it with the release path, which needs no tree: `wa update --release <commit>` on this node or `wa update <this-node> --release` from a master. That fetches the published release, verifies its signature against this node's keys and installs it as a neighbour process.",
     }
   end
-  local fetched = shell("git -C " .. quote(facts.tree) .. " fetch --quiet origin 2>&1")
+  local fetched, stopped = M.fetch_origin(facts.tree)
+  if stopped then
+    return { ok = false, status = "source_fetch_failed", error = "source_fetch_failed", timed_out = true, observed = stopped,
+      message = stopped .. "; it is unknown whether this node is behind." }
+  end
   if not fetched or fetched.code ~= 0 then
     return { ok = false, status = "source_fetch_failed", error = "source_fetch_failed", observed = trim(fetched and fetched.stdout or ""),
       message = "origin could not be fetched, so it is unknown whether this node is behind." }
@@ -1040,13 +1282,35 @@ function M.run(options)
   end
   local blocked = M.preconditions(facts)
   if blocked then return decorate(blocked, facts) end
+  -- ORIGIN IS ASKED ONCE PER UPDATE (Fable 03/12). The caller's fast path (`options.quick`, M.up_to_date) already
+  -- asked origin, bounded at 5 s; when that got no answer, the source sync below would ask again with an UNBOUNDED
+  -- `git fetch` - MEASURED on a scratch node with a hanging transport: 5 s for the ask, then 6 s more before the
+  -- fetch gave up (11.4 s for `wa update`, the same for /update). An origin that did not answer a moment ago is the
+  -- answer: nothing is fetched, backed up or queued, and the line says so (scripts/test-update-first-line.sh).
+  local quick = type(options.quick) == "table" and options.quick or nil
+  if quick and quick.asked_origin == true and facts.tree and not options.skip_source_sync then
+    return {
+      ok = false, status = "origin_unreachable", error = "origin_unreachable", tree = facts.tree,
+      observed = tostring(quick.reason or "origin did not answer"),
+      message = "origin did not answer when it was asked (one ask, bounded at 5 s), so nothing was fetched, backed up or queued.",
+      next = "ask again when the network answers: `wa update`",
+      installed_commit = facts.installed_commit,
+    }
+  end
   if facts.tree and (facts.dirty or 0) == 0 and not options.skip_source_sync then
-    local name = facts.tree:match("([^/]+)$") or ""
-    local expected = name == "wasm-agent" and "main" or name
-    local synced = M.sync_source(facts.tree, expected)
+    local synced = M.sync_source(facts.tree, M.tracked_branch(facts.tree))
+    if not synced.ok and synced.timed_out then
+      return {
+        ok = false, status = "source_sync_failed", error = synced.error, timed_out = true, tree = facts.tree,
+        observed = synced.observed, message = synced.observed .. ".",
+        next = "ask again when origin answers: `wa update`", installed_commit = facts.installed_commit,
+      }
+    end
     if not synced.ok then
       local reason = synced.error == "runtime_branch_not_integrated"
         and "integrate this worktree's commits into main, then ask again"
+        or synced.error == "runtime_branch_mismatch" and synced.expected
+        and ("git switch " .. synced.expected .. " in " .. facts.tree .. " (or point the node at a tree on " .. synced.expected .. "), then ask again")
         or "repair the runtime worktree or its origin/main connection, then ask again"
       return {
         ok=false, status="source_sync_failed", error=synced.error,

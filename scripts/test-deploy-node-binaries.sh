@@ -35,6 +35,9 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
 . scripts/lib/node-binaries.sh
+# The cover key's Lua half (wa_lua_tree_digest) lives in lua-tree.sh; load it the way every caller of the search
+# must, so the digest rows below run against the real key and not against a missing function.
+. scripts/lib/lua-tree.sh
 
 WORK="$(mktemp -d)"
 
@@ -73,8 +76,8 @@ contains() { # <text> <needle> <what>
 COMMIT=1111111111111111111111111111111111111111
 OTHER=2222222222222222222222222222222222222222
 SHORT="${COMMIT:0:12}"
-X64=x86_64-unknown-linux-gnu
-ARM=aarch64-unknown-linux-gnu
+X64=x86_64-unknown-linux-musl   # one static row per architecture (04/12)
+ARM=aarch64-unknown-linux-musl
 
 # A 21-byte "ELF for <machine>": the four magic bytes, e_type, and the machine byte at offset 18. That is
 # what wa_node_binary_shape reads, and it is the whole of the machine check.
@@ -405,7 +408,7 @@ contains "$out" "PREBUILT=0" "it builds, with no disk question"
 # The fixture is a real git repository, because the digest is a fact about a commit's TREE (git ls-tree),
 # not about a directory on disk: two different commits must digest the same when nothing compiled changed.
 digrepo="$WORK/digest-repo"
-mkdir -p "$digrepo/rust" "$digrepo/docs" "$digrepo/lua/core" "$digrepo/wit" "$digrepo/scripts"
+mkdir -p "$digrepo/rust/wa-host" "$digrepo/docs" "$digrepo/lua/core" "$digrepo/wit" "$digrepo/scripts"
 # The deploy's own disk-floor check is read from the tree, so the fixture carries the shipped one: the
 # build-or-refuse rule at the end of the fallback is then exercised against real code, not a stub.
 cp "$ROOT/scripts/check-disk-floor.sh" "$digrepo/scripts/"
@@ -416,8 +419,14 @@ commit_in() { # <message> <shell snippet run in the tree> -> the new commit
 }
 printf 'first\n' > "$digrepo/rust/Cargo.toml"
 printf 'a readme\n' > "$digrepo/README.md"
+# a lock, so the completeness case below has a components bundle to name (a compiled input: it is in every commit)
+printf 'svc-a %064d 3\n' 1 > "$digrepo/components.lock"
 printf 'module\n' > "$digrepo/lua/core/x.lua"
 printf 'interface x {}\n' > "$digrepo/wit/x.wit"
+# THE BUILD THAT SAYS WHAT THE BINARY EMBEDS (wa_embedded_roots reads generate_embedded out of it at the commit).
+# Without it the embedded half of the cover key is unknown, and unknown is never covered: every digest row
+# below would answer rc 8 for the fixture's sake, not for the rule's (the red on main 03/12, since 868e698f5).
+printf 'fn generate_embedded() {\n    walk(&root.join("lua/core"));\n}\n' > "$digrepo/rust/wa-host/build.rs"
 C_BASE="$(commit_in 'base: the compiled inputs')" || fail "could not commit the digest fixture base"
 C_DOCS="$(commit_in 'docs only' 'printf "doc\n" > docs/a.md')"
 C_DOCS2="$(commit_in 'docs only, again' 'printf "more doc\n" >> docs/a.md')"
@@ -451,7 +460,9 @@ done
 ok
 
 # <base> <commit> [digest] -> a stub tag directory `<base>/node-<sha12>/` with the manifest and the payload
-mk_release() { # a `-` digest writes a manifest with no compiled_inputs row (an older publisher's artifact)
+mk_release() { # a `-` digest writes a manifest with no compiled_inputs row (an older publisher's artifact);
+  # a 4th argument `compiled-only` writes compiled_inputs= alone - a publisher from before the cover key, whose
+  # release covers nothing (wa_node_manifest_covers needs binary_inputs= AND lua_inputs=).
   local base="$1" commit="$2" digest="${3:-}" short="${2:0:12}" dir wa sentinel
   dir="$base/node-$short"; mkdir -p "$dir"
   mkelf "$dir/wa-$X64-$short" 3e
@@ -462,6 +473,12 @@ mk_release() { # a `-` digest writes a manifest with no compiled_inputs row (an 
   {
     printf 'schema=wasm-agent-node-binaries/1\nsource_commit=%s\n' "$commit"
     [ "$digest" = - ] || printf 'compiled_inputs=%s\n' "$digest"
+    # THE ROWS THE PUBLISHER WRITES BESIDE IT (scripts/publish-node-binaries.sh, the manifest block), from the same
+    # functions, about the same commit: the cover is decided by these two, never by compiled_inputs= alone.
+    if [ "$digest" != - ] && [ "${4:-}" != compiled-only ]; then
+      _lua="$(wa_lua_tree_digest "$digrepo" "$commit" 2>/dev/null)" && [ -n "$_lua" ] && printf 'lua_inputs=%s\n' "$_lua"
+      _bin="$(wa_binary_inputs_digest "$digrepo" "$commit" 2>/dev/null)" && [ -n "$_bin" ] && printf 'binary_inputs=%s\n' "$_bin"
+    fi
     printf 'glibc_floor=2.31\ncodemode=embedded\n'
     # NINE COLUMNS: a release this publisher can make pins the program and the supervisor too, and the deploy
     # refuses a prebuilt set without wa-term (it would install a node that cannot draw a prompt).
@@ -551,7 +568,7 @@ ok
 i="$(fresh digest-rust)"
 out="$(WA_NODE_BINARIES_URL="$stub_newest" wa_node_binary_source_resolve "$digrepo" "$C_RUST" "$X64" "$i" 2>&1)"
 expect_status 8 "$?" "a rust change with only an older commit's release published"
-contains "$out" "compiled_inputs=" "the refusal says what did not match"
+contains "$out" "binary_inputs=" "the refusal says what did not match"
 [ ! -d "$i/node-binaries/${C_BASE:0:12}" ] || fail "a rust change installed an older commit's binary"
 ok
 
@@ -563,6 +580,25 @@ i="$(fresh digest-legacy)"
 out="$(WA_NODE_BINARIES_URL="$stub_legacy" wa_node_binary_source_resolve "$digrepo" "$C_DOCS" "$X64" "$i" 2>&1)"
 expect_status 8 "$?" "a manifest with no compiled_inputs row"
 contains "$out" "node_release_unavailable:" "the missing digest is not a refusal about this commit"
+
+# 5b. A release from a publisher BEFORE THE COVER KEY (compiled_inputs= only, no binary_inputs=/lua_inputs=) covers
+#     nothing, even for a docs-only commit whose compiled inputs it matches: it cannot show which Lua it embeds.
+stub_old="$WORK/digest-compiled-only"; mkdir -p "$stub_old"
+mk_release "$stub_old" "$C_BASE" "$DIG_BASE" compiled-only
+printf 'node-%s\n' "${C_BASE:0:12}" > "$stub_old/releases.txt"
+i="$(fresh digest-compiled-only)"
+out="$(WA_NODE_BINARIES_URL="$stub_old" wa_node_binary_source_resolve "$digrepo" "$C_DOCS" "$X64" "$i" 2>&1)"
+expect_status 8 "$?" "a manifest with compiled_inputs= but no binary_inputs=/lua_inputs= row"
+contains "$out" "node_release_unavailable:" "an older publisher's release is skipped, not guessed at"
+
+# 5c. A LUA-ONLY commit is NOT covered by its parent's release: the compiled inputs match, the embedded Lua does
+#     not, and that release would run the parent's Lua under this commit's name (868e698f5, 131951fb9).
+i="$(fresh digest-lua)"
+out="$(WA_NODE_BINARIES_URL="$stub_docs" wa_node_binary_source_resolve "$digrepo" "$C_LUA" "$X64" "$i" 2>&1)"
+expect_status 8 "$?" "a Lua-only commit with only its parent's release published"
+contains "$out" "lua_inputs=" "the refusal names the Lua half of the key"
+[ ! -d "$i/node-binaries/${C_BASE:0:12}" ] || fail "a Lua-only commit installed its parent's binary"
+ok
 
 # 6. A digest MATCH does not weaken verification: a matching release whose bytes are not its own manifest's
 #    is a refusal (5) and leaves no cache entry - the same rule as the exact path.
@@ -576,6 +612,35 @@ expect_status 5 "$?" "a digest-matching release whose binary is not the pinned o
 contains "$out" "node_hash_mismatch:" "the refusal carries the lib's reason"
 [ ! -d "$i/node-binaries/${C_BASE:0:12}" ] || fail "a refused digest match left a cache entry behind"
 ok
+
+# 6b. CHECK-RELEASE-COMPLETE ASKS THE SAME OWNER (03/12). A docs-only commit never gets node-<its sha12>, so the
+#     completeness check used to answer "NOT installable: node-<sha12>.manifest missing" for a commit every deploy
+#     installs from the covering release. It now asks wa_node_release_cover_find and checks the COVERING release's
+#     assets; a commit nothing covers (Lua-only) keeps the old verdict. The HTTP status is the stub's (a file in
+#     the stub channel answers 200), the manifest is read from the stub through file://, and nothing leaves the host.
+dl="$WORK/dl/t/r/releases/download"; mkdir -p "$dl"
+ln -s "$stub_docs/node-${C_BASE:0:12}" "$dl/node-${C_BASE:0:12}"
+completeness() { # <commit> -> the rows and the verdict; exit status is wa_release_completeness's
+  ( . "$ROOT/scripts/lib/release-completeness.sh"
+    wa_release_http_status() {
+      case "$1" in
+        */components-*) printf '200\n' ;;
+        *) [ -f "${1#file://}" ] && printf '200\n' || printf '404\n' ;;
+      esac
+    }
+    rm -rf "$WORK/rc-work"; mkdir -p "$WORK/rc-work"
+    WA_RELEASE_REPO=t/r WA_RELEASE_DOWNLOAD_BASE="file://$WORK/dl" WA_NODE_BINARIES_URL="$stub_docs" \
+      wa_release_completeness "$digrepo" "$1" "$WORK/rc-work" 2>&1 )
+}
+out="$(completeness "$C_DOCS")"
+expect_status 0 "$?" "check-release-complete on a docs-only commit with only an older commit's release published"
+contains "$out" "cover node-${C_BASE:0:12} $C_BASE" "the covering release is named, with its source commit"
+contains "$out" "200 wa-$X64-${C_BASE:0:12} " "the covering release's own assets are the ones checked"
+contains "$(printf '%s\n' "$out" | tail -1)" "node-${C_BASE:0:12} covers ${C_DOCS:0:12}" "the verdict says which release covers the commit"
+out="$(completeness "$C_LUA")"
+expect_status 1 "$?" "check-release-complete on a Lua-only commit nothing covers"
+contains "$(printf '%s\n' "$out" | tail -1)" "node-${C_LUA:0:12}.manifest missing" "a commit nothing covers keeps the old verdict"
+contains "$out" "nocover node_release_unavailable:" "and says why no release covers it"
 
 # 7. The same two cases through the branch deploy.sh actually runs: a docs-only HEAD installs the older
 #    release and records both commits; a rust HEAD builds (or refuses when it cannot).
@@ -598,6 +663,57 @@ contains "$out" "PREBUILT=0" "nothing was installed from a release"
 out="$(run_branch_in "$digrepo" "$WORK/br-digest-nodisk" WA_NODE_BINARIES_URL="$stub_newest" WA_NODE_DISK_FLOOR_BYTES=1099511627776)"
 expect_status 3 "$?" "the same rust HEAD with no disk for the build"
 contains "$out" "refused(no_prebuilt_binary_and_disk_floor)" "the neither-path refusal is unchanged"
+( cd "$digrepo" && git checkout -q "$C_RUST" ) >/dev/null 2>&1 || true
+
+# 8. THE NODE KIND DECIDES WHICH ROWS COVER (03/12, Fable 22:08Z). A STAGED-TREE node (<install>/lua-core/lua/core)
+#    reads its Lua and notes from the tree it stages, so a release of the same COMPILED inputs is its binary - the
+#    keep rule's answer (wa_node_kind, wa_binary_keep_digest). A tree-less node runs what the binary embeds and
+#    keeps the full key. Main lands Lua-only commits every ~20 min and the release lane runs ~35 min behind, so
+#    with the full key alone a staged node built from source outside the short windows the lane had caught up.
+staged_install() { # <name> -> a fresh install dir that carries a staged Lua tree
+  local d; d="$(fresh "$1")"; mkdir -p "$d/lua-core/lua/core"; printf 'module\n' > "$d/lua-core/lua/core/x.lua"; printf '%s\n' "$d"
+}
+[ "$(wa_node_kind "$(staged_install kind-probe)")" = staged-tree ] || fail "an install with lua-core/lua/core is not a staged-tree node"
+[ "$(wa_node_kind "$(fresh kind-probe-bare)")" = embedded ] || fail "an install without a staged tree is not an embedded node"
+ok
+
+# (1) staged-tree node, tip = the release + docs + ONE LUA-ONLY commit: the release is downloaded, nothing builds,
+#     and the branch carries both facts the record writes (scripts/deploy.sh record_installed: commit=/lua_tree= are
+#     this tree's HEAD, binary_release=/binary_commit=/binary_source_commit= the release's).
+i="$(staged_install kind-staged-lua)"
+out="$(WA_NODE_BINARIES_URL="$stub_docs" wa_node_binary_source_resolve "$digrepo" "$C_LUA" "$X64" "$i" 2>&1)"
+expect_status 0 "$?" "(1) a staged-tree node on a Lua-only tip past the release"
+contains "$out" "release_tag=node-${C_BASE:0:12}" "(1) the release of the same compiled inputs is the one used"
+contains "$out" "cover_kind=staged-tree" "(1) the resolver says the cover is the staged-tree one"
+( cd "$digrepo" && git checkout -q "$C_LUA" ) || fail "could not check the Lua-only commit out of the fixture"
+bstaged="$(staged_install br-staged-lua)"
+out="$(run_branch_in "$digrepo" "$bstaged" WA_NODE_BINARIES_URL="$stub_docs" WA_NODE_DISK_FLOOR_BYTES=1099511627776)"
+expect_status 0 "$?" "(1) the deploy branch on a staged-tree node with no disk for a build (no cargo is asked)"
+contains "$out" "PREBUILT=1" "(1) the staged node installs the published binary"
+contains "$out" "RELEASE=node-${C_BASE:0:12}" "(1) the record's binary_release= is the release"
+contains "$out" "BINARY_SOURCE_COMMIT=$C_BASE" "(1) the record's binary_commit= is the release's source commit"
+contains "$out" "binary_source: binary from node-${C_BASE:0:12} (same compiled inputs); Lua and notes from this tree at ${C_LUA:0:12}" \
+  "(1) the deploy says it in one line: binary from the release, Lua and notes from this tree"
+absent "$out" "building this tree" "(1) nothing is built"
+[ "$(git -C "$digrepo" rev-parse HEAD)" = "$C_LUA" ] || fail "(1) the tree the record names as commit=/lua_tree= is not the Lua-only tip"
+ok
+
+# (2) the SAME tip on a tree-less install: not covered, and the refusal names the full key's rows.
+i="$(fresh kind-bare-lua)"
+out="$(WA_NODE_BINARIES_URL="$stub_docs" wa_node_binary_source_resolve "$digrepo" "$C_LUA" "$X64" "$i" 2>&1)"
+expect_status 8 "$?" "(2) the same Lua-only tip on a tree-less install"
+contains "$out" "binary_inputs=" "(2) the refusal names the full key (binary_inputs=)"
+contains "$out" "lua_inputs=" "(2) ...and its Lua half"
+absent "$out" "release_tag=" "(2) no release is taken"
+
+# (3) a COMPILED change past the release: not covered, for either kind.
+i="$(staged_install kind-staged-rust)"
+out="$(WA_NODE_BINARIES_URL="$stub_docs" wa_node_binary_source_resolve "$digrepo" "$C_RUST" "$X64" "$i" 2>&1)"
+expect_status 8 "$?" "(3) a compiled change on a staged-tree node"
+contains "$out" "compiled_inputs=" "(3) the staged-tree refusal names the compiled inputs"
+i="$(fresh kind-bare-rust)"
+out="$(WA_NODE_BINARIES_URL="$stub_docs" wa_node_binary_source_resolve "$digrepo" "$C_RUST" "$X64" "$i" 2>&1)"
+expect_status 8 "$?" "(3) a compiled change on a tree-less node"
 ( cd "$digrepo" && git checkout -q "$C_RUST" ) >/dev/null 2>&1 || true
 [ ! -f "$WORK/gh-called" ] || fail "gh was run during the digest fallback: $(cat "$WORK/gh-called")"
 ok
@@ -623,6 +739,10 @@ run_sentinel_install() { # <install dir> [env...] -> the block's output; exit st
     echo 'set -uo pipefail'
     echo "INSTALL_DIR=\"$install\""
     echo 'SENTINEL_NAME=wa-sentinel'
+    # The block records this home's sentinel owner (e541b5b9d) in a variable deploy.sh sets ~1900 lines earlier. A
+    # scratch harness must never write the real `$(wa_config_dir)/sentinel/owner`, so it takes the no-owner value
+    # deploy.sh itself uses where there is no owner file (the MINGW case): empty, and the record is skipped.
+    echo 'SENTINEL_OWNER_FILE=""'
     echo 'fail() { echo "REFUSED: $*" >&2; exit 3; }'
     echo 'note() { echo "note: $*"; }'
     echo 'sentinel_restart() { return 0; }'

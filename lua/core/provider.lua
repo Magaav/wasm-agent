@@ -17,6 +17,10 @@ local state = dofile("lua/core/state.lua")
 -- reads of one small file; it *acts* only when `WA_MODEL_GATEWAY=1`, which is what keeps the native path
 -- below byte-for-byte what it was (`scripts/test-model-gateway.lua` asserts it).
 local gateway = dofile("lua/core/model_gateway.lua")
+-- The spend ledger and the daily ceiling of a PAID route (mission anthropic-api-is-a-provider): a key is a
+-- balance, so a turn on one is refused at the ceiling by name and every reply is priced from
+-- config/model-prices.json. A route with no price there is not gated and behaves exactly as it did.
+local spend = dofile("lua/core/spend.lua")
 -- The adapter seam (docs/AGENT-SEAT.md, principles 2 and 3): every provider answer becomes one
 -- normalized message (lua/core/adapters/normalize.lua) and the core reads only that. The splitting
 -- that used to live below - the reasoning spellings, the think block inside content - is the
@@ -98,6 +102,37 @@ function M.providers()
       -- and -7d-* (utilization and reset). The host hands them over (http_sse limit_headers), M.observe_limits
       -- keeps the last reading, and M.limits answers it - no extra request, so nothing to read before a reply.
       limits_from_replies = true,
+    },
+    -- AN ANTHROPIC API KEY (mission anthropic-api-is-a-provider). NOT the subscription above: there is no
+    -- OAuth account here, no beta header, no Claude-Code system prefix and no claude-cli identity - the
+    -- credential is a key in ONE header, x-api-key, and M.request_headers is the one place that decides it.
+    -- Everything else about the route is the same protocol, because it is the same API.
+    --
+    -- The credential reaches the provider the way opencode-go's does (docs/VAULT.md, and the route table in
+    -- lua/core/vault.lua): wa posts to wa-vault - the live python service on WASM_AGENT_VAULT_URL - with the
+    -- placeholder, and that process, whose storage this one cannot mount, drops every inbound auth header,
+    -- sets x-api-key and the API version and streams the answer back. With no vault the key is the node's own
+    -- ANTHROPIC_API_KEY, the weaker posture opencode-go documents; wa never prints either.
+    --
+    -- The ids, windows and max output are Anthropic's own (platform.claude.com/docs/en/models/overview and
+    -- /models/haiku-5-5/overview, read 02/12); the MONEY is config/model-prices.json, one dated file, which
+    -- lua/core/spend.lua prices every request from. claude-haiku-5-5 is the default because it is the
+    -- cheapest current model: $0.10/$0.50 per MTok, and $0.50/$2.50 over a 100,000-token prompt.
+    {
+      id = "anthropic-api",
+      label = "Anthropic (API key)",
+      base_url = vault.base("anthropic-api") or "https://api.anthropic.com",
+      api_key = vault.base("anthropic-api") and vault.PLACEHOLDER or env("ANTHROPIC_API_KEY") or "",
+      upstream_host = (vault.ROUTES["anthropic-api"] or {}).upstream_host or "api.anthropic.com",
+      transport = "anthropic-messages",
+      -- The ONE thing that makes a request's headers this route's: see M.request_headers.
+      credential = "x-api-key",
+      pi_provider = "anthropic",
+      models = { "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2" },
+      default_model = "claude-haiku-5-5",
+      -- The API carries no rate-limit windows on a reply (that is the subscription's header set): a paid
+      -- route's limit is the balance, and lua/core/spend.lua is what reads it.
+      limits_from_replies = false,
     },
     -- THE OFFICIAL CLAUDE CLI AS A ROUTE (mission claude-inside-wa, part B, route 1). It speaks no HTTP: wa spawns
     -- `claude -p --output-format stream-json --verbose` and maps its stream (lua/core/claude_cli.lua). The
@@ -703,6 +738,156 @@ local function headers_for(provider, session_id)
   return headers, rule
 end
 
+-- THE ONE PLACE THAT DECIDES WHICH HEADERS A REQUEST CARRIES (mission anthropic-api-is-a-provider).
+--
+-- Two credentials, two entirely different header sets, and mixing them is not a style problem: a
+-- SUBSCRIPTION request carries OAuth betas, a claude-cli user agent and an x-app identity because the
+-- account it spends is a Claude Code session; an API-KEY request carries the key and the protocol version
+-- and MUST NOT carry any of that, because it is not that client and the account it spends is a balance.
+-- So there is one function, it is the only caller of the adapter's header helpers, and a row asserts the
+-- api-key set shares no header with the subscription's (scripts/test-anthropic-api-key.lua).
+--
+-- The credential is set here and nowhere else: x-api-key (raw, no scheme) for a key route - the shape the
+-- model gateway's policy also declares (rust/wa-model-gateway/src/policy.rs, {"secret":
+-- "ANTHROPIC_API_KEY", "header": "x-api-key", "scheme": "raw"}) - and Authorization: Bearer for every
+-- other route. A vaulted route's placeholder goes where the real key would, and wa-vault replaces it on the
+-- way out (vault/wa_vault.py drops both headers first).
+function M.request_headers(provider, messages_api, opts)
+  opts = opts or {}
+  local headers, rule = headers_for(provider, opts.session_id)
+  if provider.credential == "x-api-key" then
+    headers["Authorization"] = nil
+    headers["x-api-key"] = M.credential_value(provider)
+  end
+  if messages_api then
+    if provider.subscription then
+      messages_api.subscription_headers(headers, { managed_effort = opts.managed_effort })
+    else
+      -- Not a subscription: the protocol's own headers, and the subscription's removed if any path ever put
+      -- one there. The adapter owns that list; this is the one call.
+      messages_api.api_key_headers(headers)
+    end
+  end
+  return headers, rule
+end
+
+-- THE KEY AS A HEADER MAY CARRY IT, and nothing else.
+--
+-- A key from a file, a shell variable or a paste ends in a newline nearly always, and a header value cannot
+-- hold one: the live wa-vault strips both ends when it stores and when it reads (vault/wa_vault.py,
+-- trim_key/read_key), and the Rust vault's own reader strips exactly one trailing newline
+-- (rust/wa-vault/src/cli.rs, read_value). So ASCII whitespace at BOTH ends is not part of a key and is
+-- removed here, once, at the one place a credential becomes a request.
+--
+-- Whitespace INSIDE is a different thing and is refused by name: a key with a space in the middle is the
+-- wrong value, not a key that lost its newline, and sending it spends a request to be told 401. An EMPTY key
+-- is refused the same way, before any bytes leave, with the one command that fixes it.
+local function key_name(provider)
+  return tostring(provider and provider.id or "provider"):gsub("[^%w]+", "_")
+end
+
+function M.credential_value(provider)
+  local key = tostring(provider.api_key or "")
+  key = key:gsub("^%s+", ""):gsub("%s+$", "")
+  if key == "" then
+    error(key_name(provider) .. "_key_refused: no key is set for this route, so nothing was sent. " ..
+      M.anthropic_api_key_fix())
+  end
+  if key:find("%s") then
+    error(key_name(provider) .. "_key_malformed: the key has whitespace inside it, which no provider key does; " ..
+      "nothing was sent. Paste it whole, on one line. " .. M.anthropic_api_key_fix())
+  end
+  return key
+end
+
+-- EVERY HEADER WHOSE PRESENCE MAKES A REQUEST A SUBSCRIPTION ONE, by name, so a row can prove an api-key
+-- request carries none of them. Read from the adapter, never spelled twice; a beta is listed under its own
+-- name as well, because that is how it travels (inside anthropic-beta) and a reader has to be able to see it.
+--
+-- TWO HEADERS ARE DELIBERATELY NOT HERE. Accept and User-Agent are on EVERY request this client makes, and
+-- what identifies the subscription in them is the VALUE it sets - a claude-cli agent string. A name-based rule
+-- that called them subscription headers could never be satisfied by a correct api-key request, and a rule that
+-- cannot be satisfied is a rule nobody reads. Those values are asserted on their own:
+-- M.subscription_user_agent() and the adapter's SUBSCRIPTION_SYSTEM_PREFIX.
+local PROTOCOL_COMMON = { ["Accept"] = true, ["User-Agent"] = true }
+function M.subscription_header_names(messages_api)
+  local names = { "anthropic-beta" }
+  for name in pairs(messages_api and messages_api.SUBSCRIPTION_HEADERS or {}) do
+    if not PROTOCOL_COMMON[name] then names[#names + 1] = name end
+  end
+  for _, beta in ipairs(messages_api and messages_api.SUBSCRIPTION_BETAS or {}) do names[#names + 1] = beta end
+  return names
+end
+
+-- The client identity a subscription request claims in its User-Agent, for the row that proves an api-key
+-- request does not claim to be that client.
+function M.subscription_user_agent(messages_api)
+  return messages_api and messages_api.SUBSCRIPTION_HEADERS and messages_api.SUBSCRIPTION_HEADERS["User-Agent"]
+end
+
+-- THE KEY, AND THE ONE DOOR THAT SETS IT. A refusal that says "invalid key" and stops is a dead end; this
+-- names the door the route actually uses - /login in wa chat, which pastes it into wa-vault, where this node
+-- can use it and cannot read it. The environment is named only for a node with no vault configured at all,
+-- because that is the only node for which it is the fix.
+function M.anthropic_api_key_fix()
+  if vault.base("anthropic-api") then
+    return "set it with /login in wa chat (Anthropic (API key)): the key goes to wa-vault, which keeps it, " ..
+      "and this node never holds or prints it"
+  end
+  return "set ANTHROPIC_API_KEY in this node's environment, or set WASM_AGENT_VAULT_URL and paste it " ..
+    "through /login in wa chat"
+end
+
+-- ANTHROPIC'S OWN ERROR VOCABULARY, in the words that say what to do (platform.claude.com/docs/en/api/errors,
+-- read 02/12): 401 authentication_error is "an API key that's malformed, revoked, or expired"; 402 is
+-- billing_error; 400 invalid_request_error is ALSO returned "when usage reaches an organization or workspace
+-- spend limit", and 429 rate_limit_error when a usage tier's spend cap is reached.
+--
+-- Named, because the NAME is what acts: M.is_final never replays one of these, so a spent balance is one
+-- request and not five, and the operator reads which of the two things to fix. Only the API-key route is
+-- answered here - an OAuth route's 401 means its sign-in expired, and that is wa-vault's sentence to give
+-- (vault/wa_vault.py), which this function therefore leaves alone.
+M.ANTHROPIC_API_BALANCE_WORDS = { "credit balance", "billing_error", "spend limit", "spend cap",
+  "insufficient quota", "payment" }
+
+function M.anthropic_api_refusal(provider, status, body, retry_after_ms)
+  if not provider or provider.credential ~= "x-api-key" then return nil end
+  local code = tonumber(status)
+  if not code then return nil end
+  local text = tostring(body or ""):lower()
+  local named = key_name(provider)
+  if code == 401 or code == 403 then
+    local where = ""
+    if text:find("vault_credential_absent", 1, true) then
+      where = " (wa-vault holds no key for this route)"
+    elseif text:find("vault_credential_refused", 1, true) then
+      where = " (wa-vault refused the key it holds)"
+    end
+    return named .. "_key_refused: the Anthropic API refused this key" .. where .. " (HTTP " .. tostring(code) ..
+      ", authentication_error); nothing was retried. " .. M.anthropic_api_key_fix()
+  end
+  -- THE WORDS ONLY MEAN ANYTHING ON A STATUS THAT CAN CARRY THEM (docs/api/errors, read 02/12): 400 (a
+  -- workspace spend limit), 402 (billing_error), 403 and 429 (a tier's spend cap). A 5xx whose body happens to
+  -- say "payment" is an outage, not a verdict, and it must stay retryable.
+  local balance = code == 402
+  if not balance and (code == 400 or code == 403 or code == 429) then
+    for _, word in ipairs(M.ANTHROPIC_API_BALANCE_WORDS) do
+      if text:find(word, 1, true) then balance = true; break end
+    end
+  end
+  if balance then
+    -- 429 is the tier spend cap ONLY when the body says so: an ordinary rate limit answers 429 too, carries a
+    -- retry-after and IS retried - this word test is what tells them apart, not the status.
+    if code == 429 and retry_after_ms and not text:find("spend", 1, true) and not text:find("billing", 1, true) then
+      return nil
+    end
+    return named .. "_balance_exhausted: the Anthropic API refused this request for billing (HTTP " ..
+      tostring(code) .. "); nothing was retried - top the balance up or switch provider. " ..
+      "Today's spend for this route is in /stats (lua/core/spend.lua)."
+  end
+  return nil
+end
+
 -- THE CATALOGUE THIS PROCESS ALREADY KNOWS, in the one table every instance of this module can see.
 -- `dofile` hands each caller its own copy of this file, so a cache held in `M` was invisible to the
 -- next module that asked - and the `/model` page a run in flight draws is built by another one
@@ -962,6 +1147,13 @@ end
 --   * 128000 output tokens (packages/ai/catalog/providers/anthropic.ts:31; supports-xhigh.test.ts:31,47).
 --   * The default level is pi's: DEFAULT_THINKING_LEVEL = "medium" (packages/coding-agent/src/core/defaults.ts:3).
 local CLAUDE_55_LEVELS = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+-- THE EFFORT EACH MODEL ASKS AT BY DEFAULT, per its own page (platform.claude.com/docs/en/models/overview,
+-- read 02/12: Fable high, Opus medium, Sonnet high, Haiku medium). Only the api-key route uses it: the
+-- subscription route's default stays pi's "medium", which is what /reasoning showed before this change.
+M.ANTHROPIC_API_DEFAULT_EFFORT = {
+  ["claude-fable-5-2"] = "high", ["claude-opus-5-5"] = "medium",
+  ["claude-sonnet-5-5"] = "high", ["claude-haiku-5-5"] = "medium",
+}
 M.ANTHROPIC_THINKING = {
   ["claude-opus-5-5"] = CLAUDE_55_LEVELS,
   ["claude-sonnet-5-5"] = CLAUDE_55_LEVELS,
@@ -975,6 +1167,17 @@ function M.capabilities(model)
     return {reasoning=true, compat={forceAdaptiveThinking=true, supportsMidConvoEffort=true},
       levels=M.ANTHROPIC_THINKING[model], default_level="medium", max_output=128000,
       source="pi-anthropic-catalog"}
+  end
+  -- AN ANTHROPIC API KEY (mission anthropic-api-is-a-provider): the same models and levels, and NOT the
+  -- subscription's per-message effort. pi's effort markers exist so an OAuth session keeps its cached prefix
+  -- across a /reasoning change; the API itself takes one top-level effort per request, which is what the
+  -- api-key branch of the adapter sends. supportsMidConvoEffort=false is that statement, and it is what keeps
+  -- the subscription's betas off this route. Max output 128K and the default effort per model are
+  -- Anthropic's own (platform.claude.com/docs/en/models/*/overview, read 02/12).
+  if provider_id == "anthropic-api" and M.ANTHROPIC_THINKING[model] then
+    return {reasoning=true, compat={forceAdaptiveThinking=true, supportsMidConvoEffort=false},
+      levels=M.ANTHROPIC_THINKING[model], default_level=M.ANTHROPIC_API_DEFAULT_EFFORT[model] or "medium",
+      max_output=128000, source="anthropic-docs-2026-12-02"}
   end
   local store = pi_store()
   local profile = store and store[provider_id]
@@ -1343,7 +1546,13 @@ local FINAL_TEXT = { "invalid api key", "invalid_api_key", "incorrect api key", 
   "permission denied", "forbidden", "authentication failed", "unauthenticated",
   "model not found", "unknown model", "model_does_not_exist", "no such model",
   "does not support this protocol", "content policy", "content_policy", "safety system",
-  "context_overflow", "invalid_request", "bad request" }
+  "context_overflow", "invalid_request", "bad request",
+  -- The paid route's two named refusals (M.anthropic_api_refusal): a key the API will not take and a balance
+  -- that is spent are verdicts, not queues, and replaying one spends a night of retries on the same wall.
+  "anthropic_api_key_refused", "anthropic_api_balance_exhausted",
+  -- The spend guard's two names (lua/core/spend.lua): the day is spent, and a turn that started under the
+  -- ceiling was stopped at its next round. Neither is a queue, and replaying one only spends more.
+  "_daily_ceiling", "spend_ceiling_hard_stop" }
 
 function M.is_final(problem)
   local text = tostring(problem or ""):lower()
@@ -1818,6 +2027,8 @@ function M.messages_stream(adapter, provider, model, url, headers, serialized, o
   end
   if result.limit_headers and provider.limits_from_replies then pcall(M.observe_limits, provider.id, result.limit_headers) end
   if tonumber(result.status) ~= 200 then
+    local refusal = M.anthropic_api_refusal(provider, result.status, result.body, result.retry_after_ms)
+    if refusal then error(refusal) end
     error(http_problem(result.status, result.body, result.retry_after_ms))
   end
   local record, problem = adapter.from_stream(payloads)
@@ -1862,6 +2073,20 @@ function M.complete_with(model, messages, tools, stream, opts)
   end
   local settings = M.settings()
   local provider = M.active()
+  -- A PAID ROUTE MUST BE ABLE TO SAY WHAT THIS REQUEST COSTS BEFORE IT MAKES IT (lua/core/spend.lua). Asked
+  -- on EVERY round and BEFORE the request is built: an unreadable price file or a model the file does not price
+  -- refuses by name, so the guard cannot fail open on the day the file is missing. Then the ceiling: a NEW turn
+  -- is refused at it, and a turn already running is stopped at its next round past the hard stop - never
+  -- unbounded, and never killed mid-stream. Only an x-api-key route (a balance being spent) is treated this way;
+  -- every other route behaves exactly as it did.
+  if provider.credential == "x-api-key" then
+    local priced_model = model or settings.model
+    local refusal = spend.require(provider.id, priced_model)
+    if not refusal then
+      refusal = spend.gate(provider.id, { round = opts.round, kind = opts.kind })
+    end
+    if refusal then error(refusal) end
+  end
   if provider.transport == "claude-cli" then
     return M.claude_cli_complete(provider, model or settings.model, messages, tools)
   end
@@ -1888,7 +2113,12 @@ function M.complete_with(model, messages, tools, stream, opts)
   if messages_api then
     body = messages_api.request(messages, tools, { model = body.model, stream = stream,
       max_tokens = fields.max_tokens or fields.max_completion_tokens, subscription = provider.subscription,
-      effort = messages_effort, managed_effort = managed_effort })
+      -- A KEY ROUTE ASKS FOR ITS EFFORT THROUGH ITS OWN FIELD. `effort` is pi's shape - the adaptive thinking
+      -- block with `display`, and, when the model takes per-message effort, a marker before every earlier
+      -- turn - so it stays the subscription's; a key route sends the API's own single top-level effort and
+      -- nothing else (lua/core/adapters/anthropic_messages.lua, api_key_effort).
+      effort = provider.subscription and messages_effort or nil, managed_effort = managed_effort,
+      api_key_effort = (not provider.subscription) and messages_effort or nil })
   else
   for key,value in pairs(fields) do body[key]=value end
   if tools and #tools > 0 then
@@ -1899,8 +2129,8 @@ function M.complete_with(model, messages, tools, stream, opts)
   if stream then body.stream=true; body.stream_options={include_usage=true} end
   end
   local url = provider.base_url:gsub("/+$", "") .. (messages_api and "/v1/messages" or "/chat/completions")
-  local headers, attribution = headers_for(provider, opts.session_id)
-  if messages_api and provider.subscription then messages_api.subscription_headers(headers, { managed_effort = managed_effort }) end
+  local headers, attribution = M.request_headers(provider, messages_api,
+    { session_id = opts.session_id, managed_effort = managed_effort })
   local serialized=json.encode(body)
   local audit_started=telemetry.clock()
   local prefix_comparison=prefix_audit.observe(opts.session_id,opts.kind,body,{
@@ -1946,6 +2176,8 @@ function M.complete_with(model, messages, tools, stream, opts)
       error(problem)
     end
     if result.status ~= 200 then
+      local refusal = M.anthropic_api_refusal(provider, result.status, result.body, result.retry_after_ms)
+      if refusal then error(refusal) end
       error(http_problem(result.status, result.body, result.retry_after_ms))
     end
     return {
@@ -1982,6 +2214,8 @@ function M.complete_with(model, messages, tools, stream, opts)
   record_serving_http(provider,body.model,response,serving_request_binding)
   if response.error then error(redact.text("provider_error: " .. tostring(response.error))) end
   if response.status ~= 200 then
+    local refusal = M.anthropic_api_refusal(provider, response.status, response.body, response.retry_after_ms)
+    if refusal then error(refusal) end
     error(http_problem(response.status, response.body, response.retry_after_ms))
   end
   -- One normalized message (docs/AGENT-SEAT.md, principles 2 and 3): the provider's own shape is
@@ -2025,6 +2259,13 @@ function M.complete_with(model, messages, tools, stream, opts)
   local complete=result.finish_reason~="length" and result.stream_complete~=false and meaningful
   if complete and provider.api_key~='' then
     record_serving_success(provider,body.model,serving_request_binding,result)
+  end
+  -- WHAT THIS REPLY COST (lua/core/spend.lua): recorded for a priced route whether or not the reply was
+  -- complete, because the API bills an incomplete reply too. The tokens are the reply's own usage; the money
+  -- follows the tier the request fell in. Never fatal: a ledger that cannot be written must not lose a turn.
+  if spend.priced(provider.id) then
+    local priced_model = spend.model_prices(provider.id, result.model) and result.model or body.model
+    pcall(spend.record, provider.id, priced_model, result.usage, { session = opts.session_id })
   end
   local observation=telemetry.finish(span,{ok=complete,model=result.model,
     provider=provider.id,request_id=result.request_id,finish_reason=result.finish_reason,

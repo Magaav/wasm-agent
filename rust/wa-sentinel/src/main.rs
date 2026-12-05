@@ -1041,14 +1041,27 @@ fn verify_target(port: u16, probe_identity: bool) -> Result<u32> {
 /// expected node id, and the live node announces exactly that id. The record is written **before**
 /// the stop, so the creation marker is saved while the process is still alive.
 fn adopt_legacy(port: u16, listener: u32, home: &Path, install: &Path) -> Result<u32> {
-    let serve_pid = install
-        .parent()
-        .and_then(|dir| std::fs::read_to_string(dir.join("serve.pid")).ok())
-        .and_then(|text| text.trim().parse::<u32>().ok());
-    match serve_pid {
-        Some(pid) if pid == listener => {}
-        Some(pid) => bail!("refusing to adopt pid {listener} on port {port}: serve.pid records {pid}"),
-        None => bail!("refusing to adopt pid {listener} on port {port}: no lifecycle record and no serve.pid, so it cannot be proven to be this node"),
+    // WHICH PID IS THE NODE (02/12): ONE ANSWER, in the same order scripts/lib/service-target.sh asks it.
+    // Under a unit it is systemd MainPID and `serve.pid` is NOT read: that file is a copy which goes stale
+    // whenever systemd restarts the node on its own (measured on avell 02/12: the file named 2335382, the
+    // unit MainPID was 1133), and a stale copy is exactly what made this adoption refuse the node the unit
+    // was really running. Without a unit the file stays the record, and it must name this listener.
+    if let Some(unit) = owning_unit(install) {
+        match unit_main_pid(&unit) {
+            Some(pid) if pid == listener => {}
+            Some(pid) => bail!("refusing to adopt pid {listener} on port {port}: {unit} runs pid {pid}, not this listener"),
+            None => bail!("refusing to adopt pid {listener} on port {port}: {unit} owns this node and reports no MainPID"),
+        }
+    } else {
+        let serve_pid = install
+            .parent()
+            .and_then(|dir| std::fs::read_to_string(dir.join("serve.pid")).ok())
+            .and_then(|text| text.trim().parse::<u32>().ok());
+        match serve_pid {
+            Some(pid) if pid == listener => {}
+            Some(pid) => bail!("refusing to adopt pid {listener} on port {port}: serve.pid records {pid}"),
+            None => bail!("refusing to adopt pid {listener} on port {port}: no lifecycle record and no serve.pid, so it cannot be proven to be this node"),
+        }
     }
     match instance::process_image(listener) {
         Some(image) if instance::same_path(&image, install) => {}
@@ -1336,6 +1349,28 @@ fn owning_unit(_binary: &Path) -> Option<String> {
     None
 }
 
+/// The pid the unit reports for the node it runs. systemd MainPID is the one authority under a unit, and the
+/// scope is read rather than assumed (`unit_is_user`): a bare `systemctl show` cannot see a `systemd --user`
+/// unit, and this laptop's node is one.
+#[cfg(target_os = "linux")]
+fn unit_main_pid(unit: &str) -> Option<u32> {
+    let user = unit_is_user(unit);
+    let mut show = std::process::Command::new("systemctl");
+    if user {
+        show.arg("--user");
+    }
+    show.args(["show", unit, "-p", "MainPID", "--value"])
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8_lossy(&output.stdout).trim().parse::<u32>().ok())
+        .filter(|pid| *pid > 0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unit_main_pid(_unit: &str) -> Option<u32> {
+    None
+}
+
 /// Restart through the unit, and record *its* MainPID as the node's pid. That record is the fix for the
 /// stale-`serve.pid` class too: the pid written here is the one the supervisor itself reports, not one
 /// this process guessed.
@@ -1355,17 +1390,11 @@ fn start_via_unit(unit: &str) -> Result<u32> {
              this watcher will not spawn a second serve beside it - run `sudo systemctl restart {unit}`"
         );
     }
-    let mut show = std::process::Command::new("systemctl");
-    if user { show.arg("--user"); }
-    let pid = show
-        .args(["show", unit, "-p", "MainPID", "--value"])
-        .output()
-        .ok()
-        .and_then(|output| String::from_utf8_lossy(&output.stdout).trim().parse::<u32>().ok())
-        .unwrap_or(0);
-    if pid == 0 {
-        bail!("node_owned_by_unit: {unit} restarted but reports no MainPID; check `systemctl status {unit}`");
-    }
+    // ONE ANSWER for "which pid is the node" (02/12): the unit MainPID, asked in the scope the unit lives in.
+    let pid = match unit_main_pid(unit) {
+        Some(pid) => pid,
+        None => bail!("node_owned_by_unit: {unit} restarted but reports no MainPID; check `systemctl status {unit}`"),
+    };
     say(&format!("{unit} restarted; its MainPID is {pid}"));
     Ok(pid)
 }
@@ -1375,13 +1404,61 @@ fn start_via_unit(unit: &str) -> Result<u32> {
     bail!("node_owned_by_unit: {unit} owns this node's serve; this host cannot ask it")
 }
 
+/// WHICH PID IS THE NODE, as data: (pid, source) with source one of unit|file|port|none. The same order
+/// scripts/lib/service-target.sh and lua/core/services_cli.lua ask it in (02/12) - a unit that runs this
+/// install owns the pid and the file is not read while it does; without a unit the file counts only when it
+/// names the port holder; a bare port holder is said as such.
+fn node_answer() -> (Option<u32>, &'static str) {
+    let binary = installed_binary();
+    if let Some(unit) = owning_unit(&binary) {
+        if let Some(pid) = unit_main_pid(&unit) {
+            return (Some(pid), "unit");
+        }
+    }
+    let holder = pid_on_port(node_port());
+    let recorded = binary
+        .parent()
+        .and_then(|dir| std::fs::read_to_string(dir.join("serve.pid")).ok())
+        .and_then(|text| text.trim().parse::<u32>().ok());
+    match (recorded, holder) {
+        (Some(record), Some(held)) if record == held => (Some(record), "file"),
+        (_, Some(held)) => (Some(held), "port"),
+        (Some(record), None) => (Some(record), "file"),
+        (None, None) => (None, "none"),
+    }
+}
+
+/// `wa-sentinel which-pid`: the answer above as one machine-readable line, `pid<TAB>source`. Read-only, no
+/// effect, and the verb a parity row uses to compare the three implementations of one question.
+fn node_pid_verb() -> Result<()> {
+    match node_answer() {
+        (Some(pid), source) => println!("{pid}\t{source}"),
+        (None, source) => println!("none\t{source}"),
+    }
+    Ok(())
+}
+
 fn start_node(binary: &Path, reason: &str) -> Result<u32> {
     // One node, one supervisor (#101): a unit that runs this install owns serve, so ask it instead of
     // spawning a second node beside it - the second one is what opened the WhatsApp session a second
     // time and got the first kicked off the phone.
     if let Some(unit) = owning_unit(binary) {
         say(&format!("{unit} owns this node's serve (systemd); asking the unit instead of spawning a second node"));
-        return start_via_unit(&unit);
+        let pid = start_via_unit(&unit)?;
+        // UNDER A UNIT NOBODY WRITES serve.pid (02/12): systemd owns the pid, and a copy beside the install
+        // goes stale the moment systemd restarts the node without a script watching (measured on avell: the
+        // file named the pid a previous upgrade had restarted the unit onto, while the unit MainPID was the
+        // one started at the next boot). Remove the copy rather than keep a second answer alive.
+        if let Some(dir) = binary.parent() {
+            let file = dir.join("serve.pid");
+            if file.exists() {
+                match std::fs::remove_file(&file) {
+                    Ok(()) => say(&format!("removed {}: {unit} owns this node's pid, so a copy there would be a second answer", file.display())),
+                    Err(error) => audit("serve-pid-remove-failed", &file.display().to_string(), &error.to_string()),
+                }
+            }
+        }
+        return Ok(pid);
     }
     let ui = ui_dir();
     let port = node_port();
@@ -2959,6 +3036,11 @@ pub(crate) fn schedule_requeue(request: &Value, key: &str, detail: &str) -> Resu
     Ok(())
 }
 
+/// Was an installer spawned for this request (`done/<key>`)? Then it was answered, and nothing re-queues it.
+pub(crate) fn answered_request(key: &str) -> bool {
+    !key.is_empty() && sentinel_dir().join("done").join(key).is_file()
+}
+
 /// How many requests that failed at their bound are waiting for the next quiet moment.
 pub(crate) fn requeue_pending() -> usize {
     std::fs::read_dir(requeue_dir()).map(|entries| entries.flatten().count()).unwrap_or(0)
@@ -2991,6 +3073,20 @@ pub(crate) fn replay_requeues() -> u32 {
         };
         let request = stored.get("request").cloned().unwrap_or(Value::Null);
         let verb = request.get("verb").and_then(Value::as_str).unwrap_or("").to_string();
+        // AN ANSWERED REQUEST IS NEVER RE-QUEUED, WHOEVER PARKED IT (Fable 03/12, R7 ruling 1). `done/<name>` is the
+        // record of an installer spawned for this request: it answered (refused, or installed). A parked copy of
+        // it can only come from an older sentinel (one that parked an unobserved installer's request, as every
+        // sentinel before this rule did) - and the sentinel that starts after an install is exactly the one that
+        // inherits it. MEASURED in the avell update rehearsal 3 (run C1): that replay was an unasked redeploy of the
+        // running commit, and it overwrote the kept rollback pair. So the parked copy is dropped, by name, before
+        // anything asks whether the node is quiet.
+        if answered_request(&name) {
+            let _ = std::fs::remove_file(&source);
+            let detail = "the request was answered (an installer was spawned for it, see done/), so the parked copy is dropped: an answered request is asked again only by the operator";
+            audit("requeue-dropped-answered", &format!("{verb} {name}"), detail);
+            say(&format!("{verb} {name} not re-queued: {detail}"));
+            continue;
+        }
         let up = node_is_up();
         if hold_for(&verb, node_activity(), || up).is_some() {
             continue; // still busy: the sidecar stays, and the next tick asks again
@@ -4733,6 +4829,9 @@ fn main() -> Result<()> {
         },
         "once" => {let _lock=jobs::lock()?;process_requests(false,&mut Held::default()).map(|n| say(&format!("{n} request(s) handled"))) },
         "status" => status(),
+        // WHICH PID IS THE NODE, for a script or a parity row: the same answer the shell library and the CLI
+        // give, as `pid<TAB>source`. Read-only; it asks and prints, it changes nothing.
+        "which-pid" => node_pid_verb(),
         // The `/health` document on its own verb: `status` is the operator's short read and must stay
         // short, while this is the machine-readable body a script or a person debugging parses. A flag on
         // `status` would have kept the four-kilobyte wall one keystroke away from the facts.

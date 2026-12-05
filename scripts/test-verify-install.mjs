@@ -14,14 +14,14 @@ function check(value,label){assert.ok(value,label);checks++;}
 function run(program,args,cwd=tree,env=process.env){const r=spawnSync(program,args,{cwd,env,encoding:'utf8',windowsHide:true});assert.equal(r.status,0,r.stderr||r.stdout);return r.stdout.trim();}
 const git=(...args)=>run('git',args);
 const writeExec=(file,content)=>{fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,content);fs.chmodSync(file,0o755);};
-function verify(){
+function verify(overrides={}){
   // The host's own service never answers for the fixture: a host running a real node (openclaw, 30/10) or any
   // process that happens to be pid 1234 was read through /proc and the systemd unit. The synthetic /proc
   // says pid 1234 (the mocked listener) runs this fixture's install; no unit is installed.
+  // `overrides` is the one thing a scenario changes about this machine: its PATH, or which /proc it has.
   const env={...process.env,HOME:home,USERPROFILE:home,WA_INSTALL_DIR:install,WA_DEPLOY_ROOT:tree,WASM_AGENT_HOME:undefined,
     WA_PROC_ROOT:procRoot,WA_SERVICE_UNIT_FILE:path.join(mock,'no-such.service'),WA_SERVICE_PID:'0',
-    PATH:`${mock}${path.delimiter}${process.env.PATH}`};
-  env.PATH=`${mock}${path.delimiter}${process.env.PATH}`;
+    PATH:`${mock}${path.delimiter}${process.env.PATH}`,...overrides};
   const r=spawnSync('bash',[verifier,'--json'],{cwd:tree,env,encoding:'utf8',windowsHide:true});
   const result=JSON.parse(r.stdout.trim());
   return {status:r.status,result};
@@ -44,7 +44,20 @@ try {
   writeExec(sentinelBuild,'#!/usr/bin/env bash\necho "sentinel: watching (pid 5678)"; echo "requests: readable"\n');
   fs.copyFileSync(sentinelBuild,path.join(install,'wa-sentinel'));
   git('add','.');git('commit','-qm','built artifact fixture');
+  fs.writeFileSync(path.join(tree,'scripts/deploy-shipped.json'),JSON.stringify({schema:1,files:shipped.filter(rel=>rel.startsWith('scripts/')),globs:[],wave_closure_files:[]},null,2));
+  git('add','.');git('commit','-qm','parts declaration');
+  // A node with a checkout may also say how far behind main it is; that row is a NOTE, so it is made answerable
+  // here rather than skipped (a skipped row in the consistent fixture would hide a real skip).
+  try{git('update-ref','refs/remotes/origin/main','HEAD');}catch{}
   const installedCommit=git('rev-parse','--short','HEAD');
+  const manifestWrite=spawnSync('bash',['-c','. '+JSON.stringify(path.resolve('scripts/lib/shipped-manifest.sh'))+' && wa_shipped_manifest_write "$1" "$2" "$3" "$4" node ""','manifest-writer',tree,install,path.join(home,'.wasm-agent'),git('rev-parse','HEAD')],{cwd:tree,env:{...process.env,WA_SHIPPED_PROGRAMS:'wa wa-sentinel',WA_SHIPPED_LUA:'0'},encoding:'utf8',windowsHide:true});
+  check(manifestWrite.status===0,`the parts manifest is written from the install: ${manifestWrite.stderr||manifestWrite.stdout}`);
+  check(fs.readFileSync(path.join(install,'shipped.txt'),'utf8').startsWith('commit '+git('rev-parse','HEAD')),'the manifest names the commit it belongs to');
+
+  // THE PARTS MANIFEST (mission an-install-is-one-commit, 02/12): the verifier compares the install with the commit
+  // installed.txt names - <install>/shipped.txt - and never with a worktree. The fixture declares the parts this
+  // commit ships in the same file a real tree uses (scripts/deploy-shipped.json) and writes the manifest with the
+  // real writer, so what is exercised below is the owner of the contract, not a hand-made list.
   const hash=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
   const nodeHash=hash(path.join(install,'wa')), sentinelHash=hash(path.join(install,'wa-sentinel'));
   // The record a deploy writes, and the deploy's own verdict beside it. `at=` is what lets the verdict be
@@ -58,6 +71,16 @@ try {
   fs.writeFileSync(path.join(install,'serve.pid'),'1234');
 
   fs.mkdirSync(path.join(procRoot,'1234'),{recursive:true});fs.writeFileSync(path.join(procRoot,'1234','exe'),path.join(install,'wa')+'\n');
+  // AND THE SYNTHETIC /proc ANSWERS "WHO LISTENS ON 8799" THE WAY A REAL ONE DOES (lesson les-f74ed81fd1cd):
+  // /proc/net/tcp names the listening socket by inode and pid 1234 holds that inode as fd 3, so the fixture can
+  // be verified without the mocked `ss` - which is the dependency being removed. 8799 is 0x225F, read as the
+  // second half of the local address; `0A` is the LISTEN state and column 10 the inode.
+  fs.mkdirSync(path.join(procRoot,'net'),{recursive:true});
+  fs.writeFileSync(path.join(procRoot,'net','tcp'),
+    '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n'+
+    '   0: 0100007F:225F 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4242 1 0000000000000000 100 0 0 10 0\n');
+  fs.mkdirSync(path.join(procRoot,'1234','fd'),{recursive:true});
+  fs.symlinkSync('socket:[4242]',path.join(procRoot,'1234','fd','3'));
   // THE NODE'S OWN WAKE STATE IS PART OF WHAT AN INSTALL IS JUDGED ON (r8c item G, approved 24/11): the fixture's
   // node answers a REAL /health shape, and a dead loop has a scenario of its own below. Without a wakes object the
   // verifier reports UNKNOWN - correctly, and that would make the "consistent fixture" case red.
@@ -71,7 +94,7 @@ try {
 
   const clean=verify();
   check(clean.status===0&&clean.result.failed===0&&clean.result.skipped===0,`consistent fixture passes without skips: ${JSON.stringify(clean.result.results)}`);
-  check(clean.result.results.some(item=>item.name==='shipped skills/git-orchestrator/SKILL.md == repo'&&item.status==='ok'),'repository skill is compared to its installed copy');
+  check(clean.result.results.some(item=>item.name==='shipped skills == the install record'&&item.status==='ok'),'the skills this commit ships are compared to their installed copies');
   // A DEAD SELF-WAKE LOOP FAILS THE INSTALL, BY NAME (r8c item G). The node can answer 200 and say ok:true for
   // 2.5 hours while it dispatches nothing (measured 24/11); this is the line that refuses it, once per red.
   check(clean.result.results.some(item=>item.name==='the self-wake loop'&&item.status==='ok'),`a healthy node passes the self-wake rule: ${JSON.stringify(clean.result.results.filter(r=>r.name==='the self-wake loop'))}`);
@@ -81,18 +104,18 @@ try {
   check(deadLoop.status===1&&wakeRows.some(r=>r.status==='fail'&&/selfloop_tick_failed/.test(r.detail)),`a dead self-wake loop fails verification by name: ${JSON.stringify(wakeRows)}`);
   check(wakeRows.some(r=>r.status==='fail'&&/self_wake_stalled/.test(r.detail)),`and every red is its own row: ${JSON.stringify(wakeRows)}`);
   mockHealth(HEALTH_OK);
-  check(clean.result.results.some(item=>item.name==='shipped skills/git-orchestrator/scripts/audit.mjs == repo'&&item.status==='ok'),'repository audit helper is compared to its installed copy');
+  check(clean.result.results.some(item=>item.name==='shipped skills == the install record'&&item.status==='ok'),'the skills are compared to their installed copies');
 
   for(const rel of ['scripts/codemode-build.mjs','scripts/check-embedded-runtime.lua']){
     const dest=path.join(install,rel);fs.appendFileSync(dest,'\nprivate installed drift\n');
     const changed=verify();
-    check(changed.status===1&&changed.result.results.some(x=>x.name==='shipped '+rel+' == repo'&&x.status==='fail'),'native shipping helper drift refuses exact verifier equality: '+rel);
+    check(changed.status===1&&changed.result.results.some(x=>x.name==='shipped '+rel+' == the install record'&&x.status==='fail'),'native shipping helper drift refuses exact verifier equality: '+rel);
     fs.copyFileSync(path.join(tree,rel),dest);
   }
   const measurement=path.join(install,'scripts/measure-sentinel-io.ps1');
   fs.rmSync(measurement);
   const missingMeasurement=verify();
-  check(missingMeasurement.status===1&&missingMeasurement.result.results.some(x=>x.name==='shipped scripts/measure-sentinel-io.ps1 == repo'&&x.status==='fail'),'missing shipped measurement fails rather than green installation');
+  check(missingMeasurement.status===1&&missingMeasurement.result.results.some(x=>x.name==='shipped scripts/measure-sentinel-io.ps1 == the install record'&&x.status==='fail'),'missing shipped measurement fails rather than green installation');
   fs.copyFileSync(path.join(tree,'scripts/measure-sentinel-io.ps1'),measurement);
 
   for(const rel of shipped.filter(item=>item.includes('git-orchestrator'))){
@@ -101,7 +124,7 @@ try {
   const drift=verify();
   check(drift.status===1&&drift.result.failed===2&&drift.result.skipped===0,'both source drifts fail verification without masking other checks');
   const failedNames=drift.result.results.filter(item=>item.status==='fail').map(item=>item.name);
-  check(failedNames.includes('shipped skills/git-orchestrator/SKILL.md == repo')&&failedNames.includes('shipped skills/git-orchestrator/scripts/audit.mjs == repo'),'verdict names both exact source/install mismatches');
+  check(failedNames.includes('shipped skills == the install record')&&failedNames.includes('the install is one commit'),'verdict names the drifted skills and that the install is no longer one commit');
   check(fs.readFileSync(path.join(home,'.wasm-agent','skills/git-orchestrator/SKILL.md'),'utf8').endsWith('installed drift fixture\n'),'verifier only observes the installed fixture and does not repair it');
 
   // An INTERIM record is the state a deploy that died after installing the node leaves behind: upgrade.sh
@@ -139,6 +162,57 @@ try {
     `a final record with a matching verdict passes: ${JSON.stringify(consistent.result.results.filter(item=>item.status!=='ok'))}`);
   check(consistent.result.results.find(item=>item.name==="the deploy's verdict matches the record")?.status==='ok',
     'the matching verdict is reported as ok, not skipped');
+
+  // THE INSTALL VERIFIER DOES NOT DEPEND ON `ss` (lesson les-f74ed81fd1cd). `ss` is an optional utility - a slim
+  // image ships no iproute2 - and the verifier read its absence as "nothing is listening" and reported a healthy
+  // install as FAILED. Two facts, then the fixture that proves they are the ones being tested: a PATH without
+  // `ss` leaves the verdict unchanged (the kernel's /proc answers), and a machine that has none of ss, netstat
+  // and /proc says "not checked" - a skip, never a failure.
+  if(process.platform!=='linux'){
+    console.log('listener-probe scenarios skipped: /proc/net/tcp is a Linux answer');
+  }else{
+    // A *directory* named `ss` does not mask the real utility: bash skips it and finds the real one further
+    // along the PATH (measured), so the PATH is one directory holding every tool this machine has except the
+    // probes. Nothing else about the run changes.
+    const binWithout=(deny)=>{
+      const dir=path.join(root,'bin-without-'+deny.join('-'));
+      if(fs.existsSync(dir)) return dir;
+      fs.mkdirSync(dir,{recursive:true});
+      for(const from of (process.env.PATH||'').split(path.delimiter)){
+        if(!from) continue;
+        let names=[];try{names=fs.readdirSync(from);}catch{continue;}
+        for(const name of names){
+          if(deny.includes(name)) continue;
+          const to=path.join(dir,name);
+          if(fs.existsSync(to)) continue;
+          try{fs.symlinkSync(path.join(from,name),to);}catch{}
+        }
+      }
+      return dir;
+    };
+    // The mocked /health (curl) is the one fixture program the probes must not hide.
+    const mockNoProbe=path.join(root,'mock-no-probe');fs.mkdirSync(mockNoProbe,{recursive:true});
+    fs.copyFileSync(path.join(mock,'curl'),path.join(mockNoProbe,'curl'));
+    const noProbePath=`${mockNoProbe}${path.delimiter}${binWithout(['ss','netstat','lsof','fuser','powershell.exe'])}`;
+    const probes=spawnSync('bash',['-c','command -v ss netstat lsof powershell.exe'],{env:{...process.env,PATH:noProbePath},encoding:'utf8'});
+    check(probes.status!==0&&probes.stdout.trim()==='',`the fixture PATH carries none of the listener probes: ${probes.stdout}`);
+
+    const noSs=verify({PATH:noProbePath});
+    const noSsRows=noSs.result.results.filter(item=>item.name.startsWith('the pid on :') && item.name.endsWith(' is the node'));
+    check(noSs.status===0&&noSs.result.failed===0&&noSs.result.skipped===0,
+      `a PATH without ss leaves the verdict unchanged: ${JSON.stringify(noSs.result.results.filter(item=>item.status!=='ok'))}`);
+    check(noSsRows.length===1&&noSsRows[0].status==='ok'&&/asked via proc/.test(noSsRows[0].detail),
+      `the listener is named from /proc when ss is absent: ${JSON.stringify(noSsRows)}`);
+
+    // A machine with none of the three cannot be asked at all, and that is not the install's failure.
+    const noProbeRoot=path.join(root,'proc-no-probe');fs.mkdirSync(noProbeRoot,{recursive:true});
+    const unasked=verify({PATH:noProbePath,WA_PROC_ROOT:noProbeRoot});
+    const unaskedRows=unasked.result.results.filter(item=>item.name.startsWith('the pid on :') && item.name.endsWith(' is the node'));
+    check(unasked.status===0&&unasked.result.failed===0,
+      `a machine that cannot be asked is not a failed install: ${JSON.stringify(unasked.result.results.filter(item=>item.status==='fail'))}`);
+    check(unaskedRows.length===1&&unaskedRows[0].status==='skip'&&/not checked/.test(unaskedRows[0].detail),
+      `an unnameable listener is "not checked", not FAIL: ${JSON.stringify(unaskedRows)}`);
+  }
   console.log(`verify install checks ok (${checks} checks, 0 skipped; isolated source/install fixture)`);
 } finally {
   assert.equal(path.dirname(path.resolve(root)),path.resolve(os.tmpdir()));

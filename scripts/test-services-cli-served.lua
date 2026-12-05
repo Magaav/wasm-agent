@@ -18,6 +18,9 @@ local function fixture(files, options)
   return {
     paths = { PID_PATH },
     pid = options.pid or 100,
+    -- THIS MACHINE HAS NO UNIT in these fixtures (02/12): the one answer asks the unit first, and a fixture
+    -- that stayed silent would read the host's own node into the test.
+    exec = function() return '{"code":1,"stdout":"","stderr":"no such unit"}' end,
     read_file = function(path)
       local value = files[path]
       if value == nil then error('no such file: ' .. tostring(path)) end
@@ -71,6 +74,83 @@ has(src, 'served_by', 'with the pid that serves the node')
 -- 8. the paths it looks at
 local paths = cli.serve_pid_paths({})
 ok(type(paths) == 'table', 'serve_pid_paths answers a list')
+
+-- 9. A USER UNIT IS THE ANSWER TO "WHICH PID IS THE NODE" (02/12, Fable). Under a unit the CLI reads no pid
+-- file at all: systemd's MainPID is the node, and a copy beside a unit goes stale the moment systemd restarts
+-- the node on its own (measured on avell 02/12: the file named 2335382, the unit's MainPID was 1133). Before
+-- this the CLI had no path to `~/.local/bin` at all, so on that machine it refused nothing and printed its own
+-- empty registry as the node state.
+local reads = {}
+local function no_files(path)
+  reads[#reads + 1] = path
+  error('no such file: ' .. tostring(path))
+end
+-- The unit scope answers first: `--user` names the MainPID, the system manager has nothing.
+local function user_unit(pid, options)
+  options = options or {}
+  options.exec = options.exec or function(command)
+    if tostring(command):find('--user', 1, true) then
+      return '{"code":0,"stdout":"' .. tostring(pid) .. '","stderr":""}'
+    end
+    return '{"code":1,"stdout":"","stderr":"no such unit"}'
+  end
+  options.read_file = options.read_file or no_files
+  options.paths = options.paths or { PID_PATH }
+  options.pid = options.pid or 100
+  return options
+end
+local unit = user_unit(4242)
+local who = cli.supervisor(unit)
+ok(who ~= nil, 'a user unit that runs the node is a supervisor')
+ok(who ~= nil and who.pid == 4242, 'with the unit MainPID')
+ok(who ~= nil and who.source == 'unit', 'and says the answer came from the unit')
+ok(#reads == 0, 'and no pid file was read (' .. #reads .. ' reads)')
+local gated = cli.served('stop', user_unit(4242))
+ok(gated ~= nil and gated.mutating == true, 'stop is refused while a unit runs the node')
+has(gated and gated.line or '', 'served by pid 4242', 'and the line names the pid systemd reports')
+local st = cli.served('status', user_unit(4242))
+ok(st ~= nil and st.mutating == false, 'status is gated but not a mutation')
+-- The unit wins over a file that names another live pid: a copy beside a unit is not an answer.
+local both = user_unit(4242, { read_file = function(path)
+  reads[#reads + 1] = path
+  if path == PID_PATH then return '7777\n' end
+  if path == '/proc/7777/cmdline' then return 'wa\0serve\0' end
+  error('no such file: ' .. tostring(path))
+end })
+ok(cli.supervisor(both).pid == 4242, 'the unit answers even when a pid file names another live pid')
+ok(#reads == 0, 'and the file is still not read while the unit answers')
+-- A unit that reports no MainPID (a stopped unit) falls back to the file, which is the old rule.
+local stopped = user_unit(0, { read_file = fixture({ [PID_PATH] = '4242\n', ['/proc/4242/cmdline'] = 'wa\0serve\0' }).read_file })
+local fell = cli.supervisor(stopped)
+ok(fell ~= nil and fell.pid == 4242 and fell.source == 'file', 'a stopped unit leaves the live pid file as the answer')
+
+
+-- 12. A UNIT NAME IS NOT A COMMAND (Fable 02/12 14:40Z): the probe builds a `systemctl … show <unit>` line, so a
+-- name carrying a space or a metacharacter would have become part of it. Only systemd's own name shape is
+-- accepted, and anything else is refused BY NAME with nothing executed.
+local calls = {}
+local function recorder(command) calls[#calls + 1] = command; return '{"code":1,"stdout":"","stderr":""}' end
+local evil = user_unit(4242, { exec = recorder })
+evil.unit = 'wa-serve.service; rm -rf /'
+local refusal = cli.node_pid(evil)
+ok(refusal ~= nil and refusal.refused ~= nil, 'a unit name that is not a name is refused by name')
+has(refusal and refusal.refused or '', 'ends in .service', 'and the refusal says the rule')
+ok(#calls == 0, 'and no command line was built from it (' .. #calls .. ' calls)')
+ok(cli.unit_name('wa-serve@x.service') == 'wa-serve@x.service', 'a real unit name is accepted')
+ok(cli.unit_name('wa-serve.service; id') == nil, 'a name with a shell metacharacter is not a unit name')
+ok(cli.unit_name('../../etc/passwd') == nil, 'and neither is a path')
+ok(cli.unit_name('wa..service') == nil, 'and a name with a dot-dot in it is refused (a literal match, not a pattern)')
+ok(cli.unit_name('wa serve.service') == nil, 'and neither is a name with a space in it')
+-- A valid name does reach the probe, unchanged, so the rule is a filter and not a blanket refusal.
+local seen = {}
+local good = user_unit(4242, { exec = function(command)
+  seen[#seen + 1] = command
+  if tostring(command):find('--user', 1, true) then return '{"code":0,"stdout":"4242","stderr":""}' end
+  return '{"code":1,"stdout":"","stderr":"no such unit"}'
+end })
+good.unit = 'wa-serve@blue.service'
+ok(cli.supervisor(good) ~= nil and #seen == 1 and tostring(seen[1]):find('wa-serve@blue.service', 1, true) ~= nil,
+  'a valid unit name is asked for exactly as given')
 
 if failed > 0 then print(string.format('services cli served FAILED (%d checks, %d failed)', checks, failed)) return 1 end
 print(string.format('services cli served ok (%d checks)', checks))

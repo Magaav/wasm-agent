@@ -379,7 +379,7 @@ PY
   # Only the Linux core verifies a release's signature and writes the node's own record (the phone's bundle is
   # installed by its own updater), so only that channel needs the libs beside it.
   if [ "$os" = linux ]; then
-    for libfile in release-signing.sh release_verify.py install-record.sh node-pins.sh; do
+    for libfile in release-signing.sh release_verify.py install-record.sh node-pins.sh rollback-pair.sh update-times.sh; do
       fetch "$BASE/$CORE_REF/scripts/lib/$libfile" "$tmp/scripts/lib/$libfile" \
         || die "core_lib_unreachable: $BASE/$CORE_REF/scripts/lib/$libfile (the core sources this file beside itself; without it nothing would be installed)"
     done

@@ -149,7 +149,7 @@ wa_fast_core_rows() {
 # saying less than a full run.
 wa_fast_core_checks() {
   printf '%s\n' prompt-docs instructions features-registry fast-binary scratch-home \
-    fast-result cli-help orphan-tests
+    fast-result cli-help orphan-tests fast-pin
 }
 
 # A NAME GOES HERE ONLY WHEN THE RUNNER HAS THE CHECK: scripts/test-fast-rows.sh fails, by name, on a ruled check
@@ -171,7 +171,9 @@ wa_fast_core_checks() {
 # typed. An answer the token cannot get makes the group RUN.
 wa_fast_check_map() {
   cat <<'MAP'
+release-tree|factory/release-tree.sh factory/test-release-tree.sh|The release tree's precondition command and its own test: a change to either runs that test and nothing else, the factory's x.sh -> test-x.sh rule.
 landing-queue queue-journal queue-submit queue-policy queue-approval queue-resume queue-order queue-door queue-rework queue-pin sqlite-lease lander-fast-forwards-behind|@landing-paths|The landing door and the queue behind it: the journal a submit writes, the policy that decides, the approval bound to (branch, sha, policy), the resume and the order of a crashed run, the door every caller knows, the rework a rejection carries, the sha the queue pins, the lease a lander takes, and the canonical checkout that is carried forward instead of called diverged. THE PATHS ARE THE QUEUE'S OWN (@landing-paths, `scripts/landing-queue.mjs landing-paths`: QUEUE_CODE, QUEUE_CODE_EXTRA and every file TRAIN_ALONE covers), plus what those import and what they and these checks SPAWN - one owner, so a path the queue starts to own reaches these checks without an edit here, and a why line names no path (a listed path drifts, and a mention of one reads as a use of it)
+vault-mcp-route|vault/wa_vault.py|The vault's mcp entries: the door, the /mcp route and the admin delete all live in the vault's one file, and a change anywhere in it can move a token, so the row answers to the whole file (and to its own script)
 MAP
 }
 
@@ -491,6 +493,7 @@ lua/core/feature_*.lua lua/core/features*.lua lua/core/canaries/* config/feature
 lua/core/land.lua scripts/lib/land-*.lua scripts/lib/land*.mjs||scripts/test-land-plan.lua scripts/test-land-resume.lua scripts/test-land-sign.lua scripts/test-land-review.lua scripts/test-land-rows.lua scripts/test-land-resume-19-11.lua scripts/test-land-marks.lua scripts/test-land-release.lua scripts/test-land-gate-rows.lua scripts/test-land-gate-log.lua scripts/test-land-until.lua scripts/test-land-quick.lua scripts/test-land-quick-tests.lua scripts/test-land-quick-components.lua scripts/test-land-quick-main.lua scripts/test-land-quick-install.lua scripts/test-land-health-program.lua scripts/test-land-linux.lua scripts/test-land-canary-step.lua scripts/test-release-channel-e2e.lua scripts/test-event-ledger.lua scripts/test-no-silent-stops.lua scripts/test-graph-crash-recovery.lua scripts/test-hotreload.lua scripts/test-speed-board.lua|The landing machine: its steps, its ready box, its journal, and the rows that run a landing end to end.
 rust/* !rust/wa-term/* !rust/wa-sentinel/*||*|A Rust crate with no derived row list: every row this fast path starts IS the shipped binary (`WA_SCRIPT=<row> wa`), and the pty rows drive it, so no list of rows can be proved to cover a change here - the whole suite runs. rust/wa-term/* has its own derived list above, and it is the one crate whose drawing rules the transcript rows judge directly. rust/wa-sentinel/* is NOT the node binary (a separate program no Lua row runs; ship-select.mjs NOT_THE_NODE agrees): its rows are the ones that name its files (test-seamless reads src/main.rs) and its checks are the deploy area's (Fable 01/12: every sentinel ship ran all 633 checks).
 scripts/release* scripts/lib/release*||scripts/test-release-channel-e2e.lua scripts/test-release-sign.lua scripts/test-land-release.lua scripts/test-update-release-updater.lua|The release path a landing's linux step and a cut run.
+config/model-prices.json vault/* scripts/lib/anthropic-api-key-*.lua||scripts/test-anthropic-api-key.lua|The price DATA the api-key route is spent and gated by, and the vault route that carries its key: the row reads both, and a reprice or a route change has to run it. (Its end-to-end half is the anthropic-api-key check, ruled below.)
 scripts/fast.sh scripts/lib/fast-rows.sh scripts/lib/fast-row-exec.sh scripts/fast-path.exclude|mirror:scripts/lib/fast-rows.sh|scripts/test-fast-row-environment.lua scripts/test-land-rows.lua scripts/test-land-gate-rows.lua scripts/test-release-sign.lua|The runner and its row inventory: the rows that read those files.
 MAP
 }
@@ -574,7 +577,7 @@ wa_fast_reach_through_carriers() {
       # i.e. the whole suite for a path the tables had just mapped (measured: scripts/lib/deploy-gate.mjs, whose
       # only mention here is the check map, answered `*`).
       carriers=$(git grep -nF -- "$p" -- 'scripts/*' 'verify/*' 'factory/*' 2>/dev/null \
-        | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(#|--|//|\*)' | cut -d: -f1 | sort -u | grep -vE '^scripts/test-' \
+        | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(#|--|//|\*)' | cut -d: -f1 | sort -u | grep -vE '^(scripts|factory)/test-' \
         | grep -vxF -- "$path" | grep -vxF -- scripts/lib/fast-rows.sh || true)
       for c in $carriers; do
         case "$seen_c" in *" $c "*) continue ;; esac
@@ -608,7 +611,7 @@ wa_fast_required_rows() {
   # every test file this fast path does NOT run as a Lua row: a .sh or .mjs row, a row the ledger excludes, and
   # the reason a path can still be accounted for without a Lua row to request (see the branch below).
   other_tests=""
-  for f in scripts/test-*; do
+  for f in scripts/test-* factory/test-*; do
     [ -f "$f" ] || continue
     grep -qxF -- "$f" <<< "$candidates" || other_tests="$other_tests $f"
   done
@@ -669,7 +672,7 @@ wa_fast_required_rows() {
           printf 'skip\t%s\tno such row in this tree (%s)\n' "$one" "$why"
         fi
       done <<< "$rows_out"
-    elif case "$path" in scripts/test-*) true ;; *) false ;; esac; then
+    elif case "$path" in scripts/test-*|factory/test-*) true ;; *) false ;; esac; then
       # A TEST FILE THIS RUNNER DOES NOT RUN AS A LUA ROW: a changed .mjs or .sh row, or a .lua row in
       # scripts/fast-path.exclude. The whole suite would not run it either - a .sh row wired as a check in
       # scripts/fast.sh already runs here (every check that has no rule yet runs on every narrowed run, and a

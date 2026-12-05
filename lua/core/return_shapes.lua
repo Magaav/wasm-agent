@@ -43,23 +43,25 @@ local function count_keys(t) local n = 0; for _ in pairs(t) do n = n + 1 end; re
 -- A shape tree: 'string' | 'number' | 'boolean' | 'any' for a scalar, {o={key=tree}} an object,
 -- {a=tree} an array (its first element), {e=true} an empty container, {c=true} an object whose keys are
 -- not shown (data-like, too many, or deeper than DEPTH).
-local function tree_of(value, depth)
+-- max_keys is the index's own budget by default; a caller that must NAME every field of a wide answer
+-- (a command's envelope carries ~18) asks for more - the pruning rule stays here, in one place.
+local function tree_of(value, depth, max_keys)
   local kind = type(value)
   if kind == 'string' or kind == 'number' or kind == 'boolean' then return kind end
   if kind ~= 'table' then return 'any' end
   if next(value) == nil then return { e = true } end
   -- An array is its first element, at the same level: `messages:[{id,from:{name}}]` is two levels.
-  if rawget(value, 1) ~= nil then return { a = tree_of(value[1], depth) } end
+  if rawget(value, 1) ~= nil then return { a = tree_of(value[1], depth, max_keys) } end
   if depth >= M.DEPTH then return { c = true } end
-  if count_keys(value) > M.MAX_KEYS then return { c = true } end
+  if count_keys(value) > (max_keys or M.MAX_KEYS) then return { c = true } end
   local o = {}
   for k, v in pairs(value) do
     if data_like(k) then return { c = true } end
-    o[k] = tree_of(v, depth + 1)
+    o[k] = tree_of(v, depth + 1, max_keys)
   end
   return { o = o }
 end
-function M.tree(value) return tree_of(value, 0) end
+function M.tree(value, max_keys) return tree_of(value, 0, max_keys) end
 
 -- The union of two trees. The older side wins every tie, so a second identical answer changes nothing.
 local function merge(old, new)

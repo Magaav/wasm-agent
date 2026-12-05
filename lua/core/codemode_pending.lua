@@ -40,10 +40,14 @@
 -- What a handle does NOT do, named rather than hidden: work that runs *inside* this interpreter
 -- cannot be moved off it, so a call becomes pending only where the node has a detached executor
 -- (`M.EXECUTORS`). A tool with no executor answers exactly as it did before this file existed; it is
--- never turned into a handle that cannot settle. A `remote`/peer call has no executor yet: the call
--- is answered synchronously and cannot be resumed (named in docs/CODEMODE.md).
+-- never turned into a handle that cannot settle. A `remote`/peer call has an executor for a bash
+-- command (M.EXECUTORS["remote"], below): a command that outlives its peer's budget is adopted there and
+-- resumed with wait(op). Any other remote capability is answered synchronously and cannot be resumed
+-- (named in docs/CODEMODE.md).
 local json = dofile("lua/vendor/json.lua")
 local paths = dofile("lua/core/paths.lua")
+-- The one redactor the transcript uses (remote-waiting-costs-no-turns, item 1): every emit of a handle's command goes through it.
+local redact = dofile("lua/core/redact.lua")
 local output = dofile("lua/core/pure.lua")("lua/core/tool_output.lua")
 -- ONE instance, so the pause budget below can be moved in a fixture and every reader sees it: dofile
 -- re-evaluates a file, which would give each caller its own numbers and make the shared budget
@@ -120,8 +124,8 @@ M.MAX_LIST = 50
 -- direct bash answer must clip at the same byte and report the same `stdout_bytes`: two copies of
 -- "24 KB" drifting apart is how a result reads complete on one path and truncated on the other
 -- (item 4). tools.lua's operation schema and its adopted-tree result read these too.
-M.STDOUT_PAGE_BYTES = 24 * 1024
-M.STDERR_PAGE_BYTES = 8 * 1024
+M.STDOUT_PAGE_BYTES = bash_result.VIEW.stdout.page  -- one owner of the budget: lua/core/bash_result.lua M.VIEW
+M.STDERR_PAGE_BYTES = bash_result.VIEW.stderr.page
 -- Records kept per scope once they are closed: a settled handle is kept so `results.get(op)` can
 -- re-read it, but the index cannot grow without bound in a long session.
 M.KEEP_CLOSED = 256
@@ -476,21 +480,11 @@ local function operation_result(dispatch, op, state)
   local out = {}
   for key, value in pairs(type(state) == "table" and state or {}) do out[key] = value end
   out.operation_id = out.operation_id or op
-  local stdout = operation_call(dispatch, "read", { action = "read", id = op, stream = "stdout",
-    offset = 0, limit = M.STDOUT_PAGE_BYTES })
-  if type(stdout) == "table" and type(stdout.content) == "string" then
-    out.stdout = stdout.content
-    -- available_bytes is the stream's real size, so the count is the whole output's, not the page's.
-    out.stdout_bytes = tonumber(stdout.available_bytes) or #out.stdout
-    out.stdout_truncated = out.stdout_bytes > M.STDOUT_PAGE_BYTES
-  end
-  local stderr = operation_call(dispatch, "read", { action = "read", id = op, stream = "stderr",
-    offset = 0, limit = M.STDERR_PAGE_BYTES })
-  if type(stderr) == "table" and type(stderr.content) == "string" then
-    out.stderr = stderr.content
-    out.stderr_bytes = tonumber(stderr.available_bytes) or #out.stderr
-    out.stderr_truncated = out.stderr_bytes > M.STDERR_PAGE_BYTES
-  end
+  -- Both streams through the one view (lua/core/bash_result.lua attach_streams): the beginning AND the end of a
+  -- stream that passed its page, the marker between them, and a hint only when bytes were left out.
+  bash_result.attach_streams(out, op, function(stream, offset, limit)
+    return operation_call(dispatch, "read", { action = "read", id = op, stream = stream, offset = offset, limit = limit })
+  end)
   if out.code == nil then out.code = tonumber(out.process_exit_code) or tonumber(out.command_code) or -1 end
   if out.ok == nil then out.ok = out.code == 0 end
   if out.output_complete == nil then out.output_complete = out.output_streams_closed == true end
@@ -1153,8 +1147,8 @@ local function stop_clock()
   return tonumber(host.monotonic_ms and host.monotonic_ms() or 0) or 0
 end
 local function stop_command(record)
-  local text = type(record.command) == "string" and record.command or nil
-  if text == nil and type(record.watch) == "table" then text = record.watch.command end
+  local text = M.identity_command(record.command)
+  if text == nil and type(record.watch) == "table" then text = M.identity_command(record.watch.command) end
   if type(text) ~= "string" or text == "" then return nil end
   text = text:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
   if #text > M.STOP_COMMAND_MAX then text = text:sub(1, M.STOP_COMMAND_MAX - 1) .. "…" end
@@ -1211,7 +1205,7 @@ stop_work = function(dispatch, opts, record, state)
     -- never a sentence that says `op` twice (`still running: op op-...`), which is what the reader got.
     -- THE RECORD'S OWN COMMAND, never the watch's (28/11): `watch.command` is a display string, and using it here
     -- produced `still running: op op-<id>`. When the record has none, its op id names it once.
-    local named = type(record.command) == "string" and record.command ~= "" and record.command or nil
+    local named = M.identity_command(record.command)
     note = "still running: " .. tostring(named or record.op) .. span
       .. " (op " .. tostring(record.op) .. where
       .. "), left alone because it was started detached (wait_s:0, or the operation tool)"
@@ -1398,6 +1392,25 @@ end
 -- on the PEER and spent two round-trips - remote operation list, then await - on a call that
 -- `wait(op)` answers in one. So every pending answer - bash, operation, remote, outbox, one shape -
 -- carries ONE plain field naming the next step, with its own id in it.
+-- ONE OWNER OF A HANDLE'S IDENTITY (mission remote-waiting-costs-no-turns, items 2+3). A handle read later says
+-- WHICH command it is (its first line, cut at 80 bytes), WHEN it started (UTC) and WHERE it runs (the node).
+-- The record holds all three; nothing else builds them.
+local IDENTITY_LINE_BYTES = 80
+function M.identity_command(text)
+  if type(text) ~= "string" or text == "" then return nil end
+  local line = redact.text(text:match("([^\n]*)") or "")
+  if #line > IDENTITY_LINE_BYTES then line = line:sub(1, IDENTITY_LINE_BYTES) .. "..." end
+  return line
+end
+local function identity_started(epoch)
+  local seconds = tonumber(epoch)
+  if not seconds or seconds <= 0 then return nil end
+  return os.date("!%Y-%m-%dT%H:%M:%SZ", math.floor(seconds))
+end
+function M.identity(record)
+  return { command = M.identity_command(record.command), started_at = identity_started(record.started_at), node = record.node }
+end
+
 local function next_step(record)
   local op = tostring(record.op)
   if stoppable(record) then
@@ -1412,6 +1425,11 @@ local function handle(record, waited_s, state)
   -- A remote op names the node it lives on: wait(op) and cancel(op) route there, and a caller that
   -- holds only the handle can always tell WHICH machine is still running its work (item 1).
   if record.node ~= nil then out.node = record.node end
+  -- Items 2+3: the handle says WHICH command it runs and WHEN it started, so a result read later is never an
+  -- unlabelled answer. M.identity is the one builder of these fields.
+  local identity = M.identity(record)
+  out.command = identity.command
+  out.started_at = identity.started_at
   -- The query family reports milliseconds BESIDE seconds (whatsapp-read-slow-is-not-an-error, item 4a): a
   -- call that waited 2.4 s and one that waited 59 s are the same shape, and the caller deciding whether to
   -- wait again needs the finer number. Other kinds keep the shape they always had.
@@ -1556,12 +1574,11 @@ function M.invoke(dispatch, opts, name, params, raw, wait_s)
     -- command it can name, and whether this call was left running on purpose. A call left with
     -- wait_s:0, and anything the `operation` tool started or attached to, is work no turn owns any
     -- more - a background server the person asked for - and a stop must not kill it.
-    command = (name == "bash" or name == "remote") and type(params) == "table"
-      and type(params.command) == "string" and params.command ~= "" and params.command or nil,
     detached = (type(wait_s) == "number" and wait_s <= 0) or name == "operation" or nil,
     session = tostring(opts.session or ""), args = tostring(host.sha256(raw or "{}")),
     node = started.node,
-    -- The command this handle is running, for the settled answer's own note (script_result).
+    -- ONE WRITER OF THE COMMAND (items 2+3): the executor names the command it started (bash and remote both
+    -- do, from the call's own text). This constructor sets it here and nowhere else; it used to be set twice.
     command = started.command,
     -- An outbox handle can be a DRAFT, and a draft is the one outbox handle a cancel can stop
     -- (`stoppable`): the executor answers it in `started.draft`, so the record keeps it.
@@ -1882,7 +1899,7 @@ function M.native_open(scope, tool, params, detached)
   index.ops[id] = record
   index.count = open_count(index)
   M.save(scope, index)
-  return { scope = scope, id = id, started = record.started, command = record.command, detached = record.detached }
+  return { scope = scope, id = id, started = record.started, command = M.identity_command(record.command), detached = record.detached }
 end
 
 -- CLOSED FROM THE UNWIND, not from the tool call (measured 27/11: a stop tears the tool call down and neither the
@@ -1910,14 +1927,14 @@ function M.close_open_native(scope, dispatch, note, tool)
       -- this call actually runs, so the sentence can name the work (`still running: sleep 30 (op ...)`) even
       -- when the record was registered without one. A failed read changes nothing: the op id still names it.
       local named = nil
-      if type(record.command) == "string" and record.command ~= "" then named = record.command
+      if type(record.command) == "string" and record.command ~= "" then named = M.identity_command(record.command)
       elseif dispatch ~= nil and type(record.op) == "string" then
         local ok_read, observed = pcall(snapshot, dispatch, record.op)
         if ok_read and type(observed) == "table" and type(observed.command) == "string"
-            and observed.command ~= "" then named = observed.command end
+            and observed.command ~= "" then named = M.identity_command(observed.command) end
       end
       local name = named or tostring(record.op)
-      record.stop = { command = record.command, after_s = now_seconds() - (record.started or now_seconds()),
+      record.stop = { command = M.identity_command(record.command), after_s = now_seconds() - (record.started or now_seconds()),
         detached = true, confirmed = nil, signal = nil, survivors = nil,
         note = "still running: " .. tostring(name) .. " (op " .. tostring(record.op)
           .. "), left alone because it was started detached" }
@@ -1933,7 +1950,7 @@ function M.close_open_native(scope, dispatch, note, tool)
       -- the record at the kill (spec.stop_record), and a reader merges them on demand. The stop line needs the
       -- count and the id, and nothing else here may cost the reader a millisecond.
       local signal, facts = nil, nil
-      record.stop = { command = record.command, after_s = now_seconds() - (record.started or now_seconds()),
+      record.stop = { command = M.identity_command(record.command), after_s = now_seconds() - (record.started or now_seconds()),
         detached = record.detached == true, note = note,
         confirmed = (record.detached == true) and nil or true,
         signal = (record.detached == true) and nil or signal,
@@ -1944,9 +1961,9 @@ function M.close_open_native(scope, dispatch, note, tool)
       -- wrong work twice: a settled-looking `echo warm` record carried the `sleep 30` sentence, and the count said
       -- "stopped 2" for one command. Each closed record now says its own tool and its own id.
       if record.detached == true then
-        record.stop.note = 'still running: ' .. tostring(record.command) .. ' (op ' .. tostring(record.op) .. ')'
+        record.stop.note = 'still running: ' .. tostring(M.identity_command(record.command)) .. ' (op ' .. tostring(record.op) .. ')'
       else
-        record.stop.note = 'stopped: ' .. tostring(record.command)
+        record.stop.note = 'stopped: ' .. tostring(M.identity_command(record.command))
       end
       closed = closed + 1
       last_note = record.stop.note
@@ -1998,7 +2015,7 @@ function M.native_settle(handle, dispatch, outcome)
     -- survived) are read from the store by whoever wants them.
     local head
     if record.detached then
-      head = "still running: " .. tostring(record.command) .. " (op " .. tostring(record.op)
+      head = "still running: " .. tostring(M.identity_command(record.command)) .. " (op " .. tostring(record.op)
         .. "), left alone because it was started detached"
       signal = nil   -- nothing was signalled for it; saying otherwise is the lie the row checks for
     else
@@ -2011,7 +2028,7 @@ function M.native_settle(handle, dispatch, outcome)
       note = head .. " (it did not end on the stop, so its group was killed after the "
         .. tostring(grace or M.STOP_CONFIRM_MS) .. " ms grace)"
     end
-    record.stop = { command = record.command, after_s = after, detached = record.detached == true,
+    record.stop = { command = M.identity_command(record.command), after_s = after, detached = record.detached == true,
       note = note, confirmed = (record.detached and nil) or true, signal = signal, survivors = survivors }
     record.state = record.detached and "running" or "cancelled"
     M.save(handle.scope, index)
@@ -2106,6 +2123,40 @@ function M.withdraw_wake(op)
   return called and done == true
 end
 
+-- THE HANDLE A SCRIPT RECEIVED, KEPT FOR THE RUN'S ANSWER (items 2+1). A call answered pending carries its op,
+-- node, command, start and the ONE call that waits for the end. codemode.lua keeps this view on the call.
+function M.open_view(value)
+  if type(value) ~= "table" or value.state ~= "pending" or type(value.op) ~= "string" then return nil end
+  return { op = value.op, tool = value.tool, node = value.node, command = value.command,
+    started_at = value.started_at, waited_s = value.waited_s, next = value.next }
+end
+
+-- Is this handle still open at the end of the script? A handle the script waited to the end is answered by its
+-- result, not by a pending note.
+function M.still_running(scope, op)
+  local index = M.open(scope)
+  local record = type(index) == "table" and type(index.ops) == "table" and index.ops[op] or nil
+  return type(record) == "table" and (record.state == "running" or record.state == "unknown")
+end
+
+-- The pending handles this script returned and did NOT show: nothing in its printed output or its returned value
+-- names the op. The measured failure was "remote 202" beside an empty console (42 of 54 pending answers in 7 days,
+-- STEP 0 of this mission). Returns nil when every open handle is already visible.
+function M.open_unseen(calls, result, scope)
+  if type(calls) ~= "table" then return nil end
+  local okj, shown = pcall(json.encode, { items = result.items, returned = result.returned, value = result.value })
+  if not okj or type(shown) ~= "string" then shown = "" end
+  local out = {}
+  for _, call in ipairs(calls) do
+    local open = call.pending
+    if type(open) == "table" and not shown:find(open.op, 1, true) and M.still_running(scope, open.op) then
+      out[#out + 1] = open
+    end
+  end
+  if #out == 0 then return nil end
+  return out
+end
+
 function M.announce(scope)
   local index = M.open(scope)
   if index.count == 0 then return nil end
@@ -2132,6 +2183,13 @@ function M.announce(scope)
         local value, why = M.retained(record.op, scope)
         local entry = M.flat_entry(record.op, record.tool, record.state, script_result(record, value),
           record.state ~= "done" and record.error or nil, record.result)
+        -- Items 2+3: a settled result read in a LATER script names its own command and start, and says it is an
+        -- EARLIER command's result. It is never an unlabelled answer to the script that happens to run next.
+        local identity = M.identity(record)
+        entry.command = identity.command
+        entry.started_at = identity.started_at
+        entry.node = identity.node
+        entry.earlier_command = true
         if value == nil and why then entry.result_error = tostring(why) end
         out[#out + 1] = entry
         record.reported = true

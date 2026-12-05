@@ -305,6 +305,12 @@ CREATE TABLE IF NOT EXISTS baselines(
 CREATE TABLE IF NOT EXISTS log(
   id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, queue_id INTEGER NOT NULL,
   action TEXT NOT NULL, detail TEXT NOT NULL);
+-- THE ORCHESTRATOR SEATS (mission model-free-seat, 03/12): one row per orchestrator:<uuid> held by a live
+-- landing-queue.mjs seat process - its pid, boot, host and the heartbeat it refreshes. The process deletes its row
+-- when it ends; a row left by a killed one is read as ended (dead pid) or stale (old heartbeat), never as a seat.
+CREATE TABLE IF NOT EXISTS seats(
+  seat TEXT PRIMARY KEY, pid INTEGER NOT NULL, boot TEXT NOT NULL, host TEXT NOT NULL,
+  started_at INTEGER NOT NULL, heartbeat_at INTEGER NOT NULL, beat_seconds INTEGER NOT NULL, hold_until INTEGER);
 CREATE INDEX IF NOT EXISTS queue_state ON queue(state,id);
 CREATE INDEX IF NOT EXISTS log_queue ON log(queue_id,id);
 `;
@@ -369,6 +375,7 @@ export const hostName = () => os.hostname();
 //     ledger (WASM_AGENT_DB): the session must exist, must not be ended, and must have been active
 //     within `ownerMaxAge` seconds. A worktree name, a scratch directory or `$(basename $PWD)` is not
 //     a uuid and is refused by name, before anything is queued.
+//  3. `seat-process`: `--owner orchestrator:<uuid>`, held by a running `landing-queue.mjs seat` process (below).
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const REFUSED_OWNER = [
   'The queue will not guess who you are: a wrong owner attributes the lease (and any reclaim of it)',
@@ -380,6 +387,105 @@ const REFUSED_OWNER = [
 // The row that names the process serving this session, or null. Read defensively: a ledger written
 // by a binary older than this one has no `session_presence` table, and an unreadable ledger must not
 // turn into a queue refusal about liveness that is really about schema.
+// THE ORCHESTRATOR SEAT, HELD BY A PROCESS (mission model-free-seat, 03/12). The orchestrator is not a harness
+// session: it "held" one (41854e66) by sending it a MODEL turn that ran `sleep 3600`, so owning a landing spent a
+// provider and failed the moment the provider was out of quota (03/12 14:20Z, OpenCode Go 429; 16:05Z the renewal
+// answered on the anthropic route instead). Pasting a session id into WASM_AGENT_SESSION_ID would lie to the check.
+// The pending idea for this (mission-start-carries-its-brief, item g) named the seat `orchestrator:<uuid>` and
+// checked its SHAPE only; a shape is not a presence, so here the seat is served by a PROCESS the way a session is:
+// `landing-queue.mjs seat --owner orchestrator:<uuid>` runs for as long as the seat is held, writes its pid, boot and
+// a heartbeat into the queue's own sqlite (`seats`, never wa's memory.db), refreshes it, and deletes it on exit.
+// The owner is accepted while that pid is alive on this boot, its command line still names the seat, and its
+// heartbeat is fresh; every other case refuses BY NAME. No model, no turn, no ledger row.
+export const ORCHESTRATOR_SEAT = /^orchestrator:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+export const SEAT_BEAT_SECONDS = 30;
+// A SEAT PROCESS PROVES ONLY THAT IT LIVES, not that its orchestrator does (Fable's read of 50660fb19): an abandoned
+// seat would own landings forever. So every seat has a hold, at most two hours, and is renewed by starting another.
+export const SEAT_HOLD_MAX = 7200;
+// Four missed beats, and never under a minute: a loaded node may skip one, a stopped seat skips them all.
+export const seatStaleAfter = beat => Math.max(60, 4 * Math.max(1, Number(beat) || SEAT_BEAT_SECONDS));
+const START_SEAT = 'start one: node scripts/landing-queue.mjs seat --owner <seat> --hold <s, at most 7200> --repo <canonical> (it holds the seat while it runs, until its hold ends; renew it by starting another)';
+export function seatMalformed(owner) {
+  return new QueueError(`owner_orchestrator_seat_malformed: '${owner}' is not a named orchestrator seat; the shape is orchestrator:<uuid>`, 75, 'owner_orchestrator_seat_malformed');
+}
+// The command line of a pid, when this platform shows one; null when it does not (then pid + boot + heartbeat decide).
+function cmdlineOf(pid) {
+  try { return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' '); } catch { return null; }
+}
+// Is this row a live seat? {live: true, age} or {live: false, code, why, age}. One owner for the answer: the
+// owner check reads it, and the seat command reads it before it claims a uuid.
+export function seatVerdict(row) {
+  if (!row) return {live: false, code: 'owner_seat_none', why: 'no seat process holds it'};
+  const age = Math.max(0, now() - Math.floor(Number(row.heartbeat_at || 0)));
+  const pid = Number(row.pid);
+  if (row.boot !== bootId()) {
+    return {live: false, age, code: 'owner_seat_ended', why: `its seat pid ${pid} was recorded on boot ${row.boot}, and this is boot ${bootId()}`};
+  }
+  if (!pidAlive(pid)) return {live: false, age, code: 'owner_seat_ended', why: `its seat pid ${pid} is not alive (last heartbeat ${age}s ago)`};
+  const cmdline = cmdlineOf(pid);
+  if (cmdline !== null && !cmdline.includes(row.seat)) {
+    return {live: false, age, code: 'owner_seat_ended', why: `pid ${pid} is alive but is no longer its seat process (it runs: ${cmdline.trim().slice(0, 120)})`};
+  }
+  const holdUntil = Number(row.hold_until || 0);
+  if (!holdUntil || now() > holdUntil) {
+    return {live: false, age, code: 'owner_seat_ended', why: holdUntil
+      ? `its hold ended at ${new Date(holdUntil * 1000).toISOString()} (pid ${pid} is still there; a seat is renewed by starting another)`
+      : `its row has no hold (pid ${pid}); a seat is held for --hold seconds and renewed by starting another`};
+  }
+  const limit = seatStaleAfter(row.beat_seconds);
+  if (age > limit) return {live: false, age, code: 'owner_seat_stale', why: `its seat pid ${pid} is alive but its heartbeat is ${age}s old (limit ${limit}s)`};
+  return {live: true, age};
+}
+export function seatRow(db, seat) {
+  return db.prepare('SELECT seat,pid,boot,host,started_at,heartbeat_at,beat_seconds,hold_until FROM seats WHERE seat=?').get(seat) || null;
+}
+// Claim a seat for THIS process: refused while another process holds it live; a row left by an ended or stale
+// seat is taken over, and the takeover is logged with what it rested on.
+export function claimSeat(db, {seat, beat = SEAT_BEAT_SECONDS, holdUntil = null}) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const row = seatRow(db, seat);
+    const verdict = seatVerdict(row);
+    if (row && verdict.live && Number(row.pid) !== process.pid) {
+      throw new QueueError(`seat_held: ${seat} is already held by pid ${row.pid} on ${row.host} (heartbeat ${verdict.age}s ago, since ${new Date(row.started_at * 1000).toISOString()}); one seat, one process. Nothing was written.`, 75, 'seat_held');
+    }
+    const at = now();
+    db.prepare('INSERT OR REPLACE INTO seats(seat,pid,boot,host,started_at,heartbeat_at,beat_seconds,hold_until) VALUES(?,?,?,?,?,?,?,?)')
+      .run(seat, process.pid, bootId(), hostName(), at, at, beat, holdUntil);
+    logRow(db, 0, 'seat', `${seat} held by pid ${process.pid} on ${hostName()} (boot ${bootId()})${row ? `, taking over a row that was not live: ${verdict.code} - ${verdict.why}` : ''}`);
+    db.exec('COMMIT');
+    return {seat, pid: process.pid, boot: bootId(), host: hostName(), took_over: row ? verdict.code : null};
+  } catch (error) { try { db.exec('ROLLBACK'); } catch {} throw error; }
+}
+// The heartbeat: true while the row is still this process's own; false when it was taken over or removed.
+export function beatSeat(db, seat) {
+  return Number(db.prepare('UPDATE seats SET heartbeat_at=? WHERE seat=? AND pid=?').run(now(), seat, process.pid).changes) > 0;
+}
+export function endSeat(db, seat, why) {
+  const removed = Number(db.prepare('DELETE FROM seats WHERE seat=? AND pid=?').run(seat, process.pid).changes) > 0;
+  if (removed) logRow(db, 0, 'seat', `${seat} released by pid ${process.pid}: ${why}`);
+  return removed;
+}
+function resolveSeat({owner, repo, dir}) {
+  if (!ORCHESTRATOR_SEAT.test(owner)) throw seatMalformed(owner);
+  const queue = queueDir(path.resolve(repo || process.cwd()), dir);
+  let db;
+  try { db = openQueue(queue); }
+  catch (error) {
+    if (error instanceof BusyError || isBusy(error)) throw new QueueError(error.message, 75, 'db_busy');
+    throw new QueueError(`owner_unverifiable: seat ${owner} cannot be checked: ${queue}/queue.sqlite does not open: ${error.message}`, 75, 'owner_unverifiable');
+  }
+  try {
+    const row = seatRow(db, owner);
+    const verdict = seatVerdict(row);
+    if (!verdict.live) {
+      throw new QueueError(`${verdict.code}: seat ${owner} is not held: ${verdict.why}; a landing is owned by a live seat - ${START_SEAT.replace('<seat>', owner)}`, 75, verdict.code);
+    }
+    return {id: owner, source: 'seat-process', evidence: {queue, pid: Number(row.pid), boot: row.boot, host: row.host,
+      heartbeat_seconds_ago: verdict.age, held_since: row.started_at}};
+  } finally { try { db.close(); } catch {} }
+}
+
 function presenceOf(db, owner) {
   try {
     const table = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='session_presence'").get();
@@ -388,7 +494,10 @@ function presenceOf(db, owner) {
   } catch { return null; }
 }
 
-export function resolveOwner({owner, ledger, ownerMaxAge = 900, env = process.env, allowDeploy = false, allowHealth = false} = {}) {
+export function resolveOwner({owner, ledger, ownerMaxAge = 900, env = process.env, allowDeploy = false, allowHealth = false, repo, dir} = {}) {
+  // A named seat is proven by its own process (resolveSeat), so it is asked before the harness marker: the
+  // orchestrator names the seat it holds, and that - not whatever session its environment carries - is the owner.
+  if (owner && String(owner).startsWith('orchestrator:')) return resolveSeat({owner: String(owner), repo, dir});
   const marker = env.WASM_AGENT_SESSION_ID || env.WA_SESSION_ID;
   if (marker) {
     if (owner && owner !== marker) {
@@ -507,6 +616,11 @@ export function recoverUnpushed({canonical, db, apply = true, say = () => {}}) {
   const upstream = resolveCommit(canonical, 'origin/main');
   if (!head || !upstream || head === upstream) return {action: 'none'};
   if (git(canonical, ['merge-base', '--is-ancestor', upstream, head]).status !== 0) {
+    // ONLY BEHIND IS NOT DIVERGED (04/12): a checkout that origin/main already contains has nothing of its own to
+    // recover - another lander (or a release's channel commit) moved main, and the lander fast-forwards it under its
+    // lease. Measured 04/12: HEAD 15bb4b160acc, one commit behind origin/main 3beda0e140a1, was refused as diverged and
+    // the lane stopped on a proven request (#4).
+    if (git(canonical, ['merge-base', '--is-ancestor', head, upstream]).status === 0) return {action: 'none'};
     return {action: 'refused', code: 'diverged', head, upstream,
       reason: `HEAD ${head.slice(0, 12)} and origin/main ${upstream.slice(0, 12)} have diverged`};
   }

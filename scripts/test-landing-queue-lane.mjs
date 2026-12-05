@@ -14,7 +14,7 @@ import {createQueueFixture, detachUnderWaCli} from './lib/landing-queue-fixture.
 
 await detachUnderWaCli(import.meta.url);
 const fx = createQueueFixture({part: 'lane'});
-const {CLI, WORK, ORIGIN, CANONICAL, ENV, SESSION, OTHER, check, git, q, qJson, rowIdOf, lander, waitFor, release, fixture, branch, waitUntilFree, endHolder} = fx;
+const {CLI, WORK, ORIGIN, CANONICAL, SIDE, ENV, SESSION, OTHER, check, git, q, qJson, rowIdOf, lander, waitFor, release, fixture, branch, upstreamMove, waitUntilFree, endHolder} = fx;
 
   // MEASURED 26/11 21:46Z: a worker ran `land --branch change/codemode-seam-leaves-the-host` from its own worktree; the
   // merge went into the canonical checkout and the unpushed merge 5ed64ea4 blocked the install. The four cases below
@@ -183,6 +183,66 @@ async function refusedLanding() {
     rides2.status === 75 && /push_range_foreign/.test(rides2.stdout + rides2.stderr) && new RegExp(`the queue's merge for #${aId}`).test(rides2.stdout + rides2.stderr), rides2.stdout + rides2.stderr);
   check('...and origin/main still does not contain it',
     spawnSync('git', ['-C', CANONICAL, 'merge-base', '--is-ancestor', reworded, git(ORIGIN, 'rev-parse', 'refs/heads/main').trim()]).status === 1);
+  // THE FACT OUTLIVES THE ROW IT NAMES (Fable 02/12, amendment 16:45:39Z): the log records a merge for a queue id that is
+  // not in the queue table at all (pruned, or deleted by hand). Read with the inner join this was no longer a fact and the
+  // merge rode along; a missing row is not a landing, and nobody will ever undo the record of it.
+  git(CANONICAL, 'checkout', '-q', '-b', 'change/orphan-move', 'main');
+  fs.writeFileSync(path.join(CANONICAL, 'docs/orphan-move.md'), '# orphan move\n');
+  git(CANONICAL, 'add', '-A');
+  git(CANONICAL, 'commit', '-q', '-m', 'change/orphan-move: a change');
+  git(CANONICAL, 'checkout', '-q', '-b', 'change/orphan-row', 'main');
+  git(CANONICAL, 'merge', '-q', '--no-ff', '-m', 'tidy docs', 'change/orphan-move');
+  git(CANONICAL, 'checkout', '-q', 'main');
+  const orphan = git(CANONICAL, 'rev-parse', 'change/orphan-row').trim();
+  const goneId = 640000;
+  const gdb = new DatabaseSync(path.join(CANONICAL, '.git', 'wa-landing-queue', 'queue.sqlite'));
+  gdb.prepare("INSERT INTO log(at, queue_id, action, detail) VALUES (?, ?, 'merged', ?)").run(Math.floor(Date.now() / 1000), goneId, orphan);
+  const rowGone = gdb.prepare('SELECT COUNT(*) AS n FROM queue WHERE id=?').get(goneId);
+  gdb.close();
+  check('the fixture records the merge for a queue id that has no row', Number(rowGone.n) === 0, JSON.stringify(rowGone));
+  const gone = q(['land', '--branch', 'change/orphan-row', '--owner', SESSION, '--checks', 'echo fixture-checks-ran']);
+  check('a recorded merge whose queue row is gone is still refused, by the fact',
+    gone.status === 75 && /push_range_foreign/.test(gone.stdout + gone.stderr) && new RegExp(`the queue's merge for #${goneId}`).test(gone.stdout + gone.stderr), gone.stdout + gone.stderr);
+  check('...and it is named as a row that is gone, not as a landing',
+    /whose row is gone/.test(gone.stdout + gone.stderr), gone.stdout + gone.stderr);
+  check('...and origin/main does not contain it',
+    spawnSync('git', ['-C', CANONICAL, 'merge-base', '--is-ancestor', orphan, git(ORIGIN, 'rev-parse', 'refs/heads/main').trim()]).status === 1);
+}
+
+// A BRANCH'S OWN MERGE OF ORIGIN/MAIN IS NOT A LANDING MERGE, WHATEVER IT IS CALLED (Fable 02/12; red before the fix).
+// Measured 02/12 16:35Z: stack-2b was refused push_range_foreign because node-pid's own merge of origin/main (2c5092aa5)
+// carried the subject "merge(change/node-pid-has-one-owner): merge origin/main ..." - wa's own merge writes that form,
+// and the queue read a SUBJECT as another landing's merge. It landed by hand (#325) after a subject rewrite on a copy.
+// Here: a branch cut from main, origin/main moves under it, and the branch merges origin/main with exactly that subject.
+// It LANDS, because the queue's own log records no merge for it - the fact is the only signal that refuses.
+async function workerMergeNotForeign() {
+  branch('change/worker-merge', 'docs/worker-merge.md', '# worker merge\n');
+  // The other landing moves main from the side checkout, which earlier cases left behind: bring it to the remote main
+  // first, or its push is rejected and the case proves nothing about the push filter.
+  git(SIDE, 'fetch', '-q', 'origin');
+  git(SIDE, 'reset', '-q', '--hard', 'origin/main');
+  upstreamMove('docs/moved-under.md', '# moved under\n', 'another landing moves main while the worker merges');
+  // The canonical checkout catches up the way it does when another node moved main: a fast-forward, nothing merged, so
+  // the case is the worker's own merge and not a stale canonical tree (which a land refuses by name before this rule).
+  git(CANONICAL, 'merge', '-q', '--ff-only', 'origin/main');
+  git(CANONICAL, 'checkout', '-q', 'change/worker-merge');
+  git(CANONICAL, 'merge', '-q', '--no-ff', '-m', 'merge(change/worker-merge): merge origin/main into change/worker-merge', 'origin/main');
+  git(CANONICAL, 'checkout', '-q', 'main');
+  const tip = git(CANONICAL, 'rev-parse', 'change/worker-merge').trim();
+  const parents = git(CANONICAL, 'rev-list', '--parents', '-n', '1', tip).trim().split(' ').slice(1);
+  check('the case is the queue\'s own form: a two-parent merge whose subject reads merge(<branch>): ',
+    parents.length === 2 && /^merge\(change\/worker-merge\): /.test(git(CANONICAL, 'log', '-1', '--format=%s', tip).trim()),
+    `${parents.length} parent(s): ${git(CANONICAL, 'log', '-1', '--format=%s', tip).trim()}`);
+  const originBefore = git(ORIGIN, 'rev-parse', 'refs/heads/main').trim();
+  const landed = q(['land', '--branch', 'change/worker-merge', '--owner', SESSION, '--checks', 'echo fixture-checks-ran']);
+  check('a worker merge whose subject copies the queue\'s form LANDS', landed.status === 0, landed.stdout + landed.stderr);
+  check('...it is not refused as push_range_foreign', !/push_range_foreign/.test(landed.stdout + landed.stderr), landed.stdout + landed.stderr);
+  const mainAfter = git(ORIGIN, 'rev-parse', 'refs/heads/main').trim();
+  check('...main advanced and carries what the worker merged, not only its own commit',
+    mainAfter !== originBefore && spawnSync('git', ['-C', CANONICAL, 'merge-base', '--is-ancestor', tip, mainAfter]).status === 0
+      && spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:docs/worker-merge.md']).status === 0
+      && spawnSync('git', ['-C', ORIGIN, 'cat-file', '-e', 'refs/heads/main:docs/moved-under.md']).status === 0,
+    `main ${mainAfter}, worker tip ${tip}`);
 }
 
 // A ROW ENDED WHILE IT WAITED IS NEVER GRANTED (Fable 01/12; withdrawing #227 by hand showed it: the waiter left its
@@ -259,9 +319,18 @@ async function reexec() {
   const w = lander(['land', '--branch', 'change/reexec', '--owner', SESSION], {STUB_SHIP_RUNS: shipRuns, STUB_PLAN: 'narrow 1 row(s)'});
   const wId = Number(/#(\d+)[^\n]*waiting/.exec(await waitFor(w, /#(\d+)[^\n]*waiting/, 'the waiter to queue'))[1]);
   // main's queue code moves: the queue's own files, one line different.
-  // + sqlite-open.mjs (solo/sqlite-open-helper) and door-slots.mjs (solo/door-proof-slots): the queue's code
-  // imports them, so main's snapshot carries them.
-  const files = ['scripts/landing-queue.mjs', 'scripts/lib/landing-queue.mjs', 'scripts/lib/sqlite-lease.mjs', 'scripts/lib/ship-select.mjs', 'scripts/lib/deploy-' + 'gate.mjs', 'scripts/lib/landing-baseline.mjs', 'scripts/lib/sqlite-open.mjs', 'scripts/lib/door-slots.mjs'];
+  //
+  // THE FILES ARE ASKED OF THE QUEUE ITSELF, never spelled here: `landing-paths --code` is the queue's own answer to
+  // "what is my code" (QUEUE_CODE + QUEUE_CODE_EXTRA, the files a snapshot has to be able to start with, imports and
+  // the modules they spawn), so a file the queue adds to that list arrives on the fixture's main with no edit here.
+  // A hand-written list of eight files was here, and stack-3b went red on it (02/12 17:06Z): when
+  // scripts/parse-check.mjs joined QUEUE_CODE (prove-request-parses-first), main had no copy of it, newerQueueCode()
+  // read one missing blob as "this tree has no queue code on main", and the waiter was granted by the OLD code instead
+  // of re-executing - the case below measured that as a land on the lease.
+  const files = String(spawnSync(process.execPath, [CLI, 'landing-paths', '--code'], {encoding: 'utf8'}).stdout || '')
+    .split('\n').filter(Boolean);
+  check('(the queue says what its code is, and the answer names its own command line)',
+    files.includes('scripts/landing-queue.mjs') && files.length >= 8, JSON.stringify(files));
   const src = path.resolve(path.dirname(CLI), '..');
   for (const f of files) { fs.mkdirSync(path.dirname(path.join(CANONICAL, f)), {recursive: true}); fs.copyFileSync(path.join(src, f), path.join(CANONICAL, f)); }
   fs.appendFileSync(path.join(CANONICAL, 'scripts/landing-queue.mjs'), '\n// fixture: the queue code moved\n');
@@ -305,6 +374,7 @@ await fx.run(async () => {
   laneOnly();
   await rejudge();
   await refusedLanding();
+  await workerMergeNotForeign();
   await withdrawnWaiter();
   await withdrawVerb();
   await reexec();

@@ -703,6 +703,27 @@ function M.run(argv)
   if restarted and restarted ~= "" then
     print(cli_view.paint("  \226\134\187 restarted: " .. redact.text(restarted), "dim", view.live))
   end
+  -- THE UPDATE THIS SESSION ASKED FOR ENDS ON ONE LINE, SAID ONCE (C3, Fable 03/12): /update's install restarts
+  -- this chat, and the restarted chat says "updated from .. to .. in m:ss" (or "not updated: ..") - unless
+  -- `wa update --follow` said it first (lua/core/update_result.lua keeps the said-marker). While a line is owed and
+  -- the deploy has not written its result yet, the idle prompt asks again every few seconds (update_owed.due).
+  -- Drawn through the transcript writer, like every chat line: view:line (the same writer `print` is in this
+  -- function, :387) until the command overlay exists, then ui.say (balloon.for_view(view), set below with `ui`) - so
+  -- the line is inside the frame, redrawn on resize and kept in the scrollback, never a bare write to stdout.
+  local update_owed = { at = nil, module = dofile("lua/core/update_result.lua"),
+    write = function(text) view:line(redact.text(text)) end }
+  function update_owed.say()
+    local ok, lines = pcall(update_owed.module.say_owed, agent.session_id)
+    lines = ok and type(lines) == "table" and lines or {}
+    for _, line in ipairs(lines) do update_owed.write("  " .. line) end
+    local owed_ok, owed = pcall(update_owed.module.owed, agent.session_id)
+    update_owed.at = (owed_ok and type(owed) == "table" and #owed > 0) and (host.now() + 5) or nil
+    return #lines
+  end
+  function update_owed.due()
+    if update_owed.at and host.now() >= update_owed.at and update_owed.say() > 0 then view:prompt() end
+  end
+  update_owed.say()
 
   -- `/status` as a panel spec. One module instance for the chat, so the limits it read are reused.
   local function status_panel(opts)
@@ -781,6 +802,20 @@ function M.run(argv)
     -- pty: 20.6 s of silence after Enter with one peer, `work`, offline). Both now take what this process
     -- already has (`cached`), and the fresh reads happen at the idle prompt (`idle_refresh`, below), when
     -- nobody is waiting for an answer.
+    -- THE NODE IS RUNNING THIS SESSION'S TURN: THE LINE IS A NOTE FOR THAT TURN, NOT A SECOND RUN (Victor 04/12:
+    -- "TUI broke suddenly"). A wake's turn runs on the node and holds the session's one run claim, so a line typed
+    -- at this prompt used to start a local run that could only be refused (`run_resource_refused ... resource_busy`,
+    -- twice in one minute on session ebc21add) - the reader was locked out of a session that was plainly working.
+    -- The durable inbox the run reads at its next round already existed (`wa steer`); this is the prompt using it.
+    -- Only for a reader: a scripted caller keeps its exit-code contract (docs/SCRIPTED-RUNS.md).
+    if not scripted then
+      local steered = M.steer_live_run(agent.session_id, USER, line, M.pasted_images(line))
+      if steered then
+        view:line(cli_view.paint("  \226\134\170 sent to the turn the node is running (run "
+          .. tostring(steered.run_id or "?"):sub(1, 8) .. "): it reads this at its next round", "dim", view.live))
+        return true
+      end
+    end
     snapshot_status({ color = view.live, cached = true })
     publish_views({ max_age = local_views.MAX_AGE, cached = true, session_id = agent.session_id, ctx = { user_id = USER, role = "master", session_id = agent.session_id } })
     view:run_started()
@@ -813,6 +848,15 @@ function M.run(argv)
       -- The failure, not the three paths Lua prefixed it with (item 2): `human_line` is the same
       -- classification the row carries, with its leading locations stripped.
       view:failed(redact.text(run_failure.human_line(tostring(reply))))
+      -- THE CLAIM WAS TAKEN BETWEEN THE CHECK ABOVE AND THE START (a wake that fired in that instant): the words
+      -- are not dropped. They become the session's next turn, the rule a scripted caller already had (r8a/12).
+      if not scripted and M.claim_refused(reply) then
+        local kept = M.keep_refused_message(agent.session_id, line, agent.user, tostring(reply))
+        if kept then
+          view:line(cli_view.paint("  kept: another run holds this session, so this message is its next turn (wake "
+            .. kept .. ")", "dim", view.live))
+        end
+      end
     else
       -- The view prints the reply when nothing streamed (an error before the first
       -- token, or a provider without streaming), so the turn is never silent.
@@ -1001,7 +1045,9 @@ function M.run(argv)
     -- Esc while attached (mission turn-survives-a-provider-stall, item 3 / C2b): the turn is not ours,
     -- so the flag this process reads cannot stop it - the node's own POST /runs can. One key, one line,
     -- and a local turn's Esc is untouched because this needs a run id the tail drew.
-    pcall(turn_tail.cancel_on_interrupt, view, agent.session_id, tail_state, input)
+    -- The node this run is on: WASM_AGENT_PORT, the sentinel's own rule (8799 when unset).
+    pcall(turn_tail.cancel_on_interrupt, view, agent.session_id, tail_state, input,
+      { port = tonumber(host.getenv("WASM_AGENT_PORT")) })
     if hold then pcall(hold, false) end
   end
 
@@ -1042,7 +1088,20 @@ function M.run(argv)
     if not ok then view:failed(redact.text(tostring(reply)), { self_wake = true }) else view:answered(reply) end
     if not ok and selfloop.cancelled_stop(reply) then selfloop.settle_interrupted(row)
     else selfloop.finish(row, ok, reply) end
+    -- THE FOOTER IS REDRAWN ONCE THE ROW IS SETTLED (R4). The run's own end drew it while this wake was still
+    -- 'dispatching', so it said "1 wake" beside a /wakes that, a moment later, read "no pending wakes" (Victor,
+    -- v0.1.3, twice). Same reader, same instant: the row is drawn again from the settled ledger.
+    pcall(view.wake_row, view)
     mark_seen()
+  end
+  -- A wake the NODE settles, a call that settles, a /wake cancel elsewhere: the count changes with no turn here, so
+  -- an idle prompt re-reads the one fact on its slow tick and redraws the row only when the words changed (R4).
+  local wake_text_seen = 0
+  local function refresh_wake_row()
+    local now = host.now()
+    if now - wake_text_seen < cli_restart.CHECK_SECONDS then return end
+    wake_text_seen = now
+    if cli_view.wake_text(agent.session_id) ~= (view.wakes or "") then pcall(view.wake_row, view) end
   end
   wake_if_due = function()
     local row = selfloop.claim_due(agent.session_id, agent.user or USER)
@@ -1077,10 +1136,12 @@ function M.run(argv)
     while true do
       record_interrupt()
       restart_if_due()
+      update_owed.due()
       attach()
       catch_up()
       idle_refresh()
       sweep_handles_if_due()
+      refresh_wake_row()
       -- A due self-wake is a turn this session promised itself; run it now rather than at the next
       -- line the reader types. A wake that brings no line redraws the prompt after its own turn.
       if wake_if_due() then view:prompt() end
@@ -1260,6 +1321,7 @@ function M.run(argv)
   end
 
   local ui = balloon.for_view(view, { print = print, redact = redact })
+  update_owed.write = ui.say   -- the owed update line now goes through the overlay's writer too (C3)
 
   -- The id on the clipboard: OSC 52, which every terminal this CLI runs in understands and which needs no
   -- `wl-copy` beside it (the link click already copies this way). The base64 is the session's own id, so
@@ -1437,9 +1499,10 @@ function M.run(argv)
         if listed.error then
           ui.say("  " .. tostring(listed.error))
         elseif listed.count == 0 then
-          ui.say("  no pending wakes")
+          -- The same words the footer draws (selfloop.count_text, R4), from the same summary.
+          ui.say("  " .. selfloop.count_text(selfloop.summary(agent.session_id), { empty = "no pending wakes" }))
         else
-          local rows = {}
+          local rows = { selfloop.count_text(selfloop.summary(agent.session_id)) }
           for _, wake in ipairs(listed.wakes) do
             local when = wake.due_at and os.date("%Y-%m-%d %H:%M", math.floor(wake.due_at))
               or ("on " .. table.concat(wake.on, ", "))
@@ -1651,6 +1714,14 @@ function M.run(argv)
       for _, name in ipairs({ "wake_only_round", "script_cut_at_cap", "handle_mishandled" }) do
         rows[#rows + 1] = string.format("%-16s %d", name, tonumber(counted[name]) or 0)
       end
+      -- WHAT THE DAY COST on a paid route (mission anthropic-api-is-a-provider): today's dollars and tokens
+      -- per model, this session's share, and the ceiling in force - read from lua/core/spend.lua's day book,
+      -- which is priced from config/model-prices.json. A route with no prices there prints nothing.
+      local spend_lib = dofile("lua/core/spend.lua")
+      local active = dofile("lua/core/provider.lua").active()
+      if spend_lib.priced(active.id) then
+        for _, line in ipairs(spend_lib.report(active.id, agent.session_id)) do rows[#rows + 1] = line end
+      end
       ui.show(balloon.paged("Database", rows, { per = 18, nowrap = true }))
     elseif line == "/console" then
       -- The console is the raw view of the same run: every event as it arrived, and a tool's
@@ -1665,52 +1736,12 @@ function M.run(argv)
       local result=mode.control({mode_action='toggle',revision=current.revision},{role='master',user_id=USER,session_id=agent.session_id})
       ui.say(result.ok and ('orchestration '..(result.orchestration.enabled and 'on' or 'off')) or json.encode(result))
     elseif line == "/update" then
-      -- The same report the window gets from POST /update, and the same sentence: this node cannot
-      -- replace itself, so the answer is what it decided and what it queued for the sentinel.
-      -- One continuous line from here to the end (operator 14/11): the editor draws build-status.json on
-      -- its own ticker, so writing it BEFORE the check shows the loader at once, even while this call
-      -- blocks; the deploy's own phases overwrite it, and a final state (installed/current/failed) ends it.
-      local banner = dofile("lua/core/update_banner.lua")
-      local started = math.floor(host.now and host.now() or os.time())
-      local function status(state, phase)
-        local now = math.floor(host.now and host.now() or os.time())
-        pcall(host.write_file, banner.build_path(), json.encode({ state = state, phase = phase, started_at = started, at = now }))
-      end
-      status("updating", "checking for updates")
-      local report = updater.run({
-        reason = "requested from the interactive chat",
-        session_id = agent.session_id,
-      })
-      if report.status == "current" then status("current", "")
-      elseif report.queued or report.status == "queue" or report.status == "already_pending" then
-        status("updating", "queued \194\183 waiting for this node to be idle")
-      elseif report.ok == false then status("failed", tostring(report.error or report.status or "refused"):sub(1, 60))
-      end
-      -- THE SAME LAST LINE `wa update` PRINTS (Victor, 27/11: the TUI went quiet after "checking for updates" and
-      -- the update's own outcome never reached the session that asked for it). The verdict sentence is built by
-      -- update_screen - the module the shell path uses - so the two surfaces cannot drift into saying different
-      -- things about the same deploy, and a FAILED update is said out loud rather than left in a status file.
-      local screen = dofile("lua/core/update_screen.lua")
-      local seconds = math.max(0, math.floor((host.now and host.now() or os.time()) - started))
-      local failed = report.ok ~= true
-      local verdict
-      if failed then
-        verdict = screen.not_updated(tostring(report.message or report.error or "the update did not happen"))
-      else
-        verdict = screen.updated(report.version, tostring(report.commit or report.installed_commit or ""), seconds)
-      end
-      status(failed and "failed" or "installed", verdict)
-      ui.say(redact.text(verdict))
-      if failed then
-        -- A FAILED UPDATE BELONGS IN THE THREAD, not only in build-status.json: the person asked here, and this
-        -- is the surface they are reading.
-        local detail = tostring(report.message or "")
-        if detail ~= "" and not verdict:find(detail, 1, true) then ui.say(redact.text("  " .. detail)) end
-      end
-      if report.release and report.release.state == "behind" then
-        ui.say(redact.text("release: " .. report.release.message))
-      end
-      if report.next then ui.say(redact.text("next: " .. report.next)) end
+      -- What /update says and in which order is lua/core/update_slash.lua's (C2, 03/12): the first line names what
+      -- this node runs before anything waits on the network, then the target, then what is true when the request
+      -- returns - every sentence from lua/core/update_screen.lua, the owner `wa update` uses.
+      dofile("lua/core/update_slash.lua").run({ ui = ui, session_id = agent.session_id, updater = updater,
+        redact = redact, json = json })
+      update_owed.at = host.now() + 5   -- its one result line is owed to this session now
     elseif line == "/merge" then
       -- Not a node operation: the merge runs outside this process, in the worktrees. The command
       -- is the agent's brief, and it names the skill that holds the procedure.
@@ -1856,6 +1887,59 @@ function M.keep_refused_message(session_id, message, owner, refusal)
     "kept: the start was refused, so this message is the session's next turn", { in_seconds = 60 })
   if type(armed) == "table" and armed.id then return tostring(armed.id) end
   return nil
+end
+
+-- THE RUN ANOTHER PROCESS IS SERVING FOR THIS SESSION, or nil. "Another process" is the whole point: this CLI's
+-- own turn takes typed lines through `agent.steer` at its round boundary, so the only run this prompt may steer
+-- from OUTSIDE is one whose steering row carries a different boot - the node's (a wake, a completion), the
+-- window's. `steering.live_target` applies the ledger's liveness rule (the serving process's presence heartbeat)
+-- WITHOUT writing its verdict, so a run whose process died is never handed a note, and looking changes nothing.
+function M.live_foreign_run(session_id, owner)
+  if type(session_id) ~= "string" or session_id == "" then return nil end
+  local loaded, steering = pcall(dofile, "lua/core/steering.lua")
+  if not loaded or type(steering) ~= "table" or type(steering.live_target) ~= "function" then return nil end
+  local ctx = { user_id = owner or "master", role = "master", session_id = session_id }
+  local ok, target = pcall(steering.live_target, ctx.user_id, session_id)
+  if not ok or type(target) ~= "table" or not target.run_id then return nil end
+  local known, info = pcall(function() return json.decode(host.runtime_info()) end)
+  local mine = known and type(info) == "table" and info.boot_id or nil
+  -- Unknown is not foreign: a process that cannot name its own boot cannot tell its run from another's.
+  if mine == nil or tostring(target.boot or "") == "" or tostring(target.boot) == tostring(mine) then return nil end
+  return target, steering, ctx
+end
+
+-- Queue `line` for that run. Answers the inbox row ({id, run_id, ...}) when the note was accepted, nil when there
+-- is no such run (the caller starts a turn, as before) or the ledger refused it - a refusal is never "sent".
+-- `run_id` is pinned in the request, so a run that settled between the two reads refuses
+-- (`no_active_steering_target` / `steering_target_changed`) instead of taking a note for a turn that ended.
+function M.steer_live_run(session_id, owner, line, images)
+  if type(line) ~= "string" or line:match("^%s*$") then return nil end
+  local target, steering, ctx = M.live_foreign_run(session_id, owner)
+  if not target then return nil end
+  local ok, row = pcall(steering.control, { action = "steer_session", session_id = session_id, text = line,
+    run_id = target.run_id, images = (type(images) == "table" and #images > 0) and images or nil,
+    idempotency_key = "tui:" .. tostring(host.uuid()) }, ctx)
+  if not ok or type(row) ~= "table" or row.error or not row.id then
+    return nil, ok and type(row) == "table" and row.error or tostring(row)
+  end
+  return row
+end
+
+-- The pictures a line names (`[Image #n]`), as the entries the host kept - what a steering note stores itself.
+function M.pasted_images(line)
+  local entries = {}
+  if not host.input_image then return entries end
+  for n in tostring(line):gmatch("%[Image #(%d+)%]") do
+    local decoded_ok, entry = pcall(json.decode, host.input_image(tonumber(n)) or "")
+    if decoded_ok and type(entry) == "table" then entries[#entries + 1] = entry end
+  end
+  return entries
+end
+
+-- Whether a failed start was THE CLAIM being held by another run (and not any other failure).
+function M.claim_refused(reply)
+  local text = tostring(reply)
+  return text:find("run_resource_refused", 1, true) ~= nil or text:find("resource_busy", 1, true) ~= nil
 end
 
 function M.exit_code(ok, agent)

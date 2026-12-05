@@ -57,10 +57,9 @@ end
 
 -- STOPPING A TURN THE NODE OWNS (item 3 / C2b). `host.run_cancelled` is process-local and the scheduler's
 -- cancel is in-process memory, so the only door to a run owned by a SERVED node is that node's own route:
--- `POST /runs` with an `action` body (`serve.rs:2931`, dispatched at `:2453`), authenticated with the
--- session credential the window already sends (`X-WA-Session`, `ui/app.js:230-233`). The base is the
--- node's documented port: 8799 by default (`docs/INSTANCES.md:18`, `--port`), passed in by a caller that
--- knows better.
+-- `POST /runs` with an `action` body (`serve.rs` handle_runs). The base is the node's port: 8799 by default
+-- (`docs/INSTANCES.md:18`, `--port`), passed in by a caller that knows the node the run is on (chat.lua
+-- passes WASM_AGENT_PORT, the sentinel's own rule for the node port).
 -- Literal loopback only - `docs/BINDING.md:24` permits HTTP exactly there.
 local DEFAULT_PORT = 8799
 
@@ -71,8 +70,10 @@ function M.cancel_url(port)
   return string.format("http://127.0.0.1:%d/runs", tonumber(port) or DEFAULT_PORT)
 end
 
--- Ask the node that owns `run_id` to stop it. The answer is `{ok=true, ...}` when the request was
--- accepted, and a refusal by name otherwise: nothing here guesses that a cancel landed.
+-- Ask the node that owns `run_id` to stop it. The answer is the node's own JSON (`{ok=true, ...}`) when the
+-- request was accepted, and a refusal by name otherwise - the node's OWN error on a non-2xx answer: nothing
+-- here guesses that a cancel landed. host.http answers an envelope `{status, body}`; the node's reply is the
+-- body, so it is the body that is read (reading the envelope told the reader every stop had failed).
 function M.cancel(session_id, run_id, opts)
   opts = opts or {}
   local request = {
@@ -81,14 +82,26 @@ function M.cancel(session_id, run_id, opts)
     conversation = opts.conversation or session_id,
   }
   if run_id ~= nil then request.run_id = run_id end
-  local headers = { ["X-WA-Session"] = tostring(session_id or "") }
-  local ok, answer = pcall(host.http, "POST", M.cancel_url(opts.port), headers, json_encode(request))
-  if not ok then return { ok = false, error = "cancel_unreachable", detail = tostring(answer) } end
-  local decoded_ok, decoded = pcall(decode_json, tostring(answer))
-  if not decoded_ok or type(decoded) ~= "table" then
+  -- Deliberately NO X-WA-Session: it is the ACCOUNT credential, never a conversation id; empty resolves the node's default account (users.resolve).
+  local headers = json_encode({ ["Content-Type"] = "application/json" })
+  local ok, raw = pcall(host.http, "POST", M.cancel_url(opts.port), headers, json_encode(request))
+  if not ok then return { ok = false, error = "cancel_unreachable", detail = tostring(raw) } end
+  local envelope_ok, envelope = pcall(decode_json, tostring(raw))
+  if not envelope_ok or type(envelope) ~= "table" then
     return { ok = false, error = "cancel_answer_unreadable" }
   end
-  return decoded
+  if envelope.status == nil then
+    return { ok = false, error = "cancel_unreachable", detail = tostring(envelope.error or "no status") }
+  end
+  local status = tonumber(envelope.status) or 0
+  local body_ok, body = pcall(decode_json, tostring(envelope.body or ""))
+  if not body_ok or type(body) ~= "table" then body = nil end
+  if status < 200 or status >= 300 then
+    return { ok = false, status = status, error = tostring(body and body.error or ("http_" .. status)),
+      hint = body and body.hint or nil }
+  end
+  if not body then return { ok = false, status = status, error = "cancel_answer_unreadable" } end
+  return body
 end
 
 -- ESC WHILE ATTACHED (item 3 / C2b's last step). The reader thread's Esc already means "interrupt the

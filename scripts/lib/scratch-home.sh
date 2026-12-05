@@ -74,6 +74,27 @@ wa_scratch_home_guard() { # <user-home-the-node-will-be-given>
 #
 #   root="$(wa_scratch_root wa-fast-watchdog-test)" || exit 2
 #   WORK="$(mktemp -d "$root/wa-fast-watchdog-test-XXXXXX")"
+# IS A RUN STILL HOLDING THIS SCRATCH? One question, one answer, for every sweeper.
+#
+# <dir> -> 0 when a LIVE owner holds it, 1 when nobody does (or when it cannot be judged).
+#
+# The owner takes an exclusive flock on <dir>/lock for its whole life (scripts/fast.sh, the owner lock) and
+# the kernel releases it when the owner dies, so the test is: can I take that lock? `-n` never waits, and
+# success means NOBODY holds it. A pid is not evidence and is not asked (reused pids; `kill -0` answers EPERM
+# across PID namespaces - measured 02/12, and it read a working run as gone). A timestamp is not evidence
+# either: a slow run and an abandoned one look the same by mtime.
+#
+# MEASURED 02/12 twice and 03/12 twice: main-health ended "not judged: the binary this run measured went away
+# while it ran" while two or three proves ran beside it. The deletion was NOT a sweeper - it was the run's own
+# EXIT trap removing its scratch, and the record named a path inside it - but the sweeper is the half that can
+# delete a LIVE run's directory, and it must ask this function rather than its own spelling of the rule.
+wa_scratch_live() {
+  local dir="${1:-}"
+  [ -n "$dir" ] && [ -d "$dir" ] || return 1
+  [ -e "$dir/lock" ] || return 1
+  ( exec 9>>"$dir/lock" 2>/dev/null && flock -n 9 ) 2>/dev/null && return 1
+  return 0
+}
 wa_scratch_root() { # <prefix> -> prints a directory a test may create its own under
   local prefix="${1:-wa-test}"
   local real_home real_store
@@ -127,6 +148,13 @@ wa_scratch_root() { # <prefix> -> prints a directory a test may create its own u
     # the rule is about the store, not about the whole home - and on this node the only filesystem
     # with room is /home, so refusing every path under it refuses every usable root (measured).
     [ "$resolved" = "$real_home" ] && continue
+    # NOT INSIDE A .git (04/12, measured). The land lane's door tree is <checkout>/.git/wa-factory/door-proof-tree, so
+    # both repository-relative candidates above are inside <checkout>/.git - and the graph watcher ignores every path
+    # with a `.git` component (rust/wa-graph/src/watch.rs). A row whose home was there waited 120 s for an index that
+    # could never run: scripts/test-graph-quarantine-evidence.lua was red at the door on the branch AND on its base,
+    # and green in every proof made from a worktree. Two proven requests were rejected for it and the lane stopped
+    # twice (#7, #11). A scratch root is a place a node can see; the next candidate is taken.
+    case "$resolved/" in */.git/*) continue ;; esac
     case "$resolved/" in "$repo_root"/*) continue ;; esac
     [ "$resolved" = "$repo_root" ] && continue
     # Nothing is made until the path has passed every refusal above.

@@ -531,12 +531,21 @@ function M.one_status(name, dir)
   status.last_failure = last
   status.lock = M.exists(dir .. "/run.lock")
     and ("held (session " .. tostring(M.lock_field(dir, "SESSION") or "-") .. ")") or "none"
-  local report = M.read_file(status.worktree .. "/REPORT.md")
+  -- THE HANDOVER LIVES IN THE MISSION DIR (dir/REPORT.md), never in the worktree and never committed: the brief
+  -- says so, and `wa land` refuses a branch that adds REPORT.md at the tree root by name (report_in_tree). It is
+  -- read HERE FIRST. The worktree's copy stays a FALLBACK for a mission staged before that rule, and the line
+  -- names the file it read, so an old report is never printed as the new one.
+  local report = M.read_file(dir .. "/REPORT.md")
   if report then
-    status.report = status.worktree .. "/REPORT.md (" .. #report .. " bytes)"
+    status.report = dir .. "/REPORT.md (" .. #report .. " bytes)"
   else
-    local round = M.read_file(status.worktree .. "/docs/missions/reports/" .. name .. ".md")
-    if round then status.report = status.worktree .. "/docs/missions/reports/" .. name .. ".md (" .. #round .. " bytes)" end
+    local old = M.read_file(status.worktree .. "/REPORT.md")
+    if old then
+      status.report = status.worktree .. "/REPORT.md (" .. #old .. " bytes; the old location, from a mission staged before the report moved to the mission dir)"
+    else
+      local round = M.read_file(status.worktree .. "/docs/missions/reports/" .. name .. ".md")
+      if round then status.report = status.worktree .. "/docs/missions/reports/" .. name .. ".md (" .. #round .. " bytes)" end
+    end
   end
   return status
 end

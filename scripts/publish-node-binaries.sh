@@ -216,7 +216,11 @@ export CARGO_TARGET_DIR="$TARGET_DIR"
 # and compiles every update on 2 cores otherwise (measured 2026-11-11: ~100 s incremental, 19 min bootstrap).
 # `wa_node_target_triple` (scripts/lib/node-binaries.sh) maps a node's uname to exactly one of these, and a
 # deploy that finds no row for its triple falls back to building - the cost this pair exists to remove.
-DEFAULT_RELEASE_TARGETS=" aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu"
+# ONE BUILD PER ARCHITECTURE (04/12): the node release is the static musl build the public channel ships too
+# (scripts/release-linux.sh --binaries packages these files), so a release compiles each architecture once.
+# Measured 04/12 on the same rows: musl and glibc binaries within 1% (land-until 13.0 s both, codemode-pending
+# 23.3 s both). A static binary runs on glibc and musl hosts alike, so one row per architecture serves every node.
+DEFAULT_RELEASE_TARGETS=" aarch64-unknown-linux-musl x86_64-unknown-linux-musl"
 [ -n "$TARGETS" ] || TARGETS="$DEFAULT_RELEASE_TARGETS"
 TARGETS="${TARGETS# }"
 # The tag suffix carries the glibc floor: `<triple>.2.31` is cargo-zigbuild's spelling, and the plain
@@ -237,6 +241,16 @@ for target in $TARGETS; do
 done
 ZIG_TARGETS="${ZIG_TARGETS# }"
 MANIFEST_TRIPLES="${MANIFEST_TRIPLES# }"
+# THE FLOOR A MANIFEST CLAIMS IS THE FLOOR ITS BYTES HAVE (04/12, after "one build per architecture"). A static
+# musl binary needs no glibc at all, so a release made only of musl targets says `glibc_floor=none`. It used to
+# say 2.31 - the pin of a gnu build that was never made - and a reader of that line was told a requirement the
+# bytes do not have. A release with any gnu target keeps the pin: that is what its gnu binaries were linked for,
+# and what the read-back below holds them to. FLOOR_WORDS is the same fact for the lines a person reads.
+MANIFEST_FLOOR=none
+FLOOR_WORDS="static musl, no glibc floor"
+for target in $MANIFEST_TRIPLES; do
+  case "$target" in *-gnu) MANIFEST_FLOOR="$GLIBC_FLOOR"; FLOOR_WORDS="glibc <= $GLIBC_FLOOR" ;; esac
+done
 
 HEAD_SHA="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)" || fail "not_a_checkout: $ROOT"
 COMMIT="${COMMIT:-$HEAD_SHA}"
@@ -394,7 +408,7 @@ if [ "$ENSURE" = 1 ]; then
     esac
   done
   if [ -z "$ensure_missing" ]; then
-    say "covered: $ensure_tag covers the compiled inputs of $COMMIT for $MANIFEST_TRIPLES (source_commit $ensure_commit); nothing to build or publish"
+    say "covered: $ensure_tag covers the binary inputs of $COMMIT for $MANIFEST_TRIPLES (source_commit $ensure_commit); nothing to build or publish"
     # ...except the components bundle, which no release of any commit covers: it is keyed by the sha256 of
     # THIS commit's components.lock. A landing that only moves the lock lands here, and it is exactly the
     # landing whose nodes could not update at all (24/11).
@@ -435,7 +449,7 @@ asset_list() {
 
 if [ "$CHECK" = 1 ] && [ -z "$FROM" ]; then
   say "would build $COMMIT for: $MANIFEST_TRIPLES"
-  say "with: cargo zigbuild --release --offline --locked -p wa-host -p wa-term -p wa-operations-supervisor --target <triple>.$GLIBC_FLOOR (and wa-sentinel likewise)"
+  say "with: cargo zigbuild --release --offline --locked -p wa-host -p wa-term -p wa-operations-supervisor --target <each of: $ZIG_TARGETS> (and wa-sentinel likewise)"
   say "zig: ${ZIG_BIN:-none found (a build would refuse with zig_missing; pass WA_ZIG or install pip ziglang)}"
   [ -n "$ZIG_BIN" ] && say "cargo zigbuild uses: CARGO_ZIGBUILD_ZIG_COMMAND=$CARGO_ZIGBUILD_ZIG_COMMAND"
   say "cargo target dir: $TARGET_DIR (one directory for wa-host and wa-sentinel; --target-dir overrides)"
@@ -466,6 +480,8 @@ emit_manifest() { # <out dir> -> manifest path, after every member is checked
   [ -n "$digest" ] || fail "compiled_inputs_unavailable: no sha256 tool for the compiled-inputs digest" 7
   # A release with no lua_inputs row cannot serve a cover on a tree-less node, so it is refused HERE rather
   # than discovered there: the row is a fact about $COMMIT that its tree answers, exactly like the digest above.
+  binary_digest="$(wa_binary_inputs_digest "$ROOT" "$COMMIT")" || fail "binary_inputs_unavailable: cannot digest what the binary of $COMMIT would consume" 2
+  [ -n "$binary_digest" ] || fail "binary_inputs_unavailable: no sha256 tool for the binary-inputs digest" 7
   lua_digest="$(wa_lua_tree_digest "$ROOT" "$COMMIT")" || fail "lua_inputs_unavailable: cannot digest the Lua tree the binary of $COMMIT embeds" 2
   [ -n "$lua_digest" ] || fail "lua_inputs_unavailable: no sha256 tool for the Lua-tree digest" 7
   {
@@ -480,10 +496,14 @@ emit_manifest() { # <out dir> -> manifest path, after every member is checked
     [ -n "${ALLOW_UNPUSHED_REASON:-}" ] && echo "unpushed_reason=${ALLOW_UNPUSHED_REASON}"
     echo "compiled_inputs=$digest"
     echo "lua_inputs=$lua_digest"
+    # THE ONE KEY THIS RELEASE IS JUDGED BY (2026-12-03): the compiled inputs AND the files the binary
+    # EMBEDS (lua/ and the AGENTS notes). A cover, a skip and an update compare THIS row; the two above
+    # stay because they name the halves (a tree-less door and lua/core/land.lua read lua_inputs=).
+    echo "binary_inputs=$binary_digest"
     echo "rustc_version=$(rustc --version 2>/dev/null | sed 's/^rustc //')"
     echo "zig_version=$(zig version 2>/dev/null || echo unknown)"
     [ -n "${BUILD_SECONDS:-}" ] && echo "build_seconds=$BUILD_SECONDS"
-    echo "glibc_floor=$GLIBC_FLOOR"
+    echo "glibc_floor=$MANIFEST_FLOOR"
     echo "codemode=$CODEMODE"
     # The frozen identity, never `date` at the moment of writing: see the stamp block above. The fallback
     # only fires on a run that could not write its stamp, and it says so there.
@@ -646,7 +666,7 @@ else
   # build-only WINDOW_FLOOR, so a --from publish died with "WINDOW_FLOOR: unbound variable" under set -u -
   # measured 21/11 on land250's ship step, after every artifact had already been verified.)
   ANCESTRY_FLOOR="$WINDOW_FLOOR"
-  say "building $COMMIT for $MANIFEST_TRIPLES (glibc floor $GLIBC_FLOOR, code-mode $CODEMODE${ASSETS:+ from $ASSETS})"
+  say "building $COMMIT for $MANIFEST_TRIPLES ($FLOOR_WORDS, code-mode $CODEMODE${ASSETS:+ from $ASSETS})"
   BUILD_SECONDS=""
   build_started=$(date +%s)
   # The pin this build claims must be the pin it produces: the target's own glibc floor is read back
@@ -923,7 +943,7 @@ for asset in $assets; do
   if command -v cygpath >/dev/null 2>&1; then p="$(cygpath -m "$p")"; fi
   asset_paths="$asset_paths $p"
 done
-notes="Prebuilt node binaries for $COMMIT (${MANIFEST_TRIPLES// /, }, glibc <= $GLIBC_FLOOR, code-mode $CODEMODE)"
+notes="Prebuilt node binaries for $COMMIT (${MANIFEST_TRIPLES// /, }, $FLOOR_WORDS, code-mode $CODEMODE)"
 # A NODE RELEASE IS NEVER GITHUB'S LATEST (item 28). gh release create marks a new release as the
 # repository's Latest unless told otherwise, so the newest node-<sha12> build - an artifact row
 # keyed by commit, not a product release - took the badge a human is meant to find, and

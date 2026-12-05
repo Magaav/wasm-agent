@@ -54,6 +54,12 @@ if [ -f "$ROOT/scripts/lib/glibc-floor.sh" ]; then
 elif [ -f "$(dirname "$0")/lib/glibc-floor.sh" ]; then
   . "$(dirname "$0")/lib/glibc-floor.sh"
 fi
+# Where this update's seconds went (scripts/lib/update-times.sh, C3): the idle wait and the moment the new build
+# answered, read back by deploy.sh into its result. Absent, nothing is recorded and the result says null.
+for update_times_lib in "$ROOT/scripts/lib/update-times.sh" "$(dirname "$0")/lib/update-times.sh"; do
+  [ -f "$update_times_lib" ] && { . "$update_times_lib"; break; }
+done
+command -v wa_update_times_idle >/dev/null 2>&1 || { wa_update_times_idle() { :; }; wa_update_times_healthy() { :; }; }
 TURN_OWNER="$(turn_owner)"
 case "$TURN_OWNER" in
   node|unknown)
@@ -98,6 +104,22 @@ for upgrade_lib in "$ROOT/scripts/lib/install-record.sh" "$(dirname "$0")/lib/in
 done
 command -v wa_build_info >/dev/null 2>&1 \
   || { say "refused(install_record_lib_missing): scripts/lib/install-record.sh is not beside this script, and it is what makes installed.txt the binary's own answer; nothing was installed"; exit 2; }
+
+# THE PARTS OF ONE COMMIT (mission an-install-is-one-commit, Fable 02/12). This script shipped the program, the Lua
+# tree, the UI, the skills and itself, and NO script at all: installed.txt then named the new commit while the
+# install kept the previous commit's scripts (measured on avell 02/12: the install held 29/11's scripts/deploy.sh
+# and installed.txt named 81611d2a), and nothing could tell. The parts, the preflight that refuses a part this tree
+# cannot supply, and the manifest that records them are owned by scripts/lib/shipped-manifest.sh, sourced here like
+# install-record.sh. An install that predates the lib can still upgrade once - the deploy that ships this script
+# ships the lib - so a missing lib is SAID, not refused, and that run keeps the parts it has (verify-install then
+# names the split instead of a manifest claiming one commit).
+SHIPPED_LIB=""
+for shipped_lib in "$ROOT/scripts/lib/shipped-manifest.sh" "$(dirname "$0")/lib/shipped-manifest.sh"; do
+  [ -f "$shipped_lib" ] && { . "$shipped_lib"; SHIPPED_LIB="$shipped_lib"; break; }
+done
+[ -n "$SHIPPED_LIB" ] || say "warning: scripts/lib/shipped-manifest.sh is not beside this upgrade: it will ship the program and keep the installed scripts, so the install is NOT one commit and verify-install will say which parts belong to another commit"
+SHIPPED_NODE="${NODE_BIN:-}"
+[ -n "$SHIPPED_NODE" ] || SHIPPED_NODE="$(command -v node 2>/dev/null || command -v node.exe 2>/dev/null || true)"
 # The node's own pin (scripts/lib/node-pins.sh): what a rollback wrote on THIS node, which the coordinator's store
 # cannot protect an install started here from.
 WA_NODE_PINS_LIB=""
@@ -562,6 +584,12 @@ record_install() {
     if [ -n "$COVER_COMMIT" ]; then
       printf 'binary_source_commit=%s\n' "$COVER_COMMIT"
     fi
+    # THE BYTES' OWN COMMIT, when the record names another one (GATE 1, 03/12): a reused build is restamped above, and
+    # the commit its bytes were built from is the second truth - the field deploy.sh's record already uses for it
+    # (binary_commit=), which verify-install holds against the parts manifest's programs_commit.
+    if [ -n "${REUSED_BUILD_STAMP:-}" ] && [ "$REUSED_BUILD_STAMP" != "$commit" ]; then
+      printf 'binary_commit=%s\n' "$REUSED_BUILD_STAMP"
+    fi
     if [ -n "${UPGRADE_ANCESTRY_OVERRIDE:-}" ]; then
       printf 'ancestry_override=%s\nancestry_override_by=%s\nancestry_override_at=%s\n' \
         "$(printf '%s' "$UPGRADE_ANCESTRY_OVERRIDE" | tr '\r\n' '  ')" "$(id -un 2>/dev/null || echo unknown)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -772,6 +800,158 @@ else
   rm -rf "$CHECK_HOME"
 fi
 
+# --- 1c. THE PARTS OF THIS COMMIT: resolved and proven BEFORE anything is touched ----------------
+# Everything above is read-only; the next steps wait for idle and then replace the program. A commit is not one
+# file: it is the program, the scripts beside it, the Lua tree, the UI and the skills. So the parts are resolved
+# here and their absence is a refusal HERE - the old install still whole, still answering - and they are SHIPPED
+# after the swap by install_parts below, because a part shipped before a refused swap would be the same split in
+# the other direction. Where they come from, in order: WA_UPGRADE_PARTS_DIR, the candidate's own checkout
+# ($SOURCE_ROOT - a candidate built in a tree carries that tree's scripts), and this script's parent ($ROOT: the
+# tree a deploy runs from, or a release directory that carries parts).
+UPGRADE_PARTS_DIR=""
+UPGRADE_PARTS_UI=""
+UPGRADE_PARTS_COMMIT=""
+UPGRADE_STAGE=""
+if [ -z "$SHIPPED_LIB" ] && [ "${WA_UPGRADE_PARTS_KEPT:-0}" != "1" ]; then
+  # FAIL CLOSED ON THE LIBRARY TOO (amend 5): a warning and an upgrade that goes on is the split with a note.
+  say "refused(shipped_lib_missing): scripts/lib/shipped-manifest.sh is not beside this upgrade (looked at $ROOT/scripts/lib and $(dirname "$0")/lib), so the parts of the commit it installs cannot be named, shipped or recorded - and an install that cannot say what it is becomes an install of two commits. A deploy ships this lib beside upgrade.sh; until one has, say the parts are deliberately kept (WA_UPGRADE_PARTS_KEPT=1) and verify-install will name the split. Nothing was installed; the running node is untouched."
+  exit 2
+fi
+cleanup_stage() {
+  [ -n "${UPGRADE_STAGE:-}" ] || return 0
+  [ -f "$UPGRADE_STAGE" ] || return 0
+  while IFS=$'\t' read -r _s _r _staged _dst; do [ -n "${_staged:-}" ] && rm -f "$_staged"; done < "$UPGRADE_STAGE"
+  rm -f "$UPGRADE_STAGE"
+}
+if [ -n "$SHIPPED_LIB" ]; then
+  # UI assets land at <install>/ui/<asset> unless a caller moved the UI; when it did, the manifest cannot name them
+  # by an install-relative path and says nothing rather than something false.
+  if [ "${UI_DIR%/}" = "${INSTALL_DIR%/}/ui" ]; then
+    for _ui in $UI_FILES; do UPGRADE_PARTS_UI="$UPGRADE_PARTS_UI ui/$_ui"; done
+    for _ui in $UI_FONT_FILES; do UPGRADE_PARTS_UI="$UPGRADE_PARTS_UI ui/$_ui"; done
+  fi
+  for _parts in "${WA_UPGRADE_PARTS_DIR:-}" "$SOURCE_ROOT" "$ROOT"; do
+    [ -n "$_parts" ] || continue
+    [ -f "$_parts/scripts/deploy-shipped.json" ] && { UPGRADE_PARTS_DIR="$_parts"; break; }
+  done
+  if [ -z "$UPGRADE_PARTS_DIR" ]; then
+    if [ "${WA_UPGRADE_PARTS_KEPT:-0}" = "1" ]; then
+      say "parts KEPT by request (WA_UPGRADE_PARTS_KEPT=1): this run ships the program and its UI, keeps the scripts, jobs and components it found, and the install is NOT one commit - verify-install names the commit of every part"
+    elif [ ! -f "$INSTALL_DIR/scripts/deploy-shipped.json" ]; then
+      # AN INSTALL THAT HAS NEVER HELD THE DECLARED PARTS cannot be split: there is no other commit's script beside
+      # the program to leave behind, so the program is installed alone and NO manifest claims otherwise. Every
+      # install this rule is for carries <install>/scripts/deploy-shipped.json.
+      say "no parts tree handed and this install holds no declared parts set (<install>/scripts/deploy-shipped.json is absent): the program is installed alone and nothing beside it can be another commit's - no manifest is written, and verify-install says the install names no parts"
+    else
+      say "refused(parts_unavailable): the commit this upgrade installs was handed no parts tree (looked for scripts/deploy-shipped.json under ${WA_UPGRADE_PARTS_DIR:-<unset>}, ${SOURCE_ROOT:-<no candidate checkout>} and $ROOT). Shipping the program and leaving another commit's scripts beside it is the drift this path exists to stop. Pass the tree (WA_UPGRADE_PARTS_DIR=<tree>), or say the parts are deliberately kept (WA_UPGRADE_PARTS_KEPT=1). Nothing was installed; the running node is untouched and still answering."
+      exit 2
+    fi
+  else
+    case "$SHIPPED_NODE" in
+      '') say "refused(parts_node_missing): the parts of ${UPGRADE_PARTS_DIR} are declared in JSON and nothing here can read it (no node beside this upgrade), so what this commit must ship cannot be told. Nothing was installed."; exit 2 ;;
+    esac
+    UPGRADE_UNUSABLE="$(wa_shipped_unusable_parts "$UPGRADE_PARTS_DIR" "$SHIPPED_NODE")"
+    if [ -n "$UPGRADE_UNUSABLE" ]; then
+      say "refused(parts_incomplete): $UPGRADE_PARTS_DIR declares these parts and cannot supply them: $(printf '%s' "$UPGRADE_UNUSABLE" | tr '\n' ' ' | tr ';' ' '). Half an install is not an install. Nothing was installed; the running node is untouched and still answering."
+      exit 2
+    fi
+    # ONE COMMIT IS CHECKED, NOT ASSERTED (amend 1). The parts must BE the commit the program is: a checkout at
+    # another commit, or one whose declared parts are modified, would ship another commit's scripts under this
+    # commit's name - the drift this mission exists for, with a manifest that says it is fine.
+    # IN A GIT WORK TREE GIT ANSWERS, AND A STAMP THAT DISAGREES IS REFUSED (amend SMALL, 15:46Z): a stale
+    # parts-commit.txt beside a checkout used to win, and the dirty check was then skipped with it.
+    UPGRADE_PARTS_COMMIT=""
+    _parts_commit_out="$(wa_shipped_parts_commit "$UPGRADE_PARTS_DIR")"; _parts_commit_rc=$?
+    case "$_parts_commit_rc" in
+      0) UPGRADE_PARTS_COMMIT="$_parts_commit_out" ;;
+      2) say "refused(parts_stamp_conflict: git $(printf '%s' "$_parts_commit_out" | head -1), stamp $(printf '%s' "$_parts_commit_out" | tail -1)): $UPGRADE_PARTS_DIR is a checkout whose parts-commit.txt names another commit - one of the two is stale, and which bytes these are cannot be told. Remove the stamp, or use a bundle. Nothing was installed."; exit 2 ;;
+      *) UPGRADE_PARTS_COMMIT="" ;;
+    esac
+    UPGRADE_BINARY_COMMIT="$(wa_build_info "$NEW" 2>/dev/null | sed -n 's/^commit=//p' | head -1 | tr -d '[:space:]')"
+    # A REUSED BUILD is restamped with the commit being installed (install-record.sh, WA_ANCESTRY_REUSED): the
+    # commit of the parts is then that one, not the older stamp the bytes carry.
+    [ -n "${WA_ANCESTRY_REUSED:-}" ] && UPGRADE_BINARY_COMMIT="$WA_ANCESTRY_REUSED"
+    if [ -z "$UPGRADE_PARTS_COMMIT" ]; then
+      say "refused(parts_commit_unknown): $UPGRADE_PARTS_DIR carries no .git and no $WA_SHIPPED_STAMP, so which commit its files are cannot be told, and shipping them under ${UPGRADE_BINARY_COMMIT:0:12}'s name would be exactly the drift this path exists to stop. A release bundle carries $WA_SHIPPED_STAMP beside its parts. Nothing was installed."
+      exit 2
+    fi
+    case "$UPGRADE_BINARY_COMMIT" in
+      ''|unknown) say "refused(parts_other_commit: binary unknown, parts $UPGRADE_PARTS_COMMIT): the candidate cannot name its own build, so whether these parts are its commit cannot be checked. Nothing was installed; the running node is untouched."; exit 2 ;;
+    esac
+    if [ "$UPGRADE_PARTS_COMMIT" != "$UPGRADE_BINARY_COMMIT" ]; then
+      say "refused(parts_other_commit: binary $UPGRADE_BINARY_COMMIT, parts $UPGRADE_PARTS_COMMIT): $UPGRADE_PARTS_DIR is that commit's tree, and this program is another one's - shipping its scripts under this commit's name is the drift this path exists to stop. Deploy the parts tree of ${UPGRADE_BINARY_COMMIT:0:12}, or say the parts are deliberately kept (WA_UPGRADE_PARTS_KEPT=1). Nothing was installed; the running node is untouched."
+      exit 2
+    fi
+    UPGRADE_DIRTY="$(wa_shipped_parts_dirty "$UPGRADE_PARTS_DIR" "$SHIPPED_NODE")"
+    if [ -n "$UPGRADE_DIRTY" ]; then
+      say "refused(parts_dirty): $UPGRADE_PARTS_DIR declares these parts and its checkout has modified them: $(printf '%s' "$UPGRADE_DIRTY" | tr '\n' ' '). A part that is not the commit's bytes is another commit's part wearing this commit's name. Commit or revert them, or say the parts are deliberately kept (WA_UPGRADE_PARTS_KEPT=1). Nothing was installed; the running node is untouched."
+      exit 2
+    fi
+    # STAGE EVERY PART BEFORE THE SWAP (amend 2): after it, only renames - so a part that cannot be copied refuses
+    # while the old install is still whole, instead of exiting 3 with a new program beside old scripts.
+    UPGRADE_STAGE="$INSTALL_DIR/.parts-stage.$$"
+    if ! _stage_out="$(wa_shipped_stage_parts "$UPGRADE_PARTS_DIR" "$INSTALL_DIR" "$HOME_DIR" "$SHIPPED_NODE" "$UPGRADE_PARTS_UI" "$UPGRADE_STAGE" 2>&1)"; then
+      say "refused(parts_unstageable): $UPGRADE_PARTS_DIR could not be staged beside the install: $_stage_out. Nothing was installed; the running node is untouched and still answering."
+      cleanup_stage
+      exit 2
+    fi
+    # THE SKILLS ARE PART OF THE SAME COMMIT TOO: when the candidate was not built in a tree, the parts tree this run
+    # was handed is where its skills come from. Set here, after every earlier use of SOURCE_ROOT (ancestry, pins,
+    # the code-mode proof), so nothing above changes its meaning.
+    [ -n "$SOURCE_ROOT" ] || SOURCE_ROOT="$UPGRADE_PARTS_DIR"
+    say "parts of this commit staged (${UPGRADE_PARTS_COMMIT:0:12}): $UPGRADE_PARTS_DIR, $_stage_out files of $(wa_shipped_declared "$UPGRADE_PARTS_DIR" "$SHIPPED_NODE" | wc -l | tr -d ' ') declared ($UPGRADE_STAGE)"
+  fi
+fi
+install_parts() {
+  # RENAMES ONLY FROM HERE (amend 2), then the manifest, then the removals this commit implies (amend 3) - computed
+  # as (the PREVIOUS manifest's install rels) minus (the NEW manifest's install rels), because the manifest is the one
+  # owner of what this commit's install contains (amend A, 15:46Z: a keep-list built from the declared set alone
+  # deleted the programs, the UI and the Lua tree on the second upgrade). A rename that still fails writes the
+  # TRUTH: the program's commit, and every part whose bytes are another commit's, named.
+  local _parts_out="" _commit="${COMMIT:-}" _prev_rels="" _programs=""
+  [ -n "$SHIPPED_LIB" ] || return 0
+  [ -n "$UPGRADE_PARTS_DIR" ] || return 0
+  # THE PARTS ARE NAMED AFTER THE PARTS (GATE 1, Fable 03/12). This took the PROGRAM's build stamp, so a staged-tree
+  # node given a release binary of an earlier commit (same compiled inputs, a reused build restamped above) had its
+  # tree-at-e449e58a parts recorded as 896df's, and verify-install read installed.txt (commit=e449e58a) against a
+  # manifest naming 896df: "the parts and the record name one commit" FAIL on a clean update (avell rehearsal 2, G2).
+  # The commit of the parts is the one the check above PROVED (UPGRADE_PARTS_COMMIT, equal to the restamped
+  # binary commit); the program's own stamp is the second truth and is written beside it as programs_commit.
+  _programs="$(wa_build_info "$INSTALL_DIR/${EXE:-wa}" 2>/dev/null | sed -n 's/^commit=//p' | head -1 | tr -d '[:space:]')"
+  case "$_programs" in unknown) _programs="" ;; esac
+  [ -n "$_commit" ] || _commit="${UPGRADE_PARTS_COMMIT:-}"
+  [ -n "$_commit" ] || _commit="$_programs"
+  [ -n "$_commit" ] || _commit="${SOURCE_COMMIT:-unknown}"
+  # WHAT THE INSTALL HELD BEFORE THIS RUN, captured before a single rename: the removal set is this minus the new
+  # manifest, and it is read from the manifest, never from a list of declared files.
+  _prev_rels="$INSTALL_DIR/.parts-prev.$$"
+  wa_shipped_manifest_rels "$INSTALL_DIR" install > "$_prev_rels" 2>/dev/null || : > "$_prev_rels"
+  if [ -n "$UPGRADE_STAGE" ] && [ -f "$UPGRADE_STAGE" ]; then
+    if _parts_out="$(wa_shipped_promote_parts "$INSTALL_DIR" "$HOME_DIR" "$UPGRADE_STAGE" 2>&1)"; then
+      [ -z "$_parts_out" ] || printf '%s\n' "$_parts_out" | sed 's/^/deploy: /'
+    else
+      printf '%s\n' "$_parts_out" | sed 's/^/deploy: /'
+      say "node upgraded, but a part could not be renamed into place, so this install is NOT one commit"
+      WA_SHIPPED_TRUTH=1 wa_shipped_manifest_write "$UPGRADE_PARTS_DIR" "$INSTALL_DIR" "$HOME_DIR" "$_commit" "$SHIPPED_NODE" "$UPGRADE_PARTS_UI" "$UPGRADE_PARTS_DIR" "$_programs" >/dev/null 2>&1 || true
+      cleanup_stage
+      rm -f "$_prev_rels"
+      return 1
+    fi
+  fi
+  if ! _parts_out="$(wa_shipped_manifest_write "$UPGRADE_PARTS_DIR" "$INSTALL_DIR" "$HOME_DIR" "$_commit" "$SHIPPED_NODE" "$UPGRADE_PARTS_UI" "$UPGRADE_PARTS_DIR" "$_programs" 2>&1)"; then
+    say "node upgraded, but the parts recorded are not the ones $_commit declares, so the install is NOT one commit: $_parts_out"
+    cleanup_stage
+    rm -f "$_prev_rels"
+    return 1
+  fi
+  # THE REMOVALS, AFTER the new manifest exists: a file the new manifest does not name is a file this commit does not
+  # install. A part it names - a program, a UI file, lua-core/manifest.txt - is never touched.
+  wa_shipped_retire_parts "$INSTALL_DIR" "$_prev_rels" 2>&1 | sed 's/^/deploy: /'
+  rm -f "$_prev_rels"
+  say "installed the parts of $_commit beside the program: $(wa_shipped_commit "$INSTALL_DIR")"
+  return 0
+}
+
 # --- 2. wait for the node to be idle, so no turn is interrupted ----------------------------------
 # --- the upgrade's own state, readable while it happens -------------------------------------------
 # /health publishes this file as `upgrading`, so the window can draw a progress bar and say "restarting"
@@ -786,6 +966,7 @@ phase() {
 }
 finish() {
   _rc=$?
+  cleanup_stage 2>/dev/null || true
   if [ "$_rc" -eq 0 ]; then phase done complete; else phase failed "$UPGRADE_PHASE"; fi
 }
 # The deploy-pending signal (lua/core/deploy_pause.lua). Written BEFORE the wait, so a running turn can
@@ -822,6 +1003,13 @@ say "deploy pending: asked every running turn to pause after its current step (b
 waited=0
 FINE_TICKS=0
 IDLE_BOUND_REPORTED=0
+IDLE_WAIT_STARTED="$(date +%s)"
+# however the wait ends - idle, a refusal, the bound - its wall-clock seconds are recorded once
+record_idle_wait() {
+  [ -n "${IDLE_WAIT_STARTED:-}" ] || return 0
+  wa_update_times_idle "$INSTALL_DIR" "$(( $(date +%s) - IDLE_WAIT_STARTED ))"
+  IDLE_WAIT_STARTED=""
+}
 
 # ONE predicate from ONE snapshot. /health publishes `node_state`, derived from a single read of runs,
 # queue, subagents and workers. The four independent greps this replaces could each pass while a different
@@ -867,7 +1055,7 @@ while :; do
     >> "${WAIT_LOG:-$INSTALL_DIR/upgrade-wait.log}" 2>/dev/null
   if [ "$polls" -gt "${WA_IDLE_MAX_POLLS:-1440}" ]; then
     say "gave up after $polls polls (WA_IDLE_MAX_POLLS); not upgrading. Trail: ${WAIT_LOG:-$INSTALL_DIR/upgrade-wait.log}"
-    exit 1
+    record_idle_wait; exit 1
   fi
   if [ -z "$state" ]; then say "the node is not answering - nothing to wait for"; break; fi
   if node_is_idle "$state"; then
@@ -887,11 +1075,11 @@ while :; do
   esac
   if [ "$((waited - progress_at))" -ge "$IDLE_TIMEOUT" ]; then
     say "the worker has not reported progress for ${IDLE_TIMEOUT}s; not upgrading under a stalled turn"
-    exit 1
+    record_idle_wait; exit 1
   fi
   if [ "$IDLE_MAX" -gt 0 ] && [ "$waited" -ge "$IDLE_MAX" ]; then
     say "still busy after ${IDLE_MAX}s (WA_IDLE_MAX_SECONDS); not upgrading"
-    exit 1
+    record_idle_wait; exit 1
   fi
   # The waiting state's own bound. A session from this build pauses at its next step boundary and the
   # node goes idle in seconds; a session from an older binary cannot see the marker and would make this
@@ -904,7 +1092,7 @@ while :; do
     say "no session reached a step boundary within ${DEPLOY_IDLE_BOUND}s (WA_DEPLOY_IDLE_BOUND); the deploy-pending signal is ${DEPLOY_SIGNAL}"
     if [ "${WA_DEPLOY_IDLE_BOUND_STRICT:-1}" = "1" ]; then
       say "not installing: the node, its turns and its files are untouched. A session on a binary older than lua/core/deploy_pause.lua cannot pause; finish or stop it, or raise WA_DEPLOY_IDLE_BOUND (and set WA_DEPLOY_IDLE_BOUND_STRICT=0 to wait without a bound)."
-      exit 1
+      record_idle_wait; exit 1
     fi
     say "continuing to wait without a bound (WA_DEPLOY_IDLE_BOUND_STRICT=0)"
   fi
@@ -927,6 +1115,7 @@ while :; do
     waited=$((waited + IDLE_POLL))
   fi
 done
+record_idle_wait
 
 # --- 3. swap, restart, verify, roll back if the new one does not come up -------------------------
 # One supervisor. When a sentinel watches this node it is the one that stops and starts it: it holds the
@@ -1000,6 +1189,7 @@ fi
 # then waits on never frees; starting a second node beside it collides. So the swap comes first and the
 # old process is then ended - systemd starts the new binary. Read from the process's own cgroup.
 MANAGED_UNIT=""
+MANAGED_RESTART=exit   # the cgroup path proves Restart=always, so ending the pid IS the unit restart
 if [ "$WATCHDOG" = "0" ] && [ "$SUPERVISED" = "0" ] && [ "$WINDOWS" != "1" ] && [ -n "$OLD_PID" ] && [ -r "/proc/$OLD_PID/cgroup" ]; then
   unit="$(sed -n 's#^0::.*/\([^/]*\.service\)$#\1#p' "/proc/$OLD_PID/cgroup" | head -1)"
   case "$(sed -n 's#^0::/\(user\)\.slice/.*#\1#p' "/proc/$OLD_PID/cgroup")" in user) scope="--user" ;; *) scope="" ;; esac
@@ -1007,6 +1197,38 @@ if [ "$WATCHDOG" = "0" ] && [ "$SUPERVISED" = "0" ] && [ "$WINDOWS" != "1" ] && 
     MANAGED_UNIT="$unit"
     say "the node is $unit (Restart=always): swap first, then end pid $OLD_PID and let systemd start the new binary"
   fi
+fi
+# THE SAME QUESTION, ASKED THE ONE WAY (02/12): the shared answer (scripts/lib/service-target.sh) asks the
+# unit in the scope the unit lives in. When it says a unit owns this node's pid, this node is managed even
+# where the cgroup read above cannot see it (a container, a fixture, a supervisor that is not systemd) - one
+# answer, and the cgroup is only how it is spelled when /proc is there.
+if [ -z "$MANAGED_UNIT" ] && [ "$WATCHDOG" = "0" ] && [ "$SUPERVISED" = "0" ] && [ "$WINDOWS" != "1" ]; then
+  if command -v wa_read_node_pid >/dev/null 2>&1; then
+    WA_NODE_PID=""; WA_NODE_PID_SOURCE=none; WA_NODE_PID_CLAIM=""; WA_NODE_UNIT=""
+    wa_read_node_pid
+    if [ "$WA_NODE_PID_SOURCE" = "unit" ]; then
+      MANAGED_UNIT="$WA_NODE_UNIT"
+      MANAGED_RESTART=systemctl
+      say "the node is $MANAGED_UNIT: swap first, then ask systemd to restart it and read its MainPID back"
+    fi
+  fi
+fi
+# UNDER A UNIT NOBODY WRITES serve.pid (02/12). systemd's MainPID is the node; a copy beside the install is a
+# second answer, and it goes stale the moment systemd restarts the node on its own (measured on avell: the file
+# named 2335382 from the upgrade that had restarted the unit, while the unit's MainPID was 1133 after the next
+# boot, with nothing to rewrite it). So the upgrade REMOVES the copy it finds instead of updating it: rewriting
+# it on start would keep a second answer alive for every reader that has not learned to ask systemd.
+record_node_pid() { # <pid> - the one writer, and a no-op while a unit owns the node
+  if [ -n "$MANAGED_UNIT" ]; then
+    if [ -e "$INSTALL_DIR/serve.pid" ]; then
+      rm -f "$INSTALL_DIR/serve.pid" && say "not writing serve.pid: $MANAGED_UNIT owns this node's pid, so the file is removed rather than kept as a second answer"
+    fi
+    return 0
+  fi
+  printf '%s\n' "$1" > "$INSTALL_DIR/serve.pid"
+}
+if [ -n "$MANAGED_UNIT" ] && [ -e "$INSTALL_DIR/serve.pid" ]; then
+  rm -f "$INSTALL_DIR/serve.pid" && say "removed serve.pid: $MANAGED_UNIT owns this node's pid, so a copy of it would be a second answer"
 fi
 # Wait for a listener that is not $1 and answers /health; prints its pid.
 wait_new_listener() {
@@ -1021,6 +1243,36 @@ wait_new_listener() {
   done
   return 1
 }
+# Ask systemd to restart the unit that owns the node, then read back the MainPID it reports: that pid, and only
+# that pid, counts once /health answers from it. WHY THIS EXISTS (Fable 02/12 14:40Z): a unit discovered by the
+# shared answer has NOT been proved to restart the node on exit - only the /proc cgroup path checked
+# Restart=always - so "end the pid and let systemd start the new binary" was a guess there. Killing a pid a
+# unit does not restart leaves the node down; asking the unit is the supported path either way, and the policy
+# is said out loud, because an empty Restart= is exactly the case where the guess was wrong.
+unit_restart_and_pid() {
+  local scope policy pid
+  scope="$(wa_service_scope "$MANAGED_UNIT" 2>/dev/null || true)"
+  if [ -n "$scope" ]; then
+    policy="$(systemctl --user show -p Restart --value "$MANAGED_UNIT" 2>/dev/null | tr -d '\r')"
+  else
+    policy="$(systemctl show -p Restart --value "$MANAGED_UNIT" 2>/dev/null | tr -d '\r')"
+  fi
+  case "$policy" in
+    always) say "$MANAGED_UNIT has Restart=$policy and would come back by itself; asking systemd to restart it anyway, so the pid that answers is its own" ;;
+    *)      say "$MANAGED_UNIT has Restart=${policy:-none}, so ending the pid would leave the node down: restarting the unit with systemctl" ;;
+  esac
+  if [ -n "$scope" ]; then systemctl --user restart "$MANAGED_UNIT" 2>&1 | sed 's/^/    /'
+  else systemctl restart "$MANAGED_UNIT" 2>&1 | sed 's/^/    /'; fi
+  for _ in $(seq 1 900); do
+    pid="$(wa_service_pid "$MANAGED_UNIT")"
+    case "$pid" in ''|*[!0-9]*) sleep 0.1; continue ;; esac
+    [ "$pid" = "${OLD_PID:-}" ] && { sleep 0.1; continue; }
+    case "$(health)" in *'"ok":true'*) printf '%s' "$pid"; return 0 ;; esac
+    sleep 0.1
+  done
+  return 1
+}
+
 phase upgrading stopping
 if [ "$WATCHDOG" = "1" ]; then say "the watchdog stops pid $OLD_PID only after the new kernel has answered /health (and puts it back if it does not)"
 elif [ "$SUPERVISED" = "1" ]; then [ -n "$OLD_PID" ] && say "the sentinel will stop the node (pid $OLD_PID) once the files are swapped"
@@ -1122,11 +1374,15 @@ start_node() {
     # Converted here, at the boundary, because this is where a shell path becomes a Windows argument.
     ui_argument="$UI_DIR"
     if command -v cygpath >/dev/null 2>&1; then ui_argument="$(cygpath -w "$UI_DIR")"; fi
-    local win_pid
+    # A UNIT THAT OWNS THE NODE WRITES NO PID FILE (02/12): systemd records the pid itself, and a copy goes
+    # stale on the next boot. Without a unit, the launcher records the pid it just started - that is the record.
+    local win_pid win_record
     win_pid="$(cygpath -w "$INSTALL_DIR/serve.pid")"
-    powershell.exe -NoProfile -Command "\$deployChild = Start-Process -FilePath '$win_binary' -ArgumentList @('serve','--port','$PORT','--client-port','$CLIENT_PORT','--ui','$ui_argument') -WorkingDirectory '$work' -WindowStyle Hidden -PassThru; [IO.File]::WriteAllText('$win_pid', [string]\$deployChild.Id)" 2>/dev/null
+    win_record=""
+    [ -z "$MANAGED_UNIT" ] && win_record="; [IO.File]::WriteAllText('$win_pid', [string]\$deployChild.Id)"
+    powershell.exe -NoProfile -Command "\$deployChild = Start-Process -FilePath '$win_binary' -ArgumentList @('serve','--port','$PORT','--client-port','$CLIENT_PORT','--ui','$ui_argument') -WorkingDirectory '$work' -WindowStyle Hidden -PassThru$win_record" 2>/dev/null
   else
-    (cd "$RUNTIME_ROOT" && { nohup "$binary" serve --port "$PORT" --client-port "$CLIENT_PORT" --ui "$UI_DIR" >>"$HOME_DIR/node.log" 2>&1 & echo $! > "$INSTALL_DIR/serve.pid"; })
+    (cd "$RUNTIME_ROOT" && { nohup "$binary" serve --port "$PORT" --client-port "$CLIENT_PORT" --ui "$UI_DIR" >>"$HOME_DIR/node.log" 2>&1 & if [ -z "$MANAGED_UNIT" ]; then echo $! > "$INSTALL_DIR/serve.pid"; fi; })
   fi
 }
 
@@ -1195,6 +1451,52 @@ at=%s
   say "staged in $TARGET_DIR (program, upgrade.sh, record); the deploy seals it and moves the pointer before the restart"
   exit 0
 fi
+
+# wa-upgrade-keep-pair: begin
+# 3e. KEEP THE PAIR THIS INSTALL REPLACES (item 4 of the rollback brief, 03/12).
+#
+# MEASURED 03/12 in the avell update rehearsal: ~/.local/bin/rollback/ still held the pair from 01/12
+# (5d7a2ec19) although 81611d2a was installed since, because THIS script - the path `wa update` runs -
+# never refreshed it. scripts/deploy.sh kept it inline; the writer is one library now
+# (scripts/lib/rollback-pair.sh) and both installers call it immediately before they replace anything, so a
+# rollback restores the pair the LAST install replaced and not one two installs old.
+#
+# A staging run (WA_VERSION_STAGING, sealed by the deploy) keeps nothing here: the tree it writes is not an
+# install yet, and its rollback is the pointer move the deploy owns.
+#
+# ONE KEEPER (C1 read fix 2, Fable 03/12): this is the ONLY keep on every path that swaps through this script -
+# scripts/deploy.sh no longer keeps before handing over. The deploy names the commit it installs
+# (WA_UPGRADE_INSTALL_COMMIT), so replaced_by= is that commit and not the candidate binary's own (they differ on a
+# Lua-only deploy, which reuses the binary); a hand run of this script falls back to the candidate's commit. The
+# version-folder deploy keeps the pair itself before ITS swap (the pointer move) and says so with
+# WA_UPGRADE_PAIR_KEPT - this run then only restarts, and keeping here would keep the NEW pair over the old one.
+if [ "$TARGET_DIR" = "$INSTALL_DIR" ] && [ -z "${WA_UPGRADE_PAIR_KEPT:-}" ]; then
+  if [ -z "${WA_ROLLBACK_PAIR_LIB:-}" ]; then
+    for candidate in "$ROOT/scripts/lib/rollback-pair.sh" "$(dirname "$0")/lib/rollback-pair.sh"; do
+      [ -f "$candidate" ] && WA_ROLLBACK_PAIR_LIB="$candidate" && break
+    done
+  fi
+  if [ -n "${WA_ROLLBACK_PAIR_LIB:-}" ] && . "$WA_ROLLBACK_PAIR_LIB"; then :; fi
+  if command -v wa_rollback_pair_keep >/dev/null 2>&1; then
+    kept_by="${WA_UPGRADE_INSTALL_COMMIT:-${SOURCE_COMMIT:-unknown}}"
+    # The tree of the install being replaced: a deploy has already moved it to lua-core.prev and names it
+    # (WA_UPGRADE_REPLACED_LUA_TREE; "none" when that install had no tree); a hand run replaces no tree, so the
+    # keeper's default - the tree beside the binary - is that install's tree.
+    # The config directory is named so the skills the replaced install shipped are kept with it (R8): a rollback puts
+    # back every part verify-install judges, and the skills are judged there.
+    WA_ROLLBACK_CONFIG_DIR="${HOME_DIR:-}" wa_rollback_pair_keep "$INSTALL_DIR" "$kept_by" "${WA_UPGRADE_REPLACED_LUA_TREE:-}"; kept_rc=$?
+    case "$kept_rc" in
+      0) say "kept the pair this install replaces in $INSTALL_DIR/rollback (replaced_by=$kept_by)${WA_ROLLBACK_PAIR_UNVERIFIED:+ - kept UNVERIFIED, there was no pair to protect: $WA_ROLLBACK_PAIR_UNVERIFIED}" ;;
+      3) : ;;  # a first install: nothing to keep, and that is not a failure
+      # R7 ruling 2 (Fable 03/12): the kept pair is replaced only by a DIFFERENT, verified, previous install.
+      6|7) say "kept pair untouched: ${WA_ROLLBACK_PAIR_WHY:-rc=$kept_rc}" ;;
+      *) say "could not keep the pair this install replaces (rc=$kept_rc); the install continues and a rollback will say rollback_incomplete" ;;
+    esac
+  else
+    say "warning: scripts/lib/rollback-pair.sh is not beside this upgrade, so the pair this install replaces was not kept; a rollback of it will say rollback_unavailable"
+  fi
+fi
+# wa-upgrade-keep-pair: end
 
 # Copy rather than move: the caller's build tree keeps its binary, and a failed swap has something to
 # roll back to. If they are already the same file - a hard link, which is how an installed binary and
@@ -1265,7 +1567,7 @@ if [ "$WATCHDOG" = "1" ]; then
       # The pid that is listening, from the only process that knows it. `serve.pid` is the install tooling's
       # record of that pid, so the listener check below asks the same question it always did.
       if [ -f "$WATCHDOG_HOME/kernel.pid" ]; then
-        tr -d '[:space:]' < "$WATCHDOG_HOME/kernel.pid" > "$INSTALL_DIR/serve.pid"
+        record_node_pid "$(tr -d '[:space:]' < "$WATCHDOG_HOME/kernel.pid")"
       fi
     else
       say "the watchdog refused or rolled back; its own words are the last lines of $WATCHDOG_OUT"
@@ -1279,8 +1581,12 @@ elif [ "$SUPERVISED" = "1" ]; then
   [ "$UI_OK" = "1" ] && sentinel_restart "upgrade: $(basename "$NEW")" && STARTED=1
 elif [ -n "$MANAGED_UNIT" ]; then
   STARTED=0
-  if [ "$UI_OK" = "1" ] && kill "$OLD_PID" 2>/dev/null; then
-    NEW_LISTENER="$(wait_new_listener "$OLD_PID")" && { printf '%s\n' "$NEW_LISTENER" > "$INSTALL_DIR/serve.pid"; STARTED=1; }
+  if [ "$UI_OK" = "1" ]; then
+    if [ "$MANAGED_RESTART" = "systemctl" ]; then
+      NEW_LISTENER="$(unit_restart_and_pid)" && { record_node_pid "$NEW_LISTENER"; STARTED=1; }
+    elif kill "$OLD_PID" 2>/dev/null; then
+      NEW_LISTENER="$(wait_new_listener "$OLD_PID")" && { record_node_pid "$NEW_LISTENER"; STARTED=1; }
+    fi
   fi
 else
   start_node "$INSTALLED"; STARTED=1
@@ -1288,8 +1594,16 @@ fi
 if [ "$STARTED" = "1" ] && [ "$UI_OK" = "1" ] && wait_health; then
   LISTENER="$(pid_on_port)"
   if [ "$SUPERVISED" = "1" ]; then RECORDED="$(sentinel_node_pid)"
-  else RECORDED="$(tr -d '[:space:]' < "$INSTALL_DIR/serve.pid" 2>/dev/null)"; fi
+  else
+    # WHICH PID IS THE NODE, the one answer (02/12): the unit MainPID under a unit, else the file that names
+    # the port holder. serve.pid alone is wrong exactly where a unit runs the node.
+    WA_NODE_PID=""; WA_NODE_PID_SOURCE=none; WA_NODE_PID_CLAIM=""; WA_NODE_UNIT=""
+    wa_read_node_pid
+    RECORDED="$WA_NODE_PID"
+  fi
   if [ -n "$LISTENER" ] && [ "$LISTENER" = "$RECORDED" ]; then
+    # THE NEW BUILD ANSWERED: the end of the seconds the result line counts (scripts/lib/update-times.sh).
+    wa_update_times_healthy "$INSTALL_DIR"
     # Record the new binary before shipping companion files. If a companion
     # copy fails, installed.txt must still name the binary actually serving.
     record_install || { say "node upgraded, but installed.txt could not be recorded"; exit 3; }
@@ -1307,7 +1621,10 @@ if [ "$STARTED" = "1" ] && [ "$UI_OK" = "1" ] && wait_health; then
         && cmp -s "$0" "$INSTALL_DIR/scripts/upgrade.sh" \
         || { rm -f "$INSTALL_DIR/scripts/upgrade.sh.new.$$"; say "node upgraded, but could not ship upgrade.sh"; exit 3; }
     fi
-    for skill_source in "$SOURCE_ROOT"/skills/*; do
+    # THE SKILLS ARE SHIPPED BY THE PARTS STEP WHEN THIS RUN HAS A PARTS TREE (they are declared, config scope):
+    # that is what lets a skill the operator edited be kept beside itself before it is replaced. Without parts, the
+    # program-only run still copies them here, as it always did.
+    [ -n "$UPGRADE_PARTS_DIR" ] || for skill_source in "$SOURCE_ROOT"/skills/*; do
       skill="${skill_source##*/}"
       if [ -n "$SOURCE_ROOT" ] && [ -f "$skill_source/SKILL.md" ]; then
         mkdir -p "$HOME_DIR/skills/$skill"
@@ -1315,6 +1632,9 @@ if [ "$STARTED" = "1" ] && [ "$UI_OK" = "1" ] && wait_health; then
           || { say "node upgraded, but could not ship $skill skill and its helpers"; exit 3; }
       fi
     done
+    # THE PARTS OF THIS COMMIT, after the swap and before the final record: the scripts, the UI, the skills and the
+    # manifest that makes installed.txt true of every one of them (mission an-install-is-one-commit).
+    install_parts || exit 3
     record_install || { say "node upgraded, but final installed.txt could not be recorded"; exit 3; }
     phase upgrading verifying
     say "upgraded and recorded: $(health)"
@@ -1356,7 +1676,7 @@ if [ -n "$MANAGED_UNIT" ]; then
     done
     FAILED_PID="$(pid_on_port)"
     [ -n "$FAILED_PID" ] && kill "$FAILED_PID" 2>/dev/null
-    if BACK="$(wait_new_listener "${FAILED_PID:-none}")"; then printf '%s\n' "$BACK" > "$INSTALL_DIR/serve.pid"; say "rolled back: $(health)"
+    if BACK="$(wait_new_listener "${FAILED_PID:-none}")"; then record_node_pid "$BACK"; say "rolled back: $(health)"
     else say "the previous binary did not come up either - see systemctl status $MANAGED_UNIT"; fi
   else
     say "no backup to roll back to"

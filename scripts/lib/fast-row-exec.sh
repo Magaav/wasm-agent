@@ -53,6 +53,25 @@ wa_fast_row_exec() { # <seconds> <label> <binary> <db> [-- <env-argument>...]
   wa_fast_watchdog "$seconds" "$label" -- env "$@" "$bin" --db "$db"
 }
 
+# WHAT A ROW MUST NOT INHERIT: ONE LIST, FOR EVERY KIND OF ROW (mission prove-environment-sees-what-health-sees,
+# 02/12). This is the allow-list the Lua rows have had since the node-ops round, moved out of lua_run so the
+# contract-check rows can have the same one - they had nothing, and inherited the CALLER's session whole.
+#
+# MEASURED on 73f94e74 (the release-cuts prove, .git/wa-landing-queue/prove-...-9d7227a8ad9a.log against
+# ~/.wasm-agent/main-health/fast-73f94e74ea7d.log): a prove is run by scripts/landing-queue.mjs from an
+# orchestrator turn, so its process carries WASM_AGENT_IN_TURN=1, WASM_AGENT_PROVENANCE=orchestrator, the TURN's
+# WASM_AGENT_DB and WA_MESH=1; main-health is run by factory/health-loop.sh from a supervisor and carries none of
+# them. Fourteen rows were red in the prove and green in health on the same commit for that reason alone
+# (measured again by hand: the same four rows, same tree, same binary, only the environment changed -
+# mission-verb and wct-query flipped; see scripts/test-prove-environment.sh).
+#
+# A row that tests one of these variables sets it itself, which is the whole point of an allow-list: the runner
+# hands over what the runner owns (its Lua root, its home, its scratch roots) and nothing else.
+wa_row_unset_flags() { # -> "-u NAME" per line: every WASM_AGENT_*/WA_MESH* this process carries, except the runner's
+  env | sed -n 's/^\(WASM_AGENT_[A-Za-z0-9_]*\)=.*/\1/p; s/^\(WA_MESH[A-Za-z0-9_]*\)=.*/\1/p' |
+    grep -vx -e WASM_AGENT_LUA_ROOT -e WASM_AGENT_HOME -e WASM_AGENT_RENDEZVOUS -e WASM_AGENT_RELAY -e WASM_AGENT_MANAGED
+}
+
 # One definition of "run this test hermetically", used by the parallel batch AND by the serial retry,
 # so the retry measures exactly what the first attempt measured. WA_COMPONENTS_DIR is inside the row's own
 # home (see "the components the Lua rows need" above): a component the test installs lands there, and a
@@ -108,9 +127,7 @@ lua_run() { # <script> <home>
   # goes, except the five the runner itself sets for the row - a short list a reader can check against
   # what the row needs, instead of a list of the leaks somebody happened to notice.
   cleared_flags=()
-  while IFS= read -r entry; do cleared_flags+=(-u "$entry"); done < <(
-    env | sed -n 's/^\(WASM_AGENT_[A-Za-z0-9_]*\)=.*/\1/p; s/^\(WA_MESH[A-Za-z0-9_]*\)=.*/\1/p' |
-      grep -vx -e WASM_AGENT_LUA_ROOT -e WASM_AGENT_HOME -e WASM_AGENT_RENDEZVOUS -e WASM_AGENT_RELAY -e WASM_AGENT_MANAGED)
+  while IFS= read -r entry; do [ -n "$entry" ] && cleared_flags+=(-u "$entry"); done < <(wa_row_unset_flags)
   # The names removed travel to the row as WA_FAST_CLEARED, so the contract is checked from inside the
   # node (scripts/test-fast-row-environment.lua) rather than trusted here.
   # An EMPTY array is empty, never one empty word: '${arr[@]:-}' expands its default when the array is
@@ -132,6 +149,32 @@ lua_run() { # <script> <home>
   # empty list for the very variables it exists to report). Every value in the table must be final at the
   # moment it is written; the order is the guarantee.
   base=$(basename "$1")
+  # A ROW'S SCRATCH ROOT IS ITS OWN (measured 02/12, mission three-flakies-at-the-source). WA_TEST_ROOT was ONE
+  # directory for every row of the run, and a row that treats the root it was handed as its own scratch deletes
+  # the scratch of every row running beside it. The victims of that never fail on their own line: nodes-probe-real
+  # answered "lua/core/memory.lua:440: disk I/O error" from a ledger whose directory was gone,
+  # nodes-probe-not-attached lost its stub between cp and node, mission-amend answered ENOENT from mkdtemp on the
+  # root itself. Created here, under the run's root, so no row can reach another's however it cleans up.
+  local row_root='' root_why=''
+  # NEVER A STALE ONE: run_lua reads ROW_SCRATCH_ROOT on a failed row, so the fail-closed return below must not leave
+  # the PREVIOUS row's root there to be named as this row's evidence.
+  ROW_SCRATCH_ROOT=''
+  mkdir -p "$FAST_WORK/rows" 2>/dev/null || root_why="cannot make the run's rows directory"
+  if [ -z "$root_why" ]; then
+    row_root=$(mktemp -d "$FAST_WORK/rows/$base.XXXXXX" 2>/dev/null) || { row_root=''; root_why='mktemp answered nothing'; }
+  fi
+  # IT FAILS CLOSED (planner amendment 2026-12-02T14:55:12Z): there is NO fallback to the shared root. Handing a row
+  # the root the whole run shares is the defect this runner owns - the eight rows that deleted a sibling's scratch
+  # were given exactly that - so a row whose own directory cannot be made is NOT RUN. It says so in the machine's
+  # own words: `mkdir -p ... -> nil` is wa_environment_reason's signature (scripts/lib/fast-environment.sh), so the
+  # row is recorded as the machine, retried once serially, and never as a verdict about the code.
+  if [ -n "$root_why" ]; then
+    printf 'the row was not run: mkdir -p %s -> nil (%s), and a row is never given the root the whole run shares\n' \
+      "$FAST_WORK/rows/$base.XXXXXX" "$root_why"
+    return 1
+  fi
+  # The caller (run_lua) reads this to keep a FAILED row's root as evidence; a passing row's root is removed below.
+  ROW_SCRATCH_ROOT=$row_root
   env_file=$(native "$FAST_WORK/env/$base.env")
   mkdir -p "$FAST_WORK/env" 2>/dev/null || true
   {
@@ -150,6 +193,7 @@ lua_run() { # <script> <home>
     # node it is already inside (`scripts/test-release-sign.lua` asks it to verify the same six releases the
     # shell verifier is judged by). Native path, like every other path handed to a row.
     printf 'WA_FAST_BIN=%s\n' "$FAST_BIN"
+    printf 'WA_TEST_ROOT=%s\n' "$row_root"
   } > "$env_file" 2>/dev/null || true
   # The row: the watchdog outermost (it owns the process group), env second (it builds the row's
   # environment), the binary last. MEASURED 19/11: this ended in 'env ... wa_fast_watchdog ...', and env
@@ -161,5 +205,17 @@ lua_run() { # <script> <home>
     WASM_AGENT_LUA_ROOT="$FAST_ROOT" WASM_AGENT_HOME="$home_native" \
     WA_COMPONENTS_DIR="$components" WA_FAST_COMPONENT_SOURCE="$FAST_COMPONENT_SOURCE" \
     WA_FAST_ROW_ENV="$env_file" WA_FAST_CLEARED="$WA_FAST_CLEARED" WA_FAST_BIN="$FAST_BIN" \
+    WA_TEST_ROOT="$row_root" \
     WASM_AGENT_RENDEZVOUS= WASM_AGENT_RELAY= WASM_AGENT_MANAGED=0 WA_SCRIPT="$1"
+  local rc=$?
+  # THE ROW'S OWN ROOT IS REMOVED WHEN THE ROW ENDS (planner amendment 2026-12-02T14:55:12Z), pass or fail: it is
+  # this row's alone, nobody else reads it, and 465 of them per run have no reason to wait for the run's cleanup. A
+  # FAILED row's root is kept as EVIDENCE and only as evidence - run_lua names it in the row's log and the keeper
+  # (wa_fast_keep_failed_logs, scripts/fast.sh) copies it out exactly as it copies any directory a row keeps for
+  # diagnosis, before the run's work dir goes.
+  if [ "$rc" = 0 ]; then
+    rm -rf "$row_root" 2>/dev/null || true
+    ROW_SCRATCH_ROOT=''
+  fi
+  return "$rc"
 }

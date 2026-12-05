@@ -124,6 +124,17 @@ a key. A stale/wrong instance refuses rather than becoming a different account/s
 The ordinary node door (`POST /login/opencode-go`) can place or replace the Go key and can
 never read one; removing a key stays on the operator page.
 
+**The proxy listener answers only its own Host and never a browser, and a `/login` door only JSON.**
+Every request on the proxy, on every route, must carry one `Host` equal to `127.0.0.1`, `localhost` or `[::1]` with the
+proxy port; any other is refused `403 vault_door_host` before its body is read. A deployment that reaches
+the proxy by another name (a container's DNS name, a published port, a LAN address) lists each exact
+`host:port` in `WA_VAULT_PROXY_HOSTS` (comma-separated). A request carrying `Origin` or `Sec-Fetch-Site`,
+on every route, is refused `403 vault_door_browser` before its body is read or a credential is used. Then,
+before any `/login/*` door reads its body (`opencode-go`, `anthropic-api`, `anthropic/start|finish|use`,
+`mcp/<name>`), `ProxyHandler.door_check` requires `Content-Type: application/json` (else
+`415 vault_door_json_only`). The proxy's clients (wa's `host.http`, node's fetch for `/mcp/`) send JSON
+and neither browser header.
+
 The embedded form additionally uses `/api/embed/go/{prepare,save,state,cancel}` on the
 vault admin origin. All require operator authorization, exact vault identity and a typed
 public scope. Prepare durably fences a UUID operation **without the proposed key**; Save
@@ -169,6 +180,56 @@ This is not wa-vault's isolation: the agent's shell runs as the same user and *c
 The redaction is exact-value, so the value as stored never reaches a transcript or a provider; a
 transformed copy (base64, split, reversed) would not be recognised, and a command can still send
 the key wherever the command sends it. Keys that need real isolation belong behind a wa-vault route.
+
+## Connector tokens: mcp entries (`/login/mcp/<name>`, `/mcp/<name>/...`)
+
+A remote MCP connector's token lives in wa-vault, and the vault USES it; nothing reads it back
+(C2 of mission mcp-creation-is-boring; `vault/wa_vault.py`, row `scripts/test-vault-mcp-route.py`).
+
+**The door, `POST /login/mcp/<name>`** (proxy listener). Body `{value, upstream, header?, prefix?}`:
+the BARE token, the upstream it is bound to (`https://host[:port]/path`; plain http only to loopback;
+no user, query, fragment or dot segment), the header (default `Authorization`) and its prefix (default
+`"Bearer "` for Authorization, empty otherwise). A pasted value that already starts with the prefix is
+not prefixed twice.
+- It answers only to a non-browser request: `Content-Type: application/json` (else 415
+  `vault_door_json_only`), no `Origin` and no `Sec-Fetch-Site` (else 403 `vault_door_browser`), and
+  a `Host` that is this loopback listener (`127.0.0.1|localhost|[::1]:<proxy port>`, else 403
+  `vault_door_host`: DNS rebinding). A vault reached by another name refuses the door.
+- Storage: `keys/mcp-<name>.<generation>.key` (0600, temp+rename). vault.json `_mcp.<name>` keeps
+  only upstream, header, prefix, set_at and generation (+1 on every store). The store write is the
+  commit point: the new generation's file first, then the store naming it, then the old file is
+  deleted. A failed store write removes the new file and the old token keeps serving.
+- A store that changes the upstream without a new value is refused (409 `vault_rebind_needs_value`):
+  a stored token can never be moved to another host.
+- The log names the entry only.
+
+**The route, `/mcp/<name>/<path>`** (GET, POST, DELETE). The request must name the entry's generation
+in `X-Wa-Vault-Generation` (428 `vault_generation_required` without it, 409 `vault_stale_generation`
+when it differs; nothing is sent either way), so a rebind by anything that reaches the door is not
+followed by a node that did not ask for it. The vault drops the node's credential headers
+(`DROP_REQUEST`), the node's own copy of the bound header, every header carrying the placeholder
+`wa-vault-brokered` and `Accept-Encoding`; it sets `Accept-Encoding: identity` and
+`header: prefix + token` toward the bound upstream only (an empty path requests `/`), follows no
+redirect, refuses an answer that comes back compressed anyway (502 `vault_upstream_encoded`) and
+streams the rest back (SSE), with the token's bytes replaced by `[wa-vault: redacted]`. An absent
+entry is 401 `vault_credential_absent` with `error.type == "wa_vault"`, so a client tells it from
+the upstream's own 401.
+
+**Status and removal.** `GET /status` (and the admin `/api/status`) lists each entry's name, upstream
+host, set_at and generation - never a value. Removal is the operator's only:
+`DELETE /api/mcp/<name>` on the admin listener, with the admin token and `expected_generation`; under
+the store lock it removes the store entry and every key file of the entry. (The page itself has no
+button for it yet.)
+
+**Named residuals.**
+- The door is reachable by the agent's shell: it can place or replace a token of its own
+  (substitution, made visible by the generation), never read one or move a stored one.
+- The redaction matches the token's exact bytes. An upstream that echoes it ENCODED (JSON `\/`,
+  base64, percent-encoding, HTML entities) or only PART of it (`sk-abc...xyz`) is not redacted.
+- The token lives in the vault's Python heap while it is used; a string cannot be wiped.
+- The route has the door's Host check and refuses any `Origin` (403), so a DNS-rebound page cannot name
+  the public generation and read an upstream answer. It does not refuse `Sec-Fetch-*`: Node's fetch,
+  the real client, sends `Sec-Fetch-Mode: cors` (and no Origin, no Sec-Fetch-Site).
 
 ## Production prerequisites (coordinator/operator only)
 

@@ -24,6 +24,8 @@
 #   --reason TEXT  recorded in the release notes
 #   --local        a test bundle from any clean commit (not required on main); refuses --publish
 #   --check        print what would be built and published; build nothing
+#   --binaries DIR   package the node release's binaries from DIR (node-<sha12>.manifest + <bin>-<triple>-<sha12>)
+#                    instead of building them: each file is checked against the manifest, nothing is compiled
 #   --target TRIPLE  cross-build for TRIPLE with cargo-zigbuild (aarch64|x86_64-unknown-linux-musl: a static
 #                  bundle that runs on any Linux libc); the candidate is still executed - natively, or through
 #                  the host's binfmt emulation - before it is bundled. Default: this host's gnu triple, natively.
@@ -33,7 +35,7 @@ set -euo pipefail
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 INDEX="$ROOT/releases/index-linux.json"
 REPO="Magaav/wasm-agent"
-commit=; out="$ROOT/build/linux-release"; tag=; reason=; local_only=0; check=0; cross=; prebuilt=
+commit=; out="$ROOT/build/linux-release"; tag=; reason=; local_only=0; check=0; cross=; prebuilt=; binaries=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --commit)  [ "$#" -ge 2 ] || { echo 'release-linux: commit_value_required' >&2; exit 1; }; commit=$2; shift 2 ;;
@@ -44,7 +46,8 @@ while [ "$#" -gt 0 ]; do
     --check)   check=1; shift ;;
     --target)  [ "$#" -ge 2 ] || { echo 'release-linux: target_value_required' >&2; exit 1; }; cross=$2; shift 2 ;;
     --publish-bundle) [ "$#" -ge 2 ] || { echo 'release-linux: bundle_value_required' >&2; exit 1; }; prebuilt=$2; shift 2 ;;
-    -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --binaries) [ "$#" -ge 2 ] || { echo 'release-linux: binaries_value_required' >&2; exit 1; }; binaries=$2; shift 2 ;;
+    -h|--help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "release-linux: unknown_option: $1" >&2; exit 1 ;;
   esac
 done
@@ -123,6 +126,39 @@ if [ "$check" = 1 ]; then
   exit 0
 fi
 
+# ---- ONE BUILD PER ARCHITECTURE (04/12): --binaries <dir> packages the NODE RELEASE's own bytes ------------------
+# A release used to compile every binary twice per architecture - once for the node release
+# (publish-node-binaries.sh) and again here for the public channel - in cold trees: measured on v0.1.4, 327 s + ~600 s
+# of a 27 min cut. Both are now the same static musl build (measured 04/12: no speed difference against glibc on the
+# same rows), so the channel takes the node release's files instead of building them again. They are held to THIS
+# release before a byte is staged: the manifest's source_commit is this commit, it has a row for this triple, and
+# every file's sha256 is the one that row pins. Any mismatch is a refusal by name, never a fallback to a build.
+if [ -n "$binaries" ]; then
+  [ -n "$cross" ] || fail 'binaries_need_target: --binaries packages one triple; give --target TRIPLE'
+  bmanifest="$binaries/node-$short.manifest"
+  [ -f "$bmanifest" ] || fail "binaries_manifest_missing: $bmanifest (the node release of $short builds these files)"
+  [ "$(sed -n 's/^source_commit=//p' "$bmanifest" | head -1)" = "$commit" ] \
+    || fail "binaries_wrong_commit: $bmanifest names $(sed -n 's/^source_commit=//p' "$bmanifest" | head -1), not $commit"
+  bheader=$(grep '^# target ' "$bmanifest" | head -1)
+  brow=$(awk -v t="$triple" '$1 == t' "$bmanifest" | head -1)
+  [ -n "$bheader" ] && [ -n "$brow" ] || fail "binaries_no_row: $bmanifest pins nothing for $triple"
+  member_bins=""
+  for bin in wa $WA_BUNDLE_MEMBERS; do
+    file="$binaries/$bin-$triple-$short"
+    [ -f "$file" ] || fail "binaries_missing: $file"
+    want=$(awk -v h="$bheader" -v r="$brow" -v k="${bin}_sha256" 'BEGIN { n = split(h, H, " "); split(r, R, " "); for (i = 3; i <= n; i++) if (H[i] == k) { print R[i - 1]; exit } }')
+    [ -n "$want" ] || fail "binaries_unpinned: $bmanifest has no ${bin}_sha256 column for $triple"
+    [ "$(sha256sum "$file" | cut -d' ' -f1)" = "$want" ] || fail "binaries_hash_mismatch: $file is not the bytes $bmanifest pins for $triple"
+    chmod +x "$file" 2>/dev/null || true
+    case "$bin" in
+      wa) wa_bin=$file ;;
+      wa-sentinel) sentinel_bin=$file ;;
+      *) member_bins="$member_bins $bin=$file" ;;
+    esac
+    say "$(printf '%-9s' "${bin#wa-}") $file (the node release's, sha256 ${want:0:12})"
+  done
+  mkdir -p "$out"
+else
 # ---- build: the deploy's own shipping build, on this tree --------------------------------------
 . "$ROOT/scripts/lib/build-requirements.sh"
 wa_build_env
@@ -207,6 +243,8 @@ if [ -n "$workspace_members" ]; then
     say "$(printf '%-9s' "${member#wa-}") $bin"
     member_bins="$member_bins $member=$bin"
   done
+fi
+
 fi
 
 # ---- stage: exactly the shipped closure ---------------------------------------------------------

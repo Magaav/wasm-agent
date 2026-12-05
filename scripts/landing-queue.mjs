@@ -16,7 +16,9 @@
 //   node scripts/landing-queue.mjs prove --branch <name> [--worktree <dir>] [--owner <id>] [--json]
 //                                          (a worker, before it ends: merge origin/main into its branch, run the
 //                                           ship check in its own tree at low priority, record the proof or hand
-//                                           the failing rows back - lease-is-seconds, job 1)
+//                                           the failing rows back - lease-is-seconds, job 1; before any of that it
+//                                           PARSES every file the branch changes - scripts/parse-check.mjs - and
+//                                           refuses refused(does_not_parse: <file>:<line>))
 //   node scripts/landing-queue.mjs submit --branch <name> --commit <sha> [--mission <name>] [--priority]
 //                                          [--note <text>] [--json] [--repo <dir>]
 //   node scripts/landing-queue.mjs land --branch <name> [--class speed|revert|fix|feature] [--checks "<cmd>"] [--dry-run] [--no-push]
@@ -29,6 +31,12 @@
 //   node scripts/landing-queue.mjs baseline [--command "<cmd>"] [--commit <rev>] [--record <log>] [--exit-code <n>]
 //                                          [--measure] [--source <label>] [--repo <dir>] [--json]
 //   node scripts/landing-queue.mjs history [--limit <n>] [--json] [--repo <dir>]
+//   node scripts/landing-queue.mjs history --proves [--limit <n>] [--json] [--repo <dir>]
+//                                       (the proof records: one line per proof, newest first)
+//   node scripts/landing-queue.mjs seat --owner orchestrator:<uuid> --hold <s> [--heartbeat <s>] [--repo <dir>]
+//                                       (HOLD a model-free owner seat while this process runs, for --hold seconds -
+//                                        required, at most 7200: land and prove accept --owner orchestrator:<uuid> as
+//                                        `seat-process` until it ends; RENEW it by starting another before then)
 //
 // Exit codes: 0 the command's own success; 75 refused (named, terminal - a refusal is never retried
 // by itself); 76 the queue or the repository could not answer.
@@ -36,6 +44,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
 import {isBusy} from './lib/sqlite-open.mjs';
+import {parseChanged, doesNotParseLine} from './parse-check.mjs';
 import crypto from 'node:crypto';
 import {spawn, spawnSync, execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
@@ -44,12 +53,16 @@ import {
   mainWorktree, openQueue, queueDir, logRow, resolveOwner, holderOf, reclaimPass, grantNext,
   queuePosition, waitingRows, classOf, heartbeat, resolveCommit, bootId, hostName, proofOf, recordProof,
   baselineOf, recordBaseline, checkCommandKey, recoverUnpushed, writeHolder, clearHolder, gitCommonDir,
+  ORCHESTRATOR_SEAT, SEAT_BEAT_SECONDS, SEAT_HOLD_MAX, seatMalformed, claimSeat, beatSeat, endSeat,
 } from './lib/landing-queue.mjs';
 import {parseCheckLog, baselineRecord, judgeRun, describeRun} from './lib/landing-baseline.mjs';
 import {deployGate} from './lib/deploy-gate.mjs';
+import {sessionContext} from './lib/lane-guard.mjs';
 import {holdLease, releaseLease, tryLease} from './lib/sqlite-lease.mjs';
 import {takeDoorSlotSync, releaseDoorSlot} from './lib/door-slots.mjs';
 import {SHIP_CHECK, shipOutcome} from './lib/ship-select.mjs';
+import {proofRecordLine, proofRecords, parseProofLog, buildProofRecord, ownRowsNotJudged,
+  proofWindows, proofStatusLine, proofTableRows, proofTableLine, PROOF_TABLE_HEADER} from './lib/proof-records.mjs';
 
 const now = () => Math.floor(Date.now() / 1000);
 // THE QUEUE'S OWN TOOLCHAIN (30/11, #180): the per-landing publish failed cargo_missing because the caller's PATH
@@ -67,7 +80,7 @@ const say = line => console.log(`landing-queue: ${line}`);
 
 function parseArgs(argv) {
   const options = {json: false};
-  const flags = new Set(['--json', '--no-wait', '--dry-run', '--no-push', '--force', '--measure', '--code']);
+  const flags = new Set(['--json', '--no-wait', '--dry-run', '--no-push', '--force', '--measure', '--proves', '--code']);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (!arg.startsWith('--')) throw new QueueError(`unexpected argument '${arg}'`, 75, 'usage');
@@ -114,6 +127,27 @@ function startHealth({canonical, say}) {
     child.unref();
     say(`health started beside the train (pid ${child.pid}; <git dir>/wa-factory/health.log)`);
   } catch (error) { say(`health not started: ${error.message}`); }
+}
+
+// A MISSION THAT LANDS LEAVES NOTHING BEHIND (R3, Fable 03/12). Measured on avell 03/12: the session of a mission
+// that had landed (7a5d6ea2) kept a repeating wake the node fired 56 times in 22 hours - a landing never reached
+// `mission.sh clean`, the one verb that ended its sessions. Beside the train like the health run, never on it: after the
+// push and the readback, `mission.sh landed <branch>` ends the sessions of the mission whose env names this branch,
+// once the node says they are settled. Detached, so nothing here waits on it or can turn a landing into a refusal; the
+// fixtures and WA_LANDING_MISSION_END=0 skip it (a fixture's branches must never reach a real mission directory).
+function startMissionEnd({canonical, branch, say}) {
+  if (process.env.WA_LANDING_FIXTURE === '1' || process.env.WA_LANDING_MISSION_END === '0') return;
+  const script = path.join(canonical, 'scripts', 'mission.sh');
+  if (!fs.existsSync(script)) return;
+  try {
+    const dir = path.join(gitOk(canonical, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim(), 'wa-factory');
+    fs.mkdirSync(dir, {recursive: true});
+    const log = fs.openSync(path.join(dir, 'mission-end.log'), 'a');
+    const child = spawn('nice', ['-n', '19', 'bash', script, 'landed', branch], {cwd: canonical, detached: true, stdio: ['ignore', log, log]});
+    child.unref();
+    fs.closeSync(log);
+    say(`mission sessions of ${branch} are ended beside the train once settled (pid ${child.pid}; <git dir>/wa-factory/mission-end.log)`);
+  } catch (error) { say(`mission sessions of ${branch} not ended: ${error.message}`); }
 }
 
 // One line an operator reads: every target's own verdict, never an aggregate that hides one of them.
@@ -207,9 +241,16 @@ function commandStatus(options) {
     target: 30,
   };
   const workerProofs = workerProofStatus(db);
+  // A PROOF THAT DIED BETWEEN TWO LOOKS IS RECORDED BY THE NEXT LOOK (job 1): status already reclaims a dead lander's
+  // lease; this is the same rule for a prove, whose started record the next reader turns into a "died" line.
+  const itemsDir = path.join(gitOk(canonical, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim(), 'wa-factory');
+  const diedProofs = reclaimProveStarts(itemsDir);
+  const proofFile = proofRecordsFile(itemsDir);
+  const proofs = proofWindows(proofRecords(readFileText(proofFile)), now());
   const state = {
     lease_seconds: leaseSeconds,
     worker_proofs: workerProofs,
+    proofs,
     canonical,
     queue_dir: dir,
     holder: holder && {
@@ -256,6 +297,13 @@ function commandStatus(options) {
   {
     const w = workerProofs;
     lines.push(`worker proofs (24 h): ${w.proven} proven, ${w.rounds} red round(s), rounds ${w.max} per branch; needs a human: ${w.needs_human.length}${w.needs_human.length ? ` (${w.needs_human.slice(0, 5).join(', ')}) - RED` : ''}`);
+  }
+  {
+    // ONE LINE PER PROOF, AGGREGATED (job 2): the last 24 h against the 24 h before, from the proof records
+    // themselves (never from a memory of them). "landing-queue history --proves --limit N" is the same rows in long form.
+    for (const died of diedProofs) lines.push(`proof died without an end record: ${died.branch || 'unknown'} at ${String(died.sha).slice(0, 12) || 'no tree'} (${died.why}) - recorded`);
+    lines.push(proofStatusLine(proofs));
+    if (!proofs.current.proofs && !proofs.previous.proofs) lines.push(`proof records: none in 48 h (they are written at ${proofFile})`);
   }
   {
     const riders = db.prepare("SELECT id, branch, train FROM queue WHERE state='riding' ORDER BY id").all();
@@ -342,11 +390,21 @@ async function commandAcquire(options) {
 // compares the blobs of the code it loaded with origin/main's, and when they differ it re-executes from a SNAPSHOT of
 // origin/main's queue code (never the canonical working tree, which can hold a holder's unpushed candidate), keeping
 // its row (--resume-row: same id, same place).
-const QUEUE_CODE = ['scripts/landing-queue.mjs', 'scripts/lib/landing-queue.mjs', 'scripts/lib/sqlite-lease.mjs',
+// parse-check.mjs is IMPORTED by prove (the worker's parse gate): a snapshot of the queue's code without it could not
+// start, and a change to it is a change to the queue's rules - the same reason door-slots.mjs is listed here.
+const QUEUE_CODE = ['scripts/landing-queue.mjs', 'scripts/parse-check.mjs', 'scripts/lib/landing-queue.mjs', 'scripts/lib/sqlite-lease.mjs',
   'scripts/lib/ship-select.mjs', 'scripts/lib/deploy-gate.mjs', 'scripts/lib/landing-baseline.mjs',
   // door-slots.mjs is the door proof's code (imported): a snapshot without it could not start, and a change to it is
   // a change to the queue's rules (caught by test-landing-queue's re-exec row, 01/12).
-  'scripts/lib/door-slots.mjs'];
+  'scripts/lib/door-slots.mjs',
+  // proof-records.mjs is IMPORTED by this file (the queue judges the proof record's windows and rows), so a snapshot
+  // without it cannot start: measured 02/12 in stack-3b, the re-exec case of the lane row died with MODULE_NOT_FOUND
+  // proof-records.mjs. A change to it is a change to the queue's rules, exactly as door-slots.mjs and parse-check.mjs.
+  'scripts/lib/proof-records.mjs',
+  // lane-guard.mjs is IMPORTED by this file (the session guard land/reconcile refuse with, moved here 04/12 so
+  // scripts/lane-owner.mjs shares it): a snapshot without it could not start, and a change to it is a change to the
+  // queue's rules (test-landing-queue-lane's re-exec row, 04/12).
+  'scripts/lib/lane-guard.mjs'];
 // sqlite-open.mjs is imported by the queue's code: a snapshot without it could not start (re-exec would die).
 const QUEUE_CODE_EXTRA = ['scripts/gate-lane.mjs', 'scripts/queue.mjs', 'scripts/lib/sqlite-open.mjs', 'scripts/no-progress-watchdog.sh'];
 const SELF_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -1036,24 +1094,24 @@ function captureCommand({cwd, command, log, env = process.env, echo = true, time
   });
 }
 
-// The same host binary the rest of this machine uses, handed to a pristine tree as WA_BIN only when it
-// cannot be found on PATH: a fresh `git worktree` has no `rust/target`, so a baseline run there would
-// otherwise answer "no wa binary" and be recorded as a tree with no checks at all. PATH wins when it
-// has one, because that is the binary `scripts/fast.sh` itself would pick, and a baseline measured with
-// a different build than the candidate is not a comparison.
+// THE BINARY IS THE RUNNER'S TO RESOLVE, AND IT IS NEVER HANDED ONE FROM ANOTHER COMMIT (mission
+// prove-environment-sees-what-health-sees, 02/12). This used to pick a WA_BIN for a tree whose PATH had no
+// `wa`: the canonical checkout's release binary, else ~/.local/bin/wa. MEASURED on 73f94e74, the release-cuts
+// prove: the queue's own process runs from an orchestrator turn (PATH=/usr/local/bin:/usr/bin, no `wa`), so
+// this function set WA_BIN=/home/victor/.local/bin/wa - a build of 81611d2a, an OLDER commit whose version line
+// says v0.1.3 while the tree says v0.1.4 - and every row of that prove was graded by it. scripts/fast.sh
+// honours an explicit WA_BIN as the caller's choice (scripts/lib/fast-binary.sh), so the whole run was about
+// bytes main did not have: pin-label and build-info were red "on main" in the prove and green in main-health,
+// which grades with a binary of the tip's own compiled inputs.
+//
+// So the environment here is the caller's and nothing more: scripts/fast.sh resolves (and, when it must,
+// builds) the tree's own binary exactly as main-health does, and it refuses BY NAME when it cannot - which is
+// an honest "could not run" (the queue's environment verdict), never a verdict taken with another commit's
+// node. The parameter stays because every call site passes the tree it is about, and a reader of those lines
+// should be able to see which tree a run is for.
 function checksEnvironment(canonical, extra = {}) {
-  const env = {...process.env, ...extra};
-  if (env.WA_BIN) return env;
-  const dirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
-  const onPath = dirs.flatMap(dir => [path.join(dir, 'wa.exe'), path.join(dir, 'wa')])
-    .find(candidate => { try { return fs.statSync(candidate).isFile(); } catch { return false; } });
-  if (onPath) return env;
-  for (const candidate of [path.join(canonical, 'rust', 'target', 'release', 'wa.exe'),
-    path.join(canonical, 'rust', 'target', 'release', 'wa'),
-    path.join(os.homedir(), '.local', 'bin', 'wa')]) {
-    if (fs.existsSync(candidate)) { env.WA_BIN = candidate; break; }
-  }
-  return env;
+  void canonical;
+  return {...process.env, ...extra};
 }
 
 function judgedRun(captured, what) {
@@ -1264,47 +1322,9 @@ async function recheckNewFailures({id, canonical, upstream, baseDigest, command,
 // And the lane must HOLD ITS TOKEN: `<home>/.wasm-agent/lane/land.token`, a regular file, mode 0600 or stricter, 32
 // characters or more. The path is NOT readable from an environment variable (an override is a bypass) and no flag or
 // variable skips any of this. `--dry-run` stays open to everyone: it merges and pushes nothing.
-const LANE_MARKERS = ['WASM_AGENT_SESSION_ID', 'WA_SESSION_ID', 'WA_SESSION', 'WA_MISSION'];
-
 function laneTokenPath() {
   const home = process.env.WASM_AGENT_HOME || process.env.HOME || '';
   return path.join(home, '.wasm-agent', 'lane', 'land.token');
-}
-
-/// The worker/session fact, named, or null. `opts.env`/`opts.ppidWalk` are the row's seam: a test cannot manufacture a
-/// `wa chat` ancestor, and refusing to test the rule because of that is how a guard rots.
-function sessionContext(opts = {}) {
-  const env = opts.env || process.env;
-  for (const marker of LANE_MARKERS) {
-    const value = env[marker];
-    if (typeof value === 'string' && value.trim() !== '') return `${marker} is set`;
-  }
-  if (String(env.WASM_AGENT_IN_TURN || '') === '1') return 'WASM_AGENT_IN_TURN=1';
-  const ancestor = (opts.ppidWalk || waAncestor)();
-  return ancestor ? `this process runs under ${ancestor}` : null;
-}
-
-/// Is an ancestor of this process a `wa` CLI? The rule is scripts/lib/turn-guard.sh's: the first token that is not an
-/// option is the subcommand, and `serve` is the node - everything else is a session (chat, run, call, ...).
-function waAncestor(startPid = process.pid) {
-  let pid = startPid;
-  for (let hops = 0; hops < 40 && pid > 1; hops++) {
-    let status;
-    try { status = fs.readFileSync(`/proc/${pid}/stat`, 'utf8'); } catch { return null; }
-    const rest = status.slice(status.lastIndexOf(')') + 2).split(' ');
-    const ppid = Number(rest[1]);
-    if (!Number.isFinite(ppid) || ppid <= 1) return null;
-    let cmdline = '';
-    try { cmdline = fs.readFileSync(`/proc/${ppid}/cmdline`, 'utf8').split('\0').filter(Boolean).join(' '); } catch { return null; }
-    const argv = cmdline.split(' ').filter(Boolean);
-    const base = path.basename(argv[0] || '');
-    if (base === 'wa' || base === 'wa.exe') {
-      const subcommand = argv.slice(1).find(arg => !arg.startsWith('-')) || '';
-      return subcommand === 'serve' ? null : `wa ${subcommand}`.trim();
-    }
-    pid = ppid;
-  }
-  return null;
 }
 
 /// Why `land`/`reconcile` may not run here, or null. `extra` is the row's seam (env, ppidWalk, token, canonical).
@@ -1518,15 +1538,29 @@ async function offLeaseProof(options, {canonical, dir, db, owner, plan: doorPlan
     if (!forced && !alone && !planLine.startsWith('plan full')) { say(`off the lease: ${options.branch} ${planLine || 'has no plan'} - it runs on the lease`); return {action: 'narrow', plan: planLine}; }
     say(`off the lease: ${options.branch}@${tip.slice(0, 12)} ${forced ? 'ran past the holder bound on the lease' : alone ? 'touches the landing path (it rides alone, so it arrives proven)' : 'reaches the WHOLE suite'}; running it on ${merged.slice(0, 12)} (origin/main ${base.slice(0, 12)} + the branch) in ${tree}, before it queues`);
     const started = Date.now();
+    const startedAt = now();
     const log = path.join(dir, `offlease-${tip.slice(0, 12)}.log`);
-    const captured = await captureCommand({cwd: tree, command: LOW_CMD(SHIP_CHECK), env, log});
+    // THE RUN'S OWN ARTIFACTS, KEPT (mission every-proof-leaves-a-record, job 1): the phase seconds and the result file
+    // are what make the difference between the checks' seconds and the Lua rows', and ship-check deletes its own.
+    const phasesFile = path.join(dir, `offlease-phases-${tip.slice(0, 12)}.json`);
+    const resultFile = path.join(dir, `offlease-result-${tip.slice(0, 12)}.json`);
+    fs.rmSync(phasesFile, {force: true});
+    fs.rmSync(resultFile, {force: true});
+    const captured = await captureCommand({cwd: tree, command: LOW_CMD(SHIP_CHECK), log,
+      env: {...env, WA_SHIP_PHASES: phasesFile, WA_SHIP_RESULT: resultFile}});
     const took = Math.round((Date.now() - started) / 1000);
+    // ONE LINE PER PROOF, ANY END (job 1): the off-lease proof is a proof, and it says so where the other ones do.
+    const proofOf = fields => ({mission: '', branch: options.branch, sha: merged, base, diff_base: prior, started_at: startedAt,
+      ended_at: now(), logFacts: parseProofLog(readFileText(log)), phases: readFileJson(phasesFile),
+      result: readFileJson(resultFile), log, ...fields});
     // A proof is for the tree that was checked: one that no longer reads back as the merge is unknown, not green.
     if (captured.code === 0 && !pinned()) {
       say(`off the lease: green, but the tree no longer reads back as ${merged.slice(0, 12)} - unknown, no proof recorded; the landing runs its own checks`);
+      finishProof(items, proofOf({verdict: 'died', why: 'the tree no longer reads back as ' + merged.slice(0, 12) + ' after the run'}));
       return {action: 'unknown', why: 'tree moved under the run'};
     }
     if (captured.code === 0) {
+      finishProof(items, proofOf({verdict: 'green'}));
       const digestRetest = treeDigest(canonical, merged).retest;
       recordProof(db, {digest: digestRetest, tree: merged, by: owner.id, command: SHIP_CHECK, log: `offlease ${log}; exit 0 in ${took}s`});
       logRow(db, 0, 'offlease-proven', JSON.stringify({branch: options.branch, tip, merged, digest: digestRetest, seconds: took, forced}));
@@ -1534,9 +1568,11 @@ async function offLeaseProof(options, {canonical, dir, db, owner, plan: doorPlan
       return {action: 'proven', merged, seconds: took};
     }
     if (captured.code === 1) {
+      finishProof(items, proofOf({verdict: 'red'}));
       logRow(db, 0, 'offlease-refused', JSON.stringify({branch: options.branch, tip, merged, exit: 1, seconds: took, log}));
       throw new QueueError(`checks_failed: off the lease, ${SHIP_CHECK} on ${merged.slice(0, 12)} (origin/main ${base.slice(0, 12)} + ${options.branch}) found a failure this branch adds (${took}s). Nothing was queued, merged or pushed. Log ${log}`, 75, 'checks_failed');
     }
+    finishProof(items, proofOf({verdict: 'died', why: SHIP_CHECK + ' exited ' + captured.code + ': the machine, not the code'}));
     say(`off the lease: ${SHIP_CHECK} exited ${captured.code} (the machine, not the code); the landing runs its own checks`);
     return {action: 'unknown', code: captured.code};
   } finally { releaseLease(slot.lease); }
@@ -1548,6 +1584,11 @@ async function offLeaseProof(options, {canonical, dir, db, owner, plan: doorPlan
 // merged tree's checks ran ON the lease - and two refusals held it 1463 s and 906 s with nothing landed. The lease is
 // one resource for the whole node; a suite on it is the queue. So the proof moves to the tree that is being proved:
 // a worker's own worktree, before the worker ends.
+//
+// EVERY PROOF WRITES ONE LINE WHEN IT ENDS - green, red or died (mission every-proof-leaves-a-record, 02/12), in
+// <git dir>/wa-factory/items.tsv (kind "proof"; scripts/lib/proof-records.mjs): its clock, its seconds, the tree and
+// base, what was selected of what exists, the seconds of checks and of Lua rows, the names, the phase seconds, the
+// slot and the load - and status sums the last 24 h against the 24 h before.
 //
 // `prove` is the deterministic step (job 1) - never the model's sentence:
 //   a. merge origin/main into the branch, in the worker's tree; a conflict is named with its paths, aborted, and goes
@@ -1648,6 +1689,128 @@ function recordProveRound(db, row) {
   return workerProofStatus(db).branches.find(entry => entry.branch === row.branch)?.rounds || 1;
 }
 
+// ---- one line per proof (mission every-proof-leaves-a-record, 02/12) --------------------------------------------
+//
+// WHERE: <git dir>/wa-factory/items.tsv, the file scripts/ship-check.sh and scripts/fast.sh already append what a
+// run did to - a new KIND of line there ("proof"), never a second store. WA_PROOF_RECORDS names another path (a
+// node whose items live elsewhere, or a caller that wants the write to fail on purpose).
+const proofRecordsFile = items => process.env.WA_PROOF_RECORDS || path.join(items, 'items.tsv');
+
+// A FAILURE TO WRITE THE RECORD NEVER CHANGES THE VERDICT (job 1): one stderr line, by name, and the proof ends
+// with the verdict and the exit code it earned.
+function writeProofRecord(items, record) {
+  const file = proofRecordsFile(items);
+  try {
+    fs.mkdirSync(path.dirname(file), {recursive: true});
+    fs.appendFileSync(file, proofRecordLine(record), 'utf8');
+    return true;
+  } catch (error) {
+    console.error('landing-queue: proof record NOT written (' + file + '): ' + error.message
+      + " - the proof's verdict (" + record.verdict + ') and its exit code are unchanged');
+    return false;
+  }
+}
+
+const readFileText = file => { try { return fs.readFileSync(file, 'utf8'); } catch { return ''; } };
+const readFileJson = file => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } };
+
+// THE BRANCH'S OWN ROWS: every Lua row scripts/required-rows.sh gives for the branch's own diff (the same map the plan
+// used, asked again), plus every changed path that is itself a row, PLUS the checks this diff reaches (Fable 02/12
+// 12:22Z: "a check is a row too" - prove-environment's own check-prove-environment is exactly that case). A row in
+// this set was added or touched by this branch, so Fable's rule applies to it - and to nothing else.
+function ownRowsOf(tree, diffBase) {
+  const base = diffBase || 'origin/main';
+  const changed = String(gitOk(tree, ['diff', '--name-only', base]) || '').trim().split('\n').filter(Boolean);
+  const own = new Set(changed.filter(file => /^scripts\/test-[^/]*\.lua$/.test(file)));
+  const asked = spawnSync('bash', ['scripts/required-rows.sh', base], {cwd: tree, encoding: 'utf8', timeout: 180000});
+  for (const line of String(asked.stdout || '').split('\n')) {
+    const name = line.trim();
+    if (!name || name.startsWith('#') || name === '*') continue;
+    own.add(name);
+  }
+  return {rows: [...own], checks: ownChecksOf(tree, changed), changed: changed.length, asked: asked.status === 0,
+    why: String(asked.stderr || '').split('\n')[0] || ''};
+}
+
+// WHICH CHECKS THIS DIFF REACHES. The check map owns that answer (wa_fast_checks_for, scripts/lib/fast-rows.sh) and it
+// is asked in the tree being proved, not copied here. A CORE check is not this diff's (it is a contract over the whole
+// tree and no path maps to it), so the map's own "core:" why is left out. A tree too old for the map - or a fixture
+// with no scripts/fast.sh - falls back to the plain half of it: a check whose own script the diff changes.
+function ownChecksOf(tree, changed) {
+  const names = new Set();
+  if (!changed.length) return [...names];
+  const asked = spawnSync('bash', ['-c', '. scripts/lib/fast-rows.sh 2>/dev/null; type -t wa_fast_checks_for >/dev/null && wa_fast_checks_for "$@"',
+    'wa-own-checks', ...changed], {cwd: tree, encoding: 'utf8', timeout: 180000});
+  for (const line of String(asked.stdout || '').split('\n')) {
+    const [kind, name, why = ''] = line.split('\t');
+    if (kind !== 'run' || !name || why.startsWith('core:')) continue;
+    names.add(name);
+  }
+  if (names.size) return [...names];
+  const runner = readFileText(path.join(tree, 'scripts', 'fast.sh'));
+  const diff = new Set(changed);
+  for (const line of runner.split('\n')) {
+    const m = /^\s*check\s+(\S+)\s+(?:bash|node)\s+(\S+)/.exec(line);
+    if (m && diff.has(m[2])) names.add(m[1]);
+  }
+  return [...names];
+}
+
+// WHO WAS JUDGED ALONE (Fable 02/12 12:22Z): a "flaky" name that PASSED when it was re-run alone on THIS tree was
+// judged (green, alone) and must not block a proof; one that did not pass, or did not run, was judged by nobody. That
+// alone result exists in one place - scripts/ship-check.sh's items.tsv line "mixed on confirmation (here2 <state>,
+// main2 <state>)" - and it is read back for OUR tree (the line names the short HEAD it was measured on). A name with
+// no line at all is NOT judged: unknown is never yes.
+function flakyAloneJudged(items, head, since) {
+  const judged = new Map();
+  const head12 = String(head || '').slice(0, 12);
+  for (const line of readFileText(path.join(items, 'items.tsv')).split('\n')) {
+    const fields = line.split('\t');
+    if (fields.length < 4 || fields[1] !== 'flaky') continue;
+    if (Number(fields[0]) < Number(since || 0)) continue;
+    const measured = String(fields[4] || '');
+    if (head12 && measured && !(measured.startsWith(head12) || head12.startsWith(measured))) continue;
+    judged.set(fields[2], /here2 green/.test(fields[3]));
+  }
+  return judged;
+}
+
+// THE ONE LINE, WRITTEN WHEN A PROOF ENDS - ANY END. Returns the record so a caller can print it or a row can read it.
+function finishProof(items, fields) {
+  const record = buildProofRecord(fields);
+  writeProofRecord(items, record);
+  return record;
+}
+
+// A PROOF THAT NOBODY SAW END (job 1, "died"): the slot file IS the proof's started record - branch, tree, base,
+// pid, slot, load, started. A reader that finds one whose pid is gone writes the record the killed prover could
+// not, with what that file proves and no more, and clears it. It takes no lease, merges nothing and runs nothing.
+function reclaimProveStarts(items) {
+  const died = [];
+  let names = [];
+  try { names = fs.readdirSync(proveSlotDir(items)).filter(name => /^slot-\d+\.json$/.test(name)); } catch { return died; }
+  for (const name of names) {
+    const file = path.join(proveSlotDir(items), name);
+    const fact = readFileJson(file);
+    if (!fact) continue;
+    const pid = Number(fact.pid || 0);
+    if (!pid) continue;
+    let alive = true;
+    try { process.kill(pid, 0); } catch { alive = false; }
+    if (alive) continue;
+    // THE SLOT MAY HAVE BEEN TAKEN AGAIN between the read and the unlink: only the same holder's file is cleared.
+    const again = readFileJson(file);
+    if (!again || Number(again.pid) !== pid || Number(again.since) !== Number(fact.since)) continue;
+    const record = finishProof(items, {mission: fact.mission || '', branch: fact.branch || '', sha: fact.tree || '',
+      base: fact.base || '', started_at: Number(fact.started || fact.since) || 0, ended_at: now(), verdict: 'died',
+      why: 'no end record: pid ' + pid + ' is gone', slot: Number(fact.slot) || null,
+      load: fact.load === undefined ? null : fact.load, retest: Boolean(fact.retest), retest_from: fact.retest_from || ''});
+    try { fs.rmSync(file, {force: true}); } catch {}
+    died.push(record);
+  }
+  return died;
+}
+
 const proveSlug = branch => String(branch).replace(/[^a-z0-9]+/gi, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'branch';
 
 // THE REPOSITORY'S OWN IDENTITY (amendment 2, 01/12 18:41Z): the merge the worker makes reaches main, so it is
@@ -1711,6 +1874,17 @@ function releaseProveSlot(slot) {
   releaseLease(slot.lease);
 }
 
+// THE STARTED RECORD GROWS AS THE PROOF LEARNS (job 1): the slot file already holds the holder's pid, so it is the
+// one place a later reader can find a proof that never ended. The merge, the tree and the base are added the moment
+// they are known - a killed prove still says what it was proving.
+function noteProveSlot(slot, facts) {
+  if (!slot) return;
+  const file = proveSlotFile(slot.items, slot.slot);
+  const current = readFileJson(file);
+  if (!current || Number(current.pid) !== process.pid) return;
+  try { fs.writeFileSync(file, JSON.stringify({...current, ...facts})); } catch { /* the record survives without it */ }
+}
+
 async function commandProve(options) {
   if (!options.branch) throw new QueueError('prove needs --branch <name> (the branch your worktree holds)', 75, 'usage');
   const {repo, canonical, dir, db} = open(options);
@@ -1738,6 +1912,38 @@ async function commandProve(options) {
     throw new QueueError('prove_dirty: ' + worktree.path + ' has ' + files.length + ' uncommitted change(s): ' + files.slice(0, 6).join(', ') + (files.length > 6 ? ', ...' : '')
       + '. Commit them first: a proof records the tree sha it ran on, and a dirty tree has none.', 75, 'prove_dirty');
   }
+  // A FILE THAT DOES NOT PARSE IS REFUSED IN SECONDS, BEFORE ANYTHING IS QUEUED (mission prove-request-parses-first,
+  // Fable 02/12 16:10Z): a "\n" escape that had become a real newline in lua/core/services_cli.lua:282 reached a
+  // 15-minute proof, and nothing between that commit and the proof had parsed a single file of the branch (stack-2,
+  // 16:05Z). scripts/parse-check.mjs is the ONE owner of "does this parse" - one list of parsers, each file read from
+  // the BRANCH'S COMMIT and not from a worktree - and it is asked here, before a prove slot is taken, before
+  // origin/main is merged and before any ship check runs. A failure answers refused(does_not_parse: <file>:<line>).
+  const parsed = parseChanged({repo: canonical, base: 'origin/main', ref: branch});
+  if (parsed.base_unknown) {
+    throw new QueueError('prove_base_unknown: origin/main does not resolve in ' + canonical + '; nothing was proven', 75, 'prove_base_unknown');
+  }
+  if (!parsed.ok) {
+    const refusedLine = parsed.failures.length
+      ? doesNotParseLine(parsed)
+      : 'refused(no_parser: ' + (parsed.unavailable[0] ? parsed.unavailable[0].file : 'a changed file') + ')';
+    const named = parsed.failures.map(f => '\n  ' + f.file + ':' + f.line + ' (' + f.parser + ': ' + f.detail + ')').join('')
+      + parsed.unavailable.map(u => '\n  ' + u.file + ': nothing on this node parses ' + u.language + ', so it was not judged').join('');
+    throw new QueueError(refusedLine + named
+      + '\n  ' + parsed.checked.length + ' added or modified file(s) of origin/main...' + branch
+      + ' were read from the commit and judged' + (parsed.parsers.length ? ' with ' + parsed.parsers.join(', ') : '')
+      + ' in ' + parsed.seconds + ' s.'
+      + (parsed.failures.length
+        ? '\n  Is it a fixture that must not parse (an invalid .json a reader must refuse, a .lua a repair path must find)?'
+          + ' Then it belongs in NOT_SOURCE in scripts/parse-check.mjs, by name and with its reason: the gate skips a listed file'
+          + ' and says so. That list is the only exemption - there is no env switch.'
+        : '')
+      + '\n  Nothing was merged, proven, enqueued or pushed: fix the file, commit it, and prove again.',
+      75, parsed.failures.length ? 'does_not_parse' : 'parse_check_no_parser');
+  }
+  if (!options.json) {
+    say('prove ' + branch + ': ' + parsed.checked.length + ' added or modified file(s) of origin/main...' + branch + ' parse'
+      + (parsed.parsers.length ? ' (' + parsed.parsers.join(', ') + ')' : '') + ' in ' + parsed.seconds + ' s');
+  }
   if (!fs.existsSync(path.join(worktree.path, 'scripts', 'ship-check.sh'))) {
     throw new QueueError('prove_no_ship_check: ' + worktree.path + ' has no scripts/ship-check.sh, so this tree has no plan to run. Nothing was proven, merged into the branch, enqueued or pushed.', 75, 'prove_no_ship_check');
   }
@@ -1749,6 +1955,9 @@ async function commandProve(options) {
   }
   const quiet = options.json ? () => {} : say;
   const items = path.join(gitOk(canonical, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim(), 'wa-factory');
+  // A PROOF THAT DIED IS A RECORD TOO (mission every-proof-leaves-a-record, job 1): before this prove takes a slot,
+  // the reader clears every started record whose prover is gone - one line per proof, died, with what the file proves.
+  for (const died of reclaimProveStarts(items)) quiet('prove ' + (died.branch || 'unknown') + ': a proof started at ' + new Date(died.started_at * 1000).toISOString() + ' never ended (' + died.why + '); recorded');
   // A SLOT BEFORE THE WORK (amendment 2): the node proves WA_PROVE_SLOTS branches at a time, and a prove that has to
   // wait says whose work it is waiting for.
   const slot = await takeProveSlot(items, branch);
@@ -1760,6 +1969,18 @@ async function commandProve(options) {
     const base = resolveCommit(canonical, 'origin/main');
     if (!base) throw new QueueError('prove_base_unknown: origin/main does not resolve in ' + canonical + '; nothing was proven', 75, 'prove_base_unknown');
     let head = tip;
+    // THE PROOF'S OWN START (job 1): its clock, its slot, the machine's load, the main it proves against, and whether
+    // main moved since an earlier green of this branch. It goes into the slot file - the started record a later reader
+    // needs when this process is killed before it can write its line.
+    const startedAt = now();
+    const loadStart = load1();
+    const earlier = lastProvenFact(db, branch);
+    const retest = Boolean(earlier && earlier.base && earlier.base !== base);
+    const proofFacts = {mission: (String(worktree.path).match(/\/missions\/([^/]+)\//) || [])[1] || '',
+      branch, base, started_at: startedAt, slot: slot.slot, load: loadStart,
+      retest, retest_from: retest ? earlier.base : null};
+    noteProveSlot(slot, {mission: proofFacts.mission, tree: tip, base, started: startedAt, load: loadStart,
+      retest: proofFacts.retest, retest_from: proofFacts.retest_from});
     const contains = spawnSync('git', ['-C', worktree.path, 'merge-base', '--is-ancestor', base, tip], {encoding: 'utf8'});
     if (contains.status !== 0) {
       const merge = spawnSync('git', ['-C', worktree.path, '-c', 'user.name=' + identity.name, '-c', 'user.email=' + identity.email,
@@ -1767,6 +1988,9 @@ async function commandProve(options) {
       if (merge.status !== 0) {
         const conflicts = String(spawnSync('git', ['-C', worktree.path, 'diff', '--name-only', '--diff-filter=U'], {encoding: 'utf8'}).stdout || '').trim().split('\n').filter(Boolean);
         spawnSync('git', ['-C', worktree.path, 'merge', '--abort'], {encoding: 'utf8'});
+        // AN END WITH NO VERDICT ON ANY ROW (job 1): the merge never happened, so the record says exactly that.
+        finishProof(items, {...proofFacts, sha: tip, ended_at: now(), verdict: 'red', why: 'merge conflict, no row ran',
+          logFacts: {...parseProofLog(''), red: conflicts.slice(0, 5)}});
         const rounds = recordProveRound(db, {action: 'worker-conflict', branch, tip, base, names: conflicts});
         const not = conflicts.length ? conflicts.join(', ') : 'see git status';
         throw new QueueError('prove_conflict: origin/main ' + base.slice(0, 12) + ' does not merge into ' + branch + ' (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ').'
@@ -1777,6 +2001,7 @@ async function commandProve(options) {
       // The merge is a commit like any other: it carries the repository's identity, author and committer.
       quiet('prove ' + branch + ': merged origin/main ' + base.slice(0, 12) + ' into the branch at ' + head.slice(0, 12) + ' as ' + identity.name + ' <' + identity.email + '> (job 1a)');
     }
+    noteProveSlot(slot, {tree: head});
     // ITS OWN BASE TREE, PER SLOT (amendment 01/12 16:00Z, and amendment 2): a red proof re-runs its names on main in a
     // tree no other slot writes, so a worker's proof never waits on the door's, the off-lease line's or another
     // proof's base lock.
@@ -1785,19 +2010,61 @@ async function commandProve(options) {
     const planLine = String(planRun.stdout || '').split('\n').find(line => line.startsWith('plan ')) || '';
     const failedFile = path.join(dir, 'prove-failed-' + proveSlug(branch) + '-' + head.slice(0, 12) + '.tsv');
     const log = path.join(dir, 'prove-' + proveSlug(branch) + '-' + head.slice(0, 12) + '.log');
+    // THE RUN'S OWN ARTIFACTS, KEPT (job 1): the fast result file is where the seconds of the checks and the seconds of
+    // the Lua rows are told apart, and scripts/ship-check.sh writes it into a temp dir it deletes (WA_SHIP_RESULT).
+    const resultFile = path.join(dir, 'prove-result-' + proveSlug(branch) + '-' + head.slice(0, 12) + '.json');
+    const phasesFile = path.join(dir, 'prove-phases-' + proveSlug(branch) + '.json');
     fs.rmSync(failedFile, {force: true});
+    fs.rmSync(resultFile, {force: true});
+    fs.rmSync(phasesFile, {force: true});
     // LOW PRIORITY (job 1b): the proof runs beside the lease and beside health, never in front of them.
     quiet('prove ' + branch + '@' + head.slice(0, 12) + ': ' + (planLine || 'no plan') + ', running ' + SHIP_CHECK + ' in ' + worktree.path + ' at low priority (prove slot ' + slot.slot + ' of ' + proveSlots() + ')');
     const started = Date.now();
     const captured = await captureCommand({cwd: worktree.path, command: LOW_CMD(SHIP_CHECK), log,
-      env: {...env, WA_SHIP_FAILED: failedFile, WA_SHIP_PHASES: path.join(dir, 'prove-phases-' + proveSlug(branch) + '.json')}});
+      env: {...env, WA_SHIP_FAILED: failedFile, WA_SHIP_PHASES: phasesFile, WA_SHIP_RESULT: resultFile}});
     const took = Math.round((Date.now() - started) / 1000);
+    // WHAT THE RUN SAID, READ BACK ONCE (job 1): the log's own lines, the check's phase seconds and the runner's result.
+    const logFacts = parseProofLog(readFileText(log));
+    const runPhases = readFileJson(phasesFile);
+    const runResult = readFileJson(resultFile);
+    const recordOf = fields => ({...proofFacts, sha: head, diff_base: base, ended_at: now(), logFacts, phases: runPhases,
+      result: runResult, log, ...fields});
     const after = {head: gitOk(worktree.path, ['rev-parse', 'HEAD']).trim(), clean: gitOk(worktree.path, ['status', '--porcelain']).trim() === ''};
     if (captured.code === 0 && (!after.clean || after.head !== head)) {
       quiet('prove ' + branch + ': the tree moved under the run (' + after.head.slice(0, 12) + ', ' + (after.clean ? 'clean' : 'dirty') + '); no proof recorded');
+      // NO VERDICT ABOUT THE TREE THIS PROOF NAMES (job 1): the run proved something else.
+      finishProof(items, recordOf({verdict: 'died', why: 'tree moved under the run: HEAD ' + after.head.slice(0, 12) + (after.clean ? ', clean' : ', dirty')}));
       return {ok: false, exit: 75, branch, tree: head, seconds: took, log, why: 'tree moved under the run'};
     }
     if (captured.code === 0) {
+      // FABLE'S RULE, IN THE PROVER (02/12): a row THIS branch's own diff adds or touches that the check classified
+      // "already red on main" or "flaky" was never judged, so this proof is not green - and it says which row. Rows the
+      // diff does not touch keep that classification: for them it is the truth and the rule says nothing.
+      // THE CUT (Fable 02/12 12:22Z): only a row NOBODY JUDGED blocks, and only if this branch's own diff adds or
+      // touches it. "already red on main" (red here and on the base) is nobody's verdict; a "flaky" row that PASSED
+      // when re-run alone on this tree WAS judged (green, alone) and stays "flaky, not charged"; a "flaky" that did not
+      // pass alone, or did not run, is nobody's verdict too. Without this cut every 50-row plan under load 20 goes red
+      // on one timing flake, and the line stops.
+      const classified = [...(logFacts.classified_main_red || []), ...(logFacts.classified_flaky || [])];
+      const aloneJudged = classified.length ? flakyAloneJudged(items, head, startedAt) : new Map();
+      const notJudgedNames = [...(logFacts.classified_main_red || []),
+        ...(logFacts.classified_flaky || []).filter(name => aloneJudged.get(name) !== true)];
+      const own = notJudgedNames.length ? ownRowsOf(worktree.path, base) : {rows: [], checks: [], changed: 0};
+      const ownSet = new Set([...own.rows, ...own.checks]);
+      const notJudged = notJudgedNames.filter(name => ownSet.has(name));
+      if (notJudged.length) {
+        finishProof(items, recordOf({verdict: 'red', why: 'own row not judged', own_row: notJudged,
+          not_judged: notJudgedNames, flaky_green_alone: (logFacts.classified_flaky || []).filter(name => aloneJudged.get(name) === true),
+          logFacts: {...logFacts, red: notJudged}}));
+        const rounds = recordProveRound(db, {action: 'worker-refused', branch, merged: head, base, seconds: took, plan: planLine, names: notJudged, by: owner.id, own_row: notJudged});
+        const needsHuman = rounds >= PROVE_ROUNDS_MAX();
+        const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': RED: own row not judged (' + notJudged.join(', ') + ') in ' + took + 's (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ')'
+          + (needsHuman ? ' - NEEDS A HUMAN: this branch has spent its rounds' : ' - a row your own diff adds or touches was classified "already red on main" or "flaky", so nothing judged it: run it alone and make it green');
+        quiet(line);
+        return emit({ok: false, exit: 1, branch, tree: head, base, seconds: took, rounds, needs_human: needsHuman, names: notJudged, own_row: notJudged, slot: slot.slot, log}, options, line);
+      }
+      finishProof(items, recordOf({verdict: 'green', not_judged: notJudgedNames,
+        flaky_green_alone: (logFacts.classified_flaky || []).filter(name => aloneJudged.get(name) === true)}));
       const digest = treeDigest(canonical, head).retest;
       recordProof(db, {digest, tree: head, by: owner.id, command: SHIP_CHECK, log: 'prove ' + log + '; exit 0 in ' + took + 's'});
       const rounds = recordProveRound(db, {action: 'worker-proven', branch, merged: head, base, seconds: took, plan: planLine, by: owner.id, digest});
@@ -1807,6 +2074,7 @@ async function commandProve(options) {
     }
     if (captured.code === 1) {
       const names = readShipFailed(failedFile);
+      finishProof(items, recordOf({verdict: 'red'}));
       const rounds = recordProveRound(db, {action: 'worker-refused', branch, merged: head, base, seconds: took, plan: planLine, names: names.map(n => n.name), by: owner.id});
       const rows = names.length ? names.map(n => '  red: ' + n.name + (n.section ? ' (' + n.section + ')' : '')).join('\n') : '  (no failing name was recorded; the log is ' + log + ')';
       const needsHuman = rounds >= PROVE_ROUNDS_MAX();
@@ -1814,6 +2082,11 @@ async function commandProve(options) {
       quiet(rows);
       return emit({ok: false, exit: 1, branch, tree: head, base, seconds: took, rounds, needs_human: needsHuman, names: names.map(n => n.name), slot: slot.slot, log}, options, line);
     }
+    // NO VERDICT, AND WHOSE RULE SAID SO (mission every-proof-leaves-a-record, coordinating with
+    // prove-environment-sees-what-health-sees): their environment verdict exits 3 like the machine does, so the record
+    // names the check's own line instead of calling every exit 3 "the machine".
+    const envLine = (logFacts.environment_line || '') || ((logFacts.environment || []).length ? 'environment differs from main-health: ' + logFacts.environment.join(' ') : '');
+    finishProof(items, recordOf({verdict: 'died', not_judged: [], why: envLine || (SHIP_CHECK + ' exited ' + captured.code + ': the machine, not the code')}));
     recordProveRound(db, {action: 'worker-unknown', branch, merged: head, base, seconds: took, exit: captured.code, plan: planLine, by: owner.id});
     const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': ' + SHIP_CHECK + ' exited ' + captured.code + ' in ' + took + 's - the machine, not the code; nothing was proven (log ' + log + ')';
     quiet(line);
@@ -1936,22 +2209,37 @@ function doorProof(options, {canonical, dir, db, owner, merged, tip, planLine, d
     git(tree, ['clean', '-q', '-fd']);
     if (resolveCommit(tree, 'HEAD') !== merged) { say('static door: the proof tree did not read back as the merge; the lease runs its checks'); return; }
     const started = Date.now();
+    const startedAt = now();
     const log = path.join(dir, `door-proof-${tip.slice(0, 12)}.log`);
+    const phasesFile = path.join(dir, `door-proof-phases-${tip.slice(0, 12)}.json`);
+    const resultFile = path.join(dir, `door-proof-result-${tip.slice(0, 12)}.json`);
+    fs.rmSync(phasesFile, {force: true});
+    fs.rmSync(resultFile, {force: true});
     say(`static door: ${options.branch} ${why || (options.offLeaseForced ? 'ran past the holder bound' : 'touches the landing path')}; proving its own plan (${planLine}) on ${merged.slice(0, 12)} in ${tree}${diffBase ? ` (the diff is from ${diffBase.slice(0, 12)}, where it was last proven)` : ''}`);
     const run = spawnSync('bash', ['-c', LOW_CMD(SHIP_CHECK)], {cwd: tree, encoding: 'utf8', timeout: 3600000, maxBuffer: 256 << 20,
       env: {...checksEnvironment(canonical), WA_SHIP_BASE: resolveCommit(canonical, 'origin/main'), WA_SHIP_BASE_NAME: 'ship-base-door-' + slot.slot,
+        WA_SHIP_PHASES: phasesFile, WA_SHIP_RESULT: resultFile,
         ...(diffBase ? {WA_SHIP_DIFF_BASE: diffBase} : {})}});
     fs.writeFileSync(log, `${run.stdout || ''}${run.stderr || ''}`);
     const took = Math.round((Date.now() - started) / 1000);
+    // ONE LINE PER PROOF, ANY END (job 1): the door proof is a proof too.
+    const proofOf = fields => ({mission: '', branch: options.branch, sha: merged, base: resolveCommit(canonical, 'origin/main'),
+      diff_base: diffBase, started_at: startedAt, ended_at: now(), logFacts: parseProofLog(readFileText(log)),
+      phases: readFileJson(phasesFile), result: readFileJson(resultFile), log, ...fields});
     if (run.status === 0) {
+      finishProof(items, proofOf({verdict: 'green'}));
       const digest = treeDigest(canonical, merged).retest;
       recordProof(db, {digest, tree: merged, by: owner.id, command: SHIP_CHECK, log: `door ${log}; exit 0 in ${took}s`});
       logRow(db, 0, 'offlease-proven', JSON.stringify({branch: options.branch, tip, merged, digest, seconds: took, forced: false, at: 'door'}));
       say(`static door: its own plan green in ${took}s; it goes to the lease proven`);
     } else if (run.status === 1) {
+      finishProof(items, proofOf({verdict: 'red'}));
       logRow(db, 0, 'offlease-refused', JSON.stringify({branch: options.branch, tip, merged, exit: 1, seconds: took, log, at: 'door'}));
       throw new QueueError(`checks_failed: at the door, ${SHIP_CHECK} on ${merged.slice(0, 12)} (origin/main + ${options.branch}) found a failure this branch adds (${took}s). Nothing was queued. Log ${log}`, 75, 'checks_failed');
-    } else say(`static door: its own plan exited ${run.status} (the machine, not the code) in ${took}s; the lease runs it`);
+    } else {
+      finishProof(items, proofOf({verdict: 'died', why: SHIP_CHECK + ' exited ' + run.status + ': the machine, not the code'}));
+      say(`static door: its own plan exited ${run.status} (the machine, not the code) in ${took}s; the lease runs it`);
+    }
   } finally { releaseDoorSlot(slot); }
 }
 
@@ -2496,18 +2784,23 @@ async function commandLand(options) {
     const ours = new Set([holderMerge, ...train.map(t => t.merge)].filter(sha => sha !== headAt));
     const ownOnly = merged === upstream ? line.length === 0 : (line.length === ours.size && line.every(sha => ours.has(sha)));
     // ...and no OTHER landing's merge rides along on the branch side: a branch cut from the canonical main while a
-    // landing held it carries that landing's unvetted merge (measured in the test of this rule). A branch's own merges
-    // of origin/main are not landing merges (their subject is git's, not `merge(<branch>): `), and are fine.
-    // Two signals, either refuses: the queue's own subject form, and the FACT - a commit in the range that the queue's
-    // log recorded as the merge of ANOTHER row whose landing did not land.
-    const inRange = gitOk(canonical, ['log', '--format=%H %P %s', `${upstream}..${merged}`]).trim().split('\n').filter(Boolean)
-      .map(entry => { const [sha, ...rest] = entry.split(' '); const parents = rest.filter(part => /^[0-9a-f]{40}$/.test(part)); return {sha, parents: parents.length, subject: rest.slice(parents.length).join(' ')}; });
-    const unlanded = sha => db.prepare("SELECT log.queue_id AS id, queue.state AS state FROM log JOIN queue ON queue.id = log.queue_id WHERE log.action='merged' AND log.detail=? AND log.queue_id<>? AND queue.state<>'landed' LIMIT 1").get(sha, id);
+    // landing held it carries that landing's unvetted merge (measured in the test of this rule). A worker's own merge
+    // of origin/main is not a landing merge: it carries no landing, whatever its subject says, and rides along fine.
+    // ONE SIGNAL, THE FACT (Fable 02/12): a commit in the range that the queue's OWN log recorded as the merge of
+    // ANOTHER row whose landing did not land. Never the subject - `merge(<branch>): ` is a form anyone can write, and
+    // wa's own merge of origin/main writes it (measured 02/12 16:35Z: stack-2b's own merge 2c5092aa5 carried that
+    // subject and every landing of that branch was refused push_range_foreign; it landed by hand after a rewrite on a
+    // copy). The queue's log cannot be written by a branch, so it is the only witness of a merge whose landing did not
+    // land. A branch's own merge of origin/main is never in that log, so it is never read as one.
+    // ...and the fact is read with a LEFT JOIN (Fable 02/12, 16:45:39Z): the record is the log's, so it outlives the row
+    // it names. A recorded merge whose queue row was pruned or removed by hand is still the merge of a row whose landing
+    // did not land - a missing row is not a landing, and it is the case where nobody would ever undo the record.
+    const inRange = gitOk(canonical, ['log', '--format=%H %s', `${upstream}..${merged}`]).trim().split('\n').filter(Boolean)
+      .map(entry => { const [sha, ...rest] = entry.split(' '); return {sha, subject: rest.join(' ')}; });
+    const unlanded = sha => db.prepare("SELECT log.queue_id AS id, queue.state AS state FROM log LEFT JOIN queue ON queue.id = log.queue_id WHERE log.action='merged' AND log.detail=? AND log.queue_id<>? AND (queue.state IS NULL OR queue.state<>'landed') LIMIT 1").get(sha, id);
     const foreign = inRange.filter(commit => !ours.has(commit.sha) && commit.sha !== merged).flatMap(commit => {
       const fact = unlanded(commit.sha);
-      if (fact) return [`${commit.sha} (the queue's merge for #${fact.id}, which ended ${fact.state}) ${commit.subject}`];
-      if (commit.parents === 2 && /^merge\([^)]+\): /.test(commit.subject)) return [`${commit.sha} ${commit.subject}`];
-      return [];
+      return fact ? [`${commit.sha} (the queue's merge for #${fact.id}, ${fact.state ? `which ended ${fact.state}` : 'whose row is gone'}) ${commit.subject}`] : [];
     });
     if (remoteNow !== upstream || !ownOnly || foreign.length) {
       const why = remoteNow !== upstream
@@ -2561,6 +2854,9 @@ async function commandLand(options) {
     finish('landed', `${options.branch} landed at ${merged.slice(0, 12)} in ${now() - acquired.row.created_at}s (${rerun ? 'retested' : 'no retest'}; upstream ${delta.retest.why})`,
       {result: JSON.stringify({merged, upstream, rerun, delta: delta.counts})});
     startHealth({canonical, say: line => say(`#${id} ${line}`)});
+    for (const landed of [options.branch, ...train.map(t => t.branch)]) {
+      startMissionEnd({canonical, branch: landed, say: line => say(`#${id} ${line}`)});
+    }
     return {id, granted: true, merged, pushed: true, rerun};
   } catch (error) {
     // An error that is not already a terminal state leaves the claim abandoned, never silently held.
@@ -2860,6 +3156,19 @@ async function commandBaseline(options) {
 
 // ---- history ------------------------------------------------------------------------------------
 function commandHistory(options) {
+  // THE PROOF RECORDS, AS A TABLE (job 2: "one command that prints the last N records as a table" - the existing verb,
+  // not a new script). Same rows the status line counts, one proof per line, newest first.
+  if (options.proves) {
+    const {canonical} = open(options);
+    const itemsDir = path.join(gitOk(canonical, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim(), 'wa-factory');
+    reclaimProveStarts(itemsDir);
+    const records = proofTableRows(proofRecords(readFileText(proofRecordsFile(itemsDir))), Number(options.limit || 10));
+    if (options.json) return emit(records, options);
+    say(PROOF_TABLE_HEADER);
+    for (const record of records) say(proofTableLine(record));
+    if (!records.length) say('(no proof records yet)');
+    return records;
+  }
   const {db} = open(options);
   const limit = Number(options.limit || 40);
   const rows = db.prepare(`SELECT l.at, l.queue_id, l.action, l.detail, q.owner, q.branch
@@ -2910,6 +3219,52 @@ function commandLandingPaths(options) {
   process.stdout.write(list.join('\n') + '\n');
   return {exit: 0};
 }
+// `seat`: HOLD a model-free owner seat (mission model-free-seat, 03/12). The orchestrator is a Claude Code session,
+// not a wa session, and it owned landings by keeping a wa session's model turn asleep - a provider spent to say
+// "I am here", and no owner at all once the provider is out of quota. This process IS the presence: it claims
+// `orchestrator:<uuid>` in the queue's own sqlite (refused while another live process holds it), refreshes the
+// heartbeat every --heartbeat seconds (default 30), and deletes its row when it ends - on SIGINT, SIGTERM,
+// SIGHUP or after --hold seconds. --hold is REQUIRED and at most 7200 s: the process proves only that IT lives, not its
+// orchestrator, so a seat ends by itself and the orchestrator renews it by starting another. A SIGKILL leaves the row, which the owner check then reads as ended (dead pid) or
+// stale (no heartbeat), by name. It never calls a model, never reads or writes wa's memory.db.
+async function commandSeat(options) {
+  const seat = String(options.owner || '');
+  if (!seat) throw new QueueError('seat needs --owner orchestrator:<uuid> (the seat to hold)', 75, 'usage');
+  if (!ORCHESTRATOR_SEAT.test(seat)) throw seatMalformed(seat);
+  const beat = options.heartbeat === undefined ? SEAT_BEAT_SECONDS : Number(options.heartbeat);
+  if (!Number.isFinite(beat) || beat < 1) throw new QueueError(`seat: --heartbeat must be a number of seconds >= 1, not '${options.heartbeat}'`, 75, 'usage');
+  const RENEW = `a seat proves only that its own process lives, so it ends by itself: hold it for at most ${SEAT_HOLD_MAX}s and renew it by starting another seat before then`;
+  if (options.hold === undefined) throw new QueueError(`seat needs --hold <s> (1..${SEAT_HOLD_MAX}): ${RENEW}`, 75, 'usage');
+  const hold = Number(options.hold);
+  if (!Number.isFinite(hold) || hold < 1) throw new QueueError(`seat: --hold must be a number of seconds from 1 to ${SEAT_HOLD_MAX}, not '${options.hold}'; ${RENEW}`, 75, 'usage');
+  if (hold > SEAT_HOLD_MAX) throw new QueueError(`seat_hold_too_long: --hold ${hold}s is past the maximum of ${SEAT_HOLD_MAX}s; ${RENEW}. Nothing was written.`, 75, 'seat_hold_too_long');
+  const {dir, db} = open(options);
+  const holdUntil = now() + hold;
+  const claim = claimSeat(db, {seat, beat, holdUntil});
+  say(`seat ${seat} HELD by pid ${claim.pid} on ${claim.host} (boot ${claim.boot}); heartbeat every ${beat}s in ${path.join(dir, 'queue.sqlite')}; `
+    + `for ${hold}s, until ${new Date(holdUntil * 1000).toISOString()} (renew before then by starting another seat)${claim.took_over ? ` (took over a row that was ${claim.took_over})` : ''}. `
+    + `land and prove accept --owner ${seat} while it runs`);
+  return await new Promise(resolve => {
+    let ended = false;
+    const timers = [];
+    const end = (why, exit = 0) => {
+      if (ended) return;
+      ended = true;
+      timers.forEach(clearTimeout);
+      let removed = false;
+      try { removed = endSeat(db, seat, why); } catch (error) { say(`seat ${seat}: the row could not be removed (${error.message}); it reads as ended once this pid is gone`); }
+      say(`seat ${seat} ended: ${why}${removed ? '' : ' (its row was no longer this process\'s)'}`);
+      resolve({exit, seat, ended: why});
+    };
+    timers.push(setInterval(() => {
+      try { if (!beatSeat(db, seat)) end('the seat row is no longer this process\'s (taken over or removed)', 75); }
+      catch (error) { say(`seat ${seat}: a heartbeat was skipped (${error.message}); the next one retries`); }
+    }, beat * 1000));
+    timers.push(setTimeout(() => end(`its hold of ${hold}s is over`), hold * 1000));
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, () => end(`signal ${signal}`));
+  });
+}
+
 // ---- main ---------------------------------------------------------------------------------------
 async function main() {
   const [command, ...argv] = process.argv.slice(2);
@@ -2949,7 +3304,8 @@ async function main() {
   else if (command === 'baseline') result = commandBaseline(options);
   else if (command === 'history') result = commandHistory(options);
   else if (command === 'landing-paths') result = commandLandingPaths(options);
-  else throw new QueueError('usage: landing-queue.mjs status|acquire|pin|prune-pins|record|prove|submit|land|preflight|release|reconcile|withdraw|classify|baseline|history|landing-paths [options]', 75, 'usage');
+  else if (command === 'seat') result = await commandSeat(options);
+  else throw new QueueError('usage: landing-queue.mjs status|acquire|pin|prune-pins|record|prove|submit|land|preflight|release|reconcile|withdraw|classify|baseline|history|landing-paths|seat [options]', 75, 'usage');
   if (result && result.exit) process.exitCode = result.exit;
   // A preflight that ran the checks and found them red is the check's own result, not a refusal: exit 1
   // so a caller can tell it from `0 recorded` and from the named refusals (75) and lane errors (76).
