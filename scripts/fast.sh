@@ -1474,6 +1474,7 @@ if command -v node >/dev/null 2>&1; then
   check queue-resume node scripts/test-queue-resume.mjs
   check lane-owner node scripts/test-lane-owner.mjs
   check queue-order node scripts/test-queue-order.mjs
+  check queue-status node scripts/test-queue-status-says-state.mjs
   # THE DOOR IN THE FILE EVERY CALLER ALREADY KNOWS (hunk 4): submit queues and lands nothing, the policy
   # applies at the door, and `land` is still there until hunk 5 retires it on purpose.
   check queue-door node scripts/test-queue-door.mjs
