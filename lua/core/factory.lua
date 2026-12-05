@@ -420,7 +420,7 @@ function M.render(report)
     if art.uninstallable and (not art.published or art.uninstallable.at > art.published.at) then
       parts[#parts + 1] = "NOT installable " .. art.uninstallable.sha:sub(1, 12) .. ": " .. tostring(art.uninstallable.why):sub(1, 60)
     end
-    if art.waiting then parts[#parts + 1] = "waiting " .. art.waiting.sha:sub(1, 12) .. " (wa factory artifact)" end
+    if art.waiting then parts[#parts + 1] = "waiting " .. art.waiting.sha:sub(1, 12) .. " (wa release cut --commit " .. art.waiting.sha:sub(1, 12) .. ")" end
     if art.failed and (not art.published or art.failed.at > art.published.at) then
       parts[#parts + 1] = "FAILED " .. art.failed.sha:sub(1, 12) .. ": " .. tostring(art.failed.detail):sub(1, 60)
     end
@@ -520,28 +520,23 @@ function M.measure(repo)
   return 0
 end
 
--- `wa factory artifact`: the release lane builds and signs the newest health-green commit (scripts/factory-artifact.sh
--- build, detached). Run it where the release environment is: the ship queue never carries signing access.
-function M.artifact(repo)
-  repo = repo or M.repo()
-  if not repo then io.stderr:write("wa factory artifact: no checkout (name one with --repo or WA_FACTORY_REPO)\n"); return 2 end
-  local q = function(s) return "'" .. tostring(s):gsub("'", "'\\''") .. "'" end
-  local r = M.run("setsid -f bash " .. q(repo .. "/scripts/factory-artifact.sh") .. " --repo " .. q(repo) .. " build >/dev/null 2>&1 < /dev/null; echo started")
-  if not r or r.code ~= 0 then io.stderr:write("wa factory artifact: could not start: " .. tostring(r and r.stderr) .. "\n"); return 1 end
-  print("building the newest health-green commit; rows in " .. repo .. "/.git/wa-factory/artifacts.tsv")
-  return 0
-end
+-- `wa factory artifact` IS GONE (04/12, one release path). It started a second builder (scripts/factory-artifact.sh
+-- build, detached) beside `wa release cut`; a release is cut on command, by that one entry, and the verb refuses by
+-- name instead of becoming a usage error nobody can read (M.cli).
 
 function M.cli(args)
   local verb = args[2] or "status"
-  if verb == "artifact" then return M.artifact((args[3] == "--repo") and args[4] or nil) end
+  if verb == "artifact" then
+    io.stderr:write("wa factory artifact: gone (one_release_path): nothing in the factory builds or publishes - a release is cut on command: wa release cut --commit <sha health judged green>\n")
+    return 2
+  end
   if verb == "measure" then return M.measure((args[3] == "--repo") and args[4] or nil) end
   if verb == "health" then
     local repo = (args[3] == "--repo") and args[4] or nil
     return M.health(repo)
   end
   if verb ~= "status" then
-    io.stderr:write("usage: wa factory status [--json] [--repo <checkout>] | wa factory health|measure|artifact [--repo <checkout>]\n")
+    io.stderr:write("usage: wa factory status [--json] [--repo <checkout>] | wa factory health|measure [--repo <checkout>]\n")
     return 2
   end
   local opts, as_json = {}, false

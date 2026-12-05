@@ -1523,7 +1523,9 @@ check ship-check node scripts/test-ship-check.mjs
 # that exited 4 on a rollback - or when Lua, Rust or an installed job names <install>/scripts/<x> that is not a part. Here, not in test.sh, so a branch adding a scripts/lib file meets it before a prove.
 check deploy-shipped node scripts/check-deploy-shipped.mjs
 check live-home-guard-test bash scripts/test-live-home-guard.sh
-check release-lane bash scripts/test-release-lane.sh
+# factory/release-tree.sh arrived on main (4d6fc383f) after this branch was cut: a precondition of the cut, not
+# a second release path, so its row stays. The release-lane row is gone with the lane itself.
+check release-tree bash factory/test-release-tree.sh
 check factory-health bash scripts/test-factory-health.sh
 check health-end-to-end bash scripts/test-health-end-to-end.sh
 # ONE RECORD, ONE WRITER, AND A VERDICT THAT CANNOT BE SILENT (mission health-verdict-has-one-owner, 02/12):
@@ -1539,7 +1541,7 @@ check health-line bash scripts/test-health-line.sh
 check store-lock-watch bash scripts/test-store-lock-watch.sh
 WA_BIN="$bin" check memory-setup-once bash scripts/test-memory-setup-once.sh
 check factory-artifact bash scripts/test-factory-artifact.sh
-check artifact-row-truth bash scripts/test-artifact-row-truth.sh
+check one-release-path bash scripts/test-one-release-path.sh
 check no-progress-watchdog bash scripts/test-no-progress-watchdog.sh
   # The deploy's pin directory (22/11): a pinned worktree is a whole checkout (128 MB measured) and nothing
   # removed one, so 19 of them filled the 16 G /tmp and the next install refused with `deploy_pin_failed ...

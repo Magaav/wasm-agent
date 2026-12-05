@@ -265,6 +265,13 @@ function M.repo()
   return nil
 end
 
+-- The cargo target directory every release cut builds in: outside any tree, so it is warm from one cut to the next.
+function M.release_target_dir()
+  local explicit = trim(host.getenv and host.getenv("WA_RELEASE_TARGET_DIR") or "")
+  if explicit ~= "" then return slashes(explicit) end
+  return slashes(paths.config()) .. "/build/target/release-cut"
+end
+
 -- The two remotes. `oc-in` is the incoming bare repository every node can write (the drop box); `origin`
 -- is the source of truth whose `main` only the node holding the credential can fast-forward.
 function M.incoming()
@@ -1047,9 +1054,10 @@ end
 -- { ready = bool, why = <text>, next = <the one command that fixes it> } and is a field of this table so a
 -- test (or an operator's wrapper) replaces it without a vault or GitHub.
 M.release_checks = {}
-M.RELEASE_CHECK_ORDER = { "version", "signing", "publishing", "channel", "ancestry" }
+M.RELEASE_CHECK_ORDER = { "version", "signing", "publishing", "channel", "ancestry", "incoming", "assets", "identity" }
 -- which step a check protects: a resume whose step is already settled does not ask again.
-M.RELEASE_CHECK_STEP = { version = "linux", signing = "sign", publishing = "publish", channel = "linux", ancestry = "artifacts" }
+M.RELEASE_CHECK_STEP = { version = "linux", signing = "sign", publishing = "publish", channel = "linux", ancestry = "artifacts",
+  incoming = "collect", assets = "gate", identity = "ship" }
 
 function M.release_checks.signing(options)
   local signer, problem = M.signer(options)
@@ -1202,6 +1210,73 @@ function M.release_checks.ancestry(options)
     end
   end
   return { ready = true, why = "full history; no earlier release recorded under " .. M.root() }
+end
+
+-- THE RELEASE TREE ITSELF (04/12): the checks above ask about the vault, GitHub and the toolchain, never about the
+-- repository the run works in - `M.repo()`, the node's runtime tree from runtime-worktree.txt, NOT the directory
+-- `wa release cut` was started from. Measured 04/12: one cut stopped THREE times on facts true before it began, each
+-- after paying for the steps before it: collect (`git fetch oc-in`: the runtime tree had no such remote), gate
+-- (cargo-codemode: no code-mode assets under its common git dir) and ship (`Author identity unknown`: no
+-- user.name/email there). Each fix was a hand edit. Each is now a check that names the tree it read, and one
+-- command fixes all three: factory/release-tree.sh --apply.
+local function release_tree_fix(repo)
+  return "factory/release-tree.sh --apply --repo " .. slashes(repo) .. "   (dry without --apply)"
+end
+
+function M.release_checks.incoming(options)
+  local repo = M.repo()
+  if not repo then return { ready = true, why = "no checkout to ask (collect refuses that by name)" } end
+  local incoming = M.incoming()
+  if not M.remote_is_named(incoming) then
+    local present = M.exec("test -d " .. quote(incoming) .. " && echo yes || echo no", "", 30) or {}
+    if trim(present.stdout) == "yes" then return { ready = true, why = "the incoming repository " .. incoming .. " exists" } end
+    return { ready = false, error = "release_incoming_not_ready", why = "the incoming repository " .. incoming .. " does not exist",
+      next = "create it, or name another with WA_LAND_INCOMING" }
+  end
+  local url = M.exec("git -C " .. quote(slashes(repo)) .. " remote get-url " .. quote(incoming), "", 30) or {}
+  if (url.code or 1) ~= 0 or trim(url.stdout) == "" then
+    return { ready = false, error = "release_incoming_not_ready",
+      why = "the release works in " .. slashes(repo) .. " and that repository has no remote " .. incoming ..
+        " (collect runs git fetch " .. incoming .. " there, not in the directory the cut was started from)",
+      next = release_tree_fix(repo) }
+  end
+  local answer = M.exec("timeout 30 git -C " .. quote(slashes(repo)) .. " ls-remote --heads " .. quote(incoming) ..
+    " >/dev/null 2>&1 && echo yes || echo no", "", 60) or {}
+  if trim(answer.stdout) ~= "yes" then
+    return { ready = false, error = "release_incoming_not_ready",
+      why = "the remote " .. incoming .. " (" .. trim(url.stdout) .. ") in " .. slashes(repo) .. " did not answer git ls-remote",
+      next = "git -C " .. slashes(repo) .. " ls-remote " .. incoming .. "   (is the machine up, and is the key loaded?)" }
+  end
+  return { ready = true, why = slashes(repo) .. " reaches " .. incoming .. " (" .. trim(url.stdout) .. ")" }
+end
+
+function M.release_checks.assets(options)
+  local repo = M.repo()
+  if not repo then return { ready = true, why = "no checkout to ask (collect refuses that by name)" } end
+  -- The gate's own resolution (scripts/gate-cargo-codemode.sh -> fast_binary_assets), run from the tree's scripts,
+  -- so this check and the gate cannot disagree about where the assets are.
+  local probe = M.exec("cd " .. quote(slashes(repo)) .. " && ROOT=" .. quote(slashes(repo)) ..
+    " && . scripts/lib/fast-binary.sh >/dev/null 2>&1 && fast_binary_assets >/dev/null 2>&1; " ..
+    "if [ -n \"${FAST_CODEMODE_ASSETS:-}\" ] && [ -f \"$FAST_CODEMODE_ASSETS/receipt.json\" ]; then echo \"yes $FAST_CODEMODE_ASSETS\"; else echo no; fi", "", 60) or {}
+  local answer = trim(probe.stdout)
+  if answer:match("^yes ") then return { ready = true, why = "code-mode assets prepared at " .. answer:sub(5) } end
+  return { ready = false, error = "release_assets_not_ready",
+    why = "no code-mode assets (with a receipt) under " .. slashes(repo) .. "'s common git dir, and WA_CODEMODE_BUILD_ASSETS is unset: the gate's cargo-codemode refuses without them",
+    next = release_tree_fix(repo) }
+end
+
+function M.release_checks.identity(options)
+  local repo = M.repo()
+  if not repo then return { ready = true, why = "no checkout to ask (collect refuses that by name)" } end
+  local who = M.exec("git -C " .. quote(slashes(repo)) .. " var GIT_AUTHOR_IDENT 2>/dev/null && git -C " .. quote(slashes(repo)) ..
+    " var GIT_COMMITTER_IDENT >/dev/null 2>&1 && echo ok", "", 30) or {}
+  local text = tostring(who.stdout or "")
+  if text:find("\nok", 1, true) then
+    return { ready = true, why = "git in " .. slashes(repo) .. " commits as " .. trim((text:match("^([^<]*<[^>]*>)") or "")) }
+  end
+  return { ready = false, error = "release_identity_not_ready",
+    why = "git in " .. slashes(repo) .. " has no author identity (user.name/user.email): ship commits the artifacts branch there",
+    next = release_tree_fix(repo) }
 end
 
 -- <options> [journal] -> rows { name, ready, why, next, error }, all_ready. Read-only.
@@ -3490,8 +3565,11 @@ impl.artifacts = function(run, options)
   -- Lua, so a release renamed from a cover gives it the cover Lua while its --build-info names the release
   -- commit (measured: node-3589b5ca9690 installed as commit=a1857d15, tree=a1857d15^{tree}). The cut therefore
   -- BUILDS node-<sha12> from the release commit, with its own embedded Lua and build info.
+  -- ONE WARM TARGET DIRECTORY FOR EVERY CUT (04/12): the cut's tree is new each run, and the build root is keyed by
+  -- tree, so every release compiled the whole workspace cold (measured v0.1.4: 327 s). Cargo's own fingerprints are
+  -- the per-crate reuse: in a directory that outlives the run, only the crates whose inputs changed are rebuilt.
   local command = "WA_RELEASE_SIGN_DEFER=1 bash scripts/publish-node-binaries.sh --commit " .. quote(sha) ..
-    " --out " .. quote(dir)
+    " --out " .. quote(dir) .. " --target-dir " .. quote(M.release_target_dir())
   evidence(command_line("build release", command))
   local result = M.exec(command, slashes(tree), 7200)
   evidence((result.stdout or "") .. (result.stderr or ""))
@@ -4329,7 +4407,10 @@ impl.linux = function(run, options)
   -- the release path are the same code (scripts/publish-linux-channel.sh).
   local command = "bash scripts/publish-linux-channel.sh --tree " .. quote(slashes(tree)) .. " --commit " .. quote(sha) ..
     " --tag " .. quote(tag) .. " --targets " .. quote(table.concat(targets, " ")) .. " --out " .. quote(dir .. "/out") ..
-    " --index " .. quote(index) .. " --reason " .. quote("wa release cut " .. tostring(run.id))
+    " --index " .. quote(index) .. " --reason " .. quote("wa release cut " .. tostring(run.id)) ..
+    -- ONE BUILD PER ARCHITECTURE (04/12): the channel packages the node release's own musl files (checked against its
+    -- manifest by scripts/release-linux.sh --binaries) instead of compiling every binary a second time.
+    " --binaries " .. quote(run.journal.release_dir or (M.run_dir(run.id) .. "/release"))
   local published
   if signer.kind == "local" then
     evidence(command_line("publish the channel", command))

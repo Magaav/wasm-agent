@@ -148,6 +148,13 @@ wa_scratch_root() { # <prefix> -> prints a directory a test may create its own u
     # the rule is about the store, not about the whole home - and on this node the only filesystem
     # with room is /home, so refusing every path under it refuses every usable root (measured).
     [ "$resolved" = "$real_home" ] && continue
+    # NOT INSIDE A .git (04/12, measured). The land lane's door tree is <checkout>/.git/wa-factory/door-proof-tree, so
+    # both repository-relative candidates above are inside <checkout>/.git - and the graph watcher ignores every path
+    # with a `.git` component (rust/wa-graph/src/watch.rs). A row whose home was there waited 120 s for an index that
+    # could never run: scripts/test-graph-quarantine-evidence.lua was red at the door on the branch AND on its base,
+    # and green in every proof made from a worktree. Two proven requests were rejected for it and the lane stopped
+    # twice (#7, #11). A scratch root is a place a node can see; the next candidate is taken.
+    case "$resolved/" in */.git/*) continue ;; esac
     case "$resolved/" in "$repo_root"/*) continue ;; esac
     [ "$resolved" = "$repo_root" ] && continue
     # Nothing is made until the path has passed every refusal above.
