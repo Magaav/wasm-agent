@@ -2612,43 +2612,64 @@ fn start_ticker(spec: TickerSpec) -> bool {
     let thread = {
         let spec = std::sync::Arc::clone(&spec);
         let stop = std::sync::Arc::clone(&stop);
-        std::thread::spawn(move || {
-            let (flag, signal) = &*stop;
-            let mut ticks = 0usize;
-            // How many columns the last frame drew. A frame may rewrite those and no others, so
-            // this is the only state the motion needs - see `ticker_frame`.
-            let mut drawn = 0usize;
-            loop {
-                let (text, spec_row) = {
-                    let guard = spec.lock().unwrap_or_else(|error| error.into_inner());
-                    (ticker_render(&guard, ticks), guard.row)
-                };
-                // Resizing a ConPTY resets its margins. Reclaim the editor and
-                // footer while Lua is blocked, before drawing on the new last row.
-                let spec_row = refresh_editor_size().map(|rows| rows as u16).or(spec_row);
-                let (frame, cols) = ticker_frame(&text, drawn, spec_row);
-                drawn = cols;
-                if panel_open() || !status_visible() { ticks = ticks.wrapping_add(1); std::thread::sleep(std::time::Duration::from_millis(TICKER_INTERVAL_MS)); continue; }
-                // Never erase to the end of the row: the reader's own typing starts one column
-                // after this line ends, and erasing from the cursor to the right takes it with it.
-                // Flushed every time: this text has no newline to flush it.
-                let _ = write_at_editor(&frame);
-                ticks = ticks.wrapping_add(1);
-                let guard = flag.lock().unwrap_or_else(|error| error.into_inner());
-                if *guard {
-                    break;
-                }
-                let (guard, _) = signal
-                    .wait_timeout(guard, std::time::Duration::from_millis(TICKER_INTERVAL_MS))
-                    .unwrap_or_else(|error| error.into_inner());
-                if *guard {
-                    break;
-                }
-            }
-        })
+        std::thread::spawn(move || ticker_thread(&spec, &stop, ticker_gives_way))
     };
     *slot = Some(Ticker { spec, stop, thread });
     true
+}
+
+/// Whether the live line gives way on this tick: an open panel or a hidden status has its row, and a
+/// short console has no row for it at all.
+///
+/// THE LIVE TICKER GIVES WAY AT A SHORT CONSOLE (Fable, 03/12): with the box below its floor there is no
+/// row of its own - the pinned request has the first rows and the status bar the last - and a frame
+/// written here would take one of theirs. The clock still ticks; only the drawing waits for a console
+/// that has room for it.
+fn ticker_gives_way() -> bool {
+    panel_open() || !status_visible() || !status_line_has_a_row()
+}
+
+/// The ticker thread's whole life: one frame per interval until `stop` is raised.
+///
+/// GIVING WAY IS NOT A WAY PAST THE STOP (04/12, found by `scripts/test-cli-ticker.lua` hanging). A tick
+/// that gave way used to `continue` before the stop check, so a ticker that gave way on EVERY tick - a
+/// console under the box's floor - never read the flag again and `stop_ticker`'s join never returned:
+/// the end of the run hung. Every tick now ends at the same wait, drawn or not, and `gives_way` decides
+/// the drawing only. It is a parameter so a test can hold it true without a console.
+fn ticker_thread(spec: &Mutex<TickerSpec>, stop: &(Mutex<bool>, std::sync::Condvar), gives_way: fn() -> bool) {
+    let (flag, signal) = stop;
+    let mut ticks = 0usize;
+    // How many columns the last frame drew. A frame may rewrite those and no others, so
+    // this is the only state the motion needs - see `ticker_frame`.
+    let mut drawn = 0usize;
+    loop {
+        let (text, spec_row) = {
+            let guard = spec.lock().unwrap_or_else(|error| error.into_inner());
+            (ticker_render(&guard, ticks), guard.row)
+        };
+        // Resizing a ConPTY resets its margins. Reclaim the editor and
+        // footer while Lua is blocked, before drawing on the new last row.
+        let spec_row = refresh_editor_size().map(|rows| rows as u16).or(spec_row);
+        let (frame, cols) = ticker_frame(&text, drawn, spec_row);
+        drawn = cols;
+        if !gives_way() {
+            // Never erase to the end of the row: the reader's own typing starts one column
+            // after this line ends, and erasing from the cursor to the right takes it with it.
+            // Flushed every time: this text has no newline to flush it.
+            let _ = write_at_editor(&frame);
+        }
+        ticks = ticks.wrapping_add(1);
+        let guard = flag.lock().unwrap_or_else(|error| error.into_inner());
+        if *guard {
+            break;
+        }
+        let (guard, _) = signal
+            .wait_timeout(guard, std::time::Duration::from_millis(TICKER_INTERVAL_MS))
+            .unwrap_or_else(|error| error.into_inner());
+        if *guard {
+            break;
+        }
+    }
 }
 
 /// host.ticker(spec_json) -> true | nil
@@ -2745,6 +2766,35 @@ mod ticker_tests {
         // A clock is not allowed to read backwards, whatever it is handed.
         assert_eq!(ticker_duration(-4.0), "0.0s");
         assert_eq!(ticker_duration(f64::NAN), "0.0s");
+    }
+
+    /// GIVING WAY IS NOT A WAY PAST THE STOP (04/12). The real loop, with a `gives_way` that is true on
+    /// every tick - what a console under the box's floor is: raising the stop must end the thread. Before,
+    /// the tick that gave way never reached the stop check and the join in `stop_ticker` never returned.
+    #[test]
+    fn a_ticker_that_gives_way_on_every_tick_still_stops() {
+        let line = std::sync::Arc::new(Mutex::new(spec("  {m}short {t}", 0)));
+        let stop = std::sync::Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (done, finished) = std::sync::mpsc::channel();
+        let thread = {
+            let (line, stop) = (std::sync::Arc::clone(&line), std::sync::Arc::clone(&stop));
+            std::thread::spawn(move || {
+                ticker_thread(&line, &stop, || true);
+                let _ = done.send(());
+            })
+        };
+        // A few ticks first: the failure was a loop that had stopped reading the flag, not a slow start.
+        std::thread::sleep(std::time::Duration::from_millis(3 * TICKER_INTERVAL_MS));
+        {
+            let (flag, signal) = &*stop;
+            *flag.lock().unwrap_or_else(|error| error.into_inner()) = true;
+            signal.notify_all();
+        }
+        assert!(
+            finished.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
+            "a ticker that gives way on every tick never read its stop flag: the end of the run hangs on the join"
+        );
+        let _ = thread.join();
     }
 
     #[test]
@@ -4704,8 +4754,14 @@ fn current_region(state: &ConsoleInput, editor: &crate::screen::EditorState) -> 
 /// The rows the chat occupies on screen now (`1..=` this): the terminal minus the bottom - the
 /// input box with its status, menu and footer rows, or an open panel.
 fn output_rows(panel: Option<&crate::screen::PanelState>, editor: &crate::screen::EditorState) -> usize {
+    let rows = editor.row + 1;
     match panel {
-        Some(panel) => (editor.row + 1).saturating_sub(panel.height.max(7)),
+        Some(panel) => rows.saturating_sub(panel.height.max(7)),
+        // THE ROWS A SHORT CONSOLE HAS (Fable, 03/12). Below the box's floor the editor answers
+        // `out_bottom == 0` - there is no status line and no box to reserve anything above - and the frame
+        // is the status bar on the last row plus the transcript above it. The transcript is given every
+        // one of those rows rather than none: its own first row is where the pinned request is drawn.
+        None if editor.out_bottom() == 0 => short_region_rows(rows),
         None => editor.out_bottom(),
     }
 }
@@ -4831,6 +4887,24 @@ fn expire_notice() {
     let _ = crate::tty::write(&frame);
 }
 
+/// Whether the run's status line has a row of its own: only on a console tall enough to hold the framed
+/// editor. Below `EDITOR_MIN_ROWS` the frame is the status bar and the chat, and the line gives way.
+fn status_line_has_a_row() -> bool {
+    size_holds_the_status_line(console_size())
+}
+
+/// The rule `status_line_has_a_row` applies to what the console answered. Pure, so a test decides it
+/// without a terminal.
+///
+/// NO SIZE IS NOT A SHORT CONSOLE (04/12, found by `scripts/test-cli-ticker.lua`). `console_size` answers
+/// `None` when stdout is not a terminal - a capture, a pipe, a file - and that used to read as "too
+/// short": the line never drew, so a captured run showed one frame and a clock at 0.0s. A console that
+/// answers nothing has no pinned request and no status bar to protect, so the line draws there exactly
+/// as it did before the floor existed; only a console that ANSWERS fewer rows than the box needs gives way.
+fn size_holds_the_status_line(size: Option<(i32, i32)>) -> bool {
+    size.map_or(true, |(_, rows)| rows >= EDITOR_MIN_ROWS)
+}
+
 fn status_visible() -> bool {
     console_input().0.lock().map(|state| state.editor.as_ref().map(|e| e.row == 0 || e.status).unwrap_or(true)).unwrap_or(true)
 }
@@ -4839,18 +4913,110 @@ fn panel_open() -> bool {
     console_input().0.lock().map(|state| state.panel.is_some()).unwrap_or(false)
 }
 
+/// The geometry a frame is laid out for, from the console's and the rows the editor already has.
+///
+/// THE WIDTH IS THE CONSOLE'S AT EVERY HEIGHT (found 03/12 by the pinned-request-pty row). Below
+/// `EDITOR_MIN_ROWS` nothing is laid out again - the box and its rows stay where they were - but the
+/// WIDTH is not the height's business: this used to throw the columns away with the rows (`return None`),
+/// so a 100-column window shrunk to 60x3 kept drawing a 100-column frame. The footer's own write puts
+/// the model at `width - right_width + 1` (`rust/wa-term/src/terminal_editor.rs`, the session status
+/// bar), which on a 60-column terminal is column 77: the terminal clamps the cursor and WRAPS, so the
+/// bar's numbers landed on the row under it - and the next write on a clamped row (the run's status
+/// line) erased them. Measured on this node, idle, no key sent: the frame was rewritten every ~2 s at
+/// the pre-resize geometry and never at the console's, so waiting cannot fix it.
+///
+/// `EDITOR_MIN_ROWS` is the floor for the BOX, not for the frame: below it the frame is still laid out
+/// for the console's own rows, and what it holds is the status bar on the last row and the chat
+/// (the pinned request first) above it (`short_region_rows`, `wa_term`'s `footer_frame`).
+///
+/// Pure, so the rule is a decision a test makes without a terminal. The height is the CONSOLE's at
+/// every height: that is what makes the tick a fixed point - there is no number carried from the last
+/// layout (`editor.row + 1`) to feed back, so a shrink cannot walk the box up a row per tick.
+fn editor_geometry(columns: i32, rows: i32) -> (usize, usize) {
+    (columns.max(1) as usize, rows.max(1) as usize)
+}
+
+/// The rows the transcript gets at a console too short for the box: everything above the session
+/// status bar, the bar keeping the last row. At 3 rows that is 2 - the pinned request on the first and
+/// the chat's own last row under it - and it is never 0, because a frame with no row is no frame.
+fn short_region_rows(rows: usize) -> usize {
+    rows.saturating_sub(1).max(1)
+}
+
 /// Keep the raw editor's rows attached to the current viewport while Lua is
 /// blocked. All redraws take the input lock before the shared output lock.
 fn refresh_editor_size() -> Option<usize> {
     let (columns, rows) = console_size()?;
-    if rows < EDITOR_MIN_ROWS { return None; }
     let (lock, _) = console_input();
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
     if state.editor.as_ref()?.row == 0 { return None; }
-    resize_console(&mut state, columns as usize, rows as usize);
+    let (columns, rows) = editor_geometry(columns, rows);
+    resize_console(&mut state, columns, rows);
     refresh_build(&mut state);
     refresh_tool_progress(&mut state);
     Some(state.editor.as_ref()?.status_row())
+}
+
+#[cfg(test)]
+mod editor_geometry_tests {
+    use super::*;
+
+    /// The frame is laid out for the console it is ON, at every height: the pinned-request-pty row's
+    /// shrink (60x3) must not leave the editor believing it has 100 columns and 40 rows, which is what
+    /// wrote the model past the terminal and wrapped the status bar.
+    #[test]
+    fn the_frame_is_laid_out_for_the_console_at_every_height() {
+        assert_eq!(editor_geometry(60, 3), (60, 3), "60x3: both numbers are the console's");
+        assert_eq!(editor_geometry(100, 40), (100, 40), "a console that holds the box is used whole");
+        assert_eq!(editor_geometry(70, 9), (70, 9), "9 rows is below the box's floor and still laid out");
+        assert_eq!(editor_geometry(0, 0), (1, 1), "a console that answers nothing is one row, never zero");
+    }
+
+    /// A TICK IS A FIXED POINT, STRUCTURALLY (Fable, 03/12 11:13Z). `refresh_editor_size` runs on every
+    /// tick of the reader thread and the key path runs it again on every key. It used to feed back a
+    /// height derived from the LAST layout (`editor.row + 1`), so the ruling had to be a fixed point; the
+    /// height now comes from the console on every tick, so a short window can never walk the box up.
+    /// Three ticks at 60x3: the geometry, and the editor row it puts the box on, are the same each time.
+    #[test]
+    fn three_ticks_at_a_short_console_do_not_move_the_box() {
+        let mut after = Vec::new();
+        for tick in 1..=3 {
+            let (columns, rows) = editor_geometry(60, 3);
+            assert_eq!((columns, rows), (60, 3), "tick {tick}: the console's own geometry, every time");
+            after.push((rows, rows - 1));   // (the height the frame is laid out for, the editor row)
+        }
+        assert_eq!(after[0], after[2], "the box creeps up the screen: {after:?}");
+        assert_eq!(after[0].1, 2, "three rows put the editor's last row on row index 2");
+    }
+
+    /// THE ROWS A SHORT CONSOLE HAS (Fable, 03/12): everything above the status bar, the bar keeping the
+    /// last row. At 3 rows the transcript gets 2 - the pinned request on the first and the chat's own
+    /// last row under it - and a frame never gets zero rows.
+    #[test]
+    fn a_short_console_gives_the_transcript_the_rows_above_the_bar() {
+        assert_eq!(short_region_rows(3), 2, "3 rows: the pinned request and the chat, the bar under them");
+        assert_eq!(short_region_rows(2), 1);
+        assert_eq!(short_region_rows(4), 3);
+    }
+
+    /// The run's line has a row of its own only on a console that can hold the box: on a shorter one the
+    /// ticker gives way instead of writing over the pinned request. (`status_line_has_a_row` asks the
+    /// console; `size_holds_the_status_line` is the rule it applies, asked here.)
+    #[test]
+    fn the_box_floor_is_the_status_lines_floor() {
+        assert_eq!(EDITOR_MIN_ROWS, 10);
+        for (rows, has_a_row) in [(3, false), (9, false), (10, true), (40, true)] {
+            assert_eq!(size_holds_the_status_line(Some((80, rows))), has_a_row, "rows {rows}");
+        }
+    }
+
+    /// NO SIZE IS NOT A SHORT CONSOLE (04/12): stdout that is not a terminal answers no size, and the line
+    /// draws there as it always did. Reading `None` as "too short" is what left a captured run with one
+    /// frame and a clock at 0.0s (`scripts/test-cli-ticker.lua`).
+    #[test]
+    fn a_console_that_answers_no_size_keeps_its_status_line() {
+        assert!(size_holds_the_status_line(None), "no terminal is not a short terminal");
+    }
 }
 
 /// After a call that can move the box (a key, a resize, a session line): the editor's own numbers,
@@ -4918,6 +5084,11 @@ fn refresh_tool_progress(state: &mut ConsoleInput) {
 /// The framed layout, bottom up (the twin of `cli_view.screen_rows` with an editor):
 /// footer on the last row, the input box's bottom border above it, `height` draft rows and the
 /// top border above that, then the status line, and the output region above everything.
+///
+/// THE FLOOR IS THE BOX's, NOT THE FRAME's (Fable, 03/12): below `EDITOR_MIN_ROWS` a console still gets a
+/// frame - the session status bar on its last row and the transcript (the pinned request first) above
+/// it - and what it loses is the box and the run's status line. `short_region_rows` is the region and
+/// `wa_term`'s `footer_frame` is the bar; `status_line_has_a_row` is what the ticker asks.
 const EDITOR_MIN_ROWS: i32 = 10;
 
 fn resize_console(state: &mut ConsoleInput, columns: usize, rows: usize) {
@@ -5083,8 +5254,11 @@ fn console_reader() {
                     // is what "the animation stops and your key is in the input" means.
                     if state.opening.is_some() { finish_opening(&mut state); }
                     if state.editor.as_ref().is_some_and(|input| input.row > 0) {
-                        if let Some((columns, rows)) = console_size().filter(|(_, rows)| *rows >= EDITOR_MIN_ROWS) {
-                            resize_console(&mut state, columns as usize, rows as usize);
+                        // The same rule as `refresh_editor_size`: the columns at every height, the rows
+                        // only when the console can hold the frame (`editor_geometry`).
+                        if let Some((columns, rows)) = console_size() {
+                            let (columns, rows) = editor_geometry(columns, rows);
+                            resize_console(&mut state, columns, rows);
                         }
                     }
                     // Mouse reports (crate::selection) are taken out first; the rest is keys, as before.

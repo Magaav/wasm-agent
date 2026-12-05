@@ -479,7 +479,18 @@ because a saved Windows cursor may move with scrolling output.
 
 Risk: this retains a custom VT editor rather than replacing the CLI architecture.
 Unknown key sequences are ignored; terminals smaller than seven rows cannot host
-the framed editor. `WASM_AGENT_CLI_FRAME=off` / `WASM_AGENT_CLI_EDITOR=off` retain the
+the framed editor's **box**.
+
+A short console has a FRAME, though (Fable, 03/12): below the box's floor (`EDITOR_MIN_ROWS`,
+`rust/wa-capabilities`; the view's `screen_rows` says the same) the node lays the frame out for the rows
+the console HAS - the session status bar owning the last row at the console's width
+(`wa-term::terminal_editor`'s `footer_frame`, drawn at every height), and the transcript (the pinned
+request on its first row) above it. What gives way there, named rather than left to be discovered: the
+input box, the run's own status line (the host's ticker asks `status_line_has_a_row` and writes nothing),
+the session-status-content line and the self-wake row. Before this the frame was `nil` under the floor and
+the view kept drawing the frame of the window it had before the shrink: measured idle on this node with no
+key sent, a 60x3 window had its status bar rewritten at row 40 and column 77 every two seconds, and the
+terminal wrapped the model onto the row under it. `WASM_AGENT_CLI_FRAME=off` / `WASM_AGENT_CLI_EDITOR=off` retain the
 existing fallback. The real-terminal fixture is `scripts/test-cli-terminal.lua`;
 its input assertions and rendered-frame observations complement parser unit tests.
 Orca on Windows sends `ESC CR` for Shift+Enter, so that sequence (also Alt+Enter)

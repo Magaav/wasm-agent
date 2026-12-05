@@ -1220,10 +1220,34 @@ M.EDITOR_ROWS = 3
 -- a terminal that reports 12 columns is drawn as if it had 24 and the terminal wraps it. The floor is
 -- named once because every component clips to it (METHODS:refresh_limit).
 M.MIN_COLUMNS = 24
+-- THE SHORT FRAME (Fable, 03/12): a console with fewer rows than the box needs still has a frame, laid
+-- out for the rows it HAS - the session status bar owning the last row and the transcript (the pinned
+-- request on its first) above it. It used to be `nil` here, and then every later frame was written at
+-- the rows and the width of the window BEFORE the shrink: measured on this node, idle and with no key
+-- sent, the bar was rewritten at row 40 and column 77 of a 60x3 window every two seconds, and the
+-- terminal wrapped the model onto the row under it.
+--
+-- What the short frame gives up, by Fable's ruling and said here so no reader has to infer it: the
+-- input box (there is no row to put it on - `wa_term` draws the bar alone below `EDITOR_MIN_ROWS`), the
+-- run's own status line (`status_draw` returns without writing, and the host's ticker asks the same
+-- floor), the session-status-content line and the self-wake row (they have no row of their own down
+-- there; `layout()` does not shift rows for them at a short console).
+--
+-- `status`, `session` and `content` are left NIL on purpose: every drawer of those rows already treats
+-- a missing row as "nothing to draw", so one value decides all of them, instead of three rules that
+-- could disagree. `region` is every row above the bar, which is what the host gives the transcript
+-- (`host.rs`'s `short_region_rows`, the same arithmetic in the other language).
+M.SHORT_FRAME = { minimum = 2 }
 local function screen_rows(rows, editor)
   rows = tonumber(rows)
-  if not rows or rows < (editor and 10 or 4) then return nil end
+  if not rows then return nil end
   rows = math.floor(rows)
+  if editor and rows < 10 then
+    if rows < M.SHORT_FRAME.minimum then return nil end
+    return { short = true, top = 1, region = rows - 1, bottom = rows - 1,
+             input = rows, footer = rows }
+  end
+  if rows < (editor and 10 or 4) then return nil end
   if editor then
     -- The worst case the reservation covers: the line showing and three draft rows.
     return { top = 1, bottom = rows - 7, status = rows - 7, region = rows - 8, content = rows - 7,
@@ -1416,6 +1440,11 @@ end
 -- is drawing the bottom of the screen - the slash menu and panels move those rows while Lua is
 -- blocked, and the host fills the token in under its lock - and the number otherwise.
 function METHODS:row(kind)
+  -- A SHORT FRAME HAS NO STATUS ROW (Fable, 03/12), and neither the token nor the number may be handed
+  -- out for one: the host resolves "{S}" to the editor's status row, which is 0 down there, and
+  -- "\27[0;1H" is the terminal's first row - the pinned request's. Nil says "no row", and the two
+  -- callers below write nothing for it.
+  if self.screen and self.screen.short then return nil end
   if self.editor and self.editor_ready and self.stdout and host and host.panel then return "{" .. kind .. "}" end
   if kind == "O" then return tostring(self:region_bottom()) end
   return tostring(self.screen.status)
@@ -1830,6 +1859,11 @@ end
 function METHODS:status_draw(text)
   -- Live only: a captured transcript is a log, and a log with cursor movement in it is not one.
   if not self.live then return end
+  -- THE RUN'S LINE GIVES WAY ON A SHORT FRAME (Fable, 03/12): below the box's floor there is no row of its
+  -- own - the pinned request has the first rows and the session status bar the last - so writing here
+  -- would take one of theirs. The host's ticker asks the same floor (`status_line_has_a_row`), for the
+  -- frames this process cannot draw because it is inside a model call.
+  if self.screen and self.screen.short then return end
   local cols = visible_columns(text)
   local pad = self.shown_cols > cols and (self.shown_cols - cols) or 0
   if self.screen then
@@ -1974,6 +2008,10 @@ end
 function METHODS:layout()
   local screen = self.screen
   if not screen then return nil end
+  -- A SHORT FRAME HAS NO ROWS TO SHIFT (Fable, 03/12): the bar owns the last row and the transcript the
+  -- rows above it, so the self-wake row has none of its own - and the shift below is arithmetic on
+  -- `screen.status`, which a short frame deliberately does not have.
+  if screen.short then return screen end
   if not self:has_wakes() then return screen end
   -- The wake row is the one directly above the status bar. In the boxed layout every other row is named
   -- absolutely and the native editor owns them, so only the fallback's rows move.
@@ -2020,10 +2058,16 @@ end
 function METHODS:session_address()
   local screen = self:layout()
   if not screen then return nil end
+  -- A row or nothing: a short frame has no row for this line, and `tostring(nil)` in an escape sequence
+  -- is the string "nil", which the terminal reads as row 0 - the row above the first one.
+  local row
   if self.editor and self.editor_ready and self.stdout and host and host.panel then
-    return "\27[" .. tostring(screen.session or screen.status) .. ";1H"
+    row = screen.session or screen.status
+  else
+    row = screen.session or screen.content
   end
-  return "\27[" .. tostring(screen.session or screen.content) .. ";1H"
+  if not row then return nil end
+  return "\27[" .. tostring(row) .. ";1H"
 end
 
 -- Draw it, or clear it when it goes away. Bounded to its own row: it never wraps, never commits a
@@ -2244,8 +2288,11 @@ end
 -- view: a transcript has no row to blank.
 function METHODS:status_blank()
   if not self.screen then return end
-  if self.live then
-    self:control(CURSOR_SAVE .. "\27[" .. self:row("S") .. ";1H"
+  -- `row("S")` is nil on a short frame: there is no status row to take the line back from, and the
+  -- pinned request's row must not be erased in its place.
+  local row = self:row("S")
+  if self.live and row then
+    self:control(CURSOR_SAVE .. "\27[" .. row .. ";1H"
       .. string.rep(" ", self.shown_cols) .. "\27[K" .. CURSOR_RESTORE)
   end
   self.shown, self.shown_cols = nil, 0
@@ -2275,7 +2322,11 @@ function METHODS:screen_on()
   -- A resized window moves the rows with it. The old screen is given back (its scroll region with
   -- it) and a new one is laid out on the height the console now reports; without this, a window
   -- made smaller leaves output scrolling over the status and input rows for the life of the chat.
-  if self.screen and self.screen.status == screen.status and self.screen.input == screen.input then return self.screen end
+  -- The identity of a layout is its rows: `status` and `input` alone said "the same screen" for two
+  -- DIFFERENT short frames (both have no status row and the same input row), so a window 3 rows tall
+  -- that became 4 kept a region one row short. `region` moves with every height in both layouts.
+  if self.screen and self.screen.status == screen.status and self.screen.input == screen.input
+    and (self.screen.region == screen.region) then return self.screen end
   local resized = self.screen ~= nil
   if resized then self:unanimate(); self:screen_off() end
   self.screen = screen
@@ -2287,8 +2338,10 @@ function METHODS:screen_on()
   self.session_shown, self.session_shown_cols = nil, 0
   self:control("\27[1;" .. bottom .. "r")
   self:control("\27[" .. bottom .. ";1H\r\n")
-  self:control("\27[" .. screen.status .. ";1H\27[2K")
-  if self:session_content() then
+  -- A short frame has no status row (and no session row): `screen.status` is nil there, and
+  -- `"\27[nil;1H"` is an escape the terminal reads as row 0 - the row above the first one.
+  if screen.status then self:control("\27[" .. screen.status .. ";1H\27[2K") end
+  if screen.session and self:session_content() then
     self:control("\27[" .. tostring(screen.session or screen.content) .. ";1H\27[2K")
   end
   for row = screen.input_top or screen.input, screen.footer or screen.input do
@@ -2317,12 +2370,14 @@ function METHODS:screen_off()
   self.region_row, self.session_shown, self.session_shown_cols = nil, nil, 0
   if not screen then return end
   if self.editor and host.input_editor then pcall(host.input_editor, 0, self.limit, M.EDITOR_ROWS) end
-  self:control("\27[" .. screen.status .. ";1H\27[2K")
+  -- A short frame has no status row: erasing "row nil" is an escape for row 0, and the arithmetic
+  -- below (`math.max(footer, status)`) has no second number to weigh. The bar's own row is the last.
+  if screen.status then self:control("\27[" .. screen.status .. ";1H\27[2K") end
   for row = screen.input_top or screen.input, screen.footer or screen.input do
     self:control("\27[" .. row .. ";1H\27[2K")
   end
   self:control("\27[r")
-  self:control("\27[" .. math.max(screen.footer or screen.input, screen.status) .. ";1H\r\n")
+  self:control("\27[" .. math.max(screen.footer or screen.input, screen.status or 1) .. ";1H\r\n")
 end
 
 -- The welcome block, as something the view OWNS and can draw again.
