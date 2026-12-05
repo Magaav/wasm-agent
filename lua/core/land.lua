@@ -1314,6 +1314,83 @@ end
 -- `wa land ready <branch> <sha>` and this step reads it back. A recorded sha that no longer matches the
 -- branch's tip is a REFUSAL, not a silent upgrade: the branch moved after somebody said it was ready, and
 -- that is a human's decision.
+-- THE LIVE TIP (mission release-reads-live-main): a release takes main's tip from the REMOTE, asked when the
+-- run starts, not from whatever refs/remotes/origin/main this checkout last happened to hold. Measured 05/12:
+-- a cut planned 3beda0e1 - yesterday's tip - while main was fb99e2d2, because collect read the cached ref.
+-- The refusal has a name (release_origin_stale) so a reader can tell "the remote could not be asked" from
+-- "the remote was asked and this checkout could not follow it".
+function M.live_main(repo, runner)
+  local out = (runner or M.exec)("git -C " .. quote(slashes(repo)) .. " ls-remote --heads origin refs/heads/main", "", 120) or {}
+  local text = tostring(out.stdout or "") .. tostring(out.stderr or "")
+  if (out.code or 1) ~= 0 then
+    return nil, "git ls-remote --heads origin refs/heads/main exited " .. tostring(out.code) .. ": " .. first_line(text)
+  end
+  local sha = text:match("^(%x+)[%s%t]+refs/heads/main")
+  if not sha then return nil, "origin answered no refs/heads/main (" .. first_line(text) .. ")" end
+  return tostring(sha):lower()
+end
+
+-- <run> <repo> -> live sha, the source sentence | nil, nil, refusal. It FETCHES when the checkout's ref lags
+-- the remote, so the steps after collect read the same tip this one named.
+function M.release_origin(run, repo)
+  local evidence = sink(run, "collect")
+  local held = rev(repo, "origin/main")
+  local sha, why = M.live_main(repo)
+  if not sha then
+    evidence("collect: origin/main could not be read live: " .. tostring(why) .. "\n")
+    return nil, nil, { error = "release_origin_stale",
+      observed = "a release takes main's tip from the remote and it could not be asked: " .. tostring(why) ..
+        (held and (" (this checkout holds " .. tostring(held):sub(1, 12) .. ")") or " (this checkout holds no origin/main)"),
+      next = "git -C " .. slashes(repo) .. " fetch origin main   (read the error it prints, then wa release cut --run " .. tostring(run.id) .. " --resume)" }
+  end
+  if held ~= sha then
+    evidence("collect: origin/main on the remote is " .. tostring(sha):sub(1, 12) .. "; this checkout holds " ..
+      (held and tostring(held):sub(1, 12) or "nothing") .. " - fetching the live tip\n")
+    local fetched = git(run, repo, "fetch --quiet origin main")
+    evidence(command_line("fetch", "git fetch origin main"))
+    evidence((fetched.stdout or "") .. (fetched.stderr or ""))
+    local after = rev(repo, "origin/main")
+    if after ~= sha then
+      evidence("collect: after the fetch origin/main is " .. tostring(after) .. ", the remote said " .. sha .. "\n")
+      return nil, nil, { error = "release_origin_stale",
+        observed = string.format("origin/main is %s on the remote and %s in this checkout after git fetch origin main",
+          tostring(sha):sub(1, 12), tostring(after and tostring(after):sub(1, 12) or "unresolved")),
+        next = "git -C " .. slashes(repo) .. " fetch origin main   (it moved while this run read, or the fetch was refused), then wa release cut --run " .. tostring(run.id) .. " --resume" }
+    end
+  end
+  local source = "origin/main read live from origin (ls-remote, asked by this run): " .. tostring(sha):sub(1, 12)
+  evidence("collect: " .. source .. "\n")
+  if run.journal then run.journal.release_origin = { sha = sha, source = source, held_before = held } end
+  return sha, source
+end
+-- THE CHANGE SET OF A RELEASE (D3 on the release gate, 05/12): a release changes no path of its own, so it used
+-- to run the whole suite. But it does have a change set - everything since the last release - and that is
+-- exactly what it ships. The previous release is the newest v* tag reachable from the base: its green was
+-- judged on the content this release inherits unchanged, so the rows and checks the diff reaches run here and
+-- the rest stand on it, by name, in the plan.
+--
+-- <run> <repo> -> { paths, tag, commit } | nil, why. nil is not silent: impl.plan falls back to the whole
+-- suite and prints the reason, so an unreadable diff costs time and never coverage.
+function M.release_paths(run, repo)
+  local base = tostring((run.journal and run.journal.base) or "")
+  if base == "" then return nil, "this run has no base yet" end
+  local found = M.exec("git -C " .. quote(slashes(repo)) .. " describe --tags --abbrev=0 --match " .. quote("v*") .. " " .. quote(base), "", 120) or {}
+  local tag = ((found.code or 1) == 0) and first_line(tostring(found.stdout or "")) or ""
+  if tag == "" then
+    return nil, "no released tag (v*) is reachable from " .. base:sub(1, 12) .. ", so nothing says what this release inherits green"
+  end
+  local commit = rev(repo, tag .. "^{commit}")
+  if not commit then return nil, "the tag " .. tag .. " names no commit in this tree" end
+  local diff = M.exec("git -C " .. quote(slashes(repo)) .. " diff --name-only " .. quote(commit .. ".." .. base), "", 300) or {}
+  if (diff.code or 1) ~= 0 then
+    return nil, "git diff " .. tag .. ".." .. base:sub(1, 12) .. " exited " .. tostring(diff.code) .. ": " .. first_line(tostring(diff.stderr or ""))
+  end
+  local paths = {}
+  for line in tostring(diff.stdout or ""):gmatch("[^\r\n]+") do
+    if trim(line) ~= "" then paths[#paths + 1] = trim(line) end
+  end
+  return { paths = paths, tag = tag, commit = commit }
+end
 impl.collect = function(run, options)
   local evidence = sink(run, "collect")
   local repo = M.repo()
@@ -1354,8 +1431,20 @@ impl.collect = function(run, options)
   -- because picking either would silently drop one side's work.
   local incoming_main = rev(repo, "refs/remotes/" .. tracked .. "/main")
   local origin_main = rev(repo, "origin/main")
+  -- A RELEASE READS MAIN'S TIP LIVE, AND REFUSES RATHER THAN RELEASING A STALE REF (mission
+  -- release-reads-live-main): the two mains below answer the LANDING question (where can this branch merge);
+  -- a release's question is "what is main now", and only the remote can answer it.
+  local live_origin, live_source = nil, nil
+  if options.release then
+    local sha, source, refusal = M.release_origin(run, repo)
+    if not sha then return false, refusal end
+    live_origin, live_source = sha, source
+    origin_main = sha
+  end
   local base, base_ref = nil, nil
-  if incoming_main and origin_main then
+  if live_origin then
+    base, base_ref = live_origin, live_source
+  elseif incoming_main and origin_main then
     if incoming_main == origin_main then
       base, base_ref = incoming_main, incoming .. "/main == origin/main"
     elseif is_ancestor(repo, incoming_main, origin_main) then
@@ -2063,12 +2152,26 @@ impl.plan = function(run, options)
   local report_problem = M.report_in_tree_refusal(run, evidence)
   if report_problem then return false, report_problem end
   if run.journal.release then
-    -- A RELEASE CHANGES NO PATH (its tree IS main) and still takes the full path: every check, the node
-    -- release, every step after the gate. The plan is built the way an unreadable diff is - nothing is
-    -- narrowed - and then says what it really is.
-    local plan = M.build_plan(run, {}, { "release of main's tip" }, M.ring(options))
-    plan.classifier, plan.unknown_paths, plan.rows_why = "release", nil, nil
-    plan.why = "a release is cut from main's tip: the whole gate (kept where this tree already passed it), then the node release"
+    -- A RELEASE CHANGES NO PATH OF ITS OWN AND STILL TAKES THE FULL STEP PATH: the node release and every step
+    -- after the gate. What it does NOT have to do is run the whole suite: M.release_paths gives it the change
+    -- set since the last released tag, and the gate runs the rows and checks that set reaches. The STEPS are
+    -- forced to the compiled set because a small diff must not skip the node release; only the gate narrows.
+    -- When the change set cannot be read, nothing is narrowed and the plan says why.
+    local derived, derived_why = M.release_paths(run, repo)
+    local plan
+    if derived and #derived.paths > 0 then
+      plan = M.build_plan(run, derived.paths, nil, M.ring(options))
+      plan.classifier, plan.unknown_paths, plan.rows_why = "release-since-" .. derived.tag, nil, nil
+      plan.release_base = { tag = derived.tag, commit = derived.commit, paths = #derived.paths }
+      plan.why = string.format("a release cut from main: the %d path(s) since %s (%s) are its change set, so the rows and checks they reach run here and the rest stand on the green of that release",
+        #derived.paths, derived.tag, tostring(derived.commit):sub(1, 12))
+    else
+      plan = M.build_plan(run, {}, { "release of the tip of main" }, M.ring(options))
+      plan.classifier, plan.unknown_paths, plan.rows_why = "release", nil, nil
+      plan.why = "a release cut from main: the whole gate (" .. tostring(derived_why) .. "), then the node release"
+    end
+    -- The release always publishes a version: its steps are the compiled set whatever the diff looks like.
+    plan.steps = M.plan_steps("compiled")
     for _, name in ipairs({ "review", "merge", "push", "main" }) do
       plan.steps[name] = { action = "skip", why = "nothing to land: a release is cut from main's tip" }
     end
