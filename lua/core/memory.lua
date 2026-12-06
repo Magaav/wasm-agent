@@ -1167,6 +1167,9 @@ end
 
 function M.process_identity() return process_identity() end
 
+-- WHAT THIS PROCESS LAST CLAIMED, per session: presence_beat re-takes the row with it (see there).
+local presence_claims = {}
+
 function M.presence_begin(session_id, opts)
   opts = opts or {}
   if type(session_id) ~= "string" or session_id == "" then return nil, "presence_requires_session" end
@@ -1184,6 +1187,7 @@ function M.presence_begin(session_id, opts)
     .. "ON CONFLICT(session_id) DO UPDATE SET pid=excluded.pid,boot=excluded.boot,role=excluded.role,"
     .. "lease=excluded.lease,started_at=excluded.started_at,heartbeat_at=excluded.heartbeat_at",
     {session_id, who.pid, who.boot, tostring(opts.role or ""), lease, now, now})
+  presence_claims[session_id] = { role = tostring(opts.role or ""), lease = lease }
   return { pid = who.pid, boot = who.boot, lease = lease, at = now }
 end
 
@@ -1194,6 +1198,20 @@ function M.presence_beat(session_id)
   if who.pid == 0 then return false end
   exec("UPDATE session_presence SET heartbeat_at=? WHERE session_id=? AND pid=? AND boot=?",
     {host.now(), session_id, who.pid, who.boot})
+  -- A BEAT THAT MOVED NO ROW IS NOT A BEAT (measured 06/12). There is ONE row per session and the last process to
+  -- open the session holds it: `wa serve` opened this one, and from then on every turn the terminal's own process
+  -- served updated "WHERE pid = mine" - nothing - so the heartbeat stood still while the session was working.
+  -- The landing lane read that as owner_ended, rejected two proved branches and stopped itself twice. The process
+  -- that is serving a step IS the live one: when the row names another process, this one takes it back with
+  -- what it claimed when it opened the session.
+  local claim = presence_claims[session_id]
+  if claim then
+    local ok, rows = pcall(query, "SELECT pid,boot FROM session_presence WHERE session_id=?", { session_id })
+    local row = ok and type(rows) == "table" and rows[1] or nil
+    if not row or tonumber(row.pid) ~= who.pid or tostring(row.boot or "") ~= who.boot then
+      M.presence_begin(session_id, claim)
+    end
+  end
   return true
 end
 
@@ -1201,6 +1219,7 @@ function M.presence_end(session_id)
   if type(session_id) ~= "string" or session_id == "" then return false end
   if not presence_table() then return false end
   local who = process_identity()
+  presence_claims[session_id] = nil
   exec("DELETE FROM session_presence WHERE session_id=? AND pid=? AND boot=?",
     {session_id, who.pid, who.boot})
   return true

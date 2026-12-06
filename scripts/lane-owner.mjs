@@ -139,6 +139,20 @@ if (cmd === 'grant') {
   if (sub.status === 5) { audit(home, {event: 'request_refused', session, branch, sha, why: 'policy_never'}); refuse(5, (sub.stderr || '').trim()); }
   if (sub.status !== 0) refuse(3, `queue.mjs submit failed: ${(sub.stderr || sub.stdout || '').trim()}`);
   const queued = JSON.parse(sub.stdout.trim().split('\n').pop());
+  // THE SAME BRANCH AND SHA, ASKED AGAIN AFTER THE LANE REFUSED ITS OWN OWNER CHECK (06/12): submit is idempotent,
+  // so the request came back as the closed one and nothing ran - the owner had to mint a new sha and prove it
+  // again to be heard. A rejection for a lane bug is reopened by the owner's own request; any other rejection is an
+  // answer, and stays closed (reopenRejected decides which, the same rule the operator's reopen uses).
+  if (queued.created === false) {
+    const db = openJournal(path.join(home, '.wasm-agent', 'lane', 'landing-queue.db'));
+    try {
+      const closed = db.prepare('SELECT verdict FROM verdicts WHERE req = ?').get(queued.id);
+      if (closed && closed.verdict === 'rejected') {
+        const again = reopenRejected(db, queued.id, {why: `requested again by its owner ${session}`, home, by: 'its owner'});
+        if (!again.ok) refuse(3, `refused: #${queued.id} ${branch}@${sha.slice(0, 12)} was rejected and stays closed - ${again.why}. Nothing was queued.`);
+      }
+    } finally { db.close(); }
+  }
   let review = null;
   if (lines > REVIEW_LINES) {
     const db = openJournal(path.join(home, '.wasm-agent', 'lane', 'landing-queue.db'));
