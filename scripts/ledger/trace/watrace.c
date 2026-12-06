@@ -5,8 +5,15 @@
  * is. This library is preloaded into the row and every process it starts, and appends one line per question
  * to $WA_TRACE_FILE:
  *
- *     <kind>\t<ok>\t<absolute path>\n      kind: o open-for-read  w open-for-write  s stat/access
- *                                               d directory listing  x the executable itself
+ *     <kind>\t<ok>\t<pid>\t<absolute path>\n   kind: o open-for-read  w open-for-write  s stat/access
+ *                                                   d directory listing  x the executable itself
+ *     g\t<flag>\t<pid>\t<cwd>\x1f<arg>\x1f<arg>...  a git process says what it was ASKED (flag 1 = its
+ *                                                   environment redirects the repository, or the line was cut)
+ *
+ * WHY GIT'S QUESTION AND NOT ONLY ITS FILES. A commit rewrites .git/index and moves a ref whatever it changed, so
+ * a row that ran `git ls-files scripts/` looked - by the files git read - as if every commit were its input
+ * (measured 06/12: 52 rows ran again after a documentation-only commit for that alone). What the row learned is
+ * the ANSWER; the ledger asks the same question again and compares answers.
  *
  * WHAT IT CANNOT SEE, said here because the ledger's soundness rests on it: a statically linked program
  * (no dynamic loader, so no preload), and a raw syscall this file does not name. `scripts/ledger/test.sh`
@@ -55,6 +62,7 @@ static void note(char kind, int dirfd, const char *path, int ok) {
   char base[PATH_MAX];
   size_t n = 0;
   line[n++] = kind; line[n++] = '\t'; line[n++] = ok ? '1' : '0'; line[n++] = '\t';
+  n += (size_t)snprintf(line + n, 24, "%ld\t", (long)RAW(SYS_getpid));
   if (path[0] != '/') {
     ssize_t got = -1;
     if (dirfd == AT_FDCWD) {
@@ -83,6 +91,38 @@ __attribute__((constructor)) static void watrace_init(void) {
   char exe[PATH_MAX];
   ssize_t got = RAW(SYS_readlinkat, AT_FDCWD, "/proc/self/exe", exe, sizeof exe - 1);
   if (got > 0) { exe[got] = 0; note('x', AT_FDCWD, exe, 1); }
+  else return;
+  const char *base = strrchr(exe, '/');
+  base = base ? base + 1 : exe;
+  if (strcmp(base, "git") != 0) return;
+  /* A git process: its working directory and its arguments, in one line. */
+  if (trace_fd == -2) { busy = 1; trace_open(); busy = 0; }
+  if (trace_fd < 0) return;
+  char line[4096];
+  int redirected = getenv("GIT_DIR") || getenv("GIT_WORK_TREE") || getenv("GIT_INDEX_FILE")
+                || getenv("GIT_OBJECT_DIRECTORY") || getenv("GIT_NAMESPACE");
+  size_t n = (size_t)snprintf(line, 64, "g\t%d\t%ld\t", redirected ? 1 : 0, (long)RAW(SYS_getpid));
+  size_t flag_at = 2;
+  if (RAW(SYS_getcwd, line + n, sizeof line - n - 2) <= 0) return;
+  n += strlen(line + n);
+  int fd = (int)RAW(SYS_openat, AT_FDCWD, "/proc/self/cmdline", O_RDONLY | O_CLOEXEC, 0);
+  if (fd < 0) return;
+  line[n++] = 0x1f;
+  ssize_t r = RAW(SYS_read, fd, line + n, sizeof line - n - 2);
+  char probe;
+  int cut = r < 0 || RAW(SYS_read, fd, &probe, 1) > 0;
+  RAW(SYS_close, fd);
+  if (r < 0) r = 0;
+  for (ssize_t i = 0; i < r; i++) {
+    char c = line[n + (size_t)i];
+    if (c == 0) line[n + (size_t)i] = 0x1f;
+    else if (c == '\n' || c == '\t' || c == 0x1f) { cut = 1; line[n + (size_t)i] = ' '; }
+  }
+  n += (size_t)r;
+  while (n > 0 && line[n - 1] == 0x1f) n--;
+  if (cut) line[flag_at] = '1';
+  line[n++] = '\n';
+  (void)!RAW(SYS_write, trace_fd, line, n);
 }
 
 #define NEXT(name) ({ static __typeof__(&name) real; if (!real) real = dlsym(RTLD_NEXT, #name); real; })

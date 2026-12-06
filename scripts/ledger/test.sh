@@ -16,4 +16,26 @@ echo "--7 go back to an earlier state: HIT expected (older record)"; rm sub/new;
 echo "--8 a red row is never stored"; $L run --tree /tmp/tree --name red -- bash -c 'cat a.txt >/dev/null; exit 3'; echo "rc=$?"; $L run --tree /tmp/tree --name red -- bash -c 'cat a.txt >/dev/null; exit 3'; echo "rc=$?"
 echo "--9 same tree content at another path: HIT expected"; cp -r /tmp/tree /tmp/tree2; cd /tmp/tree2; $L run --tree /tmp/tree2 --name demo -- bash -c "$row"; echo "rc=$?"
 echo "--10 an explicit input changes: MISS expected"; $L run --tree /tmp/tree2 --name demo --input bin=aaa -- bash -c "$row" | tail -1; $L run --tree /tmp/tree2 --name demo --input bin=aaa -- bash -c "$row" | tail -1; $L run --tree /tmp/tree2 --name demo --input bin=bbb -- bash -c "$row" | tail -1
+echo "--11 git is ASKED, not read: a commit that does not change the answer is a HIT"
+rm -rf /tmp/gt && mkdir -p /tmp/gt/scripts /tmp/gt/docs && cd /tmp/gt && git init -q . && git config user.email t@t && git config user.name t
+echo a > scripts/one.sh; echo d > docs/d.md; git add -A && git commit -q -m first
+grow='git ls-files scripts/ | wc -l >/dev/null; git status --porcelain scripts/ >/dev/null; exit 0'
+$L run --tree /tmp/gt --name gitrow -- bash -c "$grow" | tail -1
+echo more >> docs/d.md; git commit -q -am "docs only"
+$L run --tree /tmp/gt --name gitrow -- bash -c "$grow" | tail -1
+echo "--12 a commit that changes the answer is a MISS"
+echo b > scripts/two.sh; git add -A && git commit -q -m "a new script"
+$L run --tree /tmp/gt --name gitrow -- bash -c "$grow" | tail -1
+echo "--13 a row that asks for HEAD runs after every commit (it depends on the commit)"
+$L run --tree /tmp/gt --name headrow -- bash -c 'git rev-parse HEAD >/dev/null' | tail -1
+echo x >> docs/d.md; git commit -q -am "docs again"
+$L run --tree /tmp/gt --name headrow -- bash -c 'git rev-parse HEAD >/dev/null' | tail -1
+echo "--14 a row whose git WRITES falls back to the files: MISS after any commit"
+$L run --tree /tmp/gt --name writerow -- bash -c 'git ls-files >/dev/null; git update-index --refresh >/dev/null' | tail -1
+echo y >> docs/d.md; git commit -q -am "docs third"
+$L run --tree /tmp/gt --name writerow -- bash -c 'git ls-files >/dev/null; git update-index --refresh >/dev/null' | tail -1
+echo "--15 a row that reads .git/HEAD itself (not through git) depends on the file"
+$L run --tree /tmp/gt --name rawrow -- bash -c 'cat .git/HEAD >/dev/null; git ls-files >/dev/null' | tail -1
+git checkout -q -b other
+$L run --tree /tmp/gt --name rawrow -- bash -c 'cat .git/HEAD >/dev/null; git ls-files >/dev/null' | tail -1
 echo "--stats"; $L stats

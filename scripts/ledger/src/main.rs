@@ -24,6 +24,12 @@
 //! temp directories, /proc, /dev, /sys, every `--ignore` prefix and Git's immutable object store are not
 //! inputs. `--input k=v` adds what no path can say (the digest of the binary a row runs from a scratch path).
 //!
+//! GIT IS ASKED, NOT READ. A commit rewrites .git/index and moves a ref whatever it changed. When every git
+//! process a row started inside the tree asked a READ-ONLY question (ls-files, rev-parse, status, diff, log ...),
+//! the input is that question (`Q:`) and its answer now; the files git itself read under .git are then not
+//! inputs. One git command outside the list, or one whose environment redirects the repository, and the row
+//! falls back to the files - which is slower and still sound.
+//!
 //! WHAT IT TRUSTS, and so what must be judged: that the recorder saw every question. `judge-trace.sh` holds
 //! it against strace; a row with an empty trace is never stored.
 //!
@@ -173,6 +179,82 @@ fn rust_sources(tree: &Path) -> String {
     format!("g:{}", h.hex())
 }
 
+/// The git subcommands that only ANSWER: they change no ref, no index and no working file. Anything else makes
+/// the row fall back to the files git read.
+fn git_reads_only(sub: &str, rest: &[String]) -> bool {
+    let has = |flag: &str| rest.iter().any(|a| a == flag);
+    match sub {
+        "rev-parse" | "ls-files" | "status" | "diff" | "diff-tree" | "diff-index" | "diff-files" | "log" | "show"
+        | "cat-file" | "merge-base" | "for-each-ref" | "describe" | "rev-list" | "ls-tree" | "show-ref" | "name-rev"
+        | "check-ignore" | "check-attr" | "var" | "version" | "grep" | "blame" | "shortlog" | "count-objects"
+        | "merge-tree" | "ls-remote" | "is-ancestor" => true,
+        "hash-object" => !has("-w"),
+        "config" => has("--get") || has("--get-all") || has("--list") || has("-l") || has("--get-regexp")
+            || rest.iter().filter(|a| !a.starts_with('-')).count() == 1,
+        "branch" => has("--show-current") || has("--list") || has("-a") || has("-r") || has("--contains") || rest.is_empty(),
+        "symbolic-ref" => rest.iter().filter(|a| !a.starts_with('-')).count() <= 1,
+        "worktree" => rest.first().map(|a| a == "list").unwrap_or(false),
+        "remote" => rest.is_empty() || has("-v") || rest.first().map(|a| a == "get-url" || a == "show").unwrap_or(false),
+        "tag" => rest.is_empty() || has("-l") || has("--list") || has("--points-at") || has("--contains"),
+        "stash" => rest.first().map(|a| a == "list").unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// One git process as the recorder saw it: where it stood and what it was asked. `None` when the question is
+/// not about this tree (a scratch repository); `Err` when it is and cannot be asked again safely.
+fn git_question(tree: &str, cwd: &str, argv: &[String], redirected: bool) -> Option<Result<String, String>> {
+    let mut dir = normal(cwd);
+    let mut i = 1;
+    let mut globals: Vec<String> = Vec::new();
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        if a == "-C" && i + 1 < argv.len() {
+            let to = &argv[i + 1];
+            dir = if to.starts_with('/') { normal(to) } else { normal(&format!("{}/{}", dir, to)) };
+            i += 2;
+        } else if a == "-c" && i + 1 < argv.len() { globals.push("-c".into()); globals.push(argv[i + 1].clone()); i += 2; }
+        else if a == "--no-pager" || a == "--no-optional-locks" || a == "--literal-pathspecs" || a == "--no-replace-objects" { i += 1; }
+        else if a.starts_with("--git-dir") || a.starts_with("--work-tree") || a.starts_with("--namespace") || a.starts_with("--exec-path") {
+            let inside = dir == tree || dir.starts_with(&format!("{}/", tree)) || a.contains(tree);
+            return if inside { Some(Err(format!("git was given {}", a))) } else { None };
+        } else { break; }
+    }
+    let inside = dir == tree || dir.starts_with(&format!("{}/", tree));
+    if !inside { return None; }
+    if redirected { return Some(Err("a git process ran with its repository redirected by the environment".into())); }
+    if i >= argv.len() { return Some(Ok(String::new())); } // bare `git`: asks nothing
+    let sub = argv[i].as_str();
+    let rest = &argv[i + 1..];
+    if !git_reads_only(sub, rest) { return Some(Err(format!("git {} is not a read-only question", sub))); }
+    let relative = if dir == tree { String::new() } else { dir[tree.len() + 1..].to_string() };
+    let mut parts: Vec<String> = vec![relative];
+    parts.extend(globals);
+    for a in &argv[i..] { parts.push(a.replace(tree, "{TREE}")); }
+    Some(Ok(parts.join("\x1f")))
+}
+
+/// Ask git the recorded question again, in this tree, and digest the answer (its output and its exit code).
+fn git_answer(question: &str, tree: &Path) -> String {
+    let tree_text = tree.to_string_lossy().into_owned();
+    let mut parts = question.split('\x1f');
+    let relative = parts.next().unwrap_or("");
+    let args: Vec<String> = parts.map(|a| a.replace("{TREE}", &tree_text)).collect();
+    let dir = if relative.is_empty() { tree.to_path_buf() } else { tree.join(relative) };
+    if !dir.is_dir() { return "-".into(); }
+    let mut command = Command::new("git");
+    command.current_dir(&dir).args(&args).env("GIT_OPTIONAL_LOCKS", "0").env("GIT_TERMINAL_PROMPT", "0").env_remove("LD_PRELOAD").env_remove("WA_TRACE_FILE");
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE", "GIT_PAGER", "PAGER"] { command.env_remove(name); }
+    command.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    match command.output() {
+        Err(_) => "?".into(),
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stdout).replace(&tree_text, "{TREE}");
+            format!("q:{}:{}", out.status.code().unwrap_or(-1), sha_bytes(text.as_bytes()))
+        }
+    }
+}
+
 /// Lexical normalisation: the recorder writes what the row asked, `..` and `.` included.
 fn normal(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
@@ -208,6 +290,7 @@ fn current(key: &str, tree: &Path, extra: &BTreeMap<String, String>) -> String {
     if let Some(rest) = key.strip_prefix("A:") { return digest_outside(Path::new(rest)); }
     if let Some(rest) = key.strip_prefix("X:") { return extra.get(rest).cloned().unwrap_or_else(|| "-".into()); }
     if key == "G:rust" { return rust_sources(tree); }
+    if let Some(rest) = key.strip_prefix("Q:") { return git_answer(rest, tree); }
     "?".into()
 }
 
@@ -220,6 +303,12 @@ fn first_moved(record: &Record, tree: &Path, extra: &BTreeMap<String, String>) -
         let now = current(key, tree, extra);
         if &now != was {
             let what = if was == "-" { "appeared" } else if now == "-" { "is gone" } else { "changed" };
+            if let Some(question) = key.strip_prefix("Q:") {
+                let mut parts = question.split('\x1f');
+                let relative = parts.next().unwrap_or("");
+                let asked: Vec<&str> = parts.collect();
+                return Some(format!("git {} answers differently{}", asked.join(" "), if relative.is_empty() { String::new() } else { format!(" in {}", relative) }));
+            }
             return Some(format!("{} {}", &key[key.find(':').map(|i| i + 1).unwrap_or(0)..], what));
         }
     }
@@ -390,12 +479,36 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
     let tree_prefix = format!("{}/", tree);
     let mut written: BTreeSet<String> = BTreeSet::new();
     let mut asked: BTreeMap<String, bool> = BTreeMap::new(); // path -> was it listed
+    let mut by_other: BTreeSet<String> = BTreeSet::new();    // paths a process that is NOT git asked about
+    let mut git_pids: BTreeSet<String> = BTreeSet::new();
+    let mut questions: BTreeSet<String> = BTreeSet::new();
+    let mut git_refused: Option<String> = None;
+    // Two passes: a git process's own line is written by its constructor, before any path it asks about.
+    for line in text.lines() {
+        let cols: Vec<&str> = line.splitn(4, '\t').collect();
+        if cols.len() == 4 && cols[0] == "g" {
+            git_pids.insert(cols[2].to_string());
+            let mut fields = cols[3].split('\x1f');
+            let cwd = fields.next().unwrap_or("");
+            let argv: Vec<String> = fields.map(|a| a.to_string()).collect();
+            if cols[1] != "0" && git_question(&tree, cwd, &argv, false).is_some() {
+                git_refused.get_or_insert("a git line was cut or its repository was redirected".into());
+                continue;
+            }
+            match git_question(&tree, cwd, &argv, false) {
+                None => {}
+                Some(Ok(question)) => { if !question.is_empty() { questions.insert(question); } }
+                Some(Err(why)) => { git_refused.get_or_insert(why); }
+            }
+        }
+    }
     let mut lines = 0usize;
     let mut builds = false;
     for line in text.lines() {
-        let mut cols = line.splitn(3, '\t');
-        let (kind, _ok, path) = match (cols.next(), cols.next(), cols.next()) { (Some(k), Some(o), Some(p)) => (k, o, p), _ => continue };
+        let mut cols = line.splitn(4, '\t');
+        let (kind, _ok, pid, path) = match (cols.next(), cols.next(), cols.next(), cols.next()) { (Some(k), Some(o), Some(i), Some(p)) => (k, o, i, p), _ => continue };
         lines += 1;
+        if kind == "g" { continue; }
         // SQLite is handed `file:/abs/path?mode=ro`; the recorder sees a relative name and joins it to the cwd.
         let path = match path.find("/file:/") {
             Some(at) => { let rest = &path[at + 6..]; normal(rest.split('?').next().unwrap_or(rest)) }
@@ -406,6 +519,7 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
             if program == "cargo" || program == "rustc" { builds = true; }
         }
         if kind == "w" { written.insert(path); continue; }
+        if !git_pids.contains(pid) { by_other.insert(path.clone()); }
         let listed = asked.entry(path).or_insert(false);
         if kind == "d" { *listed = true; }
     }
@@ -413,8 +527,14 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
     let mut inputs: BTreeMap<String, String> = BTreeMap::new();
     let store_root = normal(&store().to_string_lossy());
     let store_prefix = format!("{}/", store_root);
+    // Git's own reading of a repository is replaced by its questions when every question could be asked again.
+    let git_asked = git_refused.is_none();
+    let in_git_dir = |path: &str| path.contains("/.git/") || path.ends_with("/.git");
     for (path, listed) in &asked {
         if written.contains(path) { continue; }
+        // What ONLY git asked about - under .git, or a tracked file it stat'ed to answer `status` - is covered by
+        // asking the question again (measured by this crate's own test: `git status scripts/` stats docs/ too).
+        if git_asked && !by_other.contains(path) && (in_git_dir(path) || path.starts_with(&tree_prefix)) { continue; }
         if path == &tree { continue; }
         if let Some(relative) = path.strip_prefix(&tree_prefix) {
             // Git's object store is content-addressed and append-only: an object that is there never changes,
@@ -445,6 +565,7 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
     }
     for (name, value) in &args.extra { inputs.insert(format!("X:{}", name), value.clone()); }
     if builds { inputs.insert("G:rust".into(), rust_sources(&args.tree)); }
+    if git_asked { for question in &questions { inputs.insert(format!("Q:{}", question), git_answer(question, &args.tree)); } }
     Ok(inputs)
 }
 

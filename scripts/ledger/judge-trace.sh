@@ -14,7 +14,7 @@ tmp=$(mktemp -d)
 WA_TRACE_FILE=$tmp/trace LD_PRELOAD=$so "$@" >/dev/null 2>&1; rc1=$?
 strace -f -qq -y -e trace=%file,execve -o "$tmp/strace" "$@" >/dev/null 2>&1; rc2=$?
 # What the recorder saw, inside the tree, normalised.
-cut -f3 "$tmp/trace" 2>/dev/null | grep -F "$tree/" | python3 -c '
+grep -v '^g' "$tmp/trace" 2>/dev/null | cut -f4 | grep -F "$tree/" | python3 -c '
 import sys,os
 for l in sys.stdin: print(os.path.normpath(l.rstrip("\n")))' | sort -u > "$tmp/recorded"
 # What the kernel was asked: every quoted path of a file call, resolved against the dirfd strace printed.
