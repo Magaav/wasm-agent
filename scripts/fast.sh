@@ -838,11 +838,27 @@ export TMPDIR="$work/tmp" GATE_ROOT="$work"
 mkdir -p "$work/rows" 2>/dev/null || true
 export WA_TEST_ROOT="$work/rows"
 export FAST_BIN="$bin" FAST_ROOT="$(native "$ROOT")" FAST_WORK="$work" NAMED_SKIPS="$named_skips"
+# THE LEDGER (06/12, WA_LEDGER=1; scripts/lib/fast-ledger.sh): a row that passed is not run again while everything
+# it read is unchanged. Off unless asked for, and then the runner is exactly what it was.
+. "$ROOT/scripts/lib/fast-ledger.sh"
+wa_ledger_prepare "$bin" "$work" "$scratch_root"
+export -f wa_ledger_on wa_ledger_never_lua wa_ledger_check wa_ledger_trace_file wa_ledger_store
 mkdir -p "$FAST_WORK/logs"
 # The definition of "run this test hermetically" lives in scripts/lib/fast-row-exec.sh, so the
 # watchdog test can RUN it instead of grepping for it.
 run_lua() { # <script> -> one TSV row: exit, ms, script, verdict line, verdict kind
   f=$1; s=$(fast_now_ms); code=0; kind=ok
+  # THE LEDGER FIRST: a row whose recorded inputs are all unchanged passed already, and is not started.
+  local ledger_trace='' ledger_line=''
+  if wa_ledger_on && ! wa_ledger_never_lua "$f"; then
+    if ledger_line=$(wa_ledger_check "lua:$f"); then
+      printf '%s\n' "$ledger_line" > "$FAST_WORK/logs/$(basename "$f").out" 2>/dev/null
+      record_row pass lua "$f" 0 0 0 ''
+      printf '0\t0\t%s\t%s\tok\n' "$f" "$(printf '%s' "$ledger_line" | tr '\t' ' ' | cut -c1-160)"
+      return
+    fi
+    ledger_trace=$(wa_ledger_trace_file "lua:$f")
+  fi
   # A scratch home that cannot be made is the machine (the same signature the classifier reads in a
   # test's output: `mkdir ... -> nil`), never the tree. Reported as a row so it is counted, retried and
   # named rather than vanishing into a failed redirection.
@@ -856,7 +872,11 @@ run_lua() { # <script> -> one TSV row: exit, ms, script, verdict line, verdict k
   # runner's output, and the row's skip lines with it). `logs/` is the run's, so the verdict and the skip
   # lines are always readable, and a failing row's log is already where the FAIL line points.
   out="$FAST_WORK/logs/$(basename "$f").out"
-  lua_run "$f" "$h" > "$out" 2>&1; c=$?; code=$c
+  if [ -n "$ledger_trace" ]; then
+    WA_TRACE_FILE="$ledger_trace" LD_PRELOAD="$WA_LEDGER_TRACER" lua_run "$f" "$h" > "$out" 2>&1; c=$?; code=$c
+  else
+    lua_run "$f" "$h" > "$out" 2>&1; c=$?; code=$c
+  fi
   last=$(last_line_of "$out")
   # A row can pass while naming something it could not check (`SKIP <test>: <reason>`, a fixture that is
   # not installed, a component this machine cannot build). A skip inside a green row is invisible in this
@@ -887,6 +907,8 @@ run_lua() { # <script> -> one TSV row: exit, ms, script, verdict line, verdict k
   ms=$(( $(fast_now_ms) - s ))
   if [ "$c" = 0 ]; then
     record_row pass lua "$f" "$c" "$ms" 0 ''
+    # Stored only when the row said nothing it could not check: a pass with a named hole runs again.
+    if [ -n "$ledger_trace" ] && ! grep -q '^SKIP ' "$out" 2>/dev/null; then wa_ledger_store "lua:$f" "$ledger_trace" "$ms"; fi
   else
     record_row fail lua "$f" "$c" "$ms" "$( { [ "$kind" = environment ] || [ "$kind" = hung ]; } && echo 1 || echo 0)" "$(first_error_of "$out")"
   fi
@@ -1251,7 +1273,7 @@ check_drain() { # wait for the pool, then print each row's lines and add its cou
   done
   check_pending=""
 }
-check_alone() { check_drain; check_now "$@"; }
+check_alone() { check_drain; WA_LEDGER_NEVER=1 check_now "$@"; }
 # A STRAY LINE OF PROSE IS A RED ROW, NOT A WARNING (Fable 02/12 16:42Z). MEASURED: two comment lines of
 # scripts/ship-check.sh lost their "# " and bash ran them as commands on every proof; the row exited 0, so its log
 # carried "scripts/ship-check.sh: line 39: is: command not found" and nothing went red. bash -n cannot see it (it is
@@ -1293,6 +1315,18 @@ check_now() { name=$1; shift
     case "$(awk -F'\t' -v n="$name" '$2 == n { print $1; exit }' "$WA_FAST_CHECK_SELECTION" 2>/dev/null)" in
       skip) echo "fast: $name NOT RUN: $(awk -F'\t' -v n="$name" '$2 == n { print $3; exit }' "$WA_FAST_CHECK_SELECTION" 2>/dev/null)"; return 0 ;;
     esac
+  fi
+  # THE LEDGER FIRST (06/12): a check whose recorded inputs are all unchanged passed already, and is not started.
+  # Never for a row that measures the machine (check_alone sets WA_LEDGER_NEVER): its input is not the tree.
+  local ledger_trace='' ledger_line=''
+  if wa_ledger_on && [ -z "${WA_LEDGER_NEVER:-}" ]; then
+    if ledger_line=$(wa_ledger_check "check:$name"); then
+      ran=$((ran + 1))
+      echo "fast: $name ok (0ms)"; echo "fast:   $ledger_line"
+      record_row pass checks "$name" 0 0 0 ''
+      return 0
+    fi
+    ledger_trace=$(wa_ledger_trace_file "check:$name")
   fi
   s=$(fast_now_ms)
   # EVERY ROW HAS ITS OWN NODE HOME (29/11). WASM_AGENT_HOME is where the product keeps its state
@@ -1346,8 +1380,14 @@ check_now() { name=$1; shift
       > "$work/check-$name.log" 2>/dev/null
     c=1; WA_FAST_RETRY=environment
   else
-    WA_TEST_ROOT="$row_rows" WASM_AGENT_HOME="${WASM_AGENT_HOME:-$row_home}" \
-      wa_environment_retry "$name" "$work/check-$name.log" "$@"; c=$?
+    if [ -n "$ledger_trace" ]; then
+      WA_TRACE_FILE="$ledger_trace" LD_PRELOAD="$WA_LEDGER_TRACER" \
+      WA_TEST_ROOT="$row_rows" WASM_AGENT_HOME="${WASM_AGENT_HOME:-$row_home}" \
+        wa_environment_retry "$name" "$work/check-$name.log" "$@"; c=$?
+    else
+      WA_TEST_ROOT="$row_rows" WASM_AGENT_HOME="${WASM_AGENT_HOME:-$row_home}" \
+        wa_environment_retry "$name" "$work/check-$name.log" "$@"; c=$?
+    fi
   fi
   for v in ${row_env_saved[@]+"${row_env_saved[@]}"}; do export "${v?}"; done
   ran=$((ran + 1)); ms=$(( $(fast_now_ms) - s ))
@@ -1389,6 +1429,7 @@ check_now() { name=$1; shift
       record_row skip checks "$name" "$c" "$ms" 0 "$skip_reason"
       return 0
     fi
+    wa_ledger_store "check:$name" "$ledger_trace" "$ms"
     echo "fast: $name ok (${ms}ms)"; record_row pass checks "$name" "$c" "$ms" 0 ''; return 0
   fi
   fails=$((fails + 1))
@@ -2249,6 +2290,10 @@ check selection-state node scripts/test-selection-state.cjs "$bin"
 check module-report-selftest bash scripts/test-module-report.sh
 # The pin above, proved on a fake shim: a row under a scratch HOME must reach the installed tool, not the shim.
 check tool-pin bash scripts/test-tool-pin.sh
+# THE LEDGER'S OWN CONTRACT (scripts/ledger/test.sh): what is a HIT and what is a MISS, case by case - an input that
+# moved, a file that appeared, a listing, a red row, git asked rather than read, the Lua inside the binary. It builds
+# the two instruments from this tree and uses a scratch store, so it holds the ledger whether or not WA_LEDGER is on.
+check ledger-contract bash scripts/ledger/test.sh
 # The Rust build row's own shape: the number it records is the compile the test row below reuses (not a
 # second release build), and every duration goes through a portable clock. Static by design, so it runs
 # where the build rows themselves are skipped for want of a toolchain.

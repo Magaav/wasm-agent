@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# THE LEDGER'S CONTRACT: what is a HIT and what is a MISS, case by case.
+#
+# Builds the two instruments from this tree (trace/watrace.c, src/main.rs) into a scratch directory, uses a scratch
+# store, and holds each rule the ledger's soundness rests on. A case prints `ok` or `FAIL`; the last line is the
+# count, and the exit code is the number of failed cases (capped at 1).
+#
+#   bash scripts/ledger/test.sh
+#
+# SKIP (exit 0, said by name) where gcc or rustc is not on this machine: the ledger is then OFF there too
+# (scripts/lib/fast-ledger.sh says so), so there is nothing to hold.
+set -uo pipefail
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+command -v gcc >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1 || { echo "SKIP ledger-contract: gcc or rustc is not on this machine, so the ledger's instruments cannot be built here"; exit 0; }
+work=$(mktemp -d "${TMPDIR:-/tmp}/wa-ledger-test.XXXXXX") || exit 1
+trap 'rm -rf "$work"' EXIT
+gcc -O2 -fPIC -shared -o "$work/watrace.so" "$here/trace/watrace.c" -ldl 2>"$work/build.log" \
+  && rustc -O --edition 2021 -o "$work/wa-ledger" "$here/src/main.rs" 2>>"$work/build.log" \
+  || { echo "FAIL ledger-contract: the instruments do not build"; tail -5 "$work/build.log"; exit 1; }
+L="$work/wa-ledger"
+export WA_LEDGER_STORE="$work/store" WA_LEDGER_TRACER="$work/watrace.so"
+# The scratch is under /tmp, which the ledger never records: the trees under test live beside the home instead.
+base=$(mktemp -d "$HOME/.wa-ledger-test.XXXXXX") || exit 1
+trap 'rm -rf "$work" "$base"' EXIT
+
+checks=0; failed=0
+# expect <HIT|MISS> <label> <tree> <row name> [ledger flags...] -- <command...>
+expect() {
+  local want=$1 label=$2 tree=$3 name=$4; shift 4
+  local out; out=$("$L" run --tree "$tree" --name "$name" "$@" 2>&1)
+  checks=$((checks + 1))
+  if printf '%s\n' "$out" | grep -q "^ledger: $want "; then echo "ok   $label"
+  else failed=$((failed + 1)); echo "FAIL $label: wanted $want, got: $(printf '%s\n' "$out" | grep '^ledger:' | head -1)"; fi
+}
+
+# ---- files, absences, listings --------------------------------------------------------------------------------
+T="$base/tree"; mkdir -p "$T/sub"; cd "$T" || exit 1
+echo one > a.txt; echo two > sub/b.txt; echo unused > c.txt
+row='cat a.txt >/dev/null; ls sub >/dev/null; test -f maybe.txt && cat maybe.txt >/dev/null; exit 0'
+expect MISS "a row with no record runs"                         "$T" demo -- bash -c "$row"
+expect HIT  "the same inputs: it is not run again"              "$T" demo -- bash -c "$row"
+echo x >> c.txt
+expect HIT  "a file the row never read changed: still a hit"    "$T" demo -- bash -c "$row"
+echo x >> a.txt
+expect MISS "a file the row read changed"                       "$T" demo -- bash -c "$row"
+echo hi > maybe.txt
+expect MISS "a file the row looked for and did not find appears" "$T" demo -- bash -c "$row"
+touch sub/new
+expect MISS "a directory the row listed gains a file"           "$T" demo -- bash -c "$row"
+rm sub/new
+expect HIT  "the tree goes back to a state already proven"      "$T" demo -- bash -c "$row"
+mkdir -p sub/target sub/node_modules; touch sub/x.tmp
+expect HIT  "build output and a temp file in a listed directory are not the tree" "$T" demo -- bash -c "$row"
+expect MISS "a red row runs"                                    "$T" red -- bash -c 'cat a.txt >/dev/null; exit 3'
+expect MISS "and is never stored: it runs again"                "$T" red -- bash -c 'cat a.txt >/dev/null; exit 3'
+cp -r "$T" "$base/tree2"
+expect HIT  "the same content in another worktree is a hit"     "$base/tree2" demo -- bash -c "$row"
+expect MISS "a named input is part of the record"               "$base/tree2" demo --input bin=aaa -- bash -c "$row"
+expect HIT  "and unchanged it is a hit"                         "$base/tree2" demo --input bin=aaa -- bash -c "$row"
+expect MISS "and changed it is a miss"                          "$base/tree2" demo --input bin=bbb -- bash -c "$row"
+
+# ---- git is asked, not read ------------------------------------------------------------------------------------
+G="$base/gt"; mkdir -p "$G/scripts" "$G/docs"; cd "$G" || exit 1
+git init -q . && git config user.email t@t && git config user.name t
+echo a > scripts/one.sh; echo d > docs/d.md; git add -A && git commit -q -m first
+grow='git ls-files scripts/ | wc -l >/dev/null; git status --porcelain scripts/ >/dev/null; exit 0'
+expect MISS "a row that asks git a question"                    "$G" gitrow -- bash -c "$grow"
+echo more >> docs/d.md; git commit -q -am "docs only"
+expect HIT  "a commit that does not change git's answer: a hit" "$G" gitrow -- bash -c "$grow"
+echo b > scripts/two.sh; git add -A && git commit -q -m "a new script"
+expect MISS "a commit that changes the answer"                  "$G" gitrow -- bash -c "$grow"
+expect MISS "a row that asks for HEAD"                          "$G" headrow -- bash -c 'git rev-parse HEAD >/dev/null'
+echo x >> docs/d.md; git commit -q -am "docs again"
+expect MISS "runs after every commit: it depends on the commit" "$G" headrow -- bash -c 'git rev-parse HEAD >/dev/null'
+wrow='git ls-files >/dev/null; git update-index --refresh >/dev/null'
+expect MISS "a row whose git writes"                            "$G" writerow -- bash -c "$wrow"
+echo y >> docs/d.md; git commit -q -am "docs third"
+expect MISS "falls back to the files git read: any commit is a miss" "$G" writerow -- bash -c "$wrow"
+rrow='cat .git/HEAD >/dev/null; git ls-files >/dev/null'
+expect MISS "a row that reads .git/HEAD itself"                 "$G" rawrow -- bash -c "$rrow"
+git checkout -q -b other
+expect MISS "depends on that file, not on git's answer"         "$G" rawrow -- bash -c "$rrow"
+
+# ---- the Lua inside the binary ---------------------------------------------------------------------------------
+E="$base/et"; mkdir -p "$E/lua/core" "$E/bin"; cd "$E" || exit 1
+echo m > lua/core/m.lua; cp "$(command -v cat)" bin/wa    # a real program that is named wa
+expect MISS "a wa that reads the tree's Lua"                    "$E" tree-lua --embedded embedded=B1 -- bin/wa lua/core/m.lua
+expect HIT  "is not keyed on the binary's bytes"                "$E" tree-lua --embedded embedded=B2 -- bin/wa lua/core/m.lua
+expect MISS "a wa that reads none of the tree's Lua"            "$E" embedded-lua --embedded embedded=B1 -- bin/wa /dev/null
+expect HIT  "is a hit while the binary is the same"             "$E" embedded-lua --embedded embedded=B1 -- bin/wa /dev/null
+expect MISS "and a miss when the binary changed"                "$E" embedded-lua --embedded embedded=B2 -- bin/wa /dev/null
+
+# ---- the journal says why --------------------------------------------------------------------------------------
+checks=$((checks + 1))
+if "$L" why --tree "$E" --name embedded-lua --embedded embedded=B2 2>&1 | grep -q 'would be a HIT'; then echo "ok   why: an unchanged row is named a hit"
+else failed=$((failed + 1)); echo "FAIL why: an unchanged row is named a hit"; fi
+checks=$((checks + 1))
+# `why` exits 1 for a row that must run, and this script runs under pipefail: read the answer, then judge it.
+said=$("$L" why --tree "$G" --name headrow 2>&1 || true)
+if printf '%s
+' "$said" | grep -q 'would RUN - git rev-parse HEAD answers differently'; then echo "ok   why: a row that must run is told which input moved"
+else failed=$((failed + 1)); echo "FAIL why: a row that must run is told which input moved: $("$L" why --tree "$G" --name headrow 2>&1 | head -1)"; fi
+
+echo "ledger contract: $checks checks, $failed failed"
+[ "$failed" = 0 ]

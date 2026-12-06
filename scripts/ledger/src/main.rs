@@ -1,0 +1,626 @@
+//! wa-ledger: a test row's verdict, kept against the inputs the row really used (06/12/2026).
+//!
+//! THE LAW IT SERVES (Victor, 06/12): nothing runs twice when once is enough. A row that passed is not run
+//! again while everything it asked the filesystem about is unchanged - in this worktree, in another one, on
+//! main after the merge, at the health run, at the release. One store, so a verdict made at proof time is a
+//! HIT everywhere the same inputs are.
+//!
+//!   wa-ledger run  --tree <dir> --name <row> [--input k=v]... [--ignore <prefix>]... -- <command...>
+//!   wa-ledger why  --tree <dir> --name <row> [--input k=v]...
+//!   wa-ledger check --tree <dir> --name <row> [--input k=v]... [--embedded k=v]... (exit 0 = need not run)
+//!   wa-ledger store --tree <dir> --name <row> [--input k=v]... [--ignore p]... --trace <file> --seconds <n>
+//!   wa-ledger stats
+//!
+//! `check` and `store` are `run` in two halves, for a runner whose rows are shell functions it must start itself.
+//!
+//! `run`: when a stored green record of <row> has every input unchanged it prints `ledger: HIT` and exits 0
+//! without running. Otherwise it says which input moved, runs the command under the recorder
+//! (trace/watrace.c, $WA_LEDGER_TRACER), and stores a record if - and only if - the command exited 0.
+//! A red row is never stored: it runs again every time. The command's own exit code is this program's.
+//!
+//! WHAT AN INPUT IS. Every path the row asked about: inside the tree it is kept relative to the tree and by
+//! CONTENT (a file's sha256, a directory's sorted listing, or `-` for "was not there" - absence is an input);
+//! outside the tree it is kept absolute and by size and modification time. Paths the row itself wrote, the
+//! temp directories, /proc, /dev, /sys, every `--ignore` prefix and Git's immutable object store are not
+//! inputs. `--input k=v` adds what no path can say (the digest of the binary a row runs from a scratch path).
+//!
+//! GIT IS ASKED, NOT READ. A commit rewrites .git/index and moves a ref whatever it changed. When every git
+//! process a row started inside the tree asked a READ-ONLY question (ls-files, rev-parse, status, diff, log ...),
+//! the input is that question (`Q:`) and its answer now; the files git itself read under .git are then not
+//! inputs. One git command outside the list, or one whose environment redirects the repository, and the row
+//! falls back to the files - which is slower and still sound.
+//!
+//! WHAT IT TRUSTS, and so what must be judged: that the recorder saw every question. `judge-trace.sh` holds
+//! it against strace; a row with an empty trace is never stored.
+//!
+//! No dependency, on purpose: `rustc -O src/main.rs` builds it, and it is in no lock file.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{exit, Command};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+// ---- sha256 (FIPS 180-4), so the tool needs nothing but a compiler ----------------------------------------
+const K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
+    0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+    0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
+    0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
+    0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+    0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+    0xc67178f2,
+];
+
+struct Sha256 { state: [u32; 8], buffer: Vec<u8>, length: u64 }
+
+impl Sha256 {
+    fn new() -> Self {
+        Sha256 {
+            state: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
+            buffer: Vec::with_capacity(128),
+            length: 0,
+        }
+    }
+    fn block(&mut self, chunk: &[u8]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 { w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]); }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let mut v = self.state;
+        for i in 0..64 {
+            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+            let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
+            let t1 = v[7].wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+            let t2 = s0.wrapping_add(maj);
+            v[7] = v[6]; v[6] = v[5]; v[5] = v[4]; v[4] = v[3].wrapping_add(t1);
+            v[3] = v[2]; v[2] = v[1]; v[1] = v[0]; v[0] = t1.wrapping_add(t2);
+        }
+        for i in 0..8 { self.state[i] = self.state[i].wrapping_add(v[i]); }
+    }
+    fn update(&mut self, data: &[u8]) {
+        self.length += data.len() as u64;
+        self.buffer.extend_from_slice(data);
+        let whole = self.buffer.len() / 64 * 64;
+        let pending: Vec<u8> = self.buffer.drain(..whole).collect();
+        for chunk in pending.chunks(64) { self.block(chunk); }
+    }
+    fn hex(mut self) -> String {
+        let bits = self.length * 8;
+        let mut tail = std::mem::take(&mut self.buffer);
+        tail.push(0x80);
+        while tail.len() % 64 != 56 { tail.push(0); }
+        tail.extend_from_slice(&bits.to_be_bytes());
+        for chunk in tail.chunks(64) { self.block(chunk); }
+        self.state.iter().map(|x| format!("{:08x}", x)).collect()
+    }
+}
+
+fn sha_bytes(data: &[u8]) -> String { let mut h = Sha256::new(); h.update(data); h.hex() }
+
+fn sha_file(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut h = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 16];
+    loop {
+        let n = file.read(&mut buffer).ok()?;
+        if n == 0 { break; }
+        h.update(&buffer[..n]);
+    }
+    Some(h.hex())
+}
+
+// ---- what a path is worth, now ---------------------------------------------------------------------------
+/// `listed` asks for a directory's listing (the row enumerated it); otherwise a directory is only "there".
+fn digest_tree(path: &Path, listed: bool) -> String {
+    match fs::symlink_metadata(path) {
+        Err(_) => "-".into(),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let target = fs::read_link(path).map(|t| t.to_string_lossy().into_owned()).unwrap_or_default();
+            match fs::metadata(path) {
+                Ok(m) if m.is_file() => format!("l:{}:{}", target, sha_file(path).unwrap_or_else(|| "?".into())),
+                Ok(m) if m.is_dir() => format!("l:{}:{}", target, if listed { listing(path) } else { "D".into() }),
+                _ => format!("l:{}:-", target),
+            }
+        }
+        Ok(meta) if meta.is_dir() => if listed { listing(path) } else { "D".into() },
+        Ok(meta) if meta.is_file() => format!("f:{}", sha_file(path).unwrap_or_else(|| "?".into())),
+        Ok(_) => "o".into(),
+    }
+}
+
+fn listing(path: &Path) -> String {
+    let mut names: Vec<String> = match fs::read_dir(path) {
+        Ok(entries) => entries.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect(),
+        Err(_) => return "-".into(),
+    };
+    // A listing is an input for what the TREE holds. Build output and a neighbour row's half-written temp file
+    // are not the tree: with them in, a listing moved between two runs of the same commit (measured 06/12:
+    // `rust/` changed under five slow rows and each ran twice).
+    names.retain(|n| !(n == "target" || n == "node_modules" || n == "__pycache__" || n.ends_with(".tmp") || n.starts_with(".tmp")));
+    names.sort();
+    format!("d:{}", sha_bytes(names.join("\n").as_bytes()))
+}
+
+fn digest_outside(path: &Path) -> String {
+    match fs::metadata(path) {
+        Err(_) => "-".into(),
+        Ok(meta) if meta.is_dir() => "D".into(),
+        Ok(meta) => format!("m:{}:{}.{}", meta.len(), meta.mtime(), meta.mtime_nsec()),
+    }
+}
+
+/// THE RUST SOURCES AS ONE DECLARED INPUT. A row that starts cargo or rustc cannot be judged by what it read: a
+/// build that is already fresh reads no source at all, so its trace would name none and a later source change
+/// would be a false HIT. For such a row the whole of rust/, wit/ and the lock files is the input, by the index
+/// plus the content of every path git calls modified or untracked there.
+fn rust_sources(tree: &Path) -> String {
+    let git = |args: &[&str]| -> Vec<u8> {
+        Command::new("git").arg("-C").arg(tree).args(args).output().map(|o| o.stdout).unwrap_or_default()
+    };
+    let scope = ["--", "rust", "wit", "Cargo.lock", "components.lock"];
+    let mut h = Sha256::new();
+    let mut index = vec!["ls-files", "-s"]; index.extend_from_slice(&scope);
+    h.update(&git(&index));
+    let mut status = vec!["status", "--porcelain", "--untracked-files=all"]; status.extend_from_slice(&scope);
+    let dirty = git(&status);
+    h.update(&dirty);
+    for line in String::from_utf8_lossy(&dirty).lines() {
+        if line.len() > 3 { h.update(sha_file(&tree.join(&line[3..])).unwrap_or_default().as_bytes()); }
+    }
+    format!("g:{}", h.hex())
+}
+
+/// The git subcommands that only ANSWER: they change no ref, no index and no working file. Anything else makes
+/// the row fall back to the files git read.
+fn git_reads_only(sub: &str, rest: &[String]) -> bool {
+    let has = |flag: &str| rest.iter().any(|a| a == flag);
+    match sub {
+        "rev-parse" | "ls-files" | "status" | "diff" | "diff-tree" | "diff-index" | "diff-files" | "log" | "show"
+        | "cat-file" | "merge-base" | "for-each-ref" | "describe" | "rev-list" | "ls-tree" | "show-ref" | "name-rev"
+        | "check-ignore" | "check-attr" | "var" | "version" | "grep" | "blame" | "shortlog" | "count-objects"
+        | "merge-tree" | "ls-remote" | "is-ancestor" => true,
+        "hash-object" => !has("-w"),
+        "config" => has("--get") || has("--get-all") || has("--list") || has("-l") || has("--get-regexp")
+            || rest.iter().filter(|a| !a.starts_with('-')).count() == 1,
+        "branch" => has("--show-current") || has("--list") || has("-a") || has("-r") || has("--contains") || rest.is_empty(),
+        "symbolic-ref" => rest.iter().filter(|a| !a.starts_with('-')).count() <= 1,
+        "worktree" => rest.first().map(|a| a == "list").unwrap_or(false),
+        "remote" => rest.is_empty() || has("-v") || rest.first().map(|a| a == "get-url" || a == "show").unwrap_or(false),
+        "tag" => rest.is_empty() || has("-l") || has("--list") || has("--points-at") || has("--contains"),
+        "stash" => rest.first().map(|a| a == "list").unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// One git process as the recorder saw it: where it stood and what it was asked. `None` when the question is
+/// not about this tree (a scratch repository); `Err` when it is and cannot be asked again safely.
+fn git_question(tree: &str, cwd: &str, argv: &[String], redirected: bool) -> Option<Result<String, String>> {
+    let mut dir = normal(cwd);
+    let mut i = 1;
+    let mut globals: Vec<String> = Vec::new();
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        if a == "-C" && i + 1 < argv.len() {
+            let to = &argv[i + 1];
+            dir = if to.starts_with('/') { normal(to) } else { normal(&format!("{}/{}", dir, to)) };
+            i += 2;
+        } else if a == "-c" && i + 1 < argv.len() { globals.push("-c".into()); globals.push(argv[i + 1].clone()); i += 2; }
+        else if a == "--no-pager" || a == "--no-optional-locks" || a == "--literal-pathspecs" || a == "--no-replace-objects" { i += 1; }
+        else if a.starts_with("--git-dir") || a.starts_with("--work-tree") || a.starts_with("--namespace") || a.starts_with("--exec-path") {
+            let inside = dir == tree || dir.starts_with(&format!("{}/", tree)) || a.contains(tree);
+            return if inside { Some(Err(format!("git was given {}", a))) } else { None };
+        } else { break; }
+    }
+    let inside = dir == tree || dir.starts_with(&format!("{}/", tree));
+    if !inside { return None; }
+    if redirected { return Some(Err("a git process ran with its repository redirected by the environment".into())); }
+    if i >= argv.len() { return Some(Ok(String::new())); } // bare `git`: asks nothing
+    let sub = argv[i].as_str();
+    let rest = &argv[i + 1..];
+    if !git_reads_only(sub, rest) { return Some(Err(format!("git {} is not a read-only question", sub))); }
+    let relative = if dir == tree { String::new() } else { dir[tree.len() + 1..].to_string() };
+    let mut parts: Vec<String> = vec![relative];
+    parts.extend(globals);
+    for a in &argv[i..] { parts.push(a.replace(tree, "{TREE}")); }
+    Some(Ok(parts.join("\x1f")))
+}
+
+/// Ask git the recorded question again, in this tree, and digest the answer (its output and its exit code).
+fn git_answer(question: &str, tree: &Path) -> String {
+    let tree_text = tree.to_string_lossy().into_owned();
+    let mut parts = question.split('\x1f');
+    let relative = parts.next().unwrap_or("");
+    let args: Vec<String> = parts.map(|a| a.replace("{TREE}", &tree_text)).collect();
+    let dir = if relative.is_empty() { tree.to_path_buf() } else { tree.join(relative) };
+    if !dir.is_dir() { return "-".into(); }
+    let mut command = Command::new("git");
+    command.current_dir(&dir).args(&args).env("GIT_OPTIONAL_LOCKS", "0").env("GIT_TERMINAL_PROMPT", "0").env_remove("LD_PRELOAD").env_remove("WA_TRACE_FILE");
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE", "GIT_PAGER", "PAGER"] { command.env_remove(name); }
+    command.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    match command.output() {
+        Err(_) => "?".into(),
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stdout).replace(&tree_text, "{TREE}");
+            format!("q:{}:{}", out.status.code().unwrap_or(-1), sha_bytes(text.as_bytes()))
+        }
+    }
+}
+
+/// Lexical normalisation: the recorder writes what the row asked, `..` and `.` included.
+fn normal(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part { "" | "." => {}, ".." => { parts.pop(); }, other => parts.push(other) }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+// ---- a record -------------------------------------------------------------------------------------------
+#[derive(Default)]
+struct Record { seconds: f64, at: u64, inputs: BTreeMap<String, String> }
+
+fn read_record(path: &Path) -> Option<Record> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut record = Record::default();
+    for line in text.lines() {
+        let mut cols = line.splitn(3, '\t');
+        match (cols.next(), cols.next(), cols.next()) {
+            (Some("secs"), Some(v), _) => record.seconds = v.parse().unwrap_or(0.0),
+            (Some("at"), Some(v), _) => record.at = v.parse().unwrap_or(0),
+            (Some("i"), Some(key), Some(value)) => { record.inputs.insert(key.to_string(), value.to_string()); }
+            _ => {}
+        }
+    }
+    Some(record)
+}
+
+/// The current digest of one recorded input key: `T<listed>:<relative>`, `A:<absolute>` or `X:<name>`.
+fn current(key: &str, tree: &Path, extra: &BTreeMap<String, String>) -> String {
+    if let Some(rest) = key.strip_prefix("T1:") { return digest_tree(&tree.join(rest), true); }
+    if let Some(rest) = key.strip_prefix("T0:") { return digest_tree(&tree.join(rest), false); }
+    if let Some(rest) = key.strip_prefix("A:") { return digest_outside(Path::new(rest)); }
+    if let Some(rest) = key.strip_prefix("X:") { return extra.get(rest).cloned().unwrap_or_else(|| "-".into()); }
+    if key == "G:rust" { return rust_sources(tree); }
+    if let Some(rest) = key.strip_prefix("Q:") { return git_answer(rest, tree); }
+    "?".into()
+}
+
+/// None when every input still has its recorded digest; otherwise the first one that moved, said plainly.
+fn first_moved(record: &Record, tree: &Path, extra: &BTreeMap<String, String>, maybe: &BTreeMap<String, String>) -> Option<String> {
+    for name in extra.keys() {
+        if !record.inputs.contains_key(&format!("X:{}", name)) { return Some(format!("input {} was not part of that record", name)); }
+    }
+    // `--embedded` values are looked up when a record names them and are never required of one.
+    let mut merged = maybe.clone();
+    for (k, v) in extra { merged.insert(k.clone(), v.clone()); }
+    let extra = &merged;
+    for (key, was) in &record.inputs {
+        let now = current(key, tree, extra);
+        if &now != was {
+            let what = if was == "-" { "appeared" } else if now == "-" { "is gone" } else { "changed" };
+            if let Some(question) = key.strip_prefix("Q:") {
+                let mut parts = question.split('\x1f');
+                let relative = parts.next().unwrap_or("");
+                let asked: Vec<&str> = parts.collect();
+                return Some(format!("git {} answers differently{}", asked.join(" "), if relative.is_empty() { String::new() } else { format!(" in {}", relative) }));
+            }
+            return Some(format!("{} {}", &key[key.find(':').map(|i| i + 1).unwrap_or(0)..], what));
+        }
+    }
+    None
+}
+
+struct Args { tree: PathBuf, name: String, extra: BTreeMap<String, String>, maybe: BTreeMap<String, String>, ignore: Vec<String>, command: Vec<String>, trace: Option<PathBuf>, seconds: f64 }
+
+fn parse(mut argv: Vec<String>) -> Args {
+    let mut args = Args { tree: PathBuf::from("."), name: String::new(), extra: BTreeMap::new(), maybe: BTreeMap::new(), ignore: Vec::new(), command: Vec::new(), trace: None, seconds: 0.0 };
+    let mut i = 0;
+    while i < argv.len() {
+        let take = |i: &mut usize, argv: &Vec<String>| -> String { *i += 1; argv.get(*i).cloned().unwrap_or_else(|| usage("a flag is missing its value")) };
+        match argv[i].as_str() {
+            "--tree" => args.tree = PathBuf::from(take(&mut i, &argv)),
+            "--name" => args.name = take(&mut i, &argv),
+            "--ignore" => args.ignore.push(normal(&take(&mut i, &argv))),
+            "--trace" => args.trace = Some(PathBuf::from(take(&mut i, &argv))),
+            "--seconds" => args.seconds = take(&mut i, &argv).parse().unwrap_or(0.0),
+            "--input" => {
+                let pair = take(&mut i, &argv);
+                let (k, v) = pair.split_once('=').unwrap_or_else(|| usage("--input takes name=value"));
+                args.extra.insert(k.to_string(), v.to_string());
+            }
+            "--embedded" => {
+                let pair = take(&mut i, &argv);
+                let (k, v) = pair.split_once('=').unwrap_or_else(|| usage("--embedded takes name=value"));
+                args.maybe.insert(k.to_string(), v.to_string());
+            }
+            "--" => { args.command = argv.split_off(i + 1); break; }
+            other => usage(&format!("unknown argument {}", other)),
+        }
+        i += 1;
+    }
+    if args.name.is_empty() { usage("--name <row> is required"); }
+    args.tree = fs::canonicalize(&args.tree).unwrap_or_else(|_| usage("--tree does not exist"));
+    args
+}
+
+fn usage(why: &str) -> ! {
+    eprintln!("wa-ledger: {}\n  wa-ledger run  --tree <dir> --name <row> [--input k=v]... [--ignore <prefix>]... -- <command...>\n  wa-ledger why  --tree <dir> --name <row> [--input k=v]...\n  wa-ledger stats", why);
+    exit(2)
+}
+
+fn store() -> PathBuf {
+    if let Ok(dir) = std::env::var("WA_LEDGER_STORE") { if !dir.is_empty() { return PathBuf::from(dir); } }
+    let home = std::env::var("WASM_AGENT_HOME").or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| "/tmp".into());
+    Path::new(&home).join(".wasm-agent").join("ledger")
+}
+
+fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
+
+fn journal(event: &str, name: &str, seconds: f64, why: &str) {
+    let dir = store();
+    let _ = fs::create_dir_all(&dir);
+    // ONE write per line: rows run in parallel, and a line written in pieces interleaved with its neighbour's.
+    let line = format!("{}\t{}\t{}\t{:.3}\t{}\n", now(), event, name, seconds, why.replace('\t', " ").replace('\n', " "));
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(dir.join("journal.tsv")) {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/// Newest first. Returns the record that is valid now, or why none is.
+fn lookup(args: &Args) -> Result<Record, String> {
+    let dir = store().join("rows").join(sha_bytes(args.name.as_bytes()));
+    let mut files: Vec<PathBuf> = match fs::read_dir(&dir) {
+        Ok(entries) => entries.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().map(|x| x == "rec").unwrap_or(false)).collect(),
+        Err(_) => return Err("no record of this row yet".into()),
+    };
+    if files.is_empty() { return Err("no record of this row yet".into()); }
+    files.sort();
+    files.reverse();
+    let mut why = String::new();
+    for file in &files {
+        if let Some(record) = read_record(file) {
+            match first_moved(&record, &args.tree, &args.extra, &args.maybe) {
+                None => return Ok(record),
+                Some(moved) => if why.is_empty() { why = moved; },
+            }
+        }
+    }
+    Err(format!("{} (newest of {} record(s))", why, files.len()))
+}
+
+fn ignored(path: &str, ignore: &[String]) -> bool {
+    const ALWAYS: [&str; 4] = ["/proc", "/dev", "/sys", "/tmp"];
+    ALWAYS.iter().any(|p| path == *p || path.starts_with(&format!("{}/", p)))
+        || ignore.iter().any(|p| path == p || path.starts_with(&format!("{}/", p)))
+}
+
+fn run(args: Args) -> ! {
+    if args.command.is_empty() { usage("run needs -- <command...>"); }
+    let why = match lookup(&args) {
+        Ok(record) => {
+            println!("ledger: HIT {} - passed with these {} input(s) unchanged, {:.1} s not spent", args.name, record.inputs.len(), record.seconds);
+            journal("hit", &args.name, record.seconds, "");
+            exit(0)
+        }
+        Err(why) => why,
+    };
+    println!("ledger: MISS {} - {}", args.name, why);
+    let tracer = std::env::var("WA_LEDGER_TRACER").unwrap_or_default();
+    let scratch = std::env::temp_dir().join(format!("wa-ledger-{}-{}", std::process::id(), now()));
+    let _ = fs::create_dir_all(&scratch);
+    let trace = scratch.join("trace");
+    let mut command = Command::new(&args.command[0]);
+    command.args(&args.command[1..]);
+    if !tracer.is_empty() && Path::new(&tracer).is_file() {
+        let preload = match std::env::var("LD_PRELOAD") { Ok(old) if !old.is_empty() => format!("{}:{}", tracer, old), _ => tracer.clone() };
+        command.env("LD_PRELOAD", preload).env("WA_TRACE_FILE", &trace);
+    }
+    let started = Instant::now();
+    let status = command.status();
+    let seconds = started.elapsed().as_secs_f64();
+    let code = match status { Ok(s) => s.code().unwrap_or(1), Err(e) => { eprintln!("wa-ledger: cannot start {}: {}", args.command[0], e); 127 } };
+    let mut note = String::from(&why);
+    if code == 0 {
+        if let Err(cannot) = keep(&trace, &args, seconds) { println!("ledger: NOT STORED {} - {}", args.name, cannot); note = format!("{}; not stored: {}", note, cannot); }
+    }
+    journal(if code == 0 { "miss" } else { "red" }, &args.name, seconds, &note);
+    let _ = fs::remove_dir_all(&scratch);
+    exit(code)
+}
+
+/// Write the record of one green run: its inputs as they are now, from the trace the recorder left.
+fn keep(trace: &Path, args: &Args, seconds: f64) -> Result<usize, String> {
+    let inputs = record_from(trace, args)?;
+    let dir = store().join("rows").join(sha_bytes(args.name.as_bytes()));
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {}", dir.display(), e))?;
+    let mut body = format!("name\t{}\nsecs\t{:.3}\nat\t{}\n", args.name, seconds, now());
+    for (key, value) in &inputs { body.push_str(&format!("i\t{}\t{}\n", key, value)); }
+    // Named by time and content, so two worktrees storing at once never collide and newest sorts last.
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let file = dir.join(format!("{:020}-{}.rec", nanos, &sha_bytes(body.as_bytes())[..16]));
+    let temp = dir.join(format!(".{}-{}.tmp", std::process::id(), nanos));
+    fs::write(&temp, body).and_then(|_| fs::rename(&temp, &file)).map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
+    prune(&dir);
+    Ok(inputs.len())
+}
+
+/// `check`: the runner asks before it runs a row. Exit 0 and one line when the row need not run.
+fn check(args: Args) -> ! {
+    match lookup(&args) {
+        Ok(record) => {
+            println!("ledger: HIT {} - passed with these {} input(s) unchanged, {:.1} s not spent", args.name, record.inputs.len(), record.seconds);
+            journal("hit", &args.name, record.seconds, "");
+            exit(0)
+        }
+        Err(why) => { println!("ledger: MISS {} - {}", args.name, why); journal("why", &args.name, 0.0, &why); exit(1) }
+    }
+}
+
+/// `store`: the runner ran the row itself, under the recorder, and it passed.
+fn store_verb(args: Args) -> ! {
+    let trace = args.trace.clone().unwrap_or_else(|| usage("store needs --trace <file>"));
+    match keep(&trace, &args, args.seconds) {
+        Ok(count) => { journal("miss", &args.name, args.seconds, &format!("stored {} input(s)", count)); exit(0) }
+        Err(cannot) => { println!("ledger: NOT STORED {} - {}", args.name, cannot); journal("miss", &args.name, args.seconds, &format!("not stored: {}", cannot)); exit(1) }
+    }
+}
+
+/// Keep the newest 24 records of a row: enough for the branches in flight, bounded for ever.
+fn prune(dir: &Path) {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir).map(|e| e.filter_map(|x| x.ok()).map(|x| x.path()).filter(|p| p.extension().map(|x| x == "rec").unwrap_or(false)).collect()).unwrap_or_default();
+    files.sort();
+    while files.len() > 24 { let _ = fs::remove_file(files.remove(0)); }
+}
+
+fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, String> {
+    let text = fs::read(trace).map_err(|_| "the recorder left no trace (no $WA_LEDGER_TRACER, or the command cannot be preloaded)".to_string())?;
+    let text = String::from_utf8_lossy(&text);
+    let tree = args.tree.to_string_lossy().into_owned();
+    let tree_prefix = format!("{}/", tree);
+    let mut written: BTreeSet<String> = BTreeSet::new();
+    let mut asked: BTreeMap<String, bool> = BTreeMap::new(); // path -> was it listed
+    let mut by_other: BTreeSet<String> = BTreeSet::new();    // paths a process that is NOT git asked about
+    let mut git_pids: BTreeSet<String> = BTreeSet::new();
+    let mut questions: BTreeSet<String> = BTreeSet::new();
+    let mut git_refused: Option<String> = None;
+    let mut product_pids: BTreeSet<String> = BTreeSet::new(); // processes that ARE the product binary (`wa`)
+    let mut read_tree_lua: BTreeSet<String> = BTreeSet::new(); // ... and the ones that opened the tree's own Lua
+    let tree_lua = format!("{}/lua/", tree);
+    // Two passes: a git process's own line is written by its constructor, before any path it asks about.
+    for line in text.lines() {
+        let cols: Vec<&str> = line.splitn(4, '\t').collect();
+        if cols.len() == 4 && cols[0] == "g" {
+            git_pids.insert(cols[2].to_string());
+            let mut fields = cols[3].split('\x1f');
+            let cwd = fields.next().unwrap_or("");
+            let argv: Vec<String> = fields.map(|a| a.to_string()).collect();
+            if cols[1] != "0" && git_question(&tree, cwd, &argv, false).is_some() {
+                git_refused.get_or_insert("a git line was cut or its repository was redirected".into());
+                continue;
+            }
+            match git_question(&tree, cwd, &argv, false) {
+                None => {}
+                Some(Ok(question)) => { if !question.is_empty() { questions.insert(question); } }
+                Some(Err(why)) => { git_refused.get_or_insert(why); }
+            }
+        }
+    }
+    let mut lines = 0usize;
+    let mut builds = false;
+    for line in text.lines() {
+        let mut cols = line.splitn(4, '\t');
+        let (kind, _ok, pid, path) = match (cols.next(), cols.next(), cols.next(), cols.next()) { (Some(k), Some(o), Some(i), Some(p)) => (k, o, i, p), _ => continue };
+        lines += 1;
+        if kind == "g" { continue; }
+        // SQLite is handed `file:/abs/path?mode=ro`; the recorder sees a relative name and joins it to the cwd.
+        let path = match path.find("/file:/") {
+            Some(at) => { let rest = &path[at + 6..]; normal(rest.split('?').next().unwrap_or(rest)) }
+            None => normal(path),
+        };
+        if kind == "o" && path.starts_with(&tree_lua) { read_tree_lua.insert(pid.to_string()); }
+        if kind == "x" {
+            if path.rsplit('/').next().unwrap_or("") == "wa" { product_pids.insert(pid.to_string()); }
+            let program = path.rsplit('/').next().unwrap_or("");
+            if program == "cargo" || program == "rustc" { builds = true; }
+        }
+        if kind == "w" { written.insert(path); continue; }
+        if !git_pids.contains(pid) { by_other.insert(path.clone()); }
+        let listed = asked.entry(path).or_insert(false);
+        if kind == "d" { *listed = true; }
+    }
+    if lines == 0 { return Err("the trace is empty: nothing this row did was seen".into()); }
+    let mut inputs: BTreeMap<String, String> = BTreeMap::new();
+    let store_root = normal(&store().to_string_lossy());
+    let store_prefix = format!("{}/", store_root);
+    // Git's own reading of a repository is replaced by its questions when every question could be asked again.
+    let git_asked = git_refused.is_none();
+    let in_git_dir = |path: &str| path.contains("/.git/") || path.ends_with("/.git");
+    for (path, listed) in &asked {
+        if written.contains(path) { continue; }
+        // What ONLY git asked about - under .git, or a tracked file it stat'ed to answer `status` - is covered by
+        // asking the question again (measured by this crate's own test: `git status scripts/` stats docs/ too).
+        if git_asked && !by_other.contains(path) && (in_git_dir(path) || path.starts_with(&tree_prefix)) { continue; }
+        if path == &tree { continue; }
+        if let Some(relative) = path.strip_prefix(&tree_prefix) {
+            // Git's object store is content-addressed and append-only: an object that is there never changes,
+            // and what a row learns from it is decided by the refs and HEAD it also read, which ARE inputs.
+            if relative.starts_with(".git/objects/") || relative == ".git/objects" { continue; }
+            // `.git/wa-*` is the factory's own bookkeeping (results, kept evidence, proofs): it moves on every run
+            // and says nothing about the tree under test.
+            if relative.starts_with(".git/wa-") { continue; }
+            // Whether a build-output directory is THERE says what was built on this machine, not what the tree is
+            // (measured 06/12: a 229 s row ran again on "rust/target is gone"). A file a row reads INSIDE one is
+            // still an input, by content.
+            let leaf = relative.rsplit('/').next().unwrap_or("");
+            if leaf == "target" || leaf == "node_modules" || leaf == "__pycache__" { continue; }
+            // A row that builds has the Rust sources as its input (G:rust below); what cargo left in a target
+            // directory is that input's shadow, and it moves whenever anything builds.
+            if builds && (relative.contains("/target/") || relative.ends_with("/target") || relative.starts_with("target/")) { continue; }
+            let key = format!("T{}:{}", if *listed { 1 } else { 0 }, relative);
+            let value = digest_tree(Path::new(path), *listed);
+            inputs.insert(key, value);
+        } else {
+            if ignored(path, &args.ignore) { continue; }
+            // The ledger's own store is never an input: a row that reads the node home would otherwise miss on the
+            // journal line its neighbour just wrote.
+            if path.starts_with(&store_prefix) || path == store_root.as_str() { continue; }
+            if builds && (path.contains("/target/") || path.ends_with("/.rustc_info.json")) { continue; }
+            inputs.insert(format!("A:{}", path), digest_outside(Path::new(path)));
+        }
+    }
+    for (name, value) in &args.extra { inputs.insert(format!("X:{}", name), value.clone()); }
+    if builds { inputs.insert("G:rust".into(), rust_sources(&args.tree)); }
+    // THE COPY OF THE LUA TREE INSIDE THE BINARY IS AN INPUT ONLY FOR A ROW THAT USED IT. The binary embeds
+    // lua/core, so every Lua edit is a new binary (measured 06/12: one module changed and 366 rows ran again on
+    // "bin changed"). A row whose `wa` processes all opened the tree's own Lua read THAT, and those files are its
+    // inputs by content; a `wa` process that opened none ran the embedded copy, which no path names - so the
+    // binary's bytes are its input.
+    if product_pids.iter().any(|pid| !read_tree_lua.contains(pid)) {
+        for (name, value) in &args.maybe { inputs.insert(format!("X:{}", name), value.clone()); }
+    }
+    if git_asked { for question in &questions { inputs.insert(format!("Q:{}", question), git_answer(question, &args.tree)); } }
+    Ok(inputs)
+}
+
+fn why(args: Args) -> ! {
+    match lookup(&args) {
+        Ok(record) => { println!("ledger: {} would be a HIT ({} input(s) unchanged, {:.1} s)", args.name, record.inputs.len(), record.seconds); exit(0) }
+        Err(why) => { println!("ledger: {} would RUN - {}", args.name, why); exit(1) }
+    }
+}
+
+fn stats() -> ! {
+    let text = fs::read_to_string(store().join("journal.tsv")).unwrap_or_default();
+    let (mut hits, mut misses, mut reds, mut saved, mut spent) = (0u64, 0u64, 0u64, 0f64, 0f64);
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 4 { continue; }
+        let seconds: f64 = cols[3].parse().unwrap_or(0.0);
+        match cols[1] { "hit" => { hits += 1; saved += seconds; } "miss" => { misses += 1; spent += seconds; } "red" => { reds += 1; spent += seconds; } _ => {} }
+    }
+    println!("ledger: {} hit(s) saved {:.0} s; {} miss(es) and {} red run(s) spent {:.0} s; store {}", hits, saved, misses, reds, spent, store().display());
+    exit(0)
+}
+
+fn main() {
+    let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.is_empty() { usage("a verb is required"); }
+    let verb = argv.remove(0);
+    match verb.as_str() {
+        "run" => run(parse(argv)),
+        "why" => why(parse(argv)),
+        "check" => check(parse(argv)),
+        "store" => store_verb(parse(argv)),
+        "stats" => stats(),
+        other => usage(&format!("unknown verb {}", other)),
+    }
+}
