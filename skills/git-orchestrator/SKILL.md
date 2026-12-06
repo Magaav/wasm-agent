@@ -309,7 +309,8 @@ rebuild/gate the final combined candidate after any source-tree change.
 **The sole lock is the landing queue.** The canonical checkout takes one lander at a time, in order:
 
 ```
-node scripts/landing-queue.mjs land --branch change/<name> --checks "bash scripts/fast.sh"
+node scripts/landing-queue.mjs prove --branch change/<name> --worktree <dir> --owner <session id>
+node scripts/lane-owner.mjs request --session <session id> --branch change/<name>   # the lane lands it; a session never runs `land`
 node scripts/landing-queue.mjs status      # who holds it, your position, whether the tree is dirty
 ```
 

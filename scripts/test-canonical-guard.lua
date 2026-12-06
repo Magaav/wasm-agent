@@ -36,8 +36,12 @@ ok(refused.effect == "none", "a refusal never claims an effect", refused.effect)
 ok(tostring(refused.detail):find("write of a file inside the canonical checkout", 1, true) ~= nil,
   "it says what was about to happen", refused.detail)
 ok(tostring(refused.next):find(WORKTREE, 1, true) ~= nil, "it names the worktree to use instead", refused.next)
-ok(tostring(refused.next):find("landing-queue.mjs land", 1, true) ~= nil,
-  "and the way work reaches the tree (the queue), not a hand edit", refused.next)
+ok(tostring(refused.next):find("lane-owner.mjs request", 1, true) ~= nil,
+  "and the way work reaches the tree (a proof, then the lane), not a hand edit", refused.next)
+-- The door it used to name is refused for a session (lane_token, measured 06/12): a refusal that sends the
+-- reader to another refusal is not actionable.
+ok(tostring(refused.next):find("landing-queue.mjs land`", 1, true) == nil,
+  "and it does not name the door a session is refused at", refused.next)
 
 -- 2. The lease holder may write there: that is what a landing is.
 ok(guard.decide(facts({tool = "write", path = CANONICAL .. "/lua/core/server.lua",

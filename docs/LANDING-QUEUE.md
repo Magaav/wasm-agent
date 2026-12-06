@@ -60,7 +60,8 @@ by name, and a dry run is always available to check the branch without touching 
 ### 1. One lander at a time, in order, with a lease
 
 ```
-node scripts/landing-queue.mjs land --branch change/<name> --checks "bash scripts/fast.sh"
+node scripts/landing-queue.mjs prove --branch change/<name> --worktree <dir> --owner <session id>
+node scripts/lane-owner.mjs request --session <session id> --branch change/<name>   # the lane lands it; a session never runs `land`
 ```
 
 `land` enqueues, waits, is handed the lease, lands and releases. Anyone else who asks is told their
