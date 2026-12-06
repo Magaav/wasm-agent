@@ -3482,6 +3482,17 @@ end
 
 function METHODS:event(event)
   local kind = event.type
+  -- A TURN'S OWN ROWS ARE DRAWN *AND COUNTED* (D2, 05/12 - the other half of U1). The agent appends a turn's
+  -- rows and then emits `checkpoint {seq}` (agent.lua's `record_turn`), and NO view ever read that event: a
+  -- live turn drew its rows and advanced no cursor at all. The only cursor moves were `tail` (what is after
+  -- the cursor) and chat.lua's blind `mark_seen()`, which jumped to the newest row in the ledger - and so
+  -- swallowed anything ANOTHER process wrote while this window was in a turn (a node wake, a second window, a
+  -- deploy's host): three windows of one session, three transcripts, each correct to itself.
+  -- Consuming the checkpoint is what makes "already drawn" a fact the next tail can trust.
+  if kind == "checkpoint" then
+    self:mark_drawn(tonumber(event.seq))
+    return
+  end
   if self.console then
     -- The console is what draws, but the numbers are still kept: switching it off mid-run
     -- must not leave the footer counting a run it never saw.

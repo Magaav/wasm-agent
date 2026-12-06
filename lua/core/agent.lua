@@ -3260,6 +3260,9 @@ function M:run_body(text, images)
     local identical_limit = (transient_limit == math.huge and repeats_are_a_wall)
       and provider.identical_repeat_ceiling() or nil
     local identical_text, identical_count = nil, 0
+    -- The wall that is not an outage (D4): consecutive lost links answered in milliseconds. See the count
+    -- beside the re-call below; `provider.instant_refusal_wall` owns the number and the words.
+    local instant_refusals = 0
     local transient_attempt, waited_ms = 0, 0
     local wait_budget_ms = (connection_lost and not link_unbounded)
       and (provider.connection_wait_seconds() * 1000) or nil
@@ -3377,7 +3380,35 @@ function M:run_body(text, images)
         self.emit({ type = "replay", reason = "the provider went quiet mid-answer" })
       end
       call_opts.attempt = (call_opts.attempt or 1) + 1
-      ok, result = pcall(provider.complete_with, self.model, messages, tool_list, self.stream, call_opts)
+      -- Timed here, on the clock the harness already owns: how long the provider took to REFUSE is the fact
+      -- that separates a wall from an outage, and the run's own `ms` is written after this decision.
+      local attempt_ms = 0
+      do
+        local now_ms = host.monotonic_ms()
+        ok, result = pcall(provider.complete_with, self.model, messages, tool_list, self.stream, call_opts)
+        local after_ms = host.monotonic_ms()
+        if tonumber(now_ms) and tonumber(after_ms) then attempt_ms = math.max(0, after_ms - now_ms) end
+      end
+      -- A LINK THAT REFUSES AT ONCE IS NOT AN OUTAGE (D4, 05/12). MEASURED on session 23e10898: six
+      -- `io: Broken pipe (os error 32)` failures in 32 s, each answered in 7-16 ms, every one of them a lost
+      -- link - so the ladder waited "for the network" and the session answered nothing for minutes, and the
+      -- reader's only way out was Esc, three times. A link that closes in milliseconds is not an outage that
+      -- heals: it is the provider refusing THIS request (usually its size), and waiting cannot turn a refusal
+      -- into service. Counted per attempt; `provider` owns the verdict and the words.
+      if not ok and provider.is_connection_lost(tostring(result)) then
+        -- ...and only a CLOSED connection counts: an outage (unreachable, DNS, a 502 from the vault) keeps the
+        -- patient policy, which is what scripts/test-network-outage-recovery.lua measures. See
+        -- `provider.is_instant_refusal`.
+        if attempt_ms <= (tonumber(provider.INSTANT_REFUSAL_MS) or 0) and provider.is_instant_refusal(tostring(result)) then
+          instant_refusals = instant_refusals + 1
+          local wall = provider.instant_refusal_wall(instant_refusals, context_tokens)
+          if wall then ok, result = false, wall break end
+        else
+          instant_refusals = 0
+        end
+      else
+        instant_refusals = 0
+      end
       -- A later attempt that also reports a dead link keeps the patient policy (and the budget):
       -- bounded when the operator asked for a bound, unbounded otherwise - the same rule as the
       -- first failure, so a link that drops a second time does not silently acquire a cap.
