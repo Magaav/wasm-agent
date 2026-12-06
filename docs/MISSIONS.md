@@ -375,7 +375,8 @@ the note is appended to the prompt the next time it is staged.
 ### 8. Integrate
 
     node scripts/landing-queue.mjs preflight --branch change/<name> --checks "bash scripts/fast.sh"
-    node scripts/landing-queue.mjs land --branch change/<name> --checks "bash scripts/fast.sh"
+    node scripts/landing-queue.mjs prove --branch change/<name> --worktree <dir> --owner <session id>
+    node scripts/lane-owner.mjs request --session <session id> --branch change/<name>   # the lane lands it; a session never runs `land`
 
 The queue takes the merge tree in order: it refuses a dirty canonical tree nobody owns, retests only what
 the move changed, and judges the result against what `main` already fails. `bash scripts/fast.sh` must pass

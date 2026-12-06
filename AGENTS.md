@@ -15,13 +15,12 @@ Sentinel.
 
 - Work on a short-lived `change/<name>` branch cut from `origin/main`; `git pull` before
   editing. Keep the `Agent:` trailer and prove `git merge-tree --write-tree origin/main HEAD`.
-- **Land through the queue**, one lander at a time and in order:
-  `node scripts/landing-queue.mjs land --branch change/<name> --checks "bash scripts/fast.sh"`. It refuses
-  a dirty canonical tree nobody owns, retests only what the move changed, judges the result against what
-  main already FAILS (never against zero), and publishes BOTH Linux binaries for the landed commit.
-  `status` prints the queue and the previous landing's release verdict per target; an uncovered landed
-  commit is a named `WARNING release_uncovered` row. Procedure: `skills/git-orchestrator/SKILL.md`;
-  commands and state: `docs/LANDING-QUEUE.md`; baseline: `landing-queue.mjs baseline`.
+- **Land through the lane**, proved first: `node scripts/landing-queue.mjs prove --branch change/<name>
+  --worktree <dir> --owner <session id>`, then `node scripts/lane-owner.mjs request --session <session id>
+  --branch change/<name>`; read back `origin/main`. A session never merges or pushes. `lane-owner.mjs
+  status` names the holder and a STOP; a change to the lane's or the installer's own files waits for a
+  person's `queue.mjs approve`. The proof is judged against what main already FAILS (never against zero).
+  Procedure: `skills/git-orchestrator/SKILL.md`; state: `docs/LANDING-QUEUE.md`.
 - Use ordinary Git integration. Self-review is allowed;
   self-review must be labelled self-review, never independent review.
   Do not fabricate a factory receipt or disable remote protection; remote protection is the

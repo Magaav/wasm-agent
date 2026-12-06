@@ -116,7 +116,7 @@ function M.decide(facts)
     worktree = worktree ~= "" and worktree or nil,
     holder = holder and {id = holder.id, owner = holder.owner, kind = holder.kind, branch = holder.branch} or nil,
     next = "Work in your own worktree" .. (worktree ~= "" and (" (" .. worktree .. ")") or "")
-      .. " on a change/<name> branch, commit and push it, and land it with `node scripts/landing-queue.mjs land`."
+      .. " on a change/<name> branch, commit it, prove it (`node scripts/landing-queue.mjs prove`) and ask the lane to land it (`node scripts/lane-owner.mjs request`)."
       .. (holder and (" The tree is held by " .. tostring(holder.owner) .. " (" .. tostring(holder.kind or "landing")
         .. " on " .. tostring(holder.branch or "?") .. "), so an edit now would also land someone else's merge.") or
         " Nobody holds the landing lease now; if you believe this edit is the landing itself, take the lease first (`node scripts/landing-queue.mjs acquire`)."),
