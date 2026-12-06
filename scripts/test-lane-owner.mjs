@@ -207,6 +207,47 @@ const ownerEnded = {cause: 'policy_refused', detail: 'landing-queue: owner_ended
 eq(rejectionStopsTheLane(ownerEnded).stop, false, 'a rejection for the lane\'s own owner check does not stop the lane');
 eq(rejectionStopsTheLane(ownerEnded).lane_bug, 'owner_ended', 'and it is named');
 eq(rejectionStopsTheLane({cause: 'rows_red', detail: 'FAIL scripts/test-x.lua'}).stop, true, 'a red landing stops the lane');
+// A CONFLICT MERGES NOTHING (06/12): #37 was rejected because the branch did not apply to main; main was untouched
+// and the only work left was a rebase by its owner - and the lane stopped and waited for the operator.
+const conflict = rejectionStopsTheLane({cause: 'conflict', detail: '#37 change/x rejected (conflict)'});
+eq(conflict.stop, false, 'a conflict rejection does not stop the lane');
+eq(conflict.lane_bug, null, 'and it is not a lane bug: the owner rebases');
+ok(/rebase/.test(String(conflict.why)), 'the audit line says what to do about it', conflict.why);
+
+// ---- 10. authority by role: a top-level session lands without a lease; a worker never (06/12) ------------------
+// The lane reads the ROLE from the node's ledger, not from the request's own note: any process can type owner:<id>.
+const {sessionRole} = await import('./lib/lane-lease.mjs');
+const {DatabaseSync} = await import('node:sqlite');
+const ledgerHome = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'wa-lane-role-'));
+process.on('exit', () => { try { fs.rmSync(ledgerHome, {recursive: true, force: true}); } catch { /* best effort */ } });
+fs.mkdirSync(path.join(ledgerHome, '.wasm-agent'), {recursive: true});
+const ledger = new DatabaseSync(path.join(ledgerHome, '.wasm-agent', 'memory.db'));
+ledger.exec('CREATE TABLE sessions(id TEXT PRIMARY KEY, parent_session_id TEXT, objective TEXT)');
+ledger.prepare('INSERT INTO sessions(id, parent_session_id, objective) VALUES(?,?,?)').run('top-1', null, null);
+ledger.prepare('INSERT INTO sessions(id, parent_session_id, objective) VALUES(?,?,?)').run('child-1', 'top-1', null);
+ledger.prepare('INSERT INTO sessions(id, parent_session_id, objective) VALUES(?,?,?)').run('sub-1', null, 'subagent');
+ledger.close();
+process.env.WASM_AGENT_DB = path.join(ledgerHome, '.wasm-agent', 'memory.db');
+const topRole = sessionRole({home: ledgerHome, owner: 'top-1'});
+eq(topRole.top_level, true, 'a session with no parent and no subagent objective is top-level (' + topRole.why + ')');
+eq(sessionRole({home: ledgerHome, owner: 'child-1'}).top_level, false, 'a child session is not');
+ok(/child/.test(String(sessionRole({home: ledgerHome, owner: 'child-1'}).why)), 'and the refusal names the parent');
+eq(sessionRole({home: ledgerHome, owner: 'sub-1'}).top_level, false, 'a subagent task is not');
+eq(sessionRole({home: ledgerHome, owner: 'nobody'}).top_level, false, 'an id the ledger does not know is not');
+// The admit path: no lease at all, a top-level owner, a green proof -> admitted by role; the child -> waited on.
+revoke({home, why: 'the role test starts with no lease at all'});
+const roleAdmit = admit({home, request: request({note: 'owner:top-1'}), proofs: greenOf(SHA), tip: SHA, now});
+eq(roleAdmit.ok, true, 'with no lease, a top-level session is admitted by its role');
+eq(roleAdmit.basis, 'role', 'and the lane says which authority it used');
+eq(roleAdmit.ok, true, 'admitted by role (' + String(roleAdmit.why) + ')');
+const childAdmit = admit({home, request: request({note: 'owner:child-1'}), proofs: greenOf(SHA), tip: SHA, now});
+eq(childAdmit.ok, false, 'a child session is not admitted by role');
+eq(childAdmit.cause, 'no_lease', 'and the refusal is the missing lease, by name');
+const leased = grant({home, session: 'top-1', hours: 1, now});
+const foreign = admit({home, request: request({note: 'owner:other-9'}), proofs: greenOf(SHA), tip: SHA, now});
+eq(foreign.cause, 'policy_refused', 'a lease still names ONE session: another owner is refused while it stands');
+revoke({home, why: 'test over'});
+
 eq(rejectionStopsTheLane({cause: 'policy_refused', detail: 'no green proof of abc'}).stop, true, 'a policy refusal that is not a lane bug stops it too');
 eq(rejectionStopsTheLane({}).stop, true, 'a rejection that says nothing stops the lane (fail closed)');
 // The owner's own re-request reopens such a rejection, and the journal says who did it.

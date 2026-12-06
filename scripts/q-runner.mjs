@@ -202,7 +202,8 @@ if (invokedDirectly) {
     try { proofs = JSON.parse(proofsOut.stdout || '[]'); } catch { proofs = []; }
     const answer = admit({home, request: row, proofs, tip: (tip.stdout || '').trim()});
     laneAudit(home, {event: answer.ok ? 'admitted' : (answer.wait ? 'waiting' : 'refused'), id: row.id, branch: row.branch, sha: row.sha, cause: answer.cause, why: answer.why,
-      owner: answer.lease ? answer.lease.session : undefined, proof_seconds: answer.proof ? answer.proof.seconds : undefined});
+      owner: answer.lease ? answer.lease.session : (answer.owner || undefined), authority: answer.basis || undefined,
+      proof_seconds: answer.proof ? answer.proof.seconds : undefined});
     return answer;
   } : null;
   // THE STOP IS FOR A RED LANDING, NOT FOR THE LANE'S OWN OWNER CHECK (06/12). A rejection whose cause is one the
@@ -210,8 +211,11 @@ if (invokedDirectly) {
   // and broke nothing, and stopping on it left the lane waiting for a person to clear a fault that was the
   // lane's. It is written down by name and the lane keeps going; the owner's next request reopens it.
   const onRejected = owned ? (row, payload) => {
-    const laneBug = rejectionStopsTheLane(payload).lane_bug;
-    if (laneBug) { laneAudit(home, {event: 'not_stopped', id: row.id, branch: row.branch, lane_bug: laneBug, why: 'the lane refused its own owner check; nothing was merged, so the lane is not stopped'}); return; }
+    const verdict = rejectionStopsTheLane(payload);
+    if (!verdict.stop) {
+      laneAudit(home, {event: 'not_stopped', id: row.id, branch: row.branch, lane_bug: verdict.lane_bug, why: verdict.why});
+      return;
+    }
     stopLane(home, {why: `#${row.id} ${row.branch} rejected (${payload.cause})`, request: row.id});
   } : null;
   const onLanded = owned ? (row, done) => { laneAudit(home, {event: 'landed', id: row.id, branch: row.branch, sha: row.sha, main: done.mainSha || null}); } : null;
