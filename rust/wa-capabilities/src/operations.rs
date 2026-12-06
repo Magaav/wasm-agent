@@ -136,7 +136,8 @@ fn target() -> Result<Target, String> {
         }
         Err(_) => { command.stdout(std::process::Stdio::null()); command.stderr(std::process::Stdio::null()); }
     }
-    command.spawn().map_err(|error| format!("operations_supervisor_spawn: {}: {error}", program.display()))?;
+    let child = command.spawn().map_err(|error| format!("operations_supervisor_spawn: {}: {error}", program.display()))?;
+    own(child);
     let deadline = std::time::Instant::now() + SPAWN_WAIT;
     loop {
         if let Ok(started) = read_rendezvous(&path) {
@@ -169,13 +170,57 @@ fn forget_target(dead: &Target) {
     if held.as_ref().is_some_and(|target| target.port == dead.port && target.token == dead.token) { *held = None; }
 }
 
+/// THE SUPERVISOR THIS PROCESS STARTED IS RELEASED WHEN THIS PROCESS EXITS (06/12).
+///
+/// MEASURED on avell 06/12: `wa factory` starts a supervisor to run its git commands, prints, and exits; the
+/// supervisor's watchdog notices the dead owner on its next 500 ms tick. For that half second it is a process in
+/// the caller's group, and the agent's shell tool - which fails a command that leaves one behind - reported
+/// `wa factory` and `wa session park` as failures every time. On an ordinary exit the owner now tells its
+/// supervisor it is leaving and waits for it (bounded), so nothing of ours outlives the command. A death that
+/// runs no exit handler (kill -9, an exec) is still the watchdog's.
+static OWNED: Mutex<Option<std::process::Child>> = Mutex::new(None);
+static RELEASE_ONCE: std::sync::Once = std::sync::Once::new();
+const RELEASE_WAIT: Duration = Duration::from_millis(1500);
+
+fn own(child: std::process::Child) {
+    if let Ok(mut held) = OWNED.lock() { *held = Some(child); }
+    RELEASE_ONCE.call_once(|| {
+        // SAFETY: `release_owned` is an `extern "C"` function that takes nothing and unwinds nothing.
+        unsafe { libc::atexit(release_owned); }
+    });
+}
+
+extern "C" fn release_owned() {
+    // try_lock: an exit handler must never wait on a lock a dying thread may hold.
+    let Ok(mut held) = OWNED.try_lock() else { return };
+    let Some(mut child) = held.take() else { return };
+    let target = TARGET.try_lock().ok().and_then(|cached| cached.clone());
+    match target {
+        Some(target) => { let _ = post_within(&target, "owner_exit", &json!({}), Duration::from_millis(500)); }
+        // It never announced itself: there is nothing to ask, so it is stopped.
+        None => { let _ = child.kill(); }
+    }
+    let deadline = std::time::Instant::now() + RELEASE_WAIT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if std::time::Instant::now() > deadline => return,
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
 fn post(target: &Target, verb: &str, args: &Value) -> Result<Value, String> {
+    post_within(target, verb, args, READ_TIMEOUT)
+}
+
+fn post_within(target: &Target, verb: &str, args: &Value, read_timeout: Duration) -> Result<Value, String> {
     let address: std::net::SocketAddr = format!("{}:{}", target.address, target.port)
         .parse()
         .map_err(|error| format!("address {}: {error}", target.address))?;
-    let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).map_err(|error| format!("{UNREACHABLE}{error}"))?;
-    stream.set_read_timeout(Some(READ_TIMEOUT)).map_err(|error| error.to_string())?;
-    stream.set_write_timeout(Some(CONNECT_TIMEOUT)).map_err(|error| error.to_string())?;
+    let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT.min(read_timeout)).map_err(|error| format!("{UNREACHABLE}{error}"))?;
+    stream.set_read_timeout(Some(read_timeout)).map_err(|error| error.to_string())?;
+    stream.set_write_timeout(Some(CONNECT_TIMEOUT.min(read_timeout))).map_err(|error| error.to_string())?;
     let body = json!({"schema": 1, "verb": verb, "args": args}).to_string();
     let request = format!(
         "POST /call HTTP/1.1\r\nhost: {}\r\nx-wa-operations-token: {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",

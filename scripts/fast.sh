@@ -2290,6 +2290,9 @@ check selection-state node scripts/test-selection-state.cjs "$bin"
 check module-report-selftest bash scripts/test-module-report.sh
 # The pin above, proved on a fake shim: a row under a scratch HOME must reach the installed tool, not the shim.
 check tool-pin bash scripts/test-tool-pin.sh
+# A wa command leaves no process behind when it returns (scripts/test-cli-leaves-no-supervisor.sh): the supervisor
+# it started is told and waited for on the way out, so an agent shell tool can run wa factory at all.
+WA_BIN="$bin" check cli-leaves-no-supervisor bash scripts/test-cli-leaves-no-supervisor.sh "$bin"
 # THE LEDGER'S OWN CONTRACT (scripts/ledger/test.sh): what is a HIT and what is a MISS, case by case - an input that
 # moved, a file that appeared, a listing, a red row, git asked rather than read, the Lua inside the binary. It builds
 # the two instruments from this tree and uses a scratch store, so it holds the ledger whether or not WA_LEDGER is on.

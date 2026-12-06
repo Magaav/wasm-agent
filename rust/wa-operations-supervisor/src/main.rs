@@ -53,7 +53,7 @@ fn starting_parent() -> u32 {
 /// The owner is gone: stop every operation this supervisor still holds, give each record a moment to say so,
 /// and exit. Nobody can wait on these operations any more, and a record left "accepted" or "running" would
 /// read as live work to every later reader of the operations directory.
-fn settle_and_exit(why: String) -> ! {
+pub(crate) fn settle_and_exit(why: String) -> ! {
     let manager = wa_operations_runner::operations::manager();
     let open = |listing: &serde_json::Value| -> Vec<String> {
         listing.as_array().map(|states| states.iter()
