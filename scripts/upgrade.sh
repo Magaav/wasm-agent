@@ -1172,6 +1172,26 @@ sentinel_restart() {
   return 0
 }
 sentinel_node_pid() { sed -n 's/.*"pid":\([0-9]*\).*/\1/p' "$SENTINEL_DIR/node.json" 2>/dev/null | head -1; }
+# WHICH PID THE NODE ANSWERS ON, AFTER THE RESTART THIS RUN ASKED FOR (06/12). The sentinel's own record is the
+# first answer, and it is GONE on exactly this path: a restart the sentinel hands to the unit manager stops the
+# node, and its stop clears node.json (rust/wa-sentinel/src/main.rs:1140 -> instance::clear_record), because a
+# node the unit manager starts is no longer the sentinel's child. MEASURED 06/12 08:22 local: a full build of
+# ff317a2c1 installed, the node came back as pid 595794, and the comparison below ran against an empty record and
+# rolled the good install back to c5942982. With no record the answer is the one every other reader uses
+# (scripts/lib/service-target.sh): the unit MainPID, else the process that holds the port. Pure, so a row proves it
+# without restarting anything (scripts/test-upgrade-recorded-pid.sh).
+# wa-upgrade-recorded-pid: begin
+upgrade_recorded_pid() {
+  local answer=""
+  [ "${SUPERVISED:-0}" = "1" ] && answer="$(sentinel_node_pid)"
+  if [ -z "$answer" ]; then
+    WA_NODE_PID=""; WA_NODE_PID_SOURCE=none; WA_NODE_PID_CLAIM=""; WA_NODE_UNIT=""
+    wa_read_node_pid
+    answer="$WA_NODE_PID"
+  fi
+  printf '%s' "$answer"
+}
+# wa-upgrade-recorded-pid: end
 OLD_PID="$(pid_on_port)"
 # Supervising the watcher is not owning the node: on openclaw the node is wa-serve.service and the sentinel
 # only watches it, so a restart handed to the sentinel was refused ("refusing to adopt pid ... serve.pid
@@ -1593,14 +1613,7 @@ else
 fi
 if [ "$STARTED" = "1" ] && [ "$UI_OK" = "1" ] && wait_health; then
   LISTENER="$(pid_on_port)"
-  if [ "$SUPERVISED" = "1" ]; then RECORDED="$(sentinel_node_pid)"
-  else
-    # WHICH PID IS THE NODE, the one answer (02/12): the unit MainPID under a unit, else the file that names
-    # the port holder. serve.pid alone is wrong exactly where a unit runs the node.
-    WA_NODE_PID=""; WA_NODE_PID_SOURCE=none; WA_NODE_PID_CLAIM=""; WA_NODE_UNIT=""
-    wa_read_node_pid
-    RECORDED="$WA_NODE_PID"
-  fi
+  RECORDED="$(upgrade_recorded_pid)"
   if [ -n "$LISTENER" ] && [ "$LISTENER" = "$RECORDED" ]; then
     # THE NEW BUILD ANSWERED: the end of the seconds the result line counts (scripts/lib/update-times.sh).
     wa_update_times_healthy "$INSTALL_DIR"
@@ -1654,9 +1667,13 @@ if [ "$WATCHDOG" = "1" ]; then
   # files this script replaced before asking (the binary and the UI assets), which go back to the backup it
   # took for exactly this.
   if [ -f "$BACKUP" ]; then
-    command -v wa_version_restore_program >/dev/null 2>&1 \
-      && wa_version_restore_program "$INSTALLED" "$BACKUP" \
-      || cp -f "$BACKUP" "$INSTALLED.new" && mv -f "$INSTALLED.new" "$INSTALLED"
+    # A BLOCK, NOT A CHAIN (06/12): `A || B && C` groups as `(A || B) && C`, so the mv ran even when the restore had
+    # already succeeded, and every rollback printed `mv: cannot stat .../wa.new`.
+    if command -v wa_version_restore_program >/dev/null 2>&1; then
+      wa_version_restore_program "$INSTALLED" "$BACKUP"
+    else
+      cp -f "$BACKUP" "$INSTALLED.new" && mv -f "$INSTALLED.new" "$INSTALLED"
+    fi
     for asset in $(ui_closure recoverable); do
       [ ! -f "$UI_DIR/$asset.pre-upgrade" ] || cp -f "$UI_DIR/$asset.pre-upgrade" "$UI_DIR/$asset"
     done
