@@ -5301,7 +5301,9 @@ async function post(path, body) {
   let failure = "";
   let payload = null;
   try {
-    const response = await apiFetch(path, {
+    // The change is for THIS conversation (and becomes the default a new one starts from): another open
+    // session keeps the provider and model it was using.
+    const response = await apiFetch(target ? path + "?" + new URLSearchParams({session_id: target}) : path, {
       method: "POST",
       headers: apiHeaders({ "Content-Type": Number.isFinite(settings.settings_revision) ? "application/json" : "text/plain; charset=utf-8" }),
       body: Number.isFinite(settings.settings_revision) ? JSON.stringify({value:body, revision:settings.settings_revision}) : body,

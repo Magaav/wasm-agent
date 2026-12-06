@@ -1742,7 +1742,7 @@ gate_run node scripts/test-workspace-root-recovery.cjs "$BIN"
 gate_run node scripts/test-placed-child-workspace.cjs "$BIN"
 gate_run node scripts/test-run-recovery.cjs "$BIN"
 if [ -f scripts/test-selection-state.cjs ]; then
-  run_proof_fixture selection 9 node scripts/test-selection-state.cjs "$BIN"
+  run_proof_fixture selection 24 node scripts/test-selection-state.cjs "$BIN"
 else
   echo "selection state proof SKIPPED - primary selection fixture absent from this producer tree"
   SKIPPED=$((SKIPPED + 1))

@@ -167,7 +167,7 @@ end
 -- The model a route remembers, and whether it came from the environment.
 --
 -- `model.<provider>` and the in-memory override belong to the route they were chosen on, and
--- there is one node-wide provider switch, so a value left behind by the route you left is the
+-- a session switches route without forgetting them, so a value left behind by the route you left is the
 -- ordinary case rather than a broken file. `WASM_AGENT_LLM_MODEL` is separated out because it
 -- is an operator pin, not a remembered selection: a pin that cannot run must stay a loud
 -- pre-request refusal (M.unservable), never something quietly replaced.
@@ -1264,6 +1264,18 @@ end
 -- Selection changes apply at the next user turn, not halfway through a tool
 -- exchange on another worker. Credentials remain only in memory, never telemetry.
 function M.pin(scope)
+  -- THE SELECTION A RUN PINS IS ITS SESSION'S (Victor 06/12). `scope.session_id` names it; the session
+  -- adopts the selection it would have read on its first run (its parent's for a child, else the node
+  -- default) and from then on a `/provider` or `/model` in another session cannot move it. A child placed
+  -- on its own route or model carries that in `scope.selection`, written to ITS row only.
+  local session = type(scope)=='table' and scope.session_id or nil
+  if session == '' then session = nil end
+  if session then
+    M._scope_before = { value = state.set_scope(session), session = session }
+    -- Read-only here: a run must start while another process holds the ledger's write lock
+    -- (scripts/test-start-instant.lua). The row is written when the run ends (M.unpin).
+    state.adopt(session, { from = scope.parent_session_id, values = scope.selection })
+  end
   state.with_snapshot(function()
   local profile,settings=M.active(),M.settings()
   if vault.base(profile.id) then
@@ -1275,7 +1287,36 @@ function M.pin(scope)
   M._pinned.revision=state.revision()
   end)
 end
-function M.unpin() M._pinned=nil end
+function M.unpin()
+  M._pinned=nil
+  -- Restore the scope the pin replaced (a CLI process keeps its own session scoped between turns).
+  if M._scope_before then
+    state.persist(M._scope_before.session)
+    state.set_scope(M._scope_before.value); M._scope_before=nil
+  end
+end
+
+-- Read or change the selection AS a session, outside a run: the status of a named conversation, and
+-- the `/provider` `/model` `/reasoning` a window sends for the conversation it is showing. No session
+-- named is the node default, exactly as before.
+function M.with_session(session, fn)
+  if not session or session == '' then return fn() end
+  local before = state.set_scope(session)
+  local results = table.pack(pcall(fn))
+  state.set_scope(before)
+  if not results[1] then error(results[2], 0) end
+  return table.unpack(results, 2, results.n)
+end
+
+-- A process that IS one session (the `wa` CLI): scope it once, and adopt, so what its footer shows and
+-- what `/model` changes are this session's from the first prompt.
+function M.scope_session(session)
+  if not session or session == '' then return state.set_scope(nil) end
+  local before = state.set_scope(session)
+  state.adopt(session)
+  return before
+end
+function M.session_owns_selection(session) return state.owned(session) end
 
 function M.selection_revision() return M._pinned and M._pinned.revision or state.revision() end
 function M.with_selection(fn) return state.with_snapshot(fn) end

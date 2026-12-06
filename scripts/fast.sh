@@ -2231,6 +2231,10 @@ check turn-note-shapes env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/te
 # then rewrote (release_signature_invalid ... signature_stale). It is wired here, and green, so the next drift is a
 # red row instead of a surprise at a release.
 check release-sign env WASM_AGENT_LUA_ROOT="$PWD" WA_FAST_BIN="$bin" WA_SCRIPT="$PWD/scripts/test-release-sign.lua" "$bin" --db "$work/release-sign.db"
+# A SESSION OWNS ITS SELECTION (06/12): /provider or /model in one session moved every session on the node,
+# because the selection was one row per node. This fixture ran only in the full gate (its Lua half is in
+# fast-path.exclude: it needs real separate processes), so a landing could bring the shared row back unseen.
+check selection-state node scripts/test-selection-state.cjs "$bin"
 # The module map's own fixtures: the counts by kind (a component counted once, a modules/ dir without a
 # manifest not at all), a win line and the flag for the modules without one, a ledger's seconds, a
 # co-change pair over 70% and a decision inside the 30-day / 100-commit cooldown - plus the exit code

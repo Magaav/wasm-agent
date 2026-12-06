@@ -4818,9 +4818,9 @@ fn dispatch(
         "/spell" if method == "POST" => (200, "application/json", call("wa_spell_run", &[body.trim(), session]).into_bytes()),
         "/provider-management" if method == "GET" => (200,"application/json",call("wa_provider_management", &["{}", node.as_str(), session]).into_bytes()),
         "/provider-management" if method == "POST" => (200,"application/json",call("wa_provider_management", &[body, node.as_str(), session]).into_bytes()),
-        "/provider" if method == "POST" => (200, "application/json", call("wa_set_provider", &[body.trim(), node.as_str(), session]).into_bytes()),
-        "/model" if method == "POST" => (200, "application/json", call("wa_set_model", &[body.trim(), node.as_str(), session]).into_bytes()),
-        "/reasoning" if method == "POST" => (200,"application/json",call("wa_set_reasoning",&[body.trim(),node.as_str(),session]).into_bytes()),
+        "/provider" if method == "POST" => (200, "application/json", call("wa_set_provider", &[body.trim(), node.as_str(), session, &query_value(&query,"session_id")]).into_bytes()),
+        "/model" if method == "POST" => (200, "application/json", call("wa_set_model", &[body.trim(), node.as_str(), session, &query_value(&query,"session_id")]).into_bytes()),
+        "/reasoning" if method == "POST" => (200,"application/json",call("wa_set_reasoning",&[body.trim(),node.as_str(),session,&query_value(&query,"session_id")]).into_bytes()),
         "/chat" if method == "POST" => (200, "application/json", call("wa_reply", &[body, session, node.as_str()]).into_bytes()),
         // The module system: `/modules/` is its own page and `/modules/index.json` the listing beside
         // it, and a module's own files are under `/modules/<id>/<path>`. The id and the relative path

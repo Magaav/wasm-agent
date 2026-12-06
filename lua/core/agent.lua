@@ -2279,7 +2279,9 @@ function M:run(text, images)
   end
   self:preflight_mark("steering_begin")
   span=telemetry.start({session_id=self.session_id,run_id=self.run_id},'run',{})
-  provider.pin({role=self.role,profile=self.subagent and (self.subagent.id or 'unknown')})
+  provider.pin({role=self.role,profile=self.subagent and (self.subagent.id or 'unknown'),session_id=self.session_id,
+    parent_session_id=self.subagent and self.subagent.parent_session_id or nil,
+    selection=self.subagent and self.subagent.selection or nil})
   self:preflight_mark("provider_pin")
   -- A child's approved model/reasoning override applies to this interpreter only.
   -- `provider.pin()` has already snapshotted the caller's settings, so mutating

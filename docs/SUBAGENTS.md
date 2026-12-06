@@ -133,8 +133,11 @@ Rules, each enforced in `lua/core/subagents.lua`:
   the profile's value, else the active configured route. A requested/default
   model must equal the caller's model, be in `approved_models`, or appear in
   `WASM_AGENT_SUBAGENT_MODELS`; reasoning must be supported by that model.
-  Provider selection is a compatibility assertion, not a route switch: a route
-  other than the node's active route refuses with `provider_route_unavailable:<id>`.
+  A child may be placed on another route this node holds a credential for: the
+  route and model become the CHILD session's own selection (`session_selection`,
+  `lua/core/state.lua`), so neither the caller's session nor the node default
+  moves. A route with no credential here refuses with
+  `provider_route_unavailable:<id>`; nothing is substituted.
   Unsupported model/route pairs refuse, never substitute. Ordered placement
   resolves these fields before serializing them; both local and remote admission
   revalidate them against approved destination policy. Parent settings remain

@@ -378,6 +378,18 @@ local function approved_reasoning(model, requested)
   return false, "reasoning_not_approved:" .. tostring(requested)
 end
 
+-- The profile of a route a child may be placed on: the active one, or another route this node has a
+-- credential for. A child on its own route is its own SESSION's selection (lua/core/state.lua), so
+-- neither the caller's session nor the node default moves - which is what the old refusal protected.
+local function route_profile(route)
+  local active = provider.active()
+  if route == nil or route == "" or route == active.id then return active end
+  for _, item in ipairs(provider.providers and provider.providers() or {}) do
+    if item.id == route and (item.base_url or "") ~= "" and (item.api_key or "") ~= "" then return item end
+  end
+  return nil
+end
+
 -- Resolve omissions before placement serializes the request. This is also the
 -- local admission rule; placement must never turn parent inheritance into an override.
 function M.selection(args, ctx, profile)
@@ -392,10 +404,11 @@ function M.selection(args, ctx, profile)
   local ok, problem = approved_model(profile, model, caller_model)
   if not ok then return nil, problem end
   local route = choose(args.provider, profile.provider, provider.active().id)
-  -- Providers are configured routes, not delegable capabilities. Never change
-  -- the node's route or silently substitute one to satisfy a child request.
-  if route ~= provider.active().id then return nil, "provider_route_unavailable:" .. tostring(route) end
-  problem = provider.unservable(model)
+  -- Providers are configured routes, not delegable capabilities: a route with no credential here is
+  -- refused, and nothing is substituted. The node's own route is never changed to satisfy a child.
+  local placed_on = route_profile(route)
+  if not placed_on then return nil, "provider_route_unavailable:" .. tostring(route) end
+  problem = provider.unservable(model, placed_on)
   if problem then return nil, problem end
   local reasoning = choose(args.reasoning, profile.reasoning, ctx.reasoning)
   ok, problem = approved_reasoning(model, reasoning)
@@ -492,7 +505,7 @@ function M.start(args, ctx)
   -- child has a session, a workspace and a thread to retire - which is how `task-worker`'s
   -- `gpt-6-luna` died on the opencode-go route in 0.67s with zero tool calls. Same predicate,
   -- earlier place, so there is one rule and two gates rather than two rules.
-  local unservable = provider.unservable(effective_model)
+  local unservable = provider.unservable(effective_model, route_profile(selected.provider))
   if unservable then return { error = unservable, model = effective_model } end
   local reasoning = selected.reasoning
   local limits = truthy_limits(profile)
@@ -975,6 +988,16 @@ function wa_subagent_run(receipt_json)
       raw_decided = receipt.raw_decided == true,
       instructions = profile.instructions, limits = limits,
       model = profile.model, reasoning = profile.reasoning,
+      -- The child's session starts from its parent's selection, with the route and model it was
+      -- admitted on laid over it, in ITS row only (provider.pin -> state.adopt).
+      parent_session_id = receipt.parent_session_id,
+      selection = (function()
+        local route, values = tostring(receipt.provider or ""), {}
+        if route == "" then return nil end
+        values.provider = route
+        if receipt.model and receipt.model ~= "" then values["model." .. route] = receipt.model end
+        return values
+      end)(),
       resources = profile.resources,
       profile = profile_snapshot,
       depth = tonumber(receipt.depth) or 1,
