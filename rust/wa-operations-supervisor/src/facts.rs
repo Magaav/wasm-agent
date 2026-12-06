@@ -163,6 +163,19 @@ fn serve(verb: &str, args: &Value) -> Result<Value, String> {
             runner::manager().observe_owned_child(id, pid, owner).map_err(|error| error.to_string())
         }
         "beat_age" => Ok(json!({"beat_age_ms": beat_age_ms()})),
+        // THE OWNER SAYS IT IS LEAVING (06/12). The watchdog notices a dead owner within 500 ms, which is right for
+        // a kill -9 and wrong for an ordinary exit: every `wa <verb>` that ran one command left this process behind
+        // for half a second, and a caller that looks at the process group the moment `wa` returns (the agent's own
+        // shell tool) called the command a failure - `wa factory` could not be read by the agents it is written
+        // for. The owner now says so on its way out and waits for this process; the answer goes first, then the
+        // same settle-and-exit the watchdog runs.
+        "owner_exit" => {
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                crate::settle_and_exit("the owner said it is exiting".to_string());
+            });
+            Ok(json!({"exiting": true}))
+        }
         other => Err(format!("operations_supervisor_unknown_verb: {other}")),
     }
 }
