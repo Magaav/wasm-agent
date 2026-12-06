@@ -199,4 +199,24 @@ eq(reopenRejected(rdb, bug.id, {why: 'again please', home}).ok, false, 'a second
 rdb.close();
 ok(LANE_BUG_CAUSES.includes('owner_required'), 'owner_required is a lane-bug cause');
 
+// ---- 9. the lane stops for a red landing, never for its own owner check (06/12) ----------------------------------
+// MEASURED 06/12, session cc092340: #31 and #32 were rejected `policy_refused` with the detail `owner_ended: ...`
+// on a session that was working, and each wrote STOPPED until the operator cleared it.
+const {rejectionStopsTheLane} = await import('./lib/lane-lease.mjs');
+const ownerEnded = {cause: 'policy_refused', detail: 'landing-queue: owner_ended: owner_ended: session s ended at 2026-12-06T15:27:54.139Z and its last heartbeat was 953s ago from pid 238875'};
+eq(rejectionStopsTheLane(ownerEnded).stop, false, 'a rejection for the lane\'s own owner check does not stop the lane');
+eq(rejectionStopsTheLane(ownerEnded).lane_bug, 'owner_ended', 'and it is named');
+eq(rejectionStopsTheLane({cause: 'rows_red', detail: 'FAIL scripts/test-x.lua'}).stop, true, 'a red landing stops the lane');
+eq(rejectionStopsTheLane({cause: 'policy_refused', detail: 'no green proof of abc'}).stop, true, 'a policy refusal that is not a lane bug stops it too');
+eq(rejectionStopsTheLane({}).stop, true, 'a rejection that says nothing stops the lane (fail closed)');
+// The owner's own re-request reopens such a rejection, and the journal says who did it.
+const odb = openJournal(path.join(home, 'owner-reopen.db'));
+const again = submit(odb, {branch: 'change/again', sha: 'c'.repeat(40), mission: 'again', note: 'owner:sess-1'});
+verdict(odb, again.id, {verdict: 'rejected', cause: 'policy_refused', payload: ownerEnded});
+const byOwner = reopenRejected(odb, again.id, {why: 'requested again by its owner sess-1', home, by: 'its owner'});
+eq(byOwner.ok, true, 'the owner\'s re-request reopens a lane-bug rejection');
+eq(lastState(odb, again.id), 'queued', 'and it is queued again');
+ok(/"event":"reopened","id":\d+,"by":"its owner"/.test(fs.readFileSync(auditPath(home), 'utf8')), 'the audit log says the owner reopened it');
+odb.close();
+
 console.log(`lane-owner: ${checks} checks ok`);

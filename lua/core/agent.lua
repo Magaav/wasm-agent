@@ -1254,7 +1254,11 @@ function M.new(session_id, on_event, role, user, node, opts)
   -- The ONE place a session is opened (R3): a process serving it again makes it live again, so the wake bound in
   -- lua/core/selfloop.lua counts from its last close. A wake's own turn (opts.self_wake, selfloop.run_wake) does not:
   -- a session kept alive only by its own wakes is exactly the one the bound exists for.
-  if not opts.subagent and not opts.self_wake then pcall(memory.reopen_session, session_id) end
+  -- A WAKE REOPENS A SESSION ITS HOST DIED UNDER, AND NEVER ONE AN OPERATOR ENDED (U2, measured 05/12): a
+  -- restart ended this session at 14:21 while its wakes kept serving turns, so the ledger kept an ended_at and
+  -- the landing lane refused every proved branch as owner_ended. The operator's own end leaves a
+  -- self_wake_pauses row (kind='end') and is the only end a wake must respect; a death leaves none.
+  if not opts.subagent then pcall(memory.reopen_after_wake, session_id, opts.self_wake == true) end
   local agent = setmetatable({
     session_id = session_id,
     -- Why this run is in the thread it is in, when it is not the newest open one: the newest was being

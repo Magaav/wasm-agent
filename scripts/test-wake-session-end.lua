@@ -85,8 +85,15 @@ eq(#dispatched, before + 1, "only the young session's wake fired")
 local resumed, resumed_ctx = new_session("wake-end-resumed")
 exec("UPDATE sessions SET ended_at=? WHERE id=?", { T0 - 2 * DAY, resumed })
 local agentlib = dofile("lua/core/agent.lua")
+-- U2 (measured 05/12): a wake turn DOES reopen a session its host died under - a restart is not an end - and
+-- still does not reopen one an operator ended by name. The two ends differ only in a self_wake_pauses row.
 agentlib.new(resumed, function() end, "master", "master", "", { self_wake = true })
-check(memory.session(resumed).ended_at ~= nil, "a wake's own turn does not reopen the session")
+eq(memory.session(resumed).ended_at, nil, "a wake's own turn reopens a session its host died under")
+local operator_ended, operator_ctx = new_session("wake-end-by-operator")
+exec("UPDATE sessions SET ended_at=? WHERE id=?", { T0 - 2 * DAY, operator_ended })
+selfloop.end_session(operator_ended, { why = "the operator ended it" })
+agentlib.new(operator_ended, function() end, "master", "master", "", { self_wake = true })
+check(memory.session(operator_ended).ended_at ~= nil, "a wake's own turn does not reopen a session an operator ended")
 agentlib.new(resumed, function() end, "master", "master", "")
 eq(memory.session(resumed).ended_at, nil, "a process opening the session clears ended_at")
 local renewed = selfloop.schedule({ in_seconds = 600, every_seconds = 900, reason = "loop in a resumed chat" }, resumed_ctx).wake

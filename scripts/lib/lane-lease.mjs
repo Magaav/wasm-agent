@@ -129,8 +129,18 @@ export function admit({home = os.homedir(), request, proofs, tip, now = Date.now
 // rejection is an answer, and reopening it would be a way to land it anyway.
 export const LANE_BUG_CAUSES = ['owner_required', 'owner_stale', 'owner_ended', 'owner_unknown', 'owner_unverifiable', 'owner_not_a_session_id'];
 
+/// DOES THIS REJECTION STOP THE LANE? {stop, lane_bug}. The stop exists for a red landing - a change that would
+/// break main. A rejection the lane made for one of its own named bugs merged nothing and judged nothing about
+/// the change (06/12: owner_ended on a working session stopped the lane twice in an afternoon, each time until
+/// the operator cleared it), so it is written down and the lane keeps going.
+export function rejectionStopsTheLane(payload = {}) {
+  const text = `${payload.cause || ''} ${payload.detail || ''}`;
+  const laneBug = LANE_BUG_CAUSES.find(c => text.includes(c)) || null;
+  return {stop: laneBug === null, lane_bug: laneBug};
+}
+
 /// {ok, why, id}. `db` is the queue's journal (lib/queue/journal.mjs openJournal).
-export function reopenRejected(db, id, {why, home = os.homedir(), at = new Date().toISOString().replace(/\.\d+Z$/, 'Z')} = {}) {
+export function reopenRejected(db, id, {why, home = os.homedir(), by = 'the operator', at = new Date().toISOString().replace(/\.\d+Z$/, 'Z')} = {}) {
   const n = Number(id);
   if (!Number.isInteger(n) || n <= 0) return {ok: false, why: 'reopen needs a request id'};
   if (!why || String(why).trim().length < 8) return {ok: false, why: 'reopen needs --why <reason> (at least 8 characters): the reason is the record'};
@@ -144,9 +154,9 @@ export function reopenRejected(db, id, {why, home = os.homedir(), at = new Date(
   try {
     db.prepare('DELETE FROM verdicts WHERE req = ?').run(n);
     db.prepare('INSERT INTO transitions(req, at, state, cause, evidence) VALUES(?, ?, ?, ?, ?)')
-      .run(n, new Date().toISOString(), 'queued', 'reopened by the operator', `lane bug ${laneBug}: ${String(why).slice(0, 300)}`);
+      .run(n, new Date().toISOString(), 'queued', `reopened by ${by}`, `lane bug ${laneBug}: ${String(why).slice(0, 300)}`);
     db.exec('COMMIT');
   } catch (error) { try { db.exec('ROLLBACK'); } catch {} throw error; }
-  audit(home, {event: 'reopened', id: n, cause: row.cause, lane_bug: laneBug, why: String(why).slice(0, 300)});
+  audit(home, {event: 'reopened', id: n, by, cause: row.cause, lane_bug: laneBug, why: String(why).slice(0, 300)});
   return {ok: true, why: null, id: n, lane_bug: laneBug};
 }

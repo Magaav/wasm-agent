@@ -22,7 +22,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {openJournal, nextRunnable, transition, verdict, lastState, isOpen} from './lib/queue/journal.mjs';
 import {mainContains, landQuick, landingQueueLand, noopStep, CAPS} from './lib/queue/steps.mjs';
-import {admit, stop as stopLane, audit as laneAudit} from './lib/lane-lease.mjs';
+import {admit, stop as stopLane, audit as laneAudit, rejectionStopsTheLane} from './lib/lane-lease.mjs';
 import {spawnSync} from 'node:child_process';
 import {writeRework, escalate, renderRework} from './lib/queue/rework.mjs';
 import {wakeSession} from './lib/queue/wake.mjs';
@@ -205,7 +205,15 @@ if (invokedDirectly) {
       owner: answer.lease ? answer.lease.session : undefined, proof_seconds: answer.proof ? answer.proof.seconds : undefined});
     return answer;
   } : null;
-  const onRejected = owned ? (row, payload) => { stopLane(home, {why: `#${row.id} ${row.branch} rejected (${payload.cause})`, request: row.id}); } : null;
+  // THE STOP IS FOR A RED LANDING, NOT FOR THE LANE'S OWN OWNER CHECK (06/12). A rejection whose cause is one the
+  // lane names as its own bug (owner_ended on a session that was working, twice in one afternoon) merged nothing
+  // and broke nothing, and stopping on it left the lane waiting for a person to clear a fault that was the
+  // lane's. It is written down by name and the lane keeps going; the owner's next request reopens it.
+  const onRejected = owned ? (row, payload) => {
+    const laneBug = rejectionStopsTheLane(payload).lane_bug;
+    if (laneBug) { laneAudit(home, {event: 'not_stopped', id: row.id, branch: row.branch, lane_bug: laneBug, why: 'the lane refused its own owner check; nothing was merged, so the lane is not stopped'}); return; }
+    stopLane(home, {why: `#${row.id} ${row.branch} rejected (${payload.cause})`, request: row.id});
+  } : null;
   const onLanded = owned ? (row, done) => { laneAudit(home, {event: 'landed', id: row.id, branch: row.branch, sha: row.sha, main: done.mainSha || null}); } : null;
   // The lander is one program: it merges, regenerates, runs the branch's own rows and pushes last. The queue's
   // three transitions still bracket it, because the phases it reports are what a reader wants to see, and the

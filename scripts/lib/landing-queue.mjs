@@ -577,8 +577,13 @@ export function resolveOwner({owner, ledger, ownerMaxAge = 900, env = process.en
         return {id: owner, source: 'ledger-live-session', evidence: {ledger: ledgerPath, ended_at: session.ended_at,
           ended_by: 'no operator end, so this is a restart', active_seconds_ago: quiet}};
       }
+      // THE REAL REASON (06/12): this said "which is not alive" for a pid that was running - the heartbeat was past
+      // the limit, and a reader chasing a dead process found none.
+      const holderAlive = presence ? pidAlive(Number(presence.pid)) : false;
       const why = presence
-        ? `its last heartbeat was ${heartbeat_age}s ago from pid ${presence.pid}, which is not alive`
+        ? (holderAlive
+            ? `its last heartbeat was ${heartbeat_age}s ago (limit ${ownerMaxAge}s) from pid ${presence.pid}, which is running: the process that holds its presence row is not the one serving its turns`
+            : `its last heartbeat was ${heartbeat_age}s ago from pid ${presence.pid}, which is not alive`)
         : 'no session_presence row names a running process';
       throw new QueueError(`owner_ended: session ${owner} ended at ${new Date(Number(session.ended_at) * 1000).toISOString()} and ${why}; a lease is held by a live session`, 75, 'owner_ended');
     }
