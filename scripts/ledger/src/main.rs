@@ -136,6 +136,10 @@ fn listing(path: &Path) -> String {
         Ok(entries) => entries.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect(),
         Err(_) => return "-".into(),
     };
+    // A listing is an input for what the TREE holds. Build output and a neighbour row's half-written temp file
+    // are not the tree: with them in, a listing moved between two runs of the same commit (measured 06/12:
+    // `rust/` changed under five slow rows and each ran twice).
+    names.retain(|n| !(n == "target" || n == "node_modules" || n == "__pycache__" || n.ends_with(".tmp") || n.starts_with(".tmp")));
     names.sort();
     format!("d:{}", sha_bytes(names.join("\n").as_bytes()))
 }
@@ -146,6 +150,27 @@ fn digest_outside(path: &Path) -> String {
         Ok(meta) if meta.is_dir() => "D".into(),
         Ok(meta) => format!("m:{}:{}.{}", meta.len(), meta.mtime(), meta.mtime_nsec()),
     }
+}
+
+/// THE RUST SOURCES AS ONE DECLARED INPUT. A row that starts cargo or rustc cannot be judged by what it read: a
+/// build that is already fresh reads no source at all, so its trace would name none and a later source change
+/// would be a false HIT. For such a row the whole of rust/, wit/ and the lock files is the input, by the index
+/// plus the content of every path git calls modified or untracked there.
+fn rust_sources(tree: &Path) -> String {
+    let git = |args: &[&str]| -> Vec<u8> {
+        Command::new("git").arg("-C").arg(tree).args(args).output().map(|o| o.stdout).unwrap_or_default()
+    };
+    let scope = ["--", "rust", "wit", "Cargo.lock", "components.lock"];
+    let mut h = Sha256::new();
+    let mut index = vec!["ls-files", "-s"]; index.extend_from_slice(&scope);
+    h.update(&git(&index));
+    let mut status = vec!["status", "--porcelain", "--untracked-files=all"]; status.extend_from_slice(&scope);
+    let dirty = git(&status);
+    h.update(&dirty);
+    for line in String::from_utf8_lossy(&dirty).lines() {
+        if line.len() > 3 { h.update(sha_file(&tree.join(&line[3..])).unwrap_or_default().as_bytes()); }
+    }
+    format!("g:{}", h.hex())
 }
 
 /// Lexical normalisation: the recorder writes what the row asked, `..` and `.` included.
@@ -182,6 +207,7 @@ fn current(key: &str, tree: &Path, extra: &BTreeMap<String, String>) -> String {
     if let Some(rest) = key.strip_prefix("T0:") { return digest_tree(&tree.join(rest), false); }
     if let Some(rest) = key.strip_prefix("A:") { return digest_outside(Path::new(rest)); }
     if let Some(rest) = key.strip_prefix("X:") { return extra.get(rest).cloned().unwrap_or_else(|| "-".into()); }
+    if key == "G:rust" { return rust_sources(tree); }
     "?".into()
 }
 
@@ -335,7 +361,7 @@ fn check(args: Args) -> ! {
             journal("hit", &args.name, record.seconds, "");
             exit(0)
         }
-        Err(why) => { println!("ledger: MISS {} - {}", args.name, why); exit(1) }
+        Err(why) => { println!("ledger: MISS {} - {}", args.name, why); journal("why", &args.name, 0.0, &why); exit(1) }
     }
 }
 
@@ -363,11 +389,20 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
     let mut written: BTreeSet<String> = BTreeSet::new();
     let mut asked: BTreeMap<String, bool> = BTreeMap::new(); // path -> was it listed
     let mut lines = 0usize;
+    let mut builds = false;
     for line in text.lines() {
         let mut cols = line.splitn(3, '\t');
         let (kind, _ok, path) = match (cols.next(), cols.next(), cols.next()) { (Some(k), Some(o), Some(p)) => (k, o, p), _ => continue };
         lines += 1;
-        let path = normal(path);
+        // SQLite is handed `file:/abs/path?mode=ro`; the recorder sees a relative name and joins it to the cwd.
+        let path = match path.find("/file:/") {
+            Some(at) => { let rest = &path[at + 6..]; normal(rest.split('?').next().unwrap_or(rest)) }
+            None => normal(path),
+        };
+        if kind == "x" {
+            let program = path.rsplit('/').next().unwrap_or("");
+            if program == "cargo" || program == "rustc" { builds = true; }
+        }
         if kind == "w" { written.insert(path); continue; }
         let listed = asked.entry(path).or_insert(false);
         if kind == "d" { *listed = true; }
@@ -381,15 +416,23 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
             // Git's object store is content-addressed and append-only: an object that is there never changes,
             // and what a row learns from it is decided by the refs and HEAD it also read, which ARE inputs.
             if relative.starts_with(".git/objects/") || relative == ".git/objects" { continue; }
+            // `.git/wa-*` is the factory's own bookkeeping (results, kept evidence, proofs): it moves on every run
+            // and says nothing about the tree under test.
+            if relative.starts_with(".git/wa-") { continue; }
+            // A row that builds has the Rust sources as its input (G:rust below); what cargo left in a target
+            // directory is that input's shadow, and it moves whenever anything builds.
+            if builds && (relative.contains("/target/") || relative.ends_with("/target") || relative.starts_with("target/")) { continue; }
             let key = format!("T{}:{}", if *listed { 1 } else { 0 }, relative);
             let value = digest_tree(Path::new(path), *listed);
             inputs.insert(key, value);
         } else {
             if ignored(path, &args.ignore) { continue; }
+            if builds && (path.contains("/target/") || path.ends_with("/.rustc_info.json")) { continue; }
             inputs.insert(format!("A:{}", path), digest_outside(Path::new(path)));
         }
     }
     for (name, value) in &args.extra { inputs.insert(format!("X:{}", name), value.clone()); }
+    if builds { inputs.insert("G:rust".into(), rust_sources(&args.tree)); }
     Ok(inputs)
 }
 

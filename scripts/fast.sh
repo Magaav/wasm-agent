@@ -842,7 +842,7 @@ export FAST_BIN="$bin" FAST_ROOT="$(native "$ROOT")" FAST_WORK="$work" NAMED_SKI
 # it read is unchanged. Off unless asked for, and then the runner is exactly what it was.
 . "$ROOT/scripts/lib/fast-ledger.sh"
 wa_ledger_prepare "$bin" "$work" "$scratch_root"
-export -f wa_ledger_on wa_ledger_check wa_ledger_trace_file wa_ledger_store
+export -f wa_ledger_on wa_ledger_never_lua wa_ledger_check wa_ledger_trace_file wa_ledger_store
 mkdir -p "$FAST_WORK/logs"
 # The definition of "run this test hermetically" lives in scripts/lib/fast-row-exec.sh, so the
 # watchdog test can RUN it instead of grepping for it.
@@ -850,7 +850,7 @@ run_lua() { # <script> -> one TSV row: exit, ms, script, verdict line, verdict k
   f=$1; s=$(fast_now_ms); code=0; kind=ok
   # THE LEDGER FIRST: a row whose recorded inputs are all unchanged passed already, and is not started.
   local ledger_trace='' ledger_line=''
-  if wa_ledger_on; then
+  if wa_ledger_on && ! wa_ledger_never_lua "$f"; then
     if ledger_line=$(wa_ledger_check "lua:$f"); then
       printf '%s\n' "$ledger_line" > "$FAST_WORK/logs/$(basename "$f").out" 2>/dev/null
       record_row pass lua "$f" 0 0 0 ''

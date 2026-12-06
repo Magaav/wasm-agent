@@ -17,9 +17,20 @@
 
 wa_ledger_on() { [ "${WA_LEDGER:-0}" = 1 ] && [ -n "${WA_LEDGER_TOOL:-}" ]; }
 
+# THE ROWS THE RUN'S OWN CORRECTNESS RESTS ON ALWAYS RUN. The environment probe is read back by a check
+# (`fast-row-environment`: "the probe row passed without confirming the table it was given"), and a ledger line in
+# its place is exactly the silent pass that check exists to refuse - it went red on the first measured run.
+wa_ledger_never_lua() { # <script> -> 0 when this Lua row is never taken from the ledger
+  case "$(basename "$1")" in test-fast-row-environment.lua) return 0 ;; esac
+  return 1
+}
+
 # Build the two instruments once per version of their sources, outside every tree, and export what the rows need.
 wa_ledger_prepare() { # <binary the rows run> <run scratch> [more ignored prefixes...]
   [ "${WA_LEDGER:-0}" = 1 ] || return 0
+  # A RUN INSIDE A ROW IS NOT A SECOND LEDGER (measured 06/12: prove-environment starts a fast path of its own, and
+  # its rows were recorded against the outer run's scratch). The outer row is the unit; what it starts just runs.
+  if [ -n "${WA_LEDGER_TOOL:-}" ] || [ -n "${WA_TRACE_FILE:-}" ]; then WA_LEDGER=0; export WA_LEDGER; return 0; fi
   local bin=$1 src="$ROOT/scripts/ledger" key dir; shift
   export WA_LEDGER_STORE="${WA_LEDGER_STORE:-${WASM_AGENT_HOME:-$HOME}/.wasm-agent/ledger}"
   if [ ! -f "$src/src/main.rs" ] || [ ! -f "$src/trace/watrace.c" ]; then
@@ -43,7 +54,7 @@ wa_ledger_prepare() { # <binary the rows run> <run scratch> [more ignored prefix
   WA_LEDGER_RUNNER_SHA=$(cat "$ROOT/scripts/fast.sh" "$ROOT"/scripts/lib/fast-*.sh 2>/dev/null | sha256sum | cut -d' ' -f1)
   export WA_LEDGER_BIN_SHA WA_LEDGER_RUNNER_SHA
   WA_LEDGER_IGNORES=''
-  local prefix; for prefix in "$@"; do [ -n "$prefix" ] && WA_LEDGER_IGNORES="$WA_LEDGER_IGNORES$prefix"$'\n'; done
+  local prefix; for prefix in "$@" "${CARGO_TARGET_DIR:-}" "${WASM_AGENT_HOME:-$HOME}/.wasm-agent/build"; do [ -n "$prefix" ] && WA_LEDGER_IGNORES="$WA_LEDGER_IGNORES$prefix"$'\n'; done
   export WA_LEDGER_IGNORES
   mkdir -p "$1/ledger-trace" 2>/dev/null; export WA_LEDGER_TRACES="$1/ledger-trace"
   echo "fast: ledger ON: store $WA_LEDGER_STORE, instruments $key"
