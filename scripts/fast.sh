@@ -87,7 +87,8 @@ done
 # instead of running the installed one. Resolved once here, before anything starts a row.
 . "$ROOT/scripts/lib/tool-pin.sh"
 wa_tool_pin node
-echo "fast: tool $WA_TOOL_PIN_LINE"
+# On stderr: the FIRST stdout line of this script is the binary resolution, and a row holds it to that.
+echo "fast: tool $WA_TOOL_PIN_LINE" >&2
 if ! tmp_note=$(wa_tmp_floor_check /tmp "${TMPDIR:-}"); then
   case "$tmp_note" in
     tmp_unknown:*) tmp_code=tmp_unknown ;;
