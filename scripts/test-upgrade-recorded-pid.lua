@@ -34,6 +34,14 @@ ok("upgrade.sh carries the wa-upgrade-recorded-pid block", block ~= nil and bloc
 ok("the block defines upgrade_recorded_pid", block ~= nil and block:find("upgrade_recorded_pid%(%)%s*{") ~= nil)
 if failed > 0 then print("\ntest-upgrade-recorded-pid: " .. checks .. " checks, " .. failed .. " failed\n"); error("the block is missing") end
 
+-- THE CALL, NOT ONLY THE DEFINITION. A row that proves a function nobody calls is decoration: measured 06/12, the
+-- first draft of this row stayed green while the comparison could have been reverted to the inline read in one line.
+local listener = src:match('LISTENER="%$%(pid_on_port%)"(.-)if %[ %-n "%$LISTENER" %]')
+ok("the LISTENER comparison exists", listener ~= nil)
+ok("it asks upgrade_recorded_pid", listener ~= nil and listener:find('RECORDED="%$%(upgrade_recorded_pid%)%"') ~= nil)
+ok("and no longer reads the sentinel record itself", listener ~= nil and listener:find("sentinel_node_pid") == nil)
+if failed > 0 then print("\ntest-upgrade-recorded-pid: " .. checks .. " checks, " .. failed .. " failed\n"); error("the call is missing") end
+
 local temp = os.tmpname()
 local function answer(supervised, sentinel, unit)
   local script = table.concat({
