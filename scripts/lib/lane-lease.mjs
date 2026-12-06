@@ -13,6 +13,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
 
 export const MAX_HOURS = 72;
 export const DEFAULT_HOURS = 24;
@@ -108,19 +109,57 @@ export function greenProof(records, sha) {
 /// The size gate: a diff this large waits for a person even with an owner and a green proof.
 export const REVIEW_LINES = 400;
 
+/// IS THIS OWNER A TOP-LEVEL SESSION? {top_level, why}. The lane's authority is the ROLE (Victor 06/12: "fix it so
+/// it does not depend on me any more"), read from the node's own ledger: a session with no parent and no
+/// subagent/remote objective lands; a worker - a child task - does not, ever. The lease stays as a narrower
+/// grant an operator may still use, and it is still what a seat (\`orchestrator:*\`) proves itself by.
+///
+/// WHY THE LEDGER AND NOT THE REQUEST: the note says \`owner:<id>\`, which any process can type. The role is the
+/// ledger's answer about that id, not the requester's claim.
+function sessionRole({home = os.homedir(), owner, db = null}) {
+  if (!owner) return {top_level: false, why: 'the request names no owner'};
+  let open = db;
+  if (!open) {
+    const file = process.env.WASM_AGENT_DB || path.join(home, '.wasm-agent', 'memory.db');
+    if (!fs.existsSync(file)) return {top_level: false, why: 'no node ledger to read the role from (' + file + ')'};
+    try { open = new DatabaseSync(file, {readOnly: true}); }
+    catch (error) { return {top_level: false, why: 'the node ledger cannot be opened: ' + error.message}; }
+  }
+  try {
+    const row = open.prepare('SELECT parent_session_id, objective FROM sessions WHERE id = ?').get(owner);
+    if (!row) return {top_level: false, why: `session ${owner} is not in the node ledger`};
+    const objective = String(row.objective || '');
+    if (row.parent_session_id) return {top_level: false, why: `session ${owner} is a child of ${row.parent_session_id}`};
+    if (objective === 'subagent' || objective === 'remote') return {top_level: false, why: `session ${owner} is a ${objective} task`};
+    return {top_level: true, why: null};
+  } catch (error) {
+    return {top_level: false, why: `the node ledger could not be read: ${error.message}`};
+  } finally { if (!db) { try { open.close(); } catch {} } }
+}
+
+export {sessionRole};
+
 /// Everything the runner checks before it lets the lander touch a request. {ok, cause, why}.
 /// `proofs` is landing-queue's proof records; `tip` the branch's current commit in the lander's repo.
 export function admit({home = os.homedir(), request, proofs, tip, now = Date.now() / 1000}) {
   const stop0 = stopped(home);
   if (stop0) return {ok: false, wait: true, cause: 'lane_stopped', why: `the lane is STOPPED since ${stop0.at} (${stop0.why}); the operator clears it with lane-owner.mjs clear`};
-  const held = leaseActive({home, now});
-  if (!held.ok) return {ok: false, wait: true, cause: 'no_lease', why: held.why};
+  // AUTHORITY: a lease names ONE session; without one, a TOP-LEVEL SESSION still lands - by its role. A worker
+  // (a child or a subagent objective) is refused by name, and so is a request whose owner the ledger cannot place.
   const owner = ownerOf(request.note);
-  if (owner !== held.lease.session) return {ok: false, cause: 'policy_refused', why: `the request names owner ${owner || '(none)'}, the lane is leased to ${held.lease.session}`};
+  const held = leaseActive({home, now});
+  let basis = 'lease';
+  if (held.ok) {
+    if (owner !== held.lease.session) return {ok: false, cause: 'policy_refused', why: `the request names owner ${owner || '(none)'}, the lane is leased to ${held.lease.session}`};
+  } else {
+    const role = sessionRole({home, owner});
+    if (!role.top_level) return {ok: false, wait: true, cause: 'no_lease', why: `${held.why}; and ${role.why}`};
+    basis = 'role';
+  }
   if (tip && tip !== request.sha) return {ok: false, cause: 'stale_sha', why: `the branch moved: its tip is ${tip.slice(0, 12)}, the request read ${request.sha.slice(0, 12)}`};
   const proof = greenProof(proofs, request.sha);
   if (!proof) return {ok: false, cause: 'policy_refused', why: `no green proof of ${request.sha.slice(0, 12)} (landing-queue prove it first)`};
-  return {ok: true, cause: null, why: null, proof, lease: held.lease};
+  return {ok: true, cause: null, why: null, proof, lease: held.ok ? held.lease : null, basis, owner};
 }
 
 // THE REOPEN (04/12, change/lane-reopen): a request the LANE rejected because of a lane or owner bug (the old
@@ -136,7 +175,14 @@ export const LANE_BUG_CAUSES = ['owner_required', 'owner_stale', 'owner_ended', 
 export function rejectionStopsTheLane(payload = {}) {
   const text = `${payload.cause || ''} ${payload.detail || ''}`;
   const laneBug = LANE_BUG_CAUSES.find(c => text.includes(c)) || null;
-  return {stop: laneBug === null, lane_bug: laneBug};
+  if (laneBug) return {stop: false, lane_bug: laneBug, why: 'the lane refused its own owner check; nothing was merged'};
+  // A CONFLICT MERGES NOTHING (06/12): the branch cannot be applied to main, main is untouched, and the only work
+  // left is a rebase - by the owner, not by a person clearing a stop. Measured the same afternoon: one conflict
+  // stopped the lane and waited for the operator.
+  if (String(payload.cause || '') === 'conflict' || /\bconflict\b/.test(text)) {
+    return {stop: false, lane_bug: null, why: 'the branch does not apply to main; its owner rebases it and asks again'};
+  }
+  return {stop: true, lane_bug: null, why: null};
 }
 
 /// {ok, why, id}. `db` is the queue's journal (lib/queue/journal.mjs openJournal).

@@ -154,6 +154,17 @@ if (cmd === 'grant') {
     } finally { db.close(); }
   }
   let review = null;
+  // THE SIZE GATE IS NOT THE ONLY ONE (06/12): a request that touches a reviewed path (the lane's own rules, the
+  // installer, a key) waits for a person too, and the answer said only "queued" - the hold was found by reading the
+  // queue database hours later. `queue.mjs submit` returns the reason; it is printed here with the command.
+  { const db = openJournal(path.join(home, '.wasm-agent', 'lane', 'landing-queue.db'));
+    try {
+      if (lastState(db, queued.id) === 'needs_review') {
+        const why = (() => { try { return db.prepare('SELECT evidence FROM transitions WHERE req = ? ORDER BY id DESC LIMIT 1').get(queued.id)?.evidence || ''; } catch { return ''; } })();
+        review = String(why || 'a reviewed path').slice(0, 160);
+      }
+    } finally { db.close(); }
+  }
   if (lines > REVIEW_LINES) {
     const db = openJournal(path.join(home, '.wasm-agent', 'lane', 'landing-queue.db'));
     if (lastState(db, queued.id) !== 'needs_review') transition(db, queued.id, 'needs_review', 'policy_refused', `${lines} changed lines > ${REVIEW_LINES}: a person reads a diff this size`);
@@ -161,7 +172,8 @@ if (cmd === 'grant') {
     review = `${lines} lines`;
   }
   audit(home, {event: 'requested', session, branch, sha, id: queued.id, proof_seconds: proof.seconds, lines, review});
-  say(`queued #${queued.id}: ${branch}@${sha.slice(0, 12)} for owner ${session} (green proof ${proof.seconds}s, ${lines} lines)${review ? ` - waits for review (${review})` : ''}`);
+  say(`queued #${queued.id}: ${branch}@${sha.slice(0, 12)} for owner ${session} (green proof ${proof.seconds}s, ${lines} lines)${review ? ` - WAITS FOR REVIEW: ${review}` : ''}`);
+  if (review) say(`  it lands when a person approves it: node scripts/queue.mjs approve ${branch} ${sha}   (an operator, or a top-level session: the audit line says which)`);
 } else if (cmd === 'reopen') {
   operatorOnly('reopen');
   const id = flags.id;
