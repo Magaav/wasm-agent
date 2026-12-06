@@ -129,6 +129,16 @@ export function admit({home = os.homedir(), request, proofs, tip, now = Date.now
 // rejection is an answer, and reopening it would be a way to land it anyway.
 export const LANE_BUG_CAUSES = ['owner_required', 'owner_stale', 'owner_ended', 'owner_unknown', 'owner_unverifiable', 'owner_not_a_session_id'];
 
+/// DOES THIS REJECTION STOP THE LANE? {stop, lane_bug}. The stop exists for a red landing - a change that would
+/// break main. A rejection the lane made for one of its own named bugs merged nothing and judged nothing about
+/// the change (06/12: owner_ended on a working session stopped the lane twice in an afternoon, each time until
+/// the operator cleared it), so it is written down and the lane keeps going.
+export function rejectionStopsTheLane(payload = {}) {
+  const text = `${payload.cause || ''} ${payload.detail || ''}`;
+  const laneBug = LANE_BUG_CAUSES.find(c => text.includes(c)) || null;
+  return {stop: laneBug === null, lane_bug: laneBug};
+}
+
 /// {ok, why, id}. `db` is the queue's journal (lib/queue/journal.mjs openJournal).
 export function reopenRejected(db, id, {why, home = os.homedir(), by = 'the operator', at = new Date().toISOString().replace(/\.\d+Z$/, 'Z')} = {}) {
   const n = Number(id);

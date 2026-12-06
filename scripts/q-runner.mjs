@@ -22,7 +22,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {openJournal, nextRunnable, transition, verdict, lastState, isOpen} from './lib/queue/journal.mjs';
 import {mainContains, landQuick, landingQueueLand, noopStep, CAPS} from './lib/queue/steps.mjs';
-import {admit, stop as stopLane, audit as laneAudit, LANE_BUG_CAUSES} from './lib/lane-lease.mjs';
+import {admit, stop as stopLane, audit as laneAudit, rejectionStopsTheLane} from './lib/lane-lease.mjs';
 import {spawnSync} from 'node:child_process';
 import {writeRework, escalate, renderRework} from './lib/queue/rework.mjs';
 import {wakeSession} from './lib/queue/wake.mjs';
@@ -210,8 +210,7 @@ if (invokedDirectly) {
   // and broke nothing, and stopping on it left the lane waiting for a person to clear a fault that was the
   // lane's. It is written down by name and the lane keeps going; the owner's next request reopens it.
   const onRejected = owned ? (row, payload) => {
-    const text = `${payload.cause || ''} ${payload.detail || ''}`;
-    const laneBug = LANE_BUG_CAUSES.find(c => text.includes(c));
+    const laneBug = rejectionStopsTheLane(payload).lane_bug;
     if (laneBug) { laneAudit(home, {event: 'not_stopped', id: row.id, branch: row.branch, lane_bug: laneBug, why: 'the lane refused its own owner check; nothing was merged, so the lane is not stopped'}); return; }
     stopLane(home, {why: `#${row.id} ${row.branch} rejected (${payload.cause})`, request: row.id});
   } : null;
