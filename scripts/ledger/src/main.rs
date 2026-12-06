@@ -270,8 +270,10 @@ fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs
 fn journal(event: &str, name: &str, seconds: f64, why: &str) {
     let dir = store();
     let _ = fs::create_dir_all(&dir);
+    // ONE write per line: rows run in parallel, and a line written in pieces interleaved with its neighbour's.
+    let line = format!("{}\t{}\t{}\t{:.3}\t{}\n", now(), event, name, seconds, why.replace('\t', " ").replace('\n', " "));
     if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(dir.join("journal.tsv")) {
-        let _ = writeln!(file, "{}\t{}\t{}\t{:.3}\t{}", now(), event, name, seconds, why.replace('\t', " ").replace('\n', " "));
+        let _ = file.write_all(line.as_bytes());
     }
 }
 
@@ -409,6 +411,8 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
     }
     if lines == 0 { return Err("the trace is empty: nothing this row did was seen".into()); }
     let mut inputs: BTreeMap<String, String> = BTreeMap::new();
+    let store_root = normal(&store().to_string_lossy());
+    let store_prefix = format!("{}/", store_root);
     for (path, listed) in &asked {
         if written.contains(path) { continue; }
         if path == &tree { continue; }
@@ -419,6 +423,11 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
             // `.git/wa-*` is the factory's own bookkeeping (results, kept evidence, proofs): it moves on every run
             // and says nothing about the tree under test.
             if relative.starts_with(".git/wa-") { continue; }
+            // Whether a build-output directory is THERE says what was built on this machine, not what the tree is
+            // (measured 06/12: a 229 s row ran again on "rust/target is gone"). A file a row reads INSIDE one is
+            // still an input, by content.
+            let leaf = relative.rsplit('/').next().unwrap_or("");
+            if leaf == "target" || leaf == "node_modules" || leaf == "__pycache__" { continue; }
             // A row that builds has the Rust sources as its input (G:rust below); what cargo left in a target
             // directory is that input's shadow, and it moves whenever anything builds.
             if builds && (relative.contains("/target/") || relative.ends_with("/target") || relative.starts_with("target/")) { continue; }
@@ -427,6 +436,9 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
             inputs.insert(key, value);
         } else {
             if ignored(path, &args.ignore) { continue; }
+            // The ledger's own store is never an input: a row that reads the node home would otherwise miss on the
+            // journal line its neighbour just wrote.
+            if path.starts_with(&store_prefix) || path == store_root.as_str() { continue; }
             if builds && (path.contains("/target/") || path.ends_with("/.rustc_info.json")) { continue; }
             inputs.insert(format!("A:{}", path), digest_outside(Path::new(path)));
         }
