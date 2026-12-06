@@ -1760,11 +1760,11 @@ local function node_capability(capability, args, caller, request)
     result.serving=provider.serving(args.model)
     return result
   elseif capability == "set_provider" then
-    local ok, problem = provider.set_provider(args.id or "", args.revision)
+    local ok, problem = provider.with_session(args.session_id, function() return provider.set_provider(args.id or "", args.revision) end)
     if not ok then return {error=problem} end
     return json.decode(wa_model("", ""))
   elseif capability == "set_model" then
-    local ok, problem = provider.set_model(args.name or "", args.revision)
+    local ok, problem = provider.with_session(args.session_id, function() return provider.set_model(args.name or "", args.revision) end)
     if not ok then return {error=problem} end
     return json.decode(wa_model("", ""))
   elseif capability == "set_model_less" then
@@ -2773,7 +2773,12 @@ function wa_sync_status()
 end
 
 local model_stats, model_stats_at
+-- The selection shown is the NAMED conversation's own (a session owns its provider and model, Victor
+-- 06/12); no conversation named is the node default a new session would start from.
 function wa_model(node, session, chat_session)
+  return provider.with_session(chat_session, function() return wa_model_payload(node, session, chat_session) end)
+end
+function wa_model_payload(node, session, chat_session)
   return provider.with_selection(function()
   if remote_target(node) then
     local result = nodeslib.remote_call(node, "status", {})
@@ -2861,20 +2866,20 @@ local function selection_input(body)
 end
 
 -- Switch provider/model at runtime; returns the refreshed settings payload.
-function wa_set_provider(id, node, session)
+function wa_set_provider(id, node, session, chat_session)
   if not require_master(session) then return json.encode({error="forbidden"}) end
   local revision, input_error
   id, revision, input_error = selection_input(id)
   if input_error then return json.encode({error=input_error}) end
   if remote_target(node) then
-    local result = nodeslib.remote_call(node, "set_provider", { id = id or "", revision=revision })
+    local result = nodeslib.remote_call(node, "set_provider", { id = id or "", revision=revision, session_id=chat_session })
     if result and not result.error then return json.encode(result) end
     return json.encode({ error = (result and result.error) or "remote_error" })
   end
-  local ok, problem = provider.set_provider(id or "", revision)
+  local ok, problem = provider.with_session(chat_session, function() return provider.set_provider(id or "", revision) end)
   if not ok then return json.encode({error=problem}) end
-  if agent then agent.model = provider.settings().model end
-  return wa_model("", session)
+  if agent then agent.model = provider.with_session(chat_session, function() return provider.settings().model end) end
+  return wa_model("", session, chat_session)
 end
 
 -- Rename this node. The name is announced on the event stream as well as returned, because
@@ -2892,31 +2897,31 @@ function wa_set_node_name(body, session)
   return wa_nodes(session)
 end
 
-function wa_set_model(name, node, session)
+function wa_set_model(name, node, session, chat_session)
   if not require_master(session) then return json.encode({error="forbidden"}) end
   local revision, input_error
   name, revision, input_error = selection_input(name)
   if input_error then return json.encode({error=input_error}) end
   if remote_target(node) then
-    local result = nodeslib.remote_call(node, "set_model", { name = name or "", revision=revision })
+    local result = nodeslib.remote_call(node, "set_model", { name = name or "", revision=revision, session_id=chat_session })
     if result and not result.error then return json.encode(result) end
     return json.encode({ error = (result and result.error) or "remote_error" })
   end
-  local ok, problem = provider.set_model(name or "", revision)
+  local ok, problem = provider.with_session(chat_session, function() return provider.set_model(name or "", revision) end)
   if not ok then return json.encode({error=problem}) end
-  if agent then agent.model = provider.settings().model end
-  return wa_model("", session)
+  if agent then agent.model = provider.with_session(chat_session, function() return provider.settings().model end) end
+  return wa_model("", session, chat_session)
 end
 
-function wa_set_reasoning(level,node,session)
+function wa_set_reasoning(level,node,session,chat_session)
   if not require_master(session) then return json.encode({error="forbidden"}) end
   local revision, input_error
   level, revision, input_error = selection_input(level)
   if input_error then return json.encode({error=input_error}) end
   if remote_target(node) then return json.encode({error="reasoning_selection_requires_local_node"}) end
-  local ok,problem=provider.set_reasoning(level,revision)
+  local ok,problem=provider.with_session(chat_session, function() return provider.set_reasoning(level,revision) end)
   if not ok then return json.encode({error=problem}) end
-  return wa_model("",session)
+  return wa_model("",session,chat_session)
 end
 
 -- Master-only, paginated diagnostic export. No prompts, API keys or tool arguments.

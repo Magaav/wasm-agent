@@ -331,6 +331,9 @@ function M.run(argv)
   end
 
 
+  -- This process is ONE session: what the footer shows and what /model, /provider and /login change
+  -- are this session's (and the default a new session starts from), never another open session's.
+  provider.scope_session(session.id)
   local settings = provider.settings()
   -- WHY there is no model, when there is none. "local mode (no model configured)" was true and useless:
   -- it named no cause, so a reader could not tell a node with no provider at all from a shell that simply
@@ -1244,6 +1247,7 @@ function M.run(argv)
     end
     local came_from = tostring(agent.session_id)
     agent.session_id = target
+    provider.scope_session(target)
     switched_from = came_from
     -- The mid-run /sessions snapshot marks the session a run is in and queues a switch to the others, so the
     -- one taken before this switch is wrong now: forgotten, it is rebuilt at the next run's start (it stayed

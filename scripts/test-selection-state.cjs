@@ -32,7 +32,29 @@ const parse=s=>JSON.parse(s.split(/\r?\n/).at(-1));
     const observed=parse(await run('read'));
     assert.equal(observed.revision,switched.revision+1);assert.equal(observed.provider,'opencode-go');
     assert.ok(['cas-model-a','cas-model-b'].includes(observed.model));
-    console.log('selection state ok (9 checks, 0 skipped; real concurrent processes, pinned run, version conflict)');
+    // A SESSION OWNS ITS SELECTION (Victor 06/12): /model in one session used to move every session on the node.
+    const as=(sid,op,extra={})=>run('session',{WA_SELECTION_SESSION:sid,WA_SELECTION_OP:op,...extra}).then(parse);
+    const a=await as('session-a','pin');
+    assert.equal(a.model,observed.model,'a session starts from the node default');
+    assert.equal(a.owned,true,'its first run gives it a selection of its own');
+    assert.equal(a.moved,false,'adopting is not a settings change: the revision did not move');
+    const bset=await as('session-b','set',{WA_SELECTION_MODEL:'session-b-model'});
+    assert.equal(bset.ok,true,'a session may choose its model: '+bset.error);
+    assert.equal((await as('session-a','read')).model,observed.model,'ANOTHER session choosing a model must not move this one');
+    assert.equal((await as('session-b','read')).model,'session-b-model','the session that chose reads its choice');
+    assert.equal(parse(await run('read')).model,'session-b-model','the last choice is the default a NEW session starts from');
+    assert.equal((await as('session-c','pin')).model,'session-b-model','a new session starts from that default');
+    assert.equal((await as('session-a','set',{WA_SELECTION_MODEL:'session-a-model'})).ok,true);
+    assert.equal((await as('session-b','read')).model,'session-b-model','and the older session keeps its own when the default moves again');
+    assert.equal((await as('session-c','read')).model,'session-b-model','so does one that only ran and never chose');
+    const child=await as('session-child','pin',{WA_SELECTION_PARENT:'session-b',WA_SELECTION_CHILD_MODEL:'child-model'});
+    assert.equal(child.model,'child-model','a child is placed on the model it was admitted with');
+    assert.equal(child.moved,false,'placing a child changes no default and no revision');
+    assert.equal((await as('session-b','read')).model,'session-b-model','the parent keeps its selection');
+    assert.equal(parse(await run('read')).model,'session-a-model','and the node default is not the child\'s model');
+    const inherit=await as('session-child-2','pin',{WA_SELECTION_PARENT:'session-b'});
+    assert.equal(inherit.model,'session-b-model','a child with no override inherits its PARENT\'s selection, not the node default');
+    console.log('selection state ok (24 checks, 0 skipped; real concurrent processes, pinned run, version conflict, per-session selection)');
   } finally {
     await Promise.all(children.map(async c=>{
       if(c.exitCode!==null||c.signalCode!==null)return;

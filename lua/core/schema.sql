@@ -142,3 +142,10 @@ CREATE TABLE IF NOT EXISTS node_selection (
   revision INTEGER NOT NULL,
   selections TEXT NOT NULL
 );
+-- A session owns its selection; node_selection above is only the default a new session starts from
+-- (lua/core/state.lua). Node-local like it, never replicated with transcripts.
+CREATE TABLE IF NOT EXISTS session_selection (
+  session TEXT PRIMARY KEY,
+  selections TEXT NOT NULL,
+  origin TEXT NOT NULL DEFAULT ''
+);
