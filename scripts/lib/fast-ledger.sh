@@ -48,9 +48,29 @@ wa_ledger_prepare() { # <binary the rows run> <run scratch> [more ignored prefix
     fi
   fi
   export WA_LEDGER WA_LEDGER_TOOL="$dir/wa-ledger" WA_LEDGER_TRACER="$dir/watrace.so" WA_LEDGER_TREE="$ROOT"
-  # What no path can say. The binary runs from a scratch path, so its content is named; the runner decides how a
-  # row is started, so a change to the runner is a change to every row.
-  WA_LEDGER_BIN_SHA=$(sha256sum "$bin" 2>/dev/null | cut -d' ' -f1)
+  # What no path can say. The runner decides how a row is started, so a change to the runner is a change to
+  # every row. The binary runs from a scratch path, so it is named by what it was BUILT FROM - and in two parts,
+  # because it embeds the Lua tree and so every Lua edit is a new binary (measured 06/12: one module changed and
+  # 366 rows ran again on "bin changed"):
+  #   bin      = the compiled inputs and the embedded files that are not Lua (scripts/lib/node-binaries.sh, the
+  #              classification releases and deploys already trust). Every row.
+  #   embedded = the binary's own bytes. Only a row in which a `wa` process ran WITHOUT opening the tree's Lua,
+  #              that is, on the copy inside the binary (wa-ledger decides it from the trace).
+  # A tree with uncommitted changes has no commit to digest, so there the bytes are the key for every row.
+  WA_LEDGER_EMBEDDED_SHA=$(sha256sum "$bin" 2>/dev/null | cut -d' ' -f1)
+  WA_LEDGER_BIN_SHA=$WA_LEDGER_EMBEDDED_SHA
+  if [ -z "$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null | head -1)" ] \
+     && . "$ROOT/scripts/lib/node-binaries.sh" 2>/dev/null && command -v wa_compiled_inputs_digest >/dev/null 2>&1; then
+    local compiled notes roots
+    compiled=$(wa_compiled_inputs_digest "$ROOT" HEAD 2>/dev/null) || compiled=''
+    roots=$(wa_embedded_roots "$ROOT" HEAD 2>/dev/null | grep -v '^lua/' | tr '\n' ' ') || roots=''
+    # shellcheck disable=SC2086
+    notes=$(git -C "$ROOT" ls-tree -r HEAD -- $roots 2>/dev/null | sha256sum | cut -d' ' -f1)
+    if [ -n "$compiled" ] && [ -n "$roots" ]; then
+      WA_LEDGER_BIN_SHA=$(printf 'compiled=%s\nnotes=%s\n' "$compiled" "$notes" | sha256sum | cut -d' ' -f1)
+    fi
+  fi
+  export WA_LEDGER_EMBEDDED_SHA
   WA_LEDGER_RUNNER_SHA=$(cat "$ROOT/scripts/fast.sh" "$ROOT"/scripts/lib/fast-*.sh 2>/dev/null | sha256sum | cut -d' ' -f1)
   export WA_LEDGER_BIN_SHA WA_LEDGER_RUNNER_SHA
   WA_LEDGER_IGNORES=''
@@ -63,7 +83,8 @@ wa_ledger_prepare() { # <binary the rows run> <run scratch> [more ignored prefix
 # Exit 0 and one line on stdout when the row need not run.
 wa_ledger_check() { # <row name>
   "$WA_LEDGER_TOOL" check --tree "$WA_LEDGER_TREE" --name "$1" \
-    --input "bin=$WA_LEDGER_BIN_SHA" --input "runner=$WA_LEDGER_RUNNER_SHA" 2>/dev/null
+    --input "bin=$WA_LEDGER_BIN_SHA" --input "runner=$WA_LEDGER_RUNNER_SHA" \
+    --embedded "embedded=$WA_LEDGER_EMBEDDED_SHA" 2>/dev/null
 }
 
 # The file the recorder writes for this row; empty when the ledger is off.
@@ -78,7 +99,8 @@ wa_ledger_store() { # <row name> <trace file> <milliseconds>
   local -a ignore=(); local prefix
   while IFS= read -r prefix; do [ -n "$prefix" ] && ignore+=(--ignore "$prefix"); done <<< "${WA_LEDGER_IGNORES:-}"
   "$WA_LEDGER_TOOL" store --tree "$WA_LEDGER_TREE" --name "$1" \
-    --input "bin=$WA_LEDGER_BIN_SHA" --input "runner=$WA_LEDGER_RUNNER_SHA" "${ignore[@]}" \
+    --input "bin=$WA_LEDGER_BIN_SHA" --input "runner=$WA_LEDGER_RUNNER_SHA" \
+    --embedded "embedded=$WA_LEDGER_EMBEDDED_SHA" "${ignore[@]}" \
     --trace "$2" --seconds "$(awk -v ms="${3:-0}" 'BEGIN { printf "%.3f", ms / 1000 }')" >/dev/null 2>&1
   rm -f "$2" 2>/dev/null
   return 0

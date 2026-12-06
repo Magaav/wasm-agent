@@ -7,7 +7,7 @@
 //!
 //!   wa-ledger run  --tree <dir> --name <row> [--input k=v]... [--ignore <prefix>]... -- <command...>
 //!   wa-ledger why  --tree <dir> --name <row> [--input k=v]...
-//!   wa-ledger check --tree <dir> --name <row> [--input k=v]...                 (exit 0 = need not run)
+//!   wa-ledger check --tree <dir> --name <row> [--input k=v]... [--embedded k=v]... (exit 0 = need not run)
 //!   wa-ledger store --tree <dir> --name <row> [--input k=v]... [--ignore p]... --trace <file> --seconds <n>
 //!   wa-ledger stats
 //!
@@ -295,10 +295,14 @@ fn current(key: &str, tree: &Path, extra: &BTreeMap<String, String>) -> String {
 }
 
 /// None when every input still has its recorded digest; otherwise the first one that moved, said plainly.
-fn first_moved(record: &Record, tree: &Path, extra: &BTreeMap<String, String>) -> Option<String> {
+fn first_moved(record: &Record, tree: &Path, extra: &BTreeMap<String, String>, maybe: &BTreeMap<String, String>) -> Option<String> {
     for name in extra.keys() {
         if !record.inputs.contains_key(&format!("X:{}", name)) { return Some(format!("input {} was not part of that record", name)); }
     }
+    // `--embedded` values are looked up when a record names them and are never required of one.
+    let mut merged = maybe.clone();
+    for (k, v) in extra { merged.insert(k.clone(), v.clone()); }
+    let extra = &merged;
     for (key, was) in &record.inputs {
         let now = current(key, tree, extra);
         if &now != was {
@@ -315,10 +319,10 @@ fn first_moved(record: &Record, tree: &Path, extra: &BTreeMap<String, String>) -
     None
 }
 
-struct Args { tree: PathBuf, name: String, extra: BTreeMap<String, String>, ignore: Vec<String>, command: Vec<String>, trace: Option<PathBuf>, seconds: f64 }
+struct Args { tree: PathBuf, name: String, extra: BTreeMap<String, String>, maybe: BTreeMap<String, String>, ignore: Vec<String>, command: Vec<String>, trace: Option<PathBuf>, seconds: f64 }
 
 fn parse(mut argv: Vec<String>) -> Args {
-    let mut args = Args { tree: PathBuf::from("."), name: String::new(), extra: BTreeMap::new(), ignore: Vec::new(), command: Vec::new(), trace: None, seconds: 0.0 };
+    let mut args = Args { tree: PathBuf::from("."), name: String::new(), extra: BTreeMap::new(), maybe: BTreeMap::new(), ignore: Vec::new(), command: Vec::new(), trace: None, seconds: 0.0 };
     let mut i = 0;
     while i < argv.len() {
         let take = |i: &mut usize, argv: &Vec<String>| -> String { *i += 1; argv.get(*i).cloned().unwrap_or_else(|| usage("a flag is missing its value")) };
@@ -332,6 +336,11 @@ fn parse(mut argv: Vec<String>) -> Args {
                 let pair = take(&mut i, &argv);
                 let (k, v) = pair.split_once('=').unwrap_or_else(|| usage("--input takes name=value"));
                 args.extra.insert(k.to_string(), v.to_string());
+            }
+            "--embedded" => {
+                let pair = take(&mut i, &argv);
+                let (k, v) = pair.split_once('=').unwrap_or_else(|| usage("--embedded takes name=value"));
+                args.maybe.insert(k.to_string(), v.to_string());
             }
             "--" => { args.command = argv.split_off(i + 1); break; }
             other => usage(&format!("unknown argument {}", other)),
@@ -379,7 +388,7 @@ fn lookup(args: &Args) -> Result<Record, String> {
     let mut why = String::new();
     for file in &files {
         if let Some(record) = read_record(file) {
-            match first_moved(&record, &args.tree, &args.extra) {
+            match first_moved(&record, &args.tree, &args.extra, &args.maybe) {
                 None => return Ok(record),
                 Some(moved) => if why.is_empty() { why = moved; },
             }
@@ -483,6 +492,9 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
     let mut git_pids: BTreeSet<String> = BTreeSet::new();
     let mut questions: BTreeSet<String> = BTreeSet::new();
     let mut git_refused: Option<String> = None;
+    let mut product_pids: BTreeSet<String> = BTreeSet::new(); // processes that ARE the product binary (`wa`)
+    let mut read_tree_lua: BTreeSet<String> = BTreeSet::new(); // ... and the ones that opened the tree's own Lua
+    let tree_lua = format!("{}/lua/", tree);
     // Two passes: a git process's own line is written by its constructor, before any path it asks about.
     for line in text.lines() {
         let cols: Vec<&str> = line.splitn(4, '\t').collect();
@@ -514,7 +526,9 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
             Some(at) => { let rest = &path[at + 6..]; normal(rest.split('?').next().unwrap_or(rest)) }
             None => normal(path),
         };
+        if kind == "o" && path.starts_with(&tree_lua) { read_tree_lua.insert(pid.to_string()); }
         if kind == "x" {
+            if path.rsplit('/').next().unwrap_or("") == "wa" { product_pids.insert(pid.to_string()); }
             let program = path.rsplit('/').next().unwrap_or("");
             if program == "cargo" || program == "rustc" { builds = true; }
         }
@@ -565,6 +579,14 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
     }
     for (name, value) in &args.extra { inputs.insert(format!("X:{}", name), value.clone()); }
     if builds { inputs.insert("G:rust".into(), rust_sources(&args.tree)); }
+    // THE COPY OF THE LUA TREE INSIDE THE BINARY IS AN INPUT ONLY FOR A ROW THAT USED IT. The binary embeds
+    // lua/core, so every Lua edit is a new binary (measured 06/12: one module changed and 366 rows ran again on
+    // "bin changed"). A row whose `wa` processes all opened the tree's own Lua read THAT, and those files are its
+    // inputs by content; a `wa` process that opened none ran the embedded copy, which no path names - so the
+    // binary's bytes are its input.
+    if product_pids.iter().any(|pid| !read_tree_lua.contains(pid)) {
+        for (name, value) in &args.maybe { inputs.insert(format!("X:{}", name), value.clone()); }
+    }
     if git_asked { for question in &questions { inputs.insert(format!("Q:{}", question), git_answer(question, &args.tree)); } }
     Ok(inputs)
 }

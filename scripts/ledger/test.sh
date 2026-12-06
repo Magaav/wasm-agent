@@ -38,4 +38,14 @@ echo "--15 a row that reads .git/HEAD itself (not through git) depends on the fi
 $L run --tree /tmp/gt --name rawrow -- bash -c 'cat .git/HEAD >/dev/null; git ls-files >/dev/null' | tail -1
 git checkout -q -b other
 $L run --tree /tmp/gt --name rawrow -- bash -c 'cat .git/HEAD >/dev/null; git ls-files >/dev/null' | tail -1
+echo "--16 the embedded copy is an input only for a row whose wa did not read the tree's Lua"
+rm -rf /tmp/et && mkdir -p /tmp/et/lua/core /tmp/et/bin && cd /tmp/et && echo m > lua/core/m.lua
+printf '#!/bin/sh\n[ -n "$1" ] && cat "$1" >/dev/null\nexit 0\n' > bin/wa && chmod +x bin/wa
+# /bin/sh is the process here, so the stand-in is named wa by a copy of a real program.
+cp "$(command -v cat)" bin/wa
+$L run --tree /tmp/et --name with-tree-lua --embedded embedded=B1 -- bin/wa lua/core/m.lua | tail -1
+$L run --tree /tmp/et --name with-tree-lua --embedded embedded=B2 -- bin/wa lua/core/m.lua | tail -1
+$L run --tree /tmp/et --name on-embedded --embedded embedded=B1 -- bin/wa /dev/null | tail -1
+$L run --tree /tmp/et --name on-embedded --embedded embedded=B1 -- bin/wa /dev/null | tail -1
+$L run --tree /tmp/et --name on-embedded --embedded embedded=B2 -- bin/wa /dev/null | tail -1
 echo "--stats"; $L stats
