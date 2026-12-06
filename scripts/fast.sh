@@ -82,6 +82,12 @@ done
 # free space cannot be measured is refused too, by the same path.
 . "$ROOT/scripts/lib/temp-floor.sh"
 . "$ROOT/scripts/lib/fast-cargo-lock.sh"
+# A ROW RUNS THE INSTALLED TOOL, NEVER THE ONE A SHIM WOULD FETCH (06/12): main was red for a night, and no
+# release could be cut, because rows under a scratch HOME reached the node shim and it downloaded a new node
+# instead of running the installed one. Resolved once here, before anything starts a row.
+. "$ROOT/scripts/lib/tool-pin.sh"
+wa_tool_pin node
+echo "fast: tool $WA_TOOL_PIN_LINE"
 if ! tmp_note=$(wa_tmp_floor_check /tmp "${TMPDIR:-}"); then
   case "$tmp_note" in
     tmp_unknown:*) tmp_code=tmp_unknown ;;
@@ -2240,6 +2246,8 @@ check selection-state node scripts/test-selection-state.cjs "$bin"
 # co-change pair over 70% and a decision inside the 30-day / 100-commit cooldown - plus the exit code
 # that keeps a report a map and never a gate.
 check module-report-selftest bash scripts/test-module-report.sh
+# The pin above, proved on a fake shim: a row under a scratch HOME must reach the installed tool, not the shim.
+check tool-pin bash scripts/test-tool-pin.sh
 # The Rust build row's own shape: the number it records is the compile the test row below reuses (not a
 # second release build), and every duration goes through a portable clock. Static by design, so it runs
 # where the build rows themselves are skipped for want of a toolchain.
