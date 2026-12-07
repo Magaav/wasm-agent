@@ -29,7 +29,7 @@ pub(crate) fn validate(request: &Value, id: &str) -> Result<()> {
     if request["id"].as_str() != Some(id) { bail!("request id does not match durable filename"); }
     if request["queued_at"].as_u64().filter(|n| *n > 0).is_none() { bail!("missing queued_at"); }
     if request["queued_at"].as_u64().unwrap_or(0) > now_epoch() { bail!("future_queued_at"); }
-    if request["session"].as_str().unwrap_or("").is_empty() { bail!("protocol deploy requires parent session"); }
+    if request["session"].as_str().unwrap_or("").is_empty() { bail!("protocol deploy requires parent session: add --session <id of the top-level session that receives the result>"); }
     if request.get("owner").is_some() && request["owner"].as_str().filter(|s|!s.is_empty()).is_none() { bail!("invalid_owner_scope"); }
     for field in ["prompt","reason"] { if request.get(field).is_some() && !request[field].is_string() { bail!("invalid_text_field:{field}"); } }
     let object=request.as_object().context("request_not_object")?;
@@ -219,12 +219,29 @@ pub(crate) fn reservation_released(active:&Value)->Result<bool> {
 /// exact capture + unchanged live target creation generation + exact retained source.
 /// This never calls the installer or claims installation verification.
 pub(crate) fn retire_preinstall(id:&str,reason:&str)->Result<Value> {
-    if std::env::var("WASM_AGENT_IN_TURN").as_deref()==Ok("1") {bail!("preinstall_retirement_requires_external_executor");}
+    // BY ROLE, NOT BY "INSIDE A TURN" (Victor, 07/12): a top-level session retires its own refused deploy; only a
+    // child (a subagent) is turned away. The turn marker used to refuse here too, which made every refused deploy
+    // wait for a human at a shell.
     if std::env::var("WASM_AGENT_PROVENANCE").as_deref()==Ok("child") {bail!("sentinel_coordinator_only: preinstall retirement requires external operator");}
     if reason.trim().is_empty() || reason.len()>600 || reason.contains(['\n','\r','\0']) {bail!("preinstall_reason_required");}
     if id.is_empty() || !id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-') {bail!("preinstall_id_invalid");}
     let lock=open_lock(&sentinel_dir().join("protocol-effect.lock"))?;lock.lock()?;
     let dir=sentinel_dir().join("deploy-protocol").join(id);
+    // THE INSTALLER'S OWN REFUSAL NEEDS NO LIVE GENERATION (measured 07/12: the node restarted overnight and this
+    // verb answered `preinstall_target_generation_changed` for ever, to the operator as well, over a result that said
+    // `refused(target_not_proven) ... Nothing was built`). The generation proof below exists for an installer that
+    // left no result of its own; one that recorded its refusal and an empty node_sha256 is settled by that record,
+    // the same rule and the same receipt `admit` applies (settle_refused), whatever process is running now.
+    if let (Ok(raw_effect),Ok(raw_active))=(std::fs::read(dir.join("effect.json")),std::fs::read(sentinel_dir().join("protocol-effect.json"))) {
+        if let (Ok(effect),Ok(active))=(serde_json::from_slice::<Value>(&raw_effect),serde_json::from_slice::<Value>(&raw_active)) {
+            if same_effect(&active,&effect) && active["phase"]=="admitted" && settle_refused(&active)? {
+                let mut receipt:Value=serde_json::from_slice(&std::fs::read(dir.join("preinstall-retirement.json"))?)?;
+                receipt["operator_reason"]=json!(reason);
+                wa_operation::atomic_json(&dir.join("preinstall-retirement.json"),&receipt)?;
+                return Ok(receipt);
+            }
+        }
+    }
     let intent:Value=serde_json::from_slice(&std::fs::read(dir.join("intent.json"))?)?;validate(&intent,id)?;
     let binding=sentinel_return::bind_parent(id)?;
     if binding["owner"]!=intent["owner"] {bail!("preinstall_owner_mismatch");}
