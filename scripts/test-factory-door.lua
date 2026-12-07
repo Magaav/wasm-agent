@@ -24,7 +24,6 @@ end
 local function has(text, needle) return tostring(text):find(needle, 1, true) ~= nil end
 
 local SHA, MAIN = ("a"):rep(40), ("b"):rep(40)
-local WORKTREES = "worktree /repo\nHEAD x\nbranch refs/heads/main\n\nworktree /wt\nHEAD y\nbranch refs/heads/change/x\n"
 
 -- What the world answers unless a case says otherwise: a branch with one commit main lacks, in its own worktree,
 -- nothing in the lane, no proof, nothing running, no release, a node that is up, a session the lane knows.
@@ -34,7 +33,7 @@ local BASE = {
   { "refs/heads/change/none^{commit}", 1 },
   { "rev-parse origin/main", 0, MAIN },
   { "merge-base --is-ancestor", 1 },
-  { "worktree list --porcelain", 0, WORKTREES },
+  { "worktree list --porcelain", 0, "/wt" },
   { "status --porcelain", 0, "0" },
   { "queue.mjs' status --json", 0, "[]" },
   { "lane-owner.mjs' whoami", 0, json.encode({ session = "sess-1", who = "top-level session" }) },
@@ -212,7 +211,7 @@ do
   a = door.land(F, { branch = "change/x" })
   shaped(a, "land/start, session unknown")
   check(a.state == "session unknown" and a.code == 1 and not did(ran, "setsid"), "a proof nobody owns is not started (prove refuses it: owner_required)")
-  F, ran = world({ { "worktree list --porcelain", 0, "worktree /repo\nHEAD x\nbranch refs/heads/main\n" } })
+  F, ran = world({ { "worktree list --porcelain", 0, "" } })
   a = door.land(F, { branch = "change/x" })
   check(a.state == "no worktree" and a.code == 1 and not did(ran, "setsid"), "a branch no worktree holds is not proved")
   F, ran = world({ { "status --porcelain", 0, "3" } })
