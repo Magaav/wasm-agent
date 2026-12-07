@@ -204,6 +204,19 @@ if [ "$binary_only" = 1 ]; then fast_binary_banner; exit 0; fi
 # The banner first, then the build it announces: one line that says which binary this run is about,
 # and only then the minutes of work.
 fast_binary_banner
+# NO CARGO FOR A TREE WHOSE COMPILED INPUTS A BINARY ALREADY HAS (07/12). The plan answered `staged`: nothing the
+# binary COMPILES differs, only Lua it would otherwise embed. So the tree's Lua is staged beside the binary and the
+# binary itself verifies it (scripts/lib/fast-binary.sh, fast_binary_stage_lua); every row inherits WA_LUA_TREE.
+# A staging the binary does not accept is not an error of the branch: the run builds, as it always did.
+if [ "${FAST_BIN_ACTION:-}" = stage ]; then
+  if fast_binary_stage_lua; then
+    FAST_BIN_ACTION=use
+    echo "fast: staged this tree's Lua beside the binary instead of compiling it in: ${FAST_LUA_TREE_FILES} file(s) in ${FAST_LUA_TREE_SECONDS}s at ${FAST_LUA_TREE} (${FAST_LUA_TREE_CHECK}); 0 cargo invocations for the binary"
+  else
+    echo "fast: this tree's Lua could not be staged beside $FAST_BIN (${FAST_BIN_STAGE_WHY:-no reason given}); building the tree's binary instead"
+    FAST_BIN_ACTION=build; FAST_BIN_VERDICT=stale
+  fi
+fi
 if [ "${FAST_BIN_ACTION:-}" = build ]; then
   if ! fast_binary_build; then
     fast_binary_refuse
@@ -508,7 +521,7 @@ wa_fast_row_failure_lines() { # <log> [max]
     | tr '\t' ' ' | awk '!seen[$0]++' | head -n "$max" | cut -c1-300
 }
 export -f wa_fast_row_failure_line wa_fast_row_failure_lines wa_fast_row_logs 2>/dev/null || true
-trap '[ -n "${fast_build_hold:-}" ] && [ -n "${fast_build_target:-}" ] && wa_build_hold_clear "$fast_build_target" 2>/dev/null; wa_fast_keep_failed_logs; rm -rf "$work"' EXIT
+trap '[ -n "${fast_build_hold:-}" ] && [ -n "${fast_build_target:-}" ] && wa_build_hold_clear "$fast_build_target" 2>/dev/null; wa_fast_keep_failed_logs; [ -n "${FAST_LUA_TREE_DIR:-}" ] && chmod -R u+w "$FAST_LUA_TREE_DIR" 2>/dev/null; rm -rf "$work" "${FAST_LUA_TREE_DIR:-$work}"' EXIT
 # THE LIVE HOME GUARD (wa-always-opens item 5, 30/11): beside the whole run, a watch that names any row process
 # opening the operator's live stores; after it, the report fails the run by name for one and reaps what outlived its
 # row. Measured 30/11: Victor could not open wa during a suite, and 12 test workers outlived their runs by hours.

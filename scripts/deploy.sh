@@ -1819,32 +1819,24 @@ printf '%s' "$NEW_DIGEST" | grep -qE '^[0-9a-f]{64}$' || fail "the binary being 
 # here: the release record a Lua-only round signs describes the same set, and two spellings of it would let the
 # record certify a tree this deploy does not install. Sourced next to the node-binaries lib for the same reason
 # (an installed copy needs it beside it, and the deploy ships it).
-if ! command -v wa_lua_tree_files >/dev/null 2>&1; then
+if ! command -v wa_lua_tree_stage >/dev/null 2>&1; then
   . "$ROOT/scripts/lib/lua-tree.sh" 2>/dev/null || true
 fi
 stage_lua_tree() {
   local head_before dirty_before head_after dirty_after
   head_before="$(git rev-parse HEAD 2>/dev/null)"; dirty_before="$(git status --porcelain 2>/dev/null)"
-  rm -rf "$LUA_STAGE" && mkdir -p "$LUA_STAGE" || return 1
-  {
-    wa_lua_tree_manifest_header "$COMMIT" "$NEW_DIGEST"
-    wa_lua_tree_files "$ROOT" | while read -r f; do
-      mkdir -p "$LUA_STAGE/$(dirname "$f")" && cp "$ROOT/$f" "$LUA_STAGE/$f" || exit 1
-      printf '%s  %s\n' "$(sha256sum < "$ROOT/$f" | awk '{print $1}')" "$f"
-    done
-  } > "$LUA_STAGE/manifest.txt" || return 1
-  # THE IDENTITY THE ROLLBACK READS, FROM THE BYTES JUST WRITTEN (03/12, one owner: scripts/lib/lua-tree.sh).
-  # Without these two rows scripts/rollback-node.sh restored the tree and then refused it as unverifiable
-  # (exit 5) on every tree deploy - measured in the avell update rehearsal, RED 2. The digest is the same
-  # schema-tagged digest wa_lua_tree_digest answers for this tree, computed from the hashes already written
-  # rather than paid for a second time.
-  local lua_inputs=""
-  lua_inputs="$(wa_lua_tree_digest_from_manifest "$LUA_STAGE/manifest.txt" 2>/dev/null)" || lua_inputs=""
-  if [ -z "$lua_inputs" ]; then
+  # ONE STAGER (07/12, ARCHITECTURE.md law 18): scripts/lib/lua-tree.sh wa_lua_tree_stage writes the tree, its
+  # manifest and the identity rows the rollback reads (03/12: without those rows scripts/rollback-node.sh restored
+  # the tree and then refused it as unverifiable, exit 5 - avell update rehearsal, RED 2). A proof stages a branch's
+  # Lua beside a kept binary with the same call (scripts/lib/fast-binary.sh), so what a proof ran and what a deploy
+  # installs cannot become two layouts.
+  local stage_rc=0
+  wa_lua_tree_stage "$ROOT" "$LUA_STAGE" "$COMMIT" "$NEW_DIGEST" || stage_rc=$?
+  if [ "$stage_rc" = 3 ]; then
     echo "deploy: the staged Lua tree cannot say what it is (no digest from $LUA_STAGE/manifest.txt), so a rollback could not prove it - staging failed" >&2
     return 1
   fi
-  wa_lua_tree_manifest_identity "$LUA_STAGE/manifest.txt" "$COMMIT" "$lua_inputs" || return 1
+  [ "$stage_rc" = 0 ] || return 1
   head_after="$(git rev-parse HEAD 2>/dev/null)"; dirty_after="$(git status --porcelain 2>/dev/null)"
   [ "$head_before" = "$head_after" ] && [ "$dirty_before" = "$dirty_after" ] || return 2
   return 0
