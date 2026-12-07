@@ -11,7 +11,7 @@ export function installVerdict(intent,result,installed,proof,now=Date.now()) {
  const sha=/^[a-f0-9]{40}$/;
  if(!sha.test(intent?.expected_sha||'')||!intent.id||!intent.owner||!intent.session||!stamp(intent.queued_at))return fail('intent_invalid');
  if(result?.request_id!==intent.id||result?.expected_sha!==intent.expected_sha||result?.ok!==true||!stamp(result.at)||time(result.at)<time(intent.queued_at))return fail('outcome_unattributed_or_stale');
- if(installed?.resolved_commit!==intent.expected_sha||!sha.test(installed.resolved_commit)||installed.source_provenance!=='clean-built-by-deploy'||installed.record_role!=='final'||!['0',0,false].includes(installed.dirty)||!stamp(installed.at)||time(installed.at)<time(intent.queued_at)||time(installed.at)>time(result.at))return fail('installed_source_unverified');
+ if(installed?.resolved_commit!==intent.expected_sha||!sha.test(installed.resolved_commit)||installed.source_provenance!=='clean-built-by-deploy'||installed.record_role!=='final'||!NOT_DIRTY.includes(installed.dirty)||!stamp(installed.at)||time(installed.at)<time(intent.queued_at)||time(installed.at)>time(result.at))return fail('installed_source_unverified');
  if(proof?.request_id!==intent.id||proof?.expected_sha!==intent.expected_sha||proof?.owner!==intent.owner||proof?.parent!==intent.session||proof?.suite!=='verify-install'||proof?.ok!==true||proof?.exit!==0||proof?.failed!==0||proof?.skipped!==0||!Number.isInteger(proof.checks)||proof.checks<1||!stamp(proof.at)||time(proof.at)<time(result.at)||now-time(proof.at)>5000)return fail('verification_not_fresh_exact');
  if(!sha.test(proof.tree||'')||!sha.test(installed.tree||'')||proof.tree!==installed.tree)return fail('tree_identity_mismatch');
  for(const key of ['node_sha256','sentinel_sha256','scripts_sha256','ui_sha256'])if(!/^[a-f0-9]{64}$/.test(proof[key]||'')||proof[key]!==installed[key])return fail('artifact_identity_mismatch:'+key);
@@ -20,6 +20,13 @@ export function installVerdict(intent,result,installed,proof,now=Date.now()) {
 }
 
 const read=file=>JSON.parse(fs.readFileSync(file,'utf8'));
+// TWO WORDS THIS PROOF SPELLED DIFFERENTLY FROM THE INSTALLER (07/12, measured read-only on a live install):
+// - the record's owner writes dirty=false (scripts/upgrade.sh prints the build's own field), and the predicate knew
+//   only '0', 0 and the boolean, so a clean install answered installed_source_unverified;
+// - UI_FONT_FILES names fonts/<file> (21/11), and the name rule had no '/', so every install answered ui_mismatch.
+//   One safe directory level is the installer's own declaration; a segment never starts with a dot, so '..' cannot pass.
+export const NOT_DIRTY=['0',0,false,'false'];
+export const UI_ASSET_NAME=/^(?:[-A-Za-z0-9_][-A-Za-z0-9._]*\/)?[-A-Za-z0-9_][-A-Za-z0-9._]*$/;
 const hash=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const record=file=>Object.fromEntries(fs.readFileSync(file,'utf8').trim().split(/\r?\n/).map(line=>{const n=line.indexOf('=');if(n<1)throw Error('invalid install record');return [line.slice(0,n),line.slice(n+1)];}));
 function run(program,args,opts={}) {
@@ -63,13 +70,32 @@ export function processIdentities(pids) {
   return {pid,image:fs.readlinkSync(`/proc/${pid}/exe`),created:stat[19]};});
 }
 export function processIdentity(pid) {return processIdentities([pid])[0];}
+// WHICH BYTES AN INSTALL MEANT TO PLACE HAS ONE OWNER (ARCHITECTURE.md law 17; 07/12): the installer, which writes
+// sha256= and sentinel_sha256= into the install record (scripts/upgrade.sh, scripts/lib/install-record.sh). This proof
+// used to answer the question a second time by hashing <root>/rust/target/release/wa, and a root that built nothing
+// has no such file: a proven pin, the Lua fast path and a downloaded release all install without compiling under
+// <root>. Measured 07/12 on 2e9e37e08: the protocol install threw ENOENT here AFTER the swap, ended "installed, with 1
+// problem", and its reservation stayed admitted, which refused every later protocol deploy by name.
+// A root that DID build still answers with its own bytes (built_artifact_mismatch, unchanged). A root with no build is
+// compared with the installer's record, and a record that names no hash is refused by name, never believed.
+export function artifactIdentity(root,install) {
+ const suffix=process.platform==='win32'?'.exe':'';
+ let recorded=null;
+ for(const [name,built,key] of [['wa','rust/target/release/wa','sha256'],['wa-sentinel','rust/wa-sentinel/target/release/wa-sentinel','sentinel_sha256']]) {
+  const installed=hash(path.join(install,name+suffix)),source=path.join(root,built+suffix);
+  if(fs.existsSync(source)){if(installed!==hash(source))throw Error('built_artifact_mismatch');continue;}
+  recorded??=record(path.join(install,'installed.txt'));
+  if(!/^[a-f0-9]{64}$/.test(recorded[key]||''))throw Error('artifact_source_unrecorded:'+key);
+  if(installed!==recorded[key])throw Error('recorded_artifact_mismatch:'+key);
+ }
+}
 export function snapshot(root,install,manifest,environment=process.env) {
  return snapshotWithIdentity(root,install,manifest,environment,sourceIdentity(root));
 }
 function snapshotWithIdentity(root,install,manifest,environment,identity) {
  const suffix=process.platform==='win32'?'.exe':'';
  const nodeFile=path.join(install,'wa'+suffix),sentFile=path.join(install,'wa-sentinel'+suffix);
- if(hash(nodeFile)!==hash(path.join(root,'rust/target/release/wa'+suffix))||hash(sentFile)!==hash(path.join(root,'rust/wa-sentinel/target/release/wa-sentinel'+suffix)))throw Error('built_artifact_mismatch');
+ artifactIdentity(root,install);
  // The installer deliberately excludes ui/test-fixtures.js. Derive the served asset set from
  // its actual declaration, and allow only its named recovery backups as additional installed files.
  const upgradeScript=fs.readFileSync(path.join(root,'scripts/upgrade.sh'),'utf8');
@@ -81,7 +107,7 @@ function snapshotWithIdentity(root,install,manifest,environment,identity) {
  // UI_FILES is - the closure is still the INSTALLER's own answer, and the exact-set rule below is unchanged.
  const declaredFonts=/^UI_FONT_FILES="([^"]+)"$/m.exec(upgradeScript);
  const uiFiles=[...declared[1].split(/\s+/),...(declaredFonts?declaredFonts[1].split(/\s+/):[])].sort();
- if(uiFiles.some(n=>!/^[-A-Za-z0-9._]+$/.test(n))||!uiFiles.includes('index.html')||files(path.join(install,'ui')).some(n=>!uiFiles.includes(n)&&!uiFiles.some(asset=>n===asset+'.pre-upgrade'))||digest(path.join(root,'ui'),uiFiles)!==digest(path.join(install,'ui'),uiFiles))throw Error('ui_mismatch');
+ if(uiFiles.some(n=>!UI_ASSET_NAME.test(n))||!uiFiles.includes('index.html')||files(path.join(install,'ui')).some(n=>!uiFiles.includes(n)&&!uiFiles.some(asset=>n===asset+'.pre-upgrade'))||digest(path.join(root,'ui'),uiFiles)!==digest(path.join(install,'ui'),uiFiles))throw Error('ui_mismatch');
  const scriptFiles=manifest || files(path.join(install,'scripts')).filter(n=>fs.existsSync(path.join(root,'scripts',n))&&fs.statSync(path.join(root,'scripts',n)).isFile());
  for(const name of ['deploy.sh','upgrade.sh','verify-install.sh','lib/service-target.sh','sentinel-install-proof.mjs','sentinel-return-prepare.sh'])if(!scriptFiles.includes(name))throw Error('required_script_missing:'+name);
  for(const name of scriptFiles)if(hash(path.join(root,'scripts',name))!==hash(path.join(install,'scripts',name)))throw Error('script_mismatch:'+name);
