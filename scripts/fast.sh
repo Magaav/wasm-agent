@@ -677,10 +677,26 @@ fast_components_prepare() {
   # rows' cargo tests use): a second target dir per worktree is what 13/11 left behind 73 of.
   # A timing file beside the build, so the summary can say what each component cost to compile.
   component_times="$work/component-times.tsv"; : > "$component_times" 2>/dev/null || true
-  if WA_COMPONENTS_DIR="$(native "$cache/set")" WA_COMPONENT_BUILD_TIMINGS="$component_times" \
+  # ONE BUILD PER COMPILED-INPUT DIGEST (07/12; scripts/lib/build-target.sh, "the store"). The per-worktree cache
+  # above is warm only for a tree that ran before, and every change is a new worktree: 140 s of this step on a branch
+  # that touched no component. A tree whose compiled inputs were already built reads that set; a tree that builds
+  # leaves its set for the next one. No key (an uncommitted compiled input) means: build, exactly as before.
+  local store_key='' store_dir='' from_store=0
+  store_key=$(wa_build_store_key "$ROOT" components "$FAST_COMPONENT_NAMES" "${WASI_SDK_PATH:-}" 2>/dev/null) || store_key=''
+  if [ -n "$store_key" ] && store_dir=$(wa_build_store_get "$store_key" components); then
+    from_store=1; comp_rc=0
+  elif WA_COMPONENTS_DIR="$(native "$cache/set")" WA_COMPONENT_BUILD_TIMINGS="$component_times" \
        bash scripts/build-components.sh $FAST_COMPONENT_NAMES >"$log" 2>&1; then comp_rc=0; else comp_rc=$?; fi
   if [ "$comp_rc" = 0 ]; then
-    FAST_COMPONENT_SOURCE="$(native "$cache/set")"
+    if [ "$from_store" = 1 ]; then
+      FAST_COMPONENT_SOURCE="$(native "$store_dir/set")"
+      echo "fast: components read from the store, 0 compiled: this tree's compiled inputs (key $store_key) were built before, at $store_dir"
+    else
+      FAST_COMPONENT_SOURCE="$(native "$cache/set")"
+      if [ -n "$store_key" ] && wa_build_store_put "$store_key" components "$cache/set" "built by a fast run in $ROOT at $(git rev-parse --short HEAD 2>/dev/null)"; then
+        echo "fast: components stored under this tree's compiled inputs (key $store_key): the next tree with the same inputs compiles none"
+      fi
+    fi
     # THE COMPONENTS ARE PINNED TOO (mission three-flakies-at-the-source, second commit): a row loads the ones
     # this run built, from a copy in this run's own scratch, so a rebuild or a pruned cache cannot change what a
     # suite that is already running loads.
@@ -689,7 +705,8 @@ fast_components_prepare() {
       FAST_COMPONENT_SOURCE="$pinned_components"
     fi
     export FAST_COMPONENT_SOURCE
-    echo "fast: components $(printf '%s' "$FAST_COMPONENT_NAMES") built from this tree and pinned in $cache/set"
+    if [ "$from_store" = 1 ]; then echo "fast: components $(printf '%s' "$FAST_COMPONENT_NAMES") are the set built from these compiled inputs"
+    else echo "fast: components $(printf '%s' "$FAST_COMPONENT_NAMES") built from this tree and pinned in $cache/set"; fi
     # What each of those builds cost, from build-components.sh own measurement: the units it
     # compiled say whether the row is a rebuild or a warm cache hit.
     if [ -s "$component_times" ]; then
@@ -1616,6 +1633,7 @@ check no-progress-watchdog bash scripts/test-no-progress-watchdog.sh
   # kind resolves through, one child per tree inside it, a sweep that deletes what older layouts left,
   # the build cap that evicts the oldest, and the measurement that keeps the per-tree child honest.
   check onebuild node scripts/test-onebuild.mjs
+  check build-store bash scripts/test-build-store.sh
   # ONE OWNER OF DELETION: the sweep, the cap and the hand`s --path all skip a dir a live process holds.
   check onebuild-hold bash scripts/test-onebuild-hold.sh
   # The cap and the sweep never evict a PROTECTED build dir (03/12: main's tree and a live worktree's tree, both
