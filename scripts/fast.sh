@@ -2422,5 +2422,17 @@ else
   echo "fast: result SKIPPED (node is not on PATH, so scripts/fast-result.mjs cannot write the JSON)"
   skipped=$((skipped + 1))
 fi
+wa_ledger_summary() {
+  local start j answered ran
+  start=$(cat "${FAST_WORK:-}/ledger.start" 2>/dev/null) || return 0
+  j="${WA_LEDGER_STORE:-}/journal.tsv"
+  [ -f "$j" ] || return 0
+  { read -r answered; read -r ran; } < <(tail -n "+$(( ${start:-0} + 1 ))" "$j" 2>/dev/null | awk -F'\t' '
+    $2=="hit" {h++} $2=="miss"||$2=="why"||$2=="red" {r++} END {printf "%d\n%d\n", h+0, r+0}')
+  [ $(( ${answered:-0} + ${ran:-0} )) -gt 0 ] || return 0
+  printf 'fast: ledger: %s row(s) answered from the store, %s run
+' "${answered:-0}" "${ran:-0}"
+}
+wa_ledger_summary
 echo "$verdict_line"
 exit "$exit_code"
