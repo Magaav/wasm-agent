@@ -14,7 +14,9 @@ export function sessionContext(opts = {}) {
     const value = env[marker];
     if (typeof value === 'string' && value.trim() !== '') return `${marker} is set`;
   }
-  if (String(env.WASM_AGENT_IN_TURN || '') === '1') return 'WASM_AGENT_IN_TURN=1';
+  // BY ROLE (Victor, 07/12): a turn alone is not a worker - a top-level session runs in turns too. The host stamps a
+  // subagent task WASM_AGENT_PROVENANCE=child, and that is the fact that makes it one.
+  if (String(env.WASM_AGENT_PROVENANCE || '') === 'child') return 'WASM_AGENT_PROVENANCE=child';
   const ancestor = (opts.ppidWalk || waAncestor)();
   return ancestor ? `this process runs under ${ancestor}` : null;
 }
@@ -93,7 +95,6 @@ export function operatorVerdict(opts = {}) {
     const value = env[marker];
     if (typeof value === 'string' && value.trim() !== '') return spawned(`${marker} is set`);
   }
-  if (String(env.WASM_AGENT_IN_TURN || '') === '1') return spawned('WASM_AGENT_IN_TURN=1: a turn the node or a parent session runs');
   if (String(env.WASM_AGENT_PROVENANCE || '') === 'child') return spawned('WASM_AGENT_PROVENANCE=child: a subagent task');
   const above = (opts.lineage || lineage)();
   const sessions = above.filter(isWaSession);

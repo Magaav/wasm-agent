@@ -36,7 +36,8 @@ const greenOf = (sha) => [{verdict: 'green', sha, seconds: 300}];
 
 // ---- 1. the guard is one rule, and it still refuses a session ------------------------------------------
 for (const marker of LANE_MARKERS) ok(sessionContext({env: {[marker]: 'x'}, ppidWalk: () => null}) !== null, `${marker} marks a session`);
-ok(sessionContext({env: {WASM_AGENT_IN_TURN: '1'}, ppidWalk: () => null}) !== null, 'WASM_AGENT_IN_TURN=1 marks a session');
+eq(sessionContext({env: {WASM_AGENT_IN_TURN: '1'}, ppidWalk: () => null}), null, 'a turn alone is not a worker: a top-level session runs in turns too (07/12)');
+ok(sessionContext({env: {WASM_AGENT_IN_TURN: '1', WASM_AGENT_PROVENANCE: 'child'}, ppidWalk: () => null}) !== null, 'WASM_AGENT_PROVENANCE=child - a subagent task - is a worker');
 ok(sessionContext({env: {}, ppidWalk: () => 'wa chat'}) !== null, 'a wa chat ancestor marks a session');
 eq(sessionContext({env: {}, ppidWalk: () => null}), null, 'a plain operator shell is not a session');
 const lq = fs.readFileSync(path.join(ROOT, 'scripts', 'landing-queue.mjs'), 'utf8');
@@ -65,7 +66,8 @@ ok(!/function sessionContext|function waAncestor|const LANE_MARKERS/.test(lq), '
   ok(verdictOf({WASM_AGENT_PROVENANCE: 'orchestrator'}, top).allowed, 'provenance orchestrator alone does not make a session spawned');
 
   for (const marker of LANE_MARKERS) ok(!verdictOf({[marker]: 'x'}, top).allowed, `${marker} makes it a spawned session, whatever is above it`);
-  ok(!verdictOf({WASM_AGENT_IN_TURN: '1'}, top).allowed, 'WASM_AGENT_IN_TURN=1 (a turn the node or a parent runs) is spawned');
+  ok(verdictOf({WASM_AGENT_IN_TURN: '1'}, top).allowed, 'WASM_AGENT_IN_TURN=1 alone is a top-level session in its own turn: allowed (07/12)');
+  ok(!verdictOf({WASM_AGENT_IN_TURN: '1', WASM_AGENT_PROVENANCE: 'child'}, top).allowed, 'the same turn stamped child is spawned');
   const child = verdictOf({WASM_AGENT_PROVENANCE: 'child'}, top);
   ok(!child.allowed && /subagent/.test(child.why), `WASM_AGENT_PROVENANCE=child - a subagent task - is spawned (${child.why})`);
   const nested = verdictOf({}, () => [tool, sup, wa(40, ['wa', 'chat', '--once', 'do it']), tool, sup, wa(20), shell(), term]);
@@ -92,7 +94,7 @@ ok(!/function sessionContext|function waAncestor|const LANE_MARKERS/.test(lq), '
 // ---- 2. the operator verbs refuse inside a session, by the CLI itself -----------------------------------
 const cli = path.join(ROOT, 'scripts', 'lane-owner.mjs');
 for (const verb of [['grant', '--session', 'sess-1'], ['clear'], ['install-unit']]) {
-  const out = spawnSync(process.execPath, [cli, ...verb], {encoding: 'utf8', env: {...process.env, HOME: home, WASM_AGENT_IN_TURN: '1'}});
+  const out = spawnSync(process.execPath, [cli, ...verb], {encoding: 'utf8', env: {...process.env, HOME: home, WASM_AGENT_IN_TURN: '1', WASM_AGENT_PROVENANCE: 'child'}});
   eq(out.status, 3, `${verb[0]} inside a session exits 3`);
   ok(/refused inside a wa session/.test(out.stderr), `${verb[0]} says why: ${out.stderr.trim()}`);
 }

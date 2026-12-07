@@ -131,7 +131,7 @@ ok(/no review token at/.test(refused.out), `and says where it looked (${refused.
 
 // A SPAWNED SESSION CANNOT APPROVE (Victor, 04/12): a subagent task and a turn somebody else runs are refused by
 // name before anything is read, even for a triple that already has its mark, and no new mark is written.
-for (const [name, marked] of [['a subagent task', {WASM_AGENT_PROVENANCE: 'child'}], ['a turn in flight', {WASM_AGENT_IN_TURN: '1'}], ['a factory worker', {WA_MISSION: 'm'}]]) {
+for (const [name, marked] of [['a subagent task', {WASM_AGENT_PROVENANCE: 'child'}], ["a subagent's turn in flight", {WASM_AGENT_IN_TURN: '1', WASM_AGENT_PROVENANCE: 'child'}], ['a factory worker', {WA_MISSION: 'm'}]]) {
   const spawnedTry = run(['approve', 'change/deploy-touch', other, '--repo', repo], marked);
   eq(spawnedTry.code, 6, `approve from ${name} exits 6`);
   ok(/a spawned session cannot approve/.test(spawnedTry.out), `and says why (${spawnedTry.out.trim()})`);

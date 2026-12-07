@@ -374,7 +374,8 @@ fn embedded_preinstall_capture<'a>(intent:&Value,effect:&Value,state:&Value,text
 /// Explicit verification-only recovery after a terminal failed return. Never
 /// reset observer/delivery cursors or call the installer. Original evidence stays.
 pub(crate) fn reconcile(id:&str,reason:&str)->Result<Value> {
-    if std::env::var("WASM_AGENT_IN_TURN").as_deref()==Ok("1") {bail!("protocol_reconcile_requires_external_executor");}
+    // By role (Victor, 07/12): a top-level session reconciles its own deploy; only a child is turned away.
+    if std::env::var("WASM_AGENT_PROVENANCE").as_deref()==Ok("child") {bail!("sentinel_coordinator_only: protocol reconcile is a top-level session's or the operator's");}
     if reason.trim().is_empty() || reason.len()>600 || reason.contains(['\n','\r','\0']) {bail!("protocol_reconcile_reason_required");}
     verify_install_inner(id,Some(reason),false)
 }
@@ -393,7 +394,8 @@ fn historical_native_identity()->Result<Value> {
 /// Explicit historical verification: current published main may have advanced,
 /// but installed source/artifacts must still match the original admitted effect.
 pub(crate) fn reconcile_historical(id:&str,reason:&str)->Result<Value> {
-    if std::env::var("WASM_AGENT_IN_TURN").as_deref()==Ok("1") {bail!("protocol_reconcile_requires_external_executor");}
+    // By role (Victor, 07/12): a top-level session reconciles its own deploy; only a child is turned away.
+    if std::env::var("WASM_AGENT_PROVENANCE").as_deref()==Ok("child") {bail!("sentinel_coordinator_only: protocol reconcile is a top-level session's or the operator's");}
     if reason.trim().is_empty() || reason.len()>600 || reason.contains(['\n','\r','\0']) {bail!("protocol_reconcile_reason_required");}
     verify_install_inner(id,Some(reason),true)
 }

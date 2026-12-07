@@ -22,7 +22,7 @@ import path from 'node:path';
 import {execFileSync, spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {operatorVerdict} from './lib/lane-guard.mjs';
-import {grant, revoke, leaseActive, readLease, stopped, clearStop, audit, greenProof, reopenRejected, REVIEW_LINES, DEFAULT_HOURS} from './lib/lane-lease.mjs';
+import {grant, revoke, leaseActive, readLease, stopped, clearStop, audit, greenProof, reopenRejected, sessionRole, REVIEW_LINES, DEFAULT_HOURS} from './lib/lane-lease.mjs';
 import {openJournal, transition, lastState} from './lib/queue/journal.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -121,8 +121,15 @@ if (cmd === 'grant') {
   const session = flags.session; const branch = flags.branch;
   if (!session || !branch) refuse(2, 'usage: request --session <id> --branch <change/x> [--mission <m>]');
   const held = leaseActive({home});
-  if (!held.ok) refuse(3, `refused: ${held.why}. Nothing was queued.`);
-  if (held.lease.session !== session) refuse(3, `refused: the land lane is leased to ${held.lease.session}, not ${session}. Nothing was queued.`);
+  // THE DOOR AGREES WITH THE RUNNER (07/12; measured: the runner admitted a top-level session by its role since
+  // 06/12, and this door still answered "no lease", so the session had to grant itself one first). With a lease,
+  // its session; without one, a top-level session by its role - the same rule as lib/lane-lease.mjs admit.
+  if (held.ok) {
+    if (held.lease.session !== session) refuse(3, `refused: the land lane is leased to ${held.lease.session}, not ${session}. Nothing was queued.`);
+  } else {
+    const role = sessionRole({home, owner: session});
+    if (!role.top_level) refuse(3, `refused: ${held.why}; and ${role.why}. Nothing was queued.`);
+  }
   const repo = canonicalRepo();
   let sha;
   try { sha = git(repo, 'rev-parse', `refs/heads/${branch}^{commit}`); } catch { refuse(3, `refused: no branch ${branch} in ${repo}`); }
