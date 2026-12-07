@@ -3485,6 +3485,29 @@ fn request(args: &[String]) -> Result<()> {
         fields.insert(key, json!(value));
         index += 2;
     }
+    // THE OWNER IS CHECKED AT THE DOOR (06/12): the protocol proves it against /session/owner, and a request
+    // whose --owner disagrees is admitted, spawned and then refused - with the reason only inside state.json.
+    // A nested helper so it sits where it is used: the node's own listing needs no secret, and a writer that
+    // cannot see this node is never refused on a guess.
+    fn recorded_session_owner(session:&str) -> Option<String> {
+        let agent:ureq::Agent=ureq::Agent::config_builder().http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(3))).build().into();
+        let body:String=agent.get(&format!("http://127.0.0.1:{}/sessions",node_port())).call().ok()?
+            .into_body().read_to_string().ok()?;
+        let listing:Value=serde_json::from_str(&body).ok()?;
+        listing["sessions"].as_array()?.iter()
+            .find(|entry| entry["id"].as_str()==Some(session))?["user_id"].as_str()
+            .filter(|owner| !owner.is_empty()).map(str::to_owned)
+    }
+    if verb=="deploy" {
+        if let (Some(owner),Some(session))=(fields.get("owner").and_then(Value::as_str),fields.get("session").and_then(Value::as_str)) {
+            if let Some(recorded)=recorded_session_owner(session) {
+                if recorded!=owner {
+                    bail!("owner_mismatch: this node records session {session} as owned by {recorded:?}; write --owner {recorded} (the deploy protocol proves the owner against /session/owner, so this request would be queued and then refused); no request written");
+                }
+            }
+        }
+    }
     if verb=="run"{validate_run_continuation(&Value::Object(fields.clone()))?;}
     // THE FORCE NEEDS ITS REASON, at the door: a request file whose only possible outcome is "refused for want of
     // a reason" is durable state created by a question (round-3 item 5).
