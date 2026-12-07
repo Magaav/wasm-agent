@@ -45,6 +45,17 @@ M.ACTING = {
   -- sub-verb carries its own lines here, the whole-verb answer is DERIVED from them below (so the two cannot
   -- drift), and lua/core/factory.lua refuses an unknown verb with the words this file builds (M.no_such_sub).
   { verb = "factory", subs = {
+    -- THE THREE DOORS AND THE QUESTION (lua/core/factory_door.lua, 07/12). Each reads where its stage stands, does
+    -- the one step that is due, and ends with "next: <command>"; none of them waits.
+    { name = "land", lines = {
+      "usage: wa factory land <branch> [--approve] [--again] [--session <id>]   a committed branch onto main:",
+      "  proves it, asks the lane, reads the landing; --approve is your self-review of a reviewed path" } },
+    { name = "release", lines = {
+      "usage: wa factory release [--commit <sha>] [--resume]   a release of main's tip: health, then the cut" } },
+    { name = "deploy", lines = {
+      "usage: wa factory deploy [--commit <sha>] [--again] [--session <id>]   install the release on this node" } },
+    { name = "next", lines = {
+      "usage: wa factory next   the one command that is due on this node, and why; it changes nothing" } },
     { name = "status", lines = {
       "usage: wa factory status [--json] [--repo <checkout>]   the five lanes on one screen",
       "  ship | deploy | release | update | install: each number against its target, what runs, what is stuck" } },
@@ -53,7 +64,7 @@ M.ACTING = {
       "  a row a landing turned red is confirmed alone, bisected, and that landing reverted through the queue" } },
     { name = "measure", lines = {
       "usage: wa factory measure [--repo <checkout>]   time a fresh install and an update from the public channel" } },
-  }, valued = { ["--repo"] = true }, tail = {
+  }, valued = { ["--repo"] = true, ["--session"] = true, ["--commit"] = true }, tail = {
     "       wa release cut --commit <sha>            the one release path: cut a release of a commit health judged green" } },
   { verb = "release", lines = {
     "usage: wa release cut [--commit <sha>] [--dry-run] [--in-lane] [--run <id>] [--resume] [--until <step>] [--no-deploy] [--signer local|<node>]",

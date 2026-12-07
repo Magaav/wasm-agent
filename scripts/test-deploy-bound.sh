@@ -238,6 +238,18 @@ status_out() { "$SENTINEL" status 2>&1; }
 once_out()  { "$SENTINEL" once 2>&1; }
 ran()       { [ -s "$INSTALLER_LOG" ]; }
 installs()  { [ -s "$INSTALLER_LOG" ] && wc -l < "$INSTALLER_LOG" | tr -d ' ' || echo 0; }
+# THE INSTALLER IS SPAWNED, NOT RUN (measured 07/12): the sentinel writes "deploy started detached (pid ...)" and
+# returns, and installer.sh's first line lands a few ms later. So a row that counted the log at that instant read 0
+# while the install had already been started - it failed on main in three runs of this file ("expected one install,
+# saw 1": the two reads disagreed around the spawn). Every question about the count now WAITS, bounded, for the
+# answer instead of guessing it: a positive row for its install to appear, and a negative row for one it says will
+# not come (so "nothing was installed" is a fact that was given time to be false, not a race it won).
+wait_installs() { # <wanted> [seconds] -> the count after waiting up to <seconds> (default 5) for it to reach <wanted>
+  local wanted=$1 limit=$(( ${2:-5} * 20 )) i=0 count
+  count="$(installs)"
+  while [ "$count" != "$wanted" ] && [ "$i" -lt "$limit" ]; do sleep 0.05; i=$(( i + 1 )); count="$(installs)"; done
+  printf %s "$count"
+}
 
 NOW="$(date +%s)"
 # The request was asked for a while ago: a bound is measured from the queue time, and a request written with
@@ -271,7 +283,7 @@ step "before the bound: held, and the installer does not run"
 rm -f "$INSTALLER_LOG"
 out="$(WA_DEPLOY_HOLD_BOUND=600 once_out)"
 want "$out" "request(s) handled" "the tick answered"
-unwant "$(installs)" "1" "nothing was installed"
+unwant "$(wait_installs 1)" "1" "nothing was installed"
 [ -f "$BOX/1700000000000000000-4242-00000000000000000000.json" ] \
   && ok "the request is still in the box" || fail "the request left the box before its bound"
 grep -q 'maintenance-deferred' "$SENT_DIR/sentinel.log" \
@@ -280,7 +292,7 @@ grep -q 'maintenance-deferred' "$SENT_DIR/sentinel.log" \
 step "past the bound with a WORKING holder: not passed over, and the request fails BY NAME (23/11)"
 rm -f "$INSTALLER_LOG" "$PAUSED"/*.json
 out="$(WA_DEPLOY_HOLD_BOUND=1 once_out)"
-unwant "$(installs)" "1" "a working holder is not passed over"
+unwant "$(wait_installs 1)" "1" "a working holder is not passed over"
 grep -q 'still working' "$SENT_DIR/sentinel.log" \
   && ok "the log names the session that blocks it" || fail "the hold did not say which session is still working"
 # THE BOUND IS A WALL ON WAITING IN BOTH DIRECTIONS: past it the request either proceeds (every holder
@@ -309,7 +321,7 @@ pause_record "$SESSION" "$((NOW + 1))"
 pause_record "deadbeef-1111-2222-3333-444455556666" "$((NOW + 1))"
 rm -f "$INSTALLER_LOG"
 out="$(WA_DEPLOY_HOLD_BOUND=1 once_out)"
-if [ "$(installs)" = "1" ]; then ok "the installer ran once"; else fail "expected one install, saw $(installs): $out"; fi
+if [ "$(wait_installs 1)" = "1" ]; then ok "the installer ran once"; else fail "expected one install, saw $(installs): $out"; fi
 grep -q 'hold-bound-passed' "$SENT_DIR/sentinel.log" \
   && ok "and the decision is written down" || fail "the bound being passed left no line in the log"
 
@@ -320,7 +332,7 @@ write_request "1700000000000000001-4242-00000000000000000000" "$ASKED"
 pause_record "$SESSION" "$((NOW - 500))"
 pause_record "deadbeef-1111-2222-3333-444455556666" "$((NOW - 500))"
 out="$(WA_DEPLOY_HOLD_BOUND=1 once_out)"
-unwant "$(installs)" "1" "a pause from an earlier deploy says nothing about this one"
+unwant "$(wait_installs 1)" "1" "a pause from an earlier deploy says nothing about this one"
 
 step "a holder that names no session is never passed over"
 reset_box; rm -f "$INSTALLER_LOG"
@@ -328,7 +340,7 @@ rm -rf "$PAUSED"
 busy_body "$SUBAGENT_BUSY"
 write_request "1700000000000000002-4242-00000000000000000000" "$ASKED"
 out="$(WA_DEPLOY_HOLD_BOUND=1 once_out)"
-unwant "$(installs)" "1" "a subagent holder blocks the bound"
+unwant "$(wait_installs 1)" "1" "a subagent holder blocks the bound"
 grep -q 'names no session' "$SENT_DIR/sentinel.log" \
   && ok "the log says why it could not pass" || fail "the log did not name the reason"
 
@@ -337,7 +349,7 @@ reset_box; rm -f "$INSTALLER_LOG"
 busy_body "$UNNAMEABLE"
 write_request "1700000000000000003-4242-00000000000000000000" "$ASKED"
 out="$(WA_DEPLOY_HOLD_BOUND=1 once_out)"
-unwant "$(installs)" "1" "nothing proves a pause, so nothing is passed over"
+unwant "$(wait_installs 1)" "1" "nothing proves a pause, so nothing is passed over"
 grep -q 'names no holder' "$SENT_DIR/sentinel.log" \
   && ok "the log says the node named no holder" || fail "the log did not say it"
 # MEASURED (23/11 13:17Z, the request for 7865a08e): past its bound, this answer FAILED the request - for a holder
@@ -358,7 +370,7 @@ write_request "1700000000000000007-4242-00000000000000000000" "$ASKED"
 out="$(status_out)"
 want "$out" "an operation is overdue" "status names the work the node reports without a session"
 out="$(WA_DEPLOY_HOLD_BOUND=1 once_out)"
-unwant "$(installs)" "1" "an operation names no session, so nothing proves it paused"
+unwant "$(wait_installs 1)" "1" "an operation names no session, so nothing proves it paused"
 grep -q 'an operation is overdue' "$SENT_DIR/sentinel.log" \
   && ok "and the log names it" || fail "the log did not name the overdue operation"
 [ -f "$BOX/1700000000000000007-4242-00000000000000000000.json" ] \
@@ -414,7 +426,7 @@ want "$out" "session 6bce1698  child completion, admitted, not started 25m  not 
 STARTED_MS="$(date +%s%3N)"
 out="$(WA_DEPLOY_HOLD_BOUND=1 once_out)"
 ELAPSED_MS=$(( $(date +%s%3N) - STARTED_MS ))
-if [ "$(installs)" = "1" ]; then ok "the installer ran once"; else fail "expected one install, saw $(installs): $out"; fi
+if [ "$(wait_installs 1)" = "1" ]; then ok "the installer ran once"; else fail "expected one install, saw $(installs): $out"; fi
 grep -q 'hold-bound-passed' "$SENT_DIR/sentinel.log" \
   && ok "and the decision is written down" || fail "the bound being passed left no line in the log"
 grep -q 'child completion that starts after the install' "$SENT_DIR/sentinel.log" \
@@ -430,7 +442,7 @@ write_request "1700000000000000009-4242-00000000000000000000" "$ASKED"
 STARTED_MS="$(date +%s%3N)"
 out="$(WA_DEPLOY_HOLD_BOUND=1 once_out)"
 ELAPSED_MS=$(( $(date +%s%3N) - STARTED_MS ))
-if [ "$(installs)" = "1" ]; then ok "the installer ran once: an admitted completion waits for the install, never for it"; else fail "the deploy waited on three completions: $out"; fi
+if [ "$(wait_installs 1)" = "1" ]; then ok "the installer ran once: an admitted completion waits for the install, never for it"; else fail "the deploy waited on three completions: $out"; fi
 echo "  (in ${ELAPSED_MS}ms)"
 
 step "a failure at the bound is RE-QUEUED once, and installs on the first quiet moment (23/11)"
@@ -438,7 +450,7 @@ reset_box; rm -f "$INSTALLER_LOG"; rm -rf "$PAUSED"
 busy_body "$QUEUED_TURNS"
 write_request "1700000000000000010-4242-00000000000000000000" "$ASKED"
 out="$(WA_DEPLOY_HOLD_BOUND=1 once_out)"
-unwant "$(installs)" "1" "a named turn that has not started is not passed over"
+unwant "$(wait_installs 1)" "1" "a named turn that has not started is not passed over"
 [ -f "$SENT_DIR/requeue/1700000000000000010-4242-00000000000000000000.json" ] \
   && ok "the failed request is parked" || fail "the failed request was dropped"
 out="$(status_out)"
@@ -451,9 +463,19 @@ grep -q 'hold-bound-requeued' "$SENT_DIR/sentinel.log" \
   && ok "the re-queue is written down" || fail "the re-queue left no line in the log"
 grep -q 'the request.s reason: land the fix Victor is waiting for' "$SENT_DIR/sentinel.log" \
   && ok "and names the landing that asked for it" || fail "the re-queue did not name the request or its reason"
-if [ "$(installs)" = "1" ]; then ok "the re-queued request installed"; else fail "the re-queued request did not install: $out"; fi
+if [ "$(wait_installs 1)" = "1" ]; then ok "the re-queued request installed"; else fail "the re-queued request did not install: $out"; fi
+# THE RE-QUEUE FACT IS NOT WRITTEN INTO THE REQUEST (07/12): a protocol request's intent is immutable and its fields
+# are a closed list, so the copy that came back carries "requeued"/"requeued_at" and a new "queued_at" was refused
+# by the intake on every tick (avell, 14:20Z). The request goes back unchanged; that it came back is a file beside
+# the box, which is also what makes the second failure terminal.
+want "$(cat "$SENT_DIR/requeued/1700000000000000010-4242-00000000000000000000.json" 2>/dev/null)" \
+  '"at"' "and the record shows it is the re-queued copy, not a replay"
+# The request that ran is the one that was asked: its own queued_at, and no re-queue field added to it. (By the time
+# this reads, the tick has performed it, so the record is the one in done/.)
 want "$(cat "$SENT_DIR/done/1700000000000000010-4242-00000000000000000000.json" 2>/dev/null)" \
-  '"requeued":true' "and the record shows it is the re-queued copy, not a replay"
+  '"queued_at":'"$ASKED" "and what ran is the request that was asked, with its own queued_at"
+unwant "$(cat "$SENT_DIR/done/1700000000000000010-4242-00000000000000000000.json" 2>/dev/null)" \
+  '"requeued"' "with no re-queue fact written into it"
 
 step "a request that fails at its bound a SECOND time is not re-queued again"
 reset_box; rm -f "$INSTALLER_LOG"; rm -rf "$PAUSED"
@@ -462,7 +484,7 @@ mkdir -p "$BOX"
 printf '{"verb":"deploy","target_commit":"%s","queued_at":%s,"reason":"a second failure","requeued":true}\n' \
   "$SHA" "$ASKED" > "$BOX/1700000000000000011-4242-00000000000000000000.json"
 out="$(WA_DEPLOY_HOLD_BOUND=1 once_out)"
-unwant "$(installs)" "1" "it is held by the same named turn"
+unwant "$(wait_installs 1)" "1" "it is held by the same named turn"
 if [ -f "$SENT_DIR/requeue/1700000000000000011-4242-00000000000000000000.json" ]; then
   fail "a request that already came back was parked a second time"
 else
@@ -476,7 +498,7 @@ reset_box; rm -f "$INSTALLER_LOG"
 busy_body "$IDLE"
 write_request "1700000000000000004-4242-00000000000000000000" "$ASKED"
 out="$(WA_DEPLOY_HOLD_BOUND=600 once_out)"
-if [ "$(installs)" = "1" ]; then ok "an idle node runs the deploy without waiting for any bound"; else fail "an idle node did not run the deploy: $out"; fi
+if [ "$(wait_installs 1)" = "1" ]; then ok "an idle node runs the deploy without waiting for any bound"; else fail "an idle node did not run the deploy: $out"; fi
 
 
 step "a turn admitted and not started is NAMED, and is not passed over (23/11)"
@@ -492,7 +514,7 @@ unwant "$out" "session 9b28c30d  admitted, not started 45s  working" "a queued t
 
 step "past the bound with only queued turns: not passed over, and the request fails by name"
 out="$(WA_DEPLOY_HOLD_BOUND=1 once_out)"
-unwant "$(installs)" "1" "a turn that has not started cannot have paused, so it is not passed over"
+unwant "$(wait_installs 1)" "1" "a turn that has not started cannot have paused, so it is not passed over"
 grep -q 'admitted and not started' "$SENT_DIR/sentinel.log" \
   && ok "the log names the queued turn that blocks it" || fail "the failure did not name the queued turn"
 if [ -f "$BOX/1700000000000000005-4242-00000000000000000000.json" ]; then
@@ -503,7 +525,7 @@ fi
 want "$(cat "$SENT_DIR/failed/1700000000000000005-4242-00000000000000000000.json" 2>/dev/null)" \
   "admitted and not started" "and the failure record names the blocker"
 out="$(WA_DEPLOY_HOLD_BOUND=1 once_out)"
-same "$(installs)" "0" "a request that failed at its bound is not retried behind the operator's back"
+same "$(wait_installs 1 1)" "0" "a request that failed at its bound is not retried behind the operator's back"
 # WHAT THE OPERATOR (AND THE LANDING) READS AFTERWARDS (23/11, Fable's review 3). ~/Work/missions/install-local.sh
 # waits for the box to empty and then compares the installed Lua with main's, so a bound failure ends that landing
 # with "the installed lua/core differs from main's" - true and mute. The reason, the session and the way to ask
@@ -529,7 +551,7 @@ EXPIRED_TURNS='{"ok":true,"queue":1,"operation_overdue":false,"current":null,"no
 busy_body "$EXPIRED_TURNS"
 write_request "1700000000000000007-4242-00000000000000000000" "$ASKED"
 out="$(WA_DEPLOY_HOLD_BOUND=1 once_out)"
-want "$(installs)" "1" "past the bound, an expired queued turn no longer holds the node"
+want "$(wait_installs 1)" "1" "past the bound, an expired queued turn no longer holds the node"
 unwant "$out" "has a turn admitted and not started" "and it is not the reason for a hold any more"
 if [ -f "$BOX/1700000000000000007-4242-00000000000000000000.json" ]; then
   fail "the request is still in the box: an expired turn cannot hold it"
@@ -543,7 +565,7 @@ INSIDE_TURNS='{"ok":true,"queue":1,"operation_overdue":false,"current":null,"nod
 busy_body "$INSIDE_TURNS"
 write_request "1700000000000000008-4242-00000000000000000000" "$ASKED"
 WA_DEPLOY_HOLD_BOUND=1 once_out >/dev/null 2>&1
-same "$(installs)" "0" "a queued turn inside its bound still holds the deploy"
+same "$(wait_installs 1 1)" "0" "a queued turn inside its bound still holds the deploy"
 clear_request
 
 step "WA_DEPLOY_HOLD_BOUND=0 is the documented unbounded wait, and really is one"
@@ -556,7 +578,7 @@ if [ -f "$BOX/1700000000000000006-4242-00000000000000000000.json" ]; then
 else
   fail "WA_DEPLOY_HOLD_BOUND=0 failed the request instead of waiting"
 fi
-unwant "$(installs)" "1" "and nothing is installed while it waits"
+unwant "$(wait_installs 1)" "1" "and nothing is installed while it waits"
 
 if [ "$fails" -ne 0 ]; then
   echo "deploy bound: $fails failure(s)" >&2

@@ -543,6 +543,11 @@ function M.cli(args)
     io.stderr:write("wa factory artifact: gone (one_release_path): nothing in the factory builds or publishes - a release is cut on command: wa release cut --commit <sha health judged green>\n")
     return 2
   end
+  -- THE DOORS (lua/core/factory_door.lua): land | release | deploy do the one step that is due and name the next
+  -- command; next names it without doing anything. They hold the order and call the owners - nothing else.
+  if verb == "land" or verb == "release" or verb == "deploy" or verb == "next" then
+    return dofile("lua/core/factory_door.lua").cli(M, args)
+  end
   if verb == "measure" then return M.measure((args[3] == "--repo") and args[4] or nil) end
   if verb == "health" then
     local repo = (args[3] == "--repo") and args[4] or nil
@@ -564,6 +569,13 @@ function M.cli(args)
   end
   local report = M.collect(opts)
   print(as_json and json.encode(report) or M.render(report))
+  -- THE SCREEN ENDS WITH THE ONE COMMAND THAT IS DUE (Victor 07/12: "plain wa factory prints the one next command").
+  -- The JSON is the five lanes as it was; the line is for a reader, and wa factory next prints it alone.
+  if not as_json and not opts.repo then
+    local door = dofile("lua/core/factory_door.lua")
+    local lines = door.lines(door.next(M))
+    print(lines[#lines])
+  end
   return 0
 end
 
