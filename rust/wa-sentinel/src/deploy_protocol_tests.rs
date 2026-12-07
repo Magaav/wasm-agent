@@ -73,3 +73,40 @@ fn canonical_selection_revalidates_exact_remote_main_without_spawning() {
     match previous {Some(v)=>std::env::set_var("WA_INSTALL_DIR",v),None=>std::env::remove_var("WA_INSTALL_DIR")};
     std::fs::remove_dir_all(home).unwrap();
 }
+#[test]
+fn a_refused_installer_settles_its_own_reservation() {
+    // Measured 06/12: a deploy refused with `refused(target_not_proven)` left the reservation `admitted` and the
+    // next deploy was refused for thirteen hours. The installer's result says it exited before installing, so the
+    // reservation must release itself - and the SAME result WITH a node_sha256 must NOT be settled, because then
+    // something was written and the outcome is the unknown the guard exists for.
+    let _lock=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let home=std::env::temp_dir().join(format!("wa-settle-refused-{}",std::process::id()));
+    let previous=std::env::var_os("WASM_AGENT_HOME");
+    std::env::set_var("WASM_AGENT_HOME",&home);
+    let id="1796603855670497873-1682146-00000000000000000000";
+    let dir=sentinel_dir().join("deploy-protocol").join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let effect=json!({"schema":1,"id":id,"expected_sha":"a".repeat(40),"tree":"b".repeat(40),"phase":"admitted"});
+    std::fs::write(dir.join("effect.json"),serde_json::to_vec(&effect).unwrap()).unwrap();
+    let active=json!({"schema":1,"id":id,"expected_sha":effect["expected_sha"],"tree":effect["tree"],"phase":"admitted"});
+    std::fs::write(sentinel_dir().join("protocol-effect.json"),serde_json::to_vec(&active).unwrap()).unwrap();
+    // (1) a refusal with nothing installed settles.
+    let refused=json!({"verdict":"failed","ok":false,"node_sha256":"","detail":"refused(target_not_proven): no release"});
+    std::fs::write(dir.join("result.json"),serde_json::to_vec(&refused).unwrap()).unwrap();
+    assert!(deploy_protocol::settle_refused(&active).unwrap());
+    let settled:Value=serde_json::from_slice(&std::fs::read(sentinel_dir().join("protocol-effect.json")).unwrap()).unwrap();
+    assert_eq!(settled["phase"],"aborted_preinstall");
+    assert!(deploy_protocol::reservation_released(&settled).unwrap(),"the reservation must be released by evidence");
+    let receipt:Value=serde_json::from_slice(&std::fs::read(dir.join("preinstall-retirement.json")).unwrap()).unwrap();
+    assert_eq!(receipt["installation_occurred"],json!(false));
+    assert_eq!(receipt["effect_replayed"],json!(false));
+    // (2) the same refusal WITH bytes installed is never settled.
+    std::fs::write(sentinel_dir().join("protocol-effect.json"),serde_json::to_vec(&active).unwrap()).unwrap();
+    let installed=json!({"verdict":"failed","ok":false,"node_sha256":"c".repeat(64),"detail":"refused(target_not_proven): no release"});
+    std::fs::write(dir.join("result.json"),serde_json::to_vec(&installed).unwrap()).unwrap();
+    assert!(!deploy_protocol::settle_refused(&active).unwrap(),"an install that wrote bytes keeps its refusal");
+    // (3) a different effect on the reservation is never settled by this request's evidence.
+    let mut other=active.clone();other["tree"]=json!("d".repeat(40));
+    assert!(!deploy_protocol::settle_refused(&other).unwrap());
+    match previous {Some(v)=>std::env::set_var("WASM_AGENT_HOME",v),None=>std::env::remove_var("WASM_AGENT_HOME")}
+}
