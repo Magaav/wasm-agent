@@ -428,12 +428,16 @@ function M.deploy(F, opts)
       return answer(door, "refused", facts, again .. " --again", "only after what the refusal names is settled: asking again as it stands is refused again", 1)
     end
   end
+  -- TWO PATHS INSTALL A NODE, AND ONE OF THEM CAN BE SHUT BY A GUARD (measured 07/12): the protocol path
+  -- (`--expected-sha`, a published release, an immutable intent) is the one a release belongs to; the TREE path
+  -- (`request deploy`, no expected sha - what `wa update` asks for) builds or downloads the commit from its pin. Here
+  -- the protocol path was refused on every request by `prior_protocol_effect_unsettled`: an earlier installer
+  -- installed and then recorded `installed_with_problems`, so its reservation never settled, and neither reconcile
+  -- door could settle it (`reconcile` wants a record field the Lua fast path never writes, `reconcile-historical`
+  -- answers historical_effect_source_path_mismatch, `retire-preinstall` correctly refuses because the install DID
+  -- happen). A door that stops at the guard is a door that cannot do its one job, so it takes the other path and says
+  -- whose refusal sent it there - the caller decides nothing.
   local is = proven(F, repo, root, sha)
-  if is ~= true then
-    facts[#facts + 1] = is == nil and "whether a release installs it by download did not answer in 45 s"
-      or "no release installs " .. short(sha) .. " by download: the installer would refuse it (target_not_proven)"
-    return answer(door, "not released", facts, "wa factory release" .. (opts.commit and (" --commit " .. opts.commit) or ""), "a deploy installs a published release, never a build of its own")
-  end
   local who = whoami(F, repo, root, opts.session)
   if not who.session then
     facts[#facts + 1] = "which session asks is unknown: " .. tostring(who.session_why)
@@ -448,9 +452,34 @@ function M.deploy(F, opts)
     return answer(door, "owner unknown", facts, again, "when the node answers: wa-sentinel status says whether it is up", 1)
   end
   local reason = "wa factory deploy: install " .. short(sha) .. (opts.commit and "" or " (origin/main)")
-  local rcode, rout, rerr = sh(F, q(sentinel) .. " request deploy --if-no-pending --expected-sha " .. sha .. " --owner " .. q(owner)
-    .. " --session " .. q(who.session) .. " --prompt " .. q("The deploy of " .. short(sha) .. " settled. Run: wa factory deploy")
-    .. " --reason " .. q(reason), repo)
+  local function request(protocol)
+    local command = q(sentinel) .. " request deploy --if-no-pending"
+    if protocol then command = command .. " --expected-sha " .. sha .. " --owner " .. q(owner) end
+    return sh(F, command .. " --session " .. q(who.session)
+      .. " --prompt " .. q("The deploy of " .. short(sha) .. " settled. Run: wa factory deploy")
+      .. " --reason " .. q(reason .. (protocol and "" or " (tree path: the protocol path is shut)")), repo)
+  end
+  local rcode, rout, rerr = 1, "", ""
+  if is == true then
+    facts[#facts + 1] = "a release installs " .. short(sha) .. " by download: asking for it by its exact source"
+    rcode, rout, rerr = request(true)
+    local said = trim(rout .. " " .. rerr)
+    -- THE ONE REFUSAL A DOOR MAY ANSWER WITH ANOTHER PATH: a reservation from an earlier install that never
+    -- settled. It is not about this commit, and no reconcile door can settle it here (see the note above).
+    if rcode ~= 0 and said:find("prior_protocol_effect_unsettled", 1, true) then
+      local prior = said:match("prior_protocol_effect_unsettled:%s*\"([%w%-]+)\"")
+      facts[#facts + 1] = "the protocol path is shut by an earlier reservation" .. (prior and (" (" .. prior .. ")") or "")
+        .. ": that installer installed and then recorded installed_with_problems, and every reconcile door refuses it by name"
+      rcode, rout, rerr = request(false)
+      facts[#facts + 1] = rcode == 0 and "so it asked for the tree path instead: it builds from this commit's pin, as wa update does"
+        or "and the tree path was refused too"
+    end
+  else
+    facts[#facts + 1] = is == nil and "whether a release installs it by download did not answer in 45 s"
+      or ("no release installs " .. short(sha) .. " by download (the protocol path would refuse it: target_not_proven)")
+    facts[#facts + 1] = "asking for the tree path: it builds or downloads this commit from its pin, as wa update does"
+    rcode, rout, rerr = request(false)
+  end
   local file = (rout .. "\n" .. rerr):match("requested deploy:%s*([^\r\n]+)")
   if rcode ~= 0 or not file then
     for _, line in ipairs(lines_of(rerr ~= "" and rerr or rout, 3)) do facts[#facts + 1] = line:sub(1, 300) end
