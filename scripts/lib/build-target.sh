@@ -1090,6 +1090,71 @@ wa_build_delete_path() { # <dir>
 
 # A script may run this file instead of sourcing it, which keeps every rule in one place and lets a
 # test drive the exact code a build runs.
+
+# ---- the store: ONE BUILD PER COMPILED-INPUT DIGEST (07/12) ---------------------------------------------
+#
+# Every other cache this node has is per TREE: a target dir named after the worktree, a component set under the
+# worktree's git dir. That is warm for a tree that is used twice and a guaranteed miss for a new one - and this
+# factory makes a new worktree for every change. MEASURED 07/12 on avell, a branch that changed two script files:
+# 211 s compiling the host and 140 s compiling thirteen components ("136 unit(s) compiled"), of a 476 s proof.
+#
+# So what a build PRODUCES is kept under what it was built FROM: the digest of the tree's compiled inputs
+# (scripts/lib/node-binaries.sh, wa_compiled_inputs_digest - the one definition a deploy and a release already
+# compare), the toolchain, and whatever else the caller says the bytes depend on. A tree with that key reads the
+# build instead of repeating it, whichever worktree, proof, health run or release made it first.
+#
+# FAIL CLOSED: a tree with an uncommitted or untracked compiled input has no key (HEAD's digest is not that tree),
+# and a caller with no key builds exactly as it did before. A store entry is complete or absent: it is written
+# beside its final name and renamed into place, and a reader only believes a directory that carries .complete.
+wa_build_store_root() { printf '%s/store' "$(wa_build_root)"; }
+
+# <tree> <kind> [what else the bytes depend on...] -> 24 hex. Returns 1, printing nothing, when the tree cannot be keyed.
+wa_build_store_key() {
+  local tree=${1:-} kind=${2:-} line path digest
+  [ -n "$tree" ] && [ -n "$kind" ] || return 1
+  shift 2
+  if ! command -v wa_compiled_inputs_digest >/dev/null 2>&1; then
+    . "$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/node-binaries.sh" 2>/dev/null || return 1
+  fi
+  git -C "$tree" rev-parse --verify -q 'HEAD^{commit}' >/dev/null 2>&1 || return 1
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    path=${line:3}; path=${path##* -> }; path=${path#\"}; path=${path%\"}
+    if wa_compiled_input "$path"; then return 1; fi
+  done < <(git -C "$tree" status --porcelain 2>/dev/null)
+  digest=$(wa_compiled_inputs_digest "$tree" HEAD 2>/dev/null) || return 1
+  [ -n "$digest" ] || return 1
+  printf '%s\n%s\n%s\n%s\n%s\n' 'wasm-agent-build-store/1' "$kind" "$digest" "$(rustc -V 2>/dev/null || echo no-rustc)" "$*" \
+    | wa_node_sha256_stdin | cut -c1-24
+}
+
+# <key> <kind> -> the directory of a COMPLETE entry (its bytes are under set/), or 1.
+wa_build_store_get() {
+  local dir
+  [ -n "${1:-}" ] && [ -n "${2:-}" ] || return 1
+  dir="$(wa_build_store_root)/$2/$1"
+  [ -f "$dir/.complete" ] && [ -d "$dir/set" ] || return 1
+  touch "$dir/.complete" 2>/dev/null || true
+  printf '%s' "$dir"
+}
+
+# <key> <kind> <source dir> [note] -> copy <source dir> into the store as set/. 0 when the entry is there afterwards
+# (written now, or by somebody else first). Keeps the newest WA_BUILD_STORE_KEEP entries of the kind (default 6).
+wa_build_store_put() {
+  local key=${1:-} kind=${2:-} source=${3:-} note=${4:-} root dir tmp old keep
+  [ -n "$key" ] && [ -n "$kind" ] && [ -d "$source" ] || return 1
+  root="$(wa_build_store_root)/$kind"; dir="$root/$key"
+  [ -f "$dir/.complete" ] && return 0
+  mkdir -p "$root" || return 1
+  tmp="$root/.tmp.$key.$$"; rm -rf "$tmp"; mkdir -p "$tmp" || return 1
+  if ! cp -a --reflink=auto "$source" "$tmp/set" 2>/dev/null && ! cp -a "$source" "$tmp/set" 2>/dev/null; then rm -rf "$tmp"; return 1; fi
+  printf 'key=%s\nkind=%s\nat=%s\nnote=%s\n' "$key" "$kind" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$note" > "$tmp/.complete" || { rm -rf "$tmp"; return 1; }
+  if ! mv -T "$tmp" "$dir" 2>/dev/null; then rm -rf "$tmp"; [ -f "$dir/.complete" ]; return; fi
+  keep=${WA_BUILD_STORE_KEEP:-6}; case "$keep" in ''|*[!0-9]*) keep=6 ;; esac
+  ls -1dt "$root"/*/ 2>/dev/null | tail -n +"$((keep + 1))" | while IFS= read -r old; do rm -rf "${old%/}"; done
+  return 0
+}
+
 if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
   case "${1:-}" in
     target) shift; wa_build_target "$1" ;;
