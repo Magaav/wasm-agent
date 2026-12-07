@@ -479,12 +479,19 @@ end
 -- One record, one writer: scripts/main-health.sh writes <missions>/main-health.json and the git dir holds no second
 -- verdict since 02/12, so a `health.json` left there is a stale file about an old commit. Same order as
 -- wa_health_record_path (scripts/lib/main-red-attribution.sh).
+-- lua/core/land.lua owns the path and the reading of it (07/12, law 17: `wa factory`, `wa factory release` and
+-- `wa release cut` ask one reader). This name stays for the callers and rows that already use it.
 function M.health_record_path()
-  local explicit = host.getenv("WA_MAIN_HEALTH")
-  if explicit and explicit ~= "" then return explicit end
-  local root = host.getenv("WA_MISSIONS_ROOT")
-  if not root or root == "" then root = (host.getenv("HOME") or "") .. "/Work/missions" end
-  return root .. "/main-health.json"
+  local ok, land = pcall(dofile, "lua/core/land.lua")
+  if ok and type(land) == "table" and land.health_record_path then return land.health_record_path() end
+  return (host.getenv("HOME") or "") .. "/Work/missions/main-health.json"
+end
+
+-- The record itself, decoded, or nil. The factory's own seam: a row replaces this one function.
+function M.health_record()
+  local ok, land = pcall(dofile, "lua/core/land.lua")
+  if ok and type(land) == "table" and land.health_record then return land.health_record() end
+  return nil
 end
 
 function M.health_stuck(repo, now)

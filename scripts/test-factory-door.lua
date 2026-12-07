@@ -24,7 +24,6 @@ end
 local function has(text, needle) return tostring(text):find(needle, 1, true) ~= nil end
 
 local SHA, MAIN = ("a"):rep(40), ("b"):rep(40)
-local WORKTREES = "worktree /repo\nHEAD x\nbranch refs/heads/main\n\nworktree /wt\nHEAD y\nbranch refs/heads/change/x\n"
 
 -- What the world answers unless a case says otherwise: a branch with one commit main lacks, in its own worktree,
 -- nothing in the lane, no proof, nothing running, no release, a node that is up, a session the lane knows.
@@ -34,7 +33,7 @@ local BASE = {
   { "refs/heads/change/none^{commit}", 1 },
   { "rev-parse origin/main", 0, MAIN },
   { "merge-base --is-ancestor", 1 },
-  { "worktree list --porcelain", 0, WORKTREES },
+  { "worktree list --porcelain", 0, "/wt" },
   { "status --porcelain", 0, "0" },
   { "queue.mjs' status --json", 0, "[]" },
   { "lane-owner.mjs' whoami", 0, json.encode({ session = "sess-1", who = "top-level session" }) },
@@ -58,6 +57,14 @@ local function world(rules, files)
     read = function(path) return files[path] end,
     list = function(dir) return files["ls:" .. dir] or {} end,
     health_record_path = function() return "/health.json" end,
+    -- THE VERDICT IS THE RECORD'S (lua/core/health_record.lua): the factory's seam, replaced here by the fixture's
+    -- /health.json, so the door never reads a file of its own.
+    health_record = function()
+      local text = files["/health.json"]
+      if not text then return nil end
+      local ok, value = pcall(json.decode, text)
+      return ok and value or nil
+    end,
   }
   F.run = function(command)
     ran[#ran + 1] = command
@@ -204,7 +211,7 @@ do
   a = door.land(F, { branch = "change/x" })
   shaped(a, "land/start, session unknown")
   check(a.state == "session unknown" and a.code == 1 and not did(ran, "setsid"), "a proof nobody owns is not started (prove refuses it: owner_required)")
-  F, ran = world({ { "worktree list --porcelain", 0, "worktree /repo\nHEAD x\nbranch refs/heads/main\n" } })
+  F, ran = world({ { "worktree list --porcelain", 0, "" } })
   a = door.land(F, { branch = "change/x" })
   check(a.state == "no worktree" and a.code == 1 and not did(ran, "setsid"), "a branch no worktree holds is not proved")
   F, ran = world({ { "status --porcelain", 0, "3" } })
@@ -226,6 +233,18 @@ local function with(journal, extra)
   local files = { ["ls:/data/land"] = CUT["ls:/data/land"], ["/data/land/release-2/journal.json"] = json.encode(journal) }
   for key, value in pairs(extra or {}) do files[key] = value end
   return files
+end
+do
+  -- The door asks the factory's seam (F.health_record), so `wa factory release` and `wa release cut` cannot disagree
+  -- about one commit's verdict (07/12: they did, and a cut was refused for a commit the record judged green).
+  local asked = 0
+  local F = world({}, { ["/health.json"] = json.encode({ sha = MAIN, verdict = "red", at = "t", failed = { { name = "scripts/test-x.lua" } }, log = "/l" }) })
+  local real = F.health_record
+  F.health_record = function() asked = asked + 1; return real() end
+  local a = door.release(F, {})
+  shaped(a, "release/red through the seam")
+  check(a.state == "main is red", "a red record is the door's answer: " .. a.state)
+  check(asked > 0, "and the door read it through the factory's health_record seam")
 end
 do
   local F, ran = world({ { "wa_deploy_proven", 0 } }, with({ base = MAIN, run = "release-2", publish = { state = "published", tag = "node-bbbbbbbbbbbb" } }))

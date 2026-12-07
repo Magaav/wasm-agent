@@ -108,14 +108,15 @@ end
 
 -- ---------------------------------------------------------------------------------------------- wa factory land
 
+-- THE BRANCH'S OWN TREE, ASKED AS ONE LINE (measured 07/12, the door's first real use: 433 worktrees on this
+-- machine, 63 KB of `git worktree list --porcelain`, and the host hands a command at most 24 KB of stdout - so the
+-- entry the door was looking for was never in the answer it read, and `wa factory land change/verdict-has-one-owner`
+-- said "no worktree" about a branch that had one). The shell does the search, the door reads one path.
 local function worktree_of(F, repo, branch)
-  local _, out = sh(F, "git -C " .. q(repo) .. " worktree list --porcelain")
-  local dir
-  for line in (out .. "\n"):gmatch("([^\n]*)\n") do
-    local path = line:match("^worktree (.+)$")
-    if path then dir = path end
-    if line == "branch refs/heads/" .. branch then return dir end
-  end
+  local _, path = sh(F, "git -C " .. q(repo) .. " worktree list --porcelain | awk -v b=" .. q("refs/heads/" .. tostring(branch))
+    .. " '/^worktree /{w=substr($0,10)} $0==\"branch \" b {print w; exit}'")
+  path = trim(path)
+  if path ~= "" and not path:find("\n") then return path end
   return nil
 end
 
@@ -335,7 +336,7 @@ function M.release(F, opts)
   end
 
   -- No release and no cut: has health judged this commit? (scripts/main-health.sh writes the one record.)
-  local record = decode(F.read(F.health_record_path())) or {}
+  local record = (F.health_record and F.health_record()) or decode(F.read(F.health_record_path())) or {}
   if record.sha == sha and record.verdict == "green" then
     facts[#facts + 1] = "factory health judged " .. short(sha) .. " green at " .. tostring(record.at)
     local ccode, cout, cerr = sh(F, "wa release cut --commit " .. sha, repo)
