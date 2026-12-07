@@ -136,7 +136,13 @@ pub(crate) fn admit(request:&Value) -> Result<PathBuf> {
     let active_file=sentinel_dir().join("protocol-effect.json");
     if active_file.exists() {
         let active:Value=serde_json::from_slice(&std::fs::read(&active_file)?)?;
-        if !reservation_released(&active)? {bail!("prior_protocol_effect_unsettled:{}; reconcile, never replay",active["id"]);}
+        if !reservation_released(&active)? {
+            // BEFORE the refusal: an effect whose own installer REFUSED has no unknown outcome, so it settles
+            // itself and releases its reservation (settle_refused says why this is not a replay).
+            settle_refused(&active)?;
+            let now:Value=serde_json::from_slice(&std::fs::read(&active_file)?)?;
+            if !reservation_released(&now)? {bail!("prior_protocol_effect_unsettled:{}; reconcile, never replay",now["id"]);}
+        }
     }
     let lock=std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join("effect.lock"))?;
     lock.lock()?;
@@ -165,6 +171,41 @@ fn same_effect(active:&Value,effect:&Value)->bool {
     active==effect
 }
 
+/// A REFUSED INSTALLER MUST NOT BOLT THE DOOR (06/12, measured): a deploy refused with
+/// `refused(target_not_proven)` left the reservation `admitted`, and every later deploy was refused for thirteen
+/// hours until an operator deleted the record by hand. The outcome was never unknown: the installer's own result
+/// says it exited before touching the install.
+///
+/// Evidence read, never assumed: `result.json` with `ok:false`, an EMPTY `node_sha256` (nothing was installed) and
+/// a detail starting `refused(`. Any other failure keeps the reservation and its refusal, because a half-installed
+/// node is exactly the unknown this guard exists for. No installer is replayed and no return cursor is reset.
+pub(crate) fn settle_refused(active:&Value)->Result<bool> {
+    if active["phase"].as_str()!=Some("admitted") {return Ok(false);}
+    let id=active["id"].as_str().context("settle_refused_id_missing")?;
+    let dir=sentinel_dir().join("deploy-protocol").join(id);
+    let effect:Value=serde_json::from_slice(&std::fs::read(dir.join("effect.json"))?)?;
+    if !same_effect(active,&effect) {return Ok(false);}
+    let result:Value=match std::fs::read(dir.join("result.json")) {Ok(raw)=>serde_json::from_slice(&raw)?,Err(_)=>return Ok(false)};
+    let detail=result["detail"].as_str().unwrap_or("").to_owned();
+    let installed=result["node_sha256"].as_str().unwrap_or("");
+    let refused=result["ok"].as_bool()==Some(false) && installed.is_empty() && detail.starts_with("refused(");
+    if !refused {return Ok(false);}
+    let evidence=dir.join(format!("refused-evidence-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
+    std::fs::create_dir_all(&evidence)?;
+    for name in ["intent.json","binding.json","ack.json","effect.json","state.json","result.json"] {
+        let file=dir.join(name);if file.exists(){std::fs::copy(&file,evidence.join(name))?;}
+    }
+    std::fs::copy(sentinel_dir().join("protocol-effect.json"),evidence.join("reservation.json"))?;
+    let receipt=json!({"ok":true,"id":id,"effect":effect,"reason":"the installer refused before installing",
+        "at":now_epoch(),"failure_class":"refused_preinstall","installation_occurred":false,
+        "effect_replayed":false,"reservation_released":true,"detail":detail,"evidence":evidence});
+    wa_operation::atomic_json(&dir.join("preinstall-retirement.json"),&receipt)?;
+    let mut settled=active.clone();
+    settled["phase"]=json!("aborted_preinstall");settled["retired_at"]=json!(now_epoch());
+    wa_operation::atomic_json(&sentinel_dir().join("protocol-effect.json"),&settled)?;
+    audit("protocol-effect-refused-settled",id,&detail);
+    Ok(true)
+}
 pub(crate) fn reservation_released(active:&Value)->Result<bool> {
     if active["phase"]=="verified" {return Ok(true);}
     if active["phase"]!="aborted_preinstall" {return Ok(false);}
