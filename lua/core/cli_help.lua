@@ -39,12 +39,21 @@ M.ACTING = {
     "usage: wa land --ready | --branches a,b [--dry-run] [--no-deploy]   the landing pipeline, as one machine",
     "       wa land --resume | status [--run <id>] | ready <branch> <sha>   continue, read, or record a READY line",
     "  it merges, gates, pushes, moves main, publishes, deploys and publishes the public channel" } },
-  { verb = "factory", lines = {
-    "usage: wa factory status [--json] [--repo <checkout>]   the five lanes on one screen",
-    "  ship | deploy | release | update | install: each number against its target, what runs, what is stuck",
-    "       wa factory health [--repo <checkout>]   the full suite on the newest main, beside the train;",
-    "  a row a landing turned red is confirmed alone, bisected, and that landing reverted through the queue",
-    "       wa factory measure [--repo <checkout>]   time a fresh install and an update from the public channel",
+  -- THE FACTORY'S VERBS, ONCE (Victor 07/12: "make --help work. wa factory should work flawlessly"). MEASURED:
+  -- `wa factory land --help` answered the usage of status/health/measure with exit 0 - a question about a verb
+  -- that does not exist, answered as if it did - and `wa factory status --help` answered for all three. Each
+  -- sub-verb carries its own lines here, the whole-verb answer is DERIVED from them below (so the two cannot
+  -- drift), and lua/core/factory.lua refuses an unknown verb with the words this file builds (M.no_such_sub).
+  { verb = "factory", subs = {
+    { name = "status", lines = {
+      "usage: wa factory status [--json] [--repo <checkout>]   the five lanes on one screen",
+      "  ship | deploy | release | update | install: each number against its target, what runs, what is stuck" } },
+    { name = "health", lines = {
+      "usage: wa factory health [--repo <checkout>]   the full suite on the newest main, beside the train;",
+      "  a row a landing turned red is confirmed alone, bisected, and that landing reverted through the queue" } },
+    { name = "measure", lines = {
+      "usage: wa factory measure [--repo <checkout>]   time a fresh install and an update from the public channel" } },
+  }, valued = { ["--repo"] = true }, tail = {
     "       wa release cut --commit <sha>            the one release path: cut a release of a commit health judged green" } },
   { verb = "release", lines = {
     "usage: wa release cut [--commit <sha>] [--dry-run] [--in-lane] [--run <id>] [--resume] [--until <step>] [--no-deploy] [--signer local|<node>]",
@@ -125,8 +134,39 @@ M.DELEGATES = {
 -- text, which is the background for their acting form.
 M.OWNS_HELP = { release = true }
 
+-- A verb with sub-verbs answers for all of them with the sub-verbs' own lines, in order: the first keeps its
+-- "usage:", the others stand under it (the same six columns, as spaces), then the verb's tail. Derived, so the
+-- whole-verb answer and a sub-verb's answer are one text.
+for _, entry in ipairs(M.ACTING) do
+  if entry.subs then
+    entry.lines = {}
+    for index, sub in ipairs(entry.subs) do
+      for row, line in ipairs(sub.lines) do
+        if row == 1 and index > 1 then line = (line:gsub("^usage:", "      ")) end
+        entry.lines[#entry.lines + 1] = line
+      end
+    end
+    for _, line in ipairs(entry.tail or {}) do entry.lines[#entry.lines + 1] = line end
+  end
+end
+
 local by_verb = {}
 for _, entry in ipairs(M.ACTING) do by_verb[entry.verb] = entry end
+
+-- The sub-verbs of a verb, by name, in the order they are listed: {} for a verb that has none.
+function M.subs(verb)
+  local names = {}
+  local entry = by_verb[tostring(verb or "")]
+  for _, sub in ipairs(entry and entry.subs or {}) do names[#names + 1] = sub.name end
+  return names
+end
+
+-- The refusal for a sub-verb that does not exist: it is named, and the ones that do exist are listed. One
+-- sentence, built here, so the help path and the verb's own dispatch say the same thing.
+function M.no_such_sub(verb, sub)
+  return "wa " .. tostring(verb) .. ": no such verb '" .. tostring(sub) .. "' - the verbs are: "
+    .. table.concat(M.subs(verb), " | ") .. " (wa " .. tostring(verb) .. " --help)"
+end
 
 -- Is this a question? <args> -> true when args[1] is a verb that ACTS and a --help/-h is asked of it, unless the
 -- verb answers that flag itself for this shape of arguments.
@@ -145,11 +185,38 @@ function M.asked(args)
   return true
 end
 
--- The lines that answer for args[1], joined the way print() prints them.
-function M.text(args)
+-- The lines that answer for args[1], joined the way print() prints them, and the exit status of the answer.
+-- A verb with sub-verbs answers for the ONE that was asked about (the first argument that is not a flag); with
+-- none named it answers for all of them; a sub-verb it does not have is refused by name, status 2.
+function M.answer(args)
   local entry = by_verb[tostring((args or {})[1] or "")]
   if entry == nil then return nil end
-  return table.concat(entry.lines, "\n")
+  if entry.subs then
+    local asked
+    -- A flag's VALUE is not a verb: `wa factory --repo <dir> --help` asks about the factory, not about <dir>.
+    local index = 2
+    while index <= #args do
+      local arg = tostring(args[index] or "")
+      if entry.valued and entry.valued[arg] then index = index + 1
+      elseif arg:sub(1, 1) ~= "-" then asked = arg break end
+      index = index + 1
+    end
+    if asked then
+      for _, sub in ipairs(entry.subs) do
+        if sub.name == asked then return table.concat(sub.lines, "\n"), 0 end
+      end
+      return M.no_such_sub(entry.verb, asked), 2
+    end
+  end
+  return table.concat(entry.lines, "\n"), 0
+end
+
+-- The answer's TEXT alone - one value, as it always was, so `print(help.text(args))` prints the lines and
+-- nothing after them (scripts/lib/cli-help-verbs.lua does exactly that; a second return value put a tab and the
+-- status on the last line of every verb's help, which the cli-help row caught, 07/12).
+function M.text(args)
+  local text = M.answer(args)
+  return text
 end
 
 function M.verbs()

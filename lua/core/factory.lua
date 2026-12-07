@@ -549,7 +549,9 @@ function M.cli(args)
     return M.health(repo)
   end
   if verb ~= "status" then
-    io.stderr:write("usage: wa factory status [--json] [--repo <checkout>] | wa factory health|measure [--repo <checkout>]\n")
+    -- THE SAME REFUSAL `wa factory <verb> --help` GIVES (lua/core/cli_help.lua owns the factory's verbs and their
+    -- words): the verb is named, the verbs that exist are listed, and the exit is 2 - with or without the flag.
+    io.stderr:write(dofile("lua/core/cli_help.lua").no_such_sub("factory", verb) .. "\n")
     return 2
   end
   local opts, as_json = {}, false
