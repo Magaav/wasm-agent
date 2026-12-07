@@ -579,6 +579,7 @@ M.admin = {
     limit = { type = "integer", minimum = 1, maximum = 2000 } }, { "path" }),
   schema("write", "Create or overwrite a text file. In a required session workspace, writes are limited to the worktree and its session scratch root; a refusal lists both in allowed_writes. node=<peer> answers from that peer, and the result names the node the bytes landed on.", {
     path = { type = "string" }, content = { type = "string" },
+    truncate = { type = "boolean", description = "Say that dropping bytes this session never read is intended. A body that is a page of the file it overwrites (or that page with your own changes inside it) is refused by name - write_of_partial_read_page - unless this is true." },
     node = { type = "string", description = "Peer name or node_id (from nodes): that node's file instead of this one's." } }, { "path", "content" }),
   schema("edit", "Replace text in one file, using exactly one form. `edits` (old_text/new_text) quotes bytes that must occur exactly once; a miss returns the nearest region. An anchor that lies outside every byte range this session read from that file is refused by name (`edit_anchor_outside_read_page`): read the page that holds it. `range_edits` copies a read `selection` unchanged with replacement_lines (optional start_line/end_line inside its edit_lines), for text you cannot quote; shell output does not provide an edit receipt. All ranges apply atomically; check the echo of what each replaced. node=<peer> answers from that peer.", {
     path = { type = "string" },
@@ -2749,7 +2750,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     end
     -- What this session was shown of the file gates a whole-file write as it gates an edit (23/11:
     -- a page written back over the file it was cut from destroyed 281 424 bytes and answered ok:true).
-    local partial = file_tools.write_page_problem(ctx and ctx.session_id, path, before, args.content or "")
+    local partial = file_tools.write_page_problem(ctx and ctx.session_id, path, before, args.content or "", args.truncate == true)
     if partial then return on_this_node(partial) end
     local verified
     local ok = host.write_file and host.write_file(path, args.content or "")

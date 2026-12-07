@@ -152,7 +152,7 @@ runs on the client too, while `bash` runs on this node.
 | `bash` | `command` `cwd?` `stdin?` `timeout_seconds?` | Run a shell command on this machine |
 | `operation` | `action` `command?` `cwd?` `id?` `limit?` `offset?` `scope?` `stdin?` `stream?` `timeout_seconds?` `wait_for?` `wait_ms?` | Run or collect a supervised long command |
 | `read` | `path` `column?` `limit?` `node?` `offset?` `version?` | Read a file (text or image), paged |
-| `write` | `content` `path` `node?` | Create or overwrite a file |
+| `write` | `content` `path` `node?` `truncate?` | Create or overwrite a file |
 | `edit` | `path` `edits?` `node?` `range_edits?` | Replace a versioned range returned by read |
 | `ls` | `node?` `path?` | List a directory |
 | `grep` | `pattern` `context?` `extensions?` `ignore_case?` `limit?` `max_depth?` `node?` `path?` | Find lines matching literal text |
