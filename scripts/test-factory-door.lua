@@ -193,6 +193,28 @@ do
   check(a.next == "wa factory land change/x --again", "the next command restarts it on purpose")
 end
 do
+  -- THE TIP MOVED UNDER A RUNNING PROOF (07/12): the prover merged origin/main into the branch, so the commit the door
+  -- reads now (aaaa...) has no pid file of its own - the proof began at bbbb... The branch's record says it is running.
+  local moved = { ["/data/factory/prove-branch-change-x.pid"] = "4343 940 bbbbbbbbbbbb /data/factory/prove-bbbbbbbbbbbb.log\n" }
+  local F, ran = world({ { "kill -0 4343", 0 }, { "tail -n 1", 0, "row 3 of 84" } }, moved)
+  local a = door.land(F, { branch = "change/x" })
+  shaped(a, "land/proving, tip moved")
+  check(a.state == "proving" and a.code == 0, "a proof running for the BRANCH is proving, whatever the tip is now: " .. a.state)
+  check(not did(ran, "setsid"), "and a second proof of the same branch is NOT started beside it")
+  local said = table.concat(a.facts, "\n")
+  check(has(said, "for 60 s") and has(said, "bbbbbbbbbbbb") and has(said, "aaaaaaaaaaaa") and has(said, "row 3 of 84"),
+    "with how long, the tip it began at, the tip now and its last line")
+  check(did(ran, "tail -n 1 '/data/factory/prove-bbbbbbbbbbbb.log'"), "read from the log of the proof that IS running")
+  -- A branch record whose prover is gone decides nothing: the commit is unproved and is proved.
+  F, ran = world({}, moved)
+  a = door.land(F, { branch = "change/x" })
+  check(a.state == "proving" and did(ran, "setsid"), "a dead prover's branch record does not hold a new proof back: " .. a.state)
+  -- --again is a proof on purpose, beside whatever runs.
+  F, ran = world({ { "kill -0 4343", 0 } }, moved)
+  a = door.land(F, { branch = "change/x", again = true })
+  check(a.state == "proving" and did(ran, "setsid"), "--again still starts one on purpose")
+end
+do
   local F, ran = world({ { "list-units 'wa-release-cut-", 0, "wa-release-cut-1796652347.service" } })
   local a = door.land(F, { branch = "change/x" })
   shaped(a, "land/cut running")
@@ -207,6 +229,8 @@ do
   check(started and has(started, "landing-queue.mjs") and has(started, "prove --branch") and has(started, "/wt") and has(started, "sess-1"),
     "detached, in the branch's own worktree, owned by the asking session")
   check(has(started, "/data/factory/prove-aaaaaaaaaaaa.log"), "with its own log")
+  check(has(started, "/data/factory/prove-branch-change-x.pid") and has(started, " aaaaaaaaaaaa /data/factory/prove-aaaaaaaaaaaa.log"),
+    "and it leaves the BRANCH's own record: pid, start, the tip it began at and that log")
   F, ran = world({ { "lane-owner.mjs' whoami", 0, json.encode({ session_why = "operation op-1 names no session" }) } })
   a = door.land(F, { branch = "change/x" })
   shaped(a, "land/start, session unknown")
