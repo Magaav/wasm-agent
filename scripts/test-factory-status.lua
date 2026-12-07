@@ -120,6 +120,23 @@ do
   check(s and s:find('no verdict for cccccccccccc', 1, true) and s:find('no health run is alive', 1, true), 'an hour-old tip with no verdict and no run is STUCK: ' .. tostring(s))
   age = 60
   check(factory.health_stuck('/repo', NOW) == nil, 'a tip landed a minute ago is not stuck yet')
+  -- 07/12: the verdict is read from the record health writes, never from a file left in the git dir. Measured: the
+  -- tip was judged green in main-health.json while .git/wa-factory/health.json still named a commit of 02/12, and
+  -- the screen said STUCK for 8.5 h.
+  age = 3600
+  local record = factory.health_record_path()
+  check(record:sub(-17) == '/main-health.json' and not record:find('wa-factory', 1, true), 'the record is the one health writes: ' .. record)
+  factory.read = function(p)
+    if p == record then return '{"sha": "' .. ('c'):rep(40) .. '", "verdict": "green"}' end
+    if p:find('wa-factory/health.json', 1, true) then return '{"sha":"bbbb"}' end
+  end
+  check(factory.health_stuck('/repo', NOW) == nil, 'a tip the record judged is not STUCK, whatever a stale file in the git dir says')
+  factory.read = function(p)
+    if p == record then return '{"sha": "bbbb"}' end
+    if p:find('wa-factory/health.json', 1, true) then return '{"sha":"' .. ('c'):rep(40) .. '"}' end
+  end
+  s = factory.health_stuck('/repo', NOW)
+  check(s and s:find('no verdict for cccccccccccc', 1, true), 'and a stale git-dir file never hides a tip the record has not judged: ' .. tostring(s))
   factory.read, factory.run = read, run
   local before = report.health
   report.stuck = 'no verdict for cccccccccccc, landed 1 h ago, and no health run is alive (wa factory health)'

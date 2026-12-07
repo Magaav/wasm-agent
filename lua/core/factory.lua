@@ -444,7 +444,8 @@ end
 -- this is the by-hand door. It answers at once and names the log.
 -- STUCK (Fable 30/11): health has no verdict for the tip and nothing is going to give one. Either health said so
 -- itself (<items>/health.stuck: two measurements judged nothing), or the tip is older than WA_HEALTH_STUCK_MIN
--- (30) minutes, has no verdict in health.json, and no health run is alive. nil when health is fine or working.
+-- (30) minutes, has no verdict in the record health writes (main-health.json), and no health run is alive. nil when
+-- health is fine or working.
 -- THE LAST GREEN (Fable 30/11): "health: last green <sha>, N landings behind, verdict age". Read from health.log's own
 -- verdict lines ("<sha12> green..." at an ISO time) and the phases of the latest verdict (health.phases).
 function M.last_green(log_text)
@@ -474,6 +475,18 @@ function M.health_green(repo, now)
   return g
 end
 
+-- THE RECORD HEALTH WRITES (07/12; measured: `wa factory` said STUCK for 8.5 h over a tip health had judged green).
+-- One record, one writer: scripts/main-health.sh writes <missions>/main-health.json and the git dir holds no second
+-- verdict since 02/12, so a `health.json` left there is a stale file about an old commit. Same order as
+-- wa_health_record_path (scripts/lib/main-red-attribution.sh).
+function M.health_record_path()
+  local explicit = host.getenv("WA_MAIN_HEALTH")
+  if explicit and explicit ~= "" then return explicit end
+  local root = host.getenv("WA_MISSIONS_ROOT")
+  if not root or root == "" then root = (host.getenv("HOME") or "") .. "/Work/missions" end
+  return root .. "/main-health.json"
+end
+
 function M.health_stuck(repo, now)
   local items = repo .. "/.git/wa-factory/"
   local s = M.read(items .. "health.stuck")
@@ -485,7 +498,7 @@ function M.health_stuck(repo, now)
   if not (tip and tip.code == 0) then return nil end
   local sha, ct = (tip.stdout or ""):match("^(%x+) (%d+)")
   if not sha then return nil end
-  local judged = (M.read(items .. "health.json") or ""):match('"sha"%s*:%s*"(%x+)"')
+  local judged = (M.read(M.health_record_path()) or ""):match('"sha"%s*:%s*"(%x+)"')
   if judged == sha then return nil end
   local limit = (tonumber(os.getenv("WA_HEALTH_STUCK_MIN") or "") or 30) * 60
   if now - tonumber(ct) < limit then return nil end
