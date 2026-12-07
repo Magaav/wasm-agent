@@ -188,7 +188,7 @@ end
 -- The lines that answer for args[1], joined the way print() prints them, and the exit status of the answer.
 -- A verb with sub-verbs answers for the ONE that was asked about (the first argument that is not a flag); with
 -- none named it answers for all of them; a sub-verb it does not have is refused by name, status 2.
-function M.text(args)
+function M.answer(args)
   local entry = by_verb[tostring((args or {})[1] or "")]
   if entry == nil then return nil end
   if entry.subs then
@@ -209,6 +209,14 @@ function M.text(args)
     end
   end
   return table.concat(entry.lines, "\n"), 0
+end
+
+-- The answer's TEXT alone - one value, as it always was, so `print(help.text(args))` prints the lines and
+-- nothing after them (scripts/lib/cli-help-verbs.lua does exactly that; a second return value put a tab and the
+-- status on the last line of every verb's help, which the cli-help row caught, 07/12).
+function M.text(args)
+  local text = M.answer(args)
+  return text
 end
 
 function M.verbs()

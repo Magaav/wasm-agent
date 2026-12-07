@@ -28,16 +28,16 @@ local WHOLE = table.concat({
 }, "\n")
 for _, args in ipairs({ { "factory", "--help" }, { "factory", "-h" } }) do
   check(cli_help.asked(args), "wa " .. table.concat(args, " ") .. " is a question")
-  local text, code = cli_help.text(args)
+  local text, code = cli_help.answer(args)
   check(text == WHOLE, "wa " .. table.concat(args, " ") .. " answers for every verb, byte for byte as before")
   check(code == 0, "and exits 0")
 end
 
 -- A FLAG'S VALUE IS NOT A VERB: a checkout named before the flag is not asked about.
 do
-  local text, code = cli_help.text({ "factory", "--repo", "/some/checkout", "--help" })
+  local text, code = cli_help.answer({ "factory", "--repo", "/some/checkout", "--help" })
   check(text == WHOLE and code == 0, "wa factory --repo <dir> --help answers for the factory: " .. tostring(text):sub(1, 60))
-  local one = cli_help.text({ "factory", "--repo", "/some/checkout", "health", "--help" })
+  local one = cli_help.answer({ "factory", "--repo", "/some/checkout", "health", "--help" })
   check(tostring(one):find("^usage: wa factory health") ~= nil, "and a verb named after it is still the one asked about")
 end
 
@@ -46,7 +46,7 @@ local others = { status = { "factory health", "factory measure" }, health = { "f
   measure = { "factory status", "factory health" } }
 for _, name in ipairs({ "status", "health", "measure" }) do
   for _, args in ipairs({ { "factory", name, "--help" }, { "factory", "--help", name }, { "factory", name, "--repo", "-h" } }) do
-    local text, code = cli_help.text(args)
+    local text, code = cli_help.answer(args)
     local label = "wa " .. table.concat(args, " ")
     check(cli_help.asked(args), label .. " is a question")
     check(tostring(text):find("^usage: wa factory " .. name) ~= nil, label .. " starts with that verb's usage: " .. tostring(text):sub(1, 60))
@@ -60,7 +60,7 @@ check(table.concat(cli_help.subs("factory"), " ") == "status health measure", "t
 
 -- A VERB THAT DOES NOT EXIST IS REFUSED BY NAME, with the flag and without it, by the same sentence.
 for _, verb in ipairs({ "land", "release", "deploy", "bogus" }) do
-  local text, code = cli_help.text({ "factory", verb, "--help" })
+  local text, code = cli_help.answer({ "factory", verb, "--help" })
   check(code == 2, "wa factory " .. verb .. " --help exits 2, not 0: " .. tostring(code))
   check(has(text, "no such verb '" .. verb .. "'"), "and names the verb it refused: " .. tostring(text))
   check(has(text, "status | health | measure"), "and lists the verbs that exist")
@@ -84,7 +84,7 @@ end
 
 -- A VERB WITHOUT SUB-VERBS IS UNCHANGED: its lines, status 0.
 do
-  local text, code = cli_help.text({ "clean", "--help" })
+  local text, code = cli_help.answer({ "clean", "--help" })
   check(tostring(text):find("^usage: wa clean") ~= nil and code == 0, "a verb with no sub-verbs answers as it did")
 end
 
