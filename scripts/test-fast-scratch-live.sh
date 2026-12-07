@@ -9,7 +9,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/scratch-home.sh"
 checks=0; failed=0
-ok() { checks=$((checks + 1)); if [ "$1" = 1 ]; then printf '  ok   %s\n' "$2"; else failed=$((failed + 1)); printf '  FAIL %s%s\n' "$2" "$3"; fi; }
+ok() { checks=$((checks + 1)); if [ "$1" = 1 ]; then printf '  ok   %s\n' "$2"; else failed=$((failed + 1)); printf '  FAIL %s%s\n' "$2" "${3:-}"; fi; }
 
 root="$(wa_scratch_root wa-scratch-live)" || { echo "scratch-live: no scratch root"; exit 2; }
 W="$(mktemp -d "$root/wa-scratch-live-XXXXXX")" || exit 2
