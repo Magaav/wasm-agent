@@ -24,6 +24,8 @@ base=$(mktemp -d "$HOME/.wa-ledger-test.XXXXXX") || exit 1
 trap 'rm -rf "$work" "$base"' EXIT
 
 checks=0; failed=0
+# The fast path's ledger seam, by absolute path: this file changes into scratch trees below.
+ledger_lib="$(cd "$(dirname "$0")/../lib" && pwd)/fast-ledger.sh"
 # expect <HIT|MISS> <label> <tree> <row name> [ledger flags...] -- <command...>
 expect() {
   local want=$1 label=$2 tree=$3 name=$4; shift 4
@@ -101,5 +103,15 @@ if printf '%s
 ' "$said" | grep -q 'would RUN - git rev-parse HEAD answers differently'; then echo "ok   why: a row that must run is told which input moved"
 else failed=$((failed + 1)); echo "FAIL why: a row that must run is told which input moved: $("$L" why --tree "$G" --name headrow 2>&1 | head -1)"; fi
 
+# ON BY DEFAULT (06/12): a stored verdict is a pass already measured on exactly these inputs, so the ledger is
+# what the runner does and WA_LEDGER=0 is the way out. A default nobody asserts drifts back into a flag.
+checks=$((checks + 1))
+if ( unset WA_LEDGER; WA_LEDGER_TOOL=/bin/true; . "$ledger_lib" >/dev/null 2>&1; wa_ledger_on ); then
+  echo "ok   default: the ledger is ON when nothing is set"
+else failed=$((failed + 1)); echo "FAIL default: the ledger is OFF when nothing is set"; fi
+checks=$((checks + 1))
+if ( WA_LEDGER=0; WA_LEDGER_TOOL=/bin/true; . "$ledger_lib" >/dev/null 2>&1; wa_ledger_on ); then
+  failed=$((failed + 1)); echo "FAIL default: WA_LEDGER=0 does not turn the ledger off"
+else echo "ok   default: WA_LEDGER=0 turns the ledger off"; fi
 echo "ledger contract: $checks checks, $failed failed"
 [ "$failed" = 0 ]

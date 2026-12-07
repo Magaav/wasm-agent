@@ -7,7 +7,8 @@
 # it really read with `wa-ledger store`. One store for every worktree (<home>/.wasm-agent/ledger), so a verdict
 # made in a proof is a HIT on main.
 #
-# A KNOB, NOT A DEFAULT, while it is measured: unset or 0 is exactly the runner as it was.
+# IT IS THE DEFAULT (06/12, after the deliberate-break test: 11 rows broke, all 11 had RUN, 0 verdicts came
+# from the store). WA_LEDGER=0 is the way out, and it is exactly the runner as it was.
 #
 # WHAT IS NEVER TAKEN FROM THE LEDGER: a row that failed, a row that printed SKIP, a row that measures the machine
 # rather than the tree (check_alone), and every row when the recorder cannot be built here.
@@ -15,7 +16,8 @@
 # Sourced by scripts/fast.sh. Needs: ROOT, and - before wa_ledger_prepare - the binary the rows run and the run's
 # scratch directory.
 
-wa_ledger_on() { [ "${WA_LEDGER:-0}" = 1 ] && [ -n "${WA_LEDGER_TOOL:-}" ]; }
+# ON unless WA_LEDGER=0 says otherwise: a stored verdict is a pass already measured on exactly these inputs.
+wa_ledger_on() { [ "${WA_LEDGER:-1}" = 1 ] && [ -n "${WA_LEDGER_TOOL:-}" ]; }
 
 # THE ROWS THE RUN'S OWN CORRECTNESS RESTS ON ALWAYS RUN. The environment probe is read back by a check
 # (`fast-row-environment`: "the probe row passed without confirming the table it was given"), and a ledger line in
@@ -27,7 +29,7 @@ wa_ledger_never_lua() { # <script> -> 0 when this Lua row is never taken from th
 
 # Build the two instruments once per version of their sources, outside every tree, and export what the rows need.
 wa_ledger_prepare() { # <binary the rows run> <run scratch> [more ignored prefixes...]
-  [ "${WA_LEDGER:-0}" = 1 ] || return 0
+  [ "${WA_LEDGER:-1}" = 1 ] || return 0
   # A RUN INSIDE A ROW IS NOT A SECOND LEDGER (measured 06/12: prove-environment starts a fast path of its own, and
   # its rows were recorded against the outer run's scratch). The outer row is the unit; what it starts just runs.
   if [ -n "${WA_LEDGER_TOOL:-}" ] || [ -n "${WA_TRACE_FILE:-}" ]; then WA_LEDGER=0; export WA_LEDGER; return 0; fi
@@ -48,6 +50,8 @@ wa_ledger_prepare() { # <binary the rows run> <run scratch> [more ignored prefix
     fi
   fi
   export WA_LEDGER WA_LEDGER_TOOL="$dir/wa-ledger" WA_LEDGER_TRACER="$dir/watrace.so" WA_LEDGER_TREE="$ROOT"
+  # The journal is append-only and shared; the run's own slice starts at this line.
+  if [ -f "$WA_LEDGER_STORE/journal.tsv" ]; then wc -l < "$WA_LEDGER_STORE/journal.tsv" > "${FAST_WORK:-/dev/null}/ledger.start" 2>/dev/null || true; else printf 0 > "${FAST_WORK:-/dev/null}/ledger.start" 2>/dev/null || true; fi
   # What no path can say. The runner decides how a row is started, so a change to the runner is a change to
   # every row. The binary runs from a scratch path, so it is named by what it was BUILT FROM - and in two parts,
   # because it embeds the Lua tree and so every Lua edit is a new binary (measured 06/12: one module changed and
