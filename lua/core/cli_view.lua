@@ -3134,6 +3134,8 @@ function METHODS:codemode_start(event)
   self.code_done = nil
   self.code = codemode_block.new(event.arguments, self.now())
   self.code_rows = 0
+  -- The block belongs to THIS call: its result settles the model named here and no other (codemode_settle).
+  if self.pending then self.pending.code = self.code end
   if not self:transcript() then return end
   -- A code-mode block, not an ordinary topic: it is drawn expanded while it is the newest one and
   -- folds to the summary a newer block leaves it with.
@@ -3167,10 +3169,27 @@ end
 function METHODS:codemode_settle(event)
   local pending = self.pending
   local ms = pending and ((self.now() - pending.started) * 1000) or nil
-  local model = self.code or codemode_block.new(pending and pending.arguments or {}, self.now())
+  -- A RESULT SETTLES ITS OWN CALL, NEVER THE BLOCK BEFORE IT (Victor 07/12: a redrawn session showed the same
+  -- three call rows under every step, no script, and "(the script returned nothing)"). This used to be
+  -- `self.code or new(...)`: a result whose call was never drawn (a stored row replayed without its call) took
+  -- the LAST block's model, and codemode_sync then rewrote the three newest rows of the transcript - the
+  -- sentence above it - with that older block's calls. The model is the one this call opened; a block that has
+  -- already settled (`code_done`) is never settled twice.
+  local model = (pending and pending.code) or (self.code ~= self.code_done and self.code) or nil
+  local o = self:codemode_opts()
+  if not model then
+    model = codemode_block.new(pending and pending.arguments or {}, self.now())
+    self.code_rows = 0
+    if self:transcript() then
+      -- Its own block, opened now: the rows below are written, never rewritten over someone else's.
+      self:flow_end()
+      self:gap(1)
+      if host.transcript_block then pcall(host.transcript_block, true, true) end
+      for _, row in ipairs(codemode_block.rows(model, self.limit, o)) do self:write(row .. "\n") end
+    end
+  end
   codemode_block.finish(model, event.result, ms and (ms / 1000) or nil)
   self.code, self.code_done = model, model
-  local o = self:codemode_opts()
   if self:transcript() then
     self:codemode_sync()
     -- The copy icon on the block's first row (operator 17/11 "a copy icon on its top"): the script is
@@ -3855,18 +3874,74 @@ function METHODS:tail(session_id, opts)
   opts = opts or {}
   if type(session_id) ~= "string" or session_id == "" then return 0, "tail_requires_session" end
   local memory = dofile("lua/core/memory.lua")
-  local after = tonumber(self.last_seq) or 0
-  local rows = memory.session_messages(session_id, { after_seq = after, limit = tonumber(opts.limit) or 200 }) or {}
-  if #rows == 0 then return 0 end
-  local ok, problem = pcall(self.replay, self, rows, { rule = false, answer = true })
-  if not ok then return 0, tostring(problem) end
-  local newest = after
-  for _, row in ipairs(rows) do
-    local seq = tonumber(row.seq)
-    if seq and seq > newest then newest = seq end
+  local limit = math.max(1, math.floor(tonumber(opts.limit) or 200))
+  local drawn = 0
+  -- EVERY ROW AFTER THE CURSOR, OLDEST FIRST, A PAGE AT A TIME (Victor 07/12: "after many events it lost
+  -- track"). This asked for `after_seq` with a limit, and that reader answers the NEWEST `limit` rows after the
+  -- cursor (memory.session_messages: ORDER BY seq DESC LIMIT ?): a window that was behind by more than one page
+  -- drew the last page, moved its cursor to the end and never drew the rows in between - silently, while a
+  -- window that had kept up drew them all. `forward_after_seq` is the reader that walks forward from a cursor.
+  while true do
+    local after = tonumber(self.last_seq) or 0
+    local rows = memory.session_messages(session_id,
+      { after_seq = after, forward_after_seq = true, limit = limit }) or {}
+    if #rows == 0 then break end
+    local ok, problem = pcall(self.replay, self, rows, { rule = false, answer = true })
+    if not ok then return drawn, tostring(problem) end
+    local newest = after
+    for _, row in ipairs(rows) do
+      local seq = tonumber(row.seq)
+      if seq and seq > newest then newest = seq end
+    end
+    self:mark_drawn(newest)
+    drawn = drawn + #rows
+    -- A page that did not move the cursor would be read again forever; a short page is the end.
+    if newest <= after or #rows < limit then break end
   end
-  self:mark_drawn(newest)
-  return #rows
+  return drawn
+end
+
+-- WHAT A STORED SCRIPT ROW SAID, AS THE RESULT A LIVE BLOCK IS HANDED (Victor 07/12, "2 TUIs to same session
+-- never have the same information"). The ledger keeps the MODEL'S VIEW of a run (lua/core/tool_output.lua,
+-- M.project): the status line with each inner call's name and status, and the text the script answered. The
+-- block on screen is drawn from `{ ok, value, items, calls }` (lua/core/codemode_block.lua, M.finish), so a
+-- redraw reads the view back into that shape - through tool_output.parse_view, the one reader of it - and the
+-- same block draws a restart, a --continue, a node-run wake and a second window of the session.
+-- The ledger row is the ONLY source: no result file is opened, so two windows cannot disagree because one of
+-- them still had a file. What the row does not hold is not invented: a call's duration is absent, not zero.
+function M.stored_script_result(content)
+  -- The stateless handles the agent itself reads these modules through (lua/core/pure.lua): loaded once.
+  local pure = dofile("lua/core/pure.lua")
+  local read_ok, view = pcall(pure("lua/core/tool_output.lua").parse_view, content)
+  if not read_ok or type(view) ~= "table" then return nil end
+  local run_answer = pure("lua/core/run_answer.lua")
+  local result = { ok = view.ok ~= false, error = view.error, calls = {} }
+  if type(view.items) == "table" then result.items = view.items end
+  local returned = view.returned
+  if returned == nil then returned = view.value end
+  -- The sentence a silent script answers is the absence of a value, and the block says it in its own words.
+  if type(returned) == "string" and returned:sub(1, #run_answer.NOTHING) == run_answer.NOTHING then returned = nil end
+  if returned ~= nil then
+    local encoded_ok, encoded = pcall(json.encode, returned)
+    result.value = encoded_ok and encoded or tostring(returned)
+  end
+  local function add(name, status)
+    if type(name) ~= "string" or name == "" then return end
+    status = tonumber(status)
+    result.calls[#result.calls + 1] = { id = "stored-" .. (#result.calls + 1), name = name,
+      ok = not (status and status >= 400) }
+  end
+  for _, call in ipairs(type(view.calls) == "table" and view.calls or {}) do
+    if type(call) == "table" then add(call.name, call.status) end
+  end
+  -- A call with no evidence is named by the summary alone (`bash 200 · notes_append 200`).
+  if #result.calls == 0 and type(view.summary) == "string" then
+    for part in (view.summary .. " \194\183 "):gmatch("(.-) \194\183 ") do
+      local name, status = part:match("^(%S+) (%d+)")
+      add(name, status)
+    end
+  end
+  return result
 end
 
 function METHODS:replay(rows, opts)
@@ -3906,13 +3981,22 @@ function METHODS:replay(rows, opts)
       else self:line(PROMPT .. text); self:line("") end
     elseif role == "assistant" then
       if (row.reasoning or "") ~= "" then self:event({ type = "reasoning", text = text_of(row.reasoning) }) end
-      local calls = decode(row.tool_calls) or {}
+      -- THE LEDGER ANSWERS `tool_calls` DECODED (memory.session_messages hands back a table); a fixture or an
+      -- older reader hands the JSON text. Both are the same calls. Reading only the text drew NO stored call at
+      -- all: every redrawn step lost its script, and its result then settled the block before it (07/12).
+      local calls = (type(row.tool_calls) == "table" and row.tool_calls) or decode(row.tool_calls) or {}
       local content = tostring(row.content or "")
       if content ~= "" then
         -- THE TEXT, through the live answer path, whatever else the row carries: a live turn does not put a
         -- "Commentary" heading over the sentence it says beside a tool call, and a restart used to. `answered`
         -- is what a live turn calls when the reply arrives; a replay is a turn that arrived earlier.
-        self:answered(text_of(content))
+        -- A SENTENCE BESIDE A CALL IS COMMENTARY, AND IS DRAWN AS THE LIVE TURN DRAWS IT (Victor 07/12): the live
+        -- turn hands it to `commentary` / `step_phase`, which write it with no answer mark; through `answered`
+        -- a redrawn window put the answer's dot on every step's sentence, so the window that ran the turn and
+        -- the window that redrew it showed two different transcripts. The heading the 27/11 change removed is
+        -- gone from the commentary block itself (commentary_block), so this is the same drawing, not the old one.
+        if row.phase == "commentary" then self:event({ type = "commentary", text = text_of(content) })
+        else self:answered(text_of(content)) end
       end
       for _, call in ipairs(calls) do
         local fn = call["function"]
@@ -3924,7 +4008,15 @@ function METHODS:replay(rows, opts)
     elseif role == "tool" then
       local name = row.name or row.tool_name or (self.pending and self.pending.name) or "tool"
       local stored = decode(row.content)
-      self:event({ type = "tool_result", name = name, result = stored or { text = text_of(row.content) } })
+      local result = stored or { text = text_of(row.content) }
+      -- A SCRIPT'S STORED ROW IS THE MODEL'S VIEW OF IT, not the result object the live block was handed: a
+      -- header line (`status 200 · bash 200 · full_result <sha>`), the calls' evidence, then what the script
+      -- said. Handed to the block as it is, the block found no value in it and answered "(the script returned
+      -- nothing)" for a script that returned plenty. M.stored_script_result reads the view back.
+      if is_codemode(name, self.pending and self.pending.arguments) then
+        result = M.stored_script_result(text_of(row.content)) or result
+      end
+      self:event({ type = "tool_result", name = name, result = result })
     end
   end
   -- A stored set can end between a call and its result; the live view flushes the open block at a turn
