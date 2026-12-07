@@ -6672,8 +6672,12 @@ end
 -- cut a commit with no verdict. `--commit` names the commit, and two facts are checked before anything is built:
 --   1. it is on main: an ancestor of (or equal to) origin/main - a release never ships a commit main does not have;
 --   2. factory health judged it green - "the release lane runs only health-green code" is a check now, not a
---      convention. The verdict is the LAST `factory-health: <sha12> judged: ...` line in <git dir>/wa-factory/health.log
---      (scripts/factory-health.sh writes it), green when it says "0 blocking green"; that line is printed.
+--      convention. THE VERDICT HAS ONE OWNER (07/12): the record scripts/main-health.sh writes
+--      (<missions>/main-health.json, read by lua/core/health_record.lua), which is what `wa factory` and
+--      `wa factory release` already say. MEASURED 15:38Z: the record said `a376cbd97d8f ... green` while
+--      <git dir>/wa-factory/health.log - written by scripts/factory-health.sh AFTER a speed measurement, minutes
+--      later - had no line yet, so this check refused a cut the record allowed. The log is read only for a commit
+--      the record does not name (a migration matcher), and the verdict is printed either way.
 -- <repo> <wanted> [<health text>] -> true, {sha, verdict} | false, {error, observed, next}
 function M.release_commit_check(repo, wanted, health_text)
   wanted = trim(wanted)
@@ -6693,7 +6697,7 @@ function M.release_commit_check(repo, wanted, health_text)
       observed = sha:sub(1, 12) .. " is not on origin/main (" .. tostring(main and main:sub(1, 12) or "unresolved") .. ")",
       next = "land it first; a release ships only a commit main has" }
   end
-  if health_text == nil then health_text = M.health_log(repo) end
+  if health_text == nil then health_text = M.health_verdict_text(repo, sha) end
   local short, verdict = sha:sub(1, 12), M.health_verdict(health_text, sha:sub(1, 12))
   if not verdict then
     return false, { error = "release_commit_not_judged", observed = "factory health has no verdict for " .. short,
@@ -6722,6 +6726,87 @@ end
 -- gate's evidence, by name, with the tree it compared.
 
 -- <repo> -> the text of factory health's log (<git common dir>/wa-factory/health.log), or "" when there is none.
+-- WHAT DID FACTORY HEALTH JUDGE THIS COMMIT? One question, one reader (Victor 07/12, law 17).
+--
+-- MEASURED 07/12 15:38Z, with a release waiting: `wa release cut --commit a376cbd97` refused with
+-- `release_commit_not_judged: factory health has no verdict for a376cbd97d8f` while the record factory health had
+-- just written said `a376cbd97d8f1cc7ad965213e9eed24ef874747a green`. Two places answered one question:
+--   * scripts/main-health.sh writes <missions>/main-health.json at the end of the SUITE (sha, verdict, seconds, failed);
+--   * scripts/factory-health.sh appends `factory-health: <sha12> judged: ...` to <git dir>/wa-factory/health.log at
+--     the end of its whole run, after a speed measurement that follows the suite - two to three minutes later.
+-- Between those moments `wa factory` and `wa factory release` (which read the record) said green while the cut (which
+-- read the log) said no verdict, and a cut was refused for a commit it was allowed to cut.
+--
+-- SO: the record is the one answer. It is read here (one path rule, the same as `wa_health_record_path` in
+-- scripts/lib/main-red-attribution.sh, whose writer is scripts/main-health.sh), `wa factory` and `wa factory release`
+-- read it through this module (M.health_record_path / M.health_record), and M.health_verdict_text asks it first and
+-- the log second - the log stays the answer only for a commit judged before the record existed: a migration matcher.
+--
+-- WHY HERE AND NOT A NEW lua/core/health_record.lua: a node's Lua is a registry compiled into its binary
+-- (rust/wa-host, scripts/check-embedded-lua-closure.mjs), so a NEW Lua file cannot load in a Lua-only deploy - it needs
+-- a new binary. The reader belongs to the module that owns the cut anyway.
+function M.health_record_path()
+  local explicit = host.getenv and host.getenv("WA_MAIN_HEALTH") or ""
+  if explicit ~= "" then return explicit end
+  local root = (host.getenv and host.getenv("WA_MISSIONS_ROOT") or "") or ""
+  if root == "" then root = (host.getenv and host.getenv("HOME") or "") .. "/Work/missions" end
+  return root .. "/main-health.json"
+end
+
+-- <path|nil> -> the record, decoded, or nil when there is none or it cannot be read. Never a guess.
+function M.health_record(path)
+  path = path or M.health_record_path()
+  if path == "" then return nil end
+  local text = read(path)
+  if type(text) ~= "string" or text == "" then return nil end
+  local decoded, value = pcall(json.decode, text)
+  if not decoded or type(value) ~= "table" then return nil end
+  return value
+end
+
+-- <record> <commit> -> is this record about that commit? A record names a full sha; a caller may name a prefix,
+-- and the comparison is by prefix in both directions (the rule scripts/lib/main-red-attribution.sh uses).
+function M.health_record_names(record, commit)
+  record, commit = record or {}, trim(commit)
+  local sha = tostring(record.sha or "")
+  if #sha < 7 or #commit < 7 then return false end
+  return sha:sub(1, #commit) == commit or commit:sub(1, #sha) == sha
+end
+
+-- <record> -> is this a green judgement? The record says so in words ("verdict": "green") and in numbers
+-- ("ok": true, "counts": {"failed": 0}); a record that cannot say both is not green - unknown is never yes.
+function M.health_record_green(record)
+  record = record or {}
+  if tostring(record.verdict or "") ~= "green" then return false end
+  if record.ok == false or record.ok == "false" then return false end
+  local counts = type(record.counts) == "table" and record.counts or {}
+  return (tonumber(counts.failed or record.failed_count or 0) or 0) == 0
+end
+
+-- <commit, record|nil> -> a VERDICT LINE in the shape <git dir>/wa-factory/health.log uses, so every reader that
+-- already parses a verdict (M.health_verdict / M.health_is_green, and the words a refusal quotes) reads the record
+-- without learning a second shape.
+function M.health_record_line(commit, record)
+  record = record or M.health_record()
+  if not record or not M.health_record_names(record, commit) then return nil end
+  local short = tostring(record.sha or ""):sub(1, 12)
+  local where = " (the record " .. M.health_record_path() .. ")"
+  if M.health_record_green(record) then
+    return tostring(record.at or "?") .. " factory-health: " .. short .. " judged: 0 reverted, 0 not reverted, 0 flaky, 0 blocking green" .. where
+  end
+  local reds = 0
+  for _, _ in ipairs(type(record.failed) == "table" and record.failed or {}) do reds = reds + 1 end
+  return tostring(record.at or "?") .. " factory-health: " .. short .. " judged: 0 reverted, 0 not reverted, 0 flaky, " .. tostring(reds) .. " blocking red" .. where
+end
+
+-- <repo> <full sha> -> the text that holds this commit's verdict: the RECORD first (above), the log second, for a
+-- commit the record does not name. A record about another commit is no answer about this one.
+function M.health_verdict_text(repo, sha)
+  local line = M.health_record_line(sha)
+  if line then return line end
+  return M.health_log(repo)
+end
+
 function M.health_log(repo)
   local located = M.exec("git -C " .. quote(slashes(repo)) .. " rev-parse --git-common-dir", repo, 60) or {}
   local common = trim(first_line(tostring(located.stdout or "")))

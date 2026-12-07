@@ -335,7 +335,7 @@ function M.release(F, opts)
   end
 
   -- No release and no cut: has health judged this commit? (scripts/main-health.sh writes the one record.)
-  local record = decode(F.read(F.health_record_path())) or {}
+  local record = (F.health_record and F.health_record()) or decode(F.read(F.health_record_path())) or {}
   if record.sha == sha and record.verdict == "green" then
     facts[#facts + 1] = "factory health judged " .. short(sha) .. " green at " .. tostring(record.at)
     local ccode, cout, cerr = sh(F, "wa release cut --commit " .. sha, repo)

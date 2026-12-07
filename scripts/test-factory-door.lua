@@ -58,6 +58,14 @@ local function world(rules, files)
     read = function(path) return files[path] end,
     list = function(dir) return files["ls:" .. dir] or {} end,
     health_record_path = function() return "/health.json" end,
+    -- THE VERDICT IS THE RECORD'S (lua/core/health_record.lua): the factory's seam, replaced here by the fixture's
+    -- /health.json, so the door never reads a file of its own.
+    health_record = function()
+      local text = files["/health.json"]
+      if not text then return nil end
+      local ok, value = pcall(json.decode, text)
+      return ok and value or nil
+    end,
   }
   F.run = function(command)
     ran[#ran + 1] = command
@@ -226,6 +234,18 @@ local function with(journal, extra)
   local files = { ["ls:/data/land"] = CUT["ls:/data/land"], ["/data/land/release-2/journal.json"] = json.encode(journal) }
   for key, value in pairs(extra or {}) do files[key] = value end
   return files
+end
+do
+  -- The door asks the factory's seam (F.health_record), so `wa factory release` and `wa release cut` cannot disagree
+  -- about one commit's verdict (07/12: they did, and a cut was refused for a commit the record judged green).
+  local asked = 0
+  local F = world({}, { ["/health.json"] = json.encode({ sha = MAIN, verdict = "red", at = "t", failed = { { name = "scripts/test-x.lua" } }, log = "/l" }) })
+  local real = F.health_record
+  F.health_record = function() asked = asked + 1; return real() end
+  local a = door.release(F, {})
+  shaped(a, "release/red through the seam")
+  check(a.state == "main is red", "a red record is the door's answer: " .. a.state)
+  check(asked > 0, "and the door read it through the factory's health_record seam")
 end
 do
   local F, ran = world({ { "wa_deploy_proven", 0 } }, with({ base = MAIN, run = "release-2", publish = { state = "published", tag = "node-bbbbbbbbbbbb" } }))
