@@ -32,6 +32,8 @@ pub(crate) fn validate(request: &Value, id: &str) -> Result<()> {
     if request["session"].as_str().unwrap_or("").is_empty() { bail!("protocol deploy requires parent session"); }
     if request.get("owner").is_some() && request["owner"].as_str().filter(|s|!s.is_empty()).is_none() { bail!("invalid_owner_scope"); }
     for field in ["prompt","reason"] { if request.get(field).is_some() && !request[field].is_string() { bail!("invalid_text_field:{field}"); } }
+    // The list is closed on purpose, and "requeued" is not on it: a request that failed at its bound comes back
+    // as the intent it was, and the fact that it came back lives beside the box (main.rs requeued_at), never in it.
     let object=request.as_object().context("request_not_object")?;
     if object.keys().any(|k| !["verb","id","expected_sha","queued_at","session","owner","prompt","reason"].contains(&k.as_str())) { bail!("unknown_intent_field"); }
     if id.is_empty() || !id.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'-') { bail!("unsafe_request_id"); }

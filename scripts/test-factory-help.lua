@@ -16,10 +16,16 @@ local function check(ok, label)
 end
 local function has(text, needle) return tostring(text):find(needle, 1, true) ~= nil end
 
--- THE WHOLE-VERB ANSWER IS THE BYTES IT WAS: the six lines `wa factory --help` printed before this change, so
--- nothing that reads them moved. It is derived from the sub-verbs now, which is the point.
+-- THE WHOLE-VERB ANSWER, byte for byte: the three doors and the question first (07/12, lua/core/factory_door.lua),
+-- then the six lines `wa factory --help` printed before them, unchanged but for "usage:" moving to the first line.
+-- It is derived from the sub-verbs, which is the point.
 local WHOLE = table.concat({
-  "usage: wa factory status [--json] [--repo <checkout>]   the five lanes on one screen",
+  "usage: wa factory land <branch> [--approve] [--again] [--session <id>]   a committed branch onto main:",
+  "  proves it, asks the lane, reads the landing; --approve is your self-review of a reviewed path",
+  "       wa factory release [--commit <sha>] [--resume]   a release of main's tip: health, then the cut",
+  "       wa factory deploy [--commit <sha>] [--again] [--session <id>]   install the release on this node",
+  "       wa factory next   the one command that is due on this node, and why; it changes nothing",
+  "       wa factory status [--json] [--repo <checkout>]   the five lanes on one screen",
   "  ship | deploy | release | update | install: each number against its target, what runs, what is stuck",
   "       wa factory health [--repo <checkout>]   the full suite on the newest main, beside the train;",
   "  a row a landing turned red is confirmed alone, bisected, and that landing reverted through the queue",
@@ -56,14 +62,24 @@ for _, name in ipairs({ "status", "health", "measure" }) do
     end
   end
 end
-check(table.concat(cli_help.subs("factory"), " ") == "status health measure", "the factory's verbs are listed once, in order")
+check(table.concat(cli_help.subs("factory"), " ") == "land release deploy next status health measure", "the factory's verbs are listed once, in order")
+-- THE DOORS ANSWER FOR THEMSELVES TOO, and a flag's value (a session id, a sha) is never read as the verb asked about.
+for _, name in ipairs({ "land", "release", "deploy", "next" }) do
+  local text, code = cli_help.answer({ "factory", name, "--help" })
+  check(tostring(text):find("^usage: wa factory " .. name) ~= nil and code == 0, "wa factory " .. name .. " --help answers for that door: " .. tostring(text):sub(1, 60))
+  check(not has(text, "factory status"), "and for no other verb")
+end
+do
+  local text = cli_help.answer({ "factory", "--session", "status", "deploy", "--help" })
+  check(tostring(text):find("^usage: wa factory deploy") ~= nil, "a --session value is not the verb: " .. tostring(text):sub(1, 60))
+end
 
 -- A VERB THAT DOES NOT EXIST IS REFUSED BY NAME, with the flag and without it, by the same sentence.
-for _, verb in ipairs({ "land", "release", "deploy", "bogus" }) do
+for _, verb in ipairs({ "commit", "ship", "bogus" }) do
   local text, code = cli_help.answer({ "factory", verb, "--help" })
   check(code == 2, "wa factory " .. verb .. " --help exits 2, not 0: " .. tostring(code))
   check(has(text, "no such verb '" .. verb .. "'"), "and names the verb it refused: " .. tostring(text))
-  check(has(text, "status | health | measure"), "and lists the verbs that exist")
+  check(has(text, "land | release | deploy | next | status | health | measure"), "and lists the verbs that exist")
   check(not has(text, "usage:"), "and is not shaped like an answer")
   -- The verb's own dispatch, no flag: the same words on stderr, the same status, and nothing run.
   local said = {}

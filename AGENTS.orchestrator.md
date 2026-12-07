@@ -19,8 +19,8 @@ Handle the human's requested task directly and serially.
 No subagents and no external inference agents.
 Implement, run the focused checks, and self-review (Self-review is allowed; label it self-review,
 never independent review).
-Land with ordinary Git integration through the lane - `node scripts/landing-queue.mjs prove`, then
-`node scripts/lane-owner.mjs request` - never by hand in the canonical checkout; read back the remote and
+Land, release and install through the factory's doors - `wa factory land <branch>`, then the `next:`
+line of each answer - never by hand in the canonical checkout; read back the remote and
 leave both trees clean.
 Never fabricate a reviewer or an admission receipt.
 

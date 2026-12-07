@@ -139,6 +139,22 @@ function sessionRole({home = os.homedir(), owner, db = null}) {
 
 export {sessionRole};
 
+/// MAY THIS SESSION ASK THE LANE? {ok, basis: 'lease'|'role', lease, cause, why, wait}. ONE OWNER (07/12, law 17):
+/// the runner (admit, below) and the door a session asks at (lane-owner.mjs request) both call it. Before this the
+/// door had its own, stricter copy - "an active lease, and yours" - while the runner admitted a top-level session by
+/// its ROLE with no lease at all: a top-level session with no lease was refused at the door for a request the lane
+/// would have landed, and asked the operator for a grant nobody needed.
+export function authority({home = os.homedir(), owner, now = Date.now() / 1000}) {
+  const held = leaseActive({home, now});
+  if (held.ok) {
+    if (owner !== held.lease.session) return {ok: false, cause: 'policy_refused', why: `the request names owner ${owner || '(none)'}, the lane is leased to ${held.lease.session}`};
+    return {ok: true, basis: 'lease', lease: held.lease, cause: null, why: null};
+  }
+  const role = sessionRole({home, owner});
+  if (!role.top_level) return {ok: false, wait: true, cause: 'no_lease', why: `${held.why}; and ${role.why}`};
+  return {ok: true, basis: 'role', lease: null, cause: null, why: null};
+}
+
 /// Everything the runner checks before it lets the lander touch a request. {ok, cause, why}.
 /// `proofs` is landing-queue's proof records; `tip` the branch's current commit in the lander's repo.
 export function admit({home = os.homedir(), request, proofs, tip, now = Date.now() / 1000}) {
@@ -147,19 +163,13 @@ export function admit({home = os.homedir(), request, proofs, tip, now = Date.now
   // AUTHORITY: a lease names ONE session; without one, a TOP-LEVEL SESSION still lands - by its role. A worker
   // (a child or a subagent objective) is refused by name, and so is a request whose owner the ledger cannot place.
   const owner = ownerOf(request.note);
-  const held = leaseActive({home, now});
-  let basis = 'lease';
-  if (held.ok) {
-    if (owner !== held.lease.session) return {ok: false, cause: 'policy_refused', why: `the request names owner ${owner || '(none)'}, the lane is leased to ${held.lease.session}`};
-  } else {
-    const role = sessionRole({home, owner});
-    if (!role.top_level) return {ok: false, wait: true, cause: 'no_lease', why: `${held.why}; and ${role.why}`};
-    basis = 'role';
-  }
+  const who = authority({home, owner, now});
+  if (!who.ok) return {ok: false, ...(who.wait ? {wait: true} : {}), cause: who.cause, why: who.why};
+  const basis = who.basis;
   if (tip && tip !== request.sha) return {ok: false, cause: 'stale_sha', why: `the branch moved: its tip is ${tip.slice(0, 12)}, the request read ${request.sha.slice(0, 12)}`};
   const proof = greenProof(proofs, request.sha);
   if (!proof) return {ok: false, cause: 'policy_refused', why: `no green proof of ${request.sha.slice(0, 12)} (landing-queue prove it first)`};
-  return {ok: true, cause: null, why: null, proof, lease: held.ok ? held.lease : null, basis, owner};
+  return {ok: true, cause: null, why: null, proof, lease: who.lease, basis, owner};
 }
 
 // THE REOPEN (04/12, change/lane-reopen): a request the LANE rejected because of a lane or owner bug (the old

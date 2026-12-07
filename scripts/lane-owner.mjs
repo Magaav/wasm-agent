@@ -4,7 +4,8 @@
 //   node scripts/lane-owner.mjs grant --session <id> [--hours 24]   OPERATOR: lease the land lane to one wa session
 //   node scripts/lane-owner.mjs revoke                              anyone: end the lease (it only removes power)
 //   node scripts/lane-owner.mjs status [--json]                     the lease, STOPPED, the unit, the queue
-//   node scripts/lane-owner.mjs request --session <id> --branch <b> [--mission <m>]
+//   node scripts/lane-owner.mjs whoami [--json]                     the asking session, and what the lane lets it do
+//   node scripts/lane-owner.mjs request --branch <b> [--session <id>] [--mission <m>]
 //                                                                   the OWNER: queue a PROVEN branch for the lane
 //   node scripts/lane-owner.mjs clear                               OPERATOR: lift STOPPED after a red landing
 //   node scripts/lane-owner.mjs install-unit                        OPERATOR: the lane's own systemd user unit
@@ -21,8 +22,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {execFileSync, spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {operatorVerdict} from './lib/lane-guard.mjs';
-import {grant, revoke, leaseActive, readLease, stopped, clearStop, audit, greenProof, reopenRejected, REVIEW_LINES, DEFAULT_HOURS} from './lib/lane-lease.mjs';
+import {operatorVerdict, callerSession} from './lib/lane-guard.mjs';
+import {authority, grant, revoke, leaseActive, readLease, stopped, clearStop, audit, greenProof, reopenRejected, REVIEW_LINES, DEFAULT_HOURS} from './lib/lane-lease.mjs';
 import {openJournal, transition, lastState} from './lib/queue/journal.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -118,11 +119,16 @@ if (cmd === 'grant') {
     say(`unit: ${UNIT} ${unit}`);
   }
 } else if (cmd === 'request') {
-  const session = flags.session; const branch = flags.branch;
-  if (!session || !branch) refuse(2, 'usage: request --session <id> --branch <change/x> [--mission <m>]');
-  const held = leaseActive({home});
-  if (!held.ok) refuse(3, `refused: ${held.why}. Nothing was queued.`);
-  if (held.lease.session !== session) refuse(3, `refused: the land lane is leased to ${held.lease.session}, not ${session}. Nothing was queued.`);
+  // THE SESSION IS READ, NOT TYPED (lib/lane-guard.mjs callerSession): --session still names it, for a caller that
+  // is not a session's shell; without the flag the asking session is the one whose operation this process is.
+  const branch = flags.branch;
+  const asking = flags.session ? {session: flags.session, why: null} : callerSession();
+  const session = asking.session;
+  if (!branch) refuse(2, 'usage: request --branch <change/x> [--session <id>] [--mission <m>]');
+  if (!session) refuse(2, `refused: which session asks is unknown (${asking.why}); name it: request --session <id> --branch ${branch}. Nothing was queued.`);
+  // WHO MAY ASK is the lane's own answer (lib/lane-lease.mjs authority), the one the runner admits by.
+  const who = authority({home, owner: session});
+  if (!who.ok) refuse(3, `refused: ${who.why}. Nothing was queued.`);
   const repo = canonicalRepo();
   let sha;
   try { sha = git(repo, 'rev-parse', `refs/heads/${branch}^{commit}`); } catch { refuse(3, `refused: no branch ${branch} in ${repo}`); }
@@ -174,6 +180,21 @@ if (cmd === 'grant') {
   audit(home, {event: 'requested', session, branch, sha, id: queued.id, proof_seconds: proof.seconds, lines, review});
   say(`queued #${queued.id}: ${branch}@${sha.slice(0, 12)} for owner ${session} (green proof ${proof.seconds}s, ${lines} lines)${review ? ` - WAITS FOR REVIEW: ${review}` : ''}`);
   if (review) say(`  it lands when a person approves it: node scripts/queue.mjs approve ${branch} ${sha}   (an operator, or a top-level session: the audit line says which)`);
+} else if (cmd === 'whoami') {
+  // WHO IS ASKING, AS THE LANE SEES IT: the session (read from the operation this process is), whether it may use an
+  // operator's verb, and whether the lane would take a request from it. Read-only; the factory's doors ask it once.
+  const asking = flags.session ? {session: flags.session, operation: null, why: null} : callerSession();
+  const verdict = operatorVerdict();
+  const who = asking.session ? authority({home, owner: asking.session}) : {ok: false, why: asking.why};
+  const out = {session: asking.session, operation: asking.operation || null, session_why: asking.why,
+    who: verdict.who, operator_verbs: verdict.allowed, operator_why: verdict.why,
+    may_ask_lane: who.ok === true, lane_basis: who.basis || null, lane_why: who.ok ? null : who.why};
+  if (flags.json) say(JSON.stringify(out));
+  else {
+    say(`session: ${out.session || 'unknown - ' + out.session_why}`);
+    say(`caller: ${out.who} (${out.operator_why})`);
+    say(out.may_ask_lane ? `lane: it takes this session's requests (by ${out.lane_basis})` : `lane: it would refuse this session - ${out.lane_why}`);
+  }
 } else if (cmd === 'reopen') {
   operatorOnly('reopen');
   const id = flags.id;
@@ -198,5 +219,5 @@ if (cmd === 'grant') {
   audit(home, {event: 'unit_installed', unit: UNIT});
   say(`installed and started ${UNIT} (${file})`);
 } else {
-  refuse(2, 'usage: lane-owner.mjs grant|revoke|status|request|clear|install-unit (see the header)');
+  refuse(2, 'usage: lane-owner.mjs grant|revoke|status|whoami|request|clear|install-unit (see the header)');
 }
