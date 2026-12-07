@@ -210,7 +210,16 @@ pub fn holders() -> Vec<String> {
             if !name.ends_with("-shm") || !seen.insert(name.clone()) { continue; }
             let Ok(meta) = std::fs::metadata(&target) else { continue };
             use std::os::unix::fs::MetadataExt;
-            if let Some(pid) = write_lock_holder(&locks, meta.dev(), meta.ino()) {
+            // TWO SOURCES, because they do not agree about a filesystem. /proc/locks is global and names other
+            // processes, but this kernel does not report a POSIX lock taken on btrfs there at all (measured 08/12 on
+            // avell: a lock on byte 120 of a btrfs file is absent from /proc/locks and present in the holder's own
+            // /proc/fdinfo). /proc/self/fdinfo/<fd> is per process and per file, so it names the self-deadlock the
+            // 30/11 incident was about on every filesystem, at one read per store this process has open.
+            let pid = write_lock_holder(&locks, meta.dev(), meta.ino()).or_else(|| {
+                let info_path = fd.path().parent()?.parent()?.join("fdinfo").join(fd.file_name());
+                fdinfo_write_lock(&std::fs::read_to_string(info_path).ok()?, meta.ino())
+            });
+            if let Some(pid) = pid {
                 let store = name.trim_end_matches("-shm");
                 out.push(format!("holder: {store} write lock held by {}", describe_pid(pid)));
             }
@@ -233,6 +242,28 @@ pub fn write_lock_holder(locks: &str, dev: u64, ino: u64) -> Option<u32> {
         if f.len() < 8 || f.get(1) == Some(&"->") { continue; }
         if f[1] == "POSIX" && f[3] == "WRITE" && f[5].eq_ignore_ascii_case(&want) && f[6] == "120" {
             return f[4].parse().ok();
+        }
+    }
+    None
+}
+
+/// The pid holding a POSIX WRITE lock on locking byte 120 of the file whose inode is `ino`, read from that
+/// file's own /proc/<pid>/fdinfo text. A line reads
+///   lock:	1: POSIX  ADVISORY  WRITE 1592683 00:1e:339961764 120 120
+/// Its device field is NOT the one `stat` reports for a btrfs file (00:1e there, 00:35 from stat), so the inode is
+/// what is matched: the fdinfo belongs to the file, and the inode identifies it inside that text.
+pub fn fdinfo_write_lock(fdinfo: &str, ino: u64) -> Option<u32> {
+    for line in fdinfo.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("lock:") else { continue };
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        if f.len() < 8 || f[1] != "POSIX" || f[3] != "WRITE" || f[6] != "120" {
+            continue;
+        }
+        let file_ino: u64 = f[5].rsplit(':').next().and_then(|value| value.parse().ok()).unwrap_or(0);
+        if file_ino == ino {
+            if let Ok(pid) = f[4].parse() {
+                return Some(pid);
+            }
         }
     }
     None
@@ -361,6 +392,27 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    /// The fdinfo text measured on avell 08/12 for a WAL store under btrfs: real tabs, real newlines, no escapes.
+    /// The shm carries three locks, only byte 120 is the write lock, and its device differs from the one stat reports.
+    #[test]
+    fn fdinfo_names_the_write_lock_and_not_the_reader_ones() {
+        let info = r"pos:	0
+flags:	02500002
+mnt_id:	59
+ino:	339961764
+lock:	1: POSIX  ADVISORY  WRITE 1592683 00:1e:339961764 120 120
+lock:	2: POSIX  ADVISORY  READ 1592683 00:1e:339961764 124 124
+lock:	3: POSIX  ADVISORY  READ 1592683 00:1e:339961764 128 128
+";
+        assert_eq!(super::fdinfo_write_lock(info, 339961764), Some(1592683));
+        assert_eq!(super::fdinfo_write_lock(info, 1), None, "another inode is not this file's lock");
+        assert_eq!(super::fdinfo_write_lock("", 339961764), None, "no locks, no holder");
+        let reads = "lock: 1: POSIX  ADVISORY  READ 42 00:1e:7 120 120";
+        assert_eq!(super::fdinfo_write_lock(reads, 7), None, "a reader of byte 120 is not the writer");
+        let elsewhere = "lock: 1: POSIX  ADVISORY  WRITE 42 00:1e:7 0 0";
+        assert_eq!(super::fdinfo_write_lock(elsewhere, 7), None, "a write lock elsewhere is not the WAL one");
+    }
+
     #[test]
     fn a_busy_failure_names_the_holder() {
         // Two connections of this process on one WAL store: the second cannot begin, and its failure names
