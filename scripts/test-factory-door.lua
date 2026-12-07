@@ -357,12 +357,6 @@ do
   check(a.state == "requested" and did(ran, "request deploy"), "--again asks once more, on purpose")
 end
 do
-  local F, ran = world({})
-  local a = door.deploy(F, {})
-  shaped(a, "deploy/not released")
-  check(a.state == "not released" and a.next == "wa factory release" and not did(ran, "request deploy"), "a commit no release installs is not requested: release is the next door")
-end
-do
   local F, ran = world({ { "wa_deploy_proven", 0 } })
   local a = door.deploy(F, {})
   shaped(a, "deploy/requested")
@@ -371,6 +365,23 @@ do
   check(has(asked, "--if-no-pending") and has(asked, "--expected-sha " .. MAIN), "once, for the exact commit")
   check(has(asked, "--owner 'master'") and has(asked, "--session 'sess-1'"), "with the owner the node proved for the session that asks")
   check(a.next == "wa factory deploy", "and the next command reads the outcome")
+  -- THE PROTOCOL PATH SHUT BY AN EARLIER RESERVATION: the door takes the tree path and says whose refusal sent it.
+  F, ran = world({ { "wa_deploy_proven", 0 },
+    { "request deploy --if-no-pending --expected-sha", 1, "", "  the sentinel refused it: prior_protocol_effect_unsettled:\"1796653290903573511-1124956-00000000000000000000\"; reconcile, never replay" },
+    { "request deploy --if-no-pending --session", 0, "  requested deploy: /data/sentinel/requests/9-9-9.json" } })
+  a = door.deploy(F, {})
+  shaped(a, "deploy/tree path after the guard")
+  check(a.state == "requested" and a.code == 0, "a reservation from an earlier install does not stop the door: " .. a.state)
+  local facts2 = table.concat(a.facts, "\n")
+  check(has(facts2, "prior_protocol_effect_unsettled") or has(facts2, "1796653290903573511"), "it names the reservation that shut it")
+  check(has(facts2, "tree path"), "and says which path it took instead")
+  check(did(ran, "request deploy --if-no-pending --session"), "the tree request carries no expected sha")
+  -- AND A COMMIT NO RELEASE INSTALLS IS NOT A DEAD END EITHER: the tree path builds it.
+  local F2, ran2 = world({})
+  local a2 = door.deploy(F2, {})
+  shaped(a2, "deploy/not released, tree path")
+  check(a2.state == "requested" and did(ran2, "request deploy --if-no-pending --session"), "no release: the tree path is asked, which builds it")
+  check(has(table.concat(a2.facts, "\n"), "no release installs"), "and it says the protocol path would have refused it")
   F, ran = world({ { "wa_deploy_proven", 0 }, { "/session/owner", 0, "" } })
   a = door.deploy(F, {})
   shaped(a, "deploy/owner unknown")
