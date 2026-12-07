@@ -2324,7 +2324,16 @@ fi
 if [ "$UPGRADE_STATUS" = "3" ]; then
   fail "the node upgraded, but its script or install record failed (exit 3); inspect the live pid and installed.txt"
 fi
-[ "$UPGRADE_STATUS" = "0" ] || fail "upgrade.sh failed (exit $UPGRADE_STATUS); its own output is in $INSTALL_DIR/deploy-upgrade.log"
+# THE INSTALLER'S OWN SENTENCE MUST SURVIVE (D-36, measured 07/12): upgrade.sh refuses BY NAME
+# ("refused(parts_other_commit: binary ..., parts ...)"), and a generic "upgrade.sh failed (exit 2)" hid the reason from
+# every reader - including the sentinel rule that settles a refused effect, which matches a result detail beginning
+# with 'refused(' (settle_refused). A refusal was therefore recorded as an unexplained failure and left the
+# reservation admitted, which refuses every later deploy: exactly the shape of the thirteen-hour stall.
+if [ "$UPGRADE_STATUS" != "0" ]; then
+  REFUSAL="$(sed -n 's/^[[:space:]]*//;/^refused(/p' "$INSTALL_DIR/deploy-upgrade.log" 2>/dev/null | head -1)"
+  [ -n "$REFUSAL" ] || REFUSAL="upgrade.sh failed (exit $UPGRADE_STATUS)"
+  fail "$REFUSAL; upgrade.sh exit $UPGRADE_STATUS (its own output is in $INSTALL_DIR/deploy-upgrade.log)"
+fi
 # FROM HERE THE NEW BYTES SERVE: every failure below is recorded, never a refusal (see fail()).
 SWAPPED=1
 
