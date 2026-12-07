@@ -1,0 +1,24 @@
+[package]
+name = "wa-engine"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# THE PROOF ENGINE, FIRST CUT (Victor 07/12: "restart from scratch and build from ground up the proof engine ...
+# per wasi module"). A module is the unit of build, proof and deploy; its identity is a digest of its INPUTS, never
+# of where a build happened. The old path keyed its caches by worktree and had to re-prove a two-file change for
+# 476 s; this crate is the part that answers "what changed" from bytes.
+#
+# Three digests per module (factory/module-map.json is the partition, scripts/check-module-map.mjs owns it):
+#   impl       its sources + the toolchain that compiles them
+#   interface  its normalised WIT (comments are not the interface)
+#   proof_key  impl + interface + the interface digests of what it imports
+# A change proves the modules whose proof_key moved - and nothing else, because a second-order dependent's key
+# does not move when only a first-order parent's impl does.
+#
+# No wasmtime here yet on purpose: this cut is digests, plan and store, and its judges run in milliseconds. The
+# in-process component runner and the proof record are the next landing, and they will use this crate's digests.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
