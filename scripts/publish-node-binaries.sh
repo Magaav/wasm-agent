@@ -210,7 +210,16 @@ else
   TARGET_DIR="$(wa_build_prepare "$ROOT" 2>/dev/null)" || TARGET_DIR=''
   [ -n "$TARGET_DIR" ] || TARGET_DIR="$ROOT/rust/target"
 fi
+# A NAMED TARGET DIR IS STILL PROTECTED (06/12, measured): the release cut names its own dir, so the branch above
+# skipped wa_build_prepare - and with no hold the build cap deleted that very directory mid-compile ("could not
+# write output to .../release-cut/.../out/...wa_", 158 G free). Every deleter asks wa_build_held, so the hold is
+# taken for the dir that actually runs, named or not, and cleared on the way out by this process only.
 export CARGO_TARGET_DIR="$TARGET_DIR"
+if [ -f "$ROOT/scripts/lib/build-target.sh" ]; then
+  . "$ROOT/scripts/lib/build-target.sh"
+  wa_build_hold_write "$TARGET_DIR" "publish-node-binaries" >/dev/null 2>&1 || true
+  trap 'wa_build_hold_clear "$TARGET_DIR"' EXIT
+fi
 
 # The channel's published targets, and a landing publishes BOTH of them in one run: `work` is x86_64 Linux
 # and compiles every update on 2 cores otherwise (measured 2026-11-11: ~100 s incremental, 19 min bootstrap).

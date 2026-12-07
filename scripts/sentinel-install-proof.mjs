@@ -36,7 +36,13 @@ export function sourceIdentity(root,expected) {
  const head=git('rev-parse','HEAD');
  if(expected && head!==expected)throw Error('source_head_mismatch');
  if(git('status','--porcelain'))throw Error('source_dirty');
- if(git('symbolic-ref','--short','HEAD')!=='main'||git('rev-parse','origin/main')!==head||git('ls-remote','origin','refs/heads/main').split(/\s/)[0]!==head)throw Error('source_main_mismatch');
+ // A DETACHED CHECKOUT IS NORMAL (06/12): the landing lane checks out the landed commit, so `main` is often
+ // not a symbolic ref and `fatal: ref HEAD is not a symbolic ref` refused a proof of a perfectly good source.
+ // The identity that matters is the COMMIT: equal to HEAD, to origin/main and to the remote's main. When there
+ // IS a symbolic head it must still be main - a checkout parked on a side branch is not the source.
+ const branch=spawnSync('git',['-C',root,'symbolic-ref','--short','HEAD'],{encoding:'utf8',windowsHide:true,timeout:60000});
+ if(branch.status===0&&branch.stdout.trim()!=='main')throw Error('source_main_mismatch');
+ if(git('rev-parse','origin/main')!==head||git('ls-remote','origin','refs/heads/main').split(/\s/)[0]!==head)throw Error('source_main_mismatch');
  return {resolved_commit:head,tree:git('rev-parse','HEAD^{tree}')};
 }
 export function processIdentities(pids) {
