@@ -125,6 +125,16 @@ local function prove_files(F, sha)
   return dir, dir .. "/prove-" .. short(sha) .. ".pid", dir .. "/prove-" .. short(sha) .. ".log"
 end
 
+-- A PROOF IS OF A BRANCH, AND THE PROVER MOVES THE BRANCH'S TIP (07/12, measured). `landing-queue.mjs prove` merges
+-- origin/main into a branch that is behind it, so the tip the door reads a minute later is a NEW commit - and the
+-- files above are named by the tip. Asked again, the door found no proof of that tip and started a SECOND proof of
+-- change/built-once-per-inputs beside the first (pid 1428556, stopped by hand): the one thing a door promises not to do.
+-- So a running proof also leaves a record under the BRANCH's name: its pid, when it started, the tip it began at
+-- and its log.
+local function branch_pidfile(F, branch)
+  return F.data_dir() .. "/factory/prove-branch-" .. (tostring(branch):gsub("[^%w_.]", "-")) .. ".pid"
+end
+
 function M.land(F, opts)
   local branch = opts.branch
   local door = "land " .. tostring(branch or "")
@@ -223,6 +233,18 @@ function M.land(F, opts)
   end
 
   -- 3. Is its proof running, or did one end without a verdict?
+  -- 3a. For the BRANCH first: a live prover is this branch's proof whatever its tip has become since.
+  if not opts.again then
+    local bpid, bstarted, bsha, blog = tostring(F.read(branch_pidfile(F, branch)) or ""):match("^(%d+) (%d+) (%x+) ([^\n]+)")
+    if bpid and bsha ~= short(sha) and sh(F, "kill -0 " .. bpid .. " 2>/dev/null") == 0 then
+      local _, last = sh(F, "tail -n 1 " .. q(blog) .. " 2>/dev/null | cut -c1-200")
+      facts[#facts + 1] = "proving " .. branch .. " for " .. tostring(F.now() - tonumber(bstarted)) .. " s (pid " .. bpid .. ")"
+      facts[#facts + 1] = "it began at " .. bsha .. " and the prover merged origin/main into the branch: the tip is " .. short(sha) .. " now, and it is the same proof"
+      if last ~= "" then facts[#facts + 1] = "last line: " .. last end
+      facts[#facts + 1] = "log: " .. blog
+      return answer(door, "proving", facts, again, "a proof took 450-700 s (07/12); this only reads")
+    end
+  end
   local stamp = F.read(pidfile)
   local pid, started = tostring(stamp or ""):match("^(%d+) (%d+)")
   if pid and not opts.again then
@@ -259,7 +281,7 @@ function M.land(F, opts)
   local prove = "node " .. q(root .. "/scripts/landing-queue.mjs") .. " prove --branch " .. q(branch) .. " --worktree " .. q(tree)
     .. " --owner " .. q(who.session) .. " --repo " .. q(repo)
   -- Detached, with its own log: a proof outlives the call that started it, and a door never waits.
-  local scode, _, serr = sh(F, "setsid -f bash -c " .. q("echo \"$$ $(date +%s)\" > " .. q(pidfile) .. "; exec " .. prove .. " > " .. q(log) .. " 2>&1")
+  local scode, _, serr = sh(F, "setsid -f bash -c " .. q("echo \"$$ $(date +%s)\" > " .. q(pidfile) .. "; echo \"$$ $(date +%s) " .. short(sha) .. " " .. log .. "\" > " .. q(branch_pidfile(F, branch)) .. "; exec " .. prove .. " > " .. q(log) .. " 2>&1")
     .. " >/dev/null 2>&1 < /dev/null", repo)
   if scode ~= 0 then
     facts[#facts + 1] = "the proof could not be started: " .. serr:sub(1, 200)
