@@ -365,6 +365,23 @@ do
   check(has(asked, "--if-no-pending") and has(asked, "--expected-sha " .. MAIN), "once, for the exact commit")
   check(has(asked, "--owner 'master'") and has(asked, "--session 'sess-1'"), "with the owner the node proved for the session that asks")
   check(a.next == "wa factory deploy", "and the next command reads the outcome")
+  -- THE GUARD IS READ BEFORE THE REQUEST, NOT AFTER: a reservation from an earlier install shuts the protocol path,
+  -- and the refusal of a request is written a second later, where a door that only asks cannot see it.
+  F, ran = world({ { "wa_deploy_proven", 0 },
+    { "protocol retirement-status", 0, json.encode({ released = false, id = "1796653290903573511", phase = "admitted" }) },
+    { "request deploy --if-no-pending --session", 0, "  requested deploy: /data/sentinel/requests/7-7-7.json" } })
+  local a3 = door.deploy(F, {})
+  shaped(a3, "deploy/guard read first")
+  check(a3.state == "requested" and a3.code == 0, "an open reservation does not stop the door: " .. a3.state)
+  check(has(table.concat(a3.facts, "\n"), "1796653290903573511"), "it names the reservation that shut the protocol path")
+  check(not did(ran, "--expected-sha"), "and it never writes a protocol request that can only fail")
+  check(did(ran, "request deploy --if-no-pending --session"), "it asks the tree path instead")
+  -- And a settled reservation leaves the protocol path open.
+  F, ran = world({ { "wa_deploy_proven", 0 },
+    { "protocol retirement-status", 0, json.encode({ released = true, id = "x", phase = "verified" }) } })
+  a3 = door.deploy(F, {})
+  check(did(ran, "--expected-sha"), "a released reservation: the protocol path is asked, by its exact source")
+  a3 = nil
   -- THE PROTOCOL PATH SHUT BY AN EARLIER RESERVATION: the door takes the tree path and says whose refusal sent it.
   F, ran = world({ { "wa_deploy_proven", 0 },
     { "request deploy --if-no-pending --expected-sha", 1, "", "  the sentinel refused it: prior_protocol_effect_unsettled:\"1796653290903573511-1124956-00000000000000000000\"; reconcile, never replay" },

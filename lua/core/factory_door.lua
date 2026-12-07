@@ -369,6 +369,20 @@ end
 
 -- -------------------------------------------------------------------------------------------- wa factory deploy
 
+-- IS THE PROTOCOL PATH SHUT BY SOMETHING THAT IS NOT THIS COMMIT? A reservation from an earlier install that never
+-- settled closes it for every later protocol deploy (`prior_protocol_effect_unsettled`), and the refusal lands in the
+-- request's own state a moment AFTER the request is written - so a door that asked and read the answer saw nothing
+-- wrong (measured 07/12 14:44: the door asked, the sentinel wrote the file, and the refusal appeared in state.json a
+-- second later; installed did not move). The sentinel publishes that fact (`protocol retirement-status`), so the door
+-- reads it BEFORE it asks and never writes a request that can only fail.
+local function open_reservation(F, sentinel)
+  local code, out = sh(F, q(sentinel) .. " protocol retirement-status 2>/dev/null")
+  if code ~= 0 then return nil end
+  local value = decode(out)
+  if type(value) ~= "table" or value.released == true then return nil end
+  return tostring(value.id or "an earlier install")
+end
+
 local function installed_commit()
   local update = dofile("lua/core/update.lua")
   local install = update.install_dir()
@@ -460,6 +474,12 @@ function M.deploy(F, opts)
       .. " --reason " .. q(reason .. (protocol and "" or " (tree path: the protocol path is shut)")), repo)
   end
   local rcode, rout, rerr = 1, "", ""
+  local shut = open_reservation(F, sentinel)
+  if is == true and shut then
+    facts[#facts + 1] = "the protocol path is shut by a reservation from an earlier install (" .. shut .. ")"
+      .. ": that installer installed and then recorded installed_with_problems, and every reconcile door refuses it by name"
+    is = false
+  end
   if is == true then
     facts[#facts + 1] = "a release installs " .. short(sha) .. " by download: asking for it by its exact source"
     rcode, rout, rerr = request(true)
