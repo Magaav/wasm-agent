@@ -194,4 +194,35 @@ else
   check(reached.items==nil and reached.attempts==nil,'the direct call is dispatched to the tool, not wrapped in a script: '..json.encode(reached):sub(1,200))
   check(reached.error=='orchestration_mode_not_enabled','and its own guard answers on this surface: '..json.encode(reached):sub(1,200))
 end
+-- THE DEADLOCK GUARD (08/12): turning orchestration on for a session that cannot reach `subagent` is refused by
+-- name, before the mode is written - mode-on refuses every effect until a child exists, so that session could
+-- do nothing at all. Measured first on a code-mode session whose policy fact fences `subagent` in scripts.
+do
+  local guard_sid=memory.start_session('','guard',{user_id='master'})
+  local guard_ctx={role='master',user_id='master',session_id=guard_sid}
+  local reached=mode.reaches_subagent(guard_ctx)
+  check(reached==true,'a master session reaches subagent')
+  local native_dofile=dofile
+  dofile=function(path)
+    local value=native_dofile(path)
+    if path=='lua/core/tool_policy.lua' then
+      value.FACTS.subagent.top={script='no',why='fixture: delegation fenced'}
+    end
+    return value
+  end
+  local policy_mod=native_dofile('lua/core/codemode_policy.lua')
+  local code_on=policy_mod.pin(memory,'master',{role='master',user_id='master',session_id=guard_sid}).enabled
+  local refused=mode.control({mode_action='set',revision=0,enabled=true},guard_ctx)
+  dofile=native_dofile
+  if code_on then
+    check(tostring(refused.error):find('orchestration_needs_subagent:',1,true)==1 and refused.missing=='subagent'
+      and refused.effect=='none','turning it on without a reachable subagent is refused by name: '..json.encode(refused):sub(1,300))
+    check(not mode.read(guard_sid).enabled,'and the mode was not written')
+  else
+    -- No code mode in this home: orchestration declares subagent beside the tools, so it IS reachable.
+    check(refused.ok==true,'without code mode the fact does not apply and the toggle runs: '..json.encode(refused):sub(1,300))
+  end
+  local fine=mode.control({mode_action='set',revision=mode.read(guard_sid).revision,enabled=true},guard_ctx)
+  check(fine.ok==true and mode.read(guard_sid).enabled,'with subagent reachable, the toggle runs: '..json.encode(fine):sub(1,200))
+end
 print('orchestration mode ok ('..checks..' checks, 0 skipped; no inference)')

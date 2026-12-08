@@ -25,6 +25,25 @@ function M.read(id)
       or value.revision<0 or value.revision%1~=0 then error('orchestration_mode_corrupt') end
   value.thread=id;return value
 end
+-- Can this session reach `subagent`? It must be in the session's catalogue and, when the session runs code
+-- mode, its policy fact must let a script call it (lua/core/tool_policy.lua); without code mode, orchestration
+-- declares it beside the other tools (lua/core/envelope.lua). Read on a copy of ctx: the code-mode pin writes
+-- into the ctx it is given.
+function M.reaches_subagent(ctx)
+  local role=ctx.role or 'master'
+  local probe={role=role,user_id=ctx.user_id,session_id=ctx.session_id}
+  local listed=false
+  for _,item in ipairs(dofile('lua/core/tools.lua').all(role,probe,memory)) do
+    if (item['function'] or {}).name=='subagent' then listed=true;break end
+  end
+  if not listed then return false,'this session has no subagent tool' end
+  local pinned_ok,pinned=pcall(dofile('lua/core/codemode_policy.lua').pin,memory,role,probe)
+  if pinned_ok and type(pinned)=='table' and pinned.enabled then
+    local fenced=dofile('lua/core/tool_policy.lua').fence('subagent',probe)
+    if fenced then return false,'subagent cannot run inside this session\'s scripts ('..fenced..')' end
+  end
+  return true
+end
 function M.control(args,ctx)
   if ctx.subagent or ctx.remote or not users.is_master(ctx.role) or not nodes.is_master() then return {error='orchestration_operator_only'} end
   local parent=memory.session(ctx.session_id)
@@ -37,6 +56,15 @@ function M.control(args,ctx)
     local enabled=args.enabled
     if args.mode_action=='toggle' then enabled=not value.enabled end
     if type(enabled)~='boolean' then return {error='orchestration_enabled_required'} end
+    -- THE DEADLOCK GUARD (08/12): mode-on refuses every effect until a child exists, so a session that cannot
+    -- reach `subagent` would be able to do nothing at all. Refused by name, before the mode is written.
+    if enabled and not value.enabled then
+      local reached,why=M.reaches_subagent(ctx)
+      if not reached then
+        return {error='orchestration_needs_subagent: '..why..' - orchestration would refuse every effect and could start no child',
+          missing='subagent',effect='none',orchestration=value}
+      end
+    end
     value={enabled=enabled,revision=value.revision+1,thread=ctx.session_id}
     memory.meta_set(key(ctx.session_id),json.encode(value))
     return {ok=true,orchestration=value}
