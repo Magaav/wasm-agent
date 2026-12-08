@@ -1,0 +1,31 @@
+{
+  "name": "constants answer the query contract's op table and its effects",
+  "tool": "constants",
+  "arguments": {},
+  "expect": {
+    "queue": "whatsapp.query",
+    "registry_op": "ops",
+    "max_attempts": 2,
+    "ops": [
+      "search",
+      "read",
+      "message",
+      "reactions",
+      "media",
+      "download",
+      "backfill",
+      "contacts"
+    ],
+    "effects": {
+      "search": "read_only",
+      "read": "read_only",
+      "message": "read_only",
+      "reactions": "read_only",
+      "media": "read_only",
+      "contacts": "read_only",
+      "backfill": "network",
+      "download": "writes_files"
+    }
+  },
+  "why": "the op list and the op-to-effect table are the promise a host checks itself against: on 28/11 a host called backfill as read-only and the call went to the wrong door, which is why this table exists. Pinned exactly, so a new op or a moved effect is a red proof before a caller reaches the wrong door. time_forms is deliberately NOT pinned: it is a sentence a refusal repeats, and rewriting prose is not a regression."
+}
