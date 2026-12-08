@@ -307,6 +307,8 @@ gate_run node scripts/test-one-question-one-owner.mjs
 # The module map: every tracked path belongs to exactly one module (factory/module-map.md). An unowned path is
 # refused by name, which is what makes a missing module visible before it becomes a hole in every selection.
 gate_run node scripts/test-module-map.mjs
+# The engine plan beside the old selection - ADVISORY: it records what each would do and decides nothing (phase 3).
+gate_run node scripts/test-engine-plan.mjs
 # The proof engine's own judges: a break inside a module moves only that module, a break of its interface moves
 # it and its direct dependents, a comment is not an interface, and asking twice costs nothing (08/12).
 gate_run cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-engine
