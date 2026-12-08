@@ -117,3 +117,50 @@ fn a_second_proof_answers_from_the_record_and_runs_nothing() {
     assert!(!refreshed.cached, "--refresh is the one way to run the fixtures again");
     let _ = std::fs::remove_dir_all(&store_dir);
 }
+
+// A SCENE: calls that must happen before the promise is pinned. The two judges below are the whole contract of the
+// feature - a scene that succeeds changes nothing about the pinned call, and a scene that fails is REFUSED by name
+// rather than quietly turning the fixture into a proof of nothing.
+#[test]
+fn a_scene_step_that_fails_refuses_the_fixture_by_name() {
+    use wa_engine::prove::{run_one, Fixture, Step};
+    let components = std::env::var("WA_COMPONENTS_DIR").unwrap_or_default();
+    if !Path::new(&components).join("tz.wasm").is_file() {
+        println!("SKIP scene-refusal: no tz.wasm under WA_COMPONENTS_DIR ({components})");
+        return;
+    }
+    let dir = Path::new(&components);
+    let fixture = Fixture {
+        name: "a scene whose first step cannot happen".into(),
+        tool: "zone".into(),
+        arguments: serde_json::json!({}),
+        expect: serde_json::json!({}),
+        why: None,
+        steps: vec![Step { tool: "no_such_tool_in_this_component".into(), arguments: serde_json::json!({}) }],
+    };
+    let outcome = run_one("tz", &fixture, dir);
+    assert!(!outcome.ok, "a fixture whose setup did not happen is not a pass");
+    assert!(outcome.detail.contains("scene step 1") && outcome.detail.contains("no_such_tool_in_this_component"),
+        "the refusal names the step and the tool: {}", outcome.detail);
+}
+
+#[test]
+fn a_scene_that_succeeds_keeps_the_pinned_promise_unchanged() {
+    use wa_engine::prove::{run_one, Fixture, Step};
+    let components = std::env::var("WA_COMPONENTS_DIR").unwrap_or_default();
+    if !Path::new(&components).join("tz.wasm").is_file() {
+        println!("SKIP scene-success: no tz.wasm under WA_COMPONENTS_DIR ({components})");
+        return;
+    }
+    let dir = Path::new(&components);
+    let pinned = serde_json::json!({"id": {"$type": ["string", "null"]}, "source": {"$one_of": ["TZ", "/etc/localtime", "/etc/timezone", "none"]}});
+    let plain = FirxtureWith(pinned.clone(), Vec::new());
+    let with_scene = FirxtureWith(pinned.clone(), vec![Step { tool: "zone".into(), arguments: serde_json::json!({}) }]);
+    assert!(plain.ok && with_scene.ok, "both pass: plain {} / scene {}", plain.detail, with_scene.detail);
+    assert_eq!(plain.answer, with_scene.answer, "a scene does not change what the pinned call answers");
+    fn FirxtureWith(expect: serde_json::Value, steps: Vec<Step>) -> wa_engine::prove::Outcome {
+        let components = std::env::var("WA_COMPONENTS_DIR").unwrap_or_default();
+        let fixture = Fixture { name: "the pinned call".into(), tool: "zone".into(), arguments: serde_json::json!({}), expect, why: None, steps };
+        run_one("tz", &fixture, Path::new(&components))
+    }
+}
