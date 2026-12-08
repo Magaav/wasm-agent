@@ -15,6 +15,8 @@
 //! * `proof_key` is what a proof is stored under: impl + interface + the interface digests of the modules this one
 //!   imports. A dependency whose IMPL changed does not move a dependent's proof key; only an interface change does,
 //!   and that is exactly the "re-prove the direct dependents, and nothing else" rule the brief asks for.
+pub mod prove;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -168,6 +170,8 @@ fn hex(bytes: &[u8]) -> String {
     }
     out
 }
+
+pub fn digest_of(bytes: &[u8]) -> String { sha256(bytes) }
 
 fn sha256(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -432,6 +436,21 @@ impl Store {
         let (prefix, rest) = key.split_at(2.min(key.len()));
         self.root.join(kind).join(prefix).join(rest)
     }
+
+    /// Replace a record whose bytes a DIFFERENT prover wrote. A proof is meaningful only for the engine that
+    /// made it, so a record under the same proof key from another prover is stale, not a conflict.
+    pub fn put_over(&self, kind: &str, key: &str, bytes: &[u8]) -> Result<bool, Error> {
+        let path = self.path_for(kind, key);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| Error::Io(parent.to_path_buf(), error))?;
+        }
+        let temp = path.with_extension("tmp");
+        fs::write(&temp, bytes).map_err(|error| Error::Io(temp.clone(), error))?;
+        fs::rename(&temp, &path).map_err(|error| Error::Io(path.clone(), error))?;
+        Ok(true)
+    }
+    /// Where a key lives, for a caller that wants to name the file it read or wrote.
+    pub fn path_for_reading(&self, kind: &str, key: &str) -> PathBuf { self.path_for(kind, key) }
 
     pub fn has(&self, kind: &str, key: &str) -> bool {
         self.path_for(kind, key).exists()

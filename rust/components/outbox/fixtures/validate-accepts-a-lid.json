@@ -1,0 +1,13 @@
+{
+  "name": "validate accepts a LID, which this contract calls sendable",
+  "tool": "validate",
+  "arguments": {
+    "chat": "123456789012345@lid",
+    "text": "hello"
+  },
+  "expect": {
+    "ok": true,
+    "chat": "123456789012345@lid"
+  },
+  "why": "MAYBE_SENDABLE: wa-whatsapp-outbox lists lid beside s.whatsapp.net; a fixture that refused it was MY assumption, corrected against the crate (08/12)"
+}
