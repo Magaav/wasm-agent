@@ -14,6 +14,14 @@ local operator={role='master',user_id='master'}
 local boot=mode.node_default()
 check(boot.enabled==true and boot.limit==1 and boot.source=='bootstrap','a node starts on, limit 1: '..json.encode(boot))
 check(tool_policy.limit('subagent')==1,'the spawn reads the node limit')
+-- A node with no saved value may be started off by its environment; the screen's saved value wins later.
+do
+  local real=host.getenv
+  host.getenv=function(k) if k=='WASM_AGENT_ORCHESTRATION_DEFAULT' then return 'off' end return real(k) end
+  local env_default=mode.node_default()
+  host.getenv=real
+  check(env_default.enabled==false and env_default.source=='environment','WASM_AGENT_ORCHESTRATION_DEFAULT=off starts a node off: '..json.encode(env_default))
+end
 
 -- memory.start_session alone never applies it: tests, wakes and peers keep what they had.
 local plain=memory.start_session('','chat',{user_id='master'})

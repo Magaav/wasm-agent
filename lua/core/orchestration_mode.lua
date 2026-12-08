@@ -46,6 +46,12 @@ function M.node_default()
     end
   end
   local fact=dofile('lua/core/tool_policy.lua').FACTS.subagent.top
+  -- A node with no saved value may be started with WASM_AGENT_ORCHESTRATION_DEFAULT=off (a headless node, or a
+  -- test row about something else that drives a fresh `wa chat` through effects); the screen's saved value wins.
+  local from_env=tostring(host.getenv('WASM_AGENT_ORCHESTRATION_DEFAULT') or ''):lower()
+  if from_env=='off' or from_env=='on' then
+    return {enabled=from_env=='on',limit=tonumber(fact.limit) or 1,revision=0,source='environment'}
+  end
   return {enabled=true,limit=tonumber(fact.limit) or 1,revision=0,source='bootstrap'}
 end
 -- The operator at THIS node only: never a child, never a peer's call, never a non-master role.

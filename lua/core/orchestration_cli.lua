@@ -26,7 +26,14 @@ end
 function M.views(ctx)
   ctx = ctx or { role = 'master' }
   local mode = dofile('lua/core/orchestration_mode.lua')
-  local node = mode.node_default()
+  -- Unknown is never guessed: a store this view cannot read (a prefetch before the ledger is set up) draws the
+  -- screen with that said, and no row that would change what it could not read.
+  local read_ok, node = pcall(mode.node_default)
+  if not read_ok or type(node) ~= 'table' then
+    return { balloon.page({ title = 'Orchestration',
+      lines = { 'This node: unknown - its setting could not be read (' .. tostring(node) .. ')', 'Esc closes' },
+      options = {} }) }
+  end
   local session = { enabled = false, revision = 0 }
   if type(ctx.session_id) == 'string' and ctx.session_id ~= '' then
     local ok, value = pcall(mode.read, ctx.session_id)
