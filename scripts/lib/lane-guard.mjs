@@ -69,6 +69,13 @@ export function waAncestor(startPid = process.pid) {
 // node runs. Before this, lane-owner refused under ANY wa and queue.mjs approve asked nobody at all - so the session
 // he was talking to could not clear a lane it had stopped, and a subagent could approve its own diff.
 //
+// AMENDED 08/12 by Victor: a TOP-LEVEL session may approve its own work - "top session should not need me for
+// anything". The turn marker (WASM_AGENT_IN_TURN) is not the test it used to be: every tool call inside a session's
+// turn carries it, top-level or not. What makes a caller spawned is its POSITION (a second wa, a worker, a script,
+// no terminal: the lineage below) and WASM_AGENT_PROVENANCE=child (a subagent task). An approval by a top-level
+// session is still recorded as a SELF-REVIEW, with the evidence in the audit line, and it still names one sha and
+// one policy hash.
+//
 // WHAT IT READS. The host stamps the shells of spawned work (rust/wa-operations-runner: a subagent task carries
 // WASM_AGENT_PROVENANCE=child and WASM_AGENT_IN_TURN=1, a node-run turn WASM_AGENT_IN_TURN=1), the factory stamps its
 // workers (LANE_MARKERS), and /proc says what is above this process. Top-level is the NARROW case and everything
@@ -116,11 +123,17 @@ export function operatorVerdict(opts = {}) {
     const value = env[marker];
     if (typeof value === 'string' && value.trim() !== '') return spawned(`${marker} is set`);
   }
-  if (String(env.WASM_AGENT_IN_TURN || '') === '1') return spawned('WASM_AGENT_IN_TURN=1: a turn the node or a parent session runs');
+  // A TURN IS NOT A SPAWN (Victor, 08/12: "top level session should be able to aprove its own work ... top session
+  // should not need me for anything", and a top-level session carries a frontier model). WASM_AGENT_IN_TURN=1 says a
+  // turn is running, and EVERY tool call a session makes carries it - so on its own it cannot decide who is asking.
+  // The lineage below decides, and it is the part that knows: a turn inside the session a human typed is that
+  // session's own judgement, recorded as a self-review; a turn inside a worker, under a second wa, or with
+  // WASM_AGENT_PROVENANCE=child (refused just above) is still spawned work and still refused.
+  const inTurn = String(env.WASM_AGENT_IN_TURN || '') === '1';
   if (String(env.WASM_AGENT_PROVENANCE || '') === 'child') return spawned('WASM_AGENT_PROVENANCE=child: a subagent task');
   const above = (opts.lineage || lineage)();
   const sessions = above.filter(isWaSession);
-  if (sessions.length === 0) return {allowed: true, who: 'operator', why: 'no wa session is above this process'};
+  if (sessions.length === 0) return {allowed: true, who: 'operator', in_turn: inTurn, why: 'no wa session is above this process'};
   if (sessions.length > 1) return spawned(`wa (pid ${sessions[0].pid}) was started under another wa session (pid ${sessions[1].pid})`);
   const session = sessions[0];
   const parent = above[above.indexOf(session) + 1];
@@ -128,7 +141,8 @@ export function operatorVerdict(opts = {}) {
   if (!parent) return spawned(`what started wa (pid ${session.pid}) cannot be read`);
   if (!PROMPT_SHELLS.has(parent.base)) return spawned(`wa (pid ${session.pid}) was started by ${parent.base || 'an unnamed program'}, not by a shell`);
   if (parent.argv.slice(1).some(arg => !arg.startsWith('-') || arg === '-c')) return spawned(`wa (pid ${session.pid}) was started by a script (${parent.argv.slice(0, 3).join(' ')}), not typed at a prompt`);
-  return {allowed: true, who: 'top-level session', why: `wa (pid ${session.pid}) was typed at a ${parent.base} prompt on a terminal`};
+  return {allowed: true, who: 'top-level session', in_turn: inTurn,
+    why: `wa (pid ${session.pid}) was typed at a ${parent.base} prompt on a terminal${inTurn ? ', and this call runs in that session\'s own turn' : ''}`};
 }
 
 // ---------------------------------------------------------------- which session is asking
