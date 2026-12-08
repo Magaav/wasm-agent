@@ -59,6 +59,8 @@ pub struct Report {
     pub ms: u128,
     pub record: Option<PathBuf>,
     pub outcomes: Vec<Outcome>,
+    /// True when this answer came from a record under the proof key: the fixtures did not run.
+    pub cached: bool,
 }
 
 /// The files a module's `tests` claim names, from the tree's own file list. Empty means the module has declared nothing
@@ -167,8 +169,14 @@ pub fn run_one(component: &str, fixture: &Fixture, dir: &Path) -> Outcome {
     Outcome { fixture: fixture.name.clone(), ok, detail, answer: tool_answer, expected: fixture.expect.clone() }
 }
 
-/// Prove a module: digests + its declared tests -> its fixtures -> its component -> a record under the proof key.
-pub fn prove(root: &Path, map: &Map, id: &str, toolchain: &str, store: &Store) -> Result<Report> {
+/// Prove a module: its record if this engine already has one for this key, else digests -> tests -> fixtures ->
+/// component -> a record under the proof key.
+///
+/// THE CACHE IS THE POINT OF THE KEY. The proof key already names the module's impl, its tests, its imported
+/// interfaces and (through the prover below) the engine that would run them, so a record found under it is this
+/// engine's answer FOR THIS INPUT: answering from it is not a shortcut around the proof, it is the proof. \`refresh\`
+/// runs the fixtures again and is the only way to spend that time twice.
+pub fn prove(root: &Path, map: &Map, id: &str, toolchain: &str, store: &Store, refresh: bool) -> Result<Report> {
     let tracked = crate::tracked_files(root)?;
     // GIT OBJECT IDS, NOT 74.7 MB OF BYTES (08/12): the content path cost 700 ms of wall on every proof, of which the
     // fixtures were 15 ms. The ids path answers the same question in about 100 ms and is what the digest command
@@ -182,6 +190,9 @@ pub fn prove(root: &Path, map: &Map, id: &str, toolchain: &str, store: &Store) -
         interfaces.insert(module.id.clone(), crate::interface_digest(root, map, &module.id, &tracked)?);
     }
     let key = crate::digests_for_inputs(root, map, id, &tracked, toolchain, &interfaces, &ids, false)?;
+    let prover = crate::digests_for_inputs(root, map, "wa-engine", &tracked, toolchain, &interfaces, &ids, false)
+        .map(|digests| digests.impl_digest)
+        .unwrap_or_else(|_| toolchain.to_string());
     let mut tests = sha2::Sha256::new();
     tests.update(b"wa-tests-v1");
     for path in test_files(map, id, &tracked) {
@@ -192,8 +203,30 @@ pub fn prove(root: &Path, map: &Map, id: &str, toolchain: &str, store: &Store) -
         tests.update(b"\n");
     }
     let tests_digest = format!("{:x}", tests.finalize());
-    // A module's tests are part of what is proven, so they are part of the key the record is stored under.
     let proof_key = crate::digest_of(format!("{}{}", key.proof_key, tests_digest).as_bytes());
+
+    if !refresh {
+        if let Some(raw) = store.get("proofs", &proof_key)? {
+            let record: serde_json::Value = serde_json::from_slice(&raw).unwrap_or(serde_json::Value::Null);
+            let recorded_by = record.get("prover").and_then(|value| value.as_str()).unwrap_or("");
+            if recorded_by == prover {
+                let verdict = record.get("verdict").and_then(|value| value.as_str()).unwrap_or("red").to_string();
+                return Ok(Report {
+                    module: id.to_string(),
+                    verdict,
+                    proof_key: proof_key.clone(),
+                    tests: tests_digest,
+                    fixtures: record.get("fixtures").and_then(|value| value.as_u64()).unwrap_or(0) as usize,
+                    failed: record.get("failed").and_then(|value| value.as_u64()).unwrap_or(0) as usize,
+                    ms: 0,
+                    record: Some(store.path_for_reading("proofs", &proof_key)),
+                    outcomes: Vec::new(),
+                    cached: true,
+                });
+            }
+        }
+    }
+
     let dir = root.join(map.get(id).and_then(|module| module.paths.first()).map(|pattern| pattern.trim_end_matches("/**")).context("module declares no directory pattern")?);
     let fixtures = load_fixtures(root, map, id, &tracked)?;
     if fixtures.is_empty() {
@@ -204,9 +237,6 @@ pub fn prove(root: &Path, map: &Map, id: &str, toolchain: &str, store: &Store) -
     let failed = outcomes.iter().filter(|outcome| !outcome.ok).count();
     let ms = started.elapsed().as_millis();
     let verdict = if failed == 0 { "green" } else { "red" };
-    let prover = crate::digests_for_inputs(root, map, "wa-engine", &tracked, toolchain, &interfaces, &ids, false)
-        .map(|digests| digests.impl_digest)
-        .unwrap_or_else(|_| toolchain.to_string());
     let record_value = serde_json::json!({
         "v": 1,
         "module": id,
@@ -222,17 +252,7 @@ pub fn prove(root: &Path, map: &Map, id: &str, toolchain: &str, store: &Store) -
         "ms": ms,
         "failures": outcomes.iter().filter(|outcome| !outcome.ok).map(|outcome| outcome.detail.clone()).collect::<Vec<String>>(),
     });
-    let bytes = record_value.to_string();
-    let existing = store.get("proofs", &proof_key)?.and_then(|raw| String::from_utf8(raw).ok());
-    let same_prover = existing
-        .as_deref()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
-        .and_then(|value| value.get("prover").and_then(|stamped| stamped.as_str()).map(str::to_string))
-        .map(|stamped| stamped == prover)
-        .unwrap_or(false);
-    if !same_prover {
-        store.put_over("proofs", &proof_key, bytes.as_bytes())?;
-    }
+    store.put_over("proofs", &proof_key, record_value.to_string().as_bytes())?;
     let record = Some(store.path_for_reading("proofs", &proof_key));
     Ok(Report {
         module: id.to_string(),
@@ -244,5 +264,6 @@ pub fn prove(root: &Path, map: &Map, id: &str, toolchain: &str, store: &Store) -
         ms,
         record,
         outcomes,
+        cached: false,
     })
 }

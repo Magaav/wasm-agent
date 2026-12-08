@@ -162,7 +162,9 @@ fn run() -> Result<(), Error> {
             let store = Store::at(root);
             // prove() keeps anyhow for its context chains; the CLI speaks the crate's own Error, so the
             // conversion happens here, once, with the chain printed in full.
-            let report = wa_engine::prove::prove(&tree, &map, &id, &toolchain, &store)
+            // --refresh is the one way to spend a proof's time twice: without it a record under the proof key answers.
+            let refresh = args.iter().any(|item| item == "--refresh");
+            let report = wa_engine::prove::prove(&tree, &map, &id, &toolchain, &store, refresh)
                 .map_err(|error| Error::Bad(format!("{error:#}")))?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
