@@ -1,0 +1,16 @@
+{
+  "name": "constants answer the outbox contract's own numbers",
+  "tool": "constants",
+  "arguments": {},
+  "expect": {
+    "queue": "email.outbox",
+    "fresh_ms": 300000,
+    "max_attempts": 3,
+    "max_recipients": 50,
+    "max_subject": 900,
+    "max_body": 40000,
+    "max_attachments": 3,
+    "max_attachment_bytes": 24576
+  },
+  "why": "every number is a promise a caller relies on: the queue a send goes to, how long an answer stays fresh, how many attempts it may take, and the bounds that turn a valid send into a refusal. Pinned exactly, so a drifted bound is a red proof before a caller sees it."
+}
