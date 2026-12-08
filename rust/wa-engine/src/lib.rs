@@ -139,6 +139,27 @@ pub fn pattern_matches(pattern: &str, path: &str) -> bool {
     walk(&pattern_parts, &path_parts)
 }
 
+
+/// The same semantics as `pattern_matches`, for the hot path: a trailing `/**` and a trailing `/` are prefix tests,
+/// which is what nearly every pattern in the map is. Falling back to the full matcher keeps ONE semantics; this is only
+/// a cheaper route to it.
+pub fn pattern_matches_fast(pattern: &str, path: &str) -> bool {
+    if let Some(prefix) = pattern.strip_suffix("/**") {
+        return path.len() > prefix.len()
+            && path.starts_with(prefix)
+            && path.as_bytes().get(prefix.len()) == Some(&b'/');
+    }
+    if let Some(prefix) = pattern.strip_suffix('/') {
+        return path.len() > prefix.len()
+            && path.starts_with(prefix)
+            && path.as_bytes().get(prefix.len()) == Some(&b'/');
+    }
+    if !pattern.contains('*') {
+        return pattern == path;
+    }
+    pattern_matches(pattern, path)
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // digests
 // ---------------------------------------------------------------------------------------------------------------
@@ -217,7 +238,7 @@ pub fn module_files(map: &Map, id: &str, tracked: &[String]) -> Vec<String> {
     let patterns: Vec<&str> = module.paths.iter().map(|pattern| pattern.as_str()).collect();
     let mut files: Vec<String> = tracked
         .iter()
-        .filter(|path| patterns.iter().any(|pattern| pattern_matches(pattern, path)))
+        .filter(|path| patterns.iter().any(|pattern| pattern_matches_fast(pattern, path)))
         .cloned()
         .collect();
     files.sort();
@@ -313,7 +334,7 @@ pub fn interface_digest(root: &Path, map: &Map, id: &str, tracked: &[String]) ->
     }
     let mut files: Vec<String> = tracked
         .iter()
-        .filter(|path| module.wit.iter().any(|pattern| pattern_matches(pattern, path)))
+        .filter(|path| module.wit.iter().any(|pattern| pattern_matches_fast(pattern, path)))
         .cloned()
         .collect();
     if files.is_empty() {
@@ -663,7 +684,7 @@ pub fn impl_digest_from(map: &Map, id: &str, inputs: &Inputs, toolchain: &str, d
     hasher.update(b"\0");
     let mut files = 0;
     for (path, oid) in &inputs.ids {
-        if !patterns.iter().any(|pattern| pattern_matches(pattern, path)) {
+        if !patterns.iter().any(|pattern| pattern_matches_fast(pattern, path)) {
             continue;
         }
         files += 1;
