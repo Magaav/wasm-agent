@@ -38,6 +38,10 @@ pub struct Module {
     pub wit: Vec<String>,
     #[serde(default)]
     pub imports: Vec<String>,
+    /// What PROVES this module (its fixtures, a row set). A separate claim from path ownership: fixtures/ has
+    /// one owner in the partition, while fixtures/outbox/ is what proves outbox.
+    #[serde(default)]
+    pub tests: Vec<String>,
     #[serde(default)]
     pub boundary: Option<String>,
     #[serde(default)]
