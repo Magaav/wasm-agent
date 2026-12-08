@@ -29,6 +29,68 @@ end
 -- mode, its policy fact must let a script call it (lua/core/tool_policy.lua); without code mode, orchestration
 -- declares it beside the other tools (lua/core/envelope.lua). Read on a copy of ctx: the code-mode pin writes
 -- into the ctx it is given.
+-- THE NODE'S OWN DEFAULT (Victor, 08/12): every node starts with top-level orchestration ON and a limit of
+-- one running child per session, and the operator changes either on THAT node's /orchestration screen
+-- (lua/core/orchestration_cli.lua). Nothing here is pushed to another node. Until the screen saves a value
+-- the node reads the bootstrap below, whose limit is lua/core/tool_policy.lua's `subagent.top.limit`.
+local NODE_KEY='orchestration-node-default'
+local NODE_LIMIT_MAX=8
+M.NODE_LIMIT_MAX=NODE_LIMIT_MAX
+function M.node_default()
+  local raw=memory.meta_get(NODE_KEY)
+  if raw then
+    local ok,value=pcall(json.decode,raw)
+    if ok and type(value)=='table' and type(value.enabled)=='boolean' and tonumber(value.limit)
+        and tonumber(value.limit)>=1 and tonumber(value.limit)<=NODE_LIMIT_MAX then
+      return {enabled=value.enabled,limit=math.floor(tonumber(value.limit)),revision=tonumber(value.revision) or 0,source='set'}
+    end
+  end
+  local fact=dofile('lua/core/tool_policy.lua').FACTS.subagent.top
+  -- A node with no saved value may be started with WASM_AGENT_ORCHESTRATION_DEFAULT=off (a headless node, or a
+  -- test row about something else that drives a fresh `wa chat` through effects); the screen's saved value wins.
+  local from_env=tostring(host.getenv('WASM_AGENT_ORCHESTRATION_DEFAULT') or ''):lower()
+  if from_env=='off' or from_env=='on' then
+    return {enabled=from_env=='on',limit=tonumber(fact.limit) or 1,revision=0,source='environment'}
+  end
+  return {enabled=true,limit=tonumber(fact.limit) or 1,revision=0,source='bootstrap'}
+end
+-- The operator at THIS node only: never a child, never a peer's call, never a non-master role.
+function M.set_node_default(args,ctx)
+  ctx=ctx or {};args=args or {}
+  if ctx.subagent or ctx.remote or not users.is_master(ctx.role) then return {error='orchestration_operator_only'} end
+  if args.enabled~=nil and type(args.enabled)~='boolean' then return {error='orchestration_enabled_required'} end
+  local limit=args.limit
+  if limit~=nil then
+    limit=tonumber(limit)
+    if not limit or limit%1~=0 or limit<1 or limit>NODE_LIMIT_MAX then
+      return {error='orchestration_limit_out_of_range: the subagent limit is a whole number from 1 to '..NODE_LIMIT_MAX,effect='none'}
+    end
+  end
+  return memory.transaction(function()
+    local current=M.node_default()
+    local value={enabled=current.enabled,limit=current.limit,revision=current.revision+1}
+    if args.enabled~=nil then value.enabled=args.enabled end
+    if limit~=nil then value.limit=limit end
+    memory.meta_set(NODE_KEY,json.encode(value))
+    value.source='set'
+    return {ok=true,node_default=value}
+  end)
+end
+-- Written into a NEW top-level session by its interactive front door (wa chat, /new): the session then
+-- carries its own setting, like one the operator toggled, so every reader of M.read is unchanged and a
+-- session that already exists - or one a test, a wake or a peer starts - is never flipped by the default.
+-- A role whose scripts cannot reach `subagent` is left off: the default never builds the 08/12 deadlock.
+function M.apply_default(id,ctx)
+  ctx=ctx or {}
+  if ctx.subagent or ctx.remote or type(id)~='string' or id=='' then return nil end
+  if memory.meta_get(key(id)) then return nil end
+  local default=M.node_default()
+  if not default.enabled then return nil end
+  if dofile('lua/core/tool_policy.lua').fence('subagent',{role=ctx.role or 'master'}) then return nil,'subagent_fenced' end
+  local value={enabled=true,revision=1,thread=id,source='node_default'}
+  memory.meta_set(key(id),json.encode(value))
+  return value
+end
 function M.reaches_subagent(ctx)
   local role=ctx.role or 'master'
   local probe={role=role,user_id=ctx.user_id,session_id=ctx.session_id}

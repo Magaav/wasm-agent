@@ -384,6 +384,9 @@ function environment(home) {
     WASM_AGENT_HOME: home,
     WASM_AGENT_LUA_ROOT: REPO,
     WA_INSTALL_DIR: INSTALL_DIR,
+    // This row is about Esc, not routing: its fixture model runs bash directly, which a fresh node's
+    // orchestration default (on since 08/12, lua/core/orchestration_mode.lua) would refuse before Esc.
+    WASM_AGENT_ORCHESTRATION_DEFAULT: 'off',
     WASM_AGENT_PROVIDER: 'opencode-go',
     WASM_AGENT_LLM_BASE_URL: 'http://127.0.0.1:' + PORT,
     WASM_AGENT_LLM_API_KEY: 'test-only',
