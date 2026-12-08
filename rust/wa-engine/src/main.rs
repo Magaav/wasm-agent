@@ -61,6 +61,27 @@ fn run() -> Result<(), Error> {
             let tracked = tracked_files(&tree)?;
             let toolchain = toolchain_of(&args);
             let only = arg(&args, "--module");
+            let commit = arg(&args, "--commit");
+            let allow_dirty = args.iter().any(|item| item == "--allow-dirty");
+            // ONE OWNER FOR A MODULE'S IDENTITY: git's object ids (4 ms for this tree, against 1.4 s of content
+            // hashing). A commit reads its own tree; the default reads the index. A working tree that differs from
+            // git's record has no id for its changes, so it is REFUSED by name unless --allow-dirty asks for the
+            // working bytes instead - which lands in a different namespace and can never pass for a commit's proof.
+            let inputs = wa_engine::inputs(&tree, commit.as_deref())?;
+            if inputs.dirty > 0 && !allow_dirty {
+                return Err(Error::Bad(format!(
+                    "digest: {} path(s) differ from git's record, so there is no object id for them; commit them, or pass --allow-dirty to digest the working bytes (namespace wa-impl-dirty-v1)",
+                    inputs.dirty
+                )));
+            }
+            if let Some(rev) = &commit {
+                let head = wa_engine::head_rev(&tree)?;
+                if rev != "HEAD" && rev != &head {
+                    return Err(Error::Bad(format!(
+                        "digest --commit {rev}: only the checked-out commit can be digested so far - the interface digest reads a module's worlds from the tree, not from the commit. That limit is named here rather than guessed at."
+                    )));
+                }
+            }
             let mut interfaces: BTreeMap<String, Option<String>> = BTreeMap::new();
             for module in &map.modules {
                 interfaces.insert(module.id.clone(), wa_engine::interface_digest(&tree, &map, &module.id, &tracked)?);
@@ -72,11 +93,26 @@ fn run() -> Result<(), Error> {
                         continue;
                     }
                 }
-                rows.push(digests_for(&tree, &map, &module.id, &tracked, &toolchain, &interfaces)?);
+                // A DIRTY TREE IS DIGESTED FROM ITS BYTES, NOT ITS IDS: the index holds the id of what was staged,
+                // and a file changed since has no id for its current content. The content path is slower and lands
+                // in its own namespace (wa-impl-v1), so it can never be mistaken for a commit's digest.
+                if inputs.dirty > 0 {
+                    rows.push(wa_engine::digests_for(&tree, &map, &module.id, &tracked, &toolchain, &interfaces)?);
+                } else {
+                    rows.push(wa_engine::digests_for_inputs(
+                        &tree, &map, &module.id, &tracked, &toolchain, &interfaces, &inputs, false,
+                    )?);
+                }
             }
             if only.is_some() && rows.is_empty() {
                 return Err(Error::Bad(format!("no module {} in the map", only.unwrap())));
             }
+            eprintln!(
+                "wa-engine: digest inputs from {} ({} paths{})",
+                if commit.is_some() { "the commit" } else { "the index" },
+                inputs.ids.len(),
+                if inputs.dirty > 0 { format!(", {} dirty: the WORKING BYTES (content path, wa-impl-v1)", inputs.dirty) } else { String::new() }
+            );
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&rows).unwrap());
             } else {
