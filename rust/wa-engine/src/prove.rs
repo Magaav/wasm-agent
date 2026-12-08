@@ -25,7 +25,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::{digests, pattern_matches, Map, Store};
+use crate::{pattern_matches, Map, Store};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Fixture {
@@ -170,12 +170,18 @@ pub fn run_one(component: &str, fixture: &Fixture, dir: &Path) -> Outcome {
 /// Prove a module: digests + its declared tests -> its fixtures -> its component -> a record under the proof key.
 pub fn prove(root: &Path, map: &Map, id: &str, toolchain: &str, store: &Store) -> Result<Report> {
     let tracked = crate::tracked_files(root)?;
-    let all = digests(root, map, &tracked, toolchain)?;
-    let key = all
-        .iter()
-        .find(|digests| digests.id == id)
-        .with_context(|| format!("no digests for module {id}"))?
-        .clone();
+    // GIT OBJECT IDS, NOT 74.7 MB OF BYTES (08/12): the content path cost 700 ms of wall on every proof, of which the
+    // fixtures were 15 ms. The ids path answers the same question in about 100 ms and is what the digest command
+    // already uses; the judge below pins the two to ONE proof key, so this cannot change what a proof means.
+    let ids = crate::inputs(root, None)?;
+    if ids.dirty > 0 {
+        bail!("prove: {} path(s) differ from git record, so there is no object id for them; a proof is of a commit or of a clean tree - commit, or use digest --allow-dirty to look at the bytes", ids.dirty);
+    }
+    let mut interfaces: std::collections::BTreeMap<String, Option<String>> = std::collections::BTreeMap::new();
+    for module in &map.modules {
+        interfaces.insert(module.id.clone(), crate::interface_digest(root, map, &module.id, &tracked)?);
+    }
+    let key = crate::digests_for_inputs(root, map, id, &tracked, toolchain, &interfaces, &ids, false)?;
     let mut tests = sha2::Sha256::new();
     tests.update(b"wa-tests-v1");
     for path in test_files(map, id, &tracked) {
@@ -198,11 +204,9 @@ pub fn prove(root: &Path, map: &Map, id: &str, toolchain: &str, store: &Store) -
     let failed = outcomes.iter().filter(|outcome| !outcome.ok).count();
     let ms = started.elapsed().as_millis();
     let verdict = if failed == 0 { "green" } else { "red" };
-    let prover = all
-        .iter()
-        .find(|digests| digests.id == "wa-engine")
-        .map(|digests| digests.impl_digest.clone())
-        .unwrap_or_else(|| toolchain.to_string());
+    let prover = crate::digests_for_inputs(root, map, "wa-engine", &tracked, toolchain, &interfaces, &ids, false)
+        .map(|digests| digests.impl_digest)
+        .unwrap_or_else(|_| toolchain.to_string());
     let record_value = serde_json::json!({
         "v": 1,
         "module": id,

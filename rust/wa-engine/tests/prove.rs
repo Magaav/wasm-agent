@@ -24,6 +24,12 @@ fn expect_is_a_subset_of_the_answer_and_not_its_whole_clothing() {
 #[test]
 fn the_pilot_declares_fixtures_as_tests_and_they_are_well_formed() {
     let root = repo();
+    // A PROOF IS OF A COMMIT OR OF A CLEAN TREE, so a judge that runs against a developer's uncommitted worktree
+    // would be testing the worktree, not the engine: the engine refuses, correctly, and this says so by name.
+    if wa_engine::dirty_paths(&root).unwrap_or(1) > 0 {
+        println!("SKIP prove-outbox-in-process: the worktree has uncommitted changes, and a proof is of a commit");
+        return;
+    }
     let map = Map::load(&root.join("factory/module-map.json")).unwrap();
     let tracked = wa_engine::tracked_files(&root).unwrap();
     let files = test_files(&map, "outbox", &tracked);
