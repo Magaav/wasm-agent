@@ -84,6 +84,56 @@ fi
 rows=$(printf '%s\n' "$report" | awk -F"\t" '$1 == "row" { print $2 }' | sort -u)
 
 # ---------------------------------------------------------------------------------------------------
+# THE ENGINE DECIDES, WHEN IT IS ASKED TO (phase 4, 08/12): WA_ENGINE_SELECTS=1 means the plan names the modules
+# and the modules name the rows. It is OFF by default and every failure below answers the WHOLE SUITE, exactly
+# like the rest of this file: a selection that cannot account for a path is not a selection.
+if [ "${WA_ENGINE_SELECTS:-}" = 1 ] && [ "$diff_mode" != 1 ]; then
+  # THE ENGINE DIFFS TREES, SO IT ANSWERS A BRANCH DIFF AND NOT A --paths WHAT-IF. Saying so is the honest
+  # half: a caller that named paths gets the old rules and a line that explains which authority answered.
+  printf '# engine selection: not consulted for a --paths call (the engine compares two trees); the old rules answered\n' >&2
+elif [ "${WA_ENGINE_SELECTS:-}" = 1 ]; then
+  engine_fail_closed() { printf '# engine selection: %s - the whole suite runs\n' "$1" >&2; printf '*\n'; exit 3; }
+  command -v cargo >/dev/null 2>&1 || engine_fail_closed "no cargo here to ask the engine"
+  # THE BASE IS A TREE, NOT A REV (the engine digests trees): the base commit is materialised once in a
+  # detached worktree this call owns and removes, exactly as the plan row does.
+  base_ref="${base:-}"
+  if [ -z "$base_ref" ]; then base_ref=$(git merge-base origin/main HEAD 2>/dev/null) || engine_fail_closed "no base to compare against"; fi
+  base_tree=$(mktemp -d "${TMPDIR:-/tmp}/wa-engine-base.XXXXXX") || engine_fail_closed "no scratch for the base tree"
+  base_dir="$base_tree/tree"
+  if ! git worktree add -q --detach "$base_dir" "$base_ref" 2>/dev/null; then
+    rm -rf "$base_tree"; engine_fail_closed "the base $base_ref could not be materialised"
+  fi
+  plan_json=$( ( cd rust && cargo run --quiet --offline -p wa-engine -- plan --base "$base_dir" --tree .. --map ../factory/module-map.json --toolchain "${WA_COMPONENT_TOOLCHAIN:-node-default}" --json ) 2>/dev/null ) || plan_json=''
+  git worktree remove --force "$base_dir" >/dev/null 2>&1 || true
+  rm -rf "$base_tree"
+  [ -n "$plan_json" ] || engine_fail_closed "the engine could not answer a plan for $base_ref"
+  [ -n "$plan_json" ] || engine_fail_closed "the engine answered no plan"
+  map_file=factory/module-map.json
+  [ -f "$map_file" ] || engine_fail_closed "no module map to read checks from"
+  engine_rows=$(printf '%s' "$plan_json" | node -e '
+    const fs = require("fs");
+    const plan = JSON.parse(fs.readFileSync(0, "utf8"));
+    const map = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    const byId = new Map(map.modules.map((m) => [m.id, m]));
+    const out = new Set();
+    for (const entry of plan.prove || []) {
+      const module = byId.get(entry.id);
+      // A MODULE THE PLAN NAMES MUST SAY WHAT PROVES IT: an absent checks field is an authoring gap, and a gap
+      // is not a clean bill - it is the whole suite, named.
+      if (!module || !Array.isArray(module.checks)) { console.error("engine selection: " + entry.id + " declares no checks field"); process.exit(3); }
+      for (const check of module.checks) out.add(check);
+    }
+    process.stdout.write([...out].join("\n") + (out.size ? "\n" : ""));
+  ' "$map_file") || engine_fail_closed "a planned module declares no checks field"
+  core=$( . scripts/lib/fast-rows.sh 2>/dev/null; wa_fast_core_checks 2>/dev/null | sort -u ) || core=''
+  [ -n "$core" ] || engine_fail_closed "the CORE rows could not be read"
+  rows=$(printf '%s\n%s\n' "$core" "$engine_rows" | sed '/^$/d' | sort -u)
+  printf '# engine selection: %s module(s) planned, %s row(s) after CORE\n' \
+    "$(printf '%s' "$plan_json" | node -e 'const p=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(String((p.prove||[]).length))')" \
+    "$(printf '%s\n' "$rows" | sed '/^$/d' | wc -l)" >&2
+fi
+
+# ---------------------------------------------------------------------------------------------------
 # THE RECORD MAY ONLY WIDEN (mission rows-record-their-inputs, item 1, Fable 02/12), and it FAILS CLOSED:
 # a selection that cannot consult a record which exists is not a selection, so it answers the whole suite and
 # says why (amend 1). A diff that changes the record or its reader is a diff that changes what every selection

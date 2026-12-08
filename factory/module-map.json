@@ -117,11 +117,19 @@
       "id": "factory-shell",
       "kind": "shell",
       "paths": [
-        "scripts/**",
-        "factory/**"
+        "scripts/**"
       ],
       "boundary": "none",
       "note": "the legacy factory and every row it runs; deleted in phase 6"
+    },
+    {
+      "id": "factory-map",
+      "kind": "shell",
+      "paths": [
+        "factory/**"
+      ],
+      "checks": [],
+      "note": "the module map and the factory data: its readers are gate rows in scripts/test.sh (the map checker, the plan/select/stack rows), which no narrowing can drop - so a change here NEEDS no fast.sh row, and saying so is what lets a module-only landing stay narrow"
     },
     {
       "id": "fixtures",
