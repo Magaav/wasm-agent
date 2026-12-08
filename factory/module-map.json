@@ -144,7 +144,11 @@
       "kind": "wasi-component",
       "paths": [
         "rust/components/graph/**"
-      ]
+      ],
+      "tests": [
+        "fixtures/graph/**"
+      ],
+      "note": "its index reads a compile-time tree, so the sandbox is what makes it provable: two seeded files in, an index that parsed them"
     },
     {
       "id": "harness-evaluator",

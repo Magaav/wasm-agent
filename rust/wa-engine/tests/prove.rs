@@ -137,6 +137,7 @@ fn a_scene_step_that_fails_refuses_the_fixture_by_name() {
         expect: serde_json::json!({}),
         why: None,
         steps: vec![Step { tool: "no_such_tool_in_this_component".into(), arguments: serde_json::json!({}) }],
+        sandbox: None,
     };
     let outcome = run_one("tz", &fixture, dir);
     assert!(!outcome.ok, "a fixture whose setup did not happen is not a pass");
@@ -160,7 +161,7 @@ fn a_scene_that_succeeds_keeps_the_pinned_promise_unchanged() {
     assert_eq!(plain.answer, with_scene.answer, "a scene does not change what the pinned call answers");
     fn FirxtureWith(expect: serde_json::Value, steps: Vec<Step>) -> wa_engine::prove::Outcome {
         let components = std::env::var("WA_COMPONENTS_DIR").unwrap_or_default();
-        let fixture = Fixture { name: "the pinned call".into(), tool: "zone".into(), arguments: serde_json::json!({}), expect, why: None, steps };
+        let fixture = Fixture { name: "the pinned call".into(), tool: "zone".into(), arguments: serde_json::json!({}), expect, why: None, steps, sandbox: None };
         run_one("tz", &fixture, Path::new(&components))
     }
 }
