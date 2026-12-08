@@ -91,7 +91,9 @@ fn staged(dir: &Path, id: &str, impl_digest: &str, bytes: &[u8]) -> Lock {
     let folder = release::folder_for(&releases, &lock.digest);
     std::fs::create_dir_all(folder.join(id)).unwrap();
     std::fs::write(folder.join(id).join(format!("{impl_digest}.wasm")), bytes).unwrap();
-    let record = release::Release { v: release::RELEASE_V, lock_digest: lock.digest.clone(), commit: lock.commit.clone(), modules: vec![id.to_string()] };
+    let mut pins = std::collections::BTreeMap::new();
+    pins.insert(id.to_string(), release::bytes_pin(&folder.join(id).join(format!("{impl_digest}.wasm"))).unwrap());
+    let record = release::Release { v: release::RELEASE_V, lock_digest: lock.digest.clone(), commit: lock.commit.clone(), modules: vec![id.to_string()], pins };
     std::fs::write(folder.join("release.json"), serde_json::to_vec(&record).unwrap()).unwrap();
     std::fs::write(folder.join("lock.json"), serde_json::to_vec(&lock).unwrap()).unwrap();
     lock
@@ -151,4 +153,30 @@ fn install_twice_is_the_same_bytes() {
     assert_eq!(written, 1, "a second install writes again and says so");
     assert_eq!(std::fs::read(into.join("tz.wasm")).unwrap(), first, "same bytes");
     assert_eq!(std::fs::read_to_string(into.join("tz.wasm.sha256")).unwrap(), pin, "same pin");
+}
+
+#[test]
+fn install_refuses_a_release_whose_bytes_were_tampered() {
+    let dir = std::env::temp_dir().join(format!("wa-install-tampered-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let lock = staged(&dir, "tz", &"a".repeat(64), b"the bytes the release recorded");
+    let folder = release::folder_for(&dir.join("releases"), &lock.digest);
+    let artifact = folder.join("tz").join(format!("{}.wasm", "a".repeat(64)));
+    std::fs::write(&artifact, b"the bytes the release recorded but one").unwrap();
+    let tree = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
+    let error = format!("{:#}", release::install(&lock, &tree, &folder, &dir.join("components")).unwrap_err());
+    assert!(error.contains("tz") && error.contains("recorded"), "the refusal names the module and what it found: {error}");
+}
+
+#[test]
+fn a_release_staged_before_pins_existed_still_installs() {
+    let dir = std::env::temp_dir().join(format!("wa-install-unpinned-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let lock = staged(&dir, "tz", &"b".repeat(64), b"old bytes");
+    let folder = release::folder_for(&dir.join("releases"), &lock.digest);
+    let old = serde_json::json!({"v": release::RELEASE_V, "lock_digest": lock.digest.clone(), "commit": lock.commit.clone(), "modules": ["tz"]});
+    std::fs::write(folder.join("release.json"), serde_json::to_vec(&old).unwrap()).unwrap();
+    let tree = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
+    let written = release::install(&lock, &tree, &folder, &dir.join("components")).unwrap();
+    assert_eq!(written, 1, "an unpinned release installs: refusing it would break every folder staged before this field");
 }
