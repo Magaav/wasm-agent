@@ -192,6 +192,13 @@ export function rejectionStopsTheLane(payload = {}) {
   if (String(payload.cause || '') === 'conflict' || /\bconflict\b/.test(text)) {
     return {stop: false, lane_bug: null, why: 'the branch does not apply to main; its owner rebases it and asks again'};
   }
+  // A STALE PROOF IS THE LANE WORKING, NOT FAILING (08/12): one landing moves main, and every other queued
+  // request was proved against the main that just moved. Rejecting it is right; stopping the lane for it is not -
+  // that turned one landing into forty minutes of idle lane and discarded the requests behind it. The owner
+  // re-requests and the door re-proves; the lane keeps serving.
+  if (String(payload.cause || '') === 'stale_sha' || /TIP MOVED|proof is for|proven on/i.test(text)) {
+    return {stop: false, lane_bug: null, why: 'the proof was for an older main: its owner re-requests and it is re-proved' };
+  }
   return {stop: true, lane_bug: null, why: null};
 }
 

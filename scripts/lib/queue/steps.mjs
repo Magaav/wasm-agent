@@ -103,10 +103,13 @@ export function landQuick({missionsDir, repo, landerRepo = null, dryRun = false}
     // install.
     const landedAnyway = await mainContains(pinRepo, pin.sha);
     if (landedAnyway) return {ok: true, cause: null, detail: 'landed; install pending', installPending: true, installError: text.trim().split("\n").slice(-3).join(" "), installAsked: asksInstall, ...base};
+    // A STALE PROOF IS NOT A POLICY REFUSAL. Measured 08/12: #88 landed, main moved, and #89 was rejected in the
+    // SAME SECOND with 'policy_refused' - because the generic /refused/ pattern ran before any stale pattern. The
+    // order below is the fix: what the request needs (a fresh proof) is decided before what the sender did wrong.
     const cause = /CONFLICT \(/.test(text) ? 'conflict'
+      : /TIP MOVED|proof is for|proven on|stale/i.test(text) ? 'stale_sha'
       : /own tests are red|own rows are red|FAIL /.test(text) ? 'own_rows_red'
       : /REFUSED|refused/.test(text) ? 'policy_refused'
-      : /TIP MOVED/.test(text) ? 'stale_sha'
       : 'other';
     const files = (text.match(/CONFLICT \([^)]*\): [^\n]* in (\S+)/g) || []).map((m) => m.split(' in ').pop());
     const rows = (text.match(/own tests are red:\s*([^\n]+)/) || [])[1] || '';
