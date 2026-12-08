@@ -24,12 +24,6 @@ fn expect_is_a_subset_of_the_answer_and_not_its_whole_clothing() {
 #[test]
 fn the_pilot_declares_fixtures_as_tests_and_they_are_well_formed() {
     let root = repo();
-    // A PROOF IS OF A COMMIT OR OF A CLEAN TREE, so a judge that runs against a developer's uncommitted worktree
-    // would be testing the worktree, not the engine: the engine refuses, correctly, and this says so by name.
-    if wa_engine::dirty_paths(&root).unwrap_or(1) > 0 {
-        println!("SKIP prove-outbox-in-process: the worktree has uncommitted changes, and a proof is of a commit");
-        return;
-    }
     let map = Map::load(&root.join("factory/module-map.json")).unwrap();
     let tracked = wa_engine::tracked_files(&root).unwrap();
     let files = test_files(&map, "outbox", &tracked);
@@ -71,6 +65,12 @@ fn a_file_that_is_not_a_fixture_is_refused_by_name() {
 
 #[test]
 fn the_pilot_component_is_proved_in_process_when_one_is_installed() {
+    // A PROOF IS OF A COMMIT OR OF A CLEAN TREE: on a developer's dirty worktree the engine refuses, correctly, so this
+    // judge says it did not run rather than failing on the worktree it was pointed at.
+    if wa_engine::dirty_paths(&repo()).unwrap_or(1) > 0 {
+        println!("SKIP prove-outbox-in-process: the worktree has uncommitted changes, and a proof is of a commit");
+        return;
+    }
     let components = std::env::var("WA_COMPONENTS_DIR").unwrap_or_default();
     if !Path::new(&components).join("outbox.wasm").is_file() {
         println!("SKIP prove-outbox-in-process: no outbox.wasm under WA_COMPONENTS_DIR ({components}); the gate builds it");
