@@ -196,3 +196,27 @@ fn a_module_with_no_world_has_no_interface_and_that_is_not_an_empty_digest() {
     assert_eq!(digests.interface, None);
     assert!(!digests.proof_key.is_empty());
 }
+
+// A MODULE OWN TESTS ARE PART OF WHAT MOVED. Measured 08/12: prove already folds the tests digest into the key it
+// caches under, so a changed fixture re-ran - but the plan compared proof keys only, and a fixture-only change
+// planned NOTHING, which would leave a landing that fixed a test covered by no module.
+#[test]
+fn fixture_move_plans_its_module() {
+    use wa_engine::{plan, Digests};
+    let module = |proof_key: &str, tests: Option<&str>| Digests {
+        id: "tz".into(),
+        impl_digest: "a".repeat(64),
+        interface: Some("b".repeat(64)),
+        proof_key: proof_key.into(),
+        tests: tests.map(|value| value.to_string()),
+        files: 1,
+        bytes: 10,
+    };
+    let before = vec![module(&"c".repeat(64), Some(&"d".repeat(64)))];
+    let after = vec![module(&"c".repeat(64), Some(&"e".repeat(64)))];
+    let planned = plan(&before, &after);
+    assert_eq!(planned.prove.len(), 1, "a fixture-only move must plan the module");
+    assert_eq!(planned.prove[0].why, "tests", "and it must say why");
+    let same = vec![module(&"c".repeat(64), Some(&"d".repeat(64)))];
+    assert_eq!(plan(&before, &same).prove.len(), 0, "nothing moved, nothing planned");
+}

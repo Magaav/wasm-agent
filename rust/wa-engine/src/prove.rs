@@ -35,6 +35,15 @@ pub struct Sandbox {
     pub files: std::collections::BTreeMap<String, String>,
 }
 
+/// One call in a scene: what to ask, never what to expect from it. A step that answers an error refuses the whole
+/// fixture by name, because a setup that silently did nothing would make the pinned call look like a passing proof.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Step {
+    pub tool: String,
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Fixture {
     pub name: String,
@@ -52,6 +61,13 @@ pub struct Fixture {
     /// writable, because a component that keeps state must be able to keep it.
     #[serde(default)]
     pub sandbox: Option<Sandbox>,
+    /// A SCENE: calls run, in order, BEFORE the pinned call. Every remaining module in the map has a promise that
+    /// needs state first (a memory row written, a graph indexed, a queue row leased), and a fixture that can only
+    /// pin a pure answer cannot reach them: measured 08/12, five modules were pinnable and the other 119 were not.
+    /// A step is {tool, arguments}; its ANSWER is discarded, because what a scene asserts is that the setup
+    /// SUCCEEDED, and the thing being proved is still the fixture own tool and expect below it.
+    #[serde(default)]
+    pub steps: Vec<Step>,
 
 }
 
@@ -228,8 +244,36 @@ fn sandbox_scratch(fixture: &Fixture) -> Option<PathBuf> {
     Some(root)
 }
 pub fn run_one(component: &str, fixture: &Fixture, dir: &Path) -> Outcome {
+    // A FIXTURE MAY HAVE BOTH: a sandbox (what the component can see) and a scene (what must happen before the
+    // pinned call). The sandbox is built first so the scene steps already see the seeded tree - a step that runs
+    // before the mount would be proving something about a directory the component does not have.
     let scratch = sandbox_scratch(fixture);
     let (env, dirs) = caps(dir, scratch.as_deref());
+    for (at, step) in fixture.steps.iter().enumerate() {
+        let request = serde_json::json!({
+            "component": component,
+            "action": "call",
+            "tool": step.tool,
+            "arguments": step.arguments,
+            "env": env,
+            "dirs": dirs,
+            "timeout_seconds": 30,
+        });
+        let answer = wa_kernel_runtime::components::mcp(&request);
+        let issued = answer.get("tool_call_issued").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        let ok = answer.get("ok") == Some(&serde_json::Value::Bool(true)) && issued;
+        if !ok {
+            let detail = format!(
+                "the scene step {} ({}) did not happen: {} ({}) - a fixture whose setup failed is not a pass",
+                at + 1,
+                step.tool,
+                answer.get("error").and_then(serde_json::Value::as_str).unwrap_or("no error named"),
+                answer.get("phase").and_then(serde_json::Value::as_str).unwrap_or("?")
+            );
+            if let Some(root) = &scratch { let _ = fs::remove_dir_all(root); }
+            return Outcome { fixture: fixture.name.clone(), ok: false, detail, answer: serde_json::Value::Null, expected: fixture.expect.clone() };
+        }
+    }
     let request = serde_json::json!({
         "component": component,
         "action": "call",
