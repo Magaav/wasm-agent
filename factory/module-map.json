@@ -95,8 +95,11 @@
       "paths": [
         "rust/components/email-index/**"
       ],
-      "checks": [],
-      "note": "no old-path check names it: the engine proof is its only cover, which is why a switched selection must keep the engine rows"
+      "tests": [
+        "fixtures/email-index/**"
+      ],
+      "note": "no old-path check names it: the engine proof is its only cover, which is why a switched selection cannot rely on rows alone",
+      "checks": []
     },
     {
       "id": "email-outbox",
