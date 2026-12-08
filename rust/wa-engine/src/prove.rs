@@ -161,7 +161,16 @@ fn caps(dir: &Path) -> (serde_json::Value, serde_json::Value) {
             }
         }
     }
-    let dirs = declared.get("dirs").cloned().unwrap_or_else(|| serde_json::json!([]));
+    // A MANIFEST LISTS PATHS; A GRANT LISTS {host, guest, write}. Passing the manifest's strings through made the
+    // loader refuse dirs by name - tz, which declares /etc, is the module that found it. Each path becomes a
+    // read-only grant of itself, mounted at the same place, which is the least it can be.
+    let mut dirs = Vec::new();
+    if let Some(paths) = declared.get("dirs").and_then(serde_json::Value::as_array) {
+        for path in paths.iter().filter_map(serde_json::Value::as_str) {
+            dirs.push(serde_json::json!({"host": path, "guest": path, "write": false}));
+        }
+    }
+    let dirs = serde_json::Value::Array(dirs);
     (serde_json::Value::Object(env), dirs)
 }
 
