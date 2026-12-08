@@ -22,6 +22,7 @@ local redact = dofile("lua/core/redact.lua")
 local telemetry = dofile("lua/core/telemetry.lua")
 local workspaces = dofile("lua/core/workspaces.lua")
 local hooks = dofile("lua/core/hooks.lua")
+local tool_policy = dofile("lua/core/tool_policy.lua")
 
 local M = {}
 
@@ -475,6 +476,70 @@ end
 
 -- Start one child. Ownership, depth and the allowed set are derived here; the
 -- caller supplies only the task, an optional profile, and approved overrides.
+-- THE SESSION'S SLOTS (lua/core/tool_policy.lua, `subagent.top.limit`): how many children one top-level
+-- session may have running at once. A start from a script and a direct start draw on the same count, and
+-- a child counts until it is settled - one in state `unknown` keeps its slot, because it may be running.
+-- A reservation holds a slot from the guard to the admission, so two starts racing between the read and
+-- host.subagent("start") cannot both pass; one older than SLOT_RESERVE_S is a start that died mid-way.
+local SLOT_RESERVE_S = 120
+local function slot_key(sid) return 'subagent-slots:' .. sid end
+local function slot_reservations(sid, now)
+  local ok, value = pcall(json.decode, memory.meta_get(slot_key(sid)) or '[]')
+  local held = {}
+  -- Each reservation is {id, at}: released by its id, because a clock reading does not survive a JSON round
+  -- trip digit for digit (measured: an exact-match release left the slot held).
+  for _, entry in ipairs(ok and type(value) == 'table' and value or {}) do
+    if type(entry) == 'table' and type(entry.id) == 'string' and type(entry.at) == 'number'
+        and now - entry.at < SLOT_RESERVE_S then held[#held + 1] = entry end
+  end
+  return held
+end
+local function running_children(ctx, sid)
+  local listed = json.decode(host.subagent("list", json.encode({ owner_user = ctx.user_id, session = sid })))
+  local ids = {}
+  for _, task in ipairs(type(listed) == 'table' and type(listed.subagents) == 'table' and listed.subagents or {}) do
+    if task.settled ~= true and tostring(task.parent_session_id or '') == sid then
+      ids[#ids + 1] = tostring(task.subagent_id or task.task_id or '?')
+    end
+  end
+  return ids
+end
+-- nil when a slot is free (and, with `reserve`, the reservation's stamp); the refusal when none is.
+function M.slot_guard(ctx, reserve)
+  if ctx.subagent or ctx.remote then return nil end
+  local sid = tostring(ctx.session_id or '')
+  if sid == '' then return nil end
+  local limit = tool_policy.limit('subagent')
+  if not limit then return nil end
+  local now = tonumber(host.now()) or 0
+  local ids = running_children(ctx, sid)
+  local held = slot_reservations(sid, now)
+  if #ids + #held >= limit then
+    for _ = 1, #held do ids[#ids + 1] = 'a start being admitted' end
+    return { error = 'subagent_session_limit: this session may run ' .. limit .. ' child at a time and '
+        .. (#ids) .. ' is running (' .. table.concat(ids, ', ') .. '); await, cancel or reconcile it first',
+      effect = 'none', not_started = true, limit = limit, running = ids }
+  end
+  if reserve then
+    local id = host.uuid()
+    held[#held + 1] = { id = id, at = now }
+    memory.meta_set(slot_key(sid), json.encode(held))
+    return nil, id
+  end
+  return nil
+end
+function M.slot_release(ctx, id)
+  local sid = tostring(ctx.session_id or '')
+  if sid == '' or not id then return end
+  pcall(memory.transaction, function()
+    local held = slot_reservations(sid, tonumber(host.now()) or 0)
+    for index, entry in ipairs(held) do
+      if entry.id == id then table.remove(held, index) break end
+    end
+    memory.meta_set(slot_key(sid), json.encode(held))
+  end)
+end
+
 function M.start(args, ctx)
   args = args or {}
   ctx = derive_ctx(ctx)
@@ -531,6 +596,11 @@ function M.start(args, ctx)
       dofile('lua/core/completions.lua').watch(existing.subagent_id,{user_id=ctx.user_id,role=ctx.role,remote=ctx.remote,session_id=existing.parent_session_id})
       return existing
     end
+  end
+  -- The session's slots, read before anything is written: a full session is refused without a shell.
+  do
+    local full = M.slot_guard(ctx, false)
+    if full then return full end
   end
 
   local initial_text = prompt
@@ -654,11 +724,26 @@ function M.start(args, ctx)
   -- and the admission has its own native lock and its own idempotency key: a repeated start with
   -- the same key finds the existing child and answers "deduplicated", which is the case the
   -- two-in-one transaction was there to cover.
+  local reserved
   local blocked = memory.transaction(function()
-    return dofile('lua/core/wave_autoflush.lua').admission_guard(ctx)
+    local held = dofile('lua/core/wave_autoflush.lua').admission_guard(ctx)
+    if held then return held end
+    -- The authoritative slot check, atomic with its reservation (the early one above only spares a shell).
+    local full, at = M.slot_guard(ctx, true)
+    reserved = at
+    return full
   end)
-  if blocked then return blocked end
-  local receipt = json.decode(host.subagent("start", json.encode(spec)))
+  if blocked then
+    -- A slot refusal comes after the shell was written: a session this attempt created is retired, as an
+    -- admission refusal retires it below; a reused shell stays with its key.
+    if blocked.not_started and not shell then pcall(memory.finish_session, session_id) end
+    return blocked
+  end
+  local started_ok, started = pcall(host.subagent, "start", json.encode(spec))
+  -- Admitted or not, the reservation ends here: an admitted child now holds the slot itself.
+  if reserved then M.slot_release(ctx, reserved) end
+  if not started_ok then error(started, 0) end
+  local receipt = json.decode(started)
   if type(receipt) ~= "table" then return { error = "subagent_runtime_error" } end
   if receipt.error then
     -- Admission failed. A refusal that means "come back later" keeps the shell: the coordinator
