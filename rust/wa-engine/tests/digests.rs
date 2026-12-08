@@ -26,22 +26,37 @@ fn the_commit_and_the_clean_index_name_the_same_inputs() {
 }
 
 #[test]
-fn the_fast_path_agrees_with_the_content_path_on_a_clean_tree() {
+fn the_two_namespaces_cover_the_same_files_and_agree_on_change() {
+    // TWO NAMESPACES, ONE COVERAGE. The content path names a file by the sha256 of its bytes (wa-impl-v1); the ids path
+    // names it by git's object id (wa-impl-v2). Their VALUES cannot be equal - and an earlier version of this judge
+    // asserted they were, which would have forced the engine back to hashing 74.7 MB. What must hold is what a digest
+    // MEANS: both cover the same set of files, both are deterministic, and a change to a file moves both.
     let root = repo();
     let map = Map::load(&root.join("factory/module-map.json")).unwrap();
     let tracked = wa_engine::tracked_files(&root).unwrap();
     let ifaces = interfaces(&root, &map, &tracked);
     let ids = inputs(&root, None).unwrap();
     if ids.dirty > 0 {
-        println!("SKIP fast-path-agrees: this tree has {} changed path(s), so there is no clean index to compare", ids.dirty);
+        println!("SKIP two-namespaces: this tree has {} changed path(s)", ids.dirty);
         return;
     }
-    // outbox is small and stable: its two moods must be the same digest.
     let content = digests(&root, &map, &tracked, "rustc-test").unwrap();
-    let fast = digests_for_inputs(&root, &map, "outbox", &tracked, "rustc-test", &ifaces, &ids, false).unwrap();
     let slow = content.iter().find(|digest| digest.id == "outbox").unwrap();
-    assert_eq!(fast.impl_digest, slow.impl_digest, "the ids path and the content path name the same impl");
-    assert_eq!(fast.proof_key, slow.proof_key, "and the same proof key");
+    let fast = digests_for_inputs(&root, &map, "outbox", &tracked, "rustc-test", &ifaces, &ids, false).unwrap();
+    assert_eq!(fast.files, slow.files, "both name the same number of files for outbox");
+    assert_eq!(fast.files, wa_engine::module_files(&map, "outbox", &tracked).len(), "and the map says how many");
+    assert_eq!(fast.interface, slow.interface, "the INTERFACE digest is the same work in both: it hashes normalised WIT");
+    assert_eq!(fast.impl_digest.len(), 64);
+    assert_ne!(fast.impl_digest, slow.impl_digest, "different namespaces name the same content differently, on purpose");
+    let mut changed = ids.clone();
+    for entry in changed.ids.iter_mut() {
+        if entry.0.starts_with("rust/components/outbox/") {
+            entry.1 = "0".repeat(40);
+        }
+    }
+    let after = digests_for_inputs(&root, &map, "outbox", &tracked, "rustc-test", &ifaces, &changed, false).unwrap();
+    assert_ne!(after.impl_digest, fast.impl_digest, "a changed object id moves the impl digest");
+    assert_ne!(after.proof_key, fast.proof_key, "and the proof key with it");
 }
 
 #[test]
