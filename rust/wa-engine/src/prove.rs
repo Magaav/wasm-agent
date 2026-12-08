@@ -37,6 +37,7 @@ pub struct Fixture {
     pub expect: serde_json::Value,
     #[serde(default)]
     pub why: Option<String>,
+
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -102,6 +103,39 @@ pub fn load_fixtures(root: &Path, map: &Map, id: &str, tracked: &[String]) -> Re
 /// Is `expect` a subset of `actual`? Objects recurse by key; arrays must have the same length and match element by
 /// element; anything else must be equal. This is what makes a fixture pin a promise without pinning every field.
 pub fn matches(expect: &serde_json::Value, actual: &serde_json::Value) -> bool {
+    // TWO MARKERS, for the promises a value cannot be pinned to. tz answers with the machine's time zone and the word
+    // saying which source answered: the zone is data, not a constant, and the source is one of three. So a fixture may
+    // say exactly what it means:
+    //   {"$one_of": [a, b, c]}   the answer must be one of these
+    //   {"$type": "string"}      the answer must be a string (its value is the machine's, not the fixture's)
+    // Both are refused by name when malformed, never guessed at.
+    if let serde_json::Value::Object(want) = expect {
+        if want.len() == 1 {
+            if let Some(options) = want.get("$one_of") {
+                if let Some(list) = options.as_array() {
+                    return list.iter().any(|option| matches(option, actual));
+                }
+                return false;
+            }
+            if let Some(kinds) = want.get("$type") {
+                let named: Vec<&str> = match kinds {
+                    serde_json::Value::String(kind) => vec![kind.as_str()],
+                    serde_json::Value::Array(list) => list.iter().filter_map(serde_json::Value::as_str).collect(),
+                    _ => Vec::new(),
+                };
+                let fits = |kind: &str| match kind {
+                    "string" => actual.is_string(),
+                    "number" => actual.is_number(),
+                    "boolean" => actual.is_boolean(),
+                    "object" => actual.is_object(),
+                    "array" => actual.is_array(),
+                    "null" => actual.is_null(),
+                    _ => false,
+                };
+                return !named.is_empty() && named.iter().any(|kind| fits(kind));
+            }
+        }
+    }
     match (expect, actual) {
         (serde_json::Value::Object(want), serde_json::Value::Object(got)) => want
             .iter()
@@ -125,10 +159,25 @@ fn caps(dir: &Path) -> (serde_json::Value, serde_json::Value) {
     let mut env = serde_json::Map::new();
     if let Some(names) = declared.get("env").and_then(serde_json::Value::as_array) {
         for name in names.iter().filter_map(serde_json::Value::as_str) {
-            env.insert(name.to_string(), serde_json::Value::String(std::env::var(name).unwrap_or_default()));
+            // ONLY WHAT EXISTS: an unset host variable is not granted as an empty string, because "" is a value
+            // the machine does not have and the loader refuses it by name. tz found this: it declares TZ, TZ is
+            // unset on this node, and its fixture went red on invalid_component_grant:env until this line
+            // stopped inventing one.
+            if let Ok(value) = std::env::var(name) {
+                env.insert(name.to_string(), serde_json::Value::String(value));
+            }
         }
     }
-    let dirs = declared.get("dirs").cloned().unwrap_or_else(|| serde_json::json!([]));
+    // A MANIFEST LISTS PATHS; A GRANT LISTS {host, guest, write}. Passing the manifest's strings through made the
+    // loader refuse dirs by name - tz, which declares /etc, is the module that found it. Each path becomes a
+    // read-only grant of itself, mounted at the same place, which is the least it can be.
+    let mut dirs = Vec::new();
+    if let Some(paths) = declared.get("dirs").and_then(serde_json::Value::as_array) {
+        for path in paths.iter().filter_map(serde_json::Value::as_str) {
+            dirs.push(serde_json::json!({"host": path, "guest": path, "write": false}));
+        }
+    }
+    let dirs = serde_json::Value::Array(dirs);
     (serde_json::Value::Object(env), dirs)
 }
 
