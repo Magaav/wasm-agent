@@ -66,7 +66,13 @@ pub fn verify(folder: &Path, root: &Path, map: &Map, store: &Store) -> Result<Re
             untested.push(format!("{id} (staged, but its artifact is missing)"));
             continue;
         }
-        fs::copy(&wasm, scratch.join(format!("{id}.wasm"))).map_err(|error| crate::Error::Io(wasm.clone(), error))?;
+        let bytes = fs::read(&wasm).map_err(|error| crate::Error::Io(wasm.clone(), error))?;
+        fs::write(scratch.join(format!("{id}.wasm")), &bytes).map_err(|error| crate::Error::Io(wasm.clone(), error))?;
+        // THE PIN. The loader refuses a component whose bytes are not the ones its pin names, so verification pins the
+        // bytes it is about to run - the release's own sha256, computed here, never taken on trust. A tampered artifact
+        // is then caught by the pin AND by the fixtures failing, which is the point.
+        fs::write(scratch.join(format!("{id}.wasm.sha256")), format!("{}{}", crate::digest_of(&bytes), "\n").as_bytes())
+            .map_err(|error| crate::Error::Io(wasm.clone(), error))?;
         // The manifest travels with the artifact: the loader reads the grant from it.
         if let Some(module) = map.get(id) {
             if let Some(dir) = module.paths.first().map(|pattern| pattern.trim_end_matches("/**")) {
