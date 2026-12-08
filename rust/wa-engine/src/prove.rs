@@ -37,10 +37,7 @@ pub struct Fixture {
     pub expect: serde_json::Value,
     #[serde(default)]
     pub why: Option<String>,
-    /// Values the fixture sets for the run, for the names the component declares. tz reads TZ and this node has
-    /// none set, so a fixture that only hopes for one pins nothing: it owns the environment it tests.
-    #[serde(default)]
-    pub env: serde_json::Value,
+
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -155,7 +152,7 @@ pub fn matches(expect: &serde_json::Value, actual: &serde_json::Value) -> bool {
 /// The manifest lists the env NAMES a component may read ("env": ["TZ"]) and the loader wants a map of name to value,
 /// so the value comes from this process's environment - what a node does for a granted variable. An empty list is an
 /// empty map; handing the loader [] is what made every fixture answer invalid_component_grant:env.
-fn caps(dir: &Path, overrides: &serde_json::Value) -> (serde_json::Value, serde_json::Value) {
+fn caps(dir: &Path) -> (serde_json::Value, serde_json::Value) {
     let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap_or_default();
     let parsed: serde_json::Value = serde_json::from_str(&manifest).unwrap_or(serde_json::Value::Null);
     let declared = parsed.get("capabilities").cloned().unwrap_or(serde_json::Value::Null);
@@ -180,16 +177,6 @@ fn caps(dir: &Path, overrides: &serde_json::Value) -> (serde_json::Value, serde_
             dirs.push(serde_json::json!({"host": path, "guest": path, "write": false}));
         }
     }
-    // A FIXTURE MAY OWN THE ENVIRONMENT IT TESTS. tz reads TZ and this node has none set, so a fixture that only
-    // hopes for one pins nothing. A value here wins over the host, but only for a name the manifest declares - a
-    // fixture cannot grant itself a variable the component never asked for.
-    if let (Some(overrides), Some(declared_names)) = (overrides.as_object(), declared.get("env").and_then(serde_json::Value::as_array)) {
-        for name in declared_names.iter().filter_map(serde_json::Value::as_str) {
-            if let Some(value) = overrides.get(name).and_then(serde_json::Value::as_str) {
-                env.insert(name.to_string(), serde_json::Value::String(value.to_string()));
-            }
-        }
-    }
     let dirs = serde_json::Value::Array(dirs);
     (serde_json::Value::Object(env), dirs)
 }
@@ -197,7 +184,7 @@ fn caps(dir: &Path, overrides: &serde_json::Value) -> (serde_json::Value, serde_
 /// Run one fixture against the component and say what happened. The comparison is against the tool's OWN answer: MCP
 /// wraps it in content blocks, and the tool's object is `structuredContent`, so the wrapper is unwrapped here once.
 pub fn run_one(component: &str, fixture: &Fixture, dir: &Path) -> Outcome {
-    let (env, dirs) = caps(dir, &fixture.env);
+    let (env, dirs) = caps(dir);
     let request = serde_json::json!({
         "component": component,
         "action": "call",

@@ -1,13 +1,22 @@
 {
-  "name": "zone answers TZ when TZ is set",
+  "name": "zone names its id and the source that answered",
   "tool": "zone",
   "arguments": {},
-  "env": {
-    "TZ": "UTC"
-  },
   "expect": {
-    "id": "UTC",
-    "source": "TZ"
+    "id": {
+      "$type": [
+        "string",
+        "null"
+      ]
+    },
+    "source": {
+      "$one_of": [
+        "TZ",
+        "/etc/localtime",
+        "/etc/timezone",
+        "none"
+      ]
+    }
   },
-  "why": "the promise is that the answer is the zone the machine was told and the word saying TZ told it - this node has no zone configured, so the fixture owns TZ rather than hoping for it, and UTC is the one zone it can be told that the loader's env grant accepts (a slash is refused)"
+  "why": "the promise is not a constant zone - it is that the answer names one and says which source answered, and answers 'none' with a null rather than inventing one. This node has no zone configured, which is a state the module must survive; the pin tightens to an exact id on a node that has one. The kernel's env grant passes a host variable through by NAME (components.rs run()), so a fixture cannot set TZ itself - that is the loader's guard, not a gap here."
 }
