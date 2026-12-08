@@ -94,7 +94,9 @@
       "kind": "wasi-component",
       "paths": [
         "rust/components/email-index/**"
-      ]
+      ],
+      "checks": [],
+      "note": "no old-path check names it: the engine proof is its only cover, which is why a switched selection must keep the engine rows"
     },
     {
       "id": "email-outbox",
@@ -257,7 +259,10 @@
       "tests": [
         "fixtures/outbox/**"
       ],
-      "note": "its fixtures are declared as tests (fixtures/outbox/**): a path belongs to one module, and fixtures/ owns those files; tests is a separate claim about what proves THIS module"
+      "note": "a node with no outbox component must refuse a send: outbox-component asserts it",
+      "checks": [
+        "outbox-component"
+      ]
     },
     {
       "id": "prompt",
@@ -486,7 +491,10 @@
       "tests": [
         "fixtures/tz/**"
       ],
-      "note": "its fixtures pin what the machine cannot: an id of some kind, and the word saying which source answered"
+      "note": "a node with no tz component must refuse a zone: tz-component asserts it",
+      "checks": [
+        "tz-component"
+      ]
     },
     {
       "id": "ui",
