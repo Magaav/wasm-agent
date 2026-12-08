@@ -152,7 +152,13 @@ fn caps(dir: &Path) -> (serde_json::Value, serde_json::Value) {
     let mut env = serde_json::Map::new();
     if let Some(names) = declared.get("env").and_then(serde_json::Value::as_array) {
         for name in names.iter().filter_map(serde_json::Value::as_str) {
-            env.insert(name.to_string(), serde_json::Value::String(std::env::var(name).unwrap_or_default()));
+            // ONLY WHAT EXISTS: an unset host variable is not granted as an empty string, because "" is a value
+            // the machine does not have and the loader refuses it by name. tz found this: it declares TZ, TZ is
+            // unset on this node, and its fixture went red on invalid_component_grant:env until this line
+            // stopped inventing one.
+            if let Ok(value) = std::env::var(name) {
+                env.insert(name.to_string(), serde_json::Value::String(value));
+            }
         }
     }
     let dirs = declared.get("dirs").cloned().unwrap_or_else(|| serde_json::json!([]));
