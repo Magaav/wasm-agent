@@ -174,6 +174,11 @@ pub struct Digests {
     pub impl_digest: String,
     pub interface: Option<String>,
     pub proof_key: String,
+    /// THE MODULE OWN TESTS, digested. prove already folds this into the key it caches under (prove.rs: the
+    /// proof key plus the tests digest), so the store re-runs a module whose fixture changed - but the PLAN
+    /// compared proof keys without it, and measured 08/12: a change to a module fixture planned NOTHING, so a
+    /// landing that only fixed a test would have been covered by no module at all.
+    pub tests: Option<String>,
     pub files: usize,
     pub bytes: u64,
 }
@@ -381,7 +386,8 @@ pub fn digests_for(
     let (impl_digest, files, bytes) = impl_digest(root, map, id, tracked, toolchain)?;
     let interface = interface_digest(root, map, id, tracked)?;
     let proof_key = proof_key_of(map, id, &impl_digest, interface.as_ref(), interfaces);
-    Ok(Digests { id: id.to_string(), impl_digest, interface, proof_key, files, bytes })
+    let tests = tests_digest(root, map, id, tracked)?;
+    Ok(Digests { id: id.to_string(), impl_digest, interface, proof_key, tests, files, bytes })
 }
 
 /// Every module's digests for one tree. Two passes on purpose: interfaces first (a proof key needs its imports').
@@ -398,6 +404,32 @@ pub fn digests(root: &Path, map: &Map, tracked: &[String], toolchain: &str) -> R
     Ok(out)
 }
 
+/// The digest of a module OWN TESTS: the fixture files its `tests` patterns name, in tracked order, by object id.
+/// It answers None for a module that declares none, which is a different fact from a digest and is reported as one.
+pub fn tests_digest(root: &Path, map: &Map, id: &str, tracked: &[String]) -> Result<Option<String>, Error> {
+    let Some(module) = map.get(id) else { return Ok(None) };
+    if module.tests.is_empty() { return Ok(None) };
+    let mut names: Vec<String> = Vec::new();
+
+    for pattern in &module.tests {
+        for path in tracked {
+            if pattern_matches_fast(pattern, path) { names.push(path.clone()); }
+        }
+    }
+    names.sort();
+    names.dedup();
+    if names.is_empty() { return Ok(None) };
+    let mut hasher = Sha256::new();
+    hasher.update(b"wa-tests-v1\0");
+    for name in &names {
+        match read_entry(root, name)? {
+            Entry::File(content) => { hasher.update(name.as_bytes()); hasher.update(b"\0file\0"); hasher.update(sha256(&content).as_bytes()); }
+            Entry::Link(target) => { hasher.update(name.as_bytes()); hasher.update(b"\0link\0"); hasher.update(target.as_bytes()); }
+        }
+        hasher.update(b"\n");
+    }
+    Ok(Some(hex(&hasher.finalize())))
+}
 /// The plan: the modules whose proof key moved between two trees, each with the reason it moved. A module absent
 /// from the base is `new`; an impl move is `impl`; an interface move is `interface`; and a module whose own bytes
 /// did not move but whose key did is an `import:<dep>` case - exactly the direct dependents, never more.
@@ -408,13 +440,21 @@ pub fn plan(base: &[Digests], tree: &[Digests]) -> Plan {
         match at.get(now.id.as_str()) {
             None => prove.push(Why { id: now.id.clone(), why: "new".into() }),
             Some(before) => {
-                if before.proof_key == now.proof_key {
+                // A TESTS-ONLY MOVE IS STILL A MOVE. The first version of this fix put the tests comparison in the
+                // chain of reasons BELOW this guard, and the guard answered first: measured 08/12, a fixture-only
+                // change still planned nothing because the two proof keys it compared were equal. The guard is
+                // where the two keys belong together.
+                if before.proof_key == now.proof_key && before.tests == now.tests {
                     continue;
                 }
                 let why = if before.impl_digest != now.impl_digest {
                     "impl"
                 } else if before.interface != now.interface {
                     "interface"
+                } else if before.tests != now.tests {
+                    // THE MODULE TESTS MOVED: the promise is the same, the evidence for it is not, and prove will
+                    // re-run because its cache key folds the tests in. Named for what it is rather than as an import.
+                    "tests"
                 } else {
                     "import"
                 };
@@ -579,7 +619,7 @@ pub fn digests_for_inputs(
     let (impl_digest, files) = impl_digest_from(map, id, inputs, toolchain, dirty);
     let interface = interface_digest(root, map, id, tracked)?;
     let proof_key = proof_key_of(map, id, &impl_digest, interface.as_ref(), interfaces);
-    Ok(Digests { id: id.to_string(), impl_digest, interface, proof_key, files, bytes: 0 })
+    Ok(Digests { id: id.to_string(), impl_digest, interface, proof_key, tests: None, files, bytes: 0 })
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -645,7 +685,7 @@ pub fn inputs(root: &Path, commit: Option<&str>) -> Result<Inputs, Error> {
                 let mut fields = meta.split_whitespace();
                 let (_mode, kind, oid) = (fields.next(), fields.next(), fields.next());
                 if kind != Some("blob") {
-                    continue; // a gitlink carries no blob and is not a file this engine digests
+                    // went in below this guard and planned nothing, because the keys it compared were equal). // a gitlink carries no blob and is not a file this engine digests
                 }
                 if let Some(oid) = oid {
                     ids.push((path.to_string(), oid.to_string()));
