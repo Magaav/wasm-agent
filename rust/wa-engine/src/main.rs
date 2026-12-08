@@ -182,6 +182,38 @@ fn run() -> Result<(), Error> {
             }
             Ok(())
         }
+        "lock" => {
+            let tree = tree_of(&args);
+            let toolchain = toolchain_of(&args);
+            let store_root = arg(&args, "--store")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".wasm-agent/factory/store"));
+            let store = Store::at(store_root);
+            if args.get(1).map(String::as_str) == Some("verify") {
+                let file = match arg(&args, "--file") {
+                    Some(file) => PathBuf::from(file),
+                    None => return Err(Error::Bad("lock verify needs --file <lock.json>".into())),
+                };
+                let lock = wa_engine::lock::read(&file).map_err(|error| Error::Bad(format!("{error:#}")))?;
+                let require: Vec<String> = arg(&args, "--require")
+                    .map(|list| list.split(',').map(|item| item.trim().to_string()).filter(|item| !item.is_empty()).collect())
+                    .unwrap_or_default();
+                wa_engine::lock::verify(&lock, &store, &require).map_err(|error| Error::Bad(format!("{error:#}")))?;
+                println!("lock ok\t{}\t{} module(s)\tcommit {}", &lock.digest[..12], lock.modules.len(), &lock.commit[..12]);
+                return Ok(());
+            }
+            let map = Map::load(&map_of(&args, &tree))?;
+            let lock = wa_engine::lock::build(&tree, &map, &toolchain).map_err(|error| Error::Bad(format!("{error:#}")))?;
+            let body = serde_json::to_string_pretty(&lock).unwrap();
+            match arg(&args, "--out") {
+                Some(out) => {
+                    std::fs::write(&out, body.as_bytes()).map_err(|error| Error::Io(PathBuf::from(&out), error))?;
+                    println!("lock written\t{}\t{} module(s)\t{}", &lock.digest[..12], lock.modules.len(), out);
+                }
+                None => println!("{body}"),
+            }
+            Ok(())
+        }
         "store" => {
             let action = match args.get(1) {
                 Some(action) => action.as_str(),
