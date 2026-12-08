@@ -4,6 +4,7 @@
 //! run; running a component needs one installed under WA_COMPONENTS_DIR, and its absence is a NAMED skip (the repo's
 //! convention), never a silent pass.
 use std::path::Path;
+use std::time::Instant;
 use wa_engine::prove::{load_fixtures, matches, test_files};
 use wa_engine::Map;
 
@@ -74,11 +75,39 @@ fn the_pilot_component_is_proved_in_process_when_one_is_installed() {
     let map = Map::load(&root.join("factory/module-map.json")).unwrap();
     let store_dir = std::env::temp_dir().join(format!("wa-engine-store-{}", std::process::id()));
     let store = wa_engine::Store::at(&store_dir);
-    let report = wa_engine::prove::prove(&root, &map, "outbox", "rustc-test", &store).unwrap();
+    let report = wa_engine::prove::prove(&root, &map, "outbox", "rustc-test", &store, false).unwrap();
     assert_eq!(report.verdict, "green", "outbox's own fixtures hold: {:?}", report.outcomes);
     assert!(report.ms < 10_000, "a module proof is seconds, not minutes: {} ms", report.ms);
     let record = std::fs::read_to_string(report.record.clone().unwrap()).unwrap();
     assert!(record.contains("\"tests\""), "the record carries the tests digest, which is part of the proof key: {record}");
     assert!(record.contains("\"prover\""), "and the prover, so another engine's record is not mistaken for this one");
+    let _ = std::fs::remove_dir_all(&store_dir);
+}
+
+#[test]
+fn a_second_proof_answers_from_the_record_and_runs_nothing() {
+    let components = std::env::var("WA_COMPONENTS_DIR").unwrap_or_default();
+    if !Path::new(&components).join("outbox.wasm").is_file() {
+        println!("SKIP prove-cache: no outbox.wasm under WA_COMPONENTS_DIR ({components})");
+        return;
+    }
+    let root = repo();
+    let map = Map::load(&root.join("factory/module-map.json")).unwrap();
+    let store_dir = std::env::temp_dir().join(format!("wa-engine-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&store_dir);
+    let store = wa_engine::Store::at(&store_dir);
+    let first = wa_engine::prove::prove(&root, &map, "outbox", "rustc-test", &store, false).unwrap();
+    assert!(!first.cached, "the first proof runs the fixtures");
+    assert_eq!(first.verdict, "green");
+    let started = Instant::now();
+    let second = wa_engine::prove::prove(&root, &map, "outbox", "rustc-test", &store, false).unwrap();
+    let spent = started.elapsed();
+    assert!(second.cached, "the second is answered from the record under the same proof key");
+    assert_eq!(second.proof_key, first.proof_key, "the same inputs are the same key");
+    assert_eq!(second.verdict, first.verdict, "and the same verdict");
+    assert!(second.outcomes.is_empty(), "no fixture ran the second time");
+    assert!(spent.as_millis() < 1000, "asked twice is under a second: {spent:?}");
+    let refreshed = wa_engine::prove::prove(&root, &map, "outbox", "rustc-test", &store, true).unwrap();
+    assert!(!refreshed.cached, "--refresh is the one way to run the fixtures again");
     let _ = std::fs::remove_dir_all(&store_dir);
 }
