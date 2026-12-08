@@ -106,7 +106,12 @@
       "kind": "wasi-component",
       "paths": [
         "rust/components/email-outbox/**"
-      ]
+      ],
+      "tests": [
+        "fixtures/email-outbox/**"
+      ],
+      "checks": [],
+      "note": "its constants and its state machine are pinned exactly; no old-path check names it, so the engine proof is its only cover"
     },
     {
       "id": "factory-shell",
