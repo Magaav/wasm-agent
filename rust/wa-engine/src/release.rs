@@ -24,6 +24,22 @@ pub struct Release {
     pub lock_digest: String,
     pub commit: String,
     pub modules: Vec<String>,
+    /// THE BYTES PIN OF EACH STAGED ARTIFACT, by module id. A staged folder that records what it holds can be
+    /// checked at the moment it becomes loadable: measured 08/12, install wrote a pin from whatever bytes it found,
+    /// so a tampered release folder installed silently. Defaulted for folders staged before this field existed - an
+    /// old release installs and SAYS it is unpinned, rather than being refused for a pin it could not have had.
+    #[serde(default)]
+    pub pins: std::collections::BTreeMap<String, String>,
+}
+
+/// The sha256 of a file's bytes: the pin a loader compares and the value a release records, in one place so
+/// staging and installing can never disagree about what it means.
+pub fn bytes_pin(path: &Path) -> Result<String> {
+    use sha2::Digest;
+    let bytes = fs::read(path).map_err(|error| crate::Error::Io(path.to_path_buf(), error))?;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(&bytes);
+    Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// The folder a lock's release lives in, under the releases root.
@@ -41,6 +57,7 @@ pub fn stage(map: &Map, lock: &Lock, channel: &Path, releases: &Path) -> Result<
     }
     fs::create_dir_all(&folder).map_err(|error| crate::Error::Io(folder.clone(), error))?;
     let mut staged = Vec::new();
+    let mut pins = std::collections::BTreeMap::new();
     for entry in &lock.modules {
         let kind = map.get(&entry.id).map(|module| module.kind.as_str()).unwrap_or("unknown");
         if !matches!(kind, "wasi-component" | "plugin") {
@@ -55,9 +72,10 @@ pub fn stage(map: &Map, lock: &Lock, channel: &Path, releases: &Path) -> Result<
             fs::create_dir_all(parent).map_err(|error| crate::Error::Io(parent.to_path_buf(), error))?;
         }
         fs::copy(&from, &to).map_err(|error| crate::Error::Io(from.clone(), error))?;
+        pins.insert(entry.id.clone(), bytes_pin(&to)?);
         staged.push(entry.id.clone());
     }
-    let release = Release { v: RELEASE_V, lock_digest: lock.digest.clone(), commit: lock.commit.clone(), modules: staged };
+    let release = Release { v: RELEASE_V, lock_digest: lock.digest.clone(), commit: lock.commit.clone(), modules: staged, pins };
     // The lock itself travels with the release: a folder that cannot show which lock it holds cannot be verified.
     let lock_text = serde_json::to_string_pretty(lock).unwrap_or_default();
     fs::write(folder.join("lock.json"), lock_text.as_bytes()).map_err(|error| crate::Error::Io(folder.join("lock.json"), error))?;
@@ -144,6 +162,14 @@ pub fn install(lock: &Lock, tree: &Path, folder: &Path, into: &Path) -> Result<u
         // a module, which is not the sha256 of its wasm (agent-core hashed to b24672... while it was staged as
         // bc9bf1...), and my first version compared the two and refused a perfectly good release. The loader compares
         // the bytes to the pin, so the pin is the bytes hash; integrity of the staged folder is release verify job.
+        // A TAMPERED RELEASE IS NOT INSTALLED. The folder records what it staged; this is the moment it becomes
+        // loadable, so it is the moment to check that the bytes are still the ones the record names.
+        if let Some(pin) = release.pins.get(id) {
+            let found = bytes_pin(&artifact)?;
+            if &found != pin {
+                bail!("install: {id} bytes hash to {found}, and the release recorded {pin} - a tampered release is not installed");
+            }
+        }
         let got = {
             use sha2::Digest;
             let mut hasher = sha2::Sha256::new();
