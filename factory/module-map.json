@@ -1012,7 +1012,12 @@
       "kind": "wasi-component",
       "paths": [
         "rust/components/whatsapp-index/**"
-      ]
+      ],
+      "tests": [
+        "fixtures/whatsapp-index/**"
+      ],
+      "checks": [],
+      "note": "its op table and op-to-effect map are pinned exactly: the table exists because a host once called backfill read-only"
     },
     {
       "id": "whatsapp-transcript",
