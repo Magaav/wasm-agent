@@ -214,6 +214,40 @@ fn run() -> Result<(), Error> {
             }
             Ok(())
         }
+        "publish" => {
+            let tree = tree_of(&args);
+            let map = Map::load(&map_of(&args, &tree))?;
+            let lock_file = match arg(&args, "--lock") {
+                Some(file) => PathBuf::from(file),
+                None => return Err(Error::Bad("publish needs --lock <lock.json>".into())),
+            };
+            let channel = match arg(&args, "--channel") {
+                Some(dir) => PathBuf::from(dir),
+                None => return Err(Error::Bad("publish needs --channel <dir>: the place the artifacts go".into())),
+            };
+            let store_root = arg(&args, "--store")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".wasm-agent/factory/store"));
+            let source = arg(&args, "--source")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var("WA_COMPONENTS_DIR").ok().map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".wasm-agent/components"));
+            let lock = wa_engine::lock::read(&lock_file).map_err(|error| Error::Bad(format!("{error:#}")))?;
+            let store = Store::at(store_root);
+            let started = std::time::Instant::now();
+            let report = wa_engine::publish::publish(&map, &lock, &store, &channel, Some(&source))
+                .map_err(|error| Error::Bad(format!("{error:#}")))?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!(
+                    "publish\tuploaded {}\talready {}\tno artifact {}\t{} ms",
+                    report.uploaded.len(), report.already.len(), report.not_artifact.len(), started.elapsed().as_millis()
+                );
+                for id in &report.uploaded { println!("  + {id}"); }
+            }
+            Ok(())
+        }
         "store" => {
             let action = match args.get(1) {
                 Some(action) => action.as_str(),
