@@ -107,6 +107,11 @@ local builders = {
     page.hint = "Enter switches now (the turn keeps running in its session) \u{b7} Esc closes"
     return { command = "/sessions", captured_at = host.now(), views = { page } }
   end,
+  -- The orchestration screen mid-run: the same pages `/orchestration` draws between runs.
+  ["/orchestration"] = function(opts)
+    local ctx = opts.ctx or { user_id = opts.user_id or "master", role = "master", session_id = opts.session_id }
+    return { command = "/orchestration", captured_at = host.now(), views = dofile("lua/core/orchestration_cli.lua").views(ctx) }
+  end,
   ["/login"] = function(opts)
     local manager = dofile("lua/core/provider_management.lua")
     local pages = manager.login_views(manager.state("local-operator"), {})

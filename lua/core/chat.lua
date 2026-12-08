@@ -313,6 +313,9 @@ function M.run(argv)
   end
   if not session then
     local id = memory.start_session(NODE, "chat", { user_id = USER, node_id = NODE, title = "chat" })
+    -- The node's own orchestration default (the /orchestration screen) is written into a NEW top-level
+    -- session here, at its front door; a resumed thread keeps what it had.
+    pcall(function() dofile("lua/core/orchestration_mode.lua").apply_default(id, { role = "master", user_id = USER }) end)
     session = memory.session(id) or { id = id }
   end
 
@@ -1747,11 +1750,13 @@ function M.run(argv)
       local on = view:set_console(not view:console_on())
       ui.say(on and "  console on: every event, and a tool's output unclipped"
         or "  console off: the formatted view")
-    elseif line == "/orchestration" or line == "/ochestration" then
-      local mode=dofile('lua/core/orchestration_mode.lua')
-      local current=mode.read(agent.session_id)
-      local result=mode.control({mode_action='toggle',revision=current.revision},{role='master',user_id=USER,session_id=agent.session_id})
-      ui.say(result.ok and ('orchestration '..(result.orchestration.enabled and 'on' or 'off')) or json.encode(result))
+    elseif line == "/orchestration" or line == "/ochestration" or line:sub(1, 15) == "/orchestration " or line:sub(1, 14) == "/ochestration " then
+      -- A screen like /login (Victor, 08/12): this node's default and this session's setting on one balloon,
+      -- and the lines its rows queue (`node on|off`, `limit <n>`, `session on|off`) typed directly too.
+      local rest = line:match("^/orchestration%s*(.*)$") or line:match("^/ochestration%s*(.*)$") or ""
+      local done, problem = pcall(reload.require("lua/core/orchestration_cli.lua").run, rest, {
+        print = ui.say, io = ui, ctx = { role = "master", user_id = USER, session_id = agent.session_id } })
+      if not done then ui.say(redact.text(tostring(problem))) end
     elseif line == "/update" then
       -- What /update says and in which order is lua/core/update_slash.lua's (C2, 03/12): the first line names what
       -- this node runs before anything waits on the network, then the target, then what is true when the request

@@ -106,8 +106,8 @@ M.commands = {
     usage = "/efficiency_report",
     hint = "deterministic cost/context report: token domination, KV cache, USD, and a readable prefix artifact",
   },
-  { name = "/orchestration", usage = "/orchestration", alias = { "/ochestration" }, effect = "after_turn", why = "it changes how turns route, and the running one already routed",
-    hint = "toggle native task routing on/off; workers merge and report, coordinator alone updates" },
+  { name = "/orchestration", usage = "/orchestration [node on|off | limit <n> | session on|off]", alias = { "/ochestration" }, effect = "after_turn", why = "it changes how turns route, and the running one already routed",
+    hint = "the screen: this node's default for new sessions (on, 1 subagent at a time) and this session's setting" },
   { name = "/update", usage = "/update", effect = "after_turn", why = "it installs a build and the sentinel restarts this process, which is mid-turn",
     hint = "install the newest build in this node's tree (the sentinel does it, once idle); the footer shows 'Update available (<sha>)' when a newer release is published" },
   { name = "/merge", usage = "/merge", effect = "after_turn", why = "it lands branches in the tree the running turn lives in",
@@ -327,6 +327,8 @@ function M.new_session(opts)
   local id = memory.start_session(node, "chat", {
     user_id = opts.user or "master", node_id = node, title = "chat",
   })
+  -- A new top-level session takes this node's orchestration default (lua/core/orchestration_mode.lua).
+  pcall(function() dofile("lua/core/orchestration_mode.lua").apply_default(id, { role = "master", user_id = opts.user or "master" }) end)
   return id, M.started_notice(id, opts.previous)
 end
 

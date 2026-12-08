@@ -85,10 +85,20 @@ function M.ends_effects(name, args, ctx)
   return fact.spawns ~= nil and fact.spawns[action] == true
 end
 
--- How many children one session may have running at once.
+-- How many children one session may have running at once. For `subagent` the number is the NODE's own
+-- setting (the /orchestration screen, lua/core/orchestration_mode.lua node_default), whose bootstrap value
+-- is `top.limit` above: one number, one owner, read by the spawn and drawn by the screen.
 function M.limit(name)
   local fact = M.FACTS[name]
-  return fact and fact.top and tonumber(fact.top.limit) or nil
+  if not fact or not fact.top then return nil end
+  if name == 'subagent' then
+    local loaded, mode = pcall(dofile, 'lua/core/orchestration_mode.lua')
+    if loaded and type(mode) == 'table' and type(mode.node_default) == 'function' then
+      local read, default = pcall(mode.node_default)
+      if read and type(default) == 'table' and tonumber(default.limit) then return tonumber(default.limit) end
+    end
+  end
+  return tonumber(fact.top.limit)
 end
 
 function M.why(name, ctx)
