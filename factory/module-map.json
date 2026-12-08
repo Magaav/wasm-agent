@@ -118,7 +118,8 @@
       "kind": "fixture",
       "paths": [
         "fixtures/**"
-      ]
+      ],
+      "note": "fixture trees no module owns yet; a module's own fixtures live under fixtures/<module>/ and belong to that module"
     },
     {
       "id": "graph",
@@ -252,7 +253,11 @@
       "kind": "wasi-component",
       "paths": [
         "rust/components/outbox/**"
-      ]
+      ],
+      "tests": [
+        "fixtures/outbox/**"
+      ],
+      "note": "its fixtures are declared as tests (fixtures/outbox/**): a path belongs to one module, and fixtures/ owns those files; tests is a separate claim about what proves THIS module"
     },
     {
       "id": "prompt",

@@ -1,0 +1,244 @@
+//! PROVING A MODULE: its declared tests, run against its own component IN THIS PROCESS.
+//!
+//! WHY THIS IS A THIN LAYER AND NOT A WASMTIME PROJECT. The node already loads an MCP component and answers one
+//! request in-process - `wa_kernel_runtime::components::mcp` - with the component's own manifest as the grant, and it
+//! is the same loader a served call takes (law 17: one owner for "how a component is run"). A proof that reimplemented
+//! instantiation would be a second answer to that question, free to drift from the one the node uses. So a proof here
+//! is: build the request a caller would send, hand it to that loader, and compare what came back with what the module
+//! promises.
+//!
+//! WHERE THE TESTS COME FROM. The map's `tests` claim for the module (`"tests": ["fixtures/outbox/**"]`), never a
+//! directory this file invents. It is a SEPARATE claim from path ownership on purpose: `fixtures/` belongs to one module
+//! in the partition, while `fixtures/outbox/` is what proves `outbox`. A fixture is a test, not a source of the
+//! artifact - putting one inside a component's crate moved that component's source promise and its pin (measured 08/12:
+//! "outbox source changed and its pin did not").
+//!
+//! WHAT A FIXTURE IS. One JSON file among those tests: {name, tool, arguments, expect, why}. `expect` is a SUBSET of
+//! the tool's own answer (objects recurse, arrays match length), so a fixture pins the promise, not the shape's clothing.
+//!
+//! THE PROOF KEY INCLUDES THE TESTS (the brief: impl + tests + imported interfaces). A record that ignored the fixtures
+//! would stay green after a test changed - the false green this engine exists to prevent.
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::Digest as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use crate::{digests, pattern_matches, Map, Store};
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Fixture {
+    pub name: String,
+    pub tool: String,
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+    /// Every key named here must appear in the tool's own answer, with that value.
+    pub expect: serde_json::Value,
+    #[serde(default)]
+    pub why: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Outcome {
+    pub fixture: String,
+    pub ok: bool,
+    pub detail: String,
+    pub answer: serde_json::Value,
+    pub expected: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Report {
+    pub module: String,
+    pub verdict: String,
+    pub proof_key: String,
+    pub tests: String,
+    pub fixtures: usize,
+    pub failed: usize,
+    pub ms: u128,
+    pub record: Option<PathBuf>,
+    pub outcomes: Vec<Outcome>,
+}
+
+/// The files a module's `tests` claim names, from the tree's own file list. Empty means the module has declared nothing
+/// that proves it, which `prove` refuses rather than reporting a vacuous green.
+pub fn test_files(map: &Map, id: &str, tracked: &[String]) -> Vec<String> {
+    let module = match map.get(id) {
+        Some(module) => module,
+        None => return Vec::new(),
+    };
+    let mut files: Vec<String> = tracked
+        .iter()
+        .filter(|path| module.tests.iter().any(|pattern| pattern_matches(pattern, path)))
+        .cloned()
+        .collect();
+    files.sort();
+    files
+}
+
+/// The fixtures among those files: every `.json` that parses as a fixture. A file that does not is refused by name - a
+/// fixture silently skipped is a promise nobody checks.
+pub fn load_fixtures(root: &Path, map: &Map, id: &str, tracked: &[String]) -> Result<Vec<(String, Fixture)>> {
+    let mut out = Vec::new();
+    for path in test_files(map, id, tracked) {
+        if !path.ends_with(".json") {
+            continue;
+        }
+        let full = root.join(&path);
+        let text = fs::read_to_string(&full).with_context(|| format!("cannot read {}", full.display()))?;
+        let fixture: Fixture = serde_json::from_str(&text)
+            .with_context(|| format!("{path} is not a fixture (name, tool, expect)"))?;
+        if fixture.name.trim().is_empty() || fixture.tool.trim().is_empty() {
+            bail!("{path}: a fixture needs a name and a tool");
+        }
+        out.push((path, fixture));
+    }
+    Ok(out)
+}
+
+/// Is `expect` a subset of `actual`? Objects recurse by key; arrays must have the same length and match element by
+/// element; anything else must be equal. This is what makes a fixture pin a promise without pinning every field.
+pub fn matches(expect: &serde_json::Value, actual: &serde_json::Value) -> bool {
+    match (expect, actual) {
+        (serde_json::Value::Object(want), serde_json::Value::Object(got)) => want
+            .iter()
+            .all(|(key, value)| got.get(key).map(|found| matches(value, found)).unwrap_or(false)),
+        (serde_json::Value::Array(want), serde_json::Value::Array(got)) => {
+            want.len() == got.len() && want.iter().zip(got.iter()).all(|(w, g)| matches(w, g))
+        }
+        (want, got) => want == got,
+    }
+}
+
+/// The grant a fixture runs under: the module's own manifest capabilities, and nothing more.
+///
+/// The manifest lists the env NAMES a component may read ("env": ["TZ"]) and the loader wants a map of name to value,
+/// so the value comes from this process's environment - what a node does for a granted variable. An empty list is an
+/// empty map; handing the loader [] is what made every fixture answer invalid_component_grant:env.
+fn caps(dir: &Path) -> (serde_json::Value, serde_json::Value) {
+    let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap_or_default();
+    let parsed: serde_json::Value = serde_json::from_str(&manifest).unwrap_or(serde_json::Value::Null);
+    let declared = parsed.get("capabilities").cloned().unwrap_or(serde_json::Value::Null);
+    let mut env = serde_json::Map::new();
+    if let Some(names) = declared.get("env").and_then(serde_json::Value::as_array) {
+        for name in names.iter().filter_map(serde_json::Value::as_str) {
+            env.insert(name.to_string(), serde_json::Value::String(std::env::var(name).unwrap_or_default()));
+        }
+    }
+    let dirs = declared.get("dirs").cloned().unwrap_or_else(|| serde_json::json!([]));
+    (serde_json::Value::Object(env), dirs)
+}
+
+/// Run one fixture against the component and say what happened. The comparison is against the tool's OWN answer: MCP
+/// wraps it in content blocks, and the tool's object is `structuredContent`, so the wrapper is unwrapped here once.
+pub fn run_one(component: &str, fixture: &Fixture, dir: &Path) -> Outcome {
+    let (env, dirs) = caps(dir);
+    let request = serde_json::json!({
+        "component": component,
+        "action": "call",
+        "tool": fixture.tool,
+        "arguments": fixture.arguments,
+        "env": env,
+        "dirs": dirs,
+        "timeout_seconds": 30,
+    });
+    let answer = wa_kernel_runtime::components::mcp(&request);
+    let issued = answer.get("tool_call_issued").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let result = answer
+        .get("result_json")
+        .and_then(serde_json::Value::as_str)
+        .map(|raw| serde_json::from_str::<serde_json::Value>(raw).unwrap_or(serde_json::Value::Null))
+        .unwrap_or(serde_json::Value::Null);
+    let tool_answer = result.get("structuredContent").cloned().unwrap_or_else(|| result.clone());
+    let ok = answer.get("ok") == Some(&serde_json::Value::Bool(true)) && issued && matches(&fixture.expect, &tool_answer);
+    let detail = if ok {
+        format!("{} -> the promise holds", fixture.tool)
+    } else if answer.get("ok") != Some(&serde_json::Value::Bool(true)) {
+        format!(
+            "{} could not run: {} ({})",
+            fixture.tool,
+            answer.get("error").and_then(serde_json::Value::as_str).unwrap_or("no error named"),
+            answer.get("phase").and_then(serde_json::Value::as_str).unwrap_or("?")
+        )
+    } else {
+        format!("{} answered, and the answer does not carry what the fixture expects: expected {} got {}", fixture.tool, fixture.expect, tool_answer)
+    };
+    Outcome { fixture: fixture.name.clone(), ok, detail, answer: tool_answer, expected: fixture.expect.clone() }
+}
+
+/// Prove a module: digests + its declared tests -> its fixtures -> its component -> a record under the proof key.
+pub fn prove(root: &Path, map: &Map, id: &str, toolchain: &str, store: &Store) -> Result<Report> {
+    let tracked = crate::tracked_files(root)?;
+    let all = digests(root, map, &tracked, toolchain)?;
+    let key = all
+        .iter()
+        .find(|digests| digests.id == id)
+        .with_context(|| format!("no digests for module {id}"))?
+        .clone();
+    let mut tests = sha2::Sha256::new();
+    tests.update(b"wa-tests-v1");
+    for path in test_files(map, id, &tracked) {
+        let content = fs::read(root.join(&path)).with_context(|| format!("cannot read {path}"))?;
+        tests.update(path.as_bytes());
+        tests.update(b"\0");
+        tests.update(crate::digest_of(&content).as_bytes());
+        tests.update(b"\n");
+    }
+    let tests_digest = format!("{:x}", tests.finalize());
+    // A module's tests are part of what is proven, so they are part of the key the record is stored under.
+    let proof_key = crate::digest_of(format!("{}{}", key.proof_key, tests_digest).as_bytes());
+    let dir = root.join(map.get(id).and_then(|module| module.paths.first()).map(|pattern| pattern.trim_end_matches("/**")).context("module declares no directory pattern")?);
+    let fixtures = load_fixtures(root, map, id, &tracked)?;
+    if fixtures.is_empty() {
+        bail!("{id} declares no fixtures in its tests claim: a module with nothing to prove is a module nobody checks");
+    }
+    let started = Instant::now();
+    let outcomes: Vec<Outcome> = fixtures.iter().map(|(_, fixture)| run_one(id, fixture, &dir)).collect();
+    let failed = outcomes.iter().filter(|outcome| !outcome.ok).count();
+    let ms = started.elapsed().as_millis();
+    let verdict = if failed == 0 { "green" } else { "red" };
+    let prover = all
+        .iter()
+        .find(|digests| digests.id == "wa-engine")
+        .map(|digests| digests.impl_digest.clone())
+        .unwrap_or_else(|| toolchain.to_string());
+    let record_value = serde_json::json!({
+        "v": 1,
+        "module": id,
+        "proof_key": proof_key.clone(),
+        "impl": key.impl_digest,
+        "interface": key.interface,
+        "tests": tests_digest,
+        "toolchain": toolchain,
+        "prover": prover,
+        "verdict": verdict,
+        "fixtures": fixtures.len(),
+        "failed": failed,
+        "ms": ms,
+        "failures": outcomes.iter().filter(|outcome| !outcome.ok).map(|outcome| outcome.detail.clone()).collect::<Vec<String>>(),
+    });
+    let bytes = record_value.to_string();
+    let existing = store.get("proofs", &proof_key)?.and_then(|raw| String::from_utf8(raw).ok());
+    let same_prover = existing
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .and_then(|value| value.get("prover").and_then(|stamped| stamped.as_str()).map(str::to_string))
+        .map(|stamped| stamped == prover)
+        .unwrap_or(false);
+    if !same_prover {
+        store.put_over("proofs", &proof_key, bytes.as_bytes())?;
+    }
+    let record = Some(store.path_for_reading("proofs", &proof_key));
+    Ok(Report {
+        module: id.to_string(),
+        verdict: verdict.to_string(),
+        proof_key,
+        tests: tests_digest,
+        fixtures: fixtures.len(),
+        failed,
+        ms,
+        record,
+        outcomes,
+    })
+}

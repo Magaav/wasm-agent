@@ -112,6 +112,38 @@ fn run() -> Result<(), Error> {
             }
             Ok(())
         }
+        "prove" => {
+            let tree = tree_of(&args);
+            let map = Map::load(&map_of(&args, &tree))?;
+            let toolchain = toolchain_of(&args);
+            let id = match arg(&args, "--module") {
+                Some(id) => id,
+                None => return Err(Error::Bad("prove needs --module <id>: one module at a time".into())),
+            };
+            let root = arg(&args, "--store")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".wasm-agent/factory/store"));
+            let store = Store::at(root);
+            // prove() keeps anyhow for its context chains; the CLI speaks the crate's own Error, so the
+            // conversion happens here, once, with the chain printed in full.
+            let report = wa_engine::prove::prove(&tree, &map, &id, &toolchain, &store)
+                .map_err(|error| Error::Bad(format!("{error:#}")))?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!(
+                    "prove {}\t{}\t{} fixtures, {} failed\t{} ms\tproof_key {}",
+                    report.module, report.verdict, report.fixtures, report.failed, report.ms, &report.proof_key[..12]
+                );
+                for outcome in report.outcomes.iter().filter(|outcome| !outcome.ok) {
+                    println!("  FAIL {}\t{}", outcome.fixture, outcome.detail);
+                }
+            }
+            if report.verdict != "green" {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         "store" => {
             let action = match args.get(1) {
                 Some(action) => action.as_str(),

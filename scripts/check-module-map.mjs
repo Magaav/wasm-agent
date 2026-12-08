@@ -95,6 +95,14 @@ for (const module of modules) {
     continue;
   }
   if (!KINDS.has(module.kind)) refuse('module_kind_unknown', module.id + ' has kind ' + JSON.stringify(module.kind));
+  // A module may declare the TESTS that prove it (its fixtures, a row set). Tests are a separate claim from path
+  // ownership: fixtures/ belongs to one module in the map, while fixtures/outbox/ is what proves outbox. The claim is
+  // validated like a pattern (it must name something that exists) and never counts as an owner.
+  for (const pattern of module.tests || []) {
+    if (typeof pattern !== "string" || pattern.startsWith("/") || pattern.includes("..") || !PATTERN_OK.test(pattern)) {
+      refuse("pattern_bad", module.id + ": tests " + JSON.stringify(pattern) + " is not a relative path or a trailing-** glob");
+    }
+  }
   const patterns = [...(module.paths || []), ...(module.wit || [])];
   if (patterns.length === 0) refuse('module_empty', module.id + ' claims no path and no wit world, so nothing is ever built for it');
   for (const pattern of patterns) {
@@ -154,6 +162,13 @@ if (ambiguous.length) {
 for (const [pattern, ids] of owners) {
   if (ids.length < 2) continue;
   if (files.some((file) => toRegex(pattern).test(file))) refuse('path_ambiguous', 'pattern ' + pattern + ' is declared by ' + ids.join(' and '));
+}
+for (const module of modules) {
+  for (const pattern of module.tests || []) {
+    if (!files.some((file) => toRegex(pattern).test(file))) {
+      refuse("pattern_matches_nothing", module.id + " declares tests " + pattern + ", which matches no tracked path (stale claim)");
+    }
+  }
 }
 for (const matcher of matchers) {
   if (!files.some((file) => matcher.re.test(file))) {
