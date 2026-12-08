@@ -255,7 +255,12 @@ fn run() -> Result<(), Error> {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| tree.join(".release"));
             let state = arg(&args, "--state").map(PathBuf::from).unwrap_or_else(|| releases.clone());
-            match args.get(1).map(String::as_str) {
+            // The verb is the first of the three that appears, not "the second argv word": options may come first
+            // (measured 08/12: --tree/--map before stage made the command answer "release takes stage|activate|current").
+            let verb = ["stage", "activate", "current"]
+                .into_iter()
+                .find(|name| args.iter().any(|arg| arg == name));
+            match verb {
                 Some("stage") => {
                     let lock_file = match arg(&args, "--lock") {
                         Some(file) => PathBuf::from(file),
