@@ -609,6 +609,14 @@
       ]
     },
     {
+      "id": "wa-engine",
+      "kind": "native",
+      "paths": [
+        "rust/wa-engine/**"
+      ],
+      "note": "the proof engine: digests of inputs, the plan from two trees, the content-addressed store; it serves modules, it is not one"
+    },
+    {
       "id": "wa-fabric",
       "kind": "native",
       "paths": [
