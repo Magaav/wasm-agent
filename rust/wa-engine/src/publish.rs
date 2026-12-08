@@ -27,10 +27,29 @@ pub struct Report {
     pub already: Vec<String>,
     pub missing: Vec<String>,
     pub not_artifact: Vec<String>,
+    /// A kind that MAY carry an artifact but has none here: named, never silently skipped, and never a refusal.
+    pub optional_missing: Vec<String>,
 }
 
-fn has_artifact(kind: &str) -> bool {
-    matches!(kind, "wasi-component" | "plugin")
+/// Kinds that carry an artifact, and which of them a deployment cannot do without.
+///
+/// A COMPONENT is required: it is what a node installs and serves, and a lock naming one nobody built must not pass.
+/// A PLUGIN is optional: plugins are opt-in and may simply not be built on this machine, so its absence is NAMED in
+/// optional_missing rather than refusing the whole publish (measured 08/12: the three plugins under rust/plugins are
+/// not built by scripts/build-components.sh, and refusing on them blocked every release).
+fn artifact_requirement(kind: &str) -> Requirement {
+    match kind {
+        "wasi-component" => Requirement::Required,
+        "plugin" => Requirement::Optional,
+        _ => Requirement::None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Requirement {
+    Required,
+    Optional,
+    None,
 }
 
 /// Where a module's artifact sits inside a channel: per module, under its impl digest, so two versions coexist and a
@@ -62,7 +81,8 @@ pub fn publish(map: &Map, lock: &Lock, store: &Store, channel: &Path, source: Op
     let mut planned: Vec<(String, String, PathBuf)> = Vec::new();
     for entry in &lock.modules {
         let kind = map.get(&entry.id).map(|module| module.kind.as_str()).unwrap_or("unknown");
-        if !has_artifact(kind) {
+        let requirement = artifact_requirement(kind);
+        if requirement == Requirement::None {
             report.not_artifact.push(entry.id.clone());
             continue;
         }
@@ -73,7 +93,14 @@ pub fn publish(map: &Map, lock: &Lock, store: &Store, channel: &Path, source: Op
         }
         match artifact_bytes(store, source, &entry.id, &entry.impl_digest)? {
             Some(bytes) => planned.push((entry.id.clone(), entry.impl_digest.clone(), target.clone())),
-            None => report.missing.push(format!("{} ({})", entry.id, &entry.impl_digest[..12.min(entry.impl_digest.len())])),
+            None => {
+                let named = format!("{} ({})", entry.id, &entry.impl_digest[..12.min(entry.impl_digest.len())]);
+                if requirement == Requirement::Required {
+                    report.missing.push(named);
+                } else {
+                    report.optional_missing.push(named);
+                }
+            }
         }
     }
     if !report.missing.is_empty() {
