@@ -129,9 +129,11 @@ const refused = run(['approve', 'change/deploy-touch', 'a'.repeat(40), '--repo',
 eq(refused.code, 6, 'approve without the token exits 6');
 ok(/no review token at/.test(refused.out), `and says where it looked (${refused.out.trim()})`);
 
-// A SPAWNED SESSION CANNOT APPROVE (Victor, 04/12): a subagent task and a turn somebody else runs are refused by
-// name before anything is read, even for a triple that already has its mark, and no new mark is written.
-for (const [name, marked] of [['a subagent task', {WASM_AGENT_PROVENANCE: 'child'}], ['a turn in flight', {WASM_AGENT_IN_TURN: '1'}], ['a factory worker', {WA_MISSION: 'm'}]]) {
+// SPAWNED WORK CANNOT APPROVE (Victor, 04/12; amended 08/12): a subagent task, a factory worker and anything under
+// another wa are refused by name before anything is read, even for a triple that already has its mark. A TURN IN A
+// TOP-LEVEL SESSION is no longer in this list - Victor, 08/12: 'top session should not need me for anything' - so
+// it goes on to be judged on the request itself (and is refused here only because there is none).
+for (const [name, marked] of [['a subagent task', {WASM_AGENT_PROVENANCE: 'child'}], ['a factory worker', {WA_MISSION: 'm'}]]) {
   const spawnedTry = run(['approve', 'change/deploy-touch', other, '--repo', repo], marked);
   eq(spawnedTry.code, 6, `approve from ${name} exits 6`);
   ok(/a spawned session cannot approve/.test(spawnedTry.out), `and says why (${spawnedTry.out.trim()})`);

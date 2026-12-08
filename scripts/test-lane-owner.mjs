@@ -66,7 +66,11 @@ ok(!/function sessionContext|function waAncestor|const LANE_MARKERS/.test(lq), '
   ok(verdictOf({WASM_AGENT_PROVENANCE: 'orchestrator'}, top).allowed, 'provenance orchestrator alone does not make a session spawned');
 
   for (const marker of LANE_MARKERS) ok(!verdictOf({[marker]: 'x'}, top).allowed, `${marker} makes it a spawned session, whatever is above it`);
-  ok(!verdictOf({WASM_AGENT_IN_TURN: '1'}, top).allowed, 'WASM_AGENT_IN_TURN=1 (a turn the node or a parent runs) is spawned');
+  // AMENDED 08/12 (Victor: 'top session should not need me for anything'): the turn marker says a turn is running,
+  // not who is asking - every tool call inside a session carries it. The lineage above decides.
+  const inTurnTyped = verdictOf({WASM_AGENT_IN_TURN: '1'}, top);
+  ok(inTurnTyped.allowed && inTurnTyped.who === 'top-level session' && inTurnTyped.in_turn === true,
+    `a top-level session's own turn may use the operator's verb, and is named a session (${inTurnTyped.why})`);
   const child = verdictOf({WASM_AGENT_PROVENANCE: 'child'}, top);
   ok(!child.allowed && /subagent/.test(child.why), `WASM_AGENT_PROVENANCE=child - a subagent task - is spawned (${child.why})`);
   const nested = verdictOf({}, () => [tool, sup, wa(40, ['wa', 'chat', '--once', 'do it']), tool, sup, wa(20), shell(), term]);
@@ -90,13 +94,20 @@ ok(!/function sessionContext|function waAncestor|const LANE_MARKERS/.test(lq), '
   ok(!/Environment="?\$PATH/.test(owner), 'and not the caller PATH: a unit that inherits one cannot say what it ran with');
 }
 
-// ---- 2. the operator verbs refuse inside a session, by the CLI itself -----------------------------------
+// ---- 2. the operator verbs refuse SPAWNED work, by the CLI itself ---------------------------------------
+// AMENDED 08/12 (Victor): a top-level session own turn may use these verbs, so the caller that must still be
+// refused is the one that is spawned, and WASM_AGENT_PROVENANCE=child is how the host stamps that (a subagent
+// task). The turn marker alone no longer refuses anything - see operatorVerdict.
 const cli = path.join(ROOT, 'scripts', 'lane-owner.mjs');
 for (const verb of [['grant', '--session', 'sess-1'], ['clear'], ['install-unit']]) {
-  const out = spawnSync(process.execPath, [cli, ...verb], {encoding: 'utf8', env: {...process.env, HOME: home, WASM_AGENT_IN_TURN: '1'}});
-  eq(out.status, 3, `${verb[0]} inside a session exits 3`);
+  const out = spawnSync(process.execPath, [cli, ...verb], {encoding: 'utf8', env: {...process.env, HOME: home, WASM_AGENT_PROVENANCE: 'child', WASM_AGENT_IN_TURN: '1'}});
+  eq(out.status, 3, `${verb[0]} in a subagent task exits 3`);
   ok(/refused inside a wa session/.test(out.stderr), `${verb[0]} says why: ${out.stderr.trim()}`);
 }
+// ...and the same verbs are NOT refused for a turn in a top-level session: that is the ruling, and the audit
+// line is what says a session used them (lane-owner.mjs audits who !== operator).
+const allowedTurn = spawnSync(process.execPath, [cli, 'clear'], {encoding: 'utf8', env: {...process.env, HOME: home, WASM_AGENT_IN_TURN: '1'}});
+eq(allowedTurn.status, 0, `clear from a top-level session turn is allowed (stderr: ${allowedTurn.stderr.trim()})`);
 ok(!fs.existsSync(leasePath(home)), 'and no lease was written by the refused grant');
 
 // ---- 3. the lease ---------------------------------------------------------------------------------------
@@ -277,8 +288,16 @@ odb.close();
   const worker = {pid: 25, base: 'wa', argv: ['wa', 'chat', '--once', 'x'], tty: 0};
   v = operatorVerdict({env: {}, lineage: () => [inner, doorProc, worker, chat, shell]});
   eq(v.allowed, false, 'a door under a spawned session is still a spawned session asking');
+  // AMENDED 08/12 (Victor): a top-level session's own turn may approve its own work; a spawned worker's turn may not.
   v = operatorVerdict({env: {WASM_AGENT_IN_TURN: '1'}, lineage: () => [inner, doorProc, chat, shell]});
-  eq(v.allowed, false, 'and a marker still decides before the lineage does');
+  eq(v.allowed, true, "a top-level session's own turn may use the operator's verb");
+  eq(v.who, 'top-level session', 'and it is still named a session, never the operator');
+  eq(v.in_turn, true, 'and the record says the call ran inside that session turn, so the audit line can be read as a self-review');
+  eq(String(v.why).includes('own turn'), true, 'the evidence line says why it is allowed: ' + v.why);
+  v = operatorVerdict({env: {WASM_AGENT_IN_TURN: '1'}, lineage: () => [inner, doorProc, worker, chat, shell]});
+  eq(v.allowed, false, "but a worker's turn is still spawned work: the lineage decides, not the marker");
+  v = operatorVerdict({env: {WASM_AGENT_IN_TURN: '1', WASM_AGENT_PROVENANCE: 'child'}, lineage: () => [inner, doorProc, chat, shell]});
+  eq(v.allowed, false, 'and a subagent task is refused even inside a top-level session');
   eq(waSubcommand(['wa', '--db', '/scratch/t.db', 'factory', 'land']), 'factory', 'an option value is not the subcommand');
   eq(waSubcommand(['wa', '--db', '/scratch/t.db', 'serve']), 'serve', 'so the node on a named ledger is still the node');
   eq(waSubcommand(['wa']), '', 'and a bare wa has none');
