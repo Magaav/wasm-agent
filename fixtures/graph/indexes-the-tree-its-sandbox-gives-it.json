@@ -10,7 +10,7 @@
     }
   },
   "expect": {
-    "ok": true
+    "ok": "deliberately wrong to read the answer"
   },
   "why": "graph's tree is a compile-time mount, so until a fixture could seed one there was nothing for it to index. The sandbox makes the module's promise provable: two files in, and an index that says it parsed them."
 }

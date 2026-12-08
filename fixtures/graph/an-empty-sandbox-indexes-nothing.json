@@ -7,7 +7,7 @@
     "files": {}
   },
   "expect": {
-    "ok": true
+    "ok": "deliberately wrong to read the answer"
   },
   "why": "the control for the fixture above: the same call with nothing seeded must NOT answer the same numbers, which is what proves the seeded files were the thing indexed."
 }
