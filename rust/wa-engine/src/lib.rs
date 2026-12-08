@@ -16,6 +16,7 @@
 //!   imports. A dependency whose IMPL changed does not move a dependent's proof key; only an interface change does,
 //!   and that is exactly the "re-prove the direct dependents, and nothing else" rule the brief asks for.
 pub mod lock;
+pub mod release;
 pub mod publish;
 pub mod prove;
 

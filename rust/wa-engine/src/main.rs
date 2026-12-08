@@ -248,6 +248,49 @@ fn run() -> Result<(), Error> {
             }
             Ok(())
         }
+        "release" => {
+            let tree = tree_of(&args);
+            let map = Map::load(&map_of(&args, &tree))?;
+            let releases = arg(&args, "--releases")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| tree.join(".release"));
+            let state = arg(&args, "--state").map(PathBuf::from).unwrap_or_else(|| releases.clone());
+            // The verb is the first of the three that appears, not "the second argv word": options may come first
+            // (measured 08/12: --tree/--map before stage made the command answer "release takes stage|activate|current").
+            let verb = ["stage", "activate", "current"]
+                .into_iter()
+                .find(|name| args.iter().any(|arg| arg == name));
+            match verb {
+                Some("stage") => {
+                    let lock_file = match arg(&args, "--lock") {
+                        Some(file) => PathBuf::from(file),
+                        None => return Err(Error::Bad("release stage needs --lock <lock.json>".into())),
+                    };
+                    let channel = match arg(&args, "--channel") {
+                        Some(dir) => PathBuf::from(dir),
+                        None => return Err(Error::Bad("release stage needs --channel <dir>".into())),
+                    };
+                    let lock = wa_engine::lock::read(&lock_file).map_err(|error| Error::Bad(format!("{error:#}")))?;
+                    let (folder, fresh) = wa_engine::release::stage(&map, &lock, &channel, &releases)
+                        .map_err(|error| Error::Bad(format!("{error:#}")))?;
+                    println!("release staged\t{}\t{}\t{}", folder.display(), lock.digest, if fresh { "written" } else { "already there" });
+                }
+                Some("activate") => {
+                    let folder = match args.get(2) {
+                        Some(name) => name.clone(),
+                        None => return Err(Error::Bad("release activate needs <folder>: the staged release to make live".into())),
+                    };
+                    let live = wa_engine::release::activate(&state, &releases, &folder).map_err(|error| Error::Bad(format!("{error:#}")))?;
+                    println!("release live\t{}\t(rollback: release activate <the previous folder>)", &live[..12.min(live.len())]);
+                }
+                Some("current") => match wa_engine::release::current(&state).map_err(|error| Error::Bad(format!("{error:#}")))? {
+                    Some(folder) => println!("{folder}"),
+                    None => println!("none"),
+                },
+                _ => return Err(Error::Bad("release takes stage|activate|current".into())),
+            }
+            Ok(())
+        }
         "store" => {
             let action = match args.get(1) {
                 Some(action) => action.as_str(),
