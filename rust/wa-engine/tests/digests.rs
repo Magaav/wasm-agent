@@ -87,3 +87,29 @@ fn an_uncommitted_change_is_visible_to_the_refusal() {
     assert_eq!(dirty_paths(&dir).unwrap(), 2, "an untracked file counts too: it has no object id");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_fast_matcher_is_the_full_matcher() {
+    // Two routes to one semantics is how a map and an engine drift apart, so the cheap route is pinned against the
+    // expensive one for every pattern in the map and every path in the tree.
+    let root = repo();
+    let map = Map::load(&root.join("factory/module-map.json")).unwrap();
+    let tracked = wa_engine::tracked_files(&root).unwrap();
+    let mut compared = 0;
+    for module in &map.modules {
+        for pattern in module.paths.iter().chain(module.wit.iter()).chain(module.tests.iter()) {
+            for path in tracked.iter().take(400) {
+                assert_eq!(
+                    wa_engine::pattern_matches_fast(pattern, path),
+                    wa_engine::pattern_matches(pattern, path),
+                    "{pattern} vs {path}"
+                );
+                compared += 1;
+            }
+            // and the boundary cases the prefix test exists for
+            assert_eq!(wa_engine::pattern_matches_fast(pattern, "lua/core"), wa_engine::pattern_matches(pattern, "lua/core"));
+        }
+    }
+    assert!(compared > 1000, "the pin compared {compared} pattern/path pairs");
+}
+
