@@ -115,8 +115,9 @@ check(refusal(empty_value,empty_result)=='invalid_tool_search_names','an empty g
 
 -- 5. Inside the guest, "not callable here" is disclosed with its route, not hidden: parity with the
 -- existing searchTools contract, and different from a name outside the ceiling.
-local outside=run({names={'subagent'}})
-check(outside[1] and outside[1].name=='subagent' and outside[1].callable==false,'an outside tool is returned with callable:false')
+-- `node_update` (direct-call-only); `subagent` is callable in a top-level script since 08/12 (lua/core/tool_policy.lua).
+local outside=run({names={'node_update'}})
+check(outside[1] and outside[1].name=='node_update' and outside[1].callable==false,'an outside tool is returned with callable:false')
 check(tostring(outside[1].route):find('Direct call only',1,true)~=nil and #missing_of(outside)==0,'an outside tool keeps its route instead of reading as missing')
 
 -- 6. A name outside the caller's ceiling is never disclosed as a suggestion.
@@ -184,7 +185,7 @@ check(builtins[3].version==1 and builtins[3].schema.version==1,'showCall still a
 
 -- 10. `describeTool(name)` is only the hidden compatibility alias of `searchTools("select:"..name)[0]`:
 -- the same object, for a callable tool, a fenced one, a built-in, and a name that is not there.
-for _,name in ipairs({'read','subagent','searchTools','results','showCall','nope_tool'})do
+for _,name in ipairs({'read','node_update','searchTools','results','showCall','nope_tool'})do
  local one=alias(name)
  local batch=run('select:'..name)
  check(type(batch)=='table' and type(batch[1])=='table' and json.encode(one)==json.encode(batch[1]),

@@ -269,13 +269,16 @@ fn search_tools_is_answered_inside_the_seam_and_the_guest_gets_the_catalogue() {
     assert_eq!(rows[0]["name"], "codemode");
     assert_eq!(rows[0]["callable"], false);
     assert!(rows[0]["route"].as_str().unwrap().starts_with("Direct call only: a script does not nest"));
-    assert_eq!(rows[1]["name"], "operation");
+    assert_eq!(rows[1]["name"], "node_update");
     assert_eq!(rows[1]["callable"], false);
-    assert!(rows[1]["route"].as_str().unwrap().contains("Not callable in this run"));
-    assert_eq!(rows[2]["name"], "read");
-    assert_eq!(rows[2]["callable"], true);
-    assert!(rows[2]["schema"].is_null(), "a listing row carries no schema: {value}");
-    assert_eq!(rows[2]["description"], "Read a file", "and one line of what it is for");
+    assert!(rows[1]["route"].as_str().unwrap().starts_with("Direct call only: it updates and restarts a node"));
+    assert_eq!(rows[2]["name"], "operation");
+    assert_eq!(rows[2]["callable"], false);
+    assert!(rows[2]["route"].as_str().unwrap().contains("Not callable in this run"));
+    assert_eq!(rows[3]["name"], "read");
+    assert_eq!(rows[3]["callable"], true);
+    assert!(rows[3]["schema"].is_null(), "a listing row carries no schema: {value}");
+    assert_eq!(rows[3]["description"], "Read a file", "and one line of what it is for");
 }
 
 #[test]
