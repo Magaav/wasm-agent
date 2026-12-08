@@ -1,0 +1,13 @@
+{
+  "name": "zone answers TZ when TZ is set",
+  "tool": "zone",
+  "arguments": {},
+  "env": {
+    "TZ": "America/Sao_Paulo"
+  },
+  "expect": {
+    "id": "America/Sao_Paulo",
+    "source": "TZ"
+  },
+  "why": "the promise is that the answer is the zone the machine was told, and the word saying TZ told it - this node has no zone configured, so the fixture owns TZ rather than hoping for it"
+}
