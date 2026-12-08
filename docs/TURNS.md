@@ -51,6 +51,15 @@ that quoted itself.
 A block with no labels is read as a note only when it is closed with `</turn>` - the shape the prompt
 itself asks for when nothing hurt ("say so in one line and stop").
 
+That note is **counted, not ranked**. A note that names no point (an empty focus, or one that says
+none) and whose first words say nothing hurt is quiet: the report states how many there were on a
+`quiet:` line under the header, and `--json` carries the same number as `quiet`. A complaint that merely
+begins with the word ("nothing told me ...") stays ranked.
+
+A window holds at most 2,000 notes on one node, and when it holds more **the newest are the ones read**.
+The report then says so on a `capped:` line ("the newest 2000 of N"), and `--json` carries `capped`
+with the cap and the total; a report with no such line read the whole window.
+
 ## What one record holds
 
 The record is **derived from the ledger on every run**, not copied into a second table: the note is

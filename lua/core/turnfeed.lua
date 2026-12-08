@@ -525,9 +525,33 @@ function M.notes(opts)
     statement = statement .. " AND m.created_at>=?"
     params[#params + 1] = since
   end
-  statement = statement .. " ORDER BY m.created_at ASC, m.seq ASC LIMIT ?"
-  params[#params + 1] = limit
+  -- THE NEWEST ARE KEPT, AND A CAP IS SAID (08/12). This read was `ORDER BY ... ASC LIMIT`, which cuts
+  -- from the new end: `wa turns --since 720h` on avell answered 18-27/11 and nothing later - 2,000 notes,
+  -- no word that a cap had been reached, and the comment on MAX_NOTES promising the opposite. An old note
+  -- is not the queue, so the cap keeps the newest; one row past the cap is asked for, so that "capped"
+  -- is observed and never inferred from a full page.
+  statement = statement .. " ORDER BY m.created_at DESC, m.seq DESC LIMIT ?"
+  params[#params + 1] = limit + 1
   local rows = query(statement, params)
+  local capped = nil
+  if #rows > limit then
+    rows[#rows] = nil
+    local count_statement = "SELECT COUNT(*) AS n FROM messages m"
+      .. " WHERE m.role='assistant' AND instr(m.content,'<turn>')>0"
+    local count_params = {}
+    if since then
+      count_statement = count_statement .. " AND m.created_at>=?"
+      count_params[1] = since
+    end
+    local counted = query(count_statement, count_params)
+    capped = { limit = limit, total = tonumber(counted[1] and counted[1].n) or (limit + 1) }
+  end
+  -- Oldest first again: every reader of this list (grouping, recency, "the latest note of a cluster")
+  -- takes the order the notes were written in.
+  for low = 1, math.floor(#rows / 2) do
+    local high = #rows + 1 - low
+    rows[low], rows[high] = rows[high], rows[low]
+  end
   local name = opts.node or node_name()
   local out = {}
   for _, row in ipairs(rows) do
@@ -555,7 +579,44 @@ function M.notes(opts)
       }
     end
   end
-  return out
+  return out, capped
+end
+
+-- A QUIET NOTE IS COUNTED, NOT RANKED (08/12). "Nothing hurt this turn" is still a note - the section asks
+-- for exactly that line, and `M.parse` keeps it - but it is not a problem to queue: on avell it was
+-- ranked beside real friction and each one opened a cluster of its own. The rule is narrow on purpose,
+-- because a wrongly quiet note is a complaint nobody reads: the note must NAME NO POINT (an empty focus,
+-- or one that says none) and its first words must say nothing hurt. "nothing told me the grant
+-- semantics" is a complaint that begins with the same word, and it stays ranked.
+local function first_words(text)
+  return (tostring(text or ""):lower():gsub("^[^%a]+", ""))
+end
+local QUIET_FOCUS = { "none", "nothing", "no increment", "no change", "no point", "n/a" }
+function M.is_quiet(note)
+  if type(note) ~= "table" then return false end
+  local focus = first_words(note.focus)
+  if focus ~= "" then
+    local says_none = false
+    for _, word in ipairs(QUIET_FOCUS) do
+      if focus:sub(1, #word) == word then says_none = true end
+    end
+    if not says_none then return false end
+  end
+  local hurt = first_words(note.hurt)
+  return hurt:match("^nothing[%s%p]*$") ~= nil or hurt:match("^nothing%p") ~= nil
+    or hurt:match("^nothing%s+[^%a]") ~= nil or hurt:match("^nothing%s+hurt") ~= nil
+    or hurt:match("^nothing%s+in%s+this%s+turn") ~= nil or hurt:match("^nothing%s+this%s+turn") ~= nil
+    or hurt:match("^nothing%s+to%s") ~= nil or hurt:match("^none") ~= nil
+    or hurt:match("^no%s+friction") ~= nil
+end
+
+-- The notes a ranking reads, and how many were left out as quiet. Order is kept.
+function M.split_quiet(notes)
+  local loud, quiet = {}, 0
+  for _, note in ipairs(notes or {}) do
+    if M.is_quiet(note) then quiet = quiet + 1 else loud[#loud + 1] = note end
+  end
+  return loud, quiet
 end
 
 -- --------------------------------------------------------------------------- grouping
@@ -1006,6 +1067,18 @@ function M.report(opts)
   lines[#lines + 1] = header
   for _, failure in ipairs(opts.failures or {}) do
     lines[#lines + 1] = string.format("  peer %s: not collected (%s)", failure.node, failure.error)
+  end
+  -- What this report does NOT show is said under the header, in words: a count that silently covers part
+  -- of the window reads as the whole window.
+  if type(opts.capped) == "table" then
+    lines[#lines + 1] = string.format("  capped: the newest %d of %d turn notes in this window are read;"
+      .. " the older ones are left out (a shorter --since reads fewer)",
+      tonumber(opts.capped.limit) or 0, tonumber(opts.capped.total) or 0)
+  end
+  local quiet_count = tonumber(opts.quiet_count) or 0
+  if quiet_count > 0 then
+    lines[#lines + 1] = string.format("  quiet: %s said nothing hurt and %s not ranked",
+      plural(quiet_count, "note"), quiet_count == 1 and "is" or "are")
   end
   if #clusters == 0 then
     lines[#lines + 1] = "  no <turn> note matches: nothing to rank"
