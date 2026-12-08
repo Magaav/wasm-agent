@@ -81,3 +81,74 @@ fn a_pointer_that_names_nothing_or_lies_is_refused() {
     assert!(why.contains("lies about its lock"), "a folder that disagrees with its own record is refused: {why}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// INSTALL: the step that turns a content-addressed release into a directory a node can read. Measured 08/12: a fresh
+// node pointed straight at a staged release answered zone_source=tz_component_absent, while the same node pointed at an
+// ordinary components directory answered from the component.
+fn staged(dir: &Path, id: &str, impl_digest: &str, bytes: &[u8]) -> Lock {
+    let releases = dir.join("releases");
+    let lock = lock_of(vec![entry(id, impl_digest)]);
+    let folder = release::folder_for(&releases, &lock.digest);
+    std::fs::create_dir_all(folder.join(id)).unwrap();
+    std::fs::write(folder.join(id).join(format!("{impl_digest}.wasm")), bytes).unwrap();
+    let record = release::Release { v: release::RELEASE_V, lock_digest: lock.digest.clone(), commit: lock.commit.clone(), modules: vec![id.to_string()] };
+    std::fs::write(folder.join("release.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+    std::fs::write(folder.join("lock.json"), serde_json::to_vec(&lock).unwrap()).unwrap();
+    lock
+}
+
+#[test]
+fn install_from_a_staged_release_writes_what_a_loader_reads() {
+    use sha2::Digest;
+    let dir = std::env::temp_dir().join(format!("wa-install-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bytes = b"the component bytes";
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(bytes);
+    let digest: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+    let lock = staged(&dir, "tz", &digest, bytes);
+    let folder = release::folder_for(&dir.join("releases"), &lock.digest);
+    let into = dir.join("components");
+    let tree = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
+    let written = release::install(&lock, &tree, &folder, &into).unwrap();
+    assert_eq!(written, 1, "one module installed");
+    assert_eq!(std::fs::read(into.join("tz.wasm")).unwrap(), bytes, "the bytes are the release bytes");
+    let pin = std::fs::read_to_string(into.join("tz.wasm.sha256")).unwrap();
+    assert!(pin.starts_with(&digest), "the pin is the digest the folder name claims: {pin}");
+    assert!(into.join("tz.json").is_file(), "the manifest sits beside the artifact, named as the loader expects");
+}
+
+#[test]
+fn install_refuses_a_module_the_record_names_with_no_artifact() {
+    let dir = std::env::temp_dir().join(format!("wa-install-missing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let digest = "7".repeat(64);
+    let lock = staged(&dir, "tz", &digest, b"x");
+    let folder = release::folder_for(&dir.join("releases"), &lock.digest);
+    std::fs::remove_dir_all(folder.join("tz")).unwrap();
+    let tree = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
+    let error = format!("{:#}", release::install(&lock, &tree, &folder, &dir.join("components")).unwrap_err());
+    assert!(error.contains("tz") && error.contains("no artifact"), "the refusal names the module: {error}");
+}
+
+#[test]
+fn install_twice_is_the_same_bytes() {
+    use sha2::Digest;
+    let dir = std::env::temp_dir().join(format!("wa-install-twice-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bytes = b"stable";
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(bytes);
+    let digest: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+    let lock = staged(&dir, "tz", &digest, bytes);
+    let folder = release::folder_for(&dir.join("releases"), &lock.digest);
+    let tree = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
+    let into = dir.join("components");
+    release::install(&lock, &tree, &folder, &into).unwrap();
+    let first = std::fs::read(into.join("tz.wasm")).unwrap();
+    let pin = std::fs::read_to_string(into.join("tz.wasm.sha256")).unwrap();
+    let written = release::install(&lock, &tree, &folder, &into).unwrap();
+    assert_eq!(written, 1, "a second install writes again and says so");
+    assert_eq!(std::fs::read(into.join("tz.wasm")).unwrap(), first, "same bytes");
+    assert_eq!(std::fs::read_to_string(into.join("tz.wasm.sha256")).unwrap(), pin, "same pin");
+}

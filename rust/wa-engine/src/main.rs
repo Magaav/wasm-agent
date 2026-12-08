@@ -256,8 +256,8 @@ fn run() -> Result<(), Error> {
                 .unwrap_or_else(|| tree.join(".release"));
             let state = arg(&args, "--state").map(PathBuf::from).unwrap_or_else(|| releases.clone());
             // The verb is the first of the three that appears, not "the second argv word": options may come first
-            // (measured 08/12: --tree/--map before stage made the command answer "release takes stage|activate|current").
-            let verb = ["stage", "activate", "current"]
+            // (measured 08/12: --tree/--map before stage made the command answer "release takes stage|activate|current|install").
+            let verb = ["stage", "activate", "current", "install"]
                 .into_iter()
                 .find(|name| args.iter().any(|arg| arg == name));
             match verb {
@@ -282,6 +282,22 @@ fn run() -> Result<(), Error> {
                     };
                     let live = wa_engine::release::activate(&state, &releases, &folder).map_err(|error| Error::Bad(format!("{error:#}")))?;
                     println!("release live\t{}\t(rollback: release activate <the previous folder>)", &live[..12.min(live.len())]);
+                }
+                Some("install") => {
+                    // THE FOLDER MAY BE NAMED, LIKE activate: a verb that takes a folder should take it the same way
+                    // twice, and `release install <folder>` read as a missing argument until 08/12.
+                    let folder = match arg(&args, "--folder").map(PathBuf::from).or_else(|| args.get(2).map(PathBuf::from)) {
+                        Some(dir) => dir,
+                        None => return Err(Error::Bad("release install needs <folder> or --folder <releases/digest>".into())),
+                    };
+                    let into = match arg(&args, "--into") {
+                        Some(dir) => PathBuf::from(dir),
+                        None => return Err(Error::Bad("release install needs --into <components-dir>".into())),
+                    };
+                    let lock_file = folder.join("lock.json");
+                    let lock = wa_engine::lock::read(&lock_file).map_err(|error| Error::Bad(format!("release install: {folder:?} holds no lock: {error:#}")))?;
+                    let written = wa_engine::release::install(&lock, &tree, &folder, &into).map_err(|error| Error::Bad(format!("{error:#}")))?;
+                    println!("release installed	{written}	module(s)	{}", into.display());
                 }
                 Some("current") => match wa_engine::release::current(&state).map_err(|error| Error::Bad(format!("{error:#}")))? {
                     Some(folder) => println!("{folder}"),
