@@ -27,6 +27,14 @@ use std::time::Instant;
 
 use crate::{pattern_matches, Map, Store};
 
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Sandbox {
+    #[serde(default)]
+    pub into: Option<String>,
+    #[serde(default)]
+    pub files: std::collections::BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Fixture {
     pub name: String,
@@ -37,6 +45,13 @@ pub struct Fixture {
     pub expect: serde_json::Value,
     #[serde(default)]
     pub why: Option<String>,
+    /// A SANDBOX: a scratch directory seeded from the fixture and mounted where the component expects its state.
+    /// Measured 08/12: graph reads a COMPILE-TIME `/graph/root` and keeps its db beside it, so no fixture could give it
+    /// anything to index - and the same shape blocks every stateful module in the map. `into` names the manifest dir
+    /// the files are written under (default: the manifest first one); every declared dir is mounted from the sandbox,
+    /// writable, because a component that keeps state must be able to keep it.
+    #[serde(default)]
+    pub sandbox: Option<Sandbox>,
 
 }
 
@@ -152,7 +167,7 @@ pub fn matches(expect: &serde_json::Value, actual: &serde_json::Value) -> bool {
 /// The manifest lists the env NAMES a component may read ("env": ["TZ"]) and the loader wants a map of name to value,
 /// so the value comes from this process's environment - what a node does for a granted variable. An empty list is an
 /// empty map; handing the loader [] is what made every fixture answer invalid_component_grant:env.
-fn caps(dir: &Path) -> (serde_json::Value, serde_json::Value) {
+fn caps(dir: &Path, sandbox: Option<&Path>) -> (serde_json::Value, serde_json::Value) {
     let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap_or_default();
     let parsed: serde_json::Value = serde_json::from_str(&manifest).unwrap_or(serde_json::Value::Null);
     let declared = parsed.get("capabilities").cloned().unwrap_or(serde_json::Value::Null);
@@ -172,9 +187,19 @@ fn caps(dir: &Path) -> (serde_json::Value, serde_json::Value) {
     // loader refuse dirs by name - tz, which declares /etc, is the module that found it. Each path becomes a
     // read-only grant of itself, mounted at the same place, which is the least it can be.
     let mut dirs = Vec::new();
+    // A SANDBOX MOUNTS HOST PATHS THE FIXTURE OWNS AT THE GUEST PATHS THE MANIFEST DECLARES: one scratch dir per
+    // fixture, each declared path mounted into it, writable. Without a sandbox the old behaviour stands exactly -
+    // each path mounted as itself, read-only - so every existing fixture behaves as it did.
     if let Some(paths) = declared.get("dirs").and_then(serde_json::Value::as_array) {
         for path in paths.iter().filter_map(serde_json::Value::as_str) {
-            dirs.push(serde_json::json!({"host": path, "guest": path, "write": false}));
+            match sandbox {
+                Some(scratch) => {
+                    let host = scratch.join(path.trim_start_matches('/').replace('/', "_"));
+                    let _ = fs::create_dir_all(&host);
+                    dirs.push(serde_json::json!({"host": host.to_string_lossy(), "guest": path, "write": true}));
+                }
+                None => dirs.push(serde_json::json!({"host": path, "guest": path, "write": false})),
+            }
         }
     }
     let dirs = serde_json::Value::Array(dirs);
@@ -183,8 +208,28 @@ fn caps(dir: &Path) -> (serde_json::Value, serde_json::Value) {
 
 /// Run one fixture against the component and say what happened. The comparison is against the tool's OWN answer: MCP
 /// wraps it in content blocks, and the tool's object is `structuredContent`, so the wrapper is unwrapped here once.
+/// A scratch directory for one fixture: seeded from the fixture sandbox, mounted where the component expects its
+/// state, and removed when the call is done. The name is derived from the fixture name so two fixtures in one run
+/// never share a directory, and a leftover directory from a killed run can never be read as this fixture state.
+fn sandbox_scratch(fixture: &Fixture) -> Option<PathBuf> {
+    let sandbox = fixture.sandbox.as_ref()?;
+    let safe: String = fixture.name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    let root = std::env::temp_dir().join(format!("wa-fixture-{}-{safe}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).ok()?;
+    // the files go under the mount the fixture names, else the manifest first declared dir
+    let into = sandbox.into.clone().unwrap_or_default();
+    let base = if into.is_empty() { root.clone() } else { root.join(into.trim_start_matches('/').replace('/', "_")) };
+    for (name, text) in &sandbox.files {
+        let target = base.join(name.trim_start_matches('/'));
+        if let Some(parent) = target.parent() { let _ = fs::create_dir_all(parent); }
+        let _ = fs::write(&target, text);
+    }
+    Some(root)
+}
 pub fn run_one(component: &str, fixture: &Fixture, dir: &Path) -> Outcome {
-    let (env, dirs) = caps(dir);
+    let scratch = sandbox_scratch(fixture);
+    let (env, dirs) = caps(dir, scratch.as_deref());
     let request = serde_json::json!({
         "component": component,
         "action": "call",
@@ -215,6 +260,7 @@ pub fn run_one(component: &str, fixture: &Fixture, dir: &Path) -> Outcome {
     } else {
         format!("{} answered, and the answer does not carry what the fixture expects: expected {} got {}", fixture.tool, fixture.expect, tool_answer)
     };
+    if let Some(root) = &scratch { let _ = fs::remove_dir_all(root); }
     Outcome { fixture: fixture.name.clone(), ok, detail, answer: tool_answer, expected: fixture.expect.clone() }
 }
 

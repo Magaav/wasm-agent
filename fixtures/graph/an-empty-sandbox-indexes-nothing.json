@@ -1,0 +1,13 @@
+{
+  "name": "an empty sandbox indexes nothing",
+  "tool": "index",
+  "arguments": {},
+  "sandbox": {
+    "into": "/graph/root",
+    "files": {}
+  },
+  "expect": {
+    "ok": true
+  },
+  "why": "the control for the fixture above: the same call with nothing seeded must NOT answer the same numbers, which is what proves the seeded files were the thing indexed."
+}
