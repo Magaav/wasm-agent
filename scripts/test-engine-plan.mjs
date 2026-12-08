@@ -87,6 +87,38 @@ if (changed > 0 && plan.prove.length === 0) {
   fail('the tree changes ' + changed + ' path(s) but the engine plans nothing - a silent planner reads as agreement');
 }
 
+// 4. THE PLAN MUST COVER ITS OWN DIFF. Stronger than comparing to the old selection (which answers "every check runs"
+// whenever it cannot account for a path): for every path this branch changes, the module that owns it must be IN the
+// plan. A changed path whose module is missing is a hole in the plan - the engine auditing itself, per landing, with
+// nothing decided about what runs.
+const map = JSON.parse(fs.readFileSync(path.join(tree, "factory", "module-map.json"), "utf8"));
+const toRegex = (pattern) => {
+  const body = pattern.endsWith("/") ? pattern + "**" : pattern;
+  let out = "";
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (ch === "*") { if (body[i + 1] === "*") { out += ".*"; i += 1; } else { out += "[^/]*"; } }
+    else if (".+^$()|[]?{}".includes(ch)) { out += String.fromCharCode(92) + ch; }
+    else { out += ch; }
+  }
+  return new RegExp("^" + out + "$");
+};
+const owners = map.modules.map((module) => ({ id: module.id, patterns: [...(module.paths || []), ...(module.wit || []), ...(module.tests || [])].map(toRegex) }));
+const changedPaths = (() => {
+  try {
+    return execFileSync("git", ["-C", tree, "diff", "--name-only", base + "...HEAD"], {encoding: "utf8"}).split(String.fromCharCode(10)).filter(Boolean);
+  } catch { return []; }
+})();
+const planned = new Set(plan.prove.map((entry) => entry.id));
+const uncovered = [];
+for (const file of changedPaths) {
+  const owners_of = owners.filter((owner) => owner.patterns.some((re) => re.test(file))).map((owner) => owner.id);
+  if (owners_of.length === 0) { uncovered.push(file + " (no module)"); continue; }
+  if (!owners_of.some((id) => planned.has(id))) uncovered.push(file + " (" + owners_of.join("/") + ")");
+}
+if (uncovered.length) {
+  fail("the plan does not cover its own diff: " + uncovered.slice(0, 6).join(", ") + (uncovered.length > 6 ? " and " + (uncovered.length - 6) + " more" : ""));
+}
 const modules = plan.prove.map((entry) => entry.id + ':' + entry.why);
 const line = [new Date().toISOString(), head, 'engine: ' + plan.prove.length + ' module(s) [' + modules.join(', ') + ']',
   'old: ' + old.length + ' check(s)', 'paths: ' + changed].join('\t');
@@ -96,7 +128,7 @@ try {
 } catch (error) {
   fail('cannot write the record ' + record + ': ' + error.message);
 }
-say('engine plan: ' + plan.prove.length + ' module(s), old selection: ' + old.length + ' check(s), ' + changed + ' path(s) changed');
+say('engine plan: ' + plan.prove.length + ' module(s), old selection: ' + old.length + ' check(s), ' + changed + ' path(s) changed, all covered');
 try {
   execFileSync('git', ['-C', tree, 'worktree', 'remove', '--force', baseTree], {stdio: 'ignore'});
 } catch { /* the next run removes it */ }
