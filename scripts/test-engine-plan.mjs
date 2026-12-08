@@ -14,6 +14,7 @@
 //   node scripts/test-engine-plan.mjs [--tree DIR] [--base origin/main] [--record FILE]
 import {execFileSync} from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 
@@ -119,6 +120,31 @@ for (const file of changedPaths) {
 if (uncovered.length) {
   fail("the plan does not cover its own diff: " + uncovered.slice(0, 6).join(", ") + (uncovered.length > 6 ? " and " + (uncovered.length - 6) + " more" : ""));
 }
+// 5. THE ROW PROVES THE MODULES ITS PLAN NAMES. Until now the plan was a claim about what SHOULD run; a module that
+// declares tests makes that claim CHECKABLE here for ~150 ms each, and a red one is the only thing this advisory row
+// refuses on: a module whose own proof its own row never runs is the loop left open. A planned module with no tests
+// is NAMED, never failed - that is phase 4s queue, not a defect.
+const byId = new Map(map.modules.map((module) => [module.id, module]));
+const store = fs.mkdtempSync(path.join(os.tmpdir(), "engine-plan-proof-"));
+let proved = 0;
+const untested = [];
+for (const entry of plan.prove) {
+  const module = byId.get(entry.id);
+  if (!module || !Array.isArray(module.tests) || module.tests.length === 0) { untested.push(entry.id); continue; }
+  try {
+    execFileSync("cargo", ["run", "--quiet", "--offline", "-p", "wa-engine", "--", "prove",
+      "--tree", tree, "--map", path.join(tree, "factory", "module-map.json"),
+      "--toolchain", process.env.WA_COMPONENT_TOOLCHAIN || "node-default",
+      "--module", entry.id, "--store", store],
+    {cwd: path.join(tree, "rust"), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 32 * 1024 * 1024});
+    proved += 1;
+  } catch (error) {
+    const detail = (String(error.stdout || "") + String(error.stderr || "")).trim().split(String.fromCharCode(10)).slice(-3).join(" | ");
+    fail("the plan names " + entry.id + ", which declares tests, and its proof is RED: " + detail);
+  }
+}
+fs.rmSync(store, {recursive: true, force: true});
+say("  proved: " + proved + " module(s) green, " + (untested.length ? untested.length + " untested (" + untested.join(", ") + ")" : "none untested"));
 const modules = plan.prove.map((entry) => entry.id + ':' + entry.why);
 const line = [new Date().toISOString(), head, 'engine: ' + plan.prove.length + ' module(s) [' + modules.join(', ') + ']',
   'old: ' + old.length + ' check(s)', 'paths: ' + changed].join('\t');
