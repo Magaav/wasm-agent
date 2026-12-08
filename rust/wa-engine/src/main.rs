@@ -291,6 +291,32 @@ fn run() -> Result<(), Error> {
             }
             Ok(())
         }
+        "verify" => {
+            let tree = tree_of(&args);
+            let map = Map::load(&map_of(&args, &tree))?;
+            let folder = match arg(&args, "--folder") {
+                Some(dir) => PathBuf::from(dir),
+                None => return Err(Error::Bad("verify needs --folder <releases/digest>: the staged release to check".into())),
+            };
+            let store_root = arg(&args, "--store")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".wasm-agent/factory/store"));
+            let store = Store::at(store_root);
+            let report = wa_engine::verify::verify(&folder, &tree, &map, &store)
+                .map_err(|error| Error::Bad(format!("{error:#}")))?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!("release verify\t{}\t{} module(s) checked\t{} untested", report.verdict, report.modules.len(), report.untested.len());
+                for module in &report.modules {
+                    println!("  {} {}\t{} fixture(s), {} failed", if module.failed == 0 { "ok " } else { "RED" }, module.module, module.fixtures, module.failed);
+                    for failure in &module.failures { println!("      {failure}"); }
+                }
+                for name in &report.untested { println!("  untested: {name}"); }
+            }
+            if report.verdict != "green" { std::process::exit(1); }
+            Ok(())
+        }
         "store" => {
             let action = match args.get(1) {
                 Some(action) => action.as_str(),
