@@ -304,6 +304,9 @@ gate_run node scripts/test-seam-inventory.mjs
 # ONE QUESTION, ONE OWNER (ARCHITECTURE.md law 17, Victor 27/11): a second answer to a question the seam inventory already
 # gives an owner fails by name. It derives the waits from the tree, so a new private timeout cannot be added quietly.
 gate_run node scripts/test-one-question-one-owner.mjs
+# The module map: every tracked path belongs to exactly one module (factory/module-map.md). An unowned path is
+# refused by name, which is what makes a missing module visible before it becomes a hole in every selection.
+gate_run node scripts/test-module-map.mjs
 gate_run node scripts/test-deploy-pin-prune.mjs
 run_proof_fixture producer 16 node scripts/test-producer-admission.mjs
 gate_run node scripts/test-full-gate-proof.mjs
