@@ -94,7 +94,11 @@
       "kind": "wasi-component",
       "paths": [
         "rust/components/email-index/**"
-      ]
+      ],
+      "tests": [
+        "fixtures/email-index/**"
+      ],
+      "note": "its constants are the contract: pinned exactly, so a drifted number is a red proof"
     },
     {
       "id": "email-outbox",
