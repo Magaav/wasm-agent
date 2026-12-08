@@ -482,7 +482,11 @@
       "kind": "wasi-component",
       "paths": [
         "rust/components/tz/**"
-      ]
+      ],
+      "tests": [
+        "fixtures/tz/**"
+      ],
+      "note": "its fixtures pin what the machine cannot: an id of some kind, and the word saying which source answered"
     },
     {
       "id": "ui",

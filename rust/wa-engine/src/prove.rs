@@ -102,6 +102,33 @@ pub fn load_fixtures(root: &Path, map: &Map, id: &str, tracked: &[String]) -> Re
 /// Is `expect` a subset of `actual`? Objects recurse by key; arrays must have the same length and match element by
 /// element; anything else must be equal. This is what makes a fixture pin a promise without pinning every field.
 pub fn matches(expect: &serde_json::Value, actual: &serde_json::Value) -> bool {
+    // TWO MARKERS, for the promises a value cannot be pinned to. tz answers with the machine's time zone and the word
+    // saying which source answered: the zone is data, not a constant, and the source is one of three. So a fixture may
+    // say exactly what it means:
+    //   {"$one_of": [a, b, c]}   the answer must be one of these
+    //   {"$type": "string"}      the answer must be a string (its value is the machine's, not the fixture's)
+    // Both are refused by name when malformed, never guessed at.
+    if let serde_json::Value::Object(want) = expect {
+        if want.len() == 1 {
+            if let Some(options) = want.get("$one_of") {
+                if let Some(list) = options.as_array() {
+                    return list.iter().any(|option| matches(option, actual));
+                }
+                return false;
+            }
+            if let Some(kind) = want.get("$type").and_then(serde_json::Value::as_str) {
+                return match kind {
+                    "string" => actual.is_string(),
+                    "number" => actual.is_number(),
+                    "boolean" => actual.is_boolean(),
+                    "object" => actual.is_object(),
+                    "array" => actual.is_array(),
+                    "null" => actual.is_null(),
+                    _ => false,
+                };
+            }
+        }
+    }
     match (expect, actual) {
         (serde_json::Value::Object(want), serde_json::Value::Object(got)) => want
             .iter()

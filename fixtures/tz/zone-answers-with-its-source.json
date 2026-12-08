@@ -1,0 +1,18 @@
+{
+  "name": "zone answers with the id and the source that answered",
+  "tool": "zone",
+  "arguments": {},
+  "expect": {
+    "id": {
+      "$type": "string"
+    },
+    "source": {
+      "$one_of": [
+        "TZ",
+        "/etc/localtime",
+        "/etc/timezone"
+      ]
+    }
+  },
+  "why": "the promise is not a constant zone: it is that the answer names an id and says WHICH source answered, so a run and a guest report the same thing for the same machine"
+}
