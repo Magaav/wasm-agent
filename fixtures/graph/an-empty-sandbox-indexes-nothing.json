@@ -7,7 +7,8 @@
     "files": {}
   },
   "expect": {
-    "ok": "deliberately wrong to read the answer"
+    "ok": true,
+    "edges": 0
   },
-  "why": "the control for the fixture above: the same call with nothing seeded must NOT answer the same numbers, which is what proves the seeded files were the thing indexed."
+  "why": "the control: the same call with nothing seeded answers zero edges. Without this fixture the seeded one would only prove that index runs, not that it read what the fixture gave it."
 }

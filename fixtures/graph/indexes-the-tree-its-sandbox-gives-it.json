@@ -10,7 +10,9 @@
     }
   },
   "expect": {
-    "ok": "deliberately wrong to read the answer"
+    "ok": true,
+    "edges": 2,
+    "db": "/graph/db/graph.db"
   },
-  "why": "graph's tree is a compile-time mount, so until a fixture could seed one there was nothing for it to index. The sandbox makes the module's promise provable: two files in, and an index that says it parsed them."
+  "why": "graph's tree and its db are compile-time mounts, so until a fixture could seed one there was nothing to index. Two seeded files that call each other are exactly two edges, and the answer names the db it wrote - so this pins that the sandbox tree was read AND that the index went to the mounted store."
 }
