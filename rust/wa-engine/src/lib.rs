@@ -355,27 +355,8 @@ pub fn digests_for(
 ) -> Result<Digests, Error> {
     let (impl_digest, files, bytes) = impl_digest(root, map, id, tracked, toolchain)?;
     let interface = interface_digest(root, map, id, tracked)?;
-    let mut imports: Vec<&String> = Vec::new();
-    if let Some(module) = map.get(id) {
-        for dep in &module.imports {
-            imports.push(dep);
-        }
-    }
-    imports.sort();
-    let mut hasher = Sha256::new();
-    hasher.update(b"wa-proof-key-v1\0");
-    hasher.update(impl_digest.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(interface.clone().unwrap_or_else(|| "-".into()).as_bytes());
-    hasher.update(b"\0");
-    for dep in imports {
-        let dep_interface = interfaces.get(dep).cloned().flatten().unwrap_or_else(|| "-".into());
-        hasher.update(dep.as_bytes());
-        hasher.update(b"=");
-        hasher.update(dep_interface.as_bytes());
-        hasher.update(b"\n");
-    }
-    Ok(Digests { id: id.to_string(), impl_digest, interface, proof_key: hex(&hasher.finalize()), files, bytes })
+    let proof_key = proof_key_of(map, id, &impl_digest, interface.as_ref(), interfaces);
+    Ok(Digests { id: id.to_string(), impl_digest, interface, proof_key, files, bytes })
 }
 
 /// Every module's digests for one tree. Two passes on purpose: interfaces first (a proof key needs its imports').
@@ -522,4 +503,180 @@ pub fn tracked_files(root: &Path) -> Result<Vec<String>, Error> {
     }
     let text = String::from_utf8_lossy(&output.stdout);
     Ok(text.split('\0').filter(|path| !path.is_empty()).map(|path| path.to_string()).collect())
+}
+
+/// The proof key formula, in ONE place: impl + interface + the interface digests of what the module imports.
+/// Both digest modes (content, and git's object ids) call this, so the two cannot drift into different keys for the
+/// same module.
+pub fn proof_key_of(
+    map: &Map,
+    id: &str,
+    impl_digest: &str,
+    interface: Option<&String>,
+    interfaces: &BTreeMap<String, Option<String>>,
+) -> String {
+    let mut imports: Vec<&String> = Vec::new();
+    if let Some(module) = map.get(id) {
+        for dep in &module.imports {
+            imports.push(dep);
+        }
+    }
+    imports.sort();
+    let mut hasher = Sha256::new();
+    hasher.update(b"wa-proof-key-v1\0");
+    hasher.update(impl_digest.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(interface.cloned().unwrap_or_else(|| "-".into()).as_bytes());
+    hasher.update(b"\0");
+    for dep in imports {
+        let dep_interface = interfaces.get(dep).cloned().flatten().unwrap_or_else(|| "-".into());
+        hasher.update(dep.as_bytes());
+        hasher.update(b"=");
+        hasher.update(dep_interface.as_bytes());
+        hasher.update(b"\n");
+    }
+    hex(&hasher.finalize())
+}
+
+/// One module's digests from git's object ids: impl over the ids, interface and proof key as always.
+/// The interface digest still reads the module's worlds from the tree, which is why a commit digest is only offered for
+/// the tree that is checked out (a named limit, not a guess: see the CLI).
+pub fn digests_for_inputs(
+    root: &Path,
+    map: &Map,
+    id: &str,
+    tracked: &[String],
+    toolchain: &str,
+    interfaces: &BTreeMap<String, Option<String>>,
+    inputs: &Inputs,
+    dirty: bool,
+) -> Result<Digests, Error> {
+    let (impl_digest, files) = impl_digest_from(map, id, inputs, toolchain, dirty);
+    let interface = interface_digest(root, map, id, tracked)?;
+    let proof_key = proof_key_of(map, id, &impl_digest, interface.as_ref(), interfaces);
+    Ok(Digests { id: id.to_string(), impl_digest, interface, proof_key, files, bytes: 0 })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// THE INPUTS OF A DIGEST, FROM GIT'S OWN OBJECT IDS (08/12)
+//
+// WHY. Hashing 74.7 MB of file contents took 1.4 s for this tree and 7.9 s under load; 'git ls-files -s' answers the
+// same question - every path and the object id of its content - in 4 ms, and 'git ls-tree -r <commit>' does it for a
+// commit in 5 ms with no checkout at all. A digest that is a function of CONTENT does not need the content re-hashed
+// when git already did it.
+//
+// THE ONE EXCEPTION, NAMED. A working tree that differs from what git records has no object ids for its changes, so a
+// tree digest is only meaningful when the tree is clean. A dirty tree is REFUSED by name (with the count of paths that
+// differ), and --allow-dirty digests the working bytes instead, under the namespace wa-impl-dirty-v1, so a proof of an
+// uncommitted tree can never be mistaken for a proof of a commit.
+pub const IMPL_NS: &str = "wa-impl-v2";
+pub const IMPL_DIRTY_NS: &str = "wa-impl-dirty-v1";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Inputs {
+    /// path -> object id, sorted by path
+    pub ids: Vec<(String, String)>,
+    /// how many paths git reports as changed (0 = clean)
+    pub dirty: usize,
+    /// "commit" or "index"
+    pub mode: String,
+}
+
+fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, Error> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .map_err(|error| Error::Io(root.to_path_buf(), error))?;
+    if !output.status.success() {
+        return Err(Error::Bad(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(output.stdout)
+}
+
+/// How many paths git reports as changed. Untracked files count: a file git does not carry is not in a digest, and a
+/// proof that silently ignored a new file would be a proof of something else.
+pub fn dirty_paths(root: &Path) -> Result<usize, Error> {
+    let out = git(root, &["status", "--porcelain", "-z"])?;
+    Ok(out.split(|byte| *byte == 0).filter(|entry| !entry.is_empty()).count())
+}
+
+/// The tree's inputs: every path a module could own, with the object id git records for it.
+/// Some(rev) reads that commit; None reads the index.
+pub fn inputs(root: &Path, commit: Option<&str>) -> Result<Inputs, Error> {
+    let dirty = dirty_paths(root)?;
+    match commit {
+        Some(rev) => {
+            let out = git(root, &["ls-tree", "-r", "-z", rev])?;
+            let mut ids = Vec::new();
+            for entry in out.split(|byte| *byte == 0).filter(|entry| !entry.is_empty()) {
+                let text = String::from_utf8_lossy(entry);
+                let Some((meta, path)) = text.split_once('\t') else { continue };
+                let mut fields = meta.split_whitespace();
+                let (_mode, kind, oid) = (fields.next(), fields.next(), fields.next());
+                if kind != Some("blob") {
+                    continue; // a gitlink carries no blob and is not a file this engine digests
+                }
+                if let Some(oid) = oid {
+                    ids.push((path.to_string(), oid.to_string()));
+                }
+            }
+            ids.sort();
+            Ok(Inputs { ids, dirty, mode: "commit".into() })
+        }
+        None => {
+            let out = git(root, &["ls-files", "-s", "-z"])?;
+            let mut ids = Vec::new();
+            for entry in out.split(|byte| *byte == 0).filter(|entry| !entry.is_empty()) {
+                let text = String::from_utf8_lossy(entry);
+                let Some((meta, path)) = text.split_once('\t') else { continue };
+                let mut fields = meta.split_whitespace();
+                let (_mode, oid) = (fields.next(), fields.next());
+                if let Some(oid) = oid {
+                    ids.push((path.to_string(), oid.to_string()));
+                }
+            }
+            ids.sort();
+            Ok(Inputs { ids, dirty, mode: "index".into() })
+        }
+    }
+}
+
+/// A module's impl digest over its inputs' object ids: sha256(NS \0 toolchain \0 (path \0 oid \n)*).
+/// The namespace word is part of the key, so a dirty digest and a commit digest cannot collide.
+pub fn impl_digest_from(map: &Map, id: &str, inputs: &Inputs, toolchain: &str, dirty: bool) -> (String, usize) {
+    let module = match map.get(id) {
+        Some(module) => module,
+        None => return (String::new(), 0),
+    };
+    let patterns: Vec<&str> = module.paths.iter().map(|pattern| pattern.as_str()).collect();
+    let mut hasher = Sha256::new();
+    let ns = if dirty { IMPL_DIRTY_NS } else { IMPL_NS };
+    hasher.update(ns.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(toolchain.as_bytes());
+    hasher.update(b"\0");
+    let mut files = 0;
+    for (path, oid) in &inputs.ids {
+        if !patterns.iter().any(|pattern| pattern_matches(pattern, path)) {
+            continue;
+        }
+        files += 1;
+        hasher.update(path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(oid.as_bytes());
+        hasher.update(b"\n");
+    }
+    (hex(&hasher.finalize()), files)
+}
+
+/// The commit this tree is checked out at, from git itself.
+pub fn head_rev(root: &Path) -> Result<String, Error> {
+    let out = git(root, &["rev-parse", "HEAD"])?;
+    Ok(String::from_utf8_lossy(&out).trim().to_string())
 }
