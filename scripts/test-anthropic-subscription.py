@@ -318,7 +318,10 @@ def run(scratch):
     os.makedirs(os.path.join(home, ".wasm-agent"))
     base_env = {k: v for k, v in os.environ.items()
                 if not k.startswith("WASM_AGENT_") and not k.startswith("WA_VAULT") and k not in ("OPENAI_API_KEY", "OPENCODE_GO_API_KEY")}
+    # A row about the route's request shape ("exactly one tool, run"), not routing: its fresh node starts with
+    # orchestration off - a new wa chat session otherwise declares route_task too (node default on, 08/12).
     base_env.update({"HOME": home, "WASM_AGENT_HOME": home, "WASM_AGENT_LUA_ROOT": ROOT,
+                     "WASM_AGENT_ORCHESTRATION_DEFAULT": "off",
                      "WASM_AGENT_RENDEZVOUS": "", "WASM_AGENT_RELAY": "", "WASM_AGENT_DB": "",
                      "WASM_AGENT_PI_MODELS_STORE": os.path.join(scratch, "no-pi-store.json")})
     vaulted = dict(base_env, WASM_AGENT_VAULT_URL="http://127.0.0.1:%d" % vport)
