@@ -239,7 +239,12 @@ agent-core b24672b26ae4585f53bb6d4f5d9ab3cde61a663148385099eba4951ce8b57d53 3925
 # before a step is handed out, which is the documented rule for a mismatch.
 # Built by scripts/build-components.sh codemode: rustc 1.99.1, build root /tmp/wa-component-build/src, two
 # builds in two target dirs, same sha256 both times. 242,422 bytes.
-codemode 541bbba1ec2db6b71af48456a24544ab4ef9aa12d3bb724bb88cde9f8fdb1b26 242422
+# 08/12 repin of codemode alone (change/subagent-in-script, mission harness-tool-policy phase 4): `subagent`
+# leaves the component's FORBIDDEN/DIRECT_ONLY copy, as it leaves lua/core/codemode.lua's DIRECT_ONLY - a
+# top-level script may start a child, and the node hands a worker's catalogue the entry blocked by status
+# (lua/core/tool_policy.lua). The wit/codemode interface is unchanged. Built by scripts/build-components.sh
+# codemode, two builds in two output dirs from this checkout, same sha256 both times: 242,270 bytes.
+codemode 35162b0890b3ea7a0fbc48d1e1ace3dc106cca71b2260fec1d5b06dae61db895 242270
 graph 28e1a1998491596555c3e62bcc1e7f0c90a76f783b9560514761e695bf5970b3 8187125
 hooks f5fef7083eedac3269aecb50590297935be53e522d282f70bfa97e4bfa7e3e30 215897
 memory 51815e2d8d9595df6b2188097d5a97d97545be69a7804f46a54c8767cb8307f5 207332
@@ -363,7 +368,7 @@ email-index 7c41a91aed440e1507504f3f7f0fa55a9df0f4381f358dc95f40dc31b0aa252e 209
 browser 48aad7e01af1e90f7e8f9c2d049fffde7a32a852b5fa3c935d9cf5a1271b00ae 111354
 # SOURCES agent-core 7e841b7234b00801ecee490bc07f5c702b596d68228a5bf8c5298040d7f5fd4a
 # SOURCES browser b7fef9ceaea4b116ef85954d2e0dd84729194b2a769396e960e0ce1d9bcefb03
-# SOURCES codemode a88a41d057f15ead5266aec40cbce9cd6079a96b9c697af8bf65fe60c0aa0544
+# SOURCES codemode 87109e67a327e88dc729e3037cbd6e0f071168c4b9e39c0a966681c9d5c92d1f
 # SOURCES email-index 92fb33a0b0a008878cc39408142ba67c90f4641d163b261fb2de6cc728f2dc7d
 # SOURCES email-outbox 3c491d84441a05def2eeafe2a14aed2e2eec1ceecbeee80f93ba834bf22463ae
 # SOURCES graph 8670cfbd47a66a1a811520f84e2ba28ba5659d52026a1509465fb9d89b84bc97

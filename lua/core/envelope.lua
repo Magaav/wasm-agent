@@ -9,6 +9,16 @@ local LEAN={time=true,remember=true,recall=true,skill=true,tool_search=true,tool
 -- routing decision that precedes it. A child never receives either: its envelope mode is 'full'
 -- and its profile does not allow them.
 local ORCHESTRATION_FIRST_CLASS={subagent=true,route_task=true}
+-- Whether a tool is declared OUTSIDE the script, read from its policy fact (lua/core/tool_policy.lua)
+-- when it has one: `no` keeps it beside `run`, `yes`/`last` means the script reaches it, so it is not
+-- declared - which is why `subagent` left the orchestration surface in phase 4 and the request got
+-- smaller, never larger (law 1). A tool with no fact keeps `fallback` (the lists below) until phase 6.
+local tool_policy=dofile('lua/core/tool_policy.lua')
+local function outside_script(name,fallback)
+ local script=tool_policy.top_script(name)
+ if script then return script=='no' end
+ return fallback
+end
 -- What stays outside a script in code mode: tools that own the session itself (DIRECT_ONLY in
 -- lua/core/codemode.lua, minus the outer facades tool_call/tool_search that searchTools replaces).
 local CONTROL_PLANE={session_worktree=true}
@@ -110,8 +120,8 @@ function M.native_surface(catalog,core,orchestration)
  local out={}
  for _,item in ipairs(catalog or {}) do
   local name=(item['function'] or {}).name
-  if name=='run' or (CONTROL_PLANE[name] and keep[name])
-    or (orchestration and ORCHESTRATION_FIRST_CLASS[name]) then out[#out+1]=item end
+  if name=='run' or (keep[name] and outside_script(name,CONTROL_PLANE[name]==true))
+    or (orchestration and ORCHESTRATION_FIRST_CLASS[name] and outside_script(name,true)) then out[#out+1]=item end
  end
  return out
 end

@@ -124,6 +124,7 @@ local return_shapes=dofile('lua/core/return_shapes.lua')
 -- per settled call below, so an answer that came back empty can name the fields its results DID carry.
 local run_answer=dofile('lua/core/run_answer.lua')
 local connector_name=dofile('lua/core/codemode_policy.lua').connector
+local tool_policy=dofile('lua/core/tool_policy.lua')
 -- Discovery spellings are parsed in one place: searchTools({names={...}}) and searchTools("select:a,b") are
 -- the same request as tool_search, so the guest cannot drift from the outer facade (07/11).
 local envelope=dofile('lua/core/envelope.lua')
@@ -148,7 +149,8 @@ local DIRECT_ONLY={
  codemode='a script does not nest: a second sandbox inside the first would hide one effect stream behind another',
  tool_call='the outer facade pins definitions into this session\'s loadout; a script calls await tools.<name>(args) directly instead',
  tool_search='the outer facade pins definitions into this session\'s loadout; searchTools answers the same question inside without changing it',
- subagent='delegation spends model calls and creates a child session: one reviewable call, never a step inside a script',
+ -- `subagent` is NOT here (phase 4, 08/12): its fact is in lua/core/tool_policy.lua - a top-level script may
+ -- start a child (the session's slots, then the script's own effects end), a worker's script is refused by name.
  integrate='landing a worker tip is a single receipted integration action, never a script step',
  session_worktree='it allocates and owns this session\'s worktree; a bound root that re-points mid-script would change what every later call means',
  resume_session='it folds another session into the conversation the script is already running in',
@@ -767,9 +769,39 @@ end
 -- about the operation, never a failed delivery of the read itself.
 local OPERATION_READ_ACTIONS = { status = true, read = true, await = true, wait = true, list = true }
 
+-- After a call whose fact is `script='last'` (lua/core/tool_policy.lua) made its effect, the script's own
+-- effects stop: reads still run (awaiting the child it just started is the point), and an effect is
+-- refused by name with effect:none. What counts as an effect is the node's own classifiers: the
+-- governed tool's own actions, the WhatsApp send/read split, and orchestration_mode.effectful; a
+-- connector whose effect this layer cannot know is refused rather than guessed a read.
+local orchestration_mode_lib
+local function effect_after_last(name,params)
+ local kind=tool_policy.kind(name,params)
+ if kind then return kind=='effect' end
+ local ok_wa,whatsapp=pcall(dofile,'lua/core/whatsapp.lua')
+ if ok_wa and type(whatsapp.effect)=='function' then
+  local effect=whatsapp.effect(name,params)
+  if effect then return effect~='read' end
+ end
+ if connector_name(name) then return true end
+ orchestration_mode_lib=orchestration_mode_lib or dofile('lua/core/orchestration_mode.lua')
+ return orchestration_mode_lib.effectful(name,params)==true
+end
+local function call_params(call)
+ local ok,params=pcall(json.decode,normalize_args(call.args) or '{}')
+ return ok and type(params)=='table' and params or {}
+end
 local function settle_call(s,call)
  local value,success,admitted,pending_now
  local ctx=s.ctx
+ -- The tool that ended the effects keeps its own rules (a further `subagent` start is the session's slots'
+ -- to answer, so a raised limit can fan out from one script); every OTHER effect of the parent stops.
+ if s.last_effect and call.tool and call.tool~=s.last_effect.name and not call.global and not call.refused
+   and effect_after_last(call.tool,call_params(call)) then
+  call.refused={error='codemode_after_last: '..tostring(call.tool)..' was not run - '..s.last_effect.name
+    ..' started a child earlier in this script ('..tostring(s.last_effect.why)..'). Reads still run in this script; make this effect in the next one.',
+    tool=call.tool,effect='none'}
+ end
  if call.global then
   value,success=host_global(call.name,call.params,s.calls,s.selected,s.lookup,ctx,s.journal,s.popts)
  elseif call.refused then
@@ -933,6 +965,14 @@ local function settle_call(s,call)
  -- scripts/test-tool-search-names-codemode.lua asserts the alias IS its batch element.
  if not (call.global and (call.name=='searchTools' or call.name=='describeTool')) then
   value=refusal.finalize(value,{tool=call.name,input=call.args,role=s.role,site='the code-mode script loop'})
+ end
+ -- A `script='last'` call that made its effect ends this script's own effects (see effect_after_last).
+ if success and call.tool and not call.global and not call.refused and not s.last_effect
+   and type(value)=='table' and value.error==nil and value.not_started==nil then
+  local params=call_params(call)
+  if tool_policy.ends_effects(call.tool,params,ctx) then
+   s.last_effect={name=call.tool,why=tool_policy.why(call.tool,ctx)}
+  end
  end
  local argument_reference=output.store(call.args or '{}');local result_reference=output.store(json.encode(value))
  local attempt={id=call.id,name=call.name,target=call.target,admitted=admitted or false,ok=success,arguments=argument_reference,result=result_reference}
@@ -1623,6 +1663,38 @@ end
 -- sandbox refuses an admission after the same instant - a wait that spent it would turn a queued message
 -- into a dead script, the one outcome worse than `pending`. Restored afterwards, so a ctx shared by
 -- later calls carries no stale deadline.
+-- THE FENCE READS THE POLICY FACT (lua/core/tool_policy.lua) for every tool that fact governs, not a
+-- name list. A tool this caller's role may not run in a script is handed to BOTH loops as a blocked
+-- entry carrying the fact's own sentence - the status the native fence and the component's fence
+-- already honour - so the refusal, `searchTools` and `describeTool` name it and say why. A governed tool
+-- the caller's catalogue does not carry at all (a worker's profile never lists `subagent`) is added as
+-- that blocked entry, so a worker's `tools.subagent(...)` is refused by name, not as an unknown member.
+-- A top-level session's catalogue passes through untouched: nothing it may call is fenced here.
+local function policy_fence(catalog,execution,ctx)
+ local fenced,any={},false
+ for name in pairs(tool_policy.FACTS)do
+  local route=tool_policy.fence(name,ctx)
+  if route then fenced[name]=route;any=true end
+ end
+ if not any then return catalog,execution end
+ local present,out={},{}
+ for _,schema in ipairs(catalog or {})do out[#out+1]=schema;present[schema['function'].name]=true end
+ local names={};for name in pairs(fenced)do if not present[name] then names[#names+1]=name end end
+ table.sort(names)
+ for _,name in ipairs(names)do
+  out[#out+1]={type='function',['function']={name=name,description=fenced[name],parameters={type='object',properties={}}}}
+ end
+ local function fenced_execution(name)
+  local route=fenced[name]
+  if not route then return execution(name) end
+  local ok,base=pcall(execution,name)
+  local status={}
+  if ok and type(base)=='table' then for key,value in pairs(base)do status[key]=value end end
+  status.status='blocked';status.reason=route;status.next='Nothing ran.'
+  return status
+ end
+ return out,fenced_execution
+end
 function M.run(memory,args,role,ctx,catalog,current_catalog,dispatch,execution)
   local budget_ms=tonumber(args and args.timeout_ms)
   if budget_ms then budget_ms=math.max(1,math.min(300000,budget_ms)) end
@@ -1632,6 +1704,7 @@ function M.run(memory,args,role,ctx,catalog,current_catalog,dispatch,execution)
     -- message into a dead script for a clock nobody set.
     ctx.codemode_deadline=budget_ms and ((tonumber(host.now()) or 0)+budget_ms/1000) or nil
   end
+  catalog,execution=policy_fence(catalog,execution,ctx)
   local ok,answer=pcall(run_script,memory,args,role,ctx,catalog,current_catalog,dispatch,execution)
   if type(ctx)=='table' then ctx.codemode_deadline=previous end
   if not ok then error(answer,0) end

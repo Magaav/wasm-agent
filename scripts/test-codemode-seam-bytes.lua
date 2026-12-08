@@ -8,6 +8,8 @@
 -- retained capabilities/searchTools answers moved with the catalogue text. RE-RECORDED 30/11 for c1d81961f
 -- (files-move-between-nodes): the only line that moved is `discovery`, whose searchTools answer carries the
 -- `remote` description, which gained one sentence naming the fetch/put capabilities (3014 -> 3224 bytes).
+-- RE-RECORDED 08/12 for change/subagent-in-script: `subagent` is callable in a top-level script now, so the
+-- `fenced` case asks `node_update` (still direct-call-only); that case's line is the only one that moved.
 --
 -- Two things it is and is not. It IS the byte-for-byte answer to "did any byte a model reads move?" - the
 -- value, the items, the attempts, the refusals, the unexecuted calls, the sandbox's own reason. It is NOT a
@@ -43,7 +45,7 @@ local cases = {
   {'value',     'return 1'},
   {'console',   'console.log("hi"); text("there"); return 2'},
   {'tool',      'const r = await tools.capabilities({}); return {role:r.role, has_read:(r.capabilities || []).some(c => (c.name || c) === "read")}'},
-  {'fenced',    'try { await tools.subagent({task:"x"}); return "NO"; } catch (e) { return String((e && e.message) || e) }'},
+  {'fenced',    'try { await tools.node_update({task:"x"}); return "NO"; } catch (e) { return String((e && e.message) || e) }'},
   {'discovery', 'const a = await searchTools("capabilities"); return a.map(t => ({name:t.name, callable:t.callable, route:t.route}))'},
   {'global',    'const p = await describeTool("showCall"); return {name:p.name, callable:p.callable}'},
   {'throw',     'throw new Error("golden boom")'},
