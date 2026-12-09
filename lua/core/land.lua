@@ -6504,6 +6504,17 @@ function M.run(options)
         if run.journal.landing then
           M.emit(run, M.EVENT_STEP[name] or name, "skipped", "skipped: --no-deploy")
         end
+      -- NOTHING WAS INSTALLED, SO NOTHING NEW IS PROVED (factory-steps-1-3 item A, measured 08/12): with the deploy skipped,
+      -- this node's canaries prove the install that was already running - 63 of a Lua-only release's 72 s, about bytes
+      -- the release did not ship. They run where the bytes are installed: the deploy that takes this release.
+      elseif name == "canaries" and options.no_deploy then
+        local why = "skipped: --no-deploy - nothing was installed, so this node's canaries would prove the install that was already running, not this release"
+        step.state, step.detail = "skipped", why
+        save(run)
+        print("land: canaries: skipped (--no-deploy: nothing installed to prove)")
+        if run.journal.landing then
+          M.emit(run, M.EVENT_STEP[name] or name, "skipped", why)
+        end
       else
         local ok = M.run_step(run, name, options)
         if not ok then stopped = name break end

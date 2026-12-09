@@ -435,6 +435,23 @@ function M.session_stale()
   return answered and stale or nil
 end
 
+-- DOES <sha> CHANGE ANYTHING THIS NODE LOADS SINCE <installed>? (factory-steps-1-3 item A, measured 08/12.) A release cut
+-- writes its own commit onto main (releases/index-linux.json), and a Lua-only install records the commit its tree came
+-- from, so the tip and the install differed by name forever: every `wa factory deploy` - "this only reads" - asked
+-- the sentinel again, and the node restarted for a byte-identical tree (20.9 s, 03:23Z). The same bytes are: the same
+-- compiled inputs (the binary), the same Lua-tree digest (lua-core) and no change under scripts/ (the shipped
+-- pipeline). Unknown is never "same".
+function M.loads_same(F, repo, root, installed, sha)
+  if tostring(installed or "") == "" or tostring(sha or "") == "" then return false end
+  local script = ". " .. q(root .. "/scripts/lib/node-binaries.sh") .. " && . " .. q(root .. "/scripts/lib/lua-tree.sh")
+    .. " && a=$(wa_compiled_inputs_digest \"$0\" \"$1\") && b=$(wa_compiled_inputs_digest \"$0\" \"$2\")"
+    .. " && c=$(wa_lua_tree_digest \"$0\" \"$1\") && d=$(wa_lua_tree_digest \"$0\" \"$2\")"
+    .. " && [ -n \"$a\" ] && [ \"$a\" = \"$b\" ] && [ -n \"$c\" ] && [ \"$c\" = \"$d\" ]"
+    .. " && git -C \"$0\" diff --quiet \"$1\" \"$2\" -- scripts"
+  local code = sh(F, "timeout 60 bash -c " .. q(script) .. " " .. q(repo) .. " " .. q(installed) .. " " .. q(sha))
+  return code == 0
+end
+
 function M.deploy(F, opts)
   local door = "deploy" .. (opts.commit and (" --commit " .. short(opts.commit)) or "")
   local again = "wa factory deploy" .. (opts.commit and (" --commit " .. opts.commit) or "")
@@ -443,6 +460,21 @@ function M.deploy(F, opts)
   local root = M.scripts_root(F, repo)
   fetch(F, repo)
   local sha = main_tip(F, repo)
+  -- THE TREE PATH INSTALLS THE CHECKOUT, NOT ORIGIN/MAIN (measured 08/12): scripts/deploy.sh installs the canonical
+  -- checkout's HEAD, and a release cut pushes its own commit (releases/index-linux.json) straight to origin/main,
+  -- so the checkout stood at ebe2f2d43 under an origin/main of 05a218c73 - and every `wa factory deploy` asked for
+  -- 05a218c73 and got ebe2f2d43 again, a node restart each time. With no --commit, the target is what the tree path
+  -- will install: the checkout's HEAD when it is behind origin/main, and the answer says so. The next landing moves it.
+  local head_behind = nil
+  if not opts.commit and sha then
+    local hcode, head = sh(F, "git -C " .. q(repo) .. " rev-parse HEAD")
+    head = trim(head or "")
+    if hcode == 0 and head:match("^%x+$") and #head >= 7 and head ~= sha
+        and sh(F, "git -C " .. q(repo) .. " merge-base --is-ancestor " .. head .. " " .. sha) == 0 then
+      head_behind = sha
+      sha = head
+    end
+  end
   local tip = sha
   if opts.commit then
     local code, named = sh(F, "git -C " .. q(repo) .. " rev-parse --verify -q " .. q(opts.commit .. "^{commit}"))
@@ -451,9 +483,18 @@ function M.deploy(F, opts)
   end
   if not sha then return answer(door, "main unknown", { "origin/main could not be read in " .. repo }, again, nil, 1) end
   local installed, install, update = M.installed()
-  local facts = { "target " .. short(sha) .. (opts.commit and "" or " (origin/main)") .. ", installed " .. (installed ~= "" and short(installed) or "unknown") }
-  if update.same_commit(installed, sha) then
-    local vcode, vout = sh(F, "timeout 50 bash " .. q(root .. "/scripts/verify-deployed.sh") .. " --commit " .. sha .. " 2>&1 | tail -n 1", repo)
+  local facts = { "target " .. short(sha) .. (opts.commit and "" or (head_behind and " (the checkout's HEAD)" or " (origin/main)")) .. ", installed " .. (installed ~= "" and short(installed) or "unknown") }
+  if head_behind then
+    facts[#facts + 1] = "origin/main is " .. short(head_behind) .. ", ahead of the checkout: the tree path installs the checkout (scripts/deploy.sh), and the next landing moves it"
+  end
+  local same = update.same_commit(installed, sha)
+  local verified_commit = sha
+  if not same and M.loads_same(F, repo, root, installed, sha) then
+    same, verified_commit = true, installed
+    facts[#facts + 1] = short(sha) .. " changes nothing this node loads since " .. short(installed) .. " (same binary inputs, Lua tree and scripts)"
+  end
+  if same then
+    local vcode, vout = sh(F, "timeout 50 bash " .. q(root .. "/scripts/verify-deployed.sh") .. " --commit " .. verified_commit .. " 2>&1 | tail -n 1", repo)
     if vout ~= "" then facts[#facts + 1] = vout:sub(1, 200) end
     if vcode == 0 and vout:find("PASS", 1, true) then
       -- THE SESSION READING THIS IS A PROCESS TOO (factory-steps-1-3 item A): the node verifies, but the process that
@@ -583,7 +624,7 @@ function M.next(F)
   if not sha then return answer("next", "main unknown", { "origin/main could not be read in " .. repo }, "wa factory status", nil, 1) end
   local installed, _, update = M.installed()
   local facts = { "origin/main " .. short(sha) .. ", installed " .. (installed ~= "" and short(installed) or "unknown") }
-  if update.same_commit(installed, sha) then
+  if update.same_commit(installed, sha) or M.loads_same(F, repo, root, installed, sha) then
     return answer("next", "up to date", facts, "none - this node runs origin/main; a new change starts with: wa factory land <branch>")
   end
   local is = proven(F, repo, root, sha)
