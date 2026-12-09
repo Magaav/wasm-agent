@@ -125,6 +125,9 @@ const ENV = {
   LANG: 'C.UTF-8',
   WASM_AGENT_HOME: HOME,
   WASM_AGENT_LUA_ROOT: REPO,
+  // This row is about the screen, not routing: its fixture model runs bash directly, which a fresh node's
+  // orchestration default (on since 08/12, lua/core/orchestration_mode.lua) refuses with orchestration_route_required.
+  WASM_AGENT_ORCHESTRATION_DEFAULT: 'off',
   WASM_AGENT_PROVIDER: 'opencode-go',
   WASM_AGENT_LLM_BASE_URL: 'http://127.0.0.1:' + PORT,
   WASM_AGENT_LLM_API_KEY: 'test-only',
