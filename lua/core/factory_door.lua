@@ -426,6 +426,15 @@ local function installed_commit()
 end
 M.installed = installed_commit
 
+-- Is the process running this door older than the installed tree? lua/core/update_banner.lua owns the answer
+-- (running_stale); a seam here so a row can say yes without a second install.
+function M.session_stale()
+  local ok, banner = pcall(dofile, "lua/core/update_banner.lua")
+  if not ok or type(banner) ~= "table" or type(banner.running_stale) ~= "function" then return nil end
+  local answered, stale = pcall(banner.running_stale)
+  return answered and stale or nil
+end
+
 function M.deploy(F, opts)
   local door = "deploy" .. (opts.commit and (" --commit " .. short(opts.commit)) or "")
   local again = "wa factory deploy" .. (opts.commit and (" --commit " .. opts.commit) or "")
@@ -446,6 +455,13 @@ function M.deploy(F, opts)
     local vcode, vout = sh(F, "timeout 50 bash " .. q(root .. "/scripts/verify-deployed.sh") .. " --commit " .. sha .. " 2>&1 | tail -n 1", repo)
     if vout ~= "" then facts[#facts + 1] = vout:sub(1, 200) end
     if vcode == 0 and vout:find("PASS", 1, true) then
+      -- THE SESSION READING THIS IS A PROCESS TOO (factory-steps-1-3 item A): the node verifies, but the process that
+      -- asked may have started before the install, and then it runs the older tree (08/12). It names itself.
+      local stale = M.session_stale()
+      if type(stale) == "table" and stale.stale then
+        facts[#facts + 1] = stale.why
+        return answer(door, "installed, this session is stale", facts, "restart this session: it runs the tree it started with")
+      end
       return answer(door, "installed", facts, "none - this node runs " .. short(sha) .. " and the install verifies")
     end
     return answer(door, "installed, not verified", facts, "bash " .. root .. "/scripts/verify-deployed.sh --commit " .. sha, "it names each check that differs", 1)

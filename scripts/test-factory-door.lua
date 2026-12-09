@@ -353,6 +353,23 @@ do
 end
 
 -- ----------------------------------------------------------------------------------------------------- deploy
+-- A SESSION OLDER THAN ITS NODE (factory-steps-1-3 item A, 08/12): the install verifies, but the process asking runs
+-- the tree it started with - the door says so instead of "installed".
+do
+  local saved_installed, saved_stale = INSTALLED, door.session_stale
+  INSTALLED = MAIN:sub(1, 9)
+  door.session_stale = function() return { stale = true, why = "this process runs an older tree than the one installed (bbbbbbbbb): 1 of 14 loaded module(s) differ (lua/core/codemode.lua); restart this session to run it" } end
+  local F = world({})
+  local a = door.deploy(F, {})
+  shaped(a, "deploy/installed, stale session")
+  check(a.state == "installed, this session is stale" and a.code == 0, "a session older than the install is named stale, not installed")
+  check(has(table.concat(a.facts, "\n"), "lua/core/codemode.lua"), "with the module that differs")
+  door.session_stale = function() return { stale = false, why = "x" } end
+  a = door.deploy(world({}), {})
+  check(a.state == "installed", "a fresh session still reads installed")
+  INSTALLED, door.session_stale = saved_installed, saved_stale
+end
+
 do
   INSTALLED = MAIN:sub(1, 9)
   local F, ran = world({})
