@@ -18,6 +18,7 @@ const repo = path.resolve(here, '..');
 const fastText = fs.readFileSync(path.join(repo, 'scripts', 'fast.sh'), 'utf8');
 const map = JSON.parse(fs.readFileSync(path.join(repo, 'factory', 'module-map.json'), 'utf8'));
 const total = checksOf(fastText).size;
+const total0 = () => new Set(checksOf(fastText).keys());
 let failed = 0;
 const say = (line) => process.stdout.write(line + '\n');
 const check = (ok, what) => { say((ok ? 'ok   ' : 'FAIL ') + what); if (!ok) failed += 1; };
@@ -42,6 +43,14 @@ const unknown = select({fastText, changed: diff, engine: {modules: ['no-such-mod
 check(unknown.names.length === total, 'a plan naming an unknown module selects everything (' + unknown.names.length + ' of ' + total + ')');
 const orphan = select({fastText, changed: ['some/path/no/module/owns.txt'], engine: {modules: ['tz'], map}});
 check(orphan.names.length === total, 'a changed path no module owns selects everything (' + orphan.names.length + ' of ' + total + ')');
+
+// ONE AUTHORITY (09/12): switched with no plan file, the checks are the ones required-rows.sh named, plus CORE.
+const named = [...total0()].filter((n) => !CORE.includes(n)).slice(0, 2);
+const fromReq = select({fastText, changed: diff, required: named.join('\n') + '\nscripts/test-chat.lua\n', engine: {fromRequired: true}});
+check(named.every((n) => fromReq.names.includes(n)), 'the switch without a plan file runs the checks required-rows named: ' + named.join(','));
+check(fromReq.names.length === new Set([...CORE.filter((n) => total0().has(n)), ...named]).size, 'and nothing else but CORE (' + fromReq.names.length + ')');
+const star = select({fastText, changed: diff, required: '*\n', engine: {fromRequired: true}});
+check(star.names.length === total, 'an unaccounted answer (*) still selects everything');
 
 // THE NUMBERS, FOR THE RECORD: the same diff, both ways.
 say('engine-select: off ' + off.names.length + ', on ' + on.names.length + ', total ' + total + ', core ' + CORE.length);
