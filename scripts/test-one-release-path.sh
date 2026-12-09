@@ -29,6 +29,7 @@ pattern="$(printf '%s\n' $PUBLISHERS | sed 's/\./\\./g' | paste -sd'|')"
 # <file>|<why it may name a publisher>. ONE of them runs any: the path.
 NAMERS="$(cat <<'EOF'
 lua/core/land.lua|THE PATH: wa release cut runs them, each in its own step
+factory/module-map.json|the module map lists each script by path so a change selects its checks (C1); runs none
 rust/wa-operations-runner/src/operations.rs|a unit test's fixture strings (a chmod line, an operation_kind case); runs none
 scripts/check-linux-channel-fresh.sh|a message that points at the cut's linux step; runs none
 scripts/deploy.sh|refusals that tell a person what is not published; runs none
