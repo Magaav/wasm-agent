@@ -1412,10 +1412,10 @@ check_now() { name=$1; shift
   else
     if [ -n "$ledger_trace" ]; then
       WA_TRACE_FILE="$ledger_trace" LD_PRELOAD="$WA_LEDGER_TRACER" \
-      WA_TEST_ROOT="$row_rows" WASM_AGENT_HOME="${WASM_AGENT_HOME:-$row_home}" \
+      WA_TEST_ROOT="$row_rows" WASM_AGENT_HOME="${WASM_AGENT_HOME:-$row_home}" WA_LOADED_SOURCES_OUT="$row_rows/loaded-sources.txt" \
         wa_environment_retry "$name" "$work/check-$name.log" "$@"; c=$?
     else
-      WA_TEST_ROOT="$row_rows" WASM_AGENT_HOME="${WASM_AGENT_HOME:-$row_home}" \
+      WA_TEST_ROOT="$row_rows" WASM_AGENT_HOME="${WASM_AGENT_HOME:-$row_home}" WA_LOADED_SOURCES_OUT="$row_rows/loaded-sources.txt" \
         wa_environment_retry "$name" "$work/check-$name.log" "$@"; c=$?
     fi
   fi
@@ -1439,6 +1439,15 @@ check_now() { name=$1; shift
     # alone, and it has no reason to wait for the run's cleanup. A FAILING row's root is kept as evidence instead -
     # named in its log where the keeper below reads it, which is how this runner already keeps a row's
     # kept-for-diagnosis directory.
+    # WHAT THE NODE REALLY LOADED (factory-steps-1-3 item C2, 09/12): a row that drives a node through tmux runs it
+    # under the tmux server, out of the ledger tracer's reach, so its record named 0 lua/core files. The node itself
+    # appends each Lua file it loads to WA_LOADED_SOURCES_OUT (the dofile bootstrap); a passing check keeps that list,
+    # with the tree it was measured on, for scripts/records-from-ledger.mjs.
+    if [ -s "$row_rows/loaded-sources.txt" ]; then
+      local loaded_dir
+      loaded_dir="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/wa-factory/loaded"
+      mkdir -p "$loaded_dir" 2>/dev/null && { printf '# tree %s\n' "$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)"; sort -u "$row_rows/loaded-sources.txt"; } > "$loaded_dir/$name.txt" 2>/dev/null || true
+    fi
     rm -rf "$row_rows" 2>/dev/null || true
     # A GREEN ROW THAT PRINTED SKIP IS A SKIP, NOT A PASS (item 10 of the node-ops round). Measured 19/11:
     # 52 test files print "SKIP <test>: <reason>" and exit 0 - a component this machine cannot build, a

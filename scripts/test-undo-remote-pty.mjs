@@ -75,7 +75,7 @@ const V2 = 'alpha\nBETA\ngamma\n';
 fs.writeFileSync(TARGET, V1);
 
 const BASE = {PATH: '/usr/bin:/bin', LANG: 'C.UTF-8', TERM: 'xterm-256color', WA_SKIP_UPDATE_CHECK: '1',
-  WASM_AGENT_MANAGED: '0', WASM_AGENT_LUA_ROOT: REPO};
+  WASM_AGENT_MANAGED: '0', WASM_AGENT_LUA_ROOT: REPO, WA_LOADED_SOURCES_OUT: process.env.WA_LOADED_SOURCES_OUT || ''};
 const envFor = dir => ({...BASE, HOME: dir, WASM_AGENT_HOME: dir});
 
 let checks = 0;

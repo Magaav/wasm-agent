@@ -124,7 +124,7 @@ const ENV = {
   TERM: 'xterm-256color',
   LANG: 'C.UTF-8',
   WASM_AGENT_HOME: HOME,
-  WASM_AGENT_LUA_ROOT: REPO,
+  WASM_AGENT_LUA_ROOT: REPO, WA_LOADED_SOURCES_OUT: process.env.WA_LOADED_SOURCES_OUT || '',
   // This row is about the screen, not routing: its fixture model runs bash directly, which a fresh node's
   // orchestration default (on since 08/12, lua/core/orchestration_mode.lua) refuses with orchestration_route_required.
   WASM_AGENT_ORCHESTRATION_DEFAULT: 'off',

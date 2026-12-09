@@ -382,7 +382,7 @@ function environment(home) {
     TERM: 'xterm-256color',
     LANG: 'C.UTF-8',
     WASM_AGENT_HOME: home,
-    WASM_AGENT_LUA_ROOT: REPO,
+    WASM_AGENT_LUA_ROOT: REPO, WA_LOADED_SOURCES_OUT: process.env.WA_LOADED_SOURCES_OUT || '',
     WA_INSTALL_DIR: INSTALL_DIR,
     // This row is about Esc, not routing: its fixture model runs bash directly, which a fresh node's
     // orchestration default (on since 08/12, lua/core/orchestration_mode.lua) would refuse before Esc.

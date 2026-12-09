@@ -71,7 +71,7 @@ const PORT = server.address().port;
 const home = fs.mkdtempSync(path.join(os.homedir(), '.wa-copied-notice-'));
 const env = {
   PATH: '/usr/bin:/bin', HOME: home, TERM: 'xterm-256color', LANG: 'C.UTF-8',
-  WASM_AGENT_HOME: home, WASM_AGENT_LUA_ROOT: REPO, WASM_AGENT_PROVIDER: 'opencode-go',
+  WASM_AGENT_HOME: home, WASM_AGENT_LUA_ROOT: REPO, WA_LOADED_SOURCES_OUT: process.env.WA_LOADED_SOURCES_OUT || '', WASM_AGENT_PROVIDER: 'opencode-go',
   WASM_AGENT_LLM_BASE_URL: 'http://127.0.0.1:' + PORT, WASM_AGENT_LLM_API_KEY: 'test-only',
   WASM_AGENT_LLM_MODEL: 'deepseek-v4.1-flash', WASM_AGENT_PI_MODELS_STORE: path.join(home, '..', 'none'),
   WASM_AGENT_RENDEZVOUS: 'http://127.0.0.1:' + PORT, WASM_AGENT_RELAY: '', WASM_AGENT_MANAGED: '0',
