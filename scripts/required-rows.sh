@@ -103,7 +103,15 @@ elif [ "${WA_ENGINE_SELECTS:-}" = 1 ]; then
   if ! git worktree add -q --detach "$base_dir" "$base_ref" 2>/dev/null; then
     rm -rf "$base_tree"; engine_fail_closed "the base $base_ref could not be materialised"
   fi
-  plan_json=$( ( cd rust && cargo run --quiet --offline -p wa-engine -- plan --base "$base_dir" --tree .. --map ../factory/module-map.json --toolchain "${WA_COMPONENT_TOOLCHAIN:-node-default}" --json ) 2>/dev/null ) || plan_json=''
+  # THE ENGINE IS THE RELEASE BINARY OF THIS TREE, FROM THE ONE BUILD TARGET (09/12): `cargo run` built a debug
+  # wa-engine in every new worktree (92 s of a 98 s switched plan). wa_build_run builds it where the proof's own
+  # build puts it, so it is a freshness check when that build ran and shared work when it has not.
+  . scripts/lib/build-target.sh
+  engine_bin="$(wa_build_target "$(pwd)")/release/wa-engine"
+  wa_build_run "$(pwd)" cargo build --quiet --release --offline --manifest-path rust/Cargo.toml -p wa-engine >&2 \
+    || engine_fail_closed "the engine could not be built (cargo build --release -p wa-engine)"
+  [ -x "$engine_bin" ] || engine_fail_closed "no engine binary at $engine_bin after the build"
+  plan_json=$( ( cd rust && "$engine_bin" plan --base "$base_dir" --tree .. --map ../factory/module-map.json --toolchain "${WA_COMPONENT_TOOLCHAIN:-node-default}" --json ) 2>/dev/null ) || plan_json=''
   git worktree remove --force "$base_dir" >/dev/null 2>&1 || true
   rm -rf "$base_tree"
   [ -n "$plan_json" ] || engine_fail_closed "the engine could not answer a plan for $base_ref"
