@@ -43,6 +43,15 @@ function newestEngine() {
   return best && best.bin;
 }
 const ENGINE = newestEngine();
+const HERE = path.dirname(new URL(import.meta.url).pathname);
+// The record the selection widens with: this tree's records/rows.tsv (the reader's format, scripts/lib/recorded-readers.sh).
+const RECORD = []; const RECORD_ROWS = new Set();
+try {
+  for (const l of fs.readFileSync(path.join(HERE, '..', 'records', 'rows.tsv'), 'utf8').split('\n')) {
+    if (!l || l.startsWith('#')) continue; const f = l.split('\t'); if (f.length < 4) continue;
+    RECORD.push([f[0], new Set(f[2].split(' ').filter(Boolean)), f[3].split(' ').filter(Boolean)]); RECORD_ROWS.add(f[0]);
+  }
+} catch {}
 if (!ENGINE) { console.error('engine-select-replay: no wa-engine binary (pass --engine)'); process.exit(2); }
 
 const bare = (name) => {
@@ -104,6 +113,7 @@ try {
     const old = spawnSync('bash', ['scripts/required-rows.sh', P], {cwd: tree, encoding: 'utf8', timeout: 300000});
     const oldRows = (old.stdout || '').split('\n').filter((l) => l && !l.startsWith('#'));
     const oldWhole = old.status === 3 || oldRows.includes('*');
+    const treeRows = git('ls-tree', '-r', '--name-only', M, 'scripts').split('\n').filter((f) => /^scripts\/test-[^/]+\.lua$/.test(f));
     // engine
     let engine = {whole: false, why: '', rows: [], planned: []};
     // --map plans with the candidate map too, so the planned module ids are the candidate's (a split map's modules).
@@ -124,6 +134,20 @@ try {
         const rows = new Set((core.stdout || '').split('\n').filter(Boolean));
         for (const id of engine.planned) for (const c of byId.get(id).checks) rows.add(c);
         engine.rows = [...rows];
+        // WHAT required-rows.sh DOES AFTER THE ENGINE, so the replay judges the real selection: (1) the whole-node rows
+        // are filtered by what their node loads (scripts/lib/whole-node-rows.sh), (2) the record widens - every Lua row
+        // whose recorded input or listed directory is a changed path, and every Lua row the record has no line for.
+        const filt = spawnSync('bash', ['-c', '. "$0" && wa_whole_node_filter /dev/stdin "$1" "${@:2}"', path.join(HERE, 'lib', 'whole-node-rows.sh'), P, ...paths],
+          {cwd: REPO, encoding: 'utf8', input: engine.rows.join('\n') + '\n',
+           env: {...process.env, WA_WHOLE_NODE_ROWS: path.join(HERE, '..', 'factory', 'whole-node-rows.txt'), WA_LOADED_DIR: path.join(gitDir, 'wa-factory', 'loaded')}});
+        if (filt.status === 0) { engine.dropped = engine.rows.length - filt.stdout.split('\n').filter(Boolean).length; engine.rows = filt.stdout.split('\n').filter(Boolean); }
+        const widened = new Set(engine.rows);
+        for (const [row, ins, dirs] of RECORD) {
+          if (paths.some((q) => ins.has(q) || dirs.some((d) => q.startsWith(d + '/')))) widened.add(row);
+        }
+        for (const r of treeRows) if (!RECORD_ROWS.has(r)) widened.add(r);
+        engine.widened = widened.size - engine.rows.length;
+        engine.rows = [...widened];
       }
     }
     drop(tree); drop(base);
@@ -135,9 +159,9 @@ try {
     const engMissed = engine.whole ? [] : reds.filter((r) => !engSet.has(r));
     results.push({merge: M.slice(0, 12), tip: T.slice(0, 12), subject, paths: paths.length,
       old: oldWhole ? '*' : oldRows.length, engine: engine.whole ? '*' : engine.rows.length, engine_why: engine.why,
-      planned: engine.planned, reds, proof_logs: proof.logs, old_missed: oldMissed, engine_missed: engMissed});
+      planned: engine.planned, reds, proof_logs: proof.logs, old_missed: oldMissed, engine_missed: engMissed, dropped: engine.dropped || 0, widened: engine.widened || 0});
     const r = results[results.length - 1];
-    console.log(`${r.merge} paths=${String(r.paths).padStart(3)} old=${String(r.old).padStart(4)} engine=${String(r.engine).padStart(4)} reds=${r.reds.length} missed(old/eng)=${r.old_missed.length}/${r.engine_missed.length} ${r.subject}${r.engine_why ? '  [' + r.engine_why + ']' : ''}${r.engine_missed.length ? '  ENGINE MISSED: ' + r.engine_missed.join(',') : ''}`);
+    console.log(`${r.merge} paths=${String(r.paths).padStart(3)} old=${String(r.old).padStart(4)} engine=${String(r.engine).padStart(4)} reds=${r.reds.length} missed(old/eng)=${r.old_missed.length}/${r.engine_missed.length} ${r.subject}${r.engine_why ? '  [' + r.engine_why + ']' : ''}${r.engine_missed.length ? '  ENGINE MISSED: ' + r.engine_missed.join(',') : ''}${r.dropped ? '  whole-node dropped ' + r.dropped : ''}`);
   }
 } finally {
   fs.rmSync(scratch, {recursive: true, force: true});
