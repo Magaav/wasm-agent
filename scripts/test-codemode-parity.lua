@@ -37,8 +37,9 @@ end
 -- 1. The direct-call list is exact and every entry says why. A silent addition fails here.
 -- `run` joined 28/11 (3adb5a5d7): it is the same door as `codemode`, and a script that called it opened the
 -- component a second time.
+-- `subagent` left 08/12 (phase 4): its fact is lua/core/tool_policy.lua - callable in a top-level script.
 local expected={'codemode','email_send','integrate','node_update','resume_session','run','session_debug',
- 'session_fixture','session_worktree','subagent','tool_call','tool_search','wave_autoflush'}
+ 'session_fixture','session_worktree','tool_call','tool_search','wave_autoflush'}
 local actual={};for name in pairs(codemode.DIRECT_ONLY or {})do actual[#actual+1]=name end;table.sort(actual)
 check(table.concat(actual,',')==table.concat(expected,','),
  'direct-call list is exactly the reviewed set, got: '..table.concat(actual,','))

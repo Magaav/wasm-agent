@@ -1,0 +1,23 @@
+[package]
+name = "wa-engine"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# THE PROOF ENGINE (Victor 07/12). A module is the unit of build, proof and deploy; its identity is a digest of its
+# INPUTS, never of where a build happened.
+#
+#   impl       its sources + the toolchain that compiles them
+#   interface  its normalised WIT (comments are not the interface)
+#   proof_key  impl + interface + the interface digests of what it imports
+#
+# This cut adds the RUNNER: a module is proved by running its own fixtures against its own component IN THIS PROCESS.
+# It is a thin layer over wa_kernel_runtime::components::mcp - the loader the node itself uses - because a proof that
+# reimplemented instantiation would be a second answer to "how is a component run" (law 17), free to drift from the
+# node's. No node, no suite, no port: that is why a proof can be seconds instead of minutes.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+anyhow = "1"
+wa-kernel-runtime = { path = "../wa-kernel-runtime" }

@@ -1,0 +1,1042 @@
+{
+  "version": 1,
+  "note": "The module map: every tracked path belongs to exactly one module, and a module is the unit of build, proof and deploy (factory/module-map.md). scripts/check-module-map.mjs refuses an unassigned or ambiguous path; the numbers behind this partition are docs/missions/reports/module-map-2026-12-07.md.",
+  "modules": [
+    {
+      "id": "agent-core",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/agent-core/**"
+      ]
+    },
+    {
+      "id": "assets",
+      "kind": "data",
+      "paths": [
+        "assets/**"
+      ]
+    },
+    {
+      "id": "benchmarks",
+      "kind": "test",
+      "paths": [
+        "benchmarks/**"
+      ]
+    },
+    {
+      "id": "browser",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/browser/**"
+      ],
+      "wit": [
+        "wit/browser/"
+      ]
+    },
+    {
+      "id": "browser-html",
+      "kind": "native",
+      "paths": [
+        "rust/browser-html/**"
+      ]
+    },
+    {
+      "id": "codemode",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/codemode/**"
+      ],
+      "wit": [
+        "wit/codemode/"
+      ]
+    },
+    {
+      "id": "config",
+      "kind": "data",
+      "paths": [
+        "config/**",
+        "policies/**",
+        "lane-policy.json",
+        "models.lock",
+        "components.lock"
+      ]
+    },
+    {
+      "id": "deploy",
+      "kind": "shell",
+      "paths": [
+        "deploy/**"
+      ]
+    },
+    {
+      "id": "docs",
+      "kind": "docs",
+      "paths": [
+        "docs/**",
+        "ARCHITECTURE.md",
+        "DESIGN.md",
+        "README.md",
+        "ROADMAP.md",
+        "ready-field-names.md",
+        "ready-operations-own-program.md",
+        "ready-serve-own-program.md"
+      ]
+    },
+    {
+      "id": "echo",
+      "kind": "plugin",
+      "paths": [
+        "rust/plugins/echo/**"
+      ]
+    },
+    {
+      "id": "email-index",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/email-index/**"
+      ],
+      "tests": [
+        "fixtures/email-index/**"
+      ],
+      "note": "no old-path check names it: the engine proof is its only cover, which is why a switched selection cannot rely on rows alone",
+      "checks": []
+    },
+    {
+      "id": "email-outbox",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/email-outbox/**"
+      ],
+      "tests": [
+        "fixtures/email-outbox/**"
+      ],
+      "checks": [],
+      "note": "its constants and its state machine are pinned exactly; no old-path check names it, so the engine proof is its only cover"
+    },
+    {
+      "id": "factory-shell",
+      "kind": "shell",
+      "paths": [
+        "scripts/**"
+      ],
+      "boundary": "none",
+      "note": "the legacy factory and every row it runs; deleted in phase 6"
+    },
+    {
+      "id": "factory-map",
+      "kind": "shell",
+      "paths": [
+        "factory/**"
+      ],
+      "checks": [],
+      "note": "the module map and the factory data: its readers are gate rows in scripts/test.sh (the map checker, the plan/select/stack rows), which no narrowing can drop - so a change here NEEDS no fast.sh row, and saying so is what lets a module-only landing stay narrow"
+    },
+    {
+      "id": "fixtures",
+      "kind": "fixture",
+      "paths": [
+        "fixtures/**"
+      ],
+      "note": "fixture trees no module owns yet; a module's own fixtures live under fixtures/<module>/ and belong to that module"
+    },
+    {
+      "id": "graph",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/graph/**"
+      ],
+      "tests": [
+        "fixtures/graph/**"
+      ],
+      "note": "its index reads a compile-time tree, so the sandbox is what makes it provable: two seeded files in, an index that parsed them"
+    },
+    {
+      "id": "harness-evaluator",
+      "kind": "tool",
+      "paths": [
+        "harness-evaluator/**"
+      ]
+    },
+    {
+      "id": "hooks",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/hooks/**"
+      ],
+      "wit": [
+        "wit/hooks/"
+      ]
+    },
+    {
+      "id": "interfaces",
+      "kind": "interface",
+      "paths": [],
+      "wit": [
+        "wit/agent-control/",
+        "wit/landing-queue/"
+      ],
+      "boundary": "none",
+      "note": "WIT worlds with no consumer today: wit/agent-control, wit/landing-queue"
+    },
+    {
+      "id": "jobs",
+      "kind": "data",
+      "paths": [
+        "jobs/**"
+      ]
+    },
+    {
+      "id": "lua-core",
+      "kind": "lua",
+      "paths": [
+        "lua/core/**"
+      ],
+      "boundary": "none",
+      "note": "the monolith: one tree, no seam today; split behind WIT in phase 4"
+    },
+    {
+      "id": "lua-vendor",
+      "kind": "lua",
+      "paths": [
+        "lua/vendor/**"
+      ]
+    },
+    {
+      "id": "mcp-echo",
+      "kind": "fixture",
+      "paths": [
+        "rust/components/mcp-echo/**"
+      ]
+    },
+    {
+      "id": "mcp-whatsapp",
+      "kind": "fixture",
+      "paths": [
+        "rust/components/mcp-whatsapp/**"
+      ]
+    },
+    {
+      "id": "measure",
+      "kind": "tool",
+      "paths": [
+        "measure/**"
+      ]
+    },
+    {
+      "id": "media",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/media/**"
+      ],
+      "wit": [
+        "wit/media/"
+      ]
+    },
+    {
+      "id": "memory",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/memory/**"
+      ],
+      "wit": [
+        "wit/memory/"
+      ]
+    },
+    {
+      "id": "memory-crash",
+      "kind": "fixture",
+      "paths": [
+        "rust/components/memory-crash/**"
+      ]
+    },
+    {
+      "id": "memory-wedge",
+      "kind": "fixture",
+      "paths": [
+        "rust/components/memory-wedge/**"
+      ]
+    },
+    {
+      "id": "mesh",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/mesh/**"
+      ]
+    },
+    {
+      "id": "model-gateway",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/model-gateway/**"
+      ]
+    },
+    {
+      "id": "outbox",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/outbox/**"
+      ],
+      "tests": [
+        "fixtures/outbox/**"
+      ],
+      "note": "a node with no outbox component must refuse a send: outbox-component asserts it",
+      "checks": [
+        "outbox-component"
+      ]
+    },
+    {
+      "id": "prompt",
+      "kind": "prompt",
+      "paths": [
+        "AGENTS.guest.md",
+        "AGENTS.md",
+        "AGENTS.omarchy.md",
+        "AGENTS.orchestrator.md",
+        "AGENTS.sandbox.md",
+        "AGENTS.subagents.md",
+        "AGENTS.windows.md"
+      ]
+    },
+    {
+      "id": "provider",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/provider/**"
+      ],
+      "wit": [
+        "wit/provider/"
+      ]
+    },
+    {
+      "id": "records",
+      "kind": "data",
+      "paths": [
+        "records/**",
+        "releases/**"
+      ]
+    },
+    {
+      "id": "repo-meta",
+      "kind": "data",
+      "paths": [
+        ".dockerignore",
+        ".env.example",
+        ".gitattributes",
+        ".gitignore",
+        "LICENSE",
+        ".githooks/**",
+        ".handoff/**",
+        ".pi/**",
+        "licenses/**",
+        "wit/async-grandfather.txt"
+      ]
+    },
+    {
+      "id": "review",
+      "kind": "evidence",
+      "paths": [
+        "review/**",
+        "reviews/**",
+        "review-evidence/**",
+        "review-evidence/FINAL-REVIEW.md",
+        "review-evidence/PASSED.md",
+        "review-evidence/REPAIR-REVIEW.md",
+        "review-evidence/REPORT.md",
+        "review-evidence/child-probe.js",
+        "review-evidence/final-hashes.sha256",
+        "review-evidence/hashes.sha256",
+        "review-evidence/last-hashes.sha256",
+        "review-evidence/repair-adversarial.js",
+        "review-evidence/repair-hashes.sha256",
+        "review-final.mjs",
+        "review-lua.ps1",
+        "review-mutation.mjs",
+        "review-repair.mjs",
+        "review-run.sh",
+        "review-terminal-final.mjs",
+        "review-terminal.mjs"
+      ]
+    },
+    {
+      "id": "rust-workspace",
+      "kind": "native",
+      "paths": [
+        "rust/Cargo.toml",
+        "rust/Cargo.lock"
+      ],
+      "imports": []
+    },
+    {
+      "id": "selfloop",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/selfloop/**"
+      ],
+      "wit": [
+        "wit/selfloop/"
+      ]
+    },
+    {
+      "id": "skills",
+      "kind": "docs",
+      "paths": [
+        "skills/**"
+      ]
+    },
+    {
+      "id": "stt",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/stt/**",
+        "stt/**"
+      ],
+      "wit": [
+        "wit/stt/"
+      ]
+    },
+    {
+      "id": "svc-drain",
+      "kind": "fixture",
+      "paths": [
+        "rust/components/svc-drain/**"
+      ]
+    },
+    {
+      "id": "svc-echo",
+      "kind": "fixture",
+      "paths": [
+        "rust/components/svc-echo/**"
+      ]
+    },
+    {
+      "id": "svc-echo-v1",
+      "kind": "fixture",
+      "paths": [
+        "rust/components/svc-echo-v1/**"
+      ]
+    },
+    {
+      "id": "svc-echo-wasip1",
+      "kind": "fixture",
+      "paths": [
+        "rust/components/svc-echo-wasip1/**"
+      ]
+    },
+    {
+      "id": "svc-media",
+      "kind": "fixture",
+      "paths": [
+        "rust/components/svc-media/**"
+      ]
+    },
+    {
+      "id": "svc-queue-echo",
+      "kind": "fixture",
+      "paths": [
+        "rust/components/svc-queue-echo/**"
+      ]
+    },
+    {
+      "id": "svc-wasi-env",
+      "kind": "fixture",
+      "paths": [
+        "rust/components/svc-wasi-env/**"
+      ]
+    },
+    {
+      "id": "svc-wasi-fs",
+      "kind": "fixture",
+      "paths": [
+        "rust/components/svc-wasi-fs/**"
+      ]
+    },
+    {
+      "id": "svc-wasi-kv",
+      "kind": "fixture",
+      "paths": [
+        "rust/components/svc-wasi-kv/**"
+      ]
+    },
+    {
+      "id": "svc-wasi-net",
+      "kind": "fixture",
+      "paths": [
+        "rust/components/svc-wasi-net/**"
+      ]
+    },
+    {
+      "id": "svc-wasi-stdin",
+      "kind": "fixture",
+      "paths": [
+        "rust/components/svc-wasi-stdin/**"
+      ]
+    },
+    {
+      "id": "telemetry-sink",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/telemetry-sink/**"
+      ],
+      "wit": [
+        "wit/telemetry/"
+      ]
+    },
+    {
+      "id": "test-process-child",
+      "kind": "fixture",
+      "paths": [
+        "rust/components/test-process-child/**"
+      ]
+    },
+    {
+      "id": "test-terminal-document",
+      "kind": "fixture",
+      "paths": [
+        "rust/components/test-terminal-document/**"
+      ]
+    },
+    {
+      "id": "tests",
+      "kind": "test",
+      "paths": [
+        "tests/**"
+      ]
+    },
+    {
+      "id": "tz",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/tz/**"
+      ],
+      "tests": [
+        "fixtures/tz/**"
+      ],
+      "note": "a node with no tz component must refuse a zone: tz-component asserts it",
+      "checks": [
+        "tz-component"
+      ]
+    },
+    {
+      "id": "ui",
+      "kind": "ui",
+      "paths": [
+        "ui/**",
+        "modules/**"
+      ]
+    },
+    {
+      "id": "ui-wasm",
+      "kind": "native",
+      "paths": [
+        "rust/ui-wasm/**"
+      ]
+    },
+    {
+      "id": "vault-server",
+      "kind": "native",
+      "paths": [
+        "vault/**"
+      ]
+    },
+    {
+      "id": "verify",
+      "kind": "evidence",
+      "paths": [
+        "verify/**"
+      ]
+    },
+    {
+      "id": "vision",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/vision/**"
+      ],
+      "wit": [
+        "wit/vision/"
+      ]
+    },
+    {
+      "id": "vision-ocr",
+      "kind": "native",
+      "paths": [
+        "rust/vision-ocr/**"
+      ]
+    },
+    {
+      "id": "voice",
+      "kind": "plugin",
+      "paths": [
+        "rust/plugins/voice/**"
+      ]
+    },
+    {
+      "id": "wa-bounded",
+      "kind": "native",
+      "paths": [
+        "rust/wa-bounded/**"
+      ]
+    },
+    {
+      "id": "wa-bus",
+      "kind": "native",
+      "paths": [
+        "rust/wa-bus/**"
+      ],
+      "wit": [
+        "wit/bus/"
+      ]
+    },
+    {
+      "id": "wa-capabilities",
+      "kind": "native",
+      "paths": [
+        "rust/wa-capabilities/**"
+      ],
+      "wit": [
+        "wit/process/"
+      ]
+    },
+    {
+      "id": "wa-cli-views",
+      "kind": "native",
+      "paths": [
+        "rust/wa-cli-views/**"
+      ]
+    },
+    {
+      "id": "wa-component-wait",
+      "kind": "native",
+      "paths": [
+        "rust/wa-component-wait/**"
+      ]
+    },
+    {
+      "id": "wa-core-pool-bench",
+      "kind": "native",
+      "paths": [
+        "rust/wa-core-pool-bench/**"
+      ]
+    },
+    {
+      "id": "wa-disk",
+      "kind": "native",
+      "paths": [
+        "rust/wa-disk/**"
+      ]
+    },
+    {
+      "id": "wa-email",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/wa-email/**"
+      ]
+    },
+    {
+      "id": "wa-email-index",
+      "kind": "native",
+      "paths": [
+        "rust/wa-email-index/**"
+      ]
+    },
+    {
+      "id": "wa-email-outbox",
+      "kind": "native",
+      "paths": [
+        "rust/wa-email-outbox/**"
+      ]
+    },
+    {
+      "id": "wa-engine",
+      "kind": "native",
+      "paths": [
+        "rust/wa-engine/**"
+      ],
+      "note": "the proof engine: digests of inputs, the plan from two trees, the content-addressed store; it serves modules, it is not one"
+    },
+    {
+      "id": "wa-fabric",
+      "kind": "native",
+      "paths": [
+        "rust/wa-fabric/**"
+      ],
+      "wit": [
+        "wit/fabric/"
+      ]
+    },
+    {
+      "id": "wa-fake-kernel",
+      "kind": "native",
+      "paths": [
+        "rust/wa-fake-kernel/**"
+      ]
+    },
+    {
+      "id": "wa-features",
+      "kind": "native",
+      "paths": [
+        "rust/wa-features/**"
+      ]
+    },
+    {
+      "id": "wa-files",
+      "kind": "native",
+      "paths": [
+        "rust/wa-files/**"
+      ]
+    },
+    {
+      "id": "wa-fleetview",
+      "kind": "native",
+      "paths": [
+        "rust/wa-fleetview/**"
+      ]
+    },
+    {
+      "id": "wa-governance",
+      "kind": "native",
+      "paths": [
+        "rust/wa-governance/**"
+      ]
+    },
+    {
+      "id": "wa-grant-policy",
+      "kind": "native",
+      "paths": [
+        "rust/wa-grant-policy/**"
+      ]
+    },
+    {
+      "id": "wa-graph",
+      "kind": "native",
+      "paths": [
+        "rust/wa-graph/**"
+      ]
+    },
+    {
+      "id": "wa-host",
+      "kind": "native",
+      "paths": [
+        "rust/wa-host/**"
+      ]
+    },
+    {
+      "id": "wa-host-support",
+      "kind": "native",
+      "paths": [
+        "rust/wa-host-support/**"
+      ]
+    },
+    {
+      "id": "wa-jobs",
+      "kind": "native",
+      "paths": [
+        "rust/wa-jobs/**"
+      ]
+    },
+    {
+      "id": "wa-kernel-runtime",
+      "kind": "native",
+      "paths": [
+        "rust/wa-kernel-runtime/**"
+      ],
+      "wit": [
+        "wit/kernel-v2/",
+        "wit/kernel/",
+        "wit/seams/"
+      ]
+    },
+    {
+      "id": "wa-keystore",
+      "kind": "native",
+      "paths": [
+        "rust/wa-keystore/**"
+      ]
+    },
+    {
+      "id": "wa-kv",
+      "kind": "native",
+      "paths": [
+        "rust/wa-kv/**"
+      ]
+    },
+    {
+      "id": "wa-local-tz",
+      "kind": "native",
+      "paths": [
+        "rust/wa-local-tz/**"
+      ]
+    },
+    {
+      "id": "wa-memory-bench",
+      "kind": "native",
+      "paths": [
+        "rust/wa-memory-bench/**"
+      ]
+    },
+    {
+      "id": "wa-mesh",
+      "kind": "native",
+      "paths": [
+        "rust/wa-mesh/**"
+      ],
+      "wit": [
+        "wit/mesh-transfer/",
+        "wit/mesh/"
+      ]
+    },
+    {
+      "id": "wa-mesh-core",
+      "kind": "native",
+      "paths": [
+        "rust/wa-mesh-core/**"
+      ]
+    },
+    {
+      "id": "wa-model-gateway",
+      "kind": "native",
+      "paths": [
+        "rust/wa-model-gateway/**"
+      ]
+    },
+    {
+      "id": "wa-model-router",
+      "kind": "native",
+      "paths": [
+        "rust/wa-model-router/**"
+      ],
+      "wit": [
+        "wit/model/"
+      ]
+    },
+    {
+      "id": "wa-operation",
+      "kind": "native",
+      "paths": [
+        "rust/wa-operation/**"
+      ]
+    },
+    {
+      "id": "wa-operations-runner",
+      "kind": "native",
+      "paths": [
+        "rust/wa-operations-runner/**"
+      ]
+    },
+    {
+      "id": "wa-operations-supervisor",
+      "kind": "native",
+      "paths": [
+        "rust/wa-operations-supervisor/**"
+      ]
+    },
+    {
+      "id": "wa-queue",
+      "kind": "native",
+      "paths": [
+        "rust/wa-queue/**"
+      ],
+      "wit": [
+        "wit/queue/"
+      ]
+    },
+    {
+      "id": "wa-queue-contract",
+      "kind": "native",
+      "paths": [
+        "rust/wa-queue-contract/**"
+      ]
+    },
+    {
+      "id": "wa-remap-rustc",
+      "kind": "native",
+      "paths": [
+        "rust/wa-remap-rustc/**"
+      ]
+    },
+    {
+      "id": "wa-rendezvous",
+      "kind": "native",
+      "paths": [
+        "rust/wa-rendezvous/**"
+      ]
+    },
+    {
+      "id": "wa-sentinel",
+      "kind": "native",
+      "paths": [
+        "rust/wa-sentinel/**"
+      ]
+    },
+    {
+      "id": "wa-snapshot",
+      "kind": "native",
+      "paths": [
+        "rust/wa-snapshot/**"
+      ]
+    },
+    {
+      "id": "wa-sqlite",
+      "kind": "native",
+      "paths": [
+        "rust/wa-sqlite/**"
+      ]
+    },
+    {
+      "id": "wa-state",
+      "kind": "native",
+      "paths": [
+        "rust/wa-state/**"
+      ]
+    },
+    {
+      "id": "wa-stt-remote",
+      "kind": "native",
+      "paths": [
+        "rust/wa-stt-remote/**"
+      ]
+    },
+    {
+      "id": "wa-telemetry",
+      "kind": "native",
+      "paths": [
+        "rust/wa-telemetry/**"
+      ]
+    },
+    {
+      "id": "wa-telemetry-sink",
+      "kind": "native",
+      "paths": [
+        "rust/wa-telemetry-sink/**"
+      ]
+    },
+    {
+      "id": "wa-term",
+      "kind": "native",
+      "paths": [
+        "rust/wa-term/**"
+      ],
+      "wit": [
+        "wit/terminal/"
+      ]
+    },
+    {
+      "id": "wa-term-proto",
+      "kind": "native",
+      "paths": [
+        "rust/wa-term-proto/**"
+      ]
+    },
+    {
+      "id": "wa-text",
+      "kind": "native",
+      "paths": [
+        "rust/wa-text/**"
+      ]
+    },
+    {
+      "id": "wa-tls",
+      "kind": "native",
+      "paths": [
+        "rust/wa-tls/**"
+      ]
+    },
+    {
+      "id": "wa-tool-progress",
+      "kind": "native",
+      "paths": [
+        "rust/wa-tool-progress/**"
+      ]
+    },
+    {
+      "id": "wa-tool-progress-format",
+      "kind": "native",
+      "paths": [
+        "rust/wa-tool-progress-format/**"
+      ]
+    },
+    {
+      "id": "wa-vault",
+      "kind": "native",
+      "paths": [
+        "rust/wa-vault/**"
+      ],
+      "wit": [
+        "wit/vault/"
+      ]
+    },
+    {
+      "id": "wa-watchdog",
+      "kind": "native",
+      "paths": [
+        "rust/wa-watchdog/**"
+      ]
+    },
+    {
+      "id": "wa-whatsapp",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/wa-whatsapp/**"
+      ],
+      "wit": [
+        "wit/whatsapp/"
+      ]
+    },
+    {
+      "id": "wa-whatsapp-archive",
+      "kind": "native",
+      "paths": [
+        "rust/wa-whatsapp-archive/**"
+      ]
+    },
+    {
+      "id": "wa-whatsapp-outbox",
+      "kind": "native",
+      "paths": [
+        "rust/wa-whatsapp-outbox/**"
+      ]
+    },
+    {
+      "id": "wa-whatsapp-wire",
+      "kind": "native",
+      "paths": [
+        "rust/wa-whatsapp-wire/**"
+      ]
+    },
+    {
+      "id": "wa-window",
+      "kind": "native",
+      "paths": [
+        "rust/wa-window/**"
+      ]
+    },
+    {
+      "id": "whatsapp-archive",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/whatsapp-archive/**"
+      ],
+      "wit": [
+        "wit/archive/"
+      ]
+    },
+    {
+      "id": "whatsapp-index",
+      "kind": "wasi-component",
+      "paths": [
+        "rust/components/whatsapp-index/**"
+      ],
+      "tests": [
+        "fixtures/whatsapp-index/**"
+      ],
+      "checks": [],
+      "note": "its op table and op-to-effect map are pinned exactly: the table exists because a host once called backfill read-only"
+    },
+    {
+      "id": "whatsapp-transcript",
+      "kind": "plugin",
+      "paths": [
+        "rust/plugins/whatsapp-transcript/**"
+      ]
+    }
+  ]
+}

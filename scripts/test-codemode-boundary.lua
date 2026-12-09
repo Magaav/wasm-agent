@@ -25,7 +25,7 @@ check(listed.ok,'sessions runs inside code mode: '..json.encode(listed):sub(1,30
 -- unchanged - the call is still refused - and `capabilities`, which is a read, executes.
 local direct_names={}
 for _,item in ipairs(dofile('lua/core/tools.lua').all('master',ctx))do local name=item['function'].name
- local in_scope=false;for _,candidate in ipairs({'subagent','integrate','session_worktree','resume_session','session_debug','session_fixture','wave_autoflush','tool_call','tool_search','codemode'})do if candidate==name then in_scope=true end end
+ local in_scope=false;for _,candidate in ipairs({'node_update','integrate','session_worktree','resume_session','session_debug','session_fixture','wave_autoflush','tool_call','tool_search','codemode'})do if candidate==name then in_scope=true end end
  if in_scope then direct_names[#direct_names+1]=name end
 end
 check(#direct_names>=3,'the control plane is in this catalogue: '..json.encode(direct_names))
@@ -39,13 +39,16 @@ check(grants.ok and granted:find('"role":"master"',1,true)~=nil,'capabilities ex
 local widened=run('return JSON.stringify(["shell","client","spell_save","spell_run","operation","resource"].map(n=>n in tools));')
 check(widened.ok and tostring(widened.value):find('[true,true,true,true,true,true]',1,true),'effects, shell/client, spells and multi-action tools are callable inside: '..json.encode(widened):sub(1,300))
 -- ...but discoverable, with its route (29/10): never indistinguishable from "does not exist".
-local found=run('const s=await searchTools("subagent"); const d=await describeTool("session_worktree"); const all=await searchTools("*",{limit:200}); return JSON.stringify({s:s.find(t=>t.name==="subagent"),d,listed:all.filter(t=>t.callable===false).map(t=>t.name)});')
+-- `subagent` left the outside set 08/12 (phase 4, lua/core/tool_policy.lua); `node_update` is still outside.
+local found=run('const s=await searchTools("node_update"); const d=await describeTool("session_worktree"); const all=await searchTools("*",{limit:200}); return JSON.stringify({s:s.find(t=>t.name==="node_update"),d,listed:all.filter(t=>t.callable===false).map(t=>t.name),inside:all.filter(t=>t.callable===true).map(t=>t.name)});')
 local fv=found.value;for _=1,2 do if type(fv)=='string' then fv=json.decode(fv) end end;fv=type(fv)=='table' and fv or {}
 -- A word search is compact (14/11): its parameters, not the whole schema a second time; select: has that.
 check(fv.s and fv.s.callable==false and tostring(fv.s.route):find('Direct call only',1,true) and type(fv.s.parameters)=='table' and fv.s.schema==nil,'searchTools finds an outside tool with its parameters and route: '..json.encode(found):sub(1,400))
 check(fv.d and fv.d.callable==false and fv.d.parameters and tostring(fv.d.route):find('Direct call only',1,true),'describeTool gives an outside tool its schema and route')
 local listed_outside={};for _,n in ipairs(fv.listed or {}) do listed_outside[n]=true end
-check(listed_outside.subagent and listed_outside.tool_call and not listed_outside.remote,'the full listing marks outside tools; remote is callable')
+check(listed_outside.node_update and listed_outside.tool_call and not listed_outside.remote,'the full listing marks outside tools; remote is callable')
+local listed_inside={};for _,n in ipairs(fv.inside or {}) do listed_inside[n]=true end
+check(listed_inside.subagent and not listed_outside.subagent,'and subagent is listed callable inside a top-level script (phase 4)')
 check(not listed_outside.shell and not listed_outside.spell_run and not listed_outside.client,'the widened set is not listed as outside: '..json.encode(fv.listed))
 local rd=run('return JSON.stringify(await describeTool("remote"));').value;for _=1,2 do if type(rd)=='string' then rd=json.decode(rd) end end
 check(type(rd)=='table' and rd.callable==true and rd.parameters.properties.calls,'remote is described as callable with its batch form')

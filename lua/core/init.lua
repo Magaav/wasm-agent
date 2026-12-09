@@ -114,7 +114,11 @@ end
 do
   local cli_help = dofile("lua/core/cli_help.lua")
   if cli_help.asked(args) then
-    print(cli_help.text(args))
+    -- The answer and its exit status: a question about a sub-verb that does not exist is refused by name
+    -- (cli_help.text), never answered with the usage of the verbs that do.
+    local text, code = cli_help.answer(args)
+    if code and code ~= 0 then io.stderr:write(tostring(text) .. "\n"); os.exit(code) end
+    print(text)
     return
   end
 end

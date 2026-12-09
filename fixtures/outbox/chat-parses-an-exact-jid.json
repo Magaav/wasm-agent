@@ -1,0 +1,12 @@
+{
+  "name": "chat parses an exact JID",
+  "tool": "chat",
+  "arguments": {
+    "chat": "5511999999999@s.whatsapp.net"
+  },
+  "expect": {
+    "ok": true,
+    "chat": "5511999999999@s.whatsapp.net"
+  },
+  "why": "the chat half alone, which a query uses: it must answer in the same words a send does"
+}

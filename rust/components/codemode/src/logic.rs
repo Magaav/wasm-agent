@@ -24,8 +24,9 @@ pub const FORBIDDEN: &[&str] = &[
     // the outer facades pin definitions into this session's loadout
     "tool_call",
     "tool_search",
-    // delegation spends model calls and creates a child session
-    "subagent",
+    // `subagent` is not here (phase 4, 08/12): a top-level script may start a child; the node's
+    // policy fact (lua/core/tool_policy.lua) hands a worker's catalogue the entry blocked, which this
+    // fence honours by status.
     // landing a worker tip is a single receipted integration action
     "integrate",
     // owns this session's worktree / folds a session into this conversation / shapes this session
@@ -233,7 +234,6 @@ pub const DIRECT_ONLY: &[(&str, &str)] = &[
     ("codemode", "a script does not nest: a second sandbox inside the first would hide one effect stream behind another"),
     ("tool_call", "the outer facade pins definitions into this session's loadout; a script calls await tools.<name>(args) directly instead"),
     ("tool_search", "the outer facade pins definitions into this session's loadout; searchTools answers the same question inside without changing it"),
-    ("subagent", "delegation spends model calls and creates a child session: one reviewable call, never a step inside a script"),
     ("integrate", "landing a worker tip is a single receipted integration action, never a script step"),
     ("session_worktree", "it allocates and owns this session's worktree; a bound root that re-points mid-script would change what every later call means"),
     ("resume_session", "it folds another session into the conversation the script is already running in"),
@@ -829,7 +829,7 @@ mod tests {
             fact("sessions", true),
             fact("read", true),
             fact("remote", true),
-            fact("subagent", false),
+            fact("node_update", false),
             fact("tool_call", false),
             fact("codemode", false),
             Fact { name: "operation".into(), description: "operation".into(), schema: json!({"type":"function","function":{"name":"operation","parameters":{"type":"object"}}}), execution: execution("blocked") },
@@ -866,7 +866,9 @@ mod tests {
     fn the_fence_keeps_delegation_and_the_facades_out_and_names_their_route() {
         let catalogue = catalogue();
         assert!(catalogue.callable("sessions").is_some(), "a read tool is callable");
-        assert!(catalogue.callable("subagent").is_none(), "delegation is fenced");
+        assert!(catalogue.callable("node_update").is_none(), "a deployment is fenced");
+        assert!(plan(vec![fact("subagent", false)]).unwrap().callable("subagent").is_some(),
+            "delegation is callable inside a script since phase 4; the node blocks it for a worker by status");
         assert!(catalogue.callable("operation").is_none(), "a blocked target is fenced by status");
         // The fence sentence is the loop's own (`lua/core/codemode.lua` DIRECT_ONLY), word for word, and
         // the sentence table names exactly the tools the fence refuses.
@@ -886,7 +888,7 @@ mod tests {
     #[test]
     fn every_discoverable_name_is_listed_and_sorted() {
         let names = catalogue().names();
-        assert_eq!(names, vec!["codemode", "operation", "read", "remote", "sessions", "subagent", "tool_call"]);
+        assert_eq!(names, vec!["codemode", "node_update", "operation", "read", "remote", "sessions", "tool_call"]);
     }
 
     #[test]
@@ -899,15 +901,15 @@ mod tests {
 
     #[test]
     fn the_listing_marks_the_fence_and_pages() {
-        let (value, ok) = search_tools(&catalogue(), &json!(["*", {"limit": 3}]));
+        let (value, ok) = search_tools(&catalogue(), &json!(["*", {"limit": 4}]));
         assert!(ok);
         let page = value.as_array().expect("the listing is a plain array, not an envelope");
-        assert_eq!(page.len(), 3);
+        assert_eq!(page.len(), 4);
         assert_eq!(page[0]["name"], "codemode");
         assert_eq!(page[0]["callable"], false);
         assert!(page[0]["route"].as_str().unwrap().contains("a script does not nest"), "the fence sentence is the loop's own: {page:?}");
-        assert_eq!(page[2]["name"], "read");
-        assert_eq!(page[2]["callable"], true);
+        assert_eq!(page[3]["name"], "read");
+        assert_eq!(page[3]["callable"], true);
         // The page is a window on the whole catalogue, not the whole of it: all seven names are listed.
         let (everything, listed) = search_tools(&catalogue(), &json!(["*", {"limit": 200}]));
         assert!(listed);
@@ -981,10 +983,10 @@ mod tests {
         let described = describe_tool(&catalogue, &json!(["remote"])).unwrap();
         assert_eq!(described["callable"], true);
         assert!(described["parameters"]["type"] == "object");
-        let outside = describe_tool(&catalogue, &json!(["subagent"])).unwrap();
+        let outside = describe_tool(&catalogue, &json!(["node_update"])).unwrap();
         assert_eq!(outside["callable"], false);
         assert!(outside["execution"]["status"].is_string(), "a fenced tool answers the node's pre-flight status, as natively: {outside}");
-        assert!(outside["route"].as_str().unwrap().starts_with("Direct call only: delegation spends model calls"), "{}", outside["route"]);
+        assert!(outside["route"].as_str().unwrap().starts_with("Direct call only: it updates and restarts a node"), "{}", outside["route"]);
         assert!(describe_tool(&catalogue, &json!("showCall")).is_none(), "presentation is the loop's");
         assert!(describe_tool(&catalogue, &json!(["searchTools"])).is_none(), "searchTools' shape is the loop's one text");
         assert!(describe_tool(&catalogue, &json!(["results"])).is_none(), "results' shape is the loop's one text");
@@ -1000,7 +1002,7 @@ mod tests {
         let (everything, ok) = search_tools(&catalogue, &json!(["*", {"limit": 200}]));
         assert!(ok);
         let names: Vec<&str> = everything.as_array().unwrap().iter().map(|row| row["name"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["codemode", "operation", "read", "remote", "results", "searchTools", "sessions", "showCall", "subagent", "tool_call"]);
+        assert_eq!(names, vec!["codemode", "node_update", "operation", "read", "remote", "results", "searchTools", "sessions", "showCall", "tool_call"]);
         let search = everything.as_array().unwrap().iter().find(|row| row["name"] == "searchTools").unwrap();
         assert_eq!(search["callable"], true, "a built-in is callable: it is a global, not a dispatched tool");
         assert!(search["schema"].is_null(), "a listing row carries no schema: {search}");
@@ -1021,7 +1023,7 @@ mod tests {
         // ...compact, like every keyword hit (14/11): what to call, not the whole entry again.
         assert_eq!(hits.iter().find(|row| row["name"] == "showCall").unwrap(), &compact_match(&builtin("showCall").entry));
         // The hidden alias is element 0 of a one-name batch - same object, every kind of name.
-        for name in ["read", "session_worktree", "subagent", "searchTools", "results"] {
+        for name in ["read", "session_worktree", "node_update", "searchTools", "results"] {
             let (batch, ok) = search_tools(&catalogue, &json!([{"names": [name]}]));
             assert!(ok);
             let alias = describe_tool(&catalogue, &json!([name])).expect("the alias answers what the batch answers");
@@ -1068,14 +1070,14 @@ mod tests {
             Guest::Tool(call) => assert!(matches!(call.admittance, ToolAdmittance::Dispatch)),
             other => panic!("read is dispatchable: {other:?}"),
         }
-        match interpret(&catalogue, "tool", "subagent", None) {
+        match interpret(&catalogue, "tool", "node_update", None) {
             Guest::Tool(call) => match call.admittance {
                 ToolAdmittance::Fenced(Some(route)) => {
-                    assert!(route.starts_with("Direct call only: delegation"), "the fence says where it runs: {route}")
+                    assert!(route.starts_with("Direct call only: it updates and restarts a node"), "the fence says where it runs: {route}")
                 }
-                other => panic!("subagent is fenced: {other:?}"),
+                other => panic!("node_update is fenced: {other:?}"),
             },
-            other => panic!("subagent is a tool call: {other:?}"),
+            other => panic!("node_update is a tool call: {other:?}"),
         }
         match interpret(&catalogue, "tool", "nope", None) {
             Guest::Tool(call) => match call.admittance {

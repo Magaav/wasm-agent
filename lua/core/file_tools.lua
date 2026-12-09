@@ -353,7 +353,24 @@ end
 -- The rule is the exact case and nothing wider: the file exists, this session was served THIS version, one
 -- of the served ranges is a PART of the file, and the body is exactly those bytes. Anything else - a new
 -- body, a whole-file read, an edit - passes exactly as before.
-function M.write_page_problem(scope,path,before,content)
+-- Is `content` exactly `served` with one contiguous block inserted (or with nothing inserted)? It
+-- returns the byte the inserted block starts at and its length, or nil when the shapes do not fit. This is
+-- what a served page looks like after a caller edited it in place before writing it back - the shape measured
+-- 07/12, when three lines were inserted into a 24 576-byte page of a 258 454-byte file and the write answered
+-- ok:true, leaving 350 lines where 3 358 had been.
+local function inserted_block(served,content)
+  if #content<#served then return nil end
+  local limit=math.min(#served,#content)
+  local prefix=0
+  while prefix<limit and served:byte(prefix+1)==content:byte(prefix+1) do prefix=prefix+1 end
+  local most=math.min(#served-prefix,#content-prefix)
+  local suffix=0
+  while suffix<most and served:byte(#served-suffix)==content:byte(#content-suffix) do suffix=suffix+1 end
+  if prefix+suffix~=#served then return nil end
+  return prefix+1,#content-#served
+end
+
+function M.write_page_problem(scope,path,before,content,truncate)
   if type(scope)~='string' or scope=='' then return nil end
   if type(path)~='string' or type(before)~='string' or type(content)~='string' then return nil end
   local page=PAGES[page_key(scope,path)]
@@ -361,12 +378,20 @@ function M.write_page_problem(scope,path,before,content)
   if page.version~=host.sha256(before) then return nil end
   for _,r in ipairs(page.ranges or {}) do
     local first,last=tonumber(r.first_byte),tonumber(r.last_byte)
-    if first and last and last<#before and #content==(last-first+1)
-        and before:sub(first,last)==content then
-      return {error='write_of_partial_read_page',path=path,effect='none',
-        served=served_lines(page),file_bytes=#before,written_bytes=#content,
-        first_line=tonumber(r.first_line),last_line=tonumber(r.last_line),
-        next={read={path=path,offset=1,limit=2000}}}
+    -- The body must be shorter than the file: a body that is longer is not a window onto it.
+    if first and last and last<#before and #content<#before then
+      local served=before:sub(first,last)
+      local at,added=inserted_block(served,content)
+      if at then
+        -- The drop is possible when the caller says so: `truncate:true` is a statement about the bytes this
+        -- session did NOT read, and a body that keeps them is refused by name (see lua/core/refusal.lua).
+        if truncate then return nil end
+        return {error='write_of_partial_read_page',path=path,effect='none',
+          served=served_lines(page),file_bytes=#before,written_bytes=#content,
+          served_bytes=#served,inserted_bytes=added,unserved_bytes=#before-last,
+          first_line=tonumber(r.first_line),last_line=tonumber(r.last_line),
+          next={read={path=path,offset=1,limit=2000}}}
+      end
     end
   end
   return nil

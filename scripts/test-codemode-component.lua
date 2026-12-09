@@ -70,7 +70,7 @@ end
 local catalog = {
   schema('sessions', 'List sessions'),
   schema('read', 'Read a file'),
-  schema('subagent', 'Delegate'),
+  schema('node_update', 'Update a node'),
   schema('tool_call', 'Outer facade'),
   schema('operation', 'Operations'),
 }
@@ -173,9 +173,9 @@ local scripts = {
   { label = 'trivial script', code = 'return 1' },
   { label = 'one tool call', code = 'const r = await tools.sessions({limit:2}); return r;' },
   { label = 'ten parallel calls', code = 'const rs = await Promise.all([1,2,3,4,5,6,7,8,9,10].map(i=>tools.sessions({limit:i}))); return rs.length;' },
-  { label = 'the fence is not in the guest tool table', code = 'return JSON.stringify({subagent:typeof tools.subagent,codemode:typeof tools.codemode,tool_call:typeof tools.tool_call,sessions:typeof tools.sessions});' },
+  { label = 'the fence is not in the guest tool table', code = 'return JSON.stringify({node_update:typeof tools.node_update,codemode:typeof tools.codemode,tool_call:typeof tools.tool_call,sessions:typeof tools.sessions});' },
   { label = 'discovery lists what cannot be called', code = 'const all = await searchTools("*",{limit:200}); return JSON.stringify(all.filter(t=>t.callable===false).map(t=>t.name));' },
-  { label = 'discovery gives an outside tool its route', code = 'const all = await searchTools("*",{limit:200}); const s=all.find(t=>t.name==="subagent"); return JSON.stringify({callable:s.callable,route:s.route,schema:typeof s.schema});' },
+  { label = 'discovery gives an outside tool its route', code = 'const all = await searchTools("*",{limit:200}); const s=all.find(t=>t.name==="node_update"); return JSON.stringify({callable:s.callable,route:s.route,schema:typeof s.schema});' },
   { label = 'describeTool gives a schema', code = 'const d = await describeTool("operation"); return JSON.stringify({callable:d.callable,route:typeof d.route,parameters:typeof d.parameters});' },
   { label = 'a keyword search', code = 'const one = await searchTools("sessions"); return one.length;' },
   -- A keyword search that matches nothing is answered by the NODE on both paths (logic.rs hands it back
@@ -194,7 +194,7 @@ local scripts = {
   { label = 'showCall help', code = 'const help = await describeTool("showCall"); return typeof help;' },
   { label = 'the node capability registry', code = 'const caps = await capabilities(); return typeof caps;' },
   { label = 'an unknown global is refused', code = 'const nope = await describeTool("no_such_tool"); return JSON.stringify({null:nope===null,found:nope.found,error:nope.error,reason:typeof nope.reason,suggest:nope.suggestions.length});' },
-  { label = 'a fenced tool called from a script', code = 'return await tools.subagent({task:"x"});' },
+  { label = 'a fenced tool called from a script', code = 'return await tools.node_update({task:"x"});' },
   -- A tool called with no argument at all: the guest sends the literal text `undefined`, and the two loops
   -- must journal the SAME bytes for it. 13/11 fixed the parse (`normalize_args`); this case is the other
   -- half - the journal, the attempts reference and the telemetry hash must go through the same normaliser,
@@ -258,12 +258,12 @@ end
 
 -- Refusals unchanged, read the way the model reads them: the discovery view still marks the fenced
 -- names `callable:false` with their route, and the guest's own tool table still does not contain them.
-local listing = component.run(memory, { code = 'const all = await searchTools("select:subagent,tool_call,sessions"); return JSON.stringify(all.map(t=>({n:t.name,c:t.callable})));' },
+local listing = component.run(memory, { code = 'const all = await searchTools("select:node_update,tool_call,sessions"); return JSON.stringify(all.map(t=>({n:t.name,c:t.callable})));' },
   'master', ctx, catalog, current_catalog, dispatch, execution)
 local rows = decode(decode(listing.value))
 local seen = {}
 for _, row in ipairs(type(rows) == 'table' and rows or {}) do seen[row.n] = row.c end
-check(seen.subagent == false, 'subagent stays refused inside code mode: ' .. text(listing.value))
+check(seen.node_update == false, 'node_update stays refused inside code mode: ' .. text(listing.value))
 check(seen.tool_call == false, 'the outer facade stays refused inside code mode: ' .. text(listing.value))
 check(seen.sessions == true, 'a read tool stays callable inside code mode: ' .. text(listing.value))
 check(suite_dispatched >= 1, 'the parity suite dispatched tools through the real dispatcher: ' .. suite_dispatched)

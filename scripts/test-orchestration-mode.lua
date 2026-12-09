@@ -122,7 +122,9 @@ local function declared(session_id)
   return names
 end
 local on_names=declared(sid)
-check(on_names.subagent and on_names.route_task,'mode-on declares subagent and route_task from the start')
+-- Since phase 4 (08/12) `subagent` is reached INSIDE the script (lua/core/tool_policy.lua, script='last'), so
+-- mode-on declares only the routing decision beside `run`: the surface got smaller, not larger.
+check(on_names.route_task and not on_names.subagent,'mode-on declares route_task from the start, and subagent is reached inside the script')
 local plain=memory.start_session('','chat',{user_id='master'})
 local off_names=declared(plain)
 check(not off_names.subagent and not off_names.route_task,'mode-off declares neither mode tool')
@@ -150,9 +152,10 @@ for _,item in ipairs(tools.envelope('master',{role='master',user_id='master',ses
   codeact_declared[#codeact_declared+1]=item['function'].name; codeact_set[item['function'].name]=true
 end
 check(codeact_set.run==true,'the one door is declared on the surface the node runs: '..table.concat(codeact_declared,','))
-for _,name in ipairs({'route_task','subagent'}) do
-  check(codeact_set[name]==true,'and the mode tool '..name..' is declared beside it: '..table.concat(codeact_declared,','))
-end
+check(codeact_set.route_task==true,'and the mode tool route_task is declared beside it: '..table.concat(codeact_declared,','))
+-- The floor's handoff names `subagent`, and since phase 4 (08/12) the model calls it INSIDE the run block it
+-- already has (lua/core/tool_policy.lua) - so it is reachable without being declared beside `run`.
+check(codeact_set.subagent==nil,'and subagent is not declared beside it, because a script reaches it: '..table.concat(codeact_declared,','))
 local codeact_policy=dofile('lua/core/codemode_policy.lua')
 local codeact=dofile('lua/core/codemode.lua')
 local probe_sid=memory.start_session('','codeact-surface',{user_id='master'})
@@ -175,13 +178,14 @@ else
   -- subagent: one reviewable call, never a step inside a script (codemode.DIRECT_ONLY). What this asserts
   -- is that the refusal NAMES it and says what to do instead: a coordinator that hits "not a function"
   -- learns nothing, and the delegate handoff it was given names this exact tool.
-  local spawned=script('var r=await tools.subagent({profile:"orchestration-worker",prompt:"x"}); return 1;')
-  check(spawned.ok==false and type(spawned.error)=='string'
-    and spawned.error:find('codemode_target_not_available',1,true)~=nil
-    and type(spawned.fix)=='string' and spawned.fix:find('ordinary tool call',1,true)~=nil,
-    'subagent is refused from a script by name, with the fix: '..tostring(spawned.error)..' / '..tostring(spawned.fix))
-  check(type(codeact.DIRECT_ONLY.subagent)=='string' and codeact.DIRECT_ONLY.subagent:find('never a step inside a script',1,true)~=nil,
-    'and the reviewed list that refuses it says why')
+  -- Since phase 4 (08/12) a top-level script REACHES the tool: a start with no prompt is answered by the
+  -- tool's own first check (prompt_required) - admitted, dispatched, and no child and no model call.
+  local spawned=script('var r=await tools.subagent({action:"start",profile:"orchestration-worker"}); return 1;')
+  local spawn_attempt=spawned.attempts and spawned.attempts[1] or {}
+  check(spawn_attempt.name=='subagent' and spawn_attempt.admitted==true,
+    'subagent is dispatched from a script, not fenced: '..json.encode(spawned):sub(1,300))
+  check(json.encode(spawned):find('prompt_required',1,true)~=nil,'and its own guard answers: '..json.encode(spawned):sub(1,300))
+  check(codeact.DIRECT_ONLY.subagent==nil,'and no name list fences it any more')
   -- The direct call the refusal points at reaches the tool itself on this surface (its own guard answers),
   -- which is what makes the handoff actionable when nothing is declared.
   local off_sid=memory.start_session('','codeact-direct',{user_id='master'})
@@ -189,5 +193,36 @@ else
   local reached=tools.dispatch(memory,'subagent',{action='start',profile=mode.PROFILE,prompt='x'},'master',off_ctx)
   check(reached.items==nil and reached.attempts==nil,'the direct call is dispatched to the tool, not wrapped in a script: '..json.encode(reached):sub(1,200))
   check(reached.error=='orchestration_mode_not_enabled','and its own guard answers on this surface: '..json.encode(reached):sub(1,200))
+end
+-- THE DEADLOCK GUARD (08/12): turning orchestration on for a session that cannot reach `subagent` is refused by
+-- name, before the mode is written - mode-on refuses every effect until a child exists, so that session could
+-- do nothing at all. Measured first on a code-mode session whose policy fact fences `subagent` in scripts.
+do
+  local guard_sid=memory.start_session('','guard',{user_id='master'})
+  local guard_ctx={role='master',user_id='master',session_id=guard_sid}
+  local reached=mode.reaches_subagent(guard_ctx)
+  check(reached==true,'a master session reaches subagent')
+  local native_dofile=dofile
+  dofile=function(path)
+    local value=native_dofile(path)
+    if path=='lua/core/tool_policy.lua' then
+      value.FACTS.subagent.top={script='no',why='fixture: delegation fenced'}
+    end
+    return value
+  end
+  local policy_mod=native_dofile('lua/core/codemode_policy.lua')
+  local code_on=policy_mod.pin(memory,'master',{role='master',user_id='master',session_id=guard_sid}).enabled
+  local refused=mode.control({mode_action='set',revision=0,enabled=true},guard_ctx)
+  dofile=native_dofile
+  if code_on then
+    check(tostring(refused.error):find('orchestration_needs_subagent:',1,true)==1 and refused.missing=='subagent'
+      and refused.effect=='none','turning it on without a reachable subagent is refused by name: '..json.encode(refused):sub(1,300))
+    check(not mode.read(guard_sid).enabled,'and the mode was not written')
+  else
+    -- No code mode in this home: orchestration declares subagent beside the tools, so it IS reachable.
+    check(refused.ok==true,'without code mode the fact does not apply and the toggle runs: '..json.encode(refused):sub(1,300))
+  end
+  local fine=mode.control({mode_action='set',revision=mode.read(guard_sid).revision,enabled=true},guard_ctx)
+  check(fine.ok==true and mode.read(guard_sid).enabled,'with subagent reachable, the toggle runs: '..json.encode(fine):sub(1,200))
 end
 print('orchestration mode ok ('..checks..' checks, 0 skipped; no inference)')

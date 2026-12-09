@@ -2854,6 +2854,9 @@ pub(crate) fn hold_notice_secs() -> u64 {
 /// (`<epoch-nanos>-<pid>-<sequence>.json`, `stamp_seconds`). The older file shape has no field, and a wait that
 /// cannot be measured is a wait nothing can bound.
 pub(crate) fn request_queued_at(request: &Value, stem: &str) -> u64 {
+    if let Some(back) = requeued_at(request, stem).filter(|value| *value > 0) {
+        return back;
+    }
     request
         .get("queued_at")
         .and_then(Value::as_u64)
@@ -2932,7 +2935,7 @@ fn fail_held_request(request: &Value, id: &str, path: &Path, detail: &str) -> Re
     // A REQUEST THAT FAILS AT ITS BOUND IS NOT DROPPED (23/11): it goes back into the box the first tick the
     // node is quiet (replay_requeues), so a landing whose install lost a race against its own workers still
     // installs. The promise is in the reason because that is what the operator and the landing read.
-    let retry = if request.get("requeued").and_then(Value::as_bool) == Some(true) {
+    let retry = if requeued_at(request, id).is_some() {
         format!("{retry}; this request was already re-queued once, so it is not re-queued again")
     } else {
         format!("{retry}; it is re-queued automatically once, when this node is next quiet")
@@ -2952,7 +2955,7 @@ fn fail_held_request(request: &Value, id: &str, path: &Path, detail: &str) -> Re
         std::fs::remove_file(&claim)?;
         // ONCE (23/11): a request that already came back is not parked a second time - the second failure at its
         // bound is terminal, which is what stops a node that never goes idle from re-queueing for ever.
-        if request.get("requeued").and_then(Value::as_bool) != Some(true) {
+        if requeued_at(request, id).is_none() {
             schedule_requeue(request, &key, detail)?;
         }
     }
@@ -3022,12 +3025,50 @@ pub(crate) fn requeue_dir() -> PathBuf {
     sentinel_dir().join("requeue")
 }
 
+/// THE RE-QUEUE FACT HAS ONE OWNER, AND IT IS NOT THE REQUEST (07/12, law 17).
+///
+/// MEASURED on avell, 07/12 14:20Z: a protocol deploy (--expected-sha) failed at its bound, came back into the box
+/// the first quiet tick - and never ran. The requeue stamped "requeued"/"requeued_at" and a new "queued_at" INTO the
+/// request, while deploy_protocol::validate holds that same request to the intent it first recorded and to a closed
+/// list of fields: every tick answered intake-problem unknown_intent_field, status said "ready: the next watcher
+/// tick runs it", and the log grew a line per tick until a person withdrew it. Two rules owned one request.
+///
+/// So the request that comes back IS the request that was asked, byte for byte, and "did it come back, and when" is
+/// answered here, from a file beside the box: <sentinel>/requeued/<id>.json {"at": epoch}. The "once" rule and the
+/// start of the second wait both read it. A request an OLDER sentinel stamped still answers by its own fields.
+pub(crate) fn requeued_dir() -> PathBuf {
+    sentinel_dir().join("requeued")
+}
+
+/// When this request went back into the box, or None because it never did. stem is the request id, with or without
+/// its .json.
+pub(crate) fn requeued_at(request: &Value, stem: &str) -> Option<u64> {
+    let stem = stem.trim_end_matches(".json");
+    let recorded = std::fs::read(requeued_dir().join(format!("{stem}.json"))).ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|value| value.get("at").and_then(Value::as_u64));
+    recorded.or_else(|| {
+        (request.get("requeued").and_then(Value::as_bool) == Some(true)).then(|| {
+            request.get("requeued_at").and_then(Value::as_u64)
+                .or_else(|| request.get("queued_at").and_then(Value::as_u64)).unwrap_or(0)
+        })
+    })
+}
+
+/// Put one parked request back in the box, unchanged, and record that it came back. name is its file name.
+pub(crate) fn requeue_put_back(name: &str, request: &Value) -> Result<()> {
+    std::fs::create_dir_all(requeued_dir())?;
+    wa_operation::atomic_json(&requeued_dir().join(name), &json!({"at": now_epoch()}))?;
+    wa_operation::atomic_json(&sentinel_dir().join("requests").join(name), request)?;
+    Ok(())
+}
+
 /// Park a request that failed at its bound, so the first tick that finds this node quiet puts it back in the box.
 ///
 /// MEASURED (23/11, the two landings this mission exists for): a deploy request failed at its bound because the
 /// node was busy with the very workers the deploy had paused, and the landing that asked for it got nothing but a
 /// `failed/` record - so the operator had to notice and ask again by hand. Once is the bound: the request that
-/// comes back carries `requeued`, and a second failure at its bound is terminal (it is not re-queued for ever).
+/// comes back is recorded by `requeued_at`, and a second failure at its bound is terminal (it is not re-queued for ever).
 pub(crate) fn schedule_requeue(request: &Value, key: &str, detail: &str) -> Result<()> {
     let dir = requeue_dir();
     std::fs::create_dir_all(&dir)?;
@@ -3050,7 +3091,7 @@ pub(crate) fn requeue_pending() -> usize {
 ///
 /// "Quiet enough" is `hold_for`, the same predicate the dispatcher holds the request for - so a request that
 /// comes back here would have run had it been written a moment ago. Nothing is replayed: the request is the same
-/// request, with a new `queued_at` and `requeued: true`, and the landing that asked for it is named in the audit
+/// request, unchanged (its second wait is measured from `requeued_at`), and the landing that asked for it is named in the audit
 /// line. Returns how many went back.
 pub(crate) fn replay_requeues() -> u32 {
     let dir = requeue_dir();
@@ -3098,15 +3139,11 @@ pub(crate) fn replay_requeues() -> u32 {
             let _ = std::fs::remove_file(&source);
             continue;
         }
-        let mut request = request;
         if !request.is_object() {
             audit("hold-bound-requeue-unreadable", &name, "the parked request holds no request object");
             continue;
         }
-        request["queued_at"] = json!(now_epoch());
-        request["requeued"] = json!(true);
-        request["requeued_at"] = json!(now_epoch());
-        if let Err(error) = wa_operation::atomic_json(&target, &request) {
+        if let Err(error) = requeue_put_back(&name, &request) {
             audit("hold-bound-requeue-failed", &name, &error.to_string());
             continue;
         }
@@ -3114,7 +3151,11 @@ pub(crate) fn replay_requeues() -> u32 {
         let id = name.trim_end_matches(".json");
         let reason = request.get("reason").and_then(Value::as_str).unwrap_or("(no reason given)");
         let detail = format!("the node is quiet again: a request that failed at its bound went back into the box (the request's reason: {reason})");
-        queue::observe(&request, id, "queued", "requeued", &detail);
+        // The queue's record is what a reader sees ("queued N s ago"): it shows when the request came back. The
+        // request itself, and the protocol's record of it, keep the intent's own queued_at.
+        let mut shown = request.clone();
+        shown["queued_at"] = json!(now_epoch());
+        queue::observe(&shown, id, "queued", "requeued", &detail);
         if let Err(error) = deploy_protocol::record(&request, id, "queued", &detail) {
             audit("protocol-record-failed", id, &error.to_string());
         }
@@ -3639,12 +3680,15 @@ fn request(args: &[String]) -> Result<()> {
     // a deploy starves behind its own author. Measured: three deploys in one day, each reported as "queued"
     // and understood as "deployed".
     if waits_for_idle(&verb) {
-        say("it replaces the node, so it runs only when the node is idle");
-        say("if this was written from inside a turn: END THE TURN HERE - no further tool calls, or it waits on you");
+        // THE WORDS ARE FACTS FOR WHOEVER ASKED (Victor 07/12: "all doors should be nice to your reasoning"). They
+        // said "END THE TURN HERE" and "next turn" to every caller, so a session whose turn runs in its own CLI
+        // (which holds nothing) read an order that was not about it, and passed it on to the operator.
+        say("it replaces the node, so it runs when the node is idle; queued is not installed");
+        say(&format!("who holds it: only a turn the NODE is running (wa-sentinel status names each holder); the wait is bounded at {}s, then the request fails by name and comes back once when the node is quiet", hold_bound_secs()));
         if verb == "deploy" {
-            say("next turn, verify it - installed.txt must name this commit before you say 'deployed'");
+            say("next: wa factory deploy   (reads this request and the install record; it asks for nothing twice)");
         } else {
-            say("next turn, verify it happened - the log and the request record say - before you say it did");
+            say("next: wa-sentinel status   (the request, its holder and its outcome)");
         }
     } else {
         say("it does not wait for an idle node: the watcher performs it on its next tick");

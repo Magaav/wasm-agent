@@ -56,7 +56,7 @@ reap() {
 trap reap EXIT
 run() { # run <home> <out>
   WASM_AGENT_LUA_ROOT="$ROOT" WASM_AGENT_HOME="$1" WASM_AGENT_RENDEZVOUS= WASM_AGENT_RELAY= WASM_AGENT_MANAGED=0 \
-    timeout 300 "$bin" --db "$1/t.db" --core-component "$core" "$ROOT/scripts/test-local-tz.lua" >"$2" 2>&1
+    env -u WA_COMPONENTS_DIR -u FAST_COMPONENT_SOURCE timeout 300 "$bin" --db "$1/t.db" --core-component "$core" "$ROOT/scripts/test-local-tz.lua" >"$2" 2>&1
   echo $?
 }
 

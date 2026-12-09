@@ -236,7 +236,10 @@ const PRESERVED = [
     phrase: 'Install through Sentinel; never replace yourself in-turn' },
   { rule: 'restore stopped supervisor without a bound-workspace dead end', home: 'AGENTS.md',
     phrase: 'watcher via the checked node-side `-RestoreOnly` task path' },
-  { rule: 'the sentinel verbs', home: 'AGENTS.md', phrase: 'wa-sentinel request upgrade' },
+  // 07/12: `request upgrade` is retired - deploy is the only installer, and the verb is refused by name - so the row
+  // asks for the verb that exists. It still holds what it was for: AGENTS.md names the sentinel's verbs, and a node
+  // is installed through Sentinel and not by a hand.
+  { rule: 'the sentinel verbs', home: 'AGENTS.md', phrase: 'wa-sentinel request deploy' },
   { rule: 'never hand a POSIX path to a native Windows process', home: 'AGENTS.md',
     phrase: 'Never hand a POSIX path to a native Windows process' },
   { rule: 'never restart or replace the window', home: 'AGENTS.md',

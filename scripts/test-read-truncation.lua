@@ -343,9 +343,50 @@ check(tostring(refused_write.fix):find('edit', 1, true) ~= nil,
 check(refused_write.effect == 'none', 'the refusal says the effect is none: ' .. json.encode(refused_write))
 check(host.read_file(cut) == cut_text, 'and the file is untouched by the refused write')
 
--- ...and a body that is NOT the served page still writes, after the same partial read.
-local newbody = run('const p = await tools.read({path:' .. json.encode(cut) .. '}); const w = await tools.write({path:p.path, content:p.content + "!"}); return {ok:w.ok===true, written:w.bytes};')
-check(newbody.ok ~= false, 'a body that is not the page is not fenced: ' .. tostring(newbody.message or newbody.value))
+-- (g) THE PAGE PLUS A CHANGE IS THE SAME DAMAGE, ONE KEYSTROKE LATER. Measured 07/12 through a real run
+-- block: scripts/test.sh was read as its first 24 576 bytes of 258 454, three lines were inserted into that
+-- page with a string replace, and the result was written back - ok:true, and 3 358 lines became 350. The fence
+-- matched only a body that WAS the page, and this row itself blessed "the page plus one character" as "not the
+-- page", which is the same file destroyed one edit later. So the rule is the SHAPE of the damage: a body that
+-- reproduces everything this session was shown and stops before the bytes it was never shown.
+local changed_page = run('const p = await tools.read({path:' .. json.encode(cut) .. '});\n'
+  .. 'const body = p.content.replace("cut 00001 ", "INSERTED cut 00001 ");\n'
+  .. 'let answer = null;\n'
+  .. 'try { const w = await tools.write({path:p.path, content:body}); answer = {ok:w.ok===true}; }\n'
+  .. 'catch (e) { answer = {message:String(e && e.message || e)}; }\n'
+  .. 'return {page_bytes:p.bytes_read, file_bytes:p.file_size, body_bytes:body.length,'
+  .. ' changed:body !== p.content, answer:answer};')
+local patched = value(changed_page)
+local refused_insert = {}
+pcall(function() refused_insert = json.decode(tostring(patched.answer.message)) end)
+check(patched.changed == true, 'the page really was changed before the write: ' .. json.encode(patched))
+check(type(refused_insert) == 'table' and refused_insert.error == 'write_of_partial_read_page',
+  'a page this session changed is refused too, not only an unchanged one: ' .. json.encode(patched.answer))
+check(tonumber(refused_insert.inserted_bytes) > 0,
+  'and it names the bytes the session itself added: ' .. json.encode(refused_insert))
+check(tonumber(refused_insert.unserved_bytes) > 0,
+  'and the bytes of the file the body would have dropped, which nobody read: ' .. json.encode(refused_insert))
+check(tostring(refused_insert.fix):find('truncate:true', 1, true) ~= nil,
+  'and the one way to say the drop is intended: ' .. tostring(refused_insert.fix))
+check(host.read_file(cut) == cut_text, 'the file is untouched by that refused write')
+
+-- A drop is possible when it is declared: truncate:true is the caller saying the unread tail is meant to go.
+local declared = value(run('const p = await tools.read({path:' .. json.encode(cut) .. '});\n'
+  .. 'const body = p.content.replace("cut 00001 ", "INSERTED cut 00001 ");\n'
+  .. 'const w = await tools.write({path:p.path, content:body, truncate:true});\n'
+  .. 'return {ok:w.ok===true, body_bytes:body.length, page_bytes:p.bytes_read};'))
+check(declared.ok == true,
+  'with truncate:true the write is not refused: ' .. json.encode(declared))
+check(#(host.read_file(cut) or '') == declared.body_bytes,
+  'and the file is exactly the body it was given: ' .. json.encode(declared)
+    .. ' file_bytes_now=' .. tostring(#(host.read_file(cut) or '')))
 assert(host.write_file(cut, cut_text), 'fixture restored')
 
+-- ...and a body that is not built from the page is still an ordinary write after a partial read: the fence is
+-- about a window onto THIS file, never about writes being rare.
+local other_body = value(run('const p = await tools.read({path:' .. json.encode(cut) .. '});\n'
+  .. 'const w = await tools.write({path:p.path, content:"a different body"});\n'
+  .. 'return {ok:w.ok===true};'))
+check(other_body.ok == true, 'a body that is not the page is not fenced: ' .. json.encode(other_body))
+assert(host.write_file(cut, cut_text), 'fixture restored')
 print('read truncation ok (' .. checks .. ' checks)')

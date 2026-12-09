@@ -49,7 +49,7 @@ print("bad=" .. json.encode(call("mcp_whatsapp_send", { chat = "5511999999999", 
 LUA
 run() { # run <home> <out>
   WASM_AGENT_LUA_ROOT="$ROOT" WASM_AGENT_HOME="$1" WASM_AGENT_RENDEZVOUS= WASM_AGENT_RELAY= WASM_AGENT_MANAGED=0 \
-    WA_SCRIPT="$script" timeout 300 "$bin" --db "$1/t.db" >"$2" 2>&1
+    WA_SCRIPT="$script" env -u WA_COMPONENTS_DIR -u FAST_COMPONENT_SOURCE timeout 300 "$bin" --db "$1/t.db" >"$2" 2>&1
 }
 
 with=$root/with; mkdir -p "$with/.wasm-agent/components"

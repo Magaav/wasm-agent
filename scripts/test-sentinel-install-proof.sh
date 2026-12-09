@@ -26,6 +26,12 @@ case "$out" in ok\ *) echo "ok   detached HEAD at the landed commit is accepted"
 git checkout -q -b side "$head"
 out=$(prove "$T/work" "$head")
 case "$out" in *source_main_mismatch*) echo "ok   a symbolic head that is not main is refused" ;; *) echo "FAIL side branch: $out"; fail=1 ;; esac
+# (2b) the deployed commit is BEHIND main now (a landing advanced it while the install ran): still the source
+cd "$T/work" >/dev/null
+git checkout -q --detach main && printf 'later\n' > later.txt && git add later.txt && git commit -qm later && git push -q origin main
+git checkout -q --detach "$head"
+out=$(prove "$T/work" "$head")
+case "$out" in ok\ *) echo "ok   a commit that main moved past is still accepted" ;; *) echo "FAIL behind main: $out"; fail=1 ;; esac
 # (3) a dirty tree: refused
 git checkout -q --detach "$head"; printf 'dirty\n' >> file.txt
 out=$(prove "$T/work" "$head")

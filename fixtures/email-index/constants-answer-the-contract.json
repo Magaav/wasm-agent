@@ -1,0 +1,22 @@
+{
+  "name": "constants answer the contract's own numbers",
+  "tool": "constants",
+  "arguments": {},
+  "expect": {
+    "queue": "email.query",
+    "fresh_ms": 120000,
+    "max_attempts": 2,
+    "max_q": 200,
+    "max_limit": 50,
+    "default_limit": 20,
+    "max_scan": 4000,
+    "result_bound": 61440,
+    "max_snippet": 280,
+    "ops": [
+      "search",
+      "read",
+      "media"
+    ]
+  },
+  "why": "every number here is a promise a caller relies on: the queue name a request goes to, how long an answer stays fresh, how many times it may be tried, and the bounds that make a refusal a refusal. Pinned EXACTLY, so any drift in the contract turns this module's proof red before a caller sees it - which is the whole point of a bounded module."
+}

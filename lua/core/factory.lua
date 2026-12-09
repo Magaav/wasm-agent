@@ -479,12 +479,19 @@ end
 -- One record, one writer: scripts/main-health.sh writes <missions>/main-health.json and the git dir holds no second
 -- verdict since 02/12, so a `health.json` left there is a stale file about an old commit. Same order as
 -- wa_health_record_path (scripts/lib/main-red-attribution.sh).
+-- lua/core/land.lua owns the path and the reading of it (07/12, law 17: `wa factory`, `wa factory release` and
+-- `wa release cut` ask one reader). This name stays for the callers and rows that already use it.
 function M.health_record_path()
-  local explicit = host.getenv("WA_MAIN_HEALTH")
-  if explicit and explicit ~= "" then return explicit end
-  local root = host.getenv("WA_MISSIONS_ROOT")
-  if not root or root == "" then root = (host.getenv("HOME") or "") .. "/Work/missions" end
-  return root .. "/main-health.json"
+  local ok, land = pcall(dofile, "lua/core/land.lua")
+  if ok and type(land) == "table" and land.health_record_path then return land.health_record_path() end
+  return (host.getenv("HOME") or "") .. "/Work/missions/main-health.json"
+end
+
+-- The record itself, decoded, or nil. The factory's own seam: a row replaces this one function.
+function M.health_record()
+  local ok, land = pcall(dofile, "lua/core/land.lua")
+  if ok and type(land) == "table" and land.health_record then return land.health_record() end
+  return nil
 end
 
 function M.health_stuck(repo, now)
@@ -543,13 +550,20 @@ function M.cli(args)
     io.stderr:write("wa factory artifact: gone (one_release_path): nothing in the factory builds or publishes - a release is cut on command: wa release cut --commit <sha health judged green>\n")
     return 2
   end
+  -- THE DOORS (lua/core/factory_door.lua): land | release | deploy do the one step that is due and name the next
+  -- command; next names it without doing anything. They hold the order and call the owners - nothing else.
+  if verb == "land" or verb == "release" or verb == "deploy" or verb == "next" then
+    return dofile("lua/core/factory_door.lua").cli(M, args)
+  end
   if verb == "measure" then return M.measure((args[3] == "--repo") and args[4] or nil) end
   if verb == "health" then
     local repo = (args[3] == "--repo") and args[4] or nil
     return M.health(repo)
   end
   if verb ~= "status" then
-    io.stderr:write("usage: wa factory status [--json] [--repo <checkout>] | wa factory health|measure [--repo <checkout>]\n")
+    -- THE SAME REFUSAL `wa factory <verb> --help` GIVES (lua/core/cli_help.lua owns the factory's verbs and their
+    -- words): the verb is named, the verbs that exist are listed, and the exit is 2 - with or without the flag.
+    io.stderr:write(dofile("lua/core/cli_help.lua").no_such_sub("factory", verb) .. "\n")
     return 2
   end
   local opts, as_json = {}, false
@@ -562,6 +576,13 @@ function M.cli(args)
   end
   local report = M.collect(opts)
   print(as_json and json.encode(report) or M.render(report))
+  -- THE SCREEN ENDS WITH THE ONE COMMAND THAT IS DUE (Victor 07/12: "plain wa factory prints the one next command").
+  -- The JSON is the five lanes as it was; the line is for a reader, and wa factory next prints it alone.
+  if not as_json and not opts.repo then
+    local door = dofile("lua/core/factory_door.lua")
+    local lines = door.lines(door.next(M))
+    print(lines[#lines])
+  end
   return 0
 end
 

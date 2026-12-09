@@ -14,7 +14,25 @@ set -uo pipefail
 # The node build lock is the lease's (scripts/factory-locks.tsv build-host, lease-only): low work never queues on it.
 export WA_BUILD_HOST_LOCK_HELD=1
 export WA_SHIP_BASE_NAME="${WA_SHIP_BASE_NAME:-ship-base-background}"
-export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-${WA_LOW_JOBS:-4}}" WA_FAST_JOBS="${WA_FAST_JOBS:-${WA_LOW_JOBS:-4}}"
+# HOW MANY JOBS "LOW" IS (07/12). It was the constant 4, chosen on 01/12 at load 28 - and it stayed 4 on an idle
+# machine: measured 07/12 on avell (16 cores, 1-minute load 0.11), a proof ran 117 rows at ~3.5 at a time for 181 s
+# and compiled a cold host at 4 rustc for 211 s. Low means BEHIND everything else, which nice 19 and the idle IO class
+# already say; it does not have to mean few. So the cap is what the machine is not using: cores - load - 2 (the two are
+# the node and the lease), never under the old 4 and never over three quarters of the cores, so a second low run that
+# starts beside the first still finds the floor. At load 28 this is 4, as it was. WA_LOW_JOBS still decides when set.
+wa_low_jobs() {
+  local cores load free top
+  cores=${WA_LOW_CORES:-$(nproc 2>/dev/null || echo 4)}
+  load=${WA_LOW_LOAD:-$(awk '{ printf "%d", $1 + 0.5 }' /proc/loadavg 2>/dev/null || echo "$cores")}
+  case "$cores" in ''|*[!0-9]*) cores=4 ;; esac
+  case "$load" in ''|*[!0-9]*) load=$cores ;; esac
+  free=$(( cores - load - 2 )); top=$(( cores * 3 / 4 ))
+  [ "$free" -gt "$top" ] && free=$top
+  [ "$free" -lt 4 ] && free=4
+  printf '%s' "$free"
+}
+WA_LOW_JOBS="${WA_LOW_JOBS:-$(wa_low_jobs)}"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$WA_LOW_JOBS}" WA_FAST_JOBS="${WA_FAST_JOBS:-$WA_LOW_JOBS}"
 # NO LOCK THE LEASE WAITS ON (01/12 10:01: #279 on the lease was refused "stalled" - its component build sat 900 s on
 # <component build root>/.src.lock behind nice-19 worker builds). Low work builds components in a root of its own,
 # <default>-background (the one background-lane.sh uses), so the lease's root has only the lease on it.

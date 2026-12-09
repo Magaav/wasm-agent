@@ -1,0 +1,474 @@
+-- THE FACTORY'S DOORS (lua/core/factory_door.lua): wa factory land | release | deploy | next.
+--
+-- WHAT THIS CAN FAIL ON:
+--   * a door that does a step that is not due: a proof started while one runs, while a release cut builds, or for
+--     a commit that is already proved; a second request for a commit the lane already holds; a cut of a commit
+--     health has not judged green; a deploy request for a commit no release installs, for one the sentinel already
+--     holds, or for one the last installer refused;
+--   * a door that skips an owner: a lane request that names no session, a deploy request with no owner the node
+--     proved, an approval nobody asked for;
+--   * an answer that does not end in ONE "next:" line, or that tells its reader to end a turn or fetch an operator
+--     (Victor 07/12: "all doors should not hurt but be nice to your reasoning");
+--   * an argument a door does not declare being read as something else.
+--
+-- Hermetic: the runner, the file reader and the lister are the factory's own seams, so no queue, lane, sentinel or
+-- checkout is touched.
+local json = dofile("lua/vendor/json.lua")
+local door = dofile("lua/core/factory_door.lua")
+
+local checks, failed = 0, 0
+local function check(ok, label)
+  checks = checks + 1
+  if not ok then failed = failed + 1; print("FAIL " .. tostring(label)) end
+end
+local function has(text, needle) return tostring(text):find(needle, 1, true) ~= nil end
+
+local SHA, MAIN = ("a"):rep(40), ("b"):rep(40)
+
+-- What the world answers unless a case says otherwise: a branch with one commit main lacks, in its own worktree,
+-- nothing in the lane, no proof, nothing running, no release, a node that is up, a session the lane knows.
+local BASE = {
+  { "test -f", 1 },
+  { "refs/heads/change/x^{commit}", 0, SHA },
+  { "refs/heads/change/none^{commit}", 1 },
+  { "rev-parse origin/main", 0, MAIN },
+  { "merge-base --is-ancestor", 1 },
+  { "worktree list --porcelain", 0, "/wt" },
+  { "status --porcelain", 0, "0" },
+  { "queue.mjs' status --json", 0, "[]" },
+  { "lane-owner.mjs' whoami", 0, json.encode({ session = "sess-1", who = "top-level session" }) },
+  { "kill -0", 1 },
+  { "list-units 'wa-release-cut-", 0, "" },
+  { "list-units 'wa-deploy-", 0, "" },
+  { "wa_deploy_proven", 1 },
+  { "wa-sentinel' status", 0, "  node:      up    port 8799  pid 1 (wa serve)" },
+  { "/session/owner", 0, json.encode({ session = { id = "sess-1", user_id = "master" } }) },
+  { "wa-sentinel' request deploy", 0, "  requested deploy: /data/sentinel/requests/1-2-3.json" },
+  { "verify-deployed.sh", 0, "verify-deployed: PASS (17 checks)" },
+}
+
+local function world(rules, files)
+  files = files or {}
+  local ran = {}
+  local F = {
+    now = function() return 1000 end,
+    repo = function() return "/repo" end,
+    data_dir = function() return "/data" end,
+    read = function(path) return files[path] end,
+    list = function(dir) return files["ls:" .. dir] or {} end,
+    health_record_path = function() return "/health.json" end,
+    -- THE VERDICT IS THE RECORD'S (lua/core/health_record.lua): the factory's seam, replaced here by the fixture's
+    -- /health.json, so the door never reads a file of its own.
+    health_record = function()
+      local text = files["/health.json"]
+      if not text then return nil end
+      local ok, value = pcall(json.decode, text)
+      return ok and value or nil
+    end,
+  }
+  F.run = function(command)
+    ran[#ran + 1] = command
+    for _, set in ipairs({ rules or {}, BASE }) do
+      for _, rule in ipairs(set) do
+        if command:find(rule[1], 1, true) then return { code = rule[2] or 0, stdout = rule[3] or "", stderr = rule[4] or "" } end
+      end
+    end
+    return { code = 0, stdout = "", stderr = "" }
+  end
+  return F, ran
+end
+local function did(ran, needle)
+  for _, command in ipairs(ran) do if has(command, needle) then return command end end
+  return nil
+end
+
+-- What is installed, as the deploy door reads it (lua/core/update.lua's record): a seam here.
+local INSTALLED = ("c"):rep(40)
+door.installed = function()
+  return INSTALLED, "/install", {
+    same_commit = function(a, b) a, b = tostring(a), tostring(b); return #a >= 7 and #b >= 7 and (a:sub(1, #b) == b or b:sub(1, #a) == a) end,
+    sentinel_name = function() return "wa-sentinel" end,
+  }
+end
+
+-- EVERY ANSWER HAS ONE SHAPE: the door, a state, facts, and a last line that is the one next command - with no
+-- order about turns and no errand for an operator in any line.
+local function shaped(a, label)
+  local lines = door.lines(a)
+  check(lines[1] == "wa factory " .. a.door, label .. ": the first line names the door")
+  check(tostring(lines[2]):find("^state: %S") ~= nil, label .. ": the second line is the state")
+  check(tostring(lines[#lines]):find("^next: %S") ~= nil, label .. ": the last line is next: - " .. tostring(lines[#lines]))
+  local nexts = 0
+  for _, line in ipairs(lines) do
+    if line:find("^next: ") then nexts = nexts + 1 end
+    local low = line:lower()
+    check(not has(low, "end the turn") and not has(low, "next turn") and not has(low, "operator") and not has(low, "ask victor"),
+      label .. ": no line gives an order about turns or sends the reader to an operator - " .. line)
+  end
+  check(nexts == 1, label .. ": exactly one next: line")
+  check(type(a.code) == "number", label .. ": it carries an exit code")
+end
+
+-- ------------------------------------------------------------------------------------------------------- land
+do
+  local F, ran = world({ { "merge-base --is-ancestor", 0 } })
+  local a = door.land(F, { branch = "change/x" })
+  shaped(a, "land/landed")
+  check(a.state == "landed" and a.code == 0 and a.next == "wa factory release", "a branch on main is landed, and the next door is release")
+  check(not did(ran, "prove") and not did(ran, "request"), "and nothing is proved or asked for it")
+end
+do
+  local F, ran = world({
+    { "queue.mjs' status --json", 0, json.encode({ { id = 7, sha = SHA, branch = "change/x" } }) },
+    { "queue.mjs' show 7", 0, json.encode({ transitions = { { state = "queued", at = "t0" }, { state = "merging", at = "t1" } } }) } })
+  local a = door.land(F, { branch = "change/x" })
+  shaped(a, "land/in the lane")
+  check(a.state == "in the lane" and a.code == 0, "a commit the lane holds is in the lane: " .. a.state)
+  check(has(table.concat(a.facts, "\n"), "#7") and has(table.concat(a.facts, "\n"), "merging"), "with its number and its state")
+  check(not did(ran, "prove") and not did(ran, "lane-owner.mjs' request"), "and it is neither proved nor asked for a second time")
+  check(a.next == "wa factory land change/x", "the next command reads it again")
+end
+do
+  local review = {
+    { "queue.mjs' status --json", 0, json.encode({ { id = 8, sha = SHA } }) },
+    { "queue.mjs' show 8", 0, json.encode({ transitions = { { state = "needs_review", at = "t1", evidence = "scripts/upgrade.sh (the installer)" } } }) },
+    { "queue.mjs' approve", 0, "approved #8" } }
+  local F, ran = world(review)
+  local a = door.land(F, { branch = "change/x" })
+  shaped(a, "land/waits for review")
+  check(a.state == "waits for review" and a.next == "wa factory land change/x --approve", "a reviewed path waits, and the next command is the approval")
+  check(has(table.concat(a.facts, "\n"), "scripts/upgrade.sh"), "with why it waits")
+  check(not did(ran, "approve"), "and nothing is approved that was not asked for")
+  F, ran = world(review)
+  a = door.land(F, { branch = "change/x", approve = true })
+  shaped(a, "land/approved")
+  check(a.state == "approved" and did(ran, "queue.mjs' approve 'change/x' " .. SHA), "--approve approves exactly this branch and commit")
+end
+do
+  local green = { ["/data/factory/proofs-1000.json"] = json.encode({ { sha = MAIN, verdict = "red" }, { sha = SHA, verdict = "green", seconds = 456 } }) }
+  local F, ran = world({ { "lane-owner.mjs' request", 0, "queued #9: change/x@aaaaaaaaaaaa for owner sess-1 (green proof 456s, 12 lines)" } }, green)
+  local a = door.land(F, { branch = "change/x" })
+  shaped(a, "land/requested")
+  check(a.state == "requested" and a.code == 0, "a green proof of this commit is asked of the lane: " .. a.state)
+  check(did(ran, "request --branch 'change/x' --session 'sess-1'"), "with the session the lane read, never one typed")
+  check(not did(ran, "prove --branch"), "and a proved commit is not proved again")
+  F, ran = world({ { "lane-owner.mjs' request", 0, "queued #9: change/x - WAITS FOR REVIEW: 900 lines" } }, green)
+  a = door.land(F, { branch = "change/x" })
+  check(a.state == "waits for review" and has(a.next, "--approve"), "a request the lane holds for review says so at once")
+  F, ran = world({ { "lane-owner.mjs' request", 3, "", "lane-owner: refused: the request names owner sess-1, the lane is leased to sess-9. Nothing was queued." } }, green)
+  a = door.land(F, { branch = "change/x" })
+  shaped(a, "land/refused")
+  check(a.state == "refused by the lane" and a.code == 1, "a refusal of the lane is the door's answer, exit 1")
+  check(has(table.concat(a.facts, "\n"), "leased to sess-9"), "with the lane's own words")
+  F, ran = world({ { "lane-owner.mjs' whoami", 0, json.encode({ session_why = "no operations supervisor is above this process" }) } }, green)
+  a = door.land(F, { branch = "change/x" })
+  shaped(a, "land/session unknown")
+  check(a.state == "session unknown" and a.code == 1 and not did(ran, "lane-owner.mjs' request"), "with no session nothing is asked of the lane")
+  check(has(a.next, "--session"), "and the next command names the flag")
+end
+do
+  local red = { ["/data/factory/proofs-1000.json"] = json.encode({ { sha = SHA, verdict = "red", seconds = 300, red = { { name = "scripts/test-x.lua" } } } }) }
+  local F, ran = world({}, red)
+  local a = door.land(F, { branch = "change/x" })
+  shaped(a, "land/red")
+  check(a.state == "proof red" and a.code == 1, "a red proof is the answer, exit 1")
+  check(has(table.concat(a.facts, "\n"), "scripts/test-x.lua"), "with the rows that are red")
+  check(not did(ran, "setsid") and not did(ran, "lane-owner.mjs' request"), "and a red commit is neither proved again by itself nor asked of the lane")
+  F, ran = world({}, red)
+  a = door.land(F, { branch = "change/x", again = true })
+  check(a.state == "proving" and did(ran, "setsid"), "--again proves it once more")
+end
+do
+  local running = { ["/data/factory/prove-aaaaaaaaaaaa.pid"] = "4242 900\n" }
+  local F, ran = world({ { "kill -0 4242", 0 }, { "tail -n 1", 0, "row 12 of 84" } }, running)
+  local a = door.land(F, { branch = "change/x" })
+  shaped(a, "land/proving")
+  check(a.state == "proving" and a.code == 0, "a proof that runs is proving")
+  check(has(table.concat(a.facts, "\n"), "for 100 s") and has(table.concat(a.facts, "\n"), "row 12 of 84"), "with how long and its last line")
+  check(not did(ran, "setsid"), "and a second proof is not started beside it")
+  F, ran = world({}, running)
+  a = door.land(F, { branch = "change/x" })
+  shaped(a, "land/no verdict")
+  check(a.state == "proof ended without a verdict" and a.code == 1 and not did(ran, "setsid"), "a proof that died is said, and not silently restarted")
+  check(a.next == "wa factory land change/x --again", "the next command restarts it on purpose")
+end
+do
+  -- THE TIP MOVED UNDER A RUNNING PROOF (07/12): the prover merged origin/main into the branch, so the commit the door
+  -- reads now (aaaa...) has no pid file of its own - the proof began at bbbb... The branch's record says it is running.
+  local moved = { ["/data/factory/prove-branch-change-x.pid"] = "4343 940 bbbbbbbbbbbb /data/factory/prove-bbbbbbbbbbbb.log\n" }
+  local F, ran = world({ { "kill -0 4343", 0 }, { "tail -n 1", 0, "row 3 of 84" } }, moved)
+  local a = door.land(F, { branch = "change/x" })
+  shaped(a, "land/proving, tip moved")
+  check(a.state == "proving" and a.code == 0, "a proof running for the BRANCH is proving, whatever the tip is now: " .. a.state)
+  check(not did(ran, "setsid"), "and a second proof of the same branch is NOT started beside it")
+  local said = table.concat(a.facts, "\n")
+  check(has(said, "for 60 s") and has(said, "bbbbbbbbbbbb") and has(said, "aaaaaaaaaaaa") and has(said, "row 3 of 84"),
+    "with how long, the tip it began at, the tip now and its last line")
+  check(did(ran, "tail -n 1 '/data/factory/prove-bbbbbbbbbbbb.log'"), "read from the log of the proof that IS running")
+  -- A branch record whose prover is gone decides nothing: the commit is unproved and is proved.
+  F, ran = world({}, moved)
+  a = door.land(F, { branch = "change/x" })
+  check(a.state == "proving" and did(ran, "setsid"), "a dead prover's branch record does not hold a new proof back: " .. a.state)
+  -- --again is a proof on purpose, beside whatever runs.
+  F, ran = world({ { "kill -0 4343", 0 } }, moved)
+  a = door.land(F, { branch = "change/x", again = true })
+  check(a.state == "proving" and did(ran, "setsid"), "--again still starts one on purpose")
+end
+do
+  local F, ran = world({ { "list-units 'wa-release-cut-", 0, "wa-release-cut-1796652347.service" } })
+  local a = door.land(F, { branch = "change/x" })
+  shaped(a, "land/cut running")
+  check(a.state == "waiting for the release cut" and not did(ran, "setsid"), "no proof is started while a release cut builds")
+end
+do
+  local F, ran = world({})
+  local a = door.land(F, { branch = "change/x" })
+  shaped(a, "land/start")
+  check(a.state == "proving" and a.code == 0, "an unproved commit is proved: " .. a.state)
+  local started = did(ran, "setsid -f")
+  check(started and has(started, "landing-queue.mjs") and has(started, "prove --branch") and has(started, "/wt") and has(started, "sess-1"),
+    "detached, in the branch's own worktree, owned by the asking session")
+  check(has(started, "/data/factory/prove-aaaaaaaaaaaa.log"), "with its own log")
+  check(has(started, "/data/factory/prove-branch-change-x.pid") and has(started, " aaaaaaaaaaaa /data/factory/prove-aaaaaaaaaaaa.log"),
+    "and it leaves the BRANCH's own record: pid, start, the tip it began at and that log")
+  F, ran = world({ { "lane-owner.mjs' whoami", 0, json.encode({ session_why = "operation op-1 names no session" }) } })
+  a = door.land(F, { branch = "change/x" })
+  shaped(a, "land/start, session unknown")
+  check(a.state == "session unknown" and a.code == 1 and not did(ran, "setsid"), "a proof nobody owns is not started (prove refuses it: owner_required)")
+  F, ran = world({ { "worktree list --porcelain", 0, "" } })
+  a = door.land(F, { branch = "change/x" })
+  check(a.state == "no worktree" and a.code == 1 and not did(ran, "setsid"), "a branch no worktree holds is not proved")
+  F, ran = world({ { "status --porcelain", 0, "3" } })
+  a = door.land(F, { branch = "change/x" })
+  check(has(table.concat(a.facts, "\n"), "3 uncommitted file(s)"), "uncommitted work is named: it is not part of what lands")
+end
+do
+  local F = world({})
+  local a = door.land(F, { branch = "change/none" })
+  shaped(a, "land/no branch")
+  check(a.state == "no such branch" and a.code == 1, "a branch that does not exist is refused by name")
+  a = door.land(F, {})
+  check(a.code == 2 and a.state == "usage", "no branch is a usage answer, exit 2")
+end
+
+-- ---------------------------------------------------------------------------------------------------- release
+local CUT = { ["ls:/data/land"] = { "release-1", "release-2", "other" } }
+local function with(journal, extra)
+  local files = { ["ls:/data/land"] = CUT["ls:/data/land"], ["/data/land/release-2/journal.json"] = json.encode(journal) }
+  for key, value in pairs(extra or {}) do files[key] = value end
+  return files
+end
+do
+  -- The door asks the factory's seam (F.health_record), so `wa factory release` and `wa release cut` cannot disagree
+  -- about one commit's verdict (07/12: they did, and a cut was refused for a commit the record judged green).
+  local asked = 0
+  local F = world({}, { ["/health.json"] = json.encode({ sha = MAIN, verdict = "red", at = "t", failed = { { name = "scripts/test-x.lua" } }, log = "/l" }) })
+  local real = F.health_record
+  F.health_record = function() asked = asked + 1; return real() end
+  local a = door.release(F, {})
+  shaped(a, "release/red through the seam")
+  check(a.state == "main is red", "a red record is the door's answer: " .. a.state)
+  check(asked > 0, "and the door read it through the factory's health_record seam")
+end
+do
+  local F, ran = world({ { "wa_deploy_proven", 0 } }, with({ base = MAIN, run = "release-2", publish = { state = "published", tag = "node-bbbbbbbbbbbb" } }))
+  local a = door.release(F, {})
+  shaped(a, "release/released")
+  check(a.state == "released" and a.next == "wa factory deploy", "a commit a release installs is released, and the next door is deploy")
+  check(has(table.concat(a.facts, "\n"), "node-bbbbbbbbbbbb"), "with its tag")
+  check(not did(ran, "wa release cut") and not did(ran, "factory-health.sh"), "and nothing is cut or judged again")
+end
+do
+  local F, ran = world({ { "list-units 'wa-release-cut-", 0, "wa-release-cut-9.service" }, { "grep '^land:'", 0, "land: artifacts: building" } })
+  local a = door.release(F, {})
+  shaped(a, "release/cutting")
+  check(a.state == "cutting" and has(table.concat(a.facts, "\n"), "land: artifacts: building"), "a cut that runs is cutting, with its last step")
+  check(not did(ran, "wa release cut"), "and a second cut is not started beside it")
+end
+do
+  local F, ran = world({}, with({ base = MAIN, run = "release-2", publish = { state = "published", tag = "node-b" } }))
+  local a = door.release(F, {})
+  shaped(a, "release/published")
+  check(a.state == "published, not yet installable" and not did(ran, "wa release cut"), "a published cut whose assets do not answer yet is not cut again")
+end
+do
+  local stopped = with({ base = MAIN, run = "release-2", result = "stopped", stopped_at = "artifacts", stop_detail = "couldn't create a temp dir" })
+  local F, ran = world({}, stopped)
+  local a = door.release(F, {})
+  shaped(a, "release/stopped")
+  check(a.state == "cut stopped" and a.code == 1 and a.next == "wa factory release --resume", "a stopped cut is said with its step, and resuming is the next command")
+  check(has(table.concat(a.facts, "\n"), "couldn't create a temp dir") and not did(ran, "wa release cut"), "with the detail, and nothing resumed unasked")
+  F, ran = world({}, stopped)
+  a = door.release(F, { resume = true })
+  check(a.state == "cut resumed" and did(ran, "wa release cut --run 'release-2' --resume"), "--resume continues that cut")
+end
+do
+  local green = { ["/health.json"] = json.encode({ sha = MAIN, verdict = "green", at = "2026-12-07T14:02:25Z" }) }
+  local F, ran = world({ { "wa release cut --commit", 0, "release: queued in wa-release-cut-5: it builds\nrelease: follow it with x" } }, green)
+  local a = door.release(F, {})
+  shaped(a, "release/cut started")
+  check(a.state == "cut started" and did(ran, "wa release cut --commit " .. MAIN), "a commit health judged green is cut, by the one release path")
+  F, ran = world({ { "wa release cut --commit", 1, "release: refused(release_commit_not_judged): no verdict\nrelease: next: wa factory health" } }, green)
+  a = door.release(F, {})
+  shaped(a, "release/cut refused")
+  check(a.state == "cut refused" and a.code == 1 and has(table.concat(a.facts, "\n"), "release_commit_not_judged"), "a refusal of the cut is carried in its own words")
+end
+do
+  local F, ran = world({}, { ["/health.json"] = json.encode({ sha = MAIN, verdict = "red", at = "t", failed = { { name = "scripts/test-y.lua" } }, log = "/l" }) })
+  local a = door.release(F, {})
+  shaped(a, "release/red")
+  check(a.state == "main is red" and a.code == 1 and not did(ran, "wa release cut"), "a red main is not cut")
+  check(has(table.concat(a.facts, "\n"), "scripts/test-y.lua"), "and the red rows are named")
+end
+do
+  local old = { ["/health.json"] = json.encode({ sha = SHA, verdict = "green", at = "t" }), ["/repo/.git/wa-factory/health.pid"] = "77\n" }
+  local F, ran = world({ { "kill -0 -- -77", 0 } }, old)
+  local a = door.release(F, {})
+  shaped(a, "release/judging")
+  check(a.state == "health is judging" and not did(ran, "factory-health.sh") and not did(ran, "wa release cut"), "a commit health is judging is neither cut nor judged twice")
+  F, ran = world({}, old)
+  a = door.release(F, {})
+  shaped(a, "release/health started")
+  check(a.state == "health started" and did(ran, "factory-health.sh") and not did(ran, "wa release cut"), "a commit nobody judges gets a health run, never a cut")
+end
+do
+  local F, ran = world({ { "rev-parse --verify -q 'deadbeef^{commit}'", 0, SHA } })
+  local a = door.release(F, { commit = "deadbeef" })
+  shaped(a, "release/not on main")
+  check(a.state == "not on main" and a.code == 1 and not did(ran, "wa release cut"), "a commit that is not on main is not released")
+end
+
+-- ----------------------------------------------------------------------------------------------------- deploy
+do
+  INSTALLED = MAIN:sub(1, 9)
+  local F, ran = world({})
+  local a = door.deploy(F, {})
+  shaped(a, "deploy/installed")
+  check(a.state == "installed" and a.code == 0 and a.next:find("^none %- ") ~= nil, "a node that runs the target and verifies is done: " .. a.next)
+  check(not did(ran, "request deploy"), "and nothing is requested")
+  F, ran = world({ { "verify-deployed.sh", 1, "verify-deployed: FAIL (1 of 17)" } })
+  a = door.deploy(F, {})
+  check(a.state == "installed, not verified" and a.code == 1, "an install that does not verify is not called installed")
+  INSTALLED = ("c"):rep(40)
+end
+do
+  local held = "  node:      up    port 8799  pid 1 (wa serve)\n    waiting  deploy  target commit " .. MAIN
+    .. "  queued 2026-12-07T14:14:26Z (2m ago)  held: node busy; next: end the turn (no further tool calls) so the node goes idle\n"
+    .. "  busy:      1 holder(s) of the node\n    busy     session 2e30f771  child completion 3m  working\n"
+  local F, ran = world({ { "wa-sentinel' status", 0, held } })
+  local a = door.deploy(F, {})
+  shaped(a, "deploy/queued")
+  check(a.state == "queued" and a.code == 0 and not did(ran, "request deploy"), "a request the sentinel holds is not asked a second time")
+  local facts = table.concat(a.facts, "\n")
+  check(has(facts, "held: node busy") and has(facts, "session 2e30f771"), "it says what holds it and who")
+end
+do
+  local F, ran = world({ { "list-units 'wa-deploy-", 0, "wa-deploy-1796653292-2701010.service" } })
+  local a = door.deploy(F, {})
+  shaped(a, "deploy/installing")
+  check(a.state == "installing" and not did(ran, "request deploy"), "an install that runs is not asked again")
+end
+do
+  local last = "--- deploy unit wa-deploy-1 at 1 script /repo/.git/wa-factory/proven-pins/bbbbbbbbbbbb/scripts/deploy.sh reason x ---\n"
+    .. "deploy: refused(parts_other_commit: binary 45738c11c60d, parts bbbbbbbbbbbb): that commit's tree"
+  local F, ran = world({ { "--- deploy unit wa-deploy-", 0, last }, { "wa_deploy_proven", 0 } })
+  local a = door.deploy(F, {})
+  shaped(a, "deploy/refused")
+  check(a.state == "refused" and a.code == 1 and not did(ran, "request deploy"), "a commit the last installer refused is not asked again as it stands")
+  check(has(table.concat(a.facts, "\n"), "parts_other_commit"), "and the refusal is in the answer, not in a log nobody reads")
+  F, ran = world({ { "--- deploy unit wa-deploy-", 0, last }, { "wa_deploy_proven", 0 } })
+  a = door.deploy(F, { again = true })
+  check(a.state == "requested" and did(ran, "request deploy"), "--again asks once more, on purpose")
+end
+do
+  local F, ran = world({ { "wa_deploy_proven", 0 } })
+  local a = door.deploy(F, {})
+  shaped(a, "deploy/requested")
+  check(a.state == "requested" and a.code == 0, "a released commit this node does not run is asked of the sentinel: " .. a.state)
+  local asked = did(ran, "request deploy") or ""
+  check(has(asked, "--if-no-pending") and has(asked, "--expected-sha " .. MAIN), "once, for the exact commit")
+  check(has(asked, "--owner 'master'") and has(asked, "--session 'sess-1'"), "with the owner the node proved for the session that asks")
+  check(a.next == "wa factory deploy", "and the next command reads the outcome")
+  -- THE GUARD IS READ BEFORE THE REQUEST, NOT AFTER: a reservation from an earlier install shuts the protocol path,
+  -- and the refusal of a request is written a second later, where a door that only asks cannot see it.
+  F, ran = world({ { "wa_deploy_proven", 0 },
+    { "protocol retirement-status", 0, json.encode({ released = false, id = "1796653290903573511", phase = "admitted" }) },
+    { "request deploy --if-no-pending --session", 0, "  requested deploy: /data/sentinel/requests/7-7-7.json" } })
+  local a3 = door.deploy(F, {})
+  shaped(a3, "deploy/guard read first")
+  check(a3.state == "requested" and a3.code == 0, "an open reservation does not stop the door: " .. a3.state)
+  check(has(table.concat(a3.facts, "\n"), "1796653290903573511"), "it names the reservation that shut the protocol path")
+  check(not did(ran, "--expected-sha"), "and it never writes a protocol request that can only fail")
+  check(did(ran, "request deploy --if-no-pending --session"), "it asks the tree path instead")
+  -- And a settled reservation leaves the protocol path open.
+  F, ran = world({ { "wa_deploy_proven", 0 },
+    { "protocol retirement-status", 0, json.encode({ released = true, id = "x", phase = "verified" }) } })
+  a3 = door.deploy(F, {})
+  check(did(ran, "--expected-sha"), "a released reservation: the protocol path is asked, by its exact source")
+  a3 = nil
+  -- THE PROTOCOL PATH SHUT BY AN EARLIER RESERVATION: the door takes the tree path and says whose refusal sent it.
+  F, ran = world({ { "wa_deploy_proven", 0 },
+    { "request deploy --if-no-pending --expected-sha", 1, "", "  the sentinel refused it: prior_protocol_effect_unsettled:\"1796653290903573511-1124956-00000000000000000000\"; reconcile, never replay" },
+    { "request deploy --if-no-pending --session", 0, "  requested deploy: /data/sentinel/requests/9-9-9.json" } })
+  a = door.deploy(F, {})
+  shaped(a, "deploy/tree path after the guard")
+  check(a.state == "requested" and a.code == 0, "a reservation from an earlier install does not stop the door: " .. a.state)
+  local facts2 = table.concat(a.facts, "\n")
+  check(has(facts2, "prior_protocol_effect_unsettled") or has(facts2, "1796653290903573511"), "it names the reservation that shut it")
+  check(has(facts2, "tree path"), "and says which path it took instead")
+  check(did(ran, "request deploy --if-no-pending --session"), "the tree request carries no expected sha")
+  -- AND A COMMIT NO RELEASE INSTALLS IS NOT A DEAD END EITHER: the tree path builds it.
+  local F2, ran2 = world({})
+  local a2 = door.deploy(F2, {})
+  shaped(a2, "deploy/not released, tree path")
+  check(a2.state == "requested" and did(ran2, "request deploy --if-no-pending --session"), "no release: the tree path is asked, which builds it")
+  check(has(table.concat(a2.facts, "\n"), "no release installs"), "and it says the protocol path would have refused it")
+  F, ran = world({ { "wa_deploy_proven", 0 }, { "/session/owner", 0, "" } })
+  a = door.deploy(F, {})
+  shaped(a, "deploy/owner unknown")
+  check(a.state == "owner unknown" and a.code == 1 and not did(ran, "request deploy"), "an owner the node did not prove is never guessed")
+  F, ran = world({ { "wa_deploy_proven", 0 }, { "lane-owner.mjs' whoami", 0, json.encode({ session_why = "unknown" }) } })
+  a = door.deploy(F, {})
+  check(a.state == "session unknown" and a.code == 1 and not did(ran, "request deploy"), "and neither is the session")
+  F, ran = world({ { "wa_deploy_proven", 0 }, { "wa-sentinel' request deploy", 1, "", "owner_mismatch: no request was written" } })
+  a = door.deploy(F, {})
+  shaped(a, "deploy/request refused")
+  check(a.state == "request refused" and a.code == 1 and has(table.concat(a.facts, "\n"), "owner_mismatch"), "a refusal at the sentinel's door is carried in its words")
+end
+
+-- ------------------------------------------------------------------------------------------------------- next
+do
+  INSTALLED = MAIN
+  local a = door.next((world({})))
+  shaped(a, "next/up to date")
+  check(a.state == "up to date" and a.next:find("^none %- ") ~= nil, "a node on main has nothing due")
+  INSTALLED = ("c"):rep(40)
+  a = door.next((world({ { "wa_deploy_proven", 0 } })))
+  shaped(a, "next/deploy")
+  check(a.next == "wa factory deploy", "a release of main that is not installed: deploy is due")
+  a = door.next((world({})))
+  shaped(a, "next/release")
+  check(a.next == "wa factory release", "a main no release installs: release is due")
+end
+
+-- ------------------------------------------------------------------------------------------------- arguments
+do
+  local opts, why = door.parse("land", { "factory", "land", "change/x", "--approve", "--session", "s-1" })
+  check(opts and opts.branch == "change/x" and opts.approve == true and opts.session == "s-1", "land reads its branch and its flags")
+  opts, why = door.parse("land", { "factory", "land", "change/x", "--nope" })
+  check(opts == nil and has(why, "--nope"), "an argument a door does not declare is refused by name")
+  opts, why = door.parse("land", { "factory", "land", "a", "b" })
+  check(opts == nil and has(why, "b"), "and so is a second branch")
+  opts, why = door.parse("deploy", { "factory", "deploy", "--commit" })
+  check(opts == nil and has(why, "needs a value"), "a flag with no value is said")
+  opts, why = door.parse("release", { "factory", "release", "change/x" })
+  check(opts == nil, "release takes no branch")
+  opts = door.parse("next", { "factory", "next" })
+  check(type(opts) == "table", "next takes nothing")
+end
+
+if failed > 0 then
+  print("factory door: " .. failed .. " of " .. checks .. " checks FAILED")
+  os.exit(1)
+end
+print("factory door ok (" .. checks .. " checks)")

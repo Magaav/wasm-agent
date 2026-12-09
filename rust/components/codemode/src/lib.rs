@@ -501,9 +501,9 @@ mod tests {
                 execution: Execution { status: "not_blocked".into(), ..Execution::default() },
             },
             Fact {
-                name: "subagent".into(),
-                description: "Delegate".into(),
-                schema: json!({"type":"function","function":{"name":"subagent","parameters":{}}}),
+                name: "node_update".into(),
+                description: "Update a node".into(),
+                schema: json!({"type":"function","function":{"name":"node_update","parameters":{}}}),
                 execution: Execution { status: "not_blocked".into(), ..Execution::default() },
             },
         ])
@@ -511,23 +511,23 @@ mod tests {
         let tools: Value = serde_json::from_str(&tools_json(&catalogue)).unwrap();
         // Every name the model can see outside is a member inside (11/11), exactly as the native loop's
         // guest has it, and in the node's order: `read` first because the node sent it first, the fenced
-        // `subagent` second. A fenced tool answers with its route when it is CALLED, so reading it is not
+        // `node_update` second. A fenced tool answers with its route when it is CALLED, so reading it is not
         // a TypeError that reads as "does not exist". The two guests diverged on both facts - the member
         // and its place - and the parity suite compared them field for field.
         assert_eq!(tools.as_array().unwrap().len(), 2, "every catalogue name is in the guest's tool list, once: {tools}");
-        assert_eq!(tools[1]["name"], "subagent");
-        assert_eq!(tools[1]["jsName"], "subagent");
+        assert_eq!(tools[1]["name"], "node_update");
+        assert_eq!(tools[1]["jsName"], "node_update");
         // The descriptor is the native loop's ABI: the tool's own name AND the js identifier the guest
         // proxy exposes. Sending the js name as `name` and no `jsName` made the guest compare `undefined`,
         // so one script failed differently here than natively (caught by the parity suite).
         assert_eq!(tools[0]["name"], "read");
         assert_eq!(tools[0]["jsName"], "read");
         assert_eq!(tools[0]["description"], "Read a file");
-        assert_eq!(tools[1]["name"], "subagent");
-        assert_eq!(tools[1]["jsName"], "subagent");
-        assert_eq!(tools[1]["description"], "Delegate");
-        assert_eq!(catalogue.fenced("subagent").map(|tool| tool.route.clone()),
-            Some("Direct call only: delegation spends model calls and creates a child session: one reviewable call, never a step inside a script. End the script, then call subagent as an ordinary tool.".to_string()),
+        assert_eq!(tools[1]["name"], "node_update");
+        assert_eq!(tools[1]["jsName"], "node_update");
+        assert_eq!(tools[1]["description"], "Update a node");
+        assert_eq!(catalogue.fenced("node_update").map(|tool| tool.route.clone()),
+            Some("Direct call only: it updates and restarts a node: a deployment, not a script step. End the script, then call node_update as an ordinary tool.".to_string()),
             "the fenced entry keeps the sentence that says where it runs, verbatim from lua/core/codemode.lua");
         let globals: Value = serde_json::from_str(&globals_json()).unwrap();
         assert_eq!(globals.as_array().unwrap().len(), 10, "the native loop's ten globals, name for name");

@@ -43,6 +43,22 @@ Two invariants hold the whole thing up:
    changes the tree, so the branch's receipt never covers the merge. Re-gate the merged
    tree, then push.
 
+## The four doors (07/12)
+
+One surface takes a change from a branch to the node that runs it. Each door reads where its stage stands, does the
+one step that is due by calling the owner that already does it, and answers in one shape whose last line is the one
+next command. None of them waits, and asking again starts nothing twice.
+
+| door | what it does | the owner it calls |
+| --- | --- | --- |
+| `wa factory land <branch>` | proves the branch, asks the land lane for it, approves a reviewed path when told to, reads back the landing | `landing-queue.mjs prove`, `lane-owner.mjs request`, `queue.mjs approve` |
+| `wa factory release` | reads factory health's verdict and cuts a release of a commit it judged green | `wa release cut` |
+| `wa factory deploy` | installs the release on this node, through the protocol path when a release installs the commit and through the tree path when a guard shuts that one | the sentinel's `request deploy` |
+| `wa factory next` | the one command that is due, and why; it changes nothing | - |
+
+An answer is a state, the facts it read, and one `next:` line addressed to whoever ran the door - never an order about
+turns, and never an errand for a person. `next: none - <fact>` is how a door says its stage is done.
+
 ## Batch ledger (first batch, 2026-09-29)
 
 | concern | branch tip | state | evidence carried |

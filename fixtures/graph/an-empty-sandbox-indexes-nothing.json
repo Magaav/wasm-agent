@@ -1,0 +1,14 @@
+{
+  "name": "an empty sandbox indexes nothing",
+  "tool": "index",
+  "arguments": {},
+  "sandbox": {
+    "into": "/graph/root",
+    "files": {}
+  },
+  "expect": {
+    "ok": true,
+    "edges": 0
+  },
+  "why": "the control: the same call with nothing seeded answers zero edges. Without this fixture the seeded one would only prove that index runs, not that it read what the fixture gave it."
+}

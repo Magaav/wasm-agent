@@ -304,6 +304,17 @@ gate_run node scripts/test-seam-inventory.mjs
 # ONE QUESTION, ONE OWNER (ARCHITECTURE.md law 17, Victor 27/11): a second answer to a question the seam inventory already
 # gives an owner fails by name. It derives the waits from the tree, so a new private timeout cannot be added quietly.
 gate_run node scripts/test-one-question-one-owner.mjs
+# The module map: every tracked path belongs to exactly one module (factory/module-map.md). An unowned path is
+# refused by name, which is what makes a missing module visible before it becomes a hole in every selection.
+gate_run node scripts/test-module-map.mjs
+# The engine plan beside the old selection - ADVISORY: it records what each would do and decides nothing (phase 3).
+gate_run node scripts/test-engine-plan.mjs
+gate_run node scripts/test-engine-select.mjs
+gate_run node scripts/test-engine-stack.mjs
+gate_run node scripts/test-queue-stale.mjs
+# The proof engine's own judges: a break inside a module moves only that module, a break of its interface moves
+# it and its direct dependents, a comment is not an interface, and asking twice costs nothing (08/12).
+gate_run cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-engine
 gate_run node scripts/test-deploy-pin-prune.mjs
 run_proof_fixture producer 16 node scripts/test-producer-admission.mjs
 gate_run node scripts/test-full-gate-proof.mjs
@@ -1511,6 +1522,8 @@ WA_SCRIPT="$DB.evidence.lua" "$BIN" --db "$DB" | grep "tool evidence ok"
 rm -f "$DB.evidence.lua"
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-worker-integrate-refusals.lua" "$BIN" --db "$DB.integration-refusals" | grep 'worker integrate refusals ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-orchestration-mode.lua" "$BIN" --db "$DB.orchestration-mode" | grep 'orchestration mode ok'
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-subagent-in-script.lua" "$BIN" --db "$DB.subagent-in-script" | grep 'subagent in script ok'
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-orchestration-screen.lua" "$BIN" --db "$DB.orchestration-screen" | grep 'orchestration screen ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-observability.lua" "$BIN" --db "$DB.observability" | grep 'observability ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-remote-call-shape.lua" "$BIN" --db "$DB.remote-call-shape" | grep 'remote call shape ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-remote-refusals.lua" "$BIN" --db "$DB.remote-refusals" | grep 'remote refusals ok'

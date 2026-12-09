@@ -103,6 +103,7 @@ local pending_native = dofile('lua/core/codemode_pending.lua')
 -- The code-mode module, loaded ONCE. `fence_wraps` asks it on every dispatch, and asking it with `dofile`
 -- re-executed the whole module per tool call (cost, and module-level state reset each time). Review, 28/11.
 local codemode_lib = dofile('lua/core/codemode.lua')
+local tool_policy = dofile('lua/core/tool_policy.lua')
 local PEER_FIELD_SUPPORT = { bash = { 'stdin' }, operation = { 'stdin' }, grep = { 'context' } }
 local REMOTE_EXAMPLE = '{"node":"<name>","capability":"bash","command":"ls -la"}'
 
@@ -477,6 +478,8 @@ M.shared = {
   -- names this schema declares are not the whole set the tool takes - the target's are. Closing it would
   -- refuse the normalization that answers the weaker models this tool was built for (25/11).
   schema('tool_call','Call any permitted tool by `name` with `arguments`. checked=true validates the arguments against its schema first. `calls` runs 1-8 known independent pure reads in one call (serially); `cursor` pages a large batch result.',{name={type='string'},arguments={type='object'},checked={type='boolean'},calls={type='array',minItems=1,maxItems=8,items={type='object',properties={name={type='string'},arguments={type='object'}},required={'name','arguments'}}},cursor={type='string'}}, nil, { additionalProperties = true }),
+  -- Its script policy - callable inside a top-level script up to the session's slots, then the script's own
+  -- effects end; refused to workers by name - is the `subagent` row of lua/core/tool_policy.lua.
   schema("subagent", "Start and supervise a child agent on a bounded task, with its own context, transcript and a restricted tool profile (`profiles` lists approved ones; a profile only narrows your tools). `start` returns a receipt, not a result: collect with `await` (one bounded wait) or `status`/`result`, stop with `cancel`. Reuse the exact recorded subagent/dispatch or native attempt ID for `status`: one direct lookup, not `list` rediscovery. Never guess or strip a `child:` session name into an ID; if the ID is missing, use `lookup_session` with its `conversation_id`. A placed task in state `unknown` may or may not have arrived: only `reconcile` may retry or cancel it. `session` reads the child's conversation; `message` queues its next turn. `message`, `steer` and `steer_session` require a non-empty `idempotency_key`; reuse it only for the same request.", {
     action = { type = "string", enum = { "start", "status", "list", "lookup_session", "result", "await", "cancel", "reconcile", "profiles", "message", "steer", "steer_session", "steering_status", "session", "events", "fleet" } },
     text = { type = "string", description = "message: queue a follow-up; steer: amend active child; steer_session: amend active main session. Steering fences calls not yet admitted, never undoes in-flight effects." },
@@ -579,6 +582,7 @@ M.admin = {
     limit = { type = "integer", minimum = 1, maximum = 2000 } }, { "path" }),
   schema("write", "Create or overwrite a text file. In a required session workspace, writes are limited to the worktree and its session scratch root; a refusal lists both in allowed_writes. node=<peer> answers from that peer, and the result names the node the bytes landed on.", {
     path = { type = "string" }, content = { type = "string" },
+    truncate = { type = "boolean", description = "Say that dropping bytes this session never read is intended. A body that is a page of the file it overwrites (or that page with your own changes inside it) is refused by name - write_of_partial_read_page - unless this is true." },
     node = { type = "string", description = "Peer name or node_id (from nodes): that node's file instead of this one's." } }, { "path", "content" }),
   schema("edit", "Replace text in one file, using exactly one form. `edits` (old_text/new_text) quotes bytes that must occur exactly once; a miss returns the nearest region. An anchor that lies outside every byte range this session read from that file is refused by name (`edit_anchor_outside_read_page`): read the page that holds it. `range_edits` copies a read `selection` unchanged with replacement_lines (optional start_line/end_line inside its edit_lines), for text you cannot quote; shell output does not provide an edit receipt. All ranges apply atomically; check the echo of what each replaced. node=<peer> answers from that peer.", {
     path = { type = "string" },
@@ -1866,6 +1870,10 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
   -- as in the schema list it was offered: a model can ask for a tool it was not
   -- offered, and a schema filter that is not re-checked is not a boundary.
   if ctx.subagent then
+    -- A tool the policy fact withholds from this role is refused by name with the fact's own reason, before
+    -- the profile check could answer only `capability_not_in_profile` (lua/core/tool_policy.lua).
+    local withheld = tool_policy.fence(name, ctx)
+    if withheld then return { error = "not_granted_to_workers: " .. withheld, tool = tostring(name), effect = "none" } end
     local allowed = ctx.subagent.allowed or {}
     if not allowed[name] then return { error = "capability_not_in_profile:" .. tostring(name) } end
     if name == "subagent" then return { error = "subagent_recursion_forbidden" } end
@@ -2749,7 +2757,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     end
     -- What this session was shown of the file gates a whole-file write as it gates an edit (23/11:
     -- a page written back over the file it was cut from destroyed 281 424 bytes and answered ok:true).
-    local partial = file_tools.write_page_problem(ctx and ctx.session_id, path, before, args.content or "")
+    local partial = file_tools.write_page_problem(ctx and ctx.session_id, path, before, args.content or "", args.truncate == true)
     if partial then return on_this_node(partial) end
     local verified
     local ok = host.write_file and host.write_file(path, args.content or "")

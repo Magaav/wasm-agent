@@ -38,8 +38,8 @@ const {CLI, WORK, ORIGIN, CANONICAL, SIDE, ENV, SESSION, OTHER, check, git, q, q
       const attempt = q(['land', '--branch', 'change/lane-probe', '--owner', SESSION], {env: {[marker]: 'x'}});
       check(`${marker} is a worker too`, attempt.status === 75 && attempt.stderr.includes(marker), attempt.stderr);
     }
-    const inTurn = q(['land', '--branch', 'change/lane-probe', '--owner', SESSION], {env: {WASM_AGENT_IN_TURN: '1', WASM_AGENT_PROVENANCE: 'child'}});
-    check('a subagent task (WASM_AGENT_PROVENANCE=child) is a worker too', inTurn.status === 75 && /WASM_AGENT_PROVENANCE=child/.test(inTurn.stderr), inTurn.stderr);
+    const inTurn = q(['land', '--branch', 'change/lane-probe', '--owner', SESSION], {env: {WASM_AGENT_IN_TURN: '1'}});
+    check('WASM_AGENT_IN_TURN=1 is a worker too', inTurn.status === 75 && /WASM_AGENT_IN_TURN=1/.test(inTurn.stderr), inTurn.stderr);
 
     // 10c. NO TOKEN, NO LAND - and the refusal says how the lane makes one.
     const tokenless = q(['land', '--branch', 'change/lane-probe', '--owner', SESSION],

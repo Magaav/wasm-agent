@@ -1,0 +1,18 @@
+{
+  "name": "graph indexes the tree its sandbox gives it",
+  "tool": "index",
+  "arguments": {},
+  "sandbox": {
+    "into": "/graph/root",
+    "files": {
+      "a.rs": "fn a() { b(); }\n",
+      "b.rs": "fn b() { a(); }\n"
+    }
+  },
+  "expect": {
+    "ok": true,
+    "edges": 2,
+    "db": "/graph/db/graph.db"
+  },
+  "why": "graph's tree and its db are compile-time mounts, so until a fixture could seed one there was nothing to index. Two seeded files that call each other are exactly two edges, and the answer names the db it wrote - so this pins that the sandbox tree was read AND that the index went to the mounted store."
+}

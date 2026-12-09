@@ -26,6 +26,8 @@ factory/
   units-baseline.txt   the units still on a hand copy today, one reason each
   release-tree.sh      make a tree ready to cut a release in: incoming remote, code-mode assets, git identity
                        (dry by default, --apply; the release preflight names it when one is missing - 04/12)
+  module-map.json      the partition: which module owns which path (scripts/check-module-map.mjs refuses an orphan)
+  module-map.md        what a module is here, what the map does not own, how one is added or removed
 ```
 
 ## How it works now, and what this directory is

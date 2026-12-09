@@ -1,7 +1,16 @@
 # Explicit orchestration mode
 
-`/orchestration` toggles one operator conversation between direct work (default
-off) and native worker routing. `/ochestration` is a spelling alias. The command
+`/orchestration` opens a screen (like `/login`) with this node's default and this
+conversation's setting; its rows queue `/orchestration node on|off`,
+`/orchestration limit <n>` and `/orchestration session on|off`, which can also be
+typed (`toggle` flips this session, the command's old behaviour). `/ochestration`
+is a spelling alias. Each node keeps its own default and starts with it ON and a
+limit of 1 running subagent per session (08/12); a new top-level `wa chat`
+session (and `/new`) takes the default as its own setting, while a resumed thread,
+a child, a peer's call or a session an internal caller starts keeps what it had.
+The limit is shared by a start inside a code-mode script and a direct start
+(`lua/core/tool_policy.lua`). Turning the mode on for a session that cannot reach
+`subagent` is refused by name (`orchestration_needs_subagent`). The command
 menu shows the last authoritative on/off state; unavailable state is unknown,
 never guessed off. Mode changes are deterministic, owner-checked and revisioned.
 Mode is not placement policy: no fleet policy, scheduler ceiling or job is enabled.

@@ -15,7 +15,8 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {grant, revoke, leaseActive, stopped, stop, clearStop, admit, greenProof, ownerOf, leasePath, auditPath, MAX_HOURS} from './lib/lane-lease.mjs';
-import {sessionContext, LANE_MARKERS, operatorVerdict} from './lib/lane-guard.mjs';
+import {sessionContext, LANE_MARKERS, operatorVerdict, callerSession, waSubcommand} from './lib/lane-guard.mjs';
+import {authority} from './lib/lane-lease.mjs';
 import {openJournal, submit, lastState, show, verdict} from './lib/queue/journal.mjs';
 import {runOnce} from './q-runner.mjs';
 import {loadPolicy, evaluate} from './lib/queue/policy.mjs';
@@ -36,8 +37,7 @@ const greenOf = (sha) => [{verdict: 'green', sha, seconds: 300}];
 
 // ---- 1. the guard is one rule, and it still refuses a session ------------------------------------------
 for (const marker of LANE_MARKERS) ok(sessionContext({env: {[marker]: 'x'}, ppidWalk: () => null}) !== null, `${marker} marks a session`);
-eq(sessionContext({env: {WASM_AGENT_IN_TURN: '1'}, ppidWalk: () => null}), null, 'a turn alone is not a worker: a top-level session runs in turns too (07/12)');
-ok(sessionContext({env: {WASM_AGENT_IN_TURN: '1', WASM_AGENT_PROVENANCE: 'child'}, ppidWalk: () => null}) !== null, 'WASM_AGENT_PROVENANCE=child - a subagent task - is a worker');
+ok(sessionContext({env: {WASM_AGENT_IN_TURN: '1'}, ppidWalk: () => null}) !== null, 'WASM_AGENT_IN_TURN=1 marks a session');
 ok(sessionContext({env: {}, ppidWalk: () => 'wa chat'}) !== null, 'a wa chat ancestor marks a session');
 eq(sessionContext({env: {}, ppidWalk: () => null}), null, 'a plain operator shell is not a session');
 const lq = fs.readFileSync(path.join(ROOT, 'scripts', 'landing-queue.mjs'), 'utf8');
@@ -66,8 +66,11 @@ ok(!/function sessionContext|function waAncestor|const LANE_MARKERS/.test(lq), '
   ok(verdictOf({WASM_AGENT_PROVENANCE: 'orchestrator'}, top).allowed, 'provenance orchestrator alone does not make a session spawned');
 
   for (const marker of LANE_MARKERS) ok(!verdictOf({[marker]: 'x'}, top).allowed, `${marker} makes it a spawned session, whatever is above it`);
-  ok(verdictOf({WASM_AGENT_IN_TURN: '1'}, top).allowed, 'WASM_AGENT_IN_TURN=1 alone is a top-level session in its own turn: allowed (07/12)');
-  ok(!verdictOf({WASM_AGENT_IN_TURN: '1', WASM_AGENT_PROVENANCE: 'child'}, top).allowed, 'the same turn stamped child is spawned');
+  // AMENDED 08/12 (Victor: 'top session should not need me for anything'): the turn marker says a turn is running,
+  // not who is asking - every tool call inside a session carries it. The lineage above decides.
+  const inTurnTyped = verdictOf({WASM_AGENT_IN_TURN: '1'}, top);
+  ok(inTurnTyped.allowed && inTurnTyped.who === 'top-level session' && inTurnTyped.in_turn === true,
+    `a top-level session's own turn may use the operator's verb, and is named a session (${inTurnTyped.why})`);
   const child = verdictOf({WASM_AGENT_PROVENANCE: 'child'}, top);
   ok(!child.allowed && /subagent/.test(child.why), `WASM_AGENT_PROVENANCE=child - a subagent task - is spawned (${child.why})`);
   const nested = verdictOf({}, () => [tool, sup, wa(40, ['wa', 'chat', '--once', 'do it']), tool, sup, wa(20), shell(), term]);
@@ -91,13 +94,20 @@ ok(!/function sessionContext|function waAncestor|const LANE_MARKERS/.test(lq), '
   ok(!/Environment="?\$PATH/.test(owner), 'and not the caller PATH: a unit that inherits one cannot say what it ran with');
 }
 
-// ---- 2. the operator verbs refuse inside a session, by the CLI itself -----------------------------------
+// ---- 2. the operator verbs refuse SPAWNED work, by the CLI itself ---------------------------------------
+// AMENDED 08/12 (Victor): a top-level session own turn may use these verbs, so the caller that must still be
+// refused is the one that is spawned, and WASM_AGENT_PROVENANCE=child is how the host stamps that (a subagent
+// task). The turn marker alone no longer refuses anything - see operatorVerdict.
 const cli = path.join(ROOT, 'scripts', 'lane-owner.mjs');
 for (const verb of [['grant', '--session', 'sess-1'], ['clear'], ['install-unit']]) {
-  const out = spawnSync(process.execPath, [cli, ...verb], {encoding: 'utf8', env: {...process.env, HOME: home, WASM_AGENT_IN_TURN: '1', WASM_AGENT_PROVENANCE: 'child'}});
-  eq(out.status, 3, `${verb[0]} inside a session exits 3`);
+  const out = spawnSync(process.execPath, [cli, ...verb], {encoding: 'utf8', env: {...process.env, HOME: home, WASM_AGENT_PROVENANCE: 'child', WASM_AGENT_IN_TURN: '1'}});
+  eq(out.status, 3, `${verb[0]} in a subagent task exits 3`);
   ok(/refused inside a wa session/.test(out.stderr), `${verb[0]} says why: ${out.stderr.trim()}`);
 }
+// ...and the same verbs are NOT refused for a turn in a top-level session: that is the ruling, and the audit
+// line is what says a session used them (lane-owner.mjs audits who !== operator).
+const allowedTurn = spawnSync(process.execPath, [cli, 'clear'], {encoding: 'utf8', env: {...process.env, HOME: home, WASM_AGENT_IN_TURN: '1'}});
+eq(allowedTurn.status, 0, `clear from a top-level session turn is allowed (stderr: ${allowedTurn.stderr.trim()})`);
 ok(!fs.existsSync(leasePath(home)), 'and no lease was written by the refused grant');
 
 // ---- 3. the lease ---------------------------------------------------------------------------------------
@@ -261,5 +271,93 @@ eq(byOwner.ok, true, 'the owner\'s re-request reopens a lane-bug rejection');
 eq(lastState(odb, again.id), 'queued', 'and it is queued again');
 ok(/"event":"reopened","id":\d+,"by":"its owner"/.test(fs.readFileSync(auditPath(home), 'utf8')), 'the audit log says the owner reopened it');
 odb.close();
+
+// ---- a door is not a session: `wa factory ...` is looked through (07/12) -------------------------------------------
+// MEASURED while building the doors: every script a door runs has `wa factory land` above it, and the guard read
+// that as a second wa session - so a top-level session's door was "a wa started under another wa", spawned.
+{
+  const shell = {pid: 10, base: 'bash', argv: ['bash'], tty: 5};
+  const chat = {pid: 20, base: 'wa', argv: ['wa'], tty: 5};
+  const doorProc = {pid: 30, base: 'wa', argv: ['wa', '--db', '/scratch/t.db', 'factory', 'land', 'change/x'], tty: 5};
+  const inner = {pid: 40, base: 'bash', argv: ['bash', '-c', 'node x'], tty: 5};
+  let v = operatorVerdict({env: {}, lineage: () => [inner, doorProc, chat, shell]});
+  eq(v.allowed, true, 'a door under a top-level session is that session asking');
+  eq(v.who, 'top-level session', 'and it is named top-level');
+  v = operatorVerdict({env: {}, lineage: () => [inner, doorProc, shell]});
+  eq(v.who, 'operator', 'a door typed at a prompt has no session above it: the operator');
+  const worker = {pid: 25, base: 'wa', argv: ['wa', 'chat', '--once', 'x'], tty: 0};
+  v = operatorVerdict({env: {}, lineage: () => [inner, doorProc, worker, chat, shell]});
+  eq(v.allowed, false, 'a door under a spawned session is still a spawned session asking');
+  // AMENDED 08/12 (Victor): a top-level session's own turn may approve its own work; a spawned worker's turn may not.
+  v = operatorVerdict({env: {WASM_AGENT_IN_TURN: '1'}, lineage: () => [inner, doorProc, chat, shell]});
+  eq(v.allowed, true, "a top-level session's own turn may use the operator's verb");
+  eq(v.who, 'top-level session', 'and it is still named a session, never the operator');
+  eq(v.in_turn, true, 'and the record says the call ran inside that session turn, so the audit line can be read as a self-review');
+  eq(String(v.why).includes('own turn'), true, 'the evidence line says why it is allowed: ' + v.why);
+  v = operatorVerdict({env: {WASM_AGENT_IN_TURN: '1'}, lineage: () => [inner, doorProc, worker, chat, shell]});
+  eq(v.allowed, false, "but a worker's turn is still spawned work: the lineage decides, not the marker");
+  v = operatorVerdict({env: {WASM_AGENT_IN_TURN: '1', WASM_AGENT_PROVENANCE: 'child'}, lineage: () => [inner, doorProc, chat, shell]});
+  eq(v.allowed, false, 'and a subagent task is refused even inside a top-level session');
+  eq(waSubcommand(['wa', '--db', '/scratch/t.db', 'factory', 'land']), 'factory', 'an option value is not the subcommand');
+  eq(waSubcommand(['wa', '--db', '/scratch/t.db', 'serve']), 'serve', 'so the node on a named ledger is still the node');
+  eq(waSubcommand(['wa']), '', 'and a bare wa has none');
+}
+
+// ---- the asking session is READ from the operation this process is, never typed (07/12) -------------------------
+// MEASURED: no marker is set in a top-level session's shell, so every lane command needed an id the caller could
+// not read, and a session asked the operator for a grant because of it. The lineage and the records are injected.
+{
+  const ops = [{name: 'op-1000000000-77-1', at: 1000.0, file: 'a'}, {name: 'op-1003000000-77-2', at: 1003.0, file: 'b'}, {name: 'op-1009000000-77-3', at: 1009.0, file: 'c'}];
+  const sessionOf = (file) => ({a: 'sess-a', b: 'sess-b', c: 'sess-c'})[file] || null;
+  const lin = [{pid: 500, base: 'bash', argv: ['bash', '-c', 'x'], tty: 0}, {pid: 77, base: 'wa-operations-supervisor', argv: [], tty: 0}, {pid: 70, base: 'wa', argv: ['wa'], tty: 1}];
+  const ask = (extra = {}) => callerSession({home, lineage: () => lin, start: () => 1003.2, operations: () => ops, sessionOf, ...extra});
+  eq(ask().session, 'sess-b', 'the session is the one whose operation was accepted just before this shell started');
+  eq(ask().operation, 'op-1003000000-77-2', 'and the answer names that operation');
+  eq(ask({start: () => 2000}).session, null, 'no operation near the start of the shell: unknown, not a guess');
+  ok(/recorded no operation/.test(ask({start: () => 2000}).why), 'and the answer says why');
+  eq(ask({lineage: () => [lin[0], lin[2]]}).session, null, 'no operations supervisor above: not the shell of a session');
+  eq(ask({start: () => null}).session, null, 'a start time that cannot be read is unknown');
+  eq(ask({operations: () => [{name: 'x', at: 1003.0, file: 'a'}, {name: 'y', at: 1003.01, file: 'b'}]}).session, null, 'two operations that started together and name two sessions are a tie nobody breaks');
+  eq(ask({operations: () => [{name: 'x', at: 1003.0, file: 'a'}, {name: 'y', at: 1003.01, file: 'a'}]}).session, 'sess-a', 'two that name the same session are no tie');
+  eq(ask({sessionOf: () => null}).session, null, 'an operation that names no session is unknown');
+  // A door's own supervisor is above its scripts, and its records name no session: it is looked through.
+  const doorLin = [{pid: 900, base: 'bash', argv: ['bash', '-c', 'node x'], tty: 0}, {pid: 88, base: 'wa-operations-supervisor', argv: [], tty: 0},
+    {pid: 87, base: 'wa', argv: ['wa', 'factory', 'land', 'change/x'], tty: 0}, ...lin];
+  const doorOps = (h, pid) => (pid === 88 ? [{name: 'op-5000000000-88-1', at: 5000.0, file: 'door'}] : ops);
+  const viaDoor = callerSession({home, lineage: () => doorLin, start: (pid) => (pid === 900 ? 5000.1 : 1003.2), operations: doorOps, sessionOf});
+  eq(viaDoor.session, 'sess-b', 'a script a door runs is asked by the session that ran the door');
+  eq(callerSession({home, lineage: () => doorLin.slice(0, 3), start: () => 5000.1, operations: doorOps, sessionOf}).session, null, 'a door no session ran names no session');
+  eq(callerSession({home, self: 9, lineage: () => lin.slice(1), start: (pid) => (pid === 9 ? 1009.1 : null), operations: () => ops, sessionOf}).session, 'sess-c', 'a process started directly by the supervisor is itself the shell');
+}
+
+// ---- WHO MAY ASK has one owner: the door and the runner answer alike (07/12, law 17) ----------------------------
+// MEASURED: lane-owner request demanded an active lease of the asking session, while admit took a top-level session
+// by its role with no lease - the door refused what the lane would have landed.
+{
+  const home3 = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'wa-lane-authority-'));
+  const ledger = process.env.WASM_AGENT_DB;
+  process.env.WASM_AGENT_DB = path.join(home3, 'no-ledger.db');
+  try {
+    let who = authority({home: home3, owner: 'sess-1', now});
+    eq(who.ok, false, 'no lease and no ledger to read a role from: not allowed');
+    eq(who.wait, true, 'and that is a wait, not a rejection');
+    eq(who.cause, 'no_lease', 'named no_lease');
+    eq(admit({home: home3, request: request(), proofs: greenOf(SHA), tip: SHA, now}).cause, 'no_lease', 'the runner gives the same answer');
+    grant({home: home3, session: 'sess-1', hours: 1, now, by: 'row'});
+    who = authority({home: home3, owner: 'sess-1', now});
+    eq(who.ok, true, 'the lease holder may ask');
+    eq(who.basis, 'lease', 'by its lease');
+    who = authority({home: home3, owner: 'sess-2', now});
+    eq(who.ok, false, 'another session may not while a lease is held');
+    eq(who.cause, 'policy_refused', 'and that is a refusal');
+    eq(admit({home: home3, request: request({note: 'owner:sess-2'}), proofs: greenOf(SHA), tip: SHA, now}).cause, 'policy_refused', 'the runner gives the same answer');
+    const owner = fs.readFileSync(path.join(ROOT, 'scripts', 'lane-owner.mjs'), 'utf8');
+    ok(/const who = authority\(\{home, owner: session\}\)/.test(owner), 'lane-owner request asks authority(), not a copy of the rule');
+    ok(!/held\.lease\.session !== session/.test(owner), 'and the stricter copy is gone');
+  } finally {
+    if (ledger === undefined) delete process.env.WASM_AGENT_DB; else process.env.WASM_AGENT_DB = ledger;
+    fs.rmSync(home3, {recursive: true, force: true});
+  }
+}
 
 console.log(`lane-owner: ${checks} checks ok`);
