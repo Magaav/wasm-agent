@@ -455,6 +455,10 @@ end
 function M.deploy(F, opts)
   local door = "deploy" .. (opts.commit and (" --commit " .. short(opts.commit)) or "")
   local again = "wa factory deploy" .. (opts.commit and (" --commit " .. opts.commit) or "")
+  -- READING IS ITS OWN COMMAND (factory-steps-1-3 item A, measured 08/12): `wa factory deploy` with no flag ASKS when the
+  -- target is not installed, so a "this only reads" follow-up of the same words wrote a second request and restarted
+  -- the node (03:23Z). Every follow-up this door prints is `--status`, which never writes a request.
+  local read_again = again .. " --status"
   local repo = F.repo()
   if not repo then return answer(door, "no checkout", { "the factory's checkout is unknown (WA_FACTORY_REPO)" }, again, nil, 2) end
   local root = M.scripts_root(F, repo)
@@ -516,13 +520,13 @@ function M.deploy(F, opts)
     -- The sentinel's own line, up to its advice: what the caller does next is this door's last line, once.
     facts[#facts + 1] = "the sentinel holds a request for it: " .. trim((waiting:gsub(";? ?next:.*$", ""))):sub(1, 260)
     for holder in status:gmatch("\n%s+busy%s+([^\n]+)") do facts[#facts + 1] = "held by: " .. trim(holder):sub(1, 160) end
-    return answer(door, "queued", facts, again,
+    return answer(door, "queued", facts, read_again,
       "it runs when no turn the NODE runs is in flight (bound 180 s, then it comes back once when the node is quiet); this only reads")
   end
   local _, unit = sh(F, "systemctl --user list-units 'wa-deploy-*' --state=active,activating --plain --no-legend 2>/dev/null | awk '{print $1}' | tail -n 1")
   if unit ~= "" then
     facts[#facts + 1] = unit .. " is installing"
-    return answer(door, "installing", facts, again, "an install took 40-260 s (07/12); this only reads")
+    return answer(door, "installing", facts, read_again, "an install took 40-260 s (07/12); this only reads")
   end
   -- What the last installer said about THIS commit (the sentinel's deploy.out, from its last unit header).
   local log = F.data_dir() .. "/sentinel/deploy.out"
@@ -544,6 +548,10 @@ function M.deploy(F, opts)
   -- answers historical_effect_source_path_mismatch, `retire-preinstall` correctly refuses because the install DID
   -- happen). A door that stops at the guard is a door that cannot do its one job, so it takes the other path and says
   -- whose refusal sent it there - the caller decides nothing.
+  if opts.status then
+    facts[#facts + 1] = "not installed; --status asks nothing"
+    return answer(door, "not installed", facts, again, "it asks the sentinel to install it")
+  end
   local is = proven(F, repo, root, sha)
   local who = whoami(F, repo, root, opts.session)
   if not who.session then
@@ -571,7 +579,7 @@ function M.deploy(F, opts)
     local command = q(sentinel) .. " request deploy --if-no-pending"
     if protocol then command = command .. " --expected-sha " .. sha .. " --owner " .. q(owner) end
     return sh(F, command .. " --session " .. q(who.session)
-      .. " --prompt " .. q("The deploy of " .. short(sha) .. " settled. Run: wa factory deploy")
+      .. " --prompt " .. q("The deploy of " .. short(sha) .. " settled. Run: wa factory deploy --status")
       .. " --reason " .. q(reason .. (protocol and "" or " (tree path: the protocol path is shut)")), repo)
   end
   local rcode, rout, rerr = 1, "", ""
@@ -607,7 +615,7 @@ function M.deploy(F, opts)
     return answer(door, "request refused", facts, q(sentinel) .. " status", "it names what holds the box; nothing was queued", 1)
   end
   facts[#facts + 1] = "asked the sentinel: " .. trim(file)
-  return answer(door, "requested", facts, again,
+  return answer(door, "requested", facts, read_again,
     "the sentinel installs it when no turn the NODE runs is in flight - a turn in your own CLI holds nothing; this only reads")
 end
 
@@ -641,7 +649,7 @@ end
 local FLAGS = {
   land = { ["--session"] = "value", ["--approve"] = "flag", ["--again"] = "flag" },
   release = { ["--commit"] = "value", ["--resume"] = "flag" },
-  deploy = { ["--commit"] = "value", ["--session"] = "value", ["--again"] = "flag" },
+  deploy = { ["--commit"] = "value", ["--session"] = "value", ["--again"] = "flag", ["--status"] = "flag" },
   next = {},
 }
 

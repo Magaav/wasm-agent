@@ -355,6 +355,24 @@ do
 end
 
 -- ----------------------------------------------------------------------------------------------------- deploy
+-- --status NEVER ASKS (08/12: the "this only reads" follow-up of `wa factory deploy` wrote a second request and restarted
+-- the node). Not installed: it says so and asks nothing; every follow-up this door prints is the --status read.
+do
+  local saved = INSTALLED
+  INSTALLED = ("c"):rep(40)
+  local F, ran = world({})
+  local a = door.deploy(F, { status = true })
+  shaped(a, "deploy/status not installed")
+  check(a.state == "not installed" and a.code == 0, "--status on a node that lacks the target says not installed")
+  check(not did(ran, "request deploy"), "and asks the sentinel nothing")
+  check(a.next == "wa factory deploy", "its next is the command that acts")
+  F, ran = world({})
+  a = door.deploy(F, {})
+  check(a.state == "requested" and a.next == "wa factory deploy --status", "a request's follow-up is the --status read, never the asking command")
+  check(has(tostring(did(ran, "request deploy")), "Run: wa factory deploy --status"), "and so is the sentinel's settle prompt")
+  INSTALLED = saved
+end
+
 -- THE CHECKOUT IS BEHIND ORIGIN/MAIN (08/12: a release cut pushed its index commit; scripts/deploy.sh installs the
 -- checkout's HEAD). The door targets what the tree path installs: installed when HEAD is installed, and it says why.
 do
@@ -473,7 +491,7 @@ do
   local asked = did(ran, "request deploy") or ""
   check(has(asked, "--if-no-pending") and has(asked, "--expected-sha " .. MAIN), "once, for the exact commit")
   check(has(asked, "--owner 'master'") and has(asked, "--session 'sess-1'"), "with the owner the node proved for the session that asks")
-  check(a.next == "wa factory deploy", "and the next command reads the outcome")
+  check(a.next == "wa factory deploy --status", "and the next command reads the outcome, without asking again")
   -- THE GUARD IS READ BEFORE THE REQUEST, NOT AFTER: a reservation from an earlier install shuts the protocol path,
   -- and the refusal of a request is written a second later, where a door that only asks cannot see it.
   F, ran = world({ { "wa_deploy_proven", 0 },
