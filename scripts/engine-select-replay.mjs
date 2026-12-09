@@ -106,7 +106,9 @@ try {
     const oldWhole = old.status === 3 || oldRows.includes('*');
     // engine
     let engine = {whole: false, why: '', rows: [], planned: []};
-    const plan = spawnSync(ENGINE, ['plan', '--base', base, '--tree', tree, '--map', path.join(tree, 'factory/module-map.json'), '--toolchain', 'node-default', '--json'], {encoding: 'utf8', timeout: 300000});
+    // --map plans with the candidate map too, so the planned module ids are the candidate's (a split map's modules).
+    const planMap = MAP ? path.resolve(MAP) : path.join(tree, 'factory/module-map.json');
+    const plan = spawnSync(ENGINE, ['plan', '--base', base, '--tree', tree, '--map', planMap, '--toolchain', 'node-default', '--json'], {encoding: 'utf8', timeout: 300000});
     if (plan.status !== 0) {
       engine = {whole: true, why: 'the engine answered no plan: ' + (plan.stderr || '').split('\n').slice(-2).join(' ').slice(0, 160), rows: [], planned: []};
     } else {
