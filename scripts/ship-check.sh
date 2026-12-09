@@ -57,7 +57,9 @@ started=$(date +%s)
 # cannot be an environment flip; turning the engine on is a reviewed landing of this file, and off is its revert.
 # An explicit WA_ENGINE_SELECTS still wins, for a measurement.
 if [ -z "${WA_ENGINE_SELECTS:-}" ] && [ "$(tr -d '[:space:]' < factory/engine-selects 2>/dev/null)" = 1 ]; then
-  export WA_ENGINE_SELECTS=1; say "engine selects (factory/engine-selects = 1)"
+  # NOT EXPORTED (09/12): the switch is for the selection only; a row fast.sh runs must see main's environment
+  # (an exported value made test-required-rows.sh's fixtures ask the engine, and red the proof).
+  WA_ENGINE_SELECTS=1; say "engine selects (factory/engine-selects = 1)"
 fi
 full=0
 # NODE RUST BECOMES THE LUA IT REACHES (scripts/lib/rust-reach.mjs): the changed paths, with a crate compiled into
@@ -69,7 +71,7 @@ if [ "$rrc" = 0 ]; then
   # The base travels with the paths, so a path the diff DELETED is read as a deletion (scripts/lib/fast-rows.sh).
   # THE ENGINE SWITCH ASKS IN DIFF MODE (09/12): required-rows.sh consults the engine only for a branch diff, never
   # for --paths, and ship-select.mjs then takes the checks it named - one selection, the one that was measured.
-  if [ "${WA_ENGINE_SELECTS:-}" = 1 ]; then bash scripts/required-rows.sh "$diff_base" > "$work/required" 2> "$work/required.err"; rc=$?
+  if [ "${WA_ENGINE_SELECTS:-}" = 1 ]; then WA_ENGINE_SELECTS=1 bash scripts/required-rows.sh "$diff_base" > "$work/required" 2> "$work/required.err"; rc=$?
   elif [ "${#paths[@]}" -gt 0 ]; then WA_REQUIRED_BASE="$diff_base" bash scripts/required-rows.sh --paths "${paths[@]}" > "$work/required" 2> "$work/required.err"; rc=$?
   else printf '# no path left once the Rust is followed\n' > "$work/required"; rc=0; fi
 elif [ "$rrc" = 3 ]; then rc=3; printf '*\n' > "$work/required"
@@ -79,7 +81,10 @@ else
   bash scripts/required-rows.sh "$diff_base" > "$work/required" 2> "$work/required.err"; rc=$?
 fi
 case $rc in
-  0) grep -v '^#' "$work/required" | grep -vx '\*' > "$work/rows" || true ;;
+  0) grep -v '^#' "$work/required" | grep -vx '\*' > "$work/rows" || true
+     # UNDER THE ENGINE THE ANSWER ALSO NAMES CHECKS (09/12): fast.sh takes only Lua rows as rows (fast_narrow:unknown_row
+     # refused the first switched proof), so the checks stay for ship-select.mjs, which reads $work/required itself.
+     if [ "${WA_ENGINE_SELECTS:-}" = 1 ]; then grep -E '^(scripts/test-[^/]+\.lua|none)$' "$work/rows" > "$work/rows.lua" || true; mv "$work/rows.lua" "$work/rows"; fi ;;
   3) full=1; say "an unaccounted change: every row and check runs ($(grep -v '^#' "$work/required" | head -1))"
      # Each path that made it the whole suite, recorded (the queue's status counts them: the goal is 0).
      grep -h '^# WHOLE SUITE: ' "$work/required" "$work/required.err" 2>/dev/null | sed 's/^# WHOLE SUITE: \([^:]*\):.*/\1/' | sort -u \
@@ -90,7 +95,7 @@ esac
 # output stops for that long is stopped by process group and names where (30/11: a full run sat 50 min unseen).
 # Resolved from THIS tree: the base tree is main's, which may not have the script yet.
 wd="$(pwd)/scripts/no-progress-watchdog.sh"
-if [ "$full" = 0 ] && ! node scripts/lib/ship-select.mjs --fast scripts/fast.sh --required "$work/required" --paths "${paths[@]}" \
+if [ "$full" = 0 ] && ! WA_ENGINE_SELECTS="${WA_ENGINE_SELECTS:-}" node scripts/lib/ship-select.mjs --fast scripts/fast.sh --required "$work/required" --paths "${paths[@]}" \
     > "$work/checks" 2> "$work/select.err"; then
   full=1; say "ship-select failed ($(tail -1 "$work/select.err")): every check runs"
 fi
@@ -122,7 +127,7 @@ fi
 if [ "$full" = 0 ]; then
   [ -s "$work/rows" ] || echo none > "$work/rows"
   say "$(grep -cvx none "$work/rows" | tr -d ' ') Lua row(s) + core rows, $(head -1 "$work/select.err" | sed 's/^ship-select: //')"
-  WA_FAST_ROWS="$work/rows" WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/here.json" bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
+  WA_FAST_ROWS="$work/rows" WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/here.json" env -u WA_ENGINE_SELECTS bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
 else
   WA_FAST_RESULT="$work/here.json" bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
 fi
