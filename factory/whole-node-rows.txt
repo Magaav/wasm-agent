@@ -1,0 +1,31 @@
+# The rows that drive a whole node: chosen by the Lua their node really loads (scripts/required-rows.sh, engine
+# branch). A row here is left out of an engine selection only for a Lua-only change none of whose files it loaded.
+anthropic-api-key
+anthropic-subscription
+bash-changes-pty
+block-resize-pty
+body-stall-replay-pty
+chat-start-pty
+copied-notice-pty
+diff-card-contrast-pty
+diff-card-pty
+drag-selects-pty
+fence-card-pty
+jump-to-bottom-pty
+links-plugin-pty
+mcp-list-pty
+pinned-request-pty
+reasoning-midrun-pty
+reflow-blocks-pty
+run-block-pty
+run-live-pty
+script-output-pty
+sessions-midrun-pty
+sessions-switch-pty
+status-limits-pty
+status-midrun-pty
+term-remote-pty
+tui-chrome-pty
+undo-pty
+undo-remote-pty
+wheel-lines-pty
