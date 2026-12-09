@@ -44,6 +44,7 @@ function newestEngine() {
 }
 const ENGINE = newestEngine();
 const HERE = path.dirname(new URL(import.meta.url).pathname);
+const BASE_OF = (m) => git('rev-parse', `${m}^1`).trim();
 // The record steps of scripts/required-rows.sh, through the owner's functions ($0 = lib dir, $1 = selected file).
 const WIDEN = [
   'set -u -o pipefail; lib=$0; sel=$1; shift',
@@ -146,8 +147,14 @@ try {
         // everything, the recorded readers of the changed paths, and the rows whose inputs moved when a path is unknown.
         const sel = path.join(os.tmpdir(), `wa-replay-sel-${process.pid}`);
         fs.writeFileSync(sel, engine.rows.join('\n') + '\n');
-        const wid = spawnSync('bash', ['-c', WIDEN, path.join(HERE, 'lib'), sel, ...paths],
-          {cwd: tree, encoding: 'utf8', env: {...process.env, WA_RECORDED_ROWS: path.join(HERE, '..', 'records', 'rows.tsv')}});
+        // THE RECORD AS OF THE LANDING'S BASE, from the ledger (scripts/records-from-ledger.mjs --rev): a record measured
+        // on a later tree is unusable on an older one, so replaying with today's record would select everything.
+        const rec = path.join(os.tmpdir(), `wa-replay-rec-${process.pid}.tsv`);
+        const gen = spawnSync('node', [path.join(HERE, 'records-from-ledger.mjs'), '--rev', BASE_OF(M), '--out', rec], {cwd: REPO, encoding: 'utf8', timeout: 600000});
+        const wid = gen.status === 0
+          ? spawnSync('bash', ['-c', WIDEN, path.join(HERE, 'lib'), sel, ...paths], {cwd: tree, encoding: 'utf8', env: {...process.env, WA_RECORDED_ROWS: rec}})
+          : {status: 4, stderr: `record generation failed: ${(gen.stderr || '').trim().slice(0, 120)}`};
+        fs.rmSync(rec, {force: true});
         fs.rmSync(sel, {force: true});
         const widened = new Set(engine.rows);
         if (wid.status === 0) for (const r of wid.stdout.split('\n').filter(Boolean)) widened.add(r);
