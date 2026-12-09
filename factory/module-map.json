@@ -3794,6 +3794,7 @@
         "scripts/lib/release_verify.py",
         "scripts/lib/ship-select.mjs",
         "scripts/lib/versions.sh",
+        "scripts/lib/whole-node-rows.sh",
         "scripts/main-health.sh",
         "scripts/publish-artifacts-branch.sh",
         "scripts/publish-components.sh",
@@ -12436,6 +12437,17 @@
         "scripts/test-write-node-receipt.lua"
       ],
       "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-whole-node-rows-sh",
+      "kind": "test",
+      "paths": [
+        "scripts/test-whole-node-rows.sh"
+      ],
+      "checks": [
+        "whole-node-rows"
+      ],
+      "note": "run by the fast.sh check whole-node-rows: changing it re-runs only that check"
     }
   ]
 }
