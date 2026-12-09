@@ -133,7 +133,7 @@ const ENV = {
   LANG: 'C.UTF-8',
   WASM_AGENT_HOME: HOME,
   WASM_AGENT_LUA_ROOT: REPO,
-  WASM_AGENT_PROVIDER: 'opencode-go',
+  WASM_AGENT_ORCHESTRATION_DEFAULT: 'off', WASM_AGENT_PROVIDER: 'opencode-go',
   WASM_AGENT_LLM_BASE_URL: 'http://127.0.0.1:' + PORT,
   WASM_AGENT_LLM_API_KEY: 'test-only',
   WASM_AGENT_LLM_MODEL: 'deepseek-v4.1-flash',

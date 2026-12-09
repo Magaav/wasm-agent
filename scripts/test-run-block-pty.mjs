@@ -152,7 +152,7 @@ const ENV = {
   // The TREE's Lua. A process started from a checkout reads every module from it - including the UI
   // modules the run block is drawn by - so this test exercises the code under review, and says so.
   WASM_AGENT_LUA_ROOT: REPO,
-  WASM_AGENT_PROVIDER: 'opencode-go',
+  WASM_AGENT_ORCHESTRATION_DEFAULT: 'off', WASM_AGENT_PROVIDER: 'opencode-go',
   WASM_AGENT_LLM_BASE_URL: 'http://127.0.0.1:' + PORT,
   WASM_AGENT_LLM_API_KEY: 'test-only',
   WASM_AGENT_LLM_MODEL: 'deepseek-v4.1-flash',
