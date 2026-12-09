@@ -93,7 +93,7 @@ export function testRelevant(file) {
 // this function with the shell one over real paths), because the shell function is the authority and
 // a silent divergence here would change which landings publish a binary.
 export function compiledInput(file) {
-  if (/^(lua|docs|tests|ui|modules|skills|jobs|benchmarks|review|reviews|review-evidence|fixtures|vault|scripts)\//.test(file)) {
+  if (/^(lua|docs|tests|ui|modules|skills|jobs|benchmarks|review|reviews|review-evidence|fixtures|vault|scripts|releases)\//.test(file)) {
     return /^scripts\/(codemode|build-|provision-codemode)/.test(file);
   }
   if (file.includes('/')) return true;
