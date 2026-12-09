@@ -151,7 +151,7 @@ const ENV = {
   WASM_AGENT_HOME: HOME,
   // The TREE's Lua. A process started from a checkout reads every module from it - including the UI
   // modules the run block is drawn by - so this test exercises the code under review, and says so.
-  WASM_AGENT_LUA_ROOT: REPO,
+  WASM_AGENT_LUA_ROOT: REPO, WA_LOADED_SOURCES_OUT: process.env.WA_LOADED_SOURCES_OUT || '',
   WASM_AGENT_ORCHESTRATION_DEFAULT: 'off', WASM_AGENT_PROVIDER: 'opencode-go',
   WASM_AGENT_LLM_BASE_URL: 'http://127.0.0.1:' + PORT,
   WASM_AGENT_LLM_API_KEY: 'test-only',
