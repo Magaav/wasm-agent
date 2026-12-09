@@ -44,14 +44,15 @@ function newestEngine() {
 }
 const ENGINE = newestEngine();
 const HERE = path.dirname(new URL(import.meta.url).pathname);
-// The record the selection widens with: this tree's records/rows.tsv (the reader's format, scripts/lib/recorded-readers.sh).
-const RECORD = []; const RECORD_ROWS = new Set();
-try {
-  for (const l of fs.readFileSync(path.join(HERE, '..', 'records', 'rows.tsv'), 'utf8').split('\n')) {
-    if (!l || l.startsWith('#')) continue; const f = l.split('\t'); if (f.length < 4) continue;
-    RECORD.push([f[0], new Set(f[2].split(' ').filter(Boolean)), f[3].split(' ').filter(Boolean)]); RECORD_ROWS.add(f[0]);
-  }
-} catch {}
+// The record steps of scripts/required-rows.sh, through the owner's functions ($0 = lib dir, $1 = selected file).
+const WIDEN = [
+  'set -u -o pipefail; lib=$0; sel=$1; shift',
+  '. "$lib/fast-rows.sh"; . "$lib/recorded-readers.sh"',
+  'a=$(wa_recorded_always) || exit 4; printf "%s\\n" "$a" | cut -f1',
+  'w=$(wa_recorded_widen "$sel" "$@") || exit 4; printf "%s\\n" "$w" | grep "^add" | cut -f2 || true',
+  'u=$(wa_recorded_unknown_paths "$@") || exit 4',
+  'if [ -n "$u" ]; then g=$(wa_recorded_rows_with_changed_inputs) || exit 4; printf "%s\\n" "$g" | cut -f1; fi',
+].join('\n');
 if (!ENGINE) { console.error('engine-select-replay: no wa-engine binary (pass --engine)'); process.exit(2); }
 
 const bare = (name) => {
@@ -113,7 +114,6 @@ try {
     const old = spawnSync('bash', ['scripts/required-rows.sh', P], {cwd: tree, encoding: 'utf8', timeout: 300000});
     const oldRows = (old.stdout || '').split('\n').filter((l) => l && !l.startsWith('#'));
     const oldWhole = old.status === 3 || oldRows.includes('*');
-    const treeRows = git('ls-tree', '-r', '--name-only', M, 'scripts').split('\n').filter((f) => /^scripts\/test-[^/]+\.lua$/.test(f));
     // engine
     let engine = {whole: false, why: '', rows: [], planned: []};
     // --map plans with the candidate map too, so the planned module ids are the candidate's (a split map's modules).
@@ -141,11 +141,17 @@ try {
           {cwd: REPO, encoding: 'utf8', input: engine.rows.join('\n') + '\n',
            env: {...process.env, WA_WHOLE_NODE_ROWS: path.join(HERE, '..', 'factory', 'whole-node-rows.txt'), WA_LOADED_DIR: path.join(gitDir, 'wa-factory', 'loaded')}});
         if (filt.status === 0) { engine.dropped = engine.rows.length - filt.stdout.split('\n').filter(Boolean).length; engine.rows = filt.stdout.split('\n').filter(Boolean); }
+        // The widening is the OWNER's (scripts/lib/recorded-readers.sh), never a copy here: run in this landing's tree
+        // (its row inventory and fast-path.exclude) with this tree's record and library - the rows that read
+        // everything, the recorded readers of the changed paths, and the rows whose inputs moved when a path is unknown.
+        const sel = path.join(os.tmpdir(), `wa-replay-sel-${process.pid}`);
+        fs.writeFileSync(sel, engine.rows.join('\n') + '\n');
+        const wid = spawnSync('bash', ['-c', WIDEN, path.join(HERE, 'lib'), sel, ...paths],
+          {cwd: tree, encoding: 'utf8', env: {...process.env, WA_RECORDED_ROWS: path.join(HERE, '..', 'records', 'rows.tsv')}});
+        fs.rmSync(sel, {force: true});
         const widened = new Set(engine.rows);
-        for (const [row, ins, dirs] of RECORD) {
-          if (paths.some((q) => ins.has(q) || dirs.some((d) => q.startsWith(d + '/')))) widened.add(row);
-        }
-        for (const r of treeRows) if (!RECORD_ROWS.has(r)) widened.add(r);
+        if (wid.status === 0) for (const r of wid.stdout.split('\n').filter(Boolean)) widened.add(r);
+        else { engine.whole = true; engine.why = `record widening failed: ${(wid.stderr || '').trim().slice(0, 120)}`; }
         engine.widened = widened.size - engine.rows.length;
         engine.rows = [...widened];
       }
