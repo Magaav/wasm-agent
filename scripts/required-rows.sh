@@ -127,6 +127,12 @@ elif [ "${WA_ENGINE_SELECTS:-}" = 1 ]; then
   ' "$map_file") || engine_fail_closed "a planned module declares no checks field"
   core=$( . scripts/lib/fast-rows.sh 2>/dev/null; wa_fast_core_checks 2>/dev/null | sort -u ) || core=''
   [ -n "$core" ] || engine_fail_closed "the CORE rows could not be read"
+  # WHOLE-NODE ROWS BY WHAT THEY LOAD (C2): scripts/lib/whole-node-rows.sh holds the rule and its row
+  # (scripts/test-whole-node-rows.sh); a Lua-only change drops only the whole-node rows whose node did not load it.
+  if [ -n "$engine_rows" ] && [ -f scripts/lib/whole-node-rows.sh ]; then
+    . scripts/lib/whole-node-rows.sh
+    engine_rows=$(wa_whole_node_filter <(printf '%s\n' "$engine_rows") "$base_ref" "${paths[@]}")
+  fi
   rows=$(printf '%s\n%s\n' "$core" "$engine_rows" | sed '/^$/d' | sort -u)
   printf '# engine selection: %s module(s) planned, %s row(s) after CORE\n' \
     "$(printf '%s' "$plan_json" | node -e 'const p=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(String((p.prove||[]).length))')" \
