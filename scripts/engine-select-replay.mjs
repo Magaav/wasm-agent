@@ -26,6 +26,8 @@ const args = process.argv.slice(2);
 const opt = (name, fallback) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : fallback; };
 const REPO = path.resolve(opt('--repo', process.cwd()));
 const COUNT = Number(opt('--count', '30'));
+// --since REV: the first-parent merges after REV (the advisory window before the engine flip), instead of --count.
+const SINCE = opt('--since', '');
 const MAP = opt('--map', '');
 const JSON_OUT = opt('--json', '');
 const git = (...a) => execFileSync('git', ['-C', REPO, ...a], {encoding: 'utf8', maxBuffer: 1 << 28}).trim();
@@ -100,7 +102,9 @@ function worktree(name, rev) {
 }
 function drop(dir) { spawnSync('git', ['-C', REPO, 'worktree', 'remove', '--force', dir], {stdio: 'ignore'}); }
 
-const merges = git('log', '--first-parent', '--merges', `-${COUNT}`, '--format=%H', 'origin/main').split('\n').filter(Boolean);
+const merges = (SINCE
+  ? git('log', '--first-parent', '--merges', '--format=%H', `${SINCE}..origin/main`)
+  : git('log', '--first-parent', '--merges', `-${COUNT}`, '--format=%H', 'origin/main')).split('\n').filter(Boolean);
 const results = [];
 try {
   for (const M of merges) {
@@ -172,7 +176,9 @@ try {
     const engMissed = engine.whole ? [] : reds.filter((r) => !engSet.has(r));
     results.push({merge: M.slice(0, 12), tip: T.slice(0, 12), subject, paths: paths.length,
       old: oldWhole ? '*' : oldRows.length, engine: engine.whole ? '*' : engine.rows.length, engine_why: engine.why,
-      planned: engine.planned, reds, proof_logs: proof.logs, old_missed: oldMissed, engine_missed: engMissed, dropped: engine.dropped || 0, widened: engine.widened || 0});
+      planned: engine.planned, reds, proof_logs: proof.logs, old_missed: oldMissed, engine_missed: engMissed, dropped: engine.dropped || 0, widened: engine.widened || 0,
+      // AGREE (the flip's count, Victor 09/12): the engine narrowed and missed no red row. A whole-suite answer is safe but proves nothing.
+      agree: !engine.whole && engMissed.length === 0});
     const r = results[results.length - 1];
     console.log(`${r.merge} paths=${String(r.paths).padStart(3)} old=${String(r.old).padStart(4)} engine=${String(r.engine).padStart(4)} reds=${r.reds.length} missed(old/eng)=${r.old_missed.length}/${r.engine_missed.length} ${r.subject}${r.engine_why ? '  [' + r.engine_why + ']' : ''}${r.engine_missed.length ? '  ENGINE MISSED: ' + r.engine_missed.join(',') : ''}${r.dropped ? '  whole-node dropped ' + r.dropped : ''}`);
   }
@@ -186,6 +192,7 @@ const summary = {landings: results.length,
   old_whole: results.filter((r) => r.old === '*').length, engine_whole: results.filter((r) => r.engine === '*').length,
   old_median_rows: median(nums('old')), engine_median_rows: median(nums('engine')),
   landings_with_reds: results.filter((r) => r.reds.length).length,
+  agreeing: results.filter((r) => r.agree).length,
   engine_missed_landings: results.filter((r) => r.engine_missed.length).length,
   old_missed_landings: results.filter((r) => r.old_missed.length).length};
 console.log('summary ' + JSON.stringify(summary));
