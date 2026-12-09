@@ -108,7 +108,10 @@ wa_compiled_input() {
   local path="${1:-}"
   [ -n "$path" ] || return 1
   case "$path" in
-    lua/*|docs/*|tests/*|ui/*|modules/*|skills/*|jobs/*|benchmarks/*|review/*|reviews/*|review-evidence/*|fixtures/*|vault/*|scripts/*)
+    # releases/ is the release lane's own publication index (releases/index-linux.json, written by every compiled cut's
+    # linux step straight onto main): nothing builds it. As a compiled input it moved compiled_inputs= on every cut's
+    # own commit, so the commit after a release was never Lua-only and its deploy rebuilt the binary (measured 08/12).
+    lua/*|docs/*|tests/*|ui/*|modules/*|skills/*|jobs/*|benchmarks/*|review/*|reviews/*|review-evidence/*|fixtures/*|vault/*|scripts/*|releases/*)
       # Not compiled - except the scripts that ARE build inputs: the code-mode bundle and its provisioning
       # decide what a release binary embeds (publish-node-binaries.sh sets WA_CODEMODE_BUILD_ASSETS).
       case "$path" in
@@ -126,7 +129,8 @@ wa_compiled_input() {
 # The digest's own identity, hashed as the first line: a future change to wa_compiled_input (a path
 # reclassified) MUST invalidate every old manifest's digest rather than silently re-match, and bumping this
 # string is how it does that.
-WA_COMPILED_INPUTS_SCHEMA='wasm-agent-compiled-inputs/1'
+# /2 (08/12): releases/ is no longer a compiled input.
+WA_COMPILED_INPUTS_SCHEMA='wasm-agent-compiled-inputs/2'
 
 # THE INPUTS THE BINARY EMBEDS, READ OUT OF THE BUILD THAT EMBEDS THEM.
 #
