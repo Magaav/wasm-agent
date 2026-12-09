@@ -41,6 +41,8 @@ local BASE = {
   { "list-units 'wa-release-cut-", 0, "" },
   { "list-units 'wa-deploy-", 0, "" },
   { "wa_deploy_proven", 1 },
+  -- A commit whose host program no release holds: the Lua-only release says so (exit 3) and the door cuts.
+  { "release-lua-only.sh", 3, "release-lua-only: not_lua_only: none of the 20 newest release(s) holds compiled_inputs=aaaa, so the host program is new and must be built" },
   { "wa-sentinel' status", 0, "  node:      up    port 8799  pid 1 (wa serve)" },
   { "/session/owner", 0, json.encode({ session = { id = "sess-1", user_id = "master" } }) },
   { "wa-sentinel' request deploy", 0, "  requested deploy: /data/sentinel/requests/1-2-3.json" },
@@ -312,6 +314,29 @@ do
   a = door.release(F, {})
   shaped(a, "release/cut refused")
   check(a.state == "cut refused" and a.code == 1 and has(table.concat(a.facts, "\n"), "release_commit_not_judged"), "a refusal of the cut is carried in its own words")
+end
+do
+  -- PUBLISH ONLY WHAT IS NEW (factory-steps-1-3 item A): a green commit whose host program a release already holds is
+  -- released Lua-only - signed record, 0 component bytes - and NOTHING is cut, so no gate, no cross-build, no peer.
+  local green = { ["/health.json"] = json.encode({ sha = MAIN, verdict = "green", at = "2026-12-07T14:02:25Z" }) }
+  local F, ran = world({ { "release-lua-only.sh", 0, table.concat({
+    "release-lua-only: commit bbbbbbbbbbbb compiled_inputs=6522 binary_inputs=c2e9 lua_inputs=6367",
+    "release-lua-only: binary cover: node-e77432a309bc (source e77432a309bc)",
+    "release-lua-only: components.lock unchanged since node-e77432a309bc: 0 component bytes to publish",
+    "release-lua-only: signed record /data/land/lua-release-bbbbbbbbbbbb (release-signing-1)",
+    "release-lua-only: published lua-bbbbbbbbbbbb on o/r (22994 bytes)",
+    "release-lua-only: seconds=5 component_bytes=0 lua_bytes=22994 tag=lua-bbbbbbbbbbbb" }, "\n") } }, green)
+  local a = door.release(F, {})
+  shaped(a, "release/lua only")
+  check(a.state == "released (Lua only)" and a.code == 0 and a.next == "wa factory deploy", "a Lua-only commit is released by its record, and the next door is deploy")
+  check(did(ran, "release-lua-only.sh' --repo '/repo' --commit " .. MAIN .. " --publish") ~= nil, "the Lua-only release is asked for this commit, and publishes")
+  check(not did(ran, "wa release cut"), "and NO cut runs: no gate rerun, no cross-build, no peer deploy")
+  check(has(table.concat(a.facts, "\n"), "component_bytes=0") and has(table.concat(a.facts, "\n"), "node-e77432a309bc"), "the answer names the cover and the bytes it moved")
+  F, ran = world({ { "release-lua-only.sh", 2, "", "release-lua-only: lua_record_unsigned: no signature" } }, green)
+  a = door.release(F, {})
+  shaped(a, "release/lua only refused")
+  check(a.state == "Lua-only release refused" and a.code == 1 and not did(ran, "wa release cut"), "a refusal is said in its own words, and it is not papered over by a cut")
+  check(has(table.concat(a.facts, "\n"), "lua_record_unsigned"), "with the refusal's name")
 end
 do
   local F, ran = world({}, { ["/health.json"] = json.encode({ sha = MAIN, verdict = "red", at = "t", failed = { { name = "scripts/test-y.lua" } }, log = "/l" }) })
