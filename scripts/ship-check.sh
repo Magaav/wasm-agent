@@ -79,7 +79,10 @@ else
   bash scripts/required-rows.sh "$diff_base" > "$work/required" 2> "$work/required.err"; rc=$?
 fi
 case $rc in
-  0) grep -v '^#' "$work/required" | grep -vx '\*' > "$work/rows" || true ;;
+  0) grep -v '^#' "$work/required" | grep -vx '\*' > "$work/rows" || true
+     # UNDER THE ENGINE THE ANSWER ALSO NAMES CHECKS (09/12): fast.sh takes only Lua rows as rows (fast_narrow:unknown_row
+     # refused the first switched proof), so the checks stay for ship-select.mjs, which reads $work/required itself.
+     if [ "${WA_ENGINE_SELECTS:-}" = 1 ]; then grep -E '^(scripts/test-[^/]+\.lua|none)$' "$work/rows" > "$work/rows.lua" || true; mv "$work/rows.lua" "$work/rows"; fi ;;
   3) full=1; say "an unaccounted change: every row and check runs ($(grep -v '^#' "$work/required" | head -1))"
      # Each path that made it the whole suite, recorded (the queue's status counts them: the goal is 0).
      grep -h '^# WHOLE SUITE: ' "$work/required" "$work/required.err" 2>/dev/null | sed 's/^# WHOLE SUITE: \([^:]*\):.*/\1/' | sort -u \
