@@ -385,11 +385,16 @@ function M.release(F, opts)
     for _, line in ipairs(lines_of(lout, 8)) do
       if line:match("not_lua_only") then facts[#facts + 1] = (line:gsub("^release%-lua%-only: ", "")) end
     end
-    local ccode, cout, cerr = sh(F, "wa release cut --commit " .. sha, repo)
+    -- PEERS ARE NOT PART OF THIS NODE'S RELEASE (factory-steps-1-3 item A, measured 08/12): the last three cuts each
+    -- published and then exited 1 on the openclaw peer deploy, so a release that had shipped read as failed. The
+    -- cut publishes, signs and proves itself here; a peer takes the release when it is updated, and its failure is
+    -- that peer's, never this release's. With the deploy skipped, canaries asks this node only ("fleet: not asked").
+    local ccode, cout, cerr = sh(F, "wa release cut --commit " .. sha .. " --no-deploy", repo)
     for _, line in ipairs(lines_of(cout ~= "" and cout or cerr, 12)) do
       if line:match("^release: queued") or line:match("^release: refused") or line:match("^release: next") then facts[#facts + 1] = line end
     end
     if ccode ~= 0 then return answer(door, "cut refused", facts, again, "after what the refusal names is settled", 1) end
+    facts[#facts + 1] = "peers are not deployed by this release (--no-deploy): each takes it when it is updated"
     return answer(door, "cut started", facts, again, "a cut published in 7-13 min (07/12); this only reads")
   end
   if record.sha == sha then

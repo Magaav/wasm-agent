@@ -310,6 +310,7 @@ do
   local a = door.release(F, {})
   shaped(a, "release/cut started")
   check(a.state == "cut started" and did(ran, "wa release cut --commit " .. MAIN), "a commit health judged green is cut, by the one release path")
+  check(did(ran, "wa release cut --commit " .. MAIN .. " --no-deploy") ~= nil, "and the cut deploys no peer: a peer failure is never this release's (08/12: three cuts exited 1 on openclaw)")
   F, ran = world({ { "wa release cut --commit", 1, "release: refused(release_commit_not_judged): no verdict\nrelease: next: wa factory health" } }, green)
   a = door.release(F, {})
   shaped(a, "release/cut refused")

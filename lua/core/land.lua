@@ -6985,7 +6985,12 @@ function M.health_gate_keep(run, health_text)
   end
   local repo = tostring(journal.repo or "") ~= "" and tostring(journal.repo) or M.repo()
   if not repo then return nil, "this node names no checkout, so factory health's log cannot be read" end
-  if health_text == nil then health_text = M.health_log(repo) end
+  -- THE RECORD FIRST, THE LOG SECOND (factory-steps-1-3, measured 08/12): the cut is ADMITTED by the record
+  -- (M.health_verdict_text, main-health.json) and the keep used to read only the log - which factory-health.sh writes
+  -- two to three minutes AFTER the record. release-20261208T233944Z started 11 s after the record said e77432a309bc
+  -- green, read a log that did not have the line yet, and re-ran the gate for 824 s on a tree health had judged.
+  -- One owner of the verdict, asked the same way at admission and at the gate.
+  if health_text == nil then health_text = M.health_verdict_text(repo, commit) end
   local found = nil
   -- THE COMMIT THIS RELEASE NAMES FIRST. The usual case is `--commit <the sha health judged>`, so the verdict is
   -- already about the right commit and only its TREE has to agree with the one being shipped.
