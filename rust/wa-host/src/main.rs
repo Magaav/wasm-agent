@@ -143,6 +143,17 @@ pub(crate) fn lua_tree_report() -> (String, String) {
     }
 }
 
+/// The product version the Lua tree in force names (build_info::product_version): the dev root when
+/// WASM_AGENT_LUA_ROOT is set, else the installed tree the loader verified; None when neither can be read.
+pub(crate) fn tree_product_version() -> Option<String> {
+    const NAME: &str = "lua/core/build_identity.lua";
+    let text = match lua_root() {
+        Some(root) => std::fs::read_to_string(format!("{root}/{NAME}")).ok()?,
+        None => installed_tree()?.files.get(NAME)?.clone(),
+    };
+    build_info::parse_product_version(&text)
+}
+
 fn installed_tree() -> Option<&'static LuaTree> {
     static TREE: std::sync::OnceLock<Option<LuaTree>> = std::sync::OnceLock::new();
     TREE.get_or_init(|| match load_lua_tree() {

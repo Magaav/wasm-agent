@@ -29,9 +29,29 @@ pub const COMMIT_SOURCE: &str = SOURCE;
 /// commits can share it - so the NAME of a build stays `label()`. The version is the other half of the same
 /// line: which release this is, and which bytes. Victor, 22/11: "make v0.1.0 be reflected into the entrance;
 /// v1.0 is wrong. each release we add v0.1.0 then v0.1.1 and so on".
-pub fn product_version() -> &'static str {
+///
+/// THE TREE THIS PROCESS RUNS NAMES IT FIRST (factory-steps-1-3 item A, measured 08/12). The release lane bumps
+/// `M.PRODUCT_VERSION` in its own index commit, and that file is Lua: a Lua-only deploy installs it beside a kept
+/// binary, so a value read only at build time went stale (`--version` said 0.1.6 under a 0.1.7 tree). The line is
+/// read from the Lua tree in force - WASM_AGENT_LUA_ROOT, or the installed tree the loader verified - and the
+/// build-time value answers only when no tree can be read (a rollback on a broken node).
+pub fn product_version() -> String {
+    if let Some(version) = crate::tree_product_version() {
+        return version;
+    }
     let text = PRODUCT_VERSION.trim();
-    if text.is_empty() { "unknown" } else { text }
+    if text.is_empty() { "unknown".to_string() } else { text.to_string() }
+}
+
+/// `M.PRODUCT_VERSION = "x"` out of a build_identity.lua text - the same extraction build.rs uses.
+pub fn parse_product_version(text: &str) -> Option<String> {
+    let marker = "M.PRODUCT_VERSION";
+    let at = text.find(marker)?;
+    let rest = &text[at + marker.len()..];
+    let start = rest.find('"')? + 1;
+    let end = rest[start..].find('"')? + start;
+    let value = rest[start..end].trim();
+    if value.is_empty() { None } else { Some(value.to_string()) }
 }
 
 /// The identity document, one `key=value` per line - the same shape `installed.txt` uses, so a record can
