@@ -4027,8 +4027,9 @@ fn refusal(unit: &str) -> String {
 }
 
 fn require_external_watcher_lifecycle() -> Result<()> {
-    if std::env::var("WASM_AGENT_IN_TURN").as_deref() == Ok("1") {
-        bail!("watcher_lifecycle_requires_external_executor: use the installed supervisor/task outside the node turn");
+    // By role (Victor, 07/12): a top-level session controls the watcher; only a child (a subagent task) is refused.
+    if std::env::var("WASM_AGENT_PROVENANCE").as_deref() == Ok("child") {
+        bail!("watcher_lifecycle_requires_external_executor: sentinel_coordinator_only, a subagent task cannot change the watcher");
     }
     Ok(())
 }
@@ -4996,11 +4997,12 @@ mod self_update_tests {
     #[test]
     fn watcher_lifecycle_refuses_node_turn_before_mutation() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let old = std::env::var_os("WASM_AGENT_IN_TURN");
-        std::env::set_var("WASM_AGENT_IN_TURN", "1");
+        // The door is the ROLE (07/12): a child is refused before anything is touched; a top-level turn is not a child.
+        let old = std::env::var_os("WASM_AGENT_PROVENANCE");
+        std::env::set_var("WASM_AGENT_PROVENANCE", "child");
         assert!(start_self().unwrap_err().to_string().contains("requires_external_executor"));
         assert!(restart_self().unwrap_err().to_string().contains("requires_external_executor"));
-        match old {Some(value)=>std::env::set_var("WASM_AGENT_IN_TURN",value),None=>std::env::remove_var("WASM_AGENT_IN_TURN")}
+        match old {Some(value)=>std::env::set_var("WASM_AGENT_PROVENANCE",value),None=>std::env::remove_var("WASM_AGENT_PROVENANCE")}
     }
 
     #[test]
