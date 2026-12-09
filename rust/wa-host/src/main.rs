@@ -149,7 +149,9 @@ pub(crate) fn tree_product_version() -> Option<String> {
     const NAME: &str = "lua/core/build_identity.lua";
     let text = match lua_root() {
         Some(root) => std::fs::read_to_string(format!("{root}/{NAME}")).ok()?,
-        None => installed_tree()?.files.get(NAME)?.clone(),
+        // load_lua_tree, not installed_tree: the same verification without the "installed tree ignored" notice on
+        // stderr - `wa --version` is read by scripts (rollback-node.sh) whose first line must stay theirs.
+        None => load_lua_tree().ok()?.files.get(NAME)?.clone(),
     };
     build_info::parse_product_version(&text)
 }
