@@ -361,6 +361,30 @@ function M.release(F, opts)
   local record = (F.health_record and F.health_record()) or decode(F.read(F.health_record_path())) or {}
   if record.sha == sha and record.verdict == "green" then
     facts[#facts + 1] = "factory health judged " .. short(sha) .. " green at " .. tostring(record.at)
+    -- PUBLISH ONLY WHAT IS NEW (factory-steps-1-3 item A, measured 08/12): a cut re-runs the gate health already
+    -- judged (772-884 s), cross-builds both targets (320-359 s) and deploys the peers. When a published release
+    -- already holds this commit's host program (same compiled_inputs=) and components.lock did not move, the only
+    -- new bytes are the Lua tree: scripts/release-lua-only.sh signs its record with the release key and publishes
+    -- it (seconds), and nothing else is built, uploaded or deployed. Exit 3 is "not Lua-only": the cut below runs.
+    local lcode, lout, lerr = sh(F, "bash " .. q(root .. "/scripts/release-lua-only.sh") .. " --repo " .. q(repo)
+      .. " --commit " .. sha .. " --publish", repo)
+    if lcode == 0 then
+      -- (Lua patterns have no alternation: the lines kept are named one prefix at a time.)
+      for _, line in ipairs(lines_of(lout, 8)) do
+        local said = line:gsub("^release%-lua%-only: ", "")
+        for _, prefix in ipairs({ "binary cover", "covered", "released already", "components", "signed", "published", "seconds" }) do
+          if said:sub(1, #prefix) == prefix then facts[#facts + 1] = said break end
+        end
+      end
+      return answer(door, "released (Lua only)", facts, "wa factory deploy",
+        "it installs the tree on this node; a release-mode node still needs a node release (wa release cut --commit " .. short(sha) .. ")")
+    elseif lcode ~= 3 then
+      for _, line in ipairs(lines_of(lerr ~= "" and lerr or lout, 4)) do facts[#facts + 1] = line:sub(1, 300) end
+      return answer(door, "Lua-only release refused", facts, again, "after what the refusal names is settled", 1)
+    end
+    for _, line in ipairs(lines_of(lout, 8)) do
+      if line:match("not_lua_only") then facts[#facts + 1] = (line:gsub("^release%-lua%-only: ", "")) end
+    end
     local ccode, cout, cerr = sh(F, "wa release cut --commit " .. sha, repo)
     for _, line in ipairs(lines_of(cout ~= "" and cout or cerr, 12)) do
       if line:match("^release: queued") or line:match("^release: refused") or line:match("^release: next") then facts[#facts + 1] = line end
