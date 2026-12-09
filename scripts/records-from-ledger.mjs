@@ -41,7 +41,9 @@ const contentSha = new Map();
 const sha256At = (p) => {
   if (contentSha.has(p)) return contentSha.get(p);
   const blob = blobs.get(p); let v = null;
-  if (blob) v = crypto.createHash('sha256').update(execFileSync('git', ['cat-file', 'blob', blob], {maxBuffer: 1 << 28})).digest('hex');
+  // THE BYTES A CHECKOUT WRITES, not the raw blob (measured 09/12): review-lua.ps1 is checked out with CRLF line ends, so
+  // every row that read it was "stale" against the blob while the tree it ran on was exactly main.
+  if (blob) v = crypto.createHash('sha256').update(execFileSync('git', ['cat-file', '--filters', `${REV}:${p}`], {maxBuffer: 1 << 28})).digest('hex');
   contentSha.set(p, v); return v;
 };
 
@@ -58,14 +60,16 @@ for (const d of fs.readdirSync(rowsDir)) {
     const fd = fs.openSync(p, 'r'); const n = fs.readSync(fd, buf, 0, 256, 0); fs.closeSync(fd);
     const m = buf.toString('utf8', 0, n).match(/^name\tlua:(scripts\/[^\n\t]+\.lua)\n/);
     if (!m) continue;
-    const prev = newest.get(m[1]);
-    if (!prev || at > prev.at) newest.set(m[1], {at, file: p});
+    if (!newest.has(m[1])) newest.set(m[1], []);
+    newest.get(m[1]).push({at, file: p});
   }
 }
 
 const lines = []; const skipped = []; let noFile = 0;
-for (const [row, {file}] of [...newest].sort()) {
-  if (!blobs.has(row)) { noFile++; continue; }  // a row that is not in this tree
+// THE NEWEST RECORD THAT FITS THIS TREE (measured 09/12): rows run in branch proofs too, so a row's newest record can
+// be of a branch's tree; its records are tried newest first, and the first one whose every tracked input still has
+// its recorded content here is the one written.
+const fit = (file) => {
   const inputs = new Set(), dirs = new Set(); let stale = null;
   for (const l of fs.readFileSync(file, 'utf8').split('\n')) {
     if (!l.startsWith('i\tT0:')) continue;
@@ -73,13 +77,19 @@ for (const [row, {file}] of [...newest].sort()) {
     const rel = ref.slice(3);
     if (mark === 'D') { dirs.add(rel); continue; }
     if (!mark.startsWith('f:')) continue;
-    // Only TRACKED files are tree inputs: .git (a worktree's link file), __pycache__ and the like never appear in a
-    // diff, so they say nothing about whether the record still fits this tree.
     if (!blobs.has(rel)) continue;
     if (sha256At(rel) !== mark.slice(2)) { stale = rel; break; }
     inputs.add(rel);
   }
-  if (stale) { skipped.push(`${row} (${stale})`); continue; }
+  return {inputs, dirs, stale};
+};
+for (const [row, recs] of [...newest].sort()) {
+  if (!blobs.has(row)) { noFile++; continue; }  // a row that is not in this tree
+  recs.sort((a, b) => b.at - a.at);
+  let got = null, lastStale = null;
+  for (const r of recs.slice(0, 40)) { const f = fit(r.file); if (!f.stale) { got = f; break; } lastStale = lastStale || f.stale; }
+  if (!got) { skipped.push(`${row} (${lastStale})`); continue; }
+  const {inputs, dirs} = got; const stale = null;
   const sorted = [...inputs].sort();
   const digest = crypto.createHash('sha256').update(sorted.map(p => p + '\t' + blobs.get(p)).join('\n')).digest('hex');
   lines.push([row, digest, sorted.join(' '), [...dirs].sort().join(' ')].join('\t'));
