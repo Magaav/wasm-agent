@@ -110,3 +110,46 @@ fn a_refused_installer_settles_its_own_reservation() {
     assert!(!deploy_protocol::settle_refused(&other).unwrap());
     match previous {Some(v)=>std::env::set_var("WASM_AGENT_HOME",v),None=>std::env::remove_var("WASM_AGENT_HOME")}
 }
+#[test]
+fn a_top_level_session_retires_a_refused_deploy_after_the_node_restarted() {
+    // Measured 07/12: the reservation of a deploy refused with `refused(target_not_proven)` outlived a node restart.
+    // `retire-preinstall` then answered `preinstall_target_generation_changed` to everyone, and inside a turn it
+    // answered `requires_external_executor` before reading anything. No node runs in this fixture at all, and the
+    // turn marker is set: the installer's own record is enough, and the role (not the turn) is the door.
+    let _lock=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let home=std::env::temp_dir().join(format!("wa-retire-by-role-{}",std::process::id()));
+    let previous=std::env::var_os("WASM_AGENT_HOME");let turn=std::env::var_os("WASM_AGENT_IN_TURN");let role=std::env::var_os("WASM_AGENT_PROVENANCE");
+    std::env::set_var("WASM_AGENT_HOME",&home);std::env::set_var("WASM_AGENT_IN_TURN","1");std::env::set_var("WASM_AGENT_PROVENANCE","orchestrator");
+    let id="1796603855670497873-1682146-00000000000000000000";
+    let dir=sentinel_dir().join("deploy-protocol").join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let effect=json!({"schema":1,"id":id,"expected_sha":"a".repeat(40),"tree":"b".repeat(40),"phase":"admitted","target_pid":238875,"target_created":1457544});
+    std::fs::write(dir.join("effect.json"),serde_json::to_vec(&effect).unwrap()).unwrap();
+    let active=effect.clone();
+    let reserve=||std::fs::write(sentinel_dir().join("protocol-effect.json"),serde_json::to_vec(&active).unwrap()).unwrap();
+    // (1) bytes were installed: the record settles nothing, and the verb goes on to its generation proof and fails.
+    reserve();
+    let installed=json!({"verdict":"failed","ok":false,"node_sha256":"c".repeat(64),"detail":"refused(target_not_proven): no release"});
+    std::fs::write(dir.join("result.json"),serde_json::to_vec(&installed).unwrap()).unwrap();
+    let kept=deploy_protocol::retire_preinstall(id,"fixture").unwrap_err().to_string();
+    assert!(!kept.contains("external_executor"),"a top-level session is not refused for being in a turn: {kept}");
+    let still:Value=serde_json::from_slice(&std::fs::read(sentinel_dir().join("protocol-effect.json")).unwrap()).unwrap();
+    assert_eq!(still["phase"],"admitted","an install that wrote bytes keeps its reservation");
+    // (2) a child is turned away before anything is read.
+    std::env::set_var("WASM_AGENT_PROVENANCE","child");
+    assert!(deploy_protocol::retire_preinstall(id,"fixture").unwrap_err().to_string().contains("coordinator_only"));
+    std::env::set_var("WASM_AGENT_PROVENANCE","orchestrator");
+    // (3) the installer refused and installed nothing: retired, with the receipt the reservation is released by.
+    let refused=json!({"verdict":"failed","ok":false,"node_sha256":"","detail":"refused(target_not_proven): no release"});
+    std::fs::write(dir.join("result.json"),serde_json::to_vec(&refused).unwrap()).unwrap();
+    let receipt=deploy_protocol::retire_preinstall(id,"verified: nothing installed").unwrap();
+    assert_eq!(receipt["installation_occurred"],json!(false));assert_eq!(receipt["effect_replayed"],json!(false));
+    assert_eq!(receipt["operator_reason"],json!("verified: nothing installed"));
+    let settled:Value=serde_json::from_slice(&std::fs::read(sentinel_dir().join("protocol-effect.json")).unwrap()).unwrap();
+    assert_eq!(settled["phase"],"aborted_preinstall");
+    assert!(deploy_protocol::reservation_released(&settled).unwrap(),"released by evidence, with no node running");
+    match previous {Some(v)=>std::env::set_var("WASM_AGENT_HOME",v),None=>std::env::remove_var("WASM_AGENT_HOME")}
+    match turn {Some(v)=>std::env::set_var("WASM_AGENT_IN_TURN",v),None=>std::env::remove_var("WASM_AGENT_IN_TURN")}
+    match role {Some(v)=>std::env::set_var("WASM_AGENT_PROVENANCE",v),None=>std::env::remove_var("WASM_AGENT_PROVENANCE")}
+    let _=std::fs::remove_dir_all(home);
+}
