@@ -353,6 +353,23 @@ do
 end
 
 -- ----------------------------------------------------------------------------------------------------- deploy
+-- THE TREE PATH INSTALLS THE TIP (08/12: `--commit fdc35eee6977` was answered "requested" and a8d9618ad - the tip - was
+-- installed). A commit that is not the tip, with no release that installs it, is refused by name and nothing is asked.
+do
+  local saved = INSTALLED
+  INSTALLED = ("c"):rep(40)
+  local F, ran = world({ { "rev-parse --verify -q 'deadbeef^{commit}'", 0, SHA } })
+  local a = door.deploy(F, { commit = "deadbeef" })
+  shaped(a, "deploy/not the tip")
+  check(a.state == "request refused" and a.code == 1, "a commit that is not the tip is not asked of the tree path")
+  check(has(table.concat(a.facts, "\n"), "tree_path_installs_main_tip"), "and the refusal is named")
+  check(not did(ran, "request deploy"), "the sentinel is asked nothing")
+  F, ran = world({ { "rev-parse --verify -q 'bbbbbbb^{commit}'", 0, MAIN } })
+  a = door.deploy(F, { commit = "bbbbbbb" })
+  check(a.state == "requested" and did(ran, "request deploy") ~= nil, "naming the tip itself is still asked")
+  INSTALLED = saved
+end
+
 -- A SESSION OLDER THAN ITS NODE (factory-steps-1-3 item A, 08/12): the install verifies, but the process asking runs
 -- the tree it started with - the door says so instead of "installed".
 do
