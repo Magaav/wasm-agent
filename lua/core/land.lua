@@ -655,6 +655,37 @@ end
 -- <category> -> step name -> {action = "run"|"skip", why = <reason>, kind = <what the artifacts step writes>}.
 -- Data, so a reader can check the table above against the code and the report can print the reason of every
 -- skip.
+-- <run> <repo> -> the decision line when this release is Lua-only over a published host program, or nil (the
+-- compiled set). Asked of scripts/release-lua-only.sh in the release's own checkout; a missing script, an exit
+-- other than 0, or a `covered` answer (a release already holds these bytes: the compiled path knows that case)
+-- is nil, never a guess.
+function M.release_lua_only(run, repo)
+  local journal = (run and run.journal) or {}
+  local commit = tostring(journal.tree_commit or journal.main_sha or journal.base or "")
+  if commit == "" or not repo then return nil end
+  local script = slashes(repo) .. "/scripts/release-lua-only.sh"
+  if not read(script) then return nil end
+  local result = M.exec("bash " .. quote(script) .. " --repo " .. quote(slashes(repo)) .. " --commit " .. quote(commit), repo, 90) or {}
+  if (result.code or 1) ~= 0 then return nil end
+  local line = tostring(result.stdout or ""):match("release%-lua%-only: (lua_only: [^\r\n]+)")
+  return line
+end
+
+-- <plan> <lua_only line|nil> -> the plan, with the step set a RELEASE takes: lua-scripts-only when the change set is
+-- Lua-only AND the decision says a published release holds the host program; compiled otherwise. Pure, so the
+-- choice is tested without a cut.
+function M.release_steps(plan, lua_only)
+  if lua_only and plan.category == "lua-scripts-only" then
+    plan.steps = M.plan_steps("lua-scripts-only")
+    plan.lua_only = lua_only
+    plan.why = tostring(plan.why or "") .. "; " .. lua_only
+  else
+    plan.steps = M.plan_steps("compiled")
+    plan.lua_only = nil
+  end
+  return plan
+end
+
 function M.plan_steps(category)
   local function run(why) return { action = "run", why = why } end
   local function skip(why) return { action = "skip", why = why } end
@@ -2184,8 +2215,12 @@ impl.plan = function(run, options)
       plan.classifier, plan.unknown_paths, plan.rows_why = "release", nil, nil
       plan.why = "a release cut from main: the whole gate (" .. tostring(derived_why) .. "), then the node release"
     end
-    -- The release always publishes a version: its steps are the compiled set whatever the diff looks like.
-    plan.steps = M.plan_steps("compiled")
+    -- A RELEASE TAKES THE COMPILED STEP SET UNLESS IT IS LUA-ONLY OVER A PUBLISHED HOST PROGRAM (factory-steps-1-3
+    -- item A, measured 08/12: three cuts paid 320-359 s of cross-build and a node release for commits whose host
+    -- program was already published). scripts/release-lua-only.sh decides it - it publishes nothing, the cut stays
+    -- the one release path - and a Lua-only release is the cut's own lua-scripts-only set: the signed Lua-tree
+    -- record, no node release. Anything it cannot answer keeps the compiled set.
+    M.release_steps(plan, M.release_lua_only(run, repo))
     for _, name in ipairs({ "review", "merge", "push", "main" }) do
       plan.steps[name] = { action = "skip", why = "nothing to land: a release is cut from main's tip" }
     end
