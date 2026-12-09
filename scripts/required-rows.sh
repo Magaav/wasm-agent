@@ -133,7 +133,13 @@ elif [ "${WA_ENGINE_SELECTS:-}" = 1 ]; then
     . scripts/lib/whole-node-rows.sh
     engine_rows=$(wa_whole_node_filter <(printf '%s\n' "$engine_rows") "$base_ref" "${paths[@]}")
   fi
-  rows=$(printf '%s\n%s\n' "$core" "$engine_rows" | sed '/^$/d' | sort -u)
+  # THE RULES' LUA ROWS STAY (measured 09/12): a path rule names a Lua row the record cannot see read the path -
+  # a row that drives a served or PTY node, whose reads happen in another process (scripts/test-esc-cancel-served.lua
+  # for lua/core/chat.lua). The engine replaces the rules' CHECKS with the modules' checks; it never drops a Lua row
+  # a rule chose, so its selection is never narrower than the old rules on the rows they were written for.
+  rule_lua=$(printf '%s\n' "$rows" | grep -E '^scripts/test-[^/]+\.lua$' || true)
+  rows=$(printf '%s\n%s\n%s\n' "$core" "$engine_rows" "$rule_lua" | sed '/^$/d' | sort -u)
+  printf '# engine selection: %s Lua row(s) kept from the path rules\n' "$(printf '%s\n' "$rule_lua" | grep -c . || true)" >&2
   printf '# engine selection: %s module(s) planned, %s row(s) after CORE\n' \
     "$(printf '%s' "$plan_json" | node -e 'const p=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(String((p.prove||[]).length))')" \
     "$(printf '%s\n' "$rows" | sed '/^$/d' | wc -l)" >&2
