@@ -60,7 +60,10 @@ node scripts/lib/rust-reach.mjs --base "$diff_base" > "$work/paths" 2> "$work/re
 if [ "$rrc" = 0 ]; then
   mapfile -t paths < "$work/paths"
   # The base travels with the paths, so a path the diff DELETED is read as a deletion (scripts/lib/fast-rows.sh).
-  if [ "${#paths[@]}" -gt 0 ]; then WA_REQUIRED_BASE="$diff_base" bash scripts/required-rows.sh --paths "${paths[@]}" > "$work/required" 2> "$work/required.err"; rc=$?
+  # THE ENGINE SWITCH ASKS IN DIFF MODE (09/12): required-rows.sh consults the engine only for a branch diff, never
+  # for --paths, and ship-select.mjs then takes the checks it named - one selection, the one that was measured.
+  if [ "${WA_ENGINE_SELECTS:-}" = 1 ]; then bash scripts/required-rows.sh "$diff_base" > "$work/required" 2> "$work/required.err"; rc=$?
+  elif [ "${#paths[@]}" -gt 0 ]; then WA_REQUIRED_BASE="$diff_base" bash scripts/required-rows.sh --paths "${paths[@]}" > "$work/required" 2> "$work/required.err"; rc=$?
   else printf '# no path left once the Rust is followed\n' > "$work/required"; rc=0; fi
 elif [ "$rrc" = 3 ]; then rc=3; printf '*\n' > "$work/required"
 else

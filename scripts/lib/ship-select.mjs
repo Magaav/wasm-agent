@@ -141,6 +141,14 @@ export function select({fastText, changed, required = '', root = '.', read = p =
   // THE ROWS THAT PROVE THE MODULES ARE NOT THIS SELECTION TO MAKE. scripts/test-engine-plan.mjs (which proves every
   // module its plan names) is a gate_run in scripts/test.sh, and a gate is not narrowable - so a switched selection
   // narrows fast.sh rows and leaves the evidence rows untouched, by construction rather than by a list here.
+  // THE SWITCH WITHOUT A PLAN FILE (09/12): required-rows.sh is the one authority. Its engine branch is what was
+  // replayed and measured (the whole-node filter, the rules' Lua rows kept); this takes the checks it named, plus CORE.
+  if (engine && engine.fromRequired) {
+    for (const n of CORE) mark(n, 'core');
+    const set = new Set(all);
+    for (const line of required.split('\n')) { const n = line.trim(); if (set.has(n)) mark(n, 'required-rows.sh (engine) selected it'); }
+    return {names: all.filter((n) => why.has(n)), why};
+  }
   if (engine) {
     const modules = new Map((engine.map.modules || []).map((module) => [module.id, module]));
     const patternsOf = (module) => [...(module.paths || []), ...(module.wit || []), ...(module.tests || [])].map(toRegExp);
@@ -200,7 +208,10 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   // switch without a plan is a REFUSAL, not a silent fallback: a caller that meant to narrow and did not must hear it.
   let engine = null;
   const asked = process.env.WA_ENGINE_SELECTS === '1';
-  if (asked && !enginePlan) { console.error('ship-select: WA_ENGINE_SELECTS=1 but no --engine-plan <file> was given'); process.exit(2); }
+  // Switched with no plan file: the checks come from --required, which ship-check.sh then asks in diff mode (one
+  // authority). Switched with neither is still a refusal: nothing would say what the engine chose.
+  if (asked && !enginePlan && !required) { console.error('ship-select: WA_ENGINE_SELECTS=1 but neither --engine-plan nor --required was given'); process.exit(2); }
+  if (asked && !enginePlan) engine = {fromRequired: true};
   if (enginePlan) engine = {modules: JSON.parse(fs.readFileSync(enginePlan, 'utf8')).modules || [], map: JSON.parse(fs.readFileSync('factory/module-map.json', 'utf8'))};
   const {names, why} = select({fastText: fs.readFileSync(fast, 'utf8'), changed, required, engine});
   console.error(`ship-select: ${names.length} of ${checksOf(fs.readFileSync(fast, 'utf8')).size} checks for ${changed.length} changed path(s)`);
