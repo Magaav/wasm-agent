@@ -43,6 +43,17 @@ function newestEngine() {
   return best && best.bin;
 }
 const ENGINE = newestEngine();
+const HERE = path.dirname(new URL(import.meta.url).pathname);
+const BASE_OF = (m) => git('rev-parse', `${m}^1`).trim();
+// The record steps of scripts/required-rows.sh, through the owner's functions ($0 = lib dir, $1 = selected file).
+const WIDEN = [
+  'set -u -o pipefail; lib=$0; sel=$1; shift',
+  '. "$lib/fast-rows.sh"; . "$lib/recorded-readers.sh"',
+  'a=$(wa_recorded_always) || exit 4; printf "%s\\n" "$a" | cut -f1',
+  'w=$(wa_recorded_widen "$sel" "$@") || exit 4; printf "%s\\n" "$w" | grep "^add" | cut -f2 || true',
+  'u=$(wa_recorded_unknown_paths "$@") || exit 4',
+  'if [ -n "$u" ]; then g=$(wa_recorded_rows_with_changed_inputs) || exit 4; printf "%s\\n" "$g" | cut -f1; fi',
+].join('\n');
 if (!ENGINE) { console.error('engine-select-replay: no wa-engine binary (pass --engine)'); process.exit(2); }
 
 const bare = (name) => {
@@ -124,6 +135,32 @@ try {
         const rows = new Set((core.stdout || '').split('\n').filter(Boolean));
         for (const id of engine.planned) for (const c of byId.get(id).checks) rows.add(c);
         engine.rows = [...rows];
+        // WHAT required-rows.sh DOES AFTER THE ENGINE, so the replay judges the real selection: (1) the whole-node rows
+        // are filtered by what their node loads (scripts/lib/whole-node-rows.sh), (2) the record widens - every Lua row
+        // whose recorded input or listed directory is a changed path, and every Lua row the record has no line for.
+        const filt = spawnSync('bash', ['-c', '. "$0" && wa_whole_node_filter /dev/stdin "$1" "${@:2}"', path.join(HERE, 'lib', 'whole-node-rows.sh'), P, ...paths],
+          {cwd: REPO, encoding: 'utf8', input: engine.rows.join('\n') + '\n',
+           env: {...process.env, WA_WHOLE_NODE_ROWS: path.join(HERE, '..', 'factory', 'whole-node-rows.txt'), WA_LOADED_DIR: path.join(gitDir, 'wa-factory', 'loaded')}});
+        if (filt.status === 0) { engine.dropped = engine.rows.length - filt.stdout.split('\n').filter(Boolean).length; engine.rows = filt.stdout.split('\n').filter(Boolean); }
+        // The widening is the OWNER's (scripts/lib/recorded-readers.sh), never a copy here: run in this landing's tree
+        // (its row inventory and fast-path.exclude) with this tree's record and library - the rows that read
+        // everything, the recorded readers of the changed paths, and the rows whose inputs moved when a path is unknown.
+        const sel = path.join(os.tmpdir(), `wa-replay-sel-${process.pid}`);
+        fs.writeFileSync(sel, engine.rows.join('\n') + '\n');
+        // THE RECORD AS OF THE LANDING'S BASE, from the ledger (scripts/records-from-ledger.mjs --rev): a record measured
+        // on a later tree is unusable on an older one, so replaying with today's record would select everything.
+        const rec = path.join(os.tmpdir(), `wa-replay-rec-${process.pid}.tsv`);
+        const gen = spawnSync('node', [path.join(HERE, 'records-from-ledger.mjs'), '--rev', BASE_OF(M), '--out', rec], {cwd: REPO, encoding: 'utf8', timeout: 600000});
+        const wid = gen.status === 0
+          ? spawnSync('bash', ['-c', WIDEN, path.join(HERE, 'lib'), sel, ...paths], {cwd: tree, encoding: 'utf8', env: {...process.env, WA_RECORDED_ROWS: rec}})
+          : {status: 4, stderr: `record generation failed: ${(gen.stderr || '').trim().slice(0, 120)}`};
+        fs.rmSync(rec, {force: true});
+        fs.rmSync(sel, {force: true});
+        const widened = new Set(engine.rows);
+        if (wid.status === 0) for (const r of wid.stdout.split('\n').filter(Boolean)) widened.add(r);
+        else { engine.whole = true; engine.why = `record widening failed: ${(wid.stderr || '').trim().slice(0, 120)}`; }
+        engine.widened = widened.size - engine.rows.length;
+        engine.rows = [...widened];
       }
     }
     drop(tree); drop(base);
@@ -135,9 +172,9 @@ try {
     const engMissed = engine.whole ? [] : reds.filter((r) => !engSet.has(r));
     results.push({merge: M.slice(0, 12), tip: T.slice(0, 12), subject, paths: paths.length,
       old: oldWhole ? '*' : oldRows.length, engine: engine.whole ? '*' : engine.rows.length, engine_why: engine.why,
-      planned: engine.planned, reds, proof_logs: proof.logs, old_missed: oldMissed, engine_missed: engMissed});
+      planned: engine.planned, reds, proof_logs: proof.logs, old_missed: oldMissed, engine_missed: engMissed, dropped: engine.dropped || 0, widened: engine.widened || 0});
     const r = results[results.length - 1];
-    console.log(`${r.merge} paths=${String(r.paths).padStart(3)} old=${String(r.old).padStart(4)} engine=${String(r.engine).padStart(4)} reds=${r.reds.length} missed(old/eng)=${r.old_missed.length}/${r.engine_missed.length} ${r.subject}${r.engine_why ? '  [' + r.engine_why + ']' : ''}${r.engine_missed.length ? '  ENGINE MISSED: ' + r.engine_missed.join(',') : ''}`);
+    console.log(`${r.merge} paths=${String(r.paths).padStart(3)} old=${String(r.old).padStart(4)} engine=${String(r.engine).padStart(4)} reds=${r.reds.length} missed(old/eng)=${r.old_missed.length}/${r.engine_missed.length} ${r.subject}${r.engine_why ? '  [' + r.engine_why + ']' : ''}${r.engine_missed.length ? '  ENGINE MISSED: ' + r.engine_missed.join(',') : ''}${r.dropped ? '  whole-node dropped ' + r.dropped : ''}`);
   }
 } finally {
   fs.rmSync(scratch, {recursive: true, force: true});
