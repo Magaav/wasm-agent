@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # scripts/lib/whole-node-rows.sh - a whole-node row is left out only for a Lua-only change its node did not load.
 #
-# WHAT THIS CAN FAIL ON: a row dropped for a change it loads; a row dropped for a compiled, script or row-file
-# change; a row dropped with no list, or with a list measured on a tree that is not an ancestor of the base;
+# WHAT THIS CAN FAIL ON: a row dropped for a change it loads (a Lua test row file its node loaded included); a row
+# dropped for a compiled, script or driver change; a Lua+test-row change that cannot drop anything;
+# a row dropped with no list, or with a list measured on a tree that is not an ancestor of the base;
 # a row that is not a whole-node row touched at all; a dropped row that is not named.
 set -uo pipefail
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -37,6 +38,13 @@ out=$(run lua/core/factory_door.lua rust/wa-host/src/main.rs)
 ok $(has "$out" undo-pty && echo 0 || echo 1) "a compiled path in the change keeps every whole-node row"
 out=$(run lua/core/factory_door.lua scripts/test-undo-pty.mjs)
 ok $(has "$out" undo-pty && echo 0 || echo 1) "a script (the row's own file included) keeps the row"
+out=$(run lua/core/factory_door.lua scripts/test-factory-door.lua)
+ok $(has "$out" undo-pty && echo 1 || echo 0) "a Lua change with its Lua test row still drops a row whose node loaded neither: $out"
+printf 'scripts/test-undo-row.lua\n' >> "$WA_LOADED_DIR/undo-pty.txt"
+out=$(run lua/core/factory_door.lua scripts/test-undo-row.lua)
+ok $(has "$out" undo-pty && echo 0 || echo 1) "a Lua test row the node loaded keeps the row"
+out=$(run lua/core/factory_door.lua scripts/lib/fast-rows.sh)
+ok $(has "$out" undo-pty && echo 0 || echo 1) "a script that is not a Lua test row keeps the row"
 rm -f "$WA_LOADED_DIR/undo-pty.txt"
 out=$(run lua/core/factory_door.lua)
 ok $(has "$out" undo-pty && echo 0 || echo 1) "no list: the row is kept"
