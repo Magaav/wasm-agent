@@ -52,6 +52,13 @@ first_failing_line() { # <lines file> <section> <name> -> that row's first faili
 items="$(git rev-parse --git-common-dir)/wa-factory"; mkdir -p "$items"
 started=$(date +%s)
 
+# THE ENGINE SWITCH IS A TRACKED FILE (09/12): factory/engine-selects holds 0 or 1, read from the tree this run
+# proves. A proof (wa factory land) and a landing (wa-land-lane.service) run in two environments, so the switch
+# cannot be an environment flip; turning the engine on is a reviewed landing of this file, and off is its revert.
+# An explicit WA_ENGINE_SELECTS still wins, for a measurement.
+if [ -z "${WA_ENGINE_SELECTS:-}" ] && [ "$(tr -d '[:space:]' < factory/engine-selects 2>/dev/null)" = 1 ]; then
+  export WA_ENGINE_SELECTS=1; say "engine selects (factory/engine-selects = 1)"
+fi
 full=0
 # NODE RUST BECOMES THE LUA IT REACHES (scripts/lib/rust-reach.mjs): the changed paths, with a crate compiled into
 # the node replaced by the Lua files that call what its hunks define. Its cargo rows are fast.sh's own choice.

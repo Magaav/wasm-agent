@@ -68,6 +68,10 @@ ok(reach({changed: ['rust/components/codemode/src/lib.rs'], hunks, lua: LUA}).pa
   'a component is not node Rust: it passes through to the selectors unchanged');
 
 // A red ship check is the queue's verdict, by name.
+// THE ENGINE SWITCH IS ONE TRACKED FILE (09/12): 0 or 1, and ship-check reads it.
+const sw = fs.readFileSync(path.join(ROOT, 'factory/engine-selects'), 'utf8').trim();
+ok(sw === '0' || sw === '1', 'factory/engine-selects is 0 or 1 (' + sw + ')');
+ok(/factory\/engine-selects/.test(fs.readFileSync(path.join(ROOT, 'scripts/ship-check.sh'), 'utf8')) && /export WA_ENGINE_SELECTS=1/.test(fs.readFileSync(path.join(ROOT, 'scripts/ship-check.sh'), 'utf8')), 'ship-check reads factory/engine-selects and exports the switch');
 ok(typeof shipOutcome === 'function' && SHIP_CHECK === 'bash scripts/ship-check.sh', 'the ship check command is one constant the queue imports');
 const red = shipOutcome({code: 1, output: 'FAIL lua scripts/test-x.lua (exit 1): fast.sh\'s own line\nship-check: 2 failing\n'
   + 'SHIP-FAIL esc-stops-pty (red twice here, green twice on main abc1234)\nSHIP-FAIL rust-x (section rust: charged here)\n'}, {failures: []});
