@@ -41,6 +41,8 @@ local BASE = {
   { "list-units 'wa-release-cut-", 0, "" },
   { "list-units 'wa-deploy-", 0, "" },
   { "wa_deploy_proven", 1 },
+  -- Installed and the tip differ in something a node loads, unless a case says otherwise.
+  { "wa_compiled_inputs_digest", 1 },
   { "wa-sentinel' status", 0, "  node:      up    port 8799  pid 1 (wa serve)" },
   { "/session/owner", 0, json.encode({ session = { id = "sess-1", user_id = "master" } }) },
   { "wa-sentinel' request deploy", 0, "  requested deploy: /data/sentinel/requests/1-2-3.json" },
@@ -353,6 +355,41 @@ do
 end
 
 -- ----------------------------------------------------------------------------------------------------- deploy
+-- THE CHECKOUT IS BEHIND ORIGIN/MAIN (08/12: a release cut pushed its index commit; scripts/deploy.sh installs the
+-- checkout's HEAD). The door targets what the tree path installs: installed when HEAD is installed, and it says why.
+do
+  local saved = INSTALLED
+  local HEAD = ("d"):rep(40)
+  INSTALLED = HEAD
+  local F, ran = world({ { "rev-parse HEAD", 0, HEAD }, { "merge-base --is-ancestor " .. HEAD, 0 } })
+  local a = door.deploy(F, {})
+  shaped(a, "deploy/checkout behind")
+  check(a.state == "installed" and not did(ran, "request deploy"), "the checkout's HEAD is installed: nothing is asked again")
+  check(has(table.concat(a.facts, "\n"), "ahead of the checkout"), "and the answer says origin/main is ahead of the checkout")
+  INSTALLED = saved
+end
+
+-- THE TIP CHANGES NOTHING THIS NODE LOADS (08/12: a release cut writes its index commit onto main, and the door asked the
+-- sentinel again for byte-identical bytes). Same binary inputs, Lua tree and scripts read as installed - and nothing is asked.
+do
+  local saved = INSTALLED
+  INSTALLED = ("e"):rep(40)
+  local F, ran = world({ { "wa_compiled_inputs_digest", 0 } })
+  local a = door.deploy(F, {})
+  shaped(a, "deploy/same bytes")
+  check(a.state == "installed" and a.code == 0, "a tip that changes nothing this node loads is installed")
+  check(not did(ran, "request deploy"), "and the sentinel is asked nothing")
+  check(did(ran, "verify-deployed.sh' --commit " .. INSTALLED) ~= nil, "the install verified is the installed commit")
+  check(has(table.concat(a.facts, "\n"), "changes nothing this node loads"), "and the answer says why")
+  F, ran = world({ { "wa_compiled_inputs_digest", 0 } })
+  a = door.next(F, {})
+  check(a.state == "up to date", "next agrees: up to date")
+  F, ran = world({})
+  a = door.deploy(F, {})
+  check(a.state == "requested", "bytes that differ are still asked")
+  INSTALLED = saved
+end
+
 -- THE TREE PATH INSTALLS THE TIP (08/12: `--commit fdc35eee6977` was answered "requested" and a8d9618ad - the tip - was
 -- installed). A commit that is not the tip, with no release that installs it, is refused by name and nothing is asked.
 do
