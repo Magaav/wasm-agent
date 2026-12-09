@@ -626,7 +626,7 @@ gate_run bash scripts/test-cut-builds-own.sh                                # th
 # the Lua tree its bytes embed (lua_inputs=), and scripts/upgrade.sh - the one path that installs new
 # bytes - refuses a cover on a tree-less node unless that tree equals the target commit's, by name.
 gate_run bash scripts/test-cover-lua.sh                                    # a cover carries another commit Lua: the tree-less door refuses it, by name
-gate_run bash scripts/test-release-lua-only.sh                             # a Lua-only commit over a published host program is released by a signed record: 0 component bytes, never claimed installable by download
+gate_run bash scripts/test-release-lua-only.sh                             # a release is planned Lua-only (signed Lua-tree record, no node release) only over a published host program; it publishes nothing itself
 gate_run bash scripts/test-deploy-hold-never-fails-our-load.sh             # a hold under our own load waits or proceeds, never fails at the bound (72bd8ec22)
 gate_run bash scripts/test-deploy-sweep-after-record.sh                  # a refused second deploy never sweeps a live install's staged file (Fable 25/11)
 gate_run bash scripts/test-installer-doors.sh                              # a scratch run reads its OWN unit and its OWN port, never the operator's (Fable 25/11)

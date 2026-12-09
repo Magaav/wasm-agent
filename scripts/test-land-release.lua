@@ -93,6 +93,20 @@ must("git -C " .. repo .. " worktree remove --force " .. c41, "clean the tree", 
 local no_tag, no_tag_why = land.release_paths({ id = "case41c", journal = { repo = repo, base = base_main } }, repo)
 eq(no_tag, nil, "with no released tag reachable there is no derived change set")
 contains(tostring(no_tag_why), "no released tag", "and the fallback says why", tostring(no_tag_why))
+-- ---------------------------------------------------------------- case 41d: a Lua-only release (factory-steps-1-3 item A)
+-- A release whose change set is Lua-only AND whose host program a release already holds takes the cut's own
+-- lua-scripts-only step set (signed Lua-tree record, no node release); without that answer it stays compiled.
+local cover = "lua_only: node-e77432a309bc holds the host program of bbbbbbbbbbbb (compiled_inputs=6522d9b11362) and components.lock is unchanged: 0 component bytes, no node release (3 s)"
+local lplan = land.release_steps(land.build_plan({ id = "case41d", journal = { repo = tree_root } }, { "lua/core/factory_door.lua" }), cover)
+eq(lplan.lua_only, cover, "a Lua-only release names the cover it stands on")
+eq(lplan.steps.artifacts.kind, "lua-tree", "and its artifacts are the Lua-tree record")
+eq(lplan.steps.ship.action, "skip", "it ships no node release")
+eq(lplan.steps.publish.action, "skip", "and publishes none")
+local cplan = land.release_steps(land.build_plan({ id = "case41e", journal = { repo = tree_root } }, { "lua/core/factory_door.lua" }), nil)
+eq(cplan.steps.ship.action, "run", "with no cover the same Lua change is released compiled (a node release)")
+eq(cplan.lua_only, nil, "and names no cover")
+local rplan2 = land.release_steps(land.build_plan({ id = "case41f", journal = { repo = tree_root } }, { "rust/Cargo.toml" }), cover)
+eq(rplan2.steps.ship.action, "run", "a compiled change set is compiled whatever the decision said")
 -- ---------------------------------------------------------------- case 42: the drop box is optional for a release
 -- Measured 05/12: a cut spent eight minutes in collect on `git fetch oc-in` and the plan then needed nothing
 -- from it. A release lands nothing, so an unreachable drop box is a warning on its path, not a refusal.

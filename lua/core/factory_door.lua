@@ -342,6 +342,14 @@ function M.release(F, opts)
     if last ~= "" then facts[#facts + 1] = "last step: " .. last end
     return answer(door, "cutting", facts, again, "a cut published in 7-13 min (07/12); this only reads")
   end
+  -- A LUA-ONLY RELEASE PUBLISHES NO NODE RELEASE (land.lua: the cut's lua-scripts-only set, chosen when a published
+  -- release holds this host program): its signed Lua-tree record is the release, and a tree node installs it.
+  if journal and journal.result == "done" and type(journal.plan) == "table" and journal.plan.lua_only then
+    facts[#facts + 1] = tostring(journal.plan.lua_only)
+    facts[#facts + 1] = "cut " .. tostring(journal.run) .. " signed the Lua-tree record; no node release, 0 component bytes"
+    return answer(door, "released (Lua only)", facts, "wa factory deploy",
+      "it installs the tree on this node; a node installed from a release (no checkout) needs the next compiled release")
+  end
   if journal and type(journal.publish) == "table" and journal.publish.state == "published" then
     facts[#facts + 1] = tostring(tag) .. " is published (cut " .. tostring(journal.run) .. ")"
     facts[#facts + 1] = is == nil and "the download check did not answer in 45 s" or "its assets do not all answer by download yet"
@@ -361,35 +369,16 @@ function M.release(F, opts)
   local record = (F.health_record and F.health_record()) or decode(F.read(F.health_record_path())) or {}
   if record.sha == sha and record.verdict == "green" then
     facts[#facts + 1] = "factory health judged " .. short(sha) .. " green at " .. tostring(record.at)
-    -- PUBLISH ONLY WHAT IS NEW (factory-steps-1-3 item A, measured 08/12): a cut re-runs the gate health already
-    -- judged (772-884 s), cross-builds both targets (320-359 s) and deploys the peers. When a published release
-    -- already holds this commit's host program (same compiled_inputs=) and components.lock did not move, the only
-    -- new bytes are the Lua tree: scripts/release-lua-only.sh signs its record with the release key and publishes
-    -- it (seconds), and nothing else is built, uploaded or deployed. Exit 3 is "not Lua-only": the cut below runs.
-    local lcode, lout, lerr = sh(F, "bash " .. q(root .. "/scripts/release-lua-only.sh") .. " --repo " .. q(repo)
-      .. " --commit " .. sha .. " --publish", repo)
-    if lcode == 0 then
-      -- (Lua patterns have no alternation: the lines kept are named one prefix at a time.)
-      for _, line in ipairs(lines_of(lout, 8)) do
-        local said = line:gsub("^release%-lua%-only: ", "")
-        for _, prefix in ipairs({ "binary cover", "covered", "released already", "components", "signed", "published", "seconds" }) do
-          if said:sub(1, #prefix) == prefix then facts[#facts + 1] = said break end
-        end
-      end
-      return answer(door, "released (Lua only)", facts, "wa factory deploy",
-        "it installs the tree on this node; a release-mode node still needs a node release (wa release cut --commit " .. short(sha) .. ")")
-    elseif lcode ~= 3 then
-      for _, line in ipairs(lines_of(lerr ~= "" and lerr or lout, 4)) do facts[#facts + 1] = line:sub(1, 300) end
-      return answer(door, "Lua-only release refused", facts, again, "after what the refusal names is settled", 1)
-    end
-    for _, line in ipairs(lines_of(lout, 8)) do
-      if line:match("not_lua_only") then facts[#facts + 1] = (line:gsub("^release%-lua%-only: ", "")) end
-    end
-    local ccode, cout, cerr = sh(F, "wa release cut --commit " .. sha, repo)
+    -- PEERS ARE NOT PART OF THIS NODE'S RELEASE (factory-steps-1-3 item A, measured 08/12): the last three cuts each
+    -- published and then exited 1 on the openclaw peer deploy, so a release that had shipped read as failed. The
+    -- cut publishes, signs and proves itself here; a peer takes the release when it is updated, and its failure is
+    -- that peer's, never this release's. With the deploy skipped, canaries asks this node only ("fleet: not asked").
+    local ccode, cout, cerr = sh(F, "wa release cut --commit " .. sha .. " --no-deploy", repo)
     for _, line in ipairs(lines_of(cout ~= "" and cout or cerr, 12)) do
       if line:match("^release: queued") or line:match("^release: refused") or line:match("^release: next") then facts[#facts + 1] = line end
     end
     if ccode ~= 0 then return answer(door, "cut refused", facts, again, "after what the refusal names is settled", 1) end
+    facts[#facts + 1] = "peers are not deployed by this release (--no-deploy): each takes it when it is updated"
     return answer(door, "cut started", facts, again, "a cut published in 7-13 min (07/12); this only reads")
   end
   if record.sha == sha then

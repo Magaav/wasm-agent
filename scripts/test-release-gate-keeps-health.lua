@@ -302,6 +302,28 @@ local shipped = io.open("scripts/factory-health-allow.txt"):read("a") or ""
 ok(contains(shipped, "factory-locks") and contains(shipped, "fast-skip-count"),
   "and this repository's own allow-list names the two rows measured on 01/12")
 
+-- THE RACE OF 08/12: the record says green and the log does not have the line yet. The keep asks the record first,
+-- exactly as the cut's admission does (M.health_verdict_text), so the gate is kept instead of re-run.
+do
+  local record_path = sh("mktemp")
+  local file = io.open(record_path, "w")
+  file:write('{"schema":1,"sha":"' .. a .. '","at":"2026-12-08T23:39:33Z","ok":true,"verdict":"green","counts":{"checks":746,"passed":744,"failed":0,"skipped":2},"failed":[]}')
+  file:close()
+  local saved_path, saved_log = land.health_record_path, land.health_log
+  land.health_record_path = function() return record_path end
+  land.health_log = function() return "" end  -- the log has no line for it yet
+  local kept_now, why_now = land.health_gate_keep(run_of("k-race", a, ta))
+  ok(kept_now ~= nil and kept_now.commit == a, "a commit the RECORD judged green is kept even before the log has its line (the 08/12 race)", why_now)
+  -- ...and a red record is never kept, whatever the log says.
+  file = io.open(record_path, "w")
+  file:write('{"schema":1,"sha":"' .. a .. '","at":"t","ok":false,"verdict":"red","counts":{"failed":1},"failed":[{"name":"scripts/test-x.lua"}]}')
+  file:close()
+  land.health_log = function() return "2026-12-08T23:42:23Z factory-health: " .. a:sub(1, 12) .. " judged: 0 reverted, 0 not reverted, 0 flaky, 0 blocking green\n" end
+  kept_now, why_now = land.health_gate_keep(run_of("k-red", a, ta))
+  ok(kept_now == nil, "a red record about that commit is not overruled by an older green line in the log", why_now)
+  land.health_record_path, land.health_log = saved_path, saved_log
+  os.remove(record_path)
+end
 sh("rm -rf " .. q(repo))
 -- ONLY WHAT HEALTH RAN IS KEPT (Fable's read 01/12): of the six gate checks health's full run executes fast and
 -- prompt-docs; the other four run in the gate even when the verdict is green.
