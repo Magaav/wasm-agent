@@ -24,7 +24,10 @@ wa_whole_node_filter() {
   local dir="${WA_LOADED_DIR:-$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/wa-factory/loaded}"
   local lua_only=1 p row list tree
   [ "$#" -gt 0 ] || lua_only=0
-  for p in "$@"; do case "$p" in lua/*.lua) ;; *) lua_only=0 ;; esac; done
+  # A Lua test row (scripts/test-*.lua) counts as Lua too: a feature ships its Lua with its row, and a whole-node
+  # node that dofiles a row file has it in its loaded list, so the list check below keeps that row. The drivers of
+  # the whole-node rows are .mjs/.py/.sh files, never matched here, so a changed driver keeps every row.
+  for p in "$@"; do case "$p" in lua/*.lua|scripts/test-*.lua) ;; *) lua_only=0 ;; esac; done
   while IFS= read -r row; do
     [ -n "$row" ] || continue
     if [ "$lua_only" = 1 ] && [ -f "$wn_file" ] && grep -qxF -- "$row" "$wn_file" 2>/dev/null; then
