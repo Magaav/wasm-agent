@@ -443,6 +443,7 @@ function M.deploy(F, opts)
   local root = M.scripts_root(F, repo)
   fetch(F, repo)
   local sha = main_tip(F, repo)
+  local tip = sha
   if opts.commit then
     local code, named = sh(F, "git -C " .. q(repo) .. " rev-parse --verify -q " .. q(opts.commit .. "^{commit}"))
     if code ~= 0 then return answer(door, "unknown commit", { tostring(opts.commit) .. " is not a commit this checkout has" }, "wa factory deploy", nil, 1) end
@@ -518,6 +519,14 @@ function M.deploy(F, opts)
   end
   local reason = "wa factory deploy: install " .. short(sha) .. (opts.commit and "" or " (origin/main)")
   local function request(protocol)
+    -- THE TREE PATH INSTALLS ORIGIN/MAIN'S TIP, WHATEVER THE DOOR WAS ASKED (measured 08/12: `--commit fdc35eee6977`
+    -- was answered "requested", and the sentinel installed a8d9618ad, the tip - a compiled install of a commit health had
+    -- not judged yet). The request carries no commit, so a commit that is not the tip is refused HERE, by name, and
+    -- nothing is asked.
+    if not protocol and opts.commit and tip and sha ~= tip then
+      return 1, "", "tree_path_installs_main_tip: the tree path installs origin/main's tip " .. short(tip) ..
+        ", not " .. short(sha) .. " - deploy the tip, or publish a release of " .. short(sha) .. " (wa factory release --commit " .. short(sha) .. ")"
+    end
     local command = q(sentinel) .. " request deploy --if-no-pending"
     if protocol then command = command .. " --expected-sha " .. sha .. " --owner " .. q(owner) end
     return sh(F, command .. " --session " .. q(who.session)
