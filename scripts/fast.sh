@@ -2252,6 +2252,7 @@ check fast-rows bash scripts/test-fast-rows.sh
 # run is built from (scripts/required-rows.sh) and the stated default for a path nothing accounts for: the
 # three landings of 23/11 (_orch/bisect-reds.out) were all a narrowed run that drew nothing of what it changed.
 check required-rows bash scripts/test-required-rows.sh
+check whole-node-rows bash scripts/test-whole-node-rows.sh
 # The runner own line about the suite-lock queue (scripts/lib/lock-wait.sh, item 1 of 23/11): a real flock(2)
 # holder, a real file, no suite lock and no node.
 check lock-wait bash scripts/test-lock-wait.sh
