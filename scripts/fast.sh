@@ -1152,6 +1152,22 @@ else
     if [ "$all_rust" = 1 ] || grep -q "^rust/$crate/" <<< "$changed"; then crates="$crates $crate"; fi
   done
   grep -qE '^rust/(Cargo\.(toml|lock))$' <<< "$changed" && [ "$all_rust" = 0 ] && crates=" wa-sqlite wa-host wa-host-support wa-governance wa-term wa-rendezvous wa-kernel-runtime wa-capabilities wa-operation wa-jobs wa-graph wa-mesh wa-tls"
+  # ANY CHANGED WORKSPACE CRATE IS TESTED (10/12). The list above is explicit, and a crate left out of it is a crate
+  # whose tests never run however it changed: measured 10/12, change/clean-guards changed rust/wa-disk and its proof
+  # ran the whole Lua suite (2178 s) but not one wa-disk test. A changed rust/<crate>/ that has a Cargo.toml and is a
+  # workspace member is added here; one that is not a member is left to the members check above (cargo would refuse
+  # `-p` for it). Unknown membership (the members line cannot be read) adds the crate anyway: a red that names it is
+  # better than a test that silently did not run.
+  if [ "$all_rust" = 0 ]; then
+    fast_members=$(sed -n 's/^members *= *\[\(.*\)\]/\1/p' rust/Cargo.toml 2>/dev/null | tr -d ' "' | tr ',' '\n')
+    while IFS= read -r one; do
+      [ -n "$one" ] && [ -f "rust/$one/Cargo.toml" ] || continue
+      case " $crates " in *" $one "*) continue ;; esac
+      if [ -n "$fast_members" ] && ! grep -qx -- "$one" <<< "$fast_members"; then continue; fi
+      crates="$crates $one"
+      echo "fast: rust - $one changed and is a workspace member: its tests run (not in the explicit list)"
+    done <<< "$(sed -n 's#^rust/\([^/]*\)/.*#\1#p' <<< "$changed" | sort -u)"
+  fi
   if [ -z "$crates" ]; then echo "fast: rust - no crate touched"; fi
   # A RUST ROW GETS ITS OWN HOME (review r2, item 3). Two wa-capabilities tests (operations::
   # adoption_survives_the_relay_deadline and operations::await_returns_at_its_own_wait) START REAL
