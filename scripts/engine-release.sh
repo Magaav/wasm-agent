@@ -16,6 +16,8 @@
 # asked first with an empty source; only when it refuses for an artifact nobody built are the components built.
 #
 # Env: WA_ENGINE_HOME (default ~/.wasm-agent/engine: channel/ and releases/ live there).
+#      WA_ENGINE_STORE (default: the engine's own, ~/.wasm-agent/factory/store) - a test points it at a scratch store.
+#      WA_COMPONENTS_DIR_LIVE (default ~/.wasm-agent/components) - where pinned bytes are taken from.
 set -u
 out="${1:-}"
 [ -n "$out" ] || { echo 'usage: scripts/engine-release.sh <out-dir>' >&2; exit 2; }
@@ -23,6 +25,7 @@ mkdir -p "$out" || { echo "engine_release_failed: setup: cannot create $out" >&2
 out=$(cd "$out" && pwd)
 root="${WA_ENGINE_HOME:-$HOME/.wasm-agent/engine}"
 mkdir -p "$root/channel" "$root/releases" "$out/components"
+store=(); [ -n "${WA_ENGINE_STORE:-}" ] && store=(--store "$WA_ENGINE_STORE")
 ms() { echo $(( $(date +%s%N) / 1000000 )); }
 fail() { echo "engine_release_failed: $1: $2" >&2; exit 3; }
 say() { echo "engine-release $1 $2"; }
@@ -42,7 +45,29 @@ t=$(ms)
 say lock_ms $(( $(ms) - t ))
 say lock_digest "$(awk -F'\t' '/lock written/{print $2}' "$out/lock.txt")"
 
-publish() { "$engine" publish --tree . --lock "$out/lock.json" --channel "$root/channel" --source "$out/components" > "$out/publish.txt" 2>&1; }
+# PINNED BYTES WIN (10/12). A component with a line in components.lock is installed by the node's deploy as exactly
+# those bytes, and a component with a path dependency does not rebuild to them in another checkout path (Cargo's
+# `-C metadata` hashes the absolute path - components.lock and docs/COMPONENTS.md, "Reproducible builds"). Measured
+# 10/12: the engine's own build matched the live bytes for 21 of 22 components and differed for whatsapp-index. So
+# for every pinned component the bytes the engine publishes are the pinned ones, taken from the live components dir
+# ONLY when their sha256 is the lock's line - never a guess, and a mismatch is left to the build.
+live="${WA_COMPONENTS_DIR_LIVE:-$HOME/.wasm-agent/components}"
+overlay_pinned() {
+  local name sha size f n=0
+  while read -r name sha size; do
+    case "$name" in ''|'#'*) continue ;; esac
+    f="$live/$name.wasm"
+    [ -f "$f" ] || continue
+    [ "$(sha256sum < "$f" | cut -c1-64)" = "$sha" ] || continue
+    cp "$f" "$out/components/$name.wasm" && printf '%s\n' "$sha" > "$out/components/$name.wasm.sha256" || return 1
+    [ -f "$live/$name.json" ] && cp "$live/$name.json" "$out/components/$name.json"
+    n=$((n + 1))
+  done < components.lock
+  say pinned_from_lock "$n"
+}
+overlay_pinned || fail pinned "the pinned bytes could not be copied"
+
+publish() { "$engine" publish "${store[@]}" --tree . --lock "$out/lock.json" --channel "$root/channel" --source "$out/components" > "$out/publish.txt" 2>&1; }
 t=$(ms)
 if ! publish; then
   say publish_needs_build "$(tail -n 1 "$out/publish.txt" | cut -c1-160)"
@@ -50,6 +75,7 @@ if ! publish; then
   WA_COMPONENTS_DIR="$out/components" bash scripts/build-components.sh > "$out/build-components.log" 2>&1 \
     || fail components-build "$(tail -n 2 "$out/build-components.log" | tr '\n' ' ' | cut -c1-200)"
   say components_build_ms $(( $(ms) - b ))
+  overlay_pinned || fail pinned "the pinned bytes could not be copied over the build"
   t=$(ms)
   publish || fail publish "$(tail -n 2 "$out/publish.txt" | tr '\n' ' ' | cut -c1-200)"
 fi
@@ -65,7 +91,7 @@ say stage_ms $(( $(ms) - t ))
 say folder "$folder"
 
 t=$(ms)
-if "$engine" verify --tree . --folder "$folder" > "$out/verify.txt" 2>&1; then verdict=green; else verdict=red; fi
+if "$engine" verify "${store[@]}" --tree . --folder "$folder" > "$out/verify.txt" 2>&1; then verdict=green; else verdict=red; fi
 say verify_ms $(( $(ms) - t ))
 say verify "$verdict $(grep -m1 '^release verify' "$out/verify.txt" | tr '\t' ' ' | cut -c1-120)"
 [ "$verdict" = green ] || fail verify "$(grep -m3 'RED' "$out/verify.txt" | tr '\n' ' ' | cut -c1-200)"
