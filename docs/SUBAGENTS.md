@@ -259,8 +259,31 @@ No transcript is summarized, deleted or rewritten by inspection.
   provider reader at each streamed chunk (a native effect on I/O), and the child
   loop checks it between steps. A cancel that arrives while the provider is quiet
   lands at the next chunk or at the child's deadline.
-- A `running`/`accepted` record left by another boot reads `unknown`, with no
-  replay. Durable records live at `<data>/subagents/<id>/record.json`; the record
+- **A subagent is a session (`kind='child'`); its lifecycle is on its session row** (phase 1 of the
+  subagent redesign). The runtime writes every transition onto the child's row in the node's ledger
+  (`rust/wa-capabilities/src/subagents/session_row.rs`): `state` (queued, running, paused, completed,
+  failed, cancelled, lost), `result`, `error`, `run_started_at`, `settled_at`, `lease_until`,
+  `host_pid`/`host_boot`, `timeout_s`; a settled row is final. `status`, `result`, `await`, `list` and
+  `lookup_session` read that row whenever this process's runtime does not hold the task, so a child
+  the CLI started is visible to `wa serve` and the reverse (`lua/core/child_state.lua`). The task table
+  keeps execution only: the thread, the cancel flag, the resume blob. `cancel` of a child another
+  process executes is refused by name (`subagent_runs_in_another_process`).
+- **Lease and `lost`.** A running child renews `lease_until` at each step boundary (not each tool
+  call; `WASM_AGENT_CHILD_LEASE_S`, default 120). A queued/running row whose lease expired is settled
+  `lost`, with its reason, when its host process is gone, when that pid re-executed itself (a newer
+  boot is recorded for it), or when the run passed its own timeout plus a grace; a live host keeps
+  its child running past an expired lease. A lost child frees its parent's slot and is delivered once
+  like any settlement. `unknown` is never a model-facing state.
+- **One delivery.** `delivered_at`/`delivered_via` is a single compare-and-set: an `await` or a
+  `result` that returns a settled child claims it (`await`/`result`), the completion notice claims it
+  (`notice`) before it is enqueued, and a settlement already delivered is skipped by the outbox with
+  its reason. The packet's report is read from the row's `result` when a `status` receipt carries none.
+- Rows of children admitted before this existed are backfilled once from their records
+  (`child_state.backfill`, meta key `child_state_backfill:v1`); a settlement whose completion row is
+  not still waiting is marked delivered (`backfill`) so nothing is re-announced. `child_completions`
+  stays the outbox and the old tables are kept; nothing is dropped.
+- A `running`/`accepted` record left by another boot is `unknown` to that runtime's own table, with
+  no replay; the facade answers from the session row instead. Durable records live at `<data>/subagents/<id>/record.json`; the record
   keeps the resolved spec, the terminal result and its `accounting` - the provider
   and model that served the run and the provider-reported prompt/completion/cache/
   cost totals, with `usage.available=false` and a reason when nothing was reported

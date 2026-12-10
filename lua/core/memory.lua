@@ -336,6 +336,34 @@ local function migrate()
   exec("CREATE INDEX IF NOT EXISTS sessions_owner_idx ON sessions(user_id, node_id, updated_at)")
   -- Status coverage must not visit transcript payload pages on every metadata refresh.
   exec("CREATE INDEX IF NOT EXISTS messages_status_coverage ON messages(session_id,seq) WHERE role<>'summary'")
+  -- A SUBAGENT IS A SESSION (subagent redesign, phase 1). A child's lifecycle lives on its own session row, the one
+  -- truth every process reads: `wa serve` sees a child the CLI started, and the completion outbox settles it
+  -- without asking the in-memory table of a process that may be gone (lua/core/child_state.lua). The runtime writes
+  -- every transition (rust/wa-capabilities/src/subagents/session_row.rs); `parent_session_id` above is the parent.
+  -- `kind`: 'main' | 'child'. `child_id`: the newest subagent task of this session (a continuation re-arms it).
+  -- `state`: queued|running|paused|completed|failed|cancelled|lost ('' for a main session). `result`: the settled
+  -- result as JSON text. `lease_until`: renewed at the child's step boundaries; a lease that expired while its host
+  -- process (`host_pid`/`host_boot`) is gone settles the row `lost`. `delivered_at`/`delivered_via`: the ONE
+  -- compare-and-set that makes a settlement reach its parent once (await, result, or the completion notice).
+  -- Defaults keep every existing row a 'main' session with no lifecycle; child rows are backfilled once from
+  -- record.json (child_state.backfill). No old table is dropped.
+  add_column("sessions", "kind", "TEXT NOT NULL DEFAULT 'main'")
+  add_column("sessions", "child_id", "TEXT NOT NULL DEFAULT ''")
+  add_column("sessions", "profile", "TEXT NOT NULL DEFAULT ''")
+  add_column("sessions", "state", "TEXT NOT NULL DEFAULT ''")
+  add_column("sessions", "result", "TEXT")
+  add_column("sessions", "error", "TEXT NOT NULL DEFAULT ''")
+  add_column("sessions", "run_started_at", "REAL")
+  add_column("sessions", "settled_at", "REAL")
+  add_column("sessions", "lease_until", "REAL")
+  add_column("sessions", "last_progress_at", "REAL")
+  add_column("sessions", "delivered_at", "REAL")
+  add_column("sessions", "delivered_via", "TEXT NOT NULL DEFAULT ''")
+  add_column("sessions", "timeout_s", "INTEGER NOT NULL DEFAULT 0")
+  add_column("sessions", "host_pid", "INTEGER NOT NULL DEFAULT 0")
+  add_column("sessions", "host_boot", "TEXT NOT NULL DEFAULT ''")
+  exec("CREATE INDEX IF NOT EXISTS sessions_child_idx ON sessions(child_id) WHERE kind='child'")
+  exec("CREATE INDEX IF NOT EXISTS sessions_child_parent_idx ON sessions(parent_session_id, state) WHERE kind='child'")
   exec("CREATE TRIGGER IF NOT EXISTS sessions_changed AFTER UPDATE ON sessions " ..
        "WHEN NEW.changed_at = OLD.changed_at BEGIN " ..
        "UPDATE sessions SET changed_at = unixepoch('subsec') WHERE id = NEW.id; END")
