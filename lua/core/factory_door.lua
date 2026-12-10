@@ -508,6 +508,14 @@ function M.deploy(F, opts)
         facts[#facts + 1] = stale.why
         return answer(door, "installed, this session is stale", facts, "restart this session: it runs the tree it started with")
       end
+      -- THE ENGINE HALF, ADVISORY (factory-ground-up item 1 (b), 10/12): the newest signed engine release, verified and
+      -- installed into a preview, compared pin by pin with the live components. It writes nothing live and never
+      -- changes this answer; it is the record the switch to the engine's deploy is judged on.
+      if sh(F, "test -f " .. q(root .. "/scripts/engine-deploy.sh")) == 0 then
+        local _, eout = sh(F, "timeout 60 bash " .. q(root .. "/scripts/engine-deploy.sh") .. " 2>&1 | tail -n 8", repo)
+        local line = eout:match("engine%-deploy compare ([^\n]+)") or eout:match("engine_deploy_failed: ([^\n]+)")
+        if line then facts[#facts + 1] = "engine (advisory): " .. line:sub(1, 240) end
+      end
       return answer(door, "installed", facts, "none - this node runs " .. short(sha) .. " and the install verifies")
     end
     return answer(door, "installed, not verified", facts, "bash " .. root .. "/scripts/verify-deployed.sh --commit " .. sha, "it names each check that differs", 1)
