@@ -52,6 +52,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
+import {pathToFileURL} from 'node:url';
 import {git, gitOk, compiledInput} from './landing-queue.mjs';
 
 // One row per manifest `scripts/deploy.sh` (or the publisher it calls) builds with `--locked`. The
@@ -194,7 +195,26 @@ function checkCompiledInputs({root, commit}) {
     return {state: 'skip', detail: `the deploy's classifier could not be run here (${lastLines(shell.stderr) || `exit ${shell.status}`})`};
   }
   const theirs = new Set(shell.stdout.split('\n').filter(Boolean));
-  const mine = new Set(paths.filter(file => compiledInput(file)));
+  // THE TREE'S OWN QUEUE RULE, NOT THE LANE'S (10/12). The shell classifier above is read from the tree being
+  // landed; the queue's must be too. Comparing the tree's shell rule with the compiledInput THIS PROCESS imported -
+  // the lane's running copy, i.e. main's - refused every change to the classification itself: #133 and #137
+  // (change/compiled-inputs-data, both copies changed together, 0 differences in the tree) were rejected with
+  // "queue-only factory/..." because the lane still ran main's rule. Changing one copy first would instead make
+  // every later landing disagree. So the tree's scripts/lib/landing-queue.mjs classifies here, in a child process;
+  // a tree without it, or one whose module cannot be loaded, falls back to the lane's copy (the rule before 10/12).
+  let mine = null;
+  let source = 'the lane';
+  const treeQueue = path.join(root, 'scripts', 'lib', 'landing-queue.mjs');
+  if (fs.existsSync(treeQueue)) {
+    const program = `import {compiledInput} from ${JSON.stringify(pathToFileURL(treeQueue).href)};
+      import fs from 'node:fs';
+      const out = fs.readFileSync(0, 'utf8').split('\\n').filter(Boolean).filter(file => compiledInput(file));
+      process.stdout.write(out.join('\\n') + '\\n');`;
+    const treeRun = run(process.execPath, ['--input-type=module', '-e', program],
+      {cwd: root, timeout: 120000, input: `${paths.join('\n')}\n`});
+    if (treeRun.ok) { mine = new Set(treeRun.stdout.split('\n').filter(Boolean)); source = 'the tree'; }
+  }
+  if (!mine) mine = new Set(paths.filter(file => compiledInput(file)));
   const onlyShell = [...theirs].filter(file => !mine.has(file));
   const onlyQueue = [...mine].filter(file => !theirs.has(file));
   if (onlyShell.length || onlyQueue.length) {
@@ -206,7 +226,7 @@ function checkCompiledInputs({root, commit}) {
   const digestOf = run('bash', ['-c', '. "$1" && wa_compiled_inputs_digest "$2" "$3"', '_', lib, root, commit], {cwd: root, timeout: 240000});
   const digest = digestOf.stdout.trim().split('\n').pop() || '';
   return {state: 'ok', digest,
-    detail: `${mine.size} of ${paths.length} path(s) are compiled inputs and both classifiers agree${digest ? ` (release digest ${digest.slice(0, 12)})` : ''}`};
+    detail: `${mine.size} of ${paths.length} path(s) are compiled inputs and both classifiers agree (the queue's rule from ${source})${digest ? ` (release digest ${digest.slice(0, 12)})` : ''}`};
 }
 
 // The whole gate. `dir` is the queue's state directory (the pinned worktree is made under it, never
