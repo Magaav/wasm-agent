@@ -237,4 +237,17 @@ ok(settled.count == 1 and settled.error == nil and settled.served_by == "opencla
 ok(fresh_asks == 1 and job_reads == 1,
   "the question is asked once and its job read once, never re-asked: " .. json.encode({ fresh = fresh_asks, reads = job_reads }))
 
+-- ---- 8. On the account node, a continuation reaches the component with its job ---------------
+-- Measured 10/12 on openclaw: each row's request() kept only its schema fields, so the __job a routed caller
+-- sent never reached the component, which queued the same question again (jobs 719..725, one call).
+local seen
+install({ "whatsapp_contacts" }, function(verb)
+  return function(request) seen = json.decode(request); return json.encode({ op = verb, count = 1, candidates = {} }) end
+end)
+host.service = function() return json.encode({ { name = "wa-whatsapp", state = "running" } }) end
+local own = routed_ctx({ "openclaw" }, function() error("the account node must not route to a peer") end)
+tools.dispatch(memory, "mcp_whatsapp_contacts", { q = "Victor", limit = 3, __job = 725, __wait_ms = 900 }, "master", own)
+ok(type(seen) == "table" and seen.__job == 725 and seen.__wait_ms == 900 and seen.q == "Victor",
+  "the component is asked for the named job, not a new one: " .. json.encode(seen))
+
 print("whatsapp route ok (" .. checks .. " checks)")
