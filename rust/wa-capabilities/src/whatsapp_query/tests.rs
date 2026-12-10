@@ -946,3 +946,30 @@ fn a_media_file_of_any_size_the_node_will_keep_is_answered_with_its_path() {
     // clamp is `Request::validate`'s, asserted on the rule in `rust/wa-whatsapp-index/src/lib.rs`
     // (`max_bytes` stops at `MAX_STORED_BYTES`), so the host does not state it a second time here.
 }
+
+/// THE CONTINUATION OF A PENDING QUERY READS ITS OWN JOB, ON EVERY DOOR (10/12). Measured on openclaw: the
+/// component answered every job in ~2 s and every caller still read `_slow`, because the generic door
+/// (`ask_text_in`, which every `mcp_whatsapp_*` tool takes) ignored `__job` and queued the question again - and a
+/// settled job no longer answers a repeated question (23/11), so the answer was never read.
+#[test]
+fn a_continuation_on_the_text_door_reads_the_answered_job_instead_of_asking_again() {
+    let (_host, q) = queue("continue-text");
+    let args = serde_json::json!({"q": "Laura", "limit": 1});
+    let first = ask_text_in(&q, "contacts", &args, 1, BUILD);
+    assert_eq!(first["error"], "whatsapp_contacts_slow", "{first}");
+    let id = first["id"].as_u64().expect("the handle");
+    let wa_queue::TakeOutcome::Job(taken) = q.take(seam::queue(), COMPONENT, None).unwrap() else {
+        panic!("the job must be takeable");
+    };
+    assert_eq!(taken.id.0, id);
+    let answer = serde_json::json!({"ok": true, "op": "contacts", "candidates": [{"chat": "15550000001@lid", "name": "Laura"}], "count": 1});
+    q.done_by(taken.id, COMPONENT, &serde_json::to_vec(&answer).unwrap()).unwrap();
+    // The executor's continuation: the id and the remaining budget, nothing of the question.
+    let continued = ask_text_in(&q, "contacts", &serde_json::json!({"__job": id, "__wait_ms": 50}), 50, BUILD);
+    assert_eq!(continued["ok"], true, "the continuation reads the settled answer: {continued}");
+    assert_eq!(continued["count"], 1);
+    assert_eq!(continued["job"], id, "the answer names the job it came from");
+    // And it asked nothing again: no second job exists.
+    assert!(q.job(wa_queue::JobId(id + 1)).unwrap().is_none(), "a continuation never queues the question again");
+}
+
