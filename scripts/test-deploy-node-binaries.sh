@@ -454,7 +454,7 @@ for p in rust/Cargo.toml wit/x.wit Cargo.lock components.lock rust/README.md scr
   wa_compiled_input "$p" || fail "$p is a compiled input and was not classified as one"
 done
 ok
-for p in docs/a.md README.md lua/core/x.lua scripts/deploy.sh ui/index.html tests/x.sh skills/x/SKILL.md releases/index-linux.json; do
+for p in docs/a.md README.md lua/core/x.lua scripts/deploy.sh ui/index.html tests/x.sh skills/x/SKILL.md releases/index-linux.json factory/module-map.json factory/engine-selects measure/x.sh records/rows.tsv; do
   wa_compiled_input "$p" && fail "$p is not a compiled input and was classified as one"
 done
 ok

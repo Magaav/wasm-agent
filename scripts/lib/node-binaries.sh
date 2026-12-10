@@ -111,7 +111,11 @@ wa_compiled_input() {
     # releases/ is the release lane's own publication index (releases/index-linux.json, written by every compiled cut's
     # linux step straight onto main): nothing builds it. As a compiled input it moved compiled_inputs= on every cut's
     # own commit, so the commit after a release was never Lua-only and its deploy rebuilt the binary (measured 08/12).
-    lua/*|docs/*|tests/*|ui/*|modules/*|skills/*|jobs/*|benchmarks/*|review/*|reviews/*|review-evidence/*|fixtures/*|vault/*|scripts/*|releases/*)
+    # factory/, measure/ and records/ are the factory's own data (the module map, the engine switch, measurements,
+    # row records): no build script and no include_str! reads them (rust/wa-engine reads the module map at run
+    # time). As compiled inputs they made 30 of the last 300 main commits rebuild the host for a data edit, and a
+    # proof on 10/12 rebuilt for factory/engine-selects alone (measured 10/12).
+    lua/*|docs/*|tests/*|ui/*|modules/*|skills/*|jobs/*|benchmarks/*|review/*|reviews/*|review-evidence/*|fixtures/*|vault/*|scripts/*|releases/*|factory/*|measure/*|records/*)
       # Not compiled - except the scripts that ARE build inputs: the code-mode bundle and its provisioning
       # decide what a release binary embeds (publish-node-binaries.sh sets WA_CODEMODE_BUILD_ASSETS).
       case "$path" in
@@ -130,7 +134,8 @@ wa_compiled_input() {
 # reclassified) MUST invalidate every old manifest's digest rather than silently re-match, and bumping this
 # string is how it does that.
 # /2 (08/12): releases/ is no longer a compiled input.
-WA_COMPILED_INPUTS_SCHEMA='wasm-agent-compiled-inputs/2'
+# /3 (10/12): factory/, measure/ and records/ are no longer compiled inputs.
+WA_COMPILED_INPUTS_SCHEMA='wasm-agent-compiled-inputs/3'
 
 # THE INPUTS THE BINARY EMBEDS, READ OUT OF THE BUILD THAT EMBEDS THEM.
 #
