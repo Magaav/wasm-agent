@@ -917,10 +917,10 @@ end
 --- Reads follow the same route sends do (operator decision, 11/11; the read half measured missing on
 -- 13/11). The answer is the owner's, unchanged, plus `served_by`/`asked_owner` - a refusal it makes
 -- travels as it was, because it is the owner's decision. What the loop adds is only this: the owner's
--- OWN queue may legitimately be busy, and its `..._slow` answer names a job that the same call reads
--- again (the request is the dedupe key, so re-asking scans nothing twice). So a slow owner is re-asked
--- inside `M.WAIT.read_s`, and when that budget ends the model gets the owner's own answer with the id
--- and the one call that collects it - never a retry loop, and never a local job.
+-- OWN queue may legitimately be busy, and its `..._slow` answer names a job. So a slow owner is asked
+-- again inside `M.WAIT.read_s` FOR THAT JOB (`__job`: a settled job releases its dedupe claim, so the same
+-- arguments alone would queue a new one), and when that budget ends the model gets the owner's own answer
+-- with the id and the one call that collects it - never a retry loop, and never a local job.
 ---
 --- `ctx.remote_call`, `ctx.owner_catalog` and `ctx.whatsapp_wait.sleep` are the doors a test drives it
 -- through; a real caller passes none of them.
@@ -939,9 +939,15 @@ function M.routed(owner, tool, args, ctx)
   end
   local started, pause, asked = clock_s(), M.WAIT.first_s, 0
   local answer
+  -- A NAMED JOB IS CONTINUED, NOT RE-ASKED (10/12, measured on openclaw: jobs 707..711 were the same contacts
+  -- query, each answered in ~2 s and never read). Since 23/11 a settled job releases its dedupe claim, so
+  -- re-sending the same arguments after the owner answered queues a NEW job every round. Once the owner
+  -- names its job, the loop asks for that job (`__job`), which the owner's door settles
+  -- (rust/wa-capabilities/src/whatsapp_query.rs ask_text_in).
+  local ask = args
   while true do
     asked = asked + 1
-    answer = M.forward(owner, tool.name, args, call)
+    answer = M.forward(owner, tool.name, ask, call)
     if type(answer) ~= 'table' then return unreachable_answer(owner) end
     if answer.error == 'whatsapp_owner_unreachable' then
       -- The owner did not answer the call at all: that is a refusal, not a job to keep waiting on.
@@ -949,6 +955,11 @@ function M.routed(owner, tool, args, ctx)
     end
     local slow = type(answer.error) == 'string' and answer.error:find('_slow$') ~= nil
     if not slow then break end
+    if tonumber(answer.id) and (type(ask) ~= 'table' or ask.__job == nil) then
+      ask = {}
+      for key, value in pairs(type(args) == 'table' and args or {}) do ask[key] = value end
+      ask.__job = tonumber(answer.id)
+    end
     local left = budget - (clock_s() - started)
     if left <= 0 then break end
     local slept = sleep(math.min(pause, left))
@@ -958,15 +969,15 @@ function M.routed(owner, tool, args, ctx)
   answer.asked_owner = owner
   answer.served_by = answer.served_by or owner
   if type(answer.error) == 'string' and answer.error:find('_slow$') then
-    -- The account node's own queue is busy: its id is the handle, and the same arguments are the same
-    -- job, so one more call reads it instead of scanning again. Not an error, and not a local queue.
+    -- The account node's own queue is busy: its id is the handle, and a call that names it (`__job`) reads
+    -- that job instead of asking again. Not an error, and not a local queue.
     answer.ok = true
     answer.state = 'pending'
     answer.waited_s = waited_since(started)
     answer.reads = asked
-    answer.resume = tool.name .. ' with the same arguments (the same job: no second scan)'
-    answer.note = 'the account node has not finished this read yet; ask the same call again - it reads '
-      .. 'the same job on ' .. owner .. ', and nothing is queued on this node'
+    answer.resume = tool.name .. ' with __job=' .. tostring(answer.id) .. ' (reads that job; the same arguments alone would ask again)'
+    answer.note = 'the account node has not finished this read yet; ask again naming __job=' .. tostring(answer.id)
+      .. ' - it reads that job on ' .. owner .. ', and nothing is queued on this node'
   end
   return answer
 end

@@ -213,10 +213,28 @@ ok(pending.ok == true and pending.state == "pending" and pending.id == 7,
   "a busy account node answers pending with ITS job id: " .. json.encode(pending))
 ok(pending.served_by == "openclaw" and type(pending.waited_s) == "number" and type(pending.reads) == "number",
   "the pending answer says who holds the job and how long it waited: " .. json.encode(pending))
-ok(tostring(pending.resume):find("same arguments", 1, true) ~= nil,
+ok(tostring(pending.resume):find("__job=7", 1, true) ~= nil,
   "the pending answer names the one call that collects it: " .. json.encode(pending))
 ok(#sleeps >= 1 and sleeps[1] == 0.5, "a busy account node is re-asked with backoff, not in a spin: " .. json.encode(sleeps))
 ok(pending.waited_s >= 1 and pending.reads >= 2,
   "the bounded wait went round before answering pending: " .. json.encode({ waited_s = pending.waited_s, reads = pending.reads }))
+
+-- ---- 7. The owner answers the job it named: the loop reads it instead of asking again --------
+-- Measured 10/12 on openclaw: the loop re-sent the same arguments every round, and since a settled job
+-- releases its dedupe claim (23/11) each round was a NEW job (707..711, all answered, none read).
+local fresh_asks, job_reads = 0, 0
+local answers_its_job = routed_ctx({ "openclaw" }, function(_, _, args)
+  if type(args) == "table" and args.__job == 9 then
+    job_reads = job_reads + 1
+    return { ok = true, op = "contacts", count = 1, candidates = { { chat = "5551@s.whatsapp.net" } } }
+  end
+  fresh_asks = fresh_asks + 1
+  return { error = "whatsapp_contacts_slow", id = 9, state = "queued", owner = "openclaw" }
+end)
+local settled = tools.dispatch(memory, "mcp_whatsapp_contacts", { q = "Victor", limit = 3 }, "master", answers_its_job)
+ok(settled.count == 1 and settled.error == nil and settled.served_by == "openclaw",
+  "the owner's answer to its named job reaches the caller: " .. json.encode(settled))
+ok(fresh_asks == 1 and job_reads == 1,
+  "the question is asked once and its job read once, never re-asked: " .. json.encode({ fresh = fresh_asks, reads = job_reads }))
 
 print("whatsapp route ok (" .. checks .. " checks)")
