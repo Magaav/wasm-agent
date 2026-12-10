@@ -89,4 +89,12 @@ ok '[ "$rc" = 0 ] && [ ! -d "$co/target/m-fixture" ]' 'and the same verb deletes
 mkdir -p "$work/not-build"
 ok '! bash "$lib" --path "$work/not-build" >/dev/null 2>&1' 'a directory that is not build output is refused'
 ok '[ -d "$work/not-build" ]' 'and is left alone'
+# A COLD DIR IS HELD (10/12): a named target that does not exist yet (the release cut's, after the cap evicted it
+# while idle) is created by the hold and protected from the cap from the first byte on.
+( wa_build_hold_write "$target/release-cold" "cold publish" >/dev/null; sleep 300 ) & h5=$!
+for _ in $(seq 50); do [ -d "$target/release-cold/.wa-build.hold.d" ] && break; sleep 0.1; done
+ok 'bash "$lib" held "$target/release-cold" 2>/dev/null | grep -qx held' 'a hold on a dir that does not exist yet creates it and holds it'
+WASM_AGENT_BUILD_CAP_BYTES=1 WASM_AGENT_BUILD_GRACE=0 bash "$lib" capenforce - > "$work/out" 2> "$work/err"
+ok '[ -d "$target/release-cold" ]' 'and the cap leaves it alone'
+kill "$h5" 2>/dev/null; wait "$h5" 2>/dev/null
 echo "onebuild hold: $n checks passed"
