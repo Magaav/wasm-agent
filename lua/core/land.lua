@@ -452,7 +452,7 @@ end
 -- hosts differ: the build needs a toolchain, the signature needs the vault's admin listener, and the ship
 -- needs a git remote. Keeping them apart is what makes a rerun of one of them cheap - and a signature that
 -- arrives after a stopped run is not thrown away with the build.
-M.STEPS = { "collect", "plan", "review", "merge", "gate", "push", "main", "artifacts", "sign", "ship", "publish", "deploy", "canaries", "linux", "fresh", "report" }
+M.STEPS = { "collect", "plan", "review", "merge", "gate", "push", "main", "artifacts", "sign", "ship", "publish", "engine", "deploy", "canaries", "linux", "fresh", "report" }
 
 -- ---------------------------------------------------------------- the LANDING (FACTORY.md rule 10)
 --
@@ -818,7 +818,8 @@ end
 -- for an internal name, and a step this run does not have writes nothing at all.
 M.EVENT_STEP = { collect = "collected", plan = "planned", review = "reviewed", merge = "merged", gate = "gate",
   tests = "tests", push = "pushed", main = "main", install = "installed", health = "main-health",
-  artifacts = "artifacts", sign = "signed", ship = "shipped", publish = "published", linux = "linux-channel",
+  artifacts = "artifacts", sign = "signed", ship = "shipped", publish = "published", engine = "engine-release",
+  linux = "linux-channel",
   fresh = "fresh-install", deploy = "deployed", report = "reported" }
 -- A step whose fact has two halves: `installed` says the record named the landing, `install-verified` says the
 -- node runs THIS landing's Lua. Two rows, in that order, written only when the step answered green (a failed
@@ -3961,6 +3962,65 @@ impl.sign = function(run, options)
   end
   return true, { detail = string.format("signed on %s (key %s)",
     signer.kind == "local" and "this node" or tostring(signer.node), tostring(key_id)) }
+end
+
+-- engine: THE MODULE RELEASE BESIDE THE NODE RELEASE (factory-ground-up item 1, 10/12) - ADVISORY.
+-- scripts/engine-release.sh writes the engine's lock for this tree, publishes only the artifacts the engine channel
+-- lacks, stages the release folder and verifies it with the modules' own fixtures; this step then signs that lock's
+-- SHA256SUMS with the SAME signer and key as the node release (`sign` above) and verifies it with the same verifier.
+-- Measured 10/12 on main aa4efb5c0 in a scratch home: lock 123 ms, publish 92 ms (a second publish of the same lock
+-- uploaded nothing, 9 ms), stage 72 ms, verify 673 ms, activate 7 ms; the builds dominate (engine 159 s, components
+-- 305 s, both cold). It is ADVISORY until it has agreed with the node path (law 13): every failure is recorded here
+-- and in the journal, and the step still answers done, so the node release - already published - is never
+-- held back by it. A tree without rust/wa-engine has nothing to release beside the node.
+impl.engine = function(run, options)
+  local evidence = sink(run, "engine")
+  local tree, sha = run.tree, tostring(run.journal.tree_commit or "")
+  local record = { commit = sha, at = now() }
+  run.journal.engine = record
+  local function advisory(why)
+    record.ok, record.why = false, why
+    evidence("ADVISORY (the node release is not affected): " .. tostring(why) .. "\n")
+    save(run)
+    return true, { detail = "advisory, not proved: " .. tostring(why) }
+  end
+  if not read(slashes(tree) .. "/rust/wa-engine/Cargo.toml") or not read(slashes(tree) .. "/scripts/engine-release.sh") then
+    record.ok, record.why = nil, "no module engine in this tree"
+    return true, { detail = "no module engine in this tree (rust/wa-engine, scripts/engine-release.sh): nothing to release beside the node" }
+  end
+  local out = M.run_dir(run.id) .. "/engine"
+  local command = "bash scripts/engine-release.sh " .. quote(out)
+  evidence(command_line("engine release", command))
+  local started = host.now()
+  local result = M.exec(command, slashes(tree), 2400)
+  evidence((result.stdout or "") .. (result.stderr or ""))
+  for key, value in tostring(result.stdout or ""):gmatch("engine%-release (%S+) ([^\r\n]*)") do record[key] = value end
+  record.seconds = math.floor((host.now() - started) * 10 + 0.5) / 10
+  if (result.code or 1) ~= 0 then
+    return advisory(first_line(tostring(result.stderr or "") ~= "" and result.stderr or result.stdout))
+  end
+  local sums = out .. "/SHA256SUMS"
+  local signer, problem = M.signer(options)
+  if not signer then return advisory("no signer: " .. tostring(problem and (problem.error or problem.detail) or "unknown")) end
+  local signed
+  if signer.kind == "local" then
+    signed = M.exec("bash scripts/sign-release.sh " .. quote(sums) .. " " .. quote(sums .. ".sig"), slashes(tree), 900)
+  else
+    signed, problem = M.sign_on_node(signer.node, sums, sums .. ".sig", evidence)
+    if not signed then return advisory("not signed on " .. tostring(signer.node) .. ": " .. tostring(problem and (problem.error or problem.detail))) end
+  end
+  evidence((signed.stdout or "") .. (signed.stderr or ""))
+  if (signed.code or 1) ~= 0 then return advisory("the lock was not signed: " .. first_line(tostring(signed.stderr or "") .. tostring(signed.stdout or ""))) end
+  local verify = M.exec(". scripts/lib/release-signing.sh && wa_release_verify_sums " .. quote(out), slashes(tree), 300)
+  evidence((verify.stdout or "") .. (verify.stderr or ""))
+  if (verify.code or 1) ~= 0 then return advisory("the lock's signature does not verify against this tree's keys: " .. first_line(verify.stderr ~= "" and verify.stderr or verify.stdout)) end
+  record.ok, record.signed = true, true
+  record.key_id = tostring(read(sums .. ".sig") or ""):match("key%s+(%S+)")
+  save(run)
+  return true, { detail = string.format("engine lock %s signed (key %s), %s; staged %s; verify %s; %.1f s (advisory)",
+    tostring(record.lock_digest or "?"), tostring(record.key_id or "?"), tostring(record.publish or "publish ?"),
+    tostring(record.folder or "?"):match("([^/]+)$") or "?", tostring(record.verify or "?"):match("^(%S+)") or "?",
+    record.seconds or 0) }
 end
 
 -- ship: the release set becomes the orphan commit `artifacts/node-<sha12>` on the incoming repository - and a
