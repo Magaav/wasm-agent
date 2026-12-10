@@ -364,6 +364,9 @@ local function migrate()
   add_column("sessions", "host_boot", "TEXT NOT NULL DEFAULT ''")
   exec("CREATE INDEX IF NOT EXISTS sessions_child_idx ON sessions(child_id) WHERE kind='child'")
   exec("CREATE INDEX IF NOT EXISTS sessions_child_parent_idx ON sessions(parent_session_id, state) WHERE kind='child'")
+  -- The completion tick asks every two seconds for live child rows whose lease expired; without this it scans
+  -- every session (one per subagent ever started).
+  exec("CREATE INDEX IF NOT EXISTS sessions_child_lease_idx ON sessions(state, lease_until) WHERE kind='child'")
   exec("CREATE TRIGGER IF NOT EXISTS sessions_changed AFTER UPDATE ON sessions " ..
        "WHEN NEW.changed_at = OLD.changed_at BEGIN " ..
        "UPDATE sessions SET changed_at = unixepoch('subsec') WHERE id = NEW.id; END")
