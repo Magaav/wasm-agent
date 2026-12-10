@@ -49,6 +49,10 @@
 #     and test-whatsapp-send.lua already compare wa-email's and wa-whatsapp's snapshots with the published
 #     contract, byte for byte, and those snapshots are now a generator's output - a round that edits the
 #     canonical WIT never selects them, and the merge's regenerate would change what they judge.
+#   * scripts/test-orchestration-mode.lua joined on 2026-12-10 with Phase 6 (orchestration = permission only):
+#     it reads the GENERATED lua/core/refusal_codes.lua to assert the retired routing codes are absent from the
+#     inventory, so the pairing scripts/test-fast-rows.sh enforces makes it a whole-tree row - a round that
+#     regenerates the inventory elsewhere would never select the row that judges it. Its own run is seconds.
 #   * scripts/test-host-capability-names.lua is the fourth kind and arrived 24/11 with the check itself: its
 #     verdict is over EVERY file under lua/ - it refuses a `host.<name>` the registry does not have, as r4b's
 #     `host.delete_file` was nil on every live tick - so a round that WRITES a lua/ file is the round that can
@@ -101,7 +105,8 @@ wa_fast_core_rows() {
     scripts/test-land-fresh.lua \
     scripts/test-release-channel-e2e.lua \
     scripts/test-event-ledger.lua scripts/test-product-version.lua \
-    scripts/test-refusal-contract.lua scripts/test-tool-schema-fidelity.lua scripts/test-codemode-parity.lua \
+    scripts/test-refusal-contract.lua scripts/test-orchestration-mode.lua \
+    scripts/test-tool-schema-fidelity.lua scripts/test-codemode-parity.lua \
     scripts/test-tool-args-parity.lua \
     scripts/test-bash-field-parity.lua \
     scripts/test-edit-aliases.lua \
