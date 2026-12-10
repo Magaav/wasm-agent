@@ -167,12 +167,45 @@ local VERSION_ONLY={node=true,npm=true,cargo=true,go=true,python=true,python3=tr
 -- `find` predicates that act instead of test: run a program, delete, or write a file.
 local FIND_ACTS={['-exec']=true,['-execdir']=true,['-ok']=true,['-okdir']=true,['-delete']=true,
   ['-fls']=true,['-fprint']=true,['-fprint0']=true,['-fprintf']=true}
--- An environment prefix that makes a read verb run something else (git's external diff/pager/ssh,
--- the dynamic loader, a shell's startup file).
-local function hostile_env(name)
-  return name:match('^GIT_')~=nil or name:match('^LD_')~=nil or name=='BASH_ENV' or name=='ENV'
-    or name:match('PAGER$')~=nil or name=='EDITOR' or name=='VISUAL'
+-- The environment prefixes a read may carry: locale, time zone and terminal presentation. Every
+-- other name is refused - PATH/IFS, *_CONFIG_PATH (ripgrep's config adds --pre), PERL5OPT,
+-- PYTHON*, NODE_OPTIONS, GIT_*, LD_*, BASH_ENV, *PAGER, EDITOR - an allowlist, because each tool
+-- grows new variables that load or run code and a denylist only learns about them afterwards.
+local SAFE_ENV={LANG=true,LANGUAGE=true,TZ=true,NO_COLOR=true,TERM=true,COLUMNS=true,LINES=true}
+local function safe_env(name)
+  return SAFE_ENV[name]==true or name:match('^LC_[%u_]+$')~=nil
 end
+
+-- `word` names the long option `full` or an abbreviation of it at least `min` characters long (GNU
+-- getopt and git's parse-options accept unique prefixes: `--compress-p` is `--compress-program`).
+local function long_option(word,full,min)
+  local name=word:match('^(%-%-[^=]*)')
+  if not name or #name<(min or #full) then return false end
+  return full:sub(1,#name)==name
+end
+-- a short-flag cluster (`-iz`, `-Ovim`) that contains `flag`
+local function short_flag(word,flag)
+  return word:sub(1,1)=='-' and word:sub(2,2)~='-' and word:find(flag,2,true)~=nil
+end
+
+-- Read verbs with a flag that runs a program, writes a file or changes the system: answers true
+-- when the word is such a flag. A false refusal costs one routed call, a false read lets the work
+-- through, so short-flag clusters are matched by letter and long options by abbreviation.
+local VERB_ACTS={
+  -- --pre/--pre-glob run a preprocessor per file, --hostname-bin runs a program, -z/--search-zip
+  -- spawns gzip/xz/bzip2/... per compressed file: a read in effect, but it runs other programs and
+  -- the guard's claim is that only the listed verb runs.
+  rg=function(t) return t=='--pre' or t:match('^%-%-pre=')~=nil or long_option(t,'--pre-glob',9)
+    or long_option(t,'--hostname-bin',6) or long_option(t,'--search-zip',9) or short_flag(t,'z') end,
+  -- -o/--output FILE writes, --compress-program runs a program for its temporary files
+  sort=function(t) return short_flag(t,'o') or long_option(t,'--output',3)
+    or long_option(t,'--compress-program',4) end,
+  -- -C/--compile writes magic.mgc, -z/-Z may fork an external decompressor
+  file=function(t) return short_flag(t,'C') or short_flag(t,'z') or short_flag(t,'Z')
+    or long_option(t,'--compile',4) or long_option(t,'--uncompress',4) end,
+  -- -s/--set sets the system clock
+  date=function(t) return short_flag(t,'s') or long_option(t,'--set',4) end,
+}
 
 -- Quote-aware split of a shell command into simple commands, each a list of words
 -- {text, dynamic}. `dynamic` is true when the word's final text is decided by the shell (an unquoted
@@ -336,28 +369,32 @@ local function find_reads(words,i)
   return true
 end
 
+-- git is a read only in the session's own working directory: no `-C`, `--git-dir`, `-c` or other
+-- global option but `--no-pager`, no GIT_* environment, and never after a `cd` in the same command
+-- (read_only_command checks that). A repository's own config can run programs on a read -
+-- core.fsmonitor on status/diff, diff.external and textconv on diff/log/show/blame, core.pager,
+-- gpg.program with log.showSignature - and no fixed set of -c overrides closes every such key across
+-- git versions. So the guard trusts the working-directory repository (the operator's checkout, which
+-- the orchestrator cannot write: its write/edit/bash effects are routed) and refuses to point git
+-- at any other one. Flags that run or write on the command line stay refused: --output (writes),
+-- --ext-diff (diff.external), -O/--open-files-in-pager (git grep runs the named pager).
 local function git_reads(words,i)
   local k=i+1
-  while words[k] do
-    local t=words[k].text
-    if t=='-C' then
-      if not words[k+1] then return false end
-      k=k+2
-    elseif t=='--no-pager' then
-      k=k+1
-    else
-      break
-    end
-  end
+  while words[k] and words[k].text=='--no-pager' do k=k+1 end
   local sub=words[k] and words[k].text
   if not (sub=='--version' or sub=='-v' or (sub and GIT_READ[sub])) then return false end
-  for _,w in ipairs(words) do if w.text:lower():find('^%-%-output')~=nil or w.text:lower():find('^%-%-ext%-diff')~=nil then return false end end
+  for j=k+1,#words do
+    local t=words[j].text
+    if words[j].dynamic or long_option(t,'--output',4) or long_option(t,'--ext-diff',4)
+      or long_option(t,'--open-files-in-pager',4) or short_flag(t,'O') then return false end
+  end
   return true
 end
 
 -- True only for a command that cannot change anything: every simple command is an allowlisted
--- verb (`cd`; `sed -n` printing; `find` without an acting predicate; `git [-C dir] [--no-pager]`
--- with an allowlisted subcommand), split by a quote-aware reader so a `|`, `;` or `>` inside quotes
+-- verb (`cd`; `sed -n` printing; `find` without an acting predicate; `git [--no-pager]` with an
+-- allowlisted subcommand in the working directory, never after a `cd`; no verb flag that runs a
+-- program or writes - VERB_ACTS; only locale/terminal environment prefixes - SAFE_ENV), split by a quote-aware reader so a `|`, `;` or `>` inside quotes
 -- is text. Refused: any redirection except to /dev/null or another descriptor, input redirection and
 -- heredocs, command/process substitution, subshells, and an environment prefix that makes a read
 -- verb run something else. A null sink (`2>/dev/null`, `2>&1`) is not a write.
@@ -366,15 +403,23 @@ function M.read_only_command(command)
   if text=='' then return false end
   local commands=shell_split(text)
   if not commands or #commands==0 then return false end
+  local moved=false -- a `cd` earlier in the line: git and toolchain shims would read another tree's config
   for _,words in ipairs(commands) do
     local i=1
     while words[i] and not words[i].quoted and words[i].text:match('^[%a_][%w_]*=') do
-      if hostile_env(words[i].text:match('^([%a_][%w_]*)=')) then return false end
+      if not safe_env(words[i].text:match('^([%a_][%w_]*)=')) then return false end
       i=i+1
     end
     local first=words[i]
     if not first or first.dynamic then return false end
     local verb=first.text
+    if verb=='cd' then moved=true end
+    if moved and (verb=='git' or VERSION_ONLY[verb]) then return false end
+    if VERB_ACTS[verb] then
+      for k=i+1,#words do
+        if words[k].dynamic or VERB_ACTS[verb](words[k].text) then return false end
+      end
+    end
     if verb=='git' then
       if not git_reads(words,i) then return false end
     elseif verb=='sed' then
@@ -385,14 +430,13 @@ function M.read_only_command(command)
       local rest=words[i+1] and words[i+1].text
       if rest and rest~='--version' and rest~='-v' and rest~='version' then return false end
     elseif READ_VERBS[verb] then
-      -- the two read verbs that can name an output file: `sort -o FILE`, `uniq IN OUT`
-      if verb=='sort' then
-        for k=i+1,#words do local t=words[k].text
-          if t=='-o' or t:match('^%-%-output') or (t:match('^%-[^-]') and t:find('o',2,true)) then return false end
-        end
-      elseif verb=='uniq' then
+      -- `uniq IN OUT` names its output file as a second operand (`sort -o` is in VERB_ACTS)
+      if verb=='uniq' then
         local operands=0
-        for k=i+1,#words do if words[k].text:sub(1,1)~='-' then operands=operands+1 end end
+        for k=i+1,#words do
+          if words[k].dynamic then return false end
+          if words[k].text:sub(1,1)~='-' then operands=operands+1 end
+        end
         if operands>1 then return false end
       end
     else
