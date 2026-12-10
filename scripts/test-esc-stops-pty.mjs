@@ -384,9 +384,13 @@ function environment(home) {
     WASM_AGENT_HOME: home,
     WASM_AGENT_LUA_ROOT: REPO, WA_LOADED_SOURCES_OUT: process.env.WA_LOADED_SOURCES_OUT || '',
     WA_INSTALL_DIR: INSTALL_DIR,
-    // This row is about Esc, not routing: its fixture model runs bash directly, which a fresh node's
-    // orchestration default (on since 08/12, lua/core/orchestration_mode.lua) would refuse before Esc.
-    WASM_AGENT_ORCHESTRATION_DEFAULT: 'off',
+    // THIS ROW NO LONGER TURNS THE NODE'S ORCHESTRATION DEFAULT OFF. It did while a routed turn was the floor
+    // (08/12-Phase 6): mode ON refused every direct effect until a route existed, so the fixture's own bash call
+    // was refused before Esc could be pressed. Phase 6 (orchestration = permission only,
+    // lua/core/orchestration_mode.lua M.subagent_permission) gates NOTHING but the model's `subagent` start, so
+    // that reason is gone - and the other way round now applies: the `subagent` leg below needs the permission,
+    // and with the default off its child start is refused by name (subagent_not_allowed) before Esc has anything
+    // to interrupt. The node's own default (ON) is what this row runs under, as the operator's does.
     WASM_AGENT_PROVIDER: 'opencode-go',
     WASM_AGENT_LLM_BASE_URL: 'http://127.0.0.1:' + PORT,
     WASM_AGENT_LLM_API_KEY: 'test-only',
