@@ -1,5 +1,6 @@
 -- Mode permission is deterministic; delegation decisions belong to coordinator inference.
--- The declared-tool surface is what `mode-on declares subagent and route_task` is about; CodeAct is
+-- PHASE 6: the mode is permission only - mode on lets the model use subagent, mode off refuses it by
+-- name (subagent_not_allowed); no effect is gated by a route. The declared-tool surface rows: CodeAct is
 -- the default since 17/11 (lua/core/raw_code.lua, M.DEFAULT), which declares nothing.
 -- THE ROW NAMES ITS SURFACE: the declared-tool cases below run against codemode, and the variants at the
 -- end run against nil - the node's DEFAULT surface (CodeAct, raw_code M.DEFAULT = only). A pin that
@@ -36,19 +37,16 @@ check(started==0,'mode permission never dispatches before coordinator reasoning'
 dofile=native
 local agent=dofile('lua/core/agent.lua')
 local prompt=agent.system_prompt('master','','',{},'full',{orchestration_enabled=true})
-check(prompt:find('assess the request using this conversation',1,true),'coordinator has contextual decision instruction')
+check(prompt:find('you may use `subagent`; it is permission, not a routing requirement',1,true),'mode-on states the one rule: permission, no routing requirement')
 check(prompt:find('Resolve short continuations such as "go" from context',1,true),'short continuation resolved by coordinator')
-check(prompt:find('Answer questions, status requests and quick exchanges here',1,true),'questions remain coordinator work')
-check(not prompt:find('ordinary tasks are routed by the harness',1,true),'obsolete no-reasoning policy absent')
-check(prompt:find('Route the turn before any effect',1,true),'route-before-effect rule present')
-check(prompt:find('orchestration_route_required',1,true) and prompt:find('orchestration_delegate_required',1,true),'both refusals named in coordinator instructions')
-check(prompt:find('`route_task` and `subagent` are declared from the start',1,true),'first-class tools named in coordinator instructions')
+check(prompt:find('nothing is refused for lack of a route',1,true),'questions and short work stay with the coordinator, directly')
+check(not prompt:find('route_task',1,true) and not prompt:find('orchestration_route_required',1,true)
+  and not prompt:find('orchestration_delegate_required',1,true),'no routing requirement or routing refusal left in the coordinator instructions')
+check(prompt:find('subagent_not_allowed',1,true),'the mode-off refusal is named in the coordinator instructions')
 local off_prompt=agent.system_prompt('master','','',{},'full',{})
-check(not off_prompt:find('Route the turn before any effect',1,true) and off_prompt:find('No subagents and no external inference agents',1,true),'mode-off prompt carries only the direct workflow')
-local on_count=select(2,prompt:gsub('Route the turn before any effect',''))
-check(on_count==1,'mode-on rules stated exactly once')
-check(prompt:find('Read-only assessment',1,true),'read-only assessment stays with the coordinator')
-local subagents=dofile('lua/core/subagents.lua')
+check(not off_prompt:find('permission, not a routing requirement',1,true) and off_prompt:find('No subagents and no external inference agents',1,true),'mode-off prompt carries only the direct workflow')
+local on_count=select(2,prompt:gsub('permission, not a routing requirement',''))
+check(on_count==1,'mode-on rule stated exactly once')local subagents=dofile('lua/core/subagents.lua')
 local profile=subagents.resolve(mode.PROFILE,{role='master'})
 check(profile and profile.allowed.integrate and not profile.allowed.subagent and not profile.allowed.client and not profile.allowed.remote,'worker exact tool contract')
 check(profile.instructions:find('NEVER call Sentinel',1,true) and profile.instructions:find('report',1,true),'coordinator/worker installation split')
@@ -57,65 +55,67 @@ local other=memory.start_session('','chat',{user_id='master'})
 check(subagents.start({profile=mode.PROFILE,prompt='must refuse'},{role='master',user_id='master',session_id=other}).error=='orchestration_mode_not_enabled','mode-off profile guard unchanged')
 memory.meta_set('orchestration-mode:'..other,'broken')
 check(not pcall(mode.read,other),'corrupt mode fails instead of guessed off')
--- The floor is a routing decision, not blind deferral. Mode is still on for `sid`, no route is
--- recorded and no child exists, so the coordinator may assess here but not run the work itself.
+-- NO FLOOR (Phase 6): with the mode on, no route recorded and no child, every effect runs directly.
 local tools=dofile('lua/core/tools.lua')
 -- TMPDIR before the cwd: Linux sets neither TEMP nor TMP, and '.' left one file per run in the repository root.
 local scratch=host.getenv('TEMP') or host.getenv('TMP') or host.getenv('TMPDIR') or (package.config:sub(1,1)=='/' and '/tmp') or '.'
 local function slot() return scratch:gsub('[/\\]+$','')..'/wa-orchestration-floor-'..host.uuid()..'.txt' end
+check(mode.guard==nil and mode.refusal==nil,'the routing floor and its refusal text are gone')
 check(mode.admission(sid)==nil and mode.routing(sid)==nil,'no route and no child before any decision')
+local ROUTE_CODES={orchestration_route_required=true,orchestration_delegate_required=true}
 local target=slot()
-local refused=tools.dispatch(memory,'write',{path=target,content='coordinator work'},'master',ctx)
-check(refused.error=='orchestration_route_required' and refused.effect=='none' and refused.not_started==true,'direct write refused before a route')
-check(type(refused.note)=='string' and refused.note:find('route_task',1,true) and refused.note:find('orchestration-worker',1,true),'refusal names the three routes and the handoff')
-check(refused.handoff and refused.handoff.tool=='subagent' and refused.handoff.arguments.profile==mode.PROFILE,'refusal carries the authored-handoff shape')
-local written_ok,written=pcall(host.read_file,target)
-check(not written_ok or written==nil,'refused write created no file')
--- The fields are the ones `edit` DECLARES (the old start_line/end_line shape is not an argument of this
--- tool, and since 25/11 an undeclared name is refused before anything else runs - which would have hidden
--- the orchestration gate this row is about).
-check(tools.dispatch(memory,'edit',{path=target,old_string='x',new_string='y'},'master',ctx).error=='orchestration_route_required','direct edit refused before a route')
-check(tools.dispatch(memory,'write',{path=slot(),content='x'},'master',ctx).error=='orchestration_route_required','a second write refused before a route')
-check(tools.dispatch(memory,'bash',{command='touch '..slot()},'master',ctx).error=='orchestration_route_required','mutating bash refused before a route')
-check(tools.dispatch(memory,'operation',{action='start',command='touch '..slot()},'master',ctx).error=='orchestration_route_required','operation start refused before a route')
-check(tools.dispatch(memory,'integrate',{},'master',ctx).error=='orchestration_route_required','integrate refused before a route')
--- Talk route: a question reads with no route and no child.
-local assessment=tools.dispatch(memory,'read',{path='lua/core/orchestration_mode.lua'},'master',ctx)
-check(assessment.error~='orchestration_route_required' and type(assessment.content)=='string','read-only assessment needs no route')
-check(tools.dispatch(memory,'bash',{command='git status --porcelain'},'master',ctx).error~='orchestration_route_required','read-only shell needs no route')
-check(tools.dispatch(memory,'bash',{command='git status > out.txt'},'master',ctx).error=='orchestration_route_required','redirection is an effect, not a read')
-check(tools.dispatch(memory,'bash',{command='git commit -m x'},'master',ctx).error=='orchestration_route_required','mutating git is an effect, not a read')
-check(mode.routing(sid)==nil and mode.admission(sid)==nil,'refusals neither route nor start a child')
--- Short direct task: the coordinator records direct and does the short work here.
+local wrote=tools.dispatch(memory,'write',{path=target,content='coordinator work'},'master',ctx)
+check(not ROUTE_CODES[tostring(wrote.error)] and (wrote.applied==true or wrote.ok==true),'mode-on direct write runs with no route: '..json.encode(wrote):sub(1,200))
+local edited=tools.dispatch(memory,'edit',{path=target,old_string='coordinator',new_string='direct'},'master',ctx)
+check(not ROUTE_CODES[tostring(edited.error)] and (edited.applied==true or edited.ok==true),'mode-on direct edit runs with no route: '..json.encode(edited):sub(1,200))
+local touched=slot()
+local bashed=tools.dispatch(memory,'bash',{command='touch '..touched},'master',ctx)
+check(not ROUTE_CODES[tostring(bashed.error)] and bashed.code==0,'mode-on mutating bash runs with no route: '..json.encode(bashed):sub(1,200))
+local op=tools.dispatch(memory,'operation',{action='start',command='true'},'master',ctx)
+check(not ROUTE_CODES[tostring(op.error)],'mode-on operation start is not refused for a route: '..json.encode(op):sub(1,200))
+local landed=tools.dispatch(memory,'integrate',{},'master',ctx)
+check(not ROUTE_CODES[tostring(landed.error)],'integrate answers its own guard, not a route refusal: '..tostring(landed.error))
+for _,path in ipairs({target,touched}) do if host.read_file and pcall(host.read_file,path) then os.remove(path) end end
+check(mode.admission(sid)==nil,'nothing above started a child')
+-- route_task is optional telemetry for one release: it still records, and gates nothing.
 check(mode.record_route({route='later',task='x'},ctx).error=='route_direct_or_delegate_required','only direct or delegate is a route')
 check(mode.record_route({route='direct'},ctx).error=='route_task_required','a route requires the task in the coordinator own words')
-local short=mode.record_route({route='direct',task='fix one typo in the readme',reason='short one-step change'},ctx)
-check(short.ok and short.route=='direct' and short.started_child==false and short.effect=='none','direct route recorded and starts nothing')
-local direct_target=slot()
-local acted=tools.dispatch(memory,'write',{path=direct_target,content='short direct work'},'master',ctx)
-check(acted.error~='orchestration_route_required' and (acted.applied==true or acted.ok==true),'short direct work allowed after route direct')
-if host.read_file and pcall(host.read_file,direct_target) then os.remove(direct_target) end
--- Concrete implementation: routed delegate, the coordinator may not do it itself.
-check(mode.record_route({route='delegate',task='implement the connector patch with tests',reason='multi-step change'},ctx).ok,'delegate route recorded')
-local blocked=tools.dispatch(memory,'write',{path=slot(),content='should not happen'},'master',ctx)
-check(blocked.error=='orchestration_delegate_required' and blocked.effect=='none','delegate route refuses the coordinator implementation')
-check(blocked.handoff and blocked.handoff.tool=='subagent' and blocked.note:find('orchestration-worker',1,true),'delegate refusal names the handoff')
-check(mode.admission(sid)==nil,'a route never starts a child by itself')
--- The child runs under its own profile, never under the coordinator floor.
-local child_ctx={role='master',user_id='master',session_id=sid,run_id=ctx.run_id,subagent={allowed={write=true},profile='explore'}}
-check(tools.dispatch(memory,'write',{path=slot(),content='child work'},'master',child_ctx).error~='orchestration_delegate_required','a child dispatch is not gated by the parent floor')
--- Admission is recorded only from an admission receipt, and it lifts the floor for the turn.
-check(mode.record_admission(ctx,{subagent_id='fixture-child',session_id='child:fixture',profile=mode.PROFILE})==true,'admission recorded for the turn')
-check(mode.admission(sid) and mode.admission(sid).subagent_id=='fixture-child','admission record retained')
-local after=slot()
-local followup=tools.dispatch(memory,'write',{path=after,content='coordinator work after delegation'},'master',ctx)
-check(followup.error~='orchestration_delegate_required' and followup.error~='orchestration_route_required','admission lifts the floor')
-check(followup.applied==true or followup.ok==true,'coordinator can act after the child is admitted')
-if host.read_file and pcall(host.read_file,after) then os.remove(after) end
--- A new user turn re-arms the floor: the route belongs to the turn that recorded it.
-memory.append_turn(sid,{role='user',content='next request after the report'})
-check(tools.dispatch(memory,'write',{path=slot(),content='next'},'master',ctx).error=='orchestration_route_required','a new user turn re-arms the decision')
--- First-class surface: both mode tools are declared from the start in mode-on, nowhere else.
+local short=mode.record_route({route='delegate',task='implement the connector patch with tests',reason='multi-step change'},ctx)
+check(short.ok and short.started_child==false and short.effect=='none' and short.note:find('telemetry only',1,true),'route_task records for telemetry and starts nothing')
+local after_delegate=slot()
+local still=tools.dispatch(memory,'write',{path=after_delegate,content='x'},'master',ctx)
+check(still.applied==true or still.ok==true,'a recorded delegate route no longer refuses the coordinator')
+if host.read_file and pcall(host.read_file,after_delegate) then os.remove(after_delegate) end
+-- THE PERMISSION (Phase 6): mode off refuses the model's subagent start by name, naming the session type.
+local plain_sid=memory.start_session('','chat',{user_id='master'})
+local plain_ctx={role='master',user_id='master',session_id=plain_sid}
+local denied=tools.dispatch(memory,'subagent',{action='start',profile='explore',prompt='look around'},'master',plain_ctx)
+check(denied.error=='subagent_not_allowed' and denied.effect=='none' and denied.not_started==true,'mode-off subagent start is refused by name: '..json.encode(denied):sub(1,300))
+check(tostring(denied.message):find('subagent: not allowed - this session is master with orchestration off; subagents are allowed in master sessions with /orchestration on',1,true),
+  'the refusal states the session type and who may use it: '..tostring(denied.message))
+check(tools.dispatch(memory,'subagent',{action='start',profile=mode.PROFILE,prompt='x'},'master',plain_ctx).error=='subagent_not_allowed','the worker profile too')
+local listed=tools.dispatch(memory,'subagent',{action='profiles'},'master',plain_ctx)
+check(listed.error~='subagent_not_allowed','only a start is a delegation: profiles still answers with the mode off')
+check(mode.subagent_permission({action='start'},{role='guest',user_id='g',session_id=sid}).message:find('this session is guest with orchestration on',1,true),'a guest is refused even where the mode reads on')
+check(mode.subagent_permission({action='start'},{role='master',session_id=sid,subagent={}}).session=='child','a child names itself child')
+-- Other origins keep their own rules (jobs, HTTP spawn, placement, a peer): they are not asked here.
+check(mode.subagent_permission({action='start'},{role='master',session_id=plain_sid,placement={max_tasks=1}})==nil,'orchestrator placement is not asked')
+check(mode.subagent_permission({action='start'},{role='master',session_id=plain_sid,remote=true})==nil,'a peer start (server.lua capability subagent) is not asked')
+check(mode.subagent_permission({action='start'},{role='master',session_id=plain_sid,peer_call=true})==nil,'a peer call is not asked')
+do
+  -- Jobs (wa-sentinel jobs.rs -> POST /subagents) and the HTTP spawn reach wa_subagents -> control, never the
+  -- model tool's dispatch: the permission lives in tools.lua's subagent branch only.
+  local src=host.read_file('lua/core/subagents.lua')
+  check(not src:find('subagent_permission',1,true),'subagents.lua (HTTP, jobs, placement, peers) carries no mode permission')
+  local tsrc=host.read_file('lua/core/tools.lua')
+  check(select(2,tsrc:gsub('subagent_permission%(',''))==1,'exactly one caller: the model tool dispatch')
+end
+do
+  local spawned=tools.dispatch(memory,'subagent',{action='start',prompt='x'},'master',{role='master',user_id='master',session_id=sid,subagent={allowed={subagent=true}}})
+  local code=tostring(spawned.error)
+  check(code=='subagent_recursion_forbidden' or code:find('^not_granted_to_workers'),'a child still cannot spawn (refused before the permission): '..code)
+end
+-- First-class surface: route_task is never declared (optional since Phase 6).
 local function declared(session_id)
   local names={}
   for _,item in ipairs((tools.envelope('master',{role='master',user_id='master',session_id=session_id}))) do names[item['function'].name]=true end
@@ -124,7 +124,7 @@ end
 local on_names=declared(sid)
 -- Since phase 4 (08/12) `subagent` is reached INSIDE the script (lua/core/tool_policy.lua, script='last'), so
 -- mode-on declares only the routing decision beside `run`: the surface got smaller, not larger.
-check(on_names.route_task and not on_names.subagent,'mode-on declares route_task from the start, and subagent is reached inside the script')
+check(not on_names.route_task and not on_names.subagent,'mode-on does not force route_task in, and subagent is reached inside the script')
 local plain=memory.start_session('','chat',{user_id='master'})
 local off_names=declared(plain)
 check(not off_names.subagent and not off_names.route_task,'mode-off declares neither mode tool')
@@ -152,7 +152,7 @@ for _,item in ipairs(tools.envelope('master',{role='master',user_id='master',ses
   codeact_declared[#codeact_declared+1]=item['function'].name; codeact_set[item['function'].name]=true
 end
 check(codeact_set.run==true,'the one door is declared on the surface the node runs: '..table.concat(codeact_declared,','))
-check(codeact_set.route_task==true,'and the mode tool route_task is declared beside it: '..table.concat(codeact_declared,','))
+check(codeact_set.route_task==nil,'and route_task is not forced in beside it (Phase 6): '..table.concat(codeact_declared,','))
 -- The floor's handoff names `subagent`, and since phase 4 (08/12) the model calls it INSIDE the run block it
 -- already has (lua/core/tool_policy.lua) - so it is reachable without being declared beside `run`.
 check(codeact_set.subagent==nil,'and subagent is not declared beside it, because a script reaches it: '..table.concat(codeact_declared,','))
@@ -166,15 +166,12 @@ if not codeact_policy.enforced(probe_ctx) then
 else
   check(mode.control({mode_action='toggle',revision=0},probe_ctx).ok,'orchestration mode is on for the CodeAct session')
   local function script(body) return tools.dispatch(memory,'codemode',{code=body},'master',probe_ctx) end
-  -- route_task: the decision the floor demands, made inside the one surface that exists.
-  local routed=script('var r=await tools.route_task({route:"delegate",task:"implement the connector patch with tests"}); text(JSON.stringify(r)); return r.ok;')
-  local attempt=routed.attempts and routed.attempts[1] or {}
-  check(attempt.name=='route_task' and attempt.admitted==true,'route_task is callable from a run block on the default surface: '..json.encode(routed):sub(1,300))
-  local row=routed.items and routed.items[1]
-  local verdict=row and row.text and json.decode(row.text) or {}
-  check(verdict.ok==true and verdict.route=='delegate','and it records the route there: '..tostring(row and row.text))
-  local recorded=mode.routing(probe_sid)
-  check(recorded and recorded.route=='delegate','the route the script made is the turn own route')
+  -- route_task is optional (Phase 6): it is not part of the script's surface, and the direct dispatch still
+  -- records a route for telemetry.
+  local routed=script('var r=await tools.route_task({route:"delegate",task:"implement the connector patch with tests"}); return 1;')
+  check(routed.ok~=true and json.encode(routed):find('route_task',1,true),'route_task is not offered inside a run block: '..json.encode(routed):sub(1,200))
+  local recorded=tools.dispatch(memory,'route_task',{route='delegate',task='implement the connector patch with tests'},'master',probe_ctx)
+  check(recorded.ok==true and mode.routing(probe_sid).route=='delegate','the direct dispatch still records it for telemetry')
   -- subagent: one reviewable call, never a step inside a script (codemode.DIRECT_ONLY). What this asserts
   -- is that the refusal NAMES it and says what to do instead: a coordinator that hits "not a function"
   -- learns nothing, and the delegate handoff it was given names this exact tool.
@@ -192,38 +189,17 @@ else
   local off_ctx={role='master',user_id='master',session_id=off_sid,tool_call_id='call-1',tool_call_name='subagent'}
   local reached=tools.dispatch(memory,'subagent',{action='start',profile=mode.PROFILE,prompt='x'},'master',off_ctx)
   check(reached.items==nil and reached.attempts==nil,'the direct call is dispatched to the tool, not wrapped in a script: '..json.encode(reached):sub(1,200))
-  check(reached.error=='orchestration_mode_not_enabled','and its own guard answers on this surface: '..json.encode(reached):sub(1,200))
+  check(reached.error=='subagent_not_allowed','and the mode-off permission answers on this surface: '..json.encode(reached):sub(1,200))
 end
--- THE DEADLOCK GUARD (08/12): turning orchestration on for a session that cannot reach `subagent` is refused by
--- name, before the mode is written - mode-on refuses every effect until a child exists, so that session could
--- do nothing at all. Measured first on a code-mode session whose policy fact fences `subagent` in scripts.
+-- NO DEADLOCK GUARD (Phase 6): mode-on gates no effect, so a session whose scripts cannot reach `subagent` can
+-- still do everything; turning the mode on is never refused for it.
 do
   local guard_sid=memory.start_session('','guard',{user_id='master'})
   local guard_ctx={role='master',user_id='master',session_id=guard_sid}
-  local reached=mode.reaches_subagent(guard_ctx)
-  check(reached==true,'a master session reaches subagent')
-  local native_dofile=dofile
-  dofile=function(path)
-    local value=native_dofile(path)
-    if path=='lua/core/tool_policy.lua' then
-      value.FACTS.subagent.top={script='no',why='fixture: delegation fenced'}
-    end
-    return value
-  end
-  local policy_mod=native_dofile('lua/core/codemode_policy.lua')
-  local code_on=policy_mod.pin(memory,'master',{role='master',user_id='master',session_id=guard_sid}).enabled
-  local refused=mode.control({mode_action='set',revision=0,enabled=true},guard_ctx)
-  dofile=native_dofile
-  if code_on then
-    check(tostring(refused.error):find('orchestration_needs_subagent:',1,true)==1 and refused.missing=='subagent'
-      and refused.effect=='none','turning it on without a reachable subagent is refused by name: '..json.encode(refused):sub(1,300))
-    check(not mode.read(guard_sid).enabled,'and the mode was not written')
-  else
-    -- No code mode in this home: orchestration declares subagent beside the tools, so it IS reachable.
-    check(refused.ok==true,'without code mode the fact does not apply and the toggle runs: '..json.encode(refused):sub(1,300))
-  end
-  local fine=mode.control({mode_action='set',revision=mode.read(guard_sid).revision,enabled=true},guard_ctx)
-  check(fine.ok==true and mode.read(guard_sid).enabled,'with subagent reachable, the toggle runs: '..json.encode(fine):sub(1,200))
+  check(mode.reaches_subagent(guard_ctx)==true,'a master session reaches subagent')
+  local turned=mode.control({mode_action='set',revision=0,enabled=true},guard_ctx)
+  check(turned.ok==true and mode.read(guard_sid).enabled,'the toggle runs: '..json.encode(turned):sub(1,200))
+  check(not host.read_file('lua/core/orchestration_mode.lua'):find('orchestration_needs_subagent',1,true),'the deadlock refusal is gone')
 end
 -- READ-ONLY SHELL, TABLE (10/12): a quote-aware reader. A separator or `>` inside quotes is text; cd,
 -- sed -n, find and git -C are reads; an in-place sed, a find that acts, a real redirect or a pipe into a
@@ -374,18 +350,14 @@ do
     check(got==row[2],'read_only_command('..row[1]..') is '..tostring(row[2])..', got '..tostring(got))
   end
 end
--- THE REFUSAL NAMES ITS REAL CAUSE (10/12): both codes end in `_required`, and without their own entries
--- the shape tier read them as a missing argument ("write needs `route`"). The cause is the turn's route.
+-- THE REFUSAL CODES (Phase 6): the two routing codes are gone, the permission code is registered.
 do
   local refusal=dofile('lua/core/refusal.lua')
-  for _,kind in ipairs({'route','delegate'}) do
-    local raised=mode.refusal('write',kind)
-    local out=refusal.finalize(raised,{tool='write'})
-    check(refusal.tier(raised.error)=='code','orchestration refusal '..raised.error..' is described from its own site')
-    check(not tostring(out.message):find('needs `',1,true) and not tostring(out.fix):find('send `route`',1,true)
-      and not tostring(out.fix):find('send `delegate`',1,true),'no argument named for '..raised.error..': '..tostring(out.message)..' / '..tostring(out.fix))
-    check(tostring(out.message):find(kind=='route' and 'no routing decision' or 'routed delegate',1,true),
-      raised.error..' states the turn state: '..tostring(out.message))
-  end
+  local codes=dofile('lua/core/refusal_codes.lua')
+  check(codes.orchestration_route_required==nil and codes.orchestration_delegate_required==nil,'routing refusal codes removed')
+  check(codes.subagent_not_allowed=='orchestration_mode.lua','subagent_not_allowed registered from its site')
+  local raised=mode.subagent_permission({action='start'},{role='master',user_id='master',session_id=plain_sid})
+  local out=refusal.finalize(raised,{tool='subagent'})
+  check(out.message==raised.message and refusal.tier(raised.error)=='code','the site message survives finalize: '..tostring(out.message))
 end
 print('orchestration mode ok ('..checks..' checks, 0 skipped; no inference)')

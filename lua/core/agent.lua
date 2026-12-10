@@ -1048,7 +1048,20 @@ function M.subagent_tool_list(subagent, role,ctx)
     end)
     if ctx_ok and policy_ok then
       local ok_env,envelope=pcall(dofile,'lua/core/envelope.lua')
-      if ok_env then list=envelope.native_surface(list,envelope.core_names(),false) end
+      if ok_env then
+        -- `native_surface` reads a SET (name -> true): `core_names()` is an array, and handing it over
+        -- unconverted kept `run` alone - an orchestration-worker could not reach session_worktree or
+        -- integrate at all (bug E: both are direct-only in a script, lua/core/codemode.lua DIRECT_ONLY,
+        -- and were not declared beside it). The set is the core plus every direct-only tool this
+        -- profile allows, so the child keeps the one door and the control-plane calls a script cannot make.
+        local keep={}
+        for _,name in ipairs(envelope.core_names()) do keep[name]=true end
+        local ok_cm,direct=pcall(function() return dofile('lua/core/codemode.lua').DIRECT_ONLY end)
+        if ok_cm and type(direct)=='table' then
+          for name in pairs(direct) do if allowed[name] then keep[name]=true end end
+        end
+        list=envelope.native_surface(list,keep,false)
+      end
     end
   end
   return list

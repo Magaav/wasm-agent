@@ -111,7 +111,9 @@ local on_request=request_count()
 local on_note=last_message(on_request)
 ok(type(on_note)=='table' and on_note.role=='user','the change is an appended user-role note')
 ok(tostring(on_note.content):find(prompt_cache.NOTE_PREFIX,1,true)==1,'the note is labelled as node state')
-ok(tostring(on_note.content):find('route_task',1,true)~=nil,'the note names route_task')
+ok(tostring(on_note.content):find('route_task',1,true)==nil,'the note no longer asks for route_task (Phase 6: permission only)')
+ok(tostring(on_note.content):find('You may now use subagent',1,true)~=nil and tostring(on_note.content):find('No routing',1,true)~=nil,
+  'the note states the one rule: subagent is now allowed, no routing requirement')
 ok(tostring(on_note.content):find('"subagent"',1,true)~=nil,'the note carries the subagent definition')
 ok(requests[on_request].body.tools~=nil,'the request still carries a tool list')
 local declared={}
@@ -120,11 +122,10 @@ ok(not declared.route_task and not declared.subagent,
   'the frozen prefix does not grow the mode tools mid-session')
 -- Pinned in the loadout, the way a tool_search hit is, and callable through tool_call without one.
 local catalog=tools.all('master',ctx,memory)
-ok(envelope.resolve(catalog,'route_task',ctx)~=nil,'route_task resolves for this session')
 ok(envelope.resolve(catalog,'subagent',ctx)~=nil,'subagent resolves for this session')
-local routed=tools.dispatch(memory,'tool_call',{name='route_task',
-  arguments={route='direct',task='answer the question asked',reason='a short read-only answer'}},'master',ctx)
-ok(type(routed)=='table' and routed.error==nil and routed.route=='direct','route_task is callable through tool_call')
+local routed=tools.dispatch(memory,'route_task',
+  {route='direct',task='answer the question asked',reason='a short read-only answer'},'master',ctx)
+ok(type(routed)=='table' and routed.error==nil and routed.route=='direct','route_task stays callable for telemetry (one release), though never declared')
 -- The facade, not a child: `profiles` starts nothing, and this asserts the tool_call path reaches it.
 local reachable=tools.dispatch(memory,'tool_call',{name='subagent',arguments={action='profiles'}},'master',ctx)
 ok(type(reachable)=='table' and not tostring(reachable.error or ''):find('tool_not_available',1,true),
@@ -222,8 +223,8 @@ local fresh_declared={}
 for _,item in ipairs(requests[request_count()].body.tools or {}) do
   fresh_declared[(item['function'] or {}).name or '']=true
 end
-ok(fresh_declared.route_task and fresh_declared.subagent,
-  'a session that starts in orchestration mode declares the mode tools from the start')
+ok(fresh_declared.subagent and not fresh_declared.route_task,
+  'a session that starts in orchestration mode declares subagent from the start, and route_task is not forced in')
 ok(requests[request_count()].body.messages[1].content:find('orchestration="on"',1,true)~=nil,
   'and its system prompt carries the mode-on instructions')
 

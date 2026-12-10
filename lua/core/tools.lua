@@ -563,7 +563,7 @@ M.admin = {
     action = { type = "string", enum = {"start", "list", "status", "read", "wait", "await", "cancel", "background"},
       description = "background only lowers a running operation's CPU priority once nobody is waiting for it; code mode does that by itself when a call goes pending." },
     id = { type = "string" }, command = { type = "string" }, cwd = { type = "string" },
-    timeout_seconds = { type = "integer", minimum = 1, maximum = 86400 },
+    timeout_seconds = { type = "integer", minimum = 1, maximum = 86400, description = "start only: kill the operation after this many seconds. Omitted, it defaults to 300s for a command (3600s for a test or deploy, 5400s for a build, by what the command is); the receipt's `timeout` line says which applied. Pass it for longer work." },
     stdin = { type = "string", maxLength = 1048576, description = "start only: text fed to the command's standard input, then closed." },
     stream = { type = "string", enum = {"stdout", "stderr"} }, offset = { type = "integer", minimum = 0 },
     -- The ceiling is codemode_pending.STDOUT_PAGE_BYTES (24 KiB, the Rust page). It is written out
@@ -895,7 +895,7 @@ local CUES = {
   web_search='Search public web sources with retained evidence',
   web_read='Read a public source or page an immutable cache ref',
   subagent = "Start and collect a child agent on a bounded task",
-  route_task = "Record whether this turn is done here or delegated (orchestration mode)",
+  route_task = "Optional telemetry note: how this turn was handled (orchestration mode)",
   sessions = "List your past sessions",
   session = "Read a session, paging earlier evidence",
   search_messages = "Search your own past sessions for text",
@@ -979,10 +979,9 @@ function M.catalog(role)
     list[#list+1]=schema("tool_result","Retrieve an exact byte range of a full tool result saved after output truncation. Use the full_result.sha256 from the result, then follow next_offset until eof.",{
       sha256={type="string"},offset={type="integer",minimum=1},limit={type="integer",minimum=1,maximum=51200}
     },{"sha256"})
-    -- Orchestration mode's routing decision. It stays in the catalog so its definition and cue
-    -- are registered, but `M.all` shows it only to a coordinator whose conversation has the mode
-    -- on (and dispatch re-checks). Recording a route is not an action: nothing starts or runs.
-    list[#list+1]=schema('route_task','Orchestration mode only: record how this user turn is routed before any effect runs. `direct` for a quick answer, a read-only inspection or a short one-step task you will do here; `delegate` for a concrete implementation or multi-step change, which you then hand to a subagent with the bounded prompt and context. State the task in your own words (never a copy of the raw user text) and a one-line reason. A concrete implementation routed direct is a misroute, not a shortcut, and blind delegation is a failure too. Recording a route starts no child and executes nothing.',{
+    -- Optional routing note, kept for telemetry for one release (Phase 6). It is never declared and
+    -- gates nothing: orchestration mode is permission to use subagent, not a routing requirement.
+    list[#list+1]=schema('route_task','Optional, telemetry only: record how you handled this turn (`direct` here, or `delegate` to a subagent). It gates nothing and starts nothing; no call requires it. Orchestration mode only.',{
       route={type='string',enum={'direct','delegate'}},
       task={type='string',description='One sentence: the task as you understood it, in your own words.'},
       reason={type='string',description='One line: why this route - a quick answer, read-only or short one-step work, or a concrete implementation or multi-step change.'}
@@ -1027,17 +1026,7 @@ end
 -- receives them through `all_for`, which reads the catalog.
 local PROMPT_HIDDEN = {}
 PROMPT_HIDDEN.integrate=true -- Task-owner-only; parent cannot execute it. Child all_for reads catalog.
-PROMPT_HIDDEN.route_task=true -- Orchestration-mode-only; `M.all` re-adds it for that coordinator.
-
--- The mode's own coordinator surface. `subagent` is declared from the start in orchestration
--- mode (no tool_search discovery), and `route_task` records the turn's routing decision. Both
--- stay absent when the mode is off, and a child never sees either.
-local function orchestration_surface(role,ctx)
-  if not is_master(role or 'guest') then return false end
-  if not ctx or ctx.subagent then return false end
-  local ok,mode=pcall(orchestration)
-  return ok and mode.mode_on(ctx) or false
-end
+PROMPT_HIDDEN.route_task=true -- Optional, telemetry only (Phase 6): never declared, still dispatchable for one release.
 
 -- The schemas a role's prompt shows, and what `capabilities` reports.
 local codemode_policy=dofile('lua/core/codemode_policy.lua')
@@ -1085,12 +1074,10 @@ end
 function M.all(role,ctx,memory)
   local shown = {}
   local code=show_codemode(role,ctx,memory)
-  local orchestration=orchestration_surface(role,ctx)
   local email=nil
   for _, item in ipairs(M.catalog(role)) do
     local name=item['function'].name
     local visible=not PROMPT_HIDDEN[name] and (name~='codemode' or code)
-    if name=='route_task' then visible=orchestration end
     if visible and EMAIL_TOOLS[name] then
       if email==nil then email=email_served() end
       visible=email
@@ -1849,6 +1836,18 @@ local function fence_wraps(name, ctx)
 end
 M.fence_wraps = fence_wraps
 
+-- The one short receipt line for an operation start's deadline (bug F): `timeout 300s (default); pass
+-- timeout_seconds for longer work`. Only a default is announced; a caller's own value is not repeated.
+function M.timeout_line(answer)
+  if type(answer) ~= "table" or answer.timeout_source ~= "default" then return answer end
+  local seconds = math.floor((tonumber(answer.timeout_ms) or 0) / 1000)
+  if seconds <= 0 then return answer end
+  local kind = tostring(answer.timeout_kind or "command")
+  answer.timeout = "timeout " .. seconds .. "s (" .. ((kind == "command" or kind == "") and "default" or (kind .. " default"))
+    .. "); pass timeout_seconds for longer work"
+  return answer
+end
+
 function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
   args = args or {}
   local requested_cwd = args.cwd
@@ -1936,12 +1935,8 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       return ran
     end
   end
-  -- Orchestration mode's floor: a direct effect is the work itself, so it is refused until this
-  -- turn has a recorded route ('direct' allows short work here, 'delegate' hands it to a child)
-  -- or a child admitted for the turn. The floor reads the mode, route and admission records only -
-  -- never the user's text - and it starts nothing: the route and the child are the model's.
-  local delegation = orchestration().guard(name, args, ctx)
-  if delegation then return delegation end
+  -- Orchestration mode is permission only (Phase 6): no effect is gated on a route. route_task still
+  -- records one for telemetry (one release); only the subagent start below reads the mode.
   if name=='route_task' then
     if not is_master(role) then return {error='forbidden_for_role:'..role} end
     return orchestration().record_route(args,ctx)
@@ -2229,6 +2224,10 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     local ok, raw = pcall(host.operation, args.action or "status", json.encode(args))
     if not ok then return {error=tostring(raw)} end
     local answer = json.decode(raw)
+    -- BUG F: a start without timeout_seconds silently ran under the runner's kind default (300 s for a
+    -- command), and the long `timeout_notice` that said so was cut in the model's view. One short line
+    -- that survives any truncation says it.
+    if args.action == "start" then M.timeout_line(answer) end
     -- A STATUS OF A RUNNING OPERATION WAITS, IT DOES NOT SNAP (28/11, waiting-costs-no-turns).
     -- MEASURED: `status wait_ms=5000` on a running operation answered in 30 ms and ignored the budget, while `wait`
     -- on the same operation blocked 2.75 s until it settled, so knowing how a long job was doing cost one WHOLE MODEL
@@ -2497,6 +2496,10 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
   elseif name == "subagent" then
     -- One Lua facade for the model and for the HTTP control route; the owner is
     -- derived from `ctx` (server side), never from the arguments the model sent.
+    -- The model's start is the one call the mode permits or refuses (orchestration_mode.subagent_permission);
+    -- HTTP, jobs, placement and peers reach subagents.control directly and are not asked here.
+    local denied=orchestration().subagent_permission(args, ctx)
+    if denied then return denied end
     local result=dofile("lua/core/subagents.lua").control(args, ctx)
     if args.action=='list' and type(result.subagents)=='table' then
       local source=result.subagents

@@ -5,10 +5,10 @@ local json=dofile('lua/vendor/json.lua')
 local M={}
 local CLASSIC={time=true,remember=true,recall=true,skill=true,capabilities=true,tool_search=true,tool_call=true,read=true,write=true,edit=true,bash=true,tool_result=true,session_worktree=true,web_search=true,web_read=true}
 local LEAN={time=true,remember=true,recall=true,skill=true,tool_search=true,tool_call=true,read=true,write=true,edit=true,bash=true,session_worktree=true,web_search=true,web_read=true}
--- Declared from the start in orchestration mode, never discovered: the handoff facade and the
--- routing decision that precedes it. A child never receives either: its envelope mode is 'full'
--- and its profile does not allow them.
-local ORCHESTRATION_FIRST_CLASS={subagent=true,route_task=true}
+-- Declared from the start in orchestration mode, never discovered: the handoff facade. `route_task` is
+-- optional telemetry since Phase 6 and is not forced into the envelope. A child never receives subagent:
+-- its envelope mode is 'full' and its profile does not allow it.
+local ORCHESTRATION_FIRST_CLASS={subagent=true}
 -- Whether a tool is declared OUTSIDE the script, read from its policy fact (lua/core/tool_policy.lua)
 -- when it has one: `no` keeps it beside `run`, `yes`/`last` means the script reaches it, so it is not
 -- declared - which is why `subagent` left the orchestration surface in phase 4 and the request got
@@ -21,7 +21,9 @@ local function outside_script(name,fallback)
 end
 -- What stays outside a script in code mode: tools that own the session itself (DIRECT_ONLY in
 -- lua/core/codemode.lua, minus the outer facades tool_call/tool_search that searchTools replaces).
-local CONTROL_PLANE={session_worktree=true}
+-- `integrate` (bug E): the orchestration-worker's landing action is direct-only in a script
+-- (lua/core/codemode.lua DIRECT_ONLY), so a child whose profile allows it declares it beside `run`.
+local CONTROL_PLANE={session_worktree=true,integrate=true}
 function M.bootstrap_mode()
  local mode=host.getenv('WASM_AGENT_BOOTSTRAP_MODE') or 'lean';if mode=='' then mode='lean' end
  if mode~='lean' and mode~='classic' then error('invalid_bootstrap_mode') end;return mode

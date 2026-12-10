@@ -646,13 +646,10 @@ local CODES={
   fix='ask the operator to run `/orchestration`; a session cannot grant itself subagents.'},
  orchestration_mode_not_enabled={message='orchestration is not enabled for this session ({origin}).',
   fix='the operator enables it (`/orchestration`); until then this session works directly.'},
- -- Raised by `orchestration_mode.refusal` (lua/core/orchestration_mode.lua). The code ends in `_required`, so
- -- without these entries the shape tier read it as a missing ARGUMENT and answered "{tool} needs `route`" -
- -- a field no tool takes. The cause is the TURN's routing state, never the call's arguments.
- orchestration_route_required={message='orchestration mode is on and this turn has no routing decision yet, so {tool} was refused before it ran; no child was started and nothing in the call\'s arguments is missing ({origin}).',
-  fix='record the route first with `route_task` (route="direct" for a quick answer or short one-step work, route="delegate" for an implementation), then act; reads and questions need no route.'},
- orchestration_delegate_required={message='this turn is routed delegate, so the coordinator may not run {tool} itself; the call was refused before it ran and its arguments are not the problem ({origin}).',
-  fix='start the child with `subagent` action="start", profile="orchestration-worker", a bounded prompt and context; or, if the work is genuinely short, record `route_task` route="direct" with the reason.'},
+ -- Raised by `orchestration_mode.subagent_permission` (lua/core/orchestration_mode.lua): the model's subagent
+ -- start in a session that may not delegate. The site sets its own message naming the session type.
+ subagent_not_allowed={message='subagent: not allowed - this session may not start a child ({origin}).',
+  fix='subagents are allowed in master sessions with /orchestration on; do the work in this session.'},
  done_gate_missing={message='this run has no done-gate, so the step that needs one cannot be checked ({origin}).',
   fix='open the gate first (`done_gate` action `request` with the checks this run must pass).'},
  done_gate_checks_required={message='a done-gate needs at least one check and the call carried none ({origin}).',

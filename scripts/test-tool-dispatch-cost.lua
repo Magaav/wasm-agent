@@ -8,7 +8,7 @@
 --     loads json, memory, users and the 1,969-line nodes.lua - on every dispatch (9 ms).
 --
 -- This row pins both, and pins that the catalogue is still SERVED where it is read:
---   * the first two dispatches of this process load orchestration_mode ONCE between them;
+--   * the first two dispatches of this process load orchestration_mode at most ONCE between them;
 --   * an `operation` dispatch asks for no catalogue at all;
 --   * `capabilities` still gets a full one (laziness, not removal).
 --
@@ -52,8 +52,10 @@ local id = tostring(started.operation_id or "")
 check(id ~= "", "the operation started, so the dispatch really ran: " .. json.encode(started):sub(0, 200))
 tools.dispatch(memory, "operation", { action = "await", id = id, wait_ms = 5000 }, "master", ctx)
 _G.dofile = real_dofile
-check(orchestration_loads == 1,
-  "two dispatches load orchestration_mode once, loaded " .. orchestration_loads)
+-- Phase 6: the routing floor is gone, so an ordinary dispatch no longer needs orchestration_mode at all
+-- (only the subagent start asks it). At most once, and zero is the expected answer now.
+check(orchestration_loads <= 1,
+  "two dispatches load orchestration_mode at most once, loaded " .. orchestration_loads)
 
 -- 2. THE CATALOGUE IS NOT BUILT FOR A DISPATCH THAT NEVER READS IT. `M.all` is looked up on the module
 --    table at the moment it is needed, so counting the field counts the fetch.
