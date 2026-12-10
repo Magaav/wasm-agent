@@ -175,7 +175,14 @@ echo "  ok: one turn started a backgrounded operation and polled it ($(wc -l < "
 # got wrong: the operation the turn is waiting on is NAMED on the lane and at the top of the body, and the node
 # never calls that lane stalled.
 waiting_seen=$(grep -c "op=op-" "$SAMPLES" || true)
-stalled_seen=$(grep -c "stalled" "$SAMPLES" || true)
+# ONLY WHILE AN OPERATION IS LIVE (10/12, measured on main 88167ed67 at load 26-29): the one 'stalled' sample was
+# 'stalled not-ok stalled/-/age=2067 op=- ops=none' - the moment BEFORE the turn's operation existed, when the lane had
+# no beat for just over this row's 2 s bound. A lane with no beat and no operation IS stalled (that rule is the unit
+# test named below), so that sample is the rule working, not the bug this row pins. The claim here is about a LIVE
+# operation: a sample counts only when /health lists one (ops != none).
+stalled_seen=$(grep "stalled" "$SAMPLES" | grep -vc "ops=none" || true)
+pre_op_stalls=$(grep "stalled" "$SAMPLES" | grep -c "ops=none" || true)
+[ "$pre_op_stalls" = "0" ] || echo "  note: $pre_op_stalls 'stalled' sample(s) before any operation existed (no beat, no operation: the stalled rule, not this bug)"
 failed_seen=$(grep -c "not-ok" "$SAMPLES" || true)
 if [ "$waiting_seen" = "0" ]; then
   echo "  FAIL: /health never named the operation the turn is waiting on (waiting_operation) - the row proved nothing";
