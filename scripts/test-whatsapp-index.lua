@@ -1,4 +1,4 @@
--- fast-components: whatsapp-index outbox
+-- fast-components: outbox
 -- The WhatsApp message index, as the model sees it and as the node asks for it. Model-free, hermetic:
 -- nothing here connects to WhatsApp, and the only writes go to this run's private WASM_AGENT_HOME.
 --
@@ -8,8 +8,11 @@
 --     cue, and every one of them but `whatsapp_download` and `whatsapp_backfill` is a read (both ask
 --     the component to do something, so neither may pass the steering fence as read-only);
 --   * a guest may not query the operator's message index;
---   * a refusal is a word, not a silent success - a search with no narrowing, a bare phone number, an
---     unknown kind - and a refusal never writes a job;
+--   * a refusal is a word, not a silent success. ONE OWNER (10/12): a request the component's rules refuse
+--     (no narrowing, an unknown kind, a missing id) is queued and refused BY THE COMPONENT, as its answer -
+--     the node keeps no second copy of those rules; the exact words are held in Rust against the component's
+--     own crate (`wa-capabilities` whatsapp_query tests). An address-shaped chat is still judged by the node
+--     (the exact-JID rule) and refused before the queue;
 --   * when the binary carries the capability, one valid query is really queued on `whatsapp.query`
 --     and the answer to a component that has not settled it is "still running, here is the id";
 --   * the component's own contract: its world imports the queue `worker` and never the `producer`, and
@@ -189,18 +192,23 @@ if type(host.whatsapp_search) ~= "function" then
   end
   skip("the producer half of whatsapp.query: this binary has no host.whatsapp_search")
 else
-  -- A refusal is a word, and it happens before the queue: nothing is written for a request that never
-  -- validated.
-  local empty = call("mcp_whatsapp_search", {})
-  ok(empty.ok ~= true and empty.error == "whatsapp_search_empty_query", "a search needs a narrowing: " .. json.encode(empty))
-  ok(empty.effect == "none", "a refused search has no effect")
+  -- ONE OWNER (10/12): what the component's rules refuse is the component's to refuse. With no component
+  -- running in this process, such a request is queued and answered "still running, here is the id" - never a
+  -- silent success. The component's refusal of it (`whatsapp_search_empty_query`, `..._bad_kind`,
+  -- `..._chat_and_id_required`) is measured in Rust against its own crate
+  -- (`a_bad_argument_answers_the_same_word_whoever_refuses_it`).
+  local function judged_by_the_component(answer, op, label)
+    ok(answer.ok ~= true, label .. " is never a silent success: " .. json.encode(answer))
+    ok(answer.effect == "none", label .. " has no effect")
+    ok(answer.error == "whatsapp_" .. op .. "_slow" and type(answer.id) == "number",
+      label .. " is queued for the component to judge: " .. json.encode(answer))
+  end
+  judged_by_the_component(call("mcp_whatsapp_search", {}), "search", "a search with no narrowing")
   -- An address-shaped chat still belongs to the exact-JID rule, in every op.
   local bad = call("mcp_whatsapp_read", { chat = "1-2-3@g.us" })
   ok(bad.error == "whatsapp_read_bad_chat", "an address-shaped chat keeps the exact-JID refusal")
-  local kind = call("mcp_whatsapp_search", { q = "x", kind = "gif" })
-  ok(kind.error == "whatsapp_search_bad_kind", "an unknown kind is refused")
-  local no_id = call("mcp_whatsapp_reactions", { chat = "5511999999999@lid" })
-  ok(no_id.error == "whatsapp_reactions_chat_and_id_required", "one message needs chat and id")
+  judged_by_the_component(call("mcp_whatsapp_search", { q = "x", kind = "gif" }), "search", "an unknown kind")
+  judged_by_the_component(call("mcp_whatsapp_reactions", { chat = "5511999999999@lid" }), "reactions", "a reaction with no id")
   local bare_backfill = call("mcp_whatsapp_backfill", { chat = "5511999999999", count = 10 })
   ok(bare_backfill.error == "whatsapp_backfill_bad_chat", "a backfill's chat is an exact JID too")
   local bare_send = call("mcp_whatsapp_send", { chat = "5511999999999", text = "oi" })
