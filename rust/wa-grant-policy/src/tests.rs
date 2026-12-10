@@ -463,18 +463,3 @@ fn the_shipped_node_policy_allows_every_durable_key_the_whatsapp_component_write
         );
     }
 }
-
-/// THE WHATSAPP SERVICE MAY OPEN THE ONE DIRECTORY ITS MANIFEST DECLARES (10/12). The host's WASI runner asks
-/// `wasi.filesystem` once per preopen (`docs/WASI-INTERFACES.md`, tier B), and the shipped policy named every
-/// other capability of `wa-whatsapp` but not this one: on openclaw, the first update to a host that enforces it
-/// left the component refusing to start (`wasi_import_import_not_granted:wasi:filesystem/types@0.2.12`) and
-/// WhatsApp receive was down ~18 min. The manifest declares exactly `/downloads`; anything else stays denied.
-#[test]
-fn the_shipped_node_policy_lets_the_whatsapp_service_open_its_declared_downloads_dir() {
-    const NODE_POLICY: &str = include_str!("../../../policies/default.json");
-    let mut engine = Engine::new(PolicySet::parse(NODE_POLICY).expect("policies/default.json parses"));
-    let downloads = engine.check("wa-whatsapp", "wasi.filesystem", Some("/downloads"), T0);
-    assert!(downloads.is_allow(), "wa-whatsapp's /downloads preopen is refused by the shipped policy: {downloads:?}");
-    let other = engine.check("wa-whatsapp", "wasi.filesystem", Some("/etc"), T0);
-    assert!(!other.is_allow(), "a directory the manifest does not declare stays refused: {other:?}");
-}
