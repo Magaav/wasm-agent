@@ -93,7 +93,7 @@ export function testRelevant(file) {
 // this function with the shell one over real paths), because the shell function is the authority and
 // a silent divergence here would change which landings publish a binary.
 export function compiledInput(file) {
-  if (/^(lua|docs|tests|ui|modules|skills|jobs|benchmarks|review|reviews|review-evidence|fixtures|vault|scripts|releases)\//.test(file)) {
+  if (/^(lua|docs|tests|ui|modules|skills|jobs|benchmarks|review|reviews|review-evidence|fixtures|vault|scripts|releases|factory|measure|records)\//.test(file)) {
     return /^scripts\/(codemode|build-|provision-codemode)/.test(file);
   }
   if (file.includes('/')) return true;
@@ -117,7 +117,7 @@ export function pathClass(file) {
 // The digest's own identity, hashed as the first line: a change to the classifier above MUST
 // invalidate every digest already recorded in the queue rather than silently re-match (the same rule
 // as WA_COMPILED_INPUTS_SCHEMA in scripts/lib/node-binaries.sh).
-export const INPUTS_SCHEMA = 'wasm-agent-retest-inputs/1';
+export const INPUTS_SCHEMA = 'wasm-agent-retest-inputs/2';
 
 // ---- git ---------------------------------------------------------------------------------------
 export function git(repo, args, options = {}) {
