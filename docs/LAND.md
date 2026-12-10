@@ -192,6 +192,19 @@ as a Lua test's row (`wa_fast_core_checks`, `wa_fast_check_map`):
 A check the selection skips is printed by name (`fast: <name> NOT RUN: ...`) and is not counted as ran, passed or
 skipped - the same way a check `WA_FAST_CHECKS` does not name is not.
 
+### The precheck: the consistency rows first, about a minute
+
+Before the gate's checks start, the gate step runs `bash scripts/precheck.sh` in the merged tree: the rows listed in
+`scripts/precheck-rows.txt` - each one says that something pinned, generated or listed matches its source
+(component-pins, test-components-lock-follows-source, test-codemode-seam-bytes, refusal codes, prompt-docs,
+instructions, fast-rows, ...). They run through `scripts/fast.sh` with `WA_FAST_ALONE=1`, `WA_FAST_ROWS` and
+`WA_FAST_CHECKS`, so the ledger is the gate's own, and only the components those rows declare are built. A red row
+stops the gate at once - `gate_failed`-shaped, error `precheck_failed`, detail `failed at precheck: <the row's own
+FAIL line>`, the evidence in the gate's log; a green precheck hands over to the gate unchanged (its retry of only
+the failed rows included). Measured 10/12: a landing failed after 1487 s at gate 'fast' on three of these rows.
+`--no-precheck` skips it; a tree without the script runs none and says so; `--dry-run` prints it. A worker runs the
+same list on its own worktree before handing a branch back: `bash scripts/precheck.sh` (`--list` prints the rows).
+
 **A failing row is still re-run once alone** under the machine's highest weight, and a row that passes alone
 is reported `flaky under load: <name>` and **still stops the landing** - narrowing changes what runs, never
 what a failure means.
