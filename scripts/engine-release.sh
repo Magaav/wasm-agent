@@ -70,6 +70,10 @@ say verify_ms $(( $(ms) - t ))
 say verify "$verdict $(grep -m1 '^release verify' "$out/verify.txt" | tr '\t' ' ' | cut -c1-120)"
 [ "$verdict" = green ] || fail verify "$(grep -m3 'RED' "$out/verify.txt" | tr '\n' ' ' | cut -c1-200)"
 
+# The engine binary a deploy uses (an installed node ships none): copied, then renamed, so a reader never sees half.
+mkdir -p "$root/bin" && cp "$engine" "$root/bin/wa-engine.next" && mv -f "$root/bin/wa-engine.next" "$root/bin/wa-engine" \
+  || fail keep "the engine binary could not be kept in $root/bin"
+
 # What the release key signs: the lock (and through its digests, every staged artifact).
 (cd "$out" && sha256sum lock.json > SHA256SUMS) || fail sums "sha256sum failed"
 say sums "$out/SHA256SUMS"

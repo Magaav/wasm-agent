@@ -4016,6 +4016,15 @@ impl.engine = function(run, options)
   if (verify.code or 1) ~= 0 then return advisory("the lock's signature does not verify against this tree's keys: " .. first_line(verify.stderr ~= "" and verify.stderr or verify.stdout)) end
   record.ok, record.signed = true, true
   record.key_id = tostring(read(sums .. ".sig") or ""):match("key%s+(%S+)")
+  -- KEPT FOR THE DEPLOY (item 1 (b)): the signed set beside the staged folder, by the folder's name (the lock digest),
+  -- so scripts/engine-deploy.sh can verify exactly what it is about to install.
+  local digest = tostring(record.folder or ""):match("([^/]+)$")
+  if digest and digest ~= "" then
+    local keep = M.exec("d=\"${WA_ENGINE_HOME:-$HOME/.wasm-agent/engine}/signed/" .. digest .. "\" && mkdir -p \"$d\" && cp "
+      .. quote(out .. "/lock.json") .. " " .. quote(sums) .. " " .. quote(sums .. ".sig") .. " \"$d/\"", slashes(tree), 60)
+    if (keep.code or 1) ~= 0 then return advisory("the signed lock could not be kept for the deploy: " .. first_line(keep.stderr)) end
+    record.signed_dir = digest
+  end
   save(run)
   return true, { detail = string.format("engine lock %s signed (key %s), %s; staged %s; verify %s; %.1f s (advisory)",
     tostring(record.lock_digest or "?"), tostring(record.key_id or "?"), tostring(record.publish or "publish ?"),
