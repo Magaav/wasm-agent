@@ -183,7 +183,9 @@ waiting_seen=$(grep -c "op=op-" "$SAMPLES" || true)
 stalled_seen=$(grep "stalled" "$SAMPLES" | grep -vc "ops=none" || true)
 pre_op_stalls=$(grep "stalled" "$SAMPLES" | grep -c "ops=none" || true)
 [ "$pre_op_stalls" = "0" ] || echo "  note: $pre_op_stalls 'stalled' sample(s) before any operation existed (no beat, no operation: the stalled rule, not this bug)"
-failed_seen=$(grep -c "not-ok" "$SAMPLES" || true)
+# The same rule for ok:false (10/12, measured on main cd0d1d581 at load 8-11: 3 'not-ok' samples, all
+# 'stalled ... op=- ops=none' at age 2374-3223 ms - before the operation existed). Counted only while one is live.
+failed_seen=$(grep "not-ok" "$SAMPLES" | grep -vc "ops=none" || true)
 if [ "$waiting_seen" = "0" ]; then
   echo "  FAIL: /health never named the operation the turn is waiting on (waiting_operation) - the row proved nothing";
   sed -n '1,12p' "$SAMPLES" | sed 's/^/    /'; exit 1
@@ -196,7 +198,7 @@ fi
 echo "  ok: it never said 'stalled' while the operation ran (0 of $waiting_seen waiting samples)"
 if [ "$failed_seen" != "0" ]; then
   echo "  FAIL: /health said ok:false $failed_seen time(s) while the turn waited on its own live operation"
-  grep "not-ok" "$SAMPLES" | head -5 | sed 's/^/    /'; exit 1
+  grep "not-ok" "$SAMPLES" | grep -v "ops=none" | head -5 | sed 's/^/    /'; exit 1
 fi
 echo "  ok: the node stayed ok:true throughout"
 if ! grep -q "op=op-" "$SAMPLES"; then
