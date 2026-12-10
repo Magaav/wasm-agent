@@ -10,6 +10,11 @@
 -- `remote` description, which gained one sentence naming the fetch/put capabilities (3014 -> 3224 bytes).
 -- RE-RECORDED 08/12 for change/subagent-in-script: `subagent` is callable in a top-level script now, so the
 -- `fenced` case asks `node_update` (still direct-call-only); that case's line is the only one that moved.
+-- RE-RECORDED 10/12 for the select-schema-once change (bca8fa8f0): two lines moved, and only in the size and hash of
+-- the retained original. `global` (describeTool("showCall")): 1484 -> 793 bytes, the entry no longer repeats its help
+-- under `schema`. `listing` (searchTools("*")): 17961 -> 17959 bytes, the searchTools entry's clipped description is
+-- the reworded help (no `schema` in the field list). Measured with main's codemode source (pin 35162b08) and with this
+-- tree's (9c8f4a85): the same two lines both times, so the move is the Lua side's, and the component agrees.
 --
 -- Two things it is and is not. It IS the byte-for-byte answer to "did any byte a model reads move?" - the
 -- value, the items, the attempts, the refusals, the unexecuted calls, the sandbox's own reason. It is NOT a

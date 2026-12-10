@@ -69,11 +69,13 @@ script's own line 1 is line 2 of the compiled source.
   every call to the loop in one round (asserted from the sandbox's own event stream in
   `scripts/test-codemode-promises.lua`), where two `await`s hand one each.
 * `searchTools(...)` is ONE tool with one answer shape: every form returns a plain ARRAY of
-  `{name, description, parameters, schema, execution, callable, route}` - the catalogue listing
-  (`"*"`, `""` or nothing) paged with `{limit, offset}` and without `schema`,
-  the keyword hits, and an exact batch (`{names:[...]}` or `"select:a,b"`) which adds each one's full
-  `schema`. The guest's own names (`searchTools`, `results`, `showCall`) are selectable the same way and
-  carry their help as the entry's `schema`. A name that is not there is a MEMBER of that array
+  `{name, description, parameters, execution, callable, route}` - the catalogue listing
+  (`"*"`, `""` or nothing) paged with `{limit, offset}` and without parameters,
+  the keyword hits (compact parameters), and an exact batch (`{names:[...]}` or `"select:a,b"`) which
+  carries each one's full description and parameters. The schema is said ONCE: no entry repeats it under
+  a `schema` key (10/12: `select:subagent` was 7868 B with the copy, 3961 B without). The guest's own
+  names (`searchTools`, `results`, `showCall`) are selectable the same way and carry their help as the
+  entry's own fields. A name that is not there is a MEMBER of that array
   (`found:false`, its reason, the nearest permitted names), never a throw, so `.map` works on every
   form. A keyword search that matches nothing is a member too (found:false, its reason), and its
   reason names the command-line program the query means - with the path it lives at - when this machine

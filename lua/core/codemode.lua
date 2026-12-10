@@ -380,15 +380,15 @@ local function host_global(name, params, calls, selected, lookup, ctx, journal, 
 end
 
 -- The guest's own names - `searchTools`, `results`, `showCall` - are discovery entries like any other,
--- and their help is both the entry's `schema` and the entry's own fields (name, description,
--- parameters, code). That keeps `searchTools("select:showCall")[0]` and the compatibility alias
--- `describeTool("showCall")` the same object, and keeps the help text in one place.
+-- and their help is the entry's own fields (name, description, parameters, code). That keeps
+-- `searchTools("select:showCall")[0]` and the compatibility alias `describeTool("showCall")` the same
+-- object, and keeps the help text in one place. The help is NOT repeated under a `schema` key: an entry
+-- says each thing once (measured 10/12: a `select:subagent` entry was 7868 B with the copy, 3961 B without).
 local function builtin_entries()
  local entries={}
  local function add(help)
   local entry={}
   for key,value in pairs(help)do entry[key]=value end
-  entry.schema=help
   entry.execution={status='available',scope='codemode',workspace_binding='none'}
   entry.callable=true
   entry.builtin=true
@@ -489,8 +489,8 @@ local function tool_lookup(catalog,execution,dispatch)
    reason="no name like '"..echo.."' in this script's catalogue",
    suggestions=envelope.nearest(echo,set,3),retired=retired_text(echo)}
  end
- -- One name, one object: {name, description, parameters, schema, execution, callable, route} - the
- -- shape `describeTool(name)` has always answered, plus the `schema` a batch entry carries. A name the
+ -- One name, one object: {name, description, parameters, execution, callable, route} - the
+ -- shape `describeTool(name)` has always answered; the schema is said once, never copied under `schema`. A name the
  -- script cannot see is a MEMBER of the answer (found:false, the reason, the nearest permitted names),
  -- never a throw and never a second envelope, so `.map` works on every form.
  -- A connector name without its hash suffix names the one tool it stems (14/11: the model typed
@@ -543,8 +543,9 @@ local function tool_lookup(catalog,execution,dispatch)
    if f.name==wanted then
     local status=execution(f.name)
     local fenced=forbidden[f.name] or status.status=='blocked' or status.status=='unknown'
+    -- name/description/parameters ARE the schema: the whole `function` object is not sent a second time.
     local out={name=f.name,description=tostring(f.description or ''),parameters=f.parameters,
-      schema=schema,execution=status,callable=not fenced}
+      execution=status,callable=not fenced}
     if fenced then out.route=route_of(f.name,status) end
     if renamed_from then out.renamed_from=renamed_from end
     return out

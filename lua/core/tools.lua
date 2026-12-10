@@ -2013,6 +2013,12 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
   end
   -- A retired batch name never reaches a reader, a handler or a fallback: the refusal at the top of
   -- this dispatcher already answered it.
+  -- BUG E: this line went with the *_many retirement (d044891dc, 13/11) by accident, so every worker's
+  -- `integrate` answered plugin_not_found:integrate. integrate.lua's own guard decides who may land.
+  -- Same accident, same hunk: wave_autoflush's line went with integrate's, so every call answered
+  -- plugin_not_found:wave_autoflush (scripts/test-wave-autoflush-dispatch.lua). control() decides who may act.
+  if name=='wave_autoflush' then return dofile('lua/core/wave_autoflush.lua').control(args,ctx) end
+  if name=='integrate' then return dofile('lua/core/integrate.lua').run(memory,ctx) end
   local workspace_error = required_workspace_error(memory, ctx, name, args)
   if workspace_error then return workspace_error end
   if name=="resource" then

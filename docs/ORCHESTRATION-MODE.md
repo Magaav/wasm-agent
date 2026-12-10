@@ -107,7 +107,7 @@ and corrupt-state refusal, and the routing floor itself - the three routes (a qu
 answered with reads and no child, a short direct task after route="direct", a concrete
 implementation refused after route="delegate" and handed on), a direct `write` and a
 mutating `bash` refused with `orchestration_route_required` before any route, `read` and
-read-only shell commands never refused, the floor lifted by a recorded route or an
+read-only shell commands never refused (a quote-aware reader: `cd`, `sed -n` printing, `find` without an acting predicate, `nl` and `git [--no-pager] <read subcommand>` in the working directory are reads; an in-place `sed`, `find -exec/-delete/-fprint*`, a redirect other than to /dev/null, a pipe into a writer, a program-running flag (`rg --pre/-z`, `sort --compress-program`, `file -C/-z`, `date -s`, `git -O/--ext-diff/--output`), `git -C` or `git` after a `cd` (a repository's own config can run programs, so only the working-directory repository is trusted) and any environment prefix other than `LC_*`/`LANG`/`LANGUAGE`/`TZ`/`NO_COLOR`/`TERM`/`COLUMNS`/`LINES` are effects - a table of rows in the test), the floor lifted by a recorded route or an
 admission, a new user row re-arming it, a child's own dispatch never refused, `subagent`
 and `route_task` declared from the start in mode-on and absent without it, and direct
 mode unchanged; `test-orchestration-routing.cjs <built-wa> <evidence>`
