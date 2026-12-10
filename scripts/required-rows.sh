@@ -77,9 +77,22 @@ while IFS="$(printf '\t')" read -r kind one why; do
   esac
 done <<< "$report"
 
+# THE ENGINE MAY ANSWER FOR A RUST CRATE (10/12). The rules answer the whole suite for any crate with no derived row
+# list, and that exit came BEFORE the engine block - so with factory/engine-selects = 1 the engine was never asked
+# about a crate: change/clean-guards (rust/wa-disk only) proved in 2178 s while the engine's plan named one module in
+# 404 ms. Now, in diff mode with the engine on, a whole-suite answer whose every path is inside a crate directory
+# (rust/<crate>/..., never rust/Cargo.toml or rust/Cargo.lock) is handed to the engine below; anything else - and any
+# failure of the engine - is still the whole suite. The crate's own tests run regardless: scripts/fast.sh tests every
+# changed workspace crate from the diff. Health runs the whole suite beside the train (laws 14, 16).
 if [ "$status" = 3 ]; then
-  printf '*\n'
-  exit 3
+  full_paths=$(printf '%s\n' "$report" | awk -F"\t" '$1 == "full" { print $2 }' | sed '/^$/d')
+  if [ "${WA_ENGINE_SELECTS:-}" = 1 ] && [ "$diff_mode" = 1 ] && [ -n "$full_paths" ] \
+     && ! grep -qvE '^rust/[^/]+/.' <<< "$full_paths"; then
+    printf '# the rules asked for the whole suite only for %s Rust crate path(s): the engine decides them\n' "$(printf '%s\n' "$full_paths" | wc -l | tr -d ' ')" >&2
+  else
+    printf '*\n'
+    exit 3
+  fi
 fi
 rows=$(printf '%s\n' "$report" | awk -F"\t" '$1 == "row" { print $2 }' | sort -u)
 
@@ -124,15 +137,28 @@ elif [ "${WA_ENGINE_SELECTS:-}" = 1 ]; then
     const map = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
     const byId = new Map(map.modules.map((m) => [m.id, m]));
     const out = new Set();
+    // A NATIVE CRATE WITH NO checks FIELD IS PROVED BY THE WHOLE-NODE ROWS (10/12): its own tests are the crate tests
+    // scripts/fast.sh runs from the diff, and what it does inside the node is what the whole-node rows drive. The list
+    // is the one factory/whole-node-rows.txt keeps; an unreadable or empty list is the whole suite.
+    let wholeNode = null;
+    const whole = () => {
+      if (wholeNode) return wholeNode;
+      let text = "";
+      try { text = fs.readFileSync(process.argv[2], "utf8"); } catch (e) { text = ""; }
+      wholeNode = text.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+      if (!wholeNode.length) { console.error("engine selection: no whole-node rows in " + process.argv[2]); process.exit(3); }
+      return wholeNode;
+    };
     for (const entry of plan.prove || []) {
       const module = byId.get(entry.id);
+      if (module && module.kind === "native" && !("checks" in module)) { for (const row of whole()) out.add(row); continue; }
       // A MODULE THE PLAN NAMES MUST SAY WHAT PROVES IT: an absent checks field is an authoring gap, and a gap
       // is not a clean bill - it is the whole suite, named.
       if (!module || !Array.isArray(module.checks)) { console.error("engine selection: " + entry.id + " declares no checks field"); process.exit(3); }
       for (const check of module.checks) out.add(check);
     }
     process.stdout.write([...out].join("\n") + (out.size ? "\n" : ""));
-  ' "$map_file") || engine_fail_closed "a planned module declares no checks field"
+  ' "$map_file" "${WA_WHOLE_NODE_ROWS:-factory/whole-node-rows.txt}") || engine_fail_closed "a planned module declares no checks field"
   core=$( . scripts/lib/fast-rows.sh 2>/dev/null; wa_fast_core_checks 2>/dev/null | sort -u ) || core=''
   [ -n "$core" ] || engine_fail_closed "the CORE rows could not be read"
   # WHOLE-NODE ROWS BY WHAT THEY LOAD (C2): scripts/lib/whole-node-rows.sh holds the rule and its row
