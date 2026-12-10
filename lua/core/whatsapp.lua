@@ -818,6 +818,14 @@ function M.invoke(tool, args)
   -- caller's arguments, so `whatsapp_index` (every read-only op a component knows) cannot be talked
   -- into reaching one the tool does not name.
   if M.GENERIC[tool.capability] then request.op = tool.verb end
+  -- A CONTINUATION KEEPS ITS JOB (10/12, measured on openclaw: jobs 719..725 were one contacts call asked
+  -- seven times). Each row's `request` keeps only its schema fields, so the `__job`/`__wait_ms` a routed
+  -- caller (M.routed) or codemode_pending sends were dropped here, and the component queued the question
+  -- again instead of reading the job it had already answered (whatsapp_query.rs ask_text_in honours __job).
+  if type(args) == 'table' then
+    if tonumber(args.__job) then request.__job = math.floor(tonumber(args.__job)) end
+    if tonumber(args.__wait_ms) then request.__wait_ms = math.floor(tonumber(args.__wait_ms)) end
+  end
   local ok, answer = pcall(capability, json.encode(request))
   if not ok then return { ok = false, error = tool.name .. '_failed', detail = tostring(answer):sub(1, 160), effect = 'none' } end
   local decode_ok, decoded = pcall(json.decode, tostring(answer or ''))
