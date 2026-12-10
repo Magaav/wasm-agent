@@ -521,6 +521,14 @@ fn ask_text_in(q: &wa_queue::Queue, op: &str, args: &Value, wait_ms: u64, build:
         Some(typed) => typed,
         None => return seam::refusal_text(op, "bad_op", format!("`{op}` is not a whatsapp op")),
     };
+    // A CONTINUATION READS ITS JOB (10/12). `codemode_pending.lua` continues a pending query with `__job = <id>`
+    // and the remaining budget; `ask_in` honoured it, this door - which every `mcp_whatsapp_*` tool takes - did
+    // not, and re-asked instead. Since a settled job releases its dedupe claim (23/11), a re-ask after the
+    // component answered is a NEW job: measured on openclaw, jobs 675..698 were all answered by wa-whatsapp in
+    // ~2 s and every caller still read `whatsapp_*_slow`, because each continuation queued the question again.
+    if let Some(job) = args.get("__job").and_then(Value::as_u64) {
+        return settle(q, typed, job, wait_ms);
+    }
     let verified = match request_of(typed, args, build) {
         Ok(verified) => verified,
         Err(refusal) => return seam::refusal_text(op, &refusal.code, &refusal.detail),
