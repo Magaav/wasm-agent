@@ -33,7 +33,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use wa_queue::{EnqueueRequest, JobId};
-use crate::whatsapp_index_component as seam;
+use crate::whatsapp_route as seam;
 
 /// The component whose queue namespace this is (its manifest grants `queue.consume` on
 /// `whatsapp.query`; `rust/components/wa-whatsapp/manifest.json`).
@@ -320,20 +320,10 @@ fn index_op(args: &Value) -> Option<&str> {
 /// search or `limit` to a backfill is understood instead of silently getting the default.
 fn request_of(op: seam::Op, args: &Value, build: &str) -> Result<seam::Verified, seam::Refusal> {
     let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_string);
-    // A time is passed through in the form the caller wrote it: the FORMS are the shared seam's
-    // (`seam::time_forms()`, `seam::parse_time`), so the host neither repeats the rule nor lets a date
-    // string fall on the floor of an `as_i64` that answers `None`.
-    let time = |key: &str| -> Result<Option<i64>, seam::Refusal> {
-        let code = if key == "since" { "bad_since" } else { "bad_until" };
-        match args.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::Number(number)) => Ok(number.as_i64()),
-            Some(Value::String(text)) => {
-                seam::parse_time(text).map(Some).ok_or_else(|| seam::Refusal::new(code, seam::time_forms()))
-            }
-            Some(_) => Err(seam::Refusal::new(code, seam::time_forms())),
-        }
-    };
+    // A time is passed through EXACTLY as the caller wrote it (an epoch or a date string): the forms and the
+    // refusal of a time in none of them (`bad_since` / `bad_until`) are the component's (`time_value` in its
+    // `Request`), so the node keeps no second copy of the rule (10/12, one owner).
+    let time = |key: &str| -> Result<Value, seam::Refusal> { Ok(args.get(key).cloned().unwrap_or(Value::Null)) };
     let limit = match op {
         seam::Op::Backfill => args.get("count").and_then(Value::as_u64).or_else(|| args.get("limit").and_then(Value::as_u64)),
         _ => args.get("limit").and_then(Value::as_u64).or_else(|| args.get("count").and_then(Value::as_u64)),
@@ -370,8 +360,8 @@ fn request_of(op: seam::Op, args: &Value, build: &str) -> Result<seam::Verified,
             other => Ok(other),
         }
     };
-    // The request is described, not decided: the component says whether it is valid, what bytes the queue
-    // must carry and what its dedupe key is for this build (`seam::validate`).
+    // The request is described, not decided: the component validates it when it takes the job, and refuses it
+    // as an answer when it is not valid. This node only names its op, its bytes and its dedupe key.
     let request = serde_json::json!({
         "op": op.as_str(),
         "q": text("q"),

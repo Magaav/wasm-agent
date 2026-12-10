@@ -30,13 +30,11 @@ fn host(tag: &str) -> wa_kernel_runtime::queue_host::QueueHost {
 
 /// A queue with the library's defaults and no freshness bound of its own (the producer asks for one),
 /// over a directory of its own so a test never touches the node's component kv.
-/// Whether a `whatsapp-index` component is installed here. Every test below drives the real query path,
-/// and that path now asks the component what a request means (`crate::whatsapp_index_component`): without
-/// one there is nothing to test, and a test that invented a validation would be testing a second copy of a
-/// rule that moved out of the host. So the test says it skipped, and the same behaviour is measured with the
-/// component installed by `scripts/test-whatsapp-index.lua` (360 checks) on every run.
+/// Whether the query path can run here. Until 10/12 it needed a `whatsapp-index` component (the node asked it
+/// to check every request); the node now routes requests to `wa-whatsapp` without asking anyone, so the path
+/// always runs and these tests always do. Kept as one switch so a future dependency has one place to name.
 fn component_installed() -> bool {
-    crate::whatsapp_index_component::constant("queue").is_string()
+    crate::whatsapp_route::constant("queue").is_string()
 }
 
 fn skip_without_component(test: &str) -> bool {
@@ -132,11 +130,11 @@ fn a_settled_read_is_not_replayed_to_the_next_caller() {
 fn a_dead_job_answers_with_its_reason_and_not_with_a_success() {
     let (_host, queue) = queue("dead");
     if skip_without_component("a_dead_job_answers_with_its_reason_and_not_with_a_success") { return; }
-    let request = wa_whatsapp_index::Request { op: "media".into(), chat: Some("5511999999999@lid".into()), id: Some("3EB01".into()), ..Default::default() };
-    let verified = request.validate().unwrap();
-    // One attempt only, so a failure is final and the tool's answer is the refusal.
+    // The job is enqueued exactly the way the node routes this question (its bytes and its dedupe key), so the
+    // call below meets it. One attempt only, so a failure is final and the tool's answer is the refusal.
+    let routed = request_of(seam::Op::Media, &serde_json::json!({"chat": "5511999999999@lid", "id": "3EB01"}), BUILD).unwrap();
     queue
-        .enqueue(EnqueueRequest::new(seam::queue(), verified.to_request().encode()).fresh_for(seam::fresh_ms()).max_attempts(1).dedupe(verified.dedupe_key_in(BUILD)))
+        .enqueue(EnqueueRequest::new(seam::queue(), routed.request.clone()).fresh_for(seam::fresh_ms()).max_attempts(1).dedupe(routed.dedupe.clone()))
         .unwrap();
     let wa_queue::TakeOutcome::Job(taken) = queue.take(seam::queue(), "wa-whatsapp", None).unwrap() else {
         panic!("the job must be takeable");
@@ -233,29 +231,42 @@ fn a_legacy_group_id_from_a_search_hit_is_a_chat_every_question_accepts() {
 }
 
 #[test]
-fn a_bad_argument_is_refused_before_the_queue() {
+fn a_bad_argument_answers_the_same_word_whoever_refuses_it() {
+    // ONE OWNER (10/12): the component judges a request; the node judges only what it can route (an address-
+    // shaped chat still goes through the exact-JID rule before the queue). Either way the caller reads the same
+    // `whatsapp_<op>_<code>`, with no effect - which is what this test holds, case by case.
     let (_host, queue) = queue("refusal");
-    if skip_without_component("a_bad_argument_is_refused_before_the_queue") { return; }
     for (op, args, code) in [
         (seam::Op::Search, serde_json::json!({}), "whatsapp_search_empty_query"),
-        // An address-shaped chat keeps the exact-JID rule and is refused before anything is queued.
         (seam::Op::Read, serde_json::json!({"chat": "9999999999999-9999999999999@s.whatsapp.net"}), "whatsapp_read_bad_chat"),
         (seam::Op::Read, serde_json::json!({"chat": "1-2-3@g.us"}), "whatsapp_read_bad_chat"),
         (seam::Op::Reactions, serde_json::json!({"chat": "5511999999999@lid"}), "whatsapp_reactions_chat_and_id_required"),
         (seam::Op::Download, serde_json::json!({"chat": "5511999999999@lid", "id": "3EB0 X"}), "whatsapp_download_bad_id"),
     ] {
-        let answer = ask_in(&queue, op, &args, 50, BUILD);
+        let first = ask_in(&queue, op, &args, 1, BUILD);
+        let answer = match first["id"].as_u64() {
+            // Refused by the node before the queue: the answer is already the refusal.
+            None => first,
+            // Queued: the component takes it, refuses it as an answer (guest.rs), and the tool reads that.
+            Some(id) => {
+                let wa_queue::TakeOutcome::Job(taken) = queue.take(seam::queue(), COMPONENT, None).unwrap() else {
+                    panic!("{op:?}: the job must be takeable");
+                };
+                assert_eq!(taken.id.0, id);
+                let decoded = wa_whatsapp_index::Request::decode(&taken.payload);
+                let refusal = match decoded {
+                    Err(refusal) => refusal,
+                    Ok(request) => request.validate().err().expect("the component refuses it"),
+                };
+                let op_text = op.as_str();
+                let body = wa_whatsapp_index::terminal_refusal(op_text, &refusal);
+                queue.done_by(taken.id, COMPONENT, &serde_json::to_vec(&body).unwrap()).unwrap();
+                settled_answer(op, &queue.job(wa_queue::JobId(id)).unwrap().unwrap())
+            }
+        };
         assert_eq!(answer["error"], code, "{op:?} {args}");
         assert_eq!(answer["effect"], "none");
     }
-    // Nothing was written for a request that never validated.
-    assert_eq!(queue.stats(seam::queue()).unwrap().ready, 0);
-    // A *name* is a question, not a bad argument: it is queued for the index to resolve and the answer
-    // here is "still running" (no component in a test), never a refusal (#117).
-    let named = ask_in(&queue, seam::Op::Read, &serde_json::json!({"chat": "Laura"}), 50, BUILD);
-    assert_eq!(named["error"], "whatsapp_read_slow", "{named}");
-    assert_eq!(named["retry"], true, "a name was queued, not refused: {named}");
-    assert_eq!(queue.stats(seam::queue()).unwrap().ready, 1, "the question is one job for the component");
 }
 
 #[test]
@@ -466,15 +477,13 @@ fn a_dead_permanent_refusal_from_an_older_component_still_names_its_code() {
     let args = serde_json::json!({ "q": "Laura" });
     // One attempt, so the component's refusal is final and the queue dead-letters it - the state an
     // older component leaves on a live node.
-    let verified = wa_whatsapp_index::Request { op: "contacts".into(), q: Some("Laura".into()), ..Default::default() }
-        .validate()
-        .expect("a contacts question validates");
+    let routed = request_of(seam::Op::Contacts, &args, BUILD).expect("a contacts question is routed");
     let id = queue
         .enqueue(
-            EnqueueRequest::new(seam::queue(), verified.to_request().encode())
+            EnqueueRequest::new(seam::queue(), routed.request.clone())
                 .fresh_for(seam::fresh_ms())
                 .max_attempts(1)
-                .dedupe(verified.dedupe_key_in(BUILD)),
+                .dedupe(routed.dedupe.clone()),
         )
         .expect("enqueue")
         .id
@@ -746,7 +755,7 @@ fn the_read_door_serves_the_registry_and_the_other_doors_refuse_it() {
     let parsed = wa_whatsapp_index::Request::decode(&taken.payload).expect("it is a request document");
     assert!(parsed.validate().is_err(), "the registry is not an index question");
     // The component's answer is its registry document, and it is what a settled job carries.
-    let document = seam::registry();
+    let document = wa_whatsapp_index::registry();
     q.done_by(taken.id, COMPONENT, &serde_json::to_vec(&document).unwrap()).unwrap();
     let settled = q.job(wa_queue::JobId(id)).unwrap().unwrap();
     assert_eq!(settled.result.as_deref(), Some(serde_json::to_vec(&document).unwrap().as_slice()),
@@ -769,15 +778,28 @@ fn the_read_door_serves_the_registry_and_the_other_doors_refuse_it() {
 /// What is left here is one thing the host still owns: that an unreadable time stops the call BEFORE a job
 /// exists, which the queue count below measures.
 #[test]
-fn an_unreadable_time_is_refused_before_a_job_exists() {
+fn an_unreadable_time_is_the_components_refusal_under_the_tools_own_error() {
+    // ONE OWNER (10/12): the node forwards a time as written and the component refuses one in no known form.
+    // Before, the node asked a second component (`whatsapp-index`) and refused before a job existed; that second
+    // owner is gone. What the caller reads is unchanged: `whatsapp_search_bad_since`, with no effect.
     let (_host, queue) = queue("times");
-    if skip_without_component("an_unreadable_time_is_refused_before_a_job_exists") { return; }
-    let refused = ask_in(&queue, seam::Op::Search, &serde_json::json!({"q": "boleto", "since": "last tuesday"}), 50, BUILD);
-    assert_eq!(refused["error"], "whatsapp_search_bad_since", "{refused}");
-    assert_eq!(refused["effect"], "none");
-    // Nothing was queued: a refusal is answered before a job exists, so the queue never minted an id -
-    // `job(1)` is the first one it would hand out.
-    assert!(queue.job(wa_queue::JobId(1)).unwrap().is_none(), "a refused call queues nothing");
+    let args = serde_json::json!({"q": "boleto", "since": "last tuesday"});
+    let slow = ask_in(&queue, seam::Op::Search, &args, 1, BUILD);
+    let id = slow["id"].as_u64().expect("the question is queued for the component to judge");
+    let wa_queue::TakeOutcome::Job(taken) = queue.take(seam::queue(), COMPONENT, None).unwrap() else {
+        panic!("the job must be takeable");
+    };
+    assert_eq!(taken.id.0, id);
+    // The component's own decode refuses it, and it settles that refusal as an answer (guest.rs).
+    let refusal = wa_whatsapp_index::Request::decode(&taken.payload).err().expect("the component refuses the time");
+    assert_eq!(refusal.code, "bad_since");
+    let body = wa_whatsapp_index::terminal_refusal("search", &refusal);
+    queue.done_by(taken.id, COMPONENT, &serde_json::to_vec(&body).unwrap()).unwrap();
+    // A settled job releases its dedupe claim (23/11), so the answer is read where the tool reads it.
+    let job = queue.job(wa_queue::JobId(id)).unwrap().expect("the settled job");
+    let answered = settled_answer(seam::Op::Search, &job);
+    assert_eq!(answered["error"], "whatsapp_search_bad_since", "{answered}");
+    assert_eq!(answered["effect"], "none");
 }
 
 /// The cursor the contacts tool advertises (ready-heals.md §25) has to survive the host: `before` must land
