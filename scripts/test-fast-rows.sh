@@ -16,6 +16,10 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
+# A RUN OF NAMED ROWS ALONE (WA_FAST_ALONE=1: health's row_at, scripts/precheck.sh) exports the switch to its checks, and
+# this row judges the filter's DEFAULT answer: inherited, it read as "the core rows were dropped" (measured 10/12, the
+# precheck: "the row-environment probe is not first"). The cases below that test the switch set it themselves.
+unset WA_FAST_ALONE
 . "$ROOT/scripts/lib/fast-rows.sh"
 
 WORK="$(mktemp -d)"

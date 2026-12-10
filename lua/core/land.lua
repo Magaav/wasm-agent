@@ -3200,6 +3200,73 @@ function M.main_red(base)
   return nil
 end
 
+-- THE PRECHECK (10/12): the cheap consistency rows - a pin, a generated file, a list that must match its source -
+-- run FIRST, and a red one stops the gate at once. MEASURED: a landing failed after 1487 s at gate 'fast' on
+-- component-pins, test-codemode-seam-bytes and test-components-lock-follows-source, each a seconds-long answer.
+-- The list is one file (scripts/precheck-rows.txt) and the runner is scripts/precheck.sh, which runs it through
+-- scripts/fast.sh with WA_FAST_ALONE/WA_FAST_ROWS/WA_FAST_CHECKS, so the ledger is the gate's own. A worker runs
+-- the same command on its worktree before handing a branch back. A tree without the script (an older tree, a
+-- fixture) runs no precheck and says so; a green precheck changes nothing about the gate that follows (its rows
+-- still run there, and the ledger keeps them), including the retry of only the failed rows.
+M.PRECHECK_SCRIPT = "scripts/precheck.sh"
+M.PRECHECK_LIST = "scripts/precheck-rows.txt"
+M.PRECHECK_TIMEOUT = 900
+
+-- <run> -> the command the precheck runs with: the failed rows' logs kept beside the gate's own, and its work
+-- directory (the runner's full log) inside the run, so a red precheck can be read after the fact.
+function M.precheck_command(run)
+  local env = ""
+  if run and run.id then
+    env = "WA_PRECHECK_KEEP_LOGS=" .. quote(M.run_dir(run.id) .. "/evidence/precheck-logs") ..
+      " WA_PRECHECK_WORK=" .. quote(M.run_dir(run.id) .. "/precheck") .. " "
+  end
+  return env .. "bash " .. M.PRECHECK_SCRIPT
+end
+
+-- <run> <options> <tree> <evidence> <prefix> <decorator> -> true | false, failure. Runs the precheck in the
+-- merged tree and writes run.journal.precheck. A precheck that passed on this tree_commit is kept on a resume.
+function M.precheck(run, options, tree, evidence, prefix, decorator)
+  if options and options.no_precheck then
+    evidence("precheck: not run (--no-precheck asked for the gate alone)\n")
+    return true
+  end
+  if not read(slashes(tree) .. "/" .. M.PRECHECK_SCRIPT) then
+    evidence("precheck: none in this tree (no " .. M.PRECHECK_SCRIPT .. "); the gate runs without one\n")
+    return true
+  end
+  local tree_commit = tostring(run.journal and run.journal.tree_commit or "")
+  local prior = run.journal and run.journal.precheck
+  if type(prior) == "table" and prior.ok == true and tree_commit ~= "" and prior.tree_commit == tree_commit then
+    evidence(string.format("precheck: kept - passed on %s in an earlier attempt (%ss)\n", tree_commit:sub(1, 12),
+      tostring(prior.seconds or "?")))
+    return true
+  end
+  local line = (prefix or "") .. M.precheck_command(run)
+  local command = (decorator and decorator ~= "") and (decorator .. " " .. quote(line)) or line
+  evidence(command_line("precheck", command))
+  local started = now()
+  local result = M.exec_streamed(command, slashes(tree), M.PRECHECK_TIMEOUT, M.evidence_path(run.id, "gate"))
+  local seconds = now() - started
+  local output = tostring(result.stdout or "") .. tostring(result.stderr or "")
+  local ok = (result.code or 1) == 0
+  local headline = output:match("precheck: FAILED at precheck: ([^\r\n]*)") or last_line(output)
+  if run.journal then
+    run.journal.precheck = { ok = ok, code = result.code, seconds = seconds, tree_commit = tree_commit,
+      failed = (not ok) and headline or nil }
+    save(run)
+  end
+  if ok then
+    evidence(string.format("-> precheck ok in %ss; the gate follows\n", tostring(seconds)))
+    return true
+  end
+  evidence(string.format("-> precheck FAILED in %ss (exit %s); the gate did not run\n", tostring(seconds), tostring(result.code)))
+  return false, { error = "precheck_failed", name = "precheck",
+    detail = "failed at precheck: " .. headline .. " (" .. tostring(seconds) .. "s; the gate did not run)",
+    observed = headline,
+    next = "fix the row on the branch and run `bash " .. M.PRECHECK_SCRIPT .. "` there (the same list, about a minute); " ..
+      "the row's own words are in " .. M.evidence_path(run.id, "gate") }
+end
+
 impl.gate = function(run, options)
   local evidence = sink(run, "gate")
   if options.landing then
@@ -3207,6 +3274,8 @@ impl.gate = function(run, options)
     -- already has, its output is the step's evidence as it is written (the tee), and its exit code is the
     -- verdict. Minutes, not the release's set: `wa release cut` is the release's gate.
     local tree = run.tree
+    local pre_ok, pre_failure = M.precheck(run, options, tree, evidence, "", "")
+    if not pre_ok then return false, pre_failure end
     local command = trim(options.gate_command or "") ~= "" and options.gate_command or "bash scripts/fast.sh"
     evidence(command_line("gate", command))
     local started = now()
@@ -3327,6 +3396,12 @@ impl.gate = function(run, options)
       record_prefix = ". " .. quote(reader) .. " >/dev/null 2>&1; wa_build_env_audit >/dev/null 2>&1 || { wa_build_env_audit >&2; echo " .. quote("refused(build_env_key_unknown): the build record names a setting no build reads") .. " >&2; exit 2; }; "
         .. "wa_build_env >/dev/null 2>&1 || { echo " .. quote("refused(build_env_incomplete): the build record names a directory that is not there") .. " >&2; exit 2; }; "
     end
+  end
+  -- THE PRECHECK FIRST (M.precheck): the cheap consistency rows, in about a minute, with the same build record
+  -- and weight as the checks below. A red one stops the gate here, before the 20-25 minute fast path starts.
+  do
+    local pre_ok, pre_failure = M.precheck(run, options, tree, evidence, record_prefix, decorator)
+    if not pre_ok then return false, pre_failure end
   end
   -- A resume keeps a check that already PASSED (first run, not a retry) on this exact tree with this exact
   -- command and row list: the same bytes judged by the same command answer the same thing, and re-running a
@@ -6668,6 +6743,26 @@ function M.run(options)
   return 0
 end
 
+-- The precheck's line in a dry run (M.precheck): the command and the rows it runs, read from this checkout's list.
+function M.print_precheck_plan(options)
+  if options and options.no_precheck then
+    print("  precheck     not run (--no-precheck)")
+    return
+  end
+  local text = read(slashes(M.repo()) .. "/" .. M.PRECHECK_LIST)
+  if not text then
+    print("  precheck     none: this checkout has no " .. M.PRECHECK_LIST .. "; the gate runs without one")
+    return
+  end
+  local names = {}
+  for line in text:gmatch("[^\r\n]+") do
+    local name = line:gsub("#.*$", ""):match("^%s*%a+%s+(%S+)")
+    if name then names[#names + 1] = (name:gsub("^scripts/", "")) end
+  end
+  print("  precheck     bash " .. M.PRECHECK_SCRIPT .. "   (first, before the gate: a red row stops it - 'failed at precheck')")
+  print("               " .. #names .. " consistency row(s) from " .. M.PRECHECK_LIST .. ": " .. table.concat(names, " "))
+end
+
 -- `--dry-run`: the plan and every command, and nothing else. No journal, no fetch, no worktree, no push.
 function M.dry_run(run, options)
   local repo = M.repo()
@@ -6701,7 +6796,10 @@ function M.dry_run(run, options)
     print("               regenerate the declared generated files into the merge commit")
     print("  tests        each scripts/test-*.lua the branch added or changed, alone, with its own home and ledger")
     print("               (skipped, by name, when the branch changes Rust: main-health judges that after the install)")
-    if run.journal.gate_landing then print("  gate         bash scripts/fast.sh   (--gate: the whole fast path on the merged tree)") end
+    if run.journal.gate_landing then
+      M.print_precheck_plan(options)
+      print("  gate         bash scripts/fast.sh   (--gate: the whole fast path on the merged tree)")
+    end
     print("  push         git push " .. M.incoming() .. " HEAD:refs/heads/<land N>/final")
     print("  main         git push " .. M.origin() .. " <landed>:refs/heads/main")
     print("  install      git -C " .. tostring(M.repo()) .. " merge --ff-only <landed>")
@@ -6712,6 +6810,7 @@ function M.dry_run(run, options)
     return 0
   end
 
+  M.print_precheck_plan(options)
   -- The checks the plan will actually run, not every check the machine knows: the list has to match the plan
   -- line above it, or the dry run reads as "everything" while the round would run a subset.
   for _, check in ipairs(options.checks or M.DEFAULT_CHECKS) do
@@ -7990,6 +8089,9 @@ function M.cli(argv)
       -- ever start a second unit in a loop.
       options.in_lane = true; index = index + 1
     elseif flag == "--full" then options.full = true; index = index + 1
+    elseif flag == "--no-precheck" then
+      -- The gate without its precheck (M.precheck): the consistency rows still run inside the gate itself.
+      options.no_precheck = true; index = index + 1
     elseif flag == "--gate-full" then
       -- `wa release cut --gate-full`: THE GATE ITSELF, whatever factory health judged (Fable 01/12, amendment
       -- 17:04Z). The keep is a shortcut for a tree health proved on the same bytes; this is the flag that says
@@ -8089,6 +8191,8 @@ function M.cli(argv)
       print("  --until <step>         stop cleanly after that step: exit 0, result stopped_at_until")
       print("  --full                 ignore the plan: run every step and the whole suite (no narrowed rows)")
       print("  --gate-full            run the gate itself on a release: do not keep factory health's verdict")
+      print("  --no-precheck          skip the precheck (" .. M.PRECHECK_LIST .. " run first; a red one stops the gate)")
+      print("                         a worker runs the same precheck on its own tree: bash " .. M.PRECHECK_SCRIPT)
       print("  --waive <check>=<file> --waive-reason <text>   release only: that gate check is not run; it is recorded")
       print("                         as waived with the evidence file's path and sha256 (refused without evidence)")
       print("  --signer <node|local>   where the release is signed (default: the node whose WA_VAULT_ADMIN_URL is set)")

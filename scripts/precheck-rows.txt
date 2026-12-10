@@ -1,0 +1,33 @@
+# THE PRECHECK: the cheap consistency rows a landing runs FIRST, before the gate (lua/core/land.lua, M.precheck)
+# and the list a worker runs before handing a branch back (bash scripts/precheck.sh).
+#
+# WHY (10/12). A landing failed after 1487 s at gate 'fast' on three rows whose whole job is "the pinned/
+# generated/listed thing matches its source" (component-pins, test-codemode-seam-bytes,
+# test-components-lock-follows-source); a later fast run failed on four more of the same kind (instructions,
+# direct-workflow, fast-rows, ...). Each of those answers in seconds, so a landing must fail on them in about a
+# minute, not after the 20-25 min gate.
+#
+# WHAT BELONGS HERE: a row whose job is to say that something generated, pinned, recorded or listed matches the
+# source it is derived from, and that answers in seconds. NOT a behaviour row (deploy-child, esc-stops-pty, a pty
+# or fabric row): those stay in the gate, which runs unchanged after a green precheck.
+#
+# FORMAT, one row per line:   lua <scripts/test-*.lua>    or    check <name of a `check` in scripts/fast.sh>
+# then `#` and why it is here. The rows run through scripts/fast.sh (WA_FAST_ALONE=1 WA_FAST_ROWS WA_FAST_CHECKS),
+# so the ledger keeps a row that already passed on the same inputs, exactly as in the gate.
+
+# The runner's own probe: scripts/fast.sh reds a run in which it never ran, so a named-rows run must include it.
+lua scripts/test-fast-row-environment.lua # the runner's variables reach the node (the run has no verdict without it)
+lua scripts/test-codemode-seam-bytes.lua # the model-facing code-mode bytes match fixtures/codemode-seam-bytes.jsonl
+lua scripts/test-components-lock-follows-source.lua # components.lock's SOURCES digests match the component sources
+lua scripts/test-refusal-contract.lua # the generated lua/core/refusal_codes.lua matches the refusals in the source
+lua scripts/test-wit-deps.lua # every vendored wit/deps copy matches its canonical WIT file (scripts/generators.txt)
+lua scripts/test-tool-schema-fidelity.lua # the tool schemas the model sees match the tool definitions
+lua scripts/test-tool-args-parity.lua # the argument names the tools accept match their declared schemas
+check component-pins # components.lock pins move with the component source they were built from
+check prompt-docs # the generated prompt documents match the code (sync-prompt-docs.sh --check)
+check instructions # the instruction files (AGENTS.md, docs/*) match the checker's rules (check-instructions.mjs)
+check direct-workflow # the direct-workflow instructions match the source they quote
+check fast-rows # the fast path's row lists match the tree (a row reading a generated file is never-dropped)
+check features-registry # config/features/features.json is the whole list of shipped features
+check deploy-shipped # scripts/deploy-shipped.json matches what the installers ship
+check orphan-tests # every test script is named by a harness (the orphaned-test ledger)

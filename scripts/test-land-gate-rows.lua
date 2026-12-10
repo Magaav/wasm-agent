@@ -289,6 +289,82 @@ exit 1
   eq(step_of("case45", "collect") and step_of("case45", "collect").error, "fetch_failed", "by name")
   land.incoming_remote = "oc-in"
 
+  -- ------------------------------------------ case 50: THE PRECHECK stops a stale pin before the gate (10/12)
+  --
+  -- MEASURED 10/12: a landing failed after 1487 s at gate 'fast' on component-pins - a pin that did not move with
+  -- its source, a seconds-long answer. The precheck (lua/core/land.lua M.precheck, scripts/precheck.sh) runs the
+  -- consistency rows FIRST: a red one stops the gate with the row's own line and the gate never starts; a green
+  -- one hands over to the gate unchanged. The tree's own scripts/precheck.sh is what runs, so the fixture's
+  -- branch carries a stand-in that judges a pin the way component-pins does (the pin must name its source).
+  setup_fixture()
+  local precheck_count = host.paths().home .. "/land-gate/precheck.n"
+  local function prechecks()
+    return tonumber((read_file(precheck_count) or "0"):match("%d+")) or 0
+  end
+  local stand_in = string.format([[#!/usr/bin/env bash
+# A stand-in for scripts/precheck.sh: one consistency row - pins.lock must name the cksum of src.txt.
+COUNT="%s"
+echo $(( $(cat "$COUNT" 2>/dev/null || echo 0) + 1 )) > "$COUNT"
+want=$(cksum < src.txt | cut -d' ' -f1)
+if [ "$want" != "$(cat pins.lock)" ]; then
+  echo "FAIL component-pins (exit 1): FAIL component-pins: src.txt changed and its pin did not"
+  echo "precheck: FAILED at precheck: FAIL component-pins (exit 1): FAIL component-pins: src.txt changed and its pin did not"
+  exit 1
+fi
+echo "precheck: green - 0 Lua row(s) and 1 check(s) in 0s"
+]], precheck_count)
+  local function pin_branch(name, stale)
+    must("git checkout -q -B " .. name .. " main", "branch " .. name, repo)
+    write_file(repo .. "/scripts/precheck.sh", stand_in)
+    write_file(repo .. "/src.txt", "v1\n")
+    must("cksum < src.txt | cut -d' ' -f1 > pins.lock", "pin src.txt", repo)
+    if stale then write_file(repo .. "/src.txt", "v2: the source moved, the pin did not\n") end
+    must("git add -A && git commit -q -m " .. name, "commit " .. name, repo)
+    must("git push -q oc-in " .. name .. ":refs/heads/" .. name, "push " .. name, repo)
+    must("git checkout -q main", "back to main", repo)
+  end
+  pin_branch("change/pin-stale", true)
+  pin_branch("change/pin-fresh", false)
+
+  local gates_before = runs_of("gate")
+  local started50 = host.now()
+  eq(land.run({ run = "case50", ring = SOLO_RING, branches = { "change/pin-stale" }, until_step = "gate",
+    checks = until_checks }), 1, "a stale pin stops the round")
+  local seconds50 = host.now() - started50
+  ok(seconds50 < 120, "at the precheck, in under 120 s (took " .. tostring(seconds50) .. " s)")
+  local gate50 = step_of("case50", "gate") or {}
+  eq(gate50.state, "failed", "the gate step is failed")
+  eq(gate50.error, "precheck_failed", "by the precheck, by name")
+  contains(gate50.detail or "", "failed at precheck: FAIL component-pins", "with the row's own failure line")
+  contains(gate50.next or "", land.evidence_path("case50", "gate"), "and the evidence path")
+  eq(prechecks(), 1, "the precheck ran once")
+  eq(runs_of("gate"), gates_before, "and the full gate never started")
+  local j50 = journal_of("case50") or {}
+  eq(j50.precheck and j50.precheck.ok, false, "the journal records the red precheck")
+  eq(#(j50.gate or {}), 0, "and no gate row")
+  contains(read_file(land.evidence_path("case50", "gate")) or "", "the gate did not run",
+    "the gate's evidence says the gate did not run")
+
+  eq(land.run({ run = "case51", ring = SOLO_RING, branches = { "change/pin-fresh" }, until_step = "gate",
+    checks = until_checks }), 0, "a branch whose pin follows its source passes the precheck")
+  eq(prechecks(), 2, "the precheck ran for it")
+  eq(runs_of("gate"), gates_before + 1, "and the gate ran after it")
+  eq(step_of("case51", "gate") and step_of("case51", "gate").state, "done", "the gate step is done")
+  local j51 = journal_of("case51") or {}
+  eq(j51.precheck and j51.precheck.ok, true, "the journal records the green precheck")
+  contains(read_file(land.evidence_path("case51", "gate")) or "", "precheck ok",
+    "the evidence says the precheck passed before the gate")
+
+  -- --no-precheck is the gate alone, and a tree without scripts/precheck.sh runs none (it says so)
+  eq(land.run({ run = "case52", ring = SOLO_RING, branches = { "change/pin-stale" }, until_step = "gate",
+    checks = until_checks, no_precheck = true }), 0, "--no-precheck runs the gate alone")
+  eq(prechecks(), 2, "and no precheck")
+  eq(runs_of("gate"), gates_before + 2, "the gate ran")
+  eq(land.run({ run = "case53", ring = SOLO_RING, branches = { "change/one" }, until_step = "gate",
+    checks = until_checks }), 0, "a tree with no precheck script lands as before")
+  contains(read_file(land.evidence_path("case53", "gate")) or "", "precheck: none in this tree",
+    "and the evidence says there was no precheck")
+
 end)()
 
 -- ---------------------------------------------------------------- cases 46-49: the RELEASE loop
