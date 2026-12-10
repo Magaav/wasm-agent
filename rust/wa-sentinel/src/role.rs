@@ -257,9 +257,26 @@ fn manager(user: bool) -> Vec<String> {
 }
 
 /// Run a command whose failure is the operator's answer, and return its output.
+/// THE USER MANAGER NEEDS ITS BUS (10/12). A watcher run as a system unit with `User=` (openclaw: `wa-sentinel.service`,
+/// User=ubuntu) inherits no `XDG_RUNTIME_DIR`, so every `systemd-run --user` / `systemctl --user` it ran answered
+/// "Failed to connect to bus: No medium found" - every deploy of that node was refused from 07/12 to 10/12, which kept
+/// it on v0.1.4 while the fleet moved 361 commits. The fallback branch of `start_deploy_unit` already set it; the main
+/// path did not. Pure, so the decision is testable without a manager: a `--user` command with no runtime dir in the
+/// environment gets the user's own (`/run/user/<uid>`, only when its bus exists).
+pub(crate) fn user_bus_env(command: &[String], current: Option<&str>, runtime_dir: Option<String>) -> Option<String> {
+    let wants_user = command.iter().any(|arg| arg == "--user");
+    let has = current.map(|value| !value.is_empty()).unwrap_or(false);
+    if wants_user && !has { runtime_dir } else { None }
+}
+
 pub(crate) fn run_command(command: &[String]) -> Result<String> {
-    let output = std::process::Command::new(&command[0])
-        .args(&command[1..])
+    let mut process = std::process::Command::new(&command[0]);
+    process.args(&command[1..]);
+    let current = std::env::var("XDG_RUNTIME_DIR").ok();
+    if let Some(dir) = user_bus_env(command, current.as_deref(), user_runtime_dir()) {
+        process.env("XDG_RUNTIME_DIR", dir);
+    }
+    let output = process
         .output()
         .with_context(|| {
             format!(
