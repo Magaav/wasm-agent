@@ -564,7 +564,7 @@ fn stem(catalogue: &Catalogue, wanted: &str) -> Option<String> {
 }
 
 /// One name, one object: what the batch answers for it and what the compatibility alias
-/// `describeTool(name)` answers — `{name, description, parameters, schema, execution, callable, route}`
+/// `describeTool(name)` answers — `{name, description, parameters, execution, callable, route}`
 /// for a catalogue name, the loop's own entry for a built-in, and `found:false` for a name this script
 /// cannot see. `None` only when the built-ins were not handed over (an old host): the loop then owns the
 /// answer, exactly as it did before they travelled.
@@ -624,7 +624,8 @@ pub fn describe_tool(catalogue: &Catalogue, params: &Value) -> Option<Value> {
 // ----------------------------------------------------------------------------------- small pieces
 
 /// One name, one object — the batch's element, the keyword hit and the listing's source: `{name,
-/// description, parameters, schema, execution, callable, route}`. The native loop's `entry` has these
+/// description, parameters, execution, callable, route}`. The schema is said once: its description and
+/// parameters are the entry's own fields, and the whole `function` object is not repeated under `schema`. The native loop's `entry` has these
 /// fields and no others (`lua/core/codemode.lua`, `tool_lookup.entry`), because a script may `.map` any
 /// form and read the same keys.
 fn entry(name: &str, schema: &Value, execution: &Execution, route: Option<&str>) -> Value {
@@ -634,7 +635,6 @@ fn entry(name: &str, schema: &Value, execution: &Execution, route: Option<&str>)
     if let Some(parameters) = schema.get("function").and_then(|f| f.get("parameters")) {
         out.insert("parameters".into(), parameters.clone());
     }
-    out.insert("schema".into(), schema.clone());
     out.insert("execution".into(), execution.json());
     out.insert("callable".into(), json!(route.is_none()));
     if let Some(route) = route {
@@ -847,7 +847,6 @@ mod tests {
             entry: json!({
                 "name": name,
                 "description": format!("{name} is the guest's own"),
-                "schema": {"name": name, "description": format!("{name} is the guest's own")},
                 "execution": {"status": "available", "scope": "codemode", "workspace_binding": "none"},
                 "callable": true,
                 "builtin": true,
@@ -1013,7 +1012,8 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0], builtin("results").entry, "a built-in answers its own entry");
         assert_eq!(rows[1]["name"], "read");
-        assert!(rows[1]["schema"]["function"]["name"] == "read", "a catalogue entry carries its full schema");
+        assert!(rows[1]["schema"].is_null(), "a catalogue entry says its schema once - no `schema` copy: {}", rows[1]);
+        assert!(rows[1]["description"].is_string(), "the schema's description is the entry's own field");
         assert_eq!(rows[1]["parameters"]["type"], "object", "and the parameters the alias has always answered");
         // A keyword hit reaches a built-in too, and is that same entry.
         let (keyword, ok) = search_tools(&catalogue, &json!(["showCall", {"limit": 8}]));

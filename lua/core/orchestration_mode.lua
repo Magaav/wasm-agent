@@ -156,37 +156,246 @@ local DIRECT_EFFECT={write=true,edit=true,bash=true,shell=true,
 local READ_VERBS={rg=true,grep=true,ls=true,cat=true,head=true,tail=true,wc=true,pwd=true,
   echo=true,printf=true,stat=true,file=true,diff=true,du=true,df=true,date=true,uname=true,
   basename=true,dirname=true,realpath=true,readlink=true,sha256sum=true,md5sum=true,
-  sort=true,uniq=true,cut=true,tr=true,jq=true,column=true,test=true,['true']=true,['false']=true}
+  sort=true,uniq=true,cut=true,tr=true,jq=true,column=true,test=true,['true']=true,['false']=true,
+  nl=true,cd=true}
 local GIT_READ={status=true,diff=true,log=true,show=true,['rev-parse']=true,['ls-files']=true,
   ['ls-tree']=true,['cat-file']=true,blame=true,describe=true,['show-ref']=true,
   ['for-each-ref']=true,grep=true,shortlog=true,['merge-base']=true,['diff-tree']=true,
   ['count-objects']=true}
 local VERSION_ONLY={node=true,npm=true,cargo=true,go=true,python=true,python3=true,deno=true,
   bun=true,rustc=true}
+-- `find` predicates that act instead of test: run a program, delete, or write a file.
+local FIND_ACTS={['-exec']=true,['-execdir']=true,['-ok']=true,['-okdir']=true,['-delete']=true,
+  ['-fls']=true,['-fprint']=true,['-fprint0']=true,['-fprintf']=true}
+-- An environment prefix that makes a read verb run something else (git's external diff/pager/ssh,
+-- the dynamic loader, a shell's startup file).
+local function hostile_env(name)
+  return name:match('^GIT_')~=nil or name:match('^LD_')~=nil or name=='BASH_ENV' or name=='ENV'
+    or name:match('PAGER$')~=nil or name=='EDITOR' or name=='VISUAL'
+end
+
+-- Quote-aware split of a shell command into simple commands, each a list of words
+-- {text, dynamic}. `dynamic` is true when the word's final text is decided by the shell (an unquoted
+-- or double-quoted `$`, an unquoted glob) - a word whose value the guard cannot read. Answers nil for
+-- anything the guard refuses to read at all: command or process substitution, a subshell, an
+-- unterminated quote, input redirection/heredoc, or an output redirection to anything but /dev/null
+-- or another descriptor. A separator inside quotes is text, never a separator.
+local function shell_split(text)
+  local commands,words={},{}
+  local word,quoted,dynamic=nil,false,false
+  local i,n=1,#text
+  local function finish()
+    if word~=nil then words[#words+1]={text=word,dynamic=dynamic,quoted=quoted} end
+    word,quoted,dynamic=nil,false,false
+  end
+  local function separate()
+    finish()
+    if #words>0 then commands[#commands+1]=words end
+    words={}
+  end
+  local function redirect_target(from)
+    -- the target of an output redirection: `&N`/`&-` or /dev/null, attached or after blanks
+    local j=from
+    if text:sub(j,j)=='&' then
+      local digits=text:match('^[%d%-]+',j+1)
+      if not digits then return nil end
+      return j+1+#digits
+    end
+    while text:sub(j,j)==' ' or text:sub(j,j)=='\t' do j=j+1 end
+    if text:sub(j,j+8)=='/dev/null' then
+      local after=text:sub(j+9,j+9)
+      if after=='' or after:match('[%s;&|]') then return j+9 end
+    end
+    return nil
+  end
+  while i<=n do
+    local c=text:sub(i,i)
+    if c=='\\' then
+      if i==n then return nil end
+      word=(word or '')..text:sub(i+1,i+1); i=i+2
+    elseif c=="'" then
+      local close=text:find("'",i+1,true)
+      if not close then return nil end
+      word=(word or '')..text:sub(i+1,close-1); quoted=true; i=close+1
+    elseif c=='"' then
+      local j=i+1; local buf={}
+      while true do
+        if j>n then return nil end
+        local d=text:sub(j,j)
+        if d=='"' then break end
+        if d=='`' or (d=='$' and text:sub(j+1,j+1)=='(') then return nil end
+        if d=='$' then dynamic=true end
+        if d=='\\' and j<n then buf[#buf+1]=text:sub(j+1,j+1); j=j+2
+        else buf[#buf+1]=d; j=j+1 end
+      end
+      word=(word or '')..table.concat(buf); quoted=true; i=j+1
+    elseif c=='`' or c=='(' or c==')' or c=='\r' then
+      return nil
+    elseif c=='$' then
+      if text:sub(i+1,i+1)=='(' then return nil end
+      word=(word or '')..c; dynamic=true; i=i+1
+    elseif c=='<' then
+      return nil
+    elseif c=='>' then
+      -- `N>`, `>`, `>>`, `>|`: digits right before it are the descriptor, any other text a word
+      if word~=nil and not quoted and word:match('^%d+$') then word,quoted,dynamic=nil,false,false else finish() end
+      local j=i+1
+      if text:sub(j,j)=='>' or text:sub(j,j)=='|' then j=j+1 end
+      local after=redirect_target(j)
+      if not after then return nil end
+      i=after
+    elseif c=='&' then
+      if text:sub(i+1,i+1)=='>' then
+        finish()
+        local j=i+2
+        if text:sub(j,j)=='>' then j=j+1 end
+        local after=redirect_target(j)
+        if not after or text:sub(j,j)=='&' then return nil end
+        i=after
+      else
+        separate(); i=i+(text:sub(i+1,i+1)=='&' and 2 or 1)
+      end
+    elseif c=='|' then
+      separate(); i=i+((text:sub(i+1,i+1)=='|' or text:sub(i+1,i+1)=='&') and 2 or 1)
+    elseif c==';' or c=='\n' then
+      separate(); i=i+1
+    elseif c==' ' or c=='\t' then
+      finish(); i=i+1
+    else
+      if (c=='*' or c=='?' or c=='[') then dynamic=true end
+      word=(word or '')..c; i=i+1
+    end
+  end
+  separate()
+  return commands
+end
+
+-- `sed` is a read only as `sed -n` printing lines: no in-place edit, no script file, and a script
+-- whose commands (outside its /regex/ addresses) are only line selection and printing - so no
+-- `w`/`W` file write, no `e` execution, no `r`/`R`, and no `s` (whose `w`/`e` flags write and run).
+local SED_SHORT={n=true,E=true,r=true,s=true,u=true,z=true}
+local SED_LONG={['--quiet']=true,['--silent']=true,['--regexp-extended']=true,['--separate']=true,
+  ['--unbuffered']=true,['--null-data']=true,['--posix']=true,['--sandbox']=true,['--debug']=true}
+local function sed_script_reads(script)
+  local rest=script:gsub('\\.',''):gsub('/[^/]*/','')
+  return rest:match('^[%d%s,%$;!pPl=qQ{}~+nN]*$')~=nil
+end
+local function sed_reads(words,i)
+  local quiet,scripts,operands=false,{},{}
+  local k=i+1
+  while words[k] do
+    local w=words[k]
+    if w.dynamic then return false end
+    local t=w.text
+    if t=='-e' or t=='--expression' then
+      if not words[k+1] or words[k+1].dynamic then return false end
+      scripts[#scripts+1]=words[k+1].text; k=k+2
+    elseif t:match('^%-%-expression=') then
+      scripts[#scripts+1]=t:sub(14); k=k+1
+    elseif t:sub(1,2)=='--' then
+      if t=='--quiet' or t=='--silent' then quiet=true end
+      if not SED_LONG[t] then return false end
+      k=k+1
+    elseif t:sub(1,1)=='-' and #t>1 then
+      local p=2
+      while p<=#t do
+        local f=t:sub(p,p)
+        if f=='e' then
+          local inline=t:sub(p+1)
+          if inline~='' then scripts[#scripts+1]=inline
+          else
+            if not words[k+1] or words[k+1].dynamic then return false end
+            scripts[#scripts+1]=words[k+1].text; k=k+1
+          end
+          break
+        end
+        if not SED_SHORT[f] then return false end
+        if f=='n' then quiet=true end
+        p=p+1
+      end
+      k=k+1
+    else
+      operands[#operands+1]=t; k=k+1
+    end
+  end
+  if not quiet then return false end
+  if #scripts==0 then
+    if #operands==0 then return false end
+    scripts[1]=table.remove(operands,1)
+  end
+  for _,script in ipairs(scripts) do if not sed_script_reads(script) then return false end end
+  return true
+end
+
+local function find_reads(words,i)
+  for k=i+1,#words do
+    local w=words[k]
+    if w.dynamic then return false end
+    if FIND_ACTS[w.text] or w.text:match('^%-fprint') or w.text:match('^%-fls') then return false end
+  end
+  return true
+end
+
+local function git_reads(words,i)
+  local k=i+1
+  while words[k] do
+    local t=words[k].text
+    if t=='-C' then
+      if not words[k+1] then return false end
+      k=k+2
+    elseif t=='--no-pager' then
+      k=k+1
+    else
+      break
+    end
+  end
+  local sub=words[k] and words[k].text
+  if not (sub=='--version' or sub=='-v' or (sub and GIT_READ[sub])) then return false end
+  for _,w in ipairs(words) do if w.text:lower():find('^%-%-output')~=nil or w.text:lower():find('^%-%-ext%-diff')~=nil then return false end end
+  return true
+end
 
 -- True only for a command that cannot change anything: every simple command is an allowlisted
--- verb (or `git` with an allowlisted subcommand), and there is no redirection, heredoc or
--- substitution. A null sink (`2>/dev/null`, `2>&1`) is not a write.
+-- verb (`cd`; `sed -n` printing; `find` without an acting predicate; `git [-C dir] [--no-pager]`
+-- with an allowlisted subcommand), split by a quote-aware reader so a `|`, `;` or `>` inside quotes
+-- is text. Refused: any redirection except to /dev/null or another descriptor, input redirection and
+-- heredocs, command/process substitution, subshells, and an environment prefix that makes a read
+-- verb run something else. A null sink (`2>/dev/null`, `2>&1`) is not a write.
 function M.read_only_command(command)
   local text=tostring(command or '')
   if text=='' then return false end
-  text=text:gsub('%d*>%s*&%d+',''):gsub('%d*>%s*/dev/null','')
-  if text:find('[<>`\r\n]') or text:find('$(',1,true) then return false end
-  for segment in text:gmatch('[^|;&]+') do
-    local words={}
-    for word in segment:gmatch('%S+') do words[#words+1]=word end
+  local commands=shell_split(text)
+  if not commands or #commands==0 then return false end
+  for _,words in ipairs(commands) do
     local i=1
-    while words[i] and words[i]:match('^[%a_][%w_]*=') do i=i+1 end
-    local verb=words[i]
-    if not verb then return false end
+    while words[i] and not words[i].quoted and words[i].text:match('^[%a_][%w_]*=') do
+      if hostile_env(words[i].text:match('^([%a_][%w_]*)=')) then return false end
+      i=i+1
+    end
+    local first=words[i]
+    if not first or first.dynamic then return false end
+    local verb=first.text
     if verb=='git' then
-      local sub=words[i+1]
-      if not (sub=='--version' or sub=='-v' or (sub and GIT_READ[sub])) then return false end
-      for _,word in ipairs(words) do if word:lower():find('^%-%-output') ~= nil then return false end end
+      if not git_reads(words,i) then return false end
+    elseif verb=='sed' then
+      if not sed_reads(words,i) then return false end
+    elseif verb=='find' then
+      if not find_reads(words,i) then return false end
     elseif VERSION_ONLY[verb] then
-      local rest=words[i+1]
+      local rest=words[i+1] and words[i+1].text
       if rest and rest~='--version' and rest~='-v' and rest~='version' then return false end
-    elseif not READ_VERBS[verb] then
+    elseif READ_VERBS[verb] then
+      -- the two read verbs that can name an output file: `sort -o FILE`, `uniq IN OUT`
+      if verb=='sort' then
+        for k=i+1,#words do local t=words[k].text
+          if t=='-o' or t:match('^%-%-output') or (t:match('^%-[^-]') and t:find('o',2,true)) then return false end
+        end
+      elseif verb=='uniq' then
+        local operands=0
+        for k=i+1,#words do if words[k].text:sub(1,1)~='-' then operands=operands+1 end end
+        if operands>1 then return false end
+      end
+    else
       return false
     end
   end

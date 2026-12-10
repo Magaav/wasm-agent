@@ -225,4 +225,98 @@ do
   local fine=mode.control({mode_action='set',revision=mode.read(guard_sid).revision,enabled=true},guard_ctx)
   check(fine.ok==true and mode.read(guard_sid).enabled,'with subagent reachable, the toggle runs: '..json.encode(fine):sub(1,200))
 end
+-- READ-ONLY SHELL, TABLE (10/12): a quote-aware reader. A separator or `>` inside quotes is text; cd,
+-- sed -n, find and git -C are reads; an in-place sed, a find that acts, a real redirect or a pipe into a
+-- writer stays an effect. Each row is {command, expected}.
+do
+  local rows={
+    {'cd lua/core && grep -n route orchestration_mode.lua',true},
+    {'cd /tmp',true},
+    {"sed -n '10,20p' lua/core/tools.lua",true},
+    {'sed -n 5p file.lua',true},
+    {"sed -n '/^function/,/^end/p' a.lua",true},
+    {"sed -n -e '1p' -e '$p' a.lua",true},
+    {"sed -n '$=' a.lua",true},
+    {"sed -i 's/a/b/' a.lua",false},
+    {"sed -ni '1p' a.lua",false},
+    {"sed -n -i.bak '1p' a.lua",false},
+    {"sed --in-place -n '1p' a.lua",false},
+    {"sed -n '1w out.txt' a.lua",false},
+    {"sed -n 's/a/b/w out.txt' a.lua",false},
+    {"sed -n '1e touch x' a.lua",false},
+    {"sed '1p' a.lua",false},
+    {'sed -n -f script.sed a.lua',false},
+    {'sed -n 1p *.lua',false},
+    {"find . -name '*.lua' -type f",true},
+    {'find lua -maxdepth 1 -newer x -print',true},
+    {"find . -name '*.tmp' -delete",false},
+    {"find . -exec rm {} ';'",false},
+    {"find . -execdir rm {} +",false},
+    {"find . -ok rm {} ';'",false},
+    {'find . -fprint out.txt',false},
+    {'find . -fprintf out.txt %p',false},
+    {'find . -fls out.txt',false},
+    {'find . $ACT',false},
+    {'nl -ba lua/core/agent.lua',true},
+    {'git -C /home/victor/wasm-agent log --oneline -3',true},
+    {'git -C repo -C sub status --porcelain',true},
+    {'git --no-pager -C repo diff --stat',true},
+    {'git -C repo commit -m x',false},
+    {'git -C repo push',false},
+    {'git -c core.pager=sh log',false},
+    {'git log --output=out.txt',false},
+    {'git diff --ext-diff',false},
+    {'GIT_EXTERNAL_DIFF=./x git diff',false},
+    {'LD_PRELOAD=x.so ls',false},
+    {'LANG=C ls',true},
+    {'grep -n "a|b" file',true},
+    {"grep -n 'x > y' file",true},
+    {"echo 'a; rm -rf /'",true},
+    {'grep -rn foo . 2>/dev/null | head -5',true},
+    {'ls 2>&1 | sort | uniq -c',true},
+    {'ls>/dev/null',true},
+    {'ls &>/dev/null',true},
+    {'git status > out.txt',false},
+    {'ls >> log.txt',false},
+    {'ls 2>err.txt',false},
+    {'ls >/dev/nullx',false},
+    {'cat < /etc/passwd',false},
+    {'cat <<EOF',false},
+    {'ls | tee out.txt',false},
+    {'ls | sh',false},
+    {'cat x | xargs rm',false},
+    {'echo $(rm x)',false},
+    {'echo "$(rm x)"',false},
+    {'echo `rm x`',false},
+    {'(rm x)',false},
+    {"echo 'unterminated",false},
+    {'echo "unterminated',false},
+    {'sort -o out.txt in.txt',false},
+    {'uniq in.txt out.txt',false},
+    {'$CMD x',false},
+    {'ls; rm x',false},
+    {'ls && touch x',false},
+    {'ls\nrm x',false},
+    {'cargo --version',true},
+    {'cargo build',false},
+  }
+  for _,row in ipairs(rows) do
+    local got=mode.read_only_command(row[1])
+    check(got==row[2],'read_only_command('..row[1]..') is '..tostring(row[2])..', got '..tostring(got))
+  end
+end
+-- THE REFUSAL NAMES ITS REAL CAUSE (10/12): both codes end in `_required`, and without their own entries
+-- the shape tier read them as a missing argument ("write needs `route`"). The cause is the turn's route.
+do
+  local refusal=dofile('lua/core/refusal.lua')
+  for _,kind in ipairs({'route','delegate'}) do
+    local raised=mode.refusal('write',kind)
+    local out=refusal.finalize(raised,{tool='write'})
+    check(refusal.tier(raised.error)=='code','orchestration refusal '..raised.error..' is described from its own site')
+    check(not tostring(out.message):find('needs `',1,true) and not tostring(out.fix):find('send `route`',1,true)
+      and not tostring(out.fix):find('send `delegate`',1,true),'no argument named for '..raised.error..': '..tostring(out.message)..' / '..tostring(out.fix))
+    check(tostring(out.message):find(kind=='route' and 'no routing decision' or 'routed delegate',1,true),
+      raised.error..' states the turn state: '..tostring(out.message))
+  end
+end
 print('orchestration mode ok ('..checks..' checks, 0 skipped; no inference)')
