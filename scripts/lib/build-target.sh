@@ -183,7 +183,12 @@ wa_build_pid_holds() { # <pid> [start]
 wa_build_hold_write() { # <target> [what] -> prints the pid it recorded
   local target=$1 what=${2:-build} dirh entry other pid start mine
   mine=${BASHPID:-$$}
-  [ -d "$target" ] || return 1
+  [ -n "$target" ] || return 1
+  # A COLD DIR IS HELD TOO (10/12, measured twice): the release cut names its own dir, the build cap had
+  # evicted it while idle, and this writer returned 1 on a missing dir - so the publish built unheld, and a
+  # worker's fast.sh cap deleted release-cut mid-compile ("couldn't create a temp dir") on both attempts.
+  # The holder is about to build here, so the dir is created and held before the first byte is written.
+  mkdir -p "$target" 2>/dev/null || return 1
   dirh=$(wa_build_hold_dir "$target")
   mkdir -p "$dirh" 2>/dev/null || return 1
   entry=$dirh/$mine
