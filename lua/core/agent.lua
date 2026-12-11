@@ -3018,6 +3018,16 @@ function M:run_body(text, images)
     -- to be replaced; the turn ends cleanly here - a paused turn with a checkpoint and one resume
     -- wake - instead of dying inside the swap or making the installer wait for a whole turn to end.
     if round > 1 then
+      -- THE CHILD'S LEASE (subagent redesign phase 1): a running child renews `lease_until` on its session row at
+      -- each step boundary - not on every tool call - so any process can tell a live child from one whose host
+      -- died (lua/core/child_state.lua). A failed renewal never stops the run; the lease only ages.
+      if self.subagent then
+        if self.child_state == nil then
+          local loaded, module = pcall(dofile, "lua/core/child_state.lua")
+          self.child_state = loaded and module or false
+        end
+        if self.child_state then pcall(self.child_state.renew, self.session_id) end
+      end
       local pause = deploy_pause.at_boundary(self, text)
       if pause then
         telemetry.event(self.session_id, self.run_id, "", "deploy_pending", "pause",

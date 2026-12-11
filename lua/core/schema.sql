@@ -22,6 +22,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY, route_id TEXT NOT NULL DEFAULT '', objective TEXT NOT NULL DEFAULT '',
   parent_session_id TEXT, started_at REAL NOT NULL, ended_at REAL);
+-- A SUBAGENT IS A SESSION (subagent redesign, phase 1): its lifecycle columns - kind ('main'|'child'), child_id,
+-- profile, state, result, error, run_started_at, settled_at, lease_until, last_progress_at, delivered_at,
+-- delivered_via, timeout_s, host_pid, host_boot - are added with their defaults by lua/core/memory.lua (migrate),
+-- like every other sessions column, so an existing ledger and a fresh one end with the same shape.
 
 -- Who is running this session right now, as a process - not as a row's `ended_at`. A session that a
 -- node restart, a wake or a child `wa chat` closed is still live while a process that owns it is

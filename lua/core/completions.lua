@@ -24,6 +24,13 @@ local nodes=dofile('lua/core/nodes.lua')
 local workspaces=dofile('lua/core/workspaces.lua')
 local M={}
 local scan_after=0
+-- The child's lifecycle on its session row (subagent redesign phase 1): its settled result, its lease and its ONE
+-- delivery. Loaded lazily, like the settlement policy below.
+local child_state_module
+local function child_state()
+  child_state_module=child_state_module or dofile('lua/core/child_state.lua')
+  return child_state_module
+end
 -- The outbox is written on the node's placement tick every two seconds while runs, lanes and the CLI
 -- write the same ledger, so its statements take the node's contention policy
 -- (`lua/core/sqlite_busy.lua`). Measured 2026-11-12: `[placement] lua/core/completions.lua:28:
@@ -123,6 +130,12 @@ local function evaluation_packet(row,result,profile_id)
   -- indistinguishable from one that crashed, was cut off by the provider, or was cancelled. Without
   -- it a recovery decision is made blind - "unknown, no_child_report" says nothing about whether the
   -- run died at call 2 or at call 86. Every field is a measurement or an explicit absence.
+  -- THE REPORT IS READ FROM THE SESSION ROW when the receipt does not carry it (measured: a `status` receipt never
+  -- carries `result`, so every packet said report=absent/delivery_unreported although the child's reply was full).
+  if result.result==nil and result.subagent_id then
+    local ok,value=pcall(function() return child_state().result_of(tostring(result.subagent_id)) end)
+    if ok and value~=nil then result.result=value end
+  end
   local inner=type(result.result)=="table" and result.result or {}
   local report=(result.result~=nil and (inner.reply~=nil or inner.truncated~=nil)) and "present" or "absent"
   -- The marker a consumer branches on without parsing the note. A child that settled with NO report is
@@ -165,7 +178,7 @@ end
 -- only when the checkout still holds something (partial commits, uncommitted files).
 local function classify(state,profile_id,settlement,facts,report)
   local current=tostring(state or "")
-  if current=="failed" or current=="unknown" then
+  if current=="failed" or current=="unknown" or current=="lost" then
     return true,"recovery","child_"..current.."_needs_recovery_decision"
   end
   -- A refused attempt is not a settled child: no run of it was ever started, so the coordinator owes
@@ -231,6 +244,18 @@ local function deliver(row,boot)
   -- second tick (or a second interpreter) unable to dispatch one settlement twice.
   local claimed=exec("UPDATE child_completions SET state='dispatching',boot=? WHERE child_id=? AND state='ready'",{boot,row.child_id})
   if claimed.changes~=1 then return end
+  -- ONE DELIVERY PER SETTLEMENT, across every path (subagent redesign phase 1): the notice claims the child's
+  -- `delivered_at` with the same compare-and-set an await or a result uses. A settlement an await already handed back
+  -- is not announced again; a notice that was claimed and then deferred (capacity, a deploy) finds its own claim.
+  -- A child with no session row (a peer's, a record older than the rows) has nothing to claim and is delivered as before.
+  do
+    local ok,won,child=pcall(function() return child_state().claim_delivery(tostring(row.target_id or ''),'notice') end)
+    if ok and child and not won and child.delivered_via~='notice' then
+      exec("UPDATE child_completions SET state='skipped',detail=? WHERE child_id=? AND state='dispatching'",
+        {'already delivered via '..tostring(child.delivered_via)..'; no second notice',row.child_id})
+      return
+    end
+  end
   local receipt=json.decode(host.enqueue_completion(json.encode({id=row.child_id,owner=row.owner,session_id=row.parent_session,packet=row.packet or ''})))
   if receipt.accepted then
     exec("UPDATE child_completions SET state='accepted',run_id=? WHERE child_id=? AND state='dispatching'",{tostring(receipt.run_id),row.child_id})
@@ -288,6 +313,18 @@ local function settle(row,api,boot)
     return
   end
   local result=api.control({action='status',id=row.target_id},{user_id=row.owner,role=user.role,session_id=row.parent_session})
+  -- A settlement the parent already received (an await or a result returned it) owes no notice and no wake.
+  if result.subagent_id and result.settled and result.delivered_via==nil then
+    local ok,child=pcall(function() return child_state().row(tostring(result.subagent_id)) end)
+    if ok and child and child.delivered_at and tostring(child.delivered_via or '')~='notice' then
+      result.delivered_via=child.delivered_via
+    end
+  end
+  if result.subagent_id and result.settled and result.delivered_via and result.delivered_via~='notice' then
+    exec("UPDATE child_completions SET state='skipped',detail=? WHERE child_id=? AND state='watching'",
+      {'already delivered via '..tostring(result.delivered_via)..'; no second notice',row.child_id})
+    return
+  end
   if not (result.subagent_id and (result.settled or result.state=='unknown')) then
     -- A CHILD THAT PAUSED FOR A NODE INSTALL IS NOT A SETTLEMENT. It is owed its own run back, and the parent is
     -- owed the completion that run will produce - so the row stays `watching` and this pass hands the run back
@@ -356,6 +393,16 @@ function M.tick(api)
     return
   end
   local boot=json.decode(host.runtime_info()).boot_id
+  -- The session rows: filled once from the runtime's records, and every expired lease whose host is gone settled
+  -- `lost` - so a child whose process died is a settlement this tick delivers, not a row that watches for ever.
+  do
+    local ok,why=pcall(function()
+      local cs=child_state()
+      cs.backfill(memory)
+      cs.reap_expired()
+    end)
+    if not ok then pcall(host.log,'completion outbox: child session rows: '..tostring(why)) end
+  end
   -- An accepted/dispatching wake from another boot is ambiguous, never replayed.
   exec("UPDATE child_completions SET state='unknown',detail='interrupted wake; inspect parent transcript before continuing' WHERE state IN ('dispatching','accepted','running') AND boot<>?",{boot})
   -- A settlement that already carries a verdict of "needs judgement" is claimed in its own pass,

@@ -19,6 +19,7 @@
 
 use serde_json::{json, Value};
 mod journal;
+mod session_row;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -498,6 +499,9 @@ struct Inner {
     /// Bounded concurrency: at most `max_concurrent` children execute at once.
     running: Mutex<usize>,
     capacity: Condvar,
+    /// Every lifecycle transition is also written onto the child's SESSION ROW, the one source of truth every
+    /// process reads (subagent redesign phase 1, `session_row.rs`). No ledger, no writes.
+    rows: session_row::Sink,
 }
 
 pub struct Manager {
@@ -512,7 +516,10 @@ fn manager() -> &'static Manager {
     MANAGER.get_or_init(|| {
         let max_concurrent = configured_concurrency();
         let queue_depth = env_usize("WASM_AGENT_SUBAGENT_QUEUE_DEPTH", DEFAULT_QUEUE_DEPTH).clamp(1, 64);
-        let manager = Manager::with_root(subagent_root(), max_concurrent, queue_depth);
+        let mut manager = Manager::with_root(subagent_root(), max_concurrent, queue_depth);
+        if let Some(inner) = Arc::get_mut(&mut manager.inner) {
+            inner.rows = session_row::Sink::from_env();
+        }
         manager.recover();
         manager
     })
@@ -530,6 +537,7 @@ impl Manager {
                 changed: Condvar::new(),
                 running: Mutex::new(0),
                 capacity: Condvar::new(),
+                rows: session_row::Sink::none(),
             }),
             runner: OnceLock::new(),
             max_live: max_concurrent + queue_depth,
@@ -810,8 +818,12 @@ impl Manager {
         let view = task.view(false);
         let cancel = task.cancel.clone();
         let sockets = task.sockets.clone();
+        let row_session = task.session_id.clone();
+        let row_profile = task.profile.clone();
+        let row_parent = task.parent_session_id.clone();
         tasks.insert(id.to_string(), task);
         drop(tasks);
+        self.inner.rows.admitted(&row_session, id, &row_profile, &row_parent, timeout_seconds, std::process::id(), boot_id(), now_secs());
         self.notify();
 
         let inner = self.inner.clone();
@@ -834,6 +846,8 @@ impl Manager {
                     if let Err(error) = persist_view(&self.inner.root, &snapshot) {
                         eprintln!("[subagents] could not record a spawn failure for {id}: {error}");
                     }
+                    self.inner.rows.settled(snapshot["session_id"].as_str().unwrap_or_default(), id, "failed", &Value::Null,
+                        snapshot["error"].as_str(), now_secs());
                 }
                 error.to_string()
             })?;
@@ -1247,6 +1261,7 @@ fn run_child(inner: Arc<Inner>, runner: Runner, id: String, cancel: Arc<AtomicBo
     }
     {
         let mut tasks = inner.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut row_session = None;
         if let Some(task) = tasks.get_mut(&id) {
             if task.settled {
                 release(&inner);
@@ -1254,6 +1269,11 @@ fn run_child(inner: Arc<Inner>, runner: Runner, id: String, cancel: Arc<AtomicBo
             }
             task.state = "running".into();
             task.started_at = Some(now_secs());
+            row_session = Some(task.session_id.clone());
+        }
+        drop(tasks);
+        if let Some(session) = row_session {
+            inner.rows.running(&session, &id, std::process::id(), boot_id(), now_secs());
         }
     }
     // The execution budget begins when execution does, not when the receipt was
@@ -1368,7 +1388,13 @@ fn pause_view(inner: &Arc<Inner>, id: &str, value: &Value) {
         task.error = Some(format!("persistence_error: {error}"));
         let _ = persist_task(&inner.root, task);
     }
+    let (session, state, error) = (task.session_id.clone(), task.state.clone(), task.error.clone());
     drop(tasks);
+    if state == "paused" {
+        inner.rows.paused(&session, id, now_secs());
+    } else {
+        inner.rows.settled(&session, id, &state, &Value::Null, error.as_deref(), now_secs());
+    }
     inner.changed.notify_all();
 }
 
@@ -1400,7 +1426,12 @@ fn settle_view(inner: &Arc<Inner>, id: &str, state: &str, result: Value, error: 
         task.error = Some(format!("persistence_error: {error}"));
         task.result = Value::Null;
     }
+    let (session, state, result, error, settled_at) = (task.session_id.clone(), task.state.clone(), task.result.clone(),
+        task.error.clone(), task.settled_at.unwrap_or_else(now_secs));
     drop(tasks);
+    // The row is written BEFORE the waiters wake: an `await` that returns this settlement marks its delivery on
+    // the row, and must find the row settled when it does.
+    inner.rows.settled(&session, id, &state, &result, error.as_deref(), settled_at);
     inner.changed.notify_all();
 }
 
@@ -1443,7 +1474,17 @@ pub fn control(action: &str, args: &Value) -> Result<Value, String> {
         "start" => manager.start(args),
         "continue" => manager.continue_session(args),
         "capacity" => Ok(json!({"max_concurrent": manager.inner.max_concurrent,
-            "max_live": manager.max_live, "usage": manager.summary()})),
+            "max_live": manager.max_live, "usage": manager.summary(),
+            // Who this runtime is, as its session-row writes name it (host_pid/host_boot): a reader of a row
+            // tells "executed here" from "executed by another process" with these two values.
+            "pid": std::process::id(), "boot": boot_id(),
+            "root": manager.inner.root.to_string_lossy()})),
+        // Is the process that leased a child's row still there? Asked only for a row whose lease expired
+        // (lua/core/child_state.lua); `null` when this platform cannot tell, which a reader treats as alive.
+        "alive" => {
+            let pid = args["pid"].as_u64().unwrap_or(0) as u32;
+            Ok(json!({"pid": pid, "alive": session_row::pid_alive(pid)}))
+        }
         "status" | "result" => {
             let id = args["id"].as_str().unwrap_or_default();
             let owner = args["owner_user"].as_str().unwrap_or_default();

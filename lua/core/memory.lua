@@ -336,6 +336,37 @@ local function migrate()
   exec("CREATE INDEX IF NOT EXISTS sessions_owner_idx ON sessions(user_id, node_id, updated_at)")
   -- Status coverage must not visit transcript payload pages on every metadata refresh.
   exec("CREATE INDEX IF NOT EXISTS messages_status_coverage ON messages(session_id,seq) WHERE role<>'summary'")
+  -- A SUBAGENT IS A SESSION (subagent redesign, phase 1). A child's lifecycle lives on its own session row, the one
+  -- truth every process reads: `wa serve` sees a child the CLI started, and the completion outbox settles it
+  -- without asking the in-memory table of a process that may be gone (lua/core/child_state.lua). The runtime writes
+  -- every transition (rust/wa-capabilities/src/subagents/session_row.rs); `parent_session_id` above is the parent.
+  -- `kind`: 'main' | 'child'. `child_id`: the newest subagent task of this session (a continuation re-arms it).
+  -- `state`: queued|running|paused|completed|failed|cancelled|lost ('' for a main session). `result`: the settled
+  -- result as JSON text. `lease_until`: renewed at the child's step boundaries; a lease that expired while its host
+  -- process (`host_pid`/`host_boot`) is gone settles the row `lost`. `delivered_at`/`delivered_via`: the ONE
+  -- compare-and-set that makes a settlement reach its parent once (await, result, or the completion notice).
+  -- Defaults keep every existing row a 'main' session with no lifecycle; child rows are backfilled once from
+  -- record.json (child_state.backfill). No old table is dropped.
+  add_column("sessions", "kind", "TEXT NOT NULL DEFAULT 'main'")
+  add_column("sessions", "child_id", "TEXT NOT NULL DEFAULT ''")
+  add_column("sessions", "profile", "TEXT NOT NULL DEFAULT ''")
+  add_column("sessions", "state", "TEXT NOT NULL DEFAULT ''")
+  add_column("sessions", "result", "TEXT")
+  add_column("sessions", "error", "TEXT NOT NULL DEFAULT ''")
+  add_column("sessions", "run_started_at", "REAL")
+  add_column("sessions", "settled_at", "REAL")
+  add_column("sessions", "lease_until", "REAL")
+  add_column("sessions", "last_progress_at", "REAL")
+  add_column("sessions", "delivered_at", "REAL")
+  add_column("sessions", "delivered_via", "TEXT NOT NULL DEFAULT ''")
+  add_column("sessions", "timeout_s", "INTEGER NOT NULL DEFAULT 0")
+  add_column("sessions", "host_pid", "INTEGER NOT NULL DEFAULT 0")
+  add_column("sessions", "host_boot", "TEXT NOT NULL DEFAULT ''")
+  exec("CREATE INDEX IF NOT EXISTS sessions_child_idx ON sessions(child_id) WHERE kind='child'")
+  exec("CREATE INDEX IF NOT EXISTS sessions_child_parent_idx ON sessions(parent_session_id, state) WHERE kind='child'")
+  -- The completion tick asks every two seconds for live child rows whose lease expired; without this it scans
+  -- every session (one per subagent ever started).
+  exec("CREATE INDEX IF NOT EXISTS sessions_child_lease_idx ON sessions(state, lease_until) WHERE kind='child'")
   exec("CREATE TRIGGER IF NOT EXISTS sessions_changed AFTER UPDATE ON sessions " ..
        "WHEN NEW.changed_at = OLD.changed_at BEGIN " ..
        "UPDATE sessions SET changed_at = unixepoch('subsec') WHERE id = NEW.id; END")
@@ -960,6 +991,23 @@ function M.latest_thread(user_id, node_id)
   return rows[1]
 end
 
+-- A SUBAGENT IS A SESSION (subagent redesign phase 1) put a child's lifecycle on its session row (see
+-- `migrate` below): kind, child_id, profile, state, result, error and the lease/delivery columns. That is the
+-- ledger `lua/core/child_state.lua` reads BY ID (`SELECT *`); it is not part of the thread list's row shape. The
+-- list's `state` is the ENGINE view's derived value ('unfinished'/'answered', ...), and it is opt-in
+-- (`opts.states`). Returning the lifecycle columns here silently changed every caller: a row listed without
+-- the flag carried `state = ""` where it used to carry no key at all (scripts/test-recovery.lua), and the
+-- native answer stopped matching the memory component's own projection of the same list
+-- (scripts/test-memory-component.lua parity: the component selects an explicit column list, so only the native
+-- query leaked). So the native list strips them and the lifecycle stays reachable where step 3 needs it: by
+-- session id through child_state.
+local LIFECYCLE_COLUMNS = { "kind", "child_id", "profile", "state", "result", "error", "run_started_at", "settled_at",
+  "lease_until", "last_progress_at", "delivered_at", "delivered_via", "timeout_s", "host_pid", "host_boot" }
+local function thread_row(row)
+  for _, column in ipairs(LIFECYCLE_COLUMNS) do row[column] = nil end
+  return row
+end
+
 -- `opts.states` adds each session's derived state (see "interruptions" below) to
 -- the row: the engine view lists threads, and a thread that died mid-answer must
 -- be distinguishable from a settled one without opening it.
@@ -1021,6 +1069,7 @@ function M.list_sessions(user_id, limit, opts)
   sql = sql .. " ORDER BY s.updated_at DESC LIMIT ?"
   params[#params + 1] = limit
   local rows = query(sql, params)
+  for _, row in ipairs(rows) do thread_row(row) end
   if opts.states then
     for _, row in ipairs(rows) do
       local last = row.last_seq and { role = row.last_role, ok = row.last_ok, phase = row.last_phase,

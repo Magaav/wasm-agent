@@ -494,15 +494,134 @@ local function slot_reservations(sid, now)
   end
   return held
 end
+-- THE CHILD'S STATE IS ON ITS SESSION ROW (subagent redesign phase 1, lua/core/child_state.lua). Loaded lazily: the
+-- control facade is the reader, and a caller that never asks about a child never pays for it.
+local child_state_module
+local function child_state()
+  child_state_module = child_state_module or dofile('lua/core/child_state.lua')
+  return child_state_module
+end
+M.child_state = child_state
+
+-- The session's live children: the ones this process's runtime executes, and - from the session rows - the ones
+-- another process executes (a CLI child is a slot of its parent in `wa serve` too). A row is reaped before it is
+-- counted, so a child whose host process is gone frees its slot as `lost`; the runtime's own `unknown` (a record
+-- another boot left) holds no slot by itself - only its row can say it is still running somewhere.
 local function running_children(ctx, sid)
   local listed = json.decode(host.subagent("list", json.encode({ owner_user = ctx.user_id, session = sid })))
-  local ids = {}
+  local ids, known = {}, {}
   for _, task in ipairs(type(listed) == 'table' and type(listed.subagents) == 'table' and listed.subagents or {}) do
+    local id = tostring(task.subagent_id or task.task_id or '?')
+    if task.state ~= 'unknown' then known[id] = true end
     if task.settled ~= true and tostring(task.parent_session_id or '') == sid then
-      ids[#ids + 1] = tostring(task.subagent_id or task.task_id or '?')
+      ids[#ids + 1] = id
     end
   end
+  local ok, rows = pcall(function() return child_state().live_children(sid) end)
+  if ok then
+    for _, id in ipairs(rows) do
+      if not known[id] then ids[#ids + 1] = id end
+    end
+  else
+    pcall(host.log, 'subagent slots: session rows unreadable: ' .. tostring(rows))
+  end
   return ids
+end
+
+-- WHAT THE ROW SAYS when this process's runtime does not hold the task (another process started it) or holds only a
+-- record another boot left (`unknown`, never a model-facing state). Status/result/await/cancel answer from the row;
+-- an await or a result that returns a SETTLED child claims its delivery (the one compare-and-set on
+-- `delivered_at`), so the completion outbox does not tell the parent a second time.
+local function claim(view, via)
+  if type(view) ~= 'table' or view.settled ~= true or not view.subagent_id then return view end
+  local ok, claimed, row = pcall(function() return child_state().claim_delivery(view.subagent_id, via) end)
+  if ok and row then
+    view.delivered_at = tonumber(row.delivered_at)
+    view.delivered_via = row.delivered_via ~= '' and row.delivered_via or nil
+    view.delivery_claimed = claimed == true
+  end
+  return view
+end
+local function never_unknown(view)
+  if type(view) == 'table' and view.state == 'unknown' then
+    view.state = 'lost'
+    view.settled = true
+    view.error = view.error or 'lost: this runtime holds only a record another boot left unsettled, and no session row says it is still running'
+  end
+  return view
+end
+local function from_row(action, id, result, ctx, wait_ms)
+  local foreign = type(result) ~= 'table' or result.error == 'unknown_subagent' or result.state == 'unknown'
+  if not foreign then
+    if action == 'await' or action == 'result' then return claim(result, action) end
+    return result
+  end
+  local cs = child_state()
+  local ok, row = pcall(cs.row, tostring(id or ''))
+  if not ok or not row or not cs.in_tree(row, ctx.user_id, ctx.session_id) then return never_unknown(result) end
+  row = cs.reap(row)
+  if action == 'events' then return result end
+  if action == 'await' then
+    local started = tonumber(host.now()) or 0
+    local limit = math.min(tonumber(wait_ms) or 60000, 600000) / 1000
+    while not cs.SETTLED[tostring(row.state or '')] and row.state ~= 'paused' do
+      local cancelled = false
+      if host.run_cancelled then
+        local cok, raw = pcall(host.run_cancelled)
+        cancelled = cok and type(raw) == 'string' and (json.decode(raw) or {}).cancelled == true
+      end
+      local elapsed = (tonumber(host.now()) or 0) - started
+      if cancelled or elapsed >= limit then
+        local view = cs.view(row, false)
+        view.waited_ms = math.floor(elapsed * 1000)
+        view.deferred, view.bounded = true, true
+        if cancelled then
+          view.outcome, view.error = 'still_running', 'await_interrupted'
+          view.note = 'The wait was interrupted by this run\'s cancellation; the child runs in another process and was not cancelled. Do not start it again.'
+        else
+          view.wait_ms = math.floor(limit * 1000)
+          view.note = 'Still running (in another process) after the bounded wait. This is a deferred receipt, not failure and never permission to start it again; collect it later with status/result or from the completion notice.'
+        end
+        return view
+      end
+      pcall(host.sleep, 250)
+      row = cs.reap(cs.row(tostring(id)) or row)
+    end
+  end
+  if action == 'cancel' and not cs.SETTLED[tostring(row.state or '')] then
+    return { error = 'subagent_runs_in_another_process', effect = 'none', subagent_id = row.child_id,
+      session_id = row.id, state = row.state, host_pid = tonumber(row.host_pid),
+      note = 'This child is executed by another process (pid ' .. tostring(row.host_pid) .. '); only that process can cancel it.' }
+  end
+  local view = cs.view(row, action ~= 'status' and action ~= 'cancel')
+  if action == 'await' or action == 'result' then claim(view, action) end
+  return view
+end
+M.from_row = from_row
+
+-- The runtime's list, with every child the session rows know and this process's runtime does not.
+local function merge_list(listed, ctx)
+  if type(listed) ~= 'table' or type(listed.subagents) ~= 'table' then return listed end
+  local cs = child_state()
+  local seen, out = {}, {}
+  for _, task in ipairs(listed.subagents) do
+    local id = tostring(task.subagent_id or '')
+    if task.state == 'unknown' then
+      local ok, row = pcall(cs.row, id)
+      if ok and row and cs.in_tree(row, ctx.user_id, ctx.session_id) then task = cs.view((cs.reap(row)), false) else task = never_unknown(task) end
+    end
+    seen[id] = true
+    out[#out + 1] = task
+  end
+  local ok, rows = pcall(cs.list, ctx.user_id, ctx.session_id)
+  if ok then
+    for _, view in ipairs(rows) do
+      if not seen[tostring(view.subagent_id)] then out[#out + 1] = view end
+    end
+  end
+  table.sort(out, function(a, b) return (tonumber(a.created_at) or 0) > (tonumber(b.created_at) or 0) end)
+  listed.subagents, listed.count = out, #out
+  return listed
 end
 -- nil when a slot is free (and, with `reserve`, the reservation's stamp); the refusal when none is.
 function M.slot_guard(ctx, reserve)
@@ -823,8 +942,18 @@ function M.control(args, ctx)
   end
 
   if action == 'lookup_session' then
-    return json.decode(host.subagent('lookup_session', json.encode({
+    local found = json.decode(host.subagent('lookup_session', json.encode({
       owner_user=ctx.user_id, session=ctx.session_id, conversation_id=tostring(args.conversation_id or '') })))
+    -- Another process's child is found on its session row.
+    if type(found) == 'table' and not found.error and (found.found ~= true or (type(found.task) == 'table' and found.task.state == 'unknown')) then
+      local cs = child_state()
+      local ok, row = pcall(cs.row_by_session, tostring(args.conversation_id or ''))
+      if ok and row and tostring(row.child_id or '') ~= '' and cs.in_tree(row, ctx.user_id, ctx.session_id) then
+        return { found = true, task = cs.view((cs.reap(row)), false) }
+      end
+      if found.task then never_unknown(found.task) end
+    end
+    return found
   end
 
   if action=='steer_session' or (action=='steering_status' and not args.id and not args.subagent_id) then
@@ -838,8 +967,8 @@ function M.control(args, ctx)
     return dofile('lua/core/steering.lua').control(args,ctx)
   end
   if action == "session" or action == "message" or action=='steer' or action=='steering_status' then
-    local receipt = json.decode(host.subagent("status", json.encode({
-      owner_user = ctx.user_id, session = ctx.session_id, id = tostring(args.id or args.subagent_id or "") })))
+    local receipt = from_row('status', tostring(args.id or args.subagent_id or ""), json.decode(host.subagent("status", json.encode({
+      owner_user = ctx.user_id, session = ctx.session_id, id = tostring(args.id or args.subagent_id or "") }))), ctx)
     -- An owned task view carries its terminal failure in `error`. It is still
     -- inspectable/continuable; native lookup refusals have no task/session identity.
     if not receipt or (receipt.error and not (receipt.subagent_id and receipt.session_id)) then
@@ -954,10 +1083,11 @@ function M.control(args, ctx)
   end
   if action == "await" then call.wait_ms = tonumber(args.wait_ms) or tonumber(args.timeout_ms) or 60000 end
   if action == "list" then
-    return json.decode(host.subagent("list", json.encode({ owner_user = ctx.user_id, session = ctx.session_id })))
+    return merge_list(json.decode(host.subagent("list", json.encode({ owner_user = ctx.user_id, session = ctx.session_id }))), ctx)
   end
   local result = json.decode(host.subagent(action, json.encode(call)))
   if type(result) ~= "table" then return { error = "subagent_runtime_error" } end
+  result = from_row(action, call.id, result, ctx, call.wait_ms)
   if result.subagent_id then result.completion=dofile('lua/core/completions.lua').status(result.subagent_id,ctx.user_id) end
   return result
 end
