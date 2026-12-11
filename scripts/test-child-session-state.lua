@@ -97,6 +97,10 @@ check(again.delivery_claimed==false and again.delivered_via=='await','a second r
 local dead=tonumber((sh("sh -c 'echo $$'").stdout or ''):match('%d+'))
 local live=tonumber((sh("sh -c 'sleep 60 >/dev/null 2>&1 & echo $!'").stdout or ''):match('%d+'))
 check(dead and live,'test processes')
+-- The dead host must be GONE and not merely short-lived: a pid the machine handed out again would read as alive
+-- and look like a judging bug (step 3 measured the difference: `ps -p <dead>` had nothing).
+check(sh('kill -0 '..dead).code~=0,'the fixture dead host pid '..dead..' is really gone')
+check(sh('kill -0 '..live).code==0,'the fixture live host pid '..live..' is really there')
 child('l-1',{state='running',host_pid=dead,host_boot='gone-boot',lease_until=now-5,run_started_at=now-10,timeout_s=600})
 child('l-2',{state='running',host_pid=live,host_boot='other-boot',lease_until=now-5,run_started_at=now-10,timeout_s=600})
 child('l-3',{state='running',host_pid=live,host_boot='other-boot',lease_until=now-5,run_started_at=now-2000,timeout_s=600})
@@ -129,7 +133,12 @@ check(per_child['l-1']==1,'a lost child is delivered once')
 sh('kill '..live..' 2>/dev/null')
 
 -- 5. backfill from records in the runtime's shapes --------------------------------------------------------
-local root=(host.getenv('WA_TEST_ROOT') or '')..'/records-'..host.uuid()
+-- The runner hands WA_TEST_ROOT (a directory outside the operator store); a bare run has none, and the row used
+-- to ask for '/records-<uuid>' at the filesystem root and fill nothing. Its own scratch under TMPDIR is outside
+-- the store too, so the row needs no environment and still cannot touch the operator's.
+local test_root=host.getenv('WA_TEST_ROOT') or ''
+if test_root=='' then test_root=(host.getenv('TMPDIR') or '/tmp')..'/wa-test-child-session-state-'..host.uuid() end
+local root=test_root..'/records-'..host.uuid()
 local function record(id,r)
   sh("mkdir -p '"..root..'/'..id.."'")
   r.id=id;r.session_id='bf-'..id;r.parent_session_id=parent;r.owner_user='master';r.profile=r.profile or 'orchestration-worker'
@@ -181,7 +190,7 @@ local db=host.getenv('WASM_AGENT_DB') or ''
 if bin=='' or db=='' then
   print('SKIP two-process part: no WA_FAST_BIN/WASM_AGENT_DB (the binary under test and this row ledger)')
 else
-  local dir=(host.getenv('WA_TEST_ROOT') or '')..'/two-process-'..host.uuid()
+  local dir=test_root..'/two-process-'..host.uuid()
   sh("mkdir -p '"..dir.."'")
   host.write_file(dir..'/a.lua',[[
 local json=dofile('lua/vendor/json.lua')
