@@ -75,8 +75,16 @@ wa_ledger_prepare() { # <binary the rows run> <run scratch> [more ignored prefix
     fi
   fi
   export WA_LEDGER_EMBEDDED_SHA
-  WA_LEDGER_RUNNER_SHA=$(cat "$ROOT/scripts/fast.sh" "$ROOT"/scripts/lib/fast-*.sh 2>/dev/null | sha256sum | cut -d' ' -f1)
-  export WA_LEDGER_BIN_SHA WA_LEDGER_RUNNER_SHA
+  # THE RUNNER IS ITS CODE, NOT ITS PROSE OR ITS ROW LIST (11/12). Keyed on the whole text of fast.sh and
+  # fast-*.sh, every comment and every added check reset the store for every row: all 200 main commits that
+  # touched those files Nov 11 to Dec 11 did, and a reset costs about 4 min a run (measured 11/12: 10 rows from
+  # the store vs 481). Comments, blank lines and `check <name> ...` lines are left out of the runner key; each
+  # check is keyed on its own line(s) instead (wa_ledger_row_key), so editing one check reruns that check only.
+  # Measured on the same 200 commits: 133 still change the key. Any other line of code still resets every row.
+  WA_LEDGER_RUNNER_SHA=$(for f in "$ROOT/scripts/fast.sh" "$ROOT"/scripts/lib/fast-*.sh; do wa_ledger_runner_code "$f"; done 2>/dev/null | sha256sum | cut -d' ' -f1)
+  WA_LEDGER_ROW_KEYS="$1/ledger-row-keys.tsv"
+  wa_ledger_row_keys "$ROOT/scripts/fast.sh" > "$WA_LEDGER_ROW_KEYS" 2>/dev/null || : > "$WA_LEDGER_ROW_KEYS"
+  export WA_LEDGER_BIN_SHA WA_LEDGER_RUNNER_SHA WA_LEDGER_ROW_KEYS
   WA_LEDGER_IGNORES=''
   local prefix; for prefix in "$@" "${CARGO_TARGET_DIR:-}" "${WASM_AGENT_HOME:-$HOME}/.wasm-agent/build"; do [ -n "$prefix" ] && WA_LEDGER_IGNORES="$WA_LEDGER_IGNORES$prefix"$'\n'; done
   export WA_LEDGER_IGNORES
@@ -84,10 +92,52 @@ wa_ledger_prepare() { # <binary the rows run> <run scratch> [more ignored prefix
   echo "fast: ledger ON: store $WA_LEDGER_STORE, instruments $key"
 }
 
+# The runner's code: a script with its full-line comments, blank lines and check lines left out. A heredoc's
+# body is code whatever it looks like, so it is kept whole.
+wa_ledger_runner_code() { # <script>
+  awk '
+    BEGIN { tag = ""; cont = 0 }
+    tag != "" { print; if ($0 == tag) tag = ""; next }
+    cont { cont = ($0 ~ /\\$/); next }
+    /^[ \t]*#/ || /^[ \t]*$/ { next }
+    /^[ \t]*([A-Za-z_][A-Za-z0-9_]*=[^ \t]*[ \t]+)*check(_alone)?[ \t]/ { cont = ($0 ~ /\\$/); next }
+    { print
+      if (match($0, /<<-?[ \t]*[\047"]?[A-Za-z_][A-Za-z0-9_]*[\047"]?/) && $0 !~ /<<</) {
+        t = substr($0, RSTART, RLENGTH); sub(/^<<-?[ \t]*/, "", t); gsub(/[\047"]/, "", t); tag = t } }
+  ' "$1"
+}
+
+# One line per check name: `<name>\t<sha256 of every line that starts it>`. The line carries the command and the
+# variables set for it, so a change to either reruns that check and no other.
+wa_ledger_row_keys() { # <script>
+  awk '
+    cont { text[name] = text[name] $0 "\n"; cont = ($0 ~ /\\$/); next }
+    /^[ \t]*([A-Za-z_][A-Za-z0-9_]*=[^ \t]*[ \t]+)*check(_alone)?[ \t]/ {
+      line = $0; sub(/^[ \t]*([A-Za-z_][A-Za-z0-9_]*=[^ \t]*[ \t]+)*check(_alone)?[ \t]+/, "", line)
+      split(line, w, /[ \t]+/); name = w[1]
+      if (!(name in text)) order[++n] = name
+      text[name] = text[name] $0 "\n"; cont = ($0 ~ /\\$/) }
+    END { for (i = 1; i <= n; i++) printf "%s\t%s", order[i], text[order[i]] "\001" }
+  ' "$1" | while IFS= read -r -d $'\001' entry; do
+    printf '%s\t%s\n' "${entry%%$'\t'*}" "$(printf '%s' "${entry#*$'\t'}" | sha256sum | cut -d' ' -f1)"
+  done
+}
+
+# The row's own key: a check's line, looked up by name. A check no line names (started from a variable, say) is
+# keyed on the whole of fast.sh, which is what every row was keyed on before.
+wa_ledger_row_key() { # <row name>
+  case "$1" in
+    check:*) local k; k=$(awk -F'\t' -v n="${1#check:}" '$1 == n { print $2; exit }' "${WA_LEDGER_ROW_KEYS:-/dev/null}" 2>/dev/null)
+             [ -n "$k" ] || k=$(sha256sum "$WA_LEDGER_TREE/scripts/fast.sh" 2>/dev/null | cut -d' ' -f1)
+             printf '%s' "$k" ;;
+    *) printf 'none' ;;
+  esac
+}
+
 # Exit 0 and one line on stdout when the row need not run.
 wa_ledger_check() { # <row name>
   "$WA_LEDGER_TOOL" check --tree "$WA_LEDGER_TREE" --name "$1" \
-    --input "bin=$WA_LEDGER_BIN_SHA" --input "runner=$WA_LEDGER_RUNNER_SHA" \
+    --input "bin=$WA_LEDGER_BIN_SHA" --input "runner=$WA_LEDGER_RUNNER_SHA" --input "row=$(wa_ledger_row_key "$1")" \
     --embedded "embedded=$WA_LEDGER_EMBEDDED_SHA" 2>/dev/null
 }
 
@@ -103,7 +153,7 @@ wa_ledger_store() { # <row name> <trace file> <milliseconds>
   local -a ignore=(); local prefix
   while IFS= read -r prefix; do [ -n "$prefix" ] && ignore+=(--ignore "$prefix"); done <<< "${WA_LEDGER_IGNORES:-}"
   "$WA_LEDGER_TOOL" store --tree "$WA_LEDGER_TREE" --name "$1" \
-    --input "bin=$WA_LEDGER_BIN_SHA" --input "runner=$WA_LEDGER_RUNNER_SHA" \
+    --input "bin=$WA_LEDGER_BIN_SHA" --input "runner=$WA_LEDGER_RUNNER_SHA" --input "row=$(wa_ledger_row_key "$1")" \
     --embedded "embedded=$WA_LEDGER_EMBEDDED_SHA" "${ignore[@]}" \
     --trace "$2" --seconds "$(awk -v ms="${3:-0}" 'BEGIN { printf "%.3f", ms / 1000 }')" >/dev/null 2>&1
   rm -f "$2" 2>/dev/null
