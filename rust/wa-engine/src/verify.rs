@@ -47,7 +47,13 @@ pub fn verify(folder: &Path, root: &Path, map: &Map, store: &Store) -> Result<Re
     if lock.digest != release_record.lock_digest {
         bail!("verify: the folder's release record names lock {}, but its lock.json says {} - the release is not one thing", release_record.lock_digest, lock.digest);
     }
-    let scratch = std::env::temp_dir().join(format!("wa-release-verify-{}-{}", std::process::id(), &lock.digest[..8.min(lock.digest.len())]));
+    // A COUNTER, not just the digest: two verifications of the SAME release in one process (a test that
+    // verifies a good release and a tampered copy of it) derive the same digest, so a digest-only name
+    // made them share one scratch directory - measured 11/12: the tampered check read the good release's
+    // bytes and answered green. Each call gets its own directory by construction.
+    static VERIFY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = VERIFY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let scratch = std::env::temp_dir().join(format!("wa-release-verify-{}-{}-{seq}", std::process::id(), &lock.digest[..8.min(lock.digest.len())]));
     let _ = fs::remove_dir_all(&scratch);
     fs::create_dir_all(&scratch).map_err(|error| crate::Error::Io(scratch.clone(), error))?;
 
