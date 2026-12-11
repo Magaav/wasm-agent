@@ -113,10 +113,15 @@ and corrupt-state refusal, that no effect is gated by the mode (a direct `write`
 mode-off `subagent_not_allowed` refusal naming the session type, that jobs/HTTP/placement/peer
 origins are not asked, `subagent` declared from the start in mode-on and absent without it,
 `route_task` never declared, and the quote-aware read-only shell classifier (`read_only_command`,
-still used by code mode) as a table of rows; `test-orchestration-routing.cjs <built-wa> <evidence>`
-uses actual native worker execution, a local mock provider and private linked Git/
-bare remote to prove the coordinator writes directly in mode-on with no route, that a raw "go"
-stays in the original ledger, and that the child receives a resolved task. `test-worker-integrate.cjs` checks real remote
+still used by code mode) as a table of rows. `test-orchestration-routing.lua` and
+`test-orchestration-routing.cjs` (native worker execution, a local mock provider and a private linked Git/
+bare remote) were REMOVED by the subagent redesign: both named `orchestration_mode.M.admission()`, which
+step 8 deleted, so they proved nothing on this tree - `docs/SUBAGENT-DEAD-CODE.md` section 3 carries the
+deletion and the measurement. What they asserted still has to hold, and what holds it is above: the mode row
+proves the coordinator writes directly in mode-on with no route (a direct `write`, `edit`, mutating `bash`,
+`operation` start and `integrate` are never refused for a missing route), and `test-subagent-route.lua`
+proves the child's route is the child's row, refused by name when it has no credential, never substituted.
+`test-worker-integrate.cjs` checks real remote
 readback/clean trees; `test-worker-integrate-refusals.lua` proves no-effect dirty/
 conflict refusal and held unknown post-merge push, without replay. Native shell
 marker and `test-child-supervisor.cjs` exercise child supervisor denial before

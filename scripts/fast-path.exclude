@@ -38,7 +38,6 @@ scripts/test-mcp-supervisor.lua  # lua error: [string "scripts/test-mcp-supervis
 scripts/test-native-target-alias.lua  # lua error: [string "scripts/test-native-target-alias.lua"]:4: attempt to concatenate a nil
 scripts/test-native-target-resource.lua  # lua error: [string "scripts/test-native-target-resource.lua"]:7: attempt to concatenate a 
 scripts/test-operation-reconcile-json.lua  # lua error: [string "scripts/test-operation-reconcile-json.lua"]:4: assertion failed!
-scripts/test-orchestration-routing.lua  # lua error: [string "scripts/test-orchestration-routing.lua"]:4: assertion failed!
 scripts/test-placed-child-workspace.lua  # lua error: fixture scenario required
 scripts/test-prefix-stability.lua  # lua error: [string "scripts/test-prefix-stability.lua"]:15: the test must run with WASM_AG
 scripts/test-prompt-layers.lua  # lua error: [string "scripts/test-prompt-layers.lua"]:49: assertion failed!
