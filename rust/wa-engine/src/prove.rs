@@ -244,6 +244,13 @@ fn sandbox_scratch(fixture: &Fixture) -> Option<PathBuf> {
     Some(root)
 }
 pub fn run_one(component: &str, fixture: &Fixture, dir: &Path) -> Outcome {
+    run_one_with(component, fixture, dir, None)
+}
+
+/// [`run_one`] with the component directory named explicitly. A process-wide `WA_COMPONENTS_DIR` is
+/// what verify used to set, and a global set by one caller races every other caller in the same
+/// process; the directory travels in the request instead.
+pub fn run_one_with(component: &str, fixture: &Fixture, dir: &Path, components: Option<&Path>) -> Outcome {
     // A FIXTURE MAY HAVE BOTH: a sandbox (what the component can see) and a scene (what must happen before the
     // pinned call). The sandbox is built first so the scene steps already see the seeded tree - a step that runs
     // before the mount would be proving something about a directory the component does not have.
@@ -257,6 +264,7 @@ pub fn run_one(component: &str, fixture: &Fixture, dir: &Path) -> Outcome {
             "arguments": step.arguments,
             "env": env,
             "dirs": dirs,
+            "components_dir": components.map(|path| path.display().to_string()),
             "timeout_seconds": 30,
         });
         let answer = wa_kernel_runtime::components::mcp(&request);
@@ -281,6 +289,7 @@ pub fn run_one(component: &str, fixture: &Fixture, dir: &Path) -> Outcome {
         "arguments": fixture.arguments,
         "env": env,
         "dirs": dirs,
+        "components_dir": components.map(|path| path.display().to_string()),
         "timeout_seconds": 30,
     });
     let answer = wa_kernel_runtime::components::mcp(&request);
