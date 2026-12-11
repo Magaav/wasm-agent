@@ -38,16 +38,6 @@ local turn_journal = dofile("lua/core/turn_journal.lua")
 local raw_code = dofile("lua/core/pure.lua")("lua/core/raw_code.lua")
 local finish_contract = dofile("lua/core/pure.lua")("lua/core/finish_contract.lua")
 
--- THE SUBAGENT CAPABILITY'S ONE ENTRY POINT (lua/core/subagent.lua). Loaded at FIRST USE, never while this
--- file loads: the implementation of the capability loads this module too, so a load-time cycle would never
--- end. A module that can hold a child's id or read its row is a CALLER of the capability, not a second copy
--- of it.
-local subagent_module
-local function subagent()
-  subagent_module = subagent_module or dofile('lua/core/subagent.lua')
-  return subagent_module
-end
-
 -- One place that tells a hook what it is being told about. Ids, names, lengths and bounded views
 -- only: a hook never receives the transcript, a credential or a whole tool result unless the node
 -- would have put that text in the transcript anyway. `cwd` is left to the engine's default (the
@@ -65,6 +55,16 @@ local function hook_messages(self, verdict)
   for _, text in ipairs((verdict and verdict.system_messages) or {}) do
     self.emit({ type = 'status', text = text })
   end
+end
+
+-- THE SUBAGENT CAPABILITY'S ONE ENTRY POINT (lua/core/subagent.lua). Loaded at FIRST USE, never while this
+-- file loads: the implementation of the capability loads this module too, so a load-time cycle would never
+-- end. A module that can hold a child's id or read its row is a CALLER of the capability, not a second copy
+-- of it.
+local subagent_module
+local function subagent()
+  subagent_module = subagent_module or dofile('lua/core/subagent.lua')
+  return subagent_module
 end
 
 -- Tool-argument text that does not parse. Measured on a DeepSeek session: 6 of 114 calls lost
