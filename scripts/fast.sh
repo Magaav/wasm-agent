@@ -1679,6 +1679,7 @@ check no-progress-watchdog bash scripts/test-no-progress-watchdog.sh
   # they build two tiny two-member workspaces in their own scratch home.
   check build-heat node scripts/test-build-heat.mjs
   check build-seed node scripts/test-build-seed.mjs
+  check build-seed-deps bash scripts/test-build-seed-deps.sh
   # Session liveness comes from the running process, never from a ledger row another process can
   # close: the 10/11 `owner_ended` refusal of a live session, pinned against a real ledger and a
   # real pid.
