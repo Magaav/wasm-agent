@@ -1527,6 +1527,11 @@ WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-worker-integrate-refusals.lua" "$BI
 # (subagent redesign step 4). The native child runtime is faked by the row, so this proves the policy and
 # the surface without a child process and without a model call.
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-spawn-locks.lua" "$BIN" --db "$DB.spawn-locks" | grep 'spawn locks ok'
+# A `paths` lock is REAL for bash (subagent redesign step 6): a locked child's shell runs in a mount
+# namespace where only its roots are writable (a write outside fails inside the command), a session with no
+# lock writes outside unchanged, and a node that cannot start the sandbox REFUSES the command by name. Real
+# bash on this node, no model call, its own scratch tree under $WA_TEST_ROOT.
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-bash-path-lock.lua" "$BIN" --db "$DB.bash-path-lock" | grep 'bash path lock ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-orchestration-mode.lua" "$BIN" --db "$DB.orchestration-mode" | grep 'orchestration mode ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-subagent-in-script.lua" "$BIN" --db "$DB.subagent-in-script" | grep 'subagent in script ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-orchestration-screen.lua" "$BIN" --db "$DB.orchestration-screen" | grep 'orchestration screen ok'

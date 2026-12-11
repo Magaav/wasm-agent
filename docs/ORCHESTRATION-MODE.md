@@ -53,7 +53,14 @@ does not hold it) and narrowed further by an explicit `locks`; a lock naming a t
 save is refused (`spawn_lock_exceeds_preset`), never silently dropped. Landing follows `may_land`
 rather than a profile: `integrate` answers `landing_requires_may_land` to a session that does not hold
 it, and the `orchestration-worker` preset is simply the one that carries it. `paths` is enforced for
-write and edit, and is advisory for bash until a child's shell is contained (step 6 of the redesign).
+write and edit by name, and for `bash` by CONTAINMENT: a child holding a paths lock runs its shell in a
+mount namespace (`bwrap`) whose only writable places are the locked roots, plus a private `/tmp`, so a write
+outside them fails inside the command instead of being reported afterwards. The rest of the node stays
+READABLE inside it - read is a `tools` lock's business, not `paths` - and it is not a chroot against a
+determined command: a socket of a service the node runs still reaches past the mounts. A session with no
+`paths` lock pays nothing and its shell is unchanged. On a node that cannot start that sandbox (no
+bubblewrap, a kernel that refuses unprivileged user namespaces, a locked root that is gone) the command is
+REFUSED by name (`bash_path_lock_unavailable`, with the node's reason), never run unconfined.
 
 `route_task` is optional: it is no longer declared and gates nothing. It still dispatches and records
 a route (`orchestration_route` telemetry) for one release, for callers that already use it.
