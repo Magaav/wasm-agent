@@ -593,12 +593,15 @@ named_skips="$work/named-skips.tsv"; : > "$named_skips" 2>/dev/null || true
 printf 'node\t%s\nnode_sqlite\t%s\ncargo\t%s\nwasi_sdk\t%s\nlua\t%s\nroot\t%s\ncommit\t%s\nbranch\t%s\nbin\t%s\nbin_pinned\t%s\nbin_sha256\t%s\n' \
   "$node_version" "$node_sqlite" "$cargo_version" "$wasi_sdk" "$lua_version" "$ROOT" "$commit" "$branch" "${bin_resolved:-$bin}" "$bin" "${bin_sha:-unknown}" \
   > "$work/env.tsv" 2>/dev/null || true
-record_row() { # <status: pass|fail|skip> <section> <name> <exit> <ms> <environment 0|1> <first error or reason>
+record_row() { # <status> <section> <name> <exit> <ms> <environment 0|1> <first error or reason> [started_ms]
+  # THE START, BESIDE THE DURATION (11/12). Without it a run's rows cannot be ordered by time, so "what did the run spend
+  # AFTER the first red" - the number the stop-at-first-red change is worth - cannot be read from the record at all:
+  # measured today, the result file carries every row's ms and none of its start, and its order is alphabetical.
   local file
   # `run_lua` runs in a `bash -c` worker, so the directory travels as an exported variable: a variable
   # that is merely set here is absent there, and every row would be written to `/` and lost.
   file="${RESULT_ROWS:-/nonexistent}/$(printf '%s' "$3" | sed 's#[^A-Za-z0-9._-]#_#g').row"
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$(printf '%s' "$7" | tr '\t\n' '  ' | cut -c1-300)" \
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$(printf '%s' "$7" | tr '\t\n' '  ' | cut -c1-300)" "${8:-}" \
     > "$file" 2>/dev/null || true
 }
 # The FIRST line that looks like the failure, not the last line of the log: a suite's last line is often
@@ -953,11 +956,11 @@ run_lua() { # <script> -> one TSV row: exit, ms, script, verdict line, verdict k
   fi
   ms=$(( $(fast_now_ms) - s ))
   if [ "$c" = 0 ]; then
-    record_row pass lua "$f" "$c" "$ms" 0 ''
+    record_row pass lua "$f" "$c" "$ms" 0 '' "$s"
     # Stored only when the row said nothing it could not check: a pass with a named hole runs again.
     if [ -n "$ledger_trace" ] && ! grep -q '^SKIP ' "$out" 2>/dev/null; then wa_ledger_store "lua:$f" "$ledger_trace" "$ms"; fi
   else
-    record_row fail lua "$f" "$c" "$ms" "$( { [ "$kind" = environment ] || [ "$kind" = hung ]; } && echo 1 || echo 0)" "$(first_error_of "$out")"
+    record_row fail lua "$f" "$c" "$ms" "$( { [ "$kind" = environment ] || [ "$kind" = hung ]; } && echo 1 || echo 0)" "$(first_error_of "$out")" "$s"
     FAST_STOP_ROW=$f; wa_fast_stop "$f"
   fi
   printf '%s\t%s\t%s\t%s\t%s\n' "$c" "$ms" "$f" "$(printf '%s' "$last" | tr '\t' ' ' | cut -c1-160)" "$kind"
