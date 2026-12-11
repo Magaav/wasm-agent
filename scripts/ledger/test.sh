@@ -92,6 +92,32 @@ expect MISS "a wa that reads none of the tree's Lua"            "$E" embedded-lu
 expect HIT  "is a hit while the binary is the same"             "$E" embedded-lua --embedded embedded=B1 -- bin/wa /dev/null
 expect MISS "and a miss when the binary changed"                "$E" embedded-lua --embedded embedded=B2 -- bin/wa /dev/null
 
+# ---- the runner key is the runner's code ----------------------------------------------------------------------
+# A comment or a new check in fast.sh is not a change to how the other rows run; a line of code is. Each check is
+# keyed on its own line, so editing one check reruns that check only.
+R="$base/runner"; mkdir -p "$R"
+printf '%s\n' '#!/usr/bin/env bash' '# what this runner is' 'go() { echo run; }' \
+  'WA_BIN="$bin" check alpha bash a.sh' 'check beta node b.mjs \' '  --flag' "cat <<'X'" '# kept: heredoc text' 'X' > "$R/a.sh"
+key_of() { ( . "$ledger_lib" >/dev/null 2>&1; wa_ledger_runner_code "$1" | sha256sum | cut -d' ' -f1 ); }
+rows_of() { ( . "$ledger_lib" >/dev/null 2>&1; wa_ledger_row_keys "$1" ); }
+same() { checks=$((checks + 1)); if [ "$2" = "$3" ]; then echo "ok   $1"; else failed=$((failed + 1)); echo "FAIL $1"; fi; }
+differ() { checks=$((checks + 1)); if [ "$2" != "$3" ]; then echo "ok   $1"; else failed=$((failed + 1)); echo "FAIL $1"; fi; }
+k0=$(key_of "$R/a.sh"); r0=$(rows_of "$R/a.sh")
+sed 's/^# what this runner is$/# what this runner is, said again/' "$R/a.sh" > "$R/b.sh"
+same   "runner key: a comment is not the runner"                    "$k0" "$(key_of "$R/b.sh")"
+printf '%s\n' 'check gamma bash g.sh' >> "$R/b.sh"
+same   "runner key: a new check is not the runner"                  "$k0" "$(key_of "$R/b.sh")"
+sed 's/^  --flag$/  --other-flag/' "$R/a.sh" > "$R/c.sh"
+same   "runner key: a check's continuation line is the check's"     "$k0" "$(key_of "$R/c.sh")"
+differ "row key: editing a check changes that check's key"          "$(printf '%s\n' "$r0" | grep '^beta')" "$(rows_of "$R/c.sh" | grep '^beta')"
+same   "row key: and no other check's"                              "$(printf '%s\n' "$r0" | grep '^alpha')" "$(rows_of "$R/c.sh" | grep '^alpha')"
+sed 's/^WA_BIN="\$bin" check alpha/WA_BIN="$bin" EXTRA=1 check alpha/' "$R/a.sh" > "$R/d.sh"
+differ "row key: a variable set for a check is part of its key"     "$(printf '%s\n' "$r0" | grep '^alpha')" "$(rows_of "$R/d.sh" | grep '^alpha')"
+sed 's/^go() { echo run; }$/go() { echo run twice; }/' "$R/a.sh" > "$R/e.sh"
+differ "runner key: a line of code is the runner"                   "$k0" "$(key_of "$R/e.sh")"
+sed 's/^# kept: heredoc text$/# kept: other heredoc text/' "$R/a.sh" > "$R/f.sh"
+differ "runner key: a heredoc's body is code, comment-like or not"  "$k0" "$(key_of "$R/f.sh")"
+
 # ---- the journal says why --------------------------------------------------------------------------------------
 checks=$((checks + 1))
 if "$L" why --tree "$E" --name embedded-lua --embedded embedded=B2 2>&1 | grep -q 'would be a HIT'; then echo "ok   why: an unchanged row is named a hit"

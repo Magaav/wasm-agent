@@ -877,7 +877,7 @@ export FAST_BIN="$bin" FAST_ROOT="$(native "$ROOT")" FAST_WORK="$work" NAMED_SKI
 # it read is unchanged. Off unless asked for, and then the runner is exactly what it was.
 . "$ROOT/scripts/lib/fast-ledger.sh"
 wa_ledger_prepare "$bin" "$work" "$scratch_root"
-export -f wa_ledger_on wa_ledger_never_lua wa_ledger_check wa_ledger_trace_file wa_ledger_store
+export -f wa_ledger_on wa_ledger_never_lua wa_ledger_check wa_ledger_trace_file wa_ledger_store wa_ledger_row_key
 mkdir -p "$FAST_WORK/logs"
 # The definition of "run this test hermetically" lives in scripts/lib/fast-row-exec.sh, so the
 # watchdog test can RUN it instead of grepping for it.
@@ -1708,6 +1708,7 @@ check no-progress-watchdog bash scripts/test-no-progress-watchdog.sh
   # they build two tiny two-member workspaces in their own scratch home.
   check build-heat node scripts/test-build-heat.mjs
   check build-seed node scripts/test-build-seed.mjs
+  check build-seed-deps bash scripts/test-build-seed-deps.sh
   # Session liveness comes from the running process, never from a ledger row another process can
   # close: the 10/11 `owner_ended` refusal of a live session, pinned against a real ledger and a
   # real pid.

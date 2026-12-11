@@ -154,14 +154,40 @@ awk -F'\t' '$1=="lua"{print $2}' "$work/failed" > "$work/failed.rows"
 [ -s "$work/failed.rows" ] || echo none > "$work/failed.rows"
 awk -F'\t' '$1=="checks"{print $2}' "$work/failed" > "$work/failed.checks"
 awk -F'\t' '$1!="lua" && $1!="checks"{print $2}' "$work/failed" > "$work/failed.other"
-# A SECTION THAT CANNOT BE RE-RUN BY NAME (a crate's cargo tests) IS CHARGED NOW (Fable 01/12, #236: a red
-# `rust wa-sqlite` paid a main re-run and a here/main confirmation of nothing - 1200 s - and was charged anyway).
+# A SECTION THAT CANNOT BE RE-RUN BY NAME GETS ONE SECOND OPINION BEFORE IT IS CHARGED (11/12). Fable 01/12 (#236)
+# charged at once because re-running a crate's cargo tests cost a 1200 s base comparison and still charged. That is not
+# the only second opinion available: the crate's own tests can be re-run HERE, alone, on the tree that just built them,
+# which is the rule the health loop already applies to a Lua row. Three reds today were exactly this - a lock-race row
+# under two proofs, a ship-check assertion that a component is not the node binary, and a tampered-artifact test whose
+# neighbour had overwritten the file - each passing alone, each charging a branch ~800 s of re-prove.
+# Only a `rust <crate>` section is re-run this way: it names a crate, and cargo is warm here. Anything else is charged.
 if [ -s "$work/failed.other" ]; then
-  while IFS= read -r other; do [ -n "$other" ] && echo "SHIP-FAIL $other (not re-runnable by name: charged here, nothing re-run)"; done < "$work/failed.other"
+  # THE SECOND OPINION LIVES IN ONE PLACE, WITH ITS OWN JUDGE (scripts/test-second-opinion.sh).
+  . scripts/lib/second-opinion.sh
+  : > "$work/charged.other"
+  while IFS= read -r other; do
+    [ -n "$other" ] || continue
+    say "second opinion: $other cannot be re-run by name, so its crate is re-run alone (scripts/lib/second-opinion.sh)"
+    if WA_SECOND_OPINION_WHY="$work/second-opinion.why" ship_second_opinion "$other"; then
+      say "charged: $other failed again alone ($(cat "$work/second-opinion.why" 2>/dev/null | cut -c1-140))"
+    else
+      flaky="$flaky $other"
+      # THE RECORD, in the same shape the row path writes: flaky is a debt with an owner, never an excuse.
+      printf '%s\tflaky\t%s\tgreen alone on a second run here\t%s\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$other" "${WA_SHIP_FAILED:-}" >> "$items/items.tsv" 2>/dev/null || true
+      say "flaky, not charged: $other (green alone on a second run; recorded in $items/items.tsv)"
+      continue
+    fi
+    echo "$other" >> "$work/charged.other"
+  done < "$work/failed.other"
+  if [ -s "$work/charged.other" ]; then
+    while IFS= read -r other; do [ -n "$other" ] && echo "SHIP-FAIL $other (failed here and again alone: charged)"; done < "$work/charged.other"
   # The charged names as a record, for the queue (a red train is split by what each name reads).
-  [ -n "${WA_SHIP_FAILED:-}" ] && awk -F'\t' '$1!="lua" && $1!="checks"' "$work/failed" >> "$WA_SHIP_FAILED"
-  say "$(grep -c . "$work/failed.other") failure(s) this branch adds in sections that cannot be re-run by name ($(( $(date +%s) - started ))s)"
-  phase charged; exit 1
+    [ -n "${WA_SHIP_FAILED:-}" ] && awk -F'\t' '$1!="lua" && $1!="checks"' "$work/failed" >> "$WA_SHIP_FAILED"
+    say "$(grep -c . "$work/charged.other") failure(s) this branch adds in sections that cannot be re-run by name ($(( $(date +%s) - started ))s)"
+    phase charged; exit 1
+  fi
+  say "no section charged: every failure was green on a second run ($(date -u +%H:%M:%SZ))"
 fi
 say "$(wc -l < "$work/failed" | tr -d ' ') failing name(s) here; asking who says they are main's own"
 

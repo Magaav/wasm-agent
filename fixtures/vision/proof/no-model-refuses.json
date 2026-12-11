@@ -1,0 +1,7 @@
+{
+  "name": "a sandbox with no model answers by refusal, never by inventing text",
+  "tool": "vision",
+  "arguments": {},
+  "expect": {"ok": false},
+  "why": "the models are host-supplied through the world's assets import, so a proof sandbox has none: the module must refuse by name instead of answering empty text, which is the failure mode that made every caller distrust it."
+}
