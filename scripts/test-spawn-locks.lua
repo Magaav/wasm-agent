@@ -9,6 +9,9 @@
 --   (d) may_spawn is what lets a child start a session, and the depth cap still bounds it;
 --   (e) a `paths` lock is enforced for write and edit, and for bash by containment (step 6: a mount
 --       namespace, so the refusal names the boundary bash now has instead of one it does not).
+--   (f) code mode is a LOCK too (step 8): a child holds `run` and the four primitives it calls, or it does
+--       not - the profile id decides nothing. The row names an operator's OWN preset beside the builtin one,
+--       because that is the only case the old id branch could ever answer for.
 --
 -- The native child runtime is FAKED here (host.subagent): the child spec the admission would have carried is
 -- captured, so the row proves the policy and the surface, not a child's own work and not this tree's Rust.
@@ -226,4 +229,28 @@ local unlocked_write = tools.dispatch(memory, 'write',
 check(unlocked_write.error ~= 'path_lock_outside',
   'a session with no paths lock is not held to one: ' .. show(unlocked_write))
 
+
+-- ============================================================ (f) CODE MODE IS A LOCK, NOT A PROFILE ID
+-- The child below is an operator's OWN authorized preset: the one shape an id branch could answer for, because
+-- every builtin but orchestration-worker lacks `bash` and `run` (explore and guest), so the primitives above it
+-- already refuse them. The locks are what decide; the id is a name.
+local policy = dofile('lua/core/codemode_policy.lua')
+local function held(names)
+  local allowed = {}
+  for _, name in ipairs(names) do allowed[name] = true end
+  return allowed
+end
+local function child_with(id, names)
+  return { session_id = sid, user_id = 'master', role = 'master',
+    subagent = { id = id, allowed = held(names), allowed_tools = names } }
+end
+local five = { 'read', 'write', 'edit', 'bash', 'run' }
+check(policy.eligible(memory, 'master', child_with('orchestration-worker', five), 'native') == true,
+  'the task owner holds the five primitives and gets code mode')
+check(policy.eligible(memory, 'master', child_with('auditor', five), 'native') == true,
+  'and a preset with any other NAME gets it too when its locks hold the same five: the lock is the rule')
+check(policy.eligible(memory, 'master', child_with('auditor', { 'read', 'write', 'edit', 'run' }), 'native') == false,
+  'a child missing one of the primitives (no bash) gets none of it, whatever it is called')
+check(policy.eligible(memory, 'master', child_with('guarded', { 'read', 'write', 'edit', 'bash' }), 'native') == false,
+  'and a child with no `run` does not either')
 print('spawn locks ok (' .. checks .. ' checks; child runtime faked, no model call)')
