@@ -27,7 +27,13 @@ function M.eligible(memory,role,ctx,mode)
   -- Explicit wrapper authorization never grants a missing primitive or delegation.
   -- `run` is the declared door since 19c773a03 (27/11); a profile that still names `codemode` means the same.
   if not (allowed.run or allowed.codemode) or not allowed.read or not allowed.write or not allowed.edit or not allowed.bash then return false end
-  if child.id~='orchestration-worker' then return false end
+  -- THE LOCK IS THE RULE (subagent redesign step 8): a child's code mode is decided by the primitives it
+  -- actually holds - `run` plus read/write/edit/bash, all five, just above - and by nothing else. The id
+  -- branch that used to stand here (`child.id~=orchestration-worker` -> false) decided nothing: no shipped
+  -- preset but orchestration-worker holds bash and run (explore and guest hold neither), so every builtin
+  -- child that reaches this line either holds the five or is refused above. It only ever answered for an
+  -- operator's own authorized profile - a preset like any other - and that answer was a profile id standing
+  -- in for the locks, which is the one thing this redesign removes.
  end
  if mode=='native' then return true end -- historical MASTER opt-in, still native-fenced
  if not memory or not ctx.session_id or not memory.session_worktree then return false end

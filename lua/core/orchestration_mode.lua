@@ -13,7 +13,6 @@ local nodes=dofile('lua/core/nodes.lua')
 local M={}
 M.PROFILE='orchestration-worker'
 local function key(id) return 'orchestration-mode:'..id end
-local function admitted_key(id) return 'orchestration-admitted:'..id end
 local function route_key(id) return 'orchestration-route:'..id end
 function M.read(id)
   local raw=memory.meta_get(key(id))
@@ -451,42 +450,6 @@ function M.mode_on(ctx)
   if type(sid)~='string' or sid=='' then return false end
   local ok,state=pcall(M.read,sid)
   return ok and state.enabled==true
-end
-
--- The turn a record belongs to. `run_id` is this run (a steering note only adds a later user
--- row to it); `user_seq` is the newest user row, so a resumed run of the same turn matches too.
-local function same_turn(record,ctx,sid)
-  local run=tostring(ctx.run_id or '')
-  if run~='' and tostring(record.run_id or '')==run then return true end
-  return (tonumber(record.user_seq) or 0)>=(memory.latest_user_seq(sid) or 0)
-end
-
--- Written by `subagents.start` once a child is admitted, and only while the mode is on.
-function M.record_admission(ctx,receipt)
-  local sid=ctx and ctx.session_id
-  if type(sid)~='string' or sid=='' then return false end
-  if not M.mode_on(ctx) then return false end
-  receipt=receipt or {}
-  memory.meta_set(admitted_key(sid),json.encode{run_id=tostring(ctx.run_id or ''),
-    user_seq=memory.latest_user_seq(sid),subagent_id=tostring(receipt.subagent_id or ''),
-    child_session=tostring(receipt.session_id or ''),profile=tostring(receipt.profile or ''),
-    thread=sid})
-  return true
-end
-
--- The admission record, or nil. An unreadable record is reported as invalid, never as "admitted".
-function M.admission(session_id)
-  local raw=memory.meta_get(admitted_key(session_id))
-  if not raw then return nil end
-  local ok,value=pcall(json.decode,raw)
-  if not ok or type(value)~='table' then return {invalid=true} end
-  return value
-end
-
-function M.delegated(ctx,sid)
-  local marker=M.admission(sid)
-  if not marker or marker.invalid then return false end
-  return same_turn(marker,ctx,sid)
 end
 
 -- The routing decision the coordinator recorded, or nil. It is a decision, not an action:
