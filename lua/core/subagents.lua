@@ -1253,6 +1253,22 @@ function M.start(args, ctx)
     nodes = locks.nodes or preset.nodes or nil,
     locks = locks,
   }
+  -- THE TURN'S INPUT GOES ON THE ROW BEFORE THE RUNTIME IS ASKED (subagent redesign step 5). What the child
+  -- is asked to do and what it may do - the prompt, the context, the resolved profile and its tool set, the
+  -- limits, the model and the locks - used to live only in the runtime's own record.json, written by the Rust
+  -- Manager, so a process that was not that runtime could see a child's state (phase 1 put its lifecycle on the
+  -- row) and never its task. `lua/core/child_state.lua`'s set_spec/spec/claim/settle put the input and the
+  -- settlement there too, and `wa_subagent_run` below builds the turn from it.
+  -- A failure here is said out loud and never fatal: the runtime's record still carries the spec, and the turn
+  -- falls back to the receipt it is handed when the row has none.
+  do
+    local wrote_ok, wrote = pcall(child_state().set_spec, session_id, spec)
+    if not wrote_ok then
+      pcall(host.log, 'child spec not written on the session row: ' .. tostring(wrote))
+    elseif wrote ~= true then
+      pcall(host.log, 'child spec not written on the session row: no row ' .. tostring(session_id))
+    end
+  end
   -- THE GUARD AND THE CHILD ARE TWO UNITS, deliberately (21/11). They used to be one ledger
   -- transaction wrapped around host.subagent("start"), so a child-process admission happened while
   -- this node held the ledger write lock: the transaction could not commit until another process
@@ -1584,12 +1600,91 @@ function wa_subagent_run(receipt_json)
   if not ok or type(receipt) ~= "table" then
     return json.encode({ state = "failed", error = "invalid_receipt" })
   end
+  -- THE TURN IS THE ROW'S (subagent redesign step 5). The thing this function is handed is a POINTER - the
+  -- child's id and its session id - and the input of the turn (prompt, context, profile, tool set, limits,
+  -- model, locks) is read from the child's SESSION ROW, where the spawner wrote it before admission
+  -- (`M.start` -> child_state.set_spec). The receipt the runtime builds from its own record.json stays the
+  -- FALLBACK: a child admitted before this column existed, or by a process whose Lua predates it, still runs.
+  -- When the row carries a spec, the row wins, because that is the copy every process can read.
+  local cs_ok, cs = pcall(dofile, 'lua/core/child_state.lua')
+  local row, from_row
+  if cs_ok and type(cs) == 'table' then
+    local found_ok, found = pcall(function()
+      return cs.row_by_session(tostring(receipt.session_id or ''))
+        or cs.row(tostring(receipt.subagent_id or receipt.id or ''))
+    end)
+    row = found_ok and found or nil
+    from_row = row and cs.spec(row) or nil
+  end
+  if type(from_row) == 'table' then
+    local merged = {}
+    for key, value in pairs(from_row) do merged[key] = value end
+    -- The ROW's identity is authoritative: the child id it was admitted under, and its session.
+    merged.subagent_id = tostring((row.child_id ~= '' and row.child_id) or from_row.subagent_id or from_row.id or '')
+    merged.session_id = tostring(row.id)
+    merged.profile = tostring(row.profile ~= '' and row.profile or from_row.profile or 'explore')
+    -- What the row does not carry yet: the runtime's continuation prompt for a child it is giving back (step 5's
+    -- second slice moves the pause onto the row too).
+    if type(receipt.resume) == 'table' then merged.resume = receipt.resume end
+    receipt = merged
+  end
+  local row_id = row and tostring(row.id) or nil
+  -- A SETTLED ROW IS FINAL. A turn asked to run a child whose row already carries a settlement does not run: it
+  -- answers what the row says, so a duplicate or a late dispatch cannot spend a model turn or overwrite a result
+  -- the parent may already have collected.
+  if row and cs_ok and cs.SETTLED[tostring(row.state or '')] then
+    local view = cs.view(row, true)
+    view.not_run = true
+    view.note = "this child's session row already carries a settlement, so the turn did not run; read the result"
+    return json.encode(view)
+  end
+  -- THE TURN'S OWN CLAIM ON ITS ROW: running, leased by THIS process image, which is the same fact the runtime
+  -- writes when it leases a child. The runtime usually leased the row first, so this is a no-op there; what it
+  -- buys is that the row says who runs the turn even when the thing that runs it is not the runtime that
+  -- admitted it - and that a dispatcher which only knows the child id can take the row and run.
+  if row_id then
+    local claimed_ok, claimed_row, claimed = pcall(cs.claim, row_id)
+    if not claimed_ok then
+      pcall(host.log, 'child turn could not claim its session row: ' .. tostring(claimed_row))
+    elseif claimed ~= true then
+      -- Settled in the instant since the read above: the row is final, so this turn must not run.
+      local view = cs.view(claimed_row or row, true)
+      view.not_run = true
+      view.note = "the child's session row was settled before this turn could claim it; the turn did not run"
+      return json.encode(view)
+    end
+  end
   -- Every outcome carries what served the run and what it cost, a failure
   -- included: a child that spent its budget and then died is exactly the run a
   -- caller has to account for.
   local function report(state, body)
     body.state = state
     body.accounting = run_accounting(receipt.session_id)
+    -- THE TURN SETTLES ITS OWN ROW (step 5). Same terminal write the runtime makes when its runner returns, with
+    -- the same compare-and-set (`child_state.settle`), so the row is settled before the runtime's own write and
+    -- the runtime finds nothing to do: whichever writes first wins and the two cannot disagree. A PAUSE is not a
+    -- settlement - a paused child stays live for the node to give back (the runtime writes `paused`).
+    if row_id and state ~= 'paused' then
+      local label = state
+      if state ~= 'completed' then
+        -- A cancel request wins the terminal label, exactly as the runtime decides it: a child cancelled while it
+        -- was failing must not be reported as the provider's failure, which would blame it for the caller's call.
+        -- MEASURED on a real child whose budget lock expired (step 5): `self` answers `cancelled` for a DEADLINE
+        -- too (`cancelled = cancel_requested or deadline_exceeded`), so reading that field alone wrote `cancelled`
+        -- on the row where the runtime settled `failed` - two processes, two answers about one run. The field the
+        -- runtime itself settles by is `cancel_requested` (subagents.rs, settle_view), so that is the one read.
+        local self_ok, raw_self = pcall(host.subagent, 'self', '{}')
+        local self_state = self_ok and json.decode(raw_self) or nil
+        if type(self_state) == 'table' and self_state.cancel_requested == true then label = 'cancelled' end
+      end
+      local settled_ok, settled = pcall(cs.settle, row_id, label, body.result, body.error)
+      if settled_ok and settled then
+        body.settled_by = 'child_turn'
+      else
+        pcall(host.log, 'child turn could not settle its session row: '
+          .. tostring(settled_ok and 'the row was already settled' or settled))
+      end
+    end
     return json.encode(body)
   end
   local limits = receipt.limits or {}
