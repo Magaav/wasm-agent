@@ -62803,6 +62803,117 @@
         "whatsapp-go-retired"
       ],
       "note": "one factory-shell file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
+    },
+    {
+      "id": "pipeline-lib-prove-budget",
+      "kind": "shell",
+      "paths": [
+        "scripts/lib/prove-budget.mjs"
+      ],
+      "checks": [
+        "prove-budget",
+        "landing-queue-prove"
+      ],
+      "note": "the prove slots and each prove row jobs, one arithmetic: slots about a third of the cores, jobs = cores / the proves running, both capped at 8 (WA_PROVE_SLOTS, WA_FAST_JOBS honoured below the ceiling)"
+    },
+    {
+      "id": "test-prove-budget",
+      "kind": "test",
+      "paths": [
+        "scripts/test-prove-budget.mjs"
+      ],
+      "checks": [],
+      "note": "the prove budget row: slots and per-prove row jobs as one arithmetic (scripts/lib/prove-budget.mjs)"
+    },
+    {
+      "id": "lua-core-child-state",
+      "kind": "lua",
+      "paths": [
+        "lua/core/child_state.lua"
+      ],
+      "checks": [],
+      "note": "a child session state reader (landed 11/12 without a map entry: the map refused it, this assigns it)"
+    },
+    {
+      "id": "pipeline-engine-deploy",
+      "kind": "shell",
+      "paths": [
+        "scripts/engine-deploy.sh"
+      ],
+      "checks": [],
+      "note": "the engine deploy step (landed 10/12 unassigned)"
+    },
+    {
+      "id": "pipeline-engine-release",
+      "kind": "shell",
+      "paths": [
+        "scripts/engine-release.sh"
+      ],
+      "checks": [],
+      "note": "the engine release step (landed 10/12 unassigned)"
+    },
+    {
+      "id": "pipeline-precheck-rows",
+      "kind": "data",
+      "paths": [
+        "scripts/precheck-rows.txt"
+      ],
+      "checks": [],
+      "note": "the precheck list (landed 10/12 unassigned): cheap consistency rows a landing runs first"
+    },
+    {
+      "id": "pipeline-precheck",
+      "kind": "shell",
+      "paths": [
+        "scripts/precheck.sh"
+      ],
+      "checks": [],
+      "note": "the precheck runner (landed 10/12 unassigned)"
+    },
+    {
+      "id": "test-child-session-state",
+      "kind": "test",
+      "paths": [
+        "scripts/test-child-session-state.lua"
+      ],
+      "checks": [],
+      "note": "row for the child session state (landed 11/12 unassigned)"
+    },
+    {
+      "id": "test-dry-run-no-deploy",
+      "kind": "test",
+      "paths": [
+        "scripts/test-dry-run-no-deploy.lua"
+      ],
+      "checks": [],
+      "note": "row for a dry run that must not deploy (landed unassigned)"
+    },
+    {
+      "id": "test-operation-default-timeout",
+      "kind": "test",
+      "paths": [
+        "scripts/test-operation-default-timeout.lua"
+      ],
+      "checks": [],
+      "note": "row for the operation default timeout (landed unassigned)"
+    },
+    {
+      "id": "test-wave-autoflush-dispatch",
+      "kind": "test",
+      "paths": [
+        "scripts/test-wave-autoflush-dispatch.lua"
+      ],
+      "checks": [],
+      "note": "row for the wave autoflush dispatch line (landed unassigned)"
+    },
+    {
+      "id": "test-worker-direct-tools",
+      "kind": "test",
+      "paths": [
+        "scripts/test-worker-direct-tools.lua"
+      ],
+      "checks": [],
+      "note": "row for a worker direct tool call (landed unassigned)"
     }
   ]
 }
