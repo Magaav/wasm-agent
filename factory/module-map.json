@@ -63032,6 +63032,20 @@
       ],
       "checks": [],
       "note": "row for spawn locks (landed 11/12 unassigned: the map refused it)"
+    },
+    {
+      "id": "pipeline-lib-second-opinion",
+      "kind": "pipeline",
+      "paths": [
+        "scripts/lib/second-opinion.sh"
+      ]
+    },
+    {
+      "id": "pipeline-test-second-opinion",
+      "kind": "test",
+      "paths": [
+        "scripts/test-second-opinion.sh"
+      ]
     }
   ]
 }
