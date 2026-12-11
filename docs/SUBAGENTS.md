@@ -16,7 +16,7 @@ file specifies the local implementation.
 | Concern | Owner | Where |
 | --- | --- | --- |
 | OS thread, capacity, cancellation flag, deadline, durable record, `await` | Rust | `rust/wa-capabilities/src/subagents.rs` |
-| Profile, tool allow-list, prompt, budgets, ownership derivation, child loop | Lua | `lua/core/subagents.lua`, `lua/core/agent.lua` |
+| Profile, tool allow-list, prompt, budgets, ownership derivation, child loop | Lua | `lua/core/subagent.lua` (the one entry point), `lua/core/subagents.lua`, `lua/core/agent.lua` |
 | Lease on the provider call | Rust (deadline) + Lua (between steps) | `host.http*` reads the thread-local task context |
 
 Rust never decides what a child may do; Lua never owns a thread or a record. A
@@ -38,13 +38,45 @@ host.subagent(action, args_json) -> JSON
   resolve  -> the child an idempotency key already owns, without a second run
 ```
 
-The Lua facade is one entrypoint used by every caller:
+### ONE ENTRY POINT: `lua/core/subagent.lua`
+
+Everything about a child is reached through **one surface**, `lua/core/subagent.lua`. Other modules call it;
+none of them keeps its own copy of a child's state, dofiles the implementation, or calls `host.subagent`:
 
 ```
-wa_subagents(body, auth_session) -> JSON     -- HTTP control (`POST /subagents`)
-subagents.control(args, ctx)                  -- the `subagent` tool and jobs
-wa_subagent_run(receipt_json) -> JSON         -- the child entrypoint (never model-callable)
+spawn/start      subagent.spawn(args, ctx)   subagent.start(args, ctx)   subagent.control(args, ctx)
+collect          subagent.status / .await / .result / .list / .lookup_session / .events / .profiles / .capacity
+cancel, resume   subagent.cancel(id, ctx)    subagent.resume(args, ctx)  subagent.message / .steer
+completion       subagent.watch(id, ctx)     subagent.completion(id, owner)
+row              subagent.row / .row_by_session / .view / .reap / .reap_expired / .live_children / .in_tree
+                 subagent.result_of / .claim_delivery                     (the ONE delivery compare-and-set)
+row writes       subagent.claim / .renew_lease / .settle / .set_spec / .spec / .backfill
+policy           subagent.narrow / .preset / .holds / .locked / .resolve_profile / .selection / .settlement
+                 subagent.RETRYABLE_ADMISSION / .LOCK_KINDS / .LOCK_ORDER
+runtime seam     subagent.runtime(action, args)   -- the runtime's own record, unmerged and unclaimed
+                 subagent.self_state()            -- the child's own cancel/deadline view
+slots, tick      subagent.slot_guard / .slot_release / .orchestrator_tick / .record_tick / .selfloop_tick_state
 ```
+
+The three globals the runtime calls by name on a fresh interpreter come from that file too, because loading
+the implementation is what publishes them: `wa_subagents(body, session)` (HTTP control, `POST /subagents`),
+`wa_subagent_run(receipt_json)` (the child entrypoint, never model-callable) and `wa_orchestrator_tick()`
+(the node's placement tick). `rust/wa-host/src/main.rs` boots `lua/core/subagent.lua` - not the
+implementation - for every interpreter it builds.
+
+The capability is three files plus the runtime behind `host.subagent`: `lua/core/subagent.lua` (the door),
+`lua/core/subagents.lua` (the policy and the verbs), `lua/core/child_state.lua` (the lifecycle on the
+child's session row), `rust/wa-capabilities/src/subagents.rs` and `subagents/session_row.rs`. The door's own
+header says what it deliberately does **not** own: deploy/install/restart, Sentinel and `/update`, and the
+landing decision (`may_land` is reported, `integrate` decides). None of those is a lock any session, parent
+or child, can grant.
+
+**The gate**: `scripts/test-subagent-single-module.lua` fails when a file outside the module names the
+implementation or the row store, calls `host.subagent`, reaches the implementation's internal names, or has
+an interpreter loader boot the implementation by path. It reads the tree itself (`git ls-files`), so a new
+file is covered the day it is added, and it strips comments first (a comment that names the implementation is
+documentation, not a call). Test rows under `scripts/` are out of scope on purpose: they drive the
+implementation directly, which is how its verbs are pinned.
 
 `ctx` is built by the server. **No owner, depth or allowed-tool list is read from
 a request body.** The HTTP facade resolves the user from the authenticated session

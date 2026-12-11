@@ -57,6 +57,16 @@ local function hook_messages(self, verdict)
   end
 end
 
+-- THE SUBAGENT CAPABILITY'S ONE ENTRY POINT (lua/core/subagent.lua). Loaded at FIRST USE, never while this
+-- file loads: the implementation of the capability loads this module too, so a load-time cycle would never
+-- end. A module that can hold a child's id or read its row is a CALLER of the capability, not a second copy
+-- of it.
+local subagent_module
+local function subagent()
+  subagent_module = subagent_module or dofile('lua/core/subagent.lua')
+  return subagent_module
+end
+
 -- Tool-argument text that does not parse. Measured on a DeepSeek session: 6 of 114 calls lost
 -- only their last `}`. The one repair is json_contract.close_truncated (append the closers still
 -- open, nothing else), and it is used only when the completed object validates against the
@@ -2795,9 +2805,9 @@ function M:run_body(text, images)
   end
   local function child_status()
     if not child_limits then return nil end
-    local ok, raw = pcall(host.subagent, "self", "{}")
-    if not ok then return nil end
-    local state = json.decode(raw)
+    -- THE CHILD'S OWN VIEW, asked of the capability's one door (lua/core/subagent.lua, M.self_state): this
+    -- loop drives a child, it does not own what a child is, and it never reads the runtime seam directly.
+    local state = subagent().self_state()
     return type(state) == "table" and state or nil
   end
 
@@ -3020,13 +3030,10 @@ function M:run_body(text, images)
     if round > 1 then
       -- THE CHILD'S LEASE (subagent redesign phase 1): a running child renews `lease_until` on its session row at
       -- each step boundary - not on every tool call - so any process can tell a live child from one whose host
-      -- died (lua/core/child_state.lua). A failed renewal never stops the run; the lease only ages.
+      -- died. The renewal is the capability's own write, asked of its one door (lua/core/subagent.lua,
+      -- M.renew_lease); a failed renewal never stops the run, the lease only ages.
       if self.subagent then
-        if self.child_state == nil then
-          local loaded, module = pcall(dofile, "lua/core/child_state.lua")
-          self.child_state = loaded and module or false
-        end
-        if self.child_state then pcall(self.child_state.renew, self.session_id) end
+        pcall(function() return subagent().renew_lease(self.session_id) end)
       end
       local pause = deploy_pause.at_boundary(self, text)
       if pause then

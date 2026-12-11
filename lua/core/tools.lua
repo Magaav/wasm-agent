@@ -2579,14 +2579,14 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
         note='Only the entries the filter names are listed; capabilities() with no arguments is the whole catalogue.'},
       note='Permitted catalogue, not an execution guarantee. Inspect workspace status before invocation; native permissions, arguments, profile and effect checks remain authoritative.'}
   elseif name == "spawn" then
-    -- spawn(prompt, locks): one facade, one policy (lua/core/subagents.lua). The mode is still permission to
+    -- spawn(prompt, locks): one facade, one policy (lua/core/subagent.lua, the one entry point). The mode is permission to
     -- spawn - asked with the same action `start` asks with, so a node that refuses a start refuses a spawn
     -- for the same named reason - and it is not a routing gate (Phase 6).
     local denied = spawn_permission(ctx, { action = 'start' })
     if denied then return denied end
     local request = { action = 'start' }
     for key, value in pairs(args) do request[key] = value end
-    return dofile("lua/core/subagents.lua").control(request, ctx)
+    return dofile("lua/core/subagent.lua").control(request, ctx)
   elseif name == "subagent" then
     -- One Lua facade for the model and for the HTTP control route; the owner is
     -- derived from `ctx` (server side), never from the arguments the model sent.
@@ -2594,7 +2594,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     -- HTTP, jobs, placement and peers reach subagents.control directly and are not asked here.
     local denied=spawn_permission(ctx, args)
     if denied then return denied end
-    local result=dofile("lua/core/subagents.lua").control(args, ctx)
+    local result=dofile("lua/core/subagent.lua").control(args, ctx)
     if args.action=='list' and type(result.subagents)=='table' then
       local source=result.subagents
       local offset=math.max(0,math.floor(tonumber(args.offset) or 0))
