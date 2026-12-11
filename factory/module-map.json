@@ -62914,6 +62914,15 @@
       ],
       "checks": [],
       "note": "row for a worker direct tool call (landed unassigned)"
+    },
+    {
+      "id": "test-spawn-locks",
+      "kind": "test",
+      "paths": [
+        "scripts/test-spawn-locks.lua"
+      ],
+      "checks": [],
+      "note": "row for spawn locks (landed 11/12 unassigned: the map refused it)"
     }
   ]
 }
