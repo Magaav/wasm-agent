@@ -3033,9 +3033,6 @@
       ],
       "wit": [
         "wit/vision/"
-      ],
-      "tests": [
-        "fixtures/vision/proof/**"
       ]
     },
     {
