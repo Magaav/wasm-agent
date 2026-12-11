@@ -43,12 +43,15 @@ export function buildResult({results = '', env = '', summary = '', skips = ''} =
   for (const [key, value] of rows(env)) if (key) environment[key.replace(/:$/, '')] = value ?? '';
   const totals = {};
   for (const [key, value] of rows(summary)) if (key) totals[key.replace(/:$/, '')] = value ?? '';
-  const checks = rows(results).map(([status, section, name, exit, ms, machine, firstError] = []) => ({
+  const checks = rows(results).map(([status, section, name, exit, ms, machine, firstError, startedMs] = []) => ({
     name: name ?? '',
     section: section || 'checks',
     status: status === 'pass' || status === 'skip' ? status : 'fail',
     exit: exit === undefined || exit === '' ? null : Number(exit),
     ms: ms === undefined || ms === '' ? null : Number(ms),
+    // When the row STARTED, so a run's rows can be ordered by time: "what did the run spend after the first red" is a
+    // question the record could not answer while it carried only durations (plan section 21).
+    started_ms: startedMs === undefined || startedMs === '' ? null : Number(startedMs),
     // A row the machine could not run: named, never silently a failure of the tree.
     environment: machine === '1',
     first_error: firstError || '',
