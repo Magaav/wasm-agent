@@ -45,11 +45,11 @@ changed the environment and guideline text.
 
 Toggling does not touch the prefix. The mode's instructions stay frozen, so the mode change is
 delivered as a note that says the mode is now on (or off) and what that means for this turn. On: the
-`subagent` and `route_task` **definitions travel in the note** and are pinned into the session's
-envelope loadout, exactly as a `tool_search` hit would pin them (`envelope.pin`), so
-`tool_call(name="route_task", …)` and `tool_call(name="subagent", …)` work without a search and still
-re-check authority at dispatch. A session that *starts* in orchestration mode declares both up front,
-as before.
+`subagent` **definition travels in the note** and is pinned into the session's envelope loadout,
+exactly as a `tool_search` hit would pin it (`envelope.pin`), so `tool_call(name="subagent", …)` works
+without a search and still re-checks authority at dispatch. A session that *starts* in orchestration
+mode declares it up front. (`route_task` was pinned too until Phase 6; it is optional now and is
+never declared or pinned.)
 
 Toggling off again returns the request to the exact frozen bytes (the mode-off build is the one the
 session froze), so it does not report a changed prefix - it still owes a note, because the last note

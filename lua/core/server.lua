@@ -423,6 +423,24 @@ function wa_served_control(text, session, thread)
   return nil
 end
 
+-- THE NODE'S ORCHESTRATION DEFAULT REACHES A SERVED TURN TOO (Phase 6, orchestration = permission only).
+-- `wa chat` and `/new` write the node's default into the session they create (lua/core/chat.lua,
+-- lua/core/commands.lua -> orchestration_mode.apply_default); the served `/chat` door had no such step, so a
+-- conversation opened in the UI on a node whose default is ON started OFF. That was invisible while the mode
+-- only gated routes; since Phase 6 the mode IS the permission to start a child, so the operator's own window
+-- could not start one at all. `apply_default` fills a session with NO setting and never flips one that has it,
+-- so an operator's explicit choice - on or off - is kept, and a role whose scripts cannot reach `subagent`
+-- (a guest) is left off exactly as the other front doors leave it.
+local function apply_orchestration_default(bot, session)
+  if not bot or type(bot.session_id) ~= 'string' or bot.session_id == '' then return end
+  local user = users.current(session)
+  local role = effective_role(user)
+  pcall(function()
+    dofile('lua/core/orchestration_mode.lua').apply_default(bot.session_id,
+      { role = role, user_id = user and user.id or nil })
+  end)
+end
+
 function wa_reply(text, session, node)
   local prompt, images, problem, thread, resume_seq, operator = parse_run_body(text)
   if problem then return json.encode({ error = redact.text(problem) }) end
@@ -442,6 +460,7 @@ function wa_reply(text, session, node)
   end
   local bot, refusal = agent_for(session, node, thread)
   if not bot then return json.encode({ error = refusal }) end
+  apply_orchestration_default(bot, session)
   -- A PERSON'S TURN IS NOT REFUSED FOR A WAITING DEPLOY (22/11, `deploy_waiting`): the client said so in its
   -- body (`operator = true`, the window sends it), so this run is exempt from the admission gate and is not
   -- paused by a request that is only waiting (lua/core/agent.lua, lua/core/deploy_pause.lua). Set on the agent
@@ -483,6 +502,7 @@ function wa_reply_stream(text, session, node)
     emit({ type = "error", error = refusal })
     return ""
   end
+  apply_orchestration_default(bot, session)
   -- The same per-run marker as `wa_reply`: a person's own turn is exempt, an automatic one is not.
   bot.operator_present = operator == true or nil
   local allowed, reason = resume_guard(bot.session_id, resume_seq)

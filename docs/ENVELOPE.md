@@ -30,7 +30,7 @@ time (neither a complete provider request), see
 
 <!-- generated:bootstrap-tools (scripts/sync-prompt-docs.lua) -->
 New operator sessions declare 13 tools from the start (`lean`, the default): `bash`, `edit`, `read`, `recall`, `remember`, `session_worktree`, `skill`, `time`, `tool_call`, `tool_search`, `web_read`, `web_search`, `write`.
-`codemode` is also declared when code mode is admitted for the run. Orchestration mode adds `route_task`, `subagent`.
+`codemode` is also declared when code mode is admitted for the run. Orchestration mode adds `subagent`.
 `WASM_AGENT_BOOTSTRAP_MODE=classic` adds `capabilities`, `tool_result` (15 in all).
 Every other permitted tool is called on demand with `tool_call`; the system prompt lists it with its cue.
 <!-- /generated -->
@@ -71,7 +71,7 @@ Built-in tools not declared at bootstrap, as the progressive prompt lists them (
 - `search_messages`: Search your own past sessions for text
 - `resume_session`: Fold a past session into this one as context
 - `tool_result`: Read an exact byte range of a truncated tool result
-- `route_task`: Record whether this turn is done here or delegated (orchestration mode)
+- `route_task`: Optional telemetry note: how this turn was handled (orchestration mode)
 - `forget`: Delete a stored fact by id
 - `operation`: Run or collect a supervised long command
 - `ls`: List a directory
@@ -147,7 +147,7 @@ runs on the client too, while `bash` runs on this node.
 | `search_messages` | `query` `after?` `before?` `byte_limit?` `group_by?` `limit?` `match?` `node?` `offset?` `roles?` `scope?` `session_id?` `sort?` `tool_name?` `view?` | Search your own past sessions for text |
 | `resume_session` | `session_id` `limit?` | Fold a past session into this one as context |
 | `tool_result` | `sha256` `limit?` `offset?` | Read an exact byte range of a truncated tool result |
-| `route_task` | `route` `task` `reason?` | Record whether this turn is done here or delegated (orchestration mode) |
+| `route_task` | `route` `task` `reason?` | Optional telemetry note: how this turn was handled (orchestration mode) |
 | `forget` | `id` | Delete a stored fact by id |
 | `bash` | `command` `cwd?` `stdin?` `timeout_seconds?` | Run a shell command on this machine |
 | `operation` | `action` `command?` `cwd?` `id?` `limit?` `offset?` `scope?` `stdin?` `stream?` `timeout_seconds?` `wait_for?` `wait_ms?` | Run or collect a supervised long command |

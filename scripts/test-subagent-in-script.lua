@@ -44,6 +44,10 @@ local tool_policy=dofile('lua/core/tool_policy.lua')
 local function session(title)
  local sid=memory.start_session('',title,{user_id='master'})
  local ctx={session_id=sid,user_id='master',role='master'}
+ -- Phase 6: the model's subagent start is permitted by orchestration mode only, so each judge's session
+ -- turns it on (the mode-off refusal is test-orchestration-mode.lua's row).
+ local on=dofile('lua/core/orchestration_mode.lua').control({mode_action='set',enabled=true,revision=0},ctx)
+ assert(on.ok,'orchestration on for the judge session: '..json.encode(on))
  policy.pin(memory,'master',ctx)
  return sid,ctx
 end

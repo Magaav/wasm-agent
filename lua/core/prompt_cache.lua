@@ -358,18 +358,16 @@ local function compose(report,frozen,opts)
       and 'The execution instructions above already describe the mode as on.'
       or ('The execution instructions above still describe the mode as off, because they are frozen '
         ..'for this session; the mode is on.'))
-    ..' Before any effectful call (write, edit, bash, operation, session_worktree) record your '
-    ..'decision with route_task route="direct" for a quick answer or a short read-only inspection you '
-    ..'will do here, or route_task route="delegate" for a concrete implementation, followed by the '
-    ..'child (subagent action="start", profile="orchestration-worker", title, prompt, context). Both '
-    ..'tools are callable through tool_call now and their definitions are pinned below.')
+    ..' You may now use subagent (action="start", profile="orchestration-worker", title, prompt, '
+    ..'context); it is callable through tool_call now and its definition is pinned below. No routing '
+    ..'decision is required: every other call runs directly as before.')
   else
    add('Orchestration mode is now OFF for this conversation. '
     ..(report.orchestration_frozen
       and 'The execution instructions above still describe the mode as on; they no longer apply.'
       or 'The execution instructions above already describe the mode as off; any earlier note saying '
         ..'it was on no longer applies.')
-    ..' Effectful calls run directly, with no route_task and no new child. A child that is already '
+    ..' subagent start is now refused (subagent_not_allowed); every other call runs directly. A child that is already '
     ..'running keeps running: collect it with subagent action="status" or "await".')
   end
  end

@@ -1,4 +1,5 @@
--- Real coordinator inference across the three orchestration routes; private Git, fake provider.
+-- Real coordinator inference under orchestration = permission only (Phase 6); private Git, fake provider.
+-- Driven by test-orchestration-routing.cjs (it sets WA_ROUTING_SOURCE/OUT/RELEASE); not a standalone row.
 local json=dofile('lua/vendor/json.lua');local memory=dofile('lua/core/memory.lua');memory.setup()
 local mode=dofile('lua/core/orchestration_mode.lua');local agent=dofile('lua/core/agent.lua');local sub=dofile('lua/core/subagents.lua')
 local source=assert(host.getenv('WA_ROUTING_SOURCE'))
@@ -16,37 +17,33 @@ local answer=bot():run('READ-ONLY QUESTION: which files exist in the fixture?')
 check(answer=='NO-TOOL-ANSWER','question answered directly: '..tostring(answer))
 check(mode.admission(parent_id)==nil,'a question starts no child')
 check(mode.routing(parent_id)==nil,'a question needs no route')
--- Route 2, short direct task: routed direct, done here in one step.
+-- Short direct task: done here with no route at all.
 local short=bot():run('SHORT DIRECT TASK: add the short note to the fixture.')
 check(short=='SHORT-DIRECT-ANSWER','short task done directly: '..tostring(short))
-local routing=mode.routing(parent_id)
-check(routing and routing.route=='direct' and routing.task~='','short task recorded a direct route: '..json.encode(routing))
+check(mode.routing(parent_id)==nil,'short direct work needs no route (Phase 6)')
 check(mode.admission(parent_id)==nil,'short direct work starts no child')
--- Route 3, concrete implementation: refused before the route, refused after route=delegate,
--- admitted child, then the coordinator may act again.
+-- Concrete implementation: the coordinator writes directly (no floor), delegates without route_task, and
+-- acts again after the admission.
 local reply=bot():run('go')
 check(reply=='COORDINATOR-READY-REPORT','coordinator reasons with prior context, not a raw go dispatch: '..tostring(reply))
 local rows=memory.session_messages(parent_id,{all=true})
-local receipt,raw_go,pre_route_refusal,delegate_refusal,delegate_route,post_admission_write=false,false,false,false,false,false
+local receipt,raw_go,direct_before_child,routed,post_admission_write=false,false,false,false,false
 for _,row in ipairs(rows)do
   if row.role=='user' and row.content=='go' then raw_go=true end
   if row.role=='tool' then
     local value=json.decode(row.content or '') or {}
+    check(value.error~='orchestration_route_required' and value.error~='orchestration_delegate_required','no call is refused for a route')
     if row.tool_name=='subagent' and value.subagent_id then receipt=value end
-    if row.tool_name=='write' and value.error=='orchestration_route_required' then
-      check(value.effect=='none','pre-route refusal carries no effect');pre_route_refusal=true
+    if row.tool_name=='route_task' then routed=true end
+    if row.tool_name=='write' and (value.applied==true or value.ok==true) then
+      if receipt then post_admission_write=true else direct_before_child=true end
     end
-    if row.tool_name=='write' and value.error=='orchestration_delegate_required' then
-      check(value.handoff and value.handoff.tool=='subagent','delegate refusal names the handoff');delegate_refusal=true
-    end
-    if row.tool_name=='route_task' and value.ok and value.route=='delegate' then delegate_route=true end
-    if row.tool_name=='write' and (value.applied==true or value.ok==true) then post_admission_write=true end
   end
 end
 check(raw_go and receipt,'raw request and coordinator native-tool receipt retained')
-check(pre_route_refusal and delegate_refusal,'the coordinator was refused before its route and after route=delegate')
-check(delegate_route,'the coordinator recorded the delegate route itself')
-check(post_admission_write,'the admitted child lifts the coordinator floor for the turn')
+check(direct_before_child,'the coordinator wrote directly in mode-on before any child')
+check(not routed and mode.routing(parent_id)==nil,'no route_task was needed to delegate')
+check(post_admission_write,'the coordinator acts after the admission')
 local started=json.decode(host.subagent('status',json.encode({id=receipt.subagent_id,owner_user='master'})))
 check(not started.settled,'worker held while the coordinator is already free')
 check(sub.control({action='steer',id=receipt.subagent_id,text='must not interrupt',idempotency_key='blocked'},ctx).error=='worker_followup_requires_report','mid-task steering denied')

@@ -9,8 +9,7 @@ limit of 1 running subagent per session (08/12); a new top-level `wa chat`
 session (and `/new`) takes the default as its own setting, while a resumed thread,
 a child, a peer's call or a session an internal caller starts keeps what it had.
 The limit is shared by a start inside a code-mode script and a direct start
-(`lua/core/tool_policy.lua`). Turning the mode on for a session that cannot reach
-`subagent` is refused by name (`orchestration_needs_subagent`). The command
+(`lua/core/tool_policy.lua`). The command
 menu shows the last authoritative on/off state; unavailable state is unknown,
 never guessed off. Mode changes are deterministic, owner-checked and revisioned.
 Mode is not placement policy: no fleet policy, scheduler ceiling or job is enabled.
@@ -20,53 +19,37 @@ not the disabled historical wave factory; workspace binding/dirty-source/owner c
 remain. There is no new cumulative task-time/token cap; provider/operation safety
 bounds and the existing native concurrency/queue ceiling remain.
 
-On: the coordinator first assesses the request with its ordinary conversation
-context and routes the turn before it changes anything. Three routes, decided by the
-coordinator - not by a router and not by the harness:
+**The mode is permission only (Phase 6, operator decision).** One rule: mode on = the model of a
+master session may use `subagent`; mode off = a `subagent` start from the model is refused by name
+(`subagent_not_allowed`: "subagent: not allowed - this session is <master|guest|child|remote> with
+orchestration off; subagents are allowed in master sessions with /orchestration on",
+`orchestration_mode.subagent_permission`, checked in the model tool's dispatch). There is no routing
+requirement and no floor: `write`, `edit`, `bash`, `operation`, `integrate` and every other call run
+directly whether the mode is on or off. Only the model's tool is asked: a job delivery, the HTTP
+control route, orchestrator placement and a peer's call reach `subagents.control` directly and keep
+their own rules; a child still cannot spawn (`subagent_recursion_forbidden`).
 
-- a quick conversational exchange is answered here directly, with no child;
-- a read-only inspection or a short one-step task is done here, after
-  `route_task` records route="direct" with the task in the coordinator's own words;
-- a concrete implementation or multi-step change is routed "delegate" and handed to
-  the native subagent facade with its resolved goal, relevant context, acceptance
-  criteria and requested model/reasoning.
+On, the coordinator decides itself what to do here and what to hand to a child: a question, a
+read-only inspection or short work is done directly; a concrete implementation or multi-step change
+may go to `subagent` action="start" with profile `orchestration-worker`, its resolved goal, relevant
+context, acceptance criteria and requested model/reasoning. A short continuation such as "go" is
+resolved against the pending task, or clarified if genuinely ambiguous. Nothing here starts a child:
+the child is authored by the coordinator. The exact original user row and the coordinator's
+tool/receipt remain in the parent ledger; the child receives only the authored bounded handoff, not
+automatic parent-history or memory injection. In this mode `subagent` is declared in the
+coordinator's own tool list from the start (no `tool_search` discovery); with the mode off it is not
+declared, and a call anyway gets the named refusal. A child never has it.
 
-A short continuation such as “go” is resolved against the pending task, or clarified
-if genuinely ambiguous. No pre-inference router may turn the raw continuation into a
-fresh child task, and nothing here starts a child: the route is a decision and the
-child is authored by the coordinator. Blind delegation is a failure, not the goal, and
-a concrete implementation routed "direct" is a misroute rather than a shortcut. The
-exact original user row and the coordinator's tool/receipt remain in the parent ledger;
-the child receives only the authored bounded handoff, not automatic parent-history or
-memory injection. In this mode `subagent` and `route_task` are declared in the
-coordinator's own tool list from the start (no `tool_search` discovery); a child has
-neither.
-
-Mode also has a hard floor, checked in the tool dispatch path rather than in the
-prompt. A direct effect that is the work itself - `write`/`edit` and their batch
-forms, a mutating `bash`/`shell` command, `operation` start, `spell_run`, a worktree
-change, `integrate` - is refused with `orchestration_route_required` until the turn
-has a recorded route, and with `orchestration_delegate_required` after route="delegate"
-until the child is admitted. Both refusals carry no effect and name the required
-next step (the route, or the `subagent` `start` handoff with the `orchestration-worker`
-profile, bounded prompt and context). Read-only assessment stays allowed and needs no
-route: reads, search, graph, diagnosis and a shell command the mode classifies as
-read-only are not effects. The floor reads the mode state, the route record and the
-admission record only - never the user's text - so it is not a router and never
-creates a child. A route or an admission lifts the floor for that turn (the run id and
-the newest user row both identify it, so a steering note or a resumed run does not
-revoke it); a new user turn requires a new decision. The route is recorded durably and
-emitted as an `orchestration_route` telemetry event, so a misroute can be audited.
-Direct mode is unchanged: with the mode off the floor does not apply at all.
+`route_task` is optional: it is no longer declared and gates nothing. It still dispatches and records
+a route (`orchestration_route` telemetry) for one release, for callers that already use it.
 
 Turning the mode on or off mid-conversation does not rewrite the system prompt or the declared tool
 list: a session's prompt prefix is frozen at its first turn so the provider cache keeps hitting
 ([PROMPT-CACHE.md](PROMPT-CACHE.md)). The toggle is delivered as one appended `[session update]`
 user-role note that states the new mode and what it means for the turn; in a session that started
-with the mode off, `subagent` and `route_task` become callable through `tool_call` with their exact
-definitions pinned into the loadout, the same way a `tool_search` hit pins them. A session that
-starts in the mode declares both from the start. The floor, the CAS/revision rules and every
-refusal below are unchanged.
+with the mode off, `subagent` becomes callable through `tool_call` with its exact definition pinned
+into the loadout, the same way a `tool_search` hit pins it. A session that starts in the mode
+declares it from the start. The CAS/revision rules and every refusal below are unchanged.
 
 The reserved `orchestration-worker` profile cannot be overridden or used from a
 mode-off/foreign/guest/remote context. After admission the parent returns without
@@ -103,20 +86,15 @@ self-review never becomes independent review. See [EXECUTION.md](EXECUTION.md),
 and [SENTINEL.md](SENTINEL.md) for the existing ownership and effect boundaries.
 
 Focused proof: `test-orchestration-mode.lua` tests defaults, owner/guest/child/CAS
-and corrupt-state refusal, and the routing floor itself - the three routes (a question
-answered with reads and no child, a short direct task after route="direct", a concrete
-implementation refused after route="delegate" and handed on), a direct `write` and a
-mutating `bash` refused with `orchestration_route_required` before any route, `read` and
-read-only shell commands never refused (a quote-aware reader: `cd`, `sed -n` printing, `find` without an acting predicate, `nl` and `git [--no-pager] <read subcommand>` in the working directory are reads; an in-place `sed`, `find -exec/-delete/-fprint*`, a redirect other than to /dev/null, a pipe into a writer, a program-running flag (`rg --pre/-z`, `sort --compress-program`, `file -C/-z`, `date -s`, `git -O/--ext-diff/--output`), `git -C` or `git` after a `cd` (a repository's own config can run programs, so only the working-directory repository is trusted) and any environment prefix other than `LC_*`/`LANG`/`LANGUAGE`/`TZ`/`NO_COLOR`/`TERM`/`COLUMNS`/`LINES` are effects - a table of rows in the test), the floor lifted by a recorded route or an
-admission, a new user row re-arming it, a child's own dispatch never refused, `subagent`
-and `route_task` declared from the start in mode-on and absent without it, and direct
-mode unchanged; `test-orchestration-routing.cjs <built-wa> <evidence>`
+and corrupt-state refusal, that no effect is gated by the mode (a direct `write`, `edit`, mutating
+`bash`, `operation` start and `integrate` are never refused for a missing route, on or off), the
+mode-off `subagent_not_allowed` refusal naming the session type, that jobs/HTTP/placement/peer
+origins are not asked, `subagent` declared from the start in mode-on and absent without it,
+`route_task` never declared, and the quote-aware read-only shell classifier (`read_only_command`,
+still used by code mode) as a table of rows; `test-orchestration-routing.cjs <built-wa> <evidence>`
 uses actual native worker execution, a local mock provider and private linked Git/
-bare remote to prove contextual coordinator inference across all three routes, that the
-coordinator's first `write` is refused before it routes, that route="delegate" then
-refuses the same `write` until the child exists,
-that the same `write` succeeds after the receipt, that a raw “go” stays in the original ledger, and that the child receives a resolved
-task. The coordinator returns while held child work continues independently. `test-worker-integrate.cjs` checks real remote
+bare remote to prove the coordinator writes directly in mode-on with no route, that a raw "go"
+stays in the original ledger, and that the child receives a resolved task. `test-worker-integrate.cjs` checks real remote
 readback/clean trees; `test-worker-integrate-refusals.lua` proves no-effect dirty/
 conflict refusal and held unknown post-merge push, without replay. Native shell
 marker and `test-child-supervisor.cjs` exercise child supervisor denial before

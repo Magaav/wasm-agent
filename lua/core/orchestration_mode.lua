@@ -1,13 +1,11 @@
--- Conversation-owned delegation preference, not an automatic task router.
--- The coordinator assesses full conversation context before requesting any child.
+-- Conversation-owned delegation permission, not a router and not a gate on the coordinator's own work.
 --
--- The mode is permission plus one recorded decision. A turn is routed by the coordinator -
--- "direct" for a quick answer, a read-only inspection or a short one-step task it does here,
--- "delegate" for a concrete implementation or multi-step change it hands to a child - and an
--- effectful direct call is refused until that route exists. The floor reads the mode state,
--- the route record and the admission record only: never the user's text. It is not a router,
--- it starts nothing, and blind delegation is a failure, not the goal: a wrong route is a
--- recorded misroute, not a shortcut.
+-- The mode is permission only (operator decision, Phase 6): mode ON lets the model of a master session
+-- start a child with the subagent tool; mode OFF refuses that start by name (`subagent_not_allowed`,
+-- M.subagent_permission). Nothing else is gated: every other effectful call runs directly whether the
+-- mode is on or off, and no routing decision is required. `route_task` still records a route for
+-- telemetry (M.record_route) for one release, but no call depends on it. The mode never reads the
+-- user's text and starts nothing by itself.
 local json=dofile('lua/vendor/json.lua')
 local memory=dofile('lua/core/memory.lua')
 local users=dofile('lua/core/users.lua')
@@ -118,15 +116,6 @@ function M.control(args,ctx)
     local enabled=args.enabled
     if args.mode_action=='toggle' then enabled=not value.enabled end
     if type(enabled)~='boolean' then return {error='orchestration_enabled_required'} end
-    -- THE DEADLOCK GUARD (08/12): mode-on refuses every effect until a child exists, so a session that cannot
-    -- reach `subagent` would be able to do nothing at all. Refused by name, before the mode is written.
-    if enabled and not value.enabled then
-      local reached,why=M.reaches_subagent(ctx)
-      if not reached then
-        return {error='orchestration_needs_subagent: '..why..' - orchestration would refuse every effect and could start no child',
-          missing='subagent',effect='none',orchestration=value}
-      end
-    end
     value={enabled=enabled,revision=value.revision+1,thread=ctx.session_id}
     memory.meta_set(key(ctx.session_id),json.encode(value))
     return {ok=true,orchestration=value}
@@ -538,57 +527,32 @@ function M.record_route(args,ctx)
       route,{route=route,task_chars=#task,has_reason=reason~=''})
   end)
   return {ok=true,route=route,task=task,reason=reason,started_child=false,effect='none',
-    note=route=='delegate'
-      and 'Routed delegate: start the child (subagent action="start", profile="'..M.PROFILE
-        ..'") with the bounded prompt and the relevant context, then continue from its report. '
-        ..'Direct effects stay refused until that child exists.'
-      or 'Routed direct: a read-only inspection or a short one-step task may be done here. A '
-        ..'concrete implementation or multi-step change belongs in a delegated turn instead.'}
+    note='Route recorded for telemetry only; it gates nothing. Orchestration mode is permission: '
+      ..'with it on you may start a child (subagent action="start", profile="'..M.PROFILE..'").'}
 end
 
-function M.refusal(name,kind)
-  local tool=tostring(name or '')
-  local refusal={effect='none',not_started=true,tool=tool,mode='on',route=kind,
-    required_profile=M.PROFILE,
-    handoff={tool='subagent',arguments={action='start',profile=M.PROFILE,
-      title='<short task-specific heading>',prompt='<the bounded task, authored here>',
-      context='<the relevant context, decisions and acceptance criteria>'}}}
-  if kind=='delegate' then
-    refusal.error='orchestration_delegate_required'
-    refusal.note='This turn is routed delegate, so the coordinator did not run `'..tool
-      ..'` itself. Start the child (subagent action="start", profile="'..M.PROFILE
-      ..'", with the bounded prompt and the context/acceptance criteria) and continue from its '
-      ..'report. If the route was wrong for genuinely short work, record route_task '
-      ..'route="direct" with the reason and do it here; a concrete implementation routed direct '
-      ..'is a misroute, not a shortcut.'
-  else
-    refusal.error='orchestration_route_required'
-    refusal.note='Orchestration mode is on and this turn has no routing decision yet, so `'..tool
-      ..'` was refused before it ran and no child was started. Decide first, in this same '
-      ..'request: route_task route="direct" for a quick answer, a read-only inspection or a short '
-      ..'one-step task you will do here (task in your own words, one-line reason), or route_task '
-      ..'route="delegate" for a concrete implementation or multi-step change, followed by the '
-      ..'child (subagent action="start", profile="'..M.PROFILE..'", bounded prompt and context). '
-      ..'Questions and pure reads need no route at all. Do not re-issue this call unchanged.'
-  end
-  return refusal
-end
-
--- The floor. `nil` means: not mode-on, a child's own call, read-only, a recorded direct route
--- for this turn, or a child already admitted for it.
-function M.guard(name,args,ctx)
+-- Who may start a child from the model's `subagent` tool (tools.lua dispatch). Answers nil when the start
+-- is allowed, else the named refusal. Only the MODEL tool in a main session is asked: jobs, the HTTP
+-- control route, orchestrator placement and a peer's call reach subagents.control directly and keep their
+-- own rules; a child is refused earlier (subagent_recursion_forbidden).
+function M.session_kind(ctx)
   ctx=ctx or {}
-  if ctx.subagent then return nil end
-  if not M.effectful(name,args) then return nil end
-  local sid=ctx.session_id
-  if type(sid)~='string' or sid=='' then return nil end
-  if not M.mode_on(ctx) then return nil end
-  if M.delegated(ctx,sid) then return nil end
-  local routing=M.routing(sid)
-  if routing and not routing.invalid and same_turn(routing,ctx,sid) then
-    if routing.route=='direct' then return nil end
-    return M.refusal(name,'delegate')
-  end
-  return M.refusal(name,'unrouted')
+  if ctx.subagent then return 'child' end
+  if ctx.remote or ctx.peer_call then return 'remote' end
+  if users.is_master(ctx.role) then return 'master' end
+  return 'guest'
+end
+function M.subagent_permission(args,ctx)
+  ctx=ctx or {};args=args or {}
+  if tostring(args.action or 'list')~='start' then return nil end
+  if ctx.placement or ctx.remote or ctx.peer_call then return nil end
+  local kind=M.session_kind(ctx)
+  if kind=='master' and M.mode_on(ctx) then return nil end
+  local state=M.mode_on(ctx) and 'on' or 'off'
+  local message='subagent: not allowed - this session is '..kind..' with orchestration '..state
+    ..'; subagents are allowed in master sessions with /orchestration on'
+  return {error='subagent_not_allowed',effect='none',not_started=true,session=kind,orchestration=state,
+    message=message,note=message,tool='subagent',
+    fix='do the work in this session; only the operator turns /orchestration on, in a master session.'}
 end
 return M

@@ -6763,6 +6763,28 @@ function M.print_precheck_plan(options)
   print("               " .. #names .. " consistency row(s) from " .. M.PRECHECK_LIST .. ": " .. table.concat(names, " "))
 end
 
+-- BUG D: `--no-deploy` skips deploy and canaries in the real round (the step loop above), but the dry run's
+-- plan still printed both as `run`. The dry run applies the same two skips to its preview, with the reasons the
+-- round records, so the plan reads as what would happen. Only the dry run calls this: the real round keeps its
+-- own `skipped: --no-deploy` records.
+M.NO_DEPLOY_SKIPS = {
+  deploy = "--no-deploy: nothing is installed",
+  canaries = "--no-deploy: nothing installed to prove, so this node's canaries would prove the install already running",
+}
+function M.no_deploy_plan(plan, options)
+  if not (options and options.no_deploy) or type(plan) ~= "table" or type(plan.steps) ~= "table" then return plan end
+  for name, why in pairs(M.NO_DEPLOY_SKIPS) do
+    local step = plan.steps[name]
+    if type(step) == "table" and step.action ~= "skip" then
+      local copy = {}
+      for key, value in pairs(step) do copy[key] = value end
+      copy.action, copy.why = "skip", why
+      plan.steps[name] = copy
+    end
+  end
+  return plan
+end
+
 -- `--dry-run`: the plan and every command, and nothing else. No journal, no fetch, no worktree, no push.
 function M.dry_run(run, options)
   local repo = M.repo()
@@ -6781,6 +6803,7 @@ function M.dry_run(run, options)
   -- THE PLAN, before the command list, because it is what decides which of those commands run at all. Built
   -- from this checkout's own refs (a dry run fetches nothing), by the same code the round itself uses.
   local plan, notes = M.plan_preview(options, run)
+  M.no_deploy_plan(plan, options)
   if plan then
     -- The plan names the round's OWN steps: a landing prints the landing's table, never the pipeline's.
     print(M.plan_text({ plan = plan, landing = run.journal.landing, gate_landing = run.journal.gate_landing }))
@@ -6833,6 +6856,7 @@ function M.dry_run(run, options)
   -- not as a list of everything the pipeline can do. A step the plan skips still prints its command, prefixed
   -- `skip`, because "what would this have done" is a question an operator asks before trusting a plan.
   local function action_of(name)
+    if options.no_deploy and M.NO_DEPLOY_SKIPS[name] then return "skip" end
     local steps = plan and plan.steps or nil
     if steps and steps[name] and steps[name].action == "skip" then return "skip" end
     return "run "
