@@ -64,8 +64,17 @@ fn a_tampered_artifact_is_red_and_named() {
     let dir = std::env::temp_dir().join(format!("wa-verify2-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let folder = staged_release(&dir, "outbox", &wasm, true);
-    // Replace the artifact with something that is not a component at all: the modules must go red, and be named.
-    std::fs::write(folder.join("outbox").join(format!("{}.wasm", "a".repeat(64))), b"not a component").unwrap();
+    // Replace THE ARTIFACT with something that is not a component at all: the modules must go red, and be named.
+    // Writing a SECOND file under a made-up name tested nothing: the verifier found the release's own valid artifact
+    // and answered green. That only showed up where a component build had run (WA_COMPONENTS_DIR holds outbox.wasm) -
+    // every ship-check - and never locally, where the test skips. Measured 11/12: this row red on change/engine-kind's
+    // proof while the same test passed alone.
+    let artifact = std::fs::read_dir(folder.join("outbox")).expect("the staged release has a folder")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .find(|path| path.extension().map(|ext| ext == "wasm").unwrap_or(false))
+        .expect("the staged release carries an artifact");
+    std::fs::write(&artifact, b"not a component").unwrap();
     let store = wa_engine::Store::at(dir.join("store"));
     let report = wa_engine::verify::verify(&folder, &root, &map(), &store).unwrap();
     assert_eq!(report.verdict, "red", "bytes that are not the component cannot answer: {:?}", report.modules);
