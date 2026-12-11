@@ -1,0 +1,8 @@
+{
+  "name": "the op table answers with nothing but its own sandbox",
+  "tool": "constants",
+  "arguments": {},
+  "sandbox": {"into": "/downloads", "files": {}},
+  "expect": {"ok": true},
+  "why": "the first promise of a service that talks to a network: the contract it serves can be read with no network and an empty directory. If this needs a socket or a warmed store, every caller's test does too."
+}
