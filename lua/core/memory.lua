@@ -991,6 +991,23 @@ function M.latest_thread(user_id, node_id)
   return rows[1]
 end
 
+-- A SUBAGENT IS A SESSION (subagent redesign phase 1) put a child's lifecycle on its session row (see
+-- `migrate` below): kind, child_id, profile, state, result, error and the lease/delivery columns. That is the
+-- ledger `lua/core/child_state.lua` reads BY ID (`SELECT *`); it is not part of the thread list's row shape. The
+-- list's `state` is the ENGINE view's derived value ('unfinished'/'answered', ...), and it is opt-in
+-- (`opts.states`). Returning the lifecycle columns here silently changed every caller: a row listed without
+-- the flag carried `state = ""` where it used to carry no key at all (scripts/test-recovery.lua), and the
+-- native answer stopped matching the memory component's own projection of the same list
+-- (scripts/test-memory-component.lua parity: the component selects an explicit column list, so only the native
+-- query leaked). So the native list strips them and the lifecycle stays reachable where step 3 needs it: by
+-- session id through child_state.
+local LIFECYCLE_COLUMNS = { "kind", "child_id", "profile", "state", "result", "error", "run_started_at", "settled_at",
+  "lease_until", "last_progress_at", "delivered_at", "delivered_via", "timeout_s", "host_pid", "host_boot" }
+local function thread_row(row)
+  for _, column in ipairs(LIFECYCLE_COLUMNS) do row[column] = nil end
+  return row
+end
+
 -- `opts.states` adds each session's derived state (see "interruptions" below) to
 -- the row: the engine view lists threads, and a thread that died mid-answer must
 -- be distinguishable from a settled one without opening it.
@@ -1052,6 +1069,7 @@ function M.list_sessions(user_id, limit, opts)
   sql = sql .. " ORDER BY s.updated_at DESC LIMIT ?"
   params[#params + 1] = limit
   local rows = query(sql, params)
+  for _, row in ipairs(rows) do thread_row(row) end
   if opts.states then
     for _, row in ipairs(rows) do
       local last = row.last_seq and { role = row.last_role, ok = row.last_ok, phase = row.last_phase,
