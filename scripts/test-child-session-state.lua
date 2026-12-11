@@ -49,7 +49,7 @@ end
 local cols={}
 for _,c in ipairs(q('PRAGMA table_info(sessions)')) do cols[c.name]=c end
 for _,n in ipairs({'kind','child_id','profile','state','result','error','run_started_at','settled_at','lease_until',
-    'last_progress_at','delivered_at','delivered_via','timeout_s','host_pid','host_boot'}) do
+    'last_progress_at','delivered_at','delivered_via','timeout_s','host_pid','host_boot','child_spec'}) do
   check(cols[n]~=nil,'the migration adds sessions.'..n)
 end
 check(cols.kind.dflt_value=="'main'",'kind defaults to main')
@@ -224,6 +224,15 @@ local t0=host.now() while host.now()-t0<120 do host.sleep(200) end
   end
   check(seen_b.state=='running' and seen_b.source=='session_row','B sees the child A runs: '..json.encode(seen_b))
   check(seen_b.session_id==a.receipt.session_id and seen_b.host_pid==apid,'B reads the same child session and its host')
+  -- THE TURN'S INPUT IS READABLE FROM ANOTHER PROCESS TOO (step 5): A's admission wrote the spec onto the child's
+  -- row before the runtime was asked, so B - which never saw A's runtime, its table or its record.json - can say
+  -- what the child was asked to do and what tools it holds.
+  do
+    local spec_row=q("SELECT child_spec FROM sessions WHERE child_id=?",{id})[1]
+    local spec=spec_row and spec_row.child_spec~='' and json.decode(spec_row.child_spec) or nil
+    check(type(spec)=='table' and spec.prompt=='say hi' and type(spec.allowed_tools)=='table',
+      'B reads the turn input A admitted from the child row: '..json.encode(spec))
+  end
   check(a.own.state=='running' or a.own.state=='accepted','A sees its own child live')
   local listed_b=subagents.control({action='list'},actx)
   check(#listed_b.subagents==1 and listed_b.subagents[1].subagent_id==id,'B lists the child A runs: '..json.encode(listed_b))
@@ -242,4 +251,74 @@ local t0=host.now() while host.now()-t0<120 do host.sleep(200) end
   local late=subagents.control({action='await',id=id,wait_ms=100},actx)
   check(late.state=='lost' and late.delivery_claimed==false and late.delivered_via=='notice','a later await does not claim a second delivery')
 end
+-- 7. THE CHILD'S TURN IS ITS ROW'S (subagent redesign step 5) -----------------------------------------------
+-- Two things were the runtime's alone before this: the INPUT of a child's turn (a receipt built from the record.json
+-- the Rust Manager wrote) and its SETTLEMENT (a write the runtime made after its runner returned). Both are on the
+-- child's session row now, so the turn can be rebuilt by any process from the row and settles itself. Measured here
+-- with NO runtime in the loop and no model: the child's provider is a dead port and the spec's own token budget
+-- stops the turn in a fraction of a second, so what is proved is the path, not a model call.
+local provider_fixture=original('scripts/lib/test-provider.lua')
+provider_fixture.refuse_vault('test-child-session-state')
+host.getenv=provider_fixture.getenv({WASM_AGENT_LLM_API_KEY='test-only',WASM_AGENT_LLM_BASE_URL='http://127.0.0.1:9/fixture'})
+-- a. the spawner puts the turn's input on the session row BEFORE it asks the runtime to admit the child
+local asked
+local real_subagent=host.subagent
+host.subagent=function(action,payload)
+  if action=='start' then asked=json.decode(payload); return json.encode({error='subagent_runtime_unavailable'}) end
+  if action=='resolve' then return json.encode({found=false}) end
+  return real_subagent(action,payload)
+end
+-- A parent of its own: the sections above leave live children on `parent`, and the slot guard refuses a start
+-- before admission when a session is full (that refusal is its own rule, tested in section 4).
+local spec_parent=memory.start_session('','spec-parent',{user_id='master'})
+local spawn_result=subagents.control({action='start',profile='explore',prompt='SPEC-MARKER: do the thing',idempotency_key='spec-on-row'},
+  {user_id='master',role='master',session_id=spec_parent})
+host.subagent=real_subagent
+check(asked~=nil and spawn_result.error=='subagent_runtime_unavailable',
+  'the runtime was asked to admit, and refused (no child ran): asked='..tostring(asked~=nil)..' answer='..json.encode(spawn_result))
+local shell=q("SELECT id,child_id,child_spec FROM sessions WHERE id='child:spec-on-row'")[1]
+local shell_spec=shell and shell.child_spec~='' and json.decode(shell.child_spec) or nil
+check(type(shell_spec)=='table' and shell_spec.prompt=='SPEC-MARKER: do the thing',
+  'the turn input is on the session row before admission: '..json.encode(shell and {id=shell.id,spec=shell.child_spec}))
+check(type(shell_spec)=='table' and type(shell_spec.allowed_tools)=='table' and #shell_spec.allowed_tools>0,
+  'the spec carries the tool set the child was admitted with: '..#(shell_spec and shell_spec.allowed_tools or {}))
+check(asked~=nil and shell~=nil and asked.session_id==shell.id,'the runtime was asked for the session the spec is on')
+-- b. the turn runs from the row, given nothing but a pointer
+local turn_id,turn_sid=host.uuid(),host.uuid()
+memory.start_session('subagent','subagent',{id=turn_sid,user_id='master',parent_session_id=parent})
+x("UPDATE sessions SET kind='child', child_id=?, profile='explore', state='queued', timeout_s=5 WHERE id=?",{turn_id,turn_sid})
+check(cs.set_spec(turn_sid,{subagent_id=turn_id,id=turn_id,session_id=turn_sid,profile='explore',
+  prompt='ROW-ONLY-PROMPT-MARKER: say hi',context='',instructions='',allowed_tools={},
+  limits={timeout_seconds=5,max_tokens=512,max_output_bytes=4096},model='deepseek-v4.1-flash',provider='opencode-go',
+  role='master',owner_user='master',node_id='',parent_session_id=parent,depth=1,raw_mode='native',raw_decided=true,locks={}}),
+  'the turn input is written on the child row')
+local turn_writes={}
+local real_sql_exec=host.sql_exec
+host.sql_exec=function(statement,params) turn_writes[#turn_writes+1]=statement; return real_sql_exec(statement,params) end
+local answer=json.decode(wa_subagent_run(json.encode({subagent_id=turn_id,session_id=turn_sid})))
+host.sql_exec=real_sql_exec
+local claimed_self,settled_self=false,false
+for _,statement in ipairs(turn_writes) do
+  if statement:find('run_started_at=COALESCE',1,true) and statement:find('lease_until',1,true) then claimed_self=true end
+  if statement:find('settled_at=?',1,true) and statement:find('state NOT IN',1,true) then settled_self=true end
+end
+check(claimed_self,'the turn claimed the row itself (running + lease + this process) before it ran')
+check(settled_self,'the turn settled the row with the guarded write, the same compare-and-set the runtime uses')
+check(answer.settled_by=='child_turn','the turn says it settled its own row: '..tostring(answer.state))
+local first=q("SELECT content FROM messages WHERE session_id=? AND role='user' ORDER BY seq LIMIT 1",{turn_sid})[1]
+check(first and first.content=='ROW-ONLY-PROMPT-MARKER: say hi','the prompt the child answered came from the row, not from a receipt: '
+  ..json.encode(first))
+local settled=row(turn_id)
+check(cs.SETTLED[tostring(settled.state)] and settled.state==answer.state,'the row carries the state the turn reported: '..tostring(settled.state))
+check(tonumber(settled.settled_at)~=nil and settled.lease_until==nil,'a settled row holds no lease and has its settled_at')
+check(tostring(settled.error)==tostring(answer.error or ''),'the row carries the error the turn reported')
+check(tonumber(settled.host_pid)==tonumber(cs.runtime().pid),'the row says this process holds it')
+check(host.read_file(tostring(cs.runtime().root)..'/'..turn_id..'/record.json')==nil,
+  'no record.json was written: the turn neither needed the runtime record nor created one')
+local again_row,again_claimed=cs.claim(turn_sid)
+check(again_row~=nil and again_claimed==false,'a settled row cannot be claimed again')
+local ran_again=json.decode(wa_subagent_run(json.encode({subagent_id=turn_id,session_id=turn_sid})))
+check(ran_again.not_run==true and #q("SELECT 1 FROM messages WHERE session_id=?",{turn_sid})==2,
+  'a second dispatch of a settled child runs no turn: '..tostring(ran_again.state))
+
 print('test-child-session-state: '..checks..' checks')

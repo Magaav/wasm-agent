@@ -362,6 +362,13 @@ local function migrate()
   add_column("sessions", "timeout_s", "INTEGER NOT NULL DEFAULT 0")
   add_column("sessions", "host_pid", "INTEGER NOT NULL DEFAULT 0")
   add_column("sessions", "host_boot", "TEXT NOT NULL DEFAULT ''")
+  -- THE CHILD'S TURN INPUT LIVES ON ITS ROW (subagent redesign step 5): the spec the spawner admitted the
+  -- child with - prompt, context, profile, allowed_tools, instructions, limits, model, provider, role, depth
+  -- and its locks (may_land/may_spawn/paths/nodes) - as JSON text, written by M.start before the runtime is
+  -- asked to admit it. The turn that runs the child rebuilds itself from this column (wa_subagent_run in
+  -- lua/core/subagents.lua), so what a child was asked to do, and what it may do, is readable by every
+  -- process and outlives the runtime's own record.json. Empty for a session that is not a child.
+  add_column("sessions", "child_spec", "TEXT NOT NULL DEFAULT ''")
   exec("CREATE INDEX IF NOT EXISTS sessions_child_idx ON sessions(child_id) WHERE kind='child'")
   exec("CREATE INDEX IF NOT EXISTS sessions_child_parent_idx ON sessions(parent_session_id, state) WHERE kind='child'")
   -- The completion tick asks every two seconds for live child rows whose lease expired; without this it scans
@@ -1002,7 +1009,8 @@ end
 -- query leaked). So the native list strips them and the lifecycle stays reachable where step 3 needs it: by
 -- session id through child_state.
 local LIFECYCLE_COLUMNS = { "kind", "child_id", "profile", "state", "result", "error", "run_started_at", "settled_at",
-  "lease_until", "last_progress_at", "delivered_at", "delivered_via", "timeout_s", "host_pid", "host_boot" }
+  "lease_until", "last_progress_at", "delivered_at", "delivered_via", "timeout_s", "host_pid", "host_boot",
+  "child_spec" }
 local function thread_row(row)
   for _, column in ipairs(LIFECYCLE_COLUMNS) do row[column] = nil end
   return row

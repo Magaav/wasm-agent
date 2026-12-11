@@ -217,14 +217,82 @@ function M.reap_expired(at)
   return reaped
 end
 
+-- The terminal states, as one SQL list, so the turn's own writes carry the SAME guard the runtime's do
+-- (rust/wa-capabilities/src/subagents/session_row.rs, SETTLED_SQL): a settled row is final.
+local SETTLED_SQL = "('completed','failed','cancelled','lost')"
+
+-- How long a written lease holds. One reading of the variable for the runtime's writes, the turn's claim and
+-- the step-boundary renewal, so the three cannot disagree about how long a lease is.
+function M.lease_seconds()
+  local lease = tonumber(host.getenv('WASM_AGENT_CHILD_LEASE_S')) or 120
+  if lease <= 0 then lease = 120 end
+  return lease
+end
+
 -- The step-boundary heartbeat of a running child.
 function M.renew(session_id, at)
   if type(session_id) ~= 'string' or session_id == '' then return false end
   at = at or now()
-  local lease = tonumber(host.getenv('WASM_AGENT_CHILD_LEASE_S')) or 120
-  if lease <= 0 then lease = 120 end
   local changed = exec("UPDATE sessions SET lease_until=?, last_progress_at=? WHERE id=? AND kind='child' AND state='running'",
-    { at + lease, at, session_id })
+    { at + M.lease_seconds(), at, session_id })
+  return changed.changes == 1
+end
+
+-- THE TURN IS THE ROW'S (subagent redesign step 5). Until this, the input of a child's turn and its settlement
+-- were the runtime's alone: the input was the receipt it wrote from its own record.json, and the settlement was
+-- a write it made after its runner returned - so a dispatcher that was not that runtime could run neither, and
+-- nothing a second process could read said what the child had been asked to do. The four below put both on the
+-- session row, which is the one copy every process reads:
+--   * set_spec/spec: what the child was asked to do and what it may do (prompt, context, profile, tool set,
+--     limits, model, locks), written by the spawner before the runtime is asked to admit the child;
+--   * claim: the turn's own claim on a live row - running, leased by THIS process image. Idempotent, because
+--     the runtime leases the row too; what it adds is that a row says who is running it even when the runtime
+--     that admitted the child is not the thing that runs the turn;
+--   * settle: the terminal write, with the same compare-and-set the runtime uses, so whichever of the turn and
+--     the runtime writes first wins and the two can never disagree about how a child ended.
+
+-- The turn's durable input, as JSON text on the child's row. Answers true when the row was written.
+function M.set_spec(session_id, spec)
+  if type(session_id) ~= 'string' or session_id == '' or type(spec) ~= 'table' then return false end
+  local changed = exec('UPDATE sessions SET child_spec=? WHERE id=?', { json.encode(spec), session_id })
+  return changed.changes == 1
+end
+
+-- The turn's durable input, decoded. nil for a row that carries none (a child admitted before the column
+-- existed, or by a process whose Lua predates it): the caller then falls back to the runtime's receipt.
+function M.spec(row)
+  if type(row) ~= 'table' then return nil end
+  local value = decode(row.child_spec)
+  return type(value) == 'table' and value or nil
+end
+
+-- The turn's claim: this process image runs this row now, and the row says so. Answers (row, claimed): a row
+-- that is already settled is NOT claimed (`claimed` false, `why` says 'settled'), and its caller must not run
+-- the turn - a settled row is final.
+function M.claim(session_id, at)
+  if type(session_id) ~= 'string' or session_id == '' then return nil, false, 'no_session' end
+  local row = M.row_by_session(session_id)
+  if not row then return nil, false, 'no_child_row' end
+  if M.SETTLED[tostring(row.state or '')] then return row, false, 'settled' end
+  at = at or now()
+  local me = M.runtime()
+  exec("UPDATE sessions SET state='running', run_started_at=COALESCE(run_started_at,?), lease_until=?, "
+    .. "last_progress_at=?, host_pid=?, host_boot=? WHERE id=? AND kind='child' AND state NOT IN " .. SETTLED_SQL,
+    { at, at + M.lease_seconds(), at, me.pid, me.boot, session_id })
+  return M.row_by_session(session_id) or row, true
+end
+
+-- The terminal write of the turn itself. `state` is the label the turn reported; the internal `unknown` a
+-- runtime may hold is never a row state, so anything that is not terminal lands as 'failed' with its error,
+-- exactly as session_row.rs decides it. Answers true when this write is the one that settled the row.
+function M.settle(session_id, state, result, error, at)
+  if type(session_id) ~= 'string' or session_id == '' then return false end
+  state = tostring(state or '')
+  local label = M.SETTLED[state] and state or 'failed'
+  at = at or now()
+  local changed = exec("UPDATE sessions SET state=?, result=?, error=?, settled_at=?, lease_until=NULL, "
+    .. "last_progress_at=? WHERE id=? AND kind='child' AND state NOT IN " .. SETTLED_SQL,
+    { label, result ~= nil and json.encode(result) or NULL, tostring(error or ''), at, at, session_id })
   return changed.changes == 1
 end
 
