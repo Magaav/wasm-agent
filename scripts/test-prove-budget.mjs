@@ -10,6 +10,9 @@
 // jobs), and a typo in WA_PROVE_SLOTS asking for more proofs than the box can run.
 //
 //   node scripts/test-prove-budget.mjs
+import fs from 'node:fs';
+import {spawnSync} from 'node:child_process';
+import path from 'node:path';
 import {proveSlots, proveJobs, proveEnvironment} from './lib/prove-budget.mjs';
 
 let checks = 0;
@@ -77,6 +80,23 @@ const small = proveSlots();
 setEnv({WA_CORES: 16});
 const big = proveSlots();
 ok('4 cores and 16 cores do not give the same slot count', small !== big, `${small} vs ${big}`);
+
+
+// 8. EVERY LOCAL IMPORT OF THE QUEUE ENTRY IS ONE OF THE QUEUE'S OWN PATHS. The queue re-executes from a
+// SNAPSHOT of the paths its own `landing-paths` verb names when main moves; a snapshot missing an import cannot
+// start, and the waiter re-enqueues instead of granting (measured 11/12 with scripts/lib/prove-budget.mjs, and
+// 02/12 with proof-records.mjs). The list is read from the queue's own answer, never copied here.
+const queuePaths = spawnSync(process.execPath, [path.join(import.meta.dirname, 'landing-queue.mjs'), 'landing-paths'],
+  {encoding: 'utf8', cwd: path.join(import.meta.dirname, '..')});
+const queueNamed = new Set(String(queuePaths.stdout || '').split('\n').map(l => l.trim()).filter(Boolean));
+const queueSource = fs.readFileSync(path.join(import.meta.dirname, 'landing-queue.mjs'), 'utf8');
+const localImports = [...queueSource.matchAll(/from '(\.[^']+)';/g)].map(m => m[1]);
+const missing = localImports
+  .map(spec => path.posix.normalize(path.posix.join('scripts', spec)))
+  .filter(resolved => !queueNamed.has(resolved));
+ok('every local import of the queue entry is one of its own paths (a re-exec snapshot can start)',
+  queueNamed.size > 0 && localImports.length > 0 && missing.length === 0,
+  missing.length ? 'not in landing-paths: ' + [...new Set(missing)].join(', ') : 'the queue named no paths');
 
 console.log(failed ? `prove-budget FAILED (${failed} of ${checks})` : `prove-budget ok (${checks} checks)`);
 process.exit(failed ? 1 : 0);

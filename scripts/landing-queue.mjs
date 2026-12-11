@@ -402,6 +402,11 @@ const QUEUE_CODE = ['scripts/landing-queue.mjs', 'scripts/parse-check.mjs', 'scr
   // without it cannot start: measured 02/12 in stack-3b, the re-exec case of the lane row died with MODULE_NOT_FOUND
   // proof-records.mjs. A change to it is a change to the queue's rules, exactly as door-slots.mjs and parse-check.mjs.
   'scripts/lib/proof-records.mjs',
+  // prove-budget.mjs is IMPORTED by this file (the prove slots and each prove row jobs): a re-exec snapshot without
+  // it could not start. MEASURED 11/12: this file first imported it without listing it here, and the lane row went red
+  // exactly the way proof-records.mjs did on 02/12 - the re-exec died, the waiter re-enqueued, and the grant never
+  // came. A change to it is a change to the queue rules.
+  'scripts/lib/prove-budget.mjs',
   // lane-guard.mjs is IMPORTED by this file (the session guard land/reconcile refuse with, moved here 04/12 so
   // scripts/lane-owner.mjs shares it): a snapshot without it could not start, and a change to it is a change to the
   // queue's rules (test-landing-queue-lane's re-exec row, 04/12).
