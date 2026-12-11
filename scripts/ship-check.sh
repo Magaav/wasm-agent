@@ -127,9 +127,11 @@ fi
 if [ "$full" = 0 ]; then
   [ -s "$work/rows" ] || echo none > "$work/rows"
   say "$(grep -cvx none "$work/rows" | tr -d ' ') Lua row(s) + core rows, $(head -1 "$work/select.err" | sed 's/^ship-select: //')"
-  WA_FAST_ROWS="$work/rows" WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/here.json" env -u WA_ENGINE_SELECTS bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
+  # STOP AT THE FIRST RED (plan step 5): the proof is for a landing, so the first red ends the batch and the rows behind
+  # it are recorded as not-run. Health and a full run keep WA_FAST_STOP unset and judge everything.
+  WA_FAST_STOP=first-red WA_FAST_ROWS="$work/rows" WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/here.json" env -u WA_ENGINE_SELECTS bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
 else
-  WA_FAST_RESULT="$work/here.json" bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
+  WA_FAST_STOP=first-red WA_FAST_RESULT="$work/here.json" bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
 fi
 # THE RUN'S OWN RESULT, KEPT FOR THE CALLER (mission every-proof-leaves-a-record, job 1): the proof's record is the
 # only place the checks' seconds and the Lua rows' can be compared, and neither a kept log nor a phase second has it.
