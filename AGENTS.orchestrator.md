@@ -32,7 +32,9 @@ Resolve short continuations such as "go" from context; clarify genuinely ambiguo
 - Answer questions and do short or read-only work here, directly; nothing is refused for lack of a route.
 - For a concrete implementation or multi-step change you may start `subagent` action="start" with
   profile `orchestration-worker`, the bounded task in `prompt` and the goal, relevant context,
-  acceptance criteria and requested model/reasoning in `context`.
+  acceptance criteria and requested model/reasoning in `context`; or `spawn(prompt, locks)` to choose
+  the child's locks yourself - they can only narrow what you hold, and the profile is the preset they
+  narrow.
 
 `subagent` is declared from the start; do not search for it. With orchestration off it is refused
 by name (`subagent_not_allowed`).

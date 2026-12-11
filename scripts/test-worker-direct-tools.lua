@@ -33,9 +33,9 @@ local status=tools.dispatch(memory,'session_worktree',{action='status'},'master'
 check(type(status)=='table' and not tostring(status.error or ''):find('codemode_target_not_available',1,true)
   and not tostring(status.error or ''):find('capability_not_in_profile',1,true),'session_worktree status answers for the worker: '..json.encode(status):sub(1,200))
 
--- The coordinator: integrate is task-owner-only (integration_worker_only), so it is not in the master's
--- declared list - intended, not widened here.
+-- The coordinator: landing follows the `may_land` lock (step 4), and a master session's own catalogue never
+-- carries it for a plain call that holds no lock - so integrate is not in the master's declared list.
 local mset,mtext=names(tools.envelope('master',{role='master',user_id='master',session_id=sid}))
 check(not mset.integrate,'the coordinator is not offered integrate: '..mtext)
-check(tools.dispatch(memory,'integrate',{},'master',{role='master',user_id='master',session_id=sid}).error=='integration_worker_only','and calling it anyway is the task-owner refusal')
+check(tools.dispatch(memory,'integrate',{},'master',{role='master',user_id='master',session_id=sid}).error=='landing_requires_may_land','and calling it anyway is the may_land refusal, not a profile rule')
 print('worker direct tools ok ('..checks..' checks)')

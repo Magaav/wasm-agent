@@ -65,6 +65,7 @@ Built-in tools not declared at bootstrap, as the progressive prompt lists them (
 - `capabilities`: List the tools this account may use
 - `lessons`: Recall or add what this fleet learned the hard way (symptom, cause, fix, rule)
 - `fleetview`: One read-only view of the whole fleet: liveness, version, health, disk, components, work, incidents
+- `spawn`: Start a child session on a bounded task, with the locks you choose
 - `subagent`: Start and collect a child agent on a bounded task
 - `sessions`: List your past sessions
 - `session`: Read a session, paging earlier evidence
@@ -141,7 +142,8 @@ runs on the client too, while `bash` runs on this node.
 | `fleetview` | `lessons?` | One read-only view of the whole fleet: liveness, version, health, disk, components, work, incidents |
 | `tool_search` | `limit?` `names?` `query?` | Discover and load a permitted tool definition |
 | `tool_call` | `arguments?` `calls?` `checked?` `cursor?` `name?` | Call a permitted tool by name without expanding permanent declarations |
-| `subagent` | `action` `after_seq?` `before_seq?` `byte_limit?` `byte_offset?` `context?` `conversation_id?` `delivery_id?` `id?` `idempotency_key?` `limit?` `message_id?` `message_version?` `model?` `offset?` `parent_run_id?` `profile?` `prompt?` `reasoning?` `run_id?` `session_id?` `text?` `title?` `view?` `wait_ms?` | Start and collect a child agent on a bounded task |
+| `spawn` | `prompt` `context?` `idempotency_key?` `locks?` `model?` `profile?` `reasoning?` `title?` | Start a child session on a bounded task, with the locks you choose |
+| `subagent` | `action` `after_seq?` `before_seq?` `byte_limit?` `byte_offset?` `context?` `conversation_id?` `delivery_id?` `id?` `idempotency_key?` `limit?` `locks?` `message_id?` `message_version?` `model?` `offset?` `parent_run_id?` `profile?` `prompt?` `reasoning?` `run_id?` `session_id?` `text?` `title?` `view?` `wait_ms?` | Start and collect a child agent on a bounded task |
 | `sessions` | `all_owners?` `limit?` `node?` `path?` | List your past sessions |
 | `session` | `session_id` `after?` `around_seq?` `before?` `before_seq?` `byte_limit?` `byte_offset?` `limit?` `message_id?` `message_ids?` `message_version?` `node?` `view?` | Read a session, paging earlier evidence |
 | `search_messages` | `query` `after?` `before?` `byte_limit?` `group_by?` `limit?` `match?` `node?` `offset?` `roles?` `scope?` `session_id?` `sort?` `tool_name?` `view?` | Search your own past sessions for text |
@@ -195,7 +197,7 @@ runs on the client too, while `bash` runs on this node.
 | `web_read` | `limit?` `offset?` `pending_ref?` `ref?` `refresh?` `url?` | Read a public source or page an immutable cache ref |
 | `node_update` | `node` `action?` `commit?` `follow_up_seconds?` `id?` `reason?` `rendezvous?` | Ask another node to update itself, and read its outcome |
 
-A guest's catalogue is `time`, `remember`, `recall`, `memories`, `wake`, `wake_list`, `wake_cancel`, `notes_read`, `notes_write`, `notes_append`, `notes_compact`, `done_criteria`, `skill`, `capabilities`, `lessons`, `fleetview`, `tool_search`, `tool_call`, `subagent`, `sessions`, `session`, `search_messages`, `resume_session`.
+A guest's catalogue is `time`, `remember`, `recall`, `memories`, `wake`, `wake_list`, `wake_cancel`, `notes_read`, `notes_write`, `notes_append`, `notes_compact`, `done_criteria`, `skill`, `capabilities`, `lessons`, `fleetview`, `tool_search`, `tool_call`, `spawn`, `subagent`, `sessions`, `session`, `search_messages`, `resume_session`.
 <!-- /generated -->
 
 ## What the model does **not** get

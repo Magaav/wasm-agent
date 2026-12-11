@@ -97,7 +97,10 @@ check(tools.dispatch(memory,'subagent',{action='start',profile=mode.PROFILE,prom
 local listed=tools.dispatch(memory,'subagent',{action='profiles'},'master',plain_ctx)
 check(listed.error~='subagent_not_allowed','only a start is a delegation: profiles still answers with the mode off')
 check(mode.subagent_permission({action='start'},{role='guest',user_id='g',session_id=sid}).message:find('this session is guest with orchestration on',1,true),'a guest is refused even where the mode reads on')
-check(mode.subagent_permission({action='start'},{role='master',session_id=sid,subagent={}}).session=='child','a child names itself child')
+-- STEP 4: a child is refused (or allowed) by its OWN lock - may_spawn - and subagents.start is the one that
+-- answers, by name. The mode stays the permission for a TOP-LEVEL session's own delegation (P6).
+check(mode.subagent_permission({action='start'},{role='master',session_id=sid,subagent={}})==nil,'a child is answered by its own locks, not by the mode')
+check(dofile('lua/core/subagents.lua').start({prompt='x'},{role='master',user_id='master',session_id=sid,subagent={}}).error=='may_spawn_not_held','and a child without may_spawn is refused by name')
 -- Other origins keep their own rules (jobs, HTTP spawn, placement, a peer): they are not asked here.
 check(mode.subagent_permission({action='start'},{role='master',session_id=plain_sid,placement={max_tasks=1}})==nil,'orchestrator placement is not asked')
 check(mode.subagent_permission({action='start'},{role='master',session_id=plain_sid,remote=true})==nil,'a peer start (server.lua capability subagent) is not asked')
