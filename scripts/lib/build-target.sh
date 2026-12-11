@@ -836,15 +836,16 @@ wa_build_seed() { # <target> [--quiet]
       ;;
   esac
   candidate=$(WA_BUILD_SEED_IDENTITY="$identity" wa_build_seed_candidate "$target")
-  [ -n "$candidate" ] || return 0
+  if [ -z "$candidate" ]; then wa_build_seed_deps "$target" "$tree" "$quiet"; return 0; fi
   stage="$target.seed-$$"
   rm -rf -- "$stage" 2>/dev/null || true
   if ! cp -a --reflink=always "$candidate" "$stage" 2>/dev/null; then
     rm -rf -- "$stage" 2>/dev/null || true
     if [ "$quiet" != --quiet ]; then
-      printf 'onebuild: reflink is not supported on this filesystem, so %s starts cold instead of being seeded from %s (never a full copy)\n' \
+      printf 'onebuild: reflink is not supported on this filesystem, so %s is not seeded whole from %s (never a full copy)\n' \
         "$(basename "$target")" "$(basename "$candidate")" >&2
     fi
+    wa_build_seed_deps "$target" "$tree" "$quiet"
     return 0
   fi
   # The copy carries the origin's markers, and they are the origin's facts, not this child's.
@@ -861,6 +862,73 @@ wa_build_seed() { # <target> [--quiet]
   if [ "$quiet" != --quiet ]; then
     printf 'onebuild: seeded %s from %s (%s, cp -a --reflink=always: the same source, so cargo rebuilds only what differs)\n' \
       "$(basename "$target")" "$(basename "$candidate")" "$(wa_build_human "$bytes")" >&2
+  fi
+  return 0
+}
+
+# ---- rule 1b (seeding the dependencies): a NEW tree at ANOTHER commit still reuses what no tree owns -------
+
+# WHY. Rule 1 seeds only from a sibling of the SAME source, and only by reflink, so on ext4 or overlayfs (most CI
+# runners and cloud machines) and for every new branch, a new tree compiled all 389 crates from cold. Measured
+# 11/12 on a 4-core ext4 machine: a lane's precheck spent 400 to 440 s of its 511 to 914 s on that build, in all
+# five lanes. 333 of the 389 crates come from the registry and are the same bytes in every tree.
+#
+# WHAT IS COPIED. Only the artifacts of crates cargo fetched (a registry or git source). Every LOCAL crate, the
+# workspace members and any path dependency, is left out, so cargo compiles each of them from THIS tree's source:
+# no artifact that could carry another tree's code is copied, and the mtime trap rule 1's identity check guards
+# against has nothing to act on (a registry crate's source is the same file in ~/.cargo for every tree). Cargo's
+# own fingerprints still decide whether a copied dependency is current (another Cargo.lock rebuilds it).
+# Measured 11/12: seeded this way, a new tree built in 172 s and compiled 56 crates, the local ones.
+#
+# THE COST ON DISK is the bytes the cold build would have written into this child anyway; with reflink they are
+# shared. A sibling being built into right now is not a source, as in rule 1. WA_BUILD_SEED=0 turns both off.
+wa_build_seed_deps() { # <target> <tree> [--quiet]
+  local target=$1 tree=$2 quiet=${3:-} mine candidate used best='' best_used=0 stage locals profile sub n=0
+  [ -f "$tree/rust/Cargo.toml" ] && command -v cargo >/dev/null 2>&1 && command -v node >/dev/null 2>&1 || return 0
+  mine=$(wa_build_toolchain) || return 0
+  for candidate in "$(wa_build_target_root)"/*; do
+    [ -d "$candidate" ] && [ ! -L "$candidate" ] && [ "$candidate" != "$target" ] || continue
+    case "$candidate" in *.seed-*) continue ;; esac
+    [ "$(cat "$candidate/toolchain" 2>/dev/null)" = "$mine" ] || continue
+    [ -d "$candidate/release" ] || [ -d "$candidate/debug" ] || continue
+    wa_build_held "$candidate" && continue
+    used=$(wa_build_used_at "$candidate")
+    if [ "$used" -gt "$best_used" ]; then best=$candidate; best_used=$used; fi
+  done
+  [ -n "$best" ] || return 0
+  # Every local crate's package and target names, as cargo writes them in file names (- becomes _).
+  locals=$(cd "$tree/rust" && cargo metadata --offline --format-version 1 2>/dev/null | node -e '
+    let s = ""; process.stdin.on("data", d => s += d).on("end", () => {
+      const out = new Set();
+      for (const p of JSON.parse(s).packages) if (p.source == null) {
+        out.add(p.name.replace(/-/g, "_")); for (const t of p.targets) out.add(t.name.replace(/-/g, "_"));
+      }
+      process.stdout.write([...out].join("\n") + "\n");
+    });') || locals=''
+  # No list of local crates means no way to leave them out: then nothing is copied.
+  [ -n "$locals" ] || return 0
+  stage="$target.seed-$$"
+  rm -rf -- "$stage" 2>/dev/null || true
+  for profile in release debug; do
+    for sub in deps build .fingerprint; do
+      [ -d "$best/$profile/$sub" ] || continue
+      mkdir -p "$stage/$profile/$sub" || { rm -rf -- "$stage"; return 0; }
+      # lib<crate>-<hash>.rlib, <crate>-<hash>.d, <package>-<hash>/: the crate is the name before the last '-'.
+      ( cd "$best/$profile/$sub" && ls -A ) | awk -v locals="$locals" '
+        BEGIN { k = split(locals, l, "\n"); for (i = 1; i <= k; i++) if (l[i] != "") own[l[i]] = 1 }
+        { stem = $0; sub(/\..*$/, "", stem); sub(/-[^-]*$/, "", stem); gsub(/-/, "_", stem); bare = stem; sub(/^lib/, "", bare)
+          # Left out when EITHER reading names a local crate: a wrong guess costs one copied crate, never a stale one.
+          if (!(stem in own) && !(bare in own)) printf "%s%c", $0, 0 }' \
+        | ( cd "$best/$profile/$sub" && xargs -0 -r cp -a --reflink=auto -t "$stage/$profile/$sub" ) \
+        || { rm -rf -- "$stage"; return 0; }
+      n=$((n + $(ls -A "$stage/$profile/$sub" | wc -l)))
+    done
+  done
+  rm -f -- "$stage/tree" "$stage/toolchain" "$stage/identity" "$stage/.wa-build.lock" 2>/dev/null || true
+  if [ -e "$target" ] || ! mv -- "$stage" "$target" 2>/dev/null; then rm -rf -- "$stage" 2>/dev/null || true; return 0; fi
+  if [ "$quiet" != --quiet ]; then
+    printf 'onebuild: seeded %s with the fetched crates of %s (%s entries, %s; local crates left out, so cargo builds them from this tree)\n' \
+      "$(basename "$target")" "$(basename "$best")" "$n" "$(wa_build_human "$(wa_build_bytes "$target")")" >&2
   fi
   return 0
 }
