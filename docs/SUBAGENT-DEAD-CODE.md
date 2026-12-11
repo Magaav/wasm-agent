@@ -73,24 +73,36 @@ is `scripts/test-settlement-once.lua` (14 checks): one settlement, one delivery,
   surviving behaviour.
 
 
-## 3. PENDING: the orchestration-routing pair, blocked by the runner, not by doubt
+## 5. REMOVED: the orchestration-routing pair, and the plan rule that made deleting it impossible
 
-`scripts/test-orchestration-routing.lua` (listed in `scripts/fast-path.exclude`) and
-`scripts/test-orchestration-routing.cjs` (no row in `scripts/fast.sh` or `scripts/test.sh` names it, and
-no generic `test-*.cjs` runner exists) are the LAST two files that name `orchestration_mode.M.admission()`,
-which this step removed. They are dead by measurement, and deleting them is what the goal asks.
+(The third PENDING block of this listing, kept as section 5 so sections 1-4 above keep their numbers.)
 
-It could not be landed here, and the obstacle is the runner's own contract, measured twice:
+| what | writers before | readers before | verdict, deletion and pin |
+|---|---|---|---|
+| `scripts/test-orchestration-routing.lua` | - | nothing ran it: `scripts/fast-path.exclude` declared it not run ("lua error: ...:4: assertion failed!"), no row in `scripts/fast.sh` or `scripts/test.sh` named it | DEAD - its own text was the last reference to `orchestration_mode.M.admission()` (lines 18 and 24), removed by step 8. **Deleted in `d86cce90c`**, with its `scripts/fast-path.exclude` line and the module `row-orchestration-routing` that owned only it (`factory/module-map.json`). Pinned: `scripts/test-orchestration-mode.lua` (the mode is permission only, no effect is gated by a route) and `scripts/test-subagent-route.lua` (a child's route is the child's row, refused by name, never substituted); the row that proves the pair is gone is `scripts/test-fast-rows.sh` section 10. |
+| `scripts/test-orchestration-routing.cjs` | - | nothing: no row in `scripts/fast.sh` or `scripts/test.sh`, and no generic `test-*.cjs` runner exists | DEAD for the same reason (it drove the same mode through native worker execution). **Deleted in `d86cce90c`**, with the module `shell-test-orchestration-routing`; `docs/ORCHESTRATION-MODE.md` and `skills/see-your-output/SKILL.md` named it as a live proof and now name the rows above instead. |
+
+**The thing that actually blocked the deletion was the plan rule, and it is fixed in `1ca80cb29`.** The
+narrowed plan is DERIVED from a change's paths, and every table it derives from outlives a file: the module
+map still named the deleted row, and `scripts/fast-path.exclude` still named the excluded one. Requesting
+either is a run that executes nothing - measured twice:
 
     fast_narrow:unknown_row: scripts/test-orchestration-routing.lua is not a row this run can execute
     fast: nothing ran; a plan that names a row this runner cannot execute has to be fixed, not obeyed
 
-The narrowed plan is derived from the branch's changed paths, and a DELETED path is still a candidate: the
-run refuses whether the file is edited, deleted, or deleted together with its `fast-path.exclude` line (all
-three were tried in this branch). Patching the file is refused too, and patching it is also worse - it would
-keep a live-looking copy of a removed rule.
+Under the engine (`factory/engine-selects = 1`) the same refusal was reproducible with no deletion at all:
+with the `.lua` present and excluded, `scripts/required-rows.sh` printed module `row-orchestration-routing`'s
+own check - that row - as a row (measured 2026-12-11, and it is the same answer that refused the deletion).
+The rule now: `wa_fast_plan_drop_reason` (`scripts/lib/fast-rows.sh`) says why a plan may not ask for a name -
+a `scripts/test-*.lua` this tree does not have (a row the diff deleted: in the base, not here) or one
+`scripts/fast-path.exclude` declares not run - and `scripts/required-rows.sh` applies it, drops the name and
+prints why. `wa_fast_row_filter` drops a request that names a deleted row (=`fast_narrow:dropped_deleted`)
+and still REFUSES a row that exists and cannot run, and a name in no base at all: the "nothing ran" guard is
+unchanged, and a plan emptied by dropping is a governed answer (every dropped row by name, then
+`fast_narrow:empty_plan_after_drop`). The rule is pinned by `scripts/test-fast-rows.sh` section 10: a
+throwaway git tree where a changed row is deleted does not refuse, an existing row declared not run still
+refuses, and a name in no base still refuses.
 
-FOLLOW-UP (one branch, not this one): delete the pair and its exclude line on a change whose plan is FULL
-rather than narrowed (the pad the runner needs is a plan it does not derive from these paths), and let the
-discriminator record the two rows as `not-applicable` deletions. Until then they are inert: excluded from
-the fast path, run by no row, and their only reference is to a function that no longer exists.
+No operator's choice was involved: the pair proved nothing, nothing ran it, and what it asserted is held by
+the two rows named above. The completion-path duplicate in section 3 is the one that still needs the
+operator's decision, and it is untouched.
