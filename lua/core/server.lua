@@ -2362,6 +2362,21 @@ function wa_session(session_id, session)
   if record.user_id ~= user.id and not users.is_master(user.role) then
     return json.encode({ error = "forbidden" })
   end
+  -- The agents THIS session spawned (docs/SUBAGENTS.md), read WITH the transcript and the wake fact rather
+  -- than by a poller of its own: the window draws one line per child above its status bar, and a strip that
+  -- kept its own clock could name a child that had already settled. memory.children_of is one bounded read of
+  -- the children's session rows plus one index walk per child (lua/core/memory.lua).
+  --
+  -- An empty list is a session that spawned nothing, and the window draws no row at all for it. A read that
+  -- FAILED is not that answer: it says so in `children_error`, in a key of its own, the way the `wakes`
+  -- block keeps its failure inside itself - "none" and "unknown" are different answers, and the window must
+  -- not be told the first when the node has the second.
+  local children, children_error = {}, nil
+  do
+    local ok, listed = pcall(memory.children_of, session_id, { limit = 24 })
+    if ok and type(listed) == "table" then children = listed
+    else children_error = "children_unavailable" end
+  end
   return json.encode({
     session = record,
     state = memory.session_state(session_id),
@@ -2386,6 +2401,8 @@ function wa_session(session_id, session)
         -- to say which hold it is looking at, because only one of them is lifted by coming back.
         parked = listed.parked and true or false }
     end)(),
+    children = children,
+    children_error = children_error,
     orchestration = record.objective~='subagent' and users.is_master(effective_role(user)) and
       dofile('lua/core/orchestration_mode.lua').read(session_id) or nil,
   })

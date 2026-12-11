@@ -32,6 +32,7 @@ pub const ROWS: &[crate::capabilities::Capability] = &[
     plain!("transcript_hold", Device, crate::host::transcript_hold, "Keep CLI transcript writes undrawn until released, then draw once"),
     plain!("editor_status", Device, crate::host::editor_status, "Show or hide the CLI's status line row (shown while a run is in flight)"),
     plain!("editor_footer", Device, crate::host::editor_footer, "Set the hint row under the CLI's input box"),
+    plain!("editor_children", Device, crate::host::editor_children, "Set the CLI's spawned-agents strip: one row per agent this session spawned, between the self-wake row and the session-status row"),
     plain!("editor_wakes", Device, crate::host::editor_wakes, "Set the CLI's self-wake row, one line above the session status bar"),
     plain!("editor_notice", Device, crate::host::editor_notice, "Set the CLI's update notice row, between the input box and the session status bar"),
     plain!("input_commands", Device, crate::host::input_commands, "Set the commands the CLI's slash menu offers"),

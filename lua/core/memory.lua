@@ -1971,6 +1971,74 @@ function M.message_count(session_id)
   return tonumber(rows[1] and rows[1].n) or 0
 end
 
+-- ------------------------------------------------------- the agents one session spawned
+-- THE STRIP ABOVE THE WINDOW'S STATUS BAR reads exactly this, and it reads it ONCE per session read
+-- (lua/core/server.lua's wa_session), never from a poller of its own.
+--
+-- A line is three facts, in this order: the child's own id, the state its session row records - the row the
+-- runtime writes at every transition (lua/core/child_state.lua) - and the newest thing the child SAID. That
+-- last one is the child's last assistant text on ONE line: whitespace collapsed, cut to CHILD_SAY_MAX and
+-- marked with an ellipsis rather than cut silently. A child that has not spoken yet gets NO commentary at
+-- all, which is not the same answer as "": "" would be drawn as a gap, and the window is told to show the
+-- state alone.
+M.CHILD_SAY_MAX = 300
+
+-- One line of text, at most `max` characters of it. `utf8.offset` is the rule lua/core/update_screen.lua
+-- already clips its banner with: a byte slice would split a multi-byte character and put a replacement glyph
+-- in the operator's row.
+local function one_line(text, max)
+  local s = tostring(text or ""):gsub("%s+", " ")
+  s = s:gsub("^ ", ""):gsub(" $", "")
+  local length = utf8.len(s) or #s
+  if length <= max then return s end
+  local cut = utf8.offset(s, max + 1) or (max + 1)
+  return (s:sub(1, cut - 1):gsub(" $", "")) .. "\226\128\166"
+end
+
+-- The children of one parent session, newest first, as the window draws them.
+--
+-- "Newest" is the last thing that HAPPENED to the child - its settlement, else its last step, else its start -
+-- not the row's updated_at, which a delivery or a later settle of an older child also touches. That instant
+-- travels with the row as `at`, so a reader that re-sorts cannot disagree with this order.
+--
+-- ONE extra read per child, and it walks the ledger's own index (messages_session_idx is (session_id, seq)):
+-- it starts at that session's tail and stops at the first assistant row, so a session with a dozen children
+-- cannot turn its transcript read into a transcript scan. `opts.limit` bounds the list to what a strip can
+-- ever show, at 24.
+function M.children_of(parent_session_id, opts)
+  opts = opts or {}
+  local parent = tostring(parent_session_id or "")
+  if parent == "" then return {} end
+  local limit = tonumber(opts.limit) or 24
+  if limit < 1 then return {} end
+  if limit > 64 then limit = 64 end
+  local max = tonumber(opts.commentary_max) or M.CHILD_SAY_MAX
+  local rows = query("SELECT id, child_id, state, started_at, run_started_at, last_progress_at, settled_at "
+    .. "FROM sessions WHERE kind='child' AND parent_session_id=? ORDER BY "
+    .. "MAX(COALESCE(settled_at,0),COALESCE(last_progress_at,0),COALESCE(run_started_at,0),COALESCE(started_at,0)) DESC,"
+    .. " id ASC LIMIT ?", { parent, limit })
+  local children = {}
+  for _, row in ipairs(rows) do
+    local session_id = tostring(row.id or "")
+    -- The id the child is known by and the operator types: `child_id` on a row the runtime wrote, and the
+    -- session id on a row that names none, never an empty string in the row.
+    local child = tostring(row.child_id or "")
+    local said = query("SELECT content FROM messages WHERE session_id=? AND role='assistant' "
+      .. "AND content IS NOT NULL AND content<>'' ORDER BY seq DESC LIMIT 1", { session_id })[1]
+    local at = tonumber(row.settled_at) or tonumber(row.last_progress_at) or tonumber(row.run_started_at)
+      or tonumber(row.started_at) or 0
+    local commentary = said and one_line(said.content, max) or ""
+    children[#children + 1] = {
+      id = child ~= "" and child or session_id,
+      session_id = session_id,
+      state = tostring(row.state or "") ~= "" and tostring(row.state) or "queued",
+      at = at,
+      commentary = commentary ~= "" and commentary or nil,
+    }
+  end
+  return children
+end
+
 -- Write down that a thread was picked up while unfinished, once per point where
 -- that happened. Re-running the detection for the same tail must not inflate the
 -- count: an agent that resumes a thread three times picked it up once at that tail.
