@@ -1533,6 +1533,10 @@ WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-spawn-locks.lua" "$BIN" --db "$DB.s
 # bash on this node, no model call, its own scratch tree under $WA_TEST_ROOT.
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-bash-path-lock.lua" "$BIN" --db "$DB.bash-path-lock" | grep 'bash path lock ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-orchestration-mode.lua" "$BIN" --db "$DB.orchestration-mode" | grep 'orchestration mode ok'
+# ONE CAPABILITY, ONE ENTRY POINT (subagent redesign step 6b): no file outside the module may name its
+# implementation or row store, call host.subagent, or have the interpreter loader boot the implementation by
+# path. It reads the tree itself (git ls-files), so it covers every file the tree has, not a hand-kept list.
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-subagent-single-module.lua" "$BIN" --db "$DB.subagent-single-module" | grep 'subagent single module ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-subagent-in-script.lua" "$BIN" --db "$DB.subagent-in-script" | grep 'subagent in script ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-orchestration-screen.lua" "$BIN" --db "$DB.orchestration-screen" | grep 'orchestration screen ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-observability.lua" "$BIN" --db "$DB.observability" | grep 'observability ok'

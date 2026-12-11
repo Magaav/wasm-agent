@@ -63003,6 +63003,17 @@
       "note": "row for a worker direct tool call (landed unassigned)"
     },
     {
+      "id": "row-subagent-single-module",
+      "kind": "test",
+      "paths": [
+        "scripts/test-subagent-single-module.lua"
+      ],
+      "checks": [
+        "scripts/test-subagent-single-module.lua"
+      ],
+      "note": "a Lua row: the subagent capability's one entry point and nothing reaching past it (step 6b)"
+    },
+    {
       "id": "row-bash-path-lock",
       "kind": "test",
       "paths": [
