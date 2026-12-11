@@ -27,6 +27,14 @@
 local json = dofile("lua/vendor/json.lua")
 local memory = dofile("lua/core/memory.lua")
 local workspaces = dofile("lua/core/workspaces.lua")
+-- THE SUBAGENT CAPABILITY'S ONE ENTRY POINT (lua/core/subagent.lua). Loaded at FIRST USE, never while this
+-- file loads: the implementation of the capability loads this module too, so a load-time cycle would never
+-- end.
+local subagent_module
+local function subagent()
+  subagent_module = subagent_module or dofile('lua/core/subagent.lua')
+  return subagent_module
+end
 local M = {}
 
 -- The states wit/agent-control names. A value outside this set is never invented: it reads unknown, and
@@ -141,7 +149,7 @@ end
 -- A session's spawned children, as the native facade lists them. The context is the CALLER's (owner and
 -- role), with the session pointed at the one being listed - never a fabricated master.
 local function native_children(session_id, ctx)
-  local api = dofile("lua/core/subagents.lua")
+  local api = subagent()
   local ok, listed = pcall(api.control, { action = "list", session = session_id }, session_ctx(ctx, session_id))
   if not ok or type(listed) ~= "table" or type(listed.subagents) ~= "table" then return {} end
   local rows = {}
@@ -338,6 +346,7 @@ function M.spawn(args, ctx)
   if not ctx.remote then placement = orchestrator.enabled(ctx.user_id) end
   if fields.node then
     local users = dofile("lua/core/users.lua")
+
     local user = users.find(ctx.user_id)
     if not user or not users.is_master(user.role) then return { error = "forbidden", not_started = true } end
     if not dofile("lua/core/nodes.lua").is_master() then return { error = "forbidden", not_started = true } end
@@ -371,7 +380,7 @@ function M.spawn(args, ctx)
     return child
   end
 
-  local api = dofile("lua/core/subagents.lua")
+  local api = subagent()
   local started = api.start(run, ctx)
   if type(started) ~= "table" then return { error = "subagent_runtime_error", not_started = true } end
   if not started.subagent_id then return started end
@@ -386,10 +395,12 @@ local function receipt_of(id, ctx)
   if control and control.kind == "fork" then return nil, control end
   -- "result", not "status": the native status action deliberately REMOVES the result field (it is the
   -- smaller observation), and collect's whole job is that field. Same record, one key more.
-  local ok, raw = pcall(host.subagent, "result", json.encode({
-    owner_user = ctx.user_id, session = ctx.session_id, id = id }))
-  if not ok then return { error = "subagent_runtime_error" }, control end
-  return json.decode(raw), control
+  -- The runtime's own record, asked of the capability's one door (lua/core/subagent.lua, M.runtime): NOT the
+  -- door's collect verb, because reading a receipt here must not consume the one delivery claim, and the
+  -- runtime's "result" (not "status") is the action that carries the field.
+  local view = subagent().runtime("result", { owner_user = ctx.user_id, session = ctx.session_id, id = id })
+  if not view then return { error = "subagent_runtime_error" }, control end
+  return view, control
 end
 
 -- The commits in a child's own checkout, read from git, bounded to three. A child with no managed
@@ -469,7 +480,7 @@ function M.cancel(args, ctx)
     memory.finish_session(id)
     return { id = id, state = "cancelled", settled = true }
   end
-  local api = dofile("lua/core/subagents.lua")
+  local api = subagent()
   local ok, result = pcall(api.control, { action = "cancel", id = id }, ctx)
   if not ok or type(result) ~= "table" then return { error = "subagent_runtime_error" } end
   if result.error and not result.subagent_id then return result end
@@ -501,7 +512,7 @@ function M.resume(args, ctx)
     return { error = "fork_is_not_a_run", not_started = true,
       next_action = "Continue a fork with wa chat --resume <its session>; a fork is a conversation." }
   end
-  local api = dofile("lua/core/subagents.lua")
+  local api = subagent()
   local ok, result = pcall(api.control, { action = "message", id = id,
     text = tostring(args.message or args.text or ""), idempotency_key = key }, ctx)
   if not ok or type(result) ~= "table" then return { error = "subagent_runtime_error", not_started = true } end
@@ -520,7 +531,7 @@ function M.message(args, ctx)
   -- which is what "send this once" means.
   local key = tostring(args.idempotency_key or "")
   if key == "" then key = "agent-control-message:" .. tostring(host.uuid()) end
-  local api = dofile("lua/core/subagents.lua")
+  local api = subagent()
   local ok, result = pcall(api.control, { action = "steer", id = id, text = text, idempotency_key = key }, ctx)
   if not ok or type(result) ~= "table" then return { error = "subagent_runtime_error" } end
   if result.error then

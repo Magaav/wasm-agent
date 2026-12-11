@@ -1,4 +1,4 @@
--- Local subagents: the policy half of the runtime.
+-- Local subagents: the IMPLEMENTATION of the capability. Its one entry point is lua/core/subagent.lua.
 --
 -- A subagent is a supervised child task with its own fresh context, its own
 -- session and bounded execution (docs/EXECUTION.md). Rust (`rust/wa-capabilities/src/subagents.rs`)
@@ -6,7 +6,16 @@
 -- owns everything an agent is allowed to decide: which profile, which exact
 -- tools, which prompt, which budgets and how a caller's ownership is derived.
 --
--- One public facade serves three callers: the model's `subagent` tool, the HTTP
+-- THE SURFACE IS NOT HERE (subagent redesign step 6b, GOAL "Subagent is a capability, so it is ONE module").
+-- `lua/core/subagent.lua` is what every other module calls - spawn/start, collect, cancel, resume, the
+-- completion event and the row reads - and it is what a fresh interpreter loads
+-- (rust/wa-host/src/main.rs). This file is behind that door: no module outside the capability
+-- (lua/core/subagent.lua, this file, lua/core/child_state.lua) may name it, and
+-- `scripts/test-subagent-single-module.lua` fails when one does. The globals below stay global-facing
+-- for the one caller that cannot be a Lua caller: the runtime calls `wa_subagents`, `wa_subagent_run` and
+-- `wa_orchestrator_tick` by name on a fresh interpreter.
+--
+-- Inside the module, one public facade serves three callers: the model's `subagent` tool, the HTTP
 -- control route (`wa_subagents(body, session)`), and a job delivery starting a
 -- specialist child. All three pass a `ctx` that the *server* built; no owner,
 -- depth or allowed-tool list is ever read from the request body.
@@ -1320,7 +1329,6 @@ function M.start(args, ctx)
     -- shell it is the admitted run's own session, and closing it would end a live child's thread.
     if not shell then pcall(memory.finish_session, session_id) end
     dofile('lua/core/completions.lua').watch(receipt.subagent_id,{user_id=ctx.user_id,role=ctx.role,remote=ctx.remote,session_id=receipt.parent_session_id})
-    dofile('lua/core/orchestration_mode.lua').record_admission(ctx,receipt)
     return receipt
   end
   receipt.profile = profile.id
@@ -1334,9 +1342,6 @@ function M.start(args, ctx)
         subagent = true, cwd = (memory.session_workspace and memory.session_workspace(receipt.session_id)) or nil })
     for _, text in ipairs(started.system_messages) do pcall(host.log, 'subagent start hook: ' .. tostring(text)) end
   end
-  -- The mode's floor lifts only on a real admission, and it lifts for this user turn: the
-  -- coordinator may act after it has delegated, and a resumed run of the same turn still may.
-  dofile('lua/core/orchestration_mode.lua').record_admission(ctx,receipt)
   dofile('lua/core/completions.lua').watch(receipt.subagent_id,ctx)
   return receipt
 end

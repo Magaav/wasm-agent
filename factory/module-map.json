@@ -24097,6 +24097,7 @@
       "id": "lua-core-subagents",
       "kind": "lua",
       "paths": [
+        "lua/core/subagent.lua",
         "lua/core/subagents.lua"
       ],
       "checks": [
@@ -24162,7 +24163,7 @@
         "whatsapp-go-retired",
         "wheel-lines-pty"
       ],
-      "note": "one lua/core file (factory-steps-1-3 C3, selection first): its whole-node rows are kept only when their node loads it (scripts/lib/whole-node-rows.sh), the checks that read it come from the ledger, and the Lua rows that read it from records/rows.tsv"
+      "note": "one lua/core file (factory-steps-1-3 C3, selection first): its whole-node rows are kept only when their node loads it (scripts/lib/whole-node-rows.sh), the checks that read it come from the ledger, and the Lua rows that read it from records/rows.tsv | one capability, one module (subagent redesign step 6b): lua/core/subagent.lua is the one entry point and lua/core/subagents.lua is its implementation"
     },
     {
       "id": "lua-core-telemetry",
@@ -63002,6 +63003,17 @@
       "note": "row for a worker direct tool call (landed unassigned)"
     },
     {
+      "id": "row-subagent-single-module",
+      "kind": "test",
+      "paths": [
+        "scripts/test-subagent-single-module.lua"
+      ],
+      "checks": [
+        "scripts/test-subagent-single-module.lua"
+      ],
+      "note": "a Lua row: the subagent capability's one entry point and nothing reaching past it (step 6b)"
+    },
+    {
       "id": "row-bash-path-lock",
       "kind": "test",
       "paths": [
@@ -63020,6 +63032,20 @@
       ],
       "checks": [],
       "note": "row for spawn locks (landed 11/12 unassigned: the map refused it)"
+    },
+    {
+      "id": "pipeline-lib-second-opinion",
+      "kind": "pipeline",
+      "paths": [
+        "scripts/lib/second-opinion.sh"
+      ]
+    },
+    {
+      "id": "pipeline-test-second-opinion",
+      "kind": "test",
+      "paths": [
+        "scripts/test-second-opinion.sh"
+      ]
     }
   ]
 }

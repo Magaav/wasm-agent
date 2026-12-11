@@ -11,12 +11,84 @@ operation (an external process) and not a run in the parent's session. The
 canonical definitions are in `ARCHITECTURE.md` §6 and `docs/EXECUTION.md`; this
 file specifies the local implementation.
 
+**This section is the design as it now stands after the subagent redesign; the sections below are the local implementation record, and where the two differ this section wins.**
+
+# Subagents: a session with locks
+
+This is the design as it now stands, after the redesign (mission
+`/home/victor/Work/missions/subagent-redesign/GOAL.md`). It replaces the profile-and-routing model
+described in the older sections below.
+
+## Three things only
+
+1. **A session.** One kind of thing. A child is a session with `parent_session_id` set, and its
+   lifecycle lives on that row (`kind`, `child_id`, `profile`, `state`, `result`, `error`,
+   `run_started_at`, `settled_at`, `lease_until`, `last_progress_at`, `delivered_at`,
+   `delivered_via`, `timeout_s`, `host_pid`, `host_boot`), written by the runtime and read by every
+   process. `lua/core/child_state.lua` owns the row: leases, `lost`, the one delivery.
+2. **`spawn(prompt, locks)`.** The parent chooses the child's locks, and a lock can only NARROW what the
+   parent holds (`lua/core/subagents.lua`, `M.narrow` / `M.preset`). An unknown lock key is refused; a
+   tool, path, node, budget or permission the parent lacks is refused by name together with what the parent
+   does hold.
+3. **One event.** When the child settles, the parent gets one completion and reads the child's session.
+   Delivery is a single compare-and-set on `delivered_at`, so an `await`, a `result` and a notice claim it
+   once between them.
+
+## The locks
+
+| lock | what it means | how it is enforced |
+|---|---|---|
+| `tools` | the tool names the child may use; a subset of the parent's and of the preset's | at admission and in the child's own dispatch |
+| `paths` | absolute roots the child may write | `write`/`edit` by name; `bash` by containment: the shell runs in a mount namespace whose only writable places are those roots (`lua/core/bash_containment.lua`) |
+| `nodes` | the destinations a placement may choose from; never chooses one | at placement |
+| `budget` | time, tokens, model | at admission and at each step boundary |
+| `may_land` | may land (the `integrate` path / the factory door's request) | `lua/core/integrate.lua` requires it; only a parent holding it can grant it |
+| `may_spawn` | may start a child from inside a script, once, as the script's last effect | the dispatch fence, then `subagent.start` |
+
+A lock never grants **deploy, Sentinel or `/update`**: those stay operator guards.
+
+**What containment is and is not** (measured, `bash_containment.lua`): it is a boundary on WRITES — a write
+outside the locked roots fails inside the command (`Read-only file system`), and `mount --bind` inside the
+sandbox is refused. It is NOT a read boundary (`--ro-bind / /` keeps the node readable; read is the
+`tools` lock's business), not a chroot, and not a security boundary: sockets of running services, the
+network and setuid helpers remain reachable. A node that cannot start the sandbox REFUSES the command by
+name (`bash_path_lock_unavailable`) instead of running it unconfined.
+
+## Profiles are saved lock presets
+
+`explore`, `orchestration-worker`, `guest` and an operator's own files are PRESETS: a lock set with a
+name. A preset is data, never authority - it is clamped against what the caller holds (`M.preset`), so
+`orchestration-worker` lands only because the session handing it out holds `may_land`.
+
+## Orchestration mode is permission
+
+The mode is one question: `may this session start a child?` With it on, `spawn`/`subagent` are declared
+from the start and no routing decision is required. With it off, a start is refused by name
+(`subagent_not_allowed`) and every other call runs directly. There is no routing gate, no `route_task`
+requirement: `route_task` survives one release as optional telemetry.
+
+## One module, and its gate
+
+The capability is `lua/core/subagent.lua` (the door) over `lua/core/subagents.lua` (implementation) and
+`lua/core/child_state.lua` (the row). Other modules reach it only through the door; the runtime boots the
+door. `scripts/test-subagent-single-module.lua` is the gate: it fails when a file outside the module names
+its internals, calls `host.subagent` directly, or loads the implementation by path - and it is a
+never-dropped row in the fast path.
+
+What still legitimately survives is listed, with the reader that keeps it alive, in
+`docs/SUBAGENT-DEAD-CODE.md`.
+
+## The envelope, in one line
+
+> A subagent is a session with a parent: `spawn(prompt, locks)` narrows what you hold, and one event comes
+> back when it settles.
+
 ## The seam: Rust owns lifetime, Lua owns policy
 
 | Concern | Owner | Where |
 | --- | --- | --- |
 | OS thread, capacity, cancellation flag, deadline, durable record, `await` | Rust | `rust/wa-capabilities/src/subagents.rs` |
-| Profile, tool allow-list, prompt, budgets, ownership derivation, child loop | Lua | `lua/core/subagents.lua`, `lua/core/agent.lua` |
+| Profile, tool allow-list, prompt, budgets, ownership derivation, child loop | Lua | `lua/core/subagent.lua` (the one entry point), `lua/core/subagents.lua`, `lua/core/agent.lua` |
 | Lease on the provider call | Rust (deadline) + Lua (between steps) | `host.http*` reads the thread-local task context |
 
 Rust never decides what a child may do; Lua never owns a thread or a record. A
@@ -38,13 +110,45 @@ host.subagent(action, args_json) -> JSON
   resolve  -> the child an idempotency key already owns, without a second run
 ```
 
-The Lua facade is one entrypoint used by every caller:
+### ONE ENTRY POINT: `lua/core/subagent.lua`
+
+Everything about a child is reached through **one surface**, `lua/core/subagent.lua`. Other modules call it;
+none of them keeps its own copy of a child's state, dofiles the implementation, or calls `host.subagent`:
 
 ```
-wa_subagents(body, auth_session) -> JSON     -- HTTP control (`POST /subagents`)
-subagents.control(args, ctx)                  -- the `subagent` tool and jobs
-wa_subagent_run(receipt_json) -> JSON         -- the child entrypoint (never model-callable)
+spawn/start      subagent.spawn(args, ctx)   subagent.start(args, ctx)   subagent.control(args, ctx)
+collect          subagent.status / .await / .result / .list / .lookup_session / .events / .profiles / .capacity
+cancel, resume   subagent.cancel(id, ctx)    subagent.resume(args, ctx)  subagent.message / .steer
+completion       subagent.watch(id, ctx)     subagent.completion(id, owner)
+row              subagent.row / .row_by_session / .view / .reap / .reap_expired / .live_children / .in_tree
+                 subagent.result_of / .claim_delivery                     (the ONE delivery compare-and-set)
+row writes       subagent.claim / .renew_lease / .settle / .set_spec / .spec / .backfill
+policy           subagent.narrow / .preset / .holds / .locked / .resolve_profile / .selection / .settlement
+                 subagent.RETRYABLE_ADMISSION / .LOCK_KINDS / .LOCK_ORDER
+runtime seam     subagent.runtime(action, args)   -- the runtime's own record, unmerged and unclaimed
+                 subagent.self_state()            -- the child's own cancel/deadline view
+slots, tick      subagent.slot_guard / .slot_release / .orchestrator_tick / .record_tick / .selfloop_tick_state
 ```
+
+The three globals the runtime calls by name on a fresh interpreter come from that file too, because loading
+the implementation is what publishes them: `wa_subagents(body, session)` (HTTP control, `POST /subagents`),
+`wa_subagent_run(receipt_json)` (the child entrypoint, never model-callable) and `wa_orchestrator_tick()`
+(the node's placement tick). `rust/wa-host/src/main.rs` boots `lua/core/subagent.lua` - not the
+implementation - for every interpreter it builds.
+
+The capability is three files plus the runtime behind `host.subagent`: `lua/core/subagent.lua` (the door),
+`lua/core/subagents.lua` (the policy and the verbs), `lua/core/child_state.lua` (the lifecycle on the
+child's session row), `rust/wa-capabilities/src/subagents.rs` and `subagents/session_row.rs`. The door's own
+header says what it deliberately does **not** own: deploy/install/restart, Sentinel and `/update`, and the
+landing decision (`may_land` is reported, `integrate` decides). None of those is a lock any session, parent
+or child, can grant.
+
+**The gate**: `scripts/test-subagent-single-module.lua` fails when a file outside the module names the
+implementation or the row store, calls `host.subagent`, reaches the implementation's internal names, or has
+an interpreter loader boot the implementation by path. It reads the tree itself (`git ls-files`), so a new
+file is covered the day it is added, and it strips comments first (a comment that names the implementation is
+documentation, not a call). Test rows under `scripts/` are out of scope on purpose: they drive the
+implementation directly, which is how its verbs are pinned.
 
 `ctx` is built by the server. **No owner, depth or allowed-tool list is read from
 a request body.** The HTTP facade resolves the user from the authenticated session

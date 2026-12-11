@@ -1809,7 +1809,7 @@ local function node_capability(capability, args, caller, request)
       -- delivery whose answer it never received.
       resolve=true }
     if not allowed[args.action or "list"] then return { error="forbidden_peer_action" } end
-    return dofile("lua/core/subagents.lua").control(args, {
+    return dofile("lua/core/subagent.lua").control(args, {
       user_id=author, role=users.normalize(caller.role), node_id=nodeslib.node_name(),
       session_id=tostring(args.parent_session_id or ""), remote=true,
       placement=args.placement,
