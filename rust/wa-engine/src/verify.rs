@@ -47,12 +47,15 @@ pub fn verify(folder: &Path, root: &Path, map: &Map, store: &Store) -> Result<Re
     if lock.digest != release_record.lock_digest {
         bail!("verify: the folder's release record names lock {}, but its lock.json says {} - the release is not one thing", release_record.lock_digest, lock.digest);
     }
-    let scratch = std::env::temp_dir().join(format!("wa-release-verify-{}-{}", std::process::id(), &lock.digest[..8.min(lock.digest.len())]));
+    // A COUNTER, not just the digest: two verifications of the SAME release in one process (a test that
+    // verifies a good release and a tampered copy of it) derive the same digest, so a digest-only name
+    // made them share one scratch directory - measured 11/12: the tampered check read the good release's
+    // bytes and answered green. Each call gets its own directory by construction.
+    static VERIFY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = VERIFY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let scratch = std::env::temp_dir().join(format!("wa-release-verify-{}-{}-{seq}", std::process::id(), &lock.digest[..8.min(lock.digest.len())]));
     let _ = fs::remove_dir_all(&scratch);
     fs::create_dir_all(&scratch).map_err(|error| crate::Error::Io(scratch.clone(), error))?;
-    let previous_dir = std::env::var("WA_COMPONENTS_DIR").ok();
-    // The loader reads the component directory from the environment: point it at the release's own bytes for the run.
-    std::env::set_var("WA_COMPONENTS_DIR", &scratch);
 
     let mut modules = Vec::new();
     let mut untested = Vec::new();
@@ -88,7 +91,7 @@ pub fn verify(folder: &Path, root: &Path, map: &Map, store: &Store) -> Result<Re
         }
         // The module directory is only used for the manifest lookup inside run_one; the artifact is already staged in scratch.
         let module_dir = root.join(map.get(id).and_then(|module| module.paths.first()).map(|pattern| pattern.trim_end_matches("/**")).unwrap_or("."));
-        let outcomes: Vec<prove::Outcome> = fixtures.iter().map(|(_, fixture)| prove::run_one(id, fixture, &module_dir)).collect();
+        let outcomes: Vec<prove::Outcome> = fixtures.iter().map(|(_, fixture)| prove::run_one_with(id, fixture, &module_dir, Some(&scratch))).collect();
         let failed = outcomes.iter().filter(|outcome| !outcome.ok).count();
         modules.push(Verified {
             module: id.clone(),
@@ -97,10 +100,6 @@ pub fn verify(folder: &Path, root: &Path, map: &Map, store: &Store) -> Result<Re
             verdict: if failed == 0 { "green".into() } else { "red".into() },
             failures: outcomes.iter().filter(|outcome| !outcome.ok).map(|outcome| outcome.detail.clone()).collect(),
         });
-    }
-    match previous_dir {
-        Some(dir) => std::env::set_var("WA_COMPONENTS_DIR", dir),
-        None => std::env::remove_var("WA_COMPONENTS_DIR"),
     }
     let _ = fs::remove_dir_all(&scratch);
     let _ = store;
