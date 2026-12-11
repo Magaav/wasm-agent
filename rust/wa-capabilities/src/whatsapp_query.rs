@@ -424,6 +424,14 @@ fn ask_in(q: &wa_queue::Queue, op: seam::Op, args: &Value, wait_ms: u64, build: 
     settle(q, op, id, wait_ms)
 }
 
+/// THE DOOR AS THE ENGINE SEES IT (plan section 20, step (b)). One question, by op name, answered from the settled job -
+/// the same call a tool makes, made public so a service *proof* can ask the module something without going through Lua.
+/// The grant is the component's own manifest and `wait_ms` is the shared bound (`serve::wait_ms`), so a proof cannot ask
+/// for more than a served call may.
+pub fn ask_op(op: &str, args: &Value, wait_ms: u64) -> Value {
+    ask_text(op, args, wait_ms)
+}
+
 /// [`ask`] for an op named as data.
 fn ask_text(op: &str, args: &Value, wait_ms: u64) -> Value {
     ask_text_in(&queue(), op, args, wait_ms, &component_build())
