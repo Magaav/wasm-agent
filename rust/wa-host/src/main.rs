@@ -690,7 +690,7 @@ fn main() {
         if let Err(error) = state.do_string(&core_source("lua/core/server.lua"), "lua/core/server.lua") {
             eprintln!("lua error: {error}");
         }
-        if let Err(error) = state.do_string(&core_source("lua/core/subagents.lua"), "lua/core/subagents.lua") {
+        if let Err(error) = state.do_string(&core_source("lua/core/subagent.lua"), "lua/core/subagent.lua") {
             eprintln!("lua error: {error}");
         }
         state
@@ -839,7 +839,7 @@ fn main() {
             eprintln!("lua error: {error}");
             std::process::exit(1);
         }
-        if let Err(error) = lua.do_string(&core_source("lua/core/subagents.lua"), "lua/core/subagents.lua") {
+        if let Err(error) = lua.do_string(&core_source("lua/core/subagent.lua"), "lua/core/subagent.lua") {
             eprintln!("lua error: {error}");
             std::process::exit(1);
         }
@@ -999,7 +999,7 @@ fn main() {
         return;
     }
 
-    if let Err(error) = lua.do_string(&core_source("lua/core/subagents.lua"), "lua/core/subagents.lua") {
+    if let Err(error) = lua.do_string(&core_source("lua/core/subagent.lua"), "lua/core/subagent.lua") {
         eprintln!("lua error: {error}");
         std::process::exit(1);
     }

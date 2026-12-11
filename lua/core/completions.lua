@@ -24,12 +24,15 @@ local nodes=dofile('lua/core/nodes.lua')
 local workspaces=dofile('lua/core/workspaces.lua')
 local M={}
 local scan_after=0
--- The child's lifecycle on its session row (subagent redesign phase 1): its settled result, its lease and its ONE
--- delivery. Loaded lazily, like the settlement policy below.
-local child_state_module
-local function child_state()
-  child_state_module=child_state_module or dofile('lua/core/child_state.lua')
-  return child_state_module
+-- THE SUBAGENT CAPABILITY'S ONE ENTRY POINT (lua/core/subagent.lua). The child's lifecycle is on its session
+-- row (phase 1) and this outbox READS it through the capability - its settled result, its lease and its ONE
+-- delivery - never by dofileing the row store: the outbox is a caller of subagents, not a second owner of
+-- their state. Loaded at first use, like the settlement policy below (the implementation loads this module
+-- too, so a load-time cycle would never end).
+local subagent_module
+local function subagent()
+  subagent_module=subagent_module or dofile('lua/core/subagent.lua')
+  return subagent_module
 end
 -- The outbox is written on the node's placement tick every two seconds while runs, lanes and the CLI
 -- write the same ledger, so its statements take the node's contention policy
@@ -77,7 +80,7 @@ local function settlement_of(profile_id,api)
   local policy=type(api)=="table" and api.settlement
   if type(policy)~="function" then
     if settlement_policy==nil then
-      local ok,module=pcall(dofile,'lua/core/subagents.lua')
+      local ok,module=pcall(dofile,'lua/core/subagent.lua')
       settlement_policy=(ok and type(module)=="table") and module or false
     end
     policy=settlement_policy and settlement_policy.settlement
@@ -133,7 +136,7 @@ local function evaluation_packet(row,result,profile_id)
   -- THE REPORT IS READ FROM THE SESSION ROW when the receipt does not carry it (measured: a `status` receipt never
   -- carries `result`, so every packet said report=absent/delivery_unreported although the child's reply was full).
   if result.result==nil and result.subagent_id then
-    local ok,value=pcall(function() return child_state().result_of(tostring(result.subagent_id)) end)
+    local ok,value=pcall(function() return subagent().result_of(tostring(result.subagent_id)) end)
     if ok and value~=nil then result.result=value end
   end
   local inner=type(result.result)=="table" and result.result or {}
@@ -249,7 +252,7 @@ local function deliver(row,boot)
   -- is not announced again; a notice that was claimed and then deferred (capacity, a deploy) finds its own claim.
   -- A child with no session row (a peer's, a record older than the rows) has nothing to claim and is delivered as before.
   do
-    local ok,won,child=pcall(function() return child_state().claim_delivery(tostring(row.target_id or ''),'notice') end)
+    local ok,won,child=pcall(function() return subagent().claim_delivery(tostring(row.target_id or ''),'notice') end)
     if ok and child and not won and child.delivered_via~='notice' then
       exec("UPDATE child_completions SET state='skipped',detail=? WHERE child_id=? AND state='dispatching'",
         {'already delivered via '..tostring(child.delivered_via)..'; no second notice',row.child_id})
@@ -315,7 +318,7 @@ local function settle(row,api,boot)
   local result=api.control({action='status',id=row.target_id},{user_id=row.owner,role=user.role,session_id=row.parent_session})
   -- A settlement the parent already received (an await or a result returned it) owes no notice and no wake.
   if result.subagent_id and result.settled and result.delivered_via==nil then
-    local ok,child=pcall(function() return child_state().row(tostring(result.subagent_id)) end)
+    local ok,child=pcall(function() return subagent().row(tostring(result.subagent_id)) end)
     if ok and child and child.delivered_at and tostring(child.delivered_via or '')~='notice' then
       result.delivered_via=child.delivered_via
     end
@@ -397,9 +400,9 @@ function M.tick(api)
   -- `lost` - so a child whose process died is a settlement this tick delivers, not a row that watches for ever.
   do
     local ok,why=pcall(function()
-      local cs=child_state()
-      cs.backfill(memory)
-      cs.reap_expired()
+      local capability=subagent()
+      capability.backfill(memory)
+      capability.reap_expired()
     end)
     if not ok then pcall(host.log,'completion outbox: child session rows: '..tostring(why)) end
   end
