@@ -867,6 +867,8 @@ export TMPDIR="$work/tmp" GATE_ROOT="$work"
 # they make under it.
 mkdir -p "$work/rows" 2>/dev/null || true
 export WA_TEST_ROOT="$work/rows"
+# ONE STOP FILE PER RUN, exported so a `bash -c` worker sees the same one.
+FAST_STOP_FILE="$work/stop"; export FAST_STOP_FILE WA_FAST_STOP; rm -f "$FAST_STOP_FILE" 2>/dev/null || true
 export FAST_BIN="$bin" FAST_ROOT="$(native "$ROOT")" FAST_WORK="$work" NAMED_SKIPS="$named_skips"
 # THE LEDGER (06/12, WA_LEDGER=1; scripts/lib/fast-ledger.sh): a row that passed is not run again while everything
 # it read is unchanged. Off unless asked for, and then the runner is exactly what it was.
@@ -876,8 +878,23 @@ export -f wa_ledger_on wa_ledger_never_lua wa_ledger_check wa_ledger_trace_file 
 mkdir -p "$FAST_WORK/logs"
 # The definition of "run this test hermetically" lives in scripts/lib/fast-row-exec.sh, so the
 # watchdog test can RUN it instead of grepping for it.
+# STOP AT THE FIRST RED (11/12). A red is paid twice: the run that finds it, and the run that proves the fix -
+# measured today that was 3499 s of 9770 s of proof time (plan section 18). A landing proof therefore stops its row
+# batch at the first red instead of paying for the rows behind it. WA_FAST_STOP=first-red arms it and only the prove
+# door sets that: a health run and a full run keep judging everything, because their job is the whole tree.
+wa_fast_stop_armed() { [ "${WA_FAST_STOP:-}" = first-red ]; }
+wa_fast_stopped() { wa_fast_stop_armed && [ -e "${FAST_STOP_FILE:-/nonexistent}" ]; }
+wa_fast_stop() { wa_fast_stop_armed && : > "${FAST_STOP_FILE:-/nonexistent}" 2>/dev/null; return 0; }
+export -f wa_fast_stop_armed wa_fast_stopped wa_fast_stop
 run_lua() { # <script> -> one TSV row: exit, ms, script, verdict line, verdict kind
   f=$1; s=$(fast_now_ms); code=0; kind=ok
+  # BEFORE THE WORK: a row that will not run is a named skip, never a pass, so a run that stopped early cannot read
+  # as a complete one.
+  if wa_fast_stopped; then
+    record_row skip lua "$f" 0 0 0 "not run: the run stopped at the first red (${FAST_STOP_ROW:-a row})"
+    printf '0\t0\t%s\tnot run: the run stopped at the first red\tnotrun\n' "$f"
+    return
+  fi
   # THE LEDGER FIRST: a row whose recorded inputs are all unchanged passed already, and is not started.
   local ledger_trace='' ledger_line=''
   if wa_ledger_on && ! wa_ledger_never_lua "$f"; then
@@ -941,6 +958,7 @@ run_lua() { # <script> -> one TSV row: exit, ms, script, verdict line, verdict k
     if [ -n "$ledger_trace" ] && ! grep -q '^SKIP ' "$out" 2>/dev/null; then wa_ledger_store "lua:$f" "$ledger_trace" "$ms"; fi
   else
     record_row fail lua "$f" "$c" "$ms" "$( { [ "$kind" = environment ] || [ "$kind" = hung ]; } && echo 1 || echo 0)" "$(first_error_of "$out")"
+    FAST_STOP_ROW=$f; wa_fast_stop "$f"
   fi
   printf '%s\t%s\t%s\t%s\t%s\n' "$c" "$ms" "$f" "$(printf '%s' "$last" | tr '\t' ' ' | cut -c1-160)" "$kind"
 }
@@ -975,6 +993,14 @@ if [ -n "$envrows" ]; then
   done <<< "$envrows"
 fi
 lua_total=$(wc -l < "$work/lua.list"); lua_fail=$(awk -F'\t' '$1!=0' "$work/lua.tsv" | wc -l)
+# THE ROWS THE STOP KEPT FROM RUNNING, counted and named: a skip is never a pass.
+lua_notrun=$(awk -F'\t' '$5=="notrun"' "$work/lua.tsv" | wc -l)
+# A SKIP IS NOT A PASS, and the line says so: the reader sees that the run stopped, which row stopped it, and how many
+# rows were never asked. The result file records each of them as a named skip with the reason.
+if [ "${lua_notrun:-0}" -gt 0 ]; then
+  echo "fast: ${lua_notrun} row(s) NOT RUN: the run stopped at the first red (${FAST_STOP_ROW:-unknown}); they are named in the result as not-run"
+  skipped=$((skipped + lua_notrun))
+fi
 envleft=$(awk -F'\t' '$1!=0 && $5=="environment"' "$work/lua.tsv" | wc -l)
 # (gate-stays-fast 1) The per-row cost table needs yesterday's rows too: the git-path file above is
 # OVERWRITTEN by every run, and main-health keeps only the latest record, so the trend over twenty runs
@@ -2264,6 +2290,9 @@ check worker-gate bash scripts/test-worker-gate.sh
 # not invalidate the signature - the 13/11 failure that needed a hand-frozen build (the lua-tree record is
 # covered by the same row).
 check fast-rows bash scripts/test-fast-rows.sh
+# THE STOP AT THE FIRST RED (plan step 5): the switch's three helpers, read out of this file, plus the wiring that puts
+# them in run_lua's path and arms them only at the prove door. It does not run a batch - that needs a binary.
+check fast-stop-first bash scripts/test-fast-stop-first.sh
 # THE MAP FROM A CHANGED FILE TO THE ROWS THAT RENDER IT (scripts/lib/fast-rows.sh), the command a narrowed
 # run is built from (scripts/required-rows.sh) and the stated default for a path nothing accounts for: the
 # three landings of 23/11 (_orch/bisect-reds.out) were all a narrowed run that drew nothing of what it changed.
