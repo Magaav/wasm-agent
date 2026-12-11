@@ -60,6 +60,7 @@ import {deployGate} from './lib/deploy-gate.mjs';
 import {sessionContext} from './lib/lane-guard.mjs';
 import {holdLease, releaseLease, tryLease} from './lib/sqlite-lease.mjs';
 import {takeDoorSlotSync, releaseDoorSlot} from './lib/door-slots.mjs';
+import {proveSlots, proveEnvironment} from './lib/prove-budget.mjs';
 import {SHIP_CHECK, shipOutcome} from './lib/ship-select.mjs';
 import {proofRecordLine, proofRecords, parseProofLog, buildProofRecord, ownRowsNotJudged,
   proofWindows, proofStatusLine, proofTableRows, proofTableLine, PROOF_TABLE_HEADER} from './lib/proof-records.mjs';
@@ -401,6 +402,11 @@ const QUEUE_CODE = ['scripts/landing-queue.mjs', 'scripts/parse-check.mjs', 'scr
   // without it cannot start: measured 02/12 in stack-3b, the re-exec case of the lane row died with MODULE_NOT_FOUND
   // proof-records.mjs. A change to it is a change to the queue's rules, exactly as door-slots.mjs and parse-check.mjs.
   'scripts/lib/proof-records.mjs',
+  // prove-budget.mjs is IMPORTED by this file (the prove slots and each prove row jobs): a re-exec snapshot without
+  // it could not start. MEASURED 11/12: this file first imported it without listing it here, and the lane row went red
+  // exactly the way proof-records.mjs did on 02/12 - the re-exec died, the waiter re-enqueued, and the grant never
+  // came. A change to it is a change to the queue rules.
+  'scripts/lib/prove-budget.mjs',
   // lane-guard.mjs is IMPORTED by this file (the session guard land/reconcile refuse with, moved here 04/12 so
   // scripts/lane-owner.mjs shares it): a snapshot without it could not start, and a change to it is a change to the
   // queue's rules (test-landing-queue-lane's re-exec row, 04/12).
@@ -1821,10 +1827,9 @@ function repoIdentity(canonical) {
 }
 
 // A BOUND ON CONCURRENT PROVES (amendment 2). Five workers ending together meant five ship checks (some whole plans,
-// ~40 min each) on one node and every red one in ONE base tree. A prove takes one of WA_PROVE_SLOTS slots (default 2)
+// ~40 min each) on one node and every red one in ONE base tree. A prove takes one of WA_PROVE_SLOTS slots (default: about a third of the cores)
 // as a lease in <git dir>/wa-factory - the same primitive the off-lease line uses - and its base tree is the slot's
 // own (ship-base-work-<slot>). A prove that finds both taken waits, and says whose work it is waiting for.
-const proveSlots = () => Math.max(1, Number(process.env.WA_PROVE_SLOTS || 2) || 2);
 const proveSlotDir = items => path.join(items, 'prove-slots');
 const proveSlotFile = (items, slot) => path.join(proveSlotDir(items), `slot-${slot}.json`);
 
@@ -2005,7 +2010,8 @@ async function commandProve(options) {
     // ITS OWN BASE TREE, PER SLOT (amendment 01/12 16:00Z, and amendment 2): a red proof re-runs its names on main in a
     // tree no other slot writes, so a worker's proof never waits on the door's, the off-lease line's or another
     // proof's base lock.
-    const env = {...checksEnvironment(canonical), WA_SHIP_BASE: base, WA_SHIP_BASE_NAME: 'ship-base-work-' + slot.slot};
+    const env = proveEnvironment(checksEnvironment(canonical), base, slot.slot,
+      Math.max(1, proveSlotHolders(items, proveSlots()).length));
     const planRun = spawnSync('bash', ['scripts/ship-check.sh', '--plan'], {cwd: worktree.path, encoding: 'utf8', timeout: 300000, env});
     const planLine = String(planRun.stdout || '').split('\n').find(line => line.startsWith('plan ')) || '';
     const failedFile = path.join(dir, 'prove-failed-' + proveSlug(branch) + '-' + head.slice(0, 12) + '.tsv');

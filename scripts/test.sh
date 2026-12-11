@@ -296,6 +296,7 @@ gate_run node scripts/test-landing-queue-ship.mjs
 gate_run node scripts/test-landing-queue-train.mjs
 gate_run node scripts/test-landing-queue-lane.mjs
 gate_run node scripts/test-landing-queue-prove.mjs
+gate_run node scripts/test-prove-budget.mjs
 gate_run node scripts/test-landing-queue-seat.mjs
 # THE INVENTORY STAYS AN INVENTORY (Fable 27/11): every private wait below the shared 60 s and every crate that crosses a
 # queue or a socket must be named in docs/missions/reports/seam-inventory.md, and the inventory must carry at least one
