@@ -3681,6 +3681,9 @@
       ],
       "wit": [
         "wit/whatsapp/"
+      ],
+      "tests": [
+        "fixtures/wa-whatsapp/**"
       ]
     },
     {
