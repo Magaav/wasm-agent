@@ -1,0 +1,7 @@
+{
+  "name": "the op table answers without a socket",
+  "tool": "constants",
+  "arguments": {},
+  "expect": {"ok": true},
+  "why": "the first promise of a service that talks to a network: the contract it serves can be read with no network at all. If this needs a socket, every caller's test does too."
+}
