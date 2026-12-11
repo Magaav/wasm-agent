@@ -75,16 +75,43 @@ end
 -- Tests inject a runtime identity (and drop it) without a native capacity call.
 function M.set_runtime(value) identity = value end
 
+-- The operating system's own answer to the question below, for a runtime that does not implement it. `kill -0`
+-- reads a process without signalling it, and host.exec answers a JSON string whose `code` is 0 only when the
+-- process is there - the same fact session_row.rs reads from /proc. nil when the command cannot be run at all.
+local function os_alive(pid)
+  local ok, raw = pcall(host.exec, 'kill -0 ' .. tostring(pid) .. ' 2>/dev/null', '', 20)
+  if not ok then return nil end
+  if type(raw) == 'string' then
+    local decoded_ok, decoded = pcall(json.decode, raw)
+    raw = decoded_ok and decoded or nil
+  end
+  local code = type(raw) == 'table' and tonumber(raw.code) or nil
+  if code == nil then return nil end
+  return code == 0
+end
+
 -- The process that leased a row: alive (true), gone (false) or "cannot tell" (nil, read as alive).
+--
+-- MEASURED (step 3, on this branch rebased onto main's P6): run under an installed `wa` older than this checkout's
+-- rust, `subagents control "alive"` answered `unknown_subagent_action` for EVERY pid, so the reading process could
+-- not ask the question at all - and `l-1`, whose host was gone, was counted live and held its parent's slot for
+-- ever. That is defect F again, not by the judging rule (that pid was its own, reaped and not reused: `ps -p` had
+-- nothing) but by a runtime that does not KNOW the question being read as one that cannot ANSWER it. A runtime
+-- that never implemented `alive` is answered by the operating system instead, so an unknown never keeps a slot.
 function M.host_alive(pid)
   pid = tonumber(pid) or 0
   if pid <= 0 then return false end
   local ok, raw = pcall(host.subagent, 'alive', json.encode({ pid = pid }))
-  if not ok then return nil end
-  local value = json.decode(raw) or {}
-  if value.alive == true then return true end
-  if value.alive == false then return false end
-  return nil
+  if ok and type(raw) == 'string' then
+    local decoded_ok, decoded = pcall(json.decode, raw)
+    local value = decoded_ok and type(decoded) == 'table' and decoded or nil
+    if value then
+      if value.alive == true then return true end
+      if value.alive == false then return false end
+      if value.error == nil then return nil end -- asked, and this platform has no answer: read as alive
+    end
+  end
+  return os_alive(pid)
 end
 
 function M.row(child_id)
