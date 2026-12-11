@@ -3035,7 +3035,7 @@
         "wit/vision/"
       ],
       "tests": [
-        "fixtures/vision/**"
+        "fixtures/vision/proof/**"
       ]
     },
     {
