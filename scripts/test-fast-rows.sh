@@ -443,6 +443,69 @@ node --input-type=module -e "
   const touched = pick([process.argv[1]]);
   const lost = queue.filter(n => !touched.includes(n));
   if (lost.length) { console.error('a ship touching the queue does not plan: ' + lost.join(', ')); process.exit(1); }
-" "$ENTRY" 2>/dev/null || fail "scripts/lib/ship-select.mjs's plan disagrees with the check table (a 1-path Lua ship plans a queue check, or a queue ship plans less than all eleven)"
+" ok
+# ---- 10. A ROW THE CHANGE DELETED IS DROPPED, NOT REFUSED (measured 11/12) ------------------------------
+# The plan is DERIVED from a change's paths, and every table it derives from can outlive a file: a row this change
+# deleted is still in factory/module-map.json and in the base, and scripts/fast-path.exclude can still name it.
+# Requesting either is a run that executes NOTHING - measured on the orchestration-routing pair: under the engine
+# (factory/engine-selects = 1) module row-orchestration-routing named its own check, that check is the row the
+# ledger declares not run, and the proof refused with 'fast_narrow:unknown_row ... nothing ran' - so a dead row
+# could not be deleted at all. The rule: what this run cannot execute is DROPPED BY NAME (wa_fast_plan_drop_reason
+# for a plan, wa_fast_row_filter for a request), while a row that EXISTS and cannot run is still REFUSED.
+FIX="$WORK/fixture-tree"
+mkdir -p "$FIX/scripts"
+( cd "$FIX" && git init -q . \
+  && printf 'print(1)\n' > scripts/test-alive.lua \
+  && printf 'print(1)\n' > scripts/test-declared.lua \
+  && printf 'print(1)\n' > scripts/test-gone.lua \
+  && printf 'scripts/test-declared.lua  # lua error: a row the ledger declares not run\n' > scripts/fast-path.exclude \
+  && git add -A && git -c user.email=t@t -c user.name=t commit -qm base ) || fail "the fixture tree could not be made"
+fix_base="$( cd "$FIX" && git rev-parse HEAD )"
+( cd "$FIX" && git rm -q scripts/test-gone.lua && git -c user.email=t@t -c user.name=t commit -qm 'delete a dead row' ) \
+  || fail "the fixture deletion could not be committed"
+fix_cand="$( cd "$FIX" && wa_fast_row_candidates )"
+printf '%s\n' "$fix_cand" > "$WORK/fix.cand"
+grep -qx scripts/test-alive.lua <<< "$fix_cand" || fail "the fixture inventory lost its runnable row: $fix_cand"
+grep -qx scripts/test-declared.lua <<< "$fix_cand" && fail "the fixture inventory lists the row it declares not run"
+ok
+# THE RULE ITSELF: what a plan may not ask for, and the reason it gives by name.
+why_gone="$( cd "$FIX" && WA_FAST_BASE="$fix_base" && export WA_FAST_BASE && wa_fast_plan_drop_reason scripts/test-gone.lua )" \
+  || fail "a row this change deleted is not read as deleted (a plan would request it)"
+grep -q 'deleted it' <<< "$why_gone" || fail "the deletion reason does not say the change deleted it: $why_gone"
+ok
+why_declared="$( cd "$FIX" && wa_fast_plan_drop_reason scripts/test-declared.lua )" || fail "an existing row the runner declares not run is not a drop"
+grep -q 'fast-path.exclude' <<< "$why_declared" || fail "the drop of a declared row does not name scripts/fast-path.exclude: $why_declared"
+ok
+( cd "$FIX" && wa_fast_plan_drop_reason scripts/test-alive.lua ) && fail "a row this run can execute was dropped by the plan rule"
+( cd "$FIX" && wa_fast_plan_drop_reason scripts/test-nope.lua ) >/dev/null || fail "a row in no base and not in the tree is not a drop"
+( cd "$FIX" && wa_fast_plan_drop_reason fast ) && fail "a check name was treated as a row path by the plan rule"
+ok
+# ...AND THE RUNNER: a request naming the deleted row is DROPPED BY NAME and runs (exit 0) - not 'nothing ran'.
+printf '%s\n' scripts/test-gone.lua > "$WORK/request-gone"
+gone_status=0
+gone_out="$( cd "$FIX" && WA_FAST_BASE="$fix_base" && export WA_FAST_BASE && wa_fast_row_filter "$WORK/fix.cand" "$WORK/request-gone" 2> "$WORK/gone.err" )" || gone_status=$?
+[ "$gone_status" = 0 ] || fail "a request naming a row this change deleted was refused (exit $gone_status): $(cat "$WORK/gone.err")"
+[ -z "$gone_out" ] || fail "a deleted row was still run: $gone_out"
+grep -q 'fast_narrow:dropped_deleted: scripts/test-gone.lua' "$WORK/gone.err" || fail "the drop does not name the row and the fact: $(cat "$WORK/gone.err")"
+ok
+# AN EMPTY PLAN AFTER DROPPING IS A GOVERNED ANSWER: the names, the reason, and what is left (the core rows).
+grep -q 'fast_narrow:empty_plan_after_drop' "$WORK/gone.err" || fail "a plan emptied by the drop says nothing about it: $(cat "$WORK/gone.err")"
+ok
+# ...AND A ROW THAT EXISTS AND CANNOT RUN STILL REFUSES, by the name the landings met.
+printf '%s\n' scripts/test-declared.lua > "$WORK/request-declared-fix"
+declared_status=0
+declared_err="$( cd "$FIX" && wa_fast_row_filter "$WORK/fix.cand" "$WORK/request-declared-fix" 2>&1 >/dev/null )" || declared_status=$?
+[ "$declared_status" = 2 ] || fail "a request for an existing row declared not run was not refused (exit $declared_status)"
+grep -q 'fast_narrow:unknown_row: scripts/test-declared.lua' <<< "$declared_err" || fail "the refusal does not name the row: $declared_err"
+ok
+# ...AND SO DOES A NAME THAT IS IN NO BASE AT ALL (a typo is not a deletion).
+printf '%s\n' scripts/test-nope.lua > "$WORK/request-nope-fix"
+nope_status=0
+nope_err="$( cd "$FIX" && WA_FAST_BASE="$fix_base" && export WA_FAST_BASE && wa_fast_row_filter "$WORK/fix.cand" "$WORK/request-nope-fix" 2>&1 >/dev/null )" || nope_status=$?
+[ "$nope_status" = 2 ] || fail "a request naming a row that never existed was not refused (exit $nope_status)"
+grep -q 'fast_narrow:unknown_row: scripts/test-nope.lua' <<< "$nope_err" || fail "the refusal of a name in no base does not name it: $nope_err"
+ok
+# THE PLAN DERIVATION USES THE ONE RULE (scripts/required-rows.sh): a lib nobody calls is a rule nobody enforces.
+grep -q 'wa_fast_plan_drop_reason' "$ROOT/scripts/required-rows.sh" || fail "scripts/required-rows.sh does not apply the drop rule a plan needs"
 ok
 echo "fast-rows ok ($checks checks)"

@@ -414,10 +414,70 @@ wa_fast_row_skips() {
   done < <(sed -n 's/^\(scripts\/test-[^ #]*\.lua\)[[:space:]]*\(#\)\{0,1\}[[:space:]]*\(.*\)$/\1	\3/p' scripts/fast-path.exclude 2>/dev/null)
 }
 
+# <path> -> THE FACT OF THE DIFF: this path is in the base and not in this tree, so this change DELETED it.
+# A deletion is only a fact of a diff, so it is read against a base: WA_FAST_BASE when the caller knows one, else
+# the merge base with main (then origin/main) - the same order wa_fast_changed_paths resolves, so the two cannot
+# disagree about which paths a change removed. No base, an unreadable base, or a path that is still here answers
+# "not a deletion" (1): a caller that must refuse has then to refuse for its own reason, never on a guess.
+wa_fast_row_deleted_by_this_diff() {
+  local path="${1:-}" base="${WA_FAST_BASE:-}"
+  [ -n "$path" ] && [ ! -e "$path" ] || return 1
+  if [ -z "$base" ]; then
+    if git rev-parse --verify -q main >/dev/null 2>&1; then
+      base=$(git merge-base HEAD main 2>/dev/null) || base=""
+    elif git rev-parse --verify -q origin/main >/dev/null 2>&1; then
+      base=$(git merge-base HEAD origin/main 2>/dev/null) || base=""
+    fi
+  fi
+  [ -n "$base" ] || return 1
+  git rev-parse --verify -q "$base^{commit}" >/dev/null 2>&1 || return 1
+  git cat-file -e "$base:$path" 2>/dev/null
+}
+
+# <name> -> WHY A PLAN MUST DROP <name> FROM THE ROWS IT REQUESTS, on stdout (exit 0), or nothing (exit 1) when
+# <name> is not a Lua row path at all (a check name, a file: left alone) or is a row this run can execute.
+#
+# THE PLAN IS DERIVED AND THE RUNNER IS THE AUTHORITY. A plan is built from a change's paths - the naming rule, the
+# map, the record, and under the engine the module map's own checks - and every one of those tables can outlive a
+# file: a row deleted by this change is still in factory/module-map.json and in the base, and one scripts/fast-
+# path.exclude declares not run is still in the tree. Requesting either is a run that executes NOTHING
+# (fast_narrow:unknown_row: measured 11/12, the orchestration-routing pair: the engine planned module
+# row-orchestration-routing and its check - the excluded row itself - came back in required-rows.sh's answer, so
+# the proof refused with "nothing ran" and a dead row could not be deleted at all). So the DERIVATION drops what
+# the runner cannot execute, by name, and requests nothing for it.
+#
+# THIS IS NOT THE REFUSAL BEING WEAKENED: this function only says what a plan may ASK FOR. scripts/fast.sh's own
+# filter (wa_fast_row_filter) still refuses a request that names an existing row it cannot run (the pinned
+# land-20261118T172243Z refusal), and a name that is neither in the tree nor in any base.
+wa_fast_plan_drop_reason() {
+  local name="${1:-}" excluded
+  # ONLY the shape a WA_FAST_ROWS file may carry: scripts/test-<name>.lua. A check name, a document or a nested
+  # path is not this rule's business and is left exactly as it came.
+  case "$name" in scripts/test-*.lua) ;; *) return 1 ;; esac
+  case "$name" in */*/*) return 1 ;; esac
+  if [ -f "$name" ]; then
+    excluded=$(sed -n 's/^\(scripts\/test-[^ #]*\.lua\).*/\1/p' scripts/fast-path.exclude 2>/dev/null)
+    if grep -qxF "$name" <<< "$excluded"; then
+      printf 'declared not run in scripts/fast-path.exclude\n'
+      return 0
+    fi
+    return 1
+  fi
+  if wa_fast_row_deleted_by_this_diff "$name"; then
+    printf 'this change deleted it: it is in the base and not in this tree\n'
+    return 0
+  fi
+  printf 'no such row in this tree\n'
+  return 0
+}
+
 # <candidate-list-file> <request-file> -> the rows to run, one per line, core first, on stdout.
-# 2 with `fast_narrow:<what>` on stderr when the request asks for a row this run cannot execute.
+# 2 with `fast_narrow:<what>` on stderr when the request asks for a row this run cannot execute - EXCEPT for a row
+# this change DELETED, which is dropped by name (fast_narrow:dropped_deleted) and never a refusal: the file is gone,
+# so the request is stale, and no answer of this runner would run it. A row that IS here and cannot run (declared
+# not run, or not a scripts/test-*.lua) is refused exactly as before.
 wa_fast_row_filter() {
-  local candidates="${1:-}" request="${2:-}" row want
+  local candidates="${1:-}" request="${2:-}" row want asked=0 kept=0 dropped=" "
   [ -f "$candidates" ] || { printf 'fast_narrow:candidates_unreadable: %s\n' "$candidates" >&2; return 2; }
   [ -f "$request" ] || { printf 'fast_narrow:request_unreadable: %s\n' "$request" >&2; return 2; }
   if [ "$(grep -c . "$request" 2>/dev/null || true)" = 0 ]; then
@@ -441,13 +501,34 @@ wa_fast_row_filter() {
     # it (empty_request, nothing ran), and the missing result was read as RED - health called esc-stops-pty "main's
     # own" from three runs that never ran it.
     [ "$want" = none ] && continue
-    grep -qxF "$want" "$candidates" || {
+    if ! grep -qxF "$want" "$candidates"; then
+      # A ROW THIS CHANGE DELETED IS DROPPED, BY NAME, NOT REFUSED (measured 11/12: the orchestration-routing pair).
+      # The refusal below is for a request that is WRONG (a row that exists and cannot run here, or a name that is
+      # in no base at all): a request naming a row the diff REMOVED is not wrong, it is stale, and no answer of this
+      # runner could run it - refusing it made deleting a dead row impossible, because the plan that derives the
+      # request sees the deleted path in the diff.
+      if wa_fast_row_deleted_by_this_diff "$want"; then
+        printf 'fast_narrow:dropped_deleted: %s is not in this tree: this change deleted it (it is in the base), so the plan drops it and requests nothing for it\n' "$want" >&2
+        dropped="$dropped$want "
+        asked=$((asked + 1))
+        continue
+      fi
       printf 'fast_narrow:unknown_row: %s is not a row this run can execute (not a scripts/test-*.lua, or listed in scripts/fast-path.exclude)\n' "$want" >&2
       return 2
-    }
+    fi
+    asked=$((asked + 1))
     case "$selected" in *" $want "*) continue ;; esac
+    kept=$((kept + 1))
     selected="$selected$want "; printf '%s\n' "$want"
   done < "$request"
+  # AN EMPTY PLAN AFTER A DROP IS A GOVERNED ANSWER, NOT SILENCE: every row was named above with the reason it went,
+  # and this line says the plan asks for nothing of its own - so the never-dropped core rows ARE the plan (a run of
+  # named rows alone, WA_FAST_ALONE=1, then asks nothing, which its caller sees as its row not having run). It is
+  # not the empty_request refusal above: that one is a plan that named no row at all, which is a plan bug.
+  if [ "$asked" -gt 0 ] && [ "$kept" -eq 0 ]; then
+    printf 'fast_narrow:empty_plan_after_drop: all %s requested row(s) are gone from this tree (%s); no requested row is left, so the never-dropped core rows are this run\n' \
+      "$asked" "$(printf '%s' "$dropped" | sed 's/^ *//; s/ *$//')" >&2
+  fi
   return 0
 }
 
