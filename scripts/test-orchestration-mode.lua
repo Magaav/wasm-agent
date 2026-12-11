@@ -61,7 +61,7 @@ local tools=dofile('lua/core/tools.lua')
 local scratch=host.getenv('TEMP') or host.getenv('TMP') or host.getenv('TMPDIR') or (package.config:sub(1,1)=='/' and '/tmp') or '.'
 local function slot() return scratch:gsub('[/\\]+$','')..'/wa-orchestration-floor-'..host.uuid()..'.txt' end
 check(mode.guard==nil and mode.refusal==nil,'the routing floor and its refusal text are gone')
-check(mode.admission(sid)==nil and mode.routing(sid)==nil,'no route and no child before any decision')
+check(memory.meta_get('orchestration-admitted:'..sid)==nil and mode.routing(sid)==nil,'no route marker and no child marker before any decision')
 local ROUTE_CODES={orchestration_route_required=true,orchestration_delegate_required=true}
 local target=slot()
 local wrote=tools.dispatch(memory,'write',{path=target,content='coordinator work'},'master',ctx)
@@ -76,7 +76,7 @@ check(not ROUTE_CODES[tostring(op.error)],'mode-on operation start is not refuse
 local landed=tools.dispatch(memory,'integrate',{},'master',ctx)
 check(not ROUTE_CODES[tostring(landed.error)],'integrate answers its own guard, not a route refusal: '..tostring(landed.error))
 for _,path in ipairs({target,touched}) do if host.read_file and pcall(host.read_file,path) then os.remove(path) end end
-check(mode.admission(sid)==nil,'nothing above started a child')
+check(memory.meta_get('orchestration-admitted:'..sid)==nil,'no admission marker is written: the routing gate that read it is gone')
 -- route_task is optional telemetry for one release: it still records, and gates nothing.
 check(mode.record_route({route='later',task='x'},ctx).error=='route_direct_or_delegate_required','only direct or delegate is a route')
 check(mode.record_route({route='direct'},ctx).error=='route_task_required','a route requires the task in the coordinator own words')
