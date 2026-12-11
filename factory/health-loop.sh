@@ -18,6 +18,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 # ONE VERDICT PER TIP (28/11, Victor): every tip ends in exactly one line - green, red, or NO VERDICT with a named reason
 # - and a killed suite names its killer. The shapes live in this lib so the loop has no path that prints nothing.
 . "$HERE/lib/health-verdict.sh"
+# MAY THE MACHINE UNDO ITS OWN RED (step 4a, 11/12): the decision and the queue call live in one lib so the row that
+# judges them does not need a loop, a suite or a node. WA_HEALTH_REVERT=land arms it; the default proposes.
+. "$HERE/lib/health-revert.sh"
 
 # WHICH COPY OF THE FACTORY IS RUNNING (28/11). MEASURED: every tip printed "NOT GRADED" for hours after the fix had
 # LANDED, because this loop runs from a copy under _orch that is swapped by hand between landings (factory/MAP.md) and
@@ -218,6 +221,23 @@ while true; do
     { echo "new red on ${S:0:8} (still red alone): $STILL"; echo "last green: ${GREEN:0:8}"; echo "landings since:"; $G log --first-parent --format='%h %s' ${GREEN:-$S~1}..$S; } > $P
     rm -f "$M/_orch/health-open"
     echo "$(date -u +%H:%MZ) orch(health): MAIN RED on ${S:0:8} after ${TOOK}s: $STILL -> $P (attribute + propose revert)" >> $H
+    # 4a (11/12): WHEN THE MACHINE MAY UNDO IT. The row is still red alone, so the only question left is WHICH
+    # landing did it - and that is a rule only when there is exactly one candidate. With two, attributing is a
+    # judgement (docs/FACTORY.md names who makes it), and reverting the wrong landing costs more than a red that
+    # waits for that judgement. WA_HEALTH_REVERT=land arms this; the default proposes, so landing this file changes
+    # nothing on the node until the swap turns it on.
+    if [ "$(wa_health_revert_mode)" = land ]; then
+      if CAND=$(wa_health_revert_candidate "$C" "${GREEN:-}" "$S" 2>"$M/_orch/health-revert-why"); then
+        ROW=$(printf '%s' "$STILL" | awk '{print $1}')
+        if OUT=$(wa_health_revert_land "$C" "$CAND" "$ROW" "bash $M/_orch/rerun-row.sh $ROW" "$S"); then
+          echo "$(date -u +%H:%MZ) orch(health): MAIN RED on ${S:0:8}: reverting ${CAND:0:12} through the queue ($(printf '%s' "$OUT" | tail -1 | cut -c1-160))" >> $H
+        else
+          echo "$(date -u +%H:%MZ) orch(health): MAIN RED on ${S:0:8}: the revert of ${CAND:0:12} was NOT taken ($(printf '%s' "$OUT" | tail -1 | cut -c1-160)); the proposal stands" >> $H
+        fi
+      else
+        echo "$(date -u +%H:%MZ) orch(health): MAIN RED on ${S:0:8}: not reverted - $(tail -1 "$M/_orch/health-revert-why" 2>/dev/null | cut -c1-200)" >> $H
+      fi
+    fi
   fi
   TIP_STARTED=0
   sleep 60
