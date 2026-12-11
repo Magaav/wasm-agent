@@ -36,6 +36,12 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+/* A path the caller may pass as NULL, hidden from the optimizer. glibc declares stat, statx, access and the rest
+ * with __nonnull paths, so GCC 13 with glibc 2.39 (Ubuntu 24.04) deletes `path &&` here and in note() once it is
+ * inlined. Callers do pass NULL: Rust's std probes statx(AT_FDCWD, NULL, ...), and without this every Rust
+ * program under the tracer dies with SIGSEGV (measured 11/12: 509 of 510 Lua rows, exit 139). */
+#define MAYBE_NULL(p) ({ const char *p_ = (p); __asm__("" : "+r"(p_)); p_; })
+
 static int trace_fd = -2; /* -2 not tried, -1 off */
 static __thread int busy;  /* this library's own questions are not the row's */
 
@@ -53,6 +59,7 @@ static void trace_open(void) {
 
 /* One write of at most PIPE_BUF bytes with O_APPEND: lines from many processes do not interleave. */
 static void note(char kind, int dirfd, const char *path, int ok) {
+  path = MAYBE_NULL(path);
   if (busy) return;
   int saved = errno;
   busy = 1;
@@ -175,17 +182,17 @@ int stat64(const char *path, struct stat64 *out) { int r = NEXT(stat64)(path, ou
 int lstat64(const char *path, struct stat64 *out) { int r = NEXT(lstat64)(path, out); note('s', AT_FDCWD, path, r == 0); return r; }
 int fstatat(int dirfd, const char *path, struct stat *out, int flags) {
   int r = NEXT(fstatat)(dirfd, path, out, flags);
-  if (path && *path) note('s', dirfd, path, r == 0);
+  if (MAYBE_NULL(path) && *path) note('s', dirfd, path, r == 0);
   return r;
 }
 int fstatat64(int dirfd, const char *path, struct stat64 *out, int flags) {
   int r = NEXT(fstatat64)(dirfd, path, out, flags);
-  if (path && *path) note('s', dirfd, path, r == 0);
+  if (MAYBE_NULL(path) && *path) note('s', dirfd, path, r == 0);
   return r;
 }
 int statx(int dirfd, const char *restrict path, int flags, unsigned int mask, struct statx *restrict out) {
   int r = NEXT(statx)(dirfd, path, flags, mask, out);
-  if (path && *path) note('s', dirfd, path, r == 0);
+  if (MAYBE_NULL(path) && *path) note('s', dirfd, path, r == 0);
   return r;
 }
 int access(const char *path, int mode) { int r = NEXT(access)(path, mode); note('s', AT_FDCWD, path, r == 0); return r; }
