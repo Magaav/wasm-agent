@@ -315,6 +315,27 @@ pub fn run_one(component: &str, fixture: &Fixture, dir: &Path) -> Outcome {
 /// interfaces and (through the prover below) the engine that would run them, so a record found under it is this
 /// engine's answer FOR THIS INPUT: answering from it is not a shortcut around the proof, it is the proof. \`refresh\`
 /// runs the fixtures again and is the only way to spend that time twice.
+/// THE KIND DISPATCH (plan section 20). `components::mcp` runs a component as a WASI Command - an MCP tool - so a
+/// module whose manifest says `service` cannot be proved on this path: a service is a kernel-driven loop (queue, bus,
+/// http) and this path's linker carries WASI alone. Naming it is the honest answer; letting it fail inside the linker
+/// says "unknown import" and leaves the reader to guess which grant to add (measured 11/12: wa-whatsapp ->
+/// `wa:queue/worker`, vision -> `wa:vision/assets`).
+fn manifest_kind(root: &Path, map: &Map, id: &str) -> Option<String> {
+    let module = map.modules.iter().find(|module| module.id == id)?;
+    for path in &module.paths {
+        let dir = path.strip_suffix("/**").unwrap_or(path);
+        let file = root.join(dir).join("manifest.json");
+        if let Ok(text) = fs::read_to_string(&file) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(kind) = value.get("kind").and_then(serde_json::Value::as_str) {
+                    return Some(kind.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn prove(root: &Path, map: &Map, id: &str, toolchain: &str, store: &Store, refresh: bool) -> Result<Report> {
     let tracked = crate::tracked_files(root)?;
     // GIT OBJECT IDS, NOT 74.7 MB OF BYTES (08/12): the content path cost 700 ms of wall on every proof, of which the
@@ -323,6 +344,15 @@ pub fn prove(root: &Path, map: &Map, id: &str, toolchain: &str, store: &Store, r
     let ids = crate::inputs(root, None)?;
     if ids.dirty > 0 {
         bail!("prove: {} path(s) differ from git record, so there is no object id for them; a proof is of a commit or of a clean tree - commit, or use digest --allow-dirty to look at the bytes", ids.dirty);
+    }
+    // A SERVICE IS NOT A TOOL, and the refusal names itself (plan section 20, step (a)).
+    if manifest_kind(root, map, id).as_deref() == Some("service") {
+        bail!(
+            "service_not_yet_supported: {id} is a service (kind: service); this prover runs tool components only - its \
+             linker carries WASI alone, while a service's world needs the wa:kernel hosts (queue, bus, http). The \
+             harness for services is plan section 20, step (b): start it from the sandbox, enqueue one job, read the \
+             settled answer."
+        );
     }
     let mut interfaces: std::collections::BTreeMap<String, Option<String>> = std::collections::BTreeMap::new();
     for module in &map.modules {
