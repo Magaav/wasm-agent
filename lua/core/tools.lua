@@ -160,6 +160,17 @@ local function orchestration()
   return orchestration_module
 end
 
+-- THE MODE ASK, ONCE. `spawn` and the `subagent` tool's `start` are the same delegation decision, so one
+-- function answers both and this file asks the mode in exactly one place (pinned by
+-- scripts/test-orchestration-mode.lua). The mode is permission to spawn, never a routing gate (Phase 6).
+local function spawn_permission(ctx, args)
+  local mode = orchestration()
+  if not mode or not mode.subagent_permission then return nil end
+  -- The requested action travels: `profiles` and the reads are never a delegation, and the mode must keep
+  -- answering that way for the older door (only a start is asked).
+  return mode.subagent_permission(args or { action = 'start' }, ctx)
+end
+
 function M.remote_read_refusal(capability, args)
   local retired = M.retired(capability)
   if retired then return { error = retired, capability = tostring(capability), effect = "none" } end
@@ -480,6 +491,34 @@ M.shared = {
   schema('tool_call','Call any permitted tool by `name` with `arguments`. checked=true validates the arguments against its schema first. `calls` runs 1-8 known independent pure reads in one call (serially); `cursor` pages a large batch result.',{name={type='string'},arguments={type='object'},checked={type='boolean'},calls={type='array',minItems=1,maxItems=8,items={type='object',properties={name={type='string'},arguments={type='object'}},required={'name','arguments'}}},cursor={type='string'}}, nil, { additionalProperties = true }),
   -- Its script policy - callable inside a top-level script up to the session's slots, then the script's own
   -- effects end; refused to workers by name - is the `subagent` row of lua/core/tool_policy.lua.
+  -- spawn(prompt, locks): THE MODEL SURFACE of the subagent capability (subagent redesign step 4,
+  -- GOAL.md "Model" 2). One call, two things: the task, and the locks the parent chooses for the child -
+  -- `tools`, `paths`, `nodes`, `budget` (time_seconds/tokens/model), `may_land`, `may_spawn` - each of
+  -- which may only NARROW what the parent holds. A request that widens is refused by name, and the refusal
+  -- says what the parent holds. `profile` is a SAVED LOCK PRESET and `locks` narrows it further: nothing
+  -- about a profile grants more than the caller has, because a preset is data and M.preset clamps it.
+  -- Collecting the child stays on `subagent` (status/await/result/...), and so does the control surface a
+  -- model may not script (lua/core/tool_policy.lua: one start per script, and it ends the script's effects).
+  schema("spawn", "Start a child session on a bounded task: spawn(prompt, locks). You choose its locks and a lock can only NARROW what you hold - tools, paths, nodes, budget (time_seconds/tokens/model), may_land, may_spawn; a request that widens is refused by name, with what you actually hold. `profile` is a saved lock preset (explore is the read-only default, orchestration-worker the explicit task owner) and `locks` narrows it further; a profile never grants more than you have. Returns a receipt, not a result: collect it with `subagent` (status/await/result), read it with `session`, send it a turn with `message`. A paths lock is enforced for write and edit and is advisory for bash.", {
+    prompt = { type = "string", description = "The bounded task for the child session. Required." },
+    locks = { type = "object", description = "The child's locks. Each may only narrow what this session holds; an unknown key is refused, and nothing here grants deploy, Sentinel or /update.", properties = {
+      tools = { type = "array", items = { type = "string" }, description = "Exact tool names the child may use: a subset of yours and of the preset's." },
+      paths = { type = "array", items = { type = "string" }, description = "Absolute path roots the child may write and edit under. Enforced there; advisory for bash until a child's shell is contained." },
+      nodes = { type = "array", items = { type = "string" }, description = "Nodes the child may be placed on: a subset of the ones you can reach." },
+      budget = { type = "object", description = "The child's budget, which can only come down from the preset's own numbers.", properties = {
+        time_seconds = { type = "integer", minimum = 1, description = "Wall-clock budget for the child run." },
+        tokens = { type = "integer", minimum = 1, description = "Token budget for the child run." },
+        model = { type = "string", description = "Model the child runs on; one you may run yourself." } } },
+      may_land = { type = "boolean", description = "May the child land its own branch through integrate. Only if you hold may_land yourself." },
+      may_spawn = { type = "boolean", description = "May the child spawn children of its own. Only if you hold may_spawn yourself; the depth cap still applies." },
+    } },
+    profile = { type = "string", description = "Saved lock preset id, e.g. explore (read-only, the default) or orchestration-worker (the task owner that may land). A preset is data, not authority." },
+    title = { type = "string", description = "Short task-specific heading for the child conversation, not its profile name." },
+    context = { type = "string", description = "Optional extra context; the parent transcript is never sent." },
+    idempotency_key = { type = "string", description = "Optional: reuse the same key for the same request to collect its receipt without a second child." },
+    model = { type = "string", description = "Approved model override; inherits the caller's model when absent." },
+    reasoning = { type = "string", description = "Approved reasoning level override; inherits the caller's when absent." },
+  }, { "prompt" }),
   schema("subagent", "Start and supervise a child agent on a bounded task, with its own context, transcript and a restricted tool profile (`profiles` lists approved ones; a profile only narrows your tools). `start` returns a receipt, not a result: collect with `await` (one bounded wait) or `status`/`result`, stop with `cancel`. Reuse the exact recorded subagent/dispatch or native attempt ID for `status`: one direct lookup, not `list` rediscovery. Never guess or strip a `child:` session name into an ID; if the ID is missing, use `lookup_session` with its `conversation_id`. A placed task in state `unknown` may or may not have arrived: only `reconcile` may retry or cancel it. `session` reads the child's conversation; `message` queues its next turn. `message`, `steer` and `steer_session` require a non-empty `idempotency_key`; reuse it only for the same request.", {
     action = { type = "string", enum = { "start", "status", "list", "lookup_session", "result", "await", "cancel", "reconcile", "profiles", "message", "steer", "steer_session", "steering_status", "session", "events", "fleet" } },
     text = { type = "string", description = "message: queue a follow-up; steer: amend active child; steer_session: amend active main session. Steering fences calls not yet admitted, never undoes in-flight effects." },
@@ -496,6 +535,12 @@ M.shared = {
     byte_offset = { type = "integer", minimum = 1 },
     message_version = { type = "string" },
     profile = { type = "string", description = "Approved profile id, e.g. explore. Defaults to explore (read-only)." },
+    locks = { type = "object", description = "start: the child's locks (the same object `spawn` takes) - tools, paths, nodes, budget, may_land, may_spawn; each narrows what this session holds.", properties = {
+      tools = { type = "array", items = { type = "string" } },
+      paths = { type = "array", items = { type = "string" } },
+      nodes = { type = "array", items = { type = "string" } },
+      budget = { type = "object", properties = { time_seconds = { type = "integer", minimum = 1 }, tokens = { type = "integer", minimum = 1 }, model = { type = "string" } } },
+      may_land = { type = "boolean" }, may_spawn = { type = "boolean" } } },
     title = { type = "string", description = "Short task-specific heading for the child conversation, not its profile name." },
     prompt = { type = "string", description = "The bounded task for the child. Required for start." },
     context = { type = "string", description = "Optional extra context; the parent transcript is never sent." },
@@ -894,6 +939,7 @@ local CUES = {
   tool_call = 'Call a permitted tool by name without expanding permanent declarations',
   web_search='Search public web sources with retained evidence',
   web_read='Read a public source or page an immutable cache ref',
+  spawn = "Start a child session on a bounded task, with the locks you choose",
   subagent = "Start and collect a child agent on a bounded task",
   route_task = "Optional telemetry note: how this turn was handled (orchestration mode)",
   sessions = "List your past sessions",
@@ -1332,6 +1378,22 @@ local function inside_workspace(root, path)
   local base, candidate = normalized_path(root), normalized_path(path)
   if platform.os() == "windows" then base, candidate = base:lower(), candidate:lower() end
   return candidate == base or candidate:sub(1, #base + 1) == base .. "/"
+end
+
+-- THE `paths` LOCK (subagent redesign step 4, GOAL "Decisions" 3). A child writes where its parent granted
+-- it: write and edit refuse a path outside the roots, by name. bash is NOT contained yet (step 6), so a
+-- child's shell is not held to this - the refusal and the lock's own description say so rather than
+-- implying a boundary that is not there.
+local function path_lock_refusal(ctx, path)
+  local locks = type(ctx) == 'table' and type(ctx.subagent) == 'table' and ctx.subagent.paths or nil
+  if type(locks) ~= 'table' or #locks == 0 or type(path) ~= 'string' or path == '' then return nil end
+  for _, root in ipairs(locks) do
+    if type(root) == 'string' and inside_workspace(root, path) then return nil end
+  end
+  local roots = table.concat(locks, ', ')
+  return { error = 'path_lock_outside', effect = 'none', path = path,
+    message = 'path is outside the roots this child was locked to (' .. roots .. '); its writes stay inside them.',
+    fix = 'write under one of the locked roots, or ask your parent for a wider paths lock. A paths lock is enforced for write and edit only; bash is not contained yet.' }
 end
 
 -- Resolve the nearest existing ancestor before granting scratch access. Missing host
@@ -1876,6 +1938,14 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     local allowed = ctx.subagent.allowed or {}
     if not allowed[name] then return { error = "capability_not_in_profile:" .. tostring(name) } end
     if name == "subagent" then return { error = "subagent_recursion_forbidden" } end
+    -- A child spawns only when its own locks hold may_spawn: the tool travels with the permission
+    -- (lua/core/subagents.lua drops it otherwise at admission), and this names the reason if one asks for
+    -- a door it was not given.
+    if name == "spawn" and ctx.subagent.may_spawn ~= true then
+      return { error = "may_spawn_not_held", effect = "none", tool = tostring(name),
+        message = "this session's locks do not hold may_spawn, so it may not spawn a child.",
+        fix = "do the work in this session; only a parent that holds may_spawn can grant it, in your locks." }
+    end
   end
   if not is_master(role) and (admin_names()[name] or whatsapp_lib.hidden(name)) then return { error = "forbidden_for_role:" .. role } end
   -- A WhatsApp name from an older build (`whatsapp_read`, `peer_openclaw__whatsapp_read`,
@@ -2493,12 +2563,21 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       filter={names=wanted~=nil and asked_names or nil,status=asked_status,matched=#list,total=#whole,
         note='Only the entries the filter names are listed; capabilities() with no arguments is the whole catalogue.'},
       note='Permitted catalogue, not an execution guarantee. Inspect workspace status before invocation; native permissions, arguments, profile and effect checks remain authoritative.'}
+  elseif name == "spawn" then
+    -- spawn(prompt, locks): one facade, one policy (lua/core/subagents.lua). The mode is still permission to
+    -- spawn - asked with the same action `start` asks with, so a node that refuses a start refuses a spawn
+    -- for the same named reason - and it is not a routing gate (Phase 6).
+    local denied = spawn_permission(ctx, { action = 'start' })
+    if denied then return denied end
+    local request = { action = 'start' }
+    for key, value in pairs(args) do request[key] = value end
+    return dofile("lua/core/subagents.lua").control(request, ctx)
   elseif name == "subagent" then
     -- One Lua facade for the model and for the HTTP control route; the owner is
     -- derived from `ctx` (server side), never from the arguments the model sent.
     -- The model's start is the one call the mode permits or refuses (orchestration_mode.subagent_permission);
     -- HTTP, jobs, placement and peers reach subagents.control directly and are not asked here.
-    local denied=orchestration().subagent_permission(args, ctx)
+    local denied=spawn_permission(ctx, args)
     if denied then return denied end
     local result=dofile("lua/core/subagents.lua").control(args, ctx)
     if args.action=='list' and type(result.subagents)=='table' then
@@ -2757,6 +2836,8 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     if not args.path then return on_this_node({ error = "path_required" }) end
     if type(args.content)~="string" then return on_this_node({error="content_required"}) end
     local path = resolve_path(memory, ctx, args.path)
+    local outside = path_lock_refusal(ctx, path)
+    if outside then return on_this_node(outside) end
     local before = host.read_file and host.read_file(path)
     -- nil is "missing" only if the file is really missing. An existing file that is not readable as
     -- text (binary, invalid UTF-8) has no "before" this store can hold: record it as not undoable,
@@ -2798,6 +2879,8 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     if conflict then return on_this_node(conflict) end
     args = named
     args.path = resolve_path(memory, ctx, args.path)
+    local outside = path_lock_refusal(ctx, args.path)
+    if outside then return on_this_node(outside) end
     -- A caller on another node sends the page record of ITS session (see remote_pages), and asks for the
     -- two texts back when it will record the change in that session - the run that made a change is the
     -- session that owns its undo.

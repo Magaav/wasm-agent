@@ -39,6 +39,22 @@ M.FACTS = {
   },
 }
 
+-- spawn(prompt, locks) is the model surface of the SAME capability (subagent redesign step 4): one start,
+-- one slot, one "last effect in a script" rule, so the two names cannot drift into two policies. The one
+-- difference is the worker row: a child's native surface is `run` alone, so a child whose locks hold
+-- may_spawn must be able to spawn FROM a script - and only from one, once, as its last effect. A child
+-- without may_spawn never reaches here: the dispatch fence answers `may_spawn_not_held` first.
+M.FACTS.spawn = {
+  top = M.FACTS.subagent.top,
+  worker = {
+    script = 'last',
+    serialized = true,
+    why = 'a child that holds may_spawn makes one delegation decision per script, and the spawn ends that script effects',
+  },
+  reads = M.FACTS.subagent.reads,
+  spawns = M.FACTS.subagent.spawns,
+}
+
 local function role_of(ctx)
   if type(ctx) == 'table' and ctx.subagent then return 'worker' end
   return 'top'

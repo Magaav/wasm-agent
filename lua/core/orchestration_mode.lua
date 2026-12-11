@@ -547,6 +547,12 @@ function M.subagent_permission(args,ctx)
   if tostring(args.action or 'list')~='start' then return nil end
   if ctx.placement or ctx.remote or ctx.peer_call then return nil end
   local kind=M.session_kind(ctx)
+  -- A CHILD SPAWNS BY ITS LOCK, NOT BY THE MODE (subagent redesign step 4, GOAL "Decisions" 1). The mode is
+  -- the operator's permission for a TOP-LEVEL session's own delegation; a child's permission is the
+  -- `may_spawn` lock its parent granted, and subagents.start refuses a child without it by name. Answering
+  -- here would replace that one rule with a second, narrower one ("a child of a master session with the
+  -- mode on") and the lock would then be a decoration.
+  if kind=='child' then return nil end
   if kind=='master' and M.mode_on(ctx) then return nil end
   local state=M.mode_on(ctx) and 'on' or 'off'
   local message='subagent: not allowed - this session is '..kind..' with orchestration '..state

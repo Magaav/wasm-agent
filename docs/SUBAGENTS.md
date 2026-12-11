@@ -85,7 +85,14 @@ Profiles are local approved JSON files at `<config>/subagent-profiles/<id>.json`
 in Lua and are narrow: `explore` (read-only) and `guest` (its own memory only).
 There is no duplicate database source of truth. The reserved `orchestration-worker`
 is a shipped broad profile usable only by a local operator with explicit conversation
-mode on; it cannot be overridden by a profile file. It has no child/desktop/remote
+mode on; it cannot be overridden by a profile file.
+
+A profile is a SAVED LOCK PRESET, not an authority. `spawn(prompt, locks)` resolves the id to a lock
+set (`tools`, `paths`, `nodes`, `budget`, `may_land`, `may_spawn`), clamps it to what the caller holds,
+and then narrows it with the explicit `locks`; a lock that widens is refused by name, and so is a lock
+naming something the preset does not save. Landing follows `may_land` (granted only by a parent that
+holds it), and the `orchestration-worker` preset is the one that saves it. See
+[ORCHESTRATION-MODE.md](ORCHESTRATION-MODE.md). It has no child/desktop/remote
 or supervisor tool and owns only implement/verify/integrate/report. See
 [ORCHESTRATION-MODE.md](ORCHESTRATION-MODE.md). Ordinary built-ins remain narrow.
 

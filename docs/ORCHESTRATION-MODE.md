@@ -27,7 +27,8 @@ orchestration off; subagents are allowed in master sessions with /orchestration 
 requirement and no floor: `write`, `edit`, `bash`, `operation`, `integrate` and every other call run
 directly whether the mode is on or off. Only the model's tool is asked: a job delivery, the HTTP
 control route, orchestrator placement and a peer's call reach `subagents.control` directly and keep
-their own rules; a child still cannot spawn (`subagent_recursion_forbidden`).
+their own rules; a child spawns only when its own locks hold `may_spawn` (`may_spawn_not_held`
+otherwise, and the depth cap still bounds the chain).
 
 On, the coordinator decides itself what to do here and what to hand to a child: a question, a
 read-only inspection or short work is done directly; a concrete implementation or multi-step change
@@ -39,6 +40,20 @@ tool/receipt remain in the parent ledger; the child receives only the authored b
 automatic parent-history or memory injection. In this mode `subagent` is declared in the
 coordinator's own tool list from the start (no `tool_search` discovery); with the mode off it is not
 declared, and a call anyway gets the named refusal. A child never has it.
+
+### spawn(prompt, locks)
+
+The model's surface is `spawn(prompt, locks)`: the bounded task, and the locks the parent chooses out
+of `tools`, `paths`, `nodes`, `budget` (time_seconds/tokens/model), `may_land` and `may_spawn`. A lock
+may only NARROW what the parent holds - a request that widens is refused by name (`spawn_lock_widens`)
+with what the parent actually holds - and no lock grants deploy, Sentinel or `/update`: those stay
+operator guards. A profile id (`explore`, `orchestration-worker`, ...) is a SAVED LOCK PRESET: data,
+not authority, clamped to the caller (a preset that says `may_land` is worth nothing to a caller that
+does not hold it) and narrowed further by an explicit `locks`; a lock naming a tool the preset does not
+save is refused (`spawn_lock_exceeds_preset`), never silently dropped. Landing follows `may_land`
+rather than a profile: `integrate` answers `landing_requires_may_land` to a session that does not hold
+it, and the `orchestration-worker` preset is simply the one that carries it. `paths` is enforced for
+write and edit, and is advisory for bash until a child's shell is contained (step 6 of the redesign).
 
 `route_task` is optional: it is no longer declared and gates nothing. It still dispatches and records
 a route (`orchestration_route` telemetry) for one release, for callers that already use it.

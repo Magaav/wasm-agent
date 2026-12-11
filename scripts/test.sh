@@ -1522,6 +1522,10 @@ gate_phase_begin tools
 WA_SCRIPT="$DB.evidence.lua" "$BIN" --db "$DB" | grep "tool evidence ok"
 rm -f "$DB.evidence.lua"
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-worker-integrate-refusals.lua" "$BIN" --db "$DB.integration-refusals" | grep 'worker integrate refusals ok'
+# spawn(prompt, locks): a lock only narrows, a profile is a saved preset, and landing follows may_land
+# (subagent redesign step 4). The native child runtime is faked by the row, so this proves the policy and
+# the surface without a child process and without a model call.
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-spawn-locks.lua" "$BIN" --db "$DB.spawn-locks" | grep 'spawn locks ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-orchestration-mode.lua" "$BIN" --db "$DB.orchestration-mode" | grep 'orchestration mode ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-subagent-in-script.lua" "$BIN" --db "$DB.subagent-in-script" | grep 'subagent in script ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-orchestration-screen.lua" "$BIN" --db "$DB.orchestration-screen" | grep 'orchestration screen ok'

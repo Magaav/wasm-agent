@@ -80,6 +80,12 @@ local BUILTIN = {
     instructions='Own the operator task end to end in your allocated worktree. Read session_worktree status, project docs and relevant skills. Implement using write/edit, self-review honestly, run focused checks, commit with Agent provenance, fetch/sync/refactor conflicts until mergeable, then use integrate to land through canonical main and verify remote. Do not directly edit canonical files, bypass hooks, force push or invent verification. If semantic conflict cannot be resolved safely, report the exact blocker and preserve work. No full release gate unless explicitly requested. NEVER call Sentinel, /update, deploy/install/restart scripts or write installed UI/assets/configuration. Only the coordinator publishes UI or installs code after readiness. Do not spawn children; no polling model loop. Complete and report; coordinator followup comes only after your report.',
     allowed_tools={'skill','capabilities','recall','memories','session','search_messages','read','grep','ls','diagnose','write','edit','bash','operation','session_worktree','tool_result','integrate','run'},
     resources={},limits={max_depth=0,timeout_seconds=0,max_output_bytes=131072,max_prompt_bytes=262144},
+    -- THE LANDING PRESET (subagent redesign step 4, GOAL "Decisions" 5). This used to be a rule in
+    -- integrate.lua: "only the orchestration-worker profile may land". It is a LOCK now - may_land, granted
+    -- by a parent that holds it - and this preset is what the operator's own session hands to the task
+    -- owner it approves. A parent that does not hold may_land cannot grant it through this preset (M.preset
+    -- clamps it), and an explicit `locks = {may_land = false}` takes it away.
+    may_land=true,
   },
   guest = {
     schema_version = 1,
@@ -270,6 +276,9 @@ function M.resolve(id, ctx)
   for _, name in ipairs(profile.allowed_tools) do
     name = tostring(name)
     if name == "subagent" then return nil, "subagent_recursion_forbidden" end
+    -- `spawn` is a CAPABILITY and travels with the permission, exactly as it does in a lock: a preset that
+    -- names the tool without may_spawn would hand a child a door it has no right to open.
+    if name == "spawn" and profile.may_spawn ~= true then return nil, "profile_spawn_requires_may_spawn" end
     if not ceiling[name] then return nil, "profile_exceeds_caller:" .. name end
     if (BROAD[name] or name=='mcp' or name:sub(1,4)=='mcp_') and profile.operator_authorized ~= true then
       return nil, "profile_not_authorized:" .. name
@@ -341,6 +350,12 @@ function M.resolve(id, ctx)
     operator_authorized = profile.operator_authorized == true,
     builtin = profile.builtin == true,
     file = profile.file,
+    -- The permission half of the lock set this profile is (M.preset reads them, and M.preset clamps them
+    -- against what the caller holds: a preset is data, never authority).
+    may_land = profile.may_land == true,
+    may_spawn = profile.may_spawn == true,
+    paths = profile.paths,
+    nodes = profile.nodes,
   }
 end
 
@@ -353,6 +368,339 @@ local function ceiling_for(role)
     if name then set[name] = true end
   end
   return set
+end
+
+
+-- ================================================================================================
+-- LOCKS. THE MODEL SURFACE IS spawn(prompt, locks) (subagent redesign step 4, GOAL.md "Model" 2).
+--
+-- A parent chooses its child's locks out of six kinds - `tools`, `paths`, `nodes`, `budget`
+-- (time_seconds/tokens/model), `may_land`, `may_spawn` - and a lock can only NARROW what the parent
+-- holds: nothing in this file derives a child's authority from the request, and a request that tries to
+-- widen is refused by name, with what the parent actually holds. That refusal is the point: delegation
+-- is only safer than doing the work itself if the parent cannot hand out more than it has.
+--
+-- WHAT NO LOCK GRANTS (GOAL "Decisions" 2): deploy, Sentinel and /update are operator guards. No lock
+-- kind names them, and an unknown key is refused rather than ignored, so a future lock cannot quietly
+-- become a route to one of them.
+--
+-- A PROFILE IS A SAVED LOCK PRESET (M.preset): data, not authority. The preset is still resolved through
+-- M.resolve - clamped to the caller's catalogue, its authorization and its depth - and it is clamped
+-- again here against M.holds (a preset that says may_land = true grants nothing to a caller that does not
+-- hold may_land). An explicit `locks` argument narrows the preset further, and a lock naming a tool the
+-- preset does not save is refused by name rather than dropped: a child that asked for `write` and got no
+-- write is the same lie as one that was told it may write.
+--
+-- ENFORCEMENT IS NOT UNIFORM, AND SAYS SO (GOAL "Decisions" 3): `tools`, `budget`, `may_land` and
+-- `may_spawn` are enforced at admission and in the child's own tool dispatch. `paths` is enforced for
+-- write and edit (lua/core/tools.lua) and is ADVISORY for bash until a child's shell is contained
+-- (step 6): the refusal and the lock's own description say that, instead of implying a boundary that
+-- is not there yet. `nodes` narrows the destinations a placement may choose from; it never chooses one.
+local LOCK_KINDS = { tools = true, paths = true, nodes = true, budget = true, may_land = true, may_spawn = true }
+M.LOCK_KINDS = LOCK_KINDS
+M.LOCK_ORDER = { 'tools', 'paths', 'nodes', 'budget', 'may_land', 'may_spawn' }
+local BUDGET_KINDS = { time_seconds = true, tokens = true, model = true }
+
+local function names_of(names, limit)
+  local list = {}
+  for name in pairs(names or {}) do list[#list + 1] = tostring(name) end
+  table.sort(list)
+  if #list == 0 then return 'nothing' end
+  limit = limit or 12
+  local kept = {}
+  for index = 1, math.min(#list, limit) do kept[#kept + 1] = list[index] end
+  local text = table.concat(kept, ', ')
+  if #list > limit then text = text .. ' and ' .. (#list - limit) .. ' more' end
+  return text
+end
+local function set_of_list(list)
+  local set = {}
+  for _, entry in ipairs(type(list) == 'table' and list or {}) do set[tostring(entry)] = true end
+  return set
+end
+-- The names in a lock, in either shape a caller may send (a list, or a name->true map).
+local function lock_names(value)
+  if type(value) ~= 'table' then return nil end
+  local list = {}
+  for key, entry in pairs(value) do
+    if type(key) == 'number' then list[#list + 1] = tostring(entry)
+    elseif entry == true then list[#list + 1] = tostring(key) end
+  end
+  table.sort(list)
+  return list
+end
+-- ONE path containment rule for the lock: same path, or under it.
+local function within_path(root, path)
+  local function normalized(value)
+    local text = tostring(value or ''):gsub('\\\\', '/')
+    local drive = ''
+    local found = text:match('^(%a:)/')
+    if found then drive = found:upper() .. ':'; text = text:sub(3) end
+    local parts = {}
+    for part in text:gmatch('[^/]+') do
+      if part == '..' then
+        if #parts > 0 then table.remove(parts) end
+      elseif part ~= '.' then parts[#parts + 1] = part end
+    end
+    local joined = drive .. '/' .. table.concat(parts, '/')
+    if #joined > 1 then joined = joined:gsub('/+$', '') end
+    return joined
+  end
+  local base = normalized(root)
+  local candidate = normalized(path)
+  local ok, platform = pcall(dofile, 'lua/core/platform.lua')
+  if ok and platform.os() == 'windows' then base, candidate = base:lower(), candidate:lower() end
+  return candidate == base or candidate:sub(1, #base + 1) == base .. '/'
+end
+local function widening(lock, entry, holds_text)
+  local message = 'locks.' .. lock .. ' widens: ' .. entry .. ' is not held by this session (it holds '
+    .. holds_text .. '); a lock may only narrow.'
+  return { error = 'spawn_lock_widens', effect = 'none', not_started = true, lock = lock,
+    widened = entry, holds = holds_text, message = message, note = message,
+    fix = 'drop ' .. entry .. ' from locks.' .. lock .. ', or spawn from a session that holds it.' }
+end
+local function permission_widening(kind)
+  local message = 'locks.' .. kind .. ' widens: only a session that holds ' .. kind
+    .. ' may grant it, and this session does not hold ' .. kind .. '.'
+  return { error = 'spawn_lock_widens', effect = 'none', not_started = true, lock = kind,
+    widened = 'true', holds = 'false', message = message, note = message,
+    fix = 'spawn without locks.' .. kind .. ' (it is false unless granted), or ask the session that holds it.' }
+end
+local function exceeds_preset(lock, entry, preset_id, preset_names)
+  local message = 'locks.' .. lock .. ' names ' .. entry .. ', which the preset `' .. tostring(preset_id)
+    .. '` does not save (it saves ' .. (preset_names or 'nothing') .. '); an explicit lock narrows a preset, never widens it.'
+  return { error = 'spawn_lock_exceeds_preset', effect = 'none', not_started = true, lock = lock,
+    refused = entry, preset = tostring(preset_id), message = message, note = message,
+    fix = 'choose a preset that saves ' .. entry .. ', or drop it from locks.' .. lock .. '.' }
+end
+local function invalid_lock(field, expected)
+  local message = 'locks.' .. tostring(field) .. ' is not valid: send ' .. tostring(expected) .. '.'
+  return { error = 'spawn_locks_invalid', effect = 'none', not_started = true, field = 'locks.' .. tostring(field),
+    message = message, note = message,
+    fix = 'send locks as an object whose keys are some of ' .. table.concat(M.LOCK_ORDER, ', ') .. '.' }
+end
+
+-- THE NODES THIS CALLER CAN REACH: its own node and the peers its roster shows. A lock can only name a
+-- destination out of that set, and placement then picks among the locks, never outside them.
+local function nodes_held(ctx)
+  local child = type(ctx.subagent) == 'table' and ctx.subagent or nil
+  if child and type(child.nodes) == 'table' then return set_of_list(child.nodes) end
+  local set = {}
+  local own = tostring(ctx.node_id or '')
+  if own ~= '' then set[own] = true end
+  local identity_ok, identity = pcall(nodes.identity)
+  if identity_ok and type(identity) == 'table' and tostring(identity.node_id or '') ~= '' then
+    set[tostring(identity.node_id)] = true
+  end
+  local name_ok, local_name = pcall(nodes.node_name)
+  if name_ok and type(local_name) == 'string' and local_name ~= '' then set[local_name] = true end
+  local listed_ok, listed = pcall(nodes.list, { cached = true })
+  if listed_ok then
+    for _, row in ipairs(type(listed) == 'table' and listed or {}) do
+      if type(row) == 'table' then
+        if tostring(row.node_id or '') ~= '' then set[tostring(row.node_id)] = true end
+        if tostring(row.name or '') ~= '' then set[tostring(row.name)] = true end
+      end
+    end
+  end
+  return set
+end
+
+-- THE BUDGET THIS CALLER ITSELF MAY SPEND, and the models it may run on. `nil` is "no bound here", so
+-- any positive number narrows it; a bound the caller does have is a ceiling for the child.
+local function budget_held(ctx)
+  local child = type(ctx.subagent) == 'table' and ctx.subagent or nil
+  local limits = (child and type(child.limits) == 'table') and child.limits or {}
+  local time = tonumber(limits.timeout_seconds)
+  local tokens = tonumber(limits.max_tokens)
+  local models = {}
+  local own = tostring(ctx.model or '')
+  if own ~= '' then models[own] = true end
+  for _, name in ipairs(split_list(host.getenv('WASM_AGENT_SUBAGENT_MODELS'))) do models[name] = true end
+  if child then
+    for _, name in ipairs(type(child.approved_models) == 'table' and child.approved_models or {}) do
+      models[tostring(name)] = true
+    end
+    local profile = type(child.profile) == 'table' and child.profile or {}
+    for _, name in ipairs(type(profile.approved_models) == 'table' and profile.approved_models or {}) do
+      models[tostring(name)] = true
+    end
+  end
+  return { time_seconds = (time and time > 0) and time or nil,
+    tokens = (tokens and tokens > 0) and tokens or nil, models = models }
+end
+
+-- WHAT THIS CALLER HOLDS, in the six lock kinds. The one read of "what may I give away".
+function M.holds(ctx)
+  ctx = ctx or {}
+  local child = type(ctx.subagent) == 'table' and ctx.subagent or nil
+  local held = {}
+  -- tools: a child holds exactly the set its own profile was resolved to. Its `role` is still the
+  -- parent's (a child runs as `master`), so reading the role catalogue here would hand a child the shell
+  -- its profile never granted - the reason this branch comes first.
+  if child then
+    held.tools = {}
+    for name in pairs(type(child.allowed) == 'table' and child.allowed or {}) do held.tools[tostring(name)] = true end
+    for _, name in ipairs(type(child.allowed_tools) == 'table' and child.allowed_tools or {}) do
+      held.tools[tostring(name)] = true
+    end
+  else
+    held.tools = as_set(ctx.ceiling ~= nil and ctx.ceiling or ceiling_for(ctx.role or 'master'))
+  end
+  -- paths: nil is "no path lock" - the caller writes wherever its own tools reach - so any list narrows it.
+  held.paths = (child and type(child.paths) == 'table' and #child.paths > 0) and child.paths or nil
+  held.nodes = nodes_held(ctx)
+  held.budget = budget_held(ctx)
+  -- may_land / may_spawn: a child holds them only when its own locks say so. The root of the chain is the
+  -- OPERATOR's own session - a local master session, not a peer, not a child - which holds both; every
+  -- other holder got them from a parent that held them (GOAL "Decisions" 1 and 5).
+  if child then
+    held.may_land = child.may_land == true
+    held.may_spawn = child.may_spawn == true
+  else
+    local operator = not ctx.remote and users.is_master(ctx.role or 'master')
+    held.may_land = operator
+    held.may_spawn = operator
+  end
+  return held
+end
+
+-- THE LOCK SET A PROFILE ID RESOLVES TO (a saved preset). Clamped against what the caller holds, so a
+-- preset that declares a permission cannot grant what the caller lacks: data, never authority.
+function M.preset(profile, held)
+  profile = profile or {}
+  held = held or M.holds({})
+  local limits = profile.limits or {}
+  local time = tonumber(limits.timeout_seconds)
+  local tokens = tonumber(limits.max_tokens)
+  return {
+    id = tostring(profile.id or ''),
+    tools = set_of_list(profile.allowed_tools),
+    tools_list = profile.allowed_tools or {},
+    paths = profile.paths,
+    nodes = profile.nodes,
+    budget = { time_seconds = (time and time > 0) and time or nil,
+      tokens = (tokens and tokens > 0) and tokens or nil,
+      model = profile.model },
+    may_land = profile.may_land == true and held.may_land == true,
+    may_spawn = profile.may_spawn == true and held.may_spawn == true,
+  }
+end
+
+-- MAY THIS CALLER GRANT THIS LOCK REQUEST? Returns the narrowed lock set, or a refusal that names the
+-- lock that widened and what the caller actually holds. `preset` is the profile's saved lock set, when a
+-- profile was named: an explicit lock narrows the preset and may not reach outside it.
+function M.narrow(request, ctx, preset)
+  if request == nil then return {} end
+  if type(request) ~= 'table' then return nil, invalid_lock('', 'an object with some of ' .. table.concat(M.LOCK_ORDER, ', ')) end
+  for key in pairs(request) do
+    if not LOCK_KINDS[tostring(key)] then return nil, invalid_lock(tostring(key), 'one of ' .. table.concat(M.LOCK_ORDER, ', ')) end
+  end
+  local held = M.holds(ctx)
+  local locks = {}
+  if request.tools ~= nil then
+    local list = lock_names(request.tools)
+    if not list or #list == 0 then return nil, invalid_lock('tools', 'a non-empty list of tool names') end
+    local widened, outside = {}, {}
+    for _, name in ipairs(list) do
+      if not held.tools[name] then widened[#widened + 1] = name
+      elseif name == 'subagent' then outside[#outside + 1] = name
+      elseif name == 'spawn' and request.may_spawn ~= true then outside[#outside + 1] = name
+      elseif preset and not preset.tools[name] then outside[#outside + 1] = name end
+    end
+    if #widened > 0 then return nil, widening('tools', table.concat(widened, ', '), names_of(held.tools)) end
+    if #outside > 0 then
+      local named = {}
+      for _, name in ipairs(outside) do named[#named + 1] = "'" .. name .. "'" end
+      if preset then return nil, exceeds_preset('tools', table.concat(named, ', '), preset.id, names_of(preset.tools)) end
+      return nil, exceeds_preset('tools', table.concat(named, ', '), '(none)', 'nothing')
+    end
+    locks.tools = list
+  end
+  if request.paths ~= nil then
+    local list = lock_names(request.paths)
+    if not list or #list == 0 then return nil, invalid_lock('paths', 'a non-empty list of absolute path roots') end
+    for _, entry in ipairs(list) do
+      if entry == '' or entry:sub(1, 1) ~= '/' then
+        return nil, invalid_lock('paths', 'absolute path roots (a relative one would resolve to the child own workspace)')
+      end
+    end
+    if held.paths then
+      local widened = {}
+      for _, entry in ipairs(list) do
+        local inside = false
+        for _, root in ipairs(held.paths) do if within_path(root, entry) then inside = true break end end
+        if not inside then widened[#widened + 1] = entry end
+      end
+      if #widened > 0 then return nil, widening('paths', table.concat(widened, ', '), table.concat(held.paths, ', ')) end
+    end
+    if preset and type(preset.paths) == 'table' and #preset.paths > 0 then
+      local outside = {}
+      for _, entry in ipairs(list) do
+        local inside = false
+        for _, root in ipairs(preset.paths) do if within_path(root, entry) then inside = true break end end
+        if not inside then outside[#outside + 1] = entry end
+      end
+      if #outside > 0 then
+        return nil, exceeds_preset('paths', table.concat(outside, ', '), preset.id, table.concat(preset.paths, ', '))
+      end
+    end
+    locks.paths = list
+  end
+  if request.nodes ~= nil then
+    local list = lock_names(request.nodes)
+    if not list or #list == 0 then return nil, invalid_lock('nodes', 'a non-empty list of node names or ids') end
+    local widened = {}
+    for _, entry in ipairs(list) do if not held.nodes[entry] then widened[#widened + 1] = entry end end
+    if #widened > 0 then return nil, widening('nodes', table.concat(widened, ', '), names_of(held.nodes)) end
+    locks.nodes = list
+  end
+  if request.budget ~= nil then
+    local budget = request.budget
+    if type(budget) ~= 'table' then return nil, invalid_lock('budget', 'an object with time_seconds, tokens or model') end
+    for key in pairs(budget) do
+      if not BUDGET_KINDS[tostring(key)] then return nil, invalid_lock('budget.' .. tostring(key), 'time_seconds, tokens or model') end
+    end
+    local narrowed = {}
+    if budget.time_seconds ~= nil then
+      local value = tonumber(budget.time_seconds)
+      if not value or value ~= value or value <= 0 then return nil, invalid_lock('budget.time_seconds', 'a positive number of seconds') end
+      local cap = held.budget.time_seconds
+      if cap and value > cap then return nil, widening('budget.time_seconds', math.floor(value) .. 's', math.floor(cap) .. 's') end
+      narrowed.time_seconds = math.floor(value)
+    end
+    if budget.tokens ~= nil then
+      local value = tonumber(budget.tokens)
+      if not value or value ~= value or value <= 0 then return nil, invalid_lock('budget.tokens', 'a positive token count') end
+      local cap = held.budget.tokens
+      if cap and value > cap then return nil, widening('budget.tokens', math.floor(value) .. ' tokens', math.floor(cap) .. ' tokens') end
+      narrowed.tokens = math.floor(value)
+    end
+    if budget.model ~= nil then
+      local model = tostring(budget.model)
+      if model == '' then return nil, invalid_lock('budget.model', 'a model name you may run') end
+      if not held.budget.models[model] then return nil, widening('budget.model', model, names_of(held.budget.models)) end
+      if preset and preset.budget.model and preset.budget.model ~= model then
+        return nil, exceeds_preset('budget.model', model, preset.id, 'the model ' .. tostring(preset.budget.model))
+      end
+      narrowed.model = model
+    end
+    locks.budget = narrowed
+  end
+  for _, kind in ipairs({ 'may_land', 'may_spawn' }) do
+    if request[kind] ~= nil then
+      if type(request[kind]) ~= 'boolean' then return nil, invalid_lock(kind, 'true or false') end
+      if request[kind] == true and not held[kind] then return nil, permission_widening(kind) end
+      locks[kind] = request[kind] == true
+    end
+  end
+  return locks
+end
+
+-- One value of a lock set: the explicit lock when it names the kind, else the preset's saved value.
+function M.locked(locks, preset, kind)
+  if type(locks) == 'table' and locks[kind] ~= nil then return locks[kind] end
+  return type(preset) == 'table' and preset[kind] == true
 end
 
 local function approved_model(profile, requested, caller_model)
@@ -625,7 +973,9 @@ local function merge_list(listed, ctx)
 end
 -- nil when a slot is free (and, with `reserve`, the reservation's stamp); the refusal when none is.
 function M.slot_guard(ctx, reserve)
-  if ctx.subagent or ctx.remote then return nil end
+  -- A child that may spawn counts against ITS OWN session's slots (decision 1's cap on a blow-up); a child
+  -- that may not spawn never reaches here, and a remote or placed caller was never counted.
+  if (ctx.subagent and ctx.subagent.may_spawn ~= true) or ctx.remote then return nil end
   local sid = tostring(ctx.session_id or '')
   if sid == '' then return nil end
   local limit = tool_policy.limit('subagent')
@@ -662,8 +1012,15 @@ end
 function M.start(args, ctx)
   args = args or {}
   ctx = derive_ctx(ctx)
-  if ctx.subagent then return { error = "subagent_recursion_forbidden" } end
-  if not ctx.remote and not ctx.placement and args.profile~='orchestration-worker' then
+  -- NESTING IS A LOCK (GOAL "Decisions" 1). A child may start a session only when its own locks hold
+  -- may_spawn, granted by a parent that held it; the depth cap M.resolve applies still bounds how far the
+  -- chain goes, so a granted may_spawn buys one more level and never an unbounded tree.
+  if ctx.subagent and ctx.subagent.may_spawn ~= true then
+    local message = 'this session is a child and its locks do not hold may_spawn, so it may not start another session.'
+    return { error = "may_spawn_not_held", effect = "none", not_started = true, message = message, note = message,
+      fix = 'do the work in this session; only a parent that holds may_spawn can grant it, in the child locks.' }
+  end
+  if not ctx.subagent and not ctx.remote and not ctx.placement and args.profile~='orchestration-worker' then
     local fleet = dofile("lua/core/orchestrator.lua")
     if fleet.enabled(ctx.user_id) then return fleet.enqueue(args, ctx) end
   end
@@ -678,6 +1035,62 @@ function M.start(args, ctx)
     local out = { error = refusal }
     if detail then for key, value in pairs(detail) do out[key] = value end end
     return out
+  end
+
+  -- THE LOCKS (spawn(prompt, locks)). The profile is the PRESET - a resolved profile is what that id is
+  -- worth to THIS caller - and the explicit locks may only narrow it. A request that widens what the caller
+  -- holds, or names something the preset does not save, is refused here, before a child session exists.
+  local held = M.holds(ctx)
+  local preset = M.preset(profile, held)
+  local locks, lock_refusal = M.narrow(args.locks, ctx, preset)
+  if not locks then return lock_refusal end
+  -- THE CHILD'S AUTHORITY IS THE INTERSECTION, NEVER THE UNION: what this caller holds, AND what an explicit
+  -- `tools` lock names (a name outside the preset was refused above, so a lock cannot empty the set either).
+  -- For a top-level session `held.tools` is the catalogue M.resolve checked the profile against, so this is a
+  -- no-op; for a SPAWNING CHILD it is the clamp that stops it handing out a preset (a shell, a landing) it
+  -- does not have itself - a preset is data, and nothing a profile saves outlives what the caller holds.
+  do
+    local locked = locks.tools and set_of_list(locks.tools) or nil
+    local kept_tools, kept_set = {}, {}
+    for _, name in ipairs(profile.allowed_tools) do
+      if held.tools[name] and (locked == nil or locked[name]) then
+        kept_tools[#kept_tools + 1] = name
+        kept_set[name] = true
+      end
+    end
+    profile.allowed_tools, profile.allowed = kept_tools, kept_set
+  end
+  -- may_land / may_spawn: the lock's own value, else the preset's (already clamped against the caller).
+  local may_land = M.locked(locks, preset, 'may_land')
+  local may_spawn = M.locked(locks, preset, 'may_spawn')
+  -- `spawn` travels with may_spawn: a child that may not spawn keeps no door to it, even when the preset
+  -- or the lock named the tool.
+  if not may_spawn then
+    local kept_tools, kept_set = {}, {}
+    for _, name in ipairs(profile.allowed_tools) do
+      if name ~= 'spawn' then kept_tools[#kept_tools + 1] = name; kept_set[name] = true end
+    end
+    profile.allowed_tools, profile.allowed = kept_tools, kept_set
+  end
+  -- A budget lock can only come DOWN from the preset's own numbers, and a model lock is the model the child
+  -- runs on: M.selection below still applies its approved-model rule to that same name.
+  if locks.budget then
+    local limits_now = profile.limits or {}
+    if locks.budget.time_seconds then
+      local own = tonumber(limits_now.timeout_seconds)
+      if not own or own <= 0 or locks.budget.time_seconds <= own then limits_now.timeout_seconds = locks.budget.time_seconds end
+    end
+    if locks.budget.tokens then
+      local own = tonumber(limits_now.max_tokens)
+      if not own or own <= 0 or locks.budget.tokens <= own then limits_now.max_tokens = locks.budget.tokens end
+    end
+    if locks.budget.model then
+      local with_model = {}
+      for key, value in pairs(args) do with_model[key] = value end
+      with_model.model = locks.budget.model
+      args = with_model
+    end
+    profile.limits = limits_now
   end
 
   local selected, selection_error = M.selection(args, ctx, profile)
@@ -787,7 +1200,8 @@ function M.start(args, ctx)
   end
   local workspace
   if needs_workspace then
-    workspace, detail = workspaces.ensure(memory, session_id, ctx.session_id,{orchestration_owner=profile.id=='orchestration-worker'})
+    workspace, detail = workspaces.ensure(memory, session_id, ctx.session_id,
+      {orchestration_owner = may_land == true and dofile('lua/core/orchestration_mode.lua').read(ctx.session_id).enabled})
     if not workspace then
       pcall(memory.finish_session, session_id)
       -- The refusal keeps its own code (and its sentence in `detail`) so a coordinator can act on
@@ -831,6 +1245,13 @@ function M.start(args, ctx)
     -- child's own interpreter starts.
     raw_mode = parent_mode, raw_decided = parent_decided,
     admission_limit = ctx.placement and ctx.placement.max_tasks,
+    -- THE CHILD'S LOCKS travel on the durable spec, so the child reads the set its parent granted rather
+    -- than anything it can derive for itself (wa_subagent_run below puts them on its own ctx).
+    may_land = may_land == true or nil,
+    may_spawn = may_spawn == true or nil,
+    paths = locks.paths or preset.paths or nil,
+    nodes = locks.nodes or preset.nodes or nil,
+    locks = locks,
   }
   -- THE GUARD AND THE CHILD ARE TWO UNITS, deliberately (21/11). They used to be one ledger
   -- transaction wrapped around host.subagent("start"), so a child-process admission happened while
@@ -931,8 +1352,13 @@ function M.control(args, ctx)
       owner_user = ctx.user_id, session = ctx.session_id, id = tostring(args.id or args.subagent_id or '') })))
   end
   if ctx.subagent then
-    -- A child has no subagents of its own and may not inspect or control any.
-    return { error = "subagent_recursion_forbidden" }
+    -- A child holds the control surface only far enough to SPAWN (its own lock says may_spawn) and to read
+    -- the presets it may choose from. Everything else stays refused: every session on this node carries the
+    -- operator's credential, so `list`/`cancel`/`session` from a child would reach its siblings.
+    local asked = tostring(args.action or 'list')
+    if ctx.subagent.may_spawn ~= true or (asked ~= 'start' and asked ~= 'spawn' and asked ~= 'profiles') then
+      return { error = "subagent_recursion_forbidden" }
+    end
   end
 
   if not ctx.remote then
@@ -1028,7 +1454,9 @@ function M.control(args, ctx)
       unadmitted = answer.found ~= true, receipt = answer.found == true and answer or nil }
   end
 
-  if action == "start" then return mark_unadmitted(M.start(args, ctx)) end
+  -- `spawn` is the model surface (spawn(prompt, locks)) and `start` is the same call under the older name;
+  -- one implementation, one policy, so the two names cannot drift.
+  if action == "start" or action == "spawn" then return mark_unadmitted(M.start(args, ctx)) end
   if action == "profiles" then
     local profiles, errors = M.profiles()
     local listed = {}
@@ -1190,6 +1618,10 @@ function wa_subagent_run(receipt_json)
     instructions = profile.instructions,
     resources = profile.resources,
     limits = profile.limits,
+    may_land = receipt.may_land == true,
+    may_spawn = receipt.may_spawn == true,
+    paths = receipt.paths,
+    nodes = receipt.nodes,
   }
   local child_ok, child = pcall(agentlib.new, receipt.session_id, function(event)
     -- Events stay local: a child must never write into the parent's stream.
@@ -1215,6 +1647,14 @@ function wa_subagent_run(receipt_json)
       end)(),
       resources = profile.resources,
       profile = profile_snapshot,
+      -- THE CHILD'S LOCKS, as its parent granted them: what it may land, whether it may spawn, where it may
+      -- write. Read by integrate.lua (may_land), tools.lua (paths, and the spawn fence) and M.holds above
+      -- (everything a grandchild may be given).
+      may_land = receipt.may_land == true,
+      may_spawn = receipt.may_spawn == true,
+      paths = receipt.paths,
+      nodes = receipt.nodes,
+      locks = receipt.locks,
       depth = tonumber(receipt.depth) or 1,
     },
   })

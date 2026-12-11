@@ -3,7 +3,11 @@ local json=dofile('lua/vendor/json.lua');local memory=dofile('lua/core/memory.lu
 local resources=dofile('lua/core/resources.lua');local integrate=dofile('lua/core/integrate.lua')
 local sid=memory.start_session('','subagent',{id='worker-refusals',user_id='master'})
 memory.set_session_workspace(sid,{worktree='owned',required=true,state='allocated',branch='change/worker-refusals'})
-local ctx={user_id='master',session_id=sid,run_id='refusal-fixture',subagent={id='orchestration-worker'}}
+local ctx={user_id='master',session_id=sid,run_id='refusal-fixture',subagent={id='orchestration-worker',may_land=true}}
+-- STEP 4: the landing guard is the may_land LOCK, not the profile id. A child running the same profile
+-- without the lock is refused by name BEFORE any Git effect is possible.
+local unlocked=integrate.run(memory,{user_id='master',session_id=sid,run_id='refusal-fixture',subagent={id='orchestration-worker'}})
+assert(unlocked.error=='landing_requires_may_land' and unlocked.effect=='none','a child without may_land cannot land: '..json.encode(unlocked))
 local native_exec,native_resource,native_write=host.exec,host.resource,host.write_file
 local stage,mutations,uncertain,checks='dirty',0,0,0
 local function check(v,label)assert(v,label);checks=checks+1 end
@@ -43,7 +47,7 @@ host.getenv=getenv
 -- A clipped guard input must refuse by name. A one-line `rev-parse` cannot clip in reality, so the
 -- clipping is simulated exactly as the host reports it: a clipped view, a named flag, no original.
 stage='truncated-main';local before_truncation=mutations
-local clipped=integrate.run(memory,{user_id='master',session_id=sid,run_id='truncated-fixture',subagent={id='orchestration-worker'}})
+local clipped=integrate.run(memory,{user_id='master',session_id=sid,run_id='truncated-fixture',subagent={id='orchestration-worker',may_land=true}})
 check(clipped.error=='output_truncated_requires_bounded_command','a clipped guard input refuses by name: '..json.encode(clipped))
 check(clipped.error~='canonical_main_unavailable' and clipped.error~='canonical_main_missing','the refusal never blames the repository')
 check(clipped.effect=='none' and mutations==before_truncation,'no canonical mutation before a named truncation refusal')
