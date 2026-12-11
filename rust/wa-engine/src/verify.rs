@@ -50,9 +50,6 @@ pub fn verify(folder: &Path, root: &Path, map: &Map, store: &Store) -> Result<Re
     let scratch = std::env::temp_dir().join(format!("wa-release-verify-{}-{}", std::process::id(), &lock.digest[..8.min(lock.digest.len())]));
     let _ = fs::remove_dir_all(&scratch);
     fs::create_dir_all(&scratch).map_err(|error| crate::Error::Io(scratch.clone(), error))?;
-    let previous_dir = std::env::var("WA_COMPONENTS_DIR").ok();
-    // The loader reads the component directory from the environment: point it at the release's own bytes for the run.
-    std::env::set_var("WA_COMPONENTS_DIR", &scratch);
 
     let mut modules = Vec::new();
     let mut untested = Vec::new();
@@ -88,7 +85,7 @@ pub fn verify(folder: &Path, root: &Path, map: &Map, store: &Store) -> Result<Re
         }
         // The module directory is only used for the manifest lookup inside run_one; the artifact is already staged in scratch.
         let module_dir = root.join(map.get(id).and_then(|module| module.paths.first()).map(|pattern| pattern.trim_end_matches("/**")).unwrap_or("."));
-        let outcomes: Vec<prove::Outcome> = fixtures.iter().map(|(_, fixture)| prove::run_one(id, fixture, &module_dir)).collect();
+        let outcomes: Vec<prove::Outcome> = fixtures.iter().map(|(_, fixture)| prove::run_one_with(id, fixture, &module_dir, Some(&scratch))).collect();
         let failed = outcomes.iter().filter(|outcome| !outcome.ok).count();
         modules.push(Verified {
             module: id.clone(),
@@ -97,10 +94,6 @@ pub fn verify(folder: &Path, root: &Path, map: &Map, store: &Store) -> Result<Re
             verdict: if failed == 0 { "green".into() } else { "red".into() },
             failures: outcomes.iter().filter(|outcome| !outcome.ok).map(|outcome| outcome.detail.clone()).collect(),
         });
-    }
-    match previous_dir {
-        Some(dir) => std::env::set_var("WA_COMPONENTS_DIR", dir),
-        None => std::env::remove_var("WA_COMPONENTS_DIR"),
     }
     let _ = fs::remove_dir_all(&scratch);
     let _ = store;

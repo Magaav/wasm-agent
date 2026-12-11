@@ -523,7 +523,14 @@ fn fail(error: &str, phase: &str, issued: bool) -> Value {
 pub fn mcp(request: &Value) -> Value {
     let action = request.get("action").and_then(Value::as_str).unwrap_or_default();
     let name = request.get("component").and_then(Value::as_str).unwrap_or_default();
-    let installed = match load(name) {
+    // An explicit directory wins: verify runs a release's own staged bytes, and making
+    // WA_COMPONENTS_DIR process-wide there races every other caller in the same process - the
+    // variable is global, the request is not. load_in exists for exactly this.
+    let found = match request.get("components_dir").and_then(Value::as_str) {
+        Some(dir) => load_in(std::path::Path::new(dir), name),
+        None => load(name),
+    };
+    let installed = match found {
         Ok(installed) => installed,
         Err(error) => return fail(&error.to_string(), "load", false),
     };
