@@ -114,6 +114,8 @@ pub enum DraftAct {
     ExtendLeft, ExtendRight, ExtendUp, ExtendDown, ExtendLineStart, ExtendLineEnd,
     HistoryPrev, HistoryNext,
     PageUp, PageDown, Bottom, Nav,
+    /// Hand the keys to the spawned-agents strip (Up/Down then move its window), or take them back.
+    StripFocus,
     /// The first `!` of an empty draft: the line is a shell command.
     BashMode,
     /// Any other printable character: it goes into the draft at the cursor.
@@ -132,7 +134,7 @@ impl DraftAct {
         DraftAct::ExtendLeft, DraftAct::ExtendRight, DraftAct::ExtendUp, DraftAct::ExtendDown,
         DraftAct::ExtendLineStart, DraftAct::ExtendLineEnd, DraftAct::HistoryPrev,
         DraftAct::HistoryNext, DraftAct::PageUp, DraftAct::PageDown, DraftAct::Bottom,
-        DraftAct::Nav, DraftAct::BashMode, DraftAct::Type,
+        DraftAct::Nav, DraftAct::StripFocus, DraftAct::BashMode, DraftAct::Type,
     ];
 }
 
@@ -360,14 +362,19 @@ pub const BINDINGS: &[Binding] = &[
     d("Moving", "Right", Trigger::Seq(b"\x1b[C"), DraftAct::Right,
       "one character right (a selection ends at its far edge)"),
     d("Moving", "Up", Trigger::Seq(b"\x1b[A"), DraftAct::Up,
-      "the line above in the draft; at its top, the previous line from the history"),
+      "the line above in the draft, or the agent above in the strip while it holds the focus; at the draft's top, the previous line from the history"),
     d("Moving", "Down", Trigger::Seq(b"\x1b[B"), DraftAct::Down,
-      "the line below in the draft; at its bottom, the next line from the history"),
+      "the line below in the draft, or the agent below in the strip while it holds the focus; at the draft's bottom, the next line from the history"),
     d("Moving", "Home", Trigger::Seq(b"\x1b[H"), DraftAct::LineStart,
       "the start of the line the cursor is on (not of the whole draft)"),
     d("Moving", "Home", Trigger::Seq(b"\x1b[1~"), DraftAct::LineStart, "the same, as xterm sends it"),
     d("Moving", "End", Trigger::Seq(b"\x1b[F"), DraftAct::LineEnd, "the end of the line the cursor is on"),
     d("Moving", "End", Trigger::Seq(b"\x1b[4~"), DraftAct::LineEnd, "the same, as xterm sends it"),
+    // THE SPAWNED-AGENTS STRIP: one row per agent this session spawned, above the self-wake row. Tab hands it
+    // the keys and takes them back; Up/Down then walk its window and never reach the draft (the two rows above
+    // say so), so a reader who is not in the strip cannot lose their line to it.
+    d("The spawned agents", "Tab", Trigger::Byte(b'\t'), DraftAct::StripFocus,
+      "give the spawned-agents strip the focus (Up/Down then move its window); the menu takes Tab while it is open, and Tab or Esc gives the keys back"),
     d("Moving", "Ctrl+Home", Trigger::Seq(b"\x1b[1;5H"), DraftAct::DocStart, "the start of the whole draft"),
     d("Moving", "Ctrl+End", Trigger::Seq(b"\x1b[1;5F"), DraftAct::DocEnd, "the end of the whole draft"),
     d("Moving", "Ctrl+E", Trigger::Byte(5), DraftAct::LineEnd, "the end of the line (the readline spelling)"),

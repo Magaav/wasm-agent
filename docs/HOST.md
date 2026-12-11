@@ -563,6 +563,14 @@ round-boundary steering, not per-keystroke interruption.
   `status_snapshot(spec)` stores the `/status` panel; `/status` submitted while a run is in
   flight is shown from it by the input thread at once (Esc/Left/Enter close it) instead of
   being queued behind the run.
+  `editor_children(json, error, focus)` is the in-window record of THIS session's delegation: one row
+  per agent it spawned, between the self-wake fact and the session-status-content row, `<child id> | <state>
+  | <last commentary>` - at most three slots, the third of them the `...` affordance row once there are more,
+  and Up/Down move the window only while the strip holds the keys (`focus`). `json` is the session read's
+  `children` block (`lua/core/memory.lua` `children_of`), and `error` is what that read answered with
+  INSTEAD when it failed: it keeps a row of its own, so "this session spawned nothing" and "the node could
+  not tell" are never the same picture. A commentary never wraps and never grows the row - it slides right to
+  left inside the cells that are left, one cell per tick, on the same tick the status row is drawn on.
   `editor_wakes(text)` is the self-wake fact (`⏰ 2 wakes · next 14:05`) on a row of its own, directly
   `editor_notice(text)` is the update notice on the editor's own row between the input box and the session status bar ("" takes the row away). The editor is its ONE drawer: the Lua view hands it the text and paints nothing there (14/11, a second writer covered the box's bottom border).
   above the session status bar, or "" to give the row back when no wake is scheduled: it used to be
@@ -851,6 +859,7 @@ component_mcp        runs a process
 components           read-only
 db_ready             read-only
 disk                 writes files
+editor_children      device
 editor_footer        device
 editor_status        device
 editor_wakes         device

@@ -4954,6 +4954,7 @@ fn refresh_editor_size() -> Option<usize> {
     resize_console(&mut state, columns, rows);
     refresh_build(&mut state);
     refresh_tool_progress(&mut state);
+    refresh_children(&mut state);
     Some(state.editor.as_ref()?.status_row())
 }
 
@@ -5033,6 +5034,18 @@ fn editor_setup_of(state: &ConsoleInput) -> crate::screen::EditorSetup {
         Some(editor) => editor.setup(),
         None => crate::screen::EditorSetup::default(),
     }
+}
+
+/// ONE TICK OF THE SPAWNED-AGENTS STRIP'S CAROUSEL, on the tick the status row is drawn on: the reader
+/// thread's idle wait and the live ticker both call `refresh_editor_size`, and this rides along with the
+/// rebuild row and the tool-progress line. Nothing is drawn when nothing moved - `Editor::tick` answers
+/// whether a commentary is actually wider than its row - so a strip whose words fit costs no frame at all.
+fn refresh_children(state: &mut ConsoleInput) {
+    if state.editor.is_none() { return }
+    if !state.transcript.editor_tick() { return }
+    sync_editor(state);
+    let frame = layout_frame(state);
+    let _ = crate::tty::write(&frame);
 }
 
 /// Send the state and keep what the editor answers with.
@@ -5937,6 +5950,65 @@ pub extern "C-unwind" fn editor_wakes(l: *mut LuaState) -> c_int {
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
     let changed = state.editor.as_ref().is_some_and(|editor| editor.wakes != text);
     if changed { set_editor(&mut state, crate::screen::EditorSetup { wakes: Some(text), ..Default::default() }); }
+    let ok = if changed {
+        let frame = layout_frame(&mut state);
+        frame.is_empty() || crate::tty::write(&frame).is_ok()
+    } else { true };
+    unsafe { wa_host_support::lua::lua_pushboolean(l, if ok { 1 } else { 0 }) };
+    1
+}
+
+/// `host.editor_children(json, error, focus)`: THE AGENTS THIS SESSION SPAWNED, on the rows between the
+/// self-wake fact and the session-status-content row - one row each, `<child id> | <state> | <last
+/// commentary>`, at most three slots and the third of them the `...` affordance once there are more.
+///
+/// `json` is the session read's `children` block, `[{id, state, commentary}]` (`lua/core/memory.lua`'s
+/// `children_of`, which also collapses the commentary onto one line and cuts it to 300 characters). `error`
+/// is what the read answered WITH instead when it failed: it keeps one row of its own, because "this session
+/// spawned nothing" (an empty list, no row at all) and "the node could not tell" are different facts and the
+/// operator must not read the first when the node has the second. A body that is neither a list nor empty is
+/// named `children_unreadable` here rather than taken as "no children". The third argument is the focus:
+/// while the strip holds the keys Up/Down move its window, and nowhere else do those keys leave the draft.
+///
+/// Redraws only when the rows, the error or the focus changed: this runs on the footer path, which runs on
+/// every event of a run, and a frame per call would be a frame per token.
+pub extern "C-unwind" fn editor_children(l: *mut LuaState) -> c_int {
+    let raw = arg_string(l, 1).unwrap_or_default();
+    let error = arg_string(l, 2).unwrap_or_default();
+    // The focus is OPTIONAL and is only set when the caller states it: the periodic hand-over leaves it
+    // alone, because the reader gives the strip the keys with Tab inside the program, and a call every
+    // second that said "not focused" would take them back under them.
+    let focus = if unsafe { wa_host_support::lua::lua_gettop(l) } >= 3 {
+        Some(unsafe { wa_host_support::lua::lua_toboolean(l, 3) } != 0)
+    } else { None };
+    let listed: Option<Vec<crate::screen::ChildRow>> = serde_json::from_str::<Value>(&raw).ok().and_then(|value| {
+        let items = value.as_array()?.clone();
+        Some(items.iter().filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?;
+            Some(crate::screen::ChildRow {
+                id: id.to_string(),
+                state: item.get("state").and_then(Value::as_str).unwrap_or_default().to_string(),
+                commentary: item.get("commentary").and_then(Value::as_str).unwrap_or_default().to_string(),
+            })
+        }).collect())
+    });
+    let (rows, error) = match listed {
+        Some(rows) => (rows, error),
+        None if raw.trim().is_empty() => (Vec::new(), error),
+        None => (Vec::new(), if error.is_empty() { "children_unreadable".to_string() } else { error }),
+    };
+    let (lock, _) = console_input();
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = match state.editor.as_ref() {
+        Some(editor) => editor.children != rows || editor.children_error != error
+            || focus.is_some_and(|on| editor.children_focus != on),
+        None => false,
+    };
+    if changed {
+        set_editor(&mut state, crate::screen::EditorSetup {
+            children: Some(rows), children_error: Some(error), children_focus: focus, ..Default::default()
+        });
+    }
     let ok = if changed {
         let frame = layout_frame(&mut state);
         frame.is_empty() || crate::tty::write(&frame).is_ok()

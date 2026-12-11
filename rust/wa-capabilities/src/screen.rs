@@ -35,6 +35,12 @@ impl Bar {
     pub fn scrolling(&self) -> bool { self.total > self.track }
 }
 
+/// One agent THIS session spawned, as the program's `Editor` draws it on its strip: the id the operator
+/// knows it by, the state its own session row records (`lua/core/child_state.lua`), and the last thing it
+/// SAID - already one line, already cut (`lua/core/memory.lua`'s `children_of`, 300 characters).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChildRow { pub id: String, pub state: String, pub commentary: String }
+
 /// The input box's state, as the program's own `Editor` answers it (`editor_state` on the wire):
 /// every number the node used to read off the struct when it held the editor in process.
 #[derive(Clone, Debug, Default)]
@@ -66,6 +72,18 @@ pub struct EditorState {
     pub notice: String,
     pub wakes_content: String,
     pub session_content: String,
+    /// THE SPAWNED-AGENTS STRIP: the agents themselves, the read's failure in a key of its own (a failed
+    /// read keeps a row; an empty list draws none), the rows the program draws, where the first of them
+    /// starts, and the window - which agent is first, how many there are, and whether the strip holds the
+    /// keys.
+    pub children: Vec<ChildRow>,
+    pub children_error: String,
+    pub children_content: Vec<String>,
+    pub children_row: usize,
+    pub children_rows: usize,
+    pub children_at: usize,
+    pub children_total: usize,
+    pub children_focus: bool,
     pub cursor_frame: String,
 }
 
@@ -88,6 +106,12 @@ impl EditorState {
     pub fn session_row(&self) -> usize { self.session_row }
     pub fn wakes_row(&self) -> usize { self.wakes_row }
     pub fn out_bottom(&self) -> usize { self.out_bottom }
+    /// The strip's first (topmost) row and how many rows it takes: the rows the program draws between the
+    /// wake row and the session-status-content row.
+    pub fn children_row(&self) -> usize { self.children_row }
+    pub fn children_rows(&self) -> usize { self.children_rows }
+    /// The rows themselves, as the program drew them: one screen row each, painted.
+    pub fn children_content(&self) -> &[String] { &self.children_content }
     pub fn selection(&self) -> Option<(usize, usize)> { self.selection }
     /// The state the editor answered with, as one change: the console caches this after every call
     /// that can move the box (a key, a resize, a session line), and lays out from it.
@@ -227,6 +251,11 @@ pub struct EditorSetup {
     pub queued: Option<Vec<String>>,
     pub history: Option<Vec<String>>,
     pub wakes: Option<String>,
+    /// The spawns strip: the agents the session read's `children` block answered with, the failure it
+    /// answered with instead when it could not read them, and whether the strip holds the keys.
+    pub children: Option<Vec<ChildRow>>,
+    pub children_error: Option<String>,
+    pub children_focus: Option<bool>,
     pub build: Option<String>,
     pub session_notice: Option<String>,
     pub footer: Option<String>,
@@ -247,6 +276,14 @@ impl EditorSetup {
         if let Some(queued) = &self.queued { spec.insert("queued".into(), json!(queued)); }
         if let Some(history) = &self.history { spec.insert("history".into(), json!(history)); }
         if let Some(value) = &self.wakes { spec.insert("wakes".into(), json!(value)); }
+        if let Some(children) = &self.children {
+            let list: Vec<Value> = children.iter().map(|child| json!({
+                "id": child.id, "state": child.state, "commentary": child.commentary,
+            })).collect();
+            spec.insert("children".into(), json!(list));
+        }
+        if let Some(value) = &self.children_error { spec.insert("children_error".into(), json!(value)); }
+        if let Some(on) = self.children_focus { spec.insert("children_focus".into(), json!(on)); }
         if let Some(value) = &self.build { spec.insert("build".into(), json!(value)); }
         if let Some(value) = &self.session_notice { spec.insert("session_notice".into(), json!(value)); }
         if let Some(value) = &self.footer { spec.insert("footer".into(), json!(value)); }
@@ -314,6 +351,22 @@ fn editor_state_of(value: &Value) -> EditorState {
         notice: line("notice"),
         wakes_content: line("wakes_content"),
         session_content: line("session_content"),
+        children: value.get("children").and_then(Value::as_array).map(|items| items.iter().filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?;
+            Some(ChildRow {
+                id: id.to_string(),
+                state: item.get("state").and_then(Value::as_str).unwrap_or_default().to_string(),
+                commentary: item.get("commentary").and_then(Value::as_str).unwrap_or_default().to_string(),
+            })
+        }).collect()).unwrap_or_default(),
+        children_error: line("children_error"),
+        children_content: value.get("children_content").and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
+        children_row: number("children_row"),
+        children_rows: number("children_rows"),
+        children_at: number("children_at"),
+        children_total: number("children_total"),
+        children_focus: boolean("children_focus"),
         cursor_frame: line("cursor_frame"),
     }
 }
@@ -489,6 +542,18 @@ impl Screen {
 
     /// The box's frame, drawn by the editor that owns it.
     pub fn editor_render(&mut self) -> String { self.remote.want_frame("editor_render", json!([])) }
+
+    /// One tick of the spawned-agents strip's carousel: true when a commentary wider than its row slid, so
+    /// a caller redraws then and only then (`host::refresh_children`, on the tick the status row uses).
+    pub fn editor_tick(&mut self) -> bool {
+        self.remote.want("editor_tick", json!([])).ok().and_then(|value| value.as_bool()).unwrap_or(false)
+    }
+
+    /// Hand the strip the keys, or take them back: while it holds them Up/Down move its window, and
+    /// nowhere else do those keys leave the draft or the transcript.
+    pub fn editor_children_focus(&mut self, on: bool) {
+        self.remote.nothing("editor_children_focus", json!([on]))
+    }
 
     pub fn editor_paste(&mut self, text: &str) -> EditorAction {
         self.remote.want("editor_paste", json!([text])).ok()

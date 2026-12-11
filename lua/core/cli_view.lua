@@ -1094,6 +1094,29 @@ function M.wake_text(session_id)
   return ok and type(text) == "string" and text or ""
 end
 
+-- THE AGENTS THIS SESSION SPAWNED, read the way the wake fact above is read: once per turn of the footer
+-- path, handed to the rows that draw them (`host.editor_children`), never polled by a clock of its own.
+--
+-- The answer is the rows AND, in a second value, the failure: a read that could not answer says so rather
+-- than answering "this session spawned nothing", because the window draws those two facts differently
+-- (a failed read keeps a row of its own). `memory.children_of` is the reader - one bounded query for the
+-- children plus one index walk per child, so this is asked at most once a second (M.CHILD_REFRESH).
+M.CHILD_REFRESH = 1.0
+
+function M.children_rows(session_id, opts)
+  if not session_id or session_id == "" then return {}, nil end
+  local ok, listed = pcall(function()
+    return dofile("lua/core/memory.lua").children_of(session_id, opts)
+  end)
+  if not (ok and type(listed) == "table") then return {}, "children_unavailable" end
+  local rows = {}
+  for _, child in ipairs(listed) do
+    rows[#rows + 1] = { id = tostring(child.id or ""), state = tostring(child.state or ""),
+      commentary = tostring(child.commentary or "") }
+  end
+  return rows, nil
+end
+
 -- The footer's mod segments (docs/MODS.md): a `mods.statusline` command's own words, cached for a
 -- few seconds because the footer is redrawn far more often than a shell command can answer. Never
 -- fatal: a footer that cannot read a mod is a footer, not a failed run, and an empty answer adds
@@ -2119,6 +2142,27 @@ function METHODS:wake_row()
   return self.wakes
 end
 
+-- THE SPAWNED-AGENTS STRIP: one row per agent THIS session spawned, between the self-wake row and the
+-- session-status-content row, handed over on the same tick the wake fact is (`host.editor_children`), so
+-- the two facts in the composer cannot describe different instants. The editor owns the rows: the window,
+-- the `...` affordance, the commentary's carousel and the focus are its business, and this module only says
+-- WHICH agents there are and what each one last said.
+--
+-- Read at most once a second: the footer path runs on every event of a run, and a child changes state far
+-- less often than that. A failed read is handed over as such (`children_error`), never as an empty list.
+function METHODS:children_row()
+  if not (host and host.editor_children) then return end
+  if not (self.editor and self.editor_ready and self.stdout) then return end
+  local now = nil
+  local ok = pcall(function() now = host.now() end)
+  if not ok then now = nil end
+  if self.children_sent_at and now and (now - self.children_sent_at) < M.CHILD_REFRESH then return end
+  local rows, failed = M.children_rows(self.session_id, { limit = 24 })
+  self.children, self.children_error = rows, failed
+  self.children_sent_at = now
+  pcall(host.editor_children, json.encode(rows), failed or "")
+end
+
 -- The self-wake row: the fact on ONE line directly above the session status bar, or nothing when no wake is
 -- scheduled. Drawn only in the fallback layout - with the native editor, `rust/wa-term`'s `Editor` owns that
 -- row from the same text (`host.editor_wakes`), so the two renderers cannot disagree about what it says.
@@ -2179,6 +2223,7 @@ function METHODS:live_footer()
   -- appended to the numbers on that bar, where it squeezed them and, on a narrow terminal, wrapped the
   -- bar it was sharing (Victor, 13/11). "" takes the row away again when nothing is scheduled.
   self:wake_row()
+  self:children_row()
   local hook = M.hook_text(self.session_id, self.model, { runs = self.runs, tokens = self.tokens,
     context = self.context, context_percent = (self.context and self.budget and self.budget > 0)
       and (100 * self.context / self.budget) or nil })
@@ -2966,6 +3011,7 @@ function METHODS:run_finished(finish)
     -- The fact is NOT appended here: it has its own row above the bar (`wake_row`). The `text` built
     -- above keeps it for a caller with no screen, where the once-printed line is the only place it can be.
     self:wake_row()
+  self:children_row()
   end
   if text ~= "" and not self.screen then
     -- One line, clipped to the width: a footer that wraps puts its own tail at column

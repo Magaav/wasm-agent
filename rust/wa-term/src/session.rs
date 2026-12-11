@@ -140,6 +140,11 @@ impl Session {
             "editor_escape" => json!(self.editor.escape()),
             "editor_index_at" => match self.editor.index_at(count(a, 0)?, count(a, 1)?) { Some(index) => json!(index), None => Value::Null },
             "editor_take_notice" => json!(std::mem::take(&mut self.editor.notice)),
+            // ONE tick of the spawned-agents strip's carousel. The node calls it on the tick it already draws
+            // the status row on, and the answer says whether anything moved: a strip whose commentary fits its
+            // rows moves nothing and costs no frame.
+            "editor_tick" => json!(self.editor.tick()),
+            "editor_children_focus" => { self.editor.focus_children(flag(a, 0)?); Value::Null }
             // ---- the keymap: the table the console, the editor, the menu and the transcript share.
             // The node asks, so there is one table and it lives where the keys are decoded. ----
             "keymap_console" => {
@@ -373,6 +378,16 @@ fn editor_state(editor: &Editor) -> Value {
         "notice": editor.notice,
         "wakes_content": editor.wakes_content(),
         "session_content": editor.session_content(),
+        "children": editor.children.iter().map(|child| json!({
+            "id": child.id, "state": child.state, "commentary": child.commentary,
+        })).collect::<Vec<_>>(),
+        "children_error": editor.children_error,
+        "children_content": editor.children_content(),
+        "children_row": editor.children_row(),
+        "children_rows": editor.children_rows(),
+        "children_at": editor.children_at(),
+        "children_total": editor.children_total(),
+        "children_focus": editor.children_focused(),
         "cursor_frame": editor.cursor_frame(),
     })
 }
@@ -402,6 +417,22 @@ fn editor_setup(editor: &mut Editor, args: &[Value]) -> Result<(), proto::Failur
             })
         }).collect()).unwrap_or_default();
     }
+    // The spawns strip, as the session read's `children` block hands it over: one object per agent, and the
+    // error the read failed with in a key of its own - so "this session spawned nothing" (an empty list) and
+    // "the node could not tell" (`children_error`) never reach the window as the same answer. A field this
+    // program does not understand is left out of the row rather than made up.
+    if spec.contains_key("children") {
+        editor.children = spec.get("children").and_then(Value::as_array).map(|items| items.iter().filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?.to_string();
+            Some(crate::terminal_editor::Child {
+                id,
+                state: item.get("state").and_then(Value::as_str).unwrap_or_default().to_string(),
+                commentary: item.get("commentary").and_then(Value::as_str).unwrap_or_default().to_string(),
+            })
+        }).collect()).unwrap_or_default();
+    }
+    if spec.contains_key("children_error") { editor.children_error = line("children_error"); }
+    if let Some(flag) = spec.get("children_focus").and_then(Value::as_bool) { editor.focus_children(flag); }
     for key in ["wakes", "build", "session_notice", "footer", "footer_right"] {
         if !spec.contains_key(key) { continue; }
         let value = line(key);
@@ -577,6 +608,208 @@ mod tests {
         let failure = session.handle(&call("editor_key", json!([300]))).expect_err("a refusal");
         assert_eq!(failure.code, "term_bad_message");
         assert!(failure.message.contains("0..=255"), "{}", failure.message);
+    }
+
+    /// A row as a reader sees it: the escape sequences taken out, so a test states the TEXT without
+    /// depending on whether NO_COLOR was set in the environment the suite ran in.
+    fn plain(row: &str) -> String {
+        let mut out = String::new();
+        let mut chars = row.chars();
+        while let Some(ch) = chars.next() {
+            if ch != '\x1b' { out.push(ch); continue; }
+            if chars.next() != Some('[') { break; }
+            for c in chars.by_ref() { if ('@'..='~').contains(&c) { break; } }
+        }
+        out
+    }
+
+    fn plain_rows(content: &[String]) -> Vec<String> { content.iter().map(|row| plain(row)).collect() }
+
+    /// The rows a state answers with, as text.
+    fn rows(state: &Value) -> Vec<String> {
+        let list: Vec<String> = state["children_content"].as_array().expect("rows").iter()
+            .map(|row| row.as_str().expect("a row").to_string()).collect();
+        plain_rows(&list)
+    }
+
+    /// An editor laid out for a 24-row console with these agents on its strip: the box is 23 rows down
+    /// (0-based, as the editor's `row` is), so the wake row, the strip rows and the box all have room.
+    fn editor_with(children: Vec<(&str, &str, &str)>) -> Editor {
+        let mut editor = Editor::default();
+        editor.row = 23;
+        editor.width = 80;
+        editor.height = 24;
+        editor.wakes = "\u{23f0} 1 wake \u{b7} next 14:05".to_string();
+        editor.children = children.into_iter().map(|(id, state, commentary)| crate::terminal_editor::Child {
+            id: id.to_string(), state: state.to_string(), commentary: commentary.to_string(),
+        }).collect();
+        editor
+    }
+
+    fn five() -> Editor {
+        editor_with(vec![
+            ("child-1", "running", "working"), ("child-2", "running", "working"),
+            ("child-3", "running", "working"), ("child-4", "running", "working"),
+            ("child-5", "running", "working"),
+        ])
+    }
+
+    /// A SESSION THAT SPAWNED NOTHING DRAWS NO ROW: the chat keeps the rows the strip would have taken, and
+    /// nothing on screen says "0 agents" - an empty list is not a fact that needs a row.
+    #[test]
+    fn no_spawned_agents_draw_no_row() {
+        let mut session = Session::new();
+        session.handle(&call("editor_setup", json!([{ "row": 23, "width": 80, "height": 24,
+            "wakes": "1 wake", "children": [] }]))).expect("a setup");
+        let state = session.handle(&call("editor_state", json!([]))).expect("a state");
+        assert_eq!(state["children_rows"], 0);
+        assert_eq!(state["children_total"], 0);
+        assert_eq!(rows(&state), Vec::<String>::new());
+        // The geometry is the one it had before the strip existed: one row for the wake fact, the box under it.
+        assert_eq!(state["bottom"], 22);
+        assert_eq!(state["session_row"], 22, "the session line is directly above the wake row");
+        let frame = proto::unbytes(session.handle(&call("editor_render", json!([]))).unwrap()["frame"].as_str().unwrap()).unwrap();
+        let frame = String::from_utf8(frame).unwrap();
+        assert!(!frame.contains("agents:"), "no strip, and no row saying there is none: {frame:?}");
+    }
+
+    /// MORE AGENTS THAN SLOTS: three rows, and the third is the `...` affordance pointing at the agents below
+    /// the window - never a fourth row, and never a commentary that grows one.
+    #[test]
+    fn more_agents_than_slots_draw_three_rows_the_third_the_affordance() {
+        let mut session = Session::new();
+        let children: Vec<Value> = (1..=5)
+            .map(|n| json!({ "id": format!("child-{n}"), "state": "running", "commentary": "reading the row" }))
+            .collect();
+        session.handle(&call("editor_setup", json!([{ "row": 23, "width": 80, "height": 24,
+            "wakes": "1 wake", "children": children }]))).expect("a setup");
+        let state = session.handle(&call("editor_state", json!([]))).expect("a state");
+        assert_eq!(state["children_rows"], 3, "three slots, never five rows");
+        assert_eq!(state["children_total"], 5);
+        assert_eq!(rows(&state), vec![
+            "child-1 | running | reading the row".to_string(),
+            "child-2 | running | reading the row".to_string(),
+            "... \u{2193}".to_string(),
+        ]);
+        // The three rows come out of the chat, directly above the wake row and below the session line.
+        let first = state["children_row"].as_u64().unwrap();
+        assert_eq!(first, 20, "row 23 is the wake fact, so the strip's last row is 22 and its first 20");
+        assert_eq!(state["bottom"], 19, "three rows above the wake fact, taken out of the chat");
+        let frame = proto::unbytes(session.handle(&call("editor_render", json!([]))).unwrap()["frame"].as_str().unwrap()).unwrap();
+        let frame = String::from_utf8(frame).unwrap();
+        let painted: Vec<&str> = state["children_content"].as_array().expect("rows").iter()
+            .map(|row| row.as_str().expect("a row")).collect();
+        for (offset, row) in painted.iter().enumerate() {
+            assert!(frame.contains(&format!("\x1b[{};1H\x1b[2K{}", first as usize + offset, row)),
+                "row {offset} is not drawn on the row the state names: {frame:?}");
+        }
+    }
+
+    /// THE WINDOW CLAMPS AT BOTH ENDS: one agent per move, the last window is the one whose last agent is the
+    /// list's last, and a window whose agents settle away is pulled back to the ones that are left.
+    #[test]
+    fn the_window_moves_one_agent_at_a_time_and_clamps_at_both_ends() {
+        let mut editor = five();
+        assert_eq!(editor.children_at(), 0);
+        assert!(editor.children_move(1));
+        assert_eq!(editor.children_at(), 1);
+        assert!(editor.children_move(1));
+        assert_eq!(editor.children_at(), 2);
+        assert!(editor.children_move(1));
+        assert_eq!(editor.children_at(), 3, "two agents at a time, so five of them are four windows");
+        assert!(!editor.children_move(1), "the window cannot be asked past the list's last agent");
+        assert_eq!(editor.children_at(), 3);
+        assert_eq!(plain_rows(&editor.children_content())[2], "... \u{2191}", "at the end it points at the agents above");
+        assert!(editor.children_move(-1));
+        assert!(editor.children_move(-1));
+        assert!(editor.children_move(-1));
+        assert!(!editor.children_move(-1), "and it cannot be asked above the list's first agent");
+        assert_eq!(editor.children_at(), 0);
+        assert_eq!(plain_rows(&editor.children_content())[2], "... \u{2193}", "with agents below it points down again");
+        // The list shrinks under a window that was past its end: the window comes back with it.
+        editor.children_move(3);
+        assert_eq!(editor.children_at(), 3);
+        editor.children.truncate(3);
+        assert_eq!(editor.children_at(), 0, "three agents are one window, so there is nothing to walk");
+        assert_eq!(editor.children_rows(), 3);
+        assert!(!editor.children_scrollable());
+    }
+
+    /// THE COMMENTARY CELL IS ONE SCREEN ROW, and it moves: the row's width never grows, no newline ever
+    /// appears, and one tick slides the commentary one cell leftwards - the carousel is a sliding window over
+    /// the text, not a wrap and not a second row.
+    #[test]
+    fn a_commentary_cell_is_one_row_and_advances_with_the_tick() {
+        let said = "the child is reading rust/wa-term/src/terminal_editor.rs and will report the row it changed";
+        let mut editor = editor_with(vec![("child-1", "running", said)]);
+        editor.width = 40;
+        let before = plain_rows(&editor.children_content());
+        assert_eq!(before.len(), 1);
+        assert!(!before[0].contains('\n'), "one screen row: {before:?}");
+        assert!(before[0].chars().count() <= 40, "and never wider than the row it is drawn on: {before:?}");
+        assert!(before[0].starts_with("child-1 | running | "), "{}", before[0]);
+        assert_eq!(editor.children_rows(), 1, "the strip's height is a fact about its agents, not its words");
+        assert!(editor.tick(), "a commentary wider than its row moves");
+        let after = plain_rows(&editor.children_content());
+        assert_ne!(before[0], after[0], "one tick slides the window");
+        assert_eq!(editor.children_rows(), 1, "and the row does not grow");
+        let head = "child-1 | running | ".chars().count();
+        let moved: String = after[0].chars().skip(head).collect();
+        assert_eq!(moved, said.chars().skip(1).take(40 - head).collect::<String>(),
+            "the cell is the commentary one cell along: {after:?}");
+        // A commentary that fits its row sits still: there is nothing to read that the row does not show.
+        editor.children[0].commentary = "short".to_string();
+        assert!(!editor.tick(), "nothing to slide, so no frame is asked for");
+        assert_eq!(plain_rows(&editor.children_content()), vec!["child-1 | running | short".to_string()]);
+    }
+
+    /// THE ARROWS ARE THE DRAFT'S UNTIL THE STRIP HOLDS THE FOCUS: without it Up recalls the history and Down
+    /// walks it forward, and the strip's window does not move at all.
+    #[test]
+    fn the_arrows_stay_the_drafts_until_the_strip_holds_the_focus() {
+        let mut editor = five();
+        editor.set_history(vec!["a line from before".to_string()]);
+        for byte in b"\x1b[A" { editor.feed(*byte); }
+        assert_eq!(editor.draft(), "a line from before", "with no focus, Up is the history's");
+        assert_eq!(editor.children_at(), 0, "and the strip did not move");
+        for byte in b"\x1b[B" { editor.feed(*byte); }
+        assert_eq!(editor.draft(), "", "Down is the history's too");
+        assert_eq!(editor.children_at(), 0);
+        // Tab hands the keys over; the arrows are the strip's from then on, and the draft keeps its text.
+        editor.feed(b'\t');
+        assert!(editor.children_focused());
+        for byte in b"\x1b[B" { editor.feed(*byte); }
+        assert_eq!(editor.children_at(), 1, "with the focus, Down moves the window");
+        assert_eq!(editor.draft(), "");
+        for byte in b"\x1b[A" { editor.feed(*byte); }
+        assert_eq!(editor.children_at(), 0, "and Up moves it back");
+        // Esc gives the keys back without touching the draft's mode.
+        assert!(editor.escape());
+        assert!(!editor.children_focused());
+        for byte in b"\x1b[A" { editor.feed(*byte); }
+        assert_eq!(editor.draft(), "a line from before", "the history is the draft's again");
+        // A session with no strip has nothing to hand the keys to: Tab does nothing at all.
+        let mut empty = editor_with(Vec::new());
+        empty.feed(b'\t');
+        assert!(!empty.children_focused());
+    }
+
+    /// A READ THAT FAILED IS NOT "NO CHILDREN": it keeps a row of its own, and the row says which failure it
+    /// was, so the operator can tell an empty session from a node that could not answer.
+    #[test]
+    fn a_read_that_failed_keeps_a_row_of_its_own() {
+        let mut session = Session::new();
+        session.handle(&call("editor_setup", json!([{ "row": 23, "width": 80, "height": 24,
+            "children": [], "children_error": "children_unavailable" }]))).expect("a setup");
+        let state = session.handle(&call("editor_state", json!([]))).expect("a state");
+        assert_eq!(state["children_rows"], 1, "unknown is drawn, and it is not the picture of none");
+        assert_eq!(rows(&state), vec!["agents: children_unavailable \u{b7} unknown, not none".to_string()]);
+        assert_eq!(state["bottom"], 22, "its one row comes out of the chat, as a strip row does");
+        // And the error going away takes the row with it.
+        session.handle(&call("editor_setup", json!([{ "children_error": "" }]))).expect("a setup");
+        let state = session.handle(&call("editor_state", json!([]))).expect("a state");
+        assert_eq!(state["children_rows"], 0);
+        assert_eq!(state["bottom"], 23);
     }
 
     #[test]
