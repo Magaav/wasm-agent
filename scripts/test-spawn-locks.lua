@@ -7,7 +7,8 @@
 --   (c) may_land is a LOCK, held or not held, granted only by a holder - and landing follows it, not a
 --       profile id (integrate.lua);
 --   (d) may_spawn is what lets a child start a session, and the depth cap still bounds it;
---   (e) a `paths` lock is enforced for write and edit (bash is step 6, advisory - said so, not implied).
+--   (e) a `paths` lock is enforced for write and edit, and for bash by containment (step 6: a mount
+--       namespace, so the refusal names the boundary bash now has instead of one it does not).
 --
 -- The native child runtime is FAKED here (host.subagent): the child spec the admission would have carried is
 -- captured, so the row proves the policy and the surface, not a child's own work and not this tree's Rust.
@@ -215,8 +216,8 @@ local outside_write = tools.dispatch(memory, 'write', { path = '/tmp/wa-spawn-lo
   'master', locked)
 check(outside_write.error == 'path_lock_outside' and outside_write.effect == 'none',
   'a write outside the locked roots is refused: ' .. show(outside_write))
-check(tostring(outside_write.fix):find('bash is not contained', 1, true) ~= nil,
-  'and the refusal says paths is advisory for bash, not a boundary it does not have: ' .. tostring(outside_write.fix))
+check(tostring(outside_write.fix):find('mount namespace', 1, true) ~= nil,
+  'and the refusal names the boundary bash now has under the same lock (a mount namespace), not a promise: ' .. tostring(outside_write.fix))
 local inside_write = tools.dispatch(memory, 'write',
   { path = '/tmp/wa-spawn-locks/root/ok.txt', content = 'x' }, 'master', locked)
 check(inside_write.error ~= 'path_lock_outside', 'a write inside the locked roots is not refused by the lock: ' .. show(inside_write))

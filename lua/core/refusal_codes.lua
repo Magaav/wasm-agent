@@ -22,6 +22,7 @@ return {
   ['backup_failed']='update.lua',
   ['bad_request']='binding.lua',
   ['bad_signature']='binding.lua',
+  ['bash_path_lock_unavailable']='bash_containment.lua',
   ['batch_cursor_invalid']='read_batch.lua',
   ['batch_cursor_not_found']='read_batch.lua',
   ['batch_cursor_scope_changed']='read_batch.lua',

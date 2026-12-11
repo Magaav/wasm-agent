@@ -391,11 +391,15 @@ end
 -- preset does not save is refused by name rather than dropped: a child that asked for `write` and got no
 -- write is the same lie as one that was told it may write.
 --
--- ENFORCEMENT IS NOT UNIFORM, AND SAYS SO (GOAL "Decisions" 3): `tools`, `budget`, `may_land` and
--- `may_spawn` are enforced at admission and in the child's own tool dispatch. `paths` is enforced for
--- write and edit (lua/core/tools.lua) and is ADVISORY for bash until a child's shell is contained
--- (step 6): the refusal and the lock's own description say that, instead of implying a boundary that
--- is not there yet. `nodes` narrows the destinations a placement may choose from; it never chooses one.
+-- ENFORCEMENT IS NOT UNIFORM, AND SAYS SO (GOAL "Decisions" 3, as amended by step 6): `tools`, `budget`,
+-- `may_land` and `may_spawn` are enforced at admission and in the child's own tool dispatch. `paths` is
+-- enforced for write and edit by name (lua/core/tools.lua), and ENFORCED for `bash` by containment
+-- (lua/core/bash_containment.lua): a child with a paths lock runs its shell in a mount namespace whose only
+-- writable places are the locked roots, so a write outside them fails inside the command. That boundary is
+-- on writes only - the rest of the node stays readable, since read is a `tools` lock's business - and a node
+-- that cannot start it refuses the command by name (`bash_path_lock_unavailable`) instead of running it
+-- unconfined. A session with no paths lock pays nothing and its shell is exactly what it always was.
+-- `nodes` narrows the destinations a placement may choose from; it never chooses one.
 local LOCK_KINDS = { tools = true, paths = true, nodes = true, budget = true, may_land = true, may_spawn = true }
 M.LOCK_KINDS = LOCK_KINDS
 M.LOCK_ORDER = { 'tools', 'paths', 'nodes', 'budget', 'may_land', 'may_spawn' }
@@ -548,6 +552,8 @@ function M.holds(ctx)
     held.tools = as_set(ctx.ceiling ~= nil and ctx.ceiling or ceiling_for(ctx.role or 'master'))
   end
   -- paths: nil is "no path lock" - the caller writes wherever its own tools reach - so any list narrows it.
+  -- It is the one lock that also changes HOW a command runs: a child holding it gets a contained shell
+  -- (lua/core/bash_containment.lua), so this list is both a policy fact and the writable set inside it.
   held.paths = (child and type(child.paths) == 'table' and #child.paths > 0) and child.paths or nil
   held.nodes = nodes_held(ctx)
   held.budget = budget_held(ctx)

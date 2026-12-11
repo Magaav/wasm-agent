@@ -19,6 +19,10 @@ local canonical_guard = dofile("lua/core/canonical_guard.lua")
 -- runtime wall (the shell prelude) has to be added here, not only in init.lua - a WA_SCRIPT run does not
 -- load init.lua, and that is exactly how a test runs.
 local path_guard = dofile("lua/core/path_guard.lua")
+-- THE SANDBOX A `paths` LOCK NEEDS (subagent redesign step 6): one mount namespace per command, the locked
+-- roots the only writable places in it. With no lock the module returns the text unchanged, so an ordinary
+-- session pays nothing (lua/core/bash_containment.lua says what it is, what it is not, what was measured).
+local containment = dofile("lua/core/bash_containment.lua")
 local mcp = dofile('lua/core/mcp.lua')
 local envelope = dofile('lua/core/envelope.lua')
 local web = dofile('lua/core/web.lua')
@@ -499,11 +503,11 @@ M.shared = {
   -- about a profile grants more than the caller has, because a preset is data and M.preset clamps it.
   -- Collecting the child stays on `subagent` (status/await/result/...), and so does the control surface a
   -- model may not script (lua/core/tool_policy.lua: one start per script, and it ends the script's effects).
-  schema("spawn", "Start a child session on a bounded task: spawn(prompt, locks). You choose its locks and a lock can only NARROW what you hold - tools, paths, nodes, budget (time_seconds/tokens/model), may_land, may_spawn; a request that widens is refused by name, with what you actually hold. `profile` is a saved lock preset (explore is the read-only default, orchestration-worker the explicit task owner) and `locks` narrows it further; a profile never grants more than you have. Returns a receipt, not a result: collect it with `subagent` (status/await/result), read it with `session`, send it a turn with `message`. A paths lock is enforced for write and edit and is advisory for bash.", {
+  schema("spawn", "Start a child session on a bounded task: spawn(prompt, locks). You choose its locks and a lock can only NARROW what you hold - tools, paths, nodes, budget (time_seconds/tokens/model), may_land, may_spawn; a request that widens is refused by name, with what you actually hold. `profile` is a saved lock preset (explore is the read-only default, orchestration-worker the explicit task owner) and `locks` narrows it further; a profile never grants more than you have. Returns a receipt, not a result: collect it with `subagent` (status/await/result), read it with `session`, send it a turn with `message`. A paths lock is enforced for write and edit, and for bash by containment: a child's shell runs in a mount namespace where only those roots are writable, and a node that cannot start it refuses the command by name rather than running it unconfined.", {
     prompt = { type = "string", description = "The bounded task for the child session. Required." },
     locks = { type = "object", description = "The child's locks. Each may only narrow what this session holds; an unknown key is refused, and nothing here grants deploy, Sentinel or /update.", properties = {
       tools = { type = "array", items = { type = "string" }, description = "Exact tool names the child may use: a subset of yours and of the preset's." },
-      paths = { type = "array", items = { type = "string" }, description = "Absolute path roots the child may write and edit under. Enforced there; advisory for bash until a child's shell is contained." },
+      paths = { type = "array", items = { type = "string" }, description = "Absolute path roots the child may write and edit under, and the only writable places in a bash command's mount namespace. Outside them the write fails in the command; the rest of the node stays readable (read is a `tools` lock's business), and a node that cannot start that sandbox refuses the command by name." },
       nodes = { type = "array", items = { type = "string" }, description = "Nodes the child may be placed on: a subset of the ones you can reach." },
       budget = { type = "object", description = "The child's budget, which can only come down from the preset's own numbers.", properties = {
         time_seconds = { type = "integer", minimum = 1, description = "Wall-clock budget for the child run." },
@@ -1380,10 +1384,10 @@ local function inside_workspace(root, path)
   return candidate == base or candidate:sub(1, #base + 1) == base .. "/"
 end
 
--- THE `paths` LOCK (subagent redesign step 4, GOAL "Decisions" 3). A child writes where its parent granted
--- it: write and edit refuse a path outside the roots, by name. bash is NOT contained yet (step 6), so a
--- child's shell is not held to this - the refusal and the lock's own description say so rather than
--- implying a boundary that is not there.
+-- THE `paths` LOCK (subagent redesign steps 4 and 6, GOAL "Decisions" 3). A child writes where its parent
+-- granted it: write and edit refuse a path outside the roots, by name, and a child's `bash` runs inside a
+-- mount namespace where only those roots are writable, so the same write fails in the command itself
+-- (lua/core/bash_containment.lua, and the refusal below says what it covers and what it does not).
 local function path_lock_refusal(ctx, path)
   local locks = type(ctx) == 'table' and type(ctx.subagent) == 'table' and ctx.subagent.paths or nil
   if type(locks) ~= 'table' or #locks == 0 or type(path) ~= 'string' or path == '' then return nil end
@@ -1393,7 +1397,7 @@ local function path_lock_refusal(ctx, path)
   local roots = table.concat(locks, ', ')
   return { error = 'path_lock_outside', effect = 'none', path = path,
     message = 'path is outside the roots this child was locked to (' .. roots .. '); its writes stay inside them.',
-    fix = 'write under one of the locked roots, or ask your parent for a wider paths lock. A paths lock is enforced for write and edit only; bash is not contained yet.' }
+    fix = 'write under one of the locked roots, or ask your parent for a wider paths lock. write and edit stop here; under the same lock a bash command runs in a mount namespace where only those roots are writable, so the same write fails inside the command (lua/core/bash_containment.lua).' }
 end
 
 -- Resolve the nearest existing ancestor before granting scratch access. Missing host
@@ -1581,7 +1585,7 @@ local function launch_cwd(memory, ctx, requested, asked_source)
     stop_record=scope and pending_native.stop_record_path(scope) or nil}
 end
 
-local function run(command, timeout_seconds, cwd, provenance, stdin)
+local function run(command, timeout_seconds, cwd, provenance, stdin, ctx)
   -- Set the process launch directory, never hide it in shell command text. Later shell `cd`
   -- remains command behavior, not something the operation receipt claims to observe.
   -- A recursive delete of a protected path never reaches the shell: the guard names the path and the
@@ -1591,7 +1595,13 @@ local function run(command, timeout_seconds, cwd, provenance, stdin)
   if not allowed then return { error = refused, effect = "none", blocked_by = "path_guard" } end
   -- stdin (5th): the caller's text for the command's own standard input, fed by the one spawn path. Absent
   -- is the null device, which is what every call without it got before the argument existed.
-  local ok, raw = pcall(host.exec, path_guard.wrap(command), cwd or "", timeout_seconds, json.encode(provenance), stdin)
+  -- A CHILD WITH A `paths` LOCK RUNS ITS SHELL IN A MOUNT NAMESPACE (subagent redesign step 6), and the wall
+  -- two prelude goes INSIDE it, so a delete is judged in the shell that is confined. No lock: the text comes
+  -- back unchanged and this is the call it always was. A node that cannot start the sandbox REFUSES the call
+  -- by name here, before anything runs - never an unconfined fallback.
+  local contained, unconfined = containment.command(path_guard.wrap(command), ctx, cwd)
+  if not contained then return unconfined end
+  local ok, raw = pcall(host.exec, contained, cwd or "", timeout_seconds, json.encode(provenance), stdin)
   if not ok then return { error = tostring(raw) } end
   local decoded = json.decode(raw)
   if type(decoded) ~= "table" then return { error = tostring(raw) } end
@@ -2285,7 +2295,12 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       if type(args.command) == "string" and args.command ~= "" then
         local allowed, refused = path_guard.command(args.command, args.cwd)
         if not allowed then return { error = refused, effect = "none", blocked_by = "path_guard" } end
-        args.command = path_guard.wrap(args.command)
+        -- AND THE SAME SANDBOX AS `bash` (subagent redesign step 6): a supervised operation is a shell too, and
+        -- this is the arm an adopted `bash` call lands on, so a paths lock that stopped at the plain call would
+        -- let the same command out through `operation start`. Wall two is inside the namespace.
+        local contained, unconfined = containment.command(path_guard.wrap(args.command), ctx, args.cwd)
+        if not contained then return unconfined end
+        args.command = contained
       end
     end
     -- The name the reader knows this call by, so the session-status-content row can say `⟳ operation`
@@ -2710,7 +2725,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     -- ever (measured 27/11: every scenario's record was state=running, stop=null). The call is caught here so the
     -- record is closed on BOTH paths - the command's own answer, and the stop that ends it early - and then the
     -- raise goes on exactly as before.
-    local ok_run, result = pcall(run, args.command, timeout, cwd, provenance, stdin)
+    local ok_run, result = pcall(run, args.command, timeout, cwd, provenance, stdin, ctx)
     if native_handle then
       local cancelled = type(result) == 'table'
         and (result.cancelled == true or result.stopped == true or result.stop ~= nil

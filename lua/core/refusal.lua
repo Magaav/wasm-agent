@@ -283,6 +283,12 @@ local CODES={
  schema_number={message='`{input}` for {tool} is a number the platform cannot hold ({origin}).',
   fix='send `{input}` as a finite number: {tool} takes {accepted}'},
 
+ -- The paths lock's shell (subagent redesign step 6): a child whose parent granted `paths` runs bash inside a
+ -- mount namespace whose only writable places are those roots, and a node that cannot start one REFUSES the
+ -- command instead of running it unconfined. The node's own reason travels in `detail`.
+ bash_path_lock_unavailable={message='{tool} was NOT run: this session holds a paths lock, and the mount namespace that keeps the shell inside it could not be started on this node ({origin}).',
+  fix='nothing ran and nothing changed. Ask your parent to lift the paths lock - a shell without one is unconfined - or have the operator make the sandbox available on this node: bubblewrap installed and unprivileged user namespaces allowed (`unshare --user --map-root-user true` must exit 0).'},
+
  -- code mode itself
  invalid_tool_arguments_json={message='the arguments sent for {tool} are not one valid JSON object, so nothing ran ({origin}).',
   fix='send {tool} one complete JSON object: {example}.'},

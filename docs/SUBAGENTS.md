@@ -92,7 +92,24 @@ set (`tools`, `paths`, `nodes`, `budget`, `may_land`, `may_spawn`), clamps it to
 and then narrows it with the explicit `locks`; a lock that widens is refused by name, and so is a lock
 naming something the preset does not save. Landing follows `may_land` (granted only by a parent that
 holds it), and the `orchestration-worker` preset is the one that saves it. See
-[ORCHESTRATION-MODE.md](ORCHESTRATION-MODE.md). It has no child/desktop/remote
+[ORCHESTRATION-MODE.md](ORCHESTRATION-MODE.md).
+
+A `paths` lock is the one lock that also changes HOW a command runs. `write` and `edit` refuse a path
+outside the roots by name; `bash` (and an `operation start`, which is the same command through the
+supervised door) runs inside a MOUNT NAMESPACE built with bubblewrap, whose only writable places are the
+locked roots plus a private `/tmp`, with `$HOME` and the session's own directory bound read-only. A write
+outside the roots then fails inside the command (`Read-only file system`), not in a report afterwards - and
+`mount --bind` inside it is refused, because the user namespace maps this uid to itself. What it does NOT
+do, said plainly: the node's files stay READABLE inside the sandbox (read is a `tools` lock's business, not
+`paths`); it is not a chroot against a determined command (a socket of a service the node runs, or a
+`remote` shell on another node, reaches past the mounts); and the toolchain's own caches under `$HOME` are
+read-only in there. A session with no `paths` lock pays nothing - the module returns the command unchanged.
+When the sandbox cannot start (no bubblewrap, a kernel that refuses unprivileged user namespaces, a locked
+root that is gone, a platform with no mount namespace) the call is refused by name,
+`bash_path_lock_unavailable`, with the node's own reason, and the command does not run: a silent unconfined
+fallback is the bug this rule exists to remove. The mechanism, what was measured on this node and every
+limit above are in `lua/core/bash_containment.lua`; the row that proves it is
+`scripts/test-bash-path-lock.lua`. It has no child/desktop/remote
 or supervisor tool and owns only implement/verify/integrate/report. See
 [ORCHESTRATION-MODE.md](ORCHESTRATION-MODE.md). Ordinary built-ins remain narrow.
 
