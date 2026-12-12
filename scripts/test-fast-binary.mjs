@@ -383,7 +383,9 @@ try {
     run("git", ["-C", repo, "commit", "-qm", "main"]);
     const mainCommit = run("git", ["-C", repo, "rev-parse", "HEAD"]).stdout.trim();
     const home = join(dir, "home");
+    const keptTerm = (c) => { writeFileSync(join(home, ".wasm-agent", "main-kept", c, "wa-term"), "#!/bin/sh\n"); chmodSync(join(home, ".wasm-agent", "main-kept", c, "wa-term"), 0o755); };
     stubBinary(join(home, ".wasm-agent", "main-kept", mainCommit, "wa"), { commit: mainCommit, sha: "e" });
+    keptTerm(mainCommit);
     // The branch: a change the binary neither compiles nor embeds.
     writeFileSync(join(repo, "scripts", "branch-note.sh"), "echo branch\n");
     run("git", ["-C", repo, "add", "-A"]);
@@ -394,6 +396,13 @@ try {
     check(result.action === "use" && result.verdict === "fresh", `judged fresh by its stamp and used, got ${result.action}/${result.verdict}`);
     check(result.bin === join(home, ".wasm-agent", "main-kept", mainCommit, "wa"), `the kept binary runs, got ${result.bin}`);
     check(/main's kept build/.test(result.why), `the banner says it is main's kept build: ${result.why}`);
+    // The pair: a kept wa with no wa-term beside it is never used (every chat row draws through it).
+    rmSync(join(home, ".wasm-agent", "main-kept", mainCommit, "wa-term"), { force: true });
+    const noTerm = plan(repo, env);
+    check(noTerm.source !== "main-kept", `a kept wa without its wa-term is not used, got source=${noTerm.source}`);
+    keptTerm(mainCommit);
+    // A stray directory in the store (a cargo target) is never read as a kept build.
+    mkdirSync(join(home, ".wasm-agent", "main-kept", "release"), { recursive: true });
     // Turned off, the plan is the old one.
     const off = plan(repo, { ...env, WA_MAIN_BUILD_REUSE: "0" });
     check(off.source !== "main-kept", `WA_MAIN_BUILD_REUSE=0 never reaches the kept build, got source=${off.source}`);
@@ -401,6 +410,7 @@ try {
     const other = "f".repeat(40);
     rmSync(join(home, ".wasm-agent", "main-kept", mainCommit), { recursive: true, force: true });
     stubBinary(join(home, ".wasm-agent", "main-kept", other, "wa"), { commit: other, sha: "f" });
+    keptTerm(other);
     const notAncestor = plan(repo, env);
     check(notAncestor.source !== "main-kept", `a kept build of a commit this tree does not contain is not used, got source=${notAncestor.source}`);
     // A named binary is never replaced by the kept one, even when it is refused.

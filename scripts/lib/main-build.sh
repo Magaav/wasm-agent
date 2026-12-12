@@ -23,6 +23,9 @@ wa_main_build_root() {
   printf '%s' "$(printf '%s' "$base/.wasm-agent/main-kept" | sed 's|//*|/|g')"
 }
 
+# Only <40 hex> directories are kept builds; anything else in the store (a stray cargo target) is neither read nor pruned.
+wa_main_build_is_commit_dir() { case "$(basename "${1%/}")" in *[!0-9a-f]*) return 1 ;; ????????????????????????????????????????) return 0 ;; *) return 1 ;; esac; }
+
 wa_main_build_keep() { # <tree> <commit> [wa binary]
   local tree=$1 sha=$2 wa_bin=${3:-} store dest tmp engine target n d
   if ! command -v wa_build_target >/dev/null 2>&1; then
@@ -46,6 +49,16 @@ wa_main_build_keep() { # <tree> <commit> [wa binary]
     ( cd "$tree" && wa_build_run "$tree" cargo build --quiet --release --offline --manifest-path rust/Cargo.toml -p wa-engine ) >&2 || true
   fi
   if [ -n "$engine" ] && [ -x "$engine" ]; then cp -p "$engine" "$tmp/wa-engine" || true; fi
+  # THE PAIR AN INSTALL SHIPS: every `wa chat` attaches to wa-term beside the binary. A kept wa without it made the
+  # fast path build wa-term into <store>/release (measured 12/12: the console and keybinding rows read nil, red only on
+  # the branch). The program health's run built beside its binary is kept with it; otherwise it is built here.
+  if [ -e "$tmp/wa" ]; then
+    if [ -x "$(dirname "$wa_bin")/wa-term" ]; then cp -p "$(dirname "$wa_bin")/wa-term" "$tmp/wa-term" || true
+    elif [ -n "$target" ] && [ -f "$tree/rust/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
+      ( cd "$tree" && WA_CODEMODE_ALLOW_EMPTY=1 wa_build_run "$tree" cargo build --quiet --release --offline --manifest-path rust/Cargo.toml -p wa-term --bin wa-term ) >&2 || true
+      [ -x "$target/release/wa-term" ] && cp -p "$target/release/wa-term" "$tmp/wa-term"
+    fi
+  fi
   if [ ! -e "$tmp/wa" ] && [ ! -e "$tmp/wa-engine" ]; then rm -rf "$tmp"; return 1; fi
   printf 'commit=%s\nat=%s\ntree=%s\n' "$sha" "$(date -u +%FT%TZ)" "$tree" > "$tmp/stamp"
   rm -rf "$dest.old"; [ -e "$dest" ] && mv "$dest" "$dest.old"
@@ -54,6 +67,7 @@ wa_main_build_keep() { # <tree> <commit> [wa binary]
   # Newest first by the stamp's mtime; the rest go.
   n=0
   for d in $(ls -1dt "$store"/*/ 2>/dev/null); do
+    wa_main_build_is_commit_dir "$d" || continue
     n=$((n + 1))
     [ "$n" -gt "${WA_MAIN_KEPT_MAX:-5}" ] && rm -rf "${d%/}"
   done
@@ -67,7 +81,10 @@ wa_main_build_dir_for() { # <tree> [wa|wa-engine]
   [ -d "$store" ] || return 1
   for d in $(ls -1dt "$store"/*/ 2>/dev/null); do
     d=${d%/}; sha=$(basename "$d")
+    wa_main_build_is_commit_dir "$d" || continue
     [ -x "$d/$want" ] || continue
+    # A kept wa is used only with its terminal program beside it: the rows draw through the pair.
+    [ "$want" != wa ] || [ -x "$d/wa-term" ] || continue
     git -C "$tree" cat-file -e "$sha^{commit}" 2>/dev/null || continue
     git -C "$tree" merge-base --is-ancestor "$sha" HEAD 2>/dev/null || continue
     printf '%s\n' "$d"; return 0
