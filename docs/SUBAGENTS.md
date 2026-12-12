@@ -44,6 +44,15 @@ described in the older sections below.
 | `budget` | time, tokens, model | at admission and at each step boundary |
 | `may_land` | may land (the `integrate` path / the factory door's request) | `lua/core/integrate.lua` requires it; only a parent holding it can grant it |
 | `may_spawn` | may start a child from inside a script, once, as the script's last effect | the dispatch fence, then `subagent.start` |
+| `build` | may **queue** for the node-wide build lock; never a bypass of it. Default false | the grant reaches the child's shell as `WASM_AGENT_BUILD_LOCK=queue` (`refuse` without it), and `scripts/lib/build-target.sh` answers `build_lock_not_granted` by name |
+| `steer` | may be steered mid-run by the session that started it. Default false | `lua/core/subagents.lua` reads the child's durable spec and answers `steer_not_granted`; `message` after it reports still works |
+
+The law these two rows follow (docs/EVOLUTION-PLAN.md section 1): **default-deny, parent-grantable,
+recorded.** Every restriction starts as a default the layer ABOVE may lift for the layer BELOW - operator
+over master, master over session, session over subagent - one step, never sideways, never for itself. Only
+the calling layer may set a lock and only for the child it starts; a grant is a fact in the child's receipt
+(`receipt.locks`), so who allowed what always has an answer afterwards. `build` buys the right to
+QUEUE for the shared lock, never to bypass it.
 
 A lock never grants **deploy, Sentinel or `/update`**: those stay operator guards.
 
@@ -192,7 +201,8 @@ is a shipped broad profile usable only by a local operator with explicit convers
 mode on; it cannot be overridden by a profile file.
 
 A profile is a SAVED LOCK PRESET, not an authority. `spawn(prompt, locks)` resolves the id to a lock
-set (`tools`, `paths`, `nodes`, `budget`, `may_land`, `may_spawn`), clamps it to what the caller holds,
+set (`tools`, `paths`, `nodes`, `budget`, `may_land`, `may_spawn`, and the law's `build` and `steer` - those
+two are granted per child and never saved by a preset), clamps it to what the caller holds,
 and then narrows it with the explicit `locks`; a lock that widens is refused by name, and so is a lock
 naming something the preset does not save. Landing follows `may_land` (granted only by a parent that
 holds it), and the `orchestration-worker` preset is the one that saves it. See

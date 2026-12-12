@@ -1070,10 +1070,36 @@ mod await_returns_at_its_own_wait {
         // The HOST installs the task context; the runner reads it back through the seam, so this exercises
         // the real pair (host enter_task + runner's current_owner/current_provenance) and not a stand-in.
         crate::node::enter_task(TaskContext{cancel:Arc::new(AtomicBool::new(false)),deadline:None,
-            sockets:SocketSlot::default(),owner:"child-fixture".into(),provenance:Provenance::Child});
+            sockets:SocketSlot::default(),owner:"child-fixture".into(),provenance:Provenance::Child,
+            build_lock:false});
         let spec=crate::operations::configure_spec(wa_operation::Spec::command("fixture",vec![]),"",1,"".into(),false,false);
         crate::node::leave_task();
         assert!(spec.env.contains(&("WASM_AGENT_IN_TURN".into(),"1".into())));
         assert!(spec.env.contains(&("WASM_AGENT_PROVENANCE".into(),"child".into())));
         assert_eq!(spec.owner,"child-fixture");
+        // THE LAW (docs/EVOLUTION-PLAN.md section 1): the `build` lock is default-deny, so a child whose spec
+        // never granted it is told `refuse` - and `scripts/lib/build-target.sh` answers that by name.
+        assert!(spec.env.contains(&("WASM_AGENT_BUILD_LOCK".into(),"refuse".into())));
+    }
+
+    /// A GRANTED CHILD QUEUES, AN UNGRANTED ONE IS REFUSED: the two words the node-wide build lock reads,
+    /// measured on the environment the shell is actually built with - never read off the policy.
+    #[test]
+    fn a_granted_child_queues_for_the_build_lock_and_an_ungranted_one_is_refused() {
+        crate::test_facts::install();
+        use crate::node::{TaskContext,Provenance,SocketSlot};
+        use std::sync::{Arc,atomic::AtomicBool};
+        let seen = |provenance: Provenance, build_lock: bool| {
+            crate::node::enter_task(TaskContext{cancel:Arc::new(AtomicBool::new(false)),deadline:None,
+                sockets:SocketSlot::default(),owner:"build-fixture".into(),provenance,build_lock});
+            let spec=crate::operations::configure_spec(wa_operation::Spec::command("fixture",vec![]),"",1,"".into(),false,false);
+            crate::node::leave_task();
+            spec.env.iter().find(|(name,_)| name=="WASM_AGENT_BUILD_LOCK").map(|(_,value)| value.clone())
+        };
+        assert_eq!(seen(Provenance::Child,false).as_deref(),Some("refuse"),
+            "a child that was not granted build is told refuse, which the build lock answers by name");
+        assert_eq!(seen(Provenance::Child,true).as_deref(),Some("queue"),
+            "a granted child is told queue: the lock still serialises heat, the grant only lets it wait");
+        assert_eq!(seen(Provenance::Orchestrator,false).as_deref(),Some(""),
+            "a session's own run is not a child: nothing in this marker restricts it");
     }

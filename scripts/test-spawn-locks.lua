@@ -42,8 +42,15 @@ host.subagent = function(action, payload)
     specs[#specs + 1] = args
     local id = 'child-' .. #specs
     local row = { subagent_id = id, task_id = id, session_id = args.session_id,
-      parent_session_id = args.parent_session_id, state = 'running', settled = false, profile = args.profile }
+      parent_session_id = args.parent_session_id, state = 'running', settled = false, profile = args.profile,
+      -- The runtime's record carries the spec the child was admitted with, which is how a grant reaches the
+      -- parent again through status (section (g) below reads build/steer off it).
+      build = args.build, steer = args.steer }
     children[id] = row
+    return json.encode(row)
+  elseif action == 'status' then
+    local row = children[tostring(args.id or '')]
+    if not row then return json.encode({ error = 'unknown_subagent' }) end
     return json.encode(row)
   elseif action == 'list' then
     return json.encode({ subagents = {}, count = 0 })
@@ -253,4 +260,82 @@ check(policy.eligible(memory, 'master', child_with('auditor', { 'read', 'write',
   'a child missing one of the primitives (no bash) gets none of it, whatever it is called')
 check(policy.eligible(memory, 'master', child_with('guarded', { 'read', 'write', 'edit', 'bash' }), 'native') == false,
   'and a child with no `run` does not either')
+
+-- ============================================================ (g) THE LAW: build AND steer ARE LOCKS
+-- docs/EVOLUTION-PLAN.md section 1: DEFAULT-DENY, PARENT-GRANTABLE, RECORDED. Both are false unless the
+-- calling layer grants them, for the child it starts. A granted build buys the QUEUE for the node-wide
+-- build lock, never a bypass of it; a refusal keeps its name, so an ungranted attempt is legible.
+local held_operator = subagents.holds(ctx)
+check(held_operator.build == true and held_operator.steer == true,
+  'the operator session is the root of the chain and holds both law locks, which is what lets it grant them: ' .. show(held_operator))
+local held_child = subagents.holds(child_ctx)
+check(held_child.build == false and held_child.steer == false,
+  'a child holds neither unless its own locks say so: ' .. show(held_child))
+local _, build_widened = subagents.narrow({ build = true }, child_ctx)
+check(build_widened.error == 'spawn_lock_widens' and build_widened.lock == 'build',
+  'a child cannot grant itself the build lock: ' .. show(build_widened))
+local _, steer_widened = subagents.narrow({ steer = true }, child_ctx)
+check(steer_widened.error == 'spawn_lock_widens' and steer_widened.lock == 'steer',
+  'nor the steer lock: ' .. show(steer_widened))
+local law_locks = subagents.narrow({ build = true, steer = true }, ctx)
+check(law_locks and law_locks.build == true and law_locks.steer == true,
+  'the calling layer may grant both, for the child it starts: ' .. show(law_locks))
+local _, unknown_law = subagents.narrow({ buildable = true }, ctx)
+check(type(unknown_law) == 'table' and unknown_law.error == 'spawn_locks_invalid',
+  'and an unknown key beside them is still refused, not ignored: ' .. show(unknown_law))
+
+-- RECORDED: the grant is on the durable spec and in the receipt the parent gets back.
+local law_child = tools.dispatch(memory, 'spawn', { prompt = 'build it', locks = { build = true } }, 'master', ctx)
+check(type(law_child) == 'table' and law_child.error == nil, 'spawn grants build: ' .. show(law_child))
+check(specs[#specs].build == true, 'the durable spec carries the grant: ' .. show(specs[#specs].build))
+check(type(law_child.locks) == 'table' and law_child.locks.build == true and law_child.locks.steer == false,
+  'and the receipt prints what the child actually holds: ' .. show(law_child.locks))
+check(law_child.locks.may_land == false and law_child.locks.may_spawn == false,
+  'the receipt is the EFFECTIVE set, not the request: ' .. show(law_child.locks))
+local plain_child = tools.dispatch(memory, 'spawn', { prompt = 'read it' }, 'master', ctx)
+check(specs[#specs].build == nil and specs[#specs].steer == nil,
+  'nothing granted means nothing on the spec (the default is false): ' .. show(specs[#specs].build))
+check(type(plain_child.locks) == 'table' and plain_child.locks.build == false and plain_child.locks.steer == false,
+  'and the receipt says so plainly: ' .. show(plain_child.locks))
+
+-- STEER: refused BY NAME for a child that was not granted it; a granted child is not refused by the lock.
+local steer_refusal = subagents.control({ action = 'steer', id = law_child.subagent_id, text = 'change it',
+  idempotency_key = 'steer-fixture-1' }, ctx)
+check(type(steer_refusal) == 'table' and steer_refusal.error == 'steer_not_granted',
+  'a child without the steer lock answers steer_not_granted: ' .. show(steer_refusal))
+check(steer_refusal.effect == 'none', 'and nothing was queued: ' .. show(steer_refusal))
+local steered_child = tools.dispatch(memory, 'spawn', { prompt = 'steer me', locks = { steer = true } }, 'master', ctx)
+check(type(steered_child) == 'table' and steered_child.error == nil, 'spawn grants steer: ' .. show(steered_child))
+local steer_answer = subagents.control({ action = 'steer', id = steered_child.subagent_id,
+  text = 'change it', idempotency_key = 'steer-fixture-2' }, ctx)
+check(type(steer_answer) == 'table' and steer_answer.error ~= 'steer_not_granted',
+  'a granted steer is not refused by the lock; what happens next is the steering machinery own answer: ' .. show(steer_answer))
+
+-- THE SHELL SIDE, measured on the node-wide build lock itself (scripts/lib/build-target.sh): the marker the
+-- node stamps from the grant is what the lock reads, and a granted child still QUEUES behind another build.
+-- The tree is found the one way a row can: the host's own root (WA_SCRIPT is consumed by the host before a
+-- script sees it), then this chunk's own path.
+local script = tostring(host.getenv('WASM_AGENT_LUA_ROOT') or '') .. '/scripts/test-spawn-locks.lua'
+if host.read == nil and io.open(script, 'r') == nil then
+  script = tostring((debug.getinfo(1, 'S') or {}).source or '')
+end
+local root = script:match('^(.*)/scripts/[^/]+$') or ''
+check(root ~= '' and (io.open(root .. '/scripts/lib/build-target.sh', 'r') ~= nil),
+  'the fixture locates the tree it is running from: ' .. script)
+if root ~= '' then
+  local refused_build = tools.dispatch(memory, 'bash',
+    { command = '. ' .. root .. '/scripts/lib/build-target.sh; WASM_AGENT_BUILD_LOCK=refuse wa_build_host_lock true' },
+    'master', ctx)
+  local said = tostring(refused_build.stdout or '') .. tostring(refused_build.stderr or '')
+  check(said:find('build_lock_not_granted', 1, true) ~= nil,
+    'an ungranted child is refused BY NAME by the lock itself: ' .. said:sub(1, 300) .. ' | dispatch: ' .. show(refused_build))
+  check(tonumber(refused_build.code) ~= nil and tonumber(refused_build.code) ~= 0,
+    'and the build did not happen: ' .. show(refused_build.code))
+  -- THE QUEUE HALF LIVES IN scripts/test-build-lock-grant.sh, WHICH RUNS IN THE SAME SUITE. The row's
+  -- contained bash answers an EMPTY table for a command that backgrounds a holder (measured 12/12: the
+  -- dispatch of the queue command returned {} while the refuse dispatch right above it answered in
+  -- full), so the queue cannot be observed from here. It is not dropped: the check holds the lock from
+  -- a real shell, asserts the wait is reported and that the granted child's command then runs.
+end
+
 print('spawn locks ok (' .. checks .. ' checks; child runtime faked, no model call)')

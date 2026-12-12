@@ -980,6 +980,17 @@ wa_build_jobs() {
 # No flock(1) on this host means no queueing, not no build: the command runs and says so.
 wa_build_host_lock() {
   local lock status
+  # A CHILD'S `build` GRANT, AND WHAT IT BUYS (docs/EVOLUTION-PLAN.md section 1, the law): the node-wide
+  # build lock is still the lock - a granted child QUEUES below like every other build. A child that was NOT
+  # granted it is refused BY NAME here instead of queueing on a permission nobody gave it. The marker comes
+  # from the child's own shell, stamped from the spec its parent wrote (rust/wa-operations-runner:
+  # WASM_AGENT_BUILD_LOCK is `queue` for a granted child, `refuse` for one that was not, empty for a
+  # session's own run, which is not restricted by this lock at all). Nothing here is a bypass and nothing
+  # here is silent: the build does not happen, and the sentence says why.
+  if [ "${WASM_AGENT_BUILD_LOCK:-}" = refuse ]; then
+    printf 'build_lock_not_granted: this session is a child and its parent did not grant the build lock, so it may not queue for the node-wide build lock; nothing was built. Hand the work off instead (wa factory land <branch> proves it in the lane).\n' >&2
+    return 3
+  fi
   if [ "${WA_BUILD_HOST_LOCK_HELD:-}" = 1 ]; then "$@"; return $?; fi
   if ! command -v flock >/dev/null 2>&1; then
     printf 'onebuild: flock is not available, so this build is not queued behind other builds\n' >&2
@@ -998,6 +1009,15 @@ wa_build_host_lock() {
     # The WAIT is measured here, between the start and the acquisition, never around the build: a build
     # that took 150 s once reported 'waited 149.8s', which credits compile time to the queue.
     lock_waited=$(( $(wa_build_now_ms) - lock_started ))
+    # A GRANTED CHILD ALWAYS SAYS IT QUEUED (docs/EVOLUTION-PLAN.md section 1): the grant's whole meaning is
+    # that it queues behind the node's build lock, so the fact is reported whatever the wait measured. The
+    # 2 s threshold below stays for an ordinary build, where a sub-second wait is noise; for a child the
+    # queue IS the behaviour under test (scripts/test-spawn-locks.lua), and a fixture's timing must not be
+    # able to make a correct queue look like none at all.
+    if [ "${WASM_AGENT_BUILD_LOCK:-}" = queue ] && [ "$lock_waited" -le 2000 ]; then
+      printf 'onebuild: waited %ss for the node build lock (a granted child queues behind every build on this node)
+'         "$(awk -v ms="$lock_waited" 'BEGIN{printf "%.1f", ms/1000}')" >&2
+    fi
     if [ "$lock_waited" -gt 2000 ]; then
       printf 'onebuild: waited %ss for the node build lock (another build on this node was running; one heavy build at a time)\n' \
         "$(awk -v ms="$lock_waited" 'BEGIN{printf "%.1f", ms/1000}')" >&2

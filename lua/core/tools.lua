@@ -497,13 +497,14 @@ M.shared = {
   -- effects end; refused to workers by name - is the `subagent` row of lua/core/tool_policy.lua.
   -- spawn(prompt, locks): THE MODEL SURFACE of the subagent capability (subagent redesign step 4,
   -- GOAL.md "Model" 2). One call, two things: the task, and the locks the parent chooses for the child -
-  -- `tools`, `paths`, `nodes`, `budget` (time_seconds/tokens/model), `may_land`, `may_spawn` - each of
+  -- `tools`, `paths`, `nodes`, `budget` (time_seconds/tokens/model), `may_land`, `may_spawn`, and the
+  -- law's two (`build`, `steer`, docs/EVOLUTION-PLAN.md section 1) - each of
   -- which may only NARROW what the parent holds. A request that widens is refused by name, and the refusal
   -- says what the parent holds. `profile` is a SAVED LOCK PRESET and `locks` narrows it further: nothing
   -- about a profile grants more than the caller has, because a preset is data and M.preset clamps it.
   -- Collecting the child stays on `subagent` (status/await/result/...), and so does the control surface a
   -- model may not script (lua/core/tool_policy.lua: one start per script, and it ends the script's effects).
-  schema("spawn", "Start a child session on a bounded task: spawn(prompt, locks). You choose its locks and a lock can only NARROW what you hold - tools, paths, nodes, budget (time_seconds/tokens/model), may_land, may_spawn; a request that widens is refused by name, with what you actually hold. `profile` is a saved lock preset (explore is the read-only default, orchestration-worker the explicit task owner) and `locks` narrows it further; a profile never grants more than you have. Returns a receipt, not a result: collect it with `subagent` (status/await/result), read it with `session`, send it a turn with `message`. A paths lock is enforced for write and edit, and for bash by containment: a child's shell runs in a mount namespace where only those roots are writable, and a node that cannot start it refuses the command by name rather than running it unconfined.", {
+  schema("spawn", "Start a child session on a bounded task: spawn(prompt, locks). You choose its locks and a lock can only NARROW what you hold - tools, paths, nodes, budget (time_seconds/tokens/model), may_land, may_spawn, build, steer; a request that widens is refused by name, with what you actually hold. build lets the child QUEUE for the node-wide build lock (never bypass it): without the grant its shell is refused by name, build_lock_not_granted. steer lets you steer it mid-run; without the grant the answer is steer_not_granted. `profile` is a saved lock preset (explore is the read-only default, orchestration-worker the explicit task owner) and `locks` narrows it further; a profile never grants more than you have. Returns a receipt, not a result: collect it with `subagent` (status/await/result), read it with `session`, send it a turn with `message`. A paths lock is enforced for write and edit, and for bash by containment: a child's shell runs in a mount namespace where only those roots are writable, and a node that cannot start it refuses the command by name rather than running it unconfined.", {
     prompt = { type = "string", description = "The bounded task for the child session. Required." },
     locks = { type = "object", description = "The child's locks. Each may only narrow what this session holds; an unknown key is refused, and nothing here grants deploy, Sentinel or /update.", properties = {
       tools = { type = "array", items = { type = "string" }, description = "Exact tool names the child may use: a subset of yours and of the preset's." },
@@ -515,6 +516,8 @@ M.shared = {
         model = { type = "string", description = "Model the child runs on; one you may run yourself." } } },
       may_land = { type = "boolean", description = "May the child land its own branch through integrate. Only if you hold may_land yourself." },
       may_spawn = { type = "boolean", description = "May the child spawn children of its own. Only if you hold may_spawn yourself; the depth cap still applies." },
+      build = { type = "boolean", description = "May the child QUEUE for the node-wide build lock, which still serialises builds and is never bypassed. Default false: without the grant a build in the child's shell is refused by name (build_lock_not_granted). Only if you hold build yourself." },
+      steer = { type = "boolean", description = "May you steer the child mid-run. Default false: without the grant a steer answers steer_not_granted, and message after it reports still works. Only if you hold steer yourself." },
     } },
     profile = { type = "string", description = "Saved lock preset id, e.g. explore (read-only, the default) or orchestration-worker (the task owner that may land). A preset is data, not authority." },
     title = { type = "string", description = "Short task-specific heading for the child conversation, not its profile name." },
@@ -539,12 +542,13 @@ M.shared = {
     byte_offset = { type = "integer", minimum = 1 },
     message_version = { type = "string" },
     profile = { type = "string", description = "Approved profile id, e.g. explore. Defaults to explore (read-only)." },
-    locks = { type = "object", description = "start: the child's locks (the same object `spawn` takes) - tools, paths, nodes, budget, may_land, may_spawn; each narrows what this session holds.", properties = {
+    locks = { type = "object", description = "start: the child's locks (the same object `spawn` takes) - tools, paths, nodes, budget, may_land, may_spawn, build, steer; each narrows what this session holds.", properties = {
       tools = { type = "array", items = { type = "string" } },
       paths = { type = "array", items = { type = "string" } },
       nodes = { type = "array", items = { type = "string" } },
       budget = { type = "object", properties = { time_seconds = { type = "integer", minimum = 1 }, tokens = { type = "integer", minimum = 1 }, model = { type = "string" } } },
-      may_land = { type = "boolean" }, may_spawn = { type = "boolean" } } },
+      may_land = { type = "boolean" }, may_spawn = { type = "boolean" },
+      build = { type = "boolean" }, steer = { type = "boolean" } } },
     title = { type = "string", description = "Short task-specific heading for the child conversation, not its profile name." },
     prompt = { type = "string", description = "The bounded task for the child. Required for start." },
     context = { type = "string", description = "Optional extra context; the parent transcript is never sent." },

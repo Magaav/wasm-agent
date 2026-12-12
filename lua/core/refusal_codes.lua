@@ -531,6 +531,7 @@ return {
   ['stale_request']='binding.lua',
   ['stale_selection']='file_tools.lua',
   ['stdin_too_large']='tools.lua',
+  ['steer_not_granted']='subagents.lua',
   ['steering_inbox_full']='steering.lua',
   ['steering_target_changed']='steering.lua',
   ['steering_text_required_or_too_large']='steering.lua',

@@ -1254,6 +1254,17 @@ else
   else
     echo "fast: rust rows get NO components (the component build above was skipped): tests that ask one answer *_component_absent"
   fi
+  # THE CRATE TESTS DRAW THROUGH wa-term TOO (root cause, 12/12). host.rs program_screen() finds the
+  # program BESIDE THE TEST BINARY - the cargo target dir - and not the run's scratch bin dir where the
+  # early build above puts it. A tree whose target dir has no release/wa-term therefore panicked seven
+  # mouse and terminal tests with "no wa-term program beside the test binary" (wa-capabilities charged,
+  # three proof rounds spent). Built here, in the tests' own target dir, before any crate runs; a build
+  # that fails is named by its exit code, never swallowed.
+  if [ -n "$rust_home" ]; then
+    t_rc=0
+    HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(wa_build_jobs)}" WA_CODEMODE_ALLOW_EMPTY=1 wa_build_host_lock cargo build --release --offline --manifest-path rust/Cargo.toml -p wa-term --bin wa-term > "$work/build-wa-term-tests.log" 2>&1 || t_rc=$?
+    [ "$t_rc" = 0 ] || echo "fast: the terminal program the crate tests draw through did not build (exit $t_rc): $work/build-wa-term-tests.log"
+  fi
   for crate in $( [ -n "$rust_home" ] && printf '%s' "$crates" ); do
     # THE BUILD, measured as the build the tests themselves need - never a second one. 'cargo test
     # --no-run' in the tests' own profile compiles exactly what the row below runs, and the row then

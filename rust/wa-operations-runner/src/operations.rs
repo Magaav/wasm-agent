@@ -1079,6 +1079,18 @@ pub fn configure_spec(mut spec: Spec, cwd: &str, seconds: u64, owner: String, pr
         "WASM_AGENT_PROVENANCE".into(),
         crate::node::current_provenance().unwrap_or_default().to_string(),
     ));
+    // ---- a child's `build` grant (docs/EVOLUTION-PLAN.md section 1) ------------------------------
+    // The node-wide build lock is still the lock: a granted child QUEUES for it, and a child that was not
+    // granted is REFUSED BY NAME by `scripts/lib/build-target.sh` (`build_lock_not_granted`) instead of
+    // queueing on a permission nobody gave it. The marker is pushed for every shell, like the provenance,
+    // because it is inherited: empty for a session's own run (nothing here restricts it), `queue` for a
+    // granted child, `refuse` for one that was not.
+    let build_lock = if crate::node::current_provenance() == Some("child") {
+        if crate::node::current_build_lock() { "queue" } else { "refuse" }
+    } else {
+        ""
+    };
+    spec.env.push(("WASM_AGENT_BUILD_LOCK".into(), build_lock.to_string()));
     // ---- one root (`docs/ONEROOT.md`): scratch and the shared build cache -----------------------
     // Every child the node spawns - the `bash` tool, `operation start`, a build, a test, a landing,
     // a component build - gets `TMPDIR` inside the node's one root, so a temp file an agent writes is

@@ -1296,6 +1296,11 @@ gate_run bash scripts/test-nodes-probe-real.sh | grep 'test-nodes-probe-real: ok
 # never asked, so no probe child pays the ATTACH_HOLD the parent kills it inside of
 # (scripts/test-nodes-probe-not-attached.sh, mission why-probe-takes-20s).
 gate_run bash scripts/test-nodes-probe-not-attached.sh | grep 'test-nodes-probe-not-attached: ok'
+# THE QUEUE HALF OF THE build LOCK GRANT (docs/EVOLUTION-PLAN.md section 1): a granted child queues
+# behind the node-wide build lock and its command then runs; an ungranted one is refused by name.
+# A check, not a Lua row: a background holder is allowed here and the row's contained bash answers an
+# empty table for a command that backgrounds a job (measured 12/12).
+gate_run bash scripts/test-build-lock-grant.sh | grep 'test-build-lock-grant: ok'
 gate_run bash scripts/test-watchdog-upgrade.sh | grep 'test-watchdog-upgrade: ok'
 # Context budget is per model (provider.budget), and it is NOT the same thing as
 # provider.limits, which fetches the account's rate limits for the UI. Confusing

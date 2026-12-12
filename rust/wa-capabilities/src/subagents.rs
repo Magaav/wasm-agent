@@ -284,6 +284,13 @@ pub struct TaskContext {
     /// `orchestrator`, a child's shell `child`; a thread with no task context is neither (a
     /// control call, a plain read, or a person at a terminal), and gets nothing.
     pub provenance: Provenance,
+    /// THE `build` LOCK THIS CHILD WAS GRANTED (`docs/EVOLUTION-PLAN.md` section 1), parsed from the
+    /// spec its parent wrote and false unless granted. It buys the right to QUEUE for the node-wide
+    /// build lock, never a bypass of it: the child's shell is told `WASM_AGENT_BUILD_LOCK=queue` when
+    /// it holds the grant and `refuse` when it does not, and `scripts/lib/build-target.sh` answers
+    /// `build_lock_not_granted` by name. A thread with no task context is not a child and is not
+    /// restricted by this lock - a session's own run builds exactly as it always did.
+    pub build_lock: bool,
 }
 
 thread_local! {
@@ -311,6 +318,18 @@ pub fn current_provenance() -> Option<&'static str> {
     CURRENT.with(|slot| {
         slot.borrow().as_ref().map(|context| context.provenance.as_str())
     })
+}
+
+/// May the child this thread runs queue for the node-wide build lock? Read from the durable spec the
+/// parent wrote (`build = true`), never from a profile id or from the request in flight. False for a
+/// thread with no task context, because such a thread is not a child: nothing here restricts a run.
+pub fn current_build_lock() -> bool {
+    CURRENT.with(|slot| slot.borrow().as_ref().map(|context| context.build_lock).unwrap_or(false))
+}
+
+/// One lock of a child spec, as the parent granted it: false unless the spec says true.
+fn granted_lock(spec: &Value, kind: &str) -> bool {
+    spec.get(kind).and_then(Value::as_bool).unwrap_or(false)
 }
 
 /// The child session an operation should be owned by, if this thread is a child.
@@ -1278,15 +1297,16 @@ fn run_child(inner: Arc<Inner>, runner: Runner, id: String, cancel: Arc<AtomicBo
     }
     // The execution budget begins when execution does, not when the receipt was
     // admitted, so queueing does not secretly eat a child's timeout.
-    let (timeout_seconds, owner) = {
+    let (timeout_seconds, owner, build_lock) = {
         let tasks = inner.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match tasks.get(&id) {
-            Some(task) => (task.timeout_seconds, format!("subagent:{}", task.session_id)),
-            None => (0, String::new()),
+            Some(task) => (task.timeout_seconds, format!("subagent:{}", task.session_id),
+                granted_lock(&task.spec, "build")),
+            None => (0, String::new(), false),
         }
     };
     let deadline = if timeout_seconds > 0 { Some(Instant::now() + Duration::from_secs(timeout_seconds)) } else { None };
-    enter_task(TaskContext { cancel: cancel.clone(), deadline, sockets, owner, provenance: Provenance::Child });
+    enter_task(TaskContext { cancel: cancel.clone(), deadline, sockets, owner, provenance: Provenance::Child, build_lock });
     let receipt = {
         let tasks = inner.tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         tasks.get(&id).map(|task| {
@@ -1642,7 +1662,7 @@ mod tests {
         enter_task(TaskContext {
             cancel: Arc::new(AtomicBool::new(false)), deadline: None,
             sockets: Arc::new(Mutex::new(Vec::new())), owner: "run:interactive".into(),
-            provenance: Provenance::Orchestrator,
+            provenance: Provenance::Orchestrator, build_lock: false,
         });
         let captured = capture_event(event);
         leave_task();
@@ -1658,7 +1678,7 @@ mod tests {
         enter_task(TaskContext {
             cancel: Arc::new(AtomicBool::new(false)), deadline: None,
             sockets: Arc::new(Mutex::new(Vec::new())), owner: "run:parent".into(),
-            provenance: Provenance::Orchestrator,
+            provenance: Provenance::Orchestrator, build_lock: false,
         });
         assert_eq!(current_provenance(), Some("orchestrator"));
         let on_the_child_thread = std::thread::spawn(current_provenance).join().unwrap();
