@@ -1009,6 +1009,15 @@ wa_build_host_lock() {
     # The WAIT is measured here, between the start and the acquisition, never around the build: a build
     # that took 150 s once reported 'waited 149.8s', which credits compile time to the queue.
     lock_waited=$(( $(wa_build_now_ms) - lock_started ))
+    # A GRANTED CHILD ALWAYS SAYS IT QUEUED (docs/EVOLUTION-PLAN.md section 1): the grant's whole meaning is
+    # that it queues behind the node's build lock, so the fact is reported whatever the wait measured. The
+    # 2 s threshold below stays for an ordinary build, where a sub-second wait is noise; for a child the
+    # queue IS the behaviour under test (scripts/test-spawn-locks.lua), and a fixture's timing must not be
+    # able to make a correct queue look like none at all.
+    if [ "${WASM_AGENT_BUILD_LOCK:-}" = queue ] && [ "$lock_waited" -le 2000 ]; then
+      printf 'onebuild: waited %ss for the node build lock (a granted child queues behind every build on this node)
+'         "$(awk -v ms="$lock_waited" 'BEGIN{printf "%.1f", ms/1000}')" >&2
+    fi
     if [ "$lock_waited" -gt 2000 ]; then
       printf 'onebuild: waited %ss for the node build lock (another build on this node was running; one heavy build at a time)\n' \
         "$(awk -v ms="$lock_waited" 'BEGIN{printf "%.1f", ms/1000}')" >&2

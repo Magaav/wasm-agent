@@ -1476,6 +1476,14 @@ function M.control(args, ctx)
       -- that started it granted steer, and the refusal keeps its name. The grant is read from the child's
       -- durable spec (what its parent wrote), never from the request a caller is making now.
       if action=='steer' then
+        -- A REQUEST THAT CANNOT BE RECORDED IS REFUSED BEFORE ANY LOCK IS CONSULTED: the key check
+        -- comes first, so the grant never steals an answer the contract already owns
+        -- (scripts/test-subagent-message-contract.lua asserts idempotency_key_required).
+        if tostring(args.idempotency_key or '') == '' then
+          return { error = 'idempotency_key_required', effect = 'none', subagent_id = receipt.subagent_id,
+            message = 'steer requires a non-empty idempotency_key; nothing was queued.',
+            note = 'steer requires a non-empty idempotency_key; nothing was queued.' }
+        end
         local granted = receipt.steer == true
         local cs_ok, cs = pcall(dofile, 'lua/core/child_state.lua')
         if cs_ok and type(cs) == 'table' then
