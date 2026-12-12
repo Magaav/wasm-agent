@@ -5,9 +5,12 @@
 # six patches). Main's health run already builds both binaries for every main commit, in one fixed warm tree. This
 # file KEEPS them, by commit, so a branch whose compiled inputs are main's reuses them and never runs cargo:
 #
-#   <build root>/main-kept/<commit>/wa          the release node binary health measured
-#   <build root>/main-kept/<commit>/wa-engine   the planner that reads the module map
-#   <build root>/main-kept/<commit>/stamp       commit, when, from which tree
+#   ~/.wasm-agent/main-kept/<commit>/wa          the release node binary health measured
+#   ~/.wasm-agent/main-kept/<commit>/wa-engine   the planner that reads the module map
+#   ~/.wasm-agent/main-kept/<commit>/stamp       commit, when, from which tree
+#
+# BESIDE THE BUILD ROOT, NOT IN IT: the build root's sweep deletes every child it does not know, and a tree from before
+# this file runs the old sweep - measured 12/12, one older worktree's build deleted the whole store.
 #
 # wa_main_build_keep <tree> <commit> [wa binary]   health calls it after its run; copies atomically, keeps the newest
 #                                                  WA_MAIN_KEPT_MAX (default 5)
@@ -17,7 +20,7 @@
 
 wa_main_build_root() {
   local base=${WASM_AGENT_HOME:-$HOME}
-  printf '%s' "$(printf '%s' "$base/.wasm-agent/build/main-kept" | sed 's|//*|/|g')"
+  printf '%s' "$(printf '%s' "$base/.wasm-agent/main-kept" | sed 's|//*|/|g')"
 }
 
 wa_main_build_keep() { # <tree> <commit> [wa binary]

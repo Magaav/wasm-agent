@@ -383,7 +383,7 @@ try {
     run("git", ["-C", repo, "commit", "-qm", "main"]);
     const mainCommit = run("git", ["-C", repo, "rev-parse", "HEAD"]).stdout.trim();
     const home = join(dir, "home");
-    stubBinary(join(home, ".wasm-agent", "build", "main-kept", mainCommit, "wa"), { commit: mainCommit, sha: "e" });
+    stubBinary(join(home, ".wasm-agent", "main-kept", mainCommit, "wa"), { commit: mainCommit, sha: "e" });
     // The branch: a change the binary neither compiles nor embeds.
     writeFileSync(join(repo, "scripts", "branch-note.sh"), "echo branch\n");
     run("git", ["-C", repo, "add", "-A"]);
@@ -392,19 +392,19 @@ try {
     const result = plan(repo, env);
     check(result.source === "main-kept", `a tree with no binary reuses main's kept build, got source=${result.source} (${result.why})`);
     check(result.action === "use" && result.verdict === "fresh", `judged fresh by its stamp and used, got ${result.action}/${result.verdict}`);
-    check(result.bin === join(home, ".wasm-agent", "build", "main-kept", mainCommit, "wa"), `the kept binary runs, got ${result.bin}`);
+    check(result.bin === join(home, ".wasm-agent", "main-kept", mainCommit, "wa"), `the kept binary runs, got ${result.bin}`);
     check(/main's kept build/.test(result.why), `the banner says it is main's kept build: ${result.why}`);
     // Turned off, the plan is the old one.
     const off = plan(repo, { ...env, WA_MAIN_BUILD_REUSE: "0" });
     check(off.source !== "main-kept", `WA_MAIN_BUILD_REUSE=0 never reaches the kept build, got source=${off.source}`);
     // A kept commit that is not this tree's ancestor is never used.
     const other = "f".repeat(40);
-    rmSync(join(home, ".wasm-agent", "build", "main-kept", mainCommit), { recursive: true, force: true });
-    stubBinary(join(home, ".wasm-agent", "build", "main-kept", other, "wa"), { commit: other, sha: "f" });
+    rmSync(join(home, ".wasm-agent", "main-kept", mainCommit), { recursive: true, force: true });
+    stubBinary(join(home, ".wasm-agent", "main-kept", other, "wa"), { commit: other, sha: "f" });
     const notAncestor = plan(repo, env);
     check(notAncestor.source !== "main-kept", `a kept build of a commit this tree does not contain is not used, got source=${notAncestor.source}`);
     // A named binary is never replaced by the kept one, even when it is refused.
-    stubBinary(join(home, ".wasm-agent", "build", "main-kept", mainCommit, "wa"), { commit: mainCommit, sha: "e" });
+    stubBinary(join(home, ".wasm-agent", "main-kept", mainCommit, "wa"), { commit: mainCommit, sha: "e" });
     const named = plan(repo, { ...env, WA_BIN: join(dir, "installed", "wa") });
     check(named.source === "explicit", `an explicit WA_BIN keeps its own verdict, got source=${named.source}`);
   }
