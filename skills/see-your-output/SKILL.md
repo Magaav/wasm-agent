@@ -271,9 +271,10 @@ Run `node <repo>/scripts/test-orchestration-ui.cjs <fresh-evidence>`, then the
 same with `--post`, for command balloon ON/OFF/unknown, alias, target fencing,
 single-flight and report-only worker drafts. `orchestration-mode-ui-proof`
 records that sequence; use the supported CLI in required worktrees without a
-known refused replay. Also run `scripts/test-ui.ps1`. Actual routing/integration
-needs `test-orchestration-routing.cjs <built-wa> <evidence>` against private
-Git/mock inference, never a live model or production branch as a test fixture.
+known refused replay. Also run `scripts/test-ui.ps1`. Never use a live model or a
+production branch as a test fixture. (`test-orchestration-routing.cjs` was removed with its
+`.lua` pair - both named `orchestration_mode.M.admission()` after step 8 deleted it, see
+`docs/SUBAGENT-DEAD-CODE.md` section 3 - so there is no routing row left to run here.)
 
 ## Active orchestrator proof
 
@@ -291,9 +292,9 @@ for required worktrees. The private all-history mutation must fail. Also run
 verified direct CLI, not unsupported spell replay. It checks active-owner discovery,
 atomic-refusal handoff, Ctrl+Enter, live follower progress, queued-cancel view recovery,
 newer drafts/files and scope/error safety. Run real private HTTP
-`test-chat-handoff.cjs <built-wa> <fresh-evidence> [--embedded]`, and the contextual
-`test-orchestration-routing.cjs`, source and embedded. Both use deterministic fake
-providers, not paid workers or a benchmark result. Prove the old UI/router fails;
+`test-chat-handoff.cjs <built-wa> <fresh-evidence> [--embedded]`, which uses deterministic
+fake providers, not paid workers or a benchmark result. (The contextual
+`test-orchestration-routing.cjs` was removed: `docs/SUBAGENT-DEAD-CODE.md` section 3.) Prove the old UI/router fails;
 then run `scripts/test-ui.ps1 -KeepEvidence` once after focused checks pass and
 inspect its retained screenshot. Never Send/Stop/reload the operator's page as a test.
 

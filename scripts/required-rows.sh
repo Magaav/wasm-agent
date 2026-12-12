@@ -251,5 +251,32 @@ if [ -f "$record" ]; then
   rows=$(printf '%s\n' "$rows" | sed '/^$/d' | sort -u || true)
 fi
 
+# ---------------------------------------------------------------------------------------------------
+# WHAT A PLAN MAY ASK FOR (measured 11/12, the orchestration-routing pair). Every table above can outlive a file:
+# the module map still names a row a change DELETED, and a row scripts/fast-path.exclude declares not run is still
+# in the tree - under the engine both came back here as rows, the proof sent them to scripts/fast.sh, and it
+# refused with fast_narrow:unknown_row ("nothing ran"). So the DERIVATION drops what the runner cannot execute, by
+# name and with the reason (scripts/lib/fast-rows.sh, wa_fast_plan_drop_reason - the ONE rule), and requests
+# nothing for it. The refusal itself is untouched: scripts/fast.sh still refuses a request that names an existing
+# row it cannot run, or a name in no base at all; what changes is that a plan no longer produces one.
+if [ -n "$rows" ]; then
+  kept_rows=''
+  dropped_any=''
+  while IFS= read -r one; do
+    [ -n "$one" ] || continue
+    if why=$(wa_fast_plan_drop_reason "$one"); then
+      printf '# plan: dropped %s (%s): not a request this run can execute, so it is not sent to scripts/fast.sh\n' "$one" "$why" >&2
+      dropped_any="$dropped_any$one "
+      continue
+    fi
+    kept_rows="$kept_rows$one"$'\n'
+  done <<< "$rows"
+  rows=$(printf '%s' "$kept_rows" | sed '/^$/d')
+  if [ -n "$dropped_any" ] && [ -z "$rows" ]; then
+    printf '# plan: every row it derived is gone from this tree (%s) - the plan asks for no Lua row, so scripts/fast.sh runs its never-dropped core rows\n' \
+      "$(printf '%s' "$dropped_any" | sed 's/ *$//')" >&2
+  fi
+fi
+
 if [ -n "$rows" ]; then printf '%s\n' "$rows"; else printf '# no row is required by these paths\n'; fi
 exit 0

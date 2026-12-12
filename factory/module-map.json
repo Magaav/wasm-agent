@@ -7909,17 +7909,6 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
-      "id": "row-orchestration-routing",
-      "kind": "test",
-      "paths": [
-        "scripts/test-orchestration-routing.lua"
-      ],
-      "checks": [
-        "scripts/test-orchestration-routing.lua"
-      ],
-      "note": "a Lua row: changing it re-runs only itself"
-    },
-    {
       "id": "row-orchestration-screen",
       "kind": "test",
       "paths": [
@@ -52491,38 +52480,6 @@
       "kind": "shell",
       "paths": [
         "scripts/test-orchestration-e2e.cjs"
-      ],
-      "checks": [
-        "cli-help",
-        "cli-leaves-no-supervisor",
-        "deploy-finds-release",
-        "fast-binary",
-        "fast-pin",
-        "fast-result",
-        "fast-rows",
-        "features-registry",
-        "instructions",
-        "lua-tree-manifest",
-        "prompt-docs",
-        "prove-environment",
-        "publish-artifacts",
-        "release-sign",
-        "required-rows",
-        "rollback-kept-tree",
-        "rollback-tree",
-        "scratch-home",
-        "ship-check",
-        "status-watcher-line",
-        "wave-ship-mutation",
-        "whatsapp-go-retired"
-      ],
-      "note": "one factory-shell file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
-    },
-    {
-      "id": "shell-test-orchestration-routing",
-      "kind": "shell",
-      "paths": [
-        "scripts/test-orchestration-routing.cjs"
       ],
       "checks": [
         "cli-help",
