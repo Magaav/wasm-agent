@@ -40,8 +40,12 @@ local forwarded, admitted = {}, {}
 local owner = 'message-contract-owner'
 local child_sid = memory.start_session('', 'subagent', {user_id = owner})
 local main_sid = memory.start_session('', 'chat', {user_id = owner})
+-- THE CHILD THIS FIXTURE MODELS WAS GRANTED THE steer LOCK (docs/EVOLUTION-PLAN.md section 1): the law
+-- refuses a steer on a child whose parent did not grant it, and this row is about the KEY - a keyed
+-- steer is accepted and deduplicated - not about the grant. The refusal by name for an ungranted child
+-- is asserted in scripts/test-spawn-locks.lua, so both halves of the law stay proved.
 local receipt = {subagent_id = 'fixture-child', session_id = child_sid, profile = 'explore',
-  parent_session_id = 'fixture-parent', state = 'running', settled = false}
+  parent_session_id = 'fixture-parent', state = 'running', settled = false, steer = true}
 host.subagent = function(action, raw)
   native_calls = native_calls + 1
   local args = json.decode(raw)
