@@ -487,7 +487,12 @@ wa_fast_keep_row() { # <row name> <log> [scratch home] -> prints the evidence di
   dir="$root/$slug-$sha12-$seq"
   [ -f "$log" ] && cp "$log" "$dir/row.log" 2>/dev/null
   if [ -n "$home" ] && [ -d "$home" ]; then
-    mkdir -p "$dir/home" && ( cd "$home" && tar --exclude='./.wasm-agent/components' --exclude='*.wasm' --exclude='*.cwasm' -cf - . 2>/dev/null ) \
+    # TOOLCHAINS AND CACHES ARE NOT EVIDENCE (golden path 12/12): a check row's scratch home can hold a seeded copy of
+    # the toolchain, and each failing row kept 6.8 GB of it - four reds filled a 68 GB box and every later row failed
+    # on disk_cap, read as the branch's reds.
+    mkdir -p "$dir/home" && ( cd "$home" && tar --exclude='./.wasm-agent/components' --exclude='*.wasm' --exclude='*.cwasm' \
+        --exclude='./.rustup' --exclude='./.cargo' --exclude='./.cache' --exclude='./.npm' --exclude='./.bun' --exclude='./.gradle' \
+        --exclude='./wa-seed-*' -cf - . 2>/dev/null ) \
       | ( cd "$dir/home" && tar -xf - 2>/dev/null )
   fi
   if [ -f "$log" ]; then
