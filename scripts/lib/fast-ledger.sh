@@ -49,6 +49,18 @@ wa_ledger_prepare() { # <binary the rows run> <run scratch> [more ignored prefix
       rm -f "$dir/watrace.so.$$" "$dir/wa-ledger.$$"; WA_LEDGER=0; return 0
     fi
   fi
+  # THE TRACER MUST NOT BREAK THE BINARY IT WATCHES (golden path 12/12). Measured on Ubuntu 24.04 (glibc 2.39): every
+  # wa run under LD_PRELOAD=watrace.so died with SIGSEGV, so 518 of 525 rows read red in 59 s - each one the
+  # instrument's, none the branch's. One probe of this run's binary under the tracer; a crash turns the ledger off
+  # for the run, by name, and every row runs exactly as it would without it.
+  local probe_trace probe_rc=0
+  probe_trace=$(mktemp "${TMPDIR:-/tmp}/wa-ledger-probe.XXXXXX" 2>/dev/null) || probe_trace=/dev/null
+  WA_TRACE_FILE="$probe_trace" LD_PRELOAD="$dir/watrace.so" "$bin" --version >/dev/null 2>&1 || probe_rc=$?
+  [ "$probe_trace" = /dev/null ] || rm -f "$probe_trace"
+  if [ "$probe_rc" -ge 128 ]; then
+    echo "fast: ledger OFF: the binary dies under its tracer here (exit $probe_rc for '$bin --version' with $dir/watrace.so); every row runs"
+    WA_LEDGER=0; return 0
+  fi
   export WA_LEDGER WA_LEDGER_TOOL="$dir/wa-ledger" WA_LEDGER_TRACER="$dir/watrace.so" WA_LEDGER_TREE="$ROOT"
   # The journal is append-only and shared; the run's own slice starts at this line.
   if [ -f "$WA_LEDGER_STORE/journal.tsv" ]; then wc -l < "$WA_LEDGER_STORE/journal.tsv" > "${FAST_WORK:-/dev/null}/ledger.start" 2>/dev/null || true; else printf 0 > "${FAST_WORK:-/dev/null}/ledger.start" 2>/dev/null || true; fi

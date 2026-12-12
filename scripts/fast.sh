@@ -486,8 +486,17 @@ wa_fast_keep_row() { # <row name> <log> [scratch home] -> prints the evidence di
   until mkdir "$root/$slug-$sha12-$seq" 2>/dev/null; do seq=$((seq + 1)); [ "$seq" -le 1000 ] || return 1; done
   dir="$root/$slug-$sha12-$seq"
   [ -f "$log" ] && cp "$log" "$dir/row.log" 2>/dev/null
+  # ONLY THE ROW'S OWN SCRATCH HOME (golden path 12/12): a caller that exports WASM_AGENT_HOME hands every row that
+  # home, and the keeper copied it whole per failing row - the operator's own ~/.wasm-agent with its build targets,
+  # 8 GB a row, 32 GB before the disk ran out. A home outside this run's scratch is named, never copied.
+  case "$home" in "$work"/*) ;; '') ;; *) printf 'home not copied (not this run'"'"'s scratch): %s\n' "$home" > "$dir/home.txt" 2>/dev/null; home='' ;; esac
   if [ -n "$home" ] && [ -d "$home" ]; then
-    mkdir -p "$dir/home" && ( cd "$home" && tar --exclude='./.wasm-agent/components' --exclude='*.wasm' --exclude='*.cwasm' -cf - . 2>/dev/null ) \
+    # TOOLCHAINS AND CACHES ARE NOT EVIDENCE (golden path 12/12): a check row's scratch home can hold a seeded copy of
+    # the toolchain, and each failing row kept 6.8 GB of it - four reds filled a 68 GB box and every later row failed
+    # on disk_cap, read as the branch's reds.
+    mkdir -p "$dir/home" && ( cd "$home" && tar --exclude='./.wasm-agent/components' --exclude='*.wasm' --exclude='*.cwasm' \
+        --exclude='./.rustup' --exclude='./.cargo' --exclude='./.cache' --exclude='./.npm' --exclude='./.bun' --exclude='./.gradle' \
+        --exclude='./wa-seed-*' -cf - . 2>/dev/null ) \
       | ( cd "$dir/home" && tar -xf - 2>/dev/null )
   fi
   if [ -f "$log" ]; then
