@@ -59,6 +59,13 @@
 #     make it red, and path-based narrowing maps an edit to the file it touched, not to this row. That is the
 #     21/11 shape exactly: a round adds a module, its narrowed run never selects the row, and main goes red in
 #     a row that round did not run. scripts/test-fast-rows.sh names it, as it names the other three.
+#   * scripts/test-subagent-single-module.lua is that same kind (subagent redesign step 8, the one-capability
+#     gate): its verdict is over EVERY file under lua/ and rust/ - it reads the tree with git ls-files and
+#     fails when any file outside the subagent module names one of its internals - so the round that WRITES
+#     such a reference is the round that can turn it red, and no path rule maps that edit to this row. A
+#     narrowed run that lost it would go green saying less than a full one (the 21/11 shape), and the
+#     reference would be left for the next innocent mission to find. Its own run is seconds - it reads
+#     sources and starts nothing (264 checks, measured 12/12) - which is why it is a core row.
 # scripts/test-bash-field-parity.lua is here by that same rule (mission adoption-carries-every-field,
 # 23/11): it compares a LOCAL, a PEER and an ADOPTED (budget_ms) bash call field by field, and it fails when
 # a field bash declares has no case or is not declared by `operation` - so a round that adds a field to bash
@@ -106,6 +113,7 @@ wa_fast_core_rows() {
     scripts/test-release-channel-e2e.lua \
     scripts/test-event-ledger.lua scripts/test-product-version.lua \
     scripts/test-refusal-contract.lua scripts/test-orchestration-mode.lua \
+    scripts/test-subagent-single-module.lua \
     scripts/test-tool-schema-fidelity.lua scripts/test-codemode-parity.lua \
     scripts/test-tool-args-parity.lua \
     scripts/test-bash-field-parity.lua \
@@ -477,7 +485,7 @@ wa_fast_plan_drop_reason() {
 # so the request is stale, and no answer of this runner would run it. A row that IS here and cannot run (declared
 # not run, or not a scripts/test-*.lua) is refused exactly as before.
 wa_fast_row_filter() {
-  local candidates="${1:-}" request="${2:-}" row want asked=0 kept=0 dropped=" "
+  local candidates="${1:-}" request="${2:-}" row want asked=0 kept=0 dropped=" " excluded=""
   [ -f "$candidates" ] || { printf 'fast_narrow:candidates_unreadable: %s\n' "$candidates" >&2; return 2; }
   [ -f "$request" ] || { printf 'fast_narrow:request_unreadable: %s\n' "$request" >&2; return 2; }
   if [ "$(grep -c . "$request" 2>/dev/null || true)" = 0 ]; then
@@ -487,9 +495,26 @@ wa_fast_row_filter() {
   # The core rows first, and only when this tree actually has them (a fork of this runner may not) - except for a run
   # that CONFIRMS a row alone (WA_FAST_ALONE=1, factory-health's row_at): it asks one question about one row, and the
   # 32 core rows made each confirmation 5-10 min at the background lane's priority (30/11: 27.5 of a 47 min verdict).
+  # A CORE ROW THIS RUN CANNOT EXECUTE IS A REFUSAL, BY NAME (measured 12/12). "Only when this tree has it" above is
+  # about a FORK that never had the row. Two other ways to lose one are ways to LOSE THE GUARANTEE, and both were
+  # silent: a line in scripts/fast-path.exclude (the row is in the tree, is declared not run, and every narrowed run
+  # would go green without it), and a change that DELETES the row (the file is gone, the core list still names it).
+  # Neither is a path rule's business, and neither may be an omission: the run is refused and says which row and which
+  # of the two facts, because the alternative is main going red in a row no run executes (the 21/11 shape).
   [ "${WA_FAST_ALONE:-0}" = 1 ] || while IFS= read -r row; do
     [ -n "$row" ] || continue
-    grep -qxF "$row" "$candidates" || continue
+    if ! grep -qxF "$row" "$candidates"; then
+      excluded=$(sed -n 's/^\(scripts\/test-[^ #]*\.lua\).*/\1/p' scripts/fast-path.exclude 2>/dev/null)
+      if [ -f "$row" ] && grep -qxF "$row" <<< "$excluded"; then
+        printf 'fast_narrow:core_row_excluded: %s is a never-dropped row (wa_fast_core_rows) and scripts/fast-path.exclude declares it not run: a narrowed run would then say less than a full one, which is the failure the core list exists to prevent\n' "$row" >&2
+        return 2
+      fi
+      if [ ! -f "$row" ] && wa_fast_row_deleted_by_this_diff "$row"; then
+        printf 'fast_narrow:core_row_deleted: %s is a never-dropped row and this change deleted it: every later run would go green without the row that judges the tree, so the deletion is refused by name\n' "$row" >&2
+        return 2
+      fi
+      continue
+    fi
     case "$selected" in *" $row "*) continue ;; esac
     selected="$selected$row "; printf '%s\n' "$row"
   done < <(wa_fast_core_rows)
