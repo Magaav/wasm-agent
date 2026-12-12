@@ -328,7 +328,7 @@ if root ~= '' then
     'master', ctx)
   local said = tostring(refused_build.stdout or '') .. tostring(refused_build.stderr or '')
   check(said:find('build_lock_not_granted', 1, true) ~= nil,
-    'an ungranted child is refused BY NAME by the lock itself: ' .. said:sub(1, 300))
+    'an ungranted child is refused BY NAME by the lock itself: ' .. said:sub(1, 300) .. ' | dispatch: ' .. show(refused_build))
   check(tonumber(refused_build.code) ~= nil and tonumber(refused_build.code) ~= 0,
     'and the build did not happen: ' .. show(refused_build.code))
   local queued = tools.dispatch(memory, 'bash',
@@ -337,7 +337,7 @@ if root ~= '' then
       .. 'WASM_AGENT_BUILD_LOCK=queue wa_build_host_lock true; wait' }, 'master', ctx)
   local queue_said = tostring(queued.stderr or '') .. tostring(queued.stdout or '')
   check(queue_said:find('waited', 1, true) ~= nil,
-    'a granted child queues behind a build already holding the lock, exactly as the lock always did: ' .. queue_said:sub(1, 300))
+    'a granted child queues behind a build already holding the lock, exactly as the lock always did: ' .. queue_said:sub(1, 300) .. ' | dispatch: ' .. show(queued))
   check(tonumber(queued.code) == 0, 'and its own command ran once the lock was free: ' .. show(queued.code))
 end
 
