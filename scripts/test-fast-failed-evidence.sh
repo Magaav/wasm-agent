@@ -78,6 +78,15 @@ WA_FAST_FAILED_KEEP=20; rm -rf "$SCRATCH/failed"
 check_now green-row true >/dev/null 2>&1
 [ ! -d "$SCRATCH/failed" ] || [ -z "$(ls -A "$SCRATCH/failed")" ] || fail "a green row left evidence"
 ok
+# A caller's own WASM_AGENT_HOME is never copied (golden path 12/12: 8 GB a failing row): named in home.txt only.
+mkdir -p "$SCRATCH/operator/.wasm-agent/build"; printf 'big\n' > "$SCRATCH/operator/.wasm-agent/build/target.bin"
+outside_row() { echo "FAIL - outside home"; return 1; }
+WASM_AGENT_HOME="$SCRATCH/operator" check_now outside-row outside_row >/dev/null 2>&1
+odir="$SCRATCH/failed/outside-row-$sha12-1"
+[ -d "$odir" ] || fail "a row run with the caller's home kept no evidence at all"
+[ ! -e "$odir/home/.wasm-agent/build/target.bin" ] || fail "the caller's own home was copied into the evidence"
+grep -q "$SCRATCH/operator" "$odir/home.txt" 2>/dev/null || fail "the home that was not copied is not named"
+ok
 # The Lua rows' failure report keeps theirs too, and names it.
 grep -q 'evidence=$(wa_fast_keep_row "$failed_row" "$log") && echo "fast:     evidence: $evidence"' scripts/fast.sh \
   || fail "a failed Lua row's report does not keep and name its evidence"
