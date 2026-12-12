@@ -130,6 +130,14 @@ if [ "$full" = 0 ]; then
   # STOP AT THE FIRST RED (plan step 5): the proof is for a landing, so the first red ends the batch and the rows behind
   # it are recorded as not-run. Health and a full run keep WA_FAST_STOP unset and judge everything.
   WA_FAST_STOP=first-red WA_FAST_ROWS="$work/rows" WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/here.json" env -u WA_ENGINE_SELECTS bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
+elif [ "${WA_SHIP_CHECKS_AFTER_LANDING:-1}" = 1 ] && core_checks=$( . scripts/lib/fast-rows.sh 2>/dev/null && wa_fast_core_checks 2>/dev/null ) && [ -n "$core_checks" ]; then
+  # CONTRACT CHECKS RUN AFTER LANDING (golden path 12/12): a whole-suite proof still runs EVERY Lua row and the core
+  # checks, but the ~240 contract checks (1040 s wall on a 4-core box, 17 min on the node) run once per main commit in
+  # main-health beside the train, whose real red is reverted. They were the biggest cost of a whole-suite proof and
+  # most of its noise refusals. WA_SHIP_CHECKS_AFTER_LANDING=0 runs them here again.
+  printf '%s\n' "$core_checks" > "$work/checks"
+  say "every Lua row + $(grep -c . "$work/checks") core check(s); the contract checks run after landing, in main-health"
+  WA_FAST_STOP=first-red WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/here.json" bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
 else
   WA_FAST_STOP=first-red WA_FAST_RESULT="$work/here.json" bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
 fi
