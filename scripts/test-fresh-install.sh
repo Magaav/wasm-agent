@@ -13,6 +13,12 @@
 # the channel does not publish, a tampered bundle member, a release with no signature beside it, and a core whose
 # hash is not the entry's installer pin. Every failing case also proves the scratch directory is KEPT.
 #
+# WHAT THE MEMBER CASES NOW GUARANTEE (12/12): a bundle missing one of its own programs is refused BY THAT PROGRAM'S
+# NAME - wa-term at the plain verb (plain_verb_error), wa-operations-supervisor at the one operation
+# (operation_failed) - and those two are judged BEFORE the updater, so the refusal cannot be the updater's instead.
+# Case 5d pins the order with a bundle whose updater is broken as well: that fixture says which question came first
+# in any environment, and it is the case a reordering of scripts/verify-fresh-install.sh breaks.
+#
 # The bundle's binaries are THIS NODE'S OWN wa (WA_BIN, or wa on PATH): bootstrap.sh asks the candidate to report
 # its own build and refuses a bundle whose bytes name another commit, so a stand-in would prove nothing. The two
 # fixture releases therefore carry the same binary and differ in tag, manifest and a member - which exercises the
@@ -81,11 +87,21 @@ mkbundle() {
   # Shaped like scripts/release-linux.sh: members= names every WA_BUNDLE_MEMBERS sibling, each carried. Tamper
   # no-<member>: the member absent from the archive and from members= (no-wa-term: no members= line, today's shape).
   # Tamper unshipped-<member>: members= names it and the archive does not carry it (the installer must refuse).
-  local member members="wa"
+  # Tamper broken-updater: the bundle's own scripts/install.sh refuses everything, so `wa update --check` cannot
+  # answer current and the case that uses it pins the PROVER'S ORDER (the plain verbs are judged before the updater).
+  # Several tampers may be named at once, comma separated - no-wa-term,broken-updater is the order case.
+  local member members="wa" absent absent_list missing="" break_updater=0
+  absent_list="$(printf '%s' "$tamper" | tr ',' ' ')"
+  for absent in $absent_list; do
+    case "$absent" in
+      no-*|unshipped-*) missing="$missing $absent" ;;
+      broken-updater) break_updater=1 ;;
+    esac
+  done
   for member in $WA_BUNDLE_MEMBERS; do
-    [ "$tamper" = "no-$member" ] || members="$members $member"
+    case " $missing " in *" no-$member "*) ;; *) members="$members $member" ;; esac
     [ "$member" = wa-sentinel ] && continue
-    [ "$tamper" = "no-$member" ] || [ "$tamper" = "unshipped-$member" ] && continue
+    case " $missing " in *" no-$member "*|*" unshipped-$member "*) continue ;; esac
     [ -x "$(dirname "$BIN")/$member" ] \
       || { printf 'FAIL fixture_member_absent: %s is not beside WA_BIN (%s); build it (cargo build -p %s)\n' "$member" "$BIN" "$member" >&2; return 1; }
     cp "$(dirname "$BIN")/$member" "$dir/$member" || return 1
@@ -106,12 +122,24 @@ exit 0
 SH
     chmod +x "$dir/scripts/install.sh" || return 1
   fi
+  # THE UPDATER THAT CANNOT READ THE CHANNEL (12/12): the fixture that pins the prover's ORDER. A node whose own
+  # plain verb prints an error must be refused there, not at the updater - and this one's updater fails too, so the
+  # refusal name says which question came first in ANY environment, not only on a machine where the update check
+  # happens to fail. The sums are taken after this, so the bundle is internally consistent.
+  if [ "$break_updater" = 1 ]; then
+    cat > "$dir/scripts/install.sh" <<'SH'
+#!/bin/sh
+printf 'install: this updater cannot read the channel\n' >&2
+exit 1
+SH
+    chmod +x "$dir/scripts/install.sh" || return 1
+  fi
   ( cd "$dir" && find . -type f ! -name files.sha256 -printf '%P\n' | LC_ALL=C sort | while read -r f; do sha256sum -- "$f"; done ) > "$dir/files.sha256" || return 1
   printf 'schema=wa-linux-bundle/1\nsource_commit=%s\ntarget_triple=%s\nnode_version=%s\nwa_version=%s\nfiles_sha256=%s\n' \
     "$COMMIT" "$TARGET" "$NODEV" "$version" "$(sha256sum "$dir/files.sha256" | cut -d' ' -f1)" > "$dir/bundle.manifest" || return 1
   # no-wa-term is TODAY'S PUBLIC SHAPE (no members= line at all); any other no-<member> is a list that leaves it out.
   [ "$tamper" = evil-name ] && members="$members wa-x/../../.bashrc"
-  [ "$tamper" = no-wa-term ] || printf 'members=%s\n' "$members" >> "$dir/bundle.manifest" || return 1
+  case " $missing " in *" no-wa-term "*) ;; *) printf 'members=%s\n' "$members" >> "$dir/bundle.manifest" || return 1 ;; esac
   [ "$tamper" = member ] && printf 'tampered after the sums were taken\n' >> "$dir/ui/index.html"
   tar -C "$(dirname "$dir")" -czf "$dir.tar.gz" "$(basename "$dir")" || return 1
   sha256sum "$dir/bundle.manifest" | cut -d' ' -f1
@@ -285,7 +313,9 @@ run_proof "$T/base-pin" pin
 [ -d "$T/scratch-pin" ] && ok 'and the failing run kept its scratch directory' || bad 'the kept scratch directory'
 
 # ---- 5. A BUNDLE MISSING A MEMBER (Fable 01/12): the v0.1.3 rehearsal installed, verified and said "current" for a
-# bundle with no wa-term, and every command then printed `wa: term_program_missing`. The prover must be red on it.
+# bundle with no wa-term, and every command then printed `wa: term_program_missing`. The prover must be red on it,
+# at the plain verb - judged before the updater (measured 12/12: with the updater asked first, this refusal came back
+# as updater_not_current on the health machine and the row lost the proof it exists for; case 5d pins the order).
 NOTERM_DIR="$T/noterm"
 NOTERM_MANIFEST="$(mkbundle "$NOTERM_DIR" "0.1.1-fixture" no-wa-term)" || bad 'the no-wa-term fixture could not be built'
 mkdir -p "$T/rel-noterm"; cp "$NOTERM_DIR.tar.gz" "$T/rel-noterm/wa-linux-$SHORT.tar.gz"
@@ -296,7 +326,7 @@ write_index "$T/base-noterm" \
   "$(entry "v0.1.0-fixture" "$PREV_MANIFEST" "$T/rel-prev/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-prev/wa-linux-$SHORT.tar.gz")" "$PIN")"
 run_proof "$T/base-noterm" noterm
 [ "$rc" = 1 ] && printf '%s' "$out" | grep -q 'plain_verb_error: fresh: .wa status.' \
-  && ok 'a bundle without wa-term is RED: wa status prints wa: term_program_missing and the prover refuses (plain_verb_error), though the updater says current' \
+  && ok 'a bundle without wa-term is RED: wa status prints wa: term_program_missing and the prover refuses at the plain verb (plain_verb_error), before it asks the updater' \
   || bad 'the bundle missing wa-term was not refused by plain_verb_error' "$out"
 printf '%s' "$out" | grep -q 'term_program_missing' && ok 'and the refusal quotes the node own words (term_program_missing)' || bad 'the term_program_missing word' "$out"
 
@@ -342,6 +372,27 @@ run_proof "$T/base-evil" evil
 [ "$rc" = 1 ] && printf '%s' "$out" | grep -qF "bundle_member_invalid: bundle.manifest names member 'wa-x/../../.bashrc'" \
   && ok 'a signed manifest naming wa-x/../../.bashrc installs nothing (bundle_member_invalid)' \
   || bad 'the path-shaped member name was not refused' "$out"
+
+# ---- 5d. THE PLAIN VERB IS JUDGED BEFORE THE UPDATER (measured 12/12). main-health's fresh-install row was red three
+# times at two commits, refused at updater_not_current for a bundle that was missing wa-term - a node whose every
+# command prints `wa: term_program_missing` did not answer "already runs the newest published bundle" on that machine,
+# so the refusal named the updater and the row never reached the plain-verb proof it exists for. The prover now runs
+# the plain verbs and the one operation BEFORE the updater (scripts/verify-fresh-install.sh, verify_installed), and
+# this bundle pins that: it is missing wa-term AND its own updater refuses everything, so a refusal that named the
+# updater would say so here in any environment - not only on a machine where the update check happens to fail.
+ORDER_DIR="$T/noterm-broken-updater"
+ORDER_MANIFEST="$(mkbundle "$ORDER_DIR" "0.1.1-fixture" no-wa-term,broken-updater)" || bad 'the plain-verb-order fixture could not be built'
+mkdir -p "$T/rel-order"; cp "$ORDER_DIR.tar.gz" "$T/rel-order/wa-linux-$SHORT.tar.gz"
+python3 "$ROOT/scripts/lib/release-fixture-sign.py" "$T/rel-order" --key A >/dev/null 2>&1
+cp -a "$T/base" "$T/base-order"
+write_index "$T/base-order" \
+  "$(entry "v0.1.1-fixture" "$ORDER_MANIFEST" "$T/rel-order/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-order/wa-linux-$SHORT.tar.gz")" "$PIN")" \
+  "$(entry "v0.1.0-fixture" "$PREV_MANIFEST" "$T/rel-prev/wa-linux-$SHORT.tar.gz" "$(testsize "$T/rel-prev/wa-linux-$SHORT.tar.gz")" "$PIN")"
+run_proof "$T/base-order" order
+[ "$rc" = 1 ] && printf '%s' "$out" | grep -q 'plain_verb_error: fresh: .wa status.' \
+  && ok 'a node missing wa-term whose updater is broken as well is still refused at its own plain verb: the plain verbs are judged before the updater' \
+  || bad 'the plain verb is not judged before the updater' "$out"
+if contains 'updater_not_current'; then bad 'the refusal named the updater for a node whose own command printed an error' "$out"; else ok 'and the refusal does not name the updater'; fi
 
 # ---- 1c. a proof under an operator rendezvous announces nothing to it (amendment 01/12 23:45:36Z, job 7) ------
 # The scratch nodes inherited the CALLER environment, which on an operator machine carries
