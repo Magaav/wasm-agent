@@ -255,6 +255,19 @@ WA_FAST_RESULT=$result WA_FAST_KEEP_LOGS=$root/fast-logs-$short \
   > "$root/fast-$short.log" 2>&1
 rc=$?
 seconds=$(( $(date +%s) - started ))
+# KEEP MAIN'S BUILD FOR THE BRANCHES (golden path 12/12, scripts/lib/main-build.sh): the binary this run measured, when
+# it is this commit's, and the engine built in the same warm tree, kept by commit. A branch whose compiled inputs are
+# main's runs on them with no cargo at all. Kept whatever the verdict: a branch is built on main either way.
+if [ -f "$result" ] && [ -f "$here_mh/scripts/lib/main-build.sh" ] && [ "${WA_MAIN_BUILD_KEEP:-1}" = 1 ]; then
+  kept_bin=$(jq -r '.env.bin // empty' "$result" 2>/dev/null)
+  kept_commit=$(jq -r '.env.commit // empty' "$result" 2>/dev/null)
+  case "$sha" in "$kept_commit"*) ;; *) kept_bin='' ;; esac
+  [ -n "$kept_commit" ] || kept_bin=''
+  ( . "$here_mh/scripts/lib/build-target.sh"; . "$here_mh/scripts/lib/main-build.sh"
+    kept=$(wa_main_build_keep "$tree" "$sha" "$kept_bin" 2>>"$root/keep-$short.log") \
+      && echo "main-health: kept main's build for branches at $kept" >&2 \
+      || echo "main-health: main's build was not kept (see $root/keep-$short.log); branches build as before" >&2 )
+fi
 
 # THE VERDICT COMES FROM THE RUNNER'S OWN RESULT FILE, never from the exit code alone: a run that wrote no
 # result file judged nothing, and that is `ok: false` with a named why (unknown is not yes).

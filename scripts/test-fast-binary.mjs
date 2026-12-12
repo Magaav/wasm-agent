@@ -373,6 +373,42 @@ try {
     check(result.bin === join(named, "release", "wa"), `the named directory's binary runs, got ${result.bin}`);
   }
 
+  // 8. MAIN'S KEPT BUILD (golden path 12/12, scripts/lib/main-build.sh). A fresh worktree has no binary of its own and
+  //    the installed one is another commit's: it used to build. Health keeps main's binary by commit; when that commit
+  //    is an ancestor and its compiled inputs are this tree's, the plan uses it - same verdicts, no cargo.
+  {
+    const { dir, repo } = fixture({ treeBinary: false });
+    writeFileSync(join(repo, "scripts", "lib", "main-build.sh"), readFileSync(join(dirname(LIB), "main-build.sh")));
+    run("git", ["-C", repo, "add", "-A"]);
+    run("git", ["-C", repo, "commit", "-qm", "main"]);
+    const mainCommit = run("git", ["-C", repo, "rev-parse", "HEAD"]).stdout.trim();
+    const home = join(dir, "home");
+    stubBinary(join(home, ".wasm-agent", "build", "main-kept", mainCommit, "wa"), { commit: mainCommit, sha: "e" });
+    // The branch: a change the binary neither compiles nor embeds.
+    writeFileSync(join(repo, "scripts", "branch-note.sh"), "echo branch\n");
+    run("git", ["-C", repo, "add", "-A"]);
+    run("git", ["-C", repo, "commit", "-qm", "branch"]);
+    const env = { PATH: `${join(dir, "installed")}:${process.env.PATH}`, WASM_AGENT_HOME: home, WA_FAST_SKIP_BUILD: "" };
+    const result = plan(repo, env);
+    check(result.source === "main-kept", `a tree with no binary reuses main's kept build, got source=${result.source} (${result.why})`);
+    check(result.action === "use" && result.verdict === "fresh", `judged fresh by its stamp and used, got ${result.action}/${result.verdict}`);
+    check(result.bin === join(home, ".wasm-agent", "build", "main-kept", mainCommit, "wa"), `the kept binary runs, got ${result.bin}`);
+    check(/main's kept build/.test(result.why), `the banner says it is main's kept build: ${result.why}`);
+    // Turned off, the plan is the old one.
+    const off = plan(repo, { ...env, WA_MAIN_BUILD_REUSE: "0" });
+    check(off.source !== "main-kept", `WA_MAIN_BUILD_REUSE=0 never reaches the kept build, got source=${off.source}`);
+    // A kept commit that is not this tree's ancestor is never used.
+    const other = "f".repeat(40);
+    rmSync(join(home, ".wasm-agent", "build", "main-kept", mainCommit), { recursive: true, force: true });
+    stubBinary(join(home, ".wasm-agent", "build", "main-kept", other, "wa"), { commit: other, sha: "f" });
+    const notAncestor = plan(repo, env);
+    check(notAncestor.source !== "main-kept", `a kept build of a commit this tree does not contain is not used, got source=${notAncestor.source}`);
+    // A named binary is never replaced by the kept one, even when it is refused.
+    stubBinary(join(home, ".wasm-agent", "build", "main-kept", mainCommit, "wa"), { commit: mainCommit, sha: "e" });
+    const named = plan(repo, { ...env, WA_BIN: join(dir, "installed", "wa") });
+    check(named.source === "explicit", `an explicit WA_BIN keeps its own verdict, got source=${named.source}`);
+  }
+
   // 6. End to end: the real script's first line is the resolution, and it carries a verdict.
   {
     const result = run("bash", [join(ROOT, "scripts", "fast.sh"), "--binary"]);

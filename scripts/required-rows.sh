@@ -121,8 +121,36 @@ elif [ "${WA_ENGINE_SELECTS:-}" = 1 ]; then
   # build puts it, so it is a freshness check when that build ran and shared work when it has not.
   . scripts/lib/build-target.sh
   engine_bin="$(wa_build_target "$(pwd)")/release/wa-engine"
-  wa_build_run "$(pwd)" cargo build --quiet --release --offline --manifest-path rust/Cargo.toml -p wa-engine >&2 \
-    || engine_fail_closed "the engine could not be built (cargo build --release -p wa-engine)"
+  # MAIN'S KEPT ENGINE FIRST (golden path 12/12, scripts/lib/main-build.sh): health keeps the engine it built for each
+  # main commit. When nothing the engine compiles differs between that commit and this tree (its crate, the crates it
+  # reaches by path, the workspace manifest and lock), it is this tree's engine, and no cargo runs: a fresh worktree
+  # paid 200-545 s here per proof (measured 11/12). The engine reads the module map from THIS tree either way.
+  kept_engine=''
+  if [ -f scripts/lib/main-build.sh ]; then
+    kept_dir=$( . scripts/lib/main-build.sh && wa_main_build_dir_for "$(pwd)" wa-engine ) || kept_dir=''
+    if [ -n "$kept_dir" ]; then
+      engine_inputs() { # crate dir -> it and every crate it names by path, once each
+        local crate=$1 dep
+        case " $engine_seen " in *" $crate "*) return 0 ;; esac
+        engine_seen="$engine_seen $crate"; printf '%s\n' "$crate"
+        [ -f "$crate/Cargo.toml" ] || return 0
+        for dep in $(sed -n 's/.*path *= *"\([^"]*\)".*/\1/p' "$crate/Cargo.toml"); do
+          engine_inputs "$(cd "$crate/$dep" 2>/dev/null && pwd -P | sed "s|^$(pwd -P)/||")"
+        done
+      }
+      engine_seen=''
+      mapfile -t engine_paths < <(engine_inputs rust/wa-engine)
+      if git diff --quiet "$(basename "$kept_dir")" HEAD -- "${engine_paths[@]}" rust/Cargo.toml rust/Cargo.lock rust/rust-toolchain.toml rust-toolchain.toml 2>/dev/null; then
+        kept_engine=$kept_dir/wa-engine
+        printf '# engine selection: main'"'"'s kept engine (%s) has this tree'"'"'s engine inputs; no cargo\n' "$(basename "$kept_dir" | cut -c1-12)" >&2
+      fi
+    fi
+  fi
+  if [ -n "$kept_engine" ]; then engine_bin=$kept_engine
+  else
+    wa_build_run "$(pwd)" cargo build --quiet --release --offline --manifest-path rust/Cargo.toml -p wa-engine >&2 \
+      || engine_fail_closed "the engine could not be built (cargo build --release -p wa-engine)"
+  fi
   [ -x "$engine_bin" ] || engine_fail_closed "no engine binary at $engine_bin after the build"
   plan_json=$( ( cd rust && "$engine_bin" plan --base "$base_dir" --tree .. --map ../factory/module-map.json --toolchain "${WA_COMPONENT_TOOLCHAIN:-node-default}" --json ) 2>/dev/null ) || plan_json=''
   git worktree remove --force "$base_dir" >/dev/null 2>&1 || true

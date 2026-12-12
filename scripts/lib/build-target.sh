@@ -511,7 +511,8 @@ wa_build_sweep() { # [--quiet]
     [ -e "$legacy" ] || [ -L "$legacy" ] || continue
     # The node's build lock lives here (rule 2 (heat)) and is NOT build output: it is the one file that
     # must outlive every sweep, or a queued build loses the lock it is waiting on.
-    case "$(basename "$legacy")" in target|build.lock) continue ;; esac
+    # main-kept/ holds main's binaries by commit (scripts/lib/main-build.sh): content-keyed, pruned by its own keeper.
+    case "$(basename "$legacy")" in target|build.lock|main-kept) continue ;; esac
     bytes=$(wa_build_delete "$legacy" island) || continue
     total=$((total + bytes)); count=$((count + 1))
   done
