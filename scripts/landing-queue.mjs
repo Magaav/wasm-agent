@@ -2545,15 +2545,21 @@ async function commandLand(options) {
     const train = [];
     const holderMerge = merged;
     const holderClass = (db.prepare('SELECT class FROM queue WHERE id=?').get(id) || {}).class || 'feature';
+    // PROVEN BRANCHES RIDE (golden path 12/12). Every factory branch is proven off the lease before it queues, and a
+    // proven row used to be barred from holding or riding a train - so the train never fired: 1 of the last 299
+    // landings came within 60 s of another, the median gap was 19.5 min, and parallel workers still landed one at a
+    // time. A proof is for the branch's own tree; the train runs its checks once on the MERGED tree anyway, so a proven
+    // row loses nothing by riding. WA_LANDING_TRAIN_PROVEN=0 restores the old rule.
+    const provenRide = process.env.WA_LANDING_TRAIN_PROVEN !== '0';
     const trainAllowed = process.env.WA_LANDING_TRAIN !== '0' && (options.ship || process.env.WA_LANDING_TRAIN === '1')
       && !options.offLeaseForced && merged !== headAt && !touchesTrainAlone(canonical, upstream, options.branch)
-      && !(options.ship && offLeaseProvenFor(db, options.branch, resolveCommit(canonical, options.branch)));
+      && (provenRide || !(options.ship && offLeaseProvenFor(db, options.branch, resolveCommit(canonical, options.branch))));
     if (trainAllowed) {
       const candidates = db.prepare(`SELECT id, branch FROM queue WHERE state='waiting' AND kind='landing' AND class=? AND id<>? AND alone=0 ORDER BY id LIMIT 12`).all(holderClass, id);
       for (const rider of candidates) {
         if (train.length >= TRAIN_MAX - 1) break;
         const tip = resolveCommit(canonical, rider.branch);
-        if (!tip || touchesTrainAlone(canonical, upstream, rider.branch) || offLeaseProvenFor(db, rider.branch, tip)) continue;
+        if (!tip || touchesTrainAlone(canonical, upstream, rider.branch) || (!provenRide && offLeaseProvenFor(db, rider.branch, tip))) continue;
         // Taken atomically: a row its lander withdrew a moment ago is not taken.
         if (db.prepare(`UPDATE queue SET state='riding', train=? WHERE id=? AND state='waiting'`).run(id, rider.id).changes !== 1) continue;
         const subject = gitOk(canonical, ['log', '-1', '--format=%s', rider.branch]).trim();
