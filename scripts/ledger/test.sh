@@ -139,5 +139,20 @@ checks=$((checks + 1))
 if ( WA_LEDGER=0; WA_LEDGER_TOOL=/bin/true; . "$ledger_lib" >/dev/null 2>&1; wa_ledger_on ); then
   failed=$((failed + 1)); echo "FAIL default: WA_LEDGER=0 does not turn the ledger off"
 else echo "ok   default: WA_LEDGER=0 turns the ledger off"; fi
+# A binary that dies under the tracer turns the ledger OFF for the run, by name (golden path 12/12: Ubuntu 24.04,
+# every wa row SIGSEGV under watrace.so). A binary that runs under it keeps the ledger on.
+probe_tree="$base/probe-tree"; mkdir -p "$probe_tree/scripts/ledger/src" "$probe_tree/scripts/ledger/trace"
+cp "$here/src/main.rs" "$probe_tree/scripts/ledger/src/"; cp "$here/trace/watrace.c" "$probe_tree/scripts/ledger/trace/"
+printf '#!/bin/sh\n[ -n "${LD_PRELOAD:-}" ] && kill -SEGV $$\necho wa\n' > "$base/dies"; chmod +x "$base/dies"
+printf '#!/bin/sh\necho wa\n' > "$base/lives"; chmod +x "$base/lives"
+mkdir -p "$base/probe-run"
+probe() { ( unset WA_LEDGER WA_LEDGER_TOOL WA_TRACE_FILE WA_LEDGER_TRACER; ROOT="$probe_tree"; WA_LEDGER_STORE="$base/probe-store"
+  . "$ledger_lib" >/dev/null 2>&1; wa_ledger_prepare "$1" "$base/probe-run" 2>&1; echo "on=${WA_LEDGER:-1} tool=${WA_LEDGER_TOOL:-}" ); }
+out=$(probe "$base/dies"); checks=$((checks + 1))
+case "$out" in *"ledger OFF: the binary dies under its tracer"*"on=0 tool="*) echo "ok   probe: a binary that dies under the tracer turns the ledger off, by name" ;;
+  *) failed=$((failed + 1)); echo "FAIL probe: a binary that dies under the tracer kept the ledger on: $out" ;; esac
+out=$(probe "$base/lives"); checks=$((checks + 1))
+case "$out" in *"on=1 tool=$base/probe-store/"*) echo "ok   probe: a binary that runs under the tracer keeps the ledger on" ;;
+  *) failed=$((failed + 1)); echo "FAIL probe: a binary that runs under the tracer lost the ledger: $out" ;; esac
 echo "ledger contract: $checks checks, $failed failed"
 [ "$failed" = 0 ]
