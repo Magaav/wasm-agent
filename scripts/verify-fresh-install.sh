@@ -325,8 +325,9 @@ except Exception: print("")' 2>/dev/null; }
 
 # THE UPDATER'S OWN CHECK: 'wa update --check' is the product command, and on a release install it runs the
 # updater that came with the bundle (scripts/install.sh --check) and compares the record with the channel.
-updater_current() { # PREFIX HOME LOG PATHEXTRA -> 0 when it says current
+updater_current() { # PREFIX HOME LOG PATHEXTRA -> 0 when it says current; UPDATER_SAID = its last line
   local prefix="$1" home="$2" log="$3" pathextra="$4" out
+  UPDATER_SAID=""
   out="$( cd "$work" || exit 99
     drop_developer_lua_root
     export HOME="$home" XDG_CACHE_HOME="$home/.cache" XDG_CONFIG_HOME="$home/.config" WA_INSTALL_DIR="$prefix"
@@ -334,6 +335,10 @@ updater_current() { # PREFIX HOME LOG PATHEXTRA -> 0 when it says current
     case "$index_url$base" in *file://*) export WA_INSTALL_ALLOW_LOCAL=1 WA_LINUX_RELEASE_ALLOW_LOCAL=1 ;; esac
     with_path "$pathextra"; PATH="$RUN_PATH" "$prefix/wa" update --check 2>&1 )"
   printf '%s\n' "$out" >> "$log"
+  # WHAT IT SAID, FOR THE REFUSAL (measured 12/12): the transcript this probe writes is inside the prover's
+  # scratch directory, and the red health runs of that day kept only "the transcript is in <a path that was
+  # deleted>". The last line the updater printed travels in the refusal, so the next red names its own cause.
+  UPDATER_SAID="$(printf '%s\n' "$out" | sed -n '/[^[:space:]]/p' | tail -1 | cut -c1-240)"
   case "$out" in *"already runs the newest published bundle"*) return 0 ;; esac
   return 1
 }
@@ -368,10 +373,18 @@ verify_installed() { # LABEL PREFIX HOME TAG LOG PATHEXTRA
   [ "$hbuild" = "$tag" ] \
     || refuse health_build_mismatch "$label: /health answered build='$hbuild' and the channel entry is $tag" 1
   say "$label: /health answered ok:true, build $hbuild"
-  updater_current "$prefix" "$home" "$log" "$pathextra" \
-    || refuse updater_not_current "$label: the updater beside the binary does not answer 'already runs the newest published bundle' for $tag (the transcript is in $log)" 1
-  say "$label: wa update --check -> current"
+  # THE NODE'S OWN COMMANDS ARE JUDGED BEFORE ITS UPDATE ANSWER (measured 12/12). main-health's fresh-install row
+  # went red three times at two commits, refused at updater_not_current for a bundle missing wa-term: a node whose
+  # every command prints `wa: term_program_missing` did not answer 'already runs the newest published bundle' on
+  # that machine, so the refusal named the updater and the row never reached the plain-verb proof its fixture
+  # exists for - the message said "was not refused by plain_verb_error" about a fault it never asked about.
+  # A node that prints an error line on `wa status` is the more fundamental fault, and no answer to "am I up to
+  # date" makes it acceptable: the plain verbs and the one operation come first, so a member-incomplete bundle is
+  # refused by the name its fixture asserts, whatever the updater would have said.
   plain_verbs_clean "$label" "$prefix" "$home" "$log" "$pathextra"
+  updater_current "$prefix" "$home" "$log" "$pathextra" \
+    || refuse updater_not_current "$label: the updater beside the binary does not answer 'already runs the newest published bundle' for $tag; it answered: ${UPDATER_SAID:-nothing} (the transcript is in $log)" 1
+  say "$label: wa update --check -> current"
 }
 
 # THE NODE AS A PERSON USES IT (Fable 01/12, measured in the v0.1.3 rehearsal): an upgrade from public v0.1.2 to a
@@ -379,6 +392,10 @@ verify_installed() { # LABEL PREFIX HOME TAG LOG PATHEXTRA
 # and then EVERY command printed `wa: term_program_missing: no wa-term beside this node`, exit 0. A grep for one
 # success line cannot see that. So every leg runs plain verbs and is red on a non-zero exit OR any
 # `wa: <error_code>:` line, wherever it appears in the output.
+# THE ORDER IS PART OF THE GUARANTEE (measured 12/12): these run BEFORE the updater (verify_installed), because a
+# node that prints an error on its own commands is refused there whatever it would answer about being current -
+# the fixture that names a missing program is refused by that program's name, never by the updater's. The row's
+# case 5d pins it with a bundle whose updater is broken as well.
 PLAIN_VERBS="status paths"
 plain_verbs_clean() { # LABEL PREFIX HOME LOG PATHEXTRA
   local label="$1" prefix="$2" home="$3" log="$4" pathextra="$5" verb out code bad
