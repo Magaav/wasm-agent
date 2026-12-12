@@ -191,6 +191,30 @@ ok
 # round that can turn the row red, so a narrowing must never drop it.
 grep -qx scripts/test-host-capability-names.lua <<< "$core" || fail "the host-capability-name row is not a never-dropped row: a round that writes a lua/ file would never run the row that judges it"
 ok
+# subagent redesign step 8, THE ONE-CAPABILITY GATE: the row reads the tree with git ls-files and fails when any
+# file under lua/ or rust/ names an internal of the subagent module, so the round that WRITES such a reference is
+# the round that can turn it red - and no path rule maps that edit to this row (the 21/11 shape: main red in a row
+# the round did not run). It is a never-dropped row, named here so deleting the entry fails a check by name.
+grep -qx scripts/test-subagent-single-module.lua <<< "$core" || fail "the single-module gate row is not a never-dropped row: a round that names a module internal in lua/ would never run the row that refuses it"
+ok
+# ...AND IT SURVIVES THE NARROWING THE RUNNER ITSELF BUILDS, which is the thing that was missing: the entry above is
+# a list, and a list nobody applies is still a hole. A change that touched ONE lua/ file derives its rows from the
+# path rules (wa_fast_required_rows - the answer scripts/required-rows.sh prints, which scripts/fast.sh merges into
+# the request), and the run the runner builds from that answer carries the gate row whatever the rules said.
+# Measured 12/12 on this tree: lua/core/agent_control.lua derives 2 rows, NEITHER of them this one, and the narrowed
+# run is 36 rows (34 core + 2).
+lua_only="$(wa_fast_required_rows lua/core/agent_control.lua 2>/dev/null | awk -F'\t' '$1 == "row" { print $2 }')"
+[ -n "$lua_only" ] || fail "a change to lua/core/agent_control.lua derives no row: the Lua-only narrowing below would be vacuous"
+ok
+printf '%s\n' "$lua_only" > "$WORK/request-lua-only"
+lua_only_run="$(wa_fast_row_filter "$WORK/candidates-real" "$WORK/request-lua-only" 2>/dev/null)" || fail "the rows a Lua-only change derives were refused by the runner: $lua_only"
+ok
+grep -qx scripts/test-subagent-single-module.lua <<< "$lua_only_run" || fail "a run narrowed to a Lua-only change does not run the single-module gate row: $(printf '%s' "$lua_only_run" | tr '\n' ' ')"
+ok
+# ...and it really is NARROWED (the assertion above is not green because nothing narrowed): fewer rows than the
+# inventory.
+[ "$(printf '%s\n' "$lua_only_run" | grep -c .)" -lt "$(printf '%s\n' "$cand" | grep -c .)" ] || fail "the Lua-only run is not narrower than the inventory: the check above proves nothing"
+ok
 # Every core row is a row this runner can execute (a misspelling here would silently drop the guarantee),
 # measured against this tree's REAL row inventory (the list the landing planner draws from), not against
 # the three-row fixture above: a request for one ordinary row still runs every never-dropped row.
@@ -504,6 +528,58 @@ nope_status=0
 nope_err="$( cd "$FIX" && WA_FAST_BASE="$fix_base" && export WA_FAST_BASE && wa_fast_row_filter "$WORK/fix.cand" "$WORK/request-nope-fix" 2>&1 >/dev/null )" || nope_status=$?
 [ "$nope_status" = 2 ] || fail "a request naming a row that never existed was not refused (exit $nope_status)"
 grep -q 'fast_narrow:unknown_row: scripts/test-nope.lua' <<< "$nope_err" || fail "the refusal of a name in no base does not name it: $nope_err"
+ok
+# ---- 11. A NEVER-DROPPED ROW CANNOT BE EXCLUDED OR DELETED IN SILENCE -----------------------------------
+# The gate row's verdict is over EVERY file under lua/ and rust/, so a narrowed run that LOST it would go green
+# saying less than a full one - the 21/11 shape, from the other side. Two ways to lose such a row are invisible to
+# every path rule: the runner declares it not run (scripts/fast-path.exclude), or the change DELETES it (the file is
+# gone and the core list still names it). Both were silent before: wa_fast_row_filter added the core rows it found in
+# the candidate list and skipped the rest without a word. They are a REFUSAL BY NAME now, and this is what holds the
+# runner to it - a fixture tree whose only rows are the gate row and one ordinary row, so the answer is the core
+# list's own and not a hand-written stand-in.
+GATE=scripts/test-subagent-single-module.lua
+GATE_FIX="$WORK/gate-fix"
+mkdir -p "$GATE_FIX/scripts"
+( cd "$GATE_FIX" && git init -q . \
+  && printf 'print(1)\n' > "$GATE" \
+  && printf 'print(1)\n' > scripts/test-alpha.lua \
+  && git add -A && git -c user.email=t@t -c user.name=t commit -qm base ) || fail "the gate fixture tree could not be made"
+gate_base="$( cd "$GATE_FIX" && git rev-parse HEAD )"
+gate_cand="$( cd "$GATE_FIX" && wa_fast_row_candidates )"
+printf '%s\n' "$gate_cand" > "$WORK/gate.cand"
+grep -qx "$GATE" <<< "$gate_cand" || fail "the fixture inventory lost the gate row: both refusals below would be vacuous"
+ok
+# CONTROL: a tree that HAS the row runs it, and is not refused - so a refusal below is about the exclusion or the
+# deletion and never about the fixture.
+printf 'none\n' > "$WORK/request-none-gate"
+gate_have="$( cd "$GATE_FIX" && wa_fast_row_filter "$WORK/gate.cand" "$WORK/request-none-gate" 2>&1 )" || fail "a tree that has the gate row was refused: $gate_have"
+grep -qx "$GATE" <<< "$gate_have" || fail "the gate row is not run in a tree that has it: $gate_have"
+ok
+# 1. EXCLUDED: the row is in the tree and declared not run, so every later narrowed run would go green without it.
+printf '%s  # a row someone declared not run\n' "$GATE" > "$GATE_FIX/scripts/fast-path.exclude"
+# The inventory the runner builds is the glob MINUS that file (wa_fast_row_candidates), so this is what a run in this
+# tree would carry into its filter - and the row is gone from it.
+gate_cand_ex="$( cd "$GATE_FIX" && wa_fast_row_candidates )"
+grep -qx "$GATE" <<< "$gate_cand_ex" && fail "the fixture inventory still lists a row scripts/fast-path.exclude declares not run: $gate_cand_ex"
+printf '%s\n' "$gate_cand_ex" > "$WORK/gate-excluded.cand"
+gate_ex_status=0
+gate_ex_err="$( cd "$GATE_FIX" && wa_fast_row_filter "$WORK/gate-excluded.cand" "$WORK/request-none-gate" 2>&1 >/dev/null )" || gate_ex_status=$?
+[ "$gate_ex_status" = 2 ] || fail "the single-module gate row could be EXCLUDED in silence (exit $gate_ex_status)"
+ok
+grep -q 'fast_narrow:core_row_excluded: scripts/test-subagent-single-module.lua' <<< "$gate_ex_err" || fail "the exclusion is refused without naming the row: $gate_ex_err"
+grep -q 'fast-path.exclude' <<< "$gate_ex_err" || fail "the exclusion refusal does not say which file declares it: $gate_ex_err"
+ok
+# 2. DELETED: the file is gone and the base proves the change removed it.
+( cd "$GATE_FIX" && rm -f scripts/fast-path.exclude && git rm -q "$GATE" \
+  && git -c user.email=t@t -c user.name=t commit -qm 'delete the gate row' ) || fail "the fixture deletion could not be committed"
+gate_cand_gone="$( cd "$GATE_FIX" && wa_fast_row_candidates )"
+printf '%s\n' "$gate_cand_gone" > "$WORK/gate-gone.cand"
+gate_del_status=0
+gate_del_err="$( cd "$GATE_FIX" && WA_FAST_BASE="$gate_base" && export WA_FAST_BASE && wa_fast_row_filter "$WORK/gate-gone.cand" "$WORK/request-none-gate" 2>&1 >/dev/null )" || gate_del_status=$?
+[ "$gate_del_status" = 2 ] || fail "the single-module gate row could be DELETED in silence (exit $gate_del_status)"
+ok
+grep -q 'fast_narrow:core_row_deleted: scripts/test-subagent-single-module.lua' <<< "$gate_del_err" || fail "the deletion is refused without naming the row: $gate_del_err"
+grep -q 'never-dropped row' <<< "$gate_del_err" || fail "the deletion refusal does not say the row was never-dropped: $gate_del_err"
 ok
 # THE PLAN DERIVATION USES THE ONE RULE (scripts/required-rows.sh): a lib nobody calls is a rule nobody enforces.
 grep -q 'wa_fast_plan_drop_reason' "$ROOT/scripts/required-rows.sh" || fail "scripts/required-rows.sh does not apply the drop rule a plan needs"
