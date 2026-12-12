@@ -1489,8 +1489,13 @@ function M.control(args, ctx)
         if cs_ok and type(cs) == 'table' then
           local row = cs.row(tostring(receipt.subagent_id or '')) or cs.row_by_session(tostring(receipt.session_id or ''))
           local spec = row and cs.spec(row) or nil
+          -- THE SPEC CAN ONLY ADD TO A GRANT, NEVER TAKE IT BACK: the receipt is what the runtime
+          -- returned for this child, and the spec is the durable record of what its parent wrote. A row
+          -- that grants steer in its receipt (a fixture, or a runtime that answers the grant directly)
+          -- must not be refused because the durable row has not caught up - the two are read as OR, so a
+          -- grant from either side stands and only a child granted by neither is refused.
           if type(spec) == 'table' then
-            granted = spec.steer == true or (type(spec.locks) == 'table' and spec.locks.steer == true)
+            granted = granted or spec.steer == true or (type(spec.locks) == 'table' and spec.locks.steer == true)
           end
         end
         if not granted then
