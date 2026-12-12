@@ -42,6 +42,10 @@ pub struct TaskContext {
     pub sockets: SocketSlot,
     pub owner: String,
     pub provenance: Provenance,
+    /// The `build` lock the child was granted (`docs/EVOLUTION-PLAN.md` section 1): false when the host's
+    /// spec granted nothing, which is the default of the law. It decides one word in the shell's
+    /// environment - `queue` or `refuse` - and never bypasses the node-wide build lock itself.
+    pub build_lock: bool,
 }
 
 /// The facts the runner asks of the process that embeds it.
@@ -62,6 +66,9 @@ pub trait NodeFacts: Send + Sync {
     fn now_epoch(&self) -> f64;
     fn current_owner(&self) -> Option<String>;
     fn current_provenance(&self) -> Option<&'static str>;
+    /// Did the child whose call this is hold the `build` lock? False when this process cannot know, because
+    /// the law's default is deny (docs/EVOLUTION-PLAN.md section 1).
+    fn current_build_lock(&self) -> bool;
     fn enter_task(&self, context: TaskContext);
     fn leave_task(&self);
     fn disk_guard_cached(&self, root: &Path, trigger: &str) -> Result<Value, String>;
@@ -108,6 +115,7 @@ impl NodeFacts for Defaults {
     }
     fn current_owner(&self) -> Option<String> { None }
     fn current_provenance(&self) -> Option<&'static str> { None }
+    fn current_build_lock(&self) -> bool { false }
     fn enter_task(&self, _context: TaskContext) {}
     fn leave_task(&self) {}
     fn disk_guard_cached(&self, _root: &Path, _trigger: &str) -> Result<Value, String> { Ok(Value::Null) }
@@ -161,6 +169,7 @@ pub fn finish_progress(owner: &str) { node().finish_progress(owner) }
 pub fn now_epoch() -> f64 { node().now_epoch() }
 pub fn current_owner() -> Option<String> { node().current_owner() }
 pub fn current_provenance() -> Option<&'static str> { node().current_provenance() }
+pub fn current_build_lock() -> bool { node().current_build_lock() }
 pub fn enter_task(context: TaskContext) { node().enter_task(context) }
 pub fn leave_task() { node().leave_task() }
 pub fn disk_guard_cached(root: &Path, trigger: &str) -> Result<Value, String> { node().disk_guard_cached(root, trigger) }

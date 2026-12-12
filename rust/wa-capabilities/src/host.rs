@@ -8052,6 +8052,7 @@ mod heartbeat_tests {
                     sockets: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                     owner: "run:provenance-test".into(),
                     provenance,
+                    build_lock: false,
                 }),
                 None => crate::subagents::leave_task(),
             }

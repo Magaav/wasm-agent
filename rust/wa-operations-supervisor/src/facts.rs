@@ -23,6 +23,10 @@ thread_local! {
     /// The calling thread's provenance and in-turn flag, stamped by the node beside its owner (29/11).
     static TASK_PROVENANCE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     static TASK_IN_TURN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Whether the child whose call this is was granted the `build` lock (docs/EVOLUTION-PLAN.md section 1),
+    /// stamped by the node beside the provenance. The runner builds the shell's environment, and this is the
+    /// one fact it cannot read for itself: absent means not granted.
+    static TASK_BUILD_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 static THREAD: AtomicUsize = AtomicUsize::new(0);
 static BEAT_MS: AtomicU64 = AtomicU64::new(0);
@@ -91,6 +95,7 @@ impl NodeFacts for SupervisorFacts {
             .or_else(|| RELAY_OWNER.lock().ok().and_then(|held| held.clone()))
     }
     fn current_provenance(&self) -> Option<&'static str> { TASK_PROVENANCE.with(|held| held.get()) }
+    fn current_build_lock(&self) -> bool { TASK_BUILD_LOCK.with(|held| held.get()) }
     fn enter_task(&self, _context: TaskContext) {}
     fn leave_task(&self) {}
     fn disk_guard_cached(&self, root: &Path, trigger: &str) -> Result<Value, String> {
@@ -123,13 +128,18 @@ pub fn call(verb: &str, args: &Value) -> Result<Value, String> {
         _ => None,
     };
     let in_turn = args["task_in_turn"].as_bool();
+    // A missing field is NOT granted: an older node that never heard of the lock stamps nothing, and the
+    // default of the law is deny, not inherit.
+    let build_lock = args["task_build_lock"].as_bool().unwrap_or(false);
     let previous = TASK_OWNER.with(|held| held.replace(owner));
     let previous_provenance = TASK_PROVENANCE.with(|held| held.replace(provenance));
     let previous_in_turn = TASK_IN_TURN.with(|held| held.replace(in_turn));
+    let previous_build_lock = TASK_BUILD_LOCK.with(|held| held.replace(build_lock));
     let answer = serve(verb, args);
     TASK_OWNER.with(|held| *held.borrow_mut() = previous);
     TASK_PROVENANCE.with(|held| held.set(previous_provenance));
     TASK_IN_TURN.with(|held| held.set(previous_in_turn));
+    TASK_BUILD_LOCK.with(|held| held.set(previous_build_lock));
     answer
 }
 

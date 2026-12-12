@@ -299,6 +299,10 @@ fn stamped_post(target: &Target, verb: &str, args: &Value) -> Result<Value, Stri
             if let Some(provenance) = crate::subagents::current_provenance() {
                 stamped.insert("task_provenance".into(), Value::String(provenance.into()));
             }
+            // THE CHILD'S `build` GRANT (docs/EVOLUTION-PLAN.md section 1) travels beside the provenance, for
+            // the same reason: the shell's environment is built in the runner's process, so the one fact the
+            // runner cannot read for itself is the grant its own thread was given. Absent means not granted.
+            stamped.insert("task_build_lock".into(), Value::Bool(crate::subagents::current_build_lock()));
             stamped.insert("task_in_turn".into(), Value::Bool(crate::serve::in_turn()));
             post(target, verb, &Value::Object(stamped))
         }

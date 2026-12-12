@@ -409,9 +409,21 @@ end
 -- that cannot start it refuses the command by name (`bash_path_lock_unavailable`) instead of running it
 -- unconfined. A session with no paths lock pays nothing and its shell is exactly what it always was.
 -- `nodes` narrows the destinations a placement may choose from; it never chooses one.
-local LOCK_KINDS = { tools = true, paths = true, nodes = true, budget = true, may_land = true, may_spawn = true }
+-- THE LAW (docs/EVOLUTION-PLAN.md section 1): DEFAULT-DENY, PARENT-GRANTABLE, RECORDED. Every restriction
+-- starts as a default the layer ABOVE may lift for the layer BELOW - operator over master, master over
+-- session, session over subagent - one step, never sideways, never for itself. `build` and `steer` are that
+-- law's two additions beside the six kinds that were already here, and both are false unless granted:
+--   * `build` buys the right to QUEUE for the node-wide build lock, never a bypass of it. The lock still
+--     serialises heat; a child that was not granted it is refused BY NAME by the lock itself
+--     (`build_lock_not_granted`, scripts/lib/build-target.sh) instead of queueing on a permission nobody
+--     gave it. The grant reaches the child's shell as WASM_AGENT_BUILD_LOCK=queue (refuse without it),
+--     stamped by the node beside the provenance (rust/wa-capabilities/src/operations.rs).
+--   * `steer` buys the right for the parent to steer the child mid-run; without it the refusal is
+--     `steer_not_granted`, named here rather than left as a mystery.
+local LOCK_KINDS = { tools = true, paths = true, nodes = true, budget = true, may_land = true, may_spawn = true,
+  build = true, steer = true }
 M.LOCK_KINDS = LOCK_KINDS
-M.LOCK_ORDER = { 'tools', 'paths', 'nodes', 'budget', 'may_land', 'may_spawn' }
+M.LOCK_ORDER = { 'tools', 'paths', 'nodes', 'budget', 'may_land', 'may_spawn', 'build', 'steer' }
 local BUDGET_KINDS = { time_seconds = true, tokens = true, model = true }
 
 local function names_of(names, limit)
@@ -572,10 +584,19 @@ function M.holds(ctx)
   if child then
     held.may_land = child.may_land == true
     held.may_spawn = child.may_spawn == true
+    -- build / steer (docs/EVOLUTION-PLAN.md section 1): held only when THIS child's own locks say so, so a
+    -- child cannot widen itself and a sibling cannot widen a sibling. A granted build buys the QUEUE, not
+    -- the lock; a granted steer buys the parent's right to steer this child mid-run.
+    held.build = child.build == true
+    held.steer = child.steer == true
   else
+    -- The root of the chain is the operator's own session: it holds every lock, which is what lets it grant
+    -- one to the child it starts. A peer's call holds none of them (remote is not the operator).
     local operator = not ctx.remote and users.is_master(ctx.role or 'master')
     held.may_land = operator
     held.may_spawn = operator
+    held.build = operator
+    held.steer = operator
   end
   return held
 end
@@ -599,6 +620,10 @@ function M.preset(profile, held)
       model = profile.model },
     may_land = profile.may_land == true and held.may_land == true,
     may_spawn = profile.may_spawn == true and held.may_spawn == true,
+    -- The two law locks are never saved by a preset: a profile is a saved shape of the six, and building on
+    -- the node or being steered mid-run is granted per child by the layer above, not carried in data.
+    build = profile.build == true and held.build == true,
+    steer = profile.steer == true and held.steer == true,
   }
 end
 
@@ -702,7 +727,7 @@ function M.narrow(request, ctx, preset)
     end
     locks.budget = narrowed
   end
-  for _, kind in ipairs({ 'may_land', 'may_spawn' }) do
+  for _, kind in ipairs({ 'may_land', 'may_spawn', 'build', 'steer' }) do
     if request[kind] ~= nil then
       if type(request[kind]) ~= 'boolean' then return nil, invalid_lock(kind, 'true or false') end
       if request[kind] == true and not held[kind] then return nil, permission_widening(kind) end
@@ -1078,6 +1103,9 @@ function M.start(args, ctx)
   -- may_land / may_spawn: the lock's own value, else the preset's (already clamped against the caller).
   local may_land = M.locked(locks, preset, 'may_land')
   local may_spawn = M.locked(locks, preset, 'may_spawn')
+  -- The law's two locks (docs/EVOLUTION-PLAN.md section 1): false unless this parent granted them here.
+  local build = M.locked(locks, preset, 'build')
+  local steer = M.locked(locks, preset, 'steer')
   -- `spawn` travels with may_spawn: a child that may not spawn keeps no door to it, even when the preset
   -- or the lock named the tool.
   if not may_spawn then
@@ -1264,6 +1292,10 @@ function M.start(args, ctx)
     -- than anything it can derive for itself (wa_subagent_run below puts them on its own ctx).
     may_land = may_land == true or nil,
     may_spawn = may_spawn == true or nil,
+    -- The grant rides the durable spec, so the child's own shell reads what its parent wrote rather than
+    -- anything it could derive for itself, and the runtime parses it into the shell's environment.
+    build = build == true or nil,
+    steer = steer == true or nil,
     paths = locks.paths or preset.paths or nil,
     nodes = locks.nodes or preset.nodes or nil,
     locks = locks,
@@ -1332,6 +1364,15 @@ function M.start(args, ctx)
     return receipt
   end
   receipt.profile = profile.id
+  -- THE GRANT IS PRINTED IN THE CHILD'S RECEIPT (docs/EVOLUTION-PLAN.md section 1): an effective lock set,
+  -- not the request, so "who allowed this, and who allowed that" always has an answer afterwards.
+  receipt.locks = {
+    tools = profile.allowed_tools,
+    paths = locks.paths or preset.paths,
+    nodes = locks.nodes or preset.nodes,
+    may_land = may_land == true, may_spawn = may_spawn == true,
+    build = build == true, steer = steer == true,
+  }
   -- `SubagentStart`: the child is admitted and about to run. A hook cannot change what the child is
   -- (its profile, tools and budget are already pinned by the admission) - it is told, and its
   -- `systemMessage` goes to the node log, because the child has no reader of its own.
@@ -1431,6 +1472,26 @@ function M.control(args, ctx)
       return {error='worker_followup_requires_report',effect='none',subagent_id=receipt.subagent_id}
     end
     if action=='steer' or action=='steering_status' then
+      -- THE STEER GRANT (docs/EVOLUTION-PLAN.md section 1): a child is steered mid-run only when the parent
+      -- that started it granted steer, and the refusal keeps its name. The grant is read from the child's
+      -- durable spec (what its parent wrote), never from the request a caller is making now.
+      if action=='steer' then
+        local granted = receipt.steer == true
+        local cs_ok, cs = pcall(dofile, 'lua/core/child_state.lua')
+        if cs_ok and type(cs) == 'table' then
+          local row = cs.row(tostring(receipt.subagent_id or '')) or cs.row_by_session(tostring(receipt.session_id or ''))
+          local spec = row and cs.spec(row) or nil
+          if type(spec) == 'table' then
+            granted = spec.steer == true or (type(spec.locks) == 'table' and spec.locks.steer == true)
+          end
+        end
+        if not granted then
+          local message = 'this child was not granted the `steer` lock, so its parent may not steer it mid-run; nothing was queued.'
+          return { error = 'steer_not_granted', effect = 'none', subagent_id = receipt.subagent_id,
+            message = message, note = message,
+            fix = 'start the child with locks={steer=true} (only a session that holds steer can grant it), or send it a turn with message after it reports.' }
+        end
+      end
       local request={}
       for k,v in pairs(args) do request[k]=v end
       request.session_id=receipt.session_id
@@ -1758,6 +1819,10 @@ function wa_subagent_run(receipt_json)
       -- (everything a grandchild may be given).
       may_land = receipt.may_land == true,
       may_spawn = receipt.may_spawn == true,
+      -- The law's two locks (docs/EVOLUTION-PLAN.md section 1), read off the receipt its parent wrote: a
+      -- grandchild may be granted them only because this child holds them (M.holds reads these two fields).
+      build = receipt.build == true,
+      steer = receipt.steer == true,
       paths = receipt.paths,
       nodes = receipt.nodes,
       locks = receipt.locks,

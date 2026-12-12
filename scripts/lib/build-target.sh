@@ -980,6 +980,17 @@ wa_build_jobs() {
 # No flock(1) on this host means no queueing, not no build: the command runs and says so.
 wa_build_host_lock() {
   local lock status
+  # A CHILD'S `build` GRANT, AND WHAT IT BUYS (docs/EVOLUTION-PLAN.md section 1, the law): the node-wide
+  # build lock is still the lock - a granted child QUEUES below like every other build. A child that was NOT
+  # granted it is refused BY NAME here instead of queueing on a permission nobody gave it. The marker comes
+  # from the child's own shell, stamped from the spec its parent wrote (rust/wa-operations-runner:
+  # WASM_AGENT_BUILD_LOCK is `queue` for a granted child, `refuse` for one that was not, empty for a
+  # session's own run, which is not restricted by this lock at all). Nothing here is a bypass and nothing
+  # here is silent: the build does not happen, and the sentence says why.
+  if [ "${WASM_AGENT_BUILD_LOCK:-}" = refuse ]; then
+    printf 'build_lock_not_granted: this session is a child and its parent did not grant the build lock, so it may not queue for the node-wide build lock; nothing was built. Hand the work off instead (wa factory land <branch> proves it in the lane).\n' >&2
+    return 3
+  fi
   if [ "${WA_BUILD_HOST_LOCK_HELD:-}" = 1 ]; then "$@"; return $?; fi
   if ! command -v flock >/dev/null 2>&1; then
     printf 'onebuild: flock is not available, so this build is not queued behind other builds\n' >&2

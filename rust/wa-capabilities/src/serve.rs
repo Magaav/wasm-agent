@@ -619,6 +619,11 @@ pub fn install_relay_context(cancel: Option<Arc<AtomicBool>>, deadline_ms: Optio
                 sockets: Arc::new(Mutex::new(Vec::new())),
                 owner,
                 provenance: crate::subagents::Provenance::Child,
+                // A RELAYED CALL CARRIES NO CHILD SPEC, so there is no grant to read: the relay protocol
+                // (install_relay_context's arguments) names a cancel flag, a deadline and an owner, and
+                // nothing about locks. A relayed shell is therefore refused the node build lock by name
+                // rather than queueing on a grant nobody wrote down - the default, not a special case.
+                build_lock: false,
             });
         }
         None => {
@@ -647,6 +652,9 @@ fn set_current_run_io(
             // This thread is serving a run of a session - the class of process that owns the
             // integration decision, and the one `.githooks/pre-commit` lets move `main`.
             provenance: crate::subagents::Provenance::Orchestrator,
+            // A run of a session is not a child: the `build` lock restricts a child, and this thread
+            // builds exactly as a session always did.
+            build_lock: false,
         }),
         None => crate::subagents::leave_task(),
     }
