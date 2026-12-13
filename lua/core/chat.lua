@@ -1133,6 +1133,21 @@ function M.run(argv)
   -- same rows, and both are safe: the wake's id comes from the handle, so whichever gets there first
   -- schedules it and the other insert is a no-op (lua/core/handle_wake.lua). The sweep is a status read
   -- per open handle, so it runs on the same slow tick as the restart check, never per keystroke.
+  -- THE CONNECTOR REGISTRY MOVED (mission connector-token-via-vault, 3c): a token stored, a connector added or turned
+  -- on in another chat or by the node is re-read here on the same slow tick, so the /mcp page this chat publishes
+  -- does not wait out its minute. lua/core/mcp_events.lua owns the read and the one event (names only).
+  local mcp_watched = 0
+  local function watch_mcp_if_due()
+    local now = host.now()
+    if now - mcp_watched < cli_restart.CHECK_SECONDS then return end
+    mcp_watched = now
+    local ok, why = pcall(function()
+      return reload.require("lua/core/mcp_events.lua").tick(local_views, { max_age = local_views.MAX_AGE, cached = true,
+        session_id = agent.session_id, ctx = { user_id = USER, role = "master", session_id = agent.session_id } })
+    end)
+    if not ok and host.log then pcall(host.log, "mcp watch failed: " .. tostring(why)) end
+  end
+
   local handle_swept = 0
   local function sweep_handles_if_due()
     local now = host.now()
@@ -1159,6 +1174,7 @@ function M.run(argv)
       catch_up()
       idle_refresh()
       sweep_handles_if_due()
+      watch_mcp_if_due()
       refresh_wake_row()
       -- A due self-wake is a turn this session promised itself; run it now rather than at the next
       -- line the reader types. A wake that brings no line redraws the prompt after its own turn.
