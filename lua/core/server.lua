@@ -1,4 +1,7 @@
 -- Server entry for `wa serve`: one agent per user behind the web UI.
+-- WHICH PROCESS THIS IS (mission connector-token-via-vault, 3a): every `wa` process reads ~/.wasm-agent/env once,
+-- when it starts, so a sentence about a variable this process lacks must name the process - the node or a chat.
+rawset(_G, '__wa_process_role', 'node')
 local binding=dofile('lua/core/binding.lua')
 function wa_binding_tick() return dofile('lua/vendor/json.lua').encode(binding.tick()) end
 -- The worker lane's entry (`rust/wa-rendezvous/src/binding_runtime.rs`): one relayed request in, the

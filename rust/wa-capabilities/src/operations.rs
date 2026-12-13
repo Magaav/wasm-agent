@@ -38,6 +38,21 @@ struct Target {
     token: String,
     /// The process that started this supervisor (`--owner-pid`), when one did; None is an operator's service.
     owner_pid: Option<u32>,
+    /// WHICH EXEC of that process started it (`--owner-exec`, 13/12). None on a supervisor older than the field.
+    owner_exec: Option<String>,
+}
+
+/// THIS PROCESS IMAGE's identity (mission connector-token-via-vault, 3b). An exec keeps the pid - `/restart` is one -
+/// so `owner_pid == own pid` was also true of the supervisor the PREVIOUS image started, and the restarted process
+/// adopted it with the old image's environment: measured on avell 13/12, two supervisors per chat, the open chats
+/// reading a token the node had long replaced. The identity is made once per image (a static does not survive exec),
+/// so a supervisor started before this image's exec is never this image's.
+fn exec_identity() -> &'static str {
+    static IDENTITY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    IDENTITY.get_or_init(|| {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        format!("{}-{nanos:x}", std::process::id())
+    })
 }
 
 fn environ(name: &str) -> String { std::env::var(name).unwrap_or_default() }
@@ -70,6 +85,7 @@ fn read_rendezvous(path: &std::path::Path) -> Result<Target, String> {
         port: value["port"].as_u64().and_then(|port| u16::try_from(port).ok()).unwrap_or(0),
         token: value["token"].as_str().unwrap_or_default().to_string(),
         owner_pid: value["owner_pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()),
+        owner_exec: value["owner_exec"].as_str().map(str::to_string),
     })
 }
 
@@ -101,7 +117,11 @@ fn target() -> Result<Target, String> {
         // tied this node's operations to that process's lifetime (test-federated-connector-read: a short
         // script's exit took the long-lived node's supervisor, and its read session, with it). A supervisor
         // with no owner is an operator's service, started for sharing, and is still adopted.
-        let adoptable = existing.owner_pid.is_none_or(|owner| owner == std::process::id());
+        // AND OUR OWN EXEC (13/12): an owned supervisor is adopted only by the image that started it, never across an exec.
+        let adoptable = match existing.owner_pid {
+            None => true,
+            Some(owner) => owner == std::process::id() && existing.owner_exec.as_deref() == Some(exec_identity()),
+        };
         if adoptable && post(&existing, "beat_age", &json!({})).is_ok() {
             return Ok(existing);
         }
@@ -124,9 +144,14 @@ fn target() -> Result<Target, String> {
     // up (kill -9, a crashed worker) does not leave its supervisor behind to adopt orphans of its own.
     command.arg("--owner-pid").arg(std::process::id().to_string());
     command.arg("--rendezvous").arg(&path);
+    // Which image of this process it belongs to, and its lifeline: the supervisor's stdin is a pipe whose only writer
+    // is this image (Rust opens it close-on-exec), so it reads EOF when this process execs or ends, and then exits once
+    // the operations it holds have settled - a superseded supervisor never outlives its work or keeps an old
+    // environment alive for the next image to find.
+    command.arg("--owner-exec").arg(exec_identity());
     // Nothing to scrub any more: there is no environment variable, so the child cannot think it is a client
     // of itself. Its rendezvous is the `--rendezvous` argument above, which is the same file both sides read.
-    command.stdin(std::process::Stdio::null());
+    command.stdin(std::process::Stdio::piped());
     let log = std::fs::OpenOptions::new().create(true).append(true).open(home().join(".wasm-agent/operations-supervisor.log"));
     match log {
         Ok(file) => {

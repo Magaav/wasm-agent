@@ -566,6 +566,7 @@ fn main() {
     let db = db_path(&args);
     std::env::set_var("WASM_AGENT_DB", &db);
     // Hand the Lua core the same view the host resolved, in one place.
+    host::set_env_file_keys(from_file.iter().map(|(key, _)| key.clone()).collect());
     let mut resolved: std::collections::HashMap<String, String> = from_file.into_iter().collect();
     resolved.insert("HOME".to_string(), home.clone());
     resolved.insert("WASM_AGENT_DB".to_string(), db.clone());

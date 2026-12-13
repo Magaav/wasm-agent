@@ -99,8 +99,11 @@ check(top.ok == true and top.note == 'stub: on, 1 tool (write-gated)', 'the acti
 drop('stub')
 local before_token = mcp.inventory().revision
 local token = dispatch('mcp', { action = 'add', name = 'cloud', url = 'https://127.0.0.1:9/mcp', token = 'cloud-token' })
-check(token.ok == false and token.state == 'needs_token' and has(token.note, 'cloud needs token cloud-token') and row('cloud') == nil and mcp.inventory().revision == before_token,
-  'a token is answered as needs_token, and nothing is written: ' .. short(token))
+-- C2c (mission connector-token-via-vault): the connector is written OFF, naming the vault entry, and the answer is
+-- needs_token with the step the USER takes; nothing is asked or sent here (scripts/test-mcp-token-ask.lua).
+check(token.ok == true and token.state == 'needs_token' and has(token.note, 'needs token cloud-token') and has(token.note, '/mcp cloud login')
+  and row('cloud') ~= nil and row('cloud').enabled == false and mcp.inventory().revision ~= before_token,
+  'a token is answered as needs_token, and the connector is written off: ' .. short(token))
 local twice = dispatch('mcp', { action = 'add', name = 'stub', definition = { name = 'stub', command = { node, stub } } })
 check(twice.error == 'mcp_add_fields_twice' and row('stub') == nil, 'top-level fields and definition together are refused, not merged: ' .. short(twice))
 by_cli = terminal({ 'add', 'stub', node, stub })

@@ -41,6 +41,17 @@ pub struct Host {
 // entire config file was ignored and the agent ran with "no model configured".
 static ENV_OVERRIDES: OnceLock<HashMap<String, String>> = OnceLock::new();
 
+/// The variables this image took from ~/.wasm-agent/env (rust/wa-host/src/main.rs load_env_file). An exec carries the
+/// process environment, and the next image's load_env_file never overwrites a variable that is already set - so a
+/// value read from the file before a /restart shadowed the file for ever after (13/12, avell). `cli_reexec` drops
+/// these, and the next image reads the file again.
+static ENV_FILE_KEYS: OnceLock<Vec<String>> = OnceLock::new();
+
+/// Rust-side setter, once, by the binary that read the env file.
+pub fn set_env_file_keys(keys: Vec<String>) {
+    let _ = ENV_FILE_KEYS.set(keys);
+}
+
 /// Set once the process has run the schema migration. Every interpreter opens its
 /// own connection, so a second interpreter booting while another holds a write
 /// transaction must NOT replay the DDL - it would block on the write lock and fail.
@@ -4412,10 +4423,7 @@ fn echo_at_enter(text: &str, running: bool) -> bool {
 fn drag_index(state: &mut ConsoleInput, row: usize, col: usize) -> Option<usize> {
     let (top, bottom) = state.editor.as_ref()?.box_rows()?;
     if row < top { state.transcript.editor_index_at(top + 1, 0) }
-    // The end of the row is a column past any screen, not usize::MAX: the wire carries numbers as JSON
-    // and the program reads a signed 64-bit one, so usize::MAX was refused and the refusal stopped the
-    // program (plan item 11.7: a drag below the box killed wa-term).
-    else if row >= bottom { state.transcript.editor_index_at(bottom.saturating_sub(1), PAST_ANY_ROW) }
+    else if row >= bottom { state.transcript.editor_index_at(bottom.saturating_sub(1), usize::MAX) }
     else { state.transcript.editor_index_at(row, col) }
 }
 
@@ -7157,6 +7165,8 @@ pub extern "C-unwind" fn cli_reexec(l: *mut LuaState) -> c_int {
     // come back looking for its thread in the default ledger.
     if let Ok(db) = std::env::var("WASM_AGENT_DB") { if !db.is_empty() { command.arg("--db").arg(db); } }
     command.args(&args);
+    // The next image reads ~/.wasm-agent/env itself, as it stands now (ENV_FILE_KEYS).
+    for key in ENV_FILE_KEYS.get().into_iter().flatten() { command.env_remove(key); }
     for (key, value) in env { command.env(key, value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string())); }
     #[cfg(unix)]
     {
