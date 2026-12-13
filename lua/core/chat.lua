@@ -1121,6 +1121,18 @@ function M.run(argv)
     wake_text_seen = now
     if cli_view.wake_text(agent.session_id) ~= (view.wakes or "") then pcall(view.wake_row, view) end
   end
+  -- THIS CONSOLE RUNS ITS OWN SESSION'S DUE WAKES (mission console-stream, 13/12): the node's tick claimed the same
+  -- rows every 2 s, and when it won this window only showed the turn afterwards. The hold is beaten here, on the
+  -- same slow tick, as the user `wake_if_due` claims as; while it is fresh (selfloop.CONSOLE_HOLD_FRESH_SECONDS) the
+  -- tick leaves the rows to this claim. A turn, a freeze or a death stops the beat and the tick takes them again.
+  -- Another console on the same session overwrites the row: the last one to beat is the one the node defers to.
+  local console_beaten = 0
+  local function beat_console_hold()
+    local now = host.now()
+    if now - console_beaten < cli_restart.CHECK_SECONDS then return end
+    console_beaten = now
+    pcall(selfloop.console_beat, agent.session_id, agent.user or USER)
+  end
   wake_if_due = function()
     local row = selfloop.claim_due(agent.session_id, agent.user or USER)
     if not row then return false end
@@ -1176,6 +1188,7 @@ function M.run(argv)
       sweep_handles_if_due()
       watch_mcp_if_due()
       refresh_wake_row()
+      beat_console_hold()
       -- A due self-wake is a turn this session promised itself; run it now rather than at the next
       -- line the reader types. A wake that brings no line redraws the prompt after its own turn.
       if wake_if_due() then view:prompt() end
@@ -1897,6 +1910,9 @@ function M.run(argv)
       turn(line, keypress_at)
     end
   end
+  -- The hold ends with the loop that beat it (only this process's own row: pid+boot), so the node's tick takes the
+  -- session's wakes at once instead of after the freshness window.
+  pcall(selfloop.console_release, agent.session_id)
   agent:close()
   -- The screen's scroll region is not this process's to leave set: a shell whose output scrolls only
   -- the top rows of the window is a bug the next reader gets to explain.
