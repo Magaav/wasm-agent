@@ -9,7 +9,7 @@
 //! The bytes are unchanged from the code it replaced (`wa_term::terminal_editor::{write, write_now,
 //! hold, release, try_raw}`), and so is the order they go out in: the hold is one flag on the one
 //! funnel, and the raw mode restores the terminal AND the stderr it diverted when it drops.
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::Mutex;
 
 static OUTPUT: Mutex<()> = Mutex::new(());
@@ -45,7 +45,11 @@ pub fn write(text: &str) -> io::Result<()> {
 /// screen back at the very end of it.
 pub fn write_now(text: &str) -> io::Result<()> {
     if text.is_empty() { return Ok(()); }
-    let framed = synchronized(text);
+    // ONLY A TERMINAL IS SYNCHRONIZED. A piped `wa chat` (a worker, a script, `printf hi | wa chat --once`)
+    // writes plain lines to whoever reads them, and an escape in front of its first line is a changed
+    // answer, not a smoother frame: wrapping a pipe turned scripts/test-piped-start.mjs red and the
+    // landing was reverted (2d209b2a5, 13/12). The bytes into a pipe are exactly what they were before.
+    let framed = if io::stdout().is_terminal() { synchronized(text) } else { text.to_string() };
     let _guard = OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = io::stdout().lock();
     out.write_all(framed.as_bytes())?;
