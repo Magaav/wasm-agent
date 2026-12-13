@@ -10,11 +10,11 @@
       "commit_short": "ecdaf2d1e232",
       "target": "x86_64-unknown-linux-musl",
       "arch": "x64",
-      "manifest_sha256": "4761a52e062d6f3b195f53e3cab46b241dc8eb49ee260a2731168f073b67f5cf",
+      "manifest_sha256": "765a8e372dac6116245f9c66aaeb5c1b0aa00e1cd2d0283f2f7fc416b5afc4a6",
       "url": "https://github.com/Magaav/wasm-agent/releases/download/v0.1.16/wa-linux-x64-musl-ecdaf2d1e232.tar.gz",
-      "size": 26202581,
+      "size": 26202446,
       "node_version": "24.22.1",
-      "built_utc": "2026-12-13T12:01:53Z",
+      "built_utc": "2026-12-13T12:22:28Z",
       "installer_sha256": "9d0c5572fac52a4146c84a6cab26d290b136f353ab0a000c36a4f3e3cc482836"
     },
     {
@@ -23,11 +23,11 @@
       "commit_short": "ecdaf2d1e232",
       "target": "aarch64-unknown-linux-musl",
       "arch": "arm64",
-      "manifest_sha256": "8f1b602f53f8603629e77c7bd83e128ffc4be6528bcc3bbaf3141e18183eb4e6",
+      "manifest_sha256": "d122b64a9a0ae5f8588d55f178ae3ba34dcb554798031685e7d7c06da4e8e78a",
       "url": "https://github.com/Magaav/wasm-agent/releases/download/v0.1.16/wa-linux-arm64-musl-ecdaf2d1e232.tar.gz",
-      "size": 23909247,
+      "size": 23909242,
       "node_version": "24.22.1",
-      "built_utc": "2026-12-13T12:01:56Z",
+      "built_utc": "2026-12-13T12:22:32Z",
       "installer_sha256": "9d0c5572fac52a4146c84a6cab26d290b136f353ab0a000c36a4f3e3cc482836"
     },
     {
@@ -559,5 +559,5 @@
       "built_utc": "2026-10-30T16:46:48Z"
     }
   ],
-  "generated_utc": "2026-12-13T12:01:56Z"
+  "generated_utc": "2026-12-13T12:22:32Z"
 }
