@@ -231,15 +231,14 @@ has to re-derive what a diff and a set membership already decided.
 
 ```json
 {
-  "id": "onSubagentReturn",
-  "name": "onSubagentReturn",
-  "supersedes": "completion_wake",
-  "trigger": {"kind": "event", "topic": "subagent.return"},
+  "id": "example-wake",
+  "name": "example-wake",
+  "trigger": {"kind": "event", "topic": "example.event"},
   "action": {
     "kind": "wake",
     "session": "COORDINATOR_SESSION_ID",
-    "dedupe_key": "child_id",
-    "prepare": {"script": "<install>/scripts/subagent-return-prepare.sh", "timeout_seconds": 120},
+    "dedupe_key": "subject_id",
+    "prepare": {"script": "<install>/scripts/example-prepare.sh", "timeout_seconds": 120},
     "prompt": "...the fixed operating instruction..."
   }
 }
@@ -261,7 +260,7 @@ Six rules keep it a step rather than a second action language:
   follows is the one budgeted turn, and it starts from the block instead of rebuilding it.
 - **`dedupe_key` names the event field one message per subject is keyed on.** The store's own dedupe is
   `UNIQUE(job_id, revision, event_id)`, so editing a definition or re-enabling a job - both of which move
-  the revision - starts a fresh, empty guarantee. With `"dedupe_key": "child_id"` the sentinel also keeps
+  the revision - starts a fresh, empty guarantee. With `"dedupe_key": "subject_id"` the sentinel also keeps
   a ledger keyed on that field (`<sentinel>/wake-dedupe-<job id>.json`), and a delivery whose key is already
   in it completes without submitting a second message (`already_woken:<key>` in `job history`). The ledger
   is written only after a submission was confirmed, so the remaining window is a rare duplicate rather than
@@ -271,39 +270,23 @@ Six rules keep it a step rather than a second action language:
   same id is rare, and 512 woken children is far more than a node sees between two settles of one child.
   What it gives up: an id woken more than 512 wakes ago could be woken again if it somehow settled again.
   Like `prepare`, it is refused anywhere but a top-level `wake`.
-- **`supersedes` is how a job replaces another notification path.** `"supersedes": "completion_wake"` makes
-  the sentinel write `<sentinel>/completion-wake-superseded` (naming the enabled jobs, derived from the job
-  store's own enabled state) and remove it when none is enabled. It is written by the watcher's tick **and
-  by the `job enable`/`job disable` verbs themselves**, so the documented enable path has no window: a
-  marker that only appeared on a tick left one in which a child settling between `job enable` and that tick
-  was announced twice. `lua/core/completions.lua`'s `wa_completion_run` reads the marker and does **not**
-  send its own `[Child completion notice]` wake for a settled child while it is present, recording
-  `state='superseded'` on the outbox row instead. Without the marker nothing changes.
+- **There is no `supersedes`, and no job announces a settled child.** The completion outbox
+  (`lua/core/completions.lua`) is the ONE owner of "tell the parent a child settled" (operator decision, Victor,
+  13/12/2026). The `onSubagentReturn` hook, its `subagent-return-observe` source, the `completion-wake-superseded`
+  marker the sentinel wrote for it and the outbox's `superseded` branch that read the marker are removed; a
+  stale marker file left by an older sentinel is read by nothing. `wake_blocks` in `rust/wa-sentinel/src/jobs.rs`
+  still composes the prepared instruction half of every wake that has one (`onSentinelReturn`).
 
-  The residual window is named rather than hidden: a toggle through the node's `/jobs` route (the Engine's
-  switch) does not run the sentinel binary, so its marker arrives on the next watcher iteration -
-  `std::thread::sleep(Duration::from_millis(200))` in `watch` (`rust/wa-sentinel/src/main.rs`), i.e. at most
-  ~200 ms plus one tick's work, during which one settle could still be announced twice. Closing that too
-  means the node's own toggle path writing the marker, which is `rust/wa-host`'s route and not this
-  delivery's.
-- **One place builds the message.** `wake_blocks` in `rust/wa-sentinel/src/jobs.rs` composes the
-  instruction half of every wake. The child-return **notification** has moved into it: the hook's block
-  carries a `notification:` line built from the same evaluation packet (state, session, model, provider,
-  duration, usage, the outbox's own review verdict), so the message the hook sends *is* the notice, and the
-  outbox one is suppressed rather than sent beside it.
+### The child-return deploy verdict: measured once, by the completion outbox
 
-### `onSubagentReturn`: the shipped hook, and what it decides
-
-`jobs/on-subagent-return.json` is the hook: every settled child - completed, refused, cancelled, failed,
-unknown - wakes the coordinator, with a block that names the child and its state, the notification facts,
-its recorded branch, tip and worktree, the diff against `origin/main` measured in that worktree, a
-**deploy verdict**, and the operating instruction for that verdict. `jobs/subagent-return-observe.json` is
-its deterministic source: a 30-second `run` pass over the node's own record of its children
-(`POST /subagents {action:"list"}` plus one `status` per settled child) that emits one `subagent.return`
-event per child, keyed by the child's id. The pass writes a durable intent before each emission and
-reconciles it afterwards through the store's own receipt (`wa-sentinel job receipt`), so a crash between
-the two converges on the next pass instead of re-emitting that child for ever. Both definitions install
-**disabled**, like every other definition: enabling is the operator's act.
+The deterministic rule the retired `onSubagentReturn` hook carried now runs once, at settlement, inside the
+outbox (`lua/core/deploy_verdict.lua`, called from `settle` in `lua/core/completions.lua`). The verdict is
+stored in the completion packet (`packet.deploy`: `verdict`, `shipped` paths, `shipped_count`, `paths`,
+`merge_base`, `reason`) and printed in the `[Child completion notice]` as
+`Deploy verdict (measured once at settlement ...): <verdict>` - `deploy required` with the shipped paths named,
+`no install impact` beside its measurement (the number of changed paths since the merge base), or
+`cannot be computed` with its reason. A packet without a verdict prints `cannot be computed`; the notice never
+re-measures and never defaults to a clean result.
 
 The verdict is read from one declaration of what a deploy installs: `scripts/deploy-shipped.json`, which
 `scripts/check-deploy-shipped.mjs` re-derives from `scripts/deploy.sh` and `scripts/upgrade.sh` on every
@@ -322,21 +305,24 @@ skipped. `node scripts/check-deploy-shipped.mjs --list` prints the whole derivat
 reviewer. This replaced a hand-written list that missed `jobs/**` and `scripts/upgrade.sh` - two classes a
 deploy installs, both of which were answered `no install impact` - and then a first version of this check
 that derived less than it claimed (the quote-then-slash spelling, plain `cp`/`install`, and absent paths
-were invisible, so dropping `jobs/`, `scripts/whatsapp-*` or `scripts/subagent-return-*` from the manifest
-stayed green). The suite falsifies all of those now: four manifest mutations and six installer mutations,
-including a copy of a path that is not in the tree and a copy from a `target/` nobody builds.
+were invisible, so dropping `jobs/`, `scripts/whatsapp-*` or the then-shipped `scripts/subagent-return-*` from the
+manifest stayed green).
 
-A child that touched something a deploy ships (`ui/**`, `rust/**`, `lua/**`, `skills/**`, `jobs/**`,
-`deploy/**`, or the `scripts/**` files a deploy copies) is `deploy required at the wave's end` - one deploy
-at the end of the wave, never one per child, never from the child's branch; documentation and tests only is
-`no install impact`. Everything that could not be measured is `cannot be computed`, never `no install
-impact`: unreadable artifacts, a branch with no merge base against `origin/main` (there is no whole-tree
-fallback), a checkout that reports uncommitted work the pass could not see, and a shipped-set manifest that
-cannot be read. The uncommitted half counts: a child whose tip equals `main` and whose worktree holds an
-uncommitted shipped change is deploy impact.
-`scripts/test-subagent-return-hook.cjs` drives every state through a real sentinel, pins the dedupe key,
-falsifies the manifest and the derivation, and shows the firing costs no provider call;
-`scripts/test-completion-wake.cjs` shows the outbox going quiet while the hook's marker is present.
+What is shipped is `scripts/deploy-shipped.json` read from the child checkout's own integration ref
+(`origin/main`, `main` only when there is no `origin/main`) - the main a wave's single deploy installs from, the
+same source `lua/core/wave_autoflush.lua`'s `capture` reads. The three ways the verdict must not lie, each
+`cannot be computed` rather than `no install impact`:
+
+* a shipped-set manifest that cannot be read, or is malformed;
+* no merge base with `origin/main` (an unrelated history, a shallow clone) - there is no whole-tree fallback;
+* uncommitted state that cannot be measured (`git status` failed, or its listing could not be read whole).
+
+The uncommitted half counts: a child whose tip equals `main` and whose worktree holds a modified or untracked
+shipped path is `deploy required`. A child with no managed worktree, or whose artifact facts could not be read,
+has no measurement and is `cannot be computed`. `scripts/test-settlement-once.lua` (section 5) settles real git
+checkouts through the outbox tick for each case, checks one settle -> exactly one delivery, and pins the
+predicate against the tree's own manifest; `scripts/test-completion-wake.cjs` checks every real notice prints
+the verdict and that a stale supersede marker suppresses nothing.
 
 ## Queue and recovery contract
 

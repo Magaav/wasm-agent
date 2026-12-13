@@ -359,6 +359,19 @@ local function settle(row,api,boot)
   if profile=='orchestration-worker' then
     packet.install=dofile('lua/core/wave_autoflush.lua').settlement(result,row.owner,row.parent_session)
   end
+  -- THE DEPLOY VERDICT, MEASURED ONCE, HERE (operator decision 13/12/2026: this outbox is the one owner of
+  -- "tell the parent a child settled", and it absorbed the retired onSubagentReturn hook's deterministic rule).
+  -- lua/core/deploy_verdict.lua: "deploy required" / "no install impact" / "cannot be computed", with the
+  -- shipped paths named; never "no install impact" without the measurement. Stored in the packet, so a skip and a
+  -- delivery carry the same verdict and the notice prints it rather than re-deriving it.
+  do
+    local loaded,verdicts=pcall(dofile,'lua/core/deploy_verdict.lua')
+    if loaded then
+      packet.deploy=verdicts.for_artifacts(packet.artifacts)
+    else
+      packet.deploy={verdict='cannot be computed',reason='deploy_verdict_unavailable: '..tostring(verdicts),shipped={},shipped_count=0}
+    end
+  end
   local needs,kind,why=classify(packet.child.state,profile,settlement_of(profile,api),packet.artifacts,
     (packet.cause and packet.cause.report) or "absent")
   packet.review={needs_wake=needs,kind=kind,reason=why}
@@ -452,27 +465,24 @@ function wa_completion_run(raw)
     return json.encode({error='completion_forbidden'})
   end
   exec("UPDATE child_completions SET state='running' WHERE child_id=?",{row.child_id})
-  -- The hook's own wake supersedes this notice while it is enabled: `onSubagentReturn` carries the same
-  -- measured facts (its block has a notification line built from this same packet) *and* the deploy
-  -- instruction this path never had. The marker is written by the sentinel from the job store's own enabled
-  -- state (`Runner::tick` in rust/wa-sentinel/src/jobs.rs, for a definition that declares
-  -- "supersedes": "completion_wake"), so it is a fact about the installation rather than a second setting
-  -- that can disagree with the job list. Without the marker this path behaves exactly as before.
-  local superseded=host.read_file(dofile('lua/core/paths.lua').config()..'/sentinel/completion-wake-superseded')
-  local parsed_ok,parsed=pcall(json.decode,tostring(row.packet or ''))
-  local ordinary=parsed_ok and type(parsed)=='table' and type(parsed.child)=='table' and parsed.child.profile=='orchestration-worker'
-  if not ordinary and superseded and tostring(superseded)~='' then
-    exec("UPDATE child_completions SET state='superseded',detail=? WHERE child_id=?",
-      {'onSubagentReturn is enabled; the child-return notification and its instruction live in that hook',row.child_id})
-    return json.encode({superseded=true,marker='completion-wake-superseded'})
-  end
   -- The packet rides the wake body; the row is the fallback for a wake queued before this existed.
   local packet=tostring(args.packet or '')
   if packet=='' then packet=tostring(row.packet or '') end
   if packet=='' then packet=json.encode({available=false,reason='packet_missing'}) end
+  -- The verdict measured at settlement, printed as it was stored. A packet without one (queued before the
+  -- verdict existed, or unreadable) prints "cannot be computed" - this line never re-measures and never
+  -- defaults to a clean result.
+  local deploy_line
+  do
+    local decoded,parsed=pcall(json.decode,packet)
+    local verdict=decoded and type(parsed)=='table' and parsed.deploy or nil
+    local loaded,verdicts=pcall(dofile,'lua/core/deploy_verdict.lua')
+    deploy_line=loaded and verdicts.line(verdict) or 'cannot be computed (deploy_verdict_unavailable)'
+  end
   local bot=dofile('lua/core/agent.lua').new(row.parent_session,function(event) host.stream(json.encode(event)) end,user.role,row.owner,'')
   local prompt='[Child completion notice] Task '..row.target_id..' settled. Reported state: '..row.detail
     ..'. Evaluation packet, assembled from its receipt when it settled - state, session, model, duration, usage and cost, and the artifact facts of its own checkout. Measured values only: anything absent says so rather than reading as a clean zero: '..packet
+    ..'. Deploy verdict (measured once at settlement against the shipped set, scripts/deploy-shipped.json): '..deploy_line
     ..'. Inspect its result and bounded original session evidence before accepting work. This is an automated status notification, not a human request or authorization to merge, deploy, expand permissions or start unrelated work. Continue only the already authorized task; report failures and uncertainty. Do not create recursive feedback work.'
   local ok,result=pcall(bot.run,bot,prompt)
   -- A TURN THE NODE REFUSED IS NOT A DELIVERY (23/11). MEASURED: the run gate answers a waiting deploy with a
