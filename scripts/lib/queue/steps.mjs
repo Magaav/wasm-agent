@@ -124,8 +124,13 @@ export function landQuick({missionsDir, repo, landerRepo = null, dryRun = false}
 /// The branch NAME is landed (the proof is keyed by branch and tip), so the tip is checked against the request sha
 /// right before, and main is asked afterwards whether THIS sha arrived - a branch that moved in between is a
 /// rejection, never a landing of bytes nobody proved.
-export function landingQueueLand({canonical}) {
-  return async ({request}) => {
+// `script`, `env` and `args` exist for the row (scripts/test-landing-queue-train.mjs) that drives the lane runner against a
+// fixture repository; production passes only `canonical`.
+// A TRAIN IS HANDED OVER AT ONCE (13/12): `train.with` names the branches started beside this one, so whichever of them
+// holds the lease waits for the others (--train-with) and takes them onto its train. A request started with others waits
+// for the train before its own turn, so its cap covers two runs: the train's, and its own if it is ejected.
+export function landingQueueLand({canonical, script = null, env = {}, args = []}) {
+  return async ({request, train = null}) => {
     const owner = (/(?:^|\s)owner:([A-Za-z0-9._:-]+)/.exec(String(request.note || '')) || [])[1] || '';
     if (!owner) return {ok: false, cause: 'policy_refused', detail: 'the request names no owner: the lane lands only for a leased owner', files: [], rows: ''};
     const tip = await run('git', ['-C', canonical, 'rev-parse', `refs/heads/${request.branch}^{commit}`], {timeoutMs: CAPS.merge});
@@ -135,11 +140,15 @@ export function landingQueueLand({canonical}) {
     // THE LANE LANDS ON BEHALF OF THE OWNER (04/12): the request note names the leased session (owner:<id>). landing-queue
     // refuses a land with no owner (owner_required), and the lane unit has no session in its environment, so the owner is
     // passed explicitly. The queue still checks that the owner is a live session before it lands anything.
-    const out = await run(process.execPath, [path.join(canonical, 'scripts', 'landing-queue.mjs'), 'land', '--branch', request.branch, '--repo', canonical, '--owner', owner],
-      {timeoutMs: CAPS.rows, cwd: canonical});
+    const others = train && Array.isArray(train.with) ? train.with.filter((b) => b && b !== request.branch) : [];
+    const cap = others.length ? CAPS.rows * 2 : CAPS.rows;
+    const land = ['land', '--branch', request.branch, '--repo', canonical, '--owner', owner];
+    const out = await run(process.execPath, [script || path.join(canonical, 'scripts', 'landing-queue.mjs'), ...land,
+      ...args, ...(others.length ? ['--train-with', others.join(',')] : [])],
+      {timeoutMs: cap, cwd: canonical, env});
     const text = `${out.stdout}${out.stderr}`;
-    const base = {seconds: Math.round((Date.now() - started) / 1000), tail: text.trim().split('\n').slice(-6).join('\n')};
-    if (out.timedOut) return {ok: false, cause: 'other', detail: `landing-queue land hit its ${CAPS.rows / 60000} min cap`, ...base};
+    const base = {seconds: Math.round((Date.now() - started) / 1000), tail: text.trim().split('\n').slice(-6).join('\n'), train: trainDecision(text)};
+    if (out.timedOut) return {ok: false, cause: 'other', detail: `landing-queue land hit its ${cap / 60000} min cap`, ...base};
     const landed = await mainContains(canonical, request.sha);
     if (landed) return {ok: true, cause: null, detail: 'landed', installPending: false, ...base};
     const cause = /owner_required|owner_stale|owner_ended|owner_unknown|owner_unverifiable|owner_not_a_session_id/.test(text) ? 'policy_refused'
@@ -149,6 +158,16 @@ export function landingQueueLand({canonical}) {
       : 'other';
     return {ok: false, cause, detail: text.trim().split('\n').slice(-8).join('\n'), files: [], rows: '', ...base};
   };
+}
+
+/// THE TRAIN DECISION OF ONE LANDING, read from what landing-queue land printed: `riding #N` when another landing's train
+/// carried it, else its own last `train-decision:` line (holding ..., alone: why, off: why), else null (it never reached
+/// the decision: refused at the door, say).
+export function trainDecision(text) {
+  const rode = /landed on train #(\d+)/.exec(String(text || ''));
+  if (rode) return `riding #${rode[1]}`;
+  const lines = [...String(text || '').matchAll(/train-decision: ([^\n]+)/g)];
+  return lines.length ? lines[lines.length - 1][1].trim() : null;
 }
 
 /// A step that does nothing but say it ran. It exists for the rows (which must not push to a real
