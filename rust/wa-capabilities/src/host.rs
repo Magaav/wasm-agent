@@ -6914,6 +6914,33 @@ pub extern "C-unwind" fn transcript_adopt(l: *mut LuaState) -> c_int {
     1
 }
 
+/// `host.run_journal_runs(session)` -> JSON `{runs:[{run_id,state,updated_at}]}` | `{error}`: the runs the
+/// node is running (or ran in the last two minutes) for this session, read from its run journal
+/// (`crate::run_journal_read`). A console follows them live (mission console-stream, end state 7).
+pub extern "C-unwind" fn run_journal_runs(l: *mut LuaState) -> c_int {
+    let session = arg_string(l, 1).unwrap_or_default();
+    let answer = match crate::run_journal_read::journal_path() {
+        Some(path) => crate::run_journal_read::runs(&path, &session),
+        None => Err("run_journal_missing".to_string()),
+    };
+    push_json(l, &answer.unwrap_or_else(|error| json!({ "error": error })));
+    1
+}
+
+/// `host.run_journal_events(run_id, after, limit)` -> JSON `{events:[{seq,payload}], checkpoint_seq, last_seq}`
+/// | `{error}`: one page of a node run's events after a cursor, read-only.
+pub extern "C-unwind" fn run_journal_events(l: *mut LuaState) -> c_int {
+    let run_id = arg_integer(l, 1).unwrap_or(0);
+    let after = arg_integer(l, 2).unwrap_or(0);
+    let limit = arg_integer(l, 3).unwrap_or(200);
+    let answer = match crate::run_journal_read::journal_path() {
+        Some(path) => crate::run_journal_read::events(&path, run_id, after, limit),
+        None => Err("run_journal_missing".to_string()),
+    };
+    push_json(l, &answer.unwrap_or_else(|error| json!({ "error": error })));
+    1
+}
+
 /// `host.editor_status(on)`: whether the status line row exists. It is there only while a run is in
 /// flight, so between runs the chat sits directly on the input.
 pub extern "C-unwind" fn editor_status(l: *mut LuaState) -> c_int {

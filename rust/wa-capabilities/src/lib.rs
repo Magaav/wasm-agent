@@ -91,6 +91,7 @@ pub mod ux_plugins;
 pub mod screen_guard;
 pub mod selection;
 pub mod tty;
+pub mod run_journal_read;
 pub mod subagents;
 // The explicit WhatsApp send (docs/HOST.md, "WhatsApp explicit sends"): validate the exact JID, ask
 // the `whatsapp.send` policy, enqueue on `wa:queue`; the `wa-whatsapp` component sends it.
