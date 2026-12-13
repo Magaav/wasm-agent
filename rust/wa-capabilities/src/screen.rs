@@ -956,13 +956,20 @@ impl Drop for Inner {
     }
 }
 
-/// MEASUREMENT ONLY (mission console-stream, phase 0): `WA_TERM_WIRE_TRACE=<file>` appends one line per
-/// round trip on the wire - `<unix micros>\t<thread>\t<method>\t<micros>\t<ok>` - so the calls per
-/// keystroke, per streamed delta and per Enter, and their wall time, can be counted on a real console.
-/// Unset (every normal run), it costs one cached lookup per call and writes nothing.
+/// MEASUREMENT ONLY (mission console-stream, phase 0): while the file `<home>/.wasm-agent/term-wire.trace`
+/// EXISTS when a console starts, every round trip on the wire is appended to it as
+/// `<unix micros>\t<thread>\t<method>\t<micros>\t<ok>` - the calls per keystroke, per streamed delta
+/// and per Enter, and their wall time, counted on a real console. A file, not an environment switch
+/// (no environment override in product code): `touch` it to measure, remove it to stop; it is read once
+/// per process, and without it nothing is written.
+pub const WIRE_TRACE_FILE: &str = "term-wire.trace";
+
 fn wire_trace() -> Option<&'static std::path::Path> {
     static TRACE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    TRACE.get_or_init(|| std::env::var_os("WA_TERM_WIRE_TRACE").filter(|v| !v.is_empty()).map(Into::into)).as_deref()
+    TRACE.get_or_init(|| {
+        let path = std::path::PathBuf::from(wa_host_support::paths::resolve_home()).join(".wasm-agent").join(WIRE_TRACE_FILE);
+        path.is_file().then_some(path)
+    }).as_deref()
 }
 
 fn trace_call(path: &std::path::Path, method: &str, took: std::time::Duration, ok: bool) {
