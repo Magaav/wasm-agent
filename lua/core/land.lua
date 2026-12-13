@@ -144,7 +144,14 @@ function M.exec(command, cwd, timeout, opts)
       stderr = "host_error: " .. tostring(decoded.error)
       return slice({ code = 1, stdout = stdout, stderr = stderr, raw = raw })
     end
-    return slice({ code = code or 1, stdout = stdout, stderr = stderr })
+    -- THE VIEW IS BOUNDED (docs/HOST.md): past ~24 KiB the host keeps the head and the tail of stdout and says so
+    -- with `stdout_truncated`; the whole stream is on disk at `stdout_path`. Both are carried, so a caller that
+    -- needs ALL of stdout (a document it parses) can read it with `M.full_stdout` instead of parsing the view.
+    local stdout_truncated = decoded.stdout_truncated
+    if stdout_truncated == nil then stdout_truncated = decoded.output_truncated end
+    return slice({ code = code or 1, stdout = stdout, stderr = stderr,
+      stdout_truncated = stdout_truncated == true or nil,
+      stdout_path = type(decoded.stdout_path) == "string" and decoded.stdout_path ~= "" and decoded.stdout_path or nil })
   end
   return { code = 1, stdout = "", stderr = "unreadable operation wrapper: " .. tostring(raw):sub(1, 200),
            raw = tostring(raw) }
@@ -4172,7 +4179,12 @@ impl.ship = function(run, options)
   if (script.code or 1) ~= 0 then
     return false, { error = "ship_no_publish_script", observed = ref .. " carries no PUBLISH.sh" }
   end
-  local line = tostring(script.stdout or ""):match("gh release create[^\r\n]*")
+  -- the whole script, never the host's clipped view (a line in the elided middle would read as "names none")
+  local script_text, script_why = M.full_stdout(script, "FETCH_HEAD:PUBLISH.sh")
+  if not script_text then
+    return false, { error = "ship_publish_script_truncated", observed = tostring(script_why) }
+  end
+  local line = script_text:match("gh release create[^\r\n]*")
   if not line then
     return false, { error = "ship_no_publish_line", observed = "the shipped PUBLISH.sh names no `gh release create`" }
   end
@@ -4537,19 +4549,44 @@ local function linux_targets(options)
   return list
 end
 
--- <tree> -> the index `origin/main` carries, or nil + why. The fetch is what makes the answer the one a fresh
--- machine would read; a fetch that fails is "could not tell", never "not published".
-local function origin_main_index(tree)
+-- <result of M.exec> [what] -> ALL of stdout, or nil + why. The host's view of a stream is bounded (~24 KiB, head
+-- and tail): a document read through it is cut in the middle once it grows past that. MEASURED 13/12, release run
+-- release-20261213T115209Z-0df954a8: releases/index-linux.json reached ~26 KB, `git show` came back clipped, and the
+-- read-back answered "is not JSON" for a channel that WAS published. So a clipped view is never handed out as the
+-- document: the full stream is read from `stdout_path`, and when that cannot be read the answer says TRUNCATED.
+local ELISION = "%[%d+ bytes elided by the host[^%]]*%]"
+function M.full_stdout(result, what)
+  what = tostring(what or "command stdout")
+  if type(result) ~= "table" then return nil, what .. " has no result to read" end
+  local view = tostring(result.stdout or "")
+  local clipped = result.stdout_truncated == true or result.output_truncated == true or view:find(ELISION) ~= nil
+  if not clipped then return view end
+  local path = result.stdout_path
+  if type(path) == "string" and path ~= "" then
+    local text = read(path)
+    if type(text) == "string" then return text end
+  end
+  return nil, what .. " is truncated: the host returned a bounded view of " .. tostring(#view) ..
+    " bytes and its full copy (stdout_path " .. tostring(path or "absent") .. ") cannot be read"
+end
+
+-- <tree> -> the index `origin/main` carries (and its whole text), or nil + why. The fetch is what makes the answer
+-- the one a fresh machine would read; a fetch that fails is "could not tell", never "not published". A clipped
+-- read is "truncated", never "not JSON" (see `M.full_stdout`).
+function M.origin_main_index(tree)
   local fetched = M.exec("git -C " .. quote(slashes(tree)) .. " fetch --quiet " .. quote(M.origin()) .. " main", tree, 600)
   if (fetched.code or 1) ~= 0 then
     return nil, "cannot fetch " .. M.origin() .. " main: " .. first_line(tostring(fetched.stderr or "") .. tostring(fetched.stdout or ""))
   end
   local shown = M.exec("git -C " .. quote(slashes(tree)) .. " show " .. quote("origin/main:" .. M.LINUX_INDEX), tree, 120)
   if (shown.code or 1) ~= 0 then return nil, "origin/main carries no " .. M.LINUX_INDEX end
-  local decoded, doc = pcall(json.decode, tostring(shown.stdout or ""))
+  local text, why_text = M.full_stdout(shown, "origin/main:" .. M.LINUX_INDEX)
+  if not text then return nil, why_text end
+  local decoded, doc = pcall(json.decode, text)
   if not decoded or type(doc) ~= "table" then return nil, "origin/main:" .. M.LINUX_INDEX .. " is not JSON" end
-  return doc
+  return doc, nil, text
 end
+local function origin_main_index(tree) return M.origin_main_index(tree) end
 
 -- <doc> <sha> <targets> -> the entries this commit has, and the targets it does not.
 local function index_covers(doc, sha, targets)
@@ -4673,7 +4710,7 @@ impl.linux = function(run, options)
   -- <none> -> verify what a FRESH MACHINE reads: the copy origin/main carries, naming this commit for every
   -- target, and no older than the newest node release. Two facts, both read from the remote.
   local function verify_live()
-    local doc, why_not = origin_main_index(tree)
+    local doc, why_not, live_text = origin_main_index(tree)
     if not doc then
       return false, { error = "linux_index_unreadable", detail = "the channel could not be read back",
         observed = tostring(why_not), next = "git -C " .. slashes(tree) .. " fetch " .. M.origin() .. " main, then wa factory release --run " .. tostring(run.id) .. "" }
@@ -4687,8 +4724,8 @@ impl.linux = function(run, options)
         observed = "missing " .. table.concat(missing, ", ") .. " (the live index names " .. tostring(names_count) .. " target(s) for this commit)",
         next = "the live channel is read with: git -C " .. slashes(tree) .. " show origin/main:" .. M.LINUX_INDEX .. "; nothing was removed" }
     end
-    local shown = M.exec("git -C " .. quote(slashes(tree)) .. " show " .. quote("origin/main:" .. M.LINUX_INDEX), tree, 120)
-    if (shown.code or 1) ~= 0 or not write(live_copy, tostring(shown.stdout or "")) then
+    -- The live copy is the WHOLE text the decode above accepted (read once, never the host's clipped view).
+    if not write(live_copy, tostring(live_text or "")) then
       return false, { error = "linux_index_unreadable", observed = "cannot write the live copy to " .. live_copy }
     end
     local fresh = M.exec("bash scripts/check-linux-channel-fresh.sh --index " .. quote(live_copy) .. " --repo " .. quote(slashes(tree)), slashes(tree), 300)
