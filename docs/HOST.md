@@ -553,6 +553,14 @@ round-boundary steering, not per-keystroke interruption.
   keystroke ended with, and `cli_view.accepted` hands its own rows here - when `said` is that line they
   replace the provisional ones in place and the answer is true (nothing else is written); otherwise the
   provisional rows are taken away and the answer is false, and the caller writes its rows as before.
+  `run_journal_runs(session)` and `run_journal_events(session, run_id, after, limit[, drawn])` read the
+  node's run journal (`<db>.run-journal.sqlite`) read-only, one read transaction per call, so a console draws a
+  turn the NODE runs for its session while it runs (console-stream end state 7, `lua/core/run_follow.lua`). The
+  first answers `{runs, node}`: the session's queued/running runs and those changed in the last two minutes, and
+  `node` = `alive` | `gone` | `unknown` from the stamp the node leaves in the journal (`journal_owner`), so a run
+  left `running` by a dead node is let go at once. The second answers one page of a run's events after a cursor
+  for that session's own run only (`run_journal_not_this_session` otherwise); with `drawn` (first sight) it
+  starts after the run's last checkpoint at or below that ledger seq and says where (`start_seq`).
   `transcript_card(ranges)` marks the DIFF BODY of a card in the NEXT write - `[{from, to}]`, inclusive
   line offsets of that write. The block is then a card: one blank row above and below it, never folded
   to three rows, drawn open up to `CARD_ROWS` (40) lines per range with ONE row counting what it hid
