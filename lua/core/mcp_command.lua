@@ -180,6 +180,8 @@ local function local_connector(mcp, server, revision)
     -- The vault keys this connector's definition names, by NAME only (`secret_env`): the detail page is
     -- where a reader learns which key to store, and a value never crosses this boundary.
     secret_env = definition.secret_env,
+    -- The wa-vault entry its header token is kept under (`vault_headers`, C2), by NAME only.
+    vault_entry = (function() for _, entry in pairs(type(definition.vault_headers) == 'table' and definition.vault_headers or {}) do return entry end end)(),
     -- Why it is not connected and the next step (`mcp.reason`, the one owner of that sentence), and when the
     -- last probe ran: every non-connected row says this, in the list and on its page.
     reason = (not superseded) and server.reason or nil, since = server.probe_at,
@@ -787,7 +789,9 @@ function M.detail_page(entry, links, opts)
       and { label = 'Turn off', hint = 'the model stops seeing its tools', run = '/mcp ' .. entry.key .. ' off' }
       or { label = 'Turn on', hint = 'needs a passed probe and every approved tool', run = '/mcp ' .. entry.key .. ' on' }
     local keys = vault_keys(entry)
-    if M.state_label(entry) == 'needs login' or #keys > 0 then
+    if entry.vault_entry then
+      options[#options + 1] = { label = 'Enter token', hint = 'kept by wa-vault as ' .. tostring(entry.vault_entry), run = '/mcp ' .. entry.key .. ' login' }
+    elseif M.state_label(entry) == 'needs login' or #keys > 0 then
       options[#options + 1] = { label = 'Sign in', hint = #keys > 0 and ('vault key ' .. table.concat(keys, ', '))
         or 'no vault key is named by this connector', run = '/mcp ' .. entry.key .. ' login' }
     end

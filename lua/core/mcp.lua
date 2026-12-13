@@ -1815,8 +1815,9 @@ end
 --     answered it, which is also what marks the ctx a person's - is_person). Anything else asking for 'read' - a
 --     model, a peer, a pipe, a script, a ctx with no mark - is refused before anything is written. readOnlyHint
 --     grants nothing.
---   * token: the vault entry an http connector's token lives under. Storing one is C2's flow, so an add that
---     names one answers state needs_token and writes nothing.
+--   * token: the vault entry an http connector's token lives under (C2c). The connector is written OFF with
+--     vault_headers = {[header or Authorization] = token}, nothing is sent anywhere, and the answer is needs_token
+--     with the destination host: the user enters the value once at their own chat (/mcp <id> login), never here.
 --   * A name already in the registry is refused ("<name> exists; remove it first or pick another name"): add
 --     never overwrites a connector someone approved.
 --   * A STEM COLLISION is refused: the plain name mcp_<id>_<tool> must stay one connector's, so the hash never
@@ -1826,7 +1827,7 @@ end
 --   * A server that does not answer is kept DISABLED with M.reason's sentence (exactly as a put), so /mcp shows
 --     why and the next step is a probe.
 -- The answer is one sentence a model reads: "<id>: on, N tools (write-gated)".
-local ADD_FIELDS={id=true,name=true,url=true,command=true,token=true,cwd=true,env=true,headers=true,vault_env=true,timeout_seconds=true,tools=true,read=true}
+local ADD_FIELDS={id=true,name=true,url=true,command=true,token=true,header=true,cwd=true,env=true,headers=true,vault_env=true,timeout_seconds=true,tools=true,read=true}
 local function sorted_names(map)local list={};for key in pairs(map)do list[#list+1]=key end;table.sort(list);return list end
 local function stem_owner(store,id,approved)
  local mine={}
@@ -1874,7 +1875,21 @@ function M.add(args,ctx)
  if #reads>0 and (not is_person(ctx) or ctx.read_confirmed~=true) then return read_refusal(id,reads) end
  if args.token~=nil then
   if type(args.token)~='string' or not args.token:match('^[%w._-]+$') or #args.token>128 then return refused('invalid_mcp_token_name','token names the vault entry the token is kept under (letters, digits, . _ -), never the value.',{id=id}) end
-  return refused('mcp_needs_token',id..' needs token '..args.token..': storing a connector token is not available on this node yet, so nothing was added.',{id=id,state='needs_token',token={name=args.token}})
+  if def.transport~='http' then return refused('mcp_vault_headers_require_http','a token is kept by wa-vault for an http connector only; '..id..' was not added.',{id=id}) end
+  local header=args.header or 'Authorization'
+  if type(header)~='string' then return refused('invalid_mcp_vault_headers','header is a header name, such as Authorization.',{id=id}) end
+  def.vault_headers={[header]=args.token}
+  local bad=M.validate(def);if bad then return refused(bad,'the connector was not added: '..bad..'.',{id=id}) end
+  local okr,store=pcall(load_store);if not okr then return fail(tostring(store)) end
+  if store.servers[id] then return exists_refusal(id) end
+  if wanted then def.tools=wanted end
+  local put=M.control({action='put',definition=def,expected_revision=store.revision},ctx)
+  if type(put)~='table' or put.ok~=true then return put end
+  local _,destination,authority=url_parts(def.url)
+  -- WHO TYPES THE VALUE (rulings 4 and 7): the user, once, at an interactive chat - never this door, never a model.
+  return {ok=true,id=id,state='needs_token',asked='user',outcome='not_submitted',tool_call_issued=false,
+   token={name=args.token,header=header,destination_host=authority or destination},next='/mcp '..id..' login',
+   note=id..' was added, off, and needs token '..args.token..' for '..tostring(authority or destination)..': the user enters it once with /mcp '..id..' login (the value never passes through this chat); nothing was sent.'}
  end
  if M.names_vault(def) then
   return refused('mcp_vault_env_requires_operator',id..' names a vault entry, so the operator starts it at their own terminal; add does not.',{id=id,state='needs_operator',outcome='not_submitted',tool_call_issued=false})
@@ -1933,6 +1948,36 @@ function M.add(args,ctx)
  local gate=read_count==0 and 'write-gated' or (read_count..' read, '..(#names-read_count)..' write-gated')
  return {ok=true,id=id,state='on',tools=plain,revision=after.revision,
   note=('%s: on, %d tool%s (%s)'):format(id,#names,#names==1 and '' or 's',gate)}
+end
+-- AFTER THE USER STORED A TOKEN (C2c): probe through the vault, approve what it lists when nothing is approved yet
+-- (every tool 'write', as add does), and turn it on. One sentence back: "<id>: listed, N tools, on", or the reason.
+function M.token_stored(id,ctx)
+ ctx=ctx or {}
+ local okr,store=pcall(load_store);if not okr then return fail(tostring(store)) end
+ local row=store.servers[id];if type(row)~='table' then return fail('unknown_mcp_server',{id=id}) end
+ local probe=M.control({action='probe',id=id,expected_revision=store.revision},ctx)
+ if type(probe)~='table' or probe.ok~=true then
+  local reason=M.reason(load_store().servers[id]) or {}
+  return fail(type(probe)=='table' and probe.error or 'mcp_probe_failed',{id=id,state_word=reason.word,why=reason.detail or reason.why,next=reason.next,
+   note=id..': stored, not connected - '..tostring(reason.why or (type(probe)=='table' and probe.error) or 'the probe failed')..'. Next: '..tostring(reason.next or ('/mcp '..id..' probe'))})
+ end
+ local listed=0;local discovered={}
+ for _,tool in ipairs(probe.tools or {})do if type(tool.name)=='string' then discovered[tool.name]=true;listed=listed+1 end end
+ if next(type(row.definition.tools)=='table' and row.definition.tools or {})==nil and listed>0 then
+  local _,raw=load_store()
+  local saved=mutate(raw,function(current)
+   local now=current.servers[id];if not now then return fail('unknown_mcp_server') end
+   local approved={};for name in pairs(discovered)do approved[name]='write' end
+   now.definition.tools=approved;now.revision=(now.revision or 0)+1;return {ok=true}
+  end)
+  if not saved.ok then return saved end
+ end
+ local on=M.control({action='enable',id=id,expected_revision=load_store().revision},ctx)
+ if type(on)~='table' or on.ok~=true then
+  return fail(type(on)=='table' and on.error or 'mcp_enable_failed',{id=id,state='off',tools_discovered=listed,
+   note=id..': stored and listed '..listed..' tool'..(listed==1 and '' or 's')..', but not turned on ('..tostring(type(on)=='table' and on.error)..')'})
+ end
+ return {ok=true,id=id,state='on',tools_discovered=listed,note=('%s: listed, %d tool%s, on'):format(id,listed,listed==1 and '' or 's')}
 end
 function M.whatsapp_family(id)
  return type(id)=='string' and (id=='whatsapp' or id:sub(1,9)=='whatsapp_')
