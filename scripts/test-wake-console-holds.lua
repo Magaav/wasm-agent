@@ -145,6 +145,37 @@ local function run_all(module, tag)
   eq(tonumber(module.CONSOLE_HOLD_FRESH_SECONDS), 6, tag .. ": fresh is 3 x cli_restart.CHECK_SECONDS")
 end
 
+-- 5. ONE OWNER OF "WHICH DUE ROWS" (second reader 13/12, finding 3): the component path refills the slots its plan
+-- spent on held rows through selfloop.dispatchable, so that read must select what the plan selects. Compared on the
+-- component path only (the plan is the component's), on rows that differ in every field a backoff or an attempt limit
+-- would read: a new condition in either query turns this red.
+local function plan_equals_dispatchable(module)
+  check(type(module.dispatchable) == "function", "one native read of the dispatchable rows (selfloop.dispatchable)")
+  host.sql_exec("UPDATE self_wakes SET status='cancelled' WHERE status='pending'", "[]")
+  local sid = memory.start_session("local", "chat", { id = "console-hold-parity-" .. tostring(host.uuid()):sub(1, 8),
+    user_id = "master", node_id = "test-node", title = "console hold parity" })
+  local ctx = { user_id = "master", role = "master", session_id = sid }
+  local ids = {}
+  for i = 1, 6 do
+    module.set_test_clock(function() return T0 + 100 + i end)
+    local answer = module.schedule({ in_seconds = 0, reason = "parity " .. i }, ctx)
+    check(answer and answer.ok and answer.wake, "a parity wake is scheduled: " .. json.encode(answer))
+    ids[i] = answer.wake.id
+  end
+  module.set_test_clock(function() return T0 end)
+  host.sql_exec("UPDATE self_wakes SET attempts=9, last_error='failed before' WHERE id=?", json.encode({ ids[2] }))
+  host.sql_exec("UPDATE self_wakes SET every_seconds=60, fired=5 WHERE id=?", json.encode({ ids[3] }))
+  host.sql_exec("UPDATE self_wakes SET updated_at=? WHERE id=?", json.encode({ T0 + 199, ids[4] }))
+  local now = T0 + 200
+  local answer = decode(host.selfloop(json.encode({ op = "plan", now = now, stale_seconds = 1800 })))
+  check(type(answer) == "table" and answer.ok and type(answer.result) == "table", "the component plans: " .. json.encode(answer))
+  local planned, native = {}, {}
+  for _, row in ipairs(answer.result.due or {}) do planned[#planned + 1] = tostring(row.id) end
+  for _, row in ipairs(module.dispatchable(now, 8)) do native[#native + 1] = tostring(row.id) end
+  eq(#planned, 6, "the plan takes every due parity row")
+  eq(table.concat(native, ","), table.concat(planned, ","), "selfloop.dispatchable selects exactly what the plan selects")
+end
+
 local function instance(seam)
   local module = dofile("lua/core/selfloop.lua")
   module.setup()
@@ -168,7 +199,11 @@ end
 if reachable then
   local logged, real_log = {}, host.log
   host.log = function(line) logged[#logged + 1] = tostring(line) end
-  local called, failure = pcall(function() run_all(instance(true), "component") end)
+  local called, failure = pcall(function()
+    local module = instance(true)
+    run_all(module, "component")
+    plan_equals_dispatchable(module)
+  end)
   host.log = real_log
   if not called then error(failure, 0) end
   for _, line in ipairs(logged) do

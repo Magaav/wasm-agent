@@ -254,6 +254,29 @@ local function console_window(now)
   return now - M.CONSOLE_HOLD_FRESH_SECONDS, now + M.CONSOLE_HOLD_FRESH_SECONDS
 end
 
+-- A CONSOLE THAT DIES IN THE MIDDLE OF A WAKE TURN IT CLAIMED (second reader 13/12, finding 7) - a trade-off, kept on
+-- purpose. The console's claim (claim_due) marks the row `dispatching` and runs the turn IN ITS OWN PROCESS; the row is
+-- settled when that turn ends (M.finish). A console killed in between leaves it `dispatching`, and after
+-- M.stale_seconds() (1800 s by default, never under 60) the next tick marks it `unknown, not replayed`. The node's own
+-- dispatch settles at acceptance instead, so with the hold the console owns more of a session's wakes and this ending is
+-- more frequent than before - but only for a console killed mid-turn (a clean exit or an interrupt goes through
+-- finish). It is NOT returned to `pending`: the turn may already have sent a message or run a command, and a wake whose
+-- effect is unknown is never replayed - the model sees the unknown row and decides. Measured nowhere yet: no count of
+-- console kills mid-wake exists to put beside the node-side number.
+
+-- THE ONE NATIVE READ OF "WHICH DUE ROWS MAY THIS TICK DISPATCH" (console-stream, second reader 13/12, finding 3): the
+-- fallback's page and the component path's refill of slots its plan spent on a console's held rows. It must select
+-- exactly what the component's `plan` selects (rust/components/selfloop/src/lib.rs: pending, due, not paused, by
+-- due_at), minus the console-held rows; scripts/test-wake-console-holds.lua compares the two on the component path,
+-- so a condition added to the plan (a backoff, an attempt limit) without this read fails that row instead of letting
+-- the refill dispatch a row the plan held back.
+function M.dispatchable(now, limit)
+  local fresh_from, fresh_to = console_window(now)
+  return query([[SELECT * FROM self_wakes WHERE status='pending' AND due_at IS NOT NULL AND due_at<=?
+    AND session_id NOT IN (SELECT session_id FROM self_wake_pauses) AND NOT ]] .. CONSOLE_HELD
+    .. [[ ORDER BY due_at LIMIT ?]], { now, fresh_from, fresh_to, tonumber(limit) or 8 })
+end
+
 -- How long a `dispatching` row may be in flight before another process treats it as interrupted. A
 -- wake turn can take minutes, so the window is generous; past it the honest answer is `unknown`.
 function M.stale_seconds()
@@ -2326,9 +2349,7 @@ function M.tick(opts)
         end
       end
       if console_slots > 0 then
-        for _, row in ipairs(query([[SELECT * FROM self_wakes WHERE status='pending' AND due_at IS NOT NULL
-          AND due_at<=? AND session_id NOT IN (SELECT session_id FROM self_wake_pauses) AND NOT ]] .. CONSOLE_HELD
-          .. [[ ORDER BY due_at LIMIT 8]], { now, fresh_from, fresh_to })) do
+        for _, row in ipairs(M.dispatchable(now, 8)) do
           if console_slots > 0 and not in_page[tostring(row.id)] then
             page[#page + 1] = row
             console_slots = console_slots - 1
@@ -2393,10 +2414,7 @@ function M.tick(opts)
   -- earliest DISPATCHABLE rows, so a row this tick cannot dispatch never takes a slot from one it can.
   -- A row an open console holds is excluded the same way (counted in out.console_held): it is not this tick's to
   -- dispatch, so it must not take a slot either.
-  local rows = query([[SELECT * FROM self_wakes WHERE status='pending' AND due_at IS NOT NULL AND due_at<=?
-    AND session_id NOT IN (SELECT session_id FROM self_wake_pauses) AND NOT ]] .. CONSOLE_HELD
-    .. [[ ORDER BY due_at LIMIT 8]],
-    { now, fresh_from, fresh_to })
+  local rows = M.dispatchable(now, 8)
   for _, row in ipairs(rows) do
     local skip = false
     if held[tostring(row.session_id or "")] then
