@@ -28,6 +28,9 @@ set -uo pipefail
 say() { printf '  %s\n' "$*"; }
 fail() { printf 'release_install: %s\n' "$*" >&2; exit 2; }
 
+# The arguments exactly as given: a hand-off to the release's own installer (below) passes them on unchanged.
+ORIGINAL_ARGS=("$@")
+
 COMMIT="${1:-}"
 [ "$#" -gt 0 ] && shift
 COVER_COMMIT=""
@@ -54,7 +57,14 @@ fi
 # The libs beside the binary are what a release install has: the installer shipped the core's own
 # requirement list, and deploy.sh ships this one beside them (it is what fetches and verifies a release).
 LIB=""
-for candidate in "$INSTALL/scripts/lib/node-binaries.sh" "${WA_RELEASE_LIB:-}"; do
+# HANDED OFF, THE INSTALLER READS ITS OWN LIB (13/12): a run started by an older installer's hand-off is the target
+# release's installer, and the lib it was shipped with is the one its logic was written against - not the copy the
+# last install left under $INSTALL, which is exactly the stale code the hand-off exists to step around.
+OWN_LIB=""
+if [ -n "${WA_RELEASE_INSTALL_HANDOFF:-}" ]; then
+  OWN_LIB="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)/lib/node-binaries.sh"
+fi
+for candidate in "$OWN_LIB" "$INSTALL/scripts/lib/node-binaries.sh" "${WA_RELEASE_LIB:-}"; do
   [ -n "$candidate" ] && [ -f "$candidate" ] && { LIB="$candidate"; break; }
 done
 [ -n "$LIB" ] || fail "node_binaries_lib_missing: no scripts/lib/node-binaries.sh under $INSTALL, so a published release cannot be fetched or verified (deploy this commit there once, or set WA_RELEASE_LIB)"
@@ -97,6 +107,73 @@ SHORT="${COMMIT:0:12}"
 # THE BYTES' OWN COMMIT: this one when a release names it, the cover's when one was named. Everything below
 # reads the file the manifest pins for THAT commit, and the record is verified against it.
 SOURCE_COMMIT="$COMMIT"
+
+# ---- PREFLIGHT: THE RELEASE'S OWN INSTALLER, THEN THE ROW THIS HOST INSTALLS (13/12) --------------------------
+# MEASURED 13/12 on nextcloud (aarch64, glibc 2.31, wa 0.1.1): `wa update nextcloud` ran the installer the node's
+# last install had left (from 21/11); its detection asked for aarch64-unknown-linux-gnu, releases have published only
+# static -musl since 04/12 (aa4c7c2a5), and the install refused node_target_unpublished. A fix to installer logic
+# could never reach that node, because the installer that needed the fix was the one blocking its delivery.
+#
+# So nothing below depends on THIS file's logic until the target release has been asked for its own installer.
+# Only the triple-free half of a release is read here (its manifest and its signed SHA256SUMS); when the sums list
+# release-installer-<sha12>.tar, that kit is fetched, checked against the signed sums, and the install is handed to
+# it with the same arguments (exec: one process, one exit code). The hand-off happens once - the kit's installer
+# runs with WA_RELEASE_INSTALL_HANDOFF set - and the trust root stays THIS node's keys (WA_RELEASE_ROOT), never
+# anything the kit carries. A release cut before kits existed is installed by this installer, as before.
+TAG="node-$SHORT"
+PRE="$CACHE/.preflight.$$"
+rm -rf "$PRE" 2>/dev/null
+mkdir -p "$PRE" 2>/dev/null || PRE=""
+if [ -n "$PRE" ] && [ -z "${WA_RELEASE_INSTALL_HANDOFF:-}" ] && [ "${WA_RELEASE_INSTALL_OWN:-0}" != 1 ]; then
+  KIT="release-installer-$SHORT.tar"
+  if SIG_OUT="$(wa_node_verify_signature "$REPO" "$TAG" "$PRE" 2>&1)"; then
+    KIT_SHA="$(awk -v a="$KIT" '$2 == a || $2 == "*" a {print $1; exit}' "$PRE/SHA256SUMS" 2>/dev/null)"
+    if [ -z "$KIT_SHA" ]; then
+      say "$TAG carries no installer of its own ($KIT is not in its signed SHA256SUMS - a release cut before 13/12), so this node's installer runs it"
+    else
+      KIT_OUT="$(wa_node_fetch_asset "$REPO" "$TAG" "$KIT" "$PRE" "${WA_NODE_BINARIES_URL:-}" 2>&1)" \
+        || { rm -rf "$PRE"; fail "release_installer_unavailable: $TAG lists $KIT in its signed SHA256SUMS and it could not be fetched ($KIT_OUT); nothing was installed"; }
+      KIT_GOT="$(wa_node_sha256 "$PRE/$KIT" 2>/dev/null)"
+      [ "$KIT_GOT" = "$KIT_SHA" ] \
+        || { rm -rf "$PRE"; fail "release_installer_mismatch: $KIT is ${KIT_GOT:-unreadable}, the signed SHA256SUMS of $TAG pins $KIT_SHA; it was not run and nothing was installed"; }
+      # Only the installer's own files, by relative name: no absolute path, no .., nothing beside scripts/.
+      KIT_BAD="$(tar -tf "$PRE/$KIT" 2>/dev/null | grep -vE '^scripts/(release-install\.sh|lib/[A-Za-z0-9_.-]+\.sh)$' | head -1)"
+      if [ -n "$KIT_BAD" ] || ! tar -tf "$PRE/$KIT" 2>/dev/null | grep -qx 'scripts/release-install.sh'; then
+        rm -rf "$PRE"
+        fail "release_installer_malformed: $KIT carries ${KIT_BAD:-no scripts/release-install.sh}; it was not run and nothing was installed"
+      fi
+      KDIR="$CACHE/$SHORT/installer"
+      rm -rf "$KDIR" && mkdir -p "$KDIR" && tar -xf "$PRE/$KIT" -C "$KDIR" \
+        || { rm -rf "$PRE"; fail "release_installer_unpack_failed: $KIT could not be unpacked into $KDIR; nothing was installed"; }
+      rm -rf "$PRE"
+      KEYS_ROOT="$(wa_release_root 2>/dev/null || true)"
+      say "handing this install to $TAG's own installer ($KIT, sha256 $KIT_SHA, verified against the release's signed SHA256SUMS): $KDIR/scripts/release-install.sh"
+      exec env WA_RELEASE_INSTALL_HANDOFF="$KDIR" WA_INSTALL_DIR="$INSTALL" ${KEYS_ROOT:+WA_RELEASE_ROOT="$KEYS_ROOT"} \
+        bash "$KDIR/scripts/release-install.sh" "${ORIGINAL_ARGS[@]}"
+    fi
+  fi
+  # A release that cannot be verified here is not refused HERE: the download below fetches and verifies the same
+  # release and refuses it by its own name (or takes the cover path when no release names this commit).
+fi
+# THE ROW: the host's own when published, else its architecture's static -musl row; another architecture is refused
+# by name (wa_node_triple_for_release). Read from the manifest alone; the download below still verifies every pin,
+# the signature and the ELF machine of the row chosen here.
+if [ -n "$PRE" ] && command -v wa_node_triple_for_release >/dev/null 2>&1 \
+   && wa_node_fetch_asset "$REPO" "$TAG" "node-$SHORT.manifest" "$PRE" "${WA_NODE_BINARIES_URL:-}" >/dev/null 2>&1; then
+  PUBLISHED="$(wa_node_manifest_triples "$PRE/node-$SHORT.manifest")"
+  if [ -n "$PUBLISHED" ]; then
+    # shellcheck disable=SC2086
+    if CHOSEN="$(wa_node_triple_for_release "$TRIPLE" $PUBLISHED 2>"$PRE/row.why")"; then
+      [ "$CHOSEN" = "$TRIPLE" ] || say "$(cat "$PRE/row.why" 2>/dev/null)"
+      TRIPLE="$CHOSEN"
+    else
+      WHY="$(cat "$PRE/row.why" 2>/dev/null)"
+      rm -rf "$PRE"
+      fail "release_arch_unpublished: $TAG cannot be installed on this host - ${WHY:-no row for $TRIPLE}; nothing was installed"
+    fi
+  fi
+fi
+[ -z "$PRE" ] || rm -rf "$PRE"
 
 say "fetching node-$SHORT for $TRIPLE into $CACHE (manifest, signature and every pin verified)"
 DIR=""

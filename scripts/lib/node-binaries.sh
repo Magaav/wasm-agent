@@ -453,6 +453,85 @@ wa_node_target_triple() {
   printf '%s-unknown-linux-%s\n' "$arch" "$libc"
 }
 
+# <host triple> <published triple>... -> the row of a release this host installs, on stdout.
+#
+# A -gnu HOST IS SERVED BY ITS ARCH'S STATIC -musl ROW (13/12). Measured on nextcloud (aarch64, glibc 2.31): an
+# installer whose detection still read the C library asked for aarch64-unknown-linux-gnu, every release since the
+# switch to one static musl build per architecture (aa4c7c2a5, 04/12) publishes only -musl, and the install refused
+# node_target_unpublished for a binary this host runs perfectly well - a static musl binary needs no libc of the
+# host's. So: the host's own row when it is published; else the same architecture's -musl row; else 3 with the
+# refusal on stderr naming the architecture and what the release does publish. Another ARCHITECTURE is never a
+# substitute (an x86_64 host is not served by an aarch64 row), and nothing is guessed when the list is empty.
+wa_node_triple_for_release() {
+  local host="${1:-}" arch rest musl one published=""
+  shift 2>/dev/null || true
+  for one in "$@"; do published="$published${published:+ }$one"; done
+  [ -n "$host" ] || { printf 'node_target_unknown: no target triple for this host\n' >&2; return 3; }
+  for one in "$@"; do [ "$one" = "$host" ] && { printf '%s\n' "$host"; return 0; }; done
+  arch="${host%%-*}"
+  rest="${host#*-}"
+  case "$rest" in
+    unknown-linux-gnu*)
+      musl="$arch-unknown-linux-musl"
+      for one in "$@"; do
+        if [ "$one" = "$musl" ]; then
+          printf 'node_target_musl_instead: %s is not published; installing %s (static musl, runs on any Linux libc)\n' "$host" "$musl" >&2
+          printf '%s\n' "$musl"
+          return 0
+        fi
+      done ;;
+  esac
+  printf 'node_arch_unpublished: this host is %s (%s) and the release publishes no row for that architecture (it publishes: %s)\n' \
+    "$arch" "$host" "${published:-nothing}" >&2
+  return 3
+}
+
+# <manifest> -> the target triples a node manifest pins, space-separated (the rows, not the key=value lines).
+wa_node_manifest_triples() {
+  awk '!/=/ && NF >= 5 && $1 !~ /^#/ {printf "%s%s", (n++ ? " " : ""), $1} END {if (n) printf "\n"}' "$1" 2>/dev/null
+}
+
+# ---- THE INSTALLER BELONGS TO THE RELEASE (13/12) -------------------------------------------------------------
+# A release-installed node used to run whatever scripts/release-install.sh (and the lib beside it) its LAST install
+# left - so a fix to installer logic could never reach a node whose old installer blocked the very update that would
+# deliver it (nextcloud, measured 13/12: an installer from 21/11 asked for a -gnu row no release publishes any more).
+# Every node release now carries its own installer kit, release-installer-<sha12>.tar, listed in the release's
+# SIGNED SHA256SUMS. scripts/release-install.sh fetches it before anything that depends on its own logic (the row it
+# would pick, the files it would stage), verifies it against those signed sums, and hands the install to it.
+# The kit is the commit's own files, never this host's working copy, packed so the same commit is the same bytes
+# (a re-run of the publisher must not invalidate a signature over the sums).
+WA_NODE_INSTALLER_FILES="scripts/release-install.sh scripts/lib/node-binaries.sh scripts/lib/release-signing.sh scripts/lib/download-asset.sh scripts/lib/lua-tree.sh scripts/lib/service-target.sh"
+
+# <sha12 | 40-hex> -> the kit's asset name.
+wa_node_installer_asset() {
+  local short
+  short="$(wa_node_short_sha "${1:-}")" || return 2
+  printf 'release-installer-%s.tar\n' "$short"
+}
+
+# <source root> <out file> -> a reproducible tar of WA_NODE_INSTALLER_FILES under <source root>: fixed order, epoch
+# mtime, root owner, normalised modes. 2 when a file is missing (a kit without its lib is not an installer).
+wa_node_installer_pack() {
+  local src="$1" out="$2" f
+  for f in $WA_NODE_INSTALLER_FILES; do
+    [ -f "$src/$f" ] || { printf 'installer_file_missing: %s\n' "$src/$f" >&2; return 2; }
+  done
+  # shellcheck disable=SC2086
+  tar --format=ustar --mtime=@0 --owner=0 --group=0 --numeric-owner --mode='a+rX,u+w,go-w' \
+    -cf "$out" -C "$src" $WA_NODE_INSTALLER_FILES
+}
+
+# <tar> -> 0 when every member is one of WA_NODE_INSTALLER_FILES (no absolute path, no .., nothing else).
+wa_node_installer_members_ok() {
+  local entry list
+  list="$(tar -tf "$1" 2>/dev/null)" || return 1
+  [ -n "$list" ] || return 1
+  while IFS= read -r entry; do
+    case " $WA_NODE_INSTALLER_FILES " in *" $entry "*) ;; *) printf 'installer_member_unexpected: %s\n' "$entry" >&2; return 1 ;; esac
+  done <<< "$list"
+  return 0
+}
+
 # <40-hex commit> -> `node-<first 12>`; 2 when it is not a full commit id. The full id is what the
 # manifest is checked against, so a tag that collides on 12 hex cannot install another commit's bytes.
 wa_node_release_tag() {

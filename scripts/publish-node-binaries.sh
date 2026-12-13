@@ -476,6 +476,23 @@ mkdir -p "$OUT" || fail "bundle_unwritable: $OUT"
 # assets and in its signed SHA256SUMS (see asset_list).
 cp "$ROOT/assets/fonts/waIcons-Regular.ttf" "$OUT/waIcons-Regular.ttf" \
   || fail "font_missing: $ROOT/assets/fonts/waIcons-Regular.ttf" 2
+# THE RELEASE CARRIES ITS OWN INSTALLER (13/12). A tree-less node runs scripts/release-install.sh to install a release,
+# and it used to run the copy its LAST install left - so an installer fix could never reach a node whose old
+# installer refused the update that carried the fix (nextcloud: a 21/11 installer asked for a -gnu row that no release
+# publishes since 04/12). The kit is THIS COMMIT's installer files (git archive of $COMMIT, never the working copy),
+# packed reproducibly (wa_node_installer_pack) so a re-run writes the same bytes and a signature over the sums stays
+# true; it is listed in the signed SHA256SUMS below, and release-install.sh hands the install to it.
+KIT_ASSET="$(wa_node_installer_asset "$COMMIT")" || fail "installer_kit_name: no asset name for $COMMIT" 2
+KIT_SRC="$(mktemp -d "${TMPDIR:-/tmp}/wa-installer-kit.XXXXXX")" || fail "installer_kit_unwritable: no scratch directory for the installer kit" 2
+# shellcheck disable=SC2086
+if git -C "$ROOT" archive --format=tar "$COMMIT" -- $WA_NODE_INSTALLER_FILES 2>"$KIT_SRC.err" | tar -x -C "$KIT_SRC" 2>>"$KIT_SRC.err" \
+   && wa_node_installer_pack "$KIT_SRC" "$OUT/.$KIT_ASSET.$$" 2>>"$KIT_SRC.err" \
+   && mv -f "$OUT/.$KIT_ASSET.$$" "$OUT/$KIT_ASSET"; then
+  say "installer kit: $OUT/$KIT_ASSET (the installer files of ${COMMIT:0:12}, handed every install of this release)"
+else
+  fail "installer_kit_failed: the installer files of $COMMIT ($WA_NODE_INSTALLER_FILES) could not be packed into $KIT_ASSET: $(tr '\n' ' ' < "$KIT_SRC.err" 2>/dev/null)- a release without its own installer is installed by whatever installer a node last received, the defect this kit exists to end" 2
+fi
+rm -rf "$KIT_SRC" "$KIT_SRC.err" "$OUT/.$KIT_ASSET.$$" 2>/dev/null
 
 # ---- the artifact set, from a build here or from --from --------------------------------------------
 emit_manifest() { # <out dir> -> manifest path, after every member is checked
@@ -845,7 +862,7 @@ say "pins: $OUT/node-$SHORT.manifest"
 # release's SHA256SUMS - the list the vault's release-signing key signs - so `/icons` can print a curl of a
 # SIGNED asset (lua/core/icons.lua M.fetch_line names the URL). NOT in asset_list(): that list is the
 # manifest's binary set, which a set built on another host is verified against, and a font is not a binary.
-assets="$(asset_list) node-$SHORT.manifest waIcons-Regular.ttf"
+assets="$(asset_list) node-$SHORT.manifest waIcons-Regular.ttf $KIT_ASSET"
 # SHA256SUMS for the node release, built from the bytes about to be uploaded: the manifest is the pin a
 # deploy verifies (source_commit + sha256/size per triple), and this is the same set in the flat form every
 # other release of this project publishes, so a mirror, an audit or a human with `sha256sum -c` needs no
