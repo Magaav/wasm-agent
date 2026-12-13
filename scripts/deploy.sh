@@ -3099,7 +3099,7 @@ if [ -d "$ROOT/jobs" ] && [ -d "$ROOT/scripts" ]; then
   # unrelated fix recorded `ok=false` (2026-11-11). Only the two globs this block ships are pruned, and a file
   # is removed only when the tree does not have it, so nothing this deploy means to install can be deleted.
   # ...and the same rule for EVERY shipped family, not only the two globs above: a `scripts/lib/*` import, a
-  # wave script, a subagent-return script or a job definition whose tree file is gone is exactly as stale as
+  # wave script, a hook script or a job definition whose tree file is gone is exactly as stale as
   # `whatsapp-reply.mjs` was. Moved to <install>/scripts/.retired/<utc>/, never deleted, so the old bytes stay
   # recoverable (scripts/lib/retire-unshipped.sh owns the list and the proof).
   if command -v retire_unshipped >/dev/null 2>&1; then
@@ -3118,17 +3118,17 @@ if [ -d "$ROOT/jobs" ] && [ -d "$ROOT/scripts" ]; then
     done
   done
   INSTALL_MIXED="$(cygpath -m "$INSTALL_DIR" 2>/dev/null || printf '%s' "$INSTALL_DIR")"
-  # The `onSubagentReturn` hook's own scripts, shipped beside the job that names them and before that job
+  # The event hooks' own scripts (sentinel-return, on-stale), shipped beside the job that names them and before that job
   # is put: a definition installed ahead of its script is a job that fails on the machine it was installed
   # on. They import only Node builtins, so there is no `./lib/...` closure to derive here - unlike the
   # WhatsApp pipeline above, whose modules are found from the imports it writes.
-  for source in "$ROOT"/scripts/subagent-return-* "$ROOT"/scripts/sentinel-return-* "$ROOT"/scripts/on-stale.sh "$ROOT"/scripts/deploy-shipped.json; do
+  for source in "$ROOT"/scripts/sentinel-return-* "$ROOT"/scripts/on-stale.sh "$ROOT"/scripts/deploy-shipped.json; do
     [ -f "$source" ] || continue
     cp -f "$source" "$INSTALL_DIR/scripts/" \
       || fail "node installed, but could not ship $(basename "$source")"
     PIPELINE=$((PIPELINE + 1))
   done
-  for source in "$ROOT"/jobs/whatsapp-*.json "$ROOT"/jobs/on-subagent-return.json "$ROOT"/jobs/subagent-return-observe.json "$ROOT"/jobs/on-sentinel-return.json "$ROOT"/jobs/sentinel-return-observe.json "$ROOT"/jobs/on-stale.json "$ROOT"/jobs/disk-reclaim.json "$ROOT"/jobs/disk-reclaim-live.json; do
+  for source in "$ROOT"/jobs/whatsapp-*.json "$ROOT"/jobs/on-sentinel-return.json "$ROOT"/jobs/sentinel-return-observe.json "$ROOT"/jobs/on-stale.json "$ROOT"/jobs/disk-reclaim.json "$ROOT"/jobs/disk-reclaim-live.json; do
     [ -f "$source" ] || continue
     JOB_NAME="$(basename "$source" .json)"
     # The job files name their script as PREPARED_BY_INSTALL/... so one file works from a checkout and from

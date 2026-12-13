@@ -25,7 +25,6 @@ scripts, the rows and the docs are all callers.
 | `lua/core/agent_control.lua` and its `agent_control` rows | `record_control` for forks | `server.lua:701` (`children_of`), `subagents.lua:1863`, the `/subagents` tree | LIVE, and not a copy of child state: it reads the session row and the ledger, and adds only the fork link. |
 | `child_completions` (the outbox, `lua/core/completions.lua`) | `M.watch` from six admission paths (`subagents.lua:1143,1331,1349,1459`, `orchestrator.lua:114,397`) | `M.tick` (the node tick), `wa_completion_run` (the queued wake), `M.status` (every receipt carries it) | LIVE: it is the delivery state machine on top of the one claim, not a second copy of the settlement. Step 5's session row holds the lifecycle; this holds "has the parent been told". |
 | the per-session child SLOT (`subagents.M.slot_guard` / `slot_release`) | the admission (`M.start`) | the same admission, and `tool_policy`'s per-session limit | LIVE: the slot is a count in memory, not a table of child state. |
-| `onSubagentReturn` (the sentinel job, `scripts/subagent-return-hook.mjs`, `jobs/*.json`, the `completion-wake-superseded` marker in `rust/wa-sentinel/src/jobs.rs`) | the sentinel writes the marker for an ENABLED job | the outbox reads the marker and supersedes its own notice (`completions.lua:461`) | NOT DEAD, and NOT DELETED - see 3. |
 | the 16-action `subagent` tool beside `spawn(prompt, locks)` (`lua/core/tools.lua:506,526`) | - | the model, the `/subagents` route, the CLI | KEPT: the GOAL retires it **after its one-release window**, not in this step. |
 | `route_task` / `M.record_route` / `M.routing` | `tools.lua:2022` | `/orchestration` reads it back (`M.control`), plus one telemetry event | KEPT: step 2's decision - the route is recorded as TELEMETRY for one release and gates nothing. |
 | `M.route()` (returns nil) | - | `scripts/test-orchestration-mode.lua` (five texts) | KEPT: compatibility for old internal callers, still exercised by the mode row. |
@@ -36,31 +35,29 @@ scripts, the rows and the docs are all callers.
 | the Rust `record.json` runtime (pause/continuation prompt, the in-memory task cache) | `rust/wa-capabilities/src/subagents.rs` | the resume path, `docs/CHILD-TURN-PATH.md` | LIVE: the continuation prompt a pause writes is what a resumed child runs, and the runtime tests pin it. Step 5b named it as "what still depends"; this step measured it and left it. |
 | the door's own surface (`spawn`, `start`, `control`, `status`, `await`, `result`, `list`, `lookup_session`, `events`, `profiles`, `capacity`, `cancel`, `resume`, `message`, `steer`, `runtime`, `self_state`, the row reads/writes, `narrow`/`preset`/`holds`/`locked`/`settlement`/`slot_guard`/`locked`/`record_tick`/`orchestrator_tick`) | `lua/core/subagent.lua` | `subagent().runtime` x3, `self_state` x1, `row`/`result_of`/`renew_lease`/`claim_delivery` x1 each, `dofile(...).control` x3 (measured with `grep -rhoE "subagent\\(\\)\\.[a-z_]+" lua/`), plus the rows and the runtime's three globals | KEPT: it is ONE entry point with named verbs, and the gate row `scripts/test-subagent-single-module.lua` pins the surface by name. The verbs are the API of the capability; "no call site outside the module uses this one yet" is not the same as "nothing may". |
 
-## 3. The duplicate completion paths: measured, not removed
+## 3. REMOVED: the duplicate completion paths - the outbox is the one owner
 
-The GOAL names `outbox wake vs onSubagentReturn hook` as a duplicate pair to retire. Measured on this node
-(2026-12-11) before deciding:
+The GOAL names `outbox wake vs onSubagentReturn hook` as a duplicate pair to retire. This section was PENDING on
+the operator's choice between "the outbox notice" and "the hook's deploy instruction".
 
-| path | does it deliver here? | evidence |
-|---|---|---|
-| the outbox notice (`lua/core/completions.lua`, `claim_delivery(...,'notice')` then `wa_completion_run`) | YES | `scripts/test-settlement-once.lua`: one settled row, one `completions.tick` -> exactly one `host.enqueue_completion`, and three more ticks enqueue nothing; `scripts/test-completion-wake.cjs` drives the same path end to end |
-| the `onSubagentReturn` hook (sentinel job -> `subagent-return-hook.mjs --observe/--compose` -> a wake) | NO, on this installation | `sqlite3 ~/.wasm-agent/sentinel/jobs.db`: `onSubagentReturn` and `subagent-return-observe` are installed with `enabled=0`, `deliveries` holds ZERO rows for either id (`select count(*) ... where job_id like '%ubagent%'` -> 0), and `<config>/sentinel/completion-wake-superseded` does not exist - so `completions.lua:461` never supersedes the notice here |
+**Operator decision (Victor, 13/12/2026): merge into the outbox.** The completion outbox is the ONE owner of
+"tell the parent a child settled", and it absorbed the hook's deterministic deploy verdict.
 
-What that measurement says, and why neither path was deleted in this step:
+Measured before deleting (13/12 09:2x): the hook jobs were `enabled=0` on avell and openclaw, and no
+`completion-wake-superseded` marker existed on avell, openclaw or nextcloud - so the outbox was already the only
+delivering path everywhere measured, and deleting the hook changed no live delivery.
 
-* the outbox notice is the path a stock node actually uses, so removing it would not be silent - it would
-  remove the only settlement the parent ever hears;
-* the hook is not dead code either: it is a WORKING path that this installation has switched off, and it is
-  the only one that carries the deploy instruction (`verdict: deploy required / no install impact / cannot be
-  computed`) that its `--compose` half writes. Deleting it deletes a feature, not a zombie;
-* the two are mutually exclusive by an installation fact (the marker), which is why the pair LOOKS like a
-  duplicate: with the job enabled the outbox supersedes its notice; with it disabled the outbox is the
-  delivery. The mechanism is pinned on both sides (`scripts/test-completion-wake.cjs` for the marker,
-  `scripts/test-subagent-return-hook.cjs` for the hook).
+| what | verdict, and what replaced it |
+|---|---|
+| the `onSubagentReturn` job (`jobs/on-subagent-return.json`) and its source `jobs/subagent-return-observe.json` | REMOVED. `scripts/deploy.sh` no longer installs them; a node that has them in its job store keeps a disabled definition whose scripts the next deploy retires (`scripts/lib/retire-unshipped.sh` still lists `subagent-return-*`). |
+| `scripts/subagent-return-hook.mjs`, `scripts/subagent-return-observe.sh`, `scripts/subagent-return-prepare.sh` | REMOVED. The verdict rule moved to `lua/core/deploy_verdict.lua`, run once at settlement by `settle` in `lua/core/completions.lua`, stored in the packet (`packet.deploy`) and printed in the `[Child completion notice]`: `deploy required` (shipped paths named) / `no install impact` (beside its measurement) / `cannot be computed` (with the reason). `scripts/check-deploy-shipped.mjs` carries its own copy of the predicate it checks the manifest with. |
+| the `completion-wake-superseded` marker (`sync_completion_wake_marker` in `rust/wa-sentinel/src/jobs.rs`, called from the tick and from `job enable`/`job disable`) and the `"supersedes"` declaration it read | REMOVED. `supersedes` had no other reader. |
+| the marker read and the `superseded` branch in `wa_completion_run` (`completions.lua`, was ~line 461) | REMOVED. A stale marker file is read by nothing; `scripts/test-completion-wake.cjs` writes one and still counts exactly one notice. |
+| `scripts/test-subagent-return-hook.cjs` (`run_proof_fixture subagentReturn` in `scripts/test.sh`, `proof-verdict.cjs`) | REMOVED. Its three "must not lie" rules are ported to the outbox path in `scripts/test-settlement-once.lua` section 5: an unreadable or malformed shipped manifest, no merge base with `origin/main`, and unmeasurable uncommitted state are each `cannot be computed`; uncommitted shipped changes count; every case is one settle -> exactly one delivery. |
+| the `subagent.return` row of the hook inventory (`lua/core/hook_events.lua`) | REMOVED; the `child_completion` row names the verdict. |
 
-So: **PENDING, with the decision named** - retire one of the two only together with the operator's choice
-between "the outbox notice" and "the hook's deploy instruction". The step-8 proof of what is not duplicated
-is `scripts/test-settlement-once.lua` (14 checks): one settlement, one delivery, one copy of the fact.
+What was not done here: installed job stores still hold the two disabled definitions until an operator removes
+them (`wa-sentinel job forget <id>`); nothing reads or delivers them.
 
 ## 4. How the listing is kept honest
 
@@ -104,5 +101,5 @@ throwaway git tree where a changed row is deleted does not refuse, an existing r
 refuses, and a name in no base still refuses.
 
 No operator's choice was involved: the pair proved nothing, nothing ran it, and what it asserted is held by
-the two rows named above. The completion-path duplicate in section 3 is the one that still needs the
-operator's decision, and it is untouched.
+the two rows named above. The completion-path duplicate in section 3 needed the operator's decision;
+it was taken on 13/12/2026 (merge into the outbox) and section 3 records the removal.

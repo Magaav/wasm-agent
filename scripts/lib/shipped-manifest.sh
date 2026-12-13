@@ -97,7 +97,7 @@ wa_shipped_walk() { # <dir> <prefix-to-strip>
 }
 
 # <parts-tree> <node-bin> -> the declared part files, `<rel>\t<scope>` per line, from scripts/deploy-shipped.json
-# (scripts/lib/shipped-set.mjs expands it), so this list and the predicate the subagent-return hook reads cannot
+# (scripts/lib/shipped-set.mjs expands it), so this list and the deploy verdict's predicate (lua/core/deploy_verdict.lua) cannot
 # disagree. Exit 3 when the tree carries no declaration: that is what a release directory without parts looks like.
 wa_shipped_declared() { # <parts-tree> <node-bin>
   local parts="${1:?parts tree}" nodebin="${2:-node}"

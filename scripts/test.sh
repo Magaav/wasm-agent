@@ -3270,9 +3270,6 @@ done
 # the wake that must never be replayed. Model-free: the scheduler seam is counted, not driven.
 WA_SCRIPT="scripts/test-completion-packet.lua" "$BIN" --db "$DB.completion-packet"
 run_proof_fixture jobs 36 node scripts/test-job-subagents.cjs
-# The `onSubagentReturn` hook: every settled child, in every state, woken with a deterministically
-# measured deploy verdict and its operating instruction. A real sentinel, real git checkouts, no model.
-run_proof_fixture subagentReturn 206 node scripts/test-subagent-return-hook.cjs
 # The shipped-set check (scripts/check-deploy-shipped.mjs) runs in scripts/fast.sh (row deploy-shipped), before
 # any prove: one place, and a branch that adds a scripts/lib file meets it there.
 node scripts/test-sentinel-quarantine.mjs || exit 1

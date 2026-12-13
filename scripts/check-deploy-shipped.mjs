@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// The shipped set is declared once (scripts/deploy-shipped.json) and read by the hook's predicate. This
+// The shipped set is declared once (scripts/deploy-shipped.json) and read by the deploy-verdict predicate. This
 // check is what keeps that declaration from drifting away from the installers, and it exists because the
 // first version of the predicate *was* a hand-written list beside the installer: it missed `jobs/**`
 // (which scripts/deploy.sh installs into the sentinel's job store) and `scripts/upgrade.sh` (which
 // installs itself), so a child that changed what the node runs was reported as having no install impact.
-// A missing class is exactly the failure this hook exists to prevent, and a list nobody re-derives is how
+// A missing class is exactly the failure that verdict exists to prevent, and a list nobody re-derives is how
 // it happens.
 //
 // The first version of THIS check then derived less than it claimed, which is the same failure one level
@@ -21,7 +21,8 @@
 //      instantiated synthetically, and an exact path that neither exists nor is built by that same
 //      installer is a failure naming the path - never a silent skip;
 //   4. runs scripts/ship-wave.mjs and checks every file it writes;
-//   5. asserts the predicate (imported from scripts/subagent-return-hook.mjs, not re-implemented) says
+//   5. asserts the predicate (below: the same rule lua/core/deploy_verdict.lua's `ships` applies at every child
+//      settlement - scripts/test-settlement-once.lua pins that one against this same manifest) says
 //      "shipped" for every derived rule and "not shipped" for a control set - so it fails both when a
 //      copied path is missing and when the predicate has become "everything";
 //   6. asserts every file the installers copy beside the binary is a declared PART (scripts/lib/shipped-set.mjs
@@ -38,9 +39,45 @@ import os from 'node:os';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {loadShipped, shipsToDeploy} from './subagent-return-hook.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+
+// THE DEPLOY RULE (moved here from the retired scripts/subagent-return-hook.mjs, 13/12/2026; the node applies
+// the same rule in lua/core/deploy_verdict.lua). The manifest, or an explicit error: "could not read the rule"
+// must never read as "nothing is shipped".
+function loadShipped(file = path.join(here, 'deploy-shipped.json')) {
+  try {
+    const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (manifest.schema !== 1 || !Array.isArray(manifest.directories) || !Array.isArray(manifest.files) || !Array.isArray(manifest.globs)) {
+      return {error: `shipped_manifest_malformed: ${file}`};
+    }
+    return {manifest, file};
+  } catch (error) {
+    return {error: `shipped_manifest_unreadable: ${file}: ${String(error.message || error)}`};
+  }
+}
+function normalizeShipped(candidate) {
+  return String(candidate || '').replace(/\\/g, '/').replace(/^\.\//, '');
+}
+/// A glob is the deploy's own shape: one trailing `*` standing for a file name inside one directory, so
+/// `scripts/lib/*` does not cover `scripts/lib/nested/x`, matching the installer.
+function matchesShippedGlob(file, glob) {
+  const pattern = normalizeShipped(glob);
+  if (!pattern.includes('*')) return file === pattern;
+  const [head, tail] = pattern.split('*');
+  if (tail !== '') return false;
+  if (!file.startsWith(head)) return false;
+  const rest = file.slice(head.length);
+  return rest !== '' && !rest.includes('/');
+}
+function shipsToDeploy(candidate, manifest) {
+  const file = normalizeShipped(candidate);
+  if (file === '' || !manifest) return false;
+  if ((manifest.directories || []).some((directory) => file.startsWith(normalizeShipped(directory)))) return true;
+  if ((manifest.files || []).some((entry) => file === normalizeShipped(entry))) return true;
+  if ((manifest.wave_closure_files || []).some((entry) => file === normalizeShipped(entry))) return true;
+  return (manifest.globs || []).some((glob) => matchesShippedGlob(file, glob));
+}
 const root = path.resolve(here, '..');
 let checked = 0;
 const notes = [];
@@ -622,7 +659,7 @@ function main() {
   // The other direction: a predicate that answers "shipped" for everything is as useless as one that
   // answers it for nothing.
   for (const control of ['docs/JOBS.md', 'tests/fixture.cjs', 'review/notes.md', 'scripts/delivery-record.mjs',
-    'scripts/test-subagent-return-hook.cjs', 'scripts/ship-wave.mjs', 'scripts/lib/nested/probe.cjs', 'README.md']) {
+    'scripts/test-completion-wake.cjs', 'scripts/ship-wave.mjs', 'scripts/lib/nested/probe.cjs', 'README.md']) {
     check(!shipsToDeploy(control, manifest), `the predicate does not claim ${control}`);
   }
 
