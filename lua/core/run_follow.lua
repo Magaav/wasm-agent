@@ -30,6 +30,11 @@ M.PAGE = 200
 -- At most this many pages per step: a run that wrote thousands of events while the console was busy is drawn over
 -- a few steps, never in one blocking burst that freezes the input box.
 M.PAGES_PER_STEP = 10
+-- A followed run that wrote NOTHING for this long is let go: the journal keeps a run `running` until the node that ran
+-- it restarts (serve/journal.rs marks it `unknown` then), so a node that died mid-run would otherwise hold this console
+-- in follow mode - its ledger tail and its own wakes waiting - for as long as the node stays down. The run's end is
+-- announced as `stale`, and the ledger tail draws whatever reached the ledger.
+M.STALE_SECONDS = 600
 
 local function decode(raw)
   if type(raw) == "table" then return raw end
@@ -56,6 +61,7 @@ function M.new(session_id, opts)
   return setmetatable({
     session_id = tostring(session_id or ""),
     reader = opts.reader or host_reader(),
+    now = opts.now or function() return host.now() end,
     following = {},   -- run_id -> { after = seq }
     done = {},        -- run_id -> true: ended, or already over when first met
   }, Follower)
@@ -78,7 +84,7 @@ function Follower:step(draw, hooks)
       local follow = self.following[id]
       if not follow then
         if live(run.state) then
-          follow = {}
+          follow = { heard = self.now() }
           self.following[id] = follow
           if hooks.started then pcall(hooks.started, id) end
         else
@@ -99,6 +105,7 @@ function Follower:step(draw, hooks)
               local seq = tonumber(entry.seq) or 0
               if seq > follow.after then
                 follow.after = seq
+                follow.heard = self.now()
                 local event = decode(entry.payload)
                 if type(event) == "table" and draw then pcall(draw, event) end
               end
@@ -106,10 +113,11 @@ function Follower:step(draw, hooks)
             if #events < M.PAGE then drained = true; break end
           end
         end
-        if drained and not live(run.state) then
+        local quiet = self.now() - (follow.heard or self.now()) >= M.STALE_SECONDS
+        if (drained and not live(run.state)) or quiet then
           self.following[id] = nil
           self.done[id] = true
-          if hooks.ended then pcall(hooks.ended, id, run.state) end
+          if hooks.ended then pcall(hooks.ended, id, quiet and live(run.state) and "stale" or run.state) end
         else
           busy = true
         end

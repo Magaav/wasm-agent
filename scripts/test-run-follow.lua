@@ -76,6 +76,21 @@ journal.runs.s1[#journal.runs.s1 + 1] = { run_id = 8, state = "completed" }
 f:step(draw, hooks)
 eq(#drawn, 4, "an ended run met for the first time is not drawn")
 for _, session in ipairs(asked) do eq(session, "s1", "only this session's runs are asked for") end
+-- 6. A run the journal still calls running but that wrote nothing for STALE_SECONDS (a node that died mid-run) is let
+-- go, announced as stale, so the console's tail and wakes are not held for as long as the node stays down.
+local clock = 1000
+local quiet = follow.new("s3", { reader = reader, now = function() return clock end })
+journal.runs.s3 = { { run_id = 11, state = "running" } }
+add(11, "cp", "checkpoint")
+eq(quiet:step(draw, hooks), true, "a live run is followed")
+clock = clock + follow.STALE_SECONDS - 1
+eq(quiet:step(draw, hooks), true, "still followed just before the bound")
+clock = clock + 2
+eq(quiet:step(draw, hooks), false, "let go after STALE_SECONDS of silence")
+eq(ended[#ended], "11:stale", "announced as stale")
+add(11, "late")
+quiet:step(draw, hooks)
+eq(#drawn, 4, "and never drawn again")
 -- 5. An unreadable journal: nothing drawn, nothing live.
 local broken = follow.new("s1", { reader = { runs = function() return { error = "run_journal_missing" } end } })
 eq(broken:step(draw, hooks), false, "no journal, nothing live")
