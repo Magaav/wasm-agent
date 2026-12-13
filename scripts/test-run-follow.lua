@@ -1,0 +1,171 @@
+-- A CONSOLE DRAWS A TURN ITS SESSION RUNS ON THE NODE WHILE IT RUNS, ONCE, AND LOSES NO ROW (console-stream, end state 7).
+--
+-- lua/core/run_follow.lua follows the node's run journal for one session and hands each event to the view. The
+-- journal here is a reader this row owns (the real one is rust/wa-capabilities/src/run_journal_read.rs, with its own
+-- rows); the view is a recorder, except in 9, where the REAL cli_view `follow_checkpoint` draws from a scratch ledger.
+--   1. a live run is announced once, drawn from the last checkpoint the console has drawn on, in order, once;
+--   2. events written later are drawn on the next step, and the step says the run is still live (poll fast);
+--   3. the run's end is announced once, after its last event, and the follower goes quiet;
+--   4. a run already over when first met is never drawn (the ledger tail has it), and only this session is asked;
+--   5. a journal that cannot be read draws nothing and keeps nothing live;
+--   6. a run whose NODE IS GONE ends at once as `unknown`, and a console opened later never follows it; a quiet run
+--      of a live node is never cut by a clock (second reader 13/12, finding 1);
+--   7. a followed run that drops out of the journal's list ends as `unknown`, after what it wrote (finding 4);
+--   8. first sight starts after the last checkpoint the console has DRAWN, not the journal's newest (finding 2);
+--   9. a row another process wrote between two of the run's checkpoints is drawn, once, before the cursor moves past it
+--      (finding 2), and the run's own rows are not drawn a second time;
+--  10. the finished line says `? unknown` for an unknown end, and no check mark.
+if not host then error("this test runs under the node (WA_SCRIPT), not plain Lua") end
+local why_home = dofile("scripts/lib/scratch-home.lua").guard("test-run-follow.lua")
+if why_home then print("REFUSED " .. why_home); os.exit(2) end
+local follow = dofile("lua/core/run_follow.lua")
+
+local checks = 0
+local function eq(actual, expected, label)
+  checks = checks + 1
+  if actual ~= expected then error(label .. ": expected " .. tostring(expected) .. ", got " .. tostring(actual), 2) end
+end
+
+local journal = { runs = {}, events = {}, node = "alive", session_of = {} }
+local asked = {}
+local reader = {
+  runs = function(session) asked[#asked + 1] = session; return { runs = journal.runs[session] or {}, node = journal.node } end,
+  events = function(session, run_id, after, limit, drawn)
+    if journal.session_of[run_id] and journal.session_of[run_id] ~= session then return { error = "run_journal_not_this_session" } end
+    local all = journal.events[run_id] or {}
+    local start
+    if drawn ~= nil then
+      start = 0
+      for _, e in ipairs(all) do
+        if e.ledger and e.ledger <= drawn then start = e.seq end
+      end
+      after = start
+    end
+    local out = {}
+    for _, e in ipairs(all) do
+      if e.seq > after and #out < limit then out[#out + 1] = e end
+    end
+    return { events = out, start_seq = start }
+  end,
+}
+-- `ledger` makes the event a checkpoint naming that ledger seq.
+local function add(run_id, text, ledger)
+  journal.events[run_id] = journal.events[run_id] or {}
+  local list = journal.events[run_id]
+  local payload = ledger and string.format('{"type":"checkpoint","seq":%d}', ledger)
+    or string.format('{"type":"delta","text":"%s"}', text)
+  list[#list + 1] = { seq = #list + 1, payload = payload, ledger = ledger }
+end
+
+local drawn, started, ended = {}, {}, {}
+local function draw(event) if event.type ~= "checkpoint" then drawn[#drawn + 1] = event.text end end
+local hooks = {
+  started = function(id) started[#started + 1] = id end,
+  ended = function(id, state) ended[#ended + 1] = id .. ":" .. state end,
+}
+local function seen() return table.concat(drawn, ",") end
+
+-- 1. A run of s1 already past one checkpoint the console has drawn (ledger row 4).
+add(7, "before"); add(7, nil, 4); add(7, "one"); add(7, "two")
+journal.runs.s1 = { { run_id = 7, state = "running" } }
+journal.runs.s2 = { { run_id = 9, state = "running" } }
+add(9, "another session")
+local f = follow.new("s1", { reader = reader, drawn = function() return 4 end })
+eq(f:step(draw, hooks), true, "a live run keeps the follower fast")
+eq(#started, 1, "announced once")
+eq(seen(), "one,two", "from the drawn checkpoint on, in order")
+-- 2. Nothing new: nothing drawn again; something new: drawn on the next step.
+f:step(draw, hooks)
+eq(seen(), "one,two", "each event once across steps")
+add(7, "three")
+f:step(draw, hooks)
+eq(seen(), "one,two,three", "a later event on the next step")
+eq(#started, 1, "still announced once")
+-- 3. The run ends after one more event: drawn, then the end, once.
+add(7, "last")
+journal.runs.s1[1].state = "completed"
+eq(f:step(draw, hooks), false, "an ended run lets the follower slow down")
+eq(seen(), "one,two,three,last", "the last event before the end")
+eq(table.concat(ended, ","), "7:completed", "the end announced once")
+f:step(draw, hooks)
+eq(#ended, 1, "and never again")
+-- 4. A run over before the console met it is the ledger's; another session is never asked.
+add(8, "old answer")
+journal.runs.s1[#journal.runs.s1 + 1] = { run_id = 8, state = "completed" }
+f:step(draw, hooks)
+eq(#drawn, 4, "an ended run met for the first time is not drawn")
+for _, session in ipairs(asked) do eq(session, "s1", "only this session's runs are asked for") end
+-- 5. An unreadable journal: nothing drawn, nothing live.
+local broken = follow.new("s1", { reader = { runs = function() return { error = "run_journal_missing" } end } })
+eq(broken:step(draw, hooks), false, "no journal, nothing live")
+eq(#drawn, 4, "and nothing drawn")
+
+-- 6. The node dies mid-run. The journal still says running (it only flips on the node's restart).
+journal.runs.s3 = { { run_id = 11, state = "running" } }
+add(11, "alive")
+local dead = follow.new("s3", { reader = reader })
+eq(dead:step(draw, hooks), true, "followed while its node is alive")
+for _ = 1, 50 do dead:step(draw, hooks) end
+eq(dead:step(draw, hooks), true, "a quiet run of a live node is never cut by a clock")
+add(11, "its last words")
+journal.node = "gone"
+eq(dead:step(draw, hooks), false, "its node gone: let go at once")
+eq(drawn[#drawn], "its last words", "after drawing what it wrote")
+eq(ended[#ended], "11:unknown", "announced as unknown, never as failed")
+local later = follow.new("s3", { reader = reader })
+local before = #started
+eq(later:step(draw, hooks), false, "a console opened later does not follow the dead run")
+eq(#started, before, "and does not announce it")
+journal.node = "unknown"
+local old = follow.new("s3", { reader = reader })
+eq(old:step(draw, hooks), false, "no liveness fact (an older node): not followed, the ledger tail draws it")
+journal.node = "alive"
+
+-- 7. A followed run that drops out of the list.
+journal.runs.s4 = { { run_id = 12, state = "running" } }
+add(12, "first")
+local gone = follow.new("s4", { reader = reader })
+gone:step(draw, hooks)
+add(12, "tail end")
+journal.runs.s4 = {}
+eq(gone:step(draw, hooks), false, "a run out of the list is not live")
+eq(drawn[#drawn], "tail end", "what it wrote is drawn first")
+eq(ended[#ended], "12:unknown", "then it ends as unknown")
+local count = #ended
+gone:step(draw, hooks)
+eq(#ended, count, "once")
+eq(next(gone.following), nil, "and nothing is left in following")
+
+-- 8. The first-sight race: the journal already holds the checkpoint of ledger row 6, the console has drawn row 5 only.
+journal.runs.s5 = { { run_id = 13, state = "running" } }
+add(13, "turn a"); add(13, nil, 5); add(13, "turn b"); add(13, nil, 6); add(13, "turn c")
+local race = follow.new("s5", { reader = reader, drawn = function() return 5 end })
+race:step(draw, hooks)
+eq(table.concat(drawn, ",", #drawn - 1), "turn b,turn c", "starts after the checkpoint it drew, so turn b is not lost")
+
+-- 9. A foreign row between two checkpoints, through the real view and a scratch ledger.
+local memory = dofile("lua/core/memory.lua")
+memory.setup()
+local cli_view = dofile("lua/core/cli_view.lua")
+local v = { drawn = {} }
+for name, fn in pairs(cli_view.methods or {}) do if type(fn) == "function" then v[name] = fn end end
+v.replay = function(self, rows) for _, row in ipairs(rows) do self.drawn[#self.drawn + 1] = tonumber(row.seq) end end
+local sid = "follow-foreign-" .. tostring(host.uuid()):sub(1, 8)
+local function say(text) return memory.append_turn(sid, { role = "assistant", content = text }) end
+local r1 = say("the run's first row")
+v.last_seq = r1
+local foreign = say("another window wrote this meanwhile")
+local r2 = say("the run's second row")
+local mine = { [r1] = true, [r2] = true }
+eq(v:follow_checkpoint(sid, r2, mine), 1, "the foreign row below the checkpoint is drawn")
+eq(v.drawn[1], foreign, "and it is that row")
+eq(v.last_seq, r2, "then the cursor moves to the checkpoint")
+eq(v:follow_checkpoint(sid, r2, mine), 0, "and nothing is drawn twice")
+eq(#v.drawn, 1, "the run's own rows are never redrawn from the ledger")
+
+-- 10. The finished line of an unknown end.
+local line = cli_view.methods.run_numbers({ turn = { rounds = 1 }, totals = {}, context = 0 }, nil, "0:01",
+  { ok = false, state = "unknown", at = 0 })
+eq(line:find("? unknown", 1, true) ~= nil, true, "an unknown end says so: " .. line)
+
+print("PASS test-run-follow (" .. checks .. " checks)")
