@@ -21,6 +21,8 @@ pub const ROWS: &[crate::capabilities::Capability] = &[
     plain!("transcript_write", Device, crate::host::transcript_write, "Append text to the CLI transcript's current block"),
     plain!("transcript_block", Device, crate::host::transcript_block, "Start a CLI transcript block (a collapsible topic, a plain block, or a code-mode block drawn expanded while it runs)"),
     plain!("transcript_live", Device, crate::host::transcript_live, "Write or clear the running tool call's live line inside its own transcript block"),
+    plain!("run_journal_runs", ReadOnly, crate::host::run_journal_runs, "The runs the node is running for a session, read from its run journal (console-stream end state 7)"),
+    plain!("run_journal_events", ReadOnly, crate::host::run_journal_events, "One page of a node run's events after a cursor, read-only from its run journal"),
     plain!("transcript_adopt", Device, crate::host::transcript_adopt, "Adopt the reader's line Enter already drew as a request block (console-stream phase 2); false when none was pending"),
     plain!("transcript_head", Device, crate::host::transcript_head, "Rewrite the current transcript block's first line (a call's heading when its result lands)"),
     plain!("transcript_fold", Device, crate::host::transcript_fold, "Collapse the newest code-mode block to its one-row summary because a newer one has started"),

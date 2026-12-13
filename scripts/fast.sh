@@ -1585,6 +1585,9 @@ check health-judges bash scripts/test-health-judges-a-finished-run.sh
 check embedded-key bash scripts/test-embedded-key-is-one-set.sh
 WA_BIN="$bin" check tz-component bash scripts/test-tz-component.sh
 WA_BIN="$bin" check outbox-component bash scripts/test-outbox-component.sh
+# The console's hold on its session's wakes, through the selfloop COMPONENT too (console-stream, second reader 13/12):
+# the Lua row alone SKIPs that half here, because no row sets WA_SELFLOOP_COMPONENT_WASM; its wrapper does.
+WA_BIN="$bin" check wake-console-holds-component bash scripts/test-wake-console-holds-component.sh
 if command -v node >/dev/null 2>&1; then
   # Which binary the rows run (11/11): the tree's own and named in the first line, or a named refusal.
   # A lane whose rows graded the canonical checkout's node instead of its own tree was green and wrong.

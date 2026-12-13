@@ -20,6 +20,9 @@
 --                       the hold is lifted, never once per missed interval. `kind` says which hold it
 --                       is: `pause` is lifted by coming back to the session, `park` only by
 --                       `wa session release <id>`.
+--   console_holds       one row per session whose open console (`wa chat`'s idle prompt) claims its own due
+--                       wakes. Beaten by the console, read by the node's tick: while the beat is fresh the
+--                       tick leaves that session's due rows to the console (M.console_beat, below).
 --
 -- Dispatch: a wake becomes due on the node's existing placement tick (`wa_orchestrator_tick`, every
 -- 2s, `lua/core/subagents.lua`) and is handed to the run scheduler through
@@ -124,6 +127,17 @@ local SCHEMA = {
     paused_at REAL NOT NULL,
     kind TEXT NOT NULL DEFAULT 'pause'
   )]],
+  -- ITS OWN FACT, NEVER session_presence (mission console-stream, 13/12): that row is one per session, rewritten by
+  -- every run, deleted when a run ends, and the landing lane reads its heartbeat as the owner's liveness - a console
+  -- beating it would either be erased by the next run or keep a dead owner alive. `owner` is the user the console
+  -- claims as: the tick only leaves a row the console's own claim (`claim_due`, which filters on owner) can take.
+  [[CREATE TABLE IF NOT EXISTS console_holds (
+    session_id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL DEFAULT '',
+    pid INTEGER NOT NULL DEFAULT 0,
+    boot TEXT NOT NULL DEFAULT '',
+    beat_at REAL NOT NULL
+  )]],
 }
 
 -- COLUMNS THE CODE READS THAT AN OLDER LEDGER DOES NOT HAVE (Fable 24/11, from the live stall).
@@ -190,6 +204,77 @@ end
 -- is the model's.
 function M.min_repeat_seconds()
   return math.max(1, setting("WA_SELF_WAKE_MIN_SECONDS", 5))
+end
+
+-- WHO RUNS A DUE WAKE OF A SESSION WITH AN OPEN CONSOLE (mission console-stream, 13/12). Two processes claimed the
+-- same due rows every 2 s: the console's idle prompt (lua/core/chat.lua, `wake_if_due` -> M.claim_due) and the
+-- node's tick (M.tick). The claim is a compare-and-set, so nothing ran twice - but when the node won, the open
+-- console only showed the turn afterwards, as rows another process wrote. So the console beats a hold from its idle
+-- loop on its slow tick (cli_restart.CHECK_SECONDS = 2 s), and while that beat is fresh the tick leaves the
+-- session's due rows to it. Fresh is three beats: a console busy in a turn, frozen or dead stops beating, and after
+-- this window the tick takes the rows exactly as it did before - the hold can delay a wake by this much, never keep it.
+M.CONSOLE_HOLD_FRESH_SECONDS = 6
+
+-- The console's beat. One row per session: a second console on the same session overwrites the first one's row
+-- (last console wins) - both claim through the same compare-and-set, so whichever beat last only decides which
+-- console the node defers to, never whether the wake runs. A process that cannot name itself (pid 0) holds
+-- nothing, and the tick keeps the rows as before.
+function M.console_beat(session_id, owner, opts)
+  opts = opts or {}
+  session_id = tostring(session_id or "")
+  if session_id == "" then return nil, "console_hold_requires_session" end
+  local who = opts.identity or dep("memory").process_identity()
+  if (tonumber(who and who.pid) or 0) == 0 then return nil, "console_hold_requires_process_id" end
+  M.setup()
+  local now = clock(opts)
+  exec([[INSERT INTO console_holds(session_id, owner, pid, boot, beat_at) VALUES(?,?,?,?,?)
+    ON CONFLICT(session_id) DO UPDATE SET owner=excluded.owner, pid=excluded.pid, boot=excluded.boot,
+    beat_at=excluded.beat_at]], { session_id, tostring(owner or "master"), tonumber(who.pid), tostring(who.boot or ""), now })
+  return { pid = tonumber(who.pid), boot = tostring(who.boot or ""), at = now }
+end
+
+-- The console's release when its loop ends: only its OWN row (pid+boot), so a console closing after another one
+-- took the session over does not drop the newer console's hold. A console that dies without releasing leaves a
+-- row that simply goes stale.
+function M.console_release(session_id, opts)
+  opts = opts or {}
+  local who = opts.identity or dep("memory").process_identity()
+  M.setup()
+  local changed = exec("DELETE FROM console_holds WHERE session_id=? AND pid=? AND boot=?",
+    { tostring(session_id or ""), tonumber(who and who.pid) or 0, tostring(who and who.boot or "") })
+  return (tonumber(changed and changed.changes) or 0) > 0
+end
+
+-- The SQL predicate "a fresh console hold covers this self_wakes row", and its two parameters. Bounded on both
+-- sides: a beat stamped ahead of the tick's clock (a wall clock stepped back) is not trusted for longer than a
+-- fresh one would be.
+local CONSOLE_HELD = [[EXISTS (SELECT 1 FROM console_holds h WHERE h.session_id=self_wakes.session_id
+    AND h.owner=self_wakes.owner AND h.beat_at>=? AND h.beat_at<=?)]]
+local function console_window(now)
+  return now - M.CONSOLE_HOLD_FRESH_SECONDS, now + M.CONSOLE_HOLD_FRESH_SECONDS
+end
+
+-- A CONSOLE THAT DIES IN THE MIDDLE OF A WAKE TURN IT CLAIMED (second reader 13/12, finding 7) - a trade-off, kept on
+-- purpose. The console's claim (claim_due) marks the row `dispatching` and runs the turn IN ITS OWN PROCESS; the row is
+-- settled when that turn ends (M.finish). A console killed in between leaves it `dispatching`, and after
+-- M.stale_seconds() (1800 s by default, never under 60) the next tick marks it `unknown, not replayed`. The node's own
+-- dispatch settles at acceptance instead, so with the hold the console owns more of a session's wakes and this ending is
+-- more frequent than before - but only for a console killed mid-turn (a clean exit or an interrupt goes through
+-- finish). It is NOT returned to `pending`: the turn may already have sent a message or run a command, and a wake whose
+-- effect is unknown is never replayed - the model sees the unknown row and decides. Measured nowhere yet: no count of
+-- console kills mid-wake exists to put beside the node-side number.
+
+-- THE ONE NATIVE READ OF "WHICH DUE ROWS MAY THIS TICK DISPATCH" (console-stream, second reader 13/12, finding 3): the
+-- fallback's page and the component path's refill of slots its plan spent on a console's held rows. It must select
+-- exactly what the component's `plan` selects (rust/components/selfloop/src/lib.rs: pending, due, not paused, by
+-- due_at), minus the console-held rows; scripts/test-wake-console-holds.lua compares the two on the component path,
+-- so a condition added to the plan (a backoff, an attempt limit) without this read fails that row instead of letting
+-- the refill dispatch a row the plan held back.
+function M.dispatchable(now, limit)
+  local fresh_from, fresh_to = console_window(now)
+  return query([[SELECT * FROM self_wakes WHERE status='pending' AND due_at IS NOT NULL AND due_at<=?
+    AND session_id NOT IN (SELECT session_id FROM self_wake_pauses) AND NOT ]] .. CONSOLE_HELD
+    .. [[ ORDER BY due_at LIMIT ?]], { now, fresh_from, fresh_to, tonumber(limit) or 8 })
 end
 
 -- How long a `dispatching` row may be in flight before another process treats it as interrupted. A
@@ -2231,6 +2316,19 @@ function M.tick(opts)
   local held_due = query([[SELECT COUNT(*) AS n FROM self_wakes WHERE status='pending' AND due_at IS NOT NULL
     AND due_at<=? AND session_id IN (SELECT session_id FROM self_wake_pauses)]], { now })[1]
   out.paused = tonumber(held_due and held_due.n) or 0
+  -- AND A SESSION WHOSE OPEN CONSOLE BEATS A FRESH HOLD IS THE CONSOLE'S (M.CONSOLE_HOLD_FRESH_SECONDS): its due
+  -- rows stay pending for the console's own claim, on both paths, and are counted here once - not counted again
+  -- when the session is also paused (the pause already holds them, and the console's claim honours it too).
+  local fresh_from, fresh_to = console_window(now)
+  local console = {}
+  for _, row in ipairs(query("SELECT session_id, owner FROM console_holds WHERE beat_at>=? AND beat_at<=?",
+    { fresh_from, fresh_to })) do
+    console[tostring(row.session_id) .. "\n" .. tostring(row.owner)] = true
+  end
+  local console_due = query([[SELECT COUNT(*) AS n FROM self_wakes WHERE status='pending' AND due_at IS NOT NULL
+    AND due_at<=? AND session_id NOT IN (SELECT session_id FROM self_wake_pauses) AND ]] .. CONSOLE_HELD,
+    { now, fresh_from, fresh_to })[1]
+  out.console_held = tonumber(console_due and console_due.n) or 0
   -- The state machine's half (which rows are due, what a probe decided, who won the claim, what the
   -- scheduler said) is the component's; the node's half (running the probe, dispatching the turn) is
   -- this loop's, on both paths.
@@ -2238,12 +2336,37 @@ function M.tick(opts)
     local plan = routed("plan", { now = now, stale_seconds = tonumber(opts.stale_seconds) or M.stale_seconds() })
     if plan then
       out.reconciled = tonumber(plan.reconciled) or 0
+      -- The component's plan does not know console_holds (it reads self_wake_pauses only, and this file does not
+      -- change it), so a console's held rows can sit in its page of 8. Each one the page spent on them is given
+      -- back here: the next dispatchable rows by the same native read the fallback below pages with, read only -
+      -- the claim, the probe decision and the settle stay the component's, row by row, as for a planned row.
+      local page, in_page, console_slots = {}, {}, 0
       for _, row in ipairs(plan.due or {}) do
+        page[#page + 1] = row
+        in_page[tostring(row.id)] = true
+        if console[tostring(row.session_id or "") .. "\n" .. tostring(row.owner or "")] then
+          console_slots = console_slots + 1
+        end
+      end
+      if console_slots > 0 then
+        for _, row in ipairs(M.dispatchable(now, 8)) do
+          if console_slots > 0 and not in_page[tostring(row.id)] then
+            page[#page + 1] = row
+            console_slots = console_slots - 1
+          end
+        end
+      end
+      for _, row in ipairs(page) do
         local skip = false
         -- Not reachable through the plan, whose query excludes a held session (see the block above): kept as
         -- the guard for a node running a component older than that exclusion, and already counted in
         -- out.paused.
         if held[tostring(row.session_id or "")] then
+          skip = true
+        end
+        -- A row an open console holds is that console's to claim (counted in out.console_held; its slot was
+        -- given back above).
+        if console[tostring(row.session_id or "") .. "\n" .. tostring(row.owner or "")] then
           skip = true
         end
         -- THE PROBE STEP HAS ONE OWNER (M.probe_gate), the same function the CLI's idle prompt calls before it
@@ -2289,9 +2412,9 @@ function M.tick(opts)
   -- A HELD SESSION'S ROWS ARE NOT CANDIDATES, IN THE QUERY ITSELF (Fable 24/11: one parked session's 13 overdue
   -- rows filled every page of 8 and no other wake on the node was dispatched for two hours). The page is the 8
   -- earliest DISPATCHABLE rows, so a row this tick cannot dispatch never takes a slot from one it can.
-  local rows = query([[SELECT * FROM self_wakes WHERE status='pending' AND due_at IS NOT NULL AND due_at<=?
-    AND session_id NOT IN (SELECT session_id FROM self_wake_pauses) ORDER BY due_at LIMIT 8]],
-    { now })
+  -- A row an open console holds is excluded the same way (counted in out.console_held): it is not this tick's to
+  -- dispatch, so it must not take a slot either.
+  local rows = M.dispatchable(now, 8)
   for _, row in ipairs(rows) do
     local skip = false
     if held[tostring(row.session_id or "")] then
