@@ -67,6 +67,60 @@ ok(reach({changed: ['rust/wa-capabilities/build.rs'], hunks, lua: LUA}).whole, '
 ok(reach({changed: ['rust/components/codemode/src/lib.rs'], hunks, lua: LUA}).paths[0] === 'rust/components/codemode/src/lib.rs',
   'a component is not node Rust: it passes through to the selectors unchanged');
 
+// THE WORKER'S HAND-OFF CHECK (EVOLUTION-PLAN section 4): `ship-check.sh --handoff` answers three things in seconds and
+// runs nothing else - the files the branch changed PARSE, the branch merges CLEANLY onto the base, and a diff the rules
+// cannot account for is the LANE's run, never a worker's. The rows themselves are measured where a tree and a binary
+// exist; what must not drift is the order and the refusal, so a temporary repository states them here.
+{
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-handoff-'));
+  const repoGit = (...args) => spawnSync('git', ['-C', repo, ...args], {encoding: 'utf8'});
+  repoGit('init', '-q', '-b', 'main');
+  repoGit('config', 'user.email', 'handoff@example.com');
+  repoGit('config', 'user.name', 'handoff');
+  fs.mkdirSync(path.join(repo, 'scripts', 'lib'), {recursive: true});
+  for (const f of ['scripts/ship-check.sh', 'scripts/parse-check.mjs', 'scripts/lib/main-red-attribution.sh', 'scripts/lib/base-verdict.sh']) {
+    fs.copyFileSync(path.join(ROOT, f), path.join(repo, f));
+  }
+  fs.writeFileSync(path.join(repo, 'docs-note.md'), 'base\n');
+  repoGit('add', '-A'); repoGit('commit', '-qm', 'base');
+  const base = repoGit('rev-parse', 'HEAD').stdout.trim();
+  const handoff = (args, env = {}) => spawnSync('bash', ['scripts/ship-check.sh', '--handoff', ...args],
+    {cwd: repo, encoding: 'utf8', env: {...process.env, WA_SHIP_BASE: base, ...env}});
+  const started = Date.now();
+  // 1. A FILE THAT DOES NOT PARSE IS REFUSED FIRST, BY NAME: the cheapest fact is the first one, and a branch whose own
+  //    code cannot load has nothing to run.
+  fs.writeFileSync(path.join(repo, 'scripts', 'handoff-broken.mjs'), 'export const = ;\n');
+  repoGit('add', '-A'); repoGit('commit', '-qm', 'broken file');
+  const broken = spawnSync('bash', ['scripts/ship-check.sh', '--handoff', '--ref', 'HEAD'], {cwd: repo, encoding: 'utf8',
+    env: {...process.env, WA_SHIP_BASE: base}});
+  ok(broken.status === 1 && /handoff: does_not_parse/.test(broken.stdout + broken.stderr),
+    'a hand-off refuses a file that does not parse, by name, before any row runs', broken.stdout + broken.stderr);
+  repoGit('reset', '-q', '--hard', base);
+  // 2. A BRANCH THAT DOES NOT MERGE IS REFUSED BY NAME, and nothing runs: the queue never resolves a conflict, so a
+  //    worker learns it in seconds instead of in a proof.
+  repoGit('checkout', '-q', '-b', 'change/conflicting');
+  fs.writeFileSync(path.join(repo, 'docs-note.md'), 'branch\n');
+  repoGit('commit', '-qam', 'branch side');
+  repoGit('checkout', '-q', 'main');
+  fs.writeFileSync(path.join(repo, 'docs-note.md'), 'main\n');
+  repoGit('commit', '-qam', 'main side');
+  const mainTip = repoGit('rev-parse', 'HEAD').stdout.trim();
+  const conflicted = spawnSync('bash', ['scripts/ship-check.sh', '--handoff', '--ref', 'change/conflicting'],
+    {cwd: repo, encoding: 'utf8', env: {...process.env, WA_SHIP_BASE: mainTip}});
+  ok(conflicted.status === 1 && /handoff: merge_conflict/.test(conflicted.stdout + conflicted.stderr) && /docs-note\.md/.test(conflicted.stdout + conflicted.stderr),
+    'a hand-off names a branch that does not merge onto the base, and runs nothing', conflicted.stdout + conflicted.stderr);
+  // 3. A DIFF THE RULES CANNOT ACCOUNT FOR IS THE LANE'S RUN: the hand-off says so by name (exit 3) instead of spending
+  //    a worker's minutes on the whole suite. (This repository has no module map, so every diff is unaccounted here.)
+  const whole = spawnSync('bash', ['scripts/ship-check.sh', '--handoff'], {cwd: repo, encoding: 'utf8',
+    env: {...process.env, WA_SHIP_BASE: mainTip}});
+  ok(whole.status === 3 && /handoff: whole_suite/.test(whole.stdout + whole.stderr),
+    "a diff the rules cannot account for is refused as the lane's run, by name (exit 3)", whole.stdout + whole.stderr);
+  // ...and the fixed cost of all three answers - parse, merge, selection - is seconds, not a proof.
+  const ms = Date.now() - started;
+  ok(ms < 60000, `the hand-off's own answers cost seconds (${ms} ms for three probes), never a proof's minutes`);
+  fs.rmSync(repo, {recursive: true, force: true});
+}
+
 // A red ship check is the queue's verdict, by name.
 // THE ENGINE SWITCH IS ONE TRACKED FILE (09/12): 0 or 1, and ship-check reads it.
 const sw = fs.readFileSync(path.join(ROOT, 'factory/engine-selects'), 'utf8').trim();

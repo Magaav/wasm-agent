@@ -131,7 +131,12 @@ if [ "$handoff" = 1 ]; then
   if [ "$prc" != 0 ]; then
     sed -n '1,12p' "$work/parse.out" | sed 's/^/handoff:   /'
     case $prc in
-      1) say "handoff: does_not_parse: a file $ref changed does not load ($(grep -c does_not_parse "$work/parse.out" 2>/dev/null | tr -d ' ') file(s)); commit a tree that parses, then hand off"; exit 1 ;;
+      1) if grep -q 'does_not_parse:' "$work/parse.out" 2>/dev/null; then
+           say "handoff: does_not_parse: $(grep -c 'does_not_parse:' "$work/parse.out" | tr -d ' ') file(s) $ref changed do not load; commit a tree that parses, then hand off"; exit 1
+         fi
+         # EXIT 1 WITH NO does_not_parse LINE IS THE PARSER FAILING, NOT A FILE (the rule every check here keeps: a
+         # tool that could not answer is unknown, and unknown is never a red file).
+         say "handoff: not_judged: parse-check exited 1 without naming a file that does not parse (the parser itself failed); nothing was judged"; exit 3 ;;
       *) say "handoff: not_judged: parse-check exit $prc (no parser on this node for a language the branch changed, or the base did not resolve); nothing was run"; exit 3 ;;
     esac
   fi
