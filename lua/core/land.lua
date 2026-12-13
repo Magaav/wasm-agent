@@ -4697,7 +4697,7 @@ impl.linux = function(run, options)
     local verdict = first_line(tostring(fresh.stdout or ""))
     if (fresh.code or 1) == 1 then
       return false, { error = "linux_index_stale", detail = "the published channel is older than the newest node release, so a fresh machine would install an older commit",
-        observed = verdict, next = "the channel index on main names an entry older than the newest node release: re-run the step after the release it is missing (wa factory release --run " .. tostring(run.id) .. " --resume), or publish that release's channel entry" }
+        observed = verdict, next = "the channel index on main names an entry older than the newest node release: re-run the step after the release it is missing (wa factory release --run " .. tostring(run.id) .. "), or publish that release's channel entry" }
     end
     if (fresh.code or 1) ~= 0 then
       return false, { error = "linux_index_freshness_unknown", detail = "the channel could not be judged",
