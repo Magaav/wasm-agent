@@ -159,10 +159,46 @@ async function flakyName() {
   check('...the others land on the train, and X lands alone at its turn', ls.every(l => l.code === 0) && !/landed on train/.test(ls[1].out), all);
 }
 
+// PROVEN BRANCHES RIDE (golden path 12/12). Every factory branch is proven off the lease before it queues, and a proven
+// row was barred from riding - so trains never formed and parallel workers landed one at a time. Two of three cars here
+// carry an off-lease proof of their own tip; they ride anyway, and the checks still run once, on the merged tree.
+async function provenRide() {
+  await waitUntilFree();
+  git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+  const TRAIN = {WA_LANDING_TRAIN: '1'};
+  const runs = path.join(WORK, 'proven-check-runs');
+  const checks = `echo "$(git rev-parse HEAD)" >> ${runs}; echo fixture-checks-ran`;
+  const hold = lander(['acquire', '--branch', 'change/p-holds', '--owner', SESSION, '--wait-seconds', '60']);
+  const holdId = rowIdOf(await waitFor(hold, /GRANTED/, 'the holder to be granted'));
+  const cars = ['p1', 'p2', 'p3'];
+  for (const n of cars) branch(`change/proven-${n}`, `scripts/proven-${n}.sh`, `echo ${n}\n`);
+  const {DatabaseSync} = await import('node:sqlite');
+  const db = new DatabaseSync(path.join(git(CANONICAL, 'rev-parse', '--absolute-git-dir').trim(), 'wa-landing-queue', 'queue.sqlite'));
+  for (const n of ['p2', 'p3']) {
+    const tip = git(CANONICAL, 'rev-parse', `change/proven-${n}`).trim();
+    db.prepare('INSERT INTO log(at,queue_id,action,detail) VALUES(?,?,?,?)').run(Math.floor(Date.now() / 1000), 0, 'offlease-proven',
+      JSON.stringify({branch: `change/proven-${n}`, tip, merged: tip}));
+  }
+  db.close();
+  const landers = [];
+  for (const n of cars) {
+    const l = lander(['land', '--branch', `change/proven-${n}`, '--owner', SESSION, '--checks', checks], TRAIN);
+    await waitFor(l, /#(\d+)[^\n]*waiting/, `proven-${n} to queue`);
+    landers.push(l);
+  }
+  endHolder(holdId);
+  for (const l of landers) await l.ended;
+  check('proven cars ride the train and every car lands', landers.every(l => l.code === 0) && /landed on train #\d+/.test(landers[1].out) && /landed on train #\d+/.test(landers[2].out),
+    landers.map(l => l.out).join('\n----\n'));
+  const ranOn = fs.existsSync(runs) ? fs.readFileSync(runs, 'utf8').trim().split('\n') : [];
+  check('...and the checks ran once, on the merged tree of all three', ranOn.length === 1, JSON.stringify(ranOn));
+}
+
 await fx.run(async () => {
   fixture();
   await classes();
   await train();
+  await provenRide();
   await redTrain();
   await flakyName();
 });

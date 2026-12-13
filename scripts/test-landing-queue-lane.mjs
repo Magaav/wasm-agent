@@ -143,8 +143,23 @@ async function refusedLanding() {
     git(wt, 'add', '-A'); git(wt, 'commit', '-q', '-m', 'change/after-a: a change');
     git(CANONICAL, 'worktree', 'remove', '--force', wt);
   }
-  // B2 is cut from the canonical main WHILE A HOLDS IT: it carries A's unvetted merge.
-  branch('change/rides-on-a', 'docs/rides-on-a.md', '# rides on a\n');
+  // B2 is cut from the tree a landing HOLDS WHILE A RUNS: it carries A's unvetted merge. That tree is the LANE now
+  // (EVOLUTION-PLAN section 4): a landing merges in <git common dir>/wa-factory/lane-tree, never in the canonical
+  // checkout, so the held tree is the lane and the hazard is reproduced there. The refusal below is the same one, by the
+  // same fact - a branch that carries a landing's merge that never landed.
+  const laneHeld = git(path.join(git(CANONICAL, 'rev-parse', '--path-format=absolute', '--git-common-dir').trim(), 'wa-factory', 'lane-tree'), 'rev-parse', 'HEAD').trim();
+  check('...the tree A holds is the lane, not the canonical checkout, and it holds A\'s merge',
+    laneHeld === mergeA && git(CANONICAL, 'rev-parse', 'HEAD').trim() === originBeforeA,
+    `lane ${laneHeld}, A's merge ${mergeA}, canonical ${git(CANONICAL, 'rev-parse', 'HEAD').trim()}, origin base ${originBeforeA}`);
+  git(CANONICAL, 'branch', 'change/rides-on-a', laneHeld);
+  {
+    const wt = path.join(WORK, 'rides-on-a-wt');
+    git(CANONICAL, 'worktree', 'add', '-q', wt, 'change/rides-on-a');
+    fs.writeFileSync(path.join(wt, 'docs/rides-on-a.md'), '# rides on a\n');
+    git(wt, 'add', '-A');
+    git(wt, 'commit', '-q', '-m', 'change/rides-on-a: docs/rides-on-a.md');
+    git(CANONICAL, 'worktree', 'remove', '--force', wt);
+  }
   const landerB = lander(['land', '--branch', 'change/after-a', '--owner', SESSION, '--checks', 'echo fixture-checks-ran']);
   await waitFor(landerB, /enqueued/, 'B to enqueue while A is in its checks');
   await new Promise(resolve => setTimeout(resolve, 1500));
@@ -344,7 +359,13 @@ async function reexec() {
   check('...the grant is made by the new code, on the same row', at('granted') >= 0 && h.every(e => e.queue_id === wId) && h.filter(e => e.action === 'enqueued').length === 1 && /resumed by a re-executed lander/.test(w.out), JSON.stringify(h));
   check('...and it lands', w.code === 0 && /landed/.test(w.out), w.out);
   const shipCwd = fs.existsSync(shipRuns) ? fs.readFileSync(shipRuns, 'utf8').trim().split('\n') : [];
-  check('...its ship check ran from the canonical checkout, after the re-exec', shipCwd.length >= 1 && shipCwd.every(d => fs.realpathSync(d) === fs.realpathSync(CANONICAL)), JSON.stringify(shipCwd));
+  // THE CHECKS RUN IN THE LANE, NOT THE OPERATOR'S CHECKOUT (EVOLUTION-PLAN section 4): a landing's tree is one fixed
+  // worktree no session owns, so a session that moves the canonical checkout cannot kill the run - and the run does not
+  // happen there at all. Both halves are asserted: in the lane, and never in the canonical checkout.
+  const LANE_TREE = path.join(git(CANONICAL, 'rev-parse', '--path-format=absolute', '--git-common-dir').trim(), 'wa-factory', 'lane-tree');
+  check('...its ship check ran from the lane tree, after the re-exec, and never from the canonical checkout',
+    shipCwd.length >= 1 && shipCwd.every(d => fs.realpathSync(d) === fs.realpathSync(LANE_TREE))
+      && !shipCwd.some(d => fs.realpathSync(d) === fs.realpathSync(CANONICAL)), JSON.stringify(shipCwd));
   // Put main back to a tree without the queue's code, so the case below is not run by a snapshot.
   for (const f of files) fs.rmSync(path.join(CANONICAL, f), {force: true});
   git(CANONICAL, 'add', '-A'); git(CANONICAL, 'commit', '-q', '-m', 'fixture: no queue code on main again');

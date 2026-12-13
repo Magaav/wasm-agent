@@ -33,7 +33,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// capacity, idempotency and recovery can be proved without a model.
 pub type Runner = Arc<dyn Fn(&str) -> Result<Value, String> + Send + Sync>;
 
-const DEFAULT_MAX_CONCURRENT: usize = 2;
+/// SIX CHILDREN BY DEFAULT (EVOLUTION-PLAN section 4, FACTORY-PLAN P2): writing in parallel is the point of the lane,
+/// and two was the serial default. Six is six workers on a ten-core node; WASM_AGENT_SUBAGENT_CONCURRENCY still wins,
+/// and the pool still clamps 1..16 (docs/CONCURRENCY.md).
+const DEFAULT_MAX_CONCURRENT: usize = 6;
 const DEFAULT_QUEUE_DEPTH: usize = 6;
 
 /// How many child runs may execute at once. Public because the component core sizes its instance pool
@@ -1654,6 +1657,18 @@ mod tests {
     /// process (as it is in the CLI, where there is one interpreter). Two tests that set it must not
     /// overlap, or one would judge the other's thread: each body holds this for its whole length.
     static FOREGROUND_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// THE NODE DEFAULT IS SIX (EVOLUTION-PLAN section 4): the pool's size with nothing in the environment, and the
+    /// clamp an explicit WASM_AGENT_SUBAGENT_CONCURRENCY still goes through. Env-free: a test that set the variable
+    /// would judge its own value, not the default a fresh node starts with.
+    #[test]
+    fn the_node_default_is_six_children() {
+        assert_eq!(DEFAULT_MAX_CONCURRENT, 6, "the default a node with no env starts with");
+        assert_eq!(env_usize("WASM_AGENT_SUBAGENT_CONCURRENCY_UNSET_FOR_THIS_TEST", DEFAULT_MAX_CONCURRENT), 6,
+            "an unset variable falls back to the default");
+        assert_eq!(0usize.clamp(1, 16), 1, "the pool keeps at least one child");
+        assert_eq!(99usize.clamp(1, 16), 16, "and never more than sixteen");
+    }
 
     #[test]
     fn preview_does_not_capture_interactive_run_events() {

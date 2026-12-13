@@ -23,11 +23,30 @@
 #                       there before the temp dir goes, because that file is where the seconds of the checks and the
 #                       seconds of the Lua rows are told apart (mission every-proof-leaves-a-record, job 1).
 # --plan: say what this run WOULD run ("plan full" or "plan narrow <n> row(s)") and exit 0, running nothing.
+# --handoff [--ref <branch>] - THE WORKER'S OWN CHECK (EVOLUTION-PLAN section 4, FACTORY-PLAN P3). A worker's own
+#      check is SECONDS, and it is not a proof: the files the branch changed PARSE (scripts/parse-check.mjs, the one list
+#      of parsers), the branch merges CLEANLY onto the base (git merge-tree: no worktree, no checkout), and the rows its
+#      diff reaches run on MAIN'S BINARY (scripts/lib/main-build.sh keeps one build per main commit; a tree with no
+#      binary of its own has no cargo to pay). No contract checks, never the whole suite: a diff the rules cannot
+#      account for is the LANE's to run, and this says so by name (exit 3) instead of spending a worker's minutes on it.
+#      Exit: 0 the hand-off is clean; 1 this branch's own file or row is red; 3 it could not be judged (machine, no
+#      parser, the whole suite). The merged tree is still proven once, by the lane.
+
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 2
 base=${WA_SHIP_BASE:-origin/main}
 diff_base=${WA_SHIP_DIFF_BASE:-$base}
-plan_only=0; [ "${1:-}" = --plan ] && plan_only=1
+plan_only=0; handoff=0; ref=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --plan) plan_only=1 ;;
+    --handoff) handoff=1 ;;
+    --ref) shift; ref="${1:-}" ;;
+    --ref=*) ref="${1#--ref=}" ;;
+    *) echo "ship-check: unknown argument: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
 phase_t=$(date +%s); phases_json=""
 phase() { local now; now=$(date +%s); phases_json="$phases_json${phases_json:+,}\"$1\":$((now - phase_t))"; phase_t=$now
   [ -n "${WA_SHIP_PHASES:-}" ] && printf '{%s}\n' "$phases_json" > "$WA_SHIP_PHASES"; true; }
@@ -103,6 +122,48 @@ if [ "$plan_only" = 1 ]; then
   if [ "$full" = 1 ]; then echo "plan full"; else echo "plan narrow $(grep -cvx none "$work/rows" 2>/dev/null | tr -d ' ') row(s)"; fi
   exit 0
 fi
+if [ "$handoff" = 1 ]; then
+  handoff_started=$(date +%s)
+  ref=${ref:-HEAD}
+  # 1. PARSE FIRST (prove-request-parses-first): a changed file that does not load is not a red row - it is nothing to
+  #    run, and seconds of parsing save a proof.
+  node scripts/parse-check.mjs --ref "$ref" --base "$base" > "$work/parse.out" 2>&1; prc=$?
+  if [ "$prc" != 0 ]; then
+    sed -n '1,12p' "$work/parse.out" | sed 's/^/handoff:   /'
+    case $prc in
+      1) if grep -q 'does_not_parse:' "$work/parse.out" 2>/dev/null; then
+           say "handoff: does_not_parse: $(grep -c 'does_not_parse:' "$work/parse.out" | tr -d ' ') file(s) $ref changed do not load; commit a tree that parses, then hand off"; exit 1
+         fi
+         # EXIT 1 WITH NO does_not_parse LINE IS THE PARSER FAILING, NOT A FILE (the rule every check here keeps: a
+         # tool that could not answer is unknown, and unknown is never a red file).
+         say "handoff: not_judged: parse-check exited 1 without naming a file that does not parse (the parser itself failed); nothing was judged"; exit 3 ;;
+      *) say "handoff: not_judged: parse-check exit $prc (no parser on this node for a language the branch changed, or the base did not resolve); nothing was run"; exit 3 ;;
+    esac
+  fi
+  # 2. A CLEAN MERGE ONTO THE BASE, computed with no worktree and no checkout (the queue's own question).
+  merge_out=$(git merge-tree --write-tree "$base" "$ref" 2>&1); mrc=$?
+  if [ "$mrc" != 0 ]; then
+    printf '%s\n' "$merge_out" | sed -n '2,6p' | sed 's/^/handoff:   /'
+    say "handoff: merge_conflict: $ref does not merge cleanly onto $base (the queue never resolves a conflict); nothing was run"
+    exit 1
+  fi
+  # 3. THE ROWS THIS DIFF REACHES, on main's binary. The selection above is the ship's own, so a worker and the lane
+  #    agree on what the change touches; what changes is the tree it runs on and what it refuses to run.
+  if [ "$full" = 1 ]; then
+    say "handoff: whole_suite: this diff reaches every row and check (an unaccounted path, an unreadable diff, or the lockfile) - that is the LANE's run, not a worker's. Commit, push and hand off (wa factory land $ref); nothing was run here"
+    exit 3
+  fi
+  [ -s "$work/rows" ] || echo none > "$work/rows"
+  say "handoff: $(grep -cvx none "$work/rows") Lua row(s) + core rows, $(head -1 "$work/select.err" | sed 's/^ship-select: //'), on this tree's binary"
+  WA_FAST_STOP=first-red WA_FAST_ROWS="$work/rows" WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/here.json" env -u WA_ENGINE_SELECTS bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
+  handoff_secs=$(( $(date +%s) - handoff_started ))
+  if [ "$code" = 0 ]; then
+    say "handoff ok in ${handoff_secs}s: the change parses, merges onto $base, and its $(grep -cvx none "$work/rows") Lua row(s) passed; the lane proves the merged tree once - hand off now"
+    exit 0
+  fi
+  say "handoff red in ${handoff_secs}s (exit $code): the rows above are this branch's own failures; fix them, commit, then hand off"
+  exit $code
+fi
 phase select
 # A NARROW PLAN NEVER WAITS ON THE SUITE LOCK (Fable 01/12; scripts/factory-locks.tsv suite: whole-suite runs only).
 # Two workers' narrow ship-checks sat 15 min in 'flock -o ~/Work/missions/.suite.lock' behind health's whole suite.
@@ -130,6 +191,14 @@ if [ "$full" = 0 ]; then
   # STOP AT THE FIRST RED (plan step 5): the proof is for a landing, so the first red ends the batch and the rows behind
   # it are recorded as not-run. Health and a full run keep WA_FAST_STOP unset and judge everything.
   WA_FAST_STOP=first-red WA_FAST_ROWS="$work/rows" WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/here.json" env -u WA_ENGINE_SELECTS bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
+elif [ "${WA_SHIP_CHECKS_AFTER_LANDING:-1}" = 1 ] && core_checks=$( . scripts/lib/fast-rows.sh 2>/dev/null && wa_fast_core_checks 2>/dev/null ) && [ -n "$core_checks" ]; then
+  # CONTRACT CHECKS RUN AFTER LANDING (golden path 12/12): a whole-suite proof still runs EVERY Lua row and the core
+  # checks, but the ~240 contract checks (1040 s wall on a 4-core box, 17 min on the node) run once per main commit in
+  # main-health beside the train, whose real red is reverted. They were the biggest cost of a whole-suite proof and
+  # most of its noise refusals. WA_SHIP_CHECKS_AFTER_LANDING=0 runs them here again.
+  printf '%s\n' "$core_checks" > "$work/checks"
+  say "every Lua row + $(grep -c . "$work/checks") core check(s); the contract checks run after landing, in main-health"
+  WA_FAST_STOP=first-red WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/here.json" bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
 else
   WA_FAST_STOP=first-red WA_FAST_RESULT="$work/here.json" bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
 fi

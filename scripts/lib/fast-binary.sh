@@ -325,6 +325,32 @@ fast_binary_target_dir() {
 #   FAST_BIN_ACTION     use | build | refuse | docker
 #   FAST_BIN_WHY        one clause for the banner
 fast_binary_plan() {
+  fast_binary_plan_core
+  # MAIN'S KEPT BUILD BEFORE CARGO (golden path 12/12, scripts/lib/main-build.sh). A tree with no binary of its own
+  # (a fresh worktree) or a stale one used to build: 219 s for a branch that changed only Lua, every proof queued
+  # behind the node's build lock. Health keeps the binary it measured for each main commit; when that binary has this
+  # tree's compiled inputs it is judged here by the SAME verdicts as any other (fresh, or staged: Lua beside it,
+  # verified by the binary), and the run uses it with no cargo. Anything else falls back to the plan above, unchanged.
+  # Never for an explicit WA_BIN: a named binary is the caller's choice.
+  # A build, no binary at all, or a refusal only because building is forbidden (WA_FAST_SKIP_BUILD=1): never a
+  # refusal of a binary somebody named.
+  case "${FAST_BIN_ACTION:-}" in build|docker) ;; refuse) [ "${FAST_BIN_SOURCE:-}" != explicit ] || return 0 ;; *) return 0 ;; esac
+  [ -z "${WA_BIN:-}" ] || return 0
+  [ "${WA_MAIN_BUILD_REUSE:-1}" = 1 ] || return 0
+  [ -f "$ROOT/scripts/lib/main-build.sh" ] || return 0
+  local kept_dir saved
+  kept_dir=$( . "$ROOT/scripts/lib/main-build.sh" && wa_main_build_dir_for "$ROOT" wa ) || return 0
+  saved=$(declare -p FAST_BIN FAST_BIN_SOURCE FAST_BIN_VERDICT FAST_BIN_ACTION FAST_BIN_WHY FAST_BIN_COMMIT FAST_BIN_TREE FAST_BIN_SHA FAST_BIN_PATH FAST_BIN_CODEMODE 2>/dev/null)
+  fast_binary_plan_core "$kept_dir/wa" main-kept
+  case "${FAST_BIN_ACTION:-}" in
+    use|stage) FAST_BIN_WHY="main's kept build ($(basename "$kept_dir" | cut -c1-12)): $FAST_BIN_WHY" ;;
+    *) eval "$saved" ;;
+  esac
+}
+
+# fast_binary_plan_core [candidate source] -> the plan for one candidate: the resolution order below, or the
+# candidate named (source main-kept), judged by the same verdicts.
+fast_binary_plan_core() {
   local head tree_commit installed candidate source dirty
   fast_binary_assets
   head=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo '')
@@ -333,7 +359,9 @@ fast_binary_plan() {
   FAST_BIN_SOURCE='none'; FAST_BIN_VERDICT='missing'; FAST_BIN_ACTION='refuse'; FAST_BIN_WHY=''
   FAST_BIN_COMMIT=''; FAST_BIN_TREE=''; FAST_BIN_SHA=''; FAST_BIN_PATH=''; FAST_BIN_CODEMODE='unknown'
 
-  if [ -n "${WA_BIN:-}" ]; then
+  if [ -n "${1:-}" ]; then
+    candidate=$1; source=${2:-main-kept}; FAST_BIN=$candidate
+  elif [ -n "${WA_BIN:-}" ]; then
     candidate=$WA_BIN; source=explicit
   elif [ -x "$(fast_binary_target_dir)/release/wa" ]; then
     candidate=$(fast_binary_target_dir)/release/wa; source=tree

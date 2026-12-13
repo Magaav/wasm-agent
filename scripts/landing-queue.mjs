@@ -2346,6 +2346,8 @@ async function commandLand(options) {
   // #176 abandoned on baseline_unavailable with checks that never ran, and #177's acquire pushed it 13 s later.
   let startedAt = null;
   let pushed = false;
+  // THE LANE TREE (EVOLUTION-PLAN section 4): the fixed worktree this landing merges, builds and proves in.
+  let lane = null;
   // WHERE A LANDING'S SECONDS GO (Fable 30/11: "report where those 300 s go"): each phase's seconds since the
   // last mark, logged as one 'phases' row on every outcome, so wa factory status can show the split.
   const phases = {};
@@ -2505,19 +2507,28 @@ async function commandLand(options) {
       finish('refused', why);
       throw new QueueError(why, 75, 'component_not_reproducible');
     }
-    const containing = git(canonical, ['merge-base', '--is-ancestor', options.branch, 'HEAD']);
+    // THE LANE, NOT THE OPERATOR'S CHECKOUT (EVOLUTION-PLAN section 4): one fixed worktree, reset to this base, and
+    // every effect of the landing - the merge, the train, the rows, the checks, the push - happens in it, so a session
+    // that moves the canonical checkout cannot kill the run.
+    lane = laneTree(canonical, headAt, {db, say: line => say(`#${id} ${line}`)});
+    if (resolveCommit(lane, 'origin/main') !== upstream) {
+      const nowMain = resolveCommit(lane, 'origin/main');
+      finish('refused', `lane_base_moved: the lane finished a dead lander's push and origin/main is now ${String(nowMain).slice(0, 12)}, not the ${upstream.slice(0, 12)} this row classified against; it keeps its place and goes again`);
+      throw new QueueError(`lane_base_moved: origin/main is ${String(nowMain).slice(0, 12)} after the lane's recovery, not ${upstream.slice(0, 12)}; nothing was merged for ${options.branch}`, 75, 'lane_base_moved');
+    }
+    const containing = git(lane, ['merge-base', '--is-ancestor', options.branch, 'HEAD']);
     let merged = headAt;
     if (containing.status === 0) {
       say(`#${id} ${options.branch} is already contained in main at ${headAt.slice(0, 12)}; nothing to merge`);
     } else {
       const subject = gitOk(canonical, ['log', '-1', '--format=%s', options.branch]).trim();
-      const merge = git(canonical, ['merge', '--no-ff', '-m', `merge(${options.branch}): ${subject}`, options.branch]);
+      const merge = git(lane, ['merge', '--no-ff', '-m', `merge(${options.branch}): ${subject}`, options.branch]);
       if (merge.status !== 0) {
-        git(canonical, ['merge', '--abort']);
+        git(lane, ['merge', '--abort']);
         finish('refused', `merge_failed: ${String(merge.stderr || merge.stdout || '').trim().split('\n').slice(-3).join(' | ')}`);
         throw new QueueError(`merge_failed: ${options.branch} onto ${upstream.slice(0, 12)}: ${String(merge.stderr || merge.stdout || '').trim().split('\n').slice(-3).join(' | ')}; the merge was aborted and main is unchanged`, 75, 'merge_failed');
       }
-      merged = resolveCommit(canonical, 'HEAD');
+      merged = resolveCommit(lane, 'HEAD');
       // The fact the push check reads (Fable 01/12): every merge the queue makes is recorded by sha, so a merge of a
       // row that never landed is recognised whatever its subject says.
       logRow(db, id, 'merged', merged);
@@ -2533,10 +2544,10 @@ async function commandLand(options) {
     // (its proof is for its own tree), a deploy pin, a dry run.
     // STATIC CHECKS FIRST ON THE LEASE: a fact the tree states is learned in seconds, not after the suite.
     if (merged !== headAt && process.env.WA_LANDING_STATIC_DOOR !== 'lease-off') {
-      const st = runStaticChecks(canonical);
+      const st = runStaticChecks(lane);
       if (st.failed.length) {
         mark('checks');
-        const rollback = proveRollback(canonical, dir, db, id, headAt);
+        const rollback = proveRollback(lane, dir, db, id, headAt);
         const line = st.failed.map(f => `${f.name}: ${f.tail}`).join('; ');
         finish('refused', `static_failed on the lease (${st.seconds}s, before any suite): ${line}; rolled back (${rollback.line})`, {code: 'static_failed'});
         throw new QueueError(`static_failed: ${options.branch} on ${merged.slice(0, 12)}: ${line}; nothing was pushed (${rollback.line}).`, 75, 'static_failed');
@@ -2545,32 +2556,38 @@ async function commandLand(options) {
     const train = [];
     const holderMerge = merged;
     const holderClass = (db.prepare('SELECT class FROM queue WHERE id=?').get(id) || {}).class || 'feature';
+    // PROVEN BRANCHES RIDE (golden path 12/12). Every factory branch is proven off the lease before it queues, and a
+    // proven row used to be barred from holding or riding a train - so the train never fired: 1 of the last 299
+    // landings came within 60 s of another, the median gap was 19.5 min, and parallel workers still landed one at a
+    // time. A proof is for the branch's own tree; the train runs its checks once on the MERGED tree anyway, so a proven
+    // row loses nothing by riding. WA_LANDING_TRAIN_PROVEN=0 restores the old rule.
+    const provenRide = process.env.WA_LANDING_TRAIN_PROVEN !== '0';
     const trainAllowed = process.env.WA_LANDING_TRAIN !== '0' && (options.ship || process.env.WA_LANDING_TRAIN === '1')
       && !options.offLeaseForced && merged !== headAt && !touchesTrainAlone(canonical, upstream, options.branch)
-      && !(options.ship && offLeaseProvenFor(db, options.branch, resolveCommit(canonical, options.branch)));
+      && (provenRide || !(options.ship && offLeaseProvenFor(db, options.branch, resolveCommit(canonical, options.branch))));
     if (trainAllowed) {
       const candidates = db.prepare(`SELECT id, branch FROM queue WHERE state='waiting' AND kind='landing' AND class=? AND id<>? AND alone=0 ORDER BY id LIMIT 12`).all(holderClass, id);
       for (const rider of candidates) {
         if (train.length >= TRAIN_MAX - 1) break;
         const tip = resolveCommit(canonical, rider.branch);
-        if (!tip || touchesTrainAlone(canonical, upstream, rider.branch) || offLeaseProvenFor(db, rider.branch, tip)) continue;
+        if (!tip || touchesTrainAlone(canonical, upstream, rider.branch) || (!provenRide && offLeaseProvenFor(db, rider.branch, tip))) continue;
         // Taken atomically: a row its lander withdrew a moment ago is not taken.
         if (db.prepare(`UPDATE queue SET state='riding', train=? WHERE id=? AND state='waiting'`).run(id, rider.id).changes !== 1) continue;
         const subject = gitOk(canonical, ['log', '-1', '--format=%s', rider.branch]).trim();
-        const m = git(canonical, ['merge', '--no-ff', '-m', `merge(${rider.branch}): ${subject}`, rider.branch]);
+        const m = git(lane, ['merge', '--no-ff', '-m', `merge(${rider.branch}): ${subject}`, rider.branch]);
         if (m.status !== 0) {
-          git(canonical, ['merge', '--abort']);
+          git(lane, ['merge', '--abort']);
           db.prepare(`UPDATE queue SET state='waiting', train=NULL WHERE id=? AND state='riding'`).run(rider.id);
           say(`#${id} train: #${rider.id} ${rider.branch} does not merge onto the train; it keeps its place`);
           continue;
         }
-        const sha = resolveCommit(canonical, 'HEAD');
+        const sha = resolveCommit(lane, 'HEAD');
         logRow(db, rider.id, 'merged', sha);
         logRow(db, rider.id, 'riding', JSON.stringify({train: id, merge: sha}));
         train.push({id: rider.id, branch: rider.branch, tip, merge: sha});
       }
       if (train.length) {
-        merged = resolveCommit(canonical, 'HEAD');
+        merged = resolveCommit(lane, 'HEAD');
         rerun = true;
         say(`#${id} train: ${train.length} more on this landing (${train.map(t => `#${t.id} ${t.branch}`).join(', ')}); the checks run once on ${merged.slice(0, 12)}`);
         logRow(db, id, 'train', JSON.stringify({riders: train.map(t => ({id: t.id, branch: t.branch, merge: t.merge}))}));
@@ -2602,7 +2619,7 @@ async function commandLand(options) {
       const watchdog = [path.join(SELF_ROOT, 'scripts', 'no-progress-watchdog.sh'), path.join(canonical, 'scripts', 'no-progress-watchdog.sh')].find(p => fs.existsSync(p));
       const sq = s => `'${String(s).replace(/'/g, `'\\''`)}'`;
       let captured = await captureCommand({
-        cwd: canonical, command: watchdog ? `bash ${sq(watchdog)} --name checks -- bash -c ${sq(options.checks)}` : options.checks, env: checksEnvironment(canonical, shipEnv),
+        cwd: lane, command: watchdog ? `bash ${sq(watchdog)} --name checks -- bash -c ${sq(options.checks)}` : options.checks, env: checksEnvironment(lane, shipEnv),
         log: path.join(dir, `checks-${merged.slice(0, 12)}.log`), timeoutMs: boundS * 1000,
         // THE BOUND MUST NOT MEASURE LOAD (law 7, Fable 01/12): past the bound with load1 at or above OVERRUN_LOAD the
         // run goes on, one bound at a time, and the row says it was slow under load; below it, it is an overrun.
@@ -2617,7 +2634,7 @@ async function commandLand(options) {
       try { const sp = JSON.parse(fs.readFileSync(phasesFile, 'utf8')); for (const [k, v] of Object.entries(sp)) phases[`ship_${k}`] = Number(v) || 0; fs.rmSync(phasesFile, {force: true}); } catch {}
       if (captured.overrun) {
         mark('checks');
-        const rollback = proveRollback(canonical, dir, db, id, headAt);
+        const rollback = proveRollback(lane, dir, db, id, headAt);
         finish('refused', captured.stalled ? `checks_overrun: the checks made no progress (STALLED: no output, no CPU, no lock wait for WA_STALL_S) on ${merged.slice(0, 12)} and were stopped; rolled back to ${headAt.slice(0, 12)} (${rollback.line}); evidence ${captured.log}` : `checks_overrun: the checks passed their bound of ${boundS}s (2x the median checks phase, cap 900 s) on ${merged.slice(0, 12)} and were stopped; rolled back to ${headAt.slice(0, 12)} (${rollback.line}); evidence ${captured.log}`);
         throw new QueueError(`checks_overrun: ${options.checks} ran past its bound of ${boundS}s on ${merged.slice(0, 12)} and was stopped. Not a verdict on ${options.branch}: the merge was rolled back to ${headAt.slice(0, 12)} (${rollback.line}), nothing was pushed, and the next row is granted. The log so far is ${captured.log}.`, 75, 'checks_overrun');
       }
@@ -2638,7 +2655,7 @@ async function commandLand(options) {
         say(`#${id} the failures are the machine, not the tree (${outcome.why}); retrying ${options.checks} once, serially`);
         const retryStarted = Date.now();
         captured = await captureCommand({
-          cwd: canonical, command: options.checks, env: checksEnvironment(canonical, {WA_FAST_JOBS: '1', WA_FAST_SERIAL: '1'}),
+          cwd: lane, command: options.checks, env: checksEnvironment(lane, {WA_FAST_JOBS: '1', WA_FAST_SERIAL: '1'}),
           log: path.join(dir, `checks-${merged.slice(0, 12)}-retry.log`),
         });
         took = Math.round((Date.now() - retryStarted) / 1000);
@@ -2697,24 +2714,24 @@ async function commandLand(options) {
           for (const t of train) db.prepare("UPDATE queue SET state='waiting', train=NULL WHERE id=? AND state='riding'").run(t.id);
           say(`#${id} train red: ${names.length ? names.map(n => n.name).join(', ') : 'no failing name recorded'} ${suspect ? `reads what this row (${options.branch}) changed` : 'points at no single rider'}; every rider goes back to its place and this row is judged alone`);
         }
-        git(canonical, ['reset', '-q', '--hard', holderMerge]);
+        git(lane, ['reset', '-q', '--hard', holderMerge]);
         train.length = 0;
         for (const t of keep) {
           const subject = gitOk(canonical, ['log', '-1', '--format=%s', t.branch]).trim();
-          const m = git(canonical, ['merge', '--no-ff', '-m', `merge(${t.branch}): ${subject}`, t.branch]);
-          if (m.status !== 0) { git(canonical, ['merge', '--abort']); db.prepare("UPDATE queue SET state='waiting', train=NULL WHERE id=? AND state='riding'").run(t.id); continue; }
-          const sha = resolveCommit(canonical, 'HEAD');
+          const m = git(lane, ['merge', '--no-ff', '-m', `merge(${t.branch}): ${subject}`, t.branch]);
+          if (m.status !== 0) { git(lane, ['merge', '--abort']); db.prepare("UPDATE queue SET state='waiting', train=NULL WHERE id=? AND state='riding'").run(t.id); continue; }
+          const sha = resolveCommit(lane, 'HEAD');
           logRow(db, t.id, 'merged', sha);
           train.push({...t, merge: sha});
         }
-        merged = resolveCommit(canonical, 'HEAD');
+        merged = resolveCommit(lane, 'HEAD');
         fs.rmSync(failedFile, {force: true});
         say(`#${id} train: running ${options.checks} again on ${merged.slice(0, 12)} (${train.length} rider(s))`);
-        captured = await captureCommand({cwd: canonical, command: options.checks, env: checksEnvironment(canonical, shipEnv),
+        captured = await captureCommand({cwd: lane, command: options.checks, env: checksEnvironment(lane, shipEnv),
           log: path.join(dir, `checks-${merged.slice(0, 12)}.log`), timeoutMs: boundS * 1000});
         if (captured.overrun) {
           mark('checks');
-          const rollback = proveRollback(canonical, dir, db, id, headAt);
+          const rollback = proveRollback(lane, dir, db, id, headAt);
           finish('refused', `checks_overrun: the train re-run passed its bound of ${boundS}s on ${merged.slice(0, 12)}; rolled back to ${headAt.slice(0, 12)} (${rollback.line})`);
           throw new QueueError(`checks_overrun: the train re-run passed its bound of ${boundS}s on ${merged.slice(0, 12)}; nothing was pushed (${rollback.line}).`, 75, 'checks_overrun');
         }
@@ -2729,7 +2746,7 @@ async function commandLand(options) {
       fs.rmSync(failedFile, {force: true});
       if (outcome.verdict !== 'pass') {
         mark('checks');
-        const rollback = proveRollback(canonical, dir, db, id, headAt);
+        const rollback = proveRollback(lane, dir, db, id, headAt);
         const detail = describeRun(judged.run);
         if (outcome.verdict === 'environment') {
           finish('refused', `environment_blocked: the checks could not run on ${merged.slice(0, 12)} (unchanged after a serial retry): ${outcome.why}; rolled back to ${headAt.slice(0, 12)} (${rollback.line})`);
@@ -2761,12 +2778,12 @@ async function commandLand(options) {
     if (merged === headAt) {
       say(`#${id} deploy gate skipped: main did not move (${merged.slice(0, 12)} is already origin/main)`);
     } else {
-      gate = deployGate({root: canonical, commit: merged, dir, say: line => say(`#${id} ${line}`)});
+      gate = deployGate({root: lane, commit: merged, dir, say: line => say(`#${id} ${line}`)});
       for (const check of gate.checks) {
         say(`#${id} deploy gate ${check.state === 'ok' ? 'ok' : check.state.toUpperCase()}: ${check.name} - ${check.detail}`);
       }
       if (!gate.ok) {
-        const rollback = proveRollback(canonical, dir, db, id, headAt);
+        const rollback = proveRollback(lane, dir, db, id, headAt);
         finish('refused', `undeployable: ${gate.why}; rolled back to ${headAt.slice(0, 12)} (${rollback.line})`);
         throw new QueueError(`undeployable: a deploy of this tree cannot work, and a landing is what makes a commit installable.\n${gate.why}\n`
           + `  These are the deploy's own preconditions (scripts/lib/deploy-gate.mjs): ${gate.checks.map(check => `${check.name}=${check.state}`).join(', ')}.\n`
@@ -2813,7 +2830,7 @@ async function commandLand(options) {
         ? `origin/main moved to ${String(remoteNow).slice(0, 12)} while this landing held the lease (its base is ${upstream.slice(0, 12)})`
         : !ownOnly ? `the pushed range ${upstream.slice(0, 12)}..${merged.slice(0, 12)} has ${line.length} first-parent commit(s), not only this landing's merge`
         : `the pushed range carries ${foreign.length} other landing merge(s) that origin/main does not have: ${foreign.map(entry => entry.slice(0, 12) + entry.slice(40, 140)).join('; ')} - ${options.branch} was cut from a canonical main a landing was holding; rebuild it from origin/main`;
-      const rollback = proveRollback(canonical, dir, db, id, headAt);
+      const rollback = proveRollback(lane, dir, db, id, headAt);
       finish('refused', `push_range_foreign: ${why}; rolled back to ${headAt.slice(0, 12)} (${rollback.line})`);
       throw new QueueError(`push_range_foreign: ${why}. Nothing was pushed; the merge was rolled back (${rollback.line}).`, 75, 'push_range_foreign');
     }
@@ -2821,7 +2838,8 @@ async function commandLand(options) {
     // Each rider has its own record of the same decision.
     logRow(db, id, 'push-decided', merged);
     for (const t of train) logRow(db, t.id, 'push-decided', merged);
-    const push = git(canonical, ['push', 'origin', 'main']);
+    // THE PUSH IS THE LANE'S, BY AN EXPLICIT REFSPEC: the lane holds the merged tree; main is the one ref it advances.
+    const push = git(lane, ['push', 'origin', `${merged}:refs/heads/main`]);
     if (push.status !== 0) {
       finish('refused', `push_failed: ${String(push.stderr || '').trim().split('\n').slice(-3).join(' | ')}`);
       throw new QueueError(`push_failed: ${String(push.stderr || '').trim().split('\n').slice(-3).join(' | ')}; the merge is local only (main is unchanged on origin)`, 75, 'push_failed');
@@ -2832,6 +2850,24 @@ async function commandLand(options) {
       throw new QueueError(`readback_mismatch: pushed ${merged.slice(0, 12)} but origin/main reads ${readback.slice(0, 12)}`, 76, 'readback_mismatch');
     }
     pushed = true;
+    // THE OPERATOR'S CHECKOUT IS CATCH-UP, NOT THE LANDING (EVOLUTION-PLAN section 4): the lane landed and pushed, and
+    // the canonical checkout is fast-forwarded to it only when it is clean and on main - a move that publishes nothing
+    // and merges nothing. A tree a session is using is named, never moved.
+    {
+      const canonicalRef = gitOk(canonical, ['symbolic-ref', '--short', '-q', 'HEAD']).trim();
+      const canonicalDirtNow = canonicalDirt(canonical);
+      const canonicalHead = resolveCommit(canonical, 'HEAD');
+      if (canonicalHead === merged) {
+        // already there (a landing that did not move main, or a lander that ran on the canonical tree)
+      } else if (canonicalRef !== 'main' || canonicalDirtNow.dirty) {
+        say(`#${id} canonical ${canonical} left at ${String(canonicalHead).slice(0, 12)} (${canonicalRef === 'main' ? `${canonicalDirtNow.count} uncommitted change(s)` : `HEAD on '${canonicalRef || 'detached'}'`}): the landing was the lane's; origin/main is ${merged.slice(0, 12)}`);
+      } else {
+        const catchUp = git(canonical, ['merge', '--ff-only', merged]);
+        say(catchUp.status === 0
+          ? `#${id} canonical ${canonical} fast-forwarded to ${merged.slice(0, 12)} (clean and on main; the landing itself was the lane's)`
+          : `#${id} canonical ${canonical} was NOT fast-forwarded (${String(catchUp.stderr || catchUp.stdout || '').trim().split('\n').slice(-1)[0]}); origin/main is ${merged.slice(0, 12)}`);
+      }
+    }
     for (const t of train) {
       const why = `${t.branch} landed at ${merged.slice(0, 12)} on train #${id} (its merge ${t.merge.slice(0, 12)})`;
       db.prepare("UPDATE queue SET state='landed', reason=?, ended_at=? WHERE id=? AND state='riding'").run(why, now(), t.id);
@@ -2871,17 +2907,69 @@ async function commandLand(options) {
       // A merge that was not pushed is not a landing: the canonical tree goes back to where this landing
       // started, and the merge stays reachable on a ref (nothing anybody saw is destroyed).
       let rollback = '';
-      const head = resolveCommit(canonical, 'HEAD');
+      const head = resolveCommit(lane || canonical, 'HEAD');
       if (!pushed && startedAt && head && head !== startedAt) {
         const keep = `refs/wa/abandoned/${head.slice(0, 12)}`;
         const kept = git(canonical, ['update-ref', keep, head]).status === 0;
-        const proof = proveRollback(canonical, dir, db, id, startedAt);
+        const proof = proveRollback(lane || canonical, dir, db, id, startedAt);
         rollback = `; rolled back to ${startedAt.slice(0, 12)} (${proof.line}${kept ? `, merge kept on ${keep}` : ''})`;
       }
       finish('abandoned', `error: ${error.code || 'failed'}: ${String(error.message).split('\n')[0]}${rollback}`);
     }
     throw error;
   }
+}
+
+// ---- the lane tree: one fixed worktree a landing owns -----------------------------------------------------------
+//
+// EVOLUTION-PLAN section 4, and the failure it names: a proof used to run in the node's own canonical checkout (on this
+// node /home/victor/wasm-agent/checkout), and it died with "the tree moved under the run" whenever a session or the
+// operator moved that tree. The lane fixes that with ONE worktree at a fixed path under the repository's common git dir
+// - inside the repository, never the operator's checkout - that no session owns and nobody moves, and that every
+// landing resets to the base it merges onto before it merges. <git common dir>/wa-factory/lane-tree; a caller may name
+// another path with WA_LANDING_LANE_TREE (the lane row does, to judge its own lane).
+//
+// It is CREATED DETACHED AND READ BACK (law 4, Fable 01/12): HEAD is the base and the tree is clean, or the landing
+// refuses with lane_not_pinned rather than merging into a tree that cannot say what it is. Nothing in this function
+// touches the canonical checkout except to read its worktree list and its object store.
+function laneTree(canonical, base, {db = null, say = () => {}} = {}) {
+  const lane = path.resolve(process.env.WA_LANDING_LANE_TREE || path.join(gitCommonDir(canonical), 'wa-factory', 'lane-tree'));
+  const listed = () => gitOk(canonical, ['worktree', 'list', '--porcelain']).split(/\n\n+/)
+    .map(block => (block.split('\n').find(line => line.startsWith('worktree ')) || '').slice('worktree '.length).trim())
+    .filter(Boolean);
+  const registered = listed().includes(lane) && git(lane, ['rev-parse', '--git-dir']).status === 0;
+  if (!registered) {
+    fs.rmSync(lane, {recursive: true, force: true});
+    git(canonical, ['worktree', 'prune']);
+    const add = git(canonical, ['worktree', 'add', '--detach', '-q', lane, base]);
+    if (add.status !== 0) {
+      throw new QueueError(`lane_unavailable: cannot create the lane worktree ${lane} at ${base.slice(0, 12)}: ${String(add.stderr || add.stdout || '').trim().split('\n').slice(-2).join(' | ')}; nothing was merged`, 76, 'lane_unavailable');
+    }
+    say(`the lane tree ${lane} was created at ${base.slice(0, 12)} (one fixed tree, no session owns it)`);
+  } else if (db) {
+    // WHAT A DEAD LANDER LEFT IN IT, decided by the queue's own recovery rule (recoverUnpushed): a merge whose row
+    // recorded the push decision is pushed and read back; anything else is kept on a rescue ref and put back. A refusal
+    // here never blocks the queue - the lane is nobody's tree, so its residue is named and kept, never held.
+    const residue = resolveCommit(lane, 'HEAD');
+    if (residue && residue !== resolveCommit(canonical, 'origin/main')) {
+      const recovered = recoverUnpushed({canonical: lane, db, apply: true, say});
+      say(`the lane held ${residue.slice(0, 12)} from an earlier landing: ${recovered.action}${recovered.reason ? ` - ${recovered.reason}` : ''}`);
+      if (recovered.action === 'refused' || recovered.action === 'none' || recovered.action === 'would_roll_back') {
+        const keep = `refs/wa/lane/${residue.slice(0, 12)}`;
+        if (git(lane, ['update-ref', keep, residue]).status === 0) say(`the lane's ${residue.slice(0, 12)} is kept on ${keep}`);
+      }
+    }
+  }
+  // PINNED BEFORE IT IS TRUSTED: detached at exactly the base, nothing uncommitted, read back.
+  git(lane, ['merge', '--abort']);
+  git(lane, ['reset', '-q', '--hard', base]);
+  git(lane, ['clean', '-qfd']);
+  const head = resolveCommit(lane, 'HEAD');
+  const dirt = canonicalDirt(lane);
+  if (head !== base || dirt.dirty) {
+    throw new QueueError(`lane_not_pinned: the lane tree ${lane} is at ${String(head).slice(0, 12)}${dirt.dirty ? ` with ${dirt.count} uncommitted change(s)` : ''}, not at ${base.slice(0, 12)} clean; nothing was merged`, 76, 'lane_not_pinned');
+  }
+  return lane;
 }
 
 // A REFUSAL PROVES ITS ROLLBACK (Fable 01/12). "rolled back to <base>" was a sentence: the reset's status went only into

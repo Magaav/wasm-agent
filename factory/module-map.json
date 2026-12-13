@@ -26931,6 +26931,24 @@
       "note": "one factory-pipeline file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
     },
     {
+      "id": "pipeline-lib-main-build",
+      "kind": "shell",
+      "paths": [
+        "scripts/lib/main-build.sh"
+      ],
+      "checks": [
+        "fast-binary",
+        "main-health",
+        "main-health-grades-the-tip",
+        "required-rows",
+        "onebuild",
+        "onebuild-hold",
+        "build-store",
+        "fast-rows"
+      ],
+      "note": "main's binaries kept by commit (golden path 12/12): health writes them, the fast path and the engine selection read them"
+    },
+    {
       "id": "pipeline-lib-build-times",
       "kind": "shell",
       "paths": [
