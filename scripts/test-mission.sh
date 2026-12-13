@@ -770,6 +770,20 @@ else
   out=$(run start noread); has "$out" 'started noread' 'with the unplaceable process gone, the launch happens'
   wait_done noread || fail 'the launch after the unreadable-cwd row wrote no done marker'
 fi
+# 13/12: a row older than the process that now holds its pid is a pid the kernel reused (after a reboot), not a
+# writer: pid 1 started at boot, so a row written before it (started_at 1) cannot name it.
+if ! readlink /proc/1/cwd >/dev/null 2>&1; then
+  out=$(run stage reused main "$WORK/brief.md"); [ $? = 0 ] || fail "stage reused: $out"
+  sqlite3 "$NODEHOME/memory.db" \
+    "insert into session_presence(session_id,pid,boot,role,started_at,heartbeat_at) values('cdcdcdcd-1313-2424-3535-464646464646',1,'boot-old','master',1,1)" \
+    || fail 'cannot insert the reused-pid row'
+  s=$(status_of reused)
+  case "$(field "$s" run)" in unknown*) fail "a row older than the process holding its pid must not read unknown, got: '$(field "$s" run)'" ;; *) ok ;; esac
+  out=$(run start reused); has "$out" 'started reused' 'a reused pid does not block the launch'
+  wait_done reused || fail 'the launch past a reused pid wrote no done marker'
+  sqlite3 "$NODEHOME/memory.db" "delete from session_presence where session_id='cdcdcdcd-1313-2424-3535-464646464646'" \
+    || fail 'cannot drop the reused-pid row'
+fi
 
 # ================================================================ round 5, item 3: the start window closes on
 # run.pid, never on a clock. A runner that ENDS before writing one (95 wrong node, 96 cannot cd, 98 no env)
