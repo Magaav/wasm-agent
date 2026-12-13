@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The MODULE release beside the node release (factory-ground-up item 1, 10/12): run from a tree, it writes the
 # engine's lock for that tree, publishes only the artifacts the channel lacks, stages the release folder and
-# verifies it with the modules' own fixtures, in-process. `wa release cut` runs it as its advisory `engine` step
+# verifies it with the modules' own fixtures, in-process. `wa factory release` runs it as its advisory `engine` step
 # (lua/core/land.lua impl.engine), which then signs <out>/SHA256SUMS with the release key - the same signer and
 # the same verifier as the node release, so there is no second signing scheme.
 #

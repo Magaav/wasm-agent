@@ -278,40 +278,46 @@ do
   shaped(a, "release/released")
   check(a.state == "released" and a.next == "wa factory deploy", "a commit a release installs is released, and the next door is deploy")
   check(has(table.concat(a.facts, "\n"), "node-bbbbbbbbbbbb"), "with its tag")
-  check(not did(ran, "wa release cut") and not did(ran, "factory-health.sh"), "and nothing is cut or judged again")
+  check(not did(ran, "wa factory release") and not did(ran, "factory-health.sh"), "and nothing is cut or judged again")
 end
 do
   local F, ran = world({ { "list-units 'wa-release-cut-", 0, "wa-release-cut-9.service" }, { "grep '^land:'", 0, "land: artifacts: building" } })
   local a = door.release(F, {})
   shaped(a, "release/cutting")
   check(a.state == "cutting" and has(table.concat(a.facts, "\n"), "land: artifacts: building"), "a cut that runs is cutting, with its last step")
-  check(not did(ran, "wa release cut"), "and a second cut is not started beside it")
+  check(not did(ran, "wa factory release"), "and a second cut is not started beside it")
 end
 do
   local F, ran = world({}, with({ base = MAIN, run = "release-2", publish = { state = "published", tag = "node-b" } }))
   local a = door.release(F, {})
   shaped(a, "release/published")
-  check(a.state == "published, not yet installable" and not did(ran, "wa release cut"), "a published cut whose assets do not answer yet is not cut again")
+  check(a.state == "published, not yet installable" and not did(ran, "wa factory release"), "a published cut whose assets do not answer yet is not cut again")
 end
 do
+  -- ASKING AGAIN CONTINUES A STOPPED CUT, AND ONLY THAT CUT (EVOLUTION-PLAN.md section 5, 12/12: --resume is
+  -- retired; the verb asked again is how its work is followed, and asking again starts nothing twice).
   local stopped = with({ base = MAIN, run = "release-2", result = "stopped", stopped_at = "artifacts", stop_detail = "couldn't create a temp dir" })
-  local F, ran = world({}, stopped)
+  local F, ran = world({ { "wa factory release --run ", 1, "release: refused(release_gate_red): the gate is red\nrelease: next: fix what it names" } }, stopped)
   local a = door.release(F, {})
   shaped(a, "release/stopped")
-  check(a.state == "cut stopped" and a.code == 1 and a.next == "wa factory release --resume", "a stopped cut is said with its step, and resuming is the next command")
-  check(has(table.concat(a.facts, "\n"), "couldn't create a temp dir") and not did(ran, "wa release cut"), "with the detail, and nothing resumed unasked")
-  F, ran = world({}, stopped)
-  a = door.release(F, { resume = true })
-  check(a.state == "cut resumed" and did(ran, "wa release cut --run 'release-2' --resume"), "--resume continues that cut")
+  check(a.state == "resume refused" and a.code == 1 and a.next == "wa factory release", "a stopped cut is continued by the same door, and its refusal is that answer: " .. a.state)
+  check(has(table.concat(a.facts, "\n"), "couldn't create a temp dir"), "with the step it stopped at and the detail")
+  check(did(ran, "wa factory release --run 'release-2'") ~= nil, "by naming the SAME run: " .. tostring(did(ran, "wa factory release --run")))
+  check(not did(ran, "--no-deploy"), "and no new cut is started beside it")
+  local R, rran = world({ { "wa factory release --run 'release-2'", 0, "release: resuming run release-2" } }, stopped)
+  local r = door.release(R, {})
+  shaped(r, "release/stopped then resumed")
+  check(r.state == "cut resumed" and r.code == 0 and has(table.concat(r.facts, "\n"), "resuming run release-2"), "and a cut that continues says so, in its own words")
+  check(did(rran, "wa factory release --run 'release-2'") ~= nil and not did(rran, "--no-deploy"), "one resumption, no second cut")
 end
 do
   local green = { ["/health.json"] = json.encode({ sha = MAIN, verdict = "green", at = "2026-12-07T14:02:25Z" }) }
-  local F, ran = world({ { "wa release cut --commit", 0, "release: queued in wa-release-cut-5: it builds\nrelease: follow it with x" } }, green)
+  local F, ran = world({ { "wa factory release --commit", 0, "release: queued in wa-release-cut-5: it builds\nrelease: follow it with x" } }, green)
   local a = door.release(F, {})
   shaped(a, "release/cut started")
-  check(a.state == "cut started" and did(ran, "wa release cut --commit " .. MAIN), "a commit health judged green is cut, by the one release path")
-  check(did(ran, "wa release cut --commit " .. MAIN .. " --no-deploy") ~= nil, "and the cut deploys no peer: a peer failure is never this release's (08/12: three cuts exited 1 on openclaw)")
-  F, ran = world({ { "wa release cut --commit", 1, "release: refused(release_commit_not_judged): no verdict\nrelease: next: wa factory health" } }, green)
+  check(a.state == "cut started" and did(ran, "wa factory release --commit " .. MAIN), "a commit health judged green is cut, by the one release path")
+  check(did(ran, "wa factory release --commit " .. MAIN .. " --no-deploy") ~= nil, "and the cut deploys no peer: a peer failure is never this release's (08/12: three cuts exited 1 on openclaw)")
+  F, ran = world({ { "wa factory release --commit", 1, "release: refused(release_commit_not_judged): no verdict\nrelease: next: wa factory health" } }, green)
   a = door.release(F, {})
   shaped(a, "release/cut refused")
   check(a.state == "cut refused" and a.code == 1 and has(table.concat(a.facts, "\n"), "release_commit_not_judged"), "a refusal of the cut is carried in its own words")
@@ -326,14 +332,14 @@ do
   local a = door.release(F, {})
   shaped(a, "release/lua only")
   check(a.state == "released (Lua only)" and a.code == 0 and a.next == "wa factory deploy", "a finished Lua-only cut is released, and the next door is deploy")
-  check(not did(ran, "wa release cut"), "and no second cut is started for it")
+  check(not did(ran, "wa factory release"), "and no second cut is started for it")
   check(has(table.concat(a.facts, "\n"), "node-e77432a309bc") and has(table.concat(a.facts, "\n"), "0 component bytes"), "the answer names the cover and the bytes it moved")
 end
 do
   local F, ran = world({}, { ["/health.json"] = json.encode({ sha = MAIN, verdict = "red", at = "t", failed = { { name = "scripts/test-y.lua" } }, log = "/l" }) })
   local a = door.release(F, {})
   shaped(a, "release/red")
-  check(a.state == "main is red" and a.code == 1 and not did(ran, "wa release cut"), "a red main is not cut")
+  check(a.state == "main is red" and a.code == 1 and not did(ran, "wa factory release"), "a red main is not cut")
   check(has(table.concat(a.facts, "\n"), "scripts/test-y.lua"), "and the red rows are named")
 end
 do
@@ -341,17 +347,17 @@ do
   local F, ran = world({ { "kill -0 -- -77", 0 } }, old)
   local a = door.release(F, {})
   shaped(a, "release/judging")
-  check(a.state == "health is judging" and not did(ran, "factory-health.sh") and not did(ran, "wa release cut"), "a commit health is judging is neither cut nor judged twice")
+  check(a.state == "health is judging" and not did(ran, "factory-health.sh") and not did(ran, "wa factory release"), "a commit health is judging is neither cut nor judged twice")
   F, ran = world({}, old)
   a = door.release(F, {})
   shaped(a, "release/health started")
-  check(a.state == "health started" and did(ran, "factory-health.sh") and not did(ran, "wa release cut"), "a commit nobody judges gets a health run, never a cut")
+  check(a.state == "health started" and did(ran, "factory-health.sh") and not did(ran, "wa factory release"), "a commit nobody judges gets a health run, never a cut")
 end
 do
   local F, ran = world({ { "rev-parse --verify -q 'deadbeef^{commit}'", 0, SHA } })
   local a = door.release(F, { commit = "deadbeef" })
   shaped(a, "release/not on main")
-  check(a.state == "not on main" and a.code == 1 and not did(ran, "wa release cut"), "a commit that is not on main is not released")
+  check(a.state == "not on main" and a.code == 1 and not did(ran, "wa factory release"), "a commit that is not on main is not released")
 end
 
 -- ----------------------------------------------------------------------------------------------------- deploy

@@ -30,7 +30,7 @@
 # config/release-keys.txt) - the shape scripts/test-install.sh builds. A file: channel needs the product's own
 # opt-in variables, and this script sets them for exactly those calls and no others (an allow-list).
 #
-# THE OUTPUT IS A CONTRACT (wa release cut's `fresh` step parses it):
+# THE OUTPUT IS A CONTRACT (wa factory release's `fresh` step parses it):
 #   stdout  the transcript, and one line per proof, tab separated:
 #             proof<TAB>fresh|aarch64|upgrade|macos|windows<TAB><target or -><TAB>proved|not_proved<TAB><detail>
 #   stderr  fresh-install: <name>: <detail> for a refusal, which names the step's failure.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/release-lua-only.sh - which step set does a release need? A decision for `wa release cut`, never a
+# scripts/release-lua-only.sh - which step set does a release need? A decision for `wa factory release`, never a
 # publisher (the cut is the one release path: scripts/test-one-release-path.sh).
 #
 # WHAT THIS CAN FAIL ON:

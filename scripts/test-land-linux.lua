@@ -1,6 +1,6 @@
--- `wa land` -- THE PUBLIC LINUX CHANNEL: the `linux` step of a release (`wa release cut`).
+-- `wa land` -- THE PUBLIC LINUX CHANNEL: the `linux` step of a release (`wa factory release`).
 --
--- WHY THIS ROW EXISTS (Fable, 22/11). `wa release cut` published `node-<sha12>` releases and nothing else, so
+-- WHY THIS ROW EXISTS (Fable, 22/11). `wa factory release` published `node-<sha12>` releases and nothing else, so
 -- `releases/index-linux.json` - the channel a machine with NO node installs from (`scripts/install.sh` ->
 -- `scripts/linux/bootstrap.sh`) - was never written by a cut. Measured 22/11: six node releases cut in one day,
 -- the channel's newest x86_64 entry 23 days old (`v0.1.0-alpha.13` at `d80d86bd`, 30/10), and the fresh-install

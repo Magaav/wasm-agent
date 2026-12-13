@@ -43,7 +43,7 @@ M.UNKNOWN = "unknown build"
 -- READERS, so the number is written once and nowhere else:
 --   * the BINARY embeds it at build time (`rust/wa-host/build.rs` and `rust/wa-capabilities/build.rs` both
 --     extract this line) - that is how a shell script or `wa --version` knows it without a checkout;
---   * `wa release cut` reads it, computes the next one, and writes this line in the commit that publishes the
+--   * `wa factory release` reads it, computes the next one, and writes this line in the commit that publishes the
 --     release (`M.tree_version` / `M.next_version`, lua/core/land.lua);
 --   * `M.product_version()` below is the surface reader: the BINARY's answer first (an installed node has no
 --     tree), this constant when the binary is older than the field.

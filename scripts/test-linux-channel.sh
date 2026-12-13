@@ -18,7 +18,7 @@
 #
 # WHAT IT DOES NOT COVER: the bundle itself. `scripts/release-linux.sh` is the fixture's own stand-in here (it
 # would otherwise compile the whole node twice), so the cargo/zig build is not exercised by this suite - it is
-# exercised by the next real `wa release cut`, and by `scripts/release-linux.sh --local` by hand. The signing
+# exercised by the next real `wa factory release`, and by `scripts/release-linux.sh --local` by hand. The signing
 # key is the committed fixture key (tests/fixtures/release-sign/keys.txt), never the vault's.
 #
 # Hermetic by construction: its own HOME, its own git repository, its own gh. No network, no vault, no cargo,

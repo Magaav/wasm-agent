@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# ONE RELEASE PATH (Victor 04/12): a release is cut by ONE entry, on command - `wa release cut` (lua/core/land.lua) -
+# ONE RELEASE PATH (Victor 04/12): a release is cut by ONE entry, on command - `wa factory release` (lua/core/land.lua) -
 # and this row fails when a second path appears.
 #
-# WHY. Until 04/12 there were two. `wa release cut` cut releases; and the orch-release unit (a .path on
+# WHY. Until 04/12 there were two. `wa factory release` cut releases; and the orch-release unit (a .path on
 # artifacts.tsv plus a 10-minute timer) ran factory/release-lane.sh -> scripts/factory-artifact.sh build, which built,
 # signed and published the node binaries of the newest health-green commit by itself. Measured that day: the second
 # one failed every 10 minutes on 15bb4b160acc while the first shipped v0.1.4 from the same commit. The ruling was one
@@ -28,7 +28,7 @@ pattern="$(printf '%s\n' $PUBLISHERS | sed 's/\./\\./g' | paste -sd'|')"
 
 # <file>|<why it may name a publisher>. ONE of them runs any: the path.
 NAMERS="$(cat <<'EOF'
-lua/core/land.lua|THE PATH: wa release cut runs them, each in its own step
+lua/core/land.lua|THE PATH: wa factory release runs them, each in its own step
 factory/module-map.json|the module map lists each script by path so a change selects its checks (C1); runs none
 rust/wa-operations-runner/src/operations.rs|a unit test's fixture strings (a chmod line, an operation_kind case); runs none
 scripts/check-linux-channel-fresh.sh|a message that points at the cut's linux step; runs none
@@ -85,7 +85,7 @@ ok '! rowsof | cut -d"|" -f1,2 | grep -qiE "release"' 'no factory unit is named 
 releasing=""
 while IFS='|' read -r name script _; do
   [ -f "$ROOT/factory/$script" ] || continue
-  if grep -nE "$pattern|wa release cut|gh release (create|upload)" "$ROOT/factory/$script" | grep -qvE '^[0-9]+:[[:space:]]*#'; then releasing="$releasing $script"; fi
+  if grep -nE "$pattern|wa factory release|gh release (create|upload)" "$ROOT/factory/$script" | grep -qvE '^[0-9]+:[[:space:]]*#'; then releasing="$releasing $script"; fi
 done < <(rowsof)
 ok '[ -z "$releasing" ]' "no script a factory unit runs names a publisher or the cut${releasing:+ - but:$releasing}"
 
@@ -94,7 +94,7 @@ ok '[ ! -e "$ROOT/factory/release-lane.sh" ]' 'factory/release-lane.sh does not 
 ok 'grep -q "refused(one_release_path)" "$ROOT/scripts/factory-artifact.sh"' 'scripts/factory-artifact.sh refuses build by name (scripts/test-factory-artifact.sh runs it)'
 
 # ---- 4. the map
-ok 'grep -q "^## One release path" "$ROOT/factory/MAP.md" && grep -q "wa release cut" "$ROOT/factory/MAP.md"' 'factory/MAP.md names the one entry'
+ok 'grep -q "^## One release path" "$ROOT/factory/MAP.md" && grep -q "wa factory release" "$ROOT/factory/MAP.md"' 'factory/MAP.md names the one entry'
 
 if [ "$failed" = 0 ]; then echo "PASS test-one-release-path ($checks checks)"; exit 0; fi
 echo "FAIL test-one-release-path ($failed of $checks check(s) failed)"; exit 1

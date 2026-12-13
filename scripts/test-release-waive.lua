@@ -1,4 +1,4 @@
--- `wa release cut --waive <check>=<evidence> --waive-reason <text>` (Fable 01/12, law 9): a gate check not run here is
+-- `wa factory release --waive <check>=<evidence> --waive-reason <text>` (Fable 01/12, law 9): a gate check not run here is
 -- recorded as WAIVED with its evidence path and sha256 - never passed, never kept - and a waiver with no evidence
 -- is refused by name. Measured 01/12 17:31Z: cargo-codemode's filter matched 0 tests since 2f31fc6f0 (28/11).
 --

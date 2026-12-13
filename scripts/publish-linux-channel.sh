@@ -2,7 +2,7 @@
 # Publish the PUBLIC Linux bundle channel for one commit: build the bundles, sign them, upload them, and write
 # the index entry `scripts/install.sh` -> `scripts/linux/bootstrap.sh` install from.
 #
-# WHY (Fable, 22/11). The public installer reads `releases/index-linux.json`, and `wa release cut` published
+# WHY (Fable, 22/11). The public installer reads `releases/index-linux.json`, and `wa factory release` published
 # only `node-<sha12>` releases. Measured 22/11: six node releases cut that day, the channel's newest x86_64
 # entry 23 days old (`v0.1.0-alpha.13` at `d80d86bd`, 30/10), and the fresh-install proof died with
 # `core_lib_unreachable` (404 on `scripts/lib/release-signing.sh` at that commit). A machine with no node
@@ -10,7 +10,7 @@
 # of them was being published.
 #
 # THE TAG: `v<version>` - `v0.1.0`, then `v0.1.1`, one release per cut, from the tree's ONE version owner (the
-# `VERSION` file, which `wa release cut` writes). It used to be `wa-linux-<sha12>`, one tag per commit, and the
+# `VERSION` file, which `wa factory release` writes). It used to be `wa-linux-<sha12>`, one tag per commit, and the
 # channel was a third numbering beside the product's (Victor, 22/11: "make v0.1.0 be reflected into the entrance
 # ... each release we add v0.1.0 then v0.1.1"). Deliberately NOT the `node-<sha12>` release: that one's
 # SHA256SUMS + SHA256SUMS.sig are the node binaries' own trust root (scripts/publish-node-binaries.sh), and a
@@ -23,7 +23,7 @@
 # is made by wa-vault's `release-signing` key and verified here against the keys this tree trusts.
 #
 # WHAT IT DOES NOT DO: commit or push `releases/index-linux.json`. The index is the trust root and it is a
-# commit on `main`; the caller that owns a checkout and a credential (`wa release cut`'s linux step) commits
+# commit on `main`; the caller that owns a checkout and a credential (`wa factory release`'s linux step) commits
 # exactly that one path and reads it back. A script that also pushed main would be a second, unreviewed way to
 # move the source of truth.
 #
@@ -41,7 +41,7 @@
 #   --check          print what would be built and published; build nothing, upload nothing
 #   --no-publish     build and sign the bundles, then stop: no gh, no index write, no upload (a proof run)
 #   --build-only     build the bundles and write SHA256SUMS, then stop UNSIGNED - for a run whose signer is
-#                    another node (`wa release cut --signer <node>`): that node signs, then --upload-only finishes
+#                    another node (`wa factory release --signer <node>`): that node signs, then --upload-only finishes
 #   --upload-only    do not build: verify the signed sums this directory already holds, upload, write the entry
 #                    (the second half of a deferred signature; it refuses an unsigned directory)
 #
@@ -89,7 +89,7 @@ short=$(printf '%.12s' "$commit")
 # THE VERSION IS THE TREE'S, not a second number decided here: the tag is `v` + the first line of `VERSION`.
 if [ -z "$tag" ]; then
   version_source="$tree/lua/core/build_identity.lua"
-  [ -f "$version_source" ] || fail "version_missing: $version_source (the one owner of the product version, M.PRODUCT_VERSION; wa release cut writes it)"
+  [ -f "$version_source" ] || fail "version_missing: $version_source (the one owner of the product version, M.PRODUCT_VERSION; wa factory release writes it)"
   product=$(grep -m1 'M[.]PRODUCT_VERSION' "$version_source" | sed 's/.*= *//' | tr -d '"' | tr -d ' \r')
   [ -n "$product" ] || fail "version_missing: $version_source has no M.PRODUCT_VERSION line"
   tag="v$product"
