@@ -910,6 +910,13 @@ impl Inner {
     }
 
     fn exchange(&mut self, method: &str, args: Value) -> Result<Value, Failure> {
+        let started = wire_trace().map(|_| std::time::Instant::now());
+        let answer = self.exchange_untimed(method, args);
+        if let (Some(path), Some(started)) = (wire_trace(), started) { trace_call(path, method, started.elapsed(), answer.is_ok()); }
+        answer
+    }
+
+    fn exchange_untimed(&mut self, method: &str, args: Value) -> Result<Value, Failure> {
         self.attach()?;
         let (to, from) = self.pipe.as_mut().expect("attach left a pipe");
         if let Err(error) = proto::send(&proto::call(method, args), to) {

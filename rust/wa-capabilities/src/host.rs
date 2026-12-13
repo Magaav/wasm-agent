@@ -4423,7 +4423,10 @@ fn echo_at_enter(text: &str, running: bool) -> bool {
 fn drag_index(state: &mut ConsoleInput, row: usize, col: usize) -> Option<usize> {
     let (top, bottom) = state.editor.as_ref()?.box_rows()?;
     if row < top { state.transcript.editor_index_at(top + 1, 0) }
-    else if row >= bottom { state.transcript.editor_index_at(bottom.saturating_sub(1), usize::MAX) }
+    // The end of the row is a column past any screen, not usize::MAX: the wire carries numbers as JSON
+    // and the program reads a signed 64-bit one, so usize::MAX was refused and the refusal stopped the
+    // program (plan item 11.7: a drag below the box killed wa-term).
+    else if row >= bottom { state.transcript.editor_index_at(bottom.saturating_sub(1), PAST_ANY_ROW) }
     else { state.transcript.editor_index_at(row, col) }
 }
 
