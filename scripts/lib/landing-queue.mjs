@@ -852,6 +852,18 @@ export function classOf({kind, requested, branch}) {
   return /^factory\/revert-[0-9a-f]{12}$/.test(branch || '') ? 'revert' : 'feature';
 }
 
+// ---- the merge train's rules -------------------------------------------------------------------------------------
+// ONE OWNER for what may ride: scripts/landing-queue.mjs takes riders by it, and the lane runner (scripts/q-runner.mjs)
+// hands the queue every request that can ride by it, so the two cannot disagree about who rides.
+export const TRAIN_MAX = Number(process.env.WA_LANDING_TRAIN_MAX || 6);
+// What rides alone: the landing path itself, the ship check's selection, and the sentinel - a change to how the train
+// is judged or how a node is replaced is judged on its own.
+export const TRAIN_ALONE = /^(scripts\/(landing-queue|ship-check|required-rows|fast)\b|scripts\/lib\/(landing|fast-rows|ship-select|sqlite-lease|rust-reach)|rust\/wa-sentinel\/|scripts\/deploy\.sh$)/;
+export const changedPaths = (canonical, upstream, branch) => gitOk(canonical, ['diff', '--name-only', `${upstream}...${branch}`]).trim().split('\n').filter(Boolean);
+export function touchesTrainAlone(canonical, upstream, branch) {
+  try { return changedPaths(canonical, upstream, branch).some(p => TRAIN_ALONE.test(p)); } catch { return true; }
+}
+
 export function queuePosition(db, id) {
   const waiting = db.prepare(`SELECT id FROM queue WHERE state='waiting' ORDER BY ${CLASS_ORDER}`).all().map(r => r.id);
   const index = waiting.indexOf(id);
