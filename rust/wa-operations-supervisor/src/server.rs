@@ -39,7 +39,7 @@ fn write_rendezvous(path: &Path, value: &Value) -> Result<(), String> {
 }
 
 /// Serve until the listener ends. Blocks.
-pub fn serve(rendezvous: PathBuf, port: u16, owner: Option<u32>) -> Result<(), String> {
+pub fn serve(rendezvous: PathBuf, port: u16, owner: Option<u32>, owner_exec: Option<String>) -> Result<(), String> {
     // The ledger is opened (and its boot taken) before the socket accepts: a supervisor that cannot write the
     // state root must refuse at startup, not at the first `start`.
     let boot = wa_operations_runner::operations::manager()
@@ -58,7 +58,10 @@ pub fn serve(rendezvous: PathBuf, port: u16, owner: Option<u32>) -> Result<(), S
                 // WHOSE supervisor this is (29/11): a node adopts only its own, or one nobody owns (an operator's
                 // service). A supervisor carries its starter's environment and grant policy, so another
                 // process's tools must never run inside it.
-                "owner_pid": owner}),
+                "owner_pid": owner,
+                // WHICH IMAGE of that process (13/12): an exec keeps the pid, so the pid alone let a restarted process
+                // adopt the supervisor its previous image started, with that image's environment.
+                "owner_exec": owner_exec}),
     )?;
     eprintln!("[operations-supervisor] listening on {}:{} pid {} rendezvous {}", local.ip(), local.port(), std::process::id(), rendezvous.display());
     let live = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
