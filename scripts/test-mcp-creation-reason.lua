@@ -67,6 +67,24 @@ for _, case in ipairs(cases) do
 end
 check(mcp.reason({ definition = http, enabled = true, probe = { ok = true, tools = {} } }) == nil, 'a connected connector has no reason')
 check((reason(http, { ok = false, error = 'fetch failed' }) or {}).word ~= 'needs token', 'a connection failure is never called a credential')
+-- 3a (mission connector-token-via-vault, 13/12): the sentence names the PROCESS that lacks the variable. Each `wa`
+-- process reads ~/.wasm-agent/env once, at start; on avell two open chats said "needs token" while the node had the
+-- header, and the old next step sent the reader to restart wa-serve - the process that already had it.
+do
+  local cloud = { id = 'c', transport = 'http', url = 'https://cloud.example/mcp', headers = { Authorization = 'WA_ROW_NEVER_SET_HEADER' }, tools = { x = 'read' } }
+  local failed_probe = { ok = false, error = 'missing_environment_reference', phase = 'preflight', cause = 'missing:WA_ROW_NEVER_SET_HEADER' }
+  local saved = rawget(_G, '__wa_process_role')
+  rawset(_G, '__wa_process_role', nil)
+  local in_chat = reason(cloud, failed_probe) or {}
+  rawset(_G, '__wa_process_role', 'node')
+  local in_node = reason(cloud, failed_probe) or {}
+  rawset(_G, '__wa_process_role', saved)
+  check(has(in_chat.why, "which this chat's process does not have") and has(in_chat.next, 'start a fresh chat')
+    and not has(in_chat.next, 'restart wa serve'), 'in a chat the reason names the chat and a fresh start: ' .. json.encode(in_chat))
+  check(has(in_node.why, "which the node's process (wa serve) does not have") and has(in_node.next, 'restart wa serve')
+    and not has(in_node.next, 'fresh chat'), 'in the node the reason names the node and its restart: ' .. json.encode(in_node))
+  check(has(in_chat.next, '/mcp c probe') and has(in_node.next, '/mcp c probe'), 'both end in the probe')
+end
 
 -- ---------------------------------------------------------------- 2. creation probes (the model's door)
 local home = host.paths().home

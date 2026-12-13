@@ -1274,11 +1274,20 @@ function M.reason(row)
  if code=='missing_environment_reference' then
   local missing=missing_references(definition)
   local named=(cause and cause:match('^missing:(.+)$')) or (missing[1] and missing[1].variable)
+  -- WHICH PROCESS LACKS IT (13/12, avell): each `wa` process reads ~/.wasm-agent/env ONCE, when it starts, so a
+  -- variable added later reaches a restarted node and never an open chat. Measured: /mcp said "needs token" in two
+  -- open chats while the node held the header, and the old sentence sent the reader to restart wa-serve - the one
+  -- process that already had it. The sentence names the process that answered and the step that reaches it.
+  local node=rawget(_G,'__wa_process_role')=='node'
+  local process=node and 'the node\'s process (wa serve)' or 'this chat\'s process'
+  local variable=named or 'the variable'
   local what
-  for _,item in ipairs(missing)do if item.variable==named then what=item.field..' '..item.key..' reads '..item.variable..', which this node\'s process does not have' end end
-  what=what or ((named and (named..' is not in this node\'s process environment')) or 'a variable it reads is not in this node\'s process environment')
-  return {word='needs token',why=what..'; nothing was sent to '..where,
-   next='store the credential under that name in the environment wa-serve starts with, restart it, then '..probe_cmd}
+  for _,item in ipairs(missing)do if item.variable==named then what=item.field..' '..item.key..' reads '..item.variable..', which '..process..' does not have' end end
+  what=what or (variable..' is not in the environment of '..process)
+  local next_step=node
+   and ('add '..variable..' to ~/.wasm-agent/env, restart wa serve (it reads that file once, at start), then '..probe_cmd)
+   or ('a chat reads ~/.wasm-agent/env once, when it starts: if '..variable..' was added after this chat started, start a fresh chat; otherwise add it there first. Then '..probe_cmd)
+  return {word='needs token',why=what..'; nothing was sent to '..where,next=next_step}
  end
  -- The far end refused a credential: the same words `mcp_command.credential_refused` reads (401, 403,
  -- unauthorized, login, credential, token expired), so the row's word and its reason cannot disagree.
