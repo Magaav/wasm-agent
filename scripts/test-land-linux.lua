@@ -133,7 +133,7 @@ end
 -- -------- no signed node release, no channel entry: the entry would name bytes this machine would not ship
 fresh_fixture()
 local unsigned = refusal("linuxE", { signer = "local" }, "linux_unsigned_release", { signed = false, dir = "/nonexistent" })
-contains(tostring((unsigned or {}).next), "--resume", "and says how to continue")
+contains(tostring((unsigned or {}).next), "wa factory release --run linuxE", "and says how to continue (the verb asked again, --resume is retired)")
 
 -- -------- a triple this channel does not publish is refused before anything is built (the allow-list)
 fresh_fixture()
@@ -145,7 +145,7 @@ fresh_fixture()
 behaviour.channel_fails = "build"
 local build_failure = refusal("linuxB", { signer = "local" }, "linux_channel_build_failed")
 contains(tostring((build_failure or {}).observed), "build_failed", "the publisher's own words are the observation")
-contains(tostring((build_failure or {}).next), "--resume", "and the answer says how to continue")
+contains(tostring((build_failure or {}).next), "wa factory release --run linuxB", "and the answer says how to continue (the verb asked again, --resume is retired)")
 contains(tostring((build_failure or {}).detail), "unaffected", "and says the node release is not affected")
 fresh_fixture()
 behaviour.channel_fails = "stale"
