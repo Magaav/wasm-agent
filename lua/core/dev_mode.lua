@@ -284,10 +284,13 @@ function M.explain(session_id, state)
   end
   if was == "on" then
     local ok = M.append_note(session_id, M.off_note(state))
-    if not ok then return false end
+    memory.meta_set(M.NOTED_KEY .. session_id, "off")
+    return ok and true or false
   end
+  -- Never told anything, and nothing to tell: the marker records that this session is not dev, and NO row
+  -- was written - so a caller that says "appended" is saying a thing that happened.
   memory.meta_set(M.NOTED_KEY .. session_id, "off")
-  return true
+  return false
 end
 
 -- THIS PROCESS IS NOW IN THAT SESSION (wa chat, /new, a resume). A session with no record of its own takes

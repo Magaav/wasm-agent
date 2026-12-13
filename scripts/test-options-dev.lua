@@ -136,6 +136,16 @@ check(has(table.concat(said, "\n"), "prompt prefix is unchanged"), "the sentence
 local offstate = dev.resolve(first, opts)
 check(offstate.value == "off" and offstate.source == "session", "this session is off now (session): " .. json.encode(offstate))
 
+-- A FLIP THAT HAS NOTHING TO SAY SAYS NOTHING: a session that was never dev is flipped off, no row is
+-- written, and the sentence does not claim one - "appended" is a fact or it is not said.
+local quiet = session()
+local quiet_said = {}
+local quiet_ctx = { role = "master", user_id = "master", session_id = quiet, config_file = file, getenv = opts.getenv }
+cli.run("dev off", { print = function(text) quiet_said[#quiet_said + 1] = tostring(text) end, ctx = quiet_ctx })
+check(#notes(quiet) == 0, "a session that was never dev gets no row when it is flipped off: " .. #notes(quiet))
+check(has(table.concat(quiet_said, "\n"), "nothing appended"),
+  "and the sentence does not claim one: " .. table.concat(quiet_said, "\n"))
+
 -- ---- the provenance line names the setting session and the time ---------------------------
 cli.run("dev on", { print = sink, ctx = ctx })
 local node_now = dev.node_default(opts)
