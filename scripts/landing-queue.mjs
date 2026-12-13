@@ -1247,8 +1247,17 @@ function hostBinary(canonical) {
   return 'wa';
 }
 
-// main -> merged -> main, on the same rows, seconds apart.
-async function recheckNewFailures({id, canonical, upstream, baseDigest, command, baseline, names, dir, db, say}) {
+// main -> merged -> main, on the same rows, seconds apart, each in the tree that HOLDS that state.
+//
+// WHERE EACH LEG RUNS (the golden-path landing's regression, 12/12). The merge this landing judges is made in the LANE
+// (laneTree), and the canonical checkout stays on main for the whole run. This function used to measure the merged leg by
+// checking the merged commit out of the canonical tree; once the merge moved to the lane, that leg ran on MAIN's tree,
+// where a row the branch ADDS does not exist - and a row a tree does not have cannot fail there (runLuaRow). A brand-new
+// failing row was therefore reported as "passed on the merged tree when measured alone, so transient", nothing was
+// charged, and change/broken LANDED: a red branch reported success to its caller. So the merged leg is measured where the
+// merge lives - the lane, never moved and never checked out - and main's two legs in a throwaway worktree detached at
+// the base, made and removed here. The canonical checkout is not touched at all.
+async function recheckNewFailures({id, canonical, lane, merged, upstream, baseDigest, command, baseline, names, dir, db, say}) {
   const wanted = names.filter(name => /^lua scripts\/[^ ]+\.lua$/.test(name));
   const outsideLua = names.filter(name => !/^lua scripts\/[^ ]+\.lua$/.test(name));
   const result = {reproduced: [], unstable: [], transient: [], outside_lua: outsideLua};
@@ -1256,30 +1265,54 @@ async function recheckNewFailures({id, canonical, upstream, baseDigest, command,
   const rows = wanted.map(name => name.slice(4));
   const binary = hostBinary(canonical);
   say(`#${id} ${rows.length} new row(s); measuring them on main, merged, main (A-B-A) before calling them the branch's`);
-  const detached = what => {
-    const out = git(canonical, ['checkout', '--quiet', '--detach', what]);
-    if (out.status !== 0) {
-      throw new QueueError(`recheck_unavailable: cannot put ${canonical} at ${what.slice(0, 12)} to re-check ${rows.join(' ')}: ${String(out.stderr || '').trim().split('\n').slice(-2).join(' | ')}. Nothing was pushed.`,
-        75, 'recheck_unavailable');
-    }
-  };
-  const backToMain = () => {
-    const out = git(canonical, ['checkout', '--quiet', 'main']);
-    if (out.status !== 0) {
-      throw new QueueError(`recheck_checkout_stuck: could not put ${canonical} back on main after the re-check: ${String(out.stderr || '').trim().split('\n').slice(-2).join(' | ')}. Nothing was pushed; the checkout is at ${upstream.slice(0, 12)}, detached, and a person must put it back on main.`,
-        76, 'recheck_checkout_stuck');
-    }
-  };
+  // THE MERGED LEG IS MEASURED WHERE THE MERGE IS (see above): the lane's working tree, read back first, so a leg that
+  // would judge some other tree refuses instead of answering. A leg that cannot be measured is unproven, never a pass.
+  const laneHead = resolveCommit(lane, 'HEAD');
+  if (laneHead !== merged) {
+    throw new QueueError(`recheck_unavailable: the lane ${lane} is at ${String(laneHead).slice(0, 12)}, not at the merged tree ${String(merged).slice(0, 12)} this row was checked on, so the merged leg cannot be measured where it lives. Nothing was pushed.`,
+      75, 'recheck_unavailable');
+  }
+  // A leg judged on a row the tree has edited is not the merged tree's answer, so the rows themselves are read back
+  // clean (a check that leaves an artifact elsewhere in the lane is reported, never refused: the tree it measured is
+  // still the tree the check saw).
+  const editedRows = String(git(lane, ['status', '--porcelain=v1', '--untracked-files=normal', '--', ...rows]).stdout || '')
+    .split('\n').map(line => line.trim()).filter(Boolean);
+  if (editedRows.length) {
+    throw new QueueError(`recheck_unavailable: the lane ${lane} has uncommitted change(s) in the row(s) to re-check: ${editedRows.join(', ')}. The merged leg would judge something other than the merged tree. Nothing was pushed.`,
+      75, 'recheck_unavailable');
+  }
+  const laneDirt = canonicalDirt(lane);
+  if (laneDirt.dirty) say(`#${id} the lane has ${laneDirt.count} uncommitted change(s) after the check (${describeDirt(laneDirt)}); the named rows are clean, so they are measured as the merged tree has them`);
+  // Main's two legs get a tree of their own: a throwaway worktree of this repository, detached at the base, never the
+  // canonical checkout (which this landing does not move) and never the lane (which holds the merge).
+  const holderDir = path.join(gitCommonDir(canonical), 'wa-factory');
+  let holder = null;
+  let mainTree = null;
   let onMainFirst, onMerged, onMainAgain;
   try {
-    detached(upstream);
-    onMainFirst = runLuaRows({binary, cwd: canonical, rows, log: path.join(dir, `recheck-a1-${upstream.slice(0, 12)}.log`), label: `main ${upstream.slice(0, 12)}`});
-    backToMain();
-    onMerged = runLuaRows({binary, cwd: canonical, rows, log: path.join(dir, `recheck-b-${Date.now()}.log`), label: 'merged tree'});
-    detached(upstream);
-    onMainAgain = runLuaRows({binary, cwd: canonical, rows, log: path.join(dir, `recheck-a2-${upstream.slice(0, 12)}.log`), label: `main ${upstream.slice(0, 12)} again`});
+    try {
+      fs.mkdirSync(holderDir, {recursive: true});
+      holder = fs.mkdtempSync(path.join(holderDir, 'recheck-'));
+      mainTree = path.join(holder, 'tree');
+    } catch (error) {
+      throw new QueueError(`recheck_unavailable: cannot make a tree beside the lane to re-check ${rows.join(' ')} on main ${upstream.slice(0, 12)}: ${String(error && error.message || error)}. Nothing was pushed.`,
+        75, 'recheck_unavailable');
+    }
+    const add = git(canonical, ['worktree', 'add', '--detach', '-q', mainTree, upstream]);
+    if (add.status !== 0) {
+      throw new QueueError(`recheck_unavailable: cannot put a clean tree at ${upstream.slice(0, 12)} to re-check ${rows.join(' ')}: ${String(add.stderr || add.stdout || '').trim().split('\n').slice(-2).join(' | ')}. Nothing was pushed.`,
+        75, 'recheck_unavailable');
+    }
+    if (resolveCommit(mainTree, 'HEAD') !== upstream) {
+      throw new QueueError(`recheck_unavailable: the measurement tree ${mainTree} is at ${String(resolveCommit(mainTree, 'HEAD')).slice(0, 12)}, not at main ${upstream.slice(0, 12)}, so a re-check there would judge the wrong tree. Nothing was pushed.`,
+        75, 'recheck_unavailable');
+    }
+    onMainFirst = runLuaRows({binary, cwd: mainTree, rows, log: path.join(dir, `recheck-a1-${upstream.slice(0, 12)}.log`), label: `main ${upstream.slice(0, 12)}`});
+    onMerged = runLuaRows({binary, cwd: lane, rows, log: path.join(dir, `recheck-b-${merged.slice(0, 12)}.log`), label: `merged tree ${merged.slice(0, 12)}`});
+    onMainAgain = runLuaRows({binary, cwd: mainTree, rows, log: path.join(dir, `recheck-a2-${upstream.slice(0, 12)}.log`), label: `main ${upstream.slice(0, 12)} again`});
   } finally {
-    backToMain();
+    if (mainTree) git(canonical, ['worktree', 'remove', '--force', mainTree]);
+    if (holder) { try { fs.rmSync(holder, {recursive: true, force: true}); } catch { /* windows may hold a handle */ } }
   }
   result.unstable = rows.filter(row => !onMainFirst.get(row) || !onMainAgain.get(row))
     .map(row => `lua ${row}`);
@@ -2668,7 +2701,7 @@ async function commandLand(options) {
         // "A name main does not fail" is not the branch's fault by itself on a machine whose failures
         // move between runs: re-check the new names on main's own tree, and charge only what
         // reproduces on the merged tree and passes on main.
-        const recheck = await recheckNewFailures({id, canonical, upstream, baseDigest: treeDigest(canonical, upstream).retest,
+        const recheck = await recheckNewFailures({id, canonical, lane, merged, upstream, baseDigest: treeDigest(canonical, upstream).retest,
           command: options.checks, baseline, names: outcome.new_failures || [], dir, db, say});
         // One name once: a crate's FAIL line can be both a strict section's and outside the Lua recheck (29/11:
         // 'rust wa-capabilities, rust wa-capabilities').
