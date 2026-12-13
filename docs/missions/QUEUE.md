@@ -49,3 +49,16 @@ Approved 18/11 (Victor "ok"): land harness-fixes first, rebase vault-one on it; 
   fabric-bridge (MCP face `wa-fabric`, full orchestration tool set) -> Claude connects to wa-fabric.
 - Approved 18/11 (Victor "go"): change/ab-actions - JSON vs codemode vs CodeAct on 4 read-only real tasks, 3 runs
   each, decision rule fixed up front; runs right after landing round 1 is deployed; baseline for python-codeact.
+
+## 13/12 (owner: session 172e2b45 on avell; Victor: "you own everything ... go until finished e2e")
+
+The 18/11-03/12 entries above are history; this is the live queue.
+
+| # | mission | state | why here |
+|---|---|---|---|
+| 1 | change/connector-token-via-vault | staged 13/12, brief `~/Work/missions/connector-token-via-vault/brief.md` | finishes C2 of mcp-creation-is-boring (C2b client via the vault route, C2c `/mcp <id> login`) under Fable's 03/12 rulings; env-file tokens go stale per process and leak to agent shells; then avell's vault swap and colmeio-cloud through the vault |
+| 2 | change/console-stream | staged 13/12, brief `~/Work/missions/console-stream/brief.md` (= /home/victor/console-stream.mission.md + 13/12 amendment) | one complete frame, prompt at Enter, two-way wire, turn events in WIT, one document; end state 9: connector/wake/option changes reach the console as events |
+| 3 | vault-one-owner | queued, brief `~/Work/missions/vault-one-owner/brief.md` | Victor's vision: one vault, shared across the fabric, values referenced by pointer and masked before any model; later post-quantum. After 1 and 2 |
+
+Landed 13/12: change/turns-keeps-newest (harness-polish phase 1); change/mission-presence-other-uid (a reused pid no
+longer blocks `mission.sh start`).
