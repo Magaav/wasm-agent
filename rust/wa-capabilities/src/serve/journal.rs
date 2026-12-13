@@ -206,6 +206,37 @@ impl Drop for Journal {
 mod tests {
     use super::*;
     #[test]
+    fn a_console_reads_what_the_node_journal_wrote() {
+        // console-stream end state 7: a console in ANOTHER process follows a node run through
+        // crate::run_journal_read, read-only. This row holds the two to one schema: written by the real
+        // Journal (the node's lease held), read back through a second, read-only connection.
+        let root = std::env::temp_dir().join(format!("wa-run-journal-follow-{}-{}", std::process::id(), crate::serve::now_ms()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("memory.db");
+        let journal = Journal::open(&path).unwrap();
+        let run = journal.admit("master", "session-1").unwrap();
+        journal.state(run, "running", false).unwrap();
+        journal.event(run, r#"{"type":"delta","text":"before"}"#).unwrap();
+        journal.event(run, r#"{"type":"checkpoint","seq":3}"#).unwrap();
+        journal.event(run, r#"{"type":"delta","text":"live"}"#).unwrap();
+        let other = journal.admit("master", "session-2").unwrap();
+        journal.state(other, "running", false).unwrap();
+        let file = std::path::PathBuf::from(format!("{}.run-journal.sqlite", path.display()));
+        let runs = crate::run_journal_read::runs(&file, "session-1").unwrap();
+        let listed: Vec<u64> = runs["runs"].as_array().unwrap().iter().map(|r| r["run_id"].as_u64().unwrap()).collect();
+        assert_eq!(listed, vec![run], "only this session's run");
+        assert_eq!(runs["runs"][0]["state"], "running");
+        let page = crate::run_journal_read::events(&file, run as i64, 2, 100).unwrap();
+        assert_eq!(page["checkpoint_seq"], 2);
+        let texts: Vec<String> = page["events"].as_array().unwrap().iter().map(|e| e["payload"].as_str().unwrap().to_string()).collect();
+        assert_eq!(texts, vec![r#"{"type":"delta","text":"live"}"#.to_string()], "after the checkpoint, byte for byte");
+        journal.state(run, "completed", false).unwrap();
+        let ended = crate::run_journal_read::runs(&file, "session-1").unwrap();
+        assert_eq!(ended["runs"][0]["state"], "completed", "a recent end is still listed, so the follower sees it");
+        drop(journal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn high_identity_is_exact_and_owner_scoped() {
         let root=std::env::temp_dir().join(format!("wa-high-run-{}-{}",std::process::id(),crate::serve::now_ms()));
         std::fs::create_dir_all(&root).unwrap();
