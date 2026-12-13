@@ -230,6 +230,9 @@ awk -F'\t' '$1!="lua" && $1!="checks"{print $2}' "$work/failed" > "$work/failed.
 # under two proofs, a ship-check assertion that a component is not the node binary, and a tampered-artifact test whose
 # neighbour had overwritten the file - each passing alone, each charging a branch ~800 s of re-prove.
 # Only a `rust <crate>` section is re-run this way: it names a crate, and cargo is warm here. Anything else is charged.
+# flaky is set before the second opinion, which is the first to add to it (13/12: under set -u, a crate that passed
+# alone hit "flaky: unbound variable" at the line below and the proof came back RED with no failing name).
+flaky=""
 if [ -s "$work/failed.other" ]; then
   # THE SECOND OPINION LIVES IN ONE PLACE, WITH ITS OWN JUDGE (scripts/test-second-opinion.sh).
   . scripts/lib/second-opinion.sh
@@ -275,7 +278,7 @@ base_short=$(git rev-parse --short "$basecommit")
 health_says=0
 # The charges made BELOW the base question (a different reason on the same name) are counted here, with the ones the
 # confirmation stage makes, so the exit status is one number however a row was charged.
-new=0; flaky=""
+new=0
 have_health=$(wa_base_has_verdict "$basecommit" && echo yes || echo no)
 : > "$work/base.failed"
 # ONE STABLE BASE TREE, reused under a lock (30/11): a new worktree path per run is a new cargo target dir, and the
