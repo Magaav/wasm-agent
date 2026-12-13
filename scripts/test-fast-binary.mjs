@@ -383,7 +383,8 @@ try {
     run("git", ["-C", repo, "commit", "-qm", "main"]);
     const mainCommit = run("git", ["-C", repo, "rev-parse", "HEAD"]).stdout.trim();
     const home = join(dir, "home");
-    const keptTerm = (c) => { writeFileSync(join(home, ".wasm-agent", "main-kept", c, "wa-term"), "#!/bin/sh\n"); chmodSync(join(home, ".wasm-agent", "main-kept", c, "wa-term"), 0o755); };
+    const keptCompanion = (c, name) => { writeFileSync(join(home, ".wasm-agent", "main-kept", c, name), "#!/bin/sh\n"); chmodSync(join(home, ".wasm-agent", "main-kept", c, name), 0o755); };
+    const keptTerm = (c) => { keptCompanion(c, "wa-term"); keptCompanion(c, "wa-operations-supervisor"); };
     stubBinary(join(home, ".wasm-agent", "main-kept", mainCommit, "wa"), { commit: mainCommit, sha: "e" });
     keptTerm(mainCommit);
     // The branch: a change the binary neither compiles nor embeds.
@@ -400,6 +401,12 @@ try {
     rmSync(join(home, ".wasm-agent", "main-kept", mainCommit, "wa-term"), { force: true });
     const noTerm = plan(repo, env);
     check(noTerm.source !== "main-kept", `a kept wa without its wa-term is not used, got source=${noTerm.source}`);
+    keptTerm(mainCommit);
+    // Nor without its operations supervisor: every host.exec runs through it (13/12, operations_supervisor_missing
+    // at the land door under a prove's PATH).
+    rmSync(join(home, ".wasm-agent", "main-kept", mainCommit, "wa-operations-supervisor"), { force: true });
+    const noSupervisor = plan(repo, env);
+    check(noSupervisor.source !== "main-kept", `a kept wa without its wa-operations-supervisor is not used, got source=${noSupervisor.source}`);
     keptTerm(mainCommit);
     // A stray directory in the store (a cargo target) is never read as a kept build.
     mkdirSync(join(home, ".wasm-agent", "main-kept", "release"), { recursive: true });

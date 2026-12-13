@@ -138,7 +138,18 @@ function M.git(repository, arguments, cwd)
   if not ok or type(raw) ~= "string" then return nil, "git_unavailable" end
   local decoded_ok, decoded = pcall(json.decode, raw)
   if not decoded_ok or type(decoded) ~= "table" then return nil, "git_answer_unreadable" end
-  if tonumber(decoded.code) ~= 0 then return nil, tostring(decoded.stderr or ""):sub(1, 400) end
+  -- host.exec answers {error=...} with no code when the command never ran (the supervisor refused or was not
+  -- reached), and a git that failed may say why on stdout or not at all. An empty detail named nothing (13/12:
+  -- `worktree_add_failed` with detail "" four times at the land door), so the reason always carries what is known.
+  if decoded.error ~= nil and decoded.code == nil then return nil, "exec_failed: " .. tostring(decoded.error):sub(1, 400) end
+  if tonumber(decoded.code) ~= 0 then
+    local said = tostring(decoded.stderr or ""):gsub("%s+$", "")
+    if said == "" then said = tostring(decoded.stdout or ""):gsub("%s+$", "") end
+    local why = "git exited " .. tostring(decoded.code)
+    if decoded.error ~= nil then why = why .. " (" .. tostring(decoded.error) .. ")" end
+    if said ~= "" then why = why .. ": " .. said end
+    return nil, why:sub(1, 400)
+  end
   return tostring(decoded.stdout or "")
 end
 
