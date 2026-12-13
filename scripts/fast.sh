@@ -1834,7 +1834,7 @@ check fast-counters bash scripts/test-fast-counters.sh
 # there; this row judges the shipping pin by deleting the build root and running the pinned copy.
 check fast-pin bash scripts/test-fast-pin.sh
 check install-front-door bash scripts/test-install.sh
-# THE PUBLIC LINUX CHANNEL (Fable 22/11): `wa release cut` publishes `releases/index-linux.json` too, and the
+# THE PUBLIC LINUX CHANNEL (Fable 22/11): `wa factory release` publishes `releases/index-linux.json` too, and the
 # publisher, its refusals and the freshness verdict are judged here against a fake GitHub - no build, no
 # upload, no vault. 2 s.
 check linux-channel bash scripts/test-linux-channel.sh
@@ -1848,7 +1848,7 @@ check fresh-install bash scripts/test-fresh-install.sh
 # `wa <verb> --help` IS A QUESTION AND RUNS NOTHING (Fable 23/11): every acting verb the tree declares, held to a
 # usage line, exit 0 and no other output - measured 09:30Z, `wa update --help` ran a local update. Hermetic, ~10 s.
 check cli-help bash scripts/test-cli-help.sh
-# THE CHANNEL STEP END TO END (Fable 23/11): the real `wa release cut` linux step over the real
+# THE CHANNEL STEP END TO END (Fable 23/11): the real `wa factory release` linux step over the real
 # scripts/publish-linux-channel.sh AND the real scripts/release-linux.sh - the join no row had ever run, which is
 # why release F published nothing on its first real cut ("no built binary at .../rust/target/...", while the
 # build's receipt named the binary it had made). The build itself and gh stand in (scripts/test-release-channel-e2e.sh

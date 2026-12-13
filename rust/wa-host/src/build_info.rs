@@ -23,7 +23,7 @@ include!(concat!(env!("OUT_DIR"), "/build_info.rs"));
 pub const COMMIT_SOURCE: &str = SOURCE;
 
 /// The PRODUCT version: the number a person reads (`0.1.0`), owned by the tree's `VERSION` file and written by
-/// `wa release cut` - never cargo's `CARGO_PKG_VERSION`, which is metadata and the same on every node.
+/// `wa factory release` - never cargo's `CARGO_PKG_VERSION`, which is metadata and the same on every node.
 ///
 /// WHY IT IS NOT THE IDENTITY (Victor, 18/11 vs 22/11): a version cannot tell two nodes apart - a hundred
 /// commits can share it - so the NAME of a build stays `label()`. The version is the other half of the same

@@ -83,13 +83,13 @@ full list, with the counts, is in `ready-factory-inventory.md`; when a script is
 
 ## One release path
 
-A release is cut by ONE entry, on command: `wa release cut [--commit <sha health judged green>]` (`lua/core/land.lua`;
+A release is cut by ONE entry, on command: `wa factory release [--commit <sha health judged green>]` (`lua/core/land.lua`;
 its steps are `M.STEPS` there). Nothing in the factory builds, signs or publishes by itself (Victor, 04/12: one path
 only, on command). An automatic release, if it comes back, is a trigger of this same entry and never a second builder.
 
 | What | Where | State |
 |---|---|---|
-| the entry | `wa release cut` | the only caller of the publishers: `scripts/publish-node-binaries.sh`, `publish-lua-tree.sh`, `publish-artifacts-branch.sh`, `publish-linux-channel.sh`, `release-linux.sh` |
+| the entry | `wa factory release` | the only caller of the publishers: `scripts/publish-node-binaries.sh`, `publish-lua-tree.sh`, `publish-artifacts-branch.sh`, `publish-linux-channel.sh`, `release-linux.sh` |
 | the commits it may cut | health → `scripts/factory-artifact.sh request` → a `requested` row in `.git/wa-factory/artifacts.tsv`; the verdict the cut checks is `health.log` | recorded, never built |
 | the old second path | `orch-release.path` + `.timer` → `factory/release-lane.sh` → `factory-artifact.sh build` | removed 04/12; `build` refuses `one_release_path` |
 | the row that fails if a second path appears | `scripts/test-one-release-path.sh` (`check one-release-path`) | proves on a fixture that it can fail |

@@ -431,8 +431,9 @@ end
 -- it declines (exits nothing) only for the --node form, which is why this door exists. The gate is the word
 -- itself: nothing else in the CLI may pay for reading this module.
 if command == "release" then
-  -- `wa release cut`: the RELEASE loop (FACTORY.md rule 1) - a signed release from main's tip, rolled to the
-  -- fleet. It is lua/core/land.lua's state machine with nothing to land, so that module answers it.
+  -- THE RELEASE LOOP (FACTORY.md rule 1) is `wa factory release` (EVOLUTION-PLAN.md section 5) - a signed release
+  -- from main's tip, rolled to the fleet: lua/core/land.lua's state machine with nothing to land. What is left on
+  -- this verb is the lane's own questions: `rehearse` and the trust set.
   -- `wa release rehearse` (lua/core/release_rehearse.lua): the gates a cut depends on, run against the real fleet,
   -- changing nothing. Not `wa update` and not a release: no build, tag, publish or deploy - it reads each ring
   -- node own record and asks every node for its canaries. The release verb is the binary own (rust/wa-host/src/ release.rs)
@@ -442,10 +443,14 @@ if command == "release" then
     if code and code ~= 0 then os.exit(code) end
     return
   end
-  if args[2] == "cut" then
-    local code = dofile("lua/core/land.lua").release_cli(args)
-    if code and code ~= 0 then os.exit(code) end
-    return
+  -- THE CUT HAD A SECOND SPELLING AND IT IS RETIRED (EVOLUTION-PLAN.md section 5, 12/12): wa factory release is
+  -- the ONE spelling of the cut, and it hands the same arguments to the same machine (lua/core/land.lua). The old
+  -- spelling is refused BY NAME, from the list in lua/core/retired.lua, so a script written against it fails loudly
+  -- with the command that works instead of silently doing nothing - or, worse, something.
+  local retired_verb = dofile("lua/core/retired.lua").verb_text(args)
+  if retired_verb then
+    io.stderr:write(retired_verb .. "\n")
+    os.exit(2)
   end
   local trust = dofile("lua/core/release_trust.lua")
   local code = trust.cli(args)

@@ -1,4 +1,4 @@
--- `wa release cut --commit <sha>` (Fable 01/12): a release of the commit factory health judged green, never of main's
+-- `wa factory release --commit <sha>` (Fable 01/12): a release of the commit factory health judged green, never of main's
 -- moving tip. M.release_commit_check is the one place that decides it; collect and the dry run both ask it.
 -- Measured 01/12 15:15Z: health judged 644df553 green while main was at e36aa170, and the cut could only take the tip.
 --

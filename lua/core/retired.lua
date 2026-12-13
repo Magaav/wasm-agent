@@ -34,4 +34,24 @@ function M.list()
   return names
 end
 
+-- RETIRED CLI SPELLINGS, the same rule one layer up (EVOLUTION-PLAN.md section 5, 12/12: one path, no zombies).
+-- A verb that had two spellings keeps one, and the old one is refused BY NAME with the new spelling in the
+-- sentence - an old script fails loudly, and a reader of the failure is told the command that works. This list is
+-- the ONLY copy: lua/core/init.lua refuses from it, and scripts/test-factory-one-spelling.lua asserts it.
+M.VERBS = {
+  -- RETIRED 12/12 (section 5): the cut had a second entry. wa factory release absorbs it: same machine
+  -- (lua/core/land.lua), same arguments, one spelling.
+  ["release cut"] = { use = "wa factory release", why = "one spelling per verb: wa factory release absorbs the cut" },
+}
+
+-- <argv> ({"release", "cut", ...}) -> the refusal sentence, or nil when argv names no retired spelling.
+function M.verb_text(argv)
+  if type(argv) ~= "table" then return nil end
+  local name = tostring(argv[1] or "") .. " " .. tostring(argv[2] or "")
+  local entry = M.VERBS[name]
+  if not entry then return nil end
+  return "wa " .. name .. ": retired - " .. entry.why
+    .. "\n  use: " .. entry.use .. " [--commit <sha>]   (wa factory --help lists the seven verbs)"
+end
+
 return M

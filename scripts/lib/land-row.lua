@@ -308,7 +308,7 @@ git -C "$STAGE" push -q -f "$URL" "HEAD:refs/heads/artifacts/$TAG" || exit 8
 printf 'PUBLISHREADY artifacts/%s %s source=%s\n' "$TAG" "$(git -C "$STAGE" rev-parse HEAD)" "$COMMIT"
 ]]
 
--- A stand-in for `scripts/publish-linux-channel.sh`, the publisher of the PUBLIC Linux channel (`wa release cut`'s
+-- A stand-in for `scripts/publish-linux-channel.sh`, the publisher of the PUBLIC Linux channel (`wa factory release`'s
 -- `linux` step). What it keeps is the contract the step depends on: the flags it is called with (`--tree`,
 -- `--commit`, `--tag`, `--targets`, `--out`, `--index`), one index entry per target with the fields the real
 -- publisher writes, and the two refusals the step has to name (`build_failed`, `index_stale`). What it does not
@@ -365,7 +365,7 @@ echo "linux-channel: index $index"
 exit 0
 ]]
 
--- A stand-in for `scripts/verify-fresh-install.sh`, the install proof of `wa release cut`'s `fresh` step (Fable
+-- A stand-in for `scripts/verify-fresh-install.sh`, the install proof of `wa factory release`'s `fresh` step (Fable
 -- 22/11). What it keeps is the CONTRACT the step depends on: the flags it is called with (`--commit`, `--ref`,
 -- `--base`, `--index`, `--no-aarch64`, `--no-upgrade`, `--with-node`), its five proof lines (tab separated)
 -- and the shape of a refusal (`fresh-install: <name>: <detail>` on stderr, exit 1). What it does not do is install

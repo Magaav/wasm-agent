@@ -43,21 +43,38 @@ Two invariants hold the whole thing up:
    changes the tree, so the branch's receipt never covers the merge. Re-gate the merged
    tree, then push.
 
-## The four doors (07/12)
+## The seven verbs (12/12; `docs/EVOLUTION-PLAN.md` section 5)
 
-One surface takes a change from a branch to the node that runs it. Each door reads where its stage stands, does the
-one step that is due by calling the owner that already does it, and answers in one shape whose last line is the one
-next command. None of them waits, and asking again starts nothing twice.
+One surface takes a change from a branch to the node that runs it, and it has ONE spelling per verb. Each verb reads
+where its stage stands, does the one step that is due by calling the owner that already does it, and answers in one
+shape whose last line is the one next command. None of them waits, and asking again starts nothing twice.
 
-| door | what it does | the owner it calls |
+| verb | what it does | the owner it calls |
 | --- | --- | --- |
 | `wa factory land <branch>` | proves the branch, asks the land lane for it, approves a reviewed path when told to, reads back the landing | `landing-queue.mjs prove`, `lane-owner.mjs request`, `queue.mjs approve` |
-| `wa factory release` | reads factory health's verdict and cuts a release of a commit it judged green | `wa release cut` |
-| `wa factory deploy` | installs the release on this node, through the protocol path when a release installs the commit and through the tree path when a guard shuts that one | the sentinel's `request deploy` |
-| `wa factory next` | the one command that is due, and why; it changes nothing | - |
+| `wa factory health` | the full suite on the newest main, beside the train; the only thing that can revert a landing | `scripts/factory-health.sh` |
+| `wa factory status [--json]` | read-only: the lanes on one screen, each number against its target | the queue's records, the release journals |
+| `wa factory next` | read-only: the one command that is due, and why | - |
+| `wa factory release [--commit <sha>]` | reads factory health's verdict and cuts a release of a commit it judged green; it IS the cut | `lua/core/land.lua` (the release machine) |
+| `wa factory deploy [--commit <sha>]` | installs the release on this node, through the protocol path when a release installs the commit and through the tree path when a guard shuts that one | the sentinel's `request deploy` |
+| `wa factory measure` | times a fresh install and an update from the public channel, in a scratch home | `measure/update-install.sh` |
 
 An answer is a state, the facts it read, and one `next:` line addressed to whoever ran the door - never an order about
 turns, and never an errand for a person. `next: none - <fact>` is how a door says its stage is done.
+
+**One spelling per verb (12/12).** `wa release cut` is retired: `wa factory release` absorbed it, with every
+argument and every guard it had (the cut's own flags - `--dry-run`, `--no-deploy`, `--until <step>`, `--signer`,
+`--run <id>` - travel through the same verb). The old spelling is refused BY NAME, from the list in
+`lua/core/retired.lua`, and the refusal names `wa factory release`, so a script written against it fails loudly
+instead of quietly. `--again` survives on `land` and `deploy` only, where it means *re-prove and ignore the cached
+proof*; a verb asked again already continues the same work (a stopped cut, a proof in flight), so `--resume` is
+retired. `ship`, `update` and `install` are not verbs: they are three of the LANES `status` shows (`deploy` and
+`release` are the other two), and `--help` lists exactly the seven verbs above.
+
+**A lane that cannot fail is decoration.** `wa factory status` names, on the screen's first line, every lane
+with no measurement (`UNJUDGED deploy, release: ...`), because a lane nothing measures never turns red while the screen
+reads green. The numbers come from `wa factory measure` and from the journals; a lane that loses its measurement is
+deleted or given one.
 
 ## Batch ledger (first batch, 2026-09-29)
 

@@ -3,7 +3,7 @@
 #
 #   factory/release-tree.sh [--apply] [--repo <tree>] [--from <checkout>]
 #
-# WHY. `wa release cut` works in `M.repo()` (lua/core/land.lua): WA_LAND_REPO, else the node's runtime tree named by
+# WHY. `wa factory release` works in `M.repo()` (lua/core/land.lua): WA_LAND_REPO, else the node's runtime tree named by
 # <install dir>/runtime-worktree.txt - not the directory it was started from, and not the canonical checkout the
 # factory's release lane uses. Measured 04/12: one cut in the runtime tree stopped three times, after paying for the
 # steps before each stop, on facts that were true before it began - and each was fixed by hand:

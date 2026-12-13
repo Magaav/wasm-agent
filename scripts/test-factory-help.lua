@@ -22,7 +22,9 @@ local function has(text, needle) return tostring(text):find(needle, 1, true) ~= 
 local WHOLE = table.concat({
   "usage: wa factory land <branch> [--approve] [--again] [--session <id>]   a committed branch onto main:",
   "  proves it, asks the lane, reads the landing; --approve is your self-review of a reviewed path",
-  "       wa factory release [--commit <sha>] [--resume]   a release of main's tip: health, then the cut",
+  "       wa factory release [--commit <sha>]   a release of main's tip: health, then the cut;",
+  "  the cut's own flags travel through the same verb: --dry-run, --no-deploy, --until <step>, --signer <node|local>;",
+  "  asking it again continues a stopped cut (there is no --resume/--again here)",
   "       wa factory deploy [--commit <sha>] [--again] [--session <id>]   install the release on this node",
   "       wa factory next   the one command that is due on this node, and why; it changes nothing",
   "       wa factory status [--json] [--repo <checkout>]   the five lanes on one screen",
@@ -30,7 +32,6 @@ local WHOLE = table.concat({
   "       wa factory health [--repo <checkout>]   the full suite on the newest main, beside the train;",
   "  a row a landing turned red is confirmed alone, bisected, and that landing reverted through the queue",
   "       wa factory measure [--repo <checkout>]   time a fresh install and an update from the public channel",
-  "       wa release cut --commit <sha>            the one release path: cut a release of a commit health judged green",
 }, "\n")
 for _, args in ipairs({ { "factory", "--help" }, { "factory", "-h" } }) do
   check(cli_help.asked(args), "wa " .. table.concat(args, " ") .. " is a question")
@@ -63,6 +64,11 @@ for _, name in ipairs({ "status", "health", "measure" }) do
   end
 end
 check(table.concat(cli_help.subs("factory"), " ") == "land release deploy next status health measure", "the factory's verbs are listed once, in order")
+-- ONE SPELLING PER VERB (EVOLUTION-PLAN.md section 5): the help advertises no second entry to any of them.
+check(not has((cli_help.answer({ "factory", "--help" })), "wa release cut"), "--help names no retired spelling")
+for _, name in ipairs({ "status", "health", "measure" }) do
+  check(tostring((cli_help.answer({ "factory", name, "--help" }))):find("^usage: wa factory " .. name) ~= nil, "wa factory " .. name .. " --help is that verb")
+end
 -- THE DOORS ANSWER FOR THEMSELVES TOO, and a flag's value (a session id, a sha) is never read as the verb asked about.
 for _, name in ipairs({ "land", "release", "deploy", "next" }) do
   local text, code = cli_help.answer({ "factory", name, "--help" })

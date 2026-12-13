@@ -370,7 +370,7 @@ end)()
 -- ---------------------------------------------------------------- cases 46-49: the RELEASE loop
 --
 -- FACTORY.md rule 1: a landing ends at main, and a release is its own command, cut from main's tip
--- (`wa release cut` = land.run with release = true). These cases prove the four things the owner asked:
+-- (`wa factory release` = land.run with release = true). These cases prove the four things the owner asked:
 -- it lands nothing (no branch, no push of a landing branch, main untouched), it refuses in the first second
 -- when signing or publishing is not ready, it is resumable by the existing `--run <id> --resume`, and a
 -- landing that stopped at `--until main` is complete without it.

@@ -1,4 +1,4 @@
--- `wa release cut` -- GO -> PUBLISHED, WRITTEN WHERE IT HAPPENS AND READ BY THE STATUS LINE (Fable 01/12,
+-- `wa factory release` -- GO -> PUBLISHED, WRITTEN WHERE IT HAPPENS AND READ BY THE STATUS LINE (Fable 01/12,
 -- item 4).
 --
 -- WHY. `wa factory status` has printed a target of "cut -> published" minutes for months (`release  last cut ...

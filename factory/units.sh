@@ -35,7 +35,7 @@ done
 # shape=timer -> a oneshot service + a .timer with this schedule, like orch-canary/daily/disk/snapshot/throughput today
 # NO UNIT RELEASES (04/12, one release path): the path-shaped unit - orch-release, a .path on artifacts.tsv plus a
 # 10-minute timer that ran factory/release-lane.sh with the signing environment - is gone. A release is cut on
-# command, by `wa release cut`; scripts/test-one-release-path.sh fails if a unit releases again. This script
+# command, by `wa factory release`; scripts/test-one-release-path.sh fails if a unit releases again. This script
 # never removes a unit file, so a node that still has orch-release.* disables it once, by hand (factory/MAP.md).
 SERVICES="
 canary|canary.sh|timer|OnBootSec=2min\nOnUnitActiveSec=60s\nAccuracySec=5s|wa factory: the canary (every minute)

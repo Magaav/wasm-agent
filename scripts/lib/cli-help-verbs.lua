@@ -22,25 +22,36 @@ local verbs = help.verbs()
 ok(#verbs >= 15, "the list of acting verbs is not a token gesture (" .. #verbs .. " verbs)")
 
 for _, verb in ipairs(verbs) do
-  -- A verb whose BARE form another layer answers (the binary's release CLI) is guarded in its ACTING form - the
-  -- subcommand that would act - and that is the shape probed here.
-  local probe = { verb }
-  if help.OWNS_HELP[verb] then probe[#probe + 1] = "cut" end
-  local said = table.concat(probe, " ")
-  local function with_flag(flag)
-    local args = { table.unpack(probe) }
-    args[#args + 1] = flag
-    return args
+  -- A verb whose OWN layer answers every form (the binary's release CLI; and, since EVOLUTION-PLAN.md section 5,
+  -- the retired `wa release cut`, refused by lua/core/init.lua) is not guarded by this module: there is no
+  -- `asked` of it to assert, and pretending otherwise is the drift this file exists to catch. It keeps its words
+  -- for `wa help`, and the shell half of scripts/test-cli-help.sh drives the real binary for it - including the
+  -- refusal of the retired spelling.
+  if help.OWNS_HELP[verb] then
+    ok(help.asked({ verb, "--help" }) == false, "wa " .. verb .. " --help is answered by that verb's own layer")
+    ok(type(help.text({ verb })) == "string" and help.text({ verb }):find("^usage: wa " .. verb) == 1,
+      "wa " .. verb .. " answers with a usage line")
+    print("### delegate " .. verb)
+    print("### verb " .. verb)
+    print(help.text({ verb }))
+    print("### end")
+  else
+    local probe = { verb }
+    local said = table.concat(probe, " ")
+    local function with_flag(flag)
+      local args = { table.unpack(probe) }
+      args[#args + 1] = flag
+      return args
+    end
+    ok(help.asked(with_flag("--help")) == true, "--help is a question for wa " .. said)
+    ok(help.asked(with_flag("-h")) == true, "-h is the same question for wa " .. said)
+    ok(help.asked(probe) == false, "without the flag wa " .. said .. " is a command, not a question")
+    ok(type(help.text({ verb })) == "string" and help.text({ verb }):find("^usage: wa " .. verb) == 1,
+      "wa " .. verb .. " answers with a usage line")
+    print("### verb " .. verb)
+    print(help.text({ verb }))
+    print("### end")
   end
-  ok(help.asked(with_flag("--help")) == true, "--help is a question for wa " .. said)
-  ok(help.asked(with_flag("-h")) == true, "-h is the same question for wa " .. said)
-  ok(help.asked(probe) == false, "without the flag wa " .. said .. " is a command, not a question")
-  ok(type(help.text({ verb })) == "string" and help.text({ verb }):find("^usage: wa " .. verb) == 1,
-    "wa " .. verb .. " answers with a usage line")
-  if help.OWNS_HELP[verb] then print("### delegate " .. verb) end
-  print("### verb " .. verb)
-  print(help.text({ verb }))
-  print("### end")
 end
 
 -- A READ-ONLY verb is not listed, and the guard leaves it alone: asking it for help already runs nothing, so a

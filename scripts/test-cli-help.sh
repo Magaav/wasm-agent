@@ -76,6 +76,17 @@ out=$("$BIN" update -h 2>&1); rc=$?
 [ "$rc" = 0 ] && printf '%s\n' "$out" | head -1 | grep -q '^usage: wa update' \
   && ok 'wa update -h is the same question' || bad 'wa update -h prints usage and exits 0' "$out"
 
+# A RETIRED SPELLING IS REFUSED BY NAME, WITH THE SPELLING THAT REPLACED IT (docs/EVOLUTION-PLAN.md section 5,
+# 12/12: one path, no zombies). Asked on the real binary, with the flag that used to be a harmless question:
+# `wa release cut --help` was a usage text for a verb that no longer exists, and a usage text is how a dead
+# command stays alive in someone's notes. It answers on stderr, exits 2, and names `wa factory release`.
+for form in "release cut --help" "release cut --dry-run"; do
+  out=$("$BIN" $form 2>&1); rc=$?
+  [ "$rc" = 2 ] && printf '%s' "$out" | grep -q 'wa release cut' && printf '%s' "$out" | grep -q 'wa factory release' \
+    && ok "wa $form is refused by name, with the spelling that replaced it" \
+    || bad "wa $form is refused by name (exit 2, naming wa factory release)" "$out"
+done
+
 fleet=" bind unbind accept promote demote revoke network fleet "
 driven=0; skipped=""
 for verb in $verbs; do

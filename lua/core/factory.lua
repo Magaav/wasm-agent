@@ -9,7 +9,7 @@
 --
 -- `wa factory status` answers one screen: per lane, its number against its target, what is running now and
 -- what is stuck and since when. It only READS: the landing queue's own records (scripts/landing-queue.mjs
--- status/history, the queue's sqlite store) and the release journals `wa land`/`wa release cut` write under
+-- status/history, the queue's sqlite store) and the release journals `wa land`/`wa factory release` write under
 -- <data>/land. A lane with no record says so ("not measured") instead of inventing a number.
 local M = {}
 
@@ -277,6 +277,19 @@ function M.items(text, now)
   return out
 end
 
+-- A LANE THAT CANNOT FAIL IS DECORATION (EVOLUTION-PLAN.md section 5, 12/12): a lane with no measurement never turns
+-- red, so the screen NAMES it instead of leaving a green factory that judged nothing. One owner - the lanes' own
+-- `measured` field - read by collect() (the JSON's `unmeasured`) and by the screen.
+M.LANES = { "ship", "deploy", "release", "update", "install" }
+function M.unmeasured(lanes)
+  local names = {}
+  for _, name in ipairs(M.LANES) do
+    local lane = type(lanes) == "table" and lanes[name]
+    if type(lane) ~= "table" or lane.measured == false or lane.error ~= nil then names[#names + 1] = name end
+  end
+  return names
+end
+
 function M.collect(opts)
   opts = opts or {}
   local now = M.now()
@@ -320,6 +333,7 @@ function M.collect(opts)
   -- Update and install keep no timing record yet (five-lanes step 2 measures them).
   report.lanes.update = report.lanes.update or { measured = false }
   report.lanes.install = report.lanes.install or { measured = false }
+  report.unmeasured = M.unmeasured(report.lanes)
   return report
 end
 
@@ -340,6 +354,13 @@ local function fmt(n, digits) if not n then return "-" end return string.format(
 function M.render(report)
   local now, L, t = report.at, report.lanes, M.TARGETS
   local out = { "wa factory status  " .. brt(now) .. " BRT" }
+  -- THE LANES THAT CANNOT FAIL RIDE THE TITLE LINE (EVOLUTION-PLAN.md section 5): named, first, at no cost to the
+  -- one-screen budget, because a green factory that judged nothing is the failure this line exists for.
+  local unmeasured = report.unmeasured or M.unmeasured(L)
+  if #unmeasured > 0 then
+    out[1] = out[1] .. "   UNJUDGED " .. table.concat(unmeasured, ", ")
+      .. " - no measurement, so a red in them is never seen (wa factory measure times install and update)"
+  end
   -- STUCK LEADS THE SCREEN (Fable 30/11): main red or a verdict nobody can reach stops release, update and install,
   -- and nothing else is worked until it clears - so it is the first line, not a word in the health line.
   if report.stuck then out[#out + 1] = "STUCK    " .. tostring(report.stuck):sub(1, 140) end
@@ -420,7 +441,7 @@ function M.render(report)
     if art.uninstallable and (not art.published or art.uninstallable.at > art.published.at) then
       parts[#parts + 1] = "NOT installable " .. art.uninstallable.sha:sub(1, 12) .. ": " .. tostring(art.uninstallable.why):sub(1, 60)
     end
-    if art.waiting then parts[#parts + 1] = "waiting " .. art.waiting.sha:sub(1, 12) .. " (wa release cut --commit " .. art.waiting.sha:sub(1, 12) .. ")" end
+    if art.waiting then parts[#parts + 1] = "waiting " .. art.waiting.sha:sub(1, 12) .. " (wa factory release --commit " .. art.waiting.sha:sub(1, 12) .. ")" end
     if art.failed and (not art.published or art.failed.at > art.published.at) then
       parts[#parts + 1] = "FAILED " .. art.failed.sha:sub(1, 12) .. ": " .. tostring(art.failed.detail):sub(1, 60)
     end
@@ -480,7 +501,7 @@ end
 -- verdict since 02/12, so a `health.json` left there is a stale file about an old commit. Same order as
 -- wa_health_record_path (scripts/lib/main-red-attribution.sh).
 -- lua/core/land.lua owns the path and the reading of it (07/12, law 17: `wa factory`, `wa factory release` and
--- `wa release cut` ask one reader). This name stays for the callers and rows that already use it.
+-- `wa factory release` ask one reader). This name stays for the callers and rows that already use it.
 function M.health_record_path()
   local ok, land = pcall(dofile, "lua/core/land.lua")
   if ok and type(land) == "table" and land.health_record_path then return land.health_record_path() end
@@ -541,13 +562,53 @@ function M.measure(repo)
 end
 
 -- `wa factory artifact` IS GONE (04/12, one release path). It started a second builder (scripts/factory-artifact.sh
--- build, detached) beside `wa release cut`; a release is cut on command, by that one entry, and the verb refuses by
+-- build, detached) beside the cut; a release is cut on command, by that one entry, and the verb refuses by
 -- name instead of becoming a usage error nobody can read (M.cli).
+
+-- ONE SPELLING PER VERB (EVOLUTION-PLAN.md section 5, 12/12). `--again` survives on land and deploy only, where
+-- it means "re-prove and ignore the cached proof"; `--resume` is gone, because a verb asked again already continues
+-- the same work. On every other verb both are refused BY NAME, never read as something else and never ignored.
+local RETIRED_FLAGS = {
+  ["--resume"] = "retired: a verb asked again continues the same work (a stopped cut, a running proof); on release, name a run with --run <id>",
+  ["--again"] = "retired on this verb: --again survives on land and deploy only, where it means re-prove and ignore the cached proof",
+}
+local function retired_flag(args)
+  for index = 3, #args do
+    local word = tostring(args[index])
+    if RETIRED_FLAGS[word] then return word end
+  end
+  return nil
+end
+
+-- THE CUT'S OWN FLAGS. This verb is the cut (it absorbs the retired second spelling), so a flag the door does not
+-- decide means "cut, now": the whole argv goes to the one machine that cuts (lua/core/land.lua), with every
+-- argument and every guard it had. No flag, or --commit alone, is the door: it reads factory health first.
+local CUT_FLAGS = {
+  ["--dry-run"] = true, ["--in-lane"] = true, ["--until"] = true, ["--no-deploy"] = true, ["--signer"] = true,
+  ["--gate-full"] = true, ["--full"] = true, ["--no-precheck"] = true, ["--waive"] = true,
+  ["--waive-reason"] = true, ["--run"] = true, ["--repo"] = true,
+}
 
 function M.cli(args)
   local verb = args[2] or "status"
+  if verb ~= "land" and verb ~= "deploy" then
+    local retired = retired_flag(args)
+    if retired then
+      io.stderr:write("wa factory " .. tostring(verb) .. ": " .. RETIRED_FLAGS[retired] .. "\n")
+      return 2
+    end
+  end
+  if verb == "release" then
+    for index = 3, #args do
+      if CUT_FLAGS[tostring(args[index])] then
+        local code = dofile("lua/core/land.lua").release_cli(args)
+        if code and code ~= 0 then return code end
+        return 0
+      end
+    end
+  end
   if verb == "artifact" then
-    io.stderr:write("wa factory artifact: gone (one_release_path): nothing in the factory builds or publishes - a release is cut on command: wa release cut --commit <sha health judged green>\n")
+    io.stderr:write("wa factory artifact: gone (one_release_path): nothing in the factory builds or publishes - a release is cut on command: wa factory release --commit <sha health judged green>\n")
     return 2
   end
   -- THE DOORS (lua/core/factory_door.lua): land | release | deploy do the one step that is due and name the next

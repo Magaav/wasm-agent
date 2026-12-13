@@ -1,4 +1,4 @@
--- `wa release cut` -- THE GATE ACCEPTS FACTORY HEALTH'S VERDICT FOR THE SAME TREE (Fable 01/12, item 3).
+-- `wa factory release` -- THE GATE ACCEPTS FACTORY HEALTH'S VERDICT FOR THE SAME TREE (Fable 01/12, item 3).
 --
 -- WHY. A cut of a commit health had just judged green paid for the whole suite again: the gate could keep a green
 -- check across runs of its OWN kind (M.gate_history, from `wa land` journals) and from nowhere else, and the last

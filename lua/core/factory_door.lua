@@ -2,7 +2,7 @@
 --
 -- WHY (measured 07/12, one session, one change): a top-level session took a redraw fix from a branch to this node
 -- by hand through five commands that each owned a piece of the answer - landing-queue.mjs prove, lane-owner.mjs
--- request, queue.mjs approve, wa release cut, wa-sentinel request deploy - and stumbled at each seam: it asked the
+-- request, queue.mjs approve, the release cut, wa-sentinel request deploy - and stumbled at each seam: it asked the
 -- operator for a lease it could grant itself, requested a deploy of a commit that had no release, started a proof
 -- that deleted a running cut's build directory, and followed its own deploy from the turn that was holding it.
 -- Nothing was missing but the order, and the order lived in notes.
@@ -21,7 +21,7 @@
 --
 -- WHAT IT IS NOT (law 17). A second implementation of anything. The proof is landing-queue.mjs prove; who may
 -- ask the lane is lane-lease.mjs authority; which session is asking is lane-guard.mjs callerSession; a release is
--- wa release cut; "is this commit installable" is scripts/lib/deploy-target.sh; the install is the sentinel's. The
+-- wa factory release; "is this commit installable" is scripts/lib/deploy-target.sh; the install is the sentinel's. The
 -- doors hold the ORDER, and nothing else.
 local M = {}
 
@@ -357,12 +357,14 @@ function M.release(F, opts)
   end
   if journal and (journal.result == "stopped" or journal.stopped_at) then
     facts[#facts + 1] = "cut " .. tostring(journal.run) .. " stopped at " .. tostring(journal.stopped_at) .. ": " .. tostring(journal.stop_detail or ""):sub(1, 300)
-    if not opts.resume then
-      return answer(door, "cut stopped", facts, again .. " --resume", "it continues that cut from the step that stopped; read the detail first", 1)
-    end
-    local rcode, rout, rerr = sh(F, "wa release cut --run " .. q(journal.run) .. " --resume", repo)
+    -- ASKING AGAIN CONTINUES IT (EVOLUTION-PLAN.md section 5: --resume is retired, and this door's own contract is
+    -- that asking again is how its work is followed - "asking again starts nothing twice"). The machine continues
+    -- the SAME journal, named by --run: nothing is started beside it and no step is repeated.
+    local rcode, rout, rerr = sh(F, "wa factory release --run " .. q(journal.run), repo)
     for _, line in ipairs(lines_of(rout ~= "" and rout or rerr, 6)) do facts[#facts + 1] = line end
-    return answer(door, rcode == 0 and "cut resumed" or "resume refused", facts, again, rcode == 0 and "this only reads from now on" or nil, rcode == 0 and 0 or 1)
+    return answer(door, rcode == 0 and "cut resumed" or "resume refused", facts, again,
+      rcode == 0 and "it continues that cut from the step that stopped; this only reads from now on" or "its refusal names the step that stopped",
+      rcode == 0 and 0 or 1)
   end
 
   -- No release and no cut: has health judged this commit? (scripts/main-health.sh writes the one record.)
@@ -373,7 +375,7 @@ function M.release(F, opts)
     -- published and then exited 1 on the openclaw peer deploy, so a release that had shipped read as failed. The
     -- cut publishes, signs and proves itself here; a peer takes the release when it is updated, and its failure is
     -- that peer's, never this release's. With the deploy skipped, canaries asks this node only ("fleet: not asked").
-    local ccode, cout, cerr = sh(F, "wa release cut --commit " .. sha .. " --no-deploy", repo)
+    local ccode, cout, cerr = sh(F, "wa factory release --commit " .. sha .. " --no-deploy", repo)
     for _, line in ipairs(lines_of(cout ~= "" and cout or cerr, 12)) do
       if line:match("^release: queued") or line:match("^release: refused") or line:match("^release: next") then facts[#facts + 1] = line end
     end
@@ -656,9 +658,26 @@ end
 
 local FLAGS = {
   land = { ["--session"] = "value", ["--approve"] = "flag", ["--again"] = "flag" },
-  release = { ["--commit"] = "value", ["--resume"] = "flag" },
+  release = { ["--commit"] = "value" },
   deploy = { ["--commit"] = "value", ["--session"] = "value", ["--again"] = "flag", ["--status"] = "flag" },
   next = {},
+}
+
+-- THE FLAGS THAT ONLY MEAN "run the same verb again" ARE RETIRED (EVOLUTION-PLAN.md section 5, 12/12): --again
+-- survives on land and deploy, where it means re-prove and ignore the cached proof; --resume is gone here, because a
+-- door asked again continues the same work - a stopped cut, a proof in flight - and a flag for that was a second
+-- spelling of the verb. Refused BY NAME: the reader is told the word that works, not only the one that does not.
+local RETIRED = {
+  land = { ["--resume"] = "--resume is retired: ask the door again (wa factory land <branch>) and it continues the same proof" },
+  release = {
+    ["--resume"] = "--resume is retired: ask the door again (wa factory release) and it continues the same stopped cut",
+    ["--again"] = "--again survives on land and deploy only (it re-proves and ignores the cached proof); this door asked again continues the same cut",
+  },
+  deploy = { ["--resume"] = "--resume is retired: ask the door again (wa factory deploy) and it reads the same install and names the next step" },
+  next = {
+    ["--resume"] = "--resume is retired, and this door changes nothing: wa factory next names the one command that is due",
+    ["--again"] = "--again survives on land and deploy only, and this door changes nothing: wa factory next names the one command that is due",
+  },
 }
 
 -- An argument a door does not declare is refused by name (law 6): nothing is read as a branch by accident.
@@ -672,6 +691,7 @@ function M.parse(verb, args)
       if not args[index + 1] then return nil, arg .. " needs a value" end
       index = index + 1
     elseif known[arg] == "flag" then opts[arg:sub(3)] = true
+    elseif type(RETIRED[verb]) == "table" and RETIRED[verb][arg] then return nil, RETIRED[verb][arg]
     elseif arg:sub(1, 1) == "-" then return nil, "unknown argument " .. arg
     elseif verb == "land" and not opts.branch then opts.branch = arg
     else return nil, "unknown argument " .. arg end

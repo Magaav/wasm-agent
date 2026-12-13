@@ -6,11 +6,11 @@
 #
 # NOTHING HERE BUILDS OR PUBLISHES. Until 04/12 a second release path lived in this file: `build`, run by the
 # orch-release unit (factory/release-lane.sh: a .path on the rows file plus a 10-minute timer), built, signed and
-# published the node binaries of the newest green commit by itself - while `wa release cut` cut releases of the same
+# published the node binaries of the newest green commit by itself - while `wa factory release` cut releases of the same
 # commits. The two competed (measured 04/12: this one failed every 10 minutes on 15bb4b160acc, aarch64 gnu, while the
 # cut shipped v0.1.4 from the same commit). Victor's ruling: ONE path, on command. A release is cut by its one entry,
 #
-#   wa release cut --commit <sha health judged green>
+#   wa factory release --commit <sha health judged green>
 #
 # and `build` refuses by name. scripts/test-one-release-path.sh fails if a second path appears.
 #
@@ -33,7 +33,7 @@ case "$verb" in
     done_for "$sha" && { echo "factory-artifact: ${sha:0:12} already has its artifact"; exit 0; }
     row requested "$sha" "health green"; echo "factory-artifact: requested ${sha:0:12}"; exit 0 ;;
   build)
-    echo "factory-artifact: refused(one_release_path): nothing here builds or publishes - a release is cut on command, by its one entry: wa release cut --commit <sha health judged green> (factory/MAP.md, One release path)" >&2
+    echo "factory-artifact: refused(one_release_path): nothing here builds or publishes - a release is cut on command, by its one entry: wa factory release --commit <sha health judged green> (factory/MAP.md, One release path)" >&2
     exit 2 ;;
   *) echo "usage: factory-artifact.sh [--repo <checkout>] request <sha>" >&2; exit 2 ;;
 esac

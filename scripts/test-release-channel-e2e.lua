@@ -1,4 +1,4 @@
--- `wa release cut` -- THE CHANNEL STEP, END TO END, over the scripts and the build it really runs.
+-- `wa factory release` -- THE CHANNEL STEP, END TO END, over the scripts and the build it really runs.
 --
 -- WHY (Fable, 23/11). Every earlier row replaced one half of this step with a stand-in:
 -- scripts/test-land-linux.lua ran the REAL step (`impl.linux`) against a fixture publisher, and

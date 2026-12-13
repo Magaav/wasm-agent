@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# release-lua-only: IS THIS RELEASE LUA-ONLY? A decision, asked by `wa release cut` (lua/core/land.lua) when it plans
+# release-lua-only: IS THIS RELEASE LUA-ONLY? A decision, asked by `wa factory release` (lua/core/land.lua) when it plans
 # a release. It builds, signs and publishes nothing: the cut is the one release path (Victor 04/12,
 # scripts/test-one-release-path.sh), and this only tells it which of its step sets a commit needs.
 #
