@@ -483,6 +483,18 @@ cp "$ROOT/assets/fonts/waIcons-Regular.ttf" "$OUT/waIcons-Regular.ttf" \
 # packed reproducibly (wa_node_installer_pack) so a re-run writes the same bytes and a signature over the sums stays
 # true; it is listed in the signed SHA256SUMS below, and release-install.sh hands the install to it.
 KIT_ASSET="$(wa_node_installer_asset "$COMMIT")" || fail "installer_kit_name: no asset name for $COMMIT" 2
+git -C "$ROOT" cat-file -e "$COMMIT^{commit}" 2>/dev/null \
+  || fail "installer_kit_failed: $COMMIT is not a commit in $ROOT, so its installer files cannot be read" 2
+# A COMMIT WITHOUT AN INSTALLER SHIPS NO KIT (measured 13/12, land-signing red on 03f085228): a set built elsewhere from
+# a tree that has no scripts/release-install.sh - a commit cut before the installer existed, or a fixture tree - was
+# refused installer_kit_failed, so the artifacts step stopped accepting sets it had always accepted. Such a release is
+# installed by the installer a node already has (release-install.sh says so when the signed sums name no kit), so it
+# is published without one, by name. A tree that HAS the installer and cannot be packed still fails below.
+if ! git -C "$ROOT" cat-file -e "$COMMIT:scripts/release-install.sh" 2>/dev/null; then
+  say "installer_kit_absent: ${COMMIT:0:12} has no scripts/release-install.sh, so this release carries no installer of its own and its SHA256SUMS name none (a node installs it with the installer it already has)"
+  KIT_ASSET=""
+fi
+if [ -n "$KIT_ASSET" ]; then
 KIT_SRC="$(mktemp -d "${TMPDIR:-/tmp}/wa-installer-kit.XXXXXX")" || fail "installer_kit_unwritable: no scratch directory for the installer kit" 2
 # shellcheck disable=SC2086
 if git -C "$ROOT" archive --format=tar "$COMMIT" -- $WA_NODE_INSTALLER_FILES 2>"$KIT_SRC.err" | tar -x -C "$KIT_SRC" 2>>"$KIT_SRC.err" \
@@ -493,6 +505,7 @@ else
   fail "installer_kit_failed: the installer files of $COMMIT ($WA_NODE_INSTALLER_FILES) could not be packed into $KIT_ASSET: $(tr '\n' ' ' < "$KIT_SRC.err" 2>/dev/null)- a release without its own installer is installed by whatever installer a node last received, the defect this kit exists to end" 2
 fi
 rm -rf "$KIT_SRC" "$KIT_SRC.err" "$OUT/.$KIT_ASSET.$$" 2>/dev/null
+fi
 
 # ---- the artifact set, from a build here or from --from --------------------------------------------
 emit_manifest() { # <out dir> -> manifest path, after every member is checked
