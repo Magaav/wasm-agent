@@ -293,7 +293,7 @@ presence_rows() { # -> the session_presence rows, or '! cannot-tell <why>' and r
     if [ ! -r "$db" ]; then
       err="$db is missing or unreadable"
     elif out=$(sqlite3 -readonly -cmd '.timeout 2000' "$db" \
-      "select session_id, pid, cast(strftime('%s','now')-heartbeat_at as int) from session_presence" 2>&1); then
+      "select session_id, pid, cast(strftime('%s','now')-heartbeat_at as int), cast(started_at as int) from session_presence" 2>&1); then
       printf '%s\n' "$out"
       return 0
     else
@@ -305,8 +305,21 @@ presence_rows() { # -> the session_presence rows, or '! cannot-tell <why>' and r
   cannot_tell "$err, after $attempt attempt(s) - so which process serves which session cannot be told"
   return 2
 }
+# When a process started, in epoch seconds, from /proc/<pid>/stat - which, unlike /proc/<pid>/cwd, every user can
+# read (field 22, clock ticks since boot, plus btime). Empty when it cannot be read.
+proc_started_at() { # <pid>
+  local stat rest ticks btime hz
+  stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+  rest=${stat##*) }
+  ticks=$(printf '%s' "$rest" | awk '{print $20}')
+  btime=$(awk '/^btime/ {print $2}' /proc/stat 2>/dev/null)
+  hz=$(getconf CLK_TCK 2>/dev/null)
+  case "$ticks$btime$hz" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$hz" -gt 0 ] || return 1
+  printf '%s\n' $((btime + ticks / hz))
+}
 node_presence() { # <mission dir> <worktree> -> lines "<session><TAB><pid><TAB><age><TAB><cwd>"
-  local rows sid pid age cwd mdir wtdir why='' prc
+  local rows sid pid age cwd mdir wtdir why='' prc started pstart
   # THE READ ITSELF IS presence_rows (23/11): retried, with a busy timeout, and its reason passed through.
   rows=$(presence_rows); prc=$?
   if [ "$prc" -ne 0 ]; then printf '%s\n' "$rows"; return 2; fi
@@ -318,7 +331,7 @@ node_presence() { # <mission dir> <worktree> -> lines "<session><TAB><pid><TAB><
   # kernel answered.
   mdir=$(cd "$1" 2>/dev/null && pwd -P) || mdir=$1
   wtdir=$(cd "$2" 2>/dev/null && pwd -P) || wtdir=$2
-  while IFS='|' read -r sid pid age; do
+  while IFS='|' read -r sid pid age started; do
     [ -n "$sid" ] || continue
     case $pid in
       '')
@@ -340,6 +353,15 @@ node_presence() { # <mission dir> <worktree> -> lines "<session><TAB><pid><TAB><
       # kernel without /proc/<pid>/cwd) leaves it working somewhere this read cannot see - which is 'unknown',
       # not 'no writer' (round 5: '|| continue' let such a live process through as if it had exited).
       if [ -d "/proc/$pid" ]; then
+        # A PID THE KERNEL HANDED TO SOMEONE ELSE (13/12, avell): after a reboot nine presence rows named pids
+        # 1133/1134, which were by then threads of a root daemon (intel_lpmd) - a process that started AFTER the
+        # row was written cannot be the process the row names. /proc/<pid>/stat says when it started, for any
+        # user; only a process at least as old as its row stays 'cannot be told'.
+        pstart=$(proc_started_at "$pid")
+        case "$started" in
+          ''|*[!0-9]*) ;;
+          *) if [ -n "$pstart" ] && [ "$pstart" -gt $((started + 2)) ]; then continue; fi ;;
+        esac
         why="$why pid $pid (session $sid) is running and /proc/$pid/cwd cannot be read - another user's process, or hidepid - so the directory it works in cannot be told;"
       fi
       continue                        # the process is gone: no writer
