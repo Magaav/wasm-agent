@@ -548,6 +548,11 @@ round-boundary steering, not per-keystroke interruption.
   under its heading, replaced in place as its facts change (`""` takes it away);
   `transcript_head(text)` rewrites the current block's first line, which is how a heading printed
   when the call started gets its outcome dot when the result lands.
+  `transcript_adopt(said, rows)` is the turn taking the reader's line that Enter already drew
+  (console-stream phase 2): the input side wrote it as a provisional request block in the frame the
+  keystroke ended with, and `cli_view.accepted` hands its own rows here - when `said` is that line they
+  replace the provisional ones in place and the answer is true (nothing else is written); otherwise the
+  provisional rows are taken away and the answer is false, and the caller writes its rows as before.
   `transcript_card(ranges)` marks the DIFF BODY of a card in the NEXT write - `[{from, to}]`, inclusive
   line offsets of that write. The block is then a card: one blank row above and below it, never folded
   to three rows, drawn open up to `CARD_ROWS` (40) lines per range with ONE row counting what it hid
@@ -972,6 +977,7 @@ telemetry            read-only
 terminal_size        device
 terminal_write       device
 ticker               device
+transcript_adopt     device
 transcript_block     device
 transcript_copy      device
 transcript_copy_first device

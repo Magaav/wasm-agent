@@ -277,11 +277,14 @@ fn a_missing_program_is_refused_by_name_and_names_the_path() {
 #[cfg(unix)]
 #[test]
 fn a_program_that_speaks_another_protocol_is_refused_by_name_with_both_numbers() {
-    let script = fake("mismatch", r#"printf '{"v":2,"ok":{"protocol":2,"program":"wa-term"},"dirty":false}\n'"#);
+    // Another protocol is ours plus one, never a written number: the bump to 2 (console-stream
+    // phase 2) made the old "2" ours and this row a false failure.
+    let other = wa_term_proto::PROTOCOL + 1;
+    let script = fake("mismatch", &format!(r#"printf '{{"v":{other},"ok":{{"protocol":{other},"program":"wa-term"}},"dirty":false}}\n'"#));
     let mut screen = Screen::remote_at(&script);
     let failure = screen.attach_error().expect("a refusal");
     assert_eq!(failure.code, "term_protocol_mismatch", "{}", failure.message);
-    assert!(failure.message.contains("protocol 2") && failure.message.contains("speaks 1"), "both numbers: {}", failure.message);
+    assert!(failure.message.contains(&format!("protocol {other}")) && failure.message.contains(&format!("speaks {}", wa_term_proto::PROTOCOL)), "both numbers: {}", failure.message);
     forget(&script);
 }
 
@@ -289,7 +292,8 @@ fn a_program_that_speaks_another_protocol_is_refused_by_name_with_both_numbers()
 #[test]
 fn a_program_that_dies_mid_session_is_a_named_failure_and_never_a_stale_frame() {
     // Answers the handshake, then exits: the next call has nowhere to go.
-    let script = fake("dies", r#"read line; printf '{"v":1,"ok":{"protocol":1,"program":"wa-term"},"dirty":false}\n'"#);
+    let ours = wa_term_proto::PROTOCOL;
+    let script = fake("dies", &format!(r#"read line; printf '{{"v":{ours},"ok":{{"protocol":{ours},"program":"wa-term"}},"dirty":false}}\n'"#));
     let mut screen = Screen::remote_at(&script);
     assert!(screen.attach_error().is_none(), "the handshake answered");
     screen.write("a line nobody will draw");

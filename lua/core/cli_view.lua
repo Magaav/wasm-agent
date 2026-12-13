@@ -2633,10 +2633,24 @@ function METHODS:accepted(text)
       first = false
     end
   end
+  local rows = table.concat(shown, "\n") .. "\n\n"
+  -- THE LINE ENTER ALREADY DREW (console-stream phase 2): the input side put this line on screen at
+  -- Enter, before this interpreter took it. Adopting it replaces those rows in place with these, so
+  -- the line is shown from the first frame after Enter and never twice. False = nothing was pending
+  -- for this line (a masked /vault, a line queued behind a run, an older host): written as before.
+  if self.screen and self:transcript() and type(host.transcript_adopt) == "function" then
+    self:open_frame()
+    local called, adopted = pcall(host.transcript_adopt, text, rows)
+    if called and adopted then
+      self.tail_nl = 2
+      if self.turn then self:paint(true) end
+      return
+    end
+  end
   self:topic(false)
   -- ONE write, marked as the reader's request: the host pins its first line above the viewport while
   -- the answer scrolls, which is the row Claude Code keeps at the top of its window.
-  self:write(table.concat(shown, "\n") .. "\n\n", "request")
+  self:write(rows, "request")
   self.tail_nl = 2
   if self.turn then self:paint(true) end
 end

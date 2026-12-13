@@ -25,7 +25,11 @@ use serde_json::{json, Value};
 
 /// The wire this tree speaks. Bumped when a message's meaning changes; a program that answers another
 /// number is refused by name at the handshake, before a single byte of the screen is drawn.
-pub const PROTOCOL: u32 = 1;
+///
+/// 2 (13/12, console-stream phase 2): `request_pending` and `request_adopt` - the reader's line on
+/// screen at Enter. A node of 2 with a program of 1 would be refused `term_unknown_method` at the
+/// first Enter and lose its console; the bump turns that into `term_protocol_mismatch` at the handshake.
+pub const PROTOCOL: u32 = 2;
 
 /// The program's own name: the binary it is looked for as, and what it calls itself in the handshake.
 pub const PROGRAM: &str = "wa-term";

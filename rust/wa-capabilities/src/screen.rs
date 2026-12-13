@@ -420,6 +420,12 @@ impl Screen {
     pub fn live(&mut self, text: Option<&str>) {
         self.remote.nothing("live", json!([text]))
     }
+    pub fn request_pending(&mut self, said: &str, width: usize) {
+        self.remote.nothing("request_pending", json!([said, width]))
+    }
+    pub fn request_adopt(&mut self, said: &str, rows: &str) -> bool {
+        self.remote.want_bool("request_adopt", json!([said, rows]))
+    }
     pub fn rewrite(&mut self, offset: isize, text: &str) -> bool {
         self.remote.want_bool("rewrite", json!([offset, text]))
     }
@@ -904,6 +910,13 @@ impl Inner {
     }
 
     fn exchange(&mut self, method: &str, args: Value) -> Result<Value, Failure> {
+        let started = wire_trace().map(|_| std::time::Instant::now());
+        let answer = self.exchange_untimed(method, args);
+        if let (Some(path), Some(started)) = (wire_trace(), started) { trace_call(path, method, started.elapsed(), answer.is_ok()); }
+        answer
+    }
+
+    fn exchange_untimed(&mut self, method: &str, args: Value) -> Result<Value, Failure> {
         self.attach()?;
         let (to, from) = self.pipe.as_mut().expect("attach left a pipe");
         if let Err(error) = proto::send(&proto::call(method, args), to) {
@@ -946,6 +959,31 @@ impl Drop for Inner {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+/// MEASUREMENT ONLY (mission console-stream, phase 0): while the file `<home>/.wasm-agent/term-wire.trace`
+/// EXISTS when a console starts, every round trip on the wire is appended to it as
+/// `<unix micros>\t<thread>\t<method>\t<micros>\t<ok>` - the calls per keystroke, per streamed delta
+/// and per Enter, and their wall time, counted on a real console. A file, not an environment switch
+/// (no environment override in product code): `touch` it to measure, remove it to stop; it is read once
+/// per process, and without it nothing is written.
+pub const WIRE_TRACE_FILE: &str = "term-wire.trace";
+
+fn wire_trace() -> Option<&'static std::path::Path> {
+    static TRACE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    TRACE.get_or_init(|| {
+        let path = std::path::PathBuf::from(wa_host_support::paths::resolve_home()).join(".wasm-agent").join(WIRE_TRACE_FILE);
+        path.is_file().then_some(path)
+    }).as_deref()
+}
+
+fn trace_call(path: &std::path::Path, method: &str, took: std::time::Duration, ok: bool) {
+    use std::io::Write as _;
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0);
+    let thread = std::thread::current().name().unwrap_or("-").to_string();
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{at}\t{thread}\t{method}\t{}\t{ok}", took.as_micros());
     }
 }
 
