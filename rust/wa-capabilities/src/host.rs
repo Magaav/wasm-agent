@@ -6916,7 +6916,8 @@ pub extern "C-unwind" fn transcript_adopt(l: *mut LuaState) -> c_int {
 
 /// `host.run_journal_runs(session)` -> JSON `{runs:[{run_id,state,updated_at}], node}` | `{error}`: the runs the
 /// node is running (or ran in the last two minutes) for this session, read from its run journal
-/// (`crate::run_journal_read`). A console follows them live (mission console-stream, end state 7).
+/// (`crate::run_journal_read`). A console follows them live (mission console-stream, end state 7). The answer is
+/// one JSON-text string the caller decodes (lua/core/run_follow.lua uses lua/vendor/json.lua), never a Lua table.
 pub extern "C-unwind" fn run_journal_runs(l: *mut LuaState) -> c_int {
     let session = arg_string(l, 1).unwrap_or_default();
     let answer = match crate::run_journal_read::journal_path() {
@@ -6930,7 +6931,8 @@ pub extern "C-unwind" fn run_journal_runs(l: *mut LuaState) -> c_int {
 /// `host.run_journal_events(session, run_id, after, limit[, drawn])` -> JSON `{events:[{seq,payload}][, start_seq]}`
 /// | `{error}`: one page of a node run's events after a cursor, read-only, for that session's own run only
 /// (`run_journal_not_this_session` otherwise). `drawn` (first sight only) is the newest ledger seq the console
-/// drew; the page then starts after the run's last checkpoint at or below it (`start_seq`).
+/// drew; the page then starts after the run's last checkpoint at or below it (`start_seq`). One JSON-text string,
+/// decoded by the caller, never a Lua table.
 pub extern "C-unwind" fn run_journal_events(l: *mut LuaState) -> c_int {
     let session = arg_string(l, 1).unwrap_or_default();
     let run_id = arg_integer(l, 2).unwrap_or(0);
