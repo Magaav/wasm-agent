@@ -112,6 +112,13 @@ local builders = {
     local ctx = opts.ctx or { user_id = opts.user_id or "master", role = "master", session_id = opts.session_id }
     return { command = "/orchestration", captured_at = host.now(), views = dofile("lua/core/orchestration_cli.lua").views(ctx) }
   end,
+  -- The options page mid-run: the same pages `/options` draws between runs (one builder, two renderers).
+  -- Every row it offers queues a line (`/options dev on|off`), because a flip writes this node's default and
+  -- appends to the transcript - an effect the turn boundary applies, never the reader thread.
+  ["/options"] = function(opts)
+    local ctx = opts.ctx or { user_id = opts.user_id or "master", role = "master", session_id = opts.session_id }
+    return { command = "/options", captured_at = host.now(), views = dofile("lua/core/options_cli.lua").views(ctx) }
+  end,
   ["/login"] = function(opts)
     local manager = dofile("lua/core/provider_management.lua")
     local pages = manager.login_views(manager.state("local-operator"), {})

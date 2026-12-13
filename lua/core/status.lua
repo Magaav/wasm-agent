@@ -212,6 +212,11 @@ function M.lines()
         .. (counted.oldest_age_seconds and (" (oldest " .. M.age_text(counted.oldest_age_seconds) .. ")") or "")
     end
   end
+  -- DEV MODE, ALWAYS (docs/EVOLUTION-PLAN.md section 2): an experiment on this node cannot leave it in dev
+  -- mode without the next `wa status` saying so, with the session and the time that set it. The NODE's fact,
+  -- because that is the one a session started here inherits; /options shows this session's own.
+  local ok_dev, dev_line = pcall(function() return dofile("lua/core/dev_mode.lua").status_line() end)
+  lines[#lines + 1] = "dev       " .. (ok_dev and tostring(dev_line) or ("unknown - " .. tostring(dev_line)))
   lines[#lines + 1] = "tools     " .. M.tools()
   lines[#lines + 1] = "tree      " .. M.working_tree()
   -- The node's one root: how big it is, how full its filesystem is against the cap, and when the last

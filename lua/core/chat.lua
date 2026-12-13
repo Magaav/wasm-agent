@@ -319,6 +319,17 @@ function M.run(argv)
     session = memory.session(id) or { id = id }
   end
 
+  -- DEV MODE (docs/EVOLUTION-PLAN.md sections 2 and 3). `--dev <dir>` is a dev session by name - the one
+  -- shot, which never writes this node's default - and every session this process opens then takes its own
+  -- record and, when dev is on, ONE appended block saying what dev means. Nothing is rebuilt: the block is a
+  -- durable row at the end of the transcript, so the frozen prompt prefix survives and no restart is needed.
+  if type(dev) == "string" and dev ~= "" then
+    pcall(function()
+      dofile("lua/core/dev_mode.lua").set(session.id, "on", { role = "master", user_id = USER, node = false })
+    end)
+  end
+  pcall(function() dofile("lua/core/dev_mode.lua").enter(session.id, { role = "master", user_id = USER }) end)
+
   -- A parked session runs no turn (22/11, docs/SELF-LOOP.md "Park"). The park is the operator's, so
   -- nothing here lifts it: `--continue`, `--resume <id>` and `--session <id>` all open a thread the
   -- reader is coming back to, and coming back is exactly what a park must survive - only `wa session
@@ -1755,6 +1766,13 @@ function M.run(argv)
       -- and the lines its rows queue (`node on|off`, `limit <n>`, `session on|off`) typed directly too.
       local rest = line:match("^/orchestration%s*(.*)$") or line:match("^/ochestration%s*(.*)$") or ""
       local done, problem = pcall(reload.require("lua/core/orchestration_cli.lua").run, rest, {
+        print = ui.say, io = ui, ctx = { role = "master", user_id = USER, session_id = agent.session_id } })
+      if not done then ui.say(redact.text(tostring(problem))) end
+    elseif line == "/options" or line:sub(1, 9) == "/options " then
+      -- A screen like /login (docs/EVOLUTION-PLAN.md section 2): one row per switch, its value and where the
+      -- value came from, and the lines its rows queue (`/options dev on|off`) typed directly too.
+      local rest = line:sub(9):gsub("^%s+", "")
+      local done, problem = pcall(reload.require("lua/core/options_cli.lua").run, rest, {
         print = ui.say, io = ui, ctx = { role = "master", user_id = USER, session_id = agent.session_id } })
       if not done then ui.say(redact.text(tostring(problem))) end
     elseif line == "/update" then

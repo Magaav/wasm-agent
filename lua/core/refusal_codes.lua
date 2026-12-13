@@ -313,6 +313,8 @@ return {
   ['operation_host_unavailable']='accepted.lua',
   ['operation_kind_unknown']='accepted.lua',
   ['operation_start_refused']='accepted.lua',
+  ['options_no_session']='dev_mode.lua',
+  ['options_operator_only']='dev_mode.lua',
   ['orchestration_enabled_required']='orchestration_mode.lua',
   ['orchestration_mode_conflict']='orchestration_mode.lua',
   ['orchestration_mode_not_enabled']='orchestration_mode.lua, subagents.lua',
