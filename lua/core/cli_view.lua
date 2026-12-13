@@ -2245,7 +2245,10 @@ function METHODS:run_numbers(step_clock, run_clock, finish)
     .. " \206\148\226\134\145" .. M.tokens(input)
     .. " \226\134\147" .. M.tokens(output)
     .. " " .. GLYPH.clock .. GAP .. run_clock
-  if finish and finish.ok then
+  if finish and not finish.ok and finish.state == "unknown" then
+    -- A followed node run whose node is gone: its outcome is not known here, and it is not said to have failed.
+    row = row .. " \194\183 ? unknown"
+  elseif finish and finish.ok then
     -- The check wears the same one space every other icon here does, and the stamp is set off by a
     -- middle dot: "0:25 \194\183 18:47" reads as a duration followed by a moment.
     local at = M.finish_time(finish.at)
@@ -3926,6 +3929,40 @@ function METHODS:mark_drawn(seq)
   seq = tonumber(seq)
   if seq and seq > (tonumber(self.last_seq) or 0) then self.last_seq = seq end
   return self.last_seq
+end
+
+-- A CHECKPOINT OF A RUN THIS CONSOLE FOLLOWS FROM THE NODE'S JOURNAL (console-stream, second reader 13/12, finding 2).
+-- `mark_drawn(seq)` alone moved the one cursor past every row below `seq` - and a row ANOTHER process wrote between two
+-- of the run's checkpoints (a second window, a deploy's host) was then in the ledger and on no screen, since the tail
+-- that would have drawn it waits for the run's end. So: the rows after the cursor and below `seq` that are not this
+-- run's own (`mine`, the ledger seqs its checkpoints named; their text is on the screen already, drawn from its events)
+-- are drawn first, in order, and only then does the cursor move. Answers how many rows it drew.
+function METHODS:follow_checkpoint(session_id, seq, mine)
+  seq = tonumber(seq)
+  if not seq then return 0 end
+  mine = mine or {}
+  local drawn, after = 0, tonumber(self.last_seq) or 0
+  if type(session_id) == "string" and session_id ~= "" and after < seq - 1 then
+    local memory = dofile("lua/core/memory.lua")
+    local limit = 200
+    while after < seq - 1 do
+      local rows = memory.session_messages(session_id, { after_seq = after, forward_after_seq = true, limit = limit }) or {}
+      if #rows == 0 then break end
+      local foreign, newest = {}, after
+      for _, row in ipairs(rows) do
+        local at = tonumber(row.seq)
+        if at and at > newest then newest = at end
+        if at and at < seq and not mine[at] then foreign[#foreign + 1] = row end
+      end
+      if #foreign > 0 and pcall(self.replay, self, foreign, { rule = false, answer = true }) then
+        drawn = drawn + #foreign
+      end
+      if newest <= after or newest >= seq - 1 or #rows < limit then break end
+      after = newest
+    end
+  end
+  self:mark_drawn(seq)
+  return drawn
 end
 
 -- <session_id> [opts] -> how many rows this call drew. `opts.limit` bounds one call (default 200), so a view that

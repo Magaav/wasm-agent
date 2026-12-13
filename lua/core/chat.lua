@@ -1121,6 +1121,18 @@ function M.run(argv)
     wake_text_seen = now
     if cli_view.wake_text(agent.session_id) ~= (view.wakes or "") then pcall(view.wake_row, view) end
   end
+  -- THIS CONSOLE RUNS ITS OWN SESSION'S DUE WAKES (mission console-stream, 13/12): the node's tick claimed the same
+  -- rows every 2 s, and when it won this window only showed the turn afterwards. The hold is beaten here, on the
+  -- same slow tick, as the user `wake_if_due` claims as; while it is fresh (selfloop.CONSOLE_HOLD_FRESH_SECONDS) the
+  -- tick leaves the rows to this claim. A turn, a freeze or a death stops the beat and the tick takes them again.
+  -- Another console on the same session overwrites the row: the last one to beat is the one the node defers to.
+  local console_beaten = 0
+  local function beat_console_hold()
+    local now = host.now()
+    if now - console_beaten < cli_restart.CHECK_SECONDS then return end
+    console_beaten = now
+    pcall(selfloop.console_beat, agent.session_id, agent.user or USER)
+  end
   wake_if_due = function()
     local row = selfloop.claim_due(agent.session_id, agent.user or USER)
     if not row then return false end
@@ -1157,6 +1169,33 @@ function M.run(argv)
     if not ok and host.log then pcall(host.log, "handle wake sweep failed: " .. tostring(why)) end
   end
 
+  -- A TURN THE NODE RUNS FOR THIS SESSION IS DRAWN WHILE IT RUNS (console-stream, end state 7): lua/core/run_follow.lua
+  -- reads the node's run journal and hands each event to the view, framed the way a wake turn here is framed - the
+  -- status line from its start, `run_finished` and the ledger tail at its end. While one is live the prompt polls at
+  -- run_follow.RUNNING_MS and the slow maintenance below keeps its own pace.
+  local run_follow = dofile("lua/core/run_follow.lua")
+  local follower = run_follow.new(agent.session_id, { drawn = function() return view.last_seq end })
+  local follow_hooks = {
+    started = function()
+      snapshot_status({ color = view.live, cached = true })
+      view:run_started()
+    end,
+    ended = function(_, state)
+      -- `unknown` (its node is gone, or the journal stopped listing it) is said as unknown, never as failed.
+      pcall(view.run_finished, view, { ok = state == "completed", state = state, at = host.now() })
+      catch_up()
+      pcall(view.wake_row, view)
+      view:prompt()
+    end,
+  }
+  local function follow_step()
+    if not (view.editor and view.stdout) then return false end
+    return follower:step(function(event, mine)
+      if event.type == "checkpoint" then return view:follow_checkpoint(agent.session_id, event.seq, mine) end
+      return view:event(event)
+    end, follow_hooks)
+  end
+
   local function read_line()
     view:prompt()
     -- THE PROMPT, BY THE NODE'S OWN CLOCK (red-r3, 24/11). What the reader gets back is a prompt they can
@@ -1166,25 +1205,40 @@ function M.run(argv)
     pcall(function()
       return dofile('lua/core/telemetry.lua').event(agent.session_id, '', '', 'input', 'prompt', {})
     end)
+    local following, maintained = false, 0
     while true do
-      record_interrupt()
-      restart_if_due()
-      update_owed.due()
-      attach()
-      catch_up()
-      idle_refresh()
-      sweep_handles_if_due()
-      watch_mcp_if_due()
-      refresh_wake_row()
-      -- A due self-wake is a turn this session promised itself; run it now rather than at the next
-      -- line the reader types. A wake that brings no line redraws the prompt after its own turn.
-      if wake_if_due() then view:prompt() end
+      -- While a followed node run is live this loop turns every RUNNING_MS: the slow maintenance keeps its
+      -- CHECK_SECONDS pace, and the ledger tail waits for the run's end (the follower draws the run, and a tail
+      -- in the middle of it could draw a row whose checkpoint the follower has not read yet - a second copy).
+      local now = host.now()
+      if not following or now - maintained >= cli_restart.CHECK_SECONDS then
+        maintained = now
+        record_interrupt()
+        restart_if_due()
+        update_owed.due()
+        attach()
+        if not following then catch_up() end
+        idle_refresh()
+        sweep_handles_if_due()
+        watch_mcp_if_due()
+        refresh_wake_row()
+        -- The console's hold on this session's wakes (lua/core/selfloop.lua console_beat), beaten only while no
+        -- node run of this session is being followed: a run the journal still calls running (a node that died
+        -- mid-run keeps that state until it restarts) must not keep the node off this session's wakes, and
+        -- without the beat the node takes them back after CONSOLE_HOLD_FRESH_SECONDS, as before.
+        if not following then beat_console_hold() end
+        -- A due self-wake is a turn this session promised itself; run it now rather than at the next
+        -- line the reader types. A wake that brings no line redraws the prompt after its own turn.
+        if not following and wake_if_due() then view:prompt() end
+      end
+      following = follow_step()
       -- Woken every CHECK_SECONDS (not WAIT_MS, half an hour) so an install is noticed at an idle
       -- prompt; the prompt is drawn once, above, so a wake that brings no line redraws nothing.
       -- The third answer is WHEN THE HOST SAW THE LINE (cli_input:poll), nil on a host that cannot say:
       -- it travels with the line so the turn that runs it can record a keypress that may have happened
       -- long before this interpreter was free (change/chat-start-guard, item 3).
-      local line, eof, keypress_at = input:poll(math.min(cli_input.WAIT_MS, cli_restart.CHECK_SECONDS * 1000))
+      local line, eof, keypress_at = input:poll(following and run_follow.RUNNING_MS
+        or math.min(cli_input.WAIT_MS, cli_restart.CHECK_SECONDS * 1000))
       if line ~= nil then
         -- The reader's own line, into the transcript, before the input row is reused: the echo of
         -- it lives only on that row, and a message that vanishes when it is sent is one its author
@@ -1897,6 +1951,9 @@ function M.run(argv)
       turn(line, keypress_at)
     end
   end
+  -- The hold ends with the loop that beat it (only this process's own row: pid+boot), so the node's tick takes the
+  -- session's wakes at once instead of after the freshness window.
+  pcall(selfloop.console_release, agent.session_id)
   agent:close()
   -- The screen's scroll region is not this process's to leave set: a shell whose output scrolls only
   -- the top rows of the window is a bug the next reader gets to explain.
