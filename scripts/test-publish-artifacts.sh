@@ -219,15 +219,15 @@ files="$(git --git-dir="$WORK/dropbox.git" ls-tree -r --name-only "$readback" | 
 # The release carries ONE more file since item 7 (Victor 23/11): the icon font a drawing machine needs,
 # because `/icons` prints a curl of it (lua/core/icons.lua M.fetch_line). It is a signed asset like the
 # payloads - it is in SHA256SUMS - so it travels in the same commit and is listed here exactly.
-want="PUBLISH.sh SHA256SUMS SHA256SUMS.sig node-$SHORT.manifest wa-operations-supervisor-$TRIPLE-$SHORT wa-sentinel-$TRIPLE-$SHORT wa-term-$TRIPLE-$SHORT wa-$TRIPLE-$SHORT waIcons-Regular.ttf "
+want="PUBLISH.sh SHA256SUMS SHA256SUMS.sig node-$SHORT.manifest release-installer-$SHORT.tar wa-operations-supervisor-$TRIPLE-$SHORT wa-sentinel-$TRIPLE-$SHORT wa-term-$TRIPLE-$SHORT wa-$TRIPLE-$SHORT waIcons-Regular.ttf "
 [ "$files" = "$want" ] || fail "the commit holds '$files', expected exactly '$want'"
 ok
 contains "$(cat "$P")" "SHA256SUMS" "PUBLISH.sh names SHA256SUMS (which is why the commit must carry it)"
 sums="$(git --git-dir="$WORK/dropbox.git" cat-file -p "$readback:SHA256SUMS")"
 contains "$sums" "$wa_sha  wa-$TRIPLE-$SHORT" "SHA256SUMS pins the payload the manifest pins"
 contains "$sums" "$sen_sha  wa-sentinel-$TRIPLE-$SHORT" "SHA256SUMS pins the supervisor too"
-contains "$(git --git-dir="$WORK/dropbox.git" cat-file -p "$readback:SHA256SUMS" | grep -c .)" "6" \
-  "SHA256SUMS holds one row per payload (node, supervisor, program, the operations supervisor), the manifest, and the icon font (item 7)"
+contains "$(git --git-dir="$WORK/dropbox.git" cat-file -p "$readback:SHA256SUMS" | grep -c .)" "7" \
+  "SHA256SUMS holds one row per payload (node, supervisor, program, the operations supervisor), the manifest, the icon font (item 7) and the release's own installer kit (13/12)"
 contains "$sums" "$term_sha  wa-term-$TRIPLE-$SHORT" "and the program that draws the terminal is pinned too"
 # ...and the shipped signature is about the shipped SHA256SUMS, by the key the vault made in this run:
 # signed sums that nobody can verify are decoration, and a node verifies them before it installs

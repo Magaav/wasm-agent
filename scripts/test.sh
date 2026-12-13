@@ -801,6 +801,7 @@ fi
 # candidate to the REAL upgrade.sh as its own process, and proves a complete cache entry is reused rather than
 # fetched again (and that a hand-edited entry is not).
 gate_run bash scripts/test-release-install-exec.sh
+gate_run bash scripts/test-release-install-target-installer.sh
 gate_run bash scripts/test-node-binaries.sh
 # THE TRANSFER ITSELF (24/11, the `wa update` that refused on `work`): a release-asset download with NO
 # total-time cap, a STALL window instead, resume on a partial file, and a refusal that names curl's exit, the

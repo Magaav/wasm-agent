@@ -7,6 +7,7 @@
 #
 #   ~/.wasm-agent/main-kept/<commit>/wa          the release node binary health measured
 #   ~/.wasm-agent/main-kept/<commit>/wa-engine   the planner that reads the module map
+#   ~/.wasm-agent/main-kept/<commit>/wa-term, wa-operations-supervisor   the companions the node finds beside it
 #   ~/.wasm-agent/main-kept/<commit>/stamp       commit, when, from which tree
 #
 # BESIDE THE BUILD ROOT, NOT IN IT: the build root's sweep deletes every child it does not know, and a tree from before
@@ -58,6 +59,17 @@ wa_main_build_keep() { # <tree> <commit> [wa binary]
       ( cd "$tree" && WA_CODEMODE_ALLOW_EMPTY=1 wa_build_run "$tree" cargo build --quiet --release --offline --manifest-path rust/Cargo.toml -p wa-term --bin wa-term ) >&2 || true
       [ -x "$target/release/wa-term" ] && cp -p "$target/release/wa-term" "$tmp/wa-term"
     fi
+    # AND THE SUPERVISOR (13/12): every host.exec - a mission's `git worktree add`, any supervised operation - is run
+    # by wa-operations-supervisor, found beside the binary or on PATH. A kept wa without it answered
+    # operations_supervisor_missing at the land door, under a prove's PATH (/usr/local/bin:/usr/bin): mission-verb red
+    # four times on a branch that changed only scripts, green on the base tree that built its own.
+    if [ -x "$(dirname "$wa_bin")/wa-operations-supervisor" ]; then
+      cp -p "$(dirname "$wa_bin")/wa-operations-supervisor" "$tmp/wa-operations-supervisor" || true
+    elif [ -n "$target" ] && [ -f "$tree/rust/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
+      [ -x "$target/release/wa-operations-supervisor" ] \
+        || ( cd "$tree" && wa_build_run "$tree" cargo build --quiet --release --offline --manifest-path rust/Cargo.toml -p wa-operations-supervisor ) >&2 || true
+      [ -x "$target/release/wa-operations-supervisor" ] && cp -p "$target/release/wa-operations-supervisor" "$tmp/wa-operations-supervisor"
+    fi
   fi
   if [ ! -e "$tmp/wa" ] && [ ! -e "$tmp/wa-engine" ]; then rm -rf "$tmp"; return 1; fi
   printf 'commit=%s\nat=%s\ntree=%s\n' "$sha" "$(date -u +%FT%TZ)" "$tree" > "$tmp/stamp"
@@ -85,6 +97,9 @@ wa_main_build_dir_for() { # <tree> [wa|wa-engine]
     [ -x "$d/$want" ] || continue
     # A kept wa is used only with its terminal program beside it: the rows draw through the pair.
     [ "$want" != wa ] || [ -x "$d/wa-term" ] || continue
+    # ...and with its operations supervisor: without it every host.exec of the node answers
+    # operations_supervisor_missing wherever PATH holds no installed copy (a prove's PATH holds none).
+    [ "$want" != wa ] || [ -x "$d/wa-operations-supervisor" ] || continue
     git -C "$tree" cat-file -e "$sha^{commit}" 2>/dev/null || continue
     git -C "$tree" merge-base --is-ancestor "$sha" HEAD 2>/dev/null || continue
     printf '%s\n' "$d"; return 0
