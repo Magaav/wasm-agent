@@ -31,6 +31,16 @@ local function exec(command, cwd)
   local decoded_ok, decoded = pcall(json.decode, raw)
   if not decoded_ok or type(decoded) ~= "table" then return nil end
   if decoded.code ~= 0 then return nil end
+  -- A clipped view (~24 KiB, head and tail) is not the text: `git show :<file>` of a large source file came back
+  -- cut in the middle. The whole stream is at `stdout_path`; when it cannot be read the answer is "unavailable"
+  -- (nil), never a truncated text mistaken for the file.
+  if decoded.stdout_truncated == true or decoded.output_truncated == true then
+    local path = decoded.stdout_path
+    if type(path) ~= "string" or path == "" or not host.read_file then return nil end
+    local read_ok, text = pcall(host.read_file, path)
+    if not read_ok or type(text) ~= "string" then return nil end
+    return text
+  end
   return tostring(decoded.stdout or "")
 end
 
