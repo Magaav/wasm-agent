@@ -54,6 +54,7 @@ import {
   queuePosition, waitingRows, classOf, heartbeat, resolveCommit, bootId, hostName, proofOf, recordProof,
   baselineOf, recordBaseline, checkCommandKey, recoverUnpushed, writeHolder, clearHolder, gitCommonDir,
   ORCHESTRATOR_SEAT, SEAT_BEAT_SECONDS, SEAT_HOLD_MAX, seatMalformed, claimSeat, beatSeat, endSeat,
+  TRAIN_MAX, TRAIN_ALONE, changedPaths, touchesTrainAlone,
 } from './lib/landing-queue.mjs';
 import {parseCheckLog, baselineRecord, judgeRun, describeRun} from './lib/landing-baseline.mjs';
 import {deployGate} from './lib/deploy-gate.mjs';
@@ -2135,11 +2136,8 @@ async function commandProve(options) {
 
 
 // ---- the train's helpers ------------------------------------------------------------------------------------------
-const TRAIN_MAX = Number(process.env.WA_LANDING_TRAIN_MAX || 6);
-// What rides alone: the landing path itself, the ship check's selection, and the sentinel - a change to how the train
-// is judged or how a node is replaced is judged on its own.
-const TRAIN_ALONE = /^(scripts\/(landing-queue|ship-check|required-rows|fast)\b|scripts\/lib\/(landing|fast-rows|ship-select|sqlite-lease|rust-reach)|rust\/wa-sentinel\/|scripts\/deploy\.sh$)/;
-const changedPaths = (canonical, upstream, branch) => gitOk(canonical, ['diff', '--name-only', `${upstream}...${branch}`]).trim().split('\n').filter(Boolean);
+// TRAIN_MAX, TRAIN_ALONE, changedPaths and touchesTrainAlone live in scripts/lib/landing-queue.mjs: the lane runner
+// (scripts/q-runner.mjs) hands this queue every request that can ride by the SAME rule the holder takes riders by.
 // THE LANDING PATH, PRINTED FOR THE CHECK TABLE (amendment 02/12 10:04Z, mission contract-checks-are-rows): the
 // checks that judge the landing queue answer to the SAME paths the queue calls its own - QUEUE_CODE (the code whose
 // change makes a waiter re-exec), QUEUE_CODE_EXTRA (what that code needs to start) and TRAIN_ALONE (what rides
@@ -2155,8 +2153,24 @@ function landingPaths(root = SELF_ROOT) {
   }
   return [...paths].sort();
 }
-function touchesTrainAlone(canonical, upstream, branch) {
-  try { return changedPaths(canonical, upstream, branch).some(p => TRAIN_ALONE.test(p)); } catch { return true; }
+// THE TRAIN IS HANDED OVER, NOT FOUND (13/12: #177 and #178 queued 1 s apart and landed one at a time). The lane runner
+// starts every request that can ride at once and names the others with --train-with; each passes the static door (one
+// at a time) before it queues, so the holder can reach this point before its siblings are 'waiting'. It waits for them
+// here, bounded (WA_LANDING_TRAIN_GATHER_S, default 180 s): a sibling has arrived once it has a row of its own -
+// waiting, or already ended (refused at the door, say). Past the bound it goes without the late ones, which keep their
+// place and land after it.
+async function gatherRiders(db, {id, branches}) {
+  if (!branches.length) return;
+  const holder = db.prepare('SELECT created_at FROM queue WHERE id=?').get(id);
+  const since = (holder && holder.created_at ? holder.created_at : now()) - 120;
+  const boundS = Number(process.env.WA_LANDING_TRAIN_GATHER_S || 180);
+  const arrived = b => Boolean(db.prepare('SELECT 1 FROM queue WHERE branch=? AND id<>? AND created_at>=? LIMIT 1').get(b, id, since));
+  let late = branches.filter(b => !arrived(b));
+  if (!late.length) return;
+  say(`#${id} train: waiting up to ${boundS}s for ${late.join(', ')} (handed over with this landing, not queued yet)`);
+  const deadline = Date.now() + boundS * 1000;
+  while (late.length && Date.now() < deadline) { await sleep(250); late = late.filter(b => !arrived(b)); }
+  if (late.length) say(`#${id} train: ${late.join(', ')} did not queue within ${boundS}s; the train goes without them`);
 }
 // The failing names a check run recorded (ship-check's WA_SHIP_FAILED: "section<TAB>name" per line).
 function readShipFailed(file) {
@@ -2595,15 +2609,33 @@ async function commandLand(options) {
     // time. A proof is for the branch's own tree; the train runs its checks once on the MERGED tree anyway, so a proven
     // row loses nothing by riding. WA_LANDING_TRAIN_PROVEN=0 restores the old rule.
     const provenRide = process.env.WA_LANDING_TRAIN_PROVEN !== '0';
-    const trainAllowed = process.env.WA_LANDING_TRAIN !== '0' && (options.ship || process.env.WA_LANDING_TRAIN === '1')
-      && !options.offLeaseForced && merged !== headAt && !touchesTrainAlone(canonical, upstream, options.branch)
-      && (provenRide || !(options.ship && offLeaseProvenFor(db, options.branch, resolveCommit(canonical, options.branch))));
+    // THE TRAIN IS ON BY DEFAULT, AND ITS ONE SWITCH IS OFF (13/12): WA_LANDING_TRAIN=0 turns it off. A ship's check
+    // judges every rider's change, so a ship holds a train with no setting at all - the lane (q-runner --lander
+    // landing-queue) lands ships and needs nothing in its unit. A holder that named its own --checks would make that
+    // narrowed command the only check its riders get, so it holds a train only where WA_LANDING_TRAIN=1 asks (the
+    // fixtures). EVERY LANDING SAYS ITS DECISION on a `train-decision:` line - holding, alone: why, or off: why - and
+    // the lane runner logs it per landing.
+    const trainOff = process.env.WA_LANDING_TRAIN === '0' ? 'WA_LANDING_TRAIN=0'
+      : !(options.ship || process.env.WA_LANDING_TRAIN === '1') ? 'this landing names its own --checks (a train needs the ship check, or WA_LANDING_TRAIN=1)'
+      : options.offLeaseForced ? 'a forced re-entry past the holder bound is judged on its own tree'
+      : merged === headAt ? 'nothing was merged'
+      : '';
+    const aloneWhy = trainOff ? '' : touchesTrainAlone(canonical, upstream, options.branch) ? 'it touches the landing path or the sentinel'
+      : (!provenRide && options.ship && offLeaseProvenFor(db, options.branch, resolveCommit(canonical, options.branch))) ? 'proven off the lease and WA_LANDING_TRAIN_PROVEN=0'
+      : '';
+    const trainAllowed = !trainOff && !aloneWhy;
+    if (trainOff) say(`#${id} train-decision: off: ${trainOff}`);
+    else if (aloneWhy) say(`#${id} train-decision: alone: ${aloneWhy}`);
     if (trainAllowed) {
+      await gatherRiders(db, {id, branches: String(options.trainWith || '').split(',').map(s => s.trim()).filter(b => b && b !== options.branch)});
+      const skipped = [];
       const candidates = db.prepare(`SELECT id, branch FROM queue WHERE state='waiting' AND kind='landing' AND class=? AND id<>? AND alone=0 ORDER BY id LIMIT 12`).all(holderClass, id);
       for (const rider of candidates) {
         if (train.length >= TRAIN_MAX - 1) break;
         const tip = resolveCommit(canonical, rider.branch);
-        if (!tip || touchesTrainAlone(canonical, upstream, rider.branch) || (!provenRide && offLeaseProvenFor(db, rider.branch, tip))) continue;
+        if (!tip) { skipped.push(`#${rider.id} ${rider.branch}: no tip`); continue; }
+        if (touchesTrainAlone(canonical, upstream, rider.branch)) { skipped.push(`#${rider.id} ${rider.branch}: it touches the landing path`); continue; }
+        if (!provenRide && offLeaseProvenFor(db, rider.branch, tip)) { skipped.push(`#${rider.id} ${rider.branch}: proven off the lease`); continue; }
         // Taken atomically: a row its lander withdrew a moment ago is not taken.
         if (db.prepare(`UPDATE queue SET state='riding', train=? WHERE id=? AND state='waiting'`).run(id, rider.id).changes !== 1) continue;
         const subject = gitOk(canonical, ['log', '-1', '--format=%s', rider.branch]).trim();
@@ -2612,6 +2644,7 @@ async function commandLand(options) {
           git(lane, ['merge', '--abort']);
           db.prepare(`UPDATE queue SET state='waiting', train=NULL WHERE id=? AND state='riding'`).run(rider.id);
           say(`#${id} train: #${rider.id} ${rider.branch} does not merge onto the train; it keeps its place`);
+          skipped.push(`#${rider.id} ${rider.branch}: does not merge onto the train`);
           continue;
         }
         const sha = resolveCommit(lane, 'HEAD');
@@ -2624,6 +2657,9 @@ async function commandLand(options) {
         rerun = true;
         say(`#${id} train: ${train.length} more on this landing (${train.map(t => `#${t.id} ${t.branch}`).join(', ')}); the checks run once on ${merged.slice(0, 12)}`);
         logRow(db, id, 'train', JSON.stringify({riders: train.map(t => ({id: t.id, branch: t.branch, merge: t.merge}))}));
+        say(`#${id} train-decision: holding ${train.map(t => `#${t.id} ${t.branch}`).join(', ')}${skipped.length ? `; not riding: ${skipped.join('; ')}` : ''}`);
+      } else {
+        say(`#${id} train-decision: alone: ${skipped.length ? `no waiting ${holderClass} landing could ride (${skipped.join('; ')})` : `no other ${holderClass} landing was waiting`}`);
       }
       mark('train');
     }

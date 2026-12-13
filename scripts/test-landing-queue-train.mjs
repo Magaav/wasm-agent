@@ -194,11 +194,72 @@ async function provenRide() {
   check('...and the checks ran once, on the merged tree of all three', ranOn.length === 1, JSON.stringify(ranOn));
 }
 
+// THE LANE HANDS OVER A TRAIN (13/12: #177 and #178, both proven, queued 1 s apart, landed one at a time). The lane
+// runner itself (scripts/q-runner.mjs runTrain, the step the land lane runs: landing-queue land) and NO holder keeping
+// the lease while they queue: two requests in the lane's journal land in ONE train - one checks run, one push - and a
+// request that touches the landing path is handed over alone and lands alone. Each landing's train decision is logged.
+async function laneHandover() {
+  await waitUntilFree();
+  git(CANONICAL, 'pull', '-q', '--ff-only', 'origin', 'main');
+  const {openJournal, submit} = await import('./lib/queue/journal.mjs');
+  const {runTrain} = await import('./q-runner.mjs');
+  const {landingQueueLand, noopStep} = await import('./lib/queue/steps.mjs');
+  const runs = path.join(WORK, 'lane-check-runs');
+  const checks = `echo "$(git rev-parse HEAD)" >> ${runs}; echo fixture-checks-ran`;
+  branch('change/lane-h1', 'scripts/lane-h1.sh', 'echo h1\n');
+  branch('change/lane-h2', 'scripts/lane-h2.sh', 'echo h2\n');
+  branch('change/lane-alone', 'scripts/landing-queue-note.txt', 'alone\n');
+  const db = openJournal(path.join(WORK, 'lane-journal.db'));
+  const req = {};
+  for (const b of ['change/lane-h1', 'change/lane-h2', 'change/lane-alone']) {
+    req[b] = submit(db, {branch: b, sha: git(CANONICAL, 'rev-parse', b).trim(), mission: 'lane', note: `owner:${SESSION}`}).id;
+  }
+  // The step's child inherits this process's environment under the one it is given: the fixture's ENV DELETES the worker
+  // markers, so they are blanked here (an empty marker is not a worker), or the lander refuses this row's own landings.
+  const blank = Object.fromEntries(['WASM_AGENT_SESSION_ID', 'WA_SESSION_ID', 'WA_SESSION', 'WA_MISSION', 'WASM_AGENT_IN_TURN', 'WA_LANDING_QUEUE_DIR'].map(k => [k, '']));
+  const step = landingQueueLand({canonical: CANONICAL, script: fx.CLI, env: {...fx.ENV, ...blank, WA_LANDING_TRAIN: '1'}, args: ['--checks', checks]});
+  const steps = {merge: step, rows: noopStep('rows'), push: noopStep('push')};
+  const lines = [];
+  const log = (line) => lines.push(line);
+  const ranOn = () => (fs.existsSync(runs) ? fs.readFileSync(runs, 'utf8').trim().split('\n').filter(Boolean) : []);
+
+  const first = await runTrain(db, {canonical: CANONICAL, steps, log});
+  const members = first && first.members ? first.members : [];
+  const said = `lane log:\n${lines.join('\n')}\nmembers: ${JSON.stringify(members.map(m => ({id: m.id, branch: m.branch, outcome: m.outcome, cause: m.cause, train: m.train})))}`;
+  check('the lane hands over the two that can ride together, and not the landing-path one',
+    members.map(m => m.branch).join(' ') === 'change/lane-h1 change/lane-h2'
+    && lines.some(l => new RegExp(`#${req['change/lane-h1']} change/lane-h1: handed over with #${req['change/lane-h2']} change/lane-h2`).test(l))
+    && lines.some(l => new RegExp(`#${req['change/lane-alone']} change/lane-alone: not with #${req['change/lane-h1']}: it touches the landing path`).test(l)), said);
+  check('...both land', members.length === 2 && members.every(m => m.outcome === 'landed'), said);
+  check('...in ONE train: one holds the other, and each says so',
+    members.some(m => /^holding #\d+ change\/lane-h[12]/.test(m.train || '')) && members.some(m => /^riding #\d+/.test(m.train || '')), said);
+  check('...the checks ran ONCE, on the merged tree of both', ranOn().length === 1, JSON.stringify(ranOn()));
+  const hist = qJson(['history', '--limit', '200']);
+  const decided = b => {
+    const row = hist.find(e => e.action === 'enqueued' && (e.detail || '').includes(`branch ${b} on `));
+    return row ? hist.filter(e => e.queue_id === row.queue_id && e.action === 'push-decided').map(e => e.detail) : [];
+  };
+  const h1 = decided('change/lane-h1'), h2 = decided('change/lane-h2');
+  check('...and ONE push: both decided on the same merged tree', h1.length === 1 && h2.length === 1 && h1[0] === h2[0], JSON.stringify({h1, h2}));
+
+  lines.length = 0;
+  const second = await runTrain(db, {canonical: CANONICAL, steps, log});
+  const said2 = `lane log:\n${lines.join('\n')}\nresult: ${JSON.stringify(second && second.members)}`;
+  check('a landing-path request is handed over alone and lands alone, saying why',
+    second && second.members.length === 1 && second.members[0].branch === 'change/lane-alone' && second.outcome === 'landed'
+    && /^alone: it touches the landing path/.test(second.train || '')
+    && lines.some(l => /change\/lane-alone: handed over alone: it touches the landing path/.test(l)), said2);
+  check('...with its own checks run', ranOn().length === 2, JSON.stringify(ranOn()));
+  check('...and then the lane has nothing left', (await runTrain(db, {canonical: CANONICAL, steps, log})) === null);
+  db.close();
+}
+
 await fx.run(async () => {
   fixture();
   await classes();
   await train();
   await provenRide();
+  await laneHandover();
   await redTrain();
   await flakyName();
 });
