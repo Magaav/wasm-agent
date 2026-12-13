@@ -46,6 +46,11 @@ Implementation:
 - **Self-explaining.** `wa status` and `wa --build-info` print `dev: on (node default, set by session
   d7026e19 at 10:52)`. `/options dev off` writes the default back and says so, so an experiment cannot
   leave a node silently in dev mode.
+- **Where it lives:** the switch, the node default and the appended row are `lua/core/dev_mode.lua`; the
+  balloon is `lua/core/options_cli.lua` (its row is in `lua/core/commands.lua`, its mid-run page in
+  `lua/core/local_views.lua`); the provenance line is printed by `lua/core/status.lua` and, without an
+  interpreter, by `rust/wa-host/src/build_info.rs`; the row that holds all of it is
+  `scripts/test-options-dev.lua`.
 
 ## 3. The dev envelope: what a dev-mode agent is told
 
@@ -57,6 +62,8 @@ When dev is on, the appended block says, in brief:
 
 - Children of a dev session are dev too, and receive the same block.
 - The block is short on purpose: it points at `wa factory --help` instead of restating it.
+- Where it lives: `lua/core/dev_mode.lua` (`block` / `off_note`, appended by `explain`), and a child's copy
+  is written where the child is started (`lua/core/subagents.lua`).
 - Acceptance: a fresh child, given only this block, lands a one-line change unaided.
 
 ## 4. Parallel evolution, without one session disrupting another

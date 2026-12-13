@@ -1544,6 +1544,13 @@ WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-orchestration-mode.lua" "$BIN" --db
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-subagent-single-module.lua" "$BIN" --db "$DB.subagent-single-module" | grep 'subagent single module ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-subagent-in-script.lua" "$BIN" --db "$DB.subagent-in-script" | grep 'subagent in script ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-orchestration-screen.lua" "$BIN" --db "$DB.orchestration-screen" | grep 'orchestration screen ok'
+# /OPTIONS, THE DEV SWITCH AND THE DEV ENVELOPE (docs/EVOLUTION-PLAN.md sections 2 and 3). The balloon lists
+# every switch with where its value came from; a flip writes the node default (~/.wasm-agent/env) so a session
+# started afterwards inherits it; the block is APPENDED once and the off note is two lines; the provenance line
+# names the session and the time; and a flip runs no command, rewrites no frozen prefix and creates no session.
+WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-options-dev.lua" "$BIN" --db "$DB.options-dev" | grep 'options dev ok'
+# The same provenance line from the bytes' own answer, which needs no interpreter (rust/wa-host/src/build_info.rs).
+"$BIN" --build-info | grep -q '^dev=\(on\|off\)' || { echo "FAIL wa --build-info carries no dev= line"; exit 1; }
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-observability.lua" "$BIN" --db "$DB.observability" | grep 'observability ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-remote-call-shape.lua" "$BIN" --db "$DB.remote-call-shape" | grep 'remote call shape ok'
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-remote-refusals.lua" "$BIN" --db "$DB.remote-refusals" | grep 'remote refusals ok'

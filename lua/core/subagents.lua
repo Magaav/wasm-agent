@@ -1241,6 +1241,12 @@ function M.start(args, ctx)
       workspace_required = needs_workspace,
     })
   end
+  -- A CHILD OF A DEV SESSION IS DEV and is told the same block (docs/EVOLUTION-PLAN.md section 3). It rides
+  -- the child's OWN transcript as one appended row, and nothing here writes this node's default: the default
+  -- is the operator's act on this node (section 1's law - one step down, never sideways).
+  pcall(function()
+    dofile('lua/core/dev_mode.lua').child(session_id, ctx.session_id, { role = ctx.role, user_id = ctx.user_id })
+  end)
   local workspace
   if needs_workspace then
     workspace, detail = workspaces.ensure(memory, session_id, ctx.session_id,

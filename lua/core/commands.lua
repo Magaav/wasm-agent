@@ -108,6 +108,12 @@ M.commands = {
   },
   { name = "/orchestration", usage = "/orchestration [node on|off | limit <n> | session on|off]", alias = { "/ochestration" }, effect = "after_turn", why = "it changes how turns route, and the running one already routed",
     hint = "the screen: this node's default for new sessions (on, 1 subagent at a time) and this session's setting" },
+  {
+    name = "/options",
+    usage = "/options dev on|off",
+    effect = "after_turn", why = "it writes this node's default and appends a row to the transcript the running turn is in",
+    hint = "every switch this node has, its value and where the value came from (session, node default, env); dev is the harness evolving itself",
+  },
   { name = "/update", usage = "/update", effect = "after_turn", why = "it installs a build and the sentinel restarts this process, which is mid-turn",
     hint = "install the newest build in this node's tree (the sentinel does it, once idle); the footer shows 'Update available (<sha>)' when a newer release is published" },
   { name = "/merge", usage = "/merge", effect = "after_turn", why = "it lands branches in the tree the running turn lives in",
@@ -329,6 +335,9 @@ function M.new_session(opts)
   })
   -- A new top-level session takes this node's orchestration default (lua/core/orchestration_mode.lua).
   pcall(function() dofile("lua/core/orchestration_mode.lua").apply_default(id, { role = "master", user_id = opts.user or "master" }) end)
+  -- ...and this node's dev default (docs/EVOLUTION-PLAN.md section 2), told once as an appended block. The
+  -- REPL's front door does the same for a session it opens; /new is the third way a session starts.
+  pcall(function() dofile("lua/core/dev_mode.lua").enter(id, { role = "master", user_id = opts.user or "master" }) end)
   return id, M.started_notice(id, opts.previous)
 end
 
