@@ -1174,14 +1174,15 @@ function M.run(argv)
   -- status line from its start, `run_finished` and the ledger tail at its end. While one is live the prompt polls at
   -- run_follow.RUNNING_MS and the slow maintenance below keeps its own pace.
   local run_follow = dofile("lua/core/run_follow.lua")
-  local follower = run_follow.new(agent.session_id)
+  local follower = run_follow.new(agent.session_id, { drawn = function() return view.last_seq end })
   local follow_hooks = {
     started = function()
       snapshot_status({ color = view.live, cached = true })
       view:run_started()
     end,
     ended = function(_, state)
-      pcall(view.run_finished, view, { ok = state == "completed", at = host.now() })
+      -- `unknown` (its node is gone, or the journal stopped listing it) is said as unknown, never as failed.
+      pcall(view.run_finished, view, { ok = state == "completed", state = state, at = host.now() })
       catch_up()
       pcall(view.wake_row, view)
       view:prompt()
@@ -1189,7 +1190,10 @@ function M.run(argv)
   }
   local function follow_step()
     if not (view.editor and view.stdout) then return false end
-    return follower:step(function(event) view:event(event) end, follow_hooks)
+    return follower:step(function(event, mine)
+      if event.type == "checkpoint" then return view:follow_checkpoint(agent.session_id, event.seq, mine) end
+      return view:event(event)
+    end, follow_hooks)
   end
 
   local function read_line()

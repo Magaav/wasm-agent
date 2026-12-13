@@ -6914,7 +6914,7 @@ pub extern "C-unwind" fn transcript_adopt(l: *mut LuaState) -> c_int {
     1
 }
 
-/// `host.run_journal_runs(session)` -> JSON `{runs:[{run_id,state,updated_at}]}` | `{error}`: the runs the
+/// `host.run_journal_runs(session)` -> JSON `{runs:[{run_id,state,updated_at}], node}` | `{error}`: the runs the
 /// node is running (or ran in the last two minutes) for this session, read from its run journal
 /// (`crate::run_journal_read`). A console follows them live (mission console-stream, end state 7).
 pub extern "C-unwind" fn run_journal_runs(l: *mut LuaState) -> c_int {
@@ -6927,14 +6927,18 @@ pub extern "C-unwind" fn run_journal_runs(l: *mut LuaState) -> c_int {
     1
 }
 
-/// `host.run_journal_events(run_id, after, limit)` -> JSON `{events:[{seq,payload}], checkpoint_seq, last_seq}`
-/// | `{error}`: one page of a node run's events after a cursor, read-only.
+/// `host.run_journal_events(session, run_id, after, limit[, drawn])` -> JSON `{events:[{seq,payload}][, start_seq]}`
+/// | `{error}`: one page of a node run's events after a cursor, read-only, for that session's own run only
+/// (`run_journal_not_this_session` otherwise). `drawn` (first sight only) is the newest ledger seq the console
+/// drew; the page then starts after the run's last checkpoint at or below it (`start_seq`).
 pub extern "C-unwind" fn run_journal_events(l: *mut LuaState) -> c_int {
-    let run_id = arg_integer(l, 1).unwrap_or(0);
-    let after = arg_integer(l, 2).unwrap_or(0);
-    let limit = arg_integer(l, 3).unwrap_or(200);
+    let session = arg_string(l, 1).unwrap_or_default();
+    let run_id = arg_integer(l, 2).unwrap_or(0);
+    let after = arg_integer(l, 3).unwrap_or(0);
+    let limit = arg_integer(l, 4).unwrap_or(200);
+    let drawn = arg_integer(l, 5);
     let answer = match crate::run_journal_read::journal_path() {
-        Some(path) => crate::run_journal_read::events(&path, run_id, after, limit),
+        Some(path) => crate::run_journal_read::events(&path, &session, run_id, after, limit, drawn),
         None => Err("run_journal_missing".to_string()),
     };
     push_json(l, &answer.unwrap_or_else(|error| json!({ "error": error })));
