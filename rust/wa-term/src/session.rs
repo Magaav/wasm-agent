@@ -60,6 +60,9 @@ impl Session {
             "code_block" => { t.code_block(); Value::Null }
             "fold_code" => json!(t.fold_code(text(a, 0)?)),
             "head" => json!(t.head(text(a, 0)?)),
+            // Protocol 2 (console-stream phase 2): the reader's line drawn at Enter, and the turn adopting it.
+            "request_pending" => { t.request_pending(text(a, 0)?, count(a, 1)?); Value::Null }
+            "request_adopt" => json!(t.request_adopt(text(a, 0)?, text(a, 1)?)),
             "live" => { t.live(optional_text(a, 0)?); Value::Null }
             "rewrite" => json!(t.rewrite(number(a, 0)?, text(a, 1)?)),
             "pin_toggle" => match t.pin_toggle() { Some(pinned) => json!(pinned), None => Value::Null },

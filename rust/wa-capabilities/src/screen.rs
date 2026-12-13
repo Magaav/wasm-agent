@@ -420,6 +420,12 @@ impl Screen {
     pub fn live(&mut self, text: Option<&str>) {
         self.remote.nothing("live", json!([text]))
     }
+    pub fn request_pending(&mut self, said: &str, width: usize) {
+        self.remote.nothing("request_pending", json!([said, width]))
+    }
+    pub fn request_adopt(&mut self, said: &str, rows: &str) -> bool {
+        self.remote.want_bool("request_adopt", json!([said, rows]))
+    }
     pub fn rewrite(&mut self, offset: isize, text: &str) -> bool {
         self.remote.want_bool("rewrite", json!([offset, text]))
     }

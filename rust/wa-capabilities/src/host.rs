@@ -4403,6 +4403,12 @@ fn gesture_applies(gesture: crate::screen::Gesture, region: Region) -> bool {
 /// freezing it or handing the drag to the chat.
 const PAST_ANY_ROW: usize = u32::MAX as usize;
 
+/// Whether Enter draws the line itself (phase 2): at an idle prompt, for any line but a `/vault` one
+/// (chat.lua masks its value before the transcript sees it; the input side must not show it first).
+fn echo_at_enter(text: &str, running: bool) -> bool {
+    !running && !text.trim().is_empty() && !text.trim_start().starts_with("/vault")
+}
+
 fn drag_index(state: &mut ConsoleInput, row: usize, col: usize) -> Option<usize> {
     let (top, bottom) = state.editor.as_ref()?.box_rows()?;
     if row < top { state.transcript.editor_index_at(top + 1, 0) }
@@ -5429,6 +5435,16 @@ state.panel = None;
                                 if submit_interrupt(send_now, running) { raise_cli_interrupt(3); }
                                 else { clear_cli_interrupt(); }
                                 state.transcript.to_bottom();
+                                // THE LINE IS ON SCREEN AT ENTER (console-stream phase 2): drawn here, in
+                                // the frame this keystroke ends with, and adopted by the turn's own
+                                // `accepted` instead of written a second time. Only at an idle prompt - a
+                                // line queued behind a run is shown when the run takes it - and never a
+                                // `/vault` line, whose value the turn writes masked.
+                                if echo_at_enter(&text, running) {
+                                    if let Some(width) = state.editor.as_ref().map(|editor| editor.width) {
+                                        state.transcript.request_pending(&text, width);
+                                    }
+                                }
                                 // The image tokens this draft carries, and only those: the next
                                 // draft starts with none, so `[Image #1]` typed into it is text.
                                 state.submitted_images = submitted_tokens(&state.draft_images, &text);
@@ -6862,6 +6878,23 @@ pub extern "C-unwind" fn transcript_head(l: *mut LuaState) -> c_int {
     let (lock, _) = console_input();
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
     let ok = state.transcript.head(&text);
+    if ok && state.editor.as_ref().is_some_and(|e| e.row > 0) && state.panel.is_none() && !state.transcript_held {
+        let frame = layout_frame(&mut state);
+        let _ = crate::tty::write(&frame);
+    }
+    unsafe { wa_host_support::lua::lua_pushboolean(l, if ok { 1 } else { 0 }) };
+    1
+}
+
+/// `host.transcript_adopt(said, rows)`: the turn's `accepted` taking the line Enter already drew
+/// (phase 2). True = adopted (its rows replaced the provisional ones in place, and one frame shows
+/// them); false = nothing was pending for this line, and the caller writes it as before.
+pub extern "C-unwind" fn transcript_adopt(l: *mut LuaState) -> c_int {
+    let said = arg_string(l, 1).unwrap_or_default();
+    let rows = arg_string(l, 2).unwrap_or_default();
+    let (lock, _) = console_input();
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let ok = state.transcript.request_adopt(&said, &rows);
     if ok && state.editor.as_ref().is_some_and(|e| e.row > 0) && state.panel.is_none() && !state.transcript_held {
         let frame = layout_frame(&mut state);
         let _ = crate::tty::write(&frame);
