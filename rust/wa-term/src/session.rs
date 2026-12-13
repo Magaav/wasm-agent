@@ -476,6 +476,9 @@ fn number(args: &[Value], at: usize) -> Result<isize, proto::Failure> {
 }
 
 fn count(args: &[Value], at: usize) -> Result<usize, proto::Failure> {
+    // A count past i64 (a node that says "the end of the row" as u64::MAX) is a very large count, not a
+    // malformed message: refusing it stops the program (plan item 11.7).
+    if let Some(big) = args.get(at).and_then(Value::as_u64) { return Ok(usize::try_from(big).unwrap_or(usize::MAX)); }
     let value = number(args, at)?;
     usize::try_from(value).map_err(|_| proto::Failure::new(proto::code::BAD_MESSAGE, format!("argument {at} must not be negative: {value}")))
 }
@@ -517,6 +520,15 @@ mod tests {
 
     fn call(method: &str, args: Value) -> proto::Call {
         parse_call(&json!({ "v": proto::PROTOCOL, "op": "call", "method": method, "args": args })).expect("a call")
+    }
+
+    #[test]
+    fn a_column_past_i64_is_the_end_of_the_row_not_a_refusal() {
+        // Plan item 11.7: a drag below the input box asked editor_index_at with usize::MAX; the refusal
+        // made the node stop the program.
+        let mut session = Session::new();
+        let answer = session.handle(&call("editor_index_at", json!([3, u64::MAX])));
+        assert!(answer.is_ok(), "{:?}", answer.err().map(|f| f.message));
     }
 
     #[test]
