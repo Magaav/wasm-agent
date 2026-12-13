@@ -42,6 +42,11 @@ do
 end
 
 local json = dofile('lua/vendor/json.lua')
+-- THE CHILD IS ASKED ONLY FOR THE NAMES THIS ROW CHECKS (13/12): the bash tool caps a child's stdout at about
+-- 24.7 KB by eliding its middle, so a plain `env` from a runner with a large environment lost the control
+-- variable in the elided part and failed a proof that had nothing to do with isolation. A leaked secret is
+-- still printed by this filter (every withheld name is in it), so the absence checks keep their meaning.
+local ENV_PROBE = "env | grep -E '^(OPENAI_API_KEY|WASM_AGENT_LLM_API_KEY|WA_VAULT_ADMIN_TOKEN|GH_TOKEN|ANTHROPIC_AUTH_TOKEN|WA_TEST_CANARY_VISIBLE|ISOLATION_TEST_[A-Z_]+)=' || true"
 local platform = dofile('lua/core/platform.lua')
 local tp = dofile('lua/core/tool_progress.lua')
 local tools = dofile('lua/core/tools.lua')
@@ -236,7 +241,7 @@ if not finding5_ready then
   print("SKIP finding 5: this runner exported no canaries to withhold (scripts/test-session-isolation.sh does)")
 end
 if finding5_ready then
-local probe = tools.dispatch(memory, "bash", { command = "env" }, "master", ctx_a) or {}
+local probe = tools.dispatch(memory, "bash", { command = ENV_PROBE }, "master", ctx_a) or {}
 local environment = tostring(probe.stdout or "")
 ok(environment ~= "", "the bash child ran and printed its environment: " .. tostring(probe.error))
 for _, name in ipairs({ "OPENAI_API_KEY", "WASM_AGENT_LLM_API_KEY", "WA_VAULT_ADMIN_TOKEN", "GH_TOKEN" }) do
@@ -537,7 +542,7 @@ if not item9_ready then
   print("SKIP item 9: this runner exported no canaries to withhold (scripts/test-session-isolation.sh does)")
 end
 if item9_ready then
-local env_probe = tools.dispatch(memory, "bash", { command = "env" }, "master", ctx_a) or {}
+local env_probe = tools.dispatch(memory, "bash", { command = ENV_PROBE }, "master", ctx_a) or {}
 local env_text = tostring(env_probe.stdout or "")
 for _, name in ipairs({ "ISOLATION_TEST_TOKEN", "ISOLATION_TEST_SECRET", "ISOLATION_TEST_PASSWORD", "ANTHROPIC_AUTH_TOKEN" }) do
   if host.getenv(name) == nil then

@@ -8,6 +8,11 @@
 --
 -- scripts/test-tool-env-allow.sh runs both. The canaries are exported by that runner and never real.
 local json = dofile('lua/vendor/json.lua')
+-- THE CHILD IS ASKED ONLY FOR THE NAMES THIS ROW CHECKS (13/12): the bash tool caps a child's stdout at about
+-- 24.7 KB by eliding its middle, so a plain `env` from a runner with a large environment lost the control
+-- variable in the elided part and failed a proof that had nothing to do with isolation. A leaked secret is
+-- still printed by this filter (every withheld name is in it), so the absence checks keep their meaning.
+local ENV_PROBE = "env | grep -E '^(OPENAI_API_KEY|WASM_AGENT_LLM_API_KEY|WA_VAULT_ADMIN_TOKEN|GH_TOKEN|ANTHROPIC_AUTH_TOKEN|WA_TEST_CANARY_VISIBLE|ISOLATION_TEST_[A-Z_]+)=' || true"
 local memory = dofile('lua/core/memory.lua')
 memory.setup()
 local tools = dofile('lua/core/tools.lua')
@@ -21,7 +26,7 @@ local mode = tostring(host.getenv("WA_TEST_ENV_ALLOW") or "withheld")
 local ctx = { session_id = "env-allow-probe", user_id = "master" }
 
 -- A child's environment, read the way a model would read it.
-local probe = tools.dispatch(memory, "bash", { command = "env" }, "master", ctx) or {}
+local probe = tools.dispatch(memory, "bash", { command = ENV_PROBE }, "master", ctx) or {}
 local environment = tostring(probe.stdout or "")
 ok(environment ~= "", "the bash child ran and printed its environment: " .. tostring(probe.error))
 -- The control: an ordinary name still arrives, so "absent" below is about the rule and not about a child
