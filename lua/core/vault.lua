@@ -104,4 +104,39 @@ function M.anthropic_login_start() return call("POST", "/login/anthropic/start",
 function M.anthropic_login_finish(code) return call("POST", "/login/anthropic/finish", { code = code }, "anthropic") end
 function M.anthropic_use(account) return call("POST", "/login/anthropic/use", { account = account }, "anthropic") end
 
+-- CONNECTOR TOKENS (C2 of mission mcp-creation-is-boring; the vault side is `/login/mcp/<entry>` and `/mcp/<entry>/...`
+-- in vault/wa_vault.py). The user types a BARE token once; the vault binds it to `upstream` with `header` and
+-- `prefix` (ruling 4: "Bearer " for Authorization unless given) and answers only {upstream_host, set_at,
+-- generation}. The caller drops its copy of the value as soon as this returns.
+function M.set_mcp_token(entry, fields)
+  fields = type(fields) == "table" and fields or {}
+  local body = { value = fields.value, upstream = fields.upstream, header = fields.header or "Authorization" }
+  if fields.prefix ~= nil then body.prefix = fields.prefix end
+  local payload, message, code = call("POST", "/login/mcp/" .. tostring(entry), body, nil)
+  body.value = nil
+  if not payload then return nil, message, code end
+  local stored = type(payload.mcp) == "table" and payload.mcp[tostring(entry)] or nil
+  if type(stored) ~= "table" then return nil, "wa-vault answered the store without the entry's status", "vault_answer_unreadable" end
+  return stored
+end
+
+-- The vault's connector entries, presence only: {[entry] = {upstream_host, set_at, generation}}. nil and a code when
+-- there is no vault ("vault_unset"), it does not answer ("vault_unreachable"), or it is a vault with no connector
+-- tokens at all ("vault_too_old": its /status has no mcp listing).
+function M.mcp_entries()
+  local url = M.url(nil)
+  if not url then return nil, "vault_unset" end
+  local ok, raw = pcall(host.http, "GET", url .. "/status", json.encode({ Accept = "application/json" }), "")
+  if not ok then return nil, "vault_unreachable", tostring(raw) end
+  local decoded, response = pcall(json.decode, raw or "")
+  if not decoded or type(response) ~= "table" or response.error then
+    return nil, "vault_unreachable", tostring(type(response) == "table" and response.error or raw)
+  end
+  if tonumber(response.status) ~= 200 then return nil, "vault_unreachable", "HTTP " .. tostring(response.status) end
+  local parsed, payload = pcall(json.decode, response.body or "")
+  if not parsed or type(payload) ~= "table" then return nil, "vault_unreachable", "a body that is not its status" end
+  if type(payload.mcp) ~= "table" then return nil, "vault_too_old" end
+  return payload.mcp
+end
+
 return M
