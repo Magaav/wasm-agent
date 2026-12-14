@@ -338,6 +338,15 @@ a build is installed - `/update`, `wa update` and the installer each decide a pr
   listed under its own row, never charged to a landing and never fixed forward by whoever met them. A test with no
   live feature and no owner is deleted, not repaired (01/12: the graph, dormant since 23/11, was still built on every
   proof, had 16 test files, drew 30 commits and was red on main six times in a day).
+- **Law 21. The tree is lean: no zombies, no legacy.** A path that is superseded is deleted in the landing that
+  supersedes it - old verb, old spelling, old flag, old installer, old test - not kept "for compatibility". What a
+  new agent reads is what runs; a second, dead way to do the same thing makes it patch the wrong place. The only
+  exceptions are a retired name that refuses BY NAME and points at the live one (one line, `lua/core/retired.lua`),
+  and a migration with an owner and a removal date written beside it. "Done" means on main: a brief, branch or queue
+  row that never landed is closed or re-briefed, never left reading as done. (13-14/12: `wa release cut` beside
+  `wa factory release`; nextcloud's 21/11 installer still choosing `-gnu` and then skipping the supervisor; the
+  `onSubagentReturn` hook kept dormant beside the outbox; fleet SSH recovery marked "done" in the queue for 25 days
+  and never on main - each one cost a session hours and one took a peer offline.)
 
 ### What enforces each law
 
@@ -366,6 +375,7 @@ or the brief that will.
 | law 12. async WIT for new or moved interfaces | `scripts/lint-wit-async.mjs` + `scripts/test-wit-async-lint.sh` (879891bf, on `change/async-born-interfaces`, NOT landed) |
 | law 13. a new gate runs advisory until a rehearsal is green | NOT ENFORCED YET - `release-rehearsal` |
 | law 20. off means off for the factory | NOT ENFORCED YET - `dormant-costs-nothing` |
+| law 21. lean tree: superseded paths deleted, "done" means on main | NOT ENFORCED YET - `lean-tree` (docs/missions/factory-boring.md, items 1-2) |
 
 **The honest count, in laws: 16 clauses. 3 are enforced by a row that tests the law itself** (1, 8, 11; the async lint, 12,
 is enforced on a branch that has not landed). **3 are enforced in part** (2, 3a, 6a: a landed row covers one clause and
