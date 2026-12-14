@@ -550,3 +550,46 @@ fn a_build_cell_taken_with_its_tree_is_counted_once() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
+
+/// factory-boring item 24 (13/12): an install's build dir vanished mid-build. A build dir another process holds
+/// (a file open in it, or its working directory) is never deleted - not as an island, not for its tree, not to fit
+/// the cap.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_dir_another_process_holds_is_never_deleted() {
+    let root = scratch("held-build");
+    let held_dir = root.join("build").join("target").join("deploy-0123456789ab");
+    std::fs::create_dir_all(held_dir.join("release")).unwrap();
+    write(&held_dir.join("release/.cargo-lock"), &"x".repeat(4096));
+    write(&held_dir.join(ISLAND_MARKER), "/nowhere/that/existed/tree");
+    let island = root.join("build").join("old-island-0123456789ab");
+    std::fs::create_dir_all(&island).unwrap();
+    write(&island.join("file"), "x");
+    // A process holds a FILE in the build dir (cwd elsewhere): exactly what cargo/rustc do with a target dir.
+    let lock = held_dir.join("release/.cargo-lock");
+    let mut holder = std::process::Command::new("sh")
+        .arg("-c").arg("exec 3<\"$1\"; exec sleep 30").arg("sh").arg(&lock)
+        .current_dir(&root)
+        .spawn().expect("holder");
+    let mut seen = false;
+    for _ in 0..50 {
+        if held_paths().iter().any(|(pid, path)| *pid == holder.id() && path.starts_with(&held_dir)) { seen = true; break; }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(seen, "the holder's open file is visible in /proc");
+    let groups = plan_with_cap(&root, 7, now_epoch(), 0).expect("plan");
+    let builds = groups.iter().find(|group| group.name == "build").expect("build group");
+    let row = builds.entries.iter().find(|entry| entry.path == held_dir).expect("the held dir is in the plan");
+    assert!(!row.delete, "a held build dir is kept, even over a 0-byte cap with its tree gone: {}", row.reason);
+    assert!(row.reason.contains("held: process"), "and says who holds it: {}", row.reason);
+    clean(&root, &CleanOptions { days: 7, dry_run: false, now: now_epoch() }).expect("clean");
+    assert!(held_dir.is_dir(), "a real clean leaves the held build dir in place");
+    let _ = holder.kill();
+    let _ = holder.wait();
+    // Released: the same dir is judged as before (its tree is gone, so it goes).
+    let groups = plan_with_cap(&root, 7, now_epoch(), 0).expect("plan");
+    let builds = groups.iter().find(|group| group.name == "build").expect("build group");
+    assert!(builds.entries.iter().find(|entry| entry.path == held_dir).map(|e| e.delete).unwrap_or(false),
+        "once nothing holds it, the dir is judged by its tree again");
+    let _ = std::fs::remove_dir_all(&root);
+}
