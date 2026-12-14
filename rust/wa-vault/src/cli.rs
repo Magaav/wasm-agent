@@ -19,6 +19,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::fleet;
 use crate::migrate;
 use crate::policy::Policy;
 use crate::store::FileStore;
@@ -207,9 +208,171 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 other => Err(format!("audit_subcommand_unknown:{other}")),
             }
         }
+        "fleet" => fleet_command(&options),
         other => Err(format!("subcommand_unknown:{other}")),
     }
 }
+
+fn now_s() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// `wa vault fleet ...` (docs/VAULT.md "Fleet SSH recovery"). Prints names, endpoints, fingerprints and
+/// public lines; the private halves stay sealed in `ssh/<node>`.
+fn fleet_command(options: &Flags) -> Result<(), String> {
+    let sub = options.positional.first().cloned().unwrap_or_default();
+    let arg = |index: usize| options.positional.get(index).cloned().ok_or_else(|| "argument_required".to_string());
+    match sub.as_str() {
+        "" | "help" => {
+            println!("{FLEET_USAGE}");
+            Ok(())
+        }
+        "enroll" => {
+            let node = arg(1)?;
+            let host = options.flag("--host").ok_or_else(|| "flag_required:--host".to_string())?;
+            let user = options.flag("--user").ok_or_else(|| "flag_required:--user".to_string())?;
+            let port = match options.flag("--port") {
+                Some(text) => text.parse::<u16>().map_err(|_| "port_invalid".to_string())?,
+                None => 22,
+            };
+            let roster = fleet::Roster::read()?;
+            let mut vault = open_vault(options).map_err(|error| format!("vault_sealed:{error}"))?;
+            let request = fleet::EnrollRequest { node, host, user, port, allow_classical_kex: options.has("--allow-classical-kex") };
+            for line in fleet::enroll(&mut vault, &roster, &request, &operator_actor(), now_s())? {
+                println!("{line}");
+            }
+            Ok(())
+        }
+        "list" => {
+            let mut vault = open_vault(options).map_err(|error| format!("vault_sealed:{error}"))?;
+            for line in fleet::list(&mut vault)? {
+                println!("{line}");
+            }
+            Ok(())
+        }
+        "grant" => {
+            let (guest, target) = (arg(1)?, arg(2)?);
+            let roster = fleet::Roster::read()?;
+            let mut vault = open_vault(options).map_err(|error| format!("vault_sealed:{error}"))?;
+            println!("{}", fleet::grant(&mut vault, &roster, &guest, &target, &operator_actor(), now_s())?);
+            Ok(())
+        }
+        "revoke" => {
+            let (guest, target) = (arg(1)?, arg(2)?);
+            let roster = fleet::Roster::read()?;
+            let mut vault = open_vault(options).map_err(|error| format!("vault_sealed:{error}"))?;
+            for line in fleet::revoke(&mut vault, &roster, &guest, &target, &operator_actor())? {
+                println!("{line}");
+            }
+            Ok(())
+        }
+        "remove" => {
+            let node = arg(1)?;
+            let mut vault = open_vault(options).map_err(|error| format!("vault_sealed:{error}"))?;
+            println!("{}", fleet::remove(&mut vault, &node, &operator_actor())?);
+            Ok(())
+        }
+        "share" => {
+            let node = arg(1)?;
+            let peer = options.flag("--to").ok_or_else(|| "flag_required:--to".to_string())?;
+            let roster = fleet::Roster::read()?;
+            println!("{}", fleet::share(&roster, &node, &peer)?);
+            Ok(())
+        }
+        "authorize" => {
+            let line = options.flag("--line").ok_or_else(|| "flag_required:--line".to_string())?;
+            let file = match options.flag("--file") {
+                Some(path) => PathBuf::from(path),
+                None => PathBuf::from(std::env::var("HOME").map_err(|_| "home_unset".to_string())?)
+                    .join(".ssh")
+                    .join("authorized_keys"),
+            };
+            println!("{}", fleet::authorize(&line, &file)?);
+            Ok(())
+        }
+        other => Err(format!("fleet_subcommand_unknown:{other}")),
+    }
+}
+
+/// `wa ssh <node> [-- <cmd>]`. Masters only, unless the operator recorded a grant for this guest and
+/// this target. Exit code: ssh's own after an authenticated session; 255 for a named refusal.
+pub fn run_ssh(args: &[String]) -> Option<i32> {
+    let mut rest = args;
+    if rest.first().map(String::as_str) == Some("ssh") {
+        rest = &rest[1..];
+    }
+    let (head, command) = match rest.iter().position(|arg| arg == "--") {
+        Some(index) => (&rest[..index], &rest[index + 1..]),
+        None => (rest, &rest[rest.len()..]),
+    };
+    match ssh_dispatch(head, command) {
+        Ok(code) => Some(code),
+        Err(error) => {
+            eprintln!("wa ssh: {error}");
+            Some(255)
+        }
+    }
+}
+
+fn ssh_dispatch(head: &[String], command: &[String]) -> Result<i32, String> {
+    let options = Flags::parse(head)?;
+    let node = options.command.clone();
+    if node.is_empty() || node == "help" || node == "-h" || options.has("--help") {
+        println!("{SSH_USAGE}");
+        return Ok(0);
+    }
+    let roster = fleet::Roster::read()?;
+    let mut vault = if roster.is_master() {
+        open_vault(&options).map_err(|error| format!("vault_sealed:{error}"))?
+    } else {
+        // A guest reaches nothing by default: only a recorded grant for (this guest, this target) in its
+        // own vault opens the door, and a guest whose vault cannot even be opened holds no grant.
+        let refusal = || format!("guest_no_ssh:{} (no operator grant for {} -> {node}; masters run wa ssh)", roster.local_name, roster.local_name);
+        let mut vault = open_vault(&options).map_err(|_| refusal())?;
+        let registry = fleet::load(&mut vault).map_err(|_| refusal())?;
+        if !registry.granted(&roster.local_name, &node) {
+            return Err(refusal());
+        }
+        vault
+    };
+    crate::ssh::connect(&mut vault, &node, command, &operator_actor())
+}
+
+const SSH_USAGE: &str = "\
+usage: wa ssh <node> [-- <command> ...]
+
+Reach <node> through its fleet recovery entry (ssh/<node>), by reference: a per-run ssh-agent,
+only SSH_AUTH_SOCK reaches ssh, IdentitiesOnly=yes, the pinned host key, the agent killed after.
+KEX is pinned to mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com
+unless the entry was enrolled with --allow-classical-kex (each such use prints one WARNING line).
+The first line (stderr) is the negotiated kex and key type, from ssh's own debug log.
+
+Masters only. A guest is refused (guest_no_ssh) unless the operator recorded a grant:
+  wa vault fleet grant <guest> <target>     (wa vault fleet revoke <guest> <target> to remove it)
+
+Refusals by name: fleet_entry_missing, endpoint_unknown, vault_sealed, kex_not_post_quantum,
+guest_no_ssh, host_key_mismatch, auth_refused, unreachable, roster_unavailable.";
+
+const FLEET_USAGE: &str = "\
+usage: wa vault fleet <command>
+
+  enroll <node> --host <h> --user <u> [--port <p>] [--allow-classical-kex]
+                     masters (or a guest holding a grant for <node>): probe the target's KEX,
+                     host key and signature algorithms, make the recovery keypair(s) inside
+                     the vault (ssh/<node>: ssh-mldsa44-ed25519 when ssh-keygen supports it,
+                     plus ssh-ed25519), print the public authorized_keys line(s)
+  list               node, role, endpoint, kex policy, key types, fingerprints, enrolled_at,
+                     which masters hold it, grants - never a value
+  grant <guest> <target> | revoke <guest> <target>
+  remove <node>      delete ssh/<node> and its record
+  share <node> --to <peer>
+                     master-to-master sync gate: a guest is refused (guest_not_vault_member);
+                     sync itself is the next slice - enroll on each master meanwhile
+  authorize --line '<public line>' [--file <authorized_keys>]
+                     on the target: append one marked line once (default ~/.ssh/authorized_keys)";
 
 const USAGE: &str = "\
 usage: wa vault <command> [--dir <vault-dir|$WASM_AGENT_VAULT_DIR>] [--policy <policy.json>]
@@ -232,7 +395,8 @@ The node's own `wa vault` defaults --dir to <home>/.wasm-agent/vault. The standa
                               removes the source after the entry verified, and the audit
                               chain records that it did
   import-provider-keys --from <keys-dir>
-  audit verify | audit tail [--lines N]";
+  audit verify | audit tail [--lines N]
+  fleet ...                   fleet SSH recovery entries (wa vault fleet help)";
 
 fn operator_actor() -> Actor {
     let user = std::env::var("USERNAME")
@@ -264,7 +428,7 @@ fn read_value(options: &Flags) -> Result<Vec<u8>, String> {
 /// Overwrite the source with zeros before removing it. This is `--shred`'s documented "best effort":
 /// on a copy-on-write filesystem or an SSD's wear levelling the original blocks may still hold the
 /// bytes, and saying so is more useful than implying a guarantee the platform cannot give.
-fn shred(path: &Path) -> Result<(), String> {
+pub(crate) fn shred(path: &Path) -> Result<(), String> {
     let length = std::fs::metadata(path).map_err(|error| format!("shred_stat:{error}"))?.len();
     {
         use std::io::{Seek, SeekFrom, Write};
@@ -407,5 +571,5 @@ impl Flags {
 
 /// Flags that never take a value even when a word follows them.
 fn is_flag_name(name: &str) -> bool {
-    matches!(name, "stdin" | "shred" | "yes" | "help")
+    matches!(name, "stdin" | "shred" | "yes" | "help" | "allow-classical-kex")
 }

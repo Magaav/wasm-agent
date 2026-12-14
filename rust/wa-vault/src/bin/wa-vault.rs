@@ -6,7 +6,12 @@
 //! smoke run use: `cargo run -q -p wa-vault --bin wa-vault -- list --dir <temp>`.
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match wa_vault::cli::run(&args) {
+    let answer = if args.first().map(String::as_str) == Some("ssh") {
+        wa_vault::cli::run_ssh(&args)
+    } else {
+        wa_vault::cli::run(&args)
+    };
+    match answer {
         Some(code) => std::process::exit(code),
         None => std::process::exit(2),
     }
