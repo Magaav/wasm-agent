@@ -26853,6 +26853,24 @@
       "note": "one factory-pipeline file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
     },
     {
+      "id": "pipeline-fleet-lane",
+      "kind": "shell",
+      "paths": [
+        "scripts/fleet-cas.sh",
+        "scripts/fleet-lane.mjs",
+        "scripts/fleet-measure.mjs",
+        "scripts/fleet-prove.mjs",
+        "scripts/fleet-replay.mjs",
+        "scripts/fleet-sim.mjs",
+        "scripts/lib/fleet-board.mjs",
+        "scripts/lib/spec-train.mjs",
+        "scripts/test-fleet-lane.mjs"
+      ],
+      "checks": [
+        "orphan-tests"
+      ]
+    },
+    {
       "id": "pipeline-lane-owner",
       "kind": "shell",
       "paths": [

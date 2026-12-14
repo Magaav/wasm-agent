@@ -155,6 +155,10 @@
       "reason": "argument driver: takes a candidate binary and a fresh evidence directory (its own usage assertion), so it is run by the release/proof procedure, not by a harness that has no binary"
     },
     {
+      "file": "scripts/test-fleet-lane.mjs",
+      "reason": "argument driver: the fleet lane's contract test starts a lane and three prover processes over scratch repositories (~60 s, with a prover killed mid-proof; --measure adds the 1/2/4-prover table); run when scripts/fleet-*.mjs or scripts/lib/{spec-train,fleet-board}.mjs change, never on a landing until the fleet lane is the lander (docs/FACTORY-FLEET.md)"
+    },
+    {
       "file": "scripts/test-gate-drain.cjs",
       "reason": "fails standalone on its own fixture (`Error: Cannot find module 'C:\\Users\\Victor\\AppData\\Local\\Temp\\wa-gate-drain-Y52uxq\\drain-work\\scripts\\gate-lane.mjs'`) - the fixture or the test needs repair before it can gate anything"
     },
