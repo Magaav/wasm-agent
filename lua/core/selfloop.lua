@@ -2185,6 +2185,16 @@ M.REARM_LIMIT = 3
 M.REARM_IDLE_SECONDS = 60
 M.REARM_DELAY_SECONDS = 30
 
+-- WAITING ON THE OPERATOR (factory-boring item 31, measured 13-14/12: a session whose next step was the operator's
+-- answer was re-armed and had to poll). A session says so in the one document it already owns: notes that START
+-- with `waiting-on-operator:` hold the re-arm back - the session stays alive, and the operator's message is an
+-- ordinary turn. Rewriting the notes without the marker resumes the loop. No new tool, no schema byte.
+M.WAITING_ON_OPERATOR = "waiting-on-operator:"
+function M.waiting_on_operator(notes)
+  local text = tostring(notes or ""):gsub("^%s+", ""):lower()
+  return text:sub(1, #M.WAITING_ON_OPERATOR) == M.WAITING_ON_OPERATOR
+end
+
 -- <now> [opts] -> {rearmed, held_back, sessions, reasons}. Pure reads plus INSERTs in this file's own table.
 function M.rearm_stopped_loops(now, opts)
   M.setup()
@@ -2195,7 +2205,7 @@ function M.rearm_stopped_loops(now, opts)
   local idle = tonumber(opts.idle_seconds) or M.REARM_IDLE_SECONDS
   local out = { rearmed = 0, held_back = 0, sessions = {}, reasons = {} }
   local rows = query([[
-    SELECT n.session_id AS session_id, MAX(w.updated_at) AS fired_at
+    SELECT n.session_id AS session_id, MAX(w.updated_at) AS fired_at, MAX(n.text) AS notes
       FROM self_notes n
       JOIN self_wakes w ON w.session_id = n.session_id
      WHERE length(trim(n.text)) > 0
@@ -2225,6 +2235,7 @@ function M.rearm_stopped_loops(now, opts)
         why = "a subagent has no loop of its own"
       elseif quiet < idle then why = "a turn is writing"
       elseif (tonumber(already and already.n) or 0) >= limit then why = "re-armed " .. limit .. " times already"
+      elseif M.waiting_on_operator(row.notes) then why = "the session waits on the operator"
       end
     end
     if why then
@@ -2237,8 +2248,11 @@ function M.rearm_stopped_loops(now, opts)
         "Your loop stopped: the last turn in this session ended WITHOUT arming a wake, so nothing ran for %ds."
         .. " The node re-armed this one for you (%s). Read your notes (notes_read), do the ONE next step they name,"
         .. " and arm the next wake yourself before this turn ends - an answer that arms none ends the loop for good."
-        .. " If the notes' goal is already done, cancel the loop (wake_list, wake_cancel) and say so instead.",
-        gap, M.REARM_REASON)
+        .. " If the notes' goal is already done, say so and end the loop with `wa session end %s` - cancelling a wake"
+        .. " (wake_cancel) does not stop this re-arm while the notes hold a goal."
+        .. " If you are waiting on the operator, start your notes with `waiting-on-operator:` and the question:"
+        .. " the node stops re-arming and the session stays alive until a message arrives.",
+        gap, M.REARM_REASON, session_id)
       local id = host.uuid()
       local due_at = now + M.REARM_DELAY_SECONDS
       exec([[INSERT INTO self_wakes(id,owner,session_id,status,reason,prompt,on_topics,probe,probe_result,
