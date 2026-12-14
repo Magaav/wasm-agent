@@ -11,6 +11,7 @@ diff-card-contrast-pty
 diff-card-pty
 drag-selects-pty
 fence-card-pty
+follow-answer-pty
 jump-to-bottom-pty
 links-plugin-pty
 mcp-list-pty

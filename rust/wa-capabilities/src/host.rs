@@ -4363,6 +4363,10 @@ struct ConsoleInput {
     opening_scale: f32,
     /// The restore-on-panic hook armed for the opening, put back when it ends.
     opening_hook: Option<crate::screen_guard::PanicRestore>,
+    /// `host.terminal_run` asked the reader to stop reading (the terminal is a command's for a while)...
+    park: bool,
+    /// ...and the reader said it has (`park_while_asked`).
+    parked: bool,
 }
 
 
@@ -5254,6 +5258,7 @@ fn console_reader() {
             // write is held (crate::tty::write) and goes out when it ends.
             #[cfg(unix)]
             loop {
+                park_while_asked();
                 if byte_ready(opening_wait()) { break; }
                 let (lock, wake) = console_input();
                 let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -5273,6 +5278,9 @@ fn console_reader() {
             while limits_waiting() && !byte_ready(150) {
                 limit_tick();
             }
+            // A hand-over asked after the wait saw a byte: the byte is the command's, so it is not read here.
+            #[cfg(unix)]
+            if console_input().0.lock().unwrap_or_else(|e| e.into_inner()).park { continue; }
             let mut chunk = [0u8; 512];
             let read = read_chunk(&mut handle, &mut chunk);
             let (lock, wake) = console_input();
@@ -7229,6 +7237,183 @@ pub extern "C-unwind" fn input_stop(l: *mut LuaState) -> c_int {
     restore_input();
     push_json(l, &json!({"stopped": true}));
     1
+}
+
+// ---- the reader's own command, on the reader's own terminal ----------------------------------------
+
+/// The console reader stops reading while `host.terminal_run` has handed the terminal to a command: every
+/// byte typed then (a sudo password, a y/n) is the command's, and a second reader would split them. Called at
+/// the top of the reader's wait; it answers at once unless a hand-over asked for the park, and then it says so
+/// (`parked`) and sleeps until the terminal comes back (or the reader is stopped).
+fn park_while_asked() {
+    let (lock, wake) = console_input();
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if !state.park { return }
+    state.parked = true;
+    wake.notify_all();
+    while state.park && !state.stop {
+        state = wake.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+    state.parked = false;
+    wake.notify_all();
+}
+
+/// The most of each stream `terminal_run` keeps for the caller; the screen shows all of it either way.
+const TERMINAL_RUN_KEEP: usize = 1 << 20;
+
+/// Answers JSON text (one string the caller decodes with `lua/vendor/json.lua`), never a Lua table.
+/// `host.terminal_run(command, cwd)` -> `{code, ok, stdout, stderr, terminal:true, ms}`, or `nil` when there is no
+/// live console to hand over (a pipe, `WASM_AGENT_CLI_EDITOR=off`, a component run) - the caller then runs the
+/// command the supervised way (`host.exec`).
+///
+/// THE CLI'S `!` MODE (14/12: `!sudo ...` froze the TUI). A command the reader typed is run the way a shell
+/// runs it: in the FOREGROUND of the reader's terminal, so a password prompt (sudo, ssh, a git credential) is
+/// asked and answered there. Before this the command was a supervised operation in a background process group of
+/// the same tty: sudo opened /dev/tty, was stopped by SIGTTOU (state T), and the chat waited on it until the exec
+/// timeout with every line typed meanwhile queued behind it.
+///
+/// The hand-over, in order: the reader thread parks (`park_while_asked`) so no key is stolen; every other write to
+/// the screen is held (`crate::tty::hold`); the chat's screen is left for the ALTERNATE screen, with paste and
+/// mouse reports off and the terminal back in its own (cooked) mode; the command runs as its own process group,
+/// made the terminal's foreground group, stdin the terminal itself, stdout and stderr shown as they come AND kept
+/// (bounded) for the transcript and the model. When it exits the foreground group, raw mode, the reports and the
+/// main screen come back, the held writes are dropped and the chat is drawn again from its state. Ctrl+C reaches
+/// the command only (it is the foreground group); Ctrl+Z is ignored in it, since nothing here could resume it.
+pub extern "C-unwind" fn terminal_run(l: *mut LuaState) -> c_int {
+    let command = arg_string(l, 1).unwrap_or_default();
+    let cwd = arg_string(l, 2).unwrap_or_default();
+    #[cfg(unix)]
+    if let Some(value) = terminal_run_unix(&command, &cwd) { push_json(l, &value); return 1; }
+    let _ = (&command, &cwd);
+    unsafe { wa_host_support::lua::lua_pushnil(l) };
+    1
+}
+
+#[cfg(unix)]
+fn terminal_run_unix(command: &str, cwd: &str) -> Option<Value> {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::Stdio;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    let (lock, wake) = console_input();
+    {
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.editor.is_none() || state.raw.is_none() || unsafe { libc::isatty(0) } != 1 { return None; }
+        state.park = true;
+        wake.notify_all();
+        // The reader looks between waits of at most 150 ms; a reader that never answers is not stolen from.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while state.running && !state.parked {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() { break; }
+            state = wake.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        if state.running && !state.parked { state.park = false; wake.notify_all(); return None; }
+        crate::tty::hold();
+        let _ = crate::tty::write_now(&format!("\x1b[?2004l{}\x1b[r\x1b[?1049h\x1b[H\x1b[2J\x1b[0m\x1b[?25h", crate::selection::DISABLE));
+        if let Some(raw) = state.raw.as_ref() { raw.cooked(); }
+    }
+    let _ = crate::tty::write_now(&format!("\x1b[2m$ {command}\x1b[0m\r\n"));
+    let started = std::time::Instant::now();
+    // A background group may only take the terminal (and, under TOSTOP, write to it) with SIGTTOU ignored. Put
+    // back right after the terminal is ours again; the command gets the default back before it runs.
+    let old_ttou = unsafe { libc::signal(libc::SIGTTOU, libc::SIG_IGN) };
+    let (program, flag) = shell_config();
+    let mut child = std::process::Command::new(program);
+    child.arg(flag).arg(command).stdin(Stdio::inherit()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if !cwd.is_empty() { child.current_dir(cwd); }
+    wa_operation::scrub_env(&mut child);
+    unsafe {
+        child.pre_exec(|| {
+            libc::setpgid(0, 0);
+            libc::tcsetpgrp(0, libc::getpid());
+            for signal in [libc::SIGTTOU, libc::SIGTTIN, libc::SIGINT, libc::SIGQUIT, libc::SIGPIPE] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            libc::signal(libc::SIGTSTP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let echo = Arc::new(AtomicBool::new(true));
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<u8>)>();
+    let outcome = match child.spawn() {
+        Ok(mut running) => {
+            let pid = running.id() as i32;
+            // Both sides set the group and the foreground: whichever runs first, the command never reads the
+            // terminal from a background group.
+            unsafe { libc::setpgid(pid, pid); libc::tcsetpgrp(0, pid); }
+            if let Some(out) = running.stdout.take() { terminal_tee(0, out, echo.clone(), tx.clone()); }
+            if let Some(err) = running.stderr.take() { terminal_tee(1, err, echo.clone(), tx.clone()); }
+            drop(tx);
+            let status = running.wait();
+            let code = match &status {
+                Ok(status) => status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
+                Err(_) => -1,
+            };
+            // A descendant left holding the pipes does not hold the chat: one second for the rest of the
+            // output, then the screen is the chat's again and anything later is dropped.
+            let mut kept: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            for _ in 0..2 {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                match rx.recv_timeout(left) { Ok((index, bytes)) => kept[index] = bytes, Err(_) => break }
+            }
+            echo.store(false, Ordering::SeqCst);
+            let [out, err] = kept;
+            let mut stderr = String::from_utf8_lossy(&err).to_string();
+            if let Err(error) = status { stderr.push_str(&format!("wait failed: {error}")); }
+            json!({"code": code, "ok": code == 0, "stdout": String::from_utf8_lossy(&out), "stderr": stderr})
+        }
+        Err(error) => json!({"code": -1, "ok": false, "stdout": "", "stderr": format!("spawn failed: {error}")}),
+    };
+    unsafe {
+        libc::tcsetpgrp(0, libc::getpgrp());
+        libc::signal(libc::SIGTTOU, old_ttou);
+    }
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(raw) = state.raw.as_ref() { raw.raw_again(); }
+    let _ = crate::tty::release(); // the chat is drawn again from its state below
+    let mut frame = format!("\x1b[?1049l\x1b[?2004h{}", crate::selection::ENABLE);
+    if state.region > 0 { frame.push_str(&format!("\x1b[1;{}r", state.region)); }
+    state.transcript.mark_dirty();
+    frame.push_str(&layout_frame(&mut state));
+    let _ = crate::tty::write(&frame);
+    state.park = false;
+    wake.notify_all();
+    let mut value = outcome;
+    value["terminal"] = json!(true);
+    value["ms"] = json!(started.elapsed().as_millis() as u64);
+    Some(value)
+}
+
+/// One of the command's streams: shown on the terminal as it arrives (while `echo` holds) and kept, bounded,
+/// for the caller, which is handed the kept bytes when the stream closes.
+#[cfg(unix)]
+fn terminal_tee(index: usize, mut from: impl std::io::Read + Send + 'static, echo: std::sync::Arc<std::sync::atomic::AtomicBool>,
+                tx: std::sync::mpsc::Sender<(usize, Vec<u8>)>) {
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut buffer = [0u8; 8192];
+        loop {
+            let n = match from.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            if echo.load(Ordering::SeqCst) {
+                let mut at = 0;
+                while at < n {
+                    let wrote = unsafe { libc::write(1, buffer[at..n].as_ptr() as *const libc::c_void, n - at) };
+                    if wrote <= 0 { break }
+                    at += wrote as usize;
+                }
+            }
+            let room = TERMINAL_RUN_KEEP.saturating_sub(kept.len());
+            kept.extend_from_slice(&buffer[..n.min(room)]);
+        }
+        let _ = tx.send((index, kept));
+    });
 }
 
 #[cfg(test)]

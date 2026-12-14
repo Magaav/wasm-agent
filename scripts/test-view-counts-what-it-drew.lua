@@ -76,7 +76,7 @@ file:close()
 -- could draw a row whose checkpoint the follower has not read yet (a second copy). Otherwise the rule is unchanged.
 check(source:find("if not following then catch_up() end\n        idle_refresh()", 1, true) ~= nil,
   "the idle prompt reads what it has not drawn (catch_up) before it waits for a line, unless it follows a node run")
-check(source:find("pcall(view.run_finished, view, { ok = state == \"completed\", state = state, at = host.now() })\n      catch_up()", 1, true) ~= nil,
+check(source:find("pcall(view.follow_ended, view, state, reply)\n      catch_up()", 1, true) ~= nil,
   "and a followed run's end reads what was not drawn (catch_up) before the prompt comes back")
 check(source:find("Whatever the last command wrote (a turn, a `!` line, /new) is this CLI's own: already shown.", 1, true) == nil,
   "and the blind mark_seen() that jumped over a foreign row at the prompt is gone")

@@ -1988,6 +1988,11 @@ check release-channel bash scripts/test-release-channel-e2e.sh
   # ONCE, one muted line saying it was cut off, the real answer after it - and the code block of the step that
   # already ran, untouched. A Lua double cannot read a wrapped mark off a screen; this row does.
   WA_BIN="$bin" check body-stall-replay-pty node scripts/test-body-stall-replay-pty.mjs
+  # A FOLLOWED NODE RUN'S ANSWER IS ON THE CONSOLE, LIVE AND ONCE (mission console-follow-answer): `wa serve` and `wa chat`
+  # on one scratch ledger, the console in a private tmux pty, a local SSE fixture, then `POST /chat` with the console's
+  # session as thread. The answer's first line must be on the pane before the last delta, its last line (no newline)
+  # exactly once after the run and after a later catch_up. On the base the last line is never drawn (4 of 10 failed).
+  WA_BIN="$bin" check follow-answer-pty node scripts/test-follow-answer-pty.mjs
   # A RUN BLOCK'S RESULT IS ONE ROW THE READER OPENS (chat-view-round-2, item 4, Victor 23/11: "script
   # output should show 'script output · <n> chars' so we can expand"): the real binary in a private tmux
   # pty against a local SSE fixture - one row with the count, Ctrl+O opens it in place and folds it back,
@@ -2056,6 +2061,10 @@ check status-resets env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-
   # emitted nothing for a script's command (the watcher sat after the managed-operation return) and
   # `git status -uno` hid every created file even on the direct path.
   WA_BIN="$bin" check bash-changes-pty node scripts/test-bash-changes-pty.mjs
+  # `!` MODE HANDS THE TERMINAL OVER (14/12: `!sudo ...` froze the TUI): the real binary in a private tmux pty,
+  # a `!` command that reads a password from /dev/tty the way sudo does, answered, and the chat usable after.
+  # The base stopped the command (SIGTTIN, a background group of the same tty) and the chat with it.
+  WA_BIN="$bin" check bang-terminal-pty node scripts/test-bang-terminal-pty.mjs
   # /sessions SWITCHES THREADS IN ONE PROCESS (sessions-is-a-balloon, Victor + Fable 26/11): the real
   # binary in a private tmux pty, two seeded sessions and a fixture provider, and the ledger read by a
   # SECOND process - the turn after the switch lands in the new session and not the old one, going back

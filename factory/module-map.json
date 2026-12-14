@@ -14145,6 +14145,7 @@
         "fast-row-environment",
         "features-registry",
         "fence-card-pty",
+        "follow-answer-pty",
         "jump-to-bottom-pty",
         "links-plugin-pty",
         "lua-tree-manifest",
@@ -14612,6 +14613,7 @@
         "drag-selects-pty",
         "fast-row-environment",
         "fence-card-pty",
+        "follow-answer-pty",
         "jump-to-bottom-pty",
         "links-plugin-pty",
         "lua-tree-manifest",
@@ -45042,6 +45044,17 @@
         "whatsapp-go-retired"
       ],
       "note": "one factory-shell file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
+    },
+    {
+      "id": "shell-test-follow-answer-pty",
+      "kind": "shell",
+      "paths": [
+        "scripts/test-follow-answer-pty.mjs"
+      ],
+      "checks": [
+        "follow-answer-pty"
+      ],
+      "note": "the pty row of a followed node run's answer (mission console-follow-answer); its one check is the fast.sh row of the same name"
     },
     {
       "id": "shell-test-bootstrap-sentinel-deploy",
