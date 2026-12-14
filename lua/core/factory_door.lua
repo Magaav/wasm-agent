@@ -363,6 +363,20 @@ local function newest_cut_of(F, sha)
   return nil
 end
 
+-- IS <sha> RELEASED, AND HOW? (factory-boring item 7, measured 14/12: after a Lua-only release `wa factory next` still
+-- said `wa factory release`, because it asked only "does a release install it by download" - and a Lua-only cut
+-- publishes no node release.) One answer for `wa factory release` and `wa factory next`:
+--   "download"  a release installs it by download (scripts/lib/deploy-target.sh);
+--   "lua_only"  a finished cut chose its lua-scripts-only set and signed the Lua-tree record (land.lua);
+--   nil         neither - with the download answer (true/false/nil) and the newest cut of it, for the caller.
+local function released(F, repo, root, sha)
+  local is = proven(F, repo, root, sha)
+  local journal = newest_cut_of(F, sha)
+  if is == true then return "download", is, journal end
+  if journal and journal.result == "done" and type(journal.plan) == "table" and journal.plan.lua_only then return "lua_only", is, journal end
+  return nil, is, journal
+end
+
 function M.release(F, opts)
   local door = "release" .. (opts.commit and (" --commit " .. short(opts.commit)) or "")
   local again = "wa factory release" .. (opts.commit and (" --commit " .. opts.commit) or "")
@@ -382,12 +396,19 @@ function M.release(F, opts)
   if not sha then return answer(door, "main unknown", { "origin/main could not be read in " .. repo }, again, nil, 1) end
   local facts = { "commit " .. short(sha) .. (opts.commit and "" or " (origin/main)") }
 
-  local is = proven(F, repo, root, sha)
-  local journal = newest_cut_of(F, sha)
+  local how, is, journal = released(F, repo, root, sha)
   local tag = journal and type(journal.publish) == "table" and journal.publish.tag or nil
-  if is == true then
+  if how == "download" then
     facts[#facts + 1] = "a release that installs " .. short(sha) .. " by download exists" .. (tag and (" (" .. tostring(tag) .. ")") or "")
     return answer(door, "released", facts, "wa factory deploy", "it installs it on this node")
+  end
+  -- A LUA-ONLY RELEASE PUBLISHES NO NODE RELEASE (land.lua: the cut's lua-scripts-only set, chosen when a published
+  -- release holds this host program): its signed Lua-tree record is the release, and a tree node installs it.
+  if how == "lua_only" then
+    facts[#facts + 1] = tostring(journal.plan.lua_only)
+    facts[#facts + 1] = "cut " .. tostring(journal.run) .. " signed the Lua-tree record; no node release, 0 component bytes"
+    return answer(door, "released (Lua only)", facts, "wa factory deploy",
+      "it installs the tree on this node; a node installed from a release (no checkout) needs the next compiled release")
   end
   local unit = cut_running(F)
   if unit then
@@ -395,14 +416,6 @@ function M.release(F, opts)
     facts[#facts + 1] = unit .. " is cutting a release"
     if last ~= "" then facts[#facts + 1] = "last step: " .. last end
     return answer(door, "cutting", facts, again, "a cut published in 7-13 min (07/12); this only reads")
-  end
-  -- A LUA-ONLY RELEASE PUBLISHES NO NODE RELEASE (land.lua: the cut's lua-scripts-only set, chosen when a published
-  -- release holds this host program): its signed Lua-tree record is the release, and a tree node installs it.
-  if journal and journal.result == "done" and type(journal.plan) == "table" and journal.plan.lua_only then
-    facts[#facts + 1] = tostring(journal.plan.lua_only)
-    facts[#facts + 1] = "cut " .. tostring(journal.run) .. " signed the Lua-tree record; no node release, 0 component bytes"
-    return answer(door, "released (Lua only)", facts, "wa factory deploy",
-      "it installs the tree on this node; a node installed from a release (no checkout) needs the next compiled release")
   end
   if journal and type(journal.publish) == "table" and journal.publish.state == "published" then
     facts[#facts + 1] = tostring(tag) .. " is published (cut " .. tostring(journal.run) .. ")"
@@ -704,10 +717,15 @@ function M.next(F)
   if update.same_commit(installed, sha) or M.loads_same(F, repo, root, installed, sha) then
     return answer("next", "up to date", facts, "none - this node runs origin/main; a new change starts with: wa factory land <branch>")
   end
-  local is = proven(F, repo, root, sha)
-  if is == true then
+  local how, _, journal = released(F, repo, root, sha)
+  if how == "download" then
     facts[#facts + 1] = "a release installs " .. short(sha) .. " by download"
     return answer("next", "a release waits to be installed", facts, "wa factory deploy")
+  end
+  if how == "lua_only" then
+    facts[#facts + 1] = "cut " .. tostring(journal.run) .. " released " .. short(sha) .. " as a Lua-tree record (no node release)"
+    return answer("next", "a Lua-only release waits to be installed", facts, "wa factory deploy",
+      "it installs the tree on this node; a node installed from a release (no checkout) needs the next compiled release")
   end
   facts[#facts + 1] = "no release installs " .. short(sha) .. " by download yet"
   -- A RED MAIN IS RED HERE TOO (factory-boring item 4): the same judgement `wa factory release` refuses by.

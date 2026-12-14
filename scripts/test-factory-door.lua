@@ -586,6 +586,14 @@ do
   a = door.next((world({})))
   shaped(a, "next/release")
   check(a.next == "wa factory release", "a main no release installs: release is due")
+  -- A LUA-ONLY RELEASE IS A RELEASE TO NEXT TOO (factory-boring item 7, 14/12: next still said `wa factory release`).
+  a = door.next((world({}, with({ base = MAIN, run = "release-2", result = "done",
+    plan = { category = "lua-scripts-only", lua_only = "lua_only: 0 component bytes, no node release" } }))))
+  shaped(a, "next/lua only")
+  check(a.state == "a Lua-only release waits to be installed" and a.next == "wa factory deploy", "a finished Lua-only cut of main: deploy is due, not release: " .. a.state)
+  -- and one that did not finish is no release
+  a = door.next((world({}, with({ base = MAIN, run = "release-2", result = "stopped", plan = { lua_only = "x" } }))))
+  check(a.next == "wa factory release", "a Lua-only cut that stopped is no release: " .. a.next)
 end
 
 -- ------------------------------------------------------------------------------------------------- arguments
