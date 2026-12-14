@@ -273,7 +273,9 @@ local function validate(schema,node,path,extra)
     -- key of a bag the schema deliberately did not enumerate - measured on `tool_call`, whose `arguments`
     -- subschema is exactly this shape.
    else
-    local did=nearest(key,schema.properties)
+    -- a time word in another unit (`timeout_ms` where the tool takes `timeout_seconds`) names the declared one
+    -- (factory-boring item 27; M.time_intent below is the one table of those names).
+    local did=nearest(key,schema.properties) or M.time_intent(key,schema.properties)
     return 'unknown_argument:'..tostring(key)..(did and (' - did you mean '..did..'?') or '')
    end
   end
@@ -358,12 +360,44 @@ end
 
 -- `nearest_name` first (a word close to a declared one), then the intent table (a word a model uses for a
 -- field it has never seen). Returns the name AND how it was found, so a refusal can say which.
+-- THE TIME FAMILY, ACROSS TOOLS (factory-boring item 27, measured 13-14/12: `bash` refused `timeout_ms` - it takes
+-- `timeout_seconds` - and the refusal named no replacement, because the two words are too far apart for the
+-- nearest-name rule). The names a tool uses for "how long" differ by tool (bash/operation start: timeout_seconds;
+-- other tools: timeout_ms, wait_s, wait_ms), and renaming the declared ones would move schema bytes, so a word of
+-- the family that the tool does not declare is mapped to the one it does, with the unit each name is in.
+M.TIME_UNITS = { timeout = 's', timeout_s = 's', timeout_sec = 's', timeout_secs = 's', timeout_seconds = 's',
+  timeout_ms = 'ms', timeout_millis = 'ms', wait_s = 's', wait_seconds = 's', wait_ms = 'ms', deadline_s = 's',
+  deadline_ms = 'ms' }
+local TIME_PREFERENCE = { 'timeout_seconds', 'timeout_ms', 'wait_s', 'wait_ms' }
+function M.time_intent(sent, declared)
+  if M.TIME_UNITS[tostring(sent or '')] == nil or type(declared) ~= 'table' then return nil end
+  local family = tostring(sent):match('^(%a+)_') or tostring(sent)
+  -- Same family first (timeout_* for timeout_*), then any declared time name.
+  for _, pass in ipairs({ true, false }) do
+    for _, name in ipairs(TIME_PREFERENCE) do
+      if declared[name] ~= nil and (not pass or name:match('^(%a+)_') == family) then return name end
+    end
+  end
+  return nil
+end
+
+-- <sent name> <declared name> <value> -> the same duration in the declared name's unit, or nil.
+function M.time_convert(sent, wanted, value)
+  local from, to, number = M.TIME_UNITS[tostring(sent or '')], M.TIME_UNITS[tostring(wanted or '')], tonumber(value)
+  if not from or not to or not number then return nil end
+  if from == to then return number end
+  if from == 'ms' then return math.max(1, math.ceil(number / 1000)) end
+  return number * 1000
+end
+
 function M.field_intent(tool, sent, declared)
   local did = nearest(sent, declared)
   if did then return did, 'near' end
   local table_for_tool = type(M.INTENT) == 'table' and M.INTENT[tostring(tool or '')] or nil
   local wanted = type(table_for_tool) == 'table' and table_for_tool[tostring(sent or '')] or nil
   if wanted and type(declared) == 'table' and declared[wanted] ~= nil then return wanted, 'intent' end
+  local timed = M.time_intent(sent, declared)
+  if timed then return timed, 'time' end
   return nil, nil
 end
 
