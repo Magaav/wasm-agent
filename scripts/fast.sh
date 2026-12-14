@@ -2407,6 +2407,9 @@ check release-sign env WASM_AGENT_LUA_ROOT="$PWD" WA_FAST_BIN="$bin" WA_SCRIPT="
 # factory-boring 22: the cut warns when the installed wa is older than main's lua/core it would run.
 mkdir -p "$work/release-runner-home"
 check release-runner-stale env HOME="$work/release-runner-home" WASM_AGENT_HOME="$work/release-runner-home/node" WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-release-runner-stale.lua" "$bin" --db "$work/release-runner-stale.db"
+# factory-boring 20: after a restart, a paused child nothing watches is resumed, or settled "resume lost" by name.
+mkdir -p "$work/paused-child-home"
+check paused-child-restart env -u WASM_AGENT_PROVENANCE HOME="$work/paused-child-home" WASM_AGENT_HOME="$work/paused-child-home/node" WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-paused-child-restart.lua" "$bin" --db "$work/paused-child-restart.db"
 # A SESSION OWNS ITS SELECTION (06/12): /provider or /model in one session moved every session on the node,
 # because the selection was one row per node. This fixture ran only in the full gate (its Lua half is in
 # fast-path.exclude: it needs real separate processes), so a landing could bring the shared row back unseen.
