@@ -628,53 +628,7 @@ impl Manager {
                 self.set_recovery_error(format!("subagent_record_id_mismatch:{name}"));
                 continue;
             }
-            let settled = value["settled"].as_bool().unwrap_or(false);
-            let attached = value["boot"].as_str() == Some(boot);
-            let mut state = value["state"].as_str().unwrap_or("unknown").to_string();
-            // A PAUSE IS NOT A DEATH (24/11). Everything else this process did not start is `unknown` - it may
-            // have died mid-effect and must never be replayed. A task the record says PAUSED is the one exception:
-            // it stopped at its own step boundary on purpose, wrote its continuation, and is owed a re-run after
-            // the swap - which is exactly what this boot is. It keeps its state and its resume blob, stays
-            // unsettled (so the parent's completion is still owed), and is given back by the node's own tick.
-            let resume = value.get("resume").cloned().unwrap_or(Value::Null);
-            let paused_deliberately = state == "paused" && resume.get("prompt").and_then(Value::as_str).is_some_and(|text| !text.is_empty());
-            if !settled && !attached && !paused_deliberately {
-                state = "unknown".to_string();
-            }
-            let task = Task {
-                id: id.clone(),
-                spec: value.get("spec").cloned().unwrap_or(Value::Null),
-                profile: value["profile"].as_str().unwrap_or_default().to_string(),
-                session_id: value["session_id"].as_str().unwrap_or_default().to_string(),
-                owner_user: value["owner_user"].as_str().unwrap_or_default().to_string(),
-                parent_session_id: value["parent_session_id"].as_str().unwrap_or_default().to_string(),
-                parent_run_id: value["parent_run_id"].as_str().unwrap_or_default().to_string(),
-                node_id: value["node_id"].as_str().unwrap_or_default().to_string(),
-                depth: value["depth"].as_u64().unwrap_or(1) as u32,
-                idempotency_key: value["idempotency_key"].as_str().unwrap_or_default().to_string(),
-                state: state.clone(),
-                settled: settled || state == "unknown",
-                result: value["result"].clone(),
-                accounting: value.get("accounting").cloned().unwrap_or(Value::Null),
-                error: value["error"].as_str().map(str::to_string),
-                event_error: value["event_error"].as_str().map(str::to_string),
-                created_at: value["created_at"].as_f64().unwrap_or(0.0),
-                started_at: value["started_at"].as_f64(),
-                settled_at: value["settled_at"].as_f64(),
-                timeout_seconds: value["timeout_seconds"].as_u64().unwrap_or(0),
-                // `cancel: true` for a run this process did not start is right (an unknown task is not runnable);
-                // a DELIBERATE pause is runnable, so its fresh flag starts false.
-                cancel: Arc::new(AtomicBool::new(!paused_deliberately)),
-                sockets: Arc::new(Mutex::new(Vec::new())),
-                boot: value["boot"].as_str().unwrap_or_default().to_string(),
-                pid: value["pid"].as_u64().unwrap_or(0) as u32,
-                preview: Value::Null,
-                // A paused task's cancel flag was set by the boot that lost it; a resumed run must be able to
-                // acquire its slot, or the task would settle `cancelled` the moment it is given back.
-                resume: if paused_deliberately { resume } else { Value::Null },
-                paused_at: value["paused_at"].as_f64(),
-                pause_note: value["pause_note"].as_str().map(str::to_string),
-            };
+            let task = task_from_record(&value, id.clone(), boot);
             if !task.idempotency_key.is_empty() {
                 if let Ok(mut idem) = self.inner.idem.lock() {
                     idem.insert(format!("{}\u{1}{}", task.owner_user, task.idempotency_key), task.id.clone());
@@ -889,11 +843,38 @@ impl Manager {
         Ok(task.view(true))
     }
 
+    /// A SETTLED CHILD THIS MAP DOES NOT HOLD (14/12: `message` answered unknown_subagent on a reported child whose
+    /// status and result answered - those read the session row, while this map holds only what this process started
+    /// or found at boot). The durable record is the authority: a record that says SETTLED is adopted, or replaces the
+    /// boot-time `unknown` it was read as, so a follow-up turn chains after it. An unsettled record is never adopted -
+    /// it may be running in another process, and continuing it here would be a second writer on one session.
+    fn adopt_settled_record(&self, tasks: &mut HashMap<String, Task>, id: &str) {
+        if id.is_empty() || id.len() > 128 || id.contains('/') || id.contains('\\') || id.contains("..") || id.starts_with('.') {
+            return;
+        }
+        if tasks.get(id).is_some_and(|task| task.state != "unknown") {
+            return;
+        }
+        let Ok(text) = std::fs::read_to_string(self.inner.root.join(id).join("record.json")) else { return };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else { return };
+        if value["id"].as_str() != Some(id) || value["settled"].as_bool() != Some(true) {
+            return;
+        }
+        let task = task_from_record(&value, id.to_string(), boot_id());
+        if !task.idempotency_key.is_empty() {
+            if let Ok(mut idem) = self.inner.idem.lock() {
+                idem.insert(format!("{}\u{1}{}", task.owner_user, task.idempotency_key), task.id.clone());
+            }
+        }
+        tasks.insert(id.to_string(), task);
+    }
+
     fn continue_session(&self, args: &Value) -> Result<Value, String> {
         let owner = args["owner_user"].as_str().unwrap_or_default();
         let id = args["id"].as_str().unwrap_or_default();
         let text = args["text"].as_str().filter(|s| !s.trim().is_empty()).ok_or("text_required")?;
-        let tasks = self.inner.tasks.lock().map_err(|_| "subagent_state_poisoned")?;
+        let mut tasks = self.inner.tasks.lock().map_err(|_| "subagent_state_poisoned")?;
+        self.adopt_settled_record(&mut tasks, id);
         let mut task = tasks.get(id).ok_or("unknown_subagent")?;
         if !in_session_tree(&tasks, task, owner, args["session"].as_str().unwrap_or_default()) { return Err("forbidden_subagent".into()); }
         // Follow the chain so messages from different windows serialize.
@@ -1171,6 +1152,58 @@ impl Manager {
             },
             None => json!({ "found": false }),
         }
+    }
+}
+
+/// One durable record as a Task (boot recovery and the adoption of a record another process settled read it the
+/// same way). Anything unsettled that this boot did not start reads `unknown`, except a DELIBERATE pause.
+fn task_from_record(value: &Value, id: String, boot: &str) -> Task {
+    let settled = value["settled"].as_bool().unwrap_or(false);
+    let attached = value["boot"].as_str() == Some(boot);
+    let mut state = value["state"].as_str().unwrap_or("unknown").to_string();
+    // A PAUSE IS NOT A DEATH (24/11). Everything else this process did not start is `unknown` - it may
+    // have died mid-effect and must never be replayed. A task the record says PAUSED is the one exception:
+    // it stopped at its own step boundary on purpose, wrote its continuation, and is owed a re-run after
+    // the swap - which is exactly what this boot is. It keeps its state and its resume blob, stays
+    // unsettled (so the parent's completion is still owed), and is given back by the node's own tick.
+    let resume = value.get("resume").cloned().unwrap_or(Value::Null);
+    let paused_deliberately = state == "paused" && resume.get("prompt").and_then(Value::as_str).is_some_and(|text| !text.is_empty());
+    if !settled && !attached && !paused_deliberately {
+        state = "unknown".to_string();
+    }
+    Task {
+        id: id.clone(),
+        spec: value.get("spec").cloned().unwrap_or(Value::Null),
+        profile: value["profile"].as_str().unwrap_or_default().to_string(),
+        session_id: value["session_id"].as_str().unwrap_or_default().to_string(),
+        owner_user: value["owner_user"].as_str().unwrap_or_default().to_string(),
+        parent_session_id: value["parent_session_id"].as_str().unwrap_or_default().to_string(),
+        parent_run_id: value["parent_run_id"].as_str().unwrap_or_default().to_string(),
+        node_id: value["node_id"].as_str().unwrap_or_default().to_string(),
+        depth: value["depth"].as_u64().unwrap_or(1) as u32,
+        idempotency_key: value["idempotency_key"].as_str().unwrap_or_default().to_string(),
+        state: state.clone(),
+        settled: settled || state == "unknown",
+        result: value["result"].clone(),
+        accounting: value.get("accounting").cloned().unwrap_or(Value::Null),
+        error: value["error"].as_str().map(str::to_string),
+        event_error: value["event_error"].as_str().map(str::to_string),
+        created_at: value["created_at"].as_f64().unwrap_or(0.0),
+        started_at: value["started_at"].as_f64(),
+        settled_at: value["settled_at"].as_f64(),
+        timeout_seconds: value["timeout_seconds"].as_u64().unwrap_or(0),
+        // `cancel: true` for a run this process did not start is right (an unknown task is not runnable);
+        // a DELIBERATE pause is runnable, so its fresh flag starts false.
+        cancel: Arc::new(AtomicBool::new(!paused_deliberately)),
+        sockets: Arc::new(Mutex::new(Vec::new())),
+        boot: value["boot"].as_str().unwrap_or_default().to_string(),
+        pid: value["pid"].as_u64().unwrap_or(0) as u32,
+        preview: Value::Null,
+        // A paused task's cancel flag was set by the boot that lost it; a resumed run must be able to
+        // acquire its slot, or the task would settle `cancelled` the moment it is given back.
+        resume: if paused_deliberately { resume } else { Value::Null },
+        paused_at: value["paused_at"].as_f64(),
+        pause_note: value["pause_note"].as_str().map(str::to_string),
     }
 }
 
@@ -1854,6 +1887,39 @@ mod tests {
             }
         }
         assert_eq!(manager.continue_session(&request).unwrap()["subagent_id"], "continued");
+    }
+
+    #[test]
+    fn a_message_reaches_a_child_another_process_settled() {
+        // 14/12, ca331d11: status and result answered (they read the session row) while `message` answered
+        // unknown_subagent, because this process's map never held the child. Its settled record is adopted.
+        let root = temp_root("adopt-settled");
+        let elsewhere = Manager::with_root(root.clone(), 2, 6);
+        let _ = elsewhere.runner.set(Arc::new(|_| Ok(json!({"state":"completed"}))));
+        elsewhere.start(&spec("reported", "alice", "")).unwrap();
+        elsewhere.await_task("reported", "alice", "", 5000).unwrap();
+        // A second process on the same runtime home, started before that child existed: its map is empty.
+        let here = Manager::with_root(root.clone(), 2, 6);
+        let _ = here.runner.set(Arc::new(|_| Ok(json!({"state":"completed"}))));
+        let request = json!({"id":"reported","owner_user":"alice","new_id":"followup",
+            "text":"one more requirement","idempotency_key":"followup-key"});
+        let receipt = here.continue_session(&request).expect("a reported child takes a follow-up turn");
+        assert_eq!(receipt["session_id"], json!("sess-reported"));
+        assert_eq!(here.continue_session(&json!({"id":"reported","owner_user":"mallory","new_id":"x",
+            "text":"no","idempotency_key":"m"})).unwrap_err(), "forbidden_subagent");
+        // An UNSETTLED record is never adopted: it may be running in another process.
+        let mut running = json!({"id":"busy","owner_user":"alice","session_id":"sess-busy","state":"running",
+            "settled":false,"parent_session_id":"parent",
+            "spec":{"owner_user":"alice","session_id":"sess-busy","parent_session_id":"parent","profile":"explore"}});
+        std::fs::create_dir_all(root.join("busy")).unwrap();
+        write_record(&root.join("busy"), &running).unwrap();
+        let busy = json!({"id":"busy","owner_user":"alice","new_id":"y","text":"no","idempotency_key":"b"});
+        assert_eq!(here.continue_session(&busy).unwrap_err(), "unknown_subagent");
+        running["settled"] = json!(true);
+        running["state"] = json!("completed");
+        write_record(&root.join("busy"), &running).unwrap();
+        let adopted = here.continue_session(&busy);
+        assert!(adopted.is_ok(), "once its record settles it is adopted: {adopted:?}");
     }
 
     #[test]

@@ -1461,7 +1461,7 @@ function M.control(args, ctx)
     if action=='steer_session' then
       local target=json.decode(host.subagent('lookup_session',json.encode({owner_user=ctx.user_id,session=ctx.session_id,conversation_id=tostring(args.session_id or '')})))
       if target.found and target.task and target.task.profile=='orchestration-worker' then
-        return {error='worker_followup_requires_report',effect='none',next='Use message after its terminal report, not session steering.'}
+        return {error='worker_followup_requires_report',effect='none',next='Steer the worker by its id (action=steer; it needs the steer lock), or message it after its terminal report.'}
       end
     end
     return dofile('lua/core/steering.lua').control(args,ctx)
@@ -1474,8 +1474,12 @@ function M.control(args, ctx)
     if not receipt or (receipt.error and not (receipt.subagent_id and receipt.session_id)) then
       return receipt or { error = "subagent_runtime_error" }
     end
-    if receipt.profile=='orchestration-worker' and (receipt.settled~=true or receipt.state=='unknown') and (action=='steer' or action=='message') then
-      return {error='worker_followup_requires_report',effect='none',subagent_id=receipt.subagent_id}
+    -- THE TASK OWNER'S REPORT CONTRACT: a running worker is not sent a NEXT TURN (message) before it reports. A requirement
+    -- for the turn it is running is a steer (14/12: refusing that too forced three cancel+restart cycles); the steer
+    -- grant below still decides whether this parent may steer it.
+    if receipt.profile=='orchestration-worker' and (receipt.settled~=true or receipt.state=='unknown') and action=='message' then
+      return {error='worker_followup_requires_report',effect='none',subagent_id=receipt.subagent_id,
+        next='steer it now (action=steer, needs the steer lock), or message it after its report'}
     end
     if action=='steer' or action=='steering_status' then
       -- THE STEER GRANT (docs/EVOLUTION-PLAN.md section 1): a child is steered mid-run only when the parent
