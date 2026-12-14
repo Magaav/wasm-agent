@@ -137,6 +137,27 @@ pub(crate) fn wrapping_key_in(
     read_in(ring, &name)?.ok_or_else(Refusal::not_read_back)
 }
 
+/// Read the wrapping key for `dir` from `ring` WITHOUT creating it. `Ok(None)` is the answer after a reboot:
+/// the entry is gone. Creating one here (what opening used to do) put a junk key in the keyring and turned
+/// an intact `root-key.wrap` into `sealed_blob_refused`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn read_existing(
+    dir: &std::path::Path,
+    ring: i32,
+) -> Result<Option<Zeroizing<[u8; 32]>>, Refusal> {
+    read_in(ring, &description(dir))
+}
+
+/// Unlink this vault's wrapping key from `ring` (`wa vault lock`; what a reboot does). `true` when an entry
+/// was there. Unlink, not invalidate, so the uid's key quota is given back.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn forget(dir: &std::path::Path, ring: i32) -> bool {
+    let name = description(dir);
+    let present = matches!(search_in(ring, &name), Ok(Some(_)));
+    release(ring, &name);
+    present
+}
+
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn available(dir: &std::path::Path) -> Result<(), Refusal> {
     available_in(dir, user_keyring())
@@ -306,4 +327,38 @@ pub(crate) fn available(_dir: &std::path::Path) -> Result<(), Refusal> {
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn available_in(_dir: &std::path::Path, _ring: i32) -> Result<(), Refusal> {
     Err(Refusal::unsupported())
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) fn read_existing(
+    _dir: &std::path::Path,
+    _ring: i32,
+) -> Result<Option<Zeroizing<[u8; 32]>>, Refusal> {
+    Err(Refusal::unsupported())
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) fn forget(_dir: &std::path::Path, _ring: i32) -> bool {
+    false
+}
+
+/// Test-only: a private keyring (a `keyring`-type key in this process's keyring), so a test can create and
+/// DROP wrapping keys - a simulated reboot - without touching the user keyring a live vault uses. Gone when
+/// the test process exits.
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) fn private_ring(name: &str) -> Option<i32> {
+    let name = CString::new(name).ok()?;
+    let kind = CString::new("keyring").expect("static");
+    // SAFETY: as `add_in`, with an empty payload (a keyring takes none); -2 is KEY_SPEC_PROCESS_KEYRING.
+    let serial = unsafe {
+        libc::syscall(
+            SYS_ADD_KEY,
+            kind.as_ptr() as libc::c_long,
+            name.as_ptr() as libc::c_long,
+            std::ptr::null::<u8>() as libc::c_long,
+            0 as libc::c_long,
+            -2 as libc::c_long,
+        )
+    };
+    (serial >= 0).then_some(serial as i32)
 }
