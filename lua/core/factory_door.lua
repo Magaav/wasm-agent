@@ -183,6 +183,22 @@ end
 -- change/built-once-per-inputs beside the first (pid 1428556, stopped by hand): the one thing a door promises not to do.
 -- So a running proof also leaves a record under the BRANCH's name: its pid, when it started, the tip it began at
 -- and its log.
+-- WHAT AN APPROVAL READS (factory-boring item 9, measured 14/12): approving a proven branch, the tip was "the reviewed
+-- commit + a merge of main" - the prover merges origin/main into a branch behind it - and nothing said so, so the
+-- reader re-read a diff that was main's. When the tip has exactly two parents, the second is on origin/main, and the
+-- tip's tree IS the clean merge of the two (git merge-tree --write-tree), the tip adds nothing of its own: the
+-- approval prompt says "tip = <commit> + merge of main, no other change". Anything else says nothing.
+local function merge_of_main_fact(F, repo, sha)
+  local script = 'set -- $(git -C "$0" rev-list --parents -n1 "$1"); [ $# -eq 3 ] || exit 1;'
+    .. ' git -C "$0" merge-base --is-ancestor "$3" origin/main || exit 1;'
+    .. ' t=$(git -C "$0" merge-tree --write-tree "$2" "$3") || exit 1;'
+    .. ' [ "$t" = "$(git -C "$0" rev-parse "$1^{tree}")" ] && echo "$2 $3"'
+  local code, out = sh(F, "bash -c " .. q(script) .. " " .. q(repo) .. " " .. sha)
+  local reviewed, main = out:match("^(%x+) (%x+)$")
+  if code ~= 0 or not reviewed then return nil end
+  return "tip = " .. short(reviewed) .. " + merge of main " .. short(main) .. ", no other change: the diff to read is " .. short(reviewed) .. "'s"
+end
+
 local function branch_pidfile(F, branch)
   return F.data_dir() .. "/factory/prove-branch-" .. (tostring(branch):gsub("[^%w_.]", "-")) .. ".pid"
 end
@@ -230,6 +246,8 @@ function M.land(F, opts)
       facts[#facts + 1] = "#" .. tostring(request.id) .. " " .. at .. " is " .. state .. " since " .. tostring(last.at or request.submitted_at or "?")
       if state == "needs_review" then
         facts[#facts + 1] = "why: " .. tostring(last.evidence or "a reviewed path"):sub(1, 300)
+        local merged = merge_of_main_fact(F, repo, sha)
+        if merged then facts[#facts + 1] = merged end
         if not opts.approve then
           return answer(door, "waits for review", facts, again .. " --approve",
             "approve only a diff you have read: a top-level session's approval is a self-review and the audit line says so")
@@ -270,6 +288,8 @@ function M.land(F, opts)
         "it says who is asking and what the lane lets that session do; nothing was queued", 1)
     end
     if (rout .. rerr):find("WAITS FOR REVIEW", 1, true) then
+      local merged = merge_of_main_fact(F, repo, sha)
+      if merged then facts[#facts + 1] = merged end
       return answer(door, "waits for review", facts, again .. " --approve",
         "approve only a diff you have read: a top-level session's approval is a self-review and the audit line says so")
     end
