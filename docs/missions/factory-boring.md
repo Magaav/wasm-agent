@@ -12,7 +12,7 @@ Status words: OPEN, DONE (landed, commit named), PARTIAL. "Done" means on main (
 | # | symptom | deterministic fix | proven by |
 |---|---|---|---|
 | 1 | `docs/missions/QUEUE.md` said `vault-one` "done" for 25 days; none of its commits were on main | `scripts/mission.sh status` (and a QUEUE check) reads each "done" row's commits and refuses "done" when they are not ancestors of `origin/main` | a row: a fixture queue with a done-but-unlanded mission fails |
-| 2 | superseded paths kept alive: `wa release cut` beside `wa factory release`, the dormant `onSubagentReturn` hook (retired 13/12, 397935a4a), old installers on peers | `scripts/check-lean-tree`: no retired verb is reachable except through `lua/core/retired.lua`; a script, job or test that nothing names is an orphan (extend `test-orphan-tests` from JS to sh/lua/jobs) | the orphan rows |
+| 2 | superseded paths kept alive: `wa release cut` beside `wa factory release`, the dormant `onSubagentReturn` hook (retired 13/12, 397935a4a), old installers on peers | DONE (commit "factory-boring item 2: lean-tree ledger ..."): `scripts/test-orphan-tests.mjs` now covers every script in `scripts/` (sh/lua/py/ps1/js), every Lua module and `jobs/*.json`, and refuses a name `lua/core/retired.lua` retires on a code line outside it; 8 dead scripts deleted, 2 live hints that named a retired spelling fixed. Old installers on peers are outside the tree (item 23) | `orphan-tests` (fast row) |
 
 ## B. The factory doors say what is true
 

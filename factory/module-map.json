@@ -4672,17 +4672,6 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
-      "id": "row-codemode-unprepared",
-      "kind": "test",
-      "paths": [
-        "scripts/test-codemode-unprepared.lua"
-      ],
-      "checks": [
-        "scripts/test-codemode-unprepared.lua"
-      ],
-      "note": "a Lua row: changing it re-runs only itself"
-    },
-    {
       "id": "row-codemode-wait-bound",
       "kind": "test",
       "paths": [
@@ -31747,40 +31736,6 @@
       "note": "one factory-shell file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
     },
     {
-      "id": "shell-collect-harness-reports",
-      "kind": "shell",
-      "paths": [
-        "scripts/collect-harness-reports.cjs"
-      ],
-      "checks": [
-        "cli-help",
-        "cli-leaves-no-supervisor",
-        "deploy-finds-release",
-        "factory-locks",
-        "fast-binary",
-        "fast-pin",
-        "fast-result",
-        "fast-rows",
-        "features-registry",
-        "instructions",
-        "lua-tree-manifest",
-        "one-release-path",
-        "prompt-docs",
-        "prove-environment",
-        "publish-artifacts",
-        "release-sign",
-        "required-rows",
-        "rollback-kept-tree",
-        "rollback-tree",
-        "scratch-home",
-        "ship-check",
-        "status-watcher-line",
-        "wave-ship-mutation",
-        "whatsapp-go-retired"
-      ],
-      "note": "one factory-shell file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
-    },
-    {
       "id": "shell-compare-transcripts",
       "kind": "shell",
       "paths": [
@@ -40027,40 +39982,6 @@
       "note": "one factory-shell file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
     },
     {
-      "id": "shell-prepare-quarantined-retirement",
-      "kind": "shell",
-      "paths": [
-        "scripts/prepare-quarantined-retirement.mjs"
-      ],
-      "checks": [
-        "cli-help",
-        "cli-leaves-no-supervisor",
-        "deploy-finds-release",
-        "factory-locks",
-        "fast-binary",
-        "fast-pin",
-        "fast-result",
-        "fast-rows",
-        "features-registry",
-        "instructions",
-        "lua-tree-manifest",
-        "one-release-path",
-        "prompt-docs",
-        "prove-environment",
-        "publish-artifacts",
-        "release-sign",
-        "required-rows",
-        "rollback-kept-tree",
-        "rollback-tree",
-        "scratch-home",
-        "ship-check",
-        "status-watcher-line",
-        "wave-ship-mutation",
-        "whatsapp-go-retired"
-      ],
-      "note": "one factory-shell file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
-    },
-    {
       "id": "shell-prepare-sentinel-private-install",
       "kind": "shell",
       "paths": [
@@ -41720,39 +41641,6 @@
       "note": "one factory-shell file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
     },
     {
-      "id": "shell-quarantined-retirement",
-      "kind": "shell",
-      "paths": [
-        "scripts/quarantined-retirement.lua"
-      ],
-      "checks": [
-        "cli-help",
-        "cli-leaves-no-supervisor",
-        "deploy-finds-release",
-        "fast-binary",
-        "fast-pin",
-        "fast-result",
-        "fast-rows",
-        "features-registry",
-        "instructions",
-        "lua-tree-manifest",
-        "one-release-path",
-        "prompt-docs",
-        "prove-environment",
-        "publish-artifacts",
-        "release-sign",
-        "required-rows",
-        "rollback-kept-tree",
-        "rollback-tree",
-        "scratch-home",
-        "ship-check",
-        "status-watcher-line",
-        "wave-ship-mutation",
-        "whatsapp-go-retired"
-      ],
-      "note": "one factory-shell file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
-    },
-    {
       "id": "shell-reach-exceptions",
       "kind": "shell",
       "paths": [
@@ -42269,142 +42157,6 @@
         "cli-help",
         "cli-leaves-no-supervisor",
         "deploy-finds-release",
-        "fast-binary",
-        "fast-pin",
-        "fast-result",
-        "fast-rows",
-        "features-registry",
-        "instructions",
-        "lua-tree-manifest",
-        "one-release-path",
-        "prompt-docs",
-        "prove-environment",
-        "publish-artifacts",
-        "release-sign",
-        "required-rows",
-        "rollback-kept-tree",
-        "rollback-tree",
-        "scratch-home",
-        "ship-check",
-        "status-watcher-line",
-        "wave-ship-mutation",
-        "whatsapp-go-retired"
-      ],
-      "note": "one factory-shell file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
-    },
-    {
-      "id": "shell-reverify-034f530",
-      "kind": "shell",
-      "paths": [
-        "scripts/reverify-034f530.cjs"
-      ],
-      "checks": [
-        "cli-help",
-        "cli-leaves-no-supervisor",
-        "deploy-finds-release",
-        "factory-locks",
-        "fast-binary",
-        "fast-pin",
-        "fast-result",
-        "fast-rows",
-        "features-registry",
-        "instructions",
-        "lua-tree-manifest",
-        "one-release-path",
-        "prompt-docs",
-        "prove-environment",
-        "publish-artifacts",
-        "release-sign",
-        "required-rows",
-        "rollback-kept-tree",
-        "rollback-tree",
-        "scratch-home",
-        "ship-check",
-        "status-watcher-line",
-        "wave-ship-mutation",
-        "whatsapp-go-retired"
-      ],
-      "note": "one factory-shell file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
-    },
-    {
-      "id": "shell-reverify-b16085a",
-      "kind": "shell",
-      "paths": [
-        "scripts/reverify-b16085a.cjs"
-      ],
-      "checks": [
-        "cli-help",
-        "cli-leaves-no-supervisor",
-        "deploy-finds-release",
-        "factory-locks",
-        "fast-binary",
-        "fast-pin",
-        "fast-result",
-        "fast-rows",
-        "features-registry",
-        "instructions",
-        "lua-tree-manifest",
-        "one-release-path",
-        "prompt-docs",
-        "prove-environment",
-        "publish-artifacts",
-        "release-sign",
-        "required-rows",
-        "rollback-kept-tree",
-        "rollback-tree",
-        "scratch-home",
-        "ship-check",
-        "status-watcher-line",
-        "wave-ship-mutation",
-        "whatsapp-go-retired"
-      ],
-      "note": "one factory-shell file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
-    },
-    {
-      "id": "shell-reverify-safety-b16085a",
-      "kind": "shell",
-      "paths": [
-        "scripts/reverify-safety-b16085a.cjs"
-      ],
-      "checks": [
-        "cli-help",
-        "cli-leaves-no-supervisor",
-        "deploy-finds-release",
-        "factory-locks",
-        "fast-binary",
-        "fast-pin",
-        "fast-result",
-        "fast-rows",
-        "features-registry",
-        "instructions",
-        "lua-tree-manifest",
-        "one-release-path",
-        "prompt-docs",
-        "prove-environment",
-        "publish-artifacts",
-        "release-sign",
-        "required-rows",
-        "rollback-kept-tree",
-        "rollback-tree",
-        "scratch-home",
-        "ship-check",
-        "status-watcher-line",
-        "wave-ship-mutation",
-        "whatsapp-go-retired"
-      ],
-      "note": "one factory-shell file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
-    },
-    {
-      "id": "shell-review-9767109",
-      "kind": "shell",
-      "paths": [
-        "scripts/review-9767109.cjs"
-      ],
-      "checks": [
-        "cli-help",
-        "cli-leaves-no-supervisor",
-        "deploy-finds-release",
-        "factory-locks",
         "fast-binary",
         "fast-pin",
         "fast-result",

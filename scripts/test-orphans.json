@@ -1,7 +1,115 @@
 {
   "schema": 1,
-  "why": "The JS/CJS test scripts no harness names, each with the reason it is not wired. scripts/test-orphan-tests.mjs fails when a new orphan appears undeclared, when a declared file is gone, or when a declared one becomes wired (delete that entry - the list only shrinks). A wired script is named by a harness (scripts/fast.sh, scripts/test.sh, scripts/wave-release.mjs) or by another test.",
+  "why": "The lean-tree ledger (scripts/test-orphan-tests.mjs, ARCHITECTURE.md law 21). entries: tracked scripts, Lua modules and jobs that nothing names, each with the reason it is kept. retired_mentions: code files allowed to spell a name lua/core/retired.lua retires, each with its reason. The check fails on a new undeclared orphan or mention, a declared file that is gone, or a declared one that no longer is (delete that entry - the lists only shrink).",
   "entries": [
+    {
+      "file": "lua/core/canaries/remote-call.lua",
+      "reason": "a feature canary: lua/core/feature_canary.lua loads every file under M.DIR (lua/core/canaries) by listing the directory, never by name"
+    },
+    {
+      "file": "lua/core/canaries/run-block.lua",
+      "reason": "a feature canary: lua/core/feature_canary.lua loads every file under M.DIR (lua/core/canaries) by listing the directory, never by name"
+    },
+    {
+      "file": "lua/core/canaries/whatsapp-send.lua",
+      "reason": "a feature canary: lua/core/feature_canary.lua loads every file under M.DIR (lua/core/canaries) by listing the directory, never by name"
+    },
+    {
+      "file": "scripts/bench-core-profile.sh",
+      "reason": "run by hand with its own arguments (a measurement or probe whose output is the record, documented in docs/KERNEL.md); no landing row runs it"
+    },
+    {
+      "file": "scripts/bench-retrieval.cjs",
+      "reason": "run by hand with its own arguments (a measurement or probe whose output is the record, documented in docs/GRAPH.md); no landing row runs it"
+    },
+    {
+      "file": "scripts/bench-seams-vault-stub.mjs",
+      "reason": "run by hand with its own arguments (a measurement or probe whose output is the record, documented in docs/missions/reports/seam-audit.md); no landing row runs it"
+    },
+    {
+      "file": "scripts/bench-wake-facts.lua",
+      "reason": "run by hand with its own arguments (a measurement or probe whose output is the record, documented in docs/missions/reports/node-reports-its-wake-state.md); no landing row runs it"
+    },
+    {
+      "file": "scripts/bench-web-envelope.cjs",
+      "reason": "run by hand with its own arguments (a measurement or probe whose output is the record, documented in docs/PROGRESSIVE-ENVELOPE.md); no landing row runs it"
+    },
+    {
+      "file": "scripts/codemode-equal-workload.mjs",
+      "reason": "run by hand with its own arguments (a measurement or probe whose output is the record, documented in docs/CODEMODE-WORTH-SCREEN.md); no landing row runs it"
+    },
+    {
+      "file": "scripts/dev-sync.sh",
+      "reason": "operator tool: puts this checkout Lua where a node runs it (docs/missions/reports/env-notes.md); run by hand, never on a landing"
+    },
+    {
+      "file": "scripts/engine-select-replay.mjs",
+      "reason": "run by hand with its own arguments (a measurement or probe whose output is the record, documented in its own header: factory-steps-1-3 item B, the WA_ENGINE_SELECTS evidence); no landing row runs it"
+    },
+    {
+      "file": "scripts/fixture-current-source-job.ps1",
+      "reason": "UNSURE (lean-tree sweep 14/12): nothing names it and no doc says how it runs; kept until its owner wires or deletes it - a Windows job-containment fixture"
+    },
+    {
+      "file": "scripts/fleet-env.sh",
+      "reason": "UNSURE (lean-tree sweep 14/12): nothing names it and no doc says how it runs; kept until its owner wires or deletes it - changes the fleet environment from one node with a rollback"
+    },
+    {
+      "file": "scripts/fleet-sign.sh",
+      "reason": "UNSURE (lean-tree sweep 14/12): nothing names it and no doc says how it runs; kept until its owner wires or deletes it - signs one artifact for fleet-install.sh (the release kits of 13/12 may supersede it)"
+    },
+    {
+      "file": "scripts/history-evidence-report.cjs",
+      "reason": "UNSURE (lean-tree sweep 14/12): nothing names it and no doc says how it runs; kept until its owner wires or deletes it - aggregates a history-search receipt into a report"
+    },
+    {
+      "file": "scripts/measure-transcription.mjs",
+      "reason": "run by hand with its own arguments (a measurement or probe whose output is the record, documented in docs/TRANSCRIPTION.md); no landing row runs it"
+    },
+    {
+      "file": "scripts/native-child-build-proof.cjs",
+      "reason": "UNSURE (lean-tree sweep 14/12): nothing names it and no doc says how it runs; kept until its owner wires or deletes it - a native-UI build receipt (Windows)"
+    },
+    {
+      "file": "scripts/probe-chat-footer.js",
+      "reason": "UNSURE (lean-tree sweep 14/12): nothing names it and no doc says how it runs; kept until its owner wires or deletes it - a UI probe for agent-benchmark-ui-observe.mjs --probe"
+    },
+    {
+      "file": "scripts/probe-lightweight-ui.js",
+      "reason": "run by hand with its own arguments (a measurement or probe whose output is the record, documented in docs/LIGHTWEIGHT-UI.md); no landing row runs it"
+    },
+    {
+      "file": "scripts/probe-model-wait-failure.js",
+      "reason": "UNSURE (lean-tree sweep 14/12): nothing names it and no doc says how it runs; kept until its owner wires or deletes it - a UI probe for agent-benchmark-ui-observe.mjs --probe"
+    },
+    {
+      "file": "scripts/probe-prompt-bytes.lua",
+      "reason": "the law 1 measurement (ARCHITECTURE.md): run back to back on the base and the change; a measurement, not a row"
+    },
+    {
+      "file": "scripts/probe-subscription-midstream.js",
+      "reason": "UNSURE (lean-tree sweep 14/12): nothing names it and no doc says how it runs; kept until its owner wires or deletes it - a UI probe for agent-benchmark-ui-observe.mjs --probe"
+    },
+    {
+      "file": "scripts/probe-thinking-identity.js",
+      "reason": "UNSURE (lean-tree sweep 14/12): nothing names it and no doc says how it runs; kept until its owner wires or deletes it - a UI probe for agent-benchmark-ui-observe.mjs --probe"
+    },
+    {
+      "file": "scripts/probe-voice-push-to-talk.js",
+      "reason": "UNSURE (lean-tree sweep 14/12): nothing names it and no doc says how it runs; kept until its owner wires or deletes it - a UI probe for agent-benchmark-ui-observe.mjs --probe"
+    },
+    {
+      "file": "scripts/queue-bench.mjs",
+      "reason": "run by hand with its own arguments (a measurement or probe whose output is the record, documented in docs/missions/reports/landing-queue.md); no landing row runs it"
+    },
+    {
+      "file": "scripts/release-android.sh",
+      "reason": "operator tool: publishes a prebuilt Android release (docs/WASI-PLAN.md); run by hand on the release that has an Android build"
+    },
+    {
+      "file": "scripts/reproduce-bash-command-limit.cjs",
+      "reason": "run by hand with its own arguments (a measurement or probe whose output is the record, documented in docs/HARNESS-FEEDBACK.md, Windows only); no landing row runs it"
+    },
     {
       "file": "scripts/test-agent-benchmark-blind-reference.mjs",
       "reason": "argument driver: a benchmark/proof script that needs a fresh evidence root (and sometimes a candidate binary); run by the benchmark procedure, never on a landing"
@@ -9,10 +117,6 @@
     {
       "file": "scripts/test-agent-benchmark-bundle.mjs",
       "reason": "argument driver: a benchmark/proof script that needs a fresh evidence root (and sometimes a candidate binary); run by the benchmark procedure, never on a landing"
-    },
-    {
-      "file": "scripts/test-agent-benchmark-docker.mjs",
-      "reason": "needs an exact cached Docker image and an owned generation: declared by the evaluation engine: the benchmark procedure runs it with a fresh evidence root (and sometimes a pinned binary or an exact Docker image), never on a landing. It used to be 'wired' only by the prose of skills/agent-benchmark/SKILL.md, which now lives at harness-evaluator/skills - outside this ledger's scan - so the requirement is stated here instead of being implied by a doc."
     },
     {
       "file": "scripts/test-agent-benchmark-forced-policy.mjs",
@@ -23,40 +127,12 @@
       "reason": "argument driver: a benchmark/proof script that needs a fresh evidence root (and sometimes a candidate binary); run by the benchmark procedure, never on a landing"
     },
     {
-      "file": "scripts/test-agent-benchmark-foundations.mjs",
-      "reason": "declared by the evaluation engine: the benchmark procedure runs it with a fresh evidence root (and sometimes a pinned binary or an exact Docker image), never on a landing. It used to be 'wired' only by the prose of skills/agent-benchmark/SKILL.md, which now lives at harness-evaluator/skills - outside this ledger's scan - so the requirement is stated here instead of being implied by a doc."
-    },
-    {
-      "file": "scripts/test-agent-benchmark-model-route.mjs",
-      "reason": "needs a model route journal and a fresh evidence root: declared by the evaluation engine: the benchmark procedure runs it with a fresh evidence root (and sometimes a pinned binary or an exact Docker image), never on a landing. It used to be 'wired' only by the prose of skills/agent-benchmark/SKILL.md, which now lives at harness-evaluator/skills - outside this ledger's scan - so the requirement is stated here instead of being implied by a doc."
-    },
-    {
-      "file": "scripts/test-agent-benchmark-native.mjs",
-      "reason": "needs a pinned native binary plus prepared code-mode assets: declared by the evaluation engine: the benchmark procedure runs it with a fresh evidence root (and sometimes a pinned binary or an exact Docker image), never on a landing. It used to be 'wired' only by the prose of skills/agent-benchmark/SKILL.md, which now lives at harness-evaluator/skills - outside this ledger's scan - so the requirement is stated here instead of being implied by a doc."
-    },
-    {
       "file": "scripts/test-agent-benchmark-pi-route.mjs",
       "reason": "argument driver: a benchmark/proof script that needs a fresh evidence root (and sometimes a candidate binary); run by the benchmark procedure, never on a landing"
     },
     {
-      "file": "scripts/test-agent-benchmark-pilot-grade.mjs",
-      "reason": "needs a fresh grade proof and an exact tool image: declared by the evaluation engine: the benchmark procedure runs it with a fresh evidence root (and sometimes a pinned binary or an exact Docker image), never on a landing. It used to be 'wired' only by the prose of skills/agent-benchmark/SKILL.md, which now lives at harness-evaluator/skills - outside this ledger's scan - so the requirement is stated here instead of being implied by a doc."
-    },
-    {
       "file": "scripts/test-agent-benchmark-pilot-policy.mjs",
       "reason": "argument driver: a benchmark/proof script that needs a fresh evidence root (and sometimes a candidate binary); run by the benchmark procedure, never on a landing"
-    },
-    {
-      "file": "scripts/test-agent-benchmark-report.mjs",
-      "reason": "needs WA_BENCHMARK_REPORT_ROOT and a native ledger: declared by the evaluation engine: the benchmark procedure runs it with a fresh evidence root (and sometimes a pinned binary or an exact Docker image), never on a landing. It used to be 'wired' only by the prose of skills/agent-benchmark/SKILL.md, which now lives at harness-evaluator/skills - outside this ledger's scan - so the requirement is stated here instead of being implied by a doc."
-    },
-    {
-      "file": "scripts/test-agent-benchmark-results.mjs",
-      "reason": "needs WA_BENCHMARK_TEST_ROOT and WA_BENCHMARK_BINARY: declared by the evaluation engine: the benchmark procedure runs it with a fresh evidence root (and sometimes a pinned binary or an exact Docker image), never on a landing. It used to be 'wired' only by the prose of skills/agent-benchmark/SKILL.md, which now lives at harness-evaluator/skills - outside this ledger's scan - so the requirement is stated here instead of being implied by a doc."
-    },
-    {
-      "file": "scripts/test-agent-benchmark-runtime-route.mjs",
-      "reason": "needs a binary, prepared assets and the Pi package: declared by the evaluation engine: the benchmark procedure runs it with a fresh evidence root (and sometimes a pinned binary or an exact Docker image), never on a landing. It used to be 'wired' only by the prose of skills/agent-benchmark/SKILL.md, which now lives at harness-evaluator/skills - outside this ledger's scan - so the requirement is stated here instead of being implied by a doc."
     },
     {
       "file": "scripts/test-agent-benchmark-sandbox-lifecycle.mjs",
@@ -77,10 +153,6 @@
     {
       "file": "scripts/test-audit-driver.mjs",
       "reason": "long-running driver: does not finish standalone inside 25 s; gate/audit scale"
-    },
-    {
-      "file": "scripts/test-bg-responsiveness.cjs",
-      "reason": "needs a built tree (`rust/target/release/wa.exe`): it starts the node from the build output, which a landing tree does not have"
     },
     {
       "file": "scripts/test-build-cap-skip.sh",
@@ -107,24 +179,12 @@
       "reason": "argument driver: takes a candidate binary and a fresh evidence directory (its own usage assertion), so it is run by the release/proof procedure, not by a harness that has no binary"
     },
     {
-      "file": "scripts/test-codemode-native.mjs",
-      "reason": "needs a binary, prepared code-mode assets and a fresh evidence root: declared by the evaluation engine: the benchmark procedure runs it with a fresh evidence root (and sometimes a pinned binary or an exact Docker image), never on a landing. It used to be 'wired' only by the prose of skills/agent-benchmark/SKILL.md, which now lives at harness-evaluator/skills - outside this ledger's scan - so the requirement is stated here instead of being implied by a doc."
-    },
-    {
       "file": "scripts/test-codemode-presentation.mjs",
       "reason": "argument driver: takes a candidate binary and a fresh evidence directory (its own usage assertion), so it is run by the release/proof procedure, not by a harness that has no binary"
     },
     {
-      "file": "scripts/test-codemode-reference-native.mjs",
-      "reason": "needs a binary and the prepared assets: declared by the evaluation engine: the benchmark procedure runs it with a fresh evidence root (and sometimes a pinned binary or an exact Docker image), never on a landing. It used to be 'wired' only by the prose of skills/agent-benchmark/SKILL.md, which now lives at harness-evaluator/skills - outside this ledger's scan - so the requirement is stated here instead of being implied by a doc."
-    },
-    {
-      "file": "scripts/test-codemode-reference.mjs",
-      "reason": "needs the prepared QuickJS assets and a fresh evidence root: declared by the evaluation engine: the benchmark procedure runs it with a fresh evidence root (and sometimes a pinned binary or an exact Docker image), never on a landing. It used to be 'wired' only by the prose of skills/agent-benchmark/SKILL.md, which now lives at harness-evaluator/skills - outside this ledger's scan - so the requirement is stated here instead of being implied by a doc."
-    },
-    {
-      "file": "scripts/test-core-module-cache.sh",
-      "reason": "needs a built kernel binary and the profile-crossing probe for the compiled-module cache (docs/KERNEL.md, A2.7): a per-change proof, not a landing row, because it rebuilds and measures guest crossings"
+      "file": "scripts/test-console-enter-frame.py",
+      "reason": "UNSURE (lean-tree sweep 14/12): nothing names it and no doc says how it runs; kept until its owner wires or deletes it - the console-stream phase 1-2 pty proof (needs wa and wa-term in a real pty)"
     },
     {
       "file": "scripts/test-deploy-alive-slow-download.sh",
@@ -151,20 +211,16 @@
       "reason": "fails standalone on its own fixture (`AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:`) - the fixture or the test needs repair before it can gate anything. Its queue assertions (one request_bound call, reserved crash holds) describe the closure before option D (Fable 30/11); a closure now records the source it needs and never requests - scripts/test-wave-need-source.lua (fast) owns that question"
     },
     {
-      "file": "scripts/test-final-answer-browser.mjs",
-      "reason": "argument driver: takes a candidate binary and a fresh evidence directory (its own usage assertion), so it is run by the release/proof procedure, not by a harness that has no binary"
-    },
-    {
-      "file": "scripts/test-gate-drain.cjs",
-      "reason": "fails standalone on its own fixture (`Error: Cannot find module 'C:\\Users\\Victor\\AppData\\Local\\Temp\\wa-gate-drain-Y52uxq\\drain-work\\scripts\\gate-lane.mjs'`) - the fixture or the test needs repair before it can gate anything"
-    },
-    {
       "file": "scripts/test-graph-repair.cjs",
       "reason": "argument driver: takes a candidate binary and a fresh evidence directory (its own usage assertion), so it is run by the release/proof procedure, not by a harness that has no binary"
     },
     {
       "file": "scripts/test-history-regressions.cjs",
       "reason": "argument driver: takes a candidate binary and a fresh evidence directory (its own usage assertion), so it is run by the release/proof procedure, not by a harness that has no binary"
+    },
+    {
+      "file": "scripts/test-install-ships-the-program.sh",
+      "reason": "release-set row: it drives the installer and asserts a scratch install ends with BOTH wa and wa-term, byte for byte, so it needs a release directory holding the pair (it SKIPs, by name, without one). It runs at a release cut, where that directory exists - declared here instead of being wired into a landing gate that has no release set to read."
     },
     {
       "file": "scripts/test-kernel-swap.sh",
@@ -179,16 +235,16 @@
       "reason": "runs an installer: only via the orchestrator's row runner - it installs a published v0.1.1 bundle from a local signed channel, starts that node's sentinel and drives its own updater; the whole point is what a real installer does on a real node home"
     },
     {
-      "file": "scripts/test-managed-network.cjs",
-      "reason": "needs a built tree (`rust/target/release/wa.exe`): it starts the node from the build output, which a landing tree does not have"
-    },
-    {
       "file": "scripts/test-mcp-command-scope.sh",
       "reason": "a branch-scoped driver: it runs only the suites a /mcp change moves, against WA_BIN or a wa on PATH, and says so in its own header; wiring it into a gate would run those suites twice"
     },
     {
       "file": "scripts/test-mcp-ui.cjs",
       "reason": "takes a path argument (its own usage assertion) for the tree or evidence it inspects"
+    },
+    {
+      "file": "scripts/test-measure-sentinel-io.ps1",
+      "reason": "UNSURE (lean-tree sweep 14/12): nothing names it and no doc says how it runs; kept until its owner wires or deletes it - a Windows sentinel I/O measurement"
     },
     {
       "file": "scripts/test-mesh.sh",
@@ -215,16 +271,40 @@
       "reason": "browser page fragment: uses `window`/`document` and runs inside the UI harness page (`scripts/test-ui.ps1`), not under node"
     },
     {
-      "file": "scripts/test-sentinel-ack.cjs",
-      "reason": "takes a path argument (its own usage assertion) for the tree or evidence it inspects"
+      "file": "scripts/test-row-runner-env.sh",
+      "reason": "needs a versions/adopt state that has already upgraded once: measured 27/11 it stops at \"the second upgrade never reached the restart: versions-adopt: adopt_already_adopted current...\", which is a state a landing gate cannot arrange for itself. Declared rather than deleted - it proves the row runner carries the runner environment through an upgrade, which no wired row does."
     },
     {
-      "file": "scripts/test-sentinel-e2e.sh",
-      "reason": "the end-to-end sentinel test: it writes a real request, lets a turn die when the node stops, and needs the node to come back - one real turn and one real restart, which no landing may perform"
+      "file": "scripts/test-sentinel-ack-controls.py",
+      "reason": "UNSURE (lean-tree sweep 14/12): nothing names it and no doc says how it runs; kept until its owner wires or deletes it - a sentinel protocol proof"
+    },
+    {
+      "file": "scripts/test-sentinel-canonical-bootstrap.py",
+      "reason": "UNSURE (lean-tree sweep 14/12): nothing names it and no doc says how it runs; kept until its owner wires or deletes it - a sentinel protocol proof"
+    },
+    {
+      "file": "scripts/test-sentinel-containment-mutant.py",
+      "reason": "UNSURE (lean-tree sweep 14/12): nothing names it and no doc says how it runs; kept until its owner wires or deletes it - a sentinel protocol proof"
+    },
+    {
+      "file": "scripts/test-sentinel-intake-gate.py",
+      "reason": "sentinel intake acceptance proof (docs/release/SENTINEL_INTAKE_ACCEPTANCE.md), run with --repo by the sentinel acceptance procedure"
+    },
+    {
+      "file": "scripts/test-sentinel-protocol-integration.py",
+      "reason": "UNSURE (lean-tree sweep 14/12): nothing names it and no doc says how it runs; kept until its owner wires or deletes it - a sentinel protocol proof"
+    },
+    {
+      "file": "scripts/test-sentinel-return-transition.py",
+      "reason": "UNSURE (lean-tree sweep 14/12): nothing names it and no doc says how it runs; kept until its owner wires or deletes it - a sentinel protocol proof"
     },
     {
       "file": "scripts/test-sentinel-return.mjs",
       "reason": "fails standalone on its own fixture (`AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:`) - the fixture or the test needs repair before it can gate anything"
+    },
+    {
+      "file": "scripts/test-sentinel-settles-update-times.sh",
+      "reason": "box-bound proof (C3, 03/12): it reads two sentinel BINARIES and a prove builds no sentinel. Declared for the C3 landing only. Its HOME (Fable 03/12): main-health, which has every built program, runs it against the tree-built sentinel plus the newest released sentinel fetched from the release (public, verified, cached), not the one installed on a box - queued in _queue/full-suite-only-rows-have-a-home.md; this entry is deleted when that lands."
     },
     {
       "file": "scripts/test-serve-turn-all-on.sh",
@@ -247,6 +327,10 @@
       "reason": "runs an installer: only via the orchestrator's row runner - it builds the binary it tests from its own checkout and then runs the two-process row, which starts a wa serve peer, a real detached child and the tree's deploy door"
     },
     {
+      "file": "scripts/test-waocr-parity.py",
+      "reason": "run by hand with its own arguments (a measurement or probe whose output is the record, documented in docs/WHATSAPP-OCR.md); no landing row runs it"
+    },
+    {
       "file": "scripts/test-wave-autoflush.cjs",
       "reason": "fails standalone on its own fixture (`AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:`) - the fixture or the test needs repair before it can gate anything"
     },
@@ -257,18 +341,48 @@
     {
       "file": "scripts/test-workspace-cwd.mjs",
       "reason": "argument driver: takes a candidate binary and a fresh evidence directory (its own usage assertion), so it is run by the release/proof procedure, not by a harness that has no binary"
+    }
+  ],
+  "retired_mentions": [
+    {
+      "file": "scripts/experiment-edit-workflow.cjs",
+      "reason": "parses or renders journals and transcripts written before the batch tools were retired (12/11): an old session still carries the name, so the reader must know it; it never offers or dispatches it"
     },
     {
-      "file": "scripts/test-install-ships-the-program.sh",
-      "reason": "release-set row: it drives the installer and asserts a scratch install ends with BOTH wa and wa-term, byte for byte, so it needs a release directory holding the pair (it SKIPs, by name, without one). It runs at a release cut, where that directory exists - declared here instead of being wired into a landing gate that has no release set to read."
+      "file": "scripts/experiment-tool-choice.cjs",
+      "reason": "UNSURE (lean-tree sweep 14/12): an October tool-choice experiment whose prompts still name read_many; kept until its owner re-runs it on the live tool set or deletes it"
     },
     {
-      "file": "scripts/test-row-runner-env.sh",
-      "reason": "needs a versions/adopt state that has already upgraded once: measured 27/11 it stops at \"the second upgrade never reached the restart: versions-adopt: adopt_already_adopted current...\", which is a state a landing gate cannot arrange for itself. Declared rather than deleted - it proves the row runner carries the runner environment through an upgrade, which no wired row does."
+      "file": "scripts/lib/token-audit.cjs",
+      "reason": "parses or renders journals and transcripts written before the batch tools were retired (12/11): an old session still carries the name, so the reader must know it; it never offers or dispatches it"
     },
     {
-      "file": "scripts/test-sentinel-settles-update-times.sh",
-      "reason": "box-bound proof (C3, 03/12): it reads two sentinel BINARIES and a prove builds no sentinel. Declared for the C3 landing only. Its HOME (Fable 03/12): main-health, which has every built program, runs it against the tree-built sentinel plus the newest released sentinel fetched from the release (public, verified, cached), not the one installed on a box - queued in _queue/full-suite-only-rows-have-a-home.md; this entry is deleted when that lands."
+      "file": "scripts/probe-coordinator-steps.js",
+      "reason": "parses or renders journals and transcripts written before the batch tools were retired (12/11): an old session still carries the name, so the reader must know it; it never offers or dispatches it"
+    },
+    {
+      "file": "scripts/probe-prompt-bytes.lua",
+      "reason": "the law 1 probe asserts the retired names are ABSENT from the envelope; it names them to look for them"
+    },
+    {
+      "file": "scripts/probe-run-counts.js",
+      "reason": "parses or renders journals and transcripts written before the batch tools were retired (12/11): an old session still carries the name, so the reader must know it; it never offers or dispatches it"
+    },
+    {
+      "file": "scripts/probe-tool-path-diff.js",
+      "reason": "parses or renders journals and transcripts written before the batch tools were retired (12/11): an old session still carries the name, so the reader must know it; it never offers or dispatches it"
+    },
+    {
+      "file": "scripts/probe-turn-topics.js",
+      "reason": "parses or renders journals and transcripts written before the batch tools were retired (12/11): an old session still carries the name, so the reader must know it; it never offers or dispatches it"
+    },
+    {
+      "file": "scripts/render-envelope-report.mjs",
+      "reason": "renders a captured envelope report from before the retirement; the capture is data"
+    },
+    {
+      "file": "ui/app.js",
+      "reason": "parses or renders journals and transcripts written before the batch tools were retired (12/11): an old session still carries the name, so the reader must know it; it never offers or dispatches it"
     }
   ]
 }

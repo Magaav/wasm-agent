@@ -2363,7 +2363,7 @@ async function commandLand(options) {
   // own fixtures name a stub command under WA_LANDING_FIXTURE=1, and nothing else may.
   if (options.checks && process.env.WA_LANDING_FIXTURE !== '1') {
     throw new QueueError(`ship_checks_fixed: a ship runs ${SHIP_CHECK} (the rows and checks its diff reaches); --checks is refused on land. `
-      + 'The full suite runs beside the train (main-health) and at release (wa release cut); preflight --checks still runs anything on a branch.', 75, 'usage');
+      + 'The full suite runs beside the train (main-health) and at release (wa factory release); preflight --checks still runs anything on a branch.', 75, 'usage');
   }
   options.ship = !options.checks;
   if (options.ship) options.checks = SHIP_CHECK;
