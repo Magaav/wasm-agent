@@ -52,7 +52,7 @@ function M.before(t)
   local env='WA_SCRIPT='..t.q(host.getenv('WA_WAVE_PROBE'))..' WA_WAVE_PROBE_CONFIG='..t.q(probe)
   if kind=='job' or kind=='old-job' then env=env..' WA_JOB_EVENT_FILE='..t.q(probe) end
   local r=json.decode(host.exec(env..' '..t.q(binary)..' --db '..t.q(host.getenv('WA_WAVE_DB')),t.root,180))
-  assert(r.code==0,json.encode(r));return json.decode(r.stdout)
+  assert(r.code==0,json.encode(r));return json.decode(assert(dofile('lua/core/exec_stdout.lua').full(r)))
  end
  local unchanged=probe_run(b.binary,'unchanged')
  check(unchanged.ok and unchanged.held,'actual running installed artifact cannot count as a new candidate')

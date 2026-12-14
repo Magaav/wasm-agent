@@ -168,7 +168,7 @@ function M.run_step(step)
   if (tonumber(wrapper.code) or 1) ~= 0 then
     return false, "run_step_exit_" .. tostring(wrapper.code), wrapper
   end
-  local result_ok, result = pcall(json.decode, wrapper.stdout or "")
+  local result_ok, result = pcall(json.decode, dofile("lua/core/exec_stdout.lua").full(wrapper) or "")
   -- The refusal carries the contract, not only its name. This message is read by a model that has just
   -- printed a human-readable line and is about to guess again; a bare code costs it the round trip twice.
   if not result_ok or type(result) ~= "table" then

@@ -55,7 +55,7 @@ Status words: OPEN, DONE (landed, commit named), PARTIAL. "Done" means on main (
 
 | # | symptom | deterministic fix | proven by |
 |---|---|---|---|
-| 25 | host.exec clipped stdout at ~24.7 KB and callers parsed the clip ("not JSON") | DONE in land.lua/bash_changes.lua (1bb3cf928); generalise: one `full_stdout` helper, a lint refuses parsing `.stdout` of a document without it | lint row |
+| 25 | host.exec clipped stdout at ~24.7 KB and callers parsed the clip ("not JSON") | DONE in land.lua/bash_changes.lua (1bb3cf928); generalised (commit "factory-boring 25"): `lua/core/exec_stdout.lua` `full` is the one owner (land, bash_changes, spells, update, workspaces and three rows use it) | DONE: `scripts/test-full-stdout-lint.lua` |
 | 26 | hints say `wait("op-...")` but code mode has no `tools.wait` | every backgrounded hint names `tools.operation({action:"await", id})` | row |
 | 27 | `bash` rejects `timeout_ms` (takes `timeout_seconds`); code-mode `setTimeout` returns without sleeping | one argument name across tools; `setTimeout` sleeps or refuses by name | rows |
 | 28 | a script that starts a subagent may make no other effect (`codemode_after_last`) | document it where code mode is introduced, or allow independent calls | row |

@@ -129,7 +129,7 @@ local function wave_admission(root,phase)
   if not envelope_ok or type(envelope)~='table' then return false,'wave entrypoint unreadable' end
   -- The entrypoint encodes a refusal as JSON with an actionable reason even when it exits
   -- non-zero, so decode its verdict rather than collapsing it into 'unavailable'.
-  local decoded_ok,decoded=pcall(json.decode,envelope.stdout or '{}')
+  local decoded_ok,decoded=pcall(json.decode,dofile('lua/core/exec_stdout.lua').full(envelope) or '')
   if not decoded_ok or type(decoded)~='table' then return false,'wave entrypoint wrote no verdict: '..tostring(envelope.stderr or ''):sub(1,200) end
   return decoded.ok==true,decoded.reason or decoded.mode or ('wave admission refused (exit '..tostring(envelope.code)..')')
 end
