@@ -200,9 +200,29 @@ function sessionOfOperation(file) {
 /// a door's script is the door's, and the proof it started had no owner. Every supervisor above is asked, nearest
 /// first; one whose operation names no session is a door's and is looked through, as the guard looks through the
 /// door itself. A tie between two sessions is still nobody's to break.
+// THE LINEAGE IS THE AUTHORITY; THE EXPORTED ID ONLY FILLS ITS GAP (14/12 review of item 10). Any process may set an
+// environment variable, so trusting WA_OPERATION_SESSION first would let a worker name its top-level parent's session
+// and land as that parent - the very thing the lane refuses a worker. So: the lineage answers when it can, and an
+// exported id that disagrees with it is refused; when the lineage cannot answer, the exported id is used only by a
+// caller that is not spawned work (WASM_AGENT_PROVENANCE=child is never believed about its own session).
 export function callerSession(opts = {}) {
-  const exported = String((opts.env || process.env).WA_OPERATION_SESSION || '').trim();
-  if (exported) return {session: exported, operation: null, why: null};
+  const env = opts.env || process.env;
+  const exported = String(env.WA_OPERATION_SESSION || '').trim();
+  const found = sessionFromLineage(opts);
+  if (!exported) return found;
+  if (found.session) {
+    if (found.session === exported) return found;
+    return {session: null, operation: null,
+      why: `WA_OPERATION_SESSION names ${exported} but the process lineage says ${found.session}: refused`};
+  }
+  if (String(env.WASM_AGENT_PROVENANCE || '') === 'child') {
+    return {session: null, operation: null,
+      why: `a subagent task's WA_OPERATION_SESSION is not believed (${found.why})`};
+  }
+  return {session: exported, operation: null, why: null};
+}
+
+function sessionFromLineage(opts = {}) {
   const home = opts.home || os.homedir();
   const above = (opts.lineage || lineage)();
   const read = opts.sessionOf || sessionOfOperation;
