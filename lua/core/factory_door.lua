@@ -110,6 +110,16 @@ end
 
 local function fetch(F, repo) sh(F, "timeout 20 git -C " .. q(repo) .. " fetch -q origin") end
 
+-- WHAT HEALTH SAID ABOUT <sha> (factory-boring item 4, law 17): the record the factory reads (F.health_record, its
+-- seam), judged by the ONE function `wa factory status` judges it with (lua/core/land.lua M.health_judgement).
+-- -> "green" | "red" | "not judged" | nil (the record is about another commit), and the record itself.
+local function health_of(F, sha)
+  local record = F.health_record and F.health_record() or nil
+  local ok, land = pcall(dofile, "lua/core/land.lua")
+  if not ok or type(land) ~= "table" or not land.health_judgement then return nil, record or {} end
+  return land.health_judgement(record, sha), record or {}
+end
+
 local function main_tip(F, repo)
   local code, sha = sh(F, "git -C " .. q(repo) .. " rev-parse origin/main")
   return code == 0 and sha:match("^%x+$") and sha or nil
@@ -397,8 +407,8 @@ function M.release(F, opts)
   end
 
   -- No release and no cut: has health judged this commit? (scripts/main-health.sh writes the one record.)
-  local record = (F.health_record and F.health_record()) or decode(F.read(F.health_record_path())) or {}
-  if record.sha == sha and record.verdict == "green" then
+  local judged, record = health_of(F, sha)
+  if judged == "green" then
     facts[#facts + 1] = "factory health judged " .. short(sha) .. " green at " .. tostring(record.at)
     -- PEERS ARE NOT PART OF THIS NODE'S RELEASE (factory-steps-1-3 item A, measured 08/12): the last three cuts each
     -- published and then exited 1 on the openclaw peer deploy, so a release that had shipped read as failed. The
@@ -415,8 +425,8 @@ function M.release(F, opts)
     facts[#facts + 1] = "peers are not deployed by this release (--no-deploy): each takes it when it is updated"
     return answer(door, "cut started", facts, again, "a cut published in 7-13 min (07/12); this only reads")
   end
-  if record.sha == sha then
-    facts[#facts + 1] = "factory health judged " .. short(sha) .. " " .. tostring(record.verdict) .. " at " .. tostring(record.at)
+  if judged == "red" then
+    facts[#facts + 1] = "factory health judged " .. short(sha) .. " red at " .. tostring(record.at)
     for index, row in ipairs(type(record.failed) == "table" and record.failed or {}) do
       if index > 8 then break end
       facts[#facts + 1] = "red: " .. (type(row) == "table" and tostring(row.name or json.encode(row)) or tostring(row)):sub(1, 200)
@@ -424,7 +434,8 @@ function M.release(F, opts)
     facts[#facts + 1] = "log: " .. tostring(record.log)
     return answer(door, "main is red", facts, "wa factory status", "a red main is not released: the health lane names what it reverted and what is left", 1)
   end
-  facts[#facts + 1] = "factory health has not judged " .. short(sha) .. " yet" .. (record.sha and (" (its newest verdict is for " .. short(record.sha) .. ")") or "")
+  facts[#facts + 1] = judged == "not judged" and ("factory health measured " .. short(sha) .. " and judged nothing: " .. tostring(record.reason or "no reason recorded"):sub(1, 200))
+    or ("factory health has not judged " .. short(sha) .. " yet" .. (record.sha and (" (its newest verdict is for " .. short(record.sha) .. ")") or ""))
   local group = tostring(F.read(repo .. "/.git/wa-factory/health.pid") or ""):match("%d+")
   if group and sh(F, "kill -0 -- -" .. group .. " 2>/dev/null") == 0 then
     facts[#facts + 1] = "a health run is alive (process group " .. group .. ")"
@@ -683,6 +694,12 @@ function M.next(F)
     return answer("next", "a release waits to be installed", facts, "wa factory deploy")
   end
   facts[#facts + 1] = "no release installs " .. short(sha) .. " by download yet"
+  -- A RED MAIN IS RED HERE TOO (factory-boring item 4): the same judgement `wa factory release` refuses by.
+  local judged, record = health_of(F, sha)
+  if judged == "red" then
+    facts[#facts + 1] = "factory health judged " .. short(sha) .. " red at " .. tostring(record.at)
+    return answer("next", "main is red", facts, "wa factory status", "a red main is not released: the health lane names what it reverted and what is left")
+  end
   return answer("next", "main is not released", facts, "wa factory release")
 end
 

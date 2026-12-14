@@ -58,7 +58,6 @@ local function world(rules, files)
     data_dir = function() return "/data" end,
     read = function(path) return files[path] end,
     list = function(dir) return files["ls:" .. dir] or {} end,
-    health_record_path = function() return "/health.json" end,
     -- THE VERDICT IS THE RECORD'S (lua/core/health_record.lua): the factory's seam, replaced here by the fixture's
     -- /health.json, so the door never reads a file of its own.
     health_record = function()
