@@ -162,7 +162,7 @@ wa_fast_core_rows() {
 # saying less than a full run.
 wa_fast_core_checks() {
   printf '%s\n' prompt-docs instructions features-registry fast-binary scratch-home \
-    fast-result cli-help orphan-tests fast-pin
+    fast-result cli-help orphan-tests fast-pin module-map
 }
 
 # -> every check scripts/fast.sh runs against the binary itself (its line starts `WA_BIN="$bin"`), one per line. READ

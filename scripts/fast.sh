@@ -2337,6 +2337,10 @@ check worker-gate bash scripts/test-worker-gate.sh
 # not invalidate the signature - the 13/11 failure that needed a hand-frozen build (the lua-tree record is
 # covered by the same row).
 check fast-rows bash scripts/test-fast-rows.sh
+# THE MODULE MAP STAYS A PARTITION (14/12): every tracked path in exactly one module, every kind one the check knows.
+# It ran only in the nightly gate (scripts/test.sh), and main drifted to 19 unassigned paths and an unknown kind
+# between 11/12 and 14/12 - each one a path that silently made every proof a whole-suite run. Seconds; a core check.
+check module-map node scripts/test-module-map.mjs
 # THE STOP AT THE FIRST RED (plan step 5): the switch's three helpers, read out of this file, plus the wiring that puts
 # them in run_lua's path and arms them only at the prove door. It does not run a batch - that needs a binary.
 check fast-stop-first bash scripts/test-fast-stop-first.sh
