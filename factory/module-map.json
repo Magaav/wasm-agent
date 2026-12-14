@@ -7345,6 +7345,17 @@
       "note": "run by the fast.sh check mission-clean-ends-sessions: changing it re-runs only that check"
     },
     {
+      "id": "row-mission-queue-done-sh",
+      "kind": "test",
+      "paths": [
+        "scripts/test-mission-queue-done.sh"
+      ],
+      "checks": [
+        "mission-queue-done"
+      ],
+      "note": "run by the fast.sh check mission-queue-done: changing it re-runs only that check"
+    },
+    {
       "id": "row-mission-sh",
       "kind": "test",
       "paths": [

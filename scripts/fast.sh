@@ -1800,6 +1800,8 @@ check deploy-finds-release bash scripts/test-deploy-finds-release-without-cargo.
 # tree, must have a fresh ledger's columns and must dispatch a wake. RED on main: self_wakes missing run_id.
 WA_BIN="$bin" check ledger-upgrade bash scripts/test-ledger-upgrade.sh
 check mission-clean-ends-sessions bash scripts/test-mission-clean-ends-sessions.sh
+# "DONE" MEANS ON MAIN (law 21b, factory-boring item 1): a queue row that reads done names commits on main.
+check mission-queue-done bash scripts/test-mission-queue-done.sh
 WA_BIN="$bin" check deploy-bound bash scripts/test-deploy-bound.sh
 # A REAL SCRATCH NODE RELEASES A PAUSE THAT NEVER HAPPENED (r8c 1): its own HOME, port and ledger; a live
 # marker mid-turn pauses the turn; the marker then goes with nothing installed and the node's own tick runs
