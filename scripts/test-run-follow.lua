@@ -15,6 +15,8 @@
 --   9. a row another process wrote between two of the run's checkpoints is drawn, once, before the cursor moves past it
 --      (finding 2), and the run's own rows are not drawn a second time;
 --  10. the finished line says `? unknown` for an unknown end, and no check mark.
+--  11. a followed run closes its answer as a run of the console does (follow_ended): the held last line is written,
+--      once; a reply that never streamed is drawn; a run that ended with no reply keeps what streamed.
 if not host then error("this test runs under the node (WA_SCRIPT), not plain Lua") end
 local why_home = dofile("scripts/lib/scratch-home.lua").guard("test-run-follow.lua")
 if why_home then print("REFUSED " .. why_home); os.exit(2) end
@@ -190,5 +192,34 @@ eq(#vu.drawn, 0, "a user line this view already drew (its own Enter, its own che
 local line = cli_view.methods.run_numbers({ turn = { rounds = 1 }, totals = {}, context = 0 }, nil, "0:01",
   { ok = false, state = "unknown", at = 0 })
 eq(line:find("? unknown", 1, true) ~= nil, true, "an unknown end says so: " .. line)
+
+-- 11. THE ANSWER OF A FOLLOWED RUN IS CLOSED AS A RUN OF THE CONSOLE CLOSES IT (mission console-follow-answer). The
+-- deltas go through `flow("say")`, which writes a line when its newline arrives; the answer's last line has none and
+-- waited in `say_buf`, and the follower's end hook drew only the finished line - so it was never written (measured
+-- 14/12: 650 bytes held, 0 written). `follow_ended` writes what is held, once, with the run's reply when it came.
+local function closing_view()
+  local out = {}
+  local view = cli_view.new({ out = function(text) out[#out + 1] = text end, live = false, limit = 100, session_id = "s11" })
+  view:run_started()
+  return view, function() return table.concat(out) end
+end
+local function times(text, needle) local n = 0; for _ in text:gmatch(needle) do n = n + 1 end; return n end
+local streamed, text_of = closing_view()
+for _, piece in ipairs({ "the first line\n", "the last ", "line has no newline" }) do
+  streamed:event({ type = "delta", text = piece })
+end
+eq(times(text_of(), "the first line"), 1, "a complete line is drawn while the run streams")
+eq(times(text_of(), "line has no newline"), 0, "the last line is held until the answer ends (as on a run of the console)")
+streamed:event({ type = "reply", text = "the first line\nthe last line has no newline" })
+streamed:follow_ended("completed", "the first line\nthe last line has no newline")
+eq(times(text_of(), "line has no newline"), 1, "at the run's end the held last line is written, once")
+eq(times(text_of(), "the first line"), 1, "and the streamed answer is not drawn a second time from the reply")
+local quiet, quiet_text = closing_view()
+quiet:follow_ended("completed", "a reply that never streamed")
+eq(times(quiet_text(), "a reply that never streamed"), 1, "a reply with no deltas (a provider that does not stream) is drawn")
+local cut, cut_text = closing_view()
+cut:event({ type = "delta", text = "what streamed before the node went away" })
+cut:follow_ended("unknown", nil)
+eq(times(cut_text(), "what streamed before the node went away"), 1, "a run that ended with no reply keeps what streamed")
 
 print("PASS test-run-follow (" .. checks .. " checks)")
