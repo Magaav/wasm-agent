@@ -85,8 +85,7 @@ impl Process {
         command
             .args(&spec.args)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0);
+            .stderr(Stdio::piped());
         // `stdin` is the caller's text or, as before this field existed, the null device.
         command.stdin(match spec.stdin.as_deref() {
             Some(text) => Stdio::from(stdin_file(text)?),
@@ -114,13 +113,20 @@ impl Process {
         // priority, so a foreground build runs as fast as the node can run it. Best effort on purpose:
         // an environment that refuses the call leaves the command at the node's own priority.
         let nice = if spec.background { operation_nice() } else { 0 };
-        if nice > 0 {
-            unsafe {
-                command.pre_exec(move || {
-                    libc::setpriority(libc::PRIO_PROCESS, 0, nice);
-                    Ok(())
-                });
-            }
+        // NO CONTROLLING TERMINAL (14/12, `!sudo` froze the TUI). The command leads a session of its own:
+        // a new process group as before (`process_group(0)`, which a stop signals as a whole), and no tty.
+        // With the chat's tty still the command's, `sudo`, `ssh` or a git credential prompt opened
+        // /dev/tty from a background process group, was stopped by SIGTTOU/SIGTTIN (state T), and the
+        // call waited for a process that could never go on until the exec timeout. Without a tty the same
+        // prompt fails at once with its own words ("sudo: a terminal is required ..."). A command that
+        // needs the reader's terminal is run by the CLI's `!` mode, which hands the terminal over
+        // (`host.terminal_run`). setsid() cannot fail here: a freshly forked child leads no group yet.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::setsid() < 0 { return Err(io::Error::last_os_error()); }
+                if nice > 0 { libc::setpriority(libc::PRIO_PROCESS, 0, nice); }
+                Ok(())
+            });
         }
         let mut child = command.spawn()?;
         let stdout = child.stdout.take();

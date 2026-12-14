@@ -237,6 +237,10 @@ fn serving_cmdline() -> String {
 
 /// Remove the denied names from a child's inherited environment. Called by both platform spawns before
 /// `spec.env` is applied, so a granted name can still be handed over explicitly.
+/// The same scrub for a command this crate does not spawn: the CLI's `!` mode runs the reader's command in the
+/// foreground of the terminal (`host.terminal_run`), and the node's secrets stay out of it all the same.
+pub fn scrub_env(command: &mut std::process::Command) { scrub_inherited_env(command) }
+
 #[allow(dead_code)]
 /// The variable a session's operation carries its session id in (factory-boring item 10). Read by
 /// `scripts/lib/lane-guard.mjs` callerSession and `lua/core/factory_door.lua`; not a lane marker
