@@ -3,6 +3,7 @@
 #
 #   bash scripts/fast.sh [--jobs N] [--all-rust] [--docker] [--binary]
 #   WA_FAST_ROWS=<file> bash scripts/fast.sh   # only the Lua rows a planned round's changes touch
+#   WA_FAST_ROWS=<check name> bash scripts/fast.sh   # that check alone (names or a file; rows and checks mix)
 #                                              # (scripts/lib/fast-rows.sh; the always-on core rows and,
 #                                              # of the checks, the named core and every check the diff
 #                                              # reaches, an unknown row refuses)
@@ -749,7 +750,23 @@ wa_fast_row_candidates > "$work/lua.list"
 # narrowable at all. The count and the reason are printed, so a narrowed run never reads like a full one.
 if [ -n "${WA_FAST_ROWS:-}" ]; then
   lua_before=$(wc -l < "$work/lua.list")
-  request="$WA_FAST_ROWS"
+  # A CHECK NAME IN THE REQUEST RUNS THAT CHECK (factory-boring item 15): the request is split into Lua rows and
+  # checks (scripts/lib/fast-rows.sh, wa_fast_request_split). Checks and no row is a question about those checks
+  # ALONE - no Lua row, no rust crate, no other check - which is what health's row_at spells by hand.
+  wa_fast_request_split "$WA_FAST_ROWS" "$ROOT/scripts/fast.sh" "$work/request.rows" "$work/request.checks" \
+    || { echo "fast: WA_FAST_ROWS=$WA_FAST_ROWS could not be read; nothing ran" >&2; exit 2; }
+  if [ -s "$work/request.checks" ]; then
+    [ -n "${WA_FAST_CHECKS:-}" ] && [ -f "$WA_FAST_CHECKS" ] && cat "$WA_FAST_CHECKS" >> "$work/request.checks"
+    export WA_FAST_CHECKS="$work/request.checks"
+    if ! grep -qvx none "$work/request.rows"; then
+      echo none > "$work/request.rows"
+      export WA_FAST_ALONE=1; fast_checks_alone=1
+      echo "fast: check(s) alone, named by WA_FAST_ROWS: $(tr '\n' ' ' < "$work/request.checks")- no Lua row, no rust crate and no other check runs"
+    else
+      echo "fast: WA_FAST_ROWS names check(s) beside its rows: $(tr '\n' ' ' < "$work/request.checks")- only those checks run"
+    fi
+  fi
+  request="$work/request.rows"
   # THE BRANCH'S OWN CHANGE DECIDES WHAT A NARROWED RUN MAY NOT OMIT. The request above is a FLOOR, not the
   # authority: `scripts/required-rows.sh` reads the changed paths (the merge base with main, committed and
   # uncommitted) and answers with the rows that exercise or render them (scripts/lib/fast-rows.sh, the map).
@@ -1095,6 +1112,9 @@ probe_status=$(awk -F'\t' -v f="$probe_row" '$3==f{print $1}' "$work/lua.tsv" 2>
 if [ "${probe_status:-missing}" = "0" ] && ! grep -q '^fast row environment ok' "$work/logs/$(basename "$probe_row").out" 2>/dev/null; then
   fails=$((fails + 1))
   echo "FAIL fast-row-environment (exit 1): the probe row passed without confirming the table it was given: $(last_line_of "$work/logs/$(basename "$probe_row").out")"
+elif [ -z "${probe_status:-}" ] && [ "${fast_checks_alone:-0}" = 1 ]; then
+  # A request for named checks alone runs no Lua row, so there is no row whose variables the probe could vouch for.
+  :
 elif [ -z "${probe_status:-}" ]; then
   fails=$((fails + 1))
   echo "FAIL fast-row-environment (exit 1): $probe_row never ran, so nothing checked that this runner's variables reach its rows"
@@ -1116,6 +1136,9 @@ fi
 if [ "${WA_FAST_IN_DOCKER:-}" = 1 ]; then
   echo "fast: rust SKIPPED (inside the sandbox image: no toolchain; run on a node with cargo)"; skipped=$((skipped + 1))
   record_row skip rust 'rust (all crates)' 0 0 0 'inside the sandbox image: no toolchain; run on a node with cargo'
+elif [ "${fast_checks_alone:-0}" = 1 ]; then
+  # Not a skip: the request asked about named checks alone, so no crate was asked about (counted nowhere).
+  echo "fast: rust NOT RUN: WA_FAST_ROWS names check(s) alone"
 elif ! command -v cargo >/dev/null 2>&1; then
   echo "fast: rust SKIPPED (cargo not on PATH)"; skipped=$((skipped + 1))
   record_row skip rust 'rust (all crates)' 0 0 0 'cargo is not on PATH'
