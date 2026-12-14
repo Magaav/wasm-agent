@@ -7653,6 +7653,17 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
+      "id": "row-nodes-relay-detach",
+      "kind": "test",
+      "paths": [
+        "scripts/test-nodes-relay-detach.lua"
+      ],
+      "checks": [
+        "scripts/test-nodes-relay-detach.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
       "id": "row-nodes-capabilities",
       "kind": "test",
       "paths": [

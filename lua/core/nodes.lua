@@ -325,6 +325,51 @@ function M.invalidate()
   operator_cache = {}
 end
 
+-- THE RELAY'S LAST DETACH, WHEN PEERS ARE MISSING (docs/missions/factory-boring.md item 38). Measured 13/12: every
+-- peer vanished from `wa nodes` with no reason, and the cause - the relay poll failing on DNS (EAI_AGAIN) - was
+-- only in the wa-serve journal. The serve's relay client (rust/wa-rendezvous/src/relay_client.rs, record_link)
+-- writes each attach/detach beside the node key; this is its one reader. The file sits where the key sits:
+-- the directory of WASM_AGENT_NODE_KEY when set, else <HOME>/.wasm-agent (rust/wa-rendezvous/src/node.rs).
+function M.relay_link_path()
+  local key = host.getenv("WASM_AGENT_NODE_KEY")
+  if key and key ~= "" then return (key:match("^(.*)[/\\][^/\\]*$") or ".") .. "/relay-link.json" end
+  return (host.getenv("HOME") or ".") .. "/.wasm-agent/relay-link.json"
+end
+
+function M.relay_link()
+  local ok, text = pcall(host.read_file, M.relay_link_path())
+  if not ok or type(text) ~= "string" or text == "" then return nil end
+  local decoded_ok, record = pcall(json.decode, text)
+  if not decoded_ok or type(record) ~= "table" then return nil end
+  return record
+end
+
+-- <the list M.list drew> -> nil when every peer is online and the roster was read, else what is missing and the
+-- relay's own word about it: its state now, since when, why, and the last detach (kept across a re-attach).
+function M.relay_note(list)
+  local peers, offline = 0, {}
+  for _, node in ipairs(list or {}) do
+    if not node.local_node then
+      peers = peers + 1
+      if node.online == false then offline[#offline + 1] = tostring(node.name or node.node_id or "?") end
+    end
+  end
+  local roster_failed = M.roster_last_read ~= nil and M.roster_last_read.ok == false
+  if peers > 0 and #offline == 0 and not roster_failed then return nil end
+  local missing = (#offline > 0 and (#offline .. " peer(s) offline: " .. table.concat(offline, ", ")))
+    or (roster_failed and "the roster could not be read") or "no peer is listed"
+  local link = M.relay_link()
+  if not link then
+    return { missing = missing, state = "unknown",
+      note = "no relay link record at " .. M.relay_link_path() .. ": this node's serve has recorded no relay attach or detach (no relay client, or a build before 14/12) - read the wa-serve journal for '[relay] detach'" }
+  end
+  local note = { missing = missing, state = link.state, since = link.at, reason = link.reason }
+  if type(link.last_detach) == "table" and link.last_detach.reason then
+    note.last_detach_at, note.last_detach_reason = link.last_detach.at, link.last_detach.reason
+  end
+  return note
+end
+
 -- Probe peers AT ONCE, through one supervised child process each, and answer { <node_id> = {capabilities, reason} }.
 --
 -- WHY PROCESSES: host.http is one blocking call, so a loop over peers is a sum of their timeouts. The only

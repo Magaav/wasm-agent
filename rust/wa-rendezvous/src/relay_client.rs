@@ -60,6 +60,37 @@ fn now_ms() -> u64 {
 
 fn at() -> String { crate::node::iso8601(now_ms()) }
 
+/// THE LAST DETACH, WHERE `wa nodes` CAN READ IT (docs/missions/factory-boring.md item 38). Measured 13/12: every
+/// peer vanished from `wa nodes` with no reason, and the cause - the relay poll failing on DNS (EAI_AGAIN) - was
+/// only in the wa-serve journal. So each attach/detach this client logs is also written, as one small JSON
+/// record, beside the node key: the state, when, why, and the last detach (kept across a re-attach, so a list
+/// drawn after the link came back can still say what took it down). Written to a temporary file and renamed, so
+/// a reader never sees half a record; a write that fails changes nothing (the journal line is still printed).
+pub(crate) fn record_link(path: &std::path::Path, state: &str, reason: &str, at: &str) {
+    let previous: Value = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(Value::Null);
+    let last_detach = if state == "detached" {
+        json!({"at": at, "reason": reason})
+    } else {
+        previous.get("last_detach").cloned().unwrap_or(Value::Null)
+    };
+    let record = json!({"schema": 1, "state": state, "at": at, "reason": reason, "last_detach": last_detach});
+    let temporary = path.with_extension("json.tmp");
+    if std::fs::write(&temporary, record.to_string()).is_ok() {
+        let _ = std::fs::rename(&temporary, path);
+    }
+}
+
+/// One attach/detach: the journal line and the record, from the same words.
+fn link(node_id: &str, state: &str, reason: &str) {
+    let when = at();
+    let verb = if state == "attached" { "attach" } else { "detach" };
+    eprintln!("[relay] {verb} node={node_id} at={when} reason={reason}");
+    record_link(&crate::node::relay_link_path(), state, reason, &when);
+}
+
 /// Drain the requests the relay handed us (called from the main serve loop).
 pub fn take_jobs() -> Vec<RelayJob> {
     match INBOX.lock() {
@@ -258,7 +289,7 @@ pub fn spawn(relay_url: String) {
         loop {
             if !crate::node::network_active() {
                 if polling.swap(false, Ordering::SeqCst) {
-                    eprintln!("[relay] detach node={} at={} reason=network inactive", identity.node_id, at());
+                    link(&identity.node_id, "detached", "network inactive");
                 }
                 std::thread::sleep(Duration::from_secs(2));
                 continue;
@@ -272,7 +303,7 @@ pub fn spawn(relay_url: String) {
                 Ok(agent) => agent,
                 Err(error) => {
                     if polling.swap(false, Ordering::SeqCst) {
-                        eprintln!("[relay] detach node={node_id} at={} reason={error}", at());
+                        link(&node_id, "detached", &error.to_string());
                     }
                     std::thread::sleep(Duration::from_secs(3));
                     continue;
@@ -291,21 +322,21 @@ pub fn spawn(relay_url: String) {
                 }
                 Ok(response) => {
                     if polling.swap(false, Ordering::SeqCst) {
-                        eprintln!("[relay] detach node={node_id} at={} reason=poll answer {}", at(), response.status().as_u16());
+                        link(&node_id, "detached", &format!("poll answer {}", response.status().as_u16()));
                     }
                     std::thread::sleep(Duration::from_secs(3));
                     continue;
                 }
                 Err(error) => {
                     if polling.swap(false, Ordering::SeqCst) {
-                        eprintln!("[relay] detach node={node_id} at={} reason=poll failed: {error}", at());
+                        link(&node_id, "detached", &format!("poll failed: {error}"));
                     }
                     std::thread::sleep(Duration::from_secs(3));
                     continue;
                 }
             };
             if !polling.swap(true, Ordering::SeqCst) {
-                eprintln!("[relay] attach node={node_id} at={} reason=relay poll answered", at());
+                link(&node_id, "attached", "relay poll answered");
             }
             let parsed: Value = match serde_json::from_str(&body) {
                 Ok(value) => value,
@@ -341,6 +372,30 @@ mod tests {
             record.answers.lock().unwrap().push((id.to_string(), status, body.to_string()));
             Ok(())
         })
+    }
+
+    /// The record `wa nodes` reads: a detach names its reason, and a re-attach keeps the last detach so a list
+    /// drawn after the link came back still says what took it down.
+    #[test]
+    fn link_record_keeps_the_last_detach_across_an_attach() {
+        let dir = std::env::temp_dir().join(format!("wa-relay-link-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("relay-link.json");
+        let read = |path: &std::path::Path| -> Value { serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap() };
+        record_link(&path, "attached", "relay poll answered", "2026-12-13T10:00:00Z");
+        assert_eq!(read(&path)["last_detach"], Value::Null, "no detach yet");
+        let dns = "poll failed: io: failed to lookup address information: Temporary failure in name resolution";
+        record_link(&path, "detached", dns, "2026-12-13T10:05:00Z");
+        let detached = read(&path);
+        assert_eq!(detached["state"], "detached");
+        assert_eq!(detached["reason"], dns);
+        assert_eq!(detached["last_detach"]["at"], "2026-12-13T10:05:00Z");
+        record_link(&path, "attached", "relay poll answered", "2026-12-13T10:09:00Z");
+        let back = read(&path);
+        assert_eq!(back["state"], "attached");
+        assert_eq!(back["last_detach"]["reason"], dns, "the re-attach keeps what took the link down");
+        assert!(!path.with_extension("json.tmp").exists(), "the temporary file is renamed, never left");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn request(id: &str, budget_ms: u64) -> Value {
