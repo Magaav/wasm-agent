@@ -406,6 +406,15 @@ fn main() {
             std::process::exit(code);
         }
     }
+    // `wa ssh <node> [-- <cmd>]` (docs/VAULT.md "Fleet SSH recovery"): the deterministic way into a node
+    // whose wa is down. Dispatched here for the same reason as `wa vault`: it must not need this node's
+    // database, interpreter or mesh - only the vault, the roster (`wa nodes --json`) and ssh.
+    if args.first().is_some_and(|arg| arg == "ssh") {
+        if let Some(code) = wa_capabilities::vault_cli::run_ssh(&args) {
+            host::restore_input();
+            std::process::exit(code);
+        }
+    }
     // `wa release verify --sums <dir> [--key <file>]`: is this release signed by a key this node trusts?
     // It answers before the database, the interpreter and the network are touched, because the callers are
     // the deploy paths that are about to install the bytes it is about (scripts/lib/release-signing.sh,
