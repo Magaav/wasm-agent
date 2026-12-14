@@ -157,6 +157,7 @@ local DIRECT_ONLY={
  session_debug='it sets this session\'s recording mode: changing what is recorded mid-script makes the script its own unrecorded effect',
  session_fixture='it exports this session as a fixture while the script is still writing that session',
  wave_autoflush='it installs a durable wave-end obligation for the coordinator; installation is a direct receipted action',
+ -- In a script it files ONE operator request instead of refusing (item 29: lua/core/approve.lua REQUESTABLE).
  node_update='it updates and restarts a node: a deployment, not a script step',
  -- `mcp_whatsapp_send` is NOT here (11/12): it is one callable tool with two shapes, and both belong
  -- inside a script - the send form is an effect the dispatcher runs one at a time (operator decision,
@@ -792,6 +793,8 @@ local function call_params(call)
  local ok,params=pcall(json.decode,normalize_args(call.args) or '{}')
  return ok and type(params)=='table' and params or {}
 end
+local approve_module
+local function approve_lib() approve_module=approve_module or dofile('lua/core/approve.lua'); return approve_module end
 local function settle_call(s,call)
  local value,success,admitted,pending_now
  local ctx=s.ctx
@@ -805,6 +808,12 @@ local function settle_call(s,call)
  end
  if call.global then
   value,success=host_global(call.name,call.params,s.calls,s.selected,s.lookup,ctx,s.journal,s.popts)
+ elseif call.refused and approve_lib().REQUESTABLE[call.name] then
+  -- Item 29 (operator 14/12): a requestable direct-call-only tool runs nothing here; the script's call files
+  -- ONE operator request (lua/core/approve.lua owns the queue, the decision and the wake) and gets its id.
+  local parsed_ok,params=pcall(json.decode,normalize_args(call.args) or '{}')
+  value=approve_lib().file_request(ctx,s.role,call.name,parsed_ok and type(params)=='table' and params or {})
+  success=value.error==nil
  elseif call.refused then
   value,success=call.refused,false
  else
