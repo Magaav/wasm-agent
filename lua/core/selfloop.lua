@@ -1309,9 +1309,27 @@ function M.notes_read(args, ctx)
     updated_at = row and tonumber(row.updated_at) or nil, empty = text == "" }
 end
 
+-- factory-boring item 30 (measured 13-14/12): a script read `notes_read().content` (the field is `text`), got
+-- nothing, and wrote that nothing back - the whole document was replaced by an empty body. Replacing
+-- non-empty notes with an empty (or whitespace-only) body is refused here, before either path (the selfloop
+-- component or the native one) can store it; the previous document is untouched and the refusal names the
+-- field to read. Starting empty is still fine, and so is replacing notes with any real text.
+local function empty_overwrite(args, ctx)
+  if type(args.text) ~= "string" or args.text:match("%S") then return nil end
+  local current = M.notes_read({ owner = args.owner, session_id = args.session_id, now = args.now }, ctx)
+  local text = type(current) == "table" and type(current.text) == "string" and current.text or ""
+  if text == "" then return nil end
+  return { error = "notes_empty_overwrite_refused", effect = "none", current_bytes = #text,
+    message = "notes_write was given an empty body and these notes hold " .. #text .. " bytes; nothing was replaced.",
+    fix = "notes_read answers the document in `text` (not `content`): write the new document there. "
+      .. "To close the notes, write a one-line body that says so." }
+end
+
 function M.notes_write(args, ctx)
   M.setup()
   args = args or {}
+  local refused = empty_overwrite(args, ctx)
+  if refused then return refused end
   if type(args.text) == "string" then
     local seam_answer = routed("notes_write", {
       owner = tostring((ctx or {}).user_id or args.owner or "master"),

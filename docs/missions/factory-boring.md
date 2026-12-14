@@ -60,7 +60,7 @@ Status words: OPEN, DONE (landed, commit named), PARTIAL. "Done" means on main (
 | 27 | `bash` rejects `timeout_ms` (takes `timeout_seconds`); code-mode `setTimeout` returns without sleeping | one argument name across tools; `setTimeout` sleeps or refuses by name | rows |
 | 28 | a script that starts a subagent may make no other effect (`codemode_after_last`) | document it where code mode is introduced, or allow independent calls | row |
 | 29 | `node_update` is direct-call only; a code-mode session has no direct channel | give code-mode sessions a supported request path for direct calls (with the operator gate) | row |
-| 30 | `notes_read` returns `text`; reading `content` and writing back wiped the notes | `notes_write` refuses to replace non-empty notes with an empty body | row |
+| 30 | `notes_read` returns `text`; reading `content` and writing back wiped the notes | `notes_write` refuses to replace non-empty notes with an empty body | DONE (commit "factory-boring 30"): `scripts/test-notes-empty-overwrite.lua` |
 | 31 | settled timer calls (`sleep`) wake the session; the re-arm prompt names `wake_cancel` but only `wa session end` stops a finished loop; a session waiting on the operator is forced to poll | no wake for a call nobody waits on; the re-arm prompt names `wa session end`; a session can mark itself "waiting on operator" | rows |
 | 32 | path guard refuses deleting scratch in the session's own worktree (4 children on 13-14/12) | a session may delete untracked paths inside its own allocated worktree | row |
 
