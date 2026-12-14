@@ -56,6 +56,7 @@ lock=${WA_SUITE_LOCK:-$missions/.suite.lock}
 nice_level=${WA_MAIN_HEALTH_NICE:-19}
 keep=0
 line_mode=0 behind_max=2 age_max=3600
+judged_line='' judged_verdict='' judged_blocking=''
 while [ $# -gt 0 ]; do
   case $1 in
     --repo) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --repo needs a directory" >&2; exit 2; }; repo=$2; shift 2 ;;
@@ -66,11 +67,38 @@ while [ $# -gt 0 ]; do
     --behind) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --behind needs a number" >&2; exit 2; }; behind_max=$2; shift 2 ;;
     --max-age) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --max-age needs seconds" >&2; exit 2; }; age_max=$2; shift 2 ;;
     --line) line_mode=1; shift ;;
+    --judged) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --judged needs the verdict line" >&2; exit 2; }; judged_line=$2; shift 2 ;;
+    --verdict) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --verdict needs green or red" >&2; exit 2; }; judged_verdict=$2; shift 2 ;;
+    --blocking) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --blocking needs a number" >&2; exit 2; }; judged_blocking=$2; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "main-health: refused(unknown_argument): $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 [ -n "$out" ] || out=$missions/main-health.json
+
+# ---- the final verdict of a run beside a landing (factory-boring item 5, measured 14/12) ----------------------
+#
+# health.log said 0557bf149 green (its one red row flaky, not counted) at 12:26Z, and this record kept the red of
+# its 12:22Z suite run: the suite's verdict is not the run's. scripts/factory-health.sh confirms each red row alone
+# and reaches the FINAL verdict after this script wrote its own - so it hands that verdict back HERE, in the same
+# step it logs it (one record, one writer: this file), and the two can never disagree:
+#   main-health.sh --out <record> --sha <tip> --judged "<the judged line>" --verdict green|red --blocking <n>
+# It only amends a record about that same commit; counts.failed becomes the blocking rows, and the suite's own
+# count stays as counts.failed_in_suite. The rows red in the suite (failed[]) are kept as they were.
+if [ -n "$judged_line" ]; then
+  case $judged_verdict in green|red) ;; *) echo "main-health: refused(verdict_unknown): --verdict is green or red, not '$judged_verdict'" >&2; exit 2 ;; esac
+  case $judged_blocking in ''|*[!0-9]*) echo "main-health: refused(blocking_unknown): --blocking needs a number" >&2; exit 2 ;; esac
+  [ -n "${want_sha:-}" ] || { echo "main-health: refused(value_missing): --judged needs --sha" >&2; exit 2; }
+  recorded=$(jq -r '.sha // empty' "$out" 2>/dev/null)
+  [ "$recorded" = "$want_sha" ] || { echo "main-health: refused(record_names_another_commit): $out is about ${recorded:-nothing}, not $want_sha - the verdict was not written" >&2; exit 2; }
+  tmp_record="$out.judged.$$"
+  jq --arg v "$judged_verdict" --arg line "$judged_line" --argjson blocking "$judged_blocking" --arg at "$(date -u +%FT%TZ)" \
+    '.verdict = $v | .ok = ($v == "green")
+     | .counts = ((.counts // {}) | .failed_in_suite = (.failed_in_suite // .failed) | .failed = $blocking)
+     | .judged = {line: $line, at: $at}' "$out" > "$tmp_record" && mv "$tmp_record" "$out" \
+    || { rm -f "$tmp_record"; echo "main-health: refused(record_unwritable): $out" >&2; exit 2; }
+  exit 0
+fi
 
 # ---- the line: how old the last REAL verdict is, and how far behind it is (Fable 02/12) ----------------
 #
