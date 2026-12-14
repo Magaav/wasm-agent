@@ -68,7 +68,7 @@ Status words: OPEN, DONE (landed, commit named), PARTIAL. "Done" means on main (
 
 | # | symptom | deterministic fix | proven by |
 |---|---|---|---|
-| 33 | a replacement child cannot be bound to its predecessor's worktree | `subagent start` takes `worktree`/`continue_from` | row |
+| 33 | a replacement child cannot be bound to its predecessor's worktree | DONE: `subagent start` takes `continue_from` (child or session id) / `worktree`; a SETTLED direct child's binding is copied (`workspaces.inherit`), a running predecessor or a tree a live sibling holds is refused by name | `test-subagent-drive.lua` (33) |
 | 34 | `message` to a settled child answered `unknown_subagent`; `steer` of a running worker answered `worker_followup_requires_report` (three restarts on 14/12) | DONE: message reaches a reported child (a settled record another process wrote is adopted, `adopt_settled_record`); steer appends a requirement to a running worker (only `message` keeps the report contract; the steer lock decides) | `a_message_reaches_a_child_another_process_settled` (wa-capabilities), `test-subagent-message-contract.lua` |
 | 35 | the orchestration-worker brief says push/prove; a child may do neither (lane policy, build lock) | the profile's brief states: commit locally, hand off, no push, no build lock, how to run one check | row: the profile text |
 

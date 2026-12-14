@@ -1049,6 +1049,35 @@ function M.slot_release(ctx, id)
   end)
 end
 
+-- THE PREDECESSOR A REPLACEMENT CHILD CONTINUES (factory-boring item 33). `continue_from` names it by subagent id or
+-- child session id, `worktree` by the tree it was bound to; either way it must be THIS session's own child, settled
+-- (a running one still writes there), and no live sibling may hold the same tree - two writers in one checkout is the
+-- conflict a worktree exists to prevent. Read before any shell is written, so a refusal leaves nothing behind.
+local function predecessor_of(args, ctx)
+  local named = tostring(args.continue_from or '')
+  local tree = tostring(args.worktree or '')
+  local cs = child_state()
+  local row = cs.own_child(ctx.session_id, ctx.user_id, named, tree)
+  if not row then
+    return nil, { error = 'continue_from_unknown', effect = 'none', not_started = true, detail = 'no child of this session matches continue_from/worktree' }
+  end
+  row = cs.reap(row) or row
+  if not cs.SETTLED[tostring(row.state or '')] then
+    return nil, { error = 'continue_from_running', effect = 'none', not_started = true, detail = 'the predecessor ' .. tostring(row.child_id) .. ' is ' .. tostring(row.state)
+      .. '; await or cancel it first - two children never write one worktree' }
+  end
+  local bound = tostring(row.worktree or '')
+  if bound == '' then return nil, { error = 'continue_from_no_worktree', effect = 'none', not_started = true, detail = 'the predecessor holds no worktree to continue in' } end
+  for _, id in ipairs(cs.live_children(tostring(ctx.session_id or ''))) do
+    local live = cs.row(id)
+    if live and tostring(live.worktree or '') == bound then
+      return nil, { error = 'continue_from_worktree_in_use', effect = 'none', not_started = true, detail = 'the live child ' .. id .. ' is already bound to ' .. bound }
+    end
+  end
+  return row
+end
+M.predecessor_of = predecessor_of
+
 function M.start(args, ctx)
   args = args or {}
   ctx = derive_ctx(ctx)
@@ -1200,7 +1229,17 @@ function M.start(args, ctx)
   -- attempt ended after the shell existed - the shell outlived the attempt on the node that refused
   -- it. The preflight is the same decision `ensure` makes, taken where nothing has been written yet.
   local needs_workspace = workspaces.requires_write_tools(profile.allowed_tools)
-  if needs_workspace then
+  local predecessor
+  if tostring(args.continue_from or '') ~= '' or tostring(args.worktree or '') ~= '' then
+    if not needs_workspace then
+      return { error = 'continue_from_needs_write_tools', effect = 'none', not_started = true,
+        detail = 'only a child whose profile can write is bound to a worktree; this one reads where it runs' }
+    end
+    local found, refusal = predecessor_of(args, ctx)
+    if not found then return refusal end
+    predecessor = found
+  end
+  if needs_workspace and not predecessor then
     local source, source_refusal = workspaces.preflight_source(memory, ctx.session_id, ctx.user_id, ctx.node_id)
     if not source then
       return { error = workspaces.refusal_code(source_refusal), detail = source_refusal, not_started = true }
@@ -1248,9 +1287,13 @@ function M.start(args, ctx)
     dofile('lua/core/dev_mode.lua').child(session_id, ctx.session_id, { role = ctx.role, user_id = ctx.user_id })
   end)
   local workspace
-  if needs_workspace then
+  if predecessor then
+    workspace, detail = workspaces.inherit(memory, session_id, predecessor.id)
+  elseif needs_workspace then
     workspace, detail = workspaces.ensure(memory, session_id, ctx.session_id,
       {orchestration_owner = may_land == true and dofile('lua/core/orchestration_mode.lua').read(ctx.session_id).enabled})
+  end
+  if needs_workspace then
     if not workspace then
       pcall(memory.finish_session, session_id)
       -- The refusal keeps its own code (and its sentence in `detail`) so a coordinator can act on

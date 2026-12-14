@@ -3,6 +3,9 @@
 --
 --   a. `reconcile` on a native child is handled by the router: it re-reads the child (runtime + session row) and never
 --      answers unknown_subagent_action, the refusal it gave while the tool listed the action.
+--  33. a replacement child is bound to its predecessor's worktree: `continue_from` (child or session id) or `worktree`
+--      finds a SETTLED direct child, refuses a running one or a tree a live sibling holds, and the new session's
+--      binding is the predecessor's tree (so its writes are not workspace_path_outside_binding).
 local original_dofile = dofile
 local json = original_dofile('lua/vendor/json.lua')
 local memory = original_dofile('lua/core/memory.lua')
@@ -46,6 +49,65 @@ check(native[#native] == 'status', 'a: by reading it, never by forwarding the ac
 check(api.control({ action = 'reconcile' }, ctx).error == 'subagent_id_required', 'a: reconcile without an id is refused by name')
 local unknown = api.control({ action = 'reconcile', id = 'nobody' }, ctx)
 check(unknown.error ~= 'unknown_subagent_action', 'a: an unknown id is never unknown_subagent_action')
+
+-- 33. continue_from ---------------------------------------------------------------------------------------------
+local function sh(cmd)
+  local ok, v = pcall(json.decode, host.exec(cmd, '', 60))
+  return ok and type(v) == 'table' and v or { code = -1, stdout = '' }
+end
+local function x(s, p) return json.decode(host.sql_exec(s, json.encode(p or {}))) end
+local tmp = (sh('mktemp -d').stdout or ''):gsub('%s+$', '')
+check(tmp ~= '', '33: a scratch directory')
+local tree = tmp .. '/tree'
+check(sh('cd ' .. tmp .. ' && git init -q src && cd src && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m base'
+  .. ' && git worktree add -q -b change/pred ' .. tree).code == 0, '33: a predecessor worktree on its own branch')
+local now = host.now()
+local function child(id, state, worktree, extra)
+  local sid = 'sess-' .. id
+  x("INSERT INTO sessions(id,route_id,objective,parent_session_id,started_at,user_id,kind,child_id,profile,state,lease_until) "
+    .. "VALUES(?,'subagent','subagent',?,?,?,'child',?,'orchestration-worker',?,?)", { sid, parent, now, owner, id, state, now + 600 })
+  if worktree then
+    memory.set_session_workspace(sid, { worktree = worktree, branch = 'change/pred', required = true, state = 'allocated',
+      base_commit = '', source_path = tmp .. '/src', start_state = {} })
+  end
+  for k, v in pairs(extra or {}) do x('UPDATE sessions SET ' .. k .. '=? WHERE id=?', { v, sid }) end
+  return sid
+end
+local pred = child('pred', 'completed', tree, { settled_at = now })
+child('busy', 'running', tmp .. '/elsewhere')
+local found = api.predecessor_of({ continue_from = 'pred' }, ctx)
+check(type(found) == 'table' and found.id == pred, '33: continue_from finds the settled predecessor by child id')
+check((api.predecessor_of({ continue_from = pred }, ctx) or {}).id == pred, '33: and by its child session id')
+check((api.predecessor_of({ worktree = tree }, ctx) or {}).id == pred, '33: and by the worktree it was bound to')
+local _, unknown_pred = api.predecessor_of({ continue_from = 'nobody' }, ctx)
+check(unknown_pred and unknown_pred.error == 'continue_from_unknown' and unknown_pred.not_started, '33: an unknown predecessor is refused by name')
+local _, running = api.predecessor_of({ continue_from = 'busy' }, ctx)
+check(running and running.error == 'continue_from_running', '33: a running predecessor is refused - two children never write one tree')
+local foreign_ctx = { user_id = owner, role = 'master', session_id = memory.start_session('', 'other', { user_id = owner }) }
+local _, foreign = api.predecessor_of({ continue_from = 'pred' }, foreign_ctx)
+check(foreign and foreign.error == 'continue_from_unknown', '33: another session cannot continue this session\'s child')
+child('sibling', 'running', tree)
+local _, in_use = api.predecessor_of({ continue_from = 'pred' }, ctx)
+check(in_use and in_use.error == 'continue_from_worktree_in_use', '33: a tree a live sibling holds is refused')
+x("UPDATE sessions SET state='cancelled' WHERE child_id='sibling'")
+local successor = memory.start_session('', 'subagent', { user_id = owner, parent_session_id = parent })
+local bound, why = original_dofile('lua/core/workspaces.lua').inherit(memory, successor, pred)
+check(bound and bound.worktree == tree and bound.state == 'allocated', '33: the successor is bound to the predecessor\'s tree (' .. tostring(why) .. ')')
+check(bound.start_state.continued_from == pred and bound.branch == 'change/pred', '33: on its branch, and the binding says where it came from')
+check(memory.session_workspace(successor).worktree == tree, '33: durably, on the successor\'s own session row')
+local tools_mod = original_dofile('lua/core/tools.lua')
+local wrote = tools_mod.dispatch(memory, 'write', { path = tree .. '/continued.txt', content = 'x' }, 'master',
+  { session_id = successor, user_id = owner, role = 'master' })
+check(type(wrote) == 'table' and wrote.error ~= 'workspace_path_outside_binding', '33: the successor writes in the tree (' .. tostring(wrote and wrote.error) .. ')')
+check((sh('cat ' .. tree .. '/continued.txt').stdout or '') == 'x', '33: and the write landed there')
+sh('mkdir -p ' .. tmp .. '/elsewhere')
+local outside = tools_mod.dispatch(memory, 'write', { path = tree .. '/refused.txt', content = 'x' }, 'master',
+  { session_id = 'sess-busy', user_id = owner, role = 'master' })
+check(type(outside) == 'table' and outside.error == 'workspace_path_outside_binding', '33: the same write from a child bound elsewhere is refused (the guard is live here)')
+local empty = memory.start_session('', 'subagent', { user_id = owner, parent_session_id = parent })
+local none, none_why = original_dofile('lua/core/workspaces.lua').inherit(memory, empty, foreign_ctx.session_id)
+check(none == nil and tostring(none_why):match('^continue_from_no_worktree'), '33: a predecessor with no tree is refused by name')
+sh('rm -rf ' .. tmp)
 
 dofile = original_dofile
 print(string.format('subagent drive ok (%d checks, 0 skipped)', checks))
