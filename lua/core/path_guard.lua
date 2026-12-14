@@ -348,14 +348,19 @@ function M.prelude(own)
   for _, root in ipairs(M.protected()) do
     if root ~= '/' then pattern(root) end
   end
-  -- The node's own state is refused as a subtree: nothing legitimate lives under it that a command
-  -- should remove wholesale.
-  for _, root in ipairs(M.state_roots()) do
-    pattern(root)
-    pattern(root .. '/*')
-  end
   local case_patterns = table.concat(patterns, '|')
   local Z = SENTINEL
+  -- The node's own state is refused as a SUBTREE on the resolved path (factory-boring 39, measured 14/12): the
+  -- root is quoted and the `/*` is NOT, so the glob matches - the old arm quoted `'<state>/*'` whole, its `*` was
+  -- a literal, and `X=sessions; rm -rf "$state/$X"` exited 0. The same exceptions as `M.refusal` (wall one), in
+  -- the same order: the session's own worktree arms (above), then `<state>/tmp/<something>`, then the rest.
+  local state_arms = {}
+  for _, root in ipairs(M.state_roots()) do
+    local q = sh_quote(root)
+    state_arms[#state_arms + 1] = q .. '/tmp/?*) return 0;; '
+      .. q .. '/*) printf "path_guard: refusing to delete %s: it resolves to %s, inside the node state %s.\\n" "$'
+      .. Z .. '_t" "$' .. Z .. '_v" ' .. q .. ' >&2; return 1;; '
+  end
   -- The session's own worktree: its root and `.git` stay refused, anything else inside it is the session's
   -- to delete. These arms come before the node-state arm, so they decide for paths inside the worktree.
   local own_arms = ''
@@ -372,8 +377,9 @@ function M.prelude(own)
     'if ' .. Z .. '_x -v realpath >/dev/null 2>&1; then ' .. Z .. '_r() { ' .. Z .. '_x realpath -m -- "$1" 2>/dev/null || printf "%s" "$1"; }; '
       .. 'else ' .. Z .. '_r() { case "$1" in /*) printf "%s" "$1";; *) printf "%s/%s" "$PWD" "$1";; esac; }; fi',
     Z .. '_p() { ' .. Z .. '_t="$1"; ' .. Z .. '_v=$(' .. Z .. '_r "$' .. Z .. '_t"); '
-      .. 'case "$' .. Z .. '_v" in ' .. own_arms .. case_patterns .. ') '
-      .. 'printf "path_guard: refusing to delete %s: it is or contains a protected path.\\n" "$' .. Z .. '_t" >&2; return 1;; esac; return 0; }',
+      .. 'case "$' .. Z .. '_v" in ' .. case_patterns .. ') '
+      .. 'printf "path_guard: refusing to delete %s: it resolves to %s, which is or contains a protected path.\\n" "$' .. Z .. '_t" "$' .. Z .. '_v" >&2; return 1;; '
+      .. own_arms .. table.concat(state_arms) .. 'esac; return 0; }',
     Z .. '_rm() { ' .. Z .. '_c=0; for ' .. Z .. '_a in "$@"; do case "$' .. Z .. '_a" in -*) case "$' .. Z .. '_a" in *[rR]*) ' .. Z .. '_c=1;; esac;; esac; done; '
       .. 'if [ "$' .. Z .. '_c" = 1 ]; then for ' .. Z .. '_a in "$@"; do case "$' .. Z .. '_a" in -*) ;; *) ' .. Z .. '_p "$' .. Z .. '_a" || return 1;; esac; done; fi; '
       .. Z .. '_x rm "$@"; }',
@@ -393,7 +399,8 @@ function M.deletes(command)
   local text = tostring(command or '')
   if text == '' then return false end
   return text:find('%f[%w]rm%f[%W]') ~= nil or text:find('%f[%w]rmdir%f[%W]') ~= nil
-    or text:find('%-%-delete') ~= nil or text:find('Remove%-Item') ~= nil
+    -- `find <dir> -delete` (one dash) is a delete too; matching only `--delete` left it unwrapped (item 39).
+    or text:find('%-delete%f[%W]') ~= nil or text:find('Remove%-Item') ~= nil
     or text:find('%f[%w]del%f[%W]') ~= nil or text:find('%f[%w]rd%f[%W]') ~= nil
 end
 
