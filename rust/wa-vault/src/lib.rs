@@ -27,10 +27,12 @@ use zeroize::Zeroizing;
 
 pub mod audit;
 pub mod cli;
+pub mod fleet;
 pub mod hex;
 pub mod migrate;
 pub mod policy;
 pub mod seed;
+pub mod ssh;
 pub mod store;
 #[cfg(test)]
 mod tests;

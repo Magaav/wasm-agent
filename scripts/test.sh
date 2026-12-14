@@ -654,6 +654,16 @@ if [ "$pin_label" = "77" ]; then
 else
   [ "$pin_label" = "0" ] || exit "$pin_label"
 fi
+# Fleet SSH recovery (docs/VAULT.md): post-quantum KEX pinned, ML-DSA hybrid auth, guests refused, no private key in any
+# output - against throwaway loopback sshd instances. 77 = skipped (no sshd, no wa binary, or a local ssh without mlkem).
+fleet_ssh=0
+WA_VAULT_BIN="$BIN" gate_run bash scripts/test-fleet-ssh.sh || fleet_ssh=$?
+if [ "$fleet_ssh" = "77" ]; then
+  echo "SKIP: fleet SSH recovery (no sshd, no wa binary, or no post-quantum ssh here)"
+  SKIPPED=$((SKIPPED + 1))
+else
+  [ "$fleet_ssh" = "0" ] || exit "$fleet_ssh"
+fi
 gate_run bash scripts/test-publish-shared-commit.sh                   # a published commit is one the remote can see
 gate_run bash scripts/test-bootstrap-gate.sh                          # the release-install path honours its override
 WA_BIN="$BIN" WA_TEST_SCRATCH_HOME=1 gate_run bash scripts/test-build-info.sh  # the bytes answer for themselves (--build-info)
