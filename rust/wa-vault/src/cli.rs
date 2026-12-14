@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::fleet;
+use crate::fleet_sync;
 use crate::migrate;
 use crate::policy::Policy;
 use crate::store::FileStore;
@@ -213,6 +214,27 @@ fn dispatch(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// A new file only this user reads (a fleet bundle is ciphertext, but still nobody else's business).
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|error| format!("bundle_write:{}", error.kind()))?;
+    file.write_all(bytes).map_err(|error| format!("bundle_write:{}", error.kind()))
+}
+
 fn now_s() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -278,8 +300,27 @@ fn fleet_command(options: &Flags) -> Result<(), String> {
         "share" => {
             let node = arg(1)?;
             let peer = options.flag("--to").ok_or_else(|| "flag_required:--to".to_string())?;
+            let out = options.flag("--out").map(PathBuf::from).ok_or_else(|| "flag_required:--out".to_string())?;
             let roster = fleet::Roster::read()?;
-            println!("{}", fleet::share(&roster, &node, &peer)?);
+            let me = fleet_sync::NodeKey::load();
+            let mut vault = open_vault(options).map_err(|error| format!("vault_sealed:{error}"))?;
+            let (bundle, lines) =
+                fleet_sync::share(&mut vault, &roster, me, &node, &peer, options.has("--revoke"), &operator_actor(), now_ms())?;
+            let text = serde_json::to_string(&bundle).map_err(|_| "bundle_encode".to_string())?;
+            write_private(&out, text.as_bytes())?;
+            for line in lines {
+                println!("{line}");
+            }
+            println!("bundle: {} (encrypted; on {peer}: wa vault fleet import <file>)", out.display());
+            Ok(())
+        }
+        "import" => {
+            let path = arg(1)?;
+            let text = std::fs::read_to_string(&path).map_err(|error| format!("bundle_unreadable:{}", error.kind()))?;
+            let roster = fleet::Roster::read()?;
+            let me = fleet_sync::NodeKey::load();
+            let mut vault = open_vault(options).map_err(|error| format!("vault_sealed:{error}"))?;
+            println!("{}", fleet_sync::import(&mut vault, &roster, me, &text, &operator_actor())?);
             Ok(())
         }
         "authorize" => {
@@ -368,9 +409,14 @@ usage: wa vault fleet <command>
                      which masters hold it, grants - never a value
   grant <guest> <target> | revoke <guest> <target>
   remove <node>      delete ssh/<node> and its record
-  share <node> --to <peer>
-                     master-to-master sync gate: a guest is refused (guest_not_vault_member);
-                     sync itself is the next slice - enroll on each master meanwhile
+  share <node> --to <master> --out <file> [--revoke]
+                     masters only: seal ssh/<node> and its record for one verified master
+                     (its roster mesh key; signed with this node.key) - or, with --revoke, a
+                     signed revocation. A guest is refused (guest_not_vault_member)
+  import <file>      on that master: verify sender (roster master + key) and signature, open
+                     with this node.key, re-seal in this vault - or apply the revocation.
+                     Idempotent; refusals by name (bundle_tampered, bundle_not_for_this_node,
+                     bundle_sender_unverified, bundle_superseded); every one is audited
   authorize --line '<public line>' [--file <authorized_keys>]
                      on the target: append one marked line once (default ~/.ssh/authorized_keys)";
 

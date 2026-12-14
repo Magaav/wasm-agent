@@ -15,6 +15,7 @@ SSHD=${WA_TEST_SSHD:-/usr/bin/sshd}
 [ -x "$BIN" ] || { echo "SKIP wa-vault binary missing: $BIN (cargo build --manifest-path rust/Cargo.toml -p wa-vault)"; exit 77; }
 [ -x "$SSHD" ] || { echo "SKIP sshd missing: $SSHD"; exit 77; }
 ssh -Q kex | grep -qx mlkem768x25519-sha256 || { echo "SKIP local ssh lacks mlkem768x25519-sha256"; exit 77; }
+command -v openssl >/dev/null || { echo "SKIP openssl missing (scratch node keys)"; exit 77; }
 
 S=$(mktemp -d "${TMPDIR:-/tmp}/wa-fleet-ssh.XXXXXX")
 mkdir -p "$S/tmp" && chmod 700 "$S/tmp"
@@ -27,24 +28,35 @@ OUT="$S/all-output.log"
 pass=0 fail=0
 row() { if [ "$1" = ok ]; then pass=$((pass + 1)); echo "PASS $2"; else fail=$((fail + 1)); echo "FAIL $2"; [ -n "${3:-}" ] && sed 's/^/    | /' "$3" | head -20; fi; }
 
+# ---- scratch node keys (the ed25519 seed as hex, a format node.key's reader takes) + roster halves ---
+hexof() { od -An -v -tx1 | tr -d ' \n'; }
+for name in avell openclaw apps-vnic; do
+  openssl genpkey -algorithm ed25519 -outform DER -out "$S/key-$name.der" 2>/dev/null || { echo "SKIP openssl cannot make ed25519 keys"; exit 77; }
+  tail -c 32 "$S/key-$name.der" | hexof > "$S/key-$name"
+  eval "PUB_${name//-/_}=$(openssl pkey -inform DER -in "$S/key-$name.der" -pubout -outform DER | tail -c 32 | hexof)"
+  rm -f "$S/key-$name.der"
+done
+
 # ---- roster stubs: what `wa nodes --json` answers on a master and on a guest ------------------------
 roster() { # <local-name> <local-role>
-  local nodes='' name role
+  local nodes='' name role key
   for pair in avell:master openclaw:master testnode:master nodeb:guest nodec:guest classic:guest apps-vnic:guest; do
     name=${pair%%:*} role=${pair#*:}
     local is_local=false
     [ "$name" = "$1" ] && { is_local=true; role=$2; }
-    nodes="$nodes${nodes:+,}{\"name\":\"$name\",\"role\":\"$role\",\"local_node\":$is_local}"
+    eval "key=\${PUB_${name//-/_}:-}"
+    nodes="$nodes${nodes:+,}{\"name\":\"$name\",\"role\":\"$role\",\"local_node\":$is_local${key:+,\"public_key\":\"$key\"}}"
   done
   printf '#!/bin/sh\necho %s\n' "'{\"nodes\":[$nodes]}'"
 }
-roster avell master > "$S/nodes-master"; roster apps-vnic guest > "$S/nodes-guest"
-chmod +x "$S/nodes-master" "$S/nodes-guest"
-M="$S/vault-master" G="$S/vault-guest"
+roster avell master > "$S/nodes-master"; roster apps-vnic guest > "$S/nodes-guest"; roster openclaw master > "$S/nodes-master2"
+chmod +x "$S/nodes-master" "$S/nodes-guest" "$S/nodes-master2"
+M="$S/vault-master" G="$S/vault-guest" M2="$S/vault-master2"
 # Both binaries answer `vault ...` and `ssh ...`: the standalone wa-vault and the node's own wa.
 cmd() { if [ "$1" = ssh ]; then "$BIN" "$@"; else "$BIN" vault "$@"; fi; }
-master() { WA_FLEET_NODES_BIN="$S/nodes-master" WASM_AGENT_VAULT_DIR="$M" cmd "$@"; }
-guest() { WA_FLEET_NODES_BIN="$S/nodes-guest" WASM_AGENT_VAULT_DIR="$G" cmd "$@"; }
+master() { WA_FLEET_NODES_BIN="$S/nodes-master" WASM_AGENT_VAULT_DIR="$M" WASM_AGENT_NODE_KEY="$S/key-avell" cmd "$@"; }
+master2() { WA_FLEET_NODES_BIN="$S/nodes-master2" WASM_AGENT_VAULT_DIR="$M2" WASM_AGENT_NODE_KEY="$S/key-openclaw" cmd "$@"; }
+guest() { WA_FLEET_NODES_BIN="$S/nodes-guest" WASM_AGENT_VAULT_DIR="$G" WASM_AGENT_NODE_KEY="$S/key-apps-vnic" cmd "$@"; }
 # run <file> <cmd...>: stdout+stderr into <file>, appended to the all-output log; exit code returned.
 run() { local file=$1; shift; "$@" > "$file" 2>&1; local code=$?; cat "$file" >> "$OUT"; return $code; }
 
@@ -125,12 +137,60 @@ code=$?
 run "$S/guest-enroll.out" guest fleet enroll testnode --host 127.0.0.1 --user "$ME" --port "$PA"
 code=$?
 [ $code != 0 ] && grep -q 'guest_not_vault_member:apps-vnic' "$S/guest-enroll.out" && row ok "guest fleet enroll refused: guest_not_vault_member" || row fail "guest enroll (exit $code)" "$S/guest-enroll.out"
-run "$S/share-guest.out" master fleet share testnode --to apps-vnic
+run "$S/share-guest.out" master fleet share testnode --to apps-vnic --out "$S/bundle-guest.json"
 code=$?
 [ $code != 0 ] && grep -q 'guest_not_vault_member:apps-vnic' "$S/share-guest.out" && row ok "sync of a fleet entry to a guest refused: guest_not_vault_member" || row fail "share to guest (exit $code)" "$S/share-guest.out"
-run "$S/share-master.out" master fleet share testnode --to openclaw
+[ ! -e "$S/bundle-guest.json" ] && row ok "no bundle file is written for a guest" || row fail "a bundle for a guest was written"
+
+# 5b. master-to-master sync (docs/VAULT.md "Sync between masters"): sealed for openclaw's mesh key only
+run "$S/share-master.out" master fleet share testnode --to openclaw --out "$S/bundle-testnode.json"
 code=$?
-[ $code != 0 ] && grep -q 'fleet_sync_not_landed: enroll on openclaw itself' "$S/share-master.out" && row ok "master-to-master sync: documented per-master fallback (fleet_sync_not_landed)" || row fail "share to master" "$S/share-master.out"
+run "$S/import.out" master2 fleet import "$S/bundle-testnode.json"
+icode=$?
+run "$S/ssh-synced.out" master2 ssh testnode -- echo synced-ok
+scode=$?
+if [ $code = 0 ] && [ $icode = 0 ] && grep -q '^ssh/testnode: received from avell' "$S/import.out" && [ $scode = 0 ] \
+  && grep -qx synced-ok "$S/ssh-synced.out" && [ "$(stat -c %a "$S/bundle-testnode.json")" = 600 ]; then
+  row ok "share --to openclaw + import there: openclaw's own vault holds ssh/testnode and wa ssh testnode works from it"
+else row fail "sync to a master (share $code, import $icode, ssh $scode)" "$S/import.out"; fi
+run "$S/import-again.out" master2 fleet import "$S/bundle-testnode.json"
+code=$?
+[ $code = 0 ] && grep -q '^ssh/testnode: already held (from avell' "$S/import-again.out" && row ok "import is idempotent (already held)" || row fail "re-import (exit $code)" "$S/import-again.out"
+run "$S/list-holders.out" master fleet list
+run "$S/list-synced.out" master2 fleet list
+grep -q 'held_by avell,openclaw (enrolled here)' "$S/list-holders.out" && grep -q 'held_by avell,openclaw (synced from avell at' "$S/list-synced.out" \
+  && row ok "both registries record the holders and the origin" || row fail "holders not recorded" "$S/list-synced.out"
+flip() { python3 - "$@" <<'PY'
+import json, sys
+src, field, out = sys.argv[1:4]
+bundle = json.load(open(src))
+value = bundle[field]
+bundle[field] = value[:40] + ('0' if value[40] != '0' else '1') + value[41:] if field == 'ct' else 'nodeb'
+json.dump(bundle, open(out, 'w'))
+PY
+}
+flip "$S/bundle-testnode.json" ct "$S/bundle-ct.json"; flip "$S/bundle-testnode.json" target "$S/bundle-target.json"
+run "$S/tamper-ct.out" master2 fleet import "$S/bundle-ct.json"; c1=$?
+run "$S/tamper-target.out" master2 fleet import "$S/bundle-target.json"; c2=$?
+if [ $c1 != 0 ] && grep -q 'bundle_tampered:signature' "$S/tamper-ct.out" && [ $c2 != 0 ] && grep -q 'bundle_tampered:signature' "$S/tamper-target.out" \
+  && ! master2 fleet list | grep -q '^nodeb'; then row ok "tampered bundle refused: one ciphertext byte, or the target name (bundle_tampered:signature; the AEAD is behind it)"
+else row fail "tampered bundle (ct $c1, target $c2)" "$S/tamper-target.out"; fi
+run "$S/import-guest.out" guest fleet import "$S/bundle-testnode.json"; c1=$?
+run "$S/import-avell.out" master fleet import "$S/bundle-testnode.json"; c2=$?
+if [ $c1 != 0 ] && grep -q 'guest_not_vault_member:apps-vnic' "$S/import-guest.out" && [ $c2 != 0 ] && grep -q 'bundle_not_for_this_node:avell' "$S/import-avell.out"; then
+  row ok "a guest cannot import (guest_not_vault_member); another master is not the recipient (bundle_not_for_this_node)"
+else row fail "wrong importer (guest $c1, avell $c2)" "$S/import-guest.out"; fi
+run "$S/share-revoke.out" master fleet share testnode --to openclaw --revoke --out "$S/revoke-testnode.json"; c1=$?
+run "$S/import-revoke.out" master2 fleet import "$S/revoke-testnode.json"; c2=$?
+run "$S/ssh-revoked.out" master2 ssh testnode -- echo nope; c3=$?
+run "$S/replay.out" master2 fleet import "$S/bundle-testnode.json"; c4=$?
+if [ $c1 = 0 ] && [ $c2 = 0 ] && grep -q '^ssh/testnode: removed (revoked by avell' "$S/import-revoke.out" && [ $c3 = 255 ] \
+  && grep -q 'fleet_entry_missing:testnode' "$S/ssh-revoked.out" && [ $c4 != 0 ] && grep -q 'bundle_superseded:testnode' "$S/replay.out" \
+  && ! master2 list | grep -q '^ssh/testnode'; then row ok "revocation propagates: ssh/testnode removed on openclaw, replay of the old share refused (bundle_superseded)"
+else row fail "revocation (share $c1, import $c2, ssh $c3, replay $c4)" "$S/import-revoke.out"; fi
+shares=$(grep -c 'fleet-share' "$M/audit.log"); receives=$(grep -c 'fleet-receive' "$M2/audit.log"); refused=$(grep -c 'refused:bundle_tampered' "$M2/audit.log")
+[ "$shares" -ge 2 ] && [ "$receives" -ge 5 ] && [ "$refused" -ge 2 ] && row ok "audited: $shares share lines on avell, $receives receive lines on openclaw ($refused tamper refusals)" \
+  || row fail "audit lines: shares $shares receives $receives refused $refused"
 run "$S/grant-master.out" master fleet grant openclaw testnode
 code=$?
 [ $code != 0 ] && grep -q 'grant_not_a_guest:openclaw' "$S/grant-master.out" && row ok "a grant names a guest only (grant_not_a_guest)" || row fail "grant to master" "$S/grant-master.out"
@@ -167,7 +227,7 @@ if grep -q '^testnode	role master	' "$S/list.out" && grep -q 'held_by avell' "$S
 else row fail "fleet list" "$S/list.out"; fi
 
 # 9. no private key in any output, log, audit or document; no agent or scratch dir left behind
-leaks=$(cat "$OUT" "$M/audit.log" "$G/audit.log" "$M/vault.json" "$G/vault.json" "$S"/sshd-*/log 2>/dev/null | grep -c -E 'PRIVATE KEY|b3BlbnNzaC1rZXktdjE')
+leaks=$(cat "$OUT" "$M/audit.log" "$G/audit.log" "$M2/audit.log" "$M/vault.json" "$G/vault.json" "$M2/vault.json" "$S"/bundle-*.json "$S"/revoke-*.json "$S"/sshd-*/log 2>/dev/null | grep -c -E 'PRIVATE KEY|b3BlbnNzaC1rZXktdjE')
 left=$(find "$S/tmp" -mindepth 1 | wc -l)
 agents=$(pgrep -f "$S/tmp" | wc -l)
 if [ "$leaks" = 0 ] && [ "$left" = 0 ] && [ "$agents" = 0 ]; then row ok "no private key in outputs/audit/documents/sshd logs; scratch dirs removed; no agent left"

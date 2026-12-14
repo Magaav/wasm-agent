@@ -14,10 +14,10 @@
 //!   non-secret record: endpoint, role, KEX policy, key types, fingerprints, the pinned host key, who
 //!   enrolled it, which masters hold it, and the per-guest grants.
 //!
-//! Master-to-master sync of fleet entries is NOT in this slice: there is no mesh path for vault values
-//! today, so each master enrols each target itself (per-master enrollment; the authorized_keys line
-//! says `by:<master>` so one master's key is revocable alone). `fleet share` is the gate the sync will
-//! use, and it already refuses a guest by name (`guest_not_vault_member`).
+//! Master-to-master sync of fleet entries is [`crate::fleet_sync`]: `share --to <master>` seals one
+//! entry for one verified master, `import` re-seals it there; a guest is refused by name
+//! (`guest_not_vault_member`). The authorized_keys line keeps `by:<enrolling master>`, so revoking that
+//! line on the target revokes every master's copy at once.
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -52,6 +52,9 @@ pub struct Registry {
     pub nodes: BTreeMap<String, Record>,
     #[serde(default)]
     pub grants: Vec<Grant>,
+    /// Per target, the `at` (ms) of the latest revocation a master sent: an older share is refused.
+    #[serde(default)]
+    pub revoked: BTreeMap<String, i64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -77,6 +80,12 @@ pub struct Record {
     /// `fleet` (a master's collective entry) or `grant:<guest>` (a guest's granted entry).
     #[serde(default)]
     pub scope: String,
+    /// The master this copy was imported from (`fleet import`); empty for an entry enrolled here.
+    #[serde(default)]
+    pub synced_from: String,
+    /// The bundle's `at` (ms) for an imported copy.
+    #[serde(default)]
+    pub synced_at: i64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -150,6 +159,8 @@ pub struct Roster {
     pub local_name: String,
     pub local_role: String,
     pub roles: BTreeMap<String, String>,
+    /// Each peer's mesh identity (ed25519 public key, hex) as the roster carries it.
+    pub keys: BTreeMap<String, String>,
 }
 
 /// `master` (or the legacy `admin`) is a master; anything else - including a missing role - is a guest:
@@ -194,6 +205,9 @@ impl Roster {
                 roster.local_role = role.to_string();
             }
             roster.roles.insert(name.to_string(), role.to_string());
+            if let Some(key) = node["public_key"].as_str().filter(|key| !key.is_empty()) {
+                roster.keys.insert(name.to_string(), key.to_ascii_lowercase());
+            }
         }
         if roster.local_name.is_empty() {
             return Err("roster_unreadable:no_local_node".to_string());
@@ -203,6 +217,10 @@ impl Roster {
 
     pub fn role(&self, name: &str) -> Option<&str> {
         self.roles.get(name).map(String::as_str)
+    }
+
+    pub fn key(&self, name: &str) -> Option<&str> {
+        self.keys.get(name).map(String::as_str)
     }
 
     pub fn is_master(&self) -> bool {
@@ -482,6 +500,7 @@ pub fn enroll(vault: &mut Vault, roster: &Roster, request: &EnrollRequest, actor
         enrolled_by: roster.local_name.clone(),
         held_by: vec![roster.local_name.clone()],
         scope: scope.clone(),
+        ..Record::default()
     };
     registry.nodes.insert(request.node.clone(), record.clone());
     save(vault, &registry, actor)?;
@@ -516,8 +535,13 @@ pub fn describe(node: &str, record: &Record) -> Vec<String> {
         let key_type = record.host_key.split_whitespace().next().unwrap_or("?");
         lines.push(format!("  host_key {key_type} {}", record.host_key_fingerprint));
     }
+    let origin = if record.synced_from.is_empty() {
+        "enrolled here".to_string()
+    } else {
+        format!("synced from {} at {}", record.synced_from, record.synced_at)
+    };
     lines.push(format!(
-        "  enrolled_at {} by {} ({})\theld_by {} (per-master enrollment; master-to-master sync is the next slice)",
+        "  enrolled_at {} by {} ({})\theld_by {} ({origin})",
         record.enrolled_at,
         record.enrolled_by,
         record.scope,
@@ -610,23 +634,6 @@ pub fn remove(vault: &mut Vault, node: &str, actor: &Actor) -> Result<String, St
     }
     save(vault, &registry, actor)?;
     Ok(format!("{name}: removed; remove the '{MARK} {node}' line(s) from {node}'s authorized_keys"))
-}
-
-/// `share <node> --to <peer>`: the gate master-to-master sync will go through. A guest is refused by
-/// name; a master is told the honest state (per-master enrollment until the sync slice lands).
-pub fn share(roster: &Roster, node: &str, peer: &str) -> Result<String, String> {
-    valid_node(node)?;
-    valid_node(peer)?;
-    if !roster.is_master() {
-        return Err(format!("guest_not_vault_member:{}", roster.local_name));
-    }
-    match roster.role(peer) {
-        None => Err(format!("node_unknown:{peer}")),
-        Some("guest") => Err(format!("guest_not_vault_member:{peer}")),
-        Some(_) => Err(format!(
-            "fleet_sync_not_landed: enroll on {peer} itself ('wa vault fleet enroll {node} --host .. --user ..' there); master-to-master sync of fleet entries is the next slice"
-        )),
-    }
 }
 
 /// `authorize --line '<public line>' [--file <authorized_keys>]`: append a marked public line once. Run
