@@ -300,13 +300,19 @@ end
 -- module takes is restorable and not only the periodic one.
 local write_manifest
 
-function M.run(label)
+-- [opts.progress(index, total, source)] is called before each store is copied: `wa update` prints one line per
+-- store from it (factory-boring item 18: a 14-19 min pre-update backup printed nothing, and a caller that wrapped
+-- the command in `timeout` could not tell a slow backup from a hang).
+function M.run(label, opts)
+  local progress = type(opts) == "table" and opts.progress or nil
   local stamp = os.date("!%Y%m%dT%H%M%SZ") .. '-' .. host.uuid() .. (label and label ~= "" and ("-" .. label:gsub("[^%w_-]", "")) or "")
   local dir = paths.config() .. "/backups/" .. stamp
   assert(host.write_file(dir .. "/.keep", ""),'backup_directory_write_failed')
   return with_busy_timeout(function()
     local results, skipped, main = {}, {}, main_db()
-    for index, source in ipairs(M.stores()) do
+    local stores = M.stores()
+    for index, source in ipairs(stores) do
+      if progress then pcall(progress, index, #stores, source) end
       local copy = dir .. "/" .. source:gsub("^.*[/\\\\]", ""):gsub("^(.*)$", function(name) return index .. "-" .. name end)
       if M.is_graph_store(source) then
         -- Never ATTACH a store its component may be writing: the copy is taken under the store's own
