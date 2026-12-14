@@ -321,6 +321,16 @@ do
   a = door.release(F, {})
   shaped(a, "release/cut refused")
   check(a.state == "cut refused" and a.code == 1 and has(table.concat(a.facts, "\n"), "release_commit_not_judged"), "a refusal of the cut is carried in its own words")
+  -- AN INNER REFUSAL IS PRINTED (factory-boring item 3, 14/12): the inner command refused in words that are not a
+  -- `release:` line, and the door said "cut refused" with no reason at all.
+  F = world({ { "wa factory release --commit", 1, "land: gate: building", "cut: refused(build_lock_held): the node build lock is held by pid 42" } }, green)
+  a = door.release(F, {})
+  shaped(a, "release/inner refusal")
+  check(a.state == "cut refused" and has(table.concat(a.facts, "\n"), "refused by: cut: refused(build_lock_held): the node build lock is held by pid 42"),
+    "the inner command's last refusal line is one of the door's facts: " .. table.concat(a.facts, " | "))
+  F = world({ { "wa factory release --commit", 2, "", "Segmentation fault" } }, green)
+  a = door.release(F, {})
+  check(a.state == "cut refused" and has(table.concat(a.facts, "\n"), "refused by: Segmentation fault"), "a failure that never says 'refused' is still named by its last line")
 end
 do
   -- A LUA-ONLY RELEASE (factory-steps-1-3 item A): the cut chose its lua-scripts-only set, signed the Lua-tree record and

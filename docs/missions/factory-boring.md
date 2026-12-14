@@ -18,7 +18,7 @@ Status words: OPEN, DONE (landed, commit named), PARTIAL. "Done" means on main (
 
 | # | symptom | deterministic fix | proven by |
 |---|---|---|---|
-| 3 | `wa factory release` printed "cut refused" with no reason (factory_door.lua:378 keeps only `release:` lines) | the door passes the inner command's last refusal line into its facts whenever the inner command exits non-zero | row: an inner refusal is printed |
+| 3 | `wa factory release` printed "cut refused" with no reason (factory_door.lua:378 keeps only `release:` lines) | DONE (commit "factory-boring item 3"): `factory_door.lua` M.inner_refusal - on a non-zero exit of the cut, the resumed cut, the lane request and the approval, the inner command's last refusal line (else its last line) is a fact | `test-factory-door.lua` "release/inner refusal" |
 | 4 | `wa factory status` said "last green 0557bf149" while `main-health.json` said red and the release door refused | one reader of the health record (law 17): status, next and release read the same function | row: a red record is red on all three |
 | 5 | health.log said 0557bf149 green (flaky not counted) at 12:26Z; `main-health.json` kept the red of 12:22Z | health writes its final verdict to the record in the same step that logs it | row: the record equals the last logged verdict |
 | 6 | `wa factory land`/`--approve` said "the lane lands it next" while the lane was STOPPED (missed for 12 min) | land and approve print `lane STOPPED since ... (#N); clear: lane-owner.mjs clear` when stopped | row |

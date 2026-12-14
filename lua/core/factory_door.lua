@@ -53,6 +53,32 @@ local function lines_of(text, limit)
   return out
 end
 
+-- THE INNER COMMAND'S OWN REFUSAL (factory-boring item 3, measured 14/12: `wa factory release` answered "cut refused"
+-- and nothing else, because the door kept only the inner command's `release:` lines and the refusal was not one).
+-- Whenever a command a door runs exits non-zero, its last refusal line - the last line that says "refus", else its
+-- last line on stderr, else on stdout - is one of the door's facts, unless the door already printed it.
+function M.inner_refusal(facts, out, err)
+  local said = {}
+  for _, line in ipairs(lines_of(tostring(out or "") .. "\n" .. tostring(err or ""))) do said[#said + 1] = line end
+  local pick
+  for index = #said, 1, -1 do
+    if said[index]:lower():find("refus", 1, true) then pick = said[index] break end
+  end
+  if not pick then
+    local fallback = lines_of(err)
+    if #fallback == 0 then fallback = lines_of(out) end
+    pick = fallback[#fallback]
+  end
+  if not pick then
+    facts[#facts + 1] = "refused by: the inner command printed nothing"
+    return facts
+  end
+  pick = pick:sub(1, 300)
+  for _, fact in ipairs(facts) do if fact == pick or fact:find(pick, 1, true) then return facts end end
+  facts[#facts + 1] = "refused by: " .. pick
+  return facts
+end
+
 -- THE SCRIPTS A DOOR RUNS ARE THE ONES ITS OWN LUA SHIPPED WITH (law 11: the same program). An installed node runs
 -- the canonical checkout's; a wa started on a tree (WASM_AGENT_LUA_ROOT) runs that tree's.
 function M.scripts_root(F, repo)
@@ -184,6 +210,7 @@ function M.land(F, opts)
         end
         local acode, aout, aerr = sh(F, "node " .. q(root .. "/scripts/queue.mjs") .. " approve " .. q(branch) .. " " .. sha .. " --repo " .. q(repo), repo)
         for _, line in ipairs(lines_of(aout ~= "" and aout or aerr, 4)) do facts[#facts + 1] = line end
+        if acode ~= 0 then M.inner_refusal(facts, aout, aerr) end
         if acode ~= 0 then return answer(door, "approval refused", facts, "node " .. root .. "/scripts/lane-owner.mjs whoami", "it says who is asking and why the review lane refused", 1) end
         return answer(door, "approved", facts, again, "the lane lands it next: it re-proves on a moved main, 5-11 min measured")
       end
@@ -212,6 +239,7 @@ function M.land(F, opts)
       .. " --session " .. q(who.session), repo)
     for _, line in ipairs(lines_of(rout ~= "" and rout or rerr, 4)) do facts[#facts + 1] = (line:gsub("^lane%-owner: ", "")) end
     if rcode ~= 0 then
+      M.inner_refusal(facts, rout, rerr)
       return answer(door, "refused by the lane", facts, "node " .. root .. "/scripts/lane-owner.mjs whoami",
         "it says who is asking and what the lane lets that session do; nothing was queued", 1)
     end
@@ -362,6 +390,7 @@ function M.release(F, opts)
     -- the SAME journal, named by --run: nothing is started beside it and no step is repeated.
     local rcode, rout, rerr = sh(F, "wa factory release --run " .. q(journal.run), repo)
     for _, line in ipairs(lines_of(rout ~= "" and rout or rerr, 6)) do facts[#facts + 1] = line end
+    if rcode ~= 0 then M.inner_refusal(facts, rout, rerr) end
     return answer(door, rcode == 0 and "cut resumed" or "resume refused", facts, again,
       rcode == 0 and "it continues that cut from the step that stopped; this only reads from now on" or "its refusal names the step that stopped",
       rcode == 0 and 0 or 1)
@@ -379,7 +408,10 @@ function M.release(F, opts)
     for _, line in ipairs(lines_of(cout ~= "" and cout or cerr, 12)) do
       if line:match("^release: queued") or line:match("^release: refused") or line:match("^release: next") then facts[#facts + 1] = line end
     end
-    if ccode ~= 0 then return answer(door, "cut refused", facts, again, "after what the refusal names is settled", 1) end
+    if ccode ~= 0 then
+      M.inner_refusal(facts, cout, cerr)
+      return answer(door, "cut refused", facts, again, "after what the refusal names is settled", 1)
+    end
     facts[#facts + 1] = "peers are not deployed by this release (--no-deploy): each takes it when it is updated"
     return answer(door, "cut started", facts, again, "a cut published in 7-13 min (07/12); this only reads")
   end
