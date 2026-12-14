@@ -306,3 +306,111 @@ fn a_program_that_dies_mid_session_is_a_named_failure_and_never_a_stale_frame() 
 }
 
 
+
+// ---- protocol 3: the two wires (console-stream-2, phase C) ----
+
+/// THE OLD PATH STAYS SELECTABLE FOR ONE RELEASE: the same log, over the request/reply wire, draws the same golden.
+#[test]
+fn the_reply_wire_draws_the_same_golden() {
+    let mut remote = Screen::remote_with(program(), wa_term_proto::Wire::Reply);
+    assert!(!remote.streams());
+    let log = drive(&mut remote);
+    let want = golden();
+    assert_eq!(log.len(), want.len(), "the same number of entries");
+    for (index, (got, expected)) in log.iter().zip(want.iter()).enumerate() {
+        assert_eq!(got, expected, "entry {index} differs on the reply wire");
+    }
+}
+
+/// A PROGRAM OF PROTOCOL 2 AGAINST A NODE OF 3 is refused by name at the handshake, both numbers in the message -
+/// on either wire, because the hello carries the number before it names a wire.
+#[cfg(unix)]
+#[test]
+fn a_protocol_2_program_is_refused_by_a_protocol_3_node() {
+    let older = wa_term_proto::PROTOCOL - 1;
+    assert_eq!(older, 2, "this row is about the 2 -> 3 bump");
+    for wire in [wa_term_proto::Wire::Stream, wa_term_proto::Wire::Reply] {
+        // What a protocol-2 wa-term does (rust/wa-term/src/bin/wa-term.rs at 2): answer with its own number, exit 2.
+        let script = fake(&format!("older-{}", wire.as_str()), &format!(r#"read line; printf '{{"v":{older},"ok":{{"protocol":{older},"program":"wa-term"}},"dirty":false}}\n'; exit 2"#));
+        let mut screen = Screen::remote_with(&script, wire);
+        let failure = screen.attach_error().expect("a refusal");
+        assert_eq!(failure.code, "term_protocol_mismatch", "{}", failure.message);
+        assert!(failure.message.contains("protocol 2") && failure.message.contains("speaks 3"), "both numbers: {}", failure.message);
+        assert_eq!(screen.render(40, 10), "", "nothing is drawn");
+        forget(&script);
+    }
+}
+
+/// A FULL PIPE IN BOTH DIRECTIONS IS NOT A DEADLOCK. The program says ~1.3 MB first (events) and reads nothing until
+/// it is done; the node meanwhile sends ~4 MB of calls it does not wait for, then one it does. Each pipe holds 64 KB:
+/// a node that wrote on the caller's thread and read only for an answer would block on the full stdin while the
+/// program blocks on the full stdout. Here the writer thread owns stdin, the reader thread drains stdout, and the
+/// caller only queues - so the answer arrives.
+#[cfg(unix)]
+#[test]
+fn a_full_pipe_both_ways_does_not_deadlock() {
+    let v = wa_term_proto::PROTOCOL;
+    let event = format!(r#"{{"v":{v},"event":"editor_tick","dirty":false,"code":false}}"#);
+    let body = format!(
+        r#"read line; printf '{{"v":{v},"ok":{{"protocol":{v},"program":"wa-term"}},"dirty":false}}\n'
+yes '{event}' | head -n 20000
+while read -r line; do
+  case "$line" in *'"reply":true'*)
+    seq=$(printf '%s' "$line" | sed -n 's/.*"seq":\([0-9]*\).*/\1/p')
+    printf '{{"v":{v},"seq":%s,"ok":{{"frame":""}},"dirty":false,"code":false}}\n' "$seq" ;;
+  esac
+done"#);
+    let script = fake("full-pipe", &body);
+    let (done, outcome) = std::sync::mpsc::channel();
+    let path = script.clone();
+    std::thread::spawn(move || {
+        let mut screen = Screen::remote_with(&path, wa_term_proto::Wire::Stream);
+        assert!(screen.attach_error().is_none(), "the handshake answered");
+        let line = "x".repeat(200);
+        let started = std::time::Instant::now();
+        for _ in 0..20000 { screen.write(&line); }
+        let queued = started.elapsed();
+        let frame = screen.render(40, 10);
+        let _ = done.send((queued, started.elapsed(), frame, screen.editor_tick()));
+    });
+    let (queued, answered, frame, ticked) = outcome.recv_timeout(std::time::Duration::from_secs(60))
+        .expect("DEADLOCK: no answer within 60 s with both pipes full");
+    assert_eq!(frame, "", "the fake answers an empty frame");
+    assert!(ticked, "the program's events were read while the node was writing (editor_tick was heard)");
+    assert!(queued < std::time::Duration::from_secs(5), "20000 writes the caller does not wait for are queued, not round trips ({queued:?})");
+    eprintln!("full pipe: 20000 writes queued in {queued:?}, the answer after {answered:?}");
+    forget(&script);
+}
+
+/// THE PROGRAM SPEAKS FIRST: a notice's two seconds run out on the program's own clock, and the node hears
+/// `notice_expired` without asking (`expire_notice` was a third of the 8 Hz wire poll).
+#[test]
+fn the_program_says_when_a_notice_expired() {
+    let mut screen = Screen::remote_with(program(), wa_term_proto::Wire::Stream);
+    assert!(screen.streams());
+    screen.notice("copied", std::time::Instant::now(), false);
+    assert!(!screen.expire_notice(std::time::Instant::now()), "not before its time");
+    let started = std::time::Instant::now();
+    let mut heard = false;
+    while started.elapsed() < std::time::Duration::from_secs(6) {
+        if screen.expire_notice(std::time::Instant::now()) { heard = true; break }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(heard, "notice_expired was never heard");
+    assert!(started.elapsed() >= std::time::Duration::from_millis(1500), "it came with the notice's time, not at once ({:?})", started.elapsed());
+    assert!(!screen.expire_notice(std::time::Instant::now()), "an event is taken once");
+}
+
+/// A CALL NOBODY WAITS FOR THAT THE PROGRAM REFUSES still stops the session by name: the refusal comes back on its
+/// own and the next call carries it, so a stream-wire console never draws past a broken program.
+#[cfg(unix)]
+#[test]
+fn a_refused_call_nobody_waited_for_stops_the_session_by_name() {
+    let mut screen = Screen::remote_with(program(), wa_term_proto::Wire::Stream);
+    assert!(screen.attach_error().is_none());
+    screen.set_scrollbar("banana"); // `scrollbar` refuses a name it does not know (term_bad_message)
+    let frame = screen.render(40, 10);
+    assert_eq!(frame, "", "no frame after the refusal");
+    let failure = screen.attach_error().expect("the session is stopped");
+    assert!(failure.message.contains("scrollbar"), "the refusal names the call: {}", failure.message);
+}

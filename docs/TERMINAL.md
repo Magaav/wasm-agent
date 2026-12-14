@@ -268,6 +268,22 @@ synchronized update on a terminal).
   (`scripts/test-term-pair-mismatch.py`). Every installer carries the pair; `scripts/fleet-install.sh`, which
   installs `wa` alone, refuses a `wa` whose `term_protocol=` (`wa --build-info`) differs from the `wa-term` beside
   it (`scripts/test-install-guards.sh`).
+- **The wire goes both ways (protocol 3, 14/12).** The node's hello names a wire. On the default, `stream`, every
+  call carries a `seq`; a call whose answer nobody reads (a write, a block, `clean`'s `dirty false`) is queued for a
+  writer thread and NOT waited for - the Lua turn never blocks on the program for a write - and the program
+  acknowledges those in batches (`ack`, once it has read everything sent so far). A reader thread drains the
+  program's stdout whatever the turn is doing, so a full pipe in either direction is never a deadlock
+  (`term_remote` `a_full_pipe_both_ways_does_not_deadlock`). The program SPEAKS FIRST when only time changed the
+  screen: a notice whose two seconds are up (`notice_expired`) and the spawned-agents strip's carousel
+  (`editor_tick`); and it carries `code` (the last block is a code block) on every answer, ack and event. That
+  replaced the node's 8 Hz wire poll (`expire_notice`, `editor_tick`, `last_is_code`): an idle console went from
+  20.8 wire calls a second to 1.4 (measured, console-stream-2 REPORT.md). `dirty` is read after the calls already
+  sent are applied, so a write still in the pipe is never taken for "nothing to draw".
+- **The old wire for one release.** While the file `<home>/.wasm-agent/term-wire.reply` EXISTS when a console starts,
+  it speaks the `reply` wire instead - one call, one answer, in turn, and the poll - exactly the path of protocol
+  2. `touch` it and restart the chat to switch a bad stream wire off; remove it to come back. A file, like
+  `term-wire.trace`: there is no environment switch. A `wa-term` of protocol 2 is refused by name on either wire
+  (`term_protocol_mismatch`, both numbers).
 - **The fullscreen console has no caller yet.** `scroll::Console`, `Guard::arm` and `install_panic_restore` are
   built and tested, but nothing selects `Mode::Fullscreen` for the transcript - the node uses the alternate screen
   only for the opening. Wiring it is now the program's work (`Session` in `rust/wa-term/src/session.rs`, behind a
