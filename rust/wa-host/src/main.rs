@@ -347,13 +347,11 @@ fn main() {
         std::process::exit(build_info::contains_command(&asked));
     }
 
-    // `wa:terminal` is granted by the kernel runtime (the home every other world lives in), but the document it
-    // paints through is THIS binary's client - the kernel runtime cannot reach it. Install it before anything can
-    // import the world; a node that skipped this would answer `terminal_document_absent` instead of painting.
-    wa_kernel_runtime::terminal_host::install(Box::new(wa_capabilities::screen::document(None)));
-
+    // ONE DOCUMENT (console-stream-2, phase B): `wa:terminal` was removed - it had no consumer but its own fixture,
+    // and it started a SECOND `wa-term` (`screen::document`) painting an invisible transcript. The console's own
+    // wire (`screen.rs`, one `wa-term` per console) is the only terminal program this binary starts.
     // `wa:process` is granted by the kernel runtime; the supervisor seam it runs on is THIS binary's, installed
-    // beside the terminal document for the same reason: the kernel runtime cannot reach the node's own client.
+    // here because the kernel runtime cannot reach the node's own client.
     wa_kernel_runtime::process_world::install(Box::new(wa_capabilities::operations::SupervisorRunner));
     // `wa dev` before anything that touches the node. It builds and runs a component crate from its
     // own `.wa-dev/` directory, so it needs no database, no graph, no Lua tree, and - since it is a

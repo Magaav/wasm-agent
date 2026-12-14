@@ -1947,6 +1947,11 @@ check release-channel bash scripts/test-release-channel-e2e.sh
   # `term_protocol=` (--build-info) equals what the real wa-term beside it answers. On the base: printed twice,
   # no advice, no term_protocol= (3 of 6 failed).
   WA_BIN="$bin" check term-pair-mismatch python3 scripts/test-term-pair-mismatch.py "$bin"
+  # ONE TERMINAL PROGRAM PER CONSOLE (console-stream-2, phase B): `wa:terminal` started a second wa-term through its
+  # own client (`screen::document`) and was removed. The row counts the wa-term processes under a real console
+  # (1, before and after keys and a resize) and holds the tree to two builds of the wire client and no terminal
+  # world. On the base the tree half fails (5 of 8).
+  WA_BIN="$bin" check one-wa-term python3 scripts/test-one-wa-term.py "$bin"
   # ESC ENDS A RUN AT ONCE (change/esc-stops-now, items 1-4): the real binary in a private tmux pty against
   # a fixture that is both the rendezvous and the provider, pressing Esc in each of the five ways a run can
   # wait - before response headers (30 s hold), mid-stream after a 10 s silence, during a local shell, during

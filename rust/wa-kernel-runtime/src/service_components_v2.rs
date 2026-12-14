@@ -106,7 +106,7 @@ pub struct Recognition {
 }
 
 
-/// A `State` for the rows of the worlds served from this crate (`terminal_host`, `process_world`): everything a call
+/// A `State` for the rows of the worlds served from this crate (`process_world`): everything a call
 /// touches, and nothing that needs an engine. It lives HERE because `State`'s fields are private to this module.
 #[cfg(test)]
 pub(crate) fn state_for_tests(name: &str) -> State {
@@ -912,7 +912,6 @@ pub fn run_once(installed: &Installed, grant: &Grant, component: &Component, sha
         // The OCR reader (`wa:kernel/vision`): served to whoever imports it, never required of a
         // guest (`docs/WHATSAPP-OCR.md`).
         crate::vision_host::link(&mut linker),
-        crate::terminal_host::link(&mut linker),
         crate::process_world::link(&mut linker),
         crate::media_host::link(&mut linker),
         wa::kernel::kv::add_to_linker::<State, State>(&mut linker, |s| s),
@@ -1163,7 +1162,6 @@ mod tests {
             wa::kernel::http::add_to_linker::<State, State>(&mut linker, |s| s),
             wa::kernel::speech::add_to_linker::<State, State>(&mut linker, |s| s),
             crate::vision_host::link(&mut linker),
-        crate::terminal_host::link(&mut linker),
         crate::process_world::link(&mut linker),
         crate::media_host::link(&mut linker),
             wa::kernel::kv::add_to_linker::<State, State>(&mut linker, |s| s),

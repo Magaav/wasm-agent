@@ -77,7 +77,6 @@ pub mod supervisor;
 // opts in by importing it (docs/WHATSAPP-OCR.md).
 pub mod vision_component_host;
 pub mod process_world;
-pub mod terminal_host;
 pub mod vision_host;
 // Which WASI interfaces a `wa:kernel@0.2` component gets and with what scope (docs/WASI-INTERFACES.md).
 pub mod wasi_ext_host;

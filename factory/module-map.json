@@ -2659,13 +2659,6 @@
       ]
     },
     {
-      "id": "test-terminal-document",
-      "kind": "fixture",
-      "paths": [
-        "rust/components/test-terminal-document/**"
-      ]
-    },
-    {
       "id": "tests",
       "kind": "test",
       "paths": [
@@ -3517,9 +3510,6 @@
       "kind": "native",
       "paths": [
         "rust/wa-term/**"
-      ],
-      "wit": [
-        "wit/terminal/"
       ],
       "checks": [
         "anthropic-api-key",
@@ -58204,6 +58194,17 @@
         "term-pair-mismatch"
       ],
       "note": "the pty row of a node beside a wa-term of another protocol (console-stream-2, phase A); its one check is the fast.sh row of the same name"
+    },
+    {
+      "id": "shell-test-one-wa-term",
+      "kind": "shell",
+      "paths": [
+        "scripts/test-one-wa-term.py"
+      ],
+      "checks": [
+        "one-wa-term"
+      ],
+      "note": "one wa-term per console session (console-stream-2, phase B); its one check is the fast.sh row of the same name"
     },
     {
       "id": "shell-test-termux-bundle",
