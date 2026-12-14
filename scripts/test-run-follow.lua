@@ -163,6 +163,29 @@ eq(v.last_seq, r2, "then the cursor moves to the checkpoint")
 eq(v:follow_checkpoint(sid, r2, mine), 0, "and nothing is drawn twice")
 eq(#v.drawn, 1, "the run's own rows are never redrawn from the ledger")
 
+-- 9b. THE USER LINE OF A NODE RUN (console-stream-2, an open check of console-stream). The node records the run's
+-- prompt through record_turn, which emits `checkpoint {seq}` for it - so the follower marks it the run's own (`mine`)
+-- before the view sees the checkpoint - and no event carries its text (only deltas, replies, tools do). It has to be
+-- drawn from the ledger, once, before the run's answer; a row this view already drew is never drawn again.
+local sid_user = "follow-user-" .. tostring(host.uuid()):sub(1, 8)
+local before = memory.append_turn(sid_user, { role = "assistant", content = "an earlier answer, already on screen" })
+local vu = { drawn = {} }
+for name, fn in pairs(cli_view.methods or {}) do if type(fn) == "function" then vu[name] = fn end end
+vu.replay = function(self, rows) for _, row in ipairs(rows) do self.drawn[#self.drawn + 1] = tonumber(row.seq) end end
+vu.last_seq = before
+local prompt = memory.append_turn(sid_user, { role = "user", content = "the wake's own prompt" })
+local mine_user = { [prompt] = true }
+vu:follow_checkpoint(sid_user, prompt, mine_user)
+local answer = memory.append_turn(sid_user, { role = "assistant", content = "the run's answer, drawn from its events" })
+mine_user[answer] = true
+vu:follow_checkpoint(sid_user, answer, mine_user)
+eq(table.concat(vu.drawn, ","), tostring(prompt), "the run's user line is drawn from the ledger, once; its answer is not (its events drew it)")
+eq(vu.last_seq, answer, "the cursor is at the run's last checkpoint")
+vu.drawn = {}
+vu.last_seq = prompt
+vu:follow_checkpoint(sid_user, prompt, mine_user)
+eq(#vu.drawn, 0, "a user line this view already drew (its own Enter, its own checkpoint) is never drawn again")
+
 -- 10. The finished line of an unknown end.
 local line = cli_view.methods.run_numbers({ turn = { rounds = 1 }, totals = {}, context = 0 }, nil, "0:01",
   { ok = false, state = "unknown", at = 0 })
