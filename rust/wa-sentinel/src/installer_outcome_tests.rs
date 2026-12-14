@@ -57,9 +57,9 @@ impl Fixture {
             .expect("fixture done record");
     }
 
-    /// The installer's own log, at the path the verdict reads (`sentinel.log`).
+    /// The installer's own log, at the path the verdict reads (`deploy.out`, the spawn's capture).
     fn log(&self, text: &str) {
-        std::fs::write(self.state().join("sentinel.log"), text).expect("fixture installer log");
+        std::fs::write(self.state().join("deploy.out"), text).expect("fixture installer log");
     }
 
     /// `installed.txt` as the installer writes it (`commit=`), so the verdict reads the product's own file
@@ -603,4 +603,36 @@ fn a_protocol_request_that_comes_back_is_the_intent_it_was() {
         None => std::env::remove_var("WASM_AGENT_HOME"),
     }
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// 21 (factory-boring, 13/12). THE FAILED RECORD CARRIES THE DEPLOY'S OWN LAST LINE. Measured: `failed/<id>.json` said
+/// "no installer block for this request in sentinel.log … nothing was installed" while deploy.out's block for the
+/// request ended `deploy: upgrade.sh failed (exit 2); …` - a line that did not start with `deploy: failed`.
+#[test]
+fn a_failed_record_copies_the_deploys_final_failed_line() {
+    let fixture = Fixture::new("failed-line");
+    let id = "1795475320000000000-4242-00000000000000000021";
+    fixture.done(id, json!({"verb": "deploy", "id": id, "queued_at": 1795475320u64,
+        "target_commit": TARGET, "reason": REASON}));
+    fixture.installed(OLD);
+    let line = "deploy: upgrade.sh failed (exit 2); its own output is in /x/deploy-upgrade.log";
+    fixture.log(&log(&format!(
+        "--- deploy unit wa-deploy-1795475320-1 at 1795475320 script /x/deploy.sh reason {REASON}\ndeploy: binary: node_release_unavailable (node_release_gh_failed)\ndeploy: building\n{line}\n"
+    )));
+    match installer_outcome::verdict(id) {
+        Some(Outcome::Uninstalled(why)) => assert_eq!(why, line, "the verdict is the deploy's own failed line"),
+        other => panic!("a deploy that ended in a failed line is not {other:?}"),
+    }
+    assert_eq!(installer_outcome::failure_line(id).as_deref(), Some(line));
+    assert!(installer_outcome::fail_unobserved(id, "unobserved").unwrap());
+    let record: Value = serde_json::from_slice(&std::fs::read(fixture.state().join("failed").join(format!("{id}.json")))
+        .expect("failed record")).expect("failed json");
+    assert_eq!(record["deploy_line"].as_str(), Some(line), "the record carries the line: {record}");
+    assert!(record["detail"].as_str().unwrap_or("").contains(line), "and its detail says it: {record}");
+
+    // A progress line that names a failure the deploy recovered from is not an ending.
+    fixture.log(&log(&format!(
+        "--- deploy unit wa-deploy-1795475320-2 at 1795475320 script /x/deploy.sh reason {REASON}\ndeploy: binary: node_release_unavailable (node_release_gh_failed)\ndeploy: building\n"
+    )));
+    assert_eq!(installer_outcome::verdict(id), Some(Outcome::Running));
 }
