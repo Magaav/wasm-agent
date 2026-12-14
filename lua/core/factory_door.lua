@@ -368,12 +368,36 @@ end
 -- publishes no node release.) One answer for `wa factory release` and `wa factory next`:
 --   "download"  a release installs it by download (scripts/lib/deploy-target.sh);
 --   "lua_only"  a finished cut chose its lua-scripts-only set and signed the Lua-tree record (land.lua);
---   nil         neither - with the download answer (true/false/nil) and the newest cut of it, for the caller.
+--   "index_only" its code IS the last release's: every commit since it writes only releases/ (item 11, below);
+--   nil         none of these - with the download answer (true/false/nil) and the newest cut of it, for the caller.
+--
+-- AN INDEX-ONLY TIP IS NOT A NEW RELEASE (factory-boring item 11, measured 14/12: `wa factory release`, asked before
+-- a landing finished, started a cut of the tip a release cut had just written - releases/index-linux.json and
+-- nothing else). The last release is the newest entry of the index AT <sha>; <sha> carries its code when nothing
+-- differs between them but what a release commit writes: releases/, and the PRODUCT_VERSION line of
+-- lua/core/build_identity.lua (ed6aa125f, v0.1.19: the index and "0.1.19" -> "0.1.20"). Unknown (no index, a commit
+-- this checkout lacks) is never "the same".
+local function last_release_of(F, repo, sha)
+  -- The index is ~30 KB and a host command's stdout is clipped near 24 KB (item 25): the shell keeps the one entry.
+  local code, text = sh(F, "git -C " .. q(repo) .. " show " .. q(sha .. ":releases/index-linux.json")
+    .. " 2>/dev/null | jq -c '.releases[0] | {tag, commit}'")
+  local newest = code == 0 and decode(text) or nil
+  local commit = type(newest) == "table" and tostring(newest.commit or "") or ""
+  if not commit:match("^%x+$") or #commit < 7 or sha:sub(1, #commit) == commit or commit:sub(1, #sha) == sha then return nil end
+  local same = "git -C \"$0\" diff --quiet \"$1\" \"$2\" -- . ':(exclude)releases' ':(exclude)lua/core/build_identity.lua'"
+    .. " && d=$(git -C \"$0\" diff -U0 \"$1\" \"$2\" -- lua/core/build_identity.lua) && ! printf '%s\\n' \"$d\""
+    .. " | grep -E '^[-+]' | grep -vE '^(\\+\\+\\+|---) ' | grep -vqE '^[-+]M\\.PRODUCT_VERSION = \"[0-9.]+\"$'"
+  if sh(F, "bash -c " .. q(same) .. " " .. q(repo) .. " " .. commit .. " " .. sha) ~= 0 then return nil end
+  return { tag = tostring(newest.tag or "?"), commit = commit }
+end
+
 local function released(F, repo, root, sha)
   local is = proven(F, repo, root, sha)
   local journal = newest_cut_of(F, sha)
   if is == true then return "download", is, journal end
   if journal and journal.result == "done" and type(journal.plan) == "table" and journal.plan.lua_only then return "lua_only", is, journal end
+  local last = last_release_of(F, repo, sha)
+  if last then return "index_only", is, journal, last end
   return nil, is, journal
 end
 
@@ -396,7 +420,7 @@ function M.release(F, opts)
   if not sha then return answer(door, "main unknown", { "origin/main could not be read in " .. repo }, again, nil, 1) end
   local facts = { "commit " .. short(sha) .. (opts.commit and "" or " (origin/main)") }
 
-  local how, is, journal = released(F, repo, root, sha)
+  local how, is, journal, last = released(F, repo, root, sha)
   local tag = journal and type(journal.publish) == "table" and journal.publish.tag or nil
   if how == "download" then
     facts[#facts + 1] = "a release that installs " .. short(sha) .. " by download exists" .. (tag and (" (" .. tostring(tag) .. ")") or "")
@@ -409,6 +433,12 @@ function M.release(F, opts)
     facts[#facts + 1] = "cut " .. tostring(journal.run) .. " signed the Lua-tree record; no node release, 0 component bytes"
     return answer(door, "released (Lua only)", facts, "wa factory deploy",
       "it installs the tree on this node; a node installed from a release (no checkout) needs the next compiled release")
+  end
+  if how == "index_only" then
+    facts[#facts + 1] = short(sha) .. " carries the code of the last release " .. last.tag .. " (" .. short(last.commit)
+      .. "): every commit since writes only releases/, so a cut of it would publish the same program again"
+    return answer(door, "nothing to release", facts, "wa factory deploy --commit " .. short(last.commit),
+      "it installs " .. last.tag .. "; the next release is cut after the next landing", 1)
   end
   local unit = cut_running(F)
   if unit then
@@ -717,7 +747,11 @@ function M.next(F)
   if update.same_commit(installed, sha) or M.loads_same(F, repo, root, installed, sha) then
     return answer("next", "up to date", facts, "none - this node runs origin/main; a new change starts with: wa factory land <branch>")
   end
-  local how, _, journal = released(F, repo, root, sha)
+  local how, _, journal, last = released(F, repo, root, sha)
+  if how == "index_only" then
+    facts[#facts + 1] = short(sha) .. " carries the code of the last release " .. last.tag .. " (" .. short(last.commit) .. "): only releases/ changed since"
+    return answer("next", "the last release is main's code", facts, "wa factory deploy --commit " .. short(last.commit), "it installs " .. last.tag)
+  end
   if how == "download" then
     facts[#facts + 1] = "a release installs " .. short(sha) .. " by download"
     return answer("next", "a release waits to be installed", facts, "wa factory deploy")

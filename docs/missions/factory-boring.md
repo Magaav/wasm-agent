@@ -26,7 +26,7 @@ Status words: OPEN, DONE (landed, commit named), PARTIAL. "Done" means on main (
 | 8 | the door's hints quote "450-700 s (07/12)" / "7-13 min (07/12)"; real today: proofs 600-1500 s, health 36 min | hints quote the current measured median from the ledger | row: hint text comes from the ledger |
 | 9 | approving a proven branch: the tip is "reviewed commit + merge of main" and nothing says so | the approval prompt states "tip = <commit> + merge of main, no other change" when that is the case | row |
 | 10 | `wa factory land` from a managed operation answered "session unknown" | the operation supervisor exports the calling session id; land reads it | row |
-| 11 | `wa factory release` started a needless cut of an index-only tip when asked before a landing finished | release refuses a tip whose code equals the last release (index-only commits) and names the last release | row |
+| 11 | `wa factory release` started a needless cut of an index-only tip when asked before a landing finished | DONE (commit "factory-boring item 11"): `factory_door.lua` last_release_of reads the newest entry of releases/index-linux.json at the tip; when nothing differs since it but releases/ and build_identity.lua's PRODUCT_VERSION line, released() says index_only: release refuses "nothing to release" naming the tag and commit, and next names `wa factory deploy --commit <it>` | `test-factory-door.lua` "release/index only", "next/index only" |
 
 ## C. Proofs are reproducible
 

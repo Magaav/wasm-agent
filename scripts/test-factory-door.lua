@@ -382,6 +382,26 @@ do
   check(a.state == "health started" and did(ran, "factory-health.sh") and not did(ran, "wa factory release"), "a commit nobody judges gets a health run, never a cut")
 end
 do
+  -- AN INDEX-ONLY TIP IS REFUSED, NAMING THE LAST RELEASE (factory-boring item 11, 14/12: a needless cut of the tip a
+  -- release cut had just written). The index at the tip names v0.1.19 of cccc...; nothing outside releases/ differs.
+  local REL = ("c"):rep(40)
+  local index = { "show '" .. MAIN .. ":releases/index-linux.json'", 0, json.encode({ tag = "v0.1.19", commit = REL }) }
+  local green = { ["/health.json"] = json.encode({ sha = MAIN, verdict = "green", at = "t" }) }
+  local F, ran = world({ index, { "PRODUCT_VERSION", 0 } }, green)
+  local a = door.release(F, {})
+  shaped(a, "release/index only")
+  check(a.state == "nothing to release" and a.code == 1 and has(table.concat(a.facts, "\n"), "v0.1.19 (cccccccccccc)"), "an index-only tip is refused, naming the last release: " .. a.state)
+  check(not did(ran, "wa factory release --commit") and not did(ran, "factory-health.sh"), "and no cut and no health run is started for it")
+  check(a.next == "wa factory deploy --commit cccccccccccc", "the next command installs the last release: " .. a.next)
+  a = door.next((world({ index, { "PRODUCT_VERSION", 0 } })))
+  shaped(a, "next/index only")
+  check(a.next == "wa factory deploy --commit cccccccccccc", "next agrees: " .. a.next)
+  -- code that differs is a release to cut
+  F, ran = world({ index, { "PRODUCT_VERSION", 1 }, { "wa factory release --commit", 0, "release: queued" } }, green)
+  a = door.release(F, {})
+  check(a.state == "cut started", "a tip whose code differs from the last release is cut: " .. a.state)
+end
+do
   local F, ran = world({ { "rev-parse --verify -q 'deadbeef^{commit}'", 0, SHA } })
   local a = door.release(F, { commit = "deadbeef" })
   shaped(a, "release/not on main")
