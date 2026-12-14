@@ -18,6 +18,10 @@
 //! 3. **One cap.** Past `cap_percent` (default 85) of the filesystem, the node runs the same clean
 //!    before it starts new heavy work and refuses by name (`disk_cap`) when cleaning cannot help.
 //!
+//! The one directory outside the root it reclaims is the node's own scratch beside it (`<home>/.wa-scratch`,
+//! where scratch-home.sh puts row and fast-run homes), by the same retention rule and never while a live run
+//! holds its lock (`scratch_group`, factory-boring item 17).
+//!
 //! WHAT THIS DELIBERATELY DOES NOT DO. It never moves or deletes the scattered directories that
 //! predate the root (`~/wt-*`, `rust/target-*` beside a checkout, `/tmp/wa-*`): `wa clean --dry-run`
 //! reports them and the operator decides. It never removes a worktree whose work is not landed, or
@@ -772,7 +776,73 @@ pub fn plan_with_cap(root: &Path, days: u64, now: u64, cap: u64) -> Result<Vec<G
         entries.sort_by(|left, right| left.path.cmp(&right.path));
         groups.push(Group { name: group, entries });
     }
+    groups.push(scratch_group(root, days, now, &pins, &live));
     Ok(groups)
+}
+
+/// The directory beside the root where rows and fast runs make their scratch homes: `<home>/.wa-scratch`,
+/// the candidate `scripts/lib/scratch-home.sh` (wa_scratch_root) picks when a tree lives inside the store - which
+/// every session worktree and land tree does. It is the node's own scratch, not a scattered pre-root directory.
+pub const SCRATCH_DIR: &str = ".wa-scratch";
+
+/// THE SCRATCH ROOT IS RECLAIMED BY THE SAME RETENTION RULES (docs/missions/factory-boring.md item 17). Measured
+/// 13-14/12: a 20 GB child scratch pushed the disk over the 85 % cap, and the node's scratch beside the root (14 GB)
+/// was reachable by no `wa clean` - the fast path sweeps only its own dead `wa-fast-*` dirs at its own start. A child
+/// of `<home>/.wa-scratch` goes when it is older than the retention, is not pinned, nobody works in it, it is not a
+/// symlink, and no live run holds its `lock` (the same held-flock question as wa_scratch_live). Nothing else outside
+/// the root is touched: the other scattered families stay report-only ([`outside`]).
+fn scratch_group(root: &Path, days: u64, now: u64, pins: &[PathBuf], live: &Liveness) -> Group {
+    let mut entries = Vec::new();
+    let Some(dir) = root.parent().map(|home| home.join(SCRATCH_DIR)) else {
+        return Group { name: "scratch", entries };
+    };
+    if let Ok(children) = std::fs::read_dir(&dir) {
+        for child in children.flatten() {
+            let path = child.path();
+            let is_link = std::fs::symlink_metadata(&path).map(|meta| meta.file_type().is_symlink()).unwrap_or(true);
+            let (bytes, files) = if is_link { (0, 0) } else { measure(&path) };
+            let (delete, reason) = if is_link {
+                (false, "symlink: never followed out of the scratch root".to_string())
+            } else if let Some(why) = pinned(root, &path, pins).or_else(|| in_use(&path, live)) {
+                (false, why)
+            } else if scratch_live(&path) {
+                (false, "a live run holds its lock".into())
+            } else {
+                let age = age_days(&path, now);
+                if age < 0.0 {
+                    (false, "its modification time cannot be read".into())
+                } else if age < days as f64 {
+                    (false, format!("{age:.1} day(s) old, under the {days}-day retention"))
+                } else {
+                    (true, format!("{age:.1} day(s) old, over the {days}-day retention"))
+                }
+            };
+            entries.push(Entry { path, bytes, files, delete, reason });
+        }
+    }
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    Group { name: "scratch", entries }
+}
+
+/// Does a live run hold `<dir>/lock`? The question scripts/lib/scratch-home.sh (wa_scratch_live) asks: a run holds an
+/// EXCLUSIVE flock on it for its whole life, a killed run's lock is released by the kernel. No lock file: not a run's
+/// dir. A lock that cannot be opened or tried is answered LIVE - a deletion never rests on a question it could not ask.
+#[cfg(unix)]
+fn scratch_live(dir: &Path) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let lock = dir.join("lock");
+    if !lock.exists() {
+        return false;
+    }
+    let Ok(file) = std::fs::OpenOptions::new().append(true).open(&lock) else { return true };
+    // SAFETY: flock on a descriptor this function owns; it is released when `file` drops at return.
+    let taken = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    !taken
+}
+
+#[cfg(not(unix))]
+fn scratch_live(dir: &Path) -> bool {
+    dir.join("lock").exists()
 }
 
 /// A build island's verdict: whose output it is, and whether that tree is finished.
