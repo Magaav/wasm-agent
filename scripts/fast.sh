@@ -1236,7 +1236,7 @@ else
   # this tree makes.
   if [ -n "$rust_home" ]; then
     pstart=$(fast_now_ms); program_rc=0
-    HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(wa_build_jobs)}" wa_build_host_lock cargo build --release --offline --manifest-path rust/Cargo.toml -p wa-term --bin wa-term > "$work/build-wa-term-program.log" 2>&1 || program_rc=$?
+    HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(wa_build_jobs)}" fast_binary_stamped wa_build_host_lock cargo build --release --offline --manifest-path rust/Cargo.toml -p wa-term --bin wa-term > "$work/build-wa-term-program.log" 2>&1 || program_rc=$?
     wa_build_time_record crate 'wa-term (program)' "$(( $(fast_now_ms) - pstart ))" "$(wa_build_time_note "$work/build-wa-term-program.log" "$program_rc")"
   fi
   # THE COMPANIONS ARE THIS TREE'S (29/11): a test that starts an operation reaches wa-operations-supervisor,
@@ -1271,7 +1271,7 @@ else
   # that fails is named by its exit code, never swallowed.
   if [ -n "$rust_home" ]; then
     t_rc=0
-    HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(wa_build_jobs)}" WA_CODEMODE_ALLOW_EMPTY=1 wa_build_host_lock cargo build --release --offline --manifest-path rust/Cargo.toml -p wa-term --bin wa-term > "$work/build-wa-term-tests.log" 2>&1 || t_rc=$?
+    HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(wa_build_jobs)}" WA_CODEMODE_ALLOW_EMPTY=1 fast_binary_stamped wa_build_host_lock cargo build --release --offline --manifest-path rust/Cargo.toml -p wa-term --bin wa-term > "$work/build-wa-term-tests.log" 2>&1 || t_rc=$?
     [ "$t_rc" = 0 ] || echo "fast: the terminal program the crate tests draw through did not build (exit $t_rc): $work/build-wa-term-tests.log"
   fi
   for crate in $( [ -n "$rust_home" ] && printf '%s' "$crates" ); do
@@ -1285,11 +1285,11 @@ else
     bstart=$(fast_now_ms); build_rc=0
     # The exit code is KEPT, not discarded: a build that failed compiled nothing, and the note must say
     # so rather than print the warm row's sentence under a red one (scripts/lib/build-times.sh).
-    HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(wa_build_jobs)}" wa_build_host_lock cargo test --no-run --offline $test_args > "$work/build-$crate.log" 2>&1 || build_rc=$?
+    HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(wa_build_jobs)}" fast_binary_stamped wa_build_host_lock cargo test --no-run --offline $test_args > "$work/build-$crate.log" 2>&1 || build_rc=$?
     wa_build_time_record crate "$crate" "$(( $(fast_now_ms) - bstart ))" "$(wa_build_time_note "$work/build-$crate.log" "$build_rc")"
     s=$(date +%s)
     if [ "$crate" = wa-sentinel ]; then
-      PATH="$rust_path" WA_COMPONENTS_DIR="$rust_components" WA_TEST_SERVICE_DIR="$rust_components" HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" cargo test --offline --manifest-path rust/wa-sentinel/Cargo.toml -- --test-threads=1 > "$work/rust-$crate.log" 2>&1
+      PATH="$rust_path" WA_COMPONENTS_DIR="$rust_components" WA_TEST_SERVICE_DIR="$rust_components" HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" fast_binary_stamped cargo test --offline --manifest-path rust/wa-sentinel/Cargo.toml -- --test-threads=1 > "$work/rust-$crate.log" 2>&1
     elif [ "$crate" = wa-capabilities ]; then
       # wa-capabilities holds the streaming timeout tests (http_transport's phase budgets: 250 ms for
       # response headers, 500 ms of body silence) next to the agent-core pool's heavy ones. Those
@@ -1297,12 +1297,12 @@ else
       # of the crate first (the pool's engines, compiles and wasm instances cannot starve them), then
       # the streaming tests alone. Neither run skips anything - the split is the isolation, not a
       # filter on what is proved (docs/KERNEL.md, "A2.3").
-      PATH="$rust_path" WA_COMPONENTS_DIR="$rust_components" WA_TEST_SERVICE_DIR="$rust_components" HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-capabilities \
+      PATH="$rust_path" WA_COMPONENTS_DIR="$rust_components" WA_TEST_SERVICE_DIR="$rust_components" HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" fast_binary_stamped cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-capabilities \
         -- --skip http_transport::streaming_timeout_tests > "$work/rust-$crate.log" 2>&1 \
-      && PATH="$rust_path" WA_COMPONENTS_DIR="$rust_components" WA_TEST_SERVICE_DIR="$rust_components" HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-capabilities \
+      && PATH="$rust_path" WA_COMPONENTS_DIR="$rust_components" WA_TEST_SERVICE_DIR="$rust_components" HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" fast_binary_stamped cargo test --release --offline --manifest-path rust/Cargo.toml -p wa-capabilities \
         -- http_transport::streaming_timeout_tests >> "$work/rust-$crate.log" 2>&1
     else
-      PATH="$rust_path" WA_COMPONENTS_DIR="$rust_components" WA_TEST_SERVICE_DIR="$rust_components" HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" cargo test --release --offline --manifest-path rust/Cargo.toml -p "$crate" > "$work/rust-$crate.log" 2>&1
+      PATH="$rust_path" WA_COMPONENTS_DIR="$rust_components" WA_TEST_SERVICE_DIR="$rust_components" HOME="$rust_home" CARGO_HOME="$real_cargo_home" RUSTUP_HOME="$real_rustup_home" CARGO_TARGET_DIR="${fast_build_target:-$ROOT/rust/target}" fast_binary_stamped cargo test --release --offline --manifest-path rust/Cargo.toml -p "$crate" > "$work/rust-$crate.log" 2>&1
     fi
     c=$?; ran=$((ran + 1)); ms=$(( ($(date +%s) - s) * 1000 ))
     if [ "$c" = 0 ]; then echo "fast: rust $crate ok ($(( $(date +%s) - s ))s)"; record_row pass rust "rust $crate" "$c" "$ms" 0 ''

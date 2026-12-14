@@ -32,7 +32,7 @@ Status words: OPEN, DONE (landed, commit named), PARTIAL. "Done" means on main (
 
 | # | symptom | deterministic fix | proven by |
 |---|---|---|---|
-| 12 | `--again` graded a binary from another tree (`not_this_tree`): fast.sh's cargo test rows rebuild `release/wa` unstamped | the rust test rows get the same `WA_BUILD_SOURCE_COMMIT/TREE/SHARED` (or their own target dir); an unstamped binary is never "fresh" | row |
+| 12 | `--again` graded a binary from another tree (`not_this_tree`): fast.sh's cargo test rows rebuild `release/wa` unstamped | DONE (commit "factory-boring 12"): every cargo build/test of fast.sh in the run's target dir goes through `fast_binary_stamped` (scripts/lib/fast-binary.sh, the one owner of the stamp, also used by the run's own build); the mtime rule that called an unstamped binary fresh is deleted | `test-fast-binary.mjs` scenario 12 (lint of fast.sh + stamp env + unstamped verdict) |
 | 13 | kept main build lacked `wa-operations-supervisor`; every host.exec failed with an empty `worktree_add_failed` | DONE 597d418c9 (kept build carries it, M.git names `exec_failed`); extend: a kept build is checked against the full companion list | `test-fast-binary.mjs` |
 | 14 | flaky timing rows: `nodes-probe-not-attached` (probe_pending ~625 ms), subagent `session_row` race (row written after waiters wake, subagents.rs:1453), vault latency p95 under disk load | fix the race in main's code (row written before notify); timing rows grade the median (vault: DONE d79f84ef7); a flaky row has an owner and a fix date | the rows run 20x under load in a gate |
 | 15 | `WA_FAST_ROWS=<file>` refuses shell checks (`unknown_row`, `empty_request`) | `fast.sh` accepts a check name in `WA_FAST_ROWS` and runs it alone | row |
