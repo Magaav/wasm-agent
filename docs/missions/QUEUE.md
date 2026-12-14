@@ -6,7 +6,8 @@ Order chosen 18/11: unblock missions first, then the vault, then the folder mode
 |---|---|---|---|
 | 1 | change/harness-fixes (62c3c064) | done, tests re-run green; review + land | unblocks every mission on avell (CodeAct, wave refusal, run lock) |
 | 2 | change/harness-fixes-rust | running | sentinel withdraw, log spam, rendezvous address; same area as 1 |
-| 3 | change/vault-one (5cd9a710) | done, ssh/migration proof + cargo (wa-vault 34, wa-kernel-runtime 183, workspace check) re-run green; polish: unused wa-keystore dep; review + rebase on 1 + land | one vault; then migrate the live vaults (avell, laptop) with import-legacy before stopping the Python service |
+| 3 | change/vault-one (5cd9a710) | CLOSED 14/12, NEVER LANDED (read "done" for 25 days; law 21): its fleet SSH recovery was re-done and landed as 551eebdb0 (post-quantum, masters-only); the root-key durability it lacked is the vault-durable-slots work | superseded |
+| 3b | factory-boring | queued (brief factory-boring.md) | Victor 14/12: every friction of 13-14/12 made deterministic so a low-reasoning agent drives `wa factory` with no friction; one item per landing |
 | 4 | change/fleet-wire | queued (brief fleet-wire.md) | Victor 18/11 "i like automatic": SSH access updates on mesh attach; needs 3 landed; mesh/vault area, can run beside 5 |
 | 5 | change/session-home | queued (brief session-home.md) | one lazy folder per session; needs 1 and 3 landed |
 | 6 | change/vault-git-helper | to brief | git/gh credentials through the vault, one repo first |
