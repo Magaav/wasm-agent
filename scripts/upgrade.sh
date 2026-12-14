@@ -211,6 +211,30 @@ if [ -z "$NEW_SUPERVISOR" ]; then
   esac
 fi
 [ -f "$NEW_SUPERVISOR" ] || { say "refused(operations_supervisor_missing): $NEW_SUPERVISOR is not beside $NEW. Since 03579b19 every bash/operations call runs it, so a node installed without it answers nothing; nothing was installed"; exit 1; }
+# EVERY MEMBER A RELEASE PINS IS BESIDE ITS CANDIDATE (factory-boring item 23b, 13/12). nextcloud's 21/11 installer
+# swapped in v0.1.19 without wa-operations-supervisor and the peer went offline. A candidate from a release
+# (--release DIR: scripts/release-install.sh stages every member under its runtime name beside the candidate) is
+# swapped only when every member of the ONE list - WA_BUNDLE_MEMBERS, scripts/lib/node-binaries.sh (law 17) - is
+# there; a missing one is refused by name before anything is staged. (wa-term and the supervisor are also checked
+# above on every path; wa-sentinel only here, because a tree deploy installs its sentinel itself.)
+if [ -n "$RELEASE_DIR" ]; then
+  MEMBERS_LIB=""
+  for members_lib in "$ROOT/scripts/lib/node-binaries.sh" "$(dirname "$0")/lib/node-binaries.sh"; do
+    [ -f "$members_lib" ] && { MEMBERS_LIB="$members_lib"; break; }
+  done
+  [ -n "$MEMBERS_LIB" ] || { say "refused(manifest_members_unknown): scripts/lib/node-binaries.sh is not beside this upgrade, so the members a release pins cannot be read; nothing was installed"; exit 2; }
+  MEMBERS="$(. "$MEMBERS_LIB" >/dev/null 2>&1; printf '%s' "${WA_BUNDLE_MEMBERS:-}")"
+  [ -n "$MEMBERS" ] || { say "refused(manifest_members_unknown): $MEMBERS_LIB names no WA_BUNDLE_MEMBERS; nothing was installed"; exit 2; }
+  for member in $MEMBERS; do
+    case "$NEW" in *.exe) member_path="$(dirname "$NEW")/$member.exe" ;; *) member_path="$(dirname "$NEW")/$member" ;; esac
+    case "$member" in
+      wa-term) member_path="$NEW_TERM" ;;
+      wa-operations-supervisor) member_path="$NEW_SUPERVISOR" ;;
+    esac
+    [ -f "$member_path" ] || { say "refused(manifest_member_missing): $member is not beside $NEW (looked for $member_path). A release installs all of its members ($MEMBERS) or none, so nothing was installed"; exit 2; }
+  done
+  unset MEMBERS_LIB members_lib MEMBERS member member_path
+fi
 [ -x "$INSTALLED" ] || { say "nothing installed at $INSTALLED - this upgrades a running node, it does not create one"; exit 2; }
 
 # SIGNED BEFORE ANY SWAP. These bytes are about to replace the running node, so they must be the bytes a
