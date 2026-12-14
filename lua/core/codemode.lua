@@ -800,7 +800,7 @@ local function settle_call(s,call)
  if s.last_effect and call.tool and call.tool~=s.last_effect.name and not call.global and not call.refused
    and effect_after_last(call.tool,call_params(call)) then
   call.refused={error='codemode_after_last: '..tostring(call.tool)..' was not run - '..s.last_effect.name
-    ..' started a child earlier in this script ('..tostring(s.last_effect.why)..'). Reads still run in this script; make this effect in the next one.',
+    ..' started a child earlier in this script ('..tostring(s.last_effect.why)..'). Reads still run in this script; make this effect in the next one, or put it before the start (docs/CODEMODE.md, "A child start is the script\'s last effect").',
     tool=call.tool,effect='none'}
  end
  if call.global then

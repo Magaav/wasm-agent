@@ -20,6 +20,16 @@ VMs/handles stay interpreter-thread local and require a scope hash for every act
 
 Admission rechecks deadline/cancellation before every queued native call, including after a slow prior tool. A native dispatcher exception has an explicitly unknown effect and forbids replay. All call attempts, including refusals, retain raw argument/result references and a separate journal; admitted native tool spans remain distinguishable from attempts. Nested full originals are hash-addressed and nested tool start/end events are durable. Only selected script output enters the model-facing result; ordinary50KiB output projection remains. Filtering is an opt-in awareness risk, not lossless compression; hidden acceptance and late-caveat fixtures must demonstrate task outcomes. Stores are snapshot/scoped derived state and commit only on successful script completion.
 
+## A child start is the script's last effect (factory-boring item 28, 14/12)
+
+A script may start a child (`tools.subagent({action:"start"})` / `spawn`), but once the start has made its effect
+the script makes no further effect of its own: a later write, bash, edit or send is refused by name
+(`codemode_after_last`, `effect:"none"`) and does not run. Reads still run - awaiting the child just started is
+the point. The rule is `script='last'` in `lua/core/tool_policy.lua` (the child owns the work after the start,
+so the parent cannot race it in the same script). Put effects BEFORE the start, or make them in the next script.
+This rule was kept, not widened to "independent calls", because which effect is independent of a child's work
+is not something the fence can know.
+
 ## A run block, and the fences that are only text
 
 A turn acts by writing a fence: a line-initial `js run` (or `javascript run`) block, which the loop turns into one
