@@ -559,9 +559,20 @@ registry, which does not reach the guest until sync lands), then `wa vault fleet
 **Sync between masters** (`rust/wa-vault/src/fleet_sync.rs`). Enrol a target on one master, then
 `wa vault fleet share <node> --to <master> --out <file>` and, on that master, `wa vault fleet import <file>`:
 `ssh/<node>` and its record are re-sealed in the receiver's own vault and `wa ssh <node>` works there. The
-bundle (`wa-fleet-share-v1`, mode 0600) is sealed to the receiver's **mesh identity** - the ed25519
-`public_key` the verified roster carries for it, as X25519 (ephemeral key per bundle, SHA-256 KDF,
-XChaCha20-Poly1305 with the header as AAD) - and signed with the sender's `node.key`. Only that node's
+bundle (`wa-fleet-share-v2`, mode 0600) is sealed with a **hybrid KEM** to the receiver: X25519 to its
+**mesh identity** (the ed25519 `public_key` the verified roster carries for it; ephemeral key per bundle)
+AND ML-KEM-768 (FIPS 203, RustCrypto `ml-kem` 0.3.8) to its pinned ML-KEM key; the content key is
+`SHA-256(domain | X25519 secret | ML-KEM secret | epk | mesh key | ML-KEM key hash | ML-KEM ciphertext)`, so
+the bundle stays confidential if EITHER holds (XChaCha20-Poly1305, header as AAD). It is signed with the
+sender's `node.key`. **The ML-KEM key is pinned, not in the roster:** the receiver derives it from its own
+`node.key` seed (`SHA-512("wa-fleet-mlkem768-seed-v1" | seed)`, no second secret file) and exports it once,
+signed by its node key (`wa vault fleet pq-key --out <file>`); the sender runs `wa vault fleet pq-pin <file>`,
+which pins it only if the signer is the roster's key for a master (`pq_key_unverified`, `pq_key_tampered`).
+Publishing 1184 bytes per node through `wa nodes --json` would change the mesh hello/roster (wa-mesh, another
+owner) - the pin is the smaller honest step. No pin -> `peer_pq_key_unpinned` (never a classical fallback); a
+pin under a mesh key the roster no longer carries -> `peer_pq_key_stale`. A `wa-fleet-share-v1` (X25519-only)
+bundle is refused (`bundle_classical_v1`) unless `import --allow-classical-v1`, which accepts it with a
+`WARNING` line on stderr and audits `ok:classical-v1`; nothing writes v1 any more. Only that node's
 `node.key` opens it; the file, a guest or the relay carrying it see ciphertext. Both ends read roles and
 keys from `wa nodes --json` and fail closed: sender or receiver not a master -> `guest_not_vault_member`; no
 roster key -> `peer_key_unknown`; another node's bundle -> `bundle_not_for_this_node`; a sender key that
@@ -571,7 +582,8 @@ older share answers `bundle_superseded`. Import is idempotent (`already held`), 
 receiver's own enrollment (`kept`), and every share, receive and refusal is an audit line (`fleet-share`,
 `fleet-share-revoke`, `fleet-receive`, `fleet-receive-revoke`). The authorized_keys line keeps
 `by:<enrolling master>`, so removing it on the target revokes every master's copy at once. Limits: the
-wrap is classical X25519 (the mesh identity is ed25519; no ML-KEM crate is in the lockfile), and the file
+signatures (bundle, pq-key) are ed25519, so a quantum attacker could forge them - confidentiality against
+harvest-now-decrypt-later is what v2 buys, not PQ authentication (see the inventory below); and the file
 is the transport - carrying bundles automatically over the mesh is the next slice. Honest boundary: the
 agent runs as the same OS user as the vault, so roles and grants are enforced by these commands, not by
 the OS.
@@ -579,7 +591,8 @@ the OS.
 ```text
 wa vault fleet enroll <node> --host <h> --user <u> [--port <p>] [--allow-classical-kex]
 wa vault fleet list | grant <guest> <target> | revoke <guest> <target> | remove <node>
-wa vault fleet share <node> --to <master> --out <file> [--revoke]   # then on <master>: wa vault fleet import <file>
+wa vault fleet pq-key --out <file>        # once, on each receiving master; then on the sender: wa vault fleet pq-pin <file>
+wa vault fleet share <node> --to <master> --out <file> [--revoke]   # then on <master>: wa vault fleet import <file> [--allow-classical-v1]
 wa vault fleet authorize --line '<public line>' [--file <authorized_keys>]   # on the target
 wa ssh <node> [-- <command> ...]
 ```
@@ -607,6 +620,22 @@ the probe runs): avell (OpenSSH 10.6) negotiates `mlkem768x25519-sha256` with `p
 `sntrup761x25519-sha512@openssh.com` and no PQ signatures, so `classical (target sshd lacks PQ signatures)`;
 nextcloud (Ubuntu 20.04, likely OpenSSH 8.2, which predates sntrup761) will probably need
 `--allow-classical-kex`.
+
+### Post-quantum inventory: what is still classical
+
+Operator 14/12, "post-quantum where we can". Done: `wa ssh` KEX is pinned to PQ hybrids, fleet recovery keys
+are `ssh-mldsa44-ed25519` where sshd allows, and the fleet-sync bundle is hybrid X25519 + ML-KEM-768 (v2).
+Symmetric parts (XChaCha20-Poly1305, SHA-256, Argon2id; the keystore's `root-key.wrap`) are already fine at
+256-bit keys. Still classical-only, listed not implemented:
+
+| Where | Classical today | PQ step | Cost |
+| --- | --- | --- | --- |
+| Mesh identity / roster (`wa-mesh/src/identity.rs`, `wa-mesh-core`, rendezvous binds by key) | ed25519 `node.key` signs hello, roster, fleet key | hybrid ed25519 + ML-DSA-65 signatures, both required to verify | large: new key per node, roster/hello format version, every peer upgraded together; ML-DSA crate not in lockfile; 3.3 KB sigs |
+| Fleet-sync signatures (`fleet_sync.rs` bundle + pq-key) | ed25519 | follows the mesh identity (same key) | small once the mesh has an ML-DSA key; alone it would be a second identity (law 17) |
+| Fleet-sync key distribution | ML-KEM key pinned by file, not in the roster | carry `mlkem768` in the signed roster entry | medium: wa-mesh roster schema + 1184 B per node |
+| Release signing (`wa-host/src/release.rs`, `scripts/sign-release.sh`, `fleet-sign.sh`) | ed25519 `release-signing` / `fleet-release` in the vault | dual signature: keep ed25519, add ML-DSA-65 (or SLH-DSA) line, verifier requires both once trust lists carry both | medium: new vault key kind, trust-file `alg` line, every installer verifies both |
+| Relay transport (`wa-host/src/mesh_transport.rs`, ureq + rustls 0.23 ring provider) | TLS 1.3 ECDHE (X25519/P-256); the ring provider has no X25519MLKEM768 | switch rustls to the aws-lc-rs provider (has X25519MLKEM768) or wait for a pure-Rust PQ group | medium: aws-lc-rs is a C/cmake build on every target incl. Android/Windows; the relay must offer the group too |
+| Vault recovery wrap (`wa-keystore`, `root-key.wrap`) | symmetric only (keyring/DPAPI/Argon2id + XChaCha20) - no public-key step | none needed; a future escrow-to-another-node wrap must use this ML-KEM hybrid | none now |
 
 ### What integration needs (the WASI 0.3 / wasmtime 50 upgrade)
 

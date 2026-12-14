@@ -142,7 +142,17 @@ code=$?
 [ $code != 0 ] && grep -q 'guest_not_vault_member:apps-vnic' "$S/share-guest.out" && row ok "sync of a fleet entry to a guest refused: guest_not_vault_member" || row fail "share to guest (exit $code)" "$S/share-guest.out"
 [ ! -e "$S/bundle-guest.json" ] && row ok "no bundle file is written for a guest" || row fail "a bundle for a guest was written"
 
-# 5b. master-to-master sync (docs/VAULT.md "Sync between masters"): sealed for openclaw's mesh key only
+# 5b. master-to-master sync (docs/VAULT.md "Sync between masters"): hybrid X25519 + ML-KEM-768, sealed for
+# openclaw only. Without a pinned ML-KEM key there is no bundle (never a silent classical fallback).
+run "$S/share-unpinned.out" master fleet share testnode --to openclaw --out "$S/bundle-unpinned.json"; c1=$?
+run "$S/pq-key-guest.out" guest fleet pq-key; c2=$?
+run "$S/pq-key.out" master2 fleet pq-key --out "$S/pq-openclaw.json"; c3=$?
+run "$S/pq-pin.out" master fleet pq-pin "$S/pq-openclaw.json"; c4=$?
+if [ $c1 != 0 ] && grep -q 'peer_pq_key_unpinned:openclaw' "$S/share-unpinned.out" && [ ! -e "$S/bundle-unpinned.json" ] \
+  && [ $c2 != 0 ] && grep -q 'guest_not_vault_member:apps-vnic' "$S/pq-key-guest.out" && [ $c3 = 0 ] && [ $c4 = 0 ] \
+  && grep -q '^openclaw: ML-KEM-768 key pinned (sha256 ' "$S/pq-pin.out"; then
+  row ok "pq-key on openclaw + pq-pin on avell (signer = roster key); unpinned share refused (peer_pq_key_unpinned); guest has no pq-key"
+else row fail "pq pin (unpinned $c1, guest $c2, pq-key $c3, pin $c4)" "$S/pq-pin.out"; fi
 run "$S/share-master.out" master fleet share testnode --to openclaw --out "$S/bundle-testnode.json"
 code=$?
 run "$S/import.out" master2 fleet import "$S/bundle-testnode.json"
@@ -150,8 +160,10 @@ icode=$?
 run "$S/ssh-synced.out" master2 ssh testnode -- echo synced-ok
 scode=$?
 if [ $code = 0 ] && [ $icode = 0 ] && grep -q '^ssh/testnode: received from avell' "$S/import.out" && [ $scode = 0 ] \
-  && grep -qx synced-ok "$S/ssh-synced.out" && [ "$(stat -c %a "$S/bundle-testnode.json")" = 600 ]; then
-  row ok "share --to openclaw + import there: openclaw's own vault holds ssh/testnode and wa ssh testnode works from it"
+  && grep -qx synced-ok "$S/ssh-synced.out" && [ "$(stat -c %a "$S/bundle-testnode.json")" = 600 ] \
+  && grep -q '"kind":"wa-fleet-share-v2"' "$S/bundle-testnode.json" && grep -q '"kem_ct":"' "$S/bundle-testnode.json" \
+  && grep -q 'hybrid X25519 + ML-KEM-768' "$S/share-master.out"; then
+  row ok "hybrid round trip: v2 bundle (X25519 + ML-KEM-768) imported on openclaw; its own vault holds ssh/testnode and wa ssh testnode works from it"
 else row fail "sync to a master (share $code, import $icode, ssh $scode)" "$S/import.out"; fi
 run "$S/import-again.out" master2 fleet import "$S/bundle-testnode.json"
 code=$?
@@ -165,11 +177,28 @@ import json, sys
 src, field, out = sys.argv[1:4]
 bundle = json.load(open(src))
 value = bundle[field]
-bundle[field] = value[:40] + ('0' if value[40] != '0' else '1') + value[41:] if field == 'ct' else 'nodeb'
+if field in ('ct', 'kem_ct', 'epk'):
+    bundle[field] = value[:40] + ('0' if value[40] != '0' else '1') + value[41:]
+elif field == 'kind':
+    bundle[field] = 'wa-fleet-share-v1'
+else:
+    bundle[field] = 'nodeb'
 json.dump(bundle, open(out, 'w'))
 PY
 }
 flip "$S/bundle-testnode.json" ct "$S/bundle-ct.json"; flip "$S/bundle-testnode.json" target "$S/bundle-target.json"
+flip "$S/bundle-testnode.json" kem_ct "$S/bundle-kemct.json"; flip "$S/bundle-testnode.json" epk "$S/bundle-epk.json"
+flip "$S/bundle-testnode.json" kind "$S/bundle-v1.json"
+run "$S/tamper-kemct.out" master2 fleet import "$S/bundle-kemct.json"; c1=$?
+run "$S/tamper-epk.out" master2 fleet import "$S/bundle-epk.json"; c2=$?
+if [ $c1 != 0 ] && grep -q 'bundle_tampered' "$S/tamper-kemct.out" && [ $c2 != 0 ] && grep -q 'bundle_tampered' "$S/tamper-epk.out"; then
+  row ok "either KEM ciphertext changed is refused: ML-KEM ciphertext, X25519 ephemeral key (bundle_tampered; re-signed tamper -> aead in unit tests)"
+else row fail "KEM tamper (kem_ct $c1, epk $c2)" "$S/tamper-kemct.out"; fi
+run "$S/v1.out" master2 fleet import "$S/bundle-v1.json"; c1=$?
+run "$S/v1-allowed.out" master2 fleet import "$S/bundle-v1.json" --allow-classical-v1; c2=$?
+if [ $c1 != 0 ] && grep -q 'bundle_classical_v1:testnode' "$S/v1.out" && [ $c2 != 0 ] && grep -q 'bundle_tampered:signature' "$S/v1-allowed.out"; then
+  row ok "a v1 (classical) bundle is refused by default (bundle_classical_v1); the flag does not bypass the signature (a downgraded v2 stays tampered)"
+else row fail "v1 refusal (default $c1, allowed $c2)" "$S/v1.out"; fi
 run "$S/tamper-ct.out" master2 fleet import "$S/bundle-ct.json"; c1=$?
 run "$S/tamper-target.out" master2 fleet import "$S/bundle-target.json"; c2=$?
 if [ $c1 != 0 ] && grep -q 'bundle_tampered:signature' "$S/tamper-ct.out" && [ $c2 != 0 ] && grep -q 'bundle_tampered:signature' "$S/tamper-target.out" \
@@ -227,7 +256,11 @@ if grep -q '^testnode	role master	' "$S/list.out" && grep -q 'held_by avell' "$S
 else row fail "fleet list" "$S/list.out"; fi
 
 # 9. no private key in any output, log, audit or document; no agent or scratch dir left behind
-leaks=$(cat "$OUT" "$M/audit.log" "$G/audit.log" "$M2/audit.log" "$M/vault.json" "$G/vault.json" "$M2/vault.json" "$S"/bundle-*.json "$S"/revoke-*.json "$S"/sshd-*/log 2>/dev/null | grep -c -E 'PRIVATE KEY|b3BlbnNzaC1rZXktdjE')
+leaks=$(cat "$OUT" "$M/audit.log" "$G/audit.log" "$M2/audit.log" "$M/vault.json" "$G/vault.json" "$M2/vault.json" "$S"/bundle-*.json "$S"/revoke-*.json "$S"/pq-*.json "$S"/sshd-*/log 2>/dev/null | grep -c -E 'PRIVATE KEY|b3BlbnNzaC1rZXktdjE')
+# node.key seeds and openclaw's derived ML-KEM-768 seed (docs/VAULT.md "Sync between masters") never appear either
+mlkem_seed=$(python3 -c 'import hashlib,sys; print(hashlib.sha512(b"wa-fleet-mlkem768-seed-v1"+bytes.fromhex(sys.argv[1])).hexdigest())' "$(cat "$S/key-openclaw")")
+seeds=$(cat "$OUT" "$M/audit.log" "$M2/audit.log" "$S"/bundle-*.json "$S"/revoke-*.json "$S"/pq-*.json 2>/dev/null | grep -c -i -F -e "$(cat "$S/key-avell")" -e "$(cat "$S/key-openclaw")" -e "$mlkem_seed" -e "${mlkem_seed:0:64}")
+leaks=$((leaks + seeds))
 left=$(find "$S/tmp" -mindepth 1 | wc -l)
 agents=$(pgrep -f "$S/tmp" | wc -l)
 if [ "$leaks" = 0 ] && [ "$left" = 0 ] && [ "$agents" = 0 ]; then row ok "no private key in outputs/audit/documents/sshd logs; scratch dirs removed; no agent left"

@@ -76,7 +76,7 @@ Status words: OPEN, DONE (landed, commit named), PARTIAL. "Done" means on main (
 
 | # | symptom | deterministic fix | proven by |
 |---|---|---|---|
-| 36 | no SSH route to a peer whose node was down | DONE 551eebdb0 (`wa ssh`, PQ fleet recovery); DONE master-to-master sync: `wa vault fleet share <node> --to <master> --out <file>` + `fleet import` (sealed to the receiver's roster mesh key, signed, guests refused, revocation tombstones, audited; `fleet_sync.rs`). NEXT: carry bundles automatically over the mesh; enroll every node (operator) | `test-fleet-ssh.sh` (sync rows) |
+| 36 | no SSH route to a peer whose node was down | DONE 551eebdb0 (`wa ssh`, PQ fleet recovery); DONE master-to-master sync: `wa vault fleet share <node> --to <master> --out <file>` + `fleet import` (sealed to the receiver's roster mesh key, signed, guests refused, revocation tombstones, audited; `fleet_sync.rs`); DONE post-quantum bundle: `wa-fleet-share-v2` hybrid X25519 + ML-KEM-768 (`ml-kem` =0.3.8; receiver key via signed `fleet pq-key` + `fleet pq-pin`), v1 refused unless `--allow-classical-v1` (WARNING), PQ inventory in VAULT.md. NEXT: carry bundles automatically over the mesh; enroll every node (operator) | `test-fleet-ssh.sh` (sync rows) |
 | 37 | the vault's root key was keyring-only; a reboot locked it (`sealed_blob_refused`, unexplained) | IN PROGRESS: durable slots (tpm2, passphrase, recovery code), `vault_locked_after_reboot` by name | the slot rows |
 | 38 | `nodes` listed peers as gone with no reason; the cause (DNS EAI_AGAIN) was only in the wa-serve journal | nodes shows the relay's last detach reason when peers are missing | row |
 

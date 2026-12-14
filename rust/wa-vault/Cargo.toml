@@ -22,9 +22,13 @@ description = "The vault as a component: per-entry XChaCha20-Poly1305 secrets, b
 # - `zeroize`: opened values, ed25519 seeds and the root data key are wiped when the operation ends.
 # - `curve25519-dalek`: the fleet-sync envelope seals to a master's mesh identity (its ed25519 key, as
 #   X25519); ring has no static X25519 and no Edwards-to-Montgomery map. Already in the lockfile (wa-mesh-core).
+# - `ml-kem` (RustCrypto, FIPS 203, pinned exactly): the post-quantum half of the fleet-sync hybrid KEM
+#   (ML-KEM-768 + X25519). `hazmat` only un-hides `encapsulate_deterministic`, fed 32 bytes from ring's
+#   SystemRandom - the same thing `encapsulate_with_rng` does, without a second RNG stack.
 # - `wa-host-support`: the one owner of `<home>` resolution, for this node's `node.key`.
 [dependencies]
 curve25519-dalek = "4.1"
+ml-kem = { version = "=0.3.8", features = ["zeroize", "hazmat"] }
 wa-host-support = { path = "../wa-host-support" }
 wa-keystore = { path = "../wa-keystore" }
 chacha20poly1305 = "0.10"
