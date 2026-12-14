@@ -422,7 +422,7 @@ if [ "$ENSURE" = 1 ]; then
     # THIS commit's components.lock. A landing that only moves the lock lands here, and it is exactly the
     # landing whose nodes could not update at all (24/11).
     if [ "$PUBLISH" = 1 ]; then
-      components_step || true
+      ( components_step ) || say "components: the bundle step ended rc=$? - the node release above stands, and the lines above name why the bundle did not complete"
       publish_report
     fi
     exit 0
@@ -1010,7 +1010,9 @@ if [ "$PUBLISH" = 1 ]; then
       || fail "publish_failed: gh release create $TAG" 8
     say "published $TAG: https://github.com/$REPO_SLUG/releases/tag/$TAG"
   fi
-  components_step || true
+  # A SUBSHELL: the step's fail() exits, and the node release is already published by now - a components failure
+  # must not skip publish_report (publishing is on by default since 14/12, so it runs on every landing).
+  ( components_step ) || say "components: the bundle step ended rc=$? - the node release above stands, and the lines above name why the bundle did not complete"
   publish_report
 fi
 say "A node then needs nothing but this: bash scripts/deploy.sh (it fetches $TAG for its own triple,"
