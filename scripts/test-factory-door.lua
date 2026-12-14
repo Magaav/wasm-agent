@@ -107,6 +107,9 @@ local function shaped(a, label)
       label .. ": no line gives an order about turns or sends the reader to an operator - " .. line)
   end
   check(nexts == 1, label .. ": exactly one next: line")
+  -- A HINT QUOTES THE LEDGER (factory-boring item 8): never a range from a day, like "450-700 s (07/12)".
+  check(not tostring(a.note or ""):find("%d+%-%d+ m?i?n?s?") and not tostring(a.note or ""):find("%(%d%d/%d%d%)"),
+    label .. ": the note quotes no dated literal duration - " .. tostring(a.note))
   check(type(a.code) == "number", label .. ": it carries an exit code")
 end
 
@@ -624,6 +627,30 @@ do
   -- and one that did not finish is no release
   a = door.next((world({}, with({ base = MAIN, run = "release-2", result = "stopped", plan = { lua_only = "x" } }))))
   check(a.next == "wa factory release", "a Lua-only cut that stopped is no release: " .. a.next)
+end
+
+-- ------------------------------------------------------------------------------------------- the ledger's hints
+do
+  -- factory-boring item 8 (14/12): the hint text comes from the ledger, and no sample is said as such.
+  check(door.median_hint({ 600, 1500, 900 }, "a proof", "src") == "a proof took a median 15 min over the last 3 (src)", "a median of the samples, in minutes past 2 min")
+  check(door.median_hint({ 30, 50 }, "x", "src") == "x took a median 40 s over the last 2 (src)", "an even count averages the middle two")
+  check(door.median_hint({}, "a cut", "src") == "a cut: no measurement in src yet", "no sample: no number")
+  local many = {}
+  for index = 1, 30 do many[index] = index <= 10 and 9999 or 60 end
+  check(door.median_hint(many, "x", "s") == "x took a median 60 s over the last 20 (s)", "only the newest 20 samples count")
+  -- A proof running: the note is the median of the proof ledger the door already read.
+  local proofs = { ["/data/factory/proofs-1000.json"] = json.encode({ { sha = MAIN, verdict = "green", seconds = 1500 }, { sha = MAIN, verdict = "red", seconds = 600 }, { sha = MAIN, seconds = 900 } }),
+    ["/data/factory/prove-aaaaaaaaaaaa.pid"] = "4242 900\n" }
+  local a = door.land((world({ { "kill -0 4242", 0 } }, proofs)), { branch = "change/x" })
+  check(a.state == "proving" and a.note == "a proof took a median 15 min over the last 3 (landing-queue history --proves); this only reads", "the proving note is the proof ledger's median: " .. tostring(a.note))
+  -- Health judging: the note is health.log's phases, summed per verdict.
+  local log = table.concat({
+    "2026-12-13T23:56:33Z factory-health: 597d418c917c phases: waited 0s, suite 755s, confirm 0s (0 alone run(s)), bisect 0s",
+    "2026-12-14T12:26:23Z factory-health: 0557bf1491f0 phases: waited 0s, suite 2171s, confirm 59s (1 alone run(s)), bisect 0s",
+    "2026-12-14T13:41:33Z factory-health: 551eebdb0267 phases: waited 0s, suite 1939s, confirm 0s (0 alone run(s)), bisect 0s" }, "\n")
+  local files = { ["/repo/.git/wa-factory/health.log"] = log, ["/repo/.git/wa-factory/health.pid"] = "77\n" }
+  a = door.release((world({ { "kill -0 -- -77", 0 } }, files)), {})
+  check(a.state == "health is judging" and a.note == "a health verdict took a median 32 min over the last 3 (health.log phases); this only reads", "the health note is health.log's median: " .. tostring(a.note))
 end
 
 -- ------------------------------------------------------------------------------------------------- arguments

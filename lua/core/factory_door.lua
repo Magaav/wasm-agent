@@ -110,6 +110,107 @@ end
 
 local function fetch(F, repo) sh(F, "timeout 20 git -C " .. q(repo) .. " fetch -q origin") end
 
+-- THE HINTS QUOTE THE LEDGER, NOT A DAY (factory-boring item 8, measured 14/12: the notes said "a proof took
+-- 450-700 s (07/12)" and "a cut published in 7-13 min (07/12)" while proofs took 600-1500 s and health 36 min). Each
+-- duration a door quotes is the median of the newest samples of the record that times it, named with its source:
+--   proof    landing-queue.mjs history --proves (record.seconds)
+--   landing  landing-queue.mjs history (enqueued -> landed, per queue id)
+--   cut      <data>/land/release-*/journal.json (lua/core/release_measure.lua go_to_published)
+--   health   <git dir>/wa-factory/health.log ("phases:" lines, summed)
+-- No sample is said as such: a door never quotes a number nobody measured.
+local LEDGER_SAMPLES = 20
+
+local function span(seconds)
+  if seconds >= 120 then return tostring(math.floor(seconds / 60 + 0.5)) .. " min" end
+  return tostring(math.floor(seconds + 0.5)) .. " s"
+end
+
+-- <samples newest-last, what, source> -> the hint. Pure: the rows read it directly.
+function M.median_hint(samples, what, source)
+  local recent = {}
+  for index = math.max(1, #samples - LEDGER_SAMPLES + 1), #samples do
+    local value = tonumber(samples[index])
+    if value and value >= 0 then recent[#recent + 1] = value end
+  end
+  if #recent == 0 then return what .. ": no measurement in " .. source .. " yet" end
+  table.sort(recent)
+  local mid = math.floor((#recent + 1) / 2)
+  local median = #recent % 2 == 1 and recent[mid] or (recent[mid] + recent[mid + 1]) / 2
+  return what .. " took a median " .. span(median) .. " over the last " .. #recent .. " (" .. source .. ")"
+end
+
+-- The proof records, as `landing-queue.mjs history --proves --json` lists them (newest first), into seconds newest-last.
+local function proof_seconds(records)
+  local out = {}
+  for index = #(records or {}), 1, -1 do
+    local record = records[index]
+    if type(record) == "table" and tonumber(record.seconds) then out[#out + 1] = tonumber(record.seconds) end
+  end
+  return out
+end
+
+local function proof_hint(records)
+  return M.median_hint(proof_seconds(records), "a proof", "landing-queue history --proves")
+end
+
+local function landing_hint(F, repo, root)
+  local file = F.data_dir() .. "/factory/landings-" .. tostring(F.now()) .. ".json"
+  sh(F, "mkdir -p " .. q(F.data_dir() .. "/factory"))
+  sh(F, "node " .. q(root .. "/scripts/landing-queue.mjs") .. " history --json --limit 400 --repo " .. q(repo) .. " > " .. q(file), repo)
+  local rows = decode(F.read(file)) or {}
+  sh(F, "rm -f " .. q(file))
+  local attempts, order = {}, {}
+  for _, row in ipairs(type(rows) == "table" and rows or {}) do
+    local id = type(row) == "table" and row.queue_id or nil
+    if id then
+      if not attempts[id] then attempts[id] = {}; order[#order + 1] = id end
+      local a = attempts[id]
+      if row.action == "enqueued" then a.start = tonumber(row.at) end
+      if row.action == "landed" then a.landed = tonumber(row.at) end
+    end
+  end
+  local samples = {}
+  for _, id in ipairs(order) do
+    local a = attempts[id]
+    if a.start and a.landed and a.landed >= a.start then samples[#samples + 1] = { at = a.landed, s = a.landed - a.start } end
+  end
+  table.sort(samples, function(x, y) return x.at < y.at end)
+  local seconds = {}
+  for _, sample in ipairs(samples) do seconds[#seconds + 1] = sample.s end
+  return M.median_hint(seconds, "a landing", "landing-queue history, enqueued to landed")
+end
+
+local function cut_hint(F)
+  local dir = F.data_dir() .. "/land"
+  local names = {}
+  for _, name in ipairs(F.list(dir)) do
+    if tostring(name):match("^release%-") then names[#names + 1] = name end
+  end
+  table.sort(names)
+  local ok, measure = pcall(dofile, "lua/core/release_measure.lua")
+  local seconds = {}
+  for index = math.max(1, #names - LEDGER_SAMPLES + 1), #names do
+    local journal = decode(F.read(dir .. "/" .. names[index] .. "/journal.json"))
+    local s = ok and type(measure) == "table" and type(journal) == "table" and measure.go_to_published(journal) or nil
+    if s then seconds[#seconds + 1] = s end
+  end
+  return M.median_hint(seconds, "a cut", "release journals, go to published")
+end
+
+local function health_hint(F, repo)
+  local seconds = {}
+  for line in tostring(F.read(repo .. "/.git/wa-factory/health.log") or ""):gmatch("[^\n]+") do
+    local phases = line:match(" factory%-health: %x+ phases: (.+)$")
+    if phases then
+      local total = 0
+      for n in phases:gmatch("(%d+)s[,%s]") do total = total + tonumber(n) end
+      for n in phases:gmatch("(%d+)s$") do total = total + tonumber(n) end
+      seconds[#seconds + 1] = total
+    end
+  end
+  return M.median_hint(seconds, "a health verdict", "health.log phases")
+end
+
 -- A STOPPED LANE LANDS NOTHING, AND THE DOOR SAYS SO (factory-boring item 6, measured 14/12: `wa factory land` and
 -- `--approve` said "the lane lands it next" while the lane was STOPPED, and nobody saw it for 12 min). The lane's own
 -- answer (lane-owner.mjs status --json: {stopped: {at, why, request}}) is read whenever the door is about to say the
@@ -256,9 +357,9 @@ function M.land(F, opts)
         for _, line in ipairs(lines_of(aout ~= "" and aout or aerr, 4)) do facts[#facts + 1] = line end
         if acode ~= 0 then M.inner_refusal(facts, aout, aerr) end
         if acode ~= 0 then return answer(door, "approval refused", facts, "node " .. root .. "/scripts/lane-owner.mjs whoami", "it says who is asking and why the review lane refused", 1) end
-        return lane_answer(F, repo, root, door, "approved", facts, again, "the lane lands it next: it re-proves on a moved main, 5-11 min measured")
+        return lane_answer(F, repo, root, door, "approved", facts, again, "the lane lands it next: it re-proves on a moved main; " .. landing_hint(F, repo, root))
       end
-      return lane_answer(F, repo, root, door, "in the lane", facts, again, "the lane lands it by itself (5-11 min measured when main moved); this only reads")
+      return lane_answer(F, repo, root, door, "in the lane", facts, again, "the lane lands it by itself; " .. landing_hint(F, repo, root) .. "; this only reads")
     end
   end
 
@@ -268,7 +369,9 @@ function M.land(F, opts)
   local out = dir .. "/proofs-" .. tostring(F.now()) .. ".json"
   sh(F, "node " .. q(root .. "/scripts/landing-queue.mjs") .. " history --proves --json --limit 400 --repo " .. q(repo) .. " > " .. q(out), repo)
   local proof
-  for _, record in ipairs(decode(F.read(out)) or {}) do
+  local proofs = decode(F.read(out))
+  proofs = type(proofs) == "table" and proofs or {}
+  for _, record in ipairs(proofs) do
     if record.sha == sha then proof = record break end
   end
   sh(F, "rm -f " .. q(out))
@@ -293,7 +396,7 @@ function M.land(F, opts)
       return answer(door, "waits for review", facts, again .. " --approve",
         "approve only a diff you have read: a top-level session's approval is a self-review and the audit line says so")
     end
-    return lane_answer(F, repo, root, door, "requested", facts, again, "the lane lands it by itself (5-11 min measured when main moved); this only reads")
+    return lane_answer(F, repo, root, door, "requested", facts, again, "the lane lands it by itself; " .. landing_hint(F, repo, root) .. "; this only reads")
   end
   if proof and not opts.again then
     facts[#facts + 1] = "proof of " .. short(sha) .. ": " .. tostring(proof.verdict) .. " in " .. tostring(proof.seconds or "?") .. " s"
@@ -316,7 +419,7 @@ function M.land(F, opts)
       facts[#facts + 1] = "it began at " .. bsha .. " and the prover merged origin/main into the branch: the tip is " .. short(sha) .. " now, and it is the same proof"
       if last ~= "" then facts[#facts + 1] = "last line: " .. last end
       facts[#facts + 1] = "log: " .. blog
-      return answer(door, "proving", facts, again, "a proof took 450-700 s (07/12); this only reads")
+      return answer(door, "proving", facts, again, proof_hint(proofs) .. "; this only reads")
     end
   end
   local stamp = F.read(pidfile)
@@ -327,7 +430,7 @@ function M.land(F, opts)
       facts[#facts + 1] = "proving " .. at .. " for " .. tostring(F.now() - tonumber(started)) .. " s (pid " .. pid .. ")"
       if last ~= "" then facts[#facts + 1] = "last line: " .. last end
       facts[#facts + 1] = "log: " .. log
-      return answer(door, "proving", facts, again, "a proof took 450-700 s (07/12); this only reads")
+      return answer(door, "proving", facts, again, proof_hint(proofs) .. "; this only reads")
     end
     local _, tail = sh(F, "tail -n 5 " .. q(log) .. " 2>/dev/null | cut -c1-240")
     facts[#facts + 1] = "the proof of " .. short(sha) .. " ended and recorded no verdict"
@@ -363,7 +466,7 @@ function M.land(F, opts)
   end
   facts[#facts + 1] = "started the proof of " .. at .. " in " .. tree
   facts[#facts + 1] = "log: " .. log
-  return answer(door, "proving", facts, again, "a proof took 450-700 s (07/12); this only reads")
+  return answer(door, "proving", facts, again, proof_hint(proofs) .. "; this only reads")
 end
 
 -- ------------------------------------------------------------------------------------------- wa factory release
@@ -465,7 +568,7 @@ function M.release(F, opts)
     local _, last = sh(F, "f=$(ls -t " .. q(F.data_dir() .. "/release-lane") .. "/cut-*.log 2>/dev/null | head -1); grep '^land:' \"$f\" 2>/dev/null | tail -n 1 | cut -c1-200")
     facts[#facts + 1] = unit .. " is cutting a release"
     if last ~= "" then facts[#facts + 1] = "last step: " .. last end
-    return answer(door, "cutting", facts, again, "a cut published in 7-13 min (07/12); this only reads")
+    return answer(door, "cutting", facts, again, cut_hint(F) .. "; this only reads")
   end
   if journal and type(journal.publish) == "table" and journal.publish.state == "published" then
     facts[#facts + 1] = tostring(tag) .. " is published (cut " .. tostring(journal.run) .. ")"
@@ -502,7 +605,7 @@ function M.release(F, opts)
       return answer(door, "cut refused", facts, again, "after what the refusal names is settled", 1)
     end
     facts[#facts + 1] = "peers are not deployed by this release (--no-deploy): each takes it when it is updated"
-    return answer(door, "cut started", facts, again, "a cut published in 7-13 min (07/12); this only reads")
+    return answer(door, "cut started", facts, again, cut_hint(F) .. "; this only reads")
   end
   if judged == "red" then
     facts[#facts + 1] = "factory health judged " .. short(sha) .. " red at " .. tostring(record.at)
@@ -518,12 +621,12 @@ function M.release(F, opts)
   local group = tostring(F.read(repo .. "/.git/wa-factory/health.pid") or ""):match("%d+")
   if group and sh(F, "kill -0 -- -" .. group .. " 2>/dev/null") == 0 then
     facts[#facts + 1] = "a health run is alive (process group " .. group .. ")"
-    return answer(door, "health is judging", facts, again, "a verdict took 8-13 min per commit (07/12); this only reads")
+    return answer(door, "health is judging", facts, again, health_hint(F, repo) .. "; this only reads")
   end
   local hcode = sh(F, "setsid -f nice -n 19 bash " .. q(repo .. "/scripts/factory-health.sh") .. " --repo " .. q(repo) .. " >/dev/null 2>&1 < /dev/null")
   facts[#facts + 1] = hcode == 0 and "started factory health beside the train" or "factory health could not be started"
   return answer(door, hcode == 0 and "health started" or "health not started", facts, again,
-    hcode == 0 and "a verdict took 8-13 min per commit (07/12); this only reads" or nil, hcode == 0 and 0 or 1)
+    hcode == 0 and (health_hint(F, repo) .. "; this only reads") or nil, hcode == 0 and 0 or 1)
 end
 
 -- -------------------------------------------------------------------------------------------- wa factory deploy
@@ -658,7 +761,7 @@ function M.deploy(F, opts)
   local _, unit = sh(F, "systemctl --user list-units 'wa-deploy-*' --state=active,activating --plain --no-legend 2>/dev/null | awk '{print $1}' | tail -n 1")
   if unit ~= "" then
     facts[#facts + 1] = unit .. " is installing"
-    return answer(door, "installing", facts, read_again, "an install took 40-260 s (07/12); this only reads")
+    return answer(door, "installing", facts, read_again, "no ledger times the sentinel's install yet, so no duration is quoted; this only reads")
   end
   -- What the last installer said about THIS commit (the sentinel's deploy.out, from its last unit header).
   local log = F.data_dir() .. "/sentinel/deploy.out"
