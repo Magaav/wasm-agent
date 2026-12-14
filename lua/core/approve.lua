@@ -694,7 +694,55 @@ function M.decide_request(id, approve, note, opts)
   return { ok = true, request = row }
 end
 
+-- WHO DECIDES A REQUEST FROM THE COMMAND LINE (review 14/12). `/approve` typed in the TUI is the operator's own
+-- keyboard (a turn cannot type a slash command). `wa approve send|reject req-...` is a process, and any session's
+-- shell can start one - unsetting WA_SESSION_ID is one `env -u` away - so the env is not the answer: the
+-- process lineage is (the rule of scripts/lib/lane-guard.mjs). The CLI decides only when it runs on a terminal
+-- (setsid, the way out of the lineage, also drops the controlling terminal) and no wa process - a session, a
+-- serve or an operations supervisor/runner - is above it. Unknown is refused. `read(path)` is the test seam.
+local function proc_fields(text)
+  local tail = type(text) == 'string' and text:match('%)%s+(.*)$') or nil
+  if not tail then return nil end
+  local fields = {}
+  for word in tail:gmatch('%S+') do fields[#fields + 1] = word end
+  return fields
+end
+
+function M.who_asks(read, getenv)
+  read = read or function(path) local ok, text = pcall(host.read_file, path); return ok and text or nil end
+  getenv = getenv or function(name) return host.getenv and host.getenv(name) or nil end
+  for _, marker in ipairs({ 'WASM_AGENT_PROVENANCE', 'WASM_AGENT_IN_TURN', 'WA_OPERATION_SESSION' }) do
+    local value = tostring(getenv(marker) or '')
+    if value ~= '' then return marker .. ' is set: this runs inside agent work' end
+  end
+  local own = proc_fields(read('/proc/self/stat'))
+  if not own then return 'who is asking cannot be read (/proc/self/stat)' end
+  if (tonumber(own[5]) or 0) == 0 then return 'this process has no terminal (spawned or detached work)' end
+  local pid = tonumber(own[2]) or 0
+  for _ = 1, 40 do
+    if pid <= 1 then return nil end
+    local cmdline = read('/proc/' .. pid .. '/cmdline')
+    if type(cmdline) ~= 'string' then return 'process ' .. pid .. ' above this one cannot be read' end
+    local base = ((cmdline:match('^[^%z]*') or ''):match('([^/]+)$') or ''):gsub('^%-', '')
+    if base == 'wa' or base == 'wa.exe' or base:match('^wa%-operations') then
+      return 'a wa process (pid ' .. pid .. ', ' .. base .. ') is above this one: a session is asking, not the operator'
+    end
+    local stat = proc_fields(read('/proc/' .. pid .. '/stat'))
+    if not stat then return 'process ' .. pid .. ' above this one cannot be read' end
+    pid = tonumber(stat[2]) or 0
+  end
+  return 'the process chain above this one is too deep to read'
+end
+
 function M.act_request(say, ctx, action, id, text)
+  if ctx == nil and action ~= 'show' then
+    -- The command line (lua/core/init.lua passes no ctx); the TUI passes its own.
+    local why = M.who_asks()
+    if why then
+      say('  operator_request_not_operator: ' .. why .. '. Decide it at your own terminal or with /approve in the TUI.')
+      return { error = 'operator_request_not_operator', request = id, reason = why }
+    end
+  end
   if action == 'show' then
     local row = load_requests()[id]
     say('  ' .. (row and (row.state .. '  ' .. row.tool .. ' ' .. json.encode(row.args or {})) or 'operator_request_unknown'))

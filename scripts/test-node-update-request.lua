@@ -101,4 +101,30 @@ local other = run("try { await tools.session_debug({}); return 'ran' } catch (e)
 check(tostring(other.value):find('codemode_target_not_available', 1, true) ~= nil and count() == 2,
   'session_debug still refuses, filing nothing: ' .. tostring(other.value):sub(1, 300))
 
+-- 6. the command line decides only as the operator: process lineage, not the environment (review 14/12)
+local function tree(procs)
+  return function(path)
+    local pid, file = path:match('^/proc/([^/]+)/(%a+)$')
+    local p = procs[pid]; if not p then return nil end
+    if file == 'stat' then return pid .. ' (' .. p.base .. ') S ' .. p.ppid .. ' 1 1 ' .. p.tty .. ' 0' end
+    return p.argv
+  end
+end
+local noenv = function() return nil end
+local operator = tree({ self = { base = 'wa', ppid = 50, tty = 34816 }, ['50'] = { base = 'bash', ppid = 40, tty = 34816, argv = 'bash\0' },
+  ['40'] = { base = 'foot', ppid = 1, tty = 0, argv = '/usr/bin/foot\0' } })
+check(approve.who_asks(operator, noenv) == nil, 'wa approve typed at the operator\'s own shell decides')
+local session = tree({ self = { base = 'wa', ppid = 60, tty = 34816 }, ['60'] = { base = 'bash', ppid = 70, tty = 34816, argv = 'bash\0-c\0wa approve send req-x\0' },
+  ['70'] = { base = 'wa-operations-supervisor', ppid = 80, tty = 0, argv = '/home/v/.local/bin/wa-operations-supervisor\0' },
+  ['80'] = { base = 'wa', ppid = 50, tty = 34816, argv = '/home/v/.local/bin/wa\0' }, ['50'] = { base = 'bash', ppid = 1, tty = 34816, argv = 'bash\0' } })
+check(tostring(approve.who_asks(session, noenv)):find('a wa process', 1, true), 'a session\'s shell (WA_SESSION_ID unset) is refused by lineage')
+local detached = tree({ self = { base = 'wa', ppid = 1, tty = 0 } })
+check(tostring(approve.who_asks(detached, noenv)):find('no terminal', 1, true), 'setsid (no terminal) is refused')
+check(tostring(approve.who_asks(operator, function(n) return n == 'WASM_AGENT_IN_TURN' and '1' or nil end)):find('WASM_AGENT_IN_TURN', 1, true),
+  'a turn marker refuses even on an operator-looking tree')
+check(tostring(approve.who_asks(function() return nil end, noenv)):find('cannot be read', 1, true), 'unknown is refused')
+local io6 = recorder()
+local cli = approve.act_request(io6.say, nil, 'send', 'req-000000000000', nil)
+check(type(cli) == 'table' and (cli.error == 'operator_request_not_operator' or cli.error == nil), 'the CLI path asks who_asks first: ' .. json.encode(cli))
+
 print('node update request ok (' .. checks .. ' checks)')
