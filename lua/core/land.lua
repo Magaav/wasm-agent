@@ -1101,10 +1101,10 @@ end
 -- { ready = bool, why = <text>, next = <the one command that fixes it> } and is a field of this table so a
 -- test (or an operator's wrapper) replaces it without a vault or GitHub.
 M.release_checks = {}
-M.RELEASE_CHECK_ORDER = { "version", "signing", "publishing", "channel", "ancestry", "incoming", "assets", "identity" }
+M.RELEASE_CHECK_ORDER = { "version", "signing", "publishing", "channel", "ancestry", "incoming", "assets", "identity", "runner" }
 -- which step a check protects: a resume whose step is already settled does not ask again.
 M.RELEASE_CHECK_STEP = { version = "linux", signing = "sign", publishing = "publish", channel = "linux", ancestry = "artifacts",
-  incoming = "collect", assets = "gate", identity = "ship" }
+  incoming = "collect", assets = "gate", identity = "ship", runner = "collect" }
 
 function M.release_checks.signing(options)
   local signer, problem = M.signer(options)
@@ -1326,6 +1326,51 @@ function M.release_checks.identity(options)
     next = release_tree_fix(repo) }
 end
 
+-- THE CUT RUNS THE INSTALLED BINARY'S LUA (factory-boring item 22, 13/12). `wa factory release` executes the Lua
+-- embedded in (or installed beside) the running `wa`, not the tree it cuts: a fix to the cut in lua/core landed on
+-- main does nothing until a release carrying it is INSTALLED. Measured 13/12: a fix to the cut was landed, the cut
+-- was run, and it behaved exactly as before. A warning, never a refusal (the cut is how the fix ships): it names
+-- the commits the runner lacks and the order - release, install (wa factory deploy), then cut again.
+M.RELEASE_RUNNER_PATHS = "lua/core"
+
+-- -> the commit the running binary names, or nil. A field so a row replaces it without a second binary.
+function M.release_runner_commit()
+  local loaded, module = pcall(dofile, "lua/core/build_identity.lua")
+  if not loaded or type(module) ~= "table" then return nil end
+  local called, identity = pcall(module.identity)
+  local commit = called and type(identity) == "table" and tostring(identity.commit or "") or ""
+  return commit:match("^%x%x%x%x%x%x%x+$") and commit or nil
+end
+
+function M.release_checks.runner(options)
+  local repo = M.repo()
+  if not repo then return { ready = true, why = "no checkout to ask (collect refuses that by name)" } end
+  local main = rev(repo, "origin/main")
+  if not main then return { ready = true, why = "no origin/main in " .. slashes(repo) .. " to compare the runner with" } end
+  local runner = M.release_runner_commit()
+  if not runner then
+    return { ready = true, warning = "the running wa names no build commit, so whether this cut runs main's " ..
+        M.RELEASE_RUNNER_PATHS .. " is unknown",
+      why = "runner commit unknown" }
+  end
+  local known = rev(repo, runner)
+  if not known then
+    return { ready = true, warning = "the running wa was built from " .. runner:sub(1, 12) .. ", which " .. slashes(repo) ..
+        " does not have, so whether this cut runs main's " .. M.RELEASE_RUNNER_PATHS .. " is unknown",
+      why = "runner commit " .. runner:sub(1, 12) .. " not in the release tree" }
+  end
+  local log = git(nil, repo, "log --format=%h " .. known .. ".." .. main .. " -- " .. M.RELEASE_RUNNER_PATHS, 60)
+  local commits = {}
+  for sha in tostring(log.stdout or ""):gmatch("%x+") do commits[#commits + 1] = sha end
+  if #commits == 0 then
+    return { ready = true, why = "the running wa (" .. runner:sub(1, 12) .. ") carries main's " .. M.RELEASE_RUNNER_PATHS }
+  end
+  return { ready = true, why = "the running wa (" .. runner:sub(1, 12) .. ") is older than main's " .. M.RELEASE_RUNNER_PATHS,
+    warning = "this cut runs the INSTALLED wa (" .. runner:sub(1, 12) .. "), and main's " .. M.RELEASE_RUNNER_PATHS ..
+      " changed since in " .. #commits .. " commit(s) (newest " .. commits[1] .. "): those changes do not apply to THIS cut." ..
+      " Order for a fix to the cut: wa factory release, then wa factory deploy, then cut again" }
+end
+
 -- <options> [journal] -> rows { name, ready, why, next, error }, all_ready. Read-only.
 function M.release_preflight(options, journal)
   local rows, all = {}, true
@@ -1351,6 +1396,7 @@ function M.release_preflight_lines(rows)
   local lines = {}
   for _, row in ipairs(rows) do
     lines[#lines + 1] = string.format("release: %s: %s (%s)", row.name, row.ready == true and "ready" or "not ready", tostring(row.why))
+    if row.warning then lines[#lines + 1] = "release: warning: " .. tostring(row.warning) end
     if row.ready ~= true then lines[#lines + 1] = "release:   fix: " .. tostring(row.next) end
   end
   return lines

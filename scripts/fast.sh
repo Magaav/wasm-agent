@@ -2404,6 +2404,9 @@ check turn-note-shapes env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/te
 # then rewrote (release_signature_invalid ... signature_stale). It is wired here, and green, so the next drift is a
 # red row instead of a surprise at a release.
 check release-sign env WASM_AGENT_LUA_ROOT="$PWD" WA_FAST_BIN="$bin" WA_SCRIPT="$PWD/scripts/test-release-sign.lua" "$bin" --db "$work/release-sign.db"
+# factory-boring 22: the cut warns when the installed wa is older than main's lua/core it would run.
+mkdir -p "$work/release-runner-home"
+check release-runner-stale env HOME="$work/release-runner-home" WASM_AGENT_HOME="$work/release-runner-home/node" WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-release-runner-stale.lua" "$bin" --db "$work/release-runner-stale.db"
 # A SESSION OWNS ITS SELECTION (06/12): /provider or /model in one session moved every session on the node,
 # because the selection was one row per node. This fixture ran only in the full gate (its Lua half is in
 # fast-path.exclude: it needs real separate processes), so a landing could bring the shared row back unseen.
