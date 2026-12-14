@@ -6,6 +6,9 @@
 --  33. a replacement child is bound to its predecessor's worktree: `continue_from` (child or session id) or `worktree`
 --      finds a SETTLED direct child, refuses a running one or a tree a live sibling holds, and the new session's
 --      binding is the predecessor's tree (so its writes are not workspace_path_outside_binding).
+--   b. a cancelled or settled child never holds a slot: settled in the runtime, settled on its session row (even when
+--      this runtime's map still reads it unsettled - a cancel that never took effect there), lost, or completed.
+--   c. `list` answers this session's slots in the same call: each child's state and title, and used/limit/running.
 --  35. the orchestration-worker brief says what a child may do - commit locally, hand off, no push, no build lock, how
 --      to run one check - and it is the ONE brief: the child's system prompt carries no second, contradicting paragraph.
 local original_dofile = dofile
@@ -110,6 +113,33 @@ local empty = memory.start_session('', 'subagent', { user_id = owner, parent_ses
 local none, none_why = original_dofile('lua/core/workspaces.lua').inherit(memory, empty, foreign_ctx.session_id)
 check(none == nil and tostring(none_why):match('^continue_from_no_worktree'), '33: a predecessor with no tree is refused by name')
 sh('rm -rf ' .. tmp)
+
+-- b + c. slots ---------------------------------------------------------------------------------------------------
+local parent_b = memory.start_session('', 'parent-b', { user_id = owner })
+local ctx_b = { user_id = owner, role = 'master', session_id = parent_b, run_id = 'drive-run-b' }
+local function row_b(id, state)
+  x("INSERT INTO sessions(id,route_id,objective,parent_session_id,started_at,user_id,kind,child_id,profile,state,lease_until,title) "
+    .. "VALUES(?,'subagent','subagent',?,?,?,'child',?,'explore',?,?,?)", { 'sess-' .. id, parent_b, now, owner, id, state, now + 600, 'slice ' .. id })
+end
+local function runtime_b(id, state, settled)
+  receipts[id] = { subagent_id = id, session_id = 'sess-' .. id, profile = 'explore', parent_session_id = parent_b,
+    state = state, settled = settled, title = 'slice ' .. id, created_at = now }
+end
+runtime_b('b-cancelled', 'cancelled', true); row_b('b-cancelled', 'cancelled')
+runtime_b('b-stale', 'running', false); row_b('b-stale', 'cancelled')
+row_b('b-lost', 'lost'); row_b('b-done', 'completed'); row_b('b-paused-cancelled', 'cancelled')
+runtime_b('b-live', 'running', false); row_b('b-live', 'running')
+local listed = api.control({ action = 'list' }, ctx_b)
+check(type(listed.slots) == 'table', 'c: list carries the session\'s slots')
+check(listed.slots.used == 1 and #listed.slots.running == 1 and listed.slots.running[1] == 'b-live',
+  'b: only the running child holds a slot (used ' .. tostring(listed.slots.used) .. ': ' .. table.concat(listed.slots.running or {}, ',') .. ')')
+check(listed.slots.limit == nil or (listed.slots.free == math.max(0, listed.slots.limit - 1)), 'c: used/limit/free agree')
+local by_id = {}
+for _, item in ipairs(listed.subagents or {}) do by_id[item.subagent_id] = item end
+check(by_id['b-live'] and by_id['b-live'].state == 'running' and by_id['b-live'].title == 'slice b-live', 'c: each child with its state and slice title')
+check(by_id['b-lost'] and by_id['b-lost'].state == 'lost', 'c: children only the session rows know are listed too')
+local guard = api.slot_guard(ctx_b)
+check(guard == nil or listed.slots.limit == 1, 'b: the guard admits the next start while a slot is free')
 
 -- 35. the worker brief -------------------------------------------------------------------------------------------
 local worker = api.profiles()['orchestration-worker']

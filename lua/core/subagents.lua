@@ -904,7 +904,10 @@ local function running_children(ctx, sid)
     local id = tostring(task.subagent_id or task.task_id or '?')
     if task.state ~= 'unknown' then known[id] = true end
     if task.settled ~= true and tostring(task.parent_session_id or '') == sid then
-      ids[#ids + 1] = id
+      -- A SETTLED ROW FREES THE SLOT even when this runtime's map still reads the task unsettled (14/12: the guard
+      -- counted children whose cancel never took effect in the map). The session row is the one truth.
+      local rok, row = pcall(child_state().row, id)
+      if not (rok and row and child_state().SETTLED[tostring(row.state or '')]) then ids[#ids + 1] = id end
     end
   end
   local ok, rows = pcall(function() return child_state().live_children(sid) end)
@@ -1681,7 +1684,18 @@ function M.control(args, ctx)
   end
   if action == "await" then call.wait_ms = tonumber(args.wait_ms) or tonumber(args.timeout_ms) or 60000 end
   if action == "list" then
-    return merge_list(json.decode(host.subagent("list", json.encode({ owner_user = ctx.user_id, session = ctx.session_id }))), ctx)
+    local listed = merge_list(json.decode(host.subagent("list", json.encode({ owner_user = ctx.user_id, session = ctx.session_id }))), ctx)
+    -- THIS SESSION'S SLOTS IN THE SAME ANSWER (14/12: reading them took a status per child): what the slot guard
+    -- counts - running children and starts being admitted - against the limit, so "may I start one" is this read.
+    local sid = tostring(ctx.session_id or '')
+    if type(listed) == 'table' and not listed.error and sid ~= '' then
+      local running = running_children(ctx, sid)
+      local admitting = #slot_reservations(sid, tonumber(host.now()) or 0)
+      local limit = tool_policy.limit('subagent')
+      listed.slots = { used = #running + admitting, limit = limit, unlimited = limit == nil, running = running,
+        admitting = admitting, free = limit and math.max(0, limit - #running - admitting) or nil }
+    end
+    return listed
   end
   local result = json.decode(host.subagent(action, json.encode(call)))
   if type(result) ~= "table" then return { error = "subagent_runtime_error" } end
