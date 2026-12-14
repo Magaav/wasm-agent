@@ -1941,6 +1941,12 @@ check release-channel bash scripts/test-release-channel-e2e.sh
   # which path ran - plus the two named refusals (`term_switch_invalid`, `term_program_missing`) on
   # screen instead of a silent fall back. It SKIPs by name when the program is not beside `$bin`.
   WA_BIN="$bin" check term-remote-pty node scripts/test-term-remote-pty.mjs
+  # A NODE BESIDE A TERMINAL PROGRAM OF ANOTHER PROTOCOL (console-stream-2, phase A): the real binary in a pty,
+  # beside a stand-in wa-term of protocol 999. The refusal is named exactly once with both numbers, one line says
+  # what to do (install the pair from one build), the plain console still draws its prompt, and the binary's
+  # `term_protocol=` (--build-info) equals what the real wa-term beside it answers. On the base: printed twice,
+  # no advice, no term_protocol= (3 of 6 failed).
+  WA_BIN="$bin" check term-pair-mismatch python3 scripts/test-term-pair-mismatch.py "$bin"
   # ESC ENDS A RUN AT ONCE (change/esc-stops-now, items 1-4): the real binary in a private tmux pty against
   # a fixture that is both the rendezvous and the provider, pressing Esc in each of the five ways a run can
   # wait - before response headers (30 s hold), mid-stream after a 10 s silence, during a local shell, during

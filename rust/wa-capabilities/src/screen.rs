@@ -940,7 +940,7 @@ impl Inner {
     /// same refusal for as long as this session lasts.
     fn stop(&mut self, failure: Failure) -> Failure {
         if self.failure.is_none() {
-            eprintln!("wa: {}", failure.line());
+            for line in report_lines(&failure) { eprintln!("{line}") }
             self.failure = Some(failure.clone());
         }
         self.pipe = None;
@@ -1015,4 +1015,46 @@ fn program_path() -> Result<std::path::PathBuf, Failure> {
     Err(Failure::new(proto::code::PROGRAM_MISSING, format!(
         "no {} beside this node ({}): the installer places the pair together - install it there, or build it with 'cargo build -p wa-term --bin wa-term'",
         proto::PROGRAM, path.display())))
+}
+
+/// The terminal protocol this node speaks (`wa --build-info` says it as `term_protocol=`, so an installer that swaps
+/// `wa` alone - `scripts/fleet-install.sh` - can compare it with the `wa-term` already installed beside the target).
+pub fn term_protocol() -> u32 { proto::PROTOCOL }
+
+/// What to do about a mismatched pair, said once beside the refusal. `wa` and `wa-term` are built and installed
+/// together; a mismatch is always an install that replaced one of the two (console-stream-2, phase A rehearsal:
+/// the console named the mismatch and went on with plain lines, but never said how to get its terminal back).
+pub const PAIR_ADVICE: &str = "wa and wa-term are one pair: install both from one build ('wa update', scripts/deploy.sh or the release bundle). Until then this console draws plain lines.";
+
+/// The lines a refused terminal program is reported with - printed ONCE per session by `Inner::stop`, the one
+/// place a refusal is recorded (the console's `input_start` used to print the same line a second time).
+pub fn report_lines(failure: &Failure) -> Vec<String> {
+    let mut lines = vec![format!("wa: {}", failure.line())];
+    if failure.code == proto::code::PROTOCOL_MISMATCH { lines.push(format!("wa: {PAIR_ADVICE}")) }
+    lines
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::*;
+
+    #[test]
+    fn a_protocol_mismatch_says_both_numbers_and_what_to_do() {
+        let lines = report_lines(&Failure::mismatch(proto::PROTOCOL + 1));
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("wa: term_protocol_mismatch: "), "{lines:?}");
+        assert!(lines[0].contains(&format!("protocol {}", proto::PROTOCOL + 1)) && lines[0].contains(&format!("speaks {}", proto::PROTOCOL)), "{lines:?}");
+        assert!(lines[1].contains("one pair") && lines[1].contains("wa update"), "{lines:?}");
+    }
+
+    #[test]
+    fn another_refusal_is_one_line_with_no_pair_advice() {
+        let lines = report_lines(&Failure::new(proto::code::PROGRAM_MISSING, "no wa-term beside this node"));
+        assert_eq!(lines, vec!["wa: term_program_missing: no wa-term beside this node".to_string()]);
+    }
+
+    #[test]
+    fn the_node_states_the_protocol_it_speaks() {
+        assert_eq!(term_protocol(), proto::PROTOCOL);
+    }
 }

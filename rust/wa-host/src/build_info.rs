@@ -136,7 +136,7 @@ pub fn render() -> String {
     // loader already verified, or "embedded" for the compiled-in copy. One call, no path guessing here.
     let (lua_tree, lua_tree_digest) = crate::lua_tree_report();
     format!(
-        "version={}\ncommit={}\ntree={}\ndirty={}\nsource={}\nsource_shared={}\nbuilt_epoch={}\nancestors={}\nancestors_complete={}\nancestors_floor={}\nlua_tree={}\nlua_tree_digest={}\ndev={}\n",
+        "version={}\ncommit={}\ntree={}\ndirty={}\nsource={}\nsource_shared={}\nbuilt_epoch={}\nancestors={}\nancestors_complete={}\nancestors_floor={}\nlua_tree={}\nlua_tree_digest={}\nterm_protocol={}\ndev={}\n",
         product_version(),
         if COMMIT.is_empty() { "unknown" } else { COMMIT },
         if TREE.is_empty() { "unknown" } else { TREE },
@@ -149,6 +149,9 @@ pub fn render() -> String {
         if ANCESTORS_FLOOR.is_empty() { "unknown" } else { ANCESTORS_FLOOR },
         lua_tree,
         if lua_tree_digest.is_empty() { "-" } else { lua_tree_digest.as_str() },
+        // The terminal protocol of these bytes: `scripts/fleet-install.sh` swaps `wa` alone and compares this
+        // with the `wa-term` beside the target before it replaces anything (console-stream-2, phase A).
+        wa_capabilities::screen::term_protocol(),
         dev_line(),
     )
 }
@@ -424,7 +427,7 @@ mod tests {
     #[test]
     fn render_names_every_field_the_records_read() {
         let document = render();
-        for key in ["version=", "commit=", "tree=", "dirty=", "source=", "source_shared=", "built_epoch=", "ancestors=", "ancestors_complete=", "ancestors_floor=", "dev="] {
+        for key in ["version=", "commit=", "tree=", "dirty=", "source=", "source_shared=", "built_epoch=", "ancestors=", "ancestors_complete=", "ancestors_floor=", "term_protocol=", "dev="] {
             assert!(document.lines().any(|line| line.starts_with(key)), "missing {key} in:\n{document}");
         }
         assert!(document.ends_with('\n'), "the document is line-oriented");

@@ -5638,8 +5638,9 @@ pub extern "C-unwind" fn input_start(l: *mut LuaState) -> c_int {
             // this process takes the screen: a program that is missing, or that speaks another
             // protocol, is refused BY NAME here, never discovered mid-frame. Today's path
             // (`Screen::Local`) never returns one, so this is dead on the default path.
-            if let Some(failure) = state.transcript.attach_error() {
-                eprintln!("wa: {}", failure.line());
+            // The refusal was already printed, once, where it was recorded (`screen.rs` `Inner::stop`,
+            // with what to do about a mismatched pair); printing it here too said it twice.
+            if state.transcript.attach_error().is_some() {
                 unsafe { wa_host_support::lua::lua_pushnil(l) };
                 return 1;
             }
