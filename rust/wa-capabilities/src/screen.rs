@@ -509,7 +509,9 @@ impl Screen {
     pub fn expire_notice(&mut self, _now: std::time::Instant) -> bool {
         // THE PROGRAM SPEAKS FIRST on the stream wire: its own clock took the notice away and said so
         // (`notice_expired`); asking is the reply wire's 8 Hz poll.
-        if self.remote.streams() { return self.remote.take_event("notice_expired") }
+        // The program's clock only says the notice is due; the call that takes it away is made here, under the
+        // console's lock, so it never lands between two calls of a frame (review finding 4).
+        if self.remote.streams() && !self.remote.take_event("notice_expired") { return false }
         self.remote.want_bool("expire_notice", json!([]))
     }
     pub fn on_pin(&self, row: usize) -> bool {
@@ -566,7 +568,8 @@ impl Screen {
     /// a caller redraws then and only then (`host::refresh_children`, on the tick the status row uses).
     pub fn editor_tick(&mut self) -> bool {
         // The strip's carousel is the program's clock on the stream wire (`editor_tick` event).
-        if self.remote.streams() { return self.remote.take_event("editor_tick") }
+        // Called only when the program said the strip moves: an idle console with a still strip makes no call.
+        if self.remote.streams() && !self.remote.take_event("editor_tick") { return false }
         self.remote.want("editor_tick", json!([])).ok().and_then(|value| value.as_bool()).unwrap_or(false)
     }
 
@@ -942,6 +945,9 @@ impl Heard {
 /// product code. Read once per process.
 pub const WIRE_REPLY_FILE: &str = "term-wire.reply";
 
+/// How many calls nobody waits for may be in flight before the next one waits for the program to catch up.
+const UNREAD_BOUND: usize = 50_000;
+
 pub fn default_wire() -> proto::Wire {
     static WIRE: std::sync::OnceLock<proto::Wire> = std::sync::OnceLock::new();
     *WIRE.get_or_init(|| {
@@ -1002,6 +1008,10 @@ impl Inner {
     /// shape); on the stream wire it is queued for the writer thread and this returns at once.
     fn send_only(&mut self, method: &str, args: Value) {
         if self.wire != proto::Wire::Stream { let _ = self.exchange(method, args); return }
+        // BACKPRESSURE (review finding 9): the queue and `unread` grow only by what is in flight; a loop that writes
+        // and never reads `dirty` waits here for the program once that is UNREAD_BOUND calls.
+        let in_flight = self.stream.as_ref().map(|stream| stream.heard.0.lock().unwrap_or_else(|e| e.into_inner()).unread.len()).unwrap_or(0);
+        if in_flight >= UNREAD_BOUND { self.settle(); }
         let started = wire_trace().map(|_| std::time::Instant::now());
         let sent = self.send_stream(method, args, false);
         if let (Some(path), Some(started)) = (wire_trace(), started) { trace_call(path, method, started.elapsed(), sent.is_ok()); }
@@ -1035,11 +1045,15 @@ impl Inner {
         let (lock, wake) = &*heard;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         let answer = loop {
-            if let Some(answer) = state.answers.remove(&seq) { break answer }
+            // A REFUSAL ALREADY HEARD WINS (review finding 2): a call nobody waited for, refused before this one, can
+            // be read in the same breath as this call's answer - and drawing that answer would draw past a broken
+            // program, which the reply wire never does. While this call waits, nothing later is sent (this borrow
+            // holds the session), so a failure here is never a later call's.
             if let Some(failure) = state.failure.clone() {
                 drop(state);
                 return Err(self.stop(failure));
             }
+            if let Some(answer) = state.answers.remove(&seq) { break answer }
             state = wake.wait(state).unwrap_or_else(|e| e.into_inner());
         };
         state.waiting.remove(&seq);
@@ -1185,22 +1199,29 @@ impl Stream {
                 match incoming {
                     proto::Incoming::Answer { seq, result, dirty, code } => {
                         state.dirty = dirty; state.code = code;
+                        // The name first: `applied_up_to` prunes `unread` through this seq (review finding 1).
+                        let unread_method = state.unread.remove(&seq);
                         state.applied_up_to(seq);
                         if state.waiting.contains(&seq) {
                             state.answers.insert(seq, result);
                         } else if let Err(mut failure) = result {
                             // A call nobody waited for was refused: the session stops at the next call, by name.
-                            let method = state.unread.get(&seq).cloned().unwrap_or_else(|| format!("call {seq}"));
+                            let method = unread_method.unwrap_or_else(|| format!("call {seq}"));
                             failure.message = format!("answering '{method}': {}", failure.message);
                             if state.failure.is_none() { state.failure = Some(failure) }
                         }
                     }
                     proto::Incoming::Ack { seq, dirty, code } => { state.dirty = dirty; state.code = code; state.applied_up_to(seq); }
-                    proto::Incoming::Event { why, dirty, code } => { state.dirty = dirty || state.dirty; state.code = code; state.events.insert(why); }
+                    // An event's `code` is not applied: the clock never changes the blocks, and its value could be older
+                    // than an answer that overtook it on the way out (review finding 3).
+                    proto::Incoming::Event { why, dirty, .. } => { state.dirty = dirty || state.dirty; state.events.insert(why); }
                 }
                 wake.notify_all();
             }).ok()
         };
+        if writer.is_none() || reader.is_none() {
+            fail(&heard, Failure::new(proto::code::CALL_FAILED, "the terminal wire's threads could not start"));
+        }
         Stream { to: Some(queue), heard, seq: 0, writer, reader }
     }
 }
@@ -1232,8 +1253,11 @@ fn trace_call(path: &std::path::Path, method: &str, took: std::time::Duration, o
     use std::io::Write as _;
     let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0);
     let thread = std::thread::current().name().unwrap_or("-").to_string();
+    // ONE write per line: the stream wire's reader thread appends beside the console's thread, and `writeln!` on a
+    // File is several writes - two threads interleaved them into torn lines (measured 14/12).
+    let line = format!("{at}\t{thread}\t{method}\t{}\t{ok}\n", took.as_micros());
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "{at}\t{thread}\t{method}\t{}\t{ok}", took.as_micros());
+        let _ = file.write_all(line.as_bytes());
     }
 }
 

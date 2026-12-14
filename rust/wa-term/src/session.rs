@@ -44,6 +44,12 @@ impl Session {
     /// The flag the node gates its frames on.
     pub fn dirty(&self) -> bool { self.transcript.dirty }
 
+    /// What only time changes, asked WITHOUT changing anything (the stream wire's clock): a notice whose time is up,
+    /// and a spawned-agents strip that would slide. The node answers an event with the one real call
+    /// (`expire_notice`, `editor_tick`) under its own console lock, so the clock never lands inside a frame.
+    pub fn notice_due(&self) -> bool { self.transcript.notice_expired(std::time::Instant::now()) }
+    pub fn strip_moves(&self) -> bool { self.editor.strip_moves() }
+
     /// One call, answered: its value, or the refusal this program names.
     ///
     /// An unknown method is `term_unknown_method` (a node newer than this program), never a silent

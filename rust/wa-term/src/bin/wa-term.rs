@@ -14,7 +14,8 @@
 //! * `stream` - every call carries its `seq`; only a call that asks (`reply: true`) is answered, the rest are
 //!   acknowledged in batches (`ack`, sent once everything the node wrote so far has been read and applied); and
 //!   the program SPEAKS FIRST when a frame is due without a call: a notice whose time is up, the spawned-agents
-//!   strip's carousel. Those were the node's 8 Hz wire poll (`expire_notice`, `editor_tick`, `last_is_code`).
+//!   strip's carousel. Those were the node's 8 Hz wire poll (`expire_notice`, `editor_tick`, `last_is_code`): the
+//!   clock only LOOKS and says so, and the node makes the one real call when it hears it.
 //!   Two threads write stdout - the main loop and the clock - so stdout is one mutex, and neither thread holds
 //!   the session while it writes: a node that is slow to read can block a write, never the session.
 //!
@@ -99,12 +100,6 @@ fn last_is_code(session: &mut Session) -> bool {
     session.handle(&ask).ok().and_then(|value| value.as_bool()).unwrap_or(false)
 }
 
-/// A call the clock makes on the session itself; true when it changed what a frame shows.
-fn tick(session: &mut Session, method: &str) -> bool {
-    let ask = proto::Call { method: method.into(), args: Vec::new(), seq: None, reply: true };
-    session.handle(&ask).ok().and_then(|value| value.as_bool()).unwrap_or(false)
-}
-
 /// The stream wire: sequenced calls, answers only where asked, batched acks, and a clock that speaks first.
 fn stream_wire(mut input: BufReader<std::io::Stdin>, out: BufWriter<std::io::Stdout>) -> i32 {
     let session = Arc::new(Mutex::new(Session::new()));
@@ -117,15 +112,15 @@ fn stream_wire(mut input: BufReader<std::io::Stdin>, out: BufWriter<std::io::Std
         std::thread::Builder::new().name("wa-term-clock".into()).spawn(move || {
             while !done.load(std::sync::atomic::Ordering::SeqCst) {
                 std::thread::sleep(std::time::Duration::from_millis(CLOCK_MS));
+                // ONLY LOOKS (review finding 4): the clock changes nothing - the node makes the one real call when it
+                // hears the event, under its console lock, so a notice never vanishes between two calls of a frame.
+                // `code` is not the clock's to say (a tick never changes the blocks; review finding 3), so events carry
+                // false and the node ignores it.
                 let events: Vec<serde_json::Value> = {
-                    let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
+                    let session = session.lock().unwrap_or_else(|e| e.into_inner());
                     let mut said = Vec::new();
-                    for (method, why) in [("expire_notice", "notice_expired"), ("editor_tick", "editor_tick")] {
-                        if tick(&mut session, method) {
-                            let code = last_is_code(&mut session);
-                            said.push(proto::event(why, session.dirty(), code));
-                        }
-                    }
+                    if session.notice_due() { said.push(proto::event("notice_expired", session.dirty(), false)); }
+                    if session.strip_moves() { said.push(proto::event("editor_tick", session.dirty(), false)); }
                     said
                 };
                 if events.is_empty() { continue }

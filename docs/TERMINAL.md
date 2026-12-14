@@ -274,9 +274,11 @@ synchronized update on a terminal).
   acknowledges those in batches (`ack`, once it has read everything sent so far). A reader thread drains the
   program's stdout whatever the turn is doing, so a full pipe in either direction is never a deadlock
   (`term_remote` `a_full_pipe_both_ways_does_not_deadlock`). The program SPEAKS FIRST when only time changed the
-  screen: a notice whose two seconds are up (`notice_expired`) and the spawned-agents strip's carousel
-  (`editor_tick`); and it carries `code` (the last block is a code block) on every answer, ack and event. That
-  replaced the node's 8 Hz wire poll (`expire_notice`, `editor_tick`, `last_is_code`): an idle console went from
+  screen: a notice whose two seconds are up (`notice_expired`) and a spawned-agents strip that would slide
+  (`editor_tick`). Its clock only LOOKS - it changes nothing - and the node answers the event with the one real call
+  (`expire_notice`, `editor_tick`) under its console lock, so nothing changes between two calls of one frame. The
+  program also carries `code` (the last block is a code block) on every answer and ack. That replaced the node's
+  8 Hz wire poll (`expire_notice`, `editor_tick`, `last_is_code` on every idle wait): an idle console went from
   20.8 wire calls a second to 1.4 (measured, console-stream-2 REPORT.md). `dirty` is read after the calls already
   sent are applied, so a write still in the pipe is never taken for "nothing to draw".
 - **The old wire for one release.** While the file `<home>/.wasm-agent/term-wire.reply` EXISTS when a console starts,

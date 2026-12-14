@@ -342,18 +342,23 @@ fn a_protocol_2_program_is_refused_by_a_protocol_3_node() {
 }
 
 /// A FULL PIPE IN BOTH DIRECTIONS IS NOT A DEADLOCK. The program says ~1.3 MB first (events) and reads nothing until
-/// it is done; the node meanwhile sends ~4 MB of calls it does not wait for, then one it does. Each pipe holds 64 KB:
-/// a node that wrote on the caller's thread and read only for an answer would block on the full stdin while the
-/// program blocks on the full stdout. Here the writer thread owns stdin, the reader thread drains stdout, and the
-/// caller only queues - so the answer arrives.
+/// it is done; the node meanwhile sends ~4 MB of calls it does not wait for. Each pipe holds 64 KB: a node that wrote
+/// on the caller's thread and read only for an answer would block on the full stdin while the program blocks on the
+/// full stdout. Here the writer thread owns stdin, the caller only queues, and the reader thread drains stdout while
+/// NOBODY WAITS FOR ANYTHING: the program's marker file (written once its last event is out) must appear before the
+/// node makes a single call it waits for (review finding 6: a reader that drained only for a waiter would pass a
+/// row that asked first).
 #[cfg(unix)]
 #[test]
 fn a_full_pipe_both_ways_does_not_deadlock() {
     let v = wa_term_proto::PROTOCOL;
     let event = format!(r#"{{"v":{v},"event":"editor_tick","dirty":false,"code":false}}"#);
+    let marker = scratch("full-pipe-marker").join("events-out");
+    let marker_text = marker.display().to_string();
     let body = format!(
         r#"read line; printf '{{"v":{v},"ok":{{"protocol":{v},"program":"wa-term"}},"dirty":false}}\n'
 yes '{event}' | head -n 20000
+touch '{marker_text}'
 while read -r line; do
   case "$line" in *'"reply":true'*)
     seq=$(printf '%s' "$line" | sed -n 's/.*"seq":\([0-9]*\).*/\1/p')
@@ -363,6 +368,7 @@ done"#);
     let script = fake("full-pipe", &body);
     let (done, outcome) = std::sync::mpsc::channel();
     let path = script.clone();
+    let seen = marker.clone();
     std::thread::spawn(move || {
         let mut screen = Screen::remote_with(&path, wa_term_proto::Wire::Stream);
         assert!(screen.attach_error().is_none(), "the handshake answered");
@@ -370,16 +376,23 @@ done"#);
         let started = std::time::Instant::now();
         for _ in 0..20000 { screen.write(&line); }
         let queued = started.elapsed();
+        // No call that waits yet: the program can only finish its 1.3 MB if the reader drains it on its own.
+        let mut drained = false;
+        while started.elapsed() < std::time::Duration::from_secs(30) {
+            if seen.exists() { drained = true; break }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         let frame = screen.render(40, 10);
-        let _ = done.send((queued, started.elapsed(), frame, screen.editor_tick()));
+        let _ = done.send((queued, started.elapsed(), frame, drained));
     });
-    let (queued, answered, frame, ticked) = outcome.recv_timeout(std::time::Duration::from_secs(60))
+    let (queued, answered, frame, drained) = outcome.recv_timeout(std::time::Duration::from_secs(60))
         .expect("DEADLOCK: no answer within 60 s with both pipes full");
+    assert!(drained, "the program's 1.3 MB of events were read while nobody waited for an answer");
     assert_eq!(frame, "", "the fake answers an empty frame");
-    assert!(ticked, "the program's events were read while the node was writing (editor_tick was heard)");
     assert!(queued < std::time::Duration::from_secs(5), "20000 writes the caller does not wait for are queued, not round trips ({queued:?})");
     eprintln!("full pipe: 20000 writes queued in {queued:?}, the answer after {answered:?}");
     forget(&script);
+    forget(&marker);
 }
 
 /// THE PROGRAM SPEAKS FIRST: a notice's two seconds run out on the program's own clock, and the node hears
@@ -409,8 +422,16 @@ fn a_refused_call_nobody_waited_for_stops_the_session_by_name() {
     let mut screen = Screen::remote_with(program(), wa_term_proto::Wire::Stream);
     assert!(screen.attach_error().is_none());
     screen.set_scrollbar("banana"); // `scrollbar` refuses a name it does not know (term_bad_message)
+    // The refusal and the next answer can be read in one breath (review finding 2): run it many times, so a race
+    // that let the answer win would show up as a frame.
     let frame = screen.render(40, 10);
     assert_eq!(frame, "", "no frame after the refusal");
+    for round in 0..30 {
+        let mut again = Screen::remote_with(program(), wa_term_proto::Wire::Stream);
+        again.write("something to draw\n");
+        again.set_scrollbar("banana");
+        assert_eq!(again.render(40, 10), "", "round {round}: a frame was drawn past the refusal");
+    }
     let failure = screen.attach_error().expect("the session is stopped");
-    assert!(failure.message.contains("scrollbar"), "the refusal names the call: {}", failure.message);
+    assert!(failure.message.contains("answering 'scrollbar'"), "the refusal names the call: {}", failure.message);
 }

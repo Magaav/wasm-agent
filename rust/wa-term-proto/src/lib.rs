@@ -189,6 +189,11 @@ pub fn parse_incoming(message: &Value) -> Result<Incoming, Failure> {
     if let Some(why) = message.get("event").and_then(Value::as_str) {
         return Ok(Incoming::Event { why: why.to_string(), dirty, code: code_last });
     }
+    // The program's refusal of a line it could not read has no seq: it is the session's failure, in the program's
+    // own words (review finding 7), never "a message with no seq".
+    if message.get("err").is_some() && message.get("seq").is_none() {
+        return Err(parse_reply(message).expect_err("an err is a refusal"));
+    }
     let seq = message.get("seq").and_then(Value::as_u64)
         .ok_or_else(|| Failure::new(code::BAD_MESSAGE, format!("a stream message with no seq, ack or event: {}", head(&message.to_string()))))?;
     let result = match parse_reply(message) {
@@ -382,6 +387,8 @@ mod tests {
             Incoming::Event { why: "notice_expired".into(), dirty: true, code: false });
         assert_eq!(parse_incoming(&json!({ "v": PROTOCOL, "ok": 1 })).unwrap_err().code, "term_bad_message", "an answer with no seq");
         assert_eq!(parse_incoming(&json!({ "v": PROTOCOL - 1, "ack": 1 })).unwrap_err().code, "term_protocol_mismatch");
+        let unread = Failure::new(code::BAD_MESSAGE, "a message that is not JSON");
+        assert_eq!(parse_incoming(&err(&unread)).unwrap_err(), unread, "the program's refusal of a line keeps its own words");
     }
 
     #[test]

@@ -579,8 +579,12 @@ impl Editor {
     /// says whether anything on the strip has to be drawn again. The host calls this on the tick it already
     /// draws the status row on, so the two facts move to one clock; a strip whose commentary fits its row
     /// costs no frame at all.
+    /// Whether a `tick` would move the strip - asked without moving it (the stream wire's clock asks this and lets the
+    /// node make the one `editor_tick` call, so nothing changes between two calls of one of the node's frames).
+    pub fn strip_moves(&self) -> bool { self.children.iter().any(|child| self.commentary_moves(child)) }
+
     pub fn tick(&mut self) -> bool {
-        if !self.children.iter().any(|child| self.commentary_moves(child)) { return false; }
+        if !self.strip_moves() { return false; }
         self.children_phase = self.children_phase.wrapping_add(1);
         true
     }
