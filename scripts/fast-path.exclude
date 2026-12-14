@@ -71,7 +71,6 @@ scripts/test-wave-truncated-registry.lua  # lua error: [string "scripts/test-wav
 scripts/test-web-http-native.lua  # lua error: [string "scripts/test-web-http-native.lua"]:3: native recoverable human handoff
 scripts/test-worker-integrate.lua  # lua error: [string "scripts/test-worker-integrate.lua"]:4: assertion failed!
 scripts/test-workspace-cwd.lua  # lua error: [string "scripts/test-workspace-cwd.lua"]:6: assertion failed!
-scripts/test-workspace-release.lua  # lua error: /t/lua/core/memory.lua:534: no such table: sessions
 scripts/test-workspace-root-recovery.lua  # lua error: [string "scripts/test-workspace-root-recovery.lua"]:9: assertion failed!
 # test-update-treeless.lua (fleet-update, 21/11): needs a cwd outside any git tree and WA_INSTALL_DIR, which
 # scripts/test.sh gives it (gate_run row "update treeless ok"); alone in the fast path it reads the land tree as

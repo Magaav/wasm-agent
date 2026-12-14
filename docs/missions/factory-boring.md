@@ -37,7 +37,7 @@ Status words: OPEN, DONE (landed, commit named), PARTIAL. "Done" means on main (
 | 14 | flaky timing rows: `nodes-probe-not-attached` (probe_pending ~625 ms), subagent `session_row` race (row written after waiters wake, subagents.rs:1453), vault latency p95 under disk load | fix the race in main's code (row written before notify); timing rows grade the median (vault: DONE d79f84ef7); a flaky row has an owner and a fix date | the rows run 20x under load in a gate |
 | 15 | `WA_FAST_ROWS=<file>` refuses shell checks (`unknown_row`, `empty_request`) | `fast.sh` accepts a check name in `WA_FAST_ROWS` and runs it alone | row |
 | 16 | the landing train never fired (#177/#178 one at a time) | DONE 2e204fafc (runner hands over the whole train); keep: each landing logs its train decision | `test-landing-queue-train.mjs` |
-| 17 | a 20 GB child scratch pushed the disk over the 85% cap; four rows went red at the door | per-child disk budget; `session_worktree` release reclaims untracked scratch; `wa clean` covers `~/.wasm-agent/tmp` (14 GB outside it) | row |
+| 17 | a 20 GB child scratch pushed the disk over the 85% cap; four rows went red at the door | DONE (release half): `session_worktree` release reclaims IGNORED files with the tree (build output, caches; `.gitignore` now names `.cargo-target/`, `.target*/`, `.scratch*/`) and keeps untracked non-ignored files as evidence, refusing by name (`workspace_release_untracked_evidence: <paths>`); a live run or unresolved operation leaves the tree untouched. Open: per-child disk budget; `wa clean` covers `~/.wasm-agent/tmp` (14 GB outside it) | `test-workspace-release.lua` (fast path) |
 
 ## D. Install and update are boring
 
