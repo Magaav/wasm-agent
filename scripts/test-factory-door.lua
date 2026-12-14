@@ -144,6 +144,25 @@ do
   a = door.land(F, { branch = "change/x", approve = true })
   shaped(a, "land/approved")
   check(a.state == "approved" and did(ran, "queue.mjs' approve 'change/x' " .. SHA), "--approve approves exactly this branch and commit")
+  check(a.next == "wa factory land change/x", "a running lane: the next command reads it again")
+  -- THE LANE IS STOPPED (factory-boring item 6, 14/12): "the lane lands it next" was said for 12 min of a STOPPED lane.
+  local stopped = { "lane-owner.mjs' status --json", 0, json.encode({ stopped = { at = "2026-12-14T12:30:00Z", why = "red landing #177", request = 177 } }) }
+  F, ran = world({ stopped, review[1], review[2], review[3] })
+  a = door.land(F, { branch = "change/x", approve = true })
+  shaped(a, "land/approved, lane stopped")
+  local said = table.concat(a.facts, "\n")
+  check(a.state == "approved, lane STOPPED" and has(said, "lane STOPPED since 2026-12-14T12:30:00Z (#177)") and has(said, "clear: node /repo/scripts/lane-owner.mjs clear"),
+    "an approval on a STOPPED lane names the stop, its landing and its clear: " .. said)
+  check(a.next == "node /repo/scripts/lane-owner.mjs clear" and not has(tostring(a.note), "lands it next"), "and the next command is the clear, never 'the lane lands it next'")
+  F = world({ stopped, { "queue.mjs' status --json", 0, json.encode({ { id = 7, sha = SHA } }) }, { "queue.mjs' show 7", 0, json.encode({ transitions = { { state = "queued", at = "t0" } } }) } })
+  a = door.land(F, { branch = "change/x" })
+  shaped(a, "land/in the lane, lane stopped")
+  check(a.state == "in the lane, lane STOPPED", "a commit in a STOPPED lane says so: " .. a.state)
+  F = world({ stopped, { "lane-owner.mjs' request", 0, "queued #9: change/x@aaaaaaaaaaaa" } },
+    { ["/data/factory/proofs-1000.json"] = json.encode({ { sha = SHA, verdict = "green", seconds = 456 } }) })
+  a = door.land(F, { branch = "change/x" })
+  shaped(a, "land/requested, lane stopped")
+  check(a.state == "requested, lane STOPPED", "a request queued on a STOPPED lane says so: " .. a.state)
 end
 do
   local green = { ["/data/factory/proofs-1000.json"] = json.encode({ { sha = MAIN, verdict = "red" }, { sha = SHA, verdict = "green", seconds = 456 } }) }

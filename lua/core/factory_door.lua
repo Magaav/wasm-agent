@@ -110,6 +110,22 @@ end
 
 local function fetch(F, repo) sh(F, "timeout 20 git -C " .. q(repo) .. " fetch -q origin") end
 
+-- A STOPPED LANE LANDS NOTHING, AND THE DOOR SAYS SO (factory-boring item 6, measured 14/12: `wa factory land` and
+-- `--approve` said "the lane lands it next" while the lane was STOPPED, and nobody saw it for 12 min). The lane's own
+-- answer (lane-owner.mjs status --json: {stopped: {at, why, request}}) is read whenever the door is about to say the
+-- lane will land something; stopped, the answer names it and its clear, and the next command is that clear.
+local function lane_answer(F, repo, root, door, state, facts, again, note)
+  local _, out = sh(F, "node " .. q(root .. "/scripts/lane-owner.mjs") .. " status --json", repo)
+  local stop = (decode(out) or {}).stopped
+  if type(stop) ~= "table" then return answer(door, state, facts, again, note) end
+  local request = stop.request
+  if type(request) == "table" then request = request.id or request.queue_id end
+  local clear = "node " .. root .. "/scripts/lane-owner.mjs clear"
+  facts[#facts + 1] = "lane STOPPED since " .. tostring(stop.at or "?") .. (request and (" (#" .. tostring(request) .. ")") or "")
+    .. ": " .. tostring(stop.why or "no reason recorded"):sub(1, 200) .. "; clear: " .. clear
+  return answer(door, state .. ", lane STOPPED", facts, clear, "nothing lands while the lane is STOPPED; after the clear: " .. again)
+end
+
 -- WHAT HEALTH SAID ABOUT <sha> (factory-boring item 4, law 17): the record the factory reads (F.health_record, its
 -- seam), judged by the ONE function `wa factory status` judges it with (lua/core/land.lua M.health_judgement).
 -- -> "green" | "red" | "not judged" | nil (the record is about another commit), and the record itself.
@@ -222,9 +238,9 @@ function M.land(F, opts)
         for _, line in ipairs(lines_of(aout ~= "" and aout or aerr, 4)) do facts[#facts + 1] = line end
         if acode ~= 0 then M.inner_refusal(facts, aout, aerr) end
         if acode ~= 0 then return answer(door, "approval refused", facts, "node " .. root .. "/scripts/lane-owner.mjs whoami", "it says who is asking and why the review lane refused", 1) end
-        return answer(door, "approved", facts, again, "the lane lands it next: it re-proves on a moved main, 5-11 min measured")
+        return lane_answer(F, repo, root, door, "approved", facts, again, "the lane lands it next: it re-proves on a moved main, 5-11 min measured")
       end
-      return answer(door, "in the lane", facts, again, "the lane lands it by itself (5-11 min measured when main moved); this only reads")
+      return lane_answer(F, repo, root, door, "in the lane", facts, again, "the lane lands it by itself (5-11 min measured when main moved); this only reads")
     end
   end
 
@@ -257,7 +273,7 @@ function M.land(F, opts)
       return answer(door, "waits for review", facts, again .. " --approve",
         "approve only a diff you have read: a top-level session's approval is a self-review and the audit line says so")
     end
-    return answer(door, "requested", facts, again, "the lane lands it by itself (5-11 min measured when main moved); this only reads")
+    return lane_answer(F, repo, root, door, "requested", facts, again, "the lane lands it by itself (5-11 min measured when main moved); this only reads")
   end
   if proof and not opts.again then
     facts[#facts + 1] = "proof of " .. short(sha) .. ": " .. tostring(proof.verdict) .. " in " .. tostring(proof.seconds or "?") .. " s"
