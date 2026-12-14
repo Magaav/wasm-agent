@@ -2056,6 +2056,10 @@ check status-resets env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-
   # emitted nothing for a script's command (the watcher sat after the managed-operation return) and
   # `git status -uno` hid every created file even on the direct path.
   WA_BIN="$bin" check bash-changes-pty node scripts/test-bash-changes-pty.mjs
+  # `!` MODE HANDS THE TERMINAL OVER (14/12: `!sudo ...` froze the TUI): the real binary in a private tmux pty,
+  # a `!` command that reads a password from /dev/tty the way sudo does, answered, and the chat usable after.
+  # The base stopped the command (SIGTTIN, a background group of the same tty) and the chat with it.
+  WA_BIN="$bin" check bang-terminal-pty node scripts/test-bang-terminal-pty.mjs
   # /sessions SWITCHES THREADS IN ONE PROCESS (sessions-is-a-balloon, Victor + Fable 26/11): the real
   # binary in a private tmux pty, two seeded sessions and a fixture provider, and the ledger read by a
   # SECOND process - the turn after the switch lands in the new session and not the old one, going back
