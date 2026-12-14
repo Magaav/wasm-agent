@@ -123,6 +123,13 @@ wa_compiled_input() {
       esac
       return 1 ;;
   esac
+  # rust/wa-engine/ is the proof engine: its own binary, released by scripts/engine-release.sh under its own key,
+  # and no crate of the node names it (scripts/test-deploy-node-binaries.sh fails the day one does). As a node input
+  # it made every engine edit rebuild wa (golden-path handover 12/12: 226 + 426 s for a one-line engine change); the
+  # kept engine is judged by its own inputs (scripts/required-rows.sh, engine_inputs).
+  case "$path" in
+    rust/wa-engine/*) return 1 ;;
+  esac
   case "$path" in
     */*) return 0 ;;
     *.md) return 1 ;;
@@ -135,7 +142,8 @@ wa_compiled_input() {
 # string is how it does that.
 # /2 (08/12): releases/ is no longer a compiled input.
 # /3 (10/12): factory/, measure/ and records/ are no longer compiled inputs.
-WA_COMPILED_INPUTS_SCHEMA='wasm-agent-compiled-inputs/3'
+# /4 (14/12): rust/wa-engine/ is not a node input (the engine has its own release key).
+WA_COMPILED_INPUTS_SCHEMA='wasm-agent-compiled-inputs/4'
 
 # THE INPUTS THE BINARY EMBEDS, READ OUT OF THE BUILD THAT EMBEDS THEM.
 #
