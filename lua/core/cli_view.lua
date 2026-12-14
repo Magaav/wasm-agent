@@ -3362,6 +3362,18 @@ local function without_turn_note(text)
   return body:sub(1, open_at - 1) .. body:sub(close_at + 7)
 end
 function METHODS:answered(reply)
+  self:answer_close(reply)
+  -- The run ended WELL, so the row it leaves behind carries the check and the time it ended (item
+  -- B). The moment is taken here, once, and not inside run_numbers, which is also called every
+  -- frame while the run is in flight and has no end to name.
+  self:run_finished({ ok = true, at = self.now() })
+end
+
+-- The answer's own end, before the run's finished line: what the stream still HOLDS is written (a partial last line
+-- waits in `say_buf` for a newline that an answer's last line never brings; a held tail; a code block that did not
+-- run), and a reply that never streamed (deltas == 0) is drawn whole. `answered` is this plus `run_finished`; a
+-- followed node run closes through it too (`follow_ended`).
+function METHODS:answer_close(reply)
   -- When the last answer arrived: the one clock that says whether the next request starts from a
   -- provider's warm cache or from a cold one (change/esc-stops-now, item 5).
   self.last_answer_at = self.now()
@@ -3392,10 +3404,24 @@ function METHODS:answered(reply)
     if text:sub(-1) ~= "\n" then text = text .. "\n" end
     self:write(text .. "\n")
   end
-  -- The run ended WELL, so the row it leaves behind carries the check and the time it ended (item
-  -- B). The moment is taken here, once, and not inside run_numbers, which is also called every
-  -- frame while the run is in flight and has no end to name.
-  self:run_finished({ ok = true, at = self.now() })
+end
+
+-- THE END OF A RUN THIS CONSOLE FOLLOWED FROM THE NODE'S JOURNAL (mission console-follow-answer, measured 14/12). The
+-- follower's end hook called `run_finished` alone, and the answer's last line - every delta handed to `flow("say")`,
+-- held in `say_buf` because it had no newline yet - was never written: a one-line answer (650 bytes in the measured
+-- run) was on no screen, live or after, and the ledger tail skips its row (the run's checkpoint made it this run's
+-- own). A run of this console closes through `answered`, which writes what is held; a followed one now closes the
+-- same way: with the run's `reply` (when one came) as `answered` does, else - a run that failed or whose node is
+-- gone - what streamed stays as it arrived, as an interrupted run's does (`failed`), then the finished line.
+function METHODS:follow_ended(state, reply)
+  if reply ~= nil then
+    self:answer_close(reply)
+  else
+    self:delta_reset()
+    self:flow_end()
+    self:commentary_flush()
+  end
+  self:run_finished({ ok = state == "completed", state = state, at = self.now() })
 end
 
 function METHODS:failed(problem, opts)

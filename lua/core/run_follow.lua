@@ -89,7 +89,7 @@ local function pull(self, id, follow, draw)
         local event = decode(entry.payload)
         if type(event) == "table" then
           if event.type == "checkpoint" and tonumber(event.seq) then follow.mine[tonumber(event.seq)] = true end
-          if draw then pcall(draw, event, follow.mine) end
+          if draw then pcall(draw, event, follow.mine, id) end
         end
       end
     end
@@ -105,7 +105,7 @@ local function finish(self, id, state, hooks)
 end
 
 -- Draw what is new. `hooks.started(run_id)` when a run starts being followed, `hooks.ended(run_id, state)` when it
--- ends (`unknown` when its node is gone or the journal stopped listing it); `draw(event, mine)` for each event. Answers
+-- ends (`unknown` when its node is gone or the journal stopped listing it); `draw(event, mine, run_id)` for each event. Answers
 -- whether a followed run is still live - the caller polls at RUNNING_MS while it is.
 function Follower:step(draw, hooks)
   hooks = hooks or {}
