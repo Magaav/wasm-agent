@@ -141,7 +141,53 @@ local function profile_shaped(resolved)
     or resolved:match('^%a:/documents and settings/[^/]+$') or resolved:match('^%a:/documents and settings$')
 end
 
-function M.refusal(path)
+-- A SESSION'S OWN WORKTREE (factory-boring item 32, measured 13-14/12: four children could not delete the scratch
+-- they made in their own checkout, because a managed worktree lives at `<home>/.wasm-agent/wa-worktree-<id>`,
+-- inside the node state that is refused as a subtree). The exemption is exactly one directory: the session's
+-- ALLOCATED worktree as the session record names it (lua/core/tools.lua passes it), only when it has the
+-- managed shape - `wa-worktree-<id>` directly under a node-state root - and never the worktree itself or its
+-- `.git`. Everything else under the node state stays refused.
+function M.own_worktree(path)
+  local resolved = type(path) == 'string' and path ~= '' and M.normalise(expand(path)) or nil
+  if not resolved then return nil end
+  local parent, name = resolved:match('^(.*)/([^/]+)$')
+  if not parent or not name:match('^wa%-worktree%-.+') then return nil end
+  for _, root in ipairs(M.state_roots()) do
+    if parent == root then return resolved end
+  end
+  return nil
+end
+local function inside_own(resolved, own)
+  if not own or resolved:sub(1, #own + 1) ~= own .. '/' then return false end
+  local rest = resolved:sub(#own + 2)
+  return rest ~= '' and rest ~= '.git' and rest:sub(1, 5) ~= '.git/'
+end
+-- Set for the length of one host.exec by the caller that knows the session (M.with_own), so the wall that
+-- `install` puts around host.exec judges the same command the same way the tool's own wall did. It lives on
+-- the host table, not this module: every `dofile` of this file is its own table, and the installed wrapper
+-- (lua/core/init.lua) is a different one from the tool's (lua/core/tools.lua).
+local function current_own() return type(host) == 'table' and rawget(host, '__path_guard_own') or nil end
+function M.with_own(own, fn, ...)
+  local previous = current_own()
+  rawset(host, '__path_guard_own', own)
+  local results = table.pack(pcall(fn, ...))
+  rawset(host, '__path_guard_own', previous)
+  if not results[1] then error(results[2], 0) end
+  return table.unpack(results, 2, results.n)
+end
+
+local function trim(text) return (tostring(text or ''):gsub('^%s+', ''):gsub('%s+$', '')) end
+-- In a call of several commands, the refusal names the part it refused (item 32, second half): the reason
+-- names a path, and the caller still had to find which of its commands carried it. Wall one refuses the
+-- whole call before the shell starts, so it also says nothing ran.
+local function part_note(text, part)
+  part = trim(part)
+  if part == '' or part == trim(text) then return '' end
+  return ' (refused part: `' .. part .. '`; nothing in this call ran)'
+end
+
+function M.refusal(path, own)
+  own = M.own_worktree(own)
   local resolved = M.normalise(expand(path))
   if not resolved then return 'path_guard: refusing a delete of an empty or unresolvable path' end
   if resolved == '.' or resolved == '/' then
@@ -169,7 +215,7 @@ function M.refusal(path)
       -- because it is state, and nothing else under the node state is exempt - not `memory.db`, not
       -- `sessions/`, not `components/`, not the ledger's directory.
       local scratch = root .. '/tmp/'
-      if resolved:sub(1, #scratch) ~= scratch then
+      if resolved:sub(1, #scratch) ~= scratch and not inside_own(resolved, own) then
         return 'path_guard: refusing to delete ' .. tostring(path) .. ': it is inside the node state ' .. root
           .. '.'
       end
@@ -209,7 +255,7 @@ end
 
 function M.targets(command)
   local text = tostring(command or '')
-  local found = {}
+  local found, parts = {}, {}
   for segment in (text .. '\n'):gmatch('([^;|&\n]+)') do
     local words = tokens(segment)
     if words and #words > 0 then
@@ -223,13 +269,13 @@ function M.targets(command)
         end
         if recursive then
           for index = 2, #words do
-            if words[index]:sub(1, 1) ~= '-' then found[#found + 1] = words[index] end
+            if words[index]:sub(1, 1) ~= '-' then found[#found + 1] = words[index]; parts[#found] = segment end
           end
         end
       elseif lowered == 'rmdir' or lowered == 'rd' or lowered == 'rd.exe' or lowered == 'rmdir.exe' then
         for index = 2, #words do
           if tostring(words[index]):sub(1, 1) ~= '-' and tostring(words[index]):sub(1, 1) ~= '/' then
-            found[#found + 1] = words[index]
+            found[#found + 1] = words[index]; parts[#found] = segment
           end
         end
       elseif lowered == 'remove-item' or lowered == 'remove-item.exe' or lowered == 'ri' then
@@ -239,7 +285,7 @@ function M.targets(command)
           if word == '-recurse' or word:match('^%-recurse') then recurse = true
           elseif word:sub(1, 1) ~= '-' then paths[#paths + 1] = words[index] end
         end
-        if recurse then for _, path in ipairs(paths) do found[#found + 1] = path end end
+        if recurse then for _, path in ipairs(paths) do found[#found + 1] = path; parts[#found] = segment end end
       elseif lowered == 'del' or lowered == 'del.exe' or lowered == 'erase' then
         local recurse, paths = false, {}
         for index = 2, #words do
@@ -247,11 +293,11 @@ function M.targets(command)
           if word == '/s' then recurse = true
           elseif word:sub(1, 1) ~= '-' and word:sub(1, 1) ~= '/' then paths[#paths + 1] = words[index] end
         end
-        if recurse then for _, path in ipairs(paths) do found[#found + 1] = path end end
+        if recurse then for _, path in ipairs(paths) do found[#found + 1] = path; parts[#found] = segment end end
       end
     end
   end
-  return found
+  return found, parts
 end
 
 -- ok, reason. Literal targets only: a target the shell computes is wall two's business.
@@ -259,11 +305,13 @@ end
 -- `command rm` (and `\rm`) bypasses a shell function, and the POSIX shells on this fleet are not all
 -- bash, so there is no builtin to intercept. A recursive `command rm` whose target is computed is
 -- refused by name rather than silently unguarded.
-function M.command(command, cwd)
+function M.command(command, cwd, own)
   local text = tostring(command or '')
   if text == '' then return true end
+  own = own or current_own()
   local bypass = text:find('%f[%w]command%s+rm[%s]') or text:find('\\rm[%s]')
-  for _, target in ipairs(M.targets(text)) do
+  local targets, parts = M.targets(text)
+  for index, target in ipairs(targets) do
     local computed = target:find('%$') or target:find('`')
     if bypass and computed then
       return nil, 'path_guard: refusing `command rm`/`\\rm` of a computed target (' .. target
@@ -278,8 +326,8 @@ function M.command(command, cwd)
       -- runtime wall cannot see it because the shell expanded it before `rm` was called.
       local glob_at = resolved:find('[%*%?%[]')
       if glob_at then resolved = resolved:sub(1, glob_at - 1):gsub('/+$', '') end
-      local why = M.refusal(resolved)
-      if why then return nil, why end
+      local why = M.refusal(resolved, own)
+      if why then return nil, why .. part_note(text, parts[index]), parts[index] and trim(parts[index]) or nil end
     end
   end
   return true
@@ -290,7 +338,8 @@ local function sh_quote(text)
   return "'" .. tostring(text):gsub("'", "'\\''") .. "'"
 end
 
-function M.prelude()
+function M.prelude(own)
+  own = M.own_worktree(own)
   local patterns, seen = {}, {}
   local function pattern(form)
     local quoted = sh_quote(form)
@@ -307,6 +356,15 @@ function M.prelude()
   end
   local case_patterns = table.concat(patterns, '|')
   local Z = SENTINEL
+  -- The session's own worktree: its root and `.git` stay refused, anything else inside it is the session's
+  -- to delete. These arms come before the node-state arm, so they decide for paths inside the worktree.
+  local own_arms = ''
+  if own then
+    local q = sh_quote(own)
+    own_arms = q .. '|' .. q .. '/.git|' .. q .. '/.git/*) '
+      .. 'printf "path_guard: refusing to delete %s: it is this session\'s worktree root or its .git.\\n" "$' .. Z .. '_t" >&2; return 1;; '
+      .. q .. '/?*) return 0;; '
+  end
   return table.concat({
     -- `builtin command` so the helpers never re-enter the `command()` override defined below; without
     -- it `command rm` recursed until the operation deadline killed it (measured 11/11 on this branch).
@@ -314,7 +372,7 @@ function M.prelude()
     'if ' .. Z .. '_x -v realpath >/dev/null 2>&1; then ' .. Z .. '_r() { ' .. Z .. '_x realpath -m -- "$1" 2>/dev/null || printf "%s" "$1"; }; '
       .. 'else ' .. Z .. '_r() { case "$1" in /*) printf "%s" "$1";; *) printf "%s/%s" "$PWD" "$1";; esac; }; fi',
     Z .. '_p() { ' .. Z .. '_t="$1"; ' .. Z .. '_v=$(' .. Z .. '_r "$' .. Z .. '_t"); '
-      .. 'case "$' .. Z .. '_v" in ' .. case_patterns .. ') '
+      .. 'case "$' .. Z .. '_v" in ' .. own_arms .. case_patterns .. ') '
       .. 'printf "path_guard: refusing to delete %s: it is or contains a protected path.\\n" "$' .. Z .. '_t" >&2; return 1;; esac; return 0; }',
     Z .. '_rm() { ' .. Z .. '_c=0; for ' .. Z .. '_a in "$@"; do case "$' .. Z .. '_a" in -*) case "$' .. Z .. '_a" in *[rR]*) ' .. Z .. '_c=1;; esac;; esac; done; '
       .. 'if [ "$' .. Z .. '_c" = 1 ]; then for ' .. Z .. '_a in "$@"; do case "$' .. Z .. '_a" in -*) ;; *) ' .. Z .. '_p "$' .. Z .. '_a" || return 1;; esac; done; fi; '
@@ -340,12 +398,12 @@ function M.deletes(command)
 end
 
 -- The command a POSIX shell should run: unchanged unless it deletes, and never wrapped twice.
-function M.wrap(command)
+function M.wrap(command, own)
   local text = tostring(command or '')
   if text == '' or text:find(SENTINEL, 1, true) then return text end
   if M.shell() ~= 'posix' then return text end
   if not M.deletes(text) then return text end
-  return M.prelude() .. '\n' .. text
+  return M.prelude(own or current_own()) .. '\n' .. text
 end
 
 function M.refusal_json(reason)
