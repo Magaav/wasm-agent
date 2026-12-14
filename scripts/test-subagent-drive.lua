@@ -6,6 +6,8 @@
 --  33. a replacement child is bound to its predecessor's worktree: `continue_from` (child or session id) or `worktree`
 --      finds a SETTLED direct child, refuses a running one or a tree a live sibling holds, and the new session's
 --      binding is the predecessor's tree (so its writes are not workspace_path_outside_binding).
+--  35. the orchestration-worker brief says what a child may do - commit locally, hand off, no push, no build lock, how
+--      to run one check - and it is the ONE brief: the child's system prompt carries no second, contradicting paragraph.
 local original_dofile = dofile
 local json = original_dofile('lua/vendor/json.lua')
 local memory = original_dofile('lua/core/memory.lua')
@@ -108,6 +110,23 @@ local empty = memory.start_session('', 'subagent', { user_id = owner, parent_ses
 local none, none_why = original_dofile('lua/core/workspaces.lua').inherit(memory, empty, foreign_ctx.session_id)
 check(none == nil and tostring(none_why):match('^continue_from_no_worktree'), '33: a predecessor with no tree is refused by name')
 sh('rm -rf ' .. tmp)
+
+-- 35. the worker brief -------------------------------------------------------------------------------------------
+local worker = api.profiles()['orchestration-worker']
+local brief = tostring(worker and worker.instructions or '')
+for _, phrase in ipairs({ 'Commit locally', 'hand off', 'do not push', 'No build lock', 'WA_SCRIPT=scripts/test-',
+    'WA_FAST_ROWS=', 'cargo test --manifest-path rust/Cargo.toml -p' }) do
+  check(brief:find(phrase, 1, true), '35: the brief says: ' .. phrase)
+end
+for _, stale in ipairs({ 'verify remote', 'push, read back', 'then use integrate to land' }) do
+  check(not brief:find(stale, 1, true), '35: the brief no longer says: ' .. stale)
+end
+local agent = original_dofile('lua/core/agent.lua')
+local prompt_ok, prompt = pcall(agent.subagent_system_prompt, { role = 'master', subagent = { id = 'orchestration-worker',
+  instructions = brief, limits = {} } }, {})
+check(prompt_ok and type(prompt) == 'string', '35: the worker system prompt renders (' .. tostring(prompt_ok or prompt) .. ')')
+local _, count = prompt:gsub('Commit locally', '')
+check(count == 1 and not prompt:find('land it with integrate', 1, true), '35: one brief in the child prompt, no second paragraph')
 
 dofile = original_dofile
 print(string.format('subagent drive ok (%d checks, 0 skipped)', checks))
