@@ -1803,3 +1803,15 @@ fn a_git_name_that_can_choose_a_repository_is_withheld_from_tool_children() {
     assert!(!denied_env("PATH") && !denied_env("HOME") && !denied_env("WASM_AGENT_HOME"));
 }
 
+
+/// The config count and the entries it indexes travel together: a child that inherits GIT_CONFIG_COUNT
+/// without GIT_CONFIG_KEY_0 cannot run git at all ("missing config key GIT_CONFIG_KEY_0", 14/12).
+#[test]
+fn git_config_count_keeps_its_entries() {
+    for kept in ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_KEY_12", "GIT_CONFIG_VALUE_3"] {
+        assert!(!git_env_withheld(kept), "{kept} must reach a tool child with the count");
+    }
+    for withheld in ["GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG_KEY_", "GIT_CONFIG_KEY_X", "GIT_CONFIG_VALUE_0A", "GIT_CONFIG_KEYS"] {
+        assert!(git_env_withheld(withheld), "{withheld} must still be withheld");
+    }
+}
