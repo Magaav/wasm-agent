@@ -1589,23 +1589,34 @@ local function launch_cwd(memory, ctx, requested, asked_source)
     stop_record=scope and pending_native.stop_record_path(scope) or nil}
 end
 
+-- The session's ALLOCATED worktree, for the path guard's one exemption (factory-boring item 32): a session may
+-- delete inside its own managed checkout, which lives under the node state. nil when the session has none.
+local function guard_worktree(memory, ctx)
+  if not memory or type(ctx) ~= "table" or not ctx.session_id or not memory.session_workspace then return nil end
+  local ok, workspace = pcall(memory.session_workspace, ctx.session_id)
+  if not ok or type(workspace) ~= "table" or workspace.state ~= "allocated" then return nil end
+  if type(workspace.worktree) ~= "string" or workspace.worktree == "" then return nil end
+  return workspace.worktree
+end
+
 local function run(command, timeout_seconds, cwd, provenance, stdin, ctx)
+  local own = type(ctx) == "table" and ctx.guard_worktree or nil
   -- Set the process launch directory, never hide it in shell command text. Later shell `cd`
   -- remains command behavior, not something the operation receipt claims to observe.
   -- A recursive delete of a protected path never reaches the shell: the guard names the path and the
   -- rule. init.lua installs the same check around `host.exec`; this is the second wall, because a test
   -- or a host that swaps `host.exec` after init would otherwise be enough to lose a home.
-  local allowed, refused = path_guard.command(command, cwd)
-  if not allowed then return { error = refused, effect = "none", blocked_by = "path_guard" } end
+  local allowed, refused, refused_part = path_guard.command(command, cwd, own)
+  if not allowed then return { error = refused, effect = "none", blocked_by = "path_guard", refused_part = refused_part } end
   -- stdin (5th): the caller's text for the command's own standard input, fed by the one spawn path. Absent
   -- is the null device, which is what every call without it got before the argument existed.
   -- A CHILD WITH A `paths` LOCK RUNS ITS SHELL IN A MOUNT NAMESPACE (subagent redesign step 6), and the wall
   -- two prelude goes INSIDE it, so a delete is judged in the shell that is confined. No lock: the text comes
   -- back unchanged and this is the call it always was. A node that cannot start the sandbox REFUSES the call
   -- by name here, before anything runs - never an unconfined fallback.
-  local contained, unconfined = containment.command(path_guard.wrap(command), ctx, cwd)
+  local contained, unconfined = containment.command(path_guard.wrap(command, own), ctx, cwd)
   if not contained then return unconfined end
-  local ok, raw = pcall(host.exec, contained, cwd or "", timeout_seconds, json.encode(provenance), stdin)
+  local ok, raw = pcall(path_guard.with_own, own, host.exec, contained, cwd or "", timeout_seconds, json.encode(provenance), stdin)
   if not ok then return { error = tostring(raw) } end
   local decoded = json.decode(raw)
   if type(decoded) ~= "table" then return { error = tostring(raw) } end
@@ -2297,12 +2308,13 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       -- so an explicit operation (or a code-mode pending `bash`, which starts one) could carry a
       -- recursive delete past the guard. Wall one here, wall two through `wrap`, one answer shape.
       if type(args.command) == "string" and args.command ~= "" then
-        local allowed, refused = path_guard.command(args.command, args.cwd)
-        if not allowed then return { error = refused, effect = "none", blocked_by = "path_guard" } end
+        local own = guard_worktree(memory, ctx)
+        local allowed, refused, refused_part = path_guard.command(args.command, args.cwd, own)
+        if not allowed then return { error = refused, effect = "none", blocked_by = "path_guard", refused_part = refused_part } end
         -- AND THE SAME SANDBOX AS `bash` (subagent redesign step 6): a supervised operation is a shell too, and
         -- this is the arm an adopted `bash` call lands on, so a paths lock that stopped at the plain call would
         -- let the same command out through `operation start`. Wall two is inside the namespace.
-        local contained, unconfined = containment.command(path_guard.wrap(args.command), ctx, args.cwd)
+        local contained, unconfined = containment.command(path_guard.wrap(args.command, own), ctx, args.cwd)
         if not contained then return unconfined end
         args.command = contained
       end
@@ -2729,6 +2741,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     -- ever (measured 27/11: every scenario's record was state=running, stop=null). The call is caught here so the
     -- record is closed on BOTH paths - the command's own answer, and the stop that ends it early - and then the
     -- raise goes on exactly as before.
+    ctx.guard_worktree = guard_worktree(memory, ctx)
     local ok_run, result = pcall(run, args.command, timeout, cwd, provenance, stdin, ctx)
     if native_handle then
       local cancelled = type(result) == 'table'

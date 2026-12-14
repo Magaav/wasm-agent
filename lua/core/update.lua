@@ -109,7 +109,7 @@ end
 local function watcher_probe(binary)
   local result = shell(quote(binary) .. " preflight")
   if not result or result.code ~= 0 then return nil, result and trim(result.stderr or result.stdout) or "preflight unavailable" end
-  local ok, probe = pcall(json.decode, result.stdout or "")
+  local ok, probe = pcall(json.decode, dofile("lua/core/exec_stdout.lua").full(result) or "")
   if not ok or type(probe) ~= "table" or probe.schema ~= 1 or probe.ownership ~= "watcher_lifetime_lock" or
      not probe.capabilities or not probe.capabilities.health_free or not probe.capabilities.atomic_deploy_dedupe then
     return nil, "sentinel lacks verified health-free preflight and atomic deploy admission"
@@ -1531,7 +1531,7 @@ function M.reservation_released(prior,retirement)
   if type(prior)~='table' then return false end
   if prior.phase=='verified' then return true end
   if prior.phase~='aborted_preinstall' or type(retirement)~='table' or retirement.code~=0 then return false end
-  local ok,value=pcall(json.decode,retirement.stdout or '')
+  local ok,value=pcall(json.decode,dofile('lua/core/exec_stdout.lua').full(retirement) or '')
   return ok and type(value)=='table' and value.released==true and value.id==prior.id and value.phase=='aborted_preinstall'
 end
 function M.request_bound(scope)
