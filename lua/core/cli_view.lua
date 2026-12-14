@@ -3937,27 +3937,47 @@ end
 -- that would have drawn it waits for the run's end. So: the rows after the cursor and below `seq` that are not this
 -- run's own (`mine`, the ledger seqs its checkpoints named; their text is on the screen already, drawn from its events)
 -- are drawn first, in order, and only then does the cursor move. Answers how many rows it drew.
+-- THE RUN'S OWN USER LINE (console-stream-2, an open check of console-stream; row: test-run-follow 9b). The node records
+-- a run's prompt through record_turn, so its checkpoint makes it "mine" - and no event carries its text (deltas,
+-- replies and tools do): a followed run's prompt was never drawn, live or at its end (the tail starts after the cursor
+-- this moved past it). So the checkpoint's OWN row is drawn too when it is a user row this view has not drawn yet
+-- (`seq > last_seq`: a line this console drew at its own Enter advanced the cursor through its own checkpoint).
+-- Behind a file switch for one release, as every console change of this mission: while
+-- `<home>/.wasm-agent/follow-user-line.off` exists when the console starts, the old path (never drawn) is kept.
+local follow_user_line
+local function draws_run_user_line()
+  if follow_user_line == nil then
+    local ok, paths = pcall(dofile, "lua/core/paths.lua")
+    local off = ok and host.read_file and host.read_file(paths.data() .. "/follow-user-line.off")
+    follow_user_line = off == nil
+  end
+  return follow_user_line
+end
+M.follow_user_line_switch = "follow-user-line.off"
+
 function METHODS:follow_checkpoint(session_id, seq, mine)
   seq = tonumber(seq)
   if not seq then return 0 end
   mine = mine or {}
   local drawn, after = 0, tonumber(self.last_seq) or 0
-  if type(session_id) == "string" and session_id ~= "" and after < seq - 1 then
+  local own_line = draws_run_user_line()
+  if type(session_id) == "string" and session_id ~= "" and (after < seq - 1 or (own_line and after < seq)) then
     local memory = dofile("lua/core/memory.lua")
     local limit = 200
-    while after < seq - 1 do
+    while after < seq - 1 or (own_line and after < seq) do
       local rows = memory.session_messages(session_id, { after_seq = after, forward_after_seq = true, limit = limit }) or {}
       if #rows == 0 then break end
       local foreign, newest = {}, after
       for _, row in ipairs(rows) do
         local at = tonumber(row.seq)
         if at and at > newest then newest = at end
-        if at and at < seq and not mine[at] then foreign[#foreign + 1] = row end
+        if at and at < seq and not mine[at] then foreign[#foreign + 1] = row
+        elseif own_line and at == seq and row.role == "user" then foreign[#foreign + 1] = row end
       end
       if #foreign > 0 and pcall(self.replay, self, foreign, { rule = false, answer = true }) then
         drawn = drawn + #foreign
       end
-      if newest <= after or newest >= seq - 1 or #rows < limit then break end
+      if newest <= after or newest >= seq or #rows < limit then break end
       after = newest
     end
   end

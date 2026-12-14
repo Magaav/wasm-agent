@@ -2659,13 +2659,6 @@
       ]
     },
     {
-      "id": "test-terminal-document",
-      "kind": "fixture",
-      "paths": [
-        "rust/components/test-terminal-document/**"
-      ]
-    },
-    {
       "id": "tests",
       "kind": "test",
       "paths": [
@@ -3517,9 +3510,6 @@
       "kind": "native",
       "paths": [
         "rust/wa-term/**"
-      ],
-      "wit": [
-        "wit/terminal/"
       ],
       "checks": [
         "anthropic-api-key",
@@ -58193,6 +58183,28 @@
         "whatsapp-go-retired"
       ],
       "note": "one factory-shell file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
+    },
+    {
+      "id": "shell-test-term-pair-mismatch",
+      "kind": "shell",
+      "paths": [
+        "scripts/test-term-pair-mismatch.py"
+      ],
+      "checks": [
+        "term-pair-mismatch"
+      ],
+      "note": "the pty row of a node beside a wa-term of another protocol (console-stream-2, phase A); its one check is the fast.sh row of the same name"
+    },
+    {
+      "id": "shell-test-one-wa-term",
+      "kind": "shell",
+      "paths": [
+        "scripts/test-one-wa-term.py"
+      ],
+      "checks": [
+        "one-wa-term"
+      ],
+      "note": "one wa-term per console session (console-stream-2, phase B); its one check is the fast.sh row of the same name"
     },
     {
       "id": "shell-test-termux-bundle",

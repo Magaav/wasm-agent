@@ -29,7 +29,27 @@ use serde_json::{json, Value};
 /// 2 (13/12, console-stream phase 2): `request_pending` and `request_adopt` - the reader's line on
 /// screen at Enter. A node of 2 with a program of 1 would be refused `term_unknown_method` at the
 /// first Enter and lose its console; the bump turns that into `term_protocol_mismatch` at the handshake.
-pub const PROTOCOL: u32 = 2;
+///
+/// 3 (14/12, console-stream-2 phase C): THE WIRE GOES BOTH WAYS. The node's hello names a [`Wire`]: `reply` is
+/// the request/reply path of 2, kept selectable for one release; `stream` sequences every call (`seq`), sends
+/// the calls whose answer nobody reads without waiting (`reply: false`), and the program acknowledges them in
+/// batches ([`ack`]) and speaks first when a frame is due ([`event`]: a notice expired, the editor's strip moved).
+/// A program of 2 cannot do either, so it is refused at the handshake by name, both numbers in the message.
+pub const PROTOCOL: u32 = 3;
+
+/// How the two sides talk after the handshake (protocol 3). The node chooses; the program follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wire {
+    /// One call, one answer, in turn - the path of protocols 1 and 2. Every call waits for its answer.
+    Reply,
+    /// Sequenced calls; a call whose answer is not read is not waited for; batched acknowledgements; the
+    /// program speaks first with events. A writer thread and a reader thread own the two pipes.
+    Stream,
+}
+
+impl Wire {
+    pub fn as_str(self) -> &'static str { match self { Wire::Reply => "reply", Wire::Stream => "stream" } }
+}
 
 /// The program's own name: the binary it is looked for as, and what it calls itself in the handshake.
 pub const PROGRAM: &str = "wa-term";
@@ -72,6 +92,8 @@ impl std::error::Error for Failure {}
 pub struct Hello {
     pub protocol: u32,
     pub program: String,
+    /// The wire the node asked for (protocol 3); a hello that names none is the request/reply wire.
+    pub wire: Wire,
 }
 
 /// One call on the terminal's transcript: the method's name and its arguments, in order.
@@ -79,6 +101,11 @@ pub struct Hello {
 pub struct Call {
     pub method: String,
     pub args: Vec<Value>,
+    /// The call's place in the node's sequence (stream wire); `None` on the request/reply wire.
+    pub seq: Option<u64>,
+    /// Whether the node waits for this call's answer. A call nobody reads (`reply: false`) is answered only
+    /// when it fails, and acknowledged with the batch it arrived in.
+    pub reply: bool,
 }
 
 /// One call's answer: its value and the transcript's `dirty` flag (the one piece of the program's
@@ -95,9 +122,12 @@ pub fn head(bytes: &str) -> String {
     if taken.len() < bytes.len() { format!("{taken}...") } else { taken }
 }
 
-/// The node's hello: the protocol it speaks and what it is.
-pub fn hello() -> Value {
-    json!({ "v": PROTOCOL, "op": "hello", "protocol": PROTOCOL, "program": "node" })
+/// The node's hello: the protocol it speaks and what it is (the request/reply wire).
+pub fn hello() -> Value { hello_with(Wire::Reply) }
+
+/// The node's hello, naming the wire it wants.
+pub fn hello_with(wire: Wire) -> Value {
+    json!({ "v": PROTOCOL, "op": "hello", "protocol": PROTOCOL, "program": "node", "wire": wire.as_str() })
 }
 
 /// The program's answer to it.
@@ -108,6 +138,70 @@ pub fn hello_ok() -> Value {
 /// One call, as the node sends it.
 pub fn call(method: &str, args: Value) -> Value {
     json!({ "v": PROTOCOL, "op": "call", "method": method, "args": args })
+}
+
+/// One call on the stream wire: its sequence number, and whether the node waits for the answer.
+pub fn call_seq(seq: u64, method: &str, args: Value, reply: bool) -> Value {
+    json!({ "v": PROTOCOL, "op": "call", "seq": seq, "method": method, "args": args, "reply": reply })
+}
+
+/// The answer to call `seq` on the stream wire, with the two facts the node gates on: `dirty` (a frame is due)
+/// and `code` (the transcript's last block is a code block - what `last_is_code` used to ask for on every tick).
+pub fn answer(seq: u64, result: Result<Value, &Failure>, dirty: bool, code: bool) -> Value {
+    match result {
+        Ok(value) => json!({ "v": PROTOCOL, "seq": seq, "ok": value, "dirty": dirty, "code": code }),
+        Err(failure) => json!({ "v": PROTOCOL, "seq": seq, "err": { "code": failure.code, "message": failure.message }, "dirty": dirty, "code": code }),
+    }
+}
+
+/// Every call up to and including `seq` is applied (sent when the program has read all it was sent).
+pub fn ack(seq: u64, dirty: bool, code: bool) -> Value {
+    json!({ "v": PROTOCOL, "ack": seq, "dirty": dirty, "code": code })
+}
+
+/// The program speaking first: a frame is due, and why (`notice_expired`, `editor_tick`).
+pub fn event(why: &str, dirty: bool, code: bool) -> Value {
+    json!({ "v": PROTOCOL, "event": why, "dirty": dirty, "code": code })
+}
+
+/// What the program can say on the stream wire.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Incoming {
+    /// The answer to call `seq` (or its refusal).
+    Answer { seq: u64, result: Result<Value, Failure>, dirty: bool, code: bool },
+    /// Every call up to `seq` is applied.
+    Ack { seq: u64, dirty: bool, code: bool },
+    /// The program speaking first.
+    Event { why: String, dirty: bool, code: bool },
+}
+
+/// One message from the program on the stream wire.
+pub fn parse_incoming(message: &Value) -> Result<Incoming, Failure> {
+    let version = message.get("v").and_then(Value::as_u64).unwrap_or(0) as u32;
+    if version != PROTOCOL {
+        return Err(Failure::new(code::PROTOCOL_MISMATCH, format!("the program speaks protocol {version}, this terminal speaks {PROTOCOL}")));
+    }
+    let dirty = message.get("dirty").and_then(Value::as_bool).unwrap_or(false);
+    let code_last = message.get("code").and_then(Value::as_bool).unwrap_or(false);
+    if let Some(seq) = message.get("ack").and_then(Value::as_u64) {
+        return Ok(Incoming::Ack { seq, dirty, code: code_last });
+    }
+    if let Some(why) = message.get("event").and_then(Value::as_str) {
+        return Ok(Incoming::Event { why: why.to_string(), dirty, code: code_last });
+    }
+    // The program's refusal of a line it could not read has no seq: it is the session's failure, in the program's
+    // own words (review finding 7), never "a message with no seq".
+    if message.get("err").is_some() && message.get("seq").is_none() {
+        return Err(parse_reply(message).expect_err("an err is a refusal"));
+    }
+    let seq = message.get("seq").and_then(Value::as_u64)
+        .ok_or_else(|| Failure::new(code::BAD_MESSAGE, format!("a stream message with no seq, ack or event: {}", head(&message.to_string()))))?;
+    let result = match parse_reply(message) {
+        Ok(reply) => Ok(reply.value),
+        Err(failure) if failure.code == code::BAD_MESSAGE && message.get("err").is_none() => return Err(failure),
+        Err(failure) => Err(failure),
+    };
+    Ok(Incoming::Answer { seq, result, dirty, code: code_last })
 }
 
 /// One answer, as the program sends it.
@@ -150,7 +244,8 @@ pub fn parse_hello(message: &Value) -> Result<Hello, Failure> {
     let protocol = body.get("protocol").and_then(Value::as_u64)
         .ok_or_else(|| Failure::new(code::BAD_MESSAGE, format!("hello without a protocol number: {}", head(&message.to_string()))))?;
     let program = body.get("program").and_then(Value::as_str).unwrap_or(PROGRAM).to_string();
-    Ok(Hello { protocol: protocol as u32, program })
+    let wire = if body.get("wire").and_then(Value::as_str) == Some("stream") { Wire::Stream } else { Wire::Reply };
+    Ok(Hello { protocol: protocol as u32, program, wire })
 }
 
 /// One call, as the program reads it.
@@ -170,7 +265,9 @@ pub fn parse_call(message: &Value) -> Result<Call, Failure> {
         Some(Value::Array(args)) => args.clone(),
         Some(other) => return Err(Failure::new(code::BAD_MESSAGE, format!("args that are not a list: {}", head(&other.to_string())))),
     };
-    Ok(Call { method, args })
+    let seq = message.get("seq").and_then(Value::as_u64);
+    let reply = message.get("reply").and_then(Value::as_bool).unwrap_or(true);
+    Ok(Call { method, args, seq, reply })
 }
 
 /// One answer, as the node reads it: a value, or the failure the program named.
@@ -237,14 +334,16 @@ mod tests {
     fn a_program_that_speaks_another_protocol_is_refused_by_name_with_both_numbers() {
         // A program one version ahead answers ITS hello: the number is the one it put in the reply.
         let mut other = hello_ok();
-        other["ok"]["protocol"] = json!(2);
-        other["v"] = json!(2);
+        let theirs = PROTOCOL + 1;
+        other["ok"]["protocol"] = json!(theirs);
+        other["v"] = json!(theirs);
         let hello = parse_hello(&other).expect("readable");
-        assert_eq!(hello.protocol, 2, "the program's own number is what is read, not the node's");
+        assert_eq!(hello.protocol, theirs, "the program's own number is what is read, not the node's");
         assert_eq!(Failure::mismatch(hello.protocol).code, "term_protocol_mismatch");
-        assert!(Failure::mismatch(2).message.contains("protocol 2") && Failure::mismatch(2).message.contains("speaks 1"),
-            "the message names both numbers: {}", Failure::mismatch(2).message);
-        let older = json!({ "v": 3, "op": "call", "method": "write", "args": ["x"] });
+        let said = Failure::mismatch(theirs).message;
+        assert!(said.contains(&format!("protocol {theirs}")) && said.contains(&format!("speaks {PROTOCOL}")),
+            "the message names both numbers: {said}");
+        let older = json!({ "v": PROTOCOL - 1, "op": "call", "method": "write", "args": ["x"] });
         assert_eq!(parse_call(&older).unwrap_err().code, "term_protocol_mismatch");
         assert_eq!(parse_reply(&json!({ "v": 9, "ok": null })).unwrap_err().code, "term_protocol_mismatch");
     }
@@ -267,6 +366,29 @@ mod tests {
         let from_the_program = parse_hello(&hello_ok()).expect("the program's hello");
         assert_eq!((from_the_program.protocol, from_the_program.program.as_str()), (PROTOCOL, PROGRAM));
         assert_eq!(parse_hello(&json!({"v":1,"ok":null})).unwrap_err().code, "term_bad_message");
+    }
+
+    #[test]
+    fn the_stream_wire_carries_seq_reply_ack_and_events() {
+        let stream = parse_hello(&roundtrip(hello_with(Wire::Stream))).expect("hello");
+        assert_eq!(stream.wire, Wire::Stream);
+        assert_eq!(parse_hello(&roundtrip(hello())).expect("hello").wire, Wire::Reply, "no wire named is the reply wire");
+        let call = parse_call(&roundtrip(call_seq(7, "write", json!(["x"]), false))).expect("a call");
+        assert_eq!((call.seq, call.reply, call.method.as_str()), (Some(7), false, "write"));
+        let plain = parse_call(&roundtrip(self::call("render", json!([1, 2])))).expect("a call");
+        assert_eq!((plain.seq, plain.reply), (None, true), "a reply-wire call is answered");
+        assert_eq!(parse_incoming(&roundtrip(answer(7, Ok(json!(true)), true, false))).expect("answer"),
+            Incoming::Answer { seq: 7, result: Ok(json!(true)), dirty: true, code: false });
+        let refused = Failure::new(code::UNKNOWN_METHOD, "no method widgets");
+        assert_eq!(parse_incoming(&roundtrip(answer(8, Err(&refused), false, true))).expect("answer"),
+            Incoming::Answer { seq: 8, result: Err(refused), dirty: false, code: true });
+        assert_eq!(parse_incoming(&roundtrip(ack(9, true, true))).expect("ack"), Incoming::Ack { seq: 9, dirty: true, code: true });
+        assert_eq!(parse_incoming(&roundtrip(event("notice_expired", true, false))).expect("event"),
+            Incoming::Event { why: "notice_expired".into(), dirty: true, code: false });
+        assert_eq!(parse_incoming(&json!({ "v": PROTOCOL, "ok": 1 })).unwrap_err().code, "term_bad_message", "an answer with no seq");
+        assert_eq!(parse_incoming(&json!({ "v": PROTOCOL - 1, "ack": 1 })).unwrap_err().code, "term_protocol_mismatch");
+        let unread = Failure::new(code::BAD_MESSAGE, "a message that is not JSON");
+        assert_eq!(parse_incoming(&err(&unread)).unwrap_err(), unread, "the program's refusal of a line keeps its own words");
     }
 
     #[test]

@@ -14,6 +14,7 @@
 use std::cell::RefCell;
 use std::io::{BufReader, BufWriter};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 
 use serde_json::{json, Value};
 use wa_term_proto::{self as proto, Failure};
@@ -377,13 +378,22 @@ pub struct Screen {
 }
 
 impl Default for Screen {
-    fn default() -> Self { Screen { remote: Remote::new(None) } }
+    fn default() -> Self { Screen { remote: Remote::new(None, default_wire()) } }
 }
 
 impl Screen {
     /// A handle whose program's path is stated instead of looked for: the console looks it up
     /// (beside the executable), and a test names the binary it built.
-    pub fn remote_at(program: impl Into<std::path::PathBuf>) -> Screen { Screen { remote: Remote::new(Some(program.into())) } }
+    /// The stream wire, the console's default; [`Screen::remote_with`] names the other.
+    pub fn remote_at(program: impl Into<std::path::PathBuf>) -> Screen { Screen::remote_with(program, proto::Wire::Stream) }
+
+    /// A handle on a stated program over a stated wire (a test runs one log over both).
+    pub fn remote_with(program: impl Into<std::path::PathBuf>, wire: proto::Wire) -> Screen {
+        Screen { remote: Remote::new(Some(program.into()), wire) }
+    }
+
+    /// Whether this console speaks the stream wire (protocol 3): the program says when a frame is due.
+    pub fn streams(&self) -> bool { self.remote.streams() }
 
     /// The refusal that must stop the console from starting, if there is one: the program is not
     /// there, or it speaks another protocol. `None` once the program has answered the handshake.
@@ -497,6 +507,11 @@ impl Screen {
         self.remote.want_bool("clear_notice", json!([]))
     }
     pub fn expire_notice(&mut self, _now: std::time::Instant) -> bool {
+        // THE PROGRAM SPEAKS FIRST on the stream wire: its own clock took the notice away and said so
+        // (`notice_expired`); asking is the reply wire's 8 Hz poll.
+        // The program's clock only says the notice is due; the call that takes it away is made here, under the
+        // console's lock, so it never lands between two calls of a frame (review finding 4).
+        if self.remote.streams() && !self.remote.take_event("notice_expired") { return false }
         self.remote.want_bool("expire_notice", json!([]))
     }
     pub fn on_pin(&self, row: usize) -> bool {
@@ -552,6 +567,9 @@ impl Screen {
     /// One tick of the spawned-agents strip's carousel: true when a commentary wider than its row slid, so
     /// a caller redraws then and only then (`host::refresh_children`, on the tick the status row uses).
     pub fn editor_tick(&mut self) -> bool {
+        // The strip's carousel is the program's clock on the stream wire (`editor_tick` event).
+        // Called only when the program said the strip moves: an idle console with a still strip makes no call.
+        if self.remote.streams() && !self.remote.take_event("editor_tick") { return false }
         self.remote.want("editor_tick", json!([])).ok().and_then(|value| value.as_bool()).unwrap_or(false)
     }
 
@@ -784,6 +802,8 @@ impl Screen {
     }
     /// Whether the newest block is a code block - what the host asked `transcript.blocks.last().code`.
     pub fn last_is_code(&self) -> bool {
+        // Carried on every answer, ack and event of the stream wire: no call.
+        if self.remote.streams() { return self.remote.code_last() }
         self.remote.want_bool("last_is_code", json!([]))
     }
 }
@@ -801,30 +821,24 @@ pub struct Remote {
 struct Inner {
     explicit: Option<std::path::PathBuf>,
     child: Option<Child>,
+    /// The pipe while the handshake runs, and for the whole session on the reply wire. On the stream wire the
+    /// two halves move into the writer and reader threads ([`Stream`]) once the handshake is answered.
     pipe: Option<(BufWriter<ChildStdin>, BufReader<ChildStdout>)>,
     failure: Option<Failure>,
     dirty: bool,
     /// A frame the NODE decided is due (a resize) and the program has not been told about yet.
     pending: bool,
+    /// The wire this session asked for at the handshake ([`default_wire`], or the test's own).
+    wire: proto::Wire,
+    /// The threads and what they heard, on the stream wire.
+    stream: Option<Stream>,
 }
 
-
-/// The wire as a `Document` seam: what `wa:terminal` is served from.
-///
-/// `Remote` is thread-local (`RefCell`), and the seam's verbs are async and need `Send`, so the client is CREATED
-/// on the worker thread by `channel_document` - it never crosses a thread boundary, and this file keeps its
-/// threading. One owner of the wire (law 17).
-pub fn document(explicit: Option<std::path::PathBuf>) -> wa_kernel_runtime::terminal_host::ProtoDocument {
-    wa_kernel_runtime::terminal_host::channel_document(move || {
-        let remote = Remote::new(explicit);
-        Box::new(move |method, args| remote.call(method, args).map_err(|failure| failure.to_string()))
-    })
-}
 
 impl Remote {
-    fn new(explicit: Option<std::path::PathBuf>) -> Self {
+    fn new(explicit: Option<std::path::PathBuf>, wire: proto::Wire) -> Self {
         Remote {
-            inner: RefCell::new(Inner { explicit, child: None, pipe: None, failure: None, dirty: false, pending: false }),
+            inner: RefCell::new(Inner { explicit, child: None, pipe: None, failure: None, dirty: false, pending: false, wire, stream: None }),
             refused: None,
             explicit: None,
         }
@@ -832,16 +846,25 @@ impl Remote {
 
     fn dirty(&self) -> bool {
         if self.refused.is_some() { return false }
-        let inner = self.inner.borrow();
+        let mut inner = self.inner.borrow_mut();
+        // On the stream wire the flag is the program's as of the last call it APPLIED: wait for the calls already
+        // sent, so a write that is still in the pipe is never read as "nothing to draw".
+        inner.settle();
         inner.pending || inner.dirty
     }
+
+    fn streams(&self) -> bool { self.inner.borrow().wire == proto::Wire::Stream }
+
+    fn take_event(&self, why: &str) -> bool { self.inner.borrow_mut().take_event(why) }
+
+    fn code_last(&self) -> bool { self.inner.borrow_mut().code_last() }
 
     fn mark_dirty(&mut self) { self.inner.borrow_mut().pending = true }
 
     fn clean(&mut self) {
         if self.refused.is_some() { return }
         self.inner.borrow_mut().pending = false;
-        let _ = self.call("dirty", json!([false]));
+        self.nothing("dirty", json!([false]));
     }
 
     /// Spawn the program and compare protocols, once.
@@ -856,8 +879,13 @@ impl Remote {
         self.inner.borrow_mut().exchange(method, args)
     }
 
-    /// A call whose answer the caller does not read: only its refusal matters.
-    fn nothing(&self, method: &str, args: Value) { let _ = self.call(method, args); }
+    /// A call whose answer the caller does not read: only its refusal matters. On the stream wire it is SENT and
+    /// not waited for - the Lua turn never blocks on the program for a write - and a refusal comes back on its own
+    /// and stops the session at the next call.
+    fn nothing(&self, method: &str, args: Value) {
+        if let Some(failure) = &self.refused { let _ = failure; return }
+        self.inner.borrow_mut().send_only(method, args)
+    }
 
     fn want(&self, method: &str, args: Value) -> Result<Value, Failure> { self.call(method, args) }
 
@@ -872,10 +900,66 @@ impl Remote {
     }
 }
 
+/// THE STREAM WIRE'S TWO THREADS AND WHAT THEY HEARD (protocol 3, console-stream-2 phase C).
+///
+/// One writer thread owns the program's stdin and one reader thread owns its stdout, so neither pipe can fill
+/// while the other side waits: the node always drains what the program says (answers, acks, events) whatever the
+/// Lua turn is doing, and a call the turn does not wait for is a line in a queue, never a blocking write. The
+/// threads never take the console's lock: they hand what they heard to [`Heard`] and wake whoever waits on it.
+struct Stream {
+    to: Option<mpsc::Sender<Vec<u8>>>,
+    heard: Arc<(Mutex<Heard>, Condvar)>,
+    seq: u64,
+    writer: Option<std::thread::JoinHandle<()>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct Heard {
+    /// Answers to the calls someone waits for, by seq.
+    answers: std::collections::HashMap<u64, Result<Value, Failure>>,
+    /// The seqs someone waits for (an answer to any other seq is a refusal of a call nobody waited for).
+    waiting: std::collections::HashSet<u64>,
+    /// The method of each call nobody waits for, until it is applied: what a late refusal names.
+    unread: std::collections::BTreeMap<u64, String>,
+    /// Every call up to here is applied by the program.
+    applied: u64,
+    dirty: bool,
+    code: bool,
+    /// What the program said first and nobody took yet (`notice_expired`, `editor_tick`).
+    events: std::collections::HashSet<String>,
+    failure: Option<Failure>,
+}
+
+impl Heard {
+    fn applied_up_to(&mut self, seq: u64) {
+        if seq > self.applied { self.applied = seq }
+        let keep = self.unread.split_off(&(seq + 1));
+        self.unread = keep;
+    }
+}
+
+/// The wire a console asks for: the stream wire, unless the file `<home>/.wasm-agent/term-wire.reply` EXISTS when
+/// the console starts - then the request/reply wire of protocol 2, kept for one release so a bad bug in the
+/// stream wire is `touch` and a restart, never a hot fix. A file, as the wire trace is: no environment switch in
+/// product code. Read once per process.
+pub const WIRE_REPLY_FILE: &str = "term-wire.reply";
+
+/// How many calls nobody waits for may be in flight before the next one waits for the program to catch up.
+const UNREAD_BOUND: usize = 50_000;
+
+pub fn default_wire() -> proto::Wire {
+    static WIRE: std::sync::OnceLock<proto::Wire> = std::sync::OnceLock::new();
+    *WIRE.get_or_init(|| {
+        let path = std::path::PathBuf::from(wa_host_support::paths::resolve_home()).join(".wasm-agent").join(WIRE_REPLY_FILE);
+        if path.is_file() { proto::Wire::Reply } else { proto::Wire::Stream }
+    })
+}
+
 impl Inner {
     fn attach(&mut self) -> Result<(), Failure> {
         if let Some(failure) = &self.failure { return Err(failure.clone()) }
-        if self.pipe.is_some() { return Ok(()) }
+        if self.pipe.is_some() || self.stream.is_some() { return Ok(()) }
         let path = match resolve(self.explicit.clone()) { Ok(path) => path, Err(failure) => return Err(self.stop(failure)) };
         let mut child = match Command::new(&path).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn() {
             Ok(child) => child,
@@ -889,7 +973,7 @@ impl Inner {
         // A program may answer the handshake and exit before our hello reaches it (a program built for
         // another protocol does exactly that). Its answer is still in the pipe, and what it said is the
         // fact to report - the broken pipe is only the reason only when nothing was said.
-        let said_hello = proto::send(&proto::hello(), to).map_err(|error| error.to_string());
+        let said_hello = proto::send(&proto::hello_with(self.wire), to).map_err(|error| error.to_string());
         let heard = proto::recv(from);
         if let Err(error) = &said_hello {
             if !matches!(&heard, Ok(Some(message)) if proto::parse_hello(message).is_ok()) {
@@ -906,14 +990,116 @@ impl Inner {
             Err(failure) => return Err(self.stop(failure)),
         };
         if hello.protocol != proto::PROTOCOL { return Err(self.stop(Failure::mismatch(hello.protocol))) }
+        if self.wire == proto::Wire::Stream {
+            let (to, from) = self.pipe.take().expect("the handshake's pipe");
+            self.stream = Some(Stream::start(to, from));
+        }
         Ok(())
     }
 
     fn exchange(&mut self, method: &str, args: Value) -> Result<Value, Failure> {
         let started = wire_trace().map(|_| std::time::Instant::now());
-        let answer = self.exchange_untimed(method, args);
+        let answer = if self.wire == proto::Wire::Stream { self.exchange_stream(method, args) } else { self.exchange_untimed(method, args) };
         if let (Some(path), Some(started)) = (wire_trace(), started) { trace_call(path, method, started.elapsed(), answer.is_ok()); }
         answer
+    }
+
+    /// A call whose answer nobody reads. On the reply wire it is still a round trip (that wire has no other
+    /// shape); on the stream wire it is queued for the writer thread and this returns at once.
+    fn send_only(&mut self, method: &str, args: Value) {
+        if self.wire != proto::Wire::Stream { let _ = self.exchange(method, args); return }
+        // BACKPRESSURE (review finding 9): the queue and `unread` grow only by what is in flight; a loop that writes
+        // and never reads `dirty` waits here for the program once that is UNREAD_BOUND calls.
+        let in_flight = self.stream.as_ref().map(|stream| stream.heard.0.lock().unwrap_or_else(|e| e.into_inner()).unread.len()).unwrap_or(0);
+        if in_flight >= UNREAD_BOUND { self.settle(); }
+        let started = wire_trace().map(|_| std::time::Instant::now());
+        let sent = self.send_stream(method, args, false);
+        if let (Some(path), Some(started)) = (wire_trace(), started) { trace_call(path, method, started.elapsed(), sent.is_ok()); }
+    }
+
+    /// Queue one call for the writer thread; its seq.
+    fn send_stream(&mut self, method: &str, args: Value, reply: bool) -> Result<u64, Failure> {
+        self.attach()?;
+        let heard_failure = self.stream.as_ref().and_then(|stream| stream.heard.0.lock().unwrap_or_else(|e| e.into_inner()).failure.clone());
+        if let Some(failure) = heard_failure { return Err(self.stop(failure)) }
+        let Some(stream) = self.stream.as_mut() else { return Err(self.stop(Failure::new(proto::code::CALL_FAILED, "the stream wire has no threads"))) };
+        stream.seq += 1;
+        let seq = stream.seq;
+        {
+            let mut heard = stream.heard.0.lock().unwrap_or_else(|e| e.into_inner());
+            if reply { heard.waiting.insert(seq); } else { heard.unread.insert(seq, method.to_string()); }
+        }
+        let mut line = serde_json::to_vec(&proto::call_seq(seq, method, args, reply)).unwrap_or_default();
+        line.push(b'\n');
+        let queued = stream.to.as_ref().map(|to| to.send(line).is_ok()).unwrap_or(false);
+        if !queued {
+            return Err(self.stop(Failure::new(proto::code::CALL_FAILED, format!("could not send '{method}' to the terminal program: its writer has stopped"))));
+        }
+        Ok(seq)
+    }
+
+    /// A call someone waits for: queued, then the answer the reader thread hands over.
+    fn exchange_stream(&mut self, method: &str, args: Value) -> Result<Value, Failure> {
+        let seq = self.send_stream(method, args, true)?;
+        let heard = self.stream.as_ref().expect("sent on a stream").heard.clone();
+        let (lock, wake) = &*heard;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let answer = loop {
+            // A REFUSAL ALREADY HEARD WINS (review finding 2): a call nobody waited for, refused before this one, can
+            // be read in the same breath as this call's answer - and drawing that answer would draw past a broken
+            // program, which the reply wire never does. While this call waits, nothing later is sent (this borrow
+            // holds the session), so a failure here is never a later call's.
+            if let Some(failure) = state.failure.clone() {
+                drop(state);
+                return Err(self.stop(failure));
+            }
+            if let Some(answer) = state.answers.remove(&seq) { break answer }
+            state = wake.wait(state).unwrap_or_else(|e| e.into_inner());
+        };
+        state.waiting.remove(&seq);
+        self.dirty = state.dirty;
+        drop(state);
+        match answer {
+            Ok(value) => Ok(value),
+            Err(mut failure) => {
+                failure.message = format!("answering '{method}': {}", failure.message);
+                Err(self.stop(failure))
+            }
+        }
+    }
+
+    /// Wait until every call already sent is applied (stream wire), so `dirty` and `code` are the program's
+    /// as of now. Nothing to wait for on the reply wire: every call there was a round trip.
+    fn settle(&mut self) {
+        let Some(stream) = self.stream.as_ref() else { return };
+        let sent = stream.seq;
+        let heard = stream.heard.clone();
+        let (lock, wake) = &*heard;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while state.applied < sent && state.failure.is_none() {
+            state = wake.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(failure) = state.failure.clone() {
+            drop(state);
+            self.stop(failure);
+            return;
+        }
+        self.dirty = state.dirty;
+    }
+
+    fn take_event(&mut self, why: &str) -> bool {
+        if self.attach().is_err() { return false }
+        let Some(stream) = self.stream.as_ref() else { return false };
+        let mut state = stream.heard.0.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = state.events.remove(why);
+        if taken { self.dirty = state.dirty || self.dirty; }
+        taken
+    }
+
+    fn code_last(&mut self) -> bool {
+        if self.attach().is_err() { return false }
+        self.settle();
+        self.stream.as_ref().map(|stream| stream.heard.0.lock().unwrap_or_else(|e| e.into_inner()).code).unwrap_or(false)
     }
 
     fn exchange_untimed(&mut self, method: &str, args: Value) -> Result<Value, Failure> {
@@ -940,25 +1126,110 @@ impl Inner {
     /// same refusal for as long as this session lasts.
     fn stop(&mut self, failure: Failure) -> Failure {
         if self.failure.is_none() {
-            eprintln!("wa: {}", failure.line());
+            for line in report_lines(&failure) { eprintln!("{line}") }
             self.failure = Some(failure.clone());
         }
         self.pipe = None;
+        self.end();
+        self.failure.clone().unwrap_or(failure)
+    }
+
+    /// Kill the program and let its two threads go: the writer ends when its queue closes or its pipe breaks,
+    /// the reader when the program's stdout closes.
+    fn end(&mut self) {
+        let stream = self.stream.take();
+        let (writer, reader) = match stream {
+            Some(mut stream) => { stream.to = None; (stream.writer.take(), stream.reader.take()) }
+            None => (None, None),
+        };
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
-        self.failure.clone().unwrap_or(failure)
+        if let Some(writer) = writer { let _ = writer.join(); }
+        if let Some(reader) = reader { let _ = reader.join(); }
+    }
+}
+
+impl Stream {
+    fn start(mut to: BufWriter<ChildStdin>, mut from: BufReader<ChildStdout>) -> Stream {
+        let heard: Arc<(Mutex<Heard>, Condvar)> = Arc::new((Mutex::new(Heard::default()), Condvar::new()));
+        let (queue, lines) = mpsc::channel::<Vec<u8>>();
+        let fail = |heard: &Arc<(Mutex<Heard>, Condvar)>, failure: Failure| {
+            let (lock, wake) = &**heard;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if state.failure.is_none() { state.failure = Some(failure) }
+            wake.notify_all();
+        };
+        let writer = {
+            let heard = heard.clone();
+            std::thread::Builder::new().name("wa-term-writer".into()).spawn(move || {
+                use std::io::Write as _;
+                // One flush per burst: everything already queued goes out in one write to the pipe.
+                while let Ok(line) = lines.recv() {
+                    let mut wrote = to.write_all(&line);
+                    while wrote.is_ok() {
+                        match lines.try_recv() { Ok(more) => wrote = to.write_all(&more), Err(_) => break }
+                    }
+                    if let Err(error) = wrote.and_then(|_| to.flush()) {
+                        fail(&heard, Failure::new(proto::code::CALL_FAILED, format!("could not send to the terminal program: {error}")));
+                        return;
+                    }
+                }
+            }).ok()
+        };
+        let reader = {
+            let heard = heard.clone();
+            std::thread::Builder::new().name("wa-term-reader".into()).spawn(move || loop {
+                let message = match proto::recv(&mut from) {
+                    Ok(Some(message)) => message,
+                    Ok(None) => { fail(&heard, Failure::new(proto::code::CALL_FAILED, "the terminal program exited")); return }
+                    Err(failure) => { fail(&heard, failure); return }
+                };
+                let incoming = match proto::parse_incoming(&message) {
+                    Ok(incoming) => incoming,
+                    Err(failure) => { fail(&heard, failure); return }
+                };
+                if let Some(path) = wire_trace() {
+                    let said = match &incoming { proto::Incoming::Ack { .. } => "<-ack".to_string(), proto::Incoming::Event { why, .. } => format!("<-{why}"), proto::Incoming::Answer { .. } => String::new() };
+                    if !said.is_empty() { trace_call(path, &said, std::time::Duration::ZERO, true) }
+                }
+                let (lock, wake) = &*heard;
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                match incoming {
+                    proto::Incoming::Answer { seq, result, dirty, code } => {
+                        state.dirty = dirty; state.code = code;
+                        // The name first: `applied_up_to` prunes `unread` through this seq (review finding 1).
+                        let unread_method = state.unread.remove(&seq);
+                        state.applied_up_to(seq);
+                        if state.waiting.contains(&seq) {
+                            state.answers.insert(seq, result);
+                        } else if let Err(mut failure) = result {
+                            // A call nobody waited for was refused: the session stops at the next call, by name.
+                            let method = unread_method.unwrap_or_else(|| format!("call {seq}"));
+                            failure.message = format!("answering '{method}': {}", failure.message);
+                            if state.failure.is_none() { state.failure = Some(failure) }
+                        }
+                    }
+                    proto::Incoming::Ack { seq, dirty, code } => { state.dirty = dirty; state.code = code; state.applied_up_to(seq); }
+                    // An event's `code` is not applied: the clock never changes the blocks, and its value could be older
+                    // than an answer that overtook it on the way out (review finding 3).
+                    proto::Incoming::Event { why, dirty, .. } => { state.dirty = dirty || state.dirty; state.events.insert(why); }
+                }
+                wake.notify_all();
+            }).ok()
+        };
+        if writer.is_none() || reader.is_none() {
+            fail(&heard, Failure::new(proto::code::CALL_FAILED, "the terminal wire's threads could not start"));
+        }
+        Stream { to: Some(queue), heard, seq: 0, writer, reader }
     }
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
         self.pipe = None;
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.end();
     }
 }
 
@@ -982,8 +1253,11 @@ fn trace_call(path: &std::path::Path, method: &str, took: std::time::Duration, o
     use std::io::Write as _;
     let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0);
     let thread = std::thread::current().name().unwrap_or("-").to_string();
+    // ONE write per line: the stream wire's reader thread appends beside the console's thread, and `writeln!` on a
+    // File is several writes - two threads interleaved them into torn lines (measured 14/12).
+    let line = format!("{at}\t{thread}\t{method}\t{}\t{ok}\n", took.as_micros());
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "{at}\t{thread}\t{method}\t{}\t{ok}", took.as_micros());
+        let _ = file.write_all(line.as_bytes());
     }
 }
 
@@ -1015,4 +1289,46 @@ fn program_path() -> Result<std::path::PathBuf, Failure> {
     Err(Failure::new(proto::code::PROGRAM_MISSING, format!(
         "no {} beside this node ({}): the installer places the pair together - install it there, or build it with 'cargo build -p wa-term --bin wa-term'",
         proto::PROGRAM, path.display())))
+}
+
+/// The terminal protocol this node speaks (`wa --build-info` says it as `term_protocol=`, so an installer that swaps
+/// `wa` alone - `scripts/fleet-install.sh` - can compare it with the `wa-term` already installed beside the target).
+pub fn term_protocol() -> u32 { proto::PROTOCOL }
+
+/// What to do about a mismatched pair, said once beside the refusal. `wa` and `wa-term` are built and installed
+/// together; a mismatch is always an install that replaced one of the two (console-stream-2, phase A rehearsal:
+/// the console named the mismatch and went on with plain lines, but never said how to get its terminal back).
+pub const PAIR_ADVICE: &str = "wa and wa-term are one pair: install both from one build ('wa update', scripts/deploy.sh or the release bundle). Until then this console draws plain lines.";
+
+/// The lines a refused terminal program is reported with - printed ONCE per session by `Inner::stop`, the one
+/// place a refusal is recorded (the console's `input_start` used to print the same line a second time).
+pub fn report_lines(failure: &Failure) -> Vec<String> {
+    let mut lines = vec![format!("wa: {}", failure.line())];
+    if failure.code == proto::code::PROTOCOL_MISMATCH { lines.push(format!("wa: {PAIR_ADVICE}")) }
+    lines
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::*;
+
+    #[test]
+    fn a_protocol_mismatch_says_both_numbers_and_what_to_do() {
+        let lines = report_lines(&Failure::mismatch(proto::PROTOCOL + 1));
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("wa: term_protocol_mismatch: "), "{lines:?}");
+        assert!(lines[0].contains(&format!("protocol {}", proto::PROTOCOL + 1)) && lines[0].contains(&format!("speaks {}", proto::PROTOCOL)), "{lines:?}");
+        assert!(lines[1].contains("one pair") && lines[1].contains("wa update"), "{lines:?}");
+    }
+
+    #[test]
+    fn another_refusal_is_one_line_with_no_pair_advice() {
+        let lines = report_lines(&Failure::new(proto::code::PROGRAM_MISSING, "no wa-term beside this node"));
+        assert_eq!(lines, vec!["wa: term_program_missing: no wa-term beside this node".to_string()]);
+    }
+
+    #[test]
+    fn the_node_states_the_protocol_it_speaks() {
+        assert_eq!(term_protocol(), proto::PROTOCOL);
+    }
 }
