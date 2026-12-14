@@ -115,6 +115,16 @@ pub fn try_raw() -> Option<RawMode> {
     if unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw) } != 0 { return None; }
     Some(RawMode(old, divert_stderr()))
 }
+/// The terminal's own mode for a while and raw again after (`host.terminal_run`: a command the reader typed
+/// reads its password with the line discipline it expects). The stderr diversion stays as it is.
+#[cfg(unix)]
+impl RawMode {
+    pub fn cooked(&self) { unsafe { libc::tcsetattr(0, libc::TCSANOW, &self.0); } }
+    pub fn raw_again(&self) {
+        let mut raw = self.0;
+        unsafe { libc::cfmakeraw(&mut raw); libc::tcsetattr(0, libc::TCSANOW, &raw); }
+    }
+}
 #[cfg(unix)]
 impl Drop for RawMode {
     fn drop(&mut self) {
