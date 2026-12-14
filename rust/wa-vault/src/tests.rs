@@ -480,8 +480,15 @@ fn use_by_ref_and_sign_latency_and_process_rss_are_measured_not_guessed() {
     );
     // The bound is generous on purpose: it catches an accidental per-call KDF (Argon2id is ~50 ms) or
     // a re-open of the keystore, not the microsecond differences of a CI machine.
-    assert!(p95 < 20_000, "use_by_ref p95 was {p95}us: a per-call KDF would be milliseconds");
-    assert!(s95 < 20_000, "sign p95 was {s95}us");
+    //
+    // IT IS JUDGED ON THE MEDIAN, NOT THE TAIL (14/12). Each call costs ~4 ms of synced disk write (the
+    // audit/store append), so p95 is a measure of the disk, not of this code: measured on avell with
+    // origin/main 597d418c9 and the fleet-SSH branch side by side under the same fsync'd write load, both
+    // went over 20 ms at p95 (main 28/43 ms, branch 38/37 ms) while p50 stayed at 4-5 ms; the proof of
+    // a538a66ef260 went red at p95 22 ms the same way. A per-call KDF or keystore re-open makes EVERY call
+    // slow, so the median still catches it; the tail is printed above, not graded.
+    assert!(p50 < 20_000, "use_by_ref p50 was {p50}us (p95 {p95}us): a per-call KDF would be milliseconds");
+    assert!(s50 < 20_000, "sign p50 was {s50}us (p95 {s95}us)");
     rx_keep_alive(&vault);
 }
 
