@@ -1602,6 +1602,20 @@ function M.control(args, ctx)
     return { profiles = listed, errors = errors or {} }
   end
 
+  -- `reconcile` ON A NATIVE CHILD (14/12: it answered unknown_subagent_action while the tool lists it). A dispatch row is
+  -- reconciled by lua/core/orchestrator.lua above; a native child has no unobserved delivery to doubt, so reconciling it
+  -- is reading its state again from the runtime AND its session row - a row whose host process is gone settles `lost`
+  -- there (child_state.reap) and frees its slot. Nothing is retried, cancelled or started.
+  if action == 'reconcile' then
+    local id = tostring(args.id or args.subagent_id or '')
+    if id == '' then return { error = 'subagent_id_required', effect = 'none' } end
+    local view = from_row('status', id, json.decode(host.subagent('status', json.encode({
+      owner_user = ctx.user_id, session = ctx.session_id, id = id }))), ctx)
+    if type(view) ~= 'table' then return { error = 'subagent_runtime_error' } end
+    if view.subagent_id then view.reconciled = 'native: state re-read from the runtime and the session row; nothing retried' end
+    return view
+  end
+
   -- WHICH SESSION is asking. Every session on this node carries the operator's credential, so the user
   -- cannot tell one session's children from another's: the session tree decides who may read, message,
   -- steer or cancel a child (session isolation, finding 4).

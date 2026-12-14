@@ -551,6 +551,7 @@ return {
   ['stt_producer_unknown']='stt.lua',
   ['stt_submit_failed']='stt.lua',
   ['stt_unavailable']='stt.lua',
+  ['subagent_id_required']='subagents.lua',
   ['subagent_not_allowed']='orchestration_mode.lua',
   ['subagent_recursion_forbidden']='agent_control.lua, subagents.lua, tools.lua',
   ['subagent_runs_in_another_process']='subagents.lua',
