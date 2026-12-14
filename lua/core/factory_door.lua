@@ -99,8 +99,18 @@ function M.lines(a)
   return out
 end
 
+-- THE SESSION THE OPERATION SUPERVISOR EXPORTED (factory-boring item 10, measured 14/12: `wa factory land` from a
+-- managed operation answered "session unknown"). A session's operation carries its id in WA_OPERATION_SESSION
+-- (rust/wa-operation OPERATION_SESSION_ENV); the door's own commands run in operations that name no session, so the
+-- door reads it HERE and names it to whoami. A seam, so a row can say it without an environment.
+function M.exported_session()
+  local value = trim(host and host.getenv and host.getenv("WA_OPERATION_SESSION") or "")
+  return value ~= "" and value or nil
+end
+
 -- Who is asking (scripts/lane-owner.mjs whoami): the session, and what the lane lets it do. One call.
 local function whoami(F, repo, root, named)
+  named = named or M.exported_session()
   local code, out, err = sh(F, "node " .. q(root .. "/scripts/lane-owner.mjs") .. " whoami --json"
     .. (named and (" --session " .. q(named)) or ""), repo)
   local who = code == 0 and decode(out) or nil

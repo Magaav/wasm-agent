@@ -101,6 +101,14 @@ impl Process {
         for (k, v) in &spec.env {
             command.env(k, v);
         }
+        // THE SESSION THAT ASKED, EXPORTED (factory-boring item 10, measured 14/12): `wa factory land` run from
+        // a managed operation answered "session unknown" - the lineage reader (scripts/lib/lane-guard.mjs
+        // callerSession) found no operation record close enough to the shell's start. The shell now carries the
+        // id of the session that asked for it; a sessionless operation carries none, never its parent's.
+        match crate::operation_session_env(spec) {
+            Some(session) => { command.env(crate::OPERATION_SESSION_ENV, session); }
+            None => { command.env_remove(crate::OPERATION_SESSION_ENV); }
+        }
         // Low CPU priority for the command (see operation_nice), and ONLY for a backgrounded one
         // (18/11 round 2, finding 9): a call the caller is actively awaiting keeps the node's own
         // priority, so a foreground build runs as fast as the node can run it. Best effort on purpose:

@@ -158,6 +158,12 @@ export function operatorVerdict(opts = {}) {
 // it starts the shell. So: the process just under a wa-operations-supervisor above us is that shell; its operation
 // is the one this supervisor accepted last before the shell started. One read, no environment, no second record.
 //
+// THE EXPORTED ID FIRST (factory-boring item 10, measured 14/12): `wa factory land` run from a managed operation
+// answered "session unknown" - the lineage reader found no operation record within 5 s of the shell's start. Since
+// then the operations supervisor exports the id of the session that asked for an operation into its process
+// (WA_OPERATION_SESSION, rust/wa-operation OPERATION_SESSION_ENV) and removes it from a sessionless one, so the
+// variable, when set, is that answer; the lineage below remains the answer for a process started before it existed.
+//
 // UNKNOWN IS NULL. Two candidates that name different sessions, a supervisor with no record, a /proc that cannot be
 // read: {session: null, why}. A caller that needs the id says so and names --session.
 
@@ -195,6 +201,8 @@ function sessionOfOperation(file) {
 /// first; one whose operation names no session is a door's and is looked through, as the guard looks through the
 /// door itself. A tie between two sessions is still nobody's to break.
 export function callerSession(opts = {}) {
+  const exported = String((opts.env || process.env).WA_OPERATION_SESSION || '').trim();
+  if (exported) return {session: exported, operation: null, why: null};
   const home = opts.home || os.homedir();
   const above = (opts.lineage || lineage)();
   const read = opts.sessionOf || sessionOfOperation;

@@ -310,7 +310,7 @@ odb.close();
   const ops = [{name: 'op-1000000000-77-1', at: 1000.0, file: 'a'}, {name: 'op-1003000000-77-2', at: 1003.0, file: 'b'}, {name: 'op-1009000000-77-3', at: 1009.0, file: 'c'}];
   const sessionOf = (file) => ({a: 'sess-a', b: 'sess-b', c: 'sess-c'})[file] || null;
   const lin = [{pid: 500, base: 'bash', argv: ['bash', '-c', 'x'], tty: 0}, {pid: 77, base: 'wa-operations-supervisor', argv: [], tty: 0}, {pid: 70, base: 'wa', argv: ['wa'], tty: 1}];
-  const ask = (extra = {}) => callerSession({home, lineage: () => lin, start: () => 1003.2, operations: () => ops, sessionOf, ...extra});
+  const ask = (extra = {}) => callerSession({home, env: {}, lineage: () => lin, start: () => 1003.2, operations: () => ops, sessionOf, ...extra});
   eq(ask().session, 'sess-b', 'the session is the one whose operation was accepted just before this shell started');
   eq(ask().operation, 'op-1003000000-77-2', 'and the answer names that operation');
   eq(ask({start: () => 2000}).session, null, 'no operation near the start of the shell: unknown, not a guess');
@@ -324,10 +324,15 @@ odb.close();
   const doorLin = [{pid: 900, base: 'bash', argv: ['bash', '-c', 'node x'], tty: 0}, {pid: 88, base: 'wa-operations-supervisor', argv: [], tty: 0},
     {pid: 87, base: 'wa', argv: ['wa', 'factory', 'land', 'change/x'], tty: 0}, ...lin];
   const doorOps = (h, pid) => (pid === 88 ? [{name: 'op-5000000000-88-1', at: 5000.0, file: 'door'}] : ops);
-  const viaDoor = callerSession({home, lineage: () => doorLin, start: (pid) => (pid === 900 ? 5000.1 : 1003.2), operations: doorOps, sessionOf});
+  const viaDoor = callerSession({home, env: {}, lineage: () => doorLin, start: (pid) => (pid === 900 ? 5000.1 : 1003.2), operations: doorOps, sessionOf});
   eq(viaDoor.session, 'sess-b', 'a script a door runs is asked by the session that ran the door');
-  eq(callerSession({home, lineage: () => doorLin.slice(0, 3), start: () => 5000.1, operations: doorOps, sessionOf}).session, null, 'a door no session ran names no session');
-  eq(callerSession({home, self: 9, lineage: () => lin.slice(1), start: (pid) => (pid === 9 ? 1009.1 : null), operations: () => ops, sessionOf}).session, 'sess-c', 'a process started directly by the supervisor is itself the shell');
+  eq(callerSession({home, env: {}, lineage: () => doorLin.slice(0, 3), start: () => 5000.1, operations: doorOps, sessionOf}).session, null, 'a door no session ran names no session');
+  // THE EXPORTED ID IS THE ANSWER (factory-boring item 10, 14/12: a managed operation's `wa factory land` was
+  // "session unknown"): with WA_OPERATION_SESSION set, no lineage is needed at all.
+  const exported = callerSession({home, env: {WA_OPERATION_SESSION: 'sess-op'}, lineage: () => [], start: () => null, operations: () => [], sessionOf});
+  eq(exported.session, 'sess-op', 'the session the supervisor exported is the asking session, with no lineage to read');
+  eq(callerSession({home, env: {WA_OPERATION_SESSION: '  '}, lineage: () => [lin[0], lin[2]], sessionOf}).session, null, 'a blank export is no answer');
+  eq(callerSession({home, env: {}, self: 9, lineage: () => lin.slice(1), start: (pid) => (pid === 9 ? 1009.1 : null), operations: () => ops, sessionOf}).session, 'sess-c', 'a process started directly by the supervisor is itself the shell');
 }
 
 // ---- WHO MAY ASK has one owner: the door and the runner answer alike (07/12, law 17) ----------------------------

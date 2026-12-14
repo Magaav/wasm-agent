@@ -83,6 +83,9 @@ local function did(ran, needle)
   return nil
 end
 
+-- No session is exported unless a case says so: the rows never read the environment they run in (item 10).
+door.exported_session = function() return nil end
+
 -- What is installed, as the deploy door reads it (lua/core/update.lua's record): a seam here.
 local INSTALLED = ("c"):rep(40)
 door.installed = function()
@@ -627,6 +630,27 @@ do
   -- and one that did not finish is no release
   a = door.next((world({}, with({ base = MAIN, run = "release-2", result = "stopped", plan = { lua_only = "x" } }))))
   check(a.next == "wa factory release", "a Lua-only cut that stopped is no release: " .. a.next)
+end
+
+-- ------------------------------------------------------------------------------ the session an operation exported
+do
+  -- factory-boring item 10 (14/12): from a managed operation, land answered "session unknown". The id the operations
+  -- supervisor exported (WA_OPERATION_SESSION) is named to whoami; --session still wins.
+  local saved = door.exported_session
+  door.exported_session = function() return "sess-op" end
+  local green = { ["/data/factory/proofs-1000.json"] = json.encode({ { sha = SHA, verdict = "green", seconds = 456 } }) }
+  local F, ran = world({ { "lane-owner.mjs' request", 0, "queued #9" } }, green)
+  local a = door.land(F, { branch = "change/x" })
+  check(did(ran, "whoami --json --session 'sess-op'") ~= nil, "the exported session is named to whoami: " .. tostring(did(ran, "whoami")))
+  check(a.state == "requested", "and the land goes on: " .. a.state)
+  F, ran = world({ { "lane-owner.mjs' request", 0, "queued #9" } }, green)
+  door.land(F, { branch = "change/x", session = "sess-typed" })
+  check(did(ran, "whoami --json --session 'sess-typed'") ~= nil, "a typed --session still wins")
+  door.exported_session = function() return nil end
+  F, ran = world({ { "lane-owner.mjs' request", 0, "queued #9" } }, green)
+  door.land(F, { branch = "change/x" })
+  check(did(ran, "whoami --json") ~= nil and not did(ran, "whoami --json --session"), "nothing exported: whoami reads the lineage, as before")
+  door.exported_session = saved
 end
 
 -- ------------------------------------------------------------------------------------------- the ledger's hints
