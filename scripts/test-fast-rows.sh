@@ -296,6 +296,13 @@ ENTRY="scripts/landing-""queue.mjs"
 QUEUE_CHECKS='landing-queue queue-journal queue-submit queue-policy queue-approval queue-resume queue-order queue-door queue-rework queue-pin sqlite-lease'
 ran_of() { awk -F"$(printf '\t')" '$1 == "run" { print $2 }' <<< "$1"; }
 skipped_of() { awk -F"$(printf '\t')" '$1 == "skip" { print $2 }' <<< "$1"; }
+# THE CHECKS THAT DRIVE THE BINARY are read from the runner, and the one a whole-suite proof skipped
+# (health reverted console-stream for it twice on 13/12) is among them (scripts/ship-check.sh runs them in a whole-suite proof of a compiled change).
+binary_checks="$(wa_fast_binary_checks)"
+grep -qx piped-start <<< "$binary_checks" || fail "wa_fast_binary_checks lost piped-start (it drives the binary: WA_BIN=\"\$bin\" check piped-start)"
+grep -qx run-live-pty <<< "$binary_checks" || fail "wa_fast_binary_checks lost run-live-pty"
+grep -qx release-tree <<< "$binary_checks" && fail "wa_fast_binary_checks names release-tree, which never starts wa"
+ok
 core_checks="$(wa_fast_core_checks)"
 [ -n "$core_checks" ] || fail "wa_fast_core_checks names nothing: the never-dropped core of the checks is empty"
 for name in prompt-docs instructions fast-binary scratch-home features-registry; do
