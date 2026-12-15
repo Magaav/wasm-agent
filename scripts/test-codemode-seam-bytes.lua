@@ -21,6 +21,9 @@
 -- look at the control channel's own shape: the loop reaches host.codemode through a reference this probe
 -- cannot wrap, and a step's kind never reaches the model. That shape is held by the seam's own tests
 -- (rust/wa-capabilities/src/codemode_seam/tests.rs), which assert every field of it.
+-- RE-RECORDED 15/12 for factory-boring item 17 (worktree release reclaims ignored build scratch): one line moved,
+-- `listing`, and only in the hash of the retained searchTools("*") original (17959 bytes both sides): lua/core/tools.lua
+-- reworded one tool description at the same length.
 local json=dofile('lua/vendor/json.lua')
 local env=host.getenv
 host.getenv=function(k) if k=='WASM_AGENT_CODEMODE' then return nil end return env(k) end
