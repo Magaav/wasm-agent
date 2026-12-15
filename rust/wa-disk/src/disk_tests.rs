@@ -441,6 +441,35 @@ fn past_the_build_cap_the_oldest_build_output_goes_first() {
 }
 
 #[test]
+fn a_build_dir_a_live_run_holds_survives_the_cap() {
+    // factory-unjam 15/12: `wa clean` planned to evict the build of a prove that was running its rows. A hold entry
+    // naming a live pid with its own start time (this test process) keeps the dir, whatever its age; one naming a
+    // recycled pid (a wrong start time) holds nothing.
+    let root = scratch("build-held");
+    let held = live_cell(&root, "aa-held-tree-0123456789ab", 10_000);
+    let stale = live_cell(&root, "bb-stale-tree-0123456789ab", 10_000);
+    let new = live_cell(&root, "zz-new-tree-0123456789ab", 10_000);
+    age(&held, 7200);
+    age(&stale, 3600);
+    age(&new, 60);
+    let me = std::process::id();
+    let stat = std::fs::read_to_string(format!("/proc/{me}/stat")).expect("/proc/self/stat");
+    let start = stat.rsplit_once(") ").map(|(_, rest)| rest).and_then(|rest| rest.split_whitespace().nth(19)).expect("starttime").to_string();
+    write(&held.join(".wa-build.hold.d").join(me.to_string()), &format!("pid={me}\nat=now\nwhat=fast.sh suite\nstart={start}\n"));
+    write(&stale.join(".wa-build.hold.d").join(me.to_string()), &format!("pid={me}\nat=then\nwhat=gone\nstart=1\n"));
+    age(&held, 7200);
+    age(&stale, 3600);
+    let groups = plan_with_cap(&root, 7, now_epoch(), 25_000).expect("plan");
+    let builds = groups.iter().find(|group| group.name == "build").expect("build group");
+    let verdict = |path: &Path| builds.entries.iter().find(|entry| entry.path == path).map(|entry| (entry.delete, entry.reason.clone())).expect("in the plan");
+    assert!(!verdict(&held).0, "a dir a live run holds is never evicted for space: {}", verdict(&held).1);
+    assert!(verdict(&held).1.contains("held by pid"), "and the plan says who holds it: {}", verdict(&held).1);
+    assert!(verdict(&stale).0, "a hold whose pid was recycled holds nothing, so the next oldest goes: {}", verdict(&stale).1);
+    assert!(!verdict(&new).0, "the newest build output stays");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn under_the_build_cap_nothing_is_deleted_for_space() {
     let root = scratch("build-cap-under");
     let cell = live_cell(&root, "aa-tree-0123456789ab", 400);

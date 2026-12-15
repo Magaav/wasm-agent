@@ -37,7 +37,9 @@ export function sessionContext(opts = {}) {
 
 /// Is an ancestor of this process a `wa` CLI? The rule is scripts/lib/turn-guard.sh's: the first token that is not an
 /// option is the subcommand, and `serve` is the node - everything else is a session (chat, run, call, ...).
-export function waAncestor(startPid = process.pid) {
+/// `opts.node` (factory-unjam 15/12): also answer `wa serve` - a prove judged inside the node's own process tree is
+/// judged where the update rows refuse (landing-queue.mjs outsideWa), so that caller needs the node too.
+export function waAncestor(startPid = process.pid, opts = {}) {
   let pid = startPid;
   for (let hops = 0; hops < 40 && pid > 1; hops++) {
     let status;
@@ -54,7 +56,8 @@ export function waAncestor(startPid = process.pid) {
       // A DOOR IS NOT A SESSION (07/12): `wa factory ...` runs no model and holds no turn - it is a command a session
       // (or a person) runs. It is looked THROUGH: what is above it decides, so a session's door is still a session's.
       if (WA_DOORS.has(subcommand)) { pid = ppid; continue; }
-      return subcommand === 'serve' ? null : `wa ${subcommand}`.trim();
+      if (subcommand === 'serve') return opts.node ? 'wa serve' : null;
+      return `wa ${subcommand}`.trim();
     }
     pid = ppid;
   }

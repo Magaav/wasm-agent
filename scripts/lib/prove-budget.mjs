@@ -7,7 +7,9 @@
 // moment then waited for one of two slots it could have had.
 //
 // THE RULE. Slots and jobs are one decision:
-//   * slots = about a third of the cores (a proof is latency-bound, not CPU-bound), never more than half the
+//   * slots = about a fifth of the cores (MEASURED 15/12 on avell, 16 cores, 359 proof records: a proof alone took a
+//     median 625 s, with 2-3 alongside 812 s, with 4-6 alongside 1417 s - five slots landed no more proofs per hour
+//     than three, 5/1417 s against 3/812 s, and each one took 1.7x as long and died more often), never more than half the
 //     machine, and WA_PROVE_SLOTS is honoured below that ceiling so a typo cannot ask for 99 proofs;
 //   * jobs = cores / the proves that are RUNNING NOW (a fact about live slot holders, passed in), capped at 8.
 //     A solo proof is the common case and keeps the whole machine; three proved together get three each;
@@ -33,7 +35,7 @@ export const coreCount = () => {
 export const proveSlots = () => {
   const ceiling = Math.max(1, Math.floor(coreCount() / 2));
   const asked = Number(process.env.WA_PROVE_SLOTS || 0);
-  const wanted = asked > 0 ? asked : Math.max(2, Math.round(coreCount() / 3));
+  const wanted = asked > 0 ? asked : Math.max(2, Math.round(coreCount() / 5));
   return Math.max(1, Math.min(wanted, ceiling));
 };
 
