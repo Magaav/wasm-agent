@@ -552,6 +552,8 @@ M.shared = {
     title = { type = "string", description = "Short task-specific heading for the child conversation, not its profile name." },
     prompt = { type = "string", description = "The bounded task for the child. Required for start." },
     context = { type = "string", description = "Optional extra context; the parent transcript is never sent." },
+    continue_from = { type = "string", description = "start: a settled child of this session (subagent or child session ID) whose worktree the new child is bound to, so a replacement continues its predecessor's tree." },
+    worktree = { type = "string", description = "start: the same, naming the predecessor by the worktree path it was bound to." },
     id = { type = "string", description = "Exact recorded subagent/dispatch or native task/attempt ID, not a child session ID. Reuse unchanged for status/result/await/cancel/session/message/steer/events/reconcile; never guess, strip child:, or auto-resolve a mutating target." },
     wait_ms = { type = "integer", minimum = 1, maximum = 600000, description = "await: bounded wait in milliseconds." },
     model = { type = "string", description = "Approved model override; inherits the caller's model when absent." },

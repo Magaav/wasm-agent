@@ -86,7 +86,9 @@ local BUILTIN = {
   ['orchestration-worker'] = {
     schema_version=1,id='orchestration-worker',builtin=true,operator_authorized=true,
     description='Explicit orchestration-mode task owner: implement, focused self-review, integrate and report. No nested workers or Sentinel.',
-    instructions='Own the operator task end to end in your allocated worktree. Read session_worktree status, project docs and relevant skills. Implement using write/edit, self-review honestly, run focused checks, commit with Agent provenance, fetch/sync/refactor conflicts until mergeable, then use integrate to land through canonical main and verify remote. Do not directly edit canonical files, bypass hooks, force push or invent verification. If semantic conflict cannot be resolved safely, report the exact blocker and preserve work. No full release gate unless explicitly requested. NEVER call Sentinel, /update, deploy/install/restart scripts or write installed UI/assets/configuration. Only the coordinator publishes UI or installs code after readiness. Do not spawn children; no polling model loop. Complete and report; coordinator followup comes only after your report.',
+    -- THE ONE BRIEF a task owner runs with (factory-boring item 35: the old text said "integrate ... push ... verify
+    -- remote" while lane policy and the build lock let a child do neither). agent.lua no longer adds a second paragraph.
+    instructions='Own the assigned task in your allocated worktree (session_worktree status names it). Read the project docs and relevant skills, implement with write/edit, self-review honestly and run focused checks. Commit locally with Agent provenance and hand off: do not push, and do not land unless the task explicitly says to land (then integrate is the only way) - the landing lane owns pushes. No build lock: never take it, never run a full build, suite or release gate. Run one check at a time: a Lua row is WASM_AGENT_LUA_ROOT=<worktree> WA_SCRIPT=scripts/test-<name>.lua wa --db <scratch db>; named rows through the fast path are WA_FAST_ALONE=1 WA_FAST_ROWS=<file> bash scripts/fast.sh (checks: WA_FAST_CHECKS=<file>); Rust is cargo test --manifest-path rust/Cargo.toml -p <crate> with a target dir inside your worktree, deleted after. Do not edit canonical files, bypass hooks or force push; never invent verification. If a conflict cannot be resolved safely, report the exact blocker and preserve the work. NEVER call Sentinel, /update, deploy/install/restart scripts or write installed UI/assets/configuration. Do not spawn children; no polling loop. Report what you committed, what you checked and what you could not; the coordinator lands, installs and follows up.',
     allowed_tools={'skill','capabilities','recall','memories','session','search_messages','read','grep','ls','diagnose','write','edit','bash','operation','session_worktree','tool_result','integrate','run'},
     resources={},limits={max_depth=0,timeout_seconds=0,max_output_bytes=131072,max_prompt_bytes=262144},
     -- THE LANDING PRESET (subagent redesign step 4, GOAL "Decisions" 5). This used to be a rule in
@@ -902,7 +904,10 @@ local function running_children(ctx, sid)
     local id = tostring(task.subagent_id or task.task_id or '?')
     if task.state ~= 'unknown' then known[id] = true end
     if task.settled ~= true and tostring(task.parent_session_id or '') == sid then
-      ids[#ids + 1] = id
+      -- A SETTLED ROW FREES THE SLOT even when this runtime's map still reads the task unsettled (14/12: the guard
+      -- counted children whose cancel never took effect in the map). The session row is the one truth.
+      local rok, row = pcall(child_state().row, id)
+      if not (rok and row and child_state().SETTLED[tostring(row.state or '')]) then ids[#ids + 1] = id end
     end
   end
   local ok, rows = pcall(function() return child_state().live_children(sid) end)
@@ -1048,6 +1053,35 @@ function M.slot_release(ctx, id)
     memory.meta_set(slot_key(sid), json.encode(held))
   end)
 end
+
+-- THE PREDECESSOR A REPLACEMENT CHILD CONTINUES (factory-boring item 33). `continue_from` names it by subagent id or
+-- child session id, `worktree` by the tree it was bound to; either way it must be THIS session's own child, settled
+-- (a running one still writes there), and no live sibling may hold the same tree - two writers in one checkout is the
+-- conflict a worktree exists to prevent. Read before any shell is written, so a refusal leaves nothing behind.
+local function predecessor_of(args, ctx)
+  local named = tostring(args.continue_from or '')
+  local tree = tostring(args.worktree or '')
+  local cs = child_state()
+  local row = cs.own_child(ctx.session_id, ctx.user_id, named, tree)
+  if not row then
+    return nil, { error = 'continue_from_unknown', effect = 'none', not_started = true, detail = 'no child of this session matches continue_from/worktree' }
+  end
+  row = cs.reap(row) or row
+  if not cs.SETTLED[tostring(row.state or '')] then
+    return nil, { error = 'continue_from_running', effect = 'none', not_started = true, detail = 'the predecessor ' .. tostring(row.child_id) .. ' is ' .. tostring(row.state)
+      .. '; await or cancel it first - two children never write one worktree' }
+  end
+  local bound = tostring(row.worktree or '')
+  if bound == '' then return nil, { error = 'continue_from_no_worktree', effect = 'none', not_started = true, detail = 'the predecessor holds no worktree to continue in' } end
+  for _, id in ipairs(cs.live_children(tostring(ctx.session_id or ''))) do
+    local live = cs.row(id)
+    if live and tostring(live.worktree or '') == bound then
+      return nil, { error = 'continue_from_worktree_in_use', effect = 'none', not_started = true, detail = 'the live child ' .. id .. ' is already bound to ' .. bound }
+    end
+  end
+  return row
+end
+M.predecessor_of = predecessor_of
 
 function M.start(args, ctx)
   args = args or {}
@@ -1200,7 +1234,17 @@ function M.start(args, ctx)
   -- attempt ended after the shell existed - the shell outlived the attempt on the node that refused
   -- it. The preflight is the same decision `ensure` makes, taken where nothing has been written yet.
   local needs_workspace = workspaces.requires_write_tools(profile.allowed_tools)
-  if needs_workspace then
+  local predecessor
+  if tostring(args.continue_from or '') ~= '' or tostring(args.worktree or '') ~= '' then
+    if not needs_workspace then
+      return { error = 'continue_from_needs_write_tools', effect = 'none', not_started = true,
+        detail = 'only a child whose profile can write is bound to a worktree; this one reads where it runs' }
+    end
+    local found, refusal = predecessor_of(args, ctx)
+    if not found then return refusal end
+    predecessor = found
+  end
+  if needs_workspace and not predecessor then
     local source, source_refusal = workspaces.preflight_source(memory, ctx.session_id, ctx.user_id, ctx.node_id)
     if not source then
       return { error = workspaces.refusal_code(source_refusal), detail = source_refusal, not_started = true }
@@ -1248,9 +1292,13 @@ function M.start(args, ctx)
     dofile('lua/core/dev_mode.lua').child(session_id, ctx.session_id, { role = ctx.role, user_id = ctx.user_id })
   end)
   local workspace
-  if needs_workspace then
+  if predecessor then
+    workspace, detail = workspaces.inherit(memory, session_id, predecessor.id)
+  elseif needs_workspace then
     workspace, detail = workspaces.ensure(memory, session_id, ctx.session_id,
       {orchestration_owner = may_land == true and dofile('lua/core/orchestration_mode.lua').read(ctx.session_id).enabled})
+  end
+  if needs_workspace then
     if not workspace then
       pcall(memory.finish_session, session_id)
       -- The refusal keeps its own code (and its sentence in `detail`) so a coordinator can act on
@@ -1461,7 +1509,7 @@ function M.control(args, ctx)
     if action=='steer_session' then
       local target=json.decode(host.subagent('lookup_session',json.encode({owner_user=ctx.user_id,session=ctx.session_id,conversation_id=tostring(args.session_id or '')})))
       if target.found and target.task and target.task.profile=='orchestration-worker' then
-        return {error='worker_followup_requires_report',effect='none',next='Use message after its terminal report, not session steering.'}
+        return {error='worker_followup_requires_report',effect='none',next='Steer the worker by its id (action=steer; it needs the steer lock), or message it after its terminal report.'}
       end
     end
     return dofile('lua/core/steering.lua').control(args,ctx)
@@ -1474,8 +1522,12 @@ function M.control(args, ctx)
     if not receipt or (receipt.error and not (receipt.subagent_id and receipt.session_id)) then
       return receipt or { error = "subagent_runtime_error" }
     end
-    if receipt.profile=='orchestration-worker' and (receipt.settled~=true or receipt.state=='unknown') and (action=='steer' or action=='message') then
-      return {error='worker_followup_requires_report',effect='none',subagent_id=receipt.subagent_id}
+    -- THE TASK OWNER'S REPORT CONTRACT: a running worker is not sent a NEXT TURN (message) before it reports. A requirement
+    -- for the turn it is running is a steer (14/12: refusing that too forced three cancel+restart cycles); the steer
+    -- grant below still decides whether this parent may steer it.
+    if receipt.profile=='orchestration-worker' and (receipt.settled~=true or receipt.state=='unknown') and action=='message' then
+      return {error='worker_followup_requires_report',effect='none',subagent_id=receipt.subagent_id,
+        next='steer it now (action=steer, needs the steer lock), or message it after its report'}
     end
     if action=='steer' or action=='steering_status' then
       -- THE STEER GRANT (docs/EVOLUTION-PLAN.md section 1): a child is steered mid-run only when the parent
@@ -1602,6 +1654,20 @@ function M.control(args, ctx)
     return { profiles = listed, errors = errors or {} }
   end
 
+  -- `reconcile` ON A NATIVE CHILD (14/12: it answered unknown_subagent_action while the tool lists it). A dispatch row is
+  -- reconciled by lua/core/orchestrator.lua above; a native child has no unobserved delivery to doubt, so reconciling it
+  -- is reading its state again from the runtime AND its session row - a row whose host process is gone settles `lost`
+  -- there (child_state.reap) and frees its slot. Nothing is retried, cancelled or started.
+  if action == 'reconcile' then
+    local id = tostring(args.id or args.subagent_id or '')
+    if id == '' then return { error = 'subagent_id_required', effect = 'none' } end
+    local view = from_row('status', id, json.decode(host.subagent('status', json.encode({
+      owner_user = ctx.user_id, session = ctx.session_id, id = id }))), ctx)
+    if type(view) ~= 'table' then return { error = 'subagent_runtime_error' } end
+    if view.subagent_id then view.reconciled = 'native: state re-read from the runtime and the session row; nothing retried' end
+    return view
+  end
+
   -- WHICH SESSION is asking. Every session on this node carries the operator's credential, so the user
   -- cannot tell one session's children from another's: the session tree decides who may read, message,
   -- steer or cancel a child (session isolation, finding 4).
@@ -1618,7 +1684,18 @@ function M.control(args, ctx)
   end
   if action == "await" then call.wait_ms = tonumber(args.wait_ms) or tonumber(args.timeout_ms) or 60000 end
   if action == "list" then
-    return merge_list(json.decode(host.subagent("list", json.encode({ owner_user = ctx.user_id, session = ctx.session_id }))), ctx)
+    local listed = merge_list(json.decode(host.subagent("list", json.encode({ owner_user = ctx.user_id, session = ctx.session_id }))), ctx)
+    -- THIS SESSION'S SLOTS IN THE SAME ANSWER (14/12: reading them took a status per child): what the slot guard
+    -- counts - running children and starts being admitted - against the limit, so "may I start one" is this read.
+    local sid = tostring(ctx.session_id or '')
+    if type(listed) == 'table' and not listed.error and sid ~= '' then
+      local running = running_children(ctx, sid)
+      local admitting = #slot_reservations(sid, tonumber(host.now()) or 0)
+      local limit = tool_policy.limit('subagent')
+      listed.slots = { used = #running + admitting, limit = limit, unlimited = limit == nil, running = running,
+        admitting = admitting, free = limit and math.max(0, limit - #running - admitting) or nil }
+    end
+    return listed
   end
   local result = json.decode(host.subagent(action, json.encode(call)))
   if type(result) ~= "table" then return { error = "subagent_runtime_error" } end
