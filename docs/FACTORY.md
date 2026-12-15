@@ -91,6 +91,10 @@ serializes only the merge, and the train batches what can ride together.
 - **HOLD is the operator's pause**: `lane-owner.mjs hold --why <reason>` makes the runner admit and land nothing (every
   request keeps its place); `lane-owner.mjs release-hold` lets them go on. It is never a precondition to land.
 - **`lane-owner.mjs status`** says which sessions have requests in flight, one line per session.
+- **An admitted request is the lane's to the end.** Once the runner admits it (a top-level owner, the exact tip, a
+  green proof of that tip), the owner's liveness is never asked again: the lander passes `--lane-admitted <id>`, and
+  `landing-queue.mjs land` checks only that the owner is a session of the ledger. A session that ended still lands; the
+  tip is still re-checked. The owner is told the verdict (`wa steer <owner> ...`, best-effort, logged in the lane audit).
 
 ## Batch ledger (first batch, 2026-09-29)
 

@@ -2452,6 +2452,17 @@
       ]
     },
     {
+      "id": "shell-test-land-free-owner-ended",
+      "kind": "shell",
+      "paths": [
+        "scripts/test-land-free-owner-ended.mjs"
+      ],
+      "checks": [
+        "land-free-owner-ended"
+      ],
+      "note": "one factory-shell file: the land-free row of the land lane (docs/missions/land-free.md)"
+    },
+    {
       "id": "shell-test-land-free-parallel",
       "kind": "shell",
       "paths": [
@@ -26823,6 +26834,7 @@
         "features-registry",
         "health-end-to-end",
         "instructions",
+        "land-free-owner-ended",
         "landing-baseline",
         "landing-queue",
         "landing-queue-delta",
@@ -28113,6 +28125,7 @@
         "fast-rows",
         "features-registry",
         "instructions",
+        "land-free-owner-ended",
         "land-free-parallel",
         "lane-owner",
         "lua-tree-manifest",
@@ -29215,6 +29228,7 @@
         "fast-rows",
         "features-registry",
         "instructions",
+        "land-free-owner-ended",
         "land-free-parallel",
         "lane-owner",
         "lua-tree-manifest",

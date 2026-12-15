@@ -26,7 +26,7 @@ import {mainContains, landQuick, landingQueueLand, noopStep, CAPS} from './lib/q
 import {admit, stop as stopLane, audit as laneAudit, rejectionStopsTheLane} from './lib/lane-lease.mjs';
 import {spawnSync} from 'node:child_process';
 import {writeRework, escalate, renderRework} from './lib/queue/rework.mjs';
-import {wakeSession} from './lib/queue/wake.mjs';
+import {wakeSession, notifyOwner} from './lib/queue/wake.mjs';
 
 function defaultDb() {
   const home = process.env.WASM_AGENT_HOME || path.join(os.homedir(), '.wasm-agent');
@@ -277,7 +277,17 @@ if (invokedDirectly) {
     }
     stopLane(home, {why: `#${row.id} ${row.branch} rejected (${payload.cause})`, request: row.id});
   } : null;
-  const onLanded = owned ? (row, done) => { laneAudit(home, {event: 'landed', id: row.id, branch: row.branch, sha: row.sha, main: done.mainSha || null}); } : null;
+  // THE OWNER IS TOLD (land-free): its liveness is never a condition, so the verdict goes to it, best-effort.
+  const tell = (row, text) => {
+    const owner = (/(?:^|\s)owner:([A-Za-z0-9._:-]+)/.exec(String(row.note || '')) || [])[1] || '';
+    const sent = notifyOwner({owner, text});
+    laneAudit(home, {event: 'owner_notified', id: row.id, owner, sent: sent.sent, why: sent.why || undefined});
+  };
+  const onRejectedTold = onRejected ? (row, payload) => { onRejected(row, payload); tell(row, `lane: #${row.id} ${row.branch}@${row.sha.slice(0, 12)} rejected (${payload.cause}); wa factory land ${row.branch} says why`); } : null;
+  const onLanded = owned ? (row, done) => {
+    laneAudit(home, {event: 'landed', id: row.id, branch: row.branch, sha: row.sha, main: done.mainSha || null});
+    tell(row, `lane: #${row.id} ${row.branch}@${row.sha.slice(0, 12)} landed on main${done.mainSha ? ` (${String(done.mainSha).slice(0, 12)})` : ''}`);
+  } : null;
   // The lander is one program: it merges, regenerates, runs the branch's own rows and pushes last. The queue's
   // three transitions still bracket it, because the phases it reports are what a reader wants to see, and the
   // caps belong to the rows above.
@@ -287,8 +297,8 @@ if (invokedDirectly) {
     await resume();
     for (;;) {
       // THE OWNED LANE HANDS OVER A TRAIN (runTrain): the head and every admitted request that can ride with it, at once.
-      const done = owned ? await runTrain(db, {repo, canonical, steps, log, gate, onRejected, onLanded})
-        : await runOnce(db, {repo, steps, log, gate, onRejected, onLanded});
+      const done = owned ? await runTrain(db, {repo, canonical, steps, log, gate, onRejected: onRejectedTold, onLanded})
+        : await runOnce(db, {repo, steps, log, gate, onRejected: onRejectedTold, onLanded});
       // A WAITING LANE (no owner, or STOPPED) is not work: it re-asks once a minute, never a spin.
       if (done && done.outcome === 'waiting') { log(`#${done.id} waiting: ${done.why}`); if (flags.once) return; await new Promise((r) => setTimeout(r, 60_000)); continue; }
       if (done) {

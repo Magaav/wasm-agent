@@ -2372,7 +2372,9 @@ async function commandLand(options) {
   // --dry-run merges and pushes nothing, so it stays open to everyone (and is how a worker checks its own branch).
   if (!options.dryRun) requireTheLane('land', options);
   const {repo, canonical, dir, db} = open(options);
-  const owner = resolveOwner(options);
+  // THE LANE OWNS AN ADMITTED REQUEST TO THE END (land-free): --lane-admitted counts only past requireTheLane (the
+  // lane's unit, with its token), never on a dry run, and it skips nothing but the owner's liveness.
+  const owner = resolveOwner({...options, laneAdmitted: options.dryRun ? null : (options.laneAdmitted || null)});
   options.ownerResolved = owner;
   // Before this lander touches anything: what did the LAST landing publish? Printed per target, with a
   // named warning row for each target it left uncovered - a lander that is about to make a commit
