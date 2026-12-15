@@ -2543,6 +2543,17 @@
       "note": "one factory-shell file: the land-free row of the land lane (docs/missions/land-free.md)"
     },
     {
+      "id": "shell-test-land-free-fleet-cap",
+      "kind": "shell",
+      "paths": [
+        "scripts/test-land-free-fleet-cap.mjs"
+      ],
+      "checks": [
+        "land-free-fleet-cap"
+      ],
+      "note": "one factory-shell file: the land-free-fleet row of the land lane (docs/missions/land-free-fleet.md)"
+    },
+    {
       "id": "skills",
       "kind": "docs",
       "paths": [
@@ -28483,6 +28494,7 @@
         "fast-rows",
         "features-registry",
         "instructions",
+        "land-free-fleet-cap",
         "land-free-requeue",
         "landing-queue",
         "lane-owner",
@@ -28668,6 +28680,48 @@
         "fast-rows",
         "features-registry",
         "instructions",
+        "land-free-fleet-cap",
+        "lane-owner",
+        "lua-tree-manifest",
+        "one-release-path",
+        "prompt-docs",
+        "prove-environment",
+        "publish-artifacts",
+        "publish-shared-commit",
+        "queue-order",
+        "queue-pin",
+        "queue-resume",
+        "queue-rework",
+        "release-sign",
+        "required-rows",
+        "rollback-kept-tree",
+        "rollback-tree",
+        "scratch-home",
+        "ship-check",
+        "status-watcher-line",
+        "wave-ship-mutation",
+        "whatsapp-go-retired"
+      ],
+      "note": "one factory-pipeline file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
+    },
+    {
+      "id": "pipeline-lib-queue-land-cap",
+      "kind": "shell",
+      "paths": [
+        "scripts/lib/queue/land-cap.mjs"
+      ],
+      "checks": [
+        "cli-help",
+        "cli-leaves-no-supervisor",
+        "deploy-finds-release",
+        "factory-locks",
+        "fast-binary",
+        "fast-pin",
+        "fast-result",
+        "fast-rows",
+        "features-registry",
+        "instructions",
+        "land-free-fleet-cap",
         "lane-owner",
         "lua-tree-manifest",
         "one-release-path",
@@ -29396,6 +29450,7 @@
         "fast-rows",
         "features-registry",
         "instructions",
+        "land-free-fleet-cap",
         "land-free-owner-ended",
         "land-free-parallel",
         "land-free-requeue",

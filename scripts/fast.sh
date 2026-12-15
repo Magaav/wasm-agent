@@ -1657,6 +1657,8 @@ if command -v node >/dev/null 2>&1; then
   check land-free-owner-ended node scripts/test-land-free-owner-ended.mjs
   # LAND-FREE (15/12): a rejection has a class; an environment one re-queues the same sha with backoff.
   check land-free-requeue node scripts/test-land-free-requeue.mjs
+  # LAND-FREE-FLEET (15/12): the land cap comes from the ledger (p90 of the plan x a margin), a fallback by name, never a repeated cap.
+  check land-free-fleet-cap node scripts/test-land-free-fleet-cap.mjs
   # LAND-FREE (15/12): a size-gated diff lands on an independent machine APPROVE; the lane-policy guard needs the operator or a top-level self-review.
   check land-free-machine-review node scripts/test-land-free-machine-review.mjs
   # LAND-FREE (15/12): a flaky-listed row red in a proof is re-run alone and forgiven by name when the branch does not touch its module.
