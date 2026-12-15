@@ -340,6 +340,27 @@ async function proveLane() {
     check('...and once it has ended the branch can be proven again', after.status === 0, after.stdout + after.stderr);
   }
 
+  // A PROOF IS JUDGED OUTSIDE ANY wa PROCESS TREE (factory-unjam 15/12): a prove started from a wa turn ran its ship
+  // check under `wa serve` with WASM_AGENT_IN_TURN=1, and the update rows refused there while main-health had them
+  // green. Under a wa ancestor (the WA_PROVE_UNDER_WA seam) the stub must see no turn marker and no prove above it.
+  {
+    const TRACE_STUB = '#!/usr/bin/env bash\nif [ "${1:-}" = --plan ]; then echo "plan narrow 1 row(s)"; exit 0; fi\n{ echo "turn=${WASM_AGENT_IN_TURN:-unset} session=${WASM_AGENT_SESSION_ID:-unset}"; p=$PPID; while [ "$p" -gt 1 ] 2>/dev/null; do echo "up: $(tr \'\\0\' \' \' < /proc/$p/cmdline 2>/dev/null)"; p=$(awk \'/^PPid:/{print $2}\' /proc/$p/status 2>/dev/null); done; } >> "${STUB_TRACE:-/dev/null}"\necho "stub ship-check green"; exit 0\n';
+    branch('change/under-wa', 'scripts/ship-check.sh', TRACE_STUB);
+    const tree = path.join(WORK, 'worker-tree-under-wa');
+    git(CANONICAL, 'worktree', 'add', '-q', tree, 'change/under-wa');
+    const trace = path.join(WORK, 'under-wa-trace');
+    const ran = prove('change/under-wa', tree, {WA_PROVE_UNDER_WA: '1', WASM_AGENT_IN_TURN: '1', WASM_AGENT_SESSION_ID: SESSION, STUB_TRACE: trace});
+    const said = ran.stdout + ran.stderr;
+    const seen = fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8') : '';
+    check('a prove under a wa ancestor is green and says where its ship check ran', ran.status === 0 && /this run is under wa/.test(said), said);
+    check('...and the ship check saw no turn or session marker', /turn=unset session=unset/.test(seen), seen);
+    if (/runs outside it \(systemd-run --user\)/.test(said)) {
+      check('...and no prove process above it: it ran outside the tree that started it', !/landing-queue\.mjs prove/.test(seen), seen);
+    } else {
+      console.log('note: systemd-run --user is not available to this row, so only the markers were judged: ' + said.split('\n').find(l => /systemd-run/.test(l)));
+    }
+  }
+
   // A DIRTY TREE HAS NO SHA TO PROVE: the proof names the tree, so uncommitted work is refused by name.
   fs.writeFileSync(path.join(TREE, 'docs/prove-dirty.md'), '# uncommitted\n');
   const dirty = prove('change/prove', TREE);

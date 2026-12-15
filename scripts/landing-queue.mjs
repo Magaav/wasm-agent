@@ -1075,6 +1075,50 @@ function load1() {
 }
 
 // extend(): asked EACH time the timeout fires; a number of ms > 0 lets the run go on that much longer, 0 stops it.
+// A PROOF IS JUDGED WHERE HEALTH IS JUDGED: OUTSIDE ANY wa PROCESS TREE (factory-unjam, 15/12). Measured: the wa
+// orchestrator proved change/land-free@98f113446 with `mission.sh prove` from its own turn, so the ship check ran
+// under `wa serve` with WASM_AGENT_IN_TURN=1, and install-guards and update-two-truths were red twice ("upgrade:
+// refused inside a turn running on the node it would replace", scripts/lib/turn-guard.sh) while main-health had both
+// green on the same base - 28 minutes and a slot for a verdict about where the proof ran, not about the branch. So a
+// prove started under a wa ancestor runs its ship check as a transient user unit (systemd-run --user --pipe --wait:
+// same stdio, same exit code, the parent chain is systemd's), with the turn and session markers removed - the
+// environment main-health has. A host without systemd-run runs it in place and says so.
+// WA_PROVE_UNDER_WA=1 is the row's seam (a test cannot manufacture a `wa serve` ancestor).
+export const TURN_MARKERS = ['WASM_AGENT_IN_TURN', 'WASM_AGENT_SESSION_ID', 'WA_SESSION_ID', 'WA_SESSION', 'WA_MISSION'];
+function waAncestor() {
+  if (process.env.WA_PROVE_UNDER_WA === '1') return 'wa (WA_PROVE_UNDER_WA)';
+  let pid = process.pid;
+  for (let hops = 0; hops < 64 && pid > 1; hops++) {
+    let stat;
+    try { stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8'); } catch { return null; }
+    const ppid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+    if (!Number.isFinite(ppid) || ppid <= 1) return null;
+    let argv = [];
+    try { argv = fs.readFileSync(`/proc/${ppid}/cmdline`, 'utf8').split('\0').filter(Boolean); } catch { return null; }
+    const base = path.basename(argv[0] || '');
+    if (base === 'wa' || base === 'wa.exe') return 'wa ' + (argv.slice(1).find(arg => !arg.startsWith('-')) || '');
+    pid = ppid;
+  }
+  return null;
+}
+function outsideWa({command, env, cwd, say: tell = () => {}}) {
+  const ancestor = waAncestor();
+  if (!ancestor) return {command, env};
+  const clean = {...env};
+  for (const marker of TURN_MARKERS) delete clean[marker];
+  const probe = spawnSync('systemd-run', ['--user', '--quiet', '--version'], {encoding: 'utf8', env: clean});
+  if (probe.error || probe.status !== 0) {
+    tell('prove: this run is under ' + ancestor + ' and systemd-run --user is not available, so the ship check runs in place; rows that refuse inside a turn will be red here and green in main-health');
+    return {command, env: clean};
+  }
+  const names = Object.keys(clean).filter(name => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name));
+  const wrapped = ['systemd-run', '--user', '--pipe', '--wait', '--collect', '--quiet', '--working-directory=' + cwd,
+    ...names.map(name => '--setenv=' + name), 'bash', '-c', command].map(shellQuote).join(' ');
+  tell('prove: this run is under ' + ancestor + '; the ship check runs outside it (systemd-run --user), without ' + TURN_MARKERS.join(', ') + ', as main-health does');
+  return {command: wrapped, env: clean};
+}
+function shellQuote(text) { return "'" + String(text).replace(/'/g, "'\\''") + "'"; }
+
 function captureCommand({cwd, command, log, env = process.env, echo = true, timeoutMs = 0, extend = null}) {
   return new Promise(resolve => {
     const child = spawn(command, {shell: true, cwd, env, detached: timeoutMs > 0});
@@ -2079,8 +2123,9 @@ async function commandProve(options) {
     // LOW PRIORITY (job 1b): the proof runs beside the lease and beside health, never in front of them.
     quiet('prove ' + branch + '@' + head.slice(0, 12) + ': ' + (planLine || 'no plan') + ', running ' + SHIP_CHECK + ' in ' + worktree.path + ' at low priority (prove slot ' + slot.slot + ' of ' + proveSlots() + ')');
     const started = Date.now();
-    const captured = await captureCommand({cwd: worktree.path, command: LOW_CMD(SHIP_CHECK), log,
+    const placed = outsideWa({command: LOW_CMD(SHIP_CHECK), cwd: worktree.path, say: quiet,
       env: {...env, WA_SHIP_FAILED: failedFile, WA_SHIP_PHASES: phasesFile, WA_SHIP_RESULT: resultFile}});
+    const captured = await captureCommand({cwd: worktree.path, command: placed.command, log, env: placed.env});
     const took = Math.round((Date.now() - started) / 1000);
     // WHAT THE RUN SAID, READ BACK ONCE (job 1): the log's own lines, the check's phase seconds and the runner's result.
     const logFacts = parseProofLog(readFileText(log));
