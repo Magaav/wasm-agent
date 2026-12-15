@@ -104,7 +104,8 @@ fn the_wrong_passphrase_refuses_instead_of_deriving_a_different_vault() {
         &Options::new(&dir).with_protection(Protection::PassphraseFile).with_passphrase("wrong"),
     );
     match reopened {
-        Err(error) => assert_eq!(error.reason(), "sealed_blob_refused"),
+        // Named for what was wrong (docs/VAULT.md): the passphrase, not "a blob".
+        Err(error) => assert_eq!(error.reason(), "passphrase_refused"),
         Ok(_) => panic!("a wrong passphrase produced a usable keystore"),
     }
     let ok = std::sync::Arc::new(
