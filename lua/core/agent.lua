@@ -1087,9 +1087,6 @@ function M.subagent_system_prompt(self, tool_list)
   local parts = { render_generic(self.role, own, own), SUBAGENT_BOUNDARY }
   local execution = role_block("subagents", self.role)
   if execution then parts[#parts + 1] = execution end
-  if profile.id=='orchestration-worker' then
-    parts[#parts+1]='You own this task end to end: implement, self-review and run focused checks in your branch, then land it with integrate (merge, push, read back). Remote protection still applies. Never deploy, publish the installed UI or use Sentinel; report readiness to the coordinator.'
-  end
   local instructions = tostring(profile.instructions or "")
   if instructions ~= "" then
     parts[#parts + 1] = "Profile instructions:\n" .. instructions
