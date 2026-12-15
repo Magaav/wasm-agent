@@ -1866,7 +1866,7 @@ function repoIdentity(canonical) {
 }
 
 // A BOUND ON CONCURRENT PROVES (amendment 2). Five workers ending together meant five ship checks (some whole plans,
-// ~40 min each) on one node and every red one in ONE base tree. A prove takes one of WA_PROVE_SLOTS slots (default: about a third of the cores)
+// ~40 min each) on one node and every red one in ONE base tree. A prove takes one of WA_PROVE_SLOTS slots (default: about a fifth of the cores, lib/prove-budget.mjs)
 // as a lease in <git dir>/wa-factory - the same primitive the off-lease line uses - and its base tree is the slot's
 // own (ship-base-work-<slot>). A prove that finds both taken waits, and says whose work it is waiting for.
 const proveSlotDir = items => path.join(items, 'prove-slots');
@@ -2004,7 +2004,21 @@ async function commandProve(options) {
   for (const died of reclaimProveStarts(items)) quiet('prove ' + (died.branch || 'unknown') + ': a proof started at ' + new Date(died.started_at * 1000).toISOString() + ' never ended (' + died.why + '); recorded');
   // A SLOT BEFORE THE WORK (amendment 2): the node proves WA_PROVE_SLOTS branches at a time, and a prove that has to
   // wait says whose work it is waiting for.
-  const slot = await takeProveSlot(items, branch);
+  // ONE PROOF PER BRANCH AT A TIME (factory-unjam, 15/12). Measured: two sessions proved change/land-free together
+  // (pids 808735 and 3119031, 33 min apart), each took a slot of five, and both then queued on the same suite and
+  // component locks inside the one worktree they shared - two slots spent for one answer. A second prove of a branch
+  // is refused by name while the first is alive (a kernel-held lease, so a dead prover frees it at once).
+  const branchLease = 'prove-branch-' + proveSlug(branch);
+  fs.mkdirSync(path.join(items, 'leases'), {recursive: true});
+  if (!tryLease(items, branchLease)) {
+    const who = readFileJson(path.join(items, 'prove-branches', proveSlug(branch) + '.json')) || {};
+    throw new QueueError('prove_running: ' + branch + ' is already being proven' + (who.pid ? ' by pid ' + who.pid + (who.owner ? ' for ' + who.owner : '') + ' since ' + new Date(Number(who.since || 0) * 1000).toISOString() : '')
+      + '; its verdict will be in `landing-queue.mjs history`. Wait for it instead of proving the same branch twice. Nothing was merged or proven.', 75, 'prove_running');
+  }
+  fs.mkdirSync(path.join(items, 'prove-branches'), {recursive: true});
+  try { fs.writeFileSync(path.join(items, 'prove-branches', proveSlug(branch) + '.json'), JSON.stringify({branch, pid: process.pid, owner: owner.id, since: now()})); } catch {}
+  const slot = await takeProveSlot(items, branch).catch((error) => { releaseLease(branchLease); throw error; });
+  if (!slot) releaseLease(branchLease);
   if (!slot) throw new QueueError('prove_no_slot: ' + branch + ' waited 4 h for one of ' + proveSlots() + ' prove slots on ' + canonical + '; nothing was merged, proven, enqueued or pushed (the holders are in ' + proveSlotDir(items) + ')', 75, 'prove_no_slot');
   try {
     // THE MAIN IT WOULD LAND ON (job 1a): fetched here, and merged INTO THE BRANCH, so the tree that is proven is the
@@ -2159,7 +2173,7 @@ async function commandProve(options) {
     const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': ' + SHIP_CHECK + ' exited ' + captured.code + ' in ' + took + 's - the machine, not the code; nothing was proven (log ' + log + ')';
     quiet(line);
     return {ok: false, exit: 75, branch, tree: head, base, seconds: took, exit_code: captured.code, slot: slot.slot, log};
-  } finally { releaseProveSlot(slot); }
+  } finally { releaseProveSlot(slot); releaseLease(branchLease); }
 }
 
 

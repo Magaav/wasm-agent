@@ -319,6 +319,25 @@ async function proveLane() {
       proves.every(p => p.code === 0) && runsOf(slotRuns).length === 3
         && slotNames.length === 3 && new Set(slotNames).size === 2 && slotNames.every(n => /^ship-base-work-[12]$/.test(n)),
       proves.map(p => p.code).join(',') + ' ' + JSON.stringify(slotNames) + proves.map(p => p.out).join('\n'));
+
+    // ONE PROOF PER BRANCH (factory-unjam, 15/12): two sessions proved change/land-free together, each in a slot, for
+    // one answer. A second prove of a branch whose prove is alive is refused by name, and the first one still ends.
+    const dupHold = path.join(WORK, 'prove-dup-hold');
+    const dupRuns = path.join(WORK, 'prove-dup-runs');
+    branch('change/dup', 'scripts/ship-check.sh', HOLD_STUB);
+    const dupTree = path.join(WORK, 'worker-tree-dup');
+    git(CANONICAL, 'worktree', 'add', '-q', dupTree, 'change/dup');
+    const dupEnv = {STUB_PROVE_HOLD: dupHold, STUB_SHIP_RUNS: dupRuns};
+    const first = lander(['prove', '--branch', 'change/dup', '--worktree', dupTree, '--owner', SESSION], dupEnv);
+    for (let i = 0; i < 200 && runsOf(dupRuns).length < 1; i++) await new Promise(r => setTimeout(r, 100));
+    const second = prove('change/dup', dupTree, dupEnv);
+    check('a second prove of a branch being proven is refused by name, naming the first',
+      second.status === 75 && /prove_running: change\/dup is already being proven by pid \d+/.test(second.stdout + second.stderr), second.stdout + second.stderr);
+    fs.writeFileSync(dupHold, 'go');
+    await first.ended;
+    check('...and the first prove still ends green, the only ship check that ran', first.code === 0 && runsOf(dupRuns).length === 1, first.out + JSON.stringify(runsOf(dupRuns)));
+    const after = prove('change/dup', dupTree, {STUB_PROVE_HOLD: dupHold, STUB_SHIP_RUNS: dupRuns});
+    check('...and once it has ended the branch can be proven again', after.status === 0, after.stdout + after.stderr);
   }
 
   // A DIRTY TREE HAS NO SHA TO PROVE: the proof names the tree, so uncommitted work is refused by name.

@@ -1685,6 +1685,11 @@ if command -v node >/dev/null 2>&1; then
   check landing-queue-ship node scripts/test-landing-queue-ship.mjs
   check landing-queue-train node scripts/test-landing-queue-train.mjs
   check landing-queue-lane node scripts/test-landing-queue-lane.mjs
+  # THE QUEUE'S RE-EXEC SNAPSHOT CAN START (15/12): every local import the queue reaches is in `landing-paths --code`.
+  # Unwired until 15/12, so three missed imports (02/12, 11/12, 15/12) were each found by a 45-minute proof instead.
+  check prove-budget node scripts/test-prove-budget.mjs
+  # EVERY CHECK THE MODULE MAP NAMES IS ONE THIS FILE RUNS (15/12): a name with no line here is skipped in silence.
+  check module-map-check-names node scripts/test-module-map-check-names.mjs
   # THE WORKER IS THE PROVER (Fable 01/12, moved out of the one file with the rest of the split when it landed):
   # prove merges the main a branch would land on into the branch, runs the ship check in the WORKER tree, records
   # the proof for that tree or hands a red back with its rounds; the landing then merges and pushes only.

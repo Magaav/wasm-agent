@@ -63016,8 +63016,21 @@
       "paths": [
         "scripts/test-prove-budget.mjs"
       ],
-      "checks": [],
+      "checks": [
+        "prove-budget"
+      ],
       "note": "the prove budget row: slots and per-prove row jobs as one arithmetic (scripts/lib/prove-budget.mjs)"
+    },
+    {
+      "id": "test-module-map-check-names",
+      "kind": "test",
+      "paths": [
+        "scripts/test-module-map-check-names.mjs"
+      ],
+      "checks": [
+        "module-map-check-names"
+      ],
+      "note": "every check name factory/module-map.json lists is one scripts/fast.sh runs (factory-unjam 15/12)"
     },
     {
       "id": "lua-core-child-state",
