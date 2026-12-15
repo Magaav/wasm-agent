@@ -63554,6 +63554,17 @@
         "health-confirm-runs-rows"
       ],
       "note": "run by the fast.sh check health-confirm-runs-rows: changing it re-runs only that check"
+    },
+    {
+      "id": "row-import-shadow",
+      "kind": "test",
+      "paths": [
+        "scripts/test-import-shadow.mjs"
+      ],
+      "checks": [
+        "import-shadow"
+      ],
+      "note": "the import-shadow lint: a core check, so every proof runs it; changing it re-runs it"
     }
   ]
 }

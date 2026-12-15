@@ -239,7 +239,8 @@ const {rejectionStopsTheLane} = await import('./lib/lane-lease.mjs');
 const ownerEnded = {cause: 'policy_refused', detail: 'landing-queue: owner_ended: owner_ended: session s ended at 2026-12-06T15:27:54.139Z and its last heartbeat was 953s ago from pid 238875'};
 eq(rejectionStopsTheLane(ownerEnded).stop, false, 'a rejection for the lane\'s own owner check does not stop the lane');
 eq(rejectionStopsTheLane(ownerEnded).lane_bug, 'owner_ended', 'and it is named');
-eq(rejectionStopsTheLane({cause: 'rows_red', detail: 'FAIL scripts/test-x.lua'}).stop, true, 'a red landing stops the lane');
+// A RED BEFORE THE PUSH IS THE BRANCH'S (factory-root 15/12): nothing reached main, so the lane serves the next request.
+eq(rejectionStopsTheLane({cause: 'rows_red', detail: 'FAIL scripts/test-x.lua'}).stop, false, 'a branch red before the push does not stop the lane');
 // A CONFLICT MERGES NOTHING (06/12): #37 was rejected because the branch did not apply to main; main was untouched
 // and the only work left was a rebase by its owner - and the lane stopped and waited for the operator.
 const conflict = rejectionStopsTheLane({cause: 'conflict', detail: '#37 change/x rejected (conflict)'});

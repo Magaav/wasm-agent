@@ -170,6 +170,37 @@ async function proveLane() {
     && !/retest required/.test(landedOut) && runsOf(runs).length === 1, landedOut);
   check('...and its phases row spends nothing on checks', phases.length > 0 && phases.every(p => !Number(p.checks)), JSON.stringify(phases));
 
+  // (1e) DERIVED FILES FOLLOW THE MERGE (factory-root 15/12): 8 proofs that day went red on a generated file
+  // (lua/core/refusal_codes.lua, the module map) that was right on each side and stale only on the merged tree. The
+  // prove merge runs scripts/regenerate.sh and puts what it wrote into the merge commit.
+  {
+    const REGEN = [
+      '#!/usr/bin/env bash',
+      'mkdir -p gen; ls docs | sort > gen/derived.txt',
+      "if git status --porcelain -uall -- gen | grep -q .; then echo 'regenerate: changed gen/derived.txt'; echo 'regenerate: changed_count 1'; else echo 'regenerate: changed_count 0'; fi",
+      ''].join('\n');
+    // main already carries the stub ship check (an earlier case landed it); the branch adds only its generator.
+    branch('change/prove-regen', 'scripts/regenerate.sh', REGEN);
+    const RTREE = path.join(WORK, 'worker-tree-prove-regen');
+    git(CANONICAL, 'worktree', 'add', '-q', RTREE, 'change/prove-regen');
+    moveMain('docs/prove-regen-main.md', '# main moves under a branch with a generator\n', 'fixture: main moves before the regen proof');
+    const rp = prove('change/prove-regen', RTREE, {STUB_SHIP_RUNS: path.join(WORK, 'prove-regen-runs')});
+    const rpOut = rp.stdout + rp.stderr;
+    const files = git(CANONICAL, 'show', '--name-only', '--format=%s', 'change/prove-regen').trim().split('\n');
+    check('prove regenerates derived files on the merged tree and puts them in the merge commit (factory-root 15/12)',
+      rp.status === 0 && /regenerated after the merge: gen\/derived\.txt \(in the merge commit\)/.test(rpOut)
+      && /^merge origin\/main/.test(files[0]) && files.includes('gen/derived.txt')
+      && git(CANONICAL, 'show', 'change/prove-regen:gen/derived.txt').includes('prove-regen-main.md'), rpOut + '\n' + files.join(' '));
+  }
+  // EVERY AUTOMATED MERGE IGNORES rerere (factory-root 15/12): rerere.enabled is on in the operator's own git config,
+  // and twice that day a merge the queue made replayed an old, wrong resolution with no conflict shown.
+  {
+    const src = fs.readFileSync(path.join(path.dirname(CLI), 'landing-queue.mjs'), 'utf8');
+    const merges = src.split('\n').filter(l => /'merge', '(--no-ff|-q)'/.test(l));
+    check('every merge landing-queue makes passes -c rerere.enabled=false',
+      merges.length >= 6 && merges.every(l => l.includes("'rerere.enabled=false', 'merge'")), merges.filter(l => !l.includes('rerere.enabled=false')).join('\n'));
+  }
+
   // (4) A COMMIT AFTER THE PROOF VOIDS IT. The branch tip is another tree, so the proof does not cover what would be
   // pushed; the door proves it again, off the lease, and the landing is still a merge and a push.
   branch('change/prove-moved', 'docs/prove-moved.md', '# moves\n');

@@ -1693,6 +1693,9 @@ if command -v node >/dev/null 2>&1; then
   # THE PARTITION HOLDS (15/12): every tracked path belongs to exactly one module. Only scripts/test.sh ran it, so 22
   # unmapped paths reached main and every later branch's narrowing missed them; it is a core check now (fast-rows.sh).
   check module-map node scripts/test-module-map.mjs
+  # NO LOCAL HIDES AN IMPORT (factory-root 15/12): `const held` over an imported held() crashed lane-owner status on
+  # main with every row green; a lint over every scripts/ .mjs, in under a second, in every proof.
+  check import-shadow node scripts/test-import-shadow.mjs
   # THE WORKER IS THE PROVER (Fable 01/12, moved out of the one file with the rest of the split when it landed):
   # prove merges the main a branch would land on into the branch, runs the ship check in the WORKER tree, records
   # the proof for that tree or hands a red back with its rounds; the landing then merges and pushes only.
