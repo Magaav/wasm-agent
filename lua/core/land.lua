@@ -7101,7 +7101,35 @@ function M.health_record_green(record)
   if tostring(record.verdict or "") ~= "green" then return false end
   if record.ok == false or record.ok == "false" then return false end
   local counts = type(record.counts) == "table" and record.counts or {}
-  return (tonumber(counts.failed or record.failed_count or 0) or 0) == 0
+  if (tonumber(counts.failed or record.failed_count or 0) or 0) == 0 then return true end
+  -- RED IN THE FULL RUN, EACH RED ROW GREEN ALONE (mission health-confirm-runs-rows, 14/12): green only when the
+  -- record itself carries a confirmation that RAN for every red row - the same rule its writer applied.
+  return M.health_record_confirmed(record) ~= nil
+end
+
+-- <record> -> the confirmed-flaky rows {{row, green, ran}} when EVERY row in record.failed has an alone confirmation
+-- that really ran (ran > 0, 0 < green <= ran) and the record is no mass red; nil otherwise. scripts/main-health.sh
+-- --confirmed-alone writes .confirmed_alone; a 0-row confirm is never in it, and if one were it would answer nil.
+function M.health_record_confirmed(record)
+  record = record or {}
+  if record.mass_red then return nil end
+  local confirmed = type(record.confirmed_alone) == "table" and record.confirmed_alone.rows or nil
+  if type(confirmed) ~= "table" then return nil end
+  local by = {}
+  for _, row in ipairs(confirmed) do
+    if type(row) == "table" then
+      local green, ran = tonumber(row.green) or 0, tonumber(row.ran) or 0
+      if ran > 0 and green > 0 and green <= ran then by[tostring(row.row)] = { row = tostring(row.row), green = green, ran = ran } end
+    end
+  end
+  local rows, seen = {}, {}
+  for _, failed in ipairs(type(record.failed) == "table" and record.failed or {}) do
+    local name = tostring(type(failed) == "table" and (failed.row or failed.name) or failed)
+    if not by[name] then return nil end
+    if not seen[name] then seen[name] = true; rows[#rows + 1] = by[name] end
+  end
+  if #rows == 0 then return nil end
+  return rows
 end
 
 -- <commit, record|nil> -> a VERDICT LINE in the shape <git dir>/wa-factory/health.log uses, so every reader that
@@ -7113,7 +7141,19 @@ function M.health_record_line(commit, record)
   local short = tostring(record.sha or ""):sub(1, 12)
   local where = " (the record " .. M.health_record_path() .. ")"
   if M.health_record_green(record) then
-    return tostring(record.at or "?") .. " factory-health: " .. short .. " judged: 0 reverted, 0 not reverted, 0 flaky, 0 blocking green" .. where
+    -- THE CONFIRMED ROWS COME WITH THE VERDICT, in the log's own shape, so M.health_run_reds reads the record the way
+    -- it reads the log: "<row>: flaky (green alone g/r)" lines, then the judged line.
+    local confirmed = M.health_record_confirmed(record) or {}
+    local stamp = tostring((type(record.confirmed_alone) == "table" and record.confirmed_alone.at) or record.at or "?")
+    if #confirmed == 0 then stamp = tostring(record.at or "?") end
+    local lines = {}
+    for _, row in ipairs(confirmed) do
+      lines[#lines + 1] = stamp .. " factory-health: " .. row.row .. ": flaky (green alone " .. row.green .. "/" .. row.ran ..
+        "), not acted on and not blocking green" .. where
+    end
+    lines[#lines + 1] = stamp .. " factory-health: " .. short .. " judged: 0 reverted, 0 not reverted, " .. #confirmed ..
+      " flaky, 0 blocking green" .. where
+    return table.concat(lines, "\n")
   end
   local reds = 0
   for _, _ in ipairs(type(record.failed) == "table" and record.failed or {}) do reds = reds + 1 end
@@ -7267,16 +7307,29 @@ function M.health_run_reds(text, verdict)
   for index = at - 1, from, -1 do
     if lines[index]:find("factory-health: measuring ", 1, true) then from = index + 1 break end
   end
+  -- TWO SHAPES (mission health-confirm-runs-rows, 14/12). "flaky (green alone g/r)" is a COUNT: g green of r alone
+  -- runs that really ran the row; it is a hole when r or g is 0. The older "flaky (alone a/b)" was two EXIT CODES
+  -- (0 green, 1 red; b copied a when the first run was green), so it cannot say a row ran: every such line is a hole,
+  -- and only the allow-list keeps a verdict that has one. A 0-row confirm never unblocks a release.
   local rows, hole = {}, false
   for index = from, at - 1 do
-    local name, alone, total = lines[index]:match("factory%-health: (.+): flaky %(alone (%d+)/(%d+)%)")
+    local name, alone, total = lines[index]:match("factory%-health: (.+): flaky %(green alone (%d+)/(%d+)%)")
+    local legacy = false
+    if not name then
+      name, alone, total = lines[index]:match("factory%-health: (.+): flaky %(alone (%d+)/(%d+)%)")
+      legacy = name ~= nil
+    end
     if name then
-      local row = { name = trim(name), alone = tonumber(alone) or 0, total = tonumber(total) or 0 }
+      local row = { name = trim(name), alone = tonumber(alone) or 0, total = tonumber(total) or 0, legacy = legacy or nil }
       rows[#rows + 1] = row
-      if row.total == 0 then hole = true end
+      if legacy or row.total == 0 or row.alone == 0 then hole = true end
     end
   end
   return { rows = rows, hole = hole, from = from, at = at }
+end
+
+local function health_red_label(red)
+  return tostring(red.name) .. (red.legacy and " (alone " or " (green alone ") .. tostring(red.alone) .. "/" .. tostring(red.total) .. ")"
 end
 
 -- <keep> -> the one sentence the gate step's detail, the journal and a human read: how many full-run reds were
@@ -7284,12 +7337,12 @@ end
 function M.health_keep_text(kept)
   local parts = {}
   for _, red in ipairs((kept and kept.reds) or {}) do
-    parts[#parts + 1] = tostring(red.name) .. " (alone " .. tostring(red.alone) .. "/" .. tostring(red.total) .. ")"
+    parts[#parts + 1] = health_red_label(red)
   end
   if #parts == 0 then return "no full-run red was behind the verdict" end
   local listed = table.concat(parts, ", ")
   if kept.hole then
-    return #parts .. " full-run red(s) behind the verdict, waved through by a 0-row confirm and each named in " ..
+    return #parts .. " full-run red(s) behind the verdict, waved through by a 0-row confirm (or one whose line cannot prove a run) and each named in " ..
       tostring(kept.allow_file or M.HEALTH_ALLOW_FILE) .. ": " .. listed
   end
   return #parts .. " full-run red(s) behind the verdict, each green again alone: " .. listed
@@ -7365,7 +7418,7 @@ function M.health_gate_keep(run, health_text)
   local allow = M.health_allow_list(allow_text)
   local blocked, listed = {}, {}
   for _, red in ipairs(reds.rows) do
-    listed[#listed + 1] = tostring(red.name) .. " (alone " .. tostring(red.alone) .. "/" .. tostring(red.total) .. ")"
+    listed[#listed + 1] = health_red_label(red)
     if reds.hole and not allow[red.name] then blocked[#blocked + 1] = tostring(red.name) end
   end
   if #blocked > 0 then

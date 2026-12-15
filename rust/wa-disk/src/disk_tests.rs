@@ -141,6 +141,52 @@ fn retention_deletes_an_old_settled_record_and_keeps_an_unsettled_one() {
     assert!(!verdict("op-unknown").0, "an operation with no state is never deleted");
 }
 
+/// factory-boring item 17: the scratch root beside the store (`<home>/.wa-scratch`) is reclaimed by the SAME
+/// retention rules - an old dir goes; a young one, a pinned one, a symlink and one a live run holds the lock of stay.
+#[cfg(unix)]
+#[test]
+fn the_scratch_root_beside_the_store_is_reclaimed_by_the_same_retention() {
+    use std::os::unix::io::AsRawFd;
+    let home = scratch("scratch-root");
+    let root = home.join(".wasm-agent");
+    std::fs::create_dir_all(&root).unwrap();
+    let dir = home.join(SCRATCH_DIR);
+    let old = dir.join("wa-fast-old");
+    let young = dir.join("wa-fast-young");
+    let held = dir.join("wa-fast-held");
+    let pinned_dir = dir.join("wa-test-pinned");
+    write(&old.join("big"), &"s".repeat(8192));
+    write(&young.join("f"), "y");
+    write(&held.join("lock"), "");
+    write(&pinned_dir.join(".wa-pin"), "kept on purpose\n");
+    let outside = home.join("elsewhere");
+    write(&outside.join("precious"), "p");
+    std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
+    for path in [&old, &held, &pinned_dir] {
+        age(path, 10 * 86_400);
+    }
+    let holder = std::fs::OpenOptions::new().append(true).open(held.join("lock")).unwrap();
+    assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0, "the fixture holds the lock");
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let groups = plan_with_cap(&root, 7, now, u64::MAX).expect("plan");
+    let group = groups.iter().find(|group| group.name == "scratch").expect("a scratch group");
+    let verdict = |path: &Path| group.entries.iter().find(|entry| entry.path == path).map(|e| (e.delete, e.reason.clone())).expect("listed");
+    assert!(verdict(&old).0, "an old scratch dir goes: {:?}", verdict(&old));
+    assert!(!verdict(&young).0, "a young one stays");
+    assert_eq!(verdict(&held), (false, "a live run holds its lock".to_string()));
+    assert!(!verdict(&pinned_dir).0 && verdict(&pinned_dir).1.contains("pinned"), "a pinned one stays: {:?}", verdict(&pinned_dir));
+    assert!(!verdict(&dir.join("link")).0, "a symlink is never followed");
+    let answer = clean(&root, &CleanOptions { days: 7, now, dry_run: false }).expect("clean");
+    assert!(!old.exists(), "the old scratch dir was reclaimed: {answer}");
+    assert!(young.is_dir() && held.is_dir() && pinned_dir.is_dir(), "the kept ones are there");
+    assert!(outside.join("precious").is_file(), "nothing behind the symlink was touched");
+    drop(holder);
+    // The run that held it is gone (the kernel released its lock): the dir is reclaimable like any other.
+    let groups = plan_with_cap(&root, 7, now, u64::MAX).expect("plan");
+    let group = groups.iter().find(|group| group.name == "scratch").unwrap();
+    assert!(group.entries.iter().any(|entry| entry.path == held && entry.delete), "a released lock is not a live run");
+}
+
 #[test]
 fn a_landed_clean_worktree_is_deleted_and_a_dirty_one_is_kept() {
     let root = scratch("worktrees");
