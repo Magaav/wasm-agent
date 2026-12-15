@@ -289,12 +289,13 @@ if (invokedDirectly) {
   // and broke nothing, and stopping on it left the lane waiting for a person to clear a fault that was the
   // lane's. It is written down by name and the lane keeps going; the owner's next request reopens it.
   const onRejected = owned ? (row, payload) => {
-    const verdict = rejectionStopsTheLane(payload);
-    if (!verdict.stop) {
-      laneAudit(home, {event: 'not_stopped', id: row.id, branch: row.branch, lane_bug: verdict.lane_bug, why: verdict.why});
-      return;
+    const stops = rejectionStopsTheLane(payload);
+    if (!stops.stop) {
+      laneAudit(home, {event: 'not_stopped', id: row.id, branch: row.branch, lane_bug: stops.lane_bug, why: stops.why});
+      return false;
     }
     stopLane(home, {why: `#${row.id} ${row.branch} rejected (${payload.cause})`, request: row.id});
+    return true;
   } : null;
   // THE OWNER IS TOLD (land-free): its liveness is never a condition, so the verdict goes to it, best-effort.
   const tell = (row, text) => {
@@ -302,7 +303,13 @@ if (invokedDirectly) {
     const sent = notifyOwner({owner, text});
     laneAudit(home, {event: 'owner_notified', id: row.id, owner, sent: sent.sent, why: sent.why || undefined});
   };
-  const onRejectedTold = onRejected ? (row, payload) => { onRejected(row, payload); tell(row, `lane: #${row.id} ${row.branch}@${row.sha.slice(0, 12)} rejected (${payload.cause}); wa factory land ${row.branch} says why`); } : null;
+    // A STOP IS SAID TO THE OWNER WITH ITS WAY OUT (factory-root 15/12): #213's stop parked the queue 24 min and the
+  // owner learned it from the journal. The text names the stop and the operator's clear.
+  const onRejectedTold = onRejected ? (row, payload) => {
+    const stoppedNow = onRejected(row, payload);
+    tell(row, `lane: #${row.id} ${row.branch}@${row.sha.slice(0, 12)} rejected (${payload.cause}); wa factory land ${row.branch} says why`
+      + (stoppedNow ? '; the lane is STOPPED and takes nothing until the operator runs node scripts/lane-owner.mjs clear' : '; the lane goes on'));
+  } : null;
   const onLanded = owned ? (row, done) => {
     laneAudit(home, {event: 'landed', id: row.id, branch: row.branch, sha: row.sha, main: done.mainSha || null});
     tell(row, `lane: #${row.id} ${row.branch}@${row.sha.slice(0, 12)} landed on main${done.mainSha ? ` (${String(done.mainSha).slice(0, 12)})` : ''}`);
