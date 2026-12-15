@@ -3,6 +3,7 @@
 #
 #   bash scripts/main-health.sh [--repo <checkout>] [--out <file>] [--keep]
 #   bash scripts/main-health.sh --line [--record <file>] [--behind <n>] [--max-age <seconds>]
+#   bash scripts/main-health.sh --out <record> --sha <commit> --confirmed-alone <tsv: row, green, ran>
 #       (the AGE of the last real verdict, and how far behind the tip it is: what scripts/health-line.sh and
 #        ~/Work/missions/status.sh print. Read-only, one line, RED past N landings or an hour.)
 #
@@ -55,7 +56,7 @@ env_max_reds=${WA_HEALTH_ENV_MAX_REDS:-25}
 lock=${WA_SUITE_LOCK:-$missions/.suite.lock}
 nice_level=${WA_MAIN_HEALTH_NICE:-19}
 keep=0
-line_mode=0 behind_max=2 age_max=3600
+line_mode=0 behind_max=2 age_max=3600 confirmed_alone=''
 while [ $# -gt 0 ]; do
   case $1 in
     --repo) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --repo needs a directory" >&2; exit 2; }; repo=$2; shift 2 ;;
@@ -66,6 +67,7 @@ while [ $# -gt 0 ]; do
     --behind) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --behind needs a number" >&2; exit 2; }; behind_max=$2; shift 2 ;;
     --max-age) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --max-age needs seconds" >&2; exit 2; }; age_max=$2; shift 2 ;;
     --line) line_mode=1; shift ;;
+    --confirmed-alone) [ $# -ge 2 ] || { echo "main-health: refused(value_missing): --confirmed-alone needs a file" >&2; exit 2; }; confirmed_alone=$2; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "main-health: refused(unknown_argument): $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -121,7 +123,8 @@ health_line() {
     return 1
   fi
   if [ "$verdict" = "green" ]; then
-    line="health: last verdict ${short:-unknown tip} green, $where, $when"
+    local flaky; flaky=$(jq -r '(.confirmed_alone.rows // []) | length' "$out" 2>/dev/null)
+    line="health: last verdict ${short:-unknown tip} green$([ "${flaky:-0}" -gt 0 ] 2>/dev/null && echo " ($flaky full-run red(s) confirmed green alone)"), $where, $when"
   else
     line="health: last verdict ${short:-unknown tip} MAIN RED${rows:+ (${rows} row(s))}, $where, $when"
   fi
@@ -132,6 +135,42 @@ health_line() {
   return 1
 }
 if [ "$line_mode" = 1 ]; then health_line; exit $?; fi
+
+# ---- a red record whose every red row was CONFIRMED GREEN ALONE (mission health-confirm-runs-rows, 14/12) ----
+# scripts/factory-health.sh runs each red row of the full run alone; a row green there is flaky, not main's red.
+# The record stays the one answer: this writer, and only this one, turns it green - when the record is about
+# --sha, its verdict is red, it is no mass red, and EVERY row in .failed has a confirmation with ran > 0 and
+# 0 < green <= ran. Anything less is refused by name and the record is left as it was (a 0-row confirm proves
+# nothing, and never unblocks a release). The full run's own facts stay: .failed and .counts are not rewritten;
+# .full_run says it was red, .confirmed_alone says which rows were proved flaky and by how many runs.
+if [ -n "$confirmed_alone" ]; then
+  [ -n "$want_sha" ] || { echo "main-health: refused(value_missing): --confirmed-alone needs --sha" >&2; exit 2; }
+  [ -s "$out" ] || { echo "main-health: refused(no_record): $out does not exist" >&2; exit 2; }
+  [ -f "$confirmed_alone" ] || { echo "main-health: refused(no_confirmation): $confirmed_alone does not exist" >&2; exit 2; }
+  rows_json=$(jq -R -s '[split("\n")[] | select(length > 0) | split("\t") | {row: .[0], green: (.[1] | tonumber? // 0), ran: (.[2] | tonumber? // 0)}]' "$confirmed_alone") \
+    || { echo "main-health: refused(confirmation_unreadable): $confirmed_alone" >&2; exit 2; }
+  why=$(jq -r --arg sha "$want_sha" --argjson rows "$rows_json" '
+    (.verdict // (if .ok then "green" else "red" end)) as $v
+    | ([.failed[]?.row] | unique) as $red
+    | (.sha // "") as $rs
+    | if (($rs != "") and (($rs | startswith($sha)) or ($sha | startswith($rs)))) | not then "record_other_commit: the record is about \(.sha // "nothing"), not \($sha)"
+      elif $v != "red" then "record_not_red: the record says \($v)"
+      elif .mass_red then "mass_red: a mass red is not confirmed row by row"
+      elif ($red | length) == 0 then "no_red_rows: the record names no red row"
+      else ([ $red[] as $n | select(([ $rows[] | select(.row == $n and .ran > 0 and .green > 0 and .green <= .ran) ] | length) == 0) | $n ]) as $miss
+        | if ($miss | length) > 0 then "unconfirmed: \($miss | join(", ")) has no alone confirmation that ran (green > 0 of ran > 0)" else "" end
+      end' "$out" 2>/dev/null) || why="record_unreadable: $out"
+  if [ -n "$why" ]; then echo "main-health: refused($why)" >&2; exit 2; fi
+  jq --argjson rows "$rows_json" --arg at "$(date -u +%FT%TZ)" '
+    ([.failed[]?.row] | unique) as $red
+    | . + {verdict: "green", ok: true,
+           full_run: {verdict: "red", failed: ($red | length)},
+           confirmed_alone: {at: $at, by: "scripts/factory-health.sh",
+                             rows: [ $rows[] | select(.row as $n | $red | index($n)) ]}}' "$out" > "$out.tmp" && mv "$out.tmp" "$out" \
+    || { echo "main-health: refused(write_failed): cannot write $out" >&2; exit 2; }
+  echo "main-health: $(jq -r '.sha[0:12]' "$out") green: $(jq -r '[.confirmed_alone.rows[] | "\(.row) green alone \(.green)/\(.ran)"] | join(", ")' "$out") (red in the full run, confirmed alone) -> $out" >&2
+  exit 0
+fi
 
 # THE TEMP FLOOR, BEFORE MAIN'S TIP IS EVEN CHECKED OUT (item 4 of the tests-clean-their-tmp round, 23/11).
 #
@@ -337,6 +376,7 @@ if [ "$reds" -gt "$env_max_reds" ]; then
         1) sample_red=$((sample_red + 1)); confirmed_json=$(printf '%s' "$confirmed_json" | jq --arg n "$s_name" '. + [$n]') ;;
         0) sample_why="${sample_why:+$sample_why; }$s_name is GREEN alone" ;;
         4) sample_why="${sample_why:+$sample_why; }$s_name did not run alone (0 rows selected)" ;;
+        5) sample_why="${sample_why:+$sample_why; }$s_name passed alone but its fast run FAILED (not judged)" ;;
         3) sample_why="${sample_why:+$sample_why; }$s_name does not exist at this commit" ;;
         *) sample_why="${sample_why:+$sample_why; }could not run $s_name alone (rc $s_rc)" ;;
       esac
