@@ -29,17 +29,20 @@ pub fn lease_seconds() -> f64 {
 pub struct Sink {
     path: Option<PathBuf>,
     conn: Mutex<Option<rusqlite::Connection>>,
+    /// A slow ledger, for the row that proves no await answers before the settlement is on the row.
+    #[cfg(test)]
+    settle_delay: std::time::Duration,
 }
 
 impl Sink {
     /// The node's ledger, as the CLI resolved it; no ledger (a unit test, a bare runtime) writes nothing.
     pub fn from_env() -> Self {
         let path = std::env::var("WASM_AGENT_DB").ok().filter(|p| !p.is_empty()).map(PathBuf::from);
-        Sink { path, conn: Mutex::new(None) }
+        Sink { path, conn: Mutex::new(None), #[cfg(test)] settle_delay: std::time::Duration::ZERO }
     }
-    pub fn none() -> Self { Sink { path: None, conn: Mutex::new(None) } }
+    pub fn none() -> Self { Sink { path: None, conn: Mutex::new(None), #[cfg(test)] settle_delay: std::time::Duration::ZERO } }
     #[cfg(test)]
-    pub fn at(path: PathBuf) -> Self { Sink { path: Some(path), conn: Mutex::new(None) } }
+    pub fn at(path: PathBuf) -> Self { Sink { path: Some(path), conn: Mutex::new(None), settle_delay: std::time::Duration::ZERO } }
 
     fn exec(&self, action: &str, sql: &str, values: &[Value]) -> Result<usize, String> {
         let Some(path) = &self.path else { return Ok(0) };
@@ -109,6 +112,8 @@ impl Sink {
     pub fn settled(&self, session: &str, id: &str, state: &str, result: &Value, error: Option<&str>, now: f64) {
         let state = match state { "completed" | "failed" | "cancelled" | "lost" => state, _ => "failed" };
         let result_text = if result.is_null() { Value::Null } else { Value::String(result.to_string()) };
+        #[cfg(test)]
+        std::thread::sleep(self.settle_delay);
         let sql = format!("UPDATE sessions SET state=?1, result=?2, error=?3, settled_at=?4, lease_until=NULL, \
              last_progress_at=?4 WHERE id=?5 AND child_id=?6 AND state NOT IN {SETTLED_SQL}");
         let outcome = self.exec("UPDATE sessions SET state=<settled>", &sql,
@@ -251,6 +256,34 @@ mod tests {
         assert_eq!(child_id, "task-m");
         assert_eq!(pid as u32, std::process::id());
         assert_eq!(boot, super::super::boot_id());
+    }
+
+    /// UNDER LOAD, NO AWAIT ANSWERS BEFORE THE ROW IS SETTLED (factory-boring item 14, measured flaky 13-14/12).
+    /// The load is made deterministic: the ledger takes 120 ms to write a settlement - more than two of the await's
+    /// 50 ms re-read slices - so an await that can see the in-memory settlement before the row has it returns inside
+    /// that window on EVERY run, not one in a hundred. Twenty children, back to back, each awaited the moment it starts.
+    #[test]
+    fn under_a_slow_ledger_every_await_finds_its_row_settled() {
+        use std::sync::Arc;
+        let path = ledger("slow");
+        let root = std::env::temp_dir().join(format!("wa-session-row-slow-{}-{}", std::process::id(), super::super::now_ms()));
+        let mut manager = super::super::Manager::with_root(root, 2, 6);
+        let mut sink = Sink::at(path.clone());
+        sink.settle_delay = std::time::Duration::from_millis(120);
+        Arc::get_mut(&mut manager.inner).expect("sole owner").rows = sink;
+        let _ = manager.runner.set(Arc::new(|_receipt: &str| Ok(json!({"state": "completed", "result": {"reply": "fast"}}))));
+        for round in 0..20 {
+            let id = format!("task-slow-{round}");
+            manager.start(&json!({"id": id, "owner_user": "alice", "session_id": "child-s", "profile": "explore",
+                "parent_session_id": "parent-s", "depth": 1, "timeout_seconds": 30})).expect("start");
+            let settled = manager.await_task(&id, "alice", "", 5_000).expect("await");
+            assert_eq!(settled["state"], "completed", "round {round}: the child settled");
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let (child_id, state): (String, String) = conn.query_row(
+                "SELECT child_id,state FROM sessions WHERE id='child-s'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!((child_id.as_str(), state.as_str()), (id.as_str(), "completed"),
+                "round {round}: the await answered before the session row was settled");
+        }
     }
 
     #[test]
