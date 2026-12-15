@@ -35,6 +35,18 @@
 -- settlement). The runtime calls three globals on a fresh interpreter (`wa_subagents`, `wa_subagent_run`,
 -- `wa_orchestrator_tick`); loading the implementation here is what publishes them, exactly as the
 -- interpreter factory used to do by path (rust/wa-host/src/main.rs now loads THIS file).
+--
+-- AND ONE COPY MEANS LOADED ONCE (15/12, the placement leak). `dofile` re-executes the file it is given, and
+-- this file's callers keep it in a module-local (`completions.lua`, `orchestrator.lua`, `agent.lua` ...)
+-- that is itself re-created whenever its own module is re-run. Measured on the live node: every 2 s placement
+-- tick ran `completions.tick` -> `dofile(this file)` -> `dofile(IMPLEMENTATION)`, which re-ran
+-- `completions.lua` with an empty cache and published a new `wa_orchestrator_tick` - so the next tick did it
+-- again. Each tick kept one more full copy alive: +3.2 MB of live Lua heap per tick after a full collect, wa
+-- serve at 4.1 GB after 16 idle minutes and OOM-killed at ~20 GB. The capability is therefore kept on the
+-- interpreter itself and every later `dofile` of this file answers that same table
+-- (`scripts/test-subagent-loads-once.lua`).
+if type(SUBAGENT_CAPABILITY) == 'table' then return SUBAGENT_CAPABILITY end
+
 local json = dofile('lua/vendor/json.lua')
 
 local IMPLEMENTATION = 'lua/core/subagents.lua'
@@ -187,4 +199,5 @@ M.record_tick = impl.record_tick
 M.selfloop_tick_state = impl.selfloop_tick_state
 M.orchestrator_tick = impl.orchestrator_tick
 
+SUBAGENT_CAPABILITY = M
 return M
