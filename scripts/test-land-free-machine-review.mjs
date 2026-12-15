@@ -101,7 +101,7 @@ const lane = submit(db, {branch: 'change/lane', sha: 'd'.repeat(40), mission: 'l
 transition(db, lane.id, 'needs_review', 'policy_refused', 'scripts/lib/lane-guard.mjs (the land lane itself ... only a person reviews it (land-free 15/12))');
 a = recordMachineReview(db, {home: root, id: lane.id, sha: 'd'.repeat(40), reviewer: R, recorder: C, verdict: 'APPROVE', findings: 'x', repo: ROOT});
 eq(a.ok, false, 'a machine review of a lane-policy diff is refused');
-ok(/lane-policy guard needs a person/.test(a.why) && /scripts\/lib\/lane-guard\.mjs/.test(a.why) && /queue\.mjs approve/.test(a.why), `and the refusal says a person approves, naming the file: ${a.why}`);
+ok(/lane-policy guard needs the operator or a top-level session's own self-review, never a machine review/.test(a.why) && /scripts\/lib\/lane-guard\.mjs/.test(a.why) && /queue\.mjs approve/.test(a.why), `and the refusal says who approves (operator or a top-level self-review), naming the file: ${a.why}`);
 eq(lastState(db, lane.id), 'needs_review', 'it still waits');
 db.close();
 

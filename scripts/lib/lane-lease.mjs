@@ -193,7 +193,7 @@ export function recordMachineReview(db, {home = os.homedir(), id, sha, reviewer,
   const policy = loadPolicy(file);
   const answer = evaluate(policy, String(row.files || '').split(' ').filter(Boolean));
   if (answer.needsPerson) {
-    return refuse(`the lane-policy guard needs a person, not a machine review: ${answer.person.map((p) => p.file).join(', ')} (policies/landing-policy.json person). A person approves: node scripts/queue.mjs approve ${row.branch} ${row.sha}`);
+    return refuse(`the lane-policy guard needs the operator or a top-level session's own self-review, never a machine review: ${answer.person.map((p) => p.file).join(', ')} (policies/landing-policy.json person). Approve it: node scripts/queue.mjs approve ${row.branch} ${row.sha}`);
   }
   const owner = ownerOf(row.note);
   const open = ledger || ledgerReader(home);
