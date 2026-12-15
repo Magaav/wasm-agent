@@ -12,6 +12,9 @@
 --   4. zero prompt bytes: nothing here is in a prompt or a tool description; the bytes this adds are result
 --      bytes, measured below.
 --
+-- Since bash-fails-loudly a failing command THROWS in a script (scripts/test-bash-fails-loudly.lua); this row is
+-- the opt-out: a script that asked for nothrow:true and then returned only stdout still gets the note.
+--
 -- Hermetic: its own scratch home, and the peer call is a stub, so nothing leaves this machine.
 local guard = dofile('scripts/lib/test-home-guard.lua')
 local reason = guard.reason({ home = os.getenv('WASM_AGENT_HOME') or '',
@@ -42,7 +45,7 @@ end
 local function run(code) return real_dispatch(memory, 'codemode', { code = code }, 'master', ctx) end
 
 -- 1. THE MEASURED SCRIPT: it returns only stdout, so the failure was invisible.
-local dropped = run('const r = await tools.remote({node:"scratch-peer",capability:"bash",command:"sqlite3 x"}); return r.stdout;')
+local dropped = run('const r = await tools.remote({node:"scratch-peer",capability:"bash",command:"sqlite3 x",nothrow:true}); return r.stdout;')
 check(dropped.ok == true, 'the script itself succeeds: ' .. json.encode(dropped):sub(1, 200))
 check(type(dropped.summary) == 'string' and dropped.summary:find('remote', 1, true) ~= nil,
   'the summary names the call: ' .. tostring(dropped.summary))
@@ -62,7 +65,7 @@ check(type(shown) == 'string' and shown:find('no such column: bucket_id', 1, tru
   'and the first line of its stderr: ' .. tostring(shown):sub(1, 400))
 
 -- 3. A SCRIPT THAT RETURNED THE STDERR GETS NO NOTE (a note for dropped evidence, not a banner).
-local kept = run('const r = await tools.remote({node:"scratch-peer",capability:"bash",command:"sqlite3 x"}); return r.stderr;')
+local kept = run('const r = await tools.remote({node:"scratch-peer",capability:"bash",command:"sqlite3 x",nothrow:true}); return r.stderr;')
 local kept_shown = output_view.project('codemode', kept)
 check(type(kept_shown) == 'string' and kept_shown:find('note: remote exited', 1, true) == nil,
   'a script that returned the stderr is not warned about it: ' .. tostring(kept_shown):sub(1, 300))
