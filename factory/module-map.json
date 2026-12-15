@@ -28216,7 +28216,8 @@
       "id": "pipeline-lib-lane-guard",
       "kind": "shell",
       "paths": [
-        "scripts/lib/lane-guard.mjs"
+        "scripts/lib/lane-guard.mjs",
+        "scripts/test-lane-guard-session.mjs"
       ],
       "checks": [
         "cli-help",
@@ -63683,6 +63684,52 @@
         "scripts/test-release-runner-stale.lua"
       ],
       "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-trap-guards",
+      "kind": "test",
+      "paths": [
+        "scripts/test-trap-guards.mjs"
+      ],
+      "checks": [
+        "trap-guards"
+      ],
+      "note": "the trap lint (check scripts named test-*, --git-common-dir absolute): a core check, so every proof runs it; changing it re-runs it"
+    },
+    {
+      "id": "row-factory-one-verdict",
+      "kind": "test",
+      "paths": [
+        "scripts/test-factory-one-verdict.lua"
+      ],
+      "checks": [
+        "scripts/test-factory-one-verdict.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-health-record-final-sh",
+      "kind": "test",
+      "paths": [
+        "scripts/test-health-record-final.sh"
+      ],
+      "checks": [
+        "health-record-final"
+      ],
+      "note": "run by the fast.sh check health-record-final"
+    },
+    {
+      "id": "shell-lib-module-map-merge",
+      "kind": "shell",
+      "paths": [
+        "scripts/lib/module-map-merge.mjs",
+        "scripts/lib/merge-drivers.mjs",
+        "scripts/test-module-map-merge.sh"
+      ],
+      "checks": [
+        "module-map-merge"
+      ],
+      "note": "the module-map merge driver the landing merges use, and its fixture test"
     }
   ]
 }

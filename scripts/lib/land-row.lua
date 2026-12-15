@@ -570,7 +570,7 @@ local function setup_fixture()
 end
 
 local function marker(name)
-  local common = must("git -C " .. repo .. " rev-parse --git-common-dir")
+  local common = must("git -C " .. repo .. " rev-parse --path-format=absolute --git-common-dir")
   if common:sub(1, 1) ~= "/" then common = repo .. "/" .. common end
   return common .. "/" .. name
 end

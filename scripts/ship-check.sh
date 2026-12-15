@@ -68,7 +68,7 @@ first_failing_line() { # <lines file> <section> <name> -> that row's first faili
 }
 . "$(dirname -- "$0")/lib/main-red-attribution.sh"
 . "$(dirname -- "$0")/lib/base-verdict.sh"
-items="$(git rev-parse --git-common-dir)/wa-factory"; mkdir -p "$items"
+items="$(git rev-parse --path-format=absolute --git-common-dir)/wa-factory"; mkdir -p "$items"
 started=$(date +%s)
 
 # THE ENGINE SWITCH IS A TRACKED FILE (09/12): factory/engine-selects holds 0 or 1, read from the tree this run
