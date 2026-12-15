@@ -426,6 +426,27 @@ try {
     check(named.source === "explicit", `an explicit WA_BIN keeps its own verdict, got source=${named.source}`);
   }
 
+  // 12. AN UNSTAMPED BINARY IS NEVER FRESH, and every cargo build or test fast.sh runs carries the stamp
+  // (docs/missions/factory-boring.md item 12, measured 13-14/12: fast.sh's cargo test rows relinked release/wa
+  // unstamped after the run's stamped build, its mtime then called it fresh, and --again graded a binary from no tree).
+  {
+    const { repo, head } = fixture({ treeCommit: "" });
+    const result = plan(repo, { WA_MAIN_BUILD_REUSE: "0" });
+    check(result.verdict === "stale", `an unstamped tree binary newer than every source is not fresh, got ${result.verdict} (${result.why})`);
+    check(result.action !== "use", `an unstamped binary is not used, got ${result.action}`);
+    check(/unstamped build/.test(result.why), `the banner says why: ${result.why}`);
+    const stamped = run("bash", ["-c", `ROOT=${JSON.stringify(repo)}; . "$ROOT/scripts/lib/fast-binary.sh"; FAST_BIN_SHARED=no fast_binary_stamped env`]);
+    const tree = run("git", ["-C", repo, "rev-parse", "HEAD^{tree}"]).stdout.trim();
+    check(stamped.stdout.includes(`WA_BUILD_SOURCE_COMMIT=${head}\n`), `fast_binary_stamped hands the command this tree's commit`);
+    check(stamped.stdout.includes(`WA_BUILD_SOURCE_TREE=${tree}\n`), `fast_binary_stamped hands the command this tree's tree`);
+    check(stamped.stdout.includes("WA_BUILD_SOURCE_SHARED=no\n"), `fast_binary_stamped hands the command the shared verdict of the run's build`);
+    const unstampedCargo = readFileSync(join(ROOT, "scripts", "fast.sh"), "utf8").split("\n")
+      .map((line, index) => [index + 1, line])
+      .filter(([, line]) => !/^\s*#/.test(line) && line.includes('CARGO_TARGET_DIR="${fast_build_target')
+        && / cargo (build|test) /.test(line) && !line.includes("fast_binary_stamped"));
+    check(unstampedCargo.length === 0, `every cargo build/test of fast.sh in the run's target dir goes through fast_binary_stamped: ${unstampedCargo.map(([n]) => `scripts/fast.sh:${n}`).join(", ")}`);
+  }
+
   // 6. End to end: the real script's first line is the resolution, and it carries a verdict.
   {
     const result = run("bash", [join(ROOT, "scripts", "fast.sh"), "--binary"]);

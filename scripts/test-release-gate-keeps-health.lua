@@ -234,10 +234,23 @@ ok(refused == nil and contains(refused_why, "named in no"),
   "and with no allow-list anywhere nothing is allowed", refused_why)
 sh("rm -rf " .. q(bare_root))
 
--- A CONFIRM THAT REALLY RAN (alone 1/1) needs no allow-list: health proved that one flaky.
+-- A CONFIRM THAT REALLY RAN needs no allow-list: health proved that one flaky. Its line is a COUNT (mission
+-- health-confirm-runs-rows, 14/12): "green alone g/r" - g green of r alone runs that ran the row. The older
+-- "alone a/b" was two EXIT CODES (0 green), so it cannot prove a run: it is always a hole, 1/1 included.
+local function one_red(shape)
+  return table.concat({
+    "2026-12-01T16:00:00Z factory-health: measuring " .. b:sub(1, 12) .. " (previous " .. A .. ")",
+    "2026-12-01T16:05:00Z factory-health: fast: flaky (" .. shape .. "), not acted on and not blocking green",
+    "2026-12-01T16:06:00Z factory-health: " .. A .. " judged: 0 reverted, 0 not reverted, 1 flaky, 0 blocking green",
+  }, "\n")
+end
+for _, shape in ipairs({ "alone 1/1", "alone 0/0", "green alone 0/0", "green alone 0/2", "green alone 1/0" }) do
+  local held, held_why = land.health_gate_keep(run_of("k10" .. shape:gsub("%W", ""), b, tb), one_red(shape))
+  ok(held == nil and contains(held_why, "ran 0 rows"), "a confirm '" .. shape .. "' proves no run and keeps nothing without the allow-list", held_why)
+end
 local confirmed = table.concat({
   "2026-12-01T16:00:00Z factory-health: measuring " .. b:sub(1, 12) .. " (previous " .. A .. ")",
-  "2026-12-01T16:05:00Z factory-health: fast: flaky (alone 1/1), not acted on and not blocking green",
+  "2026-12-01T16:05:00Z factory-health: fast: flaky (green alone 1/2), not acted on and not blocking green",
   "2026-12-01T16:06:00Z factory-health: " .. A .. " judged: 0 reverted, 0 not reverted, 1 flaky, 0 blocking green",
 }, "\n")
 local really, really_why = land.health_gate_keep(run_of("k10", b, tb), confirmed)

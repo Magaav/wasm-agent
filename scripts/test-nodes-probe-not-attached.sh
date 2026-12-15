@@ -95,6 +95,8 @@ case "$out" in
   *'call1 reason=not_attached'*|*'call1 reason=probe_pending'*) ;;
   *) fail "the FIRST ask of a cold window answered neither not_attached nor probe_pending: $out" ;;
 esac
+# The second ask joins the first ask's child and waits for it, bounded under the relay hold (the fixture's call2,
+# factory-boring item 14): deterministic, because part (a) proved that child answers not_attached well inside it.
 case "$out" in
   *'call2 reason=not_attached'*) ;;
   *) fail "the second ask did not name the peer not attached: $out" ;;
