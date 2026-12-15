@@ -412,7 +412,11 @@ const QUEUE_CODE = ['scripts/landing-queue.mjs', 'scripts/parse-check.mjs', 'scr
   // lane-guard.mjs is IMPORTED by this file (the session guard land/reconcile refuse with, moved here 04/12 so
   // scripts/lane-owner.mjs shares it): a snapshot without it could not start, and a change to it is a change to the
   // queue's rules (test-landing-queue-lane's re-exec row, 04/12).
-  'scripts/lib/lane-guard.mjs'];
+  'scripts/lib/lane-guard.mjs',
+  // proof-forgive.mjs is IMPORTED by this file (prove's flaky-row judgement, land-free item 5). MEASURED 15/12: it was
+  // imported without being listed here and test-landing-queue-lane's re-exec case went red the same way as 02/12 and
+  // 11/12 - the snapshot could not start, so the waiter was never granted by the new code.
+  'scripts/lib/proof-forgive.mjs'];
 // sqlite-open.mjs is imported by the queue's code: a snapshot without it could not start (re-exec would die).
 const QUEUE_CODE_EXTRA = ['scripts/gate-lane.mjs', 'scripts/queue.mjs', 'scripts/lib/sqlite-open.mjs', 'scripts/no-progress-watchdog.sh'];
 const SELF_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
