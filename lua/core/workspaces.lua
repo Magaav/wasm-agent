@@ -735,9 +735,30 @@ function M.release(memory,id,user_id,expected_head)
       local verified,why=verify_binding(memory,id,workspace)
       if not verified then return nil,why end
     end
-    local status,status_error=run('git status --porcelain --untracked-files=all --ignored',expected)
-    if not status or status.code~=0 then return nil,'workspace_release_status_failed: '..tostring(status_error) end
-    if tostring(status.stdout or '')~='' then return nil,'workspace_release_dirty_or_ignored_files' end
+    -- What a release keeps and what it reclaims (item 17, operator 14/12). IGNORED files are build
+    -- output and caches by the repository's own declaration (.gitignore: target/, .cargo-target/,
+    -- .target*/, .scratch*/): `git worktree remove` below takes them with the tree, which is how a
+    -- child's GBs of build output stop filling the shared disk. Untracked NON-ignored files are
+    -- evidence nobody committed, and a tracked edit is unfinished work: both are kept, and the release
+    -- refuses naming them. So the listing deliberately omits --ignored, and is read whole or refused.
+    local status,status_error=run('git status --porcelain --untracked-files=all',expected)
+    if not status then return nil,'workspace_release_status_failed: '..tostring(status_error) end
+    local status_text,status_why=complete_listing(status,'git status --porcelain')
+    if not status_text then return nil,'workspace_release_status_failed: '..tostring(status_why) end
+    local dirty,untracked={},{}
+    for line in status_text:gmatch('[^\r\n]+') do
+      if not command_output.is_elision(line) then
+        local list=line:sub(1,2)=='??' and untracked or dirty
+        list[#list+1]=line:sub(4)
+      end
+    end
+    local function named(reason,list)
+      local shown={}
+      for index=1,math.min(#list,10) do shown[index]=list[index] end
+      return reason..': '..table.concat(shown,', ')..(#list>10 and string.format(' (+%d more)',#list-10) or '')
+    end
+    if #dirty>0 then return nil,named('workspace_release_dirty_files',dirty) end
+    if #untracked>0 then return nil,named('workspace_release_untracked_evidence',untracked) end
     local head,head_error=run('git rev-parse HEAD',expected)
     if not head or head.code~=0 then return nil,'workspace_release_head_failed: '..tostring(head_error) end
     if expected_head and trimmed(head.stdout)~=expected_head then return nil,'workspace_release_expected_head_moved' end

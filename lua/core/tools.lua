@@ -778,7 +778,7 @@ M.admin = {
     session_id = { type = "string", description = "Defaults to the current session." } }),
   -- Master only: it changes where a session's shell and file tools point, so it can move a
   -- guest's tools outside the tree a guest was scoped to.
-  schema("session_worktree", "Inspect, allocate, recover or release this session's own git worktree. allocate/recover creates a clean worktree from the parent session (a dirty source refuses); release removes only a clean, inactive, merged one and keeps its branch. Run release from another conversation, never the run being removed.", {
+  schema("session_worktree", "Inspect, allocate, recover or release this session's own git worktree. allocate/recover creates a clean worktree from the parent session (a dirty source refuses); release removes only an inactive, merged one with no tracked edits and no untracked non-ignored files (named in the refusal), reclaims its ignored build output, and keeps its branch. Run release from another conversation, never the run being removed.", {
     action = { type = "string", enum = { "status", "allocate", "recover", "release", "set", "clear" } },
     path = { type = "string", description = "set: an existing directory for a legacy non-managed session." },
     session_id = { type = "string", description = "Defaults to the current session." } }, { "action" }),

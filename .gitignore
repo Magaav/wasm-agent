@@ -74,3 +74,10 @@ harness-evaluator/state/
 
 # the private cargo target dir a worker builds into (never committed: it is build output)
 .local-target/
+
+# The other build output and scratch a child leaves in its worktree (item 17, operator 14/12): ignored, so a
+# session_worktree release reclaims it with the tree (git clean -X semantics) instead of refusing on it.
+# Untracked files that are NOT ignored stay evidence: the release keeps them and refuses by name.
+.cargo-target/
+.target*/
+.scratch*/
