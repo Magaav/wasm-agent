@@ -388,6 +388,9 @@ pub struct Verified {
     pub kind: Option<String>,
     /// The sender's exact JID, same rule as [`Verified::chat`].
     pub from: Option<String>,
+    /// The sender as the caller NAMED them (`search` only): a person's name, matched against the people the
+    /// index knows and the name a member writes on their own messages. Exactly one of `from`/`from_name`.
+    pub from_name: Option<String>,
     pub since: Option<i64>,
     pub until: Option<i64>,
     pub before: Option<String>,
@@ -430,9 +433,14 @@ impl Request {
                 Err(_) => (None, Some(parse_name(text)?)),
             },
         };
-        let from = match self.from.as_deref().map(str::trim) {
-            None | Some("") => None,
-            Some(text) => Some(parse_chat(text)?),
+        // A sender is an exact JID, or - for `search`, which only reads - the name the caller knows them by
+        // (15/12: `search {from:"Fernanda"}` was refused with "chat is not an address" while no chat was passed).
+        let (from, from_name) = match self.from.as_deref().map(str::trim) {
+            None | Some("") => (None, None),
+            Some(text) if op == Op::Search && !text.contains('@') => {
+                (None, Some(parse_name(text).map_err(|refusal| Refusal::new("bad_from", refusal.detail.replace("chat", "from")))?))
+            }
+            Some(text) => (Some(parse_chat(text).map_err(|refusal| Refusal::new("bad_from", refusal.detail.replace("chat", "from")))?), None),
         };
         let id = match self.id.as_deref().map(str::trim) {
             None | Some("") => None,
@@ -504,7 +512,7 @@ impl Request {
                 let limit = clamp_limit(self.limit, SEARCH_DEFAULT, SEARCH_MAX);
                 // A search needs at least one narrowing: an unfiltered dump of the whole index is not
                 // a search, and it would be answered with the newest 20 messages and a lie.
-                if q.is_none() && chat.is_none() && from.is_none() && kind.is_none() {
+                if q.is_none() && chat.is_none() && from.is_none() && from_name.is_none() && kind.is_none() {
                     return Err(Refusal::new("empty_query", "a search needs q, chat, kind or from"));
                 }
                 (limit, 0)
@@ -558,7 +566,7 @@ impl Request {
         };
         let limit_asked = self.limit.filter(|asked| *asked > cap);
         let names = self.names.unwrap_or(false);
-        Ok(Verified { op, q, chat, chat_name, id, kind, from, since, until, before, limit, max_bytes, order, full, names, limit_asked })
+        Ok(Verified { op, q, chat, chat_name, id, kind, from, from_name, since, until, before, limit, max_bytes, order, full, names, limit_asked })
 
     }
 
@@ -628,7 +636,7 @@ impl Verified {
             self.chat_name.as_deref().unwrap_or(""),
             self.id.as_deref().unwrap_or(""),
             self.kind.as_deref().unwrap_or(""),
-            self.from.as_deref().unwrap_or_default(),
+            self.from.as_deref().or(self.from_name.as_deref()).unwrap_or_default(),
             self.since.map(|ms| ms.to_string()).unwrap_or_default(),
             self.until.map(|ms| ms.to_string()).unwrap_or_default(),
             self.before.as_deref().unwrap_or(""),
@@ -651,7 +659,7 @@ impl Verified {
             chat: self.chat.clone().or_else(|| self.chat_name.clone()),
             id: self.id.clone(),
             kind: self.kind.clone(),
-            from: self.from.clone(),
+            from: self.from.clone().or_else(|| self.from_name.clone()),
             since: self.since,
             until: self.until,
             before: self.before.clone(),

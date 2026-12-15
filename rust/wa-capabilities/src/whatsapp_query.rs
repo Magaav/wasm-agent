@@ -340,21 +340,22 @@ fn request_of(op: seam::Op, args: &Value, build: &str) -> Result<seam::Verified,
     // said "chat JID contains whitespace or a control character" - the bytes
     // scripts/test-whatsapp-reads-op-data.lua holds against the base binary.
     let takes_a_name = matches!(op, seam::Op::Read | seam::Op::Contacts | seam::Op::Search);
-    let judged = |value: Option<String>, always: bool| -> Result<Option<String>, seam::Refusal> {
+    let judged = |value: Option<String>, always: bool, field: &str| -> Result<Option<String>, seam::Refusal> {
         match value {
             Some(raw) if always || raw.contains('@') => match crate::outbox_component::chat(&raw) {
                 Ok(accepted) => Ok(Some(accepted)),
                 Err(refusal) => {
                     // `Refusal::new` takes a `&'static str` code, and the contract's codes are the same
                     // two words this path has always answered: `bad_chat` and `unsupported_chat`.
-                    let code = match refusal["code"].as_str().unwrap_or("bad_chat") {
-                        "unsupported_chat" => "unsupported_chat",
+                    let code = match (field, refusal["code"].as_str().unwrap_or("bad_chat")) {
+                        ("from", _) => "bad_from",
+                        (_, "unsupported_chat") => "unsupported_chat",
                         _ => "bad_chat",
                     };
-                    Err(seam::Refusal::new(
-                        code,
-                        refusal["detail"].as_str().unwrap_or("the chat is not an exact JID").to_string(),
-                    ))
+                    // The refusal names the argument it is about: a bad `from` said "chat" (15/12).
+                    let detail = refusal["detail"].as_str().unwrap_or("the chat is not an exact JID");
+                    let detail = if field == "from" { format!("from: {detail}") } else { detail.to_string() };
+                    Err(seam::Refusal::new(code, detail))
                 }
             },
             other => Ok(other),
@@ -365,10 +366,10 @@ fn request_of(op: seam::Op, args: &Value, build: &str) -> Result<seam::Verified,
     let request = serde_json::json!({
         "op": op.as_str(),
         "q": text("q"),
-        "chat": judged(text("chat"), !takes_a_name)?,
+        "chat": judged(text("chat"), !takes_a_name, "chat")?,
         "id": text("id"),
         "kind": text("kind"),
-        "from": judged(text("from"), false)?,
+        "from": judged(text("from"), false, "from")?,
         "since": time("since")?,
         "until": time("until")?,
         "before": text("before"),
