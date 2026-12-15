@@ -134,6 +134,7 @@
       ],
       "checks": [
         "fast-row-environment",
+        "land-free-machine-review",
         "scripts/test-anthropic-api-key.lua",
         "scripts/test-bash-answer-size.lua",
         "scripts/test-bash-ended.lua",
@@ -1704,6 +1705,17 @@
       ]
     },
     {
+      "id": "pipeline-lib-proof-forgive",
+      "kind": "shell",
+      "paths": [
+        "scripts/lib/proof-forgive.mjs"
+      ],
+      "checks": [
+        "land-free-flaky"
+      ],
+      "note": "one factory-pipeline file: the proof's flaky forgiveness (land-free item 5); checks as its sibling proof-records, plus its own row"
+    },
+    {
       "id": "prompt",
       "kind": "prompt",
       "paths": [
@@ -2450,6 +2462,61 @@
       "wit": [
         "wit/selfloop/"
       ]
+    },
+    {
+      "id": "shell-test-land-free-flaky",
+      "kind": "shell",
+      "paths": [
+        "scripts/test-land-free-flaky.mjs"
+      ],
+      "checks": [
+        "land-free-flaky"
+      ],
+      "note": "one factory-shell file: the land-free row of the land lane (docs/missions/land-free.md)"
+    },
+    {
+      "id": "shell-test-land-free-machine-review",
+      "kind": "shell",
+      "paths": [
+        "scripts/test-land-free-machine-review.mjs"
+      ],
+      "checks": [
+        "land-free-machine-review"
+      ],
+      "note": "one factory-shell file: the land-free row of the land lane (docs/missions/land-free.md)"
+    },
+    {
+      "id": "shell-test-land-free-owner-ended",
+      "kind": "shell",
+      "paths": [
+        "scripts/test-land-free-owner-ended.mjs"
+      ],
+      "checks": [
+        "land-free-owner-ended"
+      ],
+      "note": "one factory-shell file: the land-free row of the land lane (docs/missions/land-free.md)"
+    },
+    {
+      "id": "shell-test-land-free-parallel",
+      "kind": "shell",
+      "paths": [
+        "scripts/test-land-free-parallel.mjs"
+      ],
+      "checks": [
+        "land-free-parallel"
+      ],
+      "note": "one factory-shell file: the land-free row of the land lane (docs/missions/land-free.md)"
+    },
+    {
+      "id": "shell-test-land-free-requeue",
+      "kind": "shell",
+      "paths": [
+        "scripts/test-land-free-requeue.mjs"
+      ],
+      "checks": [
+        "land-free-requeue"
+      ],
+      "note": "one factory-shell file: the land-free row of the land lane (docs/missions/land-free.md)"
     },
     {
       "id": "skills",
@@ -16456,6 +16523,8 @@
         "fast-row-environment",
         "fence-card-pty",
         "jump-to-bottom-pty",
+        "land-free-machine-review",
+        "land-free-requeue",
         "links-plugin-pty",
         "lua-tree-manifest",
         "mcp-list-pty",
@@ -26812,6 +26881,9 @@
         "features-registry",
         "health-end-to-end",
         "instructions",
+        "land-free-flaky",
+        "land-free-owner-ended",
+        "land-free-requeue",
         "landing-baseline",
         "landing-queue",
         "landing-queue-delta",
@@ -26869,6 +26941,9 @@
         "fast-rows",
         "features-registry",
         "instructions",
+        "land-free-machine-review",
+        "land-free-parallel",
+        "land-free-requeue",
         "lane-owner",
         "lua-tree-manifest",
         "one-release-path",
@@ -28101,6 +28176,10 @@
         "fast-rows",
         "features-registry",
         "instructions",
+        "land-free-machine-review",
+        "land-free-owner-ended",
+        "land-free-parallel",
+        "land-free-requeue",
         "lane-owner",
         "lua-tree-manifest",
         "one-release-path",
@@ -28292,6 +28371,7 @@
         "fast-rows",
         "features-registry",
         "instructions",
+        "land-free-requeue",
         "landing-queue",
         "lane-owner",
         "lua-tree-manifest",
@@ -28387,6 +28467,7 @@
         "fast-rows",
         "features-registry",
         "instructions",
+        "land-free-machine-review",
         "landing-queue",
         "lane-owner",
         "lua-tree-manifest",
@@ -29202,6 +29283,9 @@
         "fast-rows",
         "features-registry",
         "instructions",
+        "land-free-owner-ended",
+        "land-free-parallel",
+        "land-free-requeue",
         "lane-owner",
         "lua-tree-manifest",
         "one-release-path",
