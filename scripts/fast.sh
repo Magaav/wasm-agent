@@ -1634,6 +1634,8 @@ if command -v node >/dev/null 2>&1; then
   check land-free-owner-ended node scripts/test-land-free-owner-ended.mjs
   # LAND-FREE (15/12): a rejection has a class; an environment one re-queues the same sha with backoff.
   check land-free-requeue node scripts/test-land-free-requeue.mjs
+  # LAND-FREE (15/12): a size-gated diff lands on an independent machine APPROVE; the lane-policy guard needs a person.
+  check land-free-machine-review node scripts/test-land-free-machine-review.mjs
   check queue-order node scripts/test-queue-order.mjs
   check queue-status node scripts/test-queue-status-says-state.mjs
   # THE DOOR IN THE FILE EVERY CALLER ALREADY KNOWS (hunk 4): submit queues and lands nothing, the policy

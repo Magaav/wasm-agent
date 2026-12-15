@@ -14,7 +14,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
-import {openRequests, lastState} from './queue/journal.mjs';
+import {openRequests, lastState, recordApproval, transition, verdict as writeVerdict} from './queue/journal.mjs';
+import {loadPolicy, policyHash, policyPath, evaluate} from './queue/policy.mjs';
 
 export const MAX_HOURS = 72;
 export const DEFAULT_HOURS = 24;
@@ -144,8 +145,79 @@ export function greenProof(records, sha) {
   return null;
 }
 
-/// The size gate: a diff this large waits for a person even with an owner and a green proof.
+/// The size gate: a diff this large waits for a REVIEW even with an owner and a green proof - an independent machine
+/// review satisfies it (land-free, below), a person is needed only for the lane-policy guard.
 export const REVIEW_LINES = 400;
+
+// THE MACHINE REVIEWER (land-free, Victor 15/12). Measured: #205 `needs_review ... 2053 changed lines > 400: a person
+// reads a diff this size`, and nobody but Victor could end it. Now every needs_review that is NOT the lane-policy guard
+// (policies/landing-policy.json `person`) is satisfied by an INDEPENDENT machine review: a read-only reviewer (the
+// second-reader pattern) reads the exact proven diff and records APPROVE / APPROVE_WITH_FIXES / REJECT with findings.
+// INDEPENDENT means, read from the node's ledger and never from the request: the reviewer is not the owner and not a
+// descendant of it, and the session RECORDING the verdict is the reviewer itself or the session that started it -
+// never the owner or one of its children (an author cannot type its own approval under another name).
+// APPROVE puts the request back in the queue with `review: machine <reviewer> APPROVE <sha12>` (and the approval row
+// for exactly this branch, sha and policy hash); anything else returns it to the owner as a `branch` rejection.
+export const REVIEW_VERDICTS = ['APPROVE', 'APPROVE_WITH_FIXES', 'REJECT'];
+
+function ledgerReader(home) {
+  const file = process.env.WASM_AGENT_DB || path.join(home, '.wasm-agent', 'memory.db');
+  if (!fs.existsSync(file)) return null;
+  try { return new DatabaseSync(file, {readOnly: true}); } catch { return null; }
+}
+/// The session and every ancestor above it, nearest first ([] when the ledger does not know it).
+export function lineageOf(db, id) {
+  const out = [];
+  let at = id;
+  for (let hops = 0; at && hops < 32; hops += 1) {
+    const row = db.prepare('SELECT id, parent_session_id FROM sessions WHERE id = ?').get(at);
+    if (!row) break;
+    out.push(row.id);
+    at = row.parent_session_id;
+  }
+  return out;
+}
+
+/// {ok, why, state}. `db` is the queue journal; `repo` the tree whose policy file decides.
+export function recordMachineReview(db, {home = os.homedir(), id, sha, reviewer, recorder, verdict: word, findings = '', repo, ledger = null}) {
+  const refuse = (why) => ({ok: false, why});
+  const n = Number(id);
+  const row = Number.isInteger(n) ? db.prepare('SELECT * FROM requests WHERE id = ?').get(n) : null;
+  if (!row) return refuse(`no request #${id}`);
+  if (lastState(db, n) !== 'needs_review') return refuse(`#${n} is ${lastState(db, n) || 'unknown'}, not waiting on review: nothing to record`);
+  if (!sha || sha !== row.sha) return refuse(`the review names ${String(sha || '(none)').slice(0, 12)}, the request is ${row.sha.slice(0, 12)}: a review is of the exact proven sha`);
+  if (!REVIEW_VERDICTS.includes(word)) return refuse(`--verdict is one of ${REVIEW_VERDICTS.join(', ')}`);
+  if (!String(findings || '').trim() && word !== 'APPROVE') return refuse('a verdict other than APPROVE carries its findings (--findings)');
+  const file = policyPath(repo);
+  if (!fs.existsSync(file)) return refuse(`no ${file}: nothing to review against`);
+  const policy = loadPolicy(file);
+  const answer = evaluate(policy, String(row.files || '').split(' ').filter(Boolean));
+  if (answer.needsPerson) {
+    return refuse(`the lane-policy guard needs a person, not a machine review: ${answer.person.map((p) => p.file).join(', ')} (policies/landing-policy.json person). A person approves: node scripts/queue.mjs approve ${row.branch} ${row.sha}`);
+  }
+  const owner = ownerOf(row.note);
+  const open = ledger || ledgerReader(home);
+  if (!open) return refuse('no node ledger to read the reviewer from: independence is the ledger\'s answer, never the caller\'s claim');
+  try {
+    const revLine = lineageOf(open, reviewer);
+    if (!revLine.length) return refuse(`reviewer ${reviewer || '(none)'} is not a session in the node ledger`);
+    if (owner && revLine.includes(owner)) return refuse(`reviewer ${reviewer} is ${reviewer === owner ? 'the owner' : 'a descendant of the owner ' + owner}: not independent`);
+    const recLine = lineageOf(open, recorder);
+    if (!recLine.length) return refuse(`the recording session ${recorder || '(unknown)'} is not a session in the node ledger`);
+    if (owner && recLine.includes(owner)) return refuse(`the recording session ${recorder} is ${recorder === owner ? 'the owner' : 'a descendant of the owner'}: an author does not record its own review`);
+    if (recorder !== reviewer && revLine[1] !== recorder) return refuse(`the recording session ${recorder} is neither the reviewer ${reviewer} nor the session that started it`);
+  } finally { if (!ledger) { try { open.close(); } catch {} } }
+  const mark = `review: machine ${reviewer} ${word} ${row.sha.slice(0, 12)}`;
+  const text = String(findings || '').slice(0, 2000);
+  if (word === 'APPROVE') {
+    recordApproval(db, {branch: row.branch, sha: row.sha, policyHash: policyHash(file), by: mark});
+    transition(db, n, 'queued', mark, text || null);
+  } else {
+    writeVerdict(db, n, {verdict: 'rejected', cause: 'review_changes', payload: {cause: 'review_changes', class: 'branch', kind: 'review', branch: row.branch, sha: row.sha.slice(0, 12), review: mark, detail: text}});
+  }
+  audit(home, {event: 'machine_review', id: n, branch: row.branch, sha: row.sha, reviewer, recorder, verdict: word});
+  return {ok: true, why: null, mark, state: word === 'APPROVE' ? 'queued' : 'rejected', owner};
+}
 
 /// IS THIS OWNER A TOP-LEVEL SESSION? {top_level, why}. The lane's authority is the ROLE (Victor 06/12: "fix it so
 /// it does not depend on me any more"), read from the node's own ledger: a session with no parent and no

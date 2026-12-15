@@ -107,6 +107,18 @@ request's verdict payload):
 `wa factory land <branch>` and `lane-owner.mjs request` print the `re-queued:` line. Neither class stops the lane
 except a red landing (a row the change turned red), which still writes STOPPED.
 
+**Who reviews.** A request that stops at `needs_review` - the size gate (more than 400 changed lines) or a reviewed path
+(the installer, a key, the keystore, the host boundary) - lands on an INDEPENDENT machine review: a read-only reviewer
+(the second-reader pattern) reads the exact proven diff and its verdict is recorded with
+`lane-owner.mjs review --id <n> --sha <sha> --verdict APPROVE|APPROVE_WITH_FIXES|REJECT --findings <text>`. Independence
+is read from the ledger: the reviewer is neither the owner nor its descendant, and the session recording it (read from
+the process lineage) is the reviewer or the session that started it - never the owner or its child. So the author's
+own subagent cannot review it; a coordinator's, or another top-level session's, can. APPROVE queues it again with
+`review: machine <session> APPROVE <sha12>`; APPROVE_WITH_FIXES and REJECT return it to the owner with the findings (a
+`branch` rejection). **The lane-policy guard still needs a person**: the lane's own rules, its admission code and the
+policy file are listed once, in `policies/landing-policy.json` `person`, and a machine review of a diff that touches
+one is refused by name (`queue.mjs approve` by the operator, as before). The lane does not start the reviewer itself.
+
 ## Batch ledger (first batch, 2026-09-29)
 
 | concern | branch tip | state | evidence carried |

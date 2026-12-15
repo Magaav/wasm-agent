@@ -134,6 +134,7 @@
       ],
       "checks": [
         "fast-row-environment",
+        "land-free-machine-review",
         "scripts/test-anthropic-api-key.lua",
         "scripts/test-bash-answer-size.lua",
         "scripts/test-bash-ended.lua",
@@ -2450,6 +2451,17 @@
       "wit": [
         "wit/selfloop/"
       ]
+    },
+    {
+      "id": "shell-test-land-free-machine-review",
+      "kind": "shell",
+      "paths": [
+        "scripts/test-land-free-machine-review.mjs"
+      ],
+      "checks": [
+        "land-free-machine-review"
+      ],
+      "note": "one factory-shell file: the land-free row of the land lane (docs/missions/land-free.md)"
     },
     {
       "id": "shell-test-land-free-owner-ended",
@@ -16489,6 +16501,7 @@
         "fast-row-environment",
         "fence-card-pty",
         "jump-to-bottom-pty",
+        "land-free-machine-review",
         "land-free-requeue",
         "links-plugin-pty",
         "lua-tree-manifest",
@@ -26905,6 +26918,7 @@
         "fast-rows",
         "features-registry",
         "instructions",
+        "land-free-machine-review",
         "land-free-parallel",
         "land-free-requeue",
         "lane-owner",
@@ -28139,6 +28153,7 @@
         "fast-rows",
         "features-registry",
         "instructions",
+        "land-free-machine-review",
         "land-free-owner-ended",
         "land-free-parallel",
         "land-free-requeue",
@@ -28429,6 +28444,7 @@
         "fast-rows",
         "features-registry",
         "instructions",
+        "land-free-machine-review",
         "landing-queue",
         "lane-owner",
         "lua-tree-manifest",

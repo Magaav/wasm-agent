@@ -181,6 +181,13 @@ function M.land(F, opts)
       if tostring(last.cause or ""):match("^re%-queued:") then facts[#facts + 1] = tostring(last.cause) end
       if state == "needs_review" then
         facts[#facts + 1] = "why: " .. tostring(last.evidence or "a reviewed path"):sub(1, 300)
+        -- WHO ENDS THE WAIT (land-free, Victor 15/12): an independent machine review, except for the lane-policy guard.
+        if tostring(last.evidence or ""):find("only a person", 1, true) then
+          facts[#facts + 1] = "the lane-policy guard: a PERSON approves this diff (policies/landing-policy.json person); a machine review is refused for it"
+        else
+          facts[#facts + 1] = "an independent machine review lands it: a reviewer that is not this session or its child reads the diff and records: node "
+            .. root .. "/scripts/lane-owner.mjs review --id " .. tostring(request.id) .. " --sha " .. sha .. " --verdict APPROVE --findings '<what it read>'"
+        end
         if not opts.approve then
           return answer(door, "waits for review", facts, again .. " --approve",
             "approve only a diff you have read: a top-level session's approval is a self-review and the audit line says so")
