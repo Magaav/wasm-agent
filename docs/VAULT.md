@@ -624,23 +624,43 @@ registry, which does not reach the guest until sync lands), then `wa vault fleet
 `wa vault fleet share <node> --to <master> --out <file>` and, on that master, `wa vault fleet import <file>`:
 `ssh/<node>` and its record are re-sealed in the receiver's own vault and `wa ssh <node>` works there. The
 bundle (`wa-fleet-share-v2`, mode 0600) is sealed with a **hybrid KEM** to the receiver: X25519 to its
-**mesh identity** (the ed25519 `public_key` the verified roster carries for it; ephemeral key per bundle)
+**mesh identity** (the ed25519 `public_key` the signed mesh roster carries for it; ephemeral key per bundle)
 AND ML-KEM-768 (FIPS 203, RustCrypto `ml-kem` 0.3.8) to its pinned ML-KEM key; the content key is
 `SHA-256(domain | X25519 secret | ML-KEM secret | epk | mesh key | ML-KEM key hash | ML-KEM ciphertext)`, so
 the bundle stays confidential if EITHER holds (XChaCha20-Poly1305, header as AAD). It is signed with the
-sender's `node.key`. **The ML-KEM key is pinned, not in the roster:** the receiver derives it from its own
-`node.key` seed (`SHA-512("wa-fleet-mlkem768-seed-v1" | seed)`, no second secret file) and exports it once,
-signed by its node key (`wa vault fleet pq-key --out <file>`); the sender runs `wa vault fleet pq-pin <file>`,
-which pins it only if the signer is the roster's key for a master (`pq_key_unverified`, `pq_key_tampered`).
-Publishing 1184 bytes per node through `wa nodes --json` would change the mesh hello/roster (wa-mesh, another
-owner) - the pin is the smaller honest step. No pin -> `peer_pq_key_unpinned` (never a classical fallback); a
-pin under a mesh key the roster no longer carries -> `peer_pq_key_stale`. A `wa-fleet-share-v1` (X25519-only)
-bundle is refused (`bundle_classical_v1`) unless `import --allow-classical-v1`, which accepts it with a
-`WARNING` line on stderr and audits `ok:classical-v1`; nothing writes v1 any more. Only that node's
-`node.key` opens it; the file, a guest or the relay carrying it see ciphertext. Both ends read roles and
-keys from `wa nodes --json` and fail closed: sender or receiver not a master -> `guest_not_vault_member`; no
-roster key -> `peer_key_unknown`; another node's bundle -> `bundle_not_for_this_node`; a sender key that
-is not the roster's -> `bundle_sender_unverified`; any changed byte -> `bundle_tampered`. `--revoke` makes a
+sender's `node.key`. Only that node's `node.key` opens it; the file, a guest or the relay carrying it see
+ciphertext. **Roles and keys for share, import, pq-key and pq-pin come from the signed mesh roster**
+(`mesh-roster.json`, verified against the fleet key the node's `policy.json` pins as `mesh.roster_key`,
+docs/MESH.md section 1; `WASM_AGENT_MESH_ROSTER`/`WA_GRANT_POLICY` as wa-mesh resolves them), never from
+`wa nodes --json` alone: that list is the rendezvous' unsigned `/nodes` answer, and nothing overlays the signed
+roster onto it, so a rendezvous could otherwise hand out its own key for a master and receive the bundle. The
+signed roster carries levels, not roles: a live node at level 0-1 is a master, 2 and below a guest (the levels
+MESH.md section 1 assigns). The rendezvous answer is cross-checked against it and every disagreement refuses:
+no pinned key or no roster installed -> `roster_unsigned`; a roster that does not verify ->
+`roster_unverified:<why>`/`roster_expired`; a peer whose rendezvous key or role differs from the signed one, or
+that the signed roster does not name or has revoked -> `roster_disagrees:<node> <why>`; this node absent,
+revoked, given another role, or holding a `node.key` the signed roster does not name ->
+`roster_disagrees:<this node> ...`. **The ML-KEM key is pinned, not in the roster:** the signed roster has no
+field for it (adding 1184 bytes per node would change the wa-mesh roster format, another owner). The receiver
+derives it from its own `node.key` seed (`SHA-512("wa-fleet-mlkem768-seed-v1" | seed)`, no second secret file)
+and exports it once, signed by its node key (`wa vault fleet pq-key --out <file>`; refused unless this node's
+`node.key` is the signed roster's key for a master); the sender runs `wa vault fleet pq-pin <file>`, which pins
+it only if the signer is the **signed** roster's key for a master the rendezvous does not contradict
+(`pq_key_unverified`, `pq_key_tampered`, `roster_unsigned`, `roster_disagrees`). A rendezvous therefore cannot
+substitute an ML-KEM key: it would need that master's `node.key` to sign one, and every share re-checks that the
+pin's node key is still the signed roster's key for the peer. The file carrying the pq-key is trusted for
+nothing but its signature. No pin -> `peer_pq_key_unpinned` (never a classical fallback); a pin under a mesh key
+the signed roster no longer carries -> `peer_pq_key_stale`. A `wa-fleet-share-v1` (X25519-only) bundle is
+refused (`bundle_classical_v1`) unless `import --allow-classical-v1`, which accepts it with a `WARNING` line on
+stderr and audits `ok:classical-v1`; nothing writes v1 any more. Both ends then fail closed: sender or receiver
+not a master -> `guest_not_vault_member`; no key -> `peer_key_unknown`; another node's bundle ->
+`bundle_not_for_this_node`; a sender key that is not the signed roster's -> `bundle_sender_unverified`; any
+changed byte -> `bundle_tampered`. The roster's revision is not compared with a previously seen one here
+(wa-mesh keeps that state), so a rolled-back but validly signed and unexpired roster is accepted by this check.
+`--out` (share and pq-key) is created new with mode 0600: an existing path or a symlink is refused
+(`bundle_exists`), and the registry records the holder (or drops it, for `--revoke`) and audits `ok` only after
+the file was written; a failed write audits `failed:<reason>`. An import never overwrites an `ssh/<node>` this
+vault holds without a fleet record (`fleet_entry_unregistered`). `--revoke` makes a
 signed revocation: the receiver deletes its synced copy and keeps a per-target tombstone, so replaying an
 older share answers `bundle_superseded`. Import is idempotent (`already held`), never replaces the
 receiver's own enrollment (`kept`), and every share, receive and refusal is an audit line (`fleet-share`,

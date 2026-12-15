@@ -7,20 +7,25 @@
 //!
 //! The envelope (`wa-fleet-share-v2`, a hybrid KEM):
 //!
-//! * **recipient, classical half** - the receiver's mesh identity: the ed25519 `public_key` the verified
-//!   roster (`wa nodes --json`, [`Roster`]) carries for it, mapped to X25519; a fresh ephemeral X25519
-//!   key per bundle.
-//! * **recipient, post-quantum half** - the receiver's ML-KEM-768 encapsulation key. The receiver derives
-//!   it from its own `node.key` seed (domain-separated SHA-512, so no second secret file), exports it once
-//!   signed by that node key (`fleet pq-key`), and the sender pins it (`fleet pq-pin`) only if the signer
-//!   is the roster's key for a master. A pin whose node key the roster no longer carries is stale.
+//! * **recipient, classical half** - the receiver's mesh identity: the ed25519 `public_key` the
+//!   fleet-key-signed mesh roster carries for it ([`Roster::read_signed`]; `wa nodes --json` is only
+//!   cross-checked, never trusted alone), mapped to X25519; a fresh ephemeral X25519 key per bundle.
+//! * **recipient, post-quantum half** - the receiver's ML-KEM-768 encapsulation key. It is NOT in the
+//!   signed roster (that would change the wa-mesh roster format, another owner): the receiver derives it
+//!   from its own `node.key` seed (domain-separated SHA-512, so no second secret file), exports it once
+//!   signed by that node key (`fleet pq-key`), and the sender pins it (`fleet pq-pin`) only if the
+//!   signer is the SIGNED roster's key for a master the rendezvous does not contradict. A share
+//!   re-checks that the pin's node key is still the signed roster's key for the peer (else
+//!   `peer_pq_key_stale`). A rendezvous cannot substitute it: a forged pq-key would need that master's
+//!   node.key to sign it.
 //! * **key** - `SHA-256(domain | x25519 secret | ML-KEM secret | transcript)`, the transcript being the
 //!   ephemeral key, the receiver's mesh key, the ML-KEM key's hash and the ML-KEM ciphertext: secure if
 //!   EITHER X25519 or ML-KEM-768 holds. XChaCha20-Poly1305, the header as AAD.
 //! * **sender** - the whole bundle is signed with the sender's `node.key` (ed25519: classical; the
-//!   inventory in docs/VAULT.md lists it). Fail closed: a missing roster key or pin, a guest on either end,
-//!   a bundle for another node, a bad signature or a failed open is a named refusal, and every refusal
-//!   after parsing is an audit line.
+//!   inventory in docs/VAULT.md lists it); the receiver checks the signature against the signed roster's
+//!   key for `from` and that `from` is a master there. Fail closed: a missing roster key or pin, a guest
+//!   on either end, a bundle for another node, a bad signature or a failed open is a named refusal, and
+//!   every refusal after parsing is an audit line.
 //! * **order** - `at` (ms). The receiver keeps a per-target tombstone: a share older than the latest
 //!   revoke is refused (`bundle_superseded`), a share it already holds is a no-op (`already held`).
 //!
@@ -267,10 +272,17 @@ fn random<const N: usize>() -> Result<[u8; N], String> {
     Ok(bytes)
 }
 
-/// The policy gate both ends share: this node is a master, the peer is a master with a roster key.
+/// The policy gate both ends share: the roster is the signed one, this node is a master, the peer is a
+/// master with a key, and the rendezvous does not contradict the signed roster about it.
 fn peer_master<'a>(roster: &'a Roster, peer: &str) -> Result<&'a str, String> {
+    if !roster.signed {
+        return Err("roster_unsigned:roles and keys must come from the fleet-key-signed mesh roster".to_string());
+    }
     if !roster.is_master() {
         return Err(format!("guest_not_vault_member:{}", roster.local_name));
+    }
+    if let Some(why) = roster.conflict(peer) {
+        return Err(format!("roster_disagrees:{peer} {why}"));
     }
     match roster.role(peer) {
         None => return Err(format!("node_unknown:{peer}")),
@@ -281,11 +293,16 @@ fn peer_master<'a>(roster: &'a Roster, peer: &str) -> Result<&'a str, String> {
 }
 
 /// `pq-key`: this master's ML-KEM-768 encapsulation key, signed by its node key, for a sender to pin.
+/// Its master role and its node key are the signed roster's (a sender's pin checks the same thing).
 pub fn pq_key(roster: &Roster, me: Result<NodeKey, String>, now_ms: i64) -> Result<PqKeyDoc, String> {
+    if !roster.signed {
+        return Err("roster_unsigned:roles and keys must come from the fleet-key-signed mesh roster".to_string());
+    }
     if !roster.is_master() {
         return Err(format!("guest_not_vault_member:{}", roster.local_name));
     }
     let me = me?;
+    me_in_roster(roster, &me)?;
     let mut doc = PqKeyDoc {
         kind: PQ_KEY_KIND.into(),
         node: roster.local_name.clone(),
@@ -353,7 +370,20 @@ fn verify_pin(roster: &Roster, doc: &PqKeyDoc) -> Result<String, String> {
     Ok(sha256_hex(&bytes))
 }
 
-/// `share <node> --to <peer> [--revoke]`: the bundle to write, and the lines to print (never a value).
+/// This node's `node.key` is the key the signed roster names for it.
+fn me_in_roster(roster: &Roster, me: &NodeKey) -> Result<(), String> {
+    match roster.key(&roster.local_name) {
+        Some(key) if key == hex::encode(&me.public) => Ok(()),
+        _ => Err(format!("roster_disagrees:{} key (this node.key is not the signed roster's key for it)", roster.local_name)),
+    }
+}
+
+/// `share <node> --to <peer> [--revoke]`: the bundle, and the lines to print (never a value).
+///
+/// `deliver` puts the bundle where it goes (the CLI writes `--out`). Only once it succeeded does the
+/// registry record the holder (or drop it, for `--revoke`) and the audit say `ok`; a failed delivery
+/// changes no record and is audited `failed:<reason>`.
+#[allow(clippy::too_many_arguments)]
 pub fn share(
     vault: &mut Vault,
     roster: &Roster,
@@ -363,6 +393,7 @@ pub fn share(
     revoke: bool,
     actor: &Actor,
     now_ms: i64,
+    deliver: &mut dyn FnMut(&Bundle) -> Result<(), String>,
 ) -> Result<(Bundle, Vec<String>), String> {
     fleet::valid_node(node)?;
     fleet::valid_node(peer)?;
@@ -373,6 +404,7 @@ pub fn share(
     // The key is read only once the policy allowed the share: a guest is refused by its role, not by a
     // missing file.
     let me = me?;
+    me_in_roster(roster, &me)?;
     let to_key = key32(peer_key_hex, &format!("peer_key_invalid:{peer}"))?;
     let mut registry = fleet::load(vault)?;
     let name = fleet::entry_name(node);
@@ -389,9 +421,6 @@ pub fn share(
     };
     let mut lines = Vec::new();
     if revoke {
-        if let Some(record) = registry.nodes.get_mut(node) {
-            record.held_by.retain(|holder| holder != peer);
-        }
         lines.push(format!("{name}: revocation for {peer} (signed by {}, at {now_ms})", roster.local_name));
     } else {
         let pin = registry.pq_keys.get(peer).cloned().ok_or_else(|| {
@@ -436,11 +465,6 @@ pub fn share(
             .encrypt(XNonce::from_slice(&nonce), Payload { msg: plain.as_slice(), aad: &bundle.aad() })
             .map_err(|_| "bundle_seal".to_string())?;
         bundle.ct = hex::encode(&sealed);
-        if let Some(record) = registry.nodes.get_mut(node) {
-            if !record.held_by.iter().any(|holder| holder == peer) {
-                record.held_by.push(peer.to_string());
-            }
-        }
         lines.push(format!(
             "{name}: sealed for {peer} (hybrid X25519 + ML-KEM-768: its mesh key {}.., its pinned ML-KEM key {}..; only {peer}'s node.key opens it), signed by {}",
             &bundle.to_key[..16],
@@ -449,9 +473,23 @@ pub fn share(
         ));
     }
     bundle.sig = hex::encode(&me.sign(&bundle.signed_bytes())?);
-    fleet::save(vault, &registry, actor)?;
     let op = if revoke { "fleet-share-revoke" } else { "fleet-share" };
-    vault.note(op, actor, &format!("{name}>{peer}"), 0, "ok")?;
+    let subject = format!("{name}>{peer}");
+    // Delivered first: a record or an audit line must never say a master holds what it was never sent.
+    if let Err(reason) = deliver(&bundle) {
+        let word = reason.split(':').next().unwrap_or("failed").to_string();
+        vault.note(op, actor, &subject, 0, &format!("failed:{word}"))?;
+        return Err(reason);
+    }
+    if let Some(record) = registry.nodes.get_mut(node) {
+        if revoke {
+            record.held_by.retain(|holder| holder != peer);
+        } else if !record.held_by.iter().any(|holder| holder == peer) {
+            record.held_by.push(peer.to_string());
+        }
+    }
+    fleet::save(vault, &registry, actor)?;
+    vault.note(op, actor, &subject, 0, "ok")?;
     Ok((bundle, lines))
 }
 
@@ -550,7 +588,11 @@ fn verify_and_apply(
     if bundle.to != roster.local_name || bundle.to_key != hex::encode(&me.public) {
         return Err(format!("bundle_not_for_this_node:{} (sealed for {})", roster.local_name, bundle.to));
     }
-    // From whom: a master of the verified roster, with the key the roster carries for it.
+    if roster.signed {
+        me_in_roster(roster, me)?;
+    }
+    // From whom: a master of the signed roster, with the key the signed roster carries for it (and no
+    // rendezvous claim against it).
     let from_key = match peer_master(roster, &bundle.from) {
         Ok(key) => key,
         Err(error) if error.starts_with("guest_not_vault_member") => return Err(format!("bundle_sender_not_master:{}", bundle.from)),
@@ -618,6 +660,14 @@ fn verify_and_apply(
         }
         _ => {}
     }
+    // An entry this vault holds with no fleet record is not a synced copy: it is somebody's own value,
+    // and an import must not overwrite it.
+    if !registry.nodes.contains_key(&target) && vault.get_meta(name).is_some() {
+        return Err(format!(
+            "fleet_entry_unregistered:{target} ({name} is in this vault with no fleet record; delete it first to take {}'s)",
+            bundle.from
+        ));
+    }
     let meta = vault.set(name, Kind::Secret, inner.value.as_bytes(), actor)?;
     let mut record = inner.record.clone();
     for holder in [bundle.from.clone(), roster.local_name.clone()] {
@@ -674,6 +724,11 @@ mod tests {
             local == "openclaw",
             hex::encode(&b.public)
         ))
+        .map(|mut roster| {
+            // What `Roster::read_signed` returns once the signed roster agreed (fleet.rs tests the overlay).
+            roster.signed = true;
+            roster
+        })
         .expect("roster")
     }
 
@@ -703,7 +758,7 @@ mod tests {
     }
 
     fn share_now(pair: &mut Pair, at: i64) -> Bundle {
-        share(&mut pair.sender, &pair.from, NodeKey::from_seed(pair.a), "testnode", "openclaw", false, &Actor::Kernel, at).unwrap().0
+        share(&mut pair.sender, &pair.from, NodeKey::from_seed(pair.a), "testnode", "openclaw", false, &Actor::Kernel, at, &mut |_| Ok(())).unwrap().0
     }
 
     fn import_now(pair: &mut Pair, bundle: &Bundle, allow_v1: bool) -> Result<Imported, String> {
@@ -726,6 +781,20 @@ mod tests {
         let wrong = epk.mul_clamped(*other.x25519_scalar());
         assert_eq!(sent, opened);
         assert_ne!(sent, wrong);
+    }
+
+    #[test]
+    fn only_a_signed_roster_without_a_conflict_names_a_recipient() {
+        let key = hex::encode(&NodeKey::from_seed([7u8; 32]).unwrap().public);
+        let mut roster = Roster::parse(&format!(
+            r#"{{"nodes":[{{"name":"avell","role":"master","local_node":true}},{{"name":"openclaw","role":"master","public_key":"{key}"}}]}}"#
+        ))
+        .unwrap();
+        assert!(peer_master(&roster, "openclaw").unwrap_err().starts_with("roster_unsigned"), "wa nodes --json alone");
+        roster.signed = true;
+        assert_eq!(peer_master(&roster, "openclaw"), Ok(key.as_str()));
+        roster.conflicts.insert("openclaw".into(), "key (rendezvous aa.., signed roster bb..)".into());
+        assert!(peer_master(&roster, "openclaw").unwrap_err().starts_with("roster_disagrees:openclaw key"));
     }
 
     #[test]
@@ -855,7 +924,54 @@ mod tests {
         let mut registry = fleet::load(&mut pair.sender).unwrap();
         registry.pq_keys.clear();
         fleet::save(&mut pair.sender, &registry, &Actor::Kernel).unwrap();
-        let unpinned = share(&mut pair.sender, &pair.from, NodeKey::from_seed(pair.a), "testnode", "openclaw", false, &Actor::Kernel, 5);
+        let unpinned = share(&mut pair.sender, &pair.from, NodeKey::from_seed(pair.a), "testnode", "openclaw", false, &Actor::Kernel, 5, &mut |_| Ok(()));
         assert!(unpinned.unwrap_err().starts_with("peer_pq_key_unpinned:openclaw"));
+    }
+
+    #[test]
+    fn the_ml_kem_key_is_pinned_and_exported_only_under_the_signed_roster() {
+        let mut pair = pair("signedpin");
+        let doc = serde_json::to_string(&pq_key(&pair.to, NodeKey::from_seed(pair.b), 2).unwrap()).unwrap();
+        // `wa nodes --json` alone (the rendezvous) names no key a pin may trust.
+        let mut unsigned = pair.from.clone();
+        unsigned.signed = false;
+        assert!(pq_pin(&mut pair.sender, &unsigned, &doc, &Actor::Kernel).unwrap_err().starts_with("roster_unsigned"));
+        let mut to_unsigned = pair.to.clone();
+        to_unsigned.signed = false;
+        assert!(pq_key(&to_unsigned, NodeKey::from_seed(pair.b), 2).unwrap_err().starts_with("roster_unsigned"));
+        // The rendezvous contradicts the signed roster about the peer: no pin, and no share.
+        let mut disputed = pair.from.clone();
+        disputed.conflicts.insert("openclaw".into(), "key (rendezvous aa.., signed roster bb..)".into());
+        assert!(pq_pin(&mut pair.sender, &disputed, &doc, &Actor::Kernel).unwrap_err().starts_with("roster_disagrees:openclaw key"));
+        let refused = share(&mut pair.sender, &disputed, NodeKey::from_seed(pair.a), "testnode", "openclaw", false, &Actor::Kernel, 3, &mut |_| Ok(()));
+        assert!(refused.unwrap_err().starts_with("roster_disagrees:openclaw key"));
+        // A node.key that is not the signed roster's key for this node exports nothing.
+        assert!(pq_key(&pair.to, NodeKey::from_seed([9u8; 32]), 2).unwrap_err().starts_with("roster_disagrees:openclaw key"));
+        // The signed roster now carries another mesh key for openclaw: the old pin is stale.
+        let mut rotated = pair.from.clone();
+        rotated.keys.insert("openclaw".into(), hex::encode(&NodeKey::from_seed([9u8; 32]).unwrap().public));
+        let stale = share(&mut pair.sender, &rotated, NodeKey::from_seed(pair.a), "testnode", "openclaw", false, &Actor::Kernel, 3, &mut |_| Ok(()));
+        assert!(stale.unwrap_err().starts_with("peer_pq_key_stale:openclaw"));
+    }
+
+    #[test]
+    fn a_v2_share_records_the_holder_only_after_delivery() {
+        let mut pair = pair("deliver");
+        let holders = |vault: &mut Vault| fleet::load(vault).unwrap().nodes.get("testnode").unwrap().held_by.clone();
+        let failed = share(&mut pair.sender, &pair.from, NodeKey::from_seed(pair.a), "testnode", "openclaw", false, &Actor::Kernel, 7, &mut |_| {
+            Err("bundle_exists:/tmp/x (an existing path is never overwritten)".to_string())
+        });
+        assert!(failed.unwrap_err().starts_with("bundle_exists"));
+        assert!(!holders(&mut pair.sender).iter().any(|holder| holder == "openclaw"), "undelivered is not held");
+        let mut delivered = None;
+        let (bundle, _) = share(&mut pair.sender, &pair.from, NodeKey::from_seed(pair.a), "testnode", "openclaw", false, &Actor::Kernel, 8, &mut |bundle| {
+            delivered = Some(bundle.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(delivered.as_ref().map(|b| b.kind.as_str()), Some(BUNDLE_KIND), "the v2 bundle is what is delivered");
+        assert_eq!(delivered.unwrap().sig, bundle.sig);
+        assert!(holders(&mut pair.sender).iter().any(|holder| holder == "openclaw"));
+        assert!(import_now(&mut pair, &bundle, false).is_ok());
     }
 }
