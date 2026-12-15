@@ -11,8 +11,8 @@ Status words: OPEN, DONE (landed, commit named), PARTIAL. "Done" means on main (
 
 | # | symptom | deterministic fix | proven by |
 |---|---|---|---|
-| 1 | `docs/missions/QUEUE.md` said `vault-one` "done" for 25 days; none of its commits were on main | `scripts/mission.sh status` (and a QUEUE check) reads each "done" row's commits and refuses "done" when they are not ancestors of `origin/main` | a row: a fixture queue with a done-but-unlanded mission fails |
-| 2 | superseded paths kept alive: `wa release cut` beside `wa factory release`, the dormant `onSubagentReturn` hook (retired 13/12, 397935a4a), old installers on peers | `scripts/check-lean-tree`: no retired verb is reachable except through `lua/core/retired.lua`; a script, job or test that nothing names is an orphan (extend `test-orphan-tests` from JS to sh/lua/jobs) | the orphan rows |
+| 1 | `docs/missions/QUEUE.md` said `vault-one` "done" for 25 days; none of its commits were on main | DONE (commit "factory-boring item 1: done means on main ..."): `scripts/mission.sh queue [file]` reads each row whose state starts with done/landed and refuses it unless its commits (or, naming none, its `change/<branch>`) are on `origin/main`; `mission.sh status` prints the refusals under the overview | `mission-queue-done` (`scripts/test-mission-queue-done.sh`: a fixture queue with done-but-unlanded rows fails; the real QUEUE.md is judged against HEAD) |
+| 2 | superseded paths kept alive: `wa release cut` beside `wa factory release`, the dormant `onSubagentReturn` hook (retired 13/12, 397935a4a), old installers on peers | DONE (commit "factory-boring item 2: lean-tree ledger ..."): `scripts/test-orphan-tests.mjs` now covers every script in `scripts/` (sh/lua/py/ps1/js), every Lua module and `jobs/*.json`, and refuses a name `lua/core/retired.lua` retires on a code line outside it; 8 dead scripts deleted, 2 live hints that named a retired spelling fixed. Old installers on peers are outside the tree (item 23) | `orphan-tests` (fast row) |
 
 ## B. The factory doors say what is true
 
@@ -78,7 +78,7 @@ Status words: OPEN, DONE (landed, commit named), PARTIAL. "Done" means on main (
 |---|---|---|---|
 | 36 | no SSH route to a peer whose node was down | DONE 551eebdb0 (`wa ssh`, PQ fleet recovery); DONE master-to-master sync: `wa vault fleet share <node> --to <master> --out <file>` + `fleet import` (sealed to the receiver's roster mesh key, signed, guests refused, revocation tombstones, audited; `fleet_sync.rs`). NEXT: carry bundles automatically over the mesh; enroll every node (operator) | `test-fleet-ssh.sh` (sync rows) |
 | 37 | the vault's root key was keyring-only; a reboot locked it (`sealed_blob_refused`, unexplained) | IN PROGRESS: durable slots (tpm2, passphrase, recovery code), `vault_locked_after_reboot` by name | the slot rows |
-| 38 | `nodes` listed peers as gone with no reason; the cause (DNS EAI_AGAIN) was only in the wa-serve journal | nodes shows the relay's last detach reason when peers are missing | row |
+| 38 | `nodes` listed peers as gone with no reason; the cause (DNS EAI_AGAIN) was only in the wa-serve journal | DONE (commit "factory-boring item 38: wa nodes and the nodes tool name the relay's last detach ..."): the relay client writes each attach/detach to `relay-link.json` beside the node key; `wa nodes` and the nodes tool answer `relay` {missing, state, since, reason, last detach} whenever a peer is offline, none is listed or the roster read failed | `scripts/test-nodes-relay-detach.lua` + `relay_client::tests::link_record_keeps_the_last_detach_across_an_attach` |
 
 ## H. Rules for the agent (until the code above makes them impossible)
 

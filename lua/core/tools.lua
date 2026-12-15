@@ -3201,7 +3201,8 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     -- turn's first model call needs.
     local ANSWER_S = 0.5
     local list = {}
-    for _, node in ipairs(nodeslib.list({ wait_s = ANSWER_S, keep_running = true })) do
+    local drawn = nodeslib.list({ wait_s = ANSWER_S, keep_running = true })
+    for _, node in ipairs(drawn) do
       local entry = {
         name = node.name, role = node.role, online = node.online,
         local_node = node.local_node, capabilities = node.capabilities,
@@ -3219,7 +3220,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       end
       list[#list + 1] = entry
     end
-    return { nodes = list,
+    return { nodes = list, relay = nodeslib.relay_note(drawn),
       note = "operator_of_peer: true = this node is pinned in the peer's accepted binding; false = the peer will refuse it (unknown_caller); unknown = no binding on record or the lookup failed. Registry view, cached 60 s. "
         .. "capabilities_age_s: how old the peer's capabilities answer is (capabilities_at is when it was produced); capabilities_reason probe_pending means a probe is running and had not answered when this list was drawn - ask again in a second and it is there." }
   elseif name == "remote" then
