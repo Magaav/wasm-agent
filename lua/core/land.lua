@@ -7863,8 +7863,18 @@ function M.status_text(journal)
     local step = (journal.steps or {})[name] or { state = "pending" }
     lines[#lines + 1] = string.format("  %-10s %-8s %s", name, tostring(step.state), tostring(step.detail or ""))
   end
+  -- A RUN NOBODY IS WRITING IS NOT RUNNING (factory-unjam, 15/12). Measured: `wa land status` showed
+  -- land-20261211T171820Z-91422463 as "in_progress, gate running" four days after its journal was last written, and a
+  -- reader took it for live work. A live run rewrites its journal at every step; one silent for STALE_AFTER is named.
+  local written = tonumber(journal.updated_at)
+  if tostring(journal.result) == "in_progress" and written and now() - written > M.STALE_AFTER then
+    lines[#lines + 1] = string.format("  stale: nothing has written this journal for %s (last %s): no landing is running it; "
+      .. "`wa land --resume` continues it, a new `wa land` starts its own run", M.duration_text(now() - written),
+      os.date("!%Y-%m-%dT%H:%MZ", written))
+  end
   return table.concat(lines, "\n")
 end
+M.STALE_AFTER = 6 * 3600
 
 function M.ready_mark(branch, sha, brief)
   if type(branch) ~= "string" or branch == "" or branch:find("%s") then

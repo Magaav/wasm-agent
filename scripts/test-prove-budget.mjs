@@ -86,17 +86,34 @@ ok('4 cores and 16 cores do not give the same slot count', small !== big, `${sma
 // SNAPSHOT of the paths its own `landing-paths` verb names when main moves; a snapshot missing an import cannot
 // start, and the waiter re-enqueues instead of granting (measured 11/12 with scripts/lib/prove-budget.mjs, and
 // 02/12 with proof-records.mjs). The list is read from the queue's own answer, never copied here.
-const queuePaths = spawnSync(process.execPath, [path.join(import.meta.dirname, 'landing-queue.mjs'), 'landing-paths'],
-  {encoding: 'utf8', cwd: path.join(import.meta.dirname, '..')});
+//
+// 15/12 (factory-unjam): this case caught proof-forgive.mjs on the land-free tip, but it was never run - no harness
+// line named this row, so a 45-minute proof found it instead. It is now `check prove-budget` in scripts/fast.sh,
+// and it judges the list the SNAPSHOT is made of (`landing-paths --code`: QUEUE_CODE + QUEUE_CODE_EXTRA), following
+// every local import of every file in it, not only the entry's own.
+const ROOT = path.join(import.meta.dirname, '..');
+const queuePaths = spawnSync(process.execPath, [path.join(import.meta.dirname, 'landing-queue.mjs'), 'landing-paths', '--code'],
+  {encoding: 'utf8', cwd: ROOT});
 const queueNamed = new Set(String(queuePaths.stdout || '').split('\n').map(l => l.trim()).filter(Boolean));
-const queueSource = fs.readFileSync(path.join(import.meta.dirname, 'landing-queue.mjs'), 'utf8');
-const localImports = [...queueSource.matchAll(/from '(\.[^']+)';/g)].map(m => m[1]);
-const missing = localImports
-  .map(spec => path.posix.normalize(path.posix.join('scripts', spec)))
-  .filter(resolved => !queueNamed.has(resolved));
-ok('every local import of the queue entry is one of its own paths (a re-exec snapshot can start)',
-  queueNamed.size > 0 && localImports.length > 0 && missing.length === 0,
-  missing.length ? 'not in landing-paths: ' + [...new Set(missing)].join(', ') : 'the queue named no paths');
+const missing = [];
+const seen = new Set();
+const pending = ['scripts/landing-queue.mjs'];
+while (pending.length) {
+  const file = pending.pop();
+  if (seen.has(file)) continue;
+  seen.add(file);
+  let source = '';
+  try { source = fs.readFileSync(path.join(ROOT, file), 'utf8'); } catch { missing.push(file + ' (unreadable)'); continue; }
+  source = source.replace(/^\s*\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
+  for (const m of source.matchAll(/(?:from\s+|import\(\s*)'(\.{1,2}\/[^']+\.m?js)'/g)) {
+    const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(file), m[1]));
+    if (!queueNamed.has(resolved)) missing.push(resolved + ' (imported by ' + file + ')');
+    else pending.push(resolved);
+  }
+}
+ok('every local import the queue entry reaches is in its re-exec snapshot (landing-paths --code)',
+  queueNamed.size > 0 && seen.size > 1 && missing.length === 0,
+  missing.length ? 'not in landing-paths --code: ' + [...new Set(missing)].join(', ') : 'the queue named no paths');
 
 console.log(failed ? `prove-budget FAILED (${failed} of ${checks})` : `prove-budget ok (${checks} checks)`);
 process.exit(failed ? 1 : 0);

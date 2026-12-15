@@ -227,7 +227,9 @@ if (stats || asJson) {
 }
 
 if (asJson) {
-  process.stdout.write(JSON.stringify({ok: refusals.length === 0, refusals, measurement}, null, 2) + '\n');
+  // `unassigned` is the whole list (the refusal's detail names 12): scripts/test-module-map-own.mjs charges a branch for
+  // the ones it adds and reports the rest.
+  process.stdout.write(JSON.stringify({ok: refusals.length === 0, refusals, unassigned, measurement}, null, 2) + '\n');
 } else if (refusals.length) {
   for (const r of refusals) process.stderr.write('check-module-map: ' + r.refusal + ': ' + r.detail + '\n');
   process.stderr.write('module-map refused (' + refusals.length + ' refusal(s), ' + files.length + ' paths, ' + modules.length + ' modules)\n');

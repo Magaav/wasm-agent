@@ -161,8 +161,10 @@ wa_fast_core_rows() {
 # selector (five-lanes step 1, 30/11) and stay for the same reason: a ship that dropped one would go green
 # saying less than a full run.
 wa_fast_core_checks() {
+  # module-map and module-map-check-names (factory-unjam 15/12): ANY new tracked file can break the partition, so
+  # they run in every proof - the map was red on main for 22 unmapped paths that only the nightly gate saw.
   printf '%s\n' prompt-docs instructions features-registry fast-binary scratch-home \
-    fast-result cli-help orphan-tests fast-pin
+    fast-result cli-help orphan-tests fast-pin module-map module-map-check-names import-shadow
 }
 
 # A NAME GOES HERE ONLY WHEN THE RUNNER HAS THE CHECK: scripts/test-fast-rows.sh fails, by name, on a ruled check
@@ -185,7 +187,7 @@ wa_fast_core_checks() {
 wa_fast_check_map() {
   cat <<'MAP'
 release-tree|factory/release-tree.sh factory/test-release-tree.sh|The release tree's precondition command and its own test: a change to either runs that test and nothing else, the factory's x.sh -> test-x.sh rule.
-landing-queue land-free-parallel land-free-owner-ended land-free-requeue land-free-machine-review land-free-flaky queue-journal queue-submit queue-policy queue-approval queue-resume queue-order queue-door queue-rework queue-pin sqlite-lease lander-fast-forwards-behind|@landing-paths|The landing door and the queue behind it: the journal a submit writes, the policy that decides, the approval bound to (branch, sha, policy), the resume and the order of a crashed run, the door every caller knows, the rework a rejection carries, the sha the queue pins, the lease a lander takes, and the canonical checkout that is carried forward instead of called diverged. THE PATHS ARE THE QUEUE'S OWN (@landing-paths, `scripts/landing-queue.mjs landing-paths`: QUEUE_CODE, QUEUE_CODE_EXTRA and every file TRAIN_ALONE covers), plus what those import and what they and these checks SPAWN - one owner, so a path the queue starts to own reaches these checks without an edit here, and a why line names no path (a listed path drifts, and a mention of one reads as a use of it)
+landing-queue prove-budget land-free-parallel land-free-owner-ended land-free-requeue land-free-machine-review land-free-flaky queue-journal queue-submit queue-policy queue-approval queue-resume queue-order queue-door queue-rework queue-pin sqlite-lease lander-fast-forwards-behind|@landing-paths|The landing door and the queue behind it: the journal a submit writes, the policy that decides, the approval bound to (branch, sha, policy), the resume and the order of a crashed run, the door every caller knows, the rework a rejection carries, the sha the queue pins, the lease a lander takes, and the canonical checkout that is carried forward instead of called diverged. THE PATHS ARE THE QUEUE'S OWN (@landing-paths, `scripts/landing-queue.mjs landing-paths`: QUEUE_CODE, QUEUE_CODE_EXTRA and every file TRAIN_ALONE covers), plus what those import and what they and these checks SPAWN - one owner, so a path the queue starts to own reaches these checks without an edit here, and a why line names no path (a listed path drifts, and a mention of one reads as a use of it)
 vault-mcp-route|vault/wa_vault.py|The vault's mcp entries: the door, the /mcp route and the admin delete all live in the vault's one file, and a change anywhere in it can move a token, so the row answers to the whole file (and to its own script)
 MAP
 }
