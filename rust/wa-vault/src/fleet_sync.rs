@@ -121,6 +121,11 @@ impl NodeKey {
         Ok(Self { seed, public })
     }
 
+    /// An ed25519 signature over `message` with this node's key (a proof record, crate::fleet_proof).
+    pub fn sign_bytes(&self, message: &[u8]) -> Result<Vec<u8>, String> {
+        self.sign(message)
+    }
+
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, String> {
         let pair = Ed25519KeyPair::from_seed_unchecked(self.seed.as_ref()).map_err(|_| "node_key_invalid".to_string())?;
         Ok(pair.sign(message).as_ref().to_vec())

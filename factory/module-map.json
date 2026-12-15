@@ -2554,6 +2554,28 @@
       "note": "one factory-shell file: the land-free-fleet row of the land lane (docs/missions/land-free-fleet.md)"
     },
     {
+      "id": "shell-test-land-free-fleet-remote",
+      "kind": "shell",
+      "paths": [
+        "scripts/test-land-free-fleet-remote.mjs"
+      ],
+      "checks": [
+        "land-free-fleet-remote"
+      ],
+      "note": "one factory-shell file: the land-free-fleet row of the land lane (docs/missions/land-free-fleet.md)"
+    },
+    {
+      "id": "pipeline-lib-remote-proof",
+      "kind": "shell",
+      "paths": [
+        "scripts/lib/remote-proof.mjs"
+      ],
+      "checks": [
+        "land-free-fleet-remote"
+      ],
+      "note": "the trusted half of the fleet lane: a peer proves and signs, the lane admits on the signed roster and lands by compare-and-swap (docs/missions/land-free-fleet.md item 3)"
+    },
+    {
       "id": "shell-test-land-free-fleet-cap",
       "kind": "shell",
       "paths": [
@@ -3853,7 +3875,9 @@
       "wit": [
         "wit/vault/"
       ],
-      "checks": []
+      "checks": [
+        "land-free-fleet-remote"
+      ]
     },
     {
       "id": "wa-watchdog",

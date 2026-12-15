@@ -348,6 +348,29 @@ fn fleet_command(options: &Flags) -> Result<(), String> {
             println!("{}", fleet_sync::import(&mut vault, &roster, me, &text, &operator_actor())?);
             Ok(())
         }
+        // A PROOF FROM ANOTHER NODE (land-free-fleet item 3): signed with this node.key, trusted only against the
+        // fleet-key-signed mesh roster (crate::fleet_proof). Neither opens the vault.
+        "sign-proof" => {
+            let from = options.flag("--from").ok_or_else(|| "flag_required:--from".to_string())?;
+            let record = std::fs::read_to_string(&from).map_err(|error| format!("proof_record_unreadable:{}", error.kind()))?;
+            let roster = fleet::Roster::read_signed()?;
+            let me = fleet_sync::NodeKey::load()?;
+            let proof = crate::fleet_proof::sign(&roster, &me, record.trim_end())?;
+            let text = serde_json::to_string(&proof).map_err(|_| "proof_encode".to_string())?;
+            match options.flag("--out") {
+                Some(out) => write_private(Path::new(&out), text.as_bytes())?,
+                None => println!("{text}"),
+            }
+            Ok(())
+        }
+        "verify-proof" => {
+            let path = arg(1)?;
+            let text = std::fs::read_to_string(&path).map_err(|error| format!("proof_unreadable:{}", error.kind()))?;
+            let roster = fleet::Roster::read_signed()?;
+            let record = crate::fleet_proof::verify(&roster, &text)?;
+            println!("{record}");
+            Ok(())
+        }
         "authorize" => {
             let line = options.flag("--line").ok_or_else(|| "flag_required:--line".to_string())?;
             let file = match options.flag("--file") {
@@ -442,6 +465,13 @@ usage: wa vault fleet <command>
                      with this node.key, re-seal in this vault - or apply the revocation.
                      Idempotent; refusals by name (bundle_tampered, bundle_not_for_this_node,
                      bundle_sender_unverified, bundle_superseded); every one is audited
+  sign-proof --from <record.json> [--out <file>]
+                     sign a proof record with this node.key (wa-proof-v1); refused unless this
+                     node.key is the signed mesh roster's key for this node
+  verify-proof <file>
+                     print the record of a remote proof, or refuse by name: the signer must be a
+                     master in the fleet-key-signed mesh roster and the signature its key's
+                     (proof_bad_signature, proof_key_mismatch, proof_node_not_master, ...)
   authorize --line '<public line>' [--file <authorized_keys>]
                      on the target: append one marked line once (default ~/.ssh/authorized_keys)";
 
