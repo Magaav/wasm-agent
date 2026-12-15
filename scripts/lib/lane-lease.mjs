@@ -362,6 +362,12 @@ export function rejectionStopsTheLane(payload = {}) {
   if (['own_rows_red', 'rows_red'].includes(String(payload.cause || ''))) {
     return {stop: false, lane_bug: null, why: 'the branch\'s own rows were red before any push: main is untouched; its owner fixes it and asks again'};
   }
+  // THE DEPLOY GATE IS BEFORE THE PUSH (15/12, #230): it judges the pinned candidate - lockfiles, components, the
+  // two compiled-input classifiers - and a refusal there merged nothing onto main. #230's classifiers disagreed
+  // about a new crate; that is the branch's to fix, and the lane stopped for it with three requests waiting.
+  if (/deploy gate REFUSED/.test(text)) {
+    return {stop: false, lane_bug: null, why: 'the deploy gate refused the candidate before any push: main is untouched; its owner fixes it and asks again'};
+  }
   return {stop: true, lane_bug: null, why: null};
 }
 

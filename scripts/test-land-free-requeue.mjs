@@ -44,6 +44,14 @@ for (const p of [{cause: 'conflict', detail: 'CONFLICT (content): Merge conflict
   eq(rejectionClass(p).klass, 'branch', `${p.cause}: ${p.detail.slice(0, 40)} is branch`);
 }
 
+// THE DEPLOY GATE REFUSES BEFORE THE PUSH (15/12, #230): no stop, and still the branch's (closed for its owner).
+{
+  const gate = {cause: 'policy_refused', detail: 'landing-queue: #620 deploy gate REFUSED: compiled-inputs - the deploy\'s classifier and the queue\'s disagree about 16 path(s)'};
+  eq(rejectionStopsTheLane(gate).stop, false, 'a deploy-gate refusal (before any push) does not stop the lane');
+  eq(rejectionClass(gate).klass, 'branch', 'and it is the branch\'s to fix');
+  eq(rejectionStopsTheLane({cause: 'policy_refused', detail: 'pushed main a..b; then the readback disagreed'}).stop, true, 'a refusal with no named pre-push cause still stops');
+}
+
 // ---- the runner re-queues an environment failure, with backoff -------------------------------------------------------
 const root = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'wa-land-free-requeue-'));
 process.on('exit', () => { try { fs.rmSync(root, {recursive: true, force: true}); } catch { /* best effort */ } });

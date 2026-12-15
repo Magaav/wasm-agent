@@ -3058,6 +3058,7 @@
         "tui-chrome-pty",
         "undo-pty",
         "undo-remote-pty",
+        "vault-proxy",
         "wheel-lines-pty"
       ]
     },
@@ -59204,6 +59205,7 @@
         "scratch-home",
         "ship-check",
         "status-watcher-line",
+        "vault-proxy",
         "wave-ship-mutation",
         "whatsapp-go-retired"
       ],

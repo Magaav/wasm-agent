@@ -2195,6 +2195,9 @@ check status-resets env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-
   # echo; a failed store write leaves the old token serving; the token is in no answer, log or vault.json.
   # No binary, no node; ~1.5 s.
   check vault-mcp-route python3 scripts/test-vault-mcp-route.py
+  # THE VAULT ITSELF (15/12): scripts/test-vault.py ran only in the full gate, so a vault change was proven by
+  # nothing a proof runs - the 8 MiB refusal that left session 3378fedb retrying 36 times shipped that way. ~5 s.
+  check vault-proxy python3 scripts/test-vault.py
   # THE RUN BLOCK AS THE OPERATOR READS IT (change/tui-run-block): the script streams while the
   # fixture sends the code argument in paced deltas, the output is shown once (one compact result
   # row that a click opens and folds, one row per call), and the scrollbar is one bar while a call
