@@ -33,6 +33,9 @@ local json = dofile("lua/vendor/json.lua")
 local platform = dofile("lua/core/platform.lua")
 local paths = dofile("lua/core/paths.lua")
 local release = dofile("lua/core/release.lua")
+-- Loaded at module load, never lazily: a row that swaps host for a stub after loading this module would
+-- otherwise resolve the dofile through the stub (lua_root_unreadable, factory-boring item 25).
+local exec_stdout = dofile("lua/core/exec_stdout.lua")
 -- The pins store (lua/core/pins.lua): the one record of "this node was put here on purpose".
 local pins = dofile("lua/core/pins.lua")
 local hooks = dofile("lua/core/hooks.lua")
@@ -109,7 +112,7 @@ end
 local function watcher_probe(binary)
   local result = shell(quote(binary) .. " preflight")
   if not result or result.code ~= 0 then return nil, result and trim(result.stderr or result.stdout) or "preflight unavailable" end
-  local ok, probe = pcall(json.decode, dofile("lua/core/exec_stdout.lua").full(result) or "")
+  local ok, probe = pcall(json.decode, exec_stdout.full(result) or "")
   if not ok or type(probe) ~= "table" or probe.schema ~= 1 or probe.ownership ~= "watcher_lifetime_lock" or
      not probe.capabilities or not probe.capabilities.health_free or not probe.capabilities.atomic_deploy_dedupe then
     return nil, "sentinel lacks verified health-free preflight and atomic deploy admission"
@@ -1531,7 +1534,7 @@ function M.reservation_released(prior,retirement)
   if type(prior)~='table' then return false end
   if prior.phase=='verified' then return true end
   if prior.phase~='aborted_preinstall' or type(retirement)~='table' or retirement.code~=0 then return false end
-  local ok,value=pcall(json.decode,dofile('lua/core/exec_stdout.lua').full(retirement) or '')
+  local ok,value=pcall(json.decode,exec_stdout.full(retirement) or '')
   return ok and type(value)=='table' and value.released==true and value.id==prior.id and value.phase=='aborted_preinstall'
 end
 function M.request_bound(scope)

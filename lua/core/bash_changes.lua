@@ -18,6 +18,9 @@
 -- work tree, or the command could not be observed, nothing is claimed at all - unknown is not
 -- nothing changed.
 local json = dofile("lua/vendor/json.lua")
+-- Loaded at module load, never lazily: a row that swaps host for a stub after loading this module would
+-- otherwise resolve the dofile through the stub (lua_root_unreadable, factory-boring item 25).
+local exec_stdout = dofile("lua/core/exec_stdout.lua")
 
 local M = {}
 
@@ -34,7 +37,7 @@ local function exec(command, cwd)
   -- A clipped view (~24 KiB, head and tail) is not the text: `git show :<file>` of a large source file came back
   -- cut in the middle. The whole stream is at `stdout_path`; when it cannot be read the answer is "unavailable"
   -- (nil), never a truncated text mistaken for the file.
-  return (dofile("lua/core/exec_stdout.lua").full(decoded))
+  return (exec_stdout.full(decoded))
 end
 
 -- The repository root a command's directory belongs to, or nil when it is not in a work tree.
