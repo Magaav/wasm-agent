@@ -613,6 +613,49 @@ fn process_cwds() -> Vec<(u32, PathBuf)> {
     Vec::new()
 }
 
+/// Every path a live process holds on this machine: its working directory and each file it has open
+/// (`/proc/<pid>/cwd` and `/proc/<pid>/fd/*`, Linux). This process is not counted. Other platforms: none.
+#[cfg(target_os = "linux")]
+pub fn held_paths() -> Vec<(u32, PathBuf)> {
+    let me = std::process::id();
+    let mut held = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+            if pid == me {
+                continue;
+            }
+            if let Ok(cwd) = std::fs::read_link(entry.path().join("cwd")) {
+                held.push((pid, cwd));
+            }
+            if let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) {
+                for fd in fds.flatten() {
+                    if let Ok(target) = std::fs::read_link(fd.path()) {
+                        if target.is_absolute() {
+                            held.push((pid, target));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    held
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn held_paths() -> Vec<(u32, PathBuf)> {
+    Vec::new()
+}
+
+/// A BUILD DIR ANOTHER PROCESS HOLDS IS NEVER DELETED (factory-boring item 24, 13/12): an install's build dir
+/// vanished mid-build. `Some(reason)` names the process and the path it holds under `dir`.
+pub fn held_by(dir: &Path, held: &[(u32, PathBuf)]) -> Option<String> {
+    let tree = canon(dir);
+    held.iter()
+        .find(|(_, path)| path.starts_with(dir) || path.starts_with(&tree))
+        .map(|(pid, path)| format!("held: process {pid} holds {}", path.display()))
+}
+
 /// Why this tree must stay because someone is working in it, or `None` when nobody provably is.
 pub fn in_use(path: &Path, live: &Liveness) -> Option<String> {
     if let Some(why) = &live.unreadable {
@@ -729,7 +772,7 @@ pub fn plan_with_cap(root: &Path, days: u64, now: u64, cap: u64) -> Result<Vec<G
     // ---- the build root: one root, one child per tree, and a hard cap ------------------------------
     // The cap is a rule about SPACE, not about age, so it is judged here - where the plan is made -
     // and not inside the deletion loop: `--dry-run` must show the same victims the real run takes.
-    groups.push(build_group(root, days, now, cap, &pins));
+    groups.push(build_group(root, days, now, cap, &pins, &held_paths()));
 
     // ---- retention groups: older than N days, and settled -----------------------------------------
     // `build` is judged above: its children are cargo target dirs, not things with an age.
@@ -934,7 +977,7 @@ pub fn build_cap_bytes() -> u64 {
 ///   3. past the **cap**, the oldest build output goes first until the space fits. The tree being
 ///      built right now is not special here: the plan is about space, and a build that needs room it
 ///      does not have has to wait for the sweep `scripts/lib/build-target.sh` runs before it starts.
-fn build_group(root: &Path, days: u64, now: u64, cap: u64, pins: &[PathBuf]) -> Group {
+fn build_group(root: &Path, days: u64, now: u64, cap: u64, pins: &[PathBuf], held: &[(u32, PathBuf)]) -> Group {
     let build_root = root.join("build");
     let target_root = build_root.join("target");
     let mut entries = Vec::new();
@@ -950,6 +993,7 @@ fn build_group(root: &Path, days: u64, now: u64, cap: u64, pins: &[PathBuf]) -> 
             let (delete, reason) = match guard_inside(root, &path) {
                 Err(reason) => (false, reason),
                 Ok(_) if pinned(root, &path, pins).is_some() => (false, pinned(root, &path, pins).unwrap_or_default()),
+                Ok(_) if held_by(&path, held).is_some() => (false, held_by(&path, held).unwrap_or_default()),
                 Ok(_) => (true, "an island from the layout this replaced: the node has one build root (build/target) now, and old space goes before a build uses new".to_string()),
             };
             entries.push(Entry { path, bytes, files, delete, reason });
@@ -965,7 +1009,7 @@ fn build_group(root: &Path, days: u64, now: u64, cap: u64, pins: &[PathBuf]) -> 
             let (bytes, files) = measure(&path);
             let (delete, reason) = match guard_inside(root, &path) {
                 Err(reason) => (false, reason),
-                Ok(_) => match pinned(root, &path, pins) {
+                Ok(_) => match pinned(root, &path, pins).or_else(|| held_by(&path, held)) {
                     // les-65edca07c804: a pin the plan did not read is not a pin.
                     Some(reason) => (false, reason),
                     None => island_verdict(&path, days, now),
@@ -993,6 +1037,10 @@ fn build_group(root: &Path, days: u64, now: u64, cap: u64, pins: &[PathBuf]) -> 
             // A pin outranks the cap: the space it holds is the operator's choice, and it is named in
             // the plan as kept, never silently evicted to fit.
             if !entry.delete && pinned(root, &entry.path, pins).is_some() {
+                continue;
+            }
+            // A held build dir outranks the cap too: deleting it is the mid-build vanish of item 24.
+            if !entry.delete && held_by(&entry.path, held).is_some() {
                 continue;
             }
             if entry.delete {

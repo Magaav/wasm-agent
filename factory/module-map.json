@@ -62927,6 +62927,17 @@
       "paths": [
         "scripts/test-second-opinion.sh"
       ]
+    },
+    {
+      "id": "row-path-guard-node-state",
+      "kind": "test",
+      "paths": [
+        "scripts/test-path-guard-node-state.lua"
+      ],
+      "checks": [
+        "scripts/test-path-guard-node-state.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
     }
   ]
 }

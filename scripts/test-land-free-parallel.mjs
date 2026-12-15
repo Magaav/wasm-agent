@@ -159,4 +159,16 @@ ok(/cmd === 'hold'/.test(door) && /cmd === 'release-hold'/.test(door), 'the door
 const leaseSrc = fs.readFileSync(path.join(HERE, 'lib', 'lane-lease.mjs'), 'utf8');
 ok(!/the lane is leased to \$\{/.test(leaseSrc), 'the lease-as-precondition refusal is deleted (law 21)');
 
+// ---- status runs (15/12: a local `held` shadowed the imported held() and status crashed on main 050dbd6f3) --------
+{
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), 'lane-owner-status-'));
+  let out = '', rc = 0;
+  try { out = execFileSync(process.execPath, [path.join(HERE, 'lane-owner.mjs'), 'status', '--json'], {env: {...process.env, HOME: h, WASM_AGENT_HOME: path.join(h, '.wasm-agent')}, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']}); }
+  catch (e) { rc = e.status ?? 1; out = String(e.stderr || e.message); }
+  eq(rc, 0, `lane-owner status answers (${out.slice(0, 160)})`);
+  let j = null; try { j = JSON.parse(out); } catch { /* reported below */ }
+  ok(j && 'held' in j && 'lease' in j, 'and its --json names the lease and the hold');
+  fs.rmSync(h, {recursive: true, force: true});
+}
+
 console.log(`land-free-parallel: ${checks} checks ok`);

@@ -56,10 +56,7 @@ check(done.code == 0, 'wall two deletes the own scratch: ' .. json.encode(done):
 check(sh("test -e '" .. own .. "/scratch' && echo yes || echo no").stdout:find('no', 1, true), 'and it is gone')
 local git = wrapped('X=.git; rm -rf "' .. own .. '/$X"')
 check(git.code ~= 0 and tostring(git.stderr):find('path_guard', 1, true), 'wall two refuses .git: ' .. json.encode(git):sub(1, 300))
--- NOT pinned here, and reported (14/12): wall two's node-state subtree arm is quoted whole (`'<state>/*'`), so
--- its `*` is a literal and a COMPUTED path under the node state is not refused by wall two on the base either
--- (measured: `X=sessions; rm -rf "<state>/$X"` exits 0 with the base path_guard). Fixing that needs the
--- `<state>/tmp/` scratch exception in wall two too and changes what every command may delete - a separate item.
+-- Computed paths under the node state (wall two's subtree arm) are pinned by scripts/test-path-guard-node-state.lua.
 check(rawget(host, '__path_guard_own') == nil, 'the session\'s worktree is not left set after the call')
 
 -- 4. Through the bash tool: a session whose ALLOCATED worktree is `own` (the session record, as session_worktree

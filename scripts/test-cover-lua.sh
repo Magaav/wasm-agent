@@ -192,6 +192,7 @@ cover_release() { # <dir> <cover commit> [extra manifest lines...] -> the direct
   # that carries only the suffixed files answers term_program_missing before the cover rule below is read.
   cp -f "$dir/wa-term-$TRIPLE-$short" "$dir/wa-term"
   cp -f "$dir/wa-operations-supervisor-$TRIPLE-$short" "$dir/wa-operations-supervisor"
+  cp -f "$dir/wa-sentinel-$TRIPLE-$short" "$dir/wa-sentinel"   # item 23b: every member beside the candidate
   {
     printf 'schema=wasm-agent-node-binaries/1\n'
     printf 'source_commit=%s\n' "$commit"

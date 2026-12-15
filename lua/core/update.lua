@@ -1223,8 +1223,22 @@ function M.check(options)
   return answer
 end
 
+-- THE PHASE LINES (factory-boring item 18, 13/12). `wa update --detach` printed nothing for a 14-19 min pre-update
+-- backup; wrapped in `timeout` it died and had queued nothing, and nothing said which phase it was in. Every phase
+-- of the slow path says one line through `options.progress(line)` as it starts: the backup, one line per store
+-- ("backup: store N of M (<file>)"), the ask, and "queued request <id>". No callback, no lines (a window, a peer).
+function M.backup_module() return dofile("lua/core/backup.lua") end
+
+-- <request path> -> its id: the file name without `.json`, the key of done/<id>.json and failed/<id>.json.
+function M.request_id(path)
+  return (tostring(path or ""):gsub("^.*[/\\]", ""):gsub("%.json$", ""))
+end
+
 function M.run(options)
   options = options or {}
+  local function say(line)
+    if type(options.progress) == "function" then pcall(options.progress, line) end
+  end
   -- A CHILD SHELL DOES NOT INSTALL. A worker session merges and reports; only a coordinator request
   -- installs (measured 24/11: a child that ran `wa update` replaced the node).
   --
@@ -1351,7 +1365,12 @@ function M.run(options)
   -- take a checked snapshot of every store first, or do not deploy. (MEMORY.md used to ask the
   -- operator to remember this.)
   if not options.skip_backup then
-    local backed, snapshot = pcall(function() return dofile("lua/core/backup.lua").run("pre-update") end)
+    say("backup: taking the pre-update backup of this node's stores")
+    local backed, snapshot = pcall(function()
+      return M.backup_module().run("pre-update", { progress = function(index, total, source)
+        say(string.format("backup: store %d of %d (%s)", index, total, (tostring(source):gsub("^.*[/\\]", ""))))
+      end })
+    end)
     if not backed then
       verdict.ok, verdict.queued, verdict.status = false, nil, "backup_failed"
       verdict.error = "backup_failed"
@@ -1361,6 +1380,7 @@ function M.run(options)
       return verdict
     end
     verdict.backup = snapshot.dir
+    say("backup: done, " .. #(snapshot.stores or {}) .. " store(s) in " .. tostring(snapshot.dir))
     -- A store the backup stepped over is named in the verdict, never hidden and never a refusal: the
     -- code graph is derived (rebuilt from the tree), so a graph store that could not be copied - because
     -- an index held its lock, or because it is damaged - must not block a deploy (`lua/core/backup.lua`).
@@ -1415,6 +1435,7 @@ function M.run(options)
   -- whether or not the sentinel says so on stdout (measured on `work`, 11/11: exit 0, no line, and the
   -- refusal that followed could not say why).
   local box_before = M.request_box(facts)
+  say("asking the sentinel to queue the deploy")
   local result = shell(command)
   if not result then
     verdict.ok, verdict.queued, verdict.status = false, nil, "sentinel_unreachable"
@@ -1492,6 +1513,7 @@ function M.run(options)
     return verdict
   end
   verdict.sentinel = trim(first_line(output))
+  say("queued request " .. M.request_id(verdict.request))
   -- The stop file was checked before the request was written, so this is the race it cannot close: a
   -- stop that appeared in between. The request is on disk and will be performed by whoever starts the
   -- watcher next - say so rather than let it look like a deploy in flight.

@@ -2454,6 +2454,16 @@ check turn-note-shapes env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/te
 # then rewrote (release_signature_invalid ... signature_stale). It is wired here, and green, so the next drift is a
 # red row instead of a surprise at a release.
 check release-sign env WASM_AGENT_LUA_ROOT="$PWD" WA_FAST_BIN="$bin" WA_SCRIPT="$PWD/scripts/test-release-sign.lua" "$bin" --db "$work/release-sign.db"
+# factory-boring 22: the cut warns when the installed wa is older than main's lua/core it would run.
+mkdir -p "$work/release-runner-home"
+check release-runner-stale env HOME="$work/release-runner-home" WASM_AGENT_HOME="$work/release-runner-home/node" WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-release-runner-stale.lua" "$bin" --db "$work/release-runner-stale.db"
+# factory-boring 24: deploy never removes a tree another process holds.
+check held-dir bash scripts/test-held-dir.sh
+# factory-boring 23b: upgrade.sh refuses a release candidate whose manifest member is not beside it.
+check upgrade-manifest-members bash scripts/test-upgrade-manifest-members.sh
+# factory-boring 20: after a restart, a paused child nothing watches is resumed, or settled "resume lost" by name.
+mkdir -p "$work/paused-child-home"
+check paused-child-restart env -u WASM_AGENT_PROVENANCE HOME="$work/paused-child-home" WASM_AGENT_HOME="$work/paused-child-home/node" WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-paused-child-restart.lua" "$bin" --db "$work/paused-child-restart.db"
 # A SESSION OWNS ITS SELECTION (06/12): /provider or /model in one session moved every session on the node,
 # because the selection was one row per node. This fixture ran only in the full gate (its Lua half is in
 # fast-path.exclude: it needs real separate processes), so a landing could bring the shared row back unseen.

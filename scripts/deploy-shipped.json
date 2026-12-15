@@ -43,6 +43,7 @@
     "scripts/lib/deploy-lock.sh",
     "scripts/lib/deploy-signal.sh",
     "scripts/lib/deploy-target.sh",
+    "scripts/lib/held-dir.sh",
     "scripts/lib/download-asset.sh",
     "scripts/lib/git-env.sh",
     "scripts/lib/glibc-floor.sh",
