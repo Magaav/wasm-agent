@@ -7115,6 +7115,18 @@ function M.health_record_confirmed(record)
   return rows
 end
 
+-- <record, commit> -> "green" | "red" | "not judged", or nil when the record is about another commit (or there is
+-- none). THE ONE ANSWER TO "WHAT DID HEALTH SAY ABOUT THIS COMMIT" (factory-boring item 4, law 17; measured 14/12:
+-- `wa factory status` said "last green 0557bf149" from health.log while main-health.json said red and the release
+-- door refused). `wa factory status`, `wa factory next` and `wa factory release` all ask this function about the
+-- record M.health_record reads, so the three can never disagree.
+function M.health_judgement(record, commit)
+  if type(record) ~= "table" or not M.health_record_names(record, commit) then return nil end
+  if M.health_record_green(record) then return "green" end
+  if tostring(record.verdict or "") == "not judged" then return "not judged" end
+  return "red"
+end
+
 -- <commit, record|nil> -> a VERDICT LINE in the shape <git dir>/wa-factory/health.log uses, so every reader that
 -- already parses a verdict (M.health_verdict / M.health_is_green, and the words a refusal quotes) reads the record
 -- without learning a second shape.

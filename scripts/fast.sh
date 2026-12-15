@@ -1716,6 +1716,9 @@ check live-home-guard-test bash scripts/test-live-home-guard.sh
 # a second release path, so its row stays. The release-lane row is gone with the lane itself.
 check release-tree bash factory/test-release-tree.sh
 check factory-health bash scripts/test-factory-health.sh
+# The record equals the last logged verdict (factory-boring item 5): a flaky-only tip turns the record green in
+# the step health.log says green; a broken tip stays red; a verdict about another commit is refused.
+check health-record-final bash scripts/test-health-record-final.sh
 check health-end-to-end bash scripts/test-health-end-to-end.sh
 # ONE RECORD, ONE WRITER, AND A VERDICT THAT CANNOT BE SILENT (mission health-verdict-has-one-owner, 02/12):
 # the run beside a landing writes the shared main-health.json; a confirmation whose alone run selected 0 rows is
