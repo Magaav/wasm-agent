@@ -28651,7 +28651,8 @@
         "status-watcher-line",
         "update-two-truths",
         "wave-ship-mutation",
-        "whatsapp-go-retired"
+        "whatsapp-go-retired",
+        "recorded-listing"
       ],
       "note": "one factory-pipeline file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
     },
@@ -63153,6 +63154,17 @@
       "paths": [
         "scripts/test-second-opinion.sh"
       ]
+    },
+    {
+      "id": "row-recorded-listing-sh",
+      "kind": "test",
+      "paths": [
+        "scripts/test-recorded-listing.sh"
+      ],
+      "checks": [
+        "recorded-listing"
+      ],
+      "note": "run by the fast.sh check recorded-listing: changing it re-runs only that check"
     }
   ]
 }

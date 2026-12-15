@@ -2380,6 +2380,9 @@ check fast-stop-first bash scripts/test-fast-stop-first.sh
 # run is built from (scripts/required-rows.sh) and the stated default for a path nothing accounts for: the
 # three landings of 23/11 (_orch/bisect-reds.out) were all a narrowed run that drew nothing of what it changed.
 check required-rows bash scripts/test-required-rows.sh
+# THE ROW RECORD STAYS FRESH AND A LISTING CHANGES ONLY BY NAME (fresh-records 15/12): a docs-only change selected
+# 90 rows, 80 of them through a 6-day-old record or a directory listing an edit does not change; now 14.
+check recorded-listing bash scripts/test-recorded-listing.sh
 check whole-node-rows bash scripts/test-whole-node-rows.sh
 # The runner own line about the suite-lock queue (scripts/lib/lock-wait.sh, item 1 of 23/11): a real flock(2)
 # holder, a real file, no suite lock and no node.

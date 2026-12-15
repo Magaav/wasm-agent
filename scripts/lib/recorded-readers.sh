@@ -36,7 +36,27 @@
 #   wa_recorded_touches_itself a.lua       # -> the path, when the diff changes the record/reader/generator
 #   wa_recorded_stale; wa_recorded_tree; wa_recorded_usable
 
-wa_recorded_file() { printf '%s' "${WA_RECORDED_ROWS:-records/rows.tsv}"; }
+# THE FRESHEST RECORD THAT FITS (fresh-records 15/12). records/rows.tsv is a snapshot committed on 09/12 and never
+# regenerated: by 15/12, 80 of the 90 rows a docs-only change selected were there only because their line was
+# stale ("selected whatever the diff is"). scripts/main-health.sh now regenerates the record after every run of
+# main (<git common dir>/wa-factory/records/rows.tsv, scripts/records-from-ledger.mjs on the ledger that run
+# filled). That one is taken when its tree is in this HEAD's history and is not older than the committed one's;
+# otherwise the committed record, as before. WA_RECORDED_ROWS still names another record outright (a fixture).
+wa_recorded_file() {
+  if [ -n "${WA_RECORDED_ROWS:-}" ]; then printf '%s' "$WA_RECORDED_ROWS"; return; fi
+  local fresh committed_tree fresh_tree common
+  common=$(git rev-parse --git-common-dir 2>/dev/null) || { printf '%s' records/rows.tsv; return; }
+  fresh="$common/wa-factory/records/rows.tsv"
+  if [ -f "$fresh" ]; then
+    fresh_tree=$(sed -n 's/^# tree //p' "$fresh" 2>/dev/null | head -1)
+    committed_tree=$(sed -n 's/^# tree //p' records/rows.tsv 2>/dev/null | head -1)
+    if [ -n "$fresh_tree" ] && git merge-base --is-ancestor "$fresh_tree" HEAD 2>/dev/null \
+       && { [ -z "$committed_tree" ] || git merge-base --is-ancestor "$committed_tree" "$fresh_tree" 2>/dev/null; }; then
+      printf '%s' "$fresh"; return
+    fi
+  fi
+  printf '%s' records/rows.tsv
+}
 
 wa_recorded_tree() {
   local f; f=$(wa_recorded_file)
@@ -200,8 +220,19 @@ wa_recorded_readers() {
   [ -f "$f" ] || return 0
   [ -r "$f" ] || return 4
   wa_recorded_usable || return 0
-  WA_RECORD_PATHS="$*" awk -F'\t' '
-    BEGIN { n = split(ENVIRON["WA_RECORD_PATHS"], want, " "); for (i = 1; i <= n; i++) if (want[i] != "") want_path[want[i]] = 1 }
+  # A LISTING CHANGES ONLY BY NAME (fresh-records 15/12). A row that LISTED a directory saw the names in it; what it
+  # READ is in its inputs, by content. So an edit to a file that was there at the record's tree and is still there
+  # leaves every listing the same, and selects nobody through one: measured 15/12, 44 of the 59 rows an edit to one
+  # test file selected came in as "its record lists scripts/". A path added or removed since the record still does.
+  local rec_tree named p
+  rec_tree=$(wa_recorded_tree); named=''
+  for p in "$@"; do
+    if [ -n "$rec_tree" ] && git cat-file -e "$rec_tree:$p" 2>/dev/null && [ -e "$p" ]; then continue; fi
+    named="$named $p"
+  done
+  WA_RECORD_PATHS="$*" WA_RECORD_NAMED="$named" awk -F'\t' '
+    BEGIN { n = split(ENVIRON["WA_RECORD_PATHS"], want, " "); for (i = 1; i <= n; i++) if (want[i] != "") want_path[want[i]] = 1
+            m = split(ENVIRON["WA_RECORD_NAMED"], nm, " "); for (i = 1; i <= m; i++) if (nm[i] != "") named[nm[i]] = 1 }
     /^#/ { next }
     NF < 4 { next }
     {
@@ -210,6 +241,7 @@ wa_recorded_readers() {
       for (p in want_path) {
         for (i = 1; i <= n_in; i++) if (ins[i] == p) { print row "\treads\t" p; hit = 1; break }
         if (hit) continue
+        if (!(p in named)) continue
         for (i = 1; i <= n_dir; i++) {
           if (dirs[i] == "") continue
           if (index(p, dirs[i] "/") == 1) { print row "\tlists\t" dirs[i] "/"; break }
