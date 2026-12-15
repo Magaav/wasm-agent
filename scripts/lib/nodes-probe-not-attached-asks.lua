@@ -14,10 +14,10 @@ if why_home then print('REFUSED nodes-probe-not-attached-asks: ' .. why_home); o
 
 local nodes = dofile('lua/core/nodes.lua')
 
-local function ask(label)
+local function ask(label, wait_s)
   local started = host.now()
   -- probe = true: the allow-list a row opts into (nodes.lua M.list refuses to fan out in a script run).
-  local list = nodes.list({ probe = true, wait_s = 0.5, keep_running = true })
+  local list = nodes.list({ probe = true, wait_s = wait_s, keep_running = true })
   local elapsed_ms = math.floor((host.now() - started) * 1000)
   for _, row in ipairs(list) do
     if not row.local_node then
@@ -27,5 +27,12 @@ local function ask(label)
   end
 end
 
-ask('call1')
-ask('call2')
+-- call1 is exactly the tools path (0.5 s). call2 JOINS THE SAME CHILD and waits for its answer, bounded by the relay
+-- hold (19 s < ATTACH_HOLD = 20 s) - factory-boring item 14. With 0.5 s it was a race against the child's start: the
+-- probe child is a whole `wa` process (exec, Lua state, one /lookup): measured 354-781 ms for the child alone at load
+-- average ~30 (14/12, 10 runs beside a cargo build), so under heavier load the two half-second asks together ended
+-- before it answered and call2 read probe_pending (~625 ms, 13-14/12). What
+-- call2 proves is unchanged - the second ask gets the child's answer, by name, without a relay hold - and it no
+-- longer depends on how fast the machine starts a process.
+ask('call1', 0.5)
+ask('call2', 19)
