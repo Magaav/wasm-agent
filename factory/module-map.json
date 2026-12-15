@@ -1705,6 +1705,17 @@
       ]
     },
     {
+      "id": "pipeline-lib-proof-forgive",
+      "kind": "shell",
+      "paths": [
+        "scripts/lib/proof-forgive.mjs"
+      ],
+      "checks": [
+        "land-free-flaky"
+      ],
+      "note": "one factory-pipeline file: the proof's flaky forgiveness (land-free item 5); checks as its sibling proof-records, plus its own row"
+    },
+    {
       "id": "prompt",
       "kind": "prompt",
       "paths": [
@@ -2451,6 +2462,17 @@
       "wit": [
         "wit/selfloop/"
       ]
+    },
+    {
+      "id": "shell-test-land-free-flaky",
+      "kind": "shell",
+      "paths": [
+        "scripts/test-land-free-flaky.mjs"
+      ],
+      "checks": [
+        "land-free-flaky"
+      ],
+      "note": "one factory-shell file: the land-free row of the land lane (docs/missions/land-free.md)"
     },
     {
       "id": "shell-test-land-free-machine-review",
@@ -26859,6 +26881,7 @@
         "features-registry",
         "health-end-to-end",
         "instructions",
+        "land-free-flaky",
         "land-free-owner-ended",
         "land-free-requeue",
         "landing-baseline",

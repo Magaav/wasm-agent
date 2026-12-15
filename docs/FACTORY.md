@@ -117,7 +117,16 @@ own subagent cannot review it; a coordinator's, or another top-level session's, 
 `review: machine <session> APPROVE <sha12>`; APPROVE_WITH_FIXES and REJECT return it to the owner with the findings (a
 `branch` rejection). **The lane-policy guard still needs a person**: the lane's own rules, its admission code and the
 policy file are listed once, in `policies/landing-policy.json` `person`, and a machine review of a diff that touches
-one is refused by name (`queue.mjs approve` by the operator, as before). The lane does not start the reviewer itself.
+one is refused by name and waits for `queue.mjs approve`, unchanged (the operator, or a top-level session's own approval
+recorded as a self-review, as it was before). The lane does not start the reviewer itself.
+
+**A flaky row does not turn a proof red by itself** (`scripts/lib/proof-forgive.mjs`, called from `landing-queue.mjs
+prove`). The flaky list is the one `wa factory status` shows as `not charged (24h): flaky` (`<git dir>/wa-factory/
+items.tsv`, kind `flaky`, written by factory health and ship-check's confirmation). When every red row of a proof is on
+that list, each is re-run ALONE on the proof's tree (`scripts/lib/health-row.sh` `health_row_at`) and charged to the
+branch only if it is red alone AND the branch changes a path of a module whose `checks` name the row
+(`factory/module-map.json`). A row that did not run alone is never forgiven. A proof whose every red row was forgiven is
+green, its log says `forgiven <row>: <why>` for each, and its record carries `forgiven`.
 
 ## Batch ledger (first batch, 2026-09-29)
 

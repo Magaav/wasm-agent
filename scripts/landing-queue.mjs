@@ -59,6 +59,7 @@ import {
 import {parseCheckLog, baselineRecord, judgeRun, describeRun} from './lib/landing-baseline.mjs';
 import {deployGate} from './lib/deploy-gate.mjs';
 import {sessionContext} from './lib/lane-guard.mjs';
+import {flakyList, forgive, runAloneWith} from './lib/proof-forgive.mjs';
 import {holdLease, releaseLease, tryLease} from './lib/sqlite-lease.mjs';
 import {takeDoorSlotSync, releaseDoorSlot} from './lib/door-slots.mjs';
 import {proveSlots, proveEnvironment} from './lib/prove-budget.mjs';
@@ -2114,6 +2115,29 @@ async function commandProve(options) {
     }
     if (captured.code === 1) {
       const names = readShipFailed(failedFile);
+      // A FLAKY ROW IS JUDGED ALONE BEFORE IT IS CHARGED (land-free item 5, scripts/lib/proof-forgive.mjs): when EVERY
+      // red row is on the flaky list the factory screen reads, each one is re-run alone on this tree and charged only if
+      // it is red alone and the branch touches its module. All forgiven: the proof is green, and names each one.
+      const flaky = flakyList(readFileText(path.join(items, 'items.tsv')), now());
+      if (names.length && names.every(n => flaky.has(n.name))) {
+        const changed = String(gitOk(worktree.path, ['diff', '--name-only', base]) || '').trim().split('\n').filter(Boolean);
+        const map = readFileJson(path.join(worktree.path, 'factory', 'module-map.json')) || {modules: []};
+        const aloneDir = path.join(dir, 'prove-alone', String(process.pid));
+        const judged = forgive({names, flaky, changed, map, runAlone: runAloneWith({repo: canonical, tree: path.join(aloneDir, 'tree'), commit: head,
+          work: path.join(aloneDir, 'work'), log: path.join(aloneDir, 'alone.log'), scriptsRoot: SELF_ROOT})});
+        for (const f of judged.forgiven) quiet('prove ' + branch + ': forgiven ' + f.name + ': ' + f.why);
+        for (const c of judged.charged) quiet('prove ' + branch + ': charged ' + c.name + ': ' + c.why);
+        if (!judged.charged.length) {
+          finishProof(items, recordOf({verdict: 'green', not_judged: [], forgiven: judged.forgiven}));
+          const digest = treeDigest(canonical, head).retest;
+          recordProof(db, {digest, tree: head, by: owner.id, command: SHIP_CHECK, log: 'prove ' + log + '; exit 1 in ' + took + 's, every red row forgiven: ' + judged.forgiven.map(f => f.name).join(', ')});
+          const rounds = recordProveRound(db, {action: 'worker-proven', branch, merged: head, base, seconds: took, plan: planLine, by: owner.id, digest});
+          const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': green in ' + took + 's on origin/main ' + base.slice(0, 12) + ' + the branch (' + (planLine || 'no plan') + '); '
+            + judged.forgiven.length + ' flaky row(s) forgiven by name: ' + judged.forgiven.map(f => f.name).join(', ') + ' (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ')';
+          quiet('  log ' + log);
+          return emit({ok: true, exit: 0, branch, tree: head, base, digest, plan: planLine, seconds: took, rounds, slot: slot.slot, log, owned_by: owner.id, forgiven: judged.forgiven}, options, line);
+        }
+      }
       finishProof(items, recordOf({verdict: 'red'}));
       const rounds = recordProveRound(db, {action: 'worker-refused', branch, merged: head, base, seconds: took, plan: planLine, names: names.map(n => n.name), by: owner.id});
       const rows = names.length ? names.map(n => '  red: ' + n.name + (n.section ? ' (' + n.section + ')' : '')).join('\n') : '  (no failing name was recorded; the log is ' + log + ')';

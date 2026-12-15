@@ -163,7 +163,7 @@ export function buildProofRecord({
   mission = '', branch = '', sha = '', base = '', diff_base = null,
   started_at = 0, ended_at = 0, verdict = 'died', why = '', slot = null, load = null,
   retest = false, retest_from = null, log = null, branch_path = '',
-  own_row = [], not_judged = null, flaky_green_alone = [], logFacts = null, phases = null, result = null,
+  own_row = [], not_judged = null, flaky_green_alone = [], forgiven = [], logFacts = null, phases = null, result = null,
 } = {}) {
   const facts = logFacts || parseProofLog('');
   const split = runSplit(result);
@@ -196,6 +196,8 @@ export function buildProofRecord({
       ? [...(facts.classified_main_red || []), ...(facts.classified_flaky || [])]
       : (not_judged || [])).slice(0, 8),
     flaky_green_alone: (flaky_green_alone || []).slice(0, 8),
+    // land-free item 5: every red row a proof forgave, by name and why (scripts/lib/proof-forgive.mjs).
+    forgiven: (forgiven || []).slice(0, 8).map((f) => ({name: String(f.name || ''), why: String(f.why || '').slice(0, 240)})),
     narrowed: facts.narrowed === null ? null : Boolean(facts.narrowed),
     narrow_request_or_reason: facts.narrowed ? (facts.narrow_request || '') : (facts.narrow_reason || ''),
     rows_selected: rowsSelected,
