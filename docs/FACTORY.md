@@ -115,10 +115,12 @@ is read from the ledger: the reviewer is neither the owner nor its descendant, a
 the process lineage) is the reviewer or the session that started it - never the owner or its child. So the author's
 own subagent cannot review it; a coordinator's, or another top-level session's, can. APPROVE queues it again with
 `review: machine <session> APPROVE <sha12>`; APPROVE_WITH_FIXES and REJECT return it to the owner with the findings (a
-`branch` rejection). **The lane-policy guard still needs a person**: the lane's own rules, its admission code and the
-policy file are listed once, in `policies/landing-policy.json` `person`, and a machine review of a diff that touches
-one is refused by name and waits for `queue.mjs approve`, unchanged (the operator, or a top-level session's own approval
-recorded as a self-review, as it was before). The lane does not start the reviewer itself.
+`branch` rejection). **The lane-policy guard needs the operator or a top-level session's own recorded self-review,
+never a machine review**: the lane's own rules, its admission code and the policy file are listed once, in
+`policies/landing-policy.json` `person`, and a machine review of a diff that touches one is refused by name and waits for
+`queue.mjs approve` - from the operator, or from a top-level session approving its own diff, recorded as a self-review
+(Victor 15/12: a top-level session is free and may self-approve, lane-policy diffs included). The lane does not start
+the reviewer itself.
 
 **A flaky row does not turn a proof red by itself** (`scripts/lib/proof-forgive.mjs`, called from `landing-queue.mjs
 prove`). The flaky list is the one `wa factory status` shows as `not charged (24h): flaky` (`<git dir>/wa-factory/
