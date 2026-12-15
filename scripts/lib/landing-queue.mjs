@@ -865,12 +865,23 @@ export function classOf({kind, requested, branch}) {
 // ONE OWNER for what may ride: scripts/landing-queue.mjs takes riders by it, and the lane runner (scripts/q-runner.mjs)
 // hands the queue every request that can ride by it, so the two cannot disagree about who rides.
 export const TRAIN_MAX = Number(process.env.WA_LANDING_TRAIN_MAX || 6);
-// What rides alone: the landing path itself, the ship check's selection, and the sentinel - a change to how the train
-// is judged or how a node is replaced is judged on its own.
-export const TRAIN_ALONE = /^(scripts\/(landing-queue|ship-check|required-rows|fast)\b|scripts\/lib\/(landing|fast-rows|ship-select|sqlite-lease|rust-reach)|rust\/wa-sentinel\/|scripts\/deploy\.sh$)/;
+// THE LANDING PATH: the queue itself, the ship check's selection and the sentinel. It is what the check table calls the
+// landing path (`landing-paths`, scripts/lib/fast-rows.sh @landing-paths), and a narrow ship that touches it arrives
+// proven off the lease. It is NOT what rides alone any more (land-free-fleet item 2, below).
+export const LANDING_PATH = /^(scripts\/(landing-queue|ship-check|required-rows|fast)\b|scripts\/lib\/(landing|fast-rows|ship-select|sqlite-lease|rust-reach)|rust\/wa-sentinel\/|scripts\/deploy\.sh$)/;
+// WHAT RIDES ALONE (land-free-fleet item 2, Victor 15/12): only what decides HOW a train lands - the lane's own runner
+// (landing-queue, q-runner and its steps/journal under lib/queue/), its admission (lane-lease, lane-owner, the lease),
+// deploy.sh and the sentinel. MEASURED 15/12: 10 of 23 lane requests were sent alone by the wider LANDING_PATH rule, 8
+// of them only for scripts/fast*, scripts/lib/fast-rows or ship-check - check selection, which a train judges like any
+// other change: the checks run once on the merged tip, and a red rider is bisected out. Everything else rides.
+export const TRAIN_ALONE = /^(scripts\/(landing-queue|q-runner|lane-owner)\b|scripts\/lib\/(landing-queue|lane-lease|sqlite-lease)\b|scripts\/lib\/queue\/|rust\/wa-sentinel\/|scripts\/deploy\.sh$)/;
+export const TRAIN_ALONE_WHY = "it touches the landing path (the lane's own runner or admission, deploy.sh or the sentinel)";
 export const changedPaths = (canonical, upstream, branch) => gitOk(canonical, ['diff', '--name-only', `${upstream}...${branch}`]).trim().split('\n').filter(Boolean);
 export function touchesTrainAlone(canonical, upstream, branch) {
   try { return changedPaths(canonical, upstream, branch).some(p => TRAIN_ALONE.test(p)); } catch { return true; }
+}
+export function touchesLandingPath(canonical, upstream, branch) {
+  try { return changedPaths(canonical, upstream, branch).some(p => LANDING_PATH.test(p)); } catch { return true; }
 }
 
 export function queuePosition(db, id) {

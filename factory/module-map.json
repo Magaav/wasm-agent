@@ -2543,6 +2543,17 @@
       "note": "one factory-shell file: the land-free row of the land lane (docs/missions/land-free.md)"
     },
     {
+      "id": "shell-test-land-free-fleet-train",
+      "kind": "shell",
+      "paths": [
+        "scripts/test-land-free-fleet-train.mjs"
+      ],
+      "checks": [
+        "land-free-fleet-train"
+      ],
+      "note": "one factory-shell file: the land-free-fleet row of the land lane (docs/missions/land-free-fleet.md)"
+    },
+    {
       "id": "shell-test-land-free-fleet-cap",
       "kind": "shell",
       "paths": [
@@ -28147,6 +28158,7 @@
         "features-registry",
         "health-end-to-end",
         "instructions",
+        "land-free-fleet-train",
         "landing-baseline",
         "landing-queue",
         "landing-queue-delta",
@@ -28495,6 +28507,7 @@
         "features-registry",
         "instructions",
         "land-free-fleet-cap",
+        "land-free-fleet-train",
         "land-free-requeue",
         "landing-queue",
         "lane-owner",
@@ -28681,6 +28694,7 @@
         "features-registry",
         "instructions",
         "land-free-fleet-cap",
+        "land-free-fleet-train",
         "lane-owner",
         "lua-tree-manifest",
         "one-release-path",
@@ -29451,6 +29465,7 @@
         "features-registry",
         "instructions",
         "land-free-fleet-cap",
+        "land-free-fleet-train",
         "land-free-owner-ended",
         "land-free-parallel",
         "land-free-requeue",
