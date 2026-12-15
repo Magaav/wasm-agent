@@ -34,6 +34,9 @@ local json = dofile("lua/vendor/json.lua")
 local M = {}
 
 local state = dofile("lua/core/state.lua")
+-- Loaded at module load, never lazily: a row that swaps host for a stub after loading this module would
+-- otherwise resolve the dofile through the stub (lua_root_unreadable, factory-boring item 25).
+local exec_stdout = dofile("lua/core/exec_stdout.lua")
 
 local function path()
   return state.path("spells.json")
@@ -168,7 +171,7 @@ function M.run_step(step)
   if (tonumber(wrapper.code) or 1) ~= 0 then
     return false, "run_step_exit_" .. tostring(wrapper.code), wrapper
   end
-  local result_ok, result = pcall(json.decode, dofile("lua/core/exec_stdout.lua").full(wrapper) or "")
+  local result_ok, result = pcall(json.decode, exec_stdout.full(wrapper) or "")
   -- The refusal carries the contract, not only its name. This message is read by a model that has just
   -- printed a human-readable line and is about to guess again; a bare code costs it the round trip twice.
   if not result_ok or type(result) ~= "table" then
