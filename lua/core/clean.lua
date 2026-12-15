@@ -258,7 +258,7 @@ function M.run(argv)
     elseif word == "--build-cap" then build_cap = tonumber(args[index + 1]); index = index + 2
     elseif word == "-h" or word == "--help" then
       print("wa clean [--dry-run] [--days N] [--pin <path>|--unpin <path>] [--cap <percent>] [--build-cap <GB>] [--status] [--json]")
-      print("  reclaims the node's one root: landed worktrees, and operations/logs/temp older than N days")
+      print("  reclaims the node's one root: landed worktrees, and operations/logs/temp older than N days, and the scratch root beside it (~/.wa-scratch) by the same rule")
       print("  --dry-run  print what would go and how many bytes, grouped; delete nothing")
       print("  --days N   retention for operations, logs and temp (default 7, or WASM_AGENT_CLEAN_DAYS)")
       print("  --pin      never delete this path (or anything inside it); --unpin to release it")
