@@ -49,6 +49,7 @@ pub const ROWS: &[crate::capabilities::Capability] = &[
     plain!("keybindings", ReadOnly, crate::host::keybindings, "Every special key the editor and console handle, generated from the table they dispatch on: surface, group, key and what it does"),
     plain!("input_image", Device, crate::host::input_image, "The image pasted with Ctrl+V as [Image #n] in this session (mime + base64)"),
     plain!("input_stop", Device, crate::host::input_stop, "Stop the console line reader"),
+    plain!("terminal_run", RunsProcess, crate::host::terminal_run, "Run the reader's own `!` command in the foreground of the CLI's terminal (a password prompt is answered there); nil without a live console"),
     plain!("input_idle", Device, crate::host::input_idle, "Whether the CLI could restart now: empty draft, no panel, nothing queued, no selection"),
     plain!("binary_changed", ReadOnly, crate::host::binary_changed, "Whether this process's wa binary was replaced on disk since it started"),
     plain!("cli_reexec", RunsProcess, crate::host::cli_reexec, "Replace the interactive CLI process with the installed wa binary (restart into a session)"),

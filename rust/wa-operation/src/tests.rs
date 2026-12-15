@@ -344,6 +344,23 @@ fn the_registry_ceiling_refuses_by_name_and_creates_nothing() {
 /// 18/11 round 3, item 5: the CPU priority of work nobody waits for is lowered AFTER the fact and by
 /// name - an operation starts at the node's own priority and Manager::background moves it one step
 /// below, saying so in the record. The caller decides when; the registry only applies it.
+/// 14/12 (`!sudo` froze the TUI): an operation's command leads a SESSION of its own, so it has no
+/// controlling terminal. With the chat's tty still its own, a password prompt opened /dev/tty from a
+/// background process group and was stopped (state T) until the exec timeout. After the `(comm) ` of
+/// /proc/<pid>/stat come state, ppid, pgrp, SESSION and the controlling TTY (0 = none); `$$` is the shell
+/// the operation started. On the base the session is the test runner's, never the command's own pid.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_operation_leads_its_own_session_without_a_terminal() {
+    let (m, root) = fixture();
+    fs::create_dir_all(&root).unwrap();
+    let id = m.start(shell("set -- $(sed 's/^.*) //' /proc/$$/stat); [ \"$4\" = \"$$\" ] && printf leader || printf follower; printf ' tty=%s' \"$5\"")).unwrap();
+    let s = settled(&m, &id);
+    assert_eq!(s["stdout"], "leader tty=0", "the command leads its own session and has no tty: {s}");
+    drop(m);
+    remove_fixture(root);
+}
+
 #[test]
 fn background_lowers_a_running_operation_and_names_the_priority_it_runs_at() {
     let (m, root) = fixture();
