@@ -129,6 +129,28 @@ if printf '%s
 ' "$said" | grep -q 'would RUN - git rev-parse HEAD answers differently'; then echo "ok   why: a row that must run is told which input moved"
 else failed=$((failed + 1)); echo "FAIL why: a row that must run is told which input moved: $("$L" why --tree "$G" --name headrow 2>&1 | head -1)"; fi
 
+# A COPY IS ITS ORIGINAL (15/12): fast.sh stages the tree's Lua into a per-run scratch copy and `wa` reads it
+# there. Read through --alias, the record names the tracked files: a fresh copy at a new path is the same input, an
+# edit to the original is a miss, a file only the copy has is none, and a `wa` that read the copy read the tree's
+# Lua - so the embedded binary's digest is not its input (one Lua edit was "bin changed" for every row).
+A="$base/alias-tree"; mkdir -p "$A/lua/core"; echo 'return 1' > "$A/lua/core/x.lua"; cd "$A" || exit 1
+stage() { local d; d=$(mktemp -d "$base/wa-fast-lua-XXXXXX"); mkdir -p "$d/lua-core/lua/core"; cp "$A/lua/core/x.lua" "$d/lua-core/lua/core/"; echo "commit $RANDOM" > "$d/lua-core/manifest.txt"; printf '%s' "$d/lua-core"; }
+mkdir -p "$base/bin"; printf '#!/bin/sh
+cat "$1/lua/core/x.lua" "$1/manifest.txt" >/dev/null
+' > "$base/bin/wa"; chmod +x "$base/bin/wa"
+c1=$(stage)
+expect MISS "alias: a row that reads the staged copy runs"            "$A" lrow --alias "$c1=$A" --embedded embedded=e1 -- "$base/bin/wa" "$c1"
+c2=$(stage)
+expect HIT  "alias: a fresh copy at another path, same bytes: a hit"  "$A" lrow --alias "$c2=$A" --embedded embedded=e1 -- "$base/bin/wa" "$c2"
+c3=$(stage)
+expect HIT  "alias: a wa that read the copy read the tree's Lua, so a new embedded digest is no miss" "$A" lrow --alias "$c3=$A" --embedded embedded=e2 -- "$base/bin/wa" "$c3"
+echo 'return 2' > "$A/lua/core/x.lua"; c4=$(stage)
+expect MISS "alias: the original the copy came from changed"          "$A" lrow --alias "$c4=$A" --embedded embedded=e2 -- "$base/bin/wa" "$c4"
+checks=$((checks + 1))
+if grep -rqs "wa-fast-lua-\|manifest.txt" "$WA_LEDGER_STORE/rows"; then failed=$((failed + 1)); echo "FAIL alias: the record names the copy or a file only the copy has"
+else echo "ok   alias: the record names no copy path and no copy-only file"; fi
+cd "$base" || exit 1
+
 # ON BY DEFAULT (06/12): a stored verdict is a pass already measured on exactly these inputs, so the ledger is
 # what the runner does and WA_LEDGER=0 is the way out. A default nobody asserts drifts back into a flag.
 checks=$((checks + 1))

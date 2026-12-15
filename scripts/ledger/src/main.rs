@@ -5,7 +5,7 @@
 //! main after the merge, at the health run, at the release. One store, so a verdict made at proof time is a
 //! HIT everywhere the same inputs are.
 //!
-//!   wa-ledger run  --tree <dir> --name <row> [--input k=v]... [--ignore <prefix>]... -- <command...>
+//!   wa-ledger run  --tree <dir> --name <row> [--input k=v]... [--ignore <prefix>]... [--alias <copy>=<original>]... -- <command...>
 //!   wa-ledger why  --tree <dir> --name <row> [--input k=v]...
 //!   wa-ledger check --tree <dir> --name <row> [--input k=v]... [--embedded k=v]... (exit 0 = need not run)
 //!   wa-ledger store --tree <dir> --name <row> [--input k=v]... [--ignore p]... --trace <file> --seconds <n>
@@ -319,10 +319,10 @@ fn first_moved(record: &Record, tree: &Path, extra: &BTreeMap<String, String>, m
     None
 }
 
-struct Args { tree: PathBuf, name: String, extra: BTreeMap<String, String>, maybe: BTreeMap<String, String>, ignore: Vec<String>, command: Vec<String>, trace: Option<PathBuf>, seconds: f64 }
+struct Args { tree: PathBuf, name: String, extra: BTreeMap<String, String>, maybe: BTreeMap<String, String>, ignore: Vec<String>, alias: Vec<(String, String)>, command: Vec<String>, trace: Option<PathBuf>, seconds: f64 }
 
 fn parse(mut argv: Vec<String>) -> Args {
-    let mut args = Args { tree: PathBuf::from("."), name: String::new(), extra: BTreeMap::new(), maybe: BTreeMap::new(), ignore: Vec::new(), command: Vec::new(), trace: None, seconds: 0.0 };
+    let mut args = Args { tree: PathBuf::from("."), name: String::new(), extra: BTreeMap::new(), maybe: BTreeMap::new(), ignore: Vec::new(), alias: Vec::new(), command: Vec::new(), trace: None, seconds: 0.0 };
     let mut i = 0;
     while i < argv.len() {
         let take = |i: &mut usize, argv: &Vec<String>| -> String { *i += 1; argv.get(*i).cloned().unwrap_or_else(|| usage("a flag is missing its value")) };
@@ -330,6 +330,13 @@ fn parse(mut argv: Vec<String>) -> Args {
             "--tree" => args.tree = PathBuf::from(take(&mut i, &argv)),
             "--name" => args.name = take(&mut i, &argv),
             "--ignore" => args.ignore.push(normal(&take(&mut i, &argv))),
+            "--alias" => {
+                let pair = take(&mut i, &argv);
+                let (from, to) = pair.split_once('=').unwrap_or_else(|| usage("--alias takes <copy>=<original>"));
+                // The original is matched against --tree, which is canonical; so is a copy the tracer saw by its real path.
+                let canon = |p: &str| fs::canonicalize(p).map(|c| c.to_string_lossy().into_owned()).unwrap_or_else(|_| normal(p));
+                args.alias.push((canon(from), canon(to)));
+            }
             "--trace" => args.trace = Some(PathBuf::from(take(&mut i, &argv))),
             "--seconds" => args.seconds = take(&mut i, &argv).parse().unwrap_or(0.0),
             "--input" => {
@@ -525,6 +532,20 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
         let path = match path.find("/file:/") {
             Some(at) => { let rest = &path[at + 6..]; normal(rest.split('?').next().unwrap_or(rest)) }
             None => normal(path),
+        };
+        // A COPY IS ITS ORIGINAL (15/12). fast.sh stages the tree's Lua into a per-run scratch directory and every
+        // `wa` reads it there, so the record named a path the next run never has ("wa-fast-lua-XXXX/... is gone",
+        // 2100 misses that day) and no process "opened the tree's own Lua" - the binary's bytes became every row's
+        // input, and one Lua edit re-ran every row on "bin changed" (8845). `--alias <copy>=<original>` names a
+        // read of the copy by the tracked file it was copied from; a path only the copy has (its manifest.txt,
+        // derived from the files and the commit) is not an input.
+        let path = match args.alias.iter().find(|(from, _)| path == *from || path.starts_with(&format!("{}/", from))) {
+            Some((from, to)) => {
+                let original = format!("{}{}", to, &path[from.len()..]);
+                if !Path::new(&original).exists() { continue; }
+                original
+            }
+            None => path,
         };
         if kind == "o" && path.starts_with(&tree_lua) { read_tree_lua.insert(pid.to_string()); }
         if kind == "x" {

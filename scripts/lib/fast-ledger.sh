@@ -99,7 +99,14 @@ wa_ledger_prepare() { # <binary the rows run> <run scratch> [more ignored prefix
   export WA_LEDGER_BIN_SHA WA_LEDGER_RUNNER_SHA WA_LEDGER_ROW_KEYS
   WA_LEDGER_IGNORES=''
   local prefix; for prefix in "$@" "${CARGO_TARGET_DIR:-}" "${WASM_AGENT_HOME:-$HOME}/.wasm-agent/build"; do [ -n "$prefix" ] && WA_LEDGER_IGNORES="$WA_LEDGER_IGNORES$prefix"$'\n'; done
-  export WA_LEDGER_IGNORES
+  # The staged Lua copy (fast_binary_stage_lua, which runs before this) is recorded as the tree's own files; the
+  # directory it sits in says nothing about the tree.
+  WA_LEDGER_LUA_COPY=''
+  if [ -n "${FAST_LUA_TREE:-}" ] && [ -d "$FAST_LUA_TREE" ]; then
+    WA_LEDGER_LUA_COPY=$FAST_LUA_TREE
+    [ -n "${FAST_LUA_TREE_DIR:-}" ] && WA_LEDGER_IGNORES="$WA_LEDGER_IGNORES$FAST_LUA_TREE_DIR"$'\n'
+  fi
+  export WA_LEDGER_IGNORES WA_LEDGER_LUA_COPY
   mkdir -p "$1/ledger-trace" 2>/dev/null; export WA_LEDGER_TRACES="$1/ledger-trace"
   echo "fast: ledger ON: store $WA_LEDGER_STORE, instruments $key"
 }
@@ -164,6 +171,8 @@ wa_ledger_store() { # <row name> <trace file> <milliseconds>
   [ -n "${2:-}" ] || return 0
   local -a ignore=(); local prefix
   while IFS= read -r prefix; do [ -n "$prefix" ] && ignore+=(--ignore "$prefix"); done <<< "${WA_LEDGER_IGNORES:-}"
+  # The staged Lua (fast-binary.sh) is read as the tracked files it was copied from: see --alias in the ledger.
+  [ -n "${WA_LEDGER_LUA_COPY:-}" ] && ignore+=(--alias "$WA_LEDGER_LUA_COPY=$WA_LEDGER_TREE")
   "$WA_LEDGER_TOOL" store --tree "$WA_LEDGER_TREE" --name "$1" \
     --input "bin=$WA_LEDGER_BIN_SHA" --input "runner=$WA_LEDGER_RUNNER_SHA" --input "row=$(wa_ledger_row_key "$1")" \
     --embedded "embedded=$WA_LEDGER_EMBEDDED_SHA" "${ignore[@]}" \
