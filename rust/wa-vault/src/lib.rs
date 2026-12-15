@@ -28,6 +28,7 @@ use zeroize::Zeroizing;
 pub mod audit;
 pub mod cli;
 pub mod fleet;
+pub mod fleet_sync;
 pub mod hex;
 pub mod migrate;
 pub mod policy;
