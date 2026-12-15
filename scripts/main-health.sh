@@ -294,20 +294,6 @@ WA_FAST_RESULT=$result WA_FAST_KEEP_LOGS=$root/fast-logs-$short \
   > "$root/fast-$short.log" 2>&1
 rc=$?
 seconds=$(( $(date +%s) - started ))
-# THE RECORD FOLLOWS MAIN (fresh-records 15/12): this run just filled the ledger with what every row read at $sha,
-# so the row map the selection widens by is regenerated from it, here, beside the train - never in a landing. A
-# proof then selects by what rows read on a recent main, not by a snapshot (records/rows.tsv was 6 days and 80
-# always-selected rows stale). Best effort: a failure leaves the previous record, and says so.
-records_dir="$(git -C "$repo" rev-parse --git-common-dir 2>/dev/null)/wa-factory/records"
-if [ -f "$tree/scripts/records-from-ledger.mjs" ] && mkdir -p "$records_dir" 2>/dev/null; then
-  if (cd "$tree" && node scripts/records-from-ledger.mjs --rev "$sha" --out "$records_dir/rows.tsv.$$") > "$root/records-$short.log" 2>&1; then
-    mv -f "$records_dir/rows.tsv.$$" "$records_dir/rows.tsv"
-    echo "main-health: row record regenerated at $short: $(head -1 "$root/records-$short.log" | cut -c1-160)" >&2
-  else
-    rm -f "$records_dir/rows.tsv.$$"
-    echo "main-health: row record NOT regenerated at $short (kept the previous one): $(tail -1 "$root/records-$short.log" | cut -c1-200)" >&2
-  fi
-fi
 # KEEP MAIN'S BUILD FOR THE BRANCHES (golden path 12/12, scripts/lib/main-build.sh): the binary this run measured, when
 # it is this commit's, and the engine built in the same warm tree, kept by commit. A branch whose compiled inputs are
 # main's runs on them with no cargo at all. Kept whatever the verdict: a branch is built on main either way.

@@ -6,6 +6,12 @@
 --  33. a replacement child is bound to its predecessor's worktree: `continue_from` (child or session id) or `worktree`
 --      finds a SETTLED direct child, refuses a running one or a tree a live sibling holds, and the new session's
 --      binding is the predecessor's tree (so its writes are not workspace_path_outside_binding).
+--  36. (15/12) the subagent schema names `worktree` and what it may be, and the two refusals a child bound to the wrong
+--      tree gets (workspace_path_outside_binding, workspace_managed) name `subagent start worktree=<path>` as the fix.
+--  37. (15/12) `worktree=<path>` adopts a tree that is NOT the direct predecessor's when every session bound to it is
+--      settled; a live holder is refused naming it, and a tree no session of the caller was bound to is refused
+--      naming the rule.
+--  38. (15/12) the explore profile names `graph` in its instructions exactly when `graph` is in its allowed_tools.
 --   b. a cancelled or settled child never holds a slot: settled in the runtime, settled on its session row (even when
 --      this runtime's map still reads it unsettled - a cancel that never took effect there), lost, or completed.
 --   c. `list` answers this session's slots in the same call: each child's state and title, and used/limit/running.
@@ -37,9 +43,14 @@ host.subagent = function(action, raw)
   if action == 'lookup_session' then return json.encode({ found = false }) end
   return json.encode({ error = 'unknown_subagent_action' })
 end
+-- 38 switches the graph feature per check; nil leaves lua/core/features.lua as it is.
+local features_stub = nil
 dofile = function(name)
   if name == 'lua/core/orchestrator.lua' then return { control = function() return false end, enabled = function() return false end } end
   if name == 'lua/core/completions.lua' then return { watch = function() end, status = function() return {} end } end
+  if name == 'lua/core/features.lua' and features_stub ~= nil then
+    return { on = function(feature) return feature == 'graph' and features_stub end }
+  end
   return original_dofile(name)
 end
 local api = original_dofile('lua/core/subagents.lua')
@@ -112,6 +123,64 @@ check(type(outside) == 'table' and outside.error == 'workspace_path_outside_bind
 local empty = memory.start_session('', 'subagent', { user_id = owner, parent_session_id = parent })
 local none, none_why = original_dofile('lua/core/workspaces.lua').inherit(memory, empty, foreign_ctx.session_id)
 check(none == nil and tostring(none_why):match('^continue_from_no_worktree'), '33: a predecessor with no tree is refused by name')
+
+-- 36 / 37 / 38 (15/12): soft rows, so a base tree lists every one it fails instead of stopping at the first.
+local soft = {}
+local function row(ok, label) checks = checks + 1; if not ok then soft[#soft + 1] = label end end
+local subagent_schema
+for _, item in ipairs(tools_mod.shared or {}) do
+  local fn = item['function'] or item
+  if fn.name == 'subagent' then subagent_schema = fn end
+end
+local props = subagent_schema and ((subagent_schema.parameters or {}).properties) or {}
+local wt_desc = tostring((props.worktree or {}).description or '')
+row(wt_desc:find('existing worktree', 1, true) and wt_desc:find('settled', 1, true) and wt_desc:find('live session', 1, true),
+  '36: the worktree argument says what it binds and which trees it accepts (' .. wt_desc .. ')')
+local refusal_mod = original_dofile('lua/core/refusal.lua')
+for _, code in ipairs({ 'workspace_path_outside_binding', 'workspace_managed' }) do
+  local built = refusal_mod.build(code, {}, { tool = 'write' })
+  row(tostring(built.fix):find('subagent start worktree=<path>', 1, true), '36: ' .. code .. ' names the parent fix (' .. tostring(built.fix) .. ')')
+end
+local tree2 = tmp .. '/tree2'
+check(sh('cd ' .. tmp .. '/src && git worktree add -q -b change/other ' .. tree2).code == 0, '37: a second worktree')
+local other_sid = 'sess-other-child'
+x("INSERT INTO sessions(id,route_id,objective,parent_session_id,started_at,user_id,kind,child_id,profile,state,lease_until,settled_at) "
+  .. "VALUES(?,'subagent','subagent',?,?,?,'child','other-child','orchestration-worker','completed',?,?)",
+  { other_sid, foreign_ctx.session_id, now, owner, now + 600, now })
+local function bind(sid) memory.set_session_workspace(sid, { worktree = tree2, branch = 'change/other', required = true,
+  state = 'allocated', base_commit = '', source_path = tmp .. '/src', start_state = {} }) end
+bind(other_sid)
+local adopted, adopt_why = api.predecessor_of({ worktree = tree2 }, ctx)
+row(adopted and adopted.id == other_sid, '37: a settled tree that is not this session\'s child\'s is adopted (' .. tostring(adopt_why and adopt_why.error) .. ')')
+row((api.predecessor_of({ worktree = tree2 .. '/' }, ctx) or {}).id == other_sid, '37: a trailing slash names the same tree')
+local holder = memory.start_session('', 'holder', { user_id = owner })
+bind(holder)
+local _, held = api.predecessor_of({ worktree = tree2 }, ctx)
+row(held and held.error == 'continue_from_worktree_in_use' and tostring(held.detail):find(holder, 1, true),
+  '37: a live session bound to the tree is refused by name (' .. tostring(held and held.detail) .. ')')
+memory.finish_session(holder)
+local after = api.predecessor_of({ worktree = tree2 }, ctx)
+row(after and after.worktree == tree2, '37: once that session ended, the tree is adopted')
+local _, nobody = api.predecessor_of({ worktree = tmp .. '/nowhere' }, ctx)
+row(nobody and nobody.error == 'continue_from_unknown' and tostring(nobody.detail):find('no session', 1, true),
+  '37: a tree no session was bound to is refused naming the rule (' .. tostring(nobody and nobody.detail) .. ')')
+if adopted then
+  local succ2 = memory.start_session('', 'subagent', { user_id = owner, parent_session_id = parent })
+  local b2 = original_dofile('lua/core/workspaces.lua').inherit(memory, succ2, adopted.id)
+  row(b2 and b2.worktree == tree2 and b2.branch == 'change/other', '37: the new child is bound to the adopted tree')
+end
+for _, on in ipairs({ false, true }) do
+  features_stub = on
+  local ex = api.profiles().explore
+  local holds = false
+  for _, name in ipairs(ex.allowed_tools or {}) do if name == 'graph' then holds = true end end
+  local _, mentions = tostring(ex.instructions):gsub('`graph`', '')
+  row(holds == on and mentions == (on and 1 or 0), '38: graph ' .. tostring(on) .. ': allowed holds graph ' .. tostring(holds)
+    .. ', instructions name it ' .. mentions .. ' time(s)')
+  row((tostring(ex.description):find('graph', 1, true) ~= nil) == on, '38: graph ' .. tostring(on) .. ': the description agrees')
+end
+features_stub = nil
+check(#soft == 0, 'failed rows: ' .. table.concat(soft, ' | '))
 sh('rm -rf ' .. tmp)
 
 -- b + c. slots ---------------------------------------------------------------------------------------------------

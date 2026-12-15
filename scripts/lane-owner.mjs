@@ -123,9 +123,7 @@ if (cmd === 'grant') {
   const was = clearStop(home);
   say(was ? `cleared: the lane was STOPPED since ${was.at} (${was.why})` : 'the lane was not stopped');
 } else if (cmd === 'status') {
-  // `lease`, not `held`: held() is the HOLD reader imported above, and a local of that name shadowed it - measured
-  // 15/12 on main 050dbd6f3: every `lane-owner.mjs status` died "TypeError: held is not a function".
-  const lease = leaseActive({home});
+  const held = leaseActive({home});
   const stop = stopped(home);
   let unit = 'not installed';
   const active = spawnSync('systemctl', ['--user', 'is-active', UNIT], {encoding: 'utf8'});
@@ -133,11 +131,11 @@ if (cmd === 'grant') {
   const paused = held(home);
   let flight = [];
   if (fs.existsSync(journalFile())) { const db = openJournal(journalFile()); try { flight = inFlight(db); } finally { db.close(); } }
-  const out = {lease: lease.ok ? lease.lease : null, lease_problem: lease.ok ? null : lease.why, stopped: stop, held: paused, in_flight: flight, unit: {name: UNIT, state: unit}};
+  const out = {lease: held.ok ? held.lease : null, lease_problem: held.ok ? null : held.why, stopped: stop, held: paused, in_flight: flight, unit: {name: UNIT, state: unit}};
   if (flags.json) say(JSON.stringify(out));
   else {
     say('who lands: any top-level session, its own proven tip (no lease needed)');
-    if (lease.ok) say(`seat lease: ${lease.lease.session} until ${new Date(lease.lease.expires_at * 1000).toISOString()} (granted by ${lease.lease.granted_by})`);
+    if (held.ok) say(`seat lease: ${held.lease.session} until ${new Date(held.lease.expires_at * 1000).toISOString()} (granted by ${held.lease.granted_by})`);
     say(stop ? `STOPPED since ${stop.at}: ${stop.why}` : 'running: not stopped');
     say(paused ? `HELD since ${paused.at} by ${paused.by}: ${paused.why}` : 'admitting: not held');
     if (!flight.length) say('in flight: nothing');
