@@ -968,7 +968,10 @@ fn build_group(root: &Path, days: u64, now: u64, cap: u64, pins: &[PathBuf]) -> 
                 Ok(_) => match pinned(root, &path, pins) {
                     // les-65edca07c804: a pin the plan did not read is not a pin.
                     Some(reason) => (false, reason),
-                    None => island_verdict(&path, days, now),
+                    None => match build_held(&path) {
+                        Some(reason) => (false, reason),
+                        None => island_verdict(&path, days, now),
+                    },
                 },
             };
             entries.push(Entry { path, bytes, files, delete, reason });
@@ -995,6 +998,10 @@ fn build_group(root: &Path, days: u64, now: u64, cap: u64, pins: &[PathBuf]) -> 
             if !entry.delete && pinned(root, &entry.path, pins).is_some() {
                 continue;
             }
+            // A dir a live run is USING outranks the cap too (factory-unjam 15/12): see build_held.
+            if !entry.delete && build_held(&entry.path).is_some() {
+                continue;
+            }
             if entry.delete {
                 // Already going for its own reason: its bytes are part of the reclaim either way.
                 over = over.saturating_sub(entry.bytes);
@@ -1011,6 +1018,47 @@ fn build_group(root: &Path, days: u64, now: u64, cap: u64, pins: &[PathBuf]) -> 
         }
     }
     Group { name: "build", entries }
+}
+
+/// IS A LIVE PROCESS USING THIS BUILD DIR? The same two facts `scripts/lib/build-target.sh` `wa_build_held` asks
+/// before its own sweep and cap delete anything (one question, two readers - the shell sweep before a build and
+/// `wa clean`): the dir's `.wa-build.lock` is locked (a cargo build is in flight), or an entry under
+/// `.wa-build.hold.d/` names a pid that is alive and still has the start time it recorded (a run - fast.sh, a
+/// prove, main-health - is using the binary it built, for as long as it runs).
+///
+/// MEASURED 15/12 on avell: `wa clean --dry-run` planned to delete 30 of 34 build dirs "over the 30 GB build cap",
+/// among them wt-9fe217ff36ee, the build of a land-free prove that was running its rows at that moment - the same
+/// shape as 02/12, when a health run lost its binary mid-suite and 511 of 659 checks failed. The shell sweep had
+/// learned the hold; `wa clean` had not. Non-mutating apart from the instant of the lock probe, as the shell's is.
+fn build_held(dir: &Path) -> Option<String> {
+    let lock = dir.join(".wa-build.lock");
+    if lock.is_file() {
+        if let Ok(file) = std::fs::File::open(&lock) {
+            if let Err(std::fs::TryLockError::WouldBlock) = file.try_lock() {
+                return Some(format!("a build is in flight in it ({} is locked)", lock.display()));
+            }
+        }
+    }
+    let holds = dir.join(".wa-build.hold.d");
+    let entries = std::fs::read_dir(&holds).ok()?;
+    for entry in entries.flatten() {
+        let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+        let field = |key: &str| text.lines().find_map(|line| line.strip_prefix(key).map(|v| v.trim().to_string()));
+        let pid = field("pid=").unwrap_or_default();
+        if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+        // Field 22 (starttime), counted after the LAST ')' because comm may hold spaces and parentheses.
+        let started = stat.rsplit_once(") ").map(|(_, rest)| rest).and_then(|rest| rest.split_whitespace().nth(19));
+        let recorded = field("start=").unwrap_or_default();
+        if !recorded.is_empty() && started != Some(recorded.as_str()) {
+            continue; // a recycled pid is not a holder
+        }
+        let what = field("what=").unwrap_or_else(|| "a live process".into());
+        return Some(format!("held by pid {pid} ({what}): a live run is using this build output"));
+    }
+    None
 }
 
 /// When a build dir was last written to, as epoch seconds (0 when it cannot be read, which makes it
