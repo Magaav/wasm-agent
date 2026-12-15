@@ -51,14 +51,18 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             println!("{USAGE}");
             Ok(())
         }
-        "status" => {
-            let (keystore, _) = open_keystore(&options)?;
-            let status = keystore.status();
-            println!("vault: {}", keystore.dir().display());
-            println!("root: {}", if status.root { "present" } else { "missing" });
-            println!("protection: {}", status.protection.as_str());
-            Ok(())
+        "status" => status_command(&options),
+        "init" => init_command(&options),
+        "unlock" => unlock_command(&options, options.has("--recovery-code")),
+        "recover" => {
+            if !options.has("--recovery-code") {
+                return Err("flag_required:--recovery-code".to_string());
+            }
+            unlock_command(&options, true)
         }
+        "lock" => lock_command(&options),
+        "slot" => slot_command(&options),
+        "reinit" => reinit_command(&options),
         "list" => {
             let vault = open_vault(&options)?;
             let entries = vault.list();
@@ -457,7 +461,20 @@ usage: wa vault <command> [--dir <vault-dir|$WASM_AGENT_VAULT_DIR>] [--policy <p
 The node's own `wa vault` defaults --dir to <home>/.wasm-agent/vault. The standalone
 `wa-vault` binary requires it: an unset directory is a refusal, never a guess.
 
-  status                      where the vault is and how its root key is protected
+  status                      where the vault is, its key slots and whether the keyring key
+                              survived (never a value; does not unlock or create anything)
+  init [--no-recovery]        create a vault: keyring + tpm2 (where available) + a recovery
+                              code printed ONCE
+  unlock [--recovery-code] [--stdin]
+                              open with a passphrase (or recovery code) from the terminal or
+                              stdin and re-seed the keyring slot
+  recover --recovery-code     the same, with the recovery code
+  lock                        drop this vault's keyring key (what a reboot does); refused
+                              when no durable slot exists
+  slot list | slot add tpm2|host|passphrase|recovery|keyring | slot remove <id>
+  reinit --i-understand-the-old-entries-are-lost
+                              only for a vault whose keyring key is lost with no other slot:
+                              moves it aside (never deletes) and creates a fresh one
   list                        names and metadata (never a value)
   show <name>                 one entry's metadata
   set <name> [--kind secret|ed25519] [--from <path>|--stdin]
@@ -550,6 +567,285 @@ fn open_keystore(options: &Flags) -> Result<(Arc<wa_keystore::Keystore>, PathBuf
         eprintln!("vault: {note}");
     }
     Ok((Arc::new(keystore), dir))
+}
+
+/// `wa vault status`: read without unlocking or creating anything, so it answers on a locked vault too.
+fn status_command(options: &Flags) -> Result<(), String> {
+    let dir = vault_dir(options)?;
+    let inspection = wa_keystore::Keystore::inspect(&wa_keystore::Options::from_env(&dir))
+        .map_err(|error| error.reason().to_string())?;
+    println!("vault: {}", dir.display());
+    println!("root: {}", if inspection.root { "present" } else { "missing" });
+    if let Some(protection) = inspection.protection {
+        println!("protection: {}", protection.as_str());
+    }
+    if !inspection.root {
+        println!("next: wa vault init");
+        return Ok(());
+    }
+    println!("keyring key: {}", inspection.keyring_key);
+    println!("tpm2: {}", inspection.tpm2);
+    for state in &inspection.slots {
+        let slot = &state.slot;
+        println!(
+            "slot {}\t{}\t{}\tcreated {}\tlast_used {}",
+            slot.id,
+            slot.kind.as_str(),
+            state.state,
+            slot.created,
+            slot.last_used
+        );
+    }
+    println!("durable slots: {} (automatic: {})", inspection.durable, inspection.automatic_durable);
+    if inspection.durable == 0 {
+        println!(
+            "WARNING: only the volatile keyring slot protects this vault - the next reboot locks it for good. \
+             Run: wa vault slot add tpm2 (no human; where tpm2 is available) and wa vault slot add recovery"
+        );
+    }
+    if inspection.keyring_key == "lost" {
+        if inspection.automatic_durable > 0 {
+            println!("keyring: lost (reboot); the next open re-seeds it from an automatic slot");
+        } else if inspection.durable > 0 {
+            println!("LOCKED: vault_locked_after_reboot - run wa vault unlock (passphrase) or wa vault recover --recovery-code");
+        } else {
+            println!(
+                "LOCKED: vault_keyring_lost_no_durable_slot - the entries cannot be opened; \
+                 see wa vault reinit --i-understand-the-old-entries-are-lost"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Read a passphrase or recovery code: from stdin (`--stdin`, or whenever stdin is not a terminal), or
+/// from the terminal with echo off. Never an argument, never an environment variable for a code.
+fn read_secret(options: &Flags, what: &str, confirm: bool) -> Result<zeroize::Zeroizing<String>, String> {
+    use std::io::{BufRead, IsTerminal};
+    let read_line = || -> Result<zeroize::Zeroizing<String>, String> {
+        let mut line = zeroize::Zeroizing::new(String::new());
+        std::io::stdin().lock().read_line(&mut line).map_err(|error| format!("read_stdin:{error}"))?;
+        let trimmed = zeroize::Zeroizing::new(line.trim_end_matches(['\r', '\n']).to_string());
+        Ok(trimmed)
+    };
+    if options.has("--stdin") || !std::io::stdin().is_terminal() {
+        let value = read_line()?;
+        if value.is_empty() {
+            return Err(format!("{what}_missing"));
+        }
+        return Ok(value);
+    }
+    let prompt = |label: &str| -> Result<zeroize::Zeroizing<String>, String> {
+        eprint!("{label}: ");
+        echo(false);
+        let value = read_line();
+        echo(true);
+        eprintln!();
+        value
+    };
+    let value = prompt(what)?;
+    if value.is_empty() {
+        return Err(format!("{what}_missing"));
+    }
+    if confirm && *prompt(&format!("{what} (again)"))? != *value {
+        return Err(format!("{what}_mismatch"));
+    }
+    Ok(value)
+}
+
+/// Terminal echo on/off around a prompt (`stty` on the controlling terminal).
+fn echo(on: bool) {
+    #[cfg(unix)]
+    {
+        if let Ok(tty) = std::fs::File::open("/dev/tty") {
+            let _ = std::process::Command::new("stty").arg(if on { "echo" } else { "-echo" }).stdin(tty).status();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = on;
+    }
+}
+
+fn keystore_error(error: wa_keystore::Error) -> String {
+    error.reason().to_string()
+}
+
+fn print_note(keystore: &wa_keystore::Keystore) {
+    if let Some(note) = keystore.note() {
+        eprintln!("vault: {note}");
+    }
+}
+
+fn print_slots(keystore: &wa_keystore::Keystore) {
+    for slot in keystore.slots() {
+        println!("slot {}\t{}", slot.id, slot.kind.as_str());
+    }
+}
+
+/// The one place a recovery code is printed, once, at the moment it is created.
+fn print_recovery(dir: &Path, added: &wa_keystore::Added) {
+    if let Some(code) = &added.recovery_code {
+        println!("RECOVERY CODE for {} (shown ONCE - write it down and keep it offline; it is stored nowhere):", dir.display());
+        println!("    {code}");
+        println!("recovery slot: {}", added.slot.id);
+    }
+}
+
+fn has_root(dir: &Path) -> bool {
+    dir.join(wa_keystore::ROOT_FILE).exists() || dir.join(wa_keystore::MANIFEST_FILE).exists()
+}
+
+/// A fresh vault in `dir`: keyring + tpm2 (where it round-trips) + a recovery code unless `--no-recovery`.
+fn create_vault(options: &Flags, dir: &Path) -> Result<(), String> {
+    let mut keystore =
+        wa_keystore::Keystore::open(&wa_keystore::Options::from_env(dir)).map_err(keystore_error)?;
+    keystore.ensure_root().map_err(keystore_error)?;
+    let recovery = if options.has("--no-recovery") {
+        None
+    } else {
+        Some(keystore.add_slot(wa_keystore::SlotRequest::Recovery).map_err(keystore_error)?)
+    };
+    if recovery.is_some() {
+        // The "created without a durable slot" note is stale once the recovery slot exists.
+        if let Some(note) = keystore.note().filter(|note| !note.contains("vault_created_without_durable_slot")) {
+            eprintln!("vault: {note}");
+        }
+    } else {
+        print_note(&keystore);
+    }
+    println!("vault: {} created", dir.display());
+    print_slots(&keystore);
+    if let Some(added) = &recovery {
+        print_recovery(dir, added);
+    }
+    Ok(())
+}
+
+fn init_command(options: &Flags) -> Result<(), String> {
+    let dir = vault_dir(options)?;
+    if has_root(&dir) {
+        return Err(format!("vault_exists: {} already has a root key; use wa vault slot add", dir.display()));
+    }
+    create_vault(options, &dir)
+}
+
+/// Open the vault, with a human secret when the automatic slots cannot; re-seed (or create) the keyring slot.
+fn unlock_command(options: &Flags, recovery: bool) -> Result<(), String> {
+    let dir = vault_dir(options)?;
+    if !has_root(&dir) {
+        return Err("vault_missing: run wa vault init".to_string());
+    }
+    let automatic = if recovery { None } else { wa_keystore::Keystore::open(&wa_keystore::Options::from_env(&dir)).ok() };
+    let mut keystore = match automatic {
+        Some(keystore) => keystore,
+        None => {
+            let what = if recovery { "recovery code" } else { "passphrase" };
+            let secret = read_secret(options, what, false)?;
+            let mut base = wa_keystore::Options::from_env(&dir);
+            base.passphrase = None;
+            let options = if recovery {
+                base.with_recovery_code(secret.as_str())
+            } else {
+                base.with_passphrase(secret.as_str())
+            };
+            wa_keystore::Keystore::open(&options).map_err(keystore_error)?
+        }
+    };
+    print_note(&keystore);
+    let by = keystore.opened_by().unwrap_or("?").to_string();
+    if !keystore.slots().iter().any(|slot| slot.kind == wa_keystore::SlotKind::Keyring) {
+        match keystore.add_slot(wa_keystore::SlotRequest::Keyring) {
+            Ok(added) => println!("keyring slot added: {}", added.slot.id),
+            Err(error) => eprintln!("vault: keyring_slot_not_added:{}", error.reason()),
+        }
+    }
+    if keystore.reseeded() {
+        println!("unlocked: opened by {by}; the keyring slot was re-seeded");
+    } else {
+        println!("unlocked: opened by {by}");
+    }
+    Ok(())
+}
+
+fn lock_command(options: &Flags) -> Result<(), String> {
+    let (keystore, _) = open_keystore(options)?;
+    let dropped = keystore.forget_keyring_key().map_err(keystore_error)?;
+    println!("locked: keyring key {}", if dropped { "dropped" } else { "was already absent" });
+    Ok(())
+}
+
+fn slot_command(options: &Flags) -> Result<(), String> {
+    let sub = options.positional.first().cloned().unwrap_or_default();
+    match sub.as_str() {
+        "" | "list" => status_command(options),
+        "add" => {
+            let kind = options.positional.get(1).cloned().ok_or_else(|| "argument_required:kind".to_string())?;
+            let request = match kind.as_str() {
+                "tpm2" => wa_keystore::SlotRequest::Tpm2,
+                "host" => wa_keystore::SlotRequest::Host,
+                "keyring" => wa_keystore::SlotRequest::Keyring,
+                "recovery" => wa_keystore::SlotRequest::Recovery,
+                "passphrase" => wa_keystore::SlotRequest::Passphrase(read_secret(options, "new passphrase", true)?),
+                other => return Err(format!("slot_kind_unknown:{other}")),
+            };
+            let dir = vault_dir(options)?;
+            if !has_root(&dir) {
+                return Err("vault_missing: run wa vault init".to_string());
+            }
+            let mut keystore =
+                wa_keystore::Keystore::open(&wa_keystore::Options::from_env(&dir)).map_err(keystore_error)?;
+            print_note(&keystore);
+            let added = keystore.add_slot(request).map_err(keystore_error)?;
+            println!("slot added: {}\t{}", added.slot.id, added.slot.kind.as_str());
+            print_recovery(&dir, &added);
+            Ok(())
+        }
+        "remove" => {
+            let id = options.positional.get(1).cloned().ok_or_else(|| "argument_required:id".to_string())?;
+            let dir = vault_dir(options)?;
+            let mut keystore =
+                wa_keystore::Keystore::open(&wa_keystore::Options::from_env(&dir)).map_err(keystore_error)?;
+            print_note(&keystore);
+            let removed = keystore.remove_slot(&id).map_err(keystore_error)?;
+            println!("slot removed: {}\t{}", removed.id, removed.kind.as_str());
+            Ok(())
+        }
+        other => Err(format!("slot_subcommand_unknown:{other}")),
+    }
+}
+
+/// The way forward for a vault whose only key is gone (avell, 14/12). Never deletes: the old directory is
+/// renamed aside, whole. Refused while the vault opens, and while it has any durable slot (then it is
+/// recoverable: `wa vault unlock` / `wa vault recover`).
+fn reinit_command(options: &Flags) -> Result<(), String> {
+    if !options.has("--i-understand-the-old-entries-are-lost") {
+        return Err("reinit_refused: pass --i-understand-the-old-entries-are-lost (the old entries stay on disk, moved aside, and cannot be opened)".to_string());
+    }
+    let dir = vault_dir(options)?;
+    if !has_root(&dir) {
+        return Err("vault_missing: run wa vault init".to_string());
+    }
+    let env = wa_keystore::Options::from_env(&dir);
+    let inspection = wa_keystore::Keystore::inspect(&env).map_err(keystore_error)?;
+    if inspection.durable > 0 {
+        return Err(format!(
+            "reinit_refused_durable_slot_exists: this vault has {} durable slot(s); open it with wa vault unlock or wa vault recover --recovery-code",
+            inspection.durable
+        ));
+    }
+    let why = match wa_keystore::Keystore::open(&env) {
+        Ok(_) => return Err("reinit_refused_vault_opens: this vault is not lost; add durable slots with wa vault slot add".to_string()),
+        Err(error) => error.reason().split(':').next().unwrap_or("locked").to_string(),
+    };
+    let name = dir.file_name().and_then(|name| name.to_str()).unwrap_or("vault").to_string();
+    let aside = dir.with_file_name(format!("{name}.lost-{}", now_s()));
+    if aside.exists() {
+        return Err(format!("reinit_refused_aside_exists:{}", aside.display()));
+    }
+    std::fs::rename(&dir, &aside).map_err(|error| format!("reinit_move_aside:{error}"))?;
+    println!("old vault ({why}) moved aside, not deleted: {}", aside.display());
+    create_vault(options, &dir)
 }
 
 fn open_policy(options: &Flags) -> Result<Policy, String> {
@@ -648,5 +944,16 @@ impl Flags {
 
 /// Flags that never take a value even when a word follows them.
 fn is_flag_name(name: &str) -> bool {
-    matches!(name, "stdin" | "shred" | "yes" | "help" | "allow-classical-kex" | "allow-classical-v1")
+    matches!(
+        name,
+        "stdin"
+            | "shred"
+            | "yes"
+            | "help"
+            | "allow-classical-kex"
+            | "allow-classical-v1"
+            | "recovery-code"
+            | "no-recovery"
+            | "i-understand-the-old-entries-are-lost"
+    )
 }

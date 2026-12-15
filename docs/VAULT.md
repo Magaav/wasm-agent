@@ -378,9 +378,8 @@ XChaCha20-Poly1305 blob only that key opens), or - where neither is available, e
 or an unsupported architecture - a 0600 file sealed with a key derived by **Argon2id** from an operator
 passphrase (`WASM_AGENT_VAULT_PASSPHRASE`). Which one is in use is reported, never assumed: `wa vault
 status` prints `protection: dpapi|keyring|passphrase`, and an unknown `WASM_AGENT_VAULT_KEYSTORE` value is a
-refusal rather than a silent downgrade. **TPM 2.0 is not wired**: no `tpm2`/`tss-esapi` crate builds
-offline on this toolchain, and a TPM path that fell back to DPAPI without saying so would be worse than the
-gap. It is a later row, not a claim.
+refusal rather than a silent downgrade. TPM 2.0 is reached through `systemd-creds --user` as an extra
+key slot, not as this primary protection (no `tss-esapi` crate builds offline here): see "Key slots" below.
 
 Which protection is in use is a **fact about the file, not about the process that opens it**. The wrapped
 root is 89 bytes when the passphrase file wrote it (16-byte Argon2id salt in front) and 73 bytes when the
@@ -402,6 +401,71 @@ sealed file and says so once (`vault: keystore_keyring_refused:edquot, using the
 passphrase the answer is the refusal it always was (`keystore_keyring_unavailable`). Tests do not spend the
 machine's keyring budget: a row pins `WASM_AGENT_VAULT_KEYSTORE=passphrase` when its subject is the
 sealed file, and the keyring's own decisions are proved in `wa-keystore`'s tests.
+
+### Key slots: the root key survives a reboot
+
+Measured on avell (14/12): `~/.wasm-agent/vault/root-key.wrap` was 73 bytes - keyring-wrapped only - and the
+06:29 reboot wiped the kernel user keyring, so the only key that could open it was gone and every open answered
+`sealed_blob_refused`. The kernel keyring is a **fast path, not a protection that outlives the machine's uptime**.
+
+The keystore now keeps LUKS-like **key slots** (`rust/wa-keystore/src/slots.rs`): independent wraps of the SAME
+32-byte root key. Adding or removing a slot never changes the root, so no entry is re-encrypted. The manifest
+`root-key.slots` is non-secret (`slot <id> <kind> <file> <created> <last_used>` plus `root_id`, a one-way
+fingerprint so a slot copied from another vault is refused as `root_mismatch`).
+
+| kind | unwrapping key | survives reboot | needs a human |
+| --- | --- | --- | --- |
+| `keyring` | kernel user keyring (`root-key.wrap`) | no | no |
+| `tpm2` | `systemd-creds --user --with-key=host+tpm2 --name=wa-vault-root` (`slot-<id>.cred`) | yes | no |
+| `host` | `systemd-creds --user --with-key=host` - for a host with no TPM; weaker (bound to `/var/lib/systemd/credential.secret`) | yes | no |
+| `passphrase` | Argon2id (64 MiB, 3 passes) of an operator passphrase (`slot-<id>.wrap`) | yes | yes |
+| `recovery` | HKDF of a 160-bit code printed ONCE, `XXXX-XXXX-...` (9 groups, base32, 20-bit checksum) | yes | yes |
+
+`--user` is required: measured with systemd 262, `--user --with-key=tpm2` is refused (`Selected key not
+available in --uid= scoped mode`), `--user --with-key=host+tpm2` round-trips in ~0.25 s, a credential made with
+`--user` does not decrypt without it (`Scope mismatch`), and one made for another `--name` does not decrypt
+(`Name in credential doesn't match expectations`). `systemd-creds` binds TPM PCR 7 by default: a Secure Boot
+policy change can make a `tpm2` slot refuse, which is exactly why a new vault also gets a recovery code.
+
+**Open order**: keyring, then `dpapi`/`tpm2`/`host`, then - only when a passphrase (`WASM_AGENT_VAULT_PASSPHRASE`,
+or `wa vault unlock`) or a recovery code (`wa vault unlock --recovery-code` / `recover`) was supplied - the human
+slots. When the keyring slot failed and another slot opened, the keyring slot is **re-seeded** (atomic rewrite),
+once, with one note (`vault: keyring_reseeded_from:tpm2-ab12 (the keyring slot was keyring_key_lost)`). Opening no
+longer creates a keyring key when the entry is absent (the old path planted a junk key and answered
+`sealed_blob_refused` for an intact file). When nothing opens the refusal is named:
+
+* `vault_locked_after_reboot: the keyring slot was lost (reboot) and no automatic slot is enrolled; run wa vault unlock`
+* `vault_keyring_lost_no_durable_slot: ... see wa vault reinit --i-understand-the-old-entries-are-lost`
+* `passphrase_refused`, `recovery_code_refused`, `recovery_code_malformed` (the checksum caught a typo)
+* `vault_locked: no slot opened (<id>=<reason>, ...); run wa vault unlock`
+
+**Commands**: `wa vault status` (slots, `keyring key: present|lost`, `tpm2: available|absent:<why>`, a WARNING when
+only the keyring slot exists; never a value, never unlocks or creates), `wa vault init [--no-recovery]`,
+`wa vault unlock [--recovery-code] [--stdin]`, `wa vault recover --recovery-code`, `wa vault lock` (drops this
+vault's keyring key - what a reboot does; refused with no durable slot), `wa vault slot add
+tpm2|host|passphrase|recovery|keyring`, `wa vault slot remove <id>` (refuses the last durable slot and the
+`root-key.wrap` slot), `wa vault reinit --i-understand-the-old-entries-are-lost`. A passphrase or code is read from
+the terminal with echo off, or from stdin - never an argument; a recovery code is never read from the environment.
+
+**A new vault** (no forced `WASM_AGENT_VAULT_KEYSTORE`) gets keyring + `tpm2` where `systemd-creds` round-trips
+(+ `passphrase` when `WASM_AGENT_VAULT_PASSPHRASE` is set); `wa vault init` also enrolls `recovery` and prints the
+code once. An implicit creation (first `wa vault set`, the kernel runtime) prints no code - it cannot know a person
+is reading - and says `vault_created_without_durable_slot` when nothing durable was enrolled.
+`WASM_AGENT_VAULT_AUTO_TPM2=off` skips the automatic tpm2 enrollment. A forced protection keeps the old
+single-file layout. `root-key.wrap` stays the keyring slot, so a build from before slots still opens the vault
+while the keyring key is present.
+
+**Migration.** A keyring-only vault whose key is still present: `wa vault slot add tpm2` (no human) and
+`wa vault slot add recovery` (store the printed code offline), optionally `wa vault slot add passphrase`. A vault
+whose keyring key is ALREADY lost has no cryptographic recovery - the root key existed only under the wiped key.
+`wa vault reinit --i-understand-the-old-entries-are-lost` renames the whole directory to `<dir>.lost-<unix-ts>`
+(nothing is deleted) and creates a fresh vault with keyring + tpm2 + recovery; the entries must then be set again
+from their sources. It refuses while the vault opens and while any durable slot exists (then use `unlock`/`recover`).
+
+Guests stay outside the vault (`lua/core/secret_guard.lua` is unchanged); a master's top-level sessions run as the
+same uid, so once one process has opened (or re-seeded) the keyring slot, every one of them takes the fast path.
+Proof: `wa-keystore`'s `slot_tests` (private keyrings, never the user keyring) and `scripts/test-vault-slots.sh`
+(the real binary on scratch vault dirs; tpm2 skips by name without a TPM).
 
 A component is given `seal(context, plaintext)` and `open(context, sealed)` and nothing else: no key
 material crosses the seam in either direction, and the namespace is not an argument (the kernel binds it
