@@ -2452,6 +2452,17 @@
       ]
     },
     {
+      "id": "shell-test-land-free-parallel",
+      "kind": "shell",
+      "paths": [
+        "scripts/test-land-free-parallel.mjs"
+      ],
+      "checks": [
+        "land-free-parallel"
+      ],
+      "note": "one factory-shell file: the land-free row of the land lane (docs/missions/land-free.md)"
+    },
+    {
       "id": "skills",
       "kind": "docs",
       "paths": [
@@ -26869,6 +26880,7 @@
         "fast-rows",
         "features-registry",
         "instructions",
+        "land-free-parallel",
         "lane-owner",
         "lua-tree-manifest",
         "one-release-path",
@@ -28101,6 +28113,7 @@
         "fast-rows",
         "features-registry",
         "instructions",
+        "land-free-parallel",
         "lane-owner",
         "lua-tree-manifest",
         "one-release-path",
@@ -29202,6 +29215,7 @@
         "fast-rows",
         "features-registry",
         "instructions",
+        "land-free-parallel",
         "lane-owner",
         "lua-tree-manifest",
         "one-release-path",

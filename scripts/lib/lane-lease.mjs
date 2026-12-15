@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
+import {openRequests, lastState} from './queue/journal.mjs';
 
 export const MAX_HOURS = 72;
 export const DEFAULT_HOURS = 24;
@@ -22,6 +23,7 @@ export function laneDir(home = os.homedir()) { return path.join(home, '.wasm-age
 export function leasePath(home = os.homedir()) { return path.join(laneDir(home), 'land.lease'); }
 export function stoppedPath(home = os.homedir()) { return path.join(laneDir(home), 'land.STOPPED'); }
 export function auditPath(home = os.homedir()) { return path.join(laneDir(home), 'land-lane.log'); }
+export function holdPath(home = os.homedir()) { return path.join(laneDir(home), 'land.HOLD'); }
 
 function writePrivate(file, body) {
   fs.mkdirSync(path.dirname(file), {recursive: true, mode: 0o700});
@@ -90,6 +92,42 @@ export function clearStop(home = os.homedir()) {
   return was;
 }
 
+// THE HOLD (land-free, Victor 15/12). The lease used to be the lane's precondition: one session at a time could land,
+// and a second proven branch was refused "the lane is leased to <someone else>" until an operator moved the lease.
+// Admission is now per request (authority, below); what an operator keeps is the power to PAUSE admission. A held
+// lane admits nothing and lands nothing; every request keeps its place and is taken when the hold is released. It is
+// never a precondition to land, and it is the operator's (lane-owner.mjs hold|release-hold).
+export function held(home = os.homedir()) {
+  try { return JSON.parse(fs.readFileSync(holdPath(home), 'utf8')); } catch { return null; }
+}
+
+export function hold(home, {why, by = os.userInfo().username} = {}) {
+  if (!why || String(why).trim().length < 4) throw new Error('hold needs --why <reason>: the reason is the record');
+  const body = {at: new Date().toISOString().replace(/\.\d+Z$/, 'Z'), why: String(why).slice(0, 300), by};
+  writePrivate(holdPath(home), `${JSON.stringify(body)}\n`);
+  audit(home, {event: 'held', why: body.why, by});
+  return body;
+}
+
+export function releaseHold(home = os.homedir(), {by = os.userInfo().username} = {}) {
+  const was = held(home);
+  try { fs.unlinkSync(holdPath(home)); } catch { /* not held */ }
+  audit(home, {event: 'hold_released', was, by});
+  return was;
+}
+
+/// WHO HAS WORK IN THE LANE (land-free): every open request, grouped by the session that asked. Read-only; `status`
+/// prints it, so "which sessions are landing right now" is one line each and never a database query by hand.
+export function inFlight(db) {
+  const bySession = new Map();
+  for (const row of openRequests(db)) {
+    const owner = ownerOf(row.note) || '(no owner)';
+    if (!bySession.has(owner)) bySession.set(owner, []);
+    bySession.get(owner).push({id: row.id, branch: row.branch, sha: row.sha.slice(0, 12), state: lastState(db, row.id)});
+  }
+  return [...bySession].map(([session, requests]) => ({session, requests}));
+}
+
 /// The owner a request was submitted for: the journal note carries `owner:<session>`.
 export function ownerOf(note) {
   const m = /(?:^|\s)owner:([A-Za-z0-9._:-]+)/.exec(String(note || ''));
@@ -144,14 +182,17 @@ export {sessionRole};
 /// door had its own, stricter copy - "an active lease, and yours" - while the runner admitted a top-level session by
 /// its ROLE with no lease at all: a top-level session with no lease was refused at the door for a request the lane
 /// would have landed, and asked the operator for a grant nobody needed.
+//
+// ADMISSION IS PER REQUEST, NOT PER LEASE (land-free, Victor 15/12). Measured on avell: two GREEN branches were refused
+// "the request names owner be99c6e8..., the lane is leased to orchestrator:224075fa...", and only an operator verb
+// moved it. Any TOP-LEVEL session (the ledger's role, sessionRole) asks for its own proven tip, in parallel with every
+// other one; the runner serializes only the merge (the train batches it). A lease excludes nobody: it is still how a
+// seat (orchestrator:*), which is not a ledger session, is admitted - and only that. A worker is refused by name.
 export function authority({home = os.homedir(), owner, now = Date.now() / 1000}) {
-  const held = leaseActive({home, now});
-  if (held.ok) {
-    if (owner !== held.lease.session) return {ok: false, cause: 'policy_refused', why: `the request names owner ${owner || '(none)'}, the lane is leased to ${held.lease.session}`};
-    return {ok: true, basis: 'lease', lease: held.lease, cause: null, why: null};
-  }
+  const lease = leaseActive({home, now});
+  if (lease.ok && owner && owner === lease.lease.session) return {ok: true, basis: 'lease', lease: lease.lease, cause: null, why: null};
   const role = sessionRole({home, owner});
-  if (!role.top_level) return {ok: false, wait: true, cause: 'no_lease', why: `${held.why}; and ${role.why}`};
+  if (!role.top_level) return {ok: false, cause: 'not_top_level', why: `only a top-level session lands its own work: ${role.why}`};
   return {ok: true, basis: 'role', lease: null, cause: null, why: null};
 }
 
@@ -160,8 +201,10 @@ export function authority({home = os.homedir(), owner, now = Date.now() / 1000})
 export function admit({home = os.homedir(), request, proofs, tip, now = Date.now() / 1000}) {
   const stop0 = stopped(home);
   if (stop0) return {ok: false, wait: true, cause: 'lane_stopped', why: `the lane is STOPPED since ${stop0.at} (${stop0.why}); the operator clears it with lane-owner.mjs clear`};
-  // AUTHORITY: a lease names ONE session; without one, a TOP-LEVEL SESSION still lands - by its role. A worker
-  // (a child or a subagent objective) is refused by name, and so is a request whose owner the ledger cannot place.
+  const hold0 = held(home);
+  if (hold0) return {ok: false, wait: true, cause: 'lane_held', why: `the lane is HELD since ${hold0.at} by ${hold0.by} (${hold0.why}); every request keeps its place until lane-owner.mjs release-hold`};
+  // AUTHORITY: a TOP-LEVEL SESSION lands by its role, whoever else is asking or holds a lease; a seat by its lease. A
+  // worker (a child or a subagent objective) is refused by name, and so is a request whose owner the ledger cannot place.
   const owner = ownerOf(request.note);
   const who = authority({home, owner, now});
   if (!who.ok) return {ok: false, ...(who.wait ? {wait: true} : {}), cause: who.cause, why: who.why};
@@ -185,6 +228,8 @@ export const LANE_BUG_CAUSES = ['owner_required', 'owner_stale', 'owner_ended', 
 export function rejectionStopsTheLane(payload = {}) {
   const text = `${payload.cause || ''} ${payload.detail || ''}`;
   const laneBug = LANE_BUG_CAUSES.find(c => text.includes(c)) || null;
+  // A WORKER ASKED (land-free): refused by name, nothing merged, and the lane keeps serving every other session.
+  if (String(payload.cause || '') === 'not_top_level') return {stop: false, lane_bug: null, why: 'a worker asked the lane; nothing was merged'};
   if (laneBug) return {stop: false, lane_bug: laneBug, why: 'the lane refused its own owner check; nothing was merged'};
   // A CONFLICT MERGES NOTHING (06/12): the branch cannot be applied to main, main is untouched, and the only work
   // left is a rebase - by the owner, not by a person clearing a stop. Measured the same afternoon: one conflict

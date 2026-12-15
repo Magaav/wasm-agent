@@ -1628,6 +1628,8 @@ if command -v node >/dev/null 2>&1; then
   # the id. Neither row pushes anything - the steps are injected - so both are shelf rows.
   check queue-resume node scripts/test-queue-resume.mjs
   check lane-owner node scripts/test-lane-owner.mjs
+  # LAND-FREE (15/12): two top-level sessions land in parallel, no lease, no operator verb (a stub remote).
+  check land-free-parallel node scripts/test-land-free-parallel.mjs
   check queue-order node scripts/test-queue-order.mjs
   check queue-status node scripts/test-queue-status-says-state.mjs
   # THE DOOR IN THE FILE EVERY CALLER ALREADY KNOWS (hunk 4): submit queues and lands nothing, the policy

@@ -76,6 +76,22 @@ with no measurement (`UNJUDGED deploy, release: ...`), because a lane nothing me
 reads green. The numbers come from `wa factory measure` and from the journals; a lane that loses its measurement is
 deleted or given one.
 
+## Who lands, and with whom (land-free, Victor 15/12)
+
+**Any top-level session lands its own proven branch, in parallel with every other one, with no lease and no operator
+verb.** Admission is per request (`scripts/lib/lane-lease.mjs` `authority`, the one rule the door `lane-owner.mjs
+request` and the runner `q-runner.mjs` both ask): the owner named on the request must be a top-level session in the
+node's ledger (no parent, not a `subagent`/`remote` task), and a subagent's shell (`WASM_AGENT_PROVENANCE=child`) is
+refused at the door. A worker's request is refused BY NAME (`not_top_level`) and never stops the lane. The runner
+serializes only the merge, and the train batches what can ride together.
+
+- **The lease excludes nobody.** It survives only as how a seat (`orchestrator:<uuid>`, which is not a ledger session)
+  is admitted. Two sessions asking while a seat holds the lease are both admitted (measured wall: "the lane is leased to
+  orchestrator:224075fa...", gone).
+- **HOLD is the operator's pause**: `lane-owner.mjs hold --why <reason>` makes the runner admit and land nothing (every
+  request keeps its place); `lane-owner.mjs release-hold` lets them go on. It is never a precondition to land.
+- **`lane-owner.mjs status`** says which sessions have requests in flight, one line per session.
+
 ## Batch ledger (first batch, 2026-09-29)
 
 | concern | branch tip | state | evidence carried |
