@@ -133,6 +133,15 @@ function M.own_child(parent, owner, name, tree)
     { tostring(parent or ''), tostring(owner or ''), name, name, name, tree, tree })[1]
 end
 
+-- Every session of `owner` bound to `tree` (any kind: a child, an operator session), newest first - who would share
+-- the checkout with a child started on it (subagents.lua, adoptable_tree). A trailing separator names the same tree.
+function M.tree_sessions(owner, tree)
+  tree = tostring(tree or ''):gsub('[/\\]+$', '')
+  if tree == '' then return {} end
+  return query("SELECT * FROM sessions WHERE user_id=? AND (worktree=? OR worktree=?) ORDER BY started_at DESC",
+    { tostring(owner or ''), tree, tree .. '/' })
+end
+
 -- The same rule the runtime applies (`in_session_tree`): the owner, then the parent chain up to the caller. A
 -- caller that names no session keeps the user scope.
 function M.in_tree(row, owner, caller)

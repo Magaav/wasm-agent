@@ -72,9 +72,12 @@ local BUILTIN = {
     schema_version = 1,
     id = "explore",
     builtin = true,
-    description = "Read-only investigation: search, read, navigate the code graph and diagnose. Cannot write or run a shell.",
+    -- The graph's sentence (and its words in the description) are added in M.profiles() together with the tool, when
+    -- the switch is on. Written here as well, an explore child on a node with the graph off was told to call a tool it
+    -- did not hold, and with it on the sentence was there twice (15/12).
+    description = "Read-only investigation: search, read and diagnose. Cannot write or run a shell.",
     instructions = "Investigate the task read-only and report what you found with exact file paths and line references."
-      .. " Do not modify anything." .. GRAPH_INSTRUCTIONS,
+      .. " Do not modify anything.",
     -- `graph` is read-only in effect: query/explain/path/caps/stats only read the index, and
     -- `index` rebuilds the node's own local graph.db. It reaches no external state, so a
     -- read-only investigator may use it. Without it, a child delegated code exploration is
@@ -179,7 +182,10 @@ function M.profiles()
       for _, name in ipairs(profile.allowed_tools or {}) do allowed[#allowed + 1] = name end
       if id == 'explore' or id == 'orchestration-worker' then allowed[#allowed + 1] = GRAPH_TOOL end
       copy.allowed_tools = allowed
-      if id == 'explore' then copy.instructions = tostring(profile.instructions) .. GRAPH_INSTRUCTIONS end
+      if id == 'explore' then
+        copy.instructions = tostring(profile.instructions) .. GRAPH_INSTRUCTIONS
+        copy.description = "Read-only investigation: search, read, navigate the code graph and diagnose. Cannot write or run a shell."
+      end
       profiles[id] = copy
     else
       profiles[id] = profile
@@ -1058,11 +1064,59 @@ end
 -- child session id, `worktree` by the tree it was bound to; either way it must be THIS session's own child, settled
 -- (a running one still writes there), and no live sibling may hold the same tree - two writers in one checkout is the
 -- conflict a worktree exists to prevent. Read before any shell is written, so a refusal leaves nothing behind.
+--
+-- A TREE THAT IS NOT THE DIRECT PREDECESSOR'S (15/12: three children were told in their prompt to work in an existing
+-- worktree, were bound to a fresh one, and fell back to bash or committed on the wrong branch). `worktree=<path>` alone
+-- also adopts a tree some other session of the same user was bound to, under one rule: EVERY session bound to it is
+-- settled (a child settled, any other session ended). The newest one that still holds it allocated is the binding
+-- inherited; a live holder, or a tree no session was bound to, is refused naming that rule.
+local function holder_live(cs, row)
+  if tostring(row.kind or '') == 'child' then
+    local current = cs.reap(row) or row
+    local state = tostring(current.state or '')
+    return not cs.SETTLED[state], state ~= '' and state or 'unsettled'
+  end
+  local ended = tonumber(row.ended_at or 0) or 0
+  return ended <= 0, ended > 0 and 'ended' or 'open'
+end
+local function live_holder(cs, ctx, tree, except)
+  for _, held in ipairs(cs.tree_sessions(ctx.user_id, tree)) do
+    if tostring(held.id) ~= tostring(except or '') then
+      local live, state = holder_live(cs, held)
+      if live then return held, state end
+    end
+  end
+end
+local function adoptable_tree(cs, ctx, tree)
+  local holders = cs.tree_sessions(ctx.user_id, tree)
+  if #holders == 0 then
+    return nil, { error = 'continue_from_unknown', effect = 'none', not_started = true, detail = 'no session of yours was bound to '
+      .. tree .. ': worktree= takes the tree of a settled child of this session, or of a settled session no live session holds'
+      .. ' (a checkout no wa session was bound to cannot be adopted; start the child without worktree= instead)' }
+  end
+  local owner
+  for _, held in ipairs(holders) do
+    local live, state = holder_live(cs, held)
+    if live then
+      return nil, { error = 'continue_from_worktree_in_use', effect = 'none', not_started = true, detail = 'the live session '
+        .. tostring(held.child_id ~= nil and held.child_id ~= '' and held.child_id or held.id) .. ' (' .. tostring(held.id) .. ', ' .. state
+        .. ') is bound to ' .. tree .. '; worktree= adopts a tree only when every session bound to it is settled - two writers never share one tree' }
+    end
+    if not owner and tostring(held.workspace_state or '') == 'allocated' then owner = held end
+  end
+  if not owner then
+    return nil, { error = 'continue_from_no_worktree', effect = 'none', not_started = true, detail = 'every session bound to ' .. tree
+      .. ' is settled, but none still holds it allocated (released or failed); start the child without worktree= instead' }
+  end
+  return owner
+end
+
 local function predecessor_of(args, ctx)
   local named = tostring(args.continue_from or '')
-  local tree = tostring(args.worktree or '')
+  local tree = tostring(args.worktree or ''):gsub('[/\\]+$', '')
   local cs = child_state()
   local row = cs.own_child(ctx.session_id, ctx.user_id, named, tree)
+  if not row and named == '' and tree ~= '' then return adoptable_tree(cs, ctx, tree) end
   if not row then
     return nil, { error = 'continue_from_unknown', effect = 'none', not_started = true, detail = 'no child of this session matches continue_from/worktree' }
   end
@@ -1078,6 +1132,11 @@ local function predecessor_of(args, ctx)
     if live and tostring(live.worktree or '') == bound then
       return nil, { error = 'continue_from_worktree_in_use', effect = 'none', not_started = true, detail = 'the live child ' .. id .. ' is already bound to ' .. bound }
     end
+  end
+  local other, other_state = live_holder(cs, ctx, bound, row.id)
+  if other then
+    return nil, { error = 'continue_from_worktree_in_use', effect = 'none', not_started = true, detail = 'the live session ' .. tostring(other.id)
+      .. ' (' .. tostring(other_state) .. ') is already bound to ' .. bound }
   end
   return row
 end
