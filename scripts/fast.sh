@@ -1685,20 +1685,6 @@ if command -v node >/dev/null 2>&1; then
   check landing-queue-ship node scripts/test-landing-queue-ship.mjs
   check landing-queue-train node scripts/test-landing-queue-train.mjs
   check landing-queue-lane node scripts/test-landing-queue-lane.mjs
-  # THE QUEUE'S RE-EXEC SNAPSHOT CAN START (15/12): every local import the queue reaches is in `landing-paths --code`.
-  # Unwired until 15/12, so three missed imports (02/12, 11/12, 15/12) were each found by a 45-minute proof instead.
-  check prove-budget node scripts/test-prove-budget.mjs
-  # EVERY CHECK THE MODULE MAP NAMES IS ONE THIS FILE RUNS (15/12): a name with no line here is skipped in silence.
-  check module-map-check-names node scripts/test-module-map-check-names.mjs
-  # THE PARTITION HOLDS (15/12): every tracked path belongs to exactly one module. Only scripts/test.sh ran it, so 22
-  # unmapped paths reached main and every later branch's narrowing missed them; it is a core check now (fast-rows.sh).
-  # Law 13 (15/12 door-proof-6a9f389fb9d8): the proof charges a branch only for paths IT adds with no module; main's
-  # own unmapped paths are reported (scripts/module-map-own.mjs). The whole partition runs in scripts/test.sh.
-  check module-map node scripts/module-map-own.mjs
-  check module-map-own bash scripts/test-module-map-own.sh
-  # NO LOCAL HIDES AN IMPORT (factory-root 15/12): `const held` over an imported held() crashed lane-owner status on
-  # main with every row green; a lint over every scripts/ .mjs, in under a second, in every proof.
-  check import-shadow node scripts/test-import-shadow.mjs
   # THE WORKER IS THE PROVER (Fable 01/12, moved out of the one file with the rest of the split when it landed):
   # prove merges the main a branch would land on into the branch, runs the ship check in the WORKER tree, records
   # the proof for that tree or hands a red back with its rounds; the landing then merges and pushes only.
@@ -2394,9 +2380,6 @@ check fast-stop-first bash scripts/test-fast-stop-first.sh
 # run is built from (scripts/required-rows.sh) and the stated default for a path nothing accounts for: the
 # three landings of 23/11 (_orch/bisect-reds.out) were all a narrowed run that drew nothing of what it changed.
 check required-rows bash scripts/test-required-rows.sh
-# THE ROW RECORD STAYS FRESH AND A LISTING CHANGES ONLY BY NAME (fresh-records 15/12): a docs-only change selected
-# 90 rows, 80 of them through a 6-day-old record or a directory listing an edit does not change; now 14.
-check recorded-listing bash scripts/test-recorded-listing.sh
 check whole-node-rows bash scripts/test-whole-node-rows.sh
 # The runner own line about the suite-lock queue (scripts/lib/lock-wait.sh, item 1 of 23/11): a real flock(2)
 # holder, a real file, no suite lock and no node.

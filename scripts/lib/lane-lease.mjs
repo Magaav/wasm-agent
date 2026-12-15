@@ -8,11 +8,8 @@
 //     a systemd user unit outside every wa process tree), which holds land.token. The 26/11 guard is untouched: no
 //     session ever merges, pushes or reads the token.
 //
-// THE STOP: a rejection that may have left something wrong writes STOPPED, and the runner takes nothing until the
-// operator clears it. A lane that keeps going after a red landing is how one bad change becomes three - but a red
-// found BEFORE the push (own_rows_red, a conflict, a stale proof) pushed nothing: main is what it was, and the next
-// request re-runs its own rows, so stopping for it only parks every other session behind one branch (15/12: #213's
-// own red stopped the lane for 24 min with #214 proven and waiting). rejectionStopsTheLane says which is which.
+// THE STOP: the first rejected landing writes STOPPED, and the runner takes nothing until the operator clears it.
+// A lane that keeps going after a red landing is how one bad change becomes three.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -356,11 +353,6 @@ export function rejectionStopsTheLane(payload = {}) {
   // re-requests and the door re-proves; the lane keeps serving.
   if (String(payload.cause || '') === 'stale_sha' || /TIP MOVED|proof is for|proven on/i.test(text)) {
     return {stop: false, lane_bug: null, why: 'the proof was for an older main: its owner re-requests and it is re-proved' };
-  }
-  // A BRANCH'S OWN RED IS ITS OWNER'S (factory-root 15/12): the rows ran on the candidate, before any push, so main
-  // never saw it. The request is closed for its owner (who is told), and the lane serves the next one.
-  if (['own_rows_red', 'rows_red'].includes(String(payload.cause || ''))) {
-    return {stop: false, lane_bug: null, why: 'the branch\'s own rows were red before any push: main is untouched; its owner fixes it and asks again'};
   }
   return {stop: true, lane_bug: null, why: null};
 }

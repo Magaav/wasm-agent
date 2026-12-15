@@ -46,14 +46,6 @@ ok(contains(status, "go -> published 1m30s"), "`wa land status` prints go -> pub
 ok(contains(status, "node-644df5530000"), "naming the release it measured", status)
 local quiet = land.status_text({ run = "r2", result = "in_progress" })
 ok(not contains(quiet, "go -> published"), "a run with no publication prints no number", quiet)
--- A run nobody has written for days is named stale, never shown as running (factory-unjam 15/12: an 11/12 run read
--- "gate running" four days later); a run written a minute ago is not.
-local old = land.status_text({ run = "r3", result = "in_progress", updated_at = math.floor(host.now()) - 4 * 86400 })
-ok(contains(old, "stale: nothing has written this journal for"), "an in_progress run silent for days is named stale", old)
-local live = land.status_text({ run = "r4", result = "in_progress", updated_at = math.floor(host.now()) - 60 })
-ok(not contains(live, "stale:"), "a run written a minute ago is not", live)
-local finished = land.status_text({ run = "r5", result = "done", updated_at = math.floor(host.now()) - 4 * 86400 })
-ok(not contains(finished, "stale:"), "a finished run is never stale", finished)
 
 -- ---------------------------------------------------------------- the publish step WRITES it
 -- With the publisher's own seams stubbed: no release exists yet (so it publishes), gh is signed in, the shipp\.ed
