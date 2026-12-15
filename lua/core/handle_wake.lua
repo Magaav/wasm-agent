@@ -88,7 +88,22 @@ end
 
 -- Schedule the one durable wake for one settled handle. Answers true when the wake exists (this
 -- process made it, or an earlier one already had).
+-- A TIMER IS NOT NEWS (factory-boring item 31, measured 13-14/12: a backgrounded `sleep` settled and woke the
+-- session for a turn about nothing). A call whose whole work is waiting - the `sleep` tool, or a shell command
+-- that is only `sleep <n>` - has no answer anybody waits on, so its settle schedules no wake. It answers true so
+-- the sweep marks it once and does not poll it again; `reported` stays false, so the next script in the scope is
+-- still told it finished (codemode_pending.announce).
+function M.timer_only(record)
+  if type(record) ~= "table" then return false end
+  local tool = tostring(record.tool or "")
+  if tool == "sleep" then return true end
+  if tool ~= "bash" and tool ~= "operation" then return false end
+  local command = tostring(record.command or ""):gsub("^%s+", ""):gsub("[%s;]+$", "")
+  return command:match("^sleep%s+[%d%.]+[smhd]?$") ~= nil
+end
+
 function M.schedule(session_id, scope, record, value)
+  if M.timer_only(record) then return true end
   local memory, pending, selfloop = dep("memory"), dep("codemode_pending"), dep("selfloop")
   local session = memory.session(session_id)
   if not session then return false end

@@ -6,6 +6,9 @@ local paths = dofile("lua/core/paths.lua")
 local platform = dofile("lua/core/platform.lua")
 local resources = dofile("lua/core/resources.lua")
 local command_output = dofile("lua/core/command_output.lua")
+-- Loaded at module load, never lazily: a row that swaps host for a stub after loading this module would
+-- otherwise resolve the dofile through the stub (lua_root_unreadable, factory-boring item 25).
+local exec_stdout = dofile("lua/core/exec_stdout.lua")
 local M = {}
 
 local function quote(value)
@@ -129,7 +132,7 @@ local function wave_admission(root,phase)
   if not envelope_ok or type(envelope)~='table' then return false,'wave entrypoint unreadable' end
   -- The entrypoint encodes a refusal as JSON with an actionable reason even when it exits
   -- non-zero, so decode its verdict rather than collapsing it into 'unavailable'.
-  local decoded_ok,decoded=pcall(json.decode,envelope.stdout or '{}')
+  local decoded_ok,decoded=pcall(json.decode,exec_stdout.full(envelope) or '')
   if not decoded_ok or type(decoded)~='table' then return false,'wave entrypoint wrote no verdict: '..tostring(envelope.stderr or ''):sub(1,200) end
   return decoded.ok==true,decoded.reason or decoded.mode or ('wave admission refused (exit '..tostring(envelope.code)..')')
 end
@@ -511,6 +514,22 @@ function M.ensure(memory, session_id, source_session_id, options)
   workspace.state = "allocated"
   workspace.error = ""
   return memory.set_session_workspace(session_id, workspace)
+end
+-- A REPLACEMENT CHILD IS BOUND TO ITS PREDECESSOR'S WORKTREE (factory-boring item 33: four continuation children on
+-- 14/12 could not edit the tree their predecessor left - workspace_path_outside_binding). The caller (subagents.start)
+-- has already proved the predecessor is a settled child of the same parent and that no live sibling holds the tree;
+-- this only copies a binding that still verifies, and records where it came from. Nothing is allocated or moved.
+function M.inherit(memory, session_id, predecessor_session_id)
+  local from = memory.session_workspace(predecessor_session_id)
+  if not from or from.state ~= 'allocated' or tostring(from.worktree or '') == '' then
+    return nil, 'continue_from_no_worktree: the predecessor holds no allocated worktree to continue in'
+  end
+  local verified, err = verify_binding(memory, predecessor_session_id, from)
+  if not verified then return nil, 'continue_from_worktree_invalid: ' .. tostring(err) end
+  local start_state = type(from.start_state) == 'table' and from.start_state or {}
+  start_state.continued_from = predecessor_session_id
+  return memory.set_session_workspace(session_id, { worktree = from.worktree, branch = verified.branch, required = true,
+    state = 'allocated', base_commit = from.base_commit, source_path = from.source_path, start_state = start_state, error = '' })
 end
 -- Read-only ownership/action hint for a failed root, including legacy broken
 -- records. It does not silently allocate or redirect any execution context.

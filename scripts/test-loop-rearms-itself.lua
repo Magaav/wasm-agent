@@ -69,8 +69,12 @@ check(tostring(row.prompt):find("WITHOUT arming a wake", 1, true) ~= nil,
   "the prompt names what happened, so the next turn starts from the fact")
 check(tostring(row.prompt):find("arm the next wake yourself", 1, true) ~= nil,
   "and it asks for the arm that was missing")
-check(tostring(row.prompt):find("cancel the loop", 1, true) ~= nil,
-  "and it lets a finished mission close its loop instead of spending turns for ever")
+-- factory-boring item 31: the end that really stops a finished loop is named, with this session's id - a cancelled
+-- wake is re-armed again while the notes hold a goal - and so is the way to wait on the operator without polling.
+check(tostring(row.prompt):find("wa session end " .. sid, 1, true) ~= nil,
+  "and it names the end that stops a finished loop, with this session's id: " .. tostring(row.prompt))
+check(tostring(row.prompt):find("waiting-on-operator:", 1, true) ~= nil,
+  "and how to wait on the operator without being re-armed")
 
 -- 2. ONE PER GAP: a second tick while the wake is armed adds nothing.
 local again = selfloop.rearm_stopped_loops(host.now(), { idle_seconds = 0 })
@@ -112,5 +116,20 @@ eq(#rearmed(dead), selfloop.REARM_LIMIT, "the loop was re-armed up to the bound,
 local bounded = selfloop.rearm_stopped_loops(host.now(), { idle_seconds = 0 })
 eq(#rearmed(dead), selfloop.REARM_LIMIT, "and the " .. selfloop.REARM_LIMIT .. "th re-arm is the last one")
 check(#armed(dead) == 0, "nothing is armed for a loop the node has stopped keeping")
+
+-- 5. WAITING ON THE OPERATOR (factory-boring item 31): notes that start with the marker hold the re-arm back by
+-- name, the session stays alive (not ended), and rewriting the notes without it resumes the loop.
+local waiting = loop_session("waiting-on-operator: which branch should land first?\n# mission\n- land it")
+local held = selfloop.rearm_stopped_loops(host.now(), { idle_seconds = 0 })
+eq(#armed(waiting), 0, "a session waiting on the operator is not re-armed")
+local named = false
+for _, reason in ipairs(held.reasons or {}) do
+  if reason == waiting .. ": the session waits on the operator" then named = true end
+end
+check(named, "and the hold is named: " .. json.encode(held.reasons))
+check(rows("SELECT ended_at FROM sessions WHERE id=?", { waiting })[1].ended_at == nil, "the session stays alive")
+selfloop.notes_write({ text = "# mission\n- land it (operator answered)" }, ctx(waiting))
+selfloop.rearm_stopped_loops(host.now(), { idle_seconds = 0 })
+eq(#armed(waiting), 1, "notes without the marker resume the loop")
 
 print("ok test-loop-rearms-itself: " .. checks .. " checks")

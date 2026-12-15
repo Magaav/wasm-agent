@@ -62,10 +62,15 @@ check(reach.all>=reach.total,'ALL_TOOLS covers the catalogue: '..json.encode(rea
 
 -- 3. A direct-call name refuses with its stated reason - never a TypeError, never a silent dispatch.
 local fenced=ask('const names='..json.encode(actual)..'; const out={};'
- ..' for(const n of names){ try{ const r=await tools[n]({}); out[n]=(r&&r.error)||("NO_ERROR:"+typeof r); }'
+ ..' for(const n of names){ try{ const r=await tools[n]({}); out[n]=(r&&(r.error||r.state))||("NO_ERROR:"+typeof r); }'
  ..' catch(e){ out[n]="THROW:"+String((e&&e.message)||e); } } return out;','direct-call refusals')
 for _,name in ipairs(actual)do
- if known[name] then
+ local requestable=dofile('lua/core/approve.lua').REQUESTABLE[name]
+ if known[name] and requestable then
+  -- Item 29 (operator 14/12): a requestable direct-call tool runs nothing in a script and files one
+  -- operator request instead (scripts/test-node-update-request.lua pins the whole path).
+  check(fenced[name]=='waiting_operator','a requestable direct-call tool files a request: '..name..' -> '..tostring(fenced[name]))
+ elseif known[name] then
   local text=tostring(fenced[name] or '')
   -- The guest surfaces a refusal either as the returned value or as a thrown error carrying the same
   -- object; both are the route. What must never appear is "does not exist" - the TypeError this

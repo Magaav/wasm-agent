@@ -219,6 +219,11 @@ function M.refusal(name, args, parameters, ctx)
   if type(contract) == 'table' and type(contract.field_intent) == 'function' then
     did, how = contract.field_intent(name, first, declared)
   end
+  -- A time word in another unit (`timeout_ms` for `timeout_seconds`) is answered with the converted value.
+  local converted = nil
+  if did and how == 'time' and type(contract) == 'table' and type(contract.time_convert) == 'function' and type(args) == 'table' then
+    converted = contract.time_convert(first, did, args[first])
+  end
   local shape = nil
   if did and type(contract) == 'table' and type(contract.shape_of) == 'function' then
     shape = contract.shape_of(declared[did])
@@ -236,6 +241,8 @@ function M.refusal(name, args, parameters, ctx)
     message = '`' .. tostring(name) .. '` does not take the argument `' .. first .. '` - its own schema '
       .. 'never declares that name, so nothing ran. It declares: ' .. list .. '.',
     fix = 'drop `' .. first .. '`' .. (did and (', did you mean `' .. did .. '`?') or '')
+      .. (converted and (' `' .. first .. ': ' .. tostring(args[first]) .. '` is `' .. did .. ': '
+        .. tostring(converted) .. '`.') or '')
       .. ' `' .. tostring(name) .. '` takes: ' .. list .. '.'
       .. (did and shape and (' `' .. did .. '` is ' .. shape .. '.') or ''),
     input = table.concat(unknown, ', '),
