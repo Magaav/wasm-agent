@@ -76,6 +76,60 @@ with no measurement (`UNJUDGED deploy, release: ...`), because a lane nothing me
 reads green. The numbers come from `wa factory measure` and from the journals; a lane that loses its measurement is
 deleted or given one.
 
+## Who lands, and with whom (land-free, Victor 15/12)
+
+**Any top-level session lands its own proven branch, in parallel with every other one, with no lease and no operator
+verb.** Admission is per request (`scripts/lib/lane-lease.mjs` `authority`, the one rule the door `lane-owner.mjs
+request` and the runner `q-runner.mjs` both ask): the owner named on the request must be a top-level session in the
+node's ledger (no parent, not a `subagent`/`remote` task), and a subagent's shell (`WASM_AGENT_PROVENANCE=child`) is
+refused at the door. A worker's request is refused BY NAME (`not_top_level`) and never stops the lane. The runner
+serializes only the merge, and the train batches what can ride together.
+
+- **The lease excludes nobody.** It survives only as how a seat (`orchestrator:<uuid>`, which is not a ledger session)
+  is admitted. Two sessions asking while a seat holds the lease are both admitted (measured wall: "the lane is leased to
+  orchestrator:224075fa...", gone).
+- **HOLD is the operator's pause**: `lane-owner.mjs hold --why <reason>` makes the runner admit and land nothing (every
+  request keeps its place); `lane-owner.mjs release-hold` lets them go on. It is never a precondition to land.
+- **`lane-owner.mjs status`** says which sessions have requests in flight, one line per session.
+- **An admitted request is the lane's to the end.** Once the runner admits it (a top-level owner, the exact tip, a
+  green proof of that tip), the owner's liveness is never asked again: the lander passes `--lane-admitted <id>`, and
+  `landing-queue.mjs land` checks only that the owner is a session of the ledger. A session that ended still lands; the
+  tip is still re-checked. The owner is told the verdict (`wa steer <owner> ...`, best-effort, logged in the lane audit).
+
+**What a rejection does depends on its class** (`scripts/lib/lane-lease.mjs` `rejectionClass`; the class is in the
+request's verdict payload):
+
+| class | causes | what happens |
+| --- | --- | --- |
+| `branch` | a red row the branch adds, a conflict, a moved tip, a refused policy (no green proof), a worker asking, a review that did not approve, any cause the list does not name | the SHA is closed; the owner fixes it and asks with a new commit |
+| `environment` | the lander's cap, the network or the remote (`remote_unreachable`: an empty `git ls-remote` is no longer read as a moved main), the disk, a busy database, a runner that died, the lane's own owner check | the runner re-queues the SAME SHA by itself: `re-queued: <cause> (<kind>), attempt n/3`, after 60/300/900 s; after 3 attempts it is rejected with class `environment`, and the owner's next `wa factory land` reopens it |
+
+`wa factory land <branch>` and `lane-owner.mjs request` print the `re-queued:` line. Neither class stops the lane
+except a red landing (a row the change turned red), which still writes STOPPED.
+
+**Who reviews.** A request that stops at `needs_review` - the size gate (more than 400 changed lines) or a reviewed path
+(the installer, a key, the keystore, the host boundary) - lands on an INDEPENDENT machine review: a read-only reviewer
+(the second-reader pattern) reads the exact proven diff and its verdict is recorded with
+`lane-owner.mjs review --id <n> --sha <sha> --verdict APPROVE|APPROVE_WITH_FIXES|REJECT --findings <text>`. Independence
+is read from the ledger: the reviewer is neither the owner nor its descendant, and the session recording it (read from
+the process lineage) is the reviewer or the session that started it - never the owner or its child. So the author's
+own subagent cannot review it; a coordinator's, or another top-level session's, can. APPROVE queues it again with
+`review: machine <session> APPROVE <sha12>`; APPROVE_WITH_FIXES and REJECT return it to the owner with the findings (a
+`branch` rejection). **The lane-policy guard needs the operator or a top-level session's own recorded self-review,
+never a machine review**: the lane's own rules, its admission code and the policy file are listed once, in
+`policies/landing-policy.json` `person`, and a machine review of a diff that touches one is refused by name and waits for
+`queue.mjs approve` - from the operator, or from a top-level session approving its own diff, recorded as a self-review
+(Victor 15/12: a top-level session is free and may self-approve, lane-policy diffs included). The lane does not start
+the reviewer itself.
+
+**A flaky row does not turn a proof red by itself** (`scripts/lib/proof-forgive.mjs`, called from `landing-queue.mjs
+prove`). The flaky list is the one `wa factory status` shows as `not charged (24h): flaky` (`<git dir>/wa-factory/
+items.tsv`, kind `flaky`, written by factory health and ship-check's confirmation). When every red row of a proof is on
+that list, each is re-run ALONE on the proof's tree (`scripts/lib/health-row.sh` `health_row_at`) and charged to the
+branch only if it is red alone AND the branch changes a path of a module whose `checks` name the row
+(`factory/module-map.json`). A row that did not run alone is never forgiven. A proof whose every red row was forgiven is
+green, its log says `forgiven <row>: <why>` for each, and its record carries `forgiven`.
+
 ## Batch ledger (first batch, 2026-09-29)
 
 | concern | branch tip | state | evidence carried |
@@ -127,6 +181,17 @@ Each of these cost real time in this batch; each has a cheap detector.
 | profiles live outside git | a subagent profile's model/limits changed and no one could date the change | the profile is live config; journal it, or record the effective limits on the child receipt |
 | machine-wide measurement | "20 rustc, 91% CPU" was counted across the whole box while other children built | sample the process tree, not the machine; state the sampling method with the number |
 | shared hot file | five branches each added one line to `scripts/test.sh`; three touched `subagents.rs` | make the gate discover tests by convention so a new test is a new file; one hot-file editor unlanded at a time |
+| two proofs of one branch (15/12) | two sessions proved `change/land-free` 33 min apart: two of the five slots, both then queued on the same suite and component locks in the one worktree, for one answer | `landing-queue.mjs prove` refuses a second prove of a live one as `prove_running`, naming the pid and owner; wait for its line in `landing-queue.mjs history` |
+| a queue import the snapshot lacks (02/12, 11/12, 15/12) | `landing-queue.mjs` (or a file it imports) imports a new local module that `QUEUE_CODE` does not list; a waiter re-executes from main's snapshot, cannot start, and is never granted - found three times by a red 45-minute proof on `landing-queue-lane` | `check prove-budget` (`scripts/test-prove-budget.mjs` case 8) follows every local import and fails in a second, naming the file to add to `QUEUE_CODE` |
+| a check name nothing runs (15/12) | `factory/module-map.json` named `prove-budget`, but `scripts/fast.sh` had no such line (only the full gate ran it), so every proof skipped it in silence - which is why the row above never caught its own bug | `check module-map-check-names` fails on any module-map check name `fast.sh` does not define; a new test needs its `check <name> ...` line in `fast.sh`, not only a module-map entry |
+| a red row that is not the branch's | a proof is red on a row the branch does not touch; the usual causes are a flaky row (`scripts/test-codemode-globals.lua` 15/12) or machine load | before working on it, read the flaky rows in `<git dir>/wa-factory/items.tsv` (kind `flaky`) and main's last verdict in `~/Work/missions/main-health.json`; prove re-runs a flaky-listed row alone and forgives it by name unless the branch touches its module (land-free item 5) |
+| a proof run from inside a wa turn (15/12) | `mission.sh prove` from a wa session ran the ship check under `wa serve` with `WASM_AGENT_IN_TURN=1`: install-guards and update-two-truths refused ("inside a turn running on the node it would replace") and were red, green in main-health | prove runs its ship check outside any wa process tree (`systemd-run --user`) without the turn markers, and says so on its first lines |
+| a file with no module (15/12) | 22 tracked paths (lua/core/mcp_events.lua, run_follow.lua, ten test rows, ...) reached main unmapped, because `scripts/test-module-map.mjs` ran only in the nightly full gate; the map was red on main and no proof selected checks for those files | `check module-map` is a core check (every proof runs it, ~6 s): a branch that adds a file names its module in `factory/module-map.json` (`row-<name>` for a Lua row, `lua-core-<name>` for a core file) or its own proof is red |
+| a branch's own red stops the whole lane (15/12) | #213's red at the door wrote STOPPED and #214, proven, waited 24 min for a person | a red found before the push (`own_rows_red`, `rows_red`, conflict, stale proof) rejects only that request; the owner is told, and told when a stop does happen, with the clear command (`rejectionStopsTheLane`, q-runner `onRejectedTold`) |
+| a generated file stale after merging main (15/12, 8 proofs) | `lua/core/refusal_codes.lua` etc. right on each side, stale on the merged tree | prove's merge runs `scripts/regenerate.sh` and amends what it wrote into the merge commit (test-landing-queue-prove 1e) |
+| rerere replays an old resolution (15/12, twice) | `rerere.enabled` is on in the operator's git config, so a queue merge silently reused a wrong resolution | every merge in landing-queue.mjs passes `-c rerere.enabled=false`; a source check in test-landing-queue-prove holds it |
+| a local hides an import (15/12) | `const held` over an imported `held()` crashed `lane-owner.mjs status` on main | `check import-shadow` (core): no scripts/ .mjs declares a name it imports |
+| too many proofs at once (15/12) | five slots on 16 cores: a proof alone took a median 625 s, with 4-6 beside it 1417 s, for no more proofs landed per hour (359 records) | the default is a fifth of the cores (`scripts/lib/prove-budget.mjs`, 3 on 16); `WA_PROVE_SLOTS` overrides |
 
 ## The landing procedure
 

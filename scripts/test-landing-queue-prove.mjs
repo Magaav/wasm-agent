@@ -170,6 +170,37 @@ async function proveLane() {
     && !/retest required/.test(landedOut) && runsOf(runs).length === 1, landedOut);
   check('...and its phases row spends nothing on checks', phases.length > 0 && phases.every(p => !Number(p.checks)), JSON.stringify(phases));
 
+  // (1e) DERIVED FILES FOLLOW THE MERGE (factory-root 15/12): 8 proofs that day went red on a generated file
+  // (lua/core/refusal_codes.lua, the module map) that was right on each side and stale only on the merged tree. The
+  // prove merge runs scripts/regenerate.sh and puts what it wrote into the merge commit.
+  {
+    const REGEN = [
+      '#!/usr/bin/env bash',
+      'mkdir -p gen; ls docs | sort > gen/derived.txt',
+      "if git status --porcelain -uall -- gen | grep -q .; then echo 'regenerate: changed gen/derived.txt'; echo 'regenerate: changed_count 1'; else echo 'regenerate: changed_count 0'; fi",
+      ''].join('\n');
+    // main already carries the stub ship check (an earlier case landed it); the branch adds only its generator.
+    branch('change/prove-regen', 'scripts/regenerate.sh', REGEN);
+    const RTREE = path.join(WORK, 'worker-tree-prove-regen');
+    git(CANONICAL, 'worktree', 'add', '-q', RTREE, 'change/prove-regen');
+    moveMain('docs/prove-regen-main.md', '# main moves under a branch with a generator\n', 'fixture: main moves before the regen proof');
+    const rp = prove('change/prove-regen', RTREE, {STUB_SHIP_RUNS: path.join(WORK, 'prove-regen-runs')});
+    const rpOut = rp.stdout + rp.stderr;
+    const files = git(CANONICAL, 'show', '--name-only', '--format=%s', 'change/prove-regen').trim().split('\n');
+    check('prove regenerates derived files on the merged tree and puts them in the merge commit (factory-root 15/12)',
+      rp.status === 0 && /regenerated after the merge: gen\/derived\.txt \(in the merge commit\)/.test(rpOut)
+      && /^merge origin\/main/.test(files[0]) && files.includes('gen/derived.txt')
+      && git(CANONICAL, 'show', 'change/prove-regen:gen/derived.txt').includes('prove-regen-main.md'), rpOut + '\n' + files.join(' '));
+  }
+  // EVERY AUTOMATED MERGE IGNORES rerere (factory-root 15/12): rerere.enabled is on in the operator's own git config,
+  // and twice that day a merge the queue made replayed an old, wrong resolution with no conflict shown.
+  {
+    const src = fs.readFileSync(path.join(path.dirname(CLI), 'landing-queue.mjs'), 'utf8');
+    const merges = src.split('\n').filter(l => /'merge', '(--no-ff|-q)'/.test(l));
+    check('every merge landing-queue makes passes -c rerere.enabled=false',
+      merges.length >= 6 && merges.every(l => l.includes("'rerere.enabled=false', 'merge'")), merges.filter(l => !l.includes('rerere.enabled=false')).join('\n'));
+  }
+
   // (4) A COMMIT AFTER THE PROOF VOIDS IT. The branch tip is another tree, so the proof does not cover what would be
   // pushed; the door proves it again, off the lease, and the landing is still a merge and a push.
   branch('change/prove-moved', 'docs/prove-moved.md', '# moves\n');
@@ -319,6 +350,46 @@ async function proveLane() {
       proves.every(p => p.code === 0) && runsOf(slotRuns).length === 3
         && slotNames.length === 3 && new Set(slotNames).size === 2 && slotNames.every(n => /^ship-base-work-[12]$/.test(n)),
       proves.map(p => p.code).join(',') + ' ' + JSON.stringify(slotNames) + proves.map(p => p.out).join('\n'));
+
+    // ONE PROOF PER BRANCH (factory-unjam, 15/12): two sessions proved change/land-free together, each in a slot, for
+    // one answer. A second prove of a branch whose prove is alive is refused by name, and the first one still ends.
+    const dupHold = path.join(WORK, 'prove-dup-hold');
+    const dupRuns = path.join(WORK, 'prove-dup-runs');
+    branch('change/dup', 'scripts/ship-check.sh', HOLD_STUB);
+    const dupTree = path.join(WORK, 'worker-tree-dup');
+    git(CANONICAL, 'worktree', 'add', '-q', dupTree, 'change/dup');
+    const dupEnv = {STUB_PROVE_HOLD: dupHold, STUB_SHIP_RUNS: dupRuns};
+    const first = lander(['prove', '--branch', 'change/dup', '--worktree', dupTree, '--owner', SESSION], dupEnv);
+    for (let i = 0; i < 200 && runsOf(dupRuns).length < 1; i++) await new Promise(r => setTimeout(r, 100));
+    const second = prove('change/dup', dupTree, dupEnv);
+    check('a second prove of a branch being proven is refused by name, naming the first',
+      second.status === 75 && /prove_running: change\/dup is already being proven by pid \d+/.test(second.stdout + second.stderr), second.stdout + second.stderr);
+    fs.writeFileSync(dupHold, 'go');
+    await first.ended;
+    check('...and the first prove still ends green, the only ship check that ran', first.code === 0 && runsOf(dupRuns).length === 1, first.out + JSON.stringify(runsOf(dupRuns)));
+    const after = prove('change/dup', dupTree, {STUB_PROVE_HOLD: dupHold, STUB_SHIP_RUNS: dupRuns});
+    check('...and once it has ended the branch can be proven again', after.status === 0, after.stdout + after.stderr);
+  }
+
+  // A PROOF IS JUDGED OUTSIDE ANY wa PROCESS TREE (factory-unjam 15/12): a prove started from a wa turn ran its ship
+  // check under `wa serve` with WASM_AGENT_IN_TURN=1, and the update rows refused there while main-health had them
+  // green. Under a wa ancestor (the WA_PROVE_UNDER_WA seam) the stub must see no turn marker and no prove above it.
+  {
+    const TRACE_STUB = '#!/usr/bin/env bash\nif [ "${1:-}" = --plan ]; then echo "plan narrow 1 row(s)"; exit 0; fi\n{ echo "turn=${WASM_AGENT_IN_TURN:-unset} session=${WASM_AGENT_SESSION_ID:-unset}"; p=$PPID; while [ "$p" -gt 1 ] 2>/dev/null; do echo "up: $(tr \'\\0\' \' \' < /proc/$p/cmdline 2>/dev/null)"; p=$(awk \'/^PPid:/{print $2}\' /proc/$p/status 2>/dev/null); done; } >> "${STUB_TRACE:-/dev/null}"\necho "stub ship-check green"; exit 0\n';
+    branch('change/under-wa', 'scripts/ship-check.sh', TRACE_STUB);
+    const tree = path.join(WORK, 'worker-tree-under-wa');
+    git(CANONICAL, 'worktree', 'add', '-q', tree, 'change/under-wa');
+    const trace = path.join(WORK, 'under-wa-trace');
+    const ran = prove('change/under-wa', tree, {WA_PROVE_UNDER_WA: '1', WASM_AGENT_IN_TURN: '1', WASM_AGENT_SESSION_ID: SESSION, STUB_TRACE: trace});
+    const said = ran.stdout + ran.stderr;
+    const seen = fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8') : '';
+    check('a prove under a wa ancestor is green and says where its ship check ran', ran.status === 0 && /this run is under wa/.test(said), said);
+    check('...and the ship check saw no turn or session marker', /turn=unset session=unset/.test(seen), seen);
+    if (/runs outside it \(systemd-run --user\)/.test(said)) {
+      check('...and no prove process above it: it ran outside the tree that started it', !/landing-queue\.mjs prove/.test(seen), seen);
+    } else {
+      console.log('note: systemd-run --user is not available to this row, so only the markers were judged: ' + said.split('\n').find(l => /systemd-run/.test(l)));
+    }
   }
 
   // A DIRTY TREE HAS NO SHA TO PROVE: the proof names the tree, so uncommitted work is refused by name.

@@ -71,6 +71,9 @@ local catalog = {
   schema('sessions', 'List sessions'),
   schema('read', 'Read a file'),
   schema('node_update', 'Update a node'),
+  -- The fenced example (item 29, 15/12): `node_update` in a script now files an operator request, so the
+  -- generic "a fenced tool refuses" case asks `session_worktree`, which is still direct-call only.
+  schema('session_worktree', 'Point a session at its worktree'),
   schema('tool_call', 'Outer facade'),
   schema('operation', 'Operations'),
 }
@@ -173,7 +176,7 @@ local scripts = {
   { label = 'trivial script', code = 'return 1' },
   { label = 'one tool call', code = 'const r = await tools.sessions({limit:2}); return r;' },
   { label = 'ten parallel calls', code = 'const rs = await Promise.all([1,2,3,4,5,6,7,8,9,10].map(i=>tools.sessions({limit:i}))); return rs.length;' },
-  { label = 'the fence is not in the guest tool table', code = 'return JSON.stringify({node_update:typeof tools.node_update,codemode:typeof tools.codemode,tool_call:typeof tools.tool_call,sessions:typeof tools.sessions});' },
+  { label = 'the fence is not in the guest tool table', code = 'return JSON.stringify({node_update:typeof tools.node_update,session_worktree:typeof tools.session_worktree,codemode:typeof tools.codemode,tool_call:typeof tools.tool_call,sessions:typeof tools.sessions});' },
   { label = 'discovery lists what cannot be called', code = 'const all = await searchTools("*",{limit:200}); return JSON.stringify(all.filter(t=>t.callable===false).map(t=>t.name));' },
   { label = 'discovery gives an outside tool its route', code = 'const all = await searchTools("*",{limit:200}); const s=all.find(t=>t.name==="node_update"); return JSON.stringify({callable:s.callable,route:s.route,schema:typeof s.schema});' },
   { label = 'describeTool gives a schema', code = 'const d = await describeTool("operation"); return JSON.stringify({callable:d.callable,route:typeof d.route,parameters:typeof d.parameters});' },
@@ -194,7 +197,7 @@ local scripts = {
   { label = 'showCall help', code = 'const help = await describeTool("showCall"); return typeof help;' },
   { label = 'the node capability registry', code = 'const caps = await capabilities(); return typeof caps;' },
   { label = 'an unknown global is refused', code = 'const nope = await describeTool("no_such_tool"); return JSON.stringify({null:nope===null,found:nope.found,error:nope.error,reason:typeof nope.reason,suggest:nope.suggestions.length});' },
-  { label = 'a fenced tool called from a script', code = 'return await tools.node_update({task:"x"});' },
+  { label = 'a fenced tool called from a script', code = 'return await tools.session_worktree({text:"x"});' },
   -- A tool called with no argument at all: the guest sends the literal text `undefined`, and the two loops
   -- must journal the SAME bytes for it. 13/11 fixed the parse (`normalize_args`); this case is the other
   -- half - the journal, the attempts reference and the telemetry hash must go through the same normaliser,
@@ -256,14 +259,37 @@ for _, script in ipairs(scripts) do
   check(native_calls == component_calls, script.label .. ': the same number of tools was dispatched on both paths')
 end
 
+-- node_update in a script (item 29, operator 14/12): it runs NOTHING and files ONE operator request on BOTH
+-- paths. Not in the field-for-field loop: the request id is minted per filing, so the value and the attempt's
+-- result hash differ by exactly that id. Compared here with the id taken out; nothing is dispatched on either.
+local requested = {}
+for _, which in ipairs({ 'native', 'component' }) do
+  local c = run_context('node_update request ' .. which)
+  dispatched = {}
+  policy.pin(memory, 'master', c)
+  local loop = which == 'native' and native or component
+  local result = loop.run(memory, { code = 'const r = await tools.node_update({task:"x"}); return JSON.stringify({state:r.state,effect:r.effect,tool:r.tool,id:/^req-/.test(String(r.request))});' },
+    'master', c, catalog, current_catalog, dispatch, execution)
+  check(result.ok == true, 'a script node_update files a request (' .. which .. '): ' .. text(result))
+  check(#dispatched == 0, 'a script node_update dispatches nothing (' .. which .. '): ' .. #dispatched)
+  requested[which] = text(decode(result.value))
+end
+check(requested.native == requested.component, 'node_update request: native ' .. requested.native .. ' vs component ' .. requested.component)
+local filed = decode(requested.native)
+check(type(filed) == 'table' and filed.state == 'waiting_operator' and filed.effect == 'none' and filed.tool == 'node_update' and filed.id == true,
+  'a script node_update answers waiting_operator with a request id: ' .. requested.native)
+
 -- Refusals unchanged, read the way the model reads them: the discovery view still marks the fenced
 -- names `callable:false` with their route, and the guest's own tool table still does not contain them.
-local listing = component.run(memory, { code = 'const all = await searchTools("select:node_update,tool_call,sessions"); return JSON.stringify(all.map(t=>({n:t.name,c:t.callable})));' },
+local listing = component.run(memory, { code = 'const all = await searchTools("select:node_update,session_worktree,tool_call,sessions"); return JSON.stringify(all.map(t=>({n:t.name,c:t.callable})));' },
   'master', ctx, catalog, current_catalog, dispatch, execution)
 local rows = decode(decode(listing.value))
 local seen = {}
 for _, row in ipairs(type(rows) == 'table' and rows or {}) do seen[row.n] = row.c end
-check(seen.node_update == false, 'node_update stays refused inside code mode: ' .. text(listing.value))
+check(seen.session_worktree == false, 'a fenced tool stays refused inside code mode: ' .. text(listing.value))
+-- node_update is still direct-call only (lua/core/codemode.lua DIRECT_ONLY): listed callable:false, and a
+-- script's call files a request instead of running (asserted above).
+check(seen.node_update == false, 'node_update stays listed callable:false inside code mode: ' .. text(listing.value))
 check(seen.tool_call == false, 'the outer facade stays refused inside code mode: ' .. text(listing.value))
 check(seen.sessions == true, 'a read tool stays callable inside code mode: ' .. text(listing.value))
 check(suite_dispatched >= 1, 'the parity suite dispatched tools through the real dispatcher: ' .. suite_dispatched)

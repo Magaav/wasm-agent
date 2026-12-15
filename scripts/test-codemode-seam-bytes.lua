@@ -10,6 +10,9 @@
 -- `remote` description, which gained one sentence naming the fetch/put capabilities (3014 -> 3224 bytes).
 -- RE-RECORDED 08/12 for change/subagent-in-script: `subagent` is callable in a top-level script now, so the
 -- `fenced` case asks `node_update` (still direct-call-only); that case's line is the only one that moved.
+-- RE-RECORDED 15/12 for factory-boring item 29: `node_update` in a script now files one operator request instead
+-- of refusing (lua/core/approve.lua REQUESTABLE), so it is no longer a fenced tool; the `fenced` case asks
+-- `session_worktree` (still DIRECT_ONLY in lua/core/codemode.lua), and that case's line is the one that moved.
 -- RE-RECORDED 10/12 for the select-schema-once change (bca8fa8f0): two lines moved, and only in the size and hash of
 -- the retained original. `global` (describeTool("showCall")): 1484 -> 793 bytes, the entry no longer repeats its help
 -- under `schema`. `listing` (searchTools("*")): 17961 -> 17959 bytes, the searchTools entry's clipped description is
@@ -50,7 +53,7 @@ local cases = {
   {'value',     'return 1'},
   {'console',   'console.log("hi"); text("there"); return 2'},
   {'tool',      'const r = await tools.capabilities({}); return {role:r.role, has_read:(r.capabilities || []).some(c => (c.name || c) === "read")}'},
-  {'fenced',    'try { await tools.node_update({task:"x"}); return "NO"; } catch (e) { return String((e && e.message) || e) }'},
+  {'fenced',    'try { await tools.session_worktree({action:"status"}); return "NO"; } catch (e) { return String((e && e.message) || e) }'},
   {'discovery', 'const a = await searchTools("capabilities"); return a.map(t => ({name:t.name, callable:t.callable, route:t.route}))'},
   {'global',    'const p = await describeTool("showCall"); return {name:p.name, callable:p.callable}'},
   {'throw',     'throw new Error("golden boom")'},

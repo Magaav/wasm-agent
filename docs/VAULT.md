@@ -620,16 +620,46 @@ registry, which does not reach the guest until sync lands), then `wa vault fleet
 `guest_not_vault_member`. A granted guest's key is a separate `ssh/<target>` with comment
 `wa-fleet-recovery <target> grant:<guest>`, never a copy of a master's.
 
-**Not yet: master-to-master sync.** There is no mesh path for vault values today, so this slice is
-**per-master enrollment**: each master enrols each target itself, and each authorized_keys line says
-`by:<master>` so one master's key is revocable alone. `wa vault fleet share <node> --to <master>` is the
-gate the sync will use; today it answers `fleet_sync_not_landed`. Honest boundary: the agent runs as the
-same OS user as the vault, so roles and grants are enforced by these commands, not by the OS.
+**Sync between masters** (`rust/wa-vault/src/fleet_sync.rs`). Enrol a target on one master, then
+`wa vault fleet share <node> --to <master> --out <file>` and, on that master, `wa vault fleet import <file>`:
+`ssh/<node>` and its record are re-sealed in the receiver's own vault and `wa ssh <node>` works there. The
+bundle (`wa-fleet-share-v1`, mode 0600) is sealed to the receiver's **mesh identity** - the ed25519
+`public_key` the verified roster carries for it, as X25519 (ephemeral key per bundle, SHA-256 KDF,
+XChaCha20-Poly1305 with the header as AAD) - and signed with the sender's `node.key`. Only that node's
+`node.key` opens it; the file, a guest or the relay carrying it see ciphertext. **Roles and keys for share
+and import come from the signed mesh roster** (`mesh-roster.json`, verified against the fleet key the node's
+`policy.json` pins as `mesh.roster_key`, docs/MESH.md section 1; `WASM_AGENT_MESH_ROSTER`/`WA_GRANT_POLICY` as
+wa-mesh resolves them), never from `wa nodes --json` alone: that list is the rendezvous' unsigned `/nodes`
+answer, and nothing overlays the signed roster onto it, so a rendezvous could otherwise hand out its own key
+for a master and receive the bundle. The signed roster carries levels, not roles: a live node at level 0-1 is
+a master, 2 and below a guest (the levels MESH.md section 1 assigns). The rendezvous answer is cross-checked
+against it and every disagreement refuses: no pinned key or no roster installed -> `roster_unsigned`; a roster
+that does not verify -> `roster_unverified:<why>`/`roster_expired`; a peer whose rendezvous key or role differs
+from the signed one, or that the signed roster does not name or has revoked -> `roster_disagrees:<node> <why>`;
+this node absent, revoked, given another role, or holding a `node.key` the signed roster does not name ->
+`roster_disagrees:<this node> ...`. Both ends then fail closed: sender or receiver not a master ->
+`guest_not_vault_member`; no key -> `peer_key_unknown`; another node's bundle -> `bundle_not_for_this_node`; a
+sender key that is not the signed roster's -> `bundle_sender_unverified`; any changed byte -> `bundle_tampered`.
+The roster's revision is not compared with a previously seen one - nothing on the read path does
+(`refuse_if_not_newer` in wa-mesh-core has no production caller) - so a rolled-back but validly signed and
+unexpired roster is accepted by this check: the rollback protection is who can write `mesh-roster.json`. `--out` is created new with mode
+0600: an existing path or a symlink is refused (`bundle_exists`), and the registry records the holder (or drops it,
+for `--revoke`) and audits `ok` only after the file was written; a failed write audits `failed:<reason>`. An
+import never overwrites an `ssh/<node>` this vault holds without a fleet record (`fleet_entry_unregistered`). `--revoke` makes a
+signed revocation: the receiver deletes its synced copy and keeps a per-target tombstone, so replaying an
+older share answers `bundle_superseded`. Import is idempotent (`already held`), never replaces the
+receiver's own enrollment (`kept`), and every share, receive and refusal is an audit line (`fleet-share`,
+`fleet-share-revoke`, `fleet-receive`, `fleet-receive-revoke`). The authorized_keys line keeps
+`by:<enrolling master>`, so removing it on the target revokes every master's copy at once. Limits: the
+wrap is classical X25519 (the mesh identity is ed25519; no ML-KEM crate is in the lockfile), and the file
+is the transport - carrying bundles automatically over the mesh is the next slice. Honest boundary: the
+agent runs as the same OS user as the vault, so roles and grants are enforced by these commands, not by
+the OS.
 
 ```text
 wa vault fleet enroll <node> --host <h> --user <u> [--port <p>] [--allow-classical-kex]
 wa vault fleet list | grant <guest> <target> | revoke <guest> <target> | remove <node>
-wa vault fleet share <node> --to <peer>
+wa vault fleet share <node> --to <master> --out <file> [--revoke]   # then on <master>: wa vault fleet import <file>
 wa vault fleet authorize --line '<public line>' [--file <authorized_keys>]   # on the target
 wa ssh <node> [-- <command> ...]
 ```
