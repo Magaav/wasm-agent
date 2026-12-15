@@ -176,8 +176,18 @@ function M.land(F, opts)
       local last = (detail.transitions or {})[#(detail.transitions or {})] or {}
       local state = tostring(last.state or "queued")
       facts[#facts + 1] = "#" .. tostring(request.id) .. " " .. at .. " is " .. state .. " since " .. tostring(last.at or request.submitted_at or "?")
+      -- AN ENVIRONMENT REJECTION RE-QUEUES THE SAME SHA (land-free): the door says so, with the attempt, instead of a
+      -- bare "queued" that reads like nothing happened.
+      if tostring(last.cause or ""):match("^re%-queued:") then facts[#facts + 1] = tostring(last.cause) end
       if state == "needs_review" then
         facts[#facts + 1] = "why: " .. tostring(last.evidence or "a reviewed path"):sub(1, 300)
+        -- WHO ENDS THE WAIT (land-free, Victor 15/12): an independent machine review, except for the lane-policy guard.
+        if tostring(last.evidence or ""):find("only a person", 1, true) then
+          facts[#facts + 1] = "the lane-policy guard: a PERSON approves this diff (policies/landing-policy.json person); a machine review is refused for it"
+        else
+          facts[#facts + 1] = "an independent machine review lands it: a reviewer that is not this session or its child reads the diff and records: node "
+            .. root .. "/scripts/lane-owner.mjs review --id " .. tostring(request.id) .. " --sha " .. sha .. " --verdict APPROVE --findings '<what it read>'"
+        end
         if not opts.approve then
           return answer(door, "waits for review", facts, again .. " --approve",
             "approve only a diff you have read: a top-level session's approval is a self-review and the audit line says so")
@@ -369,8 +379,18 @@ function M.release(F, opts)
 
   -- No release and no cut: has health judged this commit? (scripts/main-health.sh writes the one record.)
   local record = (F.health_record and F.health_record()) or decode(F.read(F.health_record_path())) or {}
-  if record.sha == sha and record.verdict == "green" then
+  -- GREEN IS ONE RULE (mission health-confirm-runs-rows, 14/12): the factory's health_record_green, the same one the
+  -- cut's admission reads - a record red in its full run is green here only with a confirmation that ran.
+  local record_green = (F.health_record_green and F.health_record_green(record)) or (not F.health_record_green and record.verdict == "green")
+  if record.sha == sha and record_green then
     facts[#facts + 1] = "factory health judged " .. short(sha) .. " green at " .. tostring(record.at)
+    if type(record.confirmed_alone) == "table" and type(record.confirmed_alone.rows) == "table" then
+      local parts = {}
+      for _, row in ipairs(record.confirmed_alone.rows) do
+        parts[#parts + 1] = tostring(row.row) .. " green alone " .. tostring(row.green) .. "/" .. tostring(row.ran)
+      end
+      if #parts > 0 then facts[#facts + 1] = "red in the full run, confirmed green alone: " .. table.concat(parts, ", ") end
+    end
     -- PEERS ARE NOT PART OF THIS NODE'S RELEASE (factory-steps-1-3 item A, measured 08/12): the last three cuts each
     -- published and then exited 1 on the openclaw peer deploy, so a release that had shipped read as failed. The
     -- cut publishes, signs and proves itself here; a peer takes the release when it is updated, and its failure is
@@ -387,7 +407,7 @@ function M.release(F, opts)
     facts[#facts + 1] = "factory health judged " .. short(sha) .. " " .. tostring(record.verdict) .. " at " .. tostring(record.at)
     for index, row in ipairs(type(record.failed) == "table" and record.failed or {}) do
       if index > 8 then break end
-      facts[#facts + 1] = "red: " .. (type(row) == "table" and tostring(row.name or json.encode(row)) or tostring(row)):sub(1, 200)
+      facts[#facts + 1] = "red: " .. (type(row) == "table" and tostring(row.row or row.name or json.encode(row)) or tostring(row)):sub(1, 200)
     end
     facts[#facts + 1] = "log: " .. tostring(record.log)
     return answer(door, "main is red", facts, "wa factory status", "a red main is not released: the health lane names what it reverted and what is left", 1)

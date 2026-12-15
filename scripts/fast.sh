@@ -1651,6 +1651,16 @@ if command -v node >/dev/null 2>&1; then
   # the id. Neither row pushes anything - the steps are injected - so both are shelf rows.
   check queue-resume node scripts/test-queue-resume.mjs
   check lane-owner node scripts/test-lane-owner.mjs
+  # LAND-FREE (15/12): two top-level sessions land in parallel, no lease, no operator verb (a stub remote).
+  check land-free-parallel node scripts/test-land-free-parallel.mjs
+  # LAND-FREE (15/12): an admitted request is the lane's to the end - an ended owner still lands, and is told.
+  check land-free-owner-ended node scripts/test-land-free-owner-ended.mjs
+  # LAND-FREE (15/12): a rejection has a class; an environment one re-queues the same sha with backoff.
+  check land-free-requeue node scripts/test-land-free-requeue.mjs
+  # LAND-FREE (15/12): a size-gated diff lands on an independent machine APPROVE; the lane-policy guard needs the operator or a top-level self-review.
+  check land-free-machine-review node scripts/test-land-free-machine-review.mjs
+  # LAND-FREE (15/12): a flaky-listed row red in a proof is re-run alone and forgiven by name when the branch does not touch its module.
+  check land-free-flaky node scripts/test-land-free-flaky.mjs
   check queue-order node scripts/test-queue-order.mjs
   check queue-status node scripts/test-queue-status-says-state.mjs
   # THE DOOR IN THE FILE EVERY CALLER ALREADY KNOWS (hunk 4): submit queues and lands nothing, the policy
@@ -1717,6 +1727,9 @@ check health-environment-broken bash scripts/test-health-environment-broken.sh
 check health-mass-red bash scripts/test-health-mass-red.sh
 check health-stopped-says-so bash scripts/test-health-stopped-says-so.sh
 check health-line bash scripts/test-health-line.sh
+# A CONFIRM RUNS THE ROW AND SAYS SO IN COUNTS (mission health-confirm-runs-rows, 14/12): green alone only when fast's
+# own verdict is ok, "green alone g/r" in the log, a 0-row confirm blocks, and only main-health.sh turns the record green.
+check health-confirm-runs-rows bash scripts/test-health-confirm-runs-rows.sh
 check store-lock-watch bash scripts/test-store-lock-watch.sh
 WA_BIN="$bin" check memory-setup-once bash scripts/test-memory-setup-once.sh
 check factory-artifact bash scripts/test-factory-artifact.sh
