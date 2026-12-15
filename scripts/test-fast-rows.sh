@@ -591,4 +591,34 @@ ok
 # THE PLAN DERIVATION USES THE ONE RULE (scripts/required-rows.sh): a lib nobody calls is a rule nobody enforces.
 grep -q 'wa_fast_plan_drop_reason' "$ROOT/scripts/required-rows.sh" || fail "scripts/required-rows.sh does not apply the drop rule a plan needs"
 ok
+# ---- item 15: a CHECK NAME in WA_FAST_ROWS is a check, not an unknown row (factory-boring, measured 13-14/12) -------
+runner="$WORK/runner.sh"
+printf '%s\n' 'check fast-rows bash scripts/test-fast-rows.sh' 'WA_BIN="$bin" check memory-setup-once bash scripts/test-memory-setup-once.sh' \
+  '  check_alone pty-load bash scripts/test-pty-load.sh' '# check not-a-check bash scripts/test-nope.sh' > "$runner"
+wa_fast_request_split fast-rows "$runner" "$WORK/r.rows" "$WORK/r.checks" || fail "a check name could not be split"
+[ "$(cat "$WORK/r.checks")" = fast-rows ] && [ ! -s "$WORK/r.rows" ] || fail "a bare check name is not a check: rows=$(cat "$WORK/r.rows") checks=$(cat "$WORK/r.checks")"
+ok
+wa_fast_request_split 'scripts/test-alpha.lua, memory-setup-once scripts/test-pty-load.sh' "$runner" "$WORK/r.rows" "$WORK/r.checks"
+[ "$(cat "$WORK/r.rows")" = scripts/test-alpha.lua ] || fail "the Lua row of a mixed request is lost: $(cat "$WORK/r.rows")"
+[ "$(tr '\n' ' ' < "$WORK/r.checks")" = 'memory-setup-once pty-load ' ] || fail "an env-prefixed check or a check named by its script is lost: $(cat "$WORK/r.checks")"
+ok
+# A row's or check's own path is a NAME even though it is a file (measured on this branch: WA_FAST_ROWS=scripts/test-fast-rows.sh
+# was read as a request file, its bash lines as row names, and the run widened to the whole suite).
+wa_fast_request_split scripts/test-pty-load.sh "$runner" "$WORK/r.rows" "$WORK/r.checks"
+[ "$(cat "$WORK/r.checks")" = pty-load ] && [ ! -s "$WORK/r.rows" ] || fail "a check's script path alone is not that check: rows=$(head -3 "$WORK/r.rows")"
+ok
+printf '%s\n' fast-rows scripts/test-beta.lua > "$WORK/r.file"
+wa_fast_request_split "$WORK/r.file" "$runner" "$WORK/r.rows" "$WORK/r.checks"
+[ "$(cat "$WORK/r.rows")" = scripts/test-beta.lua ] && [ "$(cat "$WORK/r.checks")" = fast-rows ] || fail "a request FILE naming a check is not split"
+ok
+# An unknown name stays a row name, so the filter still refuses it BY NAME (never a silent drop); a commented line is no check.
+wa_fast_request_split 'not-a-check' "$runner" "$WORK/r.rows" "$WORK/r.checks"
+[ "$(cat "$WORK/r.rows")" = not-a-check ] && [ ! -s "$WORK/r.checks" ] || fail "an unknown or commented name became a check"
+unknown_status=0; unknown_err="$(wa_fast_row_filter "$candidates" "$WORK/r.rows" 2>&1 >/dev/null)" || unknown_status=$?
+[ "$unknown_status" = 2 ] && grep -q 'fast_narrow:unknown_row: not-a-check' <<< "$unknown_err" || fail "an unknown name is not refused by name: $unknown_err"
+ok
+# The real runner: the split is what fast.sh calls, and it makes a checks-only request a run of those checks ALONE.
+grep -q 'wa_fast_request_split "$WA_FAST_ROWS"' "$ROOT/scripts/fast.sh" || fail "scripts/fast.sh does not split WA_FAST_ROWS into rows and checks"
+wa_fast_is_check "$ROOT/scripts/fast.sh" fast-rows || fail "the real runner's fast-rows check is not recognised"
+ok
 echo "fast-rows ok ($checks checks)"
