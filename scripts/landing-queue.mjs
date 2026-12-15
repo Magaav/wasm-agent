@@ -2873,6 +2873,14 @@ async function commandLand(options) {
     // (or nothing, when the branch was already contained) - never a merge some other landing left in the tree - and
     // origin/main is still the base this landing merged onto.
     const remoteNow = gitOk(canonical, ['ls-remote', 'origin', 'refs/heads/main']).trim().split(/\s+/)[0];
+    // AN EMPTY ANSWER IS THE REMOTE, NOT A MOVED MAIN (land-free; #206, a GitHub outage: `git ls-remote` silent 20 s). It
+    // was read as "origin/main moved to  while this landing held the lease" - an empty sha - and rejected `other`, for
+    // good. It is named for what it is, so the lane re-queues the same sha (lib/lane-lease.mjs rejectionClass).
+    if (!remoteNow) {
+      const rollback = proveRollback(lane, dir, db, id, headAt);
+      finish('refused', `remote_unreachable: git ls-remote origin answered nothing; rolled back to ${headAt.slice(0, 12)} (${rollback.line})`);
+      throw new QueueError(`remote_unreachable: git ls-remote origin answered nothing before the push. Nothing was pushed; the merge was rolled back (${rollback.line}).`, 75, 'remote_unreachable');
+    }
     const line = gitOk(canonical, ['rev-list', '--first-parent', `${upstream}..${merged}`]).trim().split('\n').filter(Boolean);
     // A train's first-parent line is exactly its own merges: the holder's, then each rider's.
     const ours = new Set([holderMerge, ...train.map(t => t.merge)].filter(sha => sha !== headAt));

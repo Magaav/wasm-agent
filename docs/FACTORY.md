@@ -96,6 +96,17 @@ serializes only the merge, and the train batches what can ride together.
   `landing-queue.mjs land` checks only that the owner is a session of the ledger. A session that ended still lands; the
   tip is still re-checked. The owner is told the verdict (`wa steer <owner> ...`, best-effort, logged in the lane audit).
 
+**What a rejection does depends on its class** (`scripts/lib/lane-lease.mjs` `rejectionClass`; the class is in the
+request's verdict payload):
+
+| class | causes | what happens |
+| --- | --- | --- |
+| `branch` | a red row the branch adds, a conflict, a moved tip, a refused policy (no green proof), a worker asking, a review that did not approve, any cause the list does not name | the SHA is closed; the owner fixes it and asks with a new commit |
+| `environment` | the lander's cap, the network or the remote (`remote_unreachable`: an empty `git ls-remote` is no longer read as a moved main), the disk, a busy database, a runner that died, the lane's own owner check | the runner re-queues the SAME SHA by itself: `re-queued: <cause> (<kind>), attempt n/3`, after 60/300/900 s; after 3 attempts it is rejected with class `environment`, and the owner's next `wa factory land` reopens it |
+
+`wa factory land <branch>` and `lane-owner.mjs request` print the `re-queued:` line. Neither class stops the lane
+except a red landing (a row the change turned red), which still writes STOPPED.
+
 ## Batch ledger (first batch, 2026-09-29)
 
 | concern | branch tip | state | evidence carried |

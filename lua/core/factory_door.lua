@@ -176,6 +176,9 @@ function M.land(F, opts)
       local last = (detail.transitions or {})[#(detail.transitions or {})] or {}
       local state = tostring(last.state or "queued")
       facts[#facts + 1] = "#" .. tostring(request.id) .. " " .. at .. " is " .. state .. " since " .. tostring(last.at or request.submitted_at or "?")
+      -- AN ENVIRONMENT REJECTION RE-QUEUES THE SAME SHA (land-free): the door says so, with the attempt, instead of a
+      -- bare "queued" that reads like nothing happened.
+      if tostring(last.cause or ""):match("^re%-queued:") then facts[#facts + 1] = tostring(last.cause) end
       if state == "needs_review" then
         facts[#facts + 1] = "why: " .. tostring(last.evidence or "a reviewed path"):sub(1, 300)
         if not opts.approve then

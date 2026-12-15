@@ -2474,6 +2474,17 @@
       "note": "one factory-shell file: the land-free row of the land lane (docs/missions/land-free.md)"
     },
     {
+      "id": "shell-test-land-free-requeue",
+      "kind": "shell",
+      "paths": [
+        "scripts/test-land-free-requeue.mjs"
+      ],
+      "checks": [
+        "land-free-requeue"
+      ],
+      "note": "one factory-shell file: the land-free row of the land lane (docs/missions/land-free.md)"
+    },
+    {
       "id": "skills",
       "kind": "docs",
       "paths": [
@@ -16478,6 +16489,7 @@
         "fast-row-environment",
         "fence-card-pty",
         "jump-to-bottom-pty",
+        "land-free-requeue",
         "links-plugin-pty",
         "lua-tree-manifest",
         "mcp-list-pty",
@@ -26835,6 +26847,7 @@
         "health-end-to-end",
         "instructions",
         "land-free-owner-ended",
+        "land-free-requeue",
         "landing-baseline",
         "landing-queue",
         "landing-queue-delta",
@@ -26893,6 +26906,7 @@
         "features-registry",
         "instructions",
         "land-free-parallel",
+        "land-free-requeue",
         "lane-owner",
         "lua-tree-manifest",
         "one-release-path",
@@ -28127,6 +28141,7 @@
         "instructions",
         "land-free-owner-ended",
         "land-free-parallel",
+        "land-free-requeue",
         "lane-owner",
         "lua-tree-manifest",
         "one-release-path",
@@ -28318,6 +28333,7 @@
         "fast-rows",
         "features-registry",
         "instructions",
+        "land-free-requeue",
         "landing-queue",
         "lane-owner",
         "lua-tree-manifest",
@@ -29230,6 +29246,7 @@
         "instructions",
         "land-free-owner-ended",
         "land-free-parallel",
+        "land-free-requeue",
         "lane-owner",
         "lua-tree-manifest",
         "one-release-path",

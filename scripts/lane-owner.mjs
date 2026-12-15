@@ -180,6 +180,9 @@ if (cmd === 'grant') {
         const again = reopenRejected(db, queued.id, {why: `requested again by its owner ${session}`, home, by: 'its owner'});
         if (!again.ok) refuse(3, `refused: #${queued.id} ${branch}@${sha.slice(0, 12)} was rejected and stays closed - ${again.why}. Nothing was queued.`);
       }
+      // THE LANE ALREADY PUT IT BACK (land-free): an environment rejection re-queues the same sha by itself; say so.
+      const last = db.prepare('SELECT cause FROM transitions WHERE req = ? ORDER BY id DESC LIMIT 1').get(queued.id);
+      if (last && String(last.cause || '').startsWith('re-queued:')) say(`#${queued.id} ${branch}@${sha.slice(0, 12)} ${last.cause}`);
     } finally { db.close(); }
   }
   let review = null;

@@ -221,6 +221,34 @@ export function admit({home = os.homedir(), request, proofs, tip, now = Date.now
 // rejection is an answer, and reopening it would be a way to land it anyway.
 export const LANE_BUG_CAUSES = ['owner_required', 'owner_stale', 'owner_ended', 'owner_unknown', 'owner_unverifiable', 'owner_not_a_session_id'];
 
+// EVERY REJECTION HAS A CLASS (land-free, Victor 15/12). Measured: #199 `landing-queue land hit its 30 min cap` and #206 a
+// GitHub outage (`git ls-remote` silent for 20 s) were both `rejected other`, then "was rejected and stays closed" -
+// the only way back was a new commit and a new proof, for a branch nothing was wrong with.
+//   * `branch`: something the BRANCH did or lacks - a red row it adds, a conflict, a moved tip, a refused policy, a
+//     worker asking, a review that did not approve. It closes the SHA: the owner fixes it and asks with a new commit.
+//   * `environment`: something the MACHINE did - the lander's cap, the network or the remote, the disk, a busy
+//     database, a runner that died, the lane's own bug. The runner re-queues the SAME SHA by itself, with backoff,
+//     at most ENVIRONMENT_ATTEMPTS times, each one logged; only then is it rejected (and the owner may ask again).
+// An unknown cause is `branch`: a re-queue is spent only on a cause this list names.
+export const ENVIRONMENT_ATTEMPTS = 3;
+export const ENVIRONMENT_BACKOFF_S = [60, 300, 900];
+const ENVIRONMENT_CAUSES = [
+  [/hit its \d+ min cap/i, 'cap'],
+  [/remote_unreachable|could not resolve host|unable to access '|connection (?:timed out|refused|reset)|network is unreachable|remote end hung up|early eof|returned error: 5\d\d|origin\/main moved to {2}/i, 'network'],
+  [/enospc|no space left on device|disk_full/i, 'disk'],
+  [/db_busy|database is locked/i, 'db_busy'],
+  [/runner died|lander died|killed by signal|SIGKILL/i, 'runner died'],
+  [/component_gate_unknown|cargo_missing|canonical_unreadable|baseline_unavailable/, 'lane'],
+];
+export function rejectionClass(payload = {}) {
+  const text = `${payload.cause || ''} ${typeof payload.detail === 'string' ? payload.detail : JSON.stringify(payload.detail ?? '')}`;
+  if (String(payload.class || '') === 'environment') return {klass: 'environment', kind: payload.kind || 'environment', why: 'recorded as environment'};
+  for (const [re, kind] of ENVIRONMENT_CAUSES) if (re.test(text)) return {klass: 'environment', kind, why: `the machine, not the branch: ${kind}`};
+  const laneBug = LANE_BUG_CAUSES.find(c => text.includes(c));
+  if (laneBug) return {klass: 'environment', kind: 'lane bug', why: `the lane's own owner check: ${laneBug}`};
+  return {klass: 'branch', kind: String(payload.cause || 'other'), why: 'the branch: it closes this sha'};
+}
+
 /// DOES THIS REJECTION STOP THE LANE? {stop, lane_bug}. The stop exists for a red landing - a change that would
 /// break main. A rejection the lane made for one of its own named bugs merged nothing and judged nothing about
 /// the change (06/12: owner_ended on a working session stopped the lane twice in an afternoon, each time until
@@ -230,6 +258,10 @@ export function rejectionStopsTheLane(payload = {}) {
   const laneBug = LANE_BUG_CAUSES.find(c => text.includes(c)) || null;
   // A WORKER ASKED (land-free): refused by name, nothing merged, and the lane keeps serving every other session.
   if (String(payload.cause || '') === 'not_top_level') return {stop: false, lane_bug: null, why: 'a worker asked the lane; nothing was merged'};
+  // THE MACHINE IS NOT A RED LANDING (land-free): an environment rejection merged nothing onto main and judged nothing
+  // about the change; it is re-queued (or, its attempts spent, closed for its owner to ask again), never a stop.
+  const klass = rejectionClass(payload);
+  if (klass.klass === 'environment' && !laneBug) return {stop: false, lane_bug: null, why: `environment (${klass.kind}): the machine, not the change`};
   if (laneBug) return {stop: false, lane_bug: laneBug, why: 'the lane refused its own owner check; nothing was merged'};
   // A CONFLICT MERGES NOTHING (06/12): the branch cannot be applied to main, main is untouched, and the only work
   // left is a rebase - by the owner, not by a person clearing a stop. Measured the same afternoon: one conflict
@@ -256,8 +288,12 @@ export function reopenRejected(db, id, {why, home = os.homedir(), by = 'the oper
   if (!row) return {ok: false, why: `request ${n} has no verdict: it is not closed, so there is nothing to reopen`};
   if (row.verdict !== 'rejected') return {ok: false, why: `request ${n} was ${row.verdict}, not rejected: only a rejection is reopened`};
   const text = `${row.cause || ''} ${row.payload || ''}`;
-  const laneBug = LANE_BUG_CAUSES.find(c => text.includes(c));
-  if (!laneBug) return {ok: false, why: `request ${n} was rejected for ${row.cause || 'an unknown cause'}, not a lane bug (${LANE_BUG_CAUSES.join(', ')}): it stays closed`};
+  // A LANE BUG OR AN ENVIRONMENT CLASS REOPENS (land-free): either one judged nothing about the change.
+  let recorded = {};
+  try { recorded = JSON.parse(row.payload || '{}') || {}; } catch { recorded = {}; }
+  const klass = rejectionClass({cause: row.cause, detail: text, class: recorded.class});
+  const laneBug = LANE_BUG_CAUSES.find(c => text.includes(c)) || (klass.klass === 'environment' ? `environment:${klass.kind}` : null);
+  if (!laneBug) return {ok: false, why: `request ${n} was rejected for ${row.cause || 'an unknown cause'} (class branch), not a lane bug (${LANE_BUG_CAUSES.join(', ')}) or the environment: it stays closed`};
   db.exec('BEGIN IMMEDIATE');
   try {
     db.prepare('DELETE FROM verdicts WHERE req = ?').run(n);
