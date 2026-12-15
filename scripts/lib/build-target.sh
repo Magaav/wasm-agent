@@ -988,7 +988,7 @@ wa_build_host_lock() {
   # session's own run, which is not restricted by this lock at all). Nothing here is a bypass and nothing
   # here is silent: the build does not happen, and the sentence says why.
   if [ "${WASM_AGENT_BUILD_LOCK:-}" = refuse ]; then
-    printf 'build_lock_not_granted: this session is a child and its parent did not grant the build lock, so it may not queue for the node-wide build lock; nothing was built. Hand the work off instead (wa factory land <branch> proves it in the lane).\n' >&2
+    printf 'build_lock_not_granted: this session is a child and its parent did not grant the build lock, so it may not queue for the node-wide build lock; nothing was built. Either the parent spawns this child again with the grant (spawn(prompt, {build=true})), or the child commits and hands the build off (wa factory land <branch> proves and builds it in the lane).\n' >&2
     return 3
   fi
   if [ "${WA_BUILD_HOST_LOCK_HELD:-}" = 1 ]; then "$@"; return $?; fi
@@ -1002,6 +1002,12 @@ wa_build_host_lock() {
     # -o: the lock is the wait's, never a child's. A build that leaves a compiler or a test behind must
     # not keep the node's build queue blocked after it exits.
     lock_started=$(wa_build_now_ms)
+    # SAY THE WAIT BEFORE IT, NOT AFTER (15/12): an agent behind another build saw nothing for up to an hour and
+    # started a second build or gave up. A busy lock is named once, with the wait's bound, before queueing.
+    if ! flock -n -o 8; then
+      printf 'onebuild: another build holds the node build lock; queueing (up to %ss, one heavy build at a time)\n' \
+        "${WA_BUILD_HOST_LOCK_WAIT:-3600}" >&2
+    fi
     if ! flock -o -w "${WA_BUILD_HOST_LOCK_WAIT:-3600}" 8; then
       printf 'onebuild: waited %ss for the node build lock and gave up; building anyway (WA_BUILD_HOST_LOCK_WAIT raises the wait)\n' \
         "${WA_BUILD_HOST_LOCK_WAIT:-3600}" >&2

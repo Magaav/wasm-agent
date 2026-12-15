@@ -1702,6 +1702,9 @@ if command -v node >/dev/null 2>&1; then
   # main with every row green; a lint over every scripts/ .mjs, in under a second, in every proof.
   check import-shadow node scripts/test-import-shadow.mjs
   check trap-guards node scripts/test-trap-guards.mjs
+  # THE BUILD LOCK SAYS ITS WAIT FIRST (15/12): a busy lock is named before the queue, and an ungranted child is
+  # told both ways out (the grant, or the hand-off). Hermetic: a scratch lock, never the node's.
+  check onebuild-says bash scripts/test-onebuild-says.sh
   check module-map-merge bash scripts/test-module-map-merge.sh
   # THE WORKER IS THE PROVER (Fable 01/12, moved out of the one file with the rest of the split when it landed):
   # prove merges the main a branch would land on into the branch, runs the ship check in the WORKER tree, records
