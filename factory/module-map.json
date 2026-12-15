@@ -4107,7 +4107,8 @@
       "id": "row-bash-ended",
       "kind": "test",
       "paths": [
-        "scripts/test-bash-ended.lua"
+        "scripts/test-bash-ended.lua",
+        "scripts/test-bash-fails-loudly.lua"
       ],
       "checks": [
         "scripts/test-bash-ended.lua"
@@ -12479,7 +12480,8 @@
       "id": "lua-core-bash-result",
       "kind": "lua",
       "paths": [
-        "lua/core/bash_result.lua"
+        "lua/core/bash_result.lua",
+        "lua/core/bash_fails.lua"
       ],
       "checks": [
         "anthropic-api-key",
