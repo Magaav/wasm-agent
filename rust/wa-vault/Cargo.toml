@@ -20,7 +20,16 @@ description = "The vault as a component: per-entry XChaCha20-Poly1305 secrets, b
 # - `serde`/`serde_json`: the vault document on disk. It holds ciphertext and metadata only; the
 #   WIT seam (`wit/vault/vault.wit`) is typed records, so no JSON crosses into a component.
 # - `zeroize`: opened values, ed25519 seeds and the root data key are wiped when the operation ends.
+# - `curve25519-dalek`: the fleet-sync envelope seals to a master's mesh identity (its ed25519 key, as
+#   X25519); ring has no static X25519 and no Edwards-to-Montgomery map. Already in the lockfile (wa-mesh-core).
+# - `wa-host-support`: the one owner of `<home>` resolution, for this node's `node.key`.
+# - `wa-mesh-core`: the signed mesh roster's parser and verifier (docs/MESH.md section 1). A fleet share
+#   takes the recipient's and the sender's role and key from it, never from the rendezvous alone. Pure
+#   logic (serde, sha2, wa-grant-policy); the ed25519 verify is ring's, supplied here.
 [dependencies]
+curve25519-dalek = "4.1"
+wa-mesh-core = { path = "../wa-mesh-core" }
+wa-host-support = { path = "../wa-host-support" }
 wa-keystore = { path = "../wa-keystore" }
 chacha20poly1305 = "0.10"
 ring = "0.17"

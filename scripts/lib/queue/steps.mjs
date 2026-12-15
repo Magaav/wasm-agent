@@ -143,6 +143,9 @@ export function landingQueueLand({canonical, script = null, env = {}, args = []}
     const others = train && Array.isArray(train.with) ? train.with.filter((b) => b && b !== request.branch) : [];
     const cap = others.length ? CAPS.rows * 2 : CAPS.rows;
     const land = ['land', '--branch', request.branch, '--repo', canonical, '--owner', owner];
+    // ADMITTED IS OWNED TO THE END (land-free 15/12): the lane admitted this request, so landing-queue does not ask
+    // whether its owner is still alive - #205 was approved, then rejected owner_stale after 3631 s of a quiet owner.
+    land.push('--lane-admitted', String(request.id));
     const out = await run(process.execPath, [script || path.join(canonical, 'scripts', 'landing-queue.mjs'), ...land,
       ...args, ...(others.length ? ['--train-with', others.join(',')] : [])],
       {timeoutMs: cap, cwd: canonical, env});

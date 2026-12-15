@@ -59,6 +59,7 @@ import {
 import {parseCheckLog, baselineRecord, judgeRun, describeRun} from './lib/landing-baseline.mjs';
 import {deployGate} from './lib/deploy-gate.mjs';
 import {sessionContext} from './lib/lane-guard.mjs';
+import {flakyList, forgive, runAloneWith} from './lib/proof-forgive.mjs';
 import {holdLease, releaseLease, tryLease} from './lib/sqlite-lease.mjs';
 import {takeDoorSlotSync, releaseDoorSlot} from './lib/door-slots.mjs';
 import {proveSlots, proveEnvironment} from './lib/prove-budget.mjs';
@@ -411,7 +412,11 @@ const QUEUE_CODE = ['scripts/landing-queue.mjs', 'scripts/parse-check.mjs', 'scr
   // lane-guard.mjs is IMPORTED by this file (the session guard land/reconcile refuse with, moved here 04/12 so
   // scripts/lane-owner.mjs shares it): a snapshot without it could not start, and a change to it is a change to the
   // queue's rules (test-landing-queue-lane's re-exec row, 04/12).
-  'scripts/lib/lane-guard.mjs'];
+  'scripts/lib/lane-guard.mjs',
+  // proof-forgive.mjs is IMPORTED by this file (prove's flaky-row judgement, land-free item 5). MEASURED 15/12: it was
+  // imported without being listed here and test-landing-queue-lane's re-exec case went red the same way as 02/12 and
+  // 11/12 - the snapshot could not start, so the waiter was never granted by the new code.
+  'scripts/lib/proof-forgive.mjs'];
 // sqlite-open.mjs is imported by the queue's code: a snapshot without it could not start (re-exec would die).
 const QUEUE_CODE_EXTRA = ['scripts/gate-lane.mjs', 'scripts/queue.mjs', 'scripts/lib/sqlite-open.mjs', 'scripts/no-progress-watchdog.sh'];
 const SELF_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -2114,6 +2119,29 @@ async function commandProve(options) {
     }
     if (captured.code === 1) {
       const names = readShipFailed(failedFile);
+      // A FLAKY ROW IS JUDGED ALONE BEFORE IT IS CHARGED (land-free item 5, scripts/lib/proof-forgive.mjs): when EVERY
+      // red row is on the flaky list the factory screen reads, each one is re-run alone on this tree and charged only if
+      // it is red alone and the branch touches its module. All forgiven: the proof is green, and names each one.
+      const flaky = flakyList(readFileText(path.join(items, 'items.tsv')), now());
+      if (names.length && names.every(n => flaky.has(n.name))) {
+        const changed = String(gitOk(worktree.path, ['diff', '--name-only', base]) || '').trim().split('\n').filter(Boolean);
+        const map = readFileJson(path.join(worktree.path, 'factory', 'module-map.json')) || {modules: []};
+        const aloneDir = path.join(dir, 'prove-alone', String(process.pid));
+        const judged = forgive({names, flaky, changed, map, runAlone: runAloneWith({repo: canonical, tree: path.join(aloneDir, 'tree'), commit: head,
+          work: path.join(aloneDir, 'work'), log: path.join(aloneDir, 'alone.log'), scriptsRoot: SELF_ROOT})});
+        for (const f of judged.forgiven) quiet('prove ' + branch + ': forgiven ' + f.name + ': ' + f.why);
+        for (const c of judged.charged) quiet('prove ' + branch + ': charged ' + c.name + ': ' + c.why);
+        if (!judged.charged.length) {
+          finishProof(items, recordOf({verdict: 'green', not_judged: [], forgiven: judged.forgiven}));
+          const digest = treeDigest(canonical, head).retest;
+          recordProof(db, {digest, tree: head, by: owner.id, command: SHIP_CHECK, log: 'prove ' + log + '; exit 1 in ' + took + 's, every red row forgiven: ' + judged.forgiven.map(f => f.name).join(', ')});
+          const rounds = recordProveRound(db, {action: 'worker-proven', branch, merged: head, base, seconds: took, plan: planLine, by: owner.id, digest});
+          const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': green in ' + took + 's on origin/main ' + base.slice(0, 12) + ' + the branch (' + (planLine || 'no plan') + '); '
+            + judged.forgiven.length + ' flaky row(s) forgiven by name: ' + judged.forgiven.map(f => f.name).join(', ') + ' (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ')';
+          quiet('  log ' + log);
+          return emit({ok: true, exit: 0, branch, tree: head, base, digest, plan: planLine, seconds: took, rounds, slot: slot.slot, log, owned_by: owner.id, forgiven: judged.forgiven}, options, line);
+        }
+      }
       finishProof(items, recordOf({verdict: 'red'}));
       const rounds = recordProveRound(db, {action: 'worker-refused', branch, merged: head, base, seconds: took, plan: planLine, names: names.map(n => n.name), by: owner.id});
       const rows = names.length ? names.map(n => '  red: ' + n.name + (n.section ? ' (' + n.section + ')' : '')).join('\n') : '  (no failing name was recorded; the log is ' + log + ')';
@@ -2363,7 +2391,7 @@ async function commandLand(options) {
   // own fixtures name a stub command under WA_LANDING_FIXTURE=1, and nothing else may.
   if (options.checks && process.env.WA_LANDING_FIXTURE !== '1') {
     throw new QueueError(`ship_checks_fixed: a ship runs ${SHIP_CHECK} (the rows and checks its diff reaches); --checks is refused on land. `
-      + 'The full suite runs beside the train (main-health) and at release (wa release cut); preflight --checks still runs anything on a branch.', 75, 'usage');
+      + 'The full suite runs beside the train (main-health) and at release (wa factory release); preflight --checks still runs anything on a branch.', 75, 'usage');
   }
   options.ship = !options.checks;
   if (options.ship) options.checks = SHIP_CHECK;
@@ -2372,7 +2400,9 @@ async function commandLand(options) {
   // --dry-run merges and pushes nothing, so it stays open to everyone (and is how a worker checks its own branch).
   if (!options.dryRun) requireTheLane('land', options);
   const {repo, canonical, dir, db} = open(options);
-  const owner = resolveOwner(options);
+  // THE LANE OWNS AN ADMITTED REQUEST TO THE END (land-free): --lane-admitted counts only past requireTheLane (the
+  // lane's unit, with its token), never on a dry run, and it skips nothing but the owner's liveness.
+  const owner = resolveOwner({...options, laneAdmitted: options.dryRun ? null : (options.laneAdmitted || null)});
   options.ownerResolved = owner;
   // Before this lander touches anything: what did the LAST landing publish? Printed per target, with a
   // named warning row for each target it left uncovered - a lander that is about to make a commit
@@ -2871,6 +2901,14 @@ async function commandLand(options) {
     // (or nothing, when the branch was already contained) - never a merge some other landing left in the tree - and
     // origin/main is still the base this landing merged onto.
     const remoteNow = gitOk(canonical, ['ls-remote', 'origin', 'refs/heads/main']).trim().split(/\s+/)[0];
+    // AN EMPTY ANSWER IS THE REMOTE, NOT A MOVED MAIN (land-free; #206, a GitHub outage: `git ls-remote` silent 20 s). It
+    // was read as "origin/main moved to  while this landing held the lease" - an empty sha - and rejected `other`, for
+    // good. It is named for what it is, so the lane re-queues the same sha (lib/lane-lease.mjs rejectionClass).
+    if (!remoteNow) {
+      const rollback = proveRollback(lane, dir, db, id, headAt);
+      finish('refused', `remote_unreachable: git ls-remote origin answered nothing; rolled back to ${headAt.slice(0, 12)} (${rollback.line})`);
+      throw new QueueError(`remote_unreachable: git ls-remote origin answered nothing before the push. Nothing was pushed; the merge was rolled back (${rollback.line}).`, 75, 'remote_unreachable');
+    }
     const line = gitOk(canonical, ['rev-list', '--first-parent', `${upstream}..${merged}`]).trim().split('\n').filter(Boolean);
     // A train's first-parent line is exactly its own merges: the holder's, then each rider's.
     const ours = new Set([holderMerge, ...train.map(t => t.merge)].filter(sha => sha !== headAt));

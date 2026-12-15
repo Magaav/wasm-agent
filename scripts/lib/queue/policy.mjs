@@ -47,16 +47,22 @@ export function policyHash(file) {
 }
 
 /// What in this diff the policy names, and why. Empty means the queue may run it without a person.
+/// `person` (land-free, Victor 15/12) is the lane-policy guard, listed ONCE in the policy file: a match there is also a
+/// `review` match (the request stops at needs_review either way), and it is the one kind an independent machine review
+/// cannot satisfy - `needsPerson` says so, and lib/lane-lease.mjs recordMachineReview refuses by it.
 export function evaluate(policy, files) {
   const rules = (policy.review || []).map((rule) => ({...rule, re: globToRegExp(rule.glob)}));
+  const people = (policy.person || []).map((rule) => ({...rule, re: globToRegExp(rule.glob)}));
   const never = (policy.never || []).map((rule) => ({...rule, re: globToRegExp(rule.glob)}));
   const review = [];
   const refused = [];
+  const person = [];
   for (const file of files) {
     for (const rule of never) if (rule.re.test(file)) refused.push({file, glob: rule.glob, why: rule.why || 'never' });
     for (const rule of rules) if (rule.re.test(file)) review.push({file, glob: rule.glob, why: rule.why || '' });
+    for (const rule of people) if (rule.re.test(file)) { person.push({file, glob: rule.glob, why: rule.why || ''}); review.push({file, glob: rule.glob, why: rule.why || ''}); }
   }
-  return {review, refused, needsReview: review.length > 0, refuses: refused.length > 0};
+  return {review, refused, person, needsReview: review.length > 0, needsPerson: person.length > 0, refuses: refused.length > 0};
 }
 
 /// Where a repo keeps it. One name, so a reader and the runner cannot disagree about which file decides.

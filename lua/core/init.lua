@@ -614,7 +614,9 @@ elseif command == "nodes" then
     print(json.encode(nodes.probe(args[3])))
   else
     local nodes = dofile("lua/core/nodes.lua")
-    print(json.encode({ node_id = (nodes.identity() or {}).node_id, nodes = nodes.list() }))
+    local list = nodes.list()
+    -- relay: only when a peer is missing, the relay's last detach and why (nodes.relay_note).
+    print(json.encode({ node_id = (nodes.identity() or {}).node_id, nodes = list, relay = nodes.relay_note(list) }))
   end
 elseif command == "stt" then
   -- The speech queue's node role, changed while the node runs (docs/WHATSAPP-TRANSCRIPTION.md,

@@ -328,6 +328,9 @@ return {
   var vars=makeVars(index);
   /* The script helpers are reachable as tools.<name> too (14/11: tools.searchTools(...) read as "not a tool"): one name, wherever the model reaches for it. */
   var helpers={ searchTools:makeGlobal('searchTools',G.searchTools), describeTool:makeGlobal('describeTool',G.describeTool), showCall:makeGlobal('showCall',G.showCall), describe:makeGlobal('describe',G.describe), results:results, parallel:parallel, vars:vars.proxy };
+  /* factory-boring item 26 (measured 13-14/12): hints say wait(op) and a script wrote tools.wait(op), which answered "tools.wait is not a tool here". The globals that resume, stop, list and pause are the same functions under tools.*, resolved when called, so the measured spelling runs instead of failing. */
+  ['wait','cancel','pending'].forEach(function(name){ helpers[name]=function(){ var own=globalThis[name]; if(typeof own!=='function'){ throw new TypeError(name+'() is not available in this script'); } return own.apply(null,arguments); }; });
+  helpers.sleep=timerSleep;
   var boundTools=wrapTools(G.tools,helpers), boundConsole=makeConsole(G.console);
   vars.bind({ tools:boundTools, console:boundConsole, results:results, parallel:parallel, searchTools:helpers.searchTools });
   var drain=timerDrain();

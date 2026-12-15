@@ -138,9 +138,11 @@ check(api.control({action = 'message', id = receipt.subagent_id, idempotency_key
   {user_id = owner, role = 'master', subagent = {depth = 1}}).error == 'subagent_recursion_forbidden', 'child_recursion_check_unchanged')
 check(native_calls == before, 'recursion_refusal_precedes_native_lookup')
 receipt.profile = 'orchestration-worker'
-for _, action in ipairs({'message', 'steer'}) do
-  check(api.control({action = action, id = receipt.subagent_id, text = 'not admitted', idempotency_key = 'active-worker'}, ctx).error == 'worker_followup_requires_report', 'active_worker_still_refused_' .. action)
-end
+-- A running worker gets no NEXT TURN before its report, but a requirement for the turn it runs is a steer
+-- (factory-boring item 34: refusing it forced three cancel+restart cycles on 14/12).
+check(api.control({action = 'message', id = receipt.subagent_id, text = 'not admitted', idempotency_key = 'active-worker'}, ctx).error == 'worker_followup_requires_report', 'active_worker_message_still_refused')
+local appended = api.control({action = 'steer', id = receipt.subagent_id, text = 'also cover the cancel path', idempotency_key = 'active-worker-steer'}, ctx)
+check(appended.error == nil and appended.state == 'queued', 'active_worker_steer_appends_a_requirement')
 receipt.profile = 'explore'
 host.subagent = real_native
 for _, session in ipairs({child_sid, 'missing-session'}) do

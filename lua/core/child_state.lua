@@ -123,6 +123,25 @@ function M.row_by_session(session_id)
   return query("SELECT * FROM sessions WHERE id=? AND kind='child'", { session_id })[1]
 end
 
+-- A DIRECT child of `parent` named by its child id or session id, or by the worktree it was bound to (the newest one
+-- when several were): how a replacement child finds the predecessor it continues (subagents.lua, predecessor_of).
+function M.own_child(parent, owner, name, tree)
+  name, tree = tostring(name or ''), tostring(tree or '')
+  if name == '' and tree == '' then return nil end
+  return query("SELECT * FROM sessions WHERE kind='child' AND parent_session_id=? AND user_id=? AND "
+    .. "((?<>'' AND (child_id=? OR id=?)) OR (?<>'' AND worktree=?)) ORDER BY started_at DESC LIMIT 1",
+    { tostring(parent or ''), tostring(owner or ''), name, name, name, tree, tree })[1]
+end
+
+-- Every session of `owner` bound to `tree` (any kind: a child, an operator session), newest first - who would share
+-- the checkout with a child started on it (subagents.lua, adoptable_tree). A trailing separator names the same tree.
+function M.tree_sessions(owner, tree)
+  tree = tostring(tree or ''):gsub('[/\\]+$', '')
+  if tree == '' then return {} end
+  return query("SELECT * FROM sessions WHERE user_id=? AND (worktree=? OR worktree=?) ORDER BY started_at DESC",
+    { tostring(owner or ''), tree, tree .. '/' })
+end
+
 -- The same rule the runtime applies (`in_session_tree`): the owner, then the parent chain up to the caller. A
 -- caller that names no session keeps the user scope.
 function M.in_tree(row, owner, caller)

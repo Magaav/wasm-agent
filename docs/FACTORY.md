@@ -76,6 +76,60 @@ with no measurement (`UNJUDGED deploy, release: ...`), because a lane nothing me
 reads green. The numbers come from `wa factory measure` and from the journals; a lane that loses its measurement is
 deleted or given one.
 
+## Who lands, and with whom (land-free, Victor 15/12)
+
+**Any top-level session lands its own proven branch, in parallel with every other one, with no lease and no operator
+verb.** Admission is per request (`scripts/lib/lane-lease.mjs` `authority`, the one rule the door `lane-owner.mjs
+request` and the runner `q-runner.mjs` both ask): the owner named on the request must be a top-level session in the
+node's ledger (no parent, not a `subagent`/`remote` task), and a subagent's shell (`WASM_AGENT_PROVENANCE=child`) is
+refused at the door. A worker's request is refused BY NAME (`not_top_level`) and never stops the lane. The runner
+serializes only the merge, and the train batches what can ride together.
+
+- **The lease excludes nobody.** It survives only as how a seat (`orchestrator:<uuid>`, which is not a ledger session)
+  is admitted. Two sessions asking while a seat holds the lease are both admitted (measured wall: "the lane is leased to
+  orchestrator:224075fa...", gone).
+- **HOLD is the operator's pause**: `lane-owner.mjs hold --why <reason>` makes the runner admit and land nothing (every
+  request keeps its place); `lane-owner.mjs release-hold` lets them go on. It is never a precondition to land.
+- **`lane-owner.mjs status`** says which sessions have requests in flight, one line per session.
+- **An admitted request is the lane's to the end.** Once the runner admits it (a top-level owner, the exact tip, a
+  green proof of that tip), the owner's liveness is never asked again: the lander passes `--lane-admitted <id>`, and
+  `landing-queue.mjs land` checks only that the owner is a session of the ledger. A session that ended still lands; the
+  tip is still re-checked. The owner is told the verdict (`wa steer <owner> ...`, best-effort, logged in the lane audit).
+
+**What a rejection does depends on its class** (`scripts/lib/lane-lease.mjs` `rejectionClass`; the class is in the
+request's verdict payload):
+
+| class | causes | what happens |
+| --- | --- | --- |
+| `branch` | a red row the branch adds, a conflict, a moved tip, a refused policy (no green proof), a worker asking, a review that did not approve, any cause the list does not name | the SHA is closed; the owner fixes it and asks with a new commit |
+| `environment` | the lander's cap, the network or the remote (`remote_unreachable`: an empty `git ls-remote` is no longer read as a moved main), the disk, a busy database, a runner that died, the lane's own owner check | the runner re-queues the SAME SHA by itself: `re-queued: <cause> (<kind>), attempt n/3`, after 60/300/900 s; after 3 attempts it is rejected with class `environment`, and the owner's next `wa factory land` reopens it |
+
+`wa factory land <branch>` and `lane-owner.mjs request` print the `re-queued:` line. Neither class stops the lane
+except a red landing (a row the change turned red), which still writes STOPPED.
+
+**Who reviews.** A request that stops at `needs_review` - the size gate (more than 400 changed lines) or a reviewed path
+(the installer, a key, the keystore, the host boundary) - lands on an INDEPENDENT machine review: a read-only reviewer
+(the second-reader pattern) reads the exact proven diff and its verdict is recorded with
+`lane-owner.mjs review --id <n> --sha <sha> --verdict APPROVE|APPROVE_WITH_FIXES|REJECT --findings <text>`. Independence
+is read from the ledger: the reviewer is neither the owner nor its descendant, and the session recording it (read from
+the process lineage) is the reviewer or the session that started it - never the owner or its child. So the author's
+own subagent cannot review it; a coordinator's, or another top-level session's, can. APPROVE queues it again with
+`review: machine <session> APPROVE <sha12>`; APPROVE_WITH_FIXES and REJECT return it to the owner with the findings (a
+`branch` rejection). **The lane-policy guard needs the operator or a top-level session's own recorded self-review,
+never a machine review**: the lane's own rules, its admission code and the policy file are listed once, in
+`policies/landing-policy.json` `person`, and a machine review of a diff that touches one is refused by name and waits for
+`queue.mjs approve` - from the operator, or from a top-level session approving its own diff, recorded as a self-review
+(Victor 15/12: a top-level session is free and may self-approve, lane-policy diffs included). The lane does not start
+the reviewer itself.
+
+**A flaky row does not turn a proof red by itself** (`scripts/lib/proof-forgive.mjs`, called from `landing-queue.mjs
+prove`). The flaky list is the one `wa factory status` shows as `not charged (24h): flaky` (`<git dir>/wa-factory/
+items.tsv`, kind `flaky`, written by factory health and ship-check's confirmation). When every red row of a proof is on
+that list, each is re-run ALONE on the proof's tree (`scripts/lib/health-row.sh` `health_row_at`) and charged to the
+branch only if it is red alone AND the branch changes a path of a module whose `checks` name the row
+(`factory/module-map.json`). A row that did not run alone is never forgiven. A proof whose every red row was forgiven is
+green, its log says `forgiven <row>: <why>` for each, and its record carries `forgiven`.
+
 ## Batch ledger (first batch, 2026-09-29)
 
 | concern | branch tip | state | evidence carried |

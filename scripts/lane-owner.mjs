@@ -7,10 +7,17 @@
 //   node scripts/lane-owner.mjs whoami [--json]                     the asking session, and what the lane lets it do
 //   node scripts/lane-owner.mjs request --branch <b> [--session <id>] [--mission <m>]
 //                                                                   the OWNER: queue a PROVEN branch for the lane
+//   node scripts/lane-owner.mjs review --id <n> --sha <sha> --verdict APPROVE|APPROVE_WITH_FIXES|REJECT [--findings <text>] [--reviewer <session>]
+//                                                                   an INDEPENDENT reviewer records its verdict on a request
+//                                                                   waiting on review (never the owner or its child)
 //   node scripts/lane-owner.mjs clear                               OPERATOR: lift STOPPED after a red landing
+//   node scripts/lane-owner.mjs hold --why <reason>                 OPERATOR: pause admission (nothing new lands)
+//   node scripts/lane-owner.mjs release-hold                        OPERATOR: lift the hold; queued requests go on
 //   node scripts/lane-owner.mjs install-unit                        OPERATOR: the lane's own systemd user unit
 //
-// WHAT A SESSION CAN DO HERE: ask. `request` checks the lease, the exact tip and a green proof of it, then
+// WHO LANDS (land-free, Victor 15/12): ANY top-level session, its own proven tip, in parallel with every other one -
+// no lease, no operator verb. The lease is only a seat's (orchestrator:*) way in; HOLD is the operator's pause.
+// WHAT A SESSION CAN DO HERE: ask. `request` checks who asks (authority), the exact tip and a green proof of it, then
 // submits through scripts/queue.mjs - the same door, so policies/landing-policy.json still stops a reviewed path at
 // needs_review. Nothing here merges, pushes or reads land.token; the runner (scripts/q-runner.mjs --lander
 // landing-queue, in its unit) does that, and re-checks everything before it lands (lib/lane-lease.mjs admit).
@@ -23,7 +30,8 @@ import path from 'node:path';
 import {execFileSync, spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {operatorVerdict, callerSession} from './lib/lane-guard.mjs';
-import {authority, grant, revoke, leaseActive, readLease, stopped, clearStop, audit, greenProof, reopenRejected, REVIEW_LINES, DEFAULT_HOURS} from './lib/lane-lease.mjs';
+import {authority, grant, revoke, leaseActive, readLease, stopped, clearStop, held, hold, releaseHold, inFlight, audit, greenProof, reopenRejected, recordMachineReview, REVIEW_LINES, DEFAULT_HOURS} from './lib/lane-lease.mjs';
+import {notifyOwner} from './lib/queue/wake.mjs';
 import {openJournal, transition, lastState} from './lib/queue/journal.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -91,6 +99,7 @@ function unitText(node) {
 
 const {_: [cmd], flags} = parseArgs(process.argv.slice(2));
 const home = os.homedir();
+const journalFile = () => path.join(home, '.wasm-agent', 'lane', 'landing-queue.db');
 
 if (cmd === 'grant') {
   operatorOnly('grant');
@@ -101,6 +110,14 @@ if (cmd === 'grant') {
 } else if (cmd === 'revoke') {
   const was = revoke({home, why: flags.why || 'revoked'});
   say(was ? `revoked: session ${was.session} no longer owns the land lane` : 'no lease to revoke');
+} else if (cmd === 'hold') {
+  operatorOnly('hold');
+  try { const body = hold(home, {why: flags.why}); say(`held: the lane admits nothing new until release-hold (${body.why})`); }
+  catch (error) { refuse(2, error.message); }
+} else if (cmd === 'release-hold') {
+  operatorOnly('release-hold');
+  const was = releaseHold(home);
+  say(was ? `released: the lane was HELD since ${was.at} (${was.why}); queued requests go on` : 'the lane was not held');
 } else if (cmd === 'clear') {
   operatorOnly('clear');
   const was = clearStop(home);
@@ -111,11 +128,18 @@ if (cmd === 'grant') {
   let unit = 'not installed';
   const active = spawnSync('systemctl', ['--user', 'is-active', UNIT], {encoding: 'utf8'});
   if (fs.existsSync(path.join(home, '.config', 'systemd', 'user', UNIT))) unit = (active.stdout || '').trim() || 'unknown';
-  const out = {lease: held.ok ? held.lease : null, lease_problem: held.ok ? null : held.why, stopped: stop, unit: {name: UNIT, state: unit}};
+  const paused = held(home);
+  let flight = [];
+  if (fs.existsSync(journalFile())) { const db = openJournal(journalFile()); try { flight = inFlight(db); } finally { db.close(); } }
+  const out = {lease: held.ok ? held.lease : null, lease_problem: held.ok ? null : held.why, stopped: stop, held: paused, in_flight: flight, unit: {name: UNIT, state: unit}};
   if (flags.json) say(JSON.stringify(out));
   else {
-    say(held.ok ? `owner: session ${held.lease.session} until ${new Date(held.lease.expires_at * 1000).toISOString()} (granted by ${held.lease.granted_by})` : `owner: none - ${held.why}`);
+    say('who lands: any top-level session, its own proven tip (no lease needed)');
+    if (held.ok) say(`seat lease: ${held.lease.session} until ${new Date(held.lease.expires_at * 1000).toISOString()} (granted by ${held.lease.granted_by})`);
     say(stop ? `STOPPED since ${stop.at}: ${stop.why}` : 'running: not stopped');
+    say(paused ? `HELD since ${paused.at} by ${paused.by}: ${paused.why}` : 'admitting: not held');
+    if (!flight.length) say('in flight: nothing');
+    for (const f of flight) say(`in flight: ${f.session}: ${f.requests.map((r) => `#${r.id} ${r.branch}@${r.sha} ${r.state}`).join(', ')}`);
     say(`unit: ${UNIT} ${unit}`);
   }
 } else if (cmd === 'request') {
@@ -126,6 +150,9 @@ if (cmd === 'grant') {
   const session = asking.session;
   if (!branch) refuse(2, 'usage: request --branch <change/x> [--session <id>] [--mission <m>]');
   if (!session) refuse(2, `refused: which session asks is unknown (${asking.why}); name it: request --session <id> --branch ${branch}. Nothing was queued.`);
+  // A SUBAGENT NEVER ASKS (land-free): the host stamps its shells WASM_AGENT_PROVENANCE=child; the ledger's role is the
+  // second answer (authority), for a caller that names a session it is not.
+  if (String(process.env.WASM_AGENT_PROVENANCE || '') === 'child') refuse(3, 'refused: a subagent task does not land; its top-level session does. Nothing was queued.');
   // WHO MAY ASK is the lane's own answer (lib/lane-lease.mjs authority), the one the runner admits by.
   const who = authority({home, owner: session});
   if (!who.ok) refuse(3, `refused: ${who.why}. Nothing was queued.`);
@@ -157,6 +184,9 @@ if (cmd === 'grant') {
         const again = reopenRejected(db, queued.id, {why: `requested again by its owner ${session}`, home, by: 'its owner'});
         if (!again.ok) refuse(3, `refused: #${queued.id} ${branch}@${sha.slice(0, 12)} was rejected and stays closed - ${again.why}. Nothing was queued.`);
       }
+      // THE LANE ALREADY PUT IT BACK (land-free): an environment rejection re-queues the same sha by itself; say so.
+      const last = db.prepare('SELECT cause FROM transitions WHERE req = ? ORDER BY id DESC LIMIT 1').get(queued.id);
+      if (last && String(last.cause || '').startsWith('re-queued:')) say(`#${queued.id} ${branch}@${sha.slice(0, 12)} ${last.cause}`);
     } finally { db.close(); }
   }
   let review = null;
@@ -173,13 +203,28 @@ if (cmd === 'grant') {
   }
   if (lines > REVIEW_LINES) {
     const db = openJournal(path.join(home, '.wasm-agent', 'lane', 'landing-queue.db'));
-    if (lastState(db, queued.id) !== 'needs_review') transition(db, queued.id, 'needs_review', 'policy_refused', `${lines} changed lines > ${REVIEW_LINES}: a person reads a diff this size`);
+    if (lastState(db, queued.id) !== 'needs_review') transition(db, queued.id, 'needs_review', 'policy_refused', `${lines} changed lines > ${REVIEW_LINES}: an independent reviewer reads a diff this size`);
     db.close();
     review = `${lines} lines`;
   }
   audit(home, {event: 'requested', session, branch, sha, id: queued.id, proof_seconds: proof.seconds, lines, review});
   say(`queued #${queued.id}: ${branch}@${sha.slice(0, 12)} for owner ${session} (green proof ${proof.seconds}s, ${lines} lines)${review ? ` - WAITS FOR REVIEW: ${review}` : ''}`);
-  if (review) say(`  it lands when a person approves it: node scripts/queue.mjs approve ${branch} ${sha}   (an operator, or a top-level session: the audit line says which)`);
+  if (review && /\(land-free 15\/12\)|only a person/.test(review)) say(`  the lane-policy guard: it lands when a PERSON approves it: node scripts/queue.mjs approve ${branch} ${sha}`);
+  else if (review) say(`  it lands on an independent machine review (not this session or its child): node scripts/lane-owner.mjs review --id ${queued.id} --sha ${sha} --verdict APPROVE --findings '<what was read>'`);
+} else if (cmd === 'review') {
+  // WHO RECORDS IS READ, NOT TYPED (lib/lane-guard.mjs callerSession): the reviewer, or the session that started it.
+  const asking = callerSession();
+  if (!asking.session) refuse(3, `refused: which session records this review is unknown (${asking.why}); a review is recorded from the reviewer's or its starter's own shell. Nothing was written.`);
+  const reviewer = flags.reviewer || asking.session;
+  const db = openJournal(journalFile());
+  let answer;
+  try {
+    answer = recordMachineReview(db, {home, id: flags.id, sha: flags.sha, reviewer, recorder: asking.session, verdict: String(flags.verdict || '').toUpperCase().replace(/ /g, '_'),
+      findings: flags.findings || '', repo: canonicalRepo()});
+  } finally { db.close(); }
+  if (!answer.ok) refuse(3, `refused: ${answer.why}. Nothing was written.`);
+  if (answer.owner) notifyOwner({owner: answer.owner, text: `lane: #${flags.id} ${answer.mark} - ${answer.state === 'queued' ? 'it lands next' : 'it is returned to you with the findings'}`});
+  say(`recorded #${flags.id}: ${answer.mark} - ${answer.state === 'queued' ? 'queued: the lane lands it' : 'returned to its owner (rejected, class branch)'}`);
 } else if (cmd === 'whoami') {
   // WHO IS ASKING, AS THE LANE SEES IT: the session (read from the operation this process is), whether it may use an
   // operator's verb, and whether the lane would take a request from it. Read-only; the factory's doors ask it once.

@@ -47,6 +47,9 @@
 local M = {}
 
 local json = dofile("lua/vendor/json.lua")
+-- ALL of an exec's stdout (a clipped view is never parsed as the document) is read through the one owner,
+-- lua/core/exec_stdout.lua (factory-boring item 25).
+local exec_stdout = dofile("lua/core/exec_stdout.lua")
 local paths = dofile("lua/core/paths.lua")
 
 local function trim(value) return (tostring(value or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
@@ -146,7 +149,7 @@ function M.exec(command, cwd, timeout, opts)
     end
     -- THE VIEW IS BOUNDED (docs/HOST.md): past ~24 KiB the host keeps the head and the tail of stdout and says so
     -- with `stdout_truncated`; the whole stream is on disk at `stdout_path`. Both are carried, so a caller that
-    -- needs ALL of stdout (a document it parses) can read it with `M.full_stdout` instead of parsing the view.
+    -- needs ALL of stdout (a document it parses) can read it with `exec_stdout.full` instead of parsing the view.
     local stdout_truncated = decoded.stdout_truncated
     if stdout_truncated == nil then stdout_truncated = decoded.output_truncated end
     return slice({ code = code or 1, stdout = stdout, stderr = stderr,
@@ -4180,7 +4183,7 @@ impl.ship = function(run, options)
     return false, { error = "ship_no_publish_script", observed = ref .. " carries no PUBLISH.sh" }
   end
   -- the whole script, never the host's clipped view (a line in the elided middle would read as "names none")
-  local script_text, script_why = M.full_stdout(script, "FETCH_HEAD:PUBLISH.sh")
+  local script_text, script_why = exec_stdout.full(script, "FETCH_HEAD:PUBLISH.sh")
   if not script_text then
     return false, { error = "ship_publish_script_truncated", observed = tostring(script_why) }
   end
@@ -4549,30 +4552,10 @@ local function linux_targets(options)
   return list
 end
 
--- <result of M.exec> [what] -> ALL of stdout, or nil + why. The host's view of a stream is bounded (~24 KiB, head
--- and tail): a document read through it is cut in the middle once it grows past that. MEASURED 13/12, release run
--- release-20261213T115209Z-0df954a8: releases/index-linux.json reached ~26 KB, `git show` came back clipped, and the
--- read-back answered "is not JSON" for a channel that WAS published. So a clipped view is never handed out as the
--- document: the full stream is read from `stdout_path`, and when that cannot be read the answer says TRUNCATED.
-local ELISION = "%[%d+ bytes elided by the host[^%]]*%]"
-function M.full_stdout(result, what)
-  what = tostring(what or "command stdout")
-  if type(result) ~= "table" then return nil, what .. " has no result to read" end
-  local view = tostring(result.stdout or "")
-  local clipped = result.stdout_truncated == true or result.output_truncated == true or view:find(ELISION) ~= nil
-  if not clipped then return view end
-  local path = result.stdout_path
-  if type(path) == "string" and path ~= "" then
-    local text = read(path)
-    if type(text) == "string" then return text end
-  end
-  return nil, what .. " is truncated: the host returned a bounded view of " .. tostring(#view) ..
-    " bytes and its full copy (stdout_path " .. tostring(path or "absent") .. ") cannot be read"
-end
 
 -- <tree> -> the index `origin/main` carries (and its whole text), or nil + why. The fetch is what makes the answer
 -- the one a fresh machine would read; a fetch that fails is "could not tell", never "not published". A clipped
--- read is "truncated", never "not JSON" (see `M.full_stdout`).
+-- read is "truncated", never "not JSON" (see lua/core/exec_stdout.lua).
 function M.origin_main_index(tree)
   local fetched = M.exec("git -C " .. quote(slashes(tree)) .. " fetch --quiet " .. quote(M.origin()) .. " main", tree, 600)
   if (fetched.code or 1) ~= 0 then
@@ -4580,7 +4563,7 @@ function M.origin_main_index(tree)
   end
   local shown = M.exec("git -C " .. quote(slashes(tree)) .. " show " .. quote("origin/main:" .. M.LINUX_INDEX), tree, 120)
   if (shown.code or 1) ~= 0 then return nil, "origin/main carries no " .. M.LINUX_INDEX end
-  local text, why_text = M.full_stdout(shown, "origin/main:" .. M.LINUX_INDEX)
+  local text, why_text = exec_stdout.full(shown, "origin/main:" .. M.LINUX_INDEX)
   if not text then return nil, why_text end
   local decoded, doc = pcall(json.decode, text)
   if not decoded or type(doc) ~= "table" then return nil, "origin/main:" .. M.LINUX_INDEX .. " is not JSON" end

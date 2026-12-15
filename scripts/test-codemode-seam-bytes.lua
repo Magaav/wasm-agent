@@ -10,6 +10,9 @@
 -- `remote` description, which gained one sentence naming the fetch/put capabilities (3014 -> 3224 bytes).
 -- RE-RECORDED 08/12 for change/subagent-in-script: `subagent` is callable in a top-level script now, so the
 -- `fenced` case asks `node_update` (still direct-call-only); that case's line is the only one that moved.
+-- RE-RECORDED 15/12 for factory-boring item 29: `node_update` in a script now files one operator request instead
+-- of refusing (lua/core/approve.lua REQUESTABLE), so it is no longer a fenced tool; the `fenced` case asks
+-- `session_worktree` (still DIRECT_ONLY in lua/core/codemode.lua), and that case's line is the one that moved.
 -- RE-RECORDED 10/12 for the select-schema-once change (bca8fa8f0): two lines moved, and only in the size and hash of
 -- the retained original. `global` (describeTool("showCall")): 1484 -> 793 bytes, the entry no longer repeats its help
 -- under `schema`. `listing` (searchTools("*")): 17961 -> 17959 bytes, the searchTools entry's clipped description is
@@ -21,6 +24,9 @@
 -- look at the control channel's own shape: the loop reaches host.codemode through a reference this probe
 -- cannot wrap, and a step's kind never reaches the model. That shape is held by the seam's own tests
 -- (rust/wa-capabilities/src/codemode_seam/tests.rs), which assert every field of it.
+-- RE-RECORDED 15/12 for factory-boring item 17 (worktree release reclaims ignored build scratch): one line moved,
+-- `listing`, and only in the hash of the retained searchTools("*") original (17959 bytes both sides): lua/core/tools.lua
+-- reworded one tool description at the same length.
 local json=dofile('lua/vendor/json.lua')
 local env=host.getenv
 host.getenv=function(k) if k=='WASM_AGENT_CODEMODE' then return nil end return env(k) end
@@ -50,7 +56,7 @@ local cases = {
   {'value',     'return 1'},
   {'console',   'console.log("hi"); text("there"); return 2'},
   {'tool',      'const r = await tools.capabilities({}); return {role:r.role, has_read:(r.capabilities || []).some(c => (c.name || c) === "read")}'},
-  {'fenced',    'try { await tools.node_update({task:"x"}); return "NO"; } catch (e) { return String((e && e.message) || e) }'},
+  {'fenced',    'try { await tools.session_worktree({action:"status"}); return "NO"; } catch (e) { return String((e && e.message) || e) }'},
   {'discovery', 'const a = await searchTools("capabilities"); return a.map(t => ({name:t.name, callable:t.callable, route:t.route}))'},
   {'global',    'const p = await describeTool("showCall"); return {name:p.name, callable:p.callable}'},
   {'throw',     'throw new Error("golden boom")'},
