@@ -28651,7 +28651,8 @@
         "status-watcher-line",
         "update-two-truths",
         "wave-ship-mutation",
-        "whatsapp-go-retired"
+        "whatsapp-go-retired",
+        "recorded-listing"
       ],
       "note": "one factory-pipeline file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
     },
@@ -51605,8 +51606,7 @@
         "ship-check",
         "status-watcher-line",
         "wave-ship-mutation",
-        "whatsapp-go-retired",
-        "module-map"
+        "whatsapp-go-retired"
       ],
       "note": "one factory-shell file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
     },
@@ -63565,6 +63565,181 @@
         "import-shadow"
       ],
       "note": "the import-shadow lint: a core check, so every proof runs it; changing it re-runs it"
+    },
+    {
+      "id": "row-recorded-listing-sh",
+      "kind": "test",
+      "paths": [
+        "scripts/test-recorded-listing.sh"
+      ],
+      "checks": [
+        "recorded-listing"
+      ],
+      "note": "run by the fast.sh check recorded-listing: changing it re-runs only that check"
+    },
+    {
+      "id": "lua-core-exec-stdout",
+      "kind": "lua",
+      "paths": [
+        "lua/core/exec_stdout.lua"
+      ],
+      "checks": [
+        "anthropic-api-key",
+        "anthropic-subscription",
+        "bash-changes-pty",
+        "block-resize-pty",
+        "body-stall-replay-pty",
+        "chat-start-pty",
+        "cli-leaves-no-supervisor",
+        "copied-notice-pty",
+        "deploy-shipped",
+        "diff-card-contrast-pty",
+        "diff-card-pty",
+        "drag-selects-pty",
+        "fast-row-environment",
+        "fence-card-pty",
+        "jump-to-bottom-pty",
+        "links-plugin-pty",
+        "lua-tree-manifest",
+        "mcp-list-pty",
+        "one-release-path",
+        "pinned-request-pty",
+        "prove-environment",
+        "publish-artifacts",
+        "reasoning-midrun-pty",
+        "reflow-blocks-pty",
+        "regenerate",
+        "release-sign",
+        "run-block-pty",
+        "run-live-pty",
+        "script-output-pty",
+        "sessions-midrun-pty",
+        "sessions-switch-pty",
+        "ship-check",
+        "status-limits-pty",
+        "status-midrun-pty",
+        "status-watcher-line",
+        "term-remote-pty",
+        "tmp-cleanliness",
+        "tui-chrome-pty",
+        "undo-pty",
+        "undo-remote-pty",
+        "update-one-owner",
+        "whatsapp-go-retired",
+        "wheel-lines-pty"
+      ],
+      "note": "one lua/core file: the checks every lua/core module carries"
+    },
+    {
+      "id": "row-full-stdout-lint",
+      "kind": "test",
+      "paths": [
+        "scripts/test-full-stdout-lint.lua"
+      ],
+      "checks": [
+        "scripts/test-full-stdout-lint.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-node-update-request",
+      "kind": "test",
+      "paths": [
+        "scripts/test-node-update-request.lua"
+      ],
+      "checks": [
+        "scripts/test-node-update-request.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-notes-empty-overwrite",
+      "kind": "test",
+      "paths": [
+        "scripts/test-notes-empty-overwrite.lua"
+      ],
+      "checks": [
+        "scripts/test-notes-empty-overwrite.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-path-guard-own-worktree",
+      "kind": "test",
+      "paths": [
+        "scripts/test-path-guard-own-worktree.lua"
+      ],
+      "checks": [
+        "scripts/test-path-guard-own-worktree.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-subagent-drive",
+      "kind": "test",
+      "paths": [
+        "scripts/test-subagent-drive.lua"
+      ],
+      "checks": [
+        "scripts/test-subagent-drive.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-time-argument-names",
+      "kind": "test",
+      "paths": [
+        "scripts/test-time-argument-names.lua"
+      ],
+      "checks": [
+        "scripts/test-time-argument-names.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-timer-settle-no-wake",
+      "kind": "test",
+      "paths": [
+        "scripts/test-timer-settle-no-wake.lua"
+      ],
+      "checks": [
+        "scripts/test-timer-settle-no-wake.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-tools-global-alias",
+      "kind": "test",
+      "paths": [
+        "scripts/test-tools-global-alias.lua"
+      ],
+      "checks": [
+        "scripts/test-tools-global-alias.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "shell-module-map-own",
+      "kind": "shell",
+      "paths": [
+        "scripts/module-map-own.mjs"
+      ],
+      "checks": [
+        "module-map",
+        "module-map-own"
+      ],
+      "note": "the proof's module-map check (a branch is charged for the paths it adds): changing it re-runs it"
+    },
+    {
+      "id": "row-module-map-own-sh",
+      "kind": "test",
+      "paths": [
+        "scripts/test-module-map-own.sh"
+      ],
+      "checks": [
+        "module-map-own"
+      ],
+      "note": "run by the fast.sh check module-map-own: changing it re-runs only that check"
     }
   ]
 }
