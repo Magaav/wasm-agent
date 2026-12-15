@@ -651,7 +651,7 @@ local function default_dispatch(name, args, ctx)
 end
 
 local function default_wake(row, reason, prompt)
-  return dofile('lua/core/selfloop.lua').schedule_settled('operator-request:' .. row.id, row.user_id, row.session_id,
+  return dofile('lua/core/selfloop.lua').schedule_once('handle:operator-request:' .. row.id, row.user_id, row.session_id,
     reason, prompt)
 end
 

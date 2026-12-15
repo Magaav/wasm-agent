@@ -117,7 +117,7 @@ eq(row(a.id).status, "cancelled", "the one-shot is cancelled by name")
 eq(row(b.id).status, "cancelled", "the repeating one too")
 contains(row(a.id).last_error, "session ended: mission landed", "with the operator's reason")
 eq(selfloop.hold(named).kind, "end", "an end hold stays")
-local late = selfloop.schedule_settled("op-late", "master", named, "a pending call settled", "it settled")
+local late = selfloop.schedule_once("handle:op-late", "master", named, "a pending call settled", "it settled")
 check(late.ok, "a call that settles after the end writes its wake")
 eq(selfloop.claim_due(named, "master", { now = T0 + 100 }), nil, "the CLI claims nothing in an ended session")
 local named_before = #dispatched
@@ -132,7 +132,7 @@ eq(selfloop.hold(named), nil, "with no hold left")
 local back, back_ctx = new_session("wake-end-back")
 selfloop.end_session(back, { why = "mission landed" })
 -- A late settled call with no opener: still never fires.
-selfloop.schedule_settled("op-nobody", "master", back, "a pending call settled", "nobody came back")
+selfloop.schedule_once("handle:op-nobody", "master", back, "a pending call settled", "nobody came back")
 local back_before = #dispatched
 selfloop.tick({ now = T0 + 200, dispatch = fake_dispatch })
 eq(#dispatched, back_before, "end by name, late settled call, no opener: nothing fires")

@@ -357,34 +357,35 @@ scope, so a model with nothing else to do never learned its build had finished. 
 (21/11, copying Claude Code) is that a settled handle starts a model step by itself - with the
 terminal open, or with only the node serving.
 
+Since R1 (15/12) a settle is NEWS, not a wake: it is an item in the session's inbox
+(`lua/core/session_inbox.lua`), and the inbox owns delivery.
+
 * **The sweep** (`lua/core/handle_wake.lua`) is a read: for every scope of pending handles whose
   records name a live session, it polls each open handle with no wait
-  (`codemode_pending.wake_settled`) and, for each one that just settled, schedules ONE durable wake.
-* **The wake** is a `self_wakes` row - the table the model's own wakes live in, claimed by the node's
-  placement tick (`wa_orchestrator_tick`) and by the interactive CLI's idle prompt
-  (`lua/core/chat.lua`). Nothing new claims it: the two surfaces that already start a turn with
-  nobody typing do the work, so a session no terminal is on still wakes as soon as a node serves it.
-* **The row says** the answer itself, in the same flat, allow-listed shape `wait(op)` answers (see "one
-  result shape" and "What a command's answer carries" above), and the list of handles that are STILL
-  pending with their op, tool, state and age -
-  so a model that restarts or is compacted needs no memory of what it left running. The state is
-  named per handle (`running` or `unknown`, both open, not the same news), not implied by the header.
-  It is labelled as automated node state (`[self-wake · a pending call settled]`), never as the
-  operator's words.
-* **Every wake carries it, not only a settlement** (22/11, seat list item 5): a timer, event or probe
-  wake appends the same list for the session's own handles (`handle_wake.pending_for` /
-  `pending_text`, read in `selfloop.run_wake`), after the two lines the wake always had. A handle
-  wake keeps its one list; a session with nothing open reads exactly as it did before.
-* **Exactly once.** The wake's id is derived from the operation id (`handle:<op>`), so a second sweep
-  - in this process, in another, or after a restart - is an `INSERT OR IGNORE` no-op; the handle
-  record is marked `woke_at` only after the insert answered, and `reported` with it so the next
-  script's `pending_settled` does not repeat the same news. No effect is ever re-run: a wake reads
-  the retained result.
-* `scripts/test-handle-wake.lua` pins the sweep, the row's words, the still-pending list with each
-  handle's own state, the exactly-once behaviour across a reloaded module, and that the row is
-  claimable by the same route both surfaces use. `scripts/test-handle-wake-turn.lua` runs the turn
-  itself with a stubbed provider: two handles pending, a settlement claimed and run, then a SCHEDULED
-  wake whose input lists both handles with their state.
+  (`codemode_pending.wake_settled`) and, for each one that just settled, writes ONE `session_inbox` row
+  (session, source op, scope, quiet). The payload is not copied: the words are built from the op's
+  record at delivery.
+* **One read mark.** `wait(op)`, the in-script announce, `cancel(op)`, a call that settled inside its own
+  wait and `results.get(op)` all close the item (`codemode_pending.read_mark` -> `session_inbox.mark_read`).
+  A result the model already read is never delivered.
+* **Two doors, one function.** (a) every turn that starts carries every unread item as its own user row
+  after the message (`session_inbox.carry`, called from `agent.lua`'s turn start), written in the SAME
+  transaction that marks them `read_by='carried'`: a kill before the commit leaves them unread, a kill
+  after leaves them read and in the transcript. (b) an idle session with unread LOUD items gets ONE turn: the
+  tick (`session_inbox.idle`, after a 2 s gather) writes one `inbox:<session>:<first item>` wake row, and a
+  claimed one whose items were read meanwhile is closed without a turn (`selfloop.close_spent`).
+* **Quiet or loud** (Victor 15/12). A handle whose command only reads - judged once, when it opens, by
+  `orchestration_mode.read_only_command` (loops and sequences of reads included; unknown is loud) - or the
+  `sleep` tool is quiet: it rides the next boundary and never starts a turn by itself.
+* **The words** lead with tool, node, op, exit code and elapsed, then the command's first line and the
+  stdout TAIL (`bash_result.wake_view`), bounded at `handle_wake.PROMPT_BYTES` and never cut below it.
+* **Every wake lists what is still running** (22/11, seat list item 5): a timer, event or probe wake appends
+  the session's own open handles (`handle_wake.pending_text`, read in `selfloop.run_wake`).
+* **Migration.** A pending `handle:<op>` row left by the deleted writer becomes one inbox item, once
+  (`session_inbox.migrate`, removal date in the file).
+* `scripts/test-wake-inbox.lua` pins each rule (quiet, one turn, read never delivered, a kill between gather
+  and persist, the words, the migration, and the user-row splice); `scripts/test-handle-wake-turn.lua` runs
+  the idle door's turn itself with a stubbed provider.
 
 **A line typed during a run** is queued unless the reader says otherwise: plain Enter is delivered at
 the next context boundary and ends nothing, and Ctrl+Enter (or Ctrl+G where the terminal cannot tell
@@ -397,7 +398,7 @@ the two apart) is "now" - it ends the run's wait and the reader's line is the mo
 
 | counter | what it counts | where it is counted |
 | --- | --- | --- |
-| `wake_only_round` | a model step whose only input was a settled handle | `selfloop.run_wake`, on a `handle:` wake |
+| `wake_only_round` | a model step whose only input was unread results | `selfloop.run_wake`, on an `inbox:` wake |
 | `script_cut_at_cap` | a script that was told "not yet" (a pending answer) | `codemode`'s end, once per script |
 | `handle_mishandled` | a script that used a pending answer as a result, or ended on the wait-never-settles bound | `codemode`'s end |
 

@@ -222,6 +222,23 @@ local function open_record(record)
     or (record.reported == false)
 end
 
+-- THE READ MARK (R1, ruling 2). Every path that shows the model a handle's outcome comes here: the record is
+-- reported, and the session's inbox item for it (lua/core/session_inbox.lua) is closed by the same act, so a
+-- result already read is never delivered. A ledger this process cannot reach is not in the reader's way.
+local function read_mark(record, by)
+  record.reported = true
+  local session = tostring(record.session or "")
+  pcall(function() dofile("lua/core/session_inbox.lua").mark_read(session ~= "" and session or nil, record.op, by or "wait") end)
+end
+M.read_mark = read_mark
+
+local function read_only_call(name, command)
+  if name ~= "bash" and name ~= "remote" and name ~= "operation" then return false end
+  if type(command) ~= "string" or command == "" then return false end
+  local ok, answer = pcall(function() return dofile("lua/core/orchestration_mode.lua").read_only_command(command) end)
+  return ok and answer == true
+end
+
 local function open_count(index)
   local count = 0
   for _, record in pairs(index.ops or {}) do if open_record(record) then count = count + 1 end end
@@ -1252,7 +1269,7 @@ stop_work = function(dispatch, opts, record, state)
       note = head .. " (its group was already gone when the stop arrived)"
     end
     record.state = "cancelled"
-    record.reported = true
+    read_mark(record)
   end
   record.stop = {
     command = command, after_s = after, detached = record.detached == true, note = note,
@@ -1559,7 +1576,8 @@ function M.invoke(dispatch, opts, name, params, raw, wait_s)
             and params.command) or nil,
         -- Started by the `operation` tool: the caller asked for work that outlives the call, so a
         -- stop leaves it running and says so.
-        detached = true }
+        detached = true,
+        read_only = read_only_call(name, type(params) == "table" and params.command or nil) or nil }
       M.save(scope, index)
     end
     return started.result
@@ -1580,6 +1598,9 @@ function M.invoke(dispatch, opts, name, params, raw, wait_s)
     -- ONE WRITER OF THE COMMAND (items 2+3): the executor names the command it started (bash and remote both
     -- do, from the call's own text). This constructor sets it here and nowhere else; it used to be set twice.
     command = started.command,
+    -- QUIET NEWS (Victor 15/12): a command that only reads is judged ONCE, here, by the one classifier
+    -- (lua/core/orchestration_mode.lua); its settle rides the next turn and never starts one. Unknown is loud.
+    read_only = read_only_call(name, started.command) or nil,
     -- An outbox handle can be a DRAFT, and a draft is the one outbox handle a cancel can stop
     -- (`stoppable`): the executor answers it in `started.draft`, so the record keeps it.
     draft = started.draft }
@@ -1596,7 +1617,7 @@ function M.invoke(dispatch, opts, name, params, raw, wait_s)
   end
   if state.settled == true then
     local result = settle(executor, dispatch, opts, scope, index, record, state)
-    record.reported = true
+    read_mark(record)
     M.save(scope, index)
     return result
   end
@@ -1741,7 +1762,7 @@ function M.wait(dispatch, opts, asked, wait_opts)
             progress = { state = "unknown", reason = tostring(reason) } }
         elseif state.settled == true then
           local result = settle(executor, dispatch, opts, scope, index, record, state)
-          record.reported = true
+          read_mark(record)
           M.save(scope, index)
           -- The same flat shape a direct call answers (M.flat_entry): the tool's result fields at the
           -- top level, the handle's facts beside them.
@@ -1828,7 +1849,7 @@ function M.cancel(dispatch, opts, asked)
       out[#out + 1] = ok and answer or { op = id, tool = record.tool, cancelled = false,
         error = "not_cancellable", why = tostring(answer) }
       if ok and type(answer) == "table" and answer.cancelled then
-        record.state = "cancelled"; record.reported = true; record.progress = nil
+        record.state = "cancelled"; read_mark(record, "cancel"); record.progress = nil
         M.save(scope, index)
       end
     else
@@ -1844,7 +1865,7 @@ function M.cancel(dispatch, opts, asked)
             error = "not_cancellable", why = tostring(reason) }
         else
           record.state = "cancelled"
-          record.reported = true
+          read_mark(record)
           record.progress = nil
           M.save(scope, index)
           out[#out + 1] = { op = id, tool = record.tool, cancelled = stopped.cancelled ~= false,
@@ -2072,57 +2093,6 @@ function M.begin(dispatch, opts)
   return index
 end
 
--- The wake that carried this handle's news, as the store sees it - one of selfloop.STATUS_* ("pending",
--- "dispatching", "delivered", "cancelled", "failed", "unknown") or nil when no wake was ever scheduled.
--- Resolved lazily: this module is loaded BY lua/core/handle_wake.lua, which loads
--- selfloop, so a top-level require would be a cycle; a read that cannot reach the store answers nil, which
--- means "no wake", the same as no wake at all.
--- dofile RE-EXECUTES the file on every call, and announce() asks this once per settled handle at the end of
--- every script, so the module is resolved once and kept (re-loading a 1400-line module per handle is a cost
--- nobody asked for). A module that cannot be loaded is remembered as "not there" and answers nil, which reads
--- as "no wake" - the same thing no wake at all means.
-local selfloop_module
-local function wake_store()
-  if selfloop_module ~= nil then return selfloop_module or nil end
-  local ok, module = pcall(dofile, "lua/core/selfloop.lua")
-  selfloop_module = (ok and type(module) == "table") and module or false
-  return selfloop_module or nil
-end
-
-function M.handle_wake_state(op)
-  local selfloop = wake_store()
-  if not selfloop or type(selfloop.handle_wake_state) ~= "function" then return nil end
-  local called, status = pcall(selfloop.handle_wake_state, op)
-  return called and status or nil
-end
-
--- Withdraw the pending wake for a handle this script has just announced (never an error for the caller: a
--- wake that cannot be reached is a wake the runner's own idempotence still protects).
--- Both questions are answered by the store that writes the statuses (selfloop.STATUS_*, wake_is_notice,
--- wake_is_owed), so this module cannot drift from it. A store this process cannot load answers "not the
--- notice" - the side that still tells the model: one announcement too many is cheaper than silence, and the
--- withdrawal is then a no-op the store ignores anyway.
-function M.wake_is_notice(status)
-  local selfloop = wake_store()
-  if not selfloop or type(selfloop.wake_is_notice) ~= "function" then return false end
-  local called, answer = pcall(selfloop.wake_is_notice, status)
-  return called and answer == true
-end
-
-function M.wake_is_owed(status)
-  local selfloop = wake_store()
-  if not selfloop or type(selfloop.wake_is_owed) ~= "function" then return false end
-  local called, answer = pcall(selfloop.wake_is_owed, status)
-  return called and answer == true
-end
-
-function M.withdraw_wake(op)
-  local selfloop = wake_store()
-  if not selfloop or type(selfloop.withdraw_handle_wake) ~= "function" then return false end
-  local called, done = pcall(selfloop.withdraw_handle_wake, op)
-  return called and done == true
-end
-
 -- THE HANDLE A SCRIPT RECEIVED, KEPT FOR THE RUN'S ANSWER (items 2+1). A call answered pending carries its op,
 -- node, command, start and the ONE call that waits for the end. codemode.lua keeps this view on the call.
 function M.open_view(value)
@@ -2157,22 +2127,21 @@ function M.open_unseen(calls, result, scope)
   return out
 end
 
+local function carried_already(record)
+  local ok, carried = pcall(function() return dofile("lua/core/session_inbox.lua").was_carried(record.op) end)
+  return ok and carried == true
+end
+
 function M.announce(scope)
   local index = M.open(scope)
   if index.count == 0 then return nil end
   local out, changed = {}, false
   for _, record in pairs(index.ops) do
     if record.state ~= "running" and record.state ~= "unknown" and record.reported == false then
-      -- THE IN-TURN NOTICE AND THE WAKE ARE ONE NOTICE (G blocker, Fable 24/11). Three orders are possible,
-      -- and each must tell the model exactly once:
-      --   * the wake is IN FLIGHT ('dispatching': a turn holds it and is running now) or DELIVERED: that turn is
-      --     the notice, so this script says nothing and marks it reported. In flight is the case that was
-      --     missed first - the wake's own turn's scripts would otherwise repeat the news in pending_settled;
-      --   * a wake is still PENDING: this script is the notice, so the row is withdrawn here and delivers
-      --     nothing new - zero extra turns;
-      --   * no wake at all: this script is the notice, as it always was.
-      local wake = M.handle_wake_state(record.op)
-      if M.wake_is_notice(wake) then
+      -- ONE NOTICE (R1). A turn boundary that already CARRIED this result (lua/core/session_inbox.lua) was the
+      -- notice: the record is marked and nothing is said twice. Otherwise this script is the notice, and the
+      -- inbox item is closed here - the same read mark every reader calls - so no boundary carries it.
+      if carried_already(record) then
         record.reported = true
         changed = true
       else
@@ -2192,9 +2161,8 @@ function M.announce(scope)
         entry.earlier_command = true
         if value == nil and why then entry.result_error = tostring(why) end
         out[#out + 1] = entry
-        record.reported = true
+        read_mark(record, "announced")
         changed = true
-        if M.wake_is_owed(wake) then M.withdraw_wake(record.op) end
       end
     end
   end

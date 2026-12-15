@@ -145,7 +145,10 @@ local READ_VERBS={rg=true,grep=true,ls=true,cat=true,head=true,tail=true,wc=true
   echo=true,printf=true,stat=true,file=true,diff=true,du=true,df=true,date=true,uname=true,
   basename=true,dirname=true,realpath=true,readlink=true,sha256sum=true,md5sum=true,
   sort=true,uniq=true,cut=true,tr=true,jq=true,column=true,test=true,['true']=true,['false']=true,
-  nl=true,cd=true}
+  nl=true,cd=true,sleep=true}
+-- The shell keywords a read-only loop or condition is made of (read_only_command): they open, or they close.
+local LOOP_OPENERS={['while']=true,['until']=true,['do']=true,['then']=true,['else']=true,['if']=true,['elif']=true}
+local LOOP_CLOSERS={done=true,fi=true}
 local GIT_READ={status=true,diff=true,log=true,show=true,['rev-parse']=true,['ls-files']=true,
   ['ls-tree']=true,['cat-file']=true,blame=true,describe=true,['show-ref']=true,
   ['for-each-ref']=true,grep=true,shortlog=true,['merge-base']=true,['diff-tree']=true,
@@ -394,6 +397,20 @@ function M.read_only_command(command)
   local moved=false -- a `cd` earlier in the line: git and toolchain shims would read another tree's config
   for _,words in ipairs(commands) do
     local i=1
+    -- LOOPS AND SEQUENCES OF READS ARE READS (Victor 15/12): `while true; do git status; sleep 5; done` is the
+    -- same verbs as its body. The shell's own keywords are not verbs: a leading one is skipped, a closing one
+    -- (`done`, `fi`) is nothing, and `for NAME in WORDS` binds a name and runs nothing. The body still has to
+    -- pass word for word, so a loop around anything unknown stays effectful.
+    while words[i] and not words[i].quoted and LOOP_OPENERS[words[i].text] do i=i+1 end
+    local closing=words[i] and not words[i].quoted and LOOP_CLOSERS[words[i].text] and words[i+1]==nil
+    local binding=words[i] and not words[i].quoted and words[i].text=='for'
+    if binding then
+      if not (words[i+1] and words[i+1].text:match('^[%a_][%w_]*$') and words[i+2] and words[i+2].text=='in') then
+        return false
+      end
+      for k=i+3,#words do if words[k].dynamic then return false end end
+    end
+    if not closing and not binding then
     while words[i] and not words[i].quoted and words[i].text:match('^[%a_][%w_]*=') do
       if not safe_env(words[i].text:match('^([%a_][%w_]*)=')) then return false end
       i=i+1
@@ -429,6 +446,7 @@ function M.read_only_command(command)
       end
     else
       return false
+    end
     end
   end
   return true
