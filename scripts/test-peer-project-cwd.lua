@@ -13,8 +13,9 @@
 --   1. a MAPPED project: the command runs in the PEER's copy, and cwd_source says project_map;
 --   2. no mapping but the same path exists there: it runs there, cwd_source says project_path;
 --   3. no copy at all: the peer's own default, stated (effective_cwd, cwd_source = node), never the
---      caller's path, and cwd_note names both fixes - pass cwd, or write the mapping;
---   4. a mapping that points at a directory that is gone says so instead of pretending;
+--      caller's path, and QUIET - no cwd_note, no fix (Victor's ruling 15/12: the caller named no cwd);
+--   4. a mapping that points at a directory that is gone is a substituted node-recorded directory, and
+--      its note comes from the one writer, rust/wa-operation's substitution_note;
 --   5. a read-only project command travels in a calls batch, in ONE signed round trip, and runs there;
 --   6. a read-only command inside the project is classed as a read here exactly as there, and an effect is
 --      not, whatever directory it means;
@@ -146,17 +147,28 @@ check(type(elsewhere) == 'table' and elsewhere.error == nil, 'the unmapped call 
 check(norm(elsewhere.effective_cwd) ~= norm(only_here), 'a path that exists only on the caller is never used there: ' .. tostring(elsewhere.effective_cwd))
 check(norm(elsewhere.stdout) ~= norm(only_here), 'and the shell did not run in it: ' .. tostring(elsewhere.stdout))
 check(elsewhere.cwd_source == 'node', 'the peer says its own default answered: ' .. tostring(elsewhere.cwd_source))
-local note = tostring(elsewhere.cwd_note or '')
-check(note:find(only_here, 1, true) ~= nil, 'the note names the directory the caller meant: ' .. note)
-check(note:find(project_map.file(), 1, true) ~= nil, 'and the file that maps it: ' .. note)
-check(tostring(elsewhere.fix or ''):find('pass cwd', 1, true) ~= nil, 'and the other fix, in the answer: ' .. tostring(elsewhere.fix))
+-- QUIET (Victor's ruling 15/12): the caller named no cwd, so nothing it asked for was substituted - the
+-- session's directory was only a hint the peer could not use. Measured 15/12: every peer bash from
+-- /home/victor answered a cwd_note sentence plus a fix, even for `cd <dir> && ...`. effective_cwd and
+-- cwd_source say where it ran; no sentence, no fix.
+check(type(elsewhere.effective_cwd) == 'string' and elsewhere.effective_cwd ~= '', 'and names where it ran: ' .. tostring(elsewhere.effective_cwd))
+check(elsewhere.cwd_note == nil, 'an implicit project the peer lacks carries no cwd_note: ' .. tostring(elsewhere.cwd_note))
+check(elsewhere.fix == nil, 'and no fix sentence: ' .. tostring(elsewhere.fix))
+local hopped = remote({ node = PEER, capability = 'bash', command = 'cd ' .. both_have .. ' && pwd' })
+check(type(hopped) == 'table' and hopped.error == nil and hopped.cwd_note == nil and hopped.fix == nil,
+  'a command that cds itself is quiet too: ' .. json.encode({ error = hopped and hopped.error, note = hopped and hopped.cwd_note }))
 
 -- 4. A MAPPING THAT POINTS NOWHERE says so, instead of running in a directory that is not there.
 assert(host.write_file(project_map.file(), json.encode({ [only_here] = root .. '/peer/retired' })))
 local retired = remote({ node = PEER, capability = 'bash', command = 'pwd' })
 check(type(retired) == 'table' and retired.error == nil, 'a stale mapping does not refuse the call: ' .. json.encode({ error = retired and retired.error }))
-check(retired.cwd_source == 'node', 'it falls back to the peer default, stated: ' .. tostring(retired.cwd_source))
-check(tostring(retired.cwd_note or ''):find('maps to', 1, true) ~= nil, 'and the note names the stale mapping: ' .. tostring(retired.cwd_note))
+-- A node-RECORDED directory was substituted, so the note stays - and it has one writer, the operation
+-- layer's substitution_note (rust/wa-operation), which names the mapped directory and where it ran instead.
+check(retired.cwd_source == 'project_map', 'the mapping chose the directory, stated: ' .. tostring(retired.cwd_source))
+check(norm(retired.effective_cwd) ~= norm(root .. '/peer/retired'), 'it did not run in the missing directory: ' .. tostring(retired.effective_cwd))
+check(tostring(retired.cwd_note or ''):find('cwd_substituted', 1, true) ~= nil
+  and tostring(retired.cwd_note or ''):find(root .. '/peer/retired', 1, true) ~= nil,
+  'and the operation layer\'s note names the stale mapped directory: ' .. tostring(retired.cwd_note))
 assert(host.write_file(project_map.file(), json.encode({ [caller_only] = peer_copy })))
 
 -- 5. A READ-ONLY PROJECT COMMAND TRAVELS IN A CALLS BATCH, one hop, and runs in the project.

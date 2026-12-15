@@ -1855,10 +1855,15 @@ function wa_peer_dispatch(capability, args, caller, author, request)
   -- directory HERE just because it is one there. An explicit cwd is the caller's own answer and is used as
   -- given; otherwise the one resolver decides against this node's own disk - this node's mapping of that
   -- project, the same path when it exists here, else this node's own default directory - with effective_cwd
-  -- and cwd_source saying which answered, and cwd_note naming both fixes when neither did.
+  -- and cwd_source saying which answered.
+  -- QUIET WHEN NOTHING WAS ASKED (Victor's ruling 15/12): the caller named no cwd, so a project this node
+  -- lacks is a hint it cannot use, not a request it substituted - the answer carries effective_cwd and
+  -- cwd_source ("node") and no sentence. Measured 15/12: every peer bash from /home/victor answered a
+  -- cwd_note + fix, even `cd <dir> && ...`. A mapping that points nowhere IS a node-recorded directory: it
+  -- travels as the cwd and the operation layer substitutes it, so cwd_note has ONE writer -
+  -- rust/wa-operation's substitution_note (laws 17/21).
   -- It sits above the adoption branch because adoption forwards this call to operation start, and a caller's
   -- project field is not a field of that tool.
-  local cwd_note
   if CWD_PROJECT_CAPABILITIES[capability] and type(args) == "table"
       and type(args.cwd_project) == "string" and args.cwd_project ~= "" then
     local wanted = args.cwd_project
@@ -1869,34 +1874,18 @@ function wa_peer_dispatch(capability, args, caller, author, request)
       local resolved = project_map.resolve(wanted) or {}
       if type(resolved.cwd) == "string" and resolved.cwd ~= "" then
         args.cwd, args.cwd_source = resolved.cwd, resolved.source
-      else
-        -- NOTHING IS INVENTED AND NOTHING IS SILENT: the call runs in this node's own directory, which is
-        -- what a peer without the project has, and the answer says so and names the two ways to fix it. A
-        -- refusal here would refuse every remote command sent from inside a project - including the ones
-        -- that have nothing to do with a project - and point 2 of the brief asks for this node's default.
-        cwd_note = { note = resolved.note or project_map.note(wanted), fix = project_map.fix(wanted) }
+      elseif type(resolved.mapped) == "string" and resolved.mapped ~= "" then
+        args.cwd, args.cwd_source = resolved.mapped, "project_map"
       end
     end
   end
-  -- Every answer this function produces passes here, so the note cannot be lost on one shape (a settled
-  -- command, an adopted handle, an operation receipt) and appear on another.
-  local function answered(value)
-    if cwd_note and type(value) == "table" and value.error == nil then
-      -- The sentence names the directory itself, so no field echoes it: a key that only half the shapes
-      -- carry (a command answer is slimmed, an operation receipt is not) would read as "unknown" on the
-      -- other half, and unknown is not empty.
-      value.cwd_note = cwd_note.note
-      if value.fix == nil then value.fix = cwd_note.fix end
-    end
-    return value
-  end
   if capability == "bash" and type(args) == "table" and tonumber(args.budget_ms) then
-    return answered(adopt_bash(args, caller, author, request))
+    return adopt_bash(args, caller, author, request)
   end
   -- The caller's role, not a hard-coded one: `verify_peer` proved it is a master, and passing
   -- the proof through means a future caller that is not a master cannot inherit these tools by
   -- accident - it would have to be granted, not merely un-refused.
-  return answered(toolslib.dispatch(memory, capability, args, users.normalize(caller.role), {
+  return toolslib.dispatch(memory, capability, args, users.normalize(caller.role), {
     user_id = author,
     node_id = nodeslib.node_name(),
     peer_call = true,
@@ -1908,7 +1897,7 @@ function wa_peer_dispatch(capability, args, caller, author, request)
     -- from, since a peer cannot say what someone else's session was shown.
     read_pages = type(request) == "table" and request.read_pages or nil,
     record_change = type(request) == "table" and request.record_change == true or nil,
-  }))
+  })
 end
 
 -- A verified call's answer is signed by this node over the caller's request signature and the reply
