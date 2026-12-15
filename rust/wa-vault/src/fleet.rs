@@ -5,7 +5,9 @@
 //! nothing by default and is never a member of the collective vault. So:
 //!
 //! * the **role** of this node and of every target comes from the roster `wa nodes --json` answers (the
-//!   rendezvous-verified role, the same source `wa nodes` prints) - never from a flag of this command;
+//!   rendezvous-verified role, the same source `wa nodes` prints) - never from a flag of this command.
+//!   What moves a secret between masters (`share`/`import`) takes roles and keys from the fleet-key-signed
+//!   mesh roster instead and refuses where the rendezvous disagrees with it ([`Roster::read_signed`]);
 //! * `ssh/<node>` holds the private half(s) (an OpenSSH `ssh-mldsa44-ed25519` key when this host's
 //!   ssh-keygen makes one, and always an `ssh-ed25519` key so a target whose sshd lacks PQ signatures
 //!   still works and can rotate to PQ later without re-enrolling). The value is a sealed entry like any
@@ -153,7 +155,9 @@ pub fn save(vault: &mut Vault, registry: &Registry, actor: &Actor) -> Result<(),
     Ok(())
 }
 
-/// This node and its peers, with their verified roles, as `wa nodes --json` reports them.
+/// This node and its peers, with their roles, as `wa nodes --json` reports them ([`Roster::read`]) or, for
+/// anything that moves a secret, as the fleet-key-signed mesh roster confirms them
+/// ([`Roster::read_signed`]).
 #[derive(Clone, Debug, Default)]
 pub struct Roster {
     pub local_name: String,
@@ -161,6 +165,73 @@ pub struct Roster {
     pub roles: BTreeMap<String, String>,
     /// Each peer's mesh identity (ed25519 public key, hex) as the roster carries it.
     pub keys: BTreeMap<String, String>,
+    /// True only for a roster whose roles and keys come from the signed mesh roster
+    /// ([`Roster::overlay_signed`]). `wa nodes --json` alone is the rendezvous' unsigned answer.
+    pub signed: bool,
+    /// Per node, why the rendezvous and the signed roster disagree about it (key, role, absence,
+    /// revocation). A node listed here is never a share recipient or an accepted sender.
+    pub conflicts: BTreeMap<String, String>,
+}
+
+/// The highest mesh-roster level a master (a vault member) sits at. The signed roster carries levels,
+/// not roles; docs/MESH.md section 1 puts "a guest or a throwaway at 2 or below", so 0 and 1 are masters.
+pub const MASTER_MAX_LEVEL: u8 = 1;
+/// The policy file whose `mesh.roster_key` pins the fleet key (the same variable wa-mesh reads).
+pub const POLICY_ENV: &str = "WA_GRANT_POLICY";
+/// The signed roster file, when it is not `<config>/mesh-roster.json` (the same variable wa-mesh reads).
+pub const MESH_ROSTER_ENV: &str = "WASM_AGENT_MESH_ROSTER";
+
+/// ed25519 verify for [`wa_mesh_core::Roster::verify`], with ring (already this crate's signer).
+struct RingVerify;
+
+impl wa_mesh_core::Crypto for RingVerify {
+    fn verify_ed25519(&self, public_key_hex: &str, message: &[u8], signature_hex: &str) -> bool {
+        match (crate::hex::decode(public_key_hex), crate::hex::decode(signature_hex)) {
+            (Some(public), Some(signature)) if public.len() == 32 => {
+                ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public).verify(message, &signature).is_ok()
+            }
+            _ => false,
+        }
+    }
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var(name).ok().map(|value| value.trim().to_string()).filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
+/// This node's signed mesh roster, verified against the fleet key its own `policy.json` pins
+/// (docs/MESH.md section 1; paths resolved as `wa_mesh::host_call::Paths` resolves them). No pin or no
+/// roster is `roster_unsigned`; a roster that does not verify is `roster_unverified:<why>`.
+pub fn read_signed_roster(now_s: u64) -> Result<wa_mesh_core::Roster, String> {
+    let config = wa_host_support::paths::state_root();
+    let policy_path = env_path(POLICY_ENV).unwrap_or_else(|| config.join("policy.json"));
+    let policy = match std::fs::read_to_string(&policy_path) {
+        Ok(text) => wa_mesh_core::MeshPolicy::from_policy_text(&text)
+            .map_err(|error| format!("roster_unsigned:policy_unreadable {} ({})", policy_path.display(), error.0))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("roster_unsigned:no policy.json pins a fleet key ({})", policy_path.display()))
+        }
+        Err(error) => return Err(format!("roster_unsigned:policy_unreadable {} ({})", policy_path.display(), error.kind())),
+    };
+    if !policy.has_pinned_key() {
+        return Err(format!("roster_unsigned:roster_key_missing ({} pins no mesh.roster_key)", policy_path.display()));
+    }
+    let roster_path = env_path(MESH_ROSTER_ENV)
+        .or_else(|| policy.roster_path(&config))
+        .unwrap_or_else(|| config.join("mesh-roster.json"));
+    let text = match std::fs::read_to_string(&roster_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("roster_unsigned:no signed mesh roster installed ({})", roster_path.display()))
+        }
+        Err(error) => return Err(format!("roster_unsigned:roster_unreadable {} ({})", roster_path.display(), error.kind())),
+    };
+    let named = |error: wa_mesh_core::roster::RosterError| {
+        if error.0.starts_with("roster_") { error.0 } else { format!("roster_unverified:{}", error.0) }
+    };
+    let roster = wa_mesh_core::Roster::parse(&text).map_err(named)?;
+    roster.verify(&RingVerify, &policy.roster_key.trim().to_ascii_lowercase(), now_s).map_err(named)?;
+    Ok(roster)
 }
 
 /// `master` (or the legacy `admin`) is a master; anything else - including a missing role - is a guest:
@@ -186,6 +257,78 @@ impl Roster {
             return Err(format!("roster_unavailable:exit_{}", code.map(|c| c.to_string()).unwrap_or_else(|| "signal".into())));
         }
         Self::parse(&stdout)
+    }
+
+    /// The roster a secret may move by: the rendezvous' answer cross-checked against, and replaced by,
+    /// the signed mesh roster ([`read_signed_roster`], [`Roster::overlay_signed`]).
+    pub fn read_signed() -> Result<Self, String> {
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0);
+        let signed = read_signed_roster(now_s)?;
+        Self::read()?.overlay_signed(&signed, now_s)
+    }
+
+    /// Roles and keys from the signed roster (a master is a live node at level <= [`MASTER_MAX_LEVEL`]),
+    /// with every place the rendezvous says otherwise recorded in [`Roster::conflicts`]. This node itself
+    /// must be in the signed roster with the role the rendezvous gives it, or nothing is answered.
+    pub fn overlay_signed(&self, signed: &wa_mesh_core::Roster, now_s: u64) -> Result<Self, String> {
+        // name -> (role, key, revoked); a name the signed roster lists twice names nobody.
+        let mut view: BTreeMap<String, Option<(&'static str, String, bool)>> = BTreeMap::new();
+        for node in &signed.nodes {
+            let role = if node.level <= MASTER_MAX_LEVEL { "master" } else { "guest" };
+            let entry = Some((role, node.public_key.to_ascii_lowercase(), node.is_revoked(now_s)));
+            view.entry(node.name.clone()).and_modify(|seen| *seen = None).or_insert(entry);
+        }
+        let mut out = Roster { local_name: self.local_name.clone(), signed: true, ..Roster::default() };
+        let local = &self.local_name;
+        match view.get(local) {
+            None => return Err(format!("roster_disagrees:{local} not_in_signed_roster (this node)")),
+            Some(None) => return Err(format!("roster_disagrees:{local} duplicate_name_in_signed_roster (this node)")),
+            Some(Some((_, _, true))) => return Err(format!("roster_disagrees:{local} revoked_in_signed_roster (this node)")),
+            Some(Some((role, key, false))) => {
+                if *role != self.local_role {
+                    return Err(format!("roster_disagrees:{local} role (rendezvous {}, signed roster {role})", self.local_role));
+                }
+                out.local_role = role.to_string();
+                out.roles.insert(local.clone(), role.to_string());
+                out.keys.insert(local.clone(), key.clone());
+            }
+        }
+        for (name, rendezvous_role) in &self.roles {
+            if name == local {
+                continue;
+            }
+            let conflict = match view.get(name) {
+                None => Some("not_in_signed_roster".to_string()),
+                Some(None) => Some("duplicate_name_in_signed_roster".to_string()),
+                Some(Some((_, _, true))) => Some("revoked_in_signed_roster".to_string()),
+                Some(Some((role, key, false))) => {
+                    out.roles.insert(name.clone(), role.to_string());
+                    out.keys.insert(name.clone(), key.clone());
+                    match self.keys.get(name) {
+                        Some(claimed) if claimed != key => {
+                            Some(format!("key (rendezvous {}.., signed roster {}..)", prefix(claimed), prefix(key)))
+                        }
+                        _ if rendezvous_role != role => Some(format!("role (rendezvous {rendezvous_role}, signed roster {role})")),
+                        _ => None,
+                    }
+                }
+            };
+            if let Some(conflict) = conflict {
+                out.roles.entry(name.clone()).or_insert_with(|| rendezvous_role.clone());
+                out.conflicts.insert(name.clone(), conflict);
+            }
+        }
+        // A node the signed roster names and the rendezvous does not list is still known by its signature.
+        for (name, entry) in &view {
+            if let (false, Some((role, key, false))) = (out.roles.contains_key(name), entry) {
+                out.roles.insert(name.clone(), role.to_string());
+                out.keys.insert(name.clone(), key.clone());
+            }
+        }
+        Ok(out)
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
@@ -226,6 +369,15 @@ impl Roster {
     pub fn is_master(&self) -> bool {
         self.local_role == "master"
     }
+
+    /// Why the signed roster and the rendezvous disagree about `name`, if they do.
+    pub fn conflict(&self, name: &str) -> Option<&str> {
+        self.conflicts.get(name).map(String::as_str)
+    }
+}
+
+fn prefix(key: &str) -> &str {
+    key.get(..16).unwrap_or(key)
 }
 
 /// Run a command with a deadline; stdout is collected, stderr dropped, stdin closed.
@@ -690,6 +842,92 @@ mod tests {
         assert_eq!(roster.role("typo"), Some("guest"));
         assert!(Roster::parse(r#"{"nodes":[{"name":"x","role":"master"}]}"#).is_err(), "no local node");
         assert!(Roster::parse("not json").is_err());
+    }
+
+    /// A fleet-key-signed roster in the wa-mesh-core format: (name, level, ed25519 public hex).
+    fn signed_roster(fleet_seed: [u8; 32], nodes: &[(&str, u8, String)]) -> (wa_mesh_core::Roster, String) {
+        use ring::signature::KeyPair;
+        struct Seed([u8; 32]);
+        impl wa_mesh_core::roster::RosterSigner for Seed {
+            fn public_key(&self) -> String {
+                let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&self.0).unwrap();
+                crate::hex::encode(pair.public_key().as_ref())
+            }
+            fn sign_message(&mut self, message: &str) -> Result<String, String> {
+                let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&self.0).unwrap();
+                Ok(crate::hex::encode(pair.sign(message.as_bytes()).as_ref()))
+            }
+        }
+        let mut roster = wa_mesh_core::Roster {
+            version: 1,
+            fleet: "test".into(),
+            issued_at: 1,
+            expires_at: 0,
+            nodes: nodes
+                .iter()
+                .map(|(name, level, key)| wa_mesh_core::RosterNode {
+                    node_id: wa_mesh_core::crypto::derive_node_id(key).unwrap(),
+                    public_key: key.clone(),
+                    name: name.to_string(),
+                    level: *level,
+                    addresses: Vec::new(),
+                    revoked_at: 0,
+                })
+                .collect(),
+            revision: 0,
+            prev_hash: String::new(),
+            signature: String::new(),
+        };
+        let mut signer = Seed(fleet_seed);
+        roster.sign_with(&mut signer).unwrap();
+        (roster, wa_mesh_core::roster::RosterSigner::public_key(&signer))
+    }
+
+    fn public_of(seed: u8) -> String {
+        use ring::signature::KeyPair;
+        crate::hex::encode(ring::signature::Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap().public_key().as_ref())
+    }
+
+    #[test]
+    fn the_signed_roster_decides_roles_and_keys_and_a_disagreeing_rendezvous_is_named() {
+        let (avell, openclaw, mallory, mail) = (public_of(1), public_of(2), public_of(3), public_of(4));
+        let (signed, fleet_key) =
+            signed_roster([9; 32], &[("avell", 0, avell.clone()), ("openclaw", 1, openclaw.clone()), ("mail", 2, mail.clone())]);
+        assert!(signed.verify(&RingVerify, &fleet_key, 10).is_ok(), "the ring verifier accepts the fleet signature");
+        let mut forged = signed.clone();
+        forged.nodes[1].level = 0;
+        assert!(forged.verify(&RingVerify, &fleet_key, 10).is_err(), "a changed level breaks the signature");
+
+        let honest = Roster::parse(&format!(
+            r#"{{"nodes":[{{"name":"avell","role":"master","local_node":true}},
+            {{"name":"openclaw","role":"master","public_key":"{openclaw}"}},{{"name":"mail","role":"guest"}}]}}"#
+        ))
+        .unwrap();
+        assert!(!honest.signed, "wa nodes --json alone is never the signed roster");
+        let view = honest.overlay_signed(&signed, 10).expect("agreeing roster");
+        assert!(view.signed && view.conflicts.is_empty());
+        assert_eq!((view.role("openclaw"), view.key("openclaw")), (Some("master"), Some(openclaw.as_str())));
+        assert_eq!(view.key("avell"), Some(avell.as_str()), "this node's own key is the signed one");
+        assert_eq!(view.role("mail"), Some("guest"));
+
+        // The rendezvous substitutes a key for a master: the conflict is named, the signed key is kept.
+        let evil = Roster::parse(&format!(
+            r#"{{"nodes":[{{"name":"avell","role":"master","local_node":true}},
+            {{"name":"openclaw","role":"master","public_key":"{mallory}"}},{{"name":"mail","role":"master"}},
+            {{"name":"ghost","role":"master","public_key":"{mallory}"}}]}}"#
+        ))
+        .unwrap();
+        let view = evil.overlay_signed(&signed, 10).expect("overlay");
+        assert!(view.conflict("openclaw").is_some_and(|why| why.starts_with("key")), "{:?}", view.conflicts);
+        assert_eq!(view.key("openclaw"), Some(openclaw.as_str()));
+        assert!(view.conflict("mail").is_some_and(|why| why.starts_with("role")), "a guest promoted by the rendezvous");
+        assert_eq!(view.conflict("ghost"), Some("not_in_signed_roster"));
+
+        // This node itself: absent from the signed roster, or a role the signed roster does not give it.
+        let stranger = Roster::parse(r#"{"nodes":[{"name":"zed","role":"master","local_node":true}]}"#).unwrap();
+        assert!(stranger.overlay_signed(&signed, 10).unwrap_err().starts_with("roster_disagrees:zed not_in_signed_roster"));
+        let promoted = Roster::parse(r#"{"nodes":[{"name":"mail","role":"master","local_node":true}]}"#).unwrap();
+        assert!(promoted.overlay_signed(&signed, 10).unwrap_err().starts_with("roster_disagrees:mail role"));
     }
 
     #[test]

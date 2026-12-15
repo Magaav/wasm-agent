@@ -626,10 +626,25 @@ registry, which does not reach the guest until sync lands), then `wa vault fleet
 bundle (`wa-fleet-share-v1`, mode 0600) is sealed to the receiver's **mesh identity** - the ed25519
 `public_key` the verified roster carries for it, as X25519 (ephemeral key per bundle, SHA-256 KDF,
 XChaCha20-Poly1305 with the header as AAD) - and signed with the sender's `node.key`. Only that node's
-`node.key` opens it; the file, a guest or the relay carrying it see ciphertext. Both ends read roles and
-keys from `wa nodes --json` and fail closed: sender or receiver not a master -> `guest_not_vault_member`; no
-roster key -> `peer_key_unknown`; another node's bundle -> `bundle_not_for_this_node`; a sender key that
-is not the roster's -> `bundle_sender_unverified`; any changed byte -> `bundle_tampered`. `--revoke` makes a
+`node.key` opens it; the file, a guest or the relay carrying it see ciphertext. **Roles and keys for share
+and import come from the signed mesh roster** (`mesh-roster.json`, verified against the fleet key the node's
+`policy.json` pins as `mesh.roster_key`, docs/MESH.md section 1; `WASM_AGENT_MESH_ROSTER`/`WA_GRANT_POLICY` as
+wa-mesh resolves them), never from `wa nodes --json` alone: that list is the rendezvous' unsigned `/nodes`
+answer, and nothing overlays the signed roster onto it, so a rendezvous could otherwise hand out its own key
+for a master and receive the bundle. The signed roster carries levels, not roles: a live node at level 0-1 is
+a master, 2 and below a guest (the levels MESH.md section 1 assigns). The rendezvous answer is cross-checked
+against it and every disagreement refuses: no pinned key or no roster installed -> `roster_unsigned`; a roster
+that does not verify -> `roster_unverified:<why>`/`roster_expired`; a peer whose rendezvous key or role differs
+from the signed one, or that the signed roster does not name or has revoked -> `roster_disagrees:<node> <why>`;
+this node absent, revoked, given another role, or holding a `node.key` the signed roster does not name ->
+`roster_disagrees:<this node> ...`. Both ends then fail closed: sender or receiver not a master ->
+`guest_not_vault_member`; no key -> `peer_key_unknown`; another node's bundle -> `bundle_not_for_this_node`; a
+sender key that is not the signed roster's -> `bundle_sender_unverified`; any changed byte -> `bundle_tampered`.
+The roster's revision is not compared with a previously seen one here (wa-mesh keeps that state), so a
+rolled-back but validly signed and unexpired roster is accepted by this check. `--out` is created new with mode
+0600: an existing path or a symlink is refused (`bundle_exists`), and the registry records the holder (or drops it,
+for `--revoke`) and audits `ok` only after the file was written; a failed write audits `failed:<reason>`. An
+import never overwrites an `ssh/<node>` this vault holds without a fleet record (`fleet_entry_unregistered`). `--revoke` makes a
 signed revocation: the receiver deletes its synced copy and keeps a per-target tombstone, so replaying an
 older share answers `bundle_superseded`. Import is idempotent (`already held`), never replaces the
 receiver's own enrollment (`kept`), and every share, receive and refusal is an audit line (`fleet-share`,

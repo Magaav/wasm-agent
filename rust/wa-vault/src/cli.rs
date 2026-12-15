@@ -226,17 +226,27 @@ fn now_ms() -> i64 {
 }
 
 /// A new file only this user reads (a fleet bundle is ciphertext, but still nobody else's business).
+/// `create_new` (O_CREAT|O_EXCL): an existing path - a file with its own mode, or a symlink, dangling or
+/// not - is refused rather than truncated or followed, so the 0600 mode is always the one the file has.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path).map_err(|error| format!("bundle_write:{}", error.kind()))?;
-    file.write_all(bytes).map_err(|error| format!("bundle_write:{}", error.kind()))
+    let mut file = options.open(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::AlreadyExists => format!("bundle_exists:{} (an existing path is never overwritten)", path.display()),
+        kind => format!("bundle_write:{kind}"),
+    })?;
+    if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(format!("bundle_write:{}", error.kind()));
+    }
+    Ok(())
 }
 
 fn now_s() -> i64 {
@@ -305,13 +315,24 @@ fn fleet_command(options: &Flags) -> Result<(), String> {
             let node = arg(1)?;
             let peer = options.flag("--to").ok_or_else(|| "flag_required:--to".to_string())?;
             let out = options.flag("--out").map(PathBuf::from).ok_or_else(|| "flag_required:--out".to_string())?;
-            let roster = fleet::Roster::read()?;
+            let roster = fleet::Roster::read_signed()?;
             let me = fleet_sync::NodeKey::load();
             let mut vault = open_vault(options).map_err(|error| format!("vault_sealed:{error}"))?;
-            let (bundle, lines) =
-                fleet_sync::share(&mut vault, &roster, me, &node, &peer, options.has("--revoke"), &operator_actor(), now_ms())?;
-            let text = serde_json::to_string(&bundle).map_err(|_| "bundle_encode".to_string())?;
-            write_private(&out, text.as_bytes())?;
+            let mut deliver = |bundle: &fleet_sync::Bundle| {
+                let text = serde_json::to_string(bundle).map_err(|_| "bundle_encode".to_string())?;
+                write_private(&out, text.as_bytes())
+            };
+            let (_, lines) = fleet_sync::share(
+                &mut vault,
+                &roster,
+                me,
+                &node,
+                &peer,
+                options.has("--revoke"),
+                &operator_actor(),
+                now_ms(),
+                &mut deliver,
+            )?;
             for line in lines {
                 println!("{line}");
             }
@@ -321,7 +342,7 @@ fn fleet_command(options: &Flags) -> Result<(), String> {
         "import" => {
             let path = arg(1)?;
             let text = std::fs::read_to_string(&path).map_err(|error| format!("bundle_unreadable:{}", error.kind()))?;
-            let roster = fleet::Roster::read()?;
+            let roster = fleet::Roster::read_signed()?;
             let me = fleet_sync::NodeKey::load();
             let mut vault = open_vault(options).map_err(|error| format!("vault_sealed:{error}"))?;
             println!("{}", fleet_sync::import(&mut vault, &roster, me, &text, &operator_actor())?);

@@ -7,12 +7,13 @@
 //!
 //! The envelope (`wa-fleet-share-v1`):
 //!
-//! * **recipient** - the receiver's mesh identity: the ed25519 `public_key` the verified roster
-//!   (`wa nodes --json`, [`Roster`]) carries for it, mapped to X25519. A fresh ephemeral X25519 key per
+//! * **recipient** - the receiver's mesh identity: the ed25519 `public_key` the fleet-key-signed mesh
+//!   roster carries for it ([`Roster::read_signed`]; `wa nodes --json` is only cross-checked, never
+//!   trusted alone), mapped to X25519. A fresh ephemeral X25519 key per
 //!   bundle; `SHA-256(domain | shared | epk | to_key)` is the XChaCha20-Poly1305 key; the header is the
 //!   AAD. Only the holder of that node's `node.key` opens it - not a guest, not the relay, not the file.
 //! * **sender** - the whole bundle is signed with the sender's `node.key`; the receiver checks the
-//!   signature against the roster's key for `from` and that `from` is a master. Fail closed: a missing
+//!   signature against the signed roster's key for `from` and that `from` is a master there. Fail closed: a missing
 //!   roster key, a guest on either end, a bundle for another node, a bad signature or a failed open is a
 //!   named refusal, and every refusal after parsing is an audit line.
 //! * **order** - `at` (ms). The receiver keeps a per-target tombstone: a share older than the latest
@@ -170,10 +171,17 @@ fn random<const N: usize>() -> Result<[u8; N], String> {
     Ok(bytes)
 }
 
-/// The policy gate both ends share: this node is a master, the peer is a master with a roster key.
+/// The policy gate both ends share: the roster is the signed one, this node is a master, the peer is a
+/// master with a key, and the rendezvous does not contradict the signed roster about it.
 fn peer_master<'a>(roster: &'a Roster, peer: &str) -> Result<&'a str, String> {
+    if !roster.signed {
+        return Err("roster_unsigned:roles and keys must come from the fleet-key-signed mesh roster".to_string());
+    }
     if !roster.is_master() {
         return Err(format!("guest_not_vault_member:{}", roster.local_name));
+    }
+    if let Some(why) = roster.conflict(peer) {
+        return Err(format!("roster_disagrees:{peer} {why}"));
     }
     match roster.role(peer) {
         None => return Err(format!("node_unknown:{peer}")),
@@ -183,7 +191,20 @@ fn peer_master<'a>(roster: &'a Roster, peer: &str) -> Result<&'a str, String> {
     roster.key(peer).ok_or_else(|| format!("peer_key_unknown:{peer} (the roster carries no public_key for it)"))
 }
 
-/// `share <node> --to <peer> [--revoke]`: the bundle to write, and the lines to print (never a value).
+/// This node's `node.key` is the key the signed roster names for it.
+fn me_in_roster(roster: &Roster, me: &NodeKey) -> Result<(), String> {
+    match roster.key(&roster.local_name) {
+        Some(key) if key == hex::encode(&me.public) => Ok(()),
+        _ => Err(format!("roster_disagrees:{} key (this node.key is not the signed roster's key for it)", roster.local_name)),
+    }
+}
+
+/// `share <node> --to <peer> [--revoke]`: the bundle, and the lines to print (never a value).
+///
+/// `deliver` puts the bundle where it goes (the CLI writes `--out`). Only once it succeeded does the
+/// registry record the holder (or drop it, for `--revoke`) and the audit say `ok`; a failed delivery
+/// changes no record and is audited `failed:<reason>`.
+#[allow(clippy::too_many_arguments)]
 pub fn share(
     vault: &mut Vault,
     roster: &Roster,
@@ -193,6 +214,7 @@ pub fn share(
     revoke: bool,
     actor: &Actor,
     now_ms: i64,
+    deliver: &mut dyn FnMut(&Bundle) -> Result<(), String>,
 ) -> Result<(Bundle, Vec<String>), String> {
     fleet::valid_node(node)?;
     fleet::valid_node(peer)?;
@@ -203,6 +225,7 @@ pub fn share(
     // The key is read only once the policy allowed the share: a guest is refused by its role, not by a
     // missing file.
     let me = me?;
+    me_in_roster(roster, &me)?;
     let to_key = key32(peer_key_hex, &format!("peer_key_invalid:{peer}"))?;
     let mut registry = fleet::load(vault)?;
     let name = fleet::entry_name(node);
@@ -219,9 +242,6 @@ pub fn share(
     };
     let mut lines = Vec::new();
     if revoke {
-        if let Some(record) = registry.nodes.get_mut(node) {
-            record.held_by.retain(|holder| holder != peer);
-        }
         lines.push(format!("{name}: revocation for {peer} (signed by {}, at {now_ms})", roster.local_name));
     } else {
         let record = registry.nodes.get(node).cloned().ok_or_else(|| format!("fleet_entry_missing:{node}"))?;
@@ -250,11 +270,6 @@ pub fn share(
             .encrypt(XNonce::from_slice(&nonce), Payload { msg: plain.as_slice(), aad: &bundle.aad() })
             .map_err(|_| "bundle_seal".to_string())?;
         bundle.ct = hex::encode(&sealed);
-        if let Some(record) = registry.nodes.get_mut(node) {
-            if !record.held_by.iter().any(|holder| holder == peer) {
-                record.held_by.push(peer.to_string());
-            }
-        }
         lines.push(format!(
             "{name}: sealed for {peer} (its mesh key {}..; only {peer}'s node.key opens it), signed by {}",
             &bundle.to_key[..16],
@@ -262,9 +277,23 @@ pub fn share(
         ));
     }
     bundle.sig = hex::encode(&me.sign(&bundle.signed_bytes())?);
-    fleet::save(vault, &registry, actor)?;
     let op = if revoke { "fleet-share-revoke" } else { "fleet-share" };
-    vault.note(op, actor, &format!("{name}>{peer}"), 0, "ok")?;
+    let subject = format!("{name}>{peer}");
+    // Delivered first: a record or an audit line must never say a master holds what it was never sent.
+    if let Err(reason) = deliver(&bundle) {
+        let word = reason.split(':').next().unwrap_or("failed").to_string();
+        vault.note(op, actor, &subject, 0, &format!("failed:{word}"))?;
+        return Err(reason);
+    }
+    if let Some(record) = registry.nodes.get_mut(node) {
+        if revoke {
+            record.held_by.retain(|holder| holder != peer);
+        } else if !record.held_by.iter().any(|holder| holder == peer) {
+            record.held_by.push(peer.to_string());
+        }
+    }
+    fleet::save(vault, &registry, actor)?;
+    vault.note(op, actor, &subject, 0, "ok")?;
     Ok((bundle, lines))
 }
 
@@ -315,7 +344,11 @@ fn verify_and_apply(
     if bundle.to != roster.local_name || bundle.to_key != hex::encode(&me.public) {
         return Err(format!("bundle_not_for_this_node:{} (sealed for {})", roster.local_name, bundle.to));
     }
-    // From whom: a master of the verified roster, with the key the roster carries for it.
+    if roster.signed {
+        me_in_roster(roster, me)?;
+    }
+    // From whom: a master of the signed roster, with the key the signed roster carries for it (and no
+    // rendezvous claim against it).
     let from_key = match peer_master(roster, &bundle.from) {
         Ok(key) => key,
         Err(error) if error.starts_with("guest_not_vault_member") => return Err(format!("bundle_sender_not_master:{}", bundle.from)),
@@ -386,6 +419,14 @@ fn verify_and_apply(
         }
         _ => {}
     }
+    // An entry this vault holds with no fleet record is not a synced copy: it is somebody's own value,
+    // and an import must not overwrite it.
+    if !registry.nodes.contains_key(&target) && vault.get_meta(name).is_some() {
+        return Err(format!(
+            "fleet_entry_unregistered:{target} ({name} is in this vault with no fleet record; delete it first to take {}'s)",
+            bundle.from
+        ));
+    }
     let meta = vault.set(name, Kind::Secret, inner.value.as_bytes(), actor)?;
     let mut record = inner.record.clone();
     for holder in [bundle.from.clone(), roster.local_name.clone()] {
@@ -418,6 +459,20 @@ mod tests {
         let wrong = epk.mul_clamped(*other.x25519_scalar());
         assert_eq!(sent, opened);
         assert_ne!(sent, wrong);
+    }
+
+    #[test]
+    fn only_a_signed_roster_without_a_conflict_names_a_recipient() {
+        let key = hex::encode(&NodeKey::from_seed([7u8; 32]).unwrap().public);
+        let mut roster = Roster::parse(&format!(
+            r#"{{"nodes":[{{"name":"avell","role":"master","local_node":true}},{{"name":"openclaw","role":"master","public_key":"{key}"}}]}}"#
+        ))
+        .unwrap();
+        assert!(peer_master(&roster, "openclaw").unwrap_err().starts_with("roster_unsigned"), "wa nodes --json alone");
+        roster.signed = true;
+        assert_eq!(peer_master(&roster, "openclaw"), Ok(key.as_str()));
+        roster.conflicts.insert("openclaw".into(), "key (rendezvous aa.., signed roster bb..)".into());
+        assert!(peer_master(&roster, "openclaw").unwrap_err().starts_with("roster_disagrees:openclaw key"));
     }
 
     #[test]
