@@ -62904,6 +62904,31 @@
       "note": "the prove budget row: slots and per-prove row jobs as one arithmetic (scripts/lib/prove-budget.mjs)"
     },
     {
+      "id": "pipeline-lib-queue-code",
+      "kind": "shell",
+      "paths": [
+        "scripts/lib/queue-code.mjs"
+      ],
+      "checks": [
+        "queue-code-closure",
+        "landing-queue",
+        "landing-queue-lane",
+        "prove-budget"
+      ],
+      "note": "the queue's re-exec snapshot file set, derived: the closure of every file the queue's code imports or reads from its own location (law 22)"
+    },
+    {
+      "id": "test-queue-code-closure",
+      "kind": "test",
+      "paths": [
+        "scripts/test-queue-code-closure.mjs"
+      ],
+      "checks": [
+        "queue-code-closure"
+      ],
+      "note": "the closure row: the snapshot carries every file the queue imports or reads, and a new import joins it with no list edit (scripts/lib/queue-code.mjs)"
+    },
+    {
       "id": "lua-core-child-state",
       "kind": "lua",
       "paths": [

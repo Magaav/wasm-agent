@@ -1688,6 +1688,10 @@ if command -v node >/dev/null 2>&1; then
   # THE QUEUE'S RE-EXEC SNAPSHOT CAN START (15/12): every local import the queue reaches is in `landing-paths --code`.
   # Unwired until 15/12, so three missed imports (02/12, 11/12, 15/12) were each found by a 45-minute proof instead.
   check prove-budget node scripts/test-prove-budget.mjs
+  # THE SNAPSHOT'S FILE SET IS DERIVED (law 22, 15/12): every file the queue imports or reads from its own location
+  # is in the set its re-exec snapshot carries, and a new import joins it with no list edit. Ruled on the queue's own
+  # paths (fast-rows.sh): a new import or read is a change to a file of that set, so the change that adds one runs it.
+  check queue-code-closure node scripts/test-queue-code-closure.mjs
   # EVERY CHECK THE MODULE MAP NAMES IS ONE THIS FILE RUNS (15/12): a name with no line here is skipped in silence.
   check module-map-check-names node scripts/test-module-map-check-names.mjs
   # THE PARTITION HOLDS (15/12): every tracked path belongs to exactly one module. Only scripts/test.sh ran it, so 22

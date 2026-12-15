@@ -178,7 +178,7 @@ wa_fast_core_checks() {
 # checks SPAWN is added the same way.
 #
 # `@landing-paths` IS A QUESTION FOR THE OWNER, NOT A LIST KEPT HERE (amendment 02/12 10:04Z): the queue already
-# says what the landing path is - QUEUE_CODE + QUEUE_CODE_EXTRA, and TRAIN_ALONE in scripts/landing-queue.mjs - so the
+# says what the landing path is - QUEUE_CODE (derived) and TRAIN_ALONE in scripts/landing-queue.mjs - so the
 # token asks the queue itself (`node scripts/landing-queue.mjs landing-paths`, wa_fast_queue_paths) instead of a
 # second, hand-written copy that goes stale the day the queue grows a file. Those paths' imports come next, and one
 # hop of what the queue's own code and these checks SPAWN (ship-check.sh, scripts/lib/fast-rows.sh and
@@ -187,7 +187,7 @@ wa_fast_core_checks() {
 wa_fast_check_map() {
   cat <<'MAP'
 release-tree|factory/release-tree.sh factory/test-release-tree.sh|The release tree's precondition command and its own test: a change to either runs that test and nothing else, the factory's x.sh -> test-x.sh rule.
-landing-queue prove-budget land-free-parallel land-free-owner-ended land-free-requeue land-free-machine-review land-free-flaky queue-journal queue-submit queue-policy queue-approval queue-resume queue-order queue-door queue-rework queue-pin sqlite-lease lander-fast-forwards-behind|@landing-paths|The landing door and the queue behind it: the journal a submit writes, the policy that decides, the approval bound to (branch, sha, policy), the resume and the order of a crashed run, the door every caller knows, the rework a rejection carries, the sha the queue pins, the lease a lander takes, and the canonical checkout that is carried forward instead of called diverged. THE PATHS ARE THE QUEUE'S OWN (@landing-paths, `scripts/landing-queue.mjs landing-paths`: QUEUE_CODE, QUEUE_CODE_EXTRA and every file TRAIN_ALONE covers), plus what those import and what they and these checks SPAWN - one owner, so a path the queue starts to own reaches these checks without an edit here, and a why line names no path (a listed path drifts, and a mention of one reads as a use of it)
+landing-queue prove-budget queue-code-closure land-free-parallel land-free-owner-ended land-free-requeue land-free-machine-review land-free-flaky queue-journal queue-submit queue-policy queue-approval queue-resume queue-order queue-door queue-rework queue-pin sqlite-lease lander-fast-forwards-behind|@landing-paths|The landing door and the queue behind it: the journal a submit writes, the policy that decides, the approval bound to (branch, sha, policy), the resume and the order of a crashed run, the door every caller knows, the rework a rejection carries, the sha the queue pins, the lease a lander takes, and the canonical checkout that is carried forward instead of called diverged. THE PATHS ARE THE QUEUE'S OWN (@landing-paths, `scripts/landing-queue.mjs landing-paths`: QUEUE_CODE, the derived closure of its code, and every file TRAIN_ALONE covers), plus what those import and what they and these checks SPAWN - one owner, so a path the queue starts to own reaches these checks without an edit here, and a why line names no path (a listed path drifts, and a mention of one reads as a use of it)
 vault-mcp-route|vault/wa_vault.py|The vault's mcp entries: the door, the /mcp route and the admin delete all live in the vault's one file, and a change anywhere in it can move a token, so the row answers to the whole file (and to its own script)
 MAP
 }
@@ -251,7 +251,7 @@ wa_fast_ruled_checks() {
 }
 
 # -> the paths whose change the QUEUE itself calls a change to the landing path, one per line, printed by the ONE
-# owner of that rule: `node scripts/landing-queue.mjs landing-paths` (QUEUE_CODE + QUEUE_CODE_EXTRA + every file
+# owner of that rule: `node scripts/landing-queue.mjs landing-paths` (QUEUE_CODE, derived, + every file
 # TRAIN_ALONE covers). The check rule below takes its paths from here instead of keeping a second, hand-written copy
 # of what the landing path is.
 # EXIT 1 when the answer cannot be read - no node on this machine, no queue code in this tree - and the caller then
@@ -266,7 +266,7 @@ wa_fast_queue_paths() {
 ' "$listed" | sed '/^$/d'
 }
 
-# -> the queue's OWN CODE (QUEUE_CODE + QUEUE_CODE_EXTRA), one per line: the files whose imports and spawns the check
+# -> the queue's OWN CODE (QUEUE_CODE, the derived closure), one per line: the files whose imports and spawns the check
 # table follows as well. The rule over changed paths (TRAIN_ALONE) is not a reason to read every hub script it covers
 # - scripts/fast.sh is on the landing path and names every row in the tree, so one hop from the WHOLE list would make
 # the whole repository the landing path (measured: 467 paths, every test script among them) - where one hop from the

@@ -336,7 +336,7 @@ async function reexec() {
   // main's queue code moves: the queue's own files, one line different.
   //
   // THE FILES ARE ASKED OF THE QUEUE ITSELF, never spelled here: `landing-paths --code` is the queue's own answer to
-  // "what is my code" (QUEUE_CODE + QUEUE_CODE_EXTRA, the files a snapshot has to be able to start with, imports and
+  // "what is my code" (QUEUE_CODE, derived from the code, the files a snapshot has to be able to start with, imports and
   // the modules they spawn), so a file the queue adds to that list arrives on the fixture's main with no edit here.
   // A hand-written list of eight files was here, and stack-3b went red on it (02/12 17:06Z): when
   // scripts/parse-check.mjs joined QUEUE_CODE (prove-request-parses-first), main had no copy of it, newerQueueCode()
