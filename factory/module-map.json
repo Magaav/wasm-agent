@@ -63699,6 +63699,17 @@
       "note": "the trap lint (check scripts named test-*, --git-common-dir absolute): a core check, so every proof runs it; changing it re-runs it"
     },
     {
+      "id": "row-onebuild-says",
+      "kind": "test",
+      "paths": [
+        "scripts/test-onebuild-says.sh"
+      ],
+      "checks": [
+        "onebuild-says"
+      ],
+      "note": "the build lock names a busy lock before its wait, and an ungranted child is told the grant and the hand-off"
+    },
+    {
       "id": "row-factory-one-verdict",
       "kind": "test",
       "paths": [
