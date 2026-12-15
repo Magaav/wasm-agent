@@ -57,6 +57,19 @@ pub struct Registry {
     /// Per target, the `at` (ms) of the latest revocation a master sent: an older share is refused.
     #[serde(default)]
     pub revoked: BTreeMap<String, i64>,
+    /// Per master, the ML-KEM-768 public key it exported (`fleet pq-key`) and this node pinned
+    /// (`fleet pq-pin`): what a `share --to` it encapsulates to, beside its roster X25519 key.
+    #[serde(default)]
+    pub pq_keys: BTreeMap<String, PqPin>,
+}
+
+/// A pinned receiver ML-KEM-768 key: valid only while the roster still carries `node_key` for it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PqPin {
+    pub node_key: String,
+    pub mlkem768: String,
+    pub fingerprint: String,
+    pub at: i64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
