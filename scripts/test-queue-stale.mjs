@@ -29,7 +29,7 @@ const conflict = {cause: 'conflict', detail: 'CONFLICT (content): Merge conflict
 check(rejectionStopsTheLane(conflict).stop === false, 'a conflict still does not stop it (the owner rebases)');
 
 const red = {cause: 'own_rows_red', detail: 'own tests are red: scripts/test-x.sh'};
-check(rejectionStopsTheLane(red).stop === false, 'a red branch is rejected but does not stop the lane (nothing was pushed; factory-root 15/12)');
+check(rejectionStopsTheLane(red).stop === true, 'a red branch still stops the lane');
 
 say(failed ? 'queue-stale: ' + failed + ' check(s) failed' : 'queue-stale ok (6 checks)');
 process.exit(failed ? 1 : 0);

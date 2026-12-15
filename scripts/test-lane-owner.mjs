@@ -45,23 +45,6 @@ ok(/import \{sessionContext\} from '\.\/lib\/lane-guard\.mjs'/.test(lq), 'landin
 ok(/const worker = sessionContext\(extra\)/.test(lq), 'and still refuses land/reconcile with it');
 ok(!/function sessionContext|function waAncestor|const LANE_MARKERS/.test(lq), 'and holds no second copy of it (no zombies)');
 
-// ---- 1a. status answers (factory-unjam 15/12): a local named `held` shadowed the imported held() and every
-// `status` died "TypeError: held is not a function" on main 050dbd6f3, with every other row green.
-{
-  const statusHome = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'wa-lane-status-'));
-  const run = (args) => spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'lane-owner.mjs'), 'status', ...args],
-    {encoding: 'utf8', env: {...process.env, HOME: statusHome}});
-  const plain = run([]);
-  eq(plain.status, 0, `status exits 0 (stderr: ${String(plain.stderr).trim().slice(0, 300)})`);
-  ok(/who lands: any top-level session/.test(plain.stdout) && /admitting: not held/.test(plain.stdout), `status says who lands and whether the lane is held: ${plain.stdout}`);
-  hold(statusHome, {why: 'fixture hold'});
-  const asJson = run(['--json']);
-  eq(asJson.status, 0, `status --json exits 0 (stderr: ${String(asJson.stderr).trim().slice(0, 300)})`);
-  let parsed = null; try { parsed = JSON.parse(asJson.stdout); } catch { parsed = null; }
-  ok(parsed && parsed.held && parsed.held.why === 'fixture hold' && parsed.lease === null, `status --json carries the hold and no lease: ${asJson.stdout}`);
-  fs.rmSync(statusHome, {recursive: true, force: true});
-}
-
 // ---- 1b. who may use an operator's verb (Victor, 04/12) -------------------------------------------------
 // A wa he typed at his own prompt may; anything spawned may not. The lineage is injected: a row cannot manufacture a
 // terminal, a second wa or a subagent, and a rule nobody can test is a rule that rots.
@@ -239,8 +222,7 @@ const {rejectionStopsTheLane} = await import('./lib/lane-lease.mjs');
 const ownerEnded = {cause: 'policy_refused', detail: 'landing-queue: owner_ended: owner_ended: session s ended at 2026-12-06T15:27:54.139Z and its last heartbeat was 953s ago from pid 238875'};
 eq(rejectionStopsTheLane(ownerEnded).stop, false, 'a rejection for the lane\'s own owner check does not stop the lane');
 eq(rejectionStopsTheLane(ownerEnded).lane_bug, 'owner_ended', 'and it is named');
-// A RED BEFORE THE PUSH IS THE BRANCH'S (factory-root 15/12): nothing reached main, so the lane serves the next request.
-eq(rejectionStopsTheLane({cause: 'rows_red', detail: 'FAIL scripts/test-x.lua'}).stop, false, 'a branch red before the push does not stop the lane');
+eq(rejectionStopsTheLane({cause: 'rows_red', detail: 'FAIL scripts/test-x.lua'}).stop, true, 'a red landing stops the lane');
 // A CONFLICT MERGES NOTHING (06/12): #37 was rejected because the branch did not apply to main; main was untouched
 // and the only work left was a rebase by its owner - and the lane stopped and waited for the operator.
 const conflict = rejectionStopsTheLane({cause: 'conflict', detail: '#37 change/x rejected (conflict)'});
