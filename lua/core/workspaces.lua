@@ -6,6 +6,9 @@ local paths = dofile("lua/core/paths.lua")
 local platform = dofile("lua/core/platform.lua")
 local resources = dofile("lua/core/resources.lua")
 local command_output = dofile("lua/core/command_output.lua")
+-- Loaded at module load, never lazily: a row that swaps host for a stub after loading this module would
+-- otherwise resolve the dofile through the stub (lua_root_unreadable, factory-boring item 25).
+local exec_stdout = dofile("lua/core/exec_stdout.lua")
 local M = {}
 
 local function quote(value)
@@ -129,7 +132,7 @@ local function wave_admission(root,phase)
   if not envelope_ok or type(envelope)~='table' then return false,'wave entrypoint unreadable' end
   -- The entrypoint encodes a refusal as JSON with an actionable reason even when it exits
   -- non-zero, so decode its verdict rather than collapsing it into 'unavailable'.
-  local decoded_ok,decoded=pcall(json.decode,envelope.stdout or '{}')
+  local decoded_ok,decoded=pcall(json.decode,exec_stdout.full(envelope) or '')
   if not decoded_ok or type(decoded)~='table' then return false,'wave entrypoint wrote no verdict: '..tostring(envelope.stderr or ''):sub(1,200) end
   return decoded.ok==true,decoded.reason or decoded.mode or ('wave admission refused (exit '..tostring(envelope.code)..')')
 end

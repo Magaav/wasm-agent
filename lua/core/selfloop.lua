@@ -1309,9 +1309,27 @@ function M.notes_read(args, ctx)
     updated_at = row and tonumber(row.updated_at) or nil, empty = text == "" }
 end
 
+-- factory-boring item 30 (measured 13-14/12): a script read `notes_read().content` (the field is `text`), got
+-- nothing, and wrote that nothing back - the whole document was replaced by an empty body. Replacing
+-- non-empty notes with an empty (or whitespace-only) body is refused here, before either path (the selfloop
+-- component or the native one) can store it; the previous document is untouched and the refusal names the
+-- field to read. Starting empty is still fine, and so is replacing notes with any real text.
+local function empty_overwrite(args, ctx)
+  if type(args.text) ~= "string" or args.text:match("%S") then return nil end
+  local current = M.notes_read({ owner = args.owner, session_id = args.session_id, now = args.now }, ctx)
+  local text = type(current) == "table" and type(current.text) == "string" and current.text or ""
+  if text == "" then return nil end
+  return { error = "notes_empty_overwrite_refused", effect = "none", current_bytes = #text,
+    message = "notes_write was given an empty body and these notes hold " .. #text .. " bytes; nothing was replaced.",
+    fix = "notes_read answers the document in `text` (not `content`): write the new document there. "
+      .. "To close the notes, write a one-line body that says so." }
+end
+
 function M.notes_write(args, ctx)
   M.setup()
   args = args or {}
+  local refused = empty_overwrite(args, ctx)
+  if refused then return refused end
   if type(args.text) == "string" then
     local seam_answer = routed("notes_write", {
       owner = tostring((ctx or {}).user_id or args.owner or "master"),
@@ -2167,6 +2185,16 @@ M.REARM_LIMIT = 3
 M.REARM_IDLE_SECONDS = 60
 M.REARM_DELAY_SECONDS = 30
 
+-- WAITING ON THE OPERATOR (factory-boring item 31, measured 13-14/12: a session whose next step was the operator's
+-- answer was re-armed and had to poll). A session says so in the one document it already owns: notes that START
+-- with `waiting-on-operator:` hold the re-arm back - the session stays alive, and the operator's message is an
+-- ordinary turn. Rewriting the notes without the marker resumes the loop. No new tool, no schema byte.
+M.WAITING_ON_OPERATOR = "waiting-on-operator:"
+function M.waiting_on_operator(notes)
+  local text = tostring(notes or ""):gsub("^%s+", ""):lower()
+  return text:sub(1, #M.WAITING_ON_OPERATOR) == M.WAITING_ON_OPERATOR
+end
+
 -- <now> [opts] -> {rearmed, held_back, sessions, reasons}. Pure reads plus INSERTs in this file's own table.
 function M.rearm_stopped_loops(now, opts)
   M.setup()
@@ -2177,7 +2205,7 @@ function M.rearm_stopped_loops(now, opts)
   local idle = tonumber(opts.idle_seconds) or M.REARM_IDLE_SECONDS
   local out = { rearmed = 0, held_back = 0, sessions = {}, reasons = {} }
   local rows = query([[
-    SELECT n.session_id AS session_id, MAX(w.updated_at) AS fired_at
+    SELECT n.session_id AS session_id, MAX(w.updated_at) AS fired_at, MAX(n.text) AS notes
       FROM self_notes n
       JOIN self_wakes w ON w.session_id = n.session_id
      WHERE length(trim(n.text)) > 0
@@ -2207,6 +2235,7 @@ function M.rearm_stopped_loops(now, opts)
         why = "a subagent has no loop of its own"
       elseif quiet < idle then why = "a turn is writing"
       elseif (tonumber(already and already.n) or 0) >= limit then why = "re-armed " .. limit .. " times already"
+      elseif M.waiting_on_operator(row.notes) then why = "the session waits on the operator"
       end
     end
     if why then
@@ -2219,8 +2248,11 @@ function M.rearm_stopped_loops(now, opts)
         "Your loop stopped: the last turn in this session ended WITHOUT arming a wake, so nothing ran for %ds."
         .. " The node re-armed this one for you (%s). Read your notes (notes_read), do the ONE next step they name,"
         .. " and arm the next wake yourself before this turn ends - an answer that arms none ends the loop for good."
-        .. " If the notes' goal is already done, cancel the loop (wake_list, wake_cancel) and say so instead.",
-        gap, M.REARM_REASON)
+        .. " If the notes' goal is already done, say so and end the loop with `wa session end %s` - cancelling a wake"
+        .. " (wake_cancel) does not stop this re-arm while the notes hold a goal."
+        .. " If you are waiting on the operator, start your notes with `waiting-on-operator:` and the question:"
+        .. " the node stops re-arming and the session stays alive until a message arrives.",
+        gap, M.REARM_REASON, session_id)
       local id = host.uuid()
       local due_at = now + M.REARM_DELAY_SECONDS
       exec([[INSERT INTO self_wakes(id,owner,session_id,status,reason,prompt,on_topics,probe,probe_result,
