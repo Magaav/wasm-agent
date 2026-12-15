@@ -1900,14 +1900,32 @@ cmd_prove() {
     use_host_wa "$M"           # the presence rows of the node that hosted this mission
     owner=$(node_presence "$M" "$wt" 2>/dev/null | awk -F'\t' '$1 ~ /^[0-9a-f]{8}-[0-9a-f-]{27}$/ {print $1; exit}')
   fi
+  # THE WORKER HAS ENDED, THE CALLER HAS NOT (law 22, 15/12): a mission whose worker session ended has no lock session
+  # and no presence row, and the proof was refused with 'no session id' while the session asking for it was right here.
+  # The calling top-level session is read the way the lane reads it (scripts/lib/lane-guard.mjs callerSession: the
+  # process lineage first, an exported WA_OPERATION_SESSION only when the lineage cannot answer and the caller is not
+  # spawned work) - read BEFORE the proof's environment is cleaned below, so a subagent is still not believed.
+  [ -n "$owner" ] || owner=$(caller_session)
   repo=${MISSION_REPO:-$REPO}
   local args=(prove --branch "$branch" --worktree "$wt" --repo "$repo")
   # The proof is evidence: who ran what, on which tree. A proof with no owner is refused by the queue by name (never
   # recorded anonymously); here it is named with the command that supplies one.
-  [ -n "$owner" ] || die "mission.sh prove: no session id for $name (its run.lock names none and the node has no presence row for $wt); pass one: mission.sh prove $name --owner <session id>"
+  [ -n "$owner" ] || die "mission.sh prove: no session id for $name (its run.lock names none, the node has no presence row for $wt and no calling session could be read); pass one: mission.sh prove $name --owner <session id>"
   [ "$owner_given" = 1 ] || args+=(--owner "$owner")
   args+=("${args_extra[@]}")
-  node "$repo/scripts/landing-queue.mjs" "${args[@]}"
+  # A PROOF IS JUDGED WHERE HEALTH IS JUDGED (law 22, 15/12): run from a wa session, this inherited WASM_AGENT_IN_TURN
+  # and WASM_AGENT_PROVENANCE, so install-guards and update-two-truths answered 'upgrade: refused inside a turn' and the
+  # proof was red for 28 minutes for where it ran, not for the branch. The prover already runs its ship check outside
+  # any wa process tree (landing-queue.mjs outsideWa, c50a4673e); the proof starts here without those two markers too.
+  env -u WASM_AGENT_IN_TURN -u WASM_AGENT_PROVENANCE node "$repo/scripts/landing-queue.mjs" "${args[@]}"
+}
+
+# The calling top-level session, or nothing (scripts/lib/lane-guard.mjs callerSession; its refusal reason on stderr).
+caller_session() {
+  local guard
+  guard=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/lane-guard.mjs
+  [ -f "$guard" ] || return 0
+  node --input-type=module -e 'const m = await import(process.argv[1]); const r = m.callerSession(); if (r.session) process.stdout.write(String(r.session)); else process.stderr.write("mission.sh prove: no calling session either (" + (r.why || "unknown") + ")\n");' "file://$guard"
 }
 
 
