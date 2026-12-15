@@ -59,6 +59,7 @@ import {
 import {parseCheckLog, baselineRecord, judgeRun, describeRun} from './lib/landing-baseline.mjs';
 import {deployGate} from './lib/deploy-gate.mjs';
 import {sessionContext} from './lib/lane-guard.mjs';
+import {waAncestor as waAncestorOf, LANE_MARKERS} from './lib/lane-guard.mjs';
 import {flakyList, forgive, runAloneWith} from './lib/proof-forgive.mjs';
 import {holdLease, releaseLease, tryLease} from './lib/sqlite-lease.mjs';
 import {takeDoorSlotSync, releaseDoorSlot} from './lib/door-slots.mjs';
@@ -1084,25 +1085,10 @@ function load1() {
 // same stdio, same exit code, the parent chain is systemd's), with the turn and session markers removed - the
 // environment main-health has. A host without systemd-run runs it in place and says so.
 // WA_PROVE_UNDER_WA=1 is the row's seam (a test cannot manufacture a `wa serve` ancestor).
-export const TURN_MARKERS = ['WASM_AGENT_IN_TURN', 'WASM_AGENT_SESSION_ID', 'WA_SESSION_ID', 'WA_SESSION', 'WA_MISSION'];
-function waAncestor() {
-  if (process.env.WA_PROVE_UNDER_WA === '1') return 'wa (WA_PROVE_UNDER_WA)';
-  let pid = process.pid;
-  for (let hops = 0; hops < 64 && pid > 1; hops++) {
-    let stat;
-    try { stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8'); } catch { return null; }
-    const ppid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
-    if (!Number.isFinite(ppid) || ppid <= 1) return null;
-    let argv = [];
-    try { argv = fs.readFileSync(`/proc/${ppid}/cmdline`, 'utf8').split('\0').filter(Boolean); } catch { return null; }
-    const base = path.basename(argv[0] || '');
-    if (base === 'wa' || base === 'wa.exe') return 'wa ' + (argv.slice(1).find(arg => !arg.startsWith('-')) || '');
-    pid = ppid;
-  }
-  return null;
-}
+export const TURN_MARKERS = ['WASM_AGENT_IN_TURN', ...LANE_MARKERS];
 function outsideWa({command, env, cwd, say: tell = () => {}}) {
-  const ancestor = waAncestor();
+  const ancestor = process.env.WA_PROVE_UNDER_WA === '1' ? 'wa (WA_PROVE_UNDER_WA)'
+    : (waAncestorOf(process.pid, {node: true}) || (String(env.WASM_AGENT_IN_TURN || '') === '1' ? 'a turn (WASM_AGENT_IN_TURN=1)' : null));
   if (!ancestor) return {command, env};
   const clean = {...env};
   for (const marker of TURN_MARKERS) delete clean[marker];
