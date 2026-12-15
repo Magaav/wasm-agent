@@ -38,7 +38,7 @@ local ctx = { session_id = sid, user_id = 'master', role = 'master' }
 local function dispatch(name, params) return tools.dispatch(memory, name, params, 'master', ctx) end
 -- ONE REAL RUN BLOCK: the route a model's script takes, and the value the script itself received.
 local function script(command)
-  local code = 'text(JSON.stringify(await tools.bash({command:' .. json.encode(command) .. '})));'
+  local code = 'text(JSON.stringify(await tools.bash({command:' .. json.encode(command) .. ', nothrow:true})));'
   local result = tools.dispatch(memory, 'codemode', { code = code }, 'master', ctx)
   check(type(result) == 'table' and result.ok == true,
     'the run block ran: ' .. tostring(type(result) == 'table' and (result.error or json.encode(result)) or result):sub(1, 600))
