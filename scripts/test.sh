@@ -664,6 +664,18 @@ if [ "$fleet_ssh" = "77" ]; then
 else
   [ "$fleet_ssh" = "0" ] || exit "$fleet_ssh"
 fi
+# Key slots (docs/VAULT.md "Key slots"): a reboot wipes the kernel keyring, and must not lock the vault for good
+# (measured on avell 14/12: a keyring-only root-key.wrap answered sealed_blob_refused to everyone after the reboot).
+# Scratch vault dirs only; tpm2 runs where systemd-creds round-trips and skips by name where not. 77 = no binary or
+# no kernel keyring for this uid.
+vault_slots=0
+WA_VAULT_BIN="$BIN" gate_run bash scripts/test-vault-slots.sh || vault_slots=$?
+if [ "$vault_slots" = "77" ]; then
+  echo "SKIP: vault key slots (no wa binary or no kernel keyring)"
+  SKIPPED=$((SKIPPED + 1))
+else
+  [ "$vault_slots" = "0" ] || exit "$vault_slots"
+fi
 gate_run bash scripts/test-publish-shared-commit.sh                   # a published commit is one the remote can see
 gate_run bash scripts/test-bootstrap-gate.sh                          # the release-install path honours its override
 WA_BIN="$BIN" WA_TEST_SCRATCH_HOME=1 gate_run bash scripts/test-build-info.sh  # the bytes answer for themselves (--build-info)

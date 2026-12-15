@@ -9,9 +9,9 @@
 //! | Linux | `keyring` | the session/user kernel keyring (`add_key`/`keyctl`), never a file |
 //! | either, fallback | `passphrase` | a 0600 file sealed with an XChaCha20-Poly1305 key derived by Argon2id from an operator passphrase |
 //!
-//! TPM 2.0 is deliberately not here: no `tpm2`/`tss-esapi` crate builds offline on this toolchain, and
-//! a half-wired TPM that silently fell back to DPAPI would be worse than saying "later" (`REPORT.md`,
-//! open questions).
+//! On top of that primary wrap sit **key slots** (`slots.rs`, docs/VAULT.md "Key slots"): more independent
+//! wraps of the SAME root key - `tpm2` (through `systemd-creds --user`), `passphrase`, a one-time-printed
+//! `recovery` code - so the volatile keyring (wiped at every reboot) is a fast path, never the only one.
 //!
 //! What a component gets is **not** a key. [`Keystore::seal`] and [`Keystore::open`] take a namespace
 //! (the component's own, bound by the host, never a parameter the guest chooses freely) and a context
@@ -28,6 +28,13 @@ use ring::rand::SecureRandom;
 use zeroize::Zeroizing;
 
 mod seal;
+mod creds;
+mod slots;
+
+pub use slots::{Added, Inspection, RecoveryCode, Slot, SlotKind, SlotRequest, SlotState, MANIFEST_FILE};
+
+/// The `systemd-creds` binary the `tpm2`/`host` slots call (from PATH).
+const DEFAULT_CREDS_BIN: &str = "systemd-creds";
 
 #[cfg(target_os = "linux")]
 mod keyring;
@@ -108,7 +115,7 @@ impl Protection {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Options {
     /// The keystore directory (the vault's own directory: `<home>/vault`).
     pub dir: PathBuf,
@@ -117,11 +124,54 @@ pub struct Options {
     pub passphrase: Option<Zeroizing<String>>,
     /// Force a protection (the tests do; an operator may with `WASM_AGENT_VAULT_KEYSTORE`).
     pub requested: Option<Protection>,
+    /// A recovery code typed by the operator (`wa vault unlock --recovery-code`). Never from the
+    /// environment: it is the one secret that must only ever come from a person.
+    pub recovery_code: Option<Zeroizing<String>>,
+    /// Enroll the automatic durable slot (`tpm2`, where this host round-trips one) when a NEW root is created
+    /// with no forced protection. On in `from_env` unless `WASM_AGENT_VAULT_AUTO_TPM2=off`; off in `new`.
+    pub auto_durable: bool,
+    #[cfg(test)]
+    test_ring: Option<i32>,
+    #[cfg(test)]
+    test_creds: Option<String>,
+}
+
+/// Redacted: a passphrase or a recovery code must not reach a log through `{:?}`.
+impl std::fmt::Debug for Options {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Options")
+            .field("dir", &self.dir)
+            .field("passphrase", &self.passphrase.as_ref().map(|_| "<redacted>"))
+            .field("requested", &self.requested)
+            .field("recovery_code", &self.recovery_code.as_ref().map(|_| "<redacted>"))
+            .field("auto_durable", &self.auto_durable)
+            .finish()
+    }
 }
 
 impl Options {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Options { dir: dir.into(), passphrase: None, requested: None }
+        Options {
+            dir: dir.into(),
+            passphrase: None,
+            requested: None,
+            recovery_code: None,
+            auto_durable: false,
+            #[cfg(test)]
+            test_ring: None,
+            #[cfg(test)]
+            test_creds: None,
+        }
+    }
+
+    pub fn with_recovery_code(mut self, code: impl Into<String>) -> Self {
+        self.recovery_code = Some(Zeroizing::new(code.into()));
+        self
+    }
+
+    pub fn with_auto_durable(mut self, on: bool) -> Self {
+        self.auto_durable = on;
+        self
     }
 
     pub fn with_passphrase(mut self, passphrase: impl Into<String>) -> Self {
@@ -138,6 +188,8 @@ impl Options {
     /// directly and never has to mutate the environment of the whole test binary.
     pub fn from_env(dir: impl Into<PathBuf>) -> Self {
         let mut options = Options::new(dir);
+        options.auto_durable =
+            std::env::var("WASM_AGENT_VAULT_AUTO_TPM2").map(|value| value.trim() != "off").unwrap_or(true);
         if let Ok(name) = std::env::var("WASM_AGENT_VAULT_KEYSTORE") {
             if let Ok(protection) = Protection::parse(name.trim()) {
                 options.requested = Some(protection);
@@ -207,6 +259,12 @@ pub struct Keystore {
     /// the file on disk decided the protection instead of the environment. Printed once by the caller
     /// (`wa vault ...`), never stored and never repeated: a note is a fact about one process's start.
     note: Option<String>,
+    /// The slots over this root (`root-key.slots`, or the one legacy `root-key.wrap` slot).
+    manifest: Option<slots::Manifest>,
+    opened_by: Option<String>,
+    reseeded: bool,
+    auto_durable: bool,
+    creds_bin: String,
 }
 
 impl Keystore {
@@ -220,10 +278,25 @@ impl Keystore {
             passphrase: options.passphrase.clone(),
             root: None,
             #[cfg(test)]
-            ring: None,
+            ring: options.test_ring,
             note: None,
+            manifest: None,
+            opened_by: None,
+            reseeded: false,
+            auto_durable: options.auto_durable && options.requested.is_none(),
+            #[cfg(test)]
+            creds_bin: options.test_creds.clone().unwrap_or_else(|| DEFAULT_CREDS_BIN.to_string()),
+            #[cfg(not(test))]
+            creds_bin: DEFAULT_CREDS_BIN.to_string(),
         };
-        if keystore.root_path().exists() {
+        if let Some(manifest) = slots::Manifest::read(&options.dir)? {
+            if let Ok(blob) = std::fs::read(keystore.root_path()) {
+                if let Ok(on_disk) = Self::protection_for_file(options, &blob) {
+                    keystore.protection = on_disk;
+                }
+            }
+            keystore.open_slots(options, manifest)?;
+        } else if keystore.root_path().exists() {
             // The FILE says how it was wrapped, and that is the whole rule. Asking the machine instead
             // is what made one process read another process's file with the wrong cipher
             // (`sealed_blob_version_unknown` on an intact file), and it is also what spent the uid's
@@ -241,7 +314,8 @@ impl Keystore {
                 }
             }
             keystore.protection = on_disk;
-            keystore.root = Some(keystore.load_root()?);
+            let manifest = slots::Manifest::legacy(&options.dir, on_disk);
+            keystore.open_slots(options, manifest)?;
         } else {
             let (protection, note) = resolve_protection(options);
             keystore.protection = protection;
@@ -296,6 +370,12 @@ impl Keystore {
         keyring::user_keyring()
     }
 
+    /// Test-only: open (and slot) through `ring` and `creds` instead of the user's keyring and PATH.
+    #[cfg(test)]
+    fn options_for_test(options: Options, ring: Option<i32>, creds: Option<&str>) -> Options {
+        Options { test_ring: ring, test_creds: creds.map(str::to_string), ..options }
+    }
+
     /// Test-only: read the wrapping key from `ring` instead of the user's keyring.
     #[cfg(test)]
     fn with_ring(mut self, ring: i32) -> Self {
@@ -325,6 +405,11 @@ impl Keystore {
         }
         write_0600(&self.root_path(), &blob)?;
         self.root = Some(root);
+        if self.auto_durable {
+            self.enroll_defaults(self.passphrase.clone())?;
+        } else {
+            self.manifest = Some(slots::Manifest::legacy(&self.dir, self.protection));
+        }
         Ok(self.status())
     }
 
@@ -333,18 +418,6 @@ impl Keystore {
     /// to obtain a key, only [`Sealer`].
     pub(crate) fn root(&self) -> Result<&Zeroizing<[u8; 32]>> {
         self.root.as_ref().ok_or_else(|| Error::bad("keystore_root_missing"))
-    }
-
-    fn load_root(&self) -> Result<Zeroizing<[u8; 32]>> {
-        let blob = std::fs::read(self.root_path())
-            .map_err(|error| Error::bad(format!("keystore_root_unreadable: {error}")))?;
-        let plain = self.unwrap_root(&blob)?;
-        if plain.len() != 32 {
-            return Err(Error::bad("keystore_root_corrupt"));
-        }
-        let mut root = Zeroizing::new([0u8; 32]);
-        root.copy_from_slice(&plain);
-        Ok(root)
     }
 
     fn wrap_root(&self, root: &[u8; 32], note: &mut Option<String>) -> Result<Vec<u8>> {
@@ -404,46 +477,6 @@ impl Keystore {
         blob.extend_from_slice(&salt);
         blob.extend_from_slice(&sealed);
         Ok(blob)
-    }
-
-    fn unwrap_root(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-        match self.protection {
-            Protection::Dpapi => {
-                #[cfg(windows)]
-                {
-                    dpapi::unprotect(KDF_DOMAIN, blob).map(Zeroizing::new)
-                }
-                #[cfg(not(windows))]
-                {
-                    let _ = blob;
-                    Err(Error::bad("keystore_protection_unavailable:dpapi"))
-                }
-            }
-            Protection::KernelKeyring => {
-                #[cfg(target_os = "linux")]
-                {
-                    // The file says a keyring wrapped it, so the keyring is the only thing that can open
-                    // it: a passphrase cannot, and pretending it might would answer
-                    // `sealed_blob_version_unknown` about a file that is intact. The refusal is named.
-                    let wrapping = keyring::wrapping_key_in(&self.dir, self.keyring())
-                        .map_err(Error::from)?;
-                    seal::open_with(&wrapping, KDF_DOMAIN, blob)
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    let _ = blob;
-                    Err(Error::bad("keystore_protection_unavailable:keyring"))
-                }
-            }
-            Protection::PassphraseFile => {
-                if blob.len() < 16 {
-                    return Err(Error::bad("keystore_root_corrupt"));
-                }
-                let (salt, sealed) = blob.split_at(16);
-                let wrapping = self.passphrase_key(salt)?;
-                seal::open_with(&wrapping, KDF_DOMAIN, sealed)
-            }
-        }
     }
 
     fn passphrase_key(&self, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
@@ -623,3 +656,5 @@ fn write_0600(path: &Path, bytes: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod slot_tests;
