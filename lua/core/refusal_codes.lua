@@ -320,6 +320,7 @@ return {
   ['operator_denied']='approve.lua',
   ['operator_request_dispatch_failed']='approve.lua',
   ['operator_request_not_allowed']='approve.lua',
+  ['operator_request_not_operator']='approve.lua',
   ['operator_request_not_requestable']='approve.lua',
   ['operator_request_self_approval']='approve.lua',
   ['operator_request_settled']='approve.lua',
