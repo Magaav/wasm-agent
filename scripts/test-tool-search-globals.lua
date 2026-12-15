@@ -42,11 +42,11 @@ for _, name in ipairs(names) do
   check(kind.value == want, '`' .. name .. '` is a global of this sandbox, typeof ' .. want
     .. ': ' .. tostring(kind.value))
 end
--- ...and `tools.<global>` is still NOT a tool: the call throws, and its own sentence sends the caller to
--- `searchTools`, which is where this row's answer has to be. Pinned as the round the model spends.
+-- ...and `tools.<global>` (factory-boring item 26, 14/12) is the same function as the global: the measured
+-- spelling `tools.wait(op)` resumes exactly as `wait(op)` does, so it no longer costs a round on a TypeError.
 local typed = run('try { return await tools.wait("op-1"); } catch (e) { return String(e && e.message || e); }')
-check(typed.ok ~= false and tostring(typed.value):find('searchTools', 1, true) ~= nil,
-  'tools.wait is not a tool, and its refusal points at searchTools: ' .. tostring(typed.value))
+check(typed.ok ~= false and tostring(typed.value):find('unknown_op', 1, true) ~= nil,
+  'tools.wait is the wait global, answering an unknown handle as wait does: ' .. tostring(typed.value))
 
 -- 2. The miss names the global, the form it is called in, and where the `tools.` goes.
 for _, name in ipairs({ 'wait', 'cancel', 'pending', 'sleep' }) do

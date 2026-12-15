@@ -39,14 +39,16 @@ check(grants.ok and granted:find('"role":"master"',1,true)~=nil,'capabilities ex
 local widened=run('return JSON.stringify(["shell","client","spell_save","spell_run","operation","resource"].map(n=>n in tools));')
 check(widened.ok and tostring(widened.value):find('[true,true,true,true,true,true]',1,true),'effects, shell/client, spells and multi-action tools are callable inside: '..json.encode(widened):sub(1,300))
 -- ...but discoverable, with its route (29/10): never indistinguishable from "does not exist".
--- `subagent` left the outside set 08/12 (phase 4, lua/core/tool_policy.lua); `node_update` is still outside.
-local found=run('const s=await searchTools("node_update"); const d=await describeTool("session_worktree"); const all=await searchTools("*",{limit:200}); return JSON.stringify({s:s.find(t=>t.name==="node_update"),d,listed:all.filter(t=>t.callable===false).map(t=>t.name),inside:all.filter(t=>t.callable===true).map(t=>t.name)});')
+-- `subagent` left the outside set 08/12 (phase 4, lua/core/tool_policy.lua); `session_worktree` and `node_update`
+-- are still outside. The search example is `session_worktree`: a script's `node_update` now files an operator
+-- request (item 29, asserted at the end of this file), so it is no longer the plain "outside" example.
+local found=run('const s=await searchTools("session_worktree"); const d=await describeTool("session_worktree"); const all=await searchTools("*",{limit:200}); return JSON.stringify({s:s.find(t=>t.name==="session_worktree"),d,listed:all.filter(t=>t.callable===false).map(t=>t.name),inside:all.filter(t=>t.callable===true).map(t=>t.name)});')
 local fv=found.value;for _=1,2 do if type(fv)=='string' then fv=json.decode(fv) end end;fv=type(fv)=='table' and fv or {}
 -- A word search is compact (14/11): its parameters, not the whole schema a second time; select: has that.
 check(fv.s and fv.s.callable==false and tostring(fv.s.route):find('Direct call only',1,true) and type(fv.s.parameters)=='table' and fv.s.schema==nil,'searchTools finds an outside tool with its parameters and route: '..json.encode(found):sub(1,400))
 check(fv.d and fv.d.callable==false and fv.d.parameters and tostring(fv.d.route):find('Direct call only',1,true),'describeTool gives an outside tool its schema and route')
 local listed_outside={};for _,n in ipairs(fv.listed or {}) do listed_outside[n]=true end
-check(listed_outside.node_update and listed_outside.tool_call and not listed_outside.remote,'the full listing marks outside tools; remote is callable')
+check(listed_outside.session_worktree and listed_outside.node_update and listed_outside.tool_call and not listed_outside.remote,'the full listing marks outside tools (node_update still direct-call only); remote is callable')
 local listed_inside={};for _,n in ipairs(fv.inside or {}) do listed_inside[n]=true end
 check(listed_inside.subagent and not listed_outside.subagent,'and subagent is listed callable inside a top-level script (phase 4)')
 check(not listed_outside.shell and not listed_outside.spell_run and not listed_outside.client,'the widened set is not listed as outside: '..json.encode(fv.listed))
@@ -112,4 +114,10 @@ check(policy.prompt({catalog[1]})==dofile('lua/core/raw_code.lua').guidance_for(
 -- fence). Both halves are asserted so a one-sided edit fails here.
 check(not policy.guidance:find('ordinary remote calls outside the script',1,true) and not policy.guidance:find('read-only command (git status',1,true),'the routing hint does not describe the retired read-only peer fence')
 check(policy.guidance:find('tools.remote({node, capability',1,true) and policy.guidance:find('never replayed',1,true),'the routing hint states the peer path and the no-replay rule')
+-- Item 29 (operator 14/12): node_update is still direct-call only, but a script's call files ONE operator request
+-- (lua/core/approve.lua REQUESTABLE) and runs nothing, instead of refusing. scripts/test-node-update-request.lua
+-- owns the decision and the wake; this is the boundary's view of it.
+local asked=run('return await tools.node_update({node:"peer-nowhere",action:"request",reason:"boundary row"});')
+local av=asked.value;for _=1,2 do if type(av)=='string' then av=json.decode(av) end end;av=type(av)=='table' and av or {}
+check(asked.ok and av.state=='waiting_operator' and av.effect=='none' and tostring(av.request):match('^req%-'),'a script node_update files an operator request and runs nothing: '..json.encode(asked):sub(1,400))
 print(json.encode({ok=true,checks=checks}))

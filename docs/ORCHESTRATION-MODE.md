@@ -81,9 +81,11 @@ no new work authority. Children have no subagent tool. Ambiguous admission is
 retained, never automatically retried or silently replaced by direct execution.
 Attachments travel as retained image refs in the explicit handoff.
 
-Workers implement the assigned scope, self-review honestly, run focused checks,
-commit with provenance, sync/refactor conflicts in their own tree, and land through
-`integrate` in the canonical main checkout. Integration serializes by repository,
+Workers implement the assigned scope, self-review honestly, run focused checks one
+at a time (never the build lock or a full gate), commit locally with provenance and
+hand off; the landing lane owns pushes. A worker lands only when its task says so,
+and then only through `integrate` in the canonical main checkout (the brief is the
+preset's `instructions` in `lua/core/subagents.lua`). Integration serializes by repository,
 requires a clean owned tip and canonical main, proves merge-tree against fresh
 origin/main, uses a named ordinary merge, pushes without force/hook bypass and
 reads the remote ref back. Conflicts are a no-effect refusal for the worker to
@@ -91,8 +93,8 @@ resolve and recheck; semantic conflicts requiring human judgement remain blocker
 Unknown integration effects are journalled and never replayed. No full release
 gate unless explicitly requested. Remote protection remains authoritative.
 
-Workers report back; the coordinator does not steer them while running. Follow-up
-work is assigned only after a report. The coordinator alone decides installation
+Workers report back. A running worker can be steered (a requirement appended to the
+turn it runs, with the steer lock). Follow-up work (a `message`) is sent only after a report. The coordinator alone decides installation
 readiness and owns `/update`, UI asset publication and Sentinel. Worker profile
 instructions and tool admission exclude these effects; child shells also retain
 the existing in-turn installer guard. Sentinel mutating CLI
