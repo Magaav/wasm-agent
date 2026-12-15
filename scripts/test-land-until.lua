@@ -46,6 +46,7 @@ R.start_vault()
       incoming = function() asked.incoming = true return { ready = true, why = "stub: the incoming remote answers" } end,
       assets = function() asked.assets = true return { ready = true, why = "stub: code-mode assets prepared" } end,
       identity = function() asked.identity = true return { ready = true, why = "stub: git knows who commits" } end,
+      runner = function() asked.runner = true return { ready = true, why = "stub: the running wa carries main's lua/core" } end,
     }
     return asked
   end

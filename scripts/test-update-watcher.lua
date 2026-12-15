@@ -278,5 +278,39 @@ ok(report.error == "no_watcher" and not report.queued,"a live recycled/legacy pi
 ok(queued("request deploy") == 0,"unverified watcher never writes a request")
 ok(queued("/health") == 0 and queued(sentinel .. "' status") == 0,"preflight never calls node health or sentinel status")
 
+-- 12. ONE LINE PER PHASE (factory-boring item 18, 13/12): `wa update --detach` printed nothing for a 14-19 min
+--     backup. The slow path says each phase as it starts - the backup store by store, the ask, and the id of the
+--     request it queued - through options.progress, which `wa update` prints.
+verified_lock = true
+local said = {}
+local saved_backup = update.backup_module
+update.backup_module = function()
+  return { run = function(label, opts)
+    for index = 1, 3 do opts.progress(index, 3, "/store/dir/store" .. index .. ".db") end
+    return { ok = true, dir = "fixture:/backups/pre-update", stores = { {}, {}, {} }, skipped = {} }
+  end }
+end
+issued = {}
+report = update.run({ install = install, sentinel_dir = sentinel_dir, skip_source_sync = true,
+  reason = "the watcher test", progress = function(line) said[#said + 1] = line end })
+update.backup_module = saved_backup
+local spoken = table.concat(said, "\n")
+ok(report.queued == true, "the phase-line case queues a request", tostring(report.error) .. " " .. tostring(report.observed))
+ok(spoken:find("backup: store 1 of 3 (store1.db)", 1, true) ~= nil, "the backup says store 1 of 3 as it starts", spoken)
+ok(spoken:find("backup: store 3 of 3 (store3.db)", 1, true) ~= nil, "and store 3 of 3", spoken)
+local id = update.request_id(report.request)
+ok(id ~= "" and not id:find("/", 1, true) and not id:find("%.json$"), "the request id is the file name without .json", id)
+ok(said[#said] == "queued request " .. id, "the last phase line names the queued request", spoken)
+local first_backup, asked_at = nil, nil
+for index, line in ipairs(said) do
+  if not first_backup and line:find("^backup: store") then first_backup = index end
+  if line:find("^asking the sentinel") then asked_at = index end
+end
+ok(first_backup and asked_at and first_backup < asked_at, "the lines come in the order the phases run", spoken)
+said = {}
+report = update.run({ install = install, sentinel_dir = sentinel_dir, skip_source_sync = true, skip_backup = true,
+  reason = "the watcher test" })
+ok(report.queued == true, "no progress callback: the same answer, no lines")
+
 print("update watcher decision ok (" .. checks .. " checks)")
 host = real_host
