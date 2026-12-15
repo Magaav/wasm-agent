@@ -640,8 +640,9 @@ this node absent, revoked, given another role, or holding a `node.key` the signe
 `roster_disagrees:<this node> ...`. Both ends then fail closed: sender or receiver not a master ->
 `guest_not_vault_member`; no key -> `peer_key_unknown`; another node's bundle -> `bundle_not_for_this_node`; a
 sender key that is not the signed roster's -> `bundle_sender_unverified`; any changed byte -> `bundle_tampered`.
-The roster's revision is not compared with a previously seen one here (wa-mesh keeps that state), so a
-rolled-back but validly signed and unexpired roster is accepted by this check. `--out` is created new with mode
+The roster's revision is not compared with a previously seen one - nothing on the read path does
+(`refuse_if_not_newer` in wa-mesh-core has no production caller) - so a rolled-back but validly signed and
+unexpired roster is accepted by this check: the rollback protection is who can write `mesh-roster.json`. `--out` is created new with mode
 0600: an existing path or a symlink is refused (`bundle_exists`), and the registry records the holder (or drops it,
 for `--revoke`) and audits `ok` only after the file was written; a failed write audits `failed:<reason>`. An
 import never overwrites an `ssh/<node>` this vault holds without a fleet record (`fleet_entry_unregistered`). `--revoke` makes a
