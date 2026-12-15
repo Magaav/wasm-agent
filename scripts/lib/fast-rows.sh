@@ -479,6 +479,49 @@ wa_fast_plan_drop_reason() {
   return 0
 }
 
+# <runner> <name> -> 0 when <runner> (scripts/fast.sh) declares a contract check named <name> (`check <name> ...` or
+# `check_alone <name> ...`, env prefixes allowed - the same shape scripts/lib/health-row.sh reads).
+wa_fast_is_check() {
+  local runner="${1:-}" name="${2:-}"
+  case "$name" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  awk -v n="$name" '/^[[:space:]]*#/ { next } { for (i = 1; i < NF; i++) if (($i == "check" || $i == "check_alone") && $(i + 1) == n) { found = 1; exit } } END { exit !found }' "$runner" 2>/dev/null
+}
+
+# <runner> <script path> -> the name of the check whose line runs <script path>, on stdout (exit 1 when none does).
+wa_fast_check_named_by_path() {
+  local runner="${1:-}" path="${2:-}"
+  [ -n "$path" ] || return 1
+  awk -v p="$path" '/^[[:space:]]*#/ { next } { for (i = 1; i < NF; i++) if (($i == "check" || $i == "check_alone") && index($0, " " p) > 0) { print $(i + 1); exit } }' "$runner" 2>/dev/null | grep .
+}
+
+# <WA_FAST_ROWS value> <runner> <rows-out> <checks-out> -> THE REQUEST, SPLIT INTO LUA ROWS AND CHECK NAMES
+# (docs/missions/factory-boring.md item 15). Measured 13-14/12: `WA_FAST_ROWS=<file naming a shell check>` was refused
+# (fast_narrow:unknown_row) and a check could not be run alone at all without knowing health's two-variable recipe
+# (WA_FAST_ROWS=none + WA_FAST_CHECKS + WA_FAST_ALONE). The value is a request file, or the names themselves (one,
+# or several separated by spaces or commas). A name is a Lua row (scripts/test-*.lua, or `none`), a check name
+# (`check <name>` in the runner), or a check's script path (the check whose line runs it). Anything else stays a
+# row name, so the row filter refuses it by name exactly as before.
+wa_fast_request_split() {
+  local value="${1:-}" runner="${2:-}" rows="${3:-}" checks="${4:-}" names one named
+  : > "$rows" || return 2
+  : > "$checks" || return 2
+  case "$value" in
+    scripts/test-*|*[[:space:],]*) names=$(printf '%s' "$value" | tr ', ' '\n\n') ;;
+    *) if [ -f "$value" ]; then names=$(cat "$value"); else names=$value; fi ;;
+  esac
+  while IFS= read -r one; do
+    one=$(printf '%s' "$one" | tr -d '[:space:]')
+    [ -n "$one" ] || continue
+    case "$one" in
+      scripts/test-*.lua|none) printf '%s\n' "$one" >> "$rows" ;;
+      */*) if named=$(wa_fast_check_named_by_path "$runner" "$one"); then printf '%s\n' "$named" >> "$checks"
+           else printf '%s\n' "$one" >> "$rows"; fi ;;
+      *) if wa_fast_is_check "$runner" "$one"; then printf '%s\n' "$one" >> "$checks"; else printf '%s\n' "$one" >> "$rows"; fi ;;
+    esac
+  done <<< "$names"
+  return 0
+}
+
 # <candidate-list-file> <request-file> -> the rows to run, one per line, core first, on stdout.
 # 2 with `fast_narrow:<what>` on stderr when the request asks for a row this run cannot execute - EXCEPT for a row
 # this change DELETED, which is dropped by name (fast_narrow:dropped_deleted) and never a refusal: the file is gone,
