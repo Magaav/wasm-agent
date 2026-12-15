@@ -305,6 +305,7 @@ return {
   ['not_remote']='nodes.lua',
   ['not_revoked_in_roster']='nodes.lua',
   ['not_your_record']='remote_update.lua',
+  ['notes_empty_overwrite_refused']='selfloop.lua',
   ['notes_keep_lines_must_be_a_whole_number_between_1_and_1000']='selfloop.lua',
   ['notes_text_required']='selfloop.lua',
   ['notes_too_large']='selfloop.lua',
