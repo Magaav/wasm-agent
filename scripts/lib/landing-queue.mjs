@@ -494,7 +494,12 @@ function presenceOf(db, owner) {
   } catch { return null; }
 }
 
-export function resolveOwner({owner, ledger, ownerMaxAge = 900, env = process.env, allowDeploy = false, allowHealth = false, repo, dir} = {}) {
+//  4. `lane-admitted` (land-free, Victor 15/12): `land --owner <uuid> --lane-admitted <request id>`, which only the
+//     lane's own unit runs (requireTheLane: no session, and it holds land.token). The lane admitted that request on a
+//     proven tip (lib/lane-lease.mjs admit) and owns it to the end, so the owner's LIVENESS is never asked again here:
+//     #205 was approved and then rejected `owner_stale: session 9346380d has not been active for 3631s` - the lane
+//     waited on a session that had nothing left to do. The id must still be a session of this node's ledger.
+export function resolveOwner({owner, ledger, ownerMaxAge = 900, env = process.env, allowDeploy = false, allowHealth = false, repo, dir, laneAdmitted = null} = {}) {
   // A named seat is proven by its own process (resolveSeat), so it is asked before the harness marker: the
   // orchestrator names the seat it holds, and that - not whatever session its environment carries - is the owner.
   if (owner && String(owner).startsWith('orchestrator:')) return resolveSeat({owner: String(owner), repo, dir});
@@ -544,6 +549,10 @@ export function resolveOwner({owner, ledger, ownerMaxAge = 900, env = process.en
     catch (error) { if (error instanceof BusyError) throw new QueueError(error.message, 75, 'db_busy'); throw error; }
     if (!session) {
       throw new QueueError(`owner_unknown_to_harness: no session ${owner} in ${ledgerPath}; that id is not a session on this node`, 75, 'owner_unknown_to_harness');
+    }
+    if (laneAdmitted) {
+      return {id: owner, source: 'lane-admitted', evidence: {ledger: ledgerPath, request: String(laneAdmitted),
+        ended_at: session.ended_at ?? null, why: 'the lane admitted this request on its proven tip and owns it to the end; the owner\'s liveness is not re-checked at merge'}};
     }
     // Liveness is a running process, never a row's `ended_at` (measured 10/11: the queue refused a
     // live session because its ledger row was closed when the node restarted; a duplicate wake
