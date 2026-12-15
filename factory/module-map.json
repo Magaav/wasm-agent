@@ -7,14 +7,16 @@
       "kind": "wasi-component",
       "paths": [
         "rust/components/agent-core/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "assets",
       "kind": "data",
       "paths": [
         "assets/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "benchmarks",
@@ -103,14 +105,16 @@
       ],
       "wit": [
         "wit/browser/"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "browser-html",
       "kind": "native",
       "paths": [
         "rust/browser-html/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "codemode",
@@ -120,7 +124,8 @@
       ],
       "wit": [
         "wit/codemode/"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "config",
@@ -765,7 +770,8 @@
       "kind": "plugin",
       "paths": [
         "rust/plugins/echo/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "email-index",
@@ -776,7 +782,8 @@
       "tests": [
         "fixtures/email-index/**"
       ],
-      "note": "no old-path check names it: the engine proof is its only cover, which is why a switched selection cannot rely on rows alone"
+      "note": "no old-path check names it: the engine proof is its only cover, which is why a switched selection cannot rely on rows alone",
+      "checks": []
     },
     {
       "id": "email-outbox",
@@ -787,7 +794,8 @@
       "tests": [
         "fixtures/email-outbox/**"
       ],
-      "note": "its constants and its state machine are pinned exactly; no old-path check names it, so the engine proof is its only cover"
+      "note": "its constants and its state machine are pinned exactly; no old-path check names it, so the engine proof is its only cover",
+      "checks": []
     },
     {
       "id": "factory-map",
@@ -820,7 +828,8 @@
       "paths": [
         "fixtures/**"
       ],
-      "note": "fixture trees no module owns yet; a module's own fixtures live under fixtures/<module>/ and belong to that module"
+      "note": "fixture trees no module owns yet; a module's own fixtures live under fixtures/<module>/ and belong to that module",
+      "checks": []
     },
     {
       "id": "graph",
@@ -831,7 +840,8 @@
       "tests": [
         "fixtures/graph/**"
       ],
-      "note": "its index reads a compile-time tree, so the sandbox is what makes it provable: two seeded files in, an index that parsed them"
+      "note": "its index reads a compile-time tree, so the sandbox is what makes it provable: two seeded files in, an index that parsed them",
+      "checks": []
     },
     {
       "id": "harness-evaluator",
@@ -920,7 +930,8 @@
       ],
       "wit": [
         "wit/hooks/"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "interfaces",
@@ -931,7 +942,8 @@
         "wit/landing-queue/"
       ],
       "boundary": "none",
-      "note": "WIT worlds with no consumer today: wit/agent-control, wit/landing-queue"
+      "note": "WIT worlds with no consumer today: wit/agent-control, wit/landing-queue",
+      "checks": []
     },
     {
       "id": "jobs",
@@ -1553,14 +1565,16 @@
       "kind": "fixture",
       "paths": [
         "rust/components/mcp-echo/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "mcp-whatsapp",
       "kind": "fixture",
       "paths": [
         "rust/components/mcp-whatsapp/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "measure",
@@ -1649,7 +1663,8 @@
       ],
       "wit": [
         "wit/media/"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "memory",
@@ -1659,35 +1674,40 @@
       ],
       "wit": [
         "wit/memory/"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "memory-crash",
       "kind": "fixture",
       "paths": [
         "rust/components/memory-crash/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "memory-wedge",
       "kind": "fixture",
       "paths": [
         "rust/components/memory-wedge/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "mesh",
       "kind": "wasi-component",
       "paths": [
         "rust/components/mesh/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "model-gateway",
       "kind": "wasi-component",
       "paths": [
         "rust/components/model-gateway/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "outbox",
@@ -1888,7 +1908,8 @@
       ],
       "wit": [
         "wit/provider/"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "records",
@@ -1896,7 +1917,8 @@
       "paths": [
         "records/**",
         "releases/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "repo-meta",
@@ -2451,7 +2473,8 @@
         "rust/Cargo.toml",
         "rust/Cargo.lock"
       ],
-      "imports": []
+      "imports": [],
+      "checks": []
     },
     {
       "id": "selfloop",
@@ -2461,7 +2484,8 @@
       ],
       "wit": [
         "wit/selfloop/"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "shell-test-land-free-flaky",
@@ -2629,84 +2653,96 @@
       ],
       "wit": [
         "wit/stt/"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "svc-drain",
       "kind": "fixture",
       "paths": [
         "rust/components/svc-drain/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "svc-echo",
       "kind": "fixture",
       "paths": [
         "rust/components/svc-echo/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "svc-echo-v1",
       "kind": "fixture",
       "paths": [
         "rust/components/svc-echo-v1/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "svc-echo-wasip1",
       "kind": "fixture",
       "paths": [
         "rust/components/svc-echo-wasip1/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "svc-media",
       "kind": "fixture",
       "paths": [
         "rust/components/svc-media/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "svc-queue-echo",
       "kind": "fixture",
       "paths": [
         "rust/components/svc-queue-echo/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "svc-wasi-env",
       "kind": "fixture",
       "paths": [
         "rust/components/svc-wasi-env/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "svc-wasi-fs",
       "kind": "fixture",
       "paths": [
         "rust/components/svc-wasi-fs/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "svc-wasi-kv",
       "kind": "fixture",
       "paths": [
         "rust/components/svc-wasi-kv/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "svc-wasi-net",
       "kind": "fixture",
       "paths": [
         "rust/components/svc-wasi-net/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "svc-wasi-stdin",
       "kind": "fixture",
       "paths": [
         "rust/components/svc-wasi-stdin/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "telemetry-sink",
@@ -2716,14 +2752,16 @@
       ],
       "wit": [
         "wit/telemetry/"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "test-process-child",
       "kind": "fixture",
       "paths": [
         "rust/components/test-process-child/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "tests",
@@ -2907,7 +2945,8 @@
       "kind": "native",
       "paths": [
         "rust/ui-wasm/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "vault-server",
@@ -3109,28 +3148,32 @@
       ],
       "wit": [
         "wit/vision/"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "vision-ocr",
       "kind": "native",
       "paths": [
         "rust/vision-ocr/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "voice",
       "kind": "plugin",
       "paths": [
         "rust/plugins/voice/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-bounded",
       "kind": "native",
       "paths": [
         "rust/wa-bounded/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-bus",
@@ -3140,7 +3183,8 @@
       ],
       "wit": [
         "wit/bus/"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-capabilities",
@@ -3150,56 +3194,64 @@
       ],
       "wit": [
         "wit/process/"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-cli-views",
       "kind": "native",
       "paths": [
         "rust/wa-cli-views/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-component-wait",
       "kind": "native",
       "paths": [
         "rust/wa-component-wait/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-core-pool-bench",
       "kind": "native",
       "paths": [
         "rust/wa-core-pool-bench/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-disk",
       "kind": "native",
       "paths": [
         "rust/wa-disk/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-email",
       "kind": "wasi-component",
       "paths": [
         "rust/components/wa-email/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-email-index",
       "kind": "native",
       "paths": [
         "rust/wa-email-index/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-email-outbox",
       "kind": "native",
       "paths": [
         "rust/wa-email-outbox/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-engine",
@@ -3207,7 +3259,8 @@
       "paths": [
         "rust/wa-engine/**"
       ],
-      "note": "the proof engine: digests of inputs, the plan from two trees, the content-addressed store; it serves modules, it is not one"
+      "note": "the proof engine: digests of inputs, the plan from two trees, the content-addressed store; it serves modules, it is not one",
+      "checks": []
     },
     {
       "id": "wa-fabric",
@@ -3217,77 +3270,88 @@
       ],
       "wit": [
         "wit/fabric/"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-fake-kernel",
       "kind": "native",
       "paths": [
         "rust/wa-fake-kernel/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-features",
       "kind": "native",
       "paths": [
         "rust/wa-features/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-files",
       "kind": "native",
       "paths": [
         "rust/wa-files/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-fleetview",
       "kind": "native",
       "paths": [
         "rust/wa-fleetview/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-governance",
       "kind": "native",
       "paths": [
         "rust/wa-governance/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-grant-policy",
       "kind": "native",
       "paths": [
         "rust/wa-grant-policy/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-graph",
       "kind": "native",
       "paths": [
         "rust/wa-graph/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-host",
       "kind": "native",
       "paths": [
         "rust/wa-host/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-host-support",
       "kind": "native",
       "paths": [
         "rust/wa-host-support/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-jobs",
       "kind": "native",
       "paths": [
         "rust/wa-jobs/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-kernel-runtime",
@@ -3299,35 +3363,40 @@
         "wit/kernel-v2/",
         "wit/kernel/",
         "wit/seams/"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-keystore",
       "kind": "native",
       "paths": [
         "rust/wa-keystore/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-kv",
       "kind": "native",
       "paths": [
         "rust/wa-kv/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-local-tz",
       "kind": "native",
       "paths": [
         "rust/wa-local-tz/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-memory-bench",
       "kind": "native",
       "paths": [
         "rust/wa-memory-bench/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-mesh",
@@ -3338,21 +3407,24 @@
       "wit": [
         "wit/mesh-transfer/",
         "wit/mesh/"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-mesh-core",
       "kind": "native",
       "paths": [
         "rust/wa-mesh-core/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-model-gateway",
       "kind": "native",
       "paths": [
         "rust/wa-model-gateway/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-model-router",
@@ -3362,28 +3434,32 @@
       ],
       "wit": [
         "wit/model/"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-operation",
       "kind": "native",
       "paths": [
         "rust/wa-operation/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-operations-runner",
       "kind": "native",
       "paths": [
         "rust/wa-operations-runner/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-operations-supervisor",
       "kind": "native",
       "paths": [
         "rust/wa-operations-supervisor/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-queue",
@@ -3393,28 +3469,32 @@
       ],
       "wit": [
         "wit/queue/"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-queue-contract",
       "kind": "native",
       "paths": [
         "rust/wa-queue-contract/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-remap-rustc",
       "kind": "native",
       "paths": [
         "rust/wa-remap-rustc/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-rendezvous",
       "kind": "native",
       "paths": [
         "rust/wa-rendezvous/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-sentinel",
@@ -3535,42 +3615,48 @@
       "kind": "native",
       "paths": [
         "rust/wa-snapshot/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-sqlite",
       "kind": "native",
       "paths": [
         "rust/wa-sqlite/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-state",
       "kind": "native",
       "paths": [
         "rust/wa-state/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-stt-remote",
       "kind": "native",
       "paths": [
         "rust/wa-stt-remote/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-telemetry",
       "kind": "native",
       "paths": [
         "rust/wa-telemetry/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-telemetry-sink",
       "kind": "native",
       "paths": [
         "rust/wa-telemetry-sink/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-term",
@@ -3701,35 +3787,40 @@
       "kind": "native",
       "paths": [
         "rust/wa-term-proto/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-text",
       "kind": "native",
       "paths": [
         "rust/wa-text/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-tls",
       "kind": "native",
       "paths": [
         "rust/wa-tls/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-tool-progress",
       "kind": "native",
       "paths": [
         "rust/wa-tool-progress/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-tool-progress-format",
       "kind": "native",
       "paths": [
         "rust/wa-tool-progress-format/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-vault",
@@ -3739,14 +3830,16 @@
       ],
       "wit": [
         "wit/vault/"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-watchdog",
       "kind": "native",
       "paths": [
         "rust/wa-watchdog/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-whatsapp",
@@ -3756,35 +3849,40 @@
       ],
       "wit": [
         "wit/whatsapp/"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-whatsapp-archive",
       "kind": "native",
       "paths": [
         "rust/wa-whatsapp-archive/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-whatsapp-outbox",
       "kind": "native",
       "paths": [
         "rust/wa-whatsapp-outbox/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-whatsapp-wire",
       "kind": "native",
       "paths": [
         "rust/wa-whatsapp-wire/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "wa-window",
       "kind": "native",
       "paths": [
         "rust/wa-window/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "whatsapp-archive",
@@ -3794,7 +3892,8 @@
       ],
       "wit": [
         "wit/archive/"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "whatsapp-index",
@@ -3805,14 +3904,16 @@
       "tests": [
         "fixtures/whatsapp-index/**"
       ],
-      "note": "its op table and op-to-effect map are pinned exactly: the table exists because a host once called backfill read-only"
+      "note": "its op table and op-to-effect map are pinned exactly: the table exists because a host once called backfill read-only",
+      "checks": []
     },
     {
       "id": "whatsapp-transcript",
       "kind": "plugin",
       "paths": [
         "rust/plugins/whatsapp-transcript/**"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "row-accept-two-process",
@@ -62798,17 +62899,6 @@
       "note": "the prove budget row: slots and per-prove row jobs as one arithmetic (scripts/lib/prove-budget.mjs)"
     },
     {
-      "id": "test-module-map-check-names",
-      "kind": "test",
-      "paths": [
-        "scripts/test-module-map-check-names.mjs"
-      ],
-      "checks": [
-        "module-map-check-names"
-      ],
-      "note": "every check name factory/module-map.json lists is one scripts/fast.sh runs (factory-unjam 15/12)"
-    },
-    {
       "id": "lua-core-child-state",
       "kind": "lua",
       "paths": [
@@ -62934,14 +63024,38 @@
       "kind": "shell",
       "paths": [
         "scripts/lib/second-opinion.sh"
-      ]
+      ],
+      "checks": []
     },
     {
       "id": "pipeline-test-second-opinion",
       "kind": "test",
       "paths": [
         "scripts/test-second-opinion.sh"
-      ]
+      ],
+      "checks": []
+    },
+    {
+      "id": "row-path-guard-node-state",
+      "kind": "test",
+      "paths": [
+        "scripts/test-path-guard-node-state.lua"
+      ],
+      "checks": [
+        "scripts/test-path-guard-node-state.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "test-module-map-check-names",
+      "kind": "test",
+      "paths": [
+        "scripts/test-module-map-check-names.mjs"
+      ],
+      "checks": [
+        "module-map-check-names"
+      ],
+      "note": "every check name factory/module-map.json lists is one scripts/fast.sh runs (factory-unjam 15/12)"
     },
     {
       "id": "lua-core-mcp-events",
