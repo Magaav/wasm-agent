@@ -1175,14 +1175,21 @@ function M.run(argv)
   -- run_follow.RUNNING_MS and the slow maintenance below keeps its own pace.
   local run_follow = dofile("lua/core/run_follow.lua")
   local follower = run_follow.new(agent.session_id, { drawn = function() return view.last_seq end })
+  -- A followed run's `reply` (its final answer, one per run), kept until its end: `follow_ended` closes the answer
+  -- with it, the way `answered` closes a run of this console (mission console-follow-answer).
+  local followed_reply = {}
   local follow_hooks = {
-    started = function()
+    started = function(id)
+      followed_reply[id] = nil
       snapshot_status({ color = view.live, cached = true })
       view:run_started()
     end,
-    ended = function(_, state)
-      -- `unknown` (its node is gone, or the journal stopped listing it) is said as unknown, never as failed.
-      pcall(view.run_finished, view, { ok = state == "completed", state = state, at = host.now() })
+    ended = function(id, state)
+      local reply = followed_reply[id]
+      followed_reply[id] = nil
+      -- What the answer still holds is written, then the finished line. `unknown` (its node is gone, or the journal
+      -- stopped listing it) is said as unknown, never as failed.
+      pcall(view.follow_ended, view, state, reply)
       catch_up()
       pcall(view.wake_row, view)
       view:prompt()
@@ -1190,8 +1197,9 @@ function M.run(argv)
   }
   local function follow_step()
     if not (view.editor and view.stdout) then return false end
-    return follower:step(function(event, mine)
+    return follower:step(function(event, mine, id)
       if event.type == "checkpoint" then return view:follow_checkpoint(agent.session_id, event.seq, mine) end
+      if event.type == "reply" and id then followed_reply[id] = event.text or "" end
       return view:event(event)
     end, follow_hooks)
   end

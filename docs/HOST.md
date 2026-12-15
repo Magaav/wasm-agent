@@ -525,6 +525,16 @@ round-boundary steering, not per-keystroke interruption.
 - `input_stop()` asks the thread to stop and does **not** join it: it is blocked in a read that no
   portable call can interrupt, and making the process exit wait for the reader to type one more
   line is a worse answer than one thread dying with the process.
+- `terminal_run(command, cwd)` is the CLI's `!` mode: the reader's own command runs in the FOREGROUND of
+  the console's terminal, the way a shell runs it, so a password prompt (sudo, ssh, a git credential) is asked
+  and answered there. The reader thread parks, every other screen write is held, the chat's screen is left for
+  the alternate screen in the terminal's own (cooked) mode, and the command is made the terminal's foreground
+  process group with the terminal as its stdin; its stdout and stderr are shown as they arrive and kept
+  (bounded) for the transcript. When it exits, raw mode, the reports and the chat's screen come back and the
+  chat is redrawn from its state. It answers `nil` without a live console, and the caller uses `exec`. Every
+  supervised operation (`exec`, the `bash` tool) leads a session of its own with NO controlling terminal: a
+  prompt there fails at once (`sudo: a terminal is required ...`) instead of being stopped by SIGTTIN/SIGTTOU in
+  a background group of the chat's tty, which froze the chat until the exec timeout (14/12).
 - On a real console with a live frame, `input_start(1)` switches stdin into raw mode and
   returns `editor:true`. The host reader edits and redraws a three-row input area while Lua
   is blocked; `input_editor(row,width,height)` places it after the view sets its scroll region.
@@ -984,6 +994,7 @@ stream               device
 subagent             runs a process
 system_resources     read-only
 telemetry            read-only
+terminal_run         runs a process
 terminal_size        device
 terminal_write       device
 ticker               device

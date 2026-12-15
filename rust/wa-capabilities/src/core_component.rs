@@ -70,6 +70,8 @@ pub const INPUT_REFUSED: &[&str] = &[
     "input_take",
     "input_stop",
     "input_idle",
+    // Hands the console's terminal to a command: a component run has no console to hand over.
+    "terminal_run",
     // The opening takes the WHOLE screen (the alternate screen: every console write on this loop is
     // held while it plays) and is driven by the reader thread's clock. A component run has no console
     // of its own, so it is refused here rather than left to fail on a half-owned screen.
