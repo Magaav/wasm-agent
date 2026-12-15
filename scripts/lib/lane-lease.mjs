@@ -312,9 +312,15 @@ const ENVIRONMENT_CAUSES = [
   [/runner died|lander died|killed by signal|SIGKILL/i, 'runner died'],
   [/component_gate_unknown|cargo_missing|canonical_unreadable|baseline_unavailable/, 'lane'],
 ];
+const BRANCH_CAUSES = ['own_rows_red', 'conflict', 'stale_sha', 'not_top_level', 'review_changes'];
 export function rejectionClass(payload = {}) {
   const text = `${payload.cause || ''} ${typeof payload.detail === 'string' ? payload.detail : JSON.stringify(payload.detail ?? '')}`;
   if (String(payload.class || '') === 'environment') return {klass: 'environment', kind: payload.kind || 'environment', why: 'recorded as environment'};
+  // A CAUSE THE STEP ALREADY NAMED AS THE BRANCH'S IS NEVER RE-READ FROM ITS LOG: a red row's detail is the tail of the
+  // row's own output, and a row about killing processes or a locked database prints exactly the words the patterns
+  // below look for ("killed by signal", "SIGKILL", "database is locked"). Read as environment, a real red branch was
+  // re-queued three times and never stopped the lane.
+  if (BRANCH_CAUSES.includes(String(payload.cause || ''))) return {klass: 'branch', kind: String(payload.cause), why: 'the branch: it closes this sha'};
   for (const [re, kind] of ENVIRONMENT_CAUSES) if (re.test(text)) return {klass: 'environment', kind, why: `the machine, not the branch: ${kind}`};
   const laneBug = LANE_BUG_CAUSES.find(c => text.includes(c));
   if (laneBug) return {klass: 'environment', kind: 'lane bug', why: `the lane's own owner check: ${laneBug}`};

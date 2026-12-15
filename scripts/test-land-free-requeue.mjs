@@ -38,6 +38,8 @@ for (const [p, kind] of [[cap, 'cap'], [outage, 'network'], [oldOutage, 'network
   eq(c.klass, 'environment', `${p.detail.slice(0, 60)} is environment`); eq(c.kind, kind, `of kind ${kind}`);
 }
 for (const p of [{cause: 'conflict', detail: 'CONFLICT (content): Merge conflict in a.txt'}, {cause: 'own_rows_red', detail: 'FAIL scripts/test-x.lua'},
+  {cause: 'own_rows_red', detail: 'FAIL scripts/test-paused-child-restart.lua: child killed by signal SIGKILL'}, {cause: 'own_rows_red', detail: 'FAIL scripts/test-x.lua: database is locked'},
+  {cause: 'conflict', detail: 'CONFLICT (content) in a.txt; fatal: unable to access \'https://x/\': Could not resolve host: x'},
   {cause: 'policy_refused', detail: 'no green proof of abc'}, {cause: 'stale_sha', detail: 'the branch moved'}, {cause: 'not_top_level', detail: 'x'}, {cause: 'other', detail: 'something nobody named'}]) {
   eq(rejectionClass(p).klass, 'branch', `${p.cause}: ${p.detail.slice(0, 40)} is branch`);
 }
