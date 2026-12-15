@@ -94,7 +94,7 @@ Unknown integration effects are journalled and never replayed. No full release
 gate unless explicitly requested. Remote protection remains authoritative.
 
 Workers report back. A running worker can be steered (a requirement appended to the
-turn it runs, with the steer lock); a follow-up `message` is sent only after a report. The coordinator alone decides installation
+turn it runs, with the steer lock). Follow-up work (a `message`) is sent only after a report. The coordinator alone decides installation
 readiness and owns `/update`, UI asset publication and Sentinel. Worker profile
 instructions and tool admission exclude these effects; child shells also retain
 the existing in-turn installer guard. Sentinel mutating CLI
