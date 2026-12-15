@@ -63532,6 +63532,28 @@
       ],
       "checks": [],
       "note": "named by no harness line in scripts/fast.sh or scripts/test.sh (mapped 15/12 so the partition holds)"
+    },
+    {
+      "id": "row-health-confirmed-record",
+      "kind": "test",
+      "paths": [
+        "scripts/test-health-confirmed-record.lua"
+      ],
+      "checks": [
+        "scripts/test-health-confirmed-record.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-health-confirm-runs-rows-sh",
+      "kind": "test",
+      "paths": [
+        "scripts/test-health-confirm-runs-rows.sh"
+      ],
+      "checks": [
+        "health-confirm-runs-rows"
+      ],
+      "note": "run by the fast.sh check health-confirm-runs-rows: changing it re-runs only that check"
     }
   ]
 }
