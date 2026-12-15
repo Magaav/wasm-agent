@@ -818,12 +818,14 @@ impl Manager {
                     task.error = Some(format!("thread_spawn_failed: {error}"));
                     task.settled_at = Some(now_secs());
                     let snapshot = task.view(true);
-                    drop(tasks);
                     if let Err(error) = persist_view(&self.inner.root, &snapshot) {
                         eprintln!("[subagents] could not record a spawn failure for {id}: {error}");
                     }
+                    // The row before the table is let go, as in settle_view (item 14), and then the waiters.
                     self.inner.rows.settled(snapshot["session_id"].as_str().unwrap_or_default(), id, "failed", &Value::Null,
                         snapshot["error"].as_str(), now_secs());
+                    drop(tasks);
+                    self.inner.changed.notify_all();
                 }
                 error.to_string()
             })?;
@@ -1445,12 +1447,13 @@ fn pause_view(inner: &Arc<Inner>, id: &str, value: &Value) {
         let _ = persist_task(&inner.root, task);
     }
     let (session, state, error) = (task.session_id.clone(), task.state.clone(), task.error.clone());
-    drop(tasks);
+    // Written while the table is held, as in settle_view: no await may answer a pause the row does not have yet.
     if state == "paused" {
         inner.rows.paused(&session, id, now_secs());
     } else {
         inner.rows.settled(&session, id, &state, &Value::Null, error.as_deref(), now_secs());
     }
+    drop(tasks);
     inner.changed.notify_all();
 }
 
@@ -1484,10 +1487,13 @@ fn settle_view(inner: &Arc<Inner>, id: &str, state: &str, result: Value, error: 
     }
     let (session, state, result, error, settled_at) = (task.session_id.clone(), task.state.clone(), task.result.clone(),
         task.error.clone(), task.settled_at.unwrap_or_else(now_secs));
-    drop(tasks);
-    // The row is written BEFORE the waiters wake: an `await` that returns this settlement marks its delivery on
-    // the row, and must find the row settled when it does.
+    // THE ROW IS WRITTEN WHILE THE TABLE IS STILL HELD (factory-boring item 14, 13-14/12). An `await` that returns
+    // this settlement marks its delivery on the row and must find the row settled. Writing it after `drop(tasks)`
+    // was not "before the waiters wake": an await does not only wake on notify, it re-reads the table every 50 ms
+    // slice, so under load it read `settled` in the gap and returned before the row said so (the flaky
+    // the_runtime_writes_admission_running_and_settlement_onto_the_row). Held, no reader can see the settlement first.
     inner.rows.settled(&session, id, &state, &result, error.as_deref(), settled_at);
+    drop(tasks);
     inner.changed.notify_all();
 }
 

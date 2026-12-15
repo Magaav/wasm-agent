@@ -64,9 +64,6 @@ fast_binary_probe() {
   return 0
 }
 
-# Is this binary's build older than the tree it would be used to test? An unstamped binary (a plain
-# `cargo build --release`, which fast.sh no longer produces but a developer may) is fresh only when it
-# is newer than every source that is embedded in it.
 # <build commit> <head> -> 0 when a binary built at the first has this tree's COMPILED AND EMBEDDED inputs,
 # 1 otherwise or when either cannot be hashed (fail closed: a binary nobody can place is not this tree's).
 #
@@ -85,20 +82,6 @@ fast_binary_inputs_match() {
   digest_build="$(wa_binary_inputs_digest "$ROOT" "$build" 2>/dev/null)" || return 1
   digest_head="$(wa_binary_inputs_digest "$ROOT" "$head" 2>/dev/null)" || return 1
   [ -n "$digest_build" ] && [ "$digest_build" = "$digest_head" ]
-}
-
-fast_binary_newer_than_tree() {
-  local bin=$1 newer
-  # The embedded roots come from the build script (the same derivation the reuse key uses), so a note or a
-  # Lua module the binary carries cannot be newer than the unstamped binary that is called fresh.
-  local roots=""
-  if . "$ROOT/scripts/lib/node-binaries.sh" 2>/dev/null && command -v wa_embedded_roots >/dev/null 2>&1; then
-    roots="$(wa_embedded_roots "$ROOT" HEAD 2>/dev/null | sed "s:^:$ROOT/:" | tr '\n' ' ')"
-  fi
-  newer=$(find $roots "$ROOT/lua/core" "$ROOT/lua/vendor" "$ROOT/rust" \
-    -path "$ROOT/rust/target" -prune -o -type f \
-    \( -name '*.lua' -o -name '*.rs' -o -name '*.toml' \) -newer "$bin" -print 2>/dev/null | head -1)
-  [ -z "$newer" ]
 }
 
 # Is the tree dirty where the binary is built from? A binary stamped with HEAD is this tree's build only
@@ -427,19 +410,18 @@ fast_binary_plan_core() {
          elif [ -n "$FAST_BIN_COMMIT" ] && [ -n "$head" ] && [ "$dirty" = 1 ] && fast_binary_only_staged_lua_differs "$FAST_BIN_COMMIT" "$head"; then
            FAST_BIN_VERDICT='staged'
            FAST_BIN_WHY="build ${FAST_BIN_COMMIT:0:12} has this tree's COMPILED inputs; the ${FAST_BIN_LUA_COUNT} Lua file(s) that changed since are staged beside it and verified by the binary, not compiled in"
-         elif [ -z "$FAST_BIN_COMMIT" ] && [ "$source" = tree ] && [ "$dirty" = 1 ] && fast_binary_newer_than_tree "$candidate"; then
-           FAST_BIN_VERDICT='fresh'
-           FAST_BIN_WHY="unstamped build, newer than every lua/ and rust/ source"
          else
+           # AN UNSTAMPED BINARY IS NEVER FRESH (factory-boring item 12, 13-14/12). It used to be when its mtime was
+           # newer than every source - and fast.sh's own cargo test rows relinked release/wa unstamped after the
+           # run's stamped build, so the next run (--again) graded a binary nobody could place (not_this_tree).
+           # A binary that names no commit is rebuilt, stamped, by fast_binary_build.
            FAST_BIN_VERDICT='stale'
            if [ -n "$FAST_BIN_COMMIT" ] && [ -n "${FAST_BIN_DIFF_FIRST:-}" ]; then
              FAST_BIN_WHY="build ${FAST_BIN_COMMIT:0:12} is not this tree (${FAST_HEAD:-unknown}): ${FAST_BIN_DIFF_FIRST} changed since, and the binary carries that input inside it"
            elif [ -n "$FAST_BIN_COMMIT" ]; then
              FAST_BIN_WHY="build ${FAST_BIN_COMMIT:0:12} is not this tree (${FAST_HEAD:-unknown})"
-           elif [ "$dirty" = 0 ]; then
-             FAST_BIN_WHY="unstamped build, and the tree has ${FAST_BIN_DIRTY_COUNT:-some} uncommitted change(s) under lua/ or rust/ (${FAST_BIN_DIRTY_FIRST:-?})"
            else
-             FAST_BIN_WHY="unstamped build, older than the tree's lua/ or rust/ sources"
+             FAST_BIN_WHY="unstamped build: it names no commit, so it is never this tree's (fast.sh rebuilds it stamped)"
            fi
          fi ;;
     esac
@@ -526,18 +508,10 @@ fast_binary_build() {
     esac
   fi
   if [ -n "$assets" ]; then
-    wa_build_run "$ROOT" env \
-      WA_BUILD_SOURCE_COMMIT="$(git rev-parse HEAD)" \
-      WA_BUILD_SOURCE_TREE="$(git rev-parse 'HEAD^{tree}')" \
-      WA_BUILD_SOURCE_SHARED="${FAST_BIN_SHARED:-unknown}" \
-      WA_CODEMODE_BUILD_ASSETS="$assets" \
+    fast_binary_stamped wa_build_run "$ROOT" env WA_CODEMODE_BUILD_ASSETS="$assets" \
       cargo build --release --offline --manifest-path rust/Cargo.toml > "$log" 2>&1
   else
-    wa_build_run "$ROOT" env \
-      WA_BUILD_SOURCE_COMMIT="$(git rev-parse HEAD)" \
-      WA_BUILD_SOURCE_TREE="$(git rev-parse 'HEAD^{tree}')" \
-      WA_BUILD_SOURCE_SHARED="${FAST_BIN_SHARED:-unknown}" \
-      WA_CODEMODE_ALLOW_EMPTY=1 \
+    fast_binary_stamped wa_build_run "$ROOT" env WA_CODEMODE_ALLOW_EMPTY=1 \
       cargo build --release --offline --manifest-path rust/Cargo.toml > "$log" 2>&1
   fi
   local status=$?
@@ -563,6 +537,19 @@ fast_binary_build() {
     return 1
   fi
   return 0
+}
+
+# fast_binary_stamped <command...> -> runs the command with THIS TREE'S BUILD STAMP in its environment
+# (WA_BUILD_SOURCE_COMMIT/TREE/SHARED, read by rust/wa-host/build.rs). THE ONE OWNER of the stamp (law 17): the
+# run's own build above and every cargo invocation of fast.sh's rust rows go through it. Those rows share the
+# run's target dir, build.rs reruns on any change of these variables, and an unstamped `cargo test` relinked
+# release/wa without a commit - measured 13-14/12: --again then graded a binary from no tree (not_this_tree).
+# Prefix assignments, not export: they reach a shell function's children (wa_build_host_lock) and end with it.
+fast_binary_stamped() {
+  local commit tree
+  commit=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null) || return 1
+  tree=$(git -C "$ROOT" rev-parse 'HEAD^{tree}' 2>/dev/null) || return 1
+  WA_BUILD_SOURCE_COMMIT="$commit" WA_BUILD_SOURCE_TREE="$tree" WA_BUILD_SOURCE_SHARED="${FAST_BIN_SHARED:-unknown}" "$@"
 }
 
 # The rows that need more than a working node: the code-mode ones read `host.quickjs` (or pin the mode),
