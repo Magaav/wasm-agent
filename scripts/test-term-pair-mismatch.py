@@ -62,7 +62,10 @@ def main():
             os.execve(node, [node, "chat"], env)
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
         buf, status, start = b"", None, time.time()
-        while time.time() - start < 20:
+        # Wait for the PROMPT itself, not a fixed window (14/12: main health at load 32 on 8 cores drew "Welcome"
+        # but not yet the prompt inside the old 20 s / 6 s cut, and the row read a slow console as a hung one).
+        # 6 s still pass first, so every refusal line the node prints at attach is in the buffer.
+        while time.time() - start < 90:
             r, _, _ = select.select([fd], [], [], 0.2)
             if r:
                 try: chunk = os.read(fd, 65536)
@@ -71,7 +74,7 @@ def main():
                 buf += chunk
             done, st = os.waitpid(pid, os.WNOHANG)
             if done: status = st; break
-            if b"Welcome" in buf and time.time() - start > 6: break
+            if b"Welcome" in buf and "❯".encode() in buf and time.time() - start > 6: break
         alive = status is None
         if alive:
             os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
