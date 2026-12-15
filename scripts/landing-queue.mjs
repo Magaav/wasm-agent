@@ -40,6 +40,7 @@
 //
 // Exit codes: 0 the command's own success; 75 refused (named, terminal - a refusal is never retried
 // by itself); 76 the queue or the repository could not answer.
+import {MERGE_DRIVERS} from './lib/merge-drivers.mjs';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -417,7 +418,10 @@ const QUEUE_CODE = ['scripts/landing-queue.mjs', 'scripts/parse-check.mjs', 'scr
   // proof-forgive.mjs is IMPORTED by this file (prove's flaky-row judgement, land-free item 5). MEASURED 15/12: it was
   // imported without being listed here and test-landing-queue-lane's re-exec case went red the same way as 02/12 and
   // 11/12 - the snapshot could not start, so the waiter was never granted by the new code.
-  'scripts/lib/proof-forgive.mjs'];
+  'scripts/lib/proof-forgive.mjs',
+  // merge-drivers.mjs is imported here and by lib/landing-queue.mjs; module-map-merge.mjs is the driver git RUNS
+  // from beside it (15/12), so the snapshot carries both or the snapshot's merges fall back to a text merge.
+  'scripts/lib/merge-drivers.mjs', 'scripts/lib/module-map-merge.mjs'];
 // sqlite-open.mjs is imported by the queue's code: a snapshot without it could not start (re-exec would die).
 const QUEUE_CODE_EXTRA = ['scripts/gate-lane.mjs', 'scripts/queue.mjs', 'scripts/lib/sqlite-open.mjs', 'scripts/no-progress-watchdog.sh'];
 const SELF_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -1587,7 +1591,7 @@ async function offLeaseProof(options, {canonical, dir, db, owner, plan: doorPlan
       if (spawnSync('git', ['-C', canonical, 'worktree', 'add', '--detach', '-q', tree, base], {encoding: 'utf8'}).status !== 0) return {action: 'skipped', why: 'no worktree'};
     }
     gitIn('merge', '--abort'); gitIn('checkout', '-q', '--detach', '--force', base); gitIn('clean', '-qfd');
-    const merge = gitIn('-c', 'user.name=Victor', '-c', 'user.email=vic.scar@gmail.com', '-c', 'rerere.enabled=false', 'merge', '--no-ff', '--no-edit', '-q', tip);
+    const merge = gitIn('-c', 'user.name=Victor', '-c', 'user.email=vic.scar@gmail.com', '-c', 'rerere.enabled=false', ...MERGE_DRIVERS, 'merge', '--no-ff', '--no-edit', '-q', tip);
     if (merge.status !== 0) { gitIn('merge', '--abort'); return {action: 'skipped', why: 'does not merge (the queue will say so)'}; }
     const merged = gitIn('rev-parse', 'HEAD').stdout.trim();
     // A FIXED DIR IS PINNED BEFORE IT IS TRUSTED (law 4, Fable 01/12): clean, HEAD read back, and what it serves
@@ -2072,7 +2076,7 @@ async function commandProve(options) {
     const contains = spawnSync('git', ['-C', worktree.path, 'merge-base', '--is-ancestor', base, tip], {encoding: 'utf8'});
     if (contains.status !== 0) {
       const merge = spawnSync('git', ['-C', worktree.path, '-c', 'user.name=' + identity.name, '-c', 'user.email=' + identity.email,
-        '-c', 'rerere.enabled=false', 'merge', '--no-ff', '--no-edit', '-q', '-m', 'merge origin/main (' + base.slice(0, 12) + ') into ' + branch, base], {encoding: 'utf8'});
+        '-c', 'rerere.enabled=false', ...MERGE_DRIVERS, 'merge', '--no-ff', '--no-edit', '-q', '-m', 'merge origin/main (' + base.slice(0, 12) + ') into ' + branch, base], {encoding: 'utf8'});
       if (merge.status !== 0) {
         const conflicts = String(spawnSync('git', ['-C', worktree.path, 'diff', '--name-only', '--diff-filter=U'], {encoding: 'utf8'}).stdout || '').trim().split('\n').filter(Boolean);
         spawnSync('git', ['-C', worktree.path, 'merge', '--abort'], {encoding: 'utf8'});
@@ -2404,7 +2408,7 @@ function staticDoorChecks(options, {canonical, dir, db = null, owner = null, out
     git(tree, ['merge', '--abort']);
     git(tree, ['reset', '-q', '--hard', 'origin/main']);
     git(tree, ['clean', '-q', '-fd']);
-    const m = git(tree, ['-c', 'user.name=landing-queue', '-c', 'user.email=landing-queue@localhost', '-c', 'rerere.enabled=false', 'merge', '-q', '--no-ff', '-m', 'static door', options.branch]);
+    const m = git(tree, ['-c', 'user.name=landing-queue', '-c', 'user.email=landing-queue@localhost', '-c', 'rerere.enabled=false', ...MERGE_DRIVERS, 'merge', '-q', '--no-ff', '-m', 'static door', options.branch]);
     if (m.status !== 0) { git(tree, ['merge', '--abort']); return null; }   // the landing names a conflict itself
     const res = hasChecks ? runStaticChecks(tree) : {failed: [], ran: [], seconds: 0};
     let planLine = null;
@@ -2659,7 +2663,7 @@ async function commandLand(options) {
       say(`#${id} ${options.branch} is already contained in main at ${headAt.slice(0, 12)}; nothing to merge`);
     } else {
       const subject = gitOk(canonical, ['log', '-1', '--format=%s', options.branch]).trim();
-      const merge = git(lane, ['-c', 'rerere.enabled=false', 'merge', '--no-ff', '-m', `merge(${options.branch}): ${subject}`, options.branch]);
+      const merge = git(lane, ['-c', 'rerere.enabled=false', ...MERGE_DRIVERS, 'merge', '--no-ff', '-m', `merge(${options.branch}): ${subject}`, options.branch]);
       if (merge.status !== 0) {
         git(lane, ['merge', '--abort']);
         finish('refused', `merge_failed: ${String(merge.stderr || merge.stdout || '').trim().split('\n').slice(-3).join(' | ')}`);
@@ -2729,7 +2733,7 @@ async function commandLand(options) {
         // Taken atomically: a row its lander withdrew a moment ago is not taken.
         if (db.prepare(`UPDATE queue SET state='riding', train=? WHERE id=? AND state='waiting'`).run(id, rider.id).changes !== 1) continue;
         const subject = gitOk(canonical, ['log', '-1', '--format=%s', rider.branch]).trim();
-        const m = git(lane, ['-c', 'rerere.enabled=false', 'merge', '--no-ff', '-m', `merge(${rider.branch}): ${subject}`, rider.branch]);
+        const m = git(lane, ['-c', 'rerere.enabled=false', ...MERGE_DRIVERS, 'merge', '--no-ff', '-m', `merge(${rider.branch}): ${subject}`, rider.branch]);
         if (m.status !== 0) {
           git(lane, ['merge', '--abort']);
           db.prepare(`UPDATE queue SET state='waiting', train=NULL WHERE id=? AND state='riding'`).run(rider.id);
@@ -2877,7 +2881,7 @@ async function commandLand(options) {
         train.length = 0;
         for (const t of keep) {
           const subject = gitOk(canonical, ['log', '-1', '--format=%s', t.branch]).trim();
-          const m = git(lane, ['-c', 'rerere.enabled=false', 'merge', '--no-ff', '-m', `merge(${t.branch}): ${subject}`, t.branch]);
+          const m = git(lane, ['-c', 'rerere.enabled=false', ...MERGE_DRIVERS, 'merge', '--no-ff', '-m', `merge(${t.branch}): ${subject}`, t.branch]);
           if (m.status !== 0) { git(lane, ['merge', '--abort']); db.prepare("UPDATE queue SET state='waiting', train=NULL WHERE id=? AND state='riding'").run(t.id); continue; }
           const sha = resolveCommit(lane, 'HEAD');
           logRow(db, t.id, 'merged', sha);

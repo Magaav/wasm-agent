@@ -472,7 +472,7 @@ wa_fast_keep_failed_logs() {
 # the root (tests).
 wa_fast_failed_root() {
   if [ -n "${WA_FAST_FAILED_DIR:-}" ]; then printf '%s' "$WA_FAST_FAILED_DIR"; return 0; fi
-  local cd_; cd_=$(cd "$ROOT" && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd) || return 1
+  local cd_; cd_=$(cd "$ROOT" && cd "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" 2>/dev/null && pwd) || return 1
   [ -n "$cd_" ] || return 1
   printf '%s' "$cd_/wa-factory/failed"
 }
@@ -1701,6 +1701,8 @@ if command -v node >/dev/null 2>&1; then
   # NO LOCAL HIDES AN IMPORT (factory-root 15/12): `const held` over an imported held() crashed lane-owner status on
   # main with every row green; a lint over every scripts/ .mjs, in under a second, in every proof.
   check import-shadow node scripts/test-import-shadow.mjs
+  check trap-guards node scripts/test-trap-guards.mjs
+  check module-map-merge bash scripts/test-module-map-merge.sh
   # THE WORKER IS THE PROVER (Fable 01/12, moved out of the one file with the rest of the split when it landed):
   # prove merges the main a branch would land on into the branch, runs the ship check in the WORKER tree, records
   # the proof for that tree or hands a red back with its rounds; the landing then merges and pushes only.
@@ -2582,7 +2584,7 @@ if [ "$suite_s" -gt "$BUDGET_S" ]; then
   # `wa factory status`, never a verdict on the branch that happened to run on a busy machine. Measured 30/11:
   # three landings of batch-d refused on this line alone (645-1537 s), with every check green.
   echo "REPORT suite-budget (${suite_s}s of checks = ${elapsed}s wall clock less ${build_ms}ms of recorded compiles; ${rows_total_ms}ms of Lua rows summed): past the ${BUDGET_S}s budget for the full suite (a report, not a failure)"
-  factory_items="$(git rev-parse --git-common-dir 2>/dev/null)/wa-factory"
+  factory_items="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/wa-factory"
   mkdir -p "$factory_items" 2>/dev/null && printf '%s\tsuite-budget\t%ss of checks (budget %ss)\t%s\n' "$(date -u +%s)" "$suite_s" "$BUDGET_S" "$(git rev-parse --short HEAD 2>/dev/null)" >> "$factory_items/items.tsv"
   : "FAIL suite-budget (${suite_s}s of checks = ${elapsed}s wall clock less ${build_ms}ms of recorded compiles; ${rows_total_ms}ms of Lua rows summed): past the ${BUDGET_S}s budget for the full suite"
   bash "$ROOT/scripts/rows-cost.sh" --rows 10 2>/dev/null | sed -n '/slowest rows/,/^$/p' | sed 's/^/fast: /'

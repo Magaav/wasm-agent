@@ -345,7 +345,32 @@ fn fleet_command(options: &Flags) -> Result<(), String> {
             let roster = fleet::Roster::read_signed()?;
             let me = fleet_sync::NodeKey::load();
             let mut vault = open_vault(options).map_err(|error| format!("vault_sealed:{error}"))?;
-            println!("{}", fleet_sync::import(&mut vault, &roster, me, &text, &operator_actor())?);
+            let imported = fleet_sync::import(&mut vault, &roster, me, &text, options.has("--allow-classical-v1"), &operator_actor())?;
+            if let Some(warning) = imported.warning {
+                eprintln!("{warning}");
+            }
+            println!("{}", imported.line);
+            Ok(())
+        }
+        "pq-key" => {
+            let roster = fleet::Roster::read_signed()?;
+            let doc = fleet_sync::pq_key(&roster, fleet_sync::NodeKey::load(), now_ms())?;
+            let text = serde_json::to_string(&doc).map_err(|_| "pq_key_encode".to_string())?;
+            match options.flag("--out").map(PathBuf::from) {
+                Some(out) => {
+                    write_private(&out, text.as_bytes())?;
+                    println!("pq-key: {} (ML-KEM-768 public key of {}, signed by its node key; on a sending master: wa vault fleet pq-pin <file>)", out.display(), doc.node);
+                }
+                None => println!("{text}"),
+            }
+            Ok(())
+        }
+        "pq-pin" => {
+            let path = arg(1)?;
+            let text = std::fs::read_to_string(&path).map_err(|error| format!("pq_key_unreadable:{}", error.kind()))?;
+            let roster = fleet::Roster::read_signed()?;
+            let mut vault = open_vault(options).map_err(|error| format!("vault_sealed:{error}"))?;
+            println!("{}", fleet_sync::pq_pin(&mut vault, &roster, &text, &operator_actor())?);
             Ok(())
         }
         "authorize" => {
@@ -434,14 +459,20 @@ usage: wa vault fleet <command>
                      which masters hold it, grants - never a value
   grant <guest> <target> | revoke <guest> <target>
   remove <node>      delete ssh/<node> and its record
+  pq-key [--out <file>]
+                     masters: this node's ML-KEM-768 public key, signed by its node.key
+  pq-pin <file>      pin a master's pq-key after checking the signer is the roster's key for it
   share <node> --to <master> --out <file> [--revoke]
                      masters only: seal ssh/<node> and its record for one verified master
-                     (its roster mesh key; signed with this node.key) - or, with --revoke, a
-                     signed revocation. A guest is refused (guest_not_vault_member)
-  import <file>      on that master: verify sender (roster master + key) and signature, open
+                     (hybrid KEM: its roster mesh key as X25519 + its pinned ML-KEM-768 key;
+                     signed with this node.key) - or, with --revoke, a signed revocation.
+                     Refused: guest_not_vault_member, peer_pq_key_unpinned, peer_pq_key_stale
+  import <file> [--allow-classical-v1]
+                     on that master: verify sender (roster master + key) and signature, open
                      with this node.key, re-seal in this vault - or apply the revocation.
                      Idempotent; refusals by name (bundle_tampered, bundle_not_for_this_node,
-                     bundle_sender_unverified, bundle_superseded); every one is audited
+                     bundle_sender_unverified, bundle_superseded, bundle_classical_v1); a v1
+                     (X25519-only) bundle needs --allow-classical-v1 and prints a WARNING
   authorize --line '<public line>' [--file <authorized_keys>]
                      on the target: append one marked line once (default ~/.ssh/authorized_keys)";
 
@@ -941,6 +972,7 @@ fn is_flag_name(name: &str) -> bool {
             | "yes"
             | "help"
             | "allow-classical-kex"
+            | "allow-classical-v1"
             | "recovery-code"
             | "no-recovery"
             | "i-understand-the-old-entries-are-lost"

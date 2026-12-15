@@ -28216,7 +28216,8 @@
       "id": "pipeline-lib-lane-guard",
       "kind": "shell",
       "paths": [
-        "scripts/lib/lane-guard.mjs"
+        "scripts/lib/lane-guard.mjs",
+        "scripts/test-lane-guard-session.mjs"
       ],
       "checks": [
         "cli-help",
@@ -63703,6 +63704,17 @@
       ]
     },
     {
+      "id": "row-trap-guards",
+      "kind": "test",
+      "paths": [
+        "scripts/test-trap-guards.mjs"
+      ],
+      "checks": [
+        "trap-guards"
+      ],
+      "note": "the trap lint (check scripts named test-*, --git-common-dir absolute): a core check, so every proof runs it; changing it re-runs it"
+    },
+    {
       "id": "row-factory-one-verdict",
       "kind": "test",
       "paths": [
@@ -63714,69 +63726,28 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
-      "id": "shell-test-health-record-final",
-      "kind": "shell",
+      "id": "row-health-record-final-sh",
+      "kind": "test",
       "paths": [
         "scripts/test-health-record-final.sh"
       ],
       "checks": [
-        "cli-help",
-        "cli-leaves-no-supervisor",
-        "deploy-finds-release",
-        "fast-binary",
-        "fast-pin",
-        "fast-result",
-        "fast-rows",
-        "features-registry",
-        "health-record-final",
-        "instructions",
-        "lua-tree-manifest",
-        "prompt-docs",
-        "prove-environment",
-        "publish-artifacts",
-        "release-sign",
-        "required-rows",
-        "rollback-kept-tree",
-        "rollback-tree",
-        "scratch-home",
-        "ship-check",
-        "status-watcher-line",
-        "wave-ship-mutation",
-        "whatsapp-go-retired"
+        "health-record-final"
       ],
-      "note": "one factory-shell file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
+      "note": "run by the fast.sh check health-record-final"
     },
     {
-      "id": "shell-test-lane-guard-session",
+      "id": "shell-lib-module-map-merge",
       "kind": "shell",
       "paths": [
-        "scripts/test-lane-guard-session.mjs"
+        "scripts/lib/module-map-merge.mjs",
+        "scripts/lib/merge-drivers.mjs",
+        "scripts/test-module-map-merge.sh"
       ],
       "checks": [
-        "cli-help",
-        "cli-leaves-no-supervisor",
-        "deploy-finds-release",
-        "fast-binary",
-        "fast-pin",
-        "fast-result",
-        "fast-rows",
-        "features-registry",
-        "instructions",
-        "lua-tree-manifest",
-        "prompt-docs",
-        "prove-environment",
-        "publish-artifacts",
-        "release-sign",
-        "required-rows",
-        "rollback-kept-tree",
-        "rollback-tree",
-        "scratch-home",
-        "ship-check",
-        "status-watcher-line",
-        "wave-ship-mutation",
-        "whatsapp-go-retired"
+        "module-map-merge"
       ],
-      "note": "one factory-shell file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
+      "note": "the module-map merge driver the landing merges use, and its fixture test"
     }
   ]
 }
