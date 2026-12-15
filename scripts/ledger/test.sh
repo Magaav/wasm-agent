@@ -151,6 +151,20 @@ if grep -rqs "wa-fast-lua-\|manifest.txt" "$WA_LEDGER_STORE/rows"; then failed=$
 else echo "ok   alias: the record names no copy path and no copy-only file"; fi
 cd "$base" || exit 1
 
+# A WORKTREE'S .git IS A POINTER (15/12): the same row in a second worktree of the same commit is a hit; its own
+# HEAD, read through the pointer, is still an input - a worktree on another branch misses.
+R0="$base/wt-repo"; mkdir -p "$R0"; cd "$R0" || exit 1
+git init -q -b main . && git config user.email t@t && git config user.name t && echo hi > f.txt && git add f.txt && git commit -qm one
+git worktree add -q -b wt1 "$base/wt1" && git worktree add -q -b wt2 "$base/wt2" && git worktree add -q -b wt3 "$base/wt3"
+wrow='cat .git f.txt >/dev/null; d=$(sed -n "s/^gitdir: //p" .git); cat "$d/HEAD" >/dev/null'
+cd "$base/wt1"
+expect MISS "worktree: a row that reads .git and its HEAD runs"              "$base/wt1" wtrow -- bash -c "$wrow"
+cd "$base/wt3"; git symbolic-ref HEAD refs/heads/wt1
+expect HIT  "worktree: another worktree, same HEAD and files: a hit"         "$base/wt3" wtrow -- bash -c "$wrow"
+cd "$base/wt2"
+expect MISS "worktree: another worktree's HEAD names another branch: it runs" "$base/wt2" wtrow -- bash -c "$wrow"
+cd "$base" || exit 1
+
 # ON BY DEFAULT (06/12): a stored verdict is a pass already measured on exactly these inputs, so the ledger is
 # what the runner does and WA_LEDGER=0 is the way out. A default nobody asserts drifts back into a flag.
 checks=$((checks + 1))

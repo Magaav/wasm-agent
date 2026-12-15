@@ -132,9 +132,21 @@ fn digest_tree(path: &Path, listed: bool) -> String {
             }
         }
         Ok(meta) if meta.is_dir() => if listed { listing(path) } else { "D".into() },
+        // A WORKTREE'S `.git` IS A POINTER (15/12): one line naming where its git directory is, different in every
+        // worktree, so a row proven in one missed in all others on ".git changed" (2313 misses that day). Where
+        // the directory is says nothing about the tree; what the row read THROUGH it is recorded as W: below.
+        Ok(meta) if meta.is_file() && path.file_name().map(|n| n == ".git").unwrap_or(false) && gitdir_pointer(path).is_some() => "w".into(),
         Ok(meta) if meta.is_file() => format!("f:{}", sha_file(path).unwrap_or_else(|| "?".into())),
         Ok(_) => "o".into(),
     }
+}
+
+/// The git directory a worktree's `.git` file points at, canonical; None for a real `.git` directory or anything else.
+fn gitdir_pointer(dot_git: &Path) -> Option<String> {
+    let text = fs::read_to_string(dot_git).ok()?;
+    let target = text.lines().next()?.strip_prefix("gitdir: ")?.trim();
+    let target = if Path::new(target).is_absolute() { PathBuf::from(target) } else { dot_git.parent()?.join(target) };
+    fs::canonicalize(target).ok().map(|p| p.to_string_lossy().into_owned())
 }
 
 fn listing(path: &Path) -> String {
@@ -148,6 +160,16 @@ fn listing(path: &Path) -> String {
     names.retain(|n| !(n == "target" || n == "node_modules" || n == "__pycache__" || n.ends_with(".tmp") || n.starts_with(".tmp")));
     names.sort();
     format!("d:{}", sha_bytes(names.join("\n").as_bytes()))
+}
+
+/// A file in a worktree's own git directory, by CONTENT: two worktrees' HEADs naming the same branch are the same
+/// input although each was written at its own time (size and mtime, digest_outside's rule, said they differ).
+fn digest_own_git(path: &Path) -> String {
+    match fs::metadata(path) {
+        Err(_) => "-".into(),
+        Ok(meta) if meta.is_dir() => "D".into(),
+        Ok(_) => format!("f:{}", sha_file(path).unwrap_or_else(|| "?".into())),
+    }
 }
 
 fn digest_outside(path: &Path) -> String {
@@ -288,6 +310,10 @@ fn current(key: &str, tree: &Path, extra: &BTreeMap<String, String>) -> String {
     if let Some(rest) = key.strip_prefix("T1:") { return digest_tree(&tree.join(rest), true); }
     if let Some(rest) = key.strip_prefix("T0:") { return digest_tree(&tree.join(rest), false); }
     if let Some(rest) = key.strip_prefix("A:") { return digest_outside(Path::new(rest)); }
+    // W: a file in THIS tree's own git directory (a worktree's HEAD, index, ...), read again in the tree asked about.
+    if let Some(rest) = key.strip_prefix("W:") {
+        return match gitdir_pointer(&tree.join(".git")) { Some(dir) => digest_own_git(&Path::new(&dir).join(rest)), None => "-".into() };
+    }
     if let Some(rest) = key.strip_prefix("X:") { return extra.get(rest).cloned().unwrap_or_else(|| "-".into()); }
     if key == "G:rust" { return rust_sources(tree); }
     if let Some(rest) = key.strip_prefix("Q:") { return git_answer(rest, tree); }
@@ -564,6 +590,7 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
     let store_prefix = format!("{}/", store_root);
     // Git's own reading of a repository is replaced by its questions when every question could be asked again.
     let git_asked = git_refused.is_none();
+    let own_gitdir = gitdir_pointer(&args.tree.join(".git"));
     let in_git_dir = |path: &str| path.contains("/.git/") || path.ends_with("/.git");
     for (path, listed) in &asked {
         if written.contains(path) { continue; }
@@ -595,6 +622,10 @@ fn record_from(trace: &Path, args: &Args) -> Result<BTreeMap<String, String>, St
             // journal line its neighbour just wrote.
             if path.starts_with(&store_prefix) || path == store_root.as_str() { continue; }
             if builds && (path.contains("/target/") || path.ends_with("/.rustc_info.json")) { continue; }
+            if let Some(relative) = own_gitdir.as_ref().and_then(|d| path.strip_prefix(&format!("{}/", d))) {
+                inputs.insert(format!("W:{}", relative), digest_own_git(Path::new(path)));
+                continue;
+            }
             inputs.insert(format!("A:{}", path), digest_outside(Path::new(path)));
         }
     }
