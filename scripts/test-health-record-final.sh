@@ -53,7 +53,7 @@ H; ok 'same green' 'a clean tip: the record and the log say green, the same line
 land l1 c; H
 ok 'grep -q "y: flaky" "$LOG"' 'the suite red row y is flaky alone'
 ok 'same green' 'a tip whose only red row is flaky: the record turns green in the step the log says green (14/12)'
-ok '[ "$(jq -r .ok "$REC")" = true ] && [ "$(jq -r .counts.failed "$REC")" = 0 ] && [ "$(jq -r .counts.failed_in_suite "$REC")" = 1 ]' 'counts.failed is the blocking rows; the suite count is kept beside it'
+ok '[ "$(jq -r .ok "$REC")" = true ] && [ "$(jq -r .full_run.verdict "$REC")" = red ] && [ "$(jq -c "[.confirmed_alone.rows[].row]" "$REC")" = "[\"y\"]" ] && [ "$(jq -r .counts.failed "$REC")" = 1 ]' 'a confirmed green keeps the --confirmed-alone shape: full run red, y confirmed alone, the full run counts kept'
 ok '[ "$(jq -r ".failed[0].row" "$REC")" = y ]' 'the rows red in the suite stay in the record'
 
 land l2 broken; H
@@ -64,4 +64,9 @@ ok '[ "$(jq -r .counts.failed "$REC")" = 1 ] && [ "$(jq -r .ok "$REC")" = false 
 before=$(cat "$REC")
 out=$(bash "$ROOT/scripts/main-health.sh" --out "$REC" --sha 0000000000000000000000000000000000000000 --judged x --verdict green --blocking 0 2>&1); rc=$?
 ok '[ "$rc" = 2 ] && grep -q record_names_another_commit <<< "$out" && [ "$(cat "$REC")" = "$before" ]' "a verdict about another commit is refused and the record is untouched ($out)"
+# A final green over full-run reds the record never confirmed (no --confirmed-alone) is refused: one green rule.
+printf '{"sha":"%s","verdict":"red","ok":false,"counts":{"failed":1},"failed":[{"row":"y"}]}\n' "$(g rev-parse HEAD)" > "$REC"
+before=$(cat "$REC")
+out=$(bash "$ROOT/scripts/main-health.sh" --out "$REC" --sha "$(g rev-parse HEAD)" --judged x --verdict green --blocking 0 2>&1); rc=$?
+ok '[ "$rc" = 2 ] && grep -q "refused(unconfirmed)" <<< "$out" && [ "$(cat "$REC")" = "$before" ]' "a green over unconfirmed full-run reds is refused and the record stays red ($out)"
 echo "health record final ok ($n checks)"

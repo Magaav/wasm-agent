@@ -1720,6 +1720,9 @@ check health-environment-broken bash scripts/test-health-environment-broken.sh
 check health-mass-red bash scripts/test-health-mass-red.sh
 check health-stopped-says-so bash scripts/test-health-stopped-says-so.sh
 check health-line bash scripts/test-health-line.sh
+# A CONFIRM RUNS THE ROW AND SAYS SO IN COUNTS (mission health-confirm-runs-rows, 14/12): green alone only when fast's
+# own verdict is ok, "green alone g/r" in the log, a 0-row confirm blocks, and only main-health.sh turns the record green.
+check health-confirm-runs-rows bash scripts/test-health-confirm-runs-rows.sh
 check store-lock-watch bash scripts/test-store-lock-watch.sh
 WA_BIN="$bin" check memory-setup-once bash scripts/test-memory-setup-once.sh
 check factory-artifact bash scripts/test-factory-artifact.sh

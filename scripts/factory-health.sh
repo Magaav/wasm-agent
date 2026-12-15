@@ -97,8 +97,12 @@ fi
 ps -o pgid= $$ | tr -d ' ' > "$items/health.pid"; echo measuring > "$items/health.phase"
 # WHERE A VERDICT'S TIME GOES (Fable 30/11: 47 min for a ~10 min suite, and nobody could say where): every phase is
 # timed and said with the verdict, and kept in health.phases for wa factory status.
-waited_s=$SECONDS; suite_s=0; confirm_s=0; confirm_n=0; bisect_s=0
+# confirm_n counts the alone runs that REALLY RAN the row (it passed or failed in a fast run); confirm_unrun the
+# ones that judged nothing (rc 2/4/5). Measured 14/12: "4 alone run(s)" was said for runs whose fast verdict was
+# FAILED - a count of attempts is not a count of answers.
+waited_s=$SECONDS; suite_s=0; confirm_s=0; confirm_n=0; confirm_unrun=0; bisect_s=0
 phases() { local line="waited ${waited_s}s, suite ${suite_s}s, confirm ${confirm_s}s (${confirm_n} alone run(s)), bisect ${bisect_s}s"
+  [ "$confirm_unrun" = 0 ] || line="$line, ${confirm_unrun} alone run(s) judged nothing"
   say "${tip:0:12} phases: $line"; printf '%s\t%s\t%s\n' "$(date -u +%s)" "${tip:0:12}" "$line" > "$items/health.phases"; }
 # The scope the background lane gave this run (a systemd run-*.scope, or nothing): what is left in it when the run
 # ends is a fixture that escaped its test, and it goes with the run.
@@ -224,7 +228,9 @@ tree="$items/health-tree"
 row_at() { # commit section name -> 0 green, 1 red, 2 could not run it (never read as red), 3 the row is not at that commit
   local t0=$SECONDS rc
   health_row_at "$repo" "$tree" "$work" "$log" "$1" "$2" "$3"; rc=$?
-  if [ "$1" = "$tip" ]; then confirm_s=$((confirm_s + SECONDS - t0)); confirm_n=$((confirm_n + 1)); else bisect_s=$((bisect_s + SECONDS - t0)); fi
+  if [ "$1" = "$tip" ]; then confirm_s=$((confirm_s + SECONDS - t0))
+    case "$rc" in 0|1) confirm_n=$((confirm_n + 1)) ;; *) confirm_unrun=$((confirm_unrun + 1)) ;; esac
+  else bisect_s=$((bisect_s + SECONDS - t0)); fi
   return $rc
 }
 
@@ -246,9 +252,16 @@ while IFS="$(printf '\t')" read -r section name; do
   # 3. CONFIRM, alone, twice.
   # ONE GREEN ALONE ALREADY ANSWERS (30/11): red in the pool and green alone is flaky whatever a second run says, so
   # the second run is only for a row that was red the first time.
-  row_at "$tip" "$section" "$name"; a=$?; b=$a
-  [ "$a" = 1 ] && { row_at "$tip" "$section" "$name"; b=$?; }
-  if [ "$a" -ge 2 ] || [ "$b" -ge 2 ]; then
+  row_at "$tip" "$section" "$name"; a=$?; b=$a; runs=1
+  [ "$a" = 1 ] && { row_at "$tip" "$section" "$name"; b=$?; runs=2; }
+  # THE ANSWER IN COUNTS, NOT IN EXIT CODES (mission health-confirm-runs-rows, 14/12). This line used to say
+  # "alone $a/$b" - two exit codes, where 0 is green - and the release lane read it as "green/ran" (land.lua,
+  # M.health_run_reds): every flaky row then looked like a 0-row confirm ("alone 0/0" was one green run, "1/0" a red
+  # then a green), so no confirmed flake could ever let a release through. Now: green = alone runs that passed,
+  # ran = alone runs that really ran the row; a confirm reaches "flaky" only with ran > 0 and green > 0.
+  ran=0; green=0
+  for r in $a $( [ "$runs" = 2 ] && echo "$b" ); do case "$r" in 0) ran=$((ran + 1)); green=$((green + 1)) ;; 1) ran=$((ran + 1)) ;; esac; done
+  if [ "$a" -ge 2 ] || [ "$b" -ge 2 ] || [ "$ran" = 0 ]; then
     # A ROW THAT DID NOT RUN IS NOT JUDGED - never "flaky", never green (02/12). rc 4 is the alone run that
     # selected 0 rows; it used to come back 0 and read as a green row, which is how 511 real reds were excused.
     # rc 4 is the alone run that selected 0 rows: NOT JUDGED, and it says so first. rc 2 is a runner that produced
@@ -256,11 +269,17 @@ while IFS="$(printf '\t')" read -r section name; do
     # item keeps the shape wa factory status and the rows already read.
     case "$a $b" in
       *4*) why="not judged: the alone run did not run $name at ${tip:0:12} (0 rows selected, so it judged nothing)" ;;
+      *5*) why="not judged: $name passed alone at ${tip:0:12} but the fast run that measured it FAILED ($(cut -c1-120 "$work/row.why" 2>/dev/null)), so it proved nothing" ;;
       *) why="could not run $name alone at ${tip:0:12}" ;;
     esac
     item unjudged "$name" "health: $why"; stuck_on "$why (see health.log)"; continue
   fi
-  if [ "$a" != 1 ] || [ "$b" != 1 ]; then item flaky "$name" "health: red in the full run, alone $a/$b at ${tip:0:12}"; say "$name: flaky (alone $a/$b), not acted on and not blocking green"; flaky_n=$((flaky_n + 1)); continue; fi
+  if [ "$green" -gt 0 ]; then
+    item flaky "$name" "health: red in the full run, green alone $green/$ran at ${tip:0:12}"
+    say "$name: flaky (green alone $green/$ran), not acted on and not blocking green"
+    printf '%s\t%s\t%s\n' "$name" "$green" "$ran" >> "$work/confirmed"
+    flaky_n=$((flaky_n + 1)); continue
+  fi
   if [ -z "$prev" ] || grep -qxF "$name" "$work/old"; then
     item main-red "$name" "health: red alone at ${tip:0:12}, red in the previous full run"; stuck_on "main red: $name since ${prev:0:12} (red in its full run, red twice alone at ${tip:0:12})"; continue
   fi
@@ -315,6 +334,19 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" >> "$log" 2>&1
   else item revert-refused "$name" "$branch exit $lrc"; say "$name: the queue refused $branch (exit $lrc)"; refused=$((refused + 1)); fi
 done < "$work/all"
 [ -d "$tree" ] && git -C "$repo" worktree remove --force "$tree" >/dev/null 2>&1
+# THE RECORD TAKES THE CONFIRMATION, OR THE TIP IS NOT GREEN (mission health-confirm-runs-rows, 14/12). The full
+# run left main-health.json red; this run proved each red row green alone. One record, one writer: main-health.sh
+# is asked to turn the record green, and it does so only when EVERY red row of that record has a confirmation that
+# really ran (green > 0 of ran > 0), and no mass red. Measured 14/12: the log said "0 blocking green" while the
+# record stayed red, so the door said "main is red" and wa factory status said green - two answers. If the record
+# refuses, this run is not green either.
+if [ "$blocking" = 0 ] && [ "$flaky_n" -gt 0 ]; then
+  if bash "$here/scripts/main-health.sh" --out "$shared" --sha "$tip" --confirmed-alone "$work/confirmed" >> "$log" 2>&1; then
+    say "${tip:0:12}: the record took the confirmation: $flaky_n red row(s) green alone, record green"
+  else
+    stuck_on "unconfirmed: the record ($shared) did not take the alone confirmation of ${tip:0:12} (see health.log), so the tip is not green"
+  fi
+fi
 if [ "$blocking" = 0 ]; then request_green "green: $flaky_n flaky row(s) not counted"
 elif [ -n "$stuck" ]; then
   printf '%s\t%s\t%s\n' "$(date -u +%s)" "$tip" "$stuck" > "$items/health.stuck"

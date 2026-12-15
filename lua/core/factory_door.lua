@@ -599,9 +599,19 @@ function M.release(F, opts)
   end
 
   -- No release and no cut: has health judged this commit? (scripts/main-health.sh writes the one record.)
+  -- GREEN IS ONE RULE (mission health-confirm-runs-rows, 14/12, with factory-boring item 4): health_of asks
+  -- land.health_judgement, which judges green by land.health_record_green - the same rule the cut's admission
+  -- reads, so a record red in its full run is green here only with a confirmation that ran.
   local judged, record = health_of(F, sha)
   if judged == "green" then
     facts[#facts + 1] = "factory health judged " .. short(sha) .. " green at " .. tostring(record.at)
+    if type(record.confirmed_alone) == "table" and type(record.confirmed_alone.rows) == "table" then
+      local parts = {}
+      for _, row in ipairs(record.confirmed_alone.rows) do
+        parts[#parts + 1] = tostring(row.row) .. " green alone " .. tostring(row.green) .. "/" .. tostring(row.ran)
+      end
+      if #parts > 0 then facts[#facts + 1] = "red in the full run, confirmed green alone: " .. table.concat(parts, ", ") end
+    end
     -- PEERS ARE NOT PART OF THIS NODE'S RELEASE (factory-steps-1-3 item A, measured 08/12): the last three cuts each
     -- published and then exited 1 on the openclaw peer deploy, so a release that had shipped read as failed. The
     -- cut publishes, signs and proves itself here; a peer takes the release when it is updated, and its failure is
@@ -621,7 +631,7 @@ function M.release(F, opts)
     facts[#facts + 1] = "factory health judged " .. short(sha) .. " red at " .. tostring(record.at)
     for index, row in ipairs(type(record.failed) == "table" and record.failed or {}) do
       if index > 8 then break end
-      facts[#facts + 1] = "red: " .. (type(row) == "table" and tostring(row.name or json.encode(row)) or tostring(row)):sub(1, 200)
+      facts[#facts + 1] = "red: " .. (type(row) == "table" and tostring(row.row or row.name or json.encode(row)) or tostring(row)):sub(1, 200)
     end
     facts[#facts + 1] = "log: " .. tostring(record.log)
     return answer(door, "main is red", facts, "wa factory status", "a red main is not released: the health lane names what it reverted and what is left", 1)

@@ -112,7 +112,7 @@ if [ "${WA_FAST_ALONE:-0}" = 1 ]; then
   status=fail
   case " ${ALONE_GREEN:-} " in *" $n "*) status=pass ;; esac
   jq -n --arg n "$n" --arg s "$status" '{schema:1, env:{bin:"", commit:"", bin_sha256:""},
-    summary:{checks:1, passed:0, failed:0, skipped:0, ok:false, exit_code:1},
+    summary:{checks:1, passed:0, failed:0, skipped:0, ok:($s == "pass"), exit_code:(if $s == "pass" then 0 else 1 end)},
     checks:[{name:$n, section:"checks", status:$s, first_error:"env: the binary went away"}]}' > "$WA_FAST_RESULT"
   [ "$status" = pass ] && exit 0
   exit 1

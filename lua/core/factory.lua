@@ -509,6 +509,17 @@ function M.health_record_path()
   return (host.getenv("HOME") or "") .. "/Work/missions/main-health.json"
 end
 
+-- <record> -> is it green? ONE rule for every reader (mission health-confirm-runs-rows, 14/12): land.lua's
+-- M.health_record_green, which accepts a record red in its full run only when it carries an alone confirmation that
+-- ran for every red row. The door asks this, so the door, the cut and wa factory status give one answer.
+function M.health_record_green(record)
+  if type(record) ~= "table" then return false end
+  local ok, land = pcall(dofile, "lua/core/land.lua")
+  if ok and type(land) == "table" and land.health_record_green then return land.health_record_green(record) == true end
+  local counts = type(record.counts) == "table" and record.counts or {}
+  return record.verdict == "green" and record.ok ~= false and (tonumber(counts.failed or 0) or 0) == 0
+end
+
 -- The record itself, decoded, or nil. The factory's own seam: a row replaces this one function.
 function M.health_record()
   local ok, land = pcall(dofile, "lua/core/land.lua")
