@@ -209,7 +209,7 @@ if (cmd === 'grant') {
   }
   audit(home, {event: 'requested', session, branch, sha, id: queued.id, proof_seconds: proof.seconds, lines, review});
   say(`queued #${queued.id}: ${branch}@${sha.slice(0, 12)} for owner ${session} (green proof ${proof.seconds}s, ${lines} lines)${review ? ` - WAITS FOR REVIEW: ${review}` : ''}`);
-  if (review && /\(land-free 15\/12\)|only a person/.test(review)) say(`  the lane-policy guard: it lands when a PERSON approves it: node scripts/queue.mjs approve ${branch} ${sha}`);
+  if (review && /\(land-free 15\/12\)|only a person/.test(review)) say(`  the lane-policy guard: it lands when the operator or a top-level session's own self-review approves it: node scripts/queue.mjs approve ${branch} ${sha}`);
   else if (review) say(`  it lands on an independent machine review (not this session or its child): node scripts/lane-owner.mjs review --id ${queued.id} --sha ${sha} --verdict APPROVE --findings '<what was read>'`);
 } else if (cmd === 'review') {
   // WHO RECORDS IS READ, NOT TYPED (lib/lane-guard.mjs callerSession): the reviewer, or the session that started it.

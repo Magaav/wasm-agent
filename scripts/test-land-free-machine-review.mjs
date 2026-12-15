@@ -111,6 +111,6 @@ ok(/cmd === 'review'/.test(owner), 'lane-owner.mjs has the review verb');
 ok(!/a person reads a diff this size/.test(owner), 'the size gate no longer asks for a person');
 ok(/callerSession\(\)[\s\S]{0,600}reviewer = flags\.reviewer \|\| asking\.session/.test(owner), 'the recorder is read from the lineage, never typed');
 const door = fs.readFileSync(path.join(ROOT, 'lua', 'core', 'factory_door.lua'), 'utf8');
-ok(/an independent machine review lands it/.test(door) && /the lane-policy guard: a PERSON approves/.test(door), 'wa factory land says which review ends the wait');
+ok(/an independent machine review lands it/.test(door) && /the lane-policy guard: the operator or a top-level session's own self-review approves/.test(door), 'wa factory land says which review ends the wait');
 
 console.log(`land-free-machine-review: ${checks} checks ok`);

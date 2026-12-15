@@ -277,6 +277,25 @@ fn remove_fixture(root: PathBuf) {
         }
     }
 }
+/// factory-boring item 10 (14/12): `wa factory land` run from a managed operation answered "session
+/// unknown". The process of an operation a session asked for carries that session's id in
+/// WA_OPERATION_SESSION; a sessionless one carries none.
+#[cfg(unix)]
+#[test]
+fn an_operation_exports_the_session_that_asked_for_it() {
+    let (m, root) = fixture();
+    fs::create_dir_all(&root).unwrap();
+    let mut asked = shell("printf '%s' \"${WA_OPERATION_SESSION-unset}\"");
+    asked.session = "sess-item-10".into();
+    let id = m.start(asked).unwrap();
+    let s = settled(&m, &id);
+    assert_eq!(s["stdout"], "sess-item-10", "{s}");
+    let id = m.start(shell("printf '%s' \"${WA_OPERATION_SESSION-unset}\"")).unwrap();
+    let s = settled(&m, &id);
+    assert_eq!(s["stdout"], "unset", "a sessionless operation carries no session id: {s}");
+    drop(m);
+    remove_fixture(root);
+}
 /// 18/11 round 2, finding 6: a settled operation is retired at the next admission, so a long-lived
 /// node's registry tracks work and not its history.
 #[test]

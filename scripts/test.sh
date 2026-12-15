@@ -199,6 +199,7 @@ run_proof_fixture waveCorners 24 node scripts/test-wave-activity-corners.mjs
 run_proof_fixture waveDerived 55 node scripts/test-wave-derived-state.mjs
 gate_run node scripts/test-wave-withdrawal.mjs
 gate_run node scripts/test-rows-clear-git-env.mjs
+gate_run node scripts/test-lane-guard-session.mjs  # a worker cannot name its parent's session through WA_OPERATION_SESSION
 # AN INSTALLER DOES NOT INHERIT A GIT REPOSITORY (installer-refuses-a-target, item 7): deploy.sh, upgrade.sh and the
 # bootstraps must clear GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE before their first git call, because a git hook hands
 # them to every child and the installer would then resolve somebody else's repository as its ROOT.
