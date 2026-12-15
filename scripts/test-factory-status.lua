@@ -81,30 +81,31 @@ check(factory.render(report):find('flaky esc-stops-pty x2', 1, true), 'and the s
 check(factory.render(report):find('health   never run', 1, true), 'no health log says how to start one')
 report.health = '2026-11-30T14:00:00Z factory-health: x: reverted abc123 (factory/revert-abc123 landed)'
 check(factory.render(report):find('health   x: reverted abc123', 1, true), 'the last health line is on the screen')
--- THE LAST GREEN (Fable 30/11): sha, landings behind, verdict age, and where the verdict's time went.
+-- THE VERDICT IS THE RECORD'S (factory-boring item 4): sha, its judgement, landings behind, age, and where the
+-- verdict's time went - read from main-health.json (factory.health_record), never from health.log's words.
 do
-  local log = table.concat({
-    '2026-11-30T20:00:00Z factory-health: measuring aaaaaaaaaaaa (previous 999999999999)',
-    '2026-11-30T20:30:00Z factory-health: aaaaaaaaaaaa green: artifact requested for the release lane',
-    '2026-11-30T21:00:00Z factory-health: bbbbbbbbbbbb green: 1 flaky row(s) not counted: artifact requested',
-    '2026-11-30T21:10:00Z factory-health: measuring cccccccccccc (previous bbbbbbbbbbbb)' }, '\n')
-  local g = factory.last_green(log)
-  check(g and g.sha == 'bbbbbbbbbbbb', 'the newest green verdict is the last green: ' .. tostring(g and g.sha))
-  check(g and g.at == 1796072400, 'its time is read as UTC: ' .. tostring(g and g.at))
-  check(factory.last_green('2026-11-30T21:10:00Z factory-health: measuring cccccccccccc') == nil, 'no green verdict, no last green')
-  local saved_read, saved_run = factory.read, factory.run
+  local B = ('b'):rep(40)
+  local saved_read, saved_run, saved_record = factory.read, factory.run, factory.health_record
   factory.read = function(p)
-    if p:find('health.log', 1, true) then return log end
+    if p:find('health.log', 1, true) then return '2026-11-30T21:00:00Z factory-health: ' .. B:sub(1, 12) .. ' green: 1 flaky row(s) not counted' end
     if p:find('health.phases', 1, true) then return '1796072400\tbbbbbbbbbbbb\twaited 0s, suite 600s, confirm 60s (1 alone run(s)), bisect 0s\n' end
   end
   local asked
   factory.run = function(c) asked = c; return { code = 0, stdout = '3\n' } end
-  local hg = factory.health_green('/repo', 1796072400 + 1800)
-  check(hg and hg.behind == 3 and asked:find('rev-list --count --first-parent bbbbbbbbbbbb..origin/main', 1, true), 'landings behind are counted on main: ' .. tostring(asked))
-  report.green = hg
+  factory.health_record = function() return { sha = B, verdict = 'green', ok = true, at = '2026-11-30T21:00:00Z' } end
+  local v = factory.health_verdict('/repo', 1796072400 + 1800)
+  check(v and v.state == 'green' and v.behind == 3 and asked:find('rev-list --count --first-parent ' .. B .. '..origin/main', 1, true), 'landings behind are counted on main: ' .. tostring(asked))
+  report.verdict = v
   local screen = factory.render(report)
-  check(screen:find('last green bbbbbbbbbbbb, 3 landing(s) behind, verdict 30 min ago; waited 0s, suite 600s, confirm 60s', 1, true), 'the status line says it:\n' .. screen)
-  report.green = nil; factory.read, factory.run = saved_read, saved_run
+  check(screen:find('verdict bbbbbbbbbbbb green, 3 landing(s) behind, 30 min ago; waited 0s, suite 600s, confirm 60s', 1, true), 'the status line says it:\n' .. screen)
+  -- 14/12: health.log said green, the record said red - the screen says what the record says.
+  factory.health_record = function() return { sha = B, verdict = 'red', ok = false, at = '2026-11-30T21:00:00Z', failed = { { row = 'x' } } } end
+  report.verdict = factory.health_verdict('/repo', 1796072400 + 1800)
+  screen = factory.render(report)
+  check(screen:find('verdict bbbbbbbbbbbb RED', 1, true) and not screen:find('last green', 1, true), 'a red record is red on the screen, whatever health.log says:\n' .. screen)
+  factory.health_record = function() return nil end
+  check(factory.health_verdict('/repo', NOW) == nil, 'no record, no verdict line')
+  report.verdict = nil; factory.read, factory.run, factory.health_record = saved_read, saved_run, saved_record
 end
 -- STUCK (30/11): health said so itself, or the tip sat without a verdict while nothing measured it.
 do
@@ -113,7 +114,9 @@ do
     return (NOW - 600) .. '\t' .. ('a'):rep(40) .. '\tREFUSED(no_result): the fast path wrote no result file (exit 143)\n' end end
   local s = factory.health_stuck('/repo', NOW)
   check(s and s:find('no verdict for aaaaaaaaaaaa', 1, true) and s:find('(exit 143)', 1, true), 'health.stuck is read with its cause: ' .. tostring(s))
-  factory.read = function(p) if p:find('health.json', 1, true) then return '{"sha":"bbbb"}' end end
+  local saved_record = factory.health_record
+  factory.read = function() return nil end
+  factory.health_record = function() return { sha = 'bbbb' } end
   local age = 3600
   factory.run = function(c) if c:find('log -1', 1, true) then return { code = 0, stdout = ('c'):rep(40) .. ' ' .. (NOW - age) .. '\n' } end return { code = 1 } end
   s = factory.health_stuck('/repo', NOW)
@@ -126,18 +129,18 @@ do
   age = 3600
   local record = factory.health_record_path()
   check(record:sub(-17) == '/main-health.json' and not record:find('wa-factory', 1, true), 'the record is the one health writes: ' .. record)
+  factory.health_record = function() return { sha = ('c'):rep(40), verdict = 'green' } end
   factory.read = function(p)
-    if p == record then return '{"sha": "' .. ('c'):rep(40) .. '", "verdict": "green"}' end
     if p:find('wa-factory/health.json', 1, true) then return '{"sha":"bbbb"}' end
   end
   check(factory.health_stuck('/repo', NOW) == nil, 'a tip the record judged is not STUCK, whatever a stale file in the git dir says')
+  factory.health_record = function() return { sha = 'bbbb' } end
   factory.read = function(p)
-    if p == record then return '{"sha": "bbbb"}' end
     if p:find('wa-factory/health.json', 1, true) then return '{"sha":"' .. ('c'):rep(40) .. '"}' end
   end
   s = factory.health_stuck('/repo', NOW)
   check(s and s:find('no verdict for cccccccccccc', 1, true), 'and a stale git-dir file never hides a tip the record has not judged: ' .. tostring(s))
-  factory.read, factory.run = read, run
+  factory.read, factory.run, factory.health_record = read, run, saved_record
   local before = report.health
   report.stuck = 'no verdict for cccccccccccc, landed 1 h ago, and no health run is alive (wa factory health)'
   check(factory.render(report):find('health   STUCK: no verdict for cccccccccccc', 1, true), 'STUCK leads the health line:\n' .. factory.render(report))

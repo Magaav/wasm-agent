@@ -268,10 +268,60 @@ pub(crate) fn holders_from(health: &Value) -> Vec<Holder> {
     // `operation_overdue` alone; this reader pushed no holder for it, so `status` said "busy" and named
     // nobody, and a request past its bound failed against a report it could not read. Named here, as the thing
     // it is: work the node reports without a session.
-    if health.get("operation_overdue").and_then(Value::as_bool) == Some(true) {
+    // EVERY UNSETTLED OPERATION IS NAMED (factory-boring item 19, 13/12). `activity_of` calls the node busy on any
+    // unsettled entry of `operations`, and this reader named none of them, so a deploy held behind an operation
+    // said "busy ... names no holder" - measured: the operation was the requesting session following its own
+    // deploy. Each entry is a holder: the session that owns it, and the operation id with its state.
+    let mut named_operation = false;
+    if let Some(operations) = health.get("operations").and_then(Value::as_array) {
+        for entry in operations {
+            if entry.get("settled").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let id = field_str(entry, "operation_id");
+            let state = field_str(entry, "state");
+            let label = format!("operation {} ({})", if id.is_empty() { "with no id" } else { id.as_str() },
+                if state.is_empty() { "no state" } else { state.as_str() });
+            holders.push(Holder::new(field_str(entry, "session"), label, field_u64(entry, "elapsed_ms")));
+            named_operation = true;
+        }
+    }
+    if health.get("operation_overdue").and_then(Value::as_bool) == Some(true) && !named_operation {
         holders.push(Holder::new("", "an operation is overdue", 0));
     }
     holders
+}
+
+/// The holders in one line, for the hold reason: who and what, never for how long (the reason is recorded on every
+/// tick, and a duration would make every tick a new reason).
+pub(crate) fn named(holders: &[Holder]) -> String {
+    let names: Vec<String> = holders.iter().take(6).map(|holder| {
+        if holder.session.is_empty() { holder.label.clone() } else { format!("session {} {}", short(&holder.session), holder.label) }
+    }).collect();
+    let more = holders.len().saturating_sub(names.len());
+    if names.is_empty() { return "no holder named".to_string(); }
+    if more > 0 { format!("{} and {more} more", names.join(", ")) } else { names.join(", ") }
+}
+
+/// `/health` as the request that asked for this deploy sees it: the unsettled operations of the REQUESTING session
+/// are not counted (factory-boring item 19). Measured 13/12: `wa factory deploy` ran in a managed operation of the
+/// session that asked for the install and followed it, so the install waited on the operation that was waiting for
+/// the install. That session asked for the node to be replaced; its own operations end with it by its own choice.
+/// Returns the body and the operations it discounted (by id), so the hold line can say so.
+pub(crate) fn without_requester(health: &Value, requester: &str) -> (Value, Vec<String>) {
+    let mut body = health.clone();
+    let mut discounted = Vec::new();
+    if requester.is_empty() {
+        return (body, discounted);
+    }
+    if let Some(operations) = body.get_mut("operations").and_then(Value::as_array_mut) {
+        operations.retain(|entry| {
+            let mine = entry.get("session").and_then(Value::as_str) == Some(requester);
+            if mine { discounted.push(field_str(entry, "operation_id")); }
+            !mine
+        });
+    }
+    (body, discounted)
 }
 
 /// The session id as an operator reads and types it: eight characters, the way `wa sessions` and every refusal

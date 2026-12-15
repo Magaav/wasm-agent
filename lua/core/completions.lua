@@ -307,6 +307,51 @@ local function give_back(row, api, result, user)
   end
 end
 
+-- A PAUSED CHILD THAT NOTHING WATCHES IS GIVEN BACK OR NAMED LOST AFTER A RESTART (factory-boring item 20, 13/12).
+--
+-- MEASURED 14/12 on avell: two child sessions of 6ac85601 (f785f3b9, 71560bc3) had sat in `sessions.state='paused'`
+-- since 13/12 12:55-12:59Z, across `wa serve` restarts. `give_back` above only reaches a child through a
+-- `child_completions` row in `watching`, and a paused child with no such row (never watched, or its row already
+-- settled) was owed a resume nobody would ever ask for. This pass runs once per boot, after the deploy hold is clear:
+-- every paused child with no watching row is handed back to the runtime under its parent's session, and one the
+-- runtime refuses is settled `lost` with "resume lost" and its reason - by name, on the row and in the log.
+local swept_boot=nil
+function M.sweep_paused(api,boot)
+  if swept_boot==boot then return 0 end
+  swept_boot=boot
+  local rows=query("SELECT s.id AS session_id,s.child_id,s.user_id,s.parent_session_id FROM sessions s "..
+    "WHERE s.kind='child' AND s.state='paused' AND NOT EXISTS (SELECT 1 FROM child_completions c "..
+    "WHERE c.target_id=s.child_id AND c.state='watching') ORDER BY s.rowid LIMIT 64")
+  local handled=0
+  for _,row in ipairs(rows) do
+    local user=users.find(row.user_id)
+    local why
+    if not user then
+      why='its owner '..tostring(row.user_id)..' is not a user of this node'
+    elseif tostring(row.parent_session_id or '')=='' then
+      why='it names no parent session to resume it under'
+    else
+      local called,resumed=pcall(api.control,{action='resume',id=row.child_id},
+        {user_id=row.user_id,role=user.role,session_id=row.parent_session_id})
+      if called and type(resumed)=='table' and resumed.resumed then
+        pcall(host.log,'paused child resumed after restart: child '..tostring(row.child_id)..' (session '..
+          tostring(row.session_id)..', parent '..tostring(row.parent_session_id)..')')
+      else
+        why='the runtime did not give it back: '..tostring(called and type(resumed)=='table' and (resumed.error or json.encode(resumed)) or resumed):sub(1,200)
+      end
+    end
+    if why then
+      local text='resume lost after a restart: child '..tostring(row.child_id)..' (session '..tostring(row.session_id)..
+        ', parent '..tostring(row.parent_session_id)..'): '..why
+      local settled,problem=pcall(function() return subagent().settle(row.session_id,'lost',nil,text) end)
+      if not settled or problem~=true then text=text..' (the row could not be settled: '..tostring(problem)..')' end
+      pcall(host.log,text)
+    end
+    handled=handled+1
+  end
+  return handled
+end
+
 -- One watched row, from its child's status to a decision about that child. The packet is written
 -- first and the wake is claimed from it, so both the skip and the delivery carry the same evidence.
 local function settle(row,api,boot)
@@ -418,6 +463,10 @@ function M.tick(api)
       capability.reap_expired()
     end)
     if not ok then pcall(host.log,'completion outbox: child session rows: '..tostring(why)) end
+  end
+  do
+    local swept,why=pcall(M.sweep_paused,api,boot)
+    if not swept then pcall(host.log,'completion outbox: paused-child sweep: '..tostring(why)) end
   end
   -- An accepted/dispatching wake from another boot is ambiguous, never replayed.
   exec("UPDATE child_completions SET state='unknown',detail='interrupted wake; inspect parent transcript before continuing' WHERE state IN ('dispatching','accepted','running') AND boot<>?",{boot})

@@ -5,6 +5,7 @@
 #   scripts/mission.sh start  <name>                 # ONE fresh session, detached; never a resume
 #   scripts/mission.sh status [name]                 # every mission, or one: the node's run, counts
 #   scripts/mission.sh report <name>                 # status + the evidence a handover needs
+#   scripts/mission.sh queue  [QUEUE.md]             # every "done" row's commits/branch must be on origin/main
 #   scripts/mission.sh verify <name> <cmd...>        # run <cmd> in the worktree, record its rc
 #   scripts/mission.sh prove  <name>                 # THE WORKER IS THE PROVER: merge origin/main into the mission's
 #                                                    # branch, run its ship check in its own tree at low priority,
@@ -79,7 +80,7 @@ refuse() { # <state> <reason> <command that clears it by hand>
   printf 'mission: clear it by hand: %s\n' "$3" >&2
   exit 1
 }
-usage() { sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 m_dir() { printf '%s/%s' "$MISSIONS" "$1"; }
 
@@ -1694,7 +1695,96 @@ cmd_status() {
     one_status "$(basename "$d")"
   done
   [ "$n" -eq 0 ] && say "no missions under $MISSIONS"
+  # A queue row that reads "done" is judged here too, so the overview never says done for what is not on main.
+  if [ -r "$REPO/docs/missions/QUEUE.md" ]; then
+    say ''
+    queue_check "$REPO/docs/missions/QUEUE.md" | grep -v '^queue ok '
+  fi
   return 0
+}
+
+# ---------------------------------------------------------------- queue
+# "DONE" MEANS ON MAIN (ARCHITECTURE.md law 21; docs/missions/factory-boring.md item 1). Measured 13/12:
+# docs/missions/QUEUE.md said change/vault-one (5cd9a710) was "done" for 25 days and none of its commits was on
+# main - every reader planned on a vault that did not exist. So a queue row whose state STARTS with "done" or
+# "landed" (markdown emphasis ignored; "CLOSED ... read 'done'" is not a done row) is read against the ref:
+#   * the commits it names (7-40 hex with a digit, in the mission or state cell) must all be ancestors of it;
+#   * a row naming no commit is judged by its branch (change/<x> in the mission cell): an ancestor of the ref,
+#     or a merge subject on it ("merge(<branch>)" - the land door's - or git's "Merge branch '<branch>'");
+#   * a row naming neither cannot be proven and is refused too.
+# The ref is origin/main unless MISSION_QUEUE_REF names another. Output: one line per done row,
+# "queue ok ..." or "queue REFUSED ..."; rc 1 when any row is refused, 2 when the file or ref cannot be read.
+queue_row_landed() { # <git dir> <ref> <shas> <branch> -> rc 0 and the evidence, or rc 1 and the reason
+  local g=$1 ref=$2 shas=$3 branch=$4 s full bad=''
+  if [ -n "$shas" ]; then
+    for s in $shas; do
+      full=$(git -C "$g" rev-parse --verify -q "$s^{commit}" 2>/dev/null) || { bad="$bad $s(unknown here)"; continue; }
+      git -C "$g" merge-base --is-ancestor "$full" "$ref" 2>/dev/null || bad="$bad $s(not on $ref)"
+    done
+    [ -z "$bad" ] && { printf 'commit(s)%s on %s' "$(printf ' %s' $shas)" "$ref"; return 0; }
+    printf 'commit(s)%s' "$bad"; return 1
+  fi
+  if [ -n "$branch" ]; then
+    local b
+    for b in "refs/remotes/origin/$branch" "refs/heads/$branch"; do
+      if git -C "$g" rev-parse --verify -q "$b" >/dev/null 2>&1 && git -C "$g" merge-base --is-ancestor "$b" "$ref" 2>/dev/null; then
+        printf 'branch %s is an ancestor of %s' "$branch" "$ref"; return 0
+      fi
+    done
+    s=$( { git -C "$g" log --format='%h %s' -F --grep="merge($branch)" "$ref" 2>/dev/null
+           git -C "$g" log --format='%h %s' -F --grep="Merge branch '$branch'" "$ref" 2>/dev/null; } | head -1)
+    [ -n "$s" ] && { printf 'branch %s merged on %s: %s' "$branch" "$ref" "${s%% *}"; return 0; }
+    printf 'branch %s is not on %s (no ancestor, no merge subject)' "$branch" "$ref"; return 1
+  fi
+  printf 'it names no commit and no change/<branch>, so nothing can show it on %s' "$ref"; return 1
+}
+
+queue_check() { # <queue file> -> the verdict lines; rc 0 all done rows landed, 1 a row refused, 2 unreadable
+  local file=$1 ref=${MISSION_QUEUE_REF:-origin/main} g
+  [ -r "$file" ] || { say "queue: cannot read $file"; return 2; }
+  g=$(cd "$(dirname "$file")" && pwd -P)
+  git -C "$g" rev-parse --verify -q "$ref^{commit}" >/dev/null 2>&1 \
+    || { say "queue: cannot read $ref in $g (set MISSION_QUEUE_REF, or git fetch)"; return 2; }
+  local rows rc=0 n=0 refused=0 num mission state shas branch why
+  # awk splits the tables: the header names the mission and state columns, a row's cells are read by them.
+  rows=$(awk -F'|' '
+    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    /^[ \t]*\|/ {
+      if ($0 ~ /^[ \t]*\|[ \t:|-]+$/) next
+      found = 0
+      for (i = 2; i < NF; i++) { c = tolower(trim($i)); if (c == "mission") { mc = i; found = 1 } if (c == "state") sc = i }
+      if (found) { have = (sc > 0); next }
+      if (!have) next
+      st = trim($sc); gsub(/\*/, "", st); st = tolower(trim(st))
+      if (st !~ /^(done|landed)([^a-z]|$)/) next
+      m = trim($mc); num = trim($2)
+      shas = ""; t = m " " trim($sc)
+      while (match(t, /(^|[^0-9a-zA-Z])[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]+/)) {
+        w = substr(t, RSTART, RLENGTH); sub(/^[^0-9a-f]/, "", w); rest = substr(t, RSTART + RLENGTH, 1)
+        if (rest !~ /[g-zG-Z0-9a-f_]/ && w ~ /[0-9]/ && w ~ /[a-f]/ && length(w) <= 40) shas = shas " " w
+        t = substr(t, RSTART + RLENGTH)
+      }
+      br = ""; if (match(m, /change\/[A-Za-z0-9._-]+/)) br = substr(m, RSTART, RLENGTH)
+      print num "\037" m "\037" trim(shas) "\037" br
+    }' "$file")
+  while IFS=$'\037' read -r num mission shas branch; do
+    [ -n "$mission" ] || continue
+    n=$((n + 1))
+    if why=$(queue_row_landed "$g" "$ref" "$shas" "$branch"); then
+      say "queue ok      #$num $mission: $why"
+    else
+      refused=$((refused + 1)); rc=1
+      say "queue REFUSED #$num $mission: reads done, but $why - land it, or re-mark the row (waiting/closed) in $file"
+    fi
+  done <<EOF
+$rows
+EOF
+  say "queue: $n done row(s), $refused refused (against $ref)"
+  return $rc
+}
+
+cmd_queue() { # [queue file]
+  queue_check "${1:-$REPO/docs/missions/QUEUE.md}"
 }
 
 # ---------------------------------------------------------------- report
@@ -1988,6 +2078,7 @@ case ${1-} in
   clean) shift; cmd_clean "$@" ;;
   landed) shift; cmd_landed "$@" ;;
   amend) shift; cmd_amend "$@" ;;
+  queue) shift; cmd_queue "$@" ;;
   ''|-h|--help|help) usage ;;
   *) usage >&2; die "unknown command: $1" ;;
 esac

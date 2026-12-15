@@ -251,6 +251,18 @@ fn serving_cmdline() -> String {
 pub fn scrub_env(command: &mut std::process::Command) { scrub_inherited_env(command) }
 
 #[allow(dead_code)]
+/// The variable a session's operation carries its session id in (factory-boring item 10). Read by
+/// `scripts/lib/lane-guard.mjs` callerSession and `lua/core/factory_door.lua`; not a lane marker
+/// (`LANE_MARKERS`): it says which session asked, not that the caller was spawned.
+pub const OPERATION_SESSION_ENV: &str = "WA_OPERATION_SESSION";
+
+/// The session id an operation's process carries, or None for a sessionless one (then the name is
+/// removed, so no process inherits a stale id from the node that started it).
+pub(crate) fn operation_session_env(spec: &Spec) -> Option<&str> {
+    let session = spec.session.trim();
+    if session.is_empty() || session.contains('\0') { None } else { Some(session) }
+}
+
 pub(crate) fn scrub_inherited_env(command: &mut std::process::Command) {
     for (name, _) in std::env::vars_os() {
         let name = name.to_string_lossy().to_string();

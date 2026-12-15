@@ -11,7 +11,6 @@ scripts/test-child-compaction.lua  # lua error: [string "scripts/test-child-comp
 scripts/test-cli-input.lua  # cli input: 2 failed of 16 checks
 scripts/test-cli-terminal.lua  # lua error: [string "scripts/test-cli-terminal.lua"]:7: probe needs a real raw terminal
 scripts/test-codemode-native.lua  # lua error: [string "scripts/test-codemode-native.lua"]:24: opt-in adds one tool, direct tools retained
-scripts/test-codemode-unprepared.lua  # lua error: [string "scripts/test-codemode-unprepared.lua"]:4: default build honestly repor
 scripts/test-context-budget.lua  # lua error: [string "scripts/test-context-budget.lua"]:13: the test must run with WASM_AGEN
 scripts/test-embedded-runtime.lua  # lua error: [string "scripts/test-embedded-runtime.lua"]:1: assertion failed!
 # The two envelope rows below are STALE, by measurement rather than by a flake (22/11): they pin the
@@ -71,7 +70,6 @@ scripts/test-wave-truncated-registry.lua  # lua error: [string "scripts/test-wav
 scripts/test-web-http-native.lua  # lua error: [string "scripts/test-web-http-native.lua"]:3: native recoverable human handoff
 scripts/test-worker-integrate.lua  # lua error: [string "scripts/test-worker-integrate.lua"]:4: assertion failed!
 scripts/test-workspace-cwd.lua  # lua error: [string "scripts/test-workspace-cwd.lua"]:6: assertion failed!
-scripts/test-workspace-release.lua  # lua error: /t/lua/core/memory.lua:534: no such table: sessions
 scripts/test-workspace-root-recovery.lua  # lua error: [string "scripts/test-workspace-root-recovery.lua"]:9: assertion failed!
 # test-update-treeless.lua (fleet-update, 21/11): needs a cwd outside any git tree and WA_INSTALL_DIR, which
 # scripts/test.sh gives it (gate_run row "update treeless ok"); alone in the fast path it reads the land tree as

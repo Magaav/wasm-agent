@@ -141,6 +141,42 @@ if gcc -O2 -w -o "$work/nullpath" "$work/nullpath.c" 2>>"$work/build.log" \
   echo "ok   tracer: a NULL path passes through"
 else failed=$((failed + 1)); echo "FAIL tracer: a NULL path crashes the traced program"; fi
 
+# A COPY IS ITS ORIGINAL (15/12): fast.sh stages the tree's Lua into a per-run scratch copy and `wa` reads it
+# there. Read through --alias, the record names the tracked files: a fresh copy at a new path is the same input, an
+# edit to the original is a miss, a file only the copy has is none, and a `wa` that read the copy read the tree's
+# Lua - so the embedded binary's digest is not its input (one Lua edit was "bin changed" for every row).
+A="$base/alias-tree"; mkdir -p "$A/lua/core"; echo 'return 1' > "$A/lua/core/x.lua"; cd "$A" || exit 1
+stage() { local d; d=$(mktemp -d "$base/wa-fast-lua-XXXXXX"); mkdir -p "$d/lua-core/lua/core"; cp "$A/lua/core/x.lua" "$d/lua-core/lua/core/"; echo "commit $RANDOM" > "$d/lua-core/manifest.txt"; printf '%s' "$d/lua-core"; }
+mkdir -p "$base/bin"; printf '#!/bin/sh
+cat "$1/lua/core/x.lua" "$1/manifest.txt" >/dev/null
+' > "$base/bin/wa"; chmod +x "$base/bin/wa"
+c1=$(stage)
+expect MISS "alias: a row that reads the staged copy runs"            "$A" lrow --alias "$c1=$A" --embedded embedded=e1 -- "$base/bin/wa" "$c1"
+c2=$(stage)
+expect HIT  "alias: a fresh copy at another path, same bytes: a hit"  "$A" lrow --alias "$c2=$A" --embedded embedded=e1 -- "$base/bin/wa" "$c2"
+c3=$(stage)
+expect HIT  "alias: a wa that read the copy read the tree's Lua, so a new embedded digest is no miss" "$A" lrow --alias "$c3=$A" --embedded embedded=e2 -- "$base/bin/wa" "$c3"
+echo 'return 2' > "$A/lua/core/x.lua"; c4=$(stage)
+expect MISS "alias: the original the copy came from changed"          "$A" lrow --alias "$c4=$A" --embedded embedded=e2 -- "$base/bin/wa" "$c4"
+checks=$((checks + 1))
+if grep -rqs "wa-fast-lua-\|manifest.txt" "$WA_LEDGER_STORE/rows"; then failed=$((failed + 1)); echo "FAIL alias: the record names the copy or a file only the copy has"
+else echo "ok   alias: the record names no copy path and no copy-only file"; fi
+cd "$base" || exit 1
+
+# A WORKTREE'S .git IS A POINTER (15/12): the same row in a second worktree of the same commit is a hit; its own
+# HEAD, read through the pointer, is still an input - a worktree on another branch misses.
+R0="$base/wt-repo"; mkdir -p "$R0"; cd "$R0" || exit 1
+git init -q -b main . && git config user.email t@t && git config user.name t && echo hi > f.txt && git add f.txt && git commit -qm one
+git worktree add -q -b wt1 "$base/wt1" && git worktree add -q -b wt2 "$base/wt2" && git worktree add -q -b wt3 "$base/wt3"
+wrow='cat .git f.txt >/dev/null; d=$(sed -n "s/^gitdir: //p" .git); cat "$d/HEAD" >/dev/null'
+cd "$base/wt1"
+expect MISS "worktree: a row that reads .git and its HEAD runs"              "$base/wt1" wtrow -- bash -c "$wrow"
+cd "$base/wt3"; git symbolic-ref HEAD refs/heads/wt1
+expect HIT  "worktree: another worktree, same HEAD and files: a hit"         "$base/wt3" wtrow -- bash -c "$wrow"
+cd "$base/wt2"
+expect MISS "worktree: another worktree's HEAD names another branch: it runs" "$base/wt2" wtrow -- bash -c "$wrow"
+cd "$base" || exit 1
+
 # ON BY DEFAULT (06/12): a stored verdict is a pass already measured on exactly these inputs, so the ledger is
 # what the runner does and WA_LEDGER=0 is the way out. A default nobody asserts drifts back into a flag.
 checks=$((checks + 1))

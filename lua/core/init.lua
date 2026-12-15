@@ -304,7 +304,9 @@ if command == "update" or command == "--update" then
     -- until the last line, and the "from" printed nowhere at all. Reads only (installed.txt, objects on disk, and
     -- the ls-remote the fast path above already made); the words are update_screen's, the same /update says.
     ui:line(redact.text(screen.from_to(updater.from_to({ quick = quick, from = from }))))
-    report = updater.run({ reason = "requested with `wa update`", quick = quick })
+    -- ONE LINE PER PHASE, AS IT STARTS (factory-boring item 18): the backup store by store, the ask, the request id.
+    report = updater.run({ reason = "requested with `wa update`", quick = quick,
+      progress = function(line) ui:line(redact.text(line)) end })
     if report.request then
       pcall(dofile("lua/core/update_result.lua").record, { request = report.request, started_at = command_started,
         session_id = "", from_commit = from and from.from_commit, from_version = from and from.from_version, surface = "wa update" })
@@ -346,6 +348,11 @@ if command == "update" or command == "--update" then
     return
   end
   if detach and not follow_only then
+    -- NOTHING QUEUED IS NOT A SUCCESS (item 18): --detach exits 0 only when a request was written.
+    if not report.request or tostring(report.request) == "" then
+      ui:finish(screen.not_updated("nothing was queued: the sentinel named no request"))
+      os.exit(1)
+    end
     ui:finish(redact.text(follow.DETACHED), follow.request_log({ request = report.request }) or p.deploy_out)
     return
   end
@@ -614,7 +621,9 @@ elseif command == "nodes" then
     print(json.encode(nodes.probe(args[3])))
   else
     local nodes = dofile("lua/core/nodes.lua")
-    print(json.encode({ node_id = (nodes.identity() or {}).node_id, nodes = nodes.list() }))
+    local list = nodes.list()
+    -- relay: only when a peer is missing, the relay's last detach and why (nodes.relay_note).
+    print(json.encode({ node_id = (nodes.identity() or {}).node_id, nodes = list, relay = nodes.relay_note(list) }))
   end
 elseif command == "stt" then
   -- The speech queue's node role, changed while the node runs (docs/WHATSAPP-TRANSCRIPTION.md,

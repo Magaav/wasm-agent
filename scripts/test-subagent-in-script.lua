@@ -90,6 +90,12 @@ do
  local said=printed(r)
  check(said:find('codemode_after_last: write was not run',1,true)~=nil,'(d) the write is refused by name: '..said)
  check(said:find('subagent started a child earlier in this script',1,true)~=nil,'(d) and says why: '..said)
+ -- factory-boring item 28: the refusal says the reorder that works, and the rule is written where code mode is
+ -- introduced (docs/CODEMODE.md), not only learned from this refusal.
+ check(said:find('put it before the start',1,true)~=nil,'(d) and names the order that works: '..said)
+ local doc=host.read_file('docs/CODEMODE.md') or ''
+ check(doc:find('codemode_after_last',1,true)~=nil and doc:find("A child start is the script's last effect",1,true)~=nil,
+  '(d) and docs/CODEMODE.md states the rule under the heading the refusal names')
  local f=io.open(target,'r');if f then f:close() end
  check(f==nil,'(d) and nothing was written')
  local write_attempt

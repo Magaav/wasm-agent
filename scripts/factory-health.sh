@@ -189,6 +189,16 @@ rm -f "$items/health.stuck"
 #                             green at the previous tip: the landing that broke it is bisected and reverted;
 #   could not be run alone -> STUCK too: a verdict nobody could reach is never green, and never red.
 # GREEN = no red row left that is not flaky: then this tip is recorded as one a release may be cut from (wa factory release --commit).
+# THE FINAL VERDICT IS WRITTEN WHERE IT IS SAID (factory-boring item 5, measured 14/12: this log said 0557bf149
+# green - its one red row flaky - while main-health.json kept the suite's red, and every reader of the record
+# refused a commit health had passed). One step: the record's writer (scripts/main-health.sh --judged) amends the
+# record of this tip, then the line is logged. A record the writer refuses is said in the log, by its refusal.
+judged() { # green|red line
+  local said
+  said=$(bash "$here/scripts/main-health.sh" --out "$shared" --sha "$tip" --judged "$2" --verdict "$1" --blocking "${blocking:-0}" 2>&1) \
+    || say "the record did not take this verdict: $said"
+  say "$2"
+}
 request_green() { # why
   [ -f "$here/scripts/factory-artifact.sh" ] || return 0
   phases
@@ -203,7 +213,7 @@ if [ ! -s "$work/all" ]; then
   else say "${tip:0:12}: no row turned red since ${prev:0:12}"; fi
   # ONE VERDICT FORMAT (Fable 01/12 22:35Z): a fully clean tip ends in the same "judged:" line as every other tip, so
   # the release lane's reader (lua/core/land.lua M.health_verdict) never has to know which path wrote it.
-  say "${tip:0:12} judged: 0 reverted, 0 not reverted, 0 flaky, 0 blocking green"
+  judged green "${tip:0:12} judged: 0 reverted, 0 not reverted, 0 flaky, 0 blocking green"
   exit 0
 fi
 # Rows already red in the previous tip's full run (empty when there is none).
@@ -343,5 +353,5 @@ elif [ -n "$stuck" ]; then
   item stuck health "${tip:0:12}" "$stuck"
 fi
 [ "$blocking" = 0 ] || phases
-say "${tip:0:12} judged: $reverted reverted, $refused not reverted, $flaky_n flaky, $blocking blocking green"
+judged "$([ "$blocking" = 0 ] && echo green || echo red)" "${tip:0:12} judged: $reverted reverted, $refused not reverted, $flaky_n flaky, $blocking blocking green"
 [ "$refused" = 0 ]

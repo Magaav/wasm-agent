@@ -58,7 +58,6 @@ local function world(rules, files)
     data_dir = function() return "/data" end,
     read = function(path) return files[path] end,
     list = function(dir) return files["ls:" .. dir] or {} end,
-    health_record_path = function() return "/health.json" end,
     -- THE VERDICT IS THE RECORD'S (lua/core/health_record.lua): the factory's seam, replaced here by the fixture's
     -- /health.json, so the door never reads a file of its own.
     health_record = function()
@@ -84,6 +83,9 @@ local function did(ran, needle)
   return nil
 end
 
+-- No session is exported unless a case says so: the rows never read the environment they run in (item 10).
+door.exported_session = function() return nil end
+
 -- What is installed, as the deploy door reads it (lua/core/update.lua's record): a seam here.
 local INSTALLED = ("c"):rep(40)
 door.installed = function()
@@ -108,6 +110,9 @@ local function shaped(a, label)
       label .. ": no line gives an order about turns or sends the reader to an operator - " .. line)
   end
   check(nexts == 1, label .. ": exactly one next: line")
+  -- A HINT QUOTES THE LEDGER (factory-boring item 8): never a range from a day, like "450-700 s (07/12)".
+  check(not tostring(a.note or ""):find("%d+%-%d+ m?i?n?s?") and not tostring(a.note or ""):find("%(%d%d/%d%d%)"),
+    label .. ": the note quotes no dated literal duration - " .. tostring(a.note))
   check(type(a.code) == "number", label .. ": it carries an exit code")
 end
 
@@ -141,10 +146,39 @@ do
   check(a.state == "waits for review" and a.next == "wa factory land change/x --approve", "a reviewed path waits, and the next command is the approval")
   check(has(table.concat(a.facts, "\n"), "scripts/upgrade.sh"), "with why it waits")
   check(not did(ran, "approve"), "and nothing is approved that was not asked for")
+  check(not has(table.concat(a.facts, "\n"), "tip = "), "a tip that is not a clean merge of main says nothing about one")
+  -- THE TIP IS THE REVIEWED COMMIT + A MERGE OF MAIN (factory-boring item 9, 14/12): the prompt says so.
+  local P1, P2 = ("1"):rep(40), ("2"):rep(40)
+  F = world({ { "merge-tree --write-tree", 0, P1 .. " " .. P2 }, review[1], review[2], review[3] })
+  a = door.land(F, { branch = "change/x" })
+  shaped(a, "land/waits for review, merge of main")
+  check(has(table.concat(a.facts, "\n"), "tip = 111111111111 + merge of main 222222222222, no other change"), "the approval prompt names the reviewed commit and the merge: " .. table.concat(a.facts, " | "))
+  F = world({ { "merge-tree --write-tree", 1, "" }, review[1], review[2], review[3] })
+  a = door.land(F, { branch = "change/x" })
+  check(not has(table.concat(a.facts, "\n"), "tip = "), "a merge that changed something of its own is not called 'no other change'")
   F, ran = world(review)
   a = door.land(F, { branch = "change/x", approve = true })
   shaped(a, "land/approved")
   check(a.state == "approved" and did(ran, "queue.mjs' approve 'change/x' " .. SHA), "--approve approves exactly this branch and commit")
+  check(a.next == "wa factory land change/x", "a running lane: the next command reads it again")
+  -- THE LANE IS STOPPED (factory-boring item 6, 14/12): "the lane lands it next" was said for 12 min of a STOPPED lane.
+  local stopped = { "lane-owner.mjs' status --json", 0, json.encode({ stopped = { at = "2026-12-14T12:30:00Z", why = "red landing #177", request = 177 } }) }
+  F, ran = world({ stopped, review[1], review[2], review[3] })
+  a = door.land(F, { branch = "change/x", approve = true })
+  shaped(a, "land/approved, lane stopped")
+  local said = table.concat(a.facts, "\n")
+  check(a.state == "approved, lane STOPPED" and has(said, "lane STOPPED since 2026-12-14T12:30:00Z (#177)") and has(said, "clear: node /repo/scripts/lane-owner.mjs clear"),
+    "an approval on a STOPPED lane names the stop, its landing and its clear: " .. said)
+  check(a.next == "node /repo/scripts/lane-owner.mjs clear" and not has(tostring(a.note), "lands it next"), "and the next command is the clear, never 'the lane lands it next'")
+  F = world({ stopped, { "queue.mjs' status --json", 0, json.encode({ { id = 7, sha = SHA } }) }, { "queue.mjs' show 7", 0, json.encode({ transitions = { { state = "queued", at = "t0" } } }) } })
+  a = door.land(F, { branch = "change/x" })
+  shaped(a, "land/in the lane, lane stopped")
+  check(a.state == "in the lane, lane STOPPED", "a commit in a STOPPED lane says so: " .. a.state)
+  F = world({ stopped, { "lane-owner.mjs' request", 0, "queued #9: change/x@aaaaaaaaaaaa" } },
+    { ["/data/factory/proofs-1000.json"] = json.encode({ { sha = SHA, verdict = "green", seconds = 456 } }) })
+  a = door.land(F, { branch = "change/x" })
+  shaped(a, "land/requested, lane stopped")
+  check(a.state == "requested, lane STOPPED", "a request queued on a STOPPED lane says so: " .. a.state)
 end
 do
   local green = { ["/data/factory/proofs-1000.json"] = json.encode({ { sha = MAIN, verdict = "red" }, { sha = SHA, verdict = "green", seconds = 456 } }) }
@@ -321,6 +355,16 @@ do
   a = door.release(F, {})
   shaped(a, "release/cut refused")
   check(a.state == "cut refused" and a.code == 1 and has(table.concat(a.facts, "\n"), "release_commit_not_judged"), "a refusal of the cut is carried in its own words")
+  -- AN INNER REFUSAL IS PRINTED (factory-boring item 3, 14/12): the inner command refused in words that are not a
+  -- `release:` line, and the door said "cut refused" with no reason at all.
+  F = world({ { "wa factory release --commit", 1, "land: gate: building", "cut: refused(build_lock_held): the node build lock is held by pid 42" } }, green)
+  a = door.release(F, {})
+  shaped(a, "release/inner refusal")
+  check(a.state == "cut refused" and has(table.concat(a.facts, "\n"), "refused by: cut: refused(build_lock_held): the node build lock is held by pid 42"),
+    "the inner command's last refusal line is one of the door's facts: " .. table.concat(a.facts, " | "))
+  F = world({ { "wa factory release --commit", 2, "", "Segmentation fault" } }, green)
+  a = door.release(F, {})
+  check(a.state == "cut refused" and has(table.concat(a.facts, "\n"), "refused by: Segmentation fault"), "a failure that never says 'refused' is still named by its last line")
 end
 do
   -- A LUA-ONLY RELEASE (factory-steps-1-3 item A): the cut chose its lua-scripts-only set, signed the Lua-tree record and
@@ -352,6 +396,26 @@ do
   a = door.release(F, {})
   shaped(a, "release/health started")
   check(a.state == "health started" and did(ran, "factory-health.sh") and not did(ran, "wa factory release"), "a commit nobody judges gets a health run, never a cut")
+end
+do
+  -- AN INDEX-ONLY TIP IS REFUSED, NAMING THE LAST RELEASE (factory-boring item 11, 14/12: a needless cut of the tip a
+  -- release cut had just written). The index at the tip names v0.1.19 of cccc...; nothing outside releases/ differs.
+  local REL = ("c"):rep(40)
+  local index = { "show '" .. MAIN .. ":releases/index-linux.json'", 0, json.encode({ tag = "v0.1.19", commit = REL }) }
+  local green = { ["/health.json"] = json.encode({ sha = MAIN, verdict = "green", at = "t" }) }
+  local F, ran = world({ index, { "PRODUCT_VERSION", 0 } }, green)
+  local a = door.release(F, {})
+  shaped(a, "release/index only")
+  check(a.state == "nothing to release" and a.code == 1 and has(table.concat(a.facts, "\n"), "v0.1.19 (cccccccccccc)"), "an index-only tip is refused, naming the last release: " .. a.state)
+  check(not did(ran, "wa factory release --commit") and not did(ran, "factory-health.sh"), "and no cut and no health run is started for it")
+  check(a.next == "wa factory deploy --commit cccccccccccc", "the next command installs the last release: " .. a.next)
+  a = door.next((world({ index, { "PRODUCT_VERSION", 0 } })))
+  shaped(a, "next/index only")
+  check(a.next == "wa factory deploy --commit cccccccccccc", "next agrees: " .. a.next)
+  -- code that differs is a release to cut
+  F, ran = world({ index, { "PRODUCT_VERSION", 1 }, { "wa factory release --commit", 0, "release: queued" } }, green)
+  a = door.release(F, {})
+  check(a.state == "cut started", "a tip whose code differs from the last release is cut: " .. a.state)
 end
 do
   local F, ran = world({ { "rev-parse --verify -q 'deadbeef^{commit}'", 0, SHA } })
@@ -558,6 +622,59 @@ do
   a = door.next((world({})))
   shaped(a, "next/release")
   check(a.next == "wa factory release", "a main no release installs: release is due")
+  -- A LUA-ONLY RELEASE IS A RELEASE TO NEXT TOO (factory-boring item 7, 14/12: next still said `wa factory release`).
+  a = door.next((world({}, with({ base = MAIN, run = "release-2", result = "done",
+    plan = { category = "lua-scripts-only", lua_only = "lua_only: 0 component bytes, no node release" } }))))
+  shaped(a, "next/lua only")
+  check(a.state == "a Lua-only release waits to be installed" and a.next == "wa factory deploy", "a finished Lua-only cut of main: deploy is due, not release: " .. a.state)
+  -- and one that did not finish is no release
+  a = door.next((world({}, with({ base = MAIN, run = "release-2", result = "stopped", plan = { lua_only = "x" } }))))
+  check(a.next == "wa factory release", "a Lua-only cut that stopped is no release: " .. a.next)
+end
+
+-- ------------------------------------------------------------------------------ the session an operation exported
+do
+  -- factory-boring item 10 (14/12): from a managed operation, land answered "session unknown". The id the operations
+  -- supervisor exported (WA_OPERATION_SESSION) is named to whoami; --session still wins.
+  local saved = door.exported_session
+  door.exported_session = function() return "sess-op" end
+  local green = { ["/data/factory/proofs-1000.json"] = json.encode({ { sha = SHA, verdict = "green", seconds = 456 } }) }
+  local F, ran = world({ { "lane-owner.mjs' request", 0, "queued #9" } }, green)
+  local a = door.land(F, { branch = "change/x" })
+  check(did(ran, "whoami --json --session 'sess-op'") ~= nil, "the exported session is named to whoami: " .. tostring(did(ran, "whoami")))
+  check(a.state == "requested", "and the land goes on: " .. a.state)
+  F, ran = world({ { "lane-owner.mjs' request", 0, "queued #9" } }, green)
+  door.land(F, { branch = "change/x", session = "sess-typed" })
+  check(did(ran, "whoami --json --session 'sess-typed'") ~= nil, "a typed --session still wins")
+  door.exported_session = function() return nil end
+  F, ran = world({ { "lane-owner.mjs' request", 0, "queued #9" } }, green)
+  door.land(F, { branch = "change/x" })
+  check(did(ran, "whoami --json") ~= nil and not did(ran, "whoami --json --session"), "nothing exported: whoami reads the lineage, as before")
+  door.exported_session = saved
+end
+
+-- ------------------------------------------------------------------------------------------- the ledger's hints
+do
+  -- factory-boring item 8 (14/12): the hint text comes from the ledger, and no sample is said as such.
+  check(door.median_hint({ 600, 1500, 900 }, "a proof", "src") == "a proof took a median 15 min over the last 3 (src)", "a median of the samples, in minutes past 2 min")
+  check(door.median_hint({ 30, 50 }, "x", "src") == "x took a median 40 s over the last 2 (src)", "an even count averages the middle two")
+  check(door.median_hint({}, "a cut", "src") == "a cut: no measurement in src yet", "no sample: no number")
+  local many = {}
+  for index = 1, 30 do many[index] = index <= 10 and 9999 or 60 end
+  check(door.median_hint(many, "x", "s") == "x took a median 60 s over the last 20 (s)", "only the newest 20 samples count")
+  -- A proof running: the note is the median of the proof ledger the door already read.
+  local proofs = { ["/data/factory/proofs-1000.json"] = json.encode({ { sha = MAIN, verdict = "green", seconds = 1500 }, { sha = MAIN, verdict = "red", seconds = 600 }, { sha = MAIN, seconds = 900 } }),
+    ["/data/factory/prove-aaaaaaaaaaaa.pid"] = "4242 900\n" }
+  local a = door.land((world({ { "kill -0 4242", 0 } }, proofs)), { branch = "change/x" })
+  check(a.state == "proving" and a.note == "a proof took a median 15 min over the last 3 (landing-queue history --proves); this only reads", "the proving note is the proof ledger's median: " .. tostring(a.note))
+  -- Health judging: the note is health.log's phases, summed per verdict.
+  local log = table.concat({
+    "2026-12-13T23:56:33Z factory-health: 597d418c917c phases: waited 0s, suite 755s, confirm 0s (0 alone run(s)), bisect 0s",
+    "2026-12-14T12:26:23Z factory-health: 0557bf1491f0 phases: waited 0s, suite 2171s, confirm 59s (1 alone run(s)), bisect 0s",
+    "2026-12-14T13:41:33Z factory-health: 551eebdb0267 phases: waited 0s, suite 1939s, confirm 0s (0 alone run(s)), bisect 0s" }, "\n")
+  local files = { ["/repo/.git/wa-factory/health.log"] = log, ["/repo/.git/wa-factory/health.pid"] = "77\n" }
+  a = door.release((world({ { "kill -0 -- -77", 0 } }, files)), {})
+  check(a.state == "health is judging" and a.note == "a health verdict took a median 32 min over the last 3 (health.log phases); this only reads", "the health note is health.log's median: " .. tostring(a.note))
 end
 
 -- ------------------------------------------------------------------------------------------------- arguments

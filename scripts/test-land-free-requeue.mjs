@@ -93,7 +93,7 @@ const red = submit(db, {branch: 'change/y', sha: 'b'.repeat(40), mission: 'y', n
 script = [{ok: false, cause: 'own_rows_red', detail: 'FAIL scripts/test-y.lua'}];
 done = await runOnce(db, {repo: root, steps, onRejected, now});
 eq(done.outcome, 'rejected', 'a red row is rejected at once');
-eq(stops.length, 1, 'and a red landing still stops the lane');
+eq(stops.length, 0, 'and a red before the push does not stop the lane (factory-root 15/12: main is untouched)');
 eq(lastState(db, red.id), 'rejected', 'closed');
 db.close();
 

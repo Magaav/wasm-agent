@@ -45,6 +45,23 @@ ok(/import \{sessionContext\} from '\.\/lib\/lane-guard\.mjs'/.test(lq), 'landin
 ok(/const worker = sessionContext\(extra\)/.test(lq), 'and still refuses land/reconcile with it');
 ok(!/function sessionContext|function waAncestor|const LANE_MARKERS/.test(lq), 'and holds no second copy of it (no zombies)');
 
+// ---- 1a. status answers (factory-unjam 15/12): a local named `held` shadowed the imported held() and every
+// `status` died "TypeError: held is not a function" on main 050dbd6f3, with every other row green.
+{
+  const statusHome = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'wa-lane-status-'));
+  const run = (args) => spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'lane-owner.mjs'), 'status', ...args],
+    {encoding: 'utf8', env: {...process.env, HOME: statusHome}});
+  const plain = run([]);
+  eq(plain.status, 0, `status exits 0 (stderr: ${String(plain.stderr).trim().slice(0, 300)})`);
+  ok(/who lands: any top-level session/.test(plain.stdout) && /admitting: not held/.test(plain.stdout), `status says who lands and whether the lane is held: ${plain.stdout}`);
+  hold(statusHome, {why: 'fixture hold'});
+  const asJson = run(['--json']);
+  eq(asJson.status, 0, `status --json exits 0 (stderr: ${String(asJson.stderr).trim().slice(0, 300)})`);
+  let parsed = null; try { parsed = JSON.parse(asJson.stdout); } catch { parsed = null; }
+  ok(parsed && parsed.held && parsed.held.why === 'fixture hold' && parsed.lease === null, `status --json carries the hold and no lease: ${asJson.stdout}`);
+  fs.rmSync(statusHome, {recursive: true, force: true});
+}
+
 // ---- 1b. who may use an operator's verb (Victor, 04/12) -------------------------------------------------
 // A wa he typed at his own prompt may; anything spawned may not. The lineage is injected: a row cannot manufacture a
 // terminal, a second wa or a subagent, and a rule nobody can test is a rule that rots.
@@ -222,7 +239,8 @@ const {rejectionStopsTheLane} = await import('./lib/lane-lease.mjs');
 const ownerEnded = {cause: 'policy_refused', detail: 'landing-queue: owner_ended: owner_ended: session s ended at 2026-12-06T15:27:54.139Z and its last heartbeat was 953s ago from pid 238875'};
 eq(rejectionStopsTheLane(ownerEnded).stop, false, 'a rejection for the lane\'s own owner check does not stop the lane');
 eq(rejectionStopsTheLane(ownerEnded).lane_bug, 'owner_ended', 'and it is named');
-eq(rejectionStopsTheLane({cause: 'rows_red', detail: 'FAIL scripts/test-x.lua'}).stop, true, 'a red landing stops the lane');
+// A RED BEFORE THE PUSH IS THE BRANCH'S (factory-root 15/12): nothing reached main, so the lane serves the next request.
+eq(rejectionStopsTheLane({cause: 'rows_red', detail: 'FAIL scripts/test-x.lua'}).stop, false, 'a branch red before the push does not stop the lane');
 // A CONFLICT MERGES NOTHING (06/12): #37 was rejected because the branch did not apply to main; main was untouched
 // and the only work left was a rebase by its owner - and the lane stopped and waited for the operator.
 const conflict = rejectionStopsTheLane({cause: 'conflict', detail: '#37 change/x rejected (conflict)'});
@@ -319,7 +337,7 @@ odb.close();
   const ops = [{name: 'op-1000000000-77-1', at: 1000.0, file: 'a'}, {name: 'op-1003000000-77-2', at: 1003.0, file: 'b'}, {name: 'op-1009000000-77-3', at: 1009.0, file: 'c'}];
   const sessionOf = (file) => ({a: 'sess-a', b: 'sess-b', c: 'sess-c'})[file] || null;
   const lin = [{pid: 500, base: 'bash', argv: ['bash', '-c', 'x'], tty: 0}, {pid: 77, base: 'wa-operations-supervisor', argv: [], tty: 0}, {pid: 70, base: 'wa', argv: ['wa'], tty: 1}];
-  const ask = (extra = {}) => callerSession({home, lineage: () => lin, start: () => 1003.2, operations: () => ops, sessionOf, ...extra});
+  const ask = (extra = {}) => callerSession({home, env: {}, lineage: () => lin, start: () => 1003.2, operations: () => ops, sessionOf, ...extra});
   eq(ask().session, 'sess-b', 'the session is the one whose operation was accepted just before this shell started');
   eq(ask().operation, 'op-1003000000-77-2', 'and the answer names that operation');
   eq(ask({start: () => 2000}).session, null, 'no operation near the start of the shell: unknown, not a guess');
@@ -333,10 +351,15 @@ odb.close();
   const doorLin = [{pid: 900, base: 'bash', argv: ['bash', '-c', 'node x'], tty: 0}, {pid: 88, base: 'wa-operations-supervisor', argv: [], tty: 0},
     {pid: 87, base: 'wa', argv: ['wa', 'factory', 'land', 'change/x'], tty: 0}, ...lin];
   const doorOps = (h, pid) => (pid === 88 ? [{name: 'op-5000000000-88-1', at: 5000.0, file: 'door'}] : ops);
-  const viaDoor = callerSession({home, lineage: () => doorLin, start: (pid) => (pid === 900 ? 5000.1 : 1003.2), operations: doorOps, sessionOf});
+  const viaDoor = callerSession({home, env: {}, lineage: () => doorLin, start: (pid) => (pid === 900 ? 5000.1 : 1003.2), operations: doorOps, sessionOf});
   eq(viaDoor.session, 'sess-b', 'a script a door runs is asked by the session that ran the door');
-  eq(callerSession({home, lineage: () => doorLin.slice(0, 3), start: () => 5000.1, operations: doorOps, sessionOf}).session, null, 'a door no session ran names no session');
-  eq(callerSession({home, self: 9, lineage: () => lin.slice(1), start: (pid) => (pid === 9 ? 1009.1 : null), operations: () => ops, sessionOf}).session, 'sess-c', 'a process started directly by the supervisor is itself the shell');
+  eq(callerSession({home, env: {}, lineage: () => doorLin.slice(0, 3), start: () => 5000.1, operations: doorOps, sessionOf}).session, null, 'a door no session ran names no session');
+  // THE EXPORTED ID IS THE ANSWER (factory-boring item 10, 14/12: a managed operation's `wa factory land` was
+  // "session unknown"): with WA_OPERATION_SESSION set, no lineage is needed at all.
+  const exported = callerSession({home, env: {WA_OPERATION_SESSION: 'sess-op'}, lineage: () => [], start: () => null, operations: () => [], sessionOf});
+  eq(exported.session, 'sess-op', 'the session the supervisor exported is the asking session, with no lineage to read');
+  eq(callerSession({home, env: {WA_OPERATION_SESSION: '  '}, lineage: () => [lin[0], lin[2]], sessionOf}).session, null, 'a blank export is no answer');
+  eq(callerSession({home, env: {}, self: 9, lineage: () => lin.slice(1), start: (pid) => (pid === 9 ? 1009.1 : null), operations: () => ops, sessionOf}).session, 'sess-c', 'a process started directly by the supervisor is itself the shell');
 }
 
 // ---- WHO MAY ASK has one owner: the door and the runner answer alike (07/12, law 17) ----------------------------

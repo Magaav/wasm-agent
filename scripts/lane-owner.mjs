@@ -123,7 +123,7 @@ if (cmd === 'grant') {
   const was = clearStop(home);
   say(was ? `cleared: the lane was STOPPED since ${was.at} (${was.why})` : 'the lane was not stopped');
 } else if (cmd === 'status') {
-  const held = leaseActive({home});
+  const lease = leaseActive({home});
   const stop = stopped(home);
   let unit = 'not installed';
   const active = spawnSync('systemctl', ['--user', 'is-active', UNIT], {encoding: 'utf8'});
@@ -131,11 +131,11 @@ if (cmd === 'grant') {
   const paused = held(home);
   let flight = [];
   if (fs.existsSync(journalFile())) { const db = openJournal(journalFile()); try { flight = inFlight(db); } finally { db.close(); } }
-  const out = {lease: held.ok ? held.lease : null, lease_problem: held.ok ? null : held.why, stopped: stop, held: paused, in_flight: flight, unit: {name: UNIT, state: unit}};
+  const out = {lease: lease.ok ? lease.lease : null, lease_problem: lease.ok ? null : lease.why, stopped: stop, held: paused, in_flight: flight, unit: {name: UNIT, state: unit}};
   if (flags.json) say(JSON.stringify(out));
   else {
     say('who lands: any top-level session, its own proven tip (no lease needed)');
-    if (held.ok) say(`seat lease: ${held.lease.session} until ${new Date(held.lease.expires_at * 1000).toISOString()} (granted by ${held.lease.granted_by})`);
+    if (lease.ok) say(`seat lease: ${lease.lease.session} until ${new Date(lease.lease.expires_at * 1000).toISOString()} (granted by ${lease.lease.granted_by})`);
     say(stop ? `STOPPED since ${stop.at}: ${stop.why}` : 'running: not stopped');
     say(paused ? `HELD since ${paused.at} by ${paused.by}: ${paused.why}` : 'admitting: not held');
     if (!flight.length) say('in flight: nothing');
@@ -209,7 +209,7 @@ if (cmd === 'grant') {
   }
   audit(home, {event: 'requested', session, branch, sha, id: queued.id, proof_seconds: proof.seconds, lines, review});
   say(`queued #${queued.id}: ${branch}@${sha.slice(0, 12)} for owner ${session} (green proof ${proof.seconds}s, ${lines} lines)${review ? ` - WAITS FOR REVIEW: ${review}` : ''}`);
-  if (review && /\(land-free 15\/12\)|only a person/.test(review)) say(`  the lane-policy guard: it lands when a PERSON approves it: node scripts/queue.mjs approve ${branch} ${sha}`);
+  if (review && /\(land-free 15\/12\)|only a person/.test(review)) say(`  the lane-policy guard: it lands when the operator or a top-level session's own self-review approves it: node scripts/queue.mjs approve ${branch} ${sha}`);
   else if (review) say(`  it lands on an independent machine review (not this session or its child): node scripts/lane-owner.mjs review --id ${queued.id} --sha ${sha} --verdict APPROVE --findings '<what was read>'`);
 } else if (cmd === 'review') {
   // WHO RECORDS IS READ, NOT TYPED (lib/lane-guard.mjs callerSession): the reviewer, or the session that started it.

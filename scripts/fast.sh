@@ -1685,6 +1685,22 @@ if command -v node >/dev/null 2>&1; then
   check landing-queue-ship node scripts/test-landing-queue-ship.mjs
   check landing-queue-train node scripts/test-landing-queue-train.mjs
   check landing-queue-lane node scripts/test-landing-queue-lane.mjs
+  # THE QUEUE'S RE-EXEC SNAPSHOT CAN START (15/12): every local import the queue reaches is in `landing-paths --code`.
+  # Unwired until 15/12, so three missed imports (02/12, 11/12, 15/12) were each found by a 45-minute proof instead.
+  check prove-budget node scripts/test-prove-budget.mjs
+  # EVERY CHECK THE MODULE MAP NAMES IS ONE THIS FILE RUNS (15/12): a name with no line here is skipped in silence.
+  check module-map-check-names node scripts/test-module-map-check-names.mjs
+  # THE PARTITION HOLDS (15/12): every tracked path belongs to exactly one module. Only scripts/test.sh ran it, so 22
+  # unmapped paths reached main and every later branch's narrowing missed them; it is a core check now (fast-rows.sh).
+  # Law 13 (15/12 door-proof-6a9f389fb9d8): the proof charges a branch only for paths IT adds with no module; main's
+  # own unmapped paths are reported (the check below). The whole partition runs in scripts/test.sh.
+  # NO SCRIPT PATH IN A COMMENT HERE (health 15/12, revert of e22c1d764): required-rows reads a path this file names
+  # as one the runner USES, and a helper reached that way demanded the whole suite.
+  check module-map node scripts/test-module-map-own.mjs
+  check module-map-own bash scripts/test-module-map-own-fixture.sh
+  # NO LOCAL HIDES AN IMPORT (factory-root 15/12): `const held` over an imported held() crashed lane-owner status on
+  # main with every row green; a lint over every scripts/ .mjs, in under a second, in every proof.
+  check import-shadow node scripts/test-import-shadow.mjs
   # THE WORKER IS THE PROVER (Fable 01/12, moved out of the one file with the rest of the split when it landed):
   # prove merges the main a branch would land on into the branch, runs the ship check in the WORKER tree, records
   # the proof for that tree or hands a red back with its rounds; the landing then merges and pushes only.
@@ -1716,6 +1732,9 @@ check live-home-guard-test bash scripts/test-live-home-guard.sh
 # a second release path, so its row stays. The release-lane row is gone with the lane itself.
 check release-tree bash factory/test-release-tree.sh
 check factory-health bash scripts/test-factory-health.sh
+# The record equals the last logged verdict (factory-boring item 5): a flaky-only tip turns the record green in
+# the step health.log says green; a broken tip stays red; a verdict about another commit is refused.
+check health-record-final bash scripts/test-health-record-final.sh
 check health-end-to-end bash scripts/test-health-end-to-end.sh
 # ONE RECORD, ONE WRITER, AND A VERDICT THAT CANNOT BE SILENT (mission health-verdict-has-one-owner, 02/12):
 # the run beside a landing writes the shared main-health.json; a confirmation whose alone run selected 0 rows is
@@ -1836,6 +1855,8 @@ check deploy-finds-release bash scripts/test-deploy-finds-release-without-cargo.
 # tree, must have a fresh ledger's columns and must dispatch a wake. RED on main: self_wakes missing run_id.
 WA_BIN="$bin" check ledger-upgrade bash scripts/test-ledger-upgrade.sh
 check mission-clean-ends-sessions bash scripts/test-mission-clean-ends-sessions.sh
+# "DONE" MEANS ON MAIN (law 21b, factory-boring item 1): a queue row that reads done names commits on main.
+check mission-queue-done bash scripts/test-mission-queue-done.sh
 WA_BIN="$bin" check deploy-bound bash scripts/test-deploy-bound.sh
 # A REAL SCRATCH NODE RELEASES A PAUSE THAT NEVER HAPPENED (r8c 1): its own HOME, port and ledger; a live
 # marker mid-turn pauses the turn; the marker then goes with nothing installed and the node's own tick runs
@@ -2384,6 +2405,9 @@ check fast-stop-first bash scripts/test-fast-stop-first.sh
 # run is built from (scripts/required-rows.sh) and the stated default for a path nothing accounts for: the
 # three landings of 23/11 (_orch/bisect-reds.out) were all a narrowed run that drew nothing of what it changed.
 check required-rows bash scripts/test-required-rows.sh
+# THE ROW RECORD STAYS FRESH AND A LISTING CHANGES ONLY BY NAME (fresh-records 15/12): a docs-only change selected
+# 90 rows, 80 of them through a 6-day-old record or a directory listing an edit does not change; now 14.
+check recorded-listing bash scripts/test-recorded-listing.sh
 check whole-node-rows bash scripts/test-whole-node-rows.sh
 # The runner own line about the suite-lock queue (scripts/lib/lock-wait.sh, item 1 of 23/11): a real flock(2)
 # holder, a real file, no suite lock and no node.
@@ -2453,6 +2477,16 @@ check turn-note-shapes env WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/te
 # then rewrote (release_signature_invalid ... signature_stale). It is wired here, and green, so the next drift is a
 # red row instead of a surprise at a release.
 check release-sign env WASM_AGENT_LUA_ROOT="$PWD" WA_FAST_BIN="$bin" WA_SCRIPT="$PWD/scripts/test-release-sign.lua" "$bin" --db "$work/release-sign.db"
+# factory-boring 22: the cut warns when the installed wa is older than main's lua/core it would run.
+mkdir -p "$work/release-runner-home"
+check release-runner-stale env HOME="$work/release-runner-home" WASM_AGENT_HOME="$work/release-runner-home/node" WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-release-runner-stale.lua" "$bin" --db "$work/release-runner-stale.db"
+# factory-boring 24: deploy never removes a tree another process holds.
+check held-dir bash scripts/test-held-dir.sh
+# factory-boring 23b: upgrade.sh refuses a release candidate whose manifest member is not beside it.
+check upgrade-manifest-members bash scripts/test-upgrade-manifest-members.sh
+# factory-boring 20: after a restart, a paused child nothing watches is resumed, or settled "resume lost" by name.
+mkdir -p "$work/paused-child-home"
+check paused-child-restart env -u WASM_AGENT_PROVENANCE HOME="$work/paused-child-home" WASM_AGENT_HOME="$work/paused-child-home/node" WASM_AGENT_LUA_ROOT="$PWD" WA_SCRIPT="$PWD/scripts/test-paused-child-restart.lua" "$bin" --db "$work/paused-child-restart.db"
 # A SESSION OWNS ITS SELECTION (06/12): /provider or /model in one session moved every session on the node,
 # because the selection was one row per node. This fixture ran only in the full gate (its Lua half is in
 # fast-path.exclude: it needs real separate processes), so a landing could bring the shared row back unseen.

@@ -588,6 +588,12 @@ if [ -n "$DEPLOY_TARGET_ARG" ]; then
     TARGET_TREE="$TARGET_TREES/target-${TARGET_SHA:0:12}"
     mkdir -p "$TARGET_TREES" || fail "refused(target_tree_unwritable): $TARGET_TREES"
     if [ "$(git -C "$TARGET_TREE" rev-parse HEAD 2>/dev/null)" != "$TARGET_SHA" ]; then
+      # NEVER UNDER ANOTHER PROCESS (factory-boring item 24): this tree is outside the deploy lock, so a second deploy
+      # or a proof may be building in it; a held tree is refused by name, never removed.
+      . "$(dirname "$0")/lib/held-dir.sh"
+      if [ -d "$TARGET_TREE" ] && HELD="$(wa_dir_held "$TARGET_TREE")"; then
+        fail "refused(target_tree_held): $TARGET_TREE is held by another process (pid/path: $HELD), so it is not removed; nothing was built"
+      fi
       git -C "$ROOT" worktree remove --force "$TARGET_TREE" >/dev/null 2>&1; rm -rf "$TARGET_TREE"
       git -C "$ROOT" worktree add -q --detach "$TARGET_TREE" "$TARGET_SHA" >/dev/null 2>&1 \
         || fail "refused(target_tree_failed): could not make a worktree at ${TARGET_SHA:0:12} in $TARGET_TREE"

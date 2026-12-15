@@ -47,6 +47,9 @@
 local M = {}
 
 local json = dofile("lua/vendor/json.lua")
+-- ALL of an exec's stdout (a clipped view is never parsed as the document) is read through the one owner,
+-- lua/core/exec_stdout.lua (factory-boring item 25).
+local exec_stdout = dofile("lua/core/exec_stdout.lua")
 local paths = dofile("lua/core/paths.lua")
 
 local function trim(value) return (tostring(value or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
@@ -146,7 +149,7 @@ function M.exec(command, cwd, timeout, opts)
     end
     -- THE VIEW IS BOUNDED (docs/HOST.md): past ~24 KiB the host keeps the head and the tail of stdout and says so
     -- with `stdout_truncated`; the whole stream is on disk at `stdout_path`. Both are carried, so a caller that
-    -- needs ALL of stdout (a document it parses) can read it with `M.full_stdout` instead of parsing the view.
+    -- needs ALL of stdout (a document it parses) can read it with `exec_stdout.full` instead of parsing the view.
     local stdout_truncated = decoded.stdout_truncated
     if stdout_truncated == nil then stdout_truncated = decoded.output_truncated end
     return slice({ code = code or 1, stdout = stdout, stderr = stderr,
@@ -1101,10 +1104,10 @@ end
 -- { ready = bool, why = <text>, next = <the one command that fixes it> } and is a field of this table so a
 -- test (or an operator's wrapper) replaces it without a vault or GitHub.
 M.release_checks = {}
-M.RELEASE_CHECK_ORDER = { "version", "signing", "publishing", "channel", "ancestry", "incoming", "assets", "identity" }
+M.RELEASE_CHECK_ORDER = { "version", "signing", "publishing", "channel", "ancestry", "incoming", "assets", "identity", "runner" }
 -- which step a check protects: a resume whose step is already settled does not ask again.
 M.RELEASE_CHECK_STEP = { version = "linux", signing = "sign", publishing = "publish", channel = "linux", ancestry = "artifacts",
-  incoming = "collect", assets = "gate", identity = "ship" }
+  incoming = "collect", assets = "gate", identity = "ship", runner = "collect" }
 
 function M.release_checks.signing(options)
   local signer, problem = M.signer(options)
@@ -1326,6 +1329,51 @@ function M.release_checks.identity(options)
     next = release_tree_fix(repo) }
 end
 
+-- THE CUT RUNS THE INSTALLED BINARY'S LUA (factory-boring item 22, 13/12). `wa factory release` executes the Lua
+-- embedded in (or installed beside) the running `wa`, not the tree it cuts: a fix to the cut in lua/core landed on
+-- main does nothing until a release carrying it is INSTALLED. Measured 13/12: a fix to the cut was landed, the cut
+-- was run, and it behaved exactly as before. A warning, never a refusal (the cut is how the fix ships): it names
+-- the commits the runner lacks and the order - release, install (wa factory deploy), then cut again.
+M.RELEASE_RUNNER_PATHS = "lua/core"
+
+-- -> the commit the running binary names, or nil. A field so a row replaces it without a second binary.
+function M.release_runner_commit()
+  local loaded, module = pcall(dofile, "lua/core/build_identity.lua")
+  if not loaded or type(module) ~= "table" then return nil end
+  local called, identity = pcall(module.identity)
+  local commit = called and type(identity) == "table" and tostring(identity.commit or "") or ""
+  return commit:match("^%x%x%x%x%x%x%x+$") and commit or nil
+end
+
+function M.release_checks.runner(options)
+  local repo = M.repo()
+  if not repo then return { ready = true, why = "no checkout to ask (collect refuses that by name)" } end
+  local main = rev(repo, "origin/main")
+  if not main then return { ready = true, why = "no origin/main in " .. slashes(repo) .. " to compare the runner with" } end
+  local runner = M.release_runner_commit()
+  if not runner then
+    return { ready = true, warning = "the running wa names no build commit, so whether this cut runs main's " ..
+        M.RELEASE_RUNNER_PATHS .. " is unknown",
+      why = "runner commit unknown" }
+  end
+  local known = rev(repo, runner)
+  if not known then
+    return { ready = true, warning = "the running wa was built from " .. runner:sub(1, 12) .. ", which " .. slashes(repo) ..
+        " does not have, so whether this cut runs main's " .. M.RELEASE_RUNNER_PATHS .. " is unknown",
+      why = "runner commit " .. runner:sub(1, 12) .. " not in the release tree" }
+  end
+  local log = git(nil, repo, "log --format=%h " .. known .. ".." .. main .. " -- " .. M.RELEASE_RUNNER_PATHS, 60)
+  local commits = {}
+  for sha in tostring(log.stdout or ""):gmatch("%x+") do commits[#commits + 1] = sha end
+  if #commits == 0 then
+    return { ready = true, why = "the running wa (" .. runner:sub(1, 12) .. ") carries main's " .. M.RELEASE_RUNNER_PATHS }
+  end
+  return { ready = true, why = "the running wa (" .. runner:sub(1, 12) .. ") is older than main's " .. M.RELEASE_RUNNER_PATHS,
+    warning = "this cut runs the INSTALLED wa (" .. runner:sub(1, 12) .. "), and main's " .. M.RELEASE_RUNNER_PATHS ..
+      " changed since in " .. #commits .. " commit(s) (newest " .. commits[1] .. "): those changes do not apply to THIS cut." ..
+      " Order for a fix to the cut: wa factory release, then wa factory deploy, then cut again" }
+end
+
 -- <options> [journal] -> rows { name, ready, why, next, error }, all_ready. Read-only.
 function M.release_preflight(options, journal)
   local rows, all = {}, true
@@ -1351,6 +1399,7 @@ function M.release_preflight_lines(rows)
   local lines = {}
   for _, row in ipairs(rows) do
     lines[#lines + 1] = string.format("release: %s: %s (%s)", row.name, row.ready == true and "ready" or "not ready", tostring(row.why))
+    if row.warning then lines[#lines + 1] = "release: warning: " .. tostring(row.warning) end
     if row.ready ~= true then lines[#lines + 1] = "release:   fix: " .. tostring(row.next) end
   end
   return lines
@@ -4180,7 +4229,7 @@ impl.ship = function(run, options)
     return false, { error = "ship_no_publish_script", observed = ref .. " carries no PUBLISH.sh" }
   end
   -- the whole script, never the host's clipped view (a line in the elided middle would read as "names none")
-  local script_text, script_why = M.full_stdout(script, "FETCH_HEAD:PUBLISH.sh")
+  local script_text, script_why = exec_stdout.full(script, "FETCH_HEAD:PUBLISH.sh")
   if not script_text then
     return false, { error = "ship_publish_script_truncated", observed = tostring(script_why) }
   end
@@ -4549,30 +4598,10 @@ local function linux_targets(options)
   return list
 end
 
--- <result of M.exec> [what] -> ALL of stdout, or nil + why. The host's view of a stream is bounded (~24 KiB, head
--- and tail): a document read through it is cut in the middle once it grows past that. MEASURED 13/12, release run
--- release-20261213T115209Z-0df954a8: releases/index-linux.json reached ~26 KB, `git show` came back clipped, and the
--- read-back answered "is not JSON" for a channel that WAS published. So a clipped view is never handed out as the
--- document: the full stream is read from `stdout_path`, and when that cannot be read the answer says TRUNCATED.
-local ELISION = "%[%d+ bytes elided by the host[^%]]*%]"
-function M.full_stdout(result, what)
-  what = tostring(what or "command stdout")
-  if type(result) ~= "table" then return nil, what .. " has no result to read" end
-  local view = tostring(result.stdout or "")
-  local clipped = result.stdout_truncated == true or result.output_truncated == true or view:find(ELISION) ~= nil
-  if not clipped then return view end
-  local path = result.stdout_path
-  if type(path) == "string" and path ~= "" then
-    local text = read(path)
-    if type(text) == "string" then return text end
-  end
-  return nil, what .. " is truncated: the host returned a bounded view of " .. tostring(#view) ..
-    " bytes and its full copy (stdout_path " .. tostring(path or "absent") .. ") cannot be read"
-end
 
 -- <tree> -> the index `origin/main` carries (and its whole text), or nil + why. The fetch is what makes the answer
 -- the one a fresh machine would read; a fetch that fails is "could not tell", never "not published". A clipped
--- read is "truncated", never "not JSON" (see `M.full_stdout`).
+-- read is "truncated", never "not JSON" (see lua/core/exec_stdout.lua).
 function M.origin_main_index(tree)
   local fetched = M.exec("git -C " .. quote(slashes(tree)) .. " fetch --quiet " .. quote(M.origin()) .. " main", tree, 600)
   if (fetched.code or 1) ~= 0 then
@@ -4580,7 +4609,7 @@ function M.origin_main_index(tree)
   end
   local shown = M.exec("git -C " .. quote(slashes(tree)) .. " show " .. quote("origin/main:" .. M.LINUX_INDEX), tree, 120)
   if (shown.code or 1) ~= 0 then return nil, "origin/main carries no " .. M.LINUX_INDEX end
-  local text, why_text = M.full_stdout(shown, "origin/main:" .. M.LINUX_INDEX)
+  local text, why_text = exec_stdout.full(shown, "origin/main:" .. M.LINUX_INDEX)
   if not text then return nil, why_text end
   local decoded, doc = pcall(json.decode, text)
   if not decoded or type(doc) ~= "table" then return nil, "origin/main:" .. M.LINUX_INDEX .. " is not JSON" end
@@ -7086,6 +7115,18 @@ function M.health_record_confirmed(record)
   return rows
 end
 
+-- <record, commit> -> "green" | "red" | "not judged", or nil when the record is about another commit (or there is
+-- none). THE ONE ANSWER TO "WHAT DID HEALTH SAY ABOUT THIS COMMIT" (factory-boring item 4, law 17; measured 14/12:
+-- `wa factory status` said "last green 0557bf149" from health.log while main-health.json said red and the release
+-- door refused). `wa factory status`, `wa factory next` and `wa factory release` all ask this function about the
+-- record M.health_record reads, so the three can never disagree.
+function M.health_judgement(record, commit)
+  if type(record) ~= "table" or not M.health_record_names(record, commit) then return nil end
+  if M.health_record_green(record) then return "green" end
+  if tostring(record.verdict or "") == "not judged" then return "not judged" end
+  return "red"
+end
+
 -- <commit, record|nil> -> a VERDICT LINE in the shape <git dir>/wa-factory/health.log uses, so every reader that
 -- already parses a verdict (M.health_verdict / M.health_is_green, and the words a refusal quotes) reads the record
 -- without learning a second shape.
@@ -7822,8 +7863,18 @@ function M.status_text(journal)
     local step = (journal.steps or {})[name] or { state = "pending" }
     lines[#lines + 1] = string.format("  %-10s %-8s %s", name, tostring(step.state), tostring(step.detail or ""))
   end
+  -- A RUN NOBODY IS WRITING IS NOT RUNNING (factory-unjam, 15/12). Measured: `wa land status` showed
+  -- land-20261211T171820Z-91422463 as "in_progress, gate running" four days after its journal was last written, and a
+  -- reader took it for live work. A live run rewrites its journal at every step; one silent for STALE_AFTER is named.
+  local written = tonumber(journal.updated_at)
+  if tostring(journal.result) == "in_progress" and written and now() - written > M.STALE_AFTER then
+    lines[#lines + 1] = string.format("  stale: nothing has written this journal for %s (last %s): no landing is running it; "
+      .. "`wa land --resume` continues it, a new `wa land` starts its own run", M.duration_text(now() - written),
+      os.date("!%Y-%m-%dT%H:%MZ", written))
+  end
   return table.concat(lines, "\n")
 end
+M.STALE_AFTER = 6 * 3600
 
 function M.ready_mark(branch, sha, brief)
   if type(branch) ~= "string" or branch == "" or branch:find("%s") then

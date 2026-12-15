@@ -375,7 +375,8 @@ or the brief that will.
 | law 12. async WIT for new or moved interfaces | `scripts/lint-wit-async.mjs` + `scripts/test-wit-async-lint.sh` (879891bf, on `change/async-born-interfaces`, NOT landed) |
 | law 13. a new gate runs advisory until a rehearsal is green | NOT ENFORCED YET - `release-rehearsal` |
 | law 20. off means off for the factory | NOT ENFORCED YET - `dormant-costs-nothing` |
-| law 21. lean tree: superseded paths deleted, "done" means on main | NOT ENFORCED YET - `lean-tree` (docs/missions/factory-boring.md, items 1-2) |
+| law 21a. lean tree: no orphan, no retired name reachable outside `lua/core/retired.lua` | `scripts/test-orphan-tests.mjs` (fast row `orphan-tests`; its ledger `scripts/test-orphans.json` only shrinks) |
+| law 21b. "done" means on main | `scripts/test-mission-queue-done.sh` (fast row `mission-queue-done`: `scripts/mission.sh queue` refuses a done row whose commits or branch are not on main; also run on the real `docs/missions/QUEUE.md`) |
 
 **The honest count, in laws: 16 clauses. 3 are enforced by a row that tests the law itself** (1, 8, 11; the async lint, 12,
 is enforced on a branch that has not landed). **3 are enforced in part** (2, 3a, 6a: a landed row covers one clause and
