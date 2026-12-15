@@ -164,7 +164,7 @@ wa_fast_core_checks() {
   # module-map and module-map-check-names (factory-unjam 15/12): ANY new tracked file can break the partition, so
   # they run in every proof - the map was red on main for 22 unmapped paths that only the nightly gate saw.
   printf '%s\n' prompt-docs instructions features-registry fast-binary scratch-home \
-    fast-result cli-help orphan-tests fast-pin module-map module-map-check-names import-shadow
+    fast-result cli-help orphan-tests fast-pin module-map module-map-check-names import-shadow trap-guards
 }
 
 # A NAME GOES HERE ONLY WHEN THE RUNNER HAS THE CHECK: scripts/test-fast-rows.sh fails, by name, on a ruled check

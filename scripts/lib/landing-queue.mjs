@@ -30,6 +30,7 @@
 // and it is outside the working tree so it can never dirty main), holding `queue.sqlite`, the
 // `leases/` locks and nothing that needs a process to be alive. A node replacement restarts the
 // queue from the same rows; there is no watcher, scheduler or recurring wake anywhere in this file.
+import {MERGE_DRIVERS} from './merge-drivers.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -150,7 +151,7 @@ export function mainWorktree(repo) {
   throw new QueueError(`no worktree recorded for ${repo}`, 76, 'no_worktree');
 }
 export function gitCommonDir(repo) {
-  return path.resolve(repo, gitOk(repo, ['rev-parse', '--git-common-dir']).trim());
+  return path.resolve(repo, gitOk(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim());
 }
 export function resolveCommit(repo, ref) {
   const result = git(repo, ['rev-parse', '--verify', '-q', `${ref}^{commit}`]);
@@ -161,7 +162,7 @@ export function resolveCommit(repo, ref) {
 // checkout: `git merge-tree --write-tree` answers "which tree would the landing push". An empty
 // string means the merge conflicts, which is a named blocked input, never a retest question.
 export function candidateTree(repo, base, branch) {
-  const result = git(repo, ['merge-tree', '--write-tree', base, branch]);
+  const result = git(repo, [...MERGE_DRIVERS, 'merge-tree', '--write-tree', base, branch]);
   if (result.status === 0) return String(result.stdout).split('\n')[0].trim();
   if (result.status === 1) {
     return {conflict: true, detail: String(result.stdout || result.stderr || '').split('\n').slice(0, 6).join(' | ')};
