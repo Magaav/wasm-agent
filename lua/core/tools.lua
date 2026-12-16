@@ -3559,14 +3559,14 @@ function M.dispatch(memory,name,args,role,ctx,cwd_provenance,same_call,where)
   -- The node arm has no name of its own to call: only `where` reaches it (see AT).
   if name==AT then return {error='unknown_tool:'..tostring(name),effect='none'} end
   local node=type(where)=='table' and where.node or nil
-  if node~=nil and (type(node)~='string' or node=='') then
-    return {error='at_node_required',effect='none',note='tools.at(node) takes a node name: tools.at("openclaw").bash({command: "uname -a"}); tools.nodes() lists them.'}
-  end
   -- Every return of this wrapper is a refusal a model may read, so all of them pass the one renderer.
   local function refuse(value)
     if type(value)~="table" or value.error==nil then return value end
     return refusal.finalize(value,{tool=name,role=role,args=args,input=ctx.tool_arguments_json,
       parameters=parameters_of(name,role),site="the tool dispatcher"})
+  end
+  if node~=nil and (type(node)~='string' or node=='') then
+    return refuse({error='at_node_required',effect='none',note='tools.at(node) takes a node name: tools.at("openclaw").bash({command: "uname -a"}); tools.nodes() lists them.'})
   end
   local generation=ctx.resource_effect_generation or 0
   local boundary = not same_call and hook_depth == 0 and hookslib.active()

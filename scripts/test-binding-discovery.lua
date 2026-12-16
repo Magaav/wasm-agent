@@ -55,9 +55,15 @@ check(json.encode(client.schema)==json.encode(canonical),'metadata does not rewr
 reads=0
 local caps=tools.dispatch(bound,'capabilities',{},'master',ctx)
 check(reads==1,'capabilities shares one workspace snapshot')
-for _,name in ipairs({'client','shell','remote','spell_run'})do
+for _,name in ipairs({'client','shell','spell_run'})do
  check(caps.execution[name].status=='blocked' and caps.execution[name].available==false,'blocked capability '..name)
 end
+-- remote is retired by name (mission peer-is-local P3, lua/core/retired.lua): a call on a peer is the tool's own call
+-- addressed to a node (tools.at(node).<tool>(args)), so there is no 'remote' entry to describe. The guard it carried
+-- did not go away: the node arm is still WORKSPACE_UNSUPPORTED (lua/core/tools.lua), proved at the invocation here.
+check(caps.execution.remote==nil,'a retired tool is not advertised to the model: remote')
+local at_peer=tools.dispatch(bound,'bash',{command='true'},'master',ctx,nil,nil,{node='binding-peer'})
+check(at_peer.error=='workspace_execution_context_unsupported','a call on another node keeps the binding refusal: '..tostring(at_peer.error))
 check(caps.workspace.required==true and caps.workspace.state=='allocated' and caps.workspace.scope=='workspace_policy_only','workspace policy, not an execution guarantee')
 check(caps.execution.bash.status=='argument_dependent' and caps.execution.bash.workspace_binding=='supported','supported shell still requires native cwd/arguments')
 check(caps.execution.read.status=='not_blocked' and caps.execution.read.workspace_binding=='not_applicable','an independent read is unchanged')
