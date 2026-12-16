@@ -48,14 +48,17 @@ end
 -- ---------------------------------------------------------------- WAIT_HELP says what the code does
 local help = tostring(pending.WAIT_HELP and pending.WAIT_HELP.description or '')
 check(help ~= '', 'the wait help exists')
-check(help:find("defaults to 60", 1, true) ~= nil, 'wait_s still defaults to 60')
-check(help:find("capped at 300", 1, true) ~= nil, 'and is still capped at 300')
+-- one-command-tool (step 5 of bash-contract, ruled 29/11): with no wait_s, wait BLOCKS until the call settles;
+-- wait_s:N is a bounded look. The old "wait_s defaults to 60" is the contract this step retired.
+check(help:find("WAITS until the call settles", 1, true) ~= nil, 'with no wait_s, wait blocks until the call settles: ' .. help:sub(1, 300))
+check(help:find("defaults to 60", 1, true) == nil, 'and the retired 60 s default is gone')
+check(help:find("capped at 300", 1, true) ~= nil, 'a bounded look is still capped at 300')
 check(help:find("remaining time", 1, true) == nil,
   'it no longer promises a bound the code does not have ("at the script remaining time"): ' .. help:sub(1, 200))
-check(help:find("never settles", 1, true) ~= nil and help:find("codemode_wait_never_settles", 1, true) ~= nil,
+check(help:find("codemode_wait_never_settles", 1, true) ~= nil,
   'and it names the bound that DOES exist: one op that never settles: ' .. help:sub(1, 400))
 check(help:find("until:\"any\"", 1, true) ~= nil, 'the rest of the contract is unchanged')
-check(help:find("WITHOUT PROGRESS", 1, true) ~= nil,
+check(help:find("NO progress", 1, true) ~= nil,
   'and the bound is stated as it is measured - without progress, not per pending answer: ' .. help:sub(1, 500))
 check(help:find("pending answers in one script", 1, true) == nil,
   'the old wording (a count of pending answers) is gone: ' .. help:sub(1, 500))
