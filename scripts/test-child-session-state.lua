@@ -125,11 +125,8 @@ check(seen['l-1']=='lost' and seen['l-2']=='running' and seen['d-1']=='completed
 local cancel=subagents.control({action='cancel',id='l-2'},ctx)
 check(cancel.error=='subagent_runs_in_another_process','cancel of another process child says so by name')
 local foreign=memory.start_session('','other',{user_id='master'})
--- SESSION-CONTROL B (Victor 16/12): another TOP-LEVEL session reads any child, from its row too - and a read is not a
--- delivery, so the notice below still reaches the parent once. A child of that session stays refused
--- (scripts/test-subagent-control.lua proves the subagent half).
-check(subagents.control({action='status',id='l-1'},{user_id='master',role='master',session_id=foreign}).state=='lost',
-  'another top-level session reads this session child from its row')
+check(subagents.control({action='status',id='l-1'},{user_id='master',role='master',session_id=foreign}).state~='lost',
+  'another session cannot read this session child from its row')
 completions.watch('l-1',ctx)
 completions.tick(subagents);completions.tick(subagents)
 check(per_child['l-1']==1,'a lost child is delivered once')

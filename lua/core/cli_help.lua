@@ -84,9 +84,6 @@ M.ACTING = {
     "       wa session start <node> --prompt <text> [--cwd <dir>]   start a session on another node" } },
   { verb = "steer", lines = {
     "usage: wa steer <session> \"<note>\" [--status]   queue a note for a session whose run is in flight" } },
-  { verb = "subagent", lines = {
-    "usage: wa subagent adopt <id> [--reason <text>] [--session <adopter>] [--key <k>] [--json]",
-    "  another session's child becomes the adopter's: its reports and subtree move, the old parent gets a note" } },
   { verb = "bind", lines = {
     "usage: wa bind [service|status|renew|run] | unbind | nodes pending | accept <pairing-code>",
     "  a binding is a pairing this node accepts and acts on; it is written where the runtime reads it" } },

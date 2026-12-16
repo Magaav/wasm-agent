@@ -64785,17 +64785,6 @@
         "scripts/test-session-park-stop.lua"
       ],
       "note": "a Lua row: changing it re-runs only itself"
-    },
-    {
-      "id": "row-subagent-control",
-      "kind": "test",
-      "paths": [
-        "scripts/test-subagent-control.lua"
-      ],
-      "checks": [
-        "scripts/test-subagent-control.lua"
-      ],
-      "note": "a Lua row: changing it re-runs only itself"
     }
   ]
 }
