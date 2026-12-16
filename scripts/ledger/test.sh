@@ -129,6 +129,18 @@ if printf '%s
 ' "$said" | grep -q 'would RUN - git rev-parse HEAD answers differently'; then echo "ok   why: a row that must run is told which input moved"
 else failed=$((failed + 1)); echo "FAIL why: a row that must run is told which input moved: $("$L" why --tree "$G" --name headrow 2>&1 | head -1)"; fi
 
+# ---- a NULL path does not crash the traced program ------------------------------------------------------------
+# Rust's std probes statx(AT_FDCWD, NULL, ...). Built on GCC 13 with glibc 2.39 (Ubuntu 24.04) the tracer lost its
+# NULL check and killed every Rust program it traced (11/12: 509 of 510 Lua rows, SIGSEGV).
+checks=$((checks + 1))
+printf '%s\n' '#define _GNU_SOURCE' '#include <fcntl.h>' '#include <sys/stat.h>' \
+  'int main(void) { struct statx b; return statx(AT_FDCWD, (const char *)0, 0, STATX_BASIC_STATS, &b) == -1 ? 0 : 1; }' \
+  > "$work/nullpath.c"
+if gcc -O2 -w -o "$work/nullpath" "$work/nullpath.c" 2>>"$work/build.log" \
+   && WA_TRACE_FILE="$work/nullpath.trace" LD_PRELOAD="$work/watrace.so" "$work/nullpath"; then
+  echo "ok   tracer: a NULL path passes through"
+else failed=$((failed + 1)); echo "FAIL tracer: a NULL path crashes the traced program"; fi
+
 # A COPY IS ITS ORIGINAL (15/12): fast.sh stages the tree's Lua into a per-run scratch copy and `wa` reads it
 # there. Read through --alias, the record names the tracked files: a fresh copy at a new path is the same input, an
 # edit to the original is a miss, a file only the copy has is none, and a `wa` that read the copy read the tree's

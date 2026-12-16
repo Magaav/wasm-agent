@@ -63704,6 +63704,24 @@
         "module-map-merge"
       ],
       "note": "the module-map merge driver the landing merges use, and its fixture test"
+    },
+    {
+      "id": "pipeline-fleet-lane",
+      "kind": "shell",
+      "paths": [
+        "scripts/fleet-cas.sh",
+        "scripts/fleet-lane.mjs",
+        "scripts/fleet-measure.mjs",
+        "scripts/fleet-prove.mjs",
+        "scripts/fleet-replay.mjs",
+        "scripts/fleet-sim.mjs",
+        "scripts/lib/fleet-board.mjs",
+        "scripts/lib/spec-train.mjs",
+        "scripts/test-fleet-lane.mjs"
+      ],
+      "checks": [
+        "orphan-tests"
+      ]
     }
   ]
 }

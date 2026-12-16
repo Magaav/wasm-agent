@@ -197,7 +197,21 @@ elif [ "${WA_SHIP_CHECKS_AFTER_LANDING:-1}" = 1 ] && core_checks=$( . scripts/li
   # main-health beside the train, whose real red is reverted. They were the biggest cost of a whole-suite proof and
   # most of its noise refusals. WA_SHIP_CHECKS_AFTER_LANDING=0 runs them here again.
   printf '%s\n' "$core_checks" > "$work/checks"
-  say "every Lua row + $(grep -c . "$work/checks") core check(s); the contract checks run after landing, in main-health"
+  # ...EXCEPT THE CHECKS THAT DRIVE THE BINARY, WHEN THE BINARY CHANGED (14/12): a compiled change is a whole-suite path
+  # (no derived row list), and the checks that start wa are the only proof of what it draws and answers before main.
+  # A diff that cannot be read counts as compiled. WA_SHIP_BINARY_CHECKS=0 leaves them to main-health as before.
+  binary_extra=''
+  if [ "${WA_SHIP_BINARY_CHECKS:-1}" = 1 ]; then
+    # The diff as git has it, not $paths: rust-reach replaces a node crate by the Lua it reaches.
+    compiled=0; mapfile -t raw_paths < <(git diff --name-only "$diff_base" 2>/dev/null)
+    if [ "${#raw_paths[@]}" -eq 0 ] || ! . scripts/lib/node-binaries.sh 2>/dev/null || ! command -v wa_compiled_input >/dev/null 2>&1; then compiled=1
+    else for p in "${raw_paths[@]}"; do wa_compiled_input "$p" && { compiled=1; break; }; done; fi
+    if [ "$compiled" = 1 ]; then
+      binary_extra=$( . scripts/lib/fast-rows.sh 2>/dev/null && wa_fast_binary_checks 2>/dev/null )
+      [ -n "$binary_extra" ] && printf '%s\n' "$binary_extra" >> "$work/checks" && sort -u -o "$work/checks" "$work/checks"
+    fi
+  fi
+  say "every Lua row + $(grep -c . "$work/checks") check(s) (core${binary_extra:+ + the ones that drive the changed binary}); the other contract checks run after landing, in main-health"
   WA_FAST_STOP=first-red WA_FAST_CHECKS="$work/checks" WA_FAST_RESULT="$work/here.json" bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
 else
   WA_FAST_STOP=first-red WA_FAST_RESULT="$work/here.json" bash "$wd" --name ship-check -- bash scripts/fast.sh; code=$?
