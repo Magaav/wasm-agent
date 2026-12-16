@@ -10,6 +10,15 @@ Polling an active proof reads local progress without fetching or scanning the qu
 Even `--again` waits for the running proof to finish. A failed fetch or unreadable
 queue blocks a new proof. Use `--check` for an offline merge preview.
 
+A retry keeps the required plan against main. Each passing row can enter the
+ledger before the rest of the proof finishes. The next run verifies its recorded
+inputs again. Missing evidence or a changed input requires fresh execution.
+Failures leave a marker under the worktree Git directory in `wa-fast-reds`.
+The next run prioritizes selected failed Lua rows after the environment probe.
+Marked Lua rows and contract checks bypass older greens until a fresh pass is
+stored. A concurrent failure keeps its own marker. The result JSON identifies
+each reused row with `reused: true`. Counts cover only the current run.
+
 ```sh
 git fetch origin
 git worktree add -b change/my-fix ../my-fix origin/main

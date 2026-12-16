@@ -102,6 +102,44 @@ key_of() { ( . "$ledger_lib" >/dev/null 2>&1; wa_ledger_runner_code "$1" | sha25
 rows_of() { ( . "$ledger_lib" >/dev/null 2>&1; wa_ledger_row_keys "$1" ); }
 same() { checks=$((checks + 1)); if [ "$2" = "$3" ]; then echo "ok   $1"; else failed=$((failed + 1)); echo "FAIL $1"; fi; }
 differ() { checks=$((checks + 1)); if [ "$2" != "$3" ]; then echo "ok   $1"; else failed=$((failed + 1)); echo "FAIL $1"; fi; }
+# Failed proof -> fix A, break B, leave C alone. The plan stays intact.
+(
+  . "$ledger_lib"
+  cd "$T" || exit 1
+  WA_LEDGER_TOOL=$L WA_LEDGER_TREE=$T WA_LEDGER_BIN_SHA=bin WA_LEDGER_RUNNER_SHA=runner WA_LEDGER_EMBEDDED_SHA=embed
+  retry_plan() {
+    mkdir -p "$work/$1"
+    printf '%s\n' scripts/test-{c,b,a,fast-row-environment}.lua > "$work/$1/list"
+    wa_retry_prepare "$base/retry-git" "$work/$1" "$work/$1/list"
+  }
+  A=lua:scripts/test-a.lua B=lua:scripts/test-b.lua C=lua:scripts/test-c.lua
+  fresh() {
+    WA_TRACE_FILE="$work/trace-retry" LD_PRELOAD="$WA_LEDGER_TRACER" cat "$2" >/dev/null || exit 1
+    wa_ledger_store "$1" "$work/trace-retry" 100
+  }
+  retry_plan first || exit 1
+  echo good > shared.lua; echo good > stable.lua
+  fresh "$A" stable.lua; fresh "$B" shared.lua; fresh "$C" stable.lua
+  for row in "$A" "$B" "$C"; do wa_ledger_check "$row" || exit 1; done
+  wa_retry_red "$A" || exit 1
+  wa_retry_red lua:scripts/test-removed.lua || exit 1
+  echo bad > shared.lua
+  retry_plan second || exit 1
+  diff -u <(printf '%s\n' scripts/test-{fast-row-environment,a,c,b}.lua) "$work/second/list" || exit 1
+  if wa_ledger_check "$A" || wa_ledger_check "$B"; then exit 1; fi
+  wa_ledger_check "$C" || exit 1
+  # A second proof fails A while this one is executing it. Do not erase its red.
+  wa_retry_red "$A" || exit 1
+  fresh "$A" stable.lua
+  retry_plan third || exit 1
+  if wa_ledger_check "$A"; then exit 1; fi
+  fresh "$A" stable.lua
+  retry_plan fourth || exit 1
+  wa_ledger_check "$A" || exit 1
+) > "$work/retry.log" 2>&1
+retry_rc=$?
+same "resume: retry reds first, invalidate a changed green, reuse independent greens, retain racing failures" 0 "$retry_rc"
+if [ "$retry_rc" != 0 ]; then cat "$work/retry.log"; fi
 k0=$(key_of "$R/a.sh"); r0=$(rows_of "$R/a.sh")
 sed 's/^# what this runner is$/# what this runner is, said again/' "$R/a.sh" > "$R/b.sh"
 same   "runner key: a comment is not the runner"                    "$k0" "$(key_of "$R/b.sh")"

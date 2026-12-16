@@ -599,6 +599,7 @@ named_skips="$work/named-skips.tsv"; : > "$named_skips" 2>/dev/null || true
 printf 'node\t%s\nnode_sqlite\t%s\ncargo\t%s\nwasi_sdk\t%s\nlua\t%s\nroot\t%s\ncommit\t%s\nbranch\t%s\nbin\t%s\nbin_pinned\t%s\nbin_sha256\t%s\n' \
   "$node_version" "$node_sqlite" "$cargo_version" "$wasi_sdk" "$lua_version" "$ROOT" "$commit" "$branch" "${bin_resolved:-$bin}" "$bin" "${bin_sha:-unknown}" \
   > "$work/env.tsv" 2>/dev/null || true
+unset WA_REDS WA_RETRY
 record_row() { # <status> <section> <name> <exit> <ms> <environment 0|1> <first error or reason> [started_ms]
   # THE START, BESIDE THE DURATION (11/12). Without it a run's rows cannot be ordered by time, so "what did the run spend
   # AFTER the first red" - the number the stop-at-first-red change is worth - cannot be read from the record at all:
@@ -607,7 +608,13 @@ record_row() { # <status> <section> <name> <exit> <ms> <environment 0|1> <first 
   # `run_lua` runs in a `bash -c` worker, so the directory travels as an exported variable: a variable
   # that is merely set here is absent there, and every row would be written to `/` and lost.
   file="${RESULT_ROWS:-/nonexistent}/$(printf '%s' "$3" | sed 's#[^A-Za-z0-9._-]#_#g').row"
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$(printf '%s' "$7" | tr '\t\n' '  ' | cut -c1-300)" "${8:-}" \
+  if [ "$1" = fail ] && [ -n "${WA_REDS:-}" ]; then
+    case "$2" in
+      lua) wa_retry_red "lua:$3" ;;
+      checks) wa_retry_red "check:$3" ;;
+    esac || echo "fast: cannot remember failure of $3" >&2
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$(printf '%s' "$7" | tr '\t\n' '  ' | cut -c1-300)" "${8:-}" "${9:-}" \
     > "$file" 2>/dev/null || true
 }
 # The FIRST line that looks like the failure, not the last line of the log: a suite's last line is often
@@ -901,6 +908,13 @@ export FAST_BIN="$bin" FAST_ROOT="$(native "$ROOT")" FAST_WORK="$work" NAMED_SKI
 # THE LEDGER (06/12, WA_LEDGER=1; scripts/lib/fast-ledger.sh): a row that passed is not run again while everything
 # it read is unchanged. Off unless asked for, and then the runner is exactly what it was.
 . "$ROOT/scripts/lib/fast-ledger.sh"
+if retry_gitdir=$(git rev-parse --absolute-git-dir) && wa_retry_prepare "$retry_gitdir" "$work" "$work/lua.list"; then
+  export -f wa_retry_red wa_retry_clear
+else
+  echo "fast: retry history unavailable, running without ledger reuse" >&2
+  unset WA_REDS WA_RETRY
+  WA_LEDGER=0
+fi
 wa_ledger_prepare "$bin" "$work" "$scratch_root"
 export -f wa_ledger_on wa_ledger_never_lua wa_ledger_check wa_ledger_trace_file wa_ledger_store wa_ledger_row_key
 mkdir -p "$FAST_WORK/logs"
@@ -928,7 +942,7 @@ run_lua() { # <script> -> one TSV row: exit, ms, script, verdict line, verdict k
   if wa_ledger_on && ! wa_ledger_never_lua "$f"; then
     if ledger_line=$(wa_ledger_check "lua:$f"); then
       printf '%s\n' "$ledger_line" > "$FAST_WORK/logs/$(basename "$f").out" 2>/dev/null
-      record_row pass lua "$f" 0 0 0 ''
+      record_row pass lua "$f" 0 0 0 '' '' hit
       printf '0\t0\t%s\t%s\tok\n' "$f" "$(printf '%s' "$ledger_line" | tr '\t' ' ' | cut -c1-160)"
       return
     fi
@@ -1440,7 +1454,7 @@ check_now() { name=$1; shift
     if ledger_line=$(wa_ledger_check "check:$name"); then
       ran=$((ran + 1))
       echo "fast: $name ok (0ms)"; echo "fast:   $ledger_line"
-      record_row pass checks "$name" 0 0 0 ''
+      record_row pass checks "$name" 0 0 0 '' '' hit
       return 0
     fi
     ledger_trace=$(wa_ledger_trace_file "check:$name")
@@ -2645,17 +2659,9 @@ else
   echo "fast: result SKIPPED (node is not on PATH, so scripts/fast-result.mjs cannot write the JSON)"
   skipped=$((skipped + 1))
 fi
-wa_ledger_summary() {
-  local start j answered ran
-  start=$(cat "${FAST_WORK:-}/ledger.start" 2>/dev/null) || return 0
-  j="${WA_LEDGER_STORE:-}/journal.tsv"
-  [ -f "$j" ] || return 0
-  { read -r answered; read -r ran; } < <(tail -n "+$(( ${start:-0} + 1 ))" "$j" 2>/dev/null | awk -F'\t' '
-    $2=="hit" {h++} $2=="miss"||$2=="why"||$2=="red" {r++} END {printf "%d\n%d\n", h+0, r+0}')
-  [ $(( ${answered:-0} + ${ran:-0} )) -gt 0 ] || return 0
-  printf 'fast: ledger: %s row(s) answered from the store, %s run
-' "${answered:-0}" "${ran:-0}"
-}
-wa_ledger_summary
+# Only this run's final row records count. A lookup and its store are one execution.
+awk -F'\t' '$2=="lua" || $2=="checks" {
+  if ($9=="hit") hits++; else if ($1=="skip") skips++; else fresh++
+} END {printf "fast: ledger: %d reused, %d fresh verdicts, %d skipped (Lua and checks)\n",hits,fresh,skips}' "$work/results.tsv"
 echo "$verdict_line"
 exit "$exit_code"
