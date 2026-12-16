@@ -20,6 +20,7 @@
 --     systemctl call is checked. The old folder is always kept: rollback is one line.
 local M = {}
 local json = dofile("lua/vendor/json.lua")
+local exec_stdout = dofile("lua/core/exec_stdout.lua")
 
 local function q(v) return "'" .. tostring(v):gsub("'", "'\\''") .. "'" end
 local function read(path)
@@ -228,7 +229,7 @@ function M.main()
       local okr, raw = pcall(host.exec, cmd, "", 70)
       local okj, r = pcall(json.decode, okr and raw or "")
       if not okj or type(r) ~= "table" then return 1, "" end
-      return tonumber(r.code) or 1, tostring(r.stdout or "")
+      return tonumber(r.code) or 1, exec_stdout.full(r, "vault install") or ""
     end,
     systemctl = "systemctl --user",
     sleep = function(ms) host.sleep(ms) end,
@@ -236,7 +237,7 @@ function M.main()
       local okr, raw = pcall(host.exec, "curl -s -m 2 http://127.0.0.1:" .. port .. "/status", "", 10)
       local okj, r = pcall(json.decode, okr and raw or "")
       if not okj or type(r) ~= "table" or tonumber(r.code) ~= 0 then return nil end
-      local okv, value = pcall(json.decode, tostring(r.stdout or ""))
+      local okv, value = pcall(json.decode, exec_stdout.full(r, "vault /status") or "")
       return okv and value or nil
     end,
   })

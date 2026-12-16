@@ -5,7 +5,8 @@ local V = dofile("lua/core/vault_install.lua")
 local pass, fail = 0, 0
 local function ok(cond, what) if cond then pass = pass + 1 else fail = fail + 1; print("FAIL test-vault-install: " .. what) end end
 local json = dofile("lua/vendor/json.lua")
-local function run(cmd) local r = json.decode(host.exec(cmd, "", 30)); return tonumber(r.code) or 1, tostring(r.stdout or "") end
+local exec_stdout = dofile("lua/core/exec_stdout.lua")
+local function run(cmd) local r = json.decode(host.exec(cmd, "", 30)); return tonumber(r.code) or 1, exec_stdout.full(r, "test") or "" end
 local function sh(cmd) local _, out = run(cmd); return out end
 local function q(v) return "'" .. tostring(v):gsub("'", "'\\''") .. "'" end
 local function read(p) local f = io.open(p, "rb"); if not f then return nil end; local s = f:read("a"); f:close(); return s end
