@@ -115,9 +115,11 @@ end
 check(scanned > 50, 'the walker read the tree: ' .. scanned .. ' files in lua/core')
 -- The floors say the walker FOUND something (a vacuity guard, not a count to keep). Mission peer-is-local P1
 -- deleted the adoption path (lua/core/server.lua adopt_bash and its reaper): 9 literal call sites and their keys
--- went with it (20 -> 11 sites measured), so the floors moved from 15/30 to 8/15.
-check(sites >= 8, 'and found the dispatch call sites: ' .. sites)
-check(keys_checked >= 15, 'with literal argument tables: ' .. keys_checked .. ' keys judged')
+-- went with it (20 -> 11 sites measured), so the floors moved from 15/30 to 8/15. P2 retired the `operation` tool:
+-- the six internal dispatch("operation", {...}) calls became the supervisor's own function (lua/core/tools.lua
+-- supervise), which is not a tool and has no schema to judge (11 -> 5 sites, 7 keys measured): floors 4/6.
+check(sites >= 4, 'and found the dispatch call sites: ' .. sites)
+check(keys_checked >= 6, 'with literal argument tables: ' .. keys_checked .. ' keys judged')
 if skipped > 0 then
   print('note: ' .. skipped .. ' call sites carry an args literal that spans lines: skipped, not guessed at')
 end

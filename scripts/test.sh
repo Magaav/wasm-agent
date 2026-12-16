@@ -3239,7 +3239,6 @@ echo "attach tests ok"
 # A real long-running tool must remain observable/cancellable through another worker.
 # Local mock provider only; no account, paid model or external browser required.
 gate_run node scripts/test-operation-control.cjs "$BIN"
-gate_run node scripts/test-operation-control.cjs "$BIN" --await
 # Slice 1 of ready-operations-own-program.md: the same operation verbs answered by the supervisor
 # (`wa operations-supervisor`) - two real processes, identical answers, identical cancellation, identical
 # env withholding.

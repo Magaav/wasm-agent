@@ -1942,8 +1942,8 @@ local function supervise_record(memory, args, role, ctx, cwd_provenance)
   args.session = grant.session or ""
   args.node_scope = grant.node == true
   if args.action == "start" then
-    -- THE FIELDS' RULE IS THE ONE `bash` APPLIES (field_refusal above), because an ADOPTED bash call
-    -- lands on this arm (lua/core/server.lua adopt_bash). A caller that reached this path with a value the
+    -- THE FIELDS' RULE IS THE ONE `bash` APPLIES (field_refusal above), because a handled bash call (a
+    -- script's, or a peer's - lua/core/codemode_pending.lua) starts its work here. A caller that reached this path with a value the
     -- local call refuses - a non-text stdin, more text than the schema declares, an invalid
     -- timeout_seconds - used to launch the command anyway (measured on bd37681f: stdin = 5 and 1048577
     -- bytes both ran), which is a refusal turned into a run.

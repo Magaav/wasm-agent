@@ -2,7 +2,7 @@
 # A TURN WAITING ON ITS OWN OPERATION IS NOT A DEAD LANE (r8b item 5, Fable 24/11).
 #
 # MEASURED (run 1382, _orch/evidence/dead-beat-3-ca09c1c4/NOTE.md): a turn polled its own backgrounded operation
-# with `operation` every ~5 minutes. Each poll is one short host call, so the lane beat AT each poll and never
+# with `operation` every ~5 minutes (since mission peer-is-local P2 the spelling is a script's wait(op) on a bash handle). Each poll is one short host call, so the lane beat AT each poll and never
 # between them - and /health flipped the lane between "stalled" and "busy" for as long as that work ran, while the
 # operation was alive and progressing. The 10:19Z restart most likely killed run 1349 live on that false signal.
 #
@@ -66,9 +66,11 @@ let calls = 0;
 let step = 0;
 const chunk = (delta, finish) => JSON.stringify({ id: 'stub', object: 'chat.completion.chunk', model: 'stub-model',
   choices: [{ index: 0, delta, finish_reason: finish }], usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 } });
-function tool(argumentText) {
+// The one spelling of backgrounded work since the `operation` tool was retired (mission peer-is-local P2): a script
+// that starts it with bash({wait_s:0}) and then looks at it with wait(op, {wait_s:0}) or pending().
+function tool(code) {
   return { role: 'assistant', tool_calls: [{ index: 0, id: 'call_' + (++calls), type: 'function',
-    function: { name: 'operation', arguments: argumentText } }] };
+    function: { name: 'run', arguments: JSON.stringify({ code: code }) } }] };
 }
 const server = createServer((request, response) => {
   let body = '';
@@ -87,7 +89,7 @@ const server = createServer((request, response) => {
     if (polls === 0) {
       step++;
       response.writeHead(200, head);
-      send(chunk(tool(JSON.stringify({ action: 'start', command: 'sleep 15', timeout_seconds: 60 })), null));
+      send(chunk(tool('return await tools.bash({command: "sleep 15", timeout_seconds: 60, wait_s: 0});'), null));
       send(chunk({}, 'tool_calls'));
       response.write('data: [DONE]\n\n'); response.end();
       console.log('started the operation'); return;
@@ -95,11 +97,11 @@ const server = createServer((request, response) => {
     if (polls <= MAX_POLLS) {
       step++;
       const id = ids[ids.length - 1];
-      const call = polls % 2 === 1 ? { action: 'status', id: id } : { action: 'list' };
+      const call = polls % 2 === 1 ? 'return await wait(' + JSON.stringify(id) + ', {wait_s: 0});' : 'return pending();';
       // THE POLL GAP: the model says nothing for longer than the stall bound while the operation runs.
       setTimeout(() => {
         response.writeHead(200, head);
-        send(chunk(tool(JSON.stringify(call)), null));
+        send(chunk(tool(call), null));
         send(chunk({}, 'tool_calls'));
         response.write('data: [DONE]\n\n'); response.end();
         console.log('poll ' + polls + ' of ' + id);

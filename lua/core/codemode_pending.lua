@@ -1722,6 +1722,11 @@ function M.cancel(dispatch, opts, asked)
         record.state = "cancelled"; read_mark(record, "cancel"); record.progress = nil
         M.save(scope, index)
       end
+    elseif record.state == "cancelled" then
+      -- A STOP IS CLAIMED ONCE (review r1, MUST 1, kept from the peer executor this one replaced): the handle was
+      -- already stopped, and the supervisor's answer to a second cancel is the op's snapshot - not a stop it made.
+      out[#out + 1] = { op = id, tool = record.tool, cancelled = false, state = "cancelled", error = "already_cancelled",
+        note = "this handle was stopped already; nothing new was stopped" }
     else
       local state = snapshot(opts, id)
       if type(state) == "table" and state.settled == true then
