@@ -24,7 +24,7 @@ master session may use `subagent`; mode off = a `subagent` start from the model 
 (`subagent_not_allowed`: "subagent: not allowed - this session is <master|guest|child|remote> with
 orchestration off; subagents are allowed in master sessions with /orchestration on",
 `orchestration_mode.subagent_permission`, checked in the model tool's dispatch). There is no routing
-requirement and no floor: `write`, `edit`, `bash`, `operation`, `integrate` and every other call run
+requirement and no floor: `write`, `edit`, `bash`, `integrate` and every other call run
 directly whether the mode is on or off. Only the model's tool is asked: a job delivery, the HTTP
 control route, orchestrator placement and a peer's call reach `subagents.control` directly and keep
 their own rules; a child spawns only when its own locks hold `may_spawn` (`may_spawn_not_held`
@@ -111,7 +111,7 @@ and [SENTINEL.md](SENTINEL.md) for the existing ownership and effect boundaries.
 
 Focused proof: `test-orchestration-mode.lua` tests defaults, owner/guest/child/CAS
 and corrupt-state refusal, that no effect is gated by the mode (a direct `write`, `edit`, mutating
-`bash`, `operation` start and `integrate` are never refused for a missing route, on or off), the
+`bash` and `integrate` are never refused for a missing route, on or off), the
 mode-off `subagent_not_allowed` refusal naming the session type, that jobs/HTTP/placement/peer
 origins are not asked, `subagent` declared from the start in mode-on and absent without it,
 `route_task` never declared, and the quote-aware read-only shell classifier (`read_only_command`,

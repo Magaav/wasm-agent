@@ -18,18 +18,6 @@ local changeset = dofile("lua/core/changeset.lua")
 local provider = dofile("lua/core/provider.lua")
 local windowlib = dofile("lua/core/model_window.lua")
 local agentlib = dofile("lua/core/agent.lua")
--- The files a peer command changed, for the caller that draws them (mission run-images-two-node,
--- item 5): the same module lua/core/tools.lua snapshots around a local command, so one change reads the
--- same whichever machine ran it.
-local bash_changes = dofile("lua/core/bash_changes.lua")
--- WHERE A PEER'S CALL RUNS ON THIS NODE (mission remote-bash-runs-in-the-project): the one resolver for
--- the caller's project, its own mapping and this node's disk. lua/core/tools.lua sends the directory the
--- caller means; this side decides, because only this side can see its own filesystem.
-local project_map = dofile("lua/core/project_map.lua")
--- The two capabilities that RUN a command somewhere, so they are the two a caller's project can choose a
--- directory for. A table, not a chain of comparisons in the dispatch below: scripts/test-node-dispatch-wiring.lua
--- reads that dispatch as source and finds a branch by the text of its own comparison.
-local CWD_PROJECT_CAPABILITIES = { bash = true, operation = true }
 local users = dofile("lua/core/users.lua")
 local toolslib = dofile("lua/core/tools.lua")
 local nodeslib = dofile("lua/core/nodes.lua")
@@ -1160,512 +1148,6 @@ end
 -- Capabilities a peer may invoke, in addition to the normal tools. `caller` is the peer that
 -- asked: its master is the author of whatever this does.
 
--- A relayed bash is ADOPTED, not killed (change/remote-pending, item 1).
---
--- The relay holds a queued call about SEND_WAIT (45 s, rust/wa-rendezvous/src/rendezvous.rs) and tells
--- this node to finish ANSWER_MARGIN_MS earlier; until now that bound was a kill. install_relay_context
--- (rust/wa-capabilities/src/serve.rs) turns the caller's deadline into this run's cancel flag, and the
--- foreground bash path cancels its own operation when that flag flips
--- (rust/wa-capabilities/src/operations.rs). The command died mid-run and the caller could not tell
--- whether it had.
---
--- Now a peer call that NAMED a budget (nodes.lua stamps it in the SIGNED body, never a header) is
--- started as a managed operation here - detached by construction, with its own slot and its own cancel
--- flag - and this node watches it for the budget minus a margin. Settled, it answers the command's own
--- result, exactly as the synchronous path would have. Still running, it answers
--- {state:"pending", op, node, tool, waited_s}: the operation keeps running here, the caller resumes it
--- with wait(op) (short relayed operation await slices, so no call holds the relay open) or stops it
--- with cancel(op). Nothing is re-run, and a command that appends a line appends it once.
-local ADOPT_MARGIN_MS = 4000
-
-local function adopt_session(caller)
-  return "peer:" .. tostring(caller.node_id or "unknown")
-end
-
--- The settled command's answer, read from the operation itself: the same fields the synchronous bash
--- answers (stdout, stderr, the byte counts, code/ok), so a call that fitted in the budget reads exactly
--- as it did before adoption existed.
--- THE SETTLED RECORD IS READ ONCE (23/11). The caller already holds the snapshot that said "settled" -
--- from `await` or from the last-word `status` - and this function used to ask for that same record a
--- SECOND time. Both are rust/wa-operation's `snapshot(id)`, field for field, so `settled_state` is the
--- same answer; a caller that has no snapshot in hand (none today, and a future one would be wrong rather
--- than silent) still pays for one status read. Measured on the remote row: 6 tools.dispatch calls per peer
--- bash call, ~35 ms each (the guards plus the schema catalogue), of which this was one.
-local function adopted_result(id, author, caller, settled_state)
-  local ctx = { user_id = author, node_id = nodeslib.node_name(), peer_call = true,
-    session_id = adopt_session(caller) }
-  local out = type(settled_state) == "table" and settled_state or nil
-  if out == nil then
-    local state = toolslib.dispatch(memory, "operation", { action = "status", id = id, wait_ms = 0 }, "master", ctx)
-    out = type(state) == "table" and state or {}
-  end
-  -- A STREAM READ IN FULL HERE IS NOT "OMITTED". tools.lua's list/await pruning marks a body as omitted
-  -- (and adds a hint telling the model to ask with output=true) when the caller did not request output -
-  -- and the await answer this function may receive has been through it. Every stream is read in full just
-  -- below, so those marks would be a FALSE hint on an answer that carries the text: measured 23/11, the
-  -- peer's answer said output_omitted=true with stdout="ok" beside it. Cleared for the streams that were
-  -- really read, and the call-wide marks cleared only when both were.
-  dofile("lua/core/bash_result.lua").attach_streams(out, id, function(stream, offset, limit)
-    return toolslib.dispatch(memory, "operation",
-      { action = "read", id = id, stream = stream, offset = offset, limit = limit }, "master", ctx)
-  end)
-  out.operation_id = id
-  out.adopted = true
-  if out.code == nil then out.code = tonumber(out.process_exit_code) or tonumber(out.command_code) or -1 end
-  if out.ok == nil then out.ok = out.code == 0 end
-  return out
-end
-
--- How many operations ONE peer may have ADOPTED AND STILL RUNNING on this node (review r1, MUST 2).
---
--- Everything a peer asks for is recorded under ONE peer session ("peer:<node_id>", wa_peer_dispatch), and
--- that session's share of the node's work is PER_SESSION_MAX = 6 of MAX_ACTIVE = 8 (rust/wa-operation).
--- Before this bound, six adopted commands held every workload slot of that share for up to their own
--- timeout each (300 s by default, up to 86400 s), so a seventh call from the peer was refused
--- operation_capacity_shared and the peer's OWN work queued behind work it had already been told was
--- pending. Two is small on purpose: it leaves the share for the peer's short calls and for the
--- await/cancel round trips this change needs, and the refusal below says which handle to collect.
-local MAX_ADOPTED_OPEN = 2
-
--- The longest one ADOPTED command may run, whatever its caller asked for (review r1, MUST 2).
---
--- The caller's own timeout_seconds may be up to 86400 s, and a caller that walked away left that work
--- holding one of the peer session's six slots for a day. An adopted command therefore gets a bounded
--- ceiling (15 minutes), and the pending answer says so in timeout_seconds instead of the number the
--- caller asked for - a silently shortened bound is a misleading result, so it travels with the handle.
-local MAX_ADOPTED_SECONDS = 900
-
--- How long past its ceiling an adopted command may still be running before the next adoption reaps it.
--- The grace is the supervisor's own settle time, not a second opinion about the bound.
-local ADOPTED_GRACE_SECONDS = 60
-
--- Both numbers are readable from the environment, the same discipline M.full_wait_ms uses in
--- lua/core/codemode_pending.lua: a test holds the rule with one-second values instead of waiting fifteen
--- minutes, and production reads the constants above. A value that is not a positive whole number is
--- ignored, never guessed.
-local function env_seconds(name, fallback)
-  local raw = (host.getenv and host.getenv(name)) or nil
-  local value = tonumber(raw)
-  if value and value >= 1 then return math.floor(value) end
-  return fallback
-end
-function wa_adopted_ceiling_seconds() return env_seconds("WASM_AGENT_REMOTE_ADOPTED_SECONDS", MAX_ADOPTED_SECONDS) end
-function wa_adopted_grace_seconds() return env_seconds("WASM_AGENT_REMOTE_ADOPTED_GRACE_SECONDS", ADOPTED_GRACE_SECONDS) end
-
--- When each adopted operation started, per peer session (review r1, MUST 2).
---
--- The operation LIST cannot answer "how old is this": measured here, a row's elapsed_ms read 29 ms for a
--- command that had been running 1.2 s - it is the supervisor's last snapshot, not a clock. Reaping on it
--- would either never fire or fire on the wrong command. So this node records the start it observed, in
--- its own data dir, keyed by the peer session that owns the work:
---   <data>/remote-adopted/<peer session slug>.json  ->  { ops: { <op id>: <epoch seconds> } }
--- Only adopted ids appear here, so nothing else on the node can be reaped by this rule, and a file that
--- cannot be read or written is not permission to skip the bound: the caller is refused by name instead.
-local function adopted_index_path(caller)
-  local paths = dofile("lua/core/paths.lua")
-  local session = adopt_session(caller):gsub("[^%w%._-]", "_")
-  return paths.data() .. "/remote-adopted/" .. session .. ".json"
-end
-
-local function adopted_index_read(caller)
-  local path = adopted_index_path(caller)
-  local raw = host.read_file(path)
-  if type(raw) ~= "string" or raw == "" then return {} , nil end
-  local ok, decoded = pcall(json.decode, raw)
-  if not ok or type(decoded) ~= "table" or type(decoded.ops) ~= "table" then
-    return nil, "adopted_index_unreadable"
-  end
-  return decoded.ops, nil
-end
-
--- The command each adopted id ran, kept beside its start (remote-waiting-costs-no-turns, item 4-C) so a refusal can name
--- it. An index written before this map existed has none: its commands read as "not recorded", never as a guess.
-local function adopted_commands_read(caller)
-  local raw = host.read_file(adopted_index_path(caller))
-  if type(raw) ~= "string" or raw == "" then return {} end
-  local ok, decoded = pcall(json.decode, raw)
-  if ok and type(decoded) == "table" and type(decoded.commands) == "table" then return decoded.commands end
-  return {}
-end
-
-local function adopted_index_write(caller, ops, commands)
-  local path = adopted_index_path(caller)
-  local written = host.write_file(path, json.encode({ ops = ops or {}, commands = commands or {} })) and true or false
-  -- THE INDEX IS PRIVATE (remote-waiting-costs-no-turns, item 1). It persists each adopted command's first line, which can
-  -- carry a secret. host.write_file keeps the prior mode or the default one: host.rs secret_file() (rust/wa-capabilities/
-  -- src/host.rs:1410) marks only credentials.json, auth.json, env, vault.env and *.key private. So the mode is set here.
-  if written then
-    local quoted = (path:gsub("'", "'\\''"))
-    pcall(host.exec, "chmod 600 '" .. quoted .. "'", "", 10)
-  end
-  return written
-end
-
--- The operations this caller already has running on that node, counted where they really are: the peer's
--- own list, in the peer session that owns them (never a local guess about what the peer holds).
-local function adopted_open(caller, author)
-  local ctx = { user_id = author, node_id = nodeslib.node_name(), peer_call = true,
-    session_id = adopt_session(caller) }
-  local index, index_problem = adopted_index_read(caller)
-  if index == nil then return nil, tostring(index_problem) end
-  -- NOTHING ADOPTED, NOTHING TO REAP (23/11). The list below is only ever intersected with THIS peer
-  -- session's own adopted ids, so with none recorded there is no id to reap, no slot to count and nothing
-  -- to write back: the loop would answer (0, nil, {}) and the index would be rewritten empty. Answering
-  -- that here is the same answer without paying a whole `operation list` dispatch - which is ~35 ms of
-  -- guards and schema catalogue on every peer bash call (measured on the remote row). The old-work
-  -- housekeeping this function exists for still runs, unchanged, the moment one id HAS been adopted.
-  local commands = adopted_commands_read(caller)
-  local running_now = {}
-  if next(index) == nil then return 0, nil, {}, running_now end
-  local page = toolslib.dispatch(memory, "operation", { action = "list", limit = 50 }, "master", ctx)
-  local rows = type(page) == "table" and (page.operations or page.items) or nil
-  if type(rows) ~= "table" then return nil, "list_unreadable" end
-  local running = {}
-  for _, row in ipairs(rows) do
-    if type(row) == "table" and row.settled ~= true and tostring(row.state or "") ~= "cancelled" then
-      running[tostring(row.operation_id or "")] = true
-    end
-  end
-  local open, reaped, kept = 0, {}, {}
-  local now = tonumber(host.now and host.now() or 0) or 0
-  local ceiling = wa_adopted_ceiling_seconds() + wa_adopted_grace_seconds()
-  -- THE COUNT IS THE ADOPTED SET, AND NOTHING ELSE (verification r2, MUST 1). It used to walk the peer's
-  -- LIST of running operations, so a call's OWN freshly-started command was counted against it and the
-  -- limit fired at one adoption instead of two (measured: one adopted command, count 2, and every later
-  -- call refused). Only ids this node recorded HERE - because they outlived the hold - are counted, and
-  -- only they can be reaped. Anything else running in the peer session is not this rule's business.
-  for id, started in pairs(index) do
-    if running[id] then
-      if now - started > ceiling then
-        -- The stop is OBSERVED, never assumed: the peer's cancel sets a flag and answers a snapshot that
-        -- still says running (rust/wa-operation, "pub fn cancel" -> self.snapshot(id)). Bounded, and
-        -- spaced with a doubling backoff, so this is a handful of calls and never a tight loop (MUST 2).
-        toolslib.dispatch(memory, "operation", { action = "cancel", id = id }, "master", ctx)
-        local stopped = false
-        local pause = 200
-        local deadline = (tonumber(host.monotonic_ms and host.monotonic_ms() or 0) or 0) + 2000
-        repeat
-          local state = toolslib.dispatch(memory, "operation", { action = "status", id = id, wait_ms = 0 }, "master", ctx)
-          if type(state) == "table" then
-            local name = tostring(state.state or "")
-            if state.cancelled == true or name == "cancelled" or state.settled == true then stopped = true end
-          end
-          if not stopped then
-            if host.sleep then host.sleep(pause) end
-            pause = math.min(pause * 2, 800)
-          end
-        until stopped or (tonumber(host.monotonic_ms and host.monotonic_ms() or 0) or 0) >= deadline
-        if stopped then
-          reaped[#reaped + 1] = id
-        else
-          open = open + 1
-          kept[id] = started
-        end
-      else
-        open = open + 1
-        kept[id] = started
-      end
-    end
-  end
-  local kept_commands = {}
-  for id, started in pairs(kept) do
-    kept_commands[id] = commands[id]
-    running_now[#running_now + 1] = { op = id, started = started, command = commands[id] }
-  end
-  adopted_index_write(caller, kept, kept_commands)
-  return open, nil, reaped, running_now
-end
-
--- The list a caller that draws rows receives: path, line counts, and whether the file was created or
--- deleted. The same five names lua/core/tools.lua sends for a local command, and no text at all.
-local function adopted_changes(watched, answer)
-  if watched == nil or type(answer) ~= "table" or answer.error ~= nil then return nil end
-  local files, refused = bash_changes.changed(watched)
-  if (not files or #files == 0) and (not refused or #refused == 0) then return nil end
-  local summary = {}
-  for _, item in ipairs(files or {}) do
-    local added, removed = changeset.line_delta(item.before_text or "", item.after_text or "")
-    summary[#summary + 1] = { path = item.path, added = added, removed = removed,
-      created = (item.before_text or "") == "", deleted = item.deleted == true }
-  end
-  for _, item in ipairs(refused or {}) do
-    summary[#summary + 1] = { path = item.path, refused = tostring(item.why or "unreadable") }
-  end
-  answer.changes = summary
-  return summary
-end
-
--- THE LIMIT'S OWN WORDS (remote-waiting-costs-no-turns, item 4-C). The command ran for the hold and was then STOPPED,
--- so its effect is unknown: the refusal says so, names the adopted commands still running (op, command, age) and gives
--- the exact calls that wait for one or stop one. The output it printed before the stop travels too, bounded to its
--- last bytes: that is the evidence of what partly ran.
--- The first line of a command as it is kept or shown (remote-waiting-costs-no-turns, item 1): the redactor runs on the
--- whole first line BEFORE the cut, so a token is never half-kept, and the same function feeds the index and every emit.
-local function persisted_command(text)
-  local line = redact.text(tostring(text or ""):match("([^\n]*)") or "")
-  if #line > 80 then line = line:sub(1, 80) .. "..." end
-  return line
-end
-
-local REFUSAL_OUTPUT_BYTES = 1200
-local function refusal_tail(text)
-  if type(text) ~= "string" or #text <= REFUSAL_OUTPUT_BYTES then return text end
-  return text:sub(-REFUSAL_OUTPUT_BYTES)
-end
-local function running_label(item, now)
-  local command = type(item.command) == "string" and item.command ~= "" and persisted_command(item.command) or "command not recorded"
-  local line = command:match("([^\n]*)") or command
-  if #line > 80 then line = line:sub(1, 80) .. "..." end
-  local age = math.max(0, math.floor(now - (tonumber(item.started) or now)))
-  return tostring(item.op) .. " '" .. line .. "' (" .. tostring(age) .. " s)"
-end
-local function limit_note(why, running, ran_s)
-  local now = tonumber(host.now and host.now() or 0) or 0
-  table.sort(running, function(a, b) return (tonumber(a.started) or 0) < (tonumber(b.started) or 0) end)
-  local labels, waits, cancels = {}, {}, {}
-  for _, item in ipairs(running) do
-    labels[#labels + 1] = running_label(item, now)
-    waits[#waits + 1] = 'wait("' .. tostring(item.op) .. '")'
-    cancels[#cancels + 1] = 'cancel("' .. tostring(item.op) .. '")'
-  end
-  local text = "this command ran " .. tostring(ran_s) .. " s on " .. nodeslib.node_name()
-    .. " and was STOPPED at the long-command limit (" .. tostring(why.open) .. " of " .. tostring(why.limit)
-    .. " running: " .. table.concat(labels, ", ") .. "); it may have had partial effects."
-  if why.stopped == false then
-    text = text .. " The stop was requested but not confirmed: check " .. tostring(why.operation_id) .. " by id first."
-  end
-  if #waits > 0 then
-    text = text .. " Wait: " .. table.concat(waits, " or ") .. " / stop one: " .. table.concat(cancels, " or ")
-  end
-  return text .. ", then run it again."
-end
-
-local function adopt_bash(args, caller, author, request)
-  local budget = math.max(1000, math.floor(tonumber(args.budget_ms) or 0))
-  local command = type(args.command) == "string" and args.command or ""
-  if command == "" then return { error = "command_required", effect = "none" } end
-  -- THE FIELD'S RULE TRAVELS WITH THE FIELD (mission adoption-carries-every-field). Adoption is the one
-  -- path that REWRITES a caller's field - timeout_seconds is clamped to this node's ceiling below - so a
-  -- value the local call refuses has to be refused HERE, before the clamp turns it into a number the caller
-  -- never asked for. Measured on bd37681f with budget_ms: `timeout_seconds = 0` ran under the 900 s ceiling
-  -- where the same call without budget_ms answered invalid_timeout_seconds, and `stdin = 5` ran the command
-  -- where it answered invalid_stdin. The rule itself is lua/core/tools.lua's field_refusal - the one `bash`
-  -- and `operation start` ask too - so the adoption path cannot drift from them.
-  local field_problem = toolslib.field_refusal(args)
-  if field_problem then return field_problem end
-  -- budget_ms is the caller's word about how long IT may wait, never a field of the operation tool:
-  -- the command is started with what the caller asked for and nothing invented.
-  -- The ceiling this node gives an adopted command, whatever the caller asked for, and the number the
-  -- handle reports back: see MAX_ADOPTED_SECONDS.
-  local asked_seconds = tonumber(args.timeout_seconds)
-  local seconds = wa_adopted_ceiling_seconds()
-  if asked_seconds and asked_seconds > 0 and asked_seconds < seconds then
-    seconds = math.floor(asked_seconds)
-  end
-  -- REAPING RUNS BEFORE THE START (verification r2, MUST 2). Housekeeping about PREVIOUS adopted work
-  -- must not depend on this call being adopted itself: a short command that fits the hold never reaches
-  -- the pending boundary, and when the reap lived there a caller could leave overdue work running for as
-  -- long as it only sent short commands. It reads and writes only this peer session's own record.
-  local _, reap_problem, reaped = adopted_open(caller, author)
-  if reap_problem ~= nil then
-    return { error = "remote_adopted_unknown", effect = "none", detail = reap_problem,
-      note = "this node could not read which of your adopted commands are still running there, so it did "
-        .. "not start new work while it cannot account for the old; nothing was started" }
-  end
-  reaped = reaped or {}
-  -- ADOPTION WRAPS THE CALL, IT DOES NOT RE-PICK ITS FIELDS (mission tool-args-honest-and-same-on-peers,
-  -- item 3). This used to forward command, cwd and timeout_seconds only, so every other field of `bash` was
-  -- dropped on the peer path while the same call ran with it here - the parity this mission exists to close.
-  -- The set forwarded is now the operation start schema's own declared fields, so a field added to the tool
-  -- later travels without anyone remembering to add it here; a field of `bash` that this node's start cannot
-  -- carry is REFUSED BY NAME rather than run without it.
-  local declared = toolslib.parameters("operation", "master")
-  local properties = type(declared) == "table" and type(declared.properties) == "table" and declared.properties or {}
-  local start = { action = "start", command = command, cwd = args.cwd, timeout_seconds = seconds,
-    background = true }
-  -- The directory's provenance, when this node resolved it itself (project_map / project_path, see
-  -- wa_peer_dispatch) or an older caller stated its own name for it: lua/core/tools.lua launch_cwd reads it
-  -- as the operation record's cwd_source, so the receipt says WHICH rule chose the directory.
-  if type(args.cwd_source) == "string" and args.cwd_source ~= "" then start.cwd_source = args.cwd_source end
-  for key, value in pairs(args) do
-    -- cwd_project and cwd_source are the CALLER's word about where the call runs, read by wa_peer_dispatch
-    -- below and never fields of the tool being run - cwd_source travels to start on its own line after the
-    -- loop. Measured on 4b1b3d31a: without this, a peer bash carrying cwd_source was REFUSED as
-    -- peer_bash_field_not_adoptable and ran nothing, which is how the old caller_session path died.
-    if key ~= "budget_ms" and key ~= "command" and key ~= "cwd" and key ~= "timeout_seconds"
-        and key ~= "cwd_source" and key ~= "cwd_project" then
-      if properties[key] ~= nil then
-        start[key] = value
-      else
-        -- AN UNKNOWN FIELD NAMES ITSELF, THE FIELDS THAT WOULD HAVE BEEN TAKEN, AND THE NEAREST ONE
-        -- (refusals-that-help (k)). Measured: `tools.remote` bash with `time_seconds` was refused with 'a check
-        -- on what the node applied did not hold: peer bash field not adoptable' and the fix 'read detail, then
-        -- re-read the state' - naming neither the field nor the field the caller meant. The nearest name comes
-        -- from the schema validator's own helper, so 'q' -> 'query' stays one rule (law 18).
-        local list = {}
-        for name in pairs(properties) do list[#list + 1] = tostring(name) end
-        table.sort(list)
-        -- FOUND THROUGH THE SHARED LOADER ONLY (law 18/19, post-landing read of cf870be7): this file used to
-        -- `pcall(dofile, 'lua/core/json_contract.lua')`, a path relative to the process's cwd, and a node whose
-        -- cwd is not the lua root lost `nearest` to the swallowed pcall. The answer is not a private loader
-        -- here - a second answer to "how is a module loaded" - but the loader the rest of lua/core uses.
-        local contract = reload.require('lua/core/json_contract.lua')
-        local nearest = type(contract) == 'table' and type(contract.nearest_name) == 'function'
-          and contract.nearest_name(tostring(key), properties) or nil
-        -- ONE SENTENCE, IN ONE PLACE (post-landing read of q#92): the refusal used to say the same thing in
-        -- `message`, `fix` and `note`, three times the bytes for one fact. The sentence lives in `fix`, which
-        -- is the field a caller (and this tree's own refusal table) reads for what to do next.
-        local sentence = 'unknown field ' .. tostring(key) .. '; accepted fields are '
-          .. table.concat(list, ', ') .. (nearest and ('; nearest: ' .. tostring(nearest)) or '')
-        return { error = 'peer_bash_field_not_adoptable', field = tostring(key), nearest = nearest,
-          effect = 'none', carried = list, fix = sentence }
-      end
-    end
-  end
-  -- THE FILES THIS COMMAND CHANGES, ASKED FOR BY THE CALLER (mission run-images-two-node, item 5). A peer
-  -- command is ADOPTED here - supervised as this node's own operation - so it never passes the bash branch
-  -- of lua/core/tools.lua where a local command's change list is computed. A caller that draws rows
-  -- (record_change, the same word a write or edit uses) asked for the list; the snapshot is taken around
-  -- the operation exactly as lua/core/bash_changes.lua documents, and only the paths and their line counts
-  -- travel back - never a file's text. A command that outlives this call's hold answers no list: the
-  -- snapshot belongs to the window this call observed, and nothing is claimed about the rest.
-  local watched = nil
-  if type(request) == "table" and request.record_change == true then
-    watched = bash_changes.before(args.cwd)
-  end
-  local started = wa_peer_dispatch("operation", start, caller, author)
-  local id = type(started) == "table" and tostring(started.operation_id or "") or ""
-  if id == "" then
-    -- The start was refused (path guard, a bad timeout, capacity): answer it as it is. A refusal is
-    -- never permission to run the command another way, and a handle that cannot settle is not invented.
-    return started
-  end
-  local ctx = { user_id = author, node_id = nodeslib.node_name(), peer_call = true,
-    session_id = adopt_session(caller) }
-  -- AT LEAST ONE WAIT, ALWAYS (verification r2, MUST 1). With a small budget the old ceiling was 0, so
-  -- the loop never ran and a command that had ALREADY FINISHED was reported pending - a short call turned
-  -- into a handle for work that was over. The floor is one slice of at most a second, or the whole budget
-  -- when it is smaller.
-  local waited = 0
-  local ceiling = math.max(0, budget - ADOPT_MARGIN_MS)
-  local limit = math.max(math.min(1000, budget), ceiling)
-  while waited < limit do
-    local step = math.min(1000, limit - waited)
-    local state = toolslib.dispatch(memory, "operation",
-      { action = "await", id = id, wait_ms = step, tool = "operation" }, "master", ctx)
-    waited = waited + step
-    if type(state) ~= "table" then break end
-    if state.settled == true or tostring(state.state or "") == "settled" then
-      -- A command that fitted the budget answers its own result, and the reap this call performed (if any)
-      -- still travels with it: the fact belongs to the CALL, not to the shape of its answer.
-      -- A command that fitted the budget answers its own result, and the reap this call performed (if
-      -- any) still travels with it: the fact belongs to the CALL, not to the shape of its answer.
-      local settled_answer = adopted_result(id, author, caller, state)
-      adopted_changes(watched, settled_answer)
-      if #reaped > 0 then
-        settled_answer.reaped = reaped
-        settled_answer.reaped_note = "an earlier adopted command of yours outlived the ceiling this node "
-          .. "gave it and was stopped on this call: " .. table.concat(reaped, ", ")
-      end
-      return settled_answer
-    end
-    if state.error ~= nil then break end
-  end
-  -- EVERY STATUS READ HERE IS A LOOK, NOT A WAIT (wait_ms = 0): since 4e9d31da0 (28/11) a status of a running
-  -- operation waits on the owner's budget by default - right for a model's look, wrong for this loop, which
-  -- paces itself and must hand back a handle at the caller's budget_ms (scripts/test-remote-call-bound.lua).
-  -- THE LAST WORD IS A STATUS READ, never an assumption: a command that settled while this call looked
-  -- (or before it asked) answers its own result, exactly as the synchronous path did. Only a command that
-  -- is STILL RUNNING is adopted below.
-  local final = toolslib.dispatch(memory, "operation", { action = "status", id = id, wait_ms = 0 }, "master", ctx)
-  if type(final) == "table" and (final.settled == true or tostring(final.state or "") == "settled") then
-    local final_answer = adopted_result(id, author, caller, final)
-    adopted_changes(watched, final_answer)
-    if #reaped > 0 then
-      final_answer.reaped = reaped
-      final_answer.reaped_note = "an earlier adopted command of yours outlived the ceiling this node gave "
-        .. "it and was stopped on this call: " .. table.concat(reaped, ", ")
-    end
-    return final_answer
-  end
-  -- ADOPTION HAPPENS HERE, AND ONLY HERE (review r2, MUST 1): a command that answered its own result above
-  -- never reaches this line, so a short call is never adopted, holds no adopted slot and can never be
-  -- refused by the adopted limit. The limit and the record apply to the call that OUTLIVED the hold.
-  local open, list_problem, _, running_now = adopted_open(caller, author)
-  -- A REFUSAL MUST NOT LEAVE WORK RUNNING (verification r2, MUST 1). The command has already started by
-  -- the time these two refusals can fire, so each of them STOPS what it refuses - otherwise a refused
-  -- call silently kept a slot and made the next short command fail with the same refusal (measured: one
-  -- adopted command, a second refused, and every later call refused with open=2).
-  local function stop_started(why)
-    -- OBSERVED, NEVER ASSUMED (review r3, small item): the peer's cancel is a REQUEST - it sets the flag
-    -- and answers a snapshot that still says running - so answering stopped=true unobserved would be the
-    -- same lie MUST 1 removed from the caller's cancel. Bounded: five calls with a doubling backoff.
-    toolslib.dispatch(memory, "operation", { action = "cancel", id = id }, "master", ctx)
-    local pause = 200
-    local seen = "running"
-    for _ = 1, 5 do
-      local state = toolslib.dispatch(memory, "operation", { action = "status", id = id, wait_ms = 0 }, "master", ctx)
-      if type(state) == "table" then
-        seen = tostring(state.state or "running")
-        if state.settled == true or seen == "cancelled" or state.cancelled == true then
-          why.stopped = true
-          why.state = seen
-          return why
-        end
-      end
-      if host.sleep then host.sleep(pause) end
-      pause = math.min(pause * 2, 800)
-    end
-    -- It would not stop: say so, name what was seen, and let the caller act on the id.
-    why.stopped = false
-    why.cancel_requested = true
-    why.state = seen
-    why.note = tostring(why.note or "") .. " The stop was REQUESTED but not observed: the operation may "
-      .. "still be running as " .. id .. " - check it, then cancel it by that id."
-    return why
-  end
-  if open == nil then
-    return stop_started({ error = "remote_adopted_unknown", effect = "none", detail = list_problem,
-      operation_id = id,
-      note = "the command outlived the hold but this node could not read which of your operations are "
-        .. "running there, so it did not adopt the handle: the command was stopped (operation " .. id
-        .. ") rather than left running unsupervised. Nothing is re-run by this answer." })
-  end
-  if open >= MAX_ADOPTED_OPEN then
-    -- The command ran for the hold and is stopped here. Its effect is UNKNOWN, never "none": it ran.
-    local why = stop_started({ error = "remote_adopted_limit", effect = "unknown", open = open,
-      limit = MAX_ADOPTED_OPEN, operation_id = id, node = nodeslib.node_name() })
-    local output = adopted_result(id, author, caller, nil)
-    why.stdout = refusal_tail(output.stdout)
-    why.stderr = refusal_tail(output.stderr)
-    why.ran_s = math.floor(waited / 1000)
-    -- ONE FIELD (remote-waiting-costs-no-turns, item 2): `fix` is the field the refusal contract renders (refusal.lua
-    -- M.finalize keeps it, and the fix chain reads fields.fix before anything else). `note` was the same sentence again,
-    -- beside the output, so it is dropped here, with the stop sentence stop_started may have left in it.
-    why.note = nil
-    why.fix = limit_note(why, running_now, why.ran_s)
-    return why
-  end
-  local adoption_index = adopted_index_read(caller) or {}
-  adoption_index[id] = tonumber(host.now and host.now() or 0) or 0
-  local adoption_commands = adopted_commands_read(caller)
-  adoption_commands[id] = persisted_command(command)
-  adopted_index_write(caller, adoption_index, adoption_commands)
-  local answer = { state = "pending", op = id, operation_id = id, node = nodeslib.node_name(), tool = "bash",
-    waited_s = math.floor(waited / 1000), adopted = true, timeout_seconds = seconds,
-    -- One handle (bash contract steps 5-6): a peer's long command is resumed, paged and stopped exactly like a
-    -- local one, so the note names wait/read/cancel and no `remote operation` spelling.
-    note = "the command outlived the relay hold and is still running on that node as operation "
-      .. id .. ": in a script, wait(op) resumes it, read(op) pages its output and cancel(op) stops it. "
-      .. "Nothing was re-run." }
-  if #reaped > 0 then
-    answer.reaped = reaped
-    answer.reaped_note = "an earlier adopted command of yours outlived the ceiling this node gave it and "
-      .. "was stopped on this call: " .. table.concat(reaped, ", ")
-  end
-  return answer
-end
-
 -- `request` is the decoded signed body of a peer call, so the capability can see the two fields the
 -- caller's own process stamped there (read_pages, record_change, M.remote_call) without any of them
 -- reaching `args`, which is what the model wrote.
@@ -1733,7 +1215,8 @@ local function node_capability(capability, args, caller, request)
     end
     local results = {}
     for index, entry in ipairs(calls) do
-      local ran, value = pcall(node_capability, entry.capability, type(entry.args) == "table" and entry.args or {}, caller)
+      -- The signed body travels with each entry (its project, read_pages), as it would with the call alone.
+      local ran, value = pcall(node_capability, entry.capability, type(entry.args) == "table" and entry.args or {}, caller, request)
       results[index] = ran and value or { error = tostring(value) }
     end
     return { batch = 1, results = results }
@@ -1813,8 +1296,42 @@ local function node_capability(capability, args, caller, request)
       session_id=tostring(args.parent_session_id or ""), remote=true,
       placement=args.placement,
     })
+  elseif capability == "operation" then
+    -- MIGRATION (mission peer-is-local, owner: that mission; REMOVE in P6, at the latest 2027-01-15): a caller older
+    -- than P2 asks about a handle it holds on this node as the capability `operation` ({action, id, ...}). It is
+    -- answered by the handle route, which admits the handle actions only - a `start` from it is refused there.
+    return wa_peer_handle(args, caller)
   end
   return wa_peer_dispatch(capability, args, caller, author, request)
+end
+
+-- THE HANDLE ROUTE, SERVED (mission peer-is-local, P2). A verified peer asks about an op of ITS OWN on this node -
+-- the one a bash it sent here answered as {state:"pending", op} - with the action and the id. It is answered by this
+-- node's supervisor (lua/core/tools.lua supervise) in the peer's own session (`peer:<node_id>`, the session that
+-- owns every op a peer call started here), so a peer reads, waits for and cancels its own work and nobody else's.
+-- The same actions a local handle has, and no `start`: work is started by bash, never through a handle.
+function wa_peer_handle(args, caller)
+  args = type(args) == "table" and args or {}
+  caller = caller or {}
+  local author = nodeslib.author_of(caller)
+  if not author then return { error = "forbidden_role" } end
+  local action = tostring(args.action or "status")
+  local handle = dofile("lua/core/handle.lua")
+  if not handle.ACTIONS[action] then
+    return { error = "handle_action_unknown", action = action, effect = "none",
+      note = "a handle answers status, wait, await, read, cancel, list and background; work starts with bash" }
+  end
+  if args.scope == "node" then
+    return { error = "peer_node_scope_not_granted", effect = "none", caller = tostring(caller.node_id or ""),
+      note = "a node-wide scope over the mesh needs this node's explicit grant to that peer; none is configured, so the request is refused rather than served" }
+  end
+  local copy = {}
+  for key, value in pairs(args) do copy[key] = value end
+  copy.action = action
+  local role = users.normalize(caller.role)
+  local ctx = { user_id = author, node_id = nodeslib.node_name(), peer_call = true, role = role,
+    session_id = "peer:" .. tostring(caller.node_id or "unknown") }
+  return toolslib.supervise(memory, copy, role, ctx)
 end
 
 -- A peer acts in ITS OWN peer-session scope (session isolation, finding 3).
@@ -1832,6 +1349,20 @@ end
 function wa_peer_dispatch(capability, args, caller, author, request)
   args = args or {}
   caller = caller or {}
+  -- MIGRATION (mission peer-is-local, owner: that mission; REMOVE in P6, at the latest 2027-01-15): a caller older than
+  -- P1 still puts its own words into args - `budget_ms` (the relay hold it asked an adopter to keep), `cwd_project` (its
+  -- session directory) and `cwd_source`. None is an argument of the tool, and this node's dispatch refuses an undeclared
+  -- name, so they are taken out here, once, and `cwd_project` is read as the project the signed body names today.
+  -- Victor 16/12 (decision 2): a mixed fleet keeps working until every node runs the release that removes this.
+  local legacy_project
+  if type(args) == "table" and (args.budget_ms ~= nil or args.cwd_project ~= nil or args.cwd_source ~= nil) then
+    local copy = {}
+    for key, value in pairs(args) do
+      if key ~= "budget_ms" and key ~= "cwd_project" and key ~= "cwd_source" then copy[key] = value end
+    end
+    if type(args.cwd_project) == "string" and args.cwd_project ~= "" then legacy_project = args.cwd_project end
+    args = copy
+  end
   local peer_session = "peer:" .. tostring(caller.node_id or "unknown")
   -- Node scope over the mesh is not ours to give: it is this node's policy's (a grant that names the peer),
   -- and no such grant surface exists yet - so a peer asking for one is refused by name rather than served,
@@ -1840,60 +1371,55 @@ function wa_peer_dispatch(capability, args, caller, author, request)
     return { error = "peer_node_scope_not_granted", effect = "none", caller = tostring(caller.node_id or ""),
       note = "a node-wide scope over the mesh needs this node's explicit grant to that peer; none is configured, so the request is refused rather than served" }
   end
-  -- A peer that named a budget asked for its work to be ADOPTED rather than killed
-  -- (change/remote-pending, item 1). The budget travels in the signed body, so it is the caller's own
-  -- word and nothing on the path can raise it. Only bash needs it: operation start answers a receipt
-  -- at once, and a batch is read-only on the wire. This sits in THIS function - the one seam both the
-  -- relay's own dispatch (node_capability's fallthrough) and a test can reach - so what is checked is
-  -- what runs.
-  -- WHERE THIS CALL RUNS ON THIS NODE (mission remote-bash-runs-in-the-project, points 2 and 4).
-  -- cwd_project is the directory the CALLER means, and it is a path on the caller's machine: it is not a
-  -- directory HERE just because it is one there. An explicit cwd is the caller's own answer and is used as
-  -- given; otherwise the one resolver decides against this node's own disk - this node's mapping of that
-  -- project, the same path when it exists here, else this node's own default directory - with effective_cwd
-  -- and cwd_source saying which answered.
-  -- QUIET WHEN NOTHING WAS ASKED (Victor's ruling 15/12): the caller named no cwd, so a project this node
-  -- lacks is a hint it cannot use, not a request it substituted - the answer carries effective_cwd and
-  -- cwd_source ("node") and no sentence. Measured 15/12: every peer bash from /home/victor answered a
-  -- cwd_note + fix, even `cd <dir> && ...`. A mapping that points nowhere IS a node-recorded directory: it
-  -- travels as the cwd and the operation layer substitutes it, so cwd_note has ONE writer -
-  -- rust/wa-operation's substitution_note (laws 17/21).
-  -- It sits above the adoption branch because adoption forwards this call to operation start, and a caller's
-  -- project field is not a field of that tool.
-  if CWD_PROJECT_CAPABILITIES[capability] and type(args) == "table"
-      and type(args.cwd_project) == "string" and args.cwd_project ~= "" then
-    local wanted = args.cwd_project
-    local copy = {}
-    for key, value in pairs(args) do if key ~= "cwd_project" then copy[key] = value end end
-    args = copy
-    if args.cwd == nil or args.cwd == "" then
-      local resolved = project_map.resolve(wanted) or {}
-      if type(resolved.cwd) == "string" and resolved.cwd ~= "" then
-        args.cwd, args.cwd_source = resolved.cwd, resolved.source
-      elseif type(resolved.mapped) == "string" and resolved.mapped ~= "" then
-        args.cwd, args.cwd_source = resolved.mapped, "project_map"
-      end
-    end
-  end
-  if capability == "bash" and type(args) == "table" and tonumber(args.budget_ms) then
-    return adopt_bash(args, caller, author, request)
-  end
   -- The caller's role, not a hard-coded one: `verify_peer` proved it is a master, and passing
   -- the proof through means a future caller that is not a master cannot inherit these tools by
   -- accident - it would have to be granted, not merely un-refused.
-  return toolslib.dispatch(memory, capability, args, users.normalize(caller.role), {
+  local role = users.normalize(caller.role)
+  local ctx = {
     user_id = author,
     node_id = nodeslib.node_name(),
     peer_call = true,
+    role = role,
     session_id = peer_session,
     -- What the CALLER's own process stated about this session, read from the signed body (M.remote_call)
     -- and never from `args`: the page of a file that session was served on THIS node (`read_pages`),
-    -- and whether it wants the before/after text back so the change can be recorded in its own session
-    -- (`record_change`). Both are the caller's word about itself - the only place that word can come
-    -- from, since a peer cannot say what someone else's session was shown.
+    -- whether it wants the before/after text back so the change can be recorded in its own session
+    -- (`record_change`), and the directory its session works in (`project`). All three are the caller's
+    -- word about itself - the only place that word can come from. `project` is a path on the CALLER's
+    -- machine: lua/core/tools.lua's one cwd resolver (session_dir) maps it on THIS node's disk, the same
+    -- resolver a local call meets, so a peer call and a local call cannot choose a directory two ways.
     read_pages = type(request) == "table" and request.read_pages or nil,
     record_change = type(request) == "table" and request.record_change == true or nil,
-  })
+    project = (type(request) == "table" and type(request.project) == "string" and request.project ~= ""
+      and request.project) or legacy_project or nil,
+  }
+  -- ONE DISPATCH (mission peer-is-local, P1). Every capability runs through toolslib.dispatch exactly as
+  -- a local call does. A bash is the one call whose work can outlive the transport's hold, so it takes the
+  -- path a LOCAL script's bash takes - lua/core/codemode_pending.lua's invoke: the bash executor starts the
+  -- command as a managed operation, waits for it, and answers either its own result or the same
+  -- {state:"pending", op} handle a local long call answers. The wait is the caller's wait_s when it named one,
+  -- never longer than the transport can hold the call (nodes.RELAY_PEER_BUDGET_MS, THIS node's own
+  -- constant: the transport adds nothing to args). The adoption path that used to run here - a second
+  -- implementation with its own field filter, ceiling, slot limit and reaper - is gone; the timeout, the
+  -- fields and the refusals are the local call's.
+  if capability == "bash" and type(args) == "table" then
+    local pending = reload.require("lua/core/codemode_pending.lua")
+    local params = {}
+    for key, value in pairs(args) do if key ~= "wait_s" then params[key] = value end end
+    local hold_s = math.floor(nodeslib.RELAY_PEER_BUDGET_MS / 1000)
+    local wait_s = tonumber(args.wait_s)
+    wait_s = (wait_s and wait_s >= 0) and math.min(wait_s, hold_s) or hold_s
+    local function dispatch(name, call_args, raw)
+      return toolslib.dispatch(memory, name, call_args, role, ctx, raw)
+    end
+    -- The peer session's own handle scope. No session is named on the records: a peer session has no
+    -- conversation here to wake (lua/core/handle_wake.lua skips a record without one), and the caller owns
+    -- the wait. begin() settles what already finished, so the open count is what really still runs.
+    local opts = { ctx = ctx, scope = host.sha256("peer-scope:" .. peer_session), dispatch = dispatch }
+    pending.begin(dispatch, opts)
+    return pending.invoke(dispatch, opts, "bash", params, json.encode(params), wait_s, nil)
+  end
+  return toolslib.dispatch(memory, capability, args, role, ctx)
 end
 
 -- A verified call's answer is signed by this node over the caller's request signature and the reply
@@ -2068,16 +1594,13 @@ local MANAGED_CAPABILITIES = { status=true, set_role=true, read=true, write=true
   -- roster attestation grades it `call`, the strongest grant, which is the right price for
   -- installing a runtime rather than inheriting `control`'s price for a shell.
   update=true,
-  -- `operation`, restored 2026-11-10. Measured cause of its loss: this list never named it (it
-  -- was created whole in 6342ce8b, 2026-09-20, and `operation` has not been in it since); the
-  -- call that worked on 2026-11-04 reached an *unbound* node, where `enrollment.managed()` was
-  -- false and this list did not run at all. Binding the node switched the gate on and the call
-  -- became `capability_not_granted`. The `operation` tool is master-only in dispatch
-  -- (`lua/core/tools.lua`, `forbidden_for_role`), so admitting the name admits masters only.
   -- What this node accepts for the asking caller (item 7 of the node-ops round). A READ: it runs the
   -- same catalogue the node's own gate answers from, admits no call, and is the answer `tools.nodes`
   -- asks a peer for - without it every peer reported capabilities = [] whatever it could do.
   capabilities=true,
+  -- MIGRATION (mission peer-is-local, owner: that mission; REMOVE in P6, at the latest 2027-01-15): a caller older than
+  -- P2 follows a handle on this node through the capability `operation`; node_capability answers it from the handle
+  -- route (wa_peer_handle), never from a tool - the tool is retired (lua/core/retired.lua).
   operation=true,
   -- The two halves of ONE transfer between nodes (lua/core/remote_transfer.lua, mission
   -- files-move-between-nodes): `fetch_chunk` serves a bounded piece of a path this node holds and
@@ -2147,7 +1670,11 @@ end
 function wa_node_call(payload, from, public_key, ts, signature, mesh)
   local ok, request = pcall(json.decode, payload)
   if not ok or type(request) ~= "table" then return json.encode({ error = "bad_request" }) end
-  local capability = request.capability or ""
+  -- The signed handle route (lua/core/nodes.lua M.handle_call): a body that names `route = "handle"` and no capability.
+  -- It is admitted as what it follows - a bash this caller started here - so a managed node's list and the mesh grade
+  -- it as `bash`, and it is answered by wa_peer_handle, never by a tool.
+  local route_handle = request.route == "handle" and request.capability == nil
+  local capability = route_handle and "bash" or (request.capability or "")
   if capability == "" then return json.encode({ error = "bad_request" }) end
   if capability == "remote" then return json.encode({ error = "remote_cannot_recurse" }) end
   -- The roster's basis for this call. Resolved before the caller's own signature is verified only
@@ -2180,12 +1707,15 @@ function wa_node_call(payload, from, public_key, ts, signature, mesh)
       -- The one line that says the mesh widened the managed list, and for what.
       emit({ type = "log", message = "mesh admission: " .. capability .. " admitted by the " .. verb .. " verb" })
     end
-    enrollment.audit(caller, capability, "started")
-    local ran, result = pcall(node_capability, capability, request.args, caller, request)
-    enrollment.audit(caller, capability, ran and not result.error and "completed" or "failed")
+    enrollment.audit(caller, route_handle and "handle" or capability, "started")
+    local ran, result
+    if route_handle then ran, result = pcall(wa_peer_handle, request.handle, caller)
+    else ran, result = pcall(node_capability, capability, request.args, caller, request) end
+    enrollment.audit(caller, route_handle and "handle" or capability, ran and not result.error and "completed" or "failed")
     if not ran then return answer({ error = tostring(result) }) end
     return answer(result)
   end
+  if route_handle then return answer(wa_peer_handle(request.handle, caller)) end
   return answer(node_capability(capability, request.args, caller, request))
 end
 

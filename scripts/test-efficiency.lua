@@ -313,9 +313,9 @@ local parallel_b=tools.await_parallel_bash(batch['parallel-b'].operation_id,'mas
 check(parallel_a.ok and parallel_a.stdout:find('parallel%-a')
   and parallel_b.ok and parallel_b.stdout:find('parallel%-b'),'parallel results preserve each tool call output')
 -- A single await waits for the existing operation, never launches another one.
-local op=tools.dispatch(memory,'operation',{action='start',command='echo fixture',timeout_seconds=10},'master',{session_id=sid})
+local op=tools.supervise(memory, {action='start',command='echo fixture',timeout_seconds=10},'master',{session_id=sid})
 check(op.operation_id~=nil,'operation launched')
-r=tools.dispatch(memory,'operation',{action='await',id=op.operation_id},'master',{session_id=sid})
+r=tools.supervise(memory, {action='await',id=op.operation_id},'master',{session_id=sid})
 check(r.settled and r.ok,'await returns settled evidence without model polling')
 -- Turn-signal #43: an await answers IDS AND STATE by default and hands over a BODY only when it was
 -- asked for, so a caller listing four settled operations does not pay for four logs. Both halves are
@@ -323,13 +323,13 @@ check(r.settled and r.ok,'await returns settled evidence without model polling')
 check(r.stdout==nil and r.output_omitted==true and tonumber(r.stdout_omitted or 0)>0
   and tostring(r.output_hint):find('output=true',1,true)~=nil,
   'the default await omits the body and says so: '..json.encode({omitted=r.output_omitted,bytes=r.stdout_omitted,hint=r.output_hint}))
-local asked=tools.dispatch(memory,'operation',{action='await',id=op.operation_id,output=true,max_bytes=4096},'master',{session_id=sid})
+local asked=tools.supervise(memory, {action='await',id=op.operation_id,output=true,max_bytes=4096},'master',{session_id=sid})
 check(asked.settled and asked.ok and type(asked.stdout)=='string' and asked.stdout:find('fixture',1,true),
   'and hands the body over when the caller asks for it: '..json.encode({settled=asked.settled,stdout=asked.stdout}))
-check(tools.dispatch(memory,'operation',{action='await',id=op.operation_id},'guest').error~=nil,'await respects role gate')
-local unicode=tools.dispatch(memory,'operation',{action='start',command="printf '\\303\\251'",timeout_seconds=10},'master')
-assert(tools.dispatch(memory,'operation',{action='await',id=unicode.operation_id},'master').ok)
-local byte=json.decode(output.project('operation',tools.dispatch(memory,'operation',{action='read',id=unicode.operation_id,stream='stdout',offset=0,limit=1},'master')))
+check(tools.supervise(memory, {action='await',id=op.operation_id},'guest').error~=nil,'await respects role gate')
+local unicode=tools.supervise(memory, {action='start',command="printf '\\303\\251'",timeout_seconds=10},'master')
+assert(tools.supervise(memory, {action='await',id=unicode.operation_id},'master').ok)
+local byte=json.decode(output.project('operation',tools.supervise(memory, {action='read',id=unicode.operation_id,stream='stdout',offset=0,limit=1},'master')))
 check(byte.text_lossy and byte.content_base64=='ww==' and byte.next_offset==1,'model-facing operation page exposes exact bytes rather than silent UTF-8 damage')
 local bigid=memory.append_turn(sid,{role='user',content=string.rep('large exact é evidence ',4000)})
 local bigrows=memory.session_messages(sid,{limit=1});bigid=bigrows[1].id

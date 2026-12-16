@@ -22,6 +22,7 @@ M.NAMES = {
 
 -- The refusal, exactly (docs/BATCH-TOOLS.md quotes this string; scripts/test-retire-many.lua asserts it).
 function M.text(name)
+  if M.TOOLS[name] then return M.TOOLS[name] end
   local base = M.NAMES[name]
   if not base then return nil end
   return 'retired: batch in code mode - Promise.all(items.map(x => tools.' .. base .. '(x)))'
@@ -54,40 +55,13 @@ function M.verb_text(argv)
     .. "\n  use: " .. entry.use .. " [--commit <sha>]   (wa factory --help lists the seven verbs)"
 end
 
--- A TOOL LEAVING THE MODEL'S LIST, WITH A WINDOW (law 21: a migration with an owner and a removal date beside it).
--- `operation` stays the node's - the operator, a peer's adoption of a long bash, fleetview and the pending layer
--- all dispatch it - but a model is given ONE command tool (bash contract step 5, Victor 29/11 + 15/12: measured
--- 29/11, 12,407 operation calls beside 71,957 bash calls, 283 of them an invented action). Until the window
--- closes a script that still writes tools.operation(...) is answered, with the one-line hint below; after it the
--- name is refused BY NAME with the same sentence (codemode's unknown-name answer and envelope's), and the
--- dispatcher - the node's own caller - is untouched either way. Owner of the model-side spelling:
--- lua/core/codemode_pending.lua (wait/read/cancel/pending). Removal date of the window: 2027-01-31.
-M.WINDOW = {
-  operation = { closes = '2027-01-31',
-    use = 'bash({command, wait_s:0}) starts work; wait(op) waits for it, read(op, {offset}) pages its output, cancel(op) stops it, pending() lists it' },
+-- A TOOL RETIRED WITH NO TOOL OF ITS OWN SHAPE (mission peer-is-local P2; Victor 16/12: "operation is legacy, we will only
+-- have bash, so remove legacy code, no zombies"). One line per name, refused BY NAME by every reader of M.text (the
+-- dispatcher, a peer capability, a script's tools.<name>, the envelope): nothing runs and nothing is unknown. Kept out
+-- of M.NAMES on purpose - that table is the batch tools' (every key there is a word no code may spell, and the
+-- supervisor's own host function is still called `operation`).
+M.TOOLS = {
+  operation = 'retired: operation - bash({command, wait_s:0}) starts work; wait(op) waits for it, read(op, {offset}) pages its output, cancel(op) stops it, pending() lists it',
 }
-
-local function today() return os.date('!%Y-%m-%d') end
-
--- Is <name> leaving the model's list and still answered? `now` (YYYY-MM-DD, UTC) is for a test.
-function M.window_open(name, now)
-  local entry = M.WINDOW[name]
-  if not entry then return false end
-  return tostring(now or today()) <= entry.closes
-end
-
--- The one line a call made during the window carries, or nil.
-function M.window_hint(name, now)
-  if not M.window_open(name, now) then return nil end
-  local entry = M.WINDOW[name]
-  return 'tools.' .. name .. ' leaves the model\'s tools on ' .. entry.closes .. ': ' .. entry.use
-end
-
--- The refusal once the window has closed, or nil (still open, or not a name with a window).
-function M.window_closed_text(name, now)
-  local entry = M.WINDOW[name]
-  if not entry or M.window_open(name, now) then return nil end
-  return 'retired: ' .. name .. ' left the model\'s tools on ' .. entry.closes .. ' - ' .. entry.use
-end
 
 return M

@@ -451,7 +451,6 @@
         "scripts/test-features-never-silent.lua",
         "scripts/test-federation.lua",
         "scripts/test-field-names-edit.lua",
-        "scripts/test-field-names-operation.lua",
         "scripts/test-field-names-remote.lua",
         "scripts/test-file-tool-node.lua",
         "scripts/test-fixture-provider-isolation.lua",
@@ -547,7 +546,6 @@
         "scripts/test-one-run-path.lua",
         "scripts/test-oneroot.lua",
         "scripts/test-opening.lua",
-        "scripts/test-operation-answer-not-a-raise.lua",
         "scripts/test-operation-blocked-on.lua",
         "scripts/test-operation-cpu-priority.lua",
         "scripts/test-operation-cwd.lua",
@@ -563,8 +561,7 @@
         "scripts/test-path-guard-canary.lua",
         "scripts/test-path-guard.lua",
         "scripts/test-peer-bash-changes.lua",
-        "scripts/test-peer-bash-field-names-itself.lua",
-        "scripts/test-peer-project-cwd.lua",
+        "scripts/test-peer-is-local.lua",
         "scripts/test-peer-tools-where.lua",
         "scripts/test-pending-identity.lua",
         "scripts/test-presence-beat-claims.lua",
@@ -604,7 +601,6 @@
         "scripts/test-release-rehearse-ring.lua",
         "scripts/test-release-rehearse.lua",
         "scripts/test-release-waive.lua",
-        "scripts/test-remote-call-bound.lua",
         "scripts/test-remote-call-shape.lua",
         "scripts/test-remote-edit.lua",
         "scripts/test-remote-exit-in-summary.lua",
@@ -1011,6 +1007,83 @@
       ]
     },
     {
+      "id": "lua-core-handle",
+      "kind": "lua",
+      "paths": [
+        "lua/core/handle.lua"
+      ],
+      "checks": [
+        "anthropic-api-key",
+        "anthropic-subscription",
+        "bash-changes-pty",
+        "block-resize-pty",
+        "body-stall-replay-pty",
+        "chat-start-pty",
+        "cli-help",
+        "cli-leaves-no-supervisor",
+        "cli-scripted",
+        "copied-notice-pty",
+        "deploy-alive-hold",
+        "deploy-child",
+        "deploy-release-node",
+        "deploy-shipped",
+        "deploy-wait",
+        "diff-card-contrast-pty",
+        "diff-card-pty",
+        "drag-selects-pty",
+        "fast-pin",
+        "fast-row-environment",
+        "fence-card-pty",
+        "health-waiting-on-op",
+        "jump-to-bottom-pty",
+        "links-plugin-pty",
+        "lua-tree-manifest",
+        "mcp-list-pty",
+        "mission-amend",
+        "mission-amend-resume",
+        "mission-verb",
+        "node-pins",
+        "nodes-probe-not-attached",
+        "nodes-probe-real",
+        "one-release-path",
+        "one-turn",
+        "operation-status-waits",
+        "outbox-component",
+        "pinned-request-pty",
+        "prompt-docs",
+        "prove-environment",
+        "publish-artifacts",
+        "reasoning-midrun-pty",
+        "reflow-blocks-pty",
+        "regenerate",
+        "release-sign",
+        "run-block-pty",
+        "run-live-pty",
+        "run-logged-once",
+        "script-output-pty",
+        "session-isolation",
+        "session-park",
+        "sessions-midrun-pty",
+        "sessions-switch-pty",
+        "ship-check",
+        "status-limits-pty",
+        "status-midrun-pty",
+        "status-watcher-line",
+        "term-remote-pty",
+        "tmp-cleanliness",
+        "tool-env-allow",
+        "tui-chrome-pty",
+        "undo-pty",
+        "undo-remote-pty",
+        "update-check-reaps",
+        "update-from-to",
+        "update-one-owner",
+        "whatsapp-go-retired",
+        "wheel-lines-pty"
+      ],
+      "note": "one lua/core file (factory-steps-1-3 C3, selection first): its whole-node rows are kept only when their node loads it (scripts/lib/whole-node-rows.sh), the checks that read it come from the ledger, and the Lua rows that read it from records/rows.tsv"
+    },
+    {
       "id": "lua-vendor",
       "kind": "lua",
       "paths": [
@@ -1169,7 +1242,6 @@
         "scripts/test-federated-connector-read-node.lua",
         "scripts/test-federation.lua",
         "scripts/test-field-names-edit.lua",
-        "scripts/test-field-names-operation.lua",
         "scripts/test-field-names-remote.lua",
         "scripts/test-file-tool-node.lua",
         "scripts/test-fixture-provider-isolation.lua",
@@ -1294,7 +1366,6 @@
         "scripts/test-one-run-path.lua",
         "scripts/test-oneroot.lua",
         "scripts/test-opening.lua",
-        "scripts/test-operation-answer-not-a-raise.lua",
         "scripts/test-operation-blocked-on.lua",
         "scripts/test-operation-cpu-priority.lua",
         "scripts/test-operation-cwd.lua",
@@ -1310,9 +1381,8 @@
         "scripts/test-path-guard-canary.lua",
         "scripts/test-path-guard.lua",
         "scripts/test-peer-bash-changes.lua",
-        "scripts/test-peer-bash-field-names-itself.lua",
         "scripts/test-peer-deploy-wait.lua",
-        "scripts/test-peer-project-cwd.lua",
+        "scripts/test-peer-is-local.lua",
         "scripts/test-peer-tools-where.lua",
         "scripts/test-pending-identity.lua",
         "scripts/test-policy-merge-shape.lua",
@@ -1359,7 +1429,6 @@
         "scripts/test-release-sign.lua",
         "scripts/test-release-waive.lua",
         "scripts/test-release.lua",
-        "scripts/test-remote-call-bound.lua",
         "scripts/test-remote-call-shape.lua",
         "scripts/test-remote-edit.lua",
         "scripts/test-remote-exit-in-summary.lua",
@@ -2038,7 +2107,6 @@
         "scripts/test-features-never-silent.lua",
         "scripts/test-federation.lua",
         "scripts/test-field-names-edit.lua",
-        "scripts/test-field-names-operation.lua",
         "scripts/test-field-names-remote.lua",
         "scripts/test-file-tool-node.lua",
         "scripts/test-fixture-provider-isolation.lua",
@@ -2133,7 +2201,6 @@
         "scripts/test-observability.lua",
         "scripts/test-one-run-path.lua",
         "scripts/test-opening.lua",
-        "scripts/test-operation-answer-not-a-raise.lua",
         "scripts/test-operation-blocked-on.lua",
         "scripts/test-operation-cpu-priority.lua",
         "scripts/test-operation-cwd.lua",
@@ -2149,8 +2216,7 @@
         "scripts/test-path-guard-canary.lua",
         "scripts/test-path-guard.lua",
         "scripts/test-peer-bash-changes.lua",
-        "scripts/test-peer-bash-field-names-itself.lua",
-        "scripts/test-peer-project-cwd.lua",
+        "scripts/test-peer-is-local.lua",
         "scripts/test-peer-tools-where.lua",
         "scripts/test-pending-identity.lua",
         "scripts/test-presence-beat-claims.lua",
@@ -2190,7 +2256,6 @@
         "scripts/test-release-rehearse-ring.lua",
         "scripts/test-release-rehearse.lua",
         "scripts/test-release-waive.lua",
-        "scripts/test-remote-call-bound.lua",
         "scripts/test-remote-call-shape.lua",
         "scripts/test-remote-edit.lua",
         "scripts/test-remote-exit-in-summary.lua",
@@ -5927,17 +5992,6 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
-      "id": "row-field-names-operation",
-      "kind": "test",
-      "paths": [
-        "scripts/test-field-names-operation.lua"
-      ],
-      "checks": [
-        "scripts/test-field-names-operation.lua"
-      ],
-      "note": "a Lua row: changing it re-runs only itself"
-    },
-    {
       "id": "row-field-names-remote",
       "kind": "test",
       "paths": [
@@ -7971,17 +8025,6 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
-      "id": "row-operation-answer-not-a-raise",
-      "kind": "test",
-      "paths": [
-        "scripts/test-operation-answer-not-a-raise.lua"
-      ],
-      "checks": [
-        "scripts/test-operation-answer-not-a-raise.lua"
-      ],
-      "note": "a Lua row: changing it re-runs only itself"
-    },
-    {
       "id": "row-operation-blocked-on",
       "kind": "test",
       "paths": [
@@ -8180,17 +8223,6 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
-      "id": "row-peer-bash-field-names-itself",
-      "kind": "test",
-      "paths": [
-        "scripts/test-peer-bash-field-names-itself.lua"
-      ],
-      "checks": [
-        "scripts/test-peer-bash-field-names-itself.lua"
-      ],
-      "note": "a Lua row: changing it re-runs only itself"
-    },
-    {
       "id": "row-peer-deploy-wait",
       "kind": "test",
       "paths": [
@@ -8202,13 +8234,13 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
-      "id": "row-peer-project-cwd",
+      "id": "row-peer-is-local",
       "kind": "test",
       "paths": [
-        "scripts/test-peer-project-cwd.lua"
+        "scripts/test-peer-is-local.lua"
       ],
       "checks": [
-        "scripts/test-peer-project-cwd.lua"
+        "scripts/test-peer-is-local.lua"
       ],
       "note": "a Lua row: changing it re-runs only itself"
     },
@@ -8880,17 +8912,6 @@
       ],
       "checks": [
         "scripts/test-release-waive.lua"
-      ],
-      "note": "a Lua row: changing it re-runs only itself"
-    },
-    {
-      "id": "row-remote-call-bound",
-      "kind": "test",
-      "paths": [
-        "scripts/test-remote-call-bound.lua"
-      ],
-      "checks": [
-        "scripts/test-remote-call-bound.lua"
       ],
       "note": "a Lua row: changing it re-runs only itself"
     },
@@ -12378,6 +12399,7 @@
         "run-live-pty",
         "run-logged-once",
         "script-output-pty",
+        "scripts/test-peer-is-local.lua",
         "session-isolation",
         "session-park",
         "sessions-midrun-pty",
@@ -15063,6 +15085,7 @@
         "run-live-pty",
         "run-logged-once",
         "script-output-pty",
+        "scripts/test-peer-is-local.lua",
         "session-isolation",
         "session-park",
         "sessions-midrun-pty",
@@ -19970,6 +19993,7 @@
         "run-live-pty",
         "run-logged-once",
         "script-output-pty",
+        "scripts/test-peer-is-local.lua",
         "session-isolation",
         "session-park",
         "sessions-midrun-pty",
@@ -21106,6 +21130,7 @@
         "run-live-pty",
         "run-logged-once",
         "script-output-pty",
+        "scripts/test-peer-is-local.lua",
         "session-isolation",
         "session-park",
         "sessions-midrun-pty",
@@ -23179,6 +23204,7 @@
         "run-block-pty",
         "run-live-pty",
         "script-output-pty",
+        "scripts/test-peer-is-local.lua",
         "session-isolation",
         "sessions-midrun-pty",
         "sessions-switch-pty",
@@ -24912,6 +24938,7 @@
         "run-live-pty",
         "run-logged-once",
         "script-output-pty",
+        "scripts/test-peer-is-local.lua",
         "session-isolation",
         "session-park",
         "sessions-midrun-pty",
@@ -63997,7 +64024,6 @@
         "scripts/test-features-never-silent.lua",
         "scripts/test-federation.lua",
         "scripts/test-field-names-edit.lua",
-        "scripts/test-field-names-operation.lua",
         "scripts/test-field-names-remote.lua",
         "scripts/test-file-tool-node.lua",
         "scripts/test-fixture-provider-isolation.lua",
@@ -64092,7 +64118,6 @@
         "scripts/test-observability.lua",
         "scripts/test-one-run-path.lua",
         "scripts/test-opening.lua",
-        "scripts/test-operation-answer-not-a-raise.lua",
         "scripts/test-operation-blocked-on.lua",
         "scripts/test-operation-cpu-priority.lua",
         "scripts/test-operation-cwd.lua",
@@ -64108,8 +64133,7 @@
         "scripts/test-path-guard-canary.lua",
         "scripts/test-path-guard.lua",
         "scripts/test-peer-bash-changes.lua",
-        "scripts/test-peer-bash-field-names-itself.lua",
-        "scripts/test-peer-project-cwd.lua",
+        "scripts/test-peer-is-local.lua",
         "scripts/test-peer-tools-where.lua",
         "scripts/test-pending-identity.lua",
         "scripts/test-presence-beat-claims.lua",
@@ -64149,7 +64173,6 @@
         "scripts/test-release-rehearse-ring.lua",
         "scripts/test-release-rehearse.lua",
         "scripts/test-release-waive.lua",
-        "scripts/test-remote-call-bound.lua",
         "scripts/test-remote-call-shape.lua",
         "scripts/test-remote-edit.lua",
         "scripts/test-remote-exit-in-summary.lua",
@@ -64434,7 +64457,6 @@
         "scripts/test-features-never-silent.lua",
         "scripts/test-federation.lua",
         "scripts/test-field-names-edit.lua",
-        "scripts/test-field-names-operation.lua",
         "scripts/test-field-names-remote.lua",
         "scripts/test-file-tool-node.lua",
         "scripts/test-fixture-provider-isolation.lua",
@@ -64529,7 +64551,6 @@
         "scripts/test-observability.lua",
         "scripts/test-one-run-path.lua",
         "scripts/test-opening.lua",
-        "scripts/test-operation-answer-not-a-raise.lua",
         "scripts/test-operation-blocked-on.lua",
         "scripts/test-operation-cpu-priority.lua",
         "scripts/test-operation-cwd.lua",
@@ -64545,8 +64566,7 @@
         "scripts/test-path-guard-canary.lua",
         "scripts/test-path-guard.lua",
         "scripts/test-peer-bash-changes.lua",
-        "scripts/test-peer-bash-field-names-itself.lua",
-        "scripts/test-peer-project-cwd.lua",
+        "scripts/test-peer-is-local.lua",
         "scripts/test-peer-tools-where.lua",
         "scripts/test-pending-identity.lua",
         "scripts/test-presence-beat-claims.lua",
@@ -64586,7 +64606,6 @@
         "scripts/test-release-rehearse-ring.lua",
         "scripts/test-release-rehearse.lua",
         "scripts/test-release-waive.lua",
-        "scripts/test-remote-call-bound.lua",
         "scripts/test-remote-call-shape.lua",
         "scripts/test-remote-edit.lua",
         "scripts/test-remote-exit-in-summary.lua",

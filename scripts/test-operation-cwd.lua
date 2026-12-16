@@ -19,8 +19,8 @@
 --      where its work runs.
 -- NOT covered here, said plainly: the SENDING half of a peer call (a live peer is forbidden to a mission and
 -- this row starts none). The receiving half it can hold - a call whose args carry `cwd` uses it and records
--- `source = "explicit"` - is case 3, and lua/core/tools.lua `peer_args_with_cwd` adds that argument from the
--- caller's own session directory.
+-- `source = "explicit"` - is case 3; a peer call's project (the signed body's `project`, never args) is
+-- scripts/test-peer-is-local.lua's.
 -- Hermetic: its own scratch home and its own directories; refuses to run in a real ~/.wasm-agent.
 local json = dofile('lua/vendor/json.lua')
 local paths = dofile('lua/core/paths.lua')
@@ -43,11 +43,13 @@ local run_dir, tree_dir, asked_dir = base .. '/run', base .. '/tree', base .. '/
 mkdir(run_dir); mkdir(tree_dir); mkdir(asked_dir)
 
 local function dispatch(name, args, ctx) return tools.dispatch(memory, name, args, 'master', ctx) end
+-- The supervisor itself (mission peer-is-local P2: the `operation` tool is retired; lua/core/tools.lua supervise).
+local function supervise(args, ctx) return tools.supervise(memory, args, 'master', ctx) end
 local function record(r, ctx)
   if type(r) ~= 'table' then return r end
   if type(r.effective_cwd) == 'string' then return r end
   if type(r.operation_id) ~= 'string' then return r end
-  return dispatch('operation', { action = 'status', id = r.operation_id }, ctx)
+  return supervise({ action = 'status', id = r.operation_id }, ctx)
 end
 
 -- 1. NO WORKTREE: the session's first run recorded `run_dir`; nothing else on this node knows it.
@@ -55,12 +57,12 @@ local plain = memory.start_session('', 'cwd row plain', { user_id = 'master' })
 check(memory.session_cwd(plain) == '', 'a session starts with no recorded directory')
 memory.set_session_cwd(plain, run_dir)
 local ctx1 = { session_id = plain, user_id = 'master' }
-local started = dispatch('operation', { action = 'start', command = 'pwd > where.txt', cwd = '' }, ctx1)
+local started = supervise({ action = 'start', command = 'pwd > where.txt', cwd = '' }, ctx1)
 check(type(started) == 'table' and type(started.operation_id) == 'string', 'the operation started: ' .. tostring(started and started.error))
 -- 6. THE RECEIPT ITSELF: the blocker's focus line.
 check(type(started.cwd_source) == 'string', 'the START receipt carries cwd_source: ' .. tostring(started.cwd_source))
 check(started.effective_cwd ~= nil, 'and effective_cwd: ' .. tostring(started.effective_cwd))
-local settled = dispatch('operation', { action = 'await', id = started.operation_id, wait_ms = 20000 }, ctx1)
+local settled = supervise({ action = 'await', id = started.operation_id, wait_ms = 20000 }, ctx1)
 settled = record(settled, ctx1)
 check(norm(settled.effective_cwd) == norm(run_dir),
   'the operation ran in the directory the session recorded, not the server\'s: got ' .. tostring(settled.effective_cwd)
@@ -83,8 +85,8 @@ check(norm(resumed) == norm(platform.cwd()), 'an attended run re-records the ter
 check(norm(resumed) ~= norm(run_dir), 'and not the directory the session started in: ' .. tostring(resumed))
 -- Now the person resumes from B: the session records B, and the work follows the person.
 memory.set_session_cwd(plain, asked_dir)
-local from_b = dispatch('operation', { action = 'start', command = 'pwd > where.txt', cwd = '' }, ctx1)
-from_b = record(dispatch('operation', { action = 'await', id = from_b.operation_id, wait_ms = 20000 }, ctx1), ctx1)
+local from_b = supervise({ action = 'start', command = 'pwd > where.txt', cwd = '' }, ctx1)
+from_b = record(supervise({ action = 'await', id = from_b.operation_id, wait_ms = 20000 }, ctx1), ctx1)
 check(norm(from_b.effective_cwd) == norm(asked_dir), 'and the work runs there: ' .. tostring(from_b.effective_cwd))
 check(from_b.cwd_source == 'session_run', 'still reported as the session\'s directory: ' .. tostring(from_b.cwd_source))
 for _, served in ipairs({ 'interactive', 'background', 'remote', 'job' }) do
@@ -95,13 +97,13 @@ for _, served in ipairs({ 'interactive', 'background', 'remote', 'job' }) do
   local kept = memory.session_cwd(plain)
   check(norm(kept) == norm(asked_dir), 'a node-served turn (' .. served .. ') does not overwrite it: ' .. tostring(kept))
 end
-local after_wake = dispatch('operation', { action = 'start', command = 'pwd > where.txt', cwd = '' }, ctx1)
-after_wake = record(dispatch('operation', { action = 'await', id = after_wake.operation_id, wait_ms = 20000 }, ctx1), ctx1)
+local after_wake = supervise({ action = 'start', command = 'pwd > where.txt', cwd = '' }, ctx1)
+after_wake = record(supervise({ action = 'await', id = after_wake.operation_id, wait_ms = 20000 }, ctx1), ctx1)
 check(norm(after_wake.effective_cwd) == norm(asked_dir), 'so work after a node-served turn still runs where the person was: ' .. tostring(after_wake.effective_cwd))
 memory.set_session_cwd(plain, run_dir)
 
 -- 4. RESUMED: the same record through `status`, after the settle.
-local again = dispatch('operation', { action = 'status', id = started.operation_id }, ctx1)
+local again = supervise({ action = 'status', id = started.operation_id }, ctx1)
 check(norm(again.effective_cwd) == norm(run_dir), 'a resumed handle reports the directory it started in: ' .. tostring(again.effective_cwd))
 
 -- 2. A WORKTREE STILL WINS: a bound checkout is a stronger statement than a starting directory.
@@ -109,14 +111,14 @@ local bound = memory.start_session('', 'cwd row bound', { user_id = 'master' })
 memory.set_session_worktree(bound, tree_dir)
 memory.set_session_cwd(bound, run_dir)
 local ctx2 = { session_id = bound, user_id = 'master' }
-local in_tree = dispatch('operation', { action = 'start', command = 'pwd > where.txt', cwd = '' }, ctx2)
-in_tree = record(dispatch('operation', { action = 'await', id = in_tree.operation_id, wait_ms = 20000 }, ctx2), ctx2)
+local in_tree = supervise({ action = 'start', command = 'pwd > where.txt', cwd = '' }, ctx2)
+in_tree = record(supervise({ action = 'await', id = in_tree.operation_id, wait_ms = 20000 }, ctx2), ctx2)
 check(norm(in_tree.effective_cwd) == norm(tree_dir), 'a session with a worktree runs in the worktree: ' .. tostring(in_tree.effective_cwd))
 check(in_tree.cwd_source == 'session_workspace', 'and says session_workspace: ' .. tostring(in_tree.cwd_source))
 
 -- 3. EXPLICIT WINS OVER BOTH, and is recorded as the caller's choice.
-local asked = dispatch('operation', { action = 'start', command = 'pwd > where.txt', cwd = asked_dir }, ctx1)
-asked = record(dispatch('operation', { action = 'await', id = asked.operation_id, wait_ms = 20000 }, ctx1), ctx1)
+local asked = supervise({ action = 'start', command = 'pwd > where.txt', cwd = asked_dir }, ctx1)
+asked = record(supervise({ action = 'await', id = asked.operation_id, wait_ms = 20000 }, ctx1), ctx1)
 check(norm(asked.effective_cwd) == norm(asked_dir), 'an explicit cwd wins: ' .. tostring(asked.effective_cwd))
 check(asked.cwd_source == 'explicit', 'and the record says explicit: ' .. tostring(asked.cwd_source))
 
@@ -129,7 +131,7 @@ check(type(refused_bash) == 'table' and refused_bash.error == 'session_cwd_gone'
   'a gone session directory refuses bash by name: ' .. tostring(type(refused_bash) == 'table' and refused_bash.error))
 check(refused_bash.effect == 'none', 'and claims no effect: ' .. tostring(refused_bash.effect))
 check(tostring(refused_bash.note or ''):find('worktree', 1, true) ~= nil, 'and says what to do instead: ' .. tostring(refused_bash.note))
-local refused_op = dispatch('operation', { action = 'start', command = 'pwd > gone.txt', cwd = '' }, ctx3)
+local refused_op = supervise({ action = 'start', command = 'pwd > gone.txt', cwd = '' }, ctx3)
 check(type(refused_op) == 'table' and refused_op.error == 'session_cwd_gone',
   'a gone session directory refuses operation start too: ' .. tostring(type(refused_op) == 'table' and refused_op.error))
 check(host.read_file(base .. '/gone.txt') == nil or (host.read_file(base .. '/gone.txt') or '') == '',

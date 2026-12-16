@@ -15,8 +15,8 @@ local function run(code)return tools.dispatch(memory,'codemode',{code=code},'mas
 local function first_error(r)local a=r.attempts and r.attempts[1];return a and json.encode(r) or json.encode(r)end
 
 -- Read-only control data is reachable from a script.
-local open=run('const r=["sessions","search_messages","session","spell_list","spell_get","nodes","operation","resource","web_search","web_read","remote"].map(n=>n in tools); return JSON.stringify(r);')
-check(open.ok and tostring(open.value):find('[true,true,true,true,true,true,true,true,true,true,true]',1,true),'read-only, web and remote visible inside: '..json.encode(open):sub(1,300))
+local open=run('const r=["sessions","search_messages","session","spell_list","spell_get","nodes","resource","web_search","web_read","remote"].map(n=>n in tools); return JSON.stringify(r);')
+check(open.ok and tostring(open.value):find('[true,true,true,true,true,true,true,true,true,true]',1,true),'read-only, web and remote visible inside: '..json.encode(open):sub(1,300))
 local listed=run('const r=await tools.sessions({limit:5}); return Array.isArray(r.sessions||r)||typeof r==="object";')
 check(listed.ok,'sessions runs inside code mode: '..json.encode(listed):sub(1,300))
 
@@ -36,8 +36,8 @@ check(refusal.ok and tostring(refusal.value):find('Direct call only',1,true),'a 
 local grants=run('const r=await tools.capabilities({}); text(JSON.stringify({role:r.role,count:(r.capabilities||[]).length})); return 1;')
 local granted=grants.items and grants.items[1] and grants.items[1].text or ''
 check(grants.ok and granted:find('"role":"master"',1,true)~=nil,'capabilities executes inside and returns the grant list: '..granted:sub(1,200))
-local widened=run('return JSON.stringify(["shell","client","spell_save","spell_run","operation","resource"].map(n=>n in tools));')
-check(widened.ok and tostring(widened.value):find('[true,true,true,true,true,true]',1,true),'effects, shell/client, spells and multi-action tools are callable inside: '..json.encode(widened):sub(1,300))
+local widened=run('return JSON.stringify(["shell","client","spell_save","spell_run","resource"].map(n=>n in tools));')
+check(widened.ok and tostring(widened.value):find('[true,true,true,true,true]',1,true),'effects, shell/client, spells and multi-action tools are callable inside: '..json.encode(widened):sub(1,300))
 -- ...but discoverable, with its route (29/10): never indistinguishable from "does not exist".
 -- `subagent` left the outside set 08/12 (phase 4, lua/core/tool_policy.lua); `session_worktree` and `node_update`
 -- are still outside. The search example is `session_worktree`: a script's `node_update` now files an operator
@@ -62,11 +62,12 @@ check(not json.encode(rb):find('remote_effect_outside_codemode',1,true),'remote 
 
 -- Multi-action tools: every action is admitted with its ordinary checks (31/10); the tool refuses what it
 -- refuses anywhere else, not a code-mode-only rule.
-local start=run('return await tools.operation({action:"start",command:"true"});')
-local text=json.encode(start)
-check(not text:find('codemode_action_not_available',1,true) and #(start.calls or {})==1,'operation start is admitted inside: '..text:sub(1,300))
-local watch=run('return await tools.operation({action:"list"});')
-check(not json.encode(watch):find('codemode_action_not_available',1,true) and #(watch.calls or {})==1,'operation list admitted inside')
+-- `operation` is no tool (mission peer-is-local P2): a script that still spells it is told the one handle spelling.
+local gone=run('return await tools.operation({action:"list"});')
+check(json.encode(gone):find('tools.operation is not a tool here',1,true)~=nil and #(gone.calls or {})==0,
+  'operation is not a tool inside, and nothing was dispatched: '..json.encode(gone):sub(1,300))
+local told=run('return JSON.stringify(await describeTool("operation"));')
+check(json.encode(told):find('retired: operation',1,true)~=nil,'and describeTool names the one handle spelling: '..json.encode(told):sub(1,400))
 local reconcile=run('return await tools.resource({action:"reconcile",key:"k"});')
 check(not json.encode(reconcile):find('codemode_action_not_available',1,true),'resource reconcile is admitted inside')
 local claims=run('return await tools.resource({action:"list"});')

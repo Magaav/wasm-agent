@@ -260,9 +260,11 @@ never told "still running" with nothing it can do about it.
   `cancel(op)` and `pending()` - on a peer's handle the same calls, routed by the handle's record.
   `wait(op)` with no `wait_s` BLOCKS until the op settles (no early pending answer, no poll loop), and a
   command that exited non-zero throws exactly as the direct call does (lua/core/bash_fails.lua; `nothrow`
-  on the start or the wait returns it). `read(op)` is one `operation read` page (`tools.read_op` is the same
-  call: `tools.read` is the file tool). `operation` is not in a code-mode model's list any more; a script
-  that still calls it is answered with a one-line `retiring` hint until 2027-01-31 (lua/core/retired.lua).
+  on the start or the wait returns it). `read(op)` is one page of the supervisor's read (`tools.read_op` is the
+  same call: `tools.read` is the file tool). `operation` is no tool any more (mission peer-is-local P2, Victor
+  16/12): it is refused by name with one line naming this spelling (lua/core/retired.lua M.TOOLS), and
+  `describeTool("operation")` answers that line. An op on a peer is named by its node (`<node>:op-...`) and
+  every one of these calls answers it the same way (lua/core/handle.lua, the one handle owner).
 * `wait(op | [ops], {wait_s, until:"all"|"any"})` is the one resume: 1..20 ops, one entry per op in the
   order asked, **in the same shape a direct call answers** (21/11, "one result shape"; true for a
   command since 23/11, above). A settled entry
@@ -287,8 +289,8 @@ never told "still running" with nothing it can do about it.
   stopped it answers `not_cancellable` with the reason, because a sent message stays sent. The other
   stop is the run's own: Esc, `/stop`, a steering cancel and a turn's deadline end the call the run is
   blocked on, with its whole process group (TERM, then KILL after the node's stated grace), and the
-  answer says `stopped: <command>, after <n> s (...)`. A call the script left at `wait_s: 0`, and
-  anything the `operation` tool started, is NOT ended that way - it is named as still running instead. At most 16 pending calls
+  answer says `stopped: <command>, after <n> s (...)`. A call the script left at `wait_s: 0` is NOT
+  ended that way - it is named as still running instead. At most 16 pending calls
   per session, refused by name past that; a settled result stays in `results`, so `results.get(op)`
   re-reads it without re-running anything.
 * Nothing holds a lock: every wait is a bounded slice of its executor's own wait (<= 1 s) plus a status
@@ -334,31 +336,32 @@ there can say what the script meant.
 **The executors** (`M.EXECUTORS` in `lua/core/codemode_pending.lua`) are how a call becomes a handle,
 and they are the whole difference between "can be resumed" and "cannot":
 
-* `operation` - the managed operations (`docs/OPERATIONS.md`). The handle *is* the operation id, so the
-  record on disk, `operation read`, `/operations` and the supervisor's deadline are the ones already
-  documented; `bash` starts one through the tool's own serial path (path guard included, which now
-  covers `operation start` too), and `operation await` becomes a bounded wait on the id the caller has.
+* `bash` (and a peer's `bash`) - the managed operations (`docs/OPERATIONS.md`). The handle *is* the operation
+  id (`<node>:op-...` on a peer), so the record on disk, `/operations` and the supervisor's deadline are the ones
+  already documented; `bash` starts one through the tool's own serial path (path guard included), and every
+  later status, wait, read and cancel is asked through lua/core/handle.lua, which routes the id to its node
+  (a peer's signed handle route, `wa_peer_handle`).
 * `outbox` - a WhatsApp send's durable queue job (land6). The id the connector answers is the handle
   (`msg-<id>`), a wait reads the queue through the connector's own bounded loop, and `cancel` answers
   `not_cancellable` with `a sent message stays sent`. Inside a script the send's `wait_s` is the same
   knob every call has; the connector's `{id}`/`{ids}` resume stays as a hidden alias for a call made
   outside a script, and the answer's `resume` field names it there.
 
-**A remote call is never killed for waiting.** A relayed `bash` that outlives the relay's hold is
-*adopted*, not stopped: the peer starts it as a managed operation on itself and answers
-`{state:"pending", op, node, ...}` inside the relay's own deadline. The handle names the peer's operation
-id and the node it lives on, and `wait(op)`/`cancel(op)`/`pending()` route back to that node through
-short relayed `operation await` calls - the relay never carries a long wait, so no call depends on
-holding a connection open. A command that fits its budget answers its own result, exactly as before. The
-call is either still running (a handle), finished (a result) or cancelled by name; a resume never re-runs
-it, so a command that appends a line appends it once. The budget travels in the signed body
-(`nodes.lua RELAY_PEER_BUDGET_MS`), so a peer adopts by the caller's own number and nothing on the path
-can raise it. `scripts/test-remote-pending.lua` pins the adoption, the resume, the cancel and the
-exactly-once append.
+**A remote call is never killed for waiting, and it is the local call.** The peer serves a relayed `bash`
+through the same path a local script's `bash` takes (`lua/core/server.lua` `wa_peer_dispatch` ->
+`codemode_pending.invoke`, mission peer-is-local P1): a managed operation on itself, waited for at most the
+transport's hold (`nodes.lua RELAY_PEER_BUDGET_MS`, the receiving node's own constant - nothing is added to
+the call's args), then the same `{state:"pending", op, ...}` handle a local long call answers. The caller's
+remote executor names the node it lives on, and `wait(op)`/`cancel(op)`/`pending()` route back to that node
+through short relayed `operation await` calls - the relay never carries a long wait, so no call depends on
+holding a connection open. A command that fits the hold answers its own result. The call is either still
+running (a handle), finished (a result) or cancelled by name; a resume never re-runs it, so a command that
+appends a line appends it once. `scripts/test-peer-is-local.lua` compares the peer's answers with the local
+ones byte for byte; `scripts/test-remote-pending.lua` pins the resume, the cancel and the exactly-once append.
 
 **The limitation, named.** Work that runs *inside* this interpreter cannot be moved off it, so a call
-becomes pending only where the node has an executor. Today that is `bash`, `operation`, the WhatsApp
-send and a relayed `bash`. Every other tool without one is answered synchronously and cannot be
+becomes pending only where the node has an executor. Today that is `bash`, the WhatsApp
+send and a relayed `bash` (the same executor). Every other tool without one is answered synchronously and cannot be
 resumed - it is never turned into a handle that cannot settle.
 `scripts/test-codemode-pending.lua` asserts all of the above on both loops,
 `scripts/test-codemode-component.sh` runs that same suite through the component and compares the check

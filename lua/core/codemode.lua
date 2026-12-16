@@ -179,7 +179,7 @@ M.DIRECT_ONLY=DIRECT_ONLY
 -- guess from the nearest-name suggestions. One table, in `lua/core/retired.lua`, shared with the
 -- dispatcher and `tool_call`.
 local retired_lib=dofile('lua/core/retired.lua')
-local function retired_text(name) return retired_lib.text(name) or retired_lib.window_closed_text(name) end
+local function retired_text(name) return retired_lib.text(name) end
 local function route_of(name,status)
  if DIRECT_ONLY[name] then return 'Direct call only: '..DIRECT_ONLY[name]..'. End the script, then call '..name..' as an ordinary tool.' end
  if name=='tool_search' or name=='tool_call' then return 'Outer facade: inside a script use searchTools and call await tools.<name>(args) directly.' end
@@ -500,10 +500,6 @@ local function tool_lookup(catalog,execution,dispatch)
  local function copy(value) local out={} for key,item in pairs(value)do out[key]=item end return out end
  local function names()
   local list={}
-  -- A name in its window (lua/core/retired.lua) stays DISCOVERABLE here, as it is in the codemode component's
-  -- listing (rust/components/codemode/src/logic.rs Catalogue::names): the component cannot be told to hide an
-  -- entry without a WIT change, and two answers to one listing is a parity break (scripts/test-codemode-component.lua,
-  -- 16/12). It is out of the DECLARED list (tools.all) and every call carries the retiring hint.
   for _,schema in ipairs(catalog)do list[#list+1]=schema['function'].name end
   for _,builtin in ipairs(builtins)do list[#list+1]=builtin.name end
   table.sort(list)
@@ -793,10 +789,6 @@ local function attach_result_images(result,images)
  return result
 end
 
--- The operation actions that only READ a record (see settle_call): their answer's `ok`/`error` are facts
--- about the operation, never a failed delivery of the read itself.
-local OPERATION_READ_ACTIONS = { status = true, read = true, await = true, wait = true, list = true }
-
 -- After a call whose fact is `script='last'` (lua/core/tool_policy.lua) made its effect, the script's own
 -- effects stop: reads still run (awaiting the child it just started is the point), and an effect is
 -- refused by name with effect:none. What counts as an effect is the node's own classifiers: the
@@ -897,45 +889,6 @@ local function settle_call(s,call)
       end
       result=bash_result.slim_for(call.tool,params,result)
       value=result;success=type(value)~='table' or (not value.error and value.ok~=false)
-      -- A READ-ONLY OPERATION ANSWER IS A RECORD, NOT A FAILED CALL (P1, 23/11). `operation status/read/
-      -- await/wait/list` answers the OPERATION's own record, and that record's `ok`/`error` describe the
-      -- WORK - a handle whose owner process is gone is `ok:false` with `error` naming why, and a failed
-      -- command's record carries its own. Marking that delivery failed made the guest REJECT the promise,
-      -- so the script raised with the record as its error text instead of being handed it: measured on a
-      -- build containing this mission's work, five raises in one worker's log
-      -- (`tools.operation({action:"status",id})` -> "raised instead of answering: operation_owner_not_attached"),
-      -- which cost that worker four re-runs of its rows because "what did that run print" had no answer.
-      --
-      -- An ALLOW-LIST, not a "not an effect" guess: these five actions are reads. `start`/`cancel` keep the
-      -- strict rule, because they report about an effect the script asked for, and a refusal there must
-      -- still be a refusal.
-      -- MEASURED, and this is the whole rule: the sandbox rejects a delivered payload that carries an
-      -- `error` key (a `read` on a missing operation raised "No such file or directory (os error 2)" at the
-      -- script while a `read` with bytes answered). A dead handle's record carries `ok:false` AND `error`
-      -- naming why the owner is gone, so it was raised instead of handed over.
-      --
-      -- The call SUCCEEDED - it read the record. So for these five read-only actions the record travels
-      -- with the OPERATION's own failure under `operation_error` (and the same sentence under `reason`,
-      -- because a reader looks for that word), and without an `error` key. `start`/`cancel` are NOT in
-      -- this allow-list: a refused start is a refusal of what the script asked for and must still raise.
-      if call.tool=='operation' and OPERATION_READ_ACTIONS[tostring(params and params.action or 'status')] then
-        -- ONLY A RECORD travels this way. A refusal OF THE READ ITSELF is not a record: "operation <id> is not
-        -- your operation" carries `not_your_operation` and no `state`, and it must stay a refusal of the call
-        -- (otherwise a session could read another session's log by catching the answer instead of the raise).
-        local is_record = type(value)=='table' and value.state~=nil and value.not_your_operation~=true
-        if is_record then success=true end
-        if is_record and (value.error~=nil or value.ok==false) then
-          local record={}
-          for key,item in pairs(value) do record[key]=item end
-          if value.error~=nil then
-            record.operation_error=value.error
-            record.reason=value.reason or value.error
-            record.error=nil
-          end
-          if value.ok==false then record.operation_ok=false; record.ok=nil end
-          value=record
-        end
-      end
       -- Journaled before it is encoded: a fresh read-only call that repeats an identical earlier one
       -- comes back with `prior:{call, age_s, same}`, and the repeat is counted in telemetry.
       value=session_results.record(ctx,s.journal,{id=call.id,tool=call.tool,args=host.sha256(call.args or '{}'),
@@ -959,15 +912,6 @@ local function settle_call(s,call)
      -- non-zero-exit rewrite above marks it `ok:true, status:200`; a status is the same fact as ok, and the
      -- caller acts on the ok/code pair). The evidence stored above is the native answer, unchanged.
      value=bash_result.slim_for(call.tool,params,value)
-     -- A NAME LEAVING THE MODEL'S TOOLS (lua/core/retired.lua WINDOW) is answered in full, with one line that
-     -- names the spelling to use instead - never a refusal while the window is open.
-     local retiring=retired_lib.window_hint(call.tool)
-     if retiring and type(value)=='table' then
-      local copy={}
-      for key,item in pairs(value)do copy[key]=item end
-      copy.retiring=retiring
-      value=copy
-     end
      -- A COMMAND THAT RAN AND FAILED THROWS (bash contract item D): the script catches it with code, stdout and
      -- stderr, or the run answers it. An expected "no" (grep, diff, test ... exiting 1) and nothrow return.
      local thrown=bash_fails.thrown(call.tool,params,value,nothrow)

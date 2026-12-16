@@ -1725,19 +1725,13 @@ function M.relay_backoff_ms(attempt, retry_after)
   return math.max(1, math.min(8000, jittered))
 end
 
--- The `operation` tool awaits with `wait_ms`, whose MAXIMUM is 10 s (lua/core/tools.lua, the "operation"
--- schema). codemode_pending slices a peer handle's wait by it; scripts/test-remote-call-shape.lua checks it
--- against the schema. The model-facing notes below no longer name it: since bash contract step 6 they name
--- the handle (bash wait_s:0, then wait/read/cancel), and the slicing is the node's own business.
-M.OPERATION_AWAIT_MAX_MS = 10000
 
 
--- How long a PEER may work on one relayed effectful call before it must answer a handle instead of an
--- outcome (change/remote-pending, item 1). The relay holds a queued call SEND_WAIT (45 s,
--- rust/wa-rendezvous/src/rendezvous.rs) and tells the node to finish ANSWER_MARGIN_MS (3 s) earlier, so
--- the honest budget is 42 s; this keeps 7 s of that for the return trip and the signature. It is
--- stamped in the SIGNED body (M.remote_call), so the peer adopts by the caller's own number and nothing
--- on the path can raise it.
+-- How long a node SERVING a peer call may hold it before it answers a handle instead of an outcome. The
+-- relay holds a queued call SEND_WAIT (45 s, rust/wa-rendezvous/src/rendezvous.rs) and tells the node to
+-- finish ANSWER_MARGIN_MS (3 s) earlier, so the honest budget is 42 s; this keeps 7 s of that for the
+-- return trip and the signature. It is the transport's bound, read by the RECEIVING node
+-- (lua/core/server.lua wa_peer_dispatch) and never sent in args (mission peer-is-local, P1).
 M.RELAY_PEER_BUDGET_MS = 35000
 
 -- The reasons the relay deadline produces. Any of them means the same thing to the caller: the answer did
@@ -1797,7 +1791,10 @@ end
 -- set is not a fence. An older peer ignores fields it does not know (it verifies the signature over
 -- the body as bytes, so an extra field cannot fail its check), and a caller that sends no options gets
 -- exactly the behaviour it had before.
-function M.remote_call(selector, capability, args, options)
+-- The roster half of a signed call: the peer <selector> names, or the refusal that says why there is none. Shared by
+-- M.remote_call and M.handle_call (mission peer-is-local, P2), so a handle on a peer is looked up exactly as the call
+-- that started it was.
+local function resolve_peer(selector)
   local node = M.find(selector)
   if not node then
     -- A COLD roster during an outage is not "no such node": it is "the rendezvous could not be
@@ -1805,54 +1802,24 @@ function M.remote_call(selector, capability, args, options)
     if M.roster_unreadable() then
       -- ... unless the rendezvous named THIS node's own missing registration: then the roster is not
       -- "unavailable", and retrying would answer the same way until this node serves.
-      if M.not_registered() then return M.not_registered_refusal(selector) end
-      return { error = "roster_unavailable:" .. tostring(selector), node = tostring(selector),
+      if M.not_registered() then return nil, M.not_registered_refusal(selector) end
+      return nil, { error = "roster_unavailable:" .. tostring(selector), node = tostring(selector),
         connector = "roster_unavailable", retryable = true,
         message = string.format("the roster could not be read, so %s cannot be looked up right now: "
           .. "nothing was sent and nothing ran. This is not a missing node - retry once the "
           .. "rendezvous answers.", tostring(selector)) }
     end
-    return { error = "unknown_node:" .. tostring(selector) }
+    return nil, { error = "unknown_node:" .. tostring(selector) }
   end
   -- Known but offline, and with no endpoint to try directly: say so by name. A call that still has a
   -- direct endpoint is attempted below, because a stale roster mark is not proof the peer is gone.
-  if node.online == false and not M.endpoint(node) then return M.peer_offline(node) end
-  local ts = math.floor(host.now())
-  -- The body is built before it is signed, and the signature travels in the headers rather than
-  -- inside the body: what was signed is the body as it is sent, so the receiver can hash the
-  -- bytes it got. `from_node_id` and the public key stay in the body for readability - they are
-  -- covered by the hash like everything else.
-  -- Only an effectful capability can outlive the relay hold, so only bash carries the budget a peer
-  -- adopts by (item 1). It travels INSIDE args, which is what the peer hands its capability
-  -- (server.lua: node_capability(capability, request.args, caller)), and it is inside the signed
-  -- bytes either way: the peer reads it as the caller's own word. Copied, never mutating the caller's
-  -- table, and stripped by the peer before the command is launched.
-  local inner = args or {}
-  if capability == "bash" and type(inner) == "table" then
-    local copy = {}
-    for key, value in pairs(inner) do copy[key] = value end
-    copy.budget_ms = M.RELAY_PEER_BUDGET_MS
-    inner = copy
-  end
-  local fields = {
-    from_node_id = (M.identity() or {}).node_id,
-    to_node_id = node.node_id,
-    request_id = host.uuid(),
-    capability = capability,
-    args = inner,
-  }
-  if type(options) == "table" then
-    if options.read_pages ~= nil then fields.read_pages = options.read_pages end
-    if options.record_change == true then fields.record_change = true end
-  end
-  local body = json.encode(fields)
-  local headers, problem = M.signed_headers("call", body)
-  if not headers then return { error = problem } end
-  -- Mesh first when the operator turned it on: the peer decides against its own roster rather than
-  -- the rendezvous, and only a transport failure falls back to the direct/relay path below.
-  local mesh = M.mesh_enabled() and M.mesh_attempt(node, capability, args, body, headers) or nil
-  if mesh and mesh.refused then return mesh.refused end
-  local response = (mesh and mesh.response) or M.request(node, "/node/call", body, headers)
+  if node.online == false and not M.endpoint(node) then return nil, M.peer_offline(node) end
+  return node
+end
+
+-- The answer half: what the transport returned for a signed request to <node>, read the one way every signed call is
+-- read (deadlines are not refusals, an unsigned body is diagnostic only, a signed reply is verified).
+local function delivered(node, capability, headers, response)
   if not response then
     -- The transport could not reach a peer the roster already marks offline: name it, do not pretend
     -- it never existed.
@@ -1936,6 +1903,80 @@ function M.remote_call(selector, capability, args, options)
   if not decoded then return {error=problem,node=node.name,layer='node',verified=false,transport=response.transport} end
   decoded.node = node.name
   return decoded
+end
+
+function M.remote_call(selector, capability, args, options)
+  local node, refused = resolve_peer(selector)
+  if not node then return refused end
+  local ts = math.floor(host.now())
+  -- The body is built before it is signed, and the signature travels in the headers rather than
+  -- inside the body: what was signed is the body as it is sent, so the receiver can hash the
+  -- bytes it got. `from_node_id` and the public key stay in the body for readability - they are
+  -- covered by the hash like everything else.
+  -- THE TRANSPORT ADDS NOTHING TO ARGS (mission peer-is-local, P1): args travel exactly as the model wrote
+  -- them, and the peer runs them through the same dispatch a local call meets. What only this process can
+  -- state about the call rides beside them in the signed body (options below).
+  local inner = args or {}
+  -- MIGRATION (mission peer-is-local, owner: that mission; REMOVE in P6, at the latest 2027-01-15): a peer older than
+  -- P1 adopts a long bash only when args carry `budget_ms`, and times out at the relay without it. A peer on this
+  -- release takes it out before dispatch (lua/core/server.lua wa_peer_dispatch), so sending it costs nothing there.
+  if capability == "bash" and type(inner) == "table" and inner.budget_ms == nil then
+    local copy = {}
+    for key, value in pairs(inner) do copy[key] = value end
+    copy.budget_ms = M.RELAY_PEER_BUDGET_MS
+    inner = copy
+  end
+  local fields = {
+    from_node_id = (M.identity() or {}).node_id,
+    to_node_id = node.node_id,
+    request_id = host.uuid(),
+    capability = capability,
+    args = inner,
+  }
+  if type(options) == "table" then
+    if options.read_pages ~= nil then fields.read_pages = options.read_pages end
+    if options.record_change == true then fields.record_change = true end
+    -- The directory the calling session works in (lua/core/tools.lua peer_options): a path on THIS machine,
+    -- which the peer maps on its own disk with the one cwd resolver a local call uses.
+    if type(options.project) == "string" and options.project ~= "" then fields.project = options.project end
+  end
+  local body = json.encode(fields)
+  local headers, problem = M.signed_headers("call", body)
+  if not headers then return { error = problem } end
+  -- Mesh first when the operator turned it on: the peer decides against its own roster rather than
+  -- the rendezvous, and only a transport failure falls back to the direct/relay path below.
+  local mesh = M.mesh_enabled() and M.mesh_attempt(node, capability, args, body, headers) or nil
+  if mesh and mesh.refused then return mesh.refused end
+  local response = (mesh and mesh.response) or M.request(node, "/node/call", body, headers)
+  return delivered(node, capability, headers, response)
+end
+
+-- THE SIGNED HANDLE ROUTE (mission peer-is-local, P2): ask <selector> about one of ITS ops - status, wait, await, read,
+-- cancel - with the action and the id only. The body is signed like every call (to_node_id, request_id) and names
+-- `route = "handle"` instead of a capability, so it is out of the tool namespace: the peer answers it from its own
+-- supervisor in the peer session that owns the op (lua/core/server.lua wa_peer_handle). It rides /node/call because
+-- that is the one signed path the relay and the node's HTTP door forward (rust/wa-capabilities/src/serve.rs).
+function M.handle_call(selector, args)
+  local node, refused = resolve_peer(selector)
+  if not node then return refused end
+  local body = json.encode({
+    from_node_id = (M.identity() or {}).node_id,
+    to_node_id = node.node_id,
+    request_id = host.uuid(),
+    route = "handle",
+    handle = args or {},
+  })
+  local headers, problem = M.signed_headers("call", body)
+  if not headers then return { error = problem } end
+  local answer = delivered(node, "handle", headers, M.request(node, "/node/call", body, headers))
+  -- MIGRATION (mission peer-is-local, owner: that mission; REMOVE in P6, at the latest 2027-01-15): a peer older than
+  -- P2 has no handle route - its door answers a body with no capability with an unsigned `bad_request`, read here as
+  -- remote_refused/bad_request (M.verified_reply) - and still answers a handle through its `operation` capability. Victor 16/12 (decision 2): a mixed fleet keeps working until every node runs
+  -- the release that removes this; scripts/test-peer-is-local.lua pins it, so deleting it turns that check red.
+  if type(answer) == "table" and answer.error == "remote_refused" and answer.reason == "bad_request" then
+    return M.remote_call(selector, "operation", args)
+  end
+  return answer
 end
 
 -- Remove another node's registration from the rendezvous (administrators only). The one way to clear a

@@ -161,7 +161,7 @@ local promoted = tools.dispatch(memory, 'bash', { command = 'sleep 4 & exit 0' }
 check(#outside(promoted) == 0, 'a promoted answer keeps the same shape: ' .. table.concat(outside(promoted), ','))
 check(type(promoted.note) == 'string' and promoted.note:find(tostring(promoted.operation_id), 1, true) ~= nil,
   'and it keeps the note naming the operation it left behind: ' .. tostring(promoted.note))
-tools.dispatch(memory, 'operation', { action = 'cancel', id = promoted.operation_id }, 'master', ctx)
+tools.supervise(memory, { action = 'cancel', id = promoted.operation_id }, 'master', ctx)
 
 -- A refusal keeps the NAME of what refused it: the path guard's answer is what a caller acts on, and a
 -- refusal that says only "no" is the round the model spends guessing.
@@ -176,9 +176,9 @@ check(guarded.blocked_by == 'path_guard' and guarded.ok == false and guarded.blo
 -- is the record plus the LIVE-wait facts the manager computes on demand (`overdue`, `shell_exited`,
 -- `output_idle_ms`), which a settled record read from disk need not carry. Every removed field is on one
 -- of them, which is what this row holds: the fields did not disappear, they moved one handle away.
-local record = tools.dispatch(memory, 'operation', { action = 'status', id = direct.operation_id }, 'master', ctx)
+local record = tools.supervise(memory, { action = 'status', id = direct.operation_id }, 'master', ctx)
 check(type(record) == 'table' and record.error == nil, 'the operation record answers by its id: ' .. json.encode(record or {}):sub(1, 300))
-local live = tools.dispatch(memory, 'operation', { action = 'wait', id = direct.operation_id, wait_ms = 0 }, 'master', ctx)
+local live = tools.supervise(memory, { action = 'wait', id = direct.operation_id, wait_ms = 0 }, 'master', ctx)
 check(type(live) == 'table' and live.error == nil, 'the hold of the same operation answers too: ' .. json.encode(live or {}):sub(1, 300))
 local reachable = {}
 for key, value in pairs(live) do reachable[key] = value end

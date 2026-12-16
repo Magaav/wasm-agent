@@ -1028,11 +1028,13 @@ assert(spec, 'the bash tool must be in the schema')
 local deadline = math.floor(host.exec_timeout())
 assert(spec.description:find(deadline .. 's', 1, true),
   'the description must state the enforced foreground deadline in seconds, got: ' .. spec.description)
-assert(spec.description:find('operation', 1, true) and spec.description:find('timeout_seconds', 1, true),
-  'the description must name the operation escape hatch for work that outlives the deadline')
+-- The escape hatch for work that outlives the deadline is the handle (bash contract step 5/6, peer-is-local P2: the
+-- operation tool is retired): bash({command, wait_s:0}), then wait(op)/read(op)/cancel(op).
+assert(spec.description:find('wait_s:0', 1, true) and spec.description:find('timeout_seconds', 1, true),
+  'the description must name the handle (wait_s:0) for work that outlives the deadline')
 local timeout = spec.parameters.properties.timeout_seconds
 assert(timeout and timeout.minimum == 1 and timeout.maximum == 86400,
-  'the schema must offer a per-call timeout_seconds in the same 1-86400 range as operation')
+  'the schema must offer a per-call timeout_seconds in the 1-86400 range')
 local refused = tools.dispatch(nil, 'bash', { command = 'echo hi', timeout_seconds = 0 }, 'master')
 assert(refused and refused.error == 'invalid_timeout_seconds',
   'an out-of-range per-call timeout must be refused before it reaches the shell')
@@ -1864,11 +1866,6 @@ WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-network-roster-offline.lua" "$BIN" 
 # answers GET /nodes only to a node it can verify, and it learns a key when that node registers). The
 # answer is now not_registered:<peer> with the fix; an outage or a key mismatch keeps roster_unavailable.
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-network-not-registered.lua" "$BIN" --db "$DB.network-not-registered" | grep 'network not registered ok'
-# A peer bash call pays for the work, not for six bookkeeping dispatches (23/11: the peer's own half of the
-# ~460 ms round trip was 6 tools.dispatch calls at ~35 ms each - a reap list with nothing to reap and a
-# second status read of a record the answer already was). The bound is four, and the reap still runs the
-# moment one handle is adopted.
-WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-remote-call-bound.lua" "$BIN" --db "$DB.remote-call-bound" | grep 'remote call bound ok'
 # The dispatcher builds no catalogue and recompiles no module for a call that reads neither (23/11: every
 # dispatch rebuilt all ~60 tool schemas and re-dofile'd orchestration_mode, which loads nodes.lua - 30-45 ms
 # per tool call, paid by a peer's await and a model's bash alike).
@@ -3244,7 +3241,6 @@ echo "attach tests ok"
 # A real long-running tool must remain observable/cancellable through another worker.
 # Local mock provider only; no account, paid model or external browser required.
 gate_run node scripts/test-operation-control.cjs "$BIN"
-gate_run node scripts/test-operation-control.cjs "$BIN" --await
 # Slice 1 of ready-operations-own-program.md: the same operation verbs answered by the supervisor
 # (`wa operations-supervisor`) - two real processes, identical answers, identical cancellation, identical
 # env withholding.
