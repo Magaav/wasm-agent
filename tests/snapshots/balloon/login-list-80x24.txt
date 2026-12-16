@@ -1,10 +1,10 @@
 Sign in to a provider
 
-Credentials go to wa-vault; this terminal never keeps them.
+Credentials stay with wa-vault or the Codex CLI.
 Enter opens a provider · Esc or ← closes
 
 ❯  1. OpenCode Go            ✔ signed in · wa-vault · in use
-   2. ChatGPT subscription   not signed in
+   2. ChatGPT subscription   Sign in with a device code
    3. Environment key        ✔ signed in
 
 ↑↓ to move · Enter to open · Esc or ← to go back
