@@ -324,7 +324,7 @@ local CODES={
  invalid_wait_s={message='`wait_s` is not a number of seconds this node accepts ({origin}).',
   fix='send `wait_s` as a non-negative number of seconds, e.g. `{wait_s:120}`.'},
  wait_requires_an_op_or_a_list={message='`wait` was called without an op handle or a list of them ({origin}).',
-  fix='call `wait(op)`, or `wait([op1,op2])` with at most 8 handles - a handle is what a call still running answered as `{state:"pending",op}`. The handle is the op string itself, passed positionally: `wait("op-…")`, never `wait({id:"op-…"})` or `wait({op:"op-…"})`.'},
+  fix='call `wait(op)`, or `wait([op1,op2])` with at most 8 handles - a handle is what a call still running answered as `{state:"pending",op}`.'},
  wait_until_must_be_all_or_any={message='`wait` took an `until` value that is neither "all" nor "any" ({origin}).',
   fix='send `until:"all"` or `until:"any"`.'},
  cancel_requires_an_op_or_a_list={message='`cancel` was called without an op handle or a list of them ({origin}).',

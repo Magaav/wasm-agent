@@ -96,8 +96,6 @@ for line in file:lines() do if line~='' then expected[#expected+1]=line end end
 file:close()
 if #expected~=#produced then
   print(('codemode seam bytes FAILED: %d lines recorded, %d produced'):format(#expected,#produced))
-  print('  never re-record to pass: a line count off by a whole case usually means a component is not installed')
-  print('  where this row runs; a real change in what the model reads is named in the commit before a re-record.')
   os.exit(1)
 end
 local bad=0
@@ -111,12 +109,5 @@ for i,line in ipairs(produced) do
     end
   end
 end
--- THE FAILURE SAYS THE RULE (15/12): a red here is a change in the bytes a model reads. Re-recording to make it
--- green hides that change; an agent with no history needs to read the rule where it fails.
-local function rule()
-  print('  a moved line is a change in what the model reads: never re-record to pass. Read the lines above, name')
-  print('  why each moved in the commit, then CODEMODE_SEAM_BYTES_RECORD=1 and add a RE-RECORDED note at the top.')
-  print('  A line count off by a whole case usually means a component is not installed where this row runs.')
-end
-if bad>0 then print(('codemode seam bytes FAILED (%d of %d lines differ)'):format(bad,#expected)); rule(); os.exit(1) end
+if bad>0 then print(('codemode seam bytes FAILED (%d of %d lines differ)'):format(bad,#expected)); os.exit(1) end
 print(('codemode seam bytes ok (%d cases, %d lines byte-identical)'):format(#cases,#produced))
