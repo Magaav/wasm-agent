@@ -186,7 +186,14 @@ check(type(resumed.stdout) == "string" and resumed.stdout:find("rp-resumed", 1, 
 -- the sentence alone.
 local stop_pids = data .. "/peer-stop-pid.txt"
 local real_cancel = host.run_cancelled
-host.run_cancelled = function() return json.encode({ cancelled = true }) end
+-- The stop lands once the command RUNS (it has written its pid), never before it: since peer-is-local P1 a peer bash
+-- is the local handle path, and a stop that is already set when the wait begins can beat the shell's first line under
+-- load (the proof of 15bf3da07 was red twice here: no pid file). What this case proves is that a stop on the caller
+-- ends the peer's process group - so the group must exist first. Bounded: the pid appears within the first slices.
+host.run_cancelled = function()
+  local written = tostring(host.read_file(stop_pids) or ""):match("%d+") ~= nil
+  return json.encode({ cancelled = written })
+end
 local stop_command = "echo $$ > '" .. stop_pids .. "'; sleep 300"
 local stop_raw = json.encode({ node = "rp-scratch-peer", capability = "bash", command = stop_command })
 local stopped_call = pending.invoke(relay, { scope = scope }, "remote",
