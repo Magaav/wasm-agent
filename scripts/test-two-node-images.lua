@@ -93,6 +93,7 @@ lua_root = tostring(host.canonical_path(lua_root) or lua_root)
 local function sh(command, timeout)
   local raw = host.exec(command, "", timeout or 60, json.encode({ tool = "bash" }))
   local decoded = decode(raw or "{}") or {}
+  assert(tonumber(decoded.code), "host.exec failed: " .. tostring(decoded.error or decoded.stderr or "missing exit code"))
   return tonumber(decoded.code) or 1, tostring(decoded.stdout or ""), tostring(decoded.stderr or "")
 end
 
