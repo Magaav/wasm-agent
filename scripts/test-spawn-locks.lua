@@ -299,19 +299,11 @@ check(type(plain_child.locks) == 'table' and plain_child.locks.build == false an
   'and the receipt says so plainly: ' .. show(plain_child.locks))
 
 -- STEER: refused BY NAME for a child that was not granted it; a granted child is not refused by the lock.
--- The caller is the node's control route (no session): a TOP-LEVEL session is not asked for the grant since
--- session-control B (Victor 16/12, "complete control of any subagent"), asserted just below and in
--- scripts/test-subagent-control.lua.
-local route_ctx = { session_id = '', user_id = 'master', role = 'master' }
 local steer_refusal = subagents.control({ action = 'steer', id = law_child.subagent_id, text = 'change it',
-  idempotency_key = 'steer-fixture-1' }, route_ctx)
+  idempotency_key = 'steer-fixture-1' }, ctx)
 check(type(steer_refusal) == 'table' and steer_refusal.error == 'steer_not_granted',
   'a child without the steer lock answers steer_not_granted: ' .. show(steer_refusal))
 check(steer_refusal.effect == 'none', 'and nothing was queued: ' .. show(steer_refusal))
-local top_steer = subagents.control({ action = 'steer', id = law_child.subagent_id, text = 'change it',
-  idempotency_key = 'steer-fixture-top' }, ctx)
-check(type(top_steer) == 'table' and top_steer.error ~= 'steer_not_granted',
-  'a top-level session steers without the grant (session-control B): ' .. show(top_steer))
 local steered_child = tools.dispatch(memory, 'spawn', { prompt = 'steer me', locks = { steer = true } }, 'master', ctx)
 check(type(steered_child) == 'table' and steered_child.error == nil, 'spawn grants steer: ' .. show(steered_child))
 local steer_answer = subagents.control({ action = 'steer', id = steered_child.subagent_id,

@@ -45,7 +45,7 @@ described in the older sections below.
 | `may_land` | may land (the `integrate` path / the factory door's request) | `lua/core/integrate.lua` requires it; only a parent holding it can grant it |
 | `may_spawn` | may start a child from inside a script, once, as the script's last effect | the dispatch fence, then `subagent.start` |
 | `build` | may **queue** for the node-wide build lock; never a bypass of it. Default false | the grant reaches the child's shell as `WASM_AGENT_BUILD_LOCK=queue` (`refuse` without it), and `scripts/lib/build-target.sh` answers `build_lock_not_granted` by name |
-| `steer` | may be steered mid-run by a caller that is not a top-level session (the control route with no session). Default false | `lua/core/subagents.lua` reads the child's durable spec and answers `steer_not_granted`; `message` after it reports still works. A top-level session is not asked (see *Who controls a child*) |
+| `steer` | may be steered mid-run by the session that started it. Default false | `lua/core/subagents.lua` reads the child's durable spec and answers `steer_not_granted`; `message` after it reports still works |
 
 The law these two rows follow (docs/EVOLUTION-PLAN.md section 1): **default-deny, parent-grantable,
 recorded.** Every restriction starts as a default the layer ABOVE may lift for the layer BELOW - operator
@@ -62,23 +62,6 @@ sandbox is refused. It is NOT a read boundary (`--ro-bind / /` keeps the node re
 `tools` lock's business), not a chroot, and not a security boundary: sockets of running services, the
 network and setuid helpers remain reachable. A node that cannot start the sandbox REFUSES the command by
 name (`bash_path_lock_unavailable`) instead of running it unconfined.
-
-## Who controls a child
-
-Session-control B (Victor 16/12). A **top-level** session - a master session on the master node, not a child run
-and not a peer - may `status`, `session`, `result`, `await`, `events`, `list`, `message` and `steer` ANY child of
-its user on this node (`scope:"node"` to the runtime; `reach` in `rust/wa-capabilities/src/subagents.rs` never
-widens a child's own thread). A message to a running child that is a worker, or not the caller's own, is queued as
-a steer for its next boundary; the steer grant is not asked. A write by a session that is not the parent leaves
-the parent one note (`session_inbox.note`, label `Child`). A **subagent** keeps its descendants-only scope.
-
-Reports, the one delivery and `cancel` stay with the child's own tree: a reader outside it never claims the
-delivery, and its `cancel` answers `cancel_requires_adopt`. **`adopt`** (`subagent action=adopt`, `wa subagent
-adopt <id>`, keyed) moves the child: the session row's compare-and-set (`child_state.reparent`, first write
-wins), the durable spec, the runtime (`reparent`), the undelivered completions (`completions.repoint`), with an
-`[Adopted]` note to the old parent and to the adopter; the subtree follows, an open `await` of the old parent
-answers `state:"adopted"`. A top-level session id given to `action=session` is read by the `session` reader
-(`kind:"session"`). Proved by `scripts/test-subagent-control.lua` and the crate's own tests.
 
 ## Profiles are saved lock presets
 

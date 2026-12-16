@@ -315,20 +315,6 @@ function M.settle(session_id, state, result, error, at)
   return changed.changes == 1
 end
 
--- ADOPTION'S ONE COMPARE-AND-SET (session-control B). The child's row names `to` as its parent only while it still
--- names `from`: two adopters racing, the first write wins and the second reads the owner back. The durable spec the
--- turn runs from (`child_spec`) carries the same parent, in the same write. Answers (won, row as it now stands).
-function M.reparent(session_id, from, to)
-  if type(session_id) ~= 'string' or session_id == '' or tostring(to or '') == '' then return false, nil end
-  local row = M.row_by_session(session_id)
-  if not row then return false, nil end
-  local spec = M.spec(row)
-  if spec then spec.parent_session_id = to end
-  local changed = exec("UPDATE sessions SET parent_session_id=?, child_spec=COALESCE(?, child_spec) WHERE id=? AND kind='child' "
-    .. "AND COALESCE(parent_session_id,'')=?", { to, spec and json.encode(spec) or NULL, session_id, tostring(from or '') })
-  return changed.changes == 1, M.row_by_session(session_id)
-end
-
 -- THE ONE DELIVERY. `via` is 'await', 'result' or 'notice'. Answers (claimed, row): claimed is true only for the
 -- caller whose compare-and-set moved `delivered_at` from NULL; a settled row only.
 function M.claim_delivery(child_id, via, at)
