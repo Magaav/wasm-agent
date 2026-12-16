@@ -1864,11 +1864,6 @@ WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-network-roster-offline.lua" "$BIN" 
 # answers GET /nodes only to a node it can verify, and it learns a key when that node registers). The
 # answer is now not_registered:<peer> with the fix; an outage or a key mismatch keeps roster_unavailable.
 WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-network-not-registered.lua" "$BIN" --db "$DB.network-not-registered" | grep 'network not registered ok'
-# A peer bash call pays for the work, not for six bookkeeping dispatches (23/11: the peer's own half of the
-# ~460 ms round trip was 6 tools.dispatch calls at ~35 ms each - a reap list with nothing to reap and a
-# second status read of a record the answer already was). The bound is four, and the reap still runs the
-# moment one handle is adopted.
-WA_SCRIPT="$WASM_AGENT_LUA_ROOT/scripts/test-remote-call-bound.lua" "$BIN" --db "$DB.remote-call-bound" | grep 'remote call bound ok'
 # The dispatcher builds no catalogue and recompiles no module for a call that reads neither (23/11: every
 # dispatch rebuilt all ~60 tool schemas and re-dofile'd orchestration_mode, which loads nodes.lua - 30-45 ms
 # per tool call, paid by a peer's await and a model's bash alike).

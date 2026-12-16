@@ -585,9 +585,16 @@ end
 -- operation that never settles claims nothing, and a caller with no listener pays nothing.
 local bash_changes = dofile("lua/core/bash_changes.lua")
 
+-- A caller on ANOTHER node that asked for the change list (ctx.record_change on a peer call, lua/core/server.lua
+-- wa_peer_dispatch): its bash takes this same handled path, so the list is computed here when the handle settles.
+local function for_peer(ctx)
+  return type(ctx) == "table" and ctx.peer_call == true and ctx.record_change == true
+end
+
 local function watch_before(opts, params)
   local ctx = type(opts) == "table" and opts.ctx or nil
-  if type(ctx) ~= "table" or type(ctx.emit) ~= "function" or not ctx.watch_changes then return nil end
+  if type(ctx) ~= "table" then return nil end
+  if not for_peer(ctx) and (type(ctx.emit) ~= "function" or not ctx.watch_changes) then return nil end
   local command = type(params) == "table" and tostring(params.command or "") or ""
   if command == "" then return nil end
   local cwd = type(params) == "table" and tostring(params.cwd or "") or ""
@@ -599,7 +606,7 @@ local function watch_before(opts, params)
   return watched
 end
 
-local function watch_settle(opts, record, state)
+local function watch_settle(opts, record, state, result)
   local ctx = type(opts) == "table" and opts.ctx or nil
   local watched = type(record) == "table" and record.watch or nil
   if type(watched) ~= "table" or type(ctx) ~= "table" then return end
@@ -609,6 +616,7 @@ local function watch_settle(opts, record, state)
   if type(state) ~= "table" or state.settled ~= true then return end
   local files, refused = bash_changes.changed(watched)
   if #files == 0 and #refused == 0 then return end
+  if for_peer(ctx) and type(result) == "table" then result.changes = bash_changes.summary(files, refused) end
   local event = { type = "bash_changes", command = watched.command, files = files, refused = refused }
   local queue = type(ctx.change_queue) == "table" and ctx.change_queue or nil
   if queue then queue[#queue + 1] = event
@@ -747,7 +755,7 @@ do
   local shared = M.EXECUTORS["bash"].settle
   M.EXECUTORS["bash"].settle = function(dispatch, opts, record, state)
     local result = shared(dispatch, opts, record, state)
-    watch_settle(opts, record, state)
+    watch_settle(opts, record, state, result)
     return result
   end
 end
