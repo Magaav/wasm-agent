@@ -62904,31 +62904,6 @@
       "note": "the prove budget row: slots and per-prove row jobs as one arithmetic (scripts/lib/prove-budget.mjs)"
     },
     {
-      "id": "pipeline-lib-queue-code",
-      "kind": "shell",
-      "paths": [
-        "scripts/lib/queue-code.mjs"
-      ],
-      "checks": [
-        "queue-code-closure",
-        "landing-queue",
-        "landing-queue-lane",
-        "prove-budget"
-      ],
-      "note": "the queue's re-exec snapshot file set, derived: the closure of every file the queue's code imports or reads from its own location (law 22)"
-    },
-    {
-      "id": "test-queue-code-closure",
-      "kind": "test",
-      "paths": [
-        "scripts/test-queue-code-closure.mjs"
-      ],
-      "checks": [
-        "queue-code-closure"
-      ],
-      "note": "the closure row: the snapshot carries every file the queue imports or reads, and a new import joins it with no list edit (scripts/lib/queue-code.mjs)"
-    },
-    {
       "id": "lua-core-child-state",
       "kind": "lua",
       "paths": [
@@ -63761,15 +63736,47 @@
       "note": "the module-map merge driver the landing merges use, and its fixture test"
     },
     {
-      "id": "row-onebuild-says",
-      "kind": "test",
+      "id": "pipeline-fleet-lane",
+      "kind": "shell",
       "paths": [
-        "scripts/test-onebuild-says.sh"
+        "scripts/fleet-cas.sh",
+        "scripts/fleet-lane.mjs",
+        "scripts/fleet-measure.mjs",
+        "scripts/fleet-prove.mjs",
+        "scripts/fleet-replay.mjs",
+        "scripts/fleet-sim.mjs",
+        "scripts/lib/fleet-board.mjs",
+        "scripts/lib/spec-train.mjs",
+        "scripts/test-fleet-lane.mjs"
       ],
       "checks": [
-        "onebuild-says"
+        "orphan-tests"
+      ]
+    },
+    {
+      "id": "pipeline-lib-queue-code",
+      "kind": "shell",
+      "paths": [
+        "scripts/lib/queue-code.mjs"
       ],
-      "note": "the build lock names a busy lock before its wait, and an ungranted child is told the grant and the hand-off"
+      "checks": [
+        "queue-code-closure",
+        "landing-queue",
+        "landing-queue-lane",
+        "prove-budget"
+      ],
+      "note": "the queue's re-exec snapshot file set, derived: the closure of every file the queue's code imports or reads from its own location (law 22)"
+    },
+    {
+      "id": "test-queue-code-closure",
+      "kind": "test",
+      "paths": [
+        "scripts/test-queue-code-closure.mjs"
+      ],
+      "checks": [
+        "queue-code-closure"
+      ],
+      "note": "the closure row: the snapshot carries every file the queue imports or reads, and a new import joins it with no list edit (scripts/lib/queue-code.mjs)"
     }
   ]
 }

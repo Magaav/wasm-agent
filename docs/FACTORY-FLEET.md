@@ -1,0 +1,111 @@
+# The factory on every node: one lane writes main, every node proves
+
+Status 14/12: a working prototype beside the factory, not the lander. Nothing here changes how main is landed
+today. Read this before making the fleet lane the thing that pushes main.
+
+## What bounds landing today (measured on main cf2e14cf)
+
+- **280 landings from 30/11 to 14/12**, about 20 a day (peak 43 on 01/12). Median gap 33 min; only 1 gap under
+  60 s and 2 under 120 s, so the merge train almost never carries more than one rider. Branch tip to landing:
+  median 22 min, p90 60 min.
+- **One node does the proving.** Proofs run off the lease, but on the canonical node with `WA_PROVE_SLOTS=2`,
+  sharing its cores with the build and with main-health. Under load a proof takes 600-1500 s and health 36 min.
+- **What one proof costs**, timed on a 4-core Ubuntu 24.04 box with `scripts/fleet-measure.mjs`:
+
+  | part | wall | summed | note |
+  |---|---|---|---|
+  | every Lua row + 9 core checks | 320 s | 1087 s | longest item `test-sqlite-busy.lua` 125 s |
+  | the 74 checks that start `wa` | 431 s | 1084 s | longest item `esc-stops-pty` 202 s |
+  | cold build / warm incremental build | 646 s / 219 s | | 4 binaries, 128 MB |
+  | one shard's fixed cost | about 10 s | | `fast.sh` start 7 s, warm checkout 0.1-1 s, build unpack 0.8 s |
+
+- **Red at the lane** was 32% on 13/12 (26 refusals in 82 attempts). Every red proof is a full proof that landed
+  nothing. This is the biggest single limit, bigger than node count.
+
+That box had no wasi-sdk (components skipped) and ran as root, so 85 rows were red for environment reasons. The
+times above are the shape of a proof, not a verdict on main.
+
+## The design
+
+1. **One lane owns main.** `scripts/fleet-lane.mjs` is the only writer. It builds candidate commits
+   (main+A, main+A+B, ...) as deterministic merges (fixed identity, the branch tip's date), so any node rebuilds
+   the exact same commit from the same inputs. It pushes main by fast-forward only and stops if main moved under it.
+2. **Every node proves.** `scripts/fleet-prove.mjs` takes jobs from a board, checks the candidate out in one warm
+   worktree, runs the proof command on its share of the items and posts green or red with the failing names.
+3. **The board is exactly-once.** `scripts/lib/fleet-board.mjs`: a claim is a rename, a heartbeat refreshes it, a
+   claim nobody refreshed is put back, a verdict is written once (`O_EXCL`) and a late verdict from a node that lost
+   its lease is refused. It needs one directory all nodes share; the fabric's queue can replace it later (below).
+4. **Speculative prefix trains.** `scripts/lib/spec-train.mjs` proves Q[0..g), Q[0..2g), ... on separate nodes at
+   once. The longest green prefix lands in one push. On a red, every prefix inside the red group is proved at once,
+   so the culprit is found in one round of parallel proofs instead of a serial bisection.
+5. **Shards.** Each candidate's items are split across nodes by measured time (LPT). Two shards nearly halve a
+   proof; past three, one long item bounds it.
+6. **Build once, anywhere.** `scripts/fleet-cas.sh` keys a build by `wa_compiled_inputs_digest` plus the machine
+   kind. The first node to need a build claims it, the others wait and unpack it (33 MB, under 1 s). A Lua-only
+   candidate never builds, and main+A+B reuses main+A's build when B changed no compiled input.
+7. **Cheap changes first.** Lua-only candidates are proved ahead of compiled ones, with an age bound so a compiled
+   change still lands (`batch-class` in the simulator).
+8. **Writers pre-prove.** A writer, a Claude session included, runs its own branch's proof before it queues it. The
+   lane then trusts that branch to be green more often and builds longer trains. This is what moves the red rate.
+
+## What was measured, and what is projected
+
+Measured on this box:
+
+- `node scripts/test-fleet-lane.mjs`: 14 of 14. Three provers land 7 green branches in queue order, name the 2 red
+  and the 1 conflicting branch, nothing red reaches main, every commit that landed is one a node proved, main only
+  moves forward. With a prover killed mid-proof the same holds, its job is put back after its lease, and its late
+  verdict is refused.
+- `--measure` on that fixture: 1 prover 32.7 s, 2 provers 28.0 s, 4 provers 23.8 s, 3 provers with 3 shards
+  15.3 s, 4 provers with 2 shards 16.7 s.
+- `node scripts/fleet-replay.mjs --count 60`: the last 60 real landings on main went through the lane and three
+  provers in 30 s (with a cheap static proof). All 60 landed in order in 10 pushes, and the tree the lane ended on
+  is exactly real main's tree. The lane's merge construction agrees with the repository's history.
+
+Projected by `scripts/fleet-sim.mjs` (the lane's own decisions on a virtual clock, with the numbers above):
+
+| red at the lane | policy | nodes x shards | landings per hour |
+|---|---|---|---|
+| 32% | one at a time | 1 | 5 |
+| 32% | train | 1 | 7 |
+| 32% | prefix trains | 4 x 2 | 11.8 |
+| 32% | prefix trains | 8 x 2 | 14.5 |
+| 5% (pre-proven) | one at a time | 1 | 7 |
+| 5% (pre-proven) | prefix trains | 4 x 1 | 24.3 |
+| 5% (pre-proven) | prefix trains | 8 x 2 | 43 |
+
+Without the shared build store, 4 nodes land 7.6 an hour instead of 8.8. At 6 arrivals an hour, the median wait
+from queue to main is 18 min one at a time and 4 min on 8 x 2. Today's demand is 1 to 2 landings an hour, so the
+first gain is latency and taking proofs off the one busy node, not throughput.
+
+## Who proves: the nodes
+
+Known from this repository's docs: `avell` (laptop, 16 cores, x86_64), `openclaw` (OCI Ampere, 2 OCPU, 12 GB,
+arm64, disk once at 99%), `work` (no Rust toolchain), `nextcloud` and `mail` (unknown). A node proves a candidate
+only if its environment fingerprint matches what the proof needs (wasi-sdk for components, lua, its arch's build).
+A 2-core node is still useful for Lua-only shards.
+
+**A Claude cloud session** has 4 cores, no inbound network, no wasi-sdk and a disk that disappears with the session.
+It writes on `claude/*` branches and pre-proves its own branch before queueing it. It is not a trusted prover of
+other people's candidates until it is enrolled like a node, and its proving time is the account's Claude usage.
+
+## Order of work on the nodes
+
+1. Read the real red rate: `node scripts/landing-queue.mjs history --proves`. If it is still near a third, start
+   with step 2, which needs no new node.
+2. Pre-prove at the writer: the queue takes a branch with its writer's green proof attached, and the lane uses it.
+3. Give the nodes one shared directory (NFS, SMB or a synced folder) for the board and the build store.
+4. Run `fleet-prove.mjs` on `avell` and one always-on x86_64 node with wasi-sdk; run the lane in shadow mode against
+   a mirror of origin for a week and compare its verdicts with the factory's.
+5. Split the two long items (`esc-stops-pty`, `test-sqlite-busy.lua`) so a third shard keeps paying.
+6. Make the lane the lander: the factory's queue feeds the lane's queue file, the lane is the only writer of main,
+   and main-health keeps running beside main.
+7. Move the board onto the fabric: a `prove` job kind on wa-queue (docs/FABRIC.md) so no shared directory is needed.
+
+## Not done yet
+
+- The lane is not wired to the factory's queue or to main-health; it reads a queue file.
+- The board needs a shared filesystem; `fleet-cas.sh` claims assume `mkdir` is atomic on it.
+- Interaction reds (two branches green alone, red together) are found by the prefix proof, but the simulator does not
+  model them.
+- Flaky rows count as red; one retry on another node before ejecting is the obvious next step.

@@ -1706,9 +1706,6 @@ if command -v node >/dev/null 2>&1; then
   # main with every row green; a lint over every scripts/ .mjs, in under a second, in every proof.
   check import-shadow node scripts/test-import-shadow.mjs
   check trap-guards node scripts/test-trap-guards.mjs
-  # THE BUILD LOCK SAYS ITS WAIT FIRST (15/12): a busy lock is named before the queue, and an ungranted child is
-  # told both ways out (the grant, or the hand-off). Hermetic: a scratch lock, never the node's.
-  check onebuild-says bash scripts/test-onebuild-says.sh
   check module-map-merge bash scripts/test-module-map-merge.sh
   # THE WORKER IS THE PROVER (Fable 01/12, moved out of the one file with the rest of the split when it landed):
   # prove merges the main a branch would land on into the branch, runs the ship check in the WORKER tree, records
@@ -2406,6 +2403,10 @@ check worker-gate bash scripts/test-worker-gate.sh
 # not invalidate the signature - the 13/11 failure that needed a hand-frozen build (the lua-tree record is
 # covered by the same row).
 check fast-rows bash scripts/test-fast-rows.sh
+# THE MODULE MAP STAYS A PARTITION (14/12): every tracked path in exactly one module, every kind one the check knows.
+# It ran only in the nightly gate (scripts/test.sh), and main drifted to 19 unassigned paths and an unknown kind
+# between 11/12 and 14/12 - each one a path that silently made every proof a whole-suite run. Seconds; a core check.
+check module-map node scripts/test-module-map.mjs
 # THE STOP AT THE FIRST RED (plan step 5): the switch's three helpers, read out of this file, plus the wiring that puts
 # them in run_lua's path and arms them only at the prove door. It does not run a batch - that needs a binary.
 check fast-stop-first bash scripts/test-fast-stop-first.sh

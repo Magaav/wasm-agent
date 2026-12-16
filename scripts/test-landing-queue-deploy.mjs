@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {DatabaseSync} from 'node:sqlite';
-import {DEPLOY_WORKSPACES} from './lib/deploy-gate.mjs';
+import {DEPLOY_WORKSPACES, checkCompiledInputs} from './lib/deploy-gate.mjs';
 import {createQueueFixture, detachUnderWaCli} from './lib/landing-queue-fixture.mjs';
 
 await detachUnderWaCli(import.meta.url);
@@ -169,6 +169,23 @@ function deployGateRefusals() {
 }
 
 
+// ---- one owner: the repository's own tree passes the gate's compiled-inputs check ---------------
+// The fixture above proves the gate REFUSES a disagreement; this proves the real tree has none. Measured
+// 14/12: change/fleet-lane-proto edited the shell rule only (rust/wa-engine/ is not a node input) and the
+// lane refused it with "queue-only rust/wa-engine/..." (16 paths). The rule now has one owner
+// (WA_COMPILED_INPUT_RULES in scripts/lib/node-binaries.sh) and the queue reads it, so this check fails
+// on a tree whose two readers disagree and passes on one where they cannot.
+function repositoryClassifiersAgree() {
+  const commit = spawnSync('git', ['-C', REPO, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).stdout.trim();
+  const result = checkCompiledInputs({root: REPO, commit});
+  check('the repository\'s own tree passes the deploy gate\'s compiled-inputs check', result.state === 'ok', JSON.stringify(result));
+  check('and the queue\'s side was the tree\'s own reader, not the lane fallback', /the queue's rule from the tree/.test(result.detail || ''), result.detail);
+  const queue = fs.readFileSync(path.join(REPO, 'scripts/lib/landing-queue.mjs'), 'utf8');
+  check('the queue carries no copy of the rule (it reads WA_COMPILED_INPUT_RULES)',
+    /WA_COMPILED_INPUT_RULES/.test(queue) && !/\(lua\|docs\|tests\|ui\|/.test(queue));
+}
+
+
 // ---- drift guard: every --locked workspace a deploy builds is in the deploy gate --------------
 function deployWorkspaceGuard() {
   const deploy = fs.readFileSync(path.join(REPO, 'scripts/deploy.sh'), 'utf8');
@@ -195,4 +212,5 @@ await fx.run(async () => {
   await deployPin();
   deployGateRefusals();
   deployWorkspaceGuard();
+  repositoryClassifiersAgree();
 });

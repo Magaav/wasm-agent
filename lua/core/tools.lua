@@ -1301,7 +1301,7 @@ end
 -- created its file in the operator's home. A wrong directory is a typo the caller can fix; a command that ran
 -- somewhere else cannot be taken back. So: an ABSOLUTE directory the call named that is missing, or is not a
 -- directory, starts nothing. Not judged here, and unchanged: a relative path (the host resolves it), a
--- directory a PEER resolved for itself (its own cwd_note rule, mission remote-bash-runs-in-the-project), and a
+-- directory a PEER resolved for itself (lua/core/project_map.lua, mission remote-bash-runs-in-the-project), and a
 -- host that cannot tell (an answer this code cannot read is not "missing").
 local function named_cwd_refusal(path)
   if type(path) ~= "string" or path == "" then return nil end

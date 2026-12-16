@@ -92,7 +92,16 @@ fn git_env_withheld(name: &str) -> bool {
     if !name.starts_with("GIT_") {
         return false;
     }
-    !GIT_ENV_KEEP.iter().any(|kept| *kept == name)
+    !GIT_ENV_KEEP.iter().any(|kept| *kept == name) && !git_config_entry(name)
+}
+/// `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`: the entries `GIT_CONFIG_COUNT` indexes. Kept with the count
+/// (measured 14/12: the count was kept and its entries withheld, so every git command a child ran on a node
+/// whose environment configures git this way failed with "missing config key GIT_CONFIG_KEY_0" - 19 land
+/// and release rows red at their fixture's `git init`).
+fn git_config_entry(name: &str) -> bool {
+    ["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"].iter().any(|family| {
+        name.strip_prefix(family).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 /// Say it once per (name, serving pid): the node's own environment carries a git name that could choose the
 /// repository every child of it commits in (see `GIT_ENV_KEEP`). Naming the serving pid and its command line

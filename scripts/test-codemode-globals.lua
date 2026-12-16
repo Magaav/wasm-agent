@@ -97,6 +97,17 @@ check(tostring(r.fix):find('There is no Buffer in this sandbox', 1, true) ~= nil
   and tostring(r.fix):find('raw.script', 1, true) ~= nil
   and tostring(r.fix):find('capability: "write"', 1, true) ~= nil
   and tostring(r.fix):find('btoa', 1, true) ~= nil, 'and its fix names the body route, the peer write and btoa: ' .. shown(r))
+-- ORDER (15/12): base64 is what a Buffer.from(x) usually wanted, so btoa/atob come FIRST, and the peer write is
+-- in that same first sentence - measured on main, the fix opened with tools.write and named btoa last.
+do
+  local fix = tostring(r.fix)
+  local stop = fix:find('%. %u')
+  local first = stop and fix:sub(1, stop) or fix
+  local b64, write, peer = fix:find('btoa and atob', 1, true), fix:find('tools.write', 1, true),
+    first:find('capability: "write"', 1, true)
+  check(b64 ~= nil and write ~= nil and b64 < write, 'btoa/atob come before tools.write: ' .. fix)
+  check(peer ~= nil and first:find('btoa', 1, true) ~= nil, 'and base64 and the peer write share the first sentence: ' .. first)
+end
 check(r.line == 1, 'and the line it happened on: ' .. shown(r))
 -- 3b. TIMERS (27/11): the largest missing-global class. Measured over 7 days of retained run results:
 -- 91 `ReferenceError: setTimeout is not defined`, and of the 36 whose script was recoverable, 27 wrote

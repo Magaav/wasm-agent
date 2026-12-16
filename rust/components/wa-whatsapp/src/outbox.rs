@@ -128,8 +128,10 @@ pub fn quote_decision(source: Option<&SourceFacts>) -> Quote {
 /// that this node never refuses his send *for a deletion*.
 ///
 /// A reply source is still checked exactly, from the index, because the refusal is about what the quote
-/// would RENDER, not about a deletion: a quote of an own message, of an unsupported bubble or of a
-/// non-text message would show as something the operator did not approve.
+/// would RENDER, not about a deletion: a quote of an own message or of an unsupported bubble would show as
+/// something the operator did not approve. A media message (image, video, audio, voice, document, sticker)
+/// IS quotable - WhatsApp quotes it by reference like a text (15/12: a reply to a captioned image was
+/// refused); what is not is a message with nothing to show (an empty text, a reaction, a poll vote).
 pub fn dispatch_refusal(reply_to: Option<&str>, source: Option<&SourceFacts>) -> Option<Refusal> {
     let reply = reply_to?;
     let Some(source) = source else { return Some(Refusal::about("reply_source_not_indexed", reply)) };
@@ -139,8 +141,9 @@ pub fn dispatch_refusal(reply_to: Option<&str>, source: Option<&SourceFacts>) ->
     if !source.unsupported.is_empty() {
         return Some(Refusal::about("reply_source_unsupported", reply));
     }
-    if source.kind != "text" || source.text.trim().is_empty() || source.ts <= 0 {
-        return Some(Refusal::about("reply_source_not_plain_text", reply));
+    let quotable = crate::record::media_kind(&source.kind) || (source.kind == "text" && !source.text.trim().is_empty());
+    if !quotable || source.ts <= 0 {
+        return Some(Refusal::about("reply_source_not_quotable", reply));
     }
     None
 }
@@ -287,15 +290,14 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_source_must_be_exact_plain_text_by_someone_else() {
+    fn a_reply_source_must_be_indexed_quotable_and_by_someone_else() {
         let code = |r: Option<Refusal>| r.map(|refusal| refusal.stored());
         assert_eq!(code(dispatch_refusal(Some("3EB0"), None)), Some("reply_source_not_indexed:3EB0".to_string()));
         assert_eq!(code(dispatch_refusal(Some("3EB0"), Some(&source("text", "oi", true)))), Some("reply_source_own:3EB0".to_string()));
         let mut unsupported = source("text", "oi", false);
         unsupported.unsupported = "view_once".into();
         assert_eq!(code(dispatch_refusal(Some("3EB0"), Some(&unsupported))), Some("reply_source_unsupported:3EB0".to_string()));
-        assert_eq!(code(dispatch_refusal(Some("3EB0"), Some(&source("audio", "", false)))), Some("reply_source_not_plain_text:3EB0".to_string()));
-        assert_eq!(code(dispatch_refusal(Some("3EB0"), Some(&source("text", "   ", false)))), Some("reply_source_not_plain_text:3EB0".to_string()));
+        assert_eq!(code(dispatch_refusal(Some("3EB0"), Some(&source("text", "   ", false)))), Some("reply_source_not_quotable:3EB0".to_string()));
     }
 
     #[test]
@@ -308,4 +310,15 @@ mod tests {
         // `retryable` reads the code at the head, never the id after it.
         assert!(!retryable(&refusal.stored()));
     }
+
+    #[test]
+    fn a_media_message_with_a_caption_is_quoted_by_reference() {
+        // whatsapp-finds-the-person (15/12): replying to an IMAGE with a caption was refused
+        // `reply_source_not_plain_text` after 3 attempts. WhatsApp quotes media by reference like any message.
+        assert_eq!(dispatch_refusal(Some("3EB0"), Some(&source("image", "olha a foto", false))), None);
+        assert_eq!(dispatch_refusal(Some("3EB0"), Some(&source("audio", "", false))), None, "a voice note is quoted too");
+        let code = |r: Option<Refusal>| r.map(|refusal| refusal.stored());
+        assert_eq!(code(dispatch_refusal(Some("3EB0"), Some(&source("reaction", "", false)))), Some("reply_source_not_quotable:3EB0".to_string()));
+    }
+
 }

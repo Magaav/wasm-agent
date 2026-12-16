@@ -51,8 +51,16 @@
       "reason": "UNSURE (lean-tree sweep 14/12): nothing names it and no doc says how it runs; kept until its owner wires or deletes it - a Windows job-containment fixture"
     },
     {
+      "file": "scripts/fleet-cas.sh",
+      "reason": "the fleet lane prototype's build store (docs/FACTORY-FLEET.md step 6): a node runs it by hand with its own arguments (key/get/put/claim/refresh/wait); no landing row runs it until the fleet lane is the lander"
+    },
+    {
       "file": "scripts/fleet-env.sh",
       "reason": "UNSURE (lean-tree sweep 14/12): nothing names it and no doc says how it runs; kept until its owner wires or deletes it - changes the fleet environment from one node with a rollback"
+    },
+    {
+      "file": "scripts/fleet-replay.mjs",
+      "reason": "run by hand with its own arguments (--repo, --count): replays real landings on main through the fleet lane and its output is the record (docs/FACTORY-FLEET.md); no landing row runs it until the fleet lane is the lander"
     },
     {
       "file": "scripts/fleet-sign.sh",
@@ -209,6 +217,10 @@
     {
       "file": "scripts/test-failure-history.cjs",
       "reason": "fails standalone on its own fixture (`AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:`) - the fixture or the test needs repair before it can gate anything. Its queue assertions (one request_bound call, reserved crash holds) describe the closure before option D (Fable 30/11); a closure now records the source it needs and never requests - scripts/test-wave-need-source.lua (fast) owns that question"
+    },
+    {
+      "file": "scripts/test-fleet-lane.mjs",
+      "reason": "argument driver: the fleet lane's contract test starts a lane and three prover processes over scratch repositories (~60 s, with a prover killed mid-proof; --measure adds the 1/2/4-prover table); run when scripts/fleet-*.mjs or scripts/lib/{spec-train,fleet-board}.mjs change, never on a landing until the fleet lane is the lander (docs/FACTORY-FLEET.md)"
     },
     {
       "file": "scripts/test-graph-repair.cjs",

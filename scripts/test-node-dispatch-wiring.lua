@@ -54,8 +54,8 @@ local function dispatchRegion(text)
   local start = text:find('local function node_capability(capability, args, caller', 1, true)
   if not start then return nil end
   -- THE FALLTHROUGH CALL, with or without a wrapper around it: mission remote-bash-runs-in-the-project
-  -- answers it through answered(...) so a peer without the caller's project gets cwd_note on every shape
-  -- (a settled command, an adopted handle, an operation receipt). What this guard looks for - a real
+  -- once answered it through answered(...) (a cwd_note on every shape; retired by Victor's ruling 15/12).
+  -- What this guard looks for - a real
   -- fallthrough dispatch inside the region - is unchanged; only the spelling is allowed to have a wrapper.
   local fallthrough
   for _, anchor in ipairs({ 'return toolslib.dispatch(memory, capability, args',

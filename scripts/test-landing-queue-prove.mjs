@@ -191,6 +191,20 @@ async function proveLane() {
       rp.status === 0 && /regenerated after the merge: gen\/derived\.txt \(in the merge commit\)/.test(rpOut)
       && /^merge origin\/main/.test(files[0]) && files.includes('gen/derived.txt')
       && git(CANONICAL, 'show', 'change/prove-regen:gen/derived.txt').includes('prove-regen-main.md'), rpOut + '\n' + files.join(' '));
+    // ...AND WITHOUT A MERGE (law 22, 15/12): a branch that already contains main - its worker merged it by hand, or
+    // its own change made the derived file stale (the item-29 codes, 5fbd70d1b; bash-fails-loudly, 03759fa20) - had
+    // no merge here, so regenerate never ran and test-refusal-contract went red after a full proof. Every proof
+    // regenerates; with no merge commit to amend, what it wrote is one commit of its own on the branch.
+    branch('change/prove-regen-own', 'scripts/regenerate.sh', REGEN);
+    const OTREE = path.join(WORK, 'worker-tree-prove-regen-own');
+    git(CANONICAL, 'worktree', 'add', '-q', OTREE, 'change/prove-regen-own');
+    const op = prove('change/prove-regen-own', OTREE, {STUB_SHIP_RUNS: path.join(WORK, 'prove-regen-own-runs')});
+    const opOut = op.stdout + op.stderr;
+    const ownFiles = git(CANONICAL, 'show', '--name-only', '--format=%s', 'change/prove-regen-own').trim().split('\n');
+    check('prove regenerates derived files when no merge was needed, in a commit of its own (law 22, 15/12)',
+      op.status === 0 && /regenerated: gen\/derived\.txt \(in a commit of its own\)/.test(opOut)
+      && /^regenerate derived files: gen\/derived\.txt/.test(ownFiles[0]) && ownFiles.includes('gen/derived.txt')
+      && git(OTREE, 'status', '--porcelain').trim() === '', opOut + '\n' + ownFiles.join(' '));
   }
   // EVERY AUTOMATED MERGE IGNORES rerere (factory-root 15/12): rerere.enabled is on in the operator's own git config,
   // and twice that day a merge the queue made replayed an old, wrong resolution with no conflict shown.
