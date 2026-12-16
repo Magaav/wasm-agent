@@ -13,6 +13,12 @@
 -- RE-RECORDED 15/12 for factory-boring item 29: `node_update` in a script now files one operator request instead
 -- of refusing (lua/core/approve.lua REQUESTABLE), so it is no longer a fenced tool; the `fenced` case asks
 -- `session_worktree` (still DIRECT_ONLY in lua/core/codemode.lua), and that case's line is the one that moved.
+-- RE-RECORDED 16/12 for change/one-command-tool (bash contract step 5): two lines moved, and only in the size and
+-- hash of the retained original. `tool` (capabilities()): 8237 -> 8117 bytes, operation left the list capabilities
+-- reports (it is out of the declared tools for code-mode sessions, lua/core/retired.lua WINDOW). `listing`
+-- (searchTools("*")): 17959 -> 17958 bytes, the wait entry's 200-character clip of its reworded help (WAIT_HELP: "With
+-- no wait_s it WAITS until the call settles") carries one escaped quote fewer. Recorded on the component path
+-- with this branch's codemode build (ae01b409); every other line is byte-identical.
 -- RE-RECORDED 10/12 for the select-schema-once change (bca8fa8f0): two lines moved, and only in the size and hash of
 -- the retained original. `global` (describeTool("showCall")): 1484 -> 793 bytes, the entry no longer repeats its help
 -- under `schema`. `listing` (searchTools("*")): 17961 -> 17959 bytes, the searchTools entry's clipped description is
