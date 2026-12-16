@@ -9675,17 +9675,6 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
-      "id": "row-session-note",
-      "kind": "test",
-      "paths": [
-        "scripts/test-session-note.lua"
-      ],
-      "checks": [
-        "scripts/test-session-note.lua"
-      ],
-      "note": "a Lua row: changing it re-runs only itself"
-    },
-    {
       "id": "row-session-park-sh",
       "kind": "test",
       "paths": [
@@ -64768,6 +64757,17 @@
         "wit/landing-queue/**"
       ],
       "note": "WIT package: mapped like the other wit/ modules (law 22: main had 4 unassigned wit paths 15/12)"
+    },
+    {
+      "id": "row-session-note",
+      "kind": "test",
+      "paths": [
+        "scripts/test-session-note.lua"
+      ],
+      "checks": [
+        "scripts/test-session-note.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
     }
   ]
 }
