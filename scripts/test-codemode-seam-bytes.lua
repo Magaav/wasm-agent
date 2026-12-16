@@ -35,6 +35,11 @@
 -- look at the control channel's own shape: the loop reaches host.codemode through a reference this probe
 -- cannot wrap, and a step's kind never reaches the model. That shape is held by the seam's own tests
 -- (rust/wa-capabilities/src/codemode_seam/tests.rs), which assert every field of it.
+-- RE-RECORDED 16/12 for change/session-park-handover (session-control A2, Victor 16/12): two lines moved, recorded
+-- through scripts/fast.sh on that tree's own binary. `capabilities` 8117 -> 8503 bytes: three new session tools
+-- (session_park, session_release, session_handover). `listing` (searchTools("*")) 17970 -> 17670: the listing is capped
+-- at 50 entries (lua/core/codemode.lua `limit`), so three entries later in the order leave it and the new tools' short
+-- one-line descriptions take their place - fewer bytes although the catalogue grew.
 -- RE-RECORDED 15/12 for factory-boring item 17 (worktree release reclaims ignored build scratch): one line moved,
 -- `listing`, and only in the hash of the retained searchTools("*") original (17959 bytes both sides): lua/core/tools.lua
 -- reworded one tool description at the same length.
