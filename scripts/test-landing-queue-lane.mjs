@@ -13,7 +13,19 @@ import {DatabaseSync} from 'node:sqlite';
 import {createQueueFixture, detachUnderWaCli} from './lib/landing-queue-fixture.mjs';
 
 await detachUnderWaCli(import.meta.url);
-const fx = createQueueFixture({part: 'lane'});
+// Exercise the launch environment that masked reexec on main 3b00115cd.
+const fx = (() => {
+  const saved = {...process.env};
+  const flags = {WA_LANDING_REEXEC_DEPTH: '5', WA_LANDING_NO_REEXEC: '1'};
+  Object.assign(process.env, flags);
+  try { return createQueueFixture({part: 'lane'}); }
+  finally {
+    for (const key of Object.keys(flags)) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  }
+})();
 const {CLI, WORK, ORIGIN, CANONICAL, SIDE, ENV, SESSION, OTHER, check, git, q, qJson, rowIdOf, lander, waitFor, release, fixture, branch, upstreamMove, waitUntilFree, endHolder} = fx;
 
   // MEASURED 26/11 21:46Z: a worker ran `land --branch change/codemode-seam-leaves-the-host` from its own worktree; the
