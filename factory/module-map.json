@@ -63759,6 +63759,17 @@
         "module-map-merge"
       ],
       "note": "the module-map merge driver the landing merges use, and its fixture test"
+    },
+    {
+      "id": "row-onebuild-says",
+      "kind": "test",
+      "paths": [
+        "scripts/test-onebuild-says.sh"
+      ],
+      "checks": [
+        "onebuild-says"
+      ],
+      "note": "the build lock names a busy lock before its wait, and an ungranted child is told the grant and the hand-off"
     }
   ]
 }
