@@ -354,19 +354,8 @@ local function push(messages, role, blocks)
   if #blocks == 0 then return end
   local last = messages[#messages]
   -- Consecutive turns of one role are one message here (several tool results answer one assistant turn).
-  -- TWO USER ROWS STAY TWO BLOCKS THE MODEL CAN TELL APART (measured 15/12): a wake's prompt and the
-  -- `[session update]` note after it reached the model as "...on that no[session update] Automated node
-  -- state..." - adjacent text blocks of one message are read as one run of text. A text block that follows a
-  -- text block of the same merged message starts on its own paragraph.
   if last and last.role == role then
-    for index, block in ipairs(blocks) do
-      local before = last.content[#last.content]
-      if index == 1 and block.type == "text" and type(before) == "table" and before.type == "text"
-        and not block.text:match("^\n") and not tostring(before.text or ""):match("\n$") then
-        block = { type = "text", text = "\n\n" .. block.text }
-      end
-      last.content[#last.content + 1] = block
-    end
+    for _, block in ipairs(blocks) do last.content[#last.content + 1] = block end
   else
     messages[#messages + 1] = { role = role, content = blocks }
   end

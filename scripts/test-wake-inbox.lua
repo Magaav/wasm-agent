@@ -23,13 +23,27 @@ local function rows(sql, params)
   return type(raw) == 'string' and json.decode(raw) or raw
 end
 
--- A. THE SPLICE (measured 15/12). The Messages adapter folds consecutive user rows into one message.
+-- A. THE SPLICE (measured 15/12). The Messages adapter folds consecutive user rows into one message, so the NOTE
+-- row carries its own paragraph break (lua/core/prompt_cache.lua NOTE_BREAK) - the adapter, and so every stored
+-- row's request bytes, are unchanged (law 1). The note text below is the head the real builder writes.
 local adapter = dofile('lua/core/adapters/anthropic_messages.lua')
+local pc = dofile('lua/core/prompt_cache.lua')
+local note = pc.NOTE_BREAK .. pc.NOTE_PREFIX .. ' Automated node state, not a message from the reader and not a new task.'
+check(pc.is_note(note), 'A: a note with its break is still read as a note')
 local body = adapter.request({
   { role = 'system', content = 'sys' },
   { role = 'user', content = '[self-wake \194\183 a pending call settled]\n{"next":"check status on that node"}' },
-  { role = 'user', content = '[session update] Automated node state, not a message from the reader and not a new task.' },
+  { role = 'user', content = note },
 }, {}, { model = 'claude-x', max_tokens = 10 })
+-- And a row stored BEFORE the break existed renders exactly as it did: the adapter adds nothing.
+local old = adapter.request({
+  { role = 'system', content = 'sys' },
+  { role = 'user', content = 'a' },
+  { role = 'user', content = '[session update] old note' },
+}, {}, { model = 'claude-x', max_tokens = 10 })
+local old_joined = ''
+for _, block in ipairs(old.messages[#old.messages].content) do if block.type == 'text' then old_joined = old_joined .. block.text end end
+check(old_joined == 'a[session update] old note', 'A: an old stored note keeps its request bytes (law 1): ' .. old_joined)
 local user = body.messages[#body.messages]
 local joined = ''
 for _, block in ipairs(user.content) do if block.type == 'text' then joined = joined .. block.text end end
