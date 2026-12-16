@@ -151,7 +151,7 @@ check(direct.operation_id == scripted.operation_id or type(direct.operation_id) 
   'the direct answer names its operation too')
 
 -- 5. THE ONE READER THAT DEPENDED ON A REMOVED FIELD: a non-zero exit is a result, not a throw.
-local failed = run('text(JSON.stringify(await tools.bash({command:"exit 3"})));')
+local failed = run('text(JSON.stringify(await tools.bash({command:"exit 3", nothrow:true})));')
 check(failed.ok == true and failed.code == 3, 'a command that exited 3 is an answer with code 3, not an error')
 check(#outside(failed) == 0, 'and that answer keeps the same shape')
 

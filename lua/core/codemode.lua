@@ -44,6 +44,8 @@ end
 --     when it is JSON);
 --   * a command that RAN and exited non-zero is a result, not an exception: {ok:true, status:200, code,
 --     stdout, stderr, ...}. A timeout, a cancel or a process that never started stays a failure.
+--     (That is this function's view; for a command, lua/core/bash_fails.lua then decides whether the script
+--     receives it or catches it - bash contract item D.)
 local function script_value(value,success)
  if type(value)~='table' then return value,success end
  local result=value.result
@@ -118,6 +120,8 @@ local function cancel_error(ctx)
 end
 -- What a command's answer keeps for the caller, in one allow-list (lua/core/bash_result.lua).
 local bash_result=dofile('lua/core/bash_result.lua')
+-- Which failed command throws in a script, and the script-only `nothrow` (lua/core/bash_fails.lua).
+local bash_fails=dofile('lua/core/bash_fails.lua')
 -- What a connector answers, learned from its settled answers for the connector index (keys only).
 local return_shapes=dofile('lua/core/return_shapes.lua')
 -- The one owner of what a run ANSWERS (mission run-never-answers-undefined): its `shape_of` is recorded
@@ -825,6 +829,9 @@ local function settle_call(s,call)
    -- because it is a property of this call's *wait* and not an argument of the tool. A call that
    -- names none keeps its original text and its original answer.
    local stripped,wait_s,wait_error=pending_calls.strip(normalize_args(call.args))
+   -- `nothrow` on a command: the script-only opt-out of the throw below (lua/core/bash_fails.lua).
+   local nothrow
+   if not wait_error then stripped,nothrow,wait_error=bash_fails.strip(call.tool,stripped) end
    if wait_error then value,success={error=wait_error,effect='none'},false
    else
     stripped=contract.normalize_names(current['function'].parameters,stripped)
@@ -930,6 +937,10 @@ local function settle_call(s,call)
      -- non-zero-exit rewrite above marks it `ok:true, status:200`; a status is the same fact as ok, and the
      -- caller acts on the ok/code pair). The evidence stored above is the native answer, unchanged.
      value=bash_result.slim_for(call.tool,params,value)
+     -- A COMMAND THAT RAN AND FAILED THROWS (bash contract item D): the script catches it with code, stdout and
+     -- stderr, or the run answers it. An expected "no" (grep, diff, test ... exiting 1) and nothrow return.
+     local thrown=bash_fails.thrown(call.tool,params,value,nothrow)
+     if thrown then value,success=thrown,false end
      -- The shape the SCRIPT saw, recorded once per change (lua/core/return_shapes.lua never raises).
      if success and connector_name(call.tool) then return_shapes.learn(call.tool,current['function'].parameters,value) end
      -- Item 4 (round 3): a bash/shell call the DIRECT path would call a read (git status, rg, ls) is

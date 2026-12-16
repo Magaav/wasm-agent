@@ -196,6 +196,13 @@ filesystem layout. A command that prints `hi` cost 1,408 bytes of JSON on the ba
 (`scripts/test-slim-bash-result.lua` measures both from recorded answers). pi and Claude Code answer the
 same way: the text and the exit code, one pointer to the rest.
 
+A command that RAN and exited non-zero THROWS in a script (bash contract item D, `lua/core/bash_fails.lua`):
+the error carries `code`, `stdout`, `stderr` and `command`, and uncaught it is the run's answer (the exit, the
+stderr tail, the stdout tail). Exit 1 from a line whose last command is grep, rg, egrep, fgrep, diff, test, `[`,
+find, git diff or git grep is an answer and returns; `nothrow: true` (script-only) returns any exit. A timeout,
+a kill and a refusal keep their own codes; the plain tool call is unchanged; `wait(op)` on a handle returns the
+settled exit as before. Proof: `scripts/test-bash-fails-loudly.lua`.
+
 Two rules keep it honest. A shape that is not a command envelope - a transport refusal, a
 `{state:"pending", op}` handle, a page a `read` returned - is passed through UNTOUCHED: unknown is not
 empty, and a shape the layer does not recognise is not one it may rewrite. And the allow-list lives in
