@@ -27,7 +27,7 @@ local json = dofile("lua/vendor/json.lua")
 
 local M = {}
 
-M.USAGE = "usage: wa session park <id> [--reason <text>] | wa session release <id> | wa session status [<id>] | wa session end <id> [--reason <text>]"
+M.USAGE = "usage: wa session park <id> [--reason <text>] | wa session release <id> | wa session status [<id>] | wa session end <id> [--reason <text>] | wa session note <id> \"<text>\" [--by <entity>] [--label <word>]"
 
 local function short(id)
   return tostring(id or ""):sub(1, 8)
@@ -65,6 +65,13 @@ local function resolve(memory, wanted)
     return nil, "ambiguous_session", ids
   end
   return nil, "no_such_session"
+end
+
+-- The notes a session has not read yet (session_inbox.note), said beside its wakes so a park can be explained.
+local function notes_part(fact)
+  local n = tonumber(fact and fact.notes) or 0
+  if n == 0 then return "" end
+  return "  " .. tostring(n) .. (n == 1 and " note waiting" or " notes waiting")
 end
 
 local function count_line(wakes, parked, fired)
@@ -217,7 +224,8 @@ function M.status(opts)
     -- tick does, so a reader here and a reader there cannot disagree.
     return { session_id = session_id, parked = (hold ~= nil and hold.kind == "park") or false,
       held = hold ~= nil, kind = hold and hold.kind or nil, since = hold and hold.since or nil,
-      reason = hold and hold.reason or nil, pending = tonumber(summary.pending) or 0, fired = fired }
+      reason = hold and hold.reason or nil, pending = tonumber(summary.pending) or 0, fired = fired,
+      notes = tonumber(summary.notes) or 0 }
   end
   if wanted ~= "" then
     local session, why, ids = resolve(memory, wanted)
@@ -247,6 +255,7 @@ function M.status(opts)
     else
       line = id .. "  not parked  " .. count_line(fact.pending, false, fact.fired)
     end
+    line = line .. notes_part(fact)
     return { ok = true, code = 0, sessions = { fact }, lines = { line },
       parked = fact.parked, session_id = id, pending = fact.pending, since = fact.since }
   end
@@ -267,10 +276,55 @@ function M.status(opts)
       lines[#lines + 1] = id .. "  parked since " .. at(fact.since)
         .. "  " .. count_line(fact.pending, true)
         .. "  reason: " .. (tostring(fact.reason or "") ~= "" and tostring(fact.reason) or "no reason given")
+        .. notes_part(fact)
     end
   end
   if #lines == 0 then lines[1] = "no session is parked" end
   return { ok = true, code = 0, sessions = out, count = #out, lines = lines }
+end
+
+-- Who a note from this shell is by: the wa session it runs inside (its bash carries the session id), else
+-- cli:<user>@<node>.
+local function default_author()
+  for _, name in ipairs({ "WASM_AGENT_SESSION_ID", "WA_SESSION_ID" }) do
+    local value = tostring(host.getenv(name) or "")
+    if value ~= "" then return value end
+  end
+  local ok, node = pcall(function() return dofile("lua/core/nodes.lua").node_name() end)
+  node = ok and tostring(node or "") or ""
+  if node == "" then node = "node" end
+  return "cli:" .. tostring(host.getenv("USER") or host.getenv("USERNAME") or "user") .. "@" .. node
+end
+
+-- Note. Words for a session's next turn (lua/core/session_inbox.lua owns the item): it starts no turn, and a
+-- parked or ended session still takes it - a park must be explainable by its notes.
+function M.note(opts)
+  opts = opts or {}
+  local memory = dofile("lua/core/memory.lua")
+  local id, why, ids = opts.session_id, nil, nil
+  if not id or id == "" then id, why, ids = resolve(memory, opts.wanted) end
+  if not id then
+    if why == "ambiguous_session" then
+      return { ok = false, code = 2, error = why, matches = ids, lines = {
+        "that is not one session: " .. table.concat(ids or {}, ", "), "name it in full: wa session note <id> \"<text>\"" } }
+    end
+    return { ok = false, code = 2, error = why or "no_such_session", lines = {
+      "no such session: " .. tostring(opts.wanted or ""), "list them with: wa sessions" } }
+  end
+  local session_id = tostring(id.id or id)
+  local by = tostring(opts.by or "")
+  if by == "" then by = default_author() end
+  local answer = dofile("lua/core/session_inbox.lua").note(session_id, opts.text, { by = by, label = opts.label })
+  if type(answer) ~= "table" or not answer.ok then
+    local reason = tostring(type(answer) == "table" and answer.reason or answer)
+    return { ok = false, code = 2, error = reason, session_id = session_id,
+      lines = { "no note for " .. session_id .. ": " .. reason } }
+  end
+  return { ok = true, code = 0, id = answer.id, source = answer.source, session_id = session_id, by = answer.by,
+    label = answer.label, cut = answer.cut, turn_started = false, lines = {
+    "note #" .. tostring(answer.id) .. " for " .. session_id .. " (by " .. tostring(answer.by) .. ")",
+    "  carried at its next turn; no turn started" .. (answer.cut and " (its text was cut to fit)" or ""),
+  } }
 end
 
 -- `--mission <name>`: the factory's stop recipe writes a HOLD file and stops a unit; the session id is
@@ -301,6 +355,9 @@ function M.cli(verb, argv, ctx)
     if word == "--reason" then
       opts.reason = tostring(argv[index + 1] or "")
       index = index + 2
+    elseif verb == "note" and (word == "--by" or word == "--label") then
+      opts[word:sub(3)] = tostring(argv[index + 1] or "")
+      index = index + 2
     elseif word == "--mission" then
       local name = tostring(argv[index + 1] or "")
       local session, why = from_mission(name)
@@ -324,6 +381,18 @@ function M.cli(verb, argv, ctx)
   end
   if verb == "status" then
     opts.wanted = words[1]
+  elseif verb == "note" then
+    -- Everything after the session is the note, so its words need no quoting beyond the shell's own.
+    if opts.session_id then
+      opts.text = table.concat(words, " ")
+    else
+      opts.wanted = words[1]
+      opts.text = table.concat(words, " ", 2)
+    end
+    if not (opts.wanted or opts.session_id) or opts.text == "" then
+      print(M.USAGE)
+      return 2
+    end
   else
     if not opts.session_id then opts.wanted = words[1] end
     if not opts.wanted and not opts.session_id then
@@ -336,6 +405,7 @@ function M.cli(verb, argv, ctx)
   elseif verb == "release" then answer = M.release(opts)
   elseif verb == "status" then answer = M.status(opts)
   elseif verb == "end" then answer = M.finish(opts)
+  elseif verb == "note" then answer = M.note(opts)
   else
     print(M.USAGE)
     return 2
