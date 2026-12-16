@@ -67,6 +67,23 @@ check(screen:find('(target 10)', 1, true) and screen:find('(target 4)', 1, true)
 check(screen:find('STUCK: #5', 1, true) and not screen:find('per-landing publish', 1, true), 'a stuck holder is on the screen, a per-landing publish never')
 check(select(2, screen:gsub('\n', '')) <= 12, 'one screen: at most 12 lines')
 
+-- WHO PROVED, WHO APPROVED, WHO ACTED (session-control C, Victor 16/12: "just informative"): the queue's status carries
+-- one entry per branch acted on (scripts/landing-queue.mjs recentWho), --json keeps every one, and the screen prints
+-- the two newest - one line each - and names how many more there are.
+status.who = {
+  { branch = 'change/x', line = 'proof started by 7b270076 \u{b7} approved by 19fbb350 \u{b7} last 19fbb350 approved 3 min ago' },
+  { branch = 'change/y', line = 'proof started by 19fbb350 \u{b7} approved by - \u{b7} last 19fbb350 proved (green) 1.0 h ago' },
+  { branch = 'change/z', line = 'proof started by 7b270076 \u{b7} approved by - \u{b7} last 7b270076 proved (red) 2.0 h ago' },
+}
+local withWho = factory.collect({ repo = '/repo', data = '/scratch' })
+check(type(withWho.who) == 'table' and #withWho.who == 3 and withWho.who[1].branch == 'change/x', 'the report (--json) carries every branch the queue named: ' .. json.encode(withWho.who))
+local whoScreen = factory.render(withWho)
+check(whoScreen:find('\nwho      change/x: proof started by 7b270076 \u{b7} approved by 19fbb350 \u{b7} last 19fbb350 approved 3 min ago\n', 1, true),
+  'the screen prints one who line per branch:\n' .. whoScreen)
+check(whoScreen:find('\nwho      change/y: proof started by 19fbb350 \u{b7} approved by - \u{b7} last 19fbb350 proved (green) 1.0 h ago (+1 more: wa factory status --json)\n', 1, true)
+  and not whoScreen:find('change/z', 1, true), 'the two newest, and the rest named by count:\n' .. whoScreen)
+status.who = nil
+
 -- The factory's items: what a ship did not charge, inside the window only.
 local items = factory.items(table.concat({
   (NOW - 60) .. '\tflaky\tesc-stops-pty\tmixed', (NOW - 30) .. '\tflaky\tesc-stops-pty\tmixed',
