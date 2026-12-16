@@ -734,6 +734,12 @@ elseif command == "steer" then
     return rest
   end)())
   if code and code ~= 0 then os.exit(code) end
+elseif command == "subagent" then
+  -- `wa subagent adopt <id>`: another session's child becomes this session's (lua/core/subagent.lua `cli`).
+  local rest = {}
+  for i = 2, #args do rest[#rest + 1] = args[i] end
+  local code = dofile("lua/core/subagent.lua").cli(rest)
+  if code and code ~= 0 then os.exit(code) end
 elseif command == 'bind' or command == 'unbind' or command == 'accept' or command == 'promote' or command == 'demote' or command == 'revoke' then
   -- The whole remainder, not args[2]: `wa bind permanent renew <service>` is one intent, and keeping
   -- only the second word made the one-shot CLI unable to express it (it fell back to the service
