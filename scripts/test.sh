@@ -1028,11 +1028,13 @@ assert(spec, 'the bash tool must be in the schema')
 local deadline = math.floor(host.exec_timeout())
 assert(spec.description:find(deadline .. 's', 1, true),
   'the description must state the enforced foreground deadline in seconds, got: ' .. spec.description)
-assert(spec.description:find('operation', 1, true) and spec.description:find('timeout_seconds', 1, true),
-  'the description must name the operation escape hatch for work that outlives the deadline')
+-- The escape hatch for work that outlives the deadline is the handle (bash contract step 5/6, peer-is-local P2: the
+-- operation tool is retired): bash({command, wait_s:0}), then wait(op)/read(op)/cancel(op).
+assert(spec.description:find('wait_s:0', 1, true) and spec.description:find('timeout_seconds', 1, true),
+  'the description must name the handle (wait_s:0) for work that outlives the deadline')
 local timeout = spec.parameters.properties.timeout_seconds
 assert(timeout and timeout.minimum == 1 and timeout.maximum == 86400,
-  'the schema must offer a per-call timeout_seconds in the same 1-86400 range as operation')
+  'the schema must offer a per-call timeout_seconds in the 1-86400 range')
 local refused = tools.dispatch(nil, 'bash', { command = 'echo hi', timeout_seconds = 0 }, 'master')
 assert(refused and refused.error == 'invalid_timeout_seconds',
   'an out-of-range per-call timeout must be refused before it reaches the shell')
