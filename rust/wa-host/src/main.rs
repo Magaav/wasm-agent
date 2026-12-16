@@ -648,6 +648,13 @@ fn main() {
         }
     }
     lua.set_global("EMBEDDED");
+    // The vault's files, from this binary only: no installed tree overlays them (lua/core/vault_install.lua).
+    lua.push_table();
+    for (name, source) in VAULT_FILES {
+        lua.push_string(source);
+        lua.set_field(-2, name);
+    }
+    lua.set_global("VAULT_FILES");
     // `dofile` reads the embedded copy by default, so `wa` is one self-contained
     // binary. With WASM_AGENT_LUA_ROOT set it prefers the files on disk instead,
     // which is what lets an agent iterate on the Lua core without a rebuild (and

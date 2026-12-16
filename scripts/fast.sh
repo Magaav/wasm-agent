@@ -1657,6 +1657,13 @@ if command -v node >/dev/null 2>&1; then
   check land-free-owner-ended node scripts/test-land-free-owner-ended.mjs
   # LAND-FREE (15/12): a rejection has a class; an environment one re-queues the same sha with backoff.
   check land-free-requeue node scripts/test-land-free-requeue.mjs
+  # LAND-FREE-FLEET (15/12): ordinary branches ride one train (a check-selection change too); only the lane's runner, admission, deploy.sh and the sentinel ride alone.
+  check land-free-fleet-train node scripts/test-land-free-fleet-train.mjs
+  # LAND-FREE-FLEET (15/12): a peer proves the exact tip and signs it with its node key; the lane admits it only on the
+  # signature against the SIGNED mesh roster (wa vault fleet verify-proof) and lands by compare-and-swap on main.
+  WA_BIN="$bin" check land-free-fleet-remote node scripts/test-land-free-fleet-remote.mjs
+  # LAND-FREE-FLEET (15/12): the land cap comes from the ledger (p90 of the plan x a margin), a fallback by name, never a repeated cap.
+  check land-free-fleet-cap node scripts/test-land-free-fleet-cap.mjs
   # LAND-FREE (15/12): a size-gated diff lands on an independent machine APPROVE; the lane-policy guard needs the operator or a top-level self-review.
   check land-free-machine-review node scripts/test-land-free-machine-review.mjs
   # LAND-FREE (15/12): a flaky-listed row red in a proof is re-run alone and forgiven by name when the branch does not touch its module.

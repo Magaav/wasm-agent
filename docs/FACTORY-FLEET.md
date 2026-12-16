@@ -102,6 +102,24 @@ other people's candidates until it is enrolled like a node, and its proving time
    and main-health keeps running beside main.
 7. Move the board onto the fabric: a `prove` job kind on wa-queue (docs/FABRIC.md) so no shared directory is needed.
 
+## A proof from another node is trusted only by its signature (land-free-fleet, 15/12)
+
+`scripts/lib/remote-proof.mjs` is the trusted half of "every node proves":
+
+- **proveOnNode**: a node proves the exact tip of a branch in its own checkout and signs the record with its
+  `node.key` (`wa vault fleet sign-proof`, envelope `wa-proof-v1`, `rust/wa-vault/src/fleet_proof.rs`). A node
+  without the toolchain the proof needs refuses by name (`toolchain_missing:cargo on work`) instead of proving red.
+- **admitRemoteProof**: the lane admits a request only on a proof whose signature verifies against the key the
+  fleet-key-signed mesh roster carries for that node, and only when that node is a master there
+  (`wa vault fleet verify-proof`, through `Roster::read_signed`). The unsigned rendezvous answer (`wa nodes --json`)
+  is cross-checked, never trusted alone; a guest, a tampered record, a forged key, a lying rendezvous, another tip
+  and an unsigned roster are each refused by name.
+- **casLand**: main moves by compare-and-swap (`git push --force-with-lease=refs/heads/main:<the main merged on>`);
+  a lost race re-merges on the new main, a conflict is a refusal, nothing is forced.
+
+Row: `check land-free-fleet-remote` (two scratch nodes prove and land in parallel, no operator verb).
+Not wired yet: the lane runner still admits on local proofs only; `remote-proof.mjs` is the library it calls next.
+
 ## Not done yet
 
 - The lane is not wired to the factory's queue or to main-health; it reads a queue file.
