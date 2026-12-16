@@ -24,8 +24,14 @@ local function dep(name)
   return deps[name]
 end
 
+-- The two capabilities by their literal names, so scripts/test-host-capability-names.lua can check them against the
+-- registry (a host[...] lookup cannot be checked).
+local SQL = {
+  sql_exec = function(statement, params) return host.sql_exec(statement, params) end,
+  sql_query = function(statement, params) return host.sql_query(statement, params) end,
+}
 local function sql(method, statement, params)
-  local raw = host[method](statement, json.encode(params or {}))
+  local raw = SQL[method](statement, json.encode(params or {}))
   local value = raw
   if type(raw) == "string" then
     local ok, decoded = pcall(json.decode, raw)
