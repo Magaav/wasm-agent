@@ -1680,7 +1680,8 @@ if [ "$STARTED" = "1" ] && [ "$UI_OK" = "1" ] && wait_health; then
     # update (the node is already proven above), and a node with no hand-installed vault is left alone.
     vault_tmp="$(mktemp -d "${TMPDIR:-/tmp}/wa-vault-install.XXXXXX" 2>/dev/null)" && {
       printf 'dofile("lua/core/vault_install.lua").main()\n' > "$vault_tmp/run.lua"
-      say "$(WA_SCRIPT="$vault_tmp/run.lua" timeout 60 "$INSTALLED" --db "$vault_tmp/vi.db" 2>&1 | grep '^vault: ' | tail -n 1 || true)"
+      # env -u: the vault's installer and its files come from these signed bytes only, never a Lua tree on disk.
+      say "$(env -u WASM_AGENT_LUA_ROOT -u WA_LUA_TREE WA_SCRIPT="$vault_tmp/run.lua" timeout 180 "$INSTALLED" --db "$vault_tmp/vi.db" 2>&1 | grep '^vault: ' | tail -n 1 || true)"
       rm -rf "$vault_tmp"
     }
     # The node's own loop, named: GREEN, or every RED it can name (scripts/lib/health-wakes.sh).

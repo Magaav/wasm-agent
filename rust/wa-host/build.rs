@@ -40,18 +40,28 @@ fn generate_embedded() {
     }
     collect(&root.join("lua/core"), &mut paths);
     collect(&root.join("lua/vendor"), &mut paths);
-    // THE VAULT SHIPS WITH wa (15/12, lua/core/vault_install.lua): its server and its page ride in this signed
-    // binary, and the update installs them. Every file is text; the Dockerfile is a container recipe, not shipped.
-    let vault = root.join("vault");
-    println!("cargo:rerun-if-changed={}", vault.display());
-    paths.push(vault.join("wa_vault.py"));
-    for entry in std::fs::read_dir(vault.join("page")).expect("vault page directory") {
-        let path = entry.expect("vault page entry").path();
-        if path.is_file() { paths.push(path); }
-    }
     paths.sort();
     let mut source = String::from("const EMBEDDED: &[(&str, &str)] = &[\n");
     for path in paths {
+        let name = path.strip_prefix(&root).unwrap().to_str().unwrap().replace('\\', "/");
+        let absolute = path.to_str().unwrap().replace('\\', "/");
+        source.push_str(&format!("    ({name:?}, include_str!({absolute:?})),\n"));
+    }
+    source.push_str("];\n");
+    // THE VAULT SHIPS WITH wa (15/12, lua/core/vault_install.lua): its server and its page ride in this signed
+    // binary and the update installs them. A TABLE OF ITS OWN, never EMBEDDED: an installed Lua tree overlays
+    // EMBEDDED from disk (installed_tree), and the vault's code must come only from these signed bytes
+    // (security read 15/12). Every file is text; the Dockerfile is a container recipe, not shipped.
+    let vault = root.join("vault");
+    println!("cargo:rerun-if-changed={}", vault.display());
+    let mut vault_paths = vec![vault.join("wa_vault.py")];
+    for entry in std::fs::read_dir(vault.join("page")).expect("vault page directory") {
+        let path = entry.expect("vault page entry").path();
+        if path.is_file() { vault_paths.push(path); }
+    }
+    vault_paths.sort();
+    source.push_str("const VAULT_FILES: &[(&str, &str)] = &[\n");
+    for path in vault_paths {
         let name = path.strip_prefix(&root).unwrap().to_str().unwrap().replace('\\', "/");
         let absolute = path.to_str().unwrap().replace('\\', "/");
         source.push_str(&format!("    ({name:?}, include_str!({absolute:?})),\n"));

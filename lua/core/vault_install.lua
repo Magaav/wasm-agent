@@ -1,16 +1,23 @@
 -- WA-VAULT SHIPS WITH WA (15/12, _queue/vault-ships-with-wa.md). The vault's code rides in the signed binary
--- (rust/wa-host/build.rs embeds vault/wa_vault.py and vault/page/*, read here as EMBEDDED['vault/...']), and the
--- update installs it: scripts/upgrade.sh runs this with the NEW binary right after its swap, while the node is
--- idle. Before this, every copy under ~/.local/lib/wa-vault/<dir> was put there by hand, and a vault fix that was
+-- (rust/wa-host/build.rs: VAULT_FILES, a table of its own that no installed Lua tree overlays), and the update
+-- installs it: scripts/upgrade.sh runs this with the NEW binary right after its swap, while the node is idle.
+-- Before this, every copy under ~/.local/lib/wa-vault/<dir> was put there by hand, and a vault fix that was
 -- landed, released and updated stayed not live (session 3378fedb, 15/12).
 --
 -- What it touches, and only that: a new folder under ~/.local/lib/wa-vault/, the unit's drop-in version.conf,
 -- and a restart of wa-vault.service. NEVER the vault's data or secrets (WA_VAULT_DATA, ~/.wasm-agent/secrets).
 -- It acts only on the shape a hand install made - a user unit whose effective ExecStart is
--- '<python3> ~/.local/lib/wa-vault/<dir>/wa_vault.py'; any other vault (Docker, none) is left alone, said once.
--- PROVEN OR PUT BACK: after the restart the vault must answer /status within 10 s and every provider signed in
--- before must still be; otherwise the old version.conf goes back, the vault restarts on the old folder, and the
--- answer says why. The old folder is always kept: rollback is one line.
+-- '<python3> [flags] ~/.local/lib/wa-vault/<dir>/wa_vault.py'; any other vault (Docker, none) is left alone.
+-- THE SECURITY READ (15/12) shaped the rest:
+--   * the folder is built in a fresh mktemp dir, read back, made read-only, then moved to its name; an existing
+--     folder of that name is used only when it holds exactly the vault's files, all regular (no symlink, no
+--     extra file a python import could pick up), else it is moved aside, never trusted and never deleted;
+--   * python runs isolated (-I: no script-dir or environment imports) and unbuffered without bytecode (-u -B,
+--     which -I would otherwise drop from the unit's PYTHON* variables);
+--   * PROVEN OR PUT BACK: the vault must have answered before (else: left alone), answer /status within 10 s
+--     after, and keep every provider and account signed in before; otherwise the old version.conf goes back,
+--     the vault restarts on the old folder, and the answer says whether it answers again. Every write and every
+--     systemctl call is checked. The old folder is always kept: rollback is one line.
 local M = {}
 local json = dofile("lua/vendor/json.lua")
 
@@ -21,14 +28,17 @@ local function read(path)
 end
 local function write(path, data)
   local f, err = io.open(path, "wb"); if not f then return nil, err end
-  f:write(data); f:close(); return true
+  local ok, werr = f:write(data); f:close()
+  if not ok then return nil, werr end
+  return true
 end
 
 -- The vault's files this binary carries, by their name under vault/ (sorted: the digest is order-free).
-function M.files(embedded)
+function M.files(carried)
   local names = {}
-  for name in pairs(embedded or {}) do
-    if name:sub(1, 6) == "vault/" and name ~= "vault/Dockerfile" then names[#names + 1] = name:sub(7) end
+  for name in pairs(carried or {}) do
+    local rel = name:match("^vault/(.+)$")
+    if rel and rel ~= "Dockerfile" and not rel:find("%.%.") and not rel:find("^/") then names[#names + 1] = rel end
   end
   table.sort(names)
   return names
@@ -57,6 +67,15 @@ function M.current(unit_text, dropin_text)
   return found
 end
 
+-- '<python> [-flags...] <script>' -> python, script; anything else -> nil.
+function M.parse_exec(value)
+  local words = {}
+  for w in tostring(value or ""):gmatch("%S+") do words[#words + 1] = w end
+  if #words < 2 or not words[1]:match("python3?$") then return nil end
+  for i = 2, #words - 1 do if words[i]:sub(1, 1) ~= "-" then return nil end end
+  return words[1], words[#words]
+end
+
 -- The set a restart must keep: every configured+enabled provider, and every signed-in account.
 function M.signed(status)
   local set = {}
@@ -72,11 +91,21 @@ function M.signed(status)
   return set
 end
 
+local function answers(s) return type(s) == "table" and type(s.providers) == "table" end
+
 function M.run(deps)
-  local home, sha, exec, embedded = deps.home, deps.sha, deps.exec, deps.embedded or {}
-  local names = M.files(embedded)
-  if not embedded["vault/wa_vault.py"] then
-    return { action = "none", why = "this binary carries no vault (no vault/wa_vault.py in EMBEDDED)" }
+  local home, sha, carried = tostring(deps.home or ""), deps.sha, deps.carried or {}
+  -- deps.exec(cmd) -> exit code, stdout: every call is checked.
+  local function sh(cmd)
+    local rc, out = deps.exec(cmd)
+    return tonumber(rc) or 1, tostring(out or "")
+  end
+  local names = M.files(carried)
+  if not carried["vault/wa_vault.py"] then
+    return { action = "none", why = "this binary carries no vault (no vault/wa_vault.py in VAULT_FILES)" }
+  end
+  if home == "" or home:find("[%s'\"\\]") then
+    return { action = "none", why = "HOME is empty or holds whitespace or quotes: left alone" }
   end
   local unit_path = home .. "/.config/systemd/user/wa-vault.service"
   local dropin_dir = home .. "/.config/systemd/user/wa-vault.service.d"
@@ -86,65 +115,129 @@ function M.run(deps)
   if not unit_text then return { action = "none", why = "no wa-vault.service on this node: no hand-installed vault to update" } end
   local dropin_text = read(dropin_path)
   local exec_start = M.current(unit_text, dropin_text)
-  local python, script = tostring(exec_start or ""):match("^(%S*python3?)%s+(%S+)%s*$")
+  local python, script = M.parse_exec(exec_start)
   local cur_dir = script and script:match("^(.*)/wa_vault%.py$")
-  if not python or not cur_dir or cur_dir:sub(1, #libroot + 1) ~= libroot .. "/" then
+  if not python or not cur_dir or cur_dir:sub(1, #libroot + 1) ~= libroot .. "/" or cur_dir:find("%.%.") then
     return { action = "none", why = "wa-vault.service does not run " .. libroot .. "/<dir>/wa_vault.py (" .. tostring(exec_start) .. "): left alone" }
   end
-  local want = M.digest(names, function(rel) return embedded["vault/" .. rel] end, sha)
+  local want = M.digest(names, function(rel) return carried["vault/" .. rel] end, sha)
   local have = M.digest(names, function(rel) return read(cur_dir .. "/" .. rel) end, sha)
   if have == want then return { action = "current", dir = cur_dir, digest = want:sub(1, 12) } end
 
-  local new_dir = libroot .. "/" .. want:sub(1, 12)
-  if M.digest(names, function(rel) return read(new_dir .. "/" .. rel) end, sha) ~= want then
+  local before_status = deps.status()
+  if not answers(before_status) then
+    return { action = "none", dir = cur_dir, why = "the running vault does not answer /status, so a switch could not be proven: left alone" }
+  end
+  local before = M.signed(before_status)
+
+  -- EXACTLY the vault's files, all regular: '<type> <path>' per entry, symlinks never followed.
+  local function exact(dir)
+    local rc, out = sh("find -P " .. q(dir) .. " -mindepth 1 -printf '%y %P\\n' 2>/dev/null")
+    if rc ~= 0 then return false end
+    local want_files, want_dirs, seen = {}, {}, 0
     for _, rel in ipairs(names) do
-      local path = new_dir .. "/" .. rel
-      exec("mkdir -p " .. q(path:match("^(.*)/[^/]+$")))
-      local ok, err = write(path, embedded["vault/" .. rel])
-      if not ok then return { action = "failed", why = "could not write " .. path .. ": " .. tostring(err), dir = cur_dir } end
+      want_files[rel] = true
+      local parent = rel:match("^(.*)/[^/]+$")
+      while parent do want_dirs[parent] = true; parent = parent:match("^(.*)/[^/]+$") end
     end
-    if M.digest(names, function(rel) return read(new_dir .. "/" .. rel) end, sha) ~= want then
-      return { action = "failed", why = new_dir .. " does not read back as this binary's vault; nothing switched", dir = cur_dir }
+    for line in (out .. "\n"):gmatch("([^\n]*)\n") do
+      if line ~= "" then
+        local kind, rel = line:match("^(%S) (.+)$")
+        if kind == "f" and want_files[rel] then seen = seen + 1
+        elseif not (kind == "d" and want_dirs[rel]) then return false end
+      end
+    end
+    return seen == #names and M.digest(names, function(rel) return read(dir .. "/" .. rel) end, sha) == want
+  end
+
+  local new_dir = libroot .. "/" .. want:sub(1, 12)
+  if not exact(new_dir) then
+    local rc, stage = sh("mkdir -p " .. q(libroot) .. " && mktemp -d " .. q(libroot .. "/.stage-XXXXXX"))
+    stage = stage:match("([^\n]+)%s*$")
+    if rc ~= 0 or not stage or stage:sub(1, #libroot + 1) ~= libroot .. "/" then
+      return { action = "failed", dir = cur_dir, why = "could not make a staging folder under " .. libroot }
+    end
+    for _, rel in ipairs(names) do
+      local path = stage .. "/" .. rel
+      local parent = path:match("^(.*)/[^/]+$")
+      local ok, err
+      if sh("mkdir -p " .. q(parent)) == 0 then ok, err = write(path, carried["vault/" .. rel]) else err = "mkdir failed" end
+      if not ok then sh("rm -rf " .. q(stage)); return { action = "failed", dir = cur_dir, why = "could not write " .. path .. ": " .. tostring(err) } end
+    end
+    if not exact(stage) or sh("chmod -R a-w " .. q(stage)) ~= 0 then
+      sh("chmod -R u+w " .. q(stage) .. "; rm -rf " .. q(stage))
+      return { action = "failed", dir = cur_dir, why = "the staged vault does not read back as this binary's; nothing switched" }
+    end
+    local aside = ""
+    if sh("test -e " .. q(new_dir) .. " -o -L " .. q(new_dir)) == 0 then
+      aside = new_dir .. ".aside-" .. tostring(os.time())
+      if sh("mv -T " .. q(new_dir) .. " " .. q(aside)) ~= 0 then
+        sh("chmod -R u+w " .. q(stage) .. "; rm -rf " .. q(stage))
+        return { action = "failed", dir = cur_dir, why = new_dir .. " exists, is not this vault, and could not be moved aside" }
+      end
+    end
+    if sh("mv -T " .. q(stage) .. " " .. q(new_dir)) ~= 0 or not exact(new_dir) then
+      return { action = "failed", dir = cur_dir, why = "could not move the staged vault to " .. new_dir }
     end
   end
 
-  local before = M.signed(deps.status())
   local function switch(text)
-    exec("mkdir -p " .. q(dropin_dir))
-    if text == nil then os.remove(dropin_path) else write(dropin_path, text) end
-    exec(deps.systemctl .. " daemon-reload && " .. deps.systemctl .. " restart wa-vault.service")
+    if sh("mkdir -p " .. q(dropin_dir)) ~= 0 then return false, "could not make " .. dropin_dir end
+    if text == nil then
+      os.remove(dropin_path)
+      if read(dropin_path) ~= nil then return false, "could not remove " .. dropin_path end
+    else
+      local ok, err = write(dropin_path, text)
+      if not ok or read(dropin_path) ~= text then return false, "could not write " .. dropin_path .. ": " .. tostring(err) end
+    end
+    local rc, out = sh("timeout 30 " .. deps.systemctl .. " daemon-reload && timeout 30 " .. deps.systemctl .. " restart wa-vault.service")
+    if rc ~= 0 then return false, "systemctl failed (" .. tostring(rc) .. "): " .. out:sub(1, 200) end
+    return true
   end
-  switch("[Service]\nExecStart=\nExecStart=" .. python .. " " .. new_dir .. "/wa_vault.py\n")
-  local after, lost
-  for _ = 1, deps.tries or 20 do
-    deps.sleep(500)
-    local answer = deps.status()
-    if type(answer) == "table" and type(answer.providers) == "table" then after = answer; break end
+  local function await_status()
+    for _ = 1, deps.tries or 20 do
+      deps.sleep(500)
+      local s = deps.status()
+      if answers(s) then return s end
+    end
   end
-  if after then
-    local now = M.signed(after)
-    for key in pairs(before) do if not now[key] then lost = key; break end end
+  local function back(why)
+    local ok, err = switch(dropin_text)
+    local again = ok and await_status() or nil
+    return { action = ok and "rolled_back" or "rollback_failed", dir = cur_dir, tried = new_dir,
+      why = why .. (ok and (again and "; the old vault answers again" or "; the old vault does NOT answer") or ("; " .. tostring(err))) }
   end
-  if not after or lost then
-    switch(dropin_text)
-    return { action = "rolled_back", dir = cur_dir, tried = new_dir,
-      why = not after and "the new vault did not answer /status within 10 s" or ("the new vault lost " .. lost) }
+  local ok, err = switch("[Service]\nExecStart=\nExecStart=" .. python .. " -I -u -B " .. new_dir .. "/wa_vault.py\n")
+  if not ok then return back("the switch failed: " .. tostring(err)) end
+  local after = await_status()
+  if not after then return back("the new vault did not answer /status within 10 s") end
+  local now = M.signed(after)
+  for key in pairs(before) do
+    if not now[key] then return back("the new vault lost " .. key) end
   end
   return { action = "installed", from = cur_dir, dir = new_dir, digest = want:sub(1, 12) }
 end
 
--- The real node: upgrade.sh runs the NEW wa with WA_SCRIPT naming this file; one line, never a failed update.
+-- The real node: upgrade.sh runs the NEW wa with WA_SCRIPT naming a one-line caller; one line, never a failed update.
 function M.main()
-  local port = host.getenv("WA_VAULT_PROXY_PORT") or "8810"
+  local port = host.getenv("WA_VAULT_PROXY_PORT") or ""
+  if not port:match("^%d+$") then port = "8810" end
   local answer = M.run({
-    home = host.getenv("HOME") or "", sha = host.sha256, embedded = EMBEDDED,
-    exec = function(cmd) return host.exec(cmd, "", 60) end,
+    home = host.getenv("HOME") or "", sha = host.sha256, carried = VAULT_FILES,
+    exec = function(cmd)
+      local okr, raw = pcall(host.exec, cmd, "", 70)
+      local okj, r = pcall(json.decode, okr and raw or "")
+      if not okj or type(r) ~= "table" then return 1, "" end
+      return tonumber(r.code) or 1, tostring(r.stdout or "")
+    end,
     systemctl = "systemctl --user",
     sleep = function(ms) host.sleep(ms) end,
     status = function()
-      local ok, out = pcall(host.exec, "curl -s -m 2 http://127.0.0.1:" .. port .. "/status", "", 10)
-      local okj, value = pcall(json.decode, ok and out or "")
-      return okj and value or nil
+      local okr, raw = pcall(host.exec, "curl -s -m 2 http://127.0.0.1:" .. port .. "/status", "", 10)
+      local okj, r = pcall(json.decode, okr and raw or "")
+      if not okj or type(r) ~= "table" or tonumber(r.code) ~= 0 then return nil end
+      local okv, value = pcall(json.decode, tostring(r.stdout or ""))
+      return okv and value or nil
     end,
   })
   print("vault: " .. answer.action .. ": " .. (answer.why or ((answer.from and (answer.from .. " -> ") or "") .. tostring(answer.dir))))
