@@ -361,8 +361,9 @@ export function openQueue(dir) {
   return db;
 }
 
+// -> the row's id (factory-visibility: an act names the row it wrote).
 export function logRow(db, id, action, detail) {
-  db.prepare('INSERT INTO log(at,queue_id,action,detail) VALUES(?,?,?,?)').run(now(), id, action, detail);
+  return Number(db.prepare('INSERT INTO log(at,queue_id,action,detail) VALUES(?,?,?,?)').run(now(), id, action, detail).lastInsertRowid);
 }
 
 // A boot identity, so a pid recorded before a node replacement is never read as a live owner after

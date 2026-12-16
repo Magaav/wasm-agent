@@ -30,6 +30,8 @@ M.TARGETS = {
 -- A ship attempt that holds the queue longer than this is reported as STUCK (the queue's own lease is 1800 s).
 M.STUCK_AFTER_S = 30 * 60
 M.WINDOW_S = 24 * 3600
+-- The who lines the screen shows (the newest branches acted on); --json carries every one of the last 24 h.
+M.WHO_LINES = 2
 
 local function trim(value) return (tostring(value or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
 local function quote(value) return "'" .. tostring(value or ""):gsub("'", "'\\''") .. "'" end
@@ -300,6 +302,8 @@ function M.collect(opts)
     local history, why2 = queue_json(repo, "history --limit 2000")
     if history then report.lanes.ship = M.ship(history, status, now)
     else report.lanes.ship = { error = why2 or why } end
+    -- WHO PROVED, WHO APPROVED, WHO ACTED (session-control C): the queue's own answer, one entry per branch acted on in 24 h.
+    report.who = type(status) == "table" and type(status.who) == "table" and status.who or nil
   else
     report.lanes.ship = { error = "no checkout: set WA_FACTORY_REPO to the checkout the landing queue lands on" }
   end
@@ -403,6 +407,14 @@ function M.render(report)
     end
     out[#out + 1] = "         not charged (24h): flaky " .. list(items.flaky) .. "; main-red " .. list(items["main-red"])
       .. "; suite past budget " .. tostring(items["suite-budget"]) .. "x"
+  end
+  -- ONE LINE PER BRANCH, WHO ACTED ON IT (session-control C, Victor 16/12: "just informative"): the two newest, so the
+  -- screen stays one screen; the rest are in --json.
+  local who = type(report.who) == "table" and report.who or {}
+  for index = 1, math.min(M.WHO_LINES, #who) do
+    local entry = who[index]
+    out[#out + 1] = "who      " .. tostring(entry.branch) .. ": " .. tostring(entry.line)
+      .. ((index == M.WHO_LINES and #who > M.WHO_LINES) and (" (+" .. (#who - M.WHO_LINES) .. " more: wa factory status --json)") or "")
   end
   -- The live store rides on the health line (one screen, at most 12 lines): its longest write hold in 24 h.
   local store = ""
