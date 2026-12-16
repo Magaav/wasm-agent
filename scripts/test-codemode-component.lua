@@ -203,6 +203,14 @@ local scripts = {
   -- half - the journal, the attempts reference and the telemetry hash must go through the same normaliser,
   -- or `prior`/`{reuse}`/`results.diff` answer differently depending on which loop drove the script.
   { label = 'a tool called with no argument', code = 'const now = await tools.time(); return now.time ~= nil;' },
+  -- ONE SPELLING on both loops (mission peer-is-local, P3): tools.at(node) is the harness prologue BOTH
+  -- loops run, and the node rides as one argument more that settle_call takes out. Compared field for field:
+  -- a call on a node by name (this suite's own session node, 'seam'), the refusal of an empty node, the
+  -- refusal of a member that is not a tool, and the retired name refused by name - byte-identical on both.
+  { label = 'tools.at(node) is the local call plus a node', code = 'const r = await tools.at("seam").sessions({limit:1}); return JSON.stringify(r);' },
+  { label = 'tools.at with no node is refused the same way', code = 'try { tools.at(""); return "no refusal"; } catch (e) { return String(e.message); }' },
+  { label = 'tools.at(node) on a name that is not a tool', code = 'try { await tools.at("ghost-node").nope_tool({}); return "no refusal"; } catch (e) { return String(e.message); }' },
+  { label = 'tools.at(node).remote is refused by name', code = 'try { await tools.at("ghost-node").remote({}); return "no refusal"; } catch (e) { return String(e.message); }' },
 }
 
 -- Can THIS binary carry a failed script's reason across the component boundary? The node maps the guest's
