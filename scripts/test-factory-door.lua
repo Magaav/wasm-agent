@@ -180,6 +180,41 @@ do
   shaped(a, "land/requested, lane stopped")
   check(a.state == "requested, lane STOPPED", "a request queued on a STOPPED lane says so: " .. a.state)
 end
+-- WHO PROVED, WHO APPROVED, WHO ACTED (session-control C, Victor 16/12: "just informative"): the queue's one line per
+-- branch is the first fact of the door's answer; an approval and a request are recorded as the asking session's acts
+-- (landing-queue.mjs act owns the record and the note to the proof's starter), and an act that cannot be recorded
+-- changes nothing the door answers.
+do
+  local WHO = "proof started by 7b270076 \u{b7} approved by - \u{b7} last 7b270076 proved (green) 4 min ago"
+  local AFTER = "proof started by 7b270076 \u{b7} approved by sess-1 \u{b7} last sess-1 approved 0 s ago"
+  local whoRule = { "landing-queue.mjs' who --branch 'change/x' --json", 0, json.encode({ branch = "change/x", line = WHO }) }
+  local review = { whoRule,
+    { "queue.mjs' status --json", 0, json.encode({ { id = 8, sha = SHA } }) },
+    { "queue.mjs' show 8", 0, json.encode({ transitions = { { state = "needs_review", at = "t1", evidence = "scripts/upgrade.sh (the installer)" } } }) },
+    { "queue.mjs' approve", 0, "approved #8" } }
+  local F, ran = world(review)
+  local a = door.land(F, { branch = "change/x" })
+  shaped(a, "land/waits for review, who")
+  check(a.facts[1] == WHO, "the land answer carries the queue's who line first: " .. tostring(a.facts[1]))
+  check(not did(ran, "' act "), "and reading records no act")
+  local acted = { "landing-queue.mjs' act", 0, json.encode({ who = { line = AFTER }, note_line = "note to 7b270076: sess-1 approved change/x (#8)" }) }
+  F, ran = world({ acted, table.unpack(review) })
+  a = door.land(F, { branch = "change/x", approve = true })
+  shaped(a, "land/approved, who")
+  local said = table.concat(a.facts, "\n")
+  check(a.state == "approved" and did(ran, "act --branch 'change/x' --action approved --by 'sess-1' --id '8' --sha " .. SHA),
+    "an approval is recorded as the asking session's act, with its request: " .. tostring(did(ran, "' act ")))
+  check(a.facts[1] == AFTER and has(said, "note to 7b270076: sess-1 approved change/x (#8)"), "the who line is the one after the act, and the note is named: " .. said)
+  F = world({ { "landing-queue.mjs' act", 1, "", "boom" }, table.unpack(review) })
+  a = door.land(F, { branch = "change/x", approve = true })
+  check(a.state == "approved" and a.code == 0 and has(table.concat(a.facts, "\n"), "not recorded who approved it"),
+    "an act that cannot be recorded never changes the approval: " .. a.state)
+  local proven = { ["/data/factory/proofs-1000.json"] = json.encode({ { sha = SHA, verdict = "green", seconds = 456 } }) }
+  F, ran = world({ whoRule, { "lane-owner.mjs' request", 0, "queued #9: change/x@aaaaaaaaaaaa for owner sess-1 (green proof 456s, 12 lines)" } }, proven)
+  a = door.land(F, { branch = "change/x" })
+  check(a.state == "requested" and did(ran, "act --branch 'change/x' --action queued --by 'sess-1' --id '9' --sha " .. SHA),
+    "a request is recorded as the asking session's act, with its number: " .. tostring(did(ran, "' act ")))
+end
 do
   local green = { ["/data/factory/proofs-1000.json"] = json.encode({ { sha = MAIN, verdict = "red" }, { sha = SHA, verdict = "green", seconds = 456 } }) }
   local F, ran = world({ { "lane-owner.mjs' request", 0, "queued #9: change/x@aaaaaaaaaaaa for owner sess-1 (green proof 456s, 12 lines)" } }, green)
