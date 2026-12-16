@@ -21,6 +21,7 @@ cat > "$WORK/fake-wa" <<'BIN'
 printf 'CLEARED=%s\n' "${WA_FAST_CLEARED-<unset>}"
 printf 'VAULT_URL=%s\n' "${WASM_AGENT_VAULT_URL-<unset>}"
 printf 'DB=%s\n' "${WASM_AGENT_DB-<unset>}"
+printf 'INSTALL=%s\n' "${WA_INSTALL_DIR-<unset>}"
 printf 'FOO=%s\n' "${WASM_AGENT_FOO-<unset>}"
 BIN
 chmod +x "$WORK/fake-wa"
@@ -39,8 +40,9 @@ out=$(row) || fail "clean row exited $?: $out"
 printf '%s\n' "$out" | grep -qx "CLEARED=$want" || fail "clean process: WA_FAST_CLEARED changed: $out"
 # 2. ambient node/vault variables plus an unrelated one: the list is still fast.sh's, and the row sees none of
 #    the cleared variables
-out=$(row WASM_AGENT_VAULT_URL=http://192.0.2.1:8765 WASM_AGENT_DB=/real/memory.db WASM_AGENT_FOO=1) || fail "ambient row exited $?: $out"
+out=$(row WA_INSTALL_DIR=/outside/install WASM_AGENT_VAULT_URL=http://192.0.2.1:8765 WASM_AGENT_DB=/real/memory.db WASM_AGENT_FOO=1) || fail "ambient row exited $?: $out"
 printf '%s\n' "$out" | grep -qx "CLEARED=$want" || fail "ambient process: WA_FAST_CLEARED changed: $out"
 printf '%s\n' "$out" | grep -qx 'VAULT_URL=<unset>' || fail "the vault URL reached the row: $out"
 printf '%s\n' "$out" | grep -qx 'DB=<unset>' || fail "the node DB reached the row: $out"
+printf '%s\n' "$out" | grep -qx 'INSTALL=<unset>' || fail "the caller install reached the row: $out"
 echo "fast row cleared ok (2 cases)"

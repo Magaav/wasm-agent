@@ -63,25 +63,13 @@ end
 local function sh(command, timeout)
   local raw = host.exec(command, "", timeout or 60, json.encode({ tool = "bash" }))
   local decoded = decode(raw or "{}") or {}
+  assert(tonumber(decoded.code), "host.exec failed: " .. tostring(decoded.error or decoded.stderr or "missing exit code"))
   return tonumber(decoded.code) or 1, tostring(decoded.stdout or ""), tostring(decoded.stderr or "")
 end
 local function field(text, name)
   return tostring(text):match('"' .. name .. '":"([^"]*)"')
 end
-local function outside_any_repo(dir)
-  if type(dir) ~= "string" or dir == "" then return false end
-  return sh("git -C " .. string.format("%q", dir) .. " rev-parse --show-toplevel >/dev/null 2>&1") ~= 0
-end
-local scratch
-for _, candidate in ipairs({ os.getenv("TMPDIR"), "/tmp", os.getenv("GATE_ROOT") }) do
-  if outside_any_repo(candidate) then scratch = candidate break end
-end
-if not scratch then
-  print("SKIP two-node transfer: every scratch candidate (TMPDIR, /tmp, GATE_ROOT) is inside a git checkout")
-  return
-end
-scratch = tostring(scratch):gsub("/+$", "")
-local root = scratch .. "/two-node-transfer-" .. tostring(os.time()) .. "-" .. tostring(math.random(100000, 999999))
+local root = guard.fleet_scratch(sh, "two-node-transfer")
 local home_b, home_rdv = root .. "/b", root .. "/rdv"
 local lua_root = tostring(host.canonical_path(host.getenv("WASM_AGENT_LUA_ROOT") or ".") or ".")
 local runtime = decode(host.runtime_info() or "{}") or {}

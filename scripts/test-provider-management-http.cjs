@@ -16,8 +16,8 @@ async function main(){console.log('Evidence: '+out);let checks=0,upstreamCalls=0
   try{
    let ready=false;for(let i=0;i<100;i++){try{await call('/health');ready=true;break;}catch(_){await new Promise(r=>setTimeout(r,50));}}check(ready,'fixture node ready');
    let state;for(let i=0;i<100;i++){state=await call('/provider-management');if(state.status!==503)break;await new Promise(r=>setTimeout(r,50));}
-   check(state.status===200&&state.value.providers?.length===1,'real deterministic management route: '+JSON.stringify(state));
-   check(state.value.providers[0].id==='opencode-go'&&state.value.providers[0].source==='vault','Go is the one route, through the vault');
+   check(state.status===200&&state.value.providers?.length===4 && state.value.providers[3].id==="openai-sub" && !state.value.providers[3].configured,'real deterministic management route: '+JSON.stringify(state));
+   check(state.value.providers[0].id==='opencode-go'&&state.value.providers[0].source==='vault','Go is the first route, through the vault');
    check(state.value.providers[0].generation==='synthetic-generation','effective route readback includes opaque generation');
    check(state.value.providers[0].operation==='33333333-3333-4333-8333-333333333333'&&state.value.providers[0].embed_url==='http://127.0.0.1:8801/embed/go'&&/^[a-f0-9]{64}$/.test(state.value.embed_scope),'native metadata advertises only bound public frame/receipt scope');
    const foreign=await call('/provider-management',undefined,{'X-WA-Node':'foreign-node'});check(foreign.value.error==='provider_management_local_only','no secret/control relay across node scope');

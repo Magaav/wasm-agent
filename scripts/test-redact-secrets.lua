@@ -25,6 +25,19 @@ host.getenv = function(key)
   return real_getenv(key)
 end
 
+local native_read = host.read_file
+local fake_refresh = "fixture-only-opaque-value-for-subscription"
+host.read_file = function(path)
+  if path:match("/openai%-sub/codex/auth%.json$") then
+    return json.encode({tokens={refresh_token=fake_refresh}})
+  end
+  return native_read(path)
+end
+local masked, login_hits = redact.value({stdout=fake_refresh})
+host.read_file = native_read
+ok(not masked.stdout:find(fake_refresh,1,true) and login_hits.OPENAI_SUB_CREDENTIAL == 1,
+  "a CLI-managed ChatGPT credential is masked at the tool boundary")
+
 -- The exact shape of the leak: a config-file dump inside a bash result.
 local dumped = { code = 0, stdout = "=== env file ===\nWASM_AGENT_LLM_API_KEY=" .. SECRET ..
   "\nOPENCODE_GO_API_KEY=" .. SECOND .. "\nWASM_AGENT_LLM_MODEL=deepseek-v4.1-flash\n", stderr = "" }

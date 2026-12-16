@@ -2,14 +2,28 @@
 
 ## Deterministic recovery: `/provider`
 
-Both `wa chat` and the window accept bare `/provider` (`/login` is an alias).
-No inference/classifier is used. One management route is listed:
+In `wa chat`, open `/login` for sign-in or `/provider` to switch the current chat.
+OpenCode Go, the Claude subscription and Anthropic API keys use their existing
+credential routes.
 
-- **OpenCode Go** (`opencode-go`): explicit selection, or operator vault key replacement.
+### OpenAI subscription on Linux
 
-(The ChatGPT-subscription route, `openai-sub`, and the plain `gpt` route were removed on
-2026-10-28: neither was used. A `vault.json` entry or `~/.wasm-agent/.../openai-sub/credentials.json`
-left by an older build is ignored, and the node still redacts that file's values while it exists.)
+Choose **OpenAI (ChatGPT subscription)** in `/login` and start device sign-in.
+Enter the code only on the displayed OpenAI page. Finish in the browser and
+choose **Check sign-in and use for this chat**. A pending login can be opened
+again in the same session or cancelled. Use `/provider` to switch, `/model` to
+choose a model and `/reasoning` to select an effort.
+
+WA uses the native Responses connector and the node's private file
+`openai-sub/credentials.json` under its data directory. This is a local
+credential accessible to the OS user, separate from wa-vault. A previous
+Codex CLI sign-in is not imported. Sign in once through the native flow.
+Requests use the WA session ID for cache routing and replay encrypted
+reasoning on the same model. Cache hits depend on the upstream service.
+
+Open `/status` between turns for ChatGPT usage windows and reset times.
+During a turn the panel uses the last reading. A failed lookup does not
+establish that a subscription is exhausted.
 
 Opening management changes neither account nor provider and never replays a failed turn.
 Selection uses the existing persisted settings revision; subsequent turns see the change.

@@ -68,6 +68,8 @@ wa_fast_row_exec() { # <seconds> <label> <binary> <db> [-- <env-argument>...]
 # A row that tests one of these variables sets it itself, which is the whole point of an allow-list: the runner
 # hands over what the runner owns (its Lua root, its home, its scratch roots) and nothing else.
 wa_row_unset_flags() { # -> "-u NAME" per line: every WASM_AGENT_*/WA_MESH* this process carries, except the runner's
+  # A deploy caller may target the live install. Rows must resolve their own scratch install.
+  if [ "${WA_INSTALL_DIR+x}" = x ]; then printf "%s\n" WA_INSTALL_DIR; fi
   env | sed -n 's/^\(WASM_AGENT_[A-Za-z0-9_]*\)=.*/\1/p; s/^\(WA_MESH[A-Za-z0-9_]*\)=.*/\1/p' |
     grep -vx -e WASM_AGENT_LUA_ROOT -e WASM_AGENT_HOME -e WASM_AGENT_RENDEZVOUS -e WASM_AGENT_RELAY -e WASM_AGENT_MANAGED
 }

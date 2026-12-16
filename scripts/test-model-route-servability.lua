@@ -71,7 +71,7 @@ local function profile(id)
   end
 end
 check(profile('opencode-go') ~= nil, 'the shipped route must be discoverable')
-check(profile('openai-sub') == nil and profile('gpt') == nil, 'the removed GPT routes stay removed')
+check(profile('openai-sub').transport == 'native-codex-responses' and profile('gpt') == nil, 'ChatGPT uses the native Responses transport')
 -- A route this node does not ship, to ask the "only another route lists it" question.
 local other = {id='other', transport='openai-completions'}
 check(provider.active().id == 'opencode-go', 'this test drives the opencode-go route, got ' .. tostring(provider.active().id))
