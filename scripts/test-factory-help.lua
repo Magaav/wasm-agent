@@ -20,8 +20,8 @@ local function has(text, needle) return tostring(text):find(needle, 1, true) ~= 
 -- then the six lines `wa factory --help` printed before them, unchanged but for "usage:" moving to the first line.
 -- It is derived from the sub-verbs, which is the point.
 local WHOLE = table.concat({
-  "usage: wa factory land <branch> [--approve] [--again] [--session <id>]   a committed branch onto main:",
-  "  proves it, asks the lane, reads the landing; --approve is your self-review of a reviewed path",
+  "usage: wa factory land <branch> [--check] [--approve] [--again] [--session <id>]   a committed branch onto main:",
+  "  --check previews the local merge offline. Omit it to prove and queue. --approve records self-review",
   "       wa factory release [--commit <sha>]   a release of main's tip: health, then the cut;",
   "  the cut's own flags travel through the same verb: --dry-run, --no-deploy, --until <step>, --signer <node|local>;",
   "  asking it again continues a stopped cut (there is no --resume/--again here)",

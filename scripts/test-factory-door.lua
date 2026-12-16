@@ -28,13 +28,16 @@ local SHA, MAIN = ("a"):rep(40), ("b"):rep(40)
 -- What the world answers unless a case says otherwise: a branch with one commit main lacks, in its own worktree,
 -- nothing in the lane, no proof, nothing running, no release, a node that is up, a session the lane knows.
 local BASE = {
+  { "proofs-XXXXXXXXXX", 0, "/data/factory/proofs-1000.json" },
+  { "landings-XXXXXXXXXX", 0, "/data/factory/landings-1000.json" },
   { "test -f", 1 },
   { "refs/heads/change/x^{commit}", 0, SHA },
   { "refs/heads/change/none^{commit}", 1 },
   { "rev-parse origin/main", 0, MAIN },
   { "merge-base --is-ancestor", 1 },
+  { "merge-tree --write-tree", 0, MAIN },
   { "worktree list --porcelain", 0, "/wt" },
-  { "status --porcelain", 0, "0" },
+  { "status --porcelain | wc", 0, "0" },
   { "queue.mjs' status --json", 0, "[]" },
   { "lane-owner.mjs' whoami", 0, json.encode({ session = "sess-1", who = "top-level session" }) },
   { "kill -0", 1 },
@@ -51,6 +54,7 @@ local BASE = {
 
 local function world(rules, files)
   files = files or {}
+  files["/data/factory/proofs-1000.json"] = files["/data/factory/proofs-1000.json"] or "[]"
   local ran = {}
   local F = {
     now = function() return 1000 end,
@@ -117,6 +121,32 @@ local function shaped(a, label)
 end
 
 -- ------------------------------------------------------------------------------------------------------- land
+do
+  local opts = door.parse("land", {"factory", "land", "change/x", "--check"})
+  check(opts and opts.check and not door.parse("land", {"factory", "land", "change/x", "--check", "--approve"}), "preview cannot approve")
+  for _, case in ipairs({
+    { {}, "merges locally" },
+    { { "rev-parse --verify", 1, "", "no answer" }, "branch lookup failed" },
+    { { "merge-tree", 1, MAIN .. "\na.lua\n\nAuto-merging a.lua" }, "merge conflict" },
+    { { "merge-tree", 128 }, "merge check failed" },
+    { { "status --porcelain", 0, " M file" }, "check worktree" },
+    { { "merge-base", 0 }, "already on local origin/main" },
+    { { "rev-parse origin/main", 1 }, "missing origin/main" },
+  }) do
+    local F, ran = world(case[1][1] and {case[1]} or {})
+    local a = door.land(F, opts)
+    check(a.state == case[2] and not did(ran, "fetch") and not did(ran, "node ") and not did(ran, "setsid"), "offline preview: " .. case[2])
+  end
+  for _, rule in ipairs({ { "mktemp", 1 }, { "history --proves", 1 } }) do
+    local F, ran = world({ rule })
+    local a = door.land(F, { branch = "change/x" })
+    check(a.state == "proof history unavailable" and not did(ran, "setsid"), "unknown history never starts a duplicate proof")
+  end
+  local F, ran = world({ { "kill -0 4242", 0 } }, { ["/data/factory/prove-aaaaaaaaaaaa.pid"] = "4242 900" })
+  local a = door.land(F, { branch = "change/x", again = true })
+  check(a.state == "proving" and not did(ran, "setsid"), "retry joins a running proof")
+end
+
 do
   local F, ran = world({ { "merge-base --is-ancestor", 0 } })
   local a = door.land(F, { branch = "change/x" })
@@ -300,6 +330,8 @@ do
   check(started and has(started, "landing-queue.mjs") and has(started, "prove --branch") and has(started, "/wt") and has(started, "sess-1"),
     "detached, in the branch's own worktree, owned by the asking session")
   check(has(started, "/data/factory/prove-aaaaaaaaaaaa.log"), "with its own log")
+  local busy = door.land((world({ { "flock -n -E 73 -F", 73 } })), { branch = "change/x" })
+  check(busy.state == "proving" and has(busy.facts[#busy.facts], "another caller"), "concurrent requests join the winner")
   check(has(started, "/data/factory/prove-branch-change-x.pid") and has(started, " aaaaaaaaaaaa /data/factory/prove-aaaaaaaaaaaa.log"),
     "and it leaves the BRANCH's own record: pid, start, the tip it began at and that log")
   F, ran = world({ { "lane-owner.mjs' whoami", 0, json.encode({ session_why = "operation op-1 names no session" }) } })

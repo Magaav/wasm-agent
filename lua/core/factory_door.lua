@@ -163,12 +163,25 @@ local function proof_hint(records)
   return M.median_hint(proof_seconds(records), "a proof", "landing-queue history --proves")
 end
 
-local function landing_hint(F, repo, root)
-  local file = F.data_dir() .. "/factory/landings-" .. tostring(F.now()) .. ".json"
-  sh(F, "mkdir -p " .. q(F.data_dir() .. "/factory"))
-  sh(F, "node " .. q(root .. "/scripts/landing-queue.mjs") .. " history --json --limit 400 --repo " .. q(repo) .. " > " .. q(file), repo)
-  local rows = decode(F.read(file)) or {}
+-- History can exceed the host stdout limit. Concurrent callers must never share a file,
+-- including two calls for the same branch during one second.
+local function history(F, repo, root, proofs)
+  local dir = F.data_dir() .. "/factory"
+  local kind = proofs and "proofs" or "landings"
+  local code, file = sh(F, "mkdir -p " .. q(dir) .. " && mktemp " .. q(dir .. "/" .. kind .. "-XXXXXXXXXX"))
+  if code ~= 0 or file == "" then return nil end
+  local status = sh(F, "node " .. q(root .. "/scripts/landing-queue.mjs") .. " history "
+    .. (proofs and "--proves " or "") .. "--json --limit 400 --repo " .. q(repo)
+    .. (proofs and " --door-sha " .. q(proofs) or "") .. " > " .. q(file), repo)
+  local text = status == 0 and F.read(file)
   sh(F, "rm -f " .. q(file))
+  if type(text) ~= "string" or not text:match("^%s*%[") then return nil end
+  local rows = decode(text)
+  if type(rows) == "table" then return rows end
+end
+
+local function landing_hint(F, repo, root)
+  local rows = history(F, repo, root, false) or {}
   local attempts, order = {}, {}
   for _, row in ipairs(type(rows) == "table" and rows or {}) do
     local id = type(row) == "table" and row.queue_id or nil
@@ -357,10 +370,47 @@ function M.land(F, opts)
   local repo = F.repo()
   if not repo then return answer(door, "no checkout", { "the factory's checkout is unknown (WA_FACTORY_REPO)" }, again, nil, 2) end
   local root = M.scripts_root(F, repo)
-  local code, sha = sh(F, "git -C " .. q(repo) .. " rev-parse --verify -q " .. q("refs/heads/" .. branch .. "^{commit}"))
-  if code ~= 0 or not sha:match("^%x+$") then
+  local code, sha, detail = sh(F, "git -C " .. q(repo) .. " rev-parse --verify -q " .. q("refs/heads/" .. branch .. "^{commit}"))
+  if (code ~= 0 and code ~= 1) or (code == 1 and detail ~= "") or (code == 0 and not sha:match("^%x+$")) then
+    return answer(door, "branch lookup failed", { detail:sub(1, 240) },
+      "git -C " .. q(repo) .. " status", "check the checkout and Git access before retrying", 1)
+  end
+  if code ~= 0 then
     return answer(door, "no such branch", { repo .. " has no branch " .. branch },
       "git -C " .. repo .. " worktree add -b " .. branch .. " <dir> origin/main", "then commit the change there and run " .. again, 1)
+  end
+  if opts.check then
+    -- Local snapshot only. Pin both objects even if another node updates the tracking ref.
+    local tip = main_tip(F, repo)
+    local recheck = again .. " --check"
+    if not tip then return answer(door, "missing origin/main", {}, "git -C " .. q(repo) .. " fetch origin", nil, 1) end
+    local facts = { short(sha) .. " against local origin/main " .. short(tip) .. " (no fetch)" }
+    local git = "git -C " .. q(repo)
+    if sh(F, git .. " merge-base --is-ancestor " .. sha .. " " .. tip) == 0 then
+      return answer(door, "already on local origin/main", facts, "wa factory next")
+    end
+    local tree = worktree_of(F, repo, branch)
+    if tree then
+      local status, dirty = sh(F, "git -C " .. q(tree) .. " status --porcelain")
+      if status ~= 0 or dirty ~= "" then
+        return answer(door, "check worktree", facts, "git -C " .. q(tree) .. " status", "only commits are proved", 1)
+      end
+    end
+    local rc, result, err = sh(F, git .. " merge-tree --write-tree --name-only " .. tip .. " " .. sha)
+    if rc == 1 then
+      local paths = result:match("^[^\n]+\n(.-)\n\n") or result
+      for _, line in ipairs(lines_of(paths, 8)) do facts[#facts + 1] = line end
+      return answer(door, "merge conflict", facts, recheck, "resolve against origin/main in the branch worktree, commit, then recheck", 1)
+    end
+    if rc ~= 0 or not result:match("^%x+$") then
+      facts[#facts + 1] = err:sub(1, 240)
+      return answer(door, "merge check failed", facts, recheck, nil, 1)
+    end
+    if not tree then
+      return answer(door, "no worktree", facts, "git -C " .. q(repo) .. " worktree add <dir> " .. q(branch), nil, 1)
+    end
+    facts[#facts + 1] = "merge tree " .. short(result) .. " in " .. tree
+    return answer(door, "merges locally", facts, again, "the lane still checks the latest main and requires a proof")
   end
   fetch(F, repo)
   local tip = main_tip(F, repo)
@@ -419,16 +469,14 @@ function M.land(F, opts)
 
   -- 2. Is there a proof of exactly this commit?
   local dir, pidfile, log = prove_files(F, sha)
-  sh(F, "mkdir -p " .. q(dir))
-  local out = dir .. "/proofs-" .. tostring(F.now()) .. ".json"
-  sh(F, "node " .. q(root .. "/scripts/landing-queue.mjs") .. " history --proves --json --limit 400 --repo " .. q(repo) .. " > " .. q(out), repo)
+  local proofs = history(F, repo, root, sha)
+  if not proofs then
+    return answer(door, "proof history unavailable", facts, again, "could not check prior proofs; no new work started", 1)
+  end
   local proof
-  local proofs = decode(F.read(out))
-  proofs = type(proofs) == "table" and proofs or {}
   for _, record in ipairs(proofs) do
     if record.sha == sha then proof = record break end
   end
-  sh(F, "rm -f " .. q(out))
   if proof and proof.verdict == "green" then
     facts[#facts + 1] = "proof of " .. short(sha) .. ": green in " .. tostring(proof.seconds or "?") .. " s"
     local who = whoami(F, repo, root, opts.session)
@@ -479,7 +527,7 @@ function M.land(F, opts)
   end
   local stamp = F.read(pidfile)
   local pid, started = tostring(stamp or ""):match("^(%d+) (%d+)")
-  if pid and not opts.again then
+  if pid then
     if sh(F, "kill -0 " .. pid .. " 2>/dev/null") == 0 then
       local _, last = sh(F, "tail -n 1 " .. q(log) .. " 2>/dev/null | cut -c1-200")
       facts[#facts + 1] = "proving " .. at .. " for " .. tostring(F.now() - tonumber(started)) .. " s (pid " .. pid .. ")"
@@ -487,6 +535,8 @@ function M.land(F, opts)
       facts[#facts + 1] = "log: " .. log
       return answer(door, "proving", facts, again, proof_hint(proofs) .. "; this only reads")
     end
+  end
+  if pid and not opts.again then
     local _, tail = sh(F, "tail -n 5 " .. q(log) .. " 2>/dev/null | cut -c1-240")
     facts[#facts + 1] = "the proof of " .. short(sha) .. " ended and recorded no verdict"
     for _, line in ipairs(lines_of(tail, 5)) do facts[#facts + 1] = "log: " .. line end
@@ -513,8 +563,15 @@ function M.land(F, opts)
   local prove = "node " .. q(root .. "/scripts/landing-queue.mjs") .. " prove --branch " .. q(branch) .. " --worktree " .. q(tree)
     .. " --owner " .. q(who.session) .. " --repo " .. q(repo)
   -- Detached, with its own log: a proof outlives the call that started it, and a door never waits.
-  local scode, _, serr = sh(F, "setsid -f bash -c " .. q("echo \"$$ $(date +%s)\" > " .. q(pidfile) .. "; echo \"$$ $(date +%s) " .. short(sha) .. " " .. log .. "\" > " .. q(branch_pidfile(F, branch)) .. "; exec " .. prove .. " > " .. q(log) .. " 2>&1")
+  -- Two sessions can both read an absent PID. Acquire before detaching and let
+  -- the prover inherit the lock, so the loser cannot truncate the winner's log.
+  local launch = "flock -n -E 73 -F " .. q(pidfile .. ".lock") .. " setsid -f bash -c "
+  local scode, _, serr = sh(F, launch .. q("echo \"$$ $(date +%s)\" > " .. q(pidfile) .. "; echo \"$$ $(date +%s) " .. short(sha) .. " " .. log .. "\" > " .. q(branch_pidfile(F, branch)) .. "; exec " .. prove .. " > " .. q(log) .. " 2>&1")
     .. " >/dev/null 2>&1 < /dev/null", repo)
+  if scode == 73 then
+    facts[#facts + 1] = "another caller holds the proof lock for " .. at
+    return answer(door, "proving", facts, again, "read the existing proof")
+  end
   if scode ~= 0 then
     facts[#facts + 1] = "the proof could not be started: " .. serr:sub(1, 200)
     return answer(door, "not started", facts, again, nil, 1)
@@ -962,7 +1019,7 @@ end
 -- ------------------------------------------------------------------------------------------------------ the CLI
 
 local FLAGS = {
-  land = { ["--session"] = "value", ["--approve"] = "flag", ["--again"] = "flag" },
+  land = { ["--check"] = "flag", ["--session"] = "value", ["--approve"] = "flag", ["--again"] = "flag" },
   release = { ["--commit"] = "value" },
   deploy = { ["--commit"] = "value", ["--session"] = "value", ["--again"] = "flag", ["--status"] = "flag" },
   next = {},
@@ -1001,6 +1058,9 @@ function M.parse(verb, args)
     elseif verb == "land" and not opts.branch then opts.branch = arg
     else return nil, "unknown argument " .. arg end
     index = index + 1
+  end
+  if opts.check and (opts.approve or opts.again or opts.session) then
+    return nil, "--check runs alone; it does not start or approve work"
   end
   return opts
 end

@@ -1,5 +1,33 @@
 # The landing queue
 
+## First change from a new session
+
+Use a separate worktree and a unique branch per independent change. Fetch before
+starting work. A second node needs its own checkout and access to the branch commits.
+
+```sh
+git fetch origin
+git worktree add -b change/my-fix ../my-fix origin/main
+cd ../my-fix
+# Edit, run focused tests, review the diff and commit with your Agent trailer.
+wa factory land change/my-fix --check
+```
+
+The preview checks committed work against the local origin/main snapshot. It
+doesn't fetch, start a proof, approve a request or publish anything. A clean
+preview says only that Git can merge the commits. It prints the two commit IDs
+and merge tree so another session can compare its inputs.
+
+Run `wa factory land change/my-fix` to start the proof. Repeat the same command
+to read progress. Follow the printed next command after reviewing its effect.
+Reserve `--again` for an ended proof that needs another attempt. Only use
+`--approve` after reading the diff. The lane verifies the current main.
+
+Keep dependent changes on one branch until their shared base lands. Two agents
+editing the same generated catalog should combine the source changes first and
+regenerate once. The proof launch lock is local to a shared factory directory.
+It cannot coordinate separate nodes with independent storage.
+
 One lander at a time on the canonical checkout, FIFO, with a lease, a refusal for a tree nobody owns,
 and a retest decided by what the upstream move actually changed.
 
