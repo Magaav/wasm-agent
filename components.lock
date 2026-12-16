@@ -274,7 +274,12 @@ model-gateway 827afeb60f67991c832acc6f5c62dc346582ee0cbb6fd0d89f4ca517bbcb40b8 4
 # and its bytes are the ones published in components-880aef087fa4. Built on avell by
 # `scripts/build-components.sh selfloop`, and twice (a real rebuild and a warm second run) for the same
 # sha256, with the toolchain and build root this file pins.
-selfloop 949c657d3dcd365095425133d755e6023ddc3fe7bd5735d87064872346cff0a8 247835
+# 16/12 repin of selfloop alone (change/wake-core: replace-by-key, close-the-loop and the honest wake_list cross
+# the seam - schedule-request.key, schedule-report, wake.key/prompt-cut/current/note, list(current),
+# finish-report.superseded-by, error.key-too-long). 247835 -> 262111 bytes; every other pin is unchanged. Built on
+# avell in /home/victor/Work/missions/wake-core/wt by `scripts/build-components.sh selfloop` (rustc 1.99.1,
+# wasi-sdk 34), twice into two artifact dirs for the same sha256. Nothing was published for this lock.
+selfloop cd41ec2f8fb563adea0c83a8c5410ca5337f06d36324cd29d94de8d2fea01d46 262111
 # 26/11 first pin of stt (change/stt-becomes-a-component): the speech queue's wire layer becomes a
 # component - wit/stt's async world (wa:stt: admit, encode, signature-message, reply-ok, sanitize) over
 # wa-stt-remote, which is pure and builds for wasip2 as it is. The node asks the feature resolver
@@ -387,7 +392,7 @@ browser 48aad7e01af1e90f7e8f9c2d049fffde7a32a852b5fa3c935d9cf5a1271b00ae 111354
 # SOURCES mesh c82e5d45fe45fd16b02391c7da6103e319d61d3190a0d387622e61ba86494de3
 # SOURCES model-gateway 3f958b4c710cbd34113e9c38496c606098ea4a9df39c248a5adffd829644279e
 # SOURCES outbox 45364b3f980a1e6b9bd7fa42a554574abdd7bb446dbc9737345fcf5671ad585f
-# SOURCES selfloop c7f20da9dd79111ffadd87479a13034f92f56d632e143454ba03940af7f21baf
+# SOURCES selfloop c198705ceb7cceca0cc22ce30a0733aead8923db3c1bb72c25f777df6deb9587
 # SOURCES stt ce8238b0d34ade268eccd636b4e68bbf6d07fbbf85d18fe93f26d3690726e977
 # SOURCES telemetry-sink a05024a258ef6d406635aad7f2926e88056001d725c280c619c14c12f3b75849
 # SOURCES tz 17fd8338658791a7a8f7f6ba30b36bdb42bc41bdb6b0bfce17cb447fffa2e338

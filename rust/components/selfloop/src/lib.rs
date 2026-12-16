@@ -24,7 +24,7 @@
 //! in `self_wakes.probe_result` — and both are documented where they are read or written.
 use crate::exports::wa::selfloop::selfloop::{
     Caller, DispatchOutcome, DueWake, FinishReport, Guest, NotesCompactReport, ProbeDecision,
-    ProbeResult, PublishReport, ScheduleRequest, TickPlan, TurnRequest, WakeTurn,
+    ProbeResult, PublishReport, ScheduleReport, ScheduleRequest, TickPlan, TurnRequest, WakeTurn,
 };
 use wa::selfloop::types::{
     Error, EventFact, Notes, NotesArchive, NotesReadAnswer, NotesVersion, NotesWriteReport,
@@ -38,8 +38,8 @@ mod logic;
 use logic::{
     backoff, claim_row, encode_topics, entry_matches, exec, int, min_repeat_seconds,
     probe_decision, probe_detail, probe_failure, query, real, slug, text, topics_valid, trim,
-    turn_content, view, Row, ARCHIVE_KEEP, DUE_LIMIT, LIST_LIMIT, MAX_PROBE, MAX_PROMPT,
-    MAX_REASON, NOTES_LIMIT,
+    turn_content, view, Row, ARCHIVE_KEEP, CURRENT_NOTE, DUE_LIMIT, KEY_SQL, LIST_LIMIT, MAX_KEY,
+    MAX_PROBE, MAX_PROMPT, MAX_REASON, NOTES_LIMIT,
 };
 
 /// The exported component: one fn per seam operation, no state of its own between calls. Every call
@@ -203,10 +203,38 @@ fn summary_of(session_id: &str, now: f64) -> Result<WakeSummary, Error> {
     })
 }
 
+/// The clock half of a schedule, as the native one writes it: two statements, never a nil parameter.
+fn set_clock(id: &str, due_at: Option<f64>, every: Option<f64>) -> Result<(), Error> {
+    if let Some(due) = due_at {
+        match every {
+            Some(seconds) => exec(
+                "UPDATE self_wakes SET due_at=?, every_seconds=? WHERE id=?",
+                &[real(due), real(seconds), text(id)],
+            )?,
+            None => exec("UPDATE self_wakes SET due_at=? WHERE id=?", &[real(due), text(id)])?,
+        };
+    }
+    Ok(())
+}
+
+/// Another pending row of this row's session with this row's key (`M.finish`'s supersede read).
+fn newer_with_key(row: &Row) -> Result<Option<String>, Error> {
+    let stored = row.text("wake_key");
+    let key = if stored.is_empty() { row.text("reason") } else { stored };
+    let rows = query(
+        &format!(
+            "SELECT id FROM self_wakes WHERE session_id=? AND id<>? AND status='pending' AND {KEY_SQL}=? \
+             ORDER BY created_at DESC LIMIT 1"
+        ),
+        &[text(&row.text("session_id")), text(&row.text("id")), text(&key)],
+    )?;
+    Ok(rows.rows.first().map(|found| found.text("id")))
+}
+
 // --------------------------------------------------------------------------------- the seam itself
 
 impl Guest for SelfloopComponent {
-    fn schedule(request: ScheduleRequest) -> Result<Wake, Error> {
+    fn schedule(request: ScheduleRequest) -> Result<ScheduleReport, Error> {
         let session = wake_session(&Caller {
             owner: request.owner.clone(),
             session_id: request.session_id.clone(),
@@ -219,6 +247,14 @@ impl Guest for SelfloopComponent {
         }
         if reason.len() > MAX_REASON {
             return Err(Error::ReasonTooLong);
+        }
+        // The native `M.schedule` key rule: trimmed, empty is the reason, bounded.
+        let key = match request.key.as_deref().map(trim) {
+            Some(value) if !value.is_empty() => value,
+            _ => reason.clone(),
+        };
+        if key.len() > MAX_KEY {
+            return Err(Error::KeyTooLong);
         }
         if request.prompt.len() > MAX_PROMPT {
             return Err(Error::PromptTooLong);
@@ -272,13 +308,50 @@ impl Guest for SelfloopComponent {
             return Err(Error::ProbeNeedsCadence);
         }
 
+        // REPLACE BY KEY (W1, mission wake-core): a PENDING row of this session with the same key is
+        // the same promise made again, so it is updated in place - prompt, probe, clock, cadence and
+        // subscription - and keeps its id. A `dispatching` row is never touched: its turn is running,
+        // and the new row is inserted beside it (`finish` then refuses to re-arm the old one).
+        let same = query(
+            &format!(
+                "SELECT id FROM self_wakes WHERE session_id=? AND status='pending' AND {KEY_SQL}=? \
+                 ORDER BY created_at LIMIT 1"
+            ),
+            &[text(&request.session_id), text(&key)],
+        )?;
+        if let Some(existing) = same.rows.first() {
+            let existing_id = existing.text("id");
+            let changed = exec(
+                "UPDATE self_wakes SET reason=?, prompt=?, probe=?, probe_result='', event_json='', on_topics=?, \
+                 wake_key=?, due_at=NULL, every_seconds=NULL, last_error='', updated_at=? \
+                 WHERE id=? AND status='pending'",
+                &[
+                    text(&reason),
+                    text(&request.prompt),
+                    text(&request.probe),
+                    text(&encode_topics(&topics)),
+                    text(&key),
+                    real(now),
+                    text(&existing_id),
+                ],
+            )?;
+            if changed.changes == 1 {
+                set_clock(&existing_id, due_at, every)?;
+                return Ok(ScheduleReport {
+                    wake: view(&wake_by_id(&existing_id)?, Some(now)),
+                    replaced: Some(existing_id),
+                });
+            }
+            // Claimed between the read and the write: it is dispatching now, so the new row is owed.
+        }
+
         let id = new_id();
         // Two statements rather than one with an absent parameter, exactly as the native schedule
         // writes it: a wake is pending with no clock first, then the clock (if it has one) is set.
         exec(
             "INSERT INTO self_wakes(id,owner,session_id,status,reason,prompt,on_topics,probe,probe_result, \
-             event_json,fired_at,created_at,updated_at,attempts,last_error,boot) \
-             VALUES(?,?,?,'pending',?,?,?,?,'','',0,?,?,0,'','')",
+             event_json,fired_at,created_at,updated_at,attempts,last_error,boot,wake_key) \
+             VALUES(?,?,?,'pending',?,?,?,?,'','',0,?,?,0,'','',?)",
             &[
                 text(&id),
                 text(&session.user_id),
@@ -289,21 +362,14 @@ impl Guest for SelfloopComponent {
                 text(&request.probe),
                 real(now),
                 real(now),
+                text(&key),
             ],
         )?;
-        if let Some(due) = due_at {
-            match every {
-                Some(seconds) => exec(
-                    "UPDATE self_wakes SET due_at=?, every_seconds=? WHERE id=?",
-                    &[real(due), real(seconds), text(&id)],
-                )?,
-                None => exec("UPDATE self_wakes SET due_at=? WHERE id=?", &[real(due), text(&id)])?,
-            };
-        }
-        Ok(view(&wake_by_id(&id)?, Some(now)))
+        set_clock(&id, due_at, every)?;
+        Ok(ScheduleReport { wake: view(&wake_by_id(&id)?, Some(now)), replaced: None })
     }
 
-    fn list(who: Caller, all: bool, now: f64) -> Result<WakePage, Error> {
+    fn list(who: Caller, all: bool, current: Option<String>, now: f64) -> Result<WakePage, Error> {
         session(&who.owner, &who.session_id)?;
         let statuses = if all {
             "('pending','dispatching','delivered','failed','cancelled','unknown')"
@@ -317,11 +383,31 @@ impl Guest for SelfloopComponent {
             ),
             &[text(&who.owner), text(&who.session_id), int(LIST_LIMIT)],
         )?;
-        let wakes: Vec<Wake> = rows.rows.iter().map(|row| view(row, Some(now))).collect();
+        // THE WAKE WHOSE OWN TURN IS ASKING (W4): marked, and never counted as pending - it ends with
+        // the turn that is reading this list (the native `M.list`).
+        let current = current.filter(|id| !id.is_empty());
+        let mut current_pending = 0u64;
+        let wakes: Vec<Wake> = rows
+            .rows
+            .iter()
+            .map(|row| {
+                let mut wake = view(row, Some(now));
+                if current.as_deref() == Some(wake.id.as_str()) {
+                    if wake.status == "pending" {
+                        current_pending += 1;
+                    }
+                    wake.current = true;
+                    wake.note = Some(CURRENT_NOTE.to_string());
+                }
+                wake
+            })
+            .collect();
+        let mut summary = summary_of(&who.session_id, now)?;
+        summary.pending = summary.pending.saturating_sub(current_pending);
         Ok(WakePage {
             count: wakes.len() as u64,
             wakes,
-            summary: summary_of(&who.session_id, now)?,
+            summary,
         })
     }
 
@@ -654,8 +740,18 @@ impl Guest for SelfloopComponent {
     }
 
     fn finish(id: String, ok: bool, detail: String, now: f64) -> Result<FinishReport, Error> {
-        let every = wake_by_id(&id)?.number("every_seconds");
+        let row = wake_by_id(&id)?;
+        let mut every = row.number("every_seconds");
         let last_error = if ok { String::new() } else { slug(&detail) };
+        // A NEWER ROW WITH THIS KEY SUPERSEDES A REPEATING ONE (W1): scheduled while this row ran, it is
+        // the promise now, so this row settles instead of re-arming beside it (native `M.finish`).
+        let mut superseded_by = None;
+        if every.filter(|seconds| *seconds > 0.0).is_some() {
+            superseded_by = newer_with_key(&row)?;
+            if superseded_by.is_some() {
+                every = None;
+            }
+        }
         match every.filter(|seconds| *seconds > 0.0) {
             Some(seconds) => {
                 exec(
@@ -663,7 +759,7 @@ impl Guest for SelfloopComponent {
                      updated_at=?, last_error=? WHERE id=?",
                     &[real(now + seconds), real(now), text(&last_error), text(&id)],
                 )?;
-                Ok(FinishReport { status: "pending".to_string(), due_at: Some(now + seconds) })
+                Ok(FinishReport { status: "pending".to_string(), due_at: Some(now + seconds), superseded_by: None })
             }
             None => {
                 let status = if ok { "delivered" } else { "failed" };
@@ -672,7 +768,7 @@ impl Guest for SelfloopComponent {
                      updated_at=?, last_error=? WHERE id=?",
                     &[text(status), real(now), text(&last_error), text(&id)],
                 )?;
-                Ok(FinishReport { status: status.to_string(), due_at: None })
+                Ok(FinishReport { status: status.to_string(), due_at: None, superseded_by })
             }
         }
     }

@@ -93,6 +93,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua"
       ]
@@ -228,6 +229,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua",
         "scripts/test-whatsapp-cancel.lua",
@@ -312,6 +314,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua"
       ]
@@ -739,6 +742,7 @@
         "scripts/test-waits-follow-the-shared-rule.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua",
         "scripts/test-wave-autoflush-syntax.lua",
@@ -916,6 +920,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua"
       ]
@@ -1006,6 +1011,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua"
       ]
@@ -1508,6 +1514,7 @@
         "scripts/test-wa-script-child.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua",
         "scripts/test-wave-closure-reporting.lua",
@@ -1635,6 +1642,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua"
       ]
@@ -1879,6 +1887,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua",
         "scripts/test-wave-closure-reporting.lua"
@@ -2325,6 +2334,7 @@
         "scripts/test-waits-follow-the-shared-rule.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua",
         "scripts/test-wave-autoflush-syntax.lua",
@@ -2444,6 +2454,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua"
       ]
@@ -2622,6 +2633,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua"
       ]
@@ -2822,6 +2834,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua"
       ]
@@ -2918,6 +2931,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua"
       ]
@@ -3026,10 +3040,12 @@
         "scripts/test-update-rollback.lua",
         "scripts/test-update-tracked-branch.lua",
         "scripts/test-upgrade-recorded-pid.lua",
+        "scripts/test-vault-install.lua",
         "scripts/test-view-counts-what-it-drew.lua",
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua",
         "sessions-midrun-pty",
@@ -3041,8 +3057,7 @@
         "undo-pty",
         "undo-remote-pty",
         "vault-proxy",
-        "wheel-lines-pty",
-        "scripts/test-vault-install.lua"
+        "wheel-lines-pty"
       ]
     },
     {
@@ -3120,6 +3135,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua"
       ]
@@ -3581,6 +3597,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua",
         "sessions-midrun-pty",
@@ -3753,6 +3770,7 @@
         "scripts/test-view-tails-one-ledger.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua",
         "sessions-midrun-pty",
@@ -10992,6 +11010,17 @@
       ],
       "checks": [
         "scripts/test-wake-claim-probe-and-cancel.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-wake-core",
+      "kind": "test",
+      "paths": [
+        "scripts/test-wake-core.lua"
+      ],
+      "checks": [
+        "scripts/test-wake-core.lua"
       ],
       "note": "a Lua row: changing it re-runs only itself"
     },
@@ -64284,6 +64313,7 @@
         "scripts/test-waits-follow-the-shared-rule.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua",
         "scripts/test-wave-autoflush-syntax.lua",
@@ -64721,6 +64751,7 @@
         "scripts/test-waits-follow-the-shared-rule.lua",
         "scripts/test-wake-cancel-lists-as-cancelling.lua",
         "scripts/test-wake-claim-probe-and-cancel.lua",
+        "scripts/test-wake-core.lua",
         "scripts/test-wake-read-model.lua",
         "scripts/test-wake-session-end.lua",
         "scripts/test-wave-autoflush-syntax.lua",
