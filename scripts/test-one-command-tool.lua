@@ -120,7 +120,15 @@ if part(3) then
   local function table_of(dispatch, tool, params, scope)
     local opts = { scope = scope, ctx = ctx }
     local h = pending.invoke(dispatch, opts, tool, params, json.encode(params), 0)
-    local early = pending.read(dispatch, opts, h.op, { offset = 0, limit = 6 })
+    -- The command prints 'alpha\n' first and then sleeps 3 s. A read issued the instant the handle exists can land
+    -- before the process has printed anything (seen under load: "" locally, "alpha\n" through the relay, whose
+    -- hop is slower), so both sides read once the first 6 bytes exist - bounded, still well inside the sleep.
+    local early
+    for _ = 1, 40 do
+      early = pending.read(dispatch, opts, h.op, { offset = 0, limit = 6 })
+      if type(early) == 'table' and tonumber(early.next_offset or 0) >= 6 then break end
+      if host.sleep then host.sleep(50) end
+    end
     local done = pending.wait(dispatch, opts, h.op)
     local page = pending.read(dispatch, opts, h.op, { offset = 6, limit = 5 })
     local err = pending.read(dispatch, opts, h.op, { stream = 'stderr' })
