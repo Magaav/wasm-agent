@@ -89,7 +89,7 @@ ok('4 cores and 16 cores do not give the same slot count', small !== big, `${sma
 //
 // 15/12 (factory-unjam): this case caught proof-forgive.mjs on the land-free tip, but it was never run - no harness
 // line named this row, so a 45-minute proof found it instead. It is now `check prove-budget` in scripts/fast.sh,
-// and it judges the list the SNAPSHOT is made of (`landing-paths --code`: QUEUE_CODE + QUEUE_CODE_EXTRA), following
+// and it judges the list the SNAPSHOT is made of (`landing-paths --code`: QUEUE_CODE, derived), following
 // every local import of every file in it, not only the entry's own.
 const ROOT = path.join(import.meta.dirname, '..');
 const queuePaths = spawnSync(process.execPath, [path.join(import.meta.dirname, 'landing-queue.mjs'), 'landing-paths', '--code'],
