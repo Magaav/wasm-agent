@@ -1213,38 +1213,30 @@ local function shell_quote(value)
   return "'" .. tostring(value or ""):gsub("'", "'\\''") .. "'"
 end
 
--- THE CALLER'S DIRECTORY GOES WITH A PEER CALL, AS A PROJECT AND NOT AS A PATH (30/11, re-measured on
--- 4b1b3d31a before anything was written). A peer runs under the synthetic session peer:<node_id>, which has
--- no worktree and no recorded directory on the RECEIVING node, so its bash or operation starts in whatever
--- directory that node's serving process happens to be in. Until this change the caller's own absolute path
--- travelled as cwd plus cwd_source = "caller_session", and on that base BOTH halves were wrong:
---   * the peer's adoption path answered peer_bash_field_not_adoptable: unknown field cwd_source and ran
---     NOTHING (lua/core/server.lua adopt_bash forwards only operation start's declared fields), so every
---     peer bash from a session with a recorded directory was refused on the wire;
---   * a cwd that exists only on this machine was used as given, the launch failed there, and the operation
---     layer substituted another directory and ran in it (cwd_substitution, measured).
--- The caller's directory is still a fact this side has, so it still travels - as the DIRECTORY IT MEANS,
--- cwd_project, which the peer resolves against its own disk (lua/core/project_map.lua): its mapping of that
--- project, the same path when it exists there, else its own default, with effective_cwd and cwd_source
--- saying which one answered. This node's path is never applied to another machine blind, and an explicit
--- cwd still wins, as given.
--- Forward declaration: a Lua local is in scope only from its definition, and this file is one chunk, so the
--- helper below would otherwise call the GLOBAL of that name, which is nil (measured: tools.lua:1097, caught by
--- scripts/test-federation.lua before this shipped). Assigned right after session_cwd is defined.
-local session_cwd_for_peer
-local function peer_args_with_cwd(memory, ctx, capability, args)
-  if capability ~= "bash" and capability ~= "operation" then return args end
-  if type(args) ~= "table" then return args end
-  -- An explicit cwd is the caller's own answer, and it travels as given: the peer does not second-guess it.
-  if args.cwd ~= nil and args.cwd ~= "" then return args end
-  if args.cwd_project ~= nil and args.cwd_project ~= "" then return args end
-  local cwd = session_cwd_for_peer and session_cwd_for_peer(memory, ctx) or ""
-  local project = project_map.describe(cwd)
-  if not project then return args end
-  local copy = {}
-  for key, value in pairs(args) do copy[key] = value end
-  copy.cwd_project = project
-  return copy
+-- THE CALLER'S PROJECT, AS THIS NODE MAPS IT (mission peer-is-local, P1: one cwd resolver for both sides).
+-- A peer call carries the directory its CALLER's session works in, in the signed body (lua/core/nodes.lua
+-- remote_call, options.project) and never in args; lua/core/server.lua wa_peer_dispatch puts it on ctx.project.
+-- It is a path on the caller's machine, so it is resolved against THIS node's disk (lua/core/project_map.lua):
+-- the operator's mapping, else the same path when it exists here, else nothing - and the call then runs in this
+-- node's own directory (cwd_source "node"), exactly as a local session with no directory does. A mapping that
+-- points nowhere is still the directory the node recorded: it is used, and the operation layer's substitution
+-- says so (rust/wa-operation substitution_note, the one cwd_note writer). A local call has no ctx.project.
+local function project_dir(ctx)
+  if type(ctx) ~= "table" or type(ctx.project) ~= "string" or ctx.project == "" then return nil end
+  local resolved = project_map.resolve(ctx.project) or {}
+  if type(resolved.cwd) == "string" and resolved.cwd ~= "" then return resolved.cwd, resolved.source end
+  if type(resolved.mapped) == "string" and resolved.mapped ~= "" then return resolved.mapped, "project_map" end
+  return nil
+end
+
+-- The project a call made from THIS session means, for the signed body of a peer call (the other half of
+-- project_dir above): this session's directory as a project, or nothing.
+local session_cwd
+local function peer_options(memory, ctx, options)
+  local out = {}
+  for key, value in pairs(type(options) == "table" and options or {}) do out[key] = value end
+  out.project = project_map.describe(session_cwd(memory, ctx))
+  return out
 end
 
 -- The directory this session's tools operate in. "" is the node's own working directory - the
@@ -1254,6 +1246,8 @@ end
 -- "worktree" (a bound checkout), "run" (the directory its first run was served from) or "node" (nothing
 -- recorded - the node's own directory, which is the old behaviour and now the ONLY case that borrows it).
 local function session_dir(memory, ctx)
+  local project, project_source = project_dir(ctx)
+  if project then return project, project_source end
   if not memory or not ctx or not ctx.session_id then return "", "node" end
   if memory.session_worktree then
     local ok, path = pcall(memory.session_worktree, ctx.session_id)
@@ -1270,7 +1264,9 @@ local function session_dir(memory, ctx)
   return "", "node"
 end
 
-local function session_cwd(memory, ctx)
+session_cwd = function(memory, ctx)
+  local project, project_source = project_dir(ctx)
+  if project then return project, project_source end
   if not memory or not ctx or not ctx.session_id then return "" end
   if memory.session_worktree then
     local ok, path = pcall(memory.session_worktree, ctx.session_id)
@@ -1293,8 +1289,6 @@ end
 -- directory is not this session's: substituting it is how an operation came to run in the canonical
 -- checkout, and a silent substitution also turns "your worktree was released" into a write in the wrong
 -- tree. Answers nil when there is nothing to refuse (no directory, or it is there).
-session_cwd_for_peer = session_cwd
-
 local function session_cwd_refusal(path)
   if type(path) ~= "string" or path == "" then return nil end
   if not host.list_dir then return nil end
@@ -1581,14 +1575,7 @@ local function required_workspace_error(memory, ctx, name, args)
   return nil
 end
 
--- The launch sources a PEER may state about a directory it resolved itself (mission
--- remote-bash-runs-in-the-project, point 2): its own mapping of the caller's project, or the same path that
--- exists on it. Anything else a caller sends by that name is not a source this node knows, and is recorded as
--- the plain fact - the caller chose the directory - which is what explicit has always meant. caller_session
--- stays for an OLDER caller that still sends its absolute path with its own name on it.
-local ASKED_CWD_SOURCE = { caller_session = true, project_map = true, project_path = true }
-
-local function launch_cwd(memory, ctx, requested, asked_source)
+local function launch_cwd(memory, ctx, requested)
   local workspace = memory and ctx.session_id and memory.session_workspace and memory.session_workspace(ctx.session_id)
   -- `session` is not a launch detail: it is WHOSE work this is. The operation record carries it, so the
   -- shell an agent starts belongs to the session that asked and to no other (session isolation,
@@ -1598,11 +1585,11 @@ local function launch_cwd(memory, ctx, requested, asked_source)
   -- node (nothing recorded - the node's own directory, the only case that borrows it).
   local source
   if requested ~= nil and requested ~= "" then
-    local asked = tostring(asked_source or "")
-    source = ASKED_CWD_SOURCE[asked] and asked or "explicit"
+    source = "explicit"
   else
     local _, from = session_dir(memory, ctx)
-    source = (from == "worktree") and "session_workspace" or (from == "run") and "session_run" or "node"
+    source = (from == "worktree") and "session_workspace" or (from == "run") and "session_run"
+      or (from == "project_map" or from == "project_path") and from or "node"
   end
   -- WHERE THE OWNER WRITES HOW A STOP ENDED (30/11). A script's call lives in its code-mode scope's index, and its stop
   -- answers within STOP_CONFIRM_MS; past that (a loaded machine) the record said "not confirmed" for ever, because only
@@ -1739,10 +1726,9 @@ local function remote_batch(memory, args, role, ctx)
     local params = {}
     if type(entry.args) == "table" then for key, value in pairs(entry.args) do params[key] = value end end
     for key, value in pairs(entry) do if key ~= "capability" and key ~= "args" then params[key] = value end end
-    -- THE PROJECT TRAVELS IN A BATCH TOO (mission remote-bash-runs-in-the-project, point 3): a read-only
-    -- command inside the project is a read here and on the peer, and it needs the same directory on both
-    -- sides. Resolved per entry and sent with it, so eight reads stay ONE hop rather than becoming eight.
-    params = peer_args_with_cwd(memory, ctx, entry.capability, params)
+    -- THE PROJECT TRAVELS IN A BATCH TOO (mission remote-bash-runs-in-the-project, point 3): the batch's signed
+    -- body carries this session's project once (peer_options below) and the peer hands it to every entry
+    -- (lua/core/server.lua, the batch capability), so eight reads stay ONE hop and meet one resolver.
     if entry.capability == "remote" or entry.capability == "batch" then return { error = "remote_cannot_recurse", index = index, effect = "none" } end
     local fenced = M.remote_read_refusal(entry.capability, params)
     if fenced then fenced.index = index; return fenced end
@@ -1752,7 +1738,7 @@ local function remote_batch(memory, args, role, ctx)
   if not node then return { error = "unknown_node:" .. tostring(args.node), online_nodes = online_nodes(), effect = "none" } end
   local function one(entry)
     if node.local_node then return M.dispatch(memory, entry.capability, entry.args, role, ctx) end
-    return nodeslib.remote_call(node.node_id or args.node, entry.capability, peer_args_with_cwd(memory, ctx, entry.capability, entry.args))
+    return nodeslib.remote_call(node.node_id or args.node, entry.capability, entry.args, peer_options(memory, ctx))
   end
   local results, round_trips, fallback = {}, 0, nil
   if node.local_node then
@@ -1767,7 +1753,7 @@ local function remote_batch(memory, args, role, ctx)
     if ok and type(status) == "table" and status.operator_of_peer == false and not nodeslib.mesh_enabled() then
       return { error = "not_peer_operator", node = node.name, online_nodes = online_nodes(), next = REMOTE_REFUSALS.not_peer_operator, effect = "none" }
     end
-    local answer = nodeslib.remote_call(node.node_id or args.node, "batch", { calls = entries })
+    local answer = nodeslib.remote_call(node.node_id or args.node, "batch", { calls = entries }, peer_options(memory, ctx))
     round_trips = 1
     if type(answer) == "table" and answer.batch == 1 and type(answer.results) == "table" then
       results = answer.results
@@ -2309,17 +2295,17 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       -- it runs at low CPU priority unless a caller that DOES wait for a while says otherwise
       -- (18/11 round 2, finding 9).
       if args.background == nil then args.background = true end
-      args._launch_cwd = cwd_provenance or launch_cwd(memory,ctx,requested_cwd,args.cwd_source)
-      args.cwd_source = nil
+      args._launch_cwd = cwd_provenance or launch_cwd(memory,ctx,requested_cwd)
       -- IT WAS READ ON THE LINE ABOVE, so it is not a field of the launch: the runner refuses an unknown
       -- start field by name (rust/wa-operations-runner, operation_unknown_field) and cwd_source is not one -
       -- MEASURED, the first version of this change answered "operation_unknown_field: cwd_source" and
       -- launched nothing. The provenance travels in _launch_cwd, which the runner does read.
       if args.cwd == nil or args.cwd == "" then
-        local from_session = session_cwd(memory,ctx)
+        local from_session, from = session_cwd(memory,ctx)
         -- Same rule as `bash`: a session directory that is gone refuses the start by name instead of
-        -- launching the operation in the node's own directory (24/11).
-        local gone = session_cwd_refusal(from_session)
+        -- launching the operation in the node's own directory (24/11). A peer's mapped project that points
+        -- nowhere is not refused: the operation layer substitutes it and says so (project_dir above).
+        local gone = from ~= "project_map" and session_cwd_refusal(from_session) or nil
         if gone then return gone end
         args.cwd = from_session
       elseif type(args._launch_cwd) == "table" and args._launch_cwd.source == "explicit" then
@@ -2680,14 +2666,14 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
     -- An explicit `args.cwd` still wins; a session's worktree is the default, and "" keeps the
     -- node's own cwd.
     local cwd = args.cwd
-    local cwd_from_session = false
-    if cwd == nil or cwd == "" then cwd = session_cwd(memory, ctx); cwd_from_session = true end
+    local cwd_from_session, cwd_from = false, nil
+    if cwd == nil or cwd == "" then cwd, cwd_from = session_cwd(memory, ctx); cwd_from_session = true end
     -- A directory the session recorded that is GONE is refused here, before anything runs: a shell in the
     -- node's checkout is the defect this guard exists for (24/11).
     if cwd_from_session then
-      local gone = session_cwd_refusal(cwd)
+      local gone = cwd_from ~= "project_map" and session_cwd_refusal(cwd) or nil
       if gone then return gone end
-    elseif not ASKED_CWD_SOURCE[tostring(args.cwd_source or "")] then
+    else
       -- A directory the CALL named: the same answer before anything runs (named_cwd_refusal above).
       local bad = named_cwd_refusal(cwd)
       if bad then return bad end
@@ -2721,12 +2707,11 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
         -- pending layer says whether this call is backgrounded, and a call the script is actively
         -- awaiting keeps the node's own priority.
         background = ctx.background_operation == true }, role, ctx,
-        launch_cwd(memory,ctx,requested_cwd,args.cwd_source), true)
+        launch_cwd(memory,ctx,requested_cwd), true)
     end
-    -- The same asked-source rule operation start uses: a directory the RECEIVING node resolved for a peer
-    -- call (project_map / project_path) is what this answer must say, not the generic explicit that
-    -- would read as if the caller had chosen the path itself (mission remote-bash-runs-in-the-project).
-    local provenance = launch_cwd(memory,ctx,requested_cwd,args.cwd_source)
+    -- The same source rule operation start uses: a directory this node resolved for a peer call's project
+    -- (project_map / project_path, project_dir above) is what this answer must say, never "explicit".
+    local provenance = launch_cwd(memory,ctx,requested_cwd)
     -- The name the reader knows this call by, for the session-status-content row while the command
     -- runs (docs/TOOL-PROGRESS.md). A label the host draws; it is not a policy fact.
     provenance.tool = "bash"
@@ -2818,16 +2803,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       if for_caller and (#shell_changed > 0 or #shell_refused > 0) then
         -- The answer the caller receives: which files, and how much of each. An allow-list of five
         -- names and no text at all - this crosses a wire for a display row, not for a file.
-        local summary = {}
-        for _, item in ipairs(shell_changed) do
-          local added, removed = changeset.line_delta(item.before_text or "", item.after_text or "")
-          summary[#summary + 1] = { path = item.path, added = added, removed = removed,
-            created = (item.before_text or "") == "", deleted = item.deleted == true }
-        end
-        for _, item in ipairs(shell_refused) do
-          summary[#summary + 1] = { path = item.path, refused = tostring(item.why or "unreadable") }
-        end
-        if type(result) == "table" then result.changes = summary end
+        if type(result) == "table" then result.changes = bash_changes.summary(shell_changed, shell_refused) end
       end
     end
     -- A file this RUN wrote and a command then removed, outside a work tree (where the snapshot above
@@ -3400,7 +3376,7 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
         -- answers exactly what it answered before, and the refusal below is unchanged (an old node keeps
         -- working; nothing is assumed about the peer's build).
         local sent = call.capability == "read" and dofile('lua/core/remote_image.lua').request(call.args) or call.args
-        result=nodeslib.remote_call(call.node, call.capability, peer_args_with_cwd(memory, ctx, call.capability, sent), options)
+        result=nodeslib.remote_call(call.node, call.capability, sent, peer_options(memory, ctx, options))
       end
       if type(result) == "table" and REMOTE_REFUSALS[result.error] then
         result.online_nodes = online_nodes()

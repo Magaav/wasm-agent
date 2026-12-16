@@ -19,8 +19,8 @@
 --      where its work runs.
 -- NOT covered here, said plainly: the SENDING half of a peer call (a live peer is forbidden to a mission and
 -- this row starts none). The receiving half it can hold - a call whose args carry `cwd` uses it and records
--- `source = "explicit"` - is case 3, and lua/core/tools.lua `peer_args_with_cwd` adds that argument from the
--- caller's own session directory.
+-- `source = "explicit"` - is case 3; a peer call's project (the signed body's `project`, never args) is
+-- scripts/test-peer-is-local.lua's.
 -- Hermetic: its own scratch home and its own directories; refuses to run in a real ~/.wasm-agent.
 local json = dofile('lua/vendor/json.lua')
 local paths = dofile('lua/core/paths.lua')

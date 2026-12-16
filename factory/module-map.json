@@ -563,8 +563,7 @@
         "scripts/test-path-guard-canary.lua",
         "scripts/test-path-guard.lua",
         "scripts/test-peer-bash-changes.lua",
-        "scripts/test-peer-bash-field-names-itself.lua",
-        "scripts/test-peer-project-cwd.lua",
+        "scripts/test-peer-is-local.lua",
         "scripts/test-peer-tools-where.lua",
         "scripts/test-pending-identity.lua",
         "scripts/test-presence-beat-claims.lua",
@@ -604,7 +603,6 @@
         "scripts/test-release-rehearse-ring.lua",
         "scripts/test-release-rehearse.lua",
         "scripts/test-release-waive.lua",
-        "scripts/test-remote-call-bound.lua",
         "scripts/test-remote-call-shape.lua",
         "scripts/test-remote-edit.lua",
         "scripts/test-remote-exit-in-summary.lua",
@@ -1310,9 +1308,8 @@
         "scripts/test-path-guard-canary.lua",
         "scripts/test-path-guard.lua",
         "scripts/test-peer-bash-changes.lua",
-        "scripts/test-peer-bash-field-names-itself.lua",
         "scripts/test-peer-deploy-wait.lua",
-        "scripts/test-peer-project-cwd.lua",
+        "scripts/test-peer-is-local.lua",
         "scripts/test-peer-tools-where.lua",
         "scripts/test-pending-identity.lua",
         "scripts/test-policy-merge-shape.lua",
@@ -1359,7 +1356,6 @@
         "scripts/test-release-sign.lua",
         "scripts/test-release-waive.lua",
         "scripts/test-release.lua",
-        "scripts/test-remote-call-bound.lua",
         "scripts/test-remote-call-shape.lua",
         "scripts/test-remote-edit.lua",
         "scripts/test-remote-exit-in-summary.lua",
@@ -2149,8 +2145,7 @@
         "scripts/test-path-guard-canary.lua",
         "scripts/test-path-guard.lua",
         "scripts/test-peer-bash-changes.lua",
-        "scripts/test-peer-bash-field-names-itself.lua",
-        "scripts/test-peer-project-cwd.lua",
+        "scripts/test-peer-is-local.lua",
         "scripts/test-peer-tools-where.lua",
         "scripts/test-pending-identity.lua",
         "scripts/test-presence-beat-claims.lua",
@@ -2190,7 +2185,6 @@
         "scripts/test-release-rehearse-ring.lua",
         "scripts/test-release-rehearse.lua",
         "scripts/test-release-waive.lua",
-        "scripts/test-remote-call-bound.lua",
         "scripts/test-remote-call-shape.lua",
         "scripts/test-remote-edit.lua",
         "scripts/test-remote-exit-in-summary.lua",
@@ -8180,17 +8174,6 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
-      "id": "row-peer-bash-field-names-itself",
-      "kind": "test",
-      "paths": [
-        "scripts/test-peer-bash-field-names-itself.lua"
-      ],
-      "checks": [
-        "scripts/test-peer-bash-field-names-itself.lua"
-      ],
-      "note": "a Lua row: changing it re-runs only itself"
-    },
-    {
       "id": "row-peer-deploy-wait",
       "kind": "test",
       "paths": [
@@ -8198,17 +8181,6 @@
       ],
       "checks": [
         "scripts/test-peer-deploy-wait.lua"
-      ],
-      "note": "a Lua row: changing it re-runs only itself"
-    },
-    {
-      "id": "row-peer-project-cwd",
-      "kind": "test",
-      "paths": [
-        "scripts/test-peer-project-cwd.lua"
-      ],
-      "checks": [
-        "scripts/test-peer-project-cwd.lua"
       ],
       "note": "a Lua row: changing it re-runs only itself"
     },
@@ -8880,17 +8852,6 @@
       ],
       "checks": [
         "scripts/test-release-waive.lua"
-      ],
-      "note": "a Lua row: changing it re-runs only itself"
-    },
-    {
-      "id": "row-remote-call-bound",
-      "kind": "test",
-      "paths": [
-        "scripts/test-remote-call-bound.lua"
-      ],
-      "checks": [
-        "scripts/test-remote-call-bound.lua"
       ],
       "note": "a Lua row: changing it re-runs only itself"
     },
@@ -12378,6 +12339,7 @@
         "run-live-pty",
         "run-logged-once",
         "script-output-pty",
+        "scripts/test-peer-is-local.lua",
         "session-isolation",
         "session-park",
         "sessions-midrun-pty",
@@ -15063,6 +15025,7 @@
         "run-live-pty",
         "run-logged-once",
         "script-output-pty",
+        "scripts/test-peer-is-local.lua",
         "session-isolation",
         "session-park",
         "sessions-midrun-pty",
@@ -19970,6 +19933,7 @@
         "run-live-pty",
         "run-logged-once",
         "script-output-pty",
+        "scripts/test-peer-is-local.lua",
         "session-isolation",
         "session-park",
         "sessions-midrun-pty",
@@ -21106,6 +21070,7 @@
         "run-live-pty",
         "run-logged-once",
         "script-output-pty",
+        "scripts/test-peer-is-local.lua",
         "session-isolation",
         "session-park",
         "sessions-midrun-pty",
@@ -23179,6 +23144,7 @@
         "run-block-pty",
         "run-live-pty",
         "script-output-pty",
+        "scripts/test-peer-is-local.lua",
         "session-isolation",
         "sessions-midrun-pty",
         "sessions-switch-pty",
@@ -24912,6 +24878,7 @@
         "run-live-pty",
         "run-logged-once",
         "script-output-pty",
+        "scripts/test-peer-is-local.lua",
         "session-isolation",
         "session-park",
         "sessions-midrun-pty",
@@ -64108,8 +64075,7 @@
         "scripts/test-path-guard-canary.lua",
         "scripts/test-path-guard.lua",
         "scripts/test-peer-bash-changes.lua",
-        "scripts/test-peer-bash-field-names-itself.lua",
-        "scripts/test-peer-project-cwd.lua",
+        "scripts/test-peer-is-local.lua",
         "scripts/test-peer-tools-where.lua",
         "scripts/test-pending-identity.lua",
         "scripts/test-presence-beat-claims.lua",
@@ -64149,7 +64115,6 @@
         "scripts/test-release-rehearse-ring.lua",
         "scripts/test-release-rehearse.lua",
         "scripts/test-release-waive.lua",
-        "scripts/test-remote-call-bound.lua",
         "scripts/test-remote-call-shape.lua",
         "scripts/test-remote-edit.lua",
         "scripts/test-remote-exit-in-summary.lua",
@@ -64545,8 +64510,7 @@
         "scripts/test-path-guard-canary.lua",
         "scripts/test-path-guard.lua",
         "scripts/test-peer-bash-changes.lua",
-        "scripts/test-peer-bash-field-names-itself.lua",
-        "scripts/test-peer-project-cwd.lua",
+        "scripts/test-peer-is-local.lua",
         "scripts/test-peer-tools-where.lua",
         "scripts/test-pending-identity.lua",
         "scripts/test-presence-beat-claims.lua",
@@ -64586,7 +64550,6 @@
         "scripts/test-release-rehearse-ring.lua",
         "scripts/test-release-rehearse.lua",
         "scripts/test-release-waive.lua",
-        "scripts/test-remote-call-bound.lua",
         "scripts/test-remote-call-shape.lua",
         "scripts/test-remote-edit.lua",
         "scripts/test-remote-exit-in-summary.lua",
@@ -64749,6 +64712,17 @@
         "wit/landing-queue/**"
       ],
       "note": "WIT package: mapped like the other wit/ modules (law 22: main had 4 unassigned wit paths 15/12)"
+    },
+    {
+      "id": "row-peer-is-local",
+      "kind": "test",
+      "paths": [
+        "scripts/test-peer-is-local.lua"
+      ],
+      "checks": [
+        "scripts/test-peer-is-local.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
     }
   ]
 }
