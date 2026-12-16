@@ -94,8 +94,8 @@ AGENTS.md · scripts/worktrees.sh · .githooks/* · git log --oneline -12
 <the properties, as counts/facts/behaviours, not adjectives>
 
 ## Constraints
-- commit as you go on your local branch; never push and never merge (the repo refuses any push but
-  main's): your branch is your deliverable, and `wa factory land <branch>` proves and lands it
+- commit as you go, push the branch, do NOT merge: your branch is your deliverable and the
+  merge lane lands it (`skills/git-orchestrator/SKILL.md`)
 - if you cannot prove something, say so in the report
 - write findings to a file and keep individual commands narrow (a previous run died with
   a turn full of process tables)

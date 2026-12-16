@@ -284,7 +284,7 @@ export function admit({home = os.homedir(), request, proofs, tip, now = Date.now
   const who = authority({home, owner, now});
   if (!who.ok) return {ok: false, ...(who.wait ? {wait: true} : {}), cause: who.cause, why: who.why};
   const basis = who.basis;
-  if (tip && tip !== request.sha) return {ok: false, cause: 'stale_sha', why: `the branch moved: its tip is ${tip.slice(0, 12)}, the request read ${request.sha.slice(0, 12)}; land the new tip with \`wa factory land <branch>\` (it proves only what moved)`};
+  if (tip && tip !== request.sha) return {ok: false, cause: 'stale_sha', why: `the branch moved: its tip is ${tip.slice(0, 12)}, the request read ${request.sha.slice(0, 12)}`};
   const proof = greenProof(proofs, request.sha);
   if (!proof) return {ok: false, cause: 'policy_refused', why: `no green proof of ${request.sha.slice(0, 12)} (landing-queue prove it first)`};
   return {ok: true, cause: null, why: null, proof, lease: who.lease, basis, owner};
