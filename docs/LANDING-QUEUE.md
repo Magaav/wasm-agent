@@ -5,6 +5,11 @@
 Use a separate worktree and a unique branch per independent change. Fetch before
 starting work. A second node needs its own checkout and access to the branch commits.
 
+On one node, concurrent callers share the running proof by branch and commit.
+Polling an active proof reads local progress without fetching or scanning the queue.
+Even `--again` waits for the running proof to finish. A failed fetch or unreadable
+queue blocks a new proof. Use `--check` for an offline merge preview.
+
 ```sh
 git fetch origin
 git worktree add -b change/my-fix ../my-fix origin/main

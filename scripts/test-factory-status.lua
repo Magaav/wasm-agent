@@ -26,10 +26,33 @@ local history = {
 local status = { holder = { branch = 'd', id = 5, granted_at = NOW - 45 * 60 }, waiting = { {}, {} },
   previous_release = { id = 4, landed_at = NOW - 2 * h, release = { state = 'failed',
     targets = { x = { state = 'failed', detail = 'publish-node-binaries: signature_stale: the sums changed' } } } } }
-local files = {}
+do
+  local original = host.exec
+  for _, case in ipairs({
+    {function() error('supervisor unavailable') end, 'supervisor unavailable'},
+    {function() return '{"error":"exec refused","code":1}' end, 'exec refused'},
+    {function() return '{"stderr":"bind denied"}' end, 'bind denied'},
+    {function() return '{}' end, 'missing exit code'},
+    {function() return 'garbage' end, 'invalid execution response'},
+  }) do
+    host.exec = case[1]
+    local result = factory.run("unused")
+    check(result.code == 125 and result.stderr:find(case[2],1,true), 'host failure: ' .. case[2])
+  end
+  host.exec = function() return '{"code":1,"stderr":""}' end
+  check(factory.run("unused").code == 1, 'ordinary process failure retains its exit code')
+  host.exec = original
+end
+local files, serial, used = {}, 0, {}
 factory.run = function(command)
+  if command:find('&& mktemp ',1,true) then
+    serial = serial + 1
+    return { code=0, stdout='/scratch/tmp/factory-' .. serial .. '\n' }
+  end
+  local removed = command:match("^rm %-f '([^']+)'$")
+  if removed then files[removed] = nil end
   local out = command:match("> '([^']+)'$")
-  if out then files[out] = json.encode(command:find(' status ', 1, true) and status or history) end
+  if out then check(not used[out], 'same-second readers have separate files'); used[out]=true; files[out] = json.encode(command:find(' status ', 1, true) and status or history) end
   return { code = 0, stdout = '', stderr = '' }
 end
 factory.read = function(path)
@@ -44,6 +67,7 @@ factory.list = function() return { 'land-1', 'release-1', 'release-2', 'ring.jso
 factory.data_dir = function() return '/scratch' end
 
 local report = factory.collect({ repo = '/repo', data = '/scratch' })
+check(serial == 2 and next(files) == nil, 'private scratch files are cleaned up')
 local ship = report.lanes.ship
 check(ship.attempts == 3, 'only attempts inside the 24 h window count: ' .. tostring(ship.attempts))
 check(ship.landed == 2 and ship.refused == 1, 'two landed, one refused: ' .. json.encode(ship))

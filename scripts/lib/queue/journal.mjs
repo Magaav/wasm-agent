@@ -144,7 +144,12 @@ export function position(db, req) {
   return ahead.n;
 }
 
-export function openRequests(db) {
+export function openRequests(db, sha) {
+  if (sha !== undefined) {
+    return db.prepare(`SELECT * FROM requests r WHERE r.sha = ?
+                        AND NOT EXISTS (SELECT 1 FROM verdicts v WHERE v.req = r.id)
+                        ORDER BY r.prio DESC, r.id`).all(sha);
+  }
   return db.prepare(`SELECT * FROM requests r
                       WHERE NOT EXISTS (SELECT 1 FROM verdicts v WHERE v.req = r.id)
                       ORDER BY r.prio DESC, r.id`).all();

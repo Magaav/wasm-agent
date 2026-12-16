@@ -76,4 +76,41 @@ n=$(ls -1d "$(wa_build_store_root)"/components/*/ 2>/dev/null | wc -l | tr -d ' 
 [ "$n" = 2 ] && [ -f "$(wa_build_store_root)/components/prune3/.complete" ] && ok || fail "pruning kept $n entries (want the 2 newest, prune3 among them)"
 ls -1d "$(wa_build_store_root)"/components/.tmp.* >/dev/null 2>&1 && fail "a temporary directory was left behind" || ok
 
+# The SDK named by the node, the component store key and the actual compiler
+# must agree even when the runner's HOME contains a different SDK.
+. "$ROOT/scripts/lib/build-requirements.sh"
+sdk="$T/record sdk"
+other="$T/home/wasi-sdk-1"
+mkdir -p "$sdk/share/wasi-sysroot" "$other/share/wasi-sysroot"
+got=$(HOME="$T/home" WASI_SDK= WASI_SDK_PATH="$sdk" wa_component_sdk)
+[ "$got" = "$(cd "$sdk" && pwd -P)" ] && ok || fail "recorded SDK lost: $got"
+override=$(WASI_SDK="$other" WASI_SDK_PATH="$sdk" wa_component_sdk)
+[ "$override" = "$(cd "$other" && pwd -P)" ] && ok || fail "SDK override lost: $override"
+WASI_SDK="$T/missing" wa_component_sdk >/dev/null 2>&1 && fail 'missing sysroot accepted' || ok
+
+# Drive the shipped prepare function against a failing builder in the fixture.
+# Its exit class must survive and no row may start after the build fails.
+(
+  cd "$R" || exit 1
+  work="$T/run"; mkdir -p "$work"
+  component_sdk="$got"; FAST_COMPONENT_NAMES=graph
+  unset WA_FAST_COMPONENTS_DIR WA_FAST_IN_DOCKER
+  native() { printf '%s' "$1"; }
+  cargo() { return 1; }
+  wa_build_store_key() { printf '%s' "$4" > "$work/key"; return 1; }
+  eval "$(sed -n '/^fast_components_prepare() {/,/^fast_components_prepare || exit/p' "$ROOT/scripts/fast.sh" | sed '$d')"
+  cat > scripts/build-components.sh <<'BUILDER'
+echo "sdk-v2:$WASI_SDK"
+exit "$BUILD_EXIT"
+BUILDER
+  for code in 3 1; do
+    export BUILD_EXIT="$code"
+    rc=0
+    fast_components_prepare >"$work/out" 2>&1 || rc=$?
+    [ "$rc" = "$code" ] && grep -Fq 'component build failed' "$work/out" &&
+      [ "$(cat "$work/key")" = "sdk-v2:$got" ] && grep -Fqx "$(cat "$work/key")" "$work/out" || exit 1
+  done
+  WA_FAST_IN_DOCKER=1 fast_components_prepare >"$work/out" && grep -q 'components SKIPPED' "$work/out"
+) && ok || fail 'component key, failure class, diagnostic or intentional Docker skip changed'
+
 if [ "$failed" = 0 ]; then echo "build store ok: $checks checks"; else echo "build store: $failed of $checks checks failed"; exit 1; fi

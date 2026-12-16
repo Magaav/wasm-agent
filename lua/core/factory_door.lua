@@ -118,7 +118,7 @@ local function whoami(F, repo, root, named)
   return who
 end
 
-local function fetch(F, repo) sh(F, "timeout 20 git -C " .. q(repo) .. " fetch -q origin") end
+local function fetch(F, repo) return sh(F, "timeout 20 git -C " .. q(repo) .. " fetch -q origin") end
 
 -- THE HINTS QUOTE THE LEDGER, NOT A DAY (factory-boring item 8, measured 14/12: the notes said "a proof took
 -- 450-700 s (07/12)" and "a cut published in 7-13 min (07/12)" while proofs took 600-1500 s and health 36 min). Each
@@ -324,7 +324,10 @@ local function merge_of_main_fact(F, repo, sha)
 end
 
 local function branch_pidfile(F, branch)
-  return F.data_dir() .. "/factory/prove-branch-" .. (tostring(branch):gsub("[^%w_.]", "-")) .. ".pid"
+  -- Keep change/x compatible. Escape nested separators and literal percent signs.
+  local name = branch:gsub("%%","%%25"):gsub("^change/","change-"):gsub("/","%%2F")
+  if not branch:match("^change/") then name = "other-" .. name end
+  return F.data_dir() .. "/factory/prove-branch-" .. name .. ".pid"
 end
 
 -- WHO PROVED, WHO APPROVED, WHO ACTED (session-control C, Victor 16/12: "just informative"). Measured 16/12: session
@@ -371,7 +374,7 @@ function M.land(F, opts)
   if not repo then return answer(door, "no checkout", { "the factory's checkout is unknown (WA_FACTORY_REPO)" }, again, nil, 2) end
   local root = M.scripts_root(F, repo)
   local code, sha, detail = sh(F, "git -C " .. q(repo) .. " rev-parse --verify -q " .. q("refs/heads/" .. branch .. "^{commit}"))
-  if (code ~= 0 and code ~= 1) or (code == 1 and detail ~= "") or (code == 0 and not sha:match("^%x+$")) then
+  if (code ~= 0 and code ~= 1) or (code == 1 and (detail ~= "" or sha ~= "")) or (code == 0 and not sha:match("^%x+$")) then
     return answer(door, "branch lookup failed", { detail:sub(1, 240) },
       "git -C " .. q(repo) .. " status", "check the checkout and Git access before retrying", 1)
   end
@@ -414,11 +417,42 @@ function M.land(F, opts)
     facts[#facts + 1] = "merge tree " .. short(result) .. " in " .. tree
     return answer(door, "merges locally", facts, again, "the lane still checks the latest main and requires a proof")
   end
-  fetch(F, repo)
+  -- While this branch's launcher holds the lock, the only useful answer is progress.
+  -- Verify the PID as well. A left-over stamp alone cannot hide a completed proof.
+  local branch_file = branch_pidfile(F, branch)
+  local bpid, bstarted, bsha, blog = tostring(F.read(branch_file) or ""):match("^(%d+) (%d+) (%x+) ([^\n]+)")
+  if bpid and not opts.approve then
+    local _, _, expected = prove_files(F, bsha)
+    if blog == expected then
+      local live, last = sh(F, "kill -0 " .. bpid .. " 2>/dev/null || exit 1; "
+        .. "test -f " .. q(branch_file .. ".lock") .. " || exit 1; "
+        .. "flock -n -E 73 -s " .. q(branch_file .. ".lock") .. " true; test $? = 73 || exit 1; "
+        .. "tail -n 1 " .. q(blog) .. " 2>/dev/null | cut -c1-200")
+      if live == 0 then
+        local facts = {"proving " .. branch .. "@" .. bsha .. " for " .. tostring(F.now()-tonumber(bstarted))
+          .. " s (pid " .. bpid .. ")"}
+        if bsha ~= short(sha) then facts[#facts+1] = "current branch tip " .. short(sha) .. "; proof started at " .. bsha end
+        if last ~= "" then facts[#facts+1] = "last line: " .. last end
+        facts[#facts+1] = "log: " .. blog
+        return answer(door, "proving", facts, again, "this only reads")
+      end
+    end
+  end
+  local fetched = fetch(F, repo)
+  if fetched ~= 0 then
+    return answer(door, "fetch failed", {"git fetch origin exited " .. fetched}, again .. " --check", "offline preview only", 1)
+  end
   local tip = main_tip(F, repo)
+  if not tip or #tip ~= 40 then
+    return answer(door, "missing origin/main", {"cannot resolve the fetched main commit"}, again, nil, 1)
+  end
   local at = branch .. "@" .. short(sha)
   local who_fact = who_line(F, repo, root, branch)
-  if sh(F, "git -C " .. q(repo) .. " merge-base --is-ancestor " .. sha .. " origin/main") == 0 then
+  local ancestor = sh(F, "git -C " .. q(repo) .. " merge-base --is-ancestor " .. sha .. " " .. tip)
+  if ancestor ~= 0 and ancestor ~= 1 then
+    return answer(door, "ancestry check failed", {"git merge-base exited " .. ancestor}, again, nil, 1)
+  end
+  if ancestor == 0 then
     return answer(door, "landed", { at .. " is on origin/main (" .. short(tip) .. ")", who_fact },
       "wa factory release", "main's tip is released once factory health judges it green")
   end
@@ -432,8 +466,19 @@ function M.land(F, opts)
   end
 
   -- 1. Is it already in the lane?
-  local _, open_text = sh(F, "node " .. q(root .. "/scripts/queue.mjs") .. " status --json", repo)
-  for _, request in ipairs(decode(open_text) or {}) do
+  local queue_code, open_text, queue_error = sh(F, "node " .. q(root .. "/scripts/queue.mjs") .. " status --json --sha " .. q(sha), repo)
+  local requests = open_text:match("^%s*%[") and decode(open_text)
+  local valid = queue_code == 0 and type(requests) == "table"
+  if valid then
+    for _, row in ipairs(requests) do
+      if type(row) ~= "table" or type(row.sha) ~= "string" or not tonumber(row.id) then valid=false; break end
+    end
+  end
+  if not valid then
+    facts[#facts+1] = queue_error ~= "" and queue_error:sub(1,240) or "invalid queue response"
+    return answer(door, "queue unavailable", facts, again, "no proof or request started", 1)
+  end
+  for _, request in ipairs(requests) do
     if request.sha == sha then
       local _, shown = sh(F, "node " .. q(root .. "/scripts/queue.mjs") .. " show " .. tostring(request.id) .. " --json", repo)
       local detail = decode(shown) or {}
@@ -516,8 +561,7 @@ function M.land(F, opts)
 
   -- 3. Is its proof running, or did one end without a verdict?
   -- 3a. For the BRANCH first: a live prover is this branch's proof whatever its tip has become since.
-  if not opts.again then
-    local bpid, bstarted, bsha, blog = tostring(F.read(branch_pidfile(F, branch)) or ""):match("^(%d+) (%d+) (%x+) ([^\n]+)")
+  do
     if bpid and bsha ~= short(sha) and sh(F, "kill -0 " .. bpid .. " 2>/dev/null") == 0 then
       local _, last = sh(F, "tail -n 1 " .. q(blog) .. " 2>/dev/null | cut -c1-200")
       facts[#facts + 1] = "proving " .. branch .. " for " .. tostring(F.now() - tonumber(bstarted)) .. " s (pid " .. bpid .. ")"
@@ -567,9 +611,12 @@ function M.land(F, opts)
   -- Detached, with its own log: a proof outlives the call that started it, and a door never waits.
   -- Two sessions can both read an absent PID. Acquire before detaching and let
   -- the prover inherit the lock, so the loser cannot truncate the winner's log.
-  local launch = "flock -n -E 73 -F " .. q(pidfile .. ".lock") .. " setsid -f bash -c "
-  local scode, _, serr = sh(F, launch .. q("echo \"$$ $(date +%s)\" > " .. q(pidfile) .. "; echo \"$$ $(date +%s) " .. short(sha) .. " " .. log .. "\" > " .. q(branch_pidfile(F, branch)) .. "; exec " .. prove .. " > " .. q(log) .. " 2>&1")
-    .. " >/dev/null 2>&1 < /dev/null", repo)
+  local launch = "flock -n -E 73 -F " .. q(branch_file .. ".lock")
+    .. " flock -n -E 73 -F " .. q(pidfile .. ".lock") .. " setsid -f bash -c "
+  local child = "set -e; exec >" .. q(log) .. " 2>&1; stamp=\"$$ $(date +%s)\"; "
+    .. "echo \"$stamp\" > " .. q(pidfile) .. "; echo \"$stamp\"" .. q(" " .. short(sha) .. " " .. log)
+    .. " > " .. q(branch_file) .. "; exec " .. prove
+  local scode, _, serr = sh(F, launch .. q(child) .. " >/dev/null < /dev/null", repo)
   if scode == 73 then
     facts[#facts + 1] = "another caller holds the proof lock for " .. at
     return answer(door, "proving", facts, again, "read the existing proof")

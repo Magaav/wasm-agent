@@ -122,6 +122,11 @@ end
 
 -- ------------------------------------------------------------------------------------------------------- land
 do
+  for _, rule in ipairs({ {"fetch -q origin", 124}, {"rev-parse origin/main", 128}, {"merge-base", 128} }) do
+    local F, ran = world({rule})
+    local a = door.land(F, {branch="change/x"})
+    check(a.code == 1 and not did(ran, "setsid"), "no launch on failed " .. rule[1])
+  end
   local opts = door.parse("land", {"factory", "land", "change/x", "--check"})
   check(opts and opts.check and not door.parse("land", {"factory", "land", "change/x", "--check", "--approve"}), "preview cannot approve")
   for _, case in ipairs({
@@ -284,6 +289,19 @@ do
   check(a.state == "proving" and did(ran, "setsid"), "--again proves it once more")
 end
 do
+  local running = { ["/data/factory/prove-branch-change-x.pid"] = "4242 900 aaaaaaaaaaaa /data/factory/prove-aaaaaaaaaaaa.log\n" }
+  local F,ran = world({{"kill -0 4242",0,"row 12 of 84"}},running)
+  local a=door.land(F,{branch="change/x"})
+  check(a.state=="proving" and has(table.concat(a.facts," "),"row 12"),"live proof shows progress")
+  check(not did(ran,"fetch") and not did(ran,"node ") and not did(ran,"worktree list") and #ran<=3,
+    "live poll has no remote, Node, history or worktree cost")
+  for _,bad in ipairs({{1,"","git EPERM"},{0,"invalid"},{0,"{}"},{0,"[1]"}}) do
+    F,ran=world({{"queue.mjs' status --json",bad[1],bad[2],bad[3]}})
+    a=door.land(F,{branch="change/x"})
+    check(a.state=="queue unavailable" and not did(ran,"setsid"),"unknown queue cannot authorize new work")
+  end
+end
+do
   local running = { ["/data/factory/prove-aaaaaaaaaaaa.pid"] = "4242 900\n" }
   local F, ran = world({ { "kill -0 4242", 0 }, { "tail -n 1", 0, "row 12 of 84" } }, running)
   local a = door.land(F, { branch = "change/x" })
@@ -301,7 +319,7 @@ do
   -- THE TIP MOVED UNDER A RUNNING PROOF (07/12): the prover merged origin/main into the branch, so the commit the door
   -- reads now (aaaa...) has no pid file of its own - the proof began at bbbb... The branch's record says it is running.
   local moved = { ["/data/factory/prove-branch-change-x.pid"] = "4343 940 bbbbbbbbbbbb /data/factory/prove-bbbbbbbbbbbb.log\n" }
-  local F, ran = world({ { "kill -0 4343", 0 }, { "tail -n 1", 0, "row 3 of 84" } }, moved)
+  local F, ran = world({ { "kill -0 4343", 0, "row 3 of 84" } }, moved)
   local a = door.land(F, { branch = "change/x" })
   shaped(a, "land/proving, tip moved")
   check(a.state == "proving" and a.code == 0, "a proof running for the BRANCH is proving, whatever the tip is now: " .. a.state)
@@ -314,10 +332,10 @@ do
   F, ran = world({}, moved)
   a = door.land(F, { branch = "change/x" })
   check(a.state == "proving" and did(ran, "setsid"), "a dead prover's branch record does not hold a new proof back: " .. a.state)
-  -- --again is a proof on purpose, beside whatever runs.
+  -- --again cannot replace the PID of a live proof after a merge.
   F, ran = world({ { "kill -0 4343", 0 } }, moved)
   a = door.land(F, { branch = "change/x", again = true })
-  check(a.state == "proving" and did(ran, "setsid"), "--again still starts one on purpose")
+  check(a.state == "proving" and not did(ran, "setsid"), "retry joins the branch even when the prover moved its tip")
 end
 do
   local F, ran = world({ { "list-units 'wa-release-cut-", 0, "wa-release-cut-1796652347.service" } })

@@ -557,13 +557,9 @@ fails=0; envfails=0; skipped=0; ran=0; failed_rows=''
 # both travel in the JSON result (scripts/fast-result.mjs), so a reader never has to re-run the suite to
 # attribute a failure to a machine.
 version_of() { local out; out=$("$@" 2>&1 | head -1) || true; printf '%s' "${out:-absent}"; }
+component_sdk=$(wa_component_sdk) || exit 3
 wasi_sdk_version() {
-  local sdk="${WASI_SDK_PATH:-}" candidate
-  if [ -z "$sdk" ]; then
-    for candidate in "$HOME"/wasi-sdk* /opt/wasi-sdk*; do
-      [ -d "$candidate/share/wasi-sysroot" ] && sdk="$candidate"
-    done
-  fi
+  local sdk="$component_sdk"
   [ -n "$sdk" ] || { printf 'absent'; return; }
   if [ -f "$sdk/VERSION" ]; then head -1 "$sdk/VERSION" | tr -d '[:space:]'
   else basename "$sdk" | sed 's/^wasi-sdk-//'; fi
@@ -646,7 +642,7 @@ export -f record_row first_error_of
 #  * The directory being inside the test's home is not decoration: `scripts/test-features-gate.lua` writes
 #    its own stubs into the component directory and refuses one outside its home, "never a node's component
 #    directory", so a shared directory would either be polluted by that test or wrongly skipped by it.
-#  * When the machine cannot build one (no cargo, no wasi-sdk, the docker fast path) the rows that need it
+#  * When the machine cannot build one (no cargo or the docker fast path) the rows that need it
 #    print `SKIP <test>: <reason>` and the reason names the command that would build it. A skip is counted
 #    as a skip, never as a pass.
 #
@@ -685,8 +681,7 @@ fast_components_prepare() {
     return 0
   fi
   log="$work/components.log"
-  # The sandbox's WASI_SDK, when it has one, travels in the environment; otherwise build-components.sh finds
-  # ~/wasi-sdk*. Cargo writes into the node's ONE build root, this tree's child of it (the same dir the
+  # Cargo writes into the node's ONE build root, this tree's child of it (the same dir the
   # rows' cargo tests use): a second target dir per worktree is what 13/11 left behind 73 of.
   # A timing file beside the build, so the summary can say what each component cost to compile.
   component_times="$work/component-times.tsv"; : > "$component_times" 2>/dev/null || true
@@ -695,10 +690,10 @@ fast_components_prepare() {
   # that touched no component. A tree whose compiled inputs were already built reads that set; a tree that builds
   # leaves its set for the next one. No key (an uncommitted compiled input) means: build, exactly as before.
   local store_key='' store_dir='' from_store=0
-  store_key=$(wa_build_store_key "$ROOT" components "$FAST_COMPONENT_NAMES" "${WASI_SDK_PATH:-}" 2>/dev/null) || store_key=''
+  store_key=$(wa_build_store_key "$ROOT" components "$FAST_COMPONENT_NAMES" "sdk-v2:$component_sdk" 2>/dev/null) || store_key=''
   if [ -n "$store_key" ] && store_dir=$(wa_build_store_get "$store_key" components); then
     from_store=1; comp_rc=0
-  elif WA_COMPONENTS_DIR="$(native "$cache/set")" WA_COMPONENT_BUILD_TIMINGS="$component_times" \
+  elif WASI_SDK="$component_sdk" WA_COMPONENTS_DIR="$(native "$cache/set")" WA_COMPONENT_BUILD_TIMINGS="$component_times" \
        bash scripts/build-components.sh $FAST_COMPONENT_NAMES >"$log" 2>&1; then comp_rc=0; else comp_rc=$?; fi
   if [ "$comp_rc" = 0 ]; then
     if [ "$from_store" = 1 ]; then
@@ -730,12 +725,16 @@ fast_components_prepare() {
       done < "$component_times"
     fi
   else
-    reason=$(last_line_of "$log")
-    echo "fast: components SKIPPED ($FAST_COMPONENT_NAMES): ${reason:-build-components.sh failed, see $log}"
-    echo "fast: rows that need one print SKIP with that reason; a skip is counted as a skip, not a pass"
+    # An attempted build failed. Running rows against an empty set turns
+    # one missing prerequisite into unrelated reds and expensive base replays.
+    # The exit trap removes the work directory, so include the diagnostic here.
+    echo "fast: component build failed (exit $comp_rc, $FAST_COMPONENT_NAMES); no rows started" >&2
+    tail -n 12 "$log" >&2
+    [ "$comp_rc" = 3 ] && return 3
+    return 1
   fi
 }
-fast_components_prepare
+fast_components_prepare || exit $?
 
 # ---- 1. Lua -----------------------------------------------------------------------------------------
 # The candidate rows come from the ONE inventory (scripts/lib/fast-rows.sh, wa_fast_row_candidates): the same
