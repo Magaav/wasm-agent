@@ -390,6 +390,19 @@ fn in_session_tree(tasks: &std::collections::HashMap<String, Task>, task: &Task,
     false
 }
 
+/// WHOSE CHILDREN ONE CALL MAY REACH (session-control B, Victor 16/12: "a top-level session should have complete
+/// control of any subagent from other sessions"). The Lua facade decides from the server-built context whether the
+/// caller is a TOP-LEVEL session (master role, master node, not a child run) and says so with `scope:"node"`; such a
+/// caller reaches every child of its user on this node, exactly as a caller that names no session already does. A
+/// thread that runs a child task never gets it, whatever the request says: a child keeps its descendants-only scope
+/// (`in_session_tree`), so a facade bug cannot hand a child its siblings.
+fn reach(args: &Value) -> &str {
+    if args["scope"].as_str() == Some("node") && !in_task() {
+        return "";
+    }
+    args["session"].as_str().unwrap_or_default()
+}
+
 struct Task {
     id: String,
     spec: Value,
@@ -878,7 +891,7 @@ impl Manager {
         let mut tasks = self.inner.tasks.lock().map_err(|_| "subagent_state_poisoned")?;
         self.adopt_settled_record(&mut tasks, id);
         let mut task = tasks.get(id).ok_or("unknown_subagent")?;
-        if !in_session_tree(&tasks, task, owner, args["session"].as_str().unwrap_or_default()) { return Err("forbidden_subagent".into()); }
+        if !in_session_tree(&tasks, task, owner, reach(args)) { return Err("forbidden_subagent".into()); }
         // Follow the chain so messages from different windows serialize.
         while let Some(next) = tasks.values().find(|item| item.spec["after_id"].as_str() == Some(task.id.as_str())) {
             task = next;
@@ -982,14 +995,32 @@ impl Manager {
         Ok(returned)
     }
 
+    #[cfg(test)]
     fn await_task(&self, id: &str, owner: &str, session: &str, wait_ms: u64) -> Result<Value, String> {
+        self.await_as(id, owner, session, session, wait_ms)
+    }
+
+    /// `await_task` for a caller whose reach (`scope`) is not its own session: `caller` is the session asking. A wait
+    /// the PARENT has open when another top-level session adopts the child answers `adopted` at once - not a failure,
+    /// and nothing is replayed: the child's report now goes to its new parent only.
+    fn await_as(&self, id: &str, owner: &str, scope: &str, caller: &str, wait_ms: u64) -> Result<Value, String> {
         let started = Instant::now();
         let limit = Duration::from_millis(wait_ms.min(600_000));
         let mut tasks = self.inner.tasks.lock().map_err(|_| "subagent_state_poisoned".to_string())?;
+        let mut was_parent = None;
         loop {
             let task = tasks.get(id).ok_or("unknown_subagent")?;
-            if !in_session_tree(&tasks, task, owner, session) {
+            if !in_session_tree(&tasks, task, owner, scope) {
                 return Err("forbidden_subagent".into());
+            }
+            let parent_now = !caller.is_empty() && task.parent_session_id == caller;
+            if *was_parent.get_or_insert(parent_now) && !parent_now {
+                let mut view = task.view(false);
+                view["state"] = json!("adopted");
+                view["by"] = json!(task.parent_session_id);
+                view["waited_ms"] = json!(started.elapsed().as_millis() as u64);
+                view["note"] = json!("Another session adopted this child while you waited: its report goes to that session only. This is not a failure; nothing was cancelled or replayed.");
+                return Ok(view);
             }
             if task.settled {
                 return Ok(task.view(true));
@@ -1070,6 +1101,43 @@ impl Manager {
         self.inner.capacity.notify_all();
         shutdown_sockets(&task.sockets);
         Ok(task.view(false))
+    }
+
+    /// THE RE-PARENT PRIMITIVE (session-control B, `adopt`). Every task of the child's SESSION - the task and its queued
+    /// or settled continuations, which share it - now names `to` as its parent, in memory, in its spec (a later
+    /// `continue` copies the spec) and in its durable record. The subtree moves with it: a grandchild names the child's
+    /// session, which does not change. Who wins a race is NOT decided here - the session row's compare-and-set
+    /// (lua/core/child_state.lua `reparent`) is the one owner of that question; this keeps the runtime in step with it,
+    /// and wakes every open wait so a parent's await can answer `adopted`.
+    fn reparent(&self, id: &str, owner: &str, to: &str) -> Result<Value, String> {
+        if to.is_empty() {
+            return Err("parent_session_required".into());
+        }
+        let mut tasks = self.inner.tasks.lock().map_err(|_| "subagent_state_poisoned".to_string())?;
+        let session = {
+            let task = tasks.get(id).ok_or("unknown_subagent")?;
+            if task.owner_user != owner {
+                return Err("forbidden_subagent".into());
+            }
+            task.session_id.clone()
+        };
+        let mut moved = Vec::new();
+        let mut errors = Vec::new();
+        for task in tasks.values_mut().filter(|task| task.session_id == session && task.owner_user == owner) {
+            task.parent_session_id = to.to_string();
+            if let Some(spec) = task.spec.as_object_mut() {
+                spec.insert("parent_session_id".into(), json!(to));
+            }
+            if let Err(error) = persist_task(&self.inner.root, task) {
+                errors.push(format!("{}: {error}", task.id));
+            }
+            moved.push(task.id.clone());
+        }
+        drop(tasks);
+        self.notify();
+        moved.sort();
+        Ok(json!({"reparented": moved, "session_id": session, "parent_session_id": to,
+            "record_errors": errors}))
     }
 
     /// One strict summary shape: `{queued, running, active}` where
@@ -1531,7 +1599,7 @@ pub fn set_runner(runner: Runner) {
 /// caller-derived owner, never an owner the model supplied.
 pub fn control(action: &str, args: &Value) -> Result<Value, String> {
     let manager = manager();
-    let session = args["session"].as_str().unwrap_or_default();
+    let session = reach(args);
     match action {
         "start" => manager.start(args),
         "continue" => manager.continue_session(args),
@@ -1596,7 +1664,17 @@ pub fn control(action: &str, args: &Value) -> Result<Value, String> {
             let id = args["id"].as_str().unwrap_or_default();
             let owner = args["owner_user"].as_str().unwrap_or_default();
             let wait = args["wait_ms"].as_u64().unwrap_or(60_000);
-            manager.await_task(id, owner, session, wait)
+            manager.await_as(id, owner, session, args["session"].as_str().unwrap_or_default(), wait)
+        }
+        // ADOPTION (session-control B): the facade's `adopt` has already won the session row's compare-and-set; this
+        // moves the runtime's copy. Never from a child's own thread.
+        "reparent" => {
+            if in_task() {
+                return Err("subagent_recursion_forbidden".into());
+            }
+            manager.reparent(args["id"].as_str().unwrap_or_default(),
+                args["owner_user"].as_str().unwrap_or_default(),
+                args["parent_session_id"].as_str().unwrap_or_default())
         }
         "cancel" => {
             let id = args["id"].as_str().unwrap_or_default();
@@ -1830,6 +1908,88 @@ mod tests {
         // A sibling session of the same user sees neither.
         assert_eq!(manager.list("alice", "session-sibling")["count"], json!(0));
         assert!(manager.find(&grandchild_id, "alice", "session-sibling").is_err());
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+    }
+
+    /// A TOP-LEVEL SESSION REACHES ANY CHILD; A CHILD NEVER WIDENS (session-control B, Victor 16/12). The facade says
+    /// `scope:"node"` for a top-level caller; on a thread that runs a child task the same request keeps its session
+    /// scope, and another user stays refused either way.
+    #[test]
+    fn a_top_level_session_reaches_any_child_and_a_child_thread_never_does() {
+        let manager = Arc::new(Manager::with_root(temp_root("node-scope"), 4, 8));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let wait = gate.clone();
+        let _ = manager.runner.set(Arc::new(move |_| {
+            let mut open = wait.0.lock().unwrap();
+            while !*open { open = wait.1.wait(open).unwrap(); }
+            Ok(json!({"state":"completed"}))
+        }));
+        let mut request = spec("scope-child", "alice", "");
+        request["parent_session_id"] = json!("session-a");
+        let id = manager.start(&request).expect("the child starts")["subagent_id"].as_str().unwrap().to_string();
+        let top = json!({"session": "session-b", "scope": "node"});
+        let plain = json!({"session": "session-b"});
+        assert_eq!(reach(&top), "", "a top-level caller reaches every child of its user");
+        assert!(manager.find(&id, "alice", reach(&top)).is_ok(), "session B reads session A's child");
+        assert_eq!(manager.list("alice", reach(&top))["count"], json!(1), "and lists it");
+        assert_eq!(reach(&plain), "session-b", "without the scope the caller keeps its own tree");
+        assert!(manager.find(&id, "alice", reach(&plain)).is_err(), "so B's own tree still does not hold A's child");
+        assert!(manager.find(&id, "mallory", reach(&top)).is_err(), "another user is refused even with node scope");
+        enter_task(TaskContext {
+            cancel: Arc::new(AtomicBool::new(false)), deadline: None,
+            sockets: Arc::new(Mutex::new(Vec::new())), owner: "child:scope".into(),
+            provenance: Provenance::Child, build_lock: false,
+        });
+        let inside = reach(&top).to_string();
+        leave_task();
+        assert_eq!(inside, "session-b", "a child's thread cannot widen its scope by asking for node");
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+    }
+
+    /// ADOPTION MOVES THE CHILD, ITS SUBTREE AND ITS RECORD, AND ANSWERS THE OLD PARENT'S OPEN WAIT (session-control B).
+    #[test]
+    fn adoption_moves_the_subtree_and_answers_the_old_parents_wait() {
+        let root = temp_root("adopt");
+        let manager = Arc::new(Manager::with_root(root.clone(), 4, 8));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let wait = gate.clone();
+        let _ = manager.runner.set(Arc::new(move |_| {
+            let mut open = wait.0.lock().unwrap();
+            while !*open { open = wait.1.wait(open).unwrap(); }
+            Ok(json!({"state":"completed"}))
+        }));
+        let mut child = spec("adopt-child", "alice", "");
+        child["parent_session_id"] = json!("session-a");
+        let child = manager.start(&child).expect("the child starts");
+        let id = child["subagent_id"].as_str().unwrap().to_string();
+        let child_session = child["session_id"].as_str().unwrap().to_string();
+        let mut grandchild = spec("adopt-grandchild", "alice", "");
+        grandchild["parent_session_id"] = json!(child_session);
+        let grandchild_id = manager.start(&grandchild).expect("the grandchild starts")["subagent_id"]
+            .as_str().unwrap().to_string();
+        // The old parent is waiting on its child when the adoption happens.
+        let waiting = manager.clone();
+        let waited = id.clone();
+        let waiter = std::thread::spawn(move || waiting.await_as(&waited, "alice", "", "session-a", 10_000));
+        std::thread::sleep(Duration::from_millis(300));
+        let moved = manager.reparent(&id, "alice", "session-b").expect("the runtime follows the row");
+        assert_eq!(moved["reparented"], json!([id.clone()]), "the child's session moved: {moved}");
+        let answer = waiter.join().unwrap().expect("the wait answers");
+        assert_eq!(answer["state"], json!("adopted"), "the old parent's wait answers adopted: {answer}");
+        assert_eq!(answer["by"], json!("session-b"));
+        assert!(answer["waited_ms"].as_u64().unwrap() < 10_000, "at once, not at the end of its bound");
+        // The subtree moved with it: the new parent's own tree reaches the grandchild, the old one's does not.
+        assert!(manager.find(&grandchild_id, "alice", "session-b").is_ok(), "the grandchild moved with its parent");
+        assert!(manager.find(&grandchild_id, "alice", "session-a").is_err());
+        assert!(manager.find(&id, "alice", "session-a").is_err(), "the old parent's tree no longer holds the child");
+        // The durable record and the spec a later continue copies both carry the new parent.
+        let record: Value = serde_json::from_str(&std::fs::read_to_string(root.join(&id).join("record.json")).unwrap()).unwrap();
+        assert_eq!(record["parent_session_id"], json!("session-b"));
+        assert_eq!(record["spec"]["parent_session_id"], json!("session-b"));
+        assert!(manager.reparent(&id, "mallory", "session-c").is_err(), "another user cannot move it");
+        assert!(manager.reparent(&id, "alice", "").is_err(), "nor can a move name no parent");
         *gate.0.lock().unwrap() = true;
         gate.1.notify_all();
     }
