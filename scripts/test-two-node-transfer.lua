@@ -68,28 +68,7 @@ end
 local function field(text, name)
   return tostring(text):match('"' .. name .. '":"([^"]*)"')
 end
--- Match fleetkey::in_git_checkout even for an empty .git marker that Git ignores.
-local function outside_any_repo(dir)
-  if type(dir) ~= "string" or dir == "" then return false end
-  local code = sh("cd -P -- '" .. dir:gsub("'","'\\''") .. [[' || exit 1
-    test -w . || exit 1
-    while :; do
-      test ! -e .git || exit 1
-      test "$PWD" != / || break
-      cd -P .. || exit 1
-    done]])
-  return code == 0
-end
-local scratch
-for _, candidate in ipairs({ os.getenv("TMPDIR") or "", "/tmp", "/var/tmp", os.getenv("GATE_ROOT") }) do
-  if outside_any_repo(candidate) then scratch = candidate break end
-end
-if not scratch then
-  print("SKIP two-node transfer: every scratch candidate (TMPDIR, /tmp, /var/tmp, GATE_ROOT) is inside a git checkout")
-  return
-end
-scratch = tostring(scratch):gsub("/+$", "")
-local root = scratch .. "/two-node-transfer-" .. tostring(os.time()) .. "-" .. tostring(math.random(100000, 999999))
+local root = guard.fleet_scratch(sh, "two-node-transfer")
 local home_b, home_rdv = root .. "/b", root .. "/rdv"
 local lua_root = tostring(host.canonical_path(host.getenv("WASM_AGENT_LUA_ROOT") or ".") or ".")
 local runtime = decode(host.runtime_info() or "{}") or {}

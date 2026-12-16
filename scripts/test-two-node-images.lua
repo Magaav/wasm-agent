@@ -123,32 +123,10 @@ end
 rendezvous_url = "http://127.0.0.1:" .. tostring(rendezvous_port)
 
 
--- Match fleetkey::in_git_checkout even for an empty .git marker that Git ignores.
-local function outside_any_repo(dir)
-  if type(dir) ~= "string" or dir == "" then return false end
-  local code = sh("cd -P -- '" .. dir:gsub("'","'\\''") .. [[' || exit 1
-    test -w . || exit 1
-    while :; do
-      test ! -e .git || exit 1
-      test "$PWD" != / || break
-      cd -P .. || exit 1
-    done]])
-  return code == 0
-end
-local scratch, scratch_why
-for _, candidate in ipairs({ os.getenv("TMPDIR") or "", "/tmp", "/var/tmp", os.getenv("GATE_ROOT") }) do
-  if outside_any_repo(candidate) then scratch, scratch_why = candidate, "not a git checkout" break end
-end
-if not scratch then
-  print("SKIP two-node pair: every scratch candidate (TMPDIR, /tmp, /var/tmp, GATE_ROOT) is inside a git checkout, "
-    .. "and the fleet key this pair needs refuses one")
-  return
-end
-scratch = tostring(scratch):gsub("/+$", "")
-local root = scratch .. "/two-node-pair-" .. tostring(os.time()) .. "-" .. tostring(math.random(100000, 999999))
+local root = guard.fleet_scratch(sh, "two-node-pair")
 local home_b = root .. "/b"
 local home_rdv = root .. "/rdv"
-print("two-node: the pair's tree is " .. root .. " (" .. scratch_why .. ")")
+print("two-node: the pair's tree is " .. root)
 
 local function field(text, name)
   return tostring(text):match('"' .. name .. '":"([^"]*)"')
