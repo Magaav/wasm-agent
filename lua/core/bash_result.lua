@@ -37,7 +37,7 @@ M.KEEP = {
   -- effective_cwd is the name the contract promised. cwd_source says WHICH rule chose it (explicit,
   -- session_workspace, session_run, node, project_map, project_path), and cwd_note is the operation layer's
   -- sentence when a named or recorded directory was substituted. The local answer grows by the two short keys only;
-  -- scripts/test-peer-project-cwd.lua measures the bytes on both paths.
+  -- scripts/test-peer-is-local.lua compares the bytes on both paths.
   effective_cwd = true, cwd_source = true, cwd_note = true,
   -- Hints and refusals, which are what a caller acts on: the pointer to the omitted body, the Windows
   -- staged-script note ($0 is the file path), and the words every refusal carries.

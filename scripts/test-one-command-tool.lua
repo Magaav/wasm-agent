@@ -106,7 +106,8 @@ if part(3) then
   local function relay(name, params, raw)
     if name ~= 'remote' then return locally(name, params, raw) end
     if params.capability == 'bash' then
-      return wa_peer_dispatch('bash', { command = params.command, budget_ms = 1000 }, peer_caller, 'master')
+      -- wait_s = 1 stands for the transport's hold, so the peer answers a handle as a 0 s local wait does.
+      return wa_peer_dispatch('bash', { command = params.command, wait_s = 1 }, peer_caller, 'master')
     end
     if params.capability == 'operation' then
       local args = {}

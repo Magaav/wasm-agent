@@ -138,4 +138,21 @@ function M.changed(before)
   return out, refused
 end
 
+-- The LIST a caller on another node receives for what a command changed: path, line counts, created/deleted,
+-- and never a file's text (a file's content is not what crosses a wire for a display row). One builder for the
+-- direct bash branch (lua/core/tools.lua) and a peer's handled bash (lua/core/codemode_pending.lua watch_settle).
+function M.summary(files, refused)
+  local changeset = dofile("lua/core/changeset.lua")
+  local out = {}
+  for _, item in ipairs(files or {}) do
+    local added, removed = changeset.line_delta(item.before_text or "", item.after_text or "")
+    out[#out + 1] = { path = item.path, added = added, removed = removed,
+      created = (item.before_text or "") == "", deleted = item.deleted == true }
+  end
+  for _, item in ipairs(refused or {}) do
+    out[#out + 1] = { path = item.path, refused = tostring(item.why or "unreadable") }
+  end
+  return out
+end
+
 return M

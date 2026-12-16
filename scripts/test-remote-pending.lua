@@ -68,8 +68,10 @@ local function lines_of(path)
   return n
 end
 
-local function peer_bash(command, budget_ms)
-  return wa_peer_dispatch("bash", { command = command, budget_ms = budget_ms },
+-- The caller's wait, in milliseconds as the rows below were written: the peer holds the call that long at most
+-- (never longer than the transport's own hold) and then answers the local handle (mission peer-is-local P1).
+local function peer_bash(command, wait_ms)
+  return wa_peer_dispatch("bash", { command = command, wait_s = math.max(0, math.floor(wait_ms / 1000)) },
     peer_caller, "master")
 end
 
@@ -111,7 +113,7 @@ check(type(adopted) == "table", "the peer answered something")
 check(adopted.state == "pending", "a command past its budget answers a handle, not a kill: "
   .. json.encode(adopted):sub(1, 200))
 check(type(adopted.op) == "string" and adopted.op ~= "", "the handle is the peer operation id")
-check(adopted.node ~= nil and adopted.node ~= "", "the handle names the node the work is on")
+-- The node is the CALLER's word about where the handle lives (section 4: the remote executor names it).
 local settled = peer_await(adopted.op)
 check(settled.settled == true, "the adopted command settles on the peer: " .. json.encode(settled):sub(1, 200))
 check(tonumber(settled.code) == 0 or settled.ok == true, "and it succeeded")
@@ -137,7 +139,7 @@ check(after.settled == true, "and it is settled afterwards")
 local function relay(name, params, raw)
   if name ~= "remote" then return tools.dispatch(memory, name, params, "master", caller_ctx) end
   if params.capability == "bash" then
-    return wa_peer_dispatch("bash", { command = params.command, budget_ms = 1000 },
+    return wa_peer_dispatch("bash", { command = params.command, wait_s = 1 },
       peer_caller, "master")
   end
   if params.capability == "operation" then
@@ -164,10 +166,9 @@ local first = pending.invoke(relay, { scope = scope }, "remote",
 check(type(first) == "table" and first.state == "pending",
   "a remote call past its wait answers a pending handle: " .. json.encode(first or {}):sub(1, 220))
 check(type(first.op) == "string" and first.op ~= "", "with the peer's operation id")
--- The handle names the machine the work is on. In this process the peer half runs on THIS node, so the
--- name is this node's own - what matters is that it is named and that it is the peer's answer, not a
--- label the caller invented.
-local this_node = dofile("lua/core/nodes.lua").node_name()
+-- The handle names the machine the work is on: the node the call was ROUTED to. Since mission peer-is-local
+-- P1 the peer answers the local handle and adds nothing; `node` is the transport's one word on an answer.
+local this_node = "rp-scratch-peer"
 check(first.node == this_node, "and the node it lives on: " .. tostring(first.node)
   .. " (this node is " .. tostring(this_node) .. ")")
 local resumed = pending.wait(relay, { scope = scope }, first.op, { wait_s = 30 })
@@ -185,7 +186,14 @@ check(type(resumed.stdout) == "string" and resumed.stdout:find("rp-resumed", 1, 
 -- the sentence alone.
 local stop_pids = data .. "/peer-stop-pid.txt"
 local real_cancel = host.run_cancelled
-host.run_cancelled = function() return json.encode({ cancelled = true }) end
+-- The stop lands once the command RUNS (it has written its pid), never before it: since peer-is-local P1 a peer bash
+-- is the local handle path, and a stop that is already set when the wait begins can beat the shell's first line under
+-- load (the proof of 15bf3da07 was red twice here: no pid file). What this case proves is that a stop on the caller
+-- ends the peer's process group - so the group must exist first. Bounded: the pid appears within the first slices.
+host.run_cancelled = function()
+  local written = tostring(host.read_file(stop_pids) or ""):match("%d+") ~= nil
+  return json.encode({ cancelled = written })
+end
 local stop_command = "echo $$ > '" .. stop_pids .. "'; sleep 300"
 local stop_raw = json.encode({ node = "rp-scratch-peer", capability = "bash", command = stop_command })
 local stopped_call = pending.invoke(relay, { scope = scope }, "remote",
@@ -348,209 +356,9 @@ local bogus = pending.cancel(relay, { scope = scope }, stale_op)
 check(bogus.cancelled == false or bogus.error == "unknown_op",
   "an unknown id is never reported as cancelled: " .. json.encode(bogus):sub(1, 160))
 
--- 10. Review r1 MUST 2: one peer may not hold this node's whole slot share with adopted work. Everything a
--- peer asks for lands in ONE peer session whose share is PER_SESSION_MAX = 6 of 8; before the bound, six
--- long adopted commands blocked the peer's own short calls. The bound is small and the refusal is named.
-check(drain_peer(), "the peer session is empty before the limit is measured")
-local held = {}
-for index = 1, 2 do
-  local one = peer_bash(index == 1 and ": 'Authorization: Bearer TOKEN-PEER-7788'; sleep 30" or "sleep 30", 800)
-  check(one.state == "pending", "adopted op " .. index .. " is running")
-  held[#held + 1] = one
-end
--- Item 4-C (remote-waiting-costs-no-turns): a SHORT command is never refused by the limit, even with two long
--- ones open. The third LONG command ran for the hold, was STOPPED, and the refusal says so truthfully.
-local short = peer_bash("echo short-ok", 9000)
-check(short.error == nil and short.state ~= "pending", "a short command is never refused by the limit: "
-  .. json.encode(short):sub(1, 160))
-check(type(short.stdout) == "string" and short.stdout:find("short-ok", 1, true) ~= nil, "and its own output answers it")
-local over = peer_bash("head -c 3000 /dev/zero | tr '\\0' x; echo; echo OVER-RAN; sleep 30", 800)
-check(over.error == "remote_adopted_limit", "the third long adopted command is refused by name: "
-  .. json.encode(over):sub(1, 200))
-check(over.open == 2 and over.limit == 2, "the refusal names what is open and the limit")
-check(over.effect == "unknown", "the refused command ran for the hold, so its effect is unknown, never none: "
-  .. tostring(over.effect))
-check(type(over.stdout) == "string" and over.stdout:find("OVER-RAN", 1, true) ~= nil,
-  "the output it printed before the stop is shown")
-check(type(over.fix) == "string" and over.fix:find("was STOPPED", 1, true) ~= nil, "the note says it was stopped")
-for _, one in ipairs(held) do
-  check(over.fix:find(one.op, 1, true) ~= nil, "the note names the running op " .. tostring(one.op))
-end
-check(over.fix:find("sleep 30", 1, true) ~= nil, "and the running command")
--- Item 1 (remote-waiting-costs-no-turns): the first line of an adopted command can carry a secret. The handle, the
--- refusal's running list and the peer's index file show the redactor's mark, never the token.
-local redact_mod = dofile("lua/core/redact.lua")
-local token_line = ": 'Authorization: Bearer TOKEN-PEER-7788'; sleep 30"
-local token_mark = redact_mod.text(token_line)
-check(token_mark ~= token_line and token_mark:find("TOKEN-PEER-7788", 1, true) == nil, "the redactor masks the bearer token")
-check(over.fix:find(token_mark, 1, true) ~= nil, "the refusal shows the mark")
-check(over.fix:find("TOKEN-PEER-7788", 1, true) == nil and over.fix:find("TOKEN-PEER-7788", 1, true) == nil,
-  "the refusal never shows the token")
-local token_index = dofile("lua/core/paths.lua").data() .. "/remote-adopted/peer_rp-scratch-peer.json"
-local token_raw = host.read_file(token_index) or ""
-check(token_raw:find(token_mark, 1, true) ~= nil and token_raw:find("TOKEN-PEER-7788", 1, true) == nil,
-  "the index file carries the mark, never the token")
-local mode_raw = tostring(host.exec("stat -c %a '" .. token_index .. "'", "", 10))
-check(mode_raw:find("600", 1, true) ~= nil, "the index file is mode 0600: " .. mode_raw:sub(1, 160))
--- Item 2: one refusal field, and its bytes with the full output (3000 bytes printed; the cut keeps the last 1200)
-check(over.note == nil, "the refusal carries one sentence field, fix, not note too")
-local over_json = json.encode(over)
-local over_view = dofile("lua/core/tool_output.lua").project("run", { ok = true, status = 200, items = {}, calls = {}, attempts = {}, value = over_json })
-print("limit refusal bytes with full output: " .. #over_json .. " json, " .. #over_view .. " model view; stdout kept " .. #tostring(over.stdout) .. " B; fix " .. #tostring(over.fix) .. " B")
-check(over.fix:find('wait("' .. held[1].op .. '")', 1, true) ~= nil
-  and over.fix:find('cancel("' .. held[1].op .. '")', 1, true) ~= nil,
-  "the note carries the exact wait and cancel calls")
-for _, one in ipairs(held) do
-  tools.dispatch(memory, "operation", { action = "cancel", id = one.op }, "master", peer_ctx)
-end
--- The CALLER's handle (not the peer's answer) names its command with the mark. Taken after the cancels above, so the
--- adoption limit has room for it.
-drain_peer()
-do
-  local tok_raw = json.encode({ node = "rp-scratch-peer", capability = "bash", command = token_line })
-  local tok_handle = pending.invoke(relay, { scope = scope }, "remote",
-    { node = "rp-scratch-peer", capability = "bash", command = token_line }, tok_raw, 0)
-  check(tok_handle.state == "pending" and tok_handle.command == token_mark,
-    "the caller's handle names its command with the mark, not the token: " .. json.encode(tok_handle):sub(1, 200))
-  check(not json.encode(tok_handle):find("TOKEN-PEER-7788", 1, true), "and the handle never carries the token")
-  pending.cancel(relay, { scope = scope }, tok_handle.op)
-end
--- The index written BEFORE this change has no command map: its refusal says "not recorded", never a guess.
-drain_peer()
-local held2 = {}
-for index = 1, 2 do
-  local one = peer_bash("sleep 30", 800)
-  check(one.state == "pending", "old-index check: adopted op " .. index .. " is running")
-  held2[#held2 + 1] = one
-end
-local old_index = dofile("lua/core/paths.lua").data() .. "/remote-adopted/peer_rp-scratch-peer.json"
-local old_raw = host.read_file(old_index)
-local old_decoded = old_raw and json.decode(old_raw) or { ops = {} }
-old_decoded.commands = nil
-check(host.write_file(old_index, json.encode(old_decoded)), "the index is rewritten in the old shape")
-local over2 = peer_bash("sleep 30", 800)
-check(over2.error == "remote_adopted_limit", "old-index check: the third command is refused")
-check(over2.fix:find("command not recorded", 1, true) ~= nil,
-  "an index without a command map says the command is not recorded: " .. tostring(over2.fix))
-for _, one in ipairs(held2) do
-  tools.dispatch(memory, "operation", { action = "cancel", id = one.op }, "master", peer_ctx)
-end
-
-
-
--- 11. Review r1 MUST 2, the second half: capacity for a caller that walked away.
---
--- Two mechanisms, and this measures both:
---
---   * the CEILING: an adopted command is started with a bounded timeout_seconds whatever its caller asked
---     for, and the handle reports that number. Measured here: with a 1 s ceiling the operation settles by
---     ITSELF (state failed, the supervisor's own deadline), so the slot comes back without anyone polling;
---   * the REAP: a supervisor that is overdue (asleep, wedged) can still leave work running past the
---     ceiling. The next adoption notices it and stops it by name. That case is not reproducible on demand,
---     so the recorded start time is aged in the index this node writes - the rule is measured against the
---     record it really uses, and the test says so rather than pretending an overdue supervisor happened.
--- Run a body with one environment variable answered by this test instead of the node (the pending module
--- reads its bounds the same way, so a rule can be held in seconds instead of minutes).
-local function with_env(name, value, body)
-  local real = host.getenv
-  host.getenv = function(key)
-    if key == name then return value end
-    return real(key)
-  end
-  local ok, problem = pcall(body)
-  host.getenv = real
-  assert(ok, problem)
-end
-
-local function drain_peer_at_least(from_index)
-  for _ = 1, 20 do
-    local page = tools.dispatch(memory, "operation", { action = "list" }, "master", peer_ctx) or {}
-    local open = 0
-    for _, row in ipairs(page.operations or {}) do
-      if type(row) == "table" and row.settled ~= true and tostring(row.state or "") ~= "cancelled" then
-        open = open + 1
-        tools.dispatch(memory, "operation", { action = "cancel", id = row.operation_id }, "master", peer_ctx)
-      end
-    end
-    if open == 0 then return true end
-    if host.sleep then host.sleep(300) end
-  end
-  return false
-end
-
--- The ceiling: a bound this node gives an adopted command, read from the environment so a test can hold
--- it in seconds. (A 1 s ceiling ends a command BEFORE it can ever be adopted - measured - so the bound
--- that is really exercised here is the production one; reaping is measured below.)
-with_env("WASM_AGENT_REMOTE_ADOPTED_SECONDS", "7", function()
-  with_env("WASM_AGENT_REMOTE_ADOPTED_GRACE_SECONDS", "2", function()
-    check(wa_adopted_ceiling_seconds() == 7 and wa_adopted_grace_seconds() == 2,
-      "the ceiling and grace are readable, so the rule can be held in seconds")
-  end)
-end)
-check(wa_adopted_ceiling_seconds() == 900 and wa_adopted_grace_seconds() == 60,
-  "and with no variable set the production bound is 900 s + 60 s grace")
-check(drain_peer_at_least(true), "the peer session is empty before the ceiling is measured")
-local ceiling_handle = peer_bash("sleep 5", 800)
-check(ceiling_handle.state == "pending", "a command is adopted under the real ceiling: "
-  .. json.encode(ceiling_handle):sub(1, 200))
-check(ceiling_handle.timeout_seconds == 900,
-  "and the handle reports the ceiling it was really given: " .. tostring(ceiling_handle.timeout_seconds))
-tools.dispatch(memory, "operation", { action = "cancel", id = ceiling_handle.op }, "master", peer_ctx)
--- The REAP, against the record it really uses.
---
--- The command has to be started under the REAL ceiling (900 s) - a command started under the 1 s ceiling
--- settles by itself and there is nothing to reap - and the ceiling is then lowered for the check, which is
--- exactly the position a node is in when its supervisor stops noticing: work admitted under an earlier,
--- longer bound. The recorded start time is aged for the same reason, instead of waiting the real bound.
-check(drain_peer_at_least(true), "the peer session is empty before the reap is measured")
-local stale = peer_bash("sleep 60", 800)
-check(stale.state == "pending", "a command is adopted for the reap")
-check(stale.timeout_seconds == 900, "under the real 900 s ceiling: " .. tostring(stale.timeout_seconds))
-with_env("WASM_AGENT_REMOTE_ADOPTED_SECONDS", "1", function()
-  with_env("WASM_AGENT_REMOTE_ADOPTED_GRACE_SECONDS", "1", function()
-    -- Age the start time this node recorded: 100 s old, far past the 1 s ceiling + 1 s grace this scope
-    -- now enforces. The rule reads its own record, so ageing that record is the overdue-supervisor case.
-    local paths_lib = dofile("lua/core/paths.lua")
-    local index_path = paths_lib.data() .. "/remote-adopted/peer_rp-scratch-peer.json"
-    local raw = host.read_file(index_path)
-    local decoded = raw and json.decode(raw) or { ops = {} }
-    decoded.ops = decoded.ops or {}
-    decoded.ops[stale.op] = (tonumber(host.now() or 0) or 0) - 100
-    check(host.write_file(index_path, json.encode(decoded)), "the recorded start time is aged for the test")
-    local next_one = peer_bash("echo after-reap", 800)
-    local reaped = type(next_one.reaped) == "table" and #next_one.reaped > 0
-    check(reaped, "the next adoption reaps the overdue command by name: "
-      .. json.encode(next_one):sub(1, 260))
-    local rows = tools.dispatch(memory, "operation", { action = "list" }, "master", peer_ctx) or {}
-    local still_running = false
-    for _, row in ipairs(rows.operations or {}) do
-      if tostring(row.operation_id or "") == stale.op and row.settled ~= true
-        and tostring(row.state or "") ~= "cancelled" then still_running = true end
-    end
-    check(not still_running, "the reaped command is no longer running")
-  end)
-end)
-
-
--- 12. VERIFICATION r2, MUST 1: a short call is never refused by the adopted limit.
---
--- The limit used to be consulted BEFORE the command started and counted every open operation in the peer
--- session, so two adopted long commands refused a plain short command. Now only a call that OUTLIVED the
--- hold is adopted, the limit counts adopted ops alone, and a short call creates no operation at all.
-check(drain_peer_at_least(true), "the peer session is clean before the short-call check")
-local long_a = peer_bash("sleep 60", 800)
-local long_b = peer_bash("sleep 60", 800)
-check(long_a.state == "pending" and long_b.state == "pending",
-  "two long commands are adopted: " .. json.encode({ long_a.state, long_b.state }))
-local short = peer_bash("echo still-short", 800)
-check(short.state ~= "pending", "a short command is NOT adopted while two are held: "
-  .. json.encode(short):sub(1, 240))
-check(short.error == nil, "and it is not refused by the adopted limit: " .. tostring(short.error))
-check(tostring(short.stdout or ""):find("still-short", 1, true) ~= nil,
-  "it answered its own output, which means it really ran")
-for _, one in ipairs({ long_a, long_b }) do
-  tools.dispatch(memory, "operation", { action = "cancel", id = one.op }, "master", peer_ctx)
-end
+-- 10-12 (the adoption LIMIT, the 900 s CEILING and the REAP of an outlived adopted command) were deleted with
+-- the adoption path they measured (mission peer-is-local P1): a peer bash is the local handle now, under the
+-- call's own timeout and the session's own operation share, exactly as a local script's bash.
 
 -- 13. VERIFICATION r2, MUST 2: the cancel observation is a handful of calls, not a spin.
 --
@@ -652,7 +460,7 @@ end
 -- caller-side executor must answer PENDING with the reason, so a later wait asks the peer again - the
 -- failure this pins is "the handle silently became a failed call because the network hiccuped". It is
 -- measured on the EXECUTOR's own poll, which is where the decision lives.
-check(drain_peer_at_least(true), "the peer session is clean before the failing-transport check")
+check(drain_peer(), "the peer session is clean before the failing-transport check")
 local held_for_failure = peer_bash("sleep 30", 800)
 check(held_for_failure.state == "pending", "a handle to watch across a failing transport")
 local failure_calls = { n = 0 }
