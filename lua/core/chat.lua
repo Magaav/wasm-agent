@@ -330,12 +330,19 @@ function M.run(argv)
   end
   pcall(function() dofile("lua/core/dev_mode.lua").enter(session.id, { role = "master", user_id = USER }) end)
 
-  -- A parked session runs no turn (22/11, docs/SELF-LOOP.md "Park"). The park is the operator's, so
-  -- nothing here lifts it: `--continue`, `--resume <id>` and `--session <id>` all open a thread the
-  -- reader is coming back to, and coming back is exactly what a park must survive - only `wa session
-  -- release <id>` re-arms one. The refusal is by name, before the thread is drawn and before any model
-  -- call, so a parked session answers this with one line and no message, no token and no new turn.
+  -- A parked session runs no turn (22/11, docs/SELF-LOOP.md "Park") - unless the reader names it. `--resume <id>`
+  -- and `--session <id>` are an explicit resume and LIFT the park, saying whose park it was (session-control A2,
+  -- Victor 16/12); `--continue` picks the newest thread without naming it, so a parked one is still refused by
+  -- name, before the thread is drawn and before any model call: one line, no message, no token, no new turn.
   local parked_hold = dofile("lua/core/selfloop.lua").hold(session.id)
+  if parked_hold and parked_hold.kind == "park" and session_id then
+    local lifted = dofile("lua/core/selfloop.lua").resume(session.id, USER, { lift_park = "cli:" .. tostring(USER) })
+    if type(lifted) == "table" and lifted.released_park then
+      print("released park by " .. (tostring(lifted.by or "") ~= "" and tostring(lifted.by) or "?")
+        .. " (" .. (tostring(lifted.reason or "") ~= "" and tostring(lifted.reason) or "no reason given") .. ")")
+      parked_hold = nil
+    end
+  end
   if parked_hold and parked_hold.kind == "park" then
     print("session " .. tostring(session.id) .. " is parked"
       .. (tostring(parked_hold.reason or "") ~= "" and (" (" .. tostring(parked_hold.reason) .. ")") or "")

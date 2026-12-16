@@ -80,6 +80,7 @@ M.ACTING = {
     "usage: wa session park <id> [--reason <text>] [--mission <name>]   hold a session's schedule",
     "       wa session release <id> | status [<id>]",
     "       wa session note <id> \"<text>\" [--by <entity>] [--label <word>]   leave a note for its next turn; starts none",
+    "       wa session handover <from> [<to>] [--reason <text>] [--force]   take over its notes, wakes and ops",
     "       wa session start <node> --prompt <text> [--cwd <dir>]   start a session on another node" } },
   { verb = "steer", lines = {
     "usage: wa steer <session> \"<note>\" [--status]   queue a note for a session whose run is in flight" } },

@@ -125,7 +125,10 @@ local SCHEMA = {
     owner TEXT NOT NULL DEFAULT '',
     reason TEXT NOT NULL DEFAULT '',
     paused_at REAL NOT NULL,
-    kind TEXT NOT NULL DEFAULT 'pause'
+    kind TEXT NOT NULL DEFAULT 'pause',
+    -- WHO PARKED IT (session-control A2, 16/12): the entity - a session id, cli:<user>@<node> - not the user
+    -- the row is owned by, so "released park by <entity>" names who stopped the session.
+    by_entity TEXT NOT NULL DEFAULT ''
   )]],
   -- ITS OWN FACT, NEVER session_presence (mission console-stream, 13/12): that row is one per session, rewritten by
   -- every run, deleted when a run ends, and the landing lane reads its heartbeat as the owner's liveness - a console
@@ -153,6 +156,7 @@ local SCHEMA = {
 -- upgraded ledger's column set equals a fresh ledger's for every table (scripts/test-ledger-upgrade.sh).
 local UPGRADE_COLUMNS = {
   { table = "self_wake_pauses", column = "kind", definition = "TEXT NOT NULL DEFAULT 'pause'" },
+  { table = "self_wake_pauses", column = "by_entity", definition = "TEXT NOT NULL DEFAULT ''" },
   { table = "self_wakes", column = "resume_chain", definition = "INTEGER NOT NULL DEFAULT 0" },
   { table = "self_wakes", column = "run_id", definition = "INTEGER" },
   { table = "self_wakes", column = "cancel_requested", definition = "REAL NOT NULL DEFAULT 0" },
@@ -1025,9 +1029,23 @@ function M.resume(session_id, owner, opts)
   local pending = query([[SELECT COUNT(*) AS n, MIN(CASE WHEN due_at IS NOT NULL AND due_at<=? THEN due_at END) AS overdue_at,
       SUM(CASE WHEN due_at IS NOT NULL AND due_at<=? THEN 1 ELSE 0 END) AS overdue
     FROM self_wakes WHERE session_id=? AND status='pending']], { now, now, session_id })[1] or {}
+  if held and tostring(held.kind or "pause") == "park" and opts and opts.lift_park then
+    -- A USER MESSAGE, OR ANOTHER SESSION'S EXPLICIT RESUME/HANDOVER, LIFTS A PARK (session-control A2, Victor
+    -- 16/12). Only a caller that names itself as one passes `lift_park` (agent.lua for a user turn, chat.lua for
+    -- `--resume <id>`, session_park for a handover): the session's own wakes, the node's tick and the re-arm
+    -- keeper never call this, so the 22/11 guarantee - nothing automatic unstops a park - stands.
+    local lifted = exec("DELETE FROM self_wake_pauses WHERE session_id=? AND kind='park'", { session_id })
+    if (tonumber(lifted.changes) or 0) == 1 then
+      return { ok = true, paused = false, resumed = true, released_park = true, since = tonumber(held.paused_at),
+        reason = tostring(held.reason or ""), by = tostring(held.by_entity or ""), lifted_by = tostring(opts.lift_park),
+        pending = tonumber(pending.n) or 0, overdue = tonumber(pending.overdue) or 0,
+        overdue_at = tonumber(pending.overdue_at) }
+    end
+    return { ok = true, paused = true, resumed = false, note = "the hold changed underneath this call" }
+  end
   if held and tostring(held.kind or "pause") == "park" then
-    -- The operator stopped this session on purpose (22/11): coming back to it is not the release. The
-    -- call is not refused - a resume that answers `held` is what every caller needs - but it lifts
+    -- The operator stopped this session on purpose (22/11): coming back to it without saying so is not the
+    -- release. The call is not refused - a resume that answers `held` is what every caller needs - but it lifts
     -- nothing, and it names the command that does.
     return { ok = true, paused = true, resumed = false, parked = true, since = tonumber(held.paused_at),
       reason = tostring(held.reason or ""), pending = tonumber(pending.n) or 0,
@@ -1069,7 +1087,7 @@ function M.hold(session_id)
   if type(row) ~= "table" then return nil end
   return { session_id = tostring(row.session_id or ""), kind = tostring(row.kind or "pause"),
     owner = tostring(row.owner or ""), reason = tostring(row.reason or ""),
-    since = tonumber(row.paused_at) }
+    by = tostring(row.by_entity or ""), since = tonumber(row.paused_at) }
 end
 
 -- How many of a session's wakes a hold is keeping, and how many of those are already due. The same
@@ -1091,17 +1109,18 @@ function M.park(session_id, owner, reason, opts)
   session_id = tostring(session_id or "")
   if session_id == "" then return { error = "selfloop_requires_session", effect = "none" } end
   local now = clock(opts)
-  local inserted = exec([[INSERT INTO self_wake_pauses(session_id, owner, reason, paused_at, kind)
-    VALUES(?,?,?,?,'park') ON CONFLICT(session_id) DO NOTHING]],
-    { session_id, tostring(owner or ""), slug(reason), now })
+  local by = tostring(type(opts) == "table" and opts.by or "")
+  local inserted = exec([[INSERT INTO self_wake_pauses(session_id, owner, reason, paused_at, kind, by_entity)
+    VALUES(?,?,?,?,'park',?) ON CONFLICT(session_id) DO NOTHING]],
+    { session_id, tostring(owner or ""), slug(reason), now, by })
   local wrote = (tonumber(inserted.changes) or 0) == 1
   local upgraded = false
   if not wrote then
     -- `paused_at` is deliberately NOT written here: the schedule stopped when it stopped, and a park
     -- that moved that moment would report a hold that started later than it did.
-    local changed = exec([[UPDATE self_wake_pauses SET kind='park', owner=?, reason=?
+    local changed = exec([[UPDATE self_wake_pauses SET kind='park', owner=?, reason=?, by_entity=?
       WHERE session_id=? AND kind<>'park']],
-      { tostring(owner or ""), slug(reason), session_id })
+      { tostring(owner or ""), slug(reason), by, session_id })
     upgraded = (tonumber(changed.changes) or 0) == 1
   end
   local held = M.hold(session_id)
@@ -1443,6 +1462,61 @@ function M.notes_compact(args, ctx)
   return { ok = true, archived = archived, kept_lines = keep, archived_lines = #lines - keep,
     before_bytes = #current, bytes = #text,
     note = "The previous document is kept; read it with notes_read {version}." }
+end
+
+-- ---- what another session reads, and what a handover moves (session-control A2, 16/12) ----------
+
+-- The notes as a fact: the text, when it was written, and whether it says it waits on the operator.
+function M.notes_fact(session_id)
+  M.setup()
+  local row = notes_row(tostring(session_id or ""))
+  local text = row and tostring(row.text or "") or ""
+  return { text = text, updated_at = row and tonumber(row.updated_at) or nil,
+    waiting_on_operator = M.waiting_on_operator(text) }
+end
+
+-- The pending wakes, soonest first, each as its id, its time and the head of its prompt.
+function M.pending_wakes(session_id, limit)
+  M.setup()
+  local rows = query([[SELECT id, reason, prompt, due_at, every_seconds, on_topics FROM self_wakes
+    WHERE session_id=? AND status='pending' ORDER BY COALESCE(due_at, 9e18), created_at LIMIT ?]],
+    { tostring(session_id or ""), tonumber(limit) or 20 })
+  local out = {}
+  for _, row in ipairs(rows) do
+    out[#out + 1] = { id = row.id, due_at = tonumber(row.due_at), reason = slice(row.reason, 80),
+      prompt = slice(row.prompt, 120), every_seconds = tonumber(row.every_seconds),
+      on = decode_topics(row.on_topics) }
+  end
+  return out
+end
+
+-- A handover's notes: `to` gets `first_line` and then `from`'s notes. `from`'s are archived (and left as they are);
+-- `to`'s own, when `force` replaces them, are archived first. Refused by name when `to` has notes and no force.
+function M.notes_handover(from, to, first_line, opts)
+  M.setup()
+  opts = opts or {}
+  from, to = tostring(from or ""), tostring(to or "")
+  local now = clock(opts)
+  local text, mine = M.notes_text(from), M.notes_text(to)
+  if trim(mine) ~= "" and not opts.force then
+    return { error = "handover_target_has_notes", effect = "none", bytes = #mine }
+  end
+  local archived_from = notes_archive(from, text, "handed over to " .. to, now)
+  local archived_to = notes_archive(to, mine, "replaced by a handover from " .. from, now)
+  local body = tostring(first_line or "") .. (text ~= "" and ("\n" .. text) or "")
+  local cut = #body > NOTES_LIMIT
+  if cut then body = body:sub(1, NOTES_LIMIT) end
+  notes_put(to, body, now)
+  return { ok = true, bytes = #text, cut = cut or nil, archived_from = archived_from, archived_to = archived_to }
+end
+
+-- A handover's wakes: every PENDING wake of `from` becomes `to`'s, keeping its id, time, cadence and prompt.
+-- A dispatching one is left where it is: its turn is running, and moving it would claim an effect.
+function M.move_wakes(from, to, owner, opts)
+  M.setup()
+  local changed = exec([[UPDATE self_wakes SET session_id=?, owner=?, updated_at=? WHERE session_id=? AND status='pending']],
+    { tostring(to or ""), tostring(owner or "master"), clock(opts), tostring(from or "") })
+  return tonumber(changed.changes) or 0
 end
 
 -- ---- events and probes -----------------------------------------------------------------
@@ -2538,7 +2612,13 @@ end
 function M.on_user_message(session_id, opts)
   session_id = tostring(session_id or "")
   local resumed
-  local resumed_ok, answer = pcall(M.resume, session_id, opts and opts.user_id, opts)
+  -- A user message lifts a park too (session-control A2): `opts.lift_park` names who came back. A caller that
+  -- runs an automated turn without a wake marker (a child's completion notice) passes `lift_park = false`.
+  opts = opts or {}
+  local resume_opts = {}
+  for key, value in pairs(opts) do resume_opts[key] = value end
+  if resume_opts.lift_park == nil then resume_opts.lift_park = "user:" .. tostring(opts.user_id or "master") end
+  local resumed_ok, answer = pcall(M.resume, session_id, opts.user_id, resume_opts)
   if resumed_ok then resumed = answer end
   local ok, result = pcall(M.publish, "session.message",
     { session_id = session_id, id = (opts and opts.message_id) or nil }, opts)

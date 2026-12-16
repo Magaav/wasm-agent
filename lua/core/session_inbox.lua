@@ -194,6 +194,15 @@ function M.note(session_id, text, opts)
     label = label, cut = cut, turn_started = false }
 end
 
+-- A handover moves the unread RESULTS of `from` to `to` (session-control A2): the session that took the work
+-- over is the one the settled op is news for. Notes stay: they were left for `from`.
+function M.move_results(from, to)
+  M.setup()
+  local changed = exec([[UPDATE OR IGNORE session_inbox SET session_id=? WHERE session_id=? AND read_at IS NULL AND kind=?]],
+    { tostring(to or ""), tostring(from or ""), M.KIND_RESULT })
+  return tonumber(changed.changes) or 0
+end
+
 function M.unread(session_id, opts)
   opts = opts or {}
   M.setup()

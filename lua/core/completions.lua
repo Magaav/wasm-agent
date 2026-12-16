@@ -529,6 +529,8 @@ function wa_completion_run(raw)
     deploy_line=loaded and verdicts.line(verdict) or 'cannot be computed (deploy_verdict_unavailable)'
   end
   local bot=dofile('lua/core/agent.lua').new(row.parent_session,function(event) host.stream(json.encode(event)) end,user.role,row.owner,'')
+  -- An automated notice, not the user coming back: it never lifts the parent's park (session-control A2).
+  bot.lift_park=false
   local prompt='[Child completion notice] Task '..row.target_id..' settled. Reported state: '..row.detail
     ..'. Evaluation packet, assembled from its receipt when it settled - state, session, model, duration, usage and cost, and the artifact facts of its own checkout. Measured values only: anything absent says so rather than reading as a clean zero: '..packet
     ..'. Deploy verdict (measured once at settlement against the shipped set, scripts/deploy-shipped.json): '..deploy_line
