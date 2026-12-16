@@ -265,6 +265,25 @@ wa_recorded_widen() {
   # this file asks both instead of parsing either.
   excluded=$(wa_fast_row_skips 2>/dev/null | cut -f1)
   candidates=$(wa_fast_row_candidates 2>/dev/null || true)
+  # A WIDE MODULE'S READERS RUN BESIDE THE TRAIN (Law 14, 15/12). lua/core/path_guard.lua is read by 539 rows,
+  # paths.lua by 500: an edit to one was the whole suite in every proof, though almost none of those rows is ABOUT
+  # it - they load it at start. A path more than WA_WIDE_READERS (default 120) rows read is a wide module: the proof
+  # runs the rows that name it (test-path-guard*.lua for path_guard.lua) and every check; the rest run in main-health
+  # on the landed commit, where a red is confirmed alone, bisected and reverted (scripts/factory-health.sh - it
+  # reverted e22c1d764 on 15/12). One `wide` line per such path says how many were left to health.
+  local wide_at="${WA_WIDE_READERS:-120}" wide_keys
+  wide_keys=$(printf '%s\n' "$hits" | awk -F'\t' -v at="$wide_at" '$3 != "" { n[$3]++ } END { for (k in n) if (n[k] > at) print k "\t" n[k] }')
+  if [ -n "$wide_keys" ]; then
+    local wk wn stem kept
+    while IFS="$(printf '\t')" read -r wk wn; do
+      [ -n "$wk" ] || continue
+      stem=$(basename -- "$wk"); stem=${stem%.*}; stem=$(printf '%s' "$stem" | tr '_' '-')
+      kept=$(printf '%s\n' "$hits" | awk -F'\t' -v k="$wk" -v s="test-$stem" '$3 == k { n = $1; sub(/.*\//, "", n); if (index(n, s) == 1) print }')
+      hits=$(printf '%s\n' "$hits" | awk -F'\t' -v k="$wk" '$3 != k')
+      [ -n "$kept" ] && hits=$(printf '%s\n%s\n' "$hits" "$kept")
+      printf 'wide\t%s\t%s row(s) read it: the ones named for it run here, the rest in main-health beside the train (Law 14)\n' "$wk" "$wn"
+    done <<< "$wide_keys"
+  fi
   while IFS="$(printf '\t')" read -r row how key; do
     [ -n "$row" ] || continue
     if [ -f "$selected" ] && grep -qxF -- "$row" "$selected"; then continue; fi

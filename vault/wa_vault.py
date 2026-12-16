@@ -625,6 +625,12 @@ def http_request(method, url, headers=None, body=None, timeout=30):
 
 
 MAX_BODY = 8 * 1024 * 1024
+# A MODEL REQUEST IS BIGGER THAN A MANIFEST (15/12): a long thread with seven pasted screenshots was ~8.5 MB as JSON
+# (images go as base64) and every turn was refused here at 8 MiB. Anthropic's own request limit is 32 MB, so the proxy
+# routes take up to that; everything else (login, admin, MCP) keeps MAX_BODY.
+MAX_PROXY_BODY = 32 * 1024 * 1024
+# How much of a refused body is read and thrown away so the client SEES the refusal (see read_body).
+DRAIN_LIMIT = 64 * 1024 * 1024
 
 
 class VaultError(Exception):
@@ -1174,12 +1180,25 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def drain(self, length):
+        left = min(length, DRAIN_LIMIT)
+        try:
+            self.connection.settimeout(2)
+            while left > 0:
+                chunk = self.rfile.read(min(left, 1 << 20))
+                if not chunk:
+                    break
+                left -= len(chunk)
+        except OSError:
+            pass
+
     def send_error_json(self, status, code, message):
         # The shape an OpenAI-compatible client already reads, so the node surfaces the sentence.
         self.send_json(status, {"error": {"code": code, "message": message, "type": "wa_vault"}})
 
-    def read_body(self):
+    def read_body(self, limit=None):
         # Bounded: the vault has 128 MiB and the agent can send it anything.
+        limit = MAX_BODY if limit is None else limit
         self.connection.settimeout(30)
         if self.headers.get("Transfer-Encoding"):
             self.close_connection = True
@@ -1192,9 +1211,15 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self.close_connection = True
             raise VaultError(400, "vault_bad_framing", "invalid Content-Length")
-        if length > MAX_BODY:
+        if length > limit:
             self.close_connection = True
-            raise VaultError(413, "vault_body_too_large", "request body over %d bytes" % MAX_BODY)
+            # READ IT, THEN REFUSE (15/12): closing with the body unread made the client's own write fail with
+            # "Broken pipe" before it could read this 413, and wa took that for a lost network and retried the same
+            # request every ~30 s, forever (session 3378fedb, 36 attempts). The body is read in chunks and thrown
+            # away - never kept, never forwarded - up to DRAIN_LIMIT, with a short wait per chunk, so the refusal
+            # is what the client reads.
+            self.drain(length)
+            raise VaultError(413, "vault_body_too_large", "request body of %d bytes is over the %d byte limit" % (length, limit))
         body = self.rfile.read(length) if length else b""
         if len(body) != length:
             self.close_connection = True
@@ -1329,7 +1354,7 @@ class ProxyHandler(Handler):
             return self.send_error_json(404, "vault_no_route", "wa-vault has no route for " + self.path.split("?")[0])
         url, provider = target
         try:
-            body = self.read_body()
+            body = self.read_body(MAX_PROXY_BODY)
         except VaultError as error:
             return self.send_error_json(error.status, error.code, error.message)
         headers = {name: value for name, value in self.headers.items() if name.lower() not in DROP_REQUEST}

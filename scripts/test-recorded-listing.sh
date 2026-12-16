@@ -37,5 +37,19 @@ grep -q 'rev-parse --path-format=absolute --git-common-dir' "$here/scripts/main-
 { printf '# generator scripts/records-from-ledger.mjs\n# run other\n# tree %s\n# schema 1: x\n' "0000000000000000000000000000000000000000"; } > "$common/wa-factory/records/rows.tsv"
 [ "$(wa_recorded_file)" = records/rows.tsv ]; ok $? "a factory record not in HEAD's history is never read: the committed one is"
 WA_RECORDED_ROWS=/elsewhere/rows.tsv; [ "$(wa_recorded_file)" = /elsewhere/rows.tsv ]; ok $? "WA_RECORDED_ROWS still names a record outright"; unset WA_RECORDED_ROWS
+# 3. A WIDE MODULE (Law 14, 15/12): a path more rows read than WA_WIDE_READERS selects only the rows named for it;
+# the others are left to main-health, and one `wide` line says how many.
+unset WA_RECORDED_ROWS; rm -f "$common/wa-factory/records/rows.tsv"
+{ printf '# generator scripts/records-from-ledger.mjs\n# run wide\n# tree %s\n# schema 1: x\n' "$(git rev-parse HEAD)"
+  for r in test-boot-a test-boot-b test-boot-c test-lone-reader; do printf 'scripts/%s.lua\tdd\tlone.txt\t\n' "$r"; done; } > "$common/wa-factory/records/rows.tsv"
+mkdir -p scripts; for r in test-boot-a test-boot-b test-boot-c test-lone-reader; do echo 'return true' > "scripts/$r.lua"; done
+sel=$(mktemp); : > "$sel"
+w=$(WA_WIDE_READERS=3 wa_recorded_widen "$sel" lone.txt 2>/dev/null)
+printf '%s\n' "$w" | grep -q '^wide	lone.txt	4 row(s) read it'; ok $? "a path 4 rows read, over a bound of 3, is a wide module (got: $(printf '%s' "$w" | head -2 | tr '\n' ' '))"
+printf '%s\n' "$w" | grep -q '^add	scripts/test-boot-'; [ $? = 1 ]; ok $? "a wide module's readers not named for it are not added"
+printf '%s\n' "$w" | grep -q '^add	scripts/test-lone-reader.lua'; ok $? "the row named for it (test-lone-*) is added"
+w=$(WA_WIDE_READERS=10 wa_recorded_widen "$sel" lone.txt 2>/dev/null)
+[ "$(printf '%s\n' "$w" | grep -c '^add')" = 4 ]; ok $? "under the bound every reader is added, as before"
+rm -f "$sel"
 [ "$fail" = 0 ] && echo "recorded-listing ok ($n checks)" || echo "recorded-listing: $fail of $n failed"
 exit $(( fail > 0 ))

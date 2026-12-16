@@ -3102,6 +3102,7 @@
         "tui-chrome-pty",
         "undo-pty",
         "undo-remote-pty",
+        "vault-proxy",
         "wheel-lines-pty"
       ]
     },
@@ -4152,7 +4153,8 @@
       "id": "row-bash-ended",
       "kind": "test",
       "paths": [
-        "scripts/test-bash-ended.lua"
+        "scripts/test-bash-ended.lua",
+        "scripts/test-bash-fails-loudly.lua"
       ],
       "checks": [
         "scripts/test-bash-ended.lua"
@@ -12524,7 +12526,8 @@
       "id": "lua-core-bash-result",
       "kind": "lua",
       "paths": [
-        "lua/core/bash_result.lua"
+        "lua/core/bash_result.lua",
+        "lua/core/bash_fails.lua"
       ],
       "checks": [
         "anthropic-api-key",
@@ -28263,7 +28266,8 @@
       "id": "pipeline-lib-lane-guard",
       "kind": "shell",
       "paths": [
-        "scripts/lib/lane-guard.mjs"
+        "scripts/lib/lane-guard.mjs",
+        "scripts/test-lane-guard-session.mjs"
       ],
       "checks": [
         "cli-help",
@@ -59297,6 +59301,7 @@
         "scratch-home",
         "ship-check",
         "status-watcher-line",
+        "vault-proxy",
         "wave-ship-mutation",
         "whatsapp-go-retired"
       ],
@@ -63119,32 +63124,7 @@
       "paths": [
         "scripts/lib/second-opinion.sh"
       ],
-      "checks": [
-        "cli-help",
-        "cli-leaves-no-supervisor",
-        "deploy-finds-release",
-        "fast-binary",
-        "fast-pin",
-        "fast-result",
-        "fast-rows",
-        "features-registry",
-        "instructions",
-        "lua-tree-manifest",
-        "prompt-docs",
-        "prove-environment",
-        "publish-artifacts",
-        "release-sign",
-        "required-rows",
-        "rollback-kept-tree",
-        "rollback-tree",
-        "scratch-home",
-        "second-opinion",
-        "ship-check",
-        "status-watcher-line",
-        "wave-ship-mutation",
-        "whatsapp-go-retired"
-      ],
-      "note": "the ship-check second opinion library (was kind \"pipeline\", which check-module-map does not know): one factory-shell file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
+      "checks": []
     },
     {
       "id": "pipeline-test-second-opinion",
@@ -63804,6 +63784,63 @@
       "note": "a Lua row: changing it re-runs only itself"
     },
     {
+      "id": "row-trap-guards",
+      "kind": "test",
+      "paths": [
+        "scripts/test-trap-guards.mjs"
+      ],
+      "checks": [
+        "trap-guards"
+      ],
+      "note": "the trap lint (check scripts named test-*, --git-common-dir absolute): a core check, so every proof runs it; changing it re-runs it"
+    },
+    {
+      "id": "row-onebuild-says",
+      "kind": "test",
+      "paths": [
+        "scripts/test-onebuild-says.sh"
+      ],
+      "checks": [
+        "onebuild-says"
+      ],
+      "note": "the build lock names a busy lock before its wait, and an ungranted child is told the grant and the hand-off"
+    },
+    {
+      "id": "row-factory-one-verdict",
+      "kind": "test",
+      "paths": [
+        "scripts/test-factory-one-verdict.lua"
+      ],
+      "checks": [
+        "scripts/test-factory-one-verdict.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
+    },
+    {
+      "id": "row-health-record-final-sh",
+      "kind": "test",
+      "paths": [
+        "scripts/test-health-record-final.sh"
+      ],
+      "checks": [
+        "health-record-final"
+      ],
+      "note": "run by the fast.sh check health-record-final"
+    },
+    {
+      "id": "shell-lib-module-map-merge",
+      "kind": "shell",
+      "paths": [
+        "scripts/lib/module-map-merge.mjs",
+        "scripts/lib/merge-drivers.mjs",
+        "scripts/test-module-map-merge.sh"
+      ],
+      "checks": [
+        "module-map-merge"
+      ],
+      "note": "the module-map merge driver the landing merges use, and its fixture test"
+    },
+    {
       "id": "pipeline-fleet-lane",
       "kind": "shell",
       "paths": [
@@ -63820,82 +63857,6 @@
       "checks": [
         "orphan-tests"
       ]
-    },
-    {
-      "id": "row-factory-one-verdict",
-      "kind": "test",
-      "paths": [
-        "scripts/test-factory-one-verdict.lua"
-      ],
-      "checks": [
-        "scripts/test-factory-one-verdict.lua"
-      ],
-      "note": "a Lua row: changing it re-runs only itself"
-    },
-    {
-      "id": "shell-test-health-record-final",
-      "kind": "shell",
-      "paths": [
-        "scripts/test-health-record-final.sh"
-      ],
-      "checks": [
-        "cli-help",
-        "cli-leaves-no-supervisor",
-        "deploy-finds-release",
-        "fast-binary",
-        "fast-pin",
-        "fast-result",
-        "fast-rows",
-        "features-registry",
-        "health-record-final",
-        "instructions",
-        "lua-tree-manifest",
-        "prompt-docs",
-        "prove-environment",
-        "publish-artifacts",
-        "release-sign",
-        "required-rows",
-        "rollback-kept-tree",
-        "rollback-tree",
-        "scratch-home",
-        "ship-check",
-        "status-watcher-line",
-        "wave-ship-mutation",
-        "whatsapp-go-retired"
-      ],
-      "note": "one factory-shell file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
-    },
-    {
-      "id": "shell-test-lane-guard-session",
-      "kind": "shell",
-      "paths": [
-        "scripts/test-lane-guard-session.mjs"
-      ],
-      "checks": [
-        "cli-help",
-        "cli-leaves-no-supervisor",
-        "deploy-finds-release",
-        "fast-binary",
-        "fast-pin",
-        "fast-result",
-        "fast-rows",
-        "features-registry",
-        "instructions",
-        "lua-tree-manifest",
-        "prompt-docs",
-        "prove-environment",
-        "publish-artifacts",
-        "release-sign",
-        "required-rows",
-        "rollback-kept-tree",
-        "rollback-tree",
-        "scratch-home",
-        "ship-check",
-        "status-watcher-line",
-        "wave-ship-mutation",
-        "whatsapp-go-retired"
-      ],
-      "note": "one factory-shell file: checks = its ledger readers, the checks the path rules choose for it (scripts/lib/fast-rows.sh), and the whole-tree readers no record can fit; Lua rows come from the record and the rules after the engine"
     }
   ]
 }

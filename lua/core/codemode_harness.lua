@@ -158,12 +158,14 @@ function mcpVerbs(fn,raw){
  fn.remove=verb('remove',function(value){ var id=idOf(value); return (async function(){ var listed=await raw({ action:'list', id:id }); if(listed&&listed.server&&listed.server.enabled&&listed.server.created_by==='model'){ await revised({ action:'disable', id:id }); } return await revised({ action:'remove', id:id }); })(); });
  return fn;
 }
+/* A command that RAN and failed is rejected with its answer as the message text (lua/core/bash_fails.lua, error bash_exit); the caught error also carries code, stdout, stderr and command as fields. */
+function commandFields(promise){ if(!promise||typeof promise.then!=='function'){ return promise; } return thenFn.call(promise,undefined,function(error){ var text=error&&typeof error.message==='string'?error.message:''; if(text.charAt(0)==='{'&&text.indexOf('"bash_exit"')>0){ try{ var said=JSON.parse(text); if(said&&said.error==='bash_exit'){ ['code','stdout','stderr','command','node'].forEach(function(key){ if(said[key]!==undefined){ error[key]=said[key]; } }); } }catch(_){ } } throw error; }); }
 function makeTool(name,raw){
  var fn=function(args,options){
   var label=callLabel('tools',name,args);
   var reuse=options&&options.reuse;
   if(reuse!==undefined&&reuse!==null&&reuse!==false){ return track(label,withReuse(label,raw,args,reuse,name)); }
-  return track(label,raw(args));
+  return track(label,commandFields(raw(args)));
  };
  return name==='mcp'?mcpVerbs(fn,raw):fn;
 }

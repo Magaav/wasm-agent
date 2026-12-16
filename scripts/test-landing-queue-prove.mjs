@@ -198,7 +198,11 @@ async function proveLane() {
     const src = fs.readFileSync(path.join(path.dirname(CLI), 'landing-queue.mjs'), 'utf8');
     const merges = src.split('\n').filter(l => /'merge', '(--no-ff|-q)'/.test(l));
     check('every merge landing-queue makes passes -c rerere.enabled=false',
-      merges.length >= 6 && merges.every(l => l.includes("'rerere.enabled=false', 'merge'")), merges.filter(l => !l.includes('rerere.enabled=false')).join('\n'));
+      merges.length >= 6 && merges.every(l => l.includes("'rerere.enabled=false', ...MERGE_DRIVERS, 'merge'")), merges.filter(l => !l.includes('rerere.enabled=false')).join('\n'));
+    // ...and every one merges the module map by id (scripts/lib/module-map-merge.mjs): a text merge of that file is
+    // what refused #612 after a full proof.
+    check('every merge landing-queue makes turns on the module-map merge driver',
+      merges.every(l => l.includes('...MERGE_DRIVERS')), merges.filter(l => !l.includes('MERGE_DRIVERS')).join('\n'));
   }
 
   // (4) A COMMIT AFTER THE PROOF VOIDS IT. The branch tip is another tree, so the proof does not cover what would be

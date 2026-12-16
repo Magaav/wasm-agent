@@ -284,7 +284,7 @@ export function admit({home = os.homedir(), request, proofs, tip, now = Date.now
   const who = authority({home, owner, now});
   if (!who.ok) return {ok: false, ...(who.wait ? {wait: true} : {}), cause: who.cause, why: who.why};
   const basis = who.basis;
-  if (tip && tip !== request.sha) return {ok: false, cause: 'stale_sha', why: `the branch moved: its tip is ${tip.slice(0, 12)}, the request read ${request.sha.slice(0, 12)}`};
+  if (tip && tip !== request.sha) return {ok: false, cause: 'stale_sha', why: `the branch moved: its tip is ${tip.slice(0, 12)}, the request read ${request.sha.slice(0, 12)}; land the new tip with \`wa factory land <branch>\` (it proves only what moved)`};
   const proof = greenProof(proofs, request.sha);
   if (!proof) return {ok: false, cause: 'policy_refused', why: `no green proof of ${request.sha.slice(0, 12)} (landing-queue prove it first)`};
   return {ok: true, cause: null, why: null, proof, lease: who.lease, basis, owner};
@@ -361,6 +361,12 @@ export function rejectionStopsTheLane(payload = {}) {
   // never saw it. The request is closed for its owner (who is told), and the lane serves the next one.
   if (['own_rows_red', 'rows_red'].includes(String(payload.cause || ''))) {
     return {stop: false, lane_bug: null, why: 'the branch\'s own rows were red before any push: main is untouched; its owner fixes it and asks again'};
+  }
+  // THE DEPLOY GATE IS BEFORE THE PUSH (15/12, #230): it judges the pinned candidate - lockfiles, components, the
+  // two compiled-input classifiers - and a refusal there merged nothing onto main. #230's classifiers disagreed
+  // about a new crate; that is the branch's to fix, and the lane stopped for it with three requests waiting.
+  if (/deploy gate REFUSED/.test(text)) {
+    return {stop: false, lane_bug: null, why: 'the deploy gate refused the candidate before any push: main is untouched; its owner fixes it and asks again'};
   }
   return {stop: true, lane_bug: null, why: null};
 }

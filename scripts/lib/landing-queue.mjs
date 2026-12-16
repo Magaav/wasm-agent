@@ -30,6 +30,7 @@
 // and it is outside the working tree so it can never dirty main), holding `queue.sqlite`, the
 // `leases/` locks and nothing that needs a process to be alive. A node replacement restarts the
 // queue from the same rows; there is no watcher, scheduler or recurring wake anywhere in this file.
+import {MERGE_DRIVERS} from './merge-drivers.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -87,18 +88,40 @@ export function testRelevant(file) {
   return true;
 }
 
-// The compiled-inputs rule, verbatim from scripts/lib/node-binaries.sh (wa_compiled_input), which is
-// the one definition the node-binary publisher and the deploy share. Kept as a second
-// implementation ON PURPOSE and pinned by a parity test (scripts/test-landing-queue.mjs compares
-// this function with the shell one over real paths), because the shell function is the authority and
-// a silent divergence here would change which landings publish a binary.
-export function compiledInput(file) {
-  if (/^(lua|docs|tests|ui|modules|skills|jobs|benchmarks|review|reviews|review-evidence|fixtures|vault|scripts|releases|factory|measure|records)\//.test(file)) {
-    return /^scripts\/(codemode|build-|provision-codemode)/.test(file);
+// The compiled-inputs rule is NOT written here. Its one owner is WA_COMPILED_INPUT_RULES in
+// scripts/lib/node-binaries.sh (the string wa_compiled_input interprets for the deploy, the release digest
+// and the node-binary publisher), and this module reads that string out of the node-binaries.sh beside it
+// (law 17: one owner). Until 14/12 this was a hand copy "pinned by a parity test"; a change that edited
+// only the shell copy (rust/wa-engine/ is not a node input) was refused by the deploy gate as
+// "queue-only rust/wa-engine/...". Reading the rules removes the second copy instead of guarding it.
+// A missing or unreadable rule string is a refusal, never a fallback to a guess.
+const NODE_BINARIES_LIB = new URL('./node-binaries.sh', import.meta.url);
+let compiledRules = null;
+export function compiledInputRules(source) {
+  const text = source === undefined ? fs.readFileSync(NODE_BINARIES_LIB, 'utf8') : source;
+  const match = /^WA_COMPILED_INPUT_RULES='([^']*)'$/m.exec(text);
+  if (!match) {
+    throw new QueueError('compiled-inputs: scripts/lib/node-binaries.sh carries no WA_COMPILED_INPUT_RULES, so a compiled input cannot be classified', 76, 'compiled_rules_missing');
   }
-  if (file.includes('/')) return true;
-  if (/\.md$/.test(file)) return false;
-  return true;
+  const rules = [];
+  for (const line of match[1].split('\n')) {
+    if (!line) continue;
+    const rule = /^([+-]) (\S+)$/.exec(line);
+    if (!rule) throw new QueueError(`compiled-inputs: rule line ${JSON.stringify(line)} is not "<+|-> <glob>"`, 76, 'compiled_rules_malformed');
+    if (/[?[\]\\]/.test(rule[2])) {
+      throw new QueueError(`compiled-inputs: glob ${JSON.stringify(rule[2])} uses a metacharacter other than "*"`, 76, 'compiled_rules_malformed');
+    }
+    const pattern = rule[2].split('*').map(part => part.replace(/[.+^${}()|]/g, '\\$&')).join('.*');
+    rules.push({compiled: rule[1] === '+', glob: rule[2], regex: new RegExp(`^${pattern}$`, 's')});
+  }
+  if (rules.length === 0) throw new QueueError('compiled-inputs: WA_COMPILED_INPUT_RULES is empty', 76, 'compiled_rules_missing');
+  return rules;
+}
+export function compiledInput(file) {
+  if (!file) return false;
+  if (!compiledRules) compiledRules = compiledInputRules();
+  for (const rule of compiledRules) if (rule.regex.test(file)) return rule.compiled;
+  return false;
 }
 
 // One list of path classes, so `status`, the log line and the JSON all say the same thing.
@@ -117,7 +140,8 @@ export function pathClass(file) {
 // The digest's own identity, hashed as the first line: a change to the classifier above MUST
 // invalidate every digest already recorded in the queue rather than silently re-match (the same rule
 // as WA_COMPILED_INPUTS_SCHEMA in scripts/lib/node-binaries.sh).
-export const INPUTS_SCHEMA = 'wasm-agent-retest-inputs/2';
+// /3 (14/12): the compiled half follows WA_COMPILED_INPUTS_SCHEMA /4 (rust/wa-engine/ is not a node input).
+export const INPUTS_SCHEMA = 'wasm-agent-retest-inputs/3';
 
 // ---- git ---------------------------------------------------------------------------------------
 export function git(repo, args, options = {}) {
@@ -150,7 +174,7 @@ export function mainWorktree(repo) {
   throw new QueueError(`no worktree recorded for ${repo}`, 76, 'no_worktree');
 }
 export function gitCommonDir(repo) {
-  return path.resolve(repo, gitOk(repo, ['rev-parse', '--git-common-dir']).trim());
+  return path.resolve(repo, gitOk(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim());
 }
 export function resolveCommit(repo, ref) {
   const result = git(repo, ['rev-parse', '--verify', '-q', `${ref}^{commit}`]);
@@ -161,7 +185,7 @@ export function resolveCommit(repo, ref) {
 // checkout: `git merge-tree --write-tree` answers "which tree would the landing push". An empty
 // string means the merge conflicts, which is a named blocked input, never a retest question.
 export function candidateTree(repo, base, branch) {
-  const result = git(repo, ['merge-tree', '--write-tree', base, branch]);
+  const result = git(repo, [...MERGE_DRIVERS, 'merge-tree', '--write-tree', base, branch]);
   if (result.status === 0) return String(result.stdout).split('\n')[0].trim();
   if (result.status === 1) {
     return {conflict: true, detail: String(result.stdout || result.stderr || '').split('\n').slice(0, 6).join(' | ')};

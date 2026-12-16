@@ -257,6 +257,7 @@ if [ -f "$record" ]; then
       add)  printf '# recorded reader added: %s (its record %s)\n' "$one" "$why" >&2
             rows=$(printf '%s\n%s' "$rows" "$one") ;;
       skip) printf '# recorded reader NOT added: %s (%s)\n' "$one" "$why" >&2 ;;
+      wide) printf '# wide module %s: %s\n' "$one" "$why" >&2 ;;
     esac
   done <<< "$widen"
   # THE STALE INPUT SET (amends 3 and 4): a changed path no record line mentions - a new or renamed file cannot
