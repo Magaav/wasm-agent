@@ -48,10 +48,10 @@ else
 end
 
 -- And the record SAYS so, with the key to add: an operator reading a failing gh must not have to guess.
-local started = tools.dispatch(memory, "operation", { action = "start", command = "echo env-allow",
+local started = tools.supervise(memory, { action = "start", command = "echo env-allow",
   timeout_seconds = 30 }, "master", ctx) or {}
 if type(started.operation_id) == 'string' then
-  local state = tools.dispatch(memory, "operation", { action = "status", id = started.operation_id }, "master", ctx) or {}
+  local state = tools.supervise(memory, { action = "status", id = started.operation_id }, "master", ctx) or {}
   local names, named = state.env_withheld or {}, false
   for _, entry in ipairs(type(names) == 'table' and names or {}) do
     if tostring(entry) == "GH_TOKEN" then named = true end
@@ -64,7 +64,7 @@ if type(started.operation_id) == 'string' then
       "and says where to allow it: " .. tostring(state.env_withheld_note))
     ok(tostring(state.env_withheld_note or ""):find("GH_TOKEN", 1, true) ~= nil, "naming the variable itself")
   end
-  tools.dispatch(memory, "operation", { action = "cancel", id = started.operation_id }, "master", ctx)
+  tools.supervise(memory, { action = "cancel", id = started.operation_id }, "master", ctx)
 end
 
 print(string.format("tool env allow (%s): %d checks, %d failed", mode, checks, failed))

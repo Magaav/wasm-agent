@@ -181,14 +181,12 @@ check(has(timed_out.message,'within 60 s') and has(timed_out.fix,'wait_s:0'),
   'and the model gets the cap and the start call in message and fix')
 check(timed_out.deadline_seconds==60 and timed_out.attempts==3,'the numbers travel with the answer')
 check(timed_out.retryable==true,'it is still marked retryable: the action may not have run')
--- Round 3, item 5 (kept for the node's own slicing): codemode_pending slices a peer handle's wait by the
--- operation tool's REAL wait_ms maximum, read from the node's catalogue (not the model's list since
--- one-command-tool). The model-facing note and fix name neither (step 6), and no parameter that does not exist.
-local operation_schema
-for _,s in ipairs(tools.catalog('master'))do if s['function'].name=='operation' then operation_schema=s['function'] end end
-check(operation_schema and operation_schema.parameters.properties.wait_ms,'the operation tool really takes wait_ms')
-local wait_max=operation_schema.parameters.properties.wait_ms.maximum
-check(wait_max==nodes.OPERATION_AWAIT_MAX_MS,'the pinned maximum is the schema own ('..tostring(wait_max)..' ms)')
+-- Round 3, item 5 (the node's own slicing): codemode_pending asks a peer handle in slices of PEER_SLICE_MS, one
+-- signed round trip each, which must fit inside the hold a serving node keeps (mission peer-is-local P2: there is
+-- no `operation` schema to read the bound from any more). The model-facing note and fix name neither (step 6).
+local pending_lib=dofile('lua/core/codemode_pending.lua')
+check(pending_lib.PEER_SLICE_MS>0 and pending_lib.PEER_SLICE_MS<nodes.RELAY_PEER_BUDGET_MS,
+  'a peer slice fits the serving hold ('..tostring(pending_lib.PEER_SLICE_MS)..' < '..tostring(nodes.RELAY_PEER_BUDGET_MS)..' ms)')
 check(not has(timed_out.fix,'capability:"operation"') and not has(timed_out.fix,'wait_ms'),
   'the fix names no remote operation either')
 

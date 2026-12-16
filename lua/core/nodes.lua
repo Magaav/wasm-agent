@@ -1725,11 +1725,6 @@ function M.relay_backoff_ms(attempt, retry_after)
   return math.max(1, math.min(8000, jittered))
 end
 
--- The `operation` tool awaits with `wait_ms`, whose MAXIMUM is 10 s (lua/core/tools.lua, the "operation"
--- schema). codemode_pending slices a peer handle's wait by it; scripts/test-remote-call-shape.lua checks it
--- against the schema. The model-facing notes below no longer name it: since bash contract step 6 they name
--- the handle (bash wait_s:0, then wait/read/cancel), and the slicing is the node's own business.
-M.OPERATION_AWAIT_MAX_MS = 10000
 
 
 -- How long a node SERVING a peer call may hold it before it answers a handle instead of an outcome. The

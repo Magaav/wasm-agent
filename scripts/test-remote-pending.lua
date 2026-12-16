@@ -81,12 +81,12 @@ end
 -- property of the code under test.
 local function drain_peer()
   for _ = 1, 20 do
-    local page = tools.dispatch(memory, "operation", { action = "list" }, "master", peer_ctx) or {}
+    local page = tools.supervise(memory, { action = "list" }, "master", peer_ctx) or {}
     local open = 0
     for _, row in ipairs(page.operations or {}) do
       if type(row) == "table" and row.settled ~= true and tostring(row.state or "") ~= "cancelled" then
         open = open + 1
-        tools.dispatch(memory, "operation", { action = "cancel", id = row.operation_id }, "master", peer_ctx)
+        tools.supervise(memory, { action = "cancel", id = row.operation_id }, "master", peer_ctx)
       end
     end
     if open == 0 then return true end
@@ -99,7 +99,7 @@ end
 local function peer_await(id, steps)
   local last = nil
   for _ = 1, steps or 30 do
-    last = tools.dispatch(memory, "operation", { action = "await", id = id, wait_ms = 1000,
+    last = tools.supervise(memory, { action = "await", id = id, wait_ms = 1000,
       tool = "operation", output = true, max_bytes = 24576 }, "master", peer_ctx) or {}
     if last.settled == true or last.error ~= nil then break end
   end
@@ -129,7 +129,7 @@ check(tostring(quick.stdout or ""):find("rp-quick-done", 1, true) ~= nil,
 -- 3. cancel(op) stops it.
 local long = peer_bash("sleep 300", 1000)
 check(long.state == "pending", "a long command is adopted")
-local stopped = tools.dispatch(memory, "operation", { action = "cancel", id = long.op },
+local stopped = tools.supervise(memory, { action = "cancel", id = long.op },
   "master", peer_ctx) or {}
 check(stopped.cancelled ~= false, "cancel stops the adopted operation: " .. json.encode(stopped):sub(1, 160))
 local after = peer_await(long.op, 5)
@@ -153,7 +153,7 @@ local function relay(name, params, raw)
     for key, value in pairs(params) do
       if key ~= "node" and key ~= "capability" then args[key] = value end
     end
-    return tools.dispatch(memory, "operation", args, "master", peer_ctx)
+    return tools.supervise(memory, args, "master", peer_ctx)
   end
   return { error = "relay_stand_in_unsupported", capability = tostring(params.capability) }
 end
@@ -282,7 +282,7 @@ check(nodes_lib.RELAY_PEER_BUDGET_MS > 0
 local owned = peer_bash("sleep 4", 1000)
 check(owned.state == "pending", "a peer op is adopted for the ownership check")
 local function lists(session_ctx, ctx_user)
-  local page = tools.dispatch(memory, "operation", { action = "list" }, "master",
+  local page = tools.supervise(memory, { action = "list" }, "master",
     { session_id = session_ctx, user_id = ctx_user or "master" }) or {}
   for _, entry in ipairs(page.operations or {}) do
     if tostring(entry.operation_id or "") == owned.op then return true end
@@ -292,10 +292,10 @@ end
 check(lists("peer:rp-scratch-peer"), "the peer that asked sees its own adopted operation")
 check(not lists(sid), "a local session does not see it (nothing is visible by name)")
 check(not lists("peer:rp-other-peer"), "and neither does another peer")
-local stolen = tools.dispatch(memory, "operation", { action = "status", id = owned.op }, "master",
+local stolen = tools.supervise(memory, { action = "status", id = owned.op }, "master",
   { session_id = sid, user_id = "master" }) or {}
 check(stolen.error ~= nil, "and a local session cannot reach it by id: " .. tostring(stolen.error))
-local peer_cancelled = tools.dispatch(memory, "operation", { action = "cancel", id = owned.op },
+local peer_cancelled = tools.supervise(memory, { action = "cancel", id = owned.op },
   "master", peer_ctx) or {}
 check(peer_cancelled.cancelled ~= false, "the peer that owns it can stop it")
 
@@ -415,7 +415,7 @@ if hot and hot.op then
   local per_call = hot_spent / math.max(1, instant.n)
   check(per_call >= 100, "and the average time per call is well above a burst ("
     .. string.format("%.0f", per_call) .. " ms per call)")
-  tools.dispatch(memory, "operation", { action = "cancel", id = hot.op }, "master", peer_ctx)
+  tools.supervise(memory, { action = "cancel", id = hot.op }, "master", peer_ctx)
 end
 
 -- 14b. VERIFICATION r3, item 1: operation_supervisor_overdue STOPS the wait at once, by name.
@@ -444,7 +444,7 @@ if overdue_handle and overdue_handle.op then
     "and the handle stays pending, never failed: " .. json.encode(overdue_entry or {}):sub(1, 200))
   check(tostring(overdue_entry and overdue_entry.reason or ""):find("operation_supervisor_overdue", 1, true) ~= nil,
     "and it names the reason: " .. tostring(overdue_entry and overdue_entry.reason))
-  tools.dispatch(memory, "operation", { action = "cancel", id = overdue_handle.op }, "master", peer_ctx)
+  tools.supervise(memory, { action = "cancel", id = overdue_handle.op }, "master", peer_ctx)
 end
 
 -- 15. VERIFICATION r2, SHOULD: a FAILING TRANSPORT never marks the record final.
@@ -474,9 +474,9 @@ check(failure_calls.n >= 1 and failure_calls.n <= 40,
   "the failing calls are bounded by the same cap (" .. tostring(failure_calls.n) .. ")")
 -- The operation itself is untouched: the peer still has it running.
 -- A look, not a wait (wait_ms = 0): since 4e9d31da0 (28/11) a status of a running operation waits for it.
-local after_failure = tools.dispatch(memory, "operation", { action = "status", id = held_for_failure.op, wait_ms = 0 },
+local after_failure = tools.supervise(memory, { action = "status", id = held_for_failure.op, wait_ms = 0 },
   "master", peer_ctx) or {}
 check(after_failure.settled ~= true, "the operation itself was never cancelled by the transport failure")
-tools.dispatch(memory, "operation", { action = "cancel", id = held_for_failure.op }, "master", peer_ctx)
+tools.supervise(memory, { action = "cancel", id = held_for_failure.op }, "master", peer_ctx)
 
 print("remote pending ok (" .. tostring(checks) .. " checks)")

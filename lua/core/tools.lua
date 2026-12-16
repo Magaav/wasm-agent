@@ -1913,7 +1913,7 @@ end
 -- node it lives on and calls this function for an id of THIS node. It is the body the `operation` tool's arm had,
 -- unchanged in what it checks: whose operation it is (session isolation), the start's field, cwd and path walls (a
 -- start reaches here only from bash's own parallel arm), the status wait and the output budget.
-local function supervise(memory, args, role, ctx, cwd_provenance)
+local function supervise_record(memory, args, role, ctx, cwd_provenance)
   args = args or {}
   role = role or "guest"
   ctx = ctx or {}
@@ -2018,7 +2018,7 @@ local function supervise(memory, args, role, ctx, cwd_provenance)
       local asked_s = tonumber(args.wait_ms)
       if asked_s ~= nil then asked_s = asked_s / 1000 end
       local settled = pending.wait_for_settle(function(step)
-        return supervise(memory, step, role, ctx)
+        return supervise_record(memory, step, role, ctx)
       end, opid, asked_s)
       if type(settled) == "table" and settled.error == nil then answer = settled end
     end
@@ -2065,6 +2065,11 @@ local function supervise(memory, args, role, ctx, cwd_provenance)
     end
   end
   return answer
+end
+-- Every answer carries one status (lua/core/status.lua), as every answer the dispatcher returns does.
+local supervise_status = dofile("lua/core/status.lua")
+local function supervise(memory, args, role, ctx, cwd_provenance)
+  return supervise_status.stamp(supervise_record(memory, args, role, ctx, cwd_provenance))
 end
 M.supervise = supervise
 

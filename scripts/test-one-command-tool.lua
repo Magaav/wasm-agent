@@ -207,7 +207,7 @@ if part(5) then
   for _, item in ipairs(tools.catalog('master')) do catalogued[item['function'].name] = true end
   check(not listed.operation, '5: the model\'s tool list (tools.all) has no operation')
   check(catalogued.operation == true, '5: the node\'s catalogue keeps it')
-  local direct = tools.dispatch(memory, 'operation', { action = 'list' }, 'master', ctx)
+  local direct = tools.supervise(memory, { action = 'list' }, 'master', ctx)
   check(type(direct) == 'table' and direct.ok == true and direct.retiring == nil, '5: the node\'s own dispatch is untouched: ' .. json.encode(direct):sub(1, 200))
   local seen = value_of(run('const all = await searchTools("*", {limit:200}); const hit = await searchTools("operation");'
     .. ' const r = await tools.operation({action:"list"});'
