@@ -15,6 +15,13 @@
 -- commit leaves them unread, a kill after leaves them read and in the transcript). (b) An idle session with
 -- unread LOUD items gets ONE turn, scheduled by the node's tick after a GATHER_S window (M.idle). A QUIET item -
 -- a command that only reads, or only sleeps (Victor 15/12) - rides door (a) and never starts a turn by itself.
+--
+-- A NOTE (M.note, session-control A1 16/12) is the one item that does not point at an op: words another entity
+-- leaves for this session (a park's reason, an adoption, a factory verdict). It is ALWAYS quiet - it never starts
+-- a turn, never wakes an idle session (M.idle reads loud items only), and writes no transcript row until door (a)
+-- carries it, so the re-arm keeper (selfloop.rearm_stopped_loops reads messages and self_notes) never sees it.
+-- Its words are stored on the item (redacted, capped at NOTE_MAX_BYTES), because there is no op record to
+-- render them from.
 local json = dofile("lua/vendor/json.lua")
 local M = {}
 
@@ -49,6 +56,12 @@ local function now_of(opts) return tonumber(opts and opts.now) or tonumber(host.
 -- How long unread loud items gather before an idle session is given its one turn (ruling 3b).
 M.GATHER_S = 2
 M.KIND_RESULT = "result"
+M.KIND_NOTE = "note"
+M.NOTE_PREFIX = "note:"
+-- A note's stored words, after redaction: a note is a pointer to a reason, not a document.
+M.NOTE_MAX_BYTES = 2000
+M.NOTE_BY_MAX_BYTES = 200
+M.NOTE_LABEL_DEFAULT = "note"
 M.WAKE_PREFIX = "inbox:"
 
 -- The schema is kept on the interpreter, not in this module, because several modules dofile their own copy.
@@ -66,7 +79,17 @@ function M.setup()
     read_at REAL,
     read_by TEXT,
     carried_run TEXT,
+    body TEXT,
+    author TEXT,
+    label TEXT,
     UNIQUE(session_id, source))]], {})
+  -- MIGRATION, owner: this file; remove after 2027-01-31, once every node's table was created with the note
+  -- columns. A table made before notes existed gains them once; a column that is already there is left alone.
+  local have = {}
+  for _, column in ipairs(query("PRAGMA table_info(session_inbox)", {})) do have[tostring(column.name)] = true end
+  for _, name in ipairs({ "body", "author", "label" }) do
+    if not have[name] then exec("ALTER TABLE session_inbox ADD COLUMN " .. name .. " TEXT", {}) end
+  end
   exec("CREATE INDEX IF NOT EXISTS session_inbox_unread ON session_inbox(session_id, read_at)", {})
   exec("CREATE INDEX IF NOT EXISTS session_inbox_source ON session_inbox(source)", {})
   rawset(_G, READY, true)
@@ -132,6 +155,45 @@ function M.was_carried(source)
   return rows[1] ~= nil
 end
 
+-- Cut a text at `max` bytes without splitting a UTF-8 character.
+local function cap(text, max)
+  if #text <= max then return text, false end
+  local cut = max
+  while cut > 0 and (text:byte(cut + 1) or 0) >= 0x80 and (text:byte(cut + 1) or 0) < 0xC0 do cut = cut - 1 end
+  return text:sub(1, cut), true
+end
+
+-- A NOTE: words left for a session by another entity, carried by its next turn and starting none. `opts.by` is
+-- the entity (a session id, cli:<user>@<node>, node:<id>, factory, a subagent id); `opts.label` one word, the
+-- bracket the note is read under. Refused by name: an unknown session, no words, no author, a label that is not
+-- one word. Answers the item's id and that no turn was started.
+function M.note(session_id, text, opts)
+  opts = opts or {}
+  session_id = tostring(session_id or "")
+  if session_id == "" or not dep("memory").session(session_id) then
+    return { ok = false, reason = "no_such_session", session_id = session_id }
+  end
+  local redact = dep("redact")
+  local words = redact.text(tostring(text or "")):gsub("^%s+", ""):gsub("%s+$", "")
+  if words == "" then return { ok = false, reason = "note_text_required", session_id = session_id } end
+  local by = redact.text(tostring(opts.by or "")):gsub("%s+", " "):gsub("^ ", ""):gsub(" $", "")
+  if by == "" then return { ok = false, reason = "note_author_required", session_id = session_id } end
+  by = (cap(by, M.NOTE_BY_MAX_BYTES))
+  local label = tostring(opts.label or M.NOTE_LABEL_DEFAULT)
+  if not label:match("^[%w][%w_.-]*$") or #label > 32 then
+    return { ok = false, reason = "note_label_not_one_word", session_id = session_id, label = label }
+  end
+  local stored, cut = cap(words, M.NOTE_MAX_BYTES)
+  if cut then stored = stored .. " [note cut at " .. M.NOTE_MAX_BYTES .. " bytes]" end
+  M.setup()
+  local source = M.NOTE_PREFIX .. tostring(host.uuid())
+  exec([[INSERT INTO session_inbox(session_id, kind, source, scope, quiet, created_at, body, author, label)
+    VALUES (?,?,?,NULL,1,?,?,?,?)]], { session_id, M.KIND_NOTE, source, now_of(opts), stored, by, label })
+  local row = query("SELECT id FROM session_inbox WHERE session_id=? AND source=?", { session_id, source })[1]
+  return { ok = true, id = row and tonumber(row.id) or nil, source = source, session_id = session_id, by = by,
+    label = label, cut = cut, turn_started = false }
+end
+
 function M.unread(session_id, opts)
   opts = opts or {}
   M.setup()
@@ -140,13 +202,22 @@ function M.unread(session_id, opts)
     { tostring(session_id or "") })
 end
 
--- The R4 count beside the pending wakes: "1 result waiting".
+-- The R4 count beside the pending wakes: "1 result waiting", "1 note waiting". Answers every unread item, and
+-- the notes among them, so a reader can say each with its own noun.
 function M.waiting(session_id)
   local ok, rows = pcall(function()
     M.setup()
-    return query("SELECT COUNT(*) AS n FROM session_inbox WHERE session_id=? AND read_at IS NULL", { tostring(session_id or "") })
+    return query([[SELECT COUNT(*) AS n, SUM(CASE WHEN kind=? THEN 1 ELSE 0 END) AS notes FROM session_inbox
+      WHERE session_id=? AND read_at IS NULL]], { M.KIND_NOTE, tostring(session_id or "") })
   end)
-  return ok and tonumber(rows[1] and rows[1].n) or 0
+  if not ok then return 0, 0 end
+  return tonumber(rows[1] and rows[1].n) or 0, tonumber(rows[1] and rows[1].notes) or 0
+end
+
+-- How a note reads in the turn that carries it: `[<label>] <text> (by <by>, <local time>)`.
+function M.note_text(item)
+  return string.format("[%s] %s (by %s, %s)", tostring(item.label or M.NOTE_LABEL_DEFAULT), tostring(item.body or ""),
+    tostring(item.author or "?"), os.date("%Y-%m-%d %H:%M", math.floor(tonumber(item.created_at) or 0)))
 end
 
 -- The op's record, by its own scope when the item names one, else by the handle alone (a migrated item).
@@ -175,25 +246,35 @@ local function record_of(item)
   return nil, nil
 end
 
--- The words for the items, built from each op's record now (ruling 1): one header, then each answer through
--- bash_result's one view. Nil when nothing is left to say.
+-- The words for the items, in their order: a result is built from its op's record now (ruling 1), through
+-- bash_result's one view, under one header placed before the first result; a note is its own line (M.note_text).
+-- Nil when nothing is left to say.
 function M.text(items)
   if type(items) ~= "table" or #items == 0 then return nil end
-  local view, pending = dep("bash_result"), dep("codemode_pending")
-  local blocks = {}
+  local view, pending = nil, nil
+  local blocks, results, head_at = {}, 0, nil
   for _, item in ipairs(items) do
-    local record, scope = record_of(item)
-    if record then
-      local value = record.result and select(1, pending.retained(record.op, scope)) or nil
-      blocks[#blocks + 1] = view.wake_view(record, value)
+    if item.kind == M.KIND_NOTE then
+      blocks[#blocks + 1] = M.note_text(item)
     else
-      blocks[#blocks + 1] = string.format("%s: its record is gone; results.get(%s) may still answer it.",
-        tostring(item.source), tostring(item.source))
+      view, pending = view or dep("bash_result"), pending or dep("codemode_pending")
+      results = results + 1
+      head_at = head_at or (#blocks + 1)
+      local record, scope = record_of(item)
+      if record then
+        local value = record.result and select(1, pending.retained(record.op, scope)) or nil
+        blocks[#blocks + 1] = view.wake_view(record, value)
+      else
+        blocks[#blocks + 1] = string.format("%s: its record is gone; results.get(%s) may still answer it.",
+          tostring(item.source), tostring(item.source))
+      end
     end
   end
-  local head = #blocks == 1 and "[inbox] A call finished while no script was waiting for it:"
-    or string.format("[inbox] %d calls finished while no script was waiting for them:", #blocks)
-  return head .. "\n\n" .. table.concat(blocks, "\n\n")
+  if head_at then
+    table.insert(blocks, head_at, results == 1 and "[inbox] A call finished while no script was waiting for it:"
+      or string.format("[inbox] %d calls finished while no script was waiting for them:", results))
+  end
+  return table.concat(blocks, "\n\n")
 end
 
 -- DOOR (a), and the exactly-once half of door (b): carry every unread item of this session into its transcript

@@ -784,7 +784,8 @@ function M.summary(session_id, opts)
     -- the component's own shape: only a report gains the two fields.
     if type(seam_answer) == "table" and seam_answer.error == nil then
       seam_answer.fired = M.fired_count(session_id)
-      seam_answer.inbox = dep("session_inbox").waiting(session_id)
+      local unread, notes = dep("session_inbox").waiting(session_id)
+      seam_answer.inbox, seam_answer.notes = unread - notes, notes
       local held = M.paused(session_id)
       seam_answer.paused = held ~= nil
       seam_answer.paused_since = held and tonumber(held.paused_at) or nil
@@ -810,8 +811,10 @@ function M.summary(session_id, opts)
   }
   out.total = out.pending + out.dispatching
   out.fired = M.fired_count(session_id)
-  -- Unread results beside the pending wakes (R1 ruling 6): one read model, so the footer and /wakes agree.
-  out.inbox = dep("session_inbox").waiting(session_id)
+  -- Unread results beside the pending wakes (R1 ruling 6): one read model, so the footer and /wakes agree. A note
+  -- (session_inbox.note) is counted with its own noun: it is not a result.
+  local unread, notes = dep("session_inbox").waiting(session_id)
+  out.inbox, out.notes = unread - notes, notes
   if out.next_at then out.next_in_seconds = math.max(0, math.floor(out.next_at - now + 0.999)) end
   local held = M.paused(session_id)
   out.paused = held ~= nil
@@ -849,6 +852,8 @@ function M.count_text(summary, opts)
   if fired > 0 then parts[#parts + 1] = tostring(fired) .. " delivered" end
   local inbox = tonumber(summary.inbox) or 0
   if inbox > 0 then parts[#parts + 1] = tostring(inbox) .. (inbox == 1 and " result waiting" or " results waiting") end
+  local notes = tonumber(summary.notes) or 0
+  if notes > 0 then parts[#parts + 1] = tostring(notes) .. (notes == 1 and " note waiting" or " notes waiting") end
   return table.concat(parts, " \194\183 ")
 end
 
@@ -858,7 +863,7 @@ end
 -- paused, and the count is what it is holding. Every branch is `count_text`.
 function M.footer_text(session_id, opts)
   local ok, summary = pcall(M.summary, session_id, opts)
-  if not ok or not summary or ((summary.total or 0) == 0 and (summary.inbox or 0) == 0) then return "" end
+  if not ok or not summary or ((summary.total or 0) == 0 and (summary.inbox or 0) == 0 and (summary.notes or 0) == 0) then return "" end
   -- A park is not an interruption: it is the operator stopping the session, and the footer names it so
   -- a reader does not go looking for the interrupt that paused it.
   if summary.parked then return "\226\143\176 " .. M.count_text(summary, { state = "held (session parked)" }) end
