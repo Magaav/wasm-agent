@@ -64792,9 +64792,14 @@
       "id": "lua-core-openai-sub",
       "kind": "lua",
       "paths": [
-        "lua/core/openai_sub.lua"
+        "lua/core/openai_sub.lua",
+        "lua/core/openai_sub_auth.lua",
+        "lua/core/openai_sub_catalogue.lua",
+        "lua/core/openai_sub_fast_policy.lua",
+        "lua/core/subscription_wire.lua"
       ],
       "checks": [
+        "scripts/test-native-subscription.lua",
         "scripts/test-openai-sub.lua",
         "scripts/test-provider-management.lua",
         "scripts/test-model-route-servability.lua"
@@ -64804,9 +64809,11 @@
       "id": "row-openai-sub",
       "kind": "test",
       "paths": [
+        "scripts/test-native-subscription.lua",
         "scripts/test-openai-sub.lua"
       ],
       "checks": [
+        "scripts/test-native-subscription.lua",
         "scripts/test-openai-sub.lua"
       ]
     }

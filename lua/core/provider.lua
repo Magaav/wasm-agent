@@ -465,8 +465,7 @@ function M.serves(model, provider)
   model = trim(model or "")
   if model == "" then return nil end
   if provider.id == openai_sub.id then
-    for _, id in ipairs(provider.models) do if model == id then return true end end
-    return false
+    return openai_sub.catalogue().get(model) ~= nil
   end
   local protocols = catalogue_protocols(model)
   if #protocols == 0 then return nil end
@@ -994,7 +993,14 @@ function M.limits(provider_id)
     for _, item in ipairs(M.providers()) do if item.id == provider_id then provider = item end end
     if not provider then return {}, "unknown provider", nil, "failed" end
   end
-  if provider.id == openai_sub.id then return {}, "Codex CLI does not report quota here", nil, "unavailable" end
+  if provider.id == openai_sub.id then
+    if provider.api_key=="" then return {}, "sign in with /login", nil, "failed" end
+    local ok,limits=pcall(openai_sub.limits)
+    if not ok or type(limits)~="table" or not next(limits) then
+      return {}, "ChatGPT usage unavailable", nil, "failed"
+    end
+    return limits,nil,0,"ready"
+  end
   if provider.limits_from_replies then return dofile("lua/core/observed_limits.lua").read(provider.id) end
   local configured = provider.api_key ~= ""
   if not configured then return {}, "provider not configured", nil, "failed" end
@@ -1089,6 +1095,10 @@ end
 
 function M.budget(model)
   local window = windowlib.for_model(model)
+  if M.active().id==openai_sub.id then
+    local entry=openai_sub.catalogue().window(model)
+    if entry then window={context=entry.context_window,output=entry.max_output,source="openai-sub-catalogue"} end
+  end
   local budget = {
     context = window.context,
     source = window.source,
@@ -1173,7 +1183,7 @@ function M.capabilities(model)
   local provider_id = M.active().id
   if provider_id == openai_sub.id then
     return {reasoning=true,compat={supportsReasoningEffort=true},levels=openai_sub.levels(model),
-      default_level="low",source="codex-cli"}
+      default_level="low",source="openai-sub-catalogue"}
   end
   if provider_id == "anthropic" and M.ANTHROPIC_THINKING[model] then
     return {reasoning=true, compat={forceAdaptiveThinking=true, supportsMidConvoEffort=true},
@@ -2262,12 +2272,17 @@ function M.complete_with(model, messages, tools, stream, opts)
     context_tokens_estimate=opts.context_tokens or telemetry.estimate_messages(messages)+math.ceil(#json.encode(tools or {})/4),
     estimation="text bytes/4 + 1200 per image estimate; provider usage is authoritative",
     runtime=telemetry.runtime(),context=opts.context}
+  if codex then request_meta.transport=provider.transport end
   local span=telemetry.start(opts,opts.kind or "model_call",request_meta)
   -- Count the provider boundary, not a decision round or pre-request refusal.
   if opts.on_call_start then opts.on_call_start(opts.kind or "model_call",request_meta,M.budget(body.model).context) end
   local ok,result=pcall(function()
   if codex then
-    return openai_sub.complete(body.model, fields.reasoning_effort, messages, tools)
+    local native={}
+    for k,v in pairs(opts) do native[k]=v end
+    native.max_output=effective.output_limit
+    native.credential_generation=provider.credential_generation
+    return openai_sub.complete(body.model,messages,tools,stream,native,effective.reasoning or fields.reasoning_effort)
   end
   if stream and messages_api then
     return M.messages_stream(messages_api, provider, body.model, url, headers, serialized, opts, serving_request_binding)
@@ -2393,7 +2408,8 @@ end
 -- Whether the route in use takes a reply's `reasoning_items` back on later requests (the Messages route's
 -- signed thinking blocks). Other routes send the messages as they are, so the field is never put on them.
 function M.replays_items()
-  return M.active().transport == "anthropic-messages"
+  local transport=M.active().transport
+  return transport=="anthropic-messages" or transport=="native-codex-responses"
 end
 
 function M.reasoning_of(message)

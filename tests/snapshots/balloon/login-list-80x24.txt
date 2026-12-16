@@ -1,6 +1,6 @@
 Sign in to a provider
 
-Credentials stay with wa-vault or the Codex CLI.
+WA stores ChatGPT sign-in locally. Other keys stay in wa-vault.
 Enter opens a provider · Esc or ← closes
 
 ❯  1. OpenCode Go            ✔ signed in · wa-vault · in use

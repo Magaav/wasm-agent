@@ -469,9 +469,19 @@ end
 -- reading is missing.
 local function limits_of(id, opts)
   local seen = M._limits[id]
+  local generation
+  if id=="openai-sub" then
+    generation=dofile("lua/core/openai_sub_auth.lua").identity().generation
+    if not seen or seen.generation~=generation then seen=nil; M._limits[id]=nil end
+    if seen and host.now()-seen.at<30 then return seen.limits,nil,host.now()-seen.at,"ready" end
+    if opts.cached or opts.limits_marker then
+      if seen then return seen.limits,nil,host.now()-seen.at,"ready" end
+      return {}, "open /status between turns", nil, "failed"
+    end
+  end
   local limits, problem, age, state = provider.limits(id)
   if type(limits) == "table" and next(limits) ~= nil then
-    M._limits[id] = { at = host.now() - (tonumber(age) or 0), limits = limits, problem = problem }
+    M._limits[id] = { generation = generation, at = host.now() - (tonumber(age) or 0), limits = limits, problem = problem }
     return limits, problem, tonumber(age) or 0, state or "ready"
   end
   if seen and type(seen.limits) == "table" and next(seen.limits) ~= nil then
@@ -543,8 +553,9 @@ function M.session_lines(session_id, opts)
     dim("Model    ") .. tostring(settings.model) .. dim("  \194\183  " .. tostring(settings.provider)),
   }
   if settings.provider == "openai-sub" then
-    lines[#lines+1] = dim("ChatGPT  ") .. (provider.configured() and "signed in" or "sign in with /login")
-      .. dim("  ·  reasoning ") .. provider.reasoning(settings.model).selected
+    lines[3] = "Model    " .. tostring(settings.model)
+    lines[#lines+1] = "ChatGPT  " .. (provider.configured() and "signed in" or "sign in with /login")
+    lines[#lines+1] = "Reasoning " .. provider.reasoning(settings.model).selected
   end
   local ok_snapshot, observed = pcall(function() return dofile("lua/core/telemetry.lua").snapshot(session_id) end)
   local total = ok_snapshot and type(observed) == "table" and observed.available and observed.total
@@ -574,6 +585,9 @@ function M.session_lines(session_id, opts)
     -- `list_cost` is the provider's OWN price for each call, summed - opencode-go answers
     -- `opencode.list_cost` on every usage block (0.00102713 on a real call), so "cost unknown" was a
     -- refusal to read a number the provider had already sent.
+    if settings.provider=="openai-sub" and not total.cache_known and (total.calls or 0)>(total.missing_cache or 0) then
+      lines[#lines+1]="Cache    read "..tokens(total.cacheRead or 0).." (partial)"
+    end
     if total.cost_known then
       lines[#lines + 1] = dim("Cost     ") .. string.format("$%.4f", tonumber(total.cost) or 0)
         .. dim("  \194\183  rated")
@@ -582,7 +596,7 @@ function M.session_lines(session_id, opts)
         .. dim("  \194\183  the provider's own list price, summed over " .. tostring(total.calls)
           .. (total.calls == 1 and " call" or " calls"))
     else
-      lines[#lines + 1] = dim("Cost     ") .. "unknown"
+      lines[#lines + 1] = dim("Cost     ") .. (settings.provider=="openai-sub" and "ChatGPT subscription" or "unknown")
     end
   else
     lines[#lines + 1] = dim("Usage    ") .. "not yet observed in this session"
@@ -621,7 +635,7 @@ function M.session_lines(session_id, opts)
       blocks[#blocks + 1] = blk
       goto continue_provider_done
     end
-    if opts and opts.limits_marker and not item.limits_from_replies then
+    if opts and opts.limits_marker and item.id~="openai-sub" and not item.limits_from_replies then
       blk[#blk + 1] = bold(item.id) .. (item.id == settings.provider and dim("  (in use)") or "")
       blk[#blk + 1] = string.char(1) .. "limits:" .. tostring(item.id)
       trailing[#trailing + 1] = blk

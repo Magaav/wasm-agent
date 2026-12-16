@@ -8,22 +8,22 @@ credential routes.
 
 ### OpenAI subscription on Linux
 
-Install the official Codex CLI on the node's PATH. In `/login`, choose
-**OpenAI (ChatGPT subscription)** and **Sign in with ChatGPT**. Enter the
-temporary code only on the displayed OpenAI page. Complete sign-in there,
-then choose **Check sign-in and use for this chat**. If the page was closed,
-use `/provider` to select OpenAI. Select the model in `/model` and its effort
-in `/reasoning`. Check the current model, sign-in and effort in `/status`.
-The CLI login check confirms local credentials. Account access and model
-availability are determined when a request runs. Quota windows are unavailable.
+Choose **OpenAI (ChatGPT subscription)** in `/login` and start device sign-in.
+Enter the code only on the displayed OpenAI page. Finish in the browser and
+choose **Check sign-in and use for this chat**. A pending login can be opened
+again in the same session or cancelled. Use `/provider` to switch, `/model` to
+choose a model and `/reasoning` to select an effort.
 
-The official CLI owns a separate CODEX_HOME under the node data directory
-at `openai-sub/codex`. This is a local file-backed sign-in accessible to the
-node's OS user. It does not get the process isolation of wa-vault. A normal
-Codex login elsewhere, a legacy credentials.json and API keys are ignored.
-The CLI runs one ephemeral, read-only structured decision per WA round.
-WA supplies the permitted tools and checks the returned name before dispatch.
-Only the completed response is delivered. No CLI conversation is resumed.
+WA uses the native Responses connector and the node's private file
+`openai-sub/credentials.json` under its data directory. This is a local
+credential accessible to the OS user, separate from wa-vault. A previous
+Codex CLI sign-in is not imported. Sign in once through the native flow.
+Requests use the WA session ID for cache routing and replay encrypted
+reasoning on the same model. Cache hits depend on the upstream service.
+
+Open `/status` between turns for ChatGPT usage windows and reset times.
+During a turn the panel uses the last reading. A failed lookup does not
+establish that a subscription is exhausted.
 
 Opening management changes neither account nor provider and never replays a failed turn.
 Selection uses the existing persisted settings revision; subsequent turns see the change.

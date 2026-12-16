@@ -11,6 +11,7 @@ local seat=dofile("lua/core/openai_sub.lua")
 local signed=false
 seat.signed_in=function() return signed end
 seat.login=function() return {url="https://auth.openai.com/codex/device",code="TEST-XXXX"} end
+seat.finish=function() return signed and "done" or "pending" end
 local load_file=dofile
 dofile=function(path)
   if path=="lua/core/openai_sub.lua" then return seat end
@@ -38,37 +39,25 @@ check(p.set_reasoning("high",p.selection_revision()),"effort accepted")
 check(not p.set_reasoning("unknown",p.selection_revision()),"invalid effort refused")
 local lines=dofile("lua/core/status.lua").session_lines("seat-parent",{cached=true})
 local report=table.concat(lines," ")
-check(report:find("ChatGPT") and report:find("reasoning high") and not report:find("TEST%-XXXX"),"status without code")
+check(report:find("ChatGPT") and report:find("Reasoning high") and not report:find("TEST%-XXXX"),"status without code")
 local child=dofile("lua/core/subagents.lua").selection({}, {model=p.settings().model,reasoning="high"}, {})
 check(child and child.provider==seat.id and child.reasoning=="high","child selection")
 p.pin({session_id="seat-child",parent_session_id="seat-parent"})
 check(p.settings().provider==seat.id and p.reasoning().selected=="high","inherited pin")
 local tools={{type="function",["function"]={name="run"}}}
-local function decision(name,args)
-  return json.encode({action=name,text="",arguments=args})
+seat.complete=function(model,messages,declared,stream,opts,effort)
+  check(effort.selected=="high" and model==seat.models[1],"effort reaches the provider")
+  check(opts.session_id=="seat-child","child route preserved")
+  return {content="ok",model=model,tool_calls={},finish_reason="stop",usage={prompt_tokens=30,completion_tokens=10}}
 end
-seat.complete=function(model,effort,_,declared)
-  check(effort=="high" and model==seat.models[1],"effort reaches the provider")
-  return seat.decode(decision("run",'{"code":"return 42"}'),declared,model,{prompt_tokens=30,completion_tokens=10})
+local result=p.complete({{role="user",content="fixture"}},tools,true,{session_id="seat-child"})
+check(result.content=="ok","native completion")
+local wire=seat.wire()
+local entry=seat.catalogue().get(seat.models[1])
+for level in pairs(seat.levels(entry.id)) do
+  local body=wire.body(entry.id,{{role="user",content="fixture"}},tools,{session_id="seat-child"},level,entry)
+  check(body.prompt_cache_key=="seat-child" and body.reasoning.effort==level,"stable key and effort "..level)
 end
-local result=p.complete({{role="user",content="fixture"}},tools,true,{})
-check(result.finish_reason=="tool_calls" and result.tool_calls[1]["function"].name=="run","normal WA tool call")
-check(not pcall(seat.decode,decision("bash","{}"),tools),"undeclared tool refused")
-check(not pcall(seat.decode,decision("run","[]"),tools),"array refused")
-check(not pcall(seat.decode,'{"action":"run"',tools),"truncated response refused")
-check(seat.decode('{"action":"answer","text":"done","arguments":"{}"}',tools).content=="done","final reply")
-local function script(code,args,name)
-  return seat.decode(json.encode({action=name or "run",code=code,text="",arguments=args}),tools)
-end
-local code=[=[const a="quoted";
-return await tools.bash({command:"echo 'ok'"})]=]
-local decoded=script(code,'{"raw":{"src":"line"}}')
-local args=json.decode(decoded.tool_calls[1]["function"].arguments)
-check(args.code==code and args.raw.src=="line","script and raw bytes survive")
-check(not pcall(script,code,'{"code":"other"}'),"ambiguous script refused")
-check(not pcall(script,code,"{}","bash"),"undeclared script refused")
-check(not pcall(script,code,"{"),"malformed object refused")
-check(not pcall(script,"","{}"),"empty script refused")
 p.unpin()
 p.scope_session("seat-unrelated")
 check(p.active().id=="opencode-go","unrelated session keeps default")

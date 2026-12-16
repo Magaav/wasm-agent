@@ -1773,6 +1773,7 @@ function M.run(argv)
       local manager = reload.require('lua/core/provider_management.lua')
       local flow = line == "/login" and manager.login_cli or manager.provider_cli
       local done, problem = pcall(flow, {
+        session_id = agent.session_id,
         print = ui.print, show = ui.show,
         -- Only a live console has a clipboard to write to: a pipe would get the escape as text.
         copy = function(text, opts) return view.live and copy_text(text, opts) or false end,

@@ -74,7 +74,7 @@ function M.state(owner)
   for _,item in ipairs(M.routes) do
     local row={id=item.id,label=item.label,subscription=item.subscription,source=vault.base(item.id) and 'vault' or 'native',entitlement='unknown',operator_url=operator_url(item.id)}
     if item.id==openai.id then
-      row.source='Codex CLI'; row.operator_url=nil; row.enabled=true
+      row.source='native'; row.operator_url=nil; row.enabled=true
       row.configured=openai.signed_in()
     elseif row.source=='vault' then
       local status,problem=vault_status(item.id)
@@ -308,21 +308,29 @@ end
 local function provider_page(row, io)
   if row.id == openai.id then
     local function activate()
-      row.configured=openai.signed_in(true)
+      row.configured=openai.signed_in()
       if not row.configured then return outcome('Finish ChatGPT sign-in, then choose OpenAI in /provider.') end
       return use(row,io,'ChatGPT signed in')
     end
     local function login()
-      local device,problem=openai.login()
+      local owner=tostring(io.session_id or 'local-operator')
+      local device,problem=openai.login(owner)
       if not device then return outcome(problem) end
       return balloon.page({title='Sign in with ChatGPT',lines={
         'Open this page in your browser',device.url,'Enter this private code only there',device.code,
         'Keep this code private. Finish in the browser first.'},
-        options={{label='Check sign-in and use for this chat',act=activate},{label='Back',back=true}}})
+        options={{label='Check sign-in and use for this chat',act=function()
+          local state,why=openai.finish('poll',device.operation,owner)
+          if state~='done' then return outcome(why or 'Still pending. Return to sign-in and check again.') end
+          return activate()
+        end},{label='Cancel device login',act=function()
+          local state,why=openai.finish('cancel',device.operation,owner)
+          return outcome(why or state)
+        end},{label='Back',back=true}}})
     end
-    local options={{label='Sign in with ChatGPT',hint='Codex CLI device code',act=login},
+    local options={{label='Sign in with ChatGPT',hint='Native device code',act=login},
       {label='Use for this chat',hint='Check sign-in and switch',act=activate},{label='Back',back=true}}
-    return balloon.page({title=row.label,lines={describe(row),'Codex CLI manages this node’s separate sign-in.'},
+    return balloon.page({title=row.label,lines={describe(row),'WA manages this node’s native ChatGPT sign-in.'},
       options=options,selected=row.configured and 2 or 1})
   end
   if row.subscription then return subscription_page(row, io) end
@@ -362,7 +370,7 @@ function M.login_views(state, io)
   local pages = { balloon.page({
     title = 'Sign in to a provider',
     lines = {
-      'Credentials stay with wa-vault or the Codex CLI.',
+      'WA stores ChatGPT sign-in locally. Other keys stay in wa-vault.',
       'Enter opens a provider \194\183 Esc or \226\134\144 closes',
     },
     options = {},
