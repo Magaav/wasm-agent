@@ -218,6 +218,8 @@ function M.answer(request, ctx, journal)
         return { error = "results_get_unknown_op", op = asked, reason = why, effect = "none",
           note = "op handles come from {state:\"pending\", op}; wait(op) settles one" }, false
       end
+      -- A result read here is read (R1): its inbox item closes, so no turn delivers it again.
+      pcall(function() dofile("lua/core/session_inbox.lua").mark_read(nil, asked, "results.get") end)
       return { ok = true, op = asked, value = value }, true
     end
     local id = type(asked) == "string" and asked:lower() or nil

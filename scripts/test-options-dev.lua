@@ -112,7 +112,11 @@ check(has(block_text, "wa factory land <branch>"), "it names the one way onto ma
 check(has(block_text, "wa factory --help"), "and points at the help instead of restating it")
 check(has(block_text, "Do not prove your own branch with the full suite"), "and says what a worker must not do")
 check(has(block_text, "hand off when the work is committed and pushed"), "and what it hands off instead")
-check(#block_text:gsub("[^\n]+", "") == 3, "short on purpose: four lines (" .. #block_text:gsub("[^\n]+", "") + 1 .. ")")
+-- A note starts with its own paragraph break (prompt_cache.NOTE_BREAK, 15/12: a merged user message must not
+-- splice two rows into one run of text); the size contract is about the note's CONTENT lines.
+local function body_of(text) return (tostring(text):gsub("^%s+", "")) end
+check(block_text:match("^\n\n%[session update%]") ~= nil, "it starts its own paragraph")
+check(#body_of(block_text):gsub("[^\n]+", "") == 3, "short on purpose: four lines (" .. #body_of(block_text):gsub("[^\n]+", "") + 1 .. ")")
 local snapshot = rows_of(first)
 cli.run("dev on", { print = sink, ctx = ctx })
 check(#notes(first) == 1, "flipping on again appends nothing: " .. #notes(first))
@@ -130,7 +134,7 @@ check(off.ok == true, "dev off is accepted")
 check(#notes(first) == 2, "the flip off appended exactly one more row: " .. #notes(first))
 local off_text = notes(first)[2].content
 check(has(off_text, "dev mode is OFF"), "it says the switch is off: " .. off_text)
-check(#off_text:gsub("[^\n]+", "") == 1, "in exactly two lines")
+check(#body_of(off_text):gsub("[^\n]+", "") == 1, "in exactly two lines")
 check(has(file_text(), "WASM_AGENT_OPTIONS_DEV=off"), "and the node default is written back: " .. file_text())
 check(has(table.concat(said, "\n"), "prompt prefix is unchanged"), "the sentence says the prefix is unchanged")
 local offstate = dev.resolve(first, opts)

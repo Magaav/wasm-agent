@@ -1,28 +1,18 @@
--- A settled pending handle wakes its session (21/11). docs/CODEMODE.md, "A settled handle wakes the
--- session".
+-- A settled pending handle is NEWS for its session (21/11; R1 of the wake mission, 03/12 and 15/12).
+-- docs/CODEMODE.md, "A settled handle wakes the session".
 --
--- WHY. A script that hands back a handle is telling the model "this work outlives my budget". The
--- work then finishes while the model is idle, and until 21/11 the answer reached it only by luck: the
--- next script in the same scope announced it (pending_settled), so a model that had nothing else to
--- do never learned its build was done. Victor's rule (21/11, copying Claude Code) is that a settled
--- handle starts a model step by itself - with the terminal open OR with only the node serving.
+-- WHY. A script that hands back a handle is telling the model "this work outlives my budget". The work then
+-- finishes while the model is idle, and the answer must reach it without the model polling.
 --
--- HOW, and nothing new: the node already has one way to start a turn with nobody typing - a
--- self_wakes row claimed by the node's placement tick (lua/core/selfloop.lua) or by the interactive
--- CLI's idle prompt (lua/core/chat.lua). A settled handle creates one such row, once, with
--- schedule_settled's derived id, and the two surfaces that already claim wakes do the rest. So this
--- module is only the SWEEP: for every scope of pending handles whose records name a live session,
--- poll each open handle with no wait (codemode_pending.wake_settled), and schedule one durable wake
--- per settle.
+-- HOW. This module is only the SWEEP: for every scope of pending handles whose records name a live session,
+-- poll each open handle with no wait (codemode_pending.wake_settled), and put one item per settle in the
+-- session's inbox (lua/core/session_inbox.lua). The inbox owns delivery: the next turn boundary carries every
+-- unread item, and an idle session gets ONE turn for its loud items. A read by any path (wait, announce,
+-- results.get) closes the item first, so a result already read is never delivered.
 --
--- EXACTLY ONCE. Two writers are ordinary here (a node serving the session and a terminal on it, or
--- two processes after a restart): the row's id is derived from the operation id, so the second insert
--- is a no-op, and the handle record is marked woke_at only after the insert answered. A process that
--- dies between the two leaves a reconcile case, never a lost answer or a second turn for one settle.
---
--- WHAT THE ROW SAYS. The answer itself, in the same flat shape wait(op) answers (docs/CODEMODE.md,
--- "one result shape"), and the list of handles that are STILL pending with their age - so a model
--- that restarts or has its context compacted needs no memory of what it left running.
+-- QUIET OR LOUD (Victor 15/12). A call whose command only READS (orchestration_mode.read_only_command, judged
+-- when the handle opened) or only waits (the `sleep` tool) has no answer anybody is blocked on: its item rides
+-- the next boundary and never starts a turn by itself. Anything the classifier does not know is loud.
 local json = dofile("lua/vendor/json.lua")
 local M = {}
 
@@ -33,22 +23,11 @@ local function dep(name)
   return deps[name]
 end
 
--- How much of a settled answer the wake row carries. The full stdout can be 24 KiB and the row is a
--- turn's first user message; past this the row names the handle and the way to read the rest.
+-- How much of one settled answer a delivered item carries (lua/core/bash_result.lua, wake_view). Past this
+-- the item names the handle and the way to read the rest; it is never cut shorter than this.
 M.PROMPT_BYTES = 8 * 1024
 
-local function clip(text, limit)
-  limit = limit or M.PROMPT_BYTES
-  text = tostring(text or "")
-  if #text <= limit then return text end
-  return text:sub(1, limit) .. string.format("\n[clipped at %d bytes of %d; the whole answer is the handle's own, read it with results.get(op)]", limit, #text)
-end
-
--- The words for "work is still running", shared by BOTH kinds of wake (item 5 of the seat list, 22/11:
--- pending work listed on every wake). Every handle with its op, its tool, its STATE and its age - the
--- state is named rather than implied by the header, because `running` and `unknown` are both open and
--- they are not the same news: the one whose state was lost is exactly the one a model must not read as
--- healthy. One line for a wake row, one block for a turn (M.pending_text).
+-- The words for "work is still running": every handle with its op, its tool, its STATE and its age.
 local function pending_words(still)
   local parts = {}
   for _, handle in ipairs(still) do
@@ -61,58 +40,20 @@ local function pending_words(still)
   }
 end
 
--- The words of one wake row: the answer, then what is still running. Read-only and pure, so a test can
--- hold it without a node, a model or a tick.
-function M.prompt_for(record, value, still)
-  record, still = type(record) == "table" and record or {}, type(still) == "table" and still or {}
-  local lines = {}
-  lines[#lines + 1] = string.format("%s %s finished while no script was waiting for it (it is %s).",
-    tostring(record.tool or "a call"), tostring(record.op or "?"), tostring(record.state or "settled"))
-  lines[#lines + 1] = ""
-  if value ~= nil then
-    lines[#lines + 1] = "Its answer, in the same shape the call itself answers:"
-    lines[#lines + 1] = clip(json.encode(value))
-  else
-    lines[#lines + 1] = string.format(
-      "Its answer could not be read back (%s). The handle is kept: results.get(%s) may still answer it.",
-      tostring(record.result_error or record.error or "no_retained_result"), tostring(record.op or "op"))
-  end
-  lines[#lines + 1] = ""
-  if #still == 0 then
-    lines[#lines + 1] = "No handle is pending any more."
-  else
-    for _, line in ipairs(pending_words(still)) do lines[#lines + 1] = line end
-  end
-  return table.concat(lines, "\n")
-end
-
--- Schedule the one durable wake for one settled handle. Answers true when the wake exists (this
--- process made it, or an earlier one already had).
--- A TIMER IS NOT NEWS (factory-boring item 31, measured 13-14/12: a backgrounded `sleep` settled and woke the
--- session for a turn about nothing). A call whose whole work is waiting - the `sleep` tool, or a shell command
--- that is only `sleep <n>` - has no answer anybody waits on, so its settle schedules no wake. It answers true so
--- the sweep marks it once and does not poll it again; `reported` stays false, so the next script in the scope is
--- still told it finished (codemode_pending.announce).
-function M.timer_only(record)
+-- Is this settle quiet news? The `sleep` tool, or a command the record marked read-only when it opened.
+function M.quiet(record)
   if type(record) ~= "table" then return false end
-  local tool = tostring(record.tool or "")
-  if tool == "sleep" then return true end
-  if tool ~= "bash" and tool ~= "operation" then return false end
-  local command = tostring(record.command or ""):gsub("^%s+", ""):gsub("[%s;]+$", "")
-  return command:match("^sleep%s+[%d%.]+[smhd]?$") ~= nil
+  if tostring(record.tool or "") == "sleep" then return true end
+  return record.read_only == true
 end
 
-function M.schedule(session_id, scope, record, value)
-  if M.timer_only(record) then return true end
-  local memory, pending, selfloop = dep("memory"), dep("codemode_pending"), dep("selfloop")
-  local session = memory.session(session_id)
-  if not session then return false end
-  local still = pending.open_handles(scope)
-  local prompt = M.prompt_for(record, value, still)
-  local ok, answer = pcall(selfloop.schedule_settled, record.op, session.user_id, session_id,
-    "a pending call settled", prompt)
-  if not ok or type(answer) ~= "table" or answer.error or answer.ok == false then
-    pcall(host.log, "handle wake: " .. tostring(type(answer) == "table" and (answer.error or answer.reason) or answer))
+-- One inbox item for one settled handle. Answers true when the item exists (this process made it, or an
+-- earlier one already had), so the sweep marks the record and does not poll it again.
+function M.schedule(session_id, scope, record)
+  local ok, answer = pcall(dep("session_inbox").add, session_id, "result", record.op,
+    { scope = scope, quiet = M.quiet(record) })
+  if not ok or type(answer) ~= "table" or answer.ok == false then
+    pcall(host.log, "handle sweep: inbox item not written: " .. tostring(type(answer) == "table" and answer.reason or answer))
     return false
   end
   return true
@@ -184,13 +125,21 @@ function M.sweep(opts)
         out.scopes = out.scopes + 1
         local woken = pending.wake_settled(dispatch,
           { scope = scope, session = session_id, ctx = ctx, dispatch = dispatch }, scope,
-          function(record, value) return M.schedule(session_id, scope, record, value) end)
+          function(record) return M.schedule(session_id, scope, record) end)
         out.settled = out.settled + (tonumber(woken) or 0)
       else
         out.skipped = out.skipped + 1
       end
     end
   end
+  -- Door (b) of the inbox, on the same tick: an idle session whose loud items have gathered gets its one turn.
+  local idle_ok, idle = pcall(function() return dep("session_inbox").idle() end)
+  if idle_ok and type(idle) == "table" then out.inbox_turns = idle.scheduled
+  elseif not idle_ok then pcall(host.log, "inbox idle door failed: " .. tostring(idle)) end
+  -- Door (b) of the inbox, on the same tick: an idle session whose loud items have gathered gets its one turn.
+  local idle_ok, idle = pcall(function() return dep("session_inbox").idle() end)
+  if idle_ok and type(idle) == "table" then out.inbox_turns = idle.scheduled
+  elseif not idle_ok then pcall(host.log, "inbox idle door failed: " .. tostring(idle)) end
   return out
 end
 

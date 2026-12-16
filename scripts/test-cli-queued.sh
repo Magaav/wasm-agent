@@ -15,7 +15,7 @@
 # at a model round boundary), so what it protects is the ROUTE, end to end, against a future change that
 # makes a typed line end a script. What is new and therefore discriminating is that a line carries a
 # kind at all, held by scripts/test-cli-input.lua (the real host answers `now`) and by the two Rust unit
-# rows, and the wake on settlement, held by scripts/test-handle-wake*.lua.
+# rows, and the wake on settlement, held by scripts/test-wake-inbox.lua and scripts/test-handle-wake-turn.lua.
 #
 #   bash scripts/test-cli-queued.sh            (WA_BIN names the binary; defaults to the tree's)
 set -uo pipefail

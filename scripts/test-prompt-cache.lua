@@ -110,7 +110,7 @@ turn(bot,{{content='routed'}},'now orchestrate')
 local on_request=request_count()
 local on_note=last_message(on_request)
 ok(type(on_note)=='table' and on_note.role=='user','the change is an appended user-role note')
-ok(tostring(on_note.content):find(prompt_cache.NOTE_PREFIX,1,true)==1,'the note is labelled as node state')
+ok(prompt_cache.is_note(tostring(on_note.content)),'the note is labelled as node state')
 ok(tostring(on_note.content):find('route_task',1,true)==nil,'the note no longer asks for route_task (Phase 6: permission only)')
 ok(tostring(on_note.content):find('You may now use subagent',1,true)~=nil and tostring(on_note.content):find('No routing',1,true)~=nil,
   'the note states the one rule: subagent is now allowed, no routing requirement')
