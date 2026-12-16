@@ -160,9 +160,12 @@ check(nodes.RELAY_DEADLINE_SECONDS==60 and nodes.RELAY_ATTEMPTS==3 and nodes.REL
 local deadline_note=nodes.relay_deadline_note({name='work'},'relay_timeout')
 check(has(deadline_note,'within 60 s'),'the note names the real cap: '..deadline_note:sub(1,120))
 check(has(deadline_note,'3 attempts'),'the note names the attempt count')
-check(has(deadline_note,'tools.remote({node:"work", capability:"operation", action:"start"'),
-  'the note carries the exact tools.operation start call on that node')
-check(has(deadline_note,'action:"await"'),'and the await that collects it')
+-- Bash contract step 6: the route it names is the one handle a model has - a peer bash with wait_s:0 - never
+-- the operation tool on that node (operation left the model's list in step 5).
+check(has(deadline_note,'tools.remote({node:"work", capability:"bash", command:"<the command>", wait_s:0})'),
+  'the note carries the exact handle-starting call on that node')
+check(not has(deadline_note,'capability:"operation"') and not has(deadline_note,'wait_ms'),
+  'and no remote operation spelling')
 -- Through the caller: a relayed call that timed out answers with that sentence, not a bare code. Neither
 -- the roster nor the network is reached (find and request are stubbed for two lines).
 local real_find, real_request, real_mesh = nodes.find, nodes.request, nodes.mesh_enabled
@@ -174,32 +177,20 @@ local timed_out=nodes.remote_call('work','bash',{command='cargo test'})
 nodes.find, nodes.request, nodes.mesh_enabled = real_find, real_request, real_mesh
 check(type(timed_out)=='table' and timed_out.error=='remote_error' and timed_out.detail=='relay_timeout',
   'the caller reports the relay timeout: '..tostring(timed_out and timed_out.error))
-check(has(timed_out.message,'within 60 s') and has(timed_out.fix,'action:"start"'),
+check(has(timed_out.message,'within 60 s') and has(timed_out.fix,'wait_s:0'),
   'and the model gets the cap and the start call in message and fix')
 check(timed_out.deadline_seconds==60 and timed_out.attempts==3,'the numbers travel with the answer')
 check(timed_out.retryable==true,'it is still marked retryable: the action may not have run')
--- Round 3, item 5: the note and the fix must name the operation tool's REAL parameter (wait_ms) and a wait
--- under the relay cap. Round 2 said `wait_s:300`, which is not a parameter of any tool and which the relay
--- would cut at 60 s. Both numbers are read from the code here, never written twice in this file.
+-- Round 3, item 5 (kept for the node's own slicing): codemode_pending slices a peer handle's wait by the
+-- operation tool's REAL wait_ms maximum, read from the node's catalogue (not the model's list since
+-- one-command-tool). The model-facing note and fix name neither (step 6), and no parameter that does not exist.
 local operation_schema
--- The node's catalogue, not the model's list: since one-command-tool a master script's model is not offered
--- `operation`, and the peer's operation tool the note names is the node's own (lua/core/retired.lua WINDOW).
 for _,s in ipairs(tools.catalog('master'))do if s['function'].name=='operation' then operation_schema=s['function'] end end
 check(operation_schema and operation_schema.parameters.properties.wait_ms,'the operation tool really takes wait_ms')
 local wait_max=operation_schema.parameters.properties.wait_ms.maximum
 check(wait_max==nodes.OPERATION_AWAIT_MAX_MS,'the pinned maximum is the schema own ('..tostring(wait_max)..' ms)')
-check(operation_schema.parameters.properties.wait_s==nil,'and there is no wait_s parameter to name')
-check(nodes.RELAY_AWAIT_SLICE_MS<nodes.RELAY_DEADLINE_SECONDS*1000,
-  'the slice is under the relay cap ('..nodes.RELAY_AWAIT_SLICE_MS..' ms < '..(nodes.RELAY_DEADLINE_SECONDS*1000)..' ms)')
-check(nodes.RELAY_AWAIT_SLICE_MS<=wait_max,'and no larger than the parameter maximum')
-check(has(deadline_note,'wait_ms:'..nodes.RELAY_AWAIT_SLICE_MS),'the note names wait_ms with the real value')
-check(has(deadline_note,'await in slices of 10 s until it settles'),'the note says how long a slice is')
-check(not has(deadline_note,'wait_s'),'and never names a parameter that does not exist')
-check(has(timed_out.fix,'wait_ms:'..nodes.RELAY_AWAIT_SLICE_MS),'the fix field carries the same parameter')
-check(has(timed_out.fix,'await in slices of 10 s until it settles'),'and the same slices')
-check(not has(timed_out.fix,'wait_s'),'and no wait_s in the fix either')
-check(nodes.RELAY_AWAIT_SLICE_MS==10000 and nodes.OPERATION_AWAIT_MAX_MS==10000,
-  'the slice is the measured 10 s maximum of wait_ms, taken as min(10 s, the relay cap)')
+check(not has(timed_out.fix,'capability:"operation"') and not has(timed_out.fix,'wait_ms'),
+  'the fix names no remote operation either')
 
 -- Item 3 (change/remote-pending): the relay-deadline note is no longer the whole story - a relayed bash
 -- that outlives the hold is ADOPTED on the peer and answers a handle. The note and the fix must say so,

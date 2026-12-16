@@ -1653,15 +1653,11 @@ local function adopt_bash(args, caller, author, request)
   adopted_index_write(caller, adoption_index, adoption_commands)
   local answer = { state = "pending", op = id, operation_id = id, node = nodeslib.node_name(), tool = "bash",
     waited_s = math.floor(waited / 1000), adopted = true, timeout_seconds = seconds,
-    -- Inside a script this handle is resumed with wait(op); a model that called `remote` directly has no
-    -- wait(), so the note names the call it CAN make (review r1, SHOULD "outside code mode"), with the
-    -- real slice the operation tool accepts - never a parameter that does not exist.
+    -- One handle (bash contract steps 5-6): a peer's long command is resumed, paged and stopped exactly like a
+    -- local one, so the note names wait/read/cancel and no `remote operation` spelling.
     note = "the command outlived the relay hold and is still running on that node as operation "
-      .. id .. ". In a script, wait(op) resumes it and cancel(op) stops it; outside code mode, call "
-      .. 'tools.remote({node:"' .. nodeslib.node_name() .. '", capability:"operation", action:"wait", id:"'
-      .. id .. '", wait_ms:' .. tostring(nodeslib.OPERATION_AWAIT_MAX_MS) .. "}) to read its state "
-      .. "without holding the relay open, or "
-      .. 'action:"cancel" with the same id to stop it. Nothing was re-run.' }
+      .. id .. ": in a script, wait(op) resumes it, read(op) pages its output and cancel(op) stops it. "
+      .. "Nothing was re-run." }
   if #reaped > 0 then
     answer.reaped = reaped
     answer.reaped_note = "an earlier adopted command of yours outlived the ceiling this node gave it and "
