@@ -314,6 +314,38 @@ local function branch_pidfile(F, branch)
   return F.data_dir() .. "/factory/prove-branch-" .. (tostring(branch):gsub("[^%w_.]", "-")) .. ".pid"
 end
 
+-- WHO PROVED, WHO APPROVED, WHO ACTED (session-control C, Victor 16/12: "just informative"). Measured 16/12: session
+-- 19fbb350 approved and landed (#638) a proof 7b270076 had started, and 7b270076 learned it from a transcript. The
+-- queue's log table owns the answer (scripts/landing-queue.mjs who): ONE line per branch, or nil when nothing is
+-- recorded. It is a fact on every answer, never a gate.
+local function who_line(F, repo, root, branch)
+  local _, out = sh(F, "node " .. q(root .. "/scripts/landing-queue.mjs") .. " who --branch " .. q(branch) .. " --json --repo " .. q(repo), repo)
+  local who = decode(out)
+  return type(who) == "table" and type(who.line) == "string" and who.line ~= "" and who.line or nil
+end
+
+-- A SESSION'S ACT ON A BRANCH (approved, queued), recorded by the queue (landing-queue.mjs act), which also tells the
+-- starter of the branch's proof when that is another session. Best-effort (laws 14-16): the who fact (facts[1]) is
+-- the line after the act, a note that was not posted is one more fact, and nothing here changes the door's answer.
+local function record_act(F, repo, root, facts, branch, action, session, id, sha)
+  if not session then
+    facts[#facts + 1] = "not recorded who " .. action .. " it: which session asks is unknown"
+    return
+  end
+  local code, out = sh(F, "node " .. q(root .. "/scripts/landing-queue.mjs") .. " act --branch " .. q(branch) .. " --action " .. action
+    .. " --by " .. q(session) .. (id and (" --id " .. q(id)) or "") .. " --sha " .. sha .. " --json --repo " .. q(repo), repo)
+  local acted = decode(out)
+  if code ~= 0 or type(acted) ~= "table" then
+    facts[#facts + 1] = "not recorded who " .. action .. " it (landing-queue.mjs act exit " .. tostring(code) .. "); nothing else changed"
+    return
+  end
+  local line = type(acted.who) == "table" and acted.who.line or nil
+  if type(line) == "string" and line ~= "" then
+    if facts[1] and tostring(facts[1]):find("^proof started by ") then facts[1] = line else table.insert(facts, 1, line) end
+  end
+  if type(acted.note_line) == "string" and acted.note_line ~= "" then facts[#facts + 1] = acted.note_line end
+end
+
 function M.land(F, opts)
   local branch = opts.branch
   local door = "land " .. tostring(branch or "")
@@ -333,11 +365,12 @@ function M.land(F, opts)
   fetch(F, repo)
   local tip = main_tip(F, repo)
   local at = branch .. "@" .. short(sha)
+  local who_fact = who_line(F, repo, root, branch)
   if sh(F, "git -C " .. q(repo) .. " merge-base --is-ancestor " .. sha .. " origin/main") == 0 then
-    return answer(door, "landed", { at .. " is on origin/main (" .. short(tip) .. ")" },
+    return answer(door, "landed", { at .. " is on origin/main (" .. short(tip) .. ")", who_fact },
       "wa factory release", "main's tip is released once factory health judges it green")
   end
-  local facts = {}
+  local facts = { who_fact }
   local tree = worktree_of(F, repo, branch)
   if tree then
     local _, dirty = sh(F, "git -C " .. q(tree) .. " status --porcelain | wc -l")
@@ -377,6 +410,7 @@ function M.land(F, opts)
         for _, line in ipairs(lines_of(aout ~= "" and aout or aerr, 4)) do facts[#facts + 1] = line end
         if acode ~= 0 then M.inner_refusal(facts, aout, aerr) end
         if acode ~= 0 then return answer(door, "approval refused", facts, "node " .. root .. "/scripts/lane-owner.mjs whoami", "it says who is asking and why the review lane refused", 1) end
+        record_act(F, repo, root, facts, branch, "approved", whoami(F, repo, root, opts.session).session, request.id, sha)
         return lane_answer(F, repo, root, door, "approved", facts, again, "the lane lands it next: it re-proves on a moved main; " .. landing_hint(F, repo, root))
       end
       return lane_answer(F, repo, root, door, "in the lane", facts, again, "the lane lands it by itself; " .. landing_hint(F, repo, root) .. "; this only reads")
@@ -410,6 +444,7 @@ function M.land(F, opts)
       return answer(door, "refused by the lane", facts, "node " .. root .. "/scripts/lane-owner.mjs whoami",
         "it says who is asking and what the lane lets that session do; nothing was queued", 1)
     end
+    record_act(F, repo, root, facts, branch, "queued", who.session, (rout .. rerr):match("#(%d+)"), sha)
     if (rout .. rerr):find("WAITS FOR REVIEW", 1, true) then
       local merged = merge_of_main_fact(F, repo, sha)
       if merged then facts[#facts + 1] = merged end

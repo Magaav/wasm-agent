@@ -28,6 +28,9 @@
 //   node scripts/landing-queue.mjs release --id <n> [--result landed|abandoned] [--evidence <text>]
 //   node scripts/landing-queue.mjs reconcile --id <n> --evidence <text> [--force]
 //   node scripts/landing-queue.mjs classify --from <rev> --to <rev> [--repo <dir>] [--json]
+//   node scripts/landing-queue.mjs who [--branch <name>] [--json]   (who proved, who approved, who acted: one line per branch)
+//   node scripts/landing-queue.mjs act --branch <name> --action approved|queued --by <session id> [--id <request>] [--sha <sha>] [--json]
+//                                          (a door's act, recorded; the starter of the branch's proof is told, best-effort)
 //   node scripts/landing-queue.mjs baseline [--command "<cmd>"] [--commit <rev>] [--record <log>] [--exit-code <n>]
 //                                          [--measure] [--source <label>] [--repo <dir>] [--json]
 //   node scripts/landing-queue.mjs history [--limit <n>] [--json] [--repo <dir>]
@@ -256,6 +259,8 @@ function commandStatus(options) {
   const state = {
     lease_seconds: leaseSeconds,
     worker_proofs: workerProofs,
+    // WHO PROVED, WHO APPROVED, WHO ACTED (session-control C): one entry per branch acted on in 24 h, newest first.
+    who: recentWho(db),
     proofs,
     canonical,
     queue_dir: dir,
@@ -1654,7 +1659,7 @@ async function offLeaseProof(options, {canonical, dir, db, owner, plan: doorPlan
 //   b. run scripts/ship-check.sh for the branch's plan in that tree, at low priority (scripts/lib/low-priority.sh), so
 //      health's suite and the lease holder keep the cores;
 //   c. red: the failing rows are handed back (each one named); rounds of it are counted and the status line says
-//      "needs a human" when a branch has spent three;
+//      "needs a human" when the session proving it has spent three (another session's prove is a fresh review);
 //   d. green: the proof is recorded for the MERGED TREE (its sha, and the retest digest its checks can read), so the
 //      landing that follows finds it and the lease does the merge and the push only (job 2).
 //
@@ -1720,11 +1725,13 @@ export function workerProofStatus(db) {
     const at = Number(fact.at || 0);
     const red = row.action === 'worker-refused' || row.action === 'worker-conflict';
     if (at >= since) { if (row.action === 'worker-proven') proven += 1; else if (red) rounds += 1; }
-    const entry = branches.get(fact.branch) || {branch: fact.branch, rounds: 0, names: [], green: false, last: null, tree: null};
+    const entry = branches.get(fact.branch) || {branch: fact.branch, rounds: 0, by_rounds: {}, names: [], green: false, last: null, tree: null};
     if (!entry.green) {
       if (row.action === 'worker-proven') { entry.green = true; entry.tree = fact.merged || null; }
       else if (red) {
         entry.rounds += 1;
+        // WHO SPENT THEM (session-control C): the rounds per prover, so another session's prove is a fresh review.
+        entry.by_rounds[fact.by || 'unknown'] = (entry.by_rounds[fact.by || 'unknown'] || 0) + 1;
         entry.last = row.action;
         if (Array.isArray(fact.names) && fact.names.length) entry.names = fact.names;
         entry.tree = fact.merged || entry.tree;
@@ -1742,10 +1749,116 @@ export function workerProofStatus(db) {
 }
 
 // One row per round, so the count is a record and not a memory: what ran, on which tree, and what it said.
-function recordProveRound(db, row) {
+// -> {rounds, mine, by_rounds, others, needs_human}: the branch's red rounds since its last green, and this prover's own.
+// A PROVER SPENDS ITS OWN ROUNDS (session-control C, Victor 16/12). Measured 16/12: "RED (round 3 of 3) - NEEDS A
+// HUMAN: this branch has spent its rounds" stopped a session ~30 min for a test-only fix; the label asked for a fresh
+// review, and a prove by ANOTHER session is one. So "needs a human" counts the asking session's rounds: another
+// session's prove runs as its round 1 and says whose rounds came before. Nothing here refuses a prove - it never did.
+// The same prove is an ACT on the branch: when another session started its current proof, the starter is told (noteStarter).
+function recordProveRound(db, row, tell = () => {}) {
+  const before = branchWho(db, row.branch);
   logRow(db, 0, row.action, JSON.stringify({...row, at: now()}));
-  return workerProofStatus(db).branches.find(entry => entry.branch === row.branch)?.rounds || 1;
+  if (before && before.started_by && row.by && before.started_by !== row.by) {
+    const line = noteLine(noteStarter({starter: before.started_by, actor: row.by, verb: 're-proved', branch: row.branch}));
+    if (line) tell('prove ' + row.branch + ': ' + line);
+  }
+  const entry = workerProofStatus(db).branches.find(e => e.branch === row.branch);
+  const byRounds = entry ? entry.by_rounds : {};
+  const mine = entry ? (byRounds[row.by || 'unknown'] || 0) || 1 : 1;
+  const others = Object.entries(byRounds).filter(([by]) => by !== (row.by || 'unknown')).map(([by, n]) => ({by, rounds: n}));
+  return {rounds: entry ? entry.rounds : 1, mine, by_rounds: byRounds, others, needs_human: mine >= PROVE_ROUNDS_MAX()};
 }
+
+// The two labels a red round can carry. Spent: whose rounds they were, and that another session or a human may prove it
+// again. Fresh: this prover's rounds are its own, and the rounds before it were another session's.
+const whoSpent = spend => Object.keys(spend.by_rounds).map(shortWho).join(', ') || 'unknown';
+function roundsSpentLabel(spend) {
+  return ' - NEEDS A HUMAN: this branch has spent its rounds; rounds spent by ' + whoSpent(spend) + ': another session or a human may prove it again';
+}
+function freshReviewLabel(spend) {
+  const before = spend.others.reduce((n, o) => n + o.rounds, 0);
+  return before ? ' (a fresh review: ' + before + ' round(s) before it were spent by ' + spend.others.map(o => shortWho(o.by)).join(', ') + ')' : '';
+}
+
+// ---- who proved, who approved, who acted (session-control C, Victor 16/12: "just informative") ------------------
+//
+// Measured 16/12: session 19fbb350 approved and landed (#638) a proof session 7b270076 had started, and 7b270076
+// learned it only by reading 19fbb350's transcript - both had committed toward the same fixture. The queue's log table
+// already names the prover of every round (the worker-* rows' `by`) and the session of every landing (its queue row's
+// owner); a session's act through the door (approved, queued) is one row more, 'factory-act' (`landing-queue.mjs act`).
+// This reads them into ONE line per branch - `wa factory land` and `wa factory status` print it. It refuses nothing
+// (laws 14-16): the line and the note inform, and a note that cannot be posted is a line, never a failed step.
+const WHO_WORKER = {'worker-proven': 'proved (green)', 'worker-refused': 'proved (red)', 'worker-conflict': 'proved (conflict)', 'worker-unknown': 'proved (no verdict)'};
+export const ACT_VERBS = new Set(['approved', 'queued']);
+export const shortWho = id => {
+  const s = String(id || '');
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(s) ? s.slice(0, 8) : (s || '-');
+};
+export function agoText(seconds) {
+  const s = Math.max(0, Math.round(Number(seconds) || 0));
+  if (s < 60) return s + ' s ago';
+  if (s < 3600) return Math.floor(s / 60) + ' min ago';
+  if (s < 48 * 3600) return (s / 3600).toFixed(1) + ' h ago';
+  return Math.floor(s / 86400) + ' d ago';
+}
+export function whoLine(who, at = now()) {
+  const last = who.last;
+  return 'proof started by ' + shortWho(who.started_by) + ' \u00b7 approved by ' + shortWho(who.approved_by)
+    + ' \u00b7 last ' + (last ? shortWho(last.by) + ' ' + last.verb + ' ' + agoText(at - last.at) : '-');
+}
+// Every branch's who, from ONE read of the log, newest row first. started_by is the prover of the branch's newest round
+// (the current proof), approved_by the newest approval made through the door, last the newest of either or a landing.
+export function whoByBranch(db, {at = now(), limit = 4000} = {}) {
+  const rows = db.prepare(`SELECT l.id, l.at, l.queue_id, l.action, l.detail, q.owner, q.branch AS queue_branch
+    FROM log l LEFT JOIN queue q ON q.id = l.queue_id
+    WHERE l.action IN ('worker-proven','worker-refused','worker-conflict','worker-unknown','factory-act','landed')
+    ORDER BY l.id DESC LIMIT ?`).all(limit);
+  const map = new Map();
+  for (const row of rows) {
+    let fact = {};
+    if (row.action !== 'landed') { try { fact = JSON.parse(row.detail) || {}; } catch { continue; } }
+    const branch = row.action === 'landed' ? row.queue_branch : fact.branch;
+    if (!branch) continue;
+    const who = map.get(branch) || {branch, started_by: undefined, approved_by: null, approved_at: null, last: null};
+    const act = row.action === 'landed' ? {by: row.owner || null, verb: 'landed', at: Number(row.at), id: row.queue_id}
+      : row.action === 'factory-act' ? {by: fact.by || null, verb: String(fact.verb || 'acted'), at: Number(fact.at || row.at), id: fact.id || null}
+      : {by: fact.by || null, verb: WHO_WORKER[row.action], at: Number(fact.at || row.at)};
+    if (!who.last) who.last = act;
+    if (WHO_WORKER[row.action] && who.started_by === undefined) who.started_by = fact.by || null;
+    if (row.action === 'factory-act' && fact.verb === 'approved' && !who.approved_by) { who.approved_by = fact.by || null; who.approved_at = act.at; }
+    map.set(branch, who);
+  }
+  for (const who of map.values()) {
+    if (who.started_by === undefined) who.started_by = null;
+    who.line = whoLine(who, at);
+  }
+  return map;
+}
+export function branchWho(db, branch, opts) { return whoByBranch(db, opts).get(branch) || null; }
+// The branches anyone acted on in the last day, newest first (`status --json` .who, the factory screen's who lines).
+export function recentWho(db, {at = now(), since = 86400, limit = 10} = {}) {
+  return [...whoByBranch(db, {at}).values()].filter(w => w.last && at - w.last.at <= since)
+    .sort((a, b) => b.last.at - a.last.at).slice(0, limit);
+}
+
+// THE STARTER IS TOLD, ONCE PER ACT (job 2): `wa session note <starter> "<actor> <verb> <branch> (#<id>)" --by <actor>
+// --label Factory`. The verb is change/session-note's (A1): until it is on main `wa` answers "unknown command", and that
+// is a line here, never a failed step. WA_FACTORY_NOTE_BIN names the binary (the fixtures' stub); otherwise `wa`.
+export function noteStarter({starter, actor, verb, branch, id, env = process.env}) {
+  if (!starter || !actor || starter === actor) return {posted: false, skipped: true};
+  const text = actor + ' ' + verb + ' ' + branch + (id ? ' (#' + id + ')' : '');
+  let ran;
+  try {
+    ran = spawnSync(env.WA_FACTORY_NOTE_BIN || 'wa', ['session', 'note', starter, text, '--by', actor, '--label', 'Factory'],
+      {encoding: 'utf8', timeout: 20000, env, stdio: ['ignore', 'pipe', 'pipe']});
+  } catch (error) { ran = {status: null, error}; }
+  if (ran.status === 0 && !ran.error) return {posted: true, to: starter, text};
+  const said = String(ran.stderr || ran.stdout || '').trim().split('\n')[0].slice(0, 160);
+  return {posted: false, to: starter, text, why: ran.error ? ran.error.message : 'exit ' + ran.status + (said ? ': ' + said : '')};
+}
+export const noteLine = note => (!note || note.skipped) ? null
+  : note.posted ? 'note to ' + shortWho(note.to) + ': ' + note.text
+  : 'note to ' + shortWho(note.to) + ' NOT posted (' + note.why + '): best-effort, nothing else changed';
 
 // ---- one line per proof (mission every-proof-leaves-a-record, 02/12) --------------------------------------------
 //
@@ -2062,7 +2175,7 @@ async function commandProve(options) {
         // AN END WITH NO VERDICT ON ANY ROW (job 1): the merge never happened, so the record says exactly that.
         finishProof(items, {...proofFacts, sha: tip, ended_at: now(), verdict: 'red', why: 'merge conflict, no row ran',
           logFacts: {...parseProofLog(''), red: conflicts.slice(0, 5)}});
-        const rounds = recordProveRound(db, {action: 'worker-conflict', branch, tip, base, names: conflicts});
+        const rounds = recordProveRound(db, {action: 'worker-conflict', branch, tip, base, names: conflicts, by: owner.id}, quiet).mine;
         const not = conflicts.length ? conflicts.join(', ') : 'see git status';
         throw new QueueError('prove_conflict: origin/main ' + base.slice(0, 12) + ' does not merge into ' + branch + ' (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ').'
           + '\n  Yours to resolve, in ' + worktree.path + ': ' + not
@@ -2152,10 +2265,11 @@ async function commandProve(options) {
         finishProof(items, recordOf({verdict: 'red', why: 'own row not judged', own_row: notJudged,
           not_judged: notJudgedNames, flaky_green_alone: (logFacts.classified_flaky || []).filter(name => aloneJudged.get(name) === true),
           logFacts: {...logFacts, red: notJudged}}));
-        const rounds = recordProveRound(db, {action: 'worker-refused', branch, merged: head, base, seconds: took, plan: planLine, names: notJudged, by: owner.id, own_row: notJudged});
-        const needsHuman = rounds >= PROVE_ROUNDS_MAX();
+        const spend = recordProveRound(db, {action: 'worker-refused', branch, merged: head, base, seconds: took, plan: planLine, names: notJudged, by: owner.id, own_row: notJudged}, quiet);
+        const rounds = spend.mine;
+        const needsHuman = spend.needs_human;
         const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': RED: own row not judged (' + notJudged.join(', ') + ') in ' + took + 's (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ')'
-          + (needsHuman ? ' - NEEDS A HUMAN: this branch has spent its rounds' : ' - a row your own diff adds or touches was classified "already red on main" or "flaky", so nothing judged it: run it alone and make it green');
+          + (needsHuman ? roundsSpentLabel(spend) : ' - a row your own diff adds or touches was classified "already red on main" or "flaky", so nothing judged it: run it alone and make it green' + freshReviewLabel(spend));
         quiet(line);
         return emit({ok: false, exit: 1, branch, tree: head, base, seconds: took, rounds, needs_human: needsHuman, names: notJudged, own_row: notJudged, slot: slot.slot, log}, options, line);
       }
@@ -2163,7 +2277,7 @@ async function commandProve(options) {
         flaky_green_alone: (logFacts.classified_flaky || []).filter(name => aloneJudged.get(name) === true)}));
       const digest = treeDigest(canonical, head).retest;
       recordProof(db, {digest, tree: head, by: owner.id, command: SHIP_CHECK, log: 'prove ' + log + '; exit 0 in ' + took + 's'});
-      const rounds = recordProveRound(db, {action: 'worker-proven', branch, merged: head, base, seconds: took, plan: planLine, by: owner.id, digest});
+      const rounds = recordProveRound(db, {action: 'worker-proven', branch, merged: head, base, seconds: took, plan: planLine, by: owner.id, digest}, quiet).mine;
       const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': green in ' + took + 's on origin/main ' + base.slice(0, 12) + ' + the branch (' + (planLine || 'no plan') + '); the proof is for that tree, so a landing of this branch merges and pushes only (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ')';
       quiet('  log ' + log);
       return emit({ok: true, exit: 0, branch, tree: head, base, digest, plan: planLine, seconds: took, rounds, slot: slot.slot, log, owned_by: owner.id}, options, line);
@@ -2186,7 +2300,7 @@ async function commandProve(options) {
           finishProof(items, recordOf({verdict: 'green', not_judged: [], forgiven: judged.forgiven}));
           const digest = treeDigest(canonical, head).retest;
           recordProof(db, {digest, tree: head, by: owner.id, command: SHIP_CHECK, log: 'prove ' + log + '; exit 1 in ' + took + 's, every red row forgiven: ' + judged.forgiven.map(f => f.name).join(', ')});
-          const rounds = recordProveRound(db, {action: 'worker-proven', branch, merged: head, base, seconds: took, plan: planLine, by: owner.id, digest});
+          const rounds = recordProveRound(db, {action: 'worker-proven', branch, merged: head, base, seconds: took, plan: planLine, by: owner.id, digest}, quiet).mine;
           const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': green in ' + took + 's on origin/main ' + base.slice(0, 12) + ' + the branch (' + (planLine || 'no plan') + '); '
             + judged.forgiven.length + ' flaky row(s) forgiven by name: ' + judged.forgiven.map(f => f.name).join(', ') + ' (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ')';
           quiet('  log ' + log);
@@ -2194,10 +2308,11 @@ async function commandProve(options) {
         }
       }
       finishProof(items, recordOf({verdict: 'red'}));
-      const rounds = recordProveRound(db, {action: 'worker-refused', branch, merged: head, base, seconds: took, plan: planLine, names: names.map(n => n.name), by: owner.id});
+      const spend = recordProveRound(db, {action: 'worker-refused', branch, merged: head, base, seconds: took, plan: planLine, names: names.map(n => n.name), by: owner.id}, quiet);
+      const rounds = spend.mine;
       const rows = names.length ? names.map(n => '  red: ' + n.name + (n.section ? ' (' + n.section + ')' : '')).join('\n') : '  (no failing name was recorded; the log is ' + log + ')';
-      const needsHuman = rounds >= PROVE_ROUNDS_MAX();
-      const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': RED in ' + took + 's (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ')' + (needsHuman ? ' - NEEDS A HUMAN: this branch has spent its rounds' : ' - fix the rows below and prove again');
+      const needsHuman = spend.needs_human;
+      const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': RED in ' + took + 's (round ' + rounds + ' of ' + PROVE_ROUNDS_MAX() + ')' + (needsHuman ? roundsSpentLabel(spend) : ' - fix the rows below and prove again' + freshReviewLabel(spend));
       quiet(rows);
       return emit({ok: false, exit: 1, branch, tree: head, base, seconds: took, rounds, needs_human: needsHuman, names: names.map(n => n.name), slot: slot.slot, log}, options, line);
     }
@@ -2206,7 +2321,7 @@ async function commandProve(options) {
     // names the check's own line instead of calling every exit 3 "the machine".
     const envLine = (logFacts.environment_line || '') || ((logFacts.environment || []).length ? 'environment differs from main-health: ' + logFacts.environment.join(' ') : '');
     finishProof(items, recordOf({verdict: 'died', not_judged: [], why: envLine || (SHIP_CHECK + ' exited ' + captured.code + ': the machine, not the code')}));
-    recordProveRound(db, {action: 'worker-unknown', branch, merged: head, base, seconds: took, exit: captured.code, plan: planLine, by: owner.id});
+    recordProveRound(db, {action: 'worker-unknown', branch, merged: head, base, seconds: took, exit: captured.code, plan: planLine, by: owner.id}, quiet);
     const line = 'prove ' + branch + '@' + head.slice(0, 12) + ': ' + SHIP_CHECK + ' exited ' + captured.code + ' in ' + took + 's - the machine, not the code; nothing was proven (log ' + log + ')';
     quiet(line);
     return {ok: false, exit: 75, branch, tree: head, base, seconds: took, exit_code: captured.code, slot: slot.slot, log};
@@ -3407,6 +3522,38 @@ async function commandBaseline(options) {
 }
 
 // ---- history ------------------------------------------------------------------------------------
+// WHO PROVED, WHO APPROVED, WHO ACTED (session-control C): the one line per branch, read from the log - never a verdict.
+function commandWho(options) {
+  const {db} = open(options);
+  if (options.branch) {
+    const branch = String(options.branch).replace(/^refs\/heads\//, '').replace(/^origin\//, '');
+    const who = branchWho(db, branch);
+    return emit(who || {branch, line: null}, options, who ? who.line : 'no proof or act is recorded for ' + branch);
+  }
+  const list = recentWho(db);
+  return emit(list, options, list.length ? list.map(w => w.branch + ': ' + w.line).join('\n') : 'no proof or act in 24 h');
+}
+
+// A SESSION'S ACT THROUGH THE DOOR (`wa factory land` approving or queueing a branch): one 'factory-act' row, and the
+// starter of the branch's current proof is told when it is another session (noteStarter). Informative only: it
+// authorises nothing and refuses nothing but its usage, and a note that is not posted never changes its exit.
+function commandAct(options) {
+  const verb = String(options.action || '');
+  if (!options.branch || !ACT_VERBS.has(verb) || !options.by) {
+    throw new QueueError('usage: act --branch <name> --action ' + [...ACT_VERBS].join('|') + ' --by <session id> [--id <request id>] [--sha <sha>]', 75, 'usage');
+  }
+  const {db} = open(options);
+  const branch = String(options.branch).replace(/^refs\/heads\//, '').replace(/^origin\//, '');
+  const by = String(options.by);
+  const id = options.id ? String(options.id).replace(/^#/, '') : null;
+  const before = branchWho(db, branch);
+  const row = logRow(db, 0, 'factory-act', JSON.stringify({branch, by, verb, id, sha: options.sha || null, at: now()}));
+  const note = noteStarter({starter: before && before.started_by, actor: by, verb, branch, id});
+  const who = branchWho(db, branch);
+  const noteText = noteLine(note);
+  return emit({branch, row, who, note, note_line: noteText}, options, [who.line, noteText].filter(Boolean).join('\n'));
+}
+
 function commandHistory(options) {
   // THE PROOF RECORDS, AS A TABLE (job 2: "one command that prints the last N records as a table" - the existing verb,
   // not a new script). Same rows the status line counts, one proof per line, newest first.
@@ -3555,9 +3702,11 @@ async function main() {
   else if (command === 'classify') result = commandClassify(options);
   else if (command === 'baseline') result = commandBaseline(options);
   else if (command === 'history') result = commandHistory(options);
+  else if (command === 'who') result = commandWho(options);
+  else if (command === 'act') result = commandAct(options);
   else if (command === 'landing-paths') result = commandLandingPaths(options);
   else if (command === 'seat') result = await commandSeat(options);
-  else throw new QueueError('usage: landing-queue.mjs status|acquire|pin|prune-pins|record|prove|submit|land|preflight|release|reconcile|withdraw|classify|baseline|history|landing-paths|seat [options]', 75, 'usage');
+  else throw new QueueError('usage: landing-queue.mjs status|acquire|pin|prune-pins|record|prove|submit|land|preflight|release|reconcile|withdraw|classify|baseline|history|who|act|landing-paths|seat [options]', 75, 'usage');
   if (result && result.exit) process.exitCode = result.exit;
   // A preflight that ran the checks and found them red is the check's own result, not a refusal: exit 1
   // so a caller can tell it from `0 recorded` and from the named refusals (75) and lane errors (76).

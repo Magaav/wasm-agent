@@ -130,6 +130,26 @@ branch only if it is red alone AND the branch changes a path of a module whose `
 (`factory/module-map.json`). A row that did not run alone is never forgiven. A proof whose every red row was forgiven is
 green, its log says `forgiven <row>: <why>` for each, and its record carries `forgiven`.
 
+**Who proved, who approved, who acted** (session-control C, Victor 16/12: "just informative"). `wa factory land` and
+`wa factory status` (and `--json`) print ONE line per branch: `proof started by <s> · approved by <s> · last <who>
+<action> <age>`. The queue's log table is the one owner (`landing-queue.mjs who [--branch <b>]`): the prover of the
+branch's newest round, the newest approval made through the door, and the newest of those or a landing. The door's own
+acts - an approval, a request queued for the lane - are one `factory-act` row each (`landing-queue.mjs act`). The
+screen shows the two newest branches; `--json` carries every branch acted on in 24 h.
+
+**The starter of a proof is told when another session acts on it.** A prove, an approval or a request by a session
+other than the one that started the branch's current proof posts one note:
+`wa session note <starter> "<actor> approved|queued|re-proved <branch> (#<id>)" --by <actor> --label Factory`
+(`WA_FACTORY_NOTE_BIN` names another binary - the fixtures' stub). It is best-effort: a note that is not posted is a
+line in the answer (`note to <s> NOT posted (...)`), never a failed step. Until `wa session note` is on main
+(change/session-note) every note reads as not posted.
+
+**A session spends its own rounds.** `NEEDS A HUMAN` comes after `WA_PROVE_ROUNDS_MAX` (3) red rounds of the SAME
+session since the branch's last green, and the label names whose they were: `rounds spent by <s>: another session or a
+human may prove it again`. A prove by another session is that fresh review: it runs as its own round 1 and says
+`(a fresh review: <n> round(s) before it were spent by <s>)`. Nothing refuses a prove on its rounds; the factory
+screen's `needs a human` count is still per branch.
+
 ## Batch ledger (first batch, 2026-09-29)
 
 | concern | branch tip | state | evidence carried |
