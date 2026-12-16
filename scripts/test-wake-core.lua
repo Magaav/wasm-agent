@@ -99,9 +99,11 @@ eq(selfloop.finish(row_of(alone.wake.id), true, nil, {}).status, "pending", "a r
 -- A loop with notes and a delivered wake: the evidence the D1 re-arm reads.
 local function loop_session(title, notes)
   local sid = session(title)
-  selfloop.notes_write({ text = notes or "# mission\n- do the next thing" }, ctx(sid))
+  -- The wake first, then the notes: a wake armed AFTER notes that start `done:` reopens the loop (review finding 1),
+  -- so a session whose notes say done wrote them after its last wake.
   local made = selfloop.schedule({ in_seconds = 0, reason = "step 1", prompt = "continue" }, ctx(sid))
   exec("UPDATE self_wakes SET status='delivered', updated_at=? WHERE id=?", { host.now(), made.wake.id })
+  selfloop.notes_write({ text = notes or "# mission\n- do the next thing" }, ctx(sid))
   return sid
 end
 local function held_reason(sid, opts)
@@ -231,5 +233,56 @@ local s9 = loop_session("rearm still true")
 held_reason(s9, { claim_state = FREE })
 eq(selfloop.withdraw_stale_rearm(rearms(s9)[1], host.now(), { claim_state = FREE }), nil,
   "a re-arm with no other wake and no run is left to run")
+
+
+-- 10 (review finding 1). NOTES STILL STARTING `done:` DO NOT KEEP A LOOP CLOSED AFTER A NEW WAKE REOPENED IT.
+local s10 = loop_session("done notes then a new wake", "done: shipped\n# mission")
+check(selfloop.loop_closed_reason(s10) ~= nil, "done: notes close the loop")
+local again = selfloop.schedule({ in_seconds = 0, every_seconds = 60, reason = "new cadence" }, ctx(s10))
+check(again.ok, "a new wake is accepted: " .. json.encode(again))
+eq(selfloop.loop_closed_reason(s10), nil, "the new wake reopens the loop although the notes still start with done:")
+exec("UPDATE self_wakes SET status='dispatching', attempts=1 WHERE id=?", { again.wake.id })
+local rearmed = selfloop.finish(row_of(again.wake.id), true, nil, {})
+eq(rearmed.status, "pending", "so its repeating row re-arms instead of settling as a closed loop")
+eq(rearmed.loop_closed, nil, "and names no closed loop")
+-- Notes rewritten with the marker AFTER that wake close it again.
+selfloop.notes_write({ text = "done: really finished" }, ctx(s10))
+eq(selfloop.loop_closed_reason(s10), "really finished", "done: notes written after the reopen close it again")
+
+-- 11 (review finding 2). wake({done:true}) LEAVES THE NODE'S OWN PROMISES OWED.
+local s11 = loop_session("done keeps node rows")
+local mine = selfloop.schedule({ in_seconds = 600, reason = "model wake" }, ctx(s11))
+selfloop.schedule_once("handle:operator-request:t11", OWNER, s11, "operator decision", "decided", {})
+selfloop.schedule_once("inbox:t11", OWNER, s11, selfloop.INBOX_REASON, selfloop.INBOX_PROMPT, {})
+local pause = dofile("lua/core/deploy_pause.lua")
+local resume = selfloop.schedule({ in_seconds = 60, reason = pause.RESUME_REASON, prompt = "resume" }, ctx(s11))
+local closed11 = selfloop.schedule({ done = true, reason = "goal met" }, ctx(s11))
+check(closed11.ok, "done closes: " .. json.encode(closed11))
+eq(#closed11.cancelled, 1, "only the model's own wake is cancelled")
+eq(closed11.cancelled[1], mine.wake.id, "and it is that wake")
+eq(#closed11.still_owed, 3, "the operator, inbox and resume rows are reported as owed")
+eq(row_of("handle:operator-request:t11").status, "pending", "the operator decision row is untouched")
+eq(row_of("inbox:t11").status, "pending", "the inbox row is untouched")
+eq(row_of(resume.wake.id).status, "pending", "the deploy resume is untouched")
+
+-- 12 (review finding 6). ONLY done:true CLOSES; A NON-BOOLEAN done IS REFUSED BY NAME.
+local s12 = session("done must be boolean")
+local p12 = selfloop.schedule({ in_seconds = 600, reason = "keep me" }, ctx(s12))
+eq(selfloop.schedule({ done = "false", reason = "x" }, ctx(s12)).error, "wake_done_must_be_a_boolean", "done:'false' is refused")
+eq(selfloop.schedule({ done = 0, reason = "x" }, ctx(s12)).error, "wake_done_must_be_a_boolean", "done:0 is refused")
+eq(row_of(p12.wake.id).status, "pending", "and nothing was cancelled")
+local not_done = selfloop.schedule({ done = false, in_seconds = 60, reason = "a plain wake" }, ctx(s12))
+check(not_done.ok and not_done.closed == nil, "done:false schedules a plain wake: " .. json.encode(not_done))
+
+-- 13 (review finding 3). WITHDRAWN RE-ARMS DO NOT USE UP THE RE-ARM LIMIT.
+local s13 = loop_session("superseded rearms")
+for i = 1, selfloop.REARM_LIMIT do
+  exec([[INSERT INTO self_wakes(id,owner,session_id,status,reason,prompt,on_topics,probe,probe_result,event_json,fired_at,
+    created_at,updated_at,attempts,last_error,boot) VALUES(?,?,?,'superseded',?,'','[]','','','',0,?,?,0,'withdrawn','')]],
+    { "s13-" .. i, OWNER, s13, selfloop.REARM_REASON, host.now(), host.now() })
+end
+selfloop.rearm_stopped_loops(host.now(), { idle_seconds = 0, claim_state = FREE })
+local live13 = rows("SELECT * FROM self_wakes WHERE session_id=? AND reason=? AND status='pending'", { s13, selfloop.REARM_REASON })
+eq(#live13, 1, "a session whose earlier re-arms were all withdrawn is still re-armed")
 
 print("ok test-wake-core: " .. checks .. " checks")

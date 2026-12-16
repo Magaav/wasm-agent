@@ -53,8 +53,12 @@ wake { in_seconds: 30, every_seconds: 300, reason: "poll the gate",
   `replaced` the same way. `wake_key_too_long` refuses a longer key; `key` crosses the WIT seam
   (`schedule-request.key`, `schedule-report.replaced`, `wake.key`, `finish-report.superseded-by`).
 * **Closing the loop**: `wake { done: true, reason: "the goal is met" }` takes no time, event, probe, prompt or key
-  (`wake_done_takes_no_schedule` otherwise). It cancels every **pending** wake of the session and answers
-  `{ok, closed: true, reason, cancelled: [ids], still_dispatching: [ids]}` - a running row is reported, never
+  (`wake_done_takes_no_schedule` otherwise); only `done: true` closes, and a `done` that is not a boolean is refused
+  (`wake_done_must_be_a_boolean`). It cancels every **pending wake the model scheduled** and answers
+  `{ok, closed: true, reason, cancelled: [ids], still_dispatching: [ids], still_owed: [ids]}`. The node's own
+  promises to the session - a derived id (`handle:`, `inbox:`, an operator request) or a deploy resume - are never
+  cancelled by it: they are listed in `still_owed` (a derived id cancelled once could never be re-armed by
+  `schedule_once`, so an operator's decision would never wake the session). A running row is reported, never
   claimed cancelled; the calling turn's own row is asked to stop when the turn ends (the same request
   `wake_cancel` records), and no repeating row re-arms while the loop is closed. See "The node's re-arm" below.
 * No cap on how many wakes a session may hold. Concurrency is bounded by the run scheduler's existing
@@ -98,7 +102,10 @@ times in `REARM_WINDOW`), in words that say what happened and how to stop it. It
 | notes that start with `waiting-on-operator:` | `the session waits on the operator` |
 
 * **Closed is undone by working again**: a new `wake`, or a `notes_write` whose text does not start with `done:`,
-  reopens the loop (`self_loop_closed` loses its row). `notes_append` and `notes_compact` do not reopen it.
+  reopens the loop (`self_loop_closed` loses its row, and `self_loop_reopened` records when). Notes that start with
+  `done:` close the loop only when they were written **after** that reopen, so a new wake reopens a loop whose notes
+  still say done, and a repeating wake armed then keeps its cadence. `notes_append` and `notes_compact` do not
+  reopen it. Re-arm rows withdrawn at dispatch (`superseded`) do not count toward `REARM_LIMIT`.
 * **A run in flight is not idle** (amendment 16/12 13:47Z, session b47565fd): a run that spent 50 minutes in one
   blocking wait wrote no message, and message recency alone read it as idle - the re-arm was armed under it.
 * **A re-arm that is no longer true spends no turn**: when its dispatch reaches `run_wake` and the session now has
@@ -383,7 +390,9 @@ The injected guidance (`AGENTS.md`, and the generic prompt's "Long missions" lin
 `scripts/test-wake-core.lua` (self-contained, native path pinned): two same-key wakes leave one pending row and the
 answer names `replaced`; a same-key wake beside a dispatching row is a new row and the running row does not re-arm;
 `wake({done:true})` cancels the pending rows, reports the running one, and the re-arm says `the loop was closed`;
-`done:` notes hold the re-arm and notes without it resume it; wake_list from a wake's own turn marks it `current`
+`done:` notes hold the re-arm and notes without it resume it; a new wake reopens a loop whose notes still start with
+`done:` (and its repeating row re-arms); `done:true` leaves `handle:`/`inbox:`/operator and deploy-resume rows owed
+(`still_owed`); a non-boolean `done` is refused; withdrawn re-arms do not use up the limit; wake_list from a wake's own turn marks it `current`
 and `pending` excludes it; a prompt over 400 bytes is cut in the view only and reaches the wake turn whole; a run in
 flight with no message gets no re-arm; and a re-arm whose session armed its own wake (or has a run in flight) is
 superseded at dispatch with no turn. `scripts/test-selfloop-component.lua` compares the same new shapes (key,

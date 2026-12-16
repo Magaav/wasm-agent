@@ -141,6 +141,12 @@ local SCHEMA = {
     reason TEXT NOT NULL DEFAULT '',
     closed_at REAL NOT NULL
   )]],
+  -- WHEN THE LOOP WAS LAST REOPENED (W2 review fix, 16/12): notes that start `done:` close the loop only when they
+  -- were written AFTER this, so a new wake reopens a loop whose notes still say done (finding 1 of the review).
+  [[CREATE TABLE IF NOT EXISTS self_loop_reopened (
+    session_id TEXT PRIMARY KEY,
+    reopened_at REAL NOT NULL
+  )]],
   -- ITS OWN FACT, NEVER session_presence (mission console-stream, 13/12): that row is one per session, rewritten by
   -- every run, deleted when a run ends, and the landing lane reads its heartbeat as the owner's liveness - a console
   -- beating it would either be erased by the next run or keep a dead owner alive. `owner` is the user the console
@@ -808,7 +814,11 @@ end
 -- wake that was armed reopens a loop the session had closed - arming the next turn is the opposite of done.
 function M.schedule(args, ctx)
   args = args or {}
-  if args.done ~= nil and args.done ~= false then return M.close_loop(args, ctx) end
+  if args.done ~= nil and type(args.done) ~= "boolean" then
+    return { error = "wake_done_must_be_a_boolean", effect = "none",
+      note = "done:true closes this session's loop; leave done out (or false) to arm a wake." }
+  end
+  if args.done == true then return M.close_loop(args, ctx) end
   local answer = schedule_wake(args, ctx)
   if type(answer) == "table" and answer.ok and type(answer.wake) == "table" then
     M.reopen_loop(tostring((ctx or {}).session_id or args.session_id or ""))
@@ -2325,16 +2335,32 @@ function M.loop_closed_reason(session_id, notes)
   M.setup()
   local row = query("SELECT reason FROM self_loop_closed WHERE session_id=?", { session_id })[1]
   if row then return tostring(row.reason or "") end
-  if notes == nil then notes = M.notes_text(session_id) end
+  local written_at
+  if notes == nil then
+    local stored = notes_row(session_id)
+    notes = stored and stored.text or ""
+    written_at = stored and tonumber(stored.updated_at) or nil
+  end
   local said = M.done_in_notes(notes)
-  if said ~= nil then return said ~= "" and said or "the notes start with done:" end
-  return nil
+  if said == nil then return nil end
+  -- A wake armed after the notes were written reopened the loop (review finding 1): the marker is older than it.
+  local reopened = query("SELECT reopened_at FROM self_loop_reopened WHERE session_id=?", { session_id })[1]
+  if reopened then
+    if written_at == nil then
+      local stored = notes_row(session_id)
+      written_at = stored and tonumber(stored.updated_at) or nil
+    end
+    if written_at ~= nil and written_at < (tonumber(reopened.reopened_at) or 0) then return nil end
+  end
+  return said ~= "" and said or "the notes start with done:"
 end
 
 function M.reopen_loop(session_id)
   session_id = tostring(session_id or "")
   if session_id == "" then return false end
   local ok, changed = pcall(exec, "DELETE FROM self_loop_closed WHERE session_id=?", { session_id })
+  pcall(exec, [[INSERT INTO self_loop_reopened(session_id, reopened_at) VALUES(?,?)
+    ON CONFLICT(session_id) DO UPDATE SET reopened_at=excluded.reopened_at]], { session_id, schedule_clock() })
   return ok and type(changed) == "table" and (tonumber(changed.changes) or 0) > 0 or false
 end
 
@@ -2355,19 +2381,34 @@ function M.close_loop(args, ctx)
   if #reason > 500 then return { error = "wake_reason_too_long", effect = "none" } end
   local now = schedule_clock()
   local own = turn_wake_id(ctx)
-  local cancelled, still = {}, {}
-  local rows = query([[SELECT id, status FROM self_wakes WHERE session_id=? AND status IN ('pending','dispatching')
+  local cancelled, still, owed = {}, {}, {}
+  local resume_reason
+  do
+    local loaded, pause = pcall(dofile, "lua/core/deploy_pause.lua")
+    if loaded and type(pause) == "table" then resume_reason = pause.RESUME_REASON end
+  end
+  local rows = query([[SELECT id, status, reason FROM self_wakes WHERE session_id=? AND status IN ('pending','dispatching')
     ORDER BY created_at]], { session.id })
   for _, row in ipairs(rows) do
     local id = tostring(row.id)
     local moved = { changes = 0 }
-    if row.status == "pending" then
+    -- ONLY THE MODEL'S OWN WAKES ARE CLOSED (review finding 2, 16/12). A row with a derived id (`handle:`, `inbox:`,
+    -- an operator request) or a deploy resume is the node's promise to this session - an operator's decision, a
+    -- result, a resume after a swap - and `schedule_once` can never re-arm a derived id it cancelled. Those stay
+    -- owed and are reported (`still_owed`).
+    local node_owned = id:find(":", 1, true) ~= nil or (resume_reason ~= nil and tostring(row.reason or "") == resume_reason)
+    if node_owned then
+      owed[#owed + 1] = id
+    elseif row.status == "pending" then
       moved = exec([[UPDATE self_wakes SET status='cancelled', due_at=NULL, last_error=?, updated_at=?
         WHERE id=? AND status='pending']], { slug("the loop was closed: " .. reason), now, id })
     end
     if (tonumber(moved.changes) or 0) == 1 then
       cancelled[#cancelled + 1] = id
-    else
+    end
+    if node_owned then
+      -- reported above, untouched
+    elseif (tonumber(moved.changes) or 0) ~= 1 then
       -- A running turn is not cancelled by a call that cannot observe it. Its own turn's row is asked to stop when
       -- the turn ends (the same request `wake_cancel` records); any other one is reported, and `M.finish` will not
       -- re-arm it while the loop is closed.
@@ -2380,7 +2421,7 @@ function M.close_loop(args, ctx)
   exec([[INSERT INTO self_loop_closed(session_id, owner, reason, closed_at) VALUES(?,?,?,?)
     ON CONFLICT(session_id) DO UPDATE SET owner=excluded.owner, reason=excluded.reason, closed_at=excluded.closed_at]],
     { session.id, owner, reason, now })
-  return { ok = true, closed = true, reason = reason, cancelled = cancelled, still_dispatching = still }
+  return { ok = true, closed = true, reason = reason, cancelled = cancelled, still_dispatching = still, still_owed = owed }
 end
 
 -- IS A RUN OF THIS SESSION IN FLIGHT? (amendment 16/12 13:47Z, measured on session b47565fd): a run that spent 50
@@ -2452,7 +2493,7 @@ function M.rearm_stopped_loops(now, opts)
       local session = query("SELECT ended_at, objective, parent_session_id, user_id FROM sessions WHERE id=?",
         { session_id })[1]
       local already = query([[SELECT COUNT(*) AS n FROM self_wakes
-        WHERE session_id=? AND reason=? AND created_at>=?]], { session_id, M.REARM_REASON, now - window })[1]
+        WHERE session_id=? AND reason=? AND created_at>=? AND status<>'superseded']], { session_id, M.REARM_REASON, now - window })[1]
       local quiet = now - (tonumber(newest and newest.at) or 0)
       local closed = M.loop_closed_reason(session_id, row.notes)
       if closed then why = "the loop was closed: " .. closed
