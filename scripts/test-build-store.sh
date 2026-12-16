@@ -64,6 +64,17 @@ d=$(wa_build_store_get "$k0" components) || d=''
 [ -n "$d" ] && [ "$(cat "$d/set/x.wasm" 2>/dev/null)" = first ] && ok || fail "get does not return what put wrote: '$d'"
 wa_build_store_put "$k0" components "$T/set-b" 'second writer' && ok || fail "a second put of the same key is not an error"
 [ "$(cat "$d/set/x.wasm")" = first ] && ok || fail "a second writer replaced the first entry"
+# Simulate a later proof after the legacy sweep grace period, in the fixture only.
+(
+  export WA_BUILD_THIS_TREE="$R" WA_BUILD_SWEEP=1 WASM_AGENT_BUILD_GRACE=0
+  wa_build_known_trees() { printf '%s\n' "$R"; }
+  mkdir -p "$(wa_build_root)/old-layout"
+  wa_build_sweep --quiet >/dev/null
+  test ! -e "$(wa_build_root)/old-layout" &&
+    test "$(wa_build_store_get "$k0" components)" = "$d" &&
+    test "$(cat "$d/set/x.wasm")" = first
+) && ok || fail "sweep must remove legacy output while preserving the shared component set"
+wa_build_deletable "$(wa_build_store_root)" island && fail "store allowed as a legacy island" || ok
 # an entry without .complete is not an entry
 mkdir -p "$(wa_build_store_root)/components/halfwritten/set"
 wa_build_store_get halfwritten components >/dev/null && fail "a directory with no .complete was believed" || ok
