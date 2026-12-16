@@ -340,7 +340,7 @@ local function run(body)
   local memory = dofile("lua/core/memory.lua") memory.setup()
   local tools = dofile("lua/core/tools.lua")
   local ctx = { user_id = "master" }
-  local result = at_dispatch(tools, memory, 
+  local result = at_dispatch(tools, memory,
     { node = id_b.node_id, capability = "read", path = home_b .. "/pics/shared.png" }, "master", ctx)
   ok(type(result) == "table", "the peer read answered: " .. tostring(result))
   ok(result.error == nil, "a picture from a peer is not refused: " .. json.encode(result):sub(1, 900))
@@ -398,7 +398,7 @@ print(len(png))
   local produced = tonumber(tostring(generated_out or ''):match('(%d+)%s*$') or '') or 0
   if generated == 0 and produced > 1000000 then
     local big_path = home_b .. '/pics/big.png'
-    local big = at_dispatch(tools, memory, 
+    local big = at_dispatch(tools, memory,
       { node = id_b.node_id, capability = 'read', path = big_path }, 'master', ctx)
     ok(type(big) == 'table' and big.error == nil,
       'a picture past the inline cap is not refused any more: ' .. json.encode(big):sub(1, 700))

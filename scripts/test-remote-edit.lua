@@ -126,7 +126,7 @@ check(read.truncated == true and type(read.version) == "string", "the peer page 
 --    peer's record is keyed by the caller node and refused exactly this edit.
 local other = { session_id = memory.start_session("", "remote edit two", { user_id = "master" }),
   user_id = "master", changes = changeset.new() }
-local stranger = at_dispatch(tools, memory, 
+local stranger = at_dispatch(tools, memory,
   { node = PEER, capability = "edit", path = big,
     edits = { { old_text = "line 2500", new_text = "line 2500 TWO" } } }, "master", other)
 check(stranger.applied == true,
