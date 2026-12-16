@@ -255,6 +255,14 @@ never told "still running" with nothing it can do about it.
   sees them: default 60 s, 0..300 s, and effectively `min(wait_s, 300, the script's remaining time minus
   a margin)`. A wait never outlives the script that started it; a `wait_s` that is not a number is
   refused by name (`invalid_wait_s`), never quietly replaced with the default.
+* ONE COMMAND TOOL, ONE HANDLE (bash contract step 5, 15/12): a model starts work with
+  `tools.bash({command, wait_s:0})` and resumes the handle with `wait(op)`, `read(op, {offset, limit, stream})`,
+  `cancel(op)` and `pending()` - on a peer's handle the same calls, routed by the handle's record.
+  `wait(op)` with no `wait_s` BLOCKS until the op settles (no early pending answer, no poll loop), and a
+  command that exited non-zero throws exactly as the direct call does (lua/core/bash_fails.lua; `nothrow`
+  on the start or the wait returns it). `read(op)` is one `operation read` page (`tools.read_op` is the same
+  call: `tools.read` is the file tool). `operation` is not in a code-mode model's list any more; a script
+  that still calls it is answered with a one-line `retiring` hint until 2027-01-31 (lua/core/retired.lua).
 * `wait(op | [ops], {wait_s, until:"all"|"any"})` is the one resume: 1..20 ops, one entry per op in the
   order asked, **in the same shape a direct call answers** (21/11, "one result shape"; true for a
   command since 23/11, above). A settled entry

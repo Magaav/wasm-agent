@@ -54,4 +54,40 @@ function M.verb_text(argv)
     .. "\n  use: " .. entry.use .. " [--commit <sha>]   (wa factory --help lists the seven verbs)"
 end
 
+-- A TOOL LEAVING THE MODEL'S LIST, WITH A WINDOW (law 21: a migration with an owner and a removal date beside it).
+-- `operation` stays the node's - the operator, a peer's adoption of a long bash, fleetview and the pending layer
+-- all dispatch it - but a model is given ONE command tool (bash contract step 5, Victor 29/11 + 15/12: measured
+-- 29/11, 12,407 operation calls beside 71,957 bash calls, 283 of them an invented action). Until the window
+-- closes a script that still writes tools.operation(...) is answered, with the one-line hint below; after it the
+-- name is refused BY NAME with the same sentence (codemode's unknown-name answer and envelope's), and the
+-- dispatcher - the node's own caller - is untouched either way. Owner of the model-side spelling:
+-- lua/core/codemode_pending.lua (wait/read/cancel/pending). Removal date of the window: 2027-01-31.
+M.WINDOW = {
+  operation = { closes = '2027-01-31',
+    use = 'bash({command, wait_s:0}) starts work; wait(op) waits for it, read(op, {offset}) pages its output, cancel(op) stops it, pending() lists it' },
+}
+
+local function today() return os.date('!%Y-%m-%d') end
+
+-- Is <name> leaving the model's list and still answered? `now` (YYYY-MM-DD, UTC) is for a test.
+function M.window_open(name, now)
+  local entry = M.WINDOW[name]
+  if not entry then return false end
+  return tostring(now or today()) <= entry.closes
+end
+
+-- The one line a call made during the window carries, or nil.
+function M.window_hint(name, now)
+  if not M.window_open(name, now) then return nil end
+  local entry = M.WINDOW[name]
+  return 'tools.' .. name .. ' leaves the model\'s tools on ' .. entry.closes .. ': ' .. entry.use
+end
+
+-- The refusal once the window has closed, or nil (still open, or not a name with a window).
+function M.window_closed_text(name, now)
+  local entry = M.WINDOW[name]
+  if not entry or M.window_open(name, now) then return nil end
+  return 'retired: ' .. name .. ' left the model\'s tools on ' .. entry.closes .. ' - ' .. entry.use
+end
+
 return M

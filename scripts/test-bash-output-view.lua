@@ -110,7 +110,9 @@ for _, call in ipairs({ { name = 'the script', run = script, bytes = true, stder
   -- 5. The hint: only now, and the call it names works.
   check(type(long.output_hint) == 'string', call.name .. ': a truncated answer carries the hint')
   check(not has(long.output_hint, 'output=true'), call.name .. ': which no longer names an argument bash does not take')
-  local id, stream, offset = long.output_hint:match('operation {action="read", id="([^"]+)", stream="(%a+)", offset=(%d+)}')
+  -- The one spelling a script reads on with (bash contract step 5): read(op, {stream, offset}); its page is
+  -- operation read's (lua/core/codemode_pending.lua M.read), which is what answers below.
+  local id, stream, offset = long.output_hint:match('read%("([^"]+)", {stream:"(%a+)", offset:(%d+)}%)')
   check(id ~= nil and stream == 'stdout', call.name .. ': it names a call, with an id and a stream: ' .. long.output_hint)
   check(id == long.operation_id, call.name .. ': the id is this command\'s own: ' .. tostring(id) .. ' vs ' .. tostring(long.operation_id))
   local page = dispatch('operation', { action = 'read', id = id, stream = stream, offset = tonumber(offset), limit = 64 })

@@ -255,11 +255,17 @@ local function generic_sections(role, declared, available)
   -- or when to stop and ask. They are stated once in the frozen prefix, so they cost their bytes on the
   -- first request of a session and nothing after that (docs/AGENT-LOOP.md, docs/PROMPT-CACHE.md).
   local operation, bash = ref("operation"), ref("bash")
+  local log = bash and (" and whose log the next " .. bash .. " call cannot see") or ""
   if operation then
-    local log = bash and (" and whose log the next " .. bash .. " call cannot see") or ""
     s.work = s.work .. "\n- Long work (a build, a test suite, a migration) is supervised, never a background `&` shell call"
       .. " whose process dies with the call that started it" .. log .. ": start it with " .. operation
       .. ", then read, await or cancel it."
+  elseif bash and (declared.run or declared.codemode) then
+    -- ONE COMMAND TOOL (bash contract step 5): a script's model has no `operation` in its list, so the same rule
+    -- names the one handle it does have - started by bash, resumed by the sandbox's own wait/read/cancel.
+    s.work = s.work .. "\n- Long work (a build, a test suite, a migration) is supervised, never a background `&` shell call"
+      .. " whose process dies with the call that started it" .. log .. ": start it with `tools.bash({command, wait_s:0})`,"
+      .. " then wait(op), read(op) or cancel(op) it."
   end
   s.work = s.work .. "\n- Verify with the cheapest check that can fail first, before a whole suite or a rebuild, "
     .. "and say what you ran and what you could not."

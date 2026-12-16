@@ -182,7 +182,9 @@ check(timed_out.retryable==true,'it is still marked retryable: the action may no
 -- under the relay cap. Round 2 said `wait_s:300`, which is not a parameter of any tool and which the relay
 -- would cut at 60 s. Both numbers are read from the code here, never written twice in this file.
 local operation_schema
-for _,s in ipairs(tools.all('master'))do if s['function'].name=='operation' then operation_schema=s['function'] end end
+-- The node's catalogue, not the model's list: since one-command-tool a master script's model is not offered
+-- `operation`, and the peer's operation tool the note names is the node's own (lua/core/retired.lua WINDOW).
+for _,s in ipairs(tools.catalog('master'))do if s['function'].name=='operation' then operation_schema=s['function'] end end
 check(operation_schema and operation_schema.parameters.properties.wait_ms,'the operation tool really takes wait_ms')
 local wait_max=operation_schema.parameters.properties.wait_ms.maximum
 check(wait_max==nodes.OPERATION_AWAIT_MAX_MS,'the pinned maximum is the schema own ('..tostring(wait_max)..' ms)')

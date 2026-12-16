@@ -63711,6 +63711,17 @@
       "checks": [
         "orphan-tests"
       ]
+    },
+    {
+      "id": "row-one-command-tool",
+      "kind": "test",
+      "paths": [
+        "scripts/test-one-command-tool.lua"
+      ],
+      "checks": [
+        "scripts/test-one-command-tool.lua"
+      ],
+      "note": "a Lua row: changing it re-runs only itself"
     }
   ]
 }

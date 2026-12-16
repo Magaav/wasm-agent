@@ -1133,7 +1133,11 @@ function M.all(role,ctx,memory)
   local email=nil
   for _, item in ipairs(M.catalog(role)) do
     local name=item['function'].name
-    local visible=not PROMPT_HIDDEN[name] and (name~='codemode' or code)
+    -- A tool leaving the MODEL's list (lua/core/retired.lua WINDOW) is out of the prompt, the declared surface,
+    -- searchTools and capabilities - and still in the catalogue, so the node, a peer and a profile that names it
+    -- keep it. A script is still answered during the window (M.transition). Only where code mode is on: the
+    -- spelling that replaces it (wait/read/cancel on a bash handle) exists only inside a script.
+    local visible=not PROMPT_HIDDEN[name] and not (code and retired_lib.WINDOW[name]) and (name~='codemode' or code)
     if visible and EMAIL_TOOLS[name] then
       if email==nil then email=email_served() end
       visible=email
@@ -1141,6 +1145,25 @@ function M.all(role,ctx,memory)
     if visible then shown[#shown + 1] = item end
   end
   return shown
+end
+
+-- The schemas a SCRIPT may still call while their window is open (lua/core/retired.lua): the model's list does
+-- not show them, a script that spells one is answered with the one-line hint codemode attaches. Appended to a
+-- copy of <list>, never to M.all's own answer.
+function M.transition(list,role)
+  local out={}
+  for _,item in ipairs(list or {}) do out[#out+1]=item end
+  for _,item in ipairs(M.catalog(role)) do
+    local name=item['function'].name
+    if retired_lib.window_open(name) then out[#out+1]=item end
+  end
+  return out
+end
+
+-- The catalogue a MASTER's script is built from: the model's list and the names still in their window. One
+-- function, so the dispatcher's run branch and a row that drives codemode.run itself build the same thing.
+function M.script_catalog(role,ctx,memory)
+  return M.transition(M.all(role,ctx,memory),role)
 end
 
 function M.envelope(role,ctx)
@@ -2527,9 +2550,11 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       args=call
     end
     local catalog=routed_catalog() or M.all(role)
+    -- A master's script keeps the names in their window (M.transition); a child's catalogue is its profile's.
+    if not ctx.subagent then catalog=M.transition(catalog,role) end
     local execution=M.discovery_execution(memory,ctx)
     return dofile('lua/core/codemode.lua').run(memory,args,role,ctx,catalog,function()
-      return ctx.subagent and M.all_for(ctx.subagent.allowed or {},role,ctx,memory) or M.all(role,ctx,memory)
+      return ctx.subagent and M.all_for(ctx.subagent.allowed or {},role,ctx,memory) or M.script_catalog(role,ctx,memory)
     end,function(target,parameters,fragment)
       local old,nested=ctx.tool_arguments_json,ctx.codemode_nested;ctx.tool_arguments_json=fragment;ctx.codemode_nested=true
       local ok,value=pcall(M.dispatch,memory,target,parameters,role,ctx);ctx.tool_arguments_json=old;ctx.codemode_nested=nested

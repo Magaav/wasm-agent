@@ -491,7 +491,9 @@ end
 ok(audited, "the Fleet View grant is written to the journal with its surface")
 -- The tool schema offers the scope, and the sentence says who may use it.
 local operation_tool
-local catalogue = tools.all('master') or {}
+-- The node's catalogue: since one-command-tool a master script's model is not offered `operation`, but the
+-- tool, its scope and its audit are the node's and the operator's (lua/core/retired.lua WINDOW).
+local catalogue = tools.catalog('master') or {}
 for _, item in ipairs(catalogue) do
   if type(item) == 'table' and item['function'] and item['function'].name == 'operation' then operation_tool = item['function'] end
 end

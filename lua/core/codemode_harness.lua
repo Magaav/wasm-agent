@@ -331,12 +331,15 @@ return {
   /* The script helpers are reachable as tools.<name> too (14/11: tools.searchTools(...) read as "not a tool"): one name, wherever the model reaches for it. */
   var helpers={ searchTools:makeGlobal('searchTools',G.searchTools), describeTool:makeGlobal('describeTool',G.describeTool), showCall:makeGlobal('showCall',G.showCall), describe:makeGlobal('describe',G.describe), results:results, parallel:parallel, vars:vars.proxy };
   /* factory-boring item 26 (measured 13-14/12): hints say wait(op) and a script wrote tools.wait(op), which answered "tools.wait is not a tool here". The globals that resume, stop, list and pause are the same functions under tools.*, resolved when called, so the measured spelling runs instead of failing. */
-  ['wait','cancel','pending'].forEach(function(name){ helpers[name]=function(){ var own=globalThis[name]; if(typeof own!=='function'){ throw new TypeError(name+'() is not available in this script'); } return own.apply(null,arguments); }; });
+  /* read(op) is the one global whose name a tool already has (tools.read reads a FILE), so its tools.* spelling is read_op: the file tool keeps its name, the stream page keeps its own. */
+  [['wait','wait'],['cancel','cancel'],['pending','pending'],['read_op','read']].forEach(function(pair){ var alias=pair[0], name=pair[1]; helpers[alias]=function(){ var own=globalThis[name]; if(typeof own!=='function'){ throw new TypeError(name+'() is not available in this script'); } return own.apply(null,arguments); }; });
+  /* ONE FAILURE RULE (bash contract step 5): wait(op) on a command that exited non-zero rejects as the direct call does, and the caught error carries the same fields (commandFields), so the script's own wait is this wrapper, under both spellings. */
+  var rawWait=helpers.wait; helpers.wait=function(){ return commandFields(rawWait.apply(null,arguments)); };
   helpers.sleep=timerSleep;
   var boundTools=wrapTools(G.tools,helpers), boundConsole=makeConsole(G.console);
   vars.bind({ tools:boundTools, console:boundConsole, results:results, parallel:parallel, searchTools:helpers.searchTools });
   var drain=timerDrain();
-  var value=await body(boundTools,boundConsole,helpers.searchTools,helpers.describeTool,helpers.showCall,makeGlobal('capabilities',G.capabilities),helpers.describe,results,parallel,text,store,load,image,G.exit,G.ALL_TOOLS,vars.proxy,btoa,atob,setTimeoutFn,clearTimerFn,setIntervalFn,clearTimerFn,setImmediateFn,timerSleep);
+  var value=await body(boundTools,boundConsole,helpers.searchTools,helpers.describeTool,helpers.showCall,makeGlobal('capabilities',G.capabilities),helpers.describe,results,parallel,text,store,load,image,G.exit,G.ALL_TOOLS,vars.proxy,btoa,atob,setTimeoutFn,clearTimerFn,setIntervalFn,clearTimerFn,setImmediateFn,timerSleep,helpers.wait);
   var out=await settleAll(value);
   timers.stopped=true;
   timerSignal();
@@ -379,7 +382,7 @@ local ONE = join(SOURCE)
 -- The session's variables arrive as `{name: bytes}` on line 1 (names are identifiers and sizes integers,
 -- so the text holds no newline and the script's line numbers do not move).
 local OPEN = ONE .. ";return await __h.enter("
-local BODY = ",async function(tools, console, searchTools, describeTool, showCall, capabilities, describe, results, parallel, text, store, load, image, exit, ALL_TOOLS, vars, btoa, atob, setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, sleep){{"
+local BODY = ",async function(tools, console, searchTools, describeTool, showCall, capabilities, describe, results, parallel, text, store, load, image, exit, ALL_TOOLS, vars, btoa, atob, setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, sleep, wait){{"
 M.prologue = OPEN .. "{}" .. BODY
 M.epilogue = "\n}});"
 
