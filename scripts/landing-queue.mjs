@@ -2093,22 +2093,30 @@ async function commandProve(options) {
           + '\n  Yours to resolve, in ' + worktree.path + ': ' + not
           + '\n  The merge was aborted and nothing was proven, enqueued, merged into main or pushed.', 75, 'prove_conflict');
       }
-      // DERIVED FILES FOLLOW THE MERGE (factory-root 15/12): main's change and the branch's are each correct alone, and
-      // a generated file (lua/core/refusal_codes.lua, the wit deps) can be stale only on the merged tree - 8 proofs on
-      // 15/12 went red on exactly that. scripts/regenerate.sh is the one owner of "what is derived"; what it wrote goes
-      // into the merge commit, the way lua/core/land.lua M.regenerate does at the landing.
-      const regen = fs.existsSync(path.join(worktree.path, 'scripts', 'regenerate.sh'))
-        ? spawnSync('bash', ['scripts/regenerate.sh', '--quiet'], {cwd: worktree.path, encoding: 'utf8', timeout: 600000})
-        : {status: 0, stdout: ''};
-      const regenChanged = String(regen.stdout || '').split('\n').map(l => /^regenerate: changed (\S+)$/.exec(l)).filter(Boolean).map(m => m[1]);
-      if (regen.status !== 0) quiet('prove ' + branch + ': regenerate after the merge FAILED (exit ' + regen.status + '): ' + String(regen.stdout || regen.stderr || '').trim().split('\n').slice(-3).join(' | ') + ' - the proof goes on and its rows name it');
-      else if (regenChanged.length) {
-        spawnSync('git', ['-C', worktree.path, 'add', '--', ...regenChanged], {encoding: 'utf8'});
-        const amend = spawnSync('git', ['-C', worktree.path, '-c', 'user.name=' + identity.name, '-c', 'user.email=' + identity.email,
-          'commit', '-q', '--amend', '--no-edit'], {encoding: 'utf8'});
-        quiet('prove ' + branch + ': regenerated after the merge: ' + regenChanged.join(', ') + (amend.status === 0 ? ' (in the merge commit)' : ' (amend FAILED: ' + String(amend.stderr || '').trim() + ')'));
-      }
-      head = gitOk(worktree.path, ['rev-parse', 'HEAD']).trim();
+    }
+    // DERIVED FILES FOLLOW THE TREE THAT IS PROVEN (factory-root 15/12, law 22): main's change and the branch's are each
+    // correct alone, and a generated file (lua/core/refusal_codes.lua, the wit deps) can be stale only on the merged
+    // tree - 8 proofs on 15/12 went red on exactly that. scripts/regenerate.sh is the one owner of "what is derived".
+    // It runs on EVERY proof, not only after a merge: measured 15/12, the item-29 branch (5fbd70d1b) and
+    // bash-fails-loudly (03759fa20) were stale on their OWN codes, or had merged main by hand, so no merge happened here
+    // and test-refusal-contract went red after a full proof, each fixed by hand with gen-refusal-codes --write. What it
+    // wrote goes into the merge commit when this proof made one (as lua/core/land.lua M.regenerate does at the
+    // landing), else into one commit of its own on the branch - the same class of write as the merge commit.
+    const madeMerge = contains.status !== 0;
+    const regen = fs.existsSync(path.join(worktree.path, 'scripts', 'regenerate.sh'))
+      ? spawnSync('bash', ['scripts/regenerate.sh', '--quiet'], {cwd: worktree.path, encoding: 'utf8', timeout: 600000})
+      : {status: 0, stdout: ''};
+    const regenChanged = String(regen.stdout || '').split('\n').map(l => /^regenerate: changed (\S+)$/.exec(l)).filter(Boolean).map(m => m[1]);
+    if (regen.status !== 0) quiet('prove ' + branch + ': regenerate' + (madeMerge ? ' after the merge' : '') + ' FAILED (exit ' + regen.status + '): ' + String(regen.stdout || regen.stderr || '').trim().split('\n').slice(-3).join(' | ') + ' - the proof goes on and its rows name it');
+    else if (regenChanged.length) {
+      spawnSync('git', ['-C', worktree.path, 'add', '--', ...regenChanged], {encoding: 'utf8'});
+      const write = spawnSync('git', ['-C', worktree.path, '-c', 'user.name=' + identity.name, '-c', 'user.email=' + identity.email,
+        'commit', '-q', ...(madeMerge ? ['--amend', '--no-edit'] : ['-m', 'regenerate derived files: ' + regenChanged.join(', ') + ' (scripts/regenerate.sh, run by prove)'])], {encoding: 'utf8'});
+      quiet('prove ' + branch + ': regenerated' + (madeMerge ? ' after the merge' : '') + ': ' + regenChanged.join(', ')
+        + (write.status === 0 ? (madeMerge ? ' (in the merge commit)' : ' (in a commit of its own)') : ' (commit FAILED: ' + String(write.stderr || '').trim() + ')'));
+    }
+    head = gitOk(worktree.path, ['rev-parse', 'HEAD']).trim();
+    if (contains.status !== 0) {
       // The merge is a commit like any other: it carries the repository's identity, author and committer.
       quiet('prove ' + branch + ': merged origin/main ' + base.slice(0, 12) + ' into the branch at ' + head.slice(0, 12) + ' as ' + identity.name + ' <' + identity.email + '> (job 1a)');
     }

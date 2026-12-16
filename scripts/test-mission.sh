@@ -1078,4 +1078,36 @@ kill -0 "$OURS" 2>/dev/null && fail "the EXIT sweep left the runner it started (
 kill -0 "$FOREIGN" 2>/dev/null && ok || fail "the EXIT sweep killed pid $FOREIGN, which no pid file can prove is its own (a number the kernel re-used)"
 kill "$FOREIGN" 2>/dev/null
 
+# ================================================================ law 22 (15/12): prove from a wa session. Two traps,
+# each caught twice. (1) The proof inherited WASM_AGENT_IN_TURN / WASM_AGENT_PROVENANCE from the session that ran
+# `mission.sh prove`, so install-guards and update-two-truths refused 'inside a turn' and a 28-minute proof was red for
+# where it ran. (2) A mission whose worker had ended (no run.lock session, no presence row) was refused with 'no session
+# id' while the calling session was right there. A stub landing-queue.mjs records what the proof was started with.
+PREPO=$WORK/prove-repo PTRACE=$WORK/prove-trace PHOME=$WORK/prove-home
+mkdir -p "$PREPO/scripts" "$PHOME" "$MISSIONS/proveend" "$WORK/proveend-wt"
+cat > "$PREPO/scripts/landing-queue.mjs" <<'STUB'
+import fs from 'node:fs';
+fs.writeFileSync(process.env.PTRACE, JSON.stringify({argv: process.argv.slice(2),
+  in_turn: process.env.WASM_AGENT_IN_TURN ?? null, provenance: process.env.WASM_AGENT_PROVENANCE ?? null}));
+STUB
+printf "BRANCH='mission/proveend'\nWT='%s'\n" "$WORK/proveend-wt" > "$MISSIONS/proveend/env"
+CALLER=99999999-8888-7777-6666-555555555555
+run_prove() { # <provenance> - the session that asks: a turn of the orchestrator, or spawned work
+  rm -f "$PTRACE"
+  env -u WASM_AGENT_SESSION_ID -u WA_SESSION_ID HOME="$PHOME" PTRACE="$PTRACE" WA_OPERATION_SESSION=$CALLER \
+    WASM_AGENT_IN_TURN=1 WASM_AGENT_PROVENANCE="$1" MISSION_REPO=$PREPO MISSIONS_DIR=$MISSIONS \
+    MISSIONS_TARGET_ROOT=$TARGET MISSIONS_TOOLCHAIN=$WORK/toolchain WA_BIN=$WORK/bin/wa MISSION_NODE_HOME=$NODEHOME \
+    bash "$MISSION" prove proveend 2>&1
+}
+out=$(run_prove orchestrator); rc=$?
+[ "$rc" = 0 ] && [ -f "$PTRACE" ] || fail "prove of a mission whose worker ended refused instead of using the calling session (rc=$rc): $out"
+ok
+has "$(cat "$PTRACE")" "\"--owner\",\"$CALLER\"" 'the proof is owned by the calling top-level session'
+has "$(cat "$PTRACE")" '"in_turn":null' 'the proof starts without WASM_AGENT_IN_TURN'
+has "$(cat "$PTRACE")" '"provenance":null' 'the proof starts without WASM_AGENT_PROVENANCE'
+# ...and spawned work is still not believed about its session: the caller is read BEFORE the environment is cleaned.
+out=$(run_prove child) && fail "a subagent's exported session was believed as the proof's owner: $out" || ok
+has "$out" 'no session id for proveend' 'a child with no session of its own is refused by name'
+[ -f "$PTRACE" ] && fail 'the refused prove still started a proof' || ok
+
 printf 'mission fixture: %s checks ok\n' "$checks"
