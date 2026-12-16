@@ -9,12 +9,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
+import {DatabaseSync} from 'node:sqlite';
 import {createQueueFixture, detachUnderWaCli} from './lib/landing-queue-fixture.mjs';
 import {parseChanged, NOT_SOURCE} from './parse-check.mjs';
 
 await detachUnderWaCli(import.meta.url);
 const fx = createQueueFixture({part: 'prove'});
-const {CLI, WORK, CANONICAL, SIDE, ENV, SESSION, check, git, q, qJson, rowIdOf, lander, fixture, branch} = fx;
+const {CLI, WORK, CANONICAL, SIDE, ENV, SESSION, OTHER, LEDGER, check, git, q, qJson, rowIdOf, lander, fixture, branch} = fx;
 
   // THE WORKER IS THE PROVER (lease-is-seconds, Fable 01/12). Measured on this node (landing-queue log #280-#296): 10
 // of 12 landings held the lease 223-1522 s, median 325 s, because the merged tree's checks ran ON the lease. So the
@@ -282,6 +283,78 @@ async function proveLane() {
   check('(the fixture proves it green after the rounds)', prove('change/prove-red', TREE4).status === 0);
   const greenStatus = q(['status']).stdout;
   check('...and a green proof takes the branch off the needs-a-human line', /needs a human: 0/.test(greenStatus), greenStatus);
+
+  // WHO PROVED, WHO APPROVED, WHO ACTED (session-control C, Victor 16/12: "just informative"). Measured 16/12: session
+  // 19fbb350 approved and landed (#638) a proof session 7b270076 had started, and 7b270076 learned it only from a
+  // transcript. The queue's log names every prover; a door's act is one row more; the starter is told once per act by
+  // another session, best-effort; and a session's rounds are its own, so another session's prove after "NEEDS A HUMAN"
+  // is the fresh review the label asked for. The note binary is a stub that writes its argv, one call per line.
+  {
+    const t0 = Math.floor(Date.now() / 1000);
+    const ledger = new DatabaseSync(LEDGER);
+    ledger.prepare('INSERT OR REPLACE INTO sessions VALUES(?,?,?,?)').run(OTHER, t0 - 60, null, t0);
+    ledger.close();
+    const NOTES = path.join(WORK, 'who-notes');
+    const NOTE_BIN = path.join(WORK, 'wa-note-stub');
+    fs.writeFileSync(NOTE_BIN, '#!/usr/bin/env bash\n(IFS="|"; printf "%s\\n" "$*") >> ' + JSON.stringify(NOTES) + '\nexit "${STUB_NOTE_EXIT:-0}"\n');
+    fs.chmodSync(NOTE_BIN, 0o755);
+    const notes = () => runsOf(NOTES);
+    const noteOf = (to, text, by) => ['session', 'note', to, text, '--by', by, '--label', 'Factory'].join('|');
+    const proveAs = (owner, name, tree, env = {}) => spawnSync(process.execPath, [CLI, 'prove', '--branch', name, '--worktree', tree, '--owner', owner, '--repo', CANONICAL],
+      {encoding: 'utf8', env: {...ENV, WA_FACTORY_NOTE_BIN: NOTE_BIN, ...env}, timeout: 180000});
+    const act = (args, env = {}) => q(['act', ...args], {env: {WA_FACTORY_NOTE_BIN: NOTE_BIN, ...env}});
+    const S1 = SESSION.slice(0, 8), S2 = OTHER.slice(0, 8);
+    // `landing-queue: ` is the prefix of every line the queue says.
+    const whoRe = (started, approved, last, verb) => new RegExp('^(landing-queue: )?proof started by ' + started + ' \u00b7 approved by ' + approved
+      + ' \u00b7 last ' + last + ' ' + verb + ' \\d+ s ago$', 'm');
+
+    branch('change/who', 'docs/who.md', '# who\n');
+    const WTREE = path.join(WORK, 'worker-tree-who');
+    git(CANONICAL, 'worktree', 'add', '-q', WTREE, 'change/who');
+    check('(the fixture proves change/who as the first session)', proveAs(SESSION, 'change/who', WTREE).status === 0);
+    const who1 = q(['who', '--branch', 'change/who']);
+    check('who prints ONE line per branch: who started its proof, who approved it, and the last act with its age',
+      who1.status === 0 && who1.stdout.trim().split('\n').length === 1 && whoRe(S1, '-', S1, 'proved \\(green\\)').test(who1.stdout.trim()), who1.stdout + who1.stderr);
+    const own = act(['--branch', 'change/who', '--action', 'approved', '--by', SESSION, '--id', '41']);
+    check('an act by the session that started the proof is recorded and tells nobody',
+      own.status === 0 && notes().length === 0 && whoRe(S1, S1, S1, 'approved').test(own.stdout), own.stdout + own.stderr);
+    const other = act(['--branch', 'change/who', '--action', 'approved', '--by', OTHER, '--id', '42']);
+    check('an approval by ANOTHER session makes exactly one note call, to the starter, naming the actor, the branch and the request',
+      other.status === 0 && notes().length === 1 && notes()[0] === noteOf(SESSION, OTHER + ' approved change/who (#42)', OTHER), other.stdout + other.stderr + JSON.stringify(notes()));
+    check('...and the who line says who approved it and who acted last, and the answer names the note',
+      whoRe(S1, S2, S2, 'approved').test(other.stdout)
+      && /note to 11111111: 22222222-3333-4444-5555-666666666666 approved change\/who \(#42\)/.test(other.stdout), other.stdout);
+    const failed = act(['--branch', 'change/who', '--action', 'queued', '--by', OTHER, '--id', '43'], {STUB_NOTE_EXIT: '3'});
+    check('a note that cannot be posted never fails the step: exit 0, the act recorded, and the answer says it was not posted',
+      failed.status === 0 && notes().length === 2 && /note to 11111111 NOT posted \(exit 3\): best-effort, nothing else changed/.test(failed.stdout)
+      && whoRe(S1, S2, S2, 'queued').test(failed.stdout), failed.stdout + failed.stderr);
+    const listed = qJson(['status']).who || [];
+    const entry = listed.find(w => w.branch === 'change/who');
+    check('status --json carries the same who for the branch',
+      Boolean(entry) && entry.started_by === SESSION && entry.approved_by === OTHER && entry.last.verb === 'queued' && entry.line.startsWith('proof started by ' + S1), JSON.stringify(listed));
+
+    branch('change/who-red', 'docs/who-red.md', '# who red\n');
+    const RTREE = path.join(WORK, 'worker-tree-who-red');
+    git(CANONICAL, 'worktree', 'add', '-q', RTREE, 'change/who-red');
+    const spent = [];
+    for (let round = 1; round <= 3; round++) spent.push(proveAs(SESSION, 'change/who-red', RTREE, {STUB_PROVE_RED: '1'}));
+    const spentOut = spent.map(r => r.stdout + r.stderr).join('\n---\n');
+    check('the round that spends a session\'s rounds names whose they were: another session or a human may prove it again',
+      spent.every(r => r.status === 1) && /\(round 3 of 3\) - NEEDS A HUMAN: this branch has spent its rounds; rounds spent by 11111111: another session or a human may prove it again/.test(spentOut), spentOut);
+    const before = notes().length;
+    const freshRuns = path.join(WORK, 'who-red-runs');
+    const fresh = proveAs(OTHER, 'change/who-red', RTREE, {STUB_PROVE_RED: '1', STUB_SHIP_RUNS: freshRuns});
+    const freshOut = fresh.stdout + fresh.stderr;
+    check('another session\'s prove after the rounds are spent runs, as its own round 1 - the fresh review, not NEEDS A HUMAN',
+      fresh.status === 1 && runsOf(freshRuns).length === 1 && !/NEEDS A HUMAN/.test(freshOut)
+      && /RED in \d+s \(round 1 of 3\) - fix the rows below and prove again \(a fresh review: 3 round\(s\) before it were spent by 11111111\)/.test(freshOut), freshOut);
+    check('...and that re-prove tells the starter of the proof it replaced, once',
+      notes().length === before + 1 && notes()[before] === noteOf(SESSION, OTHER + ' re-proved change/who-red', OTHER) && /note to 11111111: /.test(freshOut), freshOut + JSON.stringify(notes()));
+    const again = proveAs(SESSION, 'change/who-red', RTREE, {STUB_PROVE_RED: '1'});
+    const againOut = again.stdout + again.stderr;
+    check('the session that spent the rounds, asking again, keeps today\'s answer: NEEDS A HUMAN',
+      again.status === 1 && /\(round 4 of 3\) - NEEDS A HUMAN: this branch has spent its rounds; rounds spent by 11111111, 22222222: another session or a human may prove it again/.test(againOut), againOut);
+  }
 
   // (1a, conflict) A CONFLICT GOES BACK TO THE SAME WORKER, NAMED, AND NOTHING IS PROVEN.
   branch('change/prove-conflict', 'docs/a.md', '# branch side\n');
