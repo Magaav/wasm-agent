@@ -536,6 +536,7 @@ local function operation_poll(dispatch, opts, record, ms)
   if not state then return nil, reason end
   if state.settled == true then return state, nil end
   local asked = 0
+  local overdue = false
   while left > 0 do
     if cancelled() then return stop_work(dispatch, opts, record, state) end
     -- The one pace (M.slice_ms): a local op and a peer op are asked on the same schedule.
@@ -550,9 +551,20 @@ local function operation_poll(dispatch, opts, record, ms)
     -- THE STOP LANDS HERE (week 1, items 1-2): the wait woke because the run was cancelled - not
     -- because its slice ran out - and the node's answer says so with `interrupted`.
     if state.interrupted == true then return stop_work(dispatch, opts, record, state) end
-    if state.overdue == true then return state, "operation_supervisor_overdue" end
+    -- OVERDUE IS NEWS, NOT A STOP, FOR AN OP ON THIS NODE. `overdue` is the supervisor's snapshot saying the op is
+    -- past its deadline plus the 1 s cleanup budget (rust/wa-operation CLEANUP_MS) and not settled yet: a killed
+    -- command still draining its pipes, or a queue timeout not yet written, on a loaded node. This node's wait blocks on
+    -- the supervisor's own condvar (or sleeps its slice for a foreign record), so asking again is no hot loop - and
+    -- stopping at the first overdue snapshot handed a script a handle where the direct call (and the same call on a
+    -- peer, test-peer-is-local P3 "bash timeout") waits it out and settles; measured red under load in
+    -- test-codemode-queue-timeout and the P3 parity row. The wait keeps its budget and names overdue if it runs out.
+    -- A PEER's op still stops at once: there each answer is a signed round trip (review r3 item 1).
+    if state.overdue == true then
+      if record.node ~= nil then return state, "operation_supervisor_overdue" end
+      overdue = true
+    end
   end
-  return state, "still_running"
+  return state, overdue and "operation_supervisor_overdue" or "still_running"
 end
 
 local function operation_progress(dispatch, opts, record, state)

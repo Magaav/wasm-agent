@@ -118,8 +118,11 @@ check(scanned > 50, 'the walker read the tree: ' .. scanned .. ' files in lua/co
 -- went with it (20 -> 11 sites measured), so the floors moved from 15/30 to 8/15. P2 retired the `operation` tool:
 -- the six internal dispatch("operation", {...}) calls became the supervisor's own function (lua/core/tools.lua
 -- supervise), which is not a tool and has no schema to judge (11 -> 5 sites, 7 keys measured): floors 4/6.
+-- P3 retired the `remote` tool: the federated forward to it in lua/core/tools.lua (node, capability, args) became
+-- the node arm (M.dispatch with `where`), whose target is no literal tool name - one site and its 3 keys went with
+-- it (5 -> 4 sites, 7 -> 4 keys measured: shell 1, spell_list 0, spell_run 2, codemode 1): floors 4/4.
 check(sites >= 4, 'and found the dispatch call sites: ' .. sites)
-check(keys_checked >= 6, 'with literal argument tables: ' .. keys_checked .. ' keys judged')
+check(keys_checked >= 4, 'with literal argument tables: ' .. keys_checked .. ' keys judged')
 if skipped > 0 then
   print('note: ' .. skipped .. ' call sites carry an args literal that spans lines: skipped, not guessed at')
 end
