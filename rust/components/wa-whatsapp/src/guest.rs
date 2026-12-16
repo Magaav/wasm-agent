@@ -1379,7 +1379,7 @@ async fn outbox_tick() -> bool {
             // Permanent: a shape or freshness refusal must not be retried into a double send, and the
             // reason is the crate's stable word, never the caller's text.
             say!("outbox: refused job={id} code={} ({})", refusal.code, refusal.detail);
-            if let Err(error) = worker::fail(wa_whatsapp_outbox::QUEUE.to_string(), id, OUTBOX_WORKER.to_string(), refusal.code.to_string()).await {
+            if let Err(error) = worker::fail(wa_whatsapp_outbox::QUEUE.to_string(), id, OUTBOX_WORKER.to_string(), format!("permanent:{}", refusal.code)).await {
                 outbox_note(format!("fail refused: {error:?}"));
             }
         }
@@ -1393,7 +1393,7 @@ async fn outbox_tick() -> bool {
                 // The answer carries the fact, the log carries the code: a message id is never a log
                 // field (`privacy`), but the caller that named it gets it back.
                 say!("outbox: blocked job={id} code={}", refusal.code);
-                if let Err(error) = worker::fail(wa_whatsapp_outbox::QUEUE.to_string(), id, OUTBOX_WORKER.to_string(), refusal.stored()).await {
+                if let Err(error) = worker::fail(wa_whatsapp_outbox::QUEUE.to_string(), id, OUTBOX_WORKER.to_string(), format!("permanent:{}", refusal.stored())).await {
                     outbox_note(format!("fail refused: {error:?}"));
                 }
             } else {
