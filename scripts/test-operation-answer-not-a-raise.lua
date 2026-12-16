@@ -46,7 +46,9 @@ assert(host.write_file(dir .. '/state.json', json.encode({
 
 local tools = dofile('lua/core/tools.lua')
 local codemode = dofile('lua/core/codemode.lua')
-local catalog = tools.all('master', ctx, memory)
+-- A master script's catalogue as the dispatcher builds it: tools.operation stays callable in its window
+-- (lua/core/retired.lua), which is what this row's records are read through.
+local catalog = tools.script_catalog('master', ctx, memory)
 local execution = tools.discovery_execution(memory, ctx)
 local function dispatch(name, params, raw) return tools.dispatch(memory, name, params, 'master', ctx, raw) end
 local function run(code)

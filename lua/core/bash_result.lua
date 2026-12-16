@@ -149,6 +149,7 @@ local function this_node()
   M.NODE = (ok and type(name) == 'string' and name ~= '') and name or false
   return M.NODE or nil
 end
+M.this_node = this_node
 
 -- Which answer is a command's, decided by the call that asked for it, never by the answer's own text:
 -- `bash` here, and a peer's `bash` through `remote` - one call or an entry of a read-only batch.
@@ -258,6 +259,59 @@ function M.stream_view(stream, read)
     bytes = total, elided = elided, truncated = true, cut_at = #head }
 end
 
+-- ONE PAGE OF A STREAM, ASKED BY A SCRIPT (bash contract step 5, item 2): `read(op, {offset, limit, stream})`.
+-- The request is the one `operation read` takes, by name and with its own bounds, so a page read through a handle
+-- and the same page read through the operation tool are one answer: an undeclared option is refused by name
+-- (law 6), an option left out is left out (the operation layer's own default applies, not a second copy here).
+-- `node` is the one addition: the peer an id from a peer's direct answer lives on.
+M.PAGE_OPTIONS = { offset = true, limit = true, stream = true, node = true }
+function M.page_request(options)
+  if options == nil then options = {} end
+  if type(options) ~= 'table' then
+    return nil, { error = 'read_options_must_be_an_object', effect = 'none',
+      note = 'read(op, {offset, limit, stream}) - the second argument is an object' }
+  end
+  for key in pairs(options) do
+    if not M.PAGE_OPTIONS[key] then
+      return nil, { error = 'read_unknown_option', option = tostring(key),
+        accepted = { 'offset', 'limit', 'stream', 'node' }, effect = 'none' }
+    end
+  end
+  local stream = options.stream == nil and 'stdout' or options.stream
+  if stream ~= 'stdout' and stream ~= 'stderr' then
+    return nil, { error = 'invalid_read_stream', got = tostring(stream), accepted = { 'stdout', 'stderr' }, effect = 'none' }
+  end
+  local offset = options.offset
+  if offset ~= nil and (type(offset) ~= 'number' or offset % 1 ~= 0 or offset < 0) then
+    return nil, { error = 'invalid_read_offset', got = tostring(offset), effect = 'none',
+      note = 'offset is a whole number of bytes from the start of the stream (next_offset of the last page)' }
+  end
+  local limit = options.limit
+  if limit ~= nil and (type(limit) ~= 'number' or limit % 1 ~= 0 or limit < 1 or limit > M.VIEW.stdout.page) then
+    return nil, { error = 'invalid_read_limit', got = tostring(limit), maximum = M.VIEW.stdout.page, effect = 'none' }
+  end
+  local node = options.node
+  if node ~= nil and (type(node) ~= 'string' or node == '') then
+    return nil, { error = 'invalid_read_node', got = tostring(node), effect = 'none' }
+  end
+  return { stream = stream, offset = offset, limit = limit, node = node }
+end
+
+-- The page a script receives: the operation layer's page fields, as it answered them, and the handle beside them
+-- (`op`, and `node` for a peer's). Nothing else of a relay envelope travels, so a local page and a peer's page are
+-- the same answer except for the node.
+M.PAGE_FIELDS = { 'operation_id', 'stream', 'offset', 'next_offset', 'content', 'text_lossy', 'available_bytes',
+  'content_base64', 'pending_output', 'note' }
+function M.page_answer(page, op, node)
+  local out = {}
+  for _, key in ipairs(M.PAGE_FIELDS) do
+    if type(page) == 'table' and page[key] ~= nil then out[key] = page[key] end
+  end
+  out.op = op
+  if node ~= nil then out.node = node end
+  return out
+end
+
 -- THE HINT, FROM THE FACTS ON THE ANSWER. It exists only when bytes of a stream were left out, and it names
 -- a call that exists and works: the command's own operation id, the stream, and the byte where the beginning
 -- stops (read back from the marker line this module writes; the first page's length when there is no marker).
@@ -270,9 +324,13 @@ function M.hint_for(out)
       local elided, head = text:match('%[(%d+) bytes elided by the host: this view keeps the first (%d+) and last')
       local offset = tonumber(head) or #text
       local missing = tonumber(out[stream .. '_elided_bytes']) or tonumber(elided) or 0
+      -- The ONE spelling a model is given for reading on (bash contract step 5): read(op), routed by the handle,
+      -- and on a peer's answer the node it lives on, so the call works from the answer alone.
+      local peer = type(out.node) == 'string' and out.node ~= '' and out.node ~= this_node() and out.node or nil
+      local node = peer and string.format(', node:"%s"', peer) or ''
       return string.format(
-        '%d bytes of %s are not shown: operation {action="read", id="%s", stream="%s", offset=%d} reads on from the cut',
-        missing, stream, out.operation_id, stream, offset)
+        '%d bytes of %s are not shown: read("%s", {stream:"%s", offset:%d%s}) reads on from the cut',
+        missing, stream, out.operation_id, stream, offset, node)
     end
   end
   return nil

@@ -179,7 +179,7 @@ M.DIRECT_ONLY=DIRECT_ONLY
 -- guess from the nearest-name suggestions. One table, in `lua/core/retired.lua`, shared with the
 -- dispatcher and `tool_call`.
 local retired_lib=dofile('lua/core/retired.lua')
-local function retired_text(name) return retired_lib.text(name) end
+local function retired_text(name) return retired_lib.text(name) or retired_lib.window_closed_text(name) end
 local function route_of(name,status)
  if DIRECT_ONLY[name] then return 'Direct call only: '..DIRECT_ONLY[name]..'. End the script, then call '..name..' as an ordinary tool.' end
  if name=='tool_search' or name=='tool_call' then return 'Outer facade: inside a script use searchTools and call await tools.<name>(args) directly.' end
@@ -316,12 +316,20 @@ local function host_global(name, params, calls, selected, lookup, ctx, journal, 
   -- `wait(op|[ops], {wait_s, until})` and `cancel(op|[ops])`: the one resume and the one stop for a
   -- call that answered a handle. A READ and an effect-stopper, both over managed operations, both
   -- answered by the same module for this loop and the component's.
-  if name == 'wait' or name == 'cancel' or name == 'pending' then
+  if name == 'wait' or name == 'cancel' or name == 'pending' or name == 'read' then
     if not popts then return { error = 'codemode_global_not_available' }, false end
     local asked = type(params) == 'table' and params[1] or nil
     local value
+    if name == 'read' then
+      -- `read(op, {offset, limit, stream})`: one page of the handle's stream, routed by its record
+      -- (a peer's handle is read on that peer). A refusal of the read itself carries `error` and throws.
+      value = pending_calls.read(popts.dispatch, popts, asked, type(params) == 'table' and params[2] or nil)
+      if type(value) ~= 'table' then return { error = 'codemode_global_not_available' }, false end
+      return value, value.error == nil
+    end
     if name == 'wait' then
-      value = pending_calls.wait(popts.dispatch, popts, asked, type(params) == 'table' and params[2] or nil)
+      local wait_opts = type(params) == 'table' and params[2] or nil
+      value = pending_calls.wait(popts.dispatch, popts, asked, wait_opts)
       -- A wait answers ENTRIES, and since the one-result-shape change (21/11) a settled entry IS the
       -- tool's own result - so a failed call's own 'error' field sits at the entry's top level, where
       -- the generic 'a global that answers an error failed' rule below would read it as this call's
@@ -329,7 +337,12 @@ local function host_global(name, params, calls, selected, lookup, ctx, journal, 
       -- answer that throws is a real REFUSAL of the wait itself (a malformed request), and a refusal
       -- is the one answer with no 'state': an entry always carries one.
       local refusal = type(value) == 'table' and value.state == nil and value.error ~= nil
-      return value, not refusal
+      if refusal then return value, false end
+      -- ONE FAILURE RULE: a command handle that settled with a non-zero exit throws here exactly as the
+      -- direct call throws in settle_call (lua/core/bash_fails.lua through pending_calls.thrown).
+      local thrown = pending_calls.thrown(popts, value, type(wait_opts) == 'table' and wait_opts.nothrow == true)
+      if thrown then return thrown, false end
+      return value, true
     elseif name == 'pending' then
       -- The whole pool this scope holds: a read, so a later step or turn needs no memory of handles.
       value = pending_calls.list(popts.dispatch, popts)
@@ -404,6 +417,7 @@ local function builtin_entries()
  add(pending_calls.WAIT_HELP)
  add(pending_calls.PENDING_HELP)
  add(pending_calls.CANCEL_HELP)
+ add(pending_calls.READ_HELP)
  add(presentation.help)
  table.sort(entries,function(a,b)return a.name<b.name end)
  return entries
@@ -433,6 +447,10 @@ local SANDBOX_GLOBALS={
   what='resumes a call that answered {state:"pending", op} and returns its result'},
  {name='cancel',spread=true,form='cancel(op | [ops])',what='stops a call that is still running'},
  {name='pending',spread=true,form='pending()',what='lists the calls this session still holds'},
+ -- `read` is also the FILE tool's name, so a query for it is the tool's (`discover=false`): the global is
+ -- described under its alias `read_op` (pending_calls.READ_HELP), the spelling `tools.read_op(...)` answers.
+ {name='read',spread=true,form='read(op, {offset, limit, stream})',discover=false,
+  what='reads one page of a call\'s output from a byte cursor, while it runs or after'},
  {name='sleep',spread=true,form='await sleep(ms)',
   what='pauses the script: 5 s in one call, 30 s in one script'},
  {name='describeTool',spread=false,form='describeTool(name)',
@@ -461,7 +479,7 @@ end
 -- and it carries `form` so a script can be written from the answer alone.
 local function global_answer(name)
  local g=sandbox_global(name)
- if not g then return nil end
+ if not g or g.discover==false then return nil end
  local echo=envelope.echo_name(name)
  return {name=echo,found=false,missing=true,query=echo,global=true,form=g.form,calling=g.form,
   reason="'"..echo.."' is not a tool: it is a global of this sandbox, called exactly as "..g.form
@@ -482,6 +500,10 @@ local function tool_lookup(catalog,execution,dispatch)
  local function copy(value) local out={} for key,item in pairs(value)do out[key]=item end return out end
  local function names()
   local list={}
+  -- A name in its window (lua/core/retired.lua) stays DISCOVERABLE here, as it is in the codemode component's
+  -- listing (rust/components/codemode/src/logic.rs Catalogue::names): the component cannot be told to hide an
+  -- entry without a WIT change, and two answers to one listing is a parity break (scripts/test-codemode-component.lua,
+  -- 16/12). It is out of the DECLARED list (tools.all) and every call carries the retiring hint.
   for _,schema in ipairs(catalog)do list[#list+1]=schema['function'].name end
   for _,builtin in ipairs(builtins)do list[#list+1]=builtin.name end
   table.sort(list)
@@ -855,7 +877,7 @@ local function settle_call(s,call)
      end
      live(ctx,{type='codemode_call',id=call.id,name=call.tool,arguments=params,state='running'})
      local live_started=tonumber(host.now()) or 0
-     local called,result=pcall(pending_calls.invoke,s.dispatch,s.popts,call.tool,params,stripped,wait_s);admitted=true
+     local called,result=pcall(pending_calls.invoke,s.dispatch,s.popts,call.tool,params,stripped,wait_s,nothrow);admitted=true
      live_settled(ctx,call.id,call.tool,result,called,live_started)
      if called then pending_now=pending_calls.open_view(result) end
      -- The stop's sentence, kept on this run's ctx for the cancel error below (see cancel_error).
@@ -937,6 +959,15 @@ local function settle_call(s,call)
      -- non-zero-exit rewrite above marks it `ok:true, status:200`; a status is the same fact as ok, and the
      -- caller acts on the ok/code pair). The evidence stored above is the native answer, unchanged.
      value=bash_result.slim_for(call.tool,params,value)
+     -- A NAME LEAVING THE MODEL'S TOOLS (lua/core/retired.lua WINDOW) is answered in full, with one line that
+     -- names the spelling to use instead - never a refusal while the window is open.
+     local retiring=retired_lib.window_hint(call.tool)
+     if retiring and type(value)=='table' then
+      local copy={}
+      for key,item in pairs(value)do copy[key]=item end
+      copy.retiring=retiring
+      value=copy
+     end
      -- A COMMAND THAT RAN AND FAILED THROWS (bash contract item D): the script catches it with code, stdout and
      -- stderr, or the run answers it. An expected "no" (grep, diff, test ... exiting 1) and nothrow return.
      local thrown=bash_fails.thrown(call.tool,params,value,nothrow)

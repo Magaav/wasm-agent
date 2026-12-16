@@ -57,6 +57,9 @@ pub const HOST_GLOBALS: &[&str] = &[
     "wait",
     "cancel",
     "pending",
+    // `read(op, {offset, limit, stream})`: one page of a handle's stream, routed by the handle's record
+    // (bash contract step 5). The loop answers it beside wait/cancel/pending.
+    "read",
     // `sleep(ms)`: the one pause a script can ask for. The loop answers it by sleeping in the host, where
     // the sandbox's computing clock is stopped, so a pause is never charged to the script's budget
     // (22/11: `ReferenceError: setTimeout is not defined` was the largest missing-global class in the
@@ -78,6 +81,8 @@ pub const GUEST_GLOBALS: &[(&str, bool)] = &[
     ("cancel", true),
     // The pool: the handles this scope still holds, read so a later step needs no memory of them.
     ("pending", true),
+    // Spread, so `read(op, {offset})` reaches the loop with both arguments.
+    ("read", true),
     // Spread: `sleep(ms)` arrives with its one argument. The loop answers it (HOST_GLOBALS): the pause
     // is the host's, so a seam that answered it would hold the guest's thread and spend its fuel.
     ("sleep", true),

@@ -610,7 +610,7 @@ M.admin = {
     id = { type = "string" } }, { "id" }),
   -- The dialect is in the description because the model otherwise assumes POSIX
   -- and wastes its tool budget on commands this machine does not have.
-  schema("bash", "Run a command on this machine with " .. platform.shell() .. ". Killed after " .. exec_deadline_seconds() .. "s unless timeout_seconds (1-86400) is larger; raise it for builds and long tests. Returns when the shell exits; descendants that remain continue as a supervised operation the result names. stdin is the text the command takes as its standard input, then closed. For deliberate long-lived work use operation start.", {
+  schema("bash", "Run a command on this machine with " .. platform.shell() .. ". Each call is a fresh shell (cd and exports do not carry over); an absolute cwd that does not exist is refused. Killed after " .. exec_deadline_seconds() .. "s unless timeout_seconds (1-86400) says otherwise. stdin feeds the command (command:\"python3 -\" runs a script body, no temp file). Long output keeps the first 8 KiB and last 16 KiB (stderr 2 + 6); the result names the read(op, {offset}) for the rest. In a script a non-zero exit throws (catch it for code, stdout, stderr), except exit 1 of grep, rg, diff, test, find or git diff; nothrow:true returns any exit. Long work: bash({command, wait_s:0}) answers {state:\"pending\", op}, then wait(op), read(op) or cancel(op).", {
     command = { type = "string" }, cwd = { type = "string" },
     stdin = { type = "string", maxLength = 1048576, description = "Text fed to the command's standard input, then closed. It is delivered as the command's input, not pasted into the command line." },
     timeout_seconds = { type = "integer", minimum = 1, maximum = 86400, description = "Kill the command after this many seconds. Defaults to the node's foreground deadline (" .. exec_deadline_seconds() .. "s); raise it for a build or a full test gate, lower it to fail fast." } }, { "command" }),
@@ -749,7 +749,7 @@ M.admin = {
     params = { type = "object", description = "Values for the spell's declared parameters." },
     binary = { type = "string", description = "For an `upgrade` step: the wa binary to install. Defaults to the step's own value." },
     path = { type = "string", description = "Where to write the plan. Defaults to <state>/spell-plans/<name>.json." } }, { "name" }),
-  schema("remote", "Run a capability on another wasm-agent node (peer). Nodes are discovered by ed25519 key through the rendezvous, so the name or node_id is enough. Put the capability's own parameters at this same level, flat: {\"node\":\"<name>\",\"capability\":\"bash\",\"command\":\"ls\"} or {\"node\":\"<name>\",\"capability\":\"read\",\"path\":\"/etc/hosts\"} or {\"node\":\"<name>\",\"capability\":\"edit\",\"path\":\"...\",\"edits\":[{\"old_text\":\"...\",\"new_text\":\"...\"}]}: an edit there is the edit you know here - exactly-once match, the nearest region on a miss, the read-before-edit fence judged by what this session read on that node - and the change is recorded here, so /undo restores that file there. Text reads work. A picture read (png, jpeg, gif, webp, up to 1000000 bytes) returns the picture with this call's result; not inside a calls batch. A whole file moves in one call: capability \"fetch\" brings {path} on that node to {to} here, and \"put\" sends a local {path} to {to} there, answered with the path, bytes and sha256; not inside a calls batch. Inside codemode tools.remote runs the read-only capabilities (read, ls, grep, sessions, session, search_messages, recall, read-only bash ...); effects run here, outside. capability:\"batch\" with calls:[{capability,...},...] runs up to 8 reads in one round trip.", {
+  schema("remote", "Run a capability on another wasm-agent node (peer), named by its name or node_id. Put the capability's own parameters at this same level, flat: {\"node\":\"<name>\",\"capability\":\"bash\",\"command\":\"ls\"} or {\"node\":\"<name>\",\"capability\":\"read\",\"path\":\"/etc/hosts\"} or {\"node\":\"<name>\",\"capability\":\"edit\",\"path\":\"...\",\"edits\":[{\"old_text\":\"...\",\"new_text\":\"...\"}]}: an edit there is the edit you know here - exactly-once match, the nearest region on a miss, the read-before-edit fence judged by what this session read on that node - and the change is recorded here, so /undo restores that file there. Text reads work. A picture read (png, jpeg, gif, webp, up to 1000000 bytes) returns the picture with this call's result; not inside a calls batch. A whole file moves in one call: capability \"fetch\" brings {path} on that node to {to} here, and \"put\" sends a local {path} to {to} there, answered with the path, bytes and sha256; not inside a calls batch. capability \"bash\" is bash there with the same arguments and rules: cwd as given, else that node's copy of this project or its own directory (effective_cwd and cwd_source say which); wait_s:0 answers a handle you wait(op), read(op) or cancel(op) as a local one. capability:\"batch\" with calls:[{capability,...},...] runs up to 8 reads in one round trip.", {
     node = { type = "string", description = "Peer name or node_id (the nodes tool lists them)." },
     capability = { type = "string", description = "Tool to run on that node, e.g. bash, read, client, shell." },
     command = { type = "string", description = "For bash/shell: the command." },
@@ -1133,7 +1133,11 @@ function M.all(role,ctx,memory)
   local email=nil
   for _, item in ipairs(M.catalog(role)) do
     local name=item['function'].name
-    local visible=not PROMPT_HIDDEN[name] and (name~='codemode' or code)
+    -- A tool leaving the MODEL's list (lua/core/retired.lua WINDOW) is out of the prompt, the declared surface,
+    -- searchTools and capabilities - and still in the catalogue, so the node, a peer and a profile that names it
+    -- keep it. A script is still answered during the window (M.transition). Only where code mode is on: the
+    -- spelling that replaces it (wait/read/cancel on a bash handle) exists only inside a script.
+    local visible=not PROMPT_HIDDEN[name] and not (code and retired_lib.WINDOW[name]) and (name~='codemode' or code)
     if visible and EMAIL_TOOLS[name] then
       if email==nil then email=email_served() end
       visible=email
@@ -1141,6 +1145,25 @@ function M.all(role,ctx,memory)
     if visible then shown[#shown + 1] = item end
   end
   return shown
+end
+
+-- The schemas a SCRIPT may still call while their window is open (lua/core/retired.lua): the model's list does
+-- not show them, a script that spells one is answered with the one-line hint codemode attaches. Appended to a
+-- copy of <list>, never to M.all's own answer.
+function M.transition(list,role)
+  local out={}
+  for _,item in ipairs(list or {}) do out[#out+1]=item end
+  for _,item in ipairs(M.catalog(role)) do
+    local name=item['function'].name
+    if retired_lib.window_open(name) then out[#out+1]=item end
+  end
+  return out
+end
+
+-- The catalogue a MASTER's script is built from: the model's list and the names still in their window. One
+-- function, so the dispatcher's run branch and a row that drives codemode.run itself build the same thing.
+function M.script_catalog(role,ctx,memory)
+  return M.transition(M.all(role,ctx,memory),role)
 end
 
 function M.envelope(role,ctx)
@@ -2527,9 +2550,11 @@ function M.dispatch(memory, name, args, role, ctx, cwd_provenance)
       args=call
     end
     local catalog=routed_catalog() or M.all(role)
+    -- A master's script keeps the names in their window (M.transition); a child's catalogue is its profile's.
+    if not ctx.subagent then catalog=M.transition(catalog,role) end
     local execution=M.discovery_execution(memory,ctx)
     return dofile('lua/core/codemode.lua').run(memory,args,role,ctx,catalog,function()
-      return ctx.subagent and M.all_for(ctx.subagent.allowed or {},role,ctx,memory) or M.all(role,ctx,memory)
+      return ctx.subagent and M.all_for(ctx.subagent.allowed or {},role,ctx,memory) or M.script_catalog(role,ctx,memory)
     end,function(target,parameters,fragment)
       local old,nested=ctx.tool_arguments_json,ctx.codemode_nested;ctx.tool_arguments_json=fragment;ctx.codemode_nested=true
       local ok,value=pcall(M.dispatch,memory,target,parameters,role,ctx);ctx.tool_arguments_json=old;ctx.codemode_nested=nested

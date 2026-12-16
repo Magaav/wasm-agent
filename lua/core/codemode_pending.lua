@@ -1105,7 +1105,7 @@ do
             cancel_requested = true, error = "cancel_not_confirmed", state = state.state,
             why = tostring(why_state), calls = calls,
             note = "the stop was requested and the peer could not be asked again; the operation may still "
-              .. "be running - check status on that node" }
+              .. "be running there - wait(op, {wait_s:0}) reads its state, cancel(op) asks again" }
         end
         state = observed
         local name = tostring(observed.state or "")
@@ -1125,7 +1125,7 @@ do
       return { op = record.op, tool = "remote", node = record.node, cancelled = false,
         cancel_requested = true, error = "cancel_not_confirmed", state = tostring(state.state or "running"),
         note = "the stop was requested and the operation had not settled when this answer was formed; it "
-          .. "may still be running - check status on that node, then cancel again" }
+          .. "may still be running there - wait(op, {wait_s:0}) reads its state, then cancel(op) again" }
     end,
   }
   -- The stop path (below) relays through the same one call this family already uses.
@@ -1531,7 +1531,7 @@ end
 -- ---------------------------------------------------------------------------- the call itself
 -- Where the loop dispatches a tool, it calls this instead. No executor, or a tool whose executor does
 -- not apply to these arguments, takes exactly the old path: `dispatch(name, params, raw)`.
-function M.invoke(dispatch, opts, name, params, raw, wait_s)
+function M.invoke(dispatch, opts, name, params, raw, wait_s, nothrow)
   local executor = M.EXECUTORS[name]
   if not executor then return dispatch(name, params, raw) end
   if executor.applies and not executor.applies(params) then return dispatch(name, params, raw) end
@@ -1603,7 +1603,10 @@ function M.invoke(dispatch, opts, name, params, raw, wait_s)
     read_only = read_only_call(name, started.command) or nil,
     -- An outbox handle can be a DRAFT, and a draft is the one outbox handle a cancel can stop
     -- (`stoppable`): the executor answers it in `started.draft`, so the record keeps it.
-    draft = started.draft }
+    draft = started.draft,
+    -- The script's `nothrow` on the call that started it: wait(op) on this handle returns a failed exit
+    -- instead of throwing it, as the direct call would have (M.thrown, lua/core/bash_fails.lua).
+    nothrow = nothrow == true or nil }
   index.ops[record.op] = record
   local state, reason = executor_poll(executor, dispatch, opts, record, budget)
   if not state then
@@ -1704,6 +1707,97 @@ end
 -- `wait` is a READ. It dispatches nothing with an effect, takes no lock, and answers one entry per op
 -- in the order asked - including every op `until:"any"` did not have to wait for, which is what lets
 -- a step drop the finished ones, add new calls and wait again.
+--
+-- WAIT(OP) WAITS (one-command-tool, Victor 30/11 + 15/12; law 7). With no `wait_s` it BLOCKS until the op
+-- settles: no early "still running" answer that sends the script round a poll loop, and no model turn spent on
+-- it. Measured on the base: a 90 s command answered `state:"pending"` after the 60 s default, so one wait was
+-- never one result. The pause is the host's (the sandbox's computing clock is stopped while a host call runs),
+-- it is cut in passes of BLOCK_PASS_MS so a stop or a steer lands within one slice, and it has a cap with a
+-- reason (law 15): the op's own deadline ends a command, and an op that shows NO progress at all for
+-- M.block_quiet_ms() ends the script by name (WAIT_BOUND_CODE) - the same bound as twenty whole 300 s waits,
+-- kept in one call instead of twenty. `wait_s` still asks for a bounded look: wait_s:0 is a poll, wait_s:N waits
+-- at most N s (capped at MAX_WAIT_S) and keeps the whole-budget rule below.
+M.BLOCK_PASS_MS = 5000
+function M.block_quiet_ms()
+  return M.pending_answer_limit() * M.full_wait_ms() * math.floor(M.MAX_WAIT_S * 1000 / M.FULL_WAIT_MS)
+end
+
+-- One op, one look of at most `allowance` ms. Answers the entry and whether it settled. `counted` is false for
+-- a blocking wait's passes: their bound is the quiet clock, not the whole-budget count.
+local function wait_one(dispatch, opts, scope, index, id, allowance, used, counted)
+  local record = index.ops[id]
+  if type(record) ~= "table" then
+    -- `reason`, not `error`: a failed entry is an answer a script branches on, not a refusal that
+    -- throws. A refusal (a malformed request, 21 ops) still throws, because that is a bug in the
+    -- script rather than news about a call.
+    return { op = id, state = "failed", reason = "unknown_op",
+      note = "no handle with this id in this scope; op ids come from {state:\"pending\", op} or pending()" }, true
+  end
+  local executor = executor_of(record)
+  if not executor then
+    return { op = id, tool = record.tool, state = "failed", reason = "no_executor",
+      note = "this handle's tool has no detached executor in this build, so it cannot be resumed" }, true
+  end
+  -- How much of its budget THIS op was given, and how much of it the poll really spent: the ground of the
+  -- bound below. A wait that returned early (a short op of the same batch settled) spent only part of what
+  -- the call asked for, and a poll was given none of it.
+  local poll_started = now_seconds()
+  local state, reason = executor_poll(executor, dispatch, opts, record, allowance)
+  local spent_ms = math.max(0, math.floor((now_seconds() - poll_started) * 1000))
+  if not state then
+    return { op = id, tool = record.tool, state = "pending", waited_s = 0,
+      progress = { state = "unknown", reason = tostring(reason) } }, false, true
+  end
+  if state.settled == true then
+    local result = settle(executor, dispatch, opts, scope, index, record, state)
+    read_mark(record)
+    M.save(scope, index)
+    -- The same flat shape a direct call answers (M.flat_entry): the tool's result fields at the top level,
+    -- the handle's facts beside them.
+    return M.flat_entry(id, record.tool, record.state, script_result(record, result),
+      record.state ~= "done" and record.error or nil), true
+  end
+  record.progress = executor_progress(executor, dispatch, opts, record, state)
+  record.reason = reason
+  M.save(scope, index)
+  opts.cut_at_cap = true
+  local entry = { op = id, tool = record.tool, state = "pending",
+    waited_s = math.floor((tonumber(used()) or 0) / 1000), progress = record.progress }
+  if record.node ~= nil then entry.node = record.node end
+  local stuck = reason ~= nil and reason ~= "still_running"
+  if stuck then entry.reason = reason end
+  if not counted then return entry, false, stuck end
+  -- One op that never settles is bounded (18/11 round 2, finding 7): after the limit the script ends BY NAME
+  -- instead of looping on a handle that will not change, and the sandbox slot comes back. The handle itself is
+  -- untouched and still resumable - nothing is lost but this script's loop.
+  --
+  -- The count only moves for a wait that SPENT ITS WHOLE BUDGET and saw NO PROGRESS (18/11 round 3, item 2): a
+  -- poll spends none of it, a wait cut short by a settled sibling did not use what it asked for, and any change
+  -- in the op's own progress fields resets the count.
+  local answers = opts.pending_answers
+  if type(answers) ~= "table" then answers = {}; opts.pending_answers = answers end
+  local seen = answers[id]
+  if type(seen) ~= "table" then seen = { count = 0, progress = nil }; answers[id] = seen end
+  local fingerprint = M.progress_fingerprint(record.progress)
+  if seen.progress ~= fingerprint then
+    seen.count = 0
+    seen.progress = fingerprint
+  elseif allowance >= M.full_wait_ms() and spent_ms + M.WHOLE_WAIT_SLACK_MS >= allowance then
+    seen.count = seen.count + 1
+  end
+  local limit = M.pending_answer_limit()
+  if seen.count >= limit then
+    error(string.format("%s: op %s (%s) was waited on %d times in this script for its whole "
+      .. "budget without progress: no output, no counter, no state change. The call itself is "
+      .. "still running and its handle is kept. This is not a CPU stop and not a wall-clock "
+      .. "limit on waiting, and a wait that saw any progress does not count: it is the bound "
+      .. "on ONE op that never settles and never moves. Take the handle to a new step "
+      .. "(pending() lists it, wait(op) resumes it there) or stop it with cancel(%s).",
+      M.WAIT_BOUND_CODE, id, tostring(record.tool or "call"), seen.count, id), 0)
+  end
+  return entry, false, stuck
+end
+
 function M.wait(dispatch, opts, asked, wait_opts)
   wait_opts = type(wait_opts) == "table" and wait_opts or {}
   local single = type(asked) == "string"
@@ -1714,8 +1808,17 @@ function M.wait(dispatch, opts, asked, wait_opts)
   if #list > M.MAX_BATCH then
     return { error = "wait_accepts_at_most_" .. M.MAX_BATCH .. "_ops", asked = #list, effect = "none" }
   end
+  -- The options a wait takes, by name: an undeclared one is refused, never ignored (law 6).
+  for key in pairs(wait_opts) do
+    if key ~= "wait_s" and key ~= "until" and key ~= "nothrow" then
+      return { error = "wait_unknown_option", option = tostring(key), accepted = { "wait_s", "until", "nothrow" }, effect = "none" }
+    end
+  end
   if wait_opts.wait_s ~= nil and tonumber(wait_opts.wait_s) == nil then
     return { error = "invalid_wait_s", got = tostring(wait_opts.wait_s), effect = "none" }
+  end
+  if wait_opts.nothrow ~= nil and type(wait_opts.nothrow) ~= "boolean" then
+    return { error = "invalid_nothrow", got = tostring(wait_opts.nothrow), effect = "none" }
   end
   local until_kind = tostring(wait_opts["until"] or "all")
   if until_kind ~= "all" and until_kind ~= "any" then
@@ -1723,98 +1826,132 @@ function M.wait(dispatch, opts, asked, wait_opts)
   end
   local scope = opts.scope
   local index = M.open(scope)
-  local budget = M.effective_ms(wait_opts.wait_s, remaining_of(opts))
   local answered = {}
-  -- One budget for the whole batch, spent by what the batch waited: five ops in one `wait` do not
-  -- buy five waits, they share the one the call asked for.
   local started = now_seconds()
-  local function remaining()
-    return math.max(0, budget - math.floor((now_seconds() - started) * 1000))
+  local function used_ms() return math.floor((now_seconds() - started) * 1000) end
+  if wait_opts.wait_s ~= nil then
+    -- A BOUNDED LOOK. One budget for the whole batch, spent by what the batch waited: five ops in one
+    -- `wait` do not buy five waits, they share the one the call asked for.
+    local budget = M.effective_ms(wait_opts.wait_s, remaining_of(opts))
+    local stop_waiting = false
+    for _, op in ipairs(list) do
+      local id = tostring(op)
+      local allowance = stop_waiting and 0 or math.max(0, budget - used_ms())
+      local entry, settled = wait_one(dispatch, opts, scope, index, id, allowance,
+        function() return math.min(budget, used_ms()) end, true)
+      if settled and until_kind == "any" and index.ops[id] ~= nil then stop_waiting = true end
+      answered[#answered + 1] = entry
+    end
+    if single then return answered[1] end
+    return answered
   end
-  local stop_waiting = false
-  for _, op in ipairs(list) do
-    local id = tostring(op)
-    local record = index.ops[id]
-    local entry
-    if type(record) ~= "table" then
-      -- `reason`, not `error`: a failed entry is an answer a script branches on, not a refusal that
-      -- throws. A refusal (a malformed request, 21 ops) still throws, because that is a bug in the
-      -- script rather than news about a call.
-      entry = { op = id, state = "failed", reason = "unknown_op",
-        note = "no handle with this id in this scope; op ids come from {state:\"pending\", op} or pending()" }
-    else
-      local executor = executor_of(record)
-      if not executor then
-        entry = { op = id, tool = record.tool, state = "failed", reason = "no_executor",
-          note = "this handle's tool has no detached executor in this build, so it cannot be resumed" }
+  -- BLOCKING: passes over the ops still open until the call's condition holds (all settled, or one under
+  -- until:"any"), the run is stopped, an op answers something other than "still running" (a peer that cannot
+  -- be reached, an overdue supervisor - honest news, never a silent retry), or one op stays quiet past the
+  -- bound. A settled op is answered once and not polled again.
+  local open = {}
+  for position, op in ipairs(list) do
+    answered[position] = nil
+    open[#open + 1] = position
+  end
+  local quiet = {}
+  local quiet_limit = M.block_quiet_ms()
+  while true do
+    local still, halted, settled_any = {}, false, false
+    local pass = (until_kind == "any" and #open > 1) and M.SLICE_MS or M.BLOCK_PASS_MS
+    for _, position in ipairs(open) do
+      local id = tostring(list[position])
+      local allowance = (until_kind == "any" and settled_any) and 0 or pass
+      local entry, settled, stuck = wait_one(dispatch, opts, scope, index, id, allowance, used_ms, false)
+      answered[position] = entry
+      if settled then
+        settled_any = true
       else
-        -- `until:"any"` stops *waiting* after the first op that settled; the ops after it are still
-        -- answered, with the state they have now, so the caller can see its whole pool.
-        -- How much of its budget THIS op was given, and how much of it the poll really spent: the
-        -- ground of the bound below. A wait that returned early (a short op of the same batch settled)
-        -- spent only part of what the call asked for, and a poll was given none of it.
-        local allowance = stop_waiting and 0 or remaining()
-        local poll_started = now_seconds()
-        local state, reason = executor_poll(executor, dispatch, opts, record, allowance)
-        local spent_ms = math.max(0, math.floor((now_seconds() - poll_started) * 1000))
-        if not state then
-          entry = { op = id, tool = record.tool, state = "pending", waited_s = 0,
-            progress = { state = "unknown", reason = tostring(reason) } }
-        elseif state.settled == true then
-          local result = settle(executor, dispatch, opts, scope, index, record, state)
-          read_mark(record)
-          M.save(scope, index)
-          -- The same flat shape a direct call answers (M.flat_entry): the tool's result fields at the
-          -- top level, the handle's facts beside them.
-          entry = M.flat_entry(id, record.tool, record.state, script_result(record, result),
-            record.state ~= "done" and record.error or nil)
-          if until_kind == "any" then stop_waiting = true end
-        else
-          record.progress = executor_progress(executor, dispatch, opts, record, state)
-          record.reason = reason
-          M.save(scope, index)
-          opts.cut_at_cap = true
-          entry = { op = id, tool = record.tool, state = "pending",
-            waited_s = math.floor((budget - remaining()) / 1000), progress = record.progress }
-          if reason and reason ~= "still_running" then entry.reason = reason end
-          -- One op that never settles is bounded (18/11 round 2, finding 7): after the limit the
-          -- script ends BY NAME instead of looping on a handle that will not change, and the sandbox
-          -- slot comes back. The handle itself is untouched and still resumable - nothing is lost but
-          -- this script's loop.
-          --
-          -- The count only moves for a wait that SPENT ITS WHOLE BUDGET and saw NO PROGRESS
-          -- (18/11 round 3, item 2): a poll spends none of it, a wait cut short by a settled sibling
-          -- did not use what it asked for, and any change in the op's own progress fields resets the
-          -- count. A long build watched for an hour, and the pool loop that finishes short calls
-          -- beside it, therefore survive; a silent op that is re-waited forever still ends here.
-          local answers = opts.pending_answers
-          if type(answers) ~= "table" then answers = {}; opts.pending_answers = answers end
-          local seen = answers[id]
-          if type(seen) ~= "table" then seen = { count = 0, progress = nil }; answers[id] = seen end
-          local fingerprint = M.progress_fingerprint(record.progress)
-          if seen.progress ~= fingerprint then
-            seen.count = 0
-            seen.progress = fingerprint
-          elseif allowance >= M.full_wait_ms() and spent_ms + M.WHOLE_WAIT_SLACK_MS >= allowance then
-            seen.count = seen.count + 1
-          end
-          local limit = M.pending_answer_limit()
-          if seen.count >= limit then
-            error(string.format("%s: op %s (%s) was waited on %d times in this script for its whole "
-              .. "budget without progress: no output, no counter, no state change. The call itself is "
-              .. "still running and its handle is kept. This is not a CPU stop and not a wall-clock "
-              .. "limit on waiting, and a wait that saw any progress does not count: it is the bound "
-              .. "on ONE op that never settles and never moves. Take the handle to a new step "
-              .. "(pending() lists it, wait(op) resumes it there) or stop it with cancel(%s).",
-              M.WAIT_BOUND_CODE, id, tostring(record.tool or "call"), seen.count, id), 0)
-          end
+        still[#still + 1] = position
+        if stuck then halted = true end
+        local fingerprint = M.progress_fingerprint(entry.progress)
+        local seen = quiet[id]
+        if type(seen) ~= "table" or seen.fingerprint ~= fingerprint then
+          quiet[id] = { fingerprint = fingerprint, since = now_seconds() }
+        elseif (now_seconds() - seen.since) * 1000 >= quiet_limit then
+          error(string.format("%s: op %s (%s) showed no progress for %d s while wait(op) blocked on it: no "
+            .. "output, no counter, no state change. The call itself is still running and its handle is kept. "
+            .. "This is not a CPU stop and not a wall-clock limit on waiting - a wait that sees any progress "
+            .. "never ends here: it is the bound on ONE op that never settles and never moves. Take the handle "
+            .. "to a new step (pending() lists it, wait(op) resumes it there) or stop it with cancel(%s).",
+            M.WAIT_BOUND_CODE, id, tostring((index.ops[id] or {}).tool or "call"),
+            math.floor(quiet_limit / 1000), id), 0)
         end
       end
     end
-    answered[#answered + 1] = entry
+    open = still
+    if #open == 0 or (until_kind == "any" and settled_any) or halted or cancelled() then break end
   end
   if single then return answered[1] end
   return answered
+end
+
+-- ---------------------------------------------------------------------------- the failure rule of a wait
+-- ONE FAILURE RULE (bash contract step 5, item 4). A command handle that settles with a non-zero exit is
+-- answered through wait(op) exactly as the same command called directly in the script: it THROWS with code,
+-- stdout and stderr, an expected "no" (grep, diff, test ... exiting 1) returns, and `nothrow` - given to the
+-- call that started it, or to the wait - returns it. The rule itself is lua/core/bash_fails.lua's `thrown`,
+-- never a copy here: this only names the command the handle ran. Answers the thrown value or nil. A list
+-- wait throws for its first failed command, as Promise.all of the same direct calls rejects with its first.
+local bash_fails = dofile("lua/core/bash_fails.lua")
+function M.thrown(opts, value, nothrow)
+  if nothrow == true or type(value) ~= "table" then return nil end
+  local index = M.open(opts and opts.scope)
+  local entries = value.state ~= nil and { value } or value
+  for _, entry in ipairs(entries) do
+    local record = type(entry) == "table" and index.ops[tostring(entry.op)] or nil
+    if type(record) == "table" and record.nothrow ~= true and (entry.state == "done" or entry.state == "failed") then
+      local tool = tostring(record.tool or "")
+      local params = { command = record.command, capability = tool == "remote" and "bash" or nil, node = record.node }
+      local thrown = bash_fails.thrown(tool, params, entry, false)
+      if thrown then return thrown end
+    end
+  end
+  return nil
+end
+
+-- ---------------------------------------------------------------------------- read(op): the stream
+-- ONE HANDLE (bash contract step 5, item 2). `read(op, {offset, limit, stream})` pages a command's output from
+-- a byte cursor: the page `operation read` answers, field for field (lua/core/bash_result.lua owns the
+-- request and the page; this only routes it). A handle started on a peer is read ON that peer, through the
+-- handle's own record - the same call, the same answer, plus the node. An id this scope never held is read
+-- locally (the operation layer refuses another session's operation by name), or on `node` when the caller
+-- names one: the id a peer's direct answer carries in `operation_id`.
+function M.read(dispatch, opts, asked, read_opts)
+  if type(asked) ~= "string" or asked == "" then
+    return { error = "read_requires_an_op", effect = "none",
+      note = "read(op, {offset, limit, stream}) takes one op id: the one a call answered as op or operation_id" }
+  end
+  local request, refused = bash_result.page_request(read_opts)
+  if not request then return refused end
+  local index = M.open(opts and opts.scope)
+  local record = index.ops[asked]
+  -- A node the CALLER names that is this node's own is not a peer: a local answer names its node too
+  -- (bash_result.slim_for). A handle's own record decides by itself: its node is where the peer adopted it.
+  local node = request.node
+  if node ~= nil and node == bash_result.this_node() then node = nil end
+  if type(record) == "table" then node = record.node end
+  if type(record) == "table" then
+    local executor = executor_of(record) or {}
+    if executor.kind ~= "operation" and executor.kind ~= "remote" then
+      return { error = "read_not_a_stream", op = asked, tool = record.tool, effect = "none",
+        note = "only a command handle has a stream to read; wait(op) answers this call's result" }
+    end
+  end
+  local args = { action = "read", id = asked, stream = request.stream, offset = request.offset, limit = request.limit }
+  local page, why
+  if node ~= nil then
+    page, why = M.EXECUTORS["remote"].relay(dispatch, { op = asked, node = node }, args)
+  else
+    page, why = operation_call(dispatch, "read", args)
+  end
+  if not page then return { error = tostring(why), op = asked, node = node, effect = "none" } end
+  return bash_result.page_answer(page, asked, node)
 end
 
 -- ---------------------------------------------------------------------------- cancel(op)
@@ -2262,8 +2399,17 @@ end
 -- in one place.
 M.WAIT_HELP = {
   name = "wait",
-  description = "Resume one pending call, or a batch of up to 20, that answered {state:\"pending\", op}. Answers one entry per op in the order asked, in the SAME shape a direct call answers: a settled op answers the call's own fields at the top level (stdout, code, ok, ...) with op, tool and state:\"done\" beside them; a failed one the same with state:\"failed\" and reason; a still-running one {state:\"pending\", op, tool, waited_s, progress}. It answers results, not handles - there is no result key to reach through. It dispatches nothing and never re-runs an effect, so it batches with anything. wait_s defaults to 60 and is capped at 300 (a script has no clock for a wait to outlive). A wait on one op that never settles ends the script by name (codemode_wait_never_settles) after " .. tostring(M.PENDING_ANSWER_LIMIT) .. " waits that each spent their whole budget - 30 s or more - WITHOUT PROGRESS: no change in that op's output, counters or state. A shorter poll does not count, and any progress resets the count. The handle survives, so the next script resumes it. until:\"any\" stops waiting at the first op that settled and still answers every op, finished or not, so a step can drop the finished, add new calls and wait again - a work pool that grows and shrinks, e.g. const open = (await pending()).ops.map(o => o.op); const done = (await Promise.all(open.map(op => wait(op, {wait_s:0})))).filter(e => e.state !== 'pending').map(e => e.op);",
-  code = "const first = await tools.bash({command:'bash scripts/fast.sh'});\nif (first.state === 'pending') {\n  const [log, resumed] = await Promise.all([tools.read({path:'fast.log'}), wait(first.op, {wait_s:120})]);\n  return {resumed: resumed.state, tail: first.progress && first.progress.tail};\n}\nreturn {code: first.code};",
+  description = "Resume one pending call, or a batch of up to 20, that answered {state:\"pending\", op}. With no wait_s it WAITS until the call settles - one wait, one result, no poll loop - and answers one entry per op in the order asked, in the SAME shape a direct call answers: a settled op answers the call's own fields at the top level (stdout, code, ok, ...) with op, tool and state:\"done\" beside them; a failed one the same with state:\"failed\" and reason. A command that exited non-zero throws exactly as the direct call does (code, stdout, stderr; an expected no such as grep exiting 1 returns; nothrow:true on the call or the wait returns it). It answers results, not handles - there is no result key to reach through. It dispatches nothing and never re-runs an effect, so it batches with anything. wait_s:N is a bounded look instead (wait_s:0 a poll, capped at 300) and a still-running op answers {state:\"pending\", op, tool, waited_s, progress}. A blocking wait ends early only when the run is stopped, when the work cannot be asked (an unreachable peer: the entry says why and stays pending), or when the op shows NO progress for " .. tostring(math.floor(M.PENDING_ANSWER_LIMIT * M.MAX_WAIT_S / 60)) .. " minutes (codemode_wait_never_settles; the handle survives). until:\"any\" stops waiting at the first op that settled and still answers every op, finished or not, so a step can drop the finished, add new calls and wait again.",
+  code = "const build = await tools.bash({command:'bash scripts/fast.sh', wait_s:0});\nconst first = await read(build.op, {offset:0});\nconst done = await wait(build.op);\nreturn {code: done.code, head: first.content.slice(0, 200)};",
+}
+
+-- `read(op, {offset, limit, stream})`: the one stream view of a handle. Described under `read_op`, the name it
+-- also answers as `tools.read_op(...)`: `read` is the file tool's name in the catalogue, and a discovery entry
+-- under it would answer for the wrong thing.
+M.READ_HELP = {
+  name = "read_op",
+  description = "read(op, {offset, limit, stream}) - also tools.read_op(op, {...}) - reads one page of a command's output from a byte cursor, while it runs or after: {op, operation_id, stream, offset, next_offset, content, available_bytes, text_lossy} and content_base64 when text_lossy is true. stream is stdout (default) or stderr, offset defaults to 0, and limit (at most 24576 bytes, one page) defaults to what operation read reads. Follow next_offset to read on. A handle started on a peer is read on that peer and the page names its node. It dispatches nothing with an effect.",
+  code = "const h = await tools.bash({command:'make all', wait_s:0});\nlet page = await read(h.op);\nwhile (page.next_offset < page.available_bytes) page = await read(h.op, {offset: page.next_offset});\nreturn page.content.slice(-400);",
 }
 
 M.PENDING_HELP = {

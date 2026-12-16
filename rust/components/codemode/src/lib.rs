@@ -530,17 +530,18 @@ mod tests {
             Some("Direct call only: it updates and restarts a node: a deployment, not a script step. End the script, then call node_update as an ordinary tool.".to_string()),
             "the fenced entry keeps the sentence that says where it runs, verbatim from lua/core/codemode.lua");
         let globals: Value = serde_json::from_str(&globals_json()).unwrap();
-        assert_eq!(globals.as_array().unwrap().len(), 10, "the native loop's ten globals, name for name");
+        assert_eq!(globals.as_array().unwrap().len(), 11, "the native loop's eleven globals, name for name");
         assert_eq!(globals[0], json!({"name": "searchTools", "spread": true}));
         assert_eq!(globals[1], json!({"name": "results", "spread": true}), "the retained results and the session journal");
         assert_eq!(globals[2], json!({"name": "wait", "spread": true}), "the one resume of a pending call, spread so its options arrive with the op");
         assert_eq!(globals[3], json!({"name": "cancel", "spread": true}), "the one stop of a pending call");
         assert_eq!(globals[4], json!({"name": "pending", "spread": true}), "the pool of open handles, a read");
-        assert_eq!(globals[5], json!({"name": "sleep", "spread": true}), "the one pause: the loop answers it in the host, so a pause is never charged to the script's budget");
-        assert_eq!(globals[6], json!({"name": "describeTool", "spread": false}));
-        assert_eq!(globals[7], json!({"name": "showCall", "spread": false}));
-        assert_eq!(globals[8], json!({"name": "capabilities", "spread": false}));
-        assert_eq!(globals[9], json!({"name": "describe", "spread": false}));
+        assert_eq!(globals[5], json!({"name": "read", "spread": true}), "one page of a handle's stream, spread so its options arrive with the op");
+        assert_eq!(globals[6], json!({"name": "sleep", "spread": true}), "the one pause: the loop answers it in the host, so a pause is never charged to the script's budget");
+        assert_eq!(globals[7], json!({"name": "describeTool", "spread": false}));
+        assert_eq!(globals[8], json!({"name": "showCall", "spread": false}));
+        assert_eq!(globals[9], json!({"name": "capabilities", "spread": false}));
+        assert_eq!(globals[10], json!({"name": "describe", "spread": false}));
     }
 
     #[test]

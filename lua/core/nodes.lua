@@ -1726,12 +1726,10 @@ function M.relay_backoff_ms(attempt, retry_after)
 end
 
 -- The `operation` tool awaits with `wait_ms`, whose MAXIMUM is 10 s (lua/core/tools.lua, the "operation"
--- schema) - there is no `wait_s` parameter at all, and the 300 s this note used to name does not exist.
--- A slice must also stay under the relay cap above, or the call that waits is itself cut off by the relay:
--- one number, the smaller of the two sources, and scripts/test-remote-call-shape.lua checks it against
--- both (the schema's maximum and this cap).
+-- schema). codemode_pending slices a peer handle's wait by it; scripts/test-remote-call-shape.lua checks it
+-- against the schema. The model-facing notes below no longer name it: since bash contract step 6 they name
+-- the handle (bash wait_s:0, then wait/read/cancel), and the slicing is the node's own business.
 M.OPERATION_AWAIT_MAX_MS = 10000
-M.RELAY_AWAIT_SLICE_MS = math.min(M.OPERATION_AWAIT_MAX_MS, M.RELAY_DEADLINE_SECONDS * 1000)
 
 
 -- How long a PEER may work on one relayed effectful call before it must answer a handle instead of an
@@ -1764,14 +1762,11 @@ function M.relay_deadline_note(node, reason)
       .. "each), so this call stopped waiting%s. A relayed bash that outlives that hold is ADOPTED, not "
       .. 'killed: it answers {state:"pending", op, node} and stays running there as a managed operation, '
       .. "and wait(op) or cancel(op) route back to that node. This answer is a different case: the relay "
-      .. "never delivered the call's answer, and the peer may still have adopted it late - check "
-      .. "operation list on that node before re-issuing it, because nothing here says the action did not "
-      .. "run. Work that needs longer is started ON that node and awaited there: "
-      .. 'tools.remote({node:"%s", capability:"operation", action:"start", command:"<the command>"}) returns '
-      .. 'its id, and tools.remote({node:"%s", capability:"operation", action:"await", id:"<id>", '
-      .. 'wait_ms:%d}): await in slices of %d s until it settles.',
-    name, M.RELAY_DEADLINE_SECONDS, M.RELAY_ATTEMPTS, M.RELAY_ATTEMPT_HOLD_SECONDS, why, name, name,
-    M.RELAY_AWAIT_SLICE_MS, M.RELAY_AWAIT_SLICE_MS / 1000)
+      .. "never delivered the call's answer, and the peer may still have adopted it late - check on that "
+      .. "node whether it ran before re-issuing it, because nothing here says the action did not run. "
+      .. 'Start work that needs longer as a handle: tools.remote({node:"%s", capability:"bash", '
+      .. 'command:"<the command>", wait_s:0}) answers {state:"pending", op, node} at once, then wait(op).',
+    name, M.RELAY_DEADLINE_SECONDS, M.RELAY_ATTEMPTS, M.RELAY_ATTEMPT_HOLD_SECONDS, why, name)
 end
 
 -- A peer the roster already KNOWS but marks offline (a failed roster read kept it, see fetch_peers).
@@ -1887,13 +1882,10 @@ function M.remote_call(selector, capability, args, options)
         deadline_seconds = response.deadline_seconds or M.RELAY_DEADLINE_SECONDS,
         attempts = response.attempts or M.RELAY_ATTEMPTS,
         message = "NOT KNOWN YET - " .. M.relay_deadline_note(node, detail),
-        fix = string.format('Start the work on that node and await it there: '
-          .. 'tools.remote({node:"%s", capability:"operation", action:"start", command:"<the command>"}) '
-          .. 'then tools.remote({node:"%s", capability:"operation", action:"await", id:"<id>", '
-          .. 'wait_ms:%d}): await in slices of %d s until it settles. A bash that outlives the hold is '
-          .. 'adopted on its own and answers {state:"pending", op, node}: resume it with wait(op) or stop '
-          .. 'it with cancel(op).', name, name,
-          M.RELAY_AWAIT_SLICE_MS, M.RELAY_AWAIT_SLICE_MS / 1000),
+        fix = string.format('Start the work as a handle: tools.remote({node:"%s", capability:"bash", '
+          .. 'command:"<the command>", wait_s:0}) answers {state:"pending", op, node} at once; '
+          .. 'wait(op), read(op) or cancel(op) it. A bash that outlives the hold is adopted on its own and '
+          .. 'answers the same handle.', name),
         input = tostring(capability or "the remote call") }
     end
     return { error = "remote_error", detail = detail, node = node.name,
